@@ -90,15 +90,13 @@ func TestPragmasAndForeignKeyAndReadOnlyEnforcement(t *testing.T) {
 	for i := range conns {
 		conn, err := s.ReaderDB().Conn(ctx)
 		if err != nil {
+			for j := 0; j < i; j++ {
+				_ = conns[j].Close()
+			}
 			t.Fatalf("acquire reader conn %d: %v", i, err)
 		}
 		conns[i] = conn
 	}
-	defer func() {
-		for _, c := range conns {
-			_ = c.Close()
-		}
-	}()
 
 	for i, c := range conns {
 		var jm string
@@ -121,6 +119,10 @@ func TestPragmasAndForeignKeyAndReadOnlyEnforcement(t *testing.T) {
 		if !strings.EqualFold(jm, "wal") || bt != 5000 || fk != 1 || syn != 1 || qo != 1 {
 			t.Fatalf("reader conn %d unexpected pragmas: jm=%s bt=%d fk=%d syn=%d qo=%d", i, jm, bt, fk, syn, qo)
 		}
+	}
+	// Release pinned connections before querying ReaderDB again (pool max is 4 on <=4-core hosts).
+	for _, c := range conns {
+		_ = c.Close()
 	}
 
 	// Reader must reject writes.

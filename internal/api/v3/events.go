@@ -19,15 +19,6 @@ type sseEventPayload struct {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	rc := http.NewResponseController(w)
-	_ = rc.Flush()
-
 	var (
 		ch    <-chan scheduler.Event
 		unsub = func() {}
@@ -36,6 +27,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		ch, unsub = s.eventBus.Subscribe(64)
 	}
 	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
 
 	ticker := time.NewTicker(s.sseKeepaliveInterval)
 	defer ticker.Stop()
