@@ -1,0 +1,1148 @@
+package scheduler
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+const (
+	CommandMoviesSearch              = "MoviesSearch"
+	CommandRefreshMovie              = "RefreshMovie"
+	CommandRescanMovie               = "RescanMovie"
+	CommandRssSync                   = "RssSync"
+	CommandRenameFiles               = "RenameFiles"
+	CommandRenameMovie               = "RenameMovie"
+	CommandDownloadedMoviesScan      = "DownloadedMoviesScan"
+	CommandRefreshMonitoredDownloads = "RefreshMonitoredDownloads"
+	CommandHousekeeping              = "Housekeeping"
+	CommandSeriesSearch              = "SeriesSearch"
+	CommandSeasonSearch              = "SeasonSearch"
+	CommandEpisodeSearch             = "EpisodeSearch"
+	CommandMissingEpisodeSearch      = "MissingEpisodeSearch"
+	CommandRefreshSeries             = "RefreshSeries"
+	CommandRescanSeries              = "RescanSeries"
+	CommandRenameSeries              = "RenameSeries"
+	CommandDownloadedEpisodesScan    = "DownloadedEpisodesScan"
+	defaultCommandRunnerWorkerCount  = 2
+)
+
+var (
+	// ErrUnknownCommand indicates an unrecognized or unregistered command name.
+	ErrUnknownCommand = errors.New("unknown command")
+	// ErrCommandNotFound indicates the requested command ID does not exist.
+	ErrCommandNotFound = errors.New("command not found")
+)
+
+// MoviesSearchBody is the JSON body for the MoviesSearch command.
+type MoviesSearchBody struct {
+	MovieIDs []int64 `json:"movieIds"`
+}
+
+// RefreshMovieBody is the JSON body for the RefreshMovie command.
+type RefreshMovieBody struct {
+	MovieID  int64   `json:"movieId,omitempty"`
+	MovieIDs []int64 `json:"movieIds,omitempty"`
+}
+
+// RescanMovieBody is the JSON body for the RescanMovie command.
+type RescanMovieBody struct {
+	MovieID  int64   `json:"movieId,omitempty"`
+	MovieIDs []int64 `json:"movieIds,omitempty"`
+}
+
+// RenameFilesBody is the JSON body for the RenameFiles command.
+type RenameFilesBody struct {
+	MovieID int64   `json:"movieId"`
+	Files   []int64 `json:"files,omitempty"`
+}
+
+// RenameMovieBody is the JSON body for the RenameMovie command.
+type RenameMovieBody struct {
+	MovieIDs []int64 `json:"movieIds"`
+}
+
+// DownloadedMoviesScanBody is the JSON body for the DownloadedMoviesScan command.
+type DownloadedMoviesScanBody struct {
+	Path             string `json:"path,omitempty"`
+	DownloadClientID int64  `json:"downloadClientId,omitempty"`
+	ImportMode       string `json:"importMode,omitempty"`
+}
+
+// SeriesSearchBody is the JSON body for the SeriesSearch command.
+type SeriesSearchBody struct {
+	SeriesID  int64   `json:"seriesId,omitempty"`
+	SeriesIDs []int64 `json:"seriesIds,omitempty"`
+}
+
+// SeasonSearchBody is the JSON body for the SeasonSearch command.
+type SeasonSearchBody struct {
+	SeriesID     int64 `json:"seriesId"`
+	SeasonNumber int   `json:"seasonNumber"`
+}
+
+// EpisodeSearchBody is the JSON body for the EpisodeSearch command.
+type EpisodeSearchBody struct {
+	EpisodeIDs []int64 `json:"episodeIds"`
+}
+
+// MissingEpisodeSearchBody is the JSON body for the MissingEpisodeSearch command.
+type MissingEpisodeSearchBody struct {
+	SeriesID int64 `json:"seriesId,omitempty"`
+}
+
+// RefreshSeriesBody is the JSON body for the RefreshSeries command.
+type RefreshSeriesBody struct {
+	SeriesID  int64   `json:"seriesId,omitempty"`
+	SeriesIDs []int64 `json:"seriesIds,omitempty"`
+}
+
+// RescanSeriesBody is the JSON body for the RescanSeries command.
+type RescanSeriesBody struct {
+	SeriesID  int64   `json:"seriesId,omitempty"`
+	SeriesIDs []int64 `json:"seriesIds,omitempty"`
+}
+
+// RenameSeriesBody is the JSON body for the RenameSeries command.
+type RenameSeriesBody struct {
+	SeriesID  int64   `json:"seriesId,omitempty"`
+	SeriesIDs []int64 `json:"seriesIds,omitempty"`
+	Files     []int64 `json:"files,omitempty"`
+}
+
+// DownloadedEpisodesScanBody is the JSON body for the DownloadedEpisodesScan command.
+type DownloadedEpisodesScanBody struct {
+	Path             string `json:"path,omitempty"`
+	DownloadClientID int64  `json:"downloadClientId,omitempty"`
+	ImportMode       string `json:"importMode,omitempty"`
+}
+
+// EnqueueCommandRequest describes a command submission to CommandRunner.
+type EnqueueCommandRequest struct {
+	Name             string
+	Body             any
+	BodyJSON         string
+	Priority         int
+	Trigger          domain.CommandTrigger
+	DeduplicationKey string
+}
+
+// CommandHandler executes an asynchronous command and returns a completion message.
+type CommandHandler func(ctx context.Context, cmd domain.Command) (string, error)
+
+type activeCommand struct {
+	cancel  context.CancelFunc
+	aborted atomic.Bool
+	done    chan struct{}
+}
+
+// CommandRunnerOption configures a CommandRunner.
+type CommandRunnerOption func(*CommandRunner)
+
+// WithWorkerCount sets the number of concurrent worker goroutines executing commands.
+func WithWorkerCount(n int) CommandRunnerOption {
+	return func(r *CommandRunner) {
+		if n > 0 {
+			r.workerCount = n
+		}
+	}
+}
+
+// WithCommandClock overrides the clock used for command timestamps.
+func WithCommandClock(now func() time.Time) CommandRunnerOption {
+	return func(r *CommandRunner) {
+		if now != nil {
+			r.nowFn = now
+		}
+	}
+}
+
+// CommandRunner persists asynchronous commands in SQLite, deduplicates concurrent active
+// commands, executes handlers across a worker pool, and supports per-command cancellation.
+type CommandRunner struct {
+	store       *store.Store
+	bus         *EventBus
+	workerCount int
+	nowFn       func() time.Time
+
+	handlersMu sync.RWMutex
+	handlers   map[string]CommandHandler
+
+	activeMu sync.Mutex
+	active   map[int64]*activeCommand
+
+	lifecycleMu sync.Mutex
+	started     bool
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	wakeCh      chan struct{}
+}
+
+// NewCommandRunner constructs a CommandRunner backed by st and optional EventBus.
+func NewCommandRunner(st *store.Store, bus *EventBus, opts ...CommandRunnerOption) *CommandRunner {
+	r := &CommandRunner{
+		store:       st,
+		bus:         bus,
+		workerCount: defaultCommandRunnerWorkerCount,
+		nowFn:       func() time.Time { return time.Now().UTC() },
+		handlers:    make(map[string]CommandHandler),
+		active:      make(map[int64]*activeCommand),
+		wakeCh:      make(chan struct{}, 1),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
+}
+
+// RegisterHandler registers an execution handler for command name.
+func (r *CommandRunner) RegisterHandler(name string, handler CommandHandler) {
+	if strings.TrimSpace(name) == "" || handler == nil {
+		return
+	}
+	r.handlersMu.Lock()
+	defer r.handlersMu.Unlock()
+	r.handlers[name] = handler
+}
+
+// RegisterServiceHandlers wires all standard Radarr/telecine commands to svc.
+func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
+	if svc == nil {
+		return
+	}
+	r.RegisterHandler(CommandMoviesSearch, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body MoviesSearchBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		isUser := cmd.Trigger == domain.CommandTriggerManual
+		grabbed, err := svc.SearchMovies(ctx, body.MovieIDs, isUser)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Searched %d movie(s), grabbed %d release(s)", len(body.MovieIDs), grabbed), nil
+	})
+	r.RegisterHandler(CommandRefreshMovie, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body RefreshMovieBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		ids := normalizeIDList(body.MovieID, body.MovieIDs)
+		count, err := svc.RefreshMovies(ctx, ids)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Refreshed %d movie(s)", count), nil
+	})
+	r.RegisterHandler(CommandRescanMovie, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body RescanMovieBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		ids := normalizeIDList(body.MovieID, body.MovieIDs)
+		count, err := svc.RescanMovies(ctx, ids)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Rescanned %d movie(s)", count), nil
+	})
+	r.RegisterHandler(CommandRssSync, func(ctx context.Context, _ domain.Command) (string, error) {
+		res, err := svc.RssSync(ctx)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed), nil
+	})
+	r.RegisterHandler(CommandRenameFiles, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body RenameFilesBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		renamed, err := svc.RenameFiles(ctx, body.MovieID, body.Files)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Renamed %d file(s)", renamed), nil
+	})
+	r.RegisterHandler(CommandRenameMovie, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body RenameMovieBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		renamed, err := svc.RenameMovies(ctx, body.MovieIDs)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Renamed %d file(s)", renamed), nil
+	})
+	r.RegisterHandler(CommandDownloadedMoviesScan, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body DownloadedMoviesScanBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		imported, err := svc.DownloadedMoviesScan(ctx, body.Path, body.DownloadClientID)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Downloaded movies scan imported %d item(s)", imported), nil
+	})
+	r.RegisterHandler(CommandRefreshMonitoredDownloads, func(ctx context.Context, _ domain.Command) (string, error) {
+		res, err := svc.RefreshMonitoredDownloads(ctx)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Polled %d download(s), imported %d, failed %d", res.Polled, res.Imported, res.Failed), nil
+	})
+	r.RegisterHandler(CommandHousekeeping, func(ctx context.Context, _ domain.Command) (string, error) {
+		res, err := svc.Housekeeping(ctx)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf(
+			"Housekeeping removed %d cache entries, %d old commands, %d temp files",
+			res.ExpiredCacheDeleted,
+			res.OldCommandsPruned,
+			len(res.TempFilesRemoved),
+		), nil
+	})
+	r.RegisterHandler(CommandSeriesSearch, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body SeriesSearchBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
+		if len(ids) == 0 {
+			return "", errors.New("seriesId is required")
+		}
+		isUser := cmd.Trigger == domain.CommandTriggerManual
+		grabbed := 0
+		for _, id := range ids {
+			g, err := svc.SearchSeries(ctx, id, isUser)
+			if err != nil {
+				return "", err
+			}
+			grabbed += g
+		}
+		return fmt.Sprintf("Searched %d series, grabbed %d release(s)", len(ids), grabbed), nil
+	})
+	r.RegisterHandler(CommandSeasonSearch, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body SeasonSearchBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		if body.SeriesID <= 0 {
+			return "", errors.New("seriesId is required")
+		}
+		isUser := cmd.Trigger == domain.CommandTriggerManual
+		grabbed, err := svc.SearchSeason(ctx, body.SeriesID, body.SeasonNumber, isUser)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Searched series %d season %d, grabbed %d release(s)", body.SeriesID, body.SeasonNumber, grabbed), nil
+	})
+	r.RegisterHandler(CommandEpisodeSearch, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body EpisodeSearchBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		isUser := cmd.Trigger == domain.CommandTriggerManual
+		grabbed, err := svc.SearchEpisodes(ctx, body.EpisodeIDs, isUser)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Searched %d episode(s), grabbed %d release(s)", len(body.EpisodeIDs), grabbed), nil
+	})
+	r.RegisterHandler(CommandMissingEpisodeSearch, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body MissingEpisodeSearchBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		isUser := cmd.Trigger == domain.CommandTriggerManual
+		grabbed, err := svc.MissingEpisodeSearch(ctx, body.SeriesID, isUser)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Missing episode search grabbed %d release(s)", grabbed), nil
+	})
+	r.RegisterHandler(CommandRefreshSeries, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body RefreshSeriesBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
+		count, err := svc.RefreshSeries(ctx, ids)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Refreshed %d series", count), nil
+	})
+	r.RegisterHandler(CommandRescanSeries, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body RescanSeriesBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
+		count, err := svc.RescanSeries(ctx, ids)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Rescanned %d series", count), nil
+	})
+	r.RegisterHandler(CommandRenameSeries, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body RenameSeriesBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
+		renamed, err := svc.RenameSeries(ctx, ids, body.Files)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Renamed %d episode file(s)", renamed), nil
+	})
+	r.RegisterHandler(CommandDownloadedEpisodesScan, func(ctx context.Context, cmd domain.Command) (string, error) {
+		var body DownloadedEpisodesScanBody
+		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
+			return "", err
+		}
+		imported, err := svc.DownloadedEpisodesScan(ctx, body.Path, body.DownloadClientID, body.ImportMode)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported), nil
+	})
+}
+
+// Start reconciles any crashed started commands from prior runs and launches worker goroutines.
+func (r *CommandRunner) Start(ctx context.Context) error {
+	if r.store == nil {
+		return errors.New("command runner requires store")
+	}
+
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	if r.started {
+		return nil
+	}
+
+	if err := r.reconcileInterruptedCommands(ctx); err != nil {
+		return err
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
+	r.started = true
+
+	for range r.workerCount {
+		r.wg.Add(1)
+		go r.workerLoop(runCtx)
+	}
+	r.signalWake()
+	return nil
+}
+
+// Stop cancels all active commands and waits for worker goroutines to exit cleanly.
+func (r *CommandRunner) Stop() {
+	r.lifecycleMu.Lock()
+	if !r.started {
+		r.lifecycleMu.Unlock()
+		return
+	}
+	cancel := r.cancel
+	r.started = false
+	r.cancel = nil
+	r.lifecycleMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	r.wg.Wait()
+}
+
+// Enqueue persists a command in SQLite, returning any existing active command sharing the
+// same deduplication key instead of creating a duplicate.
+func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) (domain.Command, error) {
+	if r.store == nil {
+		return domain.Command{}, errors.New("command runner requires store")
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return domain.Command{}, fmt.Errorf("%w: empty command name", ErrUnknownCommand)
+	}
+	if !r.hasHandler(name) {
+		return domain.Command{}, fmt.Errorf("%w: %s", ErrUnknownCommand, name)
+	}
+
+	bodyJSON, err := resolveBodyJSON(req.Body, req.BodyJSON)
+	if err != nil {
+		return domain.Command{}, fmt.Errorf("encode command body: %w", err)
+	}
+
+	dedupKey := strings.TrimSpace(req.DeduplicationKey)
+	if dedupKey == "" {
+		dedupKey, err = BuildDeduplicationKey(name, bodyJSON)
+		if err != nil {
+			return domain.Command{}, err
+		}
+	}
+
+	trigger := req.Trigger
+	if trigger == "" {
+		trigger = domain.CommandTriggerManual
+	}
+	now := r.nowFn().UTC()
+
+	var (
+		out        domain.Command
+		createdNew bool
+	)
+	err = r.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		existing, gerr := q.GetActiveCommandByDedupKey(ctx, dedupKey)
+		if gerr == nil {
+			conv, cerr := commandFromSQLC(existing)
+			if cerr != nil {
+				return cerr
+			}
+			out = conv
+			return nil
+		}
+		if !errors.Is(gerr, sql.ErrNoRows) {
+			return fmt.Errorf("check active command deduplication: %w", gerr)
+		}
+
+		cmd := domain.NewCommand(name, bodyJSON, dedupKey, trigger, req.Priority, now)
+		row, cerr := q.CreateCommand(ctx, sqlc.CreateCommandParams{
+			Name:             cmd.Name,
+			BodyJson:         cmd.BodyJSON,
+			Priority:         int64(cmd.Priority),
+			Status:           string(cmd.Status),
+			TriggerSource:    string(cmd.Trigger),
+			DeduplicationKey: cmd.DeduplicationKey,
+			Message:          cmd.Message,
+			Exception:        cmd.Exception,
+			QueuedAt:         cmd.QueuedAt.UTC().Format(time.RFC3339Nano),
+		})
+		if cerr != nil {
+			return fmt.Errorf("create command: %w", cerr)
+		}
+		conv, cerr := commandFromSQLC(row)
+		if cerr != nil {
+			return cerr
+		}
+		out = conv
+		createdNew = true
+		return nil
+	})
+	if err != nil {
+		return domain.Command{}, err
+	}
+
+	if createdNew {
+		r.publishCommandEvent(EventActionCreated, out)
+		r.signalWake()
+	}
+	return out, nil
+}
+
+// GetCommand loads a single command by ID from SQLite.
+func (r *CommandRunner) GetCommand(ctx context.Context, id int64) (domain.Command, error) {
+	if r.store == nil {
+		return domain.Command{}, errors.New("command runner requires store")
+	}
+	row, err := r.store.ReadQueries().GetCommand(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.Command{}, fmt.Errorf("%w: %d", ErrCommandNotFound, id)
+		}
+		return domain.Command{}, fmt.Errorf("get command %d: %w", id, err)
+	}
+	return commandFromSQLC(row)
+}
+
+// ListCommands returns recent commands ordered newest first.
+func (r *CommandRunner) ListCommands(ctx context.Context, limit, offset int) ([]domain.Command, error) {
+	if r.store == nil {
+		return nil, errors.New("command runner requires store")
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := r.store.ReadQueries().ListCommands(ctx, sqlc.ListCommandsParams{
+		Limit:  int64(limit),
+		Offset: int64(offset),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list commands: %w", err)
+	}
+	out := make([]domain.Command, 0, len(rows))
+	for _, row := range rows {
+		cmd, cerr := commandFromSQLC(row)
+		if cerr != nil {
+			return nil, cerr
+		}
+		out = append(out, cmd)
+	}
+	return out, nil
+}
+
+// AbortCommand cancels a queued or running command and transitions it to aborted in SQLite.
+func (r *CommandRunner) AbortCommand(ctx context.Context, id int64) (domain.Command, error) {
+	if r.store == nil {
+		return domain.Command{}, errors.New("command runner requires store")
+	}
+
+	r.activeMu.Lock()
+	entry := r.active[id]
+	if entry != nil {
+		entry.aborted.Store(true)
+		entry.cancel()
+	}
+	r.activeMu.Unlock()
+
+	if entry != nil {
+		select {
+		case <-entry.done:
+			return r.GetCommand(ctx, id)
+		case <-ctx.Done():
+			return domain.Command{}, ctx.Err()
+		}
+	}
+
+	var (
+		out     domain.Command
+		changed bool
+	)
+	now := r.nowFn().UTC()
+	err := r.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		row, gerr := q.GetCommand(ctx, id)
+		if gerr != nil {
+			if errors.Is(gerr, sql.ErrNoRows) {
+				return fmt.Errorf("%w: %d", ErrCommandNotFound, id)
+			}
+			return fmt.Errorf("get command %d: %w", id, gerr)
+		}
+		cmd, cerr := commandFromSQLC(row)
+		if cerr != nil {
+			return cerr
+		}
+		if cmd.Status.IsTerminal() {
+			return fmt.Errorf("%w: command %d is already %s", domain.ErrInvalidStateTransition, id, cmd.Status)
+		}
+		if cmd.Status == domain.CommandStatusStarted {
+			// A worker is transitioning it right now; check active map on return.
+			out = cmd
+			return nil
+		}
+		if err := cmd.Abort(now, "Command aborted"); err != nil {
+			return err
+		}
+		updated, uerr := updateCommandRow(ctx, q, cmd)
+		if uerr != nil {
+			return uerr
+		}
+		out = updated
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return domain.Command{}, err
+	}
+
+	if !changed && out.Status == domain.CommandStatusStarted {
+		// Re-check in case worker registered between our first check and WithTx.
+		r.activeMu.Lock()
+		entry = r.active[id]
+		if entry != nil {
+			entry.aborted.Store(true)
+			entry.cancel()
+		}
+		r.activeMu.Unlock()
+		if entry != nil {
+			select {
+			case <-entry.done:
+			case <-ctx.Done():
+				return domain.Command{}, ctx.Err()
+			}
+		}
+		return r.GetCommand(ctx, id)
+	}
+
+	if changed {
+		r.publishCommandEvent(EventActionUpdated, out)
+	}
+	return out, nil
+}
+
+// BuildDeduplicationKey builds a deterministic deduplication key for command name and body JSON.
+func BuildDeduplicationKey(name, bodyJSON string) (string, error) {
+	trimmedName := strings.TrimSpace(name)
+	switch trimmedName {
+	case CommandMoviesSearch:
+		var body MoviesSearchBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return trimmedName + ":" + formatIDListKey(body.MovieIDs), nil
+	case CommandRefreshMovie:
+		var body RefreshMovieBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return trimmedName + ":" + formatIDListKey(normalizeIDList(body.MovieID, body.MovieIDs)), nil
+	case CommandRescanMovie:
+		var body RescanMovieBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return trimmedName + ":" + formatIDListKey(normalizeIDList(body.MovieID, body.MovieIDs)), nil
+	case CommandRenameFiles:
+		var body RenameFilesBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s:%d:%s", trimmedName, body.MovieID, formatIDListKey(body.Files)), nil
+	case CommandRenameMovie:
+		var body RenameMovieBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return trimmedName + ":" + formatIDListKey(body.MovieIDs), nil
+	case CommandDownloadedMoviesScan:
+		var body DownloadedMoviesScanBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		p := strings.TrimSpace(body.Path)
+		if p != "" {
+			p = filepath.Clean(p)
+		} else {
+			p = "all"
+		}
+		return fmt.Sprintf("%s:%d:%s", trimmedName, body.DownloadClientID, p), nil
+	case CommandSeriesSearch:
+		var body SeriesSearchBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return trimmedName + ":" + formatIDListKey(normalizeIDList(body.SeriesID, body.SeriesIDs)), nil
+	case CommandSeasonSearch:
+		var body SeasonSearchBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s:%d:%d", trimmedName, body.SeriesID, body.SeasonNumber), nil
+	case CommandEpisodeSearch:
+		var body EpisodeSearchBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return trimmedName + ":" + formatIDListKey(body.EpisodeIDs), nil
+	case CommandMissingEpisodeSearch:
+		var body MissingEpisodeSearchBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		if body.SeriesID > 0 {
+			return fmt.Sprintf("%s:%d", trimmedName, body.SeriesID), nil
+		}
+		return trimmedName, nil
+	case CommandRefreshSeries:
+		var body RefreshSeriesBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return trimmedName + ":" + formatIDListKey(normalizeIDList(body.SeriesID, body.SeriesIDs)), nil
+	case CommandRescanSeries:
+		var body RescanSeriesBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return trimmedName + ":" + formatIDListKey(normalizeIDList(body.SeriesID, body.SeriesIDs)), nil
+	case CommandRenameSeries:
+		var body RenameSeriesBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf(
+			"%s:%s:%s",
+			trimmedName,
+			formatIDListKey(normalizeIDList(body.SeriesID, body.SeriesIDs)),
+			formatIDListKey(body.Files),
+		), nil
+	case CommandDownloadedEpisodesScan:
+		var body DownloadedEpisodesScanBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return "", err
+		}
+		p := strings.TrimSpace(body.Path)
+		if p != "" {
+			p = filepath.Clean(p)
+		} else {
+			p = "all"
+		}
+		return fmt.Sprintf("%s:%d:%s", trimmedName, body.DownloadClientID, p), nil
+	case CommandRssSync, CommandRefreshMonitoredDownloads, CommandHousekeeping:
+		return trimmedName, nil
+	default:
+		if strings.TrimSpace(bodyJSON) == "" || strings.TrimSpace(bodyJSON) == "{}" {
+			return trimmedName, nil
+		}
+		return trimmedName + ":" + strings.TrimSpace(bodyJSON), nil
+	}
+}
+
+func (r *CommandRunner) reconcileInterruptedCommands(ctx context.Context) error {
+	now := r.nowFn().UTC()
+	var updated []domain.Command
+	err := r.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		rows, err := q.ListActiveCommands(ctx)
+		if err != nil {
+			return fmt.Errorf("list active commands on startup: %w", err)
+		}
+		for _, row := range rows {
+			cmd, cerr := commandFromSQLC(row)
+			if cerr != nil {
+				return cerr
+			}
+			if cmd.Status != domain.CommandStatusStarted {
+				continue
+			}
+			if err := cmd.Fail(now, "interrupted before completion"); err != nil {
+				return err
+			}
+			u, uerr := updateCommandRow(ctx, q, cmd)
+			if uerr != nil {
+				return uerr
+			}
+			updated = append(updated, u)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, cmd := range updated {
+		r.publishCommandEvent(EventActionUpdated, cmd)
+	}
+	return nil
+}
+
+func (r *CommandRunner) workerLoop(ctx context.Context) {
+	defer r.wg.Done()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		cmd, ok, err := r.claimNextCommand(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+			continue
+		}
+		if !ok {
+			select {
+			case <-ctx.Done():
+				return
+			case <-r.wakeCh:
+			}
+			continue
+		}
+
+		r.executeClaimedCommand(ctx, cmd)
+	}
+}
+
+func (r *CommandRunner) claimNextCommand(ctx context.Context) (domain.Command, bool, error) {
+	var claimed domain.Command
+	var found bool
+	now := r.nowFn().UTC()
+
+	err := r.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		rows, err := q.ListActiveCommands(ctx)
+		if err != nil {
+			return fmt.Errorf("list queued commands: %w", err)
+		}
+		for _, row := range rows {
+			if row.Status != string(domain.CommandStatusQueued) {
+				continue
+			}
+			cmd, cerr := commandFromSQLC(row)
+			if cerr != nil {
+				return cerr
+			}
+			if err := cmd.Start(now); err != nil {
+				return err
+			}
+			updated, uerr := updateCommandRow(ctx, q, cmd)
+			if uerr != nil {
+				return uerr
+			}
+			claimed = updated
+			found = true
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.Command{}, false, err
+	}
+	if found {
+		r.publishCommandEvent(EventActionUpdated, claimed)
+	}
+	return claimed, found, nil
+}
+
+func (r *CommandRunner) executeClaimedCommand(runnerCtx context.Context, cmd domain.Command) {
+	cmdCtx, cancel := context.WithCancel(runnerCtx)
+	entry := &activeCommand{
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+
+	r.activeMu.Lock()
+	r.active[cmd.ID] = entry
+	r.activeMu.Unlock()
+
+	defer func() {
+		cancel()
+		r.activeMu.Lock()
+		delete(r.active, cmd.ID)
+		r.activeMu.Unlock()
+		close(entry.done)
+	}()
+
+	handler, ok := r.getHandler(cmd.Name)
+	var (
+		msg     string
+		execErr error
+	)
+	if !ok {
+		execErr = fmt.Errorf("%w: %s", ErrUnknownCommand, cmd.Name)
+	} else {
+		msg, execErr = handler(cmdCtx, cmd)
+	}
+
+	now := r.nowFn().UTC()
+	var transitionErr error
+	switch {
+	case entry.aborted.Load():
+		transitionErr = cmd.Abort(now, "Command aborted")
+	case execErr != nil && (errors.Is(execErr, context.Canceled) && runnerCtx.Err() != nil):
+		transitionErr = cmd.Abort(now, "Command aborted during shutdown")
+	case execErr != nil:
+		transitionErr = cmd.Fail(now, execErr.Error())
+	default:
+		transitionErr = cmd.Complete(now, msg)
+	}
+	if transitionErr != nil {
+		return
+	}
+
+	// Use a short non-cancelled context when persisting terminal state during runner shutdown
+	// so started commands do not stay stuck in 'started'.
+	persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer persistCancel()
+
+	var persisted domain.Command
+	err := r.store.WithTx(persistCtx, func(q *sqlc.Queries) error {
+		updated, uerr := updateCommandRow(persistCtx, q, cmd)
+		if uerr != nil {
+			return uerr
+		}
+		persisted = updated
+		return nil
+	})
+	if err == nil {
+		r.publishCommandEvent(EventActionUpdated, persisted)
+	}
+}
+
+func (r *CommandRunner) signalWake() {
+	select {
+	case r.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *CommandRunner) hasHandler(name string) bool {
+	r.handlersMu.RLock()
+	defer r.handlersMu.RUnlock()
+	_, ok := r.handlers[name]
+	return ok
+}
+
+func (r *CommandRunner) getHandler(name string) (CommandHandler, bool) {
+	r.handlersMu.RLock()
+	defer r.handlersMu.RUnlock()
+	h, ok := r.handlers[name]
+	return h, ok
+}
+
+func (r *CommandRunner) publishCommandEvent(action EventAction, cmd domain.Command) {
+	if r.bus != nil {
+		r.bus.Publish(Event{
+			Type:     EventCommand,
+			Action:   action,
+			Resource: cmd,
+		})
+	}
+}
+
+func resolveBodyJSON(body any, bodyJSON string) (string, error) {
+	if strings.TrimSpace(bodyJSON) != "" {
+		var raw json.RawMessage
+		if err := json.Unmarshal([]byte(bodyJSON), &raw); err != nil {
+			return "", fmt.Errorf("invalid command body JSON: %w", err)
+		}
+		return strings.TrimSpace(bodyJSON), nil
+	}
+	if body == nil {
+		return "{}", nil
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	if len(encoded) == 0 || string(encoded) == "null" {
+		return "{}", nil
+	}
+	return string(encoded), nil
+}
+
+func decodeCommandBody(bodyJSON string, out any) error {
+	trimmed := strings.TrimSpace(bodyJSON)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return nil
+	}
+	return json.Unmarshal([]byte(trimmed), out)
+}
+
+func normalizeIDList(single int64, list []int64) []int64 {
+	seen := make(map[int64]struct{}, len(list)+1)
+	var out []int64
+	if single > 0 {
+		seen[single] = struct{}{}
+		out = append(out, single)
+	}
+	for _, id := range list {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func formatIDListKey(ids []int64) string {
+	norm := normalizeIDList(0, ids)
+	if len(norm) == 0 {
+		return "all"
+	}
+	parts := make([]string, len(norm))
+	for i, id := range norm {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+func updateCommandRow(ctx context.Context, q *sqlc.Queries, cmd domain.Command) (domain.Command, error) {
+	row, err := q.UpdateCommandStatus(ctx, sqlc.UpdateCommandStatusParams{
+		Status:    string(cmd.Status),
+		Message:   cmd.Message,
+		Exception: cmd.Exception,
+		StartedAt: nullTimeStr(cmd.StartedAt),
+		EndedAt:   nullTimeStr(cmd.EndedAt),
+		ID:        cmd.ID,
+	})
+	if err != nil {
+		return domain.Command{}, fmt.Errorf("update command %d status: %w", cmd.ID, err)
+	}
+	return commandFromSQLC(row)
+}
+
+func commandFromSQLC(row sqlc.Command) (domain.Command, error) {
+	queuedAt, err := parseTimestamp(row.QueuedAt)
+	if err != nil {
+		return domain.Command{}, fmt.Errorf("parse queued_at for command %d: %w", row.ID, err)
+	}
+	var startedAt *time.Time
+	if row.StartedAt.Valid && strings.TrimSpace(row.StartedAt.String) != "" {
+		t, err := parseTimestamp(row.StartedAt.String)
+		if err != nil {
+			return domain.Command{}, fmt.Errorf("parse started_at for command %d: %w", row.ID, err)
+		}
+		startedAt = &t
+	}
+	var endedAt *time.Time
+	if row.EndedAt.Valid && strings.TrimSpace(row.EndedAt.String) != "" {
+		t, err := parseTimestamp(row.EndedAt.String)
+		if err != nil {
+			return domain.Command{}, fmt.Errorf("parse ended_at for command %d: %w", row.ID, err)
+		}
+		endedAt = &t
+	}
+	return domain.Command{
+		ID:               row.ID,
+		Name:             row.Name,
+		BodyJSON:         row.BodyJson,
+		Priority:         int(row.Priority),
+		Status:           domain.CommandStatus(row.Status),
+		Trigger:          domain.CommandTrigger(row.TriggerSource),
+		DeduplicationKey: row.DeduplicationKey,
+		Message:          row.Message,
+		Exception:        row.Exception,
+		QueuedAt:         queuedAt,
+		StartedAt:        startedAt,
+		EndedAt:          endedAt,
+	}, nil
+}
+
+func nullTimeStr(t *time.Time) sql.NullString {
+	if t == nil {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: t.UTC().Format(time.RFC3339Nano), Valid: true}
+}
+
+func parseTimestamp(raw string) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t.UTC(), nil
+	}
+	t, err := time.Parse(time.RFC3339, trimmed)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}

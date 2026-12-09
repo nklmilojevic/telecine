@@ -1,0 +1,916 @@
+package sonarrimport_test
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/sonarrimport"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+	_ "modernc.org/sqlite"
+)
+
+func sha256File(t *testing.T, path string) string {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %q: %v", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		t.Fatalf("hash %q: %v", path, err)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func openTempStore(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "telecine.db")
+	st, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st, dbPath
+}
+
+type tableRowCounts struct {
+	RootFolders            int
+	Tags                   int
+	QualityDefinitions     int
+	CustomFormats          int
+	QualityProfiles        int
+	Movies                 int
+	MovieAltTitles         int
+	MovieTags              int
+	MovieFiles             int
+	Series                 int
+	Seasons                int
+	SeriesAltTitles        int
+	SeriesTags             int
+	EpisodeFiles           int
+	Episodes               int
+	SeriesImportExclusions int
+	SeriesBlocklist        int
+	Indexers               int
+	DownloadClients        int
+	Notifications          int
+	Blocklist              int
+	History                int
+}
+
+func snapshotRowCounts(t *testing.T, st *store.Store) tableRowCounts {
+	t.Helper()
+	db := st.ReaderDB()
+	count := func(table string) int {
+		var n int
+		if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		return n
+	}
+	return tableRowCounts{
+		RootFolders:            count("root_folders"),
+		Tags:                   count("tags"),
+		QualityDefinitions:     count("quality_definitions"),
+		CustomFormats:          count("custom_formats"),
+		QualityProfiles:        count("quality_profiles"),
+		Movies:                 count("movies"),
+		MovieAltTitles:         count("movie_alt_titles"),
+		MovieTags:              count("movie_tags"),
+		MovieFiles:             count("movie_files"),
+		Series:                 count("series"),
+		Seasons:                count("seasons"),
+		SeriesAltTitles:        count("series_alt_titles"),
+		SeriesTags:             count("series_tags"),
+		EpisodeFiles:           count("episode_files"),
+		Episodes:               count("episodes"),
+		SeriesImportExclusions: count("series_import_exclusions"),
+		SeriesBlocklist:        count("series_blocklist"),
+		Indexers:               count("indexers"),
+		DownloadClients:        count("download_clients"),
+		Notifications:          count("notifications"),
+		Blocklist:              count("blocklist"),
+		History:                count("history"),
+	}
+}
+
+func buildSyntheticSonarrV4Fixture(t *testing.T) (dbPath string, configXMLPath string, zipPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	dbPath = filepath.Join(dir, "sonarr.db")
+	configXMLPath = filepath.Join(dir, "config.xml")
+	zipPath = filepath.Join(dir, "sonarr_backup_v4.0_test.zip")
+
+	cfgXML := `<Config><ApiKey>sonarr-v4-test-key-0123456789abcdef</ApiKey><Port>8989</Port><UrlBase>/sonarr</UrlBase></Config>`
+	if err := os.WriteFile(configXMLPath, []byte(cfgXML), 0o600); err != nil {
+		t.Fatalf("write config.xml: %v", err)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open synthetic sonarr.db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	ddl := `
+CREATE TABLE RootFolders (Id INTEGER PRIMARY KEY AUTOINCREMENT, Path TEXT NOT NULL);
+CREATE TABLE Tags (Id INTEGER PRIMARY KEY AUTOINCREMENT, Label TEXT NOT NULL);
+CREATE TABLE NamingConfig (
+	Id INTEGER PRIMARY KEY AUTOINCREMENT,
+	RenameEpisodes INTEGER NOT NULL,
+	ReplaceIllegalCharacters INTEGER NOT NULL,
+	ColonReplacementFormat INTEGER NOT NULL,
+	CustomColonReplacementFormat TEXT,
+	MultiEpisodeStyle INTEGER NOT NULL,
+	StandardEpisodeFormat TEXT,
+	DailyEpisodeFormat TEXT,
+	AnimeEpisodeFormat TEXT,
+	SeriesFolderFormat TEXT,
+	SeasonFolderFormat TEXT,
+	SpecialsFolderFormat TEXT
+);
+CREATE TABLE QualityDefinitions (Id INTEGER PRIMARY KEY AUTOINCREMENT, Quality INTEGER NOT NULL, Title TEXT NOT NULL, MinSize NUMERIC, MaxSize NUMERIC, PreferredSize NUMERIC);
+CREATE TABLE CustomFormats (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, Specifications TEXT NOT NULL, IncludeCustomFormatWhenRenaming INTEGER NOT NULL);
+CREATE TABLE QualityProfiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, Cutoff INTEGER NOT NULL, Items TEXT NOT NULL, Language INTEGER, FormatItems TEXT NOT NULL, UpgradeAllowed INTEGER, MinFormatScore INTEGER NOT NULL, CutoffFormatScore INTEGER NOT NULL, MinUpgradeFormatScore INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE ImportListExclusions (Id INTEGER PRIMARY KEY AUTOINCREMENT, TvdbId INTEGER NOT NULL, Title TEXT NOT NULL);
+CREATE TABLE SceneMappings (Id INTEGER PRIMARY KEY AUTOINCREMENT, Title TEXT NOT NULL, SearchTerm TEXT NOT NULL, TvdbId INTEGER NOT NULL, SeasonNumber INTEGER, SceneSeasonNumber INTEGER, Type TEXT);
+CREATE TABLE Series (
+	Id INTEGER PRIMARY KEY AUTOINCREMENT,
+	TvdbId INTEGER NOT NULL,
+	TvRageId INTEGER NOT NULL DEFAULT 0,
+	ImdbId TEXT,
+	TvMazeId INTEGER NOT NULL DEFAULT 0,
+	TmdbId INTEGER NOT NULL DEFAULT 0,
+	Title TEXT NOT NULL,
+	TitleSlug TEXT,
+	CleanTitle TEXT,
+	SortTitle TEXT,
+	Status INTEGER NOT NULL,
+	Overview TEXT,
+	AirTime TEXT,
+	Monitored INTEGER NOT NULL,
+	QualityProfileId INTEGER NOT NULL,
+	SeasonFolder INTEGER NOT NULL,
+	SeriesType INTEGER NOT NULL,
+	Network TEXT,
+	Path TEXT NOT NULL,
+	RootFolderPath TEXT,
+	Year INTEGER NOT NULL,
+	FirstAired DATETIME,
+	LastInfoSync DATETIME,
+	Runtime INTEGER NOT NULL,
+	Images TEXT NOT NULL,
+	Genres TEXT,
+	Tags TEXT,
+	Added DATETIME,
+	Ratings TEXT,
+	Certification TEXT,
+	UseSceneNumbering INTEGER NOT NULL,
+	OriginalLanguage INTEGER NOT NULL DEFAULT 1,
+	Seasons TEXT NOT NULL,
+	AlternateTitles TEXT
+);
+CREATE TABLE EpisodeFiles (
+	Id INTEGER PRIMARY KEY AUTOINCREMENT,
+	SeriesId INTEGER NOT NULL,
+	SeasonNumber INTEGER NOT NULL,
+	RelativePath TEXT NOT NULL,
+	Size INTEGER NOT NULL,
+	DateAdded DATETIME NOT NULL,
+	OriginalFilePath TEXT,
+	SceneName TEXT,
+	ReleaseGroup TEXT,
+	Quality TEXT NOT NULL,
+	Languages TEXT NOT NULL,
+	MediaInfo TEXT,
+	IndexerFlags INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE Episodes (
+	Id INTEGER PRIMARY KEY AUTOINCREMENT,
+	SeriesId INTEGER NOT NULL,
+	TvdbId INTEGER NOT NULL,
+	EpisodeFileId INTEGER NOT NULL DEFAULT 0,
+	SeasonNumber INTEGER NOT NULL,
+	EpisodeNumber INTEGER NOT NULL,
+	AbsoluteEpisodeNumber INTEGER,
+	SceneSeasonNumber INTEGER,
+	SceneEpisodeNumber INTEGER,
+	SceneAbsoluteEpisodeNumber INTEGER,
+	Title TEXT,
+	Overview TEXT,
+	AirDate TEXT,
+	AirDateUtc DATETIME,
+	Runtime INTEGER NOT NULL DEFAULT 0,
+	Monitored INTEGER NOT NULL,
+	FinaleType TEXT
+);
+CREATE TABLE Indexers (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, Implementation TEXT NOT NULL, Settings TEXT, ConfigContract TEXT, EnableRss INTEGER, EnableAutomaticSearch INTEGER, EnableInteractiveSearch INTEGER NOT NULL, Priority INTEGER NOT NULL DEFAULT 25, Tags TEXT);
+CREATE TABLE DownloadClients (Id INTEGER PRIMARY KEY AUTOINCREMENT, Enable INTEGER NOT NULL, Name TEXT NOT NULL, Implementation TEXT NOT NULL, Settings TEXT NOT NULL, ConfigContract TEXT NOT NULL, Priority INTEGER NOT NULL DEFAULT 1, RemoveCompletedDownloads INTEGER NOT NULL DEFAULT 1, RemoveFailedDownloads INTEGER NOT NULL DEFAULT 1, Tags TEXT);
+CREATE TABLE Notifications (
+	Id INTEGER PRIMARY KEY AUTOINCREMENT,
+	Name TEXT NOT NULL,
+	OnGrab INTEGER NOT NULL,
+	OnDownload INTEGER NOT NULL,
+	Settings TEXT NOT NULL,
+	Implementation TEXT NOT NULL,
+	ConfigContract TEXT,
+	OnUpgrade INTEGER,
+	Tags TEXT,
+	OnRename INTEGER NOT NULL,
+	OnSeriesAdd INTEGER NOT NULL DEFAULT 0,
+	OnSeriesDelete INTEGER NOT NULL DEFAULT 0,
+	OnEpisodeFileDelete INTEGER NOT NULL DEFAULT 0,
+	OnEpisodeFileDeleteForUpgrade INTEGER NOT NULL DEFAULT 0,
+	OnHealthIssue INTEGER NOT NULL,
+	IncludeHealthWarnings INTEGER NOT NULL,
+	OnHealthRestored INTEGER NOT NULL DEFAULT 0,
+	OnApplicationUpdate INTEGER NOT NULL DEFAULT 0,
+	OnManualInteractionRequired INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE Blocklist (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, EpisodeIds TEXT NOT NULL, SourceTitle TEXT NOT NULL, Quality TEXT NOT NULL, Date DATETIME NOT NULL, PublishedDate DATETIME, Protocol INTEGER, Indexer TEXT, Message TEXT, TorrentInfoHash TEXT, Languages TEXT NOT NULL, IndexerFlags INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, EpisodeId INTEGER NOT NULL DEFAULT 0, SourceTitle TEXT NOT NULL, Date DATETIME NOT NULL, Quality TEXT NOT NULL, Data TEXT NOT NULL, EventType INTEGER, DownloadId TEXT, Languages TEXT NOT NULL);
+`
+	if _, err := db.Exec(ddl); err != nil {
+		t.Fatalf("exec ddl: %v", err)
+	}
+
+	stmts := []string{
+		`INSERT INTO RootFolders (Id, Path) VALUES (1, '/data/tv/')`,
+		`INSERT INTO Tags (Id, Label) VALUES (10, 'Anime'), (20, 'HDR')`,
+		`INSERT INTO NamingConfig (Id, RenameEpisodes, ReplaceIllegalCharacters, ColonReplacementFormat, CustomColonReplacementFormat, MultiEpisodeStyle, StandardEpisodeFormat, DailyEpisodeFormat, AnimeEpisodeFormat, SeriesFolderFormat, SeasonFolderFormat, SpecialsFolderFormat) VALUES (1, 1, 1, 5, ' - ', 4, '{Series Title} - S{season:00}E{episode:00}', '{Series Title} - {Air-Date}', '{Series Title} - {absolute:000}', '{Series Title} ({Series Year})', 'Season {season:00}', 'Specials')`,
+		`INSERT INTO QualityDefinitions (Id, Quality, Title, MinSize, MaxSize, PreferredSize) VALUES (1, 3, 'WEBDL-1080p', 2.0, 100.0, 95.0)`,
+		`INSERT INTO CustomFormats (Id, Name, Specifications, IncludeCustomFormatWhenRenaming) VALUES (42, 'Sonarr-WEB-1080p', '[{"type":"SourceSpecification","body":{"name":"Web","value":3,"negate":false,"required":true}},{"type":"ResolutionSpecification","body":{"name":"1080p","value":1080,"negate":false,"required":true}},{"type":"ReleaseTitleSpecification","body":{"name":"Subs","value":"Multi","negate":false,"required":false}}]', 1)`,
+		`INSERT INTO QualityProfiles (Id, Name, Cutoff, Items, Language, FormatItems, UpgradeAllowed, MinFormatScore, CutoffFormatScore, MinUpgradeFormatScore) VALUES (7, 'TV-1080p', 3, '[{"quality":3,"items":[],"allowed":true}]', 1, '[{"format":42,"score":100}]', 1, 0, 100, 1)`,
+		`INSERT INTO ImportListExclusions (Id, TvdbId, Title) VALUES (1, 999001, 'Excluded Show')`,
+		`INSERT INTO SceneMappings (Id, Title, SearchTerm, TvdbId, SeasonNumber, SceneSeasonNumber, Type) VALUES (1, 'Frieren Alt', 'frierenalt', 424536, 1, 1, 'Sonarr')`,
+		`INSERT INTO Series (Id, TvdbId, ImdbId, TvMazeId, TmdbId, Title, TitleSlug, CleanTitle, SortTitle, Status, Overview, AirTime, Monitored, QualityProfileId, SeasonFolder, SeriesType, Network, Path, RootFolderPath, Year, FirstAired, LastInfoSync, Runtime, Images, Genres, Tags, Added, Ratings, Certification, UseSceneNumbering, OriginalLanguage, Seasons, AlternateTitles) VALUES (11, 424536, 'tt22248376', 65432, 209867, 'Frieren: Beyond Journey''s End', 'frieren-beyond-journeys-end', 'frierenbeyondjourneysend', 'frieren beyond journeys end', 0, 'An elf mage journeys onward.', '23:00', 1, 7, 1, 2, 'Nippon TV', '/data/tv/Frieren', '/data/tv', 2023, '2023-09-29', '2024-03-25 10:00:00Z', 24, '[{"coverType":"poster","remoteUrl":"https://artworks.thetvdb.com/poster.jpg"}]', '["Animation","Fantasy"]', '[10]', '2023-10-01 00:00:00Z', '{"votes":500,"value":9.1}', 'TV-14', 1, 8, '[{"seasonNumber":0,"monitored":false},{"seasonNumber":1,"monitored":true}]', '[{"title":"Sousou no Frieren","seasonNumber":1}]')`,
+		`INSERT INTO EpisodeFiles (Id, SeriesId, SeasonNumber, RelativePath, Size, DateAdded, OriginalFilePath, SceneName, ReleaseGroup, Quality, Languages, MediaInfo, IndexerFlags) VALUES (88, 11, 1, 'Season 01/Frieren - S01E01.mkv', 987654321, '2024-01-02 12:00:00Z', '/downloads/Frieren.S01E01.1080p.WEB-DL.mkv', 'Frieren.S01E01.1080p.WEB-DL-SubsPlease', 'SubsPlease', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '[8]', '{"schemaRevision":16,"videoFormat":"hevc","videoHdrFormat":"hdr10","width":1920,"height":1080,"runTime":"00:24:00","primaryAudioStream":{"language":"jpn","format":"eac3","profile":"Dolby Digital Plus + Dolby Atmos","channels":6},"audioStreams":[{"language":"jpn","format":"eac3","profile":"Dolby Digital Plus + Dolby Atmos","channels":6}],"subtitleStreams":[{"language":"eng","format":"ass"}]}', 1)`,
+		`INSERT INTO Episodes (Id, SeriesId, TvdbId, EpisodeFileId, SeasonNumber, EpisodeNumber, AbsoluteEpisodeNumber, SceneSeasonNumber, SceneEpisodeNumber, SceneAbsoluteEpisodeNumber, Title, Overview, AirDate, AirDateUtc, Runtime, Monitored, FinaleType) VALUES (101, 11, 9001, 88, 1, 1, 1, 1, 1, 1, 'The Journey''s End', 'Episode 1 overview', '2023-09-29', '2023-09-29 14:00:00Z', 24, 1, ''), (102, 11, 9002, 0, 1, 2, 2, 1, 2, 2, 'It Didn''t Have to Be Magic...', 'Episode 2 overview', '2023-09-29', '2023-09-29 14:30:00Z', 24, 1, 'midseason')`,
+		`INSERT INTO Indexers (Id, Name, Implementation, Settings, ConfigContract, EnableRss, EnableAutomaticSearch, EnableInteractiveSearch, Priority, Tags) VALUES (1, 'TVTorznab', 'Torznab', '{"baseUrl":"http://prowlarr:9696/2/","apiPath":"/api","apiKey":"idx-secret","categories":[5000,5070],"minimumSeeders":2,"seedCriteria":{"seedRatio":1.2,"seedTime":720}}', 'TorznabSettings', 1, 1, 1, 25, '[10]'), (2, 'SkipIdx', 'Rarbg', '{}', 'RarbgSettings', 1, 1, 1, 25, '[]')`,
+		`INSERT INTO DownloadClients (Id, Enable, Name, Implementation, Settings, ConfigContract, Priority, RemoveCompletedDownloads, RemoveFailedDownloads, Tags) VALUES (1, 1, 'qBitTV', 'QBittorrent', '{"host":"qbit","port":8080,"username":"admin","password":"qbit-tv-password","tvCategory":"tv-sonarr","tvImportedCategory":"tv-imported","recentTvPriority":1,"olderTvPriority":0}', 'QBittorrentSettings', 1, 1, 1, '[10]'), (2, 1, 'TransTV', 'Transmission', '{"host":"trans","port":9091,"tvCategory":"sonarr-dl","tvDirectory":"/downloads/tv"}', 'TransmissionSettings', 2, 1, 1, '[]'), (3, 1, 'SkipClient', 'Deluge', '{}', 'DelugeSettings', 3, 1, 1, '[]')`,
+		`INSERT INTO Notifications (Id, Name, OnGrab, OnDownload, Settings, Implementation, ConfigContract, OnUpgrade, Tags, OnRename, OnSeriesAdd, OnSeriesDelete, OnEpisodeFileDelete, OnEpisodeFileDeleteForUpgrade, OnHealthIssue, IncludeHealthWarnings) VALUES (1, 'SonarrDiscord', 1, 1, '{"webHookUrl":"https://discord.com/api/webhooks/99/xyz","username":"Sonarr"}', 'Discord', 'DiscordSettings', 1, '[20]', 1, 1, 1, 1, 1, 0, 0), (2, 'SkipNotif', 1, 0, '{}', 'Pushover', 'PushoverSettings', 0, '[]', 0, 0, 0, 0, 0, 0, 0)`,
+		`INSERT INTO Blocklist (Id, SeriesId, EpisodeIds, SourceTitle, Quality, Date, Protocol, Indexer, TorrentInfoHash, Languages, IndexerFlags) VALUES (1, 11, '[101,102]', 'Frieren.S01E01.BAD', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '2024-01-01 10:00:00Z', 2, 'TVTorznab', 'badhash01', '[8]', 0)`,
+		`INSERT INTO History (Id, SeriesId, EpisodeId, SourceTitle, Date, Quality, Data, EventType, DownloadId, Languages) VALUES (1, 11, 101, 'Frieren.S01E01.1080p', '2024-01-02 11:00:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{"indexer":"TVTorznab"}', 1, 'dl-ep1', '[8]'), (2, 11, 101, 'Frieren.S01E01.1080p', '2024-01-02 12:00:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 3, 'dl-ep1', '[8]'), (3, 11, 101, 'Frieren.S01E01.1080p', '2024-01-02 12:05:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 6, 'dl-ep1', '[8]'), (4, 11, 0, 'Frieren.Series.Rename', '2024-01-02 12:06:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 8, '', '[8]'), (5, 11, 102, 'Frieren.S01E02.Ignored', '2024-01-02 12:07:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 7, '', '[8]')`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("exec %q: %v", s, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close synthetic sonarr.db: %v", err)
+	}
+
+	writeZipFromFiles(t, zipPath, map[string]string{
+		"sonarr.db":  dbPath,
+		"config.xml": configXMLPath,
+	})
+	return dbPath, configXMLPath, zipPath
+}
+
+func writeZipFromFiles(t *testing.T, zipPath string, entries map[string]string) {
+	t.Helper()
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("create zip: %v", err)
+	}
+	zw := zip.NewWriter(zf)
+	for name, src := range entries {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatalf("read %s: %v", src, err)
+		}
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip writer: %v", err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatalf("close zip file: %v", err)
+	}
+}
+
+func TestSonarrV4BackupAndReadOnlySQLiteImportAndRadarrCoexistence(t *testing.T) {
+	dbPath, configXMLPath, zipPath := buildSyntheticSonarrV4Fixture(t)
+
+	// Make sonarr.db read-only on disk to verify zero sidecars and unchanged hash.
+	if err := os.Chmod(dbPath, 0o444); err != nil {
+		t.Fatalf("chmod 0444: %v", err)
+	}
+	beforeHash := sha256File(t, dbPath)
+
+	ctx := context.Background()
+	st, targetDBPath := openTempStore(t)
+	targetCfgPath := filepath.Join(t.TempDir(), "telecine.yaml")
+
+	// Pre-seed Radarr movie data, movie root folder, movie history, movie blocklist, and host setting.
+	nowStr := "2024-01-01T00:00:00Z"
+	if _, err := st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path: "/data/movies", Accessible: 1, MediaType: string(domain.MediaTypeMovie), CreatedAt: nowStr, UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("seed movie root folder: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateTag(ctx, "anime"); err != nil {
+		t.Fatalf("seed tag: %v", err)
+	}
+	movieQP, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "Radarr-1080p", UpgradeAllowed: 1, Cutoff: 7, ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("seed movie quality profile: %v", err)
+	}
+	movie, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 603, Title: "The Matrix", Path: "/data/movies/The Matrix (1999)",
+		RootFolderPath: "/data/movies", QualityProfileID: movieQP.ID, AddedAt: nowStr,
+	})
+	if err != nil {
+		t.Fatalf("seed movie: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie.ID, RelativePath: "The Matrix.mkv", Path: "/data/movies/The Matrix (1999)/The Matrix.mkv",
+		Size: 1000, DateAdded: nowStr, QualityJson: `{"quality":{"id":7},"revision":{"version":1}}`, LanguagesJson: `[]`,
+	}); err != nil {
+		t.Fatalf("seed movie file: %v", err)
+	}
+	if err := st.WriteQueries().AddMovieTag(ctx, sqlc.AddMovieTagParams{MovieID: movie.ID, TagID: 1}); err != nil {
+		t.Fatalf("seed movie tag: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
+		MovieID: sql.NullInt64{Int64: movie.ID, Valid: true}, SourceTitle: "Matrix.Grab",
+		QualityJson: `{}`, LanguagesJson: `[]`, EventType: "grabbed", DownloadID: "m1", DataJson: `{}`, Date: nowStr,
+	}); err != nil {
+		t.Fatalf("seed movie history: %v", err)
+	}
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key: "host", ValueJson: `{"port":7878,"apiKey":"old-key"}`, UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("seed host setting: %v", err)
+	}
+
+	// Run 1 against chmod 0444 sonarr.db.
+	rep1, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:           dbPath,
+		ConfigXML:        configXMLPath,
+		TargetDB:         targetDBPath,
+		TargetConfigPath: targetCfgPath,
+		TargetStore:      st,
+		PreserveAPIKey:   true,
+	})
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if sha256File(t, dbPath) != beforeHash {
+		t.Fatalf("sonarr.db hash changed after import")
+	}
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if _, statErr := os.Stat(sidecar); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected sqlite sidecar %s created", sidecar)
+		}
+	}
+
+	if rep1.Source != "sqlite_db" || !rep1.APIKeyPreserved || rep1.ExtractedAPIKey != "sonarr-v4-test-key-0123456789abcdef" {
+		t.Fatalf("unexpected source/apiKey: %+v", rep1)
+	}
+	if rep1.Counts.RootFolders.Created != 1 || rep1.Counts.Series.Created != 1 ||
+		rep1.Counts.Seasons.Created != 2 || rep1.Counts.EpisodeFiles.Created != 1 ||
+		rep1.Counts.Episodes.Created != 2 || rep1.Counts.ImportExclusions.Created != 1 ||
+		rep1.Counts.Blocklist.Created != 1 || rep1.Counts.History.Created != 4 ||
+		rep1.Counts.NamingConfig.Created != 1 {
+		t.Fatalf("unexpected counts on Run 1: %+v", rep1.Counts)
+	}
+	if len(rep1.SkippedProviders) != 3 {
+		t.Fatalf("expected 3 skipped providers, got %+v", rep1.SkippedProviders)
+	}
+
+	// Verify Radarr data is completely intact.
+	gotMovie, err := st.ReadQueries().GetMovieByTMDBID(ctx, 603)
+	if err != nil || gotMovie.Title != "The Matrix" {
+		t.Fatalf("Radarr movie disturbed: %+v, err=%v", gotMovie, err)
+	}
+	movieRFs, err := st.ReadQueries().ListRootFoldersByMediaType(ctx, string(domain.MediaTypeMovie))
+	if err != nil || len(movieRFs) != 1 || movieRFs[0].Path != "/data/movies" {
+		t.Fatalf("movie root folders disturbed: %+v, err=%v", movieRFs, err)
+	}
+	seriesRFs, err := st.ReadQueries().ListRootFoldersByMediaType(ctx, string(domain.MediaTypeSeries))
+	if err != nil || len(seriesRFs) != 1 || seriesRFs[0].Path != "/data/tv" {
+		t.Fatalf("expected series root folder /data/tv, got %+v, err=%v", seriesRFs, err)
+	}
+	movieHist, err := st.ReadQueries().ListHistoryByMovie(ctx, sql.NullInt64{Int64: movie.ID, Valid: true})
+	if err != nil || len(movieHist) != 1 {
+		t.Fatalf("movie history disturbed: %+v, err=%v", movieHist, err)
+	}
+
+	// Verify tv_naming setting.
+	tvNamingRow, err := st.ReadQueries().GetSetting(ctx, "tv_naming")
+	if err != nil {
+		t.Fatalf("get tv_naming setting: %v", err)
+	}
+	var tvNaming domain.TVNamingConfig
+	if err := json.Unmarshal([]byte(tvNamingRow.ValueJson), &tvNaming); err != nil {
+		t.Fatalf("unmarshal tv_naming: %v", err)
+	}
+	if !tvNaming.RenameEpisodes || tvNaming.ColonReplacementFormat != domain.ColonReplacementStyleCustom ||
+		tvNaming.CustomColonReplacementFormat != " - " || tvNaming.MultiEpisodeStyle != domain.MultiEpisodeStyleRange {
+		t.Fatalf("unexpected tv_naming: %+v", tvNaming)
+	}
+
+	// Verify series, episodes, episode_file_id linking & NULL when 0.
+	gotSeries, err := st.ReadQueries().GetSeriesByTVDBID(ctx, 424536)
+	if err != nil {
+		t.Fatalf("GetSeriesByTVDBID: %v", err)
+	}
+	if gotSeries.SeriesType != string(domain.SeriesTypeAnime) || gotSeries.Status != string(domain.SeriesStatusContinuing) {
+		t.Fatalf("unexpected series type/status: %+v", gotSeries)
+	}
+	eps, err := st.ReadQueries().ListEpisodesBySeries(ctx, gotSeries.ID)
+	if err != nil || len(eps) != 2 {
+		t.Fatalf("expected 2 episodes, got %d (err=%v)", len(eps), err)
+	}
+	if !eps[0].EpisodeFileID.Valid || eps[0].EpisodeFileID.Int64 <= 0 {
+		t.Fatalf("expected episode 1 linked to episode_file_id, got %+v", eps[0].EpisodeFileID)
+	}
+	if eps[1].EpisodeFileID.Valid {
+		t.Fatalf("expected episode 2 episode_file_id to be NULL when 0, got %+v", eps[1].EpisodeFileID)
+	}
+	seriesHist, err := st.ReadQueries().ListHistoryBySeries(ctx, sql.NullInt64{Int64: gotSeries.ID, Valid: true})
+	if err != nil || len(seriesHist) != 4 {
+		t.Fatalf("expected 4 series history rows (eventType 7 skipped), got %d (err=%v)", len(seriesHist), err)
+	}
+	for _, h := range seriesHist {
+		if h.MovieID.Valid {
+			t.Fatalf("expected movie_id NULL on series history, got %+v", h)
+		}
+	}
+
+	// Verify notification triggers mapped from Sonarr trigger columns.
+	notifs, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil || len(notifs) != 1 {
+		t.Fatalf("expected 1 notification, got %d (err=%v)", len(notifs), err)
+	}
+	var tr domain.NotificationTriggers
+	if err := json.Unmarshal([]byte(notifs[0].TriggersJson), &tr); err != nil {
+		t.Fatalf("unmarshal triggers: %v", err)
+	}
+	if !tr.OnMovieAdded || !tr.OnMovieDelete || !tr.OnMovieFileDelete || !tr.OnMovieFileDeleteForUpgrade {
+		t.Fatalf("expected Sonarr triggers mapped onto NotificationTriggers: %+v", tr)
+	}
+
+	// Verify download client TV fields (qBitTV + TransTV).
+	dcs, err := st.ReadQueries().ListDownloadClients(ctx)
+	if err != nil || len(dcs) != 2 {
+		t.Fatalf("expected 2 download clients, got %d (err=%v)", len(dcs), err)
+	}
+	qbSettings, err := domain.UnmarshalDownloadClientSettings(domain.DownloadClientKindQBittorrent, []byte(dcs[0].SettingsJson))
+	if err != nil {
+		t.Fatalf("unmarshal qbit settings: %v", err)
+	}
+	qb, ok := qbSettings.(domain.QBittorrentSettings)
+	if !ok || qb.Category != "tv-sonarr" || qb.PostImportCategory != "tv-imported" || qb.RecentPriority != 1 {
+		t.Fatalf("unexpected qBitTV settings: %+v", qbSettings)
+	}
+	trSettings, err := domain.UnmarshalDownloadClientSettings(domain.DownloadClientKindTransmission, []byte(dcs[1].SettingsJson))
+	if err != nil {
+		t.Fatalf("unmarshal transmission settings: %v", err)
+	}
+	trans, ok := trSettings.(domain.TransmissionSettings)
+	if !ok || trans.Directory != "/downloads/tv" || trans.Category != "sonarr-dl" {
+		t.Fatalf("unexpected TransTV settings: %+v", trSettings)
+	}
+
+	// Verify PreserveAPIKey updated both TargetConfigPath and host setting.
+	savedCfg, err := config.Load(targetCfgPath)
+	if err != nil {
+		t.Fatalf("config.Load TargetConfigPath: %v", err)
+	}
+	if savedCfg.APIKey != "sonarr-v4-test-key-0123456789abcdef" {
+		t.Fatalf("expected TargetConfigPath api_key preserved, got %q", savedCfg.APIKey)
+	}
+	hostRow, err := st.ReadQueries().GetSetting(ctx, "host")
+	if err != nil || !strings.Contains(hostRow.ValueJson, "sonarr-v4-test-key-0123456789abcdef") {
+		t.Fatalf("expected host setting updated with Sonarr API key, got %+v (err=%v)", hostRow, err)
+	}
+
+	// Run 2 via .zip backup (passed via FromDB to test zip auto-detection!): must be 100% idempotent.
+	countsAfter1 := snapshotRowCounts(t, st)
+	rep2, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:      zipPath,
+		TargetStore: st,
+	})
+	if err != nil {
+		t.Fatalf("Run 2 (zip via FromDB) failed: %v", err)
+	}
+	if rep2.Source != "backup_zip" {
+		t.Fatalf("expected source backup_zip on auto-detected zip, got %q", rep2.Source)
+	}
+	countsAfter2 := snapshotRowCounts(t, st)
+	if countsAfter1 != countsAfter2 {
+		t.Fatalf("row counts changed on 2nd run: before=%+v after=%+v", countsAfter1, countsAfter2)
+	}
+	for _, pair := range []struct {
+		name string
+		c    sonarrimport.EntityCounts
+	}{
+		{"series", rep2.Counts.Series},
+		{"seasons", rep2.Counts.Seasons},
+		{"episodes", rep2.Counts.Episodes},
+		{"episodeFiles", rep2.Counts.EpisodeFiles},
+		{"qualityProfiles", rep2.Counts.QualityProfiles},
+		{"customFormats", rep2.Counts.CustomFormats},
+		{"rootFolders", rep2.Counts.RootFolders},
+		{"indexers", rep2.Counts.Indexers},
+		{"downloadClients", rep2.Counts.DownloadClients},
+		{"notifications", rep2.Counts.Notifications},
+		{"tags", rep2.Counts.Tags},
+		{"importExclusions", rep2.Counts.ImportExclusions},
+		{"blocklist", rep2.Counts.Blocklist},
+		{"history", rep2.Counts.History},
+		{"namingConfig", rep2.Counts.NamingConfig},
+	} {
+		if pair.c.Created != 0 || pair.c.Updated != 0 || pair.c.Unchanged != pair.c.Total {
+			t.Fatalf("2nd run %s not idempotent: %+v", pair.name, pair.c)
+		}
+	}
+}
+
+func TestSonarrV3SchemaCompatibilityAndSharedRootFolder(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "sonarr-v3.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open v3 db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Sonarr v3 schema: no CustomFormats table, no TmdbId/OriginalLanguage on Series,
+	// no FinaleType/Runtime on Episodes, Language (int) instead of Languages on EpisodeFiles/History/Blocklist,
+	// QualityProfiles without FormatItems/MinFormatScore/CutoffFormatScore/MinUpgradeFormatScore.
+	ddl := `
+CREATE TABLE RootFolders (Id INTEGER PRIMARY KEY AUTOINCREMENT, Path TEXT NOT NULL);
+CREATE TABLE Tags (Id INTEGER PRIMARY KEY AUTOINCREMENT, Label TEXT NOT NULL);
+CREATE TABLE NamingConfig (Id INTEGER PRIMARY KEY AUTOINCREMENT, RenameEpisodes INTEGER NOT NULL, ReplaceIllegalCharacters INTEGER NOT NULL, ColonReplacementFormat INTEGER NOT NULL, MultiEpisodeStyle INTEGER NOT NULL, StandardEpisodeFormat TEXT, DailyEpisodeFormat TEXT, AnimeEpisodeFormat TEXT, SeriesFolderFormat TEXT, SeasonFolderFormat TEXT);
+CREATE TABLE QualityProfiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, Cutoff INTEGER NOT NULL, Items TEXT NOT NULL, Language INTEGER, UpgradeAllowed INTEGER);
+CREATE TABLE Series (Id INTEGER PRIMARY KEY AUTOINCREMENT, TvdbId INTEGER NOT NULL, ImdbId TEXT, TvMazeId INTEGER NOT NULL DEFAULT 0, Title TEXT NOT NULL, TitleSlug TEXT, CleanTitle TEXT, SortTitle TEXT, Status INTEGER NOT NULL, Overview TEXT, AirTime TEXT, Monitored INTEGER NOT NULL, QualityProfileId INTEGER NOT NULL, SeasonFolder INTEGER NOT NULL, SeriesType INTEGER NOT NULL, Network TEXT, Path TEXT NOT NULL, Year INTEGER NOT NULL, FirstAired DATETIME, LastInfoSync DATETIME, Runtime INTEGER NOT NULL, Images TEXT NOT NULL, Genres TEXT, Tags TEXT, Added DATETIME, Ratings TEXT, Certification TEXT, UseSceneNumbering INTEGER NOT NULL, Seasons TEXT NOT NULL);
+CREATE TABLE EpisodeFiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, SeasonNumber INTEGER NOT NULL, RelativePath TEXT NOT NULL, Size INTEGER NOT NULL, DateAdded DATETIME NOT NULL, OriginalFilePath TEXT, SceneName TEXT, ReleaseGroup TEXT, Quality TEXT NOT NULL, Language INTEGER NOT NULL, MediaInfo TEXT);
+CREATE TABLE Episodes (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, TvdbId INTEGER NOT NULL, EpisodeFileId INTEGER NOT NULL DEFAULT 0, SeasonNumber INTEGER NOT NULL, EpisodeNumber INTEGER NOT NULL, AbsoluteEpisodeNumber INTEGER, Title TEXT, Overview TEXT, AirDate TEXT, AirDateUtc DATETIME, Monitored INTEGER NOT NULL);
+CREATE TABLE Blocklist (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, EpisodeIds TEXT NOT NULL, SourceTitle TEXT NOT NULL, Quality TEXT NOT NULL, Date DATETIME NOT NULL, Protocol INTEGER, Indexer TEXT, Message TEXT, TorrentInfoHash TEXT, Language INTEGER NOT NULL);
+CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, EpisodeId INTEGER NOT NULL DEFAULT 0, SourceTitle TEXT NOT NULL, Date DATETIME NOT NULL, Quality TEXT NOT NULL, Data TEXT NOT NULL, EventType INTEGER, DownloadId TEXT, Language INTEGER NOT NULL);
+`
+	if _, err := db.Exec(ddl); err != nil {
+		t.Fatalf("exec v3 ddl: %v", err)
+	}
+	stmts := []string{
+		`INSERT INTO RootFolders (Id, Path) VALUES (1, '/shared/media')`,
+		`INSERT INTO QualityProfiles (Id, Name, Cutoff, Items, Language, UpgradeAllowed) VALUES (1, 'V3-HD', 4, '[{"quality":4,"items":[],"allowed":true}]', 1, 1)`,
+		`INSERT INTO NamingConfig (Id, RenameEpisodes, ReplaceIllegalCharacters, ColonReplacementFormat, MultiEpisodeStyle, StandardEpisodeFormat, SeriesFolderFormat, SeasonFolderFormat) VALUES (1, 0, 1, 1, 0, '{Series Title} - S{season:00}E{episode:00}', '{Series Title}', 'Season {season}')`,
+		`INSERT INTO Series (Id, TvdbId, ImdbId, TvMazeId, Title, TitleSlug, CleanTitle, SortTitle, Status, Overview, AirTime, Monitored, QualityProfileId, SeasonFolder, SeriesType, Network, Path, Year, Runtime, Images, Genres, Tags, Added, Ratings, Certification, UseSceneNumbering, Seasons) VALUES (1, 81189, 'tt0903747', 169, 'Breaking Bad', 'breaking-bad', 'breakingbad', 'breaking bad', 1, 'Chemistry teacher', '21:00', 1, 1, 1, 0, 'AMC', '/shared/media/Breaking Bad', 2008, 45, '[]', '["Drama"]', '[]', '2020-01-01 00:00:00Z', '{"votes":1000,"value":9.5}', 'TV-MA', 0, '[{"seasonNumber":1,"monitored":true}]')`,
+		`INSERT INTO EpisodeFiles (Id, SeriesId, SeasonNumber, RelativePath, Size, DateAdded, Quality, Language) VALUES (5, 1, 1, 'Season 1/Breaking Bad - S01E01.mkv', 500000, '2020-01-02 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', 1)`,
+		`INSERT INTO Episodes (Id, SeriesId, TvdbId, EpisodeFileId, SeasonNumber, EpisodeNumber, Title, AirDate, AirDateUtc, Monitored) VALUES (10, 1, 349232, 5, 1, 1, 'Pilot', '2008-01-20', '2008-01-21 02:00:00Z', 1)`,
+		`INSERT INTO Blocklist (Id, SeriesId, EpisodeIds, SourceTitle, Quality, Date, Protocol, Indexer, TorrentInfoHash, Language) VALUES (1, 1, '[10]', 'BB.S01E01.BAD', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', '2020-01-03 00:00:00Z', 1, 'UsenetIdx', '', 1)`,
+		`INSERT INTO History (Id, SeriesId, EpisodeId, SourceTitle, Date, Quality, Data, EventType, DownloadId, Language) VALUES (1, 1, 10, 'BB.S01E01.HDTV', '2020-01-02 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 2, 'dl-v3', 1), (2, 1, 10, 'BB.S01E01.DEL', '2020-01-04 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 5, '', 1)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("exec v3 %q: %v", s, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close v3 db: %v", err)
+	}
+
+	ctx := context.Background()
+	st, _ := openTempStore(t)
+
+	// Pre-seed a movie root folder at the exact same path '/shared/media' to prove UNIQUE(path) never fails.
+	if _, err := st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path: "/shared/media", Accessible: 1, MediaType: string(domain.MediaTypeMovie), CreatedAt: "2024-01-01T00:00:00Z", UpdatedAt: "2024-01-01T00:00:00Z",
+	}); err != nil {
+		t.Fatalf("seed shared root folder: %v", err)
+	}
+
+	rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:      dbPath,
+		TargetStore: st,
+	})
+	if err != nil {
+		t.Fatalf("Sonarr v3 Run failed: %v", err)
+	}
+	if rep.Counts.RootFolders.Unchanged != 1 || rep.Counts.RootFolders.Created != 0 {
+		t.Fatalf("expected shared root folder unchanged (no UNIQUE violation), got %+v", rep.Counts.RootFolders)
+	}
+	if rep.Counts.Series.Created != 1 || rep.Counts.EpisodeFiles.Created != 1 || rep.Counts.Episodes.Created != 1 || rep.Counts.History.Created != 2 {
+		t.Fatalf("unexpected v3 counts: %+v", rep.Counts)
+	}
+
+	s, err := st.ReadQueries().GetSeriesByTVDBID(ctx, 81189)
+	if err != nil || s.Status != string(domain.SeriesStatusEnded) || s.SeriesType != string(domain.SeriesTypeStandard) {
+		t.Fatalf("unexpected v3 series: %+v, err=%v", s, err)
+	}
+	ef, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, s.ID)
+	if err != nil || len(ef) != 1 || !strings.Contains(ef[0].LanguagesJson, `"English"`) {
+		t.Fatalf("expected v3 single Language mapped to English, got %+v (err=%v)", ef, err)
+	}
+}
+
+func TestZipSlipAndMagicBytesDetection(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Zip-slip traversal rejected.
+	for _, badName := range []string{"../../etc/passwd", "/abs/sonarr.db", `dir\sonarr.db`} {
+		badZip := filepath.Join(dir, "bad.zip")
+		zf, err := os.Create(badZip)
+		if err != nil {
+			t.Fatalf("create bad zip: %v", err)
+		}
+		zw := zip.NewWriter(zf)
+		w, err := zw.Create(badName)
+		if err != nil {
+			t.Fatalf("create entry %q: %v", badName, err)
+		}
+		_, _ = w.Write([]byte("evil"))
+		_ = zw.Close()
+		_ = zf.Close()
+
+		if _, err := sonarrimport.ReadBackupZip(context.Background(), badZip, ""); err == nil {
+			t.Fatalf("expected zip-slip entry %q to be rejected", badName)
+		}
+	}
+
+	// 2. Zip magic bytes auto-detection even without .zip extension.
+	_, _, validZip := buildSyntheticSonarrV4Fixture(t)
+	noExtZip := filepath.Join(dir, "backup-archive.bin")
+	data, err := os.ReadFile(validZip)
+	if err != nil {
+		t.Fatalf("read valid zip: %v", err)
+	}
+	if err := os.WriteFile(noExtZip, data, 0o600); err != nil {
+		t.Fatalf("write magic-bytes zip: %v", err)
+	}
+	snap, err := sonarrimport.ReadSQLiteDB(context.Background(), noExtZip, "")
+	if err != nil {
+		t.Fatalf("ReadSQLiteDB auto-detect zip magic failed: %v", err)
+	}
+	if snap.Source != "backup_zip" || len(snap.Series) != 1 {
+		t.Fatalf("unexpected magic-byte zip snapshot: source=%q series=%d", snap.Source, len(snap.Series))
+	}
+}
+
+func TestLiveAPIImportMaskedSecretsAndKindMismatchAndDryRun(t *testing.T) {
+	const testKey = "live-sonarr-secret-key-999"
+	customHTTPClient := &http.Client{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized for key " + testKey))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/rootfolder":
+			_, _ = w.Write([]byte(`[{"id":1,"path":"/tv","accessible":true}]`))
+		case "/api/v3/tag":
+			_, _ = w.Write([]byte(`[{"id":5,"label":"4k"}]`))
+		case "/api/v3/customformat":
+			// Simulate Sonarr v3 returning 404 for customformat.
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/v3/qualityprofile":
+			_, _ = w.Write([]byte(`[{"id":3,"name":"HDTV-1080p","upgradeAllowed":true,"cutoff":9,"items":[{"quality":{"id":9,"name":"HDTV-1080p"},"items":[],"allowed":true}],"language":{"id":1,"name":"English"}}]`))
+		case "/api/v3/config/naming":
+			_, _ = w.Write([]byte(`{"renameEpisodes":true,"replaceIllegalCharacters":true,"colonReplacementFormat":"smart","multiEpisodeStyle":"extend","standardEpisodeFormat":"{Series Title} - S{season:00}E{episode:00}","seriesFolderFormat":"{Series Title}","seasonFolderFormat":"Season {season:00}"}`))
+		case "/api/v3/config/host":
+			_, _ = w.Write([]byte(`{"apiKey":"` + testKey + `"}`))
+		case "/api/v3/indexer":
+			_, _ = w.Write([]byte(`[
+				{"id":1,"name":"ExistingIdx","implementation":"Torznab","configContract":"TorznabSettings","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":15,"tags":[5],"fields":[{"name":"baseUrl","value":"http://prowlarr:9696/1/"},{"name":"apiKey","value":"********"}]},
+				{"id":2,"name":"BrandNewIdx","implementation":"Newznab","configContract":"NewznabSettings","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":false,"priority":25,"tags":[],"fields":[{"name":"baseUrl","value":"https://nzb.example.com"},{"name":"apiKey","value":"********"}]},
+				{"id":3,"name":"MismatchIdx","implementation":"Torznab","configContract":"TorznabSettings","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":25,"tags":[],"fields":[{"name":"baseUrl","value":"http://example.com"},{"name":"apiKey","value":"abc"}]}
+			]`))
+		case "/api/v3/downloadclient":
+			_, _ = w.Write([]byte(`[
+				{"id":1,"name":"qBitTV","implementation":"QBittorrent","configContract":"QBittorrentSettings","enable":true,"priority":1,"removeCompletedDownloads":true,"removeFailedDownloads":true,"tags":[],"fields":[{"name":"host","value":"qbit"},{"name":"port","value":8080},{"name":"password","value":"********"},{"name":"tvCategory","value":"tv-sonarr"}]}
+			]`))
+		case "/api/v3/notification":
+			_, _ = w.Write([]byte(`[
+				{"id":1,"name":"MyPlex","implementation":"PlexServer","configContract":"PlexServerSettings","onDownload":true,"onSeriesAdd":true,"tags":[],"fields":[{"name":"host","value":"plex"},{"name":"port","value":32400},{"name":"authToken","value":"********"}]}
+			]`))
+		case "/api/v3/series":
+			_, _ = w.Write([]byte(`[{"id":11,"tvdbId":121361,"imdbId":"tt0944947","title":"Game of Thrones","year":2011,"runtime":60,"status":"ended","seriesType":"standard","monitored":true,"seasonFolder":true,"path":"/tv/Game of Thrones","rootFolderPath":"/tv","qualityProfileId":3,"genres":["Drama"],"tags":[5],"added":"2024-01-01T00:00:00Z","seasons":[{"seasonNumber":1,"monitored":true}]}]`))
+		case "/api/v3/episode":
+			_, _ = w.Write([]byte(`[{"id":201,"seriesId":11,"tvdbId":3254641,"episodeFileId":301,"seasonNumber":1,"episodeNumber":1,"title":"Winter Is Coming","airDate":"2011-04-17","airDateUtc":"2011-04-18T01:00:00Z","runtime":60,"monitored":true}]`))
+		case "/api/v3/episodefile":
+			_, _ = w.Write([]byte(`[{"id":301,"seriesId":11,"seasonNumber":1,"relativePath":"Season 01/S01E01.mkv","path":"/tv/Game of Thrones/Season 01/S01E01.mkv","size":4000000,"dateAdded":"2024-01-02T00:00:00Z","language":{"id":1,"name":"English"},"quality":{"quality":{"id":9,"name":"HDTV-1080p"},"revision":{"version":1,"real":0,"isRepack":false}}}]`))
+		case "/api/v3/importlistexclusion":
+			_, _ = w.Write([]byte(`[{"id":1,"tvdbId":555,"title":"Excluded Live"}]`))
+		case "/api/v3/blocklist":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":1,"records":[{"id":1,"seriesId":11,"episodeIds":[201],"sourceTitle":"GoT.S01E01.BAD","languages":[{"id":1,"name":"English"}],"quality":{"quality":{"id":9,"name":"HDTV-1080p"},"revision":{"version":1,"real":0,"isRepack":false}},"date":"2024-01-03T00:00:00Z","protocol":"torrent","indexer":"ExistingIdx"}]}`))
+		case "/api/v3/history":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":1,"records":[{"id":1,"seriesId":11,"episodeId":201,"sourceTitle":"GoT.S01E01.HDTV","language":{"id":1,"name":"English"},"quality":{"quality":{"id":9,"name":"HDTV-1080p"},"revision":{"version":1,"real":0,"isRepack":false}},"date":"2024-01-02T00:00:00Z","downloadId":"dl-got","eventType":"grabbed","data":{"indexer":"ExistingIdx"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	redactor := config.NewRedactor(testKey)
+
+	// 1. DryRun against non-existent TargetDB must not create TargetDB or TargetConfigPath.
+	dryDir := t.TempDir()
+	dryTargetDB := filepath.Join(dryDir, "should-not-exist.db")
+	dryTargetCfg := filepath.Join(dryDir, "should-not-exist.yaml")
+	dryRep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromURL:          srv.URL,
+		FromAPIKey:       testKey,
+		TargetDB:         dryTargetDB,
+		TargetConfigPath: dryTargetCfg,
+		PreserveAPIKey:   true,
+		DryRun:           true,
+		HTTPClient:       customHTTPClient,
+		Redactor:         redactor,
+	})
+	if err != nil {
+		t.Fatalf("DryRun Run failed: %v", err)
+	}
+	if !dryRep.DryRun || dryRep.APIKeyPreserved || dryRep.Counts.Series.Created != 1 || dryRep.Counts.Episodes.Created != 1 {
+		t.Fatalf("unexpected DryRun report: %+v", dryRep)
+	}
+	if _, statErr := os.Stat(dryTargetDB); !os.IsNotExist(statErr) {
+		t.Fatalf("DryRun created TargetDB %s", dryTargetDB)
+	}
+	if _, statErr := os.Stat(dryTargetCfg); !os.IsNotExist(statErr) {
+		t.Fatalf("DryRun created TargetConfigPath %s", dryTargetCfg)
+	}
+
+	// 2. Real live import onto a store that already has:
+	//    - ExistingIdx (same kind=torznab, real apiKey="real-existing-idx-key", priority=25 -> will update priority to 15 while keeping real-existing-idx-key!)
+	//    - MismatchIdx (kind=newznab vs incoming torznab -> must skip with warning instead of clobbering!)
+	st, _ := openTempStore(t)
+	if _, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+		Kind: string(domain.IndexerKindTorznab), Name: "ExistingIdx", Enabled: 1,
+		EnableRss: 1, EnableAutomaticSearch: 1, EnableInteractiveSearch: 1, Priority: 25,
+		SettingsJson: `{"baseUrl":"http://prowlarr:9696/1/","apiPath":"/api","apiKey":"real-existing-idx-key","categories":[5000,5030,5040],"minimumSeeders":1}`,
+		TagsJson:     `[]`,
+	}); err != nil {
+		t.Fatalf("seed ExistingIdx: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+		Kind: string(domain.IndexerKindNewznab), Name: "MismatchIdx", Enabled: 1,
+		EnableRss: 1, EnableAutomaticSearch: 1, EnableInteractiveSearch: 1, Priority: 25,
+		SettingsJson: `{"baseUrl":"http://keep-me","apiPath":"/api","apiKey":"keep-my-key","categories":[5000]}`,
+		TagsJson:     `[]`,
+	}); err != nil {
+		t.Fatalf("seed MismatchIdx: %v", err)
+	}
+
+	rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromURL:        srv.URL,
+		FromAPIKey:     testKey,
+		TargetStore:    st,
+		PreserveAPIKey: true,
+		HTTPClient:     customHTTPClient,
+		Redactor:       redactor,
+	})
+	if err != nil {
+		t.Fatalf("live Run failed: %v", err)
+	}
+
+	if rep.Counts.Indexers.Updated != 1 || rep.Counts.Indexers.Created != 1 || rep.Counts.Indexers.Skipped != 1 {
+		t.Fatalf("unexpected indexer counts (expected 1 updated, 1 created, 1 skipped): %+v", rep.Counts.Indexers)
+	}
+	if len(rep.MaskedSecretFields) != 4 {
+		t.Fatalf("expected 4 masked secret providers, got %+v", rep.MaskedSecretFields)
+	}
+	var maskedNames []string
+	for _, m := range rep.MaskedSecretFields {
+		maskedNames = append(maskedNames, m.Name+":"+strings.Join(m.MaskedFields, ","))
+	}
+	slices.Sort(maskedNames)
+	wantMasked := []string{"BrandNewIdx:apiKey", "ExistingIdx:apiKey", "MyPlex:authToken", "qBitTV:password"}
+	if !slices.Equal(maskedNames, wantMasked) {
+		t.Fatalf("maskedNames = %v, want %v", maskedNames, wantMasked)
+	}
+
+	// Verify ExistingIdx kept real-existing-idx-key, BrandNewIdx scrubbed ******** to "", MismatchIdx kept newznab.
+	idxs, err := st.ReadQueries().ListIndexers(ctx)
+	if err != nil {
+		t.Fatalf("ListIndexers: %v", err)
+	}
+	idxByName := make(map[string]sqlc.Indexer, len(idxs))
+	for _, idx := range idxs {
+		idxByName[idx.Name] = idx
+	}
+	existingSettings, err := domain.UnmarshalIndexerSettings(domain.IndexerKindTorznab, []byte(idxByName["ExistingIdx"].SettingsJson))
+	if err != nil {
+		t.Fatalf("unmarshal ExistingIdx: %v", err)
+	}
+	if ts, ok := existingSettings.(domain.TorznabSettings); !ok || ts.APIKey != "real-existing-idx-key" {
+		t.Fatalf("expected ExistingIdx real secret preserved, got %+v", existingSettings)
+	}
+	newSettings, err := domain.UnmarshalIndexerSettings(domain.IndexerKindNewznab, []byte(idxByName["BrandNewIdx"].SettingsJson))
+	if err != nil {
+		t.Fatalf("unmarshal BrandNewIdx: %v", err)
+	}
+	if ns, ok := newSettings.(domain.NewznabSettings); !ok || ns.APIKey != "" {
+		t.Fatalf("expected BrandNewIdx masked secret scrubbed to empty string, got %+v", newSettings)
+	}
+	if idxByName["MismatchIdx"].Kind != string(domain.IndexerKindNewznab) {
+		t.Fatalf("expected MismatchIdx kind preserved as newznab, got %q", idxByName["MismatchIdx"].Kind)
+	}
+
+	// Verify warnings include masked credentials and kind mismatch, and FormatReportText renders cleanly.
+	txt := sonarrimport.FormatReportText(*rep)
+	for _, want := range []string{"Sonarr import complete", "BrandNewIdx", "ExistingIdx", "MismatchIdx"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("expected %q in FormatReportText:\n%s", want, txt)
+		}
+	}
+
+	// Re-run live API import: ExistingIdx must now be Unchanged (and still keep real-existing-idx-key!).
+	rep2, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromURL:     srv.URL,
+		FromAPIKey:  testKey,
+		TargetStore: st,
+		HTTPClient:  customHTTPClient,
+		Redactor:    redactor,
+	})
+	if err != nil {
+		t.Fatalf("2nd live Run failed: %v", err)
+	}
+	if rep2.Counts.Indexers.Unchanged != 2 || rep2.Counts.Indexers.Skipped != 1 || rep2.Counts.Indexers.Updated != 0 {
+		t.Fatalf("expected 2nd live run indexers unchanged=2 skipped=1 updated=0, got %+v", rep2.Counts.Indexers)
+	}
+
+	// 3. Verify Redactor scrubs API key from live API error messages.
+	_, err = sonarrimport.Run(ctx, sonarrimport.Options{
+		FromURL:     srv.URL,
+		FromAPIKey:  "wrong-key-should-be-redacted",
+		TargetStore: st,
+		Redactor:    config.NewRedactor("wrong-key-should-be-redacted"),
+	})
+	if err == nil {
+		t.Fatal("expected error for wrong API key")
+	}
+	if strings.Contains(err.Error(), "wrong-key-should-be-redacted") {
+		t.Fatalf("API key leaked in error: %v", err)
+	}
+}
+
+func TestRealSonarrBackupZipImport(t *testing.T) {
+	zipPath := strings.TrimSpace(os.Getenv("TELECINE_REAL_SONARR_BACKUP_ZIP"))
+	if zipPath == "" {
+		t.Skip("set TELECINE_REAL_SONARR_BACKUP_ZIP to run against a real Sonarr backup archive")
+	}
+
+	ctx := context.Background()
+	targetDB := filepath.Join(t.TempDir(), "telecine.db")
+
+	rep1, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:   zipPath,
+		TargetDB: targetDB,
+	})
+	if err != nil {
+		t.Fatalf("1st Run failed: %v", err)
+	}
+	t.Logf("1st Run report:\n%s", sonarrimport.FormatReportText(*rep1))
+
+	rep2, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:   zipPath,
+		TargetDB: targetDB,
+	})
+	if err != nil {
+		t.Fatalf("2nd Run (idempotency) failed: %v", err)
+	}
+	t.Logf("2nd Run report:\n%s", sonarrimport.FormatReportText(*rep2))
+
+	if rep2.Counts.Series.Created != 0 {
+		t.Fatalf("expected 0 duplicate series on 2nd run, got %d", rep2.Counts.Series.Created)
+	}
+	if rep2.Counts.Episodes.Created != 0 {
+		t.Fatalf("expected 0 duplicate episodes on 2nd run, got %d", rep2.Counts.Episodes.Created)
+	}
+	if rep2.Counts.EpisodeFiles.Created != 0 {
+		t.Fatalf("expected 0 duplicate episode files on 2nd run, got %d", rep2.Counts.EpisodeFiles.Created)
+	}
+}

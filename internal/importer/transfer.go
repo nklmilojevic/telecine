@@ -1,0 +1,256 @@
+package importer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+const (
+	// TempFileSuffix marks in-progress atomic writes so crashed transfers can be cleaned up safely.
+	TempFileSuffix = ".telecine.tmp"
+)
+
+var (
+	// ErrDestinationExists indicates an unexpected non-matching file already occupies the destination path.
+	ErrDestinationExists = errors.New("destination file already exists")
+)
+
+// TransferMode selects how a media file is placed at its destination.
+type TransferMode string
+
+const (
+	TransferModeHardlink TransferMode = "hardlink"
+	TransferModeCopy     TransferMode = "copy"
+	TransferModeMove     TransferMode = "move"
+)
+
+// TransferHooks allows tests to inject link/rename behavior (e.g. deterministic EXDEV simulation).
+type TransferHooks struct {
+	Link   func(oldname, newname string) error
+	Rename func(oldpath, newpath string) error
+}
+
+func (h TransferHooks) linkFn() func(oldname, newname string) error {
+	if h.Link != nil {
+		return h.Link
+	}
+	return os.Link
+}
+
+func (h TransferHooks) renameFn() func(oldpath, newpath string) error {
+	if h.Rename != nil {
+		return h.Rename
+	}
+	return os.Rename
+}
+
+// TransferResult summarizes the outcome of a TransferFile operation.
+type TransferResult struct {
+	ModeUsed       TransferMode
+	AlreadyPresent bool
+	FallbackCopied bool
+}
+
+// SameFile reports whether src and dst exist on disk and share the same inode and size.
+func SameFile(src, dst string) (bool, error) {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return false, err
+	}
+	dstInfo, err := os.Stat(dst)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return os.SameFile(srcInfo, dstInfo) && srcInfo.Size() == dstInfo.Size(), nil
+}
+
+// TransferFile places src at dst atomically according to mode, converging idempotently
+// when dst already matches src's inode and size.
+func TransferFile(ctx context.Context, src, dst string, mode TransferMode, hooks TransferHooks) (TransferResult, error) {
+	if err := ctx.Err(); err != nil {
+		return TransferResult{}, err
+	}
+
+	same, err := SameFile(src, dst)
+	if err != nil {
+		return TransferResult{}, err
+	}
+	if same {
+		return TransferResult{ModeUsed: mode, AlreadyPresent: true}, nil
+	}
+
+	if _, err := os.Lstat(dst); err == nil {
+		return TransferResult{}, fmt.Errorf("%w: %q", ErrDestinationExists, dst)
+	} else if !os.IsNotExist(err) {
+		return TransferResult{}, fmt.Errorf("stat destination %q: %w", dst, err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return TransferResult{}, fmt.Errorf("create destination directory: %w", err)
+	}
+
+	// Remove any leftover temp file at dst + TempFileSuffix from a prior crashed attempt.
+	dstTmp := dst + TempFileSuffix
+	_ = os.Remove(dstTmp)
+
+	linkFn := hooks.linkFn()
+	renameFn := hooks.renameFn()
+
+	switch mode {
+	case TransferModeHardlink:
+		if err := linkFn(src, dstTmp); err == nil {
+			if err := renameFn(dstTmp, dst); err != nil {
+				_ = os.Remove(dstTmp)
+				return TransferResult{}, fmt.Errorf("rename hardlink temp file: %w", err)
+			}
+			return TransferResult{ModeUsed: TransferModeHardlink}, nil
+		} else if !isEXDEV(err) {
+			return TransferResult{}, fmt.Errorf("hardlink %q -> %q: %w", src, dstTmp, err)
+		}
+		if err := copyAtomic(ctx, src, dst, renameFn); err != nil {
+			return TransferResult{}, err
+		}
+		return TransferResult{ModeUsed: TransferModeCopy, FallbackCopied: true}, nil
+
+	case TransferModeCopy:
+		if err := copyAtomic(ctx, src, dst, renameFn); err != nil {
+			return TransferResult{}, err
+		}
+		return TransferResult{ModeUsed: TransferModeCopy}, nil
+
+	case TransferModeMove:
+		if err := renameFn(src, dst); err == nil {
+			return TransferResult{ModeUsed: TransferModeMove}, nil
+		} else if !isEXDEV(err) {
+			return TransferResult{}, fmt.Errorf("move %q -> %q: %w", src, dst, err)
+		}
+		if err := copyAtomic(ctx, src, dst, renameFn); err != nil {
+			return TransferResult{}, err
+		}
+		if err := os.Remove(src); err != nil {
+			return TransferResult{}, fmt.Errorf("remove source %q after cross-device copy: %w", src, err)
+		}
+		return TransferResult{ModeUsed: TransferModeCopy, FallbackCopied: true}, nil
+
+	default:
+		return TransferResult{}, fmt.Errorf("unknown transfer mode %q", mode)
+	}
+}
+
+func copyAtomic(ctx context.Context, src, dst string, renameFn func(oldpath, newpath string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open source %q: %w", src, err)
+	}
+	defer func() {
+		_ = in.Close()
+	}()
+
+	dstTmp := dst + TempFileSuffix
+	out, err := os.OpenFile(dstTmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("create temp file %q: %w", dstTmp, err)
+	}
+
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = out.Close()
+			_ = os.Remove(dstTmp)
+		}
+	}()
+
+	buf := make([]byte, 1<<20)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, readErr := in.Read(buf)
+		if n > 0 {
+			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
+				return fmt.Errorf("write temp file %q: %w", dstTmp, writeErr)
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return fmt.Errorf("read source %q: %w", src, readErr)
+		}
+	}
+
+	if err := out.Sync(); err != nil {
+		return fmt.Errorf("sync temp file %q: %w", dstTmp, err)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("close temp file %q: %w", dstTmp, err)
+	}
+	if err := renameFn(dstTmp, dst); err != nil {
+		return fmt.Errorf("rename temp file %q -> %q: %w", dstTmp, dst, err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func isEXDEV(err error) bool {
+	return errors.Is(err, syscall.EXDEV)
+}
+
+// CleanupStaleTempFiles walks dirs and deletes leftover *.telecine.tmp files from prior crashes.
+func CleanupStaleTempFiles(ctx context.Context, dirs []string) ([]string, error) {
+	var removed []string
+	seen := make(map[string]struct{})
+
+	for _, dir := range dirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return removed, fmt.Errorf("stat cleanup dir %q: %w", dir, err)
+		}
+
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), TempFileSuffix) {
+				cleaned := filepath.Clean(p)
+				if _, dup := seen[cleaned]; dup {
+					return nil
+				}
+				if err := os.Remove(cleaned); err != nil && !os.IsNotExist(err) {
+					return fmt.Errorf("remove stale temp file %q: %w", cleaned, err)
+				}
+				seen[cleaned] = struct{}{}
+				removed = append(removed, cleaned)
+			}
+			return nil
+		})
+		if err != nil {
+			return removed, err
+		}
+	}
+
+	return removed, nil
+}

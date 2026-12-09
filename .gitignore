@@ -1,0 +1,12 @@
+/bin/
+/telecine
+*.db
+*.db-shm
+*.db-wal
+*.telecine.tmp
+.audit/
+decisions.tsv
+web/node_modules/
+web/.svelte-kit/
+web/dist/
+test/e2e/.tmp/

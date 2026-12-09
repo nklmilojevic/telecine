@@ -1,0 +1,1 @@
+import"./BB2cS9Fw.js";import{s as t,r as c}from"./CL1HUXsf.js";import{I as a}from"./DfVzM4qg.js";const e={name:"circle-x",size:24,node:[["circle",{cx:"12",cy:"12",r:"10"}],["path",{d:"m15 9-6 6"}],["path",{d:"m9 9 6 6"}]],aliases:["x-circle"]};e.node;var p=new Set(["$$slots","$$events","$$legacy"]);function m(r,s){let o=c(s,p);a(r,t(()=>o,{get icon(){return e}}))}export{m as C};

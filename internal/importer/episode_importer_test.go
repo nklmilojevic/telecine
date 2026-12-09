@@ -1,0 +1,993 @@
+package importer_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/mediainfo"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+type tvTestEnv struct {
+	store       *store.Store
+	tvRoot      string
+	downloadDir string
+	recycleDir  string
+	qualityProf sqlc.QualityProfile
+	series      domain.Series
+	episodes    []domain.Episode
+	now         time.Time
+}
+
+func setupTVTestEnv(t *testing.T) *tvTestEnv {
+	t.Helper()
+	ctx := context.Background()
+	base := t.TempDir()
+	dbPath := filepath.Join(base, "telecine.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+
+	tvRoot := filepath.Join(base, "tv")
+	downloadDir := filepath.Join(base, "downloads")
+	recycleDir := filepath.Join(base, "recycle")
+	for _, d := range []string{tvRoot, downloadDir, recycleDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", d, err)
+		}
+	}
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339Nano)
+
+	if _, err := st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path:       tvRoot,
+		Accessible: 1,
+		MediaType:  string(domain.MediaTypeSeries),
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolderWithMediaType: %v", err)
+	}
+
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "WEB-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         int64(domain.QualityBluray1080p.ID),
+		ItemsJson:      "[]",
+		LanguageID:     int64(domain.LanguageEnglish.ID),
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	seriesDir := filepath.Join(tvRoot, "Severance")
+	if err := os.MkdirAll(seriesDir, 0o750); err != nil {
+		t.Fatalf("mkdir seriesDir: %v", err)
+	}
+
+	serRow, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:             371980,
+		TmdbID:             95396,
+		ImdbID:             "tt11280740",
+		Title:              "Severance",
+		OriginalTitle:      "Severance",
+		SortTitle:          "severance",
+		CleanTitle:         "severance",
+		TitleSlug:          "severance",
+		Year:               2022,
+		Runtime:            50,
+		Status:             string(domain.SeriesStatusContinuing),
+		SeriesType:         string(domain.SeriesTypeStandard),
+		Monitored:          1,
+		SeasonFolder:       1,
+		Path:               seriesDir,
+		RootFolderPath:     tvRoot,
+		QualityProfileID:   qp.ID,
+		OriginalLanguageID: int64(domain.LanguageEnglish.ID),
+		GenresJson:         "[]",
+		RatingsJson:        "{}",
+		ImagesJson:         "[]",
+		AddedAt:            nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+
+	epSpecs := []struct {
+		num   int
+		tvdb  int64
+		title string
+		date  string
+	}{
+		{1, 8001, "Good News About Hell", "2022-02-18"},
+		{2, 8002, "Half Loop", "2022-02-18"},
+		{3, 8003, "In Perpetuity", "2022-02-25"},
+	}
+
+	episodes := make([]domain.Episode, 0, len(epSpecs))
+	for _, spec := range epSpecs {
+		epRow, err := st.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+			SeriesID:      serRow.ID,
+			TvdbID:        spec.tvdb,
+			SeasonNumber:  1,
+			EpisodeNumber: int64(spec.num),
+			Title:         spec.title,
+			AirDate:       spec.date,
+			Runtime:       50,
+			Monitored:     1,
+		})
+		if err != nil {
+			t.Fatalf("CreateEpisode S01E%02d: %v", spec.num, err)
+		}
+		episodes = append(episodes, domain.Episode{
+			ID:            epRow.ID,
+			SeriesID:      serRow.ID,
+			TVDBID:        int(spec.tvdb),
+			SeasonNumber:  1,
+			EpisodeNumber: spec.num,
+			Title:         spec.title,
+			AirDate:       spec.date,
+			Runtime:       50,
+			Monitored:     true,
+		})
+	}
+
+	return &tvTestEnv{
+		store:       st,
+		tvRoot:      tvRoot,
+		downloadDir: downloadDir,
+		recycleDir:  recycleDir,
+		qualityProf: qp,
+		series: domain.Series{
+			ID:               serRow.ID,
+			TVDBID:           371980,
+			TMDBID:           95396,
+			IMDbID:           "tt11280740",
+			Title:            "Severance",
+			OriginalTitle:    "Severance",
+			Year:             2022,
+			Runtime:          50,
+			Status:           domain.SeriesStatusContinuing,
+			SeriesType:       domain.SeriesTypeStandard,
+			Monitored:        true,
+			SeasonFolder:     true,
+			Path:             seriesDir,
+			RootFolderPath:   tvRoot,
+			QualityProfileID: qp.ID,
+		},
+		episodes: episodes,
+		now:      now,
+	}
+}
+
+func newTVTestImporter(env *tvTestEnv, opts ...func(*importer.Config)) *importer.Importer {
+	cfg := importer.DefaultConfig()
+	cfg.HardlinkEnabled = true
+	cfg.RecycleBinPath = env.recycleDir
+	cfg.ReadinessAge = 10 * time.Second
+	cfg.SampleMinDuration = 2 * time.Second
+	cfg.AllowedDownloadDirs = []string{env.downloadDir}
+	cfg.Clock = func() time.Time { return env.now }
+	for _, fn := range opts {
+		fn(&cfg)
+	}
+	return importer.New(env.store, mediainfo.NewFFProbe(), nil, cfg)
+}
+
+func mustEvalPath(t *testing.T, p string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", p, err)
+	}
+	return filepath.Clean(resolved)
+}
+
+func testTVNamingConfig() domain.TVNamingConfig {
+	cfg := domain.DefaultTVNamingConfig()
+	cfg.RenameEpisodes = true
+	cfg.SeasonFolderFormat = "Season {season:00}"
+	cfg.StandardEpisodeFormat = "{Series Title} - S{season:00}E{episode:00} - {Episode Title} {Quality Full}"
+	return cfg
+}
+
+func TestImportSingleEpisodeHardlinkAndHistory(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	srcFile := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, srcFile, 3, oldTime)
+
+	imp := newTVTestImporter(env)
+	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: srcFile,
+		DownloadID: "tv-dl-single-1",
+		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-GRP",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("ImportEpisodeDownload failed: %v", err)
+	}
+	if res.AlreadyImported {
+		t.Fatalf("expected AlreadyImported=false on first run")
+	}
+	if len(res.ImportedFiles) != 1 {
+		t.Fatalf("expected 1 imported file, got %d", len(res.ImportedFiles))
+	}
+
+	got := res.ImportedFiles[0]
+	if got.TransferUsed != importer.TransferModeHardlink {
+		t.Fatalf("TransferUsed = %q, want hardlink", got.TransferUsed)
+	}
+	wantDest := filepath.Join(mustEvalPath(t, env.series.Path), "Season 01", "Severance - S01E01 - Good News About Hell WEBDL-1080p.mkv")
+	if got.DestinationPath != wantDest {
+		t.Fatalf("DestinationPath = %q, want %q", got.DestinationPath, wantDest)
+	}
+	if inodeOf(t, srcFile) != inodeOf(t, got.DestinationPath) {
+		t.Fatalf("expected identical inodes for hardlink")
+	}
+
+	// Verify episode_files row + MediaInfo + episodes.episode_file_id linkage.
+	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatalf("ListEpisodeFilesBySeries: %v", err)
+	}
+	if len(efRows) != 1 || !efRows[0].MediaInfoJson.Valid {
+		t.Fatalf("expected 1 episode_files row with valid media_info_json, got %+v", efRows)
+	}
+	var mi domain.MediaInfo
+	if err := json.Unmarshal([]byte(efRows[0].MediaInfoJson.String), &mi); err != nil {
+		t.Fatalf("unmarshal media_info_json: %v", err)
+	}
+	if mi.VideoFormat != "h264" || mi.Width != 640 || mi.Height != 360 {
+		t.Fatalf("unexpected MediaInfo: %+v", mi)
+	}
+
+	ep1Row, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[0].ID)
+	if err != nil {
+		t.Fatalf("GetEpisode ep1: %v", err)
+	}
+	if !ep1Row.EpisodeFileID.Valid || ep1Row.EpisodeFileID.Int64 != efRows[0].ID {
+		t.Fatalf("ep1.EpisodeFileID = %+v, want %d", ep1Row.EpisodeFileID, efRows[0].ID)
+	}
+
+	// Verify history row recorded via CreateSeriesHistory.
+	histRows, err := env.store.ReadQueries().ListHistoryByEpisode(ctx, sql.NullInt64{Int64: env.episodes[0].ID, Valid: true})
+	if err != nil {
+		t.Fatalf("ListHistoryByEpisode: %v", err)
+	}
+	if len(histRows) != 1 || histRows[0].EventType != string(domain.HistoryEventImported) || histRows[0].DownloadID != "tv-dl-single-1" {
+		t.Fatalf("unexpected episode history rows: %+v", histRows)
+	}
+
+	// Idempotent retry with same DownloadID.
+	resRetry, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: srcFile,
+		DownloadID: "tv-dl-single-1",
+		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-GRP",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("idempotent retry failed: %v", err)
+	}
+	if !resRetry.AlreadyImported {
+		t.Fatalf("expected AlreadyImported=true on DownloadID retry")
+	}
+}
+
+func TestImportMultiEpisodeLinksBothEpisodesToSingleFile(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	srcFile := filepath.Join(env.downloadDir, "Severance.S01E01E02.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, srcFile, 3, oldTime)
+
+	imp := newTVTestImporter(env)
+	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: srcFile,
+		DownloadID: "tv-dl-multi-1",
+		SceneName:  "Severance.S01E01E02.1080p.WEB-DL.x264-GRP",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("multi-episode import failed: %v", err)
+	}
+	if len(res.ImportedFiles) != 1 {
+		t.Fatalf("expected 1 imported episode file, got %d", len(res.ImportedFiles))
+	}
+	if len(res.ImportedFiles[0].Episodes) != 2 {
+		t.Fatalf("expected 2 linked episodes, got %d", len(res.ImportedFiles[0].Episodes))
+	}
+
+	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatalf("ListEpisodeFilesBySeries: %v", err)
+	}
+	if len(efRows) != 1 {
+		t.Fatalf("expected exactly 1 episode_files row for multi-episode file, got %d", len(efRows))
+	}
+	fileID := efRows[0].ID
+
+	for i := 0; i < 2; i++ {
+		epRow, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[i].ID)
+		if err != nil {
+			t.Fatalf("GetEpisode %d: %v", i+1, err)
+		}
+		if !epRow.EpisodeFileID.Valid || epRow.EpisodeFileID.Int64 != fileID {
+			t.Fatalf("episode %d EpisodeFileID = %+v, want %d", i+1, epRow.EpisodeFileID, fileID)
+		}
+	}
+	ep3Row, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[2].ID)
+	if err != nil {
+		t.Fatalf("GetEpisode 3: %v", err)
+	}
+	if ep3Row.EpisodeFileID.Valid {
+		t.Fatalf("expected episode 3 EpisodeFileID to remain NULL, got %+v", ep3Row.EpisodeFileID)
+	}
+
+	histRows, err := env.store.ReadQueries().ListHistoryBySeries(ctx, sql.NullInt64{Int64: env.series.ID, Valid: true})
+	if err != nil {
+		t.Fatalf("ListHistoryBySeries: %v", err)
+	}
+	if len(histRows) != 2 {
+		t.Fatalf("expected 2 history rows (one per linked episode), got %d", len(histRows))
+	}
+}
+
+func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	packDir := filepath.Join(env.downloadDir, "Severance.S01.1080p.WEB-DL.x264-GRP")
+	ep1Src := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv")
+	ep2Src := filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-GRP.mkv")
+	ep3Src := filepath.Join(packDir, "Disc1", "Severance.S01E03.1080p.WEB-DL.x264-GRP.mkv")
+	sampleSrc := filepath.Join(packDir, "Sample", "sample.mkv")
+	sub1Src := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt")
+	sub2Src := filepath.Join(packDir, "Subs", "Severance.S01E02.srt")
+	nfo1Src := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.nfo")
+	readmeSrc := filepath.Join(packDir, "README.txt")
+
+	generateTestVideo(t, ep1Src, 3, oldTime)
+	generateTestVideo(t, ep2Src, 3, oldTime)
+	generateTestVideo(t, ep3Src, 3, oldTime)
+	generateTestVideo(t, sampleSrc, 1, oldTime)
+
+	for _, f := range []struct {
+		path string
+		body string
+	}{
+		{sub1Src, "1\n00:00:00,000 --> 00:00:01,000\nHello\n"},
+		{sub2Src, "1\n00:00:00,000 --> 00:00:01,000\nWorld\n"},
+		{nfo1Src, "<episodedetails/>"},
+		{readmeSrc, "season pack info"},
+	} {
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", filepath.Dir(f.path), err)
+		}
+		if err := os.WriteFile(f.path, []byte(f.body), 0o644); err != nil {
+			t.Fatalf("write %q: %v", f.path, err)
+		}
+	}
+
+	imp := newTVTestImporter(env)
+	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:              env.series,
+		Episodes:            env.episodes,
+		SourcePath:          packDir,
+		DownloadID:          "tv-dl-pack-1",
+		SceneName:           "Severance.S01.1080p.WEB-DL.x264-GRP",
+		Naming:              testTVNamingConfig(),
+		ExtraFileExtensions: []string{".nfo"},
+	})
+	if err != nil {
+		t.Fatalf("season pack import failed: %v", err)
+	}
+	if len(res.ImportedFiles) != 3 {
+		t.Fatalf("expected 3 imported episodes, got %d (skipped=%+v)", len(res.ImportedFiles), res.SkippedFiles)
+	}
+
+	// Verify sample.mkv and README.txt were recorded in SkippedFiles.
+	wantSample := mustEvalPath(t, sampleSrc)
+	wantReadme := mustEvalPath(t, readmeSrc)
+	var sawSample, sawReadme bool
+	for _, sk := range res.SkippedFiles {
+		if filepath.Clean(sk.Path) == wantSample && sk.Reason == "sample file" {
+			sawSample = true
+		}
+		if filepath.Clean(sk.Path) == wantReadme && sk.Reason == "non-video" {
+			sawReadme = true
+		}
+	}
+	if !sawSample {
+		t.Fatalf("expected sample.mkv in SkippedFiles, got %+v", res.SkippedFiles)
+	}
+	if !sawReadme {
+		t.Fatalf("expected README.txt in SkippedFiles, got %+v", res.SkippedFiles)
+	}
+
+	// Verify sidecars arrived alongside E01 (.en.srt + .nfo) and E02 (.srt).
+	wantSub1 := filepath.Join(env.series.Path, "Season 01", "Severance - S01E01 - Good News About Hell WEBDL-1080p.en.srt")
+	wantNfo1 := filepath.Join(env.series.Path, "Season 01", "Severance - S01E01 - Good News About Hell WEBDL-1080p.nfo")
+	wantSub2 := filepath.Join(env.series.Path, "Season 01", "Severance - S01E02 - Half Loop WEBDL-1080p.srt")
+	for _, p := range []string{wantSub1, wantNfo1, wantSub2} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected transferred sidecar at %q: %v", p, err)
+		}
+	}
+
+	// Verify all 3 episodes are linked in DB with MediaInfo populated.
+	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatalf("ListEpisodeFilesBySeries: %v", err)
+	}
+	if len(efRows) != 3 {
+		t.Fatalf("expected 3 episode_files rows, got %d", len(efRows))
+	}
+	for _, r := range efRows {
+		if !r.MediaInfoJson.Valid || r.MediaInfoJson.String == "" {
+			t.Fatalf("expected valid MediaInfoJson on episode_file %d", r.ID)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		epRow, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[i].ID)
+		if err != nil {
+			t.Fatalf("GetEpisode %d: %v", i+1, err)
+		}
+		if !epRow.EpisodeFileID.Valid {
+			t.Fatalf("expected episode %d to have episode_file_id linked", i+1)
+		}
+	}
+}
+
+func TestEpisodeUpgradeRecycleBinAndTxRollback(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	imp := newTVTestImporter(env)
+
+	// Step 1: Import initial 720p WEB-DL episode.
+	src720 := filepath.Join(env.downloadDir, "Severance.S01E01.720p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, src720, 3, oldTime)
+
+	res720, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: src720,
+		DownloadID: "tv-upgrade-720p",
+		SceneName:  "Severance.S01E01.720p.WEB-DL.x264-OLD",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("initial 720p episode import failed: %v", err)
+	}
+	oldDest := res720.ImportedFiles[0].DestinationPath
+	oldFileID := res720.ImportedFiles[0].EpisodeFile.ID
+
+	// Refresh in-memory episode linkage.
+	env.episodes[0].EpisodeFileID = &oldFileID
+
+	// Step 2: Simulate SQLite transaction failure during 1080p Bluray upgrade.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_tv_history_insert BEFORE INSERT ON history
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated tv db tx failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	src1080 := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.Bluray.x264-NEW.mkv")
+	generateTestVideo(t, src1080, 3, oldTime)
+
+	_, err = imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: src1080,
+		DownloadID: "tv-upgrade-1080p-fail",
+		SceneName:  "Severance.S01E01.1080p.Bluray.x264-NEW",
+		Naming:     testTVNamingConfig(),
+		IsUpgrade:  true,
+	})
+	if err == nil {
+		t.Fatalf("expected DB failure during upgrade, got nil")
+	}
+
+	// Old 720p file and DB row MUST remain intact; new 1080p file MUST be rolled back from disk.
+	if _, err := os.Stat(oldDest); err != nil {
+		t.Fatalf("expected old 720p file intact at %q: %v", oldDest, err)
+	}
+	expected1080Dest := filepath.Join(mustEvalPath(t, env.series.Path), "Season 01", "Severance - S01E01 - Good News About Hell Bluray-1080p.mkv")
+	if _, err := os.Stat(expected1080Dest); !os.IsNotExist(err) {
+		t.Fatalf("expected rolled-back 1080p file %q not to remain on disk", expected1080Dest)
+	}
+	efAfterFail, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatalf("ListEpisodeFilesBySeries: %v", err)
+	}
+	if len(efAfterFail) != 1 || efAfterFail[0].ID != oldFileID {
+		t.Fatalf("expected original episode_file preserved after rollback, got %+v", efAfterFail)
+	}
+	ep1AfterFail, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[0].ID)
+	if err != nil {
+		t.Fatalf("GetEpisode: %v", err)
+	}
+	if !ep1AfterFail.EpisodeFileID.Valid || ep1AfterFail.EpisodeFileID.Int64 != oldFileID {
+		t.Fatalf("expected episode 1 still linked to %d after rollback, got %+v", oldFileID, ep1AfterFail.EpisodeFileID)
+	}
+
+	// Step 3: Drop trigger and retry upgrade -> succeeds, deletes old DB row, moves old file to Recycle Bin.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_tv_history_insert;`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	res1080, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: src1080,
+		DownloadID: "tv-upgrade-1080p-ok",
+		SceneName:  "Severance.S01E01.1080p.Bluray.x264-NEW",
+		Naming:     testTVNamingConfig(),
+		IsUpgrade:  true,
+	})
+	if err != nil {
+		t.Fatalf("upgrade 1080p import failed: %v", err)
+	}
+	if len(res1080.ImportedFiles) != 1 {
+		t.Fatalf("expected 1 imported file, got %d", len(res1080.ImportedFiles))
+	}
+	impFile := res1080.ImportedFiles[0]
+	if impFile.DestinationPath != expected1080Dest {
+		t.Fatalf("DestinationPath = %q, want %q", impFile.DestinationPath, expected1080Dest)
+	}
+	if _, err := os.Stat(expected1080Dest); err != nil {
+		t.Fatalf("expected new 1080p file on disk: %v", err)
+	}
+	if _, err := os.Stat(oldDest); !os.IsNotExist(err) {
+		t.Fatalf("expected old 720p file removed from series folder, stat err=%v", err)
+	}
+	if len(impFile.ReplacedFiles) != 1 || impFile.ReplacedFiles[0].ID != oldFileID {
+		t.Fatalf("expected ReplacedFiles=[%d], got %+v", oldFileID, impFile.ReplacedFiles)
+	}
+	if len(impFile.RecycledFiles) != 1 {
+		t.Fatalf("expected 1 recycled file, got %v", impFile.RecycledFiles)
+	}
+	if _, err := os.Stat(impFile.RecycledFiles[0]); err != nil {
+		t.Fatalf("expected recycled old file at %q: %v", impFile.RecycledFiles[0], err)
+	}
+
+	efAfterUpgrade, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatalf("ListEpisodeFilesBySeries: %v", err)
+	}
+	if len(efAfterUpgrade) != 1 || efAfterUpgrade[0].ID != impFile.EpisodeFile.ID {
+		t.Fatalf("expected only new episode_file row in DB, got %+v", efAfterUpgrade)
+	}
+	ep1AfterUpgrade, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[0].ID)
+	if err != nil {
+		t.Fatalf("GetEpisode: %v", err)
+	}
+	if !ep1AfterUpgrade.EpisodeFileID.Valid || ep1AfterUpgrade.EpisodeFileID.Int64 != impFile.EpisodeFile.ID {
+		t.Fatalf("expected episode 1 linked to new file %d, got %+v", impFile.EpisodeFile.ID, ep1AfterUpgrade.EpisodeFileID)
+	}
+}
+
+func TestEpisodeTraversalAndSymlinkEscapesRejected(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	imp := newTVTestImporter(env)
+
+	outsideDir := t.TempDir()
+	outsideVideo := filepath.Join(outsideDir, "secret.mkv")
+	generateTestVideo(t, outsideVideo, 3, oldTime)
+
+	t.Run("source_symlink_escaping_download_dir_rejected", func(t *testing.T) {
+		dlDir := filepath.Join(env.downloadDir, "evil_tv_pack")
+		if err := os.MkdirAll(dlDir, 0o750); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		evilLink := filepath.Join(dlDir, "Severance.S01E01.1080p.mkv")
+		if err := os.Symlink(outsideVideo, evilLink); err != nil {
+			t.Fatalf("symlink outsideVideo: %v", err)
+		}
+
+		_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+			Series:     env.series,
+			Episodes:   env.episodes,
+			SourcePath: dlDir,
+			DownloadID: "tv-evil-src-symlink",
+			Naming:     testTVNamingConfig(),
+		})
+		if !errors.Is(err, importer.ErrPathOutsideAllowedRoot) && !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("expected containment rejection for source symlink, got %v", err)
+		}
+	})
+
+	t.Run("source_dotdot_traversal_rejected", func(t *testing.T) {
+		_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+			Series:     env.series,
+			Episodes:   env.episodes,
+			SourcePath: env.downloadDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "outside.mkv",
+			DownloadID: "tv-evil-dotdot",
+			Naming:     testTVNamingConfig(),
+		})
+		if !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("expected ErrPathTraversal for .. in SourcePath, got %v", err)
+		}
+	})
+
+	t.Run("destination_symlinked_season_folder_escaping_series_rejected", func(t *testing.T) {
+		validSrc := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.mkv")
+		generateTestVideo(t, validSrc, 3, oldTime)
+
+		escapedSeason := filepath.Join(env.series.Path, "Season 01")
+		if err := os.Symlink(outsideDir, escapedSeason); err != nil {
+			t.Fatalf("symlink escapedSeason: %v", err)
+		}
+
+		_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+			Series:     env.series,
+			Episodes:   env.episodes,
+			SourcePath: validSrc,
+			DownloadID: "tv-evil-dest-season",
+			Naming:     testTVNamingConfig(),
+		})
+		if !errors.Is(err, importer.ErrPathOutsideAllowedRoot) && !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("expected containment rejection for symlinked Season 01 escaping series dir, got %v", err)
+		}
+		entries, err := os.ReadDir(outsideDir)
+		if err != nil {
+			t.Fatalf("ReadDir outsideDir: %v", err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("expected outsideDir untouched (1 file), got %d entries", len(entries))
+		}
+	})
+
+	t.Run("destination_symlinked_series_path_escaping_root_rejected", func(t *testing.T) {
+		validSrc := filepath.Join(env.downloadDir, "Severance.S01E02.1080p.WEB-DL.mkv")
+		generateTestVideo(t, validSrc, 3, oldTime)
+
+		escapedSeriesDir := filepath.Join(env.tvRoot, "EscapedShow")
+		if err := os.Symlink(outsideDir, escapedSeriesDir); err != nil {
+			t.Fatalf("symlink escapedSeriesDir: %v", err)
+		}
+		nowStr := env.now.Format(time.RFC3339Nano)
+		badSeriesRow, err := env.store.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+			TvdbID:             999111,
+			Title:              "EscapedShow",
+			Status:             string(domain.SeriesStatusContinuing),
+			SeriesType:         string(domain.SeriesTypeStandard),
+			Monitored:          1,
+			SeasonFolder:       1,
+			Path:               escapedSeriesDir,
+			RootFolderPath:     env.tvRoot,
+			QualityProfileID:   env.qualityProf.ID,
+			OriginalLanguageID: int64(domain.LanguageEnglish.ID),
+			GenresJson:         "[]",
+			RatingsJson:        "{}",
+			ImagesJson:         "[]",
+			AddedAt:            nowStr,
+		})
+		if err != nil {
+			t.Fatalf("CreateSeries badSeries: %v", err)
+		}
+		badSeries := env.series
+		badSeries.ID = badSeriesRow.ID
+		badSeries.Title = "EscapedShow"
+		badSeries.Path = escapedSeriesDir
+
+		_, err = imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+			Series:     badSeries,
+			Episodes:   env.episodes,
+			SourcePath: validSrc,
+			DownloadID: "tv-evil-dest-series",
+			Naming:     testTVNamingConfig(),
+		})
+		if !errors.Is(err, importer.ErrPathOutsideAllowedRoot) && !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("expected containment rejection for symlinked series folder escaping root, got %v", err)
+		}
+	})
+}
+
+func TestRescanSeriesDetectsNewAndCleansDeletedFiles(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	imp := newTVTestImporter(env)
+
+	seasonDir := filepath.Join(env.series.Path, "Season 01")
+	if err := os.MkdirAll(seasonDir, 0o750); err != nil {
+		t.Fatalf("mkdir seasonDir: %v", err)
+	}
+
+	// 1. Existing tracked episode file (E01) with NULL media_info_json (lazy probe).
+	existingE01Path := filepath.Join(seasonDir, "Severance - S01E01 - Good News About Hell WEBDL-1080p.mkv")
+	generateTestVideo(t, existingE01Path, 3, oldTime)
+	nowStr := env.now.Format(time.RFC3339Nano)
+	existingRow, err := env.store.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      env.series.ID,
+		SeasonNumber:  1,
+		RelativePath:  "Season 01/Severance - S01E01 - Good News About Hell WEBDL-1080p.mkv",
+		Path:          existingE01Path,
+		Size:          0,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+		MediaInfoJson: sql.NullString{Valid: false},
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile existing: %v", err)
+	}
+	if err := env.store.WriteQueries().SetEpisodeFileID(ctx, sqlc.SetEpisodeFileIDParams{
+		EpisodeFileID: sql.NullInt64{Int64: existingRow.ID, Valid: true},
+		ID:            env.episodes[0].ID,
+	}); err != nil {
+		t.Fatalf("SetEpisodeFileID ep1: %v", err)
+	}
+
+	// 2. Vanished DB episode file (E02 deleted from disk).
+	vanishedE02Path := filepath.Join(seasonDir, "Severance - S01E02 - Half Loop HDTV-720p.mkv")
+	vanishedRow, err := env.store.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      env.series.ID,
+		SeasonNumber:  1,
+		RelativePath:  "Season 01/Severance - S01E02 - Half Loop HDTV-720p.mkv",
+		Path:          vanishedE02Path,
+		Size:          1234,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile vanished: %v", err)
+	}
+	if err := env.store.WriteQueries().SetEpisodeFileID(ctx, sqlc.SetEpisodeFileIDParams{
+		EpisodeFileID: sql.NullInt64{Int64: vanishedRow.ID, Valid: true},
+		ID:            env.episodes[1].ID,
+	}); err != nil {
+		t.Fatalf("SetEpisodeFileID ep2: %v", err)
+	}
+
+	// 3. Brand-new untracked episode file dropped on disk (E03).
+	droppedE03Path := filepath.Join(seasonDir, "Severance.S01E03.1080p.Bluray.x264-GRP.mkv")
+	generateTestVideo(t, droppedE03Path, 3, oldTime)
+
+	res, err := imp.RescanSeries(ctx, env.series)
+	if err != nil {
+		t.Fatalf("RescanSeries failed: %v", err)
+	}
+	if res.Added != 1 || res.Removed != 1 || res.Existing != 1 {
+		t.Fatalf("RescanSeries counts = %+v, want Added=1 Removed=1 Existing=1", res)
+	}
+
+	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatalf("ListEpisodeFilesBySeries: %v", err)
+	}
+	if len(efRows) != 2 {
+		t.Fatalf("expected 2 episode_files rows after rescan, got %d", len(efRows))
+	}
+	var paths []string
+	for _, r := range efRows {
+		if !r.MediaInfoJson.Valid || r.MediaInfoJson.String == "" {
+			t.Fatalf("expected non-empty MediaInfoJson on row %d", r.ID)
+		}
+		paths = append(paths, r.Path)
+	}
+	if !slices.Contains(paths, mustEvalPath(t, existingE01Path)) || !slices.Contains(paths, mustEvalPath(t, droppedE03Path)) {
+		t.Fatalf("unexpected episode_files paths after rescan: %v", paths)
+	}
+
+	// Verify vanished ep2 has EpisodeFileID cleared, and discovered ep3 is linked!
+	ep2After, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[1].ID)
+	if err != nil {
+		t.Fatalf("GetEpisode ep2: %v", err)
+	}
+	if ep2After.EpisodeFileID.Valid {
+		t.Fatalf("expected ep2.EpisodeFileID cleared to NULL, got %+v", ep2After.EpisodeFileID)
+	}
+	ep3After, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[2].ID)
+	if err != nil {
+		t.Fatalf("GetEpisode ep3: %v", err)
+	}
+	if !ep3After.EpisodeFileID.Valid {
+		t.Fatalf("expected ep3.EpisodeFileID linked to discovered file")
+	}
+}
+
+func TestImportDailyAndAnimeAndEXDEVFallback(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	nowStr := env.now.Format(time.RFC3339Nano)
+
+	// Daily series test + EXDEV fallback to atomic copy.
+	dailyDir := filepath.Join(env.tvRoot, "The Daily Show")
+	if err := os.MkdirAll(dailyDir, 0o750); err != nil {
+		t.Fatalf("mkdir dailyDir: %v", err)
+	}
+	dailyRow, err := env.store.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:             71256,
+		Title:              "The Daily Show",
+		Status:             string(domain.SeriesStatusContinuing),
+		SeriesType:         string(domain.SeriesTypeDaily),
+		Monitored:          1,
+		SeasonFolder:       1,
+		Path:               dailyDir,
+		RootFolderPath:     env.tvRoot,
+		QualityProfileID:   env.qualityProf.ID,
+		OriginalLanguageID: int64(domain.LanguageEnglish.ID),
+		GenresJson:         "[]",
+		RatingsJson:        "{}",
+		ImagesJson:         "[]",
+		AddedAt:            nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries daily: %v", err)
+	}
+	dailyEpRow, err := env.store.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+		SeriesID:      dailyRow.ID,
+		TvdbID:        9001,
+		SeasonNumber:  2026,
+		EpisodeNumber: 42,
+		Title:         "Guest Episode",
+		AirDate:       "2026-12-01",
+		Runtime:       30,
+		Monitored:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisode daily: %v", err)
+	}
+
+	dailySrc := filepath.Join(env.downloadDir, "The.Daily.Show.2026.12.01.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, dailySrc, 3, oldTime)
+
+	impEXDEV := newTVTestImporter(env, func(cfg *importer.Config) {
+		cfg.TransferHooks = importer.TransferHooks{
+			Link: func(oldname, newname string) error {
+				return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.EXDEV}
+			},
+		}
+	})
+
+	resDaily, err := impEXDEV.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series: domain.Series{
+			ID:             dailyRow.ID,
+			Title:          "The Daily Show",
+			SeriesType:     domain.SeriesTypeDaily,
+			SeasonFolder:   true,
+			Path:           dailyDir,
+			RootFolderPath: env.tvRoot,
+		},
+		Episodes: []domain.Episode{{
+			ID:            dailyEpRow.ID,
+			SeriesID:      dailyRow.ID,
+			SeasonNumber:  2026,
+			EpisodeNumber: 42,
+			Title:         "Guest Episode",
+			AirDate:       "2026-12-01",
+		}},
+		SourcePath: dailySrc,
+		DownloadID: "tv-daily-exdev",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("daily EXDEV import failed: %v", err)
+	}
+	if len(resDaily.ImportedFiles) != 1 || resDaily.ImportedFiles[0].TransferUsed != importer.TransferModeCopy {
+		t.Fatalf("expected EXDEV fallback to copy, got %+v", resDaily.ImportedFiles)
+	}
+	if inodeOf(t, dailySrc) == inodeOf(t, resDaily.ImportedFiles[0].DestinationPath) {
+		t.Fatalf("expected distinct inodes after EXDEV copy fallback")
+	}
+
+	// Anime series absolute episode number match.
+	animeDir := filepath.Join(env.tvRoot, "Frieren")
+	if err := os.MkdirAll(animeDir, 0o750); err != nil {
+		t.Fatalf("mkdir animeDir: %v", err)
+	}
+	animeRow, err := env.store.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:             424536,
+		Title:              "Frieren",
+		Status:             string(domain.SeriesStatusContinuing),
+		SeriesType:         string(domain.SeriesTypeAnime),
+		Monitored:          1,
+		SeasonFolder:       1,
+		Path:               animeDir,
+		RootFolderPath:     env.tvRoot,
+		QualityProfileID:   env.qualityProf.ID,
+		OriginalLanguageID: int64(domain.LanguageJapanese.ID),
+		GenresJson:         "[]",
+		RatingsJson:        "{}",
+		ImagesJson:         "[]",
+		AddedAt:            nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries anime: %v", err)
+	}
+	abs15 := int64(15)
+	animeEpRow, err := env.store.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+		SeriesID:              animeRow.ID,
+		TvdbID:                9002,
+		SeasonNumber:          1,
+		EpisodeNumber:         15,
+		AbsoluteEpisodeNumber: sql.NullInt64{Int64: abs15, Valid: true},
+		Title:                 "Smell of Trouble",
+		Runtime:               24,
+		Monitored:             1,
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisode anime: %v", err)
+	}
+
+	animeSrc := filepath.Join(env.downloadDir, "[SubsPlease] Frieren - 15 (1080p) [ABCDEF12].mkv")
+	generateTestVideo(t, animeSrc, 3, oldTime)
+
+	absInt := 15
+	imp := newTVTestImporter(env)
+	resAnime, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series: domain.Series{
+			ID:             animeRow.ID,
+			Title:          "Frieren",
+			SeriesType:     domain.SeriesTypeAnime,
+			SeasonFolder:   true,
+			Path:           animeDir,
+			RootFolderPath: env.tvRoot,
+		},
+		Episodes: []domain.Episode{{
+			ID:                    animeEpRow.ID,
+			SeriesID:              animeRow.ID,
+			SeasonNumber:          1,
+			EpisodeNumber:         15,
+			AbsoluteEpisodeNumber: &absInt,
+			Title:                 "Smell of Trouble",
+		}},
+		SourcePath: animeSrc,
+		DownloadID: "tv-anime-15",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("anime import failed: %v", err)
+	}
+	if len(resAnime.ImportedFiles) != 1 || len(resAnime.ImportedFiles[0].Episodes) != 1 {
+		t.Fatalf("expected 1 anime episode imported, got %+v", resAnime.ImportedFiles)
+	}
+	if resAnime.ImportedFiles[0].Episodes[0].ID != animeEpRow.ID {
+		t.Fatalf("matched wrong anime episode: %+v", resAnime.ImportedFiles[0].Episodes)
+	}
+}

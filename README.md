@@ -1,0 +1,121 @@
+# Telecine
+
+Single-binary Go media manager unifying movie management (Radarr `/api/v3`), TV series management (Sonarr `/api/v3`), and multi-indexer orchestration (Prowlarr `/api/v1` + Torznab proxy) with an embedded SvelteKit web UI and pure-Go SQLite storage.
+
+## Features
+
+- **Single static binary (`CGO_ENABLED=0`):** ~20 MB binary, ~25 MB idle RSS, zero `.NET` runtime, pure-Go SQLite (`WAL`, foreign keys, pinned read pool). Only external runtime dependency is `ffprobe` for MediaInfo probing.
+- **Movies & TV series in one app:**
+  - Movie parser, TV episode/season-pack/daily/anime parser (`dlclark/regexp2` with 250 ms backtracking timeouts), Custom Formats engine, file/folder organizer, and decision/prioritization engine.
+  - Crash-safe file importer using `.telecine.tmp` atomic hardlinks (`EXDEV` copy fallback), symlink containment & traversal guards, `ffprobe` HDR/Atmos/language detection, sidecar subtitles, and DB-transaction-first Recycle Bin upgrades.
+  - Zero-key default metadata via `api.radarr.video/v1` (movies) and `skyhook.sonarr.tv/v1/tvdb` (TV), with optional direct TMDB v3 API key support and adaptive SQLite caching (`ETag` 304).
+- **Built-in indexer hub (Prowlarr-style):**
+  - Parallel multi-indexer search (`movie`, `tvsearch`, `search`), tag-based **HTTP**, pure-Go **SOCKS5**, and **FlareSolverr** proxies, per-indexer query/grab/failure/latency telemetry in SQLite, and a built-in Torznab XML proxy at `/prowlarr/all/api` and `/prowlarr/{id}/api`.
+- **Download clients & notifications:**
+  - Native clients for qBittorrent, Transmission, SABnzbd, NZBGet, and Blackhole with separate movie and TV categories.
+  - Notifiers for Webhook, Discord, Apprise, Plex, Jellyfin, and shell-free Custom Scripts (`radarr_*`, `sonarr_*`, and `telecine_*` environment variables).
+- **Automation scheduler:**
+  - Built-in periodic `RssSync` (15m), `RefreshMonitoredDownloads` (1m), `RefreshMovie` (12h), `RefreshSeries` (12h), and `Housekeeping` (24h).
+- **Ecosystem API compatibility:**
+  - Compatible with Recyclarr (Radarr & Sonarr templates), Overseerr/Jellyseerr, Bazarr, and Prowlarr sync.
+  - Serves Radarr on `/api/v3/*` and `/radarr/api/v3/*`, Sonarr on `/sonarr/api/v3/*` (and optional dedicated port via `TELECINE_SONARR_PORT=8989`), and Prowlarr on `/prowlarr/api/v1/*`.
+- **Browser Forms auth + API keys:**
+  - Sign in to the web UI with username and password (PBKDF2-SHA256 + `HttpOnly` signed session cookie), configure credentials on first visit or via environment variables, or use `external`/`none` behind an auth proxy. `X-Api-Key` / `?apikey=` remains active for API clients.
+- **One-step migration:**
+  - Idempotent offline backup `.zip` / SQLite DB and live API importers for Radarr, Sonarr, and Prowlarr — via CLI (`telecine import-radarr`, `import-sonarr`, `import-prowlarr`) or drag-and-drop upload in `/migration`.
+
+## Quick Start
+
+### Docker
+
+Container images follow [home-operations/containers](https://github.com/home-operations/containers) conventions: rootless (`nobody:nogroup`), `catatonit` PID 1, `readOnlyRootFilesystem`-safe, `/config` volume, and `linux/amd64` + `linux/arm64`.
+
+```bash
+docker run -d \
+  --name telecine \
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid \
+  --user 1000:1000 \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  -p 8080:8080 \
+  -p 8989:8989 \
+  -e TZ=UTC \
+  -e TELECINE_SONARR_PORT=8989 \
+  -v /path/to/config:/config \
+  -v /path/to/media:/media \
+  ghcr.io/nklmilojevic/telecine:latest
+```
+
+Open `http://localhost:8080` to create your admin account on first launch (or pre-seed `TELECINE_AUTH_USERNAME` and `TELECINE_AUTH_PASSWORD`).
+
+### Standalone Binary
+
+Download a release binary from [GitHub Releases](https://github.com/nklmilojevic/telecine/releases) or build from source:
+
+```bash
+telecine serve --data-dir ./data --host 0.0.0.0 --port 8080
+```
+
+## Configuration
+
+Telecine reads `config.yaml` (or `.toml`) from `--data-dir` (default `./data`, `/config` in Docker) and applies `TELECINE_*` environment overrides.
+
+| Env var | YAML key | Default | Description |
+| --- | --- | --- | --- |
+| `TELECINE_HOST` | `host` | `0.0.0.0` | HTTP bind address |
+| `TELECINE_PORT` | `port` | `8080` | Primary HTTP port (UI + Radarr + `/sonarr` + `/prowlarr`) |
+| `TELECINE_SONARR_PORT` | `sonarr_port` | `0` (disabled) | Optional dedicated Sonarr `/api/v3` port (e.g. `8989`) |
+| `TELECINE_DATA_DIR` | `data_dir` | `./data` | Config and SQLite directory |
+| `TELECINE_API_KEY` | `api_key` | *(auto-generated)* | API key for external `*arr` tools |
+| `TELECINE_AUTH_METHOD` | `auth_method` | `forms` | `forms`, `external`, or `none` |
+| `TELECINE_AUTH_USERNAME` | `auth_username` | *(unset)* | Web UI login username |
+| `TELECINE_AUTH_PASSWORD` | *(env-only)* | *(unset)* | Plaintext password hashed in memory at startup (never written to disk) |
+| `TELECINE_AUTH_PASSWORD_HASH` | `auth_password_hash` | *(unset)* | Stored PBKDF2-SHA256 hash |
+| `TELECINE_TMDB_API_KEY` | `tmdb_api_key` | *(unset)* | Optional direct TMDB v3 key (movies default to `api.radarr.video/v1` when empty) |
+| `TELECINE_SKYHOOK_BASE_URL` | `skyhook_base_url` | `https://skyhook.sonarr.tv/v1/tvdb` | TV metadata endpoint |
+
+## API Endpoints
+
+| Surface | URL on `:8080` | Dedicated port (optional) |
+| --- | --- | --- |
+| Web UI | `/` | — |
+| Radarr v3 | `/api/v3/*`, `/radarr/api/v3/*` | — |
+| Sonarr v3 | `/sonarr/api/v3/*` | `:8989/api/v3/*` (`TELECINE_SONARR_PORT=8989`) |
+| Prowlarr v1 | `/prowlarr/api/v1/*` | — |
+| Torznab Proxy | `/prowlarr/all/api`, `/prowlarr/{id}/api` | — |
+| Health Probe | `/ping` | `:8989/ping` |
+
+## Migrating from Radarr, Sonarr, or Prowlarr
+
+Upload backup `.zip` archives (or connect to a live instance) directly in the web UI at `/migration`, or run the CLI:
+
+```bash
+telecine import-radarr   --from-db /path/to/radarr_backup.zip   --data-dir /config --dry-run
+telecine import-sonarr   --from-db /path/to/sonarr_backup.zip   --data-dir /config --dry-run
+telecine import-prowlarr --from-db /path/to/prowlarr_backup.zip --data-dir /config --dry-run
+```
+
+Re-running any import is idempotent and skips unsupported providers with an explicit summary.
+
+## Development
+
+Requirements: Go 1.25+, Node 22+ & pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
+
+```bash
+make build-ui      # Build SvelteKit UI into internal/webui/dist
+make build         # Build static bin/telecine
+make test          # Run full race-enabled Go test suite
+make lint          # Run golangci-lint
+make test-ui-smoke # Run headless Chrome UI smoke tests
+docker buildx bake # Build local multi-stage container image
+```
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.

@@ -1,0 +1,40 @@
+services:
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    profiles: ["radarr"]
+    environment:
+      - PUID=${E2E_PUID:-1000}
+      - PGID=${E2E_PGID:-1000}
+      - TZ=UTC
+    ports:
+      - "127.0.0.1:${RADARR_PORT:-17878}:7878"
+    volumes:
+      - "${RADARR_CONFIG_DIR:-./.tmp/radarr-config}:/config"
+      - "${RADARR_MOVIES_DIR:-./.tmp/radarr-movies}:/movies"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    profiles: ["prowlarr"]
+    environment:
+      - PUID=${E2E_PUID:-1000}
+      - PGID=${E2E_PGID:-1000}
+      - TZ=UTC
+    ports:
+      - "127.0.0.1:${PROWLARR_PORT:-19696}:${PROWLARR_PORT:-19696}"
+    volumes:
+      - "${PROWLARR_CONFIG_DIR:-./.tmp/prowlarr-config}:/config"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  recyclarr:
+    image: ghcr.io/recyclarr/recyclarr:9
+    profiles: ["recyclarr"]
+    environment:
+      - TZ=UTC
+      - RECYCLARR_API_KEY=${RECYCLARR_API_KEY:-0123456789abcdef0123456789abcdef}
+    volumes:
+      - "${RECYCLARR_CONFIG_DIR:-./.tmp/recyclarr-config}:/config"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

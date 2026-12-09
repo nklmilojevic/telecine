@@ -1,0 +1,530 @@
+package library_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/library"
+	"github.com/nklmilojevic/telecine/internal/metadata"
+	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+func ptrTime(t time.Time) *time.Time {
+	return &t
+}
+
+func TestCalculateStatus(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name     string
+		cinemas  *time.Time
+		digital  *time.Time
+		physical *time.Time
+		want     domain.MovieStatus
+	}{
+		{
+			name: "no dates returns tba",
+			want: domain.MovieStatusTBA,
+		},
+		{
+			name:     "future dates return announced",
+			cinemas:  ptrTime(now.Add(10 * 24 * time.Hour)),
+			digital:  ptrTime(now.Add(60 * 24 * time.Hour)),
+			physical: ptrTime(now.Add(90 * 24 * time.Hour)),
+			want:     domain.MovieStatusAnnounced,
+		},
+		{
+			name:    "past inCinemas without digital or physical returns inCinemas",
+			cinemas: ptrTime(now.Add(-5 * 24 * time.Hour)),
+			digital: ptrTime(now.Add(30 * 24 * time.Hour)),
+			want:    domain.MovieStatusInCinemas,
+		},
+		{
+			name:    "exact inCinemas timestamp returns inCinemas",
+			cinemas: ptrTime(now),
+			want:    domain.MovieStatusInCinemas,
+		},
+		{
+			name:    "digital release at now returns released",
+			cinemas: ptrTime(now.Add(-45 * 24 * time.Hour)),
+			digital: ptrTime(now),
+			want:    domain.MovieStatusReleased,
+		},
+		{
+			name:     "past physical release returns released",
+			cinemas:  ptrTime(now.Add(-100 * 24 * time.Hour)),
+			physical: ptrTime(now.Add(-2 * 24 * time.Hour)),
+			want:     domain.MovieStatusReleased,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := library.CalculateStatus(tc.cinemas, tc.digital, tc.physical, now)
+			if got != tc.want {
+				t.Fatalf("CalculateStatus() = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsAvailable(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name  string
+		movie domain.Movie
+		delay int
+		want  bool
+	}{
+		{
+			name:  "tba always available even with positive delay",
+			movie: domain.Movie{MinimumAvailability: domain.MovieStatusTBA},
+			delay: 30,
+			want:  true,
+		},
+		{
+			name: "announced always available even with future dates",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusAnnounced,
+				InCinemas:           ptrTime(now.Add(180 * 24 * time.Hour)),
+			},
+			delay: 14,
+			want:  true,
+		},
+		{
+			name: "inCinemas available when past and delay 0",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusInCinemas,
+				InCinemas:           ptrTime(now.Add(-1 * 24 * time.Hour)),
+			},
+			delay: 0,
+			want:  true,
+		},
+		{
+			name: "inCinemas unavailable when positive delay not elapsed",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusInCinemas,
+				InCinemas:           ptrTime(now.Add(-2 * 24 * time.Hour)),
+			},
+			delay: 7,
+			want:  false,
+		},
+		{
+			name: "inCinemas available early with negative delay",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusInCinemas,
+				InCinemas:           ptrTime(now.Add(5 * 24 * time.Hour)),
+			},
+			delay: -7,
+			want:  true,
+		},
+		{
+			name: "inCinemas with missing inCinemas falls back to digital release",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusInCinemas,
+				DigitalRelease:      ptrTime(now.Add(-1 * 24 * time.Hour)),
+			},
+			delay: 0,
+			want:  true,
+		},
+		{
+			name: "released uses earliest of digital and physical",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusReleased,
+				DigitalRelease:      ptrTime(now.Add(-3 * 24 * time.Hour)),
+				PhysicalRelease:     ptrTime(now.Add(10 * 24 * time.Hour)),
+			},
+			delay: 2,
+			want:  true,
+		},
+		{
+			name: "released unavailable when positive delay exceeds digital age",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusReleased,
+				DigitalRelease:      ptrTime(now.Add(-3 * 24 * time.Hour)),
+				PhysicalRelease:     ptrTime(now.Add(10 * 24 * time.Hour)),
+			},
+			delay: 5,
+			want:  false,
+		},
+		{
+			name: "released available early with negative delay",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusReleased,
+				DigitalRelease:      ptrTime(now.Add(3 * 24 * time.Hour)),
+			},
+			delay: -4,
+			want:  true,
+		},
+		{
+			name: "released falls back to inCinemas + 90 days when digital and physical missing (89d -> false)",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusReleased,
+				InCinemas:           ptrTime(now.Add(-89 * 24 * time.Hour)),
+			},
+			delay: 0,
+			want:  false,
+		},
+		{
+			name: "released falls back to inCinemas + 90 days when digital and physical missing (90d -> true)",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusReleased,
+				InCinemas:           ptrTime(now.Add(-90 * 24 * time.Hour)),
+			},
+			delay: 0,
+			want:  true,
+		},
+		{
+			name: "released 90d fallback respects negative delay",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusReleased,
+				InCinemas:           ptrTime(now.Add(-85 * 24 * time.Hour)),
+			},
+			delay: -5,
+			want:  true,
+		},
+		{
+			name: "released with no dates returns false",
+			movie: domain.Movie{
+				MinimumAvailability: domain.MovieStatusReleased,
+			},
+			delay: -30,
+			want:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := library.IsAvailable(tc.movie, tc.delay, now)
+			if got != tc.want {
+				t.Fatalf("IsAvailable() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func setupLibraryFixture(t *testing.T) (*store.Store, *library.Service, *atomic.Int32, string, int64, int64, int64) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+
+	rootDir := filepath.Join(t.TempDir(), "movies")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll rootDir: %v", err)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+
+	profile, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:       "HD-1080p",
+		Cutoff:     7,
+		ItemsJson:  `[]`,
+		LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	tag1, err := st.WriteQueries().CreateTag(ctx, "4k")
+	if err != nil {
+		t.Fatalf("CreateTag 1: %v", err)
+	}
+	tag2, err := st.WriteQueries().CreateTag(ctx, "sci-fi")
+	if err != nil {
+		t.Fatalf("CreateTag 2: %v", err)
+	}
+
+	var version atomic.Int32
+	version.Store(1)
+
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/movie/603":
+			if version.Load() == 1 {
+				_, _ = w.Write([]byte(`{
+					"id": 603,
+					"imdb_id": "tt0133093",
+					"title": "The Matrix",
+					"original_title": "The Matrix",
+					"original_language": "en",
+					"overview": "Original overview",
+					"release_date": "1999-03-31",
+					"runtime": 136,
+					"popularity": 88.5,
+					"vote_average": 8.2,
+					"vote_count": 20000,
+					"genres": [{"id": 28, "name": "Action"}],
+					"production_companies": [{"id": 79, "name": "Village Roadshow"}],
+					"belongs_to_collection": {"id": 2344, "name": "The Matrix Collection"},
+					"alternative_titles": {"titles": [{"iso_3166_1": "US", "title": "Matrix"}]},
+					"translations": {"translations": [{"iso_639_1": "fr", "data": {"title": "La Matrice"}}]},
+					"release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [
+						{"certification": "R", "release_date": "1999-03-31T00:00:00Z", "type": 3},
+						{"certification": "R", "release_date": "2001-05-01T00:00:00Z", "type": 4}
+					]}]}
+				}`))
+			} else {
+				_, _ = w.Write([]byte(`{
+					"id": 603,
+					"imdb_id": "tt0133093",
+					"title": "The Matrix",
+					"original_title": "The Matrix",
+					"original_language": "en",
+					"overview": "Updated overview v2",
+					"release_date": "1999-03-31",
+					"runtime": 136,
+					"popularity": 99.1,
+					"vote_average": 8.7,
+					"vote_count": 25000,
+					"genres": [{"id": 28, "name": "Action"}, {"id": 878, "name": "Science Fiction"}],
+					"production_companies": [{"id": 79, "name": "Village Roadshow"}],
+					"belongs_to_collection": {"id": 2344, "name": "The Matrix Collection"},
+					"alternative_titles": {"titles": [{"iso_3166_1": "DE", "title": "Der Matrix"}]},
+					"release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [
+						{"certification": "R", "release_date": "1999-03-31T00:00:00Z", "type": 3},
+						{"certification": "R", "release_date": "2001-05-01T00:00:00Z", "type": 4}
+					]}]}
+				}`))
+			}
+		case "/find/tt0133093":
+			_, _ = w.Write([]byte(`{"movie_results": [{"id": 603, "title": "The Matrix", "release_date": "1999-03-31"}]}`))
+		case "/search/movie":
+			_, _ = w.Write([]byte(`{"results": [
+				{"id": 603, "title": "The Matrix", "release_date": "1999-03-31"},
+				{"id": 604, "title": "The Matrix Reloaded", "release_date": "2003-05-15"}
+			]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(tmdbSrv.Close)
+
+	omdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"Response": "True",
+			"imdbRating": "8.7",
+			"imdbVotes": "2,100,000",
+			"Ratings": [{"Source": "Rotten Tomatoes", "Value": "83%"}]
+		}`))
+	}))
+	t.Cleanup(omdbSrv.Close)
+
+	fixedNow := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	tmdbClient := metadata.NewTMDBClient(metadata.TMDBConfig{
+		BaseURL:     tmdbSrv.URL,
+		APIKey:      "test-tmdb-key",
+		RateLimiter: metadata.NewRateLimiter(100, 20),
+		Now:         func() time.Time { return fixedNow },
+	})
+	cachedProvider := metadata.NewCachedProvider(tmdbClient, st, metadata.CacheConfig{
+		Now: func() time.Time { return fixedNow },
+	})
+	enricher := metadata.NewOMDbEnricher(metadata.OMDbConfig{
+		APIKey:  "test-omdb-key",
+		BaseURL: omdbSrv.URL,
+	})
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Provider:  cachedProvider,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+		Enricher:  enricher,
+		Now:       func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	return st, svc, &version, rootDir, profile.ID, tag1.ID, tag2.ID
+}
+
+func TestLibraryServiceLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st, svc, version, rootDir, profileID, tag1ID, tag2ID := setupLibraryFixture(t)
+
+	// 1. Lookup before adding (tmdb:, imdb:, bare tt, free-text)
+	byTMDB, err := svc.Lookup(ctx, "tmdb:603")
+	if err != nil || len(byTMDB) != 1 || byTMDB[0].TMDBID != 603 || byTMDB[0].ID != 0 {
+		t.Fatalf("Lookup tmdb:603 failed: %+v, err=%v", byTMDB, err)
+	}
+	byIMDBPrefix, err := svc.Lookup(ctx, "imdb:tt0133093")
+	if err != nil || len(byIMDBPrefix) != 1 || byIMDBPrefix[0].TMDBID != 603 {
+		t.Fatalf("Lookup imdb:tt0133093 failed: %+v, err=%v", byIMDBPrefix, err)
+	}
+	byBareIMDB, err := svc.Lookup(ctx, "tt0133093")
+	if err != nil || len(byBareIMDB) != 1 || byBareIMDB[0].TMDBID != 603 {
+		t.Fatalf("Lookup bare tt0133093 failed: %+v, err=%v", byBareIMDB, err)
+	}
+
+	// 2. AddMovie persists movie, alt titles, tags, and path
+	added, err := svc.AddMovie(ctx, library.AddMovieRequest{
+		TMDBID:              603,
+		QualityProfileID:    profileID,
+		RootFolderPath:      rootDir,
+		MinimumAvailability: domain.MovieStatusReleased,
+		Monitored:           true,
+		Tags:                []int64{tag1ID, tag2ID},
+	})
+	if err != nil {
+		t.Fatalf("AddMovie: %v", err)
+	}
+
+	wantPath := filepath.Join(rootDir, "The Matrix (1999)")
+	if added.ID <= 0 || added.Path != wantPath {
+		t.Fatalf("unexpected added movie ID=%d Path=%q (want %q)", added.ID, added.Path, wantPath)
+	}
+	if added.Status != domain.MovieStatusReleased || added.CleanTitle != "thematrix" || added.SortTitle != "matrix, the" {
+		t.Fatalf("unexpected derived fields: status=%s clean=%q sort=%q", added.Status, added.CleanTitle, added.SortTitle)
+	}
+	if len(added.AlternateTitles) != 2 || len(added.Tags) != 2 {
+		t.Fatalf("expected 2 alt titles and 2 tags, got alts=%d tags=%d", len(added.AlternateTitles), len(added.Tags))
+	}
+	if added.Ratings.IMDb == nil || added.Ratings.RottenTomatoes == nil {
+		t.Fatalf("expected OMDb enrichment on AddMovie, got %+v", added.Ratings)
+	}
+
+	// Duplicate TMDB ID is rejected with ErrMovieAlreadyExists
+	if _, err := svc.AddMovie(ctx, library.AddMovieRequest{
+		TMDBID:           603,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+	}); !errors.Is(err, library.ErrMovieAlreadyExists) {
+		t.Fatalf("expected ErrMovieAlreadyExists, got %v", err)
+	}
+
+	// Invalid root folder rejected
+	if _, err := svc.AddMovie(ctx, library.AddMovieRequest{
+		TMDBID:           604,
+		QualityProfileID: profileID,
+		RootFolderPath:   "relative/path",
+	}); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("expected ErrInvalidRootFolder for relative path, got %v", err)
+	}
+
+	// 3. Free-text Lookup annotates existing movie (603) and leaves non-added (604) unannotated
+	searchRes, err := svc.Lookup(ctx, "The Matrix")
+	if err != nil || len(searchRes) != 2 {
+		t.Fatalf("Lookup text failed: %+v, err=%v", searchRes, err)
+	}
+	if searchRes[0].ID != added.ID || searchRes[0].Path != wantPath || !searchRes[0].Monitored {
+		t.Fatalf("expected local annotation on search result 0, got %+v", searchRes[0])
+	}
+	if searchRes[1].ID != 0 || searchRes[1].Path != "" {
+		t.Fatalf("expected unannotated search result 1, got %+v", searchRes[1])
+	}
+
+	// 4. GetMovie, GetMovieByTMDB, ListMovies, UpdateMovie
+	byID, err := svc.GetMovie(ctx, added.ID)
+	if err != nil || byID.TMDBID != 603 {
+		t.Fatalf("GetMovie: %+v, err=%v", byID, err)
+	}
+	byTMDBRecord, err := svc.GetMovieByTMDB(ctx, 603)
+	if err != nil || byTMDBRecord.ID != added.ID {
+		t.Fatalf("GetMovieByTMDB: %+v, err=%v", byTMDBRecord, err)
+	}
+	all, err := svc.ListMovies(ctx)
+	if err != nil || len(all) != 1 || len(all[0].Tags) != 2 || len(all[0].AlternateTitles) != 2 {
+		t.Fatalf("ListMovies: %+v, err=%v", all, err)
+	}
+
+	byID.Monitored = false
+	byID.MinimumAvailability = domain.MovieStatusInCinemas
+	byID.Tags = []int64{tag1ID}
+	updated, err := svc.UpdateMovie(ctx, *byID)
+	if err != nil {
+		t.Fatalf("UpdateMovie: %v", err)
+	}
+	if updated.Monitored || updated.MinimumAvailability != domain.MovieStatusInCinemas || len(updated.Tags) != 1 || updated.Tags[0] != tag1ID {
+		t.Fatalf("unexpected updated movie: %+v", updated)
+	}
+
+	// 5. RefreshMovie bypasses fresh cache, updates metadata, replaces alt titles, updates last_info_sync
+	version.Store(2)
+	refreshed, err := svc.RefreshMovie(ctx, added.ID)
+	if err != nil {
+		t.Fatalf("RefreshMovie: %v", err)
+	}
+	if refreshed.Overview != "Updated overview v2" || len(refreshed.Genres) != 2 {
+		t.Fatalf("expected refreshed metadata, got overview=%q genres=%+v", refreshed.Overview, refreshed.Genres)
+	}
+	if len(refreshed.AlternateTitles) != 1 || refreshed.AlternateTitles[0].Title != "Der Matrix" {
+		t.Fatalf("expected replaced alt titles [Der Matrix], got %+v", refreshed.AlternateTitles)
+	}
+	if refreshed.LastInfoSync == nil || refreshed.Monitored {
+		t.Fatalf("expected LastInfoSync set and local Monitored=false preserved, got %+v", refreshed)
+	}
+
+	// 6. DeleteMovie safely refuses path escape and otherwise deletes files + adds import exclusion
+	outsideDir := filepath.Join(t.TempDir(), "escape")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll outsideDir: %v", err)
+	}
+	escapeLink := filepath.Join(rootDir, "The Matrix (1999)")
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := svc.DeleteMovie(ctx, added.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("expected ErrPathOutsideAllowedRoot when movie path symlinks outside root, got %v", err)
+	}
+	// Replace symlink with real movie dir and test safe deletion + import exclusion
+	if err := os.Remove(escapeLink); err != nil {
+		t.Fatalf("Remove symlink: %v", err)
+	}
+	if err := os.MkdirAll(escapeLink, 0o755); err != nil {
+		t.Fatalf("MkdirAll real movie dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(escapeLink, "matrix.mkv"), []byte("video"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	if err := svc.DeleteMovie(ctx, added.ID, library.DeleteOptions{
+		DeleteFiles:        true,
+		AddImportExclusion: true,
+	}); err != nil {
+		t.Fatalf("DeleteMovie: %v", err)
+	}
+	if _, err := os.Stat(escapeLink); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected movie folder deleted, stat err=%v", err)
+	}
+	if _, err := svc.GetMovie(ctx, added.ID); !errors.Is(err, library.ErrMovieNotFound) {
+		t.Fatalf("expected ErrMovieNotFound after DeleteMovie, got %v", err)
+	}
+	excl, err := st.ReadQueries().GetImportExclusionByTMDBID(ctx, 603)
+	if err != nil || excl.TmdbID != 603 || !strings.EqualFold(excl.MovieTitle, "The Matrix") {
+		t.Fatalf("expected import exclusion created, got %+v, err=%v", excl, err)
+	}
+	if _, err := st.ReadQueries().GetMovieByTMDBID(ctx, 603); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected movie deleted from SQLite, got err=%v", err)
+	}
+}

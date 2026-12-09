@@ -1,0 +1,295 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/radarrimport"
+	"github.com/nklmilojevic/telecine/internal/store"
+)
+
+type importRadarrOptions struct {
+	backupPath         string
+	dbPath             string
+	configFlag         string
+	radarrConfigPath   string
+	telecineConfigPath string
+	url                string
+	apiKey             string
+	dataDir            string
+	telecineDBPath     string
+	preserveAPIKey     bool
+	includeHistory     bool
+	dryRun             bool
+	jsonOutput         bool
+
+	dataDirSet        bool
+	telecineDBPathSet bool
+}
+
+func runImportRadarrCmd(
+	ctx context.Context,
+	args []string,
+	stdout io.Writer,
+	stderr io.Writer,
+	lookupEnv func(string) (string, bool),
+) int {
+	opts, err := parseImportRadarrOptions(args, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		_, _ = fmt.Fprintf(stderr, "telecine import-radarr: %v\n", err)
+		return 2
+	}
+
+	report, err := executeImportRadarr(ctx, opts, lookupEnv)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "telecine import-radarr: %v\n", err)
+		return 1
+	}
+
+	if opts.jsonOutput {
+		return writeImportJSONReport(stdout, stderr, "import-radarr", report)
+	}
+
+	_, _ = fmt.Fprint(stdout, radarrimport.FormatReportText(report))
+	return 0
+}
+
+func writeImportJSONReport(stdout, stderr io.Writer, cmdName string, report any) int {
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(report); err != nil {
+		_, _ = fmt.Fprintf(stderr, "telecine %s: encode report: %v\n", cmdName, err)
+		return 1
+	}
+	return 0
+}
+
+func parseImportRadarrOptions(args []string, stderr io.Writer) (importRadarrOptions, error) {
+	var opts importRadarrOptions
+	fs := flag.NewFlagSet("import-radarr", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	fs.StringVar(&opts.backupPath, "backup", "", "Path to Radarr backup zip (radarr_backup_*.zip)")
+	fs.StringVar(&opts.dbPath, "db", "", "Path to offline Radarr radarr.db")
+	fs.StringVar(&opts.configFlag, "config", "", "Path to Radarr config.xml or telecine config (.yaml/.toml)")
+	fs.StringVar(&opts.radarrConfigPath, "radarr-config", "", "Path to Radarr config.xml (overrides --config for XML)")
+	fs.StringVar(&opts.telecineConfigPath, "telecine-config", "", "Path to telecine config file (.yaml/.toml)")
+	fs.StringVar(&opts.url, "url", "", "Live Radarr base URL (e.g. http://radarr:7878)")
+	fs.StringVar(&opts.apiKey, "api-key", "", "Live Radarr API key")
+	fs.StringVar(&opts.dataDir, "data-dir", "", "Telecine data directory override")
+	fs.StringVar(&opts.telecineDBPath, "db-path", "", "Telecine SQLite database path override")
+	fs.BoolVar(&opts.preserveAPIKey, "preserve-api-key", false, "Preserve Radarr ApiKey in telecine configuration")
+	fs.BoolVar(&opts.includeHistory, "include-history", false, "Import Radarr history records")
+	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview migration without modifying telecine database or config")
+	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit structured JSON report")
+
+	if err := fs.Parse(args); err != nil {
+		return importRadarrOptions{}, err
+	}
+	if fs.NArg() > 0 {
+		return importRadarrOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "data-dir":
+			opts.dataDirSet = true
+		case "db-path":
+			opts.telecineDBPathSet = true
+		}
+	})
+
+	if trimmed := strings.TrimSpace(opts.configFlag); trimmed != "" {
+		ext := strings.ToLower(filepath.Ext(trimmed))
+		switch ext {
+		case ".xml":
+			if opts.radarrConfigPath == "" {
+				opts.radarrConfigPath = trimmed
+			}
+		case ".toml", ".yaml", ".yml":
+			if opts.telecineConfigPath == "" {
+				opts.telecineConfigPath = trimmed
+			}
+		default:
+			// Treat unknown extension alongside --db as Radarr config.xml if --telecine-config is unset.
+			if opts.dbPath != "" && opts.radarrConfigPath == "" {
+				opts.radarrConfigPath = trimmed
+			} else if opts.telecineConfigPath == "" {
+				opts.telecineConfigPath = trimmed
+			}
+		}
+	}
+
+	sources := 0
+	if strings.TrimSpace(opts.backupPath) != "" {
+		sources++
+	}
+	if strings.TrimSpace(opts.dbPath) != "" {
+		sources++
+	}
+	if strings.TrimSpace(opts.url) != "" {
+		sources++
+	}
+	if sources == 0 {
+		return importRadarrOptions{}, errors.New("one of --backup, --db, or --url is required")
+	}
+	if sources > 1 {
+		return importRadarrOptions{}, errors.New("only one of --backup, --db, or --url may be specified")
+	}
+	if strings.TrimSpace(opts.url) != "" && strings.TrimSpace(opts.apiKey) == "" {
+		return importRadarrOptions{}, errors.New("--api-key is required with --url")
+	}
+
+	return opts, nil
+}
+
+type telecineImportPathOpts struct {
+	telecineConfigPath string
+	dataDir            string
+	telecineDBPath     string
+	dryRun             bool
+	dataDirSet         bool
+	telecineDBPathSet  bool
+}
+
+func resolveImportTelecinePaths(opts importRadarrOptions, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
+	return resolveTelecineImportConfig(telecineImportPathOpts{
+		telecineConfigPath: opts.telecineConfigPath,
+		dataDir:            opts.dataDir,
+		telecineDBPath:     opts.telecineDBPath,
+		dryRun:             opts.dryRun,
+		dataDirSet:         opts.dataDirSet,
+		telecineDBPathSet:  opts.telecineDBPathSet,
+	}, lookupEnv)
+}
+
+func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
+	serveOpts := serveOptions{
+		configPath: opts.telecineConfigPath,
+		configSet:  strings.TrimSpace(opts.telecineConfigPath) != "",
+		dataDir:    opts.dataDir,
+		dataDirSet: opts.dataDirSet,
+	}
+	cfgPath := resolveConfigPath(serveOpts, lookupEnv)
+
+	if opts.dryRun {
+		// On dry-run, never create or mutate telecine's config file on disk.
+		if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
+			cfg := config.Default()
+			if opts.dataDirSet && strings.TrimSpace(opts.dataDir) != "" {
+				cfg.DataDir = strings.TrimSpace(opts.dataDir)
+			} else if lookupEnv != nil {
+				if envDir, ok := lookupEnv("TELECINE_DATA_DIR"); ok && strings.TrimSpace(envDir) != "" {
+					cfg.DataDir = strings.TrimSpace(envDir)
+				}
+			}
+			cfg.DBPath = filepath.Join(cfg.DataDir, "telecine.db")
+			if lookupEnv != nil {
+				if envDB, ok := lookupEnv("TELECINE_DB_PATH"); ok && strings.TrimSpace(envDB) != "" {
+					cfg.DBPath = strings.TrimSpace(envDB)
+				}
+			}
+			if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
+				cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
+			}
+			return cfg, cfgPath, nil
+		}
+	}
+
+	cfg, resolvedPath, err := loadAndOverrideConfig(serveOpts, lookupEnv)
+	if err != nil {
+		return config.Config{}, "", err
+	}
+	if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
+		cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
+	}
+	return cfg, resolvedPath, nil
+}
+
+func isZipFilePath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if strings.EqualFold(filepath.Ext(trimmed), ".zip") {
+		return true
+	}
+	f, err := os.Open(trimmed)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	var sig [4]byte
+	n, err := io.ReadFull(f, sig[:])
+	return err == nil && n == 4 && sig[0] == 'P' && sig[1] == 'K' && sig[2] == 3 && sig[3] == 4
+}
+
+func executeImportRadarr(
+	ctx context.Context,
+	opts importRadarrOptions,
+	lookupEnv func(string) (string, bool),
+) (radarrimport.Report, error) {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+
+	cfg, telecineCfgPath, err := resolveImportTelecinePaths(opts, lookupEnv)
+	if err != nil {
+		return radarrimport.Report{}, err
+	}
+
+	dbPath := cfg.DBPath
+	if opts.dryRun {
+		if _, statErr := os.Stat(dbPath); errors.Is(statErr, os.ErrNotExist) {
+			tmpDir, mkErr := os.MkdirTemp("", "telecine-dryrun-*")
+			if mkErr != nil {
+				return radarrimport.Report{}, fmt.Errorf("create temp dry-run dir: %w", mkErr)
+			}
+			defer func() { _ = os.RemoveAll(tmpDir) }()
+			dbPath = filepath.Join(tmpDir, "telecine.db")
+		}
+	}
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return radarrimport.Report{}, fmt.Errorf("open telecine store: %w", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	impOpts := radarrimport.Options{
+		BackupZipPath:  strings.TrimSpace(opts.backupPath),
+		DBPath:         strings.TrimSpace(opts.dbPath),
+		ConfigXMLPath:  strings.TrimSpace(opts.radarrConfigPath),
+		URL:            strings.TrimSpace(opts.url),
+		APIKey:         strings.TrimSpace(opts.apiKey),
+		IncludeHistory: opts.includeHistory,
+		PreserveAPIKey: opts.preserveAPIKey,
+		DryRun:         opts.dryRun,
+	}
+
+	report, err := radarrimport.Import(ctx, st, impOpts)
+	if err != nil {
+		return radarrimport.Report{}, err
+	}
+
+	if opts.preserveAPIKey {
+		if report.ExtractedAPIKey == "" {
+			report.Warnings = append(report.Warnings, "--preserve-api-key was set, but no Radarr ApiKey was found in config.xml or live host config")
+		} else if !opts.dryRun {
+			if err := config.SaveAPIKey(telecineCfgPath, cfg, report.ExtractedAPIKey); err != nil {
+				return radarrimport.Report{}, fmt.Errorf("preserve api key in %q: %w", telecineCfgPath, err)
+			}
+			report.PreservedAPIKey = true
+		}
+	}
+
+	return report, nil
+}

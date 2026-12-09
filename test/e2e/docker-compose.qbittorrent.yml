@@ -1,0 +1,14 @@
+services:
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    environment:
+      - PUID=${E2E_PUID:-1000}
+      - PGID=${E2E_PGID:-1000}
+      - TZ=UTC
+      - WEBUI_PORT=${QBIT_PORT:-18080}
+    ports:
+      - "127.0.0.1:${QBIT_PORT:-18080}:${QBIT_PORT:-18080}"
+    volumes:
+      - "${E2E_CONFIG_DIR}:/config"
+      - "${E2E_DOWNLOADS_DIR}:/downloads"
+      - "${E2E_MOVIES_DIR}:/movies"

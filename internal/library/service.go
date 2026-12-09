@@ -1,0 +1,1021 @@
+package library
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/metadata"
+	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/parser"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+var (
+	// ErrMovieAlreadyExists is returned when adding a movie whose TMDB ID is already in the library.
+	ErrMovieAlreadyExists = errors.New("movie already exists in library")
+	// ErrMovieNotFound is returned when a requested movie does not exist in the library.
+	ErrMovieNotFound = errors.New("movie not found in library")
+	// ErrInvalidRootFolder is returned when a root folder or destination path fails validation.
+	ErrInvalidRootFolder = errors.New("invalid root folder or movie path")
+)
+
+var bareIMDbRegex = regexp.MustCompile(`(?i)^tt\d{6,10}$`)
+
+// ServiceConfig configures a library Service.
+type ServiceConfig struct {
+	Store     *store.Store
+	Provider  metadata.Provider
+	Organizer *organizer.Builder
+	Enricher  metadata.RatingEnricher
+	Now       func() time.Time
+}
+
+// AddMovieRequest describes parameters for adding a movie to the library.
+type AddMovieRequest struct {
+	TMDBID              int                `json:"tmdbId"`
+	QualityProfileID    int64              `json:"qualityProfileId"`
+	RootFolderPath      string             `json:"rootFolderPath"`
+	Path                string             `json:"path,omitempty"`
+	MinimumAvailability domain.MovieStatus `json:"minimumAvailability,omitempty"`
+	Monitored           bool               `json:"monitored"`
+	Tags                []int64            `json:"tags,omitempty"`
+}
+
+// DeleteOptions controls side effects when deleting a movie from the library.
+type DeleteOptions struct {
+	DeleteFiles        bool `json:"deleteFiles"`
+	AddImportExclusion bool `json:"addImportExclusion"`
+}
+
+// Service manages movie lookup, persistence, refresh, and deletion.
+type Service struct {
+	store     *store.Store
+	provider  metadata.Provider
+	organizer *organizer.Builder
+	enricher  metadata.RatingEnricher
+	nowFn     func() time.Time
+}
+
+// NewService constructs a library Service.
+func NewService(cfg ServiceConfig) (*Service, error) {
+	if cfg.Store == nil {
+		return nil, errors.New("library service requires store")
+	}
+	org := cfg.Organizer
+	if org == nil {
+		org = organizer.NewBuilder(organizer.DefaultNamingConfig())
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return &Service{
+		store:     cfg.Store,
+		provider:  cfg.Provider,
+		organizer: org,
+		enricher:  cfg.Enricher,
+		nowFn:     nowFn,
+	}, nil
+}
+
+// Lookup searches metadata for term (`tmdb:<id>`, `imdb:<tt...>`, bare `tt\d+`, or free-text)
+// and annotates matches that already exist in the local database.
+func (s *Service) Lookup(ctx context.Context, term string) ([]domain.Movie, error) {
+	if s.provider == nil {
+		return nil, errors.New("metadata provider is not configured")
+	}
+
+	trimmed := strings.TrimSpace(term)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	results, err := s.lookupUpstream(ctx, trimmed)
+	if err != nil {
+		if errors.Is(err, metadata.ErrNotFound) {
+			return []domain.Movie{}, nil
+		}
+		return nil, err
+	}
+	if len(results) == 0 {
+		return []domain.Movie{}, nil
+	}
+
+	localRows, err := s.store.ReadQueries().ListMovies(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list local movies for lookup annotation: %w", err)
+	}
+	byTMDB := make(map[int]sqlc.Movie, len(localRows))
+	for _, row := range localRows {
+		byTMDB[int(row.TmdbID)] = row
+	}
+
+	for i := range results {
+		if local, ok := byTMDB[results[i].TMDBID]; ok {
+			annotateWithLocal(&results[i], local)
+		}
+	}
+	return results, nil
+}
+
+func (s *Service) lookupUpstream(ctx context.Context, term string) ([]domain.Movie, error) {
+	lower := strings.ToLower(term)
+	switch {
+	case strings.HasPrefix(lower, "tmdb:"):
+		rawID := strings.TrimSpace(term[len("tmdb:"):])
+		id, err := strconv.Atoi(rawID)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("invalid tmdb lookup id %q", rawID)
+		}
+		movie, err := s.provider.LookupTMDB(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if movie == nil {
+			return nil, nil
+		}
+		return []domain.Movie{*movie}, nil
+
+	case strings.HasPrefix(lower, "imdb:"):
+		rawID := strings.TrimSpace(term[len("imdb:"):])
+		normalized := parser.NormalizeImdbID(rawID)
+		if normalized == "" {
+			return nil, fmt.Errorf("invalid imdb lookup id %q", rawID)
+		}
+		movie, err := s.provider.LookupIMDB(ctx, normalized)
+		if err != nil {
+			return nil, err
+		}
+		if movie == nil {
+			return nil, nil
+		}
+		return []domain.Movie{*movie}, nil
+
+	case bareIMDbRegex.MatchString(term):
+		normalized := parser.NormalizeImdbID(term)
+		movie, err := s.provider.LookupIMDB(ctx, normalized)
+		if err != nil {
+			return nil, err
+		}
+		if movie == nil {
+			return nil, nil
+		}
+		return []domain.Movie{*movie}, nil
+
+	default:
+		return s.provider.Search(ctx, term)
+	}
+}
+
+func annotateWithLocal(m *domain.Movie, local sqlc.Movie) {
+	m.ID = local.ID
+	m.Path = local.Path
+	m.RootFolderPath = local.RootFolderPath
+	m.Monitored = local.Monitored != 0
+	m.QualityProfileID = local.QualityProfileID
+	m.MinimumAvailability = domain.MovieStatus(local.MinimumAvailability)
+	if t, err := parseTimestamp(local.AddedAt); err == nil {
+		m.AddedAt = t
+	}
+}
+
+// AddMovie fetches TMDB metadata, computes derived fields and folder path, and atomically
+// persists the movie, its alternate titles, and tags.
+func (s *Service) AddMovie(ctx context.Context, req AddMovieRequest) (*domain.Movie, error) {
+	if s.provider == nil {
+		return nil, errors.New("metadata provider is not configured")
+	}
+	if req.TMDBID <= 0 {
+		return nil, fmt.Errorf("invalid tmdb_id %d", req.TMDBID)
+	}
+	if req.QualityProfileID <= 0 {
+		return nil, fmt.Errorf("invalid quality_profile_id %d", req.QualityProfileID)
+	}
+
+	minAvail := req.MinimumAvailability
+	if minAvail == "" {
+		minAvail = domain.MovieStatusAnnounced
+	}
+	if !minAvail.Valid() {
+		return nil, fmt.Errorf("invalid minimum_availability %q", minAvail)
+	}
+
+	rootFolder, err := validateRootFolderPath(req.RootFolderPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := s.store.ReadQueries().GetMovieByTMDBID(ctx, int64(req.TMDBID)); err == nil {
+		return nil, ErrMovieAlreadyExists
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("check existing movie by tmdb_id: %w", err)
+	}
+
+	meta, err := s.provider.LookupTMDB(ctx, req.TMDBID)
+	if err != nil {
+		return nil, err
+	}
+	if meta == nil {
+		return nil, metadata.ErrNotFound
+	}
+	if s.enricher != nil {
+		_ = s.enricher.Enrich(ctx, meta)
+	}
+
+	now := s.nowFn().UTC()
+	movie := *meta
+	movie.MinimumAvailability = minAvail
+	movie.Monitored = req.Monitored
+	movie.QualityProfileID = req.QualityProfileID
+	movie.RootFolderPath = rootFolder
+	movie.Status = CalculateStatus(movie.InCinemas, movie.DigitalRelease, movie.PhysicalRelease, now)
+	movie.CleanTitle = parser.CleanMovieTitle(movie.Title)
+	movie.SortTitle = strings.ToLower(organizer.TitleThe(movie.Title))
+	movie.AddedAt = now
+	movie.LastInfoSync = &now
+
+	moviePath, err := s.resolveMoviePath(rootFolder, req.Path, movie)
+	if err != nil {
+		return nil, err
+	}
+	movie.Path = moviePath
+
+	tags := dedupeInt64s(req.Tags)
+	altTitles := dedupeAltTitles(movie.AlternateTitles)
+
+	var createdID int64
+	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		params, perr := toCreateMovieParams(movie)
+		if perr != nil {
+			return perr
+		}
+		created, cerr := q.CreateMovie(ctx, params)
+		if cerr != nil {
+			if isUniqueTMDBError(cerr) {
+				return ErrMovieAlreadyExists
+			}
+			return fmt.Errorf("create movie: %w", cerr)
+		}
+		createdID = created.ID
+
+		if err := insertAltTitles(ctx, q, createdID, altTitles); err != nil {
+			return err
+		}
+		for _, tagID := range tags {
+			if err := q.AddMovieTag(ctx, sqlc.AddMovieTagParams{
+				MovieID: createdID,
+				TagID:   tagID,
+			}); err != nil {
+				return fmt.Errorf("add movie tag %d: %w", tagID, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	return s.GetMovie(ctx, createdID)
+}
+
+// GetMovie loads a movie by primary ID along with its tags, alternate titles, and movie file ID.
+func (s *Service) GetMovie(ctx context.Context, id int64) (*domain.Movie, error) {
+	row, err := s.store.ReadQueries().GetMovie(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrMovieNotFound
+		}
+		return nil, fmt.Errorf("get movie %d: %w", id, err)
+	}
+	return s.hydrateMovie(ctx, row)
+}
+
+// GetMovieByTMDB loads a movie by TMDB ID along with its tags, alternate titles, and movie file ID.
+func (s *Service) GetMovieByTMDB(ctx context.Context, tmdbID int) (*domain.Movie, error) {
+	row, err := s.store.ReadQueries().GetMovieByTMDBID(ctx, int64(tmdbID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrMovieNotFound
+		}
+		return nil, fmt.Errorf("get movie by tmdb %d: %w", tmdbID, err)
+	}
+	return s.hydrateMovie(ctx, row)
+}
+
+// ListMovies returns all movies in the library ordered by sort title, hydrated with tags,
+// alternate titles, and linked movie file IDs.
+func (s *Service) ListMovies(ctx context.Context) ([]domain.Movie, error) {
+	q := s.store.ReadQueries()
+	rows, err := q.ListMovies(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list movies: %w", err)
+	}
+	if len(rows) == 0 {
+		return []domain.Movie{}, nil
+	}
+
+	files, err := q.ListMovieFiles(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list movie files: %w", err)
+	}
+	fileByMovie := make(map[int64]int64, len(files))
+	for _, f := range files {
+		fileByMovie[f.MovieID] = f.ID
+	}
+
+	allAlts, err := q.ListAllMovieAltTitles(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list movie alt titles: %w", err)
+	}
+	altsByMovie := make(map[int64][]domain.MovieAltTitle)
+	for _, at := range allAlts {
+		altsByMovie[at.MovieID] = append(altsByMovie[at.MovieID], altTitleFromSQLC(at))
+	}
+
+	allTags, err := q.ListAllMovieTags(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list movie tags: %w", err)
+	}
+	tagsByMovie := make(map[int64][]int64)
+	for _, mt := range allTags {
+		tagsByMovie[mt.MovieID] = append(tagsByMovie[mt.MovieID], mt.TagID)
+	}
+
+	out := make([]domain.Movie, 0, len(rows))
+	for _, row := range rows {
+		m, err := movieFromSQLC(row)
+		if err != nil {
+			return nil, err
+		}
+		if fid, ok := fileByMovie[row.ID]; ok {
+			m.MovieFileID = &fid
+		}
+		if alts := altsByMovie[row.ID]; len(alts) > 0 {
+			m.AlternateTitles = alts
+		}
+		if tags := tagsByMovie[row.ID]; len(tags) > 0 {
+			m.Tags = tags
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// UpdateMovie updates an existing movie record and its tag associations atomically.
+func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.Movie, error) {
+	if movie.ID <= 0 {
+		return nil, ErrMovieNotFound
+	}
+	if movie.MinimumAvailability != "" && !movie.MinimumAvailability.Valid() {
+		return nil, fmt.Errorf("invalid minimum_availability %q", movie.MinimumAvailability)
+	}
+	if strings.TrimSpace(movie.RootFolderPath) != "" {
+		cleanedRoot, err := validateRootFolderPath(movie.RootFolderPath)
+		if err != nil {
+			return nil, err
+		}
+		movie.RootFolderPath = cleanedRoot
+		if strings.TrimSpace(movie.Path) != "" {
+			if err := validateContainedLexical(cleanedRoot, movie.Path); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	tags := dedupeInt64s(movie.Tags)
+	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		params, err := toUpdateMovieParams(movie)
+		if err != nil {
+			return err
+		}
+		if _, err := q.UpdateMovie(ctx, params); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrMovieNotFound
+			}
+			return fmt.Errorf("update movie %d: %w", movie.ID, err)
+		}
+		if err := q.ClearMovieTags(ctx, movie.ID); err != nil {
+			return fmt.Errorf("clear movie tags %d: %w", movie.ID, err)
+		}
+		for _, tagID := range tags {
+			if err := q.AddMovieTag(ctx, sqlc.AddMovieTagParams{
+				MovieID: movie.ID,
+				TagID:   tagID,
+			}); err != nil {
+				return fmt.Errorf("add movie tag %d: %w", tagID, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	return s.GetMovie(ctx, movie.ID)
+}
+
+// DeleteMovie removes a movie from the database, optionally recording an import exclusion
+// and safely deleting movie files strictly contained inside the root folder.
+func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions) error {
+	existing, err := s.GetMovie(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	if opts.DeleteFiles && strings.TrimSpace(existing.Path) != "" {
+		if err := s.deleteMovieDirSafely(ctx, *existing); err != nil {
+			return err
+		}
+	}
+
+	return s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		if opts.AddImportExclusion {
+			if _, err := q.GetImportExclusionByTMDBID(ctx, int64(existing.TMDBID)); errors.Is(err, sql.ErrNoRows) {
+				if _, err := q.CreateImportExclusion(ctx, sqlc.CreateImportExclusionParams{
+					TmdbID:     int64(existing.TMDBID),
+					MovieTitle: existing.Title,
+					MovieYear:  int64(existing.Year),
+				}); err != nil {
+					return fmt.Errorf("create import exclusion: %w", err)
+				}
+			} else if err != nil {
+				return fmt.Errorf("check import exclusion: %w", err)
+			}
+		}
+
+		if err := q.DeleteMovie(ctx, id); err != nil {
+			return fmt.Errorf("delete movie %d: %w", id, err)
+		}
+		return nil
+	})
+}
+
+// RefreshMovie forces a metadata refresh from the provider, applies optional rating enrichment,
+// recalculates Status, and atomically updates the movie and replaces its alternate titles.
+func (s *Service) RefreshMovie(ctx context.Context, id int64) (*domain.Movie, error) {
+	if s.provider == nil {
+		return nil, errors.New("metadata provider is not configured")
+	}
+
+	existing, err := s.GetMovie(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	fresh, err := s.provider.LookupTMDB(metadata.WithForceRefresh(ctx), existing.TMDBID)
+	if err != nil {
+		return nil, err
+	}
+	if fresh == nil {
+		return nil, metadata.ErrNotFound
+	}
+	if s.enricher != nil {
+		_ = s.enricher.Enrich(ctx, fresh)
+	}
+
+	now := s.nowFn().UTC()
+	updated := *existing
+	updated.IMDbID = fresh.IMDbID
+	updated.Title = fresh.Title
+	updated.OriginalTitle = fresh.OriginalTitle
+	updated.SortTitle = strings.ToLower(organizer.TitleThe(fresh.Title))
+	updated.CleanTitle = parser.CleanMovieTitle(fresh.Title)
+	updated.Year = fresh.Year
+	updated.SecondaryYear = fresh.SecondaryYear
+	updated.Overview = fresh.Overview
+	updated.Runtime = fresh.Runtime
+	updated.Collection = fresh.Collection
+	updated.OriginalLanguage = fresh.OriginalLanguage
+	updated.Genres = fresh.Genres
+	updated.Certification = fresh.Certification
+	updated.Studio = fresh.Studio
+	updated.Website = fresh.Website
+	updated.YouTubeTrailerID = fresh.YouTubeTrailerID
+	updated.Popularity = fresh.Popularity
+	updated.Ratings = fresh.Ratings
+	updated.Images = fresh.Images
+	updated.InCinemas = fresh.InCinemas
+	updated.DigitalRelease = fresh.DigitalRelease
+	updated.PhysicalRelease = fresh.PhysicalRelease
+	updated.Status = CalculateStatus(fresh.InCinemas, fresh.DigitalRelease, fresh.PhysicalRelease, now)
+	updated.LastInfoSync = &now
+
+	altTitles := dedupeAltTitles(fresh.AlternateTitles)
+
+	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		params, perr := toUpdateMovieParams(updated)
+		if perr != nil {
+			return perr
+		}
+		if _, err := q.UpdateMovie(ctx, params); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrMovieNotFound
+			}
+			return fmt.Errorf("update refreshed movie %d: %w", updated.ID, err)
+		}
+		if err := q.DeleteMovieAltTitlesByMovie(ctx, updated.ID); err != nil {
+			return fmt.Errorf("delete old alt titles for movie %d: %w", updated.ID, err)
+		}
+		return insertAltTitles(ctx, q, updated.ID, altTitles)
+	}); err != nil {
+		return nil, err
+	}
+
+	return s.GetMovie(ctx, id)
+}
+
+func (s *Service) resolveMoviePath(rootFolder, explicitPath string, movie domain.Movie) (string, error) {
+	if strings.TrimSpace(explicitPath) != "" {
+		cleaned := filepath.Clean(explicitPath)
+		if err := validateContainedLexical(rootFolder, cleaned); err != nil {
+			return "", err
+		}
+		return cleaned, nil
+	}
+
+	folderName := s.organizer.BuildFolderName(movie)
+	if strings.TrimSpace(folderName) == "" {
+		return "", fmt.Errorf("%w: could not build movie folder name for %q", ErrInvalidRootFolder, movie.Title)
+	}
+	joined := filepath.Join(rootFolder, folderName)
+	if err := validateContainedLexical(rootFolder, joined); err != nil {
+		return "", err
+	}
+	return joined, nil
+}
+
+func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
+	var candidateRoots []string
+	if strings.TrimSpace(movie.RootFolderPath) != "" {
+		candidateRoots = append(candidateRoots, movie.RootFolderPath)
+	}
+	roots, err := s.store.ReadQueries().ListRootFolders(ctx)
+	if err != nil {
+		return fmt.Errorf("list root folders: %w", err)
+	}
+	for _, rf := range roots {
+		candidateRoots = append(candidateRoots, rf.Path)
+	}
+	if len(candidateRoots) == 0 {
+		return fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
+	}
+
+	// If neither the movie directory nor its root exists on disk, still reject unsafe paths
+	// while avoiding unnecessary I/O failures on already-removed folders.
+	if _, statErr := os.Lstat(movie.Path); errors.Is(statErr, os.ErrNotExist) {
+		for _, root := range candidateRoots {
+			if validateContainedLexical(root, movie.Path) == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: movie path %q is outside allowed root folders", importer.ErrPathOutsideAllowedRoot, movie.Path)
+	}
+
+	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(candidateRoots, movie.Path)
+	if err != nil {
+		return err
+	}
+	if resolvedTarget == matchedBase {
+		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
+	}
+	return os.RemoveAll(resolvedTarget)
+}
+
+func validateRootFolderPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: root_folder_path must not be empty", ErrInvalidRootFolder)
+	}
+	if hasDotDot(trimmed) {
+		return "", fmt.Errorf("%w: root_folder_path must not contain '..'", ErrInvalidRootFolder)
+	}
+	cleaned := filepath.Clean(trimmed)
+	if !filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("%w: root_folder_path %q must be absolute", ErrInvalidRootFolder, raw)
+	}
+	return cleaned, nil
+}
+
+func validateContainedLexical(rootDir, targetPath string) error {
+	if hasDotDot(targetPath) {
+		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetPath)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRootFolder, err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: %q must be a strict subdirectory of %q", importer.ErrPathOutsideAllowedRoot, cleanTarget, cleanRoot)
+	}
+	return nil
+}
+
+func hasDotDot(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) hydrateMovie(ctx context.Context, row sqlc.Movie) (*domain.Movie, error) {
+	m, err := movieFromSQLC(row)
+	if err != nil {
+		return nil, err
+	}
+	q := s.store.ReadQueries()
+
+	if mf, err := q.GetMovieFileByMovieID(ctx, row.ID); err == nil {
+		m.MovieFileID = &mf.ID
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("get movie file for movie %d: %w", row.ID, err)
+	}
+
+	altRows, err := q.ListMovieAltTitles(ctx, row.ID)
+	if err != nil {
+		return nil, fmt.Errorf("list alt titles for movie %d: %w", row.ID, err)
+	}
+	if len(altRows) > 0 {
+		m.AlternateTitles = make([]domain.MovieAltTitle, 0, len(altRows))
+		for _, at := range altRows {
+			m.AlternateTitles = append(m.AlternateTitles, altTitleFromSQLC(at))
+		}
+	}
+
+	tagRows, err := q.ListMovieTags(ctx, row.ID)
+	if err != nil {
+		return nil, fmt.Errorf("list tags for movie %d: %w", row.ID, err)
+	}
+	if len(tagRows) > 0 {
+		m.Tags = make([]int64, 0, len(tagRows))
+		for _, t := range tagRows {
+			m.Tags = append(m.Tags, t.ID)
+		}
+	}
+
+	return &m, nil
+}
+
+func insertAltTitles(ctx context.Context, q *sqlc.Queries, movieID int64, alts []domain.MovieAltTitle) error {
+	for _, at := range alts {
+		src := at.SourceType
+		if src == "" {
+			src = domain.AltTitleSourceTMDB
+		}
+		clean := at.CleanTitle
+		if clean == "" {
+			clean = parser.CleanMovieTitle(at.Title)
+		}
+		if _, err := q.AddMovieAltTitle(ctx, sqlc.AddMovieAltTitleParams{
+			MovieID:    movieID,
+			SourceType: string(src),
+			Title:      at.Title,
+			CleanTitle: clean,
+		}); err != nil {
+			return fmt.Errorf("insert alt title %q: %w", at.Title, err)
+		}
+	}
+	return nil
+}
+
+func dedupeAltTitles(alts []domain.MovieAltTitle) []domain.MovieAltTitle {
+	seen := make(map[string]struct{}, len(alts))
+	out := make([]domain.MovieAltTitle, 0, len(alts))
+	for _, at := range alts {
+		title := strings.TrimSpace(at.Title)
+		if title == "" {
+			continue
+		}
+		key := strings.ToLower(title)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		at.Title = title
+		if at.CleanTitle == "" {
+			at.CleanTitle = parser.CleanMovieTitle(title)
+		}
+		if at.SourceType == "" {
+			at.SourceType = domain.AltTitleSourceTMDB
+		}
+		out = append(out, at)
+	}
+	return out
+}
+
+func dedupeInt64s(vals []int64) []int64 {
+	if len(vals) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(vals))
+	out := make([]int64, 0, len(vals))
+	for _, v := range vals {
+		if v <= 0 {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func isUniqueTMDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") && strings.Contains(msg, "tmdb_id")
+}
+
+type encodedMovieFields struct {
+	secYear    sql.NullInt64
+	colID      sql.NullInt64
+	colTitle   string
+	monitored  int64
+	genres     string
+	ratings    string
+	images     string
+	inCinemas  sql.NullString
+	physical   sql.NullString
+	digital    sql.NullString
+	lastSync   sql.NullString
+	lastSearch sql.NullString
+}
+
+func encodeMovieFields(m domain.Movie) (encodedMovieFields, error) {
+	genresJSON, ratingsJSON, imagesJSON, err := marshalMovieJSON(m)
+	if err != nil {
+		return encodedMovieFields{}, err
+	}
+	var secYear sql.NullInt64
+	if m.SecondaryYear != nil {
+		secYear = sql.NullInt64{Int64: int64(*m.SecondaryYear), Valid: true}
+	}
+	var colID sql.NullInt64
+	var colTitle string
+	if m.Collection != nil && m.Collection.TMDBID > 0 {
+		colID = sql.NullInt64{Int64: int64(m.Collection.TMDBID), Valid: true}
+		colTitle = m.Collection.Title
+	}
+	monitored := int64(0)
+	if m.Monitored {
+		monitored = 1
+	}
+	return encodedMovieFields{
+		secYear:    secYear,
+		colID:      colID,
+		colTitle:   colTitle,
+		monitored:  monitored,
+		genres:     genresJSON,
+		ratings:    ratingsJSON,
+		images:     imagesJSON,
+		inCinemas:  nullTimeStr(m.InCinemas),
+		physical:   nullTimeStr(m.PhysicalRelease),
+		digital:    nullTimeStr(m.DigitalRelease),
+		lastSync:   nullTimeStr(m.LastInfoSync),
+		lastSearch: nullTimeStr(m.LastSearchTime),
+	}, nil
+}
+
+func toCreateMovieParams(m domain.Movie) (sqlc.CreateMovieParams, error) {
+	enc, err := encodeMovieFields(m)
+	if err != nil {
+		return sqlc.CreateMovieParams{}, err
+	}
+	addedAt := m.AddedAt.UTC()
+	if addedAt.IsZero() {
+		addedAt = time.Now().UTC()
+	}
+
+	return sqlc.CreateMovieParams{
+		TmdbID:              int64(m.TMDBID),
+		ImdbID:              m.IMDbID,
+		Title:               m.Title,
+		OriginalTitle:       m.OriginalTitle,
+		SortTitle:           m.SortTitle,
+		CleanTitle:          m.CleanTitle,
+		Year:                int64(m.Year),
+		SecondaryYear:       enc.secYear,
+		Overview:            m.Overview,
+		Runtime:             int64(m.Runtime),
+		Status:              string(m.Status),
+		MinimumAvailability: string(m.MinimumAvailability),
+		Monitored:           enc.monitored,
+		Path:                m.Path,
+		RootFolderPath:      m.RootFolderPath,
+		QualityProfileID:    m.QualityProfileID,
+		CollectionTmdbID:    enc.colID,
+		CollectionTitle:     enc.colTitle,
+		OriginalLanguageID:  int64(m.OriginalLanguage.ID),
+		GenresJson:          enc.genres,
+		Certification:       m.Certification,
+		Studio:              m.Studio,
+		Website:             m.Website,
+		YoutubeTrailerID:    m.YouTubeTrailerID,
+		Popularity:          m.Popularity,
+		RatingsJson:         enc.ratings,
+		ImagesJson:          enc.images,
+		InCinemas:           enc.inCinemas,
+		PhysicalRelease:     enc.physical,
+		DigitalRelease:      enc.digital,
+		AddedAt:             addedAt.Format(time.RFC3339),
+		LastInfoSync:        enc.lastSync,
+		LastSearchTime:      enc.lastSearch,
+	}, nil
+}
+
+func toUpdateMovieParams(m domain.Movie) (sqlc.UpdateMovieParams, error) {
+	enc, err := encodeMovieFields(m)
+	if err != nil {
+		return sqlc.UpdateMovieParams{}, err
+	}
+
+	return sqlc.UpdateMovieParams{
+		ImdbID:              m.IMDbID,
+		Title:               m.Title,
+		OriginalTitle:       m.OriginalTitle,
+		SortTitle:           m.SortTitle,
+		CleanTitle:          m.CleanTitle,
+		Year:                int64(m.Year),
+		SecondaryYear:       enc.secYear,
+		Overview:            m.Overview,
+		Runtime:             int64(m.Runtime),
+		Status:              string(m.Status),
+		MinimumAvailability: string(m.MinimumAvailability),
+		Monitored:           enc.monitored,
+		Path:                m.Path,
+		RootFolderPath:      m.RootFolderPath,
+		QualityProfileID:    m.QualityProfileID,
+		CollectionTmdbID:    enc.colID,
+		CollectionTitle:     enc.colTitle,
+		OriginalLanguageID:  int64(m.OriginalLanguage.ID),
+		GenresJson:          enc.genres,
+		Certification:       m.Certification,
+		Studio:              m.Studio,
+		Website:             m.Website,
+		YoutubeTrailerID:    m.YouTubeTrailerID,
+		Popularity:          m.Popularity,
+		RatingsJson:         enc.ratings,
+		ImagesJson:          enc.images,
+		InCinemas:           enc.inCinemas,
+		PhysicalRelease:     enc.physical,
+		DigitalRelease:      enc.digital,
+		LastInfoSync:        enc.lastSync,
+		LastSearchTime:      enc.lastSearch,
+		ID:                  m.ID,
+	}, nil
+}
+
+func marshalMovieJSON(m domain.Movie) (genresJSON, ratingsJSON, imagesJSON string, err error) {
+	genres := m.Genres
+	if genres == nil {
+		genres = []string{}
+	}
+	gb, err := json.Marshal(genres)
+	if err != nil {
+		return "", "", "", fmt.Errorf("marshal genres: %w", err)
+	}
+	rb, err := json.Marshal(m.Ratings)
+	if err != nil {
+		return "", "", "", fmt.Errorf("marshal ratings: %w", err)
+	}
+	images := m.Images
+	if images == nil {
+		images = []domain.Image{}
+	}
+	ib, err := json.Marshal(images)
+	if err != nil {
+		return "", "", "", fmt.Errorf("marshal images: %w", err)
+	}
+	return string(gb), string(rb), string(ib), nil
+}
+
+func movieFromSQLC(row sqlc.Movie) (domain.Movie, error) {
+	var genres []string
+	if strings.TrimSpace(row.GenresJson) != "" {
+		if err := json.Unmarshal([]byte(row.GenresJson), &genres); err != nil {
+			return domain.Movie{}, fmt.Errorf("unmarshal genres for movie %d: %w", row.ID, err)
+		}
+	}
+	var ratings domain.Ratings
+	if strings.TrimSpace(row.RatingsJson) != "" {
+		if err := json.Unmarshal([]byte(row.RatingsJson), &ratings); err != nil {
+			return domain.Movie{}, fmt.Errorf("unmarshal ratings for movie %d: %w", row.ID, err)
+		}
+	}
+	var images []domain.Image
+	if strings.TrimSpace(row.ImagesJson) != "" {
+		if err := json.Unmarshal([]byte(row.ImagesJson), &images); err != nil {
+			return domain.Movie{}, fmt.Errorf("unmarshal images for movie %d: %w", row.ID, err)
+		}
+	}
+
+	var secYear *int
+	if row.SecondaryYear.Valid {
+		v := int(row.SecondaryYear.Int64)
+		secYear = &v
+	}
+
+	var col *domain.Collection
+	if row.CollectionTmdbID.Valid {
+		col = &domain.Collection{
+			TMDBID: int(row.CollectionTmdbID.Int64),
+			Title:  row.CollectionTitle,
+		}
+	}
+
+	origLang, ok := domain.LanguageByID(int(row.OriginalLanguageID))
+	if !ok {
+		origLang = domain.LanguageUnknown
+	}
+
+	addedAt, _ := parseTimestamp(row.AddedAt)
+
+	return domain.Movie{
+		ID:                  row.ID,
+		TMDBID:              int(row.TmdbID),
+		IMDbID:              row.ImdbID,
+		Title:               row.Title,
+		OriginalTitle:       row.OriginalTitle,
+		SortTitle:           row.SortTitle,
+		CleanTitle:          row.CleanTitle,
+		Year:                int(row.Year),
+		SecondaryYear:       secYear,
+		Overview:            row.Overview,
+		Runtime:             int(row.Runtime),
+		Status:              domain.MovieStatus(row.Status),
+		MinimumAvailability: domain.MovieStatus(row.MinimumAvailability),
+		Monitored:           row.Monitored != 0,
+		Path:                row.Path,
+		RootFolderPath:      row.RootFolderPath,
+		QualityProfileID:    row.QualityProfileID,
+		Collection:          col,
+		OriginalLanguage:    origLang,
+		Genres:              genres,
+		Certification:       row.Certification,
+		Studio:              row.Studio,
+		Website:             row.Website,
+		YouTubeTrailerID:    row.YoutubeTrailerID,
+		Popularity:          row.Popularity,
+		Ratings:             ratings,
+		Images:              images,
+		InCinemas:           parseNullTimestamp(row.InCinemas),
+		PhysicalRelease:     parseNullTimestamp(row.PhysicalRelease),
+		DigitalRelease:      parseNullTimestamp(row.DigitalRelease),
+		AddedAt:             addedAt,
+		LastInfoSync:        parseNullTimestamp(row.LastInfoSync),
+		LastSearchTime:      parseNullTimestamp(row.LastSearchTime),
+	}, nil
+}
+
+func altTitleFromSQLC(row sqlc.MovieAltTitle) domain.MovieAltTitle {
+	return domain.MovieAltTitle{
+		ID:         row.ID,
+		MovieID:    row.MovieID,
+		SourceType: domain.AltTitleSource(row.SourceType),
+		Title:      row.Title,
+		CleanTitle: row.CleanTitle,
+	}
+}
+
+func nullTimeStr(t *time.Time) sql.NullString {
+	if t == nil || t.IsZero() {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: t.UTC().Format(time.RFC3339), Valid: true}
+}
+
+func parseNullTimestamp(ns sql.NullString) *time.Time {
+	if !ns.Valid || strings.TrimSpace(ns.String) == "" {
+		return nil
+	}
+	t, err := parseTimestamp(ns.String)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+func parseTimestamp(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC(), nil
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	return t.UTC(), err
+}

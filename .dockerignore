@@ -1,0 +1,10 @@
+.git
+web/node_modules
+web/.svelte-kit
+test/e2e/.tmp
+bin/
+*.db
+*.db-wal
+*.db-shm
+decisions.tsv
+coverage.*

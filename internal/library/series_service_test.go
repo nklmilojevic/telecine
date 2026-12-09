@@ -1,0 +1,821 @@
+package library_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/library"
+	"github.com/nklmilojevic/telecine/internal/metadata"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+type stubTVProvider struct {
+	mu          sync.Mutex
+	searchRes   map[string][]domain.Series
+	byTVDB      map[int]*metadata.TVSeriesDetails
+	byIMDB      map[string]*metadata.TVSeriesDetails
+	forceChecks atomic.Int32
+}
+
+func (p *stubTVProvider) SearchSeries(_ context.Context, query string) ([]domain.Series, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	res := p.searchRes[query]
+	out := make([]domain.Series, len(res))
+	copy(out, res)
+	return out, nil
+}
+
+func (p *stubTVProvider) LookupTVDB(ctx context.Context, tvdbID int) (*metadata.TVSeriesDetails, error) {
+	if metadata.ForceRefresh(ctx) {
+		p.forceChecks.Add(1)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.byTVDB[tvdbID]
+	if !ok {
+		return nil, metadata.ErrNotFound
+	}
+	return cloneTVDetails(d), nil
+}
+
+func (p *stubTVProvider) LookupIMDBSeries(_ context.Context, imdbID string) (*metadata.TVSeriesDetails, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.byIMDB[imdbID]
+	if !ok {
+		return nil, metadata.ErrNotFound
+	}
+	return cloneTVDetails(d), nil
+}
+
+func cloneTVDetails(d *metadata.TVSeriesDetails) *metadata.TVSeriesDetails {
+	if d == nil {
+		return nil
+	}
+	ser := d.Series
+	ser.Genres = append([]string(nil), d.Series.Genres...)
+	ser.Images = append([]domain.Image(nil), d.Series.Images...)
+	ser.Seasons = append([]domain.Season(nil), d.Series.Seasons...)
+	ser.AlternateTitles = append([]domain.SeriesAltTitle(nil), d.Series.AlternateTitles...)
+	eps := make([]domain.Episode, len(d.Episodes))
+	copy(eps, d.Episodes)
+	return &metadata.TVSeriesDetails{
+		Series:   ser,
+		Episodes: eps,
+	}
+}
+
+func setupSeriesFixture(t *testing.T) (*store.Store, *library.SeriesService, *stubTVProvider, string, int64, int64, int64, time.Time) {
+	t.Helper()
+	ctx := context.Background()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine-tv.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+
+	rootDir := filepath.Join(t.TempDir(), "tv")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll rootDir: %v", err)
+	}
+	fixedNow := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	nowStr := fixedNow.Format(time.RFC3339)
+
+	if _, err := st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path:       rootDir,
+		Accessible: 1,
+		MediaType:  string(domain.MediaTypeSeries),
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolderWithMediaType: %v", err)
+	}
+
+	profile, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:       "WEB-1080p",
+		Cutoff:     7,
+		ItemsJson:  `[]`,
+		LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	tag1, err := st.WriteQueries().CreateTag(ctx, "drama")
+	if err != nil {
+		t.Fatalf("CreateTag 1: %v", err)
+	}
+	tag2, err := st.WriteQueries().CreateTag(ctx, "scifi")
+	if err != nil {
+		t.Fatalf("CreateTag 2: %v", err)
+	}
+
+	sev := domain.Series{
+		TVDBID:           371980,
+		TMDBID:           95396,
+		IMDbID:           "tt11280740",
+		TVMazeID:         44933,
+		Title:            "Severance",
+		OriginalTitle:    "Severance",
+		TitleSlug:        "severance",
+		Year:             2022,
+		Overview:         "Mark leads a team of office workers.",
+		Runtime:          50,
+		Network:          "Apple TV+",
+		Certification:    "TV-MA",
+		Status:           domain.SeriesStatusContinuing,
+		SeriesType:       domain.SeriesTypeStandard,
+		OriginalLanguage: domain.LanguageEnglish,
+		Genres:           []string{"Drama", "Mystery"},
+		Ratings:          domain.Ratings{IMDb: &domain.Rating{Votes: 300000, Value: 8.7, Type: domain.RatingTypeUser}},
+		Images:           []domain.Image{{CoverType: domain.ImageTypePoster, URL: "/poster.jpg", RemoteURL: "https://img/poster.jpg"}},
+		FirstAired:       ptrTime(time.Date(2022, 2, 18, 0, 0, 0, 0, time.UTC)),
+		Seasons: []domain.Season{
+			{SeasonNumber: 0, Monitored: false},
+			{SeasonNumber: 1, Monitored: true},
+			{SeasonNumber: 2, Monitored: true},
+		},
+		AlternateTitles: []domain.SeriesAltTitle{
+			{Title: "Severance (2022)"},
+			{Title: "Rozdzielenie"},
+		},
+	}
+
+	sevEpisodes := []domain.Episode{
+		{
+			TVDBID:        8000,
+			SeasonNumber:  0,
+			EpisodeNumber: 1,
+			Title:         "Special Feature",
+			AirDate:       "2022-02-18",
+			AirDateUTC:    ptrTime(time.Date(2022, 2, 18, 5, 0, 0, 0, time.UTC)),
+			Runtime:       15,
+		},
+		{
+			TVDBID:        8001,
+			SeasonNumber:  1,
+			EpisodeNumber: 1,
+			Title:         "Good News About Hell",
+			AirDate:       "2026-12-01",
+			AirDateUTC:    ptrTime(time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC)),
+			Runtime:       57,
+		},
+		{
+			TVDBID:        8002,
+			SeasonNumber:  1,
+			EpisodeNumber: 2,
+			Title:         "Half Loop",
+			AirDate:       "2026-12-05",
+			AirDateUTC:    ptrTime(time.Date(2026, 12, 5, 5, 0, 0, 0, time.UTC)),
+			Runtime:       47,
+		},
+		{
+			TVDBID:        8003,
+			SeasonNumber:  2,
+			EpisodeNumber: 1,
+			Title:         "Hello, Ms. Cobel",
+			AirDate:       "2026-12-12",
+			AirDateUTC:    ptrTime(time.Date(2026, 12, 12, 5, 0, 0, 0, time.UTC)),
+			Runtime:       52,
+		},
+		{
+			TVDBID:        8004,
+			SeasonNumber:  2,
+			EpisodeNumber: 2,
+			Title:         "Goodbye, Mrs. Selvig",
+			AirDate:       "2026-12-19",
+			AirDateUTC:    ptrTime(time.Date(2026, 12, 19, 5, 0, 0, 0, time.UTC)),
+			Runtime:       49,
+		},
+	}
+
+	other := domain.Series{
+		TVDBID:           81189,
+		TMDBID:           1396,
+		IMDbID:           "tt0903747",
+		Title:            "Breaking Bad",
+		TitleSlug:        "breaking-bad",
+		Year:             2008,
+		Status:           domain.SeriesStatusEnded,
+		SeriesType:       domain.SeriesTypeStandard,
+		OriginalLanguage: domain.LanguageEnglish,
+		Seasons: []domain.Season{
+			{SeasonNumber: 1, Monitored: true},
+		},
+	}
+	otherEps := []domain.Episode{
+		{
+			TVDBID:        9001,
+			SeasonNumber:  1,
+			EpisodeNumber: 1,
+			Title:         "Pilot",
+			AirDate:       "2008-01-20",
+			AirDateUTC:    ptrTime(time.Date(2008, 1, 21, 2, 0, 0, 0, time.UTC)),
+		},
+	}
+
+	provider := &stubTVProvider{
+		searchRes: map[string][]domain.Series{
+			"Severance": {sev, other},
+		},
+		byTVDB: map[int]*metadata.TVSeriesDetails{
+			371980: {Series: sev, Episodes: sevEpisodes},
+			81189:  {Series: other, Episodes: otherEps},
+		},
+		byIMDB: map[string]*metadata.TVSeriesDetails{
+			"tt11280740": {Series: sev, Episodes: sevEpisodes},
+			"tt0903747":  {Series: other, Episodes: otherEps},
+		},
+	}
+
+	svc := library.NewSeriesService(st, provider, library.WithSeriesClock(func() time.Time { return fixedNow }))
+	return st, svc, provider, rootDir, profile.ID, tag1.ID, tag2.ID, fixedNow
+}
+
+func TestSeriesLookupAndAnnotation(t *testing.T) {
+	ctx := context.Background()
+	_, svc, _, rootDir, profileID, _, _, _ := setupSeriesFixture(t)
+
+	// Before adding: tvdb:, imdb:, bare tt, and free-text search leave ID=0.
+	byTVDB, err := svc.Lookup(ctx, "tvdb:371980")
+	if err != nil || len(byTVDB) != 1 || byTVDB[0].TVDBID != 371980 || byTVDB[0].ID != 0 {
+		t.Fatalf("Lookup tvdb:371980 = %+v, err=%v", byTVDB, err)
+	}
+	byIMDB, err := svc.Lookup(ctx, "imdb:tt11280740")
+	if err != nil || len(byIMDB) != 1 || byIMDB[0].TVDBID != 371980 || byIMDB[0].ID != 0 {
+		t.Fatalf("Lookup imdb:tt11280740 = %+v, err=%v", byIMDB, err)
+	}
+	byBare, err := svc.Lookup(ctx, "tt11280740")
+	if err != nil || len(byBare) != 1 || byBare[0].TVDBID != 371980 {
+		t.Fatalf("Lookup bare tt11280740 = %+v, err=%v", byBare, err)
+	}
+
+	added, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           371980,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+		Monitored:        true,
+		SeasonFolder:     true,
+		MonitorOption:    "all",
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	// After adding: free-text search annotates tracked series (371980) and leaves untracked (81189) unannotated.
+	res, err := svc.Lookup(ctx, "Severance")
+	if err != nil || len(res) != 2 {
+		t.Fatalf("Lookup Severance = %+v, err=%v", res, err)
+	}
+	if res[0].ID != added.ID || res[0].Path != added.Path || res[0].AddedAt.IsZero() {
+		t.Fatalf("expected annotated tracked series, got %+v", res[0])
+	}
+	if res[1].ID != 0 || res[1].Path != "" || !res[1].AddedAt.IsZero() {
+		t.Fatalf("expected unannotated untracked series, got %+v", res[1])
+	}
+}
+
+func TestSeriesAddMonitorOptionsAndValidation(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name          string
+		monitorOption string
+		seasons       []domain.Season
+		wantSeasons   map[int]bool
+		wantMonitored map[string]bool
+	}{
+		{
+			name:          "all monitors all regular seasons and episodes",
+			monitorOption: "all",
+			wantSeasons:   map[int]bool{0: false, 1: true, 2: true},
+			wantMonitored: map[string]bool{"S00E01": false, "S01E01": true, "S01E02": true, "S02E01": true, "S02E02": true},
+		},
+		{
+			name:          "future monitors only unaired episodes",
+			monitorOption: "future",
+			wantSeasons:   map[int]bool{0: false, 1: false, 2: true},
+			wantMonitored: map[string]bool{"S00E01": false, "S01E01": false, "S01E02": false, "S02E01": true, "S02E02": true},
+		},
+		{
+			name:          "missing monitors all episodes without files",
+			monitorOption: "missing",
+			wantSeasons:   map[int]bool{0: false, 1: true, 2: true},
+			wantMonitored: map[string]bool{"S00E01": false, "S01E01": true, "S01E02": true, "S02E01": true, "S02E02": true},
+		},
+		{
+			name:          "firstSeason monitors only season 1",
+			monitorOption: "firstSeason",
+			wantSeasons:   map[int]bool{0: false, 1: true, 2: false},
+			wantMonitored: map[string]bool{"S00E01": false, "S01E01": true, "S01E02": true, "S02E01": false, "S02E02": false},
+		},
+		{
+			name:          "latestSeason monitors only season 2",
+			monitorOption: "latestSeason",
+			wantSeasons:   map[int]bool{0: false, 1: false, 2: true},
+			wantMonitored: map[string]bool{"S00E01": false, "S01E01": false, "S01E02": false, "S02E01": true, "S02E02": true},
+		},
+		{
+			name:          "pilot monitors only S01E01",
+			monitorOption: "pilot",
+			wantSeasons:   map[int]bool{0: false, 1: true, 2: false},
+			wantMonitored: map[string]bool{"S00E01": false, "S01E01": true, "S01E02": false, "S02E01": false, "S02E02": false},
+		},
+		{
+			name:          "none unmonitors all seasons and episodes",
+			monitorOption: "none",
+			wantSeasons:   map[int]bool{0: false, 1: false, 2: false},
+			wantMonitored: map[string]bool{"S00E01": false, "S01E01": false, "S01E02": false, "S02E01": false, "S02E02": false},
+		},
+		{
+			name:          "existing leaves all unmonitored when no files exist",
+			monitorOption: "existing",
+			wantSeasons:   map[int]bool{0: false, 1: false, 2: false},
+			wantMonitored: map[string]bool{"S00E01": false, "S01E01": false, "S01E02": false, "S02E01": false, "S02E02": false},
+		},
+		{
+			name:          "explicit season overrides adjust monitor flags",
+			monitorOption: "all",
+			seasons:       []domain.Season{{SeasonNumber: 0, Monitored: true}, {SeasonNumber: 2, Monitored: false}},
+			wantSeasons:   map[int]bool{0: true, 1: true, 2: false},
+			wantMonitored: map[string]bool{"S00E01": true, "S01E01": true, "S01E02": true, "S02E01": false, "S02E02": false},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, svc, _, rootDir, profileID, tag1ID, tag2ID, _ := setupSeriesFixture(t)
+			added, err := svc.Add(ctx, library.AddSeriesRequest{
+				TVDBID:           371980,
+				QualityProfileID: profileID,
+				RootFolderPath:   rootDir,
+				Monitored:        true,
+				SeasonFolder:     true,
+				MonitorOption:    tc.monitorOption,
+				Seasons:          tc.seasons,
+				Tags:             []int64{tag1ID, tag2ID},
+			})
+			if err != nil {
+				t.Fatalf("Add(%s): %v", tc.monitorOption, err)
+			}
+
+			wantPath := filepath.Join(rootDir, "Severance")
+			if added.Path != wantPath {
+				t.Fatalf("Path = %q, want %q", added.Path, wantPath)
+			}
+			if len(added.Tags) != 2 || len(added.AlternateTitles) != 2 {
+				t.Fatalf("expected 2 tags and 2 alt titles, got tags=%d alts=%d", len(added.Tags), len(added.AlternateTitles))
+			}
+			for _, sec := range added.Seasons {
+				if want, ok := tc.wantSeasons[sec.SeasonNumber]; ok && sec.Monitored != want {
+					t.Fatalf("season %d Monitored = %v, want %v", sec.SeasonNumber, sec.Monitored, want)
+				}
+			}
+
+			eps, err := svc.ListEpisodes(ctx, added.ID, nil)
+			if err != nil {
+				t.Fatalf("ListEpisodes: %v", err)
+			}
+			for _, ep := range eps {
+				key := fmt.Sprintf("S%02dE%02d", ep.SeasonNumber, ep.EpisodeNumber)
+				if want, ok := tc.wantMonitored[key]; ok && ep.Monitored != want {
+					t.Fatalf("%s Monitored = %v, want %v", key, ep.Monitored, want)
+				}
+			}
+		})
+	}
+
+	// Duplicate TVDB ID rejected with ErrAlreadyExists, explicit Path works without RootFolderPath,
+	// and invalid inputs fail cleanly.
+	_, svc, _, rootDir, profileID, _, _, _ := setupSeriesFixture(t)
+	if _, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           371980,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+		Monitored:        true,
+		SeasonFolder:     true,
+	}); err != nil {
+		t.Fatalf("Add primary: %v", err)
+	}
+	if _, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           371980,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+	}); !errors.Is(err, library.ErrAlreadyExists) {
+		t.Fatalf("expected ErrAlreadyExists, got %v", err)
+	}
+	explicitPath := filepath.Join(rootDir, "Breaking Bad Custom")
+	bb, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           81189,
+		QualityProfileID: profileID,
+		Path:             explicitPath,
+		Monitored:        true,
+	})
+	if err != nil {
+		t.Fatalf("Add with explicit Path: %v", err)
+	}
+	if bb.Path != explicitPath || bb.RootFolderPath != rootDir {
+		t.Fatalf("unexpected explicit path resolution: path=%q root=%q", bb.Path, bb.RootFolderPath)
+	}
+	if _, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           999,
+		QualityProfileID: profileID,
+		RootFolderPath:   "relative/tv",
+	}); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("expected ErrInvalidRootFolder, got %v", err)
+	}
+}
+
+func TestSeriesRefreshPreservesMonitoredAndEpisodeFiles(t *testing.T) {
+	ctx := context.Background()
+	st, svc, provider, rootDir, profileID, _, _, fixedNow := setupSeriesFixture(t)
+
+	added, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           371980,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+		Monitored:        true,
+		SeasonFolder:     true,
+		MonitorOption:    "all",
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	eps, err := svc.ListEpisodes(ctx, added.ID, nil)
+	if err != nil {
+		t.Fatalf("ListEpisodes: %v", err)
+	}
+	var s1e1, s1e2 domain.Episode
+	for _, ep := range eps {
+		if ep.SeasonNumber == 1 && ep.EpisodeNumber == 1 {
+			s1e1 = ep
+		}
+		if ep.SeasonNumber == 1 && ep.EpisodeNumber == 2 {
+			s1e2 = ep
+		}
+	}
+
+	// Link an episode file to S01E01 and unmonitor S01E02 + Season 2.
+	qmBytes, _ := json.Marshal(domain.NewQualityModel(domain.QualityWEBDL1080p, domain.NewRevision()))
+	ef, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      added.ID,
+		SeasonNumber:  1,
+		RelativePath:  "Season 1/Severance - S01E01.mkv",
+		Path:          filepath.Join(added.Path, "Season 1", "Severance - S01E01.mkv"),
+		Size:          1_500_000_000,
+		DateAdded:     fixedNow.Format(time.RFC3339),
+		QualityJson:   string(qmBytes),
+		LanguagesJson: `[{"id":1,"name":"English"}]`,
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile: %v", err)
+	}
+	if err := st.WriteQueries().SetEpisodeFileID(ctx, sqlc.SetEpisodeFileIDParams{
+		EpisodeFileID: sql.NullInt64{Int64: ef.ID, Valid: true},
+		ID:            s1e1.ID,
+	}); err != nil {
+		t.Fatalf("SetEpisodeFileID: %v", err)
+	}
+	if err := svc.SetEpisodesMonitored(ctx, []int64{s1e2.ID}, false); err != nil {
+		t.Fatalf("SetEpisodesMonitored: %v", err)
+	}
+	if err := svc.SetSeasonMonitored(ctx, added.ID, 2, false); err != nil {
+		t.Fatalf("SetSeasonMonitored: %v", err)
+	}
+
+	// Update upstream metadata with new overview, alt title, renamed S01E01, and a brand-new S01E03 + S02E03.
+	provider.mu.Lock()
+	d := provider.byTVDB[371980]
+	d.Series.Overview = "Updated Severance overview v2"
+	d.Series.AlternateTitles = []domain.SeriesAltTitle{{Title: "Severance Refreshed"}}
+	d.Episodes[1].Title = "Good News About Hell (Updated)"
+	d.Episodes = append(d.Episodes,
+		domain.Episode{
+			TVDBID:        8005,
+			SeasonNumber:  1,
+			EpisodeNumber: 3,
+			Title:         "In Perpetuity",
+			AirDate:       "2026-12-08",
+			AirDateUTC:    ptrTime(time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)),
+			Monitored:     true,
+		},
+		domain.Episode{
+			TVDBID:        8006,
+			SeasonNumber:  2,
+			EpisodeNumber: 3,
+			Title:         "Who Is Alive?",
+			AirDate:       "2026-12-26",
+			AirDateUTC:    ptrTime(time.Date(2026, 12, 26, 5, 0, 0, 0, time.UTC)),
+			Monitored:     true,
+		},
+	)
+	provider.mu.Unlock()
+
+	refreshedCount, err := svc.RefreshAll(ctx)
+	if err != nil || refreshedCount != 1 {
+		t.Fatalf("RefreshAll = (%d, %v), want (1, nil)", refreshedCount, err)
+	}
+	if provider.forceChecks.Load() == 0 {
+		t.Fatalf("expected Refresh to pass metadata.WithForceRefresh(ctx)")
+	}
+
+	got, err := svc.Get(ctx, added.ID)
+	if err != nil {
+		t.Fatalf("Get after Refresh: %v", err)
+	}
+	if got.Overview != "Updated Severance overview v2" {
+		t.Fatalf("Overview = %q, want updated", got.Overview)
+	}
+	if len(got.AlternateTitles) != 1 || got.AlternateTitles[0].Title != "Severance Refreshed" {
+		t.Fatalf("unexpected refreshed alt titles: %+v", got.AlternateTitles)
+	}
+
+	epsAfter, err := svc.ListEpisodes(ctx, added.ID, nil)
+	if err != nil {
+		t.Fatalf("ListEpisodes after refresh: %v", err)
+	}
+	byCode := make(map[string]domain.Episode, len(epsAfter))
+	for _, ep := range epsAfter {
+		byCode[fmt.Sprintf("S%02dE%02d", ep.SeasonNumber, ep.EpisodeNumber)] = ep
+	}
+	if byCode["S01E01"].Title != "Good News About Hell (Updated)" || !byCode["S01E01"].HasFile() || *byCode["S01E01"].EpisodeFileID != ef.ID {
+		t.Fatalf("S01E01 did not preserve EpisodeFileID or update title: %+v", byCode["S01E01"])
+	}
+	if byCode["S01E02"].Monitored {
+		t.Fatalf("expected user-unmonitored S01E02 to stay unmonitored after Refresh")
+	}
+	if !byCode["S01E03"].Monitored {
+		t.Fatalf("expected new S01E03 in monitored Season 1 to be monitored")
+	}
+	if byCode["S02E01"].Monitored || byCode["S02E03"].Monitored {
+		t.Fatalf("expected episodes in unmonitored Season 2 to stay/inherit unmonitored: E01=%v E03=%v", byCode["S02E01"].Monitored, byCode["S02E03"].Monitored)
+	}
+}
+
+func TestSeriesCalendarMissingStatsAndToggles(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, rootDir, profileID, tag1ID, tag2ID, fixedNow := setupSeriesFixture(t)
+
+	sev, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           371980,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+		Monitored:        true,
+		SeasonFolder:     true,
+		MonitorOption:    "all",
+		Tags:             []int64{tag1ID},
+	})
+	if err != nil {
+		t.Fatalf("Add Severance: %v", err)
+	}
+
+	// Add Breaking Bad as unmonitored series airing within calendar window?
+	// Let's test unmonitored toggle via Update + SetSeasonMonitored + SetEpisodesMonitored.
+	bb, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           81189,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+		Monitored:        false,
+		SeasonFolder:     false,
+		MonitorOption:    "all",
+	})
+	if err != nil {
+		t.Fatalf("Add Breaking Bad: %v", err)
+	}
+
+	// List returns both series with seasons & tags.
+	allSeries, err := svc.List(ctx)
+	if err != nil || len(allSeries) != 2 {
+		t.Fatalf("List = %d series, err=%v", len(allSeries), err)
+	}
+
+	// Update Severance: change tags, seriesType, quality profile, season 2 monitored=false.
+	sev.Tags = []int64{tag2ID}
+	sev.SeriesType = domain.SeriesTypeDaily
+	sev.Seasons = []domain.Season{{SeasonNumber: 2, Monitored: false}}
+	updatedSev, err := svc.Update(ctx, *sev)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if updatedSev.SeriesType != domain.SeriesTypeDaily || len(updatedSev.Tags) != 1 || updatedSev.Tags[0] != tag2ID {
+		t.Fatalf("unexpected updated series: %+v", updatedSev)
+	}
+
+	// Calendar in [2026-12-01, 2026-12-20]:
+	// With includeUnmonitored=false, Season 2 was unmonitored above, so only S01E01 & S01E02 match.
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	calMon, err := svc.Calendar(ctx, start, end, false)
+	if err != nil || len(calMon) != 2 {
+		t.Fatalf("Calendar(monitored) = %d, err=%v", len(calMon), err)
+	}
+	if calMon[0].Series.ID != sev.ID || calMon[0].Series.Title != "Severance" {
+		t.Fatalf("expected parent Series summary joined on CalendarEpisode, got %+v", calMon[0].Series)
+	}
+
+	// With includeUnmonitored=true, all 4 Dec 2026 episodes match.
+	calAll, err := svc.Calendar(ctx, start, end, true)
+	if err != nil || len(calAll) != 4 {
+		t.Fatalf("Calendar(includeUnmonitored) = %d, err=%v", len(calAll), err)
+	}
+
+	// Re-monitor Season 2, and unmonitor S01E02 individually.
+	if err := svc.SetSeasonMonitored(ctx, sev.ID, 2, true); err != nil {
+		t.Fatalf("SetSeasonMonitored: %v", err)
+	}
+	season1Num := 1
+	s1Eps, err := svc.ListEpisodes(ctx, sev.ID, &season1Num)
+	if err != nil || len(s1Eps) != 2 {
+		t.Fatalf("ListEpisodes(season 1) = %d, err=%v", len(s1Eps), err)
+	}
+	if err := svc.SetEpisodesMonitored(ctx, []int64{s1Eps[1].ID}, false); err != nil {
+		t.Fatalf("SetEpisodesMonitored: %v", err)
+	}
+	gotEp, err := svc.GetEpisode(ctx, s1Eps[1].ID)
+	if err != nil || gotEp.Monitored {
+		t.Fatalf("GetEpisode after unmonitor = %+v, err=%v", gotEp, err)
+	}
+
+	// MissingEpisodes at fixedNow (2026-12-09):
+	// Severance S01E01 is aired & monitored & no file -> missing!
+	// Severance S01E02 is unmonitored -> NOT missing.
+	// Severance S02E01/E02 are future (Dec 12/19) -> NOT missing.
+	// Breaking Bad is unmonitored series -> NOT missing.
+	missing, total, err := svc.MissingEpisodes(ctx, 10, 0)
+	if err != nil || total != 1 || len(missing) != 1 || missing[0].ID != s1Eps[0].ID {
+		t.Fatalf("MissingEpisodes = (%+v, total=%d, err=%v), want S01E01", missing, total, err)
+	}
+
+	// Attach an episode file to S01E01 and check SeriesStats, ListEpisodeFiles, DeleteEpisodeFile.
+	if err := os.MkdirAll(filepath.Join(sev.Path, "Season 1"), 0o755); err != nil {
+		t.Fatalf("MkdirAll Season 1: %v", err)
+	}
+	epDiskPath := filepath.Join(sev.Path, "Season 1", "Severance - S01E01.mkv")
+	if err := os.WriteFile(epDiskPath, []byte("episode-bytes"), 0o644); err != nil {
+		t.Fatalf("WriteFile episode: %v", err)
+	}
+	qmBytes, _ := json.Marshal(domain.NewQualityModel(domain.QualityWEBDL1080p, domain.NewRevision()))
+	ef, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      sev.ID,
+		SeasonNumber:  1,
+		RelativePath:  "Season 1/Severance - S01E01.mkv",
+		Path:          epDiskPath,
+		Size:          2_048,
+		DateAdded:     fixedNow.Format(time.RFC3339),
+		QualityJson:   string(qmBytes),
+		LanguagesJson: `[{"id":1,"name":"English"}]`,
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile: %v", err)
+	}
+	if err := st.WriteQueries().SetEpisodeFileID(ctx, sqlc.SetEpisodeFileIDParams{
+		EpisodeFileID: sql.NullInt64{Int64: ef.ID, Valid: true},
+		ID:            s1Eps[0].ID,
+	}); err != nil {
+		t.Fatalf("SetEpisodeFileID: %v", err)
+	}
+
+	stats, err := svc.SeriesStats(ctx, sev.ID)
+	if err != nil {
+		t.Fatalf("SeriesStats: %v", err)
+	}
+	if stats.SeasonCount != 2 || stats.TotalEpisodeCount != 4 || stats.EpisodeCount != 1 || stats.EpisodeFileCount != 1 || stats.SizeOnDisk != 2_048 || stats.PercentComplete != 100 {
+		t.Fatalf("unexpected SeriesStats: %+v", stats)
+	}
+
+	files, err := svc.ListEpisodeFiles(ctx, sev.ID)
+	if err != nil || len(files) != 1 || files[0].Size != 2_048 {
+		t.Fatalf("ListEpisodeFiles = %+v, err=%v", files, err)
+	}
+
+	// DeleteEpisodeFile clears episode_file_id and deletes file from disk.
+	if err := svc.DeleteEpisodeFile(ctx, ef.ID, true); err != nil {
+		t.Fatalf("DeleteEpisodeFile: %v", err)
+	}
+	if _, err := os.Stat(epDiskPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected episode file deleted from disk, stat err=%v", err)
+	}
+	epAfterDel, err := svc.GetEpisode(ctx, s1Eps[0].ID)
+	if err != nil || epAfterDel.HasFile() {
+		t.Fatalf("expected episode_file_id cleared after DeleteEpisodeFile, got %+v, err=%v", epAfterDel, err)
+	}
+
+	_ = bb
+}
+
+func TestSeriesDeleteSafetyAndCascades(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, rootDir, profileID, _, _, _ := setupSeriesFixture(t)
+
+	sev, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           371980,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+		Monitored:        true,
+		SeasonFolder:     true,
+	})
+	if err != nil {
+		t.Fatalf("Add Severance: %v", err)
+	}
+	bb, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           81189,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+		Monitored:        true,
+		SeasonFolder:     true,
+	})
+	if err != nil {
+		t.Fatalf("Add Breaking Bad: %v", err)
+	}
+
+	// DB-only delete leaves disk files intact and cascades DB children.
+	if err := os.MkdirAll(bb.Path, 0o755); err != nil {
+		t.Fatalf("MkdirAll bb.Path: %v", err)
+	}
+	bbFile := filepath.Join(bb.Path, "pilot.mkv")
+	if err := os.WriteFile(bbFile, []byte("keep-me"), 0o644); err != nil {
+		t.Fatalf("WriteFile bbFile: %v", err)
+	}
+	if err := svc.Delete(ctx, bb.ID, false); err != nil {
+		t.Fatalf("Delete(deleteFiles=false): %v", err)
+	}
+	if _, err := os.Stat(bbFile); err != nil {
+		t.Fatalf("expected disk file preserved on deleteFiles=false, err=%v", err)
+	}
+	if _, err := svc.Get(ctx, bb.ID); !errors.Is(err, library.ErrSeriesNotFound) {
+		t.Fatalf("expected ErrSeriesNotFound after Delete, got %v", err)
+	}
+	if eps, _ := st.ReadQueries().ListEpisodesBySeries(ctx, bb.ID); len(eps) != 0 {
+		t.Fatalf("expected episodes cascaded on Delete, got %d", len(eps))
+	}
+
+	// Symlink escape refusal when deleteFiles=true.
+	outsideDir := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll outsideDir: %v", err)
+	}
+	if err := os.Symlink(outsideDir, sev.Path); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := svc.Delete(ctx, sev.ID, true); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("expected ErrPathOutsideAllowedRoot on symlink escape, got %v", err)
+	}
+
+	// Replace symlink with real directory and verify deleteFiles=true removes folder + DB row.
+	if err := os.Remove(sev.Path); err != nil {
+		t.Fatalf("Remove symlink: %v", err)
+	}
+	if err := os.MkdirAll(sev.Path, 0o755); err != nil {
+		t.Fatalf("MkdirAll sev.Path: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sev.Path, "ep.mkv"), []byte("video"), 0o644); err != nil {
+		t.Fatalf("WriteFile ep.mkv: %v", err)
+	}
+	if err := svc.Delete(ctx, sev.ID, true); err != nil {
+		t.Fatalf("Delete(deleteFiles=true): %v", err)
+	}
+	if _, err := os.Stat(sev.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected series directory deleted, stat err=%v", err)
+	}
+	if _, err := svc.GetByTVDBID(ctx, 371980); !errors.Is(err, library.ErrSeriesNotFound) {
+		t.Fatalf("expected ErrSeriesNotFound after Delete, got %v", err)
+	}
+
+	// Refuses to delete root folder itself even if series.Path was corrupted to equal rootDir.
+	corrupt, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID:           81189,
+		QualityProfileID: profileID,
+		RootFolderPath:   rootDir,
+		Monitored:        true,
+	})
+	if err != nil {
+		t.Fatalf("Add corrupt test series: %v", err)
+	}
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE series SET path = ? WHERE id = ?`, rootDir, corrupt.ID); err != nil {
+		t.Fatalf("corrupt series path: %v", err)
+	}
+	if err := svc.Delete(ctx, corrupt.ID, true); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("expected ErrPathOutsideAllowedRoot when deleting root folder itself, got %v", err)
+	}
+	if _, err := os.Stat(rootDir); err != nil {
+		t.Fatalf("expected rootDir intact after refused Delete, err=%v", err)
+	}
+}

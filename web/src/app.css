@@ -1,0 +1,77 @@
+@import 'tailwindcss';
+
+@theme {
+	--color-canvas: #0b0c0f;
+	--color-surface: #13151b;
+	--color-surface-elevated: #1a1d26;
+	--color-surface-hover: #212531;
+	--color-border: #252936;
+	--color-border-strong: #32384a;
+	--color-amber: #e5a00d;
+	--color-amber-hover: #f5b82e;
+	--color-text-primary: #eef0f4;
+	--color-text-secondary: #8e96a6;
+	--color-text-muted: #61697a;
+	--font-sans: 'Allo', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+	--font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	--text-heading: 1.125rem;
+	--text-body: 0.875rem;
+	--text-sm: 0.8125rem;
+}
+
+:root {
+	color-scheme: dark;
+	background-color: #0b0c0f;
+	color: #eef0f4;
+	font-family: var(--font-sans);
+	font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+	font-variant-numeric: tabular-nums;
+}
+
+/* Native top-layer modal scroll containment (Modern Web Guidance) */
+dialog:modal {
+	overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+	background: rgba(5, 6, 9, 0.78);
+	backdrop-filter: blur(6px);
+	overflow: hidden;
+	overscroll-behavior: contain;
+}
+
+/* Crisp focus ring */
+:focus-visible {
+	outline: 2px solid #e5a00d;
+	outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}
+
+/* Custom subtle dark scrollbar */
+::-webkit-scrollbar {
+	width: 8px;
+	height: 8px;
+}
+::-webkit-scrollbar-track {
+	background: #0b0c0f;
+}
+::-webkit-scrollbar-thumb {
+	background: #252936;
+	border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+	background: #363d52;
+}

@@ -1,0 +1,151 @@
+import type {
+	CommandResource,
+	EpisodeResource,
+	PagingResource,
+	QualityProfileResource,
+	RootFolderResource,
+	SeriesResource,
+	SonarrCommandRequest,
+	SonarrHistoryResource,
+	SonarrQueueResource,
+	SonarrReleaseResource,
+	TVNamingConfigResource
+} from '../types';
+import { apiFetch, qs } from './client';
+
+function normalizePaged<T>(data: PagingResource<T> | T[]): PagingResource<T> {
+	if (Array.isArray(data)) {
+		return {
+			page: 1,
+			pageSize: data.length || 50,
+			sortKey: 'date',
+			sortDirection: 'descending',
+			totalRecords: data.length,
+			records: data
+		};
+	}
+	return data;
+}
+
+export const sonarrApi = {
+	// Series
+	listSeries: () => apiFetch<SeriesResource[]>('/sonarr/api/v3/series'),
+	getSeries: (id: number) => apiFetch<SeriesResource>(`/sonarr/api/v3/series/${id}`),
+	lookupSeries: (term: string) =>
+		apiFetch<SeriesResource[]>(`/sonarr/api/v3/series/lookup${qs({ term })}`),
+	addSeries: (series: Partial<SeriesResource>) =>
+		apiFetch<SeriesResource>('/sonarr/api/v3/series', {
+			method: 'POST',
+			body: JSON.stringify(series)
+		}),
+	updateSeries: (series: SeriesResource, moveFiles = false) =>
+		apiFetch<SeriesResource>(`/sonarr/api/v3/series/${series.id}${qs({ moveFiles })}`, {
+			method: 'PUT',
+			body: JSON.stringify(series)
+		}),
+	deleteSeries: (id: number, deleteFiles = false) =>
+		apiFetch<Record<string, never>>(`/sonarr/api/v3/series/${id}${qs({ deleteFiles })}`, {
+			method: 'DELETE'
+		}),
+
+	// Episodes & Files
+	listEpisodes: (seriesId: number, includeEpisodeFile = true) =>
+		apiFetch<EpisodeResource[]>(
+			`/sonarr/api/v3/episode${qs({ seriesId, includeEpisodeFile })}`
+		),
+	setEpisodesMonitored: (episodeIds: number[], monitored: boolean) =>
+		apiFetch<EpisodeResource[]>('/sonarr/api/v3/episode/monitor', {
+			method: 'PUT',
+			body: JSON.stringify({ episodeIds, monitored })
+		}),
+	deleteEpisodeFile: (id: number) =>
+		apiFetch<Record<string, never>>(`/sonarr/api/v3/episodefile/${id}`, {
+			method: 'DELETE'
+		}),
+
+	// Calendar
+	getCalendar: (params: {
+		start: string;
+		end: string;
+		unmonitored?: boolean;
+		includeSeries?: boolean;
+	}) =>
+		apiFetch<EpisodeResource[]>(
+			`/sonarr/api/v3/calendar${qs({
+				start: params.start,
+				end: params.end,
+				unmonitored: params.unmonitored ?? false,
+				includeSeries: params.includeSeries ?? true
+			})}`
+		),
+
+	// Releases (Interactive Search)
+	searchEpisodeReleases: (episodeId: number) =>
+		apiFetch<SonarrReleaseResource[]>(`/sonarr/api/v3/release${qs({ episodeId })}`),
+	searchSeasonReleases: (seriesId: number, seasonNumber: number) =>
+		apiFetch<SonarrReleaseResource[]>(`/sonarr/api/v3/release${qs({ seriesId, seasonNumber })}`),
+	grabRelease: (guid: string, indexerId: number) =>
+		apiFetch<SonarrReleaseResource>('/sonarr/api/v3/release', {
+			method: 'POST',
+			body: JSON.stringify({ guid, indexerId })
+		}),
+
+	// Commands
+	postCommand: (body: SonarrCommandRequest) =>
+		apiFetch<CommandResource>('/sonarr/api/v3/command', {
+			method: 'POST',
+			body: JSON.stringify(body)
+		}),
+
+	// Root Folders, Quality Profiles, Naming
+	listRootFolders: () => apiFetch<RootFolderResource[]>('/sonarr/api/v3/rootfolder'),
+	createRootFolder: (path: string) =>
+		apiFetch<RootFolderResource>('/sonarr/api/v3/rootfolder', {
+			method: 'POST',
+			body: JSON.stringify({ path })
+		}),
+	deleteRootFolder: (id: number) =>
+		apiFetch<Record<string, never>>(`/sonarr/api/v3/rootfolder/${id}`, {
+			method: 'DELETE'
+		}),
+	listQualityProfiles: () => apiFetch<QualityProfileResource[]>('/sonarr/api/v3/qualityprofile'),
+	getNamingConfig: () => apiFetch<TVNamingConfigResource>('/sonarr/api/v3/config/naming'),
+	updateNamingConfig: (cfg: TVNamingConfigResource) =>
+		apiFetch<TVNamingConfigResource>('/sonarr/api/v3/config/naming', {
+			method: 'PUT',
+			body: JSON.stringify(cfg)
+		}),
+
+	// Queue & History
+	getQueue: async (params: { page?: number; pageSize?: number } = {}) => {
+		const res = await apiFetch<PagingResource<SonarrQueueResource> | SonarrQueueResource[]>(
+			`/sonarr/api/v3/queue${qs({
+				page: params.page ?? 1,
+				pageSize: params.pageSize ?? 100
+			})}`
+		);
+		return normalizePaged(res);
+	},
+	deleteQueueItem: (
+		id: number,
+		opts: { removeFromClient?: boolean; blocklist?: boolean; skipRedownload?: boolean } = {}
+	) =>
+		apiFetch<Record<string, never>>(
+			`/sonarr/api/v3/queue/${id}${qs({
+				removeFromClient: opts.removeFromClient ?? true,
+				blocklist: opts.blocklist ?? false,
+				skipRedownload: opts.skipRedownload ?? false
+			})}`,
+			{ method: 'DELETE' }
+		),
+	getHistory: async (params: { page?: number; pageSize?: number; eventType?: string } = {}) => {
+		const res = await apiFetch<PagingResource<SonarrHistoryResource> | SonarrHistoryResource[]>(
+			`/sonarr/api/v3/history${qs({
+				page: params.page ?? 1,
+				pageSize: params.pageSize ?? 50,
+				eventType: params.eventType
+			})}`
+		);
+		return normalizePaged(res);
+	}
+};
