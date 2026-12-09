@@ -167,15 +167,36 @@ func (d *Dispatcher) Dispatch(ctx context.Context, event Event) error {
 }
 
 // ShouldNotify reports whether a configured notifier should receive event based on
-// its Enabled flag, NotificationTriggers, and Tags.
+// its Enabled flag, MediaScope, NotificationTriggers, and Tags.
 func ShouldNotify(cfg domain.NotificationConfig, event Event) bool {
 	if !cfg.Enabled {
+		return false
+	}
+	if !matchesMediaScope(cfg.MediaScope, event) {
 		return false
 	}
 	if !matchesTrigger(cfg.Triggers, event) {
 		return false
 	}
 	return matchesTags(cfg.Tags, event)
+}
+
+func matchesMediaScope(scope domain.MediaType, event Event) bool {
+	if scope == "" {
+		return true
+	}
+	switch event.Type {
+	case EventTest, EventHealthIssue, EventHealthRestored, EventApplicationUpdate:
+		return true
+	}
+	switch scope {
+	case domain.MediaTypeMovie:
+		return event.Series == nil && !event.isSeriesEvent()
+	case domain.MediaTypeSeries:
+		return event.Movie == nil && !event.isMovieEvent()
+	default:
+		return false
+	}
 }
 
 func matchesTrigger(t domain.NotificationTriggers, event Event) bool {

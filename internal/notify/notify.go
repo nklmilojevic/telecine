@@ -136,6 +136,15 @@ func (e Event) isSeriesEvent() bool {
 		e.Type == EventEpisodeFileDeleteForUpgrade
 }
 
+func (e Event) isMovieEvent() bool {
+	return e.Movie != nil ||
+		e.MovieFile != nil ||
+		len(e.DeletedFiles) > 0 ||
+		e.Type == EventMovieAdded ||
+		e.Type == EventMovieDelete ||
+		e.Type == EventMovieFileDelete
+}
+
 func (e Event) mediaTags() []int64 {
 	if e.Movie != nil {
 		return e.Movie.Tags

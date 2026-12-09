@@ -21,8 +21,11 @@
 	let loading = $state(true);
 	let error = $state('');
 	let busyKey = $state('');
+	let silentInFlight = false;
 
 	async function loadQueue(silent = false) {
+		if (silent && silentInFlight) return;
+		if (silent) silentInFlight = true;
 		if (!silent) loading = true;
 		error = '';
 		try {
@@ -48,6 +51,7 @@
 			}
 			await eventStore.refreshQueueStatus();
 		} finally {
+			if (silent) silentInFlight = false;
 			loading = false;
 		}
 	}
@@ -78,6 +82,27 @@
 			}
 		}
 		return list;
+	});
+
+	const hasActiveDownloads = $derived(
+		visibleItems.some(({ item }) => {
+			const status = item.status?.toLowerCase();
+			const trackedState = item.trackedDownloadState?.toLowerCase();
+			return (
+				status === 'downloading' ||
+				status === 'queued' ||
+				trackedState === 'downloading' ||
+				trackedState === 'queued'
+			);
+		})
+	);
+
+	$effect(() => {
+		if (!hasActiveDownloads) return;
+		const timer = setInterval(() => {
+			void loadQueue(true);
+		}, 5000);
+		return () => clearInterval(timer);
 	});
 
 	async function refreshDownloads() {
@@ -275,7 +300,7 @@
 							<div class="w-48">
 								<div class="mb-1 flex items-center justify-between text-[13px] text-[#8e96a6] tabular-nums">
 									<span>{pct}%</span>
-									<span>{formatBytes(item.size - item.sizeleft)} / {formatBytes(item.size)}</span>
+									<span>{formatBytes(Math.max(0, item.size - item.sizeleft))} / {formatBytes(item.size)}</span>
 								</div>
 								<div class="h-1.5 w-full overflow-hidden rounded-full bg-[#0b0c0f]">
 									<div

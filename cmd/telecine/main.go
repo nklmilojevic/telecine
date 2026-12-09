@@ -599,8 +599,10 @@ func (a *tvCommandAdapter) ListTasks(_ context.Context) []sonarr.TaskResource {
 	return out
 }
 
-func (a *tvCommandAdapter) ListQueue(_ context.Context) ([]sonarr.QueueEntry, error) {
+func (a *tvCommandAdapter) ListQueue(ctx context.Context) ([]sonarr.QueueEntry, error) {
+	a.svc.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
 	items := a.svc.ListTVQueue()
+	now := time.Now().UTC()
 	out := make([]sonarr.QueueEntry, 0, len(items))
 	for _, item := range items {
 		var added *time.Time
@@ -618,23 +620,34 @@ func (a *tvCommandAdapter) ListQueue(_ context.Context) ([]sonarr.QueueEntry, er
 			eid := item.EpisodeIDs[0]
 			epPtr = &eid
 		}
+		var timeLeft *time.Duration
+		var estCompletion *time.Time
+		if item.TimeLeft != nil && *item.TimeLeft > 0 {
+			tl := *item.TimeLeft
+			timeLeft = &tl
+			est := now.Add(tl).UTC()
+			estCompletion = &est
+		}
 		out = append(out, sonarr.QueueEntry{
-			ID:               item.QueueID,
-			DownloadClientID: item.DownloadClientID,
-			Title:            item.Title,
-			Protocol:         item.Protocol,
-			Indexer:          item.Indexer,
-			OutputPath:       item.OutputPath,
-			Size:             item.Size,
-			Added:            added,
-			State:            item.State,
-			Status:           item.Status,
-			StatusMessages:   item.StatusMessages,
-			DownloadID:       item.ID,
-			SeriesID:         serPtr,
-			EpisodeID:        epPtr,
-			SeasonNumber:     item.SeasonNumber,
-			Quality:          item.Quality,
+			ID:                  item.QueueID,
+			DownloadClientID:    item.DownloadClientID,
+			Title:               item.Title,
+			Protocol:            item.Protocol,
+			Indexer:             item.Indexer,
+			OutputPath:          item.OutputPath,
+			Size:                item.Size,
+			SizeLeft:            item.SizeLeft,
+			TimeLeft:            timeLeft,
+			EstimatedCompletion: estCompletion,
+			Added:               added,
+			State:               item.State,
+			Status:              item.Status,
+			StatusMessages:      item.StatusMessages,
+			DownloadID:          item.ID,
+			SeriesID:            serPtr,
+			EpisodeID:           epPtr,
+			SeasonNumber:        item.SeasonNumber,
+			Quality:             item.Quality,
 		})
 	}
 	return out, nil
@@ -860,13 +873,13 @@ func runServe(
 
 	svc, err := scheduler.NewService(
 		scheduler.ServiceConfig{
-			Store:    st,
-			Library:  libSvc,
-			Metadata: metaProvider,
-			Prober:   prober,
-			Importer: imp,
-			Backoff:  backoff,
-			EventBus: bus,
+			Store:          st,
+			Library:        libSvc,
+			Metadata:       metaProvider,
+			Prober:         prober,
+			Backoff:        backoff,
+			EventBus:       bus,
+			ApplicationURL: cfg.ApplicationURL,
 		},
 		scheduler.WithSeriesService(seriesSvc),
 		scheduler.WithTVMetadata(tvMeta),

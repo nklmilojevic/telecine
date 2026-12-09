@@ -139,8 +139,12 @@ func (s *Server) handleListQueue(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var timeLeft *string
-		if e.TimeLeft != nil {
-			tl := formatTimeSpan(*e.TimeLeft)
+		if e.TimeLeft != nil && *e.TimeLeft > 0 {
+			d := *e.TimeLeft
+			if d >= time.Second {
+				d = d.Truncate(time.Second)
+			}
+			tl := formatTimeSpan(d)
 			timeLeft = &tl
 		}
 
@@ -293,12 +297,6 @@ func (s *Server) handleListHistory(w http.ResponseWriter, r *http.Request) {
 		tvRows = append(tvRows, row)
 	}
 
-	items, err := s.hydrateHistoryRows(ctx, tvRows, includeSeries, includeEpisode)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
-		return
-	}
-
 	paging := parsePagingParams(r)
 	if paging.SortKey == "" {
 		paging.SortKey = "date"
@@ -306,8 +304,39 @@ func (s *Server) handleListHistory(w http.ResponseWriter, r *http.Request) {
 	if paging.SortDirection == "default" {
 		paging.SortDirection = "descending"
 	}
-	sortHistoryResources(items, paging.SortKey, paging.SortDirection)
-	writeJSON(w, http.StatusOK, paginateSlice(items, paging))
+	sortHistoryRows(tvRows, paging.SortKey, paging.SortDirection)
+
+	page := max(1, paging.Page)
+	pageSize := max(1, paging.PageSize)
+	total := len(tvRows)
+	start := (page - 1) * pageSize
+	if start >= total {
+		writeJSON(w, http.StatusOK, PagingResource[HistoryResource]{
+			Page:          page,
+			PageSize:      pageSize,
+			SortKey:       paging.SortKey,
+			SortDirection: paging.SortDirection,
+			TotalRecords:  total,
+			Records:       []HistoryResource{},
+		})
+		return
+	}
+	end := min(start+pageSize, total)
+
+	items, err := s.hydrateHistoryRows(ctx, tvRows[start:end], includeSeries, includeEpisode)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, PagingResource[HistoryResource]{
+		Page:          page,
+		PageSize:      pageSize,
+		SortKey:       paging.SortKey,
+		SortDirection: paging.SortDirection,
+		TotalRecords:  total,
+		Records:       items,
+	})
 }
 
 func (s *Server) handleSeriesHistory(w http.ResponseWriter, r *http.Request) {
@@ -471,16 +500,53 @@ func sonarrHistoryEventType(raw string) string {
 	}
 }
 
-func sortHistoryResources(items []HistoryResource, sortKey, sortDir string) {
+func sortHistoryRows(rows []sqlc.History, sortKey, sortDir string) {
 	desc := sortDir == "descending"
 	key := strings.ToLower(strings.TrimSpace(sortKey))
-	slices.SortStableFunc(items, func(a, b HistoryResource) int {
+	slices.SortStableFunc(rows, func(a, b sqlc.History) int {
 		var c int
 		switch key {
 		case "sourcetitle":
 			c = strings.Compare(strings.ToLower(a.SourceTitle), strings.ToLower(b.SourceTitle))
 		default: // date
-			c = strings.Compare(a.Date, b.Date)
+			ta, errA := parseFlexibleTime(a.Date)
+			tb, errB := parseFlexibleTime(b.Date)
+			if errA == nil && errB == nil {
+				c = ta.Compare(tb)
+			} else {
+				c = strings.Compare(a.Date, b.Date)
+			}
+		}
+		if c == 0 {
+			c = cmp.Compare(a.ID, b.ID)
+		}
+		if desc {
+			return -c
+		}
+		return c
+	})
+}
+
+func sortSeriesBlocklistRows(rows []sqlc.SeriesBlocklist, sortKey, sortDir string) {
+	desc := sortDir == "descending"
+	key := strings.ToLower(strings.TrimSpace(sortKey))
+	slices.SortStableFunc(rows, func(a, b sqlc.SeriesBlocklist) int {
+		var c int
+		switch key {
+		case "sourcetitle":
+			c = strings.Compare(strings.ToLower(a.SourceTitle), strings.ToLower(b.SourceTitle))
+		case "indexer":
+			c = strings.Compare(strings.ToLower(a.Indexer), strings.ToLower(b.Indexer))
+		case "protocol":
+			c = strings.Compare(a.Protocol, b.Protocol)
+		default: // date
+			ta, errA := parseFlexibleTime(a.Date)
+			tb, errB := parseFlexibleTime(b.Date)
+			if errA == nil && errB == nil {
+				c = ta.Compare(tb)
+			} else {
+				c = strings.Compare(a.Date, b.Date)
+			}
 		}
 		if c == 0 {
 			c = cmp.Compare(a.ID, b.ID)
@@ -505,7 +571,7 @@ func (s *Server) handleListBlocklist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows, err := s.store.ReadQueries().ListSeriesBlocklist(ctx, sqlc.ListSeriesBlocklistParams{
-		Limit:  1000,
+		Limit:  10000,
 		Offset: 0,
 	})
 	if err != nil {
@@ -513,8 +579,28 @@ func (s *Server) handleListBlocklist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out := make([]BlocklistResource, 0, len(rows))
-	for _, row := range rows {
+	sortSeriesBlocklistRows(rows, paging.SortKey, paging.SortDirection)
+
+	page := max(1, paging.Page)
+	pageSize := max(1, paging.PageSize)
+	total := len(rows)
+	start := (page - 1) * pageSize
+	if start >= total {
+		writeJSON(w, http.StatusOK, PagingResource[BlocklistResource]{
+			Page:          page,
+			PageSize:      pageSize,
+			SortKey:       paging.SortKey,
+			SortDirection: paging.SortDirection,
+			TotalRecords:  total,
+			Records:       []BlocklistResource{},
+		})
+		return
+	}
+	end := min(start+pageSize, total)
+	pageRows := rows[start:end]
+
+	out := make([]BlocklistResource, 0, len(pageRows))
+	for _, row := range pageRows {
 		var qm domain.QualityModel
 		if strings.TrimSpace(row.QualityJson) != "" {
 			_ = json.Unmarshal([]byte(row.QualityJson), &qm)
@@ -553,7 +639,14 @@ func (s *Server) handleListBlocklist(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, paginateSlice(out, paging))
+	writeJSON(w, http.StatusOK, PagingResource[BlocklistResource]{
+		Page:          page,
+		PageSize:      pageSize,
+		SortKey:       paging.SortKey,
+		SortDirection: paging.SortDirection,
+		TotalRecords:  total,
+		Records:       out,
+	})
 }
 
 func (s *Server) handleDeleteBlocklistItem(w http.ResponseWriter, r *http.Request) {

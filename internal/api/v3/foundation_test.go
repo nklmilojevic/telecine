@@ -476,7 +476,7 @@ func TestDTOConversionsMatchOpenAPISchemas(t *testing.T) {
 	td.Quality = &mf.Quality
 	td.Indexer = "Prowlarr"
 	td.Size = mf.Size
-	queueRes := trackedDownloadToQueueResource(td, &movieRes, "qBittorrent", true, []domain.CustomFormat{cf}, 100, mf.Languages)
+	queueRes := trackedDownloadToQueueResource(td, &movieRes, "qBittorrent", true, []domain.CustomFormat{cf}, 100, mf.Languages, now)
 
 	cmd := domain.NewCommand("RssSync", "{}", "RssSync", domain.CommandTriggerManual, 0, now)
 	cmd.ID = 9

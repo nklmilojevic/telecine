@@ -914,3 +914,115 @@ func TestRealSonarrBackupZipImport(t *testing.T) {
 		t.Fatalf("expected 0 duplicate episode files on 2nd run, got %d", rep2.Counts.EpisodeFiles.Created)
 	}
 }
+
+func TestSonarrImportWebhookCollisionPreservesRadarrAndIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed an existing Radarr webhook named "Chaski" pointing to /hooks/radarr.
+	radarrTrig, _ := json.Marshal(domain.NotificationTriggers{OnGrab: true, OnDownload: true})
+	radarrSettings, _ := json.Marshal(domain.WebhookSettings{URL: "https://chaski.local/hooks/radarr", Method: http.MethodPost})
+	seeded, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Kind:         string(domain.NotificationKindWebhook),
+		Name:         "Chaski",
+		Enabled:      1,
+		MediaScope:   string(domain.MediaTypeMovie),
+		TriggersJson: string(radarrTrig),
+		SettingsJson: string(radarrSettings),
+		TagsJson:     "[]",
+	})
+	if err != nil {
+		t.Fatalf("seed Radarr Chaski webhook: %v", err)
+	}
+
+	// Build a minimal Sonarr SQLite DB with a webhook also named "Chaski" pointing to /hooks/sonarr.
+	sonarrDBPath := filepath.Join(t.TempDir(), "sonarr.db")
+	rawDB, err := sql.Open("sqlite", sonarrDBPath)
+	if err != nil {
+		t.Fatalf("open sonarr db: %v", err)
+	}
+	schema := `
+CREATE TABLE Config (Id INTEGER PRIMARY KEY AUTOINCREMENT, Key TEXT NOT NULL, Value TEXT NOT NULL);
+CREATE TABLE Tags (Id INTEGER PRIMARY KEY AUTOINCREMENT, Label TEXT NOT NULL);
+CREATE TABLE RootFolders (Id INTEGER PRIMARY KEY AUTOINCREMENT, Path TEXT NOT NULL);
+CREATE TABLE QualityDefinitions (Id INTEGER PRIMARY KEY AUTOINCREMENT, Quality INTEGER NOT NULL, Title TEXT NOT NULL, MinSize REAL, MaxSize REAL, PreferredSize REAL);
+CREATE TABLE QualityProfiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, UpgradeAllowed INTEGER NOT NULL DEFAULT 0, Cutoff INTEGER NOT NULL DEFAULT 1, Items TEXT NOT NULL, MinFormatScore INTEGER NOT NULL DEFAULT 0, CutoffFormatScore INTEGER NOT NULL DEFAULT 0, FormatItems TEXT NOT NULL DEFAULT '[]', Language INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE CustomFormats (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, IncludeCustomFormatWhenRenaming INTEGER NOT NULL DEFAULT 0, Specifications TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE Indexers (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, Implementation TEXT NOT NULL, Settings TEXT NOT NULL, ConfigContract TEXT, EnableRss INTEGER NOT NULL DEFAULT 1, EnableAutomaticSearch INTEGER NOT NULL DEFAULT 1, EnableInteractiveSearch INTEGER NOT NULL DEFAULT 1, Priority INTEGER NOT NULL DEFAULT 25, Tags TEXT);
+CREATE TABLE DownloadClients (Id INTEGER PRIMARY KEY AUTOINCREMENT, Enable INTEGER NOT NULL, Name TEXT NOT NULL, Implementation TEXT NOT NULL, Settings TEXT NOT NULL, ConfigContract TEXT, Priority INTEGER NOT NULL DEFAULT 1, RemoveCompletedDownloads INTEGER NOT NULL DEFAULT 1, RemoveFailedDownloads INTEGER NOT NULL DEFAULT 1, Tags TEXT);
+CREATE TABLE Notifications (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, OnGrab INTEGER NOT NULL, OnDownload INTEGER NOT NULL, Settings TEXT NOT NULL, Implementation TEXT NOT NULL, ConfigContract TEXT, OnUpgrade INTEGER NOT NULL DEFAULT 0, Tags TEXT, OnRename INTEGER NOT NULL DEFAULT 0, OnSeriesAdd INTEGER NOT NULL DEFAULT 0, OnSeriesDelete INTEGER NOT NULL DEFAULT 0, OnEpisodeFileDelete INTEGER NOT NULL DEFAULT 0, OnEpisodeFileDeleteForUpgrade INTEGER NOT NULL DEFAULT 0, OnHealthIssue INTEGER NOT NULL DEFAULT 0, IncludeHealthWarnings INTEGER NOT NULL DEFAULT 0, OnHealthRestored INTEGER NOT NULL DEFAULT 0, OnApplicationUpdate INTEGER NOT NULL DEFAULT 0, OnManualInteractionRequired INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE Series (Id INTEGER PRIMARY KEY AUTOINCREMENT, TvdbId INTEGER NOT NULL, TvMazeId INTEGER NOT NULL DEFAULT 0, ImDbId TEXT, Title TEXT NOT NULL, CleanTitle TEXT NOT NULL, SortTitle TEXT NOT NULL, Status INTEGER NOT NULL DEFAULT 0, Overview TEXT, Monitored INTEGER NOT NULL DEFAULT 1, MonitorNewItems INTEGER NOT NULL DEFAULT 0, QualityProfileId INTEGER NOT NULL DEFAULT 1, SeriesType INTEGER NOT NULL DEFAULT 0, SeasonFolder INTEGER NOT NULL DEFAULT 1, Path TEXT NOT NULL, RootFolderPath TEXT NOT NULL, Year INTEGER NOT NULL DEFAULT 0, Runtime INTEGER NOT NULL DEFAULT 0, Genres TEXT NOT NULL DEFAULT '[]', Images TEXT NOT NULL DEFAULT '[]', Tags TEXT NOT NULL DEFAULT '[]', Added TEXT, Ratings TEXT NOT NULL DEFAULT '{}', Seasons TEXT NOT NULL DEFAULT '[]', TitleSlug TEXT NOT NULL DEFAULT '', Certification TEXT, Network TEXT, UseSceneNumbering INTEGER NOT NULL DEFAULT 0, FirstAired TEXT, NextAiring TEXT, PreviousAiring TEXT);
+CREATE TABLE Episodes (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, SeasonNumber INTEGER NOT NULL, EpisodeNumber INTEGER NOT NULL, EpisodeFileId INTEGER NOT NULL DEFAULT 0, AbsoluteEpisodeNumber INTEGER, SceneAbsoluteEpisodeNumber INTEGER, SceneEpisodeNumber INTEGER, SceneSeasonNumber INTEGER, TvDbId INTEGER NOT NULL DEFAULT 0, Title TEXT NOT NULL, AirDate TEXT, AirDateUtc TEXT, Overview TEXT, Monitored INTEGER NOT NULL DEFAULT 1, Ratings TEXT NOT NULL DEFAULT '{}', Images TEXT NOT NULL DEFAULT '[]', LastSearchTime TEXT, UnverifiedSceneNumbering INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE EpisodeFiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, SeasonNumber INTEGER NOT NULL, RelativePath TEXT NOT NULL, Size INTEGER NOT NULL, DateAdded TEXT NOT NULL, SceneName TEXT, ReleaseGroup TEXT, Quality TEXT NOT NULL, Languages TEXT NOT NULL DEFAULT '[]', MediaInfo TEXT, OriginalFilePath TEXT, IndexerFlags INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, EpisodeId INTEGER NOT NULL DEFAULT 0, SeriesId INTEGER NOT NULL DEFAULT 0, SourceTitle TEXT NOT NULL, Quality TEXT NOT NULL, Languages TEXT NOT NULL DEFAULT '[]', Date TEXT NOT NULL, EventType INTEGER NOT NULL, Data TEXT NOT NULL DEFAULT '{}', DownloadId TEXT);
+CREATE TABLE Blocklist (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, EpisodeIds TEXT NOT NULL DEFAULT '[]', SourceTitle TEXT NOT NULL, Quality TEXT NOT NULL, Languages TEXT NOT NULL DEFAULT '[]', Date TEXT NOT NULL, Protocol INTEGER NOT NULL DEFAULT 1, Indexer TEXT, Message TEXT, TorrentInfo TEXT);
+CREATE TABLE RemotePathMappings (Id INTEGER PRIMARY KEY AUTOINCREMENT, Host TEXT NOT NULL, RemotePath TEXT NOT NULL, LocalPath TEXT NOT NULL);
+CREATE TABLE ImportListExclusions (Id INTEGER PRIMARY KEY AUTOINCREMENT, TvdbId INTEGER NOT NULL, Title TEXT NOT NULL);
+INSERT INTO Notifications (Name, OnGrab, OnDownload, Settings, Implementation, ConfigContract, Tags)
+VALUES ('Chaski', 1, 1, '{"url":"https://chaski.local/hooks/sonarr","method":1}', 'Webhook', 'WebhookSettings', '[]');
+`
+	if _, err := rawDB.Exec(schema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed sonarr db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Run 1: must preserve Radarr's "Chaski" and create "Chaski (Sonarr)" scoped to series.
+	rep1, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:      sonarrDBPath,
+		TargetStore: st,
+	})
+	if err != nil {
+		t.Fatalf("1st sonarrimport.Run: %v", err)
+	}
+	if rep1.Counts.Notifications.Created != 1 || rep1.Counts.Notifications.Updated != 0 {
+		t.Fatalf("1st run notifications = %+v, want created=1 updated=0", rep1.Counts.Notifications)
+	}
+
+	notifs, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil {
+		t.Fatalf("ListNotifications: %v", err)
+	}
+	if len(notifs) != 2 {
+		t.Fatalf("expected 2 notifications, got %d: %+v", len(notifs), notifs)
+	}
+
+	byName := make(map[string]sqlc.Notification, len(notifs))
+	for _, n := range notifs {
+		byName[n.Name] = n
+	}
+	radarrRow, ok := byName["Chaski"]
+	if !ok {
+		t.Fatalf("Radarr Chaski webhook missing")
+	}
+	if radarrRow.ID != seeded.ID || radarrRow.MediaScope != string(domain.MediaTypeMovie) || !strings.Contains(radarrRow.SettingsJson, "/hooks/radarr") {
+		t.Fatalf("Radarr Chaski webhook was clobbered: %+v", radarrRow)
+	}
+	sonarrRow, ok := byName["Chaski (Sonarr)"]
+	if !ok {
+		t.Fatalf("expected disambiguated 'Chaski (Sonarr)' notification, got keys %+v", byName)
+	}
+	if sonarrRow.MediaScope != string(domain.MediaTypeSeries) || !strings.Contains(sonarrRow.SettingsJson, "/hooks/sonarr") {
+		t.Fatalf("unexpected Sonarr Chaski webhook: %+v", sonarrRow)
+	}
+
+	// Run 2: must be 100% idempotent (unchanged=1, 0 duplicates).
+	rep2, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:      sonarrDBPath,
+		TargetStore: st,
+	})
+	if err != nil {
+		t.Fatalf("2nd sonarrimport.Run: %v", err)
+	}
+	if rep2.Counts.Notifications.Unchanged != 1 || rep2.Counts.Notifications.Created != 0 || rep2.Counts.Notifications.Updated != 0 {
+		t.Fatalf("2nd run notifications = %+v, want unchanged=1 created=0 updated=0", rep2.Counts.Notifications)
+	}
+	notifs2, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil || len(notifs2) != 2 {
+		t.Fatalf("expected 2 notifications after 2nd run, got %d (err=%v)", len(notifs2), err)
+	}
+}

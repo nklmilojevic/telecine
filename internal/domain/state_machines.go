@@ -107,6 +107,8 @@ type TrackedDownload struct {
 	Indexer          string                         `json:"indexer,omitempty"`
 	OutputPath       string                         `json:"outputPath,omitempty"`
 	Size             int64                          `json:"size"`
+	SizeLeft         int64                          `json:"sizeLeft"`
+	TimeLeft         *time.Duration                 `json:"timeLeft,omitempty"`
 	State            TrackedDownloadState           `json:"state"`
 	Status           TrackedDownloadStatus          `json:"status"`
 	StatusMessages   []TrackedDownloadStatusMessage `json:"statusMessages"`

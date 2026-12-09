@@ -36,6 +36,10 @@ type trackedEntry struct {
 func (e trackedEntry) clone() trackedEntry {
 	cp := e
 	cp.td.StatusMessages = append([]domain.TrackedDownloadStatusMessage(nil), e.td.StatusMessages...)
+	if e.td.TimeLeft != nil {
+		tl := *e.td.TimeLeft
+		cp.td.TimeLeft = &tl
+	}
 	cp.episodeIDs = append([]int64(nil), e.episodeIDs...)
 	if e.seasonNumber != nil {
 		v := *e.seasonNumber
@@ -234,6 +238,17 @@ func (s *trackedDownloadStore) FindTVByQueueID(queueID int64) (TrackedTVDownload
 	return TrackedTVDownload{}, false
 }
 
+func (s *trackedDownloadStore) HasActive() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.items {
+		if !e.td.State.IsTerminal() {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *trackedDownloadStore) PruneClientMissing(clientID int64, activeDownloadIDs map[string]struct{}) (movieChanged, tvChanged bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -386,6 +401,31 @@ func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.Downl
 	if item.TotalSize > 0 {
 		td.Size = item.TotalSize
 	}
+	if item.Status == download.ItemStatusCompleted {
+		td.SizeLeft = 0
+		td.TimeLeft = nil
+	} else {
+		switch {
+		case item.RemainingSize > 0:
+			sizeLeft := item.RemainingSize
+			if td.Size > 0 && sizeLeft > td.Size {
+				sizeLeft = td.Size
+			}
+			td.SizeLeft = sizeLeft
+		case item.Status == download.ItemStatusQueued && td.Size > 0 && item.RemainingSize == 0:
+			td.SizeLeft = td.Size
+		case item.RemainingSize >= 0:
+			td.SizeLeft = item.RemainingSize
+		default:
+			td.SizeLeft = 0
+		}
+		if item.RemainingTime != nil && *item.RemainingTime >= 0 {
+			tl := *item.RemainingTime
+			td.TimeLeft = &tl
+		} else {
+			td.TimeLeft = nil
+		}
+	}
 	if td.Quality == nil || td.Quality.Quality.ID == 0 {
 		q := parser.ParseQuality(td.Title)
 		if q.Quality.ID != 0 {
@@ -444,4 +484,8 @@ func fastForwardTrackedState(td *domain.TrackedDownload, target domain.TrackedDo
 		}
 	}
 	td.UpdatedAt = now.UTC()
+}
+
+func trackedProgressOrStateChanged(prevState domain.TrackedDownloadState, prevSize, prevSizeLeft int64, td domain.TrackedDownload) bool {
+	return prevState != td.State || prevSize != td.Size || prevSizeLeft != td.SizeLeft
 }

@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -252,5 +255,62 @@ func TestSABnzbdOperations(t *testing.T) {
 	}
 	if _, err := badClient.Test(ctx); !errors.Is(err, ErrAuth) {
 		t.Fatalf("Test(bad key) err = %v, want ErrAuth", err)
+	}
+}
+
+func TestSABnzbdQueueDecimalCommasAndPostProcessing(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("mode") {
+		case "queue":
+			_, _ = w.Write([]byte(`{
+				"queue": {
+					"slots": [
+						{"nzo_id":"nzo_dl","filename":"Active.Movie","cat":"movies","mb":"14,336.50","mbleft":" 8200.12 ","timeleft":"01:02:03","status":"Downloading"},
+						{"nzo_id":"nzo_fetch","filename":"Fetch.Movie","cat":"movies","mb":"4096.00","mbleft":"0","timeleft":"00:00:00","status":"Fetching"},
+						{"nzo_id":"nzo_unpack","filename":"Unpack.Movie","cat":"movies","mb":"2048.00","mbleft":"0.00","timeleft":"00:00:00","status":"Extracting"}
+					]
+				}
+			}`))
+		case "history":
+			_, _ = w.Write([]byte(`{"history":{"slots":[]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	host, portStr, _ := net.SplitHostPort(u.Host)
+	port, _ := strconv.Atoi(portStr)
+	client, err := NewClient(domain.DownloadClientConfig{
+		Kind:     domain.DownloadClientKindSABnzbd,
+		Name:     "SAB",
+		Settings: domain.SABnzbdSettings{Host: host, Port: port, APIKey: "k", Category: "movies"},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	items, err := client.GetItems(ctx)
+	if err != nil {
+		t.Fatalf("GetItems: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("len(items) = %d, want 3", len(items))
+	}
+	totalMB := 14336.50
+	leftMB := 8200.12
+	wantTotal := int64(totalMB * bytesPerMiB)
+	wantLeft := int64(leftMB * bytesPerMiB)
+	if items[0].Status != ItemStatusDownloading || items[0].TotalSize != wantTotal || items[0].RemainingSize != wantLeft {
+		t.Fatalf("downloading item = %+v, want total=%d left=%d", items[0], wantTotal, wantLeft)
+	}
+	if items[0].RemainingTime == nil || *items[0].RemainingTime != (time.Hour+2*time.Minute+3*time.Second) {
+		t.Fatalf("downloading RemainingTime = %v", items[0].RemainingTime)
+	}
+	if items[1].Status != ItemStatusQueued || items[1].TotalSize != 4096*bytesPerMiB || items[1].RemainingSize != 0 {
+		t.Fatalf("fetching item = %+v", items[1])
+	}
+	if items[2].Status != ItemStatusDownloading || items[2].RemainingSize != 0 {
+		t.Fatalf("extracting item = %+v", items[2])
 	}
 }

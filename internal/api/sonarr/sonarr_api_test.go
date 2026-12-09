@@ -866,3 +866,139 @@ func TestSonarrOpenAPIContract(t *testing.T) {
 	h.doAndValidate(t, http.MethodDelete, fmt.Sprintf("/api/v3/tag/%d", tag.ID), nil, http.StatusOK, "DELETE /api/v3/tag/{id}")
 	h.doAndValidate(t, http.MethodDelete, fmt.Sprintf("/api/v3/rootfolder/%d", rf.ID), nil, http.StatusOK, "DELETE /api/v3/rootfolder/{id}")
 }
+
+func TestSonarrQueueProgressAndNotificationMediaScope(t *testing.T) {
+	h := newSonarrTestHarness(t, "")
+	exec, ok := h.srv.executor.(*defaultTVCommandExecutor)
+	if !ok {
+		t.Fatalf("unexpected executor type %T", h.srv.executor)
+	}
+
+	// Inject an active QueueEntry into the executor to verify SizeLeft/TimeLeft/EstimatedCompletionTime serialization.
+	eta := 4*time.Minute + 5*time.Second
+	est := h.now.Add(eta).UTC()
+	exec.mu.Lock()
+	exec.queue = append(exec.queue, QueueEntry{
+		ID:                  101,
+		DownloadClientID:    1,
+		Title:               "Breaking.Bad.S01E01.1080p.WEB-DL",
+		Protocol:            domain.ProtocolUsenet,
+		Indexer:             "NZBGeek",
+		Size:                4_000_000_000,
+		SizeLeft:            1_500_000_000,
+		TimeLeft:            &eta,
+		EstimatedCompletion: &est,
+		Added:               &h.now,
+		State:               domain.TrackedDownloadStateDownloading,
+		Status:              domain.TrackedDownloadStatusOk,
+		DownloadID:          "nzo_tv_1",
+	})
+	exec.mu.Unlock()
+
+	qRec := h.doAndValidate(t, http.MethodGet, "/api/v3/queue?includeUnknownSeriesItems=true", nil, http.StatusOK, "GET /api/v3/queue")
+	qPage := decodeJSONBody[PagingResource[QueueResource]](t, qRec)
+	if len(qPage.Records) != 1 {
+		t.Fatalf("expected 1 queue item, got %d", len(qPage.Records))
+	}
+	item := qPage.Records[0]
+	if item.Size != 4_000_000_000 || item.SizeLeft != 1_500_000_000 {
+		t.Fatalf("queue size=%v sizeleft=%v, want 4000000000 / 1500000000", item.Size, item.SizeLeft)
+	}
+	if item.TimeLeft == nil || *item.TimeLeft != "00:04:05" {
+		t.Fatalf("queue timeleft=%v, want 00:04:05", item.TimeLeft)
+	}
+	if item.EstimatedCompletionTime == nil || *item.EstimatedCompletionTime == "" {
+		t.Fatalf("expected non-empty estimatedCompletionTime")
+	}
+
+	// Verify Sonarr notification schema exposes mediaScope and persists "series".
+	schemas := decodeJSONBody[[]NotificationResource](t, h.doAndValidate(t, http.MethodGet, "/api/v3/notification/schema", nil, http.StatusOK, "GET /api/v3/notification/schema"))
+	wh := schemas[0]
+	wh.Name = "Chaski TV"
+	wh.OnGrab = true
+	wh.Fields = setField(wh.Fields, "url", "https://chaski.local/hooks/sonarr")
+	wh.Fields = setField(wh.Fields, "mediaScope", "series")
+	created := decodeJSONBody[NotificationResource](t, h.doAndValidate(t, http.MethodPost, "/api/v3/notification", wh, http.StatusCreated, "POST /api/v3/notification"))
+	if got := indexFields(created.Fields).str("", "mediaScope"); got != "series" {
+		t.Fatalf("created Sonarr notification mediaScope = %q, want series", got)
+	}
+}
+
+func TestSonarrHistoryPaginationSlicesBeforeHydration(t *testing.T) {
+	h := newSonarrTestHarness(t, "")
+	ctx := context.Background()
+
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	if err := h.st.WithTx(ctx, func(q *sqlc.Queries) error {
+		qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+			Name:              "TV Profile",
+			UpgradeAllowed:    1,
+			Cutoff:            3,
+			ItemsJson:         `[]`,
+			FormatItemsJson:   `[]`,
+			MinFormatScore:    0,
+			CutoffFormatScore: 0,
+			LanguageID:        1,
+		})
+		if err != nil {
+			return err
+		}
+		ser, err := q.CreateSeries(ctx, sqlc.CreateSeriesParams{
+			TvdbID:             54321,
+			Title:              "History Show",
+			OriginalTitle:      "History Show",
+			SortTitle:          "history show",
+			CleanTitle:         "historyshow",
+			TitleSlug:          "history-show",
+			Year:               2026,
+			Status:             "continuing",
+			SeriesType:         "standard",
+			Monitored:          1,
+			SeasonFolder:       1,
+			Path:               "/tv/History Show",
+			RootFolderPath:     "/tv",
+			QualityProfileID:   qp.ID,
+			OriginalLanguageID: 1,
+			GenresJson:         `[]`,
+			RatingsJson:        `{}`,
+			ImagesJson:         `[]`,
+			AddedAt:            base.Format(time.RFC3339),
+		})
+		if err != nil {
+			return err
+		}
+		for i := range 95 {
+			_, err := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+				SeriesID:      sql.NullInt64{Int64: ser.ID, Valid: true},
+				SourceTitle:   fmt.Sprintf("Show.S01E%03d.1080p.WEB-DL-GRP", i),
+				QualityJson:   `{"quality":{"id":3,"name":"WEBDL-1080p","source":"web","resolution":1080}}`,
+				LanguagesJson: `[{"id":1,"name":"English"}]`,
+				EventType:     string(domain.HistoryEventGrabbed),
+				DownloadID:    fmt.Sprintf("dl-tv-%03d", i),
+				DataJson:      `{}`,
+				Date:          base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed series history: %v", err)
+	}
+
+	rec := h.doAndValidate(t, http.MethodGet, "/api/v3/history?page=2&pageSize=20&sortKey=date&sortDirection=descending", nil, http.StatusOK, "GET /api/v3/history")
+	page := decodeJSONBody[PagingResource[HistoryResource]](t, rec)
+	if page.TotalRecords != 95 {
+		t.Fatalf("TotalRecords = %d, want 95", page.TotalRecords)
+	}
+	if len(page.Records) != 20 {
+		t.Fatalf("len(Records) = %d, want 20", len(page.Records))
+	}
+	if page.Records[0].SourceTitle != "Show.S01E074.1080p.WEB-DL-GRP" {
+		t.Fatalf("page 2 first record = %q, want E074", page.Records[0].SourceTitle)
+	}
+	if page.Records[19].SourceTitle != "Show.S01E055.1080p.WEB-DL-GRP" {
+		t.Fatalf("page 2 last record = %q, want E055", page.Records[19].SourceTitle)
+	}
+}

@@ -322,13 +322,14 @@
 									<div class="mt-1.5 flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[#252936] bg-[#0b0c0f] p-2">
 										{#each field.selectOptions as opt (opt.value)}
 											{@const arr = Array.isArray(field.value) ? (field.value as number[]) : []}
-											{@const active = arr.includes(opt.value)}
+											{@const optNum = Number(opt.value)}
+											{@const active = typeof opt.value === 'number' && arr.includes(opt.value)}
 											<button
 												type="button"
 												onclick={() => {
 													const next = active
-														? arr.filter((v) => v !== opt.value)
-														: [...arr, opt.value];
+														? arr.filter((v) => v !== optNum)
+														: [...arr, optNum];
 													setFieldValue(index, next);
 												}}
 												class={`rounded border px-2 py-0.5 text-[13px] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
@@ -357,8 +358,8 @@
 									value={String(field.value ?? '')}
 									onchange={(e) => {
 										const raw = e.currentTarget.value;
-										const num = Number(raw);
-										setFieldValue(index, Number.isNaN(num) ? raw : num);
+										const matched = field.selectOptions?.find((o) => String(o.value) === raw);
+										setFieldValue(index, matched ? matched.value : raw);
 									}}
 									class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3 py-2 text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
 								>

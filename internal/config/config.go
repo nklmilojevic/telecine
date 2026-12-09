@@ -23,6 +23,7 @@ type Config struct {
 	Port               int    `yaml:"port" toml:"port"`
 	SonarrPort         int    `yaml:"sonarr_port" toml:"sonarr_port"`
 	URLBase            string `yaml:"url_base" toml:"url_base"`
+	ApplicationURL     string `yaml:"application_url,omitempty" toml:"application_url,omitempty"`
 	DataDir            string `yaml:"data_dir" toml:"data_dir"`
 	DBPath             string `yaml:"db_path" toml:"db_path"`
 	APIKey             string `yaml:"api_key" toml:"api_key"`
@@ -345,6 +346,9 @@ func applyEnvOverrides(cfg *Config, lookupEnv func(string) (string, bool)) error
 	}
 	if v, ok := lookupEnv("TELECINE_URL_BASE"); ok {
 		cfg.URLBase = v
+	}
+	if v, ok := lookupEnv("TELECINE_APPLICATION_URL"); ok && strings.TrimSpace(v) != "" {
+		cfg.ApplicationURL = strings.TrimRight(strings.TrimSpace(v), "/")
 	}
 	if v, ok := lookupEnv("TELECINE_DATA_DIR"); ok && v != "" {
 		cfg.DataDir = v

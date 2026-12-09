@@ -25,6 +25,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/indexer"
+	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -39,12 +40,21 @@ type mockDownloadClient struct {
 	added          []download.AddRequest
 	removed        []string
 	markedImported []string
+	outputRoots    []string
+	testCalls      int
 }
 
 func (m *mockDownloadClient) Config() domain.DownloadClientConfig { return m.cfg }
 func (m *mockDownloadClient) Protocol() domain.Protocol           { return domain.ProtocolTorrent }
 func (m *mockDownloadClient) Test(context.Context) (*download.ClientInfo, error) {
-	return &download.ClientInfo{Name: m.cfg.Name, Version: "mock"}, nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.testCalls++
+	return &download.ClientInfo{
+		Name:        m.cfg.Name,
+		Version:     "mock",
+		OutputRoots: append([]string(nil), m.outputRoots...),
+	}, nil
 }
 
 func (m *mockDownloadClient) Add(_ context.Context, req download.AddRequest) (string, error) {
@@ -1044,4 +1054,314 @@ func waitCommandTerminal(t *testing.T, runner *scheduler.CommandRunner, id int64
 	}
 	t.Fatalf("timed out waiting for command %d to complete", id)
 	return domain.Command{}
+}
+
+func TestTrackedProgressPropagationAndDebouncedRefresh(t *testing.T) {
+	base := t.TempDir()
+	st := openTestStore(t, base)
+	ctx := context.Background()
+	_, movieRow := seedTestProfileAndMovie(t, st, filepath.Join(base, "movies"), "Progress Film", 2024, 998877, "tt998877")
+
+	dlRow, err := st.WriteQueries().CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
+		Kind:         string(domain.DownloadClientKindQBittorrent),
+		Name:         "qBit",
+		Enabled:      1,
+		Priority:     1,
+		SettingsJson: `{"host":"localhost","port":8080,"category":"movies"}`,
+		TagsJson:     "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateDownloadClient: %v", err)
+	}
+
+	var pollCalls atomic.Int32
+	var mu sync.Mutex
+	currentNow := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{
+			ID:       dlRow.ID,
+			Kind:     domain.DownloadClientKindQBittorrent,
+			Name:     "qBit",
+			Enabled:  true,
+			Settings: domain.QBittorrentSettings{Category: "movies"},
+		},
+	}
+
+	bus := scheduler.NewEventBus()
+	evCh, unsub := bus.Subscribe(32)
+	defer unsub()
+
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store:    st,
+		EventBus: bus,
+		Clock: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return currentNow
+		},
+		DownloadClientFactory: func(cfg domain.DownloadClientConfig) (download.Client, error) {
+			pollCalls.Add(1)
+			return dlClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Idle queue: RefreshActiveDownloadsIfStale must make zero client calls.
+	svc.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
+	if pollCalls.Load() != 0 {
+		t.Fatalf("expected 0 poll calls when idle, got %d", pollCalls.Load())
+	}
+
+	// GrabRelease sets initial SizeLeft == Size (0% progress).
+	const totalBytes int64 = 14_000_000_000
+	td, err := svc.GrabRelease(ctx, domain.Movie{ID: movieRow.ID, Title: movieRow.Title, Year: int(movieRow.Year)}, domain.ReleaseInfo{
+		Title:       "Progress.Film.2024.1080p.WEB-DL",
+		Size:        totalBytes,
+		DownloadURL: "https://indexer.example/torrent/1",
+		Protocol:    domain.ProtocolTorrent,
+		Indexer:     "NZBGeek",
+	})
+	if err != nil {
+		t.Fatalf("GrabRelease: %v", err)
+	}
+	if td.Size != totalBytes || td.SizeLeft != totalBytes {
+		t.Fatalf("GrabRelease Size=%d SizeLeft=%d, want both %d", td.Size, td.SizeLeft, totalBytes)
+	}
+
+	// Drain initial grab queue event and reset factory call counter before live refresh checks.
+	for len(evCh) > 0 {
+		<-evCh
+	}
+	pollCalls.Store(0)
+
+	// Client reports active downloading progress + ETA.
+	eta1 := 12*time.Minute + 34*time.Second
+	dlClient.setItems(download.DownloadItem{
+		DownloadID:    td.ID,
+		Title:         td.Title,
+		Protocol:      domain.ProtocolTorrent,
+		TotalSize:     totalBytes,
+		RemainingSize: 8_200_000_000,
+		RemainingTime: &eta1,
+		Status:        download.ItemStatusDownloading,
+	})
+
+	// First live refresh runs immediately.
+	svc.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
+	if pollCalls.Load() != 1 {
+		t.Fatalf("expected 1 poll call, got %d", pollCalls.Load())
+	}
+	snap := svc.TrackedDownloads()
+	if len(snap) != 1 || snap[0].SizeLeft != 8_200_000_000 || snap[0].TimeLeft == nil || *snap[0].TimeLeft != eta1 {
+		t.Fatalf("after 1st poll tracked = %+v", snap)
+	}
+
+	// Second call within minInterval is debounced (0 additional client RPCs).
+	mu.Lock()
+	currentNow = currentNow.Add(1 * time.Second)
+	mu.Unlock()
+	svc.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
+	if pollCalls.Load() != 1 {
+		t.Fatalf("expected debounced pollCalls=1, got %d", pollCalls.Load())
+	}
+
+	// Advance past minInterval and update RemainingSize -> polls again and emits EventQueue SSE!
+	eta2 := 5 * time.Minute
+	dlClient.setItems(download.DownloadItem{
+		DownloadID:    td.ID,
+		Title:         td.Title,
+		Protocol:      domain.ProtocolTorrent,
+		TotalSize:     totalBytes,
+		RemainingSize: 4_100_000_000,
+		RemainingTime: &eta2,
+		Status:        download.ItemStatusDownloading,
+	})
+	mu.Lock()
+	currentNow = currentNow.Add(4 * time.Second)
+	mu.Unlock()
+	svc.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
+	if pollCalls.Load() != 2 {
+		t.Fatalf("expected 2nd poll after minInterval, got %d", pollCalls.Load())
+	}
+	snap = svc.TrackedDownloads()
+	if len(snap) != 1 || snap[0].SizeLeft != 4_100_000_000 || snap[0].TimeLeft == nil || *snap[0].TimeLeft != eta2 {
+		t.Fatalf("after 2nd poll tracked = %+v", snap)
+	}
+
+	var sawQueueSync bool
+	for len(evCh) > 0 {
+		ev := <-evCh
+		if ev.Type == scheduler.EventQueue && ev.Action == scheduler.EventActionSync {
+			sawQueueSync = true
+		}
+	}
+	if !sawQueueSync {
+		t.Fatalf("expected EventQueue sync SSE on progress change while downloading")
+	}
+}
+
+type stubSchedulerProber struct{}
+
+func (*stubSchedulerProber) Probe(_ context.Context, _ string) (*domain.MediaInfo, error) {
+	return &domain.MediaInfo{
+		VideoFormat:    "x265",
+		Resolution:     "3840x2160",
+		RuntimeSeconds: 6300,
+	}, nil
+}
+
+var _ mediainfo.Prober = (*stubSchedulerProber)(nil)
+
+func TestPollDownloadClientsAutoDiscoversClientOutputRoots(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	dlDir := filepath.Join(tmp, "usenet", "complete")
+	outsideDir := filepath.Join(tmp, "outside")
+	for _, d := range []string{rootDir, dlDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := openTestStore(t, tmp)
+	prof, movieRow := seedTestProfileAndMovie(t, st, rootDir, "Heist Movie", 2026, 777001, "tt777001")
+
+	escapeMovieRow, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              777002,
+		ImdbID:              "tt777002",
+		Title:               "Escape Movie",
+		OriginalTitle:       "Escape Movie",
+		SortTitle:           "escape movie",
+		CleanTitle:          "escapemovie",
+		Year:                2026,
+		Status:              "released",
+		MinimumAvailability: "released",
+		Monitored:           1,
+		Path:                filepath.Join(rootDir, "Escape Movie (2026)"),
+		RootFolderPath:      rootDir,
+		QualityProfileID:    prof.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          `[]`,
+		RatingsJson:         `{}`,
+		ImagesJson:          `[]`,
+		AddedAt:             time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("create escape movie: %v", err)
+	}
+
+	dcRow, err := st.WriteQueries().CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
+		Kind:                     string(domain.DownloadClientKindSABnzbd),
+		Name:                     "sabnzbd",
+		Enabled:                  1,
+		Priority:                 1,
+		RemoveCompletedDownloads: 0,
+		RemoveFailedDownloads:    0,
+		SettingsJson:             `{"host":"sabnzbd","port":8080,"apiKey":"k"}`,
+		TagsJson:                 `[]`,
+	})
+	if err != nil {
+		t.Fatalf("create download client: %v", err)
+	}
+
+	// Write a completed video file inside the client's OutputRoot and one outside it.
+	goodReleaseDir := filepath.Join(dlDir, "movies", "Heist.Movie.2026.2160p.WEB-DL-GRP")
+	if err := os.MkdirAll(goodReleaseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goodVideo := filepath.Join(goodReleaseDir, "Heist.Movie.2026.2160p.WEB-DL-GRP.mkv")
+	if err := os.WriteFile(goodVideo, []byte("fake-mkv-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(goodVideo, oldTime, oldTime)
+
+	badReleaseDir := filepath.Join(outsideDir, "Escape.Movie.2026.1080p.WEB-DL-GRP")
+	if err := os.MkdirAll(badReleaseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badVideo := filepath.Join(badReleaseDir, "Escape.Movie.2026.1080p.WEB-DL-GRP.mkv")
+	if err := os.WriteFile(badVideo, []byte("fake-mkv-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(badVideo, oldTime, oldTime)
+
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{
+			ID:       dcRow.ID,
+			Name:     "sabnzbd",
+			Kind:     domain.DownloadClientKindSABnzbd,
+			Enabled:  true,
+			Priority: 1,
+		},
+		outputRoots: []string{dlDir},
+	}
+
+	// Intentionally leave AllowedDownloadDirs empty AND configure zero RemotePathMappings.
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store:        st,
+		Prober:       &stubSchedulerProber{},
+		ReadinessAge: time.Second,
+		Clock:        func() time.Time { return now },
+		DownloadClientFactory: func(cfg domain.DownloadClientConfig) (download.Client, error) {
+			dlClient.cfg = cfg
+			return dlClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	dlClient.setItems(
+		download.DownloadItem{
+			DownloadID: "NZO_GOOD_1",
+			Title:      "Heist.Movie.2026.2160p.WEB-DL-GRP",
+			Protocol:   domain.ProtocolUsenet,
+			OutputPath: goodReleaseDir,
+			TotalSize:  16,
+			Status:     download.ItemStatusCompleted,
+		},
+		download.DownloadItem{
+			DownloadID: "NZO_BAD_2",
+			Title:      "Escape.Movie.2026.1080p.WEB-DL-GRP",
+			Protocol:   domain.ProtocolUsenet,
+			OutputPath: badReleaseDir,
+			TotalSize:  16,
+			Status:     download.ItemStatusCompleted,
+		},
+	)
+
+	res, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		t.Fatalf("RefreshMonitoredDownloads: %v", err)
+	}
+	if res.Imported != 1 {
+		t.Fatalf("Imported = %d, want 1 (result=%+v)", res.Imported, res)
+	}
+	if res.Blocked != 1 {
+		t.Fatalf("Blocked = %d, want 1 for outside-OutputRoots item (result=%+v)", res.Blocked, res)
+	}
+
+	// Verify good movie imported and escape movie remained unimported/blocked.
+	if _, err := st.ReadQueries().GetMovieFileByMovieID(ctx, movieRow.ID); err != nil {
+		t.Fatalf("expected movie file imported for Heist Movie: %v", err)
+	}
+	if _, err := st.ReadQueries().GetMovieFileByMovieID(ctx, escapeMovieRow.ID); err == nil {
+		t.Fatalf("expected Escape Movie outside OutputRoots NOT to be imported")
+	}
+
+	// Verify OutputRoots discovery was cached (only 1 Test() call across 2 polls).
+	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatalf("2nd RefreshMonitoredDownloads: %v", err)
+	}
+	dlClient.mu.Lock()
+	calls := dlClient.testCalls
+	dlClient.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("client.Test() calls = %d, want 1 (cached across polls)", calls)
+	}
 }

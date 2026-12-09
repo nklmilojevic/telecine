@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -247,7 +248,39 @@ func (c *qBittorrentClient) Test(ctx context.Context) (*ClientInfo, error) {
 	}
 
 	var roots []string
-	roots = appendUniqueString(roots, prefs.SavePath)
+	savePath := strings.TrimSpace(prefs.SavePath)
+	roots = appendUniqueString(roots, savePath)
+
+	// Best-effort: include category-specific save paths so imports work when a category
+	// writes outside the default save_path without requiring a Remote Path Mapping.
+	if catStatus, catBody, cerr := c.doAPI(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, joinURLPath(c.baseURL, "api/v2/torrents/categories"), nil)
+	}); cerr == nil && catStatus >= 200 && catStatus < 300 && len(catBody) > 0 {
+		var cats map[string]struct {
+			Name     string `json:"name"`
+			SavePath string `json:"savePath"`
+		}
+		if json.Unmarshal(catBody, &cats) == nil {
+			targetCats := c.categories.configuredCategories()
+			for name, cat := range cats {
+				catName := name
+				if catName == "" {
+					catName = cat.Name
+				}
+				if len(targetCats) > 0 && !categoryMatches(targetCats, catName) {
+					continue
+				}
+				dir := strings.TrimSpace(cat.SavePath)
+				if dir == "" {
+					continue
+				}
+				if !strings.HasPrefix(dir, "/") && savePath != "" {
+					dir = path.Join(savePath, dir)
+				}
+				roots = appendUniqueString(roots, dir)
+			}
+		}
+	}
 
 	return &ClientInfo{
 		Name:        c.cfg.Name,

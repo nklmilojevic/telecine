@@ -1547,47 +1547,96 @@ func applyNotifications(
 		tags := remapTagIDs(n.Tags, tagIDMap)
 		tagsJSON, _ := json.Marshal(tags)
 
-		if ex, ok := byName[n.Name]; ok {
-			if ex.Kind == string(n.Kind) &&
-				ex.Enabled == boolToInt64(n.Enabled) &&
-				ex.TriggersJson == string(triggersJSON) &&
-				ex.SettingsJson == string(settingsJSON) &&
-				ex.TagsJson == string(tagsJSON) {
-				report.Notifications.Unchanged++
+		targetName := n.Name
+		if ex, ok := byName[targetName]; ok {
+			scopeConflict := ex.MediaScope != "" && n.MediaScope != "" && ex.MediaScope != string(n.MediaScope)
+			if ex.Kind == string(n.Kind) && ex.SettingsJson == string(settingsJSON) && !scopeConflict {
+				if ex.Enabled == boolToInt64(n.Enabled) &&
+					ex.MediaScope == string(n.MediaScope) &&
+					ex.TriggersJson == string(triggersJSON) &&
+					ex.TagsJson == string(tagsJSON) {
+					report.Notifications.Unchanged++
+					continue
+				}
+				if !dryRun {
+					upd, uerr := q.UpdateNotification(ctx, sqlc.UpdateNotificationParams{
+						ID:           ex.ID,
+						Kind:         string(n.Kind),
+						Name:         targetName,
+						Enabled:      boolToInt64(n.Enabled),
+						MediaScope:   string(n.MediaScope),
+						TriggersJson: string(triggersJSON),
+						SettingsJson: string(settingsJSON),
+						TagsJson:     string(tagsJSON),
+					})
+					if uerr != nil {
+						return fmt.Errorf("update notification %q: %w", targetName, uerr)
+					}
+					byName[targetName] = upd
+				}
+				report.Notifications.Updated++
 				continue
 			}
-			if !dryRun {
-				upd, uerr := q.UpdateNotification(ctx, sqlc.UpdateNotificationParams{
-					ID:           ex.ID,
-					Kind:         string(n.Kind),
-					Name:         n.Name,
-					Enabled:      boolToInt64(n.Enabled),
-					TriggersJson: string(triggersJSON),
-					SettingsJson: string(settingsJSON),
-					TagsJson:     string(tagsJSON),
-				})
-				if uerr != nil {
-					return fmt.Errorf("update notification %q: %w", n.Name, uerr)
+
+			// Collision with an existing notification that has different settings, kind, or media scope.
+			// Do not overwrite the existing entry; disambiguate under "<Name> (Radarr)" scoped to movies.
+			targetName = n.Name + " (Radarr)"
+			n.MediaScope = domain.MediaTypeMovie
+			if altEx, altOk := byName[targetName]; altOk {
+				if altEx.Kind == string(n.Kind) &&
+					altEx.Enabled == boolToInt64(n.Enabled) &&
+					altEx.MediaScope == string(n.MediaScope) &&
+					altEx.TriggersJson == string(triggersJSON) &&
+					altEx.SettingsJson == string(settingsJSON) &&
+					altEx.TagsJson == string(tagsJSON) {
+					report.Notifications.Unchanged++
+					continue
 				}
-				byName[n.Name] = upd
+				if !dryRun {
+					upd, uerr := q.UpdateNotification(ctx, sqlc.UpdateNotificationParams{
+						ID:           altEx.ID,
+						Kind:         string(n.Kind),
+						Name:         targetName,
+						Enabled:      boolToInt64(n.Enabled),
+						MediaScope:   string(n.MediaScope),
+						TriggersJson: string(triggersJSON),
+						SettingsJson: string(settingsJSON),
+						TagsJson:     string(tagsJSON),
+					})
+					if uerr != nil {
+						return fmt.Errorf("update notification %q: %w", targetName, uerr)
+					}
+					byName[targetName] = upd
+				}
+				report.Notifications.Updated++
+				continue
 			}
-			report.Notifications.Updated++
-			continue
 		}
 
 		if !dryRun {
 			created, cerr := q.CreateNotification(ctx, sqlc.CreateNotificationParams{
 				Kind:         string(n.Kind),
-				Name:         n.Name,
+				Name:         targetName,
 				Enabled:      boolToInt64(n.Enabled),
+				MediaScope:   string(n.MediaScope),
 				TriggersJson: string(triggersJSON),
 				SettingsJson: string(settingsJSON),
 				TagsJson:     string(tagsJSON),
 			})
 			if cerr != nil {
-				return fmt.Errorf("create notification %q: %w", n.Name, cerr)
+				return fmt.Errorf("create notification %q: %w", targetName, cerr)
 			}
-			byName[n.Name] = created
+			byName[targetName] = created
+		} else {
+			byName[targetName] = sqlc.Notification{
+				Kind:         string(n.Kind),
+				Name:         targetName,
+				Enabled:      boolToInt64(n.Enabled),
+				MediaScope:   string(n.MediaScope),
+				TriggersJson: string(triggersJSON),
+				SettingsJson: string(settingsJSON),
+				TagsJson:     string(tagsJSON),
+			}
 		}
 		report.Notifications.Created++
 	}

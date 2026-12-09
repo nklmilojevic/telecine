@@ -638,3 +638,93 @@ func TestLiveAPIImporterFlagsMaskedSecretsAndPaginates(t *testing.T) {
 		t.Fatalf("maskedNames = %v, want %v", maskedNames, wantMasked)
 	}
 }
+
+func TestRadarrImportWebhookMediaScopeAndCollision(t *testing.T) {
+	ctx := context.Background()
+	st := openTempStore(t)
+
+	// Seed an existing Sonarr webhook named "Chaski" pointing to /hooks/sonarr.
+	sonarrTrig, _ := json.Marshal(domain.NotificationTriggers{OnGrab: true, OnDownload: true})
+	sonarrSettings, _ := json.Marshal(domain.WebhookSettings{URL: "https://chaski.local/hooks/sonarr", Method: http.MethodPost})
+	if _, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Kind:         string(domain.NotificationKindWebhook),
+		Name:         "Chaski",
+		Enabled:      1,
+		MediaScope:   string(domain.MediaTypeSeries),
+		TriggersJson: string(sonarrTrig),
+		SettingsJson: string(sonarrSettings),
+		TagsJson:     "[]",
+	}); err != nil {
+		t.Fatalf("seed Sonarr Chaski webhook: %v", err)
+	}
+
+	radarrDBPath := filepath.Join(t.TempDir(), "radarr.db")
+	rawDB, err := sql.Open("sqlite", radarrDBPath)
+	if err != nil {
+		t.Fatalf("open radarr db: %v", err)
+	}
+	schema := `
+CREATE TABLE Config (Id INTEGER PRIMARY KEY AUTOINCREMENT, Key TEXT NOT NULL, Value TEXT NOT NULL);
+CREATE TABLE NamingConfig (Id INTEGER PRIMARY KEY AUTOINCREMENT, ReplaceIllegalCharacters INTEGER NOT NULL, StandardMovieFormat TEXT, MovieFolderFormat TEXT, ColonReplacementFormat INTEGER NOT NULL, RenameMovies INTEGER NOT NULL);
+CREATE TABLE Tags (Id INTEGER PRIMARY KEY AUTOINCREMENT, Label TEXT NOT NULL);
+CREATE TABLE RootFolders (Id INTEGER PRIMARY KEY AUTOINCREMENT, Path TEXT NOT NULL);
+CREATE TABLE QualityDefinitions (Id INTEGER PRIMARY KEY AUTOINCREMENT, Quality INTEGER NOT NULL, Title TEXT NOT NULL, MinSize REAL, MaxSize REAL, PreferredSize REAL);
+CREATE TABLE QualityProfiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, Cutoff INTEGER NOT NULL, Items TEXT NOT NULL, Language INTEGER, FormatItems TEXT NOT NULL, UpgradeAllowed INTEGER, MinFormatScore INTEGER NOT NULL, CutoffFormatScore INTEGER NOT NULL, MinUpgradeFormatScore INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE CustomFormats (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, IncludeCustomFormatWhenRenaming INTEGER NOT NULL DEFAULT 0, Specifications TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE MovieMetadata (Id INTEGER PRIMARY KEY AUTOINCREMENT, TmdbId INTEGER NOT NULL, ImdbId TEXT, Images TEXT NOT NULL, Genres TEXT, Title TEXT NOT NULL, SortTitle TEXT, CleanTitle TEXT, OriginalTitle TEXT, CleanOriginalTitle TEXT, OriginalLanguage INTEGER NOT NULL, Status INTEGER NOT NULL, LastInfoSync DATETIME, Runtime INTEGER NOT NULL, InCinemas DATETIME, PhysicalRelease DATETIME, DigitalRelease DATETIME, Year INTEGER, SecondaryYear INTEGER, Ratings TEXT, Recommendations TEXT NOT NULL, Certification TEXT, YouTubeTrailerId TEXT, Studio TEXT, Overview TEXT, Website TEXT, Popularity NUMERIC, CollectionTmdbId INTEGER, CollectionTitle TEXT, Keywords TEXT);
+CREATE TABLE Movies (Id INTEGER PRIMARY KEY AUTOINCREMENT, Path TEXT NOT NULL, Monitored INTEGER NOT NULL, QualityProfileId INTEGER NOT NULL, Added DATETIME, Tags TEXT, AddOptions TEXT, MovieFileId INTEGER NOT NULL, MinimumAvailability INTEGER NOT NULL, MovieMetadataId INTEGER NOT NULL, LastSearchTime DATETIME);
+CREATE TABLE MovieFiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, MovieId INTEGER NOT NULL, Quality TEXT NOT NULL, Size INTEGER NOT NULL, DateAdded DATETIME NOT NULL, SceneName TEXT, MediaInfo TEXT, ReleaseGroup TEXT, RelativePath TEXT, Edition TEXT, Languages TEXT NOT NULL, IndexerFlags INTEGER NOT NULL, OriginalFilePath TEXT);
+CREATE TABLE AlternativeTitles (Id INTEGER PRIMARY KEY AUTOINCREMENT, MovieMetadataId INTEGER NOT NULL, SourceType INTEGER NOT NULL DEFAULT 0, Title TEXT NOT NULL, CleanTitle TEXT NOT NULL);
+CREATE TABLE Indexers (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, Implementation TEXT NOT NULL, Settings TEXT NOT NULL, ConfigContract TEXT, EnableRss INTEGER NOT NULL DEFAULT 1, EnableAutomaticSearch INTEGER NOT NULL DEFAULT 1, EnableInteractiveSearch INTEGER NOT NULL DEFAULT 1, Priority INTEGER NOT NULL DEFAULT 25, Tags TEXT, DownloadClientId INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE DownloadClients (Id INTEGER PRIMARY KEY AUTOINCREMENT, Enable INTEGER NOT NULL, Name TEXT NOT NULL, Implementation TEXT NOT NULL, Settings TEXT NOT NULL, ConfigContract TEXT, Priority INTEGER NOT NULL DEFAULT 1, RemoveCompletedDownloads INTEGER NOT NULL DEFAULT 1, RemoveFailedDownloads INTEGER NOT NULL DEFAULT 1, Tags TEXT);
+CREATE TABLE Notifications (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, OnGrab INTEGER NOT NULL, OnDownload INTEGER NOT NULL, Settings TEXT NOT NULL, Implementation TEXT NOT NULL, ConfigContract TEXT, OnUpgrade INTEGER NOT NULL DEFAULT 0, Tags TEXT, OnRename INTEGER NOT NULL DEFAULT 0, OnHealthIssue INTEGER NOT NULL DEFAULT 0, IncludeHealthWarnings INTEGER NOT NULL DEFAULT 0, OnMovieDelete INTEGER NOT NULL DEFAULT 0, OnMovieFileDelete INTEGER NOT NULL DEFAULT 0, OnMovieFileDeleteForUpgrade INTEGER NOT NULL DEFAULT 0, OnApplicationUpdate INTEGER NOT NULL DEFAULT 0, OnMovieAdded INTEGER NOT NULL DEFAULT 0, OnHealthRestored INTEGER NOT NULL DEFAULT 0, OnManualInteractionRequired INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE ImportLists (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT NOT NULL, Enabled INTEGER NOT NULL, EnableAuto INTEGER NOT NULL, QualityProfileId INTEGER NOT NULL DEFAULT 1, RootFolderPath TEXT NOT NULL, MinimumAvailability INTEGER NOT NULL DEFAULT 3, SearchOnAdd INTEGER NOT NULL DEFAULT 0, Implementation TEXT NOT NULL, Settings TEXT NOT NULL, ConfigContract TEXT, Tags TEXT);
+CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SourceTitle TEXT NOT NULL, Date DATETIME NOT NULL, Quality TEXT NOT NULL, Data TEXT NOT NULL, EventType INTEGER, DownloadId TEXT, MovieId INTEGER NOT NULL, Languages TEXT NOT NULL);
+CREATE TABLE Blocklist (Id INTEGER PRIMARY KEY AUTOINCREMENT, MovieId INTEGER NOT NULL, SourceTitle TEXT NOT NULL, Quality TEXT NOT NULL, Languages TEXT NOT NULL DEFAULT '[]', Date TEXT NOT NULL, Protocol INTEGER NOT NULL DEFAULT 1, Indexer TEXT, Message TEXT, TorrentInfoHash TEXT, PublishedDate DATETIME, IndexerFlags INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE RemotePathMappings (Id INTEGER PRIMARY KEY AUTOINCREMENT, Host TEXT NOT NULL, RemotePath TEXT NOT NULL, LocalPath TEXT NOT NULL);
+CREATE TABLE ImportListExclusions (Id INTEGER PRIMARY KEY AUTOINCREMENT, TmdbId INTEGER NOT NULL, MovieTitle TEXT NOT NULL, Year INTEGER NOT NULL);
+INSERT INTO Notifications (Name, OnGrab, OnDownload, Settings, Implementation, ConfigContract, Tags) VALUES
+  ('Chaski', 1, 1, '{"url":"https://chaski.local/hooks/radarr","method":1}', 'Webhook', 'WebhookSettings', '[]'),
+  ('Plex', 0, 1, '{"host":"plex","port":32400,"authToken":"tok","updateLibrary":true}', 'PlexServer', 'PlexServerSettings', '[]');
+`
+	if _, err := rawDB.Exec(schema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed radarr db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	rep1, err := radarrimport.Import(ctx, st, radarrimport.Options{DBPath: radarrDBPath})
+	if err != nil {
+		t.Fatalf("1st radarrimport.Import: %v", err)
+	}
+	if rep1.Notifications.Created != 2 || rep1.Notifications.Updated != 0 {
+		t.Fatalf("1st run notifications = %+v, want created=2 updated=0", rep1.Notifications)
+	}
+
+	notifs, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil || len(notifs) != 3 {
+		t.Fatalf("expected 3 notifications, got %d (err=%v)", len(notifs), err)
+	}
+	byName := make(map[string]sqlc.Notification, len(notifs))
+	for _, n := range notifs {
+		byName[n.Name] = n
+	}
+	if byName["Chaski"].MediaScope != string(domain.MediaTypeSeries) || !strings.Contains(byName["Chaski"].SettingsJson, "/hooks/sonarr") {
+		t.Fatalf("existing Sonarr Chaski webhook was clobbered: %+v", byName["Chaski"])
+	}
+	if byName["Chaski (Radarr)"].MediaScope != string(domain.MediaTypeMovie) || !strings.Contains(byName["Chaski (Radarr)"].SettingsJson, "/hooks/radarr") {
+		t.Fatalf("unexpected Radarr Chaski webhook: %+v", byName["Chaski (Radarr)"])
+	}
+	if byName["Plex"].MediaScope != "" {
+		t.Fatalf("expected Plex MediaScope empty, got %q", byName["Plex"].MediaScope)
+	}
+
+	// Idempotent 2nd run.
+	rep2, err := radarrimport.Import(ctx, st, radarrimport.Options{DBPath: radarrDBPath})
+	if err != nil {
+		t.Fatalf("2nd radarrimport.Import: %v", err)
+	}
+	if rep2.Notifications.Unchanged != 2 || rep2.Notifications.Created != 0 || rep2.Notifications.Updated != 0 {
+		t.Fatalf("2nd run notifications = %+v, want unchanged=2 created=0 updated=0", rep2.Notifications)
+	}
+}

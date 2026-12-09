@@ -444,19 +444,23 @@ type NotificationTriggers struct {
 
 // NotificationConfig stores a configured notification connection and its typed settings.
 type NotificationConfig struct {
-	ID       int64                `json:"id"`
-	Kind     NotificationKind     `json:"kind"`
-	Name     string               `json:"name"`
-	Enabled  bool                 `json:"enabled"`
-	Triggers NotificationTriggers `json:"triggers"`
-	Tags     []int64              `json:"tags,omitempty"`
-	Settings NotificationSettings `json:"settings"`
+	ID         int64                `json:"id"`
+	Kind       NotificationKind     `json:"kind"`
+	Name       string               `json:"name"`
+	Enabled    bool                 `json:"enabled"`
+	MediaScope MediaType            `json:"mediaScope,omitempty"`
+	Triggers   NotificationTriggers `json:"triggers"`
+	Tags       []int64              `json:"tags,omitempty"`
+	Settings   NotificationSettings `json:"settings"`
 }
 
 // Validate checks that Kind and Settings match and are valid.
 func (c NotificationConfig) Validate() error {
 	if !c.Kind.Valid() {
 		return fmt.Errorf("unknown notification kind %q", c.Kind)
+	}
+	if c.MediaScope != "" && !c.MediaScope.Valid() {
+		return fmt.Errorf("unknown notification mediaScope %q", c.MediaScope)
 	}
 	if c.Settings == nil {
 		return fmt.Errorf("notification %q requires settings", c.Name)

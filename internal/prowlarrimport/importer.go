@@ -731,6 +731,7 @@ func applyNotifications(
 
 			if ex.Kind == string(n.Kind) &&
 				ex.Enabled == boolToInt64(n.Enabled) &&
+				ex.MediaScope == string(n.MediaScope) &&
 				ex.TriggersJson == string(triggersJSON) &&
 				ex.SettingsJson == string(settingsJSON) &&
 				ex.TagsJson == string(tagsJSON) {
@@ -743,6 +744,7 @@ func applyNotifications(
 					Kind:         string(n.Kind),
 					Name:         name,
 					Enabled:      boolToInt64(n.Enabled),
+					MediaScope:   string(n.MediaScope),
 					TriggersJson: string(triggersJSON),
 					SettingsJson: string(settingsJSON),
 					TagsJson:     string(tagsJSON),
@@ -767,6 +769,7 @@ func applyNotifications(
 				Kind:         string(n.Kind),
 				Name:         name,
 				Enabled:      boolToInt64(n.Enabled),
+				MediaScope:   string(n.MediaScope),
 				TriggersJson: string(triggersJSON),
 				SettingsJson: string(settingsJSON),
 				TagsJson:     string(tagsJSON),

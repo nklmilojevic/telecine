@@ -2048,25 +2048,63 @@ func applyNotifications(
 
 	for _, n := range notifications {
 		report.Counts.Notifications.Total++
+		origName := n.Name
 		triggersJSON, merr := json.Marshal(n.Triggers)
 		if merr != nil {
-			return fmt.Errorf("marshal notification %q triggers: %w", n.Name, merr)
+			return fmt.Errorf("marshal notification %q triggers: %w", origName, merr)
 		}
 		tags := remapTagIDs(n.Tags, tagIDMap)
 		tagsJSON, _ := json.Marshal(tags)
 
-		if ex, ok := byName[n.Name]; ok {
+		targetName := origName
+		var matchedExisting *sqlc.Notification
+		if ex, ok := byName[origName]; ok {
 			if ex.Kind != string(n.Kind) {
 				report.Counts.Notifications.Skipped++
-				report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: existing kind %q differs from incoming %q, skipping", n.Name, ex.Kind, n.Kind))
+				report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: existing kind %q differs from incoming %q, skipping", origName, ex.Kind, n.Kind))
 				continue
 			}
-			preserveMaskedNotificationSecrets(&n, ex.SettingsJson, masked)
-			settingsJSON, merr := json.Marshal(n.Settings)
-			if merr != nil {
-				return fmt.Errorf("marshal notification %q settings: %w", n.Name, merr)
+			cand := n
+			preserveMaskedNotificationSecrets(&cand, ex.SettingsJson, masked)
+			candSettingsJSON, cerr := json.Marshal(cand.Settings)
+			if cerr != nil {
+				return fmt.Errorf("marshal notification %q settings: %w", origName, cerr)
 			}
+			scopeConflict := ex.MediaScope != "" && n.MediaScope != "" && ex.MediaScope != string(n.MediaScope)
+			if ex.SettingsJson == string(candSettingsJSON) && !scopeConflict {
+				n = cand
+				exCopy := ex
+				matchedExisting = &exCopy
+			} else {
+				// Collision with an existing notification that has different settings (e.g., Radarr webhook)
+				// or conflicting media scope; disambiguate under "<Name> (Sonarr)" scoped to series.
+				targetName = origName + " (Sonarr)"
+				n.MediaScope = domain.MediaTypeSeries
+				if altEx, altOk := byName[targetName]; altOk {
+					if altEx.Kind != string(n.Kind) {
+						report.Counts.Notifications.Skipped++
+						report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: existing kind %q differs from incoming %q, skipping", targetName, altEx.Kind, n.Kind))
+						continue
+					}
+					altCand := n
+					altCand.Name = origName
+					preserveMaskedNotificationSecrets(&altCand, altEx.SettingsJson, masked)
+					n.Settings = altCand.Settings
+					altCopy := altEx
+					matchedExisting = &altCopy
+				}
+			}
+		}
+
+		settingsJSON, merr := json.Marshal(n.Settings)
+		if merr != nil {
+			return fmt.Errorf("marshal notification %q settings: %w", targetName, merr)
+		}
+
+		if matchedExisting != nil {
+			ex := *matchedExisting
 			if ex.Enabled == boolToInt64(n.Enabled) &&
+				ex.MediaScope == string(n.MediaScope) &&
 				ex.TriggersJson == string(triggersJSON) &&
 				ex.SettingsJson == string(settingsJSON) &&
 				ex.TagsJson == string(tagsJSON) {
@@ -2077,38 +2115,53 @@ func applyNotifications(
 				upd, uerr := q.UpdateNotification(ctx, sqlc.UpdateNotificationParams{
 					ID:           ex.ID,
 					Kind:         string(n.Kind),
-					Name:         n.Name,
+					Name:         targetName,
 					Enabled:      boolToInt64(n.Enabled),
+					MediaScope:   string(n.MediaScope),
 					TriggersJson: string(triggersJSON),
 					SettingsJson: string(settingsJSON),
 					TagsJson:     string(tagsJSON),
 				})
 				if uerr != nil {
-					return fmt.Errorf("update notification %q: %w", n.Name, uerr)
+					return fmt.Errorf("update notification %q: %w", targetName, uerr)
 				}
-				byName[n.Name] = upd
+				byName[targetName] = upd
+			} else {
+				ex.Enabled = boolToInt64(n.Enabled)
+				ex.MediaScope = string(n.MediaScope)
+				ex.TriggersJson = string(triggersJSON)
+				ex.SettingsJson = string(settingsJSON)
+				ex.TagsJson = string(tagsJSON)
+				byName[targetName] = ex
 			}
 			report.Counts.Notifications.Updated++
 			continue
 		}
 
-		settingsJSON, merr := json.Marshal(n.Settings)
-		if merr != nil {
-			return fmt.Errorf("marshal notification %q settings: %w", n.Name, merr)
-		}
 		if !dryRun {
 			created, cerr := q.CreateNotification(ctx, sqlc.CreateNotificationParams{
 				Kind:         string(n.Kind),
-				Name:         n.Name,
+				Name:         targetName,
 				Enabled:      boolToInt64(n.Enabled),
+				MediaScope:   string(n.MediaScope),
 				TriggersJson: string(triggersJSON),
 				SettingsJson: string(settingsJSON),
 				TagsJson:     string(tagsJSON),
 			})
 			if cerr != nil {
-				return fmt.Errorf("create notification %q: %w", n.Name, cerr)
+				return fmt.Errorf("create notification %q: %w", targetName, cerr)
 			}
-			byName[n.Name] = created
+			byName[targetName] = created
+		} else {
+			byName[targetName] = sqlc.Notification{
+				Kind:         string(n.Kind),
+				Name:         targetName,
+				Enabled:      boolToInt64(n.Enabled),
+				MediaScope:   string(n.MediaScope),
+				TriggersJson: string(triggersJSON),
+				SettingsJson: string(settingsJSON),
+				TagsJson:     string(tagsJSON),
+			}
 		}
 		report.Counts.Notifications.Created++
 	}

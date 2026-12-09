@@ -616,7 +616,7 @@ type TagDetailsResource struct {
 
 // SelectOptionResource matches Sonarr's SelectOption schema.
 type SelectOptionResource struct {
-	Value int    `json:"value"`
+	Value any    `json:"value"`
 	Name  string `json:"name"`
 	Order int    `json:"order"`
 	Hint  string `json:"hint,omitempty"`

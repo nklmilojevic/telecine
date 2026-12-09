@@ -46,8 +46,8 @@ DELETE FROM download_clients WHERE id = ?;
 
 -- name: CreateNotification :one
 INSERT INTO notifications (
-    kind, name, enabled, triggers_json, settings_json, tags_json
-) VALUES (?, ?, ?, ?, ?, ?)
+    kind, name, enabled, media_scope, triggers_json, settings_json, tags_json
+) VALUES (?, ?, ?, ?, ?, ?, ?)
 RETURNING *;
 
 -- name: GetNotification :one
@@ -58,7 +58,7 @@ SELECT * FROM notifications ORDER BY id;
 
 -- name: UpdateNotification :one
 UPDATE notifications
-SET kind = ?, name = ?, enabled = ?, triggers_json = ?, settings_json = ?, tags_json = ?
+SET kind = ?, name = ?, enabled = ?, media_scope = ?, triggers_json = ?, settings_json = ?, tags_json = ?
 WHERE id = ?
 RETURNING *;
 

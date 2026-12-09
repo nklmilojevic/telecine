@@ -77,6 +77,7 @@ func (s *Server) handleCreateNotification(w http.ResponseWriter, r *http.Request
 		Kind:         string(cfg.Kind),
 		Name:         cfg.Name,
 		Enabled:      boolToInt64(cfg.Enabled),
+		MediaScope:   string(cfg.MediaScope),
 		TriggersJson: triggersJSON,
 		SettingsJson: settingsJSON,
 		TagsJson:     tagsJSON,
@@ -132,6 +133,7 @@ func (s *Server) handleUpdateNotification(w http.ResponseWriter, r *http.Request
 		Kind:         string(cfg.Kind),
 		Name:         cfg.Name,
 		Enabled:      boolToInt64(cfg.Enabled),
+		MediaScope:   string(cfg.MediaScope),
 		TriggersJson: triggersJSON,
 		SettingsJson: settingsJSON,
 		TagsJson:     tagsJSON,
@@ -283,12 +285,13 @@ func notificationFromSQLC(r sqlc.Notification) (domain.NotificationConfig, error
 		return domain.NotificationConfig{}, fmt.Errorf("unmarshal notification %d tags: %w", r.ID, err)
 	}
 	return domain.NotificationConfig{
-		ID:       r.ID,
-		Kind:     kind,
-		Name:     r.Name,
-		Enabled:  r.Enabled != 0,
-		Triggers: triggers,
-		Tags:     tags,
-		Settings: settings,
+		ID:         r.ID,
+		Kind:       kind,
+		Name:       r.Name,
+		Enabled:    r.Enabled != 0,
+		MediaScope: domain.MediaType(r.MediaScope),
+		Triggers:   triggers,
+		Tags:       tags,
+		Settings:   settings,
 	}, nil
 }

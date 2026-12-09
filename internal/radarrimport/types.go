@@ -1302,13 +1302,19 @@ func convertNotification(
 		}
 	}
 
+	var mediaScope domain.MediaType
+	if kind == domain.NotificationKindWebhook {
+		mediaScope = domain.MediaTypeMovie
+	}
+
 	return domain.NotificationConfig{
-		ID:       id,
-		Kind:     kind,
-		Name:     strings.TrimSpace(name),
-		Enabled:  enabled,
-		Triggers: triggers,
-		Tags:     tags,
-		Settings: settings,
+		ID:         id,
+		Kind:       kind,
+		Name:       strings.TrimSpace(name),
+		Enabled:    enabled,
+		MediaScope: mediaScope,
+		Triggers:   triggers,
+		Tags:       tags,
+		Settings:   settings,
 	}, nil, maskedProv
 }

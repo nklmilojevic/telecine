@@ -632,7 +632,7 @@ type FieldResource struct {
 
 // SelectOptionResource matches Radarr's SelectOption schema.
 type SelectOptionResource struct {
-	Value        int    `json:"value"`
+	Value        any    `json:"value"`
 	Name         string `json:"name"`
 	Order        int    `json:"order"`
 	Hint         string `json:"hint,omitempty"`
@@ -1494,6 +1494,7 @@ func trackedDownloadToQueueResource(
 	matchedCFs []domain.CustomFormat,
 	cfScore int,
 	langs []domain.Language,
+	now time.Time,
 ) QueueResource {
 	var qm *QualityModelResource
 	if td.Quality != nil {
@@ -1528,6 +1529,21 @@ func trackedDownloadToQueueResource(
 	if tdStatus == "" {
 		tdStatus = string(domain.TrackedDownloadStatusOk)
 	}
+	var timeLeft *string
+	var estCompletion *string
+	if td.TimeLeft != nil && *td.TimeLeft > 0 {
+		d := *td.TimeLeft
+		if d >= time.Second {
+			d = d.Truncate(time.Second)
+		}
+		tl := formatTimeSpan(d)
+		timeLeft = &tl
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		est := now.Add(*td.TimeLeft).UTC().Format(time.RFC3339)
+		estCompletion = &est
+	}
 	return QueueResource{
 		ID:                                  scheduler.QueueItemID(td.DownloadClientID, td.ID),
 		MovieID:                             td.MovieID,
@@ -1538,6 +1554,7 @@ func trackedDownloadToQueueResource(
 		CustomFormatScore:                   cfScore,
 		Size:                                float64(td.Size),
 		Title:                               td.Title,
+		EstimatedCompletionTime:             estCompletion,
 		Added:                               formatTimePtrUTC(&td.AddedAt),
 		Status:                              trackedStateToQueueStatus(td.State),
 		TrackedDownloadStatus:               tdStatus,
@@ -1550,7 +1567,8 @@ func trackedDownloadToQueueResource(
 		DownloadClientHasPostImportCategory: hasPostImportCategory,
 		Indexer:                             td.Indexer,
 		OutputPath:                          td.OutputPath,
-		SizeLeft:                            0,
+		SizeLeft:                            float64(td.SizeLeft),
+		TimeLeft:                            timeLeft,
 	}
 }
 

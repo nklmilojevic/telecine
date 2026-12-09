@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 type stubMetadataProvider struct {
@@ -269,6 +271,7 @@ type stubDownloadClient struct {
 	failTest bool
 	mu       sync.Mutex
 	seq      int
+	items    []download.DownloadItem
 	removed  []string
 }
 
@@ -299,21 +302,40 @@ func (c *stubDownloadClient) Test(_ context.Context) (*download.ClientInfo, erro
 	}, nil
 }
 
-func (c *stubDownloadClient) Add(_ context.Context, _ download.AddRequest) (string, error) {
+func (c *stubDownloadClient) Add(_ context.Context, req download.AddRequest) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.seq++
-	return fmt.Sprintf("dl-%d-%d", c.cfg.ID, c.seq), nil
+	id := fmt.Sprintf("dl-%d-%d", c.cfg.ID, c.seq)
+	c.items = append(c.items, download.DownloadItem{
+		DownloadID: id,
+		Title:      req.Title,
+		Category:   req.Category,
+		Protocol:   c.Protocol(),
+		Status:     download.ItemStatusQueued,
+	})
+	return id, nil
 }
 
 func (c *stubDownloadClient) GetItems(_ context.Context) ([]download.DownloadItem, error) {
-	return nil, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]download.DownloadItem, len(c.items))
+	copy(out, c.items)
+	return out, nil
 }
 
 func (c *stubDownloadClient) RemoveItem(_ context.Context, downloadID string, _ bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.removed = append(c.removed, downloadID)
+	filtered := c.items[:0]
+	for _, it := range c.items {
+		if it.DownloadID != downloadID {
+			filtered = append(filtered, it)
+		}
+	}
+	c.items = filtered
 	return nil
 }
 
@@ -1650,4 +1672,249 @@ func TestAPIv3ContractAndBehavior(t *testing.T) {
 			t.Fatalf("DELETE /api/v3/command/99999 = %d, want 404", del404.Code)
 		}
 	})
+}
+
+func TestQueueProgressAndNotificationMediaScope(t *testing.T) {
+	h := newAPITestHarness(t)
+	ctx := context.Background()
+
+	// Seed a download client and movie, grab a release, then update download progress.
+	dcSchemas := decodeBody[[]DownloadClientResource](t, h.doRaw(t, http.MethodGet, "/api/v3/downloadclient/schema", nil, true))
+	var sabSchema DownloadClientResource
+	for _, sc := range dcSchemas {
+		if sc.Implementation == "Sabnzbd" {
+			sabSchema = sc
+			break
+		}
+	}
+	sabSchema.Name = "SAB"
+	sabSchema.Enable = true
+	sabSchema.Fields = setFieldVal(sabSchema.Fields, "host", "localhost")
+	sabSchema.Fields = setFieldVal(sabSchema.Fields, "port", 8080)
+	sabSchema.Fields = setFieldVal(sabSchema.Fields, "apiKey", "sab-key")
+	sabSchema.Fields = setFieldVal(sabSchema.Fields, "movieCategory", "movies")
+	dcRes := decodeBody[DownloadClientResource](t, h.doRaw(t, http.MethodPost, "/api/v3/downloadclient", sabSchema, true))
+
+	movieDir := filepath.Join(h.rootDir, "Progress Movie (2024)")
+	if err := os.MkdirAll(movieDir, 0o750); err != nil {
+		t.Fatalf("mkdir movieDir: %v", err)
+	}
+	if _, err := h.stRootFolder(t); err != nil {
+		t.Fatalf("seed root folder: %v", err)
+	}
+	qpSchema := decodeBody[QualityProfileResource](t, h.doRaw(t, http.MethodGet, "/api/v3/qualityprofile/schema", nil, true))
+	qpSchema.Name = "HD-1080p"
+	for i := range qpSchema.Items {
+		qpSchema.Items[i].Allowed = true
+	}
+	qpRec := h.doRaw(t, http.MethodPost, "/api/v3/qualityprofile", qpSchema, true)
+	if qpRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v3/qualityprofile = %d: %s", qpRec.Code, qpRec.Body.String())
+	}
+	qp := decodeBody[QualityProfileResource](t, qpRec)
+	addMovieRec := h.doRaw(t, http.MethodPost, "/api/v3/movie", MovieResource{
+		Title:            "Inception",
+		TMDBID:           27205,
+		QualityProfileID: qp.ID,
+		RootFolderPath:   h.rootDir,
+		Monitored:        true,
+	}, true)
+	if addMovieRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v3/movie = %d: %s", addMovieRec.Code, addMovieRec.Body.String())
+	}
+	movie := decodeBody[MovieResource](t, addMovieRec)
+
+	const totalBytes int64 = 14_000_000_000
+	td, err := h.service.GrabRelease(ctx, domain.Movie{ID: movie.ID, Title: movie.Title, Year: movie.Year}, domain.ReleaseInfo{
+		Title:       "Inception.2010.1080p.BluRay.x264-GROUP",
+		Size:        totalBytes,
+		DownloadURL: "https://indexer.example.com/nzb/1",
+		Protocol:    domain.ProtocolUsenet,
+		Indexer:     "NZBGeek",
+	})
+	if err != nil {
+		t.Fatalf("GrabRelease: %v", err)
+	}
+
+	// Simulate active download progress in the stub download client.
+	h.mu.Lock()
+	dlStub := h.dlClients[dcRes.ID]
+	h.mu.Unlock()
+	if dlStub == nil {
+		t.Fatalf("missing stub download client for %d", dcRes.ID)
+	}
+	eta := 15*time.Minute + 23*time.Second
+	dlStub.mu.Lock()
+	dlStub.items = []download.DownloadItem{{
+		DownloadID:    td.ID,
+		Title:         td.Title,
+		Category:      "movies",
+		Protocol:      domain.ProtocolUsenet,
+		TotalSize:     totalBytes,
+		RemainingSize: 8_200_000_000,
+		RemainingTime: &eta,
+		Status:        download.ItemStatusDownloading,
+	}}
+	dlStub.mu.Unlock()
+
+	qRec := h.doRaw(t, http.MethodGet, "/api/v3/queue?includeMovie=true", nil, true)
+	if qRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v3/queue = %d: %s", qRec.Code, qRec.Body.String())
+	}
+	qPage := decodeBody[PagingResource[QueueResource]](t, qRec)
+	if len(qPage.Records) != 1 {
+		t.Fatalf("expected 1 queue item, got %d", len(qPage.Records))
+	}
+	item := qPage.Records[0]
+	if item.Size != float64(totalBytes) || item.SizeLeft != 8_200_000_000 {
+		t.Fatalf("queue item size=%v sizeleft=%v, want size=%d sizeleft=8200000000", item.Size, item.SizeLeft, totalBytes)
+	}
+	if item.TimeLeft == nil || *item.TimeLeft != "00:15:23" {
+		t.Fatalf("queue item timeleft=%v, want 00:15:23", item.TimeLeft)
+	}
+	if item.EstimatedCompletionTime == nil || *item.EstimatedCompletionTime == "" {
+		t.Fatalf("expected non-empty estimatedCompletionTime")
+	}
+
+	// Verify notification schema exposes mediaScope select field and persists updates.
+	notifSchemas := decodeBody[[]NotificationResource](t, h.doRaw(t, http.MethodGet, "/api/v3/notification/schema", nil, true))
+	var whSchema NotificationResource
+	for _, sc := range notifSchemas {
+		if sc.Implementation == "Webhook" {
+			whSchema = sc
+			break
+		}
+	}
+	var scopeField *FieldResource
+	for i := range whSchema.Fields {
+		if whSchema.Fields[i].Name == "mediaScope" {
+			scopeField = &whSchema.Fields[i]
+			break
+		}
+	}
+	if scopeField == nil || scopeField.Type != "select" || len(scopeField.SelectOptions) != 3 {
+		t.Fatalf("unexpected mediaScope field in schema: %+v", scopeField)
+	}
+
+	whSchema.Name = "Chaski Movies"
+	whSchema.OnGrab = true
+	whSchema.Fields = setFieldVal(whSchema.Fields, "url", "https://chaski.local/hooks/radarr")
+	whSchema.Fields = setFieldVal(whSchema.Fields, "mediaScope", "movie")
+	createdNotif := decodeBody[NotificationResource](t, h.doRaw(t, http.MethodPost, "/api/v3/notification", whSchema, true))
+	if got := findFieldValue(t, createdNotif.Fields, "mediaScope"); got != "movie" {
+		t.Fatalf("created mediaScope = %v, want movie", got)
+	}
+
+	createdNotif.Fields = setFieldVal(createdNotif.Fields, "mediaScope", "")
+	updatedNotif := decodeBody[NotificationResource](t, h.doRaw(t, http.MethodPut, fmt.Sprintf("/api/v3/notification/%d", createdNotif.ID), createdNotif, true))
+	if got := findFieldValue(t, updatedNotif.Fields, "mediaScope"); got != "" {
+		t.Fatalf("updated mediaScope = %v, want empty string", got)
+	}
+}
+
+func (h *apiTestHarness) stRootFolder(t *testing.T) (RootFolderResource, error) {
+	t.Helper()
+	rec := h.doRaw(t, http.MethodPost, "/api/v3/rootfolder", RootFolderResource{Path: h.rootDir}, true)
+	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		return RootFolderResource{}, fmt.Errorf("create rootfolder %d: %s", rec.Code, rec.Body.String())
+	}
+	return decodeBody[RootFolderResource](t, rec), nil
+}
+
+func TestHistoryPaginationSlicesBeforeHydration(t *testing.T) {
+	h := newAPITestHarness(t)
+	ctx := context.Background()
+
+	// Seed 120 movie history rows and 30 TV-only history rows (no movie_id).
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	if err := h.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+			Name:              "Test Profile",
+			UpgradeAllowed:    1,
+			Cutoff:            3,
+			ItemsJson:         `[]`,
+			FormatItemsJson:   `[]`,
+			MinFormatScore:    0,
+			CutoffFormatScore: 0,
+			LanguageID:        1,
+		})
+		if err != nil {
+			return err
+		}
+		ser, err := q.CreateSeries(ctx, sqlc.CreateSeriesParams{
+			TvdbID:             12345,
+			Title:              "History Show",
+			OriginalTitle:      "History Show",
+			SortTitle:          "history show",
+			CleanTitle:         "historyshow",
+			TitleSlug:          "history-show",
+			Year:               2026,
+			Status:             "continuing",
+			SeriesType:         "standard",
+			Monitored:          1,
+			SeasonFolder:       1,
+			Path:               "/tv/History Show",
+			RootFolderPath:     "/tv",
+			QualityProfileID:   qp.ID,
+			OriginalLanguageID: 1,
+			GenresJson:         `[]`,
+			RatingsJson:        `{}`,
+			ImagesJson:         `[]`,
+			AddedAt:            base.Format(time.RFC3339),
+		})
+		if err != nil {
+			return err
+		}
+		for i := range 120 {
+			_, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
+				SourceTitle:   fmt.Sprintf("Movie.History.%03d.1080p.WEB-DL-GRP", i),
+				QualityJson:   `{"quality":{"id":3,"name":"WEBDL-1080p","source":"web","resolution":1080}}`,
+				LanguagesJson: `[{"id":1,"name":"English"}]`,
+				EventType:     string(domain.HistoryEventGrabbed),
+				DownloadID:    fmt.Sprintf("dl-m-%03d", i),
+				DataJson:      `{}`,
+				Date:          base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
+			})
+			if err != nil {
+				return err
+			}
+		}
+		for i := range 30 {
+			_, err := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+				SeriesID:      sql.NullInt64{Int64: ser.ID, Valid: true},
+				SourceTitle:   fmt.Sprintf("TV.History.%03d.1080p.WEB-DL-GRP", i),
+				QualityJson:   `{"quality":{"id":3,"name":"WEBDL-1080p","source":"web","resolution":1080}}`,
+				LanguagesJson: `[{"id":1,"name":"English"}]`,
+				EventType:     string(domain.HistoryEventGrabbed),
+				DownloadID:    fmt.Sprintf("dl-tv-%03d", i),
+				DataJson:      `{}`,
+				Date:          base.Add(time.Duration(200+i) * time.Minute).Format(time.RFC3339),
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed history rows: %v", err)
+	}
+
+	rec := h.doRaw(t, http.MethodGet, "/api/v3/history?page=2&pageSize=20&sortKey=date&sortDirection=descending", nil, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v3/history = %d: %s", rec.Code, rec.Body.String())
+	}
+	page := decodeBody[PagingResource[HistoryResource]](t, rec)
+	if page.TotalRecords != 120 {
+		t.Fatalf("TotalRecords = %d, want 120 (TV-only rows excluded)", page.TotalRecords)
+	}
+	if len(page.Records) != 20 {
+		t.Fatalf("len(Records) = %d, want 20", len(page.Records))
+	}
+	// Page 1 descending has indices 119..100, so page 2 starts at 99 and ends at 80.
+	if page.Records[0].SourceTitle != "Movie.History.099.1080p.WEB-DL-GRP" {
+		t.Fatalf("page 2 first record = %q, want 099", page.Records[0].SourceTitle)
+	}
+	if page.Records[19].SourceTitle != "Movie.History.080.1080p.WEB-DL-GRP" {
+		t.Fatalf("page 2 last record = %q, want 080", page.Records[19].SourceTitle)
+	}
 }

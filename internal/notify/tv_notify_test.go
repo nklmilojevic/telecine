@@ -150,6 +150,62 @@ func TestTVEventTypesAndDispatcher(t *testing.T) {
 	}
 }
 
+func TestShouldNotifyMediaScope(t *testing.T) {
+	triggers := domain.NotificationTriggers{
+		OnGrab:              true,
+		OnDownload:          true,
+		OnMovieAdded:        true,
+		OnHealthIssue:       true,
+		OnHealthRestored:    true,
+		OnApplicationUpdate: true,
+	}
+	movieEv := Event{Type: EventGrab, Movie: &domain.Movie{ID: 1, Title: "Dune"}}
+	seriesEv := Event{Type: EventGrab, Series: sampleSeries()}
+	systemEvents := []Event{
+		{Type: EventTest},
+		{Type: EventHealthIssue, HealthLevel: "error", HealthMessage: "disk full"},
+		{Type: EventHealthRestored},
+		{Type: EventApplicationUpdate},
+	}
+
+	allCfg := domain.NotificationConfig{ID: 1, Kind: domain.NotificationKindWebhook, Enabled: true, MediaScope: "", Triggers: triggers}
+	movieCfg := domain.NotificationConfig{ID: 2, Kind: domain.NotificationKindWebhook, Enabled: true, MediaScope: domain.MediaTypeMovie, Triggers: triggers}
+	seriesCfg := domain.NotificationConfig{ID: 3, Kind: domain.NotificationKindWebhook, Enabled: true, MediaScope: domain.MediaTypeSeries, Triggers: triggers}
+
+	if !ShouldNotify(allCfg, movieEv) || !ShouldNotify(allCfg, seriesEv) {
+		t.Fatalf("empty MediaScope must accept both movie and series events")
+	}
+	if !ShouldNotify(movieCfg, movieEv) {
+		t.Fatalf("movie MediaScope must accept movie events")
+	}
+	if ShouldNotify(movieCfg, seriesEv) {
+		t.Fatalf("movie MediaScope must reject TV series events")
+	}
+	if ShouldNotify(movieCfg, Event{Type: EventSeriesAdd}) {
+		t.Fatalf("movie MediaScope must reject EventSeriesAdd")
+	}
+	if !ShouldNotify(seriesCfg, seriesEv) {
+		t.Fatalf("series MediaScope must accept TV series events")
+	}
+	if ShouldNotify(seriesCfg, movieEv) {
+		t.Fatalf("series MediaScope must reject movie events")
+	}
+	if ShouldNotify(seriesCfg, Event{Type: EventMovieAdded}) {
+		t.Fatalf("series MediaScope must reject EventMovieAdded")
+	}
+
+	for _, cfg := range []domain.NotificationConfig{allCfg, movieCfg, seriesCfg} {
+		for _, sysEv := range systemEvents {
+			if sysEv.Type == EventTest {
+				continue // EventTest is sent directly via Notifier.Test, not ShouldNotify trigger filter
+			}
+			if !ShouldNotify(cfg, sysEv) {
+				t.Errorf("MediaScope %q must allow system event %q", cfg.MediaScope, sysEv.Type)
+			}
+		}
+	}
+}
+
 func TestWebhookNotifierTVPayloads(t *testing.T) {
 	var (
 		mu       sync.Mutex

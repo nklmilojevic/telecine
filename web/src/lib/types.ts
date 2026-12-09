@@ -66,7 +66,7 @@ export interface MediaInfoResource {
 }
 
 export interface SelectOptionResource {
-	value: number;
+	value: number | string;
 	name: string;
 	order: number;
 	hint?: string;

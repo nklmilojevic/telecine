@@ -543,6 +543,13 @@
 		}
 	}
 
+	function notificationScopeLabel(n: NotificationResource): string {
+		const scopeField = n.fields.find((f) => f.name === 'mediaScope');
+		if (scopeField?.value === 'movie') return 'Movies only';
+		if (scopeField?.value === 'series') return 'TV series only';
+		return '';
+	}
+
 	async function addRemotePathMapping(e: SubmitEvent) {
 		e.preventDefault();
 		if (!newMapping.host || !newMapping.remotePath || !newMapping.localPath) return;
@@ -1318,7 +1325,13 @@
 									<span class="text-[13px] text-[#f5b82e]">{n.implementationName}</span>
 								</div>
 								<p class="mt-1 text-[13px] text-[#8e96a6]">
-									{[n.onGrab && 'Grab', n.onDownload && 'Import', n.onUpgrade && 'Upgrade', n.onHealthIssue && 'Health']
+									{[
+										notificationScopeLabel(n),
+										n.onGrab && 'Grab',
+										n.onDownload && 'Import',
+										n.onUpgrade && 'Upgrade',
+										n.onHealthIssue && 'Health'
+									]
 										.filter(Boolean)
 										.join(' · ') || 'No triggers'}
 								</p>

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
@@ -96,6 +97,15 @@ type mediaManagementStored struct {
 
 // Service coordinates RSS sync, movie and TV search, release grabbing, download polling,
 // file importing, failed download handling, renaming, and housekeeping.
+type cachedClientRoots struct {
+	signature string
+	host      string
+	roots     []string
+	expiresAt time.Time
+}
+
+const clientOutputRootsCacheTTL = 10 * time.Minute
+
 type Service struct {
 	store                   *store.Store
 	library                 *library.Service
@@ -122,6 +132,11 @@ type Service struct {
 	applicationURL          string
 	nowFn                   func() time.Time
 	tracked                 *trackedDownloadStore
+	livePollMu              sync.Mutex
+	lastLivePoll            time.Time
+	livePollInFlight        bool
+	clientRootsMu           sync.Mutex
+	clientRoots             map[int64]cachedClientRoots
 }
 
 // NewService constructs a Service from cfg and optional ServiceOptions.
@@ -215,6 +230,7 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) (*Service, error) {
 		applicationURL:          cfg.ApplicationURL,
 		nowFn:                   nowFn,
 		tracked:                 newTrackedDownloadStore(),
+		clientRoots:             make(map[int64]cachedClientRoots),
 	}
 
 	for _, opt := range opts {
@@ -268,6 +284,39 @@ func (s *Service) BackoffTracker() *indexer.BackoffTracker {
 // TrackedDownloads returns a thread-safe snapshot of tracked downloads for /api/v3/queue.
 func (s *Service) TrackedDownloads() []domain.TrackedDownload {
 	return s.tracked.Snapshot()
+}
+
+// HasActiveDownloads reports whether any tracked movie or TV download is non-terminal.
+func (s *Service) HasActiveDownloads() bool {
+	return s.tracked.HasActive()
+}
+
+// RefreshActiveDownloadsIfStale polls download clients at most once per minInterval
+// when non-terminal tracked downloads exist.
+func (s *Service) RefreshActiveDownloadsIfStale(ctx context.Context, minInterval time.Duration) {
+	if !s.HasActiveDownloads() {
+		return
+	}
+
+	s.livePollMu.Lock()
+	now := s.nowFn().UTC()
+	if s.livePollInFlight || (minInterval > 0 && !s.lastLivePoll.IsZero() && now.Sub(s.lastLivePoll) < minInterval) {
+		s.livePollMu.Unlock()
+		return
+	}
+	s.livePollInFlight = true
+	s.livePollMu.Unlock()
+
+	defer func() {
+		s.livePollMu.Lock()
+		s.livePollInFlight = false
+		s.lastLivePoll = s.nowFn().UTC()
+		s.livePollMu.Unlock()
+	}()
+
+	pollCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	_, _ = s.RefreshMonitoredDownloads(pollCtx)
 }
 
 // TrackedDownloadByQueueID looks up a tracked download by its deterministic queue ID.
@@ -702,6 +751,9 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 	td.MovieID = &movieID
 	td.Indexer = release.Indexer
 	td.Size = release.Size
+	if release.Size > 0 {
+		td.SizeLeft = release.Size
+	}
 	td.Quality = &quality
 	s.tracked.Upsert(td)
 
@@ -743,7 +795,7 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 	if err != nil {
 		return 0, err
 	}
-	allowedDirs := s.collectAllowedDirs("", mappings, nil)
+	allowedDirs := s.collectAllowedDirs("", mappings, s.allDiscoveredClientRoots(ctx, mappings))
 	resolvedPath, _, err := importer.EnsureContainedInAny(allowedDirs, trimmed)
 	if err != nil {
 		return 0, err
@@ -859,7 +911,20 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		}
 
 		clientHost := downloadClientHost(clientCfg)
-		allowedDirs := s.collectAllowedDirs(clientHost, mappings, downloadClientLocalRoots(clientCfg))
+		localRoots := downloadClientLocalRoots(clientCfg)
+		hasCompleted := false
+		for _, item := range items {
+			if item.Status == download.ItemStatusCompleted {
+				hasCompleted = true
+				break
+			}
+		}
+		if hasCompleted {
+			for _, root := range s.discoverClientOutputRoots(ctx, client, clientCfg) {
+				localRoots = append(localRoots, importer.ApplyRemotePathMappings(clientHost, root, mappings))
+			}
+		}
+		allowedDirs := s.collectAllowedDirs(clientHost, mappings, localRoots)
 		activeIDs := make(map[string]struct{}, len(items))
 
 		for _, item := range items {
@@ -896,12 +961,16 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			dlHistory := unwrapHistoryEvents(dlRecords)
 			td := s.reconcileTrackedDownload(clientCfg.ID, item, movies, dlHistory, now)
 			prevState := td.State
+			prevSize := td.Size
+			prevSizeLeft := td.SizeLeft
 
 			// Already terminally recorded in SQLite history: reconcile queue state and optionally clean client.
 			if hasHistoryEventType(dlHistory, domain.HistoryEventImported) {
 				fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
+				td.SizeLeft = 0
+				td.TimeLeft = nil
 				s.tracked.Upsert(td)
-				if prevState != td.State {
+				if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 					queueChanged = true
 				}
 				if clientCfg.RemoveCompletedDownloads && item.CanBeRemoved {
@@ -912,7 +981,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			if hasHistoryEventType(dlHistory, domain.HistoryEventFailed) {
 				fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
 				s.tracked.Upsert(td)
-				if prevState != td.State {
+				if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 					queueChanged = true
 				}
 				continue
@@ -937,7 +1006,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			case download.ItemStatusCompleted:
 				if !settings.mediaManagement.EnableCompletedDownloadHandling {
 					s.tracked.Upsert(td)
-					if prevState != td.State {
+					if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 						queueChanged = true
 					}
 					continue
@@ -949,7 +1018,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					td.Warn("Unknown movie", fmt.Sprintf("Could not match %q to any movie in library", item.Title))
 					res.Blocked++
 					s.tracked.Upsert(td)
-					if prevState != td.State {
+					if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 						queueChanged = true
 					}
 					continue
@@ -963,7 +1032,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					td.Warn("Movie missing", fmt.Sprintf("Movie ID %d no longer exists", *td.MovieID))
 					res.Blocked++
 					s.tracked.Upsert(td)
-					if prevState != td.State {
+					if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 						queueChanged = true
 					}
 					continue
@@ -1041,7 +1110,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			}
 
 			s.tracked.Upsert(td)
-			if prevState != td.State {
+			if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 				queueChanged = true
 			}
 		}
@@ -1752,7 +1821,7 @@ func (s *Service) buildImporter(ctx context.Context) (*importer.Importer, error)
 	cfg.HardlinkEnabled = settings.hardlinkEnabled
 	cfg.RecycleBinPath = settings.recycleBinPath
 	cfg.RootFolders = roots
-	cfg.AllowedDownloadDirs = s.collectAllowedDirs("", mappings, nil)
+	cfg.AllowedDownloadDirs = s.collectAllowedDirs("", mappings, s.cachedClientOutputRoots(mappings))
 	cfg.RemotePathMappings = mappings
 	cfg.NamingConfig = settings.naming
 	cfg.CustomFormats = cfs
@@ -2344,13 +2413,14 @@ func (s *Service) loadNotifications(ctx context.Context) ([]domain.NotificationC
 			return nil, fmt.Errorf("unmarshal notification %d tags: %w", r.ID, terr)
 		}
 		out = append(out, domain.NotificationConfig{
-			ID:       r.ID,
-			Kind:     kind,
-			Name:     r.Name,
-			Enabled:  r.Enabled != 0,
-			Triggers: triggers,
-			Tags:     tags,
-			Settings: settings,
+			ID:         r.ID,
+			Kind:       kind,
+			Name:       r.Name,
+			Enabled:    r.Enabled != 0,
+			MediaScope: domain.MediaType(r.MediaScope),
+			Triggers:   triggers,
+			Tags:       tags,
+			Settings:   settings,
 		})
 	}
 	return out, nil
@@ -2609,6 +2679,82 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 	}
 
 	return out, nil
+}
+
+func (s *Service) discoverClientOutputRoots(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig) []string {
+	if client == nil {
+		return nil
+	}
+	sigBytes, _ := json.Marshal(cfg.Settings)
+	sig := string(cfg.Kind) + "|" + downloadClientHost(cfg) + "|" + string(sigBytes)
+	now := s.nowFn().UTC()
+
+	s.clientRootsMu.Lock()
+	if cached, ok := s.clientRoots[cfg.ID]; ok && cached.signature == sig && now.Before(cached.expiresAt) {
+		out := append([]string(nil), cached.roots...)
+		s.clientRootsMu.Unlock()
+		return out
+	}
+	s.clientRootsMu.Unlock()
+
+	info, err := client.Test(ctx)
+	if err != nil || info == nil {
+		return nil
+	}
+	roots := make([]string, 0, len(info.OutputRoots))
+	for _, r := range info.OutputRoots {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			roots = append(roots, trimmed)
+		}
+	}
+
+	s.clientRootsMu.Lock()
+	s.clientRoots[cfg.ID] = cachedClientRoots{
+		signature: sig,
+		host:      downloadClientHost(cfg),
+		roots:     append([]string(nil), roots...),
+		expiresAt: now.Add(clientOutputRootsCacheTTL),
+	}
+	s.clientRootsMu.Unlock()
+	return roots
+}
+
+func (s *Service) cachedClientOutputRoots(mappings []domain.RemotePathMapping) []string {
+	now := s.nowFn().UTC()
+	s.clientRootsMu.Lock()
+	defer s.clientRootsMu.Unlock()
+	var out []string
+	for _, cached := range s.clientRoots {
+		if now.Before(cached.expiresAt) {
+			for _, root := range cached.roots {
+				out = append(out, importer.ApplyRemotePathMappings(cached.host, root, mappings))
+			}
+		}
+	}
+	return out
+}
+
+func (s *Service) allDiscoveredClientRoots(ctx context.Context, mappings []domain.RemotePathMapping) []string {
+	entries, err := s.loadDownloadClientEntries(ctx)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		if !entry.cfg.Enabled {
+			continue
+		}
+		host := downloadClientHost(entry.cfg)
+		out = append(out, downloadClientLocalRoots(entry.cfg)...)
+		client, cerr := s.buildDownloadClient(entry)
+		if cerr != nil {
+			continue
+		}
+		for _, root := range s.discoverClientOutputRoots(ctx, client, entry.cfg) {
+			out = append(out, importer.ApplyRemotePathMappings(host, root, mappings))
+		}
+	}
+	return out
 }
 
 func (s *Service) collectAllowedDirs(host string, mappings []domain.RemotePathMapping, extra []string) []string {

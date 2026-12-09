@@ -156,15 +156,16 @@ func (q *Queries) CreateIndexer(ctx context.Context, arg CreateIndexerParams) (I
 
 const createNotification = `-- name: CreateNotification :one
 INSERT INTO notifications (
-    kind, name, enabled, triggers_json, settings_json, tags_json
-) VALUES (?, ?, ?, ?, ?, ?)
-RETURNING id, kind, name, enabled, triggers_json, settings_json, tags_json
+    kind, name, enabled, media_scope, triggers_json, settings_json, tags_json
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+RETURNING id, kind, name, enabled, triggers_json, settings_json, tags_json, media_scope
 `
 
 type CreateNotificationParams struct {
 	Kind         string `json:"kind"`
 	Name         string `json:"name"`
 	Enabled      int64  `json:"enabled"`
+	MediaScope   string `json:"media_scope"`
 	TriggersJson string `json:"triggers_json"`
 	SettingsJson string `json:"settings_json"`
 	TagsJson     string `json:"tags_json"`
@@ -175,6 +176,7 @@ func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotification
 		arg.Kind,
 		arg.Name,
 		arg.Enabled,
+		arg.MediaScope,
 		arg.TriggersJson,
 		arg.SettingsJson,
 		arg.TagsJson,
@@ -188,6 +190,7 @@ func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotification
 		&i.TriggersJson,
 		&i.SettingsJson,
 		&i.TagsJson,
+		&i.MediaScope,
 	)
 	return i, err
 }
@@ -295,7 +298,7 @@ func (q *Queries) GetIndexer(ctx context.Context, id int64) (Indexer, error) {
 }
 
 const getNotification = `-- name: GetNotification :one
-SELECT id, kind, name, enabled, triggers_json, settings_json, tags_json FROM notifications WHERE id = ?
+SELECT id, kind, name, enabled, triggers_json, settings_json, tags_json, media_scope FROM notifications WHERE id = ?
 `
 
 func (q *Queries) GetNotification(ctx context.Context, id int64) (Notification, error) {
@@ -309,6 +312,7 @@ func (q *Queries) GetNotification(ctx context.Context, id int64) (Notification, 
 		&i.TriggersJson,
 		&i.SettingsJson,
 		&i.TagsJson,
+		&i.MediaScope,
 	)
 	return i, err
 }
@@ -428,7 +432,7 @@ func (q *Queries) ListIndexers(ctx context.Context) ([]Indexer, error) {
 }
 
 const listNotifications = `-- name: ListNotifications :many
-SELECT id, kind, name, enabled, triggers_json, settings_json, tags_json FROM notifications ORDER BY id
+SELECT id, kind, name, enabled, triggers_json, settings_json, tags_json, media_scope FROM notifications ORDER BY id
 `
 
 func (q *Queries) ListNotifications(ctx context.Context) ([]Notification, error) {
@@ -448,6 +452,7 @@ func (q *Queries) ListNotifications(ctx context.Context) ([]Notification, error)
 			&i.TriggersJson,
 			&i.SettingsJson,
 			&i.TagsJson,
+			&i.MediaScope,
 		); err != nil {
 			return nil, err
 		}
@@ -615,15 +620,16 @@ func (q *Queries) UpdateIndexer(ctx context.Context, arg UpdateIndexerParams) (I
 
 const updateNotification = `-- name: UpdateNotification :one
 UPDATE notifications
-SET kind = ?, name = ?, enabled = ?, triggers_json = ?, settings_json = ?, tags_json = ?
+SET kind = ?, name = ?, enabled = ?, media_scope = ?, triggers_json = ?, settings_json = ?, tags_json = ?
 WHERE id = ?
-RETURNING id, kind, name, enabled, triggers_json, settings_json, tags_json
+RETURNING id, kind, name, enabled, triggers_json, settings_json, tags_json, media_scope
 `
 
 type UpdateNotificationParams struct {
 	Kind         string `json:"kind"`
 	Name         string `json:"name"`
 	Enabled      int64  `json:"enabled"`
+	MediaScope   string `json:"media_scope"`
 	TriggersJson string `json:"triggers_json"`
 	SettingsJson string `json:"settings_json"`
 	TagsJson     string `json:"tags_json"`
@@ -635,6 +641,7 @@ func (q *Queries) UpdateNotification(ctx context.Context, arg UpdateNotification
 		arg.Kind,
 		arg.Name,
 		arg.Enabled,
+		arg.MediaScope,
 		arg.TriggersJson,
 		arg.SettingsJson,
 		arg.TagsJson,
@@ -649,6 +656,7 @@ func (q *Queries) UpdateNotification(ctx context.Context, arg UpdateNotification
 		&i.TriggersJson,
 		&i.SettingsJson,
 		&i.TagsJson,
+		&i.MediaScope,
 	)
 	return i, err
 }

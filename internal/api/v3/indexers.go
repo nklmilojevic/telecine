@@ -584,8 +584,9 @@ func (s *Server) handleListIndexerFlags(w http.ResponseWriter, _ *http.Request) 
 	opts := indexerFlagSelectOptions()
 	out := make([]IndexerFlagResource, 0, len(opts))
 	for _, opt := range opts {
+		idVal, _ := opt.Value.(int)
 		out = append(out, IndexerFlagResource{
-			ID:        opt.Value,
+			ID:        idVal,
 			Name:      opt.Name,
 			NameLower: strings.ToLower(opt.Name),
 		})

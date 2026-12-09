@@ -249,6 +249,7 @@ type Notification struct {
 	TriggersJson string `json:"triggers_json"`
 	SettingsJson string `json:"settings_json"`
 	TagsJson     string `json:"tags_json"`
+	MediaScope   string `json:"media_scope"`
 }
 
 type QualityDefinition struct {

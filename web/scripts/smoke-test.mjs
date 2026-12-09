@@ -318,6 +318,22 @@ async function main() {
 				fullPage: false
 			});
 
+			// Verify Notifications tab + ProviderEditorModal Media Scope select field works cleanly in Chromium
+			await page.getByRole('tab', { name: 'Notifications', exact: true }).click();
+			await page.getByRole('button', { name: 'Add notification' }).click();
+			const mediaScopeSelect = page.getByLabel('Media Scope');
+			await mediaScopeSelect.waitFor({ timeout: 5000 });
+			await mediaScopeSelect.selectOption('series');
+			if ((await mediaScopeSelect.inputValue()) !== 'series') {
+				throw new Error(`Expected Media Scope select value 'series', got '${await mediaScopeSelect.inputValue()}'`);
+			}
+			await mediaScopeSelect.selectOption('');
+			if ((await mediaScopeSelect.inputValue()) !== '') {
+				throw new Error(`Expected Media Scope select value '', got '${await mediaScopeSelect.inputValue()}'`);
+			}
+			await page.getByRole('button', { name: 'Cancel' }).click();
+			await page.waitForTimeout(150);
+
 			// J) Migration Radarr | Sonarr | Prowlarr tabs & zip dropzone
 			await page.goto(`${BASE_URL}/migration`, { waitUntil: 'networkidle' });
 			const sourceTablist = page.getByRole('tablist', { name: 'Migration source' });

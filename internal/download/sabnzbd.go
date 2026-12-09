@@ -291,6 +291,7 @@ func (f *flexFloat) UnmarshalJSON(data []byte) error {
 			return nil
 		}
 	}
+	trimmed = strings.ReplaceAll(trimmed, ",", "")
 	val, err := strconv.ParseFloat(trimmed, 64)
 	if err != nil {
 		return err

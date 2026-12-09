@@ -1492,7 +1492,7 @@ func notificationToResource(cfg domain.NotificationConfig) NotificationResource 
 	return NotificationResource{
 		ID:                                  cfg.ID,
 		Name:                                cfg.Name,
-		Fields:                              notificationSettingsToFields(cfg.Settings),
+		Fields:                              notificationSettingsToFields(cfg.Settings, cfg.MediaScope),
 		ImplementationName:                  desc.implementationName,
 		Implementation:                      desc.implementation,
 		ConfigContract:                      desc.configContract,
@@ -1547,7 +1547,21 @@ func notificationSchemaResources() []NotificationResource {
 	return out
 }
 
-func notificationSettingsToFields(settings domain.NotificationSettings) []FieldResource {
+func withMediaScopeField(fields []FieldResource, mediaScope domain.MediaType) []FieldResource {
+	return renumberFields(append(fields, FieldResource{
+		Name:  "mediaScope",
+		Label: "Media Scope",
+		Type:  "select",
+		SelectOptions: []SelectOptionResource{
+			{Value: "", Name: "All media", Order: 0},
+			{Value: string(domain.MediaTypeMovie), Name: "Movies only", Order: 1},
+			{Value: string(domain.MediaTypeSeries), Name: "TV series only", Order: 2},
+		},
+		Value: string(mediaScope),
+	}))
+}
+
+func notificationSettingsToFields(settings domain.NotificationSettings, mediaScope domain.MediaType) []FieldResource {
 	webhookMethods := []SelectOptionResource{
 		{Value: 1, Name: "POST", Order: 1},
 		{Value: 2, Name: "PUT", Order: 2},
@@ -1614,13 +1628,13 @@ func notificationSettingsToFields(settings domain.NotificationSettings) []FieldR
 		}
 		headers := make([]domain.WebhookHeader, len(s.Headers))
 		copy(headers, s.Headers)
-		return renumberFields([]FieldResource{
+		return withMediaScopeField([]FieldResource{
 			{Name: "url", Label: "Webhook URL", Type: "url", Value: s.URL},
 			{Name: "method", Label: "Method", Type: "select", SelectOptions: webhookMethods, Value: methodVal},
 			{Name: "username", Label: "Username", Type: "textbox", Privacy: "userName", Value: s.Username},
 			{Name: "password", Label: "Password", Type: "password", Privacy: "password", Value: maskIfSecret(s.Password, "password")},
 			{Name: "headers", Label: "Headers", Type: "keyValueList", Advanced: true, Value: headers},
-		})
+		}, mediaScope)
 	case domain.DiscordSettings:
 		grab := slices.Clone(s.GrabFields)
 		if grab == nil {
@@ -1634,7 +1648,7 @@ func notificationSettingsToFields(settings domain.NotificationSettings) []FieldR
 		if manual == nil {
 			manual = []int{}
 		}
-		return renumberFields([]FieldResource{
+		return withMediaScopeField([]FieldResource{
 			{Name: "webHookUrl", Label: "Webhook URL", Type: "textbox", Value: s.WebhookURL},
 			{Name: "username", Label: "Username", Type: "textbox", Privacy: "userName", Value: s.Username},
 			{Name: "avatar", Label: "Avatar", Type: "textbox", Value: s.Avatar},
@@ -1642,7 +1656,7 @@ func notificationSettingsToFields(settings domain.NotificationSettings) []FieldR
 			{Name: "grabFields", Label: "On Grab Fields", Type: "select", Advanced: true, SelectOptions: discordGrabOpts, Value: grab},
 			{Name: "importFields", Label: "On Import Fields", Type: "select", Advanced: true, SelectOptions: discordImportOpts, Value: imp},
 			{Name: "manualInteractionFields", Label: "On Manual Interaction Fields", Type: "select", Advanced: true, SelectOptions: discordManualOpts, Value: manual},
-		})
+		}, mediaScope)
 	case domain.AppriseSettings:
 		notifVal := 0
 		switch strings.ToLower(s.NotificationType) {
@@ -1657,7 +1671,7 @@ func notificationSettingsToFields(settings domain.NotificationSettings) []FieldR
 		if tags == nil {
 			tags = []string{}
 		}
-		return renumberFields([]FieldResource{
+		return withMediaScopeField([]FieldResource{
 			{Name: "serverUrl", Label: "Apprise Server URL", Type: "url", Placeholder: "http://localhost:8000", Value: s.ServerURL},
 			{Name: "configurationKey", Label: "Apprise Configuration Key", Type: "textbox", Value: s.ConfigurationKey},
 			{Name: "statelessUrls", Label: "Apprise Stateless URLs", Type: "textbox", Value: s.StatelessURLs},
@@ -1666,9 +1680,9 @@ func notificationSettingsToFields(settings domain.NotificationSettings) []FieldR
 			{Name: "includePoster", Label: "Include Poster", Type: "checkbox", Value: s.IncludePoster},
 			{Name: "authUsername", Label: "Username", Type: "textbox", Privacy: "userName", Value: s.AuthUsername},
 			{Name: "authPassword", Label: "Password", Type: "password", Privacy: "password", Value: maskIfSecret(s.AuthPassword, "password")},
-		})
+		}, mediaScope)
 	case domain.PlexSettings:
-		return renumberFields([]FieldResource{
+		return withMediaScopeField([]FieldResource{
 			{Name: "server", Label: "Server", Type: "select", SelectOptionsProviderAction: "servers", Value: nil},
 			{Name: "host", Label: "Host", Type: "textbox", Value: s.Host},
 			{Name: "port", Label: "Port", Type: "textbox", Value: s.Port},
@@ -1679,9 +1693,9 @@ func notificationSettingsToFields(settings domain.NotificationSettings) []FieldR
 			{Name: "updateLibrary", Label: "Update Library", Type: "checkbox", Value: s.UpdateLibrary},
 			{Name: "mapFrom", Label: "Map Paths From", Type: "textbox", Advanced: true, Value: s.MapFrom},
 			{Name: "mapTo", Label: "Map Paths To", Type: "textbox", Advanced: true, Value: s.MapTo},
-		})
+		}, mediaScope)
 	case domain.JellyfinSettings:
-		return renumberFields([]FieldResource{
+		return withMediaScopeField([]FieldResource{
 			{Name: "host", Label: "Host", Type: "textbox", Value: s.Host},
 			{Name: "port", Label: "Port", Type: "textbox", Value: s.Port},
 			{Name: "useSsl", Label: "Use SSL", Type: "checkbox", Value: s.UseSSL},
@@ -1691,12 +1705,12 @@ func notificationSettingsToFields(settings domain.NotificationSettings) []FieldR
 			{Name: "updateLibrary", Label: "Update Library", Type: "checkbox", Value: s.UpdateLibrary},
 			{Name: "mapFrom", Label: "Map Paths From", Type: "textbox", Advanced: true, Value: s.MapFrom},
 			{Name: "mapTo", Label: "Map Paths To", Type: "textbox", Advanced: true, Value: s.MapTo},
-		})
+		}, mediaScope)
 	case domain.CustomScriptSettings:
-		return renumberFields([]FieldResource{
+		return withMediaScopeField([]FieldResource{
 			{Name: "path", Label: "Path", Type: "filePath", Value: s.Path},
 			{Name: "arguments", Label: "Arguments", Type: "textbox", Hidden: "hiddenIfNotSet", Value: ""},
-		})
+		}, mediaScope)
 	default:
 		return []FieldResource{}
 	}
@@ -1756,14 +1770,32 @@ func notificationFromResource(res NotificationResource, existing *domain.Notific
 		triggers.OnMovieFileDeleteForUpgrade || triggers.OnHealthIssue || triggers.OnHealthRestored ||
 		triggers.OnApplicationUpdate || triggers.OnManualInteractionRequired
 
+	var mediaScope domain.MediaType
+	if existing != nil {
+		mediaScope = existing.MediaScope
+	}
+	if rawVal, hasScope := fi.get("mediaScope"); hasScope {
+		rawScope := ""
+		if rawVal != nil {
+			rawScope = strings.TrimSpace(strings.ToLower(fmt.Sprint(rawVal)))
+		}
+		switch rawScope {
+		case "", string(domain.MediaTypeMovie), string(domain.MediaTypeSeries):
+			mediaScope = domain.MediaType(rawScope)
+		default:
+			return domain.NotificationConfig{}, newValidationErr("mediaScope", fmt.Sprintf("invalid mediaScope %q: must be empty, movie, or series", rawScope), rawScope)
+		}
+	}
+
 	return domain.NotificationConfig{
-		ID:       res.ID,
-		Kind:     desc.kind,
-		Name:     strings.TrimSpace(res.Name),
-		Enabled:  enabled,
-		Triggers: triggers,
-		Tags:     slices.Clone(res.Tags),
-		Settings: settings,
+		ID:         res.ID,
+		Kind:       desc.kind,
+		Name:       strings.TrimSpace(res.Name),
+		Enabled:    enabled,
+		MediaScope: mediaScope,
+		Triggers:   triggers,
+		Tags:       slices.Clone(res.Tags),
+		Settings:   settings,
 	}, nil
 }
 

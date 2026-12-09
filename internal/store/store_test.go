@@ -45,8 +45,8 @@ func TestMigrationIdempotency(t *testing.T) {
 	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("expected 2 applied migrations, got %d", count)
+	if count != 3 {
+		t.Fatalf("expected 3 applied migrations, got %d", count)
 	}
 
 	// Close and reopen repeatedly.
@@ -63,9 +63,9 @@ func TestMigrationIdempotency(t *testing.T) {
 			_ = reopened.Close()
 			t.Fatalf("count on reopen %d: %v", i, err)
 		}
-		if reopenedCount != 2 {
+		if reopenedCount != 3 {
 			_ = reopened.Close()
-			t.Fatalf("expected 2 migrations on reopen %d, got %d", i, reopenedCount)
+			t.Fatalf("expected 3 migrations on reopen %d, got %d", i, reopenedCount)
 		}
 		if err := reopened.Close(); err != nil {
 			t.Fatalf("close reopen %d: %v", i, err)
@@ -417,15 +417,20 @@ func TestCRUDRoundTripsAcrossAllTables(t *testing.T) {
 		t.Fatalf("CreateDownloadClient: %v", err)
 	}
 
-	if _, err := s.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+	createdNotif, err := s.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
 		Kind:         string(domain.NotificationKindDiscord),
 		Name:         "Discord",
 		Enabled:      1,
+		MediaScope:   string(domain.MediaTypeMovie),
 		TriggersJson: `{"onGrab":true,"onDownload":true}`,
 		SettingsJson: `{"webhookUrl":"https://discord.com/api/webhooks/1/x"}`,
 		TagsJson:     "[]",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateNotification: %v", err)
+	}
+	if createdNotif.MediaScope != string(domain.MediaTypeMovie) {
+		t.Fatalf("CreateNotification MediaScope = %q, want %q", createdNotif.MediaScope, domain.MediaTypeMovie)
 	}
 
 	if _, err := s.WriteQueries().CreateImportList(ctx, sqlc.CreateImportListParams{

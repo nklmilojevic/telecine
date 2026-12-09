@@ -757,6 +757,9 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	td := domain.NewTrackedDownload(downloadID, entry.cfg.ID, release.Title, release.Protocol, now)
 	td.Indexer = release.Indexer
 	td.Size = release.Size
+	if release.Size > 0 {
+		td.SizeLeft = release.Size
+	}
 	td.Quality = &quality
 	tvTD := s.tracked.UpsertTV(td, series.ID, epIDs, seasonNum)
 
@@ -1354,11 +1357,15 @@ func (s *Service) processPolledTVItem(
 
 	td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(entry.cfg.ID, item, tvState, dlHistory, now)
 	prevState := td.State
+	prevSize := td.Size
+	prevSizeLeft := td.SizeLeft
 
 	if hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
 		fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
+		td.SizeLeft = 0
+		td.TimeLeft = nil
 		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-		if prevState != td.State {
+		if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 			*tvQueueChanged = true
 		}
 		if entry.cfg.RemoveCompletedDownloads && item.CanBeRemoved {
@@ -1369,7 +1376,7 @@ func (s *Service) processPolledTVItem(
 	if hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
 		fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
 		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-		if prevState != td.State {
+		if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 			*tvQueueChanged = true
 		}
 		return
@@ -1395,7 +1402,7 @@ func (s *Service) processPolledTVItem(
 	case download.ItemStatusCompleted:
 		if !settings.mediaManagement.EnableCompletedDownloadHandling {
 			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if prevState != td.State {
+			if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 				*tvQueueChanged = true
 			}
 			return
@@ -1407,7 +1414,7 @@ func (s *Service) processPolledTVItem(
 			td.Warn("Unknown series", fmt.Sprintf("Could not match %q to any series in library", item.Title))
 			res.Blocked++
 			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if prevState != td.State {
+			if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 				*tvQueueChanged = true
 			}
 			return
@@ -1421,7 +1428,7 @@ func (s *Service) processPolledTVItem(
 			td.Warn("Series missing", fmt.Sprintf("Series ID %d no longer exists", seriesID))
 			res.Blocked++
 			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if prevState != td.State {
+			if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 				*tvQueueChanged = true
 			}
 			return
@@ -1482,7 +1489,7 @@ func (s *Service) processPolledTVItem(
 	}
 
 	s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-	if prevState != td.State {
+	if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
 		*tvQueueChanged = true
 	}
 	_ = normID
