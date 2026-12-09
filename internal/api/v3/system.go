@@ -184,7 +184,7 @@ func (s *Server) handleDiskSpace(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			dev := uint64(st.Dev)
+			dev := uint64(st.Dev) //nolint:unconvert // Dev is int32 on darwin and uint64 on linux/amd64
 			if _, dup := seenDevs[dev]; dup {
 				continue
 			}
