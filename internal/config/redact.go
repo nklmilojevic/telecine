@@ -3,7 +3,10 @@ package config
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/url"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -157,6 +160,7 @@ func (h *RedactingHandler) redactAttr(a slog.Attr) slog.Attr {
 }
 
 func (h *RedactingHandler) redactValue(v slog.Value) slog.Value {
+	v = v.Resolve()
 	switch v.Kind() {
 	case slog.KindString:
 		return slog.StringValue(h.redactor.RedactString(v.String()))
@@ -173,6 +177,16 @@ func (h *RedactingHandler) redactValue(v slog.Value) slog.Value {
 			return slog.StringValue(h.redactor.RedactString(val.Error()))
 		case []byte:
 			return slog.StringValue(h.redactor.RedactString(string(val)))
+		case *url.URL:
+			if val == nil {
+				return slog.AnyValue(nil)
+			}
+			return slog.StringValue(h.redactor.RedactString(val.Redacted()))
+		case fmt.Stringer:
+			if rv := reflect.ValueOf(val); rv.Kind() == reflect.Pointer && rv.IsNil() {
+				return v
+			}
+			return slog.StringValue(h.redactor.RedactString(val.String()))
 		}
 	}
 	return v

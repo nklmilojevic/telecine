@@ -381,6 +381,41 @@ func (s *SABServer) Advance(req SABAdvanceRequest) (*sabItem, error) {
 		return nil, fmt.Errorf("no matching SABnzbd item found")
 	}
 
+	lower := strings.ToLower(status)
+	if lower == "completed" {
+		catDir := target.Category
+		if catDir == "" || catDir == "*" {
+			catDir = "movies"
+		}
+		if strings.EqualFold(catDir, "tv") {
+			catDir = "tv-sonarr"
+		}
+		releaseDir := filepath.Join(s.completeDir, sanitizePathComponent(catDir), sanitizePathComponent(target.Name))
+		releaseName := target.Name
+		s.mu.Unlock()
+
+		totalBytes, err := s.fixtures.MaterializeRelease(releaseDir, releaseName, req.SeasonPack)
+		if err != nil {
+			return nil, fmt.Errorf("materialize sab release %q: %w", releaseName, err)
+		}
+
+		s.mu.Lock()
+		target.Status = status
+		target.ActionLine = req.ActionLine
+		if req.FailMessage != "" {
+			target.FailMessage = req.FailMessage
+		}
+		target.InHistory = true
+		target.Storage = releaseDir
+		target.Bytes = totalBytes
+		target.MBLeft = 0
+		target.TimeLeft = "00:00:00"
+		target.Completed = time.Now().UTC().Unix()
+		cp := *target
+		s.mu.Unlock()
+		return &cp, nil
+	}
+
 	target.Status = status
 	target.ActionLine = req.ActionLine
 	if req.FailMessage != "" {
@@ -392,42 +427,9 @@ func (s *SABServer) Advance(req SABAdvanceRequest) (*sabItem, error) {
 	if req.TimeLeft != nil {
 		target.TimeLeft = *req.TimeLeft
 	}
-
-	lower := strings.ToLower(status)
-	isHistoryStatus := lower == "completed" || lower == "failed" || lower == "running" ||
+	target.InHistory = lower == "failed" || lower == "running" ||
 		lower == "extracting" || lower == "unpacking" || lower == "verifying" ||
 		lower == "repairing" || lower == "moving" || req.ActionLine != ""
-	target.InHistory = isHistoryStatus
-
-	needMaterialize := lower == "completed"
-	catDir := target.Category
-	if catDir == "" || catDir == "*" {
-		catDir = "movies"
-	}
-	if strings.EqualFold(catDir, "tv") {
-		catDir = "tv-sonarr"
-	}
-	releaseDir := filepath.Join(s.completeDir, sanitizePathComponent(catDir), sanitizePathComponent(target.Name))
-	releaseName := target.Name
-	s.mu.Unlock()
-
-	if needMaterialize {
-		totalBytes, err := s.fixtures.MaterializeRelease(releaseDir, releaseName, req.SeasonPack)
-		if err != nil {
-			return nil, fmt.Errorf("materialize sab release %q: %w", releaseName, err)
-		}
-		s.mu.Lock()
-		target.Storage = releaseDir
-		target.Bytes = totalBytes
-		target.MBLeft = 0
-		target.TimeLeft = "00:00:00"
-		target.Completed = time.Now().UTC().Unix()
-		cp := *target
-		s.mu.Unlock()
-		return &cp, nil
-	}
-
-	s.mu.Lock()
 	cp := *target
 	s.mu.Unlock()
 	return &cp, nil

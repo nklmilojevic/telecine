@@ -303,11 +303,17 @@ func seedQualityDefinitions(ctx context.Context, st *store.Store) error {
 }
 
 func seedDefaultQualityProfile(ctx context.Context, st *store.Store) error {
-	existing, err := st.ReadQueries().ListQualityProfiles(ctx)
-	if err != nil {
-		return fmt.Errorf("list quality profiles: %w", err)
+	var missing []domain.MediaType
+	for _, mt := range []domain.MediaType{domain.MediaTypeMovie, domain.MediaTypeSeries} {
+		existing, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(mt))
+		if err != nil {
+			return fmt.Errorf("list %s quality profiles: %w", mt, err)
+		}
+		if len(existing) == 0 {
+			missing = append(missing, mt)
+		}
 	}
-	if len(existing) > 0 {
+	if len(missing) == 0 {
 		return nil
 	}
 
@@ -331,7 +337,7 @@ func seedDefaultQualityProfile(ctx context.Context, st *store.Store) error {
 		return fmt.Errorf("marshal default quality profile items: %w", err)
 	}
 
-	for _, mt := range []domain.MediaType{domain.MediaTypeMovie, domain.MediaTypeSeries} {
+	for _, mt := range missing {
 		if _, err := st.WriteQueries().CreateQualityProfileWithMediaType(ctx, sqlc.CreateQualityProfileWithMediaTypeParams{
 			Name:                  "HD-1080p",
 			MediaType:             string(mt),

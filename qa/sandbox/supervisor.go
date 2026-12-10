@@ -157,6 +157,7 @@ func (s *TelecineSupervisor) Start(ctx context.Context) error {
 	exited := make(chan exitResult, 1)
 	go func() {
 		exited <- exitResult{err: cmd.Wait()}
+		close(exited)
 	}()
 
 	s.cmd = cmd

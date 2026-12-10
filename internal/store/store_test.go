@@ -573,3 +573,82 @@ func TestCRUDRoundTripsAcrossAllTables(t *testing.T) {
 		t.Fatalf("expected alt titles cascade deleted, got %+v, err=%v", alts, err)
 	}
 }
+
+func TestMigrateRestoresForeignKeysOnCanceledContext(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "canceled-migrate.db")
+	dsn := "file:" + filepath.ToSlash(dbPath) + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+
+	writer, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open writer: %v", err)
+	}
+	defer func() { _ = writer.Close() }()
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+
+	bg := context.Background()
+	if _, err := writer.ExecContext(bg, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version TEXT PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		);
+	`); err != nil {
+		t.Fatalf("precreate schema_migrations: %v", err)
+	}
+	if _, err := writer.ExecContext(bg, `CREATE TEMP TABLE migrate_conn_marker (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create temp marker table: %v", err)
+	}
+
+	// Hold a write transaction on a second connection so Migrate advances past
+	// PRAGMA foreign_keys = OFF and then fails with context.DeadlineExceeded
+	// while executing 001_initial.sql.
+	blocker, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open blocker: %v", err)
+	}
+	defer func() { _ = blocker.Close() }()
+	blockConn, err := blocker.Conn(bg)
+	if err != nil {
+		t.Fatalf("acquire blocker conn: %v", err)
+	}
+	if _, err := blockConn.ExecContext(bg, `BEGIN IMMEDIATE`); err != nil {
+		_ = blockConn.Close()
+		t.Fatalf("begin immediate: %v", err)
+	}
+
+	migrateCtx, cancel := context.WithTimeout(bg, 150*time.Millisecond)
+	defer cancel()
+	err = store.Migrate(migrateCtx, writer)
+
+	_, _ = blockConn.ExecContext(bg, `ROLLBACK`)
+	_ = blockConn.Close()
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from blocked Migrate, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "execute migration 001_initial.sql") {
+		t.Fatalf("expected error from executing 001_initial.sql, got %v", err)
+	}
+
+	checkConn, err := writer.Conn(bg)
+	if err != nil {
+		t.Fatalf("acquire writer conn for verification: %v", err)
+	}
+	defer func() { _ = checkConn.Close() }()
+
+	var markerName string
+	if err := checkConn.QueryRowContext(
+		bg,
+		`SELECT name FROM sqlite_temp_master WHERE type = 'table' AND name = 'migrate_conn_marker'`,
+	).Scan(&markerName); err != nil {
+		t.Fatalf("expected original pooled connection with temp marker table: %v", err)
+	}
+
+	var fk int
+	if err := checkConn.QueryRowContext(bg, `PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatalf("query PRAGMA foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("expected PRAGMA foreign_keys = 1 after canceled Migrate, got %d", fk)
+	}
+}
