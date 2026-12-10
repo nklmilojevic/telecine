@@ -745,7 +745,7 @@ func (r *CommandRunner) AbortCommand(ctx context.Context, id int64) (domain.Comm
 			if gerr != nil {
 				return domain.Command{}, gerr
 			}
-			if !cmd.Status.IsTerminal() {
+			if cmd.Status == domain.CommandStatusQueued {
 				continue
 			}
 			return cmd, nil

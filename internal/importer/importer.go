@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -182,6 +183,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			h := &historyRows[i]
 			if h.EventType == string(domain.HistoryEventImported) && h.MovieID.Valid && h.MovieID.Int64 == movie.ID {
 				matchedHistory = h
+				break
 			}
 		}
 		if matchedHistory != nil {
@@ -956,11 +958,9 @@ func (imp *Importer) commitImportTx(
 		sourceTitle = newFile.SceneName
 	}
 	dataMap := map[string]string{
-		"droppedPath":  sourceFilePath,
-		"importedPath": destPath,
-	}
-	if needsSourceCleanup {
-		dataMap["cleanupSource"] = "true"
+		"droppedPath":   sourceFilePath,
+		"importedPath":  destPath,
+		"cleanupSource": strconv.FormatBool(needsSourceCleanup),
 	}
 	destClean := filepath.Clean(destPath)
 	var replacedPaths []string
@@ -1046,7 +1046,18 @@ func (imp *Importer) reconcilePostCommitCleanupOnRetry(
 		committedCleanPaths[filepath.Clean(impPath)] = struct{}{}
 	}
 
-	if dirErr == nil {
+	cleanupSource := false
+	if rawCleanup, hasFlag := dataMap["cleanupSource"]; hasFlag {
+		cleanupSource = rawCleanup == "true"
+	} else {
+		cleanupSource = imp.selectTransferMode(req) == TransferModeMove
+	}
+
+	if dirErr != nil {
+		if len(existingFiles) > 0 || dataMap["replacedPaths"] != "" || (cleanupSource && dataMap["droppedPath"] != "") {
+			errs = append(errs, dirErr)
+		}
+	} else {
 		for _, row := range existingFiles {
 			rowPath := storedRowPath(row.Path, row.RelativePath, movieDir)
 			if rowPath == "" {
@@ -1119,8 +1130,7 @@ func (imp *Importer) reconcilePostCommitCleanupOnRetry(
 		}
 	}
 
-	cleanupSource := dataMap["cleanupSource"] == "true" || imp.selectTransferMode(req) == TransferModeMove
-	if cleanupSource {
+	if dirErr == nil && cleanupSource {
 		if droppedPath := dataMap["droppedPath"]; droppedPath != "" {
 			if _, lerr := os.Lstat(droppedPath); lerr == nil {
 				allowedDirs := req.AllowedDownloadDirs

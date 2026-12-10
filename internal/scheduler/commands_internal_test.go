@@ -533,3 +533,42 @@ func TestUpdateTVStateAfterImportUpdatesSeriesFileIndex(t *testing.T) {
 		t.Fatalf("expected episodesByFileID purged after refresh, got %+v", tvState.episodesByFileID)
 	}
 }
+
+func TestAbortCommandUnownedStartedRowReturnsImmediately(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	st := openInternalTestStore(t)
+	runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
+	runner.RegisterHandler("OrphanStarted", func(_ context.Context, _ domain.Command) (string, error) {
+		return "done", nil
+	})
+
+	cmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:             "OrphanStarted",
+		DeduplicationKey: "orphan-started-abort",
+		Trigger:          domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	now := time.Now().UTC()
+	if err := cmd.Start(now); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	if err := st.WithTx(ctx, func(q *sqlc.Queries) error {
+		_, uerr := updateCommandRow(ctx, q, cmd)
+		return uerr
+	}); err != nil {
+		t.Fatalf("seed started row: %v", err)
+	}
+
+	got, err := runner.AbortCommand(ctx, cmd.ID)
+	if err != nil {
+		t.Fatalf("AbortCommand on unowned started row: %v", err)
+	}
+	if got.Status != domain.CommandStatusStarted {
+		t.Fatalf("status = %q, want %q", got.Status, domain.CommandStatusStarted)
+	}
+}

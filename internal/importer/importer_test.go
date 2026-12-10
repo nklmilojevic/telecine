@@ -2119,3 +2119,54 @@ func TestStoreLockScopePreservesDatabaseFilenameWhitespace(t *testing.T) {
 		t.Fatalf("expected symlink to trailing-space DB to share lock scope: space=%q alias=%q", scopeSpace, scopeAlias)
 	}
 }
+
+func TestImportDownloadRetryCopyPreservesSourceOnMoveRetry(t *testing.T) {
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	imp := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.HardlinkEnabled = false
+	})
+
+	srcPath := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, srcPath, 3, env.now.Add(-2*time.Minute))
+
+	// Initial import copies a seeding torrent (CanMoveFiles=false, needsSourceCleanup=false).
+	res1, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:   "dl-copy-seed-retry",
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-GRP",
+		SourcePath:   srcPath,
+		MovieID:      env.movie.ID,
+		Protocol:     domain.ProtocolTorrent,
+		CanMoveFiles: false,
+	})
+	if err != nil {
+		t.Fatalf("initial copy ImportDownload failed: %v", err)
+	}
+	if res1.AlreadyImported {
+		t.Fatalf("expected initial import AlreadyImported=false")
+	}
+	if _, err := os.Lstat(srcPath); err != nil {
+		t.Fatalf("expected seeding source file to remain after copy import: %v", err)
+	}
+
+	// Retry with same DownloadID when Move is requested (e.g. CanMoveFiles later flipped true):
+	// must remain idempotent AND preserve the copied/seeding source file.
+	res2, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:   "dl-copy-seed-retry",
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-GRP",
+		SourcePath:   srcPath,
+		MovieID:      env.movie.ID,
+		Protocol:     domain.ProtocolTorrent,
+		TransferMode: importer.TransferModeMove,
+		CanMoveFiles: true,
+	})
+	if err != nil {
+		t.Fatalf("retry ImportDownload failed: %v", err)
+	}
+	if !res2.AlreadyImported {
+		t.Fatalf("expected retry AlreadyImported=true")
+	}
+	if _, err := os.Lstat(srcPath); err != nil {
+		t.Fatalf("expected seeding source file %q preserved on Move retry, err=%v", srcPath, err)
+	}
+}
