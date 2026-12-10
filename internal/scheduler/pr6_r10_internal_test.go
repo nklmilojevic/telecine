@@ -466,7 +466,7 @@ func TestRound10PlanTVPendingSidecarsUsesCommittedVideoPathOnAlreadyImported(t *
 		},
 	}
 
-	planned, err := svc.planTVPendingSidecars(ctx, series, realSeriesDir, dlDir, "", false, []string{dlDir}, settings, importer.TransferModeCopy, domain.ProtocolTorrent, false, cands)
+	planned, err := svc.planTVPendingSidecars(ctx, series, realSeriesDir, settings, importer.TransferModeCopy, domain.ProtocolTorrent, false, cands, importer.EpisodeSidecarCandidates{Paths: []string{subSrc}, DownloadDir: dlDir})
 	if err != nil {
 		t.Fatalf("planTVPendingSidecars: %v", err)
 	}

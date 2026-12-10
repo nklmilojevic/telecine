@@ -1207,23 +1207,10 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 
 	seriesDir := s.resolveTVSeriesDir(ctx, *series, settings.tvNaming)
 
-	var validateCandidates func([]importer.EpisodeCandidateAssessment) error
+	var validateCandidates func([]importer.EpisodeCandidateAssessment, importer.EpisodeSidecarCandidates) error
 	if !settings.tvMediaManagement.skipFreeSpaceCheckWhenImporting {
-		validateCandidates = func(candidates []importer.EpisodeCandidateAssessment) error {
-			plannedSidecars, err := s.planTVPendingSidecars(
-				ctx,
-				*series,
-				seriesDir,
-				resolvedPath,
-				"",
-				false,
-				allowedDirs,
-				settings,
-				mode,
-				domain.ProtocolTorrent,
-				false,
-				candidates,
-			)
+		validateCandidates = func(candidates []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) error {
+			plannedSidecars, err := s.planTVPendingSidecars(ctx, *series, seriesDir, settings, mode, domain.ProtocolTorrent, false, candidates, sidecars)
 			if err != nil {
 				return err
 			}
@@ -1538,29 +1525,16 @@ func (s *Service) processPolledTVItem(
 		// Downgrade protection (for external downloads), TV import free-space enforcement, and
 		// durable sidecar intent persistence before any video file moves or commits.
 		isGrabbed := hasHistoryEventType(baseHistory, domain.HistoryEventGrabbed)
-		validateCandidates := func(candidates []importer.EpisodeCandidateAssessment) error {
+		validateCandidates := func(candidates []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) error {
 			if !isGrabbed {
 				if err := s.validateCompletedTVUpgradeCandidates(series, seriesDir, settings.tvNaming, *tvState, sceneName, settings.tvMediaManagement, candidates); err != nil {
 					return err
 				}
 			}
 			var plannedSidecars []tvPendingSidecarEntry
-			if entry.cfg.ID > 0 && series.ID > 0 && strings.TrimSpace(item.DownloadID) != "" && strings.TrimSpace(item.OutputPath) != "" && len(candidates) > 0 {
+			if entry.cfg.ID > 0 && strings.TrimSpace(item.DownloadID) != "" {
 				var err error
-				plannedSidecars, err = s.planTVPendingSidecars(
-					ctx,
-					series,
-					seriesDir,
-					item.OutputPath,
-					clientHost,
-					true,
-					allowedDirs,
-					settings,
-					"",
-					item.Protocol,
-					item.CanMoveFiles,
-					candidates,
-				)
+				plannedSidecars, err = s.planTVPendingSidecars(ctx, series, seriesDir, settings, "", item.Protocol, item.CanMoveFiles, candidates, sidecars)
 				if err != nil {
 					return err
 				}
@@ -2857,34 +2831,15 @@ func (s *Service) planTVPendingSidecars(
 	ctx context.Context,
 	series domain.Series,
 	seriesDir string,
-	rawSourcePath string,
-	clientHost string,
-	applyMappings bool,
-	allowedDirs []string,
 	settings loadedSettings,
 	reqMode importer.TransferMode,
 	protocol domain.Protocol,
 	canMoveFiles bool,
 	candidates []importer.EpisodeCandidateAssessment,
+	sidecars importer.EpisodeSidecarCandidates,
 ) ([]tvPendingSidecarEntry, error) {
-	if series.ID <= 0 || strings.TrimSpace(rawSourcePath) == "" || len(candidates) == 0 {
+	if series.ID <= 0 || len(candidates) == 0 || len(sidecars.Paths) == 0 {
 		return nil, nil
-	}
-
-	mappedSource := rawSourcePath
-	if applyMappings {
-		mappings, err := s.loadRemotePathMappings(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("load remote path mappings for sidecar planning: %w", err)
-		}
-		mappedSource = importer.ApplyRemotePathMappings(clientHost, rawSourcePath, mappings)
-	}
-	resolvedSource, matchedDownloadDir, err := importer.EnsureContainedInAny(allowedDirs, mappedSource)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
 	}
 
 	roots, err := s.loadRootFolders(ctx)
@@ -2903,34 +2858,13 @@ func (s *Service) planTVPendingSidecars(
 		return nil, err
 	}
 
-	sourceInfo, statErr := os.Stat(resolvedSource)
-	sourceIsDir := false
-	sourceExists := true
-	if statErr != nil {
-		if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, statErr
-		}
-		sourceExists = false
-	} else {
-		sourceIsDir = sourceInfo.IsDir()
-	}
-
-	allowedExts := tvAllowedSidecarExtensions(settings.tvMediaManagement.extraFileExtensions)
-	_, sidecarPool, err := scanTVSidecarPool(resolvedSource, matchedDownloadDir, sourceIsDir, sourceExists, allowedExts)
-	if err != nil {
-		return nil, err
-	}
-	if len(sidecarPool) == 0 {
-		return nil, nil
-	}
-
 	mode := effectiveEpisodeTransferMode(reqMode, protocol, canMoveFiles, settings.tvMediaManagement.hardlinkEnabled)
 	if mode == "" {
 		mode = importer.TransferModeCopy
 	}
 
 	claimed := make(map[string]bool)
-	planned := make([]tvPendingSidecarEntry, 0, len(sidecarPool))
+	planned := make([]tvPendingSidecarEntry, 0, len(sidecars.Paths))
 	for _, c := range candidates {
 		if len(c.Episodes) == 0 || strings.TrimSpace(c.SourcePath) == "" {
 			continue
@@ -2956,7 +2890,7 @@ func (s *Service) planTVPendingSidecars(
 			}
 		}
 
-		for _, sidecarSrc := range sidecarPool {
+		for _, sidecarSrc := range sidecars.Paths {
 			if claimed[sidecarSrc] {
 				continue
 			}
@@ -2998,7 +2932,7 @@ func (s *Service) planTVPendingSidecars(
 				Mode:        string(mode),
 				MatchedRoot: matchedRoot,
 				SeriesDir:   resolvedSeriesDir,
-				DownloadDir: matchedDownloadDir,
+				DownloadDir: sidecars.DownloadDir,
 			}
 			if mode == importer.TransferModeMove {
 				entry.MoveSourceSHA256, err = regularSidecarSHA256(entry.SourcePath)

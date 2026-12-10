@@ -403,6 +403,7 @@ func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
 	}
 
 	imp := newTVTestImporter(env)
+	var preflight importer.EpisodeSidecarCandidates
 	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
 		Series:              env.series,
 		Episodes:            env.episodes,
@@ -411,9 +412,18 @@ func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
 		SceneName:           "Severance.S01.1080p.WEB-DL.x264-GRP",
 		Naming:              testTVNamingConfig(),
 		ExtraFileExtensions: []string{".nfo"},
+		ValidateCandidates: func(_ []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) error {
+			preflight = sidecars
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("season pack import failed: %v", err)
+	}
+	wantSidecars := []string{mustEvalPath(t, sub1Src), mustEvalPath(t, sub2Src), mustEvalPath(t, nfo1Src)}
+	slices.Sort(wantSidecars)
+	if !slices.Equal(preflight.Paths, wantSidecars) || preflight.DownloadDir != mustEvalPath(t, env.downloadDir) {
+		t.Fatalf("preflight sidecar pool: %+v, want paths %v", preflight, wantSidecars)
 	}
 	if len(res.ImportedFiles) != 3 {
 		t.Fatalf("expected 3 imported episodes, got %d (skipped=%+v)", len(res.ImportedFiles), res.SkippedFiles)
@@ -1686,7 +1696,7 @@ func TestImportEpisodeValidationRejectsUndecodableExistingFile(t *testing.T) {
 	}
 	req.SourcePath = newSrc
 	req.IsUpgrade = true
-	req.ValidateCandidates = func([]importer.EpisodeCandidateAssessment) error {
+	req.ValidateCandidates = func([]importer.EpisodeCandidateAssessment, importer.EpisodeSidecarCandidates) error {
 		t.Error("validator received a candidate without readable existing file metadata")
 		return nil
 	}
@@ -1723,7 +1733,7 @@ func TestImportEpisodeDownloadRejectsOverlappingCandidatesForMissingEpisode(t *t
 		DownloadID: "tv-overlap-missing",
 		SceneName:  "Severance.S01E01.Ambiguous",
 		Naming:     testTVNamingConfig(),
-		ValidateCandidates: func(_ []importer.EpisodeCandidateAssessment) error {
+		ValidateCandidates: func([]importer.EpisodeCandidateAssessment, importer.EpisodeSidecarCandidates) error {
 			validatorCalled = true
 			return nil
 		},

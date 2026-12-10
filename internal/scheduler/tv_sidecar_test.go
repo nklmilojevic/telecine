@@ -96,7 +96,7 @@ func TestPlanTVPendingSidecarsUsesImporterSingleVideoAssessment(t *testing.T) {
 	naming.RenameEpisodes = true
 	for _, single := range []bool{false, true} {
 		assessment.SingleVideo = single
-		plan, err := svc.planTVPendingSidecars(ctx, series, series.Path, downloads, "", false, []string{downloads}, loadedSettings{tvNaming: naming}, importer.TransferModeCopy, domain.ProtocolTorrent, false, []importer.EpisodeCandidateAssessment{assessment})
+		plan, err := svc.planTVPendingSidecars(ctx, series, series.Path, loadedSettings{tvNaming: naming}, importer.TransferModeCopy, domain.ProtocolTorrent, false, []importer.EpisodeCandidateAssessment{assessment}, importer.EpisodeSidecarCandidates{Paths: []string{subtitle}, DownloadDir: downloads})
 		if err != nil {
 			t.Fatal(err)
 		}

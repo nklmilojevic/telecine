@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +53,12 @@ type EpisodeCandidateAssessment struct {
 	SingleVideo     bool // The scan retained exactly one video, before matching episodes.
 }
 
+// EpisodeSidecarCandidates is the resolved pool shared by preflight and transfer.
+type EpisodeSidecarCandidates struct {
+	Paths       []string
+	DownloadDir string
+}
+
 // ImportEpisodeRequest describes a completed TV download (single episode, multi-episode, or season pack).
 type ImportEpisodeRequest struct {
 	Series              domain.Series
@@ -72,7 +79,7 @@ type ImportEpisodeRequest struct {
 	Protocol            domain.Protocol
 	CanMoveFiles        bool
 	IndexerFlags        domain.IndexerFlag
-	ValidateCandidates  func(candidates []EpisodeCandidateAssessment) error
+	ValidateCandidates  func(candidates []EpisodeCandidateAssessment, sidecars EpisodeSidecarCandidates) error
 }
 
 // ImportedEpisodeFile describes a single video file imported into a series library folder.
@@ -461,7 +468,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	}
 
 	if req.ValidateCandidates != nil && len(assessments) > 0 {
-		if err := req.ValidateCandidates(assessments); err != nil {
+		if err := req.ValidateCandidates(assessments, EpisodeSidecarCandidates{
+			Paths: slices.Clone(sidecarPool), DownloadDir: matchedDownloadDir,
+		}); err != nil {
 			return result, err
 		}
 	}
