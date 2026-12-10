@@ -1674,6 +1674,61 @@ func TestRescanSeriesRecoversInterruptedBackupBeforeSnapshot(t *testing.T) {
 	})
 }
 
+func TestImportEpisodeDownloadAssessesActualDestination(t *testing.T) {
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	cfg := importer.DefaultConfig()
+	cfg.AllowedDownloadDirs = []string{env.downloadDir}
+	cfg.Clock = func() time.Time { return env.now }
+	imp := importer.New(env.store, stubTVProber{}, nil, cfg)
+	src := filepath.Join(env.downloadDir, "Severance.S01E01.mkv")
+	if err := os.WriteFile(src, []byte("episode"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := env.now.Add(-time.Minute)
+	if err := os.Chtimes(src, old, old); err != nil {
+		t.Fatal(err)
+	}
+	seriesDir := mustEvalPath(t, env.series.Path)
+	naming := testTVNamingConfig()
+	naming.StandardEpisodeFormat = "{Series Title} - S{season:00}E{episode:00}"
+	req := importer.ImportEpisodeRequest{
+		Series: env.series, SourcePath: src, Mode: importer.TransferModeHardlink, Naming: naming,
+	}
+	checkAssessment := func(destination string, noOp bool, validationErr error) func([]importer.EpisodeCandidateAssessment, importer.EpisodeSidecarCandidates) error {
+		return func(candidates []importer.EpisodeCandidateAssessment, _ importer.EpisodeSidecarCandidates) error {
+			if len(candidates) != 1 || candidates[0].DestinationPath != destination || candidates[0].DestinationNoOp != noOp {
+				t.Fatalf("candidate assessment = %+v, want destination %s, no-op %t", candidates, destination, noOp)
+			}
+			return validationErr
+		}
+	}
+	seasonDest := filepath.Join(seriesDir, "Season 01", "Severance - S01E01.mkv")
+	req.ValidateCandidates = checkAssessment(seasonDest, false, nil)
+	res, err := imp.ImportEpisodeDownload(ctx, req)
+	if err != nil || len(res.ImportedFiles) != 1 || res.ImportedFiles[0].DestinationPath != seasonDest {
+		t.Fatalf("first import = %+v, %v, want destination %s", res, err, seasonDest)
+	}
+	req.ValidateCandidates = checkAssessment(seasonDest, true, nil)
+	res, err = imp.ImportEpisodeDownload(ctx, req)
+	if err != nil || len(res.ImportedFiles) != 1 || !res.ImportedFiles[0].AlreadyImported {
+		t.Fatalf("repeat import = %+v, %v, want an already imported file", res, err)
+	}
+
+	if _, err := env.store.WriterDB().ExecContext(ctx, `UPDATE series SET season_folder = 0 WHERE id = ?`, env.series.ID); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(seriesDir, "Severance - S01E01.mkv")
+	validationErr := errors.New("destination not approved")
+	req.ValidateCandidates = checkAssessment(destination, false, validationErr)
+	if _, err := imp.ImportEpisodeDownload(ctx, req); !errors.Is(err, validationErr) {
+		t.Fatalf("import with a different destination returned %v, want validator rejection", err)
+	}
+	if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected destination must not be written, stat error = %v", err)
+	}
+}
+
 func TestImportEpisodeValidationRejectsUndecodableExistingFile(t *testing.T) {
 	requireFFmpeg(t)
 	ctx := context.Background()
@@ -4135,5 +4190,415 @@ func TestEpisodePendingVideoAndSidecarBackupsPreservedWhenPromotedDestMutated(t 
 	rowAfter, qerr := env.store.ReadQueries().GetSetting(ctx, key)
 	if qerr != nil || strings.TrimSpace(rowAfter.ValueJson) == "" || strings.TrimSpace(rowAfter.ValueJson) == "[]" {
 		t.Fatalf("expected pending cleanup journal %q preserved, got row=%+v err=%v", key, rowAfter, qerr)
+	}
+}
+
+type stubTVProber struct{}
+
+func (stubTVProber) Probe(_ context.Context, _ string) (*domain.MediaInfo, error) {
+	return &domain.MediaInfo{
+		ContainerFormat: "matroska",
+		VideoFormat:     "H.264",
+		Width:           1920,
+		Height:          1080,
+		RuntimeSeconds:  2400,
+		SchemaRevision:  mediainfo.CurrentSchemaRevision,
+	}, nil
+}
+
+func TestImportSceneShiftedPackRetryAfterSourceMovedReturnsAlreadyImported(t *testing.T) {
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	nowStr := env.now.Format(time.RFC3339Nano)
+
+	seriesDir := filepath.Join(env.tvRoot, "Scene Show")
+	if err := os.MkdirAll(seriesDir, 0o750); err != nil {
+		t.Fatalf("mkdir seriesDir: %v", err)
+	}
+	serRow, err := env.store.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:             499100,
+		Title:              "Scene Show",
+		OriginalTitle:      "Scene Show",
+		SortTitle:          "scene show",
+		CleanTitle:         "sceneshow",
+		TitleSlug:          "scene-show",
+		Year:               2023,
+		Runtime:            45,
+		Status:             string(domain.SeriesStatusContinuing),
+		SeriesType:         string(domain.SeriesTypeStandard),
+		Monitored:          1,
+		SeasonFolder:       1,
+		UseSceneNumbering:  1,
+		Path:               seriesDir,
+		RootFolderPath:     env.tvRoot,
+		QualityProfileID:   env.qualityProf.ID,
+		OriginalLanguageID: int64(domain.LanguageEnglish.ID),
+		GenresJson:         "[]",
+		RatingsJson:        "{}",
+		ImagesJson:         "[]",
+		AddedAt:            nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+
+	intPtr := func(v int) *int { return &v }
+	type epSpec struct {
+		tvdb    int64
+		season  int
+		ep      int
+		sceneS  int
+		sceneE  int
+		epTitle string
+	}
+	specs := []epSpec{
+		{tvdb: 499101, season: 2, ep: 1, sceneS: 3, sceneE: 1, epTitle: "S02 Ep 1"},
+		{tvdb: 499102, season: 2, ep: 2, sceneS: 3, sceneE: 2, epTitle: "S02 Ep 2"},
+		{tvdb: 499103, season: 3, ep: 1, sceneS: 4, sceneE: 1, epTitle: "S03 Ep 1"},
+		{tvdb: 499104, season: 3, ep: 2, sceneS: 4, sceneE: 2, epTitle: "S03 Ep 2"},
+	}
+	var allEps []domain.Episode
+	for _, sp := range specs {
+		row, err := env.store.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+			SeriesID:           serRow.ID,
+			TvdbID:             sp.tvdb,
+			SeasonNumber:       int64(sp.season),
+			EpisodeNumber:      int64(sp.ep),
+			Title:              sp.epTitle,
+			Monitored:          1,
+			SceneSeasonNumber:  sql.NullInt64{Int64: int64(sp.sceneS), Valid: true},
+			SceneEpisodeNumber: sql.NullInt64{Int64: int64(sp.sceneE), Valid: true},
+		})
+		if err != nil {
+			t.Fatalf("CreateEpisode: %v", err)
+		}
+		allEps = append(allEps, domain.Episode{
+			ID:                 row.ID,
+			SeriesID:           serRow.ID,
+			TVDBID:             int(sp.tvdb),
+			SeasonNumber:       sp.season,
+			EpisodeNumber:      sp.ep,
+			Title:              sp.epTitle,
+			Monitored:          true,
+			SceneSeasonNumber:  intPtr(sp.sceneS),
+			SceneEpisodeNumber: intPtr(sp.sceneE),
+		})
+	}
+	ser := domain.Series{
+		ID:                serRow.ID,
+		TVDBID:            499100,
+		Title:             "Scene Show",
+		CleanTitle:        "sceneshow",
+		SeriesType:        domain.SeriesTypeStandard,
+		Monitored:         true,
+		SeasonFolder:      true,
+		UseSceneNumbering: true,
+		Path:              seriesDir,
+		RootFolderPath:    env.tvRoot,
+		QualityProfileID:  env.qualityProf.ID,
+	}
+
+	packDir := filepath.Join(env.downloadDir, "Scene.Show.S03.1080p.WEB-DL-GRP")
+	if err := os.MkdirAll(packDir, 0o750); err != nil {
+		t.Fatalf("mkdir packDir: %v", err)
+	}
+	for _, name := range []string{
+		"Scene.Show.S03E01.1080p.WEB-DL-GRP.mkv",
+		"Scene.Show.S03E02.1080p.WEB-DL-GRP.mkv",
+	} {
+		p := filepath.Join(packDir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte("v"), 4096), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes %s: %v", name, err)
+		}
+	}
+
+	cfg := importer.DefaultConfig()
+	cfg.HardlinkEnabled = false
+	cfg.RecycleBinPath = env.recycleDir
+	cfg.ReadinessAge = 10 * time.Second
+	cfg.SampleMinDuration = 2 * time.Second
+	cfg.AllowedDownloadDirs = []string{env.downloadDir}
+	cfg.Clock = func() time.Time { return env.now }
+	imp := importer.New(env.store, stubTVProber{}, nil, cfg)
+
+	firstRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:       ser,
+		Episodes:     allEps,
+		SourcePath:   packDir,
+		DownloadID:   "scene-pack-dl-1",
+		SceneName:    "Scene.Show.S03.1080p.WEB-DL-GRP",
+		Naming:       testTVNamingConfig(),
+		Protocol:     domain.ProtocolUsenet,
+		CanMoveFiles: true,
+		Mode:         importer.TransferModeMove,
+	})
+	if err != nil {
+		t.Fatalf("first ImportEpisodeDownload: %v", err)
+	}
+	if firstRes.AlreadyImported || len(firstRes.ImportedFiles) != 2 {
+		t.Fatalf("first import unexpected result: already=%v files=%d", firstRes.AlreadyImported, len(firstRes.ImportedFiles))
+	}
+	// Verify files were linked to canonical S02 episodes (not canonical S03).
+	for _, f := range firstRes.ImportedFiles {
+		if len(f.Episodes) != 1 || f.Episodes[0].SeasonNumber != 2 {
+			t.Fatalf("expected scene S03 pack files to link to canonical S02, got %+v", f.Episodes)
+		}
+	}
+
+	// Remove the now-empty pack directory to simulate a moved source gone on retry.
+	if err := os.RemoveAll(packDir); err != nil {
+		t.Fatalf("RemoveAll packDir: %v", err)
+	}
+
+	retryRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:       ser,
+		Episodes:     allEps,
+		SourcePath:   packDir,
+		DownloadID:   "scene-pack-dl-1",
+		SceneName:    "Scene.Show.S03.1080p.WEB-DL-GRP",
+		Naming:       testTVNamingConfig(),
+		Protocol:     domain.ProtocolUsenet,
+		CanMoveFiles: true,
+		Mode:         importer.TransferModeMove,
+	})
+	if err != nil {
+		t.Fatalf("retry after moved scene-shifted pack failed: %v", err)
+	}
+	if !retryRes.AlreadyImported {
+		t.Fatalf("expected retryRes.AlreadyImported=true, got false (result=%+v)", retryRes)
+	}
+	if len(retryRes.ImportedFiles) != 2 {
+		t.Fatalf("expected 2 already-imported S02 files on retry, got %d", len(retryRes.ImportedFiles))
+	}
+
+	// Non-move (TransferModeCopy) retry exercises expectedEpisodesForDownload when the source
+	// is removed between requests; verify it recovers the same two canonical S02 episode IDs.
+	copyPackDir := filepath.Join(env.downloadDir, "Scene.Show.S03.1080p.WEB-DL-COPYGRP")
+	if err := os.MkdirAll(copyPackDir, 0o750); err != nil {
+		t.Fatalf("mkdir copyPackDir: %v", err)
+	}
+	for _, name := range []string{
+		"Scene.Show.S03E01.1080p.WEB-DL-COPYGRP.mkv",
+		"Scene.Show.S03E02.1080p.WEB-DL-COPYGRP.mkv",
+	} {
+		p := filepath.Join(copyPackDir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte("c"), 4096), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes %s: %v", name, err)
+		}
+	}
+	copyFirstRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:       ser,
+		Episodes:     allEps,
+		SourcePath:   copyPackDir,
+		DownloadID:   "scene-pack-copy-dl-1",
+		SceneName:    "Scene.Show.S03.1080p.WEB-DL-COPYGRP",
+		Naming:       testTVNamingConfig(),
+		Protocol:     domain.ProtocolTorrent,
+		CanMoveFiles: false,
+		Mode:         importer.TransferModeCopy,
+	})
+	if err != nil {
+		t.Fatalf("first copy ImportEpisodeDownload: %v", err)
+	}
+	if copyFirstRes.AlreadyImported || len(copyFirstRes.ImportedFiles) != 2 {
+		t.Fatalf("first copy import unexpected result: already=%v files=%d", copyFirstRes.AlreadyImported, len(copyFirstRes.ImportedFiles))
+	}
+	if err := os.RemoveAll(copyPackDir); err != nil {
+		t.Fatalf("RemoveAll copyPackDir: %v", err)
+	}
+	copyRetryRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:       ser,
+		Episodes:     allEps,
+		SourcePath:   copyPackDir,
+		DownloadID:   "scene-pack-copy-dl-1",
+		SceneName:    "Scene.Show.S03.1080p.WEB-DL-COPYGRP",
+		Naming:       testTVNamingConfig(),
+		Protocol:     domain.ProtocolTorrent,
+		CanMoveFiles: false,
+		Mode:         importer.TransferModeCopy,
+	})
+	if err != nil {
+		t.Fatalf("copy-mode retry after scene-shifted pack failed: %v", err)
+	}
+	if !copyRetryRes.AlreadyImported {
+		t.Fatalf("expected copyRetryRes.AlreadyImported=true, got false (result=%+v)", copyRetryRes)
+	}
+	wantS02IDs := map[int64]bool{allEps[0].ID: true, allEps[1].ID: true}
+	gotS02IDs := make(map[int64]bool)
+	for _, f := range copyRetryRes.ImportedFiles {
+		for _, ep := range f.Episodes {
+			gotS02IDs[ep.ID] = true
+		}
+	}
+	if len(gotS02IDs) != len(wantS02IDs) {
+		t.Fatalf("copy-mode retry recovered episode IDs = %v, want %v", gotS02IDs, wantS02IDs)
+	}
+	for id := range wantS02IDs {
+		if !gotS02IDs[id] {
+			t.Fatalf("copy-mode retry missing canonical S02 episode ID %d (got=%v)", id, gotS02IDs)
+		}
+	}
+}
+
+func TestRescanSeriesPrefersCanonicalOverCollidingSceneEpisode(t *testing.T) {
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	nowStr := env.now.Format(time.RFC3339Nano)
+
+	seriesDir := filepath.Join(env.tvRoot, "Canonical Rescan Show")
+	season1Dir := filepath.Join(seriesDir, "Season 01")
+	season3Dir := filepath.Join(seriesDir, "Season 03")
+	for _, d := range []string{season1Dir, season3Dir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", d, err)
+		}
+	}
+
+	serRow, err := env.store.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:             499200,
+		Title:              "Canonical Rescan Show",
+		OriginalTitle:      "Canonical Rescan Show",
+		SortTitle:          "canonical rescan show",
+		CleanTitle:         "canonicalrescanshow",
+		TitleSlug:          "canonical-rescan-show",
+		Year:               2023,
+		Runtime:            45,
+		Status:             string(domain.SeriesStatusContinuing),
+		SeriesType:         string(domain.SeriesTypeStandard),
+		Monitored:          1,
+		SeasonFolder:       1,
+		UseSceneNumbering:  1,
+		Path:               seriesDir,
+		RootFolderPath:     env.tvRoot,
+		QualityProfileID:   env.qualityProf.ID,
+		OriginalLanguageID: int64(domain.LanguageEnglish.ID),
+		GenresJson:         "[]",
+		RatingsJson:        "{}",
+		ImagesJson:         "[]",
+		AddedAt:            nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+
+	// Canonical S01E05 (no scene mapping).
+	canonS01E05, err := env.store.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+		SeriesID:      serRow.ID,
+		TvdbID:        499201,
+		SeasonNumber:  1,
+		EpisodeNumber: 5,
+		Title:         "Canonical S01E05",
+		Monitored:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisode canonical S01E05: %v", err)
+	}
+	// Canonical S02E01 mapped to colliding scene S01E05.
+	sceneCollisionEp, err := env.store.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+		SeriesID:           serRow.ID,
+		TvdbID:             499202,
+		SeasonNumber:       2,
+		EpisodeNumber:      1,
+		Title:              "Scene Collision S02E01",
+		Monitored:          1,
+		SceneSeasonNumber:  sql.NullInt64{Int64: 1, Valid: true},
+		SceneEpisodeNumber: sql.NullInt64{Int64: 5, Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisode scene collision: %v", err)
+	}
+	// Canonical S02E02 mapped to scene S03E01 (with NO canonical S03E01, exercising scene fallback).
+	sceneFallbackEp, err := env.store.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+		SeriesID:           serRow.ID,
+		TvdbID:             499203,
+		SeasonNumber:       2,
+		EpisodeNumber:      2,
+		Title:              "Scene Fallback S02E02",
+		Monitored:          1,
+		SceneSeasonNumber:  sql.NullInt64{Int64: 3, Valid: true},
+		SceneEpisodeNumber: sql.NullInt64{Int64: 1, Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisode scene fallback: %v", err)
+	}
+
+	canonFile := filepath.Join(season1Dir, "Canonical Rescan Show - S01E05 - Canonical S01E05 WEBDL-1080p.mkv")
+	fallbackFile := filepath.Join(season3Dir, "Canonical Rescan Show - S03E01 - Scene Fallback WEBDL-1080p.mkv")
+	for _, p := range []string{canonFile, fallbackFile} {
+		if err := os.WriteFile(p, bytes.Repeat([]byte("m"), 4096), 0o644); err != nil {
+			t.Fatalf("write %q: %v", p, err)
+		}
+	}
+
+	cfg := importer.DefaultConfig()
+	cfg.RecycleBinPath = env.recycleDir
+	cfg.Clock = func() time.Time { return env.now }
+	imp := importer.New(env.store, stubTVProber{}, nil, cfg)
+
+	res, err := imp.RescanSeries(ctx, domain.Series{
+		ID:                serRow.ID,
+		Title:             "Canonical Rescan Show",
+		UseSceneNumbering: true,
+		Path:              seriesDir,
+		RootFolderPath:    env.tvRoot,
+	})
+	if err != nil {
+		t.Fatalf("RescanSeries: %v", err)
+	}
+	if res.Added != 2 {
+		t.Fatalf("RescanSeries Added = %d, want 2", res.Added)
+	}
+
+	epCanon, err := env.store.ReadQueries().GetEpisode(ctx, canonS01E05.ID)
+	if err != nil {
+		t.Fatalf("GetEpisode canonS01E05: %v", err)
+	}
+	if !epCanon.EpisodeFileID.Valid || epCanon.EpisodeFileID.Int64 <= 0 {
+		t.Fatalf("expected canonical S01E05 (id=%d) to be linked to discovered S01E05 file", canonS01E05.ID)
+	}
+	canonEF, err := env.store.ReadQueries().GetEpisodeFile(ctx, epCanon.EpisodeFileID.Int64)
+	if err != nil {
+		t.Fatalf("GetEpisodeFile canon: %v", err)
+	}
+	wantCanonRel, err := filepath.Rel(seriesDir, canonFile)
+	if err != nil {
+		t.Fatalf("filepath.Rel canonFile: %v", err)
+	}
+	if filepath.ToSlash(canonEF.RelativePath) != filepath.ToSlash(wantCanonRel) {
+		t.Fatalf("canon episode file relative path = %q, want %q", canonEF.RelativePath, wantCanonRel)
+	}
+
+	epCollide, err := env.store.ReadQueries().GetEpisode(ctx, sceneCollisionEp.ID)
+	if err != nil {
+		t.Fatalf("GetEpisode sceneCollisionEp: %v", err)
+	}
+	if epCollide.EpisodeFileID.Valid && epCollide.EpisodeFileID.Int64 > 0 {
+		t.Fatalf("colliding scene episode S02E01 (scene S01E05) must NOT steal canonical S01E05 file, got episode_file_id=%d", epCollide.EpisodeFileID.Int64)
+	}
+
+	epFallback, err := env.store.ReadQueries().GetEpisode(ctx, sceneFallbackEp.ID)
+	if err != nil {
+		t.Fatalf("GetEpisode sceneFallbackEp: %v", err)
+	}
+	if !epFallback.EpisodeFileID.Valid || epFallback.EpisodeFileID.Int64 <= 0 {
+		t.Fatalf("expected scene fallback S02E02 (scene S03E01) to link when no canonical S03E01 exists")
+	}
+	fallbackEF, err := env.store.ReadQueries().GetEpisodeFile(ctx, epFallback.EpisodeFileID.Int64)
+	if err != nil {
+		t.Fatalf("GetEpisodeFile fallback: %v", err)
+	}
+	wantFallbackRel, err := filepath.Rel(seriesDir, fallbackFile)
+	if err != nil {
+		t.Fatalf("filepath.Rel fallbackFile: %v", err)
+	}
+	if filepath.ToSlash(fallbackEF.RelativePath) != filepath.ToSlash(wantFallbackRel) {
+		t.Fatalf("fallback episode file relative path = %q, want %q", fallbackEF.RelativePath, wantFallbackRel)
 	}
 }

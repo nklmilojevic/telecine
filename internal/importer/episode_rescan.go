@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -186,7 +187,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 		if parsed == nil || !hasParsedEpisodeTarget(parsed) {
 			continue
 		}
-		matched := matchEpisodes(mergedSeries, episodes, parsed)
+		matched := matchEpisodes(mergedSeries, episodes, parsed, decision.PreferCanonicalNumbering)
 		if len(matched) == 0 {
 			continue
 		}

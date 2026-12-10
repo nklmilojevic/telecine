@@ -80,6 +80,10 @@ func (s *Server) handleGetCustomFormat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	if !strings.EqualFold(row.MediaType, string(domain.MediaTypeMovie)) {
+		writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
+		return
+	}
 	cf, err := customFormatFromSQLC(row)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -164,12 +168,17 @@ func (s *Server) handleUpdateCustomFormat(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if _, err := s.store.ReadQueries().GetCustomFormat(r.Context(), id); err != nil {
+	existingRow, err := s.store.ReadQueries().GetCustomFormat(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if !strings.EqualFold(existingRow.MediaType, string(domain.MediaTypeMovie)) {
+		writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
 		return
 	}
 
@@ -222,12 +231,17 @@ func (s *Server) handleDeleteCustomFormat(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 		return
 	}
-	if _, err := s.store.ReadQueries().GetCustomFormat(r.Context(), id); err != nil {
+	existingRow, err := s.store.ReadQueries().GetCustomFormat(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if !strings.EqualFold(existingRow.MediaType, string(domain.MediaTypeMovie)) {
+		writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
 		return
 	}
 
@@ -264,6 +278,9 @@ func (s *Server) handleBulkUpdateCustomFormats(w http.ResponseWriter, r *http.Re
 			row, err := q.GetCustomFormat(r.Context(), id)
 			if err != nil {
 				return err
+			}
+			if !strings.EqualFold(row.MediaType, string(domain.MediaTypeMovie)) {
+				return sql.ErrNoRows
 			}
 			inc := row.IncludeCustomFormatWhenRenaming
 			if req.IncludeCustomFormatWhenRenaming != nil {
@@ -305,12 +322,27 @@ func (s *Server) handleBulkDeleteCustomFormats(w http.ResponseWriter, r *http.Re
 	}
 	if len(req.IDs) > 0 {
 		if err := s.store.WithTx(r.Context(), func(q *sqlc.Queries) error {
+			deletedIDs := make([]int64, 0, len(req.IDs))
 			for _, id := range req.IDs {
+				row, err := q.GetCustomFormat(r.Context(), id)
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						continue
+					}
+					return err
+				}
+				if !strings.EqualFold(row.MediaType, string(domain.MediaTypeMovie)) {
+					continue
+				}
 				if err := q.DeleteCustomFormat(r.Context(), id); err != nil {
 					return err
 				}
+				deletedIDs = append(deletedIDs, id)
 			}
-			return syncProfilesCustomFormatDeleted(r.Context(), q, req.IDs)
+			if len(deletedIDs) == 0 {
+				return nil
+			}
+			return syncProfilesCustomFormatDeleted(r.Context(), q, deletedIDs)
 		}); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
@@ -532,6 +564,10 @@ func (s *Server) handleGetQualityProfile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	if !strings.EqualFold(row.MediaType, string(domain.MediaTypeMovie)) {
+		writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
+		return
+	}
 	qp, err := qualityProfileFromSQLC(row)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -624,12 +660,17 @@ func (s *Server) handleUpdateQualityProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if _, err := s.store.ReadQueries().GetQualityProfile(r.Context(), id); err != nil {
+	existingRow, err := s.store.ReadQueries().GetQualityProfile(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if !strings.EqualFold(existingRow.MediaType, string(domain.MediaTypeMovie)) {
+		writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
 		return
 	}
 
@@ -693,12 +734,17 @@ func (s *Server) handleDeleteQualityProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	q := s.store.ReadQueries()
-	if _, err := q.GetQualityProfile(r.Context(), id); err != nil {
+	existingRow, err := q.GetQualityProfile(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if !strings.EqualFold(existingRow.MediaType, string(domain.MediaTypeMovie)) {
+		writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
 		return
 	}
 
@@ -1191,7 +1237,7 @@ func (s *Server) handleUpdateQualityDefinition(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if failures := validateQualityDefinitionResource(res); len(failures) > 0 {
+	if failures := validateQualityDefinitionResource(existing, res); len(failures) > 0 {
 		writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
 		return
 	}
@@ -1221,14 +1267,6 @@ func (s *Server) handleUpdateQualityDefinitionsBulk(w http.ResponseWriter, r *ht
 	}
 
 	var failures []ValidationFailure
-	for _, it := range items {
-		failures = append(failures, validateQualityDefinitionResource(it)...)
-	}
-	if len(failures) > 0 {
-		writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
-		return
-	}
-
 	if err := s.store.WithTx(r.Context(), func(q *sqlc.Queries) error {
 		for _, it := range items {
 			var existing sqlc.QualityDefinition
@@ -1241,13 +1279,24 @@ func (s *Server) handleUpdateQualityDefinitionsBulk(w http.ResponseWriter, r *ht
 			if err != nil {
 				return err
 			}
+			if itemFailures := validateQualityDefinitionResource(existing, it); len(itemFailures) > 0 {
+				failures = append(failures, itemFailures...)
+				continue
+			}
 			params := qualityDefinitionUpdateByIDParams(existing.ID, existing, it)
 			if _, err := q.UpdateQualityDefinitionByID(r.Context(), params); err != nil {
 				return err
 			}
 		}
+		if len(failures) > 0 {
+			return errValidationFailed
+		}
 		return nil
 	}); err != nil {
+		if errors.Is(err, errValidationFailed) {
+			writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Quality definition not found", s.redactor)
 			return
@@ -1275,29 +1324,36 @@ func (s *Server) handleQualityDefinitionLimits(w http.ResponseWriter, _ *http.Re
 	})
 }
 
-func validateQualityDefinitionResource(res QualityDefinitionResource) []ValidationFailure {
+var errValidationFailed = errors.New("validation failed")
+
+func validateQualityDefinitionResource(existing sqlc.QualityDefinition, res QualityDefinitionResource) []ValidationFailure {
 	var failures []ValidationFailure
 	minLim := float64(qualityDefinitionLimitMin)
 	maxLim := float64(qualityDefinitionLimitMax)
 
+	effectiveMin := existing.MinSize
+	if res.MinSize != nil {
+		effectiveMin = *res.MinSize
+	}
+
 	if res.MinSize != nil {
 		upper := maxLim
-		if res.PreferredSize != nil {
+		if res.PreferredSize != nil && *res.PreferredSize < upper {
 			upper = *res.PreferredSize
 		}
-		if *res.MinSize < minLim || *res.MinSize > upper {
+		if res.MaxSize != nil && *res.MaxSize < upper {
+			upper = *res.MaxSize
+		}
+		if effectiveMin < minLim || effectiveMin > upper {
 			failures = append(failures, ValidationFailure{
 				PropertyName:   "minSize",
 				ErrorMessage:   fmt.Sprintf("MinSize must be between %v and %v", minLim, upper),
-				AttemptedValue: *res.MinSize,
+				AttemptedValue: effectiveMin,
 			})
 		}
 	}
 	if res.PreferredSize != nil {
-		lower := minLim
-		if res.MinSize != nil {
-			lower = *res.MinSize
-		}
+		lower := max(minLim, effectiveMin)
 		upper := maxLim
 		if res.MaxSize != nil {
 			upper = *res.MaxSize
@@ -1311,8 +1367,8 @@ func validateQualityDefinitionResource(res QualityDefinitionResource) []Validati
 		}
 	}
 	if res.MaxSize != nil {
-		lower := minLim
-		if res.PreferredSize != nil {
+		lower := max(minLim, effectiveMin)
+		if res.PreferredSize != nil && *res.PreferredSize > lower {
 			lower = *res.PreferredSize
 		}
 		if *res.MaxSize < lower || *res.MaxSize > maxLim {

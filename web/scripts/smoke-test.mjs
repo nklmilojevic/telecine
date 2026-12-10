@@ -531,6 +531,13 @@ async function main() {
 		await assertNoErrors(formsPage, async () => {
 			await formsPage.goto(`${BASE_URL}/`, { waitUntil: 'networkidle' });
 			await formsPage.getByText('Create your Telecine account').waitFor({ timeout: 10000 });
+
+			// Verify switching from setup to API-key entry and back without reloading
+			await formsPage.getByRole('button', { name: 'Or connect with API key' }).click();
+			await formsPage.getByText('Connect to Telecine').waitFor({ timeout: 5000 });
+			await formsPage.getByRole('button', { name: 'Create an account instead' }).click();
+			await formsPage.getByText('Create your Telecine account').waitFor({ timeout: 5000 });
+
 			await formsPage.screenshot({
 				path: path.join(OUT_DIR, 'desktop-auth-setup.png'),
 				fullPage: false
@@ -558,6 +565,13 @@ async function main() {
 			// Sign out and verify AuthGate switches to login mode
 			await formsPage.getByRole('button', { name: 'Sign out' }).click();
 			await formsPage.getByText('Sign in to Telecine').waitFor({ timeout: 10000 });
+
+			// Verify switching from login to API-key entry and back without reloading
+			await formsPage.getByRole('button', { name: 'Sign in with API key' }).click();
+			await formsPage.getByText('Connect to Telecine').waitFor({ timeout: 5000 });
+			await formsPage.getByRole('button', { name: 'Sign in with username and password' }).click();
+			await formsPage.getByText('Sign in to Telecine').waitFor({ timeout: 5000 });
+
 			await formsPage.screenshot({
 				path: path.join(OUT_DIR, 'desktop-auth-gate.png'),
 				fullPage: false
@@ -578,6 +592,54 @@ async function main() {
 			}
 		});
 		await formsContext.close();
+
+		// 5. AuthGate non-forms (external) locked state: opens API-key entry directly with no password-mode controls
+		for (const hasCredentials of [false, true]) {
+			const externalAuthContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+			const externalAuthPage = await externalAuthContext.newPage();
+			await assertNoErrors(externalAuthPage, async () => {
+				await externalAuthPage.route('**/api/v3/auth/status', async (route) => {
+					if (route.request().method() !== 'GET') {
+						await route.continue();
+						return;
+					}
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify({
+							authenticated: false,
+							hasCredentials,
+							authMethod: 'external',
+							username: ''
+						})
+					});
+				});
+
+				await externalAuthPage.goto(`${BASE_URL}/`, { waitUntil: 'networkidle' });
+				await externalAuthPage.getByLabel('API key').waitFor({ state: 'visible', timeout: 10000 });
+				await externalAuthPage.getByText('Connect to Telecine').waitFor({ state: 'visible', timeout: 5000 });
+
+				for (const forbiddenLabel of [
+					'Create an account instead',
+					'Sign in with username and password',
+					'Or connect with API key'
+				]) {
+					if ((await externalAuthPage.getByRole('button', { name: forbiddenLabel }).count()) !== 0) {
+						throw new Error(
+							`Unexpected password-mode switch "${forbiddenLabel}" when authMethod=external, hasCredentials=${hasCredentials}`
+						);
+					}
+				}
+				for (const forbiddenHeading of ['Create your Telecine account', 'Sign in to Telecine']) {
+					if ((await externalAuthPage.getByText(forbiddenHeading).count()) !== 0) {
+						throw new Error(
+							`Unexpected password form "${forbiddenHeading}" when authMethod=external, hasCredentials=${hasCredentials}`
+						);
+					}
+				}
+			});
+			await externalAuthContext.close();
+		}
 
 		const files = fs.readdirSync(OUT_DIR).sort();
 		console.log(`Smoke test passed! Captured ${files.length} screenshots in ${OUT_DIR}`);

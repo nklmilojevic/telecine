@@ -173,10 +173,23 @@ func (EditionSpecification) isCustomFormatSpec() {}
 
 // SourceSpecification matches the quality source (e.g., bluray, webdl).
 type SourceSpecification struct {
-	Name     string        `json:"name"`
-	Negate   bool          `json:"negate"`
-	Required bool          `json:"required"`
-	Source   QualitySource `json:"value"`
+	Name           string        `json:"name"`
+	Negate         bool          `json:"negate"`
+	Required       bool          `json:"required"`
+	Source         QualitySource `json:"value"`
+	DistinguishRaw bool          `json:"distinguishRaw,omitempty"`
+}
+
+// NewSonarrSourceSpecification builds a SourceSpecification using Sonarr's source semantics,
+// where ordinary TV and Blu-ray distinguish raw/remux variants from non-raw releases.
+func NewSonarrSourceSpecification(name string, negate, required bool, src QualitySource) SourceSpecification {
+	return SourceSpecification{
+		Name:           name,
+		Negate:         negate,
+		Required:       required,
+		Source:         src,
+		DistinguishRaw: src == QualitySourceTV || src == QualitySourceBluray,
+	}
 }
 
 func (s SourceSpecification) SpecType() CustomFormatSpecType {
@@ -193,7 +206,7 @@ func (s SourceSpecification) Meta() CustomFormatSpecMeta {
 }
 
 func (s SourceSpecification) Validate() error {
-	if !s.Source.Valid() {
+	if !s.Source.ValidForCustomFormat() {
 		return fmt.Errorf("invalid quality source %q", s.Source)
 	}
 	return nil

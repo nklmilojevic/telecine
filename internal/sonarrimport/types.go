@@ -867,23 +867,12 @@ func toFloat(v any) (float64, error) {
 	}
 }
 
-func sonarrQualitySourceFromID(id int) (domain.QualitySource, bool) {
+func radarrFallbackQualitySourceFromID(id int) (domain.QualitySource, bool) {
+	// Importer-only fallbacks for Radarr numeric enum IDs that may appear in mixed backups.
 	switch id {
-	case 0:
-		return domain.QualitySourceUnknown, true
-	case 1, 2: // Television, TelevisionRaw
-		return domain.QualitySourceTV, true
-	case 3: // Web
-		return domain.QualitySourceWEBDL, true
-	case 4: // WebRip
+	case 8:
 		return domain.QualitySourceWEBRip, true
-	case 5: // DVD
-		return domain.QualitySourceDVD, true
-	case 6, 7: // Bluray, BlurayRaw
-		return domain.QualitySourceBluray, true
-	case 8: // Radarr fallback WEBRip
-		return domain.QualitySourceWEBRip, true
-	case 9: // Radarr fallback Bluray
+	case 9:
 		return domain.QualitySourceBluray, true
 	default:
 		return "", false
@@ -918,30 +907,32 @@ func convertCustomFormatSpec(specType, name string, negate, required bool, pm pr
 		}, nil
 	case domain.CustomFormatSpecSource:
 		src := domain.QualitySourceUnknown
+		useSonarrSemantics := true
 		if v, ok := pm.get("value"); ok && v != nil {
 			if n, err := toInt(v); err == nil {
-				if mapped, valid := sonarrQualitySourceFromID(n); valid {
+				if mapped, valid := domain.QualitySourceFromSonarrID(n); valid {
 					src = mapped
+				} else if mapped, valid := radarrFallbackQualitySourceFromID(n); valid {
+					src = mapped
+					useSonarrSemantics = false
 				} else {
 					return nil, fmt.Errorf("unknown quality source id %d", n)
 				}
 			} else if s, ok := v.(string); ok {
-				low := strings.ToLower(strings.TrimSpace(s))
-				switch low {
-				case "television", "televisionraw":
-					src = domain.QualitySourceTV
-				case "web":
-					src = domain.QualitySourceWEBDL
-				case "blurayraw":
-					src = domain.QualitySourceBluray
-				default:
-					cand := domain.QualitySource(low)
+				if mapped, valid := domain.QualitySourceFromSonarrName(s); valid {
+					src = mapped
+				} else {
+					cand := domain.QualitySource(strings.ToLower(strings.TrimSpace(s)))
 					if !cand.Valid() {
 						return nil, fmt.Errorf("unknown quality source %q", s)
 					}
 					src = cand
+					useSonarrSemantics = false
 				}
 			}
+		}
+		if useSonarrSemantics {
+			return domain.NewSonarrSourceSpecification(name, negate, required, src), nil
 		}
 		return domain.SourceSpecification{
 			Name:     name,

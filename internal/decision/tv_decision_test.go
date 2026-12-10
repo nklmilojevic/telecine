@@ -326,3 +326,195 @@ func TestEpisodeProfileQuality_UnlistedRejectedRankedBelowZeroAndNoGroupSizeFall
 		t.Fatalf("unlisted quality must not inherit group 0 size bounds, got rejection %+v", rej)
 	}
 }
+
+func TestSeriesTitleMatcher(t *testing.T) {
+	ser := domain.Series{
+		Title:         "Attack on Titan",
+		CleanTitle:    "attackontitan",
+		OriginalTitle: "Shingeki no Kyojin",
+		AlternateTitles: []domain.SeriesAltTitle{
+			{Title: "AoT", CleanTitle: "aot"},
+			{Title: "SNK"},
+		},
+	}
+	m := decision.NewSeriesTitleMatcher(ser)
+	for _, wantMatch := range []string{"attackontitan", "shingekinokyojin", "aot", "snk"} {
+		if !m.MatchesCleanTitle(wantMatch) {
+			t.Fatalf("expected SeriesTitleMatcher to match %q", wantMatch)
+		}
+	}
+	for _, wantMiss := range []string{"", "other", "attack"} {
+		if m.MatchesCleanTitle(wantMiss) {
+			t.Fatalf("expected SeriesTitleMatcher NOT to match %q", wantMiss)
+		}
+	}
+}
+
+func TestMatchParsedEpisodesSeasonPacksAndRanges(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	ser := domain.Series{
+		ID:                10,
+		Title:             "Scene Shifted Show",
+		SeriesType:        domain.SeriesTypeStandard,
+		UseSceneNumbering: true,
+	}
+	// TVDB S02 is Scene S03; TVDB S03 is Scene S04; TVDB S01 has no scene mapping (canonical fallback).
+	// TVDB S00 is a special (must not be matched when seasonNumbers is provided with SeasonNumber=0).
+	eps := []domain.Episode{
+		{ID: 1, SeriesID: 10, SeasonNumber: 0, EpisodeNumber: 1},
+		{ID: 101, SeriesID: 10, SeasonNumber: 1, EpisodeNumber: 1},
+		{ID: 102, SeriesID: 10, SeasonNumber: 1, EpisodeNumber: 2},
+		{ID: 201, SeriesID: 10, SeasonNumber: 2, EpisodeNumber: 1, SceneSeasonNumber: intPtr(3), SceneEpisodeNumber: intPtr(1)},
+		{ID: 202, SeriesID: 10, SeasonNumber: 2, EpisodeNumber: 2, SceneSeasonNumber: intPtr(3), SceneEpisodeNumber: intPtr(2)},
+		{ID: 301, SeriesID: 10, SeasonNumber: 3, EpisodeNumber: 1, SceneSeasonNumber: intPtr(4), SceneEpisodeNumber: intPtr(1)},
+		{ID: 302, SeriesID: 10, SeasonNumber: 3, EpisodeNumber: 2, SceneSeasonNumber: intPtr(4), SceneEpisodeNumber: intPtr(2)},
+	}
+
+	// Single season pack for Scene S03 must match the exact same TVDB S02 episodes as individual files S03E01/S03E02.
+	packS03 := decision.MatchParsedEpisodes(ser, eps, &domain.ParsedEpisodeInfo{
+		FullSeason:   true,
+		SeasonNumber: 3,
+	}, []int{3})
+	indivS03 := decision.MatchParsedEpisodes(ser, eps, &domain.ParsedEpisodeInfo{
+		SeasonNumber:   3,
+		EpisodeNumbers: []int{1, 2},
+	}, []int{3})
+	if len(packS03) != 2 || packS03[0].ID != 201 || packS03[1].ID != 202 {
+		t.Fatalf("S03 pack got %+v, want [201, 202]", packS03)
+	}
+	if len(indivS03) != len(packS03) || indivS03[0].ID != packS03[0].ID || indivS03[1].ID != packS03[1].ID {
+		t.Fatalf("S03 pack %+v != individual files %+v", packS03, indivS03)
+	}
+
+	// Multi-season pack S01 & S03 with parsed.SeasonNumber=0 must use seasonNumbers [1, 3]
+	// (S01 via canonical fallback, S03 via scene mapping, NOT S00 specials and NOT TVDB S03).
+	multiPack := decision.MatchParsedEpisodes(ser, eps, &domain.ParsedEpisodeInfo{
+		FullSeason:   true,
+		SeasonNumber: 0,
+	}, []int{1, 3})
+	wantMultiIDs := []int64{101, 102, 201, 202}
+	if len(multiPack) != len(wantMultiIDs) {
+		t.Fatalf("multi-season pack got %d eps (%+v), want %v", len(multiPack), multiPack, wantMultiIDs)
+	}
+	for i, wantID := range wantMultiIDs {
+		if multiPack[i].ID != wantID {
+			t.Fatalf("multiPack[%d].ID = %d, want %d", i, multiPack[i].ID, wantID)
+		}
+	}
+
+	// Multi-episode range with scene precedence + canonical fallback preserves requested episode order.
+	mixedEps := []domain.Episode{
+		{ID: 501, SeriesID: 10, SeasonNumber: 5, EpisodeNumber: 1},
+		{ID: 502, SeriesID: 10, SeasonNumber: 5, EpisodeNumber: 2},
+		{ID: 503, SeriesID: 10, SeasonNumber: 4, EpisodeNumber: 9, SceneSeasonNumber: intPtr(5), SceneEpisodeNumber: intPtr(2)},
+		{ID: 504, SeriesID: 10, SeasonNumber: 5, EpisodeNumber: 3},
+	}
+	gotRange := decision.MatchParsedEpisodes(ser, mixedEps, &domain.ParsedEpisodeInfo{
+		SeasonNumber:   5,
+		EpisodeNumbers: []int{3, 2, 1},
+	}, []int{5})
+	wantRangeIDs := []int64{504, 503, 501}
+	if len(gotRange) != len(wantRangeIDs) {
+		t.Fatalf("gotRange len=%d (%+v), want %v", len(gotRange), gotRange, wantRangeIDs)
+	}
+	for i, wantID := range wantRangeIDs {
+		if gotRange[i].ID != wantID {
+			t.Fatalf("gotRange[%d].ID = %d, want %d", i, gotRange[i].ID, wantID)
+		}
+	}
+
+	// Partial scene mapping inside a season pack must apply canonical fallback per episode, not per season:
+	// - Ep 601 (canonical S05E09 -> scene S06E01) claims scene S06E01 and wins over colliding canonical S06E01 (Ep 602).
+	// - Ep 603 (canonical S06E02, unmapped) must still be included via per-episode canonical fallback.
+	partialSeasonEps := []domain.Episode{
+		{ID: 601, SeriesID: 10, SeasonNumber: 5, EpisodeNumber: 9, SceneSeasonNumber: intPtr(6), SceneEpisodeNumber: intPtr(1)},
+		{ID: 602, SeriesID: 10, SeasonNumber: 6, EpisodeNumber: 1},
+		{ID: 603, SeriesID: 10, SeasonNumber: 6, EpisodeNumber: 2},
+	}
+	packS06 := decision.MatchParsedEpisodes(ser, partialSeasonEps, &domain.ParsedEpisodeInfo{
+		FullSeason:   true,
+		SeasonNumber: 6,
+	}, []int{6})
+	indivS06 := decision.MatchParsedEpisodes(ser, partialSeasonEps, &domain.ParsedEpisodeInfo{
+		SeasonNumber:   6,
+		EpisodeNumbers: []int{1, 2},
+	}, []int{6})
+	wantS06IDs := []int64{601, 603}
+	if len(packS06) != len(wantS06IDs) {
+		t.Fatalf("partial scene S06 pack got %+v, want IDs %v", packS06, wantS06IDs)
+	}
+	if len(indivS06) != len(packS06) {
+		t.Fatalf("indivS06 len=%d (%+v) != packS06 len=%d (%+v)", len(indivS06), indivS06, len(packS06), packS06)
+	}
+	for i, wantID := range wantS06IDs {
+		if packS06[i].ID != wantID {
+			t.Fatalf("packS06[%d].ID = %d, want %d", i, packS06[i].ID, wantID)
+		}
+		if indivS06[i].ID != packS06[i].ID {
+			t.Fatalf("indivS06[%d].ID = %d != packS06[%d].ID = %d", i, indivS06[i].ID, i, packS06[i].ID)
+		}
+	}
+
+	// An episode with only SceneSeasonNumber set (nil SceneEpisodeNumber) from a different canonical season
+	// must NOT be included in a season pack, matching individual episode matching.
+	incompleteSceneEps := []domain.Episode{
+		{ID: 701, SeriesID: 10, SeasonNumber: 2, EpisodeNumber: 5, SceneSeasonNumber: intPtr(3), SceneEpisodeNumber: nil},
+		{ID: 702, SeriesID: 10, SeasonNumber: 3, EpisodeNumber: 1},
+	}
+	packIncomplete := decision.MatchParsedEpisodes(ser, incompleteSceneEps, &domain.ParsedEpisodeInfo{
+		FullSeason:   true,
+		SeasonNumber: 3,
+	}, []int{3})
+	if len(packIncomplete) != 1 || packIncomplete[0].ID != 702 {
+		t.Fatalf("season pack with incomplete scene mapping got %+v, want only ID 702", packIncomplete)
+	}
+	packIncompleteCanon := decision.MatchParsedEpisodesWithPreference(ser, incompleteSceneEps, &domain.ParsedEpisodeInfo{
+		FullSeason:   true,
+		SeasonNumber: 3,
+	}, []int{3}, decision.PreferCanonicalNumbering)
+	if len(packIncompleteCanon) != 1 || packIncompleteCanon[0].ID != 702 {
+		t.Fatalf("canonical season pack with incomplete scene mapping got %+v, want only ID 702", packIncompleteCanon)
+	}
+
+	// Canonical-first multi-episode range matching resolves canonical collisions first and falls back to scene per number.
+	canonRange := decision.MatchParsedEpisodesWithPreference(ser, mixedEps, &domain.ParsedEpisodeInfo{
+		SeasonNumber:   5,
+		EpisodeNumbers: []int{2, 1, 2},
+	}, []int{5}, decision.PreferCanonicalNumbering)
+	wantCanonRangeIDs := []int64{502, 501}
+	if len(canonRange) != len(wantCanonRangeIDs) {
+		t.Fatalf("canonRange len=%d (%+v), want %v", len(canonRange), canonRange, wantCanonRangeIDs)
+	}
+	for i, wantID := range wantCanonRangeIDs {
+		if canonRange[i].ID != wantID {
+			t.Fatalf("canonRange[%d].ID = %d, want %d", i, canonRange[i].ID, wantID)
+		}
+	}
+
+	// Canonical-first absolute range matching for anime series.
+	animeSer := domain.Series{
+		ID:                11,
+		Title:             "Anime Range Show",
+		SeriesType:        domain.SeriesTypeAnime,
+		UseSceneNumbering: true,
+	}
+	animeEps := []domain.Episode{
+		{ID: 701, SeriesID: 11, SeasonNumber: 1, EpisodeNumber: 1, AbsoluteEpisodeNumber: intPtr(10)},
+		{ID: 702, SeriesID: 11, SeasonNumber: 1, EpisodeNumber: 2, AbsoluteEpisodeNumber: intPtr(11), SceneAbsoluteEpisodeNumber: intPtr(10)},
+		{ID: 703, SeriesID: 11, SeasonNumber: 1, EpisodeNumber: 3, AbsoluteEpisodeNumber: intPtr(12), SceneAbsoluteEpisodeNumber: intPtr(20)},
+	}
+	gotCanonAbs := decision.MatchParsedEpisodesWithPreference(animeSer, animeEps, &domain.ParsedEpisodeInfo{
+		IsAbsoluteNumbering:    true,
+		AbsoluteEpisodeNumbers: []int{10, 20},
+	}, nil, decision.PreferCanonicalNumbering)
+	wantCanonAbsIDs := []int64{701, 703}
+	if len(gotCanonAbs) != len(wantCanonAbsIDs) {
+		t.Fatalf("gotCanonAbs len=%d (%+v), want %v", len(gotCanonAbs), gotCanonAbs, wantCanonAbsIDs)
+	}
+	for i, wantID := range wantCanonAbsIDs {
+		if gotCanonAbs[i].ID != wantID {
+			t.Fatalf("gotCanonAbs[%d].ID = %d, want %d", i, gotCanonAbs[i].ID, wantID)
+		}
+	}
+}

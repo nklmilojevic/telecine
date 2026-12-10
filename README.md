@@ -86,6 +86,24 @@ Telecine reads `config.yaml` (or `.toml`) from `--data-dir` (default `./data`, `
 | Torznab Proxy | `/prowlarr/all/api`, `/prowlarr/{id}/api` | — |
 | Health Probe | `/ping` | `:8989/ping` |
 
+### Rotate an API key
+
+Authenticate with the current key and send the replacement to the Radarr-compatible
+host endpoint. Omit `apiKey` when editing other host settings, and save changes to
+host passwords or client secrets in a separate request before rotating.
+
+```bash
+curl --request PUT 'http://localhost:8080/api/v3/config/host?rotateApiKey=true' \
+  --header "X-Api-Key: $CURRENT_API_KEY" \
+  --header 'Content-Type: application/json' \
+  --data '{"apiKey":"<new-api-key>"}'
+```
+
+To deliberately restore a previously superseded key, use `allowSupersededApiKey=true`
+instead. If `TELECINE_API_KEY` manages the key, change the environment variable and
+restart Telecine instead. Live rotation is unavailable on Windows and requires a
+filesystem that supports durable config directory sync.
+
 ## Migrating from Radarr, Sonarr, Prowlarr, or Bazarr
 
 Upload backup `.zip` archives (or connect to a live instance) directly in the web UI at `/migration`, or run the CLI:

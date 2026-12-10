@@ -250,6 +250,7 @@
 {:else if authState === 'locked'}
 	<AuthGate
 		hasCredentials={authStatus?.hasCredentials ?? true}
+		authMethod={authStatus?.authMethod ?? 'forms'}
 		errorMessage={authError}
 		submitting={authSubmitting}
 		onlogin={handleLogin}

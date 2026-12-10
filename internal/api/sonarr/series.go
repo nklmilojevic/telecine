@@ -69,15 +69,11 @@ func (s *Server) hydrateSeriesResource(ctx context.Context, ser domain.Series, p
 	if p, ok := profiles[ser.QualityProfileID]; ok {
 		profName = p.Name
 	}
-	eps, err := s.series.ListEpisodes(ctx, ser.ID, nil)
+	statsBySeries, err := s.loadSeriesStats(ctx, &ser.ID, now)
 	if err != nil {
 		return SeriesResource{}, err
 	}
-	files, err := s.series.ListEpisodeFiles(ctx, ser.ID)
-	if err != nil {
-		return SeriesResource{}, err
-	}
-	return seriesToResource(ser, profName, eps, files, now), nil
+	return seriesToResourceFromStats(ser, profName, statsBySeries[ser.ID]), nil
 }
 
 func (s *Server) handleListSeries(w http.ResponseWriter, r *http.Request) {
@@ -122,16 +118,56 @@ func (s *Server) handleListSeries(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	if len(all) == 0 {
+		writeJSON(w, http.StatusOK, []SeriesResource{})
+		return
+	}
+	statsBySeries, err := s.loadSeriesStats(ctx, nil, now)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
 	out := make([]SeriesResource, 0, len(all))
 	for _, ser := range all {
-		res, herr := s.hydrateSeriesResource(ctx, ser, profiles, now)
-		if herr != nil {
-			writeError(w, http.StatusInternalServerError, herr.Error(), s.redactor)
-			return
+		profName := ""
+		if p, ok := profiles[ser.QualityProfileID]; ok {
+			profName = p.Name
 		}
-		out = append(out, res)
+		out = append(out, seriesToResourceFromStats(ser, profName, statsBySeries[ser.ID]))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) loadSeriesStats(ctx context.Context, filterSeriesID *int64, now time.Time) (map[int64]*seriesStatsAccumulator, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	accBySeries := make(map[int64]*seriesStatsAccumulator)
+	getAcc := func(seriesID int64) *seriesStatsAccumulator {
+		acc, ok := accBySeries[seriesID]
+		if !ok {
+			acc = &seriesStatsAccumulator{}
+			accBySeries[seriesID] = acc
+		}
+		return acc
+	}
+
+	err := s.series.ListBulkStats(
+		ctx,
+		filterSeriesID,
+		func(ep library.EpisodeStatRow) {
+			getAcc(ep.SeriesID).addEpisode(ep.SeasonNumber, ep.Monitored, ep.AirDateUTC, ep.HasFile, now)
+		},
+		func(f library.EpisodeFileStatRow) {
+			getAcc(f.SeriesID).addFile(f.SeasonNumber, f.Size, f.ReleaseGroup)
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return accBySeries, nil
 }
 
 func (s *Server) handleGetSeries(w http.ResponseWriter, r *http.Request) {
@@ -475,6 +511,10 @@ func (s *Server) handleGetRootFolder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	if !strings.EqualFold(row.MediaType, string(domain.MediaTypeSeries)) {
+		writeError(w, http.StatusNotFound, "Root folder not found", s.redactor)
+		return
+	}
 	seriesPaths, err := s.loadSeriesPathSet(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -571,12 +611,17 @@ func (s *Server) handleDeleteRootFolder(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 		return
 	}
-	if _, err := s.store.ReadQueries().GetRootFolder(r.Context(), id); err != nil {
+	row, err := s.store.ReadQueries().GetRootFolder(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Root folder not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if !strings.EqualFold(row.MediaType, string(domain.MediaTypeSeries)) {
+		writeError(w, http.StatusNotFound, "Root folder not found", s.redactor)
 		return
 	}
 	if err := s.store.WriteQueries().DeleteRootFolder(r.Context(), id); err != nil {
@@ -1054,31 +1099,31 @@ func (s *Server) handleUpdateImportExclusion(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	ctx := r.Context()
-	if _, err := s.store.ReadQueries().GetSeriesImportExclusion(ctx, id); err != nil {
+	updated, err := s.store.WriteQueries().UpdateSeriesImportExclusion(ctx, sqlc.UpdateSeriesImportExclusionParams{
+		TvdbID: int64(req.TVDBID),
+		Title:  strings.TrimSpace(req.Title),
+		ID:     id,
+	})
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Import exclusion not found", s.redactor)
+			return
+		}
+		if isUniqueConstraintError(err) {
+			writeValidationErrors(w, http.StatusBadRequest, []ValidationFailure{{
+				PropertyName:   "tvdbId",
+				ErrorMessage:   "Import exclusion already exists for this TVDB ID",
+				AttemptedValue: req.TVDBID,
+			}}, s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
-	if err := s.store.WriteQueries().DeleteSeriesImportExclusion(ctx, id); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
-		return
-	}
-	created, err := s.store.WriteQueries().InsertSeriesImportExclusionWithID(ctx, sqlc.InsertSeriesImportExclusionWithIDParams{
-		ID:     id,
-		TvdbID: int64(req.TVDBID),
-		Title:  strings.TrimSpace(req.Title),
-	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
-		return
-	}
 	writeJSON(w, http.StatusAccepted, ImportListExclusionResource{
-		ID:     created.ID,
-		TVDBID: int(created.TvdbID),
-		Title:  created.Title,
+		ID:     updated.ID,
+		TVDBID: int(updated.TvdbID),
+		Title:  updated.Title,
 	})
 }
 

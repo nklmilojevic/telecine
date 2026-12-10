@@ -2540,6 +2540,9 @@ func (s *Service) buildImporterWithInputs(inputs importerInputs, mediaType domai
 	cfg.NamingConfig = inputs.settings.naming
 	cfg.CustomFormats = inputs.cfs
 	cfg.Clock = s.nowFn
+	if s.library != nil {
+		cfg.MovieLocker = s.library.LockMovie
+	}
 	if s.readinessAge > 0 {
 		cfg.ReadinessAge = s.readinessAge
 	}
@@ -2734,7 +2737,7 @@ func (s *Service) resolveDownloadMediaType(
 			return domain.MediaTypeMovie
 		}
 	}
-	if len(tvState.series) > 0 && matchTitleToSeries(item.Title, tvState.series) != nil {
+	if len(tvState.series) > 0 && len(matchTitleToSeriesCandidates(item.Title, tvState.series)) > 0 {
 		return domain.MediaTypeSeries
 	}
 	if len(movies) > 0 && matchTitleToMovie(item.Title, movies) != nil {

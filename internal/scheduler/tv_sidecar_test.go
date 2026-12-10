@@ -87,7 +87,7 @@ func TestTransferSidecarReconcilesBackupBeforeSameFileNoOp(t *testing.T) {
 	}
 }
 
-func TestPlanTVPendingSidecarsUsesImporterSingleVideoAssessment(t *testing.T) {
+func TestPlanTVPendingSidecarsUsesImporterAssessment(t *testing.T) {
 	ctx := context.Background()
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -112,9 +112,11 @@ func TestPlanTVPendingSidecarsUsesImporterSingleVideoAssessment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	videoDest := filepath.Join(series.Path, "Season 01", "Show - S01E01.mkv")
 	assessment := importer.EpisodeCandidateAssessment{
-		SourcePath: video, Episodes: []domain.Episode{{ID: 1, SeasonNumber: 1, EpisodeNumber: 1}},
-		EpisodeFile: domain.EpisodeFile{OriginalFilePath: filepath.Base(video)},
+		SourcePath:      video,
+		DestinationPath: videoDest,
+		Episodes:        []domain.Episode{{ID: 1, SeasonNumber: 1, EpisodeNumber: 1}},
 	}
 	naming := domain.DefaultTVNamingConfig()
 	naming.RenameEpisodes = true
@@ -124,8 +126,15 @@ func TestPlanTVPendingSidecarsUsesImporterSingleVideoAssessment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (single && (len(plan) != 1 || filepath.Base(plan[0].SourcePath) != filepath.Base(subtitle))) || (!single && len(plan) != 0) {
-			t.Fatalf("sidecar matches with importer SingleVideo=%t: %+v", single, plan)
+		if !single {
+			if len(plan) != 0 {
+				t.Fatalf("unexpected sidecar matches with importer SingleVideo=false: %+v", plan)
+			}
+			continue
+		}
+		wantSubtitle := filepath.Join(filepath.Dir(videoDest), "Show - S01E01.srt")
+		if len(plan) != 1 || plan[0].SourcePath != subtitle || plan[0].VideoDest != videoDest || plan[0].DestPath != wantSubtitle {
+			t.Fatalf("planned sidecars = %+v, want %q alongside %q", plan, wantSubtitle, videoDest)
 		}
 	}
 }

@@ -53,7 +53,7 @@ func (s *Server) handleListQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, err := s.loadEpisodeHydrationState(ctx, includeSeries || len(entries) > 0, false)
+	st, err := s.loadEpisodeHydrationState(ctx, includeSeries || len(entries) > 0, false, nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -377,7 +377,7 @@ func (s *Server) handleSeriesHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) hydrateHistoryRows(ctx context.Context, rows []sqlc.History, includeSeries, includeEpisode bool) ([]HistoryResource, error) {
-	st, err := s.loadEpisodeHydrationState(ctx, includeSeries || len(rows) > 0, false)
+	st, err := s.loadEpisodeHydrationState(ctx, includeSeries || len(rows) > 0, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -770,7 +770,7 @@ func (s *Server) handlePostCommand(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
-	w.Header().Set("Location", fmt.Sprintf("/api/v3/command/%d", cmd.ID))
+	w.Header().Set("Location", s.urlBase+fmt.Sprintf("/api/v3/command/%d", cmd.ID))
 	writeJSON(w, http.StatusCreated, cmd)
 }
 

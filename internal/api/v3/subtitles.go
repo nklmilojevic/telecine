@@ -53,6 +53,8 @@ func (s *Server) writeSubtitleErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, subtitle.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error(), s.redactor)
+	case errors.Is(err, subtitle.ErrStaleMediaFile):
+		writeError(w, http.StatusConflict, err.Error(), s.redactor)
 	case errors.Is(err, subtitle.ErrNoMediaFile), errors.Is(err, subtitle.ErrInvalidSubtitlePath), errors.Is(err, subtitle.ErrInvalidDownloadURL), errors.Is(err, subtitle.ErrProviderNotConfigured):
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 	case errors.Is(err, subtitle.ErrUnauthorized):

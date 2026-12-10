@@ -86,6 +86,11 @@ func (r *Redactor) AddSecrets(secrets ...string) {
 
 // RedactString replaces secrets, Bearer tokens, and sensitive query parameters in s.
 func (r *Redactor) RedactString(s string) string {
+	return queryParamPattern.ReplaceAllString(r.RedactStringWithoutQueryParams(s), "${1}"+redactedValue)
+}
+
+// RedactStringWithoutQueryParams scrubs registered secrets and bearer tokens without interpreting URL query syntax.
+func (r *Redactor) RedactStringWithoutQueryParams(s string) string {
 	if s == "" {
 		return ""
 	}
@@ -98,9 +103,7 @@ func (r *Redactor) RedactString(s string) string {
 			out = strings.ReplaceAll(out, secret, redactedValue)
 		}
 	}
-	out = bearerPattern.ReplaceAllString(out, "Bearer "+redactedValue)
-	out = queryParamPattern.ReplaceAllString(out, "${1}"+redactedValue)
-	return out
+	return bearerPattern.ReplaceAllString(out, "Bearer "+redactedValue)
 }
 
 // RedactError returns an error whose message has been scrubbed by RedactString.
@@ -162,7 +165,7 @@ func (h *RedactingHandler) WithGroup(name string) slog.Handler {
 }
 
 func (h *RedactingHandler) redactAttr(a slog.Attr) slog.Attr {
-	if isSensitiveKey(a.Key) {
+	if IsSensitiveKey(a.Key) {
 		return slog.String(a.Key, redactedValue)
 	}
 	return slog.Attr{
@@ -204,8 +207,9 @@ func (h *RedactingHandler) redactValue(v slog.Value) slog.Value {
 	return v
 }
 
-func isSensitiveKey(key string) bool {
-	norm := strings.ToLower(key)
+// IsSensitiveKey reports whether key names a credential-bearing field or query parameter.
+func IsSensitiveKey(key string) bool {
+	norm := strings.ToLower(strings.TrimSpace(key))
 	norm = strings.ReplaceAll(norm, "-", "")
 	norm = strings.ReplaceAll(norm, "_", "")
 	switch norm {

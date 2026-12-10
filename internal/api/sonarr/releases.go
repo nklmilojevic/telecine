@@ -145,14 +145,17 @@ func (s *Server) handleGetReleases(w http.ResponseWriter, r *http.Request) {
 		epNumPtr = &en
 	}
 
-	hub := indexer.NewHub(
+	hubOpts := []indexer.HubOption{
 		indexer.WithHubStats(s.stats),
 		indexer.WithHubClock(s.nowFn),
 		indexer.WithHubRedactor(s.redactor),
-		indexer.WithHubClientFactory(func(cfg domain.IndexerConfig, _ *domain.IndexerProxyConfig) (indexer.Client, error) {
+	}
+	if s.customIndexerFactory {
+		hubOpts = append(hubOpts, indexer.WithHubClientFactory(func(cfg domain.IndexerConfig, _ *domain.IndexerProxyConfig) (indexer.Client, error) {
 			return s.indexerFactory(cfg)
-		}),
-	)
+		}))
+	}
+	hub := indexer.NewHub(hubOpts...)
 
 	searchRes := hub.SearchTV(ctx, eligible, proxies, indexer.TVSearchQuery{
 		Title:   ser.Title,
@@ -262,22 +265,7 @@ func buildSearchEpisodeMapper(ser domain.Series, allEps []domain.Episode, epFile
 	for _, ef := range epFiles {
 		filesByID[ef.ID] = ef
 	}
-
-	targets := make([]string, 0, 2+len(ser.AlternateTitles))
-	if c := parser.CleanSeriesTitle(ser.Title); c != "" {
-		targets = append(targets, c)
-	}
-	if ser.CleanTitle != "" {
-		targets = append(targets, ser.CleanTitle)
-	}
-	for _, at := range ser.AlternateTitles {
-		if c := parser.CleanSeriesTitle(at.Title); c != "" {
-			targets = append(targets, c)
-		}
-		if at.CleanTitle != "" {
-			targets = append(targets, at.CleanTitle)
-		}
-	}
+	titleMatcher := decision.NewSeriesTitleMatcher(ser)
 
 	return func(parsed *parser.EpisodeParseResult, _ domain.ReleaseInfo, _ decision.EpisodeDecisionContext) (decision.RemoteEpisode, error) {
 		var remote decision.RemoteEpisode
@@ -288,27 +276,14 @@ func buildSearchEpisodeMapper(ser domain.Series, allEps []domain.Episode, epFile
 		remote.SeasonNumbers = parsed.SeasonNumbers
 
 		cleanParsed := parser.CleanSeriesTitle(parsed.Episode.SeriesTitle)
-		if !slices.Contains(targets, cleanParsed) {
+		if !titleMatcher.MatchesCleanTitle(cleanParsed) {
 			return remote, nil
 		}
 		serCopy := ser
 		remote.Series = &serCopy
 		remote.MappedFromSearch = true
 
-		var matched []domain.Episode
-		if parsed.Episode.FullSeason {
-			for _, ep := range allEps {
-				if slices.Contains(parsed.SeasonNumbers, ep.SeasonNumber) || ep.SeasonNumber == parsed.Episode.SeasonNumber {
-					matched = append(matched, ep)
-				}
-			}
-		} else {
-			for _, ep := range allEps {
-				if ep.SeasonNumber == parsed.Episode.SeasonNumber && slices.Contains(parsed.Episode.EpisodeNumbers, ep.EpisodeNumber) {
-					matched = append(matched, ep)
-				}
-			}
-		}
+		matched := decision.MatchParsedEpisodes(ser, allEps, parsed.Episode, parsed.SeasonNumbers)
 		remote.Episodes = matched
 
 		var existingFiles []domain.EpisodeFile
@@ -588,13 +563,7 @@ func (s *Server) resolveSeriesAndEpisodesForGrab(ctx context.Context, req Releas
 			if lerr != nil {
 				return domain.Series{}, nil, lerr
 			}
-			for i := range all {
-				if parser.CleanSeriesTitle(all[i].Title) == clean || all[i].CleanTitle == clean {
-					cp := all[i]
-					ser = &cp
-					break
-				}
-			}
+			ser = decision.MatchSeriesByCleanTitle(all, clean)
 		}
 	}
 	if err != nil {
@@ -623,15 +592,7 @@ func (s *Server) resolveSeriesAndEpisodesForGrab(ctx context.Context, req Releas
 			}
 		}
 	} else if parsed := parser.ParseEpisodeTitleDetailed(rel.Title); parsed != nil && parsed.Episode != nil {
-		for _, ep := range allEps {
-			if parsed.Episode.FullSeason {
-				if ep.SeasonNumber == parsed.Episode.SeasonNumber {
-					matched = append(matched, ep)
-				}
-			} else if ep.SeasonNumber == parsed.Episode.SeasonNumber && slices.Contains(parsed.Episode.EpisodeNumbers, ep.EpisodeNumber) {
-				matched = append(matched, ep)
-			}
-		}
+		matched = decision.MatchParsedEpisodes(*ser, allEps, parsed.Episode, parsed.SeasonNumbers)
 	}
 	return *ser, matched, nil
 }
@@ -714,33 +675,64 @@ func (s *Server) performGrab(ctx context.Context, ser domain.Series, eps []domai
 	}
 	qBytes, _ := json.Marshal(qm)
 	lBytes, _ := json.Marshal(langs)
-	dataBytes, _ := json.Marshal(map[string]string{
+	epIDs := make([]int64, 0, len(eps))
+	for _, ep := range eps {
+		if ep.ID > 0 {
+			epIDs = append(epIDs, ep.ID)
+		}
+	}
+	dataMap := map[string]string{
 		"indexer":        rel.Indexer,
 		"downloadClient": chosen.Name,
 		"guid":           rel.GUID,
-	})
+	}
+	if len(epIDs) > 0 {
+		if epBytes, merr := json.Marshal(epIDs); merr == nil {
+			dataMap["episodeIds"] = string(epBytes)
+		}
+	}
+	dataBytes, _ := json.Marshal(dataMap)
 	nowStr := formatTimeUTC(s.nowFn())
 
-	var epIDNull sql.NullInt64
-	if len(eps) > 0 {
-		epIDNull = sql.NullInt64{Int64: eps[0].ID, Valid: true}
-	}
-	_, _ = s.store.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-		SeriesID:      sql.NullInt64{Int64: ser.ID, Valid: true},
-		EpisodeID:     epIDNull,
-		SourceTitle:   rel.Title,
-		QualityJson:   string(qBytes),
-		LanguagesJson: string(lBytes),
-		EventType:     string(domain.HistoryEventGrabbed),
-		DownloadID:    dlID,
-		DataJson:      string(dataBytes),
-		Date:          nowStr,
-	})
-	for _, ep := range eps {
-		_ = s.store.WriteQueries().UpdateEpisodeGrabbed(ctx, sqlc.UpdateEpisodeGrabbedParams{
-			Grabbed: 1,
-			ID:      ep.ID,
+	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		if len(eps) > 0 {
+			for _, ep := range eps {
+				if _, herr := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+					SeriesID:      sql.NullInt64{Int64: ser.ID, Valid: true},
+					EpisodeID:     sql.NullInt64{Int64: ep.ID, Valid: true},
+					SourceTitle:   rel.Title,
+					QualityJson:   string(qBytes),
+					LanguagesJson: string(lBytes),
+					EventType:     string(domain.HistoryEventGrabbed),
+					DownloadID:    dlID,
+					DataJson:      string(dataBytes),
+					Date:          nowStr,
+				}); herr != nil {
+					return herr
+				}
+				if uerr := q.UpdateEpisodeGrabbed(ctx, sqlc.UpdateEpisodeGrabbedParams{
+					Grabbed: 1,
+					ID:      ep.ID,
+				}); uerr != nil {
+					return uerr
+				}
+			}
+			return nil
+		}
+		_, herr := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+			SeriesID:      sql.NullInt64{Int64: ser.ID, Valid: true},
+			EpisodeID:     sql.NullInt64{},
+			SourceTitle:   rel.Title,
+			QualityJson:   string(qBytes),
+			LanguagesJson: string(lBytes),
+			EventType:     string(domain.HistoryEventGrabbed),
+			DownloadID:    dlID,
+			DataJson:      string(dataBytes),
+			Date:          nowStr,
 		})
+		return herr
+	}); err != nil {
+		return fmt.Errorf("download client %q already accepted release (downloadId=%q), but recording grab history failed: %w", chosen.Name, dlID, err)
 	}
 	return nil
 }

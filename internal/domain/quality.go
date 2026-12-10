@@ -1,6 +1,9 @@
 package domain
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // QualitySource identifies the media capture or distribution source.
 type QualitySource string
@@ -13,9 +16,11 @@ const (
 	QualitySourceWorkprint QualitySource = "workprint"
 	QualitySourceDVD       QualitySource = "dvd"
 	QualitySourceTV        QualitySource = "tv"
+	QualitySourceTVRaw     QualitySource = "tvraw"
 	QualitySourceWEBDL     QualitySource = "webdl"
 	QualitySourceWEBRip    QualitySource = "webrip"
 	QualitySourceBluray    QualitySource = "bluray"
+	QualitySourceBlurayRaw QualitySource = "blurayraw"
 )
 
 var validQualitySources = map[QualitySource]int{
@@ -44,10 +49,16 @@ var qualitySourceByRadarrID = map[int]QualitySource{
 	9: QualitySourceBluray,
 }
 
-// Valid reports whether s is a recognized QualitySource.
+// Valid reports whether s is a recognized canonical Radarr QualitySource.
 func (s QualitySource) Valid() bool {
 	_, ok := validQualitySources[s]
 	return ok
+}
+
+// ValidForCustomFormat reports whether s is a recognized QualitySource for custom format
+// specifications, including Sonarr-only raw variants (tvraw, blurayraw).
+func (s QualitySource) ValidForCustomFormat() bool {
+	return s.Valid() || s == QualitySourceTVRaw || s == QualitySourceBlurayRaw
 }
 
 // RadarrID returns Radarr's numeric QualitySource enum value.
@@ -60,6 +71,76 @@ func (s QualitySource) RadarrID() (int, bool) {
 func QualitySourceFromRadarrID(id int) (QualitySource, bool) {
 	s, ok := qualitySourceByRadarrID[id]
 	return s, ok
+}
+
+// SonarrID returns Sonarr's numeric QualitySource enum value (0..7).
+func (s QualitySource) SonarrID() int {
+	switch s {
+	case QualitySourceTV:
+		return 1
+	case QualitySourceTVRaw:
+		return 2
+	case QualitySourceWEBDL:
+		return 3
+	case QualitySourceWEBRip:
+		return 4
+	case QualitySourceDVD:
+		return 5
+	case QualitySourceBluray:
+		return 6
+	case QualitySourceBlurayRaw:
+		return 7
+	default:
+		return 0
+	}
+}
+
+// QualitySourceFromSonarrID resolves Sonarr's numeric QualitySource enum value (0..7).
+func QualitySourceFromSonarrID(id int) (QualitySource, bool) {
+	switch id {
+	case 0:
+		return QualitySourceUnknown, true
+	case 1:
+		return QualitySourceTV, true
+	case 2:
+		return QualitySourceTVRaw, true
+	case 3:
+		return QualitySourceWEBDL, true
+	case 4:
+		return QualitySourceWEBRip, true
+	case 5:
+		return QualitySourceDVD, true
+	case 6:
+		return QualitySourceBluray, true
+	case 7:
+		return QualitySourceBlurayRaw, true
+	default:
+		return "", false
+	}
+}
+
+// QualitySourceFromSonarrName resolves Sonarr's string QualitySource names and raw aliases.
+func QualitySourceFromSonarrName(name string) (QualitySource, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "unknown":
+		return QualitySourceUnknown, true
+	case "television", "tv":
+		return QualitySourceTV, true
+	case "televisionraw", "tvraw":
+		return QualitySourceTVRaw, true
+	case "web", "webdl":
+		return QualitySourceWEBDL, true
+	case "webrip":
+		return QualitySourceWEBRip, true
+	case "dvd":
+		return QualitySourceDVD, true
+	case "bluray":
+		return QualitySourceBluray, true
+	case "blurayraw":
+		return QualitySourceBlurayRaw, true
+	default:
+		return "", false
+	}
 }
 
 // QualityModifier identifies special release variants such as remux or screener.

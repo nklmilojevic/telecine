@@ -1204,6 +1204,131 @@ func (s *SeriesService) SeriesStats(ctx context.Context, seriesID int64) (Series
 	return stats, nil
 }
 
+// EpisodeStatRow holds the minimal episode fields needed to compute series and season statistics.
+type EpisodeStatRow struct {
+	SeriesID     int64
+	SeasonNumber int
+	Monitored    bool
+	AirDateUTC   *time.Time
+	HasFile      bool
+}
+
+// EpisodeFileStatRow holds the minimal episode-file fields needed to compute series and season statistics.
+type EpisodeFileStatRow struct {
+	SeriesID     int64
+	SeasonNumber int
+	Size         int64
+	ReleaseGroup string
+}
+
+// ListBulkStats streams minimal episode and episode-file rows from SeriesService's backing store
+// directly to the provided visitor callbacks without retaining library-wide row slices in memory.
+// When filterSeriesID is non-nil, only rows for that series are visited.
+func (s *SeriesService) ListBulkStats(
+	ctx context.Context,
+	filterSeriesID *int64,
+	onEpisode func(EpisodeStatRow),
+	onFile func(EpisodeFileStatRow),
+) error {
+	if err := s.ensureStore(); err != nil {
+		return err
+	}
+
+	if onEpisode != nil {
+		var (
+			epRows *sql.Rows
+			err    error
+		)
+		if filterSeriesID != nil {
+			epRows, err = s.store.ReaderDB().QueryContext(ctx, `
+				SELECT series_id, season_number, monitored, air_date_utc, episode_file_id
+				FROM episodes
+				WHERE series_id = ?
+			`, *filterSeriesID)
+		} else {
+			epRows, err = s.store.ReaderDB().QueryContext(ctx, `
+				SELECT series_id, season_number, monitored, air_date_utc, episode_file_id
+				FROM episodes
+			`)
+		}
+		if err != nil {
+			return fmt.Errorf("list episode stats: %w", err)
+		}
+		for epRows.Next() {
+			var (
+				seriesID      int64
+				seasonNumber  int
+				monitored     int64
+				airDateUTC    sql.NullString
+				episodeFileID sql.NullInt64
+			)
+			if err := epRows.Scan(&seriesID, &seasonNumber, &monitored, &airDateUTC, &episodeFileID); err != nil {
+				_ = epRows.Close()
+				return fmt.Errorf("scan episode stats: %w", err)
+			}
+			onEpisode(EpisodeStatRow{
+				SeriesID:     seriesID,
+				SeasonNumber: seasonNumber,
+				Monitored:    monitored != 0,
+				AirDateUTC:   parseNullTimestamp(airDateUTC),
+				HasFile:      episodeFileID.Valid && episodeFileID.Int64 > 0,
+			})
+		}
+		iterErr := epRows.Err()
+		_ = epRows.Close()
+		if iterErr != nil {
+			return fmt.Errorf("iterate episode stats: %w", iterErr)
+		}
+	}
+
+	if onFile != nil {
+		var (
+			fileRows *sql.Rows
+			err      error
+		)
+		if filterSeriesID != nil {
+			fileRows, err = s.store.ReaderDB().QueryContext(ctx, `
+				SELECT series_id, season_number, size, release_group
+				FROM episode_files
+				WHERE series_id = ?
+			`, *filterSeriesID)
+		} else {
+			fileRows, err = s.store.ReaderDB().QueryContext(ctx, `
+				SELECT series_id, season_number, size, release_group
+				FROM episode_files
+			`)
+		}
+		if err != nil {
+			return fmt.Errorf("list episode file stats: %w", err)
+		}
+		for fileRows.Next() {
+			var (
+				seriesID     int64
+				seasonNumber int
+				size         int64
+				releaseGroup string
+			)
+			if err := fileRows.Scan(&seriesID, &seasonNumber, &size, &releaseGroup); err != nil {
+				_ = fileRows.Close()
+				return fmt.Errorf("scan episode file stats: %w", err)
+			}
+			onFile(EpisodeFileStatRow{
+				SeriesID:     seriesID,
+				SeasonNumber: seasonNumber,
+				Size:         size,
+				ReleaseGroup: releaseGroup,
+			})
+		}
+		iterErr := fileRows.Err()
+		_ = fileRows.Close()
+		if iterErr != nil {
+			return fmt.Errorf("iterate episode file stats: %w", iterErr)
+		}
+	}
+
+	return nil
+}
+
 func (s *SeriesService) hydrateSeries(ctx context.Context, row sqlc.Series) (*domain.Series, error) {
 	ser, err := seriesFromSQLC(row)
 	if err != nil {

@@ -41,6 +41,7 @@ type Config struct {
 	NamingConfig        organizer.NamingConfig
 	CustomFormats       []domain.CustomFormat
 	Clock               func() time.Time
+	MovieLocker         func(ctx context.Context, movieID int64) (func(), error)
 	TransferHooks       TransferHooks
 }
 

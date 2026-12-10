@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	_ "modernc.org/sqlite"
 )
 
@@ -116,6 +117,35 @@ func doMultipartMigration(t *testing.T, srv *Server, apiKey string, filename str
 	return rec
 }
 
+func requireMigrationKeyPersistenceBoundary(t *testing.T, srv *Server) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := srv.store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       settingKeyHost,
+		ValueJson: `{"instanceName":"Configured Host"}`,
+		UpdatedAt: "2026-12-10T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER require_keyless_host_settings
+		BEFORE UPDATE ON settings
+		WHEN NEW.key = 'host' AND COALESCE(json_extract(NEW.value_json, '$.apiKey'), '') <> ''
+		BEGIN
+			SELECT RAISE(ABORT, 'server migration must not persist the API key in host settings');
+		END;
+		CREATE TRIGGER require_durable_api_key_rotation
+		BEFORE INSERT ON settings
+		WHEN NEW.key IN ('pending_api_key_rotation', 'browser_session_generation')
+		  AND (SELECT synchronous FROM pragma_synchronous) <> 2
+		BEGIN
+			SELECT RAISE(ABORT, 'API key rotation requires synchronous=FULL');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRadarrMigrationMultipartAndPreserveAPIKey(t *testing.T) {
 	cfgDir := t.TempDir()
 	cfgPath := filepath.Join(cfgDir, "config.yaml")
@@ -132,6 +162,7 @@ func TestRadarrMigrationMultipartAndPreserveAPIKey(t *testing.T) {
 		t.Fatalf("seed config.yaml: %v", err)
 	}
 
+	requireMigrationKeyPersistenceBoundary(t, srv)
 	zipBytes := buildTestRadarrBackupZip(t, radarrKey)
 
 	// Unauthenticated request is rejected.
@@ -524,6 +555,7 @@ func TestSonarrMigrationMultipartLiveAndPreserveAPIKey(t *testing.T) {
 		t.Fatalf("seed config.yaml: %v", err)
 	}
 
+	requireMigrationKeyPersistenceBoundary(t, srv)
 	zipBytes := buildTestSonarrBackupZip(t, sonarrKey)
 
 	// Dry-run multipart upload via "file" field leaves DB and API key unchanged.
@@ -652,6 +684,7 @@ func TestProwlarrMigrationMultipartLiveAndPreserveAPIKey(t *testing.T) {
 		t.Fatalf("seed config.yaml: %v", err)
 	}
 
+	requireMigrationKeyPersistenceBoundary(t, srv)
 	zipBytes := buildTestProwlarrBackupZip(t, prowlarrKey)
 
 	// Dry-run

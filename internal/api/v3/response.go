@@ -84,21 +84,25 @@ func writeValidationErrors(w http.ResponseWriter, status int, failures []Validat
 	writeJSON(w, status, out)
 }
 
-func decodeJSON(r *http.Request, dst any) error {
+func readJSONBody(r *http.Request) ([]byte, error) {
 	if r.Body == nil {
-		return errors.New("request body is empty")
+		return nil, errors.New("request body is empty")
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
 	if err != nil {
-		return fmt.Errorf("read request body: %w", err)
+		return nil, fmt.Errorf("read request body: %w", err)
 	}
 	if int64(len(body)) > maxJSONBodyBytes {
-		return fmt.Errorf("request body exceeds %d bytes", maxJSONBodyBytes)
+		return nil, fmt.Errorf("request body exceeds %d bytes", maxJSONBodyBytes)
 	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return errors.New("request body is empty")
+		return nil, errors.New("request body is empty")
 	}
+	return trimmed, nil
+}
+
+func unmarshalStrictJSON(trimmed []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid JSON: %w", err)
@@ -107,6 +111,14 @@ func decodeJSON(r *http.Request, dst any) error {
 		return errors.New("unexpected trailing tokens after JSON value")
 	}
 	return nil
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	trimmed, err := readJSONBody(r)
+	if err != nil {
+		return err
+	}
+	return unmarshalStrictJSON(trimmed, dst)
 }
 
 func parseIDParam(r *http.Request, name string) (int64, error) {
@@ -176,8 +188,7 @@ func paginateSlice[T any](items []T, p PagingParams) PagingResource[T] {
 	page := max(1, p.Page)
 	pageSize := max(1, p.PageSize)
 	total := len(items)
-	start := (page - 1) * pageSize
-	if start >= total {
+	if total == 0 || page-1 > (total-1)/pageSize {
 		return PagingResource[T]{
 			Page:          page,
 			PageSize:      pageSize,
@@ -187,6 +198,7 @@ func paginateSlice[T any](items []T, p PagingParams) PagingResource[T] {
 			Records:       []T{},
 		}
 	}
+	start := (page - 1) * pageSize
 	end := min(start+pageSize, total)
 	recs := make([]T, end-start)
 	copy(recs, items[start:end])

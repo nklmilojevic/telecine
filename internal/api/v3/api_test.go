@@ -14,11 +14,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -1942,20 +1940,6 @@ func TestHistoryPaginationSlicesBeforeHydration(t *testing.T) {
 	}
 }
 
-func requireTestSymlink(t *testing.T, target, link string) {
-	t.Helper()
-	err := os.Symlink(target, link)
-	if err == nil {
-		return
-	}
-	const windowsPrivilegeNotHeld = syscall.Errno(1314)
-	if errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) ||
-		(runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld)) {
-		t.Skipf("symlink unavailable: %v", err)
-	}
-	t.Fatalf("create symlink %q: %v", link, err)
-}
-
 func TestMoveFilesRejectsSymlinkedDestinationParent(t *testing.T) {
 	h := newAPITestHarness(t)
 	ctx := context.Background()
@@ -2001,7 +1985,9 @@ func TestMoveFilesRejectsSymlinkedDestinationParent(t *testing.T) {
 		t.Fatalf("mkdir outsideDir: %v", err)
 	}
 	symlinkParent := filepath.Join(h.rootDir, "symlink-parent")
-	requireTestSymlink(t, outsideDir, symlinkParent)
+	if err := os.Symlink(outsideDir, symlinkParent); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
 
 	escapedDest := filepath.Join(symlinkParent, "Inception (2010)")
 	movie.Path = escapedDest
@@ -2016,6 +2002,34 @@ func TestMoveFilesRejectsSymlinkedDestinationParent(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outsideDir, "Inception (2010)")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no directory created/moved inside %q, stat err=%v", outsideDir, err)
+	}
+
+	// Also verify updateMovieWithOptionalMove refuses an out-of-root oldPath via source containment
+	// (persist outsideOld into the DB first so the stale-path guard passes and ValidateMovieMove runs).
+	validDest := filepath.Join(h.rootDir, "Inception Safe (2010)")
+	outsideOld := filepath.Join(outsideDir, "Preexisting")
+	if err := os.MkdirAll(outsideOld, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.WriterDB().ExecContext(ctx, `UPDATE movies SET path = ? WHERE id = ?`, outsideOld, movie.ID); err != nil {
+		t.Fatalf("set movie path to outsideOld: %v", err)
+	}
+	_, _, moveErr := h.srv.updateMovieWithOptionalMove(ctx, outsideOld, domain.Movie{
+		ID:               movie.ID,
+		TMDBID:           movie.TMDBID,
+		Title:            movie.Title,
+		RootFolderPath:   h.rootDir,
+		Path:             validDest,
+		QualityProfileID: movie.QualityProfileID,
+	}, true)
+	if moveErr == nil {
+		t.Fatalf("expected updateMovieWithOptionalMove to reject out-of-root oldPath %q", outsideOld)
+	}
+	if errors.Is(moveErr, library.ErrMoviePathConflict) {
+		t.Fatalf("expected source containment error, got stale-path conflict: %v", moveErr)
+	}
+	if !errors.Is(moveErr, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("expected ErrPathOutsideAllowedRoot for out-of-root oldPath %q, got: %v", outsideOld, moveErr)
 	}
 }
 

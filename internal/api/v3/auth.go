@@ -29,6 +29,12 @@ type AuthState struct {
 	PasswordHash string
 }
 
+type credentialSnapshot struct {
+	AuthState
+	apiKey            string
+	sessionGeneration string
+}
+
 type authStatusResponse struct {
 	Authenticated  bool   `json:"authenticated"`
 	HasCredentials bool   `json:"hasCredentials"`
@@ -64,13 +70,7 @@ func (s *Server) registerAuthRoutes() {
 
 // CurrentAuthState returns the live authentication configuration in a concurrency-safe manner.
 func (s *Server) CurrentAuthState() AuthState {
-	s.authMu.RLock()
-	defer s.authMu.RUnlock()
-	return AuthState{
-		Method:       s.authMethod,
-		Username:     s.authUsername,
-		PasswordHash: s.authPasswordHash,
-	}
+	return s.liveCredentials().AuthState
 }
 
 func (s *Server) setAuthState(method, username, passwordHash string) {
@@ -90,41 +90,119 @@ func (s *Server) setAuthState(method, username, passwordHash string) {
 	}
 }
 
+func (s *Server) liveCredentials() credentialSnapshot {
+	s.authMu.RLock()
+	defer s.authMu.RUnlock()
+	s.apiKeyMu.RLock()
+	defer s.apiKeyMu.RUnlock()
+	return credentialSnapshot{
+		AuthState: AuthState{
+			Method:       s.authMethod,
+			Username:     s.authUsername,
+			PasswordHash: s.authPasswordHash,
+		},
+		apiKey:            s.apiKey,
+		sessionGeneration: s.sessionGeneration,
+	}
+}
+
 // ValidateBrowserSession reports whether r is authorized by auth_method ("none" or "external")
 // or by a valid signed telecine_session cookie.
 func (s *Server) ValidateBrowserSession(r *http.Request) bool {
+	return s.validBrowserSession(r, s.liveCredentials())
+}
+
+func (s *Server) validBrowserSession(r *http.Request, state credentialSnapshot) bool {
 	if r == nil {
 		return false
 	}
-	state := s.CurrentAuthState()
 	if state.Method == config.AuthMethodNone || state.Method == config.AuthMethodExternal {
 		return true
 	}
-	if state.Username == "" || state.PasswordHash == "" {
-		return false
-	}
-	cookie, err := r.Cookie(config.SessionCookieName)
-	if err != nil || cookie == nil || cookie.Value == "" {
-		return false
-	}
-	secret := config.SessionSecret(s.currentAPIKey(), state.PasswordHash)
-	return config.VerifySessionToken(cookie.Value, state.Username, secret, s.nowFn())
+	_, ok := s.browserSessionExpiry(r, state)
+	return ok
 }
 
-func (s *Server) isRequestAuthenticated(r *http.Request) bool {
-	if config.VerifyAPIKey(extractAPIKey(r), s.currentAPIKey()) {
+func (s *Server) browserSessionExpiry(r *http.Request, state credentialSnapshot) (time.Time, bool) {
+	if state.Username == "" || state.PasswordHash == "" {
+		return time.Time{}, false
+	}
+	cookie, err := r.Cookie(config.SessionCookieName)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return config.VerifySessionTokenExpiry(cookie.Value, state.Username, state.sessionSecret(), s.nowFn())
+}
+
+func (state credentialSnapshot) sessionSecret() string {
+	base := config.SessionSecret(state.apiKey, state.PasswordHash)
+	if base == "" || state.sessionGeneration == "" {
+		return base
+	}
+	return base + ":" + state.sessionGeneration
+}
+
+func (s *Server) requestAuthorized(r *http.Request, state credentialSnapshot) bool {
+	if r == nil {
+		return false
+	}
+	if config.VerifyAPIKey(extractAPIKey(r), state.apiKey) {
 		return true
 	}
 	if s.sessionValidator != nil {
 		return s.sessionValidator(r)
 	}
-	return s.ValidateBrowserSession(r)
+	return s.validBrowserSession(r, state)
+}
+
+func (s *Server) isRequestAuthenticated(r *http.Request) bool {
+	return s.requestAuthorized(r, s.liveCredentials())
+}
+
+func (s *Server) authorizedCredentials(r *http.Request) (credentialSnapshot, bool) {
+	state := s.liveCredentials()
+	if !s.requestAuthorized(r, state) {
+		return credentialSnapshot{}, false
+	}
+	return state, true
+}
+
+// AuthorizedAPIKey returns the API key from the same snapshot that authorizes r.
+func (s *Server) AuthorizedAPIKey(r *http.Request) (string, bool) {
+	state, ok := s.authorizedCredentials(r)
+	return state.apiKey, ok
+}
+
+func (s *Server) withCredentialWrite(r *http.Request, write func(credentialSnapshot)) bool {
+	s.authWriteMu.Lock()
+	defer s.authWriteMu.Unlock()
+	state, ok := s.authorizedCredentials(r)
+	if !ok {
+		return false
+	}
+	write(state)
+	return true
+}
+
+// WithAuthorizedAPIKeyWrite reauthorizes r and holds the credential write lock through write.
+func (s *Server) WithAuthorizedAPIKeyWrite(r *http.Request, write func(string)) bool {
+	return s.withCredentialWrite(r, func(state credentialSnapshot) { write(state.apiKey) })
+}
+
+func (s *Server) saveAuthCredentials(state AuthState) error {
+	if s.configPath != "" {
+		if err := config.SaveAuthCredentials(s.configPath, state.Username, state.PasswordHash, state.Method); err != nil {
+			return err
+		}
+	}
+	s.setAuthState(state.Method, state.Username, state.PasswordHash)
+	return nil
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
-	state := s.CurrentAuthState()
+	state := s.liveCredentials()
 	hasCreds := state.Username != "" && state.PasswordHash != ""
-	authenticated := s.isRequestAuthenticated(r)
+	authenticated := s.requestAuthorized(r, state)
 	username := ""
 	if authenticated {
 		username = state.Username
@@ -157,8 +235,12 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	s.authWriteMu.Lock()
 	defer s.authWriteMu.Unlock()
 
-	cur := s.CurrentAuthState()
-	if cur.Username != "" && cur.PasswordHash != "" {
+	state := s.liveCredentials()
+	if state.Method != config.AuthMethodForms {
+		writeError(w, http.StatusConflict, "Initial setup is only available when forms authentication is enabled", s.redactor)
+		return
+	}
+	if state.Username != "" && state.PasswordHash != "" {
 		writeError(w, http.StatusConflict, "Account is already configured", s.redactor)
 		return
 	}
@@ -169,15 +251,13 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.configPath != "" {
-		if err := config.SaveAuthCredentials(s.configPath, username, hash, config.AuthMethodForms); err != nil {
-			writeError(w, http.StatusInternalServerError, "Failed to persist credentials", s.redactor)
-			return
-		}
+	state.Username, state.PasswordHash = username, hash
+	if err := s.saveAuthCredentials(state.AuthState); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to persist credentials", s.redactor)
+		return
 	}
-	s.setAuthState(config.AuthMethodForms, username, hash)
 
-	s.setSessionCookie(w, r, username, hash, req.RememberMe)
+	s.setSessionCookie(w, r, state, req.RememberMe)
 	writeJSON(w, http.StatusOK, authStatusResponse{
 		Authenticated:  true,
 		HasCredentials: true,
@@ -201,7 +281,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	username := strings.TrimSpace(req.Username)
-	state := s.CurrentAuthState()
+	state := s.liveCredentials()
 	hasCreds := state.Username != "" && state.PasswordHash != ""
 
 	userMatch := subtle.ConstantTimeCompare([]byte(username), []byte(state.Username)) == 1
@@ -218,7 +298,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if s.loginLimiter != nil {
 		s.loginLimiter.reset(ip)
 	}
-	s.setSessionCookie(w, r, state.Username, state.PasswordHash, req.RememberMe)
+	s.setSessionCookie(w, r, state, req.RememberMe)
 	writeJSON(w, http.StatusOK, authStatusResponse{
 		Authenticated:  true,
 		HasCredentials: true,
@@ -250,11 +330,15 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	s.authWriteMu.Lock()
-	defer s.authWriteMu.Unlock()
+	if !s.withCredentialWrite(r, func(state credentialSnapshot) {
+		s.updateAuthCredentials(w, r, req, state)
+	}) {
+		writeError(w, http.StatusUnauthorized, "Unauthorized", s.redactor)
+	}
+}
 
-	cur := s.CurrentAuthState()
-	nextMethod := cur.Method
+func (s *Server) updateAuthCredentials(w http.ResponseWriter, r *http.Request, req authCredentialsRequest, state credentialSnapshot) {
+	nextMethod := state.Method
 	if req.AuthMethod != nil {
 		norm, ok := config.NormalizeAuthMethod(*req.AuthMethod)
 		if !ok {
@@ -264,7 +348,7 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 		nextMethod = norm
 	}
 
-	nextUsername := cur.Username
+	nextUsername := state.Username
 	if req.Username != nil {
 		trimmed := strings.TrimSpace(*req.Username)
 		if trimmed == "" {
@@ -283,7 +367,7 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	nextHash := cur.PasswordHash
+	nextHash := state.PasswordHash
 	if req.Password != nil && *req.Password != "" {
 		if err := validateNewPassword(*req.Password); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
@@ -302,16 +386,14 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if s.configPath != "" {
-		if err := config.SaveAuthCredentials(s.configPath, nextUsername, nextHash, nextMethod); err != nil {
-			writeError(w, http.StatusInternalServerError, "Failed to persist credentials", s.redactor)
-			return
-		}
+	state.AuthState = AuthState{Method: nextMethod, Username: nextUsername, PasswordHash: nextHash}
+	if err := s.saveAuthCredentials(state.AuthState); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to persist credentials", s.redactor)
+		return
 	}
-	s.setAuthState(nextMethod, nextUsername, nextHash)
 
 	if _, err := r.Cookie(config.SessionCookieName); err == nil && nextUsername != "" && nextHash != "" {
-		s.setSessionCookie(w, r, nextUsername, nextHash, false)
+		s.setSessionCookie(w, r, state, false)
 	}
 
 	writeJSON(w, http.StatusOK, authStatusResponse{
@@ -322,20 +404,28 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, username, passwordHash string, rememberMe bool) {
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, state credentialSnapshot, rememberMe bool) {
 	dur := sessionDurationDefault
 	if rememberMe {
 		dur = sessionDurationRemember
 	}
-	expiresAt := s.nowFn().UTC().Add(dur)
-	secret := config.SessionSecret(s.currentAPIKey(), passwordHash)
-	token := config.SignSessionToken(username, secret, expiresAt)
+	s.setSessionCookieWithExpiry(w, r, state, s.nowFn().UTC().Add(dur))
+}
+
+func (s *Server) setSessionCookieWithExpiry(w http.ResponseWriter, r *http.Request, state credentialSnapshot, expiresAt time.Time) {
+	now := s.nowFn().UTC()
+	exp := expiresAt.UTC()
+	remaining := exp.Unix() - now.Unix()
+	if remaining <= 0 {
+		return
+	}
+	token := config.SignSessionToken(state.Username, state.sessionSecret(), exp)
 	http.SetCookie(w, &http.Cookie{
 		Name:     config.SessionCookieName,
 		Value:    token,
 		Path:     "/",
-		Expires:  expiresAt,
-		MaxAge:   int(dur.Seconds()),
+		Expires:  exp,
+		MaxAge:   int(remaining),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		Secure:   isHTTPSRequest(r),

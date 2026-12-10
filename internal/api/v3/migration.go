@@ -2,8 +2,6 @@ package v3
 
 import (
 	"archive/zip"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -118,6 +116,14 @@ func (s *Server) handleRadarrMigration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !opts.DryRun && opts.PreserveAPIKey && s.isAPIKeyManagedByEnv() {
+		writeError(w, http.StatusConflict, errAPIKeyManagedByEnv.Error(), s.redactor)
+		return
+	}
+
+	// The importer reports the extracted key even when it is not asked to persist it.
+	preserveAPIKey := opts.PreserveAPIKey
+	opts.PreserveAPIKey = false
 	report, err := radarrimport.Import(r.Context(), s.store, opts)
 	if err != nil {
 		status := classifyMigrationError(err)
@@ -126,10 +132,11 @@ func (s *Server) handleRadarrMigration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := RadarrMigrationResponse{Report: report}
-	if !opts.DryRun && opts.PreserveAPIKey && report.PreservedAPIKey && report.ExtractedAPIKey != "" {
-		newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey, true)
+	resp.PreservedAPIKey = preserveAPIKey && report.ExtractedAPIKey != ""
+	if !opts.DryRun && resp.PreservedAPIKey {
+		newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			s.writeAPIKeyActivationError(w, err)
 			return
 		}
 		resp.NewAPIKey = newKey
@@ -149,18 +156,19 @@ func (s *Server) handleSonarrMigration(w http.ResponseWriter, r *http.Request) {
 		writeError(w, parseStatus, redactWithExtra(s.redactor, parseErrMsg, extraSecrets...), nil)
 		return
 	}
+	if !req.DryRun && req.PreserveAPIKey && s.isAPIKeyManagedByEnv() {
+		writeError(w, http.StatusConflict, errAPIKeyManagedByEnv.Error(), s.redactor)
+		return
+	}
 
-	targetCfgPath := s.existingConfigPath()
 	report, err := sonarrimport.Run(r.Context(), sonarrimport.Options{
-		BackupZip:        req.BackupZipPath,
-		FromURL:          req.FromURL,
-		FromAPIKey:       req.FromAPIKey,
-		TargetStore:      s.store,
-		TargetDB:         s.cfg.DBPath,
-		TargetConfigPath: targetCfgPath,
-		PreserveAPIKey:   req.PreserveAPIKey,
-		DryRun:           req.DryRun,
-		Redactor:         s.redactor,
+		BackupZip:   req.BackupZipPath,
+		FromURL:     req.FromURL,
+		FromAPIKey:  req.FromAPIKey,
+		TargetStore: s.store,
+		TargetDB:    s.cfg.DBPath,
+		DryRun:      req.DryRun,
+		Redactor:    s.redactor,
 	})
 	if err != nil {
 		status := classifyMigrationError(err)
@@ -169,13 +177,18 @@ func (s *Server) handleSonarrMigration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := SonarrMigrationResponse{Report: *report}
-	if !req.DryRun && req.PreserveAPIKey && report.APIKeyPreserved && report.ExtractedAPIKey != "" {
-		newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey, targetCfgPath == "")
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
-			return
+	if req.PreserveAPIKey {
+		if strings.TrimSpace(report.ExtractedAPIKey) == "" {
+			resp.Warnings = append(resp.Warnings, "PreserveAPIKey was set, but no Sonarr ApiKey was found in config.xml or live host config")
+		} else if !req.DryRun {
+			newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey)
+			if err != nil {
+				s.writeAPIKeyActivationError(w, err)
+				return
+			}
+			resp.NewAPIKey = newKey
+			resp.APIKeyPreserved = true
 		}
-		resp.NewAPIKey = newKey
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -192,18 +205,19 @@ func (s *Server) handleProwlarrMigration(w http.ResponseWriter, r *http.Request)
 		writeError(w, parseStatus, redactWithExtra(s.redactor, parseErrMsg, extraSecrets...), nil)
 		return
 	}
+	if !req.DryRun && req.PreserveAPIKey && s.isAPIKeyManagedByEnv() {
+		writeError(w, http.StatusConflict, errAPIKeyManagedByEnv.Error(), s.redactor)
+		return
+	}
 
-	targetCfgPath := s.existingConfigPath()
 	report, err := prowlarrimport.Run(r.Context(), prowlarrimport.Options{
-		BackupZip:        req.BackupZipPath,
-		FromURL:          req.FromURL,
-		FromAPIKey:       req.FromAPIKey,
-		TargetStore:      s.store,
-		TargetDB:         s.cfg.DBPath,
-		TargetConfigPath: targetCfgPath,
-		PreserveAPIKey:   req.PreserveAPIKey,
-		DryRun:           req.DryRun,
-		Redactor:         s.redactor,
+		BackupZip:   req.BackupZipPath,
+		FromURL:     req.FromURL,
+		FromAPIKey:  req.FromAPIKey,
+		TargetStore: s.store,
+		TargetDB:    s.cfg.DBPath,
+		DryRun:      req.DryRun,
+		Redactor:    s.redactor,
 	})
 	if err != nil {
 		status := classifyMigrationError(err)
@@ -212,13 +226,14 @@ func (s *Server) handleProwlarrMigration(w http.ResponseWriter, r *http.Request)
 	}
 
 	resp := ProwlarrMigrationResponse{Report: *report}
-	if !req.DryRun && req.PreserveAPIKey && report.APIKeyPreserved && report.ExtractedAPIKey != "" {
-		newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey, targetCfgPath == "")
+	if !req.DryRun && req.PreserveAPIKey && report.ExtractedAPIKey != "" {
+		newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			s.writeAPIKeyActivationError(w, err)
 			return
 		}
 		resp.NewAPIKey = newKey
+		resp.APIKeyPreserved = true
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -260,34 +275,39 @@ func (s *Server) handleBazarrMigration(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
-func (s *Server) existingConfigPath() string {
-	if s.configPath == "" {
-		return ""
+var (
+	errAPIKeyManagedByEnv           = errors.New("API key is managed by TELECINE_API_KEY; update TELECINE_API_KEY and restart instead")
+	errAPIKeyActivationUnauthorized = errors.New("unauthorized")
+)
+
+func (s *Server) writeAPIKeyActivationError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, errAPIKeyActivationUnauthorized):
+		status = http.StatusUnauthorized
+	case errors.Is(err, errAPIKeyManagedByEnv):
+		status = http.StatusConflict
 	}
-	if _, err := os.Stat(s.configPath); err == nil {
-		return s.configPath
-	}
-	return ""
+	writeError(w, status, err.Error(), s.redactor)
 }
 
-func (s *Server) activatePreservedAPIKey(w http.ResponseWriter, r *http.Request, extractedKey string, saveConfig bool) (string, error) {
-	hadBrowserSession := s.ValidateBrowserSession(r)
-	if saveConfig && s.configPath != "" {
-		if err := config.SaveAPIKey(s.configPath, *s.cfg, extractedKey); err != nil {
-			return "", fmt.Errorf("persist preserved api key: %w", err)
+func (s *Server) activatePreservedAPIKey(w http.ResponseWriter, r *http.Request, extractedKey string) (string, error) {
+	trimmedKey := strings.TrimSpace(extractedKey)
+	var err error
+	if !s.withCredentialWrite(r, func(state credentialSnapshot) {
+		switch {
+		case s.isAPIKeyManagedByEnv():
+			err = errAPIKeyManagedByEnv
+		case trimmedKey != state.apiKey:
+			err = s.rotateAPIKey(w, r, state, trimmedKey, nil)
 		}
+	}) {
+		return "", errAPIKeyActivationUnauthorized
 	}
-	if err := s.syncStoredHostAPIKey(r, extractedKey); err != nil {
-		return "", fmt.Errorf("update host setting api key: %w", err)
+	if err != nil {
+		return "", err
 	}
-	s.setAPIKey(extractedKey)
-	if hadBrowserSession && w != nil {
-		state := s.CurrentAuthState()
-		if state.Username != "" && state.PasswordHash != "" {
-			s.setSessionCookie(w, r, state.Username, state.PasswordHash, true)
-		}
-	}
-	return extractedKey, nil
+	return trimmedKey, nil
 }
 
 func (s *Server) parseAppMigrationRequest(w http.ResponseWriter, r *http.Request) (appMigrationRequest, string, []string, int, string) {
@@ -687,25 +707,6 @@ func parseRadarrJSONRequest(r *http.Request) (radarrimport.Options, int, string)
 		IncludeHistory: req.IncludeHistory,
 		PreserveAPIKey: req.PreserveAPIKey,
 	}, 0, ""
-}
-
-func (s *Server) syncStoredHostAPIKey(r *http.Request, newAPIKey string) error {
-	row, err := s.store.ReadQueries().GetSetting(r.Context(), settingKeyHost)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	if strings.TrimSpace(row.ValueJson) == "" {
-		return nil
-	}
-	var hostCfg HostConfigResource
-	if err := json.Unmarshal([]byte(row.ValueJson), &hostCfg); err != nil {
-		return err
-	}
-	hostCfg.APIKey = newAPIKey
-	return s.saveSettingJSON(r.Context(), settingKeyHost, hostCfg)
 }
 
 func readFormFieldString(r io.Reader, limit int64) (string, error) {

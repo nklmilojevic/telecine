@@ -8,6 +8,7 @@ package sqlc
 import (
 	"context"
 	"database/sql"
+	"strings"
 )
 
 const addSeriesAltTitle = `-- name: AddSeriesAltTitle :one
@@ -76,6 +77,86 @@ DELETE FROM series_tags WHERE series_id = ?
 func (q *Queries) ClearSeriesTags(ctx context.Context, seriesID int64) error {
 	_, err := q.db.ExecContext(ctx, clearSeriesTags, seriesID)
 	return err
+}
+
+const countEpisodesByFile = `-- name: CountEpisodesByFile :many
+SELECT episode_file_id, COUNT(*) AS episode_count
+FROM episodes
+WHERE episode_file_id IS NOT NULL
+GROUP BY episode_file_id
+`
+
+type CountEpisodesByFileRow struct {
+	EpisodeFileID sql.NullInt64 `json:"episode_file_id"`
+	EpisodeCount  int64         `json:"episode_count"`
+}
+
+func (q *Queries) CountEpisodesByFile(ctx context.Context) ([]CountEpisodesByFileRow, error) {
+	rows, err := q.db.QueryContext(ctx, countEpisodesByFile)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountEpisodesByFileRow{}
+	for rows.Next() {
+		var i CountEpisodesByFileRow
+		if err := rows.Scan(&i.EpisodeFileID, &i.EpisodeCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const countEpisodesByFileIDs = `-- name: CountEpisodesByFileIDs :many
+SELECT episode_file_id, COUNT(*) AS episode_count
+FROM episodes
+WHERE episode_file_id IN (/*SLICE:file_ids*/?)
+GROUP BY episode_file_id
+`
+
+type CountEpisodesByFileIDsRow struct {
+	EpisodeFileID sql.NullInt64 `json:"episode_file_id"`
+	EpisodeCount  int64         `json:"episode_count"`
+}
+
+func (q *Queries) CountEpisodesByFileIDs(ctx context.Context, fileIds []sql.NullInt64) ([]CountEpisodesByFileIDsRow, error) {
+	query := countEpisodesByFileIDs
+	var queryParams []interface{}
+	if len(fileIds) > 0 {
+		for _, v := range fileIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:file_ids*/?", strings.Repeat(",?", len(fileIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:file_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountEpisodesByFileIDsRow{}
+	for rows.Next() {
+		var i CountEpisodesByFileIDsRow
+		if err := rows.Scan(&i.EpisodeFileID, &i.EpisodeCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const countMissingEpisodes = `-- name: CountMissingEpisodes :one
@@ -2654,6 +2735,26 @@ func (q *Queries) UpdateSeries(ctx context.Context, arg UpdateSeriesParams) (Ser
 		&i.LastInfoSync,
 		&i.SubtitleProfileID,
 	)
+	return i, err
+}
+
+const updateSeriesImportExclusion = `-- name: UpdateSeriesImportExclusion :one
+UPDATE series_import_exclusions
+SET tvdb_id = ?, title = ?
+WHERE id = ?
+RETURNING id, tvdb_id, title
+`
+
+type UpdateSeriesImportExclusionParams struct {
+	TvdbID int64  `json:"tvdb_id"`
+	Title  string `json:"title"`
+	ID     int64  `json:"id"`
+}
+
+func (q *Queries) UpdateSeriesImportExclusion(ctx context.Context, arg UpdateSeriesImportExclusionParams) (SeriesImportExclusion, error) {
+	row := q.db.QueryRowContext(ctx, updateSeriesImportExclusion, arg.TvdbID, arg.Title, arg.ID)
+	var i SeriesImportExclusion
+	err := row.Scan(&i.ID, &i.TvdbID, &i.Title)
 	return i, err
 }
 

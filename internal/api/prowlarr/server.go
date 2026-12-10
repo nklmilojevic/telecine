@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	defaultVersion      = "1.32.2.4987"
-	defaultInstanceName = "Telecine"
-	defaultSearchTTL    = 30 * time.Minute
-	maskedSecretValue   = "********"
+	defaultVersion        = "1.32.2.4987"
+	defaultInstanceName   = "Telecine"
+	defaultSearchTTL      = 30 * time.Minute
+	defaultSearchCacheMax = 2048
+	maskedSecretValue     = "********"
 )
 
 // SearchGrabRequest is the body sent to POST /api/v1/search to grab a release.
@@ -89,7 +90,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("prowlarr server requires a store")
 	}
 
-	urlBase := normalizeURLBase(cfg.URLBase)
+	urlBase := config.NormalizeURLBase(cfg.URLBase)
 	version := strings.TrimSpace(cfg.Version)
 	if version == "" {
 		version = defaultVersion
@@ -113,7 +114,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	nowFn := cfg.Now
 	if nowFn == nil {
-		nowFn = func() time.Time { return time.Now().UTC() }
+		nowFn = time.Now
 	}
 	startTime := cfg.StartTime
 	if startTime.IsZero() {
@@ -166,9 +167,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if s.indexerClientFactory == nil {
 		s.indexerClientFactory = defaultIndexerClientFactory(redactor, nowFn)
 	}
-	if s.grabRelease == nil {
-		s.grabRelease = s.defaultGrabRelease
-	}
 
 	s.registerRoutes()
 	s.handler = s.buildHandler()
@@ -204,33 +202,29 @@ func (s *Server) currentAPIKey() string {
 	return s.apiKey
 }
 
-func normalizeURLBase(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "/" {
-		return ""
-	}
-	if !strings.HasPrefix(trimmed, "/") {
-		trimmed = "/" + trimmed
-	}
-	return strings.TrimRight(trimmed, "/")
-}
-
 type cachedSearchEntry struct {
+	key        string
 	release    domain.ReleaseInfo
 	categories []int
 	storedAt   time.Time
+	prev       *cachedSearchEntry
+	next       *cachedSearchEntry
 }
 
 type searchCache struct {
 	mu      sync.Mutex
 	now     func() time.Time
-	entries map[string]cachedSearchEntry
+	maxSize int
+	head    *cachedSearchEntry // oldest
+	tail    *cachedSearchEntry // newest
+	entries map[string]*cachedSearchEntry
 }
 
 func newSearchCache(now func() time.Time) *searchCache {
 	return &searchCache{
 		now:     now,
-		entries: make(map[string]cachedSearchEntry),
+		maxSize: defaultSearchCacheMax,
+		entries: make(map[string]*cachedSearchEntry),
 	}
 }
 
@@ -238,28 +232,89 @@ func cacheKey(indexerID int64, guid string) string {
 	return fmt.Sprintf("%d::%s", indexerID, guid)
 }
 
-func (c *searchCache) put(parsed []indexer.ParsedRelease) {
+func (c *searchCache) unlinkLocked(e *cachedSearchEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		c.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (c *searchCache) pushBackLocked(e *cachedSearchEntry) {
+	e.prev = c.tail
+	e.next = nil
+	if c.tail != nil {
+		c.tail.next = e
+	} else {
+		c.head = e
+	}
+	c.tail = e
+}
+
+func (c *searchCache) removeLocked(e *cachedSearchEntry) {
+	c.unlinkLocked(e)
+	delete(c.entries, e.key)
+}
+
+func (c *searchCache) put(parsed []indexer.ParsedRelease) []indexer.ParsedRelease {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	now := c.now()
-	for k, e := range c.entries {
-		if now.Sub(e.storedAt) > defaultSearchTTL {
-			delete(c.entries, k)
-		}
+	for c.head != nil && now.Sub(c.head.storedAt) > defaultSearchTTL {
+		c.removeLocked(c.head)
 	}
+
+	capHint := len(parsed)
+	if c.maxSize > 0 {
+		capHint = min(len(parsed), c.maxSize)
+	}
+	kept := make([]indexer.ParsedRelease, 0, capHint)
+	batchKeys := make(map[string]struct{}, capHint)
+
 	for _, p := range parsed {
-		if p.Release.GUID == "" {
+		if strings.TrimSpace(p.Release.GUID) == "" {
 			continue
 		}
+		key := cacheKey(p.Release.IndexerID, p.Release.GUID)
+		if _, inBatch := batchKeys[key]; inBatch {
+			continue
+		}
+		if c.maxSize > 0 && len(kept) >= c.maxSize {
+			break
+		}
+		batchKeys[key] = struct{}{}
+		kept = append(kept, p)
 		cats := make([]int, len(p.Attrs.Categories))
 		copy(cats, p.Attrs.Categories)
-		c.entries[cacheKey(p.Release.IndexerID, p.Release.GUID)] = cachedSearchEntry{
+		if entry, exists := c.entries[key]; exists {
+			entry.release = p.Release
+			entry.categories = cats
+			entry.storedAt = now
+			c.unlinkLocked(entry)
+			c.pushBackLocked(entry)
+			continue
+		}
+		for c.maxSize > 0 && len(c.entries) >= c.maxSize && c.head != nil {
+			c.removeLocked(c.head)
+		}
+		entry := &cachedSearchEntry{
+			key:        key,
 			release:    p.Release,
 			categories: cats,
 			storedAt:   now,
 		}
+		c.pushBackLocked(entry)
+		c.entries[key] = entry
 	}
+	return kept
 }
 
 func (c *searchCache) get(indexerID int64, guid string) (cachedSearchEntry, bool) {
@@ -271,8 +326,8 @@ func (c *searchCache) get(indexerID int64, guid string) (cachedSearchEntry, bool
 		return cachedSearchEntry{}, false
 	}
 	if c.now().Sub(entry.storedAt) > defaultSearchTTL {
-		delete(c.entries, cacheKey(indexerID, guid))
+		c.removeLocked(entry)
 		return cachedSearchEntry{}, false
 	}
-	return entry, true
+	return *entry, true
 }

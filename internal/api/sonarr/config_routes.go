@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -426,7 +428,6 @@ func (s *Server) defaultHostConfig() HostConfigResource {
 		LogSizeLimit:              1,
 		ConsoleLogLevel:           logLevel,
 		Branch:                    "main",
-		APIKey:                    s.currentAPIKey(),
 		URLBase:                   s.urlBase,
 		InstanceName:              defaultInstanceName,
 		UpdateAutomatically:       false,
@@ -461,9 +462,7 @@ func (s *Server) currentHostConfig(ctx context.Context) (HostConfigResource, err
 	if strings.TrimSpace(cfg.InstanceName) == "" {
 		cfg.InstanceName = defaultInstanceName
 	}
-	if strings.TrimSpace(cfg.APIKey) == "" {
-		cfg.APIKey = s.currentAPIKey()
-	}
+	cfg.APIKey = ""
 	normalizeHostEnums(&cfg)
 	return cfg, nil
 }
@@ -515,12 +514,26 @@ func maskHostSecrets(cfg HostConfigResource) HostConfigResource {
 	return cfg
 }
 
+func (s *Server) authorizedHostAPIKey(r *http.Request) (string, bool) {
+	if s.hostCredentials != nil {
+		return s.hostCredentials.AuthorizedAPIKey(r)
+	}
+	apiKey := s.currentAPIKey()
+	return apiKey, config.VerifyAPIKey(extractAPIKey(r), apiKey) || (s.sessionValidator != nil && s.sessionValidator(r))
+}
+
 func (s *Server) handleGetHostConfig(w http.ResponseWriter, r *http.Request) {
+	apiKey, ok := s.authorizedHostAPIKey(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "Unauthorized", s.redactor)
+		return
+	}
 	cfg, err := s.currentHostConfig(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	cfg.APIKey = apiKey
 	writeJSON(w, http.StatusOK, maskHostSecrets(cfg))
 }
 
@@ -547,16 +560,35 @@ func (s *Server) handleUpdateHostConfigByID(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) updateHostConfig(w http.ResponseWriter, r *http.Request) {
+	var rawBody json.RawMessage
+	if err := decodeJSON(r, &rawBody); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+		return
+	}
+	write := func(apiKey string) { s.updateAuthorizedHostConfig(w, r, rawBody, apiKey) }
+	if s.hostCredentials != nil {
+		if s.hostCredentials.WithAuthorizedAPIKeyWrite(r, write) {
+			return
+		}
+	} else if apiKey, ok := s.authorizedHostAPIKey(r); ok {
+		write(apiKey)
+		return
+	}
+	writeError(w, http.StatusUnauthorized, "Unauthorized", s.redactor)
+}
+
+func (s *Server) updateAuthorizedHostConfig(w http.ResponseWriter, r *http.Request, rawBody []byte, apiKey string) {
 	ctx := r.Context()
 	existing, err := s.currentHostConfig(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	existing.APIKey = apiKey
 
 	reqCfg := existing
-	if err := decodeJSON(r, &reqCfg); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+	if err := json.Unmarshal(rawBody, &reqCfg); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err), s.redactor)
 		return
 	}
 	reqCfg.ID = 1
@@ -587,6 +619,13 @@ func (s *Server) updateHostConfig(w http.ResponseWriter, r *http.Request) {
 	} else {
 		failures = append(failures, ValidationFailure{PropertyName: "certificateValidation", ErrorMessage: "invalid certificateValidation", AttemptedValue: reqCfg.CertificateValidation})
 	}
+	requestedKey := strings.TrimSpace(reqCfg.APIKey)
+	if requestedKey != "" && !config.VerifyAPIKey(requestedKey, apiKey) {
+		failures = append(failures, ValidationFailure{
+			PropertyName: "apiKey",
+			ErrorMessage: "API key cannot be changed via Sonarr host config; use the shared host config endpoint to rotate the API key",
+		})
+	}
 	if len(failures) > 0 {
 		writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
 		return
@@ -608,12 +647,21 @@ func (s *Server) updateHostConfig(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(reqCfg.InstanceName) == "" {
 		reqCfg.InstanceName = defaultInstanceName
 	}
-	if strings.TrimSpace(reqCfg.APIKey) == "" {
-		reqCfg.APIKey = s.currentAPIKey()
-	}
+	reqCfg.APIKey = apiKey
 
-	if err := s.saveSettingJSON(ctx, settingKeyHost, reqCfg); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+	toStore := reqCfg
+	toStore.APIKey = ""
+	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		if err := store.CheckNoPendingAPIKeyRotation(ctx, q); err != nil {
+			return err
+		}
+		return s.saveSettingJSONTx(ctx, q, settingKeyHost, toStore)
+	}); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrAPIKeyRotationPending) {
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error(), s.redactor)
 		return
 	}
 
@@ -621,12 +669,16 @@ func (s *Server) updateHostConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) saveSettingJSON(ctx context.Context, key string, val any) error {
+	return s.saveSettingJSONTx(ctx, s.store.WriteQueries(), key, val)
+}
+
+func (s *Server) saveSettingJSONTx(ctx context.Context, q *sqlc.Queries, key string, val any) error {
 	encoded, err := json.Marshal(val)
 	if err != nil {
 		return fmt.Errorf("marshal %s setting: %w", key, err)
 	}
 	now := formatTimeUTC(s.nowFn())
-	if _, err := s.store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+	if _, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{
 		Key:       key,
 		ValueJson: string(encoded),
 		UpdatedAt: now,

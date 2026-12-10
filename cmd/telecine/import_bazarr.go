@@ -158,7 +158,7 @@ func executeImportBazarr(
 		lookupEnv = os.LookupEnv
 	}
 
-	cfg, _, err := resolveTelecineImportConfig(telecineImportPathOpts{
+	cfg, _, _, err := resolveTelecineImportConfig(telecineImportPathOpts{
 		telecineConfigPath: opts.telecineConfigPath,
 		dataDir:            opts.dataDir,
 		telecineDBPath:     opts.telecineDBPath,

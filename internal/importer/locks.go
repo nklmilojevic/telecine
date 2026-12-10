@@ -55,6 +55,9 @@ func storeLockScope(st *store.Store) string {
 }
 
 func (t *mediaLockTable) acquire(ctx context.Context, key mediaLockKey) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -85,9 +88,17 @@ func (t *mediaLockTable) acquire(ctx context.Context, key mediaLockKey) (func(),
 		once.Do(release)
 	}
 
+	acquired := func() (func(), error) {
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return nil, err
+		}
+		return unlock, nil
+	}
+
 	select {
 	case entry.ch <- struct{}{}:
-		return unlock, nil
+		return acquired()
 	default:
 	}
 
@@ -104,7 +115,7 @@ func (t *mediaLockTable) acquire(ctx context.Context, key mediaLockKey) (func(),
 		t.mu.Lock()
 		entry.waiters--
 		t.mu.Unlock()
-		return unlock, nil
+		return acquired()
 	case <-ctx.Done():
 		t.mu.Lock()
 		entry.waiters--
@@ -139,11 +150,17 @@ func (t *mediaLockTable) waitForContention(ctx context.Context, key mediaLockKey
 }
 
 func (imp *Importer) lockMovie(ctx context.Context, movieID int64) (func(), error) {
+	if imp.cfg.MovieLocker != nil {
+		return imp.cfg.MovieLocker(ctx, movieID)
+	}
 	return LockMovie(ctx, imp.store, movieID)
 }
 
 // LockMovie serializes movie path changes, imports, and rescans for the same store.
 func LockMovie(ctx context.Context, st *store.Store, movieID int64) (func(), error) {
+	if movieID <= 0 {
+		return func() {}, nil
+	}
 	return sharedMediaLocks.acquire(ctx, mediaLockKey{
 		storeScope: storeLockScope(st),
 		kind:       mediaLockKindMovie,

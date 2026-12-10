@@ -79,6 +79,57 @@ func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
 	return nil
 }
 
+func TestHandleUpdateAuthCredentialsRequiresAuthorization(t *testing.T) {
+	srv, _, configPath, _ := newAuthTestServer(t, config.AuthMethodForms)
+	request := httptest.NewRequest(http.MethodPut, "/api/v3/auth/credentials", strings.NewReader(`{"username":"updated","password":"test-password"}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	srv.handleUpdateAuthCredentials(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("credentials update without authorization = %d, want 401", response.Code)
+	}
+	cfg, err := config.LoadWithEnv(configPath, nil)
+	if err != nil || cfg.AuthUsername != "" || srv.CurrentAuthState().Username != "" {
+		t.Fatalf("unauthenticated credentials update changed the account: %v", err)
+	}
+}
+
+func TestAuthCredentialsPersistenceFailureLeavesLiveCredentials(t *testing.T) {
+	srv, _, configPath, _ := newAuthTestServer(t, config.AuthMethodForms)
+	setup := httptest.NewRequest(http.MethodPost, "/api/v3/auth/setup", strings.NewReader(`{"username":"admin","password":"test-password"}`))
+	setupResponse := httptest.NewRecorder()
+	srv.ServeHTTP(setupResponse, setup)
+	cookie := findCookie(setupResponse.Result().Cookies(), config.SessionCookieName)
+	if setupResponse.Code != http.StatusOK || cookie == nil {
+		t.Fatalf("setup did not issue a session: status %d", setupResponse.Code)
+	}
+
+	srv.configPath = t.TempDir()
+	update := httptest.NewRequest(http.MethodPut, "/api/v3/auth/credentials", strings.NewReader(`{"authMethod":"external","username":"updated"}`))
+	update.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	srv.ServeHTTP(response, update)
+	if response.Code != http.StatusInternalServerError || len(response.Result().Cookies()) != 0 {
+		t.Fatalf("failed update published a response credential: status %d", response.Code)
+	}
+
+	status := httptest.NewRequest(http.MethodGet, "/api/v3/auth/status", nil)
+	status.AddCookie(cookie)
+	statusResponse := httptest.NewRecorder()
+	srv.ServeHTTP(statusResponse, status)
+	var live authStatusResponse
+	if err := json.Unmarshal(statusResponse.Body.Bytes(), &live); err != nil {
+		t.Fatal(err)
+	}
+	if statusResponse.Code != http.StatusOK || !live.Authenticated || live.AuthMethod != config.AuthMethodForms || live.Username != "admin" {
+		t.Fatalf("failed update changed live credentials: status %d, auth status %+v", statusResponse.Code, live)
+	}
+	persisted, err := config.LoadWithEnv(configPath, nil)
+	if err != nil || persisted.AuthUsername != "admin" || persisted.AuthMethod != config.AuthMethodForms {
+		t.Fatalf("failed update changed persisted credentials: %v", err)
+	}
+}
+
 func TestFormsAuthLifecycleAndCrossServerValidation(t *testing.T) {
 	srv, st, cfgPath, nowPtr := newAuthTestServer(t, config.AuthMethodForms)
 
@@ -86,6 +137,7 @@ func TestFormsAuthLifecycleAndCrossServerValidation(t *testing.T) {
 		Config:           srv.cfg,
 		URLBase:          "/sonarr",
 		APIKeyFunc:       srv.CurrentAPIKey,
+		HostCredentials:  srv,
 		SessionValidator: srv.ValidateBrowserSession,
 		Store:            st,
 		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -181,6 +233,31 @@ func TestFormsAuthLifecycleAndCrossServerValidation(t *testing.T) {
 		if r.Code != http.StatusOK {
 			t.Fatalf("cookie GET %s = %d, want 200: %s", path, r.Code, r.Body.String())
 		}
+	}
+
+	for _, path := range []string{"/api/v3/config/host", "/api/v3/config/host/1", "/sonarr/api/v3/config/host", "/sonarr/api/v3/config/host/1"} {
+		unauthorized := httptest.NewRecorder()
+		rootMux.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, path, nil))
+		if unauthorized.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated GET %s = %d, want 401", path, unauthorized.Code)
+		}
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		rootMux.ServeHTTP(response, request)
+		var host HostConfigResource
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &host) != nil || host.APIKey != reloadedCfg.APIKey {
+			t.Fatalf("authenticated GET %s did not return the configured API key (status %d)", path, response.Code)
+		}
+	}
+
+	hostUpdate := httptest.NewRequest(http.MethodPut, "/sonarr/api/v3/config/host/1", strings.NewReader(`{"instanceName":"Telecine TV"}`))
+	hostUpdate.AddCookie(cookie)
+	hostUpdateResponse := httptest.NewRecorder()
+	rootMux.ServeHTTP(hostUpdateResponse, hostUpdate)
+	var updatedHost HostConfigResource
+	if hostUpdateResponse.Code != http.StatusAccepted || json.Unmarshal(hostUpdateResponse.Body.Bytes(), &updatedHost) != nil || updatedHost.APIKey != reloadedCfg.APIKey || updatedHost.InstanceName != "Telecine TV" {
+		t.Fatalf("authorized Sonarr host PUT did not keep the live key and update the instance name: status %d", hostUpdateResponse.Code)
 	}
 
 	// Live HTTP test server for SSE streaming with cookie (no ?apikey=)

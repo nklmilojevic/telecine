@@ -142,6 +142,52 @@ func TestPragmasAndForeignKeyAndReadOnlyEnforcement(t *testing.T) {
 	}
 }
 
+func TestWithDurableTxRestoresNormalWriterMode(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+
+	for _, name := range []string{"commit", "rollback", "cancel"} {
+		t.Run(name, func(t *testing.T) {
+			txCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			rollbackErr := errors.New("rollback requested")
+			err := s.WithDurableTx(txCtx, func(q *sqlc.Queries) error {
+				if _, err := q.UpsertSetting(txCtx, sqlc.UpsertSettingParams{
+					Key: name, ValueJson: `true`, UpdatedAt: "2025-01-01T00:00:00Z",
+				}); err != nil {
+					t.Fatalf("write setting: %v", err)
+				}
+				switch name {
+				case "rollback":
+					return rollbackErr
+				case "cancel":
+					cancel()
+				}
+				return nil
+			})
+			_, readErr := s.ReadQueries().GetSetting(ctx, name)
+			if name == "commit" {
+				if err != nil || readErr != nil {
+					t.Fatalf("durable write not committed: write=%v read=%v", err, readErr)
+				}
+			} else if err == nil || !errors.Is(readErr, sql.ErrNoRows) {
+				t.Fatalf("durable write not rolled back: write=%v read=%v", err, readErr)
+			}
+			if name == "rollback" && !errors.Is(err, rollbackErr) {
+				t.Fatalf("rollback error = %v, want %v", err, rollbackErr)
+			}
+
+			var synchronous int
+			if err := s.WriterDB().QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
+				t.Fatalf("read writer synchronous mode: %v", err)
+			}
+			if synchronous != 1 {
+				t.Fatalf("writer synchronous = %d, want NORMAL (1)", synchronous)
+			}
+		})
+	}
+}
+
 func TestHighConcurrencyReadWriteContention(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestStore(t)

@@ -153,6 +153,28 @@ func TestCLIImportRadarrBackupDryRunAndPreserveKey(t *testing.T) {
 	if cfg.APIKey != "cafebabecafebabecafebabecafebabe" {
 		t.Fatalf("APIKey = %q, want preserved cafebabecafebabecafebabecafebabe", cfg.APIKey)
 	}
+	wantDBPath := filepath.Join(dataDir, "telecine.db")
+	if cfg.DataDir != dataDir {
+		t.Fatalf("DataDir = %q, want %q", cfg.DataDir, dataDir)
+	}
+	if cfg.DBPath != wantDBPath {
+		t.Fatalf("DBPath = %q, want %q when loading config.yaml without flags", cfg.DBPath, wantDBPath)
+	}
+	if _, err := os.Stat(cfg.DBPath); err != nil {
+		t.Fatalf("expected imported DB at %q: %v", cfg.DBPath, err)
+	}
+	st, err := store.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("store.Open(%q): %v", cfg.DBPath, err)
+	}
+	defer func() { _ = st.Close() }()
+	movies, err := st.ReadQueries().ListMovies(context.Background())
+	if err != nil {
+		t.Fatalf("ListMovies: %v", err)
+	}
+	if len(movies) != 1 {
+		t.Fatalf("expected 1 imported movie in %q, got %d", cfg.DBPath, len(movies))
+	}
 }
 
 func TestCLIImportRadarrDBWithXMLAndTOMLConfigs(t *testing.T) {

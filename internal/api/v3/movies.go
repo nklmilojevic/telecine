@@ -2,10 +2,14 @@ package v3
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"math"
 	"net/http"
@@ -175,7 +179,7 @@ func (s *Server) hydrateMovieResource(ctx context.Context, m domain.Movie, st *m
 		if err == nil {
 			mf, convErr := movieFileFromSQLC(row)
 			if convErr != nil {
-				return MovieResource{}, convErr
+				return MovieResource{}, fmt.Errorf("decode movie file: %w", convErr)
 			}
 			mfPtr = &mf
 		} else if !errors.Is(err, sql.ErrNoRows) {
@@ -482,37 +486,51 @@ func (s *Server) handleUpdateMovie(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	availability := domain.MovieStatus(strings.TrimSpace(res.MinimumAvailability))
-	if availability != "" && !availability.Valid() {
-		writeValidationErrors(w, http.StatusBadRequest, []ValidationFailure{{
-			PropertyName:   "minimumAvailability",
-			ErrorMessage:   fmt.Sprintf("Invalid minimumAvailability %q", res.MinimumAvailability),
-			AttemptedValue: res.MinimumAvailability,
-		}}, s.redactor)
+	ctx := r.Context()
+	existing, err := s.library.GetMovie(ctx, id)
+	if err != nil {
+		if errors.Is(err, library.ErrMovieNotFound) {
+			writeError(w, http.StatusNotFound, "Movie not found", s.redactor)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
 
-	ctx := r.Context()
-	saved, err := s.library.EditMovie(ctx, id, parseBoolQuery(r, "moveFiles", false), func(updated domain.Movie) domain.Movie {
-		updated.Monitored = res.Monitored
-		if res.QualityProfileID > 0 {
-			updated.QualityProfileID = res.QualityProfileID
+	updated := *existing
+	updated.Monitored = res.Monitored
+	if res.QualityProfileID > 0 {
+		updated.QualityProfileID = res.QualityProfileID
+	}
+	if trimmedAvail := strings.TrimSpace(res.MinimumAvailability); trimmedAvail != "" {
+		avail := domain.MovieStatus(trimmedAvail)
+		if !avail.Valid() {
+			writeValidationErrors(w, http.StatusBadRequest, []ValidationFailure{{
+				PropertyName:   "minimumAvailability",
+				ErrorMessage:   fmt.Sprintf("Invalid minimumAvailability %q", res.MinimumAvailability),
+				AttemptedValue: res.MinimumAvailability,
+			}}, s.redactor)
+			return
 		}
-		if availability != "" {
-			updated.MinimumAvailability = availability
-		}
-		if strings.TrimSpace(res.RootFolderPath) != "" {
-			updated.RootFolderPath = filepath.Clean(res.RootFolderPath)
-		}
-		if strings.TrimSpace(res.Path) != "" {
-			updated.Path = filepath.Clean(res.Path)
-		}
-		if res.Tags != nil {
-			updated.Tags = res.Tags
-		}
-		return updated
-	})
+		updated.MinimumAvailability = avail
+	}
+	if strings.TrimSpace(res.RootFolderPath) != "" {
+		updated.RootFolderPath = filepath.Clean(res.RootFolderPath)
+	}
+	if strings.TrimSpace(res.Path) != "" {
+		updated.Path = filepath.Clean(res.Path)
+	}
+	if res.Tags != nil {
+		updated.Tags = res.Tags
+	}
+
+	moveFiles := parseBoolQuery(r, "moveFiles", false)
+	saved, _, err := s.updateMovieWithOptionalMove(ctx, existing.Path, updated, moveFiles)
 	if err != nil {
+		if errors.Is(err, errMovieDirMoveFailed) {
+			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			return
+		}
 		s.writeMovieMutationError(w, err, res)
 		return
 	}
@@ -523,6 +541,1124 @@ func (s *Server) handleUpdateMovie(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, hydrated)
+}
+
+const (
+	pendingMovieMoveSettingPrefix = "pending_movie_move:"
+	pendingMoveModeCrossDevice    = "cross_device"
+	pendingMoveModeDirect         = "direct_rename"
+)
+
+var (
+	errMovieDirMoveFailed = errors.New("move movie directory")
+	renameMovieDirFn      = os.Rename
+	removeStagedSourceFn  = removeMovieMoveTree
+	removeCopiedDestFn    = removeMovieMoveTree
+	chtimesFileFn         = os.Chtimes
+	syncFileFn            = func(f *os.File) error { return f.Sync() }
+	syncDirFileFn         = func(f *os.File) error { return f.Sync() }
+	syncDirFn             = syncDirPath
+	sameMountBoundaryFn   func(rootPath string, rootInfo fs.FileInfo, entryPath string, entryInfo fs.FileInfo) (bool, error)
+)
+
+// Direct moves journal the directory identity before renaming and recover without deleting copies.
+// Cross-device moves record the source before staging, the destination stage before copying,
+// and the publication identity before renaming the copy. The persisted movie path selects rollback
+// or committed source cleanup. A failed cleanup or parent sync leaves the journal for retry.
+type pendingMovieMoveRecord struct {
+	MovieID              int64  `json:"movieId"`
+	Mode                 string `json:"mode,omitempty"`
+	OriginalPath         string `json:"originalPath"`
+	StagingPath          string `json:"stagingPath,omitempty"`
+	DestStagingPath      string `json:"destStagingPath,omitempty"`
+	DestPath             string `json:"destPath"`
+	RequestedDestPath    string `json:"requestedDestPath,omitempty"`
+	DestExistingAncestor string `json:"destExistingAncestor,omitempty"`
+	SourceDev            uint64 `json:"sourceDev,omitempty"`
+	SourceIno            uint64 `json:"sourceIno,omitempty"`
+	HasSourceIdentity    bool   `json:"hasSourceIdentity,omitempty"`
+	DestDev              uint64 `json:"destDev,omitempty"`
+	DestIno              uint64 `json:"destIno,omitempty"`
+	HasDestIdentity      bool   `json:"hasDestIdentity,omitempty"`
+	DestStageDev         uint64 `json:"destStageDev,omitempty"`
+	DestStageIno         uint64 `json:"destStageIno,omitempty"`
+	HasDestStageIdentity bool   `json:"hasDestStageIdentity,omitempty"`
+	DestCleanupPending   bool   `json:"destCleanupPending,omitempty"`
+	SourceCleanupAttempt uint64 `json:"sourceCleanupAttempt,omitempty"`
+	CreatedAt            string `json:"createdAt"`
+}
+
+func dirIdentity(path string) (dev uint64, ino uint64, ok bool, err error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return 0, 0, false, nil
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, 0, false, nil
+	}
+	return uint64(st.Dev), uint64(st.Ino), true, nil //nolint:unconvert // Dev/Ino widths differ across darwin and linux
+}
+
+func dirMatchesIdentity(path string, wantDev, wantIno uint64) (bool, error) {
+	dev, ino, ok, err := dirIdentity(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	return dev == wantDev && ino == wantIno, nil
+}
+
+func requireDirIdentity(path string, dev, ino uint64, known bool) error {
+	if !known {
+		return fmt.Errorf("cannot verify directory %q without recorded identity", path)
+	}
+	matches, err := dirMatchesIdentity(path, dev, ino)
+	if err != nil {
+		return fmt.Errorf("verify directory identity for %q: %w", path, err)
+	}
+	if !matches {
+		return fmt.Errorf("directory %q does not match recorded identity", path)
+	}
+	return nil
+}
+
+func restoreMovieDir(from, to string, dev, ino uint64, known bool) error {
+	if err := requireDirIdentity(from, dev, ino, known); err != nil {
+		return err
+	}
+	if exists, err := pathExistsLstat(to); err != nil {
+		return err
+	} else if exists {
+		if !caseOnlyMovieDirRename(from, to) {
+			return fmt.Errorf("cannot restore movie directory: %q already exists", to)
+		}
+		if err := requireDirIdentity(to, dev, ino, known); err != nil {
+			return err
+		}
+	}
+	if err := renameMovieDirFn(from, to); err != nil {
+		return fmt.Errorf("restore movie directory %q to %q: %w", from, to, err)
+	}
+	return syncMovieRenameParents(from, to)
+}
+
+func caseOnlyMovieDirRename(oldPath, newPath string) bool {
+	return oldPath != newPath && filepath.Dir(oldPath) == filepath.Dir(newPath) &&
+		strings.EqualFold(filepath.Base(oldPath), filepath.Base(newPath))
+}
+
+func pendingMovieMoveSettingKey(movieID int64) string {
+	return pendingMovieMoveSettingPrefix + strconv.FormatInt(movieID, 10)
+}
+
+func (s *Server) savePendingMovieMove(ctx context.Context, rec pendingMovieMoveRecord) error {
+	if s.store == nil || rec.MovieID <= 0 {
+		return nil
+	}
+	return s.savePendingMovieMoveAtKey(ctx, pendingMovieMoveSettingKey(rec.MovieID), rec)
+}
+
+func (s *Server) savePendingMovieMoveAtKey(ctx context.Context, key string, rec pendingMovieMoveRecord) error {
+	return s.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
+		return s.saveSettingJSONTx(ctx, q, key, rec)
+	})
+}
+
+func (s *Server) deletePendingMovieMove(ctx context.Context, movieID int64) error {
+	if s.store == nil || movieID <= 0 {
+		return nil
+	}
+	return s.store.WriteQueries().DeleteSetting(ctx, pendingMovieMoveSettingKey(movieID))
+}
+
+func (s *Server) reconcilePendingMovieMoves(ctx context.Context) {
+	if s.store == nil {
+		return
+	}
+	rows, err := s.store.ReadQueries().ListSettings(ctx)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("failed to list settings while reconciling pending movie moves", slog.Any("err", err))
+		}
+		return
+	}
+	for _, row := range rows {
+		if !strings.HasPrefix(row.Key, pendingMovieMoveSettingPrefix) {
+			continue
+		}
+		var rec pendingMovieMoveRecord
+		if err := json.Unmarshal([]byte(row.ValueJson), &rec); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to decode pending movie move journal", slog.String("key", row.Key), slog.Any("err", err))
+			}
+			continue
+		}
+		var unlock func()
+		if s.library != nil && rec.MovieID > 0 {
+			var lerr error
+			unlock, lerr = s.library.LockMovie(ctx, rec.MovieID)
+			if lerr != nil {
+				if s.logger != nil {
+					s.logger.Warn("failed to lock movie during pending move reconciliation", slog.Int64("movie_id", rec.MovieID), slog.Any("err", lerr))
+				}
+				continue
+			}
+		}
+		rerr := s.reconcilePendingMovieMoveRecord(ctx, row.Key, rec)
+		if unlock != nil {
+			unlock()
+		}
+		if rerr != nil && s.logger != nil {
+			s.logger.Warn("failed to reconcile pending movie move",
+				slog.Int64("movie_id", rec.MovieID),
+				slog.String("staging_path", rec.StagingPath),
+				slog.Any("err", rerr))
+		}
+	}
+}
+
+func (s *Server) reconcilePendingMovieMoveLocked(ctx context.Context, movieID int64) error {
+	if s.store == nil || movieID <= 0 {
+		return nil
+	}
+	key := pendingMovieMoveSettingKey(movieID)
+	row, err := s.store.ReadQueries().GetSetting(ctx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load pending movie move journal: %w", err)
+	}
+	var rec pendingMovieMoveRecord
+	if err := json.Unmarshal([]byte(row.ValueJson), &rec); err != nil {
+		return fmt.Errorf("decode pending movie move journal: %w", err)
+	}
+	return s.reconcilePendingMovieMoveRecord(ctx, key, rec)
+}
+
+func pathExistsLstat(path string) (bool, error) {
+	if _, err := os.Lstat(path); err == nil {
+		return true, nil
+	} else if os.IsNotExist(err) {
+		return false, nil
+	} else {
+		return false, err
+	}
+}
+
+func pathsMatchPendingMove(moviePath, resolvedDest, requestedDest string) bool {
+	if strings.TrimSpace(moviePath) == "" {
+		return false
+	}
+	cleanMovie := filepath.Clean(moviePath)
+	if requestedDest != "" && cleanMovie == filepath.Clean(requestedDest) {
+		return true
+	}
+	cleanResolvedDest := filepath.Clean(resolvedDest)
+	if cleanMovie == cleanResolvedDest {
+		return true
+	}
+	if eval, err := filepath.EvalSymlinks(cleanMovie); err == nil && filepath.Clean(eval) == cleanResolvedDest {
+		return true
+	}
+	return false
+}
+
+func (s *Server) reconcilePendingMovieMoveRecord(ctx context.Context, key string, rec pendingMovieMoveRecord) error {
+	if rec.Mode == pendingMoveModeDirect {
+		return s.reconcilePendingDirectMovieMoveRecord(ctx, key, rec)
+	}
+	if rec.Mode != "" && rec.Mode != pendingMoveModeCrossDevice {
+		return fmt.Errorf("unknown pending movie move mode %q for movie %d", rec.Mode, rec.MovieID)
+	}
+
+	origPath := filepath.Clean(rec.OriginalPath)
+	stagingPath := filepath.Clean(rec.StagingPath)
+	destPath := filepath.Clean(rec.DestPath)
+	if rec.OriginalPath == "" || rec.StagingPath == "" || rec.DestPath == "" ||
+		!filepath.IsAbs(origPath) || !filepath.IsAbs(stagingPath) || !filepath.IsAbs(destPath) ||
+		filepath.Dir(stagingPath) != filepath.Dir(origPath) ||
+		!strings.HasPrefix(filepath.Base(stagingPath), ".telecine-moving-") {
+		return fmt.Errorf("invalid pending movie move journal record for movie %d", rec.MovieID)
+	}
+	destStagingPath := ""
+	if rec.DestStagingPath != "" {
+		destStagingPath = filepath.Clean(rec.DestStagingPath)
+		if !filepath.IsAbs(destStagingPath) ||
+			filepath.Dir(destStagingPath) != filepath.Dir(destPath) ||
+			!strings.HasPrefix(filepath.Base(destStagingPath), ".telecine-dest-") {
+			return fmt.Errorf("invalid pending movie move destination staging path for movie %d", rec.MovieID)
+		}
+	}
+
+	origExists, err := pathExistsLstat(origPath)
+	if err != nil {
+		return fmt.Errorf("stat original movie directory %q: %w", origPath, err)
+	}
+	stagingExists, err := pathExistsLstat(stagingPath)
+	if err != nil {
+		return fmt.Errorf("stat staged movie directory %q: %w", stagingPath, err)
+	}
+	destExists, err := pathExistsLstat(destPath)
+	if err != nil {
+		return fmt.Errorf("stat destination movie directory %q: %w", destPath, err)
+	}
+	destStagingExists := false
+	if destStagingPath != "" {
+		destStagingExists, err = pathExistsLstat(destStagingPath)
+		if err != nil {
+			return fmt.Errorf("stat destination staging directory %q: %w", destStagingPath, err)
+		}
+	}
+
+	movie, err := s.store.ReadQueries().GetMovie(ctx, rec.MovieID)
+	if errors.Is(err, sql.ErrNoRows) {
+		if !stagingExists && !destStagingExists {
+			return s.store.WriteQueries().DeleteSetting(ctx, key)
+		}
+		return fmt.Errorf("movie %d no longer exists while staged move directories remain on disk", rec.MovieID)
+	}
+	if err != nil {
+		return fmt.Errorf("load movie %d for move reconciliation: %w", rec.MovieID, err)
+	}
+
+	if pathsMatchPendingMove(movie.Path, destPath, rec.RequestedDestPath) {
+		if !destExists {
+			return fmt.Errorf("committed move destination %q is missing for movie %d", destPath, rec.MovieID)
+		}
+		if err := requireDirIdentity(destPath, rec.DestDev, rec.DestIno, rec.HasDestIdentity); err != nil {
+			return fmt.Errorf("verify committed move destination: %w", err)
+		}
+		// Publication vacated the staging name. Leave any later arrival untouched.
+		if destStagingExists && s.logger != nil {
+			s.logger.Warn("unexpected entry at vacated destination staging path; leaving untouched",
+				slog.Int64("movie_id", rec.MovieID), slog.String("dest_staging_path", destStagingPath))
+		}
+		if stagingExists {
+			// A recovered journal value does not prove the WAL was synced. Change the row on every attempt.
+			rec.SourceCleanupAttempt++
+			if err := s.savePendingMovieMoveAtKey(ctx, key, rec); err != nil {
+				return fmt.Errorf("make committed movie path durable before source cleanup: %w", err)
+			}
+			stagedSource := movieMoveCleanupTarget{path: stagingPath, dev: rec.SourceDev, ino: rec.SourceIno, known: rec.HasSourceIdentity}
+			if err := cleanupMovieMoveDirs(removeStagedSourceFn, stagedSource); err != nil {
+				return fmt.Errorf("remove committed staged source %q: %w", stagingPath, err)
+			}
+		}
+		if err := syncMovieRenameParents(stagingPath, origPath); err != nil {
+			return err
+		}
+		return s.store.WriteQueries().DeleteSetting(ctx, key)
+	}
+
+	// Make sure the source is back and durable before discarding any copies. After
+	// a failed cleanup, the next recovery can continue from the restored source.
+	if stagingExists {
+		if err := restoreMovieDir(stagingPath, origPath, rec.SourceDev, rec.SourceIno, rec.HasSourceIdentity); err != nil {
+			return err
+		}
+	} else if !origExists {
+		return fmt.Errorf("cannot reconcile movie %d: original %q and staged source %q are missing", rec.MovieID, origPath, stagingPath)
+	} else {
+		if rec.HasSourceIdentity || rec.HasDestStageIdentity || rec.HasDestIdentity {
+			if err := requireDirIdentity(origPath, rec.SourceDev, rec.SourceIno, rec.HasSourceIdentity); err != nil {
+				return fmt.Errorf("verify restored source: %w", err)
+			}
+		}
+		// A prior restoration may have renamed the source back but failed its sync.
+		if err := syncMovieRenameParents(stagingPath, origPath); err != nil {
+			return err
+		}
+	}
+
+	var cleanupTargets []movieMoveCleanupTarget
+	if destStagingExists {
+		if rec.HasDestStageIdentity || rec.DestCleanupPending {
+			cleanupTargets = append(cleanupTargets, movieMoveCleanupTarget{
+				path: destStagingPath, dev: rec.DestStageDev, ino: rec.DestStageIno, known: rec.HasDestStageIdentity,
+			})
+		} else if s.logger != nil {
+			s.logger.Warn("no recorded destination staging identity; leaving untouched",
+				slog.Int64("movie_id", rec.MovieID), slog.String("dest_staging_path", destStagingPath))
+		}
+	}
+	if destExists && rec.HasDestIdentity {
+		cleanupTargets = append(cleanupTargets, movieMoveCleanupTarget{path: destPath, dev: rec.DestDev, ino: rec.DestIno, known: true})
+	}
+	if err := cleanupMovieMoveDirs(removeCopiedDestFn, cleanupTargets...); err != nil {
+		return fmt.Errorf("remove uncommitted movie move copies: %w", err)
+	}
+	if rec.HasDestStageIdentity || rec.HasDestIdentity || rec.DestCleanupPending {
+		if err := syncDirFn(filepath.Dir(destPath)); err != nil {
+			return fmt.Errorf("sync destination after rollback: %w", err)
+		}
+	}
+	return s.store.WriteQueries().DeleteSetting(ctx, key)
+}
+
+func (s *Server) reconcilePendingDirectMovieMoveRecord(ctx context.Context, key string, rec pendingMovieMoveRecord) error {
+	origPath := filepath.Clean(rec.OriginalPath)
+	destPath := filepath.Clean(rec.DestPath)
+	if rec.OriginalPath == "" || rec.DestPath == "" || !filepath.IsAbs(origPath) || !filepath.IsAbs(destPath) {
+		return fmt.Errorf("invalid pending direct movie move journal record for movie %d", rec.MovieID)
+	}
+
+	origExists, err := pathExistsLstat(origPath)
+	if err != nil {
+		return fmt.Errorf("stat original movie directory %q: %w", origPath, err)
+	}
+	destExists, err := pathExistsLstat(destPath)
+	if err != nil {
+		return fmt.Errorf("stat destination movie directory %q: %w", destPath, err)
+	}
+
+	movie, err := s.store.ReadQueries().GetMovie(ctx, rec.MovieID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s.store.WriteQueries().DeleteSetting(ctx, key)
+	}
+	if err != nil {
+		return fmt.Errorf("load movie %d for direct move reconciliation: %w", rec.MovieID, err)
+	}
+
+	if filepath.Clean(movie.Path) != origPath && pathsMatchPendingMove(movie.Path, destPath, rec.RequestedDestPath) {
+		if err := requireDirIdentity(destPath, rec.DestDev, rec.DestIno, rec.HasDestIdentity); err != nil {
+			return fmt.Errorf("verify committed direct move destination: %w", err)
+		}
+		return s.store.WriteQueries().DeleteSetting(ctx, key)
+	}
+	if destExists {
+		if err := restoreMovieDir(destPath, origPath, rec.DestDev, rec.DestIno, rec.HasDestIdentity); err != nil {
+			return err
+		}
+		return s.store.WriteQueries().DeleteSetting(ctx, key)
+	} else if !origExists {
+		return fmt.Errorf("cannot reconcile direct move for movie %d: original and destination paths are both missing", rec.MovieID)
+	} else if err := requireDirIdentity(origPath, rec.DestDev, rec.DestIno, rec.HasDestIdentity); err != nil {
+		return fmt.Errorf("verify restored direct move source: %w", err)
+	}
+	// A failed ancestor sync leaves the direct journal in place even if no rename ran.
+	destAncestor, err := existingMovieMoveAncestor(filepath.Dir(destPath))
+	if err != nil {
+		return err
+	}
+	if rec.DestExistingAncestor != "" {
+		if err := syncMovieMoveAncestors(destAncestor, rec.DestExistingAncestor); err != nil {
+			return err
+		}
+	}
+	// Recovery can reach this branch after the rollback rename but before its sync.
+	if err := syncMovieMoveDirs(filepath.Dir(origPath), destAncestor); err != nil {
+		return err
+	}
+	return s.store.WriteQueries().DeleteSetting(ctx, key)
+}
+
+func newWalkMountChecker(rootPath string, rootInfo fs.FileInfo) (func(entryPath string, entryInfo fs.FileInfo) (bool, error), error) {
+	if sameMountBoundaryFn != nil {
+		hook := sameMountBoundaryFn
+		return func(entryPath string, entryInfo fs.FileInfo) (bool, error) {
+			return hook(rootPath, rootInfo, entryPath, entryInfo)
+		}, nil
+	}
+	checker, err := newMountBoundaryChecker(rootPath, rootInfo)
+	if err != nil {
+		return nil, err
+	}
+	return checker.sameMount, nil
+}
+
+type moveDirResult struct {
+	moved         bool
+	sameDir       bool
+	stagedOldPath string
+}
+
+func isStrictSubpath(parent, child string) bool {
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(child))
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (s *Server) updateMovieWithOptionalMove(ctx context.Context, oldPath string, updated domain.Movie, moveFiles bool) (*domain.Movie, bool, error) {
+	wantsMove := moveFiles && oldPath != "" && updated.Path != "" && filepath.Clean(oldPath) != filepath.Clean(updated.Path)
+	var moved, diskMoved bool
+	reconcile := func(string) error {
+		if !diskMoved {
+			return nil
+		}
+		return s.reconcilePendingMovieMoveLocked(context.WithoutCancel(ctx), updated.ID)
+	}
+	saved, err := s.library.UpdateMovieWithMove(ctx, updated, library.MovieMoveHooks{
+		ExpectedOldPath: &oldPath,
+		MoveDir: func(newPath string) (bool, error) {
+			if err := s.reconcilePendingMovieMoveLocked(ctx, updated.ID); err != nil {
+				return false, fmt.Errorf("%w: %w", errMovieDirMoveFailed, err)
+			}
+			if !wantsMove {
+				return false, nil
+			}
+			resolvedOld, resolvedNew, err := s.library.ValidateStoredMovieMove(ctx, updated.ID, oldPath, newPath)
+			if err != nil {
+				return false, err
+			}
+			if isStrictSubpath(resolvedOld, resolvedNew) {
+				return false, fmt.Errorf("%w: destination path %q cannot be inside source path %q", library.ErrInvalidRootFolder, newPath, oldPath)
+			}
+			createdAt := formatTimeUTC(s.nowFn())
+			res, err := moveDirOnDiskWithJournal(ctx, resolvedOld, resolvedNew, movieMoveJournalHooks{
+				save: func(ctx context.Context, rec pendingMovieMoveRecord) error {
+					rec.MovieID = updated.ID
+					rec.RequestedDestPath = newPath
+					rec.CreatedAt = createdAt
+					return s.savePendingMovieMove(ctx, rec)
+				},
+				clear: func() error {
+					return s.deletePendingMovieMove(context.WithoutCancel(ctx), updated.ID)
+				},
+			})
+			if err != nil {
+				return false, fmt.Errorf("%w: %w", errMovieDirMoveFailed, err)
+			}
+			diskMoved = res.moved
+			moved = res.moved || res.sameDir
+			return moved, nil
+		},
+		RollbackDir: reconcile,
+		CleanupDir: func(path string) error {
+			err := reconcile(path)
+			if err != nil && s.logger != nil {
+				s.logger.Warn("failed to clean up committed movie move",
+					slog.Int64("movie_id", updated.ID), slog.Any("err", err))
+			}
+			return err
+		},
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return saved, moved, nil
+}
+
+type movieMoveJournalHooks struct {
+	save  func(context.Context, pendingMovieMoveRecord) error
+	clear func() error
+}
+
+func moveDirOnDisk(ctx context.Context, oldPath, newPath string) (moveDirResult, error) {
+	return moveDirOnDiskWithJournal(ctx, oldPath, newPath, movieMoveJournalHooks{})
+}
+
+func moveDirOnDiskWithJournal(
+	ctx context.Context,
+	oldPath, newPath string,
+	hooks movieMoveJournalHooks,
+) (moveDirResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if isStrictSubpath(oldPath, newPath) {
+		return moveDirResult{}, fmt.Errorf("destination directory %q cannot be inside source directory %q", newPath, oldPath)
+	}
+	oldInfo, err := os.Lstat(oldPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return moveDirResult{}, nil
+		}
+		return moveDirResult{}, fmt.Errorf("stat source directory: %w", err)
+	}
+	if !oldInfo.IsDir() {
+		return moveDirResult{}, fmt.Errorf("source %q is not a directory", oldPath)
+	}
+	oldPath, newPath = filepath.Clean(oldPath), filepath.Clean(newPath)
+	if oldPath == newPath {
+		return moveDirResult{sameDir: true}, nil
+	}
+	if newInfo, err := os.Lstat(newPath); err == nil {
+		if !os.SameFile(oldInfo, newInfo) {
+			return moveDirResult{}, fmt.Errorf("destination directory %q already exists", newPath)
+		}
+		if !caseOnlyMovieDirRename(oldPath, newPath) {
+			return moveDirResult{sameDir: true}, nil
+		}
+	} else if !os.IsNotExist(err) {
+		return moveDirResult{}, fmt.Errorf("stat destination directory: %w", err)
+	}
+
+	srcDev, srcIno, hasSrcID, err := dirIdentity(oldPath)
+	if err != nil {
+		return moveDirResult{}, fmt.Errorf("capture source directory identity: %w", err)
+	}
+	if !hasSrcID {
+		return moveDirResult{}, fmt.Errorf("cannot capture identity of source directory %q", oldPath)
+	}
+	destParent := filepath.Dir(newPath)
+	ancestor, err := existingMovieMoveAncestor(destParent)
+	if err != nil {
+		return moveDirResult{}, err
+	}
+	rec := pendingMovieMoveRecord{
+		Mode: pendingMoveModeDirect, OriginalPath: oldPath, DestPath: newPath,
+		SourceDev: srcDev, SourceIno: srcIno, HasSourceIdentity: true,
+		DestDev: srcDev, DestIno: srcIno, HasDestIdentity: true,
+	}
+	if ancestor != destParent {
+		rec.DestExistingAncestor = ancestor
+	}
+	save := func(ctx context.Context) error {
+		if hooks.save != nil {
+			return hooks.save(ctx, rec)
+		}
+		return nil
+	}
+	clear := func(cause error) error {
+		if hooks.clear != nil {
+			if err := hooks.clear(); err != nil {
+				return fmt.Errorf("%w (clear movie move journal: %w)", cause, err)
+			}
+		}
+		return cause
+	}
+	if err := save(ctx); err != nil {
+		return moveDirResult{}, fmt.Errorf("journal direct move: %w", err)
+	}
+	if rec.DestExistingAncestor != "" {
+		if err := os.MkdirAll(destParent, 0o750); err != nil {
+			return moveDirResult{}, fmt.Errorf("create destination parent: %w", err)
+		}
+		if err := syncMovieMoveAncestors(destParent, ancestor); err != nil {
+			return moveDirResult{}, err
+		}
+	}
+	if err := requireDirIdentity(oldPath, srcDev, srcIno, true); err != nil {
+		return moveDirResult{}, err
+	}
+	if err := renameMovieDirFn(oldPath, newPath); err == nil {
+		if err := syncMovieRenameParents(oldPath, newPath); err != nil {
+			if rerr := restoreMovieDir(newPath, oldPath, srcDev, srcIno, true); rerr != nil {
+				return moveDirResult{}, fmt.Errorf("%w (restore direct move: %w)", err, rerr)
+			}
+			return moveDirResult{}, clear(err)
+		}
+		if err := requireDirIdentity(newPath, srcDev, srcIno, true); err != nil {
+			return moveDirResult{}, err
+		}
+		return moveDirResult{moved: true}, nil
+	} else if !errors.Is(err, syscall.EXDEV) {
+		return moveDirResult{}, clear(fmt.Errorf("rename directory: %w", err))
+	}
+
+	moveErr := func(err error) (moveDirResult, error) {
+		return moveDirResult{}, fmt.Errorf("cross-device move directory: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return moveErr(clear(err))
+	}
+	if err := validateSourceTreeForCrossDeviceMove(ctx, oldPath, oldInfo); err != nil {
+		return moveErr(clear(err))
+	}
+	stagedPath, err := allocateStagingPath(oldPath)
+	if err != nil {
+		return moveErr(clear(fmt.Errorf("allocate staging path: %w", err)))
+	}
+	destStagePath, err := allocateDestStagingPath(newPath)
+	if err != nil {
+		return moveErr(clear(fmt.Errorf("allocate destination staging path: %w", err)))
+	}
+	rec.Mode = pendingMoveModeCrossDevice
+	rec.StagingPath, rec.DestStagingPath = stagedPath, destStagePath
+	rec.DestDev, rec.DestIno, rec.HasDestIdentity = 0, 0, false
+	if err := save(ctx); err != nil {
+		return moveErr(clear(fmt.Errorf("journal staged move: %w", err)))
+	}
+	if err := requireDirIdentity(oldPath, srcDev, srcIno, true); err != nil {
+		return moveErr(err)
+	}
+	if err := renameMovieDirFn(oldPath, stagedPath); err != nil {
+		return moveErr(clear(fmt.Errorf("stage source: %w", err)))
+	}
+
+	restoreSource := func(cause error, cleanupPending bool) error {
+		if cleanupPending {
+			rec.DestCleanupPending = true
+			if err := save(context.WithoutCancel(ctx)); err != nil {
+				cause = fmt.Errorf("%w (record pending destination cleanup: %w)", cause, err)
+			}
+		}
+		if err := restoreMovieDir(stagedPath, oldPath, srcDev, srcIno, true); err != nil {
+			return fmt.Errorf("%w (restore staged source: %w)", cause, err)
+		}
+		if !cleanupPending {
+			return clear(cause)
+		}
+		return cause
+	}
+	if err := syncMovieRenameParents(oldPath, stagedPath); err != nil {
+		return moveErr(restoreSource(err, false))
+	}
+	if err := requireDirIdentity(stagedPath, srcDev, srcIno, true); err != nil {
+		return moveErr(err)
+	}
+
+	copyRes, err := copyDirPreservingModesWithHooks(ctx, stagedPath, destStagePath, func(dev, ino uint64) error {
+		rec.DestStageDev, rec.DestStageIno, rec.HasDestStageIdentity = dev, ino, true
+		return save(ctx)
+	})
+	if err != nil {
+		return moveErr(restoreSource(err, copyRes.destCleanupFailed))
+	}
+	destDev, destIno := rec.DestStageDev, rec.DestStageIno
+	cleanupStageAndRestore := func(cause error) (moveDirResult, error) {
+		if err := requireDirIdentity(stagedPath, srcDev, srcIno, true); err != nil {
+			return moveErr(fmt.Errorf("%w (verify staged source: %w)", cause, err))
+		}
+		err := removeMovieMoveCopy(destStagePath, destDev, destIno)
+		if err != nil {
+			cause = fmt.Errorf("%w (cleanup destination staging %q failed: %w)", cause, destStagePath, err)
+		}
+		return moveErr(restoreSource(cause, err != nil))
+	}
+	if err := ctx.Err(); err != nil {
+		return cleanupStageAndRestore(err)
+	}
+	rec.DestDev, rec.DestIno, rec.HasDestIdentity = destDev, destIno, true
+	if err := save(ctx); err != nil {
+		return cleanupStageAndRestore(fmt.Errorf("journal publish identity: %w", err))
+	}
+	if err := requireDirIdentity(stagedPath, srcDev, srcIno, true); err != nil {
+		return moveErr(err)
+	}
+	if exists, err := pathExistsLstat(newPath); err != nil {
+		return cleanupStageAndRestore(fmt.Errorf("stat destination directory: %w", err))
+	} else if exists {
+		return cleanupStageAndRestore(fmt.Errorf("destination directory %q already exists", newPath))
+	}
+	if err := requireDirIdentity(destStagePath, destDev, destIno, true); err != nil {
+		return moveErr(restoreSource(err, true))
+	}
+	if err := renameMovieDirFn(destStagePath, newPath); err != nil {
+		return cleanupStageAndRestore(fmt.Errorf("publish destination directory: %w", err))
+	}
+	if err := syncMovieRenameParents(destStagePath, newPath); err != nil {
+		// Keep the journal until both the original name and removal of the copy are durable.
+		if rerr := restoreMovieDir(stagedPath, oldPath, srcDev, srcIno, true); rerr != nil {
+			return moveErr(fmt.Errorf("%w (restore staged source: %w)", err, rerr))
+		}
+		if cerr := removeMovieMoveCopy(newPath, destDev, destIno); cerr != nil {
+			return moveErr(fmt.Errorf("%w (cleanup published destination: %w)", err, cerr))
+		}
+		return moveErr(clear(err))
+	}
+	if err := requireDirIdentity(newPath, destDev, destIno, true); err != nil {
+		return moveErr(restoreSource(err, true))
+	}
+	return moveDirResult{moved: true, stagedOldPath: stagedPath}, nil
+}
+
+func syncMovieRenameParents(from, to string) error {
+	return syncMovieMoveDirs(filepath.Dir(from), filepath.Dir(to))
+}
+
+func syncMovieMoveDirs(fromDir, toDir string) error {
+	if err := syncDirFn(toDir); err != nil {
+		return fmt.Errorf("sync movie move directory %q: %w", toDir, err)
+	}
+	if fromDir != toDir {
+		if err := syncDirFn(fromDir); err != nil {
+			return fmt.Errorf("sync movie move directory %q: %w", fromDir, err)
+		}
+	}
+	return nil
+}
+
+func existingMovieMoveAncestor(path string) (string, error) {
+	for {
+		if info, err := os.Stat(path); err == nil {
+			if !info.IsDir() {
+				return "", fmt.Errorf("destination ancestor %q is not a directory", path)
+			}
+			return path, nil
+		} else if !os.IsNotExist(err) || path == filepath.Dir(path) {
+			return "", fmt.Errorf("stat destination ancestor %q: %w", path, err)
+		}
+		path = filepath.Dir(path)
+	}
+}
+
+func syncMovieMoveAncestors(dir, ancestor string) error {
+	if !filepath.IsAbs(ancestor) || (dir != ancestor && !isStrictSubpath(ancestor, dir)) {
+		return fmt.Errorf("invalid journaled destination ancestor %q for %q", ancestor, dir)
+	}
+	// Each newly created entry must reach disk in its parent, including the first existing ancestor.
+	for parent := dir; ; parent = filepath.Dir(parent) {
+		if err := syncDirFn(parent); err != nil {
+			return fmt.Errorf("sync destination ancestor %q: %w", parent, err)
+		}
+		if parent == ancestor {
+			return nil
+		}
+	}
+}
+
+func validateSourceTreeForCrossDeviceMove(ctx context.Context, root string, rootInfo fs.FileInfo) error {
+	if rootInfo == nil {
+		var err error
+		rootInfo, err = os.Lstat(root)
+		if err != nil {
+			return fmt.Errorf("stat source directory: %w", err)
+		}
+	}
+	if !rootInfo.IsDir() {
+		return fmt.Errorf("source %q is not a directory", root)
+	}
+	checkMount, err := newWalkMountChecker(root, rootInfo)
+	if err != nil {
+		return fmt.Errorf("verify mount boundary for root %q: %w", root, err)
+	}
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		sameMount, err := checkMount(path, info)
+		if err != nil {
+			return fmt.Errorf("verify mount boundary for %q: %w", rel, err)
+		}
+		if !sameMount {
+			return fmt.Errorf("refusing to traverse nested mount point %q", rel)
+		}
+		mode := info.Mode()
+		switch {
+		case mode&fs.ModeSymlink != 0:
+			return fmt.Errorf("refusing to copy symlink %q", rel)
+		case mode.IsDir(), mode.IsRegular():
+			return nil
+		default:
+			return fmt.Errorf("refusing to copy unsupported non-regular file %q (%s)", rel, mode.Type())
+		}
+	})
+}
+
+func allocateStagingPath(oldPath string) (string, error) {
+	return allocatePrefixedSiblingPath(oldPath, ".telecine-moving-")
+}
+
+func allocateDestStagingPath(newPath string) (string, error) {
+	return allocatePrefixedSiblingPath(newPath, ".telecine-dest-")
+}
+
+func allocatePrefixedSiblingPath(targetPath, prefix string) (string, error) {
+	parent := filepath.Dir(targetPath)
+	for range 8 {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return "", fmt.Errorf("generate staging suffix: %w", err)
+		}
+		candidate := filepath.Join(parent, prefix+hex.EncodeToString(buf[:]))
+		if _, err := os.Lstat(candidate); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			return "", fmt.Errorf("check staging path: %w", err)
+		}
+		return candidate, nil
+	}
+	return "", errors.New("failed to allocate unique staging path")
+}
+
+const dirModeMask = fs.ModePerm | fs.ModeSetgid | fs.ModeSticky
+
+var dirModePermFn = func(info fs.FileInfo) fs.FileMode {
+	return info.Mode() & dirModeMask
+}
+
+type copyDirResult struct {
+	destCleanupFailed bool
+}
+
+func syncDirPath(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := syncDirFileFn(f)
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func verifyMovieCopyDirectoryAccess(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.Open(dst)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = out.Close() }()
+	return checkMovieCopyAccess(in, out)
+}
+
+func checkMovieCopyAccess(src, dst *os.File) error {
+	if err := verifyMovieCopyAccess(src, dst); err != nil {
+		return fmt.Errorf("cannot copy %q without preserving access controls; use a same-filesystem move: %w", src.Name(), err)
+	}
+	return nil
+}
+
+func syncAndChmodDir(path string, perm fs.FileMode) error {
+	df, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open directory %q: %w", path, err)
+	}
+	if err := df.Chmod(perm); err != nil {
+		_ = df.Close()
+		return fmt.Errorf("chmod directory %q: %w", path, err)
+	}
+	if err := syncDirFileFn(df); err != nil {
+		_ = df.Close()
+		return fmt.Errorf("sync directory %q: %w", path, err)
+	}
+	if err := df.Close(); err != nil {
+		return fmt.Errorf("close directory %q: %w", path, err)
+	}
+	return nil
+}
+
+func copyDirPreservingModes(ctx context.Context, src, dst string) error {
+	_, err := copyDirPreservingModesWithHooks(ctx, src, dst, nil)
+	return err
+}
+
+func copyDirPreservingModesWithHooks(
+	ctx context.Context,
+	src, dst string,
+	onDestCreated func(destDev, destIno uint64) error,
+) (copyDirResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return copyDirResult{}, err
+	}
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		return copyDirResult{}, fmt.Errorf("stat source directory: %w", err)
+	}
+	if !srcInfo.IsDir() {
+		return copyDirResult{}, fmt.Errorf("source %q is not a directory", src)
+	}
+	checkMount, err := newWalkMountChecker(src, srcInfo)
+	if err != nil {
+		return copyDirResult{}, fmt.Errorf("verify mount boundary for root %q: %w", src, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return copyDirResult{}, fmt.Errorf("create destination parent: %w", err)
+	}
+	rootPerm := dirModePermFn(srcInfo)
+	// Exclusively reserve dst with temporary owner-writable permissions so children can be populated
+	// even if src has read-only directory permissions; exact modes are applied in postorder below.
+	if err := os.Mkdir(dst, 0o700); err != nil {
+		return copyDirResult{}, fmt.Errorf("reserve destination directory: %w", err)
+	}
+
+	destDev, destIno, hasDestID, err := dirIdentity(dst)
+	if err != nil {
+		return copyDirResult{destCleanupFailed: true}, fmt.Errorf("capture destination staging directory identity for %q: %w", dst, err)
+	}
+	if !hasDestID {
+		return copyDirResult{destCleanupFailed: true}, fmt.Errorf("cannot capture destination staging directory identity for %q", dst)
+	}
+
+	type dirPerm struct {
+		path string
+		perm fs.FileMode
+	}
+	dirPerms := []dirPerm{{path: dst, perm: rootPerm}}
+	cleanupDst := func(cause error) (copyDirResult, error) {
+		currentSource, err := os.Lstat(src)
+		if err != nil {
+			return copyDirResult{destCleanupFailed: true}, fmt.Errorf("%w (verify copy source %q: %w)", cause, src, err)
+		}
+		if !os.SameFile(srcInfo, currentSource) {
+			return copyDirResult{destCleanupFailed: true}, fmt.Errorf("%w (copy source %q changed before cleanup)", cause, src)
+		}
+		if err := removeMovieMoveCopy(dst, destDev, destIno); err != nil {
+			return copyDirResult{destCleanupFailed: true}, fmt.Errorf("%w (cleanup copied destination %q failed: %w)", cause, dst, err)
+		}
+		return copyDirResult{}, cause
+	}
+
+	if onDestCreated != nil {
+		if err := onDestCreated(destDev, destIno); err != nil {
+			return cleanupDst(fmt.Errorf("journal destination staging identity: %w", err))
+		}
+	}
+
+	if err := verifyMovieCopyDirectoryAccess(src, dst); err != nil {
+		return cleanupDst(err)
+	}
+
+	if err := filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		sameMount, merr := checkMount(path, info)
+		if merr != nil {
+			return fmt.Errorf("verify mount boundary for %q: %w", rel, merr)
+		}
+		if !sameMount {
+			return fmt.Errorf("refusing to traverse nested mount point %q", rel)
+		}
+		mode := info.Mode()
+		switch {
+		case mode&fs.ModeSymlink != 0:
+			return fmt.Errorf("refusing to copy symlink %q", rel)
+		case mode.IsDir():
+			if err := os.Mkdir(target, 0o700); err != nil {
+				return err
+			}
+			if err := verifyMovieCopyDirectoryAccess(path, target); err != nil {
+				return err
+			}
+			dirPerms = append(dirPerms, dirPerm{path: target, perm: dirModePermFn(info)})
+			return nil
+		case mode.IsRegular():
+			return copyFileContents(ctx, path, target, mode.Perm(), info.ModTime())
+		default:
+			return fmt.Errorf("refusing to copy unsupported non-regular file %q (%s)", rel, mode.Type())
+		}
+	}); err != nil {
+		return cleanupDst(err)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return cleanupDst(err)
+	}
+
+	// Restore exact directory modes and sync directory entries bottom-up so read-only parent
+	// modes do not block child chmods or directory opens.
+	for i := len(dirPerms) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return cleanupDst(err)
+		}
+		if err := syncAndChmodDir(dirPerms[i].path, dirPerms[i].perm); err != nil {
+			return cleanupDst(err)
+		}
+	}
+	return copyDirResult{}, nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (cr contextReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return cr.r.Read(p)
+}
+
+type writerOnly struct {
+	io.Writer
+}
+
+func copyFileContents(ctx context.Context, src, dst string, mode fs.FileMode, modTime time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	if info, serr := in.Stat(); serr != nil {
+		return serr
+	} else if !info.Mode().IsRegular() {
+		return fmt.Errorf("source %q is not a regular file", src)
+	} else if modTime.IsZero() {
+		modTime = info.ModTime()
+	}
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := checkMovieCopyAccess(in, out); err != nil {
+		_ = out.Close()
+		return err
+	}
+	buf := make([]byte, 128*1024)
+	if _, err := io.CopyBuffer(writerOnly{out}, contextReader{ctx: ctx, r: in}, buf); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Chmod(mode); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("chmod file %q: %w", dst, err)
+	}
+	if !modTime.IsZero() {
+		if err := chtimesFileFn(dst, modTime, modTime); err != nil {
+			_ = out.Close()
+			return fmt.Errorf("restore modification time for %q: %w", dst, err)
+		}
+	}
+	if err := syncFileFn(out); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("sync file %q: %w", dst, err)
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Server) handleDeleteMovie(w http.ResponseWriter, r *http.Request) {
@@ -538,6 +1674,7 @@ func (s *Server) handleDeleteMovie(w http.ResponseWriter, r *http.Request) {
 	opts := library.DeleteOptions{
 		DeleteFiles:        parseBoolQuery(r, "deleteFiles", false),
 		AddImportExclusion: parseBoolQuery(r, "addImportExclusion", false),
+		BeforeDelete:       s.reconcilePendingMovieMoveLocked,
 	}
 	if err := s.library.DeleteMovie(r.Context(), id, opts); err != nil {
 		if errors.Is(err, library.ErrMovieNotFound) {
@@ -602,7 +1739,28 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	apply := func(updated domain.Movie) domain.Movie {
+	type plannedEditorUpdate struct {
+		existingPath string
+		updated      domain.Movie
+	}
+	planned := make([]plannedEditorUpdate, 0, len(req.MovieIDs))
+	seenMovieIDs := make(map[int64]struct{}, len(req.MovieIDs))
+	for _, movieID := range req.MovieIDs {
+		if _, dup := seenMovieIDs[movieID]; dup {
+			continue
+		}
+		seenMovieIDs[movieID] = struct{}{}
+		existing, err := s.library.GetMovie(ctx, movieID)
+		if err != nil {
+			if errors.Is(err, library.ErrMovieNotFound) {
+				writeError(w, http.StatusNotFound, fmt.Sprintf("Movie %d not found", movieID), s.redactor)
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			return
+		}
+
+		updated := *existing
 		if req.Monitored != nil {
 			updated.Monitored = *req.Monitored
 		}
@@ -625,44 +1783,46 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 			updated.Tags = applyEditorTags(updated.Tags, req.Tags, req.ApplyTags)
 		}
 
-		return updated
-	}
-	writeEditError := func(err error, updated domain.Movie) {
-		s.writeMovieMutationError(w, err, MovieResource{
-			ID:               updated.ID,
-			TMDBID:           updated.TMDBID,
-			QualityProfileID: updated.QualityProfileID,
-			RootFolderPath:   updated.RootFolderPath,
-			Path:             updated.Path,
+		shouldMove := moveFiles && existing.Path != "" && updated.Path != "" && filepath.Clean(existing.Path) != filepath.Clean(updated.Path)
+		err = s.library.ValidateMovieUpdate(ctx, updated)
+		if err == nil && shouldMove {
+			_, _, err = s.library.ValidateStoredMovieMove(ctx, updated.ID, existing.Path, updated.Path)
+		}
+		if err != nil {
+			s.writeMovieMutationError(w, err, MovieResource{
+				ID:               updated.ID,
+				TMDBID:           updated.TMDBID,
+				QualityProfileID: updated.QualityProfileID,
+				RootFolderPath:   updated.RootFolderPath,
+				Path:             updated.Path,
+			})
+			return
+		}
+
+		planned = append(planned, plannedEditorUpdate{
+			existingPath: existing.Path,
+			updated:      updated,
 		})
 	}
-	for _, movieID := range req.MovieIDs {
-		existing, err := s.library.GetMovie(ctx, movieID)
+
+	for _, item := range planned {
+		saved, moved, err := s.updateMovieWithOptionalMove(ctx, item.existingPath, item.updated, moveFiles)
 		if err != nil {
-			if errors.Is(err, library.ErrMovieNotFound) {
-				writeError(w, http.StatusNotFound, fmt.Sprintf("Movie %d not found", movieID), s.redactor)
+			if errors.Is(err, errMovieDirMoveFailed) {
+				writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 				return
 			}
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			s.writeMovieMutationError(w, err, MovieResource{
+				ID:               item.updated.ID,
+				TMDBID:           item.updated.TMDBID,
+				QualityProfileID: item.updated.QualityProfileID,
+				RootFolderPath:   item.updated.RootFolderPath,
+				Path:             item.updated.Path,
+			})
 			return
 		}
-
-		updated := apply(*existing)
-		if err := s.library.ValidateMovieEdit(ctx, *existing, updated, moveFiles); err != nil {
-			writeEditError(err, updated)
-			return
-		}
-	}
-
-	for _, movieID := range req.MovieIDs {
-		var updated domain.Movie
-		saved, err := s.library.EditMovie(ctx, movieID, moveFiles, func(current domain.Movie) domain.Movie {
-			updated = apply(current)
-			return updated
-		})
-		if err != nil {
-			writeEditError(err, updated)
-			return
+		if moved {
+			delete(state.filesByMovie, saved.ID)
 		}
 
 		hydrated, err := s.hydrateMovieResource(ctx, *saved, &state)
@@ -697,6 +1857,7 @@ func (s *Server) handleMovieEditorDelete(w http.ResponseWriter, r *http.Request)
 	opts := library.DeleteOptions{
 		DeleteFiles:        req.DeleteFiles != nil && *req.DeleteFiles,
 		AddImportExclusion: req.AddImportExclusion != nil && *req.AddImportExclusion,
+		BeforeDelete:       s.reconcilePendingMovieMoveLocked,
 	}
 	for _, movieID := range req.MovieIDs {
 		if err := s.library.DeleteMovie(r.Context(), movieID, opts); err != nil && !errors.Is(err, library.ErrMovieNotFound) {
@@ -833,6 +1994,8 @@ func (s *Server) writeMovieMutationError(w http.ResponseWriter, err error, res M
 			ErrorMessage:   err.Error(),
 			AttemptedValue: res.RootFolderPath,
 		}}, s.redactor)
+	case errors.Is(err, library.ErrMoviePathConflict):
+		writeError(w, http.StatusConflict, err.Error(), s.redactor)
 	case errors.Is(err, library.ErrMovieNotFound), errors.Is(err, metadata.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error(), s.redactor)
 	case strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed"):

@@ -372,11 +372,13 @@ func failDownloadsSelectOptions() []SelectOptionResource {
 func qualitySourceSelectOptions() []SelectOptionResource {
 	return []SelectOptionResource{
 		{Value: 0, Name: "Unknown", Order: 0},
-		{Value: 6, Name: "Television", Order: 1},
-		{Value: 7, Name: "WEB-DL", Order: 2},
-		{Value: 8, Name: "WEBRip", Order: 3},
-		{Value: 5, Name: "DVD", Order: 4},
-		{Value: 9, Name: "Bluray", Order: 5},
+		{Value: 1, Name: "Television", Order: 1},
+		{Value: 2, Name: "TelevisionRaw", Order: 2},
+		{Value: 3, Name: "Web", Order: 3},
+		{Value: 4, Name: "WebRip", Order: 4},
+		{Value: 5, Name: "DVD", Order: 5},
+		{Value: 6, Name: "Bluray", Order: 6},
+		{Value: 7, Name: "BlurayRaw", Order: 7},
 	}
 }
 
@@ -1796,8 +1798,7 @@ func customFormatSpecToSchema(spec domain.CustomFormatSpec) CustomFormatSpecific
 		fields = []FieldResource{{Name: "value", Label: "Flag", Type: "select", SelectOptions: indexerFlagSelectOptions(), Value: int(s.Flag)}}
 	case domain.SourceSpecification:
 		implName = "Source"
-		srcID, _ := s.Source.RadarrID()
-		fields = []FieldResource{{Name: "value", Label: "Source", Type: "select", SelectOptions: qualitySourceSelectOptions(), Value: srcID}}
+		fields = []FieldResource{{Name: "value", Label: "Source", Type: "select", SelectOptions: qualitySourceSelectOptions(), Value: s.Source.SonarrID()}}
 	case domain.ResolutionSpecification:
 		implName = "Resolution"
 		fields = []FieldResource{{Name: "value", Label: "Resolution", Type: "select", SelectOptions: resolutionSelectOptions(), Value: s.Resolution}}
@@ -1875,7 +1876,7 @@ func customFormatSpecFromSchema(schema CustomFormatSpecificationSchema) (domain.
 		if err != nil {
 			return nil, err
 		}
-		spec = domain.SourceSpecification{Name: schema.Name, Negate: schema.Negate, Required: schema.Required, Source: src}
+		spec = domain.NewSonarrSourceSpecification(schema.Name, schema.Negate, schema.Required, src)
 	case domain.CustomFormatSpecResolution:
 		resVal, err := fi.intVal(0, "value")
 		if err != nil {
@@ -1924,15 +1925,15 @@ func parseSourceField(fi fieldIndex) (domain.QualitySource, error) {
 		return domain.QualitySourceUnknown, nil
 	}
 	if s, isStr := v.(string); isStr {
-		if id, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
-			if src, valid := domain.QualitySourceFromRadarrID(id); valid {
+		trimmed := strings.TrimSpace(s)
+		if id, err := strconv.Atoi(trimmed); err == nil {
+			if src, valid := domain.QualitySourceFromSonarrID(id); valid {
 				return src, nil
 			}
 			return "", newValidationErr("value", fmt.Sprintf("invalid quality source %d", id), v)
 		}
-		norm := domain.QualitySource(strings.ToLower(strings.TrimSpace(s)))
-		if norm.Valid() {
-			return norm, nil
+		if src, valid := domain.QualitySourceFromSonarrName(trimmed); valid {
+			return src, nil
 		}
 		return "", newValidationErr("value", fmt.Sprintf("invalid quality source %q", s), v)
 	}
@@ -1940,7 +1941,7 @@ func parseSourceField(fi fieldIndex) (domain.QualitySource, error) {
 	if err != nil {
 		return "", newValidationErr("value", err.Error(), v)
 	}
-	src, valid := domain.QualitySourceFromRadarrID(id)
+	src, valid := domain.QualitySourceFromSonarrID(id)
 	if !valid {
 		return "", newValidationErr("value", fmt.Sprintf("invalid quality source %d", id), v)
 	}

@@ -1,6 +1,7 @@
 package scheduler_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"database/sql"
@@ -1243,5 +1244,387 @@ func TestConcurrentMovieAndTVCommandsRaceFree(t *testing.T) {
 		if final.Status != domain.CommandStatusCompleted {
 			t.Fatalf("concurrent command %s (%d) status=%s exception=%s", final.Name, final.ID, final.Status, final.Exception)
 		}
+	}
+}
+
+func TestCrossSeasonScenePackGrabAndUnapprovedUpgradeProtection(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	seriesRootDir := filepath.Join(base, "tv")
+	dlDir := filepath.Join(base, "downloads")
+	for _, d := range []string{seriesRootDir, dlDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", d, err)
+		}
+	}
+	st := openTestStore(t, base)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339Nano)
+	oldTime := now.Add(-2 * time.Minute)
+
+	if _, err := st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path:       seriesRootDir,
+		Accessible: 1,
+		MediaType:  string(domain.MediaTypeSeries),
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolderWithMediaType: %v", err)
+	}
+
+	profileItems, _ := json.Marshal([]domain.QualityProfileItem{
+		{Quality: &domain.QualityWEBDL720p, Allowed: true},
+		{Quality: &domain.QualityBluray1080p, Allowed: true},
+	})
+	qp, err := st.WriteQueries().CreateQualityProfileWithMediaType(ctx, sqlc.CreateQualityProfileWithMediaTypeParams{
+		Name:                  "TV-HD",
+		MediaType:             string(domain.MediaTypeSeries),
+		UpgradeAllowed:        1,
+		Cutoff:                int64(domain.QualityBluray1080p.ID),
+		ItemsJson:             string(profileItems),
+		MinUpgradeFormatScore: 1,
+		FormatItemsJson:       "[]",
+		LanguageID:            int64(domain.LanguageEnglish.ID),
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	seriesDir := filepath.Join(seriesRootDir, "CrossScene")
+	if err := os.MkdirAll(seriesDir, 0o750); err != nil {
+		t.Fatalf("mkdir seriesDir: %v", err)
+	}
+	serRow, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:             555001,
+		Title:              "CrossScene",
+		OriginalTitle:      "CrossScene",
+		SortTitle:          "crossscene",
+		CleanTitle:         "crossscene",
+		TitleSlug:          "crossscene",
+		Year:               2022,
+		Runtime:            45,
+		Status:             string(domain.SeriesStatusContinuing),
+		SeriesType:         string(domain.SeriesTypeStandard),
+		Monitored:          1,
+		SeasonFolder:       1,
+		UseSceneNumbering:  1,
+		Path:               seriesDir,
+		RootFolderPath:     seriesRootDir,
+		QualityProfileID:   qp.ID,
+		OriginalLanguageID: int64(domain.LanguageEnglish.ID),
+		GenresJson:         "[]",
+		RatingsJson:        "{}",
+		ImagesJson:         "[]",
+		AddedAt:            nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+
+	// Canonical S02 is Scene S03; Canonical S03 is Scene S04.
+	createEp := func(tvdbID int64, s, e, sceneS, sceneE int) sqlc.Episode {
+		t.Helper()
+		row, cerr := st.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+			SeriesID:           serRow.ID,
+			TvdbID:             tvdbID,
+			SeasonNumber:       int64(s),
+			EpisodeNumber:      int64(e),
+			Title:              fmt.Sprintf("S%02dE%02d", s, e),
+			Monitored:          1,
+			AirDate:            "2024-01-01",
+			AirDateUtc:         sql.NullString{String: "2024-01-01T00:00:00Z", Valid: true},
+			SceneSeasonNumber:  sql.NullInt64{Int64: int64(sceneS), Valid: true},
+			SceneEpisodeNumber: sql.NullInt64{Int64: int64(sceneE), Valid: true},
+		})
+		if cerr != nil {
+			t.Fatalf("CreateEpisode S%02dE%02d: %v", s, e, cerr)
+		}
+		return row
+	}
+	epS02E01 := createEp(555101, 2, 1, 3, 1)
+	epS02E02 := createEp(555102, 2, 2, 3, 2)
+	epS03E01 := createEp(555201, 3, 1, 4, 1)
+	epS03E02 := createEp(555202, 3, 2, 4, 2)
+
+	packTitle := "CrossScene.S03.1080p.BluRay.x264-GOOD"
+	packTorrent, err := indexer.BuildTorrent(packTitle+".mkv", []byte("cross-scene-good"), "http://127.0.0.1:9999/announce")
+	if err != nil {
+		t.Fatalf("BuildTorrent: %v", err)
+	}
+	packMeta, err := indexer.ParseTorrent(packTorrent)
+	if err != nil {
+		t.Fatalf("ParseTorrent: %v", err)
+	}
+	multiPackTitle := "CrossScene.S03-S04.1080p.BluRay.x264-MULTI"
+	multiPackTorrent, err := indexer.BuildTorrent(multiPackTitle+".mkv", []byte("multi-season pack"), "http://127.0.0.1:9999/announce")
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiPackMeta, err := indexer.ParseTorrent(multiPackTorrent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dl/good.torrent":
+			_, _ = w.Write(packTorrent)
+		case "/dl/multi.torrent":
+			_, _ = w.Write(multiPackTorrent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer dlSrv.Close()
+
+	idxID := seedTorznabIndexer(t, st, "ScenePackTorznab", dlSrv.URL, 10)
+	rawDLSettings, _ := json.Marshal(map[string]any{
+		"host":          "qbit-scene",
+		"port":          8080,
+		"movieCategory": "movies",
+		"tvCategory":    "tv-sonarr",
+	})
+	dlRow, err := st.WriteQueries().CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
+		Kind:         string(domain.DownloadClientKindQBittorrent),
+		Name:         "SceneQBit",
+		Enabled:      1,
+		Priority:     1,
+		SettingsJson: string(rawDLSettings),
+		TagsJson:     "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateDownloadClient: %v", err)
+	}
+	mockClient := &mockCategoryDownloadClient{
+		cfg: domain.DownloadClientConfig{
+			ID:       dlRow.ID,
+			Kind:     domain.DownloadClientKindQBittorrent,
+			Name:     dlRow.Name,
+			Enabled:  true,
+			Priority: 1,
+			Settings: domain.QBittorrentSettings{Host: "qbit-scene", Port: 8080, Category: "movies"},
+		},
+		movieCategory: "movies",
+		tvCategory:    "tv-sonarr",
+	}
+
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store:               st,
+		Prober:              &stubSchedulerProber{},
+		AllowedDownloadDirs: []string{dlDir},
+		ReadinessAge:        10 * time.Second,
+		SampleMinDuration:   2 * time.Second,
+		Clock:               func() time.Time { return now },
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return mockClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Part 1: Grabbing Scene S03 pack with nil episodes must resolve via scene-first FullSeason matching
+	// to canonical S02 (epS02E01, epS02E02), NOT canonical S03.
+	ser := domain.Series{
+		ID:                serRow.ID,
+		TVDBID:            555001,
+		Title:             "CrossScene",
+		CleanTitle:        "crossscene",
+		SeriesType:        domain.SeriesTypeStandard,
+		UseSceneNumbering: true,
+		Monitored:         true,
+		SeasonFolder:      true,
+		Path:              seriesDir,
+		RootFolderPath:    seriesRootDir,
+		QualityProfileID:  qp.ID,
+	}
+	_, err = svc.GrabEpisodeRelease(ctx, ser, nil, domain.ReleaseInfo{
+		IndexerID:   idxID,
+		Indexer:     "ScenePackTorznab",
+		GUID:        "guid-cross-scene-s03",
+		Title:       packTitle,
+		DownloadURL: dlSrv.URL + "/dl/good.torrent",
+		InfoHash:    packMeta.InfoHash,
+		Protocol:    domain.ProtocolTorrent,
+		Size:        2_000_000_000,
+	})
+	if err != nil {
+		t.Fatalf("GrabEpisodeRelease: %v", err)
+	}
+
+	goodDLID := strings.ToUpper(packMeta.InfoHash)
+	grabRows, err := st.ReadQueries().ListHistoryByDownloadID(ctx, goodDLID)
+	if err != nil {
+		t.Fatalf("ListHistoryByDownloadID: %v", err)
+	}
+	var grabbedIDs []int64
+	for _, hr := range grabRows {
+		if hr.EventType == string(domain.HistoryEventGrabbed) && hr.EpisodeID.Valid {
+			grabbedIDs = append(grabbedIDs, hr.EpisodeID.Int64)
+		}
+	}
+	slices.Sort(grabbedIDs)
+	wantGrabbed := []int64{epS02E01.ID, epS02E02.ID}
+	slices.Sort(wantGrabbed)
+	if !slices.Equal(grabbedIDs, wantGrabbed) {
+		t.Fatalf("Scene S03 pack grab recorded episode IDs %v, want canonical S02 IDs %v (not S03 %v)",
+			grabbedIDs, wantGrabbed, []int64{epS03E01.ID, epS03E02.ID})
+	}
+
+	// Stage completed Bluray-1080p pack files and import them.
+	goodPackDir := filepath.Join(dlDir, packTitle)
+	if err := os.MkdirAll(goodPackDir, 0o750); err != nil {
+		t.Fatalf("mkdir goodPackDir: %v", err)
+	}
+	goodPayloads := [][]byte{bytes.Repeat([]byte("b"), 4096), bytes.Repeat([]byte("c"), 4096)}
+	for i, fn := range []string{
+		"CrossScene.S03E01.1080p.BluRay.x264-GOOD.mkv",
+		"CrossScene.S03E02.1080p.BluRay.x264-GOOD.mkv",
+	} {
+		p := filepath.Join(goodPackDir, fn)
+		if err := os.WriteFile(p, goodPayloads[i], 0o644); err != nil {
+			t.Fatalf("write %s: %v", fn, err)
+		}
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes %s: %v", fn, err)
+		}
+	}
+	mockClient.setItems(download.DownloadItem{
+		DownloadID: goodDLID,
+		Title:      packTitle,
+		Category:   "tv-sonarr",
+		Protocol:   domain.ProtocolTorrent,
+		TotalSize:  8192,
+		OutputPath: goodPackDir,
+		Status:     download.ItemStatusCompleted,
+	})
+	pollRes, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		t.Fatalf("RefreshMonitoredDownloads (good pack): %v", err)
+	}
+	if pollRes.Imported != 1 {
+		t.Fatalf("good pack pollRes = %+v, want Imported=1", pollRes)
+	}
+
+	ep21AfterGood, err := st.ReadQueries().GetEpisode(ctx, epS02E01.ID)
+	if err != nil || !ep21AfterGood.EpisodeFileID.Valid {
+		t.Fatalf("expected S02E01 imported after good pack, err=%v row=%+v", err, ep21AfterGood)
+	}
+	ep22AfterGood, err := st.ReadQueries().GetEpisode(ctx, epS02E02.ID)
+	if err != nil || !ep22AfterGood.EpisodeFileID.Valid {
+		t.Fatalf("expected S02E02 imported after good pack, err=%v row=%+v", err, ep22AfterGood)
+	}
+	for _, id := range []int64{epS03E01.ID, epS03E02.ID} {
+		ep, err := st.ReadQueries().GetEpisode(ctx, id)
+		if err != nil || ep.EpisodeFileID.Valid {
+			t.Fatalf("canonical season 3 episode %d unexpectedly linked: file=%+v err=%v", id, ep.EpisodeFileID, err)
+		}
+	}
+	origFileID21 := ep21AfterGood.EpisodeFileID.Int64
+	origFileID22 := ep22AfterGood.EpisodeFileID.Int64
+	assertGoodPayloads := func() {
+		t.Helper()
+		for i, fileID := range []int64{origFileID21, origFileID22} {
+			file, err := st.ReadQueries().GetEpisodeFile(ctx, fileID)
+			if err != nil {
+				t.Fatalf("load S02E%02d good-pack file: %v", i+1, err)
+			}
+			got, err := os.ReadFile(file.Path)
+			if err != nil || !bytes.Equal(got, goodPayloads[i]) {
+				t.Fatalf("S02E%02d good-pack payload mismatch at %q: %v", i+1, file.Path, err)
+			}
+		}
+	}
+	assertGoodPayloads()
+
+	// Part 2: A completed download whose grab history approved ONLY canonical S03 episodes
+	// must NOT bypass upgrade validation when its files resolve via scene numbering to canonical S02
+	// episodes that already have higher-quality Bluray-1080p files.
+	const badDLID = "MISMATCHED-SCENE-PACK-DL"
+	badPackTitle := "CrossScene.S03.720p.WEB-DL.x264-LOW"
+	qLowJSON, _ := json.Marshal(domain.QualityModel{Quality: domain.QualityWEBDL720p})
+	for _, approvedS03ID := range []int64{epS03E01.ID, epS03E02.ID} {
+		if _, err := st.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+			SeriesID:      sql.NullInt64{Int64: serRow.ID, Valid: true},
+			EpisodeID:     sql.NullInt64{Int64: approvedS03ID, Valid: true},
+			SourceTitle:   badPackTitle,
+			QualityJson:   string(qLowJSON),
+			LanguagesJson: `[{"id":1,"name":"English"}]`,
+			EventType:     string(domain.HistoryEventGrabbed),
+			DownloadID:    badDLID,
+			DataJson:      `{}`,
+			Date:          nowStr,
+		}); err != nil {
+			t.Fatalf("CreateSeriesHistory mismatched grab: %v", err)
+		}
+	}
+
+	badPackDir := filepath.Join(dlDir, badPackTitle)
+	if err := os.MkdirAll(badPackDir, 0o750); err != nil {
+		t.Fatalf("mkdir badPackDir: %v", err)
+	}
+	for _, fn := range []string{
+		"CrossScene.S03E01.720p.WEB-DL.x264-LOW.mkv",
+		"CrossScene.S03E02.720p.WEB-DL.x264-LOW.mkv",
+	} {
+		p := filepath.Join(badPackDir, fn)
+		if err := os.WriteFile(p, bytes.Repeat([]byte("l"), 4096), 0o644); err != nil {
+			t.Fatalf("write %s: %v", fn, err)
+		}
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes %s: %v", fn, err)
+		}
+	}
+	mockClient.setItems(download.DownloadItem{
+		DownloadID: badDLID,
+		Title:      badPackTitle,
+		Category:   "tv-sonarr",
+		Protocol:   domain.ProtocolTorrent,
+		TotalSize:  8192,
+		OutputPath: badPackDir,
+		Status:     download.ItemStatusCompleted,
+	})
+
+	badPollRes, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		t.Fatalf("RefreshMonitoredDownloads (mismatched pack): %v", err)
+	}
+	if badPollRes.Imported != 0 || badPollRes.Blocked != 1 {
+		t.Fatalf("mismatched grab pack pollRes = %+v, want Imported=0 Blocked=1", badPollRes)
+	}
+
+	// Original Bluray-1080p files on canonical S02 must remain intact and untouched in both DB and disk.
+	ep21AfterBad, err := st.ReadQueries().GetEpisode(ctx, epS02E01.ID)
+	if err != nil || !ep21AfterBad.EpisodeFileID.Valid || ep21AfterBad.EpisodeFileID.Int64 != origFileID21 {
+		t.Fatalf("S02E01 file was unexpectedly replaced: got %+v, want fileID=%d", ep21AfterBad.EpisodeFileID, origFileID21)
+	}
+	ep22AfterBad, err := st.ReadQueries().GetEpisode(ctx, epS02E02.ID)
+	if err != nil || !ep22AfterBad.EpisodeFileID.Valid || ep22AfterBad.EpisodeFileID.Int64 != origFileID22 {
+		t.Fatalf("S02E02 file was unexpectedly replaced: got %+v, want fileID=%d", ep22AfterBad.EpisodeFileID, origFileID22)
+	}
+	assertGoodPayloads()
+
+	_, err = svc.GrabEpisodeRelease(ctx, ser, nil, domain.ReleaseInfo{
+		IndexerID: idxID, Indexer: "ScenePackTorznab", GUID: "guid-cross-scene-multi", Title: multiPackTitle,
+		DownloadURL: dlSrv.URL + "/dl/multi.torrent", InfoHash: multiPackMeta.InfoHash,
+		Protocol: domain.ProtocolTorrent, Size: 4_000_000_000,
+	})
+	if err != nil {
+		t.Fatalf("multi-season GrabEpisodeRelease: %v", err)
+	}
+	multiGrabRows, err := st.ReadQueries().ListHistoryByDownloadID(ctx, strings.ToUpper(multiPackMeta.InfoHash))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var multiGrabIDs []int64
+	for _, row := range multiGrabRows {
+		if row.EventType == string(domain.HistoryEventGrabbed) && row.EpisodeID.Valid {
+			multiGrabIDs = append(multiGrabIDs, row.EpisodeID.Int64)
+		}
+	}
+	slices.Sort(multiGrabIDs)
+	wantMultiGrabIDs := []int64{epS02E01.ID, epS02E02.ID, epS03E01.ID, epS03E02.ID}
+	slices.Sort(wantMultiGrabIDs)
+	if !slices.Equal(multiGrabIDs, wantMultiGrabIDs) {
+		t.Fatalf("multi-season grab recorded episode IDs %v, want %v", multiGrabIDs, wantMultiGrabIDs)
 	}
 }

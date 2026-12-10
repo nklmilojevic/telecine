@@ -389,3 +389,364 @@ api_key = "0123456789abcdef0123456789abcdef"
 		t.Fatalf("expected error when TELECINE_SONARR_PORT collides with Port")
 	}
 }
+
+func TestWhitespaceAPIKeyEnvIgnored(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "telecine.yaml")
+	const fileKey = "deadbeefdeadbeefdeadbeefdeadbeef"
+	yamlContent := "host: 127.0.0.1\nport: 7878\ndata_dir: " + dir + "\napi_key: " + fileKey + "\n"
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+
+	cfg, err := config.LoadWithEnv(yamlPath, func(k string) (string, bool) {
+		if k == "TELECINE_API_KEY" {
+			return "   \t\n ", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnv with whitespace TELECINE_API_KEY: %v", err)
+	}
+	if cfg.APIKey != fileKey {
+		t.Fatalf("APIKey = %q, want file key %q", cfg.APIKey, fileKey)
+	}
+	if cfg.APIKeyManagedByEnv() {
+		t.Fatalf("expected APIKeyManagedByEnv() == false for whitespace-only TELECINE_API_KEY")
+	}
+}
+
+func TestSaveAPIKeyPreservesImplicitDBPathWithEnvDataDir(t *testing.T) {
+	for _, ext := range []string{".yaml", ".toml"} {
+		t.Run(ext, func(t *testing.T) {
+			dir := t.TempDir()
+			envDataDir := filepath.Join(dir, "env-data")
+			cfgPath := filepath.Join(dir, "config"+ext)
+
+			lookup := func(k string) (string, bool) {
+				if k == "TELECINE_DATA_DIR" {
+					return envDataDir, true
+				}
+				return "", false
+			}
+
+			// First-run load with TELECINE_DATA_DIR and no explicit db_path on disk.
+			initial, err := config.LoadWithEnv(cfgPath, lookup)
+			if err != nil {
+				t.Fatalf("initial LoadWithEnv: %v", err)
+			}
+			wantDB := filepath.Join(envDataDir, "telecine.db")
+			if initial.DBPath != wantDB {
+				t.Fatalf("initial DBPath = %q, want %q", initial.DBPath, wantDB)
+			}
+
+			// Rotate the API key using SaveAPIKey with Default() (as host config & migration do).
+			const rotatedKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			if err := config.SaveAPIKey(cfgPath, config.Default(), rotatedKey); err != nil {
+				t.Fatalf("SaveAPIKey: %v", err)
+			}
+
+			rawAfter, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatalf("read config after SaveAPIKey: %v", err)
+			}
+			if strings.Contains(string(rawAfter), "db_path") {
+				t.Fatalf("expected db_path to remain omitted after SaveAPIKey, got:\n%s", string(rawAfter))
+			}
+
+			// Reload with the same TELECINE_DATA_DIR override: must still resolve DB under envDataDir.
+			reloaded, err := config.LoadWithEnv(cfgPath, lookup)
+			if err != nil {
+				t.Fatalf("reload LoadWithEnv: %v", err)
+			}
+			if reloaded.APIKey != rotatedKey {
+				t.Fatalf("reloaded APIKey = %q, want %q", reloaded.APIKey, rotatedKey)
+			}
+			if reloaded.DBPath != wantDB {
+				t.Fatalf("reloaded DBPath = %q, want %q (env data dir)", reloaded.DBPath, wantDB)
+			}
+
+			// Also verify SaveAPIKey with a baseCfg containing an env-derived DBPath still keeps
+			// an existing file's omitted db_path implicit.
+			const rotatedKey2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			if err := config.SaveAPIKey(cfgPath, reloaded, rotatedKey2); err != nil {
+				t.Fatalf("SaveAPIKey with derived baseCfg: %v", err)
+			}
+			rawAfter2, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatalf("read config after second SaveAPIKey: %v", err)
+			}
+			if strings.Contains(string(rawAfter2), "db_path") {
+				t.Fatalf("expected db_path to stay omitted when updating existing file, got:\n%s", string(rawAfter2))
+			}
+
+			// Explicit db_path in the file must still be preserved across rotations.
+			explicitDB := filepath.Join(dir, "explicit.db")
+			explicitCfg := config.Default()
+			explicitCfg.APIKey = rotatedKey2
+			explicitCfg.DBPath = explicitDB
+			if err := config.Save(cfgPath, explicitCfg); err != nil {
+				t.Fatalf("Save explicit config: %v", err)
+			}
+			const rotatedKey3 = "cccccccccccccccccccccccccccccccc"
+			if err := config.SaveAPIKey(cfgPath, config.Default(), rotatedKey3); err != nil {
+				t.Fatalf("SaveAPIKey explicit: %v", err)
+			}
+			reloadedExplicit, err := config.LoadWithEnv(cfgPath, lookup)
+			if err != nil {
+				t.Fatalf("reload explicit LoadWithEnv: %v", err)
+			}
+			if reloadedExplicit.APIKey != rotatedKey3 || reloadedExplicit.DBPath != explicitDB {
+				t.Fatalf("explicit config mismatch: key=%q db=%q, want key=%q db=%q",
+					reloadedExplicit.APIKey, reloadedExplicit.DBPath, rotatedKey3, explicitDB)
+			}
+		})
+	}
+}
+
+func TestSaveAPIKeyEmptyFileAndRejectsWhitespaceDBPath(t *testing.T) {
+	for _, ext := range []string{".yaml", ".toml"} {
+		t.Run(ext, func(t *testing.T) {
+			dir := t.TempDir()
+			envDataDir := filepath.Join(dir, "env-data")
+			cfgPath := filepath.Join(dir, "empty"+ext)
+			if err := os.WriteFile(cfgPath, []byte("   \n\t\n"), 0o600); err != nil {
+				t.Fatalf("write empty config: %v", err)
+			}
+
+			// Passing a baseCfg that has an env-derived DBPath must NOT bake db_path into an
+			// existing empty config file.
+			baseWithDerived := config.Default()
+			baseWithDerived.DataDir = envDataDir
+			baseWithDerived.DBPath = filepath.Join(envDataDir, "telecine.db")
+			baseWithDerived.TMDBAPIKey = "env-only-secret"
+			const newKey = "1234567890abcdef1234567890abcdef"
+			if err := config.SaveAPIKey(cfgPath, baseWithDerived, newKey); err != nil {
+				t.Fatalf("SaveAPIKey on empty file: %v", err)
+			}
+			raw, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatalf("read saved config: %v", err)
+			}
+			if strings.Contains(string(raw), "db_path") {
+				t.Fatalf("expected empty config file to have no explicit db_path, got:\n%s", string(raw))
+			}
+			if strings.Contains(string(raw), "env-only-secret") {
+				t.Fatalf("expected empty config file not to bake baseCfg env secrets, got:\n%s", string(raw))
+			}
+
+			lookup := func(k string) (string, bool) {
+				if k == "TELECINE_DATA_DIR" {
+					return envDataDir, true
+				}
+				return "", false
+			}
+			reloaded, err := config.LoadWithEnv(cfgPath, lookup)
+			if err != nil {
+				t.Fatalf("LoadWithEnv after SaveAPIKey on empty file: %v", err)
+			}
+			wantDB := filepath.Join(envDataDir, "telecine.db")
+			if reloaded.APIKey != newKey || reloaded.DBPath != wantDB {
+				t.Fatalf("reloaded mismatch: key=%q db=%q, want key=%q db=%q", reloaded.APIKey, reloaded.DBPath, newKey, wantDB)
+			}
+
+			// A whitespace-only db_path is rejected by LoadWithEnv, so SaveAPIKey and
+			// SaveAuthCredentials must also reject it instead of persisting an unloadable file.
+			wsPath := filepath.Join(dir, "whitespace-db"+ext)
+			wsBase := config.Default()
+			wsBase.DBPath = "   "
+			if err := config.SaveAPIKey(wsPath, wsBase, newKey); err == nil {
+				t.Fatalf("expected SaveAPIKey to reject whitespace-only baseCfg.DBPath")
+			}
+			if _, statErr := os.Stat(wsPath); !os.IsNotExist(statErr) {
+				t.Fatalf("expected rejected whitespace-db config not to be written, stat err=%v", statErr)
+			}
+
+			var wsContent string
+			if ext == ".toml" {
+				wsContent = "port = 8080\ndata_dir = \"" + filepath.ToSlash(dir) + "\"\ndb_path = \"   \"\napi_key = \"" + newKey + "\"\n"
+			} else {
+				wsContent = "port: 8080\ndata_dir: " + dir + "\ndb_path: \"   \"\napi_key: " + newKey + "\n"
+			}
+			if err := os.WriteFile(wsPath, []byte(wsContent), 0o600); err != nil {
+				t.Fatalf("write whitespace db_path file: %v", err)
+			}
+			if _, err := config.LoadWithEnv(wsPath, nil); err == nil {
+				t.Fatalf("expected LoadWithEnv to reject whitespace-only db_path")
+			}
+			if err := config.SaveAPIKey(wsPath, config.Default(), "fedcba0987654321fedcba0987654321"); err == nil {
+				t.Fatalf("expected SaveAPIKey to reject file containing whitespace-only db_path")
+			}
+			if err := config.SaveAuthCredentials(wsPath, "admin", "hash", config.AuthMethodForms); err == nil {
+				t.Fatalf("expected SaveAuthCredentials to reject file containing whitespace-only db_path")
+			}
+		})
+	}
+}
+
+func TestLoadWithEnvAndInitDoesNotWriteInvalidEffectiveConfig(t *testing.T) {
+	t.Parallel()
+	for _, apiKey := range []string{"", "environment-test-key"} {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "telecine.yaml")
+		lookup := func(name string) (string, bool) {
+			switch name {
+			case "TELECINE_PORT":
+				return "0", true
+			case "TELECINE_API_KEY":
+				return apiKey, apiKey != ""
+			default:
+				return "", false
+			}
+		}
+		if _, err := config.LoadWithEnvAndInit(cfgPath, lookup, config.InitOverrides{DBPath: filepath.Join(dir, "custom.db")}); err == nil {
+			t.Fatal("expected validation error for effective port 0")
+		}
+		if _, err := os.Stat(cfgPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("invalid first-run configuration wrote a config file: %v", err)
+		}
+	}
+}
+
+func TestLoadWithEnvAndInitExplicitOverrides(t *testing.T) {
+	dir := t.TempDir()
+	explicitDataDir := filepath.Join(dir, "library")
+	cfgPath := filepath.Join(explicitDataDir, "config.yaml")
+	envLookup := func(k string) (string, bool) {
+		switch k {
+		case "TELECINE_TMDB_API_KEY":
+			return "env-tmdb-secret", true
+		case "TELECINE_DATA_DIR":
+			return filepath.Join(dir, "transient-env-dir"), true
+		default:
+			return "", false
+		}
+	}
+
+	// First run with explicit InitOverrides.DataDir persists explicitDataDir without baking env vars or db_path.
+	cfg, err := config.LoadWithEnvAndInit(cfgPath, envLookup, config.InitOverrides{
+		DataDir: explicitDataDir,
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnvAndInit: %v", err)
+	}
+	if cfg.TMDBAPIKey != "env-tmdb-secret" {
+		t.Fatalf("expected env override in runtime cfg, got %q", cfg.TMDBAPIKey)
+	}
+
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read written config: %v", err)
+	}
+	if strings.Contains(string(raw), "env-tmdb-secret") || strings.Contains(string(raw), "transient-env-dir") {
+		t.Fatalf("expected env overrides not baked into config file, got:\n%s", string(raw))
+	}
+	if strings.Contains(string(raw), "db_path") {
+		t.Fatalf("expected implicit db_path omitted when only DataDir was specified, got:\n%s", string(raw))
+	}
+
+	// Loading the generated config without env or flags must resolve to explicitDataDir/telecine.db.
+	emptyEnv := func(string) (string, bool) { return "", false }
+	reloaded, err := config.LoadWithEnv(cfgPath, emptyEnv)
+	if err != nil {
+		t.Fatalf("reload LoadWithEnv: %v", err)
+	}
+	wantDB := filepath.Join(explicitDataDir, "telecine.db")
+	if reloaded.DataDir != explicitDataDir || reloaded.DBPath != wantDB {
+		t.Fatalf("reloaded DataDir=%q DBPath=%q, want DataDir=%q DBPath=%q", reloaded.DataDir, reloaded.DBPath, explicitDataDir, wantDB)
+	}
+
+	// Existing config files must not be overwritten by InitOverrides on subsequent loads.
+	reloaded2, err := config.LoadWithEnvAndInit(cfgPath, emptyEnv, config.InitOverrides{
+		DataDir: filepath.Join(dir, "other"),
+		DBPath:  filepath.Join(dir, "other.db"),
+	})
+	if err != nil {
+		t.Fatalf("reload2 LoadWithEnvAndInit: %v", err)
+	}
+	if reloaded2.DataDir != explicitDataDir || reloaded2.DBPath != wantDB {
+		t.Fatalf("existing file was unexpectedly overridden: DataDir=%q DBPath=%q", reloaded2.DataDir, reloaded2.DBPath)
+	}
+
+	// First run with explicit DBPath override and TELECINE_API_KEY must still persist the DB override
+	// without writing the environment API key to disk.
+	envKeyCfgPath := filepath.Join(dir, "env-key-init", "config.yaml")
+	explicitDB := filepath.Join(dir, "custom", "imported.db")
+	const envAPIKey = "11223344556677889900aabbccddeeff"
+	envWithKey := func(k string) (string, bool) {
+		if k == "TELECINE_API_KEY" {
+			return envAPIKey, true
+		}
+		return "", false
+	}
+	initCfg, err := config.LoadWithEnvAndInit(envKeyCfgPath, envWithKey, config.InitOverrides{
+		DBPath: explicitDB,
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnvAndInit with env key: %v", err)
+	}
+	if initCfg.DBPath != explicitDB || initCfg.APIKey != envAPIKey {
+		t.Fatalf("unexpected runtime cfg: DBPath=%q APIKey=%q", initCfg.DBPath, initCfg.APIKey)
+	}
+	rawEnvInit, err := os.ReadFile(envKeyCfgPath)
+	if err != nil {
+		t.Fatalf("expected config file persisted for explicit DBPath init override: %v", err)
+	}
+	if strings.Contains(string(rawEnvInit), envAPIKey) {
+		t.Fatalf("environment API key must not be persisted on disk, got:\n%s", string(rawEnvInit))
+	}
+	reloadedEnvKey, err := config.LoadWithEnv(envKeyCfgPath, envWithKey)
+	if err != nil {
+		t.Fatalf("reload LoadWithEnv with env key: %v", err)
+	}
+	if reloadedEnvKey.DBPath != explicitDB {
+		t.Fatalf("reloaded DBPath = %q, want %q", reloadedEnvKey.DBPath, explicitDB)
+	}
+}
+
+func TestNormalizeURLBase(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"/", ""},
+		{"///", ""},
+		{"media", "/media"},
+		{"/media", "/media"},
+		{"media/", "/media"},
+		{"/media/", "/media"},
+		{"//media", "/media"},
+		{"///media///", "/media"},
+		{"//media/sub/", "/media/sub"},
+	}
+	for _, tc := range cases {
+		if got := config.NormalizeURLBase(tc.in); got != tc.want {
+			t.Errorf("NormalizeURLBase(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestIsSensitiveKey(t *testing.T) {
+	sensitive := []string{
+		"apikey",
+		" api_key ",
+		"X-Api-Key",
+		"\tpassword\n",
+		"client_secret",
+		"refresh-token",
+		"custom_api_key",
+	}
+	for _, k := range sensitive {
+		if !config.IsSensitiveKey(k) {
+			t.Errorf("IsSensitiveKey(%q) = false, want true", k)
+		}
+	}
+	nonsensitive := []string{"", " ", "query", "category", "limit", "offset"}
+	for _, k := range nonsensitive {
+		if config.IsSensitiveKey(k) {
+			t.Errorf("IsSensitiveKey(%q) = true, want false", k)
+		}
+	}
+}

@@ -148,7 +148,7 @@ func executeImportSonarr(
 		lookupEnv = os.LookupEnv
 	}
 
-	cfg, telecineCfgPath, err := resolveTelecineImportConfig(telecineImportPathOpts{
+	cfg, initBase, telecineCfgPath, err := resolveTelecineImportConfig(telecineImportPathOpts{
 		telecineConfigPath: opts.telecineConfigPath,
 		dataDir:            opts.dataDir,
 		telecineDBPath:     opts.telecineDBPath,
@@ -166,29 +166,23 @@ func executeImportSonarr(
 		redactor.AddSecrets(opts.fromAPIKey)
 	}
 
-	targetCfg := ""
-	if !opts.dryRun {
-		targetCfg = telecineCfgPath
-	}
-
 	report, err := sonarrimport.Run(ctx, sonarrimport.Options{
-		FromDB:           fromDB,
-		BackupZip:        backupZip,
-		ConfigXML:        strings.TrimSpace(opts.configXMLPath),
-		FromURL:          strings.TrimSpace(opts.fromURL),
-		FromAPIKey:       strings.TrimSpace(opts.fromAPIKey),
-		TargetDB:         cfg.DBPath,
-		TargetConfigPath: targetCfg,
-		PreserveAPIKey:   opts.preserveAPIKey,
-		DryRun:           opts.dryRun,
-		Redactor:         redactor,
+		FromDB:         fromDB,
+		BackupZip:      backupZip,
+		ConfigXML:      strings.TrimSpace(opts.configXMLPath),
+		FromURL:        strings.TrimSpace(opts.fromURL),
+		FromAPIKey:     strings.TrimSpace(opts.fromAPIKey),
+		TargetDB:       cfg.DBPath,
+		PreserveAPIKey: opts.preserveAPIKey,
+		DryRun:         opts.dryRun,
+		Redactor:       redactor,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	if !opts.dryRun && opts.preserveAPIKey && report.APIKeyPreserved && report.ExtractedAPIKey != "" && telecineCfgPath != "" {
-		if err := config.SaveAPIKey(telecineCfgPath, cfg, report.ExtractedAPIKey); err != nil {
+		if err := config.SaveAPIKey(telecineCfgPath, initBase, report.ExtractedAPIKey); err != nil {
 			return nil, fmt.Errorf("preserve api key in %q: %w", telecineCfgPath, err)
 		}
 	}

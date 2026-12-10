@@ -220,8 +220,7 @@ func paginateSlice[T any](items []T, p PagingParams) PagingResource[T] {
 	page := max(1, p.Page)
 	pageSize := max(1, p.PageSize)
 	total := len(items)
-	start := (page - 1) * pageSize
-	if start >= total {
+	if total == 0 || page-1 > (total-1)/pageSize {
 		return PagingResource[T]{
 			Page:          page,
 			PageSize:      pageSize,
@@ -231,6 +230,7 @@ func paginateSlice[T any](items []T, p PagingParams) PagingResource[T] {
 			Records:       []T{},
 		}
 	}
+	start := (page - 1) * pageSize
 	end := min(start+pageSize, total)
 	recs := make([]T, end-start)
 	copy(recs, items[start:end])

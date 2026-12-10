@@ -615,8 +615,28 @@ func TestServiceEndToEnd(t *testing.T) {
 		t.Fatalf("expected blocklisted candidate to be filtered out, got %+v", candsAfterBlock)
 	}
 
+	subPath := res.Downloaded[0].Path
+	before, err := os.ReadFile(subPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockErr := errors.New("movie lock unavailable")
+	svc.SetMovieLocker(func(_ context.Context, movieID int64) (func(), error) {
+		if movieID != movie.ID {
+			t.Fatalf("movie lock ID = %d, want %d", movieID, movie.ID)
+		}
+		return nil, lockErr
+	})
+	if err := svc.DeleteMovieSubtitle(ctx, movie.ID, subPath); !errors.Is(err, lockErr) {
+		t.Fatalf("DeleteMovieSubtitle error = %v, want %v", err, lockErr)
+	}
+	if after, err := os.ReadFile(subPath); err != nil || string(after) != string(before) {
+		t.Fatalf("subtitle changed without movie lock: %v", err)
+	}
+
 	// Delete sidecar and verify removal.
-	if err := svc.DeleteMovieSubtitle(ctx, movie.ID, res.Downloaded[0].Path); err != nil {
+	svc.SetMovieLocker(nil)
+	if err := svc.DeleteMovieSubtitle(ctx, movie.ID, subPath); err != nil {
 		t.Fatalf("DeleteMovieSubtitle: %v", err)
 	}
 	if _, err := os.Stat(res.Downloaded[0].Path); !os.IsNotExist(err) {
@@ -2035,5 +2055,489 @@ func TestTVSubtitlesSeason404CooldownAndErrorNotCached(t *testing.T) {
 	}
 	if season4Fetches.Load() != 2 {
 		t.Fatalf("expected 2 season4 fetches after transient error, got %d", season4Fetches.Load())
+	}
+}
+
+func TestDownloadForMovieRejectsReplacedFileAndFollowsRelocatedFile(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var (
+		blockMu      sync.Mutex
+		dlEnteredCh  chan struct{}
+		dlReleaseCh  chan struct{}
+		downloadedSR = "1\n00:00:01,000 --> 00:00:02,000\nDownloaded English subtitle\n"
+	)
+	setBlock := func(entered, release chan struct{}) {
+		blockMu.Lock()
+		dlEnteredCh = entered
+		dlReleaseCh = release
+		blockMu.Unlock()
+	}
+
+	var srvURL string
+	mockOS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok"})
+		case "/download":
+			_ = json.NewEncoder(w).Encode(map[string]any{"link": srvURL + "/dl/sub.srt"})
+		case "/dl/sub.srt":
+			blockMu.Lock()
+			entered := dlEnteredCh
+			release := dlReleaseCh
+			blockMu.Unlock()
+			if entered != nil {
+				close(entered)
+			}
+			if release != nil {
+				<-release
+			}
+			_, _ = io.WriteString(w, downloadedSR)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(mockOS.Close)
+	srvURL = mockOS.URL
+
+	svc := NewService(st, mockOS.Client(), nil, nil)
+	if err := svc.SeedDefaults(ctx); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	osCfgJSON, _ := json.Marshal(OpenSubtitlesSettings{
+		BaseURL:  mockOS.URL,
+		APIKey:   "key",
+		Username: "u",
+		Password: "p",
+	})
+	if _, err := svc.UpdateProvider(ctx, ProviderKindOpenSubtitles, true, 1, osCfgJSON); err != nil {
+		t.Fatalf("UpdateProvider: %v", err)
+	}
+
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD", UpgradeAllowed: 1, Cutoff: 4, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	// Subcase 1: Movie file is replaced (new movie_files row ID) during a blocked provider download.
+	// Download must fail with ErrStaleMediaFile without overwriting an existing sidecar on the replacement release.
+	dir1 := filepath.Join(dir, "movies", "UpgradeFilm")
+	if err := os.MkdirAll(dir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldVideo := filepath.Join(dir1, "UpgradeFilm.1080p.mkv")
+	newVideo := filepath.Join(dir1, "UpgradeFilm.2160p.mkv")
+	newExistingSub := filepath.Join(dir1, "UpgradeFilm.2160p.en.srt")
+	const existingNewSubBody = "1\n00:00:01,000 --> 00:00:02,000\nExisting 2160p subtitle\n"
+	if err := os.WriteFile(oldVideo, []byte("old-1080p"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newVideo, []byte("new-2160p"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newExistingSub, []byte(existingNewSubBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	movie1, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 7001, ImdbID: "tt0007001", Title: "UpgradeFilm", OriginalTitle: "UpgradeFilm", SortTitle: "upgradefilm", CleanTitle: "upgradefilm",
+		Year: 2024, Status: "released", MinimumAvailability: "released", Monitored: 1,
+		Path: dir1, RootFolderPath: filepath.Join(dir, "movies"), QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`, AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie 1: %v", err)
+	}
+	oldMF, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie1.ID, RelativePath: "UpgradeFilm.1080p.mkv", Path: oldVideo, Size: 9,
+		DateAdded: time.Now().UTC().Format(time.RFC3339), QualityJson: `{}`, LanguagesJson: `[]`,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovieFile old: %v", err)
+	}
+
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	var release1Once sync.Once
+	unlock1 := func() { release1Once.Do(func() { close(release1) }) }
+	t.Cleanup(unlock1)
+	setBlock(entered1, release1)
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, derr := svc.DownloadForMovie(ctx, movie1.ID, Candidate{
+			ID:       "301",
+			Provider: string(ProviderKindOpenSubtitles),
+			Language: "en",
+			FileID:   301,
+		})
+		errCh1 <- derr
+	}()
+
+	select {
+	case <-entered1:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for provider download to block")
+	}
+
+	// Simulate an importer upgrade replacing the movie_files row with a new ID.
+	if err := st.WriteQueries().DeleteMovieFile(ctx, oldMF.ID); err != nil {
+		t.Fatalf("DeleteMovieFile old: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie1.ID, RelativePath: "UpgradeFilm.2160p.mkv", Path: newVideo, Size: 9,
+		DateAdded: time.Now().UTC().Format(time.RFC3339), QualityJson: `{}`, LanguagesJson: `[]`,
+	}); err != nil {
+		t.Fatalf("CreateMovieFile replacement: %v", err)
+	}
+	unlock1()
+
+	select {
+	case derr := <-errCh1:
+		if !errors.Is(derr, ErrStaleMediaFile) {
+			t.Fatalf("DownloadForMovie after replacement err = %v, want ErrStaleMediaFile", derr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for replacement download result")
+	}
+	if got, err := os.ReadFile(newExistingSub); err != nil || string(got) != existingNewSubBody {
+		t.Fatalf("replacement release sidecar was modified: got %q err=%v", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(dir1, "UpgradeFilm.1080p.en.srt")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected sidecar written beside old release, stat err=%v", err)
+	}
+
+	// Subcase 2: Same movie file (unchanged movie_files row ID) is relocated to a new directory during download.
+	// Download must follow the relocated path and write the sidecar beside the moved video.
+	dirOld := filepath.Join(dir, "movies-a", "MovedFilm")
+	dirNew := filepath.Join(dir, "movies-b", "MovedFilm")
+	if err := os.MkdirAll(dirOld, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dirNew), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldMovedVideo := filepath.Join(dirOld, "MovedFilm.mkv")
+	newMovedVideo := filepath.Join(dirNew, "MovedFilm.mkv")
+	if err := os.WriteFile(oldMovedVideo, []byte("moved-video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	movie2, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 7002, ImdbID: "tt0007002", Title: "MovedFilm", OriginalTitle: "MovedFilm", SortTitle: "movedfilm", CleanTitle: "movedfilm",
+		Year: 2024, Status: "released", MinimumAvailability: "released", Monitored: 1,
+		Path: dirOld, RootFolderPath: filepath.Join(dir, "movies-a"), QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`, AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie 2: %v", err)
+	}
+	mf2, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie2.ID, RelativePath: "MovedFilm.mkv", Path: oldMovedVideo, Size: 11,
+		DateAdded: time.Now().UTC().Format(time.RFC3339), QualityJson: `{}`, LanguagesJson: `[]`,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovieFile 2: %v", err)
+	}
+
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	var release2Once sync.Once
+	unlock2 := func() { release2Once.Do(func() { close(release2) }) }
+	t.Cleanup(unlock2)
+	setBlock(entered2, release2)
+
+	type subResult struct {
+		sub DiskSubtitle
+		err error
+	}
+	resCh2 := make(chan subResult, 1)
+	go func() {
+		sub, derr := svc.DownloadForMovie(ctx, movie2.ID, Candidate{
+			ID:       "302",
+			Provider: string(ProviderKindOpenSubtitles),
+			Language: "en",
+			FileID:   302,
+		})
+		resCh2 <- subResult{sub: sub, err: derr}
+	}()
+
+	select {
+	case <-entered2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second provider download to block")
+	}
+
+	// Relocate the directory on disk and update movie + movie_files paths while preserving mf2.ID.
+	if err := os.Rename(dirOld, dirNew); err != nil {
+		t.Fatalf("rename dirOld -> dirNew: %v", err)
+	}
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET path = ?, root_folder_path = ? WHERE id = ?`, dirNew, filepath.Join(dir, "movies-b"), movie2.ID); err != nil {
+		t.Fatalf("update movie2 path: %v", err)
+	}
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movie_files SET path = ? WHERE id = ?`, newMovedVideo, mf2.ID); err != nil {
+		t.Fatalf("update mf2 path: %v", err)
+	}
+	unlock2()
+
+	select {
+	case res := <-resCh2:
+		if res.err != nil {
+			t.Fatalf("DownloadForMovie after relocation failed: %v", res.err)
+		}
+		wantSub := filepath.Join(dirNew, "MovedFilm.en.srt")
+		if res.sub.Path != wantSub {
+			t.Fatalf("relocated subtitle path = %q, want %q", res.sub.Path, wantSub)
+		}
+		if got, err := os.ReadFile(wantSub); err != nil || strings.TrimSpace(string(got)) != strings.TrimSpace(downloadedSR) {
+			t.Fatalf("relocated subtitle contents = %q err=%v", string(got), err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for relocated download result")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		change func() error
+		want   error
+	}{
+		{
+			name: "rescan after in-place replacement",
+			change: func() error {
+				payload := []byte("different-size video")
+				if err := os.WriteFile(newMovedVideo, payload, 0o644); err != nil {
+					return err
+				}
+				_, err := st.WriteQueries().UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
+					ID: mf2.ID, RelativePath: mf2.RelativePath, Path: newMovedVideo, Size: int64(len(payload)),
+					QualityJson: mf2.QualityJson, LanguagesJson: mf2.LanguagesJson,
+				})
+				return err
+			},
+			want: ErrStaleMediaFile,
+		},
+		{
+			name:   "directory removed while database row remains",
+			change: func() error { return os.RemoveAll(dirNew) },
+			want:   ErrNoMediaFile,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			setBlock(entered, release)
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := svc.DownloadForMovie(ctx, movie2.ID, Candidate{
+					ID: "303", Provider: string(ProviderKindOpenSubtitles), Language: "en", FileID: 303,
+				})
+				errCh <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out awaiting provider download")
+			}
+			if err := tc.change(); err != nil {
+				t.Fatal(err)
+			}
+			unblock()
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("DownloadForMovie = %v, want %v", err, tc.want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out awaiting download result")
+			}
+			if tc.want == ErrNoMediaFile {
+				if _, err := os.Stat(dirNew); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("removed video directory was recreated: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestDownloadForMovieSingleLanguageNoSuffixKeepsSuffixForNonProfileLanguage(t *testing.T) {
+	testMovieSubtitleSuffixAfterSettingsChange(t, false)
+}
+
+func TestDownloadForMovieUsesFinalSettingsForSubtitleSuffix(t *testing.T) {
+	testMovieSubtitleSuffixAfterSettingsChange(t, true)
+}
+
+func testMovieSubtitleSuffixAfterSettingsChange(t *testing.T, changeSettings bool) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	dlEntered := make(chan struct{})
+	dlRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(dlRelease) }) }
+
+	const enSRT = "1\n00:00:01,000 --> 00:00:02,000\nEnglish subtitle\n"
+	const frUnsuffixedSRT = "1\n00:00:01,000 --> 00:00:02,000\nBonjour le monde\n"
+
+	var srvURL string
+	mockOS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok"})
+		case "/download":
+			_ = json.NewEncoder(w).Encode(map[string]any{"link": srvURL + "/dl/en.srt"})
+		case "/dl/en.srt":
+			close(dlEntered)
+			<-dlRelease
+			_, _ = io.WriteString(w, enSRT)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(mockOS.Close)
+	t.Cleanup(unlock)
+	srvURL = mockOS.URL
+
+	svc := NewService(st, mockOS.Client(), nil, nil)
+	if err := svc.SeedDefaults(ctx); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	cfg := DefaultSettings()
+	cfg.SingleLanguageNoSuffix = true
+	if _, err := svc.SaveSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	osCfgJSON, _ := json.Marshal(OpenSubtitlesSettings{
+		BaseURL:  mockOS.URL,
+		APIKey:   "key",
+		Username: "u",
+		Password: "p",
+	})
+	if _, err := svc.UpdateProvider(ctx, ProviderKindOpenSubtitles, true, 1, osCfgJSON); err != nil {
+		t.Fatalf("UpdateProvider: %v", err)
+	}
+
+	prof, err := svc.CreateProfile(ctx, Profile{
+		Name: "EnOnly",
+		Items: []LanguageItem{
+			{Code2: "en"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD", UpgradeAllowed: 1, Cutoff: 4, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	movieDir := filepath.Join(dir, "movies", "ProfileFilm")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	videoPath := filepath.Join(movieDir, "ProfileFilm.mkv")
+	unsuffixedSub := filepath.Join(movieDir, "ProfileFilm.srt")
+	if err := os.WriteFile(videoPath, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unsuffixedSub, []byte(frUnsuffixedSRT), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	movie, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 7003, ImdbID: "tt0007003", Title: "ProfileFilm", OriginalTitle: "ProfileFilm", SortTitle: "profilefilm", CleanTitle: "profilefilm",
+		Year: 2024, Status: "released", MinimumAvailability: "released", Monitored: 1,
+		Path: movieDir, RootFolderPath: filepath.Join(dir, "movies"), QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`, AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie: %v", err)
+	}
+	if changeSettings {
+		cfg.DefaultMovieProfileID = prof.ID
+		if _, err := svc.SaveSettings(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := svc.SetMovieProfile(ctx, movie.ID, prof.ID); err != nil {
+		t.Fatalf("SetMovieProfile: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie.ID, RelativePath: "ProfileFilm.mkv", Path: videoPath, Size: 5,
+		DateAdded: time.Now().UTC().Format(time.RFC3339), QualityJson: `{}`, LanguagesJson: `[]`,
+	}); err != nil {
+		t.Fatalf("CreateMovieFile: %v", err)
+	}
+
+	type dlRes struct {
+		sub DiskSubtitle
+		err error
+	}
+	resCh := make(chan dlRes, 1)
+	go func() {
+		sub, derr := svc.DownloadForMovie(ctx, movie.ID, Candidate{
+			ID:       "401",
+			Provider: string(ProviderKindOpenSubtitles),
+			Language: "en",
+			FileID:   401,
+		})
+		resCh <- dlRes{sub: sub, err: derr}
+	}()
+
+	select {
+	case <-dlEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for provider download to enter")
+	}
+
+	if changeSettings {
+		cfg.SingleLanguageNoSuffix = false
+		if _, err := svc.SaveSettings(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := svc.UpdateProfile(ctx, prof.ID, Profile{
+		ID:    prof.ID,
+		Name:  "FrOnly",
+		Items: []LanguageItem{{Code2: "fr"}},
+	}); err != nil {
+		t.Fatalf("UpdateProfile: %v", err)
+	}
+	unlock()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			t.Fatalf("DownloadForMovie failed: %v", res.err)
+		}
+		wantEnPath := filepath.Join(movieDir, "ProfileFilm.en.srt")
+		if res.sub.Path != wantEnPath {
+			t.Fatalf("English subtitle path = %q, want %q (must keep .en suffix)", res.sub.Path, wantEnPath)
+		}
+		if got, err := os.ReadFile(wantEnPath); err != nil || strings.TrimSpace(string(got)) != strings.TrimSpace(enSRT) {
+			t.Fatalf("English sidecar contents = %q err=%v", string(got), err)
+		}
+		if got, err := os.ReadFile(unsuffixedSub); err != nil || string(got) != frUnsuffixedSRT {
+			t.Fatalf("pre-existing unsuffixed French subtitle was overwritten: got %q err=%v", string(got), err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for download completion")
 	}
 }

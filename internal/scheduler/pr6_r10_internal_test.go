@@ -342,16 +342,14 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 	}
 
 	series := domain.Series{ID: 1, Title: "Severance", Path: seriesDir, RootFolderPath: filepath.Join(tmp, "tv"), SeasonFolder: true}
-	naming := domain.DefaultTVNamingConfig()
-	naming.RenameEpisodes = true
-	naming.SeasonFolderFormat = "Season {season:00}"
 	tvMM := tvMediaManagementSettings{minimumFreeSpaceWhenImporting: 0}
 	ep1 := domain.Episode{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1, Title: "Pilot"}
 	cands := []importer.EpisodeCandidateAssessment{
 		{
-			SourcePath:  vidSrc,
-			Episodes:    []domain.Episode{ep1},
-			EpisodeFile: domain.EpisodeFile{Size: 1024},
+			SourcePath:      vidSrc,
+			DestinationPath: filepath.Join(s1Dir, "Severance - S01E01 - Pilot.mkv"),
+			Episodes:        []domain.Episode{ep1},
+			EpisodeFile:     domain.EpisodeFile{Size: 1024},
 		},
 	}
 	plannedSidecars := []tvPendingSidecarEntry{
@@ -362,11 +360,11 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 		},
 	}
 
-	if err := svc.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeMove, domain.ProtocolUsenet, true, cands, plannedSidecars); !errors.Is(err, ErrInsufficientDiskSpace) {
+	if err := svc.validateTVImportFreeSpace(series, seriesDir, tvMM, importer.TransferModeMove, domain.ProtocolUsenet, true, cands, plannedSidecars); !errors.Is(err, ErrInsufficientDiskSpace) {
 		t.Fatalf("expected ErrInsufficientDiskSpace when copied sidecar exceeds free space, got %v", err)
 	}
 	availBytes = 6 * 1024 * 1024
-	if err := svc.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeMove, domain.ProtocolUsenet, true, cands, plannedSidecars); err != nil {
+	if err := svc.validateTVImportFreeSpace(series, seriesDir, tvMM, importer.TransferModeMove, domain.ProtocolUsenet, true, cands, plannedSidecars); err != nil {
 		t.Fatalf("expected free-space check to pass with 6 MiB available for 5 MiB sidecar, got %v", err)
 	}
 	oversizedReserve := tvMediaManagementSettings{minimumFreeSpaceWhenImporting: 1 << 43}
@@ -403,14 +401,14 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 	}
 	ep2 := domain.Episode{ID: 102, SeriesID: 1, SeasonNumber: 2, EpisodeNumber: 1, Title: "Hello"}
 	bindCands := []importer.EpisodeCandidateAssessment{
-		{SourcePath: vid1, Episodes: []domain.Episode{ep1}, EpisodeFile: domain.EpisodeFile{Size: epSize}},
-		{SourcePath: vid2, Episodes: []domain.Episode{ep2}, EpisodeFile: domain.EpisodeFile{Size: epSize}},
+		{SourcePath: vid1, DestinationPath: filepath.Join(s1Dir, "Severance - S01E01 - Pilot.mkv"), Episodes: []domain.Episode{ep1}, EpisodeFile: domain.EpisodeFile{Size: epSize}},
+		{SourcePath: vid2, DestinationPath: filepath.Join(s2Dir, "Severance - S02E01 - Hello.mkv"), Episodes: []domain.Episode{ep2}, EpisodeFile: domain.EpisodeFile{Size: epSize}},
 	}
-	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); !errors.Is(err, ErrInsufficientDiskSpace) {
+	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); !errors.Is(err, ErrInsufficientDiskSpace) {
 		t.Fatalf("expected ErrInsufficientDiskSpace when bind-mounted seasons share backing pool (8 MiB > 6 MiB), got %v", err)
 	}
 	svcBind.sameCapacityProvider = func(_, _ string) (bool, error) { return false, nil }
-	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); err != nil {
+	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); err != nil {
 		t.Fatalf("imports with known separate capacity should fit: %v", err)
 	}
 	svcBind.sameCapacityProvider = func(_, _ string) (bool, error) { return false, errors.New("capacity identity unavailable") }
@@ -422,7 +420,7 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 			}
 			return combined, nil
 		}
-		err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil)
+		err := svcBind.validateTVImportFreeSpace(series, seriesDir, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil)
 		if shortPath == "" && err != nil || shortPath != "" && !errors.Is(err, ErrInsufficientDiskSpace) {
 			t.Fatalf("unknown capacity with shortfall at %q: %v", shortPath, err)
 		}

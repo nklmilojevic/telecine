@@ -47,7 +47,7 @@ type episodeHydrationState struct {
 	now        time.Time
 }
 
-func (s *Server) loadEpisodeHydrationState(ctx context.Context, includeSeries bool, includeFiles bool) (episodeHydrationState, error) {
+func (s *Server) loadEpisodeHydrationState(ctx context.Context, includeSeries bool, includeFiles bool, fileIDs []int64) (episodeHydrationState, error) {
 	st := episodeHydrationState{
 		seriesByID: make(map[int64]domain.Series),
 		profiles:   make(map[int64]domain.QualityProfile),
@@ -87,8 +87,77 @@ func (s *Server) loadEpisodeHydrationState(ctx context.Context, includeSeries bo
 			}
 			st.filesByID[ef.ID] = ef
 		}
+
+		counts, err := s.loadEpisodeFileCounts(ctx, fileIDs)
+		if err != nil {
+			return st, err
+		}
+		st.epCounts = counts
 	}
 	return st, nil
+}
+
+// loadEpisodeFileCounts counts linked episodes per episode_file_id.
+// A nil fileIDs slice runs a whole-library aggregate; a non-nil slice restricts the query to those IDs.
+func (s *Server) loadEpisodeFileCounts(ctx context.Context, fileIDs []int64) (map[int64]int, error) {
+	counts := make(map[int64]int)
+	if fileIDs == nil {
+		rows, err := s.store.ReadQueries().CountEpisodesByFile(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("count episodes by file: %w", err)
+		}
+		for _, row := range rows {
+			counts[row.EpisodeFileID.Int64] = int(row.EpisodeCount)
+		}
+		return counts, nil
+	}
+
+	unique := make([]sql.NullInt64, 0, len(fileIDs))
+	seen := make(map[int64]struct{}, len(fileIDs))
+	for _, id := range fileIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, sql.NullInt64{Int64: id, Valid: true})
+	}
+	if len(unique) == 0 {
+		return counts, nil
+	}
+
+	const batchSize = 500
+	for start := 0; start < len(unique); start += batchSize {
+		end := min(start+batchSize, len(unique))
+		rows, err := s.store.ReadQueries().CountEpisodesByFileIDs(ctx, unique[start:end])
+		if err != nil {
+			return nil, fmt.Errorf("count episodes by file batch: %w", err)
+		}
+		for _, row := range rows {
+			counts[row.EpisodeFileID.Int64] = int(row.EpisodeCount)
+		}
+	}
+	return counts, nil
+}
+
+func episodeFileIDsFromEpisodes(eps []domain.Episode) []int64 {
+	ids := make([]int64, 0, len(eps))
+	for _, ep := range eps {
+		if ep.HasFile() {
+			ids = append(ids, *ep.EpisodeFileID)
+		}
+	}
+	return ids
+}
+
+func episodeFileIDsFromFiles(files []domain.EpisodeFile) []int64 {
+	ids := make([]int64, 0, len(files))
+	for _, ef := range files {
+		ids = append(ids, ef.ID)
+	}
+	return ids
 }
 
 func (st episodeHydrationState) hydrateEpisodeFile(ef domain.EpisodeFile) EpisodeFileResource {
@@ -212,7 +281,11 @@ func (s *Server) handleListEpisodes(w http.ResponseWriter, r *http.Request) {
 		eps = filtered
 	}
 
-	st, err := s.loadEpisodeHydrationState(ctx, includeSeries, includeEpisodeFile)
+	var epFileIDs []int64
+	if includeEpisodeFile {
+		epFileIDs = episodeFileIDsFromEpisodes(eps)
+	}
+	st, err := s.loadEpisodeHydrationState(ctx, includeSeries, includeEpisodeFile, epFileIDs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -240,7 +313,11 @@ func (s *Server) handleGetEpisode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
-	st, err := s.loadEpisodeHydrationState(ctx, true, ep.HasFile())
+	var epFileIDs []int64
+	if ep.HasFile() {
+		epFileIDs = []int64{*ep.EpisodeFileID}
+	}
+	st, err := s.loadEpisodeHydrationState(ctx, true, ep.HasFile(), epFileIDs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -277,7 +354,11 @@ func (s *Server) handleUpdateEpisode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
-	st, err := s.loadEpisodeHydrationState(ctx, false, updated.HasFile())
+	var updatedFileIDs []int64
+	if updated.HasFile() {
+		updatedFileIDs = []int64{*updated.EpisodeFileID}
+	}
+	st, err := s.loadEpisodeHydrationState(ctx, false, updated.HasFile(), updatedFileIDs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -308,7 +389,7 @@ func (s *Server) handleMonitorEpisodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, err := s.loadEpisodeHydrationState(ctx, false, false)
+	st, err := s.loadEpisodeHydrationState(ctx, false, false, nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -371,7 +452,11 @@ func (s *Server) handleListEpisodeFiles(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	st, err := s.loadEpisodeHydrationState(ctx, true, true)
+	var countScope []int64
+	if rawSeriesID != "" || len(efIDs) > 0 {
+		countScope = episodeFileIDsFromFiles(files)
+	}
+	st, err := s.loadEpisodeHydrationState(ctx, true, true, countScope)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -404,7 +489,7 @@ func (s *Server) handleGetEpisodeFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
-	st, err := s.loadEpisodeHydrationState(ctx, true, true)
+	st, err := s.loadEpisodeHydrationState(ctx, true, true, []int64{ef.ID})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -480,6 +565,7 @@ func (s *Server) handleUpdateEpisodeFile(w http.ResponseWriter, r *http.Request)
 
 	saved, err := s.store.WriteQueries().UpdateEpisodeFile(ctx, sqlc.UpdateEpisodeFileParams{
 		ID:               ef.ID,
+		SeasonNumber:     int64(ef.SeasonNumber),
 		RelativePath:     ef.RelativePath,
 		Path:             ef.Path,
 		Size:             ef.Size,
@@ -500,7 +586,7 @@ func (s *Server) handleUpdateEpisodeFile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
-	st, err := s.loadEpisodeHydrationState(ctx, true, true)
+	st, err := s.loadEpisodeHydrationState(ctx, true, true, []int64{updatedEF.ID})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -558,7 +644,16 @@ func (s *Server) handleCalendar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st, err := s.loadEpisodeHydrationState(ctx, includeSeries, includeEpisodeFile)
+	var calFileIDs []int64
+	if includeEpisodeFile {
+		calFileIDs = make([]int64, 0, len(calEps))
+		for _, ce := range calEps {
+			if ce.HasFile() {
+				calFileIDs = append(calFileIDs, *ce.EpisodeFileID)
+			}
+		}
+	}
+	st, err := s.loadEpisodeHydrationState(ctx, includeSeries, includeEpisodeFile, calFileIDs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -580,7 +675,7 @@ func (s *Server) handleWantedMissing(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
-	st, err := s.loadEpisodeHydrationState(ctx, includeSeries, false)
+	st, err := s.loadEpisodeHydrationState(ctx, includeSeries, false, nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -630,7 +725,7 @@ func (s *Server) handleWantedCutoff(w http.ResponseWriter, r *http.Request) {
 	monitored := parseBoolQuery(r, "monitored", true)
 	includeSeries := parseBoolQuery(r, "includeSeries", false)
 
-	st, err := s.loadEpisodeHydrationState(ctx, true, true)
+	st, err := s.loadEpisodeHydrationState(ctx, true, true, nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -656,6 +751,9 @@ func (s *Server) handleWantedCutoff(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if monitored && !ep.Monitored {
+				continue
+			}
+			if !monitored && (ser.Monitored && ep.Monitored) {
 				continue
 			}
 			ef, hasEF := st.filesByID[*ep.EpisodeFileID]

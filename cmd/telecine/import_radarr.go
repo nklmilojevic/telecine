@@ -164,7 +164,7 @@ type telecineImportPathOpts struct {
 	telecineDBPathSet  bool
 }
 
-func resolveImportTelecinePaths(opts importRadarrOptions, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
+func resolveImportTelecinePaths(opts importRadarrOptions, lookupEnv func(string) (string, bool)) (config.Config, config.Config, string, error) {
 	return resolveTelecineImportConfig(telecineImportPathOpts{
 		telecineConfigPath: opts.telecineConfigPath,
 		dataDir:            opts.dataDir,
@@ -175,7 +175,25 @@ func resolveImportTelecinePaths(opts importRadarrOptions, lookupEnv func(string)
 	}, lookupEnv)
 }
 
-func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
+func explicitImportInitConfig(opts telecineImportPathOpts) (config.InitOverrides, config.Config) {
+	var init config.InitOverrides
+	base := config.Default()
+	if opts.dataDirSet {
+		if d := strings.TrimSpace(opts.dataDir); d != "" {
+			init.DataDir = d
+			base.DataDir = d
+		}
+	}
+	if opts.telecineDBPathSet {
+		if db := strings.TrimSpace(opts.telecineDBPath); db != "" {
+			init.DBPath = db
+			base.DBPath = db
+		}
+	}
+	return init, base
+}
+
+func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(string) (string, bool)) (config.Config, config.Config, string, error) {
 	serveOpts := serveOptions{
 		configPath: opts.telecineConfigPath,
 		configSet:  strings.TrimSpace(opts.telecineConfigPath) != "",
@@ -183,6 +201,7 @@ func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(str
 		dataDirSet: opts.dataDirSet,
 	}
 	cfgPath := resolveConfigPath(serveOpts, lookupEnv)
+	initOverrides, initBase := explicitImportInitConfig(opts)
 
 	if opts.dryRun {
 		// On dry-run, never create or mutate telecine's config file on disk.
@@ -204,18 +223,18 @@ func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(str
 			if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
 				cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
 			}
-			return cfg, cfgPath, nil
+			return cfg, initBase, cfgPath, nil
 		}
 	}
 
-	cfg, resolvedPath, err := loadAndOverrideConfig(serveOpts, lookupEnv)
+	cfg, resolvedPath, err := loadAndOverrideConfigWithInit(serveOpts, lookupEnv, initOverrides)
 	if err != nil {
-		return config.Config{}, "", err
+		return config.Config{}, config.Config{}, "", err
 	}
 	if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
 		cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
 	}
-	return cfg, resolvedPath, nil
+	return cfg, initBase, resolvedPath, nil
 }
 
 func isZipFilePath(path string) bool {
@@ -242,7 +261,7 @@ func executeImportRadarr(
 		lookupEnv = os.LookupEnv
 	}
 
-	cfg, telecineCfgPath, err := resolveImportTelecinePaths(opts, lookupEnv)
+	cfg, initBase, telecineCfgPath, err := resolveImportTelecinePaths(opts, lookupEnv)
 	if err != nil {
 		return radarrimport.Report{}, err
 	}
@@ -298,7 +317,7 @@ func executeImportRadarr(
 		if report.ExtractedAPIKey == "" {
 			report.Warnings = append(report.Warnings, "--preserve-api-key was set, but no Radarr ApiKey was found in config.xml or live host config")
 		} else if !opts.dryRun {
-			if err := config.SaveAPIKey(telecineCfgPath, cfg, report.ExtractedAPIKey); err != nil {
+			if err := config.SaveAPIKey(telecineCfgPath, initBase, report.ExtractedAPIKey); err != nil {
 				return radarrimport.Report{}, fmt.Errorf("preserve api key in %q: %w", telecineCfgPath, err)
 			}
 			report.PreservedAPIKey = true

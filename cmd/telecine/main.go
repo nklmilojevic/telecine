@@ -214,8 +214,12 @@ func resolveConfigPath(opts serveOptions, lookupEnv func(string) (string, bool))
 }
 
 func loadAndOverrideConfig(opts serveOptions, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
+	return loadAndOverrideConfigWithInit(opts, lookupEnv, config.InitOverrides{})
+}
+
+func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (string, bool), init config.InitOverrides) (config.Config, string, error) {
 	configPath := resolveConfigPath(opts, lookupEnv)
-	cfg, err := config.LoadWithEnv(configPath, lookupEnv)
+	cfg, err := config.LoadWithEnvAndInit(configPath, lookupEnv, init)
 	if err != nil {
 		return config.Config{}, "", err
 	}
@@ -832,6 +836,21 @@ func runServe(
 		return err
 	}
 
+	dbPath := cfg.DBPath
+	serveLock, err := lockServingDatabase(dbPath)
+	if err != nil {
+		return fmt.Errorf("acquire serving lock: %w", err)
+	}
+	defer func() { _ = serveLock.Close() }()
+
+	// A previous server may have replaced the config just before releasing the lock.
+	cfg, configPath, err = loadAndOverrideConfig(opts, lookupEnv)
+	if err != nil {
+		return err
+	}
+	if cfg.DBPath != dbPath {
+		return errors.New("database path changed during startup; retry serving")
+	}
 	redactor := config.NewRedactor(cfg.Secrets()...)
 	logger := newLogger(logOut, cfg.LogLevel, redactor)
 
@@ -895,6 +914,7 @@ func runServe(
 
 	impCfg := importer.DefaultConfig()
 	impCfg.NamingConfig = naming
+	impCfg.MovieLocker = libSvc.LockMovie
 	imp := importer.New(st, prober, builder, impCfg)
 
 	cleanupStartupTempFiles(ctx, cfg.DataDir, imp, logger)
@@ -910,6 +930,7 @@ func runServe(
 			Timestamp: time.Now().UTC(),
 		})
 	})
+	subSvc.SetMovieLocker(libSvc.LockMovie)
 	if err := subSvc.SeedDefaults(ctx); err != nil {
 		return fmt.Errorf("seed subtitle defaults: %w", err)
 	}
@@ -999,6 +1020,7 @@ func runServe(
 			Config:           &sonarrCfg,
 			URLBase:          urlBase,
 			APIKeyFunc:       srv.CurrentAPIKey,
+			HostCredentials:  srv,
 			SessionValidator: srv.ValidateBrowserSession,
 			Store:            st,
 			Series:           seriesSvc,

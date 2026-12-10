@@ -1,11 +1,9 @@
 package v3
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -145,27 +143,13 @@ func (s *Server) handleDeleteCommand(w http.ResponseWriter, r *http.Request) {
 }
 
 func readJSONBodyBytes(r *http.Request) ([]byte, error) {
-	if r.Body == nil {
-		return nil, errors.New("request body is empty")
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	trimmed, err := readJSONBody(r)
 	if err != nil {
-		return nil, fmt.Errorf("read request body: %w", err)
+		return nil, err
 	}
-	if int64(len(body)) > maxJSONBodyBytes {
-		return nil, fmt.Errorf("request body exceeds %d bytes", maxJSONBodyBytes)
-	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return nil, errors.New("request body is empty")
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	var anyVal any
-	if err := dec.Decode(&anyVal); err != nil {
-		return nil, fmt.Errorf("invalid JSON: %w", err)
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, errors.New("unexpected trailing tokens after JSON value")
+	if err := unmarshalStrictJSON(trimmed, &anyVal); err != nil {
+		return nil, err
 	}
 	return trimmed, nil
 }

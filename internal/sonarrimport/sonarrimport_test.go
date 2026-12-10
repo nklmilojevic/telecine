@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
@@ -2123,5 +2124,131 @@ func TestApplySnapshotSkipsMaskedWebhookBindingConflictWithoutDuplicate(t *testi
 		if rows, err := st.ReadQueries().ListNotifications(ctx); err != nil || !slices.Equal(rows, []sqlc.Notification{stored}) {
 			t.Fatalf("dryRun=%t: original row was changed or duplicated, err=%v", dryRun, err)
 		}
+	}
+}
+
+func TestSonarrImportCustomFormatSourceMappingAndDistinguishRaw(t *testing.T) {
+	t.Parallel()
+
+	dbPath, _, _ := buildSyntheticSonarrV4Fixture(t)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open synthetic sonarr.db: %v", err)
+	}
+	specsJSON := `[
+		{"type":"SourceSpecification","body":{"name":"TV","value":1,"negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"TVRaw","value":2,"negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"Bluray","value":6,"negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"BlurayRaw","value":7,"negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"WEBRipRadarrFallback","value":8,"negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"BlurayRadarrFallback","value":9,"negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"TVRawStr1","value":"televisionraw","negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"TVRawStr2","value":"tvraw","negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"BlurayRawStr","value":"blurayraw","negate":false,"required":false}}
+	]`
+	if _, err := db.Exec(`INSERT INTO CustomFormats (Id, Name, Specifications, IncludeCustomFormatWhenRenaming) VALUES (99, 'Sonarr-Sources-Test', ?, 0)`, specsJSON); err != nil {
+		_ = db.Close()
+		t.Fatalf("insert custom format: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close synthetic sonarr.db: %v", err)
+	}
+
+	ctx := context.Background()
+	st, targetDBPath := openTempStore(t)
+	if _, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:   dbPath,
+		TargetDB: targetDBPath,
+	}); err != nil {
+		t.Fatalf("sonarrimport.Run: %v", err)
+	}
+
+	cfs, err := st.ReadQueries().ListCustomFormatsByMediaType(ctx, string(domain.MediaTypeSeries))
+	if err != nil {
+		t.Fatalf("ListCustomFormatsByMediaType: %v", err)
+	}
+	var found *sqlc.CustomFormat
+	for i := range cfs {
+		if cfs[i].Name == "Sonarr-Sources-Test" {
+			found = &cfs[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected imported custom format 'Sonarr-Sources-Test', got %+v", cfs)
+	}
+
+	var specs []domain.CustomFormatSpecification
+	if err := json.Unmarshal([]byte(found.SpecificationsJson), &specs); err != nil {
+		t.Fatalf("unmarshal specifications: %v", err)
+	}
+	type wantSpec struct {
+		source         domain.QualitySource
+		distinguishRaw bool
+	}
+	wantByName := map[string]wantSpec{
+		"TV":                   {source: domain.QualitySourceTV, distinguishRaw: true},
+		"TVRaw":                {source: domain.QualitySourceTVRaw, distinguishRaw: false},
+		"Bluray":               {source: domain.QualitySourceBluray, distinguishRaw: true},
+		"BlurayRaw":            {source: domain.QualitySourceBlurayRaw, distinguishRaw: false},
+		"WEBRipRadarrFallback": {source: domain.QualitySourceWEBRip, distinguishRaw: false},
+		"BlurayRadarrFallback": {source: domain.QualitySourceBluray, distinguishRaw: false},
+		"TVRawStr1":            {source: domain.QualitySourceTVRaw, distinguishRaw: false},
+		"TVRawStr2":            {source: domain.QualitySourceTVRaw, distinguishRaw: false},
+		"BlurayRawStr":         {source: domain.QualitySourceBlurayRaw, distinguishRaw: false},
+	}
+	if len(specs) != len(wantByName) {
+		t.Fatalf("got %d specifications, want %d", len(specs), len(wantByName))
+	}
+	seen := make(map[string]domain.SourceSpecification, len(wantByName))
+	for _, wrapped := range specs {
+		ss, ok := wrapped.Spec.(domain.SourceSpecification)
+		if !ok {
+			t.Fatalf("expected SourceSpecification, got %T", wrapped.Spec)
+		}
+		if _, dup := seen[ss.Name]; dup {
+			t.Fatalf("duplicate specification name %q", ss.Name)
+		}
+		want, ok := wantByName[ss.Name]
+		if !ok {
+			t.Fatalf("unexpected spec name %q", ss.Name)
+		}
+		if ss.Source != want.source || ss.DistinguishRaw != want.distinguishRaw {
+			t.Fatalf("spec %q = {Source:%q DistinguishRaw:%v}, want {Source:%q DistinguishRaw:%v}",
+				ss.Name, ss.Source, ss.DistinguishRaw, want.source, want.distinguishRaw)
+		}
+		seen[ss.Name] = ss
+	}
+	for name := range wantByName {
+		if _, ok := seen[name]; !ok {
+			t.Fatalf("missing expected specification %q", name)
+		}
+	}
+
+	// Radarr Blu-ray fallback (ID 9) must stay inclusive of Remux (DistinguishRaw=false),
+	// whereas Sonarr Blu-ray (ID 6) distinguishes raw/remux (DistinguishRaw=true).
+	eval := customformat.NewEvaluator()
+	remuxInput := customformat.Input{Quality: domain.QualityModel{Quality: domain.QualityRemux1080p}}
+	radarrMatched, err := eval.Calculate([]domain.CustomFormat{{
+		ID:             1,
+		Name:           "BlurayRadarrFallback",
+		Specifications: []domain.CustomFormatSpecification{{Spec: seen["BlurayRadarrFallback"]}},
+	}}, remuxInput)
+	if err != nil {
+		t.Fatalf("evaluate BlurayRadarrFallback: %v", err)
+	}
+	if len(radarrMatched) != 1 {
+		t.Fatalf("expected Radarr Blu-ray fallback to match Remux-1080p, got %+v", radarrMatched)
+	}
+	sonarrMatched, err := eval.Calculate([]domain.CustomFormat{{
+		ID:             2,
+		Name:           "BluraySonarr",
+		Specifications: []domain.CustomFormatSpecification{{Spec: seen["Bluray"]}},
+	}}, remuxInput)
+	if err != nil {
+		t.Fatalf("evaluate Bluray: %v", err)
+	}
+	if len(sonarrMatched) != 0 {
+		t.Fatalf("expected Sonarr Blu-ray (DistinguishRaw=true) NOT to match Remux-1080p, got %+v", sonarrMatched)
 	}
 }

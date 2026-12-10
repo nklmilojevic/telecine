@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
+	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/metadata"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -777,11 +779,7 @@ func TestDeleteMovieProtectsNestedConfiguredRoots(t *testing.T) {
 		if err := svc.DeleteMovie(ctx, movieEqualChild.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
 			t.Fatalf("DeleteMovie targeting stored root = %v, want ErrPathOutsideAllowedRoot", err)
 		}
-		if _, err := svc.EditMovie(ctx, movieEqualChild.ID, true, func(movie domain.Movie) domain.Movie {
-			movie.RootFolderPath = parentRoot
-			movie.Path = filepath.Join(parentRoot, "Moved")
-			return movie
-		}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		if _, _, err := svc.ValidateStoredMovieMove(ctx, movieEqualChild.ID, childRoot, filepath.Join(parentRoot, "Moved")); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
 			t.Fatalf("movie move targeting stored root = %v, want ErrPathOutsideAllowedRoot", err)
 		}
 		if _, err := os.Stat(childSentinel); err != nil {
@@ -1777,5 +1775,535 @@ func TestUpdateMovieRequiresImportCleanupBeforeChangingPath(t *testing.T) {
 	}
 	if saved, err := svc.UpdateMovie(ctx, updated); err != nil || saved.Path != updated.Path {
 		t.Fatalf("path update should work after cleanup: %+v, %v", saved, err)
+	}
+}
+
+type blockingRefreshProvider struct {
+	onLookup func(ctx context.Context, tmdbID int) (*domain.Movie, error)
+}
+
+func (p *blockingRefreshProvider) Search(context.Context, string) ([]domain.Movie, error) {
+	return nil, nil
+}
+
+func (p *blockingRefreshProvider) LookupTMDB(ctx context.Context, tmdbID int) (*domain.Movie, error) {
+	return p.onLookup(ctx, tmdbID)
+}
+
+func (p *blockingRefreshProvider) LookupIMDB(context.Context, string) (*domain.Movie, error) {
+	return nil, nil
+}
+
+func (p *blockingRefreshProvider) Collection(context.Context, int) (*domain.Collection, error) {
+	return nil, nil
+}
+
+func TestRefreshMovieCoordinatesWithConcurrentMove(t *testing.T) {
+	ctx, cancelTest := context.WithCancel(context.Background())
+	defer cancelTest()
+
+	tmp := t.TempDir()
+	rootA := filepath.Join(tmp, "movies-a")
+	rootB := filepath.Join(tmp, "movies-b")
+	rootC := filepath.Join(tmp, "movies-c")
+	oldDir := filepath.Join(rootA, "Refresh Race (2024)")
+	for _, d := range []string{oldDir, rootB, rootC} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	relFile := "Refresh.Race.2024.mkv"
+	oldFile := filepath.Join(oldDir, relFile)
+	if err := os.WriteFile(oldFile, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339Nano)
+	for _, rf := range []string{rootA, rootB, rootC} {
+		if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+			Path:       rf,
+			Accessible: 1,
+			CreatedAt:  nowStr,
+			UpdatedAt:  nowStr,
+		}); err != nil {
+			t.Fatalf("CreateRootFolder(%q): %v", rf, err)
+		}
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	movieRow, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              991009,
+		ImdbID:              "tt991009",
+		Title:               "Refresh Race",
+		OriginalTitle:       "Refresh Race",
+		SortTitle:           "refresh race",
+		CleanTitle:          "refreshrace",
+		Year:                2024,
+		Overview:            "old overview",
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                oldDir,
+		RootFolderPath:      rootA,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie: %v", err)
+	}
+	mfRow, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID:       movieRow.ID,
+		RelativePath:  relFile,
+		Path:          oldFile,
+		Size:          5,
+		DateAdded:     nowStr,
+		QualityJson:   `{}`,
+		LanguagesJson: `[]`,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovieFile: %v", err)
+	}
+
+	// Interleaving 1: RefreshMovie starts before a move, pauses in provider lookup while the move
+	// commits to rootB, then resumes and writes refreshed metadata. The move's path must survive.
+	lookupEntered := make(chan struct{})
+	lookupRelease := make(chan struct{})
+	lookup2Done := make(chan struct{})
+	var lookupCount atomic.Int32
+	provider := &blockingRefreshProvider{
+		onLookup: func(lookupCtx context.Context, tmdbID int) (*domain.Movie, error) {
+			n := lookupCount.Add(1)
+			title := "Refresh Race Updated"
+			switch n {
+			case 1:
+				close(lookupEntered)
+				select {
+				case <-lookupRelease:
+				case <-lookupCtx.Done():
+					return nil, lookupCtx.Err()
+				}
+			case 2:
+				title = "Refresh Race Updated 2"
+				defer close(lookup2Done)
+			}
+			return &domain.Movie{
+				TMDBID:           tmdbID,
+				IMDbID:           "tt991009",
+				Title:            title,
+				OriginalTitle:    title,
+				Year:             2024,
+				Overview:         "fresh overview",
+				OriginalLanguage: domain.Language{ID: 1, Name: "English"},
+				DigitalRelease:   ptrTime(now.Add(-24 * time.Hour)),
+			}, nil
+		},
+	}
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Provider:  provider,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	type refreshRes struct {
+		movie *domain.Movie
+		err   error
+	}
+	refreshCh := make(chan refreshRes, 1)
+	go func() {
+		m, rerr := svc.RefreshMovie(ctx, movieRow.ID)
+		refreshCh <- refreshRes{movie: m, err: rerr}
+	}()
+
+	select {
+	case <-lookupEntered:
+	case <-time.After(3 * time.Second):
+		cancelTest()
+		t.Fatal("timed out waiting for RefreshMovie to enter provider lookup")
+	}
+
+	// Commit a move from rootA to rootB while RefreshMovie is mid-lookup. Run asynchronously
+	// with a bounded timeout so a regression holding the lock across lookup fails promptly.
+	dirB := filepath.Join(rootB, "Refresh Race (2024)")
+	cur, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		cancelTest()
+		t.Fatalf("GetMovie before move: %v", err)
+	}
+	moveB := *cur
+	moveB.RootFolderPath = rootB
+	moveB.Path = dirB
+	moveBErrCh := make(chan error, 1)
+	go func() {
+		_, merr := svc.UpdateMovieWithMove(ctx, moveB, library.MovieMoveHooks{
+			ExpectedOldPath: &oldDir,
+			MoveDir: func(newPath string) (bool, error) {
+				if err := os.Rename(oldDir, newPath); err != nil {
+					return false, err
+				}
+				return true, nil
+			},
+		})
+		moveBErrCh <- merr
+	}()
+
+	select {
+	case merr := <-moveBErrCh:
+		if merr != nil {
+			cancelTest()
+			t.Fatalf("UpdateMovieWithMove to rootB: %v", merr)
+		}
+	case <-time.After(3 * time.Second):
+		cancelTest()
+		t.Fatal("timed out waiting for first move to rootB while RefreshMovie was blocked in provider lookup")
+	}
+
+	// Allow RefreshMovie to finish writing.
+	close(lookupRelease)
+	res1 := <-refreshCh
+	if res1.err != nil {
+		t.Fatalf("RefreshMovie interleaving 1: %v", res1.err)
+	}
+	if res1.movie == nil || res1.movie.Path != dirB || res1.movie.RootFolderPath != rootB {
+		t.Fatalf("RefreshMovie interleaving 1 returned stale path: %+v, want %q / %q", res1.movie, dirB, rootB)
+	}
+
+	after1, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie after interleaving 1: %v", err)
+	}
+	if after1.Path != dirB || after1.RootFolderPath != rootB {
+		t.Fatalf("RefreshMovie clobbered moved path: path=%q root=%q, want %q / %q", after1.Path, after1.RootFolderPath, dirB, rootB)
+	}
+	if after1.Title != "Refresh Race Updated" || after1.Overview != "fresh overview" {
+		t.Fatalf("RefreshMovie metadata not persisted: title=%q overview=%q", after1.Title, after1.Overview)
+	}
+	gotMF1, err := st.ReadQueries().GetMovieFile(ctx, mfRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovieFile: %v", err)
+	}
+	if gotMF1.Path != filepath.Join(dirB, relFile) {
+		t.Fatalf("movie_file path = %q, want %q", gotMF1.Path, filepath.Join(dirB, relFile))
+	}
+
+	// Interleaving 2: Move holds per-movie lock inside MoveDir while RefreshMovie finishes lookup
+	// and waits on lockMovie(id); RefreshMovie must observe and preserve dirC after the move commits.
+	moveEntered := make(chan struct{})
+	moveRelease := make(chan struct{})
+	dirC := filepath.Join(rootC, "Refresh Race (2024)")
+	moveErrCh := make(chan error, 1)
+	go func() {
+		moveC := *after1
+		moveC.RootFolderPath = rootC
+		moveC.Path = dirC
+		_, merr := svc.UpdateMovieWithMove(ctx, moveC, library.MovieMoveHooks{
+			ExpectedOldPath: &dirB,
+			MoveDir: func(newPath string) (bool, error) {
+				close(moveEntered)
+				select {
+				case <-moveRelease:
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+				if err := os.Rename(dirB, newPath); err != nil {
+					return false, err
+				}
+				return true, nil
+			},
+		})
+		moveErrCh <- merr
+	}()
+
+	select {
+	case <-moveEntered:
+	case <-time.After(3 * time.Second):
+		cancelTest()
+		t.Fatal("timed out waiting for move to rootC to acquire per-movie lock")
+	}
+
+	refresh2Ch := make(chan refreshRes, 1)
+	go func() {
+		m, rerr := svc.RefreshMovie(ctx, movieRow.ID)
+		refresh2Ch <- refreshRes{movie: m, err: rerr}
+	}()
+
+	// Wait for the second metadata lookup while MoveDir still holds the lock.
+	select {
+	case <-lookup2Done:
+	case r := <-refresh2Ch:
+		close(moveRelease)
+		t.Fatalf("RefreshMovie finished before locked move released: res=%+v", r)
+	case <-time.After(3 * time.Second):
+		close(moveRelease)
+		cancelTest()
+		t.Fatal("timed out waiting for second RefreshMovie provider lookup")
+	}
+
+	select {
+	case res := <-refresh2Ch:
+		close(moveRelease)
+		t.Fatalf("RefreshMovie finished before the move released its lock: %+v", res)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(moveRelease)
+	if merr := <-moveErrCh; merr != nil {
+		t.Fatalf("UpdateMovieWithMove to rootC: %v", merr)
+	}
+	res2 := <-refresh2Ch
+	if res2.err != nil {
+		t.Fatalf("RefreshMovie interleaving 2: %v", res2.err)
+	}
+	if res2.movie == nil || res2.movie.Path != dirC || res2.movie.RootFolderPath != rootC {
+		t.Fatalf("RefreshMovie interleaving 2 returned stale path: %+v, want %q / %q", res2.movie, dirC, rootC)
+	}
+
+	after2, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie after interleaving 2: %v", err)
+	}
+	if after2.Path != dirC || after2.RootFolderPath != rootC {
+		t.Fatalf("RefreshMovie after locked move clobbered path: path=%q root=%q, want %q / %q", after2.Path, after2.RootFolderPath, dirC, rootC)
+	}
+	if after2.Title != "Refresh Race Updated 2" {
+		t.Fatalf("second RefreshMovie metadata not persisted: title=%q", after2.Title)
+	}
+}
+
+func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootA := filepath.Join(tmp, "movies-a")
+	rootB := filepath.Join(tmp, "movies-b")
+	oldDir := filepath.Join(rootA, "Lock Cancel (2024)")
+	for _, d := range []string{oldDir, rootB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339Nano)
+	for _, rf := range []string{rootA, rootB} {
+		if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+			Path:       rf,
+			Accessible: 1,
+			CreatedAt:  nowStr,
+			UpdatedAt:  nowStr,
+		}); err != nil {
+			t.Fatalf("CreateRootFolder(%q): %v", rf, err)
+		}
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	movieRow, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              991010,
+		ImdbID:              "tt991010",
+		Title:               "Lock Cancel",
+		OriginalTitle:       "Lock Cancel",
+		SortTitle:           "lock cancel",
+		CleanTitle:          "lockcancel",
+		Year:                2024,
+		Overview:            "initial overview",
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                oldDir,
+		RootFolderPath:      rootA,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie: %v", err)
+	}
+
+	provider := &blockingRefreshProvider{
+		onLookup: func(_ context.Context, tmdbID int) (*domain.Movie, error) {
+			return &domain.Movie{
+				TMDBID:           tmdbID,
+				IMDbID:           "tt991010",
+				Title:            "Lock Cancel Refreshed",
+				OriginalTitle:    "Lock Cancel Refreshed",
+				Year:             2024,
+				Overview:         "refreshed overview",
+				OriginalLanguage: domain.Language{ID: 1, Name: "English"},
+				DigitalRelease:   ptrTime(now.Add(-24 * time.Hour)),
+			}, nil
+		},
+	}
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Provider:  provider,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	moveEntered := make(chan struct{})
+	moveRelease := make(chan struct{})
+	var releaseMoveOnce sync.Once
+	releaseMove := func() {
+		releaseMoveOnce.Do(func() { close(moveRelease) })
+	}
+	moveErrCh := make(chan error, 1)
+	var bgWG sync.WaitGroup
+	t.Cleanup(func() {
+		releaseMove()
+		bgWG.Wait()
+	})
+
+	dirB := filepath.Join(rootB, "Lock Cancel (2024)")
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		cur, gerr := svc.GetMovie(ctx, movieRow.ID)
+		if gerr != nil {
+			moveErrCh <- gerr
+			return
+		}
+		moved := *cur
+		moved.RootFolderPath = rootB
+		moved.Path = dirB
+		_, merr := svc.UpdateMovieWithMove(ctx, moved, library.MovieMoveHooks{
+			ExpectedOldPath: &oldDir,
+			MoveDir: func(newPath string) (bool, error) {
+				close(moveEntered)
+				<-moveRelease
+				if err := os.Rename(oldDir, newPath); err != nil {
+					return false, err
+				}
+				return true, nil
+			},
+		})
+		moveErrCh <- merr
+	}()
+
+	select {
+	case <-moveEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for move to acquire lock")
+	}
+
+	runCanceledMutation := func(label string, fn func() error) {
+		t.Helper()
+		errCh := make(chan error, 1)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			errCh <- fn()
+		}()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("%s err = %v, want context.DeadlineExceeded", label, err)
+			}
+		case <-time.After(3 * time.Second):
+			releaseMove()
+			t.Fatalf("%s did not honor context cancellation within 3s while waiting for move lock", label)
+		}
+	}
+
+	// While move holds the per-movie lock, canceled Update, Refresh, and Delete must all
+	// stop waiting promptly and return context.DeadlineExceeded without mutating the movie.
+	cur, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie: %v", err)
+	}
+	edit := *cur
+	edit.Monitored = false
+	runCanceledMutation("UpdateMovieWithMove", func() error {
+		updateCtx, cancelUpdate := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancelUpdate()
+		_, err := svc.UpdateMovieWithMove(updateCtx, edit, library.MovieMoveHooks{})
+		return err
+	})
+	runCanceledMutation("RefreshMovie", func() error {
+		refreshCtx, cancelRefresh := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancelRefresh()
+		_, err := svc.RefreshMovie(refreshCtx, movieRow.ID)
+		return err
+	})
+	runCanceledMutation("DeleteMovie", func() error {
+		deleteCtx, cancelDelete := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancelDelete()
+		return svc.DeleteMovie(deleteCtx, movieRow.ID, library.DeleteOptions{})
+	})
+	imp := importer.New(st, mediainfo.NewFFProbe(), nil, importer.DefaultConfig())
+	runCanceledMutation("default importer RescanMovie", func() error {
+		rescanCtx, cancelRescan := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancelRescan()
+		_, err := imp.RescanMovie(rescanCtx, movieRow.ID)
+		return err
+	})
+
+	// Release the move and verify it commits cleanly and subsequent mutations still acquire the lock.
+	releaseMove()
+	select {
+	case merr := <-moveErrCh:
+		if merr != nil {
+			t.Fatalf("UpdateMovieWithMove: %v", merr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for move to complete after release")
+	}
+	after, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie after move: %v", err)
+	}
+	if after.Path != dirB || !after.Monitored {
+		t.Fatalf("unexpected state after move and canceled waiters: path=%q monitored=%v", after.Path, after.Monitored)
+	}
+	refreshed, err := svc.RefreshMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("RefreshMovie after move released: %v", err)
+	}
+	if refreshed.Path != dirB || refreshed.Title != "Lock Cancel Refreshed" {
+		t.Fatalf("unexpected refreshed movie after move: %+v", refreshed)
 	}
 }

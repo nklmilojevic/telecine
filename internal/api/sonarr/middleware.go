@@ -46,11 +46,7 @@ func (s *Server) buildHandler() http.Handler {
 }
 
 func (s *Server) pathNormalizationMiddleware(next http.Handler) http.Handler {
-	urlBase := strings.TrimSpace(s.urlBase)
-	if urlBase != "" && !strings.HasPrefix(urlBase, "/") {
-		urlBase = "/" + urlBase
-	}
-	urlBase = strings.TrimRight(urlBase, "/")
+	urlBase := s.urlBase
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clone := r.Clone(r.Context())
