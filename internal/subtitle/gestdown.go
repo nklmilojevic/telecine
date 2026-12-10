@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -307,8 +308,8 @@ func parseGestdownSubtitles(body []byte, fallbackCode2 string) ([]Candidate, err
 // Download fetches the raw .srt bytes from Gestdown.
 func (p *GestdownProvider) Download(ctx context.Context, candidate Candidate) ([]byte, error) {
 	dl := strings.TrimSpace(candidate.DownloadURL)
-	if dl == "" && candidate.ID != "" {
-		dl = "/subtitles/download/" + url.PathEscape(strings.TrimSpace(candidate.ID))
+	if id := strings.TrimSpace(candidate.ID); dl == "" && id != "" {
+		dl = "/subtitles/download/" + url.PathEscape(id)
 	}
 	if dl == "" {
 		return nil, fmt.Errorf("%w: missing gestdown downloadUri", ErrNotFound)
@@ -386,7 +387,39 @@ func isSameOrigin(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+	schemeA := strings.ToLower(a.Scheme)
+	schemeB := strings.ToLower(b.Scheme)
+	if schemeA == "" || schemeA != schemeB {
+		return false
+	}
+	hostA := canonicalHost(a)
+	hostB := canonicalHost(b)
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	return effectivePort(schemeA, a.Port()) == effectivePort(schemeB, b.Port())
+}
+
+func canonicalHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.String()
+	}
+	return host
+}
+
+func effectivePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 func sameOriginHTTPClient(baseClient *http.Client, baseOrigin *url.URL) *http.Client {

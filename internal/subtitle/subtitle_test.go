@@ -3,17 +3,22 @@ package subtitle
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1294,5 +1299,465 @@ func TestOpenSubtitlesSearchRetriesOn401(t *testing.T) {
 	}
 	if loginCalls.Load() != 2 || searchCalls.Load() != 2 {
 		t.Fatalf("expected 2 login calls and 2 search calls, got login=%d search=%d", loginCalls.Load(), searchCalls.Load())
+	}
+}
+
+func TestGestdownDownloadRejectsWhitespaceOnlyID(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/subtitles/download/gd-42" {
+			_, _ = io.WriteString(w, "1\n00:00:01,000 --> 00:00:02,000\nTrimmed OK\n")
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	prov := NewGestdownProvider(GestdownSettings{BaseURL: srv.URL}, srv.Client())
+	ctx := context.Background()
+
+	_, err := prov.Download(ctx, Candidate{ID: "   \t\n  ", DownloadURL: "   "})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for whitespace-only ID, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for whitespace-only ID, got %d", hits.Load())
+	}
+
+	body, err := prov.Download(ctx, Candidate{ID: "  gd-42  ", DownloadURL: ""})
+	if err != nil {
+		t.Fatalf("Download trimmed ID failed: %v", err)
+	}
+	if !strings.Contains(string(body), "Trimmed OK") {
+		t.Fatalf("unexpected download body: %q", string(body))
+	}
+}
+
+func TestIsSameOriginDefaultPorts(t *testing.T) {
+	cases := []struct {
+		name string
+		a    string
+		b    string
+		want bool
+	}{
+		{name: "https implicit vs explicit 443", a: "https://api.gestdown.info/a", b: "https://api.gestdown.info:443/b", want: true},
+		{name: "https explicit 443 vs implicit", a: "https://api.gestdown.info:443/a", b: "https://api.gestdown.info/b", want: true},
+		{name: "http implicit vs explicit 80", a: "http://api.gestdown.info/a", b: "http://api.gestdown.info:80/b", want: true},
+		{name: "http explicit 80 vs implicit", a: "http://api.gestdown.info:80/a", b: "http://api.gestdown.info/b", want: true},
+		{name: "case insensitive with explicit default port", a: "HTTPS://API.GESTDOWN.INFO:443/a", b: "https://api.gestdown.info/b", want: true},
+		{name: "ipv6 canonical host and default port", a: "https://[::1]/a", b: "https://[0:0::1]:443/b", want: true},
+		{name: "https default vs non-default port", a: "https://api.gestdown.info/a", b: "https://api.gestdown.info:8443/b", want: false},
+		{name: "http default vs non-default port", a: "http://api.gestdown.info/a", b: "http://api.gestdown.info:8080/b", want: false},
+		{name: "https implicit vs explicit 80", a: "https://api.gestdown.info/a", b: "https://api.gestdown.info:80/b", want: false},
+		{name: "http implicit vs explicit 443", a: "http://api.gestdown.info/a", b: "http://api.gestdown.info:443/b", want: false},
+		{name: "scheme mismatch with default ports", a: "http://api.gestdown.info:80/a", b: "https://api.gestdown.info:443/b", want: false},
+		{name: "mismatched non-default ports", a: "https://api.gestdown.info:8443/a", b: "https://api.gestdown.info:9443/b", want: false},
+		{name: "matching non-default ports", a: "https://api.gestdown.info:8443/a", b: "https://api.gestdown.info:8443/b", want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ua, err := url.Parse(tc.a)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.a, err)
+			}
+			ub, err := url.Parse(tc.b)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.b, err)
+			}
+			if got := isSameOrigin(ua, ub); got != tc.want {
+				t.Fatalf("isSameOrigin(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+
+	resolved, _, err := resolveSameOriginDownloadURL("https://api.gestdown.info", "https://api.gestdown.info:443/subtitles/download/1")
+	if err != nil {
+		t.Fatalf("expected explicit :443 same-origin download to succeed, got %v", err)
+	}
+	if resolved != "https://api.gestdown.info:443/subtitles/download/1" {
+		t.Fatalf("unexpected resolved URL: %q", resolved)
+	}
+	if _, _, err := resolveSameOriginDownloadURL("https://api.gestdown.info", "https://api.gestdown.info:8443/subtitles/download/1"); !errors.Is(err, ErrInvalidDownloadURL) {
+		t.Fatalf("expected ErrInvalidDownloadURL for non-default port mismatch, got %v", err)
+	}
+}
+
+func TestOpenSubtitlesCoalescesConcurrent401TokenRefreshes(t *testing.T) {
+	const workers = 8
+	var loginCalls atomic.Int32
+	var unauthorizedSeen atomic.Int32
+	allUnauthorized := make(chan struct{})
+	var closeUnauthorizedOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			n := loginCalls.Add(1)
+			if n >= 2 {
+				select {
+				case <-allUnauthorized:
+				case <-time.After(2 * time.Second):
+				}
+				// Hold briefly so concurrent callers definitely overlap in refreshToken.
+				time.Sleep(25 * time.Millisecond)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "jwt-" + string('0'+n),
+			})
+		case "/subtitles":
+			auth := r.Header.Get("Authorization")
+			if auth == "Bearer jwt-1" {
+				if unauthorizedSeen.Add(1) == workers {
+					closeUnauthorizedOnce.Do(func() { close(allUnauthorized) })
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if auth != "Bearer jwt-2" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{
+						"id": "sub-99",
+						"attributes": map[string]any{
+							"language": "en",
+							"release":  "Movie.2024.1080p.WEB-DL",
+							"files":    []map[string]any{{"file_id": 99, "file_name": "movie.srt"}},
+						},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	prov := NewOpenSubtitlesProvider(OpenSubtitlesSettings{
+		BaseURL:  srv.URL,
+		APIKey:   "key",
+		Username: "user",
+		Password: "secret",
+	}, srv.Client())
+
+	ctx := context.Background()
+	if err := prov.Test(ctx); err != nil {
+		t.Fatalf("initial Test: %v", err)
+	}
+	if loginCalls.Load() != 1 {
+		t.Fatalf("expected 1 initial login call, got %d", loginCalls.Load())
+	}
+
+	errs := make([]error, workers)
+	counts := make([]int, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cands, err := prov.Search(ctx, SearchTarget{
+				MediaType: domain.MediaTypeMovie,
+				Title:     "Movie",
+				IMDbID:    "tt1234567",
+			}, []LanguageItem{{Code2: "en"}})
+			errs[idx] = err
+			counts[idx] = len(cands)
+		}(i)
+	}
+	wg.Wait()
+
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+		if counts[i] != 1 {
+			t.Fatalf("worker %d got %d candidates, want 1", i, counts[i])
+		}
+	}
+	if loginCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 total login calls (1 initial + 1 coalesced refresh), got %d", loginCalls.Load())
+	}
+
+	// A latecomer reporting the already-replaced jwt-1 reuses jwt-2 without triggering another login.
+	reused, err := prov.refreshToken(ctx, "jwt-1")
+	if err != nil {
+		t.Fatalf("latecomer refreshToken failed: %v", err)
+	}
+	if reused != "jwt-2" {
+		t.Fatalf("expected reused token jwt-2, got %q", reused)
+	}
+	if loginCalls.Load() != 2 {
+		t.Fatalf("expected no extra login call for already-replaced token, got %d", loginCalls.Load())
+	}
+}
+
+func TestScanVideoSubtitlesSkipsDanglingSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	video := filepath.Join(dir, "Movie (2024).mkv")
+	if err := os.WriteFile(video, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	danglingSub := filepath.Join(dir, "Movie (2024).en.srt")
+	if err := os.Symlink(filepath.Join(dir, "missing-target.srt"), danglingSub); err != nil {
+		t.Fatal(err)
+	}
+
+	subDirTarget := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDirTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirSymlinkSub := filepath.Join(dir, "Movie (2024).de.srt")
+	if err := os.Symlink(subDirTarget, dirSymlinkSub); err != nil {
+		t.Fatal(err)
+	}
+
+	realTarget := filepath.Join(dir, "real-fr.txt")
+	if err := os.WriteFile(realTarget, []byte("1\n00:00:01,000 --> 00:00:02,000\nBonjour\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	validSymlinkSub := filepath.Join(dir, "Movie (2024).fr.srt")
+	if err := os.Symlink(realTarget, validSymlinkSub); err != nil {
+		t.Fatal(err)
+	}
+
+	subs := ScanVideoSubtitles(video, nil, DefaultSettings())
+	if len(subs) != 1 || subs[0].Language != "fr" {
+		t.Fatalf("expected only working symlink (fr) to be discovered, got %+v", subs)
+	}
+
+	prof := Profile{
+		Name: "EN+FR",
+		Items: []LanguageItem{
+			{Code2: "en"},
+			{Code2: "fr"},
+		},
+	}
+	missing := ComputeMissingLanguages(prof, subs)
+	if len(missing) != 1 || missing[0].Code2 != "en" {
+		t.Fatalf("expected dangling .en.srt not to satisfy English profile, got missing=%+v", missing)
+	}
+}
+
+func TestSidecarOwnershipPrefersLongerSiblingVideoStem(t *testing.T) {
+	dir := t.TempDir()
+	filmVideo := filepath.Join(dir, "Film.mkv")
+	extendedVideo := filepath.Join(dir, "Film.Extended.mkv")
+	filmEnSub := filepath.Join(dir, "Film.en.srt")
+	extendedEnSub := filepath.Join(dir, "Film.Extended.en.srt")
+	extendedFrSub := filepath.Join(dir, "Film.Extended.fr.forced.srt")
+
+	for _, f := range []string{filmVideo, extendedVideo, filmEnSub, extendedEnSub, extendedFrSub} {
+		if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	filmSubs := ScanVideoSubtitles(filmVideo, nil, DefaultSettings())
+	if len(filmSubs) != 1 || filmSubs[0].Path != filmEnSub {
+		t.Fatalf("expected Film.mkv to own only Film.en.srt, got %+v", filmSubs)
+	}
+
+	extendedSubs := ScanVideoSubtitles(extendedVideo, nil, DefaultSettings())
+	if len(extendedSubs) != 2 {
+		t.Fatalf("expected Film.Extended.mkv to own 2 sidecars, got %+v", extendedSubs)
+	}
+
+	if err := DeleteSidecarSafely(filmVideo, extendedEnSub); !errors.Is(err, ErrInvalidSubtitlePath) {
+		t.Fatalf("expected ErrInvalidSubtitlePath deleting longer sibling's sidecar, got %v", err)
+	}
+	if _, err := os.Stat(extendedEnSub); err != nil {
+		t.Fatalf("Film.Extended.en.srt should still exist: %v", err)
+	}
+
+	// Simulate upgrading/removing Film.mkv and running CleanupOrphanSidecars.
+	if err := os.Remove(filmVideo); err != nil {
+		t.Fatal(err)
+	}
+	CleanupOrphanSidecars(filmVideo)
+
+	if _, err := os.Stat(filmEnSub); !os.IsNotExist(err) {
+		t.Fatalf("expected Film.en.srt to be removed by CleanupOrphanSidecars, stat err=%v", err)
+	}
+	if _, err := os.Stat(extendedEnSub); err != nil {
+		t.Fatalf("expected Film.Extended.en.srt to be preserved: %v", err)
+	}
+	if _, err := os.Stat(extendedFrSub); err != nil {
+		t.Fatalf("expected Film.Extended.fr.forced.srt to be preserved: %v", err)
+	}
+}
+
+func TestDeleteSidecarSafelyRejectsNonRegularFiles(t *testing.T) {
+	shortDir, err := os.MkdirTemp("", "subsock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	video := filepath.Join(shortDir, "Film.mkv")
+	if err := os.WriteFile(video, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sockSub := filepath.Join(shortDir, "Film.en.srt")
+	ln, err := net.Listen("unix", sockSub)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	if subs := ScanVideoSubtitles(video, nil, DefaultSettings()); len(subs) != 0 {
+		t.Fatalf("expected Unix socket not to be counted as subtitle, got %+v", subs)
+	}
+	if err := DeleteSidecarSafely(video, sockSub); !errors.Is(err, ErrInvalidSubtitlePath) {
+		t.Fatalf("expected ErrInvalidSubtitlePath deleting Unix socket, got %v", err)
+	}
+	if fi, err := os.Lstat(sockSub); err != nil || fi.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("expected Unix socket to remain untouched, fi=%v err=%v", fi, err)
+	}
+}
+
+func TestScoreCandidateCapsSubtotalBeforeFlagPenalties(t *testing.T) {
+	target := SearchTarget{
+		MediaType:    domain.MediaTypeMovie,
+		Title:        "Dune",
+		SceneName:    "Dune.2021.1080p.WEB-DL.DDP5.1.H264-FLUX",
+		ReleaseGroup: "FLUX",
+		Source:       "webdl",
+		Resolution:   "1080p",
+		VideoCodec:   "H264",
+		AudioCodec:   "DDP5.1",
+	}
+	desired := LanguageItem{Code2: "en", Forced: false, HI: false}
+
+	hashHI := Candidate{
+		ID:          "hash-cand",
+		Language:    "en",
+		HashMatched: true,
+		HI:          true,
+		Forced:      false,
+	}
+	releaseHI := Candidate{
+		ID:          "release-cand",
+		Language:    "en",
+		HashMatched: false,
+		HI:          true,
+		Forced:      false,
+		ReleaseInfo: "Dune.2021.1080p.WEB-DL.DDP5.1.H264-FLUX",
+	}
+
+	ScoreCandidate(target, desired, &hashHI)
+	ScoreCandidate(target, desired, &releaseHI)
+
+	if hashHI.Score != 90 {
+		t.Fatalf("expected hash HI-mismatch score 90, got %d", hashHI.Score)
+	}
+	if releaseHI.Score != 90 {
+		t.Fatalf("expected full-release HI-mismatch score 90 (capped before penalty), got %d", releaseHI.Score)
+	}
+
+	ranked := []Candidate{releaseHI, hashHI}
+	slices.SortFunc(ranked, func(a, b Candidate) int {
+		if c := cmp.Compare(b.Score, a.Score); c != 0 {
+			return c
+		}
+		if a.HashMatched != b.HashMatched {
+			if a.HashMatched {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if ranked[0].ID != "hash-cand" {
+		t.Fatalf("expected hash match to outrank release match with identical HI mismatch, got %+v", ranked)
+	}
+}
+
+func TestTVSubtitlesSeason404CooldownAndErrorNotCached(t *testing.T) {
+	var season3Fetches atomic.Int32
+	var season4Fetches atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search1.php":
+			_, _ = io.WriteString(w, `<ul><li><a href="/tvshow-312.html">Severance (2022)</a></li></ul>`)
+		case "/tvshow-312-3.html":
+			if season3Fetches.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, `<table><tr><td>3x01</td><td><a href="episode-9301.html">Ep 1</a></td></tr></table>`)
+		case "/tvshow-312-4.html":
+			if season4Fetches.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = io.WriteString(w, `<table><tr><td>4x01</td><td><a href="episode-9401.html">Ep 1</a></td></tr></table>`)
+		case "/episode-9301.html":
+			_, _ = io.WriteString(w, `<a href="/subtitle-3001.html"><div><h5><img src="images/flags/en.gif"/> S03E01</h5></div></a>`)
+		case "/episode-9401.html":
+			_, _ = io.WriteString(w, `<a href="/subtitle-4001.html"><div><h5><img src="images/flags/en.gif"/> S04E01</h5></div></a>`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	prov := NewTVSubtitlesProvider(TVSubtitlesSettings{BaseURL: srv.URL}, srv.Client())
+	prov.now = func() time.Time { return now }
+
+	ctx := context.Background()
+	langs := []LanguageItem{{Code2: "en"}}
+
+	s3Target := SearchTarget{
+		MediaType: domain.MediaTypeSeries, SeriesTitle: "Severance", Year: 2022, SeasonNumber: 3, EpisodeNumber: 1,
+	}
+	cands, err := prov.Search(ctx, s3Target, langs)
+	if err != nil || len(cands) != 0 {
+		t.Fatalf("s3 initial 404 search: cands=%+v err=%v", cands, err)
+	}
+	if season3Fetches.Load() != 1 {
+		t.Fatalf("expected 1 season3 fetch, got %d", season3Fetches.Load())
+	}
+
+	// Within the 5-minute miss cooldown, a second search makes no season request.
+	now = now.Add(2 * time.Minute)
+	cands, err = prov.Search(ctx, s3Target, langs)
+	if err != nil || len(cands) != 0 {
+		t.Fatalf("s3 search during cooldown: cands=%+v err=%v", cands, err)
+	}
+	if season3Fetches.Load() != 1 {
+		t.Fatalf("expected 404 season miss to stay cached during cooldown, got %d fetches", season3Fetches.Load())
+	}
+
+	// After the cooldown expires, a later search refreshes the season page.
+	now = now.Add(4 * time.Minute)
+	cands, err = prov.Search(ctx, s3Target, langs)
+	if err != nil || len(cands) != 1 || cands[0].ID != "3001" {
+		t.Fatalf("s3 search after cooldown: cands=%+v err=%v", cands, err)
+	}
+	if season3Fetches.Load() != 2 {
+		t.Fatalf("expected 2 season3 fetches after cooldown expiry, got %d", season3Fetches.Load())
+	}
+
+	// Transient 500 errors remain uncached and retry immediately on the next search.
+	s4Target := SearchTarget{
+		MediaType: domain.MediaTypeSeries, SeriesTitle: "Severance", Year: 2022, SeasonNumber: 4, EpisodeNumber: 1,
+	}
+	if _, err := prov.Search(ctx, s4Target, langs); err == nil {
+		t.Fatalf("expected error on transient 500 season response")
+	}
+	cands, err = prov.Search(ctx, s4Target, langs)
+	if err != nil || len(cands) != 1 || cands[0].ID != "4001" {
+		t.Fatalf("s4 immediate retry after 500: cands=%+v err=%v", cands, err)
+	}
+	if season4Fetches.Load() != 2 {
+		t.Fatalf("expected 2 season4 fetches after transient error, got %d", season4Fetches.Load())
 	}
 }

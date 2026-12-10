@@ -81,6 +81,10 @@ func ScoreCandidate(target SearchTarget, desired LanguageItem, cand *Candidate) 
 		}
 	}
 
+	if score > maxScore {
+		score = maxScore
+	}
+
 	// Hearing impaired & forced alignment.
 	if cand.HI == desired.HI {
 		if !cand.HashMatched {

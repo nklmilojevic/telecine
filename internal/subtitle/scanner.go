@@ -18,6 +18,35 @@ var subtitleExtensions = map[string]string{
 	".sub": "sub",
 }
 
+var videoExtensions = map[string]struct{}{
+	".mkv":  {},
+	".mp4":  {},
+	".m4v":  {},
+	".avi":  {},
+	".ts":   {},
+	".m2ts": {},
+	".mov":  {},
+	".wmv":  {},
+	".webm": {},
+	".mpg":  {},
+	".mpeg": {},
+	".flv":  {},
+	".vob":  {},
+	".ogm":  {},
+	".ogv":  {},
+	".divx": {},
+	".xvid": {},
+	".mk3d": {},
+	".wtv":  {},
+	".asf":  {},
+	".rm":   {},
+	".rmvb": {},
+	".3gp":  {},
+	".m2v":  {},
+	".iso":  {},
+	".img":  {},
+}
+
 // ScanVideoSubtitles discovers sidecar subtitle files adjacent to videoPath and merges
 // embedded tracks from mediaInfo when settings.UseEmbeddedSubtitles is enabled.
 func ScanVideoSubtitles(videoPath string, mediaInfo *domain.MediaInfo, cfg Settings) []DiskSubtitle {
@@ -83,6 +112,9 @@ func ScanVideoSubtitles(videoPath string, mediaInfo *domain.MediaInfo, cfg Setti
 		return out
 	}
 
+	videoExt := strings.ToLower(filepath.Ext(base))
+	siblingVideoStems := collectSiblingVideoStems(dir, entries, videoExt)
+
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -94,8 +126,12 @@ func ScanVideoSubtitles(videoPath string, mediaInfo *domain.MediaInfo, cfg Setti
 			continue
 		}
 		nameNoExt := strings.TrimSuffix(name, filepath.Ext(name))
-		rest, ok := sidecarSuffix(stem, nameNoExt)
+		rest, ok := ownedSidecarSuffix(stem, nameNoExt, siblingVideoStems)
 		if !ok {
+			continue
+		}
+		subPath := filepath.Join(dir, name)
+		if !isRegularFile(subPath) {
 			continue
 		}
 		lang, forced, hi := parseSidecarSuffix(rest)
@@ -108,7 +144,7 @@ func ScanVideoSubtitles(videoPath string, mediaInfo *domain.MediaInfo, cfg Setti
 			Forced:       forced,
 			HI:           hi,
 			Format:       format,
-			Path:         filepath.Join(dir, name),
+			Path:         subPath,
 			Embedded:     false,
 		})
 	}
@@ -139,6 +175,70 @@ func sidecarSuffix(videoStem, subNameNoExt string) (string, bool) {
 		return "", false
 	}
 	return rest, true
+}
+
+func ownedSidecarSuffix(videoStem, subNameNoExt string, siblingVideoStems []string) (string, bool) {
+	rest, ok := sidecarSuffix(videoStem, subNameNoExt)
+	if !ok {
+		return "", false
+	}
+	if rest != "" && hasLongerMatchingVideoStem(videoStem, subNameNoExt, siblingVideoStems) {
+		return "", false
+	}
+	return rest, true
+}
+
+func hasLongerMatchingVideoStem(videoStem, subNameNoExt string, siblingVideoStems []string) bool {
+	lowerStemLen := len(strings.ToLower(videoStem))
+	for _, sib := range siblingVideoStems {
+		if len(strings.ToLower(sib)) <= lowerStemLen {
+			continue
+		}
+		if _, ok := sidecarSuffix(sib, subNameNoExt); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func collectSiblingVideoStems(dir string, entries []os.DirEntry, videoExt string) []string {
+	var stems []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !isSiblingVideoFile(name, videoExt) {
+			continue
+		}
+		if !isRegularFile(filepath.Join(dir, name)) {
+			continue
+		}
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		if stem != "" {
+			stems = append(stems, stem)
+		}
+	}
+	return stems
+}
+
+func isSiblingVideoFile(name, videoExt string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext == "" {
+		return false
+	}
+	if _, isSub := subtitleExtensions[ext]; isSub {
+		return false
+	}
+	if _, ok := videoExtensions[ext]; ok {
+		return true
+	}
+	return videoExt != "" && ext == videoExt
+}
+
+func isRegularFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 func parseSidecarSuffix(rest string) (code2 string, forced, hi bool) {
@@ -322,8 +422,23 @@ func DeleteSidecarSafely(videoPath, subPath string) error {
 	}
 	subBase := filepath.Base(cleanSub)
 	subNoExt := strings.TrimSuffix(subBase, filepath.Ext(subBase))
-	if _, ok := sidecarSuffix(videoStem, subNoExt); !ok {
+	rest, ok := sidecarSuffix(videoStem, subNoExt)
+	if !ok {
 		return ErrInvalidSubtitlePath
+	}
+	if rest != "" {
+		entries, readErr := os.ReadDir(cleanVideoDir)
+		if readErr != nil {
+			if !os.IsNotExist(readErr) {
+				return ErrInvalidSubtitlePath
+			}
+		} else {
+			videoExt := strings.ToLower(filepath.Ext(videoBase))
+			siblingVideoStems := collectSiblingVideoStems(cleanVideoDir, entries, videoExt)
+			if hasLongerMatchingVideoStem(videoStem, subNoExt, siblingVideoStems) {
+				return ErrInvalidSubtitlePath
+			}
+		}
 	}
 
 	fi, err := os.Lstat(cleanSub)
@@ -333,7 +448,7 @@ func DeleteSidecarSafely(videoPath, subPath string) error {
 		}
 		return fmt.Errorf("stat subtitle %q: %w", cleanSub, err)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+	if !fi.Mode().IsRegular() {
 		return ErrInvalidSubtitlePath
 	}
 

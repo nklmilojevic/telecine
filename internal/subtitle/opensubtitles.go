@@ -24,6 +24,13 @@ const (
 	maxSubtitleResponseBytes    = 10 << 20 // 10 MiB
 )
 
+type tokenLoginCall struct {
+	done         chan struct{}
+	token        string
+	err          error
+	leaderCtxErr error
+}
+
 // OpenSubtitlesProvider implements Provider for OpenSubtitles.com REST API v1.
 type OpenSubtitlesProvider struct {
 	cfg        OpenSubtitlesSettings
@@ -33,6 +40,7 @@ type OpenSubtitlesProvider struct {
 	token       string
 	tokenExpiry time.Time
 	apiBaseURL  string
+	loginCall   *tokenLoginCall
 }
 
 // NewOpenSubtitlesProvider constructs an OpenSubtitles.com API v1 client.
@@ -77,6 +85,14 @@ func (p *OpenSubtitlesProvider) applyHeaders(req *http.Request, token string) {
 }
 
 func (p *OpenSubtitlesProvider) ensureToken(ctx context.Context, forceRefresh bool) (string, error) {
+	return p.acquireToken(ctx, "", forceRefresh)
+}
+
+func (p *OpenSubtitlesProvider) refreshToken(ctx context.Context, rejectedToken string) (string, error) {
+	return p.acquireToken(ctx, rejectedToken, false)
+}
+
+func (p *OpenSubtitlesProvider) acquireToken(ctx context.Context, rejectedToken string, force bool) (string, error) {
 	if strings.TrimSpace(p.cfg.APIKey) == "" {
 		return "", fmt.Errorf("%w: OpenSubtitles.com API key is required", ErrProviderNotConfigured)
 	}
@@ -84,51 +100,99 @@ func (p *OpenSubtitlesProvider) ensureToken(ctx context.Context, forceRefresh bo
 		return "", fmt.Errorf("%w: OpenSubtitles.com username and password are required", ErrProviderNotConfigured)
 	}
 
-	p.mu.Lock()
-	if !forceRefresh && p.token != "" && time.Now().Before(p.tokenExpiry) {
-		tok := p.token
-		p.mu.Unlock()
-		return tok, nil
-	}
-	loginBase := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/")
-	if loginBase == "" {
-		loginBase = defaultOpenSubtitlesBaseURL
-	}
-	p.mu.Unlock()
+	for {
+		p.mu.Lock()
+		if call := p.loginCall; call != nil {
+			p.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-call.done:
+			}
+			if call.err != nil {
+				if call.leaderCtxErr != nil && ctx.Err() == nil {
+					continue
+				}
+				return "", call.err
+			}
+			return call.token, nil
+		}
 
+		if !force && p.token != "" && p.token != rejectedToken && time.Now().Before(p.tokenExpiry) {
+			tok := p.token
+			p.mu.Unlock()
+			return tok, nil
+		}
+
+		call := &tokenLoginCall{done: make(chan struct{})}
+		p.loginCall = call
+		loginBase := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/")
+		if loginBase == "" {
+			loginBase = defaultOpenSubtitlesBaseURL
+		}
+		p.mu.Unlock()
+
+		return p.runLoginCall(ctx, loginBase, call)
+	}
+}
+
+func (p *OpenSubtitlesProvider) runLoginCall(ctx context.Context, loginBase string, call *tokenLoginCall) (tok string, err error) {
+	var vipBaseURL string
+	defer func() {
+		p.mu.Lock()
+		if err == nil && tok != "" {
+			p.token = tok
+			p.tokenExpiry = time.Now().Add(openSubtitlesTokenTTL)
+			// Honor VIP base_url redirect only when using the default production API host.
+			if strings.TrimSpace(p.cfg.BaseURL) == "" && vipBaseURL != "" {
+				p.apiBaseURL = vipBaseURL
+			}
+		}
+		call.token = tok
+		call.err = err
+		call.leaderCtxErr = ctx.Err()
+		p.loginCall = nil
+		close(call.done)
+		p.mu.Unlock()
+	}()
+	tok, vipBaseURL, err = p.performLogin(ctx, loginBase)
+	return tok, err
+}
+
+func (p *OpenSubtitlesProvider) performLogin(ctx context.Context, loginBase string) (string, string, error) {
 	payload, err := json.Marshal(map[string]string{
 		"username": strings.TrimSpace(p.cfg.Username),
 		"password": p.cfg.Password,
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, loginBase+"/login", bytes.NewReader(payload))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	p.applyHeaders(req, "")
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("opensubtitles login request: %w", err)
+		return "", "", fmt.Errorf("opensubtitles login request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", fmt.Errorf("read opensubtitles login response: %w", err)
+		return "", "", fmt.Errorf("read opensubtitles login response: %w", err)
 	}
 
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return "", fmt.Errorf("%w: HTTP %d", ErrUnauthorized, resp.StatusCode)
+		return "", "", fmt.Errorf("%w: HTTP %d", ErrUnauthorized, resp.StatusCode)
 	case http.StatusTooManyRequests:
-		return "", ErrRateLimited
+		return "", "", ErrRateLimited
 	default:
-		return "", fmt.Errorf("opensubtitles login failed: HTTP %d", resp.StatusCode)
+		return "", "", fmt.Errorf("opensubtitles login failed: HTTP %d", resp.StatusCode)
 	}
 
 	var parsed struct {
@@ -136,30 +200,26 @@ func (p *OpenSubtitlesProvider) ensureToken(ctx context.Context, forceRefresh bo
 		BaseURL string `json:"base_url"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", fmt.Errorf("decode opensubtitles login response: %w", err)
+		return "", "", fmt.Errorf("decode opensubtitles login response: %w", err)
 	}
 	if strings.TrimSpace(parsed.Token) == "" {
-		return "", fmt.Errorf("%w: empty token returned", ErrUnauthorized)
+		return "", "", fmt.Errorf("%w: empty token returned", ErrUnauthorized)
 	}
 
-	p.mu.Lock()
-	p.token = parsed.Token
-	p.tokenExpiry = time.Now().Add(openSubtitlesTokenTTL)
-	// Honor VIP base_url redirect only when using the default production API host.
-	if strings.TrimSpace(p.cfg.BaseURL) == "" && strings.TrimSpace(parsed.BaseURL) != "" {
+	var vipBaseURL string
+	if strings.TrimSpace(parsed.BaseURL) != "" {
 		host := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(parsed.BaseURL), "https://"), "http://")
 		host = strings.TrimRight(host, "/")
 		if host != "" {
 			if strings.HasSuffix(host, "/api/v1") {
-				p.apiBaseURL = "https://" + host
+				vipBaseURL = "https://" + host
 			} else {
-				p.apiBaseURL = "https://" + host + "/api/v1"
+				vipBaseURL = "https://" + host + "/api/v1"
 			}
 		}
 	}
-	p.mu.Unlock()
 
-	return parsed.Token, nil
+	return parsed.Token, vipBaseURL, nil
 }
 
 // Test authenticates with OpenSubtitles.com to verify API key and credentials.
@@ -244,7 +304,7 @@ func (p *OpenSubtitlesProvider) Search(ctx context.Context, target SearchTarget,
 		return nil, err
 	}
 	if statusCode == http.StatusUnauthorized && token != "" {
-		refreshed, refreshErr := p.ensureToken(ctx, true)
+		refreshed, refreshErr := p.refreshToken(ctx, token)
 		if refreshErr != nil {
 			return nil, refreshErr
 		}
@@ -355,7 +415,7 @@ func (p *OpenSubtitlesProvider) Download(ctx context.Context, candidate Candidat
 		return nil, fmt.Errorf("%w: missing OpenSubtitles file_id", ErrNotFound)
 	}
 
-	link, err := p.requestDownloadLink(ctx, fileID, false)
+	link, err := p.requestDownloadLink(ctx, fileID)
 	if err != nil {
 		return nil, err
 	}
@@ -382,50 +442,37 @@ func (p *OpenSubtitlesProvider) Download(ctx context.Context, candidate Candidat
 	return content, nil
 }
 
-func (p *OpenSubtitlesProvider) requestDownloadLink(ctx context.Context, fileID int64, retried bool) (string, error) {
-	token, err := p.ensureToken(ctx, retried)
+func (p *OpenSubtitlesProvider) requestDownloadLink(ctx context.Context, fileID int64) (string, error) {
+	token, err := p.ensureToken(ctx, false)
 	if err != nil {
 		return "", err
 	}
 
-	payload, err := json.Marshal(map[string]any{
-		"file_id":    fileID,
-		"sub_format": "srt",
-	})
+	statusCode, body, err := p.executeDownloadLinkRequest(ctx, fileID, token)
 	if err != nil {
 		return "", err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL()+"/download", bytes.NewReader(payload))
-	if err != nil {
-		return "", err
-	}
-	p.applyHeaders(req, token)
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("opensubtitles download link request: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", fmt.Errorf("read opensubtitles download link response: %w", err)
+	if statusCode == http.StatusUnauthorized {
+		refreshed, refreshErr := p.refreshToken(ctx, token)
+		if refreshErr != nil {
+			return "", refreshErr
+		}
+		statusCode, body, err = p.executeDownloadLinkRequest(ctx, fileID, refreshed)
+		if err != nil {
+			return "", err
+		}
 	}
 
-	switch resp.StatusCode {
+	switch statusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
-		if !retried {
-			return p.requestDownloadLink(ctx, fileID, true)
-		}
 		return "", fmt.Errorf("%w: HTTP 401", ErrUnauthorized)
 	case http.StatusNotAcceptable:
 		return "", ErrDownloadLimitReached
 	case http.StatusTooManyRequests:
 		return "", ErrRateLimited
 	default:
-		return "", fmt.Errorf("opensubtitles download failed: HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("opensubtitles download failed: HTTP %d", statusCode)
 	}
 
 	var parsed struct {
@@ -439,6 +486,34 @@ func (p *OpenSubtitlesProvider) requestDownloadLink(ctx context.Context, fileID 
 		return "", fmt.Errorf("opensubtitles returned empty download link")
 	}
 	return parsed.Link, nil
+}
+
+func (p *OpenSubtitlesProvider) executeDownloadLinkRequest(ctx context.Context, fileID int64, token string) (int, []byte, error) {
+	payload, err := json.Marshal(map[string]any{
+		"file_id":    fileID,
+		"sub_format": "srt",
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL()+"/download", bytes.NewReader(payload))
+	if err != nil {
+		return 0, nil, err
+	}
+	p.applyHeaders(req, token)
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("opensubtitles download link request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("read opensubtitles download link response: %w", err)
+	}
+	return resp.StatusCode, body, nil
 }
 
 func cleanIMDbDigits(raw string) string {

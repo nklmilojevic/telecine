@@ -235,18 +235,21 @@ func (p *TVSubtitlesProvider) resolveEpisodeID(ctx context.Context, showID, seas
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusNotFound {
-		return 0, nil
-	}
-	if resp.StatusCode != http.StatusOK {
+	var epMap map[int]int
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		epMap = map[int]int{}
+	case http.StatusOK:
+		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		if err != nil {
+			return 0, fmt.Errorf("read tvsubtitles season page: %w", err)
+		}
+		epMap = parseTVSubtitlesSeasonPage(string(bodyBytes), season)
+	default:
 		return 0, fmt.Errorf("tvsubtitles season lookup failed: HTTP %d", resp.StatusCode)
 	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return 0, fmt.Errorf("read tvsubtitles season page: %w", err)
-	}
 
-	epMap := parseTVSubtitlesSeasonPage(string(bodyBytes), season)
 	p.mu.Lock()
 	p.episodeCache[cacheKey] = cachedSeasonEpisodes{
 		episodes:  epMap,
