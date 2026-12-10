@@ -935,14 +935,22 @@ func (s *Server) reconcilePendingDirectMovieMoveRecord(ctx context.Context, key 
 		}
 		return s.store.WriteQueries().DeleteSetting(ctx, key)
 	}
-	if destExists {
-		if err := restoreMovieDir(destPath, origPath, rec.DestDev, rec.DestIno, rec.HasDestIdentity); err != nil {
-			return err
+	if destExists && rec.HasDestIdentity {
+		matches, err := dirMatchesIdentity(destPath, rec.DestDev, rec.DestIno)
+		if err != nil {
+			return fmt.Errorf("verify uncommitted direct move destination: %w", err)
 		}
-		return s.store.WriteQueries().DeleteSetting(ctx, key)
-	} else if !origExists {
+		if matches {
+			if err := restoreMovieDir(destPath, origPath, rec.DestDev, rec.DestIno, true); err != nil {
+				return err
+			}
+			return s.store.WriteQueries().DeleteSetting(ctx, key)
+		}
+	}
+	if !origExists && !destExists {
 		return fmt.Errorf("cannot reconcile direct move for movie %d: original and destination paths are both missing", rec.MovieID)
-	} else if err := requireDirIdentity(origPath, rec.DestDev, rec.DestIno, rec.HasDestIdentity); err != nil {
+	}
+	if err := requireDirIdentity(origPath, rec.DestDev, rec.DestIno, rec.HasDestIdentity); err != nil {
 		return fmt.Errorf("verify restored direct move source: %w", err)
 	}
 	// A failed ancestor sync leaves the direct journal in place even if no rename ran.
@@ -962,14 +970,14 @@ func (s *Server) reconcilePendingDirectMovieMoveRecord(ctx context.Context, key 
 	return s.store.WriteQueries().DeleteSetting(ctx, key)
 }
 
-func newWalkMountChecker(rootPath string, rootInfo fs.FileInfo) (func(entryPath string, entryInfo fs.FileInfo) (bool, error), error) {
+func newWalkMountChecker(rootPath string, rootInfo fs.FileInfo, requireLive bool) (movieMoveMountCheck, error) {
 	if sameMountBoundaryFn != nil {
 		hook := sameMountBoundaryFn
 		return func(entryPath string, entryInfo fs.FileInfo) (bool, error) {
 			return hook(rootPath, rootInfo, entryPath, entryInfo)
 		}, nil
 	}
-	checker, err := newMountBoundaryChecker(rootPath, rootInfo)
+	checker, err := newMountBoundaryChecker(rootPath, rootInfo, requireLive)
 	if err != nil {
 		return nil, err
 	}
@@ -1053,10 +1061,6 @@ func (s *Server) updateMovieWithOptionalMove(ctx context.Context, oldPath string
 type movieMoveJournalHooks struct {
 	save  func(context.Context, pendingMovieMoveRecord) error
 	clear func() error
-}
-
-func moveDirOnDisk(ctx context.Context, oldPath, newPath string) (moveDirResult, error) {
-	return moveDirOnDiskWithJournal(ctx, oldPath, newPath, movieMoveJournalHooks{})
 }
 
 func moveDirOnDiskWithJournal(
@@ -1321,7 +1325,7 @@ func validateSourceTreeForCrossDeviceMove(ctx context.Context, root string, root
 	if !rootInfo.IsDir() {
 		return fmt.Errorf("source %q is not a directory", root)
 	}
-	checkMount, err := newWalkMountChecker(root, rootInfo)
+	checkMount, err := newWalkMountChecker(root, rootInfo, false)
 	if err != nil {
 		return fmt.Errorf("verify mount boundary for root %q: %w", root, err)
 	}
@@ -1427,7 +1431,7 @@ func verifyMovieCopyDirectoryAccess(src, dst string) error {
 
 func checkMovieCopyAccess(src, dst *os.File) error {
 	if err := verifyMovieCopyAccess(src, dst); err != nil {
-		return fmt.Errorf("cannot copy %q without preserving access controls; use a same-filesystem move: %w", src.Name(), err)
+		return fmt.Errorf("cannot copy %q without preserving filesystem metadata; use a same-filesystem move: %w", src.Name(), err)
 	}
 	return nil
 }
@@ -1474,7 +1478,7 @@ func copyDirPreservingModesWithHooks(
 	if !srcInfo.IsDir() {
 		return copyDirResult{}, fmt.Errorf("source %q is not a directory", src)
 	}
-	checkMount, err := newWalkMountChecker(src, srcInfo)
+	checkMount, err := newWalkMountChecker(src, srcInfo, false)
 	if err != nil {
 		return copyDirResult{}, fmt.Errorf("verify mount boundary for root %q: %w", src, err)
 	}
@@ -2321,18 +2325,11 @@ func (s *Server) handleDeleteMovieFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 		return
 	}
-	ctx := r.Context()
-	row, err := s.store.ReadQueries().GetMovieFile(ctx, id)
-	if err != nil {
+	if err := s.deleteMovieFileAndDisk(r.Context(), id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Movie file not found", s.redactor)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
-		return
-	}
-
-	if err := s.deleteMovieFileAndDisk(ctx, row); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
@@ -2355,15 +2352,7 @@ func (s *Server) handleBulkDeleteMovieFiles(w http.ResponseWriter, r *http.Reque
 
 	ctx := r.Context()
 	for _, id := range req.MovieFileIDs {
-		row, err := s.store.ReadQueries().GetMovieFile(ctx, id)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
-			return
-		}
-		if err := s.deleteMovieFileAndDisk(ctx, row); err != nil {
+		if err := s.deleteMovieFileAndDisk(ctx, id); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
 		}
@@ -2371,7 +2360,23 @@ func (s *Server) handleBulkDeleteMovieFiles(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
-func (s *Server) deleteMovieFileAndDisk(ctx context.Context, row sqlc.MovieFile) error {
+func (s *Server) deleteMovieFileAndDisk(ctx context.Context, id int64) error {
+	q := s.store.ReadQueries()
+	row, err := q.GetMovieFile(ctx, id)
+	if err != nil {
+		return err
+	}
+	unlock, err := importer.LockMovie(ctx, s.store, row.MovieID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	// A move may have updated the file path while deletion waited for the movie lock.
+	row, err = q.GetMovieFile(ctx, id)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(row.Path) != "" {
 		if _, statErr := os.Lstat(row.Path); statErr == nil {
 			var allowed []string

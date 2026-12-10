@@ -58,7 +58,7 @@ func (target movieMoveCleanupTarget) preflight() (movieMoveMountCheck, error) {
 		return nil, fmt.Errorf("cleanup parent %q is not a directory", parent)
 	}
 	// Start at the parent so the check rejects a mount at the cleanup root too.
-	checkMount, err := newWalkMountChecker(parent, parentInfo)
+	checkMount, err := newWalkMountChecker(parent, parentInfo, true)
 	if err != nil {
 		return nil, fmt.Errorf("verify mount boundary for cleanup parent %q: %w", parent, err)
 	}

@@ -7,10 +7,59 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestCrossDeviceMoveRollsBackWhenSourceHasExtendedAttributes(t *testing.T) {
+	origRename := renameMovieDirFn
+	t.Cleanup(func() { renameMovieDirFn = origRename })
+	renameMovieDirFn = func(src, dst string) error {
+		if filepath.Dir(src) != filepath.Dir(dst) {
+			return &os.LinkError{Op: "rename", Old: src, New: dst, Err: syscall.EXDEV}
+		}
+		return origRename(src, dst)
+	}
+
+	for _, name := range []string{"directory", "file"} {
+		t.Run(name, func(t *testing.T) {
+			src := filepath.Join(t.TempDir(), "movie")
+			dst := filepath.Join(t.TempDir(), "movie")
+			if err := os.Mkdir(src, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			video := filepath.Join(src, "movie.mkv")
+			if err := os.WriteFile(video, []byte("movie"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			attrPath := src
+			if name == "file" {
+				attrPath = video
+			}
+			const attr, value = "user.telecine-test", "movie label"
+			if err := unix.Setxattr(attrPath, attr, []byte(value), 0); errors.Is(err, errors.ErrUnsupported) {
+				t.Skipf("test filesystem does not support extended attributes: %v", err)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := moveDirOnDisk(t.Context(), src, dst); err == nil || !strings.Contains(err.Error(), "extended attributes cannot be preserved") {
+				t.Fatalf("move with source xattr = %v, want xattr refusal", err)
+			}
+			if entries, err := os.ReadDir(filepath.Dir(dst)); err != nil || len(entries) != 0 {
+				t.Fatalf("destination parent should be empty after refusal: entries=%v err=%v", entries, err)
+			}
+			if data, err := os.ReadFile(video); err != nil || string(data) != "movie" {
+				t.Fatalf("movie was not restored intact: data=%q err=%v", data, err)
+			}
+			buf := make([]byte, len(value))
+			if n, err := unix.Getxattr(attrPath, attr, buf); err != nil || n != len(value) || string(buf) != value {
+				t.Fatalf("restored xattr: value=%q length=%d err=%v", buf, n, err)
+			}
+		})
+	}
+}
 
 func TestCrossDeviceCopyRefusesToDropAccessACL(t *testing.T) {
 	t.Parallel()

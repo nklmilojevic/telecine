@@ -10,7 +10,7 @@ import (
 
 type mountBoundaryChecker struct{}
 
-func newMountBoundaryChecker(rootPath string, _ fs.FileInfo) (*mountBoundaryChecker, error) {
+func newMountBoundaryChecker(rootPath string, _ fs.FileInfo, _ bool) (*mountBoundaryChecker, error) {
 	return nil, fmt.Errorf("mount boundary verification for %q requires platform mount identity support: %w", rootPath, errors.ErrUnsupported)
 }
 
@@ -19,6 +19,6 @@ func (c *mountBoundaryChecker) sameMount(entryPath string, _ fs.FileInfo) (bool,
 }
 
 func sameMountBoundary(rootPath string, rootInfo fs.FileInfo, _ string, _ fs.FileInfo) (bool, error) {
-	_, err := newMountBoundaryChecker(rootPath, rootInfo)
+	_, err := newMountBoundaryChecker(rootPath, rootInfo, false)
 	return false, err
 }

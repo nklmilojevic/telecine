@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func verifyMovieCopyAccess(src, dst *os.File) error {
@@ -27,6 +29,13 @@ func verifyMovieCopyAccess(src, dst *os.File) error {
 	}
 	if owners[0].Uid != owners[1].Uid || owners[0].Gid != owners[1].Gid {
 		return errors.New("destination would change file ownership")
+	}
+	size, err := unix.Flistxattr(int(src.Fd()), nil)
+	if err != nil {
+		return fmt.Errorf("list source extended attributes: %w", err)
+	}
+	if size != 0 {
+		return errors.New("source extended attributes cannot be preserved by the copy")
 	}
 	return nil
 }

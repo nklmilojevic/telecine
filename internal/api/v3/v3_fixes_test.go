@@ -368,6 +368,10 @@ func TestMoveMovieDirErrorsRollbackAndEditorReloadsFiles(t *testing.T) {
 
 }
 
+func moveDirOnDisk(ctx context.Context, oldPath, newPath string) (moveDirResult, error) {
+	return moveDirOnDiskWithJournal(ctx, oldPath, newPath, movieMoveJournalHooks{})
+}
+
 func TestCopyDirPreservingModesKeepsSource(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
@@ -400,7 +404,7 @@ func requireMovieMoveMountChecker(t *testing.T, root string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newMountBoundaryChecker(root, info); err != nil {
+	if _, err := newMountBoundaryChecker(root, info, false); err != nil {
 		t.Fatalf("initialize mount boundary checker: %v", err)
 	}
 }
@@ -3691,6 +3695,122 @@ func TestCrossDeviceMoveStagesBeforeCopyAndCoordinatesSubtitleSidecarWrite(t *te
 	}
 }
 
+func TestMovieFileDeletionWaitsForCrossDeviceMove(t *testing.T) {
+	h := newAPITestHarness(t)
+	requireMovieMoveCopy(t, h.rootDir)
+	ctx := t.Context()
+	if _, err := h.stRootFolder(t); err != nil {
+		t.Fatal(err)
+	}
+	qp, err := h.store.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD-Move", Cutoff: 3, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addRec := h.doRaw(t, http.MethodPost, "/api/v3/movie", MovieResource{
+		TMDBID: 27205, QualityProfileID: qp.ID, RootFolderPath: h.rootDir, Monitored: true,
+	}, true)
+	if addRec.Code != http.StatusCreated {
+		t.Fatalf("add movie: status=%d body=%s", addRec.Code, addRec.Body.String())
+	}
+	movie := decodeBody[MovieResource](t, addRec)
+	source := movie.Path
+	if err := os.MkdirAll(source, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"single.mkv", "bulk.mkv"}
+	ids := make([]int64, len(files))
+	for i, name := range files {
+		path := filepath.Join(source, name)
+		if err := os.WriteFile(path, []byte("movie"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		row, err := h.store.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+			MovieID: movie.ID, RelativePath: name, Path: path, Size: 5,
+			DateAdded: formatTimeUTC(h.now), QualityJson: `{}`, LanguagesJson: `[]`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = row.ID
+	}
+	movie.Path = filepath.Join(h.rootDir, "other-parent", filepath.Base(source))
+	origRename, origSyncFile := renameMovieDirFn, syncFileFn
+	t.Cleanup(func() { renameMovieDirFn, syncFileFn = origRename, origSyncFile })
+	renameMovieDirFn = func(src, dst string) error {
+		if filepath.Dir(src) != filepath.Dir(dst) {
+			return &os.LinkError{Op: "rename", Old: src, New: dst, Err: syscall.EXDEV}
+		}
+		return origRename(src, dst)
+	}
+	copyPaused, releaseCopy := make(chan struct{}), make(chan struct{})
+	var pauseOnce, releaseOnce sync.Once
+	resume := func() { releaseOnce.Do(func() { close(releaseCopy) }) }
+	syncFileFn = func(f *os.File) error {
+		pauseOnce.Do(func() { close(copyPaused) })
+		<-releaseCopy
+		return origSyncFile(f)
+	}
+	var requests sync.WaitGroup
+	t.Cleanup(func() {
+		resume()
+		requests.Wait()
+	})
+	startRequest := func(method, path string, body any) <-chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		requests.Go(func() { done <- h.doRaw(t, method, path, body, true) })
+		return done
+	}
+	moveDone := startRequest(http.MethodPut, fmt.Sprintf("/api/v3/movie/%d?moveFiles=true", movie.ID), movie)
+	select {
+	case <-copyPaused:
+	case rec := <-moveDone:
+		t.Fatalf("move completed before copy paused: status=%d body=%s", rec.Code, rec.Body.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for staged copy")
+	}
+	if _, err := os.Lstat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("source was not staged before copy: %v", err)
+	}
+	singleDone := startRequest(http.MethodDelete, fmt.Sprintf("/api/v3/moviefile/%d", ids[0]), nil)
+	bulkDone := startRequest(http.MethodDelete, "/api/v3/moviefile/bulk", movieFileListRequest{MovieFileIDs: ids[1:]})
+	select {
+	case rec := <-singleDone:
+		t.Fatalf("single delete finished before the move: status=%d body=%s", rec.Code, rec.Body.String())
+	case rec := <-bulkDone:
+		t.Fatalf("bulk delete finished before the move: status=%d body=%s", rec.Code, rec.Body.String())
+	case <-time.After(100 * time.Millisecond):
+	}
+	resume()
+
+	checkResponse := func(done <-chan *httptest.ResponseRecorder, want int) {
+		t.Helper()
+		select {
+		case rec := <-done:
+			if rec.Code != want {
+				t.Fatalf("status=%d want=%d body=%s", rec.Code, want, rec.Body.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for status %d", want)
+		}
+	}
+	checkResponse(moveDone, http.StatusAccepted)
+	checkResponse(singleDone, http.StatusOK)
+	checkResponse(bulkDone, http.StatusOK)
+	if _, err := os.Stat(movie.Path); err != nil {
+		t.Fatalf("move did not publish the destination: %v", err)
+	}
+	for i, name := range files {
+		if _, err := os.Lstat(filepath.Join(movie.Path, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("destination file %q still exists: %v", name, err)
+		}
+		if _, err := h.store.ReadQueries().GetMovieFile(ctx, ids[i]); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("movie file row %d still exists: %v", ids[i], err)
+		}
+	}
+}
+
 func TestCrossDeviceMovePreservesFileModTimeAndCleansUpOnChtimesError(t *testing.T) {
 	// Not parallel: overrides package-level renameMovieDirFn and chtimesFileFn hooks.
 	requireMovieMoveCopy(t, t.TempDir())
@@ -3726,9 +3846,13 @@ func TestCrossDeviceMovePreservesFileModTimeAndCleansUpOnChtimesError(t *testing
 		if err := os.WriteFile(srcFile, []byte("archived-movie-data"), 0o640); err != nil {
 			t.Fatalf("write srcFile: %v", err)
 		}
-		wantModTime := time.Date(2020, 5, 10, 14, 30, 0, 0, time.UTC)
-		if err := os.Chtimes(srcFile, wantModTime, wantModTime); err != nil {
+		fixtureTime := time.Date(2020, 5, 10, 14, 30, 0, 123456789, time.UTC)
+		if err := os.Chtimes(srcFile, fixtureTime, fixtureTime); err != nil {
 			t.Fatalf("Chtimes srcFile: %v", err)
+		}
+		srcInfo, err := os.Stat(srcFile)
+		if err != nil {
+			t.Fatalf("stat src movie.mkv: %v", err)
 		}
 
 		res, err := moveDirOnDisk(context.Background(), srcDir, dstDir)
@@ -3748,8 +3872,8 @@ func TestCrossDeviceMovePreservesFileModTimeAndCleansUpOnChtimesError(t *testing
 		if err != nil {
 			t.Fatalf("stat dst movie.mkv: %v", err)
 		}
-		if !dstInfo.ModTime().UTC().Truncate(time.Second).Equal(wantModTime) {
-			t.Fatalf("copied file ModTime = %v, want %v", dstInfo.ModTime().UTC(), wantModTime)
+		if !dstInfo.ModTime().Equal(srcInfo.ModTime()) {
+			t.Fatalf("copied file ModTime = %v, want %v", dstInfo.ModTime(), srcInfo.ModTime())
 		}
 	})
 
@@ -4765,13 +4889,9 @@ func TestDirectRenameJournalAndStartupReconciliation(t *testing.T) {
 		t.Fatalf("expected direct_rename journal deleted after startup restoration, err=%v", err)
 	}
 
-	// 3) Identity mismatch on direct_rename destination must refuse to move an unrelated directory.
 	unrelatedDir := filepath.Join(destRoot, "Unrelated Direct (2024)")
 	if err := os.MkdirAll(unrelatedDir, 0o750); err != nil {
 		t.Fatalf("mkdir unrelatedDir: %v", err)
-	}
-	if err := os.RemoveAll(oldDir); err != nil {
-		t.Fatalf("remove oldDir: %v", err)
 	}
 	mismatchRec := pendingMovieMoveRecord{
 		MovieID:           movieRow.ID,
@@ -4784,6 +4904,30 @@ func TestDirectRenameJournalAndStartupReconciliation(t *testing.T) {
 		HasDestIdentity:   true,
 		CreatedAt:         formatTimeUTC(h.now),
 	}
+	t.Run("clear unstarted move with intact source and occupied destination", func(t *testing.T) {
+		unrelatedFile := filepath.Join(unrelatedDir, "other.mkv")
+		if err := os.WriteFile(unrelatedFile, []byte("other movie"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.srv.savePendingMovieMove(ctx, mismatchRec); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.srv.reconcilePendingMovieMoveLocked(ctx, movieRow.ID); err != nil {
+			t.Fatalf("reconcile unstarted direct move: %v", err)
+		}
+		if _, err := h.store.ReadQueries().GetSetting(ctx, journalKey); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("unstarted move journal not cleared: %v", err)
+		}
+		for path, want := range map[string]string{oldFile: "direct-payload", unrelatedFile: "other movie"} {
+			if data, err := os.ReadFile(path); err != nil || string(data) != want {
+				t.Fatalf("%q after reconciliation: data=%q err=%v", path, data, err)
+			}
+		}
+	})
+
+	if err := os.RemoveAll(oldDir); err != nil {
+		t.Fatalf("remove oldDir: %v", err)
+	}
 	if err := h.srv.savePendingMovieMove(ctx, mismatchRec); err != nil {
 		t.Fatalf("savePendingMovieMove mismatch: %v", err)
 	}
@@ -4792,6 +4936,9 @@ func TestDirectRenameJournalAndStartupReconciliation(t *testing.T) {
 	}
 	if _, err := os.Stat(unrelatedDir); err != nil {
 		t.Fatalf("unrelated directory was moved despite identity mismatch: %v", err)
+	}
+	if _, err := h.store.ReadQueries().GetSetting(ctx, journalKey); err != nil {
+		t.Fatalf("journal not retained after identity mismatch: %v", err)
 	}
 }
 
@@ -5250,7 +5397,9 @@ func TestCrossDeviceMoveDurabilitySyncBarriersRollbackOnError(t *testing.T) {
 		return origSyncFile(f)
 	}
 	syncDirFileFn = func(f *os.File) error {
-		dirSyncs.Add(1)
+		if strings.HasPrefix(filepath.Base(f.Name()), ".telecine-dest-") {
+			dirSyncs.Add(1)
+		}
 		return origSyncDirFile(f)
 	}
 	syncDirFn = func(dir string) error {

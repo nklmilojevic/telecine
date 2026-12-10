@@ -18,16 +18,19 @@ const (
 	linuxMountIDLegacy
 )
 
+var linuxLiveMountIDFn = linuxLiveMountID
+
 type mountBoundaryChecker struct {
 	rootDev        uint64
 	rootMountID    uint64
 	idSpace        linuxMountIDSpace
+	requireLive    bool
 	mountInfoRead  bool
 	mountInfoTable *mountInfoTable
 	mountInfoError error
 }
 
-func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo) (*mountBoundaryChecker, error) {
+func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo, requireLive bool) (*mountBoundaryChecker, error) {
 	if rootInfo == nil {
 		return nil, fmt.Errorf("cannot verify mount boundary for root %q: missing file info", rootPath)
 	}
@@ -35,9 +38,7 @@ func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo) (*mountBound
 	if !okA || sa == nil {
 		return nil, fmt.Errorf("cannot verify mount boundary for root %q: missing stat_t", rootPath)
 	}
-	c := &mountBoundaryChecker{
-		rootDev: sa.Dev,
-	}
+	c := &mountBoundaryChecker{rootDev: sa.Dev, requireLive: requireLive}
 	id, space, err := c.detectMountID(rootPath, 0)
 	if err != nil {
 		return nil, fmt.Errorf("determine mount identity for root %q: %w", rootPath, err)
@@ -66,7 +67,7 @@ func (c *mountBoundaryChecker) sameMount(entryPath string, entryInfo fs.FileInfo
 }
 
 func sameMountBoundary(rootPath string, rootInfo fs.FileInfo, entryPath string, entryInfo fs.FileInfo) (bool, error) {
-	c, err := newMountBoundaryChecker(rootPath, rootInfo)
+	c, err := newMountBoundaryChecker(rootPath, rootInfo, false)
 	if err != nil {
 		return false, err
 	}
@@ -74,6 +75,27 @@ func sameMountBoundary(rootPath string, rootInfo fs.FileInfo, entryPath string, 
 }
 
 func (c *mountBoundaryChecker) detectMountID(path string, requiredSpace linuxMountIDSpace) (uint64, linuxMountIDSpace, error) {
+	id, space, err := linuxLiveMountIDFn(path, requiredSpace)
+	if err == nil || c.requireLive || requiredSpace == linuxMountIDUnique {
+		return id, space, err
+	}
+
+	resolved, err := resolvePathWithoutFinalSymlink(path)
+	if err != nil {
+		return 0, 0, fmt.Errorf("resolve path for mountinfo fallback: %w", err)
+	}
+	table, err := c.cachedMountInfoTable()
+	if err != nil {
+		return 0, 0, err
+	}
+	id, err = table.lookup(resolved)
+	if err != nil {
+		return 0, 0, err
+	}
+	return id, linuxMountIDLegacy, nil
+}
+
+func linuxLiveMountID(path string, requiredSpace linuxMountIDSpace) (uint64, linuxMountIDSpace, error) {
 	if requiredSpace == 0 || requiredSpace == linuxMountIDUnique {
 		var stx unix.Statx_t
 		if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID_UNIQUE, &stx); err == nil && stx.Mask&unix.STATX_MNT_ID_UNIQUE != 0 {
@@ -89,21 +111,9 @@ func (c *mountBoundaryChecker) detectMountID(path string, requiredSpace linuxMou
 		return stx.Mnt_id, linuxMountIDLegacy, nil
 	}
 
-	if id, err := linuxFDInfoMountID(path); err == nil {
-		return id, linuxMountIDLegacy, nil
-	}
-
-	resolved, err := resolvePathWithoutFinalSymlink(path)
+	id, err := linuxFDInfoMountID(path)
 	if err != nil {
-		return 0, 0, fmt.Errorf("resolve path for mountinfo fallback: %w", err)
-	}
-	table, err := c.cachedMountInfoTable()
-	if err != nil {
-		return 0, 0, err
-	}
-	id, err := table.lookup(resolved)
-	if err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("live mount identity unavailable for %q (requires statx mount IDs or /proc/self/fdinfo): %w", path, err)
 	}
 	return id, linuxMountIDLegacy, nil
 }

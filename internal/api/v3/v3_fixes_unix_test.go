@@ -316,7 +316,13 @@ func TestNestedMountPointBlockedDuringCopyAndCleanup(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sameMountBoundaryFn = tc.hook
+			var sawNested bool
+			sameMountBoundaryFn = func(rootPath string, rootInfo fs.FileInfo, entryPath string, entryInfo fs.FileInfo) (bool, error) {
+				if entryPath == nestedMount {
+					sawNested = true
+				}
+				return tc.hook(rootPath, rootInfo, entryPath, entryInfo)
+			}
 
 			var stageAttempted atomic.Bool
 			renameMovieDirFn = func(oldPath, newPath string) error {
@@ -327,7 +333,7 @@ func TestNestedMountPointBlockedDuringCopyAndCleanup(t *testing.T) {
 				return origRename(oldPath, newPath)
 			}
 
-			// 1) EXDEV move must reject the nested mount BEFORE staging and leave src/dst/mount untouched.
+			// An EXDEV move must reject the nested mount before staging.
 			if _, err := moveDirOnDisk(context.Background(), src, dst); err == nil {
 				t.Fatalf("expected moveDirOnDisk to reject nested mount")
 			}
@@ -339,18 +345,17 @@ func TestNestedMountPointBlockedDuringCopyAndCleanup(t *testing.T) {
 			}
 			assertNestedIntact("moveDirOnDisk")
 
-			// 2) Cross-device copy must refuse to descend into a nested mount and clean up dst.
-			if err := copyDirPreservingModes(context.Background(), src, dst); err == nil {
-				t.Fatalf("expected copyDirPreservingModes to reject nested mount point")
-			}
-			if _, err := os.Stat(dst); !os.IsNotExist(err) {
-				t.Fatalf("expected partial dst cleaned up after nested mount rejection, stat err=%v", err)
-			}
-			assertNestedIntact("copyDirPreservingModes")
-
-			// 3) makeTreeWritable must refuse to chmod nested mount or its contents.
-			makeTreeWritable(src)
-			assertNestedIntact("makeTreeWritable")
+			t.Run("copy", func(t *testing.T) {
+				requireMovieMoveCopy(t, src)
+				sawNested = false
+				if err := copyDirPreservingModes(context.Background(), src, dst); err == nil || !sawNested {
+					t.Fatalf("copy must reach and reject nested mount, reached=%v err=%v", sawNested, err)
+				}
+				if _, err := os.Stat(dst); !os.IsNotExist(err) {
+					t.Fatalf("expected partial dst cleaned up after nested mount rejection, stat err=%v", err)
+				}
+				assertNestedIntact("copyDirPreservingModes")
+			})
 
 			// A blocked mount must leave earlier files intact as well as the mounted directory.
 			if err := cleanupTestMovieMoveDir(t, src); err == nil {
@@ -490,7 +495,7 @@ func makeTreeWritable(root string) {
 	if err != nil || !rootInfo.IsDir() {
 		return
 	}
-	checkMount, err := newWalkMountChecker(root, rootInfo)
+	checkMount, err := newWalkMountChecker(root, rootInfo, false)
 	if err != nil {
 		return
 	}

@@ -27,7 +27,7 @@ type mountBoundaryChecker struct {
 	rootMntOnName string
 }
 
-func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo) (*mountBoundaryChecker, error) {
+func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo, _ bool) (*mountBoundaryChecker, error) {
 	if rootInfo == nil {
 		return nil, fmt.Errorf("cannot verify mount boundary for root %q: missing file info", rootPath)
 	}
@@ -76,7 +76,7 @@ func (c *mountBoundaryChecker) sameMount(entryPath string, entryInfo fs.FileInfo
 }
 
 func sameMountBoundary(rootPath string, rootInfo fs.FileInfo, entryPath string, entryInfo fs.FileInfo) (bool, error) {
-	c, err := newMountBoundaryChecker(rootPath, rootInfo)
+	c, err := newMountBoundaryChecker(rootPath, rootInfo, false)
 	if err != nil {
 		return false, err
 	}
