@@ -205,29 +205,28 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 		t.Fatalf("expected 1 episode file in library, got %d (err=%v)", len(efRows), err)
 	}
 
-	// Verify durable completion marker survives another restart on both full poll and live refresh.
+	// Verify durable completion marker survives another restart on full poll...
 	svcAfterComplete := newSvc()
-	dlClient.setItems(
-		download.DownloadItem{
-			DownloadID:   "TV-SUB-FAIL-1",
-			Title:        "Severance.S01E01.1080p.WEB-DL.x264-SUBFAIL",
-			Category:     "tv",
-			Protocol:     domain.ProtocolTorrent,
-			Status:       download.ItemStatusCompleted,
-			TotalSize:    4000,
-			OutputPath:   relDir,
-			CanBeRemoved: false,
-		},
-		download.DownloadItem{
-			DownloadID:    "TV-KEEP-ACTIVE",
-			Title:         "Severance.S01E01.720p.WEB-DL.x264-ACTIVE",
-			Category:      "tv",
-			Protocol:      domain.ProtocolTorrent,
-			Status:        download.ItemStatusDownloading,
-			TotalSize:     4000,
-			RemainingSize: 2000,
-		},
-	)
+	completedItem := download.DownloadItem{
+		DownloadID:   "TV-SUB-FAIL-1",
+		Title:        "Severance.S01E01.1080p.WEB-DL.x264-SUBFAIL",
+		Category:     "tv",
+		Protocol:     domain.ProtocolTorrent,
+		Status:       download.ItemStatusCompleted,
+		TotalSize:    4000,
+		OutputPath:   relDir,
+		CanBeRemoved: false,
+	}
+	activeItem := download.DownloadItem{
+		DownloadID:    "TV-KEEP-ACTIVE",
+		Title:         "Severance.S01E01.720p.WEB-DL.x264-ACTIVE",
+		Category:      "tv",
+		Protocol:      domain.ProtocolTorrent,
+		Status:        download.ItemStatusDownloading,
+		TotalSize:     4000,
+		RemainingSize: 2000,
+	}
+	dlClient.setItems(completedItem, activeItem)
 	nowNano.Store(baseNow.Add(45 * time.Second).UnixNano())
 	poll3, err := svcAfterComplete.RefreshMonitoredDownloads(ctx)
 	if err != nil {
@@ -236,19 +235,40 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 	if poll3.Imported != 0 || poll3.Blocked != 0 {
 		t.Fatalf("poll3 = %+v, want Imported=0 Blocked=0 (durable completion marker skips re-import)", poll3)
 	}
-	nowNano.Store(baseNow.Add(55 * time.Second).UnixNano())
-	svcAfterComplete.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
-	foundCompleted := false
+	foundAfterFullPoll := false
 	for _, q := range svcAfterComplete.ListTVQueue() {
 		if q.ID == "TV-SUB-FAIL-1" {
 			if q.State != domain.TrackedDownloadStateImported {
-				t.Fatalf("expected durable completion marker recognized as Imported after restart, got %+v", q)
+				t.Fatalf("expected full poll to recognize durable completion marker as Imported, got %+v", q)
 			}
-			foundCompleted = true
+			foundAfterFullPoll = true
 		}
 	}
-	if !foundCompleted {
-		t.Fatalf("expected TV-SUB-FAIL-1 in TV queue after restart, got %+v", svcAfterComplete.ListTVQueue())
+	if !foundAfterFullPoll {
+		t.Fatalf("expected TV-SUB-FAIL-1 in TV queue after full poll, got %+v", svcAfterComplete.ListTVQueue())
+	}
+
+	// ...and independently on live refresh using a fresh service that never saw TV-SUB-FAIL-1 in a full poll.
+	svcLive := newSvc()
+	dlClient.setItems(activeItem)
+	nowNano.Store(baseNow.Add(50 * time.Second).UnixNano())
+	if _, err := svcLive.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatalf("RefreshMonitoredDownloads seed active item for live refresh: %v", err)
+	}
+	dlClient.setItems(completedItem, activeItem)
+	nowNano.Store(baseNow.Add(55 * time.Second).UnixNano())
+	svcLive.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
+	foundCompletedLive := false
+	for _, q := range svcLive.ListTVQueue() {
+		if q.ID == "TV-SUB-FAIL-1" {
+			if q.State != domain.TrackedDownloadStateImported {
+				t.Fatalf("expected live refresh to recognize durable completion marker as Imported without preceding full poll, got %+v", q)
+			}
+			foundCompletedLive = true
+		}
+	}
+	if !foundCompletedLive {
+		t.Fatalf("expected TV-SUB-FAIL-1 discovered by live refresh in TV queue, got %+v", svcLive.ListTVQueue())
 	}
 }
 
@@ -332,40 +352,17 @@ func TestScanCommandTargetIndexNarrowsFallbackAndBackfillsPreExistingRows(t *tes
 		t.Fatalf("expected ErrCommandConflict against custom-key scan, got %v", err)
 	}
 
-	// 3. Verify SQLite uses idx_command_scan_targets_name_target for the lookup (no full commands scan).
-	rows, err := st.WriterDB().QueryContext(ctx, `
-		EXPLAIN QUERY PLAN
-		SELECT c.id
-		FROM command_scan_targets t
-		JOIN commands c ON c.id = t.command_id
-		WHERE t.name = ? AND t.scan_target = ? AND c.status IN ('queued', 'started')
-		ORDER BY c.id ASC
-		LIMIT 1
-	`, "DownloadedMoviesScan", preExistingDir)
-	if err != nil {
-		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
-	}
-	defer func() { _ = rows.Close() }()
-	var planLines []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatalf("scan plan: %v", err)
-		}
-		planLines = append(planLines, detail)
-	}
-	planText := strings.Join(planLines, "\n")
-	if !strings.Contains(planText, "idx_command_scan_targets_name_target") {
-		t.Fatalf("expected query plan to use idx_command_scan_targets_name_target, got:\n%s", planText)
-	}
-	if strings.Contains(planText, "SCAN commands") {
-		t.Fatalf("query plan must NOT full-scan commands table:\n%s", planText)
-	}
-
-	// 4. Aborting customCmd removes its target index entry so a conflicting mode can now enqueue cleanly.
+	// 3. Aborting customCmd removes its target index entry so a conflicting mode can now enqueue cleanly.
+	// (EXPLAIN QUERY PLAN coverage for the exact production SQL constants lives in commands_internal_test.go.)
 	if _, err := runner.AbortCommand(ctx, customCmd.ID); err != nil {
 		t.Fatalf("AbortCommand: %v", err)
+	}
+	var targetRowCount int
+	if err := st.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM command_scan_targets WHERE command_id = ?`, customCmd.ID).Scan(&targetRowCount); err != nil {
+		t.Fatalf("count command_scan_targets after abort: %v", err)
+	}
+	if targetRowCount != 0 {
+		t.Fatalf("command_scan_targets rows for aborted command %d = %d, want 0", customCmd.ID, targetRowCount)
 	}
 	afterAbort, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
 		Name:    "DownloadedMoviesScan",
@@ -421,31 +418,8 @@ func TestScanCommandTargetCanonicalizesSymlinksAndPreservesBodyAndMissingPaths(t
 				t.Fatalf("expected identical dedup keys for real path and symlink: %q vs %q", kReal, kLink)
 			}
 
-			// Enqueue copy via realDir, then move via linkDir -> ErrCommandConflict.
+			// Enqueue copy via linkDir first, then move via realDir -> ErrCommandConflict.
 			first, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
-				Name:    cmdName,
-				Body:    map[string]any{"path": realDir, "importMode": "copy"},
-				Trigger: domain.CommandTriggerManual,
-			})
-			if err != nil {
-				t.Fatalf("enqueue copy via realDir: %v", err)
-			}
-			// Original command body must remain intact (preserving realDir).
-			if !strings.Contains(first.BodyJSON, realDir) {
-				t.Fatalf("expected original BodyJSON to preserve %q, got %s", realDir, first.BodyJSON)
-			}
-
-			_, err = runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
-				Name:    cmdName,
-				Body:    map[string]any{"path": linkDir, "importMode": "move"},
-				Trigger: domain.CommandTriggerManual,
-			})
-			if !errors.Is(err, scheduler.ErrCommandConflict) {
-				t.Fatalf("expected ErrCommandConflict for copy(realDir) vs move(linkDir), got %v", err)
-			}
-
-			// Same mode (copy) via symlink deduplicates to the original command.
-			dup, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
 				Name:    cmdName,
 				Body:    map[string]any{"path": linkDir, "importMode": "copy"},
 				Trigger: domain.CommandTriggerManual,
@@ -453,12 +427,41 @@ func TestScanCommandTargetCanonicalizesSymlinksAndPreservesBodyAndMissingPaths(t
 			if err != nil {
 				t.Fatalf("enqueue copy via linkDir: %v", err)
 			}
-			if dup.ID != first.ID {
-				t.Fatalf("expected same-mode symlink scan to deduplicate to ID %d, got %d", first.ID, dup.ID)
+			// Original command body must remain intact (preserving the submitted symlink spelling).
+			var decodedFirst struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal([]byte(first.BodyJSON), &decodedFirst); err != nil {
+				t.Fatalf("unmarshal first.BodyJSON: %v", err)
+			}
+			if decodedFirst.Path != linkDir {
+				t.Fatalf("expected original BodyJSON path %q, got %q (raw=%s)", linkDir, decodedFirst.Path, first.BodyJSON)
 			}
 
-			// Missing paths still normalize cleanly and detect conflicts.
-			missingA := filepath.Join(tmp, "downloads", "not-yet-created", "sub", "..", "leaf")
+			_, err = runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
+				Name:    cmdName,
+				Body:    map[string]any{"path": realDir, "importMode": "move"},
+				Trigger: domain.CommandTriggerManual,
+			})
+			if !errors.Is(err, scheduler.ErrCommandConflict) {
+				t.Fatalf("expected ErrCommandConflict for copy(linkDir) vs move(realDir), got %v", err)
+			}
+
+			// Same mode (copy) via realDir deduplicates to the original command.
+			dup, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
+				Name:    cmdName,
+				Body:    map[string]any{"path": realDir, "importMode": "copy"},
+				Trigger: domain.CommandTriggerManual,
+			})
+			if err != nil {
+				t.Fatalf("enqueue copy via realDir: %v", err)
+			}
+			if dup.ID != first.ID {
+				t.Fatalf("expected same-mode realDir scan to deduplicate to ID %d, got %d", first.ID, dup.ID)
+			}
+
+			// Missing paths still normalize cleanly and detect conflicts (passing unclean sub/../leaf).
+			missingA := filepath.Join(tmp, "downloads", "not-yet-created") + filepath.FromSlash("/sub/../leaf")
 			missingB := filepath.Join(tmp, "downloads", "not-yet-created", "leaf")
 			missCmd, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
 				Name:    cmdName,
@@ -468,8 +471,14 @@ func TestScanCommandTargetCanonicalizesSymlinksAndPreservesBodyAndMissingPaths(t
 			if err != nil {
 				t.Fatalf("enqueue missing path copy: %v", err)
 			}
-			if !strings.Contains(missCmd.BodyJSON, "not-yet-created") {
-				t.Fatalf("expected missing path preserved in BodyJSON, got %s", missCmd.BodyJSON)
+			var decodedMiss struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal([]byte(missCmd.BodyJSON), &decodedMiss); err != nil {
+				t.Fatalf("unmarshal missCmd.BodyJSON: %v", err)
+			}
+			if decodedMiss.Path != missingA {
+				t.Fatalf("expected missing path %q preserved in BodyJSON, got %q", missingA, decodedMiss.Path)
 			}
 			_, err = runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
 				Name:    cmdName,

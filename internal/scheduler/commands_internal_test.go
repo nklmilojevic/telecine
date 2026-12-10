@@ -2,8 +2,11 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -338,6 +341,9 @@ func TestFailedClaimCleanupRespectsActiveEntryOwnership(t *testing.T) {
 	default:
 		t.Fatalf("expected stale.done closed after failed claim")
 	}
+	if !errors.Is(stale.ctx.Err(), context.Canceled) {
+		t.Fatalf("stale context error = %v, want context.Canceled", stale.ctx.Err())
+	}
 	if newCtx.Err() != nil {
 		t.Fatalf("replacement context unexpectedly canceled: %v", newCtx.Err())
 	}
@@ -535,8 +541,7 @@ func TestUpdateTVStateAfterImportUpdatesSeriesFileIndex(t *testing.T) {
 }
 
 func TestAbortCommandUnownedStartedRowReturnsImmediately(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	ctx := context.Background()
 
 	st := openInternalTestStore(t)
 	runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
@@ -564,11 +569,381 @@ func TestAbortCommandUnownedStartedRowReturnsImmediately(t *testing.T) {
 		t.Fatalf("seed started row: %v", err)
 	}
 
-	got, err := runner.AbortCommand(ctx, cmd.ID)
+	abortCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	got, err := runner.AbortCommand(abortCtx, cmd.ID)
 	if err != nil {
 		t.Fatalf("AbortCommand on unowned started row: %v", err)
 	}
 	if got.Status != domain.CommandStatusStarted {
 		t.Fatalf("status = %q, want %q", got.Status, domain.CommandStatusStarted)
+	}
+}
+
+// Regression test for PR #6 Round-8 P2 (4877015799 & 4877015811):
+// Explain the exact production scan-target lookup queries and verify both target-index lookup
+// and primary-key lookup on commands alias c without any full table scan.
+func TestProductionScanTargetLookupQueryPlansUseIndexes(t *testing.T) {
+	ctx := context.Background()
+	st := openInternalTestStore(t)
+	runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
+	if err := runner.ensureScanTargetIndex(ctx); err != nil {
+		t.Fatalf("ensureScanTargetIndex: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		query     string
+		args      []any
+		wantIndex string
+	}{
+		{
+			name:      "by_scan_target",
+			query:     activeScanCommandByTargetSQL,
+			args:      []any{"DownloadedMoviesScan", "/downloads/test"},
+			wantIndex: "idx_command_scan_targets_name_target",
+		},
+		{
+			name:      "by_scan_target_id",
+			query:     activeScanCommandByTargetIDSQL,
+			args:      []any{"DownloadedMoviesScan", "unix:1:2"},
+			wantIndex: "idx_command_scan_targets_name_target_id",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := st.WriterDB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+			}
+			defer func() { _ = rows.Close() }()
+
+			var lines []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatalf("scan plan: %v", err)
+				}
+				lines = append(lines, detail)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("rows.Err: %v", err)
+			}
+			plan := strings.Join(lines, "\n")
+
+			for _, forbidden := range []string{"SCAN c", "SCAN commands", "SCAN t", "SCAN command_scan_targets"} {
+				if strings.Contains(plan, forbidden) {
+					t.Fatalf("query plan must not contain %q:\n%s", forbidden, plan)
+				}
+			}
+			if !strings.Contains(plan, tc.wantIndex) {
+				t.Fatalf("expected query plan to use %s, got:\n%s", tc.wantIndex, plan)
+			}
+			if !strings.Contains(plan, "SEARCH c USING INTEGER PRIMARY KEY") {
+				t.Fatalf("expected query plan to search commands alias c by INTEGER PRIMARY KEY, got:\n%s", plan)
+			}
+		})
+	}
+}
+
+// Regression test for PR #6 Round-8 P1 (4877015498):
+// First path-scan Enqueue (initializing command_scan_targets) overlapping a queued AbortCommand
+// must not deadlock on scanTargetMu vs SQLite writer connection.
+func TestFirstPathScanEnqueueOverlappingQueuedAbortDoesNotDeadlock(t *testing.T) {
+	ctx := context.Background()
+	st := openInternalTestStore(t)
+	runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
+	runner.RegisterHandler("RefreshMovie", func(context.Context, domain.Command) (string, error) {
+		return "ok", nil
+	})
+	runner.RegisterHandler("DownloadedMoviesScan", func(context.Context, domain.Command) (string, error) {
+		return "ok", nil
+	})
+
+	queuedCmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:             "RefreshMovie",
+		DeduplicationKey: "refresh-before-scan-init",
+		Trigger:          domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue RefreshMovie: %v", err)
+	}
+
+	scanDir := filepath.Join(t.TempDir(), "downloads", "overlap")
+	if err := os.MkdirAll(scanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an in-progress transaction holding the SQLite writer connection while the first
+	// path-scan Enqueue holds scanTargetMu and waits for the writer, and a concurrent AbortCommand
+	// calls isScanTargetReady inside its own writer transaction.
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-startCh
+		if _, aerr := runner.AbortCommand(opCtx, queuedCmd.ID); aerr != nil {
+			errs <- aerr
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-startCh
+		if _, eerr := runner.Enqueue(opCtx, EnqueueCommandRequest{
+			Name:    "DownloadedMoviesScan",
+			Body:    map[string]any{"path": scanDir, "importMode": "copy"},
+			Trigger: domain.CommandTriggerManual,
+		}); eerr != nil {
+			errs <- eerr
+		}
+	}()
+
+	close(startCh)
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-opCtx.Done():
+		t.Fatalf("deadlock or timeout while overlapping first path-scan Enqueue and AbortCommand: %v", opCtx.Err())
+	}
+	close(errs)
+	for e := range errs {
+		t.Fatalf("unexpected concurrent error: %v", e)
+	}
+
+	// Also prove directly that holding scanTargetMu does not block isScanTargetReady().
+	runner.scanTargetMu.Lock()
+	ready := runner.isScanTargetReady()
+	runner.scanTargetMu.Unlock()
+	if !ready {
+		t.Fatalf("expected scanTargetReady to be true after path-scan enqueue")
+	}
+}
+
+// Regression test for PR #6 Round-8 P1 (4877015486):
+// Retargeting a symlink alias between enqueue and execution must still execute the scan against
+// the originally bound directory (for both newly enqueued and pre-existing backfilled rows),
+// detect conflicts against the original directory, and allow enqueueing a scan for the new target.
+func TestPathScanBindsResolvedTargetAcrossSymlinkRetarget(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "downloads", "dir-a")
+	dirB := filepath.Join(tmp, "downloads", "dir-b")
+	alias := filepath.Join(tmp, "downloads", "active-alias")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(dirA, alias); err != nil {
+		t.Skipf("symlinks unsupported on this platform: %v", err)
+	}
+	realDirA, err := filepath.EvalSymlinks(dirA)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(dirA): %v", err)
+	}
+
+	t.Run("newly_enqueued", func(t *testing.T) {
+		st := openInternalTestStore(t)
+		runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
+
+		var executedPaths []string
+		runner.RegisterHandler("DownloadedMoviesScan", func(_ context.Context, cmd domain.Command) (string, error) {
+			var body struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal([]byte(cmd.BodyJSON), &body); err != nil {
+				return "", err
+			}
+			executedPaths = append(executedPaths, body.Path)
+			return "ok", nil
+		})
+
+		cmdA, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+			Name:    "DownloadedMoviesScan",
+			Body:    map[string]any{"path": alias, "importMode": "copy"},
+			Trigger: domain.CommandTriggerManual,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue via alias->dirA: %v", err)
+		}
+
+		// Retarget symlink alias from dirA to dirB before execution.
+		if err := os.Remove(alias); err != nil {
+			t.Fatalf("remove alias: %v", err)
+		}
+		if err := os.Symlink(dirB, alias); err != nil {
+			t.Fatalf("retarget alias->dirB: %v", err)
+		}
+		defer func() {
+			_ = os.Remove(alias)
+			_ = os.Symlink(dirA, alias)
+		}()
+
+		// Conflicting mode for dirA must still conflict with cmdA.
+		if _, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+			Name:    "DownloadedMoviesScan",
+			Body:    map[string]any{"path": dirA, "importMode": "move"},
+			Trigger: domain.CommandTriggerManual,
+		}); !errors.Is(err, ErrCommandConflict) {
+			t.Fatalf("expected ErrCommandConflict for move(dirA) while copy(alias->dirA) is queued, got %v", err)
+		}
+
+		// Enqueueing a move scan for dirB via the retargeted alias must succeed as a distinct command.
+		cmdB, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+			Name:    "DownloadedMoviesScan",
+			Body:    map[string]any{"path": alias, "importMode": "move"},
+			Trigger: domain.CommandTriggerManual,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue move via retargeted alias->dirB: %v", err)
+		}
+		if cmdB.ID == cmdA.ID {
+			t.Fatalf("expected distinct command for dirB, got same ID %d", cmdB.ID)
+		}
+
+		// Claim and execute cmdA; handler must receive realDirA (not the retargeted alias/dirB).
+		claimedCmd, entry, ok, err := runner.claimNextCommand(ctx)
+		if err != nil || !ok {
+			t.Fatalf("claimNextCommand cmdA: ok=%v err=%v", ok, err)
+		}
+		if claimedCmd.ID != cmdA.ID {
+			t.Fatalf("claimed ID = %d, want %d", claimedCmd.ID, cmdA.ID)
+		}
+		runner.executeClaimedCommand(ctx, claimedCmd, entry)
+
+		if len(executedPaths) != 1 || executedPaths[0] != realDirA {
+			t.Fatalf("cmdA executed paths = %v, want [%q]", executedPaths, realDirA)
+		}
+	})
+
+	t.Run("pre_existing_backfilled", func(t *testing.T) {
+		st := openInternalTestStore(t)
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		body, _ := json.Marshal(map[string]any{"path": alias, "importMode": "copy"})
+		row, err := st.WriteQueries().CreateCommand(ctx, sqlc.CreateCommandParams{
+			Name:             "DownloadedEpisodesScan",
+			BodyJson:         string(body),
+			Status:           string(domain.CommandStatusQueued),
+			Priority:         0,
+			TriggerSource:    string(domain.CommandTriggerManual),
+			QueuedAt:         nowStr,
+			DeduplicationKey: "legacy-retarget-key",
+		})
+		if err != nil {
+			t.Fatalf("seed pre-existing scan row: %v", err)
+		}
+
+		runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
+		var executedPath string
+		runner.RegisterHandler("DownloadedEpisodesScan", func(_ context.Context, cmd domain.Command) (string, error) {
+			var parsed struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal([]byte(cmd.BodyJSON), &parsed); err != nil {
+				return "", err
+			}
+			executedPath = parsed.Path
+			return "ok", nil
+		})
+
+		// Trigger index backfill while alias still points to dirA.
+		if err := runner.ensureScanTargetIndex(ctx); err != nil {
+			t.Fatalf("ensureScanTargetIndex: %v", err)
+		}
+
+		// Retarget alias to dirB before the backfilled command executes.
+		if err := os.Remove(alias); err != nil {
+			t.Fatalf("remove alias: %v", err)
+		}
+		if err := os.Symlink(dirB, alias); err != nil {
+			t.Fatalf("retarget alias->dirB: %v", err)
+		}
+		defer func() {
+			_ = os.Remove(alias)
+			_ = os.Symlink(dirA, alias)
+		}()
+
+		claimedCmd, entry, ok, err := runner.claimNextCommand(ctx)
+		if err != nil || !ok {
+			t.Fatalf("claimNextCommand backfilled: ok=%v err=%v", ok, err)
+		}
+		if claimedCmd.ID != row.ID {
+			t.Fatalf("claimed ID = %d, want %d", claimedCmd.ID, row.ID)
+		}
+		runner.executeClaimedCommand(ctx, claimedCmd, entry)
+
+		if executedPath != realDirA {
+			t.Fatalf("backfilled command executed path = %q, want %q", executedPath, realDirA)
+		}
+	})
+}
+
+// Regression test for PR #6 Round-8 P1 (4877015516):
+// On case-insensitive filesystems, differently-cased spellings of the same existing directory
+// must deduplicate same-mode scans and reject conflicting copy/move modes.
+func TestPathScanRecognizesCaseAliasesOnCaseInsensitiveFS(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	lowerDir := filepath.Join(tmp, "downloads", "casedir")
+	upperDir := filepath.Join(tmp, "downloads", "CaseDir")
+	if err := os.MkdirAll(lowerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infoLower, err := os.Stat(lowerDir)
+	if err != nil {
+		t.Fatalf("Stat lowerDir: %v", err)
+	}
+	infoUpper, err := os.Stat(upperDir)
+	if err != nil || !os.SameFile(infoLower, infoUpper) {
+		t.Skipf("filesystem is case-sensitive; skipping case-alias scan test")
+	}
+
+	st := openInternalTestStore(t)
+	runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
+	runner.RegisterHandler("DownloadedMoviesScan", func(context.Context, domain.Command) (string, error) {
+		return "ok", nil
+	})
+
+	first, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:    "DownloadedMoviesScan",
+		Body:    map[string]any{"path": lowerDir, "importMode": "copy"},
+		Trigger: domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue lowerDir copy: %v", err)
+	}
+
+	if _, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:    "DownloadedMoviesScan",
+		Body:    map[string]any{"path": upperDir, "importMode": "move"},
+		Trigger: domain.CommandTriggerManual,
+	}); !errors.Is(err, ErrCommandConflict) {
+		t.Fatalf("expected ErrCommandConflict for upperDir move against lowerDir copy, got %v", err)
+	}
+
+	dup, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:    "DownloadedMoviesScan",
+		Body:    map[string]any{"path": upperDir, "importMode": "copy"},
+		Trigger: domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue upperDir copy: %v", err)
+	}
+	if dup.ID != first.ID {
+		t.Fatalf("expected upperDir copy to deduplicate to %d, got %d", first.ID, dup.ID)
 	}
 }

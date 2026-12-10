@@ -1,0 +1,178 @@
+package scheduler
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/importer"
+)
+
+// Regression test for Local P1 #3:
+// Unicode case-folded stem matching must handle characters whose case-fold changes UTF-8 byte
+// length (such as Kelvin sign 'K' U+212A vs ASCII 'k') without panicking on byte-offset slicing.
+func TestTrimCaseFoldStemPrefixHandlesKelvinSignWithoutPanic(t *testing.T) {
+	cases := []struct {
+		name        string
+		sidecarStem string
+		srcStem     string
+		wantSuffix  string
+		wantOK      bool
+	}{
+		{
+			name:        "kelvin_in_src_ascii_exact",
+			sidecarStem: "Show.S01E01.4k",
+			srcStem:     "Show.S01E01.4\u212A", // 3-byte 'K' vs 1-byte 'k'
+			wantSuffix:  "",
+			wantOK:      true,
+		},
+		{
+			name:        "kelvin_in_src_ascii_with_lang",
+			sidecarStem: "Show.S01E01.4k.en.forced",
+			srcStem:     "Show.S01E01.4\u212A",
+			wantSuffix:  ".en.forced",
+			wantOK:      true,
+		},
+		{
+			name:        "ascii_in_src_kelvin_in_sidecar",
+			sidecarStem: "Show.S01E01.4\u212A.eng",
+			srcStem:     "Show.S01E01.4k",
+			wantSuffix:  ".eng",
+			wantOK:      true,
+		},
+		{
+			name:        "non_dot_boundary_rejected",
+			sidecarStem: "Show.S01E01.4k2.en",
+			srcStem:     "Show.S01E01.4\u212A",
+			wantSuffix:  "",
+			wantOK:      false,
+		},
+		{
+			name:        "empty_src_rejected",
+			sidecarStem: "Show.S01E01.en",
+			srcStem:     "",
+			wantSuffix:  "",
+			wantOK:      false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSuffix, gotOK := trimCaseFoldStemPrefix(tc.sidecarStem, tc.srcStem)
+			if gotOK != tc.wantOK || gotSuffix != tc.wantSuffix {
+				t.Fatalf("trimCaseFoldStemPrefix(%q, %q) = (%q, %v), want (%q, %v)",
+					tc.sidecarStem, tc.srcStem, gotSuffix, gotOK, tc.wantSuffix, tc.wantOK)
+			}
+			if has := tvSidecarHasStemPrefix(tc.sidecarStem+".srt", tc.srcStem); has != tc.wantOK {
+				t.Fatalf("tvSidecarHasStemPrefix(%q, %q) = %v, want %v",
+					tc.sidecarStem+".srt", tc.srcStem, has, tc.wantOK)
+			}
+		})
+	}
+}
+
+// Regression test for Local P0 #2:
+// After a move-mode EXDEV fallback copy, retry sidecar cleanup must verify regular-file identity
+// and destination presence before removing sidecarSrc, refusing to unlink if sidecarSrc was
+// replaced or mutated during transfer.
+func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testing.T) {
+	ctx := context.Background()
+	st := openInternalTestStore(t)
+	svc, err := NewService(ServiceConfig{Store: st})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	t.Run("refuses_delete_when_source_mutated_during_exdev_copy", func(t *testing.T) {
+		tmp := t.TempDir()
+		root := filepath.Join(tmp, "tv")
+		dlDir := filepath.Join(tmp, "dl")
+		for _, d := range []string{root, dlDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		src := filepath.Join(dlDir, "Show.S01E01.en.srt")
+		dst := filepath.Join(root, "Show", "Season 01", "Show - S01E01.en.srt")
+		if err := os.WriteFile(src, []byte("original-subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		hooks := importer.TransferHooks{
+			Rename: func(oldp, newp string) error {
+				if oldp == src {
+					return &os.LinkError{Op: "rename", Err: syscall.EXDEV}
+				}
+				if err := os.Rename(oldp, newp); err != nil {
+					return err
+				}
+				// Simulate a concurrent replacement of sidecarSrc during EXDEV copy.
+				if werr := os.WriteFile(src, []byte("brand-new-file-written-concurrently"), 0o644); werr != nil {
+					return werr
+				}
+				future := time.Now().Add(5 * time.Second)
+				return os.Chtimes(src, future, future)
+			},
+		}
+
+		err := svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", hooks)
+		if err == nil || !strings.Contains(err.Error(), "file identity changed") {
+			t.Fatalf("expected identity mismatch error, got %v", err)
+		}
+
+		// The replaced source MUST still exist intact!
+		gotSrc, rerr := os.ReadFile(src)
+		if rerr != nil {
+			t.Fatalf("expected replaced sidecarSrc preserved, read error: %v", rerr)
+		}
+		if string(gotSrc) != "brand-new-file-written-concurrently" {
+			t.Fatalf("sidecarSrc content = %q, want concurrently written content preserved", string(gotSrc))
+		}
+	})
+
+	t.Run("deletes_unmodified_source_after_exdev_copy", func(t *testing.T) {
+		tmp := t.TempDir()
+		root := filepath.Join(tmp, "tv")
+		dlDir := filepath.Join(tmp, "dl")
+		for _, d := range []string{root, dlDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		src := filepath.Join(dlDir, "Show.S01E02.en.srt")
+		dst := filepath.Join(root, "Show", "Season 01", "Show - S01E02.en.srt")
+		if err := os.WriteFile(src, []byte("clean-subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		hooks := importer.TransferHooks{
+			Rename: func(oldp, newp string) error {
+				// Force EXDEV only on direct src->dst rename; allow temp->dst atomic promote.
+				if oldp == src {
+					return &os.LinkError{Op: "rename", Err: syscall.EXDEV}
+				}
+				return os.Rename(oldp, newp)
+			},
+		}
+
+		if err := svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", hooks); err != nil {
+			t.Fatalf("transferSidecarWithHooks unmodified EXDEV: %v", err)
+		}
+		if _, err := os.Stat(src); !os.IsNotExist(err) {
+			t.Fatalf("expected unmodified sidecarSrc removed after EXDEV copy, stat err=%v", err)
+		}
+		gotDst, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatalf("read transferred dst: %v", err)
+		}
+		if string(gotDst) != "clean-subtitle" {
+			t.Fatalf("dst content = %q, want clean-subtitle", string(gotDst))
+		}
+	})
+}

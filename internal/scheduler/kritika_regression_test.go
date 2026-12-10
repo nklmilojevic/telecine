@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1002,6 +1003,9 @@ func TestRenameFilesAndSeriesRejectsEscapeBeforeMkdirAll(t *testing.T) {
 	seedFakeVideoFile(t, movieFile, "movie-bytes", now)
 	escapeLink := filepath.Join(movieRow.Path, "EscapeSub")
 	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) || runtime.GOOS == "windows" {
+			t.Skipf("symlinks unsupported or unprivileged on this environment: %v", err)
+		}
 		t.Fatalf("Symlink movie: %v", err)
 	}
 	mfRow, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
@@ -1723,6 +1727,23 @@ func TestTVExternalUpgradeEvaluatesActualEpisodeFilesAndRejectsMultiEpisodePackE
 		t.Fatalf("pollRes = %+v, want Imported=0 Blocked=2", pollRes)
 	}
 
+	gotNotUpgrade := map[string]bool{}
+	for _, q := range svc.ListTVQueue() {
+		if q.ID != "TV-MISLEADING-1" && q.ID != "TV-DOUBLE-EP-2" {
+			continue
+		}
+		for _, sm := range q.StatusMessages {
+			if strings.Contains(sm.Title, "Not an upgrade") {
+				gotNotUpgrade[q.ID] = true
+			}
+		}
+	}
+	for _, id := range []string{"TV-MISLEADING-1", "TV-DOUBLE-EP-2"} {
+		if !gotNotUpgrade[id] {
+			t.Fatalf("expected %s to be blocked with a 'Not an upgrade' status message, queue=%+v", id, svc.ListTVQueue())
+		}
+	}
+
 	efRows, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -1884,9 +1905,10 @@ func TestTVFreeSpaceLimitRejectsInsufficientSpaceAndHonorsZeroReserve(t *testing
 		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
 	}
 
-	// Hold available space constant at 60 MiB (< 50 MiB release + 100 MiB default reserve,
+	// Start with 60 MiB available (< 50 MiB release + 100 MiB default reserve,
 	// >= 50 MiB release + 0 MiB reserve) and verify the probe targets seriesRow.Path.
-	const constantAvailBytes = int64(60 * 1024 * 1024)
+	var availBytes atomic.Int64
+	availBytes.Store(60 * 1024 * 1024)
 	var (
 		probedMu    sync.Mutex
 		probedPaths []string
@@ -1904,7 +1926,7 @@ func TestTVFreeSpaceLimitRejectsInsufficientSpaceAndHonorsZeroReserve(t *testing
 			probedMu.Lock()
 			probedPaths = append(probedPaths, path)
 			probedMu.Unlock()
-			return constantAvailBytes, nil
+			return availBytes.Load(), nil
 		}),
 	)
 	if err != nil {
@@ -1932,8 +1954,9 @@ func TestTVFreeSpaceLimitRejectsInsufficientSpaceAndHonorsZeroReserve(t *testing
 		}
 	}
 
-	// 2. Explicit zero reserve (minimumFreeSpaceWhenImporting=0) with available space STILL 60 MiB
-	// must approve the 50 MiB release because remaining (10 MiB) >= 0.
+	// 2. Explicit zero reserve (minimumFreeSpaceWhenImporting=0) must STILL reject when available
+	// space is below releaseSize (distinguishing zero reserve from skipping the space check),
+	// then approve once 60 MiB is restored (remaining 10 MiB >= 0).
 	tvZeroReserve, _ := json.Marshal(map[string]any{
 		"skipFreeSpaceCheckWhenImporting": false,
 		"minimumFreeSpaceWhenImporting":   0,
@@ -1946,12 +1969,22 @@ func TestTVFreeSpaceLimitRejectsInsufficientSpaceAndHonorsZeroReserve(t *testing
 		t.Fatal(err)
 	}
 
+	availBytes.Store(releaseSize - 1024*1024) // 49 MiB < 50 MiB release
+	grabbedTooSmall, err := svc.SearchSeries(ctx, seriesRow.ID, true)
+	if err != nil {
+		t.Fatalf("SearchSeries zero reserve insufficient space: %v", err)
+	}
+	if grabbedTooSmall != 0 {
+		t.Fatalf("expected 0 grabs with explicit zero reserve when available (%d) < releaseSize (%d), got %d", availBytes.Load(), releaseSize, grabbedTooSmall)
+	}
+
+	availBytes.Store(60 * 1024 * 1024)
 	grabbedZero, err := svc.SearchSeries(ctx, seriesRow.ID, true)
 	if err != nil {
 		t.Fatalf("SearchSeries zero reserve: %v", err)
 	}
 	if grabbedZero != 1 {
-		t.Fatalf("expected 1 grab with explicit zero reserve and constant 60 MiB free for 50 MiB release, got %d (reason=%s)", grabbedZero, decision.RejectionMinimumFreeSpace)
+		t.Fatalf("expected 1 grab with explicit zero reserve and 60 MiB free for 50 MiB release, got %d (reason=%s)", grabbedZero, decision.RejectionMinimumFreeSpace)
 	}
 }
 
@@ -2196,6 +2229,20 @@ func TestTVSeasonPackAnyModeRejectsDisallowedQualityReplacement(t *testing.T) {
 				}
 				if !ep2.EpisodeFileID.Valid {
 					t.Fatalf("expected E02 linked after allowed mixed-pack import")
+				}
+				ep1, err := st.ReadQueries().GetEpisode(ctx, epRows[0].ID)
+				if err != nil {
+					t.Fatalf("GetEpisode E01: %v", err)
+				}
+				if !ep1.EpisodeFileID.Valid {
+					t.Fatalf("expected E01 linked to an episode file after allowed mixed-pack import")
+				}
+				ep1File, err := st.ReadQueries().GetEpisodeFile(ctx, ep1.EpisodeFileID.Int64)
+				if err != nil {
+					t.Fatalf("GetEpisodeFile E01: %v", err)
+				}
+				if !strings.Contains(ep1File.QualityJson, "SDTV") {
+					t.Fatalf("expected E01 replaced with SDTV quality, got %s", ep1File.QualityJson)
 				}
 			}
 		})

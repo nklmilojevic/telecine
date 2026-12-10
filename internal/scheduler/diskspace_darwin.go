@@ -8,7 +8,7 @@ import (
 )
 
 func defaultAvailableDiskSpace(targetPath string) (int64, error) {
-	cur, err := resolveExistingDiskSpacePath(targetPath)
+	cur, _, err := resolveExistingPath(targetPath)
 	if err != nil {
 		return 0, err
 	}

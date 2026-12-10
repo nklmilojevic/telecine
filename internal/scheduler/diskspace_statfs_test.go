@@ -12,14 +12,14 @@ import (
 func TestComputeAvailableDiskBytesAndResolveExistingPath(t *testing.T) {
 	tmp := t.TempDir()
 	nested := filepath.Join(tmp, "nonexistent-series", "Season 01")
-	resolved, err := resolveExistingDiskSpacePath(nested)
+	resolved, info, err := resolveExistingPath(nested)
 	if err != nil {
-		t.Fatalf("resolveExistingDiskSpacePath(%q): %v", nested, err)
+		t.Fatalf("resolveExistingPath(%q): %v", nested, err)
 	}
-	if resolved != filepath.Clean(tmp) {
-		t.Fatalf("resolveExistingDiskSpacePath = %q, want %q", resolved, filepath.Clean(tmp))
+	if resolved != filepath.Clean(tmp) || info == nil || !info.IsDir() {
+		t.Fatalf("resolveExistingPath = (%q, %v), want (%q, dir)", resolved, info, filepath.Clean(tmp))
 	}
-	if _, err := resolveExistingDiskSpacePath("   "); err == nil {
+	if _, _, err := resolveExistingPath("   "); err == nil {
 		t.Fatalf("expected error for blank path")
 	}
 
@@ -28,9 +28,9 @@ func TestComputeAvailableDiskBytesAndResolveExistingPath(t *testing.T) {
 	if err := os.MkdirAll(existing, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	resolvedExisting, err := resolveExistingDiskSpacePath(existing)
-	if err != nil || resolvedExisting != filepath.Clean(existing) {
-		t.Fatalf("resolveExistingDiskSpacePath(%q) = (%q, %v), want (%q, nil)", existing, resolvedExisting, err, filepath.Clean(existing))
+	resolvedExisting, existingInfo, err := resolveExistingPath(existing)
+	if err != nil || resolvedExisting != filepath.Clean(existing) || existingInfo == nil || !existingInfo.IsDir() {
+		t.Fatalf("resolveExistingPath(%q) = (%q, %v, %v), want (%q, dir, nil)", existing, resolvedExisting, existingInfo, err, filepath.Clean(existing))
 	}
 
 	if got, err := computeAvailableDiskBytes(1024, 4096, tmp); err != nil || got != 1024*4096 {
