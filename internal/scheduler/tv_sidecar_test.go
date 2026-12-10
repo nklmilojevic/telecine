@@ -2,6 +2,8 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,19 +14,40 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
+
+func createTVSidecarTestSeries(t *testing.T, st *store.Store, path string) domain.Series {
+	t.Helper()
+	ctx := context.Background()
+	root := filepath.Dir(path)
+	profile, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID: 1, Title: "Show", Path: path, RootFolderPath: root, QualityProfileID: profile.ID,
+		Status: "continuing", SeriesType: "standard", GenresJson: "[]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return domain.Series{ID: row.ID, Title: row.Title, Path: row.Path, RootFolderPath: row.RootFolderPath}
+}
 
 func TestRetryPendingTVSidecarsPropagatesLegacyDirectoryReadFailure(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	root, downloads := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
-	series := domain.Series{ID: 1, Path: filepath.Join(root, "Show"), RootFolderPath: root}
+	st := openInternalTestStore(t)
+	series := createTVSidecarTestSeries(t, st, filepath.Join(root, "Show"))
 	for _, p := range []string{series.Path, downloads} {
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	svc, err := NewService(ServiceConfig{Store: openInternalTestStore(t), RootFolders: []string{root}})
+	svc, err := NewService(ServiceConfig{Store: st, RootFolders: []string{root}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +143,8 @@ func TestPersistPlannedTVPendingSidecarsBackfillsLegacyMove(t *testing.T) {
 		DestPath:   filepath.Join(tmp, "library.srt"),
 		Mode:       string(importer.TransferModeMove),
 	}
-	if err := os.WriteFile(entry.SourcePath, []byte("subtitle"), 0o644); err != nil {
+	fixture := []byte("subtitle")
+	if err := os.WriteFile(entry.SourcePath, fixture, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.saveTVPendingSidecars(ctx, 1, 2, "download", []tvPendingSidecarEntry{entry}, now); err != nil {
@@ -133,8 +157,9 @@ func TestPersistPlannedTVPendingSidecarsBackfillsLegacyMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending, err := svc.loadTVPendingSidecars(ctx, 1, 2, "download")
-	if err != nil || len(pending) != 1 || pending[0].MoveSourceSHA256 != entry.MoveSourceSHA256 {
-		t.Fatalf("replanned legacy move was not backfilled: %+v, %v", pending, err)
+	digest := sha256.Sum256(fixture)
+	if err != nil || len(pending) != 1 || pending[0].MoveSourceSHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("replanned legacy move was not backfilled with fixture digest %x: %+v, %v", digest, pending, err)
 	}
 }
 

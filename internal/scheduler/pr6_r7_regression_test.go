@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,9 +19,103 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/indexer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
+
+func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t *testing.T) {
+	for _, scenario := range []string{"incomplete pack", "history episode array only", "history episode list string only", "colliding subtitles"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+			st := openTestStore(t, tmp)
+			_, series, episodes := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+			client := seedMockDownloadClientRow(t, st, "qbit")
+			if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, client.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dlDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+
+			now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			const episodeTitle = "Severance.S01E01.1080p.WEB-DL"
+			item := download.DownloadItem{
+				DownloadID: "TV-COMPLETION", Title: episodeTitle, OutputPath: filepath.Join(dlDir, episodeTitle),
+				Category: "tv", Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, CanBeRemoved: true,
+			}
+			var restoreEpisode string
+			switch scenario {
+			case "incomplete pack":
+				item.Title = "Severance.S01.1080p.WEB-DL"
+				item.OutputPath = filepath.Join(dlDir, item.Title)
+				item.Protocol, item.CanMoveFiles = domain.ProtocolUsenet, true
+				seedFakeVideoFile(t, filepath.Join(item.OutputPath, episodeTitle+".mkv"), "episode one", now.Add(-time.Minute))
+				restoreEpisode = filepath.Join(item.OutputPath, "Severance.S01E02.1080p.WEB-DL.mkv")
+			case "history episode array only", "history episode list string only":
+				ids := fmt.Sprintf(`[%d]`, episodes[0].ID)
+				if scenario == "history episode list string only" {
+					ids = fmt.Sprintf("%q", ids)
+				}
+				if _, err := st.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+					SeriesID: sql.NullInt64{Int64: series.ID, Valid: true}, SourceTitle: episodeTitle,
+					EventType: string(domain.HistoryEventImported), DownloadID: item.DownloadID,
+					DataJson: fmt.Sprintf(`{"episodeIds":%s}`, ids), Date: now.Format(time.RFC3339),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "colliding subtitles":
+				seedFakeVideoFile(t, filepath.Join(item.OutputPath, episodeTitle+".mkv"), "episode one", now.Add(-time.Minute))
+				seedFakeVideoFile(t, filepath.Join(item.OutputPath, "English.en.srt"), "English one", now.Add(-time.Minute))
+				seedFakeVideoFile(t, filepath.Join(item.OutputPath, "Alternate.en.srt"), "English two", now.Add(-time.Minute))
+			}
+			dlClient := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: client.ID, Name: client.Name, Enabled: true, RemoveCompletedDownloads: true}}
+			dlClient.setItems(item)
+			poll := func() scheduler.DownloadPollResult {
+				t.Helper()
+				svc, err := scheduler.NewService(scheduler.ServiceConfig{
+					Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return dlClient, nil },
+					RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
+					ReadinessAge: 5 * time.Second, Clock: func() time.Time { return now },
+				}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := svc.RefreshMonitoredDownloads(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			if result := poll(); result.Imported != 0 || result.Blocked != 1 {
+				t.Fatalf("poll = %+v, want blocked and not imported", result)
+			}
+			if len(dlClient.snapshotMarked()) != 0 || len(dlClient.snapshotRemoved()) != 0 {
+				t.Fatal("blocked download was marked imported or removed")
+			}
+			marker := fmt.Sprintf("tv:download_import_complete:%d:%s", client.ID, item.DownloadID)
+			if _, err := st.ReadQueries().GetMetadataCache(ctx, marker); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("completion marker for blocked download: %v", err)
+			}
+			files, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, series.ID)
+			wantFiles := 0
+			if restoreEpisode != "" {
+				wantFiles = 1
+			}
+			if err != nil || len(files) != wantFiles {
+				t.Fatalf("library episode files = %d, want %d: %v", len(files), wantFiles, err)
+			}
+			if restoreEpisode != "" {
+				seedFakeVideoFile(t, restoreEpisode, "episode two", now.Add(-time.Minute))
+				if result := poll(); result.Imported != 1 || result.Blocked != 0 || len(dlClient.snapshotRemoved()) != 1 {
+					t.Fatalf("poll after remaining episode arrived = %+v, removed = %v", result, dlClient.snapshotRemoved())
+				}
+			}
+		})
+	}
+}
 
 // PR #6 Round-7 P0 (service.go:570 & processPolledTVItem):
 // When the final episode commits (writing HistoryEventImported) but its subtitle sidecar
@@ -1515,16 +1610,24 @@ func TestTVSearchSeriesProbesFreeSpaceOncePerSeries(t *testing.T) {
 	}
 
 	st := openTestStore(t, tmp)
-	_, seriesRow, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	_, seriesRow, episodes := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
 	dlRow := seedMockDownloadClientRow(t, st, "qbit")
 
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE episodes SET air_date_utc = ? WHERE series_id = ?`, now.AddDate(0, 0, -1).Format(time.RFC3339), seriesRow.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	var backendURL string
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/download/") {
+			payload, err := indexer.BuildTorrent(filepath.Base(r.URL.Path), []byte("probe fixture"), "http://test/ann")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
 			w.Header().Set("Content-Type", "application/x-bittorrent")
-			_, _ = w.Write([]byte("d8:announce15:http://test/ann4:infod6:lengthi1024e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee"))
+			_, _ = w.Write(payload)
 			return
 		}
 		w.Header().Set("Content-Type", "application/xml")
@@ -1561,6 +1664,8 @@ func TestTVSearchSeriesProbesFreeSpaceOncePerSeries(t *testing.T) {
 	}
 
 	var probeCalls atomic.Int32
+	probeFailure := errors.New("disk probe unavailable")
+	probeErr := probeFailure
 	svc, err := scheduler.NewService(
 		scheduler.ServiceConfig{
 			Store: st,
@@ -1572,19 +1677,27 @@ func TestTVSearchSeriesProbesFreeSpaceOncePerSeries(t *testing.T) {
 		},
 		scheduler.WithFreeSpaceProvider(func(_ string) (int64, error) {
 			probeCalls.Add(1)
-			return 100 << 30, nil
+			return 100 << 30, probeErr
 		}),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if grabbed, err := svc.SearchEpisodes(ctx, []int64{episodes[0].ID}); grabbed != 0 || !errors.Is(err, probeFailure) {
+		t.Fatalf("SearchEpisodes with failed disk probe: grabbed=%d, err=%v", grabbed, err)
+	}
+	if grabbed, err := svc.MissingEpisodeSearch(ctx, seriesRow.ID); grabbed != 0 || !errors.Is(err, probeFailure) {
+		t.Fatalf("MissingEpisodeSearch with failed disk probe: grabbed=%d, err=%v", grabbed, err)
+	}
+	probeErr = nil
+	probeCalls.Store(0)
 
 	grabbed, err := svc.SearchSeries(ctx, seriesRow.ID)
 	if err != nil {
 		t.Fatalf("SearchSeries: %v", err)
 	}
-	if grabbed == 0 {
-		t.Fatalf("expected at least 1 release grabbed, got %d", grabbed)
+	if grabbed != 2 || len(dlClient.snapshotAdded()) != 2 {
+		t.Fatalf("expected both episode releases to be grabbed, got %d grabs and %d client submissions", grabbed, len(dlClient.snapshotAdded()))
 	}
 	if got := probeCalls.Load(); got != 1 {
 		t.Fatalf("freeSpaceProvider called %d times during targeted SearchSeries, want 1", got)

@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -49,14 +50,14 @@ func TestRound10ScanBindingChecksIdentitySpaceAndJSONPrecision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rewriteScanBodyPath: %v", err)
 	}
-	if !strings.Contains(rewritten, "9007199254740993") {
-		t.Fatalf("expected 64-bit integer 9007199254740993 preserved verbatim, got %s", rewritten)
-	}
 	var decoded map[string]any
 	dec := json.NewDecoder(strings.NewReader(rewritten))
 	dec.UseNumber()
 	if err := dec.Decode(&decoded); err != nil {
 		t.Fatalf("decode rewritten body: %v", err)
+	}
+	if got := decoded["largeId"]; got != json.Number("9007199254740993") {
+		t.Fatalf("largeId = %v (%T), want exact JSON number 9007199254740993", got, got)
 	}
 	if decoded["path"] != "/canonical/path " {
 		t.Fatalf("expected exact trailing-space path preserved, got %q", decoded["path"])
@@ -230,6 +231,14 @@ func TestRound10ScopeHistoryRecordsIsolatesFailedEventsAcrossClients(t *testing.
 				Data:       map[string]string{"downloadClient": "qbit-a", "message": "corrupt"},
 			},
 		},
+		{
+			HistoryEvent: domain.HistoryEvent{
+				ID:         3,
+				EventType:  domain.HistoryEventFailed,
+				DownloadID: "SHARED-HASH",
+				Data:       map[string]string{"downloadClientId": "1", "downloadClient": "old-client-name"},
+			},
+		},
 	}
 
 	scopedForClient2, err := svc.scopeHistoryRecordsForClient(ctx, 2, "qbit-b", "SHARED-HASH", records)
@@ -246,14 +255,14 @@ func TestRound10ScopeHistoryRecordsIsolatesFailedEventsAcrossClients(t *testing.
 	if err != nil {
 		t.Fatalf("scopeHistoryRecordsForClient client 1: %v", err)
 	}
-	foundFailed := false
+	foundFailed := make(map[int64]bool)
 	for _, r := range scopedForClient1 {
 		if r.EventType == domain.HistoryEventFailed {
-			foundFailed = true
+			foundFailed[r.ID] = true
 		}
 	}
-	if !foundFailed {
-		t.Fatalf("expected client 1 to retain its own failed history event, got %+v", scopedForClient1)
+	if !foundFailed[2] || !foundFailed[3] {
+		t.Fatalf("expected client 1 to retain failures attributed by name and by ID, got %+v", scopedForClient1)
 	}
 }
 
@@ -269,25 +278,25 @@ func TestRound10IsTVDownloadImportCompleteRejectsMalformedEpisodeIDs(t *testing.
 		t.Fatal(err)
 	}
 
-	seriesID := int64(42)
-	records := []historyRecord{
-		{
-			HistoryEvent: domain.HistoryEvent{
-				ID:         10,
-				EventType:  domain.HistoryEventImported,
-				DownloadID: "TV-BAD-EPIDS",
-				Data:       map[string]string{"episodeIds": "[not-valid-json"},
-			},
-			SeriesID: &seriesID,
-		},
+	series := createTVSidecarTestSeries(t, st, filepath.Join(tmp, "tv", "Show"))
+	const downloadID = "TV-BAD-EPIDS"
+	if _, err := st.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+		SeriesID:    sql.NullInt64{Int64: series.ID, Valid: true},
+		SourceTitle: "Show.S01E01",
+		EventType:   string(domain.HistoryEventImported),
+		DownloadID:  downloadID,
+		DataJson:    `{"episodeIds":"[not-valid-json"}`,
+		Date:        "2026-12-10T12:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
 	}
-
-	complete, err := svc.isTVDownloadImportComplete(ctx, 1, "TV-BAD-EPIDS", seriesID, records)
-	if err == nil {
-		t.Fatalf("expected decode error for malformed episodeIds JSON, got complete=%v err=nil", complete)
+	records, err := svc.loadHistoryRecordsByDownloadID(ctx, downloadID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if complete {
-		t.Fatalf("malformed episodeIds must never report complete=true")
+	complete, err := svc.isTVDownloadImportComplete(ctx, 1, downloadID, series.ID, records)
+	if complete || err == nil || !strings.Contains(err.Error(), "decode legacy history episodeIds") {
+		t.Fatalf("expected episodeIds decode error, got complete=%v err=%v", complete, err)
 	}
 }
 
@@ -379,8 +388,8 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 		WithFreeSpaceProvider(func(string) (int64, error) { return availBytes, nil }),
 		WithSameFilesystemProvider(func(a, b string) (bool, error) { return false, nil }),
 		WithSameCapacityProvider(func(a, b string) (bool, error) {
-			if a != s1Dir || b != s2Dir {
-				t.Fatalf("capacity comparison = (%q, %q), want (%q, %q)", a, b, s1Dir, s2Dir)
+			if !(a == s1Dir && b == s2Dir || a == s2Dir && b == s1Dir) {
+				t.Fatalf("capacity comparison = (%q, %q), want %q and %q in either order", a, b, s1Dir, s2Dir)
 			}
 			return true, nil
 		}),
@@ -507,7 +516,7 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 		}
 	}
 
-	// Seed series + committed episode file in DB so anyTVEpisodeCommitted returns true.
+	// Seed a series and a committed episode file that owns the pending subtitle.
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowStr := now.Format(time.RFC3339)
 	prof, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
@@ -577,6 +586,69 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 	}
 	series := domain.Series{ID: seriesRow.ID, Title: "Severance", Path: seriesDir, RootFolderPath: tvRoot}
 	item := download.DownloadItem{DownloadID: "DL-R10-SIDECAR", Protocol: domain.ProtocolTorrent}
+
+	t.Run("legacy retry enforces the reserve", func(t *testing.T) {
+		release := filepath.Join(allowedDir, "release")
+		if err := os.Mkdir(release, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(release, "Severance.S01E01.en.srt")
+		if err := os.WriteFile(src, []byte("subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		legacyItem := item
+		legacyItem.OutputPath = release
+		result := &importer.ImportEpisodeResult{AlreadyImported: true, ImportedFiles: []importer.ImportedEpisodeFile{{
+			AlreadyImported: true, DestinationPath: committedVid,
+			Episodes: []domain.Episode{{ID: epRow.ID, SeasonNumber: 1, EpisodeNumber: 1}},
+		}}}
+		settings := loadedSettings{tvMediaManagement: tvMediaManagementSettings{minimumFreeSpaceWhenImporting: 1}}
+		avail := int64(1 << 20)
+		svc.freeSpaceProvider = func(string) (int64, error) { return avail, nil }
+		t.Cleanup(func() { svc.freeSpaceProvider = nil })
+		retry := func() error {
+			return svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, legacyItem, "", []string{allowedDir}, settings, result, now)
+		}
+		dest := strings.TrimSuffix(committedVid, ".mkv") + ".en.srt"
+		if err := retry(); !errors.Is(err, ErrInsufficientDiskSpace) {
+			t.Fatalf("legacy retry with inadequate capacity: %v", err)
+		}
+		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy subtitle installed before detecting disk shortage: %v", err)
+		}
+		avail += 1024
+		if err := retry(); err != nil {
+			t.Fatalf("legacy retry with enough space: %v", err)
+		}
+		if got, err := os.ReadFile(dest); err != nil || string(got) != "subtitle" {
+			t.Fatalf("library subtitle = %q, %v", got, err)
+		}
+		if err := os.Remove(dest); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("pending retry requires the linked video", func(t *testing.T) {
+		video := filepath.Join(s1Dir, "other-video.mkv")
+		src := filepath.Join(allowedDir, "other-video.en.srt")
+		for _, path := range []string{video, src} {
+			if err := os.WriteFile(path, []byte("fixture"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dest := strings.TrimSuffix(video, ".mkv") + ".en.srt"
+		entry := tvPendingSidecarEntry{SourcePath: src, DestPath: dest, VideoDest: video, EpisodeIDs: []int64{epRow.ID}, Mode: string(importer.TransferModeCopy)}
+		if err := svc.saveTVPendingSidecars(ctx, 1, series.ID, item.DownloadID, []tvPendingSidecarEntry{entry}, now); err != nil {
+			t.Fatal(err)
+		}
+		err := svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now)
+		if err == nil || !strings.Contains(err.Error(), "not linked to any of its episodes") {
+			t.Fatalf("expected retry to reject a video unlinked to its episodes, got %v", err)
+		}
+		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pending subtitle installed beside unlinked video: %v", err)
+		}
+	})
 
 	// #23: Revoked pe.DownloadDir must NOT bypass current allowedDirs.
 	revokedSub := filepath.Join(revokedDir, "sub.en.srt")
@@ -766,7 +838,7 @@ func TestRound10SidecarTransferLongNamesSymlinkDestAndRecyclePreservation(t *tes
 	}
 
 	// #26: Symlink sidecarDest must be rejected BEFORE discarding existing backupPath.
-	if runtime.GOOS != "windows" {
+	t.Run("preserve backup at symlink destination", func(t *testing.T) {
 		symRoot := filepath.Join(tmp, "sym-root")
 		symDL := filepath.Join(tmp, "sym-dl")
 		for _, d := range []string{symRoot, symDL} {
@@ -788,17 +860,19 @@ func TestRound10SidecarTransferLongNamesSymlinkDestAndRecyclePreservation(t *tes
 			t.Fatal(err)
 		}
 		if err := os.Symlink(outsideTarget, symDst); err != nil {
+			if symlinkPrivilegeNotHeld(err) {
+				t.Skipf("symlink creation requires privileges: %v", err)
+			}
 			t.Fatalf("create subtitle symlink fixture: %v", err)
 		}
-		err = svc.transferSidecarSafely(ctx, symSrc, symDst, symRoot, importer.TransferModeCopy, "")
-		if !errors.Is(err, importer.ErrPathTraversal) {
+		if err := svc.transferSidecarSafely(ctx, symSrc, symDst, symRoot, importer.TransferModeCopy, ""); !errors.Is(err, importer.ErrPathTraversal) {
 			t.Fatalf("expected ErrPathTraversal for symlink sidecarDest, got %v", err)
 		}
 		gotBak, berr := os.ReadFile(bakPath)
 		if berr != nil || string(gotBak) != "precious-backup" {
 			t.Fatalf("existing backupPath must NOT be discarded when sidecarDest is a symlink: got (%q, %v)", string(gotBak), berr)
 		}
-	}
+	})
 
 	// #27: moveSidecarBackupToRecycleBin must PRESERVE recycleDest if backupPath changes identity during EXDEV copy.
 	recRoot := filepath.Join(tmp, "rec-root")
@@ -879,8 +953,8 @@ func TestRound10EnqueuePropagatesScanBindingLookupFailure(t *testing.T) {
 		Name:    CommandDownloadedMoviesScan,
 		Body:    map[string]any{"path": dirA, "importMode": "copy"},
 		Trigger: domain.CommandTriggerManual,
-	}); err == nil {
-		t.Fatalf("expected Enqueue to propagate scan binding lookup error, got nil")
+	}); err == nil || !strings.Contains(err.Error(), "load bound scan target") || !strings.Contains(err.Error(), "no such table: command_scan_targets") {
+		t.Fatalf("expected Enqueue to report the failed bound scan target lookup, got %v", err)
 	}
 }
 
