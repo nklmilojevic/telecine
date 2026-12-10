@@ -41,7 +41,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	}
 	mergedSeries := mergeSeriesWithDB(seriesFromSQLC(seriesRow), series)
 
-	seriesDir, _, err := imp.resolveSeriesDestinationDir(ctx, mergedSeries, domain.DefaultTVNamingConfig())
+	seriesDir, matchedRoot, err := imp.resolveSeriesDestinationDir(ctx, mergedSeries, domain.DefaultTVNamingConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -57,6 +57,28 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	episodes := make([]domain.Episode, 0, len(episodeRows))
 	for _, r := range episodeRows {
 		episodes = append(episodes, episodeFromSQLC(r))
+	}
+
+	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
+	// before taking the disk snapshot or altering episode_files / episode links.
+	for _, row := range existingRows {
+		rowPath := strings.TrimSpace(row.Path)
+		if rowPath == "" && row.RelativePath != "" {
+			rowPath = filepath.Join(seriesDir, filepath.FromSlash(row.RelativePath))
+		}
+		if rowPath == "" {
+			continue
+		}
+		resolvedOld, cerr := EnsureContained(seriesDir, rowPath)
+		if cerr != nil {
+			continue
+		}
+		if _, cerr := EnsureContained(matchedRoot, resolvedOld); cerr != nil {
+			continue
+		}
+		if rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.Size, matchedRoot); rerr != nil {
+			return nil, rerr
+		}
 	}
 
 	diskFiles := make(map[string]os.FileInfo)

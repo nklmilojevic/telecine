@@ -1650,9 +1650,24 @@ func (s *Service) validateCompletedTVUpgradeCandidates(
 
 	var pending []importer.EpisodeCandidateAssessment
 	hasAnyExisting := false
+	seenEpisodeSource := make(map[int64]string)
 	for _, c := range candidates {
 		if c.AlreadyImported || len(c.Episodes) == 0 {
 			continue
+		}
+		for _, ep := range c.Episodes {
+			if prevPath, dup := seenEpisodeSource[ep.ID]; dup {
+				return fmt.Errorf(
+					"%w: episode S%02dE%02d (id=%d) matched by both %q and %q",
+					importer.ErrAmbiguousEpisodeCandidates,
+					ep.SeasonNumber,
+					ep.EpisodeNumber,
+					ep.ID,
+					filepath.Base(prevPath),
+					filepath.Base(c.SourcePath),
+				)
+			}
+			seenEpisodeSource[ep.ID] = c.SourcePath
 		}
 		pending = append(pending, c)
 		if len(c.ExistingFiles) > 0 {
@@ -1695,10 +1710,7 @@ func (s *Service) validateCompletedTVUpgradeCandidates(
 					continue
 				}
 				if candQuality.Quality.ID == domain.QualityUnknown.ID || !profileAllowsQuality(profile, candQuality.Quality.ID) {
-					if firstReject == decision.UpgradeRejectNone {
-						firstReject = decision.UpgradeRejectBetterQuality
-					}
-					continue
+					return &tvUpgradeRejectedError{reason: decision.UpgradeRejectBetterQuality}
 				}
 				existingCFs := calculateEpisodeFileCFs(tvState.formats, series, ef)
 				reason := decision.IsUpgradable(profile, ef.Quality, existingCFs, candQuality, cand.CustomFormats, tvMM.downloadPropersAndRepacks)
@@ -1838,7 +1850,8 @@ func isBlockedTVImportErr(err error) bool {
 		errors.Is(err, importer.ErrSampleOnly) ||
 		errors.Is(err, importer.ErrPathTraversal) ||
 		errors.Is(err, importer.ErrPathOutsideAllowedRoot) ||
-		errors.Is(err, importer.ErrNoMatchedEpisodes)
+		errors.Is(err, importer.ErrNoMatchedEpisodes) ||
+		errors.Is(err, importer.ErrAmbiguousEpisodeCandidates)
 }
 
 func (s *Service) reconcileTrackedTVDownload(
@@ -2290,7 +2303,7 @@ func (s *Service) buildTVEvalContext(st tvDecisionState, criteria *decision.Epis
 	ctx.SeasonPackUpgrade = st.settings.tvMediaManagement.seasonPackUpgrade
 	ctx.SeasonPackUpgradeThreshold = st.settings.tvMediaManagement.seasonPackUpgradeThreshold
 	ctx.AutoUnmonitorPreviouslyDownloadedEps = st.settings.tvMediaManagement.autoUnmonitorPreviouslyDownloadedEps
-	ctx.SkipFreeSpaceCheck = st.settings.tvMediaManagement.skipFreeSpaceCheckWhenImporting
+	ctx.SkipFreeSpaceCheck = st.settings.tvMediaManagement.skipFreeSpaceCheckWhenGrabbing
 	if st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting >= 0 {
 		ctx.MinimumFreeSpaceBytes = st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting * 1024 * 1024
 	}

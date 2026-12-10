@@ -108,6 +108,10 @@ func (s *Server) handlePostCommand(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, err.Error(), s.redactor)
 			return
 		}
+		if errors.Is(err, scheduler.ErrCommandConflict) {
+			writeError(w, http.StatusConflict, err.Error(), s.redactor)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}

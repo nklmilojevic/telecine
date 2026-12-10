@@ -1023,3 +1023,27 @@ func TestSonarrHistoryPaginationSlicesBeforeHydration(t *testing.T) {
 		t.Fatalf("page 2 last record = %q, want E055", page.Records[19].SourceTitle)
 	}
 }
+
+type conflictCommandExecutor struct {
+	TVCommandExecutor
+}
+
+func (e conflictCommandExecutor) EnqueueCommand(_ context.Context, _ string, _ map[string]any) (CommandResource, error) {
+	return CommandResource{}, fmt.Errorf("%w: conflicting importMode", ErrCommandConflict)
+}
+
+func TestSonarrPostCommandReturnsConflictOnErrCommandConflict(t *testing.T) {
+	h := newSonarrTestHarness(t, "")
+	h.srv.executor = conflictCommandExecutor{TVCommandExecutor: h.srv.executor}
+
+	body := bytes.NewBufferString(`{"name":"DownloadedEpisodesScan","path":"/downloads/ep","importMode":"copy"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v3/command", body)
+	req.Header.Set("X-Api-Key", h.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("Sonarr POST /api/v3/command conflict status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+}

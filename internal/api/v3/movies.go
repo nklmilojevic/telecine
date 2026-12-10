@@ -521,13 +521,27 @@ func (s *Server) handleUpdateMovie(w http.ResponseWriter, r *http.Request) {
 	}
 
 	moveFiles := parseBoolQuery(r, "moveFiles", false)
+	shouldMove := moveFiles && existing.Path != "" && updated.Path != "" && filepath.Clean(existing.Path) != filepath.Clean(updated.Path)
+	if shouldMove {
+		if _, _, err := s.library.ValidateMovieMove(ctx, existing.Path, updated.Path); err != nil {
+			s.writeMovieMutationError(w, err, MovieResource{
+				ID:               updated.ID,
+				TMDBID:           updated.TMDBID,
+				QualityProfileID: updated.QualityProfileID,
+				RootFolderPath:   updated.RootFolderPath,
+				Path:             updated.Path,
+			})
+			return
+		}
+	}
+
 	saved, err := s.library.UpdateMovie(ctx, updated)
 	if err != nil {
 		s.writeMovieMutationError(w, err, res)
 		return
 	}
 
-	if moveFiles && existing.Path != "" && saved.Path != "" && filepath.Clean(existing.Path) != filepath.Clean(saved.Path) {
+	if shouldMove {
 		s.moveMovieDirIfPresent(ctx, existing.Path, saved)
 	}
 
@@ -654,6 +668,12 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	type plannedEditorUpdate struct {
+		existingPath string
+		updated      domain.Movie
+		shouldMove   bool
+	}
+	planned := make([]plannedEditorUpdate, 0, len(req.MovieIDs))
 	for _, movieID := range req.MovieIDs {
 		existing, err := s.library.GetMovie(ctx, movieID)
 		if err != nil {
@@ -688,19 +708,41 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 			updated.Tags = applyEditorTags(updated.Tags, req.Tags, req.ApplyTags)
 		}
 
-		saved, err := s.library.UpdateMovie(ctx, updated)
+		shouldMove := moveFiles && existing.Path != "" && updated.Path != "" && filepath.Clean(existing.Path) != filepath.Clean(updated.Path)
+		if shouldMove {
+			if _, _, err := s.library.ValidateMovieMove(ctx, existing.Path, updated.Path); err != nil {
+				s.writeMovieMutationError(w, err, MovieResource{
+					ID:               updated.ID,
+					TMDBID:           updated.TMDBID,
+					QualityProfileID: updated.QualityProfileID,
+					RootFolderPath:   updated.RootFolderPath,
+					Path:             updated.Path,
+				})
+				return
+			}
+		}
+
+		planned = append(planned, plannedEditorUpdate{
+			existingPath: existing.Path,
+			updated:      updated,
+			shouldMove:   shouldMove,
+		})
+	}
+
+	for _, item := range planned {
+		saved, err := s.library.UpdateMovie(ctx, item.updated)
 		if err != nil {
 			s.writeMovieMutationError(w, err, MovieResource{
-				ID:               updated.ID,
-				TMDBID:           updated.TMDBID,
-				QualityProfileID: updated.QualityProfileID,
-				RootFolderPath:   updated.RootFolderPath,
-				Path:             updated.Path,
+				ID:               item.updated.ID,
+				TMDBID:           item.updated.TMDBID,
+				QualityProfileID: item.updated.QualityProfileID,
+				RootFolderPath:   item.updated.RootFolderPath,
+				Path:             item.updated.Path,
 			})
 			return
 		}
-		if moveFiles && existing.Path != "" && saved.Path != "" && filepath.Clean(existing.Path) != filepath.Clean(saved.Path) {
-			s.moveMovieDirIfPresent(ctx, existing.Path, saved)
+		if item.shouldMove {
+			s.moveMovieDirIfPresent(ctx, item.existingPath, saved)
 		}
 
 		hydrated, err := s.hydrateMovieResource(ctx, *saved, &state)

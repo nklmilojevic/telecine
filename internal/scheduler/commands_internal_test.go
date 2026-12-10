@@ -2,12 +2,14 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -172,27 +174,16 @@ func TestCommandRunnerExecutesQueuedCommandsConcurrently(t *testing.T) {
 	}
 	defer runner.Stop()
 
-	// Wait until both workers have observed no queued commands and entered the idle wait.
-	// Note: Start() sends one initial signalWake(), so drain until at least 2 idle reports arrive
-	// after wakeCh is empty.
+	// Wait until BOTH workers are simultaneously parked in the idle wait with no pending
+	// initial wake token in wakeCh, so the single signalWake() below is the sole trigger.
 	deadline := time.After(2 * time.Second)
-	for idleCount := 0; idleCount < 2; {
+	for runner.idleWorkers.Load() != 2 || len(runner.wakeCh) != 0 {
 		select {
 		case <-idleCh:
-			idleCount++
+		case <-time.After(2 * time.Millisecond):
 		case <-deadline:
-			t.Fatalf("timed out waiting for 2 idle workers (got %d)", idleCount)
+			t.Fatalf("timed out waiting for 2 idle workers (idle=%d, wakeLen=%d)", runner.idleWorkers.Load(), len(runner.wakeCh))
 		}
-	}
-	// Drain any leftover initial wake token so the ONLY wakeup is the single one we send below.
-	select {
-	case <-runner.wakeCh:
-		// One worker may wake and re-idle; wait briefly for it to hit idleCh.
-		select {
-		case <-idleCh:
-		case <-time.After(500 * time.Millisecond):
-		}
-	default:
 	}
 
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
@@ -305,5 +296,41 @@ func TestFailedClaimCleanupRespectsActiveEntryOwnership(t *testing.T) {
 	}
 	if newCtx.Err() != nil {
 		t.Fatalf("replacement context unexpectedly canceled: %v", newCtx.Err())
+	}
+}
+
+func TestValidateCompletedTVUpgradeCandidatesRejectsOverlappingMissingEpisodes(t *testing.T) {
+	svc := &Service{}
+	series := domain.Series{ID: 1, QualityProfileID: 10}
+	tvState := tvDecisionState{
+		profiles: map[int64]domain.QualityProfile{
+			10: {
+				ID:             10,
+				UpgradeAllowed: true,
+				Cutoff:         domain.QualityWEBDL1080p.ID,
+				Items: []domain.QualityProfileItem{
+					{Quality: &domain.QualityHDTV720p, Allowed: true},
+					{Quality: &domain.QualityWEBDL1080p, Allowed: true},
+				},
+			},
+		},
+	}
+	ep1 := domain.Episode{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1}
+	candidates := []importer.EpisodeCandidateAssessment{
+		{
+			SourcePath:  "/downloads/A-Show.S01E01.1080p.WEB-DL.mkv",
+			Episodes:    []domain.Episode{ep1},
+			EpisodeFile: domain.EpisodeFile{Quality: domain.QualityModel{Quality: domain.QualityWEBDL1080p}},
+		},
+		{
+			SourcePath:  "/downloads/Z-Show.S01E01.720p.HDTV.mkv",
+			Episodes:    []domain.Episode{ep1},
+			EpisodeFile: domain.EpisodeFile{Quality: domain.QualityModel{Quality: domain.QualityHDTV720p}},
+		},
+	}
+
+	err := svc.validateCompletedTVUpgradeCandidates(series, tvState, "Show.S01E01", tvMediaManagementSettings{}, candidates)
+	if !errors.Is(err, importer.ErrAmbiguousEpisodeCandidates) {
+		t.Fatalf("validateCompletedTVUpgradeCandidates overlapping missing episodes error = %v, want ErrAmbiguousEpisodeCandidates", err)
 	}
 }

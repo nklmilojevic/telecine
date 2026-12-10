@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -19,9 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/api/sonarr"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/prowlarrimport"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/sonarrimport"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -922,4 +925,35 @@ func TestSeedDefaultQualityProfilePerMediaType(t *testing.T) {
 			t.Fatalf("expected existing series profile untouched, got %+v", series)
 		}
 	})
+}
+
+func TestTVCommandAdapterTranslatesCommandConflict(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tv-cmd-conflict.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	runner := scheduler.NewCommandRunner(st, scheduler.NewEventBus())
+	runner.RegisterHandler(scheduler.CommandDownloadedEpisodesScan, func(context.Context, domain.Command) (string, error) {
+		return "ok", nil
+	})
+	adapter := &tvCommandAdapter{runner: runner}
+
+	scanPath := filepath.Join(t.TempDir(), "downloads", "show")
+	if _, err := adapter.EnqueueCommand(ctx, "DownloadedEpisodesScan", map[string]any{
+		"path":       scanPath,
+		"importMode": "Copy",
+	}); err != nil {
+		t.Fatalf("first EnqueueCommand: %v", err)
+	}
+
+	_, err = adapter.EnqueueCommand(ctx, "DownloadedEpisodesScan", map[string]any{
+		"path":       scanPath,
+		"importMode": "Move",
+	})
+	if !errors.Is(err, sonarr.ErrCommandConflict) {
+		t.Fatalf("conflicting EnqueueCommand err = %v, want errors.Is(sonarr.ErrCommandConflict)", err)
+	}
 }

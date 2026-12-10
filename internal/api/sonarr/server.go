@@ -38,6 +38,8 @@ var (
 	ErrCommandNotFound = errors.New("command not found")
 	// ErrUnknownCommand is returned when a command name is unrecognized.
 	ErrUnknownCommand = errors.New("unknown command")
+	// ErrCommandConflict is returned when an active command on the same target uses conflicting options.
+	ErrCommandConflict = errors.New("conflicting active command")
 	// ErrQueueItemNotFound is returned when a queue item ID does not exist.
 	ErrQueueItemNotFound = errors.New("queue item not found")
 )

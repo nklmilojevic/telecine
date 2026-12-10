@@ -552,6 +552,9 @@ func (a *tvCommandAdapter) EnqueueCommand(ctx context.Context, name string, body
 		if errors.Is(err, scheduler.ErrUnknownCommand) {
 			return sonarr.CommandResource{}, fmt.Errorf("%w: %s", sonarr.ErrUnknownCommand, name)
 		}
+		if errors.Is(err, scheduler.ErrCommandConflict) {
+			return sonarr.CommandResource{}, fmt.Errorf("%w: %s", sonarr.ErrCommandConflict, err.Error())
+		}
 		return sonarr.CommandResource{}, err
 	}
 	return schedulerCommandToSonarrResource(cmd), nil

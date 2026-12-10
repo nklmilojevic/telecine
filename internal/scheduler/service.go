@@ -101,6 +101,7 @@ type tvMediaManagementStored struct {
 	RecycleBin                                *string  `json:"recycleBin,omitempty"`
 	RecycleBinPath                            *string  `json:"recycleBinPath,omitempty"`
 	DownloadPropersAndRepacks                 *string  `json:"downloadPropersAndRepacks,omitempty"`
+	SkipFreeSpaceCheckWhenGrabbing            *bool    `json:"skipFreeSpaceCheckWhenGrabbing,omitempty"`
 	SkipFreeSpaceCheckWhenImporting           *bool    `json:"skipFreeSpaceCheckWhenImporting,omitempty"`
 	MinimumFreeSpaceWhenImporting             *int64   `json:"minimumFreeSpaceWhenImporting,omitempty"`
 	CopyUsingHardlinks                        *bool    `json:"copyUsingHardlinks,omitempty"`
@@ -122,6 +123,7 @@ type tvMediaManagementSettings struct {
 	importExtraFiles                     bool
 	extraFileExtensions                  []string
 	autoUnmonitorPreviouslyDownloadedEps bool
+	skipFreeSpaceCheckWhenGrabbing       bool
 	skipFreeSpaceCheckWhenImporting      bool
 	minimumFreeSpaceWhenImporting        int64
 	enableCompletedDownloadHandling      bool
@@ -3041,6 +3043,9 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 		}
 		if stored.AutoUnmonitorPreviouslyDownloadedEpisodes != nil {
 			out.tvMediaManagement.autoUnmonitorPreviouslyDownloadedEps = *stored.AutoUnmonitorPreviouslyDownloadedEpisodes
+		}
+		if stored.SkipFreeSpaceCheckWhenGrabbing != nil {
+			out.tvMediaManagement.skipFreeSpaceCheckWhenGrabbing = *stored.SkipFreeSpaceCheckWhenGrabbing
 		}
 		if stored.SkipFreeSpaceCheckWhenImporting != nil {
 			out.tvMediaManagement.skipFreeSpaceCheckWhenImporting = *stored.SkipFreeSpaceCheckWhenImporting

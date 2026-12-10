@@ -1519,3 +1519,170 @@ func TestEpisodeImportMoveReportsSourceCleanupFailureAfterCommit(t *testing.T) {
 		t.Fatalf("expected committed destination preserved: %v", serr)
 	}
 }
+
+func TestRescanSeriesRecoversInterruptedBackupBeforeSnapshot(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+
+	t.Run("recovers backup when interrupted before promotion", func(t *testing.T) {
+		env := setupTVTestEnv(t)
+		oldTime := env.now.Add(-1 * time.Minute)
+		srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPPRE.mkv")
+		generateTestVideo(t, srcOld, 2, oldTime)
+		origSize := statSize(t, srcOld)
+
+		imp := newTVTestImporter(env)
+		resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+			Series:     env.series,
+			Episodes:   env.episodes,
+			SourcePath: srcOld,
+			DownloadID: "tv-rescan-pre",
+			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPPRE",
+			Naming:     testTVNamingConfig(),
+		})
+		if err != nil {
+			t.Fatalf("initial import: %v", err)
+		}
+		destPath := resOld.ImportedFiles[0].DestinationPath
+		efID := resOld.ImportedFiles[0].EpisodeFile.ID
+		epID := resOld.ImportedFiles[0].Episodes[0].ID
+		backupPath := destPath + importer.BackupFileSuffix
+
+		if err := os.Rename(destPath, backupPath); err != nil {
+			t.Fatal(err)
+		}
+
+		rescanRes, err := imp.RescanSeries(ctx, env.series)
+		if err != nil {
+			t.Fatalf("RescanSeries: %v", err)
+		}
+		if rescanRes.Removed != 0 {
+			t.Fatalf("expected 0 removed episode_files, got %+v", rescanRes)
+		}
+		if got := statSize(t, destPath); got != origSize {
+			t.Fatalf("restored episode size = %d, want %d", got, origSize)
+		}
+		epRow, err := env.store.ReadQueries().GetEpisode(ctx, epID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !epRow.EpisodeFileID.Valid || epRow.EpisodeFileID.Int64 != efID {
+			t.Fatalf("episode link lost after rescan: got %+v, want %d", epRow.EpisodeFileID, efID)
+		}
+	})
+
+	t.Run("recovers committed original when interrupted after uncommitted promotion", func(t *testing.T) {
+		env := setupTVTestEnv(t)
+		oldTime := env.now.Add(-1 * time.Minute)
+		srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPPOSTOLD.mkv")
+		generateTestVideo(t, srcOld, 2, oldTime)
+		origSize := statSize(t, srcOld)
+
+		imp := newTVTestImporter(env)
+		resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+			Series:     env.series,
+			Episodes:   env.episodes,
+			SourcePath: srcOld,
+			DownloadID: "tv-rescan-post-old",
+			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPPOSTOLD",
+			Naming:     testTVNamingConfig(),
+		})
+		if err != nil {
+			t.Fatalf("initial import: %v", err)
+		}
+		destPath := resOld.ImportedFiles[0].DestinationPath
+		efID := resOld.ImportedFiles[0].EpisodeFile.ID
+		epID := resOld.ImportedFiles[0].Episodes[0].ID
+		backupPath := destPath + importer.BackupFileSuffix
+
+		srcUncommitted := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPPOSTNEW.mkv")
+		generateTestVideo(t, srcUncommitted, 5, oldTime)
+		if statSize(t, srcUncommitted) == origSize {
+			t.Fatalf("test setup requires distinct sizes")
+		}
+		if err := os.Rename(destPath, backupPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(srcUncommitted, destPath); err != nil {
+			t.Fatal(err)
+		}
+
+		rescanRes, err := imp.RescanSeries(ctx, env.series)
+		if err != nil {
+			t.Fatalf("RescanSeries: %v", err)
+		}
+		if rescanRes.Removed != 0 || rescanRes.Updated != 0 {
+			t.Fatalf("expected no removals or updates after restoring original, got %+v", rescanRes)
+		}
+		if got := statSize(t, destPath); got != origSize {
+			t.Fatalf("destPath size = %d, want restored original %d", got, origSize)
+		}
+		efRow, err := env.store.ReadQueries().GetEpisodeFile(ctx, efID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if efRow.Size != origSize {
+			t.Fatalf("committed episode_file size = %d, want %d", efRow.Size, origSize)
+		}
+		epRow, err := env.store.ReadQueries().GetEpisode(ctx, epID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !epRow.EpisodeFileID.Valid || epRow.EpisodeFileID.Int64 != efID {
+			t.Fatalf("episode link lost after rescan: got %+v, want %d", epRow.EpisodeFileID, efID)
+		}
+	})
+}
+
+func TestImportEpisodeDownloadRejectsOverlappingCandidatesForMissingEpisode(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	packDir := filepath.Join(env.downloadDir, "Severance.S01E01.Ambiguous")
+	if err := os.MkdirAll(packDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Two files targeting the same previously missing S01E01 with different qualities.
+	hiFile := filepath.Join(packDir, "A-Severance.S01E01.1080p.WEB-DL.x264-HI.mkv")
+	loFile := filepath.Join(packDir, "Z-Severance.S01E01.720p.HDTV.x264-LO.mkv")
+	generateTestVideo(t, hiFile, 2, oldTime)
+	generateTestVideo(t, loFile, 2, oldTime)
+
+	imp := newTVTestImporter(env)
+	validatorCalled := false
+	_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: packDir,
+		DownloadID: "tv-overlap-missing",
+		SceneName:  "Severance.S01E01.Ambiguous",
+		Naming:     testTVNamingConfig(),
+		ValidateCandidates: func(_ []importer.EpisodeCandidateAssessment) error {
+			validatorCalled = true
+			return nil
+		},
+	})
+	if !errors.Is(err, importer.ErrAmbiguousEpisodeCandidates) {
+		t.Fatalf("ImportEpisodeDownload overlapping candidates error = %v, want ErrAmbiguousEpisodeCandidates", err)
+	}
+	if validatorCalled {
+		t.Fatalf("expected overlapping candidates rejected before ValidateCandidates")
+	}
+
+	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(efRows) != 0 {
+		t.Fatalf("expected 0 episode_files written on overlapping candidate rejection, got %d", len(efRows))
+	}
+	ep1, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ep1.EpisodeFileID.Valid {
+		t.Fatalf("expected episode 1 to remain unlinked, got %+v", ep1.EpisodeFileID)
+	}
+}

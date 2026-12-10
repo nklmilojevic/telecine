@@ -25,6 +25,8 @@ var (
 	ErrSeriesNotFound = errors.New("series not found")
 	// ErrNoMatchedEpisodes indicates candidate video files could not be matched to any episode.
 	ErrNoMatchedEpisodes = errors.New("no episodes matched")
+	// ErrAmbiguousEpisodeCandidates indicates multiple pending video files target the same episode.
+	ErrAmbiguousEpisodeCandidates = errors.New("multiple video files target the same episode")
 )
 
 var defaultSubtitleExtensions = map[string]struct{}{
@@ -347,6 +349,27 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				Parsed:          fileParsed,
 				AlreadyImported: alreadyHit,
 			})
+		}
+	}
+
+	seenEpisodeSource := make(map[int64]string)
+	for _, item := range prepared {
+		if item.alreadyImported {
+			continue
+		}
+		for _, ep := range item.matchedEpisodes {
+			if prevPath, dup := seenEpisodeSource[ep.ID]; dup {
+				return result, fmt.Errorf(
+					"%w: episode S%02dE%02d (id=%d) matched by both %q and %q",
+					ErrAmbiguousEpisodeCandidates,
+					ep.SeasonNumber,
+					ep.EpisodeNumber,
+					ep.ID,
+					filepath.Base(prevPath),
+					filepath.Base(item.cand.Path),
+				)
+			}
+			seenEpisodeSource[ep.ID] = item.cand.Path
 		}
 	}
 

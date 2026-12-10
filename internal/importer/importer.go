@@ -514,7 +514,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if err != nil {
 		return nil, err
 	}
-	movieDir, _, err := imp.resolveMovieDestinationDir(movie, roots)
+	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(movie, roots)
 	if err != nil {
 		return nil, err
 	}
@@ -522,6 +522,28 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	existingRows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
 	if err != nil {
 		return nil, fmt.Errorf("list movie files: %w", err)
+	}
+
+	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
+	// before taking the disk snapshot or mutating committed DB metadata.
+	for _, row := range existingRows {
+		rowPath := strings.TrimSpace(row.Path)
+		if rowPath == "" && row.RelativePath != "" {
+			rowPath = filepath.Join(movieDir, filepath.FromSlash(row.RelativePath))
+		}
+		if rowPath == "" {
+			continue
+		}
+		resolvedOld, cerr := EnsureContained(movieDir, rowPath)
+		if cerr != nil {
+			continue
+		}
+		if _, cerr := EnsureContained(matchedRoot, resolvedOld); cerr != nil {
+			continue
+		}
+		if rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.Size, matchedRoot); rerr != nil {
+			return nil, rerr
+		}
 	}
 
 	diskFiles := make(map[string]os.FileInfo)
@@ -954,12 +976,18 @@ func (imp *Importer) rollbackSamePathUpgrade(destPath, backupTmp string) error {
 // disposes backups only when destPath is provably the committed file.
 func (imp *Importer) reconcileInterruptedBackup(ctx context.Context, destPath string, committedSize int64, matchedRoot string) error {
 	backupPath := backupPathForDest(destPath)
-	backupInfo, berr := os.Stat(backupPath)
+	backupInfo, berr := os.Lstat(backupPath)
 	if errors.Is(berr, os.ErrNotExist) {
 		return nil
 	}
 	if berr != nil {
-		return fmt.Errorf("stat recovery backup %q: %w", backupPath, berr)
+		return fmt.Errorf("lstat recovery backup %q: %w", backupPath, berr)
+	}
+	if backupInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: recovery backup %q must not be a symlink", ErrPathTraversal, backupPath)
+	}
+	if !backupInfo.Mode().IsRegular() {
+		return fmt.Errorf("recovery backup %q is not a regular file (mode %s)", backupPath, backupInfo.Mode())
 	}
 
 	renameFn := imp.cfg.TransferHooks.renameFn()
