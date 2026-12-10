@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -48,16 +47,6 @@ func moviePendingCleanupKey(movieID int64) string {
 
 func seriesPendingCleanupKey(seriesID int64) string {
 	return fmt.Sprintf("importer:pending_cleanup:series:%d", seriesID)
-}
-
-func statSysID(info os.FileInfo) string {
-	if info == nil {
-		return ""
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-		return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
-	}
-	return ""
 }
 
 func captureFileIdentity(path string) (fileIdentity, error) {
