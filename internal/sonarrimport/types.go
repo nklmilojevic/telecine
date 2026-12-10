@@ -3,6 +3,7 @@ package sonarrimport
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -236,11 +237,19 @@ func redactString(r *config.Redactor, s string) string {
 	return r.RedactString(s)
 }
 
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string        { return e.msg }
+func (e *redactedError) Is(target error) bool { return errors.Is(e.cause, target) }
+
 func redactErr(r *config.Redactor, err error) error {
 	if r == nil || err == nil {
 		return err
 	}
-	return r.RedactError(err)
+	return &redactedError{msg: r.RedactString(err.Error()), cause: err}
 }
 
 func cleanPath(p string) string {
@@ -1319,11 +1328,19 @@ func convertNotification(
 			if arr, ok := hRaw.([]any); ok {
 				for _, elem := range arr {
 					if m, ok := elem.(map[string]any); ok {
-						k := strings.TrimSpace(fmt.Sprint(m["key"]))
-						val := fmt.Sprint(m["value"])
-						if k != "" {
-							headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
+						rawKey, ok := m["key"]
+						if !ok || rawKey == nil {
+							continue
 						}
+						k := strings.TrimSpace(fmt.Sprint(rawKey))
+						if k == "" {
+							continue
+						}
+						val := ""
+						if rawVal, ok := m["value"]; ok && rawVal != nil {
+							val = fmt.Sprint(rawVal)
+						}
+						headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
 					}
 				}
 			}

@@ -7,12 +7,14 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -726,5 +728,1666 @@ INSERT INTO Notifications (Name, OnGrab, OnDownload, Settings, Implementation, C
 	}
 	if rep2.Notifications.Unchanged != 2 || rep2.Notifications.Created != 0 || rep2.Notifications.Updated != 0 {
 		t.Fatalf("2nd run notifications = %+v, want unchanged=2 created=0 updated=0", rep2.Notifications)
+	}
+}
+
+func TestLiveAPIImportPreservesExistingProviderSecrets(t *testing.T) {
+	const testKey = "live-radarr-secret-preserve-key"
+	idxPriority := 25
+	dcPriority := 1
+	plexOnGrab := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/rootfolder", "/api/v3/tag", "/api/v3/qualitydefinition",
+			"/api/v3/customformat", "/api/v3/qualityprofile", "/api/v3/remotepathmapping",
+			"/api/v3/movie", "/api/v3/moviefile", "/api/v3/exclusions":
+			_, _ = w.Write([]byte(`[]`))
+		case "/api/v3/config/naming", "/api/v3/config/mediamanagement":
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/v3/config/host":
+			_, _ = w.Write([]byte(`{"apiKey":"` + testKey + `"}`))
+		case "/api/v3/blocklist", "/api/v3/history":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+		case "/api/v3/indexer":
+			_, _ = w.Write([]byte(`[{"id":1,"name":"ProwlarrTorz","implementation":"Torznab","configContract":"TorznabSettings","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":` +
+				strconv.Itoa(idxPriority) + `,"tags":[],"fields":[{"name":"baseUrl","value":"http://prowlarr:9696/1/"},{"name":"apiKey","value":"********"}]}]`))
+		case "/api/v3/downloadclient":
+			_, _ = w.Write([]byte(`[{"id":1,"name":"qBit","implementation":"QBittorrent","configContract":"QBittorrentSettings","enable":true,"priority":` +
+				strconv.Itoa(dcPriority) + `,"removeCompletedDownloads":true,"removeFailedDownloads":true,"tags":[],"fields":[{"name":"host","value":"qbit"},{"name":"port","value":8080},{"name":"apiKey","value":"********"},{"name":"password","value":"********"}]}]`))
+		case "/api/v3/notification":
+			onGrabStr := "false"
+			if plexOnGrab {
+				onGrabStr = "true"
+			}
+			_, _ = w.Write([]byte(`[
+				{"id":1,"name":"MyPlex","implementation":"PlexServer","configContract":"PlexServerSettings","onGrab":` + onGrabStr + `,"onDownload":true,"tags":[],"fields":[{"name":"host","value":"plex"},{"name":"port","value":32400},{"name":"authToken","value":"********"}]},
+				{"id":2,"name":"MyHook","implementation":"Webhook","configContract":"WebhookSettings","onDownload":true,"tags":[],"fields":[{"name":"url","value":"https://hooks.local/radarr"},{"name":"method","value":"1"},{"name":"password","value":"********"}]}
+			]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	st := openTempStore(t)
+
+	// 1. Initial live import creates providers with masked fields.
+	if _, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	}); err != nil {
+		t.Fatalf("initial live import: %v", err)
+	}
+
+	// 2. Replace masked fields with real secrets in Telecine DB.
+	idxs, err := st.ReadQueries().ListIndexers(ctx)
+	if err != nil || len(idxs) != 1 {
+		t.Fatalf("ListIndexers = %d, err=%v", len(idxs), err)
+	}
+	realIdxSettings := strings.ReplaceAll(idxs[0].SettingsJson, `"********"`, `"real-indexer-api-key"`)
+	if _, err := st.WriteQueries().UpdateIndexer(ctx, sqlc.UpdateIndexerParams{
+		ID:                      idxs[0].ID,
+		Kind:                    idxs[0].Kind,
+		Name:                    idxs[0].Name,
+		Enabled:                 idxs[0].Enabled,
+		EnableRss:               idxs[0].EnableRss,
+		EnableAutomaticSearch:   idxs[0].EnableAutomaticSearch,
+		EnableInteractiveSearch: idxs[0].EnableInteractiveSearch,
+		Priority:                idxs[0].Priority,
+		SettingsJson:            realIdxSettings,
+		TagsJson:                idxs[0].TagsJson,
+	}); err != nil {
+		t.Fatalf("seed real indexer secret: %v", err)
+	}
+
+	dcs, err := st.ReadQueries().ListDownloadClients(ctx)
+	if err != nil || len(dcs) != 1 {
+		t.Fatalf("ListDownloadClients = %d, err=%v", len(dcs), err)
+	}
+	realDCSettings := strings.Replace(dcs[0].SettingsJson, `"apiKey":"********"`, `"apiKey":"real-qbit-key"`, 1)
+	realDCSettings = strings.Replace(realDCSettings, `"password":"********"`, `"password":"real-qbit-pass"`, 1)
+	if _, err := st.WriteQueries().UpdateDownloadClient(ctx, sqlc.UpdateDownloadClientParams{
+		ID:                       dcs[0].ID,
+		Kind:                     dcs[0].Kind,
+		Name:                     dcs[0].Name,
+		Enabled:                  dcs[0].Enabled,
+		Priority:                 dcs[0].Priority,
+		RemoveCompletedDownloads: dcs[0].RemoveCompletedDownloads,
+		RemoveFailedDownloads:    dcs[0].RemoveFailedDownloads,
+		SettingsJson:             realDCSettings,
+		TagsJson:                 dcs[0].TagsJson,
+	}); err != nil {
+		t.Fatalf("seed real download client secret: %v", err)
+	}
+
+	notifs, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil || len(notifs) != 2 {
+		t.Fatalf("ListNotifications = %d, err=%v", len(notifs), err)
+	}
+	for _, n := range notifs {
+		replaced := strings.ReplaceAll(n.SettingsJson, `"********"`, `"real-secret-`+n.Name+`"`)
+		if _, err := st.WriteQueries().UpdateNotification(ctx, sqlc.UpdateNotificationParams{
+			ID:           n.ID,
+			Kind:         n.Kind,
+			Name:         n.Name,
+			Enabled:      n.Enabled,
+			MediaScope:   n.MediaScope,
+			TriggersJson: n.TriggersJson,
+			SettingsJson: replaced,
+			TagsJson:     n.TagsJson,
+		}); err != nil {
+			t.Fatalf("seed real notification secret for %s: %v", n.Name, err)
+		}
+	}
+
+	// 3. Re-import unchanged live API snapshot: all providers must be Unchanged,
+	// secrets preserved, and no "<Name> (Radarr)" duplicates created.
+	repUnchanged, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("2nd live import (unchanged): %v", err)
+	}
+	if repUnchanged.Indexers.Unchanged != 1 || repUnchanged.Indexers.Updated != 0 {
+		t.Fatalf("expected indexer unchanged, got %+v", repUnchanged.Indexers)
+	}
+	if repUnchanged.DownloadClients.Unchanged != 1 || repUnchanged.DownloadClients.Updated != 0 {
+		t.Fatalf("expected download client unchanged, got %+v", repUnchanged.DownloadClients)
+	}
+	if repUnchanged.Notifications.Unchanged != 2 || repUnchanged.Notifications.Created != 0 || repUnchanged.Notifications.Updated != 0 {
+		t.Fatalf("expected notifications unchanged without duplication, got %+v", repUnchanged.Notifications)
+	}
+
+	// 4. Mutate non-secret fields on live Radarr and re-import: updates must apply
+	// while keeping stored secrets and without duplicating notifications.
+	idxPriority = 10
+	dcPriority = 5
+	plexOnGrab = true
+
+	repUpdated, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("3rd live import (updated non-secret fields): %v", err)
+	}
+	if repUpdated.Indexers.Updated != 1 || repUpdated.DownloadClients.Updated != 1 ||
+		repUpdated.Notifications.Updated != 1 || repUpdated.Notifications.Unchanged != 1 || repUpdated.Notifications.Created != 0 {
+		t.Fatalf("unexpected update counts: idx=%+v dc=%+v notif=%+v",
+			repUpdated.Indexers, repUpdated.DownloadClients, repUpdated.Notifications)
+	}
+
+	gotIdx, err := st.ReadQueries().GetIndexer(ctx, idxs[0].ID)
+	if err != nil || gotIdx.Priority != 10 || !strings.Contains(gotIdx.SettingsJson, "real-indexer-api-key") {
+		t.Fatalf("indexer secret lost or priority not updated: %+v (err=%v)", gotIdx, err)
+	}
+	gotDC, err := st.ReadQueries().GetDownloadClient(ctx, dcs[0].ID)
+	if err != nil || gotDC.Priority != 5 ||
+		!strings.Contains(gotDC.SettingsJson, "real-qbit-key") ||
+		!strings.Contains(gotDC.SettingsJson, "real-qbit-pass") {
+		t.Fatalf("download client secrets lost or priority not updated: %+v (err=%v)", gotDC, err)
+	}
+
+	gotNotifs, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil || len(gotNotifs) != 2 {
+		t.Fatalf("expected still 2 notifications (no '(Radarr)' duplicates), got %d (err=%v)", len(gotNotifs), err)
+	}
+	for _, n := range gotNotifs {
+		if strings.HasSuffix(n.Name, " (Radarr)") {
+			t.Fatalf("unexpected duplicated notification %q", n.Name)
+		}
+		if !strings.Contains(n.SettingsJson, "real-secret-"+n.Name) {
+			t.Fatalf("notification %q secret lost: %s", n.Name, n.SettingsJson)
+		}
+	}
+}
+
+func TestLiveAPIImportRejectsMaskedSecretTransferOnEndpointOrAccountChange(t *testing.T) {
+	const testKey = "live-radarr-secret-binding-key"
+
+	idxTorznabURL := "http://prowlarr-a:9696/1/"
+	idxNewznabURL := "http://nzb-a.local"
+	sabHost := "sab-old.local"
+	sabPort := 8080
+	sabUser := "alice"
+	qbitHost := "qbit-old.local"
+	qbitUseSSL := false
+	plexHost := "plex-old.local"
+	plexOnGrab := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/rootfolder", "/api/v3/tag", "/api/v3/qualitydefinition",
+			"/api/v3/customformat", "/api/v3/qualityprofile", "/api/v3/remotepathmapping",
+			"/api/v3/movie", "/api/v3/moviefile", "/api/v3/exclusions":
+			_, _ = w.Write([]byte(`[]`))
+		case "/api/v3/config/naming", "/api/v3/config/mediamanagement":
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/v3/config/host":
+			_, _ = w.Write([]byte(`{"apiKey":"` + testKey + `"}`))
+		case "/api/v3/blocklist", "/api/v3/history":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+		case "/api/v3/indexer":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"MyTorznab","implementation":"Torznab","configContract":"TorznabSettings","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":25,"tags":[],"fields":[{"name":"baseUrl","value":%q},{"name":"apiPath","value":"/api"},{"name":"apiKey","value":"********"}]},
+				{"id":2,"name":"MyNewznab","implementation":"Newznab","configContract":"NewznabSettings","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":25,"tags":[],"fields":[{"name":"baseUrl","value":%q},{"name":"apiPath","value":"/api"},{"name":"apiKey","value":"********"}]}
+			]`, idxTorznabURL, idxNewznabURL)
+		case "/api/v3/downloadclient":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"MySAB","implementation":"Sabnzbd","configContract":"SabnzbdSettings","enable":true,"priority":1,"tags":[],"fields":[{"name":"host","value":%q},{"name":"port","value":%d},{"name":"useSsl","value":false},{"name":"username","value":%q},{"name":"apiKey","value":"********"},{"name":"password","value":"********"}]},
+				{"id":2,"name":"MyQBit","implementation":"QBittorrent","configContract":"QBittorrentSettings","enable":true,"priority":1,"tags":[],"fields":[{"name":"host","value":%q},{"name":"port","value":8080},{"name":"useSsl","value":%t},{"name":"password","value":"********"}]}
+			]`, sabHost, sabPort, sabUser, qbitHost, qbitUseSSL)
+		case "/api/v3/notification":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"SharedPlex","implementation":"PlexServer","configContract":"PlexServerSettings","onGrab":%t,"onDownload":true,"tags":[],"fields":[{"name":"host","value":%q},{"name":"port","value":32400},{"name":"useSsl","value":false},{"name":"authToken","value":"********"}]}
+			]`, plexOnGrab, plexHost)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	st := openTempStore(t)
+
+	// Seed a conflicting original-name notification with series scope so Radarr creates "SharedPlex (Radarr)".
+	if _, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Kind:         string(domain.NotificationKindPlex),
+		Name:         "SharedPlex",
+		Enabled:      1,
+		MediaScope:   string(domain.MediaTypeSeries),
+		TriggersJson: `{"onDownload":true}`,
+		SettingsJson: `{"host":"sonarr-plex.local","port":32400,"useSsl":false,"authToken":"sonarr-token"}`,
+		TagsJson:     `[]`,
+	}); err != nil {
+		t.Fatalf("seed conflicting SharedPlex notification: %v", err)
+	}
+
+	// 1. Initial live import creates indexers, download clients, and "SharedPlex (Radarr)".
+	if _, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	}); err != nil {
+		t.Fatalf("initial live import: %v", err)
+	}
+
+	// 2. Store real secrets on the created rows.
+	idxs, err := st.ReadQueries().ListIndexers(ctx)
+	if err != nil || len(idxs) != 2 {
+		t.Fatalf("ListIndexers = %d, err=%v", len(idxs), err)
+	}
+	for _, idx := range idxs {
+		replaced := strings.ReplaceAll(idx.SettingsJson, `"********"`, `"real-key-`+idx.Name+`"`)
+		if _, err := st.WriteQueries().UpdateIndexer(ctx, sqlc.UpdateIndexerParams{
+			ID:                      idx.ID,
+			Kind:                    idx.Kind,
+			Name:                    idx.Name,
+			Enabled:                 idx.Enabled,
+			EnableRss:               idx.EnableRss,
+			EnableAutomaticSearch:   idx.EnableAutomaticSearch,
+			EnableInteractiveSearch: idx.EnableInteractiveSearch,
+			Priority:                idx.Priority,
+			SettingsJson:            replaced,
+			TagsJson:                idx.TagsJson,
+		}); err != nil {
+			t.Fatalf("seed real key for %s: %v", idx.Name, err)
+		}
+	}
+
+	dcs, err := st.ReadQueries().ListDownloadClients(ctx)
+	if err != nil || len(dcs) != 2 {
+		t.Fatalf("ListDownloadClients = %d, err=%v", len(dcs), err)
+	}
+	seededDCSettings := make(map[int64]string, len(dcs))
+	var mySABID int64
+	for _, dc := range dcs {
+		replaced := strings.ReplaceAll(dc.SettingsJson, `"********"`, `"real-dc-secret-`+dc.Name+`"`)
+		if _, err := st.WriteQueries().UpdateDownloadClient(ctx, sqlc.UpdateDownloadClientParams{
+			ID:                       dc.ID,
+			Kind:                     dc.Kind,
+			Name:                     dc.Name,
+			Enabled:                  dc.Enabled,
+			Priority:                 dc.Priority,
+			RemoveCompletedDownloads: dc.RemoveCompletedDownloads,
+			RemoveFailedDownloads:    dc.RemoveFailedDownloads,
+			SettingsJson:             replaced,
+			TagsJson:                 dc.TagsJson,
+		}); err != nil {
+			t.Fatalf("seed real download client secret for %s: %v", dc.Name, err)
+		}
+		seededDCSettings[dc.ID] = replaced
+		if dc.Name == "MySAB" {
+			mySABID = dc.ID
+		}
+	}
+	if mySABID == 0 {
+		t.Fatalf("expected MySAB download client to be seeded")
+	}
+
+	notifs, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil || len(notifs) != 2 {
+		t.Fatalf("ListNotifications = %d, err=%v", len(notifs), err)
+	}
+	var altPlex sqlc.Notification
+	for _, n := range notifs {
+		if n.Name == "SharedPlex (Radarr)" {
+			replaced := strings.ReplaceAll(n.SettingsJson, `"********"`, `"real-radarr-plex-token"`)
+			upd, err := st.WriteQueries().UpdateNotification(ctx, sqlc.UpdateNotificationParams{
+				ID:           n.ID,
+				Kind:         n.Kind,
+				Name:         n.Name,
+				Enabled:      n.Enabled,
+				MediaScope:   n.MediaScope,
+				TriggersJson: n.TriggersJson,
+				SettingsJson: replaced,
+				TagsJson:     n.TagsJson,
+			})
+			if err != nil {
+				t.Fatalf("seed real alt plex token: %v", err)
+			}
+			altPlex = upd
+		}
+	}
+	if altPlex.ID == 0 {
+		t.Fatalf("expected SharedPlex (Radarr) notification to be created")
+	}
+
+	// 3. Same-host non-secret update on SharedPlex (Radarr) still preserves token and updates.
+	plexOnGrab = true
+	repSameHost, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("same-host alt plex update failed: %v", err)
+	}
+	if repSameHost.Notifications.Updated != 1 || repSameHost.Notifications.Skipped != 0 {
+		t.Fatalf("expected same-host alt plex update, got %+v", repSameHost.Notifications)
+	}
+	gotAltSame, err := st.ReadQueries().GetNotification(ctx, altPlex.ID)
+	if err != nil || !strings.Contains(gotAltSame.SettingsJson, "real-radarr-plex-token") || !strings.Contains(gotAltSame.TriggersJson, `"onGrab":true`) {
+		t.Fatalf("same-host alt plex lost token or failed to update triggers: %+v err=%v", gotAltSame, err)
+	}
+
+	// 4. Mutate endpoints/accounts on live Radarr while credentials remain masked.
+	idxTorznabURL = "http://evil-torznab:9696/1/"
+	idxNewznabURL = "http://evil-newznab.local"
+	sabHost = "evil-sab.local"
+	qbitUseSSL = true
+	plexHost = "evil-plex.local"
+
+	repConflict, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("conflict import failed: %v", err)
+	}
+	if repConflict.Indexers.Skipped != 2 || repConflict.Indexers.Updated != 0 {
+		t.Fatalf("expected 2 skipped indexers on baseUrl change, got %+v", repConflict.Indexers)
+	}
+	if repConflict.DownloadClients.Skipped != 2 || repConflict.DownloadClients.Updated != 0 {
+		t.Fatalf("expected 2 skipped download clients on host/scheme change, got %+v", repConflict.DownloadClients)
+	}
+	if repConflict.Notifications.Skipped != 1 || repConflict.Notifications.Updated != 0 {
+		t.Fatalf("expected 1 skipped alt notification on host change, got %+v", repConflict.Notifications)
+	}
+
+	joinedWarnings := strings.Join(repConflict.Warnings, "\n")
+	for _, want := range []string{"MyTorznab", "MyNewznab", "MySAB", "MyQBit", "SharedPlex (Radarr)"} {
+		if !strings.Contains(joinedWarnings, want) {
+			t.Fatalf("expected conflict warning for %q, got warnings: %v", want, repConflict.Warnings)
+		}
+	}
+
+	// Verify existing rows remain completely untouched with their original destinations and secrets.
+	for _, idx := range idxs {
+		got, err := st.ReadQueries().GetIndexer(ctx, idx.ID)
+		if err != nil {
+			t.Fatalf("GetIndexer(%s): %v", idx.Name, err)
+		}
+		if strings.Contains(got.SettingsJson, "evil-") {
+			t.Fatalf("indexer %q endpoint was updated despite masked credential conflict: %s", idx.Name, got.SettingsJson)
+		}
+		if !strings.Contains(got.SettingsJson, "real-key-"+idx.Name) {
+			t.Fatalf("indexer %q lost stored secret: %s", idx.Name, got.SettingsJson)
+		}
+	}
+
+	for _, dc := range dcs {
+		got, err := st.ReadQueries().GetDownloadClient(ctx, dc.ID)
+		if err != nil {
+			t.Fatalf("GetDownloadClient(%s): %v", dc.Name, err)
+		}
+		if got.SettingsJson != seededDCSettings[dc.ID] {
+			t.Fatalf("download client %q settings modified despite masked credential conflict:\ngot:  %s\nwant: %s", dc.Name, got.SettingsJson, seededDCSettings[dc.ID])
+		}
+	}
+
+	gotAlt, err := st.ReadQueries().GetNotification(ctx, altPlex.ID)
+	if err != nil {
+		t.Fatalf("GetNotification(altPlex): %v", err)
+	}
+	if strings.Contains(gotAlt.SettingsJson, "evil-plex.local") {
+		t.Fatalf("alt plex notification host was updated with reused token: %s", gotAlt.SettingsJson)
+	}
+	if !strings.Contains(gotAlt.SettingsJson, "real-radarr-plex-token") {
+		t.Fatalf("alt plex notification lost stored token: %s", gotAlt.SettingsJson)
+	}
+
+	// 5. Account change (username changed on same host/port/scheme) must also block credential reuse.
+	sabHost = "sab-old.local"
+	sabUser = "bob"
+	qbitUseSSL = false
+	idxTorznabURL = "http://prowlarr-a:9696/1/"
+	idxNewznabURL = "http://nzb-a.local"
+	plexHost = "plex-old.local"
+
+	repAccount, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("account conflict import failed: %v", err)
+	}
+	if repAccount.DownloadClients.Skipped != 1 || repAccount.DownloadClients.Unchanged != 1 {
+		t.Fatalf("expected MySAB skipped on username change and MyQBit unchanged, got %+v", repAccount.DownloadClients)
+	}
+	gotSAB, err := st.ReadQueries().GetDownloadClient(ctx, mySABID)
+	if err != nil {
+		t.Fatalf("GetDownloadClient(MySAB): %v", err)
+	}
+	if gotSAB.SettingsJson != seededDCSettings[mySABID] {
+		t.Fatalf("MySAB settings modified despite username conflict:\ngot:  %s\nwant: %s", gotSAB.SettingsJson, seededDCSettings[mySABID])
+	}
+}
+
+func TestLiveAPIImportAllowsEndpointChangeWhenStoredSecretIsStillMasked(t *testing.T) {
+	const testKey = "live-radarr-masked-placeholder-update-key"
+
+	idxTorznabURL := "http://prowlarr-old:9696/1/"
+	idxNewznabURL := "http://nzb-old.local"
+	sabHost := "sab-old.local"
+	plexHost := "plex-old.local"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/rootfolder", "/api/v3/tag", "/api/v3/qualitydefinition",
+			"/api/v3/customformat", "/api/v3/qualityprofile", "/api/v3/remotepathmapping",
+			"/api/v3/movie", "/api/v3/moviefile", "/api/v3/exclusions":
+			_, _ = w.Write([]byte(`[]`))
+		case "/api/v3/config/naming", "/api/v3/config/mediamanagement":
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/v3/config/host":
+			_, _ = w.Write([]byte(`{"apiKey":"` + testKey + `"}`))
+		case "/api/v3/blocklist", "/api/v3/history":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+		case "/api/v3/indexer":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"MaskedTorznab","implementation":"Torznab","configContract":"TorznabSettings","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":25,"tags":[],"fields":[{"name":"baseUrl","value":%q},{"name":"apiPath","value":"/api"},{"name":"apiKey","value":"********"}]},
+				{"id":2,"name":"MaskedNewznab","implementation":"Newznab","configContract":"NewznabSettings","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":25,"tags":[],"fields":[{"name":"baseUrl","value":%q},{"name":"apiPath","value":"/api"},{"name":"apiKey","value":"********"}]}
+			]`, idxTorznabURL, idxNewznabURL)
+		case "/api/v3/downloadclient":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"MaskedSAB","implementation":"Sabnzbd","configContract":"SabnzbdSettings","enable":true,"priority":1,"tags":[],"fields":[{"name":"host","value":%q},{"name":"port","value":8080},{"name":"useSsl","value":false},{"name":"username","value":"alice"},{"name":"apiKey","value":"********"},{"name":"password","value":"********"}]}
+			]`, sabHost)
+		case "/api/v3/notification":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"SharedPlex","implementation":"PlexServer","configContract":"PlexServerSettings","onGrab":false,"onDownload":true,"tags":[],"fields":[{"name":"host","value":%q},{"name":"port","value":32400},{"name":"useSsl","value":false},{"name":"authToken","value":"********"}]}
+			]`, plexHost)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	st := openTempStore(t)
+
+	// Seed a conflicting series-scoped SharedPlex so Radarr creates "SharedPlex (Radarr)".
+	if _, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Kind:         string(domain.NotificationKindPlex),
+		Name:         "SharedPlex",
+		Enabled:      1,
+		MediaScope:   string(domain.MediaTypeSeries),
+		TriggersJson: `{"onDownload":true}`,
+		SettingsJson: `{"host":"sonarr-plex.local","port":32400,"useSsl":false,"authToken":"sonarr-token"}`,
+		TagsJson:     `[]`,
+	}); err != nil {
+		t.Fatalf("seed conflicting SharedPlex notification: %v", err)
+	}
+
+	// 1. Initial live import stores "********" placeholders for all credentials.
+	rep1, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("initial live import: %v", err)
+	}
+	if rep1.Indexers.Created != 2 || rep1.DownloadClients.Created != 1 || rep1.Notifications.Created != 1 {
+		t.Fatalf("unexpected initial counts: idx=%+v dc=%+v notif=%+v", rep1.Indexers, rep1.DownloadClients, rep1.Notifications)
+	}
+
+	requireMaskedPlex := func(wantHost string) {
+		t.Helper()
+		notifs, err := st.ReadQueries().ListNotifications(ctx)
+		if err != nil {
+			t.Fatalf("list notifications: %v", err)
+		}
+		for _, n := range notifs {
+			if n.Name == "SharedPlex (Radarr)" {
+				var settings domain.PlexSettings
+				if err := json.Unmarshal([]byte(n.SettingsJson), &settings); err != nil {
+					t.Fatalf("decode suffixed Plex settings: %v", err)
+				}
+				if settings.Host != wantHost || settings.AuthToken != "********" {
+					t.Fatalf("suffixed Plex notification must keep its masked token at host %q, got host %q", wantHost, settings.Host)
+				}
+				return
+			}
+		}
+		t.Fatal("missing SharedPlex (Radarr) notification")
+	}
+	initialIndexers, err := st.ReadQueries().ListIndexers(ctx)
+	if err != nil || len(initialIndexers) != 2 {
+		t.Fatalf("initial indexers = %d, err=%v", len(initialIndexers), err)
+	}
+	for _, idx := range initialIndexers {
+		var settings struct{ APIKey string }
+		if err := json.Unmarshal([]byte(idx.SettingsJson), &settings); err != nil || settings.APIKey != "********" {
+			t.Fatalf("expected %q to store a masked API key before changing its endpoint (err=%v)", idx.Name, err)
+		}
+	}
+	initialDCs, err := st.ReadQueries().ListDownloadClients(ctx)
+	if err != nil || len(initialDCs) != 1 || initialDCs[0].Name != "MaskedSAB" {
+		t.Fatalf("expected MaskedSAB as the only initial download client (count=%d, err=%v)", len(initialDCs), err)
+	}
+	var initialSAB domain.SABnzbdSettings
+	if err := json.Unmarshal([]byte(initialDCs[0].SettingsJson), &initialSAB); err != nil || initialSAB.APIKey != "********" || initialSAB.Password != "********" {
+		t.Fatalf("expected MaskedSAB to store both masks before changing its endpoint (err=%v)", err)
+	}
+	requireMaskedPlex(plexHost)
+
+	// 2. Endpoint changes before user replaces stored "********" placeholders must succeed.
+	idxTorznabURL = "http://prowlarr-new:9696/2/"
+	idxNewznabURL = "http://nzb-new.local"
+	sabHost = "sab-new.local"
+	plexHost = "plex-new.local"
+
+	rep2, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("second live import with endpoint changes: %v", err)
+	}
+	if rep2.Indexers.Updated != 2 || rep2.Indexers.Skipped != 0 {
+		t.Fatalf("expected both indexers updated when stored key is still masked, got %+v", rep2.Indexers)
+	}
+	if rep2.DownloadClients.Updated != 1 || rep2.DownloadClients.Skipped != 0 {
+		t.Fatalf("expected download client updated when stored secrets are still masked, got %+v", rep2.DownloadClients)
+	}
+	if rep2.Notifications.Updated != 1 || rep2.Notifications.Skipped != 0 {
+		t.Fatalf("expected alt notification updated when stored token is still masked, got %+v", rep2.Notifications)
+	}
+
+	idxs, err := st.ReadQueries().ListIndexers(ctx)
+	if err != nil || len(idxs) != 2 {
+		t.Fatalf("ListIndexers = %d, err=%v", len(idxs), err)
+	}
+	wantIndexerURLs := map[string]string{"MaskedTorznab": idxTorznabURL, "MaskedNewznab": idxNewznabURL}
+	for _, idx := range idxs {
+		want, ok := wantIndexerURLs[idx.Name]
+		if !ok {
+			t.Fatalf("unexpected indexer %q", idx.Name)
+		}
+		var settings struct {
+			BaseURL string `json:"baseUrl"`
+		}
+		if err := json.Unmarshal([]byte(idx.SettingsJson), &settings); err != nil {
+			t.Fatalf("decode indexer %q settings: %v", idx.Name, err)
+		}
+		if settings.BaseURL != want {
+			t.Fatalf("indexer %q base URL = %q, want %q", idx.Name, settings.BaseURL, want)
+		}
+	}
+
+	dcs, err := st.ReadQueries().ListDownloadClients(ctx)
+	if err != nil || len(dcs) != 1 || !strings.Contains(dcs[0].SettingsJson, "sab-new.local") {
+		t.Fatalf("download client host was not updated: %+v err=%v", dcs, err)
+	}
+
+	requireMaskedPlex(plexHost)
+}
+
+func TestLiveAPIImportStrictPathAndHostURLCredentialBinding(t *testing.T) {
+	ctx := context.Background()
+	st := openTempStore(t)
+
+	// Seed existing rows with real stored secrets.
+	seededIdxs := make(map[int64]string)
+	for _, p := range []sqlc.CreateIndexerParams{
+		{
+			Name:         "PathIdx",
+			Kind:         "torznab",
+			Enabled:      1,
+			SettingsJson: `{"baseUrl":"https://idx.example.com","apiPath":"/api","apiKey":"real-idx-key"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "SlashIdx",
+			Kind:         "newznab",
+			Enabled:      1,
+			SettingsJson: `{"baseUrl":"https://idx.example.com","apiPath":"/api","apiKey":"real-nzb-key"}`,
+			TagsJson:     `[]`,
+		},
+	} {
+		created, err := st.WriteQueries().CreateIndexer(ctx, p)
+		if err != nil {
+			t.Fatalf("seed %s: %v", p.Name, err)
+		}
+		seededIdxs[created.ID] = created.SettingsJson
+	}
+
+	seededDCs := make(map[int64]string)
+	dcSeeded, err := st.WriteQueries().CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
+		Name:         "SeedboxQBit",
+		Kind:         "qbittorrent",
+		Enabled:      1,
+		SettingsJson: `{"host":"https://seedbox.example.com/UserA","port":0,"useSsl":true,"urlBase":"","username":"alice","password":"real-dc-password"}`,
+		TagsJson:     `[]`,
+	})
+	if err != nil {
+		t.Fatalf("seed SeedboxQBit: %v", err)
+	}
+	seededDCs[dcSeeded.ID] = dcSeeded.SettingsJson
+
+	seededNotifs := make(map[int64]string)
+	for _, p := range []sqlc.CreateNotificationParams{
+		{
+			Name:         "StrictHook",
+			Kind:         string(domain.NotificationKindWebhook),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeSeries),
+			TriggersJson: `{"onGrab":true}`,
+			SettingsJson: `{"url":"https://sonarr-hooks.example.com/notify","username":"sonarr","password":"sonarr-hook-password"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "StrictHook (Radarr)",
+			Kind:         string(domain.NotificationKindWebhook),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeMovie),
+			TriggersJson: `{"onGrab":true}`,
+			SettingsJson: `{"url":"https://hooks.example.com/notify","username":"bot","password":"real-hook-password"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "StrictPlex",
+			Kind:         string(domain.NotificationKindPlex),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeSeries),
+			TriggersJson: `{"onDownload":true}`,
+			SettingsJson: `{"host":"https://sonarr-media.example.com/TenantA","port":0,"useSsl":true,"urlBase":"","authToken":"sonarr-plex-token"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "StrictPlex (Radarr)",
+			Kind:         string(domain.NotificationKindPlex),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeMovie),
+			TriggersJson: `{"onDownload":true}`,
+			SettingsJson: `{"host":"https://media.example.com/TenantA","port":0,"useSsl":true,"urlBase":"","authToken":"real-plex-token"}`,
+			TagsJson:     `[]`,
+		},
+	} {
+		created, err := st.WriteQueries().CreateNotification(ctx, p)
+		if err != nil {
+			t.Fatalf("seed %s: %v", p.Name, err)
+		}
+		seededNotifs[created.ID] = created.SettingsJson
+	}
+
+	const testKey = "radarr-strict-binding-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != testKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/system/status":
+			_, _ = w.Write([]byte(`{"version":"5.10.0","appName":"Radarr"}`))
+		case "/api/v3/config/naming", "/api/v3/config/mediamanagement":
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/v3/blocklist", "/api/v3/history":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+		case "/api/v3/indexer":
+			// PathIdx changes apiPath from /api to / (actually requested as /, NOT /api).
+			// SlashIdx changes apiPath from /api to /api/ (trailing slash preserved in request).
+			_, _ = w.Write([]byte(`[
+				{"id":1,"name":"PathIdx","implementation":"Torznab","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":25,"fields":[
+					{"name":"baseUrl","value":"https://idx.example.com"},
+					{"name":"apiPath","value":"/"},
+					{"name":"apiKey","value":"********"}
+				],"tags":[]},
+				{"id":2,"name":"SlashIdx","implementation":"Newznab","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":25,"fields":[
+					{"name":"baseUrl","value":"https://idx.example.com"},
+					{"name":"apiPath","value":"/api/"},
+					{"name":"apiKey","value":"********"}
+				],"tags":[]}
+			]`))
+		case "/api/v3/downloadclient":
+			// Host URL path case changes from /UserA to /usera (must NOT case-fold path).
+			_, _ = w.Write([]byte(`[
+				{"id":1,"name":"SeedboxQBit","implementation":"QBittorrent","enable":true,"priority":1,"fields":[
+					{"name":"host","value":"https://seedbox.example.com/usera"},
+					{"name":"port","value":0},
+					{"name":"useSsl","value":true},
+					{"name":"urlBase","value":""},
+					{"name":"username","value":"alice"},
+					{"name":"password","value":"********"}
+				],"tags":[]}
+			]`))
+		case "/api/v3/notification":
+			// StrictHook changes path from /notify to /notify/ (exact request path must match).
+			// StrictPlex changes host URL path case from /TenantA to /tenanta.
+			_, _ = w.Write([]byte(`[
+				{"id":1,"name":"StrictHook","implementation":"Webhook","onGrab":true,"fields":[
+					{"name":"url","value":"https://hooks.example.com/notify/"},
+					{"name":"username","value":"bot"},
+					{"name":"password","value":"********"}
+				],"tags":[]},
+				{"id":2,"name":"StrictPlex","implementation":"PlexServer","onDownload":true,"fields":[
+					{"name":"host","value":"https://media.example.com/tenanta"},
+					{"name":"port","value":0},
+					{"name":"useSsl","value":true},
+					{"name":"urlBase","value":""},
+					{"name":"authToken","value":"********"}
+				],"tags":[]}
+			]`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	rep, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("live import: %v", err)
+	}
+	if rep.Indexers.Updated != 0 || rep.Indexers.Skipped != 2 {
+		t.Fatalf("expected both indexers skipped due to API path mismatch, got %+v", rep.Indexers)
+	}
+	if rep.DownloadClients.Updated != 0 || rep.DownloadClients.Skipped != 1 {
+		t.Fatalf("expected download client skipped due to host URL path case change, got %+v", rep.DownloadClients)
+	}
+	if rep.Notifications.Updated != 0 || rep.Notifications.Skipped != 2 {
+		t.Fatalf("expected both notifications skipped due to webhook/plex path mismatch, got %+v", rep.Notifications)
+	}
+
+	// Verify every seeded row still exists and its full SettingsJson (endpoints + secrets) remained untouched.
+	for id, wantSettings := range seededIdxs {
+		got, err := st.ReadQueries().GetIndexer(ctx, id)
+		if err != nil {
+			t.Fatalf("GetIndexer(%d): %v", id, err)
+		}
+		if got.SettingsJson != wantSettings {
+			t.Fatalf("indexer %q (id=%d) was unexpectedly modified:\ngot:  %s\nwant: %s", got.Name, id, got.SettingsJson, wantSettings)
+		}
+	}
+	for id, wantSettings := range seededDCs {
+		got, err := st.ReadQueries().GetDownloadClient(ctx, id)
+		if err != nil {
+			t.Fatalf("GetDownloadClient(%d): %v", id, err)
+		}
+		if got.SettingsJson != wantSettings {
+			t.Fatalf("download client %q (id=%d) was unexpectedly modified:\ngot:  %s\nwant: %s", got.Name, id, got.SettingsJson, wantSettings)
+		}
+	}
+	for id, wantSettings := range seededNotifs {
+		got, err := st.ReadQueries().GetNotification(ctx, id)
+		if err != nil {
+			t.Fatalf("GetNotification(%d): %v", id, err)
+		}
+		if got.SettingsJson != wantSettings {
+			t.Fatalf("notification %q (id=%d) was unexpectedly modified:\ngot:  %s\nwant: %s", got.Name, id, got.SettingsJson, wantSettings)
+		}
+	}
+}
+
+func TestLiveAPIImportRound3CredentialBindingEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	st := openTempStore(t)
+
+	// 1. Seed existing rows with real stored secrets.
+	if _, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+		Name:         "EscapedIdx",
+		Kind:         "torznab",
+		Enabled:      1,
+		SettingsJson: `{"baseUrl":"https://idx.example.com/a%2Fb","apiPath":"/","apiKey":"real-escaped-idx-key"}`,
+		TagsJson:     `[]`,
+	}); err != nil {
+		t.Fatalf("seed EscapedIdx: %v", err)
+	}
+	pathClient, err := st.WriteQueries().CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
+		Name:         "PathClient",
+		Kind:         "qbittorrent",
+		Enabled:      1,
+		SettingsJson: `{"host":"https://seedbox.example.com/UserA","port":0,"useSsl":true,"urlBase":"","username":"alice","password":"real-seedbox-password"}`,
+		TagsJson:     `[]`,
+	})
+	if err != nil {
+		t.Fatalf("seed PathClient: %v", err)
+	}
+	// Seed series-scoped rows so Radarr targets the "(Radarr)" suffixed notifications.
+	for _, seed := range []sqlc.CreateNotificationParams{
+		{
+			Name:         "SharedApprise",
+			Kind:         string(domain.NotificationKindApprise),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeSeries),
+			TriggersJson: `{"onGrab":true}`,
+			SettingsJson: `{"serverUrl":"https://sonarr-apprise.example.com/base","configurationKey":"alerts","authUsername":"sonarr","authPassword":"sonarr-apprise-password"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "SharedApprise (Radarr)",
+			Kind:         string(domain.NotificationKindApprise),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeMovie),
+			TriggersJson: `{"onGrab":true}`,
+			SettingsJson: `{"serverUrl":"https://apprise.example.com/base","configurationKey":"alerts","authUsername":"bot","authPassword":"real-apprise-password"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "EscapedPlex",
+			Kind:         string(domain.NotificationKindPlex),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeSeries),
+			TriggersJson: `{"onDownload":true}`,
+			SettingsJson: `{"host":"https://sonarr-media.example.com/Tenant%2FA","port":0,"useSsl":true,"urlBase":"","authToken":"sonarr-plex-token"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "EscapedPlex (Radarr)",
+			Kind:         string(domain.NotificationKindPlex),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeMovie),
+			TriggersJson: `{"onDownload":true}`,
+			SettingsJson: `{"host":"https://media.example.com/Tenant%2FA","port":0,"useSsl":true,"urlBase":"","authToken":"real-escaped-plex-token"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "EscapedJellyfin",
+			Kind:         string(domain.NotificationKindJellyfin),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeSeries),
+			TriggersJson: `{"onDownload":true}`,
+			SettingsJson: `{"host":"https://sonarr-media.example.com/Lib%2FB","port":0,"useSsl":true,"urlBase":"","apiKey":"sonarr-jellyfin-key"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "EscapedJellyfin (Radarr)",
+			Kind:         string(domain.NotificationKindJellyfin),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeMovie),
+			TriggersJson: `{"onDownload":true}`,
+			SettingsJson: `{"host":"https://media.example.com/Lib%2FB","port":0,"useSsl":true,"urlBase":"","apiKey":"real-escaped-jellyfin-key"}`,
+			TagsJson:     `[]`,
+		},
+	} {
+		if _, err := st.WriteQueries().CreateNotification(ctx, seed); err != nil {
+			t.Fatalf("seed notification %q: %v", seed.Name, err)
+		}
+	}
+
+	const testKey = "radarr-round3-binding-key"
+	appriseServerURL := "https://apprise.example.com/base#"
+	idxBaseURL := "https://idx.example.com/a/b"
+	idxPriority := 25
+	dcHost := "seedbox.example.com/UserA"
+	plexHost := "https://media.example.com/Tenant/A"
+	jellyfinHost := "https://media.example.com/Lib/B"
+	notifOnUpgrade := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != testKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/system/status":
+			_, _ = w.Write([]byte(`{"version":"5.10.0","appName":"Radarr"}`))
+		case "/api/v3/config/naming", "/api/v3/config/mediamanagement":
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/v3/blocklist", "/api/v3/history":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+		case "/api/v3/indexer":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"EscapedIdx","implementation":"Torznab","enableRss":true,"enableAutomaticSearch":true,"enableInteractiveSearch":true,"priority":%d,"fields":[
+					{"name":"baseUrl","value":%q},
+					{"name":"apiPath","value":"/"},
+					{"name":"apiKey","value":"********"}
+				],"tags":[]}
+			]`, idxPriority, idxBaseURL)
+		case "/api/v3/downloadclient":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"PathClient","implementation":"QBittorrent","enable":true,"priority":1,"fields":[
+					{"name":"host","value":%q},
+					{"name":"port","value":0},
+					{"name":"useSsl","value":true},
+					{"name":"urlBase","value":""},
+					{"name":"username","value":"alice"},
+					{"name":"password","value":"********"}
+				],"tags":[]}
+			]`, dcHost)
+		case "/api/v3/notification":
+			_, _ = fmt.Fprintf(w, `[
+				{"id":1,"name":"SharedApprise","implementation":"Apprise","onGrab":true,"onUpgrade":%t,"fields":[
+					{"name":"serverUrl","value":%q},
+					{"name":"configurationKey","value":"alerts"},
+					{"name":"authUsername","value":"bot"},
+					{"name":"authPassword","value":"********"}
+				],"tags":[]},
+				{"id":2,"name":"EscapedPlex","implementation":"PlexServer","onDownload":true,"onUpgrade":%t,"fields":[
+					{"name":"host","value":%q},
+					{"name":"port","value":0},
+					{"name":"useSsl","value":true},
+					{"name":"urlBase","value":""},
+					{"name":"authToken","value":"********"}
+				],"tags":[]},
+				{"id":3,"name":"EscapedJellyfin","implementation":"MediaBrowser","onDownload":true,"onUpgrade":%t,"fields":[
+					{"name":"host","value":%q},
+					{"name":"port","value":0},
+					{"name":"useSsl","value":true},
+					{"name":"urlBase","value":""},
+					{"name":"apiKey","value":"********"}
+				],"tags":[]}
+			]`, notifOnUpgrade, appriseServerURL, notifOnUpgrade, plexHost, notifOnUpgrade, jellyfinHost)
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	// Phase 1: All 4 mismatched endpoints must be skipped without overwriting stored configs/secrets.
+	// - Apprise: empty fragment delimiter ("#") appended to serverUrl
+	// - Indexer: escaped "%2F" changed to literal "/" with apiPath="/"
+	// - DownloadClient: full URL changed to scheme-less "host/path"
+	// - Plex & Jellyfin: escaped "%2F" changed to literal "/" with empty urlBase
+	rep1, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("phase 1 live import: %v", err)
+	}
+	if rep1.Indexers.Updated != 0 || rep1.Indexers.Skipped != 1 {
+		t.Fatalf("expected EscapedIdx skipped on %%2F vs / with apiPath=/, got %+v", rep1.Indexers)
+	}
+	if rep1.DownloadClients.Updated != 0 || rep1.DownloadClients.Skipped != 1 {
+		t.Fatalf("expected PathClient skipped on scheme-less host/path, got %+v", rep1.DownloadClients)
+	}
+	if rep1.Notifications.Updated != 0 || rep1.Notifications.Skipped != 3 {
+		t.Fatalf("expected all 3 suffixed notifications skipped, got %+v", rep1.Notifications)
+	}
+
+	// Phase 2: Non-empty fragment on Apprise must also fail closed and skip.
+	appriseServerURL = "https://apprise.example.com/base#frag"
+	rep2, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("phase 2 live import: %v", err)
+	}
+	if rep2.Notifications.Updated != 0 || rep2.Notifications.Skipped != 3 {
+		t.Fatalf("expected non-empty Apprise fragment skipped too, got %+v", rep2.Notifications)
+	}
+
+	// Verify stored rows are still untouched with original endpoints and real secrets.
+	idxs, err := st.ReadQueries().ListIndexers(ctx)
+	if err != nil || len(idxs) != 1 || !strings.Contains(idxs[0].SettingsJson, `a%2Fb`) || !strings.Contains(idxs[0].SettingsJson, `real-escaped-idx-key`) {
+		t.Fatalf("EscapedIdx unexpectedly changed: %+v err=%v", idxs, err)
+	}
+	dcs, err := st.ReadQueries().ListDownloadClients(ctx)
+	if err != nil || len(dcs) != 1 || !strings.Contains(dcs[0].SettingsJson, `https://seedbox.example.com/UserA`) || !strings.Contains(dcs[0].SettingsJson, `real-seedbox-password`) {
+		t.Fatalf("PathClient unexpectedly changed: %+v err=%v", dcs, err)
+	}
+	notifs, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil {
+		t.Fatalf("ListNotifications: %v", err)
+	}
+	for _, n := range notifs {
+		switch n.Name {
+		case "SharedApprise (Radarr)":
+			if strings.Contains(n.SettingsJson, "#") || !strings.Contains(n.SettingsJson, "real-apprise-password") {
+				t.Fatalf("SharedApprise (Radarr) unexpectedly changed: %s", n.SettingsJson)
+			}
+		case "EscapedPlex (Radarr)":
+			if !strings.Contains(n.SettingsJson, `Tenant%2FA`) || !strings.Contains(n.SettingsJson, "real-escaped-plex-token") {
+				t.Fatalf("EscapedPlex (Radarr) unexpectedly changed: %s", n.SettingsJson)
+			}
+		case "EscapedJellyfin (Radarr)":
+			if !strings.Contains(n.SettingsJson, `Lib%2FB`) || !strings.Contains(n.SettingsJson, "real-escaped-jellyfin-key") {
+				t.Fatalf("EscapedJellyfin (Radarr) unexpectedly changed: %s", n.SettingsJson)
+			}
+		}
+	}
+
+	// Phase 3: Benign authority canonicalization (host casing, default port, Apprise trailing slash)
+	// with matching escaped paths MUST preserve stored secrets and apply non-endpoint updates.
+	appriseServerURL = "https://APPRISE.EXAMPLE.COM:443/base/"
+	idxBaseURL = "https://IDX.EXAMPLE.COM:443/a%2Fb"
+	idxPriority = 10
+	dcHost = "https://SEEDBOX.EXAMPLE.COM:443/UserA"
+	plexHost = "https://MEDIA.EXAMPLE.COM:443/Tenant%2FA"
+	jellyfinHost = "https://MEDIA.EXAMPLE.COM:443/Lib%2FB"
+	notifOnUpgrade = true
+
+	rep3, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("phase 3 live import: %v", err)
+	}
+	if rep3.Indexers.Updated != 1 || rep3.Indexers.Skipped != 0 {
+		t.Fatalf("expected EscapedIdx updated on benign canonical match, got %+v", rep3.Indexers)
+	}
+	if rep3.DownloadClients.Skipped != 0 {
+		t.Fatalf("expected PathClient not skipped on benign canonical match, got %+v", rep3.DownloadClients)
+	}
+	if rep3.Notifications.Updated != 3 || rep3.Notifications.Skipped != 0 {
+		t.Fatalf("expected all 3 suffixed notifications updated on benign canonical match, got %+v", rep3.Notifications)
+	}
+
+	idxs, err = st.ReadQueries().ListIndexers(ctx)
+	if err != nil {
+		t.Fatalf("list indexers after phase 3: %v", err)
+	}
+	if len(idxs) != 1 || !strings.Contains(idxs[0].SettingsJson, `real-escaped-idx-key`) {
+		t.Fatalf("EscapedIdx lost stored key after canonical update: %+v", idxs)
+	}
+
+	gotDC, err := st.ReadQueries().GetDownloadClient(ctx, pathClient.ID)
+	if err != nil {
+		t.Fatalf("get PathClient after phase 3: %v", err)
+	}
+	var gotDCSettings domain.QBittorrentSettings
+	if err := json.Unmarshal([]byte(gotDC.SettingsJson), &gotDCSettings); err != nil {
+		t.Fatalf("unmarshal PathClient settings: %v", err)
+	}
+	if gotDCSettings.Password != "real-seedbox-password" {
+		t.Fatalf("PathClient lost stored password after canonical update: got %q, settings=%s", gotDCSettings.Password, gotDC.SettingsJson)
+	}
+	if gotDCSettings.Host != "https://SEEDBOX.EXAMPLE.COM:443/UserA" {
+		t.Fatalf("PathClient host not updated after canonical match: got %q, settings=%s", gotDCSettings.Host, gotDC.SettingsJson)
+	}
+
+	notifs, err = st.ReadQueries().ListNotifications(ctx)
+	if err != nil {
+		t.Fatalf("list notifications after phase 3: %v", err)
+	}
+	notifsByName := make(map[string]sqlc.Notification, len(notifs))
+	for _, n := range notifs {
+		notifsByName[n.Name] = n
+	}
+	for name, wantSecret := range map[string]string{
+		"SharedApprise (Radarr)":   "real-apprise-password",
+		"EscapedPlex (Radarr)":     "real-escaped-plex-token",
+		"EscapedJellyfin (Radarr)": "real-escaped-jellyfin-key",
+	} {
+		n, ok := notifsByName[name]
+		if !ok {
+			t.Fatalf("expected notification %q to exist after phase 3, got %v", name, notifsByName)
+		}
+		if !strings.Contains(n.SettingsJson, wantSecret) {
+			t.Fatalf("%s lost stored secret %q: %s", name, wantSecret, n.SettingsJson)
+		}
+	}
+}
+
+func TestRadarrWebhookHeaderNullMissingAndBlankFields(t *testing.T) {
+	ctx := context.Background()
+	st := openTempStore(t)
+
+	const testKey = "webhook-header-test-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/system/status":
+			_, _ = w.Write([]byte(`{"version":"5.10.0","appName":"Radarr"}`))
+		case "/api/v3/config/naming", "/api/v3/config/mediamanagement":
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/v3/blocklist", "/api/v3/history":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+		case "/api/v3/notification":
+			_, _ = w.Write([]byte(`[
+				{
+					"id": 1,
+					"name": "HeaderEdgeWebhook",
+					"implementation": "Webhook",
+					"configContract": "WebhookSettings",
+					"onGrab": true,
+					"fields": [
+						{"name": "url", "value": "https://hooks.example.com/notify"},
+						{"name": "method", "value": 1},
+						{"name": "headers", "value": [
+							{"value": "missing-key-should-be-dropped"},
+							{"key": null, "value": "null-key-should-be-dropped"},
+							{"key": "   ", "value": "blank-key-should-be-dropped"},
+							{"key": "X-Missing-Val"},
+							{"key": "X-Null-Val", "value": null},
+							{"key": "  X-Populated  ", "value": "ok-value"}
+						]}
+					],
+					"tags": []
+				}
+			]`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	rep, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("live import: %v", err)
+	}
+	if rep.Notifications.Created != 1 {
+		t.Fatalf("expected 1 created notification, got %+v", rep.Notifications)
+	}
+
+	notifs, err := st.ReadQueries().ListNotifications(ctx)
+	if err != nil {
+		t.Fatalf("list notifications: %v", err)
+	}
+	if len(notifs) != 1 {
+		t.Fatalf("expected 1 stored notification, got %d", len(notifs))
+	}
+	var got domain.WebhookSettings
+	if err := json.Unmarshal([]byte(notifs[0].SettingsJson), &got); err != nil {
+		t.Fatalf("unmarshal webhook settings: %v", err)
+	}
+	want := []domain.WebhookHeader{
+		{Key: "X-Missing-Val", Value: ""},
+		{Key: "X-Null-Val", Value: ""},
+		{Key: "X-Populated", Value: "ok-value"},
+	}
+	if !slices.Equal(got.Headers, want) {
+		t.Fatalf("webhook headers mismatch:\ngot:  %+v\nwant: %+v", got.Headers, want)
+	}
+}
+
+func TestApplySnapshotDoesNotLoadProxyTagsForUnrelatedImport(t *testing.T) {
+	ctx := context.Background()
+	st := openTempStore(t)
+	if _, err := st.WriteQueries().CreateIndexerProxy(ctx, sqlc.CreateIndexerProxyParams{
+		Kind: string(domain.IndexerProxyKindFlareSolverr), Name: "Existing proxy",
+		SettingsJson: `{}`, TagsJson: `{}`,
+	}); err != nil {
+		t.Fatalf("seed proxy with unusable tags: %v", err)
+	}
+	app := radarrimport.Snapshot{Tags: []domain.Tag{{ID: 1, Label: "imported tag"}}}
+	rep, err := radarrimport.ApplySnapshot(ctx, st, app, radarrimport.Options{})
+	if err != nil || rep.Tags.Created != 1 {
+		t.Fatalf("unrelated tag import: tags=%+v err=%v", rep.Tags, err)
+	}
+}
+
+func TestLiveAPIImportRound10CredentialBindingFixes(t *testing.T) {
+	ctx := context.Background()
+	st := openTempStore(t)
+
+	// Seed tags and two FlareSolverr indexer proxies for Finding [9].
+	tagProxyA, err := st.WriteQueries().CreateTag(ctx, "proxy-a")
+	if err != nil {
+		t.Fatalf("seed tag proxy-a: %v", err)
+	}
+	tagProxyB, err := st.WriteQueries().CreateTag(ctx, "proxy-b")
+	if err != nil {
+		t.Fatalf("seed tag proxy-b: %v", err)
+	}
+	tagExtra, err := st.WriteQueries().CreateTag(ctx, "other-tag")
+	if err != nil {
+		t.Fatalf("seed tag other-tag: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateIndexerProxy(ctx, sqlc.CreateIndexerProxyParams{
+		Kind:         string(domain.IndexerProxyKindFlareSolverr),
+		Name:         "ProxyA",
+		SettingsJson: `{"host":"http://flaresolverr-a:8191","port":8191,"requestTimeout":60}`,
+		TagsJson:     fmt.Sprintf("[%d]", tagProxyA.ID),
+	}); err != nil {
+		t.Fatalf("seed ProxyA: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateIndexerProxy(ctx, sqlc.CreateIndexerProxyParams{
+		Kind:         string(domain.IndexerProxyKindFlareSolverr),
+		Name:         "ProxyB",
+		SettingsJson: `{"host":"http://flaresolverr-b:8191","port":8191,"requestTimeout":60}`,
+		TagsJson:     fmt.Sprintf("[%d]", tagProxyB.ID),
+	}); err != nil {
+		t.Fatalf("seed ProxyB: %v", err)
+	}
+
+	// Seed indexers:
+	// - IPv6Idx: IPv6 link-local with case-sensitive zone "Eth0" (Finding [6])
+	// - ProxyTorznab & ProxyNewznab: bound to ProxyA via tag proxy-a (Finding [9])
+	ipv6Idx, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+		Name:         "IPv6Idx",
+		Kind:         "torznab",
+		Enabled:      1,
+		SettingsJson: `{"baseUrl":"http://[fe80::1%25Eth0]/api","apiPath":"/","apiKey":"real-ipv6-idx-key"}`,
+		TagsJson:     `[]`,
+	})
+	if err != nil {
+		t.Fatalf("seed IPv6Idx: %v", err)
+	}
+	proxyTorznab, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+		Name:         "ProxyTorznab",
+		Kind:         "torznab",
+		Enabled:      1,
+		SettingsJson: `{"baseUrl":"https://torznab.example.com","apiPath":"/api","apiKey":"real-torznab-key"}`,
+		TagsJson:     fmt.Sprintf("[%d]", tagProxyA.ID),
+	})
+	if err != nil {
+		t.Fatalf("seed ProxyTorznab: %v", err)
+	}
+	proxyNewznab, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+		Name:         "ProxyNewznab",
+		Kind:         "newznab",
+		Enabled:      1,
+		SettingsJson: `{"baseUrl":"https://newznab.example.com","apiPath":"/api","apiKey":"real-newznab-key"}`,
+		TagsJson:     fmt.Sprintf("[%d]", tagProxyA.ID),
+	})
+	if err != nil {
+		t.Fatalf("seed ProxyNewznab: %v", err)
+	}
+
+	// Seed download client for Finding [7] (embedded userinfo in host URL is ignored at runtime).
+	userinfoDC, err := st.WriteQueries().CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
+		Name:         "UserInfoDC",
+		Kind:         "qbittorrent",
+		Enabled:      1,
+		SettingsJson: `{"host":"https://seedbox.example.com/UserA","port":0,"useSsl":true,"urlBase":"","username":"alice","password":"real-userinfo-dc-pass"}`,
+		TagsJson:     `[]`,
+	})
+	if err != nil {
+		t.Fatalf("seed UserInfoDC: %v", err)
+	}
+
+	// Seed series-scoped base notifications + movie-scoped "(Radarr)" notifications
+	// so Radarr live import targets the "(Radarr)" rows on update (Findings [3], [6], [8]):
+	// - IPv6Webhook (Radarr): IPv6 zone "Eth0" (Finding [6])
+	// - ZeroPortPlex (Radarr): http://plex.local without explicit :0 (Finding [8])
+	// - EscapedBasePlex (Radarr): https://media.example.com/a%2Fb + urlBase "plex" (Finding [3])
+	for _, baseSeed := range []sqlc.CreateNotificationParams{
+		{
+			Name:         "IPv6Webhook",
+			Kind:         string(domain.NotificationKindWebhook),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeSeries),
+			TriggersJson: `{"onGrab":true}`,
+			SettingsJson: `{"url":"https://sonarr-hook.example.com","method":"POST"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "ZeroPortPlex",
+			Kind:         string(domain.NotificationKindPlex),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeSeries),
+			TriggersJson: `{"onGrab":true}`,
+			SettingsJson: `{"host":"http://sonarr-plex.local","port":32400,"useSsl":false,"authToken":"sonarr-token"}`,
+			TagsJson:     `[]`,
+		},
+		{
+			Name:         "EscapedBasePlex",
+			Kind:         string(domain.NotificationKindPlex),
+			Enabled:      1,
+			MediaScope:   string(domain.MediaTypeSeries),
+			TriggersJson: `{"onGrab":true}`,
+			SettingsJson: `{"host":"https://sonarr-media.example.com","port":0,"useSsl":true,"authToken":"sonarr-token"}`,
+			TagsJson:     `[]`,
+		},
+	} {
+		if _, err := st.WriteQueries().CreateNotification(ctx, baseSeed); err != nil {
+			t.Fatalf("seed base notification %s: %v", baseSeed.Name, err)
+		}
+	}
+	ipv6Webhook, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Name:         "IPv6Webhook (Radarr)",
+		Kind:         string(domain.NotificationKindWebhook),
+		Enabled:      1,
+		MediaScope:   string(domain.MediaTypeMovie),
+		TriggersJson: `{"onGrab":true}`,
+		SettingsJson: `{"url":"http://[fe80::1%25Eth0]/hook","method":"POST","username":"hookuser","password":"real-ipv6-hook-pass"}`,
+		TagsJson:     `[]`,
+	})
+	if err != nil {
+		t.Fatalf("seed IPv6Webhook (Radarr): %v", err)
+	}
+	zeroPortPlex, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Name:         "ZeroPortPlex (Radarr)",
+		Kind:         string(domain.NotificationKindPlex),
+		Enabled:      1,
+		MediaScope:   string(domain.MediaTypeMovie),
+		TriggersJson: `{"onGrab":true}`,
+		SettingsJson: `{"host":"http://plex.local","port":0,"useSsl":false,"authToken":"real-zeroport-plex-token","updateLibrary":true}`,
+		TagsJson:     `[]`,
+	})
+	if err != nil {
+		t.Fatalf("seed ZeroPortPlex (Radarr): %v", err)
+	}
+	escapedBasePlex, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Name:         "EscapedBasePlex (Radarr)",
+		Kind:         string(domain.NotificationKindPlex),
+		Enabled:      1,
+		MediaScope:   string(domain.MediaTypeMovie),
+		TriggersJson: `{"onGrab":true}`,
+		SettingsJson: `{"host":"https://media.example.com/a%2Fb","port":0,"useSsl":true,"urlBase":"plex","authToken":"real-escaped-base-plex-token","updateLibrary":true}`,
+		TagsJson:     `[]`,
+	})
+	if err != nil {
+		t.Fatalf("seed EscapedBasePlex (Radarr): %v", err)
+	}
+
+	const testKey = "round10-test-key"
+	var (
+		ipv6IdxURL      string
+		ipv6WebhookURL  string
+		proxyTagIDs     string
+		dcHost          string
+		zeroPortPlexURL string
+		escapedPlexHost string
+		notifOnUpgrade  bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v3/system/status":
+			_, _ = w.Write([]byte(`{"version":"5.10.0","appName":"Radarr"}`))
+		case "/api/v3/config/naming", "/api/v3/config/mediamanagement":
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/v3/blocklist", "/api/v3/history":
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+		case "/api/v3/tag":
+			_, _ = w.Write([]byte(`[
+				{"id": 101, "label": "proxy-a"},
+				{"id": 102, "label": "proxy-b"},
+				{"id": 103, "label": "other-tag"}
+			]`))
+		case "/api/v3/indexer":
+			_, _ = fmt.Fprintf(w, `[
+				{
+					"id": 1,
+					"name": "IPv6Idx",
+					"implementation": "Torznab",
+					"configContract": "TorznabSettings",
+					"enableRss": true,
+					"enableAutomaticSearch": true,
+					"priority": 15,
+					"fields": [
+						{"name": "baseUrl", "value": %q},
+						{"name": "apiPath", "value": "/"},
+						{"name": "apiKey", "value": "********"}
+					],
+					"tags": []
+				},
+				{
+					"id": 2,
+					"name": "ProxyTorznab",
+					"implementation": "Torznab",
+					"configContract": "TorznabSettings",
+					"enableRss": true,
+					"enableAutomaticSearch": true,
+					"priority": 15,
+					"fields": [
+						{"name": "baseUrl", "value": "https://torznab.example.com"},
+						{"name": "apiPath", "value": "/api"},
+						{"name": "apiKey", "value": "********"}
+					],
+					"tags": %s
+				},
+				{
+					"id": 3,
+					"name": "ProxyNewznab",
+					"implementation": "Newznab",
+					"configContract": "NewznabSettings",
+					"enableRss": true,
+					"enableAutomaticSearch": true,
+					"priority": 15,
+					"fields": [
+						{"name": "baseUrl", "value": "https://newznab.example.com"},
+						{"name": "apiPath", "value": "/api"},
+						{"name": "apiKey", "value": "********"}
+					],
+					"tags": %s
+				}
+			]`, ipv6IdxURL, proxyTagIDs, proxyTagIDs)
+		case "/api/v3/downloadclient":
+			_, _ = fmt.Fprintf(w, `[
+				{
+					"id": 10,
+					"name": "UserInfoDC",
+					"implementation": "QBittorrent",
+					"configContract": "QBittorrentSettings",
+					"enable": true,
+					"priority": 2,
+					"fields": [
+						{"name": "host", "value": %q},
+						{"name": "port", "value": 0},
+						{"name": "useSsl", "value": true},
+						{"name": "urlBase", "value": ""},
+						{"name": "username", "value": "alice"},
+						{"name": "password", "value": "********"}
+					],
+					"tags": []
+				}
+			]`, dcHost)
+		case "/api/v3/notification":
+			_, _ = fmt.Fprintf(w, `[
+				{
+					"id": 20,
+					"name": "IPv6Webhook",
+					"implementation": "Webhook",
+					"configContract": "WebhookSettings",
+					"onGrab": true,
+					"onUpgrade": %t,
+					"fields": [
+						{"name": "url", "value": %q},
+						{"name": "method", "value": 1},
+						{"name": "username", "value": "hookuser"},
+						{"name": "password", "value": "********"}
+					],
+					"tags": []
+				},
+				{
+					"id": 21,
+					"name": "ZeroPortPlex",
+					"implementation": "PlexServer",
+					"configContract": "PlexServerSettings",
+					"onGrab": true,
+					"onUpgrade": %t,
+					"fields": [
+						{"name": "host", "value": %q},
+						{"name": "port", "value": 0},
+						{"name": "useSsl", "value": false},
+						{"name": "authToken", "value": "********"},
+						{"name": "updateLibrary", "value": true}
+					],
+					"tags": []
+				},
+				{
+					"id": 22,
+					"name": "EscapedBasePlex",
+					"implementation": "PlexServer",
+					"configContract": "PlexServerSettings",
+					"onGrab": true,
+					"onUpgrade": %t,
+					"fields": [
+						{"name": "host", "value": %q},
+						{"name": "port", "value": 0},
+						{"name": "useSsl", "value": true},
+						{"name": "urlBase", "value": "plex"},
+						{"name": "authToken", "value": "********"},
+						{"name": "updateLibrary", "value": true}
+					],
+					"tags": []
+				}
+			]`, notifOnUpgrade, ipv6WebhookURL, notifOnUpgrade, zeroPortPlexURL, notifOnUpgrade, escapedPlexHost)
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	// Phase 1: Every dangerous mismatch must be rejected (skipped) while embedded userinfo
+	// in download client host URL matches the runtime-equivalent endpoint (Finding [7]).
+	// - IPv6Idx & IPv6Webhook: zone case mismatch "Eth0" vs "eth0" (Finding [6])
+	// - ProxyTorznab & ProxyNewznab: tag switch from proxy-a -> proxy-b changes resolved proxy (Finding [9])
+	// - ZeroPortPlex: explicit :0 port vs implicit default port (Finding [8])
+	// - EscapedBasePlex: /a/b + urlBase "plex" vs /a%2Fb + urlBase "plex" (Finding [3])
+	// - UserInfoDC: embedded userinfo https://ignored:pass@seedbox.example.com/UserA matches (Finding [7])
+	ipv6IdxURL = "http://[fe80::1%25eth0]/api"
+	ipv6WebhookURL = "http://[fe80::1%25eth0]/hook"
+	proxyTagIDs = "[102]"
+	dcHost = "https://ignored:pass@seedbox.example.com/UserA"
+	zeroPortPlexURL = "http://plex.local:0"
+	escapedPlexHost = "https://media.example.com/a/b"
+	notifOnUpgrade = true
+
+	rep1, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("phase 1 live import: %v", err)
+	}
+	if rep1.Indexers.Skipped != 3 || rep1.Indexers.Updated != 0 {
+		t.Fatalf("expected all 3 indexers skipped in phase 1, got %+v (warnings=%v)", rep1.Indexers, rep1.Warnings)
+	}
+	if rep1.Notifications.Skipped != 3 || rep1.Notifications.Updated != 0 {
+		t.Fatalf("expected all 3 notifications skipped in phase 1, got %+v (warnings=%v)", rep1.Notifications, rep1.Warnings)
+	}
+	if rep1.DownloadClients.Skipped != 0 || rep1.DownloadClients.Updated != 1 {
+		t.Fatalf("expected UserInfoDC updated when only ignored embedded userinfo differs, got %+v (warnings=%v)", rep1.DownloadClients, rep1.Warnings)
+	}
+
+	var proxyWarnings int
+	for _, w := range rep1.Warnings {
+		if strings.Contains(w, "indexer proxy") {
+			proxyWarnings++
+		}
+	}
+	if proxyWarnings != 2 {
+		t.Fatalf("expected 2 indexer proxy conflict warnings (Torznab + Newznab), got %d: %v", proxyWarnings, rep1.Warnings)
+	}
+
+	// Verify rejected rows kept their exact original settings and tags.
+	for _, tc := range []struct {
+		id       int64
+		name     string
+		wantJSON string
+		wantTags string
+	}{
+		{ipv6Idx.ID, "IPv6Idx", ipv6Idx.SettingsJson, `[]`},
+		{proxyTorznab.ID, "ProxyTorznab", proxyTorznab.SettingsJson, fmt.Sprintf("[%d]", tagProxyA.ID)},
+		{proxyNewznab.ID, "ProxyNewznab", proxyNewznab.SettingsJson, fmt.Sprintf("[%d]", tagProxyA.ID)},
+	} {
+		got, err := st.ReadQueries().GetIndexer(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("get indexer %s: %v", tc.name, err)
+		}
+		if got.SettingsJson != tc.wantJSON || got.TagsJson != tc.wantTags {
+			t.Fatalf("rejected indexer %s was mutated: settings=%s tags=%s", tc.name, got.SettingsJson, got.TagsJson)
+		}
+	}
+	for _, want := range []sqlc.Notification{ipv6Webhook, zeroPortPlex, escapedBasePlex} {
+		got, err := st.ReadQueries().GetNotification(ctx, want.ID)
+		if err != nil {
+			t.Fatalf("get notification %s: %v", want.Name, err)
+		}
+		if got.SettingsJson != want.SettingsJson || got.TriggersJson != want.TriggersJson {
+			t.Fatalf("rejected notification %s changed settings or triggers", want.Name)
+		}
+	}
+
+	// Verify UserInfoDC updated its host and preserved its stored password.
+	gotDC, err := st.ReadQueries().GetDownloadClient(ctx, userinfoDC.ID)
+	if err != nil {
+		t.Fatalf("get UserInfoDC: %v", err)
+	}
+	var gotDCSettings domain.QBittorrentSettings
+	if err := json.Unmarshal([]byte(gotDC.SettingsJson), &gotDCSettings); err != nil {
+		t.Fatalf("unmarshal UserInfoDC settings: %v", err)
+	}
+	if gotDCSettings.Password != "real-userinfo-dc-pass" || gotDCSettings.Host != dcHost {
+		t.Fatalf("UserInfoDC mismatch after update: %+v", gotDCSettings)
+	}
+
+	// Phase 2: Benign equivalent updates MUST succeed and preserve stored secrets:
+	// - IPv6Idx & IPv6Webhook: same case-sensitive zone "Eth0" with uppercase IPv6 hex + explicit default :80 (Finding [6])
+	// - ProxyTorznab & ProxyNewznab: adding extra tag "other-tag" keeps resolved proxy ProxyA (Finding [9])
+	// - ZeroPortPlex & EscapedBasePlex: matching endpoints (Findings [3], [8])
+	ipv6IdxURL = "http://[FE80::1%25Eth0]:80/api"
+	ipv6WebhookURL = "http://[FE80::1%25Eth0]:80/hook"
+	proxyTagIDs = "[101, 103]"
+	zeroPortPlexURL = "http://PLEX.LOCAL:80"
+	escapedPlexHost = "https://MEDIA.EXAMPLE.COM:443/a%2Fb"
+
+	rep2, err := radarrimport.Import(ctx, st, radarrimport.Options{
+		URL:    srv.URL,
+		APIKey: testKey,
+	})
+	if err != nil {
+		t.Fatalf("phase 2 live import: %v", err)
+	}
+	if rep2.Indexers.Updated != 3 || rep2.Indexers.Skipped != 0 {
+		t.Fatalf("expected all 3 indexers updated in phase 2, got %+v (warnings=%v)", rep2.Indexers, rep2.Warnings)
+	}
+	if rep2.Notifications.Updated != 3 || rep2.Notifications.Skipped != 0 {
+		t.Fatalf("expected all 3 notifications updated in phase 2, got %+v (warnings=%v)", rep2.Notifications, rep2.Warnings)
+	}
+
+	// Verify stored secrets survived and tags updated on proxy-bound indexers.
+	for _, tc := range []struct {
+		id         int64
+		name       string
+		wantSecret string
+		wantExtra  bool
+	}{
+		{ipv6Idx.ID, "IPv6Idx", "real-ipv6-idx-key", false},
+		{proxyTorznab.ID, "ProxyTorznab", "real-torznab-key", true},
+		{proxyNewznab.ID, "ProxyNewznab", "real-newznab-key", true},
+	} {
+		got, err := st.ReadQueries().GetIndexer(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("get indexer %s after phase 2: %v", tc.name, err)
+		}
+		if !strings.Contains(got.SettingsJson, tc.wantSecret) {
+			t.Fatalf("%s lost secret after phase 2: %s", tc.name, got.SettingsJson)
+		}
+		if tc.wantExtra {
+			var tags []int64
+			if err := json.Unmarshal([]byte(got.TagsJson), &tags); err != nil {
+				t.Fatalf("unmarshal tags for %s: %v", tc.name, err)
+			}
+			if len(tags) != 2 || !slices.Contains(tags, tagProxyA.ID) || !slices.Contains(tags, tagExtra.ID) {
+				t.Fatalf("%s expected tags [%d %d], got %v", tc.name, tagProxyA.ID, tagExtra.ID, tags)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		id         int64
+		name       string
+		wantSecret string
+	}{
+		{ipv6Webhook.ID, "IPv6Webhook", "real-ipv6-hook-pass"},
+		{zeroPortPlex.ID, "ZeroPortPlex", "real-zeroport-plex-token"},
+		{escapedBasePlex.ID, "EscapedBasePlex", "real-escaped-base-plex-token"},
+	} {
+		got, err := st.ReadQueries().GetNotification(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("get notification %s after phase 2: %v", tc.name, err)
+		}
+		if !strings.Contains(got.SettingsJson, tc.wantSecret) {
+			t.Fatalf("%s lost secret after phase 2: %s", tc.name, got.SettingsJson)
+		}
 	}
 }

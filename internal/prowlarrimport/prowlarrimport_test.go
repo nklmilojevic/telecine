@@ -799,3 +799,253 @@ func TestRealProwlarrBackupZipImport(t *testing.T) {
 		t.Fatalf("expected 0 duplicates on 2nd run, got %+v", rep2.Counts)
 	}
 }
+
+func TestReadSQLiteDBSeesUncheckpointedWALWrites(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "prowlarr.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open prowlarr.db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`
+		PRAGMA journal_mode=WAL;
+		PRAGMA wal_autocheckpoint=0;
+		CREATE TABLE Tags (Id INTEGER PRIMARY KEY, Label TEXT NOT NULL);
+		INSERT INTO Tags (Id, Label) VALUES (1, 'checkpointed');
+		PRAGMA wal_checkpoint(TRUNCATE);
+		INSERT INTO Tags (Id, Label) VALUES (2, 'wal-only-tag');
+	`); err != nil {
+		t.Fatalf("seed wal db: %v", err)
+	}
+
+	walInfo, err := os.Stat(dbPath + "-wal")
+	if err != nil {
+		t.Fatalf("stat wal file: %v", err)
+	}
+	if walInfo.Size() == 0 {
+		t.Fatalf("expected non-empty -wal file for regression test")
+	}
+
+	snap, err := prowlarrimport.ReadSQLiteDB(ctx, dbPath, "")
+	if err != nil {
+		t.Fatalf("ReadSQLiteDB with active WAL: %v", err)
+	}
+
+	var labels []string
+	for _, tag := range snap.Tags {
+		labels = append(labels, tag.Label)
+	}
+	if !slices.Contains(labels, "checkpointed") || !slices.Contains(labels, "wal-only-tag") {
+		t.Fatalf("expected both checkpointed and WAL-only tags, got %v", labels)
+	}
+}
+
+func TestReadSQLiteDBOfflineWALWithoutSHMOnReadOnlyAndWritableDirs(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	srcDB := filepath.Join(srcDir, "prowlarr.db")
+
+	db, err := sql.Open("sqlite", srcDB)
+	if err != nil {
+		t.Fatalf("open prowlarr.db: %v", err)
+	}
+	if _, err := db.Exec(`
+		PRAGMA journal_mode=WAL;
+		PRAGMA wal_autocheckpoint=0;
+		CREATE TABLE Tags (Id INTEGER PRIMARY KEY, Label TEXT NOT NULL);
+		INSERT INTO Tags (Id, Label) VALUES (1, 'checkpointed');
+		PRAGMA wal_checkpoint(TRUNCATE);
+		INSERT INTO Tags (Id, Label) VALUES (2, 'wal-only-tag');
+	`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed wal db: %v", err)
+	}
+
+	// Copy only the main DB and -wal (no -shm) while the uncheckpointed WAL exists,
+	// simulating an offline copy from a stopped Prowlarr or snapshot.
+	dbBytes, err := os.ReadFile(srcDB)
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("read src db: %v", err)
+	}
+	walBytes, err := os.ReadFile(srcDB + "-wal")
+	if err != nil || len(walBytes) == 0 {
+		_ = db.Close()
+		t.Fatalf("read non-empty src -wal: len=%d err=%v", len(walBytes), err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close src db: %v", err)
+	}
+
+	t.Run("read-only mount directory without -shm", func(t *testing.T) {
+		roDir := filepath.Join(t.TempDir(), "ro-mount")
+		if err := os.MkdirAll(roDir, 0o755); err != nil {
+			t.Fatalf("mkdir roDir: %v", err)
+		}
+		roDB := filepath.Join(roDir, "prowlarr.db")
+		if err := os.WriteFile(roDB, dbBytes, 0o444); err != nil {
+			t.Fatalf("write ro db: %v", err)
+		}
+		if err := os.WriteFile(roDB+"-wal", walBytes, 0o444); err != nil {
+			t.Fatalf("write ro wal: %v", err)
+		}
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatalf("chmod roDir 0555: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(roDir, 0o755)
+			_ = os.Chmod(roDB, 0o644)
+			_ = os.Chmod(roDB+"-wal", 0o644)
+		})
+
+		if probe, err := os.OpenFile(roDB, os.O_RDWR, 0); err == nil {
+			_ = probe.Close()
+			t.Skip("environment permits opening read-only DB for writing")
+		}
+		if _, err := prowlarrimport.ReadSQLiteDB(ctx, roDB, ""); err == nil || !strings.Contains(err.Error(), "private writable directory") {
+			t.Fatalf("expected actionable error for read-only offline WAL staging, got %v", err)
+		}
+		if _, err := os.Stat(roDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("read-only source received an unexpected -shm sidecar: %v", err)
+		}
+	})
+
+	t.Run("writable source directory receives no -shm sidecar", func(t *testing.T) {
+		wDir := t.TempDir()
+		wDB := filepath.Join(wDir, "prowlarr.db")
+		if err := os.WriteFile(wDB, dbBytes, 0o644); err != nil {
+			t.Fatalf("write wDB: %v", err)
+		}
+		if err := os.WriteFile(wDB+"-wal", walBytes, 0o644); err != nil {
+			t.Fatalf("write wWAL: %v", err)
+		}
+
+		snap, err := prowlarrimport.ReadSQLiteDB(ctx, wDB, "")
+		if err != nil {
+			t.Fatalf("ReadSQLiteDB on writable offline WAL copy failed: %v", err)
+		}
+		var labels []string
+		for _, tag := range snap.Tags {
+			labels = append(labels, tag.Label)
+		}
+		if !slices.Contains(labels, "checkpointed") || !slices.Contains(labels, "wal-only-tag") {
+			t.Fatalf("expected both checkpointed and WAL-only tags, got %v", labels)
+		}
+		if _, err := os.Stat(wDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("ReadSQLiteDB created unexpected -shm sidecar in source directory")
+		}
+	})
+}
+
+func TestWebhookNilHeaderFieldsDoNotBecomeLiteralNil(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "prowlarr.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open prowlarr.db: %v", err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE Notifications (
+			Id INTEGER PRIMARY KEY,
+			Name TEXT NOT NULL,
+			Implementation TEXT NOT NULL,
+			Settings TEXT NOT NULL,
+			ConfigContract TEXT NOT NULL,
+			OnGrab INTEGER NOT NULL DEFAULT 1,
+			OnHealthIssue INTEGER NOT NULL DEFAULT 0,
+			OnHealthRestored INTEGER NOT NULL DEFAULT 0,
+			OnApplicationUpdate INTEGER NOT NULL DEFAULT 0,
+			IncludeHealthWarnings INTEGER NOT NULL DEFAULT 0,
+			Tags TEXT NOT NULL DEFAULT '[]'
+		);
+		INSERT INTO Notifications (Id, Name, Implementation, Settings, ConfigContract, OnGrab)
+		VALUES (1, 'NilHeadersHook', 'Webhook', '{"url":"http://hooks.local/test","method":1,"headers":[{"key":null,"value":"skip-me"},{"value":"missing-key"},{"key":"X-Null-Val","value":null},{"key":"X-Missing-Val"},{"key":"X-Real","value":"ok"}]}', 'WebhookSettings', 1);
+	`); err != nil {
+		t.Fatalf("seed notifications: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	snap, err := prowlarrimport.ReadSQLiteDB(ctx, dbPath, "")
+	if err != nil {
+		t.Fatalf("ReadSQLiteDB: %v", err)
+	}
+	if len(snap.Notifications) != 1 {
+		t.Fatalf("expected 1 notification, got %d", len(snap.Notifications))
+	}
+	ws, ok := snap.Notifications[0].Settings.(domain.WebhookSettings)
+	if !ok {
+		t.Fatalf("expected WebhookSettings, got %T", snap.Notifications[0].Settings)
+	}
+	want := []domain.WebhookHeader{
+		{Key: "X-Null-Val", Value: ""},
+		{Key: "X-Missing-Val", Value: ""},
+		{Key: "X-Real", Value: "ok"},
+	}
+	if !slices.Equal(ws.Headers, want) {
+		t.Fatalf("unexpected webhook headers:\ngot:  %+v\nwant: %+v", ws.Headers, want)
+	}
+}
+
+func TestReadSQLiteDBRejectsActiveExclusiveWALWriterWithoutSHM(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "prowlarr-exclusive-wal.db")
+
+	writer, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open exclusive writer: %v", err)
+	}
+	writer.SetMaxOpenConns(1)
+	defer func() { _ = writer.Close() }()
+
+	if _, err := writer.ExecContext(ctx, `
+		PRAGMA journal_mode=WAL;
+		PRAGMA locking_mode=EXCLUSIVE;
+		PRAGMA wal_autocheckpoint=0;
+		CREATE TABLE Tags (Id INTEGER PRIMARY KEY, Label TEXT NOT NULL);
+		INSERT INTO Tags (Id, Label) VALUES (1, 'checkpointed');
+		PRAGMA wal_checkpoint(TRUNCATE);
+		INSERT INTO Tags (Id, Label) VALUES (2, 'exclusive-wal-only');
+	`); err != nil {
+		t.Fatalf("seed exclusive WAL db: %v", err)
+	}
+
+	walInfo, err := os.Stat(dbPath + "-wal")
+	if err != nil || walInfo.Size() == 0 {
+		t.Fatalf("expected non-empty -wal file under exclusive WAL writer (info=%v err=%v)", walInfo, err)
+	}
+	if _, err := os.Stat(dbPath + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("expected no -shm file under PRAGMA locking_mode=EXCLUSIVE, got err=%v", err)
+	}
+
+	// Missing -shm alone must NOT authorize unlocked staging copies while the writer holds the exclusive lock.
+	if _, err := prowlarrimport.ReadSQLiteDB(ctx, dbPath, ""); err == nil {
+		t.Fatal("expected ReadSQLiteDB to fail while an exclusive-locking WAL writer is active")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "locked") {
+		t.Fatalf("expected lock error while exclusive WAL writer is active, got: %v", err)
+	}
+	if _, err := os.Stat(dbPath + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("ReadSQLiteDB created unexpected -shm sidecar while exclusive writer was active")
+	}
+
+	// Once the exclusive writer closes cleanly, reading succeeds and sees all committed tags.
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close exclusive writer: %v", err)
+	}
+	snap, err := prowlarrimport.ReadSQLiteDB(ctx, dbPath, "")
+	if err != nil {
+		t.Fatalf("ReadSQLiteDB after closing exclusive writer: %v", err)
+	}
+	var labels []string
+	for _, tag := range snap.Tags {
+		labels = append(labels, tag.Label)
+	}
+	if !slices.Contains(labels, "checkpointed") || !slices.Contains(labels, "exclusive-wal-only") {
+		t.Fatalf("expected both tags after writer close, got %v", labels)
+	}
+}

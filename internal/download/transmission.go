@@ -40,14 +40,15 @@ func newTransmissionClient(cfg domain.DownloadClientConfig, s domain.Transmissio
 		cfg:        cfg,
 		settings:   s,
 		categories: newCategoryConfig(s.Category, opts.movieCategory, firstNonEmptyCategory(opts.tvCategory, s.TVCategory)),
-		rpcURL:     buildTransmissionRPCURL(baseURL),
+		rpcURL:     BuildTransmissionRPCURL(baseURL),
 		httpClient: resolveHTTPClient(opts),
 		userAgent:  opts.userAgent,
 		scrubber:   newSecretScrubber(opts.redactor, s.Password),
 	}, nil
 }
 
-func buildTransmissionRPCURL(base *url.URL) string {
+// BuildTransmissionRPCURL resolves a Transmission base URL to its RPC endpoint.
+func BuildTransmissionRPCURL(base *url.URL) string {
 	p := strings.TrimRight(base.Path, "/")
 	switch {
 	case p == "":

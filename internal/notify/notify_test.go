@@ -1202,3 +1202,32 @@ func TestPlexNotifier_LargeLibrarySectionsPayloadOver4KiB(t *testing.T) {
 		t.Fatalf("default 2xx body length = %d, want %d", len(okBody), maxErrorBodyBytes)
 	}
 }
+
+func TestBuildBaseURLPreservesEscapedPathWithURLBase(t *testing.T) {
+	gotEscaped, err := BuildBaseURL("https://server/a%2Fb", 0, true, "plex")
+	if err != nil {
+		t.Fatalf("BuildBaseURL escaped: %v", err)
+	}
+	if gotEscaped != "https://server/a%2Fb/plex" {
+		t.Fatalf("BuildBaseURL escaped = %q, want %q", gotEscaped, "https://server/a%2Fb/plex")
+	}
+
+	gotUnescaped, err := BuildBaseURL("https://server/a/b", 0, true, "plex")
+	if err != nil {
+		t.Fatalf("BuildBaseURL unescaped: %v", err)
+	}
+	if gotUnescaped != "https://server/a/b/plex" {
+		t.Fatalf("BuildBaseURL unescaped = %q, want %q", gotUnescaped, "https://server/a/b/plex")
+	}
+	if gotEscaped == gotUnescaped {
+		t.Fatalf("expected escaped and unescaped host paths with URLBase to remain distinct")
+	}
+
+	gotSpacedBase, err := BuildBaseURL("https://server/a%2Fb/", 0, true, "/my plex/")
+	if err != nil {
+		t.Fatalf("BuildBaseURL spaced urlBase: %v", err)
+	}
+	if gotSpacedBase != "https://server/a%2Fb/my%20plex" {
+		t.Fatalf("BuildBaseURL spaced urlBase = %q, want %q", gotSpacedBase, "https://server/a%2Fb/my%20plex")
+	}
+}

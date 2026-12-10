@@ -2,6 +2,7 @@ package sonarrimport
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +16,14 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationcred"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 )
 
-const maxAPIResponseBytes = 64 << 20 // 64 MiB safety limit per API response
+const (
+	maxAPIResponseBytes = 64 << 20 // 64 MiB safety limit per API response
+	maxSonarrAPIPages   = 500
+)
 
 type apiClient struct {
 	baseURL    string
@@ -30,11 +35,10 @@ type apiClient struct {
 type httpStatusError struct {
 	Path       string
 	StatusCode int
-	Body       string
 }
 
 func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("GET %s returned HTTP %d: %s", e.Path, e.StatusCode, e.Body)
+	return fmt.Sprintf("GET %s returned HTTP %d", e.Path, e.StatusCode)
 }
 
 func isNotFoundError(err error) bool {
@@ -50,30 +54,33 @@ func ReadLiveAPI(
 	httpClient *http.Client,
 	redactor *config.Redactor,
 ) (Snapshot, error) {
+	if redactor != nil {
+		redactor = redactor.Clone()
+		redactor.AddSecrets(strings.TrimSpace(apiKey))
+	}
+	return readLiveAPI(ctx, baseURL, apiKey, httpClient, redactor)
+}
+
+func readLiveAPI(ctx context.Context, baseURL, apiKey string, httpClient *http.Client, redactor *config.Redactor) (Snapshot, error) {
 	trimmedURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if trimmedURL == "" {
 		return Snapshot{}, fmt.Errorf("sonarr URL must not be empty")
 	}
 	u, err := url.Parse(trimmedURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return Snapshot{}, redactErr(redactor, fmt.Errorf("invalid sonarr URL %q", baseURL))
+		return Snapshot{}, errors.New("invalid sonarr URL")
 	}
 	trimmedKey := strings.TrimSpace(apiKey)
 	if trimmedKey == "" {
 		return Snapshot{}, fmt.Errorf("sonarr API key must not be empty")
 	}
 
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
-	}
-	if redactor != nil {
-		redactor.AddSecrets(trimmedKey)
-	}
+	client := migrationcred.SameOriginClient(httpClient, u)
 
 	c := &apiClient{
 		baseURL:    trimmedURL,
 		apiKey:     trimmedKey,
-		httpClient: httpClient,
+		httpClient: client,
 		redactor:   redactor,
 	}
 
@@ -113,34 +120,41 @@ func ReadLiveAPI(
 	return snap, nil
 }
 
-func (c *apiClient) getJSON(ctx context.Context, path string, dst any) error {
+func (c *apiClient) getRaw(ctx context.Context, path string) ([]byte, error) {
 	reqURL := c.baseURL + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return fmt.Errorf("build request %s: %w", path, err)
+		return nil, fmt.Errorf("build request %s: %w", path, migrationcred.SafeRequestError(err))
 	}
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("GET %s: %w", path, err)
+		return nil, fmt.Errorf("GET %s: %w", path, migrationcred.SafeRequestError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
-	if err != nil {
-		return fmt.Errorf("read response %s: %w", path, err)
-	}
-	if int64(len(body)) > maxAPIResponseBytes {
-		return fmt.Errorf("response from %s exceeds %d bytes", path, maxAPIResponseBytes)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &httpStatusError{
+		return nil, &httpStatusError{
 			Path:       path,
 			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(body)),
 		}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read response %s: %w", path, migrationcred.SafeRequestError(err))
+	}
+	if int64(len(body)) > maxAPIResponseBytes {
+		return nil, fmt.Errorf("response from %s exceeds %d bytes", path, maxAPIResponseBytes)
+	}
+	return body, nil
+}
+
+func (c *apiClient) getJSON(ctx context.Context, path string, dst any) error {
+	body, err := c.getRaw(ctx, path)
+	if err != nil {
+		return err
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("decode %s JSON: %w", path, err)
@@ -992,7 +1006,15 @@ func (c *apiClient) fetchImportExclusions(ctx context.Context, snap *Snapshot) e
 
 func (c *apiClient) fetchBlocklist(ctx context.Context, snap *Snapshot) error {
 	const pageSize = 200
+	var (
+		prevDigest [sha256.Size]byte
+		hasPrev    bool
+	)
+	seenIDs := make(map[int64]struct{})
 	for page := 1; ; page++ {
+		if page > maxSonarrAPIPages {
+			return fmt.Errorf("sonarr /api/v3/blocklist pagination exceeded %d-page safety limit; import a Sonarr backup ZIP or offline database instead", maxSonarrAPIPages)
+		}
 		var resp struct {
 			Page         int `json:"page"`
 			PageSize     int `json:"pageSize"`
@@ -1015,13 +1037,32 @@ func (c *apiClient) fetchBlocklist(ctx context.Context, snap *Snapshot) error {
 			} `json:"records"`
 		}
 		path := fmt.Sprintf("/api/v3/blocklist?page=%d&pageSize=%d", page, pageSize)
-		if err := c.getJSON(ctx, path, &resp); err != nil {
+		raw, err := c.getRaw(ctx, path)
+		if err != nil {
 			if isNotFoundError(err) {
 				return nil
 			}
 			return err
 		}
+		digest := sha256.Sum256(raw)
+		if hasPrev && digest == prevDigest {
+			return fmt.Errorf("sonarr /api/v3/blocklist pagination repeated identical page %d without progress", page)
+		}
+		prevDigest = digest
+		hasPrev = true
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return fmt.Errorf("decode %s JSON: %w", path, err)
+		}
+		positiveIDs := 0
+		newIDs := 0
 		for _, r := range resp.Records {
+			if r.ID > 0 {
+				positiveIDs++
+				if _, seen := seenIDs[r.ID]; !seen {
+					seenIDs[r.ID] = struct{}{}
+					newIDs++
+				}
+			}
 			if r.SeriesID <= 0 {
 				continue
 			}
@@ -1045,6 +1086,9 @@ func (c *apiClient) fetchBlocklist(ctx context.Context, snap *Snapshot) error {
 				Date:            dt,
 			})
 		}
+		if len(resp.Records) > 0 && positiveIDs > 0 && newIDs == 0 {
+			return fmt.Errorf("sonarr /api/v3/blocklist pagination made no progress on page %d", page)
+		}
 		if len(resp.Records) == 0 || page*pageSize >= resp.TotalRecords {
 			break
 		}
@@ -1055,7 +1099,15 @@ func (c *apiClient) fetchBlocklist(ctx context.Context, snap *Snapshot) error {
 func (c *apiClient) fetchHistory(ctx context.Context, snap *Snapshot) error {
 	const pageSize = 200
 	skipped := 0
+	var (
+		prevDigest [sha256.Size]byte
+		hasPrev    bool
+	)
+	seenIDs := make(map[int64]struct{})
 	for page := 1; ; page++ {
+		if page > maxSonarrAPIPages {
+			return fmt.Errorf("sonarr /api/v3/history pagination exceeded %d-page safety limit; import a Sonarr backup ZIP or offline database instead", maxSonarrAPIPages)
+		}
 		var resp struct {
 			Page         int `json:"page"`
 			PageSize     int `json:"pageSize"`
@@ -1075,13 +1127,32 @@ func (c *apiClient) fetchHistory(ctx context.Context, snap *Snapshot) error {
 			} `json:"records"`
 		}
 		path := fmt.Sprintf("/api/v3/history?page=%d&pageSize=%d", page, pageSize)
-		if err := c.getJSON(ctx, path, &resp); err != nil {
+		raw, err := c.getRaw(ctx, path)
+		if err != nil {
 			if isNotFoundError(err) {
 				return nil
 			}
 			return err
 		}
+		digest := sha256.Sum256(raw)
+		if hasPrev && digest == prevDigest {
+			return fmt.Errorf("sonarr /api/v3/history pagination repeated identical page %d without progress", page)
+		}
+		prevDigest = digest
+		hasPrev = true
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return fmt.Errorf("decode %s JSON: %w", path, err)
+		}
+		positiveIDs := 0
+		newIDs := 0
 		for _, r := range resp.Records {
+			if r.ID > 0 {
+				positiveIDs++
+				if _, seen := seenIDs[r.ID]; !seen {
+					seenIDs[r.ID] = struct{}{}
+					newIDs++
+				}
+			}
 			evType, ok := mapSonarrHistoryEventTypeString(r.EventType)
 			if !ok {
 				skipped++
@@ -1111,6 +1182,9 @@ func (c *apiClient) fetchHistory(ctx context.Context, snap *Snapshot) error {
 				Data:        r.Data,
 				Date:        dt,
 			})
+		}
+		if len(resp.Records) > 0 && positiveIDs > 0 && newIDs == 0 {
+			return fmt.Errorf("sonarr /api/v3/history pagination made no progress on page %d", page)
 		}
 		if len(resp.Records) == 0 || page*pageSize >= resp.TotalRecords {
 			break

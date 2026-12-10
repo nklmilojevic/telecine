@@ -9,10 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationcred"
 )
 
 const maxAPIResponseBytes = 64 << 20 // 64 MiB safety limit per API response
@@ -39,21 +39,17 @@ func ReadLiveAPI(
 	}
 	u, err := url.Parse(trimmedURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return Snapshot{}, fmt.Errorf("invalid prowlarr URL %q", baseURL)
+		return Snapshot{}, errors.New("invalid prowlarr URL")
 	}
 	trimmedKey := strings.TrimSpace(apiKey)
 	if trimmedKey == "" {
 		return Snapshot{}, errors.New("prowlarr API key must not be empty")
 	}
 
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
-	}
-
 	c := &apiClient{
 		baseURL:    trimmedURL,
 		apiKey:     trimmedKey,
-		httpClient: httpClient,
+		httpClient: migrationcred.SameOriginClient(httpClient, u),
 		redactor:   redactor,
 	}
 
@@ -102,36 +98,44 @@ func (c *apiClient) redactErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	return errors.New(c.redactString(err.Error()))
+	return &redactedError{message: c.redactString(err.Error()), cause: err}
 }
+
+type redactedError struct {
+	message string
+	cause   error
+}
+
+func (e *redactedError) Error() string        { return e.message }
+func (e *redactedError) Is(target error) bool { return errors.Is(e.cause, target) }
 
 func (c *apiClient) getJSON(ctx context.Context, endpoint string, dst any) error {
 	reqURL := c.baseURL + endpoint
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return fmt.Errorf("build request %s: %w", endpoint, err)
+		return fmt.Errorf("build request %s: %w", endpoint, migrationcred.SafeRequestError(err))
 	}
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("GET %s: %w", endpoint, err)
+		return fmt.Errorf("GET %s: %w", endpoint, migrationcred.SafeRequestError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
-	if err != nil {
-		return fmt.Errorf("read response %s: %w", endpoint, err)
-	}
-	if int64(len(body)) > maxAPIResponseBytes {
-		return fmt.Errorf("response from %s exceeds %d bytes", endpoint, maxAPIResponseBytes)
-	}
 	if resp.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("GET %s: %w", endpoint, errHTTPNotFound)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("GET %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("GET %s returned HTTP %d", endpoint, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("read response %s: %w", endpoint, migrationcred.SafeRequestError(err))
+	}
+	if int64(len(body)) > maxAPIResponseBytes {
+		return fmt.Errorf("response from %s exceeds %d bytes", endpoint, maxAPIResponseBytes)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("decode %s JSON: %w", endpoint, err)

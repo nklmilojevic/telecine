@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/sqliteuri"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
 	"gopkg.in/yaml.v3"
 	sqlite "modernc.org/sqlite"
@@ -419,18 +420,17 @@ func applyBazarrYAML(snap *Snapshot, yamlBytes []byte) (bool, error) {
 			recognized = true
 			enabledLower := make([]string, 0, len(*g.EnabledProviders))
 			for _, raw := range *g.EnabledProviders {
-				p := strings.ToLower(strings.TrimSpace(raw))
-				if p != "" && !slices.Contains(enabledLower, p) {
-					enabledLower = append(enabledLower, p)
+				name := strings.TrimSpace(raw)
+				p := strings.ToLower(name)
+				if p == "" || slices.Contains(enabledLower, p) {
+					continue
 				}
-			}
-
-			for _, p := range enabledLower {
+				enabledLower = append(enabledLower, p)
 				if !subtitle.ProviderKind(p).Valid() {
 					snap.SkippedProviders = append(snap.SkippedProviders, SkippedProvider{
 						Kind:           "subtitle_provider",
-						Name:           p,
-						Implementation: p,
+						Name:           name,
+						Implementation: name,
 						Reason:         "provider not yet supported in Telecine (supported: opensubtitlescom, gestdown, tvsubtitles)",
 					})
 				}
@@ -1009,10 +1009,5 @@ func buildReadOnlySQLiteDSN(absPath string) string {
 	q.Set("mode", "ro")
 	q.Add("_pragma", "query_only(ON)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: q.Encode(),
-	}
-	return u.String()
+	return sqliteuri.File(absPath, q)
 }

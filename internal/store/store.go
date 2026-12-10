@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/nklmilojevic/telecine/internal/sqliteuri"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	_ "modernc.org/sqlite"
 )
@@ -212,10 +213,5 @@ func buildSQLiteDSN(absPath string, readOnly bool) string {
 		q.Set("_txlock", "immediate")
 	}
 
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: q.Encode(),
-	}
-	return u.String()
+	return sqliteuri.File(absPath, q)
 }

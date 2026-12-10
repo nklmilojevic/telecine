@@ -56,7 +56,7 @@ func parseImportAppOptions(cmdName, dbLabel string, args []string, stderr io.Wri
 		return importAppOptions{}, err
 	}
 	if fs.NArg() > 0 {
-		return importAppOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return importAppOptions{}, errors.New("unexpected positional arguments")
 	}
 
 	fs.Visit(func(f *flag.Flag) {

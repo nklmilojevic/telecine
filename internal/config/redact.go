@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,17 @@ func NewRedactor(secrets ...string) *Redactor {
 	r := &Redactor{}
 	r.AddSecrets(secrets...)
 	return r
+}
+
+// Clone returns an independent redactor with the same configured secrets.
+// A nil receiver returns an empty redactor.
+func (r *Redactor) Clone() *Redactor {
+	if r == nil {
+		return NewRedactor()
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return &Redactor{secrets: slices.Clone(r.secrets)}
 }
 
 // AddSecrets registers additional secrets to be scrubbed by future redactions.

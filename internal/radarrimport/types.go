@@ -1182,11 +1182,19 @@ func convertNotification(
 			if arr, ok := hRaw.([]any); ok {
 				for _, elem := range arr {
 					if m, ok := elem.(map[string]any); ok {
-						k := strings.TrimSpace(fmt.Sprint(m["key"]))
-						val := fmt.Sprint(m["value"])
-						if k != "" {
-							headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
+						rawKey, ok := m["key"]
+						if !ok || rawKey == nil {
+							continue
 						}
+						k := strings.TrimSpace(fmt.Sprint(rawKey))
+						if k == "" {
+							continue
+						}
+						val := ""
+						if rawVal, ok := m["value"]; ok && rawVal != nil {
+							val = fmt.Sprint(rawVal)
+						}
+						headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
 					}
 				}
 			}

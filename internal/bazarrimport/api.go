@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
+	"github.com/nklmilojevic/telecine/internal/migrationcred"
 	"gopkg.in/yaml.v3"
 )
 
@@ -18,7 +18,6 @@ const (
 	maxBazarrAPIResponseBytes int64 = 16 << 20 // 16 MiB per page
 	bazarrAPIPageSize               = 500
 	maxBazarrAPIPages               = 500 // 250,000 rows max per collection
-	maxBazarrAPIRedirects           = 10
 )
 
 func extractFromLiveAPI(ctx context.Context, baseURL, apiKey string, includeHistory bool, baseClient *http.Client) (*Snapshot, error) {
@@ -38,7 +37,7 @@ func extractFromLiveAPI(ctx context.Context, baseURL, apiKey string, includeHist
 		return nil, fmt.Errorf("%w: bazarr base URL must not include a query string or fragment", ErrInvalidInput)
 	}
 
-	client := newSameOriginClient(baseClient, parsedBase)
+	client := migrationcred.SameOriginClient(baseClient, parsedBase)
 
 	snap := &Snapshot{
 		Source:             "api:" + sanitizeDisplayURL(parsedBase),
@@ -237,42 +236,6 @@ func fetchBazarrSeriesPaginated(ctx context.Context, client *http.Client, baseUR
 	return nil
 }
 
-func newSameOriginClient(baseClient *http.Client, origin *url.URL) *http.Client {
-	c := &http.Client{Timeout: 30 * time.Second}
-	if baseClient != nil {
-		*c = *baseClient
-	}
-	origScheme := strings.ToLower(origin.Scheme)
-	origHost := canonicalHostPort(origScheme, origin.Host)
-	priorCheck := c.CheckRedirect
-	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= maxBazarrAPIRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxBazarrAPIRedirects)
-		}
-		nextScheme := strings.ToLower(req.URL.Scheme)
-		nextHost := canonicalHostPort(nextScheme, req.URL.Host)
-		if nextScheme != origScheme || !strings.EqualFold(nextHost, origHost) {
-			return fmt.Errorf("refusing cross-origin redirect to %s", sanitizeDisplayURL(req.URL))
-		}
-		if priorCheck != nil {
-			return priorCheck(req, via)
-		}
-		return nil
-	}
-	return c
-}
-
-func canonicalHostPort(scheme, host string) string {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if scheme == "http" && strings.HasSuffix(h, ":80") {
-		return strings.TrimSuffix(h, ":80")
-	}
-	if scheme == "https" && strings.HasSuffix(h, ":443") {
-		return strings.TrimSuffix(h, ":443")
-	}
-	return h
-}
-
 func sanitizeDisplayURL(u *url.URL) string {
 	clean := *u
 	clean.User = nil
@@ -284,29 +247,29 @@ func sanitizeDisplayURL(u *url.URL) string {
 func bazarrAPIGet(ctx context.Context, client *http.Client, endpoint, apiKey string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, migrationcred.SafeRequestError(err)
 	}
 	req.Header.Set("X-API-KEY", strings.TrimSpace(apiKey))
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, migrationcred.SafeRequestError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBazarrAPIResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) > maxBazarrAPIResponseBytes {
-		return nil, fmt.Errorf("bazarr API response exceeds %d byte limit", maxBazarrAPIResponseBytes)
-	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, fmt.Errorf("%w: bazarr authentication failed (HTTP %d)", ErrInvalidInput, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("bazarr API returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBazarrAPIResponseBytes+1))
+	if err != nil {
+		return nil, migrationcred.SafeRequestError(err)
+	}
+	if int64(len(body)) > maxBazarrAPIResponseBytes {
+		return nil, fmt.Errorf("bazarr API response exceeds %d byte limit", maxBazarrAPIResponseBytes)
 	}
 	return body, nil
 }

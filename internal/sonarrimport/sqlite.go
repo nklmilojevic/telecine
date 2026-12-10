@@ -2,9 +2,11 @@ package sonarrimport
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -18,6 +20,8 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
+	"github.com/nklmilojevic/telecine/internal/sqliteuri"
 	_ "modernc.org/sqlite"
 )
 
@@ -33,21 +37,14 @@ func isZipSource(filePath string) (bool, error) {
 	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(filePath)), ".zip") {
 		return true, nil
 	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = f.Close() }()
-
 	var magic [4]byte
-	n, err := io.ReadFull(f, magic[:])
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	if err := sqlitesnap.ReadSourcePrefix(filePath, magic[:]); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
 		return false, err
 	}
-	if n == 4 && string(magic[:]) == string(zipMagicBytes) {
-		return true, nil
-	}
-	return false, nil
+	return bytes.Equal(magic[:], zipMagicBytes), nil
 }
 
 func validateZipEntryName(name string) error {
@@ -234,12 +231,7 @@ func openReadOnlySonarrDB(dbPath string) (*sql.DB, error) {
 	if walInfo, walErr := os.Stat(absPath + "-wal"); walErr != nil || walInfo.Size() == 0 {
 		q.Set("immutable", "1")
 	}
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: q.Encode(),
-	}
-	db, err := sql.Open("sqlite", u.String())
+	db, err := sql.Open("sqlite", sqliteuri.File(absPath, q))
 	if err != nil {
 		return nil, fmt.Errorf("open sonarr.db read-only: %w", err)
 	}

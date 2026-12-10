@@ -13,6 +13,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
+	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 	"github.com/nklmilojevic/telecine/internal/store"
 )
 
@@ -98,7 +99,7 @@ func parseImportRadarrOptions(args []string, stderr io.Writer) (importRadarrOpti
 		return importRadarrOptions{}, err
 	}
 	if fs.NArg() > 0 {
-		return importRadarrOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return importRadarrOptions{}, errors.New("unexpected positional arguments")
 	}
 
 	fs.Visit(func(f *flag.Flag) {
@@ -248,14 +249,27 @@ func executeImportRadarr(
 
 	dbPath := cfg.DBPath
 	if opts.dryRun {
-		if _, statErr := os.Stat(dbPath); errors.Is(statErr, os.ErrNotExist) {
-			tmpDir, mkErr := os.MkdirTemp("", "telecine-dryrun-*")
-			if mkErr != nil {
-				return radarrimport.Report{}, fmt.Errorf("create temp dry-run dir: %w", mkErr)
-			}
-			defer func() { _ = os.RemoveAll(tmpDir) }()
-			dbPath = filepath.Join(tmpDir, "telecine.db")
+		tmpDir, mkErr := os.MkdirTemp("", "telecine-dryrun-*")
+		if mkErr != nil {
+			return radarrimport.Report{}, fmt.Errorf("create temp dry-run dir: %w", mkErr)
 		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		tmpDB := filepath.Join(tmpDir, "telecine.db")
+
+		if strings.TrimSpace(dbPath) != "" {
+			_, statErr := os.Stat(dbPath)
+			switch {
+			case statErr == nil:
+				if snapErr := sqlitesnap.SnapshotConsistent(ctx, dbPath, tmpDB); snapErr != nil {
+					return radarrimport.Report{}, fmt.Errorf("snapshot target DB for dry-run: %w", snapErr)
+				}
+			case errors.Is(statErr, os.ErrNotExist):
+				// Target does not exist yet: preview against a fresh empty temp DB without touching cfg.DBPath.
+			default:
+				return radarrimport.Report{}, fmt.Errorf("inspect target DB %q: %w", dbPath, statErr)
+			}
+		}
+		dbPath = tmpDB
 	}
 
 	st, err := store.Open(ctx, dbPath)

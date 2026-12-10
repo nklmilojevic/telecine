@@ -7,14 +7,20 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -1283,5 +1289,758 @@ func TestSameNamedQualityProfilesAndCustomFormatsStayIsolatedAcrossRadarrAndSona
 	rep3, err := radarrimport.ApplySnapshot(ctx, st, radarrSnap, radarrimport.Options{})
 	if err != nil || rep3.QualityProfiles.Unchanged != 1 || rep3.CustomFormats.Unchanged != 1 {
 		t.Fatalf("2nd radarr run not idempotent: qp=%+v cf=%+v err=%v", rep3.QualityProfiles, rep3.CustomFormats, err)
+	}
+}
+
+func TestReadLiveAPIBlocksCrossOriginRedirect(t *testing.T) {
+	var foreignHits atomic.Int32
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreignHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer foreign.Close()
+
+	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, foreign.URL+"/signin/secret-path?token=unique-login-token-42#secretfrag", http.StatusFound)
+	}))
+	defer sonarrSrv.Close()
+
+	_, err := sonarrimport.ReadLiveAPI(context.Background(), sonarrSrv.URL, "secret-sonarr-key", sonarrSrv.Client(), nil)
+	if err == nil {
+		t.Fatal("expected error on cross-origin redirect")
+	}
+	if !strings.Contains(err.Error(), "cross-origin redirect") {
+		t.Fatalf("expected cross-origin redirect error, got: %v", err)
+	}
+	for _, secret := range []string{foreign.URL, "unique-login-token-42", "/signin", "secret-path", "secretfrag"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("redirect error leaked %q: %v", secret, err)
+		}
+	}
+	if foreignHits.Load() != 0 {
+		t.Fatalf("foreign host received %d requests; API key may have leaked", foreignHits.Load())
+	}
+}
+
+func TestReadLiveAPIPaginationBoundsAndNonProgress(t *testing.T) {
+	newMinimalSonarrServer := func(blocklistHandler, historyHandler http.HandlerFunc) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v3/rootfolder", "/api/v3/tag", "/api/v3/qualitydefinition",
+				"/api/v3/customformat", "/api/v3/qualityprofile", "/api/v3/indexer",
+				"/api/v3/downloadclient", "/api/v3/notification", "/api/v3/series",
+				"/api/v3/importlistexclusion":
+				_, _ = w.Write([]byte(`[]`))
+			case "/api/v3/config/naming", "/api/v3/config/host":
+				_, _ = w.Write([]byte(`{}`))
+			case "/api/v3/blocklist":
+				if blocklistHandler != nil {
+					blocklistHandler(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+			case "/api/v3/history":
+				if historyHandler != nil {
+					historyHandler(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":0,"records":[]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+	}
+
+	t.Run("blocklist identical page loop terminates", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := newMinimalSonarrServer(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			_, _ = w.Write([]byte(`{"page":1,"pageSize":200,"totalRecords":99999,"records":[{"seriesId":1,"sourceTitle":"Loop","date":"2024-01-01T00:00:00Z","protocol":"torrent"}]}`))
+		}, nil)
+		defer srv.Close()
+
+		_, err := sonarrimport.ReadLiveAPI(context.Background(), srv.URL, "key", srv.Client(), nil)
+		if err == nil {
+			t.Fatal("expected error for identical blocklist page loop")
+		}
+		if !strings.Contains(err.Error(), "repeated identical page") {
+			t.Fatalf("expected repeated identical page diagnostic, got: %v", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected loop to stop on page 2, got %d requests (err=%v)", calls.Load(), err)
+		}
+	})
+
+	t.Run("history duplicate IDs with advancing page number terminates", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := newMinimalSonarrServer(nil, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			page := r.URL.Query().Get("page")
+			_, _ = fmt.Fprintf(w, `{"page":%s,"pageSize":200,"totalRecords":99999,"records":[{"id":42,"seriesId":1,"sourceTitle":"Dup","date":"2024-01-01T00:00:00Z","eventType":"grabbed"}]}`, page)
+		})
+		defer srv.Close()
+
+		_, err := sonarrimport.ReadLiveAPI(context.Background(), srv.URL, "key", srv.Client(), nil)
+		if err == nil {
+			t.Fatal("expected error for duplicate history record IDs")
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected loop to stop on page 2, got %d requests (err=%v)", calls.Load(), err)
+		}
+	})
+
+	t.Run("blocklist exceeding max page cap terminates", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := newMinimalSonarrServer(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			_, _ = fmt.Fprintf(w, `{"page":%d,"pageSize":200,"totalRecords":999999999,"records":[{"id":%d,"seriesId":1,"sourceTitle":"Item%d","date":"2024-01-01T00:00:00Z","protocol":"torrent"}]}`, page, n, n)
+		}, nil)
+		defer srv.Close()
+
+		_, err := sonarrimport.ReadLiveAPI(context.Background(), srv.URL, "key", srv.Client(), nil)
+		if err == nil {
+			t.Fatal("expected error when blocklist exceeds max page cap")
+		}
+		if !strings.Contains(err.Error(), "safety limit") {
+			t.Fatalf("expected safety limit error, got: %v", err)
+		}
+		if calls.Load() != 500 {
+			t.Fatalf("expected exactly 500 page requests before cap, got %d", calls.Load())
+		}
+	})
+}
+
+func TestRunRejectsSameSourceAndTargetDB(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	sonarrDB := filepath.Join(dir, "sonarr.db")
+
+	db, err := sql.Open("sqlite", sonarrDB)
+	if err != nil {
+		t.Fatalf("open sonarr.db: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE Tags (Id INTEGER PRIMARY KEY, Label TEXT NOT NULL); INSERT INTO Tags VALUES (1, 'anime');`); err != nil {
+		t.Fatalf("seed sonarr.db: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close sonarr.db: %v", err)
+	}
+
+	beforeHash := sha256File(t, sonarrDB)
+
+	t.Run("direct same path", func(t *testing.T) {
+		if _, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   sonarrDB,
+			TargetDB: sonarrDB,
+		}); err == nil || !strings.Contains(err.Error(), "refer to the same file") {
+			t.Fatalf("expected error when FromDB and TargetDB are the same path, got %v", err)
+		}
+		if gotHash := sha256File(t, sonarrDB); gotHash != beforeHash {
+			t.Fatalf("source DB was modified despite same-file rejection")
+		}
+	})
+
+	t.Run("symlink to same file", func(t *testing.T) {
+		symlinkDB := filepath.Join(dir, "telecine-link.db")
+		createTestSymlink(t, sonarrDB, symlinkDB)
+		if _, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   sonarrDB,
+			TargetDB: symlinkDB,
+		}); err == nil || !strings.Contains(err.Error(), "refer to the same file") {
+			t.Fatalf("expected error when FromDB and TargetDB refer to the same file via symlink, got %v", err)
+		}
+		if gotHash := sha256File(t, sonarrDB); gotHash != beforeHash {
+			t.Fatalf("source DB was modified despite same-file rejection")
+		}
+	})
+
+	t.Run("trailing whitespace hard link", func(t *testing.T) {
+		trailingSrc := filepath.Join(dir, "sonarr-trailing.db ")
+		tdb, err := sql.Open("sqlite", trailingSrc)
+		if err != nil {
+			t.Fatalf("open trailing-space sonarr db: %v", err)
+		}
+		if _, err := tdb.Exec(`CREATE TABLE Tags (Id INTEGER PRIMARY KEY, Label TEXT NOT NULL); INSERT INTO Tags VALUES (1, 'trailing');`); err != nil {
+			_ = tdb.Close()
+			t.Fatalf("seed trailing-space sonarr db: %v", err)
+		}
+		if err := tdb.Close(); err != nil {
+			t.Fatalf("close trailing-space sonarr db: %v", err)
+		}
+		trailingHashBefore := sha256File(t, trailingSrc)
+		hardlinkTarget := filepath.Join(dir, "hardlink-target.db")
+		if err := os.Link(trailingSrc, hardlinkTarget); err != nil {
+			t.Fatalf("create hard link: %v", err)
+		}
+		if _, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   trailingSrc,
+			TargetDB: hardlinkTarget,
+		}); err == nil || !strings.Contains(err.Error(), "refer to the same file") {
+			t.Fatalf("expected error when trailing-whitespace FromDB is hard-linked to TargetDB, got %v", err)
+		}
+		if gotHash := sha256File(t, trailingSrc); gotHash != trailingHashBefore {
+			t.Fatalf("trailing-whitespace source DB was modified despite same-file rejection")
+		}
+	})
+
+	t.Run("injected TargetStore aliased via symlink", func(t *testing.T) {
+		storeDB := filepath.Join(dir, "injected-store.db")
+		st, err := store.Open(ctx, storeDB)
+		if err != nil {
+			t.Fatalf("open injected store: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		storeAlias := filepath.Join(dir, "injected-store-link.db")
+		createTestSymlink(t, storeDB, storeAlias)
+		if _, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:      storeAlias,
+			TargetStore: st,
+		}); err == nil || !strings.Contains(err.Error(), "refer to the same file") {
+			t.Fatalf("expected error when FromDB aliases injected TargetStore.Path(), got %v", err)
+		}
+	})
+}
+
+func createTestSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "privilege")) {
+			t.Skipf("skipping symlink test on Windows without symlink privilege: %v", err)
+		}
+		t.Fatalf("create symlink %q -> %q: %v", link, target, err)
+	}
+}
+
+func TestSonarrWebhookNullAndAbsentHeaderFields(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "sonarr-webhook.db")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sonarr-webhook.db: %v", err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE Notifications (
+			Id INTEGER PRIMARY KEY,
+			Name TEXT NOT NULL,
+			Implementation TEXT NOT NULL,
+			Settings TEXT NOT NULL,
+			ConfigContract TEXT NOT NULL,
+			OnGrab INTEGER NOT NULL DEFAULT 1,
+			OnDownload INTEGER NOT NULL DEFAULT 1,
+			OnUpgrade INTEGER NOT NULL DEFAULT 0,
+			OnRename INTEGER NOT NULL DEFAULT 0,
+			OnSeriesAdd INTEGER NOT NULL DEFAULT 0,
+			OnSeriesDelete INTEGER NOT NULL DEFAULT 0,
+			OnEpisodeFileDelete INTEGER NOT NULL DEFAULT 0,
+			OnEpisodeFileDeleteForUpgrade INTEGER NOT NULL DEFAULT 0,
+			OnHealthIssue INTEGER NOT NULL DEFAULT 0,
+			OnHealthRestored INTEGER NOT NULL DEFAULT 0,
+			OnApplicationUpdate INTEGER NOT NULL DEFAULT 0,
+			OnManualInteractionRequired INTEGER NOT NULL DEFAULT 0,
+			IncludeHealthWarnings INTEGER NOT NULL DEFAULT 0,
+			Tags TEXT NOT NULL DEFAULT '[]'
+		);
+		INSERT INTO Notifications (Id, Name, Implementation, Settings, ConfigContract, OnGrab, OnDownload)
+		VALUES (
+			1,
+			'HeaderEdgeCases',
+			'Webhook',
+			'{"url":"https://hooks.local/sonarr","method":1,"headers":[{"key":null,"value":"skip-null-key"},{"value":"skip-missing-key"},{"key":"   ","value":"skip-blank-key"},{"key":"X-Null-Val","value":null},{"key":"X-Missing-Val"},{"key":"X-Real","value":"ok"}]}',
+			'WebhookSettings',
+			1,
+			1
+		);
+	`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed sonarr webhook notification: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close sonarr-webhook.db: %v", err)
+	}
+
+	snap, err := sonarrimport.ReadSQLiteDB(ctx, dbPath, "")
+	if err != nil {
+		t.Fatalf("ReadSQLiteDB: %v", err)
+	}
+	if len(snap.Notifications) != 1 {
+		t.Fatalf("expected 1 notification, got %d", len(snap.Notifications))
+	}
+	ws, ok := snap.Notifications[0].Settings.(domain.WebhookSettings)
+	if !ok {
+		t.Fatalf("expected WebhookSettings, got %T", snap.Notifications[0].Settings)
+	}
+	want := []domain.WebhookHeader{
+		{Key: "X-Null-Val", Value: ""},
+		{Key: "X-Missing-Val", Value: ""},
+		{Key: "X-Real", Value: "ok"},
+	}
+	if !slices.Equal(ws.Headers, want) {
+		t.Fatalf("webhook headers = %+v, want %+v", ws.Headers, want)
+	}
+}
+
+func TestRunDryRunSnapshotsExistingTargetDBWithoutMutation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	sonarrDB := filepath.Join(dir, "sonarr.db")
+	sdb, err := sql.Open("sqlite", sonarrDB)
+	if err != nil {
+		t.Fatalf("open sonarr.db: %v", err)
+	}
+	if _, err := sdb.Exec(`
+		CREATE TABLE Tags (Id INTEGER PRIMARY KEY, Label TEXT NOT NULL);
+		INSERT INTO Tags VALUES (1, 'existing-tag'), (2, 'new-tag');
+	`); err != nil {
+		t.Fatalf("seed sonarr.db: %v", err)
+	}
+	if err := sdb.Close(); err != nil {
+		t.Fatalf("close sonarr.db: %v", err)
+	}
+
+	t.Run("closed existing DB bytes mtime and WAL untouched", func(t *testing.T) {
+		targetDB := filepath.Join(dir, "unmigrated-target.db")
+		tdb, err := sql.Open("sqlite", targetDB)
+		if err != nil {
+			t.Fatalf("create target db: %v", err)
+		}
+		if _, err := tdb.Exec(`CREATE TABLE sentinel (id INTEGER PRIMARY KEY); INSERT INTO sentinel VALUES (1);`); err != nil {
+			t.Fatalf("seed target db: %v", err)
+		}
+		if err := tdb.Close(); err != nil {
+			t.Fatalf("close target db: %v", err)
+		}
+
+		beforeHash := sha256File(t, targetDB)
+		beforeInfo, err := os.Stat(targetDB)
+		if err != nil {
+			t.Fatalf("stat target db: %v", err)
+		}
+
+		rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   sonarrDB,
+			TargetDB: targetDB,
+			DryRun:   true,
+		})
+		if err != nil {
+			t.Fatalf("dry-run against existing target DB failed: %v", err)
+		}
+		if rep.Counts.Tags.Created != 2 {
+			t.Fatalf("expected dry-run tags created=2, got %+v", rep.Counts.Tags)
+		}
+
+		afterHash := sha256File(t, targetDB)
+		afterInfo, err := os.Stat(targetDB)
+		if err != nil {
+			t.Fatalf("stat target db after dry-run: %v", err)
+		}
+		if afterHash != beforeHash {
+			t.Fatalf("dry-run mutated existing target DB bytes")
+		}
+		if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+			t.Fatalf("dry-run changed target DB mtime: before=%v after=%v", beforeInfo.ModTime(), afterInfo.ModTime())
+		}
+		if _, err := os.Stat(targetDB + "-wal"); !os.IsNotExist(err) {
+			t.Fatalf("dry-run created unexpected -wal sidecar on existing target DB")
+		}
+		if _, err := os.Stat(targetDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("dry-run created unexpected -shm sidecar on existing target DB")
+		}
+	})
+
+	t.Run("active WAL target DB sees committed state without mutating live store", func(t *testing.T) {
+		targetDB := filepath.Join(dir, "live-wal-target.db")
+		liveStore, err := store.Open(ctx, targetDB)
+		if err != nil {
+			t.Fatalf("open live store: %v", err)
+		}
+		defer func() { _ = liveStore.Close() }()
+
+		if _, err := liveStore.WriteQueries().CreateTag(ctx, "existing-tag"); err != nil {
+			t.Fatalf("seed existing-tag: %v", err)
+		}
+
+		rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   sonarrDB,
+			TargetDB: targetDB,
+			DryRun:   true,
+		})
+		if err != nil {
+			t.Fatalf("dry-run against live WAL store failed: %v", err)
+		}
+		if rep.Counts.Tags.Unchanged != 1 || rep.Counts.Tags.Created != 1 {
+			t.Fatalf("expected dry-run tags unchanged=1 created=1, got %+v", rep.Counts.Tags)
+		}
+
+		tags, err := liveStore.ReadQueries().ListTags(ctx)
+		if err != nil {
+			t.Fatalf("ListTags: %v", err)
+		}
+		if len(tags) != 1 || tags[0].Label != "existing-tag" {
+			t.Fatalf("dry-run mutated live store tags: %+v", tags)
+		}
+	})
+
+	t.Run("symlink to active WAL target DB sees committed uncheckpointed data", func(t *testing.T) {
+		realDir := filepath.Join(dir, "real-wal")
+		linkDir := filepath.Join(dir, "link-wal")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatalf("mkdir realDir: %v", err)
+		}
+		if err := os.MkdirAll(linkDir, 0o755); err != nil {
+			t.Fatalf("mkdir linkDir: %v", err)
+		}
+
+		realDB := filepath.Join(realDir, "live-wal-target.db")
+		liveStore, err := store.Open(ctx, realDB)
+		if err != nil {
+			t.Fatalf("open live store: %v", err)
+		}
+		defer func() { _ = liveStore.Close() }()
+
+		if _, err := liveStore.WriterDB().ExecContext(ctx, `PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			t.Fatalf("disable wal_autocheckpoint: %v", err)
+		}
+		if _, err := liveStore.WriteQueries().CreateTag(ctx, "existing-tag"); err != nil {
+			t.Fatalf("seed WAL-only existing-tag: %v", err)
+		}
+		walInfo, err := os.Stat(realDB + "-wal")
+		if err != nil || walInfo.Size() == 0 {
+			t.Fatalf("expected non-empty -wal file next to referent DB (info=%v err=%v)", walInfo, err)
+		}
+
+		linkDB := filepath.Join(linkDir, "telecine-link.db")
+		createTestSymlink(t, realDB, linkDB)
+
+		rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   sonarrDB,
+			TargetDB: linkDB,
+			DryRun:   true,
+		})
+		if err != nil {
+			t.Fatalf("dry-run through symlink to live WAL store failed: %v", err)
+		}
+		if rep.Counts.Tags.Unchanged != 1 || rep.Counts.Tags.Created != 1 {
+			t.Fatalf("expected symlink dry-run to see WAL-only tag (unchanged=1 created=1), got %+v", rep.Counts.Tags)
+		}
+
+		tags, err := liveStore.ReadQueries().ListTags(ctx)
+		if err != nil {
+			t.Fatalf("ListTags: %v", err)
+		}
+		if len(tags) != 1 || tags[0].Label != "existing-tag" {
+			t.Fatalf("symlink dry-run mutated live store tags: %+v", tags)
+		}
+	})
+
+	t.Run("cleanly closed WAL store target without sidecars on read-only mount", func(t *testing.T) {
+		roDir := filepath.Join(t.TempDir(), "ro-closed-wal")
+		if err := os.MkdirAll(roDir, 0o755); err != nil {
+			t.Fatalf("mkdir roDir: %v", err)
+		}
+		roDB := filepath.Join(roDir, "telecine.db")
+		st, err := store.Open(ctx, roDB)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		if _, err := st.WriteQueries().CreateTag(ctx, "existing-tag"); err != nil {
+			_ = st.Close()
+			t.Fatalf("seed existing-tag: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close store: %v", err)
+		}
+		if _, err := os.Stat(roDB + "-wal"); !os.IsNotExist(err) {
+			t.Fatalf("expected cleanly closed WAL target to have no -wal sidecar, got err=%v", err)
+		}
+		if _, err := os.Stat(roDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("expected cleanly closed WAL target to have no -shm sidecar, got err=%v", err)
+		}
+
+		if err := os.Chmod(roDB, 0o444); err != nil {
+			t.Fatalf("chmod roDB 0444: %v", err)
+		}
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatalf("chmod roDir 0555: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(roDir, 0o755)
+			_ = os.Chmod(roDB, 0o644)
+		})
+		if probe, err := os.OpenFile(roDB, os.O_RDWR, 0); err == nil {
+			_ = probe.Close()
+			t.Skip("environment permits writes to 0444 file (e.g., running as root)")
+		}
+
+		_, err = sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   sonarrDB,
+			TargetDB: roDB,
+			DryRun:   true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "private writable directory") {
+			t.Fatalf("expected actionable error for read-only offline WAL preview, got %v", err)
+		}
+		if _, err := os.Stat(roDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("read-only target received an unexpected -shm sidecar: %v", err)
+		}
+	})
+
+	t.Run("cleanly closed WAL store target in writable dir creates no sidecars", func(t *testing.T) {
+		wDir := t.TempDir()
+		wDB := filepath.Join(wDir, "telecine.db")
+		st, err := store.Open(ctx, wDB)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		if _, err := st.WriteQueries().CreateTag(ctx, "existing-tag"); err != nil {
+			_ = st.Close()
+			t.Fatalf("seed existing-tag: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close store: %v", err)
+		}
+
+		beforeHash := sha256File(t, wDB)
+		beforeInfo, err := os.Stat(wDB)
+		if err != nil {
+			t.Fatalf("stat wDB: %v", err)
+		}
+
+		rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   sonarrDB,
+			TargetDB: wDB,
+			DryRun:   true,
+		})
+		if err != nil {
+			t.Fatalf("dry-run against writable closed WAL store failed: %v", err)
+		}
+		if rep.Counts.Tags.Unchanged != 1 || rep.Counts.Tags.Created != 1 {
+			t.Fatalf("expected dry-run tags unchanged=1 created=1, got %+v", rep.Counts.Tags)
+		}
+
+		if gotHash := sha256File(t, wDB); gotHash != beforeHash {
+			t.Fatalf("dry-run mutated closed WAL target DB bytes")
+		}
+		afterInfo, err := os.Stat(wDB)
+		if err != nil {
+			t.Fatalf("stat wDB after dry-run: %v", err)
+		}
+		if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+			t.Fatalf("dry-run changed closed WAL target DB mtime: before=%v after=%v", beforeInfo.ModTime(), afterInfo.ModTime())
+		}
+		if _, err := os.Stat(wDB + "-wal"); !os.IsNotExist(err) {
+			t.Fatalf("dry-run created unexpected -wal sidecar on closed WAL target")
+		}
+		if _, err := os.Stat(wDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("dry-run created unexpected -shm sidecar on closed WAL target")
+		}
+	})
+
+	t.Run("offline detached WAL pair without shm previews uncheckpointed data without mutation", func(t *testing.T) {
+		srcDir := t.TempDir()
+		srcDB := filepath.Join(srcDir, "telecine.db")
+		st, err := store.Open(ctx, srcDB)
+		if err != nil {
+			t.Fatalf("open source store: %v", err)
+		}
+		if _, err := st.WriterDB().ExecContext(ctx, `PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			_ = st.Close()
+			t.Fatalf("configure wal_autocheckpoint=0: %v", err)
+		}
+		if _, err := st.WriteQueries().CreateTag(ctx, "existing-tag"); err != nil {
+			_ = st.Close()
+			t.Fatalf("seed uncheckpointed existing-tag: %v", err)
+		}
+		srcDBBytes, err := os.ReadFile(srcDB)
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("read srcDB: %v", err)
+		}
+		srcWALBytes, err := os.ReadFile(srcDB + "-wal")
+		if err != nil || len(srcWALBytes) == 0 {
+			_ = st.Close()
+			t.Fatalf("expected nonempty srcDB -wal (len=%d err=%v)", len(srcWALBytes), err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close source store: %v", err)
+		}
+
+		offlineDir := t.TempDir()
+		offlineDB := filepath.Join(offlineDir, "telecine.db")
+		if err := os.WriteFile(offlineDB, srcDBBytes, 0o600); err != nil {
+			t.Fatalf("write offlineDB: %v", err)
+		}
+		if err := os.WriteFile(offlineDB+"-wal", srcWALBytes, 0o600); err != nil {
+			t.Fatalf("write offlineDB -wal: %v", err)
+		}
+
+		beforeDBHash := sha256File(t, offlineDB)
+		beforeWALHash := sha256File(t, offlineDB+"-wal")
+
+		rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB:   sonarrDB,
+			TargetDB: offlineDB,
+			DryRun:   true,
+		})
+		if err != nil {
+			t.Fatalf("dry-run against offline detached WAL pair failed: %v", err)
+		}
+		if rep.Counts.Tags.Unchanged != 1 || rep.Counts.Tags.Created != 1 {
+			t.Fatalf("expected offline WAL dry-run tags unchanged=1 created=1, got %+v", rep.Counts.Tags)
+		}
+		if got := sha256File(t, offlineDB); got != beforeDBHash {
+			t.Fatalf("dry-run mutated offline target DB bytes")
+		}
+		if got := sha256File(t, offlineDB+"-wal"); got != beforeWALHash {
+			t.Fatalf("dry-run mutated offline target -wal bytes")
+		}
+		if _, err := os.Stat(offlineDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("dry-run created unexpected -shm sidecar on offline WAL target")
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestReadLiveAPIRedirectIPv6ZoneCaseSensitivity(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("rejects redirect when IPv6 zone case differs", func(t *testing.T) {
+		var calls atomic.Int32
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"http://[fe80::1%25eth0]/api/v3/rootfolder"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			}),
+		}
+
+		_, err := sonarrimport.ReadLiveAPI(ctx, "http://[fe80::1%25Eth0]", "secret-key", client, nil)
+		if err == nil {
+			t.Fatal("expected cross-origin redirect error for IPv6 zone case mismatch")
+		}
+		if !strings.Contains(err.Error(), "refusing cross-origin redirect") {
+			t.Fatalf("expected cross-origin redirect error, got: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected transport to be called once before redirect rejection, got %d", calls.Load())
+		}
+	})
+
+	t.Run("allows redirect when IPv6 hex case and default port differ but zone matches", func(t *testing.T) {
+		sentinel := errors.New("followed-same-origin-redirect")
+		var calls atomic.Int32
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": []string{"http://[fe80::1%25Eth0]/api/v3/rootfolder"}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				}
+				return nil, sentinel
+			}),
+		}
+
+		_, err := sonarrimport.ReadLiveAPI(ctx, "http://[FE80::1%25Eth0]:80", "secret-key", client, nil)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("expected redirect to be followed and return sentinel error, got: %v", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 transport calls (initial + followed redirect), got %d", calls.Load())
+		}
+	})
+}
+
+func TestReadLiveAPICustomCheckRedirectPreservesSentinelError(t *testing.T) {
+	const location = "/private-fixture-path?value=private-fixture-query"
+	for _, tc := range []struct {
+		name     string
+		sentinel error
+		wrap     bool
+	}{
+		{"custom sentinel", errors.New("custom-redirect-blocked"), true},
+		{"wrapped ErrUseLastResponse", http.ErrUseLastResponse, true},
+		{"exact ErrUseLastResponse", http.ErrUseLastResponse, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": []string{location}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    req,
+					}, nil
+				}),
+				CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+					if tc.wrap {
+						return fmt.Errorf("%w: %s", tc.sentinel, req.URL.RequestURI())
+					}
+					return tc.sentinel
+				},
+			}
+			_, err := sonarrimport.ReadLiveAPI(context.Background(), "http://sonarr.example", "secret-key", client, config.NewRedactor())
+			if err == nil || errors.Is(err, tc.sentinel) != tc.wrap {
+				t.Fatalf("ReadLiveAPI error = %v, want error matching callback sentinel: %t", err, tc.wrap)
+			}
+			wantMessage := "returned HTTP 302"
+			if tc.wrap {
+				wantMessage = "redirect rejected by HTTP client policy"
+			}
+			if !strings.Contains(err.Error(), wantMessage) {
+				t.Fatalf("ReadLiveAPI error = %v, want diagnostic %q", err, wantMessage)
+			}
+			if strings.Contains(err.Error(), "private-fixture-path") || strings.Contains(err.Error(), "private-fixture-query") {
+				t.Fatalf("redirect error exposed its location: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunPreservesContextErrorsAfterRedaction(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Time{})
+	defer cancelExpired()
+
+	const apiKey = "test-sonarr-context-key"
+	for _, tc := range []struct {
+		ctx  context.Context
+		want error
+	}{
+		{canceled, context.Canceled},
+		{expired, context.DeadlineExceeded},
+	} {
+		t.Run(tc.want.Error(), func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("request with key %s: %w", req.Header.Get("X-Api-Key"), req.Context().Err())
+			})}
+			_, err := sonarrimport.Run(tc.ctx, sonarrimport.Options{
+				FromURL:    "http://sonarr.example",
+				FromAPIKey: apiKey,
+				HTTPClient: client,
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Run error = %v, want %v", err, tc.want)
+			}
+			if strings.Contains(err.Error(), apiKey) {
+				t.Fatalf("Run error exposed the API key: %v", err)
+			}
+		})
 	}
 }

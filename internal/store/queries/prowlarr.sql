@@ -24,6 +24,9 @@ SELECT * FROM indexer_proxies WHERE name = ?;
 -- name: ListIndexerProxies :many
 SELECT * FROM indexer_proxies ORDER BY id;
 
+-- name: ListIndexerProxyTags :many
+SELECT id, tags_json FROM indexer_proxies ORDER BY id;
+
 -- name: UpdateIndexerProxy :one
 UPDATE indexer_proxies
 SET kind = ?, name = ?, settings_json = ?, tags_json = ?

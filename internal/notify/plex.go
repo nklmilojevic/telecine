@@ -25,7 +25,7 @@ type plexNotifier struct {
 }
 
 func newPlexNotifier(cfg domain.NotificationConfig, settings domain.PlexSettings, o options) (*plexNotifier, error) {
-	baseURL, err := buildBaseURL(settings.Host, settings.Port, settings.UseSSL, settings.URLBase)
+	baseURL, err := BuildBaseURL(settings.Host, settings.Port, settings.UseSSL, settings.URLBase)
 	if err != nil {
 		return nil, fmt.Errorf("plex %q: %w", cfg.Name, err)
 	}

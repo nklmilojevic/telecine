@@ -14,7 +14,9 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationcred"
 	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -22,6 +24,23 @@ import (
 // Run reads Sonarr data from the configured source (backup zip, sonarr.db, or live API)
 // and applies it idempotently into the target Telecine store/DB (or simulates when opts.DryRun is true).
 func Run(ctx context.Context, opts Options) (*Report, error) {
+	opts.Redactor = opts.Redactor.Clone()
+	opts.Redactor.AddSecrets(strings.TrimSpace(opts.FromAPIKey))
+	// Reject identical source and target DB before opening any writer or running migrations.
+	effectiveTargetPath := strings.TrimSpace(opts.TargetDB)
+	if opts.TargetStore != nil {
+		effectiveTargetPath = opts.TargetStore.Path()
+	}
+	if strings.TrimSpace(opts.FromDB) != "" && effectiveTargetPath != "" {
+		same, err := isSameSQLiteFile(opts.FromDB, effectiveTargetPath)
+		if err != nil {
+			return nil, redactErr(opts.Redactor, fmt.Errorf("compare source and target DB paths: %w", err))
+		}
+		if same {
+			return nil, redactErr(opts.Redactor, errors.New("source Sonarr DB and target Telecine DB refer to the same file"))
+		}
+	}
+
 	snap, err := readSnapshot(ctx, opts)
 	if err != nil {
 		return nil, redactErr(opts.Redactor, err)
@@ -47,30 +66,30 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	return rep, nil
 }
 
+func isSameSQLiteFile(a, b string) (bool, error) {
+	absA, err := filepath.Abs(a)
+	if err != nil {
+		return false, err
+	}
+	absB, err := filepath.Abs(b)
+	if err != nil {
+		return false, err
+	}
+	if filepath.Clean(absA) == filepath.Clean(absB) {
+		return true, nil
+	}
+	fiA, errA := os.Stat(absA)
+	fiB, errB := os.Stat(absB)
+	if errA == nil && errB == nil {
+		return os.SameFile(fiA, fiB), nil
+	}
+	return false, nil
+}
+
 func openTargetStore(ctx context.Context, opts Options) (*store.Store, func(), error) {
 	dbPath := strings.TrimSpace(opts.TargetDB)
 	if opts.DryRun {
-		needTemp := dbPath == ""
-		if !needTemp {
-			if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
-				needTemp = true
-			} else if err != nil {
-				return nil, nil, fmt.Errorf("stat target db %q: %w", dbPath, err)
-			}
-		}
-		if needTemp {
-			tmpDir, err := os.MkdirTemp("", "telecine-sonarr-dryrun-*")
-			if err != nil {
-				return nil, nil, fmt.Errorf("create temp dry-run dir: %w", err)
-			}
-			dbPath = filepath.Join(tmpDir, "telecine.db")
-			st, err := store.Open(ctx, dbPath)
-			if err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, nil, fmt.Errorf("open dry-run store: %w", err)
-			}
-			return st, func() { _ = os.RemoveAll(tmpDir) }, nil
-		}
+		return openDryRunTargetStore(ctx, dbPath)
 	}
 
 	if dbPath == "" {
@@ -81,6 +100,37 @@ func openTargetStore(ctx context.Context, opts Options) (*store.Store, func(), e
 		return nil, nil, fmt.Errorf("open target store %q: %w", dbPath, err)
 	}
 	return st, nil, nil
+}
+
+func openDryRunTargetStore(ctx context.Context, targetDBPath string) (*store.Store, func(), error) {
+	tmpDir, err := os.MkdirTemp("", "telecine-sonarr-dryrun-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create dry-run temp dir: %w", err)
+	}
+	tmpDB := filepath.Join(tmpDir, "telecine-preview.db")
+
+	if targetDBPath != "" {
+		_, statErr := os.Stat(targetDBPath)
+		switch {
+		case statErr == nil:
+			if err := sqlitesnap.SnapshotConsistent(ctx, targetDBPath, tmpDB); err != nil {
+				_ = os.RemoveAll(tmpDir)
+				return nil, nil, fmt.Errorf("snapshot target DB for dry-run: %w", err)
+			}
+		case errors.Is(statErr, os.ErrNotExist):
+			// Target does not exist yet: preview against a fresh empty temp DB without touching targetDBPath.
+		default:
+			_ = os.RemoveAll(tmpDir)
+			return nil, nil, fmt.Errorf("stat target db %q: %w", targetDBPath, statErr)
+		}
+	}
+
+	st, err := store.Open(ctx, tmpDB)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, nil, fmt.Errorf("open dry-run store: %w", err)
+	}
+	return st, func() { _ = os.RemoveAll(tmpDir) }, nil
 }
 
 func readSnapshot(ctx context.Context, opts Options) (Snapshot, error) {
@@ -107,7 +157,7 @@ func readSnapshot(ctx context.Context, opts Options) (Snapshot, error) {
 	case strings.TrimSpace(opts.FromDB) != "":
 		return ReadSQLiteDB(ctx, opts.FromDB, opts.ConfigXML)
 	default:
-		return ReadLiveAPI(ctx, opts.FromURL, opts.FromAPIKey, opts.HTTPClient, opts.Redactor)
+		return readLiveAPI(ctx, opts.FromURL, opts.FromAPIKey, opts.HTTPClient, opts.Redactor)
 	}
 }
 
@@ -1757,33 +1807,7 @@ func applyEpisodes(
 	return idMap, nil
 }
 
-func preserveMaskedIndexerSecrets(idx *domain.IndexerConfig, existingSettingsJSON string, masked maskedFieldSet) {
-	if !masked.isMasked("indexer", idx.Name, "apiKey") {
-		return
-	}
-	prev, err := domain.UnmarshalIndexerSettings(idx.Kind, []byte(existingSettingsJSON))
-	if err != nil {
-		return
-	}
-	switch s := idx.Settings.(type) {
-	case domain.TorznabSettings:
-		if p, ok := prev.(domain.TorznabSettings); ok && p.APIKey != "" {
-			s.APIKey = p.APIKey
-			idx.Settings = s
-		}
-	case domain.NewznabSettings:
-		if p, ok := prev.(domain.NewznabSettings); ok && p.APIKey != "" {
-			s.APIKey = p.APIKey
-			idx.Settings = s
-		}
-	}
-}
-
-func preserveExistingDownloadClientMovieCategory(dc *domain.DownloadClientConfig, existingSettingsJSON string) {
-	prev, err := domain.UnmarshalDownloadClientSettings(dc.Kind, []byte(existingSettingsJSON))
-	if err != nil {
-		return
-	}
+func preserveExistingDownloadClientMovieCategory(dc *domain.DownloadClientConfig, prev domain.DownloadClientSettings) {
 	switch s := dc.Settings.(type) {
 	case domain.QBittorrentSettings:
 		if p, ok := prev.(domain.QBittorrentSettings); ok {
@@ -1828,88 +1852,12 @@ func preserveExistingDownloadClientMovieCategory(dc *domain.DownloadClientConfig
 	}
 }
 
-func preserveMaskedDownloadClientSecrets(dc *domain.DownloadClientConfig, existingSettingsJSON string, masked maskedFieldSet) {
-	maskKey := masked.isMasked("download_client", dc.Name, "apiKey")
-	maskPass := masked.isMasked("download_client", dc.Name, "password")
-	if !maskKey && !maskPass {
-		return
-	}
-	prev, err := domain.UnmarshalDownloadClientSettings(dc.Kind, []byte(existingSettingsJSON))
-	if err != nil {
-		return
-	}
-	switch s := dc.Settings.(type) {
-	case domain.QBittorrentSettings:
-		if p, ok := prev.(domain.QBittorrentSettings); ok {
-			if maskKey && p.APIKey != "" {
-				s.APIKey = p.APIKey
-			}
-			if maskPass && p.Password != "" {
-				s.Password = p.Password
-			}
-			dc.Settings = s
-		}
-	case domain.TransmissionSettings:
-		if p, ok := prev.(domain.TransmissionSettings); ok {
-			if maskPass && p.Password != "" {
-				s.Password = p.Password
-			}
-			dc.Settings = s
-		}
-	case domain.SABnzbdSettings:
-		if p, ok := prev.(domain.SABnzbdSettings); ok {
-			if maskKey && p.APIKey != "" {
-				s.APIKey = p.APIKey
-			}
-			if maskPass && p.Password != "" {
-				s.Password = p.Password
-			}
-			dc.Settings = s
-		}
-	case domain.NZBGetSettings:
-		if p, ok := prev.(domain.NZBGetSettings); ok {
-			if maskPass && p.Password != "" {
-				s.Password = p.Password
-			}
-			dc.Settings = s
-		}
-	}
-}
-
-func preserveMaskedNotificationSecrets(n *domain.NotificationConfig, existingSettingsJSON string, masked maskedFieldSet) {
-	maskPass := masked.isMasked("notification", n.Name, "password")
-	maskAuthPass := masked.isMasked("notification", n.Name, "authPassword")
-	maskToken := masked.isMasked("notification", n.Name, "authToken")
-	maskKey := masked.isMasked("notification", n.Name, "apiKey")
-	if !maskPass && !maskAuthPass && !maskToken && !maskKey {
-		return
-	}
-	prev, err := domain.UnmarshalNotificationSettings(n.Kind, []byte(existingSettingsJSON))
-	if err != nil {
-		return
-	}
-	switch s := n.Settings.(type) {
-	case domain.WebhookSettings:
-		if p, ok := prev.(domain.WebhookSettings); ok && maskPass && p.Password != "" {
-			s.Password = p.Password
-			n.Settings = s
-		}
-	case domain.AppriseSettings:
-		if p, ok := prev.(domain.AppriseSettings); ok && maskAuthPass && p.AuthPassword != "" {
-			s.AuthPassword = p.AuthPassword
-			n.Settings = s
-		}
-	case domain.PlexSettings:
-		if p, ok := prev.(domain.PlexSettings); ok && maskToken && p.AuthToken != "" {
-			s.AuthToken = p.AuthToken
-			n.Settings = s
-		}
-	case domain.JellyfinSettings:
-		if p, ok := prev.(domain.JellyfinSettings); ok && maskKey && p.APIKey != "" {
-			s.APIKey = p.APIKey
-			n.Settings = s
-		}
-	}
+func preserveMaskedNotificationSecrets(n *domain.NotificationConfig, existingSettingsJSON string, masked maskedFieldSet) string {
+	settings, conflict := migrationcred.MergeNotificationSecrets(n.Settings, &existingSettingsJSON, func(field string) bool {
+		return masked.isMasked("notification", n.Name, field)
+	}, false)
+	n.Settings = settings
+	return conflict
 }
 
 func applyIndexers(
@@ -1925,6 +1873,7 @@ func applyIndexers(
 	if err != nil {
 		return fmt.Errorf("list indexers: %w", err)
 	}
+	loadProxyRoutes := migrationcred.StoredIndexerProxyRoutes(ctx, q)
 	byName := make(map[string]sqlc.Indexer, len(existingRows))
 	for _, r := range existingRows {
 		byName[r.Name] = r
@@ -1941,7 +1890,17 @@ func applyIndexers(
 				report.Warnings = append(report.Warnings, fmt.Sprintf("indexer %q: existing kind %q differs from incoming %q, skipping", idx.Name, ex.Kind, idx.Kind))
 				continue
 			}
-			preserveMaskedIndexerSecrets(&idx, ex.SettingsJson, masked)
+			mask := migrationcred.MaskedFields{APIKey: masked.isMasked("indexer", idx.Name, "apiKey")}
+			settings, conflict, err := migrationcred.MergeIndexerAPIKey(idx.Settings, &ex.SettingsJson, mask, ex.TagsJson, tags, loadProxyRoutes)
+			if err != nil {
+				return err
+			}
+			if conflict != "" {
+				report.Counts.Indexers.Skipped++
+				report.Warnings = append(report.Warnings, fmt.Sprintf("indexer %q: skipped update because masked credentials cannot be bound to the stored endpoint and proxy", idx.Name))
+				continue
+			}
+			idx.Settings = settings
 			settingsJSON, merr := json.Marshal(idx.Settings)
 			if merr != nil {
 				return fmt.Errorf("marshal indexer %q settings: %w", idx.Name, merr)
@@ -2033,8 +1992,16 @@ func applyDownloadClients(
 				report.Warnings = append(report.Warnings, fmt.Sprintf("download client %q: existing kind %q differs from incoming %q, skipping", dc.Name, ex.Kind, dc.Kind))
 				continue
 			}
-			preserveExistingDownloadClientMovieCategory(&dc, ex.SettingsJson)
-			preserveMaskedDownloadClientSecrets(&dc, ex.SettingsJson, masked)
+			prev, _ := domain.UnmarshalDownloadClientSettings(dc.Kind, []byte(ex.SettingsJson))
+			mask := migrationcred.MaskedFields{APIKey: masked.isMasked("download_client", dc.Name, "apiKey"), Password: masked.isMasked("download_client", dc.Name, "password")}
+			settings, allowed := migrationcred.MergeDownloadClientSecrets(dc.Settings, prev, true, mask)
+			if !allowed {
+				report.Counts.DownloadClients.Skipped++
+				report.Warnings = append(report.Warnings, fmt.Sprintf("download client %q: skipped update because masked credentials cannot be bound to the stored endpoint and account", dc.Name))
+				continue
+			}
+			dc.Settings = settings
+			preserveExistingDownloadClientMovieCategory(&dc, prev)
 			settingsJSON, merr := json.Marshal(dc.Settings)
 			if merr != nil {
 				return fmt.Errorf("marshal download client %q settings: %w", dc.Name, merr)
@@ -2131,13 +2098,13 @@ func applyNotifications(
 				continue
 			}
 			cand := n
-			preserveMaskedNotificationSecrets(&cand, ex.SettingsJson, masked)
+			conflict := preserveMaskedNotificationSecrets(&cand, ex.SettingsJson, masked)
 			candSettingsJSON, cerr := json.Marshal(cand.Settings)
 			if cerr != nil {
 				return fmt.Errorf("marshal notification %q settings: %w", origName, cerr)
 			}
 			scopeConflict := ex.MediaScope != "" && n.MediaScope != "" && ex.MediaScope != string(n.MediaScope)
-			if ex.SettingsJson == string(candSettingsJSON) && !scopeConflict {
+			if conflict == "" && ex.SettingsJson == string(candSettingsJSON) && !scopeConflict {
 				n = cand
 				exCopy := ex
 				matchedExisting = &exCopy
@@ -2154,7 +2121,11 @@ func applyNotifications(
 					}
 					altCand := n
 					altCand.Name = origName
-					preserveMaskedNotificationSecrets(&altCand, altEx.SettingsJson, masked)
+					if conflict := preserveMaskedNotificationSecrets(&altCand, altEx.SettingsJson, masked); conflict != "" {
+						report.Counts.Notifications.Skipped++
+						report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: skipped update because masked credentials cannot be reused across changed %s", targetName, conflict))
+						continue
+					}
 					n.Settings = altCand.Settings
 					altCopy := altEx
 					matchedExisting = &altCopy

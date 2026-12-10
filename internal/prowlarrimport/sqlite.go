@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -15,6 +16,8 @@ import (
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
+	"github.com/nklmilojevic/telecine/internal/sqliteuri"
 	_ "modernc.org/sqlite"
 )
 
@@ -76,7 +79,7 @@ func ReadBackupZip(ctx context.Context, zipPath, configXMLOverride string) (Snap
 		return Snapshot{}, fmt.Errorf("close extracted prowlarr.db: %w", err)
 	}
 
-	snap, err := readSQLiteFile(ctx, tmpPath)
+	snap, err := readImmutableSQLiteFile(ctx, tmpPath)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -142,18 +145,14 @@ func looksLikeZipFile(filePath string) (bool, error) {
 		}
 		return true, nil
 	}
-	f, err := os.Open(trimmed)
-	if err != nil {
+	var hdr [4]byte
+	if err := sqlitesnap.ReadSourcePrefix(trimmed, hdr[:]); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
 		return false, err
 	}
-	defer func() { _ = f.Close() }()
-
-	var hdr [4]byte
-	n, rerr := io.ReadFull(f, hdr[:])
-	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-		return false, rerr
-	}
-	return n == len(zipMagic) && bytes.Equal(hdr[:], zipMagic), nil
+	return bytes.Equal(hdr[:], zipMagic), nil
 }
 
 func validateZipEntryPath(name string) error {
@@ -215,7 +214,44 @@ func readZipEntryBytes(zf *zip.File, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func openReadOnlyProwlarrDB(dbPath string) (*sql.DB, error) {
+var (
+	mkStageDirFunc    = os.MkdirTemp
+	afterTagsReadHook func()
+)
+
+type sqliteQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func openStagedOfflineWALDB(ctx context.Context, absPath string) (*sql.DB, func(), error) {
+	tmpDir, err := mkStageDirFunc("", "telecine-prowlarr-wal-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create temp staging dir for prowlarr WAL: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+
+	stagedDB := filepath.Join(tmpDir, "prowlarr.db")
+	if err := sqlitesnap.StageOfflineWALFiles(ctx, absPath, stagedDB); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	q := url.Values{}
+	q.Set("mode", "rw")
+	q.Add("_pragma", "busy_timeout(5000)")
+	db, err := sql.Open("sqlite", sqliteuri.File(stagedDB, q))
+	if err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("open staged prowlarr.db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	return db, cleanup, nil
+}
+
+// openImmutableProwlarrDB opens a private, already-closed SQLite main file (such as
+// one freshly extracted from a backup ZIP without sidecars) directly with mode=ro and
+// immutable=1 so WAL-mode headers are read in place without copying the file a second time.
+func openImmutableProwlarrDB(dbPath string) (*sql.DB, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("prowlarr.db path must not be empty")
 	}
@@ -226,36 +262,121 @@ func openReadOnlyProwlarrDB(dbPath string) (*sql.DB, error) {
 	if _, err := os.Stat(absPath); err != nil {
 		return nil, fmt.Errorf("stat prowlarr.db %q: %w", absPath, err)
 	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		absPath = resolved
+	}
 
 	q := url.Values{}
 	q.Set("mode", "ro")
 	q.Set("immutable", "1")
 	q.Add("_pragma", "query_only(1)")
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: q.Encode(),
-	}
-	db, err := sql.Open("sqlite", u.String())
+	db, err := sql.Open("sqlite", sqliteuri.File(absPath, q))
 	if err != nil {
-		return nil, fmt.Errorf("open prowlarr.db read-only: %w", err)
+		return nil, fmt.Errorf("open prowlarr.db immutable: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	return db, nil
 }
 
-func readSQLiteFile(ctx context.Context, dbPath string) (Snapshot, error) {
-	db, err := openReadOnlyProwlarrDB(dbPath)
+func readImmutableSQLiteFile(ctx context.Context, dbPath string) (Snapshot, error) {
+	db, err := openImmutableProwlarrDB(dbPath)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	defer func() { _ = db.Close() }()
+	return readSQLiteSnapshot(ctx, db)
+}
 
+func readSQLiteFile(ctx context.Context, dbPath string) (Snapshot, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return Snapshot{}, fmt.Errorf("prowlarr.db path must not be empty")
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("resolve prowlarr.db path: %w", err)
+	}
+	if _, err := os.Stat(absPath); err != nil {
+		return Snapshot{}, fmt.Errorf("stat prowlarr.db %q: %w", absPath, err)
+	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		absPath = resolved
+	}
+
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return Snapshot{}, err
+		}
+
+		walPath := absPath + "-wal"
+		shmPath := absPath + "-shm"
+		hasSHM, err := sqlitesnap.HasLiveSHMOrProbe(ctx, absPath)
+		if err != nil {
+			return Snapshot{}, err
+		}
+
+		if !hasSHM {
+			walInfo, walErr := os.Stat(walPath)
+			hasNonEmptyWAL := walErr == nil && walInfo.Size() > 0
+			isWAL, hdrErr := sqlitesnap.IsSQLiteWALHeader(absPath)
+			if hdrErr != nil {
+				return Snapshot{}, fmt.Errorf("inspect prowlarr.db header: %w", hdrErr)
+			}
+			if hasNonEmptyWAL || isWAL {
+				db, cleanup, stageErr := openStagedOfflineWALDB(ctx, absPath)
+				if stageErr == nil {
+					snap, readErr := readSQLiteSnapshot(ctx, db)
+					_ = db.Close()
+					cleanup()
+					return snap, readErr
+				}
+				if !errors.Is(stageErr, sqlitesnap.ErrLiveSHMAppeared) {
+					return Snapshot{}, stageErr
+				}
+				// A live WAL writer created -shm concurrently; fall through to live read-only open.
+			}
+		}
+
+		db, guard, liveCleanup, err := sqlitesnap.OpenLiveReadOnly(absPath)
+		if err != nil {
+			return Snapshot{}, fmt.Errorf("open prowlarr.db read-only: %w", err)
+		}
+		snap, readErr := readSQLiteSnapshot(ctx, db)
+		_ = db.Close()
+		liveCleanup()
+		if readErr == nil {
+			return snap, nil
+		}
+		lastErr = readErr
+		sidecarDisappeared := guard.WasSidecarBlocked()
+		if !sidecarDisappeared {
+			if _, statErr := os.Stat(shmPath); errors.Is(statErr, os.ErrNotExist) {
+				if isWAL, hdrErr := sqlitesnap.IsSQLiteWALHeader(absPath); hdrErr == nil && isWAL {
+					sidecarDisappeared = true
+				}
+			}
+		}
+		if sidecarDisappeared && attempt+1 < maxAttempts {
+			continue
+		}
+		return Snapshot{}, readErr
+	}
+	return Snapshot{}, lastErr
+}
+
+func readSQLiteSnapshot(ctx context.Context, db *sql.DB) (Snapshot, error) {
 	if err := db.PingContext(ctx); err != nil {
 		return Snapshot{}, fmt.Errorf("ping prowlarr.db: %w", err)
 	}
 
-	tables, err := listSQLiteTables(ctx, db)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("begin read-only prowlarr.db transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	tables, err := listSQLiteTables(ctx, tx)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -263,12 +384,15 @@ func readSQLiteFile(ctx context.Context, dbPath string) (Snapshot, error) {
 	var snap Snapshot
 
 	if tbl, ok := tables["tags"]; ok {
-		if snap.Tags, err = readSQLiteTags(ctx, db, tbl); err != nil {
+		if snap.Tags, err = readSQLiteTags(ctx, tx, tbl); err != nil {
 			return Snapshot{}, err
+		}
+		if afterTagsReadHook != nil {
+			afterTagsReadHook()
 		}
 	}
 	if tbl, ok := tables["indexers"]; ok {
-		idx, skipped, warns, ierr := readSQLiteIndexers(ctx, db, tbl)
+		idx, skipped, warns, ierr := readSQLiteIndexers(ctx, tx, tbl)
 		if ierr != nil {
 			return Snapshot{}, ierr
 		}
@@ -277,7 +401,7 @@ func readSQLiteFile(ctx context.Context, dbPath string) (Snapshot, error) {
 		snap.Warnings = append(snap.Warnings, warns...)
 	}
 	if tbl, ok := tables["indexerproxies"]; ok {
-		proxies, skipped, warns, perr := readSQLiteIndexerProxies(ctx, db, tbl)
+		proxies, skipped, warns, perr := readSQLiteIndexerProxies(ctx, tx, tbl)
 		if perr != nil {
 			return Snapshot{}, perr
 		}
@@ -286,7 +410,7 @@ func readSQLiteFile(ctx context.Context, dbPath string) (Snapshot, error) {
 		snap.Warnings = append(snap.Warnings, warns...)
 	}
 	if tbl, ok := tables["downloadclients"]; ok {
-		dcs, skipped, warns, derr := readSQLiteDownloadClients(ctx, db, tbl)
+		dcs, skipped, warns, derr := readSQLiteDownloadClients(ctx, tx, tbl)
 		if derr != nil {
 			return Snapshot{}, derr
 		}
@@ -295,7 +419,7 @@ func readSQLiteFile(ctx context.Context, dbPath string) (Snapshot, error) {
 		snap.Warnings = append(snap.Warnings, warns...)
 	}
 	if tbl, ok := tables["notifications"]; ok {
-		notifs, skipped, warns, nerr := readSQLiteNotifications(ctx, db, tbl)
+		notifs, skipped, warns, nerr := readSQLiteNotifications(ctx, tx, tbl)
 		if nerr != nil {
 			return Snapshot{}, nerr
 		}
@@ -307,7 +431,7 @@ func readSQLiteFile(ctx context.Context, dbPath string) (Snapshot, error) {
 	return snap, nil
 }
 
-func listSQLiteTables(ctx context.Context, db *sql.DB) (map[string]string, error) {
+func listSQLiteTables(ctx context.Context, db sqliteQuerier) (map[string]string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
 	if err != nil {
 		return nil, fmt.Errorf("list prowlarr.db tables: %w", err)
@@ -332,7 +456,7 @@ func quoteIdent(ident string) string {
 	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
 }
 
-func listTableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]string, error) {
+func listTableColumns(ctx context.Context, db sqliteQuerier, tableName string) (map[string]string, error) {
 	query := fmt.Sprintf("PRAGMA table_info(%s)", quoteIdent(tableName))
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
@@ -357,7 +481,7 @@ func listTableColumns(ctx context.Context, db *sql.DB, tableName string) (map[st
 	return cols, rows.Err()
 }
 
-func queryTableRows(ctx context.Context, db *sql.DB, tableName string, allowedCols []string) ([]propMap, map[string]string, error) {
+func queryTableRows(ctx context.Context, db sqliteQuerier, tableName string, allowedCols []string) ([]propMap, map[string]string, error) {
 	existingCols, err := listTableColumns(ctx, db, tableName)
 	if err != nil {
 		return nil, nil, err
@@ -412,7 +536,7 @@ func queryTableRows(ctx context.Context, db *sql.DB, tableName string, allowedCo
 	return out, existingCols, rows.Err()
 }
 
-func readSQLiteTags(ctx context.Context, db *sql.DB, tableName string) ([]domain.Tag, error) {
+func readSQLiteTags(ctx context.Context, db sqliteQuerier, tableName string) ([]domain.Tag, error) {
 	rows, _, err := queryTableRows(ctx, db, tableName, []string{"id", "label"})
 	if err != nil {
 		return nil, err
@@ -455,7 +579,7 @@ func decodeTagIDs(raw string) []int64 {
 	return nil
 }
 
-func readSQLiteIndexers(ctx context.Context, db *sql.DB, tableName string) ([]domain.IndexerConfig, []SkippedProvider, []string, error) {
+func readSQLiteIndexers(ctx context.Context, db sqliteQuerier, tableName string) ([]domain.IndexerConfig, []SkippedProvider, []string, error) {
 	rows, cols, err := queryTableRows(ctx, db, tableName, []string{
 		"id", "name", "implementation", "settings", "configcontract",
 		"enable", "enablerss", "enableautomaticsearch", "enableinteractivesearch",
@@ -520,7 +644,7 @@ func readSQLiteIndexers(ctx context.Context, db *sql.DB, tableName string) ([]do
 	return out, skipped, warnings, nil
 }
 
-func readSQLiteIndexerProxies(ctx context.Context, db *sql.DB, tableName string) ([]domain.IndexerProxyConfig, []SkippedProvider, []string, error) {
+func readSQLiteIndexerProxies(ctx context.Context, db sqliteQuerier, tableName string) ([]domain.IndexerProxyConfig, []SkippedProvider, []string, error) {
 	rows, _, err := queryTableRows(ctx, db, tableName, []string{
 		"id", "name", "implementation", "settings", "configcontract", "tags",
 	})
@@ -557,7 +681,7 @@ func readSQLiteIndexerProxies(ctx context.Context, db *sql.DB, tableName string)
 	return out, skipped, warnings, nil
 }
 
-func readSQLiteDownloadClients(ctx context.Context, db *sql.DB, tableName string) ([]domain.DownloadClientConfig, []SkippedProvider, []string, error) {
+func readSQLiteDownloadClients(ctx context.Context, db sqliteQuerier, tableName string) ([]domain.DownloadClientConfig, []SkippedProvider, []string, error) {
 	rows, _, err := queryTableRows(ctx, db, tableName, []string{
 		"id", "enable", "name", "implementation", "settings", "configcontract",
 		"priority", "removecompleteddownloads", "removefaileddownloads", "tags",
@@ -601,7 +725,7 @@ func readSQLiteDownloadClients(ctx context.Context, db *sql.DB, tableName string
 	return out, skipped, warnings, nil
 }
 
-func readSQLiteNotifications(ctx context.Context, db *sql.DB, tableName string) ([]domain.NotificationConfig, []SkippedProvider, []string, error) {
+func readSQLiteNotifications(ctx context.Context, db sqliteQuerier, tableName string) ([]domain.NotificationConfig, []SkippedProvider, []string, error) {
 	rows, _, err := queryTableRows(ctx, db, tableName, []string{
 		"id", "name", "implementation", "configcontract", "settings", "tags",
 		"ongrab", "ondownload", "onupgrade", "onrename", "onmovieadded",

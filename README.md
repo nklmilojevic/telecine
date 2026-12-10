@@ -100,6 +100,8 @@ printf '%s\n' "$BAZARR_API_KEY" | telecine import-bazarr --url http://bazarr:676
 
 Re-running any import is idempotent and skips unsupported providers with an explicit summary. For Bazarr, live API imports migrate settings, providers, language profiles, and movie/series profile assignments; supply a backup `.zip` (or `--from-db bazarr.db`) to also migrate subtitle history and blocklist.
 
+Sonarr live API imports are limited to 500 pages each for history and blocklist (200 entries per page). If either exceeds that limit, import a Sonarr backup ZIP or offline `sonarr.db` with `--from-db` instead.
+
 ## Development
 
 Requirements: Go 1.27.4+, Node 22+ & pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.

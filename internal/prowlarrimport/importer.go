@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationcred"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -222,10 +224,15 @@ func applyWithQueries(
 			proxyTagIDs[remapped] = struct{}{}
 		}
 	}
-	if err := applyIndexers(ctx, q, snap.Indexers, tagIDMap, proxyTagIDs, maskedLookup, dryRun, &report); err != nil {
+	existingIndexers, err := q.ListIndexers(ctx)
+	if err != nil {
+		return Report{}, fmt.Errorf("list indexers: %w", err)
+	}
+	proxyRoutes, err := applyIndexerProxies(ctx, q, snap.IndexerProxies, existingIndexers, tagIDMap, maskedLookup, dryRun, &report)
+	if err != nil {
 		return Report{}, err
 	}
-	if err := applyIndexerProxies(ctx, q, snap.IndexerProxies, tagIDMap, maskedLookup, dryRun, &report); err != nil {
+	if err := applyIndexers(ctx, q, snap.Indexers, existingIndexers, tagIDMap, proxyTagIDs, proxyRoutes, maskedLookup, dryRun, &report); err != nil {
 		return Report{}, err
 	}
 	if err := applyDownloadClients(ctx, q, snap.DownloadClients, tagIDMap, maskedLookup, dryRun, &report); err != nil {
@@ -316,21 +323,31 @@ func applyIndexers(
 	ctx context.Context,
 	q *sqlc.Queries,
 	indexers []domain.IndexerConfig,
+	existingRows []sqlc.Indexer,
 	tagIDMap map[int64]int64,
 	proxyTagIDs map[int64]struct{},
+	proxyRoutes proxyRoutePlan,
 	maskedLookup map[maskedProviderKey]map[string]bool,
 	dryRun bool,
 	report *Report,
 ) error {
-	existingRows, err := q.ListIndexers(ctx)
-	if err != nil {
-		return fmt.Errorf("list indexers: %w", err)
-	}
 	byName := make(map[string]sqlc.Indexer, len(existingRows))
 	for _, r := range existingRows {
 		byName[r.Name] = r
 	}
 
+	skipRejectedProxy := func(name string, tags []int64) bool {
+		if proxyRoutes.keepsRequestedRoute(tags) {
+			return false
+		}
+		report.Counts.Indexers.Skipped++
+		report.Warnings = append(report.Warnings, fmt.Sprintf("skipped indexer %q: its requested proxy route could not be applied", name))
+		return true
+	}
+
+	loadProxyRoutes := func() ([]domain.IndexerProxyConfig, error) {
+		return proxyRoutes.accepted, nil
+	}
 	for _, idx := range indexers {
 		name := strings.TrimSpace(idx.Name)
 		report.Counts.Indexers.Total++
@@ -349,6 +366,7 @@ func applyIndexers(
 		}
 		tagsJSON, _ := json.Marshal(tags)
 		maskedFields := maskedLookup[maskedProviderKey{kind: "indexer", name: name}]
+		mask := migrationcred.MaskedFields{APIKey: maskedFields["apikey"], ClearUnavailable: true}
 
 		if ex, ok := byName[name]; ok {
 			var exSettings domain.IndexerSettings
@@ -363,8 +381,8 @@ func applyIndexers(
 			if ex.Kind != string(idx.Kind) || exBase != inBase {
 				report.Counts.Indexers.Skipped++
 				report.Warnings = append(report.Warnings, fmt.Sprintf(
-					"skipped indexer %q: name collides with existing %s indexer (%s) vs incoming %s (%s)",
-					name, ex.Kind, exBase, idx.Kind, inBase,
+					"skipped indexer %q: name collides with an indexer of a different kind or base URL",
+					name,
 				))
 				continue
 			}
@@ -389,9 +407,20 @@ func applyIndexers(
 				}
 			}
 			slices.Sort(mergedTags)
+			if skipRejectedProxy(name, mergedTags) {
+				continue
+			}
 			mergedTagsJSON, _ := json.Marshal(mergedTags)
 
-			mergedSettings := mergeIndexerSecrets(idx.Settings, exSettings, maskedFields)
+			mergedSettings, conflict, err := migrationcred.MergeIndexerAPIKey(idx.Settings, &ex.SettingsJson, mask, ex.TagsJson, mergedTags, loadProxyRoutes)
+			if err != nil {
+				return err
+			}
+			if conflict != "" {
+				report.Counts.Indexers.Skipped++
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped indexer %q: masked credentials cannot be bound to the stored API endpoint and proxy route", name))
+				continue
+			}
 			settingsJSON, merr := json.Marshal(mergedSettings)
 			if merr != nil {
 				return fmt.Errorf("marshal indexer %q settings: %w", name, merr)
@@ -430,7 +459,10 @@ func applyIndexers(
 			continue
 		}
 
-		cleanSettings := mergeIndexerSecrets(idx.Settings, nil, maskedFields)
+		if skipRejectedProxy(name, tags) {
+			continue
+		}
+		cleanSettings, _, _ := migrationcred.MergeIndexerAPIKey(idx.Settings, nil, mask, "", nil, nil)
 		settingsJSON, merr := json.Marshal(cleanSettings)
 		if merr != nil {
 			return fmt.Errorf("marshal indexer %q settings: %w", name, merr)
@@ -474,35 +506,60 @@ func applyIndexerProxies(
 	ctx context.Context,
 	q *sqlc.Queries,
 	proxies []domain.IndexerProxyConfig,
+	existingIndexers []sqlc.Indexer,
 	tagIDMap map[int64]int64,
 	maskedLookup map[maskedProviderKey]map[string]bool,
 	dryRun bool,
 	report *Report,
-) error {
-	existingRows, err := q.ListIndexerProxies(ctx)
+) (proxyRoutePlan, error) {
+	rows, err := q.ListIndexerProxies(ctx)
 	if err != nil {
-		return fmt.Errorf("list indexer proxies: %w", err)
+		return proxyRoutePlan{}, fmt.Errorf("list indexer proxies: %w", err)
 	}
-	byName := make(map[string]sqlc.IndexerProxy, len(existingRows))
-	for _, r := range existingRows {
-		byName[r.Name] = r
+	plan := proxyRoutePlan{accepted: migrationcred.ReadProxyRoutes(rows)}
+	if len(proxies) == 0 {
+		return plan, nil
 	}
+	plan.requested = slices.Clone(plan.accepted)
+	keyedTags := keyedIndexerTags(existingIndexers)
+	byName := make(map[string]int, len(rows))
+	for i, r := range rows {
+		byName[r.Name] = i
+	}
+	requestedSlots := maps.Clone(byName)
 
 	for _, p := range proxies {
 		name := strings.TrimSpace(p.Name)
+		p.Name = name
+		p.Tags = remapTagIDs(p.Tags, tagIDMap)
 		report.Counts.IndexerProxies.Total++
 		if name == "" {
+			if plan.requested != nil {
+				plan.requested = append(plan.requested, p)
+			}
+			plan.hasRejected = true
 			report.Counts.IndexerProxies.Skipped++
 			report.Warnings = append(report.Warnings, "skipped indexer proxy with empty name")
 			continue
 		}
 
-		tags := remapTagIDs(p.Tags, tagIDMap)
-		tagsJSON, _ := json.Marshal(tags)
+		if plan.requested != nil {
+			if slot, exists := requestedSlots[name]; exists {
+				plan.requested[slot] = p
+			} else {
+				requestedSlots[name] = len(plan.requested)
+				plan.requested = append(plan.requested, p)
+			}
+		}
+		tagsJSON, _ := json.Marshal(p.Tags)
 		maskedFields := maskedLookup[maskedProviderKey{kind: "indexer_proxy", name: name}]
-
-		if ex, ok := byName[name]; ok {
+		var storedJSON *string
+		slot, exists := byName[name]
+		var ex sqlc.IndexerProxy
+		if exists {
+			ex = rows[slot]
 			if ex.Kind != string(p.Kind) {
+				plan.hasRejected = true
 				report.Counts.IndexerProxies.Skipped++
 				report.Warnings = append(report.Warnings, fmt.Sprintf(
 					"skipped indexer proxy %q: name collides with existing kind %q vs incoming kind %q",
@@ -510,47 +567,15 @@ func applyIndexerProxies(
 				))
 				continue
 			}
-
-			var exPayload indexerProxySettingsPayload
-			_ = json.Unmarshal([]byte(ex.SettingsJson), &exPayload)
-
-			password := mergeMaskedSecret(p.Password, exPayload.Password, maskedFields["password"])
-			payload := indexerProxySettingsPayload{
-				Host:           p.Host,
-				Port:           p.Port,
-				Username:       p.Username,
-				Password:       password,
-				RequestTimeout: p.RequestTimeout,
-			}
-			settingsJSON, merr := json.Marshal(payload)
-			if merr != nil {
-				return fmt.Errorf("marshal indexer proxy %q settings: %w", name, merr)
-			}
-
-			if ex.Kind == string(p.Kind) &&
-				ex.SettingsJson == string(settingsJSON) &&
-				ex.TagsJson == string(tagsJSON) {
-				report.Counts.IndexerProxies.Unchanged++
-				continue
-			}
-			if !dryRun {
-				upd, uerr := q.UpdateIndexerProxy(ctx, sqlc.UpdateIndexerProxyParams{
-					ID:           ex.ID,
-					Kind:         string(p.Kind),
-					Name:         name,
-					SettingsJson: string(settingsJSON),
-					TagsJson:     string(tagsJSON),
-				})
-				if uerr != nil {
-					return fmt.Errorf("update indexer proxy %q: %w", name, uerr)
-				}
-				byName[name] = upd
-			}
-			report.Counts.IndexerProxies.Updated++
+			storedJSON = &ex.SettingsJson
+		}
+		password, allowed := migrationcred.MergeProxyPassword(p, storedJSON, maskedFields["password"])
+		if !allowed {
+			plan.hasRejected = true
+			report.Counts.IndexerProxies.Skipped++
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped indexer proxy %q: masked credentials cannot be bound to the stored endpoint and account", name))
 			continue
 		}
-
-		password := mergeMaskedSecret(p.Password, "", maskedFields["password"])
 		payload := indexerProxySettingsPayload{
 			Host:           p.Host,
 			Port:           p.Port,
@@ -558,33 +583,60 @@ func applyIndexerProxies(
 			Password:       password,
 			RequestTimeout: p.RequestTimeout,
 		}
-		settingsJSON, merr := json.Marshal(payload)
-		if merr != nil {
-			return fmt.Errorf("marshal indexer proxy %q settings: %w", name, merr)
+		settingsJSON, err := json.Marshal(payload)
+		if err != nil {
+			return proxyRoutePlan{}, fmt.Errorf("marshal indexer proxy %q settings: %w", name, err)
+		}
+		if exists && ex.SettingsJson == string(settingsJSON) && ex.TagsJson == string(tagsJSON) {
+			report.Counts.IndexerProxies.Unchanged++
+			continue
 		}
 
-		if !dryRun {
-			created, cerr := q.CreateIndexerProxy(ctx, sqlc.CreateIndexerProxyParams{
-				Kind:         string(p.Kind),
-				Name:         name,
-				SettingsJson: string(settingsJSON),
-				TagsJson:     string(tagsJSON),
-			})
-			if cerr != nil {
-				return fmt.Errorf("create indexer proxy %q: %w", name, cerr)
-			}
-			byName[name] = created
-		} else {
-			byName[name] = sqlc.IndexerProxy{
-				Kind:         string(p.Kind),
-				Name:         name,
-				SettingsJson: string(settingsJSON),
-				TagsJson:     string(tagsJSON),
+		var planned []domain.IndexerProxyConfig
+		if plan.accepted != nil {
+			planned = slices.Clone(plan.accepted)
+			if exists {
+				planned[slot] = p
+			} else {
+				// ListIndexerProxies orders by ID; new proxies sort last.
+				planned = append(planned, p)
 			}
 		}
-		report.Counts.IndexerProxies.Created++
+		if !preservesProxyRoutes(keyedTags, plan.accepted, planned) {
+			plan.hasRejected = true
+			report.Counts.IndexerProxies.Skipped++
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped indexer proxy %q: stored indexer credentials cannot be bound to the planned proxy route", name))
+			continue
+		}
+
+		saved := sqlc.IndexerProxy{ID: ex.ID, Kind: string(p.Kind), Name: name, SettingsJson: string(settingsJSON), TagsJson: string(tagsJSON)}
+		if exists {
+			if !dryRun {
+				saved, err = q.UpdateIndexerProxy(ctx, sqlc.UpdateIndexerProxyParams{
+					ID: saved.ID, Kind: saved.Kind, Name: saved.Name, SettingsJson: saved.SettingsJson, TagsJson: saved.TagsJson,
+				})
+				if err != nil {
+					return proxyRoutePlan{}, fmt.Errorf("update indexer proxy %q: %w", name, err)
+				}
+			}
+			rows[slot] = saved
+			report.Counts.IndexerProxies.Updated++
+		} else {
+			if !dryRun {
+				saved, err = q.CreateIndexerProxy(ctx, sqlc.CreateIndexerProxyParams{
+					Kind: saved.Kind, Name: saved.Name, SettingsJson: saved.SettingsJson, TagsJson: saved.TagsJson,
+				})
+				if err != nil {
+					return proxyRoutePlan{}, fmt.Errorf("create indexer proxy %q: %w", name, err)
+				}
+			}
+			byName[name] = len(rows)
+			rows = append(rows, saved)
+			report.Counts.IndexerProxies.Created++
+		}
+		plan.accepted = planned
 	}
-	return nil
+	return plan, nil
 }
 
 func applyDownloadClients(
@@ -617,6 +669,7 @@ func applyDownloadClients(
 		tags := remapTagIDs(dc.Tags, tagIDMap)
 		tagsJSON, _ := json.Marshal(tags)
 		maskedFields := maskedLookup[maskedProviderKey{kind: "download_client", name: name}]
+		mask := migrationcred.MaskedFields{APIKey: maskedFields["apikey"], Password: maskedFields["password"], ClearUnavailable: true}
 
 		if ex, ok := byName[name]; ok {
 			if ex.Kind != string(dc.Kind) {
@@ -635,7 +688,12 @@ func applyDownloadClients(
 				}
 			}
 
-			mergedSettings := mergeDownloadClientSecrets(dc.Settings, exSettings, maskedFields)
+			mergedSettings, allowed := migrationcred.MergeDownloadClientSecrets(dc.Settings, exSettings, true, mask)
+			if !allowed {
+				report.Counts.DownloadClients.Skipped++
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped download client %q: masked credentials cannot be bound to the stored endpoint and account", name))
+				continue
+			}
 			settingsJSON, merr := json.Marshal(mergedSettings)
 			if merr != nil {
 				return fmt.Errorf("marshal download client %q settings: %w", name, merr)
@@ -672,7 +730,7 @@ func applyDownloadClients(
 			continue
 		}
 
-		cleanSettings := mergeDownloadClientSecrets(dc.Settings, nil, maskedFields)
+		cleanSettings, _ := migrationcred.MergeDownloadClientSecrets(dc.Settings, nil, false, mask)
 		settingsJSON, merr := json.Marshal(cleanSettings)
 		if merr != nil {
 			return fmt.Errorf("marshal download client %q settings: %w", name, merr)
@@ -744,6 +802,7 @@ func applyNotifications(
 		tags := remapTagIDs(n.Tags, tagIDMap)
 		tagsJSON, _ := json.Marshal(tags)
 		maskedFields := maskedLookup[maskedProviderKey{kind: "notification", name: name}]
+		isMasked := func(field string) bool { return maskedFields[field] }
 
 		if ex, ok := byName[name]; ok {
 			if ex.Kind != string(n.Kind) {
@@ -755,14 +814,12 @@ func applyNotifications(
 				continue
 			}
 
-			var exSettings domain.NotificationSettings
-			if domain.NotificationKind(ex.Kind).Valid() {
-				if decoded, uerr := domain.UnmarshalNotificationSettings(domain.NotificationKind(ex.Kind), []byte(ex.SettingsJson)); uerr == nil {
-					exSettings = decoded
-				}
+			mergedSettings, conflict := migrationcred.MergeNotificationSecrets(n.Settings, &ex.SettingsJson, isMasked, true)
+			if conflict != "" {
+				report.Counts.Notifications.Skipped++
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped notification %q: masked credentials cannot be reused across changed %s", name, conflict))
+				continue
 			}
-
-			mergedSettings := mergeNotificationSecrets(n.Settings, exSettings, maskedFields)
 			settingsJSON, merr := json.Marshal(mergedSettings)
 			if merr != nil {
 				return fmt.Errorf("marshal notification %q settings: %w", name, merr)
@@ -797,7 +854,7 @@ func applyNotifications(
 			continue
 		}
 
-		cleanSettings := mergeNotificationSecrets(n.Settings, nil, maskedFields)
+		cleanSettings, _ := migrationcred.MergeNotificationSecrets(n.Settings, nil, isMasked, true)
 		settingsJSON, merr := json.Marshal(cleanSettings)
 		if merr != nil {
 			return fmt.Errorf("marshal notification %q settings: %w", name, merr)
@@ -847,111 +904,6 @@ func indexerBaseURL(kind domain.IndexerKind, settings domain.IndexerSettings) st
 		}
 	}
 	return ""
-}
-
-func mergeMaskedSecret(incomingVal, existingVal string, fieldMasked bool) string {
-	if strings.TrimSpace(incomingVal) == maskedSecret || fieldMasked {
-		if existingVal != "" && strings.TrimSpace(existingVal) != maskedSecret {
-			return existingVal
-		}
-		return ""
-	}
-	return incomingVal
-}
-
-func mergeIndexerSecrets(incoming, existing domain.IndexerSettings, masked map[string]bool) domain.IndexerSettings {
-	switch in := incoming.(type) {
-	case domain.TorznabSettings:
-		var exKey string
-		if ex, ok := existing.(domain.TorznabSettings); ok {
-			exKey = ex.APIKey
-		}
-		in.APIKey = mergeMaskedSecret(in.APIKey, exKey, masked["apikey"])
-		return in
-	case domain.NewznabSettings:
-		var exKey string
-		if ex, ok := existing.(domain.NewznabSettings); ok {
-			exKey = ex.APIKey
-		}
-		in.APIKey = mergeMaskedSecret(in.APIKey, exKey, masked["apikey"])
-		return in
-	default:
-		return incoming
-	}
-}
-
-func mergeDownloadClientSecrets(incoming, existing domain.DownloadClientSettings, masked map[string]bool) domain.DownloadClientSettings {
-	switch in := incoming.(type) {
-	case domain.QBittorrentSettings:
-		var exKey, exPass string
-		if ex, ok := existing.(domain.QBittorrentSettings); ok {
-			exKey = ex.APIKey
-			exPass = ex.Password
-		}
-		in.APIKey = mergeMaskedSecret(in.APIKey, exKey, masked["apikey"])
-		in.Password = mergeMaskedSecret(in.Password, exPass, masked["password"])
-		return in
-	case domain.TransmissionSettings:
-		var exPass string
-		if ex, ok := existing.(domain.TransmissionSettings); ok {
-			exPass = ex.Password
-		}
-		in.Password = mergeMaskedSecret(in.Password, exPass, masked["password"])
-		return in
-	case domain.SABnzbdSettings:
-		var exKey, exPass string
-		if ex, ok := existing.(domain.SABnzbdSettings); ok {
-			exKey = ex.APIKey
-			exPass = ex.Password
-		}
-		in.APIKey = mergeMaskedSecret(in.APIKey, exKey, masked["apikey"])
-		in.Password = mergeMaskedSecret(in.Password, exPass, masked["password"])
-		return in
-	case domain.NZBGetSettings:
-		var exPass string
-		if ex, ok := existing.(domain.NZBGetSettings); ok {
-			exPass = ex.Password
-		}
-		in.Password = mergeMaskedSecret(in.Password, exPass, masked["password"])
-		return in
-	default:
-		return incoming
-	}
-}
-
-func mergeNotificationSecrets(incoming, existing domain.NotificationSettings, masked map[string]bool) domain.NotificationSettings {
-	switch in := incoming.(type) {
-	case domain.WebhookSettings:
-		var exPass string
-		if ex, ok := existing.(domain.WebhookSettings); ok {
-			exPass = ex.Password
-		}
-		in.Password = mergeMaskedSecret(in.Password, exPass, masked["password"])
-		return in
-	case domain.AppriseSettings:
-		var exPass string
-		if ex, ok := existing.(domain.AppriseSettings); ok {
-			exPass = ex.AuthPassword
-		}
-		in.AuthPassword = mergeMaskedSecret(in.AuthPassword, exPass, masked["authpassword"])
-		return in
-	case domain.PlexSettings:
-		var exToken string
-		if ex, ok := existing.(domain.PlexSettings); ok {
-			exToken = ex.AuthToken
-		}
-		in.AuthToken = mergeMaskedSecret(in.AuthToken, exToken, masked["authtoken"])
-		return in
-	case domain.JellyfinSettings:
-		var exKey string
-		if ex, ok := existing.(domain.JellyfinSettings); ok {
-			exKey = ex.APIKey
-		}
-		in.APIKey = mergeMaskedSecret(in.APIKey, exKey, masked["apikey"])
-		return in
-	default:
-		return incoming
-	}
 }
 
 func syncHostSettingAPIKey(ctx context.Context, q *sqlc.Queries, apiKey, nowStr string) error {
@@ -1033,7 +985,7 @@ func redactErrorWithOpts(opts Options, err error) error {
 	if err == nil {
 		return nil
 	}
-	return errors.New(redactStringWithOpts(opts, []string{strings.TrimSpace(opts.FromAPIKey)}, err.Error()))
+	return &redactedError{message: redactStringWithOpts(opts, []string{strings.TrimSpace(opts.FromAPIKey)}, err.Error()), cause: err}
 }
 
 func scrubReportWarnings(report *Report, opts Options, extractedKey string) {

@@ -20,7 +20,7 @@ type jellyfinNotifier struct {
 }
 
 func newJellyfinNotifier(cfg domain.NotificationConfig, settings domain.JellyfinSettings, o options) (*jellyfinNotifier, error) {
-	baseURL, err := buildBaseURL(settings.Host, settings.Port, settings.UseSSL, settings.URLBase)
+	baseURL, err := BuildBaseURL(settings.Host, settings.Port, settings.UseSSL, settings.URLBase)
 	if err != nil {
 		return nil, fmt.Errorf("jellyfin %q: %w", cfg.Name, err)
 	}
