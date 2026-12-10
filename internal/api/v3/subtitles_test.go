@@ -141,6 +141,22 @@ func TestSubtitleAPIRoutes(t *testing.T) {
 		}
 	}
 
+	// GET /api/v3/subtitles/history clamps pageSize to 200 (matching ListHistory).
+	rec = reqJSON(http.MethodGet, "/api/v3/subtitles/history?page=1&pageSize=500", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("history clamp status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var histResp struct {
+		Page     int `json:"page"`
+		PageSize int `json:"pageSize"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &histResp); err != nil {
+		t.Fatalf("decode history response: %v", err)
+	}
+	if histResp.Page != 1 || histResp.PageSize != 200 {
+		t.Fatalf("expected clamped page=1 pageSize=200, got page=%d pageSize=%d", histResp.Page, histResp.PageSize)
+	}
+
 	// DELETE created profile
 	rec = reqJSON(http.MethodDelete, "/api/v3/subtitles/profile/"+strconv.FormatInt(created.ID, 10), nil)
 	if rec.Code != http.StatusOK {

@@ -38,6 +38,7 @@ var (
 	ErrNotFound              = errors.New("subtitle resource not found")
 	ErrNoMediaFile           = errors.New("media item has no imported video file on disk")
 	ErrInvalidSubtitlePath   = errors.New("subtitle path is invalid or outside video directory")
+	ErrInvalidDownloadURL    = errors.New("subtitle download URL is invalid or outside configured provider origin")
 )
 
 // LanguageItem defines a single desired language entry inside a subtitle profile.

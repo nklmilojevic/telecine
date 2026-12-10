@@ -238,34 +238,32 @@ func (p *OpenSubtitlesProvider) Search(ctx context.Context, target SearchTarget,
 		}
 	}
 
-	endpoint := p.baseURL() + "/subtitles?" + params.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	query := params.Encode()
+	statusCode, body, err := p.executeSearchRequest(ctx, query, token)
 	if err != nil {
 		return nil, err
 	}
-	p.applyHeaders(req, token)
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("opensubtitles search request: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read opensubtitles search response: %w", err)
+	if statusCode == http.StatusUnauthorized && token != "" {
+		refreshed, refreshErr := p.ensureToken(ctx, true)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		statusCode, body, err = p.executeSearchRequest(ctx, query, refreshed)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	switch resp.StatusCode {
+	switch statusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, fmt.Errorf("%w: HTTP %d", ErrUnauthorized, resp.StatusCode)
+		return nil, fmt.Errorf("%w: HTTP %d", ErrUnauthorized, statusCode)
 	case http.StatusTooManyRequests:
 		return nil, ErrRateLimited
 	case http.StatusNotAcceptable:
 		return nil, ErrDownloadLimitReached
 	default:
-		return nil, fmt.Errorf("opensubtitles search failed: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("opensubtitles search failed: HTTP %d", statusCode)
 	}
 
 	var parsed struct {
@@ -322,6 +320,27 @@ func (p *OpenSubtitlesProvider) Search(ctx context.Context, target SearchTarget,
 		})
 	}
 	return candidates, nil
+}
+
+func (p *OpenSubtitlesProvider) executeSearchRequest(ctx context.Context, query, token string) (int, []byte, error) {
+	endpoint := p.baseURL() + "/subtitles?" + query
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	p.applyHeaders(req, token)
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("opensubtitles search request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("read opensubtitles search response: %w", err)
+	}
+	return resp.StatusCode, body, nil
 }
 
 // Download fetches a subtitle file via POST /download followed by GET on the returned temporary link.

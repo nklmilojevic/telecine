@@ -28,64 +28,64 @@ func ScoreCandidate(target SearchTarget, desired LanguageItem, cand *Candidate) 
 	}
 
 	if cand.HashMatched {
+		score = maxScore
 		matches = append(matches, "hash")
-		cand.Score = 100
-		cand.Matches = dedupStrings(matches)
-		return
-	}
+	} else {
+		relLower := strings.ToLower(cand.ReleaseInfo)
+		sceneLower := strings.ToLower(target.SceneName)
 
-	relLower := strings.ToLower(cand.ReleaseInfo)
-	sceneLower := strings.ToLower(target.SceneName)
-
-	// Exact release string overlap.
-	if sceneLower != "" && relLower != "" && (strings.Contains(relLower, sceneLower) || strings.Contains(sceneLower, relLower)) {
-		score += 30
-		matches = append(matches, "release")
-	}
-
-	// Release group match.
-	if rg := strings.ToLower(strings.TrimSpace(target.ReleaseGroup)); rg != "" && relLower != "" {
-		if containsToken(relLower, rg) {
-			score += 20
-			matches = append(matches, "release_group")
+		// Exact release string overlap.
+		if sceneLower != "" && relLower != "" && (strings.Contains(relLower, sceneLower) || strings.Contains(sceneLower, relLower)) {
+			score += 30
+			matches = append(matches, "release")
 		}
-	}
 
-	// Source match (WEB-DL / WEBRip / BluRay / HDTV / Remux).
-	if src := normalizeSourceToken(target.Source); src != "" && relLower != "" {
-		if sourceMatches(relLower, src) {
-			score += 15
-			matches = append(matches, "source")
+		// Release group match.
+		if rg := strings.ToLower(strings.TrimSpace(target.ReleaseGroup)); rg != "" && relLower != "" {
+			if containsToken(relLower, rg) {
+				score += 20
+				matches = append(matches, "release_group")
+			}
 		}
-	}
 
-	// Resolution match (2160p, 1080p, 720p).
-	if res := strings.ToLower(strings.TrimSpace(target.Resolution)); res != "" && relLower != "" {
-		if strings.Contains(relLower, res) {
-			score += 10
-			matches = append(matches, "resolution")
+		// Source match (WEB-DL / WEBRip / BluRay / HDTV / Remux).
+		if src := normalizeSourceToken(target.Source); src != "" && relLower != "" {
+			if sourceMatches(relLower, src) {
+				score += 15
+				matches = append(matches, "source")
+			}
 		}
-	}
 
-	// Video codec match (x265/HEVC, x264/AVC, AV1).
-	if vc := normalizeVideoCodec(target.VideoCodec); vc != "" && relLower != "" {
-		if videoCodecMatches(relLower, vc) {
-			score += 8
-			matches = append(matches, "video_codec")
+		// Resolution match (2160p, 1080p, 720p).
+		if res := strings.ToLower(strings.TrimSpace(target.Resolution)); res != "" && relLower != "" {
+			if strings.Contains(relLower, res) {
+				score += 10
+				matches = append(matches, "resolution")
+			}
 		}
-	}
 
-	// Audio codec match (DDP/EAC3, Atmos, DTS, TrueHD, AAC).
-	if ac := strings.ToLower(strings.TrimSpace(target.AudioCodec)); ac != "" && relLower != "" {
-		if containsToken(relLower, ac) {
-			score += 5
-			matches = append(matches, "audio_codec")
+		// Video codec match (x265/HEVC, x264/AVC, AV1).
+		if vc := normalizeVideoCodec(target.VideoCodec); vc != "" && relLower != "" {
+			if videoCodecMatches(relLower, vc) {
+				score += 8
+				matches = append(matches, "video_codec")
+			}
+		}
+
+		// Audio codec match (DDP/EAC3, Atmos, DTS, TrueHD, AAC).
+		if ac := strings.ToLower(strings.TrimSpace(target.AudioCodec)); ac != "" && relLower != "" {
+			if containsToken(relLower, ac) {
+				score += 5
+				matches = append(matches, "audio_codec")
+			}
 		}
 	}
 
 	// Hearing impaired & forced alignment.
 	if cand.HI == desired.HI {
-		score += 2
+		if !cand.HashMatched {
+			score += 2
+		}
 		if desired.HI {
 			matches = append(matches, "hearing_impaired")
 		}
@@ -94,7 +94,9 @@ func ScoreCandidate(target SearchTarget, desired LanguageItem, cand *Candidate) 
 	}
 	if cand.Forced == desired.Forced {
 		if desired.Forced {
-			score += 5
+			if !cand.HashMatched {
+				score += 5
+			}
 			matches = append(matches, "forced")
 		}
 	} else {

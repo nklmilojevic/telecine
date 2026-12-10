@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	defaultTVSubtitlesBaseURL = "https://www.tvsubtitles.net"
-	tvSubtitlesUserAgent      = "Telecine/0.2"
+	defaultTVSubtitlesBaseURL             = "https://www.tvsubtitles.net"
+	tvSubtitlesUserAgent                  = "Telecine/0.2"
+	defaultTVSubtitlesEpisodeCacheTTL     = 1 * time.Hour
+	defaultTVSubtitlesMissingEpisodeRetry = 5 * time.Minute
 )
 
 var (
@@ -37,14 +39,22 @@ var (
 	reHTMLTags        = regexp.MustCompile(`<[^>]+>`)
 )
 
+type cachedSeasonEpisodes struct {
+	episodes  map[int]int
+	fetchedAt time.Time
+}
+
 // TVSubtitlesProvider implements Provider for tvsubtitles.net (TV episodes).
 type TVSubtitlesProvider struct {
-	baseURL    string
-	httpClient *http.Client
+	baseURL             string
+	httpClient          *http.Client
+	now                 func() time.Time
+	episodeCacheTTL     time.Duration
+	missingEpisodeRetry time.Duration
 
 	mu           sync.RWMutex
 	showCache    map[string]int
-	episodeCache map[string]map[int]int
+	episodeCache map[string]cachedSeasonEpisodes
 }
 
 // NewTVSubtitlesProvider constructs a tvsubtitles.net client.
@@ -57,10 +67,13 @@ func NewTVSubtitlesProvider(cfg TVSubtitlesSettings, httpClient *http.Client) *T
 		base = defaultTVSubtitlesBaseURL
 	}
 	return &TVSubtitlesProvider{
-		baseURL:      base,
-		httpClient:   httpClient,
-		showCache:    make(map[string]int),
-		episodeCache: make(map[string]map[int]int),
+		baseURL:             base,
+		httpClient:          httpClient,
+		now:                 time.Now,
+		episodeCacheTTL:     defaultTVSubtitlesEpisodeCacheTTL,
+		missingEpisodeRetry: defaultTVSubtitlesMissingEpisodeRetry,
+		showCache:           make(map[string]int),
+		episodeCache:        make(map[string]cachedSeasonEpisodes),
 	}
 }
 
@@ -188,11 +201,24 @@ func matchTVSubtitlesShow(pageHTML, seriesTitle string, year int) int {
 
 func (p *TVSubtitlesProvider) resolveEpisodeID(ctx context.Context, showID, season, episode int) (int, error) {
 	cacheKey := fmt.Sprintf("%d:%d", showID, season)
+	nowFn := p.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
 	p.mu.RLock()
-	if epMap, ok := p.episodeCache[cacheKey]; ok {
-		id := epMap[episode]
-		p.mu.RUnlock()
-		return id, nil
+	if entry, ok := p.episodeCache[cacheKey]; ok {
+		age := now.Sub(entry.fetchedAt)
+		id := entry.episodes[episode]
+		if id > 0 && age < p.episodeCacheTTL {
+			p.mu.RUnlock()
+			return id, nil
+		}
+		if id == 0 && age < p.missingEpisodeRetry {
+			p.mu.RUnlock()
+			return 0, nil
+		}
 	}
 	p.mu.RUnlock()
 
@@ -222,7 +248,10 @@ func (p *TVSubtitlesProvider) resolveEpisodeID(ctx context.Context, showID, seas
 
 	epMap := parseTVSubtitlesSeasonPage(string(bodyBytes), season)
 	p.mu.Lock()
-	p.episodeCache[cacheKey] = epMap
+	p.episodeCache[cacheKey] = cachedSeasonEpisodes{
+		episodes:  epMap,
+		fetchedAt: nowFn(),
+	}
 	p.mu.Unlock()
 	return epMap[episode], nil
 }
@@ -324,19 +353,29 @@ func parseTVSubtitlesEpisodePage(pageHTML, baseURL string, wantedCodes []string)
 func (p *TVSubtitlesProvider) Download(ctx context.Context, candidate Candidate) ([]byte, error) {
 	dl := strings.TrimSpace(candidate.DownloadURL)
 	if dl == "" && candidate.ID != "" {
-		dl = fmt.Sprintf("%s/download-%s.html", p.baseURL, url.PathEscape(candidate.ID))
+		subID := strings.TrimSpace(candidate.ID)
+		if !isDigitsOnly(subID) {
+			return nil, fmt.Errorf("%w: invalid tvsubtitles subtitle id %q", ErrInvalidDownloadURL, candidate.ID)
+		}
+		dl = fmt.Sprintf("%s/download-%s.html", p.baseURL, subID)
 	}
 	if dl == "" {
 		return nil, fmt.Errorf("%w: missing tvsubtitles download URL", ErrNotFound)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl, nil)
+	resolvedURL, baseOrigin, err := resolveSameOriginDownloadURL(p.baseURL, dl)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolvedURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", tvSubtitlesUserAgent)
 
-	resp, err := p.httpClient.Do(req)
+	client := sameOriginHTTPClient(p.httpClient, baseOrigin)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("tvsubtitles download request: %w", err)
 	}
@@ -350,6 +389,18 @@ func (p *TVSubtitlesProvider) Download(ctx context.Context, candidate Candidate)
 		return nil, fmt.Errorf("read tvsubtitles archive: %w", err)
 	}
 	return extractSubtitleFromZipOrRaw(raw)
+}
+
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func extractSubtitleFromZipOrRaw(raw []byte) ([]byte, error) {
