@@ -1,0 +1,304 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// TelecineSupervisor manages the lifecycle of a real bin/telecine subprocess.
+type TelecineSupervisor struct {
+	binPath    string
+	dataDir    string
+	logPath    string
+	port       int
+	sonarrPort int
+	tmdbURL    string
+	skyhookURL string
+
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	exited chan exitResult
+	logF   *os.File
+	apiKey string
+}
+
+type exitResult struct {
+	err error
+}
+
+// SupervisorConfig configures TelecineSupervisor.
+type SupervisorConfig struct {
+	BinPath    string
+	DataDir    string
+	LogPath    string
+	TMDBURL    string
+	SkyHookURL string
+}
+
+// NewTelecineSupervisor allocates two free localhost TCP ports and returns an unstarted supervisor.
+func NewTelecineSupervisor(cfg SupervisorConfig) (*TelecineSupervisor, error) {
+	port, err := allocateFreePort()
+	if err != nil {
+		return nil, fmt.Errorf("allocate telecine port: %w", err)
+	}
+	sonarrPort, err := allocateFreePort()
+	if err != nil {
+		return nil, fmt.Errorf("allocate sonarr port: %w", err)
+	}
+	for sonarrPort == port {
+		sonarrPort, err = allocateFreePort()
+		if err != nil {
+			return nil, fmt.Errorf("allocate distinct sonarr port: %w", err)
+		}
+	}
+
+	return &TelecineSupervisor{
+		binPath:    cfg.BinPath,
+		dataDir:    cfg.DataDir,
+		logPath:    cfg.LogPath,
+		port:       port,
+		sonarrPort: sonarrPort,
+		tmdbURL:    cfg.TMDBURL,
+		skyhookURL: cfg.SkyHookURL,
+	}, nil
+}
+
+// TelecineURL returns the primary HTTP URL for Telecine.
+func (s *TelecineSupervisor) TelecineURL() string {
+	return fmt.Sprintf("http://127.0.0.1:%d", s.port)
+}
+
+// SonarrURL returns the Sonarr compatibility port HTTP URL for Telecine.
+func (s *TelecineSupervisor) SonarrURL() string {
+	return fmt.Sprintf("http://127.0.0.1:%d", s.sonarrPort)
+}
+
+// PID returns the current running telecine process ID (0 if stopped).
+func (s *TelecineSupervisor) PID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cmd != nil && s.cmd.Process != nil {
+		return s.cmd.Process.Pid
+	}
+	return 0
+}
+
+// APIKey reads the latest api_key from <dataDir>/config.yaml (falling back to cached value).
+func (s *TelecineSupervisor) APIKey() string {
+	if key, err := readConfigAPIKey(filepath.Join(s.dataDir, "config.yaml")); err == nil && key != "" {
+		s.mu.Lock()
+		s.apiKey = key
+		s.mu.Unlock()
+		return key
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.apiKey
+}
+
+// Start launches bin/telecine, waits for GET /ping == 200, and loads the persisted API key.
+func (s *TelecineSupervisor) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.cmd != nil {
+		s.mu.Unlock()
+		return errors.New("telecine process already running")
+	}
+
+	if err := os.MkdirAll(s.dataDir, 0o750); err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("mkdir data dir: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(s.logPath), 0o750); err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("mkdir log dir: %w", err)
+	}
+
+	logF, err := os.OpenFile(s.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("open telecine log: %w", err)
+	}
+
+	cmd := exec.Command(s.binPath,
+		"serve",
+		"--data-dir", s.dataDir,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(s.port),
+	)
+	cmd.Stdout = logF
+	cmd.Stderr = logF
+	cmd.Env = append(filterTelecineEnv(os.Environ()),
+		"TELECINE_SONARR_PORT="+strconv.Itoa(s.sonarrPort),
+		"TELECINE_TMDB_API_KEY=qa-mock-key",
+		"TELECINE_TMDB_BASE_URL="+s.tmdbURL,
+		"TELECINE_SKYHOOK_BASE_URL="+s.skyhookURL,
+		"TELECINE_APPLICATION_URL="+s.TelecineURL(),
+	)
+
+	if err := cmd.Start(); err != nil {
+		_ = logF.Close()
+		s.mu.Unlock()
+		return fmt.Errorf("start telecine %q: %w", s.binPath, err)
+	}
+
+	exited := make(chan exitResult, 1)
+	go func() {
+		exited <- exitResult{err: cmd.Wait()}
+	}()
+
+	s.cmd = cmd
+	s.exited = exited
+	s.logF = logF
+	s.mu.Unlock()
+
+	if err := s.waitForPing(ctx, exited, 30*time.Second); err != nil {
+		_ = s.Stop()
+		return err
+	}
+
+	apiKey, err := readConfigAPIKey(filepath.Join(s.dataDir, "config.yaml"))
+	if err != nil {
+		_ = s.Stop()
+		return fmt.Errorf("read api_key from config.yaml: %w", err)
+	}
+
+	s.mu.Lock()
+	s.apiKey = apiKey
+	s.mu.Unlock()
+	return nil
+}
+
+// Stop terminates the telecine subprocess gracefully (SIGTERM, then SIGKILL after 10s).
+func (s *TelecineSupervisor) Stop() error {
+	s.mu.Lock()
+	cmd := s.cmd
+	exited := s.exited
+	logF := s.logF
+	s.cmd = nil
+	s.exited = nil
+	s.logF = nil
+	s.mu.Unlock()
+
+	if cmd == nil || cmd.Process == nil {
+		if logF != nil {
+			_ = logF.Close()
+		}
+		return nil
+	}
+
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case <-exited:
+	case <-timer.C:
+		_ = cmd.Process.Kill()
+		<-exited
+	}
+
+	if logF != nil {
+		_ = logF.Close()
+	}
+	return nil
+}
+
+// Restart stops and restarts bin/telecine on the same data-dir and ports.
+func (s *TelecineSupervisor) Restart(ctx context.Context) (int, error) {
+	if err := s.Stop(); err != nil {
+		return 0, err
+	}
+	if err := s.Start(ctx); err != nil {
+		return 0, err
+	}
+	return s.PID(), nil
+}
+
+func (s *TelecineSupervisor) waitForPing(ctx context.Context, exited <-chan exitResult, timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	pingURL := s.TelecineURL() + "/ping"
+
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pingURL, nil)
+		if err == nil {
+			resp, derr := client.Do(req)
+			if derr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return nil
+				}
+			}
+		}
+
+		select {
+		case res := <-exited:
+			return fmt.Errorf("telecine exited before /ping became ready: %v (see %s)", res.err, s.logPath)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("timed out waiting for %s == 200 (see %s)", pingURL, s.logPath)
+		case <-ticker.C:
+		}
+	}
+}
+
+func readConfigAPIKey(configPath string) (string, error) {
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		APIKey string `yaml:"api_key"`
+	}
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(parsed.APIKey)
+	if key == "" {
+		return "", fmt.Errorf("api_key is empty in %q", configPath)
+	}
+	return key, nil
+}
+
+func allocateFreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = ln.Close() }()
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0, fmt.Errorf("unexpected addr type %T", ln.Addr())
+	}
+	return tcpAddr.Port, nil
+}
+
+func filterTelecineEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "TELECINE_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}

@@ -1,0 +1,50 @@
+# Telecine QA Homelab Sandbox
+
+Self-contained local homelab sandbox for exercising the real `telecine` binary against protocol-accurate companion services, real `ffmpeg`/`ffprobe` media fixtures, and realistic-scale Radarr, Sonarr, and Prowlarr backup archives with zero internet access.
+
+## Quick Start
+
+```bash
+# Build Telecine and run the full sandbox + user journeys script
+./qa/run-qa.sh
+
+# Or launch the sandbox directly for interactive / Playwright testing
+go build -o ./bin/telecine ./cmd/telecine
+go run ./qa/sandbox --work-dir /tmp/telecine-qa --telecine-bin ./bin/telecine --control-port 19090
+```
+
+When ready, `qa/sandbox` prints a single `READY {...}` JSON line to stdout and exposes the control API on `http://127.0.0.1:19090`.
+
+## Components
+
+- **Real `ffmpeg` fixtures**: Generates genuine 640x360 H.264 + AAC `.mkv` files on startup (a 3-second sample fixture plus a stream-copied 11-minute feature fixture that passes Telecine's 600s sample filter).
+- **SABnzbd mock** (`127.0.0.1:0`): `/api` supporting `version`, `get_config`, `addurl`, `addfile`, `queue`, `history` (with `limit`), and `delete`.
+- **qBittorrent mock** (`127.0.0.1:0`): `/api/v2/auth/login`, `app/version`, `app/preferences`, `torrents/categories`, `torrents/add`, `torrents/info`, `torrents/delete`, `torrents/setCategory`.
+- **Newznab + Torznab indexer** (`127.0.0.1:0`): `t=caps`, `t=movie`, `t=tvsearch`, `t=search`, `/dl/*.nzb`, and `/dl/*.torrent` (valid bencoded v1 torrents) for *Dune: Part Two*, *Arrival*, *How to Rob a Bank*, and *Severance* (single episodes + season pack).
+- **TMDB + SkyHook metadata server** (`127.0.0.1:0`): Offline search/lookup JSON with locally served SVG posters (`/posters/*.svg`).
+- **Chaski webhook receiver** (`127.0.0.1:0`): Records deliveries to `/hooks/telecine`, `/hooks/radarr`, `/hooks/sonarr`.
+- **Backup archives** (`<workDir>/backups/{radarr,sonarr,prowlarr}.zip`):
+  - `radarr.zip`: 250 movies, 2,000 history rows, 40 TRaSH Custom Formats, quality profiles, naming config, hardlinks enabled, live SAB/qBit/Newznab/Chaski config.
+  - `sonarr.zip`: 50 series, 1,000 episodes, 2,000 history rows, 25 Custom Formats, TV naming config, live SAB/qBit/Newznab, and colliding `Chaski` webhook.
+  - `prowlarr.zip`: 2 indexers (Newznab + Torznab) pointing at the live sandbox indexer plus tags.
+
+## Control API (`/_qa/*`)
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /_qa/state` | Returns all live service URLs, `apiKey`, `mediaDir`, backup paths, and `telecinePid`. |
+| `POST /_qa/sab/advance` | Updates a SABnzbd item (`{status, actionLine?, mbleft?, timeleft?, nzoId?, seasonPack?}`); materializes MKV / season-pack files when `status == "Completed"`. |
+| `POST /_qa/qbit/advance` | Updates a qBittorrent item (`{state, hash?}`); materializes MKV files on `uploading`/`pausedUP`. |
+| `POST /_qa/manual/drop` | Drops a real MKV into `<mediaDir>/downloads/<subdir>/<filename>`, returning `{folder, path}`. |
+| `GET /_qa/webhooks` | Lists recorded Chaski webhook deliveries (`{webhooks: [...]}`). |
+| `DELETE /_qa/webhooks` | Clears recorded Chaski webhooks. |
+| `POST /_qa/telecine/restart` | Restarts `bin/telecine` on the same `--data-dir` and ports, waiting for `/ping == 200`. |
+| `GET /_qa/files` | Walks `<mediaDir>` and returns `{files: [{relPath, path, size, inode}]}`. |
+
+## Hardened Container Verification
+
+```bash
+docker compose -f qa/docker-compose.yml up --build
+```
+
+Runs Telecine with `read_only: true`, `mem_limit: 512m`, `user: "1000:1000"`, `cap_drop: [ALL]`, and writable mounts only on `/config`, `/media`, and `/tmp`.

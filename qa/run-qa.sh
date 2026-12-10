@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK_DIR="${QA_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/telecine-qa-XXXXXX")}"
+CONTROL_PORT="${QA_CONTROL_PORT:-19090}"
+TELECINE_BIN="${ROOT_DIR}/bin/telecine"
+SANDBOX_PID=""
+
+cleanup() {
+  if [[ -n "${SANDBOX_PID}" ]] && kill -0 "${SANDBOX_PID}" 2>/dev/null; then
+    kill -TERM "${SANDBOX_PID}" 2>/dev/null || true
+    wait "${SANDBOX_PID}" 2>/dev/null || true
+  fi
+  if [[ -z "${QA_KEEP_WORK_DIR:-}" && -d "${WORK_DIR}" ]]; then
+    rm -rf "${WORK_DIR}"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+echo "[qa] Building Telecine binary..."
+(cd "${ROOT_DIR}" && go build -o "${TELECINE_BIN}" ./cmd/telecine)
+
+SANDBOX_STDOUT="${WORK_DIR}/sandbox.stdout"
+SANDBOX_STDERR="${WORK_DIR}/sandbox.stderr"
+mkdir -p "${WORK_DIR}"
+
+echo "[qa] Starting Telecine QA sandbox (work-dir=${WORK_DIR}, control-port=${CONTROL_PORT})..."
+(cd "${ROOT_DIR}" && go run ./qa/sandbox \
+  --work-dir "${WORK_DIR}" \
+  --telecine-bin "${TELECINE_BIN}" \
+  --control-port "${CONTROL_PORT}" \
+  >"${SANDBOX_STDOUT}" 2>"${SANDBOX_STDERR}") &
+SANDBOX_PID=$!
+
+READY_LINE=""
+for _ in $(seq 1 300); do
+  if ! kill -0 "${SANDBOX_PID}" 2>/dev/null; then
+    echo "[qa] Sandbox exited prematurely:" >&2
+    cat "${SANDBOX_STDERR}" >&2 || true
+    exit 1
+  fi
+  if grep -q '^READY ' "${SANDBOX_STDOUT}" 2>/dev/null; then
+    READY_LINE="$(grep '^READY ' "${SANDBOX_STDOUT}" | head -n 1)"
+    break
+  fi
+  sleep 0.1
+done
+
+if [[ -z "${READY_LINE}" ]]; then
+  echo "[qa] Timed out waiting for sandbox READY line" >&2
+  cat "${SANDBOX_STDERR}" >&2 || true
+  exit 1
+fi
+
+READY_JSON="${READY_LINE#READY }"
+echo "[qa] Sandbox ready: ${READY_JSON}"
+
+export QA_CONTROL_URL="http://127.0.0.1:${CONTROL_PORT}"
+export QA_READY_JSON="${READY_JSON}"
+
+echo "[qa] Running user journeys..."
+(cd "${ROOT_DIR}" && node web/scripts/qa-user-journeys.mjs)

@@ -1,0 +1,32 @@
+services:
+  telecine:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: telecine:qa
+    user: "1000:1000"
+    read_only: true
+    mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:7878:8080"
+      - "127.0.0.1:8989:8989"
+    environment:
+      TELECINE_HOST: "0.0.0.0"
+      TELECINE_PORT: "8080"
+      TELECINE_SONARR_PORT: "8989"
+      TELECINE_DATA_DIR: "/config"
+      TELECINE_LOG_LEVEL: "info"
+    volumes:
+      - ${QA_CONFIG_DIR:-./.work/config}:/config
+      - ${QA_MEDIA_DIR:-./.work/media}:/media
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
