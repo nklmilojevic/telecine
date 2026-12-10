@@ -319,23 +319,25 @@ func (b *TVBuilder) minSegmentLength(
 	}
 
 	if !isUnsafeOrEmptySegment(full) {
-		upper := min(len(full), maxCompLen)
-		lo, hi := 1, upper
-		bestLen := 0
+		lo, hi := 1, maxCompLen
+		bestBudget := 0
 		found := false
 		for lo <= hi {
 			mid := lo + (hi-lo)/2
 			cand := b.renderSegmentWithTitleBytes(seg, series, sortedEpisodes, episodeFile, customFormats, 0, mid)
 			if !isUnsafeOrEmptySegment(cand) && len(cand) <= mid {
-				bestLen = len(cand)
+				bestBudget = mid
 				found = true
 				hi = mid - 1
 			} else {
 				lo = mid + 1
 			}
 		}
-		if found && bestLen <= maxCompLen {
-			return bestLen, true
+		if found && bestBudget <= maxCompLen {
+			return bestBudget, true
+		}
+		if len(full) <= maxCompLen {
+			return maxCompLen, true
 		}
 	}
 

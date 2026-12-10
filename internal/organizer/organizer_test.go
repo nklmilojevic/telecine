@@ -762,4 +762,42 @@ func TestTVBuilder_ComponentByteLimitsAndUnsafeSegmentFiltering(t *testing.T) {
 			t.Fatalf("expected empty path when S01E02.mkv cannot fit, got %q", got)
 		}
 	})
+
+	t.Run("keeps known-good episode title when sanitization shortens it below input length", func(t *testing.T) {
+		cfg := domain.DefaultTVNamingConfig()
+		cfg.RenameEpisodes = true
+		cfg.ColonReplacementFormat = domain.ColonReplacementStyleDelete
+		cfg.StandardEpisodeFormat = "S{season:00}E{episode:00}/{Episode Title}"
+
+		series := domain.Series{
+			Title:        "Show",
+			Path:         "/tv/s",
+			SeasonFolder: false,
+		}
+		eps := []domain.Episode{{SeasonNumber: 1, EpisodeNumber: 2, Title: "A:B"}}
+		ef := domain.EpisodeFile{Quality: domain.NewQualityModel(domain.QualityWEBDL1080p, domain.NewRevision())}
+
+		b := organizer.NewTVBuilder(cfg, organizer.TVOptions{})
+		got := b.BuildFilePath(eps, series, ef, ".mkv", nil)
+		want := filepath.Join(series.Path, "S01E02", "AB.mkv")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+
+		// Also verify tight path budget with a shrinkable directory before {Episode Title}:
+		// minSegmentLength must reserve the 3-byte input budget needed to render "A:B" -> "AB",
+		// not the 2-byte sanitized output length, so the final pass succeeds.
+		cfgShrink := cfg
+		cfgShrink.StandardEpisodeFormat = "{Series Title}/{Episode Title}"
+		longShow := series
+		longShow.Title = strings.Repeat("X", 80)
+		// 40 bytes after "/tv/s/": 32-byte dir + "/" (1) + "AB" (2, needing 3-byte input budget) + ".mkv" (4) = 39 <= 40.
+		budget40 := len(longShow.Path) + 1 + 40
+		bTight := organizer.NewTVBuilder(cfgShrink, organizer.TVOptions{MaxFilePathBytes: budget40})
+		gotTight := bTight.BuildFilePath(eps, longShow, ef, ".mkv", nil)
+		wantTight := filepath.Join(longShow.Path, strings.Repeat("X", 32), "AB.mkv")
+		if gotTight != wantTight {
+			t.Fatalf("tight budget: got %q, want %q", gotTight, wantTight)
+		}
+	})
 }
