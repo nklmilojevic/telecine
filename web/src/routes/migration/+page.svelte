@@ -18,6 +18,7 @@
 	import { eventStore } from '$lib/events.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import type {
+		BazarrMigrationReport,
 		MaskedSecretProvider,
 		MigrationEntityCounts,
 		ProwlarrMigrationReport,
@@ -27,7 +28,7 @@
 	} from '$lib/types';
 	import { formatBytes } from '$lib/utils';
 
-	type MigrationSourceApp = 'radarr' | 'sonarr' | 'prowlarr';
+	type MigrationSourceApp = 'radarr' | 'sonarr' | 'prowlarr' | 'bazarr';
 	type MigrationTab = 'upload' | 'live' | 'cli';
 	type CliMode = 'offline' | 'live';
 
@@ -36,6 +37,7 @@
 		defaultUrl: string;
 		zipPattern: string;
 		dbName: string;
+		configName: string;
 		cliCommand: string;
 		cliSampleZip: string;
 		keyPlaceholder: string;
@@ -48,6 +50,7 @@
 			defaultUrl: 'http://radarr:7878',
 			zipPattern: 'radarr_backup_*.zip',
 			dbName: 'radarr.db',
+			configName: 'config.xml',
 			cliCommand: 'telecine import-radarr',
 			cliSampleZip: '/backups/radarr_backup_v5.zip',
 			keyPlaceholder: '<RADARR_API_KEY>',
@@ -58,6 +61,7 @@
 			defaultUrl: 'http://sonarr:8989',
 			zipPattern: 'sonarr_backup_*.zip',
 			dbName: 'sonarr.db',
+			configName: 'config.xml',
 			cliCommand: 'telecine import-sonarr',
 			cliSampleZip: '/backups/sonarr_backup_v4.zip',
 			keyPlaceholder: '<SONARR_API_KEY>',
@@ -68,10 +72,22 @@
 			defaultUrl: 'http://prowlarr:9696',
 			zipPattern: 'prowlarr_backup_*.zip',
 			dbName: 'prowlarr.db',
+			configName: 'config.xml',
 			cliCommand: 'telecine import-prowlarr',
 			cliSampleZip: '/backups/prowlarr_backup_v1.zip',
 			keyPlaceholder: '<PROWLARR_API_KEY>',
 			apiPathHint: '/api/v1'
+		},
+		bazarr: {
+			label: 'Bazarr',
+			defaultUrl: 'http://bazarr:6767',
+			zipPattern: 'bazarr_backup_*.zip',
+			dbName: 'bazarr.db',
+			configName: 'config.yaml',
+			cliCommand: 'telecine import-bazarr',
+			cliSampleZip: '/backups/bazarr_backup_v1.zip',
+			keyPlaceholder: '<BAZARR_API_KEY>',
+			apiPathHint: '/api'
 		}
 	};
 
@@ -185,7 +201,12 @@
 
 	onMount(() => {
 		const initialSource = page.url.searchParams.get('source');
-		if (initialSource === 'sonarr' || initialSource === 'prowlarr' || initialSource === 'radarr') {
+		if (
+			initialSource === 'sonarr' ||
+			initialSource === 'prowlarr' ||
+			initialSource === 'radarr' ||
+			initialSource === 'bazarr'
+		) {
 			applySourceDefaults(initialSource);
 		}
 		void loadCounts();
@@ -318,6 +339,27 @@
 		};
 	}
 
+	function normalizeBazarrReport(r: BazarrMigrationReport): NormalizedReport {
+		return {
+			app: 'bazarr',
+			source: r.source,
+			dryRun: r.dryRun,
+			apiKeyPreserved: false,
+			rows: [
+				{ label: 'Language profiles', counts: r.counts.languageProfiles },
+				{ label: 'Subtitle providers', counts: r.counts.providers },
+				{ label: 'Subtitle settings', counts: r.counts.settings },
+				{ label: 'Movie profile assignments', counts: r.counts.movieAssignments },
+				{ label: 'Series profile assignments', counts: r.counts.seriesAssignments },
+				{ label: 'Subtitle blocklist', counts: r.counts.blocklist },
+				{ label: 'Subtitle history', counts: r.counts.history }
+			],
+			skippedProviders: r.skippedProviders ?? [],
+			maskedSecretProviders: r.maskedSecretFields ?? [],
+			warnings: r.warnings ?? []
+		};
+	}
+
 	async function finishMigrationResult(normalized: NormalizedReport, origin: 'upload' | 'live') {
 		report = normalized;
 		lastRunOrigin = origin;
@@ -361,12 +403,18 @@
 					preserveApiKey
 				});
 				await finishMigrationResult(normalizeSonarrReport(raw), 'upload');
-			} else {
+			} else if (sourceApp === 'prowlarr') {
 				const raw = await api.importProwlarrBackup(selectedFile, {
 					dryRun,
 					preserveApiKey
 				});
 				await finishMigrationResult(normalizeProwlarrReport(raw), 'upload');
+			} else {
+				const raw = await api.importBazarrBackup(selectedFile, {
+					dryRun,
+					includeHistory
+				});
+				await finishMigrationResult(normalizeBazarrReport(raw), 'upload');
 			}
 		} catch (err) {
 			runError = err instanceof ApiError ? err.message : 'Backup migration failed';
@@ -400,7 +448,7 @@
 					preserveApiKey
 				});
 				await finishMigrationResult(normalizeSonarrReport(raw), 'live');
-			} else {
+			} else if (sourceApp === 'prowlarr') {
 				const raw = await api.importProwlarrLive({
 					fromUrl: url,
 					fromApiKey: apiKey,
@@ -408,6 +456,14 @@
 					preserveApiKey
 				});
 				await finishMigrationResult(normalizeProwlarrReport(raw), 'live');
+			} else {
+				const raw = await api.importBazarrLive({
+					fromUrl: url,
+					fromApiKey: apiKey,
+					dryRun,
+					includeHistory
+				});
+				await finishMigrationResult(normalizeBazarrReport(raw), 'live');
 			}
 		} catch (err) {
 			runError = err instanceof ApiError ? err.message : `Live ${cfg.label} migration failed`;
@@ -439,12 +495,14 @@
 		const parts = [cfg.cliCommand];
 		if (cliMode === 'offline') {
 			parts.push(`--backup ${cliBackupPath.trim() || `/path/to/${sourceApp}_backup.zip`}`);
-			if (cliPreserveApiKey) parts.push('--preserve-api-key');
+			if (sourceApp !== 'bazarr' && cliPreserveApiKey) parts.push('--preserve-api-key');
 		} else {
 			parts.push(`--url ${cliLiveUrl.trim() || cfg.defaultUrl}`);
 			parts.push(`--api-key ${cliLiveApiKey.trim() || cfg.keyPlaceholder}`);
 		}
-		if (sourceApp === 'radarr' && cliIncludeHistory) parts.push('--include-history');
+		if ((sourceApp === 'radarr' || sourceApp === 'bazarr') && cliIncludeHistory) {
+			parts.push('--include-history');
+		}
 		if (cliDryRun) parts.push('--dry-run');
 		return parts.join(' ');
 	});
@@ -472,7 +530,8 @@
 	const sourceTabs: { id: MigrationSourceApp; label: string }[] = [
 		{ id: 'radarr', label: 'Radarr' },
 		{ id: 'sonarr', label: 'Sonarr' },
-		{ id: 'prowlarr', label: 'Prowlarr' }
+		{ id: 'prowlarr', label: 'Prowlarr' },
+		{ id: 'bazarr', label: 'Bazarr' }
 	];
 </script>
 
@@ -643,22 +702,24 @@
 							Drop your {cfg.label} backup zip here, or click to browse
 						</p>
 						<p class="mt-1 text-[13px] text-[#8e96a6]">
-							Accepts <code class="font-mono text-[#eef0f4]">{cfg.zipPattern}</code> containing <code class="font-mono text-[#eef0f4]">{cfg.dbName}</code> and optional <code class="font-mono text-[#eef0f4]">config.xml</code> (up to 256 MiB).
+							Accepts <code class="font-mono text-[#eef0f4]">{cfg.zipPattern}</code> containing <code class="font-mono text-[#eef0f4]">{cfg.dbName}</code> and optional <code class="font-mono text-[#eef0f4]">{cfg.configName}</code> (up to 256 MiB).
 						</p>
 					</label>
 				{/if}
 
 				<div class="flex flex-wrap gap-6">
-					{#if sourceApp === 'radarr'}
+					{#if sourceApp === 'radarr' || sourceApp === 'bazarr'}
 						<label class="flex items-center gap-2 text-[13px] text-[#eef0f4]">
 							<input type="checkbox" bind:checked={includeHistory} class="accent-[#e5a00d]" />
 							<span>Include history</span>
 						</label>
 					{/if}
-					<label class="flex items-center gap-2 text-[13px] text-[#eef0f4]">
-						<input type="checkbox" bind:checked={preserveApiKey} class="accent-[#e5a00d]" />
-						<span>Preserve {cfg.label} API key</span>
-					</label>
+					{#if sourceApp !== 'bazarr'}
+						<label class="flex items-center gap-2 text-[13px] text-[#eef0f4]">
+							<input type="checkbox" bind:checked={preserveApiKey} class="accent-[#e5a00d]" />
+							<span>Preserve {cfg.label} API key</span>
+						</label>
+					{/if}
 					<label class="flex items-center gap-2 text-[13px] text-[#eef0f4]">
 						<input type="checkbox" bind:checked={dryRunDefault} class="accent-[#e5a00d]" />
 						<span>Dry-run preview mode</span>
@@ -725,7 +786,7 @@
 				</div>
 
 				<div class="flex flex-wrap gap-6">
-					{#if sourceApp === 'radarr'}
+					{#if sourceApp === 'radarr' || sourceApp === 'bazarr'}
 						<label class="inline-flex items-center gap-2 text-[13px] text-[#eef0f4]">
 							<input type="checkbox" bind:checked={includeHistory} class="accent-[#e5a00d]" />
 							<span>Include history</span>

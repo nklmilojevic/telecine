@@ -1,0 +1,140 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/nklmilojevic/telecine/internal/bazarrimport"
+	"github.com/nklmilojevic/telecine/internal/config"
+)
+
+type importBazarrOptions struct {
+	backupZip          string
+	fromDB             string
+	configYAML         string
+	fromURL            string
+	fromAPIKey         string
+	telecineConfigPath string
+	dataDir            string
+	telecineDBPath     string
+	dataDirSet         bool
+	telecineDBPathSet  bool
+	includeHistory     bool
+	dryRun             bool
+	jsonOutput         bool
+}
+
+func runImportBazarrCmd(
+	ctx context.Context,
+	args []string,
+	stdout io.Writer,
+	stderr io.Writer,
+	lookupEnv func(string) (string, bool),
+) int {
+	opts, err := parseImportBazarrOptions(args, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		_, _ = fmt.Fprintf(stderr, "telecine import-bazarr: %v\n", err)
+		return 2
+	}
+
+	report, err := executeImportBazarr(ctx, opts, lookupEnv)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "telecine import-bazarr: %v\n", err)
+		return 1
+	}
+
+	if opts.jsonOutput {
+		return writeImportJSONReport(stdout, stderr, "import-bazarr", report)
+	}
+
+	_, _ = fmt.Fprint(stdout, bazarrimport.FormatReportText(*report))
+	return 0
+}
+
+func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOptions, error) {
+	var opts importBazarrOptions
+	fs := flag.NewFlagSet("import-bazarr", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	fs.StringVar(&opts.backupZip, "backup", "", "Path to Bazarr backup .zip file")
+	fs.StringVar(&opts.backupZip, "backup-zip", "", "Path to Bazarr backup .zip file")
+	fs.StringVar(&opts.fromDB, "from-db", "", "Path to Bazarr bazarr.db SQLite file")
+	fs.StringVar(&opts.configYAML, "config-yaml", "", "Path to Bazarr config.yaml file")
+	fs.StringVar(&opts.fromURL, "url", "", "Live Bazarr base URL (e.g. http://bazarr:6767)")
+	fs.StringVar(&opts.fromURL, "from-url", "", "Live Bazarr base URL")
+	fs.StringVar(&opts.fromAPIKey, "api-key", "", "Live Bazarr API key")
+	fs.StringVar(&opts.fromAPIKey, "from-api-key", "", "Live Bazarr API key")
+	fs.StringVar(&opts.telecineConfigPath, "config", "", "Path to Telecine config file")
+	fs.StringVar(&opts.dataDir, "data-dir", "", "Telecine data directory override")
+	fs.StringVar(&opts.telecineDBPath, "db", "", "Telecine SQLite DB path override")
+	fs.BoolVar(&opts.includeHistory, "include-history", true, "Import Bazarr subtitle history")
+	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview migration without writing changes")
+	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit JSON report")
+
+	if err := fs.Parse(args); err != nil {
+		return importBazarrOptions{}, err
+	}
+	if fs.NArg() > 0 {
+		return importBazarrOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "data-dir":
+			opts.dataDirSet = true
+		case "db":
+			opts.telecineDBPathSet = true
+		}
+	})
+	return opts, nil
+}
+
+func executeImportBazarr(
+	ctx context.Context,
+	opts importBazarrOptions,
+	lookupEnv func(string) (string, bool),
+) (*bazarrimport.Report, error) {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+
+	cfg, _, err := resolveTelecineImportConfig(telecineImportPathOpts{
+		telecineConfigPath: opts.telecineConfigPath,
+		dataDir:            opts.dataDir,
+		telecineDBPath:     opts.telecineDBPath,
+		dryRun:             opts.dryRun,
+		dataDirSet:         opts.dataDirSet,
+		telecineDBPathSet:  opts.telecineDBPathSet,
+	}, lookupEnv)
+	if err != nil {
+		return nil, err
+	}
+
+	redactor := config.NewRedactor(cfg.Secrets()...)
+	if opts.fromAPIKey != "" {
+		redactor.AddSecrets(opts.fromAPIKey)
+	}
+
+	report, err := bazarrimport.Import(ctx, bazarrimport.Options{
+		BackupZip:      strings.TrimSpace(opts.backupZip),
+		FromDB:         strings.TrimSpace(opts.fromDB),
+		ConfigYAML:     strings.TrimSpace(opts.configYAML),
+		FromURL:        strings.TrimSpace(opts.fromURL),
+		FromAPIKey:     strings.TrimSpace(opts.fromAPIKey),
+		TargetDB:       cfg.DBPath,
+		IncludeHistory: opts.includeHistory,
+		DryRun:         opts.dryRun,
+		Redactor:       redactor,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &report, nil
+}

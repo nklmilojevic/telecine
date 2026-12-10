@@ -1,15 +1,18 @@
 package v3
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"testing"
 
+	"github.com/nklmilojevic/telecine/internal/bazarrimport"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
@@ -136,5 +139,79 @@ func TestSubtitleAPIRoutes(t *testing.T) {
 	rec = reqJSON(http.MethodDelete, "/api/v3/subtitles/profile/"+strconv.FormatInt(created.ID, 10), nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("profile delete status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBazarrMigrationEndpoint(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	subSvc := subtitle.NewService(st, nil, nil, nil)
+	if err := subSvc.SeedDefaults(ctx); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.APIKey = "test-bazarr-mig-key"
+	srv, err := NewServer(ServerConfig{
+		Config:    &cfg,
+		Store:     st,
+		Subtitles: subSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Build a minimal valid Bazarr backup zip containing config.yaml.
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	zf, err := zw.Create("config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = zf.Write([]byte("general:\n  enabled_providers:\n    - gestdown\n    - tvsubtitles\n  minimum_score: 78\n  minimum_score_movie: 72\n"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("file", "bazarr_backup_v1.6.2.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(zipBuf.Bytes())
+	_ = mw.WriteField("dryRun", "false")
+	_ = mw.WriteField("includeHistory", "true")
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v3/migration/bazarr", &body)
+	req.Header.Set("X-Api-Key", cfg.APIKey)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v3/migration/bazarr status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var rep bazarrimport.Report
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	if rep.Counts.Settings.Updated != 1 || rep.Counts.Providers.Total != 3 {
+		t.Fatalf("unexpected bazarr migration report: %+v", rep)
+	}
+	gotCfg, err := subSvc.GetSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCfg.MinScoreEpisode != 78 || gotCfg.MinScoreMovie != 72 {
+		t.Fatalf("expected imported scores 72/78, got %+v", gotCfg)
 	}
 }

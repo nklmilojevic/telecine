@@ -327,7 +327,7 @@
 						{/if}
 						{#if systemStatus}
 							<span class="tabular-nums">
-								v{systemStatus.version}
+								{systemStatus.version.startsWith('v') ? systemStatus.version : `v${systemStatus.version}`}
 							</span>
 						{/if}
 					</div>

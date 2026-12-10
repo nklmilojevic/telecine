@@ -1,5 +1,6 @@
 import type {
 	AuthStatusResource,
+	BazarrMigrationReport,
 	BlocklistResource,
 	CommandPostRequest,
 	CommandResource,
@@ -428,6 +429,35 @@ export const api = {
 		formData.append('dryRun', String(opts.dryRun));
 		formData.append('preserveApiKey', String(Boolean(opts.preserveApiKey)));
 		return apiFetch<ProwlarrMigrationReport>('/api/v3/migration/prowlarr', {
+			method: 'POST',
+			body: formData
+		});
+	},
+	importBazarrBackup: (
+		file: File,
+		opts: { dryRun: boolean; includeHistory: boolean }
+	) => {
+		const formData = new FormData();
+		formData.append('file', file);
+		formData.append('dryRun', String(opts.dryRun));
+		formData.append('includeHistory', String(opts.includeHistory));
+		return apiFetch<BazarrMigrationReport>('/api/v3/migration/bazarr', {
+			method: 'POST',
+			body: formData
+		});
+	},
+	importBazarrLive: (opts: {
+		fromUrl: string;
+		fromApiKey: string;
+		dryRun: boolean;
+		includeHistory: boolean;
+	}) => {
+		const formData = new FormData();
+		formData.append('fromUrl', opts.fromUrl);
+		formData.append('fromApiKey', opts.fromApiKey);
+		formData.append('dryRun', String(opts.dryRun));
+		formData.append('includeHistory', String(opts.includeHistory));
+		return apiFetch<BazarrMigrationReport>('/api/v3/migration/bazarr', {
 			method: 'POST',
 			body: formData
 		});

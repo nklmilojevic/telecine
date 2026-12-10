@@ -59,6 +59,13 @@ func NewService(st *store.Store, httpClient *http.Client, logger *slog.Logger, p
 	}
 }
 
+// ResetProviderCache clears cached provider clients so newly migrated credentials take effect immediately.
+func (s *Service) ResetProviderCache() {
+	s.mu.Lock()
+	clear(s.providers)
+	s.mu.Unlock()
+}
+
 // SeedDefaults ensures at least one default language profile and all 3 supported provider rows exist.
 func (s *Service) SeedDefaults(ctx context.Context) error {
 	profiles, err := s.store.ReadQueries().ListSubtitleProfiles(ctx)
