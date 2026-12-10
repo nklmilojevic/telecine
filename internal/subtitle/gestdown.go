@@ -3,9 +3,11 @@ package subtitle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -306,26 +308,26 @@ func parseGestdownSubtitles(body []byte, fallbackCode2 string) ([]Candidate, err
 // Download fetches the raw .srt bytes from Gestdown.
 func (p *GestdownProvider) Download(ctx context.Context, candidate Candidate) ([]byte, error) {
 	dl := strings.TrimSpace(candidate.DownloadURL)
-	if dl == "" && candidate.ID != "" {
-		dl = "/subtitles/download/" + url.PathEscape(candidate.ID)
+	if id := strings.TrimSpace(candidate.ID); dl == "" && id != "" {
+		dl = "/subtitles/download/" + url.PathEscape(id)
 	}
 	if dl == "" {
 		return nil, fmt.Errorf("%w: missing gestdown downloadUri", ErrNotFound)
 	}
-	if !strings.HasPrefix(dl, "http://") && !strings.HasPrefix(dl, "https://") {
-		if !strings.HasPrefix(dl, "/") {
-			dl = "/" + dl
-		}
-		dl = p.baseURL + dl
+
+	resolvedURL, baseOrigin, err := resolveSameOriginDownloadURL(p.baseURL, dl)
+	if err != nil {
+		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolvedURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", gestdownUserAgent)
 
-	resp, err := p.httpClient.Do(req)
+	client := sameOriginHTTPClient(p.httpClient, baseOrigin)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("gestdown download request: %w", err)
 	}
@@ -342,6 +344,100 @@ func (p *GestdownProvider) Download(ctx context.Context, candidate Candidate) ([
 		return nil, fmt.Errorf("read gestdown subtitle: %w", err)
 	}
 	return content, nil
+}
+
+func resolveSameOriginDownloadURL(baseURLStr, rawDL string) (string, *url.URL, error) {
+	baseOrigin, err := url.Parse(strings.TrimSpace(baseURLStr))
+	if err != nil || (!strings.EqualFold(baseOrigin.Scheme, "http") && !strings.EqualFold(baseOrigin.Scheme, "https")) || baseOrigin.Host == "" {
+		return "", nil, fmt.Errorf("%w: invalid provider base URL", ErrInvalidDownloadURL)
+	}
+
+	dl := strings.TrimSpace(rawDL)
+	if dl == "" {
+		return "", nil, fmt.Errorf("%w: empty download URL", ErrInvalidDownloadURL)
+	}
+
+	parsed, err := url.Parse(dl)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: %v", ErrInvalidDownloadURL, err)
+	}
+	if parsed.User != nil {
+		return "", nil, fmt.Errorf("%w: userinfo not allowed in download URL", ErrInvalidDownloadURL)
+	}
+
+	if parsed.Scheme != "" || parsed.Host != "" {
+		if !isSameOrigin(baseOrigin, parsed) {
+			return "", nil, fmt.Errorf("%w: download URL origin mismatch", ErrInvalidDownloadURL)
+		}
+		return parsed.String(), baseOrigin, nil
+	}
+
+	if !strings.HasPrefix(dl, "/") {
+		dl = "/" + dl
+	}
+	joined := strings.TrimRight(strings.TrimSpace(baseURLStr), "/") + dl
+	finalURL, err := url.Parse(joined)
+	if err != nil || finalURL.User != nil || !isSameOrigin(baseOrigin, finalURL) {
+		return "", nil, fmt.Errorf("%w: resolved download URL outside provider origin", ErrInvalidDownloadURL)
+	}
+	return finalURL.String(), baseOrigin, nil
+}
+
+func isSameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	schemeA := strings.ToLower(a.Scheme)
+	schemeB := strings.ToLower(b.Scheme)
+	if schemeA == "" || schemeA != schemeB {
+		return false
+	}
+	hostA := canonicalHost(a)
+	hostB := canonicalHost(b)
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	return effectivePort(schemeA, a.Port()) == effectivePort(schemeB, b.Port())
+}
+
+func canonicalHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.String()
+	}
+	return host
+}
+
+func effectivePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameOriginHTTPClient(baseClient *http.Client, baseOrigin *url.URL) *http.Client {
+	c := *baseClient
+	prevCheck := baseClient.CheckRedirect
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !isSameOrigin(baseOrigin, req.URL) || req.URL.User != nil {
+			return fmt.Errorf("%w: cross-origin redirect blocked to %s", ErrInvalidDownloadURL, req.URL.Redacted())
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &c
 }
 
 func normalizeTitleForMatch(s string) string {

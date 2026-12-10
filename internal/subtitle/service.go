@@ -1141,6 +1141,18 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 		return DiskSubtitle{}, err
 	}
 
+	singleNoSuffix := cfg.SingleLanguageNoSuffix && len(profile.Items) == 1
+	destPath, err := BuildSidecarPath(target.VideoPath, cand.Language, cand.Forced, cand.HI, singleNoSuffix)
+	if err != nil {
+		return DiskSubtitle{}, err
+	}
+	if err := validateSidecarOwnership(target.VideoPath, destPath); err != nil {
+		return DiskSubtitle{}, err
+	}
+	if err := ensureRegularOrMissingDestination(destPath); err != nil {
+		return DiskSubtitle{}, err
+	}
+
 	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	raw, err := prov.Download(dlCtx, cand)
@@ -1152,16 +1164,11 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 	}
 
 	processed := PostProcess(raw, cfg)
-	singleNoSuffix := cfg.SingleLanguageNoSuffix && len(profile.Items) == 1
-	destPath := BuildSidecarPath(target.VideoPath, cand.Language, cand.Forced, cand.HI, singleNoSuffix)
 	if err := WriteSidecarAtomic(destPath, processed); err != nil {
 		return DiskSubtitle{}, err
 	}
 
-	code2 := cand.Language
-	if norm, ok := NormalizeLanguageCode(code2); ok {
-		code2 = norm
-	}
+	code2, _ := NormalizeLanguageCode(cand.Language)
 	var movieID, seriesID, episodeID sql.NullInt64
 	var desc string
 	if target.MediaType == domain.MediaTypeMovie {
@@ -1252,6 +1259,9 @@ func (s *Service) autoSearchTarget(ctx context.Context, target SearchTarget, pro
 				continue
 			}
 			if want.HI && !c.HI {
+				continue
+			}
+			if !want.HI && !want.Forced && c.HI {
 				continue
 			}
 			if c.Score < minScore {
@@ -1846,8 +1856,8 @@ func parseQualityJSON(raw string) domain.QualityModel {
 func parseSidecarSuffixFromPath(videoPath, subPath string) (string, bool, bool) {
 	vStem := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
 	sNoExt := strings.TrimSuffix(filepath.Base(subPath), filepath.Ext(subPath))
-	if strings.HasPrefix(strings.ToLower(sNoExt), strings.ToLower(vStem)) && len(sNoExt) >= len(vStem) {
-		lang, forced, hi := parseSidecarSuffix(sNoExt[len(vStem):])
+	if rest, ok := sidecarSuffix(vStem, sNoExt); ok {
+		lang, forced, hi := parseSidecarSuffix(rest)
 		if lang != "" {
 			return lang, forced, hi
 		}
