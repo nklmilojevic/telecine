@@ -1254,8 +1254,7 @@ func (s *Service) RefreshMonitoredDownloads(ctx context.Context) (DownloadPollRe
 
 // DownloadedMoviesScan imports completed downloads for a given path or across download clients.
 func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, downloadClientID int64, importMode ...string) (int, error) {
-	trimmed := strings.TrimSpace(scanPath)
-	if trimmed == "" {
+	if strings.TrimSpace(scanPath) == "" {
 		res, err := s.pollDownloadClients(ctx, downloadClientID)
 		return res.Imported, err
 	}
@@ -1269,7 +1268,7 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 		return 0, err
 	}
 	allowedDirs := s.collectAllowedDirs("", mappings, s.allDiscoveredClientRoots(ctx, mappings))
-	resolvedPath, _, err := importer.EnsureContainedInAny(allowedDirs, trimmed)
+	resolvedPath, _, err := importer.EnsureContainedInAny(allowedDirs, scanPath)
 	if err != nil {
 		return 0, err
 	}

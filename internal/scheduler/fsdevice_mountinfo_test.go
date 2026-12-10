@@ -136,3 +136,40 @@ func TestParseMountInfoForPathIgnoresHiddenSubmountsUnderOvermount(t *testing.T)
 		t.Fatalf("visible submount path = (%d, %v), want (503, true)", mnt, ok)
 	}
 }
+
+func TestNormalizeWindowsVolumeGUIDMatchesFinalPathIdentity(t *testing.T) {
+	const wantGUID = `\\?\volume{12345678-1234-1234-1234-123456789abc}`
+
+	fromMountPoint := normalizeWindowsVolumeGUID(`\\?\Volume{12345678-1234-1234-1234-123456789ABC}\`)
+	fromFinalPath := extractWindowsVolumeIdentity(`\\?\Volume{12345678-1234-1234-1234-123456789abc}\foo\bar.mkv`)
+	if fromMountPoint != wantGUID {
+		t.Fatalf("normalizeWindowsVolumeGUID mount point = %q, want %q", fromMountPoint, wantGUID)
+	}
+	if fromFinalPath != wantGUID {
+		t.Fatalf("extractWindowsVolumeIdentity final path = %q, want %q", fromFinalPath, wantGUID)
+	}
+	if fromMountPoint != fromFinalPath {
+		t.Fatalf("mount point GUID %q != final path GUID %q", fromMountPoint, fromFinalPath)
+	}
+
+	// Whitespace-padded GUID also normalizes identically without trailing backslash.
+	if got := normalizeWindowsVolumeGUID("  " + `\\?\Volume{12345678-1234-1234-1234-123456789ABC}\` + "  "); got != wantGUID {
+		t.Fatalf("normalizeWindowsVolumeGUID padded = %q, want %q", got, wantGUID)
+	}
+
+	// UNC paths normalize identically across mount point and final-path forms.
+	if got, want := normalizeWindowsVolumeGUID(`\\?\UNC\MediaSrv\Share\`), "unc:mediasrv/share"; got != want {
+		t.Fatalf("normalizeWindowsVolumeGUID UNC = %q, want %q", got, want)
+	}
+	if got, want := extractWindowsVolumeIdentity(`\\?\UNC\MediaSrv\Share\movies\file.mkv`), "unc:mediasrv/share"; got != want {
+		t.Fatalf("extractWindowsVolumeIdentity UNC = %q, want %q", got, want)
+	}
+
+	// Fallback for non-GUID strings lowercases and trims trailing backslashes.
+	if got, want := normalizeWindowsVolumeGUID(`  C:\  `), "c:"; got != want {
+		t.Fatalf("normalizeWindowsVolumeGUID drive fallback = %q, want %q", got, want)
+	}
+	if got, want := normalizeWindowsVolumeGUID(`\\?\CustomVol\\`), `\\?\customvol`; got != want {
+		t.Fatalf("normalizeWindowsVolumeGUID custom fallback = %q, want %q", got, want)
+	}
+}

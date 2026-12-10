@@ -67,12 +67,12 @@ func linuxMountID(existingPath string) (uint64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	resolved, err := filepath.EvalSymlinks(existingPath)
+	absPath, err := filepath.Abs(existingPath)
 	if err != nil {
-		resolved, err = filepath.Abs(existingPath)
-		if err != nil {
-			return 0, false
-		}
+		return 0, false
 	}
-	return parseMountInfoForPath(data, resolved)
+	if evalPath, err := filepath.EvalSymlinks(absPath); err == nil {
+		absPath = evalPath
+	}
+	return parseMountInfoForPath(data, absPath)
 }
