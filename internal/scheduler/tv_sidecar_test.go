@@ -78,8 +78,9 @@ func TestPlanTVPendingSidecarsUsesImporterSingleVideoAssessment(t *testing.T) {
 		}
 	}
 	video := filepath.Join(downloads, "Show.S01E01.mkv")
-	subtitle := filepath.Join(downloads, "English.srt")
-	for _, p := range []string{video, subtitle, filepath.Join(downloads, "behind-the-scenes.mkv")} {
+	subtitle := filepath.Join(downloads, "Sampled English.srt")
+	sampleSubtitle := filepath.Join(downloads, "Sample English.srt")
+	for _, p := range []string{video, subtitle, sampleSubtitle, filepath.Join(downloads, "behind-the-scenes.mkv")} {
 		if err := os.WriteFile(p, []byte("fixture"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -96,7 +97,7 @@ func TestPlanTVPendingSidecarsUsesImporterSingleVideoAssessment(t *testing.T) {
 	naming.RenameEpisodes = true
 	for _, single := range []bool{false, true} {
 		assessment.SingleVideo = single
-		plan, err := svc.planTVPendingSidecars(ctx, series, series.Path, loadedSettings{tvNaming: naming}, importer.TransferModeCopy, domain.ProtocolTorrent, false, []importer.EpisodeCandidateAssessment{assessment}, importer.EpisodeSidecarCandidates{Paths: []string{subtitle}, DownloadDir: downloads})
+		plan, err := svc.planTVPendingSidecars(ctx, series, series.Path, loadedSettings{tvNaming: naming}, importer.TransferModeCopy, domain.ProtocolTorrent, false, []importer.EpisodeCandidateAssessment{assessment}, importer.EpisodeSidecarCandidates{Paths: []string{subtitle, sampleSubtitle}, DownloadDir: downloads})
 		if err != nil {
 			t.Fatal(err)
 		}

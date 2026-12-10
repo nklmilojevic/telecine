@@ -29,6 +29,7 @@ type stubTVProvider struct {
 	byTVDB      map[int]*metadata.TVSeriesDetails
 	byIMDB      map[string]*metadata.TVSeriesDetails
 	forceChecks atomic.Int32
+	onRefresh   func()
 }
 
 func (p *stubTVProvider) SearchSeries(_ context.Context, query string) ([]domain.Series, error) {
@@ -43,6 +44,9 @@ func (p *stubTVProvider) SearchSeries(_ context.Context, query string) ([]domain
 func (p *stubTVProvider) LookupTVDB(ctx context.Context, tvdbID int) (*metadata.TVSeriesDetails, error) {
 	if metadata.ForceRefresh(ctx) {
 		p.forceChecks.Add(1)
+		if p.onRefresh != nil {
+			p.onRefresh()
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -569,6 +573,63 @@ func TestSeriesRefreshPreservesMonitoredAndEpisodeFiles(t *testing.T) {
 	}
 	if byCode["S02E01"].Monitored || byCode["S02E03"].Monitored {
 		t.Fatalf("expected episodes in unmonitored Season 2 to stay/inherit unmonitored: E01=%v E03=%v", byCode["S02E01"].Monitored, byCode["S02E03"].Monitored)
+	}
+}
+
+func TestSeriesRefreshKeepsPathEditedDuringMetadataLookup(t *testing.T) {
+	ctx := context.Background()
+	_, svc, provider, root, profile, _, _, _ := setupSeriesFixture(t)
+	series, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := *series
+	updated.Path = filepath.Join(root, "Severance renamed")
+	provider.onRefresh = func() {
+		if _, err := svc.Update(ctx, updated); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if refreshed, err := svc.Refresh(ctx, series.ID); err != nil || refreshed.Path != updated.Path {
+		t.Fatalf("refresh should keep the edited path: %+v, %v", refreshed, err)
+	}
+}
+
+func TestSeriesUpdateRequiresPendingSubtitlePromotionBeforeChangingPath(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, root, profile, _, _, now := setupSeriesFixture(t)
+	series, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := fmt.Sprintf("importer:pending_cleanup:series:%d", series.ID)
+	saveJournal := func(journal string) {
+		t.Helper()
+		if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+			Key: key, ValueJson: journal, UpdatedAt: now.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saveJournal(`[{"id":"pending-promotion","kind":"replaced","isSidecar":true,"sidecarStagePath":"staged.srt"}]`)
+
+	updated := *series
+	updated.Path = filepath.Join(root, "Severance renamed")
+	if _, err := svc.Update(ctx, updated); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("path update should require subtitle promotion first, got %v", err)
+	}
+	current, err := svc.Get(ctx, series.ID)
+	if err != nil || current.Path != series.Path {
+		t.Fatalf("rejected update changed the stored path: %+v, %v", current, err)
+	}
+	current.Monitored = !current.Monitored
+	if saved, err := svc.Update(ctx, *current); err != nil || saved.Monitored != current.Monitored {
+		t.Fatalf("pending promotion should not block non-path edits: %+v, %v", saved, err)
+	}
+
+	saveJournal(`[{"id":"pending-cleanup","kind":"replaced","isSidecar":true}]`)
+	if saved, err := svc.Update(ctx, updated); err != nil || saved.Path != updated.Path {
+		t.Fatalf("path update should work after promotion: %+v, %v", saved, err)
 	}
 }
 

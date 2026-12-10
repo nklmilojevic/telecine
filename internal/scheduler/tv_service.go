@@ -2910,7 +2910,7 @@ func (s *Service) planTVPendingSidecars(
 						matched = true
 						suffix = extractTVSidecarLanguageSuffix(sidecarStem)
 					}
-				} else if c.SingleVideo && sameDir && !hasTVSampleHint(sidecarSrc) {
+				} else if c.SingleVideo && sameDir && !importer.HasSampleName(sidecarSrc) {
 					matched = true
 					suffix = extractTVSidecarLanguageSuffix(sidecarStem)
 				}
@@ -3277,7 +3277,7 @@ func (s *Service) retryPendingTVSidecars(
 						matched = true
 						suffix = extractTVSidecarLanguageSuffix(sidecarStem)
 					}
-				} else if isSingleVideo && sameDir && !hasTVSampleHint(sidecarSrc) {
+				} else if isSingleVideo && sameDir && !importer.HasSampleName(sidecarSrc) {
 					matched = true
 					suffix = extractTVSidecarLanguageSuffix(sidecarStem)
 				}

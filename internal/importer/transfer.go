@@ -48,6 +48,9 @@ type TransferHooks struct {
 	Link   func(oldname, newname string) error
 	Rename func(oldpath, newpath string) error
 	Remove func(name string) error
+
+	// RenameNoReplace must leave an occupied destination intact. ErrUnsupported allows a hard-link fallback.
+	RenameNoReplace func(oldpath, newpath string) error
 }
 
 func (h TransferHooks) linkFn() func(oldname, newname string) error {

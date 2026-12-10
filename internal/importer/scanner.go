@@ -261,7 +261,7 @@ func scanDownloadMedia(
 			mi = probed
 			isSample = IsSample(cand.path, mi, runtimeMinutes, sampleMinDuration)
 		} else {
-			isSample = hasSampleNameHeuristic(cand.path)
+			isSample = HasSampleName(cand.path)
 		}
 		if isSample {
 			skippedSamples = append(skippedSamples, SkippedImportFile{
@@ -352,7 +352,7 @@ func IsSample(filePath string, mi *domain.MediaInfo, movieRuntimeMinutes int, sa
 	// runtime-tiered minimums while still enforcing the 120s floor for sample-named files.
 	if threshold == DefaultSampleMinDuration {
 		minSec := 0
-		if hasSampleNameHeuristic(filePath) {
+		if HasSampleName(filePath) {
 			minSec = int(DefaultSampleMinDuration.Seconds())
 		}
 		if movieRuntimeMinutes > 0 {
@@ -369,7 +369,8 @@ func IsSample(filePath string, mi *domain.MediaInfo, movieRuntimeMinutes int, sa
 	return time.Duration(mi.RuntimeSeconds)*time.Second < threshold
 }
 
-func hasSampleNameHeuristic(filePath string) bool {
+// HasSampleName reports whether the file stem or its parent has a sample token.
+func HasSampleName(filePath string) bool {
 	base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
 	parent := filepath.Base(filepath.Dir(filePath))
 	return containsSampleToken(base) || containsSampleToken(parent)

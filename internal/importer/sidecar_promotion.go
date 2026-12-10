@@ -5,7 +5,28 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/nklmilojevic/telecine/internal/store"
 )
+
+func (act pendingCleanupAction) isSidecarPromotion() bool {
+	return act.Kind == pendingCleanupKindReplaced && act.IsSidecar && act.SidecarStagePath != ""
+}
+
+// SeriesSidecarPromotionPending reports whether a subtitle replacement needs reconciliation.
+// Callers changing the series path must hold LockSeries until the update completes.
+func SeriesSidecarPromotionPending(ctx context.Context, st *store.Store, seriesID int64) (bool, error) {
+	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), seriesPendingCleanupKey(seriesID))
+	if err != nil {
+		return false, err
+	}
+	for _, act := range actions {
+		if act.isSidecarPromotion() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 func sidecarStagePath(dest string) string {
 	return suffixedPathForDest(dest, ".telecine.sidecar-stage")
@@ -18,7 +39,7 @@ func (imp *Importer) reconcileSidecarPromotions(ctx context.Context, seriesID in
 		return err
 	}
 	for _, act := range actions {
-		if act.Kind == pendingCleanupKindReplaced && act.IsSidecar && act.SidecarStagePath != "" {
+		if act.isSidecarPromotion() {
 			if _, err := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, act, actions, true); err != nil {
 				return fmt.Errorf("reconcile subtitle replacement for %q: %w", act.KeepPath, err)
 			}
@@ -78,14 +99,15 @@ func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, key, seriesD
 			if promote && stageInfo != nil {
 				from, fromInfo = stage, stageInfo
 			}
-			// Link does not overwrite a subtitle that appeared after the destination check.
-			if err := imp.cfg.TransferHooks.linkFn()(from, dest); err != nil {
+			if err := moveSidecarFileNoReplace(from, dest, fromInfo, imp.cfg.TransferHooks); err != nil {
 				return false, fmt.Errorf("recover subtitle %q from %q: %w", dest, from, err)
 			}
-			if err := verifyFileSnapshot(dest, fromInfo); err != nil {
-				return false, err
-			}
 			destInfo, promoted = fromInfo, from == stage
+			if promoted {
+				stageInfo = nil
+			} else {
+				backupInfo = nil
+			}
 		}
 		if !promoted && backupInfo != nil {
 			if err := removeSidecarPromotionFile(backup, backupInfo, dest, destInfo); err != nil {
@@ -134,6 +156,38 @@ func verifiedSidecarPromotionFile(path string, identity fileIdentity) (os.FileIn
 		return nil, fmt.Errorf("unrecognized subtitle promotion file %q", path)
 	}
 	return info, nil
+}
+
+func moveVerifiedSidecarFileNoReplace(from, dest string, identity fileIdentity, hooks TransferHooks) error {
+	info, err := verifiedSidecarPromotionFile(from, identity)
+	if err != nil {
+		return err
+	}
+	if info == nil {
+		return &os.PathError{Op: "verify", Path: from, Err: os.ErrNotExist}
+	}
+	return moveSidecarFileNoReplace(from, dest, info, hooks)
+}
+
+func moveSidecarFileNoReplace(from, dest string, info os.FileInfo, hooks TransferHooks) error {
+	if err := verifyFileSnapshot(from, info); err != nil {
+		return err
+	}
+	rename := hooks.RenameNoReplace
+	if rename == nil {
+		rename = renameSidecarNoReplace
+	}
+	err := rename(from, dest)
+	if !errors.Is(err, errors.ErrUnsupported) {
+		if err != nil {
+			return err
+		}
+		return verifyFileSnapshot(dest, info)
+	}
+	if err := hooks.linkFn()(from, dest); err != nil {
+		return fmt.Errorf("exclusive rename unsupported; hard-link fallback: %w", err)
+	}
+	return removeSidecarPromotionFile(from, info, dest, info)
 }
 
 func removeSidecarPromotionFile(path string, info os.FileInfo, dest string, destInfo os.FileInfo) error {

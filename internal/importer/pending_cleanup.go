@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -539,7 +540,8 @@ func (imp *Importer) removeVerifiedSource(action pendingCleanupAction, leafPath 
 			if err != nil {
 				return err
 			}
-			if !info.IsDir() || info.Mode().Perm() != 0o700 {
+			// Windows mode bits do not describe directory ACLs.
+			if info.Mode().Type() != os.ModeDir || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o700) {
 				return fmt.Errorf("unrecognized source cleanup hold %q", holdDir)
 			}
 			// Remove only an empty hold, then make a fresh private directory.

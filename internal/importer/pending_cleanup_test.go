@@ -484,7 +484,11 @@ func TestRescanRestoresLongSidecarBackupWithOriginalName(t *testing.T) {
 	if err := os.WriteFile(dest, []byte("original subtitle"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := stageSidecarBackup(dest, backup, os.Rename); err != nil {
+	identity, err := captureFileIdentity(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSidecarBackup(dest, backup, identity, TransferHooks{}); err != nil {
 		t.Fatal(err)
 	}
 	imp := &Importer{}

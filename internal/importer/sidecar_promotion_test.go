@@ -2,14 +2,40 @@ package importer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/store"
 )
+
+func TestSidecarPromotionDoesNotReplaceOccupiedDestination(t *testing.T) {
+	dir := t.TempDir()
+	stage, dest := filepath.Join(dir, "stage.srt"), filepath.Join(dir, "dest.srt")
+	for path, contents := range map[string]string{stage: "staged subtitle", dest: "existing subtitle"} {
+		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stageInfo, err := os.Lstat(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hooks := range []TransferHooks{{}, {RenameNoReplace: func(string, string) error { return errors.ErrUnsupported }}} {
+		if err := moveSidecarFileNoReplace(stage, dest, stageInfo, hooks); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("occupied destination should reject promotion: %v", err)
+		}
+		for path, want := range map[string]string{stage: "staged subtitle", dest: "existing subtitle"} {
+			if got, err := os.ReadFile(path); err != nil || string(got) != want {
+				t.Fatalf("%q = %q, want %q: %v", path, got, want, err)
+			}
+		}
+	}
+}
 
 func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 	for _, tc := range []struct {
@@ -38,7 +64,12 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = st.Close() }()
-			imp := New(st, nil, nil, Config{})
+			var cfg Config
+			switch runtime.GOOS {
+			case "linux", "darwin", "windows":
+				cfg.TransferHooks.Link = func(string, string) error { return errors.ErrUnsupported }
+			}
+			imp := New(st, nil, nil, cfg)
 			dest := filepath.Join(seriesDir, "Show.S01E01.en.srt")
 			stage, backup := sidecarStagePath(dest), sidecarBackupPath(dest)
 			source := filepath.Join(downloads, "Show.S01E01.en.srt")

@@ -1516,7 +1516,21 @@ func findActiveScanCandidate(ctx context.Context, db sqlc.DBTX, dedupKey, name, 
 }
 
 func findCheckedScanCandidate(rows *sql.Rows, check func(activeScanCandidate) (bool, error)) (sqlc.Command, error) {
+	candidates, err := readActiveScanCandidates(rows)
+	if err != nil {
+		return sqlc.Command{}, err
+	}
+	for _, c := range candidates {
+		if ok, err := check(c); err != nil || ok {
+			return c.row, err
+		}
+	}
+	return sqlc.Command{}, sql.ErrNoRows
+}
+
+func readActiveScanCandidates(rows *sql.Rows) ([]activeScanCandidate, error) {
 	defer func() { _ = rows.Close() }()
+	var candidates []activeScanCandidate
 	for rows.Next() {
 		var c activeScanCandidate
 		row := &c.row
@@ -1525,16 +1539,11 @@ func findCheckedScanCandidate(rows *sql.Rows, check func(activeScanCandidate) (b
 			&row.DeduplicationKey, &row.Message, &row.Exception, &row.QueuedAt, &row.StartedAt, &row.EndedAt,
 			&c.path, &c.targetID,
 		); err != nil {
-			return sqlc.Command{}, err
+			return nil, err
 		}
-		if ok, err := check(c); err != nil || ok {
-			return c.row, err
-		}
+		candidates = append(candidates, c)
 	}
-	if err := rows.Err(); err != nil {
-		return sqlc.Command{}, err
-	}
-	return sqlc.Command{}, sql.ErrNoRows
+	return candidates, rows.Err()
 }
 
 func (r *CommandRunner) bindScanCommandForExecution(ctx context.Context, cmd domain.Command) (domain.Command, error) {

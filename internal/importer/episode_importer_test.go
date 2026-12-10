@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -3387,8 +3388,11 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 		}
 	})
 
-	testReplacementFailure := func(t *testing.T, stageLinkUnavailable bool) {
+	testReplacement := func(t *testing.T, mode importer.TransferMode, failPromotion bool) {
 		t.Helper()
+		if !failPromotion && runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+			t.Skip("this platform falls back to hard links for exclusive promotion")
+		}
 		ctx := context.Background()
 		env := setupTVTestEnv(t)
 		oldTime := env.now.Add(-1 * time.Minute)
@@ -3424,7 +3428,7 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 			t.Fatalf("expected initial sidecar at %q, err=%v", sidecarDest, err)
 		}
 
-		// Step 2: Same-path upgrade with updated sidecar, failing promotion of the staged copy.
+		// Step 2: Same-path upgrade with an updated sidecar.
 		dl2 := filepath.Join(env.downloadDir, "tv-stage-sub-2")
 		src2 := filepath.Join(dl2, "Severance.S01E01.1080p.WEB-DL.x264-SUB2.mkv")
 		sub2 := filepath.Join(dl2, "Severance.S01E01.1080p.WEB-DL.x264-SUB2.en.srt")
@@ -3436,47 +3440,53 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 			t.Fatal(err)
 		}
 
-		injectedFail := false
-		impFailPromote := newTVTestImporter(env, func(cfg *importer.Config) {
-			cfg.TransferHooks = importer.TransferHooks{
-				Link: func(oldpath, newpath string) error {
-					if stageLinkUnavailable && strings.HasSuffix(oldpath, importer.TempFileSuffix) {
-						injectedFail = true
-						return syscall.EOPNOTSUPP
+		promotionErr := errors.New("simulated sidecar promotion failure")
+		upgradeImporter := newTVTestImporter(env, func(cfg *importer.Config) {
+			if failPromotion {
+				cfg.TransferHooks.RenameNoReplace = func(oldpath, newpath string) error {
+					if filepath.Base(newpath) == filepath.Base(sidecarDest) && !strings.HasSuffix(oldpath, importer.BackupFileSuffix) {
+						return promotionErr
 					}
-					if !stageLinkUnavailable && filepath.Base(newpath) == filepath.Base(sidecarDest) && !strings.HasSuffix(oldpath, importer.BackupFileSuffix) {
-						injectedFail = true
-						return errors.New("simulated sidecar promote failure")
-					}
-					return os.Link(oldpath, newpath)
-				},
+					return errors.ErrUnsupported
+				}
+			} else {
+				cfg.TransferHooks.Link = func(string, string) error { return syscall.EOPNOTSUPP }
 			}
 		})
 
-		_, err2 := impFailPromote.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		_, err = upgradeImporter.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
 			Series:     env.series,
 			Episodes:   env.episodes,
 			SourcePath: dl2,
 			DownloadID: "tv-stage-sub-2",
 			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-SUB2",
+			Mode:       mode,
 			Naming:     testTVNamingConfig(),
 		})
-		if err2 == nil || !injectedFail {
-			t.Fatalf("expected injected sidecar promote failure, err=%v injectedFail=%v", err2, injectedFail)
+		want := "updated-subtitle"
+		if failPromotion {
+			if !errors.Is(err, promotionErr) {
+				t.Fatalf("expected injected promotion failure, got %v", err)
+			}
+			want = string(origSub)
+		} else if err != nil {
+			t.Fatalf("replace subtitle without hard links: %v", err)
 		}
-		gotAfter, rerr := os.ReadFile(sidecarDest)
-		if rerr != nil || !bytes.Equal(gotAfter, origSub) {
-			t.Fatalf("expected original sidecar preserved after replacement failure, err=%v got=%q", rerr, string(gotAfter))
+		if got, err := os.ReadFile(sidecarDest); err != nil || string(got) != want {
+			t.Fatalf("library subtitle = %q, want %q: %v", got, want, err)
 		}
-		if got, err := os.ReadFile(sub2); err != nil || string(got) != "updated-subtitle" {
+		if mode == importer.TransferModeMove && !failPromotion {
+			if _, err := os.Lstat(sub2); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected moved subtitle source to be removed: %v", err)
+			}
+		} else if got, err := os.ReadFile(sub2); err != nil || string(got) != "updated-subtitle" {
 			t.Fatalf("expected source subtitle preserved, got %q, err=%v", got, err)
 		}
-		if stageLinkUnavailable && (!errors.Is(err2, syscall.EOPNOTSUPP) || !strings.Contains(err2.Error(), "check hard-link support")) {
-			t.Fatalf("expected an actionable hard-link error, got %v", err2)
-		}
 	}
-	t.Run("restore_existing_sidecar_on_promote_failure", func(t *testing.T) { testReplacementFailure(t, false) })
-	t.Run("keep_existing_sidecar_without_library_hard_links", func(t *testing.T) { testReplacementFailure(t, true) })
+	t.Run("restore_existing_sidecar_on_promotion_failure", func(t *testing.T) { testReplacement(t, importer.TransferModeCopy, true) })
+	for _, mode := range []importer.TransferMode{importer.TransferModeCopy, importer.TransferModeMove} {
+		t.Run(string(mode)+"_replaces_sidecar_without_hard_links", func(t *testing.T) { testReplacement(t, mode, false) })
+	}
 }
 
 type funcProber func(ctx context.Context, path string) (*domain.MediaInfo, error)

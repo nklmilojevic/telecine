@@ -152,8 +152,13 @@ func LockMovie(ctx context.Context, st *store.Store, movieID int64) (func(), err
 }
 
 func (imp *Importer) lockSeries(ctx context.Context, seriesID int64) (func(), error) {
+	return LockSeries(ctx, imp.store, seriesID)
+}
+
+// LockSeries serializes series path changes, imports, and rescans for the same store.
+func LockSeries(ctx context.Context, st *store.Store, seriesID int64) (func(), error) {
 	return sharedMediaLocks.acquire(ctx, mediaLockKey{
-		storeScope: storeLockScope(imp.store),
+		storeScope: storeLockScope(st),
 		kind:       mediaLockKindSeries,
 		id:         seriesID,
 	})

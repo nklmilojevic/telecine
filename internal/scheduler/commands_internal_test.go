@@ -1034,6 +1034,34 @@ func TestEnqueueConcurrentPathScansShareAnActiveCommand(t *testing.T) {
 	}
 }
 
+func TestFindActiveScanCandidateReleasesReaderBeforeCheckingIndexedTarget(t *testing.T) {
+	ctx := context.Background()
+	st := openInternalTestStore(t)
+	runner := NewCommandRunner(st, nil)
+	name, path := CommandDownloadedEpisodesScan, t.TempDir()
+	runner.RegisterHandler(name, func(context.Context, domain.Command) (string, error) { return "ok", nil })
+	queued, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name: name, DeduplicationKey: "first-client", Body: DownloadedEpisodesScanBody{Path: path},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := st.ReaderDB()
+	row, err := findActiveScanCandidate(ctx, reader, "second-client", name, path, scanTargetFileIdentity(path), func(activeScanCandidate) (bool, error) {
+		if n := reader.Stats().InUse; n != 0 {
+			t.Fatalf("indexed candidate check still holds %d reader connections", n)
+		}
+		return true, nil
+	})
+	if err != nil || row.ID != queued.ID {
+		t.Fatalf("indexed lookup got command %d, want %d: %v", row.ID, queued.ID, err)
+	}
+}
+
 func TestValidateBoundScanTargetWithoutFileIdentity(t *testing.T) {
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

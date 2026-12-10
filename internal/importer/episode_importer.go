@@ -2028,7 +2028,6 @@ func (imp *Importer) transferMatchedSidecars(
 	srcStem := strings.TrimSuffix(filepath.Base(videoSrcPath), filepath.Ext(videoSrcPath))
 	srcDir := filepath.Clean(filepath.Dir(videoSrcPath))
 	destBase := strings.TrimSuffix(videoDestPath, filepath.Ext(videoDestPath))
-	renameFn := imp.cfg.TransferHooks.renameFn()
 
 	var transferred []string
 	var cleanupErrs []error
@@ -2059,7 +2058,7 @@ func (imp *Importer) transferMatchedSidecars(
 					matched = true
 					suffix = extractLanguageTagSuffix(sidecarStem)
 				}
-			} else if isSingleVideo && sameDir && !hasSampleNameHeuristic(sidecarSrc) {
+			} else if isSingleVideo && sameDir && !HasSampleName(sidecarSrc) {
 				matched = true
 				suffix = extractLanguageTagSuffix(sidecarStem)
 			}
@@ -2170,13 +2169,12 @@ func (imp *Importer) transferMatchedSidecars(
 		}
 		if destExists {
 			stage := actions[0].SidecarStagePath
-			if err := imp.cfg.TransferHooks.linkFn()(stagedSidecar, stage); err != nil {
+			if err := moveVerifiedSidecarFileNoReplace(stagedSidecar, stage, sidecarDestID, imp.cfg.TransferHooks); err != nil {
 				_, restoreErr := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, false)
-				stageErr := fmt.Errorf("preserve staged subtitle %q: check hard-link support and permissions in the library directory: %w", stagedSidecar, err)
+				stageErr := fmt.Errorf("preserve staged subtitle %q: %w", stagedSidecar, err)
 				return transferred, errors.Join(append(cleanupErrs, stageErr, restoreErr)...)
 			}
-			_ = os.Remove(stagedSidecar) // The durable name survives stale-temp cleanup.
-			if err := stageSidecarBackup(sidecarDest, actions[0].Path, renameFn); err != nil {
+			if err := stageSidecarBackup(sidecarDest, actions[0].Path, oldSidecarID, imp.cfg.TransferHooks); err != nil {
 				return transferred, errors.Join(append(cleanupErrs, err)...)
 			}
 			promoted, err := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, true)
@@ -2208,7 +2206,7 @@ func (imp *Importer) transferMatchedSidecars(
 	return transferred, errors.Join(cleanupErrs...)
 }
 
-func stageSidecarBackup(dest, backup string, rename func(string, string) error) error {
+func stageSidecarBackup(dest, backup string, identity fileIdentity, hooks TransferHooks) error {
 	if dir := filepath.Dir(backup); dir != filepath.Dir(dest) {
 		if err := os.Mkdir(dir, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("create sidecar backup directory %q: %w", dir, err)
@@ -2219,12 +2217,7 @@ func stageSidecarBackup(dest, backup string, rename func(string, string) error) 
 			return fmt.Errorf("sidecar backup path %q is not a directory", dir)
 		}
 	}
-	if _, err := os.Lstat(backup); err == nil {
-		return fmt.Errorf("refusing to overwrite existing sidecar backup %q", backup)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("lstat sidecar backup %q: %w", backup, err)
-	}
-	if err := rename(dest, backup); err != nil {
+	if err := moveVerifiedSidecarFileNoReplace(dest, backup, identity, hooks); err != nil {
 		return fmt.Errorf("backup existing sidecar %q: %w", dest, err)
 	}
 	return nil

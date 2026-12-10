@@ -515,6 +515,12 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 		series.Path = cleanedPath
 	}
 
+	unlock, err := importer.LockSeries(ctx, s.store, series.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	configuredRoots, err := knownRootFolders(ctx, s.store, "")
 	if err != nil {
 		return nil, err
@@ -628,6 +634,15 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 				}
 			}
 		}
+		if filepath.Clean(path) != filepath.Clean(snapshot.Path) || filepath.Clean(root) != filepath.Clean(snapshot.RootFolderPath) {
+			pending, err := importer.SeriesSidecarPromotionPending(ctx, s.store, series.ID)
+			if err != nil {
+				return nil, err
+			}
+			if pending {
+				return nil, fmt.Errorf("%w: retry pending subtitle promotion before changing the series path or root folder", ErrInvalidRootFolder)
+			}
+		}
 		err = s.store.WithTx(ctx, writeUpdate)
 		if errors.Is(err, pathChanged) {
 			continue
@@ -690,10 +705,18 @@ func (s *SeriesService) Refresh(ctx context.Context, id int64) (*domain.Series, 
 	altTitles := dedupeSeriesAltTitles(details.Series.AlternateTitles)
 
 	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		params, perr := toUpdateSeriesParams(updated)
-		if perr != nil {
-			return perr
+		current, err := q.GetSeries(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrSeriesNotFound
 		}
+		if err != nil {
+			return fmt.Errorf("load series %d for refresh: %w", id, err)
+		}
+		params, err := toUpdateSeriesParams(updated)
+		if err != nil {
+			return err
+		}
+		params.Path, params.RootFolderPath = current.Path, current.RootFolderPath
 		if _, err := q.UpdateSeries(ctx, params); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrSeriesNotFound
