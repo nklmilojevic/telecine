@@ -800,9 +800,13 @@ func ensureTargetDoesNotAffectAnyRoot(resolvedTarget string, roots []string) err
 		return false
 	}
 
+	checked := make(map[string]struct{})
 	checkPathAndAncestors := func(candidatePath, rootDesc string) error {
 		cur := filepath.Clean(candidatePath)
 		for {
+			if _, ok := checked[cur]; ok {
+				return nil
+			}
 			if isPathWithinTarget(cur) || sameIdentityAsTarget(cur) {
 				return fmt.Errorf("%w: refusing to target configured root folder %q via %q", importer.ErrPathOutsideAllowedRoot, rootDesc, cleanTarget)
 			}
@@ -815,6 +819,7 @@ func ensureTargetDoesNotAffectAnyRoot(resolvedTarget string, roots []string) err
 					}
 				}
 			}
+			checked[cur] = struct{}{}
 			if parent == cur {
 				break
 			}
