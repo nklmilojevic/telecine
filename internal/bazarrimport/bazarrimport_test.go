@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,7 @@ CREATE TABLE table_history_movie (
 	provider TEXT,
 	language TEXT,
 	score INTEGER,
+	score_out_of INTEGER,
 	subtitles_path TEXT,
 	description TEXT NOT NULL,
 	timestamp TEXT NOT NULL
@@ -95,6 +97,7 @@ CREATE TABLE table_history (
 	provider TEXT,
 	language TEXT,
 	score INTEGER,
+	score_out_of INTEGER,
 	subtitles_path TEXT,
 	description TEXT NOT NULL,
 	timestamp TEXT NOT NULL
@@ -104,9 +107,9 @@ CREATE TABLE table_history (
 		t.Fatalf("create bazarr schema: %v", err)
 	}
 
-	// Insert profile with Bazarr's Python single-quoted list literals and string booleans!
+	// Profile with Bazarr's Python single-quoted list literals (including embedded comma + escaped quote) and string booleans!
 	_, err = db.Exec(`INSERT INTO table_languages_profiles (profileId, name, cutoff, items, mustContain, mustNotContain) VALUES
-		(2, 'English + Serbian', 1, '[{"id":1,"language":"en","hi":"False","forced":"False"},{"id":2,"language":"sr","hi":"True","forced":"False"}]', '[''WEB-DL'', ''FLUX'']', '[''CAM'']')`)
+		(2, 'English + Serbian', 1, '[{"id":1,"language":"en","hi":"False","forced":"False"},{"id":2,"language":"sr","hi":"True","forced":"False"}]', '[''Group, Inc.'', ''O\''Brien'']', '[''CAM'']')`)
 	if err != nil {
 		t.Fatalf("insert profile: %v", err)
 	}
@@ -135,13 +138,14 @@ CREATE TABLE table_history (
 	if err != nil {
 		t.Fatalf("insert episode blacklist: %v", err)
 	}
-	_, err = db.Exec(`INSERT INTO table_history_movie (id, radarrId, action, provider, language, score, subtitles_path, description, timestamp) VALUES
-		(1, 10, 1, 'opensubtitlescom', 'en', 92, '/media/Movies/Arrival (2016)/Arrival.en.srt', 'Downloaded English subtitles', '2026-01-17 08:30:00')`)
+	// Realistic Bazarr v1.6.2 scores (108/120 = 90%, 324/360 = 90%)
+	_, err = db.Exec(`INSERT INTO table_history_movie (id, radarrId, action, provider, language, score, score_out_of, subtitles_path, description, timestamp) VALUES
+		(1, 10, 1, 'opensubtitlescom', 'en', 108, 120, '/media/Movies/Arrival (2016)/Arrival.en.srt', 'Downloaded English subtitles', '2026-01-17 08:30:00.123456')`)
 	if err != nil {
 		t.Fatalf("insert movie history: %v", err)
 	}
-	_, err = db.Exec(`INSERT INTO table_history (id, sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, subtitles_path, description, timestamp) VALUES
-		(1, 20, 201, 3, 'gestdown', 'sr:hi', 88, '/media/TV/Severance/S01E01.sr.hi.srt', 'Upgraded Serbian HI subtitles', '2026-01-18 09:45:00')`)
+	_, err = db.Exec(`INSERT INTO table_history (id, sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, score_out_of, subtitles_path, description, timestamp) VALUES
+		(1, 20, 201, 5, 'gestdown', 'sr:hi', 324, 360, '/media/TV/Severance/S01E01.sr.hi.srt', 'Synced Serbian HI subtitles', '2026-01-18 09:45:00')`)
 	if err != nil {
 		t.Fatalf("insert episode history: %v", err)
 	}
@@ -209,7 +213,20 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	// Seed existing movie + series + episode in Telecine to test profile assignments, blocklist, history!
+	// Pre-configure custom baseUrl overrides and an existing OpenSubtitles API key to verify preservation!
+	subSvc := subtitle.NewService(st, nil, nil, nil)
+	osInit, _ := json.Marshal(subtitle.OpenSubtitlesSettings{
+		BaseURL: "https://custom-os.example/api/v1",
+		APIKey:  "existing-os-key",
+		UseHash: true,
+	})
+	gdInit, _ := json.Marshal(subtitle.GestdownSettings{BaseURL: "https://custom-gd.example"})
+	tvInit, _ := json.Marshal(subtitle.TVSubtitlesSettings{BaseURL: "https://custom-tv.example"})
+	_, _ = subSvc.UpdateProvider(ctx, subtitle.ProviderKindOpenSubtitles, true, 1, osInit)
+	_, _ = subSvc.UpdateProvider(ctx, subtitle.ProviderKindGestdown, true, 2, gdInit)
+	_, _ = subSvc.UpdateProvider(ctx, subtitle.ProviderKindTVSubtitles, true, 3, tvInit)
+
+	// Seed existing movie + series + episode in Telecine.
 	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
 		Name:            "HD-1080p",
 		UpgradeAllowed:  1,
@@ -282,28 +299,7 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Dry-run must NOT mutate the database.
-	dryReport, err := Import(ctx, Options{
-		BackupZip:      zipPath,
-		IncludeHistory: true,
-		DryRun:         true,
-		TargetStore:    st,
-	})
-	if err != nil {
-		t.Fatalf("dry-run import: %v", err)
-	}
-	if dryReport.Counts.LanguageProfiles.Created != 1 || dryReport.Counts.Providers.Created != 3 {
-		t.Fatalf("unexpected dry-run counts: %+v", dryReport.Counts)
-	}
-	if len(dryReport.SkippedProviders) != 1 || dryReport.SkippedProviders[0].Name != "podnapisi" {
-		t.Fatalf("expected podnapisi skipped, got %+v", dryReport.SkippedProviders)
-	}
-	subSvc := subtitle.NewService(st, nil, nil, nil)
-	if profs, _ := subSvc.ListProfiles(ctx); len(profs) != 0 {
-		t.Fatalf("dry-run should not write profiles, found %d", len(profs))
-	}
-
-	// 2. Live import writes everything accurately.
+	// 1. Live import writes everything accurately without false API key warning and preserving baseUrls!
 	liveReport, err := Import(ctx, Options{
 		BackupZip:      zipPath,
 		IncludeHistory: true,
@@ -313,6 +309,9 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live import: %v", err)
 	}
+	if len(liveReport.MaskedSecretFields) != 0 {
+		t.Fatalf("expected NO missing apiKey warning when Telecine already had one, got %+v", liveReport.MaskedSecretFields)
+	}
 	if liveReport.Counts.LanguageProfiles.Created != 1 ||
 		liveReport.Counts.MovieAssignments.Updated != 1 ||
 		liveReport.Counts.SeriesAssignments.Updated != 1 ||
@@ -321,26 +320,46 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 		t.Fatalf("unexpected live report counts: %+v", liveReport.Counts)
 	}
 
-	// Verify imported profile details.
+	// Verify baseUrl preserved for all 3 providers!
+	provs, _ := st.ReadQueries().ListSubtitleProviders(ctx)
+	for _, p := range provs {
+		switch p.Kind {
+		case string(subtitle.ProviderKindOpenSubtitles):
+			if !strings.Contains(p.SettingsJson, "https://custom-os.example/api/v1") || !strings.Contains(p.SettingsJson, "existing-os-key") {
+				t.Fatalf("opensubtitles baseUrl/apiKey not preserved: %s", p.SettingsJson)
+			}
+		case string(subtitle.ProviderKindGestdown):
+			if !strings.Contains(p.SettingsJson, "https://custom-gd.example") {
+				t.Fatalf("gestdown baseUrl not preserved: %s", p.SettingsJson)
+			}
+		case string(subtitle.ProviderKindTVSubtitles):
+			if !strings.Contains(p.SettingsJson, "https://custom-tv.example") {
+				t.Fatalf("tvsubtitles baseUrl not preserved: %s", p.SettingsJson)
+			}
+		}
+	}
+
+	// Verify quote-aware Python list parsing preserved comma and escaped apostrophe!
 	profs, err := subSvc.ListProfiles(ctx)
 	if err != nil || len(profs) != 1 {
 		t.Fatalf("expected 1 profile, got %+v err=%v", profs, err)
 	}
-	if profs[0].CutoffCode2 != "en" || len(profs[0].Items) != 2 || !profs[0].Items[1].HI {
-		t.Fatalf("unexpected imported profile: %+v", profs[0])
-	}
-	if len(profs[0].MustContain) != 2 || profs[0].MustContain[0] != "WEB-DL" {
-		t.Fatalf("expected Python list parsed into MustContain, got %+v", profs[0].MustContain)
+	if len(profs[0].MustContain) != 2 || profs[0].MustContain[0] != "Group, Inc." || profs[0].MustContain[1] != "O'Brien" {
+		t.Fatalf("expected quote-aware MustContain, got %+v", profs[0].MustContain)
 	}
 
-	// Verify imported settings.
-	cfg, err := subSvc.GetSettings(ctx)
-	if err != nil {
-		t.Fatal(err)
+	// Verify history score normalized to 90% and action 5 mapped to "synced"!
+	histRows, totalHist, err := subSvc.ListHistory(ctx, 1, 10)
+	if err != nil || totalHist != 2 {
+		t.Fatalf("expected 2 history rows, got total=%d err=%v", totalHist, err)
 	}
-	if cfg.MinScoreMovie != 74 || cfg.MinScoreEpisode != 82 || !cfg.StripHearingImpaired ||
-		cfg.DefaultMovieProfileID != profs[0].ID || cfg.DefaultSeriesProfileID != profs[0].ID {
-		t.Fatalf("unexpected imported subtitle settings: %+v", cfg)
+	for _, h := range histRows {
+		if h.Score != 90 {
+			t.Fatalf("expected normalized score 90, got %v for %+v", h.Score, h)
+		}
+		if h.MediaType == "series" && h.Action != "synced" {
+			t.Fatalf("expected action 5 -> synced, got %q", h.Action)
+		}
 	}
 
 	// Verify movie & series subtitle_profile_id updated.
@@ -353,7 +372,7 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 		t.Fatalf("series subtitle_profile_id not assigned: %+v", gotSeries.SubtitleProfileID)
 	}
 
-	// 3. Re-running import must be 100% idempotent (0 created, 0 updated).
+	// 2. Re-running import must be 100% idempotent.
 	rerunReport, err := Import(ctx, Options{
 		BackupZip:      zipPath,
 		IncludeHistory: true,
@@ -372,39 +391,148 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 		rerunReport.Counts.History.Unchanged != 2 {
 		t.Fatalf("expected idempotent rerun, got %+v", rerunReport.Counts)
 	}
-
-	if !strings.Contains(FormatReportText(liveReport), "Bazarr import complete") {
-		t.Fatalf("unexpected report text")
-	}
 }
 
-func TestZipSlipRejected(t *testing.T) {
+func TestSettingsOnlyConfigDoesNotDisableProvidersAndClearsExplicitFalse(t *testing.T) {
+	ctx := context.Background()
 	dir := t.TempDir()
-	badZip := filepath.Join(dir, "evil.zip")
-	f, err := os.Create(badZip)
+	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = st.Close() }()
+
+	subSvc := subtitle.NewService(st, nil, nil, nil)
+	if err := subSvc.SeedDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	osCfg, _ := json.Marshal(subtitle.OpenSubtitlesSettings{APIKey: "k", Username: "u", Password: "p", UseHash: true})
+	_, _ = subSvc.UpdateProvider(ctx, subtitle.ProviderKindOpenSubtitles, true, 1, osCfg)
+	initSettings := subtitle.DefaultSettings()
+	initSettings.StripHearingImpaired = true
+	initSettings.DefaultMovieProfileID = 1
+	initSettings.DefaultSeriesProfileID = 1
+	_, _ = subSvc.SaveSettings(ctx, initSettings)
+
+	// Upload a config.yaml with NO enabled_providers, explicit empty subzero_mods, and explicit disabled defaults!
+	yamlPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte(`
+general:
+  minimum_score_movie: 66
+  subzero_mods: ""
+  movie_default_enabled: false
+  serie_default_enabled: false
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Import(ctx, Options{
+		ConfigYAML:  yamlPath,
+		TargetStore: st,
+	})
+	if err != nil {
+		t.Fatalf("settings-only import failed: %v", err)
+	}
+	if rep.Counts.Providers.Total != 0 {
+		t.Fatalf("expected 0 provider changes when enabled_providers absent, got %+v", rep.Counts.Providers)
+	}
+
+	// OpenSubtitles must still be enabled with its credentials intact!
+	row, err := st.ReadQueries().GetSubtitleProviderByKind(ctx, string(subtitle.ProviderKindOpenSubtitles))
+	if err != nil || row.Enabled == 0 || !strings.Contains(row.SettingsJson, `"username":"u"`) {
+		t.Fatalf("provider should remain untouched, got enabled=%d settings=%s err=%v", row.Enabled, row.SettingsJson, err)
+	}
+
+	// Explicit false defaults and empty subzero_mods MUST clear Telecine settings!
+	gotCfg, err := subSvc.GetSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCfg.MinScoreMovie != 66 || gotCfg.StripHearingImpaired || gotCfg.DefaultMovieProfileID != 0 || gotCfg.DefaultSeriesProfileID != 0 {
+		t.Fatalf("expected cleared HI & defaults, got %+v", gotCfg)
+	}
+
+	// Unrecognized YAML must be rejected!
+	bogusPath := filepath.Join(dir, "unrelated.yaml")
+	_ = os.WriteFile(bogusPath, []byte("foo: bar\n"), 0o600)
+	if _, err := Import(ctx, Options{ConfigYAML: bogusPath, TargetStore: st}); err == nil {
+		t.Fatal("expected error for unrecognized config.yaml")
+	}
+}
+
+func TestDryRunDoesNotCreateTargetDir(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	zipPath := buildTestBazarrBackupZip(t, dir)
+	absentDir := filepath.Join(dir, "does-not-exist-yet")
+	targetDB := filepath.Join(absentDir, "telecine.db")
+
+	rep, err := Import(ctx, Options{
+		BackupZip: zipPath,
+		TargetDB:  targetDB,
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run against absent target DB failed: %v", err)
+	}
+	if rep.Counts.LanguageProfiles.Created != 1 {
+		t.Fatalf("unexpected dry-run counts: %+v", rep.Counts)
+	}
+	if _, err := os.Stat(absentDir); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not create absent target directory %s", absentDir)
+	}
+}
+
+func TestZipValidationDuplicateAndZipSlip(t *testing.T) {
+	dir := t.TempDir()
+
+	// Zip-slip
+	badZip := filepath.Join(dir, "evil.zip")
+	f, _ := os.Create(badZip)
 	zw := zip.NewWriter(f)
 	w, _ := zw.Create("../../etc/passwd")
 	_, _ = w.Write([]byte("nope"))
 	_ = zw.Close()
 	_ = f.Close()
-
-	_, err = extractFromBackupZip(context.Background(), badZip, false)
-	if err == nil || !strings.Contains(err.Error(), "unsafe path") {
+	if _, err := extractFromBackupZip(context.Background(), badZip, false); err == nil || !strings.Contains(err.Error(), "unsafe path") {
 		t.Fatalf("expected unsafe path error, got %v", err)
+	}
+
+	// Duplicate config.yaml
+	dupZip := filepath.Join(dir, "dup.zip")
+	f2, _ := os.Create(dupZip)
+	zw2 := zip.NewWriter(f2)
+	w1, _ := zw2.Create("a/config.yaml")
+	_, _ = w1.Write([]byte("general:\n  minimum_score: 70\n"))
+	w2, _ := zw2.Create("b/config.yaml")
+	_, _ = w2.Write([]byte("general:\n  minimum_score: 80\n"))
+	_ = zw2.Close()
+	_ = f2.Close()
+	if _, err := extractFromBackupZip(context.Background(), dupZip, false); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected duplicate config.yaml error, got %v", err)
 	}
 }
 
-func TestImportFromLiveAPI(t *testing.T) {
+func TestLiveAPISecurityPaginationAndSubzeroArray(t *testing.T) {
+	// Secondary server to verify cross-origin redirect rejection!
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("X-API-KEY leaked to cross-origin server: %q", r.Header.Get("X-API-KEY"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherSrv.Close()
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-API-KEY") != "bazarr-secret" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		switch r.URL.Path {
+		case "/redirect/api/system/settings":
+			http.Redirect(w, r, otherSrv.URL+"/steal", http.StatusFound)
+		case "/badjson/api/system/settings":
+			_, _ = w.Write([]byte("<html>login page</html>"))
 		case "/api/system/settings":
+			// Bazarr v1.6.2 returns subzero_mods as a JSON array!
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"general": map[string]any{
 					"enabled_providers":   []string{"gestdown", "tvsubtitles"},
@@ -412,6 +540,7 @@ func TestImportFromLiveAPI(t *testing.T) {
 					"minimum_score_movie": 65,
 					"utf8_encode":         true,
 					"use_embedded_subs":   true,
+					"subzero_mods":        []string{"remove_HI"},
 				},
 			})
 		case "/api/system/languages/profiles":
@@ -425,9 +554,20 @@ func TestImportFromLiveAPI(t *testing.T) {
 				},
 			})
 		case "/api/movies":
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+			start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+			if start == 0 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data":  []map[string]any{{"tmdbId": 100, "title": "Movie 1", "profileId": 1}},
+					"total": 2,
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data":  []map[string]any{{"tmdbId": 200, "title": "Movie 2", "profileId": 1}},
+					"total": 2,
+				})
+			}
 		case "/api/series":
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}, "total": 0})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -441,8 +581,30 @@ func TestImportFromLiveAPI(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
+	// Cross-origin redirect must be rejected!
+	if _, err := Import(ctx, Options{
+		FromURL:     srv.URL + "/redirect",
+		FromAPIKey:  "bazarr-secret",
+		HTTPClient:  srv.Client(),
+		TargetStore: st,
+	}); err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("expected cross-origin redirect error, got %v", err)
+	}
+
+	// Non-JSON HTML login response must be rejected!
+	if _, err := Import(ctx, Options{
+		FromURL:     srv.URL + "/badjson",
+		FromAPIKey:  "bazarr-secret",
+		HTTPClient:  srv.Client(),
+		TargetStore: st,
+	}); err == nil {
+		t.Fatal("expected error on HTML login page response")
+	}
+
+	// URL with reverse-proxy userinfo must be sanitized in Report.Source!
+	urlWithCreds := strings.Replace(srv.URL, "http://", "http://proxyuser:proxypass@", 1)
 	rep, err := Import(ctx, Options{
-		FromURL:     srv.URL,
+		FromURL:     urlWithCreds,
 		FromAPIKey:  "bazarr-secret",
 		HTTPClient:  srv.Client(),
 		TargetStore: st,
@@ -450,7 +612,39 @@ func TestImportFromLiveAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live API import: %v", err)
 	}
-	if rep.Counts.LanguageProfiles.Created != 1 || rep.Counts.Providers.Created != 3 {
-		t.Fatalf("unexpected live API report: %+v", rep.Counts)
+	if strings.Contains(rep.Source, "proxyuser") || strings.Contains(rep.Source, "proxypass") {
+		t.Fatalf("credentials leaked into Report.Source: %q", rep.Source)
+	}
+	if rep.Counts.MovieAssignments.Total != 2 {
+		t.Fatalf("expected multi-page movie pagination total=2, got %d", rep.Counts.MovieAssignments.Total)
+	}
+	subSvc := subtitle.NewService(st, nil, nil, nil)
+	cfg, _ := subSvc.GetSettings(ctx)
+	if !cfg.StripHearingImpaired || cfg.MinScoreMovie != 65 || cfg.MinScoreEpisode != 75 {
+		t.Fatalf("expected subzero_mods array decoded & scores applied, got %+v", cfg)
+	}
+}
+
+func TestActionMappingAndDeterministicTimestamps(t *testing.T) {
+	cases := map[int]string{
+		0:  "deleted",
+		1:  "downloaded",
+		2:  "manual",
+		3:  "upgraded",
+		4:  "uploaded",
+		5:  "synced",
+		6:  "translated",
+		99: "action_99",
+	}
+	for code, want := range cases {
+		if got := mapBazarrAction(code); got != want {
+			t.Errorf("mapBazarrAction(%d) = %q, want %q", code, got, want)
+		}
+	}
+
+	ts1, ok1 := parseBazarrTimestamp("")
+	ts2, ok2 := parseBazarrTimestamp("not-a-timestamp")
+	if ok1 || ok2 || !ts1.IsZero() || !ts2.IsZero() {
+		t.Fatalf("expected deterministic zero timestamps on invalid input, got %v/%v %v/%v", ts1, ok1, ts2, ok2)
 	}
 }

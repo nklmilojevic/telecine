@@ -32,6 +32,11 @@ const (
 type EventPublisher func(eventType string, payload any)
 
 // Service orchestrates subtitle profiles, providers, scanning, searching, downloading, and history.
+type cachedProvider struct {
+	settingsJSON string
+	provider     Provider
+}
+
 type Service struct {
 	store      *store.Store
 	httpClient *http.Client
@@ -39,7 +44,7 @@ type Service struct {
 	publish    EventPublisher
 
 	mu        sync.Mutex
-	providers map[ProviderKind]Provider
+	providers map[ProviderKind]cachedProvider
 }
 
 // NewService constructs a subtitle Service backed by st.
@@ -55,7 +60,7 @@ func NewService(st *store.Store, httpClient *http.Client, logger *slog.Logger, p
 		httpClient: httpClient,
 		logger:     logger,
 		publish:    publish,
-		providers:  make(map[ProviderKind]Provider),
+		providers:  make(map[ProviderKind]cachedProvider),
 	}
 }
 
@@ -1297,10 +1302,11 @@ func (s *Service) getProviderInstance(ctx context.Context, kind ProviderKind) (P
 }
 
 func (s *Service) getOrBuildProvider(kind ProviderKind, raw json.RawMessage) (Provider, error) {
+	fingerprint := strings.TrimSpace(string(raw))
 	s.mu.Lock()
-	if existing, ok := s.providers[kind]; ok {
+	if existing, ok := s.providers[kind]; ok && existing.settingsJSON == fingerprint {
 		s.mu.Unlock()
-		return existing, nil
+		return existing.provider, nil
 	}
 	s.mu.Unlock()
 
@@ -1309,8 +1315,12 @@ func (s *Service) getOrBuildProvider(kind ProviderKind, raw json.RawMessage) (Pr
 		return nil, err
 	}
 
+	// Only cache if the slot is empty or still matches the same settings fingerprint;
+	// never overwrite a newer client built for updated settings.
 	s.mu.Lock()
-	s.providers[kind] = prov
+	if cur, ok := s.providers[kind]; !ok || cur.settingsJSON == fingerprint {
+		s.providers[kind] = cachedProvider{settingsJSON: fingerprint, provider: prov}
+	}
 	s.mu.Unlock()
 	return prov, nil
 }

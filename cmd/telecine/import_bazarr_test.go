@@ -1,0 +1,36 @@
+package main
+
+import (
+	"bytes"
+	"testing"
+)
+
+func TestParseImportBazarrOptionsValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr bool
+	}{
+		{name: "no source", args: nil, wantErr: true},
+		{name: "conflicting backup and url", args: []string{"--backup", "a.zip", "--url", "http://bazarr:6767", "--api-key", "k"}, wantErr: true},
+		{name: "conflicting backup and from-db", args: []string{"--backup", "a.zip", "--from-db", "bazarr.db"}, wantErr: true},
+		{name: "url without api-key", args: []string{"--url", "http://bazarr:6767"}, wantErr: true},
+		{name: "api-key without url", args: []string{"--backup", "a.zip", "--api-key", "k"}, wantErr: true},
+		{name: "valid backup", args: []string{"--backup", "a.zip", "--dry-run"}, wantErr: false},
+		{name: "valid local pair", args: []string{"--from-db", "bazarr.db", "--config-yaml", "config.yaml"}, wantErr: false},
+		{name: "valid live url", args: []string{"--url", "http://bazarr:6767", "--api-key", "secret"}, wantErr: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			_, err := parseImportBazarrOptions(tc.args, &stderr)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for args %v, got nil", tc.args)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for args %v: %v", tc.args, err)
+			}
+		})
+	}
+}

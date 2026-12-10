@@ -133,6 +133,16 @@
 	let liveApiUrl = $state(SOURCE_CONFIG.radarr.defaultUrl);
 	let liveApiSecret = $state('');
 
+	interface PreviewSnapshot {
+		app: MigrationSourceApp;
+		origin: 'upload' | 'live';
+		file: File | null;
+		url: string;
+		apiKey: string;
+		includeHistory: boolean;
+		preserveApiKey: boolean;
+	}
+
 	// Execution & report state
 	let running = $state(false);
 	let runningAction = $state<'preview' | 'import' | null>(null);
@@ -140,6 +150,7 @@
 	let report = $state<NormalizedReport | null>(null);
 	let lastRunOrigin = $state<'upload' | 'live' | null>(null);
 	let lastRunApp = $state<MigrationSourceApp>('radarr');
+	let previewSnapshot = $state<PreviewSnapshot | null>(null);
 
 	// CLI command generator state
 	let cliMode = $state<CliMode>('offline');
@@ -154,6 +165,9 @@
 	const cfg = $derived(SOURCE_CONFIG[sourceApp]);
 
 	function applySourceDefaults(next: MigrationSourceApp) {
+		if (next !== sourceApp) {
+			liveApiSecret = '';
+		}
 		sourceApp = next;
 		const c = SOURCE_CONFIG[next];
 		liveApiUrl = c.defaultUrl;
@@ -164,6 +178,7 @@
 		fileResetKey += 1;
 		runError = '';
 		report = null;
+		previewSnapshot = null;
 	}
 
 	async function loadCounts() {
@@ -360,10 +375,35 @@
 		};
 	}
 
-	async function finishMigrationResult(normalized: NormalizedReport, origin: 'upload' | 'live') {
+	function currentInputMatchesPreview(snap: PreviewSnapshot | null): boolean {
+		if (!snap || snap.app !== sourceApp) return false;
+		if (snap.origin === 'upload') {
+			if (!selectedFile || snap.file !== selectedFile) return false;
+			if ((snap.app === 'radarr' || snap.app === 'bazarr') && snap.includeHistory !== includeHistory) {
+				return false;
+			}
+			if (snap.app !== 'bazarr' && snap.preserveApiKey !== preserveApiKey) {
+				return false;
+			}
+			return true;
+		}
+		if (snap.url !== liveApiUrl.trim() || snap.apiKey !== liveApiSecret.trim()) return false;
+		if (snap.app === 'radarr' && snap.includeHistory !== includeHistory) return false;
+		if ((snap.app === 'sonarr' || snap.app === 'prowlarr') && snap.preserveApiKey !== preserveApiKey) {
+			return false;
+		}
+		return true;
+	}
+
+	async function finishMigrationResult(
+		normalized: NormalizedReport,
+		origin: 'upload' | 'live',
+		snap: PreviewSnapshot
+	) {
 		report = normalized;
 		lastRunOrigin = origin;
 		lastRunApp = normalized.app;
+		previewSnapshot = normalized.dryRun ? snap : null;
 		if (!normalized.dryRun) {
 			const previousKey = getStoredApiKey();
 			if (normalized.newApiKey && normalized.newApiKey !== previousKey) {
@@ -384,37 +424,50 @@
 		}
 	}
 
-	async function runUploadMigration(dryRun: boolean) {
-		if (!selectedFile || running) return;
+	async function runUploadMigration(dryRun: boolean, override?: PreviewSnapshot) {
+		const app = override?.app ?? sourceApp;
+		const file = override?.file ?? selectedFile;
+		const incHistory = override?.includeHistory ?? includeHistory;
+		const keepKey = override?.preserveApiKey ?? preserveApiKey;
+		if (!file || running) return;
+		const snap: PreviewSnapshot = {
+			app,
+			origin: 'upload',
+			file,
+			url: '',
+			apiKey: '',
+			includeHistory: incHistory,
+			preserveApiKey: keepKey
+		};
 		running = true;
 		runningAction = dryRun ? 'preview' : 'import';
 		runError = '';
 		try {
-			if (sourceApp === 'radarr') {
-				const raw = await api.importRadarrBackup(selectedFile, {
+			if (app === 'radarr') {
+				const raw = await api.importRadarrBackup(file, {
 					dryRun,
-					includeHistory,
-					preserveApiKey
+					includeHistory: incHistory,
+					preserveApiKey: keepKey
 				});
-				await finishMigrationResult(normalizeRadarrReport(raw), 'upload');
-			} else if (sourceApp === 'sonarr') {
-				const raw = await api.importSonarrBackup(selectedFile, {
+				await finishMigrationResult(normalizeRadarrReport(raw), 'upload', snap);
+			} else if (app === 'sonarr') {
+				const raw = await api.importSonarrBackup(file, {
 					dryRun,
-					preserveApiKey
+					preserveApiKey: keepKey
 				});
-				await finishMigrationResult(normalizeSonarrReport(raw), 'upload');
-			} else if (sourceApp === 'prowlarr') {
-				const raw = await api.importProwlarrBackup(selectedFile, {
+				await finishMigrationResult(normalizeSonarrReport(raw), 'upload', snap);
+			} else if (app === 'prowlarr') {
+				const raw = await api.importProwlarrBackup(file, {
 					dryRun,
-					preserveApiKey
+					preserveApiKey: keepKey
 				});
-				await finishMigrationResult(normalizeProwlarrReport(raw), 'upload');
+				await finishMigrationResult(normalizeProwlarrReport(raw), 'upload', snap);
 			} else {
-				const raw = await api.importBazarrBackup(selectedFile, {
+				const raw = await api.importBazarrBackup(file, {
 					dryRun,
-					includeHistory
+					includeHistory: incHistory
 				});
-				await finishMigrationResult(normalizeBazarrReport(raw), 'upload');
+				await finishMigrationResult(normalizeBazarrReport(raw), 'upload', snap);
 			}
 		} catch (err) {
 			runError = err instanceof ApiError ? err.message : 'Backup migration failed';
@@ -424,49 +477,61 @@
 		}
 	}
 
-	async function runLiveMigration(dryRun: boolean) {
-		const url = liveApiUrl.trim();
-		const apiKey = liveApiSecret.trim();
+	async function runLiveMigration(dryRun: boolean, override?: PreviewSnapshot) {
+		const app = override?.app ?? sourceApp;
+		const url = (override?.url ?? liveApiUrl).trim();
+		const apiKey = (override?.apiKey ?? liveApiSecret).trim();
+		const incHistory = override?.includeHistory ?? includeHistory;
+		const keepKey = override?.preserveApiKey ?? preserveApiKey;
 		if (!url || !apiKey || running) return;
+		const snap: PreviewSnapshot = {
+			app,
+			origin: 'live',
+			file: null,
+			url,
+			apiKey,
+			includeHistory: incHistory,
+			preserveApiKey: keepKey
+		};
 		running = true;
 		runningAction = dryRun ? 'preview' : 'import';
 		runError = '';
 		try {
-			if (sourceApp === 'radarr') {
+			if (app === 'radarr') {
 				const raw = await api.importRadarrLive({
 					url,
 					apiKey,
 					dryRun,
-					includeHistory
+					includeHistory: incHistory
 				});
-				await finishMigrationResult(normalizeRadarrReport(raw), 'live');
-			} else if (sourceApp === 'sonarr') {
+				await finishMigrationResult(normalizeRadarrReport(raw), 'live', snap);
+			} else if (app === 'sonarr') {
 				const raw = await api.importSonarrLive({
 					fromUrl: url,
 					fromApiKey: apiKey,
 					dryRun,
-					preserveApiKey
+					preserveApiKey: keepKey
 				});
-				await finishMigrationResult(normalizeSonarrReport(raw), 'live');
-			} else if (sourceApp === 'prowlarr') {
+				await finishMigrationResult(normalizeSonarrReport(raw), 'live', snap);
+			} else if (app === 'prowlarr') {
 				const raw = await api.importProwlarrLive({
 					fromUrl: url,
 					fromApiKey: apiKey,
 					dryRun,
-					preserveApiKey
+					preserveApiKey: keepKey
 				});
-				await finishMigrationResult(normalizeProwlarrReport(raw), 'live');
+				await finishMigrationResult(normalizeProwlarrReport(raw), 'live', snap);
 			} else {
 				const raw = await api.importBazarrLive({
 					fromUrl: url,
 					fromApiKey: apiKey,
 					dryRun,
-					includeHistory
+					includeHistory: false
 				});
-				await finishMigrationResult(normalizeBazarrReport(raw), 'live');
+				await finishMigrationResult(normalizeBazarrReport(raw), 'live', snap);
 			}
 		} catch (err) {
-			runError = err instanceof ApiError ? err.message : `Live ${cfg.label} migration failed`;
+			runError = err instanceof ApiError ? err.message : `Live ${SOURCE_CONFIG[app].label} migration failed`;
 		} finally {
 			running = false;
 			runningAction = null;
@@ -474,11 +539,13 @@
 	}
 
 	async function runFromPreview() {
-		if (!report?.dryRun || running || lastRunApp !== sourceApp) return;
-		if (lastRunOrigin === 'upload' && selectedFile) {
-			await runUploadMigration(false);
-		} else if (lastRunOrigin === 'live' && liveApiUrl.trim() && liveApiSecret.trim()) {
-			await runLiveMigration(false);
+		if (!report?.dryRun || running || !previewSnapshot || !currentInputMatchesPreview(previewSnapshot)) {
+			return;
+		}
+		if (previewSnapshot.origin === 'upload') {
+			await runUploadMigration(false, previewSnapshot);
+		} else {
+			await runLiveMigration(false, previewSnapshot);
 		}
 	}
 
@@ -486,22 +553,38 @@
 		Boolean(
 			report?.dryRun &&
 				lastRunApp === sourceApp &&
-				((lastRunOrigin === 'upload' && selectedFile) ||
-					(lastRunOrigin === 'live' && liveApiUrl.trim() && liveApiSecret.trim()))
+				currentInputMatchesPreview(previewSnapshot)
 		)
 	);
+
+	function shellQuote(arg: string): string {
+		if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) {
+			return arg;
+		}
+		return `'${arg.replaceAll("'", "'\\''")}'`;
+	}
 
 	const generatedCommand = $derived.by(() => {
 		const parts = [cfg.cliCommand];
 		if (cliMode === 'offline') {
-			parts.push(`--backup ${cliBackupPath.trim() || `/path/to/${sourceApp}_backup.zip`}`);
+			const backupArg = cliBackupPath.trim() || `/path/to/${sourceApp}_backup.zip`;
+			parts.push(`--backup ${shellQuote(backupArg)}`);
 			if (sourceApp !== 'bazarr' && cliPreserveApiKey) parts.push('--preserve-api-key');
+			if (sourceApp === 'bazarr') {
+				if (!cliIncludeHistory) {
+					parts.push('--include-history=false');
+				}
+			} else if (sourceApp === 'radarr' && cliIncludeHistory) {
+				parts.push('--include-history');
+			}
 		} else {
-			parts.push(`--url ${cliLiveUrl.trim() || cfg.defaultUrl}`);
-			parts.push(`--api-key ${cliLiveApiKey.trim() || cfg.keyPlaceholder}`);
-		}
-		if ((sourceApp === 'radarr' || sourceApp === 'bazarr') && cliIncludeHistory) {
-			parts.push('--include-history');
+			const urlArg = cliLiveUrl.trim() || cfg.defaultUrl;
+			const keyArg = cliLiveApiKey.trim() || cfg.keyPlaceholder;
+			parts.push(`--url ${shellQuote(urlArg)}`);
+			parts.push(`--api-key ${shellQuote(keyArg)}`);
+			if (sourceApp === 'radarr' && cliIncludeHistory) {
+				parts.push('--include-history');
+			}
 		}
 		if (cliDryRun) parts.push('--dry-run');
 		return parts.join(' ');
@@ -589,7 +672,11 @@
 			<div>
 				<h2 class="text-lg font-semibold text-[#eef0f4]">Import from {cfg.label}</h2>
 				<p class="mt-0.5 text-[13px] text-[#8e96a6]">
-					Backup zip upload preserves full credentials and your {cfg.label} API key.
+					{#if sourceApp === 'bazarr'}
+						Backup zip upload imports subtitle language profiles, supported provider credentials, media profile assignments, blocklist, and history. Telecine's API key is not changed.
+					{:else}
+						Backup zip upload preserves full credentials and your {cfg.label} API key.
+					{/if}
 				</p>
 			</div>
 
@@ -786,7 +873,7 @@
 				</div>
 
 				<div class="flex flex-wrap gap-6">
-					{#if sourceApp === 'radarr' || sourceApp === 'bazarr'}
+					{#if sourceApp === 'radarr'}
 						<label class="inline-flex items-center gap-2 text-[13px] text-[#eef0f4]">
 							<input type="checkbox" bind:checked={includeHistory} class="accent-[#e5a00d]" />
 							<span>Include history</span>
@@ -799,7 +886,11 @@
 				</div>
 
 				<p class="rounded-lg bg-[#e5a00d]/10 px-3.5 py-2.5 text-[13px] text-[#f5b82e]">
-					{cfg.label} masks secrets over <code class="font-mono">{cfg.apiPathHint}</code>, so imported indexers, download clients, and notifications will need credentials re-entered in Settings.
+					{#if sourceApp === 'bazarr'}
+						Live Bazarr API migration imports settings, providers, language profiles, and movie/series profile assignments. Upload a Bazarr backup zip to also import full subtitle history and blocklist.
+					{:else}
+						{cfg.label} masks secrets over <code class="font-mono">{cfg.apiPathHint}</code>, so imported indexers, download clients, and notifications will need credentials re-entered in Settings.
+					{/if}
 				</p>
 
 				<div class="flex flex-wrap items-center gap-3">
@@ -878,11 +969,13 @@
 							/>
 						</div>
 						<div class="flex flex-wrap gap-5">
-							<label class="flex items-center gap-2 text-[13px] text-[#eef0f4]">
-								<input type="checkbox" bind:checked={cliPreserveApiKey} class="accent-[#e5a00d]" />
-								<span>Preserve {cfg.label} API key (<code class="font-mono text-[#f5b82e]">--preserve-api-key</code>)</span>
-							</label>
-							{#if sourceApp === 'radarr'}
+							{#if sourceApp !== 'bazarr'}
+								<label class="flex items-center gap-2 text-[13px] text-[#eef0f4]">
+									<input type="checkbox" bind:checked={cliPreserveApiKey} class="accent-[#e5a00d]" />
+									<span>Preserve {cfg.label} API key (<code class="font-mono text-[#f5b82e]">--preserve-api-key</code>)</span>
+								</label>
+							{/if}
+							{#if sourceApp === 'radarr' || sourceApp === 'bazarr'}
 								<label class="flex items-center gap-2 text-[13px] text-[#eef0f4]">
 									<input type="checkbox" bind:checked={cliIncludeHistory} class="accent-[#e5a00d]" />
 									<span>Include history (<code class="font-mono text-[#f5b82e]">--include-history</code>)</span>
@@ -967,7 +1060,7 @@
 						{report.dryRun ? 'Dry-run preview' : 'Migration complete'}
 					</h2>
 					<p class="mt-0.5 text-[13px] text-[#8e96a6]">
-						Source: {report.source === 'backup_zip' ? 'Backup zip' : `Live ${SOURCE_CONFIG[report.app].label} API`}.
+						Source: {lastRunOrigin === 'upload' ? 'Backup zip' : `Live ${SOURCE_CONFIG[report.app].label} API`}.
 						{#if report.extraNote}
 							{report.extraNote}
 						{/if}

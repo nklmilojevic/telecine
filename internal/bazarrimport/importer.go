@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -24,30 +25,112 @@ func Import(ctx context.Context, opts Options) (Report, error) {
 	}
 
 	st := opts.TargetStore
-	var closeStore func()
+	var cleanup func()
 	if st == nil {
 		if strings.TrimSpace(opts.TargetDB) == "" {
 			return Report{}, errors.New("target store or target DB path is required")
 		}
-		opened, err := store.Open(ctx, opts.TargetDB)
-		if err != nil {
-			return Report{}, fmt.Errorf("open target store: %w", err)
+		if opts.DryRun {
+			// Preview against an isolated temporary database so --dry-run never creates
+			// target directories or runs schema migrations on the live database file.
+			tmpStore, tmpCleanup, err := openDryRunTargetStore(ctx, opts.TargetDB)
+			if err != nil {
+				return Report{}, err
+			}
+			st = tmpStore
+			cleanup = tmpCleanup
+		} else {
+			opened, err := store.Open(ctx, opts.TargetDB)
+			if err != nil {
+				return Report{}, fmt.Errorf("open target store: %w", err)
+			}
+			st = opened
+			cleanup = func() { _ = opened.Close() }
 		}
-		st = opened
-		closeStore = func() { _ = opened.Close() }
 	}
-	if closeStore != nil {
-		defer closeStore()
+	if cleanup != nil {
+		defer cleanup()
 	}
 
 	return applySnapshot(ctx, st, snap, opts.DryRun)
 }
 
+func openDryRunTargetStore(ctx context.Context, targetDBPath string) (*store.Store, func(), error) {
+	tmpDir, err := os.MkdirTemp("", "telecine-bazarr-dryrun-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create dry-run temp dir: %w", err)
+	}
+	tmpDB := filepath.Join(tmpDir, "telecine-preview.db")
+
+	if _, statErr := os.Stat(targetDBPath); statErr == nil {
+		if err := copySQLiteFile(targetDBPath, tmpDB); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, nil, fmt.Errorf("snapshot target DB for dry-run: %w", err)
+		}
+		// Copy sidecar WAL/SHM if present so uncommitted WAL pages are visible in preview.
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, err := os.Stat(targetDBPath + suffix); err == nil {
+				_ = copySQLiteFile(targetDBPath+suffix, tmpDB+suffix)
+			}
+		}
+	}
+
+	st, err := store.Open(ctx, tmpDB)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, nil, fmt.Errorf("open dry-run preview store: %w", err)
+	}
+	cleanup := func() {
+		_ = st.Close()
+		_ = os.RemoveAll(tmpDir)
+	}
+	return st, cleanup, nil
+}
+
+func copySQLiteFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
 func extractSnapshot(ctx context.Context, opts Options) (*Snapshot, error) {
+	hasZip := strings.TrimSpace(opts.BackupZip) != ""
+	hasLocal := strings.TrimSpace(opts.FromDB) != "" || strings.TrimSpace(opts.ConfigYAML) != ""
+	hasURL := strings.TrimSpace(opts.FromURL) != ""
+
+	groups := 0
+	if hasZip {
+		groups++
+	}
+	if hasLocal {
+		groups++
+	}
+	if hasURL {
+		groups++
+	}
+	if groups == 0 {
+		return nil, errors.New("must specify one of BackupZip, FromDB/ConfigYAML, or FromURL")
+	}
+	if groups > 1 {
+		return nil, errors.New("specify only one of BackupZip, FromDB/ConfigYAML, or FromURL")
+	}
+
 	switch {
-	case strings.TrimSpace(opts.BackupZip) != "":
+	case hasZip:
 		return extractFromBackupZip(ctx, opts.BackupZip, opts.IncludeHistory)
-	case strings.TrimSpace(opts.FromDB) != "" || strings.TrimSpace(opts.ConfigYAML) != "":
+	case hasLocal:
 		var yamlBytes []byte
 		if strings.TrimSpace(opts.ConfigYAML) != "" {
 			data, err := os.ReadFile(opts.ConfigYAML)
@@ -57,10 +140,8 @@ func extractSnapshot(ctx context.Context, opts Options) (*Snapshot, error) {
 			yamlBytes = data
 		}
 		return extractFromSQLiteAndYAML(ctx, opts.FromDB, yamlBytes, opts.IncludeHistory)
-	case strings.TrimSpace(opts.FromURL) != "":
-		return extractFromLiveAPI(ctx, opts.FromURL, opts.FromAPIKey, opts.IncludeHistory, opts.HTTPClient)
 	default:
-		return nil, errors.New("must specify one of BackupZip, FromDB/ConfigYAML, or FromURL")
+		return extractFromLiveAPI(ctx, opts.FromURL, opts.FromAPIKey, opts.IncludeHistory, opts.HTTPClient)
 	}
 }
 
@@ -136,7 +217,8 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		}
 	}
 
-	// 2. Subtitle Providers
+	// 2. Subtitle Providers (overlay only Bazarr-mapped fields onto existing settings so
+	// Telecine-specific baseUrl overrides and previously saved API keys are preserved)
 	existingProviders, err := st.ReadQueries().ListSubtitleProviders(ctx)
 	if err != nil {
 		return report, fmt.Errorf("list existing subtitle providers: %w", err)
@@ -150,25 +232,38 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		report.Counts.Providers.Total++
 		prev, exists := provByKind[string(bp.Kind)]
 
-		// Preserve an already-configured Telecine OpenSubtitles API key if Bazarr config.yaml omitted it.
-		settingsToSave := bp.Settings
-		if bp.Kind == subtitle.ProviderKindOpenSubtitles && exists {
-			var prevOS, nextOS subtitle.OpenSubtitlesSettings
-			_ = json.Unmarshal([]byte(prev.SettingsJson), &prevOS)
-			if json.Unmarshal(bp.Settings, &nextOS) == nil {
-				if nextOS.APIKey == "" && prevOS.APIKey != "" {
-					nextOS.APIKey = prevOS.APIKey
-					settingsToSave, _ = json.Marshal(nextOS)
-				}
+		nextEnabled := bp.Enabled
+		nextPriority := bp.Priority
+		if nextPriority == 0 {
+			// Sentinel from opensubtitlescom-only section: preserve current enabled/priority.
+			if exists {
+				nextEnabled = prev.Enabled != 0
+				nextPriority = int(prev.Priority)
+			} else {
+				nextEnabled = false
+				nextPriority = 1
 			}
 		}
 
-		if exists && (prev.Enabled != 0) == bp.Enabled && int(prev.Priority) == bp.Priority && prev.SettingsJson == string(settingsToSave) {
+		settingsToSave, osEffectiveAPIKey := overlayProviderSettings(bp.Kind, prev.SettingsJson, exists, bp.OpenSubtitlesPatch)
+
+		// Warn about missing OpenSubtitles API key ONLY after merging existing Telecine credentials.
+		if bp.Kind == subtitle.ProviderKindOpenSubtitles && nextEnabled && strings.TrimSpace(osEffectiveAPIKey) == "" {
+			report.MaskedSecretFields = append(report.MaskedSecretFields, MaskedCredentialProvider{
+				Kind:           "subtitle_provider",
+				Name:           "OpenSubtitles.com",
+				Implementation: "opensubtitlescom",
+				MaskedFields:   []string{"apiKey"},
+			})
+			report.Warnings = append(report.Warnings, "OpenSubtitles.com username/password were imported, but Bazarr does not store an OpenSubtitles API key in config.yaml; add your free API key under Settings -> Subtitles.")
+		}
+
+		if exists && (prev.Enabled != 0) == nextEnabled && int(prev.Priority) == nextPriority && prev.SettingsJson == string(settingsToSave) {
 			report.Counts.Providers.Unchanged++
 			continue
 		}
 		if !dryRun {
-			if _, uerr := subSvc.UpdateProvider(ctx, bp.Kind, bp.Enabled, bp.Priority, settingsToSave); uerr != nil {
+			if _, uerr := subSvc.UpdateProvider(ctx, bp.Kind, nextEnabled, nextPriority, settingsToSave); uerr != nil {
 				report.Counts.Providers.Skipped++
 				report.Warnings = append(report.Warnings, fmt.Sprintf("Failed to save provider %s: %v", bp.Kind, uerr))
 				continue
@@ -207,13 +302,17 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		if snap.Settings.SingleLanguageNoSuffix != nil {
 			nextCfg.SingleLanguageNoSuffix = *snap.Settings.SingleLanguageNoSuffix
 		}
-		if snap.Settings.DefaultMovieProfile != nil {
-			if mapped, ok := profileIDMap[*snap.Settings.DefaultMovieProfile]; ok {
+		if snap.Settings.DefaultMovieProfileSet {
+			if snap.Settings.DefaultMovieProfile == 0 {
+				nextCfg.DefaultMovieProfileID = 0
+			} else if mapped, ok := profileIDMap[snap.Settings.DefaultMovieProfile]; ok {
 				nextCfg.DefaultMovieProfileID = mapped
 			}
 		}
-		if snap.Settings.DefaultSeriesProfile != nil {
-			if mapped, ok := profileIDMap[*snap.Settings.DefaultSeriesProfile]; ok {
+		if snap.Settings.DefaultSeriesProfileSet {
+			if snap.Settings.DefaultSeriesProfile == 0 {
+				nextCfg.DefaultSeriesProfileID = 0
+			} else if mapped, ok := profileIDMap[snap.Settings.DefaultSeriesProfile]; ok {
 				nextCfg.DefaultSeriesProfileID = mapped
 			}
 		}
@@ -282,8 +381,7 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				ID:                m.ID,
 				SubtitleProfileID: sql.NullInt64{Int64: mappedProfileID, Valid: true},
 			}); err != nil {
-				report.Counts.MovieAssignments.Skipped++
-				continue
+				return report, fmt.Errorf("assign movie %d subtitle profile: %w", m.ID, err)
 			}
 		}
 		report.Counts.MovieAssignments.Updated++
@@ -311,8 +409,7 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				ID:                ser.ID,
 				SubtitleProfileID: sql.NullInt64{Int64: mappedProfileID, Valid: true},
 			}); err != nil {
-				report.Counts.SeriesAssignments.Skipped++
-				continue
+				return report, fmt.Errorf("assign series %d subtitle profile: %w", ser.ID, err)
 			}
 		}
 		report.Counts.SeriesAssignments.Updated++
@@ -338,37 +435,43 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		return ep.ID, true
 	}
 
-	// 6. Subtitle Blocklist
+	// 6. Subtitle Blocklist (propagates membership & insert errors cleanly)
 	for _, bl := range snap.Blocklist {
 		report.Counts.Blocklist.Total++
 		if bl.Provider == "" || bl.ProviderSubID == "" {
 			report.Counts.Blocklist.Skipped++
 			continue
 		}
+		tsStr := formatTimestampCanonical(bl.Timestamp)
 		if bl.MediaType == "movie" {
 			m, found := lookupMovie(movieByTMDB, movieByIMDb, bl.TMDBID, bl.IMDbID)
 			if !found {
 				report.Counts.Blocklist.Skipped++
 				continue
 			}
-			cnt, _ := st.ReadQueries().IsSubtitleBlocklistedForMovie(ctx, sqlc.IsSubtitleBlocklistedForMovieParams{
+			cnt, err := st.ReadQueries().IsSubtitleBlocklistedForMovie(ctx, sqlc.IsSubtitleBlocklistedForMovieParams{
 				MovieID:       sql.NullInt64{Int64: m.ID, Valid: true},
 				Provider:      bl.Provider,
 				ProviderSubID: bl.ProviderSubID,
 			})
+			if err != nil {
+				return report, fmt.Errorf("check movie subtitle blocklist: %w", err)
+			}
 			if cnt > 0 {
 				report.Counts.Blocklist.Unchanged++
 				continue
 			}
 			if !dryRun {
-				_, _ = st.WriteQueries().CreateSubtitleBlocklist(ctx, sqlc.CreateSubtitleBlocklistParams{
+				if _, err := st.WriteQueries().CreateSubtitleBlocklist(ctx, sqlc.CreateSubtitleBlocklistParams{
 					MediaType:     "movie",
 					MovieID:       sql.NullInt64{Int64: m.ID, Valid: true},
 					Provider:      bl.Provider,
 					ProviderSubID: bl.ProviderSubID,
 					Language:      bl.Language,
-					CreatedAt:     bl.Timestamp.UTC().Format(time.RFC3339),
-				})
+					CreatedAt:     tsStr,
+				}); err != nil {
+					return report, fmt.Errorf("insert movie subtitle blocklist: %w", err)
+				}
 			}
 			report.Counts.Blocklist.Created++
 		} else {
@@ -382,44 +485,42 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				report.Counts.Blocklist.Skipped++
 				continue
 			}
-			cnt, _ := st.ReadQueries().IsSubtitleBlocklistedForEpisode(ctx, sqlc.IsSubtitleBlocklistedForEpisodeParams{
+			cnt, err := st.ReadQueries().IsSubtitleBlocklistedForEpisode(ctx, sqlc.IsSubtitleBlocklistedForEpisodeParams{
 				EpisodeID:     sql.NullInt64{Int64: epID, Valid: true},
 				Provider:      bl.Provider,
 				ProviderSubID: bl.ProviderSubID,
 			})
+			if err != nil {
+				return report, fmt.Errorf("check episode subtitle blocklist: %w", err)
+			}
 			if cnt > 0 {
 				report.Counts.Blocklist.Unchanged++
 				continue
 			}
 			if !dryRun {
-				_, _ = st.WriteQueries().CreateSubtitleBlocklist(ctx, sqlc.CreateSubtitleBlocklistParams{
+				if _, err := st.WriteQueries().CreateSubtitleBlocklist(ctx, sqlc.CreateSubtitleBlocklistParams{
 					MediaType:     "series",
 					EpisodeID:     sql.NullInt64{Int64: epID, Valid: true},
 					Provider:      bl.Provider,
 					ProviderSubID: bl.ProviderSubID,
 					Language:      bl.Language,
-					CreatedAt:     bl.Timestamp.UTC().Format(time.RFC3339),
-				})
+					CreatedAt:     tsStr,
+				}); err != nil {
+					return report, fmt.Errorf("insert episode subtitle blocklist: %w", err)
+				}
 			}
 			report.Counts.Blocklist.Created++
 		}
 	}
 
-	// 7. Subtitle History (idempotent deduplication by timestamp+action+provider+language+path)
+	// 7. Subtitle History (loads complete target history with checked paging & full structured key)
 	if len(snap.History) > 0 {
-		existingHistRows, _ := st.ReadQueries().ListSubtitleHistory(ctx, sqlc.ListSubtitleHistoryParams{Limit: 5000, Offset: 0})
-		seenHist := make(map[string]struct{}, len(existingHistRows))
-		for _, r := range existingHistRows {
-			seenHist[historyDedupeKey(r.MediaType, r.Action, r.Provider, r.Language, r.SubtitlePath, r.CreatedAt)] = struct{}{}
+		seenHist, err := loadAllHistoryKeys(ctx, st)
+		if err != nil {
+			return report, fmt.Errorf("load existing subtitle history: %w", err)
 		}
 		for _, h := range snap.History {
 			report.Counts.History.Total++
-			tsStr := h.Timestamp.UTC().Format(time.RFC3339)
-			key := historyDedupeKey(h.MediaType, h.Action, h.Provider, h.Language, h.SubtitlePath, tsStr)
-			if _, dup := seenHist[key]; dup {
-				report.Counts.History.Unchanged++
-				continue
-			}
 			var movieID, seriesID, episodeID sql.NullInt64
 			if h.MediaType == "movie" {
 				if m, ok := lookupMovie(movieByTMDB, movieByIMDb, h.TMDBID, h.IMDbID); ok {
@@ -431,8 +532,28 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 					episodeID = sql.NullInt64{Int64: epID, Valid: true}
 				}
 			}
+
+			tsStr := formatTimestampCanonical(h.Timestamp)
+			key := historyDedupeKey(
+				h.MediaType,
+				movieID.Int64,
+				seriesID.Int64,
+				episodeID.Int64,
+				h.Action,
+				h.Provider,
+				h.Language,
+				h.Forced,
+				h.HI,
+				h.SubtitlePath,
+				h.Description,
+				tsStr,
+			)
+			if _, dup := seenHist[key]; dup {
+				report.Counts.History.Unchanged++
+				continue
+			}
 			if !dryRun {
-				_, _ = st.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
+				if _, err := st.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
 					MediaType:    h.MediaType,
 					MovieID:      movieID,
 					SeriesID:     seriesID,
@@ -446,7 +567,9 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 					SubtitlePath: h.SubtitlePath,
 					Description:  h.Description,
 					CreatedAt:    tsStr,
-				})
+				}); err != nil {
+					return report, fmt.Errorf("insert subtitle history: %w", err)
+				}
 			}
 			seenHist[key] = struct{}{}
 			report.Counts.History.Created++
@@ -454,6 +577,132 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 	}
 
 	return report, nil
+}
+
+func overlayProviderSettings(kind subtitle.ProviderKind, prevJSON string, exists bool, osPatch *OpenSubtitlesPatch) (json.RawMessage, string) {
+	switch kind {
+	case subtitle.ProviderKindOpenSubtitles:
+		merged := subtitle.OpenSubtitlesSettings{UseHash: true}
+		if exists && strings.TrimSpace(prevJSON) != "" {
+			_ = json.Unmarshal([]byte(prevJSON), &merged)
+		}
+		if osPatch != nil {
+			if osPatch.APIKey != "" {
+				merged.APIKey = osPatch.APIKey
+			}
+			if osPatch.Username != "" {
+				merged.Username = osPatch.Username
+			}
+			if osPatch.Password != "" {
+				merged.Password = osPatch.Password
+			}
+			if osPatch.UseHash != nil {
+				merged.UseHash = *osPatch.UseHash
+			}
+			if osPatch.IncludeAITranslated != nil {
+				merged.IncludeAITranslated = *osPatch.IncludeAITranslated
+			}
+			if osPatch.IncludeMachineTranslated != nil {
+				merged.IncludeMachineTranslated = *osPatch.IncludeMachineTranslated
+			}
+		}
+		out, _ := json.Marshal(merged)
+		return out, merged.APIKey
+	case subtitle.ProviderKindGestdown:
+		var merged subtitle.GestdownSettings
+		if exists && strings.TrimSpace(prevJSON) != "" {
+			_ = json.Unmarshal([]byte(prevJSON), &merged)
+		}
+		out, _ := json.Marshal(merged)
+		return out, ""
+	case subtitle.ProviderKindTVSubtitles:
+		var merged subtitle.TVSubtitlesSettings
+		if exists && strings.TrimSpace(prevJSON) != "" {
+			_ = json.Unmarshal([]byte(prevJSON), &merged)
+		}
+		out, _ := json.Marshal(merged)
+		return out, ""
+	default:
+		if exists && strings.TrimSpace(prevJSON) != "" {
+			return json.RawMessage(prevJSON), ""
+		}
+		return json.RawMessage(`{}`), ""
+	}
+}
+
+type historyKey struct {
+	mediaType    string
+	movieID      int64
+	seriesID     int64
+	episodeID    int64
+	action       string
+	provider     string
+	language     string
+	forced       bool
+	hi           bool
+	subtitlePath string
+	description  string
+	createdAt    string
+}
+
+func historyDedupeKey(
+	mediaType string,
+	movieID, seriesID, episodeID int64,
+	action, provider, lang string,
+	forced, hi bool,
+	subPath, desc, ts string,
+) historyKey {
+	return historyKey{
+		mediaType:    mediaType,
+		movieID:      movieID,
+		seriesID:     seriesID,
+		episodeID:    episodeID,
+		action:       action,
+		provider:     provider,
+		language:     lang,
+		forced:       forced,
+		hi:           hi,
+		subtitlePath: subPath,
+		description:  desc,
+		createdAt:    ts,
+	}
+}
+
+func loadAllHistoryKeys(ctx context.Context, st *store.Store) (map[historyKey]struct{}, error) {
+	const pageSize int64 = 1000
+	seen := make(map[historyKey]struct{})
+	var offset int64
+	for {
+		rows, err := st.ReadQueries().ListSubtitleHistory(ctx, sqlc.ListSubtitleHistoryParams{
+			Limit:  pageSize,
+			Offset: offset,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			k := historyDedupeKey(
+				r.MediaType,
+				r.MovieID.Int64,
+				r.SeriesID.Int64,
+				r.EpisodeID.Int64,
+				r.Action,
+				r.Provider,
+				r.Language,
+				r.Forced != 0,
+				r.Hi != 0,
+				r.SubtitlePath,
+				r.Description,
+				r.CreatedAt,
+			)
+			seen[k] = struct{}{}
+		}
+		if int64(len(rows)) < pageSize {
+			break
+		}
+		offset += pageSize
+	}
+	return seen, nil
 }
 
 func lookupMovie(byTMDB map[int64]sqlc.Movie, byIMDb map[string]sqlc.Movie, tmdbID int64, imdbID string) (sqlc.Movie, bool) {
@@ -507,10 +756,6 @@ func profilesEqual(a, b subtitle.Profile) bool {
 		}
 	}
 	return true
-}
-
-func historyDedupeKey(mediaType, action, provider, lang, subPath, ts string) string {
-	return mediaType + "|" + action + "|" + provider + "|" + lang + "|" + subPath + "|" + ts
 }
 
 func boolToInt64(b bool) int64 {

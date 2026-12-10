@@ -4,10 +4,10 @@ import (
 	"archive/zip"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,28 +25,89 @@ const (
 	maxBazarrYAMLBytes int64 = 4 << 20   // 4 MiB
 )
 
+// bazarrModList decodes Bazarr's subzero_mods whether it is a comma-separated string (config.yaml)
+// or a sequence of strings (Bazarr v1.6.2 live API /api/system/settings).
+type bazarrModList struct {
+	Present bool
+	Mods    []string
+}
+
+func (m *bazarrModList) UnmarshalYAML(node *yaml.Node) error {
+	m.Present = true
+	switch node.Kind {
+	case yaml.ScalarNode:
+		var s string
+		if err := node.Decode(&s); err != nil {
+			return err
+		}
+		if strings.TrimSpace(s) == "" {
+			m.Mods = []string{}
+			return nil
+		}
+		parts := strings.Split(s, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if t := strings.TrimSpace(p); t != "" {
+				out = append(out, t)
+			}
+		}
+		m.Mods = out
+		return nil
+	case yaml.SequenceNode:
+		var arr []string
+		if err := node.Decode(&arr); err != nil {
+			return err
+		}
+		m.Mods = trimNonEmpty(arr)
+		return nil
+	case 0:
+		m.Mods = []string{}
+		return nil
+	default:
+		return fmt.Errorf("unexpected YAML kind for subzero_mods: %d", node.Kind)
+	}
+}
+
+func (m bazarrModList) hasMod(name string) bool {
+	want := strings.ToLower(strings.TrimSpace(name))
+	for _, mod := range m.Mods {
+		token := strings.ToLower(strings.TrimSpace(mod))
+		if base, _, hasArgs := strings.Cut(token, "("); hasArgs {
+			token = strings.TrimSpace(base)
+		}
+		if token == want {
+			return true
+		}
+	}
+	return false
+}
+
+type bazarrYAMLGeneral struct {
+	EnabledProviders    *[]string     `yaml:"enabled_providers"`
+	MinimumScore        *int          `yaml:"minimum_score"`
+	MinimumScoreMovie   *int          `yaml:"minimum_score_movie"`
+	UTF8Encode          *bool         `yaml:"utf8_encode"`
+	UseEmbeddedSubs     *bool         `yaml:"use_embedded_subs"`
+	SingleLanguage      *bool         `yaml:"single_language"`
+	SubzeroMods         bazarrModList `yaml:"subzero_mods"`
+	MovieDefaultEnabled *bool         `yaml:"movie_default_enabled"`
+	MovieDefaultProfile any           `yaml:"movie_default_profile"`
+	SerieDefaultEnabled *bool         `yaml:"serie_default_enabled"`
+	SerieDefaultProfile any           `yaml:"serie_default_profile"`
+}
+
+type bazarrYAMLOpenSubtitles struct {
+	APIKey                   string `yaml:"apikey"`
+	Username                 string `yaml:"username"`
+	Password                 string `yaml:"password"`
+	UseHash                  *bool  `yaml:"use_hash"`
+	IncludeAITranslated      *bool  `yaml:"include_ai_translated"`
+	IncludeMachineTranslated *bool  `yaml:"include_machine_translated"`
+}
+
 type bazarrYAMLConfig struct {
-	General struct {
-		EnabledProviders    []string `yaml:"enabled_providers"`
-		MinimumScore        *int     `yaml:"minimum_score"`
-		MinimumScoreMovie   *int     `yaml:"minimum_score_movie"`
-		UTF8Encode          *bool    `yaml:"utf8_encode"`
-		UseEmbeddedSubs     *bool    `yaml:"use_embedded_subs"`
-		SingleLanguage      *bool    `yaml:"single_language"`
-		SubzeroMods         string   `yaml:"subzero_mods"`
-		MovieDefaultEnabled *bool    `yaml:"movie_default_enabled"`
-		MovieDefaultProfile any      `yaml:"movie_default_profile"`
-		SerieDefaultEnabled *bool    `yaml:"serie_default_enabled"`
-		SerieDefaultProfile any      `yaml:"serie_default_profile"`
-	} `yaml:"general"`
-	OpenSubtitlesCom struct {
-		APIKey                   string `yaml:"apikey"`
-		Username                 string `yaml:"username"`
-		Password                 string `yaml:"password"`
-		UseHash                  *bool  `yaml:"use_hash"`
-		IncludeAITranslated      *bool  `yaml:"include_ai_translated"`
-		IncludeMachineTranslated *bool  `yaml:"include_machine_translated"`
-	} `yaml:"opensubtitlescom"`
+	General          *bazarrYAMLGeneral       `yaml:"general"`
+	OpenSubtitlesCom *bazarrYAMLOpenSubtitles `yaml:"opensubtitlescom"`
 }
 
 func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bool) (*Snapshot, error) {
@@ -56,15 +117,16 @@ func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bo
 	}
 	defer func() { _ = zr.Close() }()
 
-	tmpDir, err := os.MkdirTemp("", "telecine-bazarr-import-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp dir for bazarr backup: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	var dbPath string
-	var yamlBytes []byte
-
+	// Preflight the archive directory before extracting any bytes so duplicate entries
+	// are rejected deterministically and total decompression work is strictly bounded.
+	var (
+		exactDBEntry *zip.File
+		otherDBEntry *zip.File
+		exactDBCount int
+		otherDBCount int
+		yamlEntry    *zip.File
+		yamlCount    int
+	)
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -75,26 +137,60 @@ func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bo
 		}
 		baseLower := strings.ToLower(filepath.Base(cleanName))
 		switch {
-		case baseLower == "bazarr.db" || strings.HasSuffix(baseLower, ".db"):
-			if dbPath != "" && baseLower != "bazarr.db" {
-				continue
+		case baseLower == "bazarr.db":
+			exactDBCount++
+			if exactDBCount > 1 {
+				return nil, fmt.Errorf("bazarr backup zip contains duplicate bazarr.db entries")
 			}
-			dest := filepath.Join(tmpDir, "bazarr.db")
-			if err := extractZipEntryToFile(f, dest, maxBazarrDBBytes); err != nil {
-				return nil, fmt.Errorf("extract %s: %w", f.Name, err)
+			exactDBEntry = f
+		case strings.HasSuffix(baseLower, ".db"):
+			otherDBCount++
+			if otherDBCount == 1 {
+				otherDBEntry = f
 			}
-			dbPath = dest
 		case baseLower == "config.yaml" || baseLower == "config.yml":
-			data, err := readZipEntryBytes(f, maxBazarrYAMLBytes)
-			if err != nil {
-				return nil, fmt.Errorf("read %s: %w", f.Name, err)
+			yamlCount++
+			if yamlCount > 1 {
+				return nil, fmt.Errorf("bazarr backup zip contains duplicate config.yaml entries")
 			}
-			yamlBytes = data
+			yamlEntry = f
 		}
 	}
 
-	if dbPath == "" && len(yamlBytes) == 0 {
+	selectedDB := exactDBEntry
+	if selectedDB == nil {
+		if otherDBCount > 1 {
+			return nil, fmt.Errorf("bazarr backup zip contains multiple ambiguous .db files")
+		}
+		selectedDB = otherDBEntry
+	}
+
+	if selectedDB == nil && yamlEntry == nil {
 		return nil, errors.New("bazarr backup zip contains neither bazarr.db nor config.yaml")
+	}
+
+	tmpDir, err := os.MkdirTemp("", "telecine-bazarr-import-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir for bazarr backup: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	var dbPath string
+	if selectedDB != nil {
+		dest := filepath.Join(tmpDir, "bazarr.db")
+		if err := extractZipEntryToFile(selectedDB, dest, maxBazarrDBBytes); err != nil {
+			return nil, fmt.Errorf("extract %s: %w", selectedDB.Name, err)
+		}
+		dbPath = dest
+	}
+
+	var yamlBytes []byte
+	if yamlEntry != nil {
+		data, err := readZipEntryBytes(yamlEntry, maxBazarrYAMLBytes)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", yamlEntry.Name, err)
+		}
+		yamlBytes = data
 	}
 
 	snap, err := extractFromSQLiteAndYAML(ctx, dbPath, yamlBytes, includeHistory)
@@ -147,6 +243,17 @@ func readZipEntryBytes(f *zip.File, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+var recognizedBazarrTables = []string{
+	"table_languages_profiles",
+	"table_movies",
+	"table_shows",
+	"table_episodes",
+	"table_history",
+	"table_history_movie",
+	"table_blacklist",
+	"table_blacklist_movie",
+}
+
 func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []byte, includeHistory bool) (*Snapshot, error) {
 	snap := &Snapshot{
 		Source:             "sqlite",
@@ -155,13 +262,19 @@ func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []by
 		Warnings:           []string{},
 	}
 
+	hasRecognizedYAML := false
 	if len(yamlBytes) > 0 {
-		if err := applyBazarrYAML(snap, yamlBytes); err != nil {
+		recognized, err := applyBazarrYAML(snap, yamlBytes)
+		if err != nil {
 			return nil, err
 		}
+		hasRecognizedYAML = recognized
 	}
 
 	if strings.TrimSpace(dbPath) == "" {
+		if !hasRecognizedYAML {
+			return nil, errors.New("config.yaml contains no recognized Bazarr settings")
+		}
 		return snap, nil
 	}
 
@@ -177,6 +290,21 @@ func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []by
 	defer func() { _ = db.Close() }()
 	if err := db.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("ping bazarr sqlite: %w", err)
+	}
+
+	hasBazarrTable := false
+	for _, tbl := range recognizedBazarrTables {
+		exists, err := tableExists(ctx, db, tbl)
+		if err != nil {
+			return nil, fmt.Errorf("inspect bazarr database schema: %w", err)
+		}
+		if exists {
+			hasBazarrTable = true
+			break
+		}
+	}
+	if !hasBazarrTable {
+		return nil, errors.New("SQLite file does not contain any recognized Bazarr tables")
 	}
 
 	if err := loadBazarrProfilesSQLite(ctx, db, snap); err != nil {
@@ -205,116 +333,188 @@ func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []by
 	return snap, nil
 }
 
-func applyBazarrYAML(snap *Snapshot, yamlBytes []byte) error {
+// applyBazarrYAML decodes Bazarr YAML config into snap, returning true if any recognized Bazarr section
+// or setting was present. Absent enabled_providers never disables existing Telecine providers.
+func applyBazarrYAML(snap *Snapshot, yamlBytes []byte) (bool, error) {
 	var cfg bazarrYAMLConfig
 	if err := yaml.Unmarshal(yamlBytes, &cfg); err != nil {
-		return fmt.Errorf("parse bazarr config.yaml: %w", err)
+		return false, fmt.Errorf("parse bazarr config.yaml: %w", err)
 	}
 
-	settings := &BazarrSettings{
-		MinScoreMovie:          cfg.General.MinimumScoreMovie,
-		MinScoreEpisode:        cfg.General.MinimumScore,
-		UTF8Encode:             cfg.General.UTF8Encode,
-		UseEmbeddedSubtitles:   cfg.General.UseEmbeddedSubs,
-		SingleLanguageNoSuffix: cfg.General.SingleLanguage,
+	if cfg.General == nil && cfg.OpenSubtitlesCom == nil {
+		return false, nil
 	}
-	if strings.Contains(strings.ToLower(cfg.General.SubzeroMods), "remove_hi") {
-		v := true
-		settings.StripHearingImpaired = &v
-	}
-	if cfg.General.MovieDefaultEnabled != nil && *cfg.General.MovieDefaultEnabled {
-		if pid, ok := parseFlexInt64(cfg.General.MovieDefaultProfile); ok && pid > 0 {
-			settings.DefaultMovieProfile = &pid
+
+	recognized := false
+	if cfg.General != nil {
+		g := cfg.General
+		settings := &BazarrSettings{
+			MinScoreMovie:          g.MinimumScoreMovie,
+			MinScoreEpisode:        g.MinimumScore,
+			UTF8Encode:             g.UTF8Encode,
+			UseEmbeddedSubtitles:   g.UseEmbeddedSubs,
+			SingleLanguageNoSuffix: g.SingleLanguage,
 		}
-	}
-	if cfg.General.SerieDefaultEnabled != nil && *cfg.General.SerieDefaultEnabled {
-		if pid, ok := parseFlexInt64(cfg.General.SerieDefaultProfile); ok && pid > 0 {
-			settings.DefaultSeriesProfile = &pid
+		if g.SubzeroMods.Present {
+			hasHI := g.SubzeroMods.hasMod("remove_hi")
+			settings.StripHearingImpaired = &hasHI
 		}
-	}
-	snap.Settings = settings
-
-	// Build provider list from general.enabled_providers + opensubtitlescom config.
-	enabledLower := make([]string, 0, len(cfg.General.EnabledProviders))
-	for _, raw := range cfg.General.EnabledProviders {
-		p := strings.ToLower(strings.TrimSpace(raw))
-		if p != "" && !slices.Contains(enabledLower, p) {
-			enabledLower = append(enabledLower, p)
-		}
-	}
-
-	supportedKinds := []subtitle.ProviderKind{
-		subtitle.ProviderKindOpenSubtitles,
-		subtitle.ProviderKindGestdown,
-		subtitle.ProviderKindTVSubtitles,
-	}
-
-	for _, p := range enabledLower {
-		if !subtitle.ProviderKind(p).Valid() {
-			snap.SkippedProviders = append(snap.SkippedProviders, SkippedProvider{
-				Kind:           "subtitle_provider",
-				Name:           p,
-				Implementation: p,
-				Reason:         "provider not yet supported in Telecine (supported: opensubtitlescom, gestdown, tvsubtitles)",
-			})
-		}
-	}
-
-	priority := 1
-	for _, kind := range supportedKinds {
-		isEnabled := slices.Contains(enabledLower, string(kind))
-		var rawSettings json.RawMessage
-		switch kind {
-		case subtitle.ProviderKindOpenSubtitles:
-			useHash := true
-			if cfg.OpenSubtitlesCom.UseHash != nil {
-				useHash = *cfg.OpenSubtitlesCom.UseHash
+		if g.MovieDefaultEnabled != nil {
+			settings.DefaultMovieProfileSet = true
+			if *g.MovieDefaultEnabled {
+				if pid, ok := parseFlexInt64(g.MovieDefaultProfile); ok && pid > 0 {
+					settings.DefaultMovieProfile = pid
+				}
 			}
-			incAI := cfg.OpenSubtitlesCom.IncludeAITranslated != nil && *cfg.OpenSubtitlesCom.IncludeAITranslated
-			incMachine := cfg.OpenSubtitlesCom.IncludeMachineTranslated != nil && *cfg.OpenSubtitlesCom.IncludeMachineTranslated
-			osCfg := subtitle.OpenSubtitlesSettings{
-				APIKey:                   strings.TrimSpace(cfg.OpenSubtitlesCom.APIKey),
-				Username:                 strings.TrimSpace(cfg.OpenSubtitlesCom.Username),
-				Password:                 cfg.OpenSubtitlesCom.Password,
-				UseHash:                  useHash,
-				IncludeAITranslated:      incAI,
-				IncludeMachineTranslated: incMachine,
+		}
+		if g.SerieDefaultEnabled != nil {
+			settings.DefaultSeriesProfileSet = true
+			if *g.SerieDefaultEnabled {
+				if pid, ok := parseFlexInt64(g.SerieDefaultProfile); ok && pid > 0 {
+					settings.DefaultSeriesProfile = pid
+				}
 			}
-			rawSettings, _ = json.Marshal(osCfg)
-			if isEnabled && osCfg.APIKey == "" {
-				snap.MaskedSecretFields = append(snap.MaskedSecretFields, MaskedCredentialProvider{
-					Kind:           "subtitle_provider",
-					Name:           "OpenSubtitles.com",
-					Implementation: "opensubtitlescom",
-					MaskedFields:   []string{"apiKey"},
+		}
+		if hasAnySettingValue(settings) {
+			snap.Settings = settings
+			recognized = true
+		}
+
+		// Only synthesize provider enable/disable rows when general.enabled_providers is explicitly present.
+		if g.EnabledProviders != nil {
+			recognized = true
+			enabledLower := make([]string, 0, len(*g.EnabledProviders))
+			for _, raw := range *g.EnabledProviders {
+				p := strings.ToLower(strings.TrimSpace(raw))
+				if p != "" && !slices.Contains(enabledLower, p) {
+					enabledLower = append(enabledLower, p)
+				}
+			}
+
+			for _, p := range enabledLower {
+				if !subtitle.ProviderKind(p).Valid() {
+					snap.SkippedProviders = append(snap.SkippedProviders, SkippedProvider{
+						Kind:           "subtitle_provider",
+						Name:           p,
+						Implementation: p,
+						Reason:         "provider not yet supported in Telecine (supported: opensubtitlescom, gestdown, tvsubtitles)",
+					})
+				}
+			}
+
+			supportedKinds := []subtitle.ProviderKind{
+				subtitle.ProviderKindOpenSubtitles,
+				subtitle.ProviderKindGestdown,
+				subtitle.ProviderKindTVSubtitles,
+			}
+			priority := 1
+			for _, kind := range supportedKinds {
+				isEnabled := slices.Contains(enabledLower, string(kind))
+				var patch *OpenSubtitlesPatch
+				if kind == subtitle.ProviderKindOpenSubtitles && cfg.OpenSubtitlesCom != nil {
+					patch = buildOpenSubtitlesPatch(cfg.OpenSubtitlesCom)
+				}
+				snap.Providers = append(snap.Providers, BazarrProvider{
+					Kind:               kind,
+					Enabled:            isEnabled,
+					Priority:           priority,
+					OpenSubtitlesPatch: patch,
 				})
-				snap.Warnings = append(snap.Warnings, "OpenSubtitles.com username/password were imported, but Bazarr does not store an OpenSubtitles API key in config.yaml; add your free API key under Settings -> Subtitles.")
+				priority++
 			}
-		case subtitle.ProviderKindGestdown:
-			rawSettings = json.RawMessage(`{}`)
-		case subtitle.ProviderKindTVSubtitles:
-			rawSettings = json.RawMessage(`{}`)
 		}
-
-		snap.Providers = append(snap.Providers, BazarrProvider{
-			Kind:     kind,
-			Enabled:  isEnabled,
-			Priority: priority,
-			Settings: rawSettings,
-		})
-		priority++
 	}
-	return nil
+
+	if cfg.OpenSubtitlesCom != nil {
+		recognized = true
+		// If opensubtitlescom section is present without general.enabled_providers, update only
+		// OpenSubtitles settings while preserving its current enabled state during applySnapshot.
+		if cfg.General == nil || cfg.General.EnabledProviders == nil {
+			patch := buildOpenSubtitlesPatch(cfg.OpenSubtitlesCom)
+			if patch.APIKey != "" || patch.Username != "" || patch.Password != "" ||
+				patch.UseHash != nil || patch.IncludeAITranslated != nil || patch.IncludeMachineTranslated != nil {
+				snap.Providers = append(snap.Providers, BazarrProvider{
+					Kind:               subtitle.ProviderKindOpenSubtitles,
+					Enabled:            false, // sentinel ignored when Priority == 0
+					Priority:           0,     // 0 means preserve existing enabled/priority
+					OpenSubtitlesPatch: patch,
+				})
+			}
+		}
+	}
+
+	return recognized, nil
 }
 
-func tableExists(ctx context.Context, db *sql.DB, tableName string) bool {
+func buildOpenSubtitlesPatch(osCfg *bazarrYAMLOpenSubtitles) *OpenSubtitlesPatch {
+	return &OpenSubtitlesPatch{
+		APIKey:                   strings.TrimSpace(osCfg.APIKey),
+		Username:                 strings.TrimSpace(osCfg.Username),
+		Password:                 osCfg.Password,
+		UseHash:                  osCfg.UseHash,
+		IncludeAITranslated:      osCfg.IncludeAITranslated,
+		IncludeMachineTranslated: osCfg.IncludeMachineTranslated,
+	}
+}
+
+func hasAnySettingValue(s *BazarrSettings) bool {
+	if s == nil {
+		return false
+	}
+	return s.MinScoreMovie != nil ||
+		s.MinScoreEpisode != nil ||
+		s.UTF8Encode != nil ||
+		s.StripHearingImpaired != nil ||
+		s.UseEmbeddedSubtitles != nil ||
+		s.SingleLanguageNoSuffix != nil ||
+		s.DefaultMovieProfileSet ||
+		s.DefaultSeriesProfileSet
+}
+
+func tableExists(ctx context.Context, db *sql.DB, tableName string) (bool, error) {
 	var name string
 	err := db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tableName).Scan(&name)
-	return err == nil && name != ""
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return name != "", nil
+}
+
+func tableHasColumn(ctx context.Context, db *sql.DB, tableName, colName string) (bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%q)`, tableName))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &primaryKey); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, colName) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func loadBazarrProfilesSQLite(ctx context.Context, db *sql.DB, snap *Snapshot) error {
-	if !tableExists(ctx, db, "table_languages_profiles") {
+	exists, err := tableExists(ctx, db, "table_languages_profiles")
+	if err != nil {
+		return fmt.Errorf("check table_languages_profiles: %w", err)
+	}
+	if !exists {
 		return nil
 	}
 	rows, err := db.QueryContext(ctx, `SELECT profileId, name, cutoff, items, mustContain, mustNotContain FROM table_languages_profiles ORDER BY profileId`)
@@ -365,7 +565,11 @@ type bazarrMovieRef struct {
 
 func loadBazarrMoviesSQLite(ctx context.Context, db *sql.DB, snap *Snapshot) (map[int64]bazarrMovieRef, error) {
 	refs := make(map[int64]bazarrMovieRef)
-	if !tableExists(ctx, db, "table_movies") {
+	exists, err := tableExists(ctx, db, "table_movies")
+	if err != nil {
+		return refs, fmt.Errorf("check table_movies: %w", err)
+	}
+	if !exists {
 		return refs, nil
 	}
 	rows, err := db.QueryContext(ctx, `SELECT radarrId, tmdbId, imdbId, title, profileId FROM table_movies`)
@@ -412,7 +616,11 @@ type bazarrSeriesRef struct {
 
 func loadBazarrShowsSQLite(ctx context.Context, db *sql.DB, snap *Snapshot) (map[int64]bazarrSeriesRef, error) {
 	refs := make(map[int64]bazarrSeriesRef)
-	if !tableExists(ctx, db, "table_shows") {
+	exists, err := tableExists(ctx, db, "table_shows")
+	if err != nil {
+		return refs, fmt.Errorf("check table_shows: %w", err)
+	}
+	if !exists {
 		return refs, nil
 	}
 	rows, err := db.QueryContext(ctx, `SELECT sonarrSeriesId, tvdbId, imdbId, title, profileId FROM table_shows`)
@@ -458,7 +666,11 @@ type bazarrEpisodeRef struct {
 
 func loadBazarrEpisodesMapSQLite(ctx context.Context, db *sql.DB) (map[int64]bazarrEpisodeRef, error) {
 	refs := make(map[int64]bazarrEpisodeRef)
-	if !tableExists(ctx, db, "table_episodes") {
+	exists, err := tableExists(ctx, db, "table_episodes")
+	if err != nil {
+		return refs, fmt.Errorf("check table_episodes: %w", err)
+	}
+	if !exists {
 		return refs, nil
 	}
 	rows, err := db.QueryContext(ctx, `SELECT sonarrEpisodeId, sonarrSeriesId, season, episode FROM table_episodes`)
@@ -486,7 +698,11 @@ func loadBazarrBlocklistSQLite(
 	shows map[int64]bazarrSeriesRef,
 	episodes map[int64]bazarrEpisodeRef,
 ) error {
-	if tableExists(ctx, db, "table_blacklist_movie") {
+	hasMovieBL, err := tableExists(ctx, db, "table_blacklist_movie")
+	if err != nil {
+		return fmt.Errorf("check table_blacklist_movie: %w", err)
+	}
+	if hasMovieBL {
 		rows, err := db.QueryContext(ctx, `SELECT radarr_id, provider, subs_id, language, timestamp FROM table_blacklist_movie`)
 		if err != nil {
 			return fmt.Errorf("query table_blacklist_movie: %w", err)
@@ -506,6 +722,10 @@ func loadBazarrBlocklistSQLite(
 			if code2 == "" {
 				code2 = strings.TrimSpace(lang.String)
 			}
+			parsedTS, validTS := parseBazarrTimestamp(ts.String)
+			if !validTS && strings.TrimSpace(ts.String) != "" {
+				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on movie blocklist entry %s; stored with zero timestamp", ts.String, subsID.String))
+			}
 			snap.Blocklist = append(snap.Blocklist, BazarrBlocklistEntry{
 				MediaType:     "movie",
 				TMDBID:        mRef.TMDBID,
@@ -513,13 +733,21 @@ func loadBazarrBlocklistSQLite(
 				Provider:      strings.TrimSpace(provider.String),
 				ProviderSubID: strings.TrimSpace(subsID.String),
 				Language:      code2,
-				Timestamp:     parseBazarrTimestamp(ts.String),
+				Timestamp:     parsedTS,
 			})
 		}
+		rowErr := rows.Err()
 		_ = rows.Close()
+		if rowErr != nil {
+			return fmt.Errorf("iterate table_blacklist_movie: %w", rowErr)
+		}
 	}
 
-	if tableExists(ctx, db, "table_blacklist") {
+	hasEpBL, err := tableExists(ctx, db, "table_blacklist")
+	if err != nil {
+		return fmt.Errorf("check table_blacklist: %w", err)
+	}
+	if hasEpBL {
 		rows, err := db.QueryContext(ctx, `SELECT sonarr_series_id, sonarr_episode_id, provider, subs_id, language, timestamp FROM table_blacklist`)
 		if err != nil {
 			return fmt.Errorf("query table_blacklist: %w", err)
@@ -540,6 +768,10 @@ func loadBazarrBlocklistSQLite(
 			if code2 == "" {
 				code2 = strings.TrimSpace(lang.String)
 			}
+			parsedTS, validTS := parseBazarrTimestamp(ts.String)
+			if !validTS && strings.TrimSpace(ts.String) != "" {
+				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on episode blocklist entry %s; stored with zero timestamp", ts.String, subsID.String))
+			}
 			snap.Blocklist = append(snap.Blocklist, BazarrBlocklistEntry{
 				MediaType:     "series",
 				TVDBID:        sRef.TVDBID,
@@ -549,10 +781,14 @@ func loadBazarrBlocklistSQLite(
 				Provider:      strings.TrimSpace(provider.String),
 				ProviderSubID: strings.TrimSpace(subsID.String),
 				Language:      code2,
-				Timestamp:     parseBazarrTimestamp(ts.String),
+				Timestamp:     parsedTS,
 			})
 		}
+		rowErr := rows.Err()
 		_ = rows.Close()
+		if rowErr != nil {
+			return fmt.Errorf("iterate table_blacklist: %w", rowErr)
+		}
 	}
 	return nil
 }
@@ -565,17 +801,28 @@ func loadBazarrHistorySQLite(
 	shows map[int64]bazarrSeriesRef,
 	episodes map[int64]bazarrEpisodeRef,
 ) error {
-	if tableExists(ctx, db, "table_history_movie") {
-		rows, err := db.QueryContext(ctx, `SELECT radarrId, action, provider, language, score, subtitles_path, description, timestamp FROM table_history_movie ORDER BY id DESC LIMIT 2000`)
+	hasMovieHist, err := tableExists(ctx, db, "table_history_movie")
+	if err != nil {
+		return fmt.Errorf("check table_history_movie: %w", err)
+	}
+	if hasMovieHist {
+		hasScoreOutOf, err := tableHasColumn(ctx, db, "table_history_movie", "score_out_of")
+		if err != nil {
+			return fmt.Errorf("inspect table_history_movie columns: %w", err)
+		}
+		query := `SELECT radarrId, action, provider, language, score, NULL, subtitles_path, description, timestamp FROM table_history_movie ORDER BY id ASC`
+		if hasScoreOutOf {
+			query = `SELECT radarrId, action, provider, language, score, score_out_of, subtitles_path, description, timestamp FROM table_history_movie ORDER BY id ASC`
+		}
+		rows, err := db.QueryContext(ctx, query)
 		if err != nil {
 			return fmt.Errorf("query table_history_movie: %w", err)
 		}
 		for rows.Next() {
-			var radarrID sql.NullInt64
-			var action sql.NullInt64
-			var score sql.NullFloat64
+			var radarrID, action sql.NullInt64
+			var score, scoreOutOf sql.NullFloat64
 			var provider, lang, subPath, desc, ts sql.NullString
-			if err := rows.Scan(&radarrID, &action, &provider, &lang, &score, &subPath, &desc, &ts); err != nil {
+			if err := rows.Scan(&radarrID, &action, &provider, &lang, &score, &scoreOutOf, &subPath, &desc, &ts); err != nil {
 				_ = rows.Close()
 				return fmt.Errorf("scan bazarr movie history: %w", err)
 			}
@@ -583,6 +830,10 @@ func loadBazarrHistorySQLite(
 			code2, forced, hi := parseBazarrLangTag(lang.String)
 			if code2 == "" {
 				code2 = strings.TrimSpace(lang.String)
+			}
+			parsedTS, validTS := parseBazarrTimestamp(ts.String)
+			if !validTS && strings.TrimSpace(ts.String) != "" {
+				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on movie history entry; stored with zero timestamp", ts.String))
 			}
 			snap.History = append(snap.History, BazarrHistoryEntry{
 				MediaType:    "movie",
@@ -593,25 +844,41 @@ func loadBazarrHistorySQLite(
 				Language:     code2,
 				Forced:       forced,
 				HI:           hi,
-				Score:        score.Float64,
+				Score:        normalizeBazarrHistoryScore(score, scoreOutOf, 120),
 				SubtitlePath: strings.TrimSpace(subPath.String),
 				Description:  strings.TrimSpace(desc.String),
-				Timestamp:    parseBazarrTimestamp(ts.String),
+				Timestamp:    parsedTS,
 			})
 		}
+		rowErr := rows.Err()
 		_ = rows.Close()
+		if rowErr != nil {
+			return fmt.Errorf("iterate table_history_movie: %w", rowErr)
+		}
 	}
 
-	if tableExists(ctx, db, "table_history") {
-		rows, err := db.QueryContext(ctx, `SELECT sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, subtitles_path, description, timestamp FROM table_history ORDER BY id DESC LIMIT 2000`)
+	hasEpHist, err := tableExists(ctx, db, "table_history")
+	if err != nil {
+		return fmt.Errorf("check table_history: %w", err)
+	}
+	if hasEpHist {
+		hasScoreOutOf, err := tableHasColumn(ctx, db, "table_history", "score_out_of")
+		if err != nil {
+			return fmt.Errorf("inspect table_history columns: %w", err)
+		}
+		query := `SELECT sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, NULL, subtitles_path, description, timestamp FROM table_history ORDER BY id ASC`
+		if hasScoreOutOf {
+			query = `SELECT sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, score_out_of, subtitles_path, description, timestamp FROM table_history ORDER BY id ASC`
+		}
+		rows, err := db.QueryContext(ctx, query)
 		if err != nil {
 			return fmt.Errorf("query table_history: %w", err)
 		}
 		for rows.Next() {
 			var seriesID, epID, action sql.NullInt64
-			var score sql.NullFloat64
+			var score, scoreOutOf sql.NullFloat64
 			var provider, lang, subPath, desc, ts sql.NullString
-			if err := rows.Scan(&seriesID, &epID, &action, &provider, &lang, &score, &subPath, &desc, &ts); err != nil {
+			if err := rows.Scan(&seriesID, &epID, &action, &provider, &lang, &score, &scoreOutOf, &subPath, &desc, &ts); err != nil {
 				_ = rows.Close()
 				return fmt.Errorf("scan bazarr episode history: %w", err)
 			}
@@ -620,6 +887,10 @@ func loadBazarrHistorySQLite(
 			code2, forced, hi := parseBazarrLangTag(lang.String)
 			if code2 == "" {
 				code2 = strings.TrimSpace(lang.String)
+			}
+			parsedTS, validTS := parseBazarrTimestamp(ts.String)
+			if !validTS && strings.TrimSpace(ts.String) != "" {
+				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on episode history entry; stored with zero timestamp", ts.String))
 			}
 			snap.History = append(snap.History, BazarrHistoryEntry{
 				MediaType:     "series",
@@ -632,15 +903,44 @@ func loadBazarrHistorySQLite(
 				Language:      code2,
 				Forced:        forced,
 				HI:            hi,
-				Score:         score.Float64,
+				Score:         normalizeBazarrHistoryScore(score, scoreOutOf, 360),
 				SubtitlePath:  strings.TrimSpace(subPath.String),
 				Description:   strings.TrimSpace(desc.String),
-				Timestamp:     parseBazarrTimestamp(ts.String),
+				Timestamp:     parsedTS,
 			})
 		}
+		rowErr := rows.Err()
 		_ = rows.Close()
+		if rowErr != nil {
+			return fmt.Errorf("iterate table_history: %w", rowErr)
+		}
 	}
 	return nil
+}
+
+// normalizeBazarrHistoryScore converts Bazarr raw scores to Telecine's 0..100 scale.
+// Bazarr v1.6.2 computes score * 100 / score_out_of (default max: 120 for movies, 360 for episodes).
+func normalizeBazarrHistoryScore(score, scoreOutOf sql.NullFloat64, legacyMax float64) float64 {
+	if !score.Valid || score.Float64 <= 0 {
+		return 0
+	}
+	denom := 0.0
+	if scoreOutOf.Valid && scoreOutOf.Float64 > 0 {
+		denom = scoreOutOf.Float64
+	} else if score.Float64 > 100 && legacyMax > 0 {
+		denom = legacyMax
+	} else {
+		// Older schemas without score_out_of where score is already <= 100: treat as 0..100 percentage.
+		return math.Round(score.Float64*100) / 100
+	}
+	pct := math.Round((score.Float64 * 100.0) / denom)
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
 }
 
 func buildReadOnlySQLiteDSN(absPath string) string {

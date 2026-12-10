@@ -142,10 +142,21 @@ type BazarrProfile struct {
 }
 
 type BazarrProvider struct {
-	Kind     subtitle.ProviderKind
-	Enabled  bool
-	Priority int
-	Settings json.RawMessage
+	Kind               subtitle.ProviderKind
+	Enabled            bool
+	Priority           int
+	OpenSubtitlesPatch *OpenSubtitlesPatch
+}
+
+// OpenSubtitlesPatch captures only the fields explicitly present in Bazarr's opensubtitlescom config
+// so Telecine-specific fields (like baseUrl or an already-saved apiKey) are preserved.
+type OpenSubtitlesPatch struct {
+	APIKey                   string
+	Username                 string
+	Password                 string
+	UseHash                  *bool
+	IncludeAITranslated      *bool
+	IncludeMachineTranslated *bool
 }
 
 type BazarrSettings struct {
@@ -155,8 +166,12 @@ type BazarrSettings struct {
 	StripHearingImpaired   *bool
 	UseEmbeddedSubtitles   *bool
 	SingleLanguageNoSuffix *bool
-	DefaultMovieProfile    *int64 // Bazarr profileId
-	DefaultSeriesProfile   *int64 // Bazarr profileId
+	// DefaultMovieProfileSet distinguishes explicit enable/disable from absent config.
+	// When true and DefaultMovieProfile == 0, Telecine's default profile is cleared.
+	DefaultMovieProfileSet  bool
+	DefaultMovieProfile     int64
+	DefaultSeriesProfileSet bool
+	DefaultSeriesProfile    int64
 }
 
 type BazarrMovieAssignment struct {
@@ -240,7 +255,8 @@ func parseBazarrProfileItems(rawJSON string, cutoffID *int64) ([]subtitle.Langua
 	return items, cutoffCode2
 }
 
-// parsePythonOrJSONStringList parses either a JSON array (["a","b"]) or a Python literal list (['a', 'b']).
+// parsePythonOrJSONStringList parses either a JSON array (["a","b"]) or a Python literal list
+// (['Group, Inc.', 'O\'Brien']), preserving embedded commas and decoding standard backslash escapes.
 func parsePythonOrJSONStringList(raw string) []string {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "[]" || strings.EqualFold(s, "none") || strings.EqualFold(s, "null") {
@@ -250,25 +266,71 @@ func parsePythonOrJSONStringList(raw string) []string {
 	if err := json.Unmarshal([]byte(s), &arr); err == nil {
 		return trimNonEmpty(arr)
 	}
-	// Handle Python ast.literal_eval list format: ['WEB-DL', 'NTb']
 	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
-		inner := strings.TrimSpace(s[1 : len(s)-1])
-		if inner == "" {
-			return []string{}
+		if parsed, ok := parsePythonQuotedList(s[1 : len(s)-1]); ok {
+			return trimNonEmpty(parsed)
 		}
-		parts := strings.Split(inner, ",")
-		out := make([]string, 0, len(parts))
-		for _, p := range parts {
-			p = strings.TrimSpace(p)
-			p = strings.Trim(p, `'"`)
-			p = strings.TrimSpace(p)
-			if p != "" {
-				out = append(out, p)
-			}
-		}
-		return out
 	}
 	return trimNonEmpty(strings.Split(s, ","))
+}
+
+func parsePythonQuotedList(inner string) ([]string, bool) {
+	var out []string
+	i := 0
+	n := len(inner)
+	for i < n {
+		for i < n && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\n' || inner[i] == '\r' || inner[i] == ',') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if inner[i] == '\'' || inner[i] == '"' {
+			quote := inner[i]
+			i++
+			var buf strings.Builder
+			closed := false
+			for i < n {
+				ch := inner[i]
+				if ch == '\\' && i+1 < n {
+					i++
+					switch inner[i] {
+					case 'n':
+						buf.WriteByte('\n')
+					case 'r':
+						buf.WriteByte('\r')
+					case 't':
+						buf.WriteByte('\t')
+					case '\\', '\'', '"':
+						buf.WriteByte(inner[i])
+					default:
+						buf.WriteByte('\\')
+						buf.WriteByte(inner[i])
+					}
+					i++
+					continue
+				}
+				if ch == quote {
+					closed = true
+					i++
+					break
+				}
+				buf.WriteByte(ch)
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+			out = append(out, buf.String())
+		} else {
+			start := i
+			for i < n && inner[i] != ',' {
+				i++
+			}
+			out = append(out, strings.TrimSpace(inner[start:i]))
+		}
+	}
+	return out, true
 }
 
 func trimNonEmpty(in []string) []string {
@@ -322,40 +384,62 @@ func parseFlexInt64(v any) (int64, bool) {
 	}
 }
 
+// mapBazarrAction maps Bazarr v1.6.2 integer history action codes accurately.
 func mapBazarrAction(action int) string {
 	switch action {
 	case 0:
 		return "deleted"
+	case 1:
+		return "downloaded"
+	case 2:
+		return "manual"
 	case 3:
 		return "upgraded"
 	case 4:
+		return "uploaded"
+	case 5:
 		return "synced"
+	case 6:
+		return "translated"
 	default:
-		return "downloaded"
+		return fmt.Sprintf("action_%d", action)
 	}
 }
 
-func parseBazarrTimestamp(raw string) time.Time {
+// parseBazarrTimestamp parses Bazarr timestamp strings deterministically without falling back to time.Now().
+func parseBazarrTimestamp(raw string) (time.Time, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return time.Now().UTC()
+		return time.Time{}, false
 	}
 	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05.999999",
 		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05.999999",
 		"2006-01-02T15:04:05",
 	}
 	for _, layout := range layouts {
 		if t, err := time.Parse(layout, s); err == nil {
-			return t.UTC()
+			return t.UTC(), true
 		}
 	}
 	if sec, err := strconv.ParseInt(s, 10, 64); err == nil && sec > 0 {
-		return time.Unix(sec, 0).UTC()
+		return time.Unix(sec, 0).UTC(), true
 	}
-	return time.Now().UTC()
+	return time.Time{}, false
+}
+
+// formatTimestampCanonical encodes timestamps with full nanosecond precision when valid,
+// or an explicit zero-time RFC3339 value when unknown so reruns stay deterministic.
+func formatTimestampCanonical(t time.Time) string {
+	if t.IsZero() {
+		return time.Time{}.UTC().Format(time.RFC3339)
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 // parseBazarrLangTag parses Bazarr language strings like "en", "en:hi", "en:forced", "pb".

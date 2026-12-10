@@ -93,6 +93,33 @@ func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOpti
 			opts.telecineDBPathSet = true
 		}
 	})
+
+	hasBackup := strings.TrimSpace(opts.backupZip) != ""
+	hasLocalFiles := strings.TrimSpace(opts.fromDB) != "" || strings.TrimSpace(opts.configYAML) != ""
+	hasLiveURL := strings.TrimSpace(opts.fromURL) != ""
+	sourceGroups := 0
+	if hasBackup {
+		sourceGroups++
+	}
+	if hasLocalFiles {
+		sourceGroups++
+	}
+	if hasLiveURL {
+		sourceGroups++
+	}
+	if sourceGroups == 0 {
+		return importBazarrOptions{}, errors.New("must specify one source: --backup, --from-db/--config-yaml, or --url")
+	}
+	if sourceGroups > 1 {
+		return importBazarrOptions{}, errors.New("specify only one source: --backup, --from-db/--config-yaml, or --url")
+	}
+	if hasLiveURL && strings.TrimSpace(opts.fromAPIKey) == "" {
+		return importBazarrOptions{}, errors.New("--api-key is required when using --url")
+	}
+	if !hasLiveURL && strings.TrimSpace(opts.fromAPIKey) != "" {
+		return importBazarrOptions{}, errors.New("--api-key can only be used with --url")
+	}
+
 	return opts, nil
 }
 
