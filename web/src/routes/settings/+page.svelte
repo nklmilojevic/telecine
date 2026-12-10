@@ -10,6 +10,7 @@
 		Activity,
 		Download,
 		Bell,
+		Captions,
 		FileCog,
 		Server,
 		Plus,
@@ -60,6 +61,7 @@
 	} from '$lib/components/ProviderEditorModal.svelte';
 	import QualityProfileModal from '$lib/components/QualityProfileModal.svelte';
 	import CustomFormatModal from '$lib/components/CustomFormatModal.svelte';
+	import SubtitleSettingsTab from '$lib/components/SubtitleSettingsTab.svelte';
 
 	type SettingsTab =
 		| 'rootfolders'
@@ -71,6 +73,7 @@
 		| 'indexerstats'
 		| 'downloadclients'
 		| 'notifications'
+		| 'subtitles'
 		| 'mediamanagement'
 		| 'tvnaming'
 		| 'general';
@@ -764,6 +767,7 @@
 		{ id: 'indexerstats', label: 'Indexer stats', icon: Activity },
 		{ id: 'downloadclients', label: 'Download clients', icon: Download },
 		{ id: 'notifications', label: 'Notifications', icon: Bell },
+		{ id: 'subtitles', label: 'Subtitles', icon: Captions },
 		{ id: 'mediamanagement', label: 'Media & naming', icon: FileCog },
 		{ id: 'tvnaming', label: 'TV naming', icon: Tv },
 		{ id: 'general', label: 'General & system', icon: Server }
@@ -1480,6 +1484,8 @@
 				</div>
 			{/if}
 		</div>
+	{:else if activeTab === 'subtitles'}
+		<SubtitleSettingsTab />
 	{:else if activeTab === 'mediamanagement'}
 		{#if namingCfg && mediaMgmtCfg}
 			<form onsubmit={saveMediaAndNaming} class="space-y-6">

@@ -17,6 +17,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
 var (
@@ -917,6 +918,11 @@ func (imp *Importer) disposeReplacedEpisodeFiles(
 		} else {
 			if rerr := os.Remove(resolvedOld); rerr != nil && !os.IsNotExist(rerr) {
 				return recycled, removed, fmt.Errorf("remove replaced episode file %q: %w", resolvedOld, rerr)
+			}
+			oldStem := strings.TrimSuffix(filepath.Base(resolvedOld), filepath.Ext(resolvedOld))
+			keepStem := strings.TrimSuffix(filepath.Base(keepClean), filepath.Ext(keepClean))
+			if keepClean == "" || !strings.EqualFold(oldStem, keepStem) {
+				subtitle.CleanupOrphanSidecars(resolvedOld)
 			}
 		}
 		removed = append(removed, resolvedOld)

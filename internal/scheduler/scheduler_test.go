@@ -995,8 +995,8 @@ func TestCommandRunnerDeduplicationAbortRenameHousekeepingAndScheduler(t *testin
 	if rssCalls.Load() == 0 {
 		t.Fatal("expected periodic RssSync task to execute at least once")
 	}
-	if len(tasks) != 5 {
-		t.Fatalf("ListTasks count = %d, want 5", len(tasks))
+	if len(tasks) != 6 {
+		t.Fatalf("ListTasks count = %d, want 6", len(tasks))
 	}
 }
 

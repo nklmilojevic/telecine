@@ -303,7 +303,7 @@ INSERT INTO series (
     ?, ?, ?, ?,
     ?, ?, ?, ?
 )
-RETURNING id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync
+RETURNING id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id
 `
 
 type CreateSeriesParams struct {
@@ -405,6 +405,7 @@ func (q *Queries) CreateSeries(ctx context.Context, arg CreateSeriesParams) (Ser
 		&i.FirstAired,
 		&i.AddedAt,
 		&i.LastInfoSync,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
@@ -690,7 +691,7 @@ func (q *Queries) GetEpisodeFile(ctx context.Context, id int64) (EpisodeFile, er
 }
 
 const getSeries = `-- name: GetSeries :one
-SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync FROM series WHERE id = ?
+SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id FROM series WHERE id = ?
 `
 
 func (q *Queries) GetSeries(ctx context.Context, id int64) (Series, error) {
@@ -728,6 +729,7 @@ func (q *Queries) GetSeries(ctx context.Context, id int64) (Series, error) {
 		&i.FirstAired,
 		&i.AddedAt,
 		&i.LastInfoSync,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
@@ -758,7 +760,7 @@ func (q *Queries) GetSeriesBlocklistItem(ctx context.Context, id int64) (SeriesB
 }
 
 const getSeriesByIMDbID = `-- name: GetSeriesByIMDbID :many
-SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync FROM series WHERE imdb_id = ? ORDER BY id
+SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id FROM series WHERE imdb_id = ? ORDER BY id
 `
 
 func (q *Queries) GetSeriesByIMDbID(ctx context.Context, imdbID string) ([]Series, error) {
@@ -802,6 +804,7 @@ func (q *Queries) GetSeriesByIMDbID(ctx context.Context, imdbID string) ([]Serie
 			&i.FirstAired,
 			&i.AddedAt,
 			&i.LastInfoSync,
+			&i.SubtitleProfileID,
 		); err != nil {
 			return nil, err
 		}
@@ -817,7 +820,7 @@ func (q *Queries) GetSeriesByIMDbID(ctx context.Context, imdbID string) ([]Serie
 }
 
 const getSeriesByTMDBID = `-- name: GetSeriesByTMDBID :many
-SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync FROM series WHERE tmdb_id = ? ORDER BY id
+SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id FROM series WHERE tmdb_id = ? ORDER BY id
 `
 
 func (q *Queries) GetSeriesByTMDBID(ctx context.Context, tmdbID int64) ([]Series, error) {
@@ -861,6 +864,7 @@ func (q *Queries) GetSeriesByTMDBID(ctx context.Context, tmdbID int64) ([]Series
 			&i.FirstAired,
 			&i.AddedAt,
 			&i.LastInfoSync,
+			&i.SubtitleProfileID,
 		); err != nil {
 			return nil, err
 		}
@@ -876,7 +880,7 @@ func (q *Queries) GetSeriesByTMDBID(ctx context.Context, tmdbID int64) ([]Series
 }
 
 const getSeriesByTVDBID = `-- name: GetSeriesByTVDBID :one
-SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync FROM series WHERE tvdb_id = ?
+SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id FROM series WHERE tvdb_id = ?
 `
 
 func (q *Queries) GetSeriesByTVDBID(ctx context.Context, tvdbID int64) (Series, error) {
@@ -914,12 +918,13 @@ func (q *Queries) GetSeriesByTVDBID(ctx context.Context, tvdbID int64) (Series, 
 		&i.FirstAired,
 		&i.AddedAt,
 		&i.LastInfoSync,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
 
 const getSeriesByTitleSlug = `-- name: GetSeriesByTitleSlug :one
-SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync FROM series WHERE title_slug = ?
+SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id FROM series WHERE title_slug = ?
 `
 
 func (q *Queries) GetSeriesByTitleSlug(ctx context.Context, titleSlug string) (Series, error) {
@@ -957,6 +962,7 @@ func (q *Queries) GetSeriesByTitleSlug(ctx context.Context, titleSlug string) (S
 		&i.FirstAired,
 		&i.AddedAt,
 		&i.LastInfoSync,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
@@ -1162,7 +1168,7 @@ INSERT INTO series (
     ?, ?, ?, ?,
     ?, ?, ?, ?
 )
-RETURNING id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync
+RETURNING id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id
 `
 
 type InsertSeriesWithIDParams struct {
@@ -1266,6 +1272,7 @@ func (q *Queries) InsertSeriesWithID(ctx context.Context, arg InsertSeriesWithID
 		&i.FirstAired,
 		&i.AddedAt,
 		&i.LastInfoSync,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
@@ -2092,7 +2099,7 @@ func (q *Queries) ListSeasonsBySeries(ctx context.Context, seriesID int64) ([]Se
 }
 
 const listSeries = `-- name: ListSeries :many
-SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync FROM series ORDER BY sort_title, title, id
+SELECT id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id FROM series ORDER BY sort_title, title, id
 `
 
 func (q *Queries) ListSeries(ctx context.Context) ([]Series, error) {
@@ -2136,6 +2143,7 @@ func (q *Queries) ListSeries(ctx context.Context) ([]Series, error) {
 			&i.FirstAired,
 			&i.AddedAt,
 			&i.LastInfoSync,
+			&i.SubtitleProfileID,
 		); err != nil {
 			return nil, err
 		}
@@ -2544,7 +2552,7 @@ SET tmdb_id = ?, imdb_id = ?, tvmaze_id = ?, title = ?, original_title = ?,
     genres_json = ?, ratings_json = ?, images_json = ?, first_aired = ?,
     last_info_sync = ?
 WHERE id = ?
-RETURNING id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync
+RETURNING id, tvdb_id, tmdb_id, imdb_id, tvmaze_id, title, original_title, sort_title, clean_title, title_slug, year, overview, runtime, network, air_time, certification, status, series_type, monitored, season_folder, use_scene_numbering, path, root_folder_path, quality_profile_id, original_language_id, genres_json, ratings_json, images_json, first_aired, added_at, last_info_sync, subtitle_profile_id
 `
 
 type UpdateSeriesParams struct {
@@ -2644,6 +2652,7 @@ func (q *Queries) UpdateSeries(ctx context.Context, arg UpdateSeriesParams) (Ser
 		&i.FirstAired,
 		&i.AddedAt,
 		&i.LastInfoSync,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }

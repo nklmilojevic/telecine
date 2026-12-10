@@ -18,6 +18,7 @@ func (s *Server) registerRoutes() {
 	s.registerNotificationRoutes()
 	s.registerWantedRoutes()
 	s.registerMigrationRoutes()
+	s.registerSubtitleRoutes()
 
 	s.mux.HandleFunc("/", s.handleFallback)
 }

@@ -14,7 +14,8 @@
 		BookmarkCheck,
 		Bookmark,
 		ChevronDown,
-		ChevronRight
+		ChevronRight,
+		Captions
 	} from '@lucide/svelte';
 	import { api, ApiError } from '$lib/api';
 	import { sonarrApi } from '$lib/api/sonarr';
@@ -45,8 +46,11 @@
 	import SonarrReleaseModal, {
 		type SonarrReleaseTarget
 	} from '$lib/components/SonarrReleaseModal.svelte';
+	import SubtitleModal from '$lib/components/SubtitleModal.svelte';
 
 	const seriesId = $derived(Number(page.params.id));
+
+	let subtitleEpisodeTarget = $state<{ episodeId: number; title: string } | null>(null);
 
 	let series = $state<SeriesResource | null>(null);
 	let episodes = $state<EpisodeResource[]>([]);
@@ -747,6 +751,21 @@
 																	<button
 																		type="button"
 																		onclick={() => {
+																			if (!series) return;
+																			subtitleEpisodeTarget = {
+																				episodeId: ep.id,
+																				title: `${series.title} · ${episodeCode(ep.seasonNumber, ep.episodeNumber)} ${ep.title}`
+																			};
+																		}}
+																		title="Subtitles"
+																		aria-label={`Subtitles for ${episodeCode(ep.seasonNumber, ep.episodeNumber)}`}
+																		class="rounded-lg border border-[#252936] bg-[#1a1d26] p-1.5 text-[#eef0f4] transition-colors duration-[160ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-[#e5a00d]/50 hover:text-[#f5b82e]"
+																	>
+																		<Captions size={13} />
+																	</button>
+																	<button
+																		type="button"
+																		onclick={() => {
 																			pendingDeleteFile = {
 																				fileId,
 																				label: `${episodeCode(ep.seasonNumber, ep.episodeNumber)} ${ep.title}`
@@ -779,6 +798,15 @@
 			target={releaseTarget}
 			onclose={() => (releaseTarget = null)}
 			ongrabbed={() => void loadDetail(true)}
+		/>
+
+		<SubtitleModal
+			open={Boolean(subtitleEpisodeTarget)}
+			mediaType="series"
+			seriesId={series.id}
+			episodeId={subtitleEpisodeTarget?.episodeId ?? 0}
+			title={subtitleEpisodeTarget?.title ?? ''}
+			onclose={() => (subtitleEpisodeTarget = null)}
 		/>
 
 		<!-- Edit Series Modal -->

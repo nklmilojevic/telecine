@@ -1132,3 +1132,169 @@ export interface IndexerProxyResource {
 	requestTimeout: number;
 	tags?: number[];
 }
+
+// --- Subtitles (Bazarr) Types ---
+
+export type SubtitleProviderKind = 'opensubtitlescom' | 'gestdown' | 'tvsubtitles';
+
+export interface SubtitleLanguageInfo {
+	code2: string;
+	code3: string;
+	name: string;
+}
+
+export interface SubtitleLanguageItem {
+	code2: string;
+	name?: string;
+	forced: boolean;
+	hi: boolean;
+}
+
+export interface SubtitleProfileResource {
+	id: number;
+	name: string;
+	items: SubtitleLanguageItem[];
+	cutoffCode2: string;
+	mustContain: string[];
+	mustNotContain: string[];
+}
+
+export interface SubtitleSettingsResource {
+	autoSearchOnImport: boolean;
+	defaultMovieProfileId: number;
+	defaultSeriesProfileId: number;
+	minScoreMovie: number;
+	minScoreEpisode: number;
+	utf8Encode: boolean;
+	stripHearingImpaired: boolean;
+	useEmbeddedSubtitles: boolean;
+	ignoreEmbeddedForced: boolean;
+	singleLanguageNoSuffix: boolean;
+}
+
+export interface OpenSubtitlesProviderSettings {
+	baseUrl?: string;
+	apiKey?: string;
+	username?: string;
+	password?: string;
+	useHash: boolean;
+	includeAiTranslated: boolean;
+	includeMachineTranslated: boolean;
+}
+
+export interface SubtitleProviderResource {
+	id: number;
+	kind: SubtitleProviderKind;
+	name: string;
+	description: string;
+	supportsMovies: boolean;
+	supportsSeries: boolean;
+	enabled: boolean;
+	priority: number;
+	settings: Record<string, unknown>;
+}
+
+export interface DiskSubtitleResource {
+	language: string;
+	languageName: string;
+	forced: boolean;
+	hi: boolean;
+	format?: string;
+	path?: string;
+	embedded: boolean;
+}
+
+export interface MediaSubtitlesResource {
+	mediaType: 'movie' | 'series';
+	movieId?: number;
+	seriesId?: number;
+	episodeId?: number;
+	title: string;
+	videoPath: string;
+	profileId: number;
+	profileName?: string;
+	existing: DiskSubtitleResource[];
+	missing: SubtitleLanguageItem[];
+}
+
+export interface SubtitleCandidateResource {
+	id: string;
+	provider: string;
+	language: string;
+	languageName: string;
+	forced: boolean;
+	hi: boolean;
+	releaseInfo: string;
+	uploader?: string;
+	pageUrl?: string;
+	downloadUrl?: string;
+	fileId?: number;
+	hashMatched: boolean;
+	score: number;
+	matches: string[];
+}
+
+export interface SubtitleWantedResource {
+	mediaType: 'movie' | 'series';
+	movieId?: number;
+	seriesId?: number;
+	episodeId?: number;
+	title: string;
+	seriesTitle?: string;
+	seasonNumber?: number;
+	episodeNumber?: number;
+	year?: number;
+	videoPath: string;
+	profileId: number;
+	profileName: string;
+	missing: SubtitleLanguageItem[];
+}
+
+export interface SubtitleHistoryResource {
+	id: number;
+	mediaType: 'movie' | 'series';
+	movieId?: number;
+	seriesId?: number;
+	episodeId?: number;
+	action: string;
+	provider: string;
+	language: string;
+	languageName: string;
+	forced: boolean;
+	hi: boolean;
+	score: number;
+	subtitlePath: string;
+	description: string;
+	createdAt: string;
+}
+
+export interface SubtitleHistoryPageResource {
+	page: number;
+	pageSize: number;
+	totalRecords: number;
+	records: SubtitleHistoryResource[];
+}
+
+export interface SubtitleBlocklistResource {
+	id: number;
+	mediaType: 'movie' | 'series';
+	movieId?: number;
+	episodeId?: number;
+	provider: string;
+	providerSubId: string;
+	language: string;
+	languageName: string;
+	createdAt: string;
+}
+
+export interface SubtitleAutoSearchResult {
+	downloaded: DiskSubtitleResource[];
+	missing: SubtitleLanguageItem[];
+	errors?: string[];
+}
+
+export interface SubtitleScanWantedSummary {
+	scanned: number;
+	downloaded: number;
+	errors?: string[];
+}

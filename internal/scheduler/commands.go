@@ -37,6 +37,7 @@ const (
 	CommandRescanSeries              = "RescanSeries"
 	CommandRenameSeries              = "RenameSeries"
 	CommandDownloadedEpisodesScan    = "DownloadedEpisodesScan"
+	CommandSubtitleSearch            = "SubtitleSearch"
 	defaultCommandRunnerWorkerCount  = 2
 )
 
@@ -425,6 +426,9 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 			return "", err
 		}
 		return fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported), nil
+	})
+	r.RegisterHandler(CommandSubtitleSearch, func(ctx context.Context, _ domain.Command) (string, error) {
+		return svc.SearchWantedSubtitles(ctx)
 	})
 }
 

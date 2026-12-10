@@ -1,0 +1,140 @@
+package v3
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/subtitle"
+)
+
+func TestSubtitleAPIRoutes(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	subSvc := subtitle.NewService(st, nil, nil, nil)
+	if err := subSvc.SeedDefaults(ctx); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.APIKey = "test-subtitle-api-key"
+	srv, err := NewServer(ServerConfig{
+		Config:    &cfg,
+		Store:     st,
+		Subtitles: subSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	reqJSON := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("X-Api-Key", cfg.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// GET /api/v3/subtitles/languages
+	rec := reqJSON(http.MethodGet, "/api/v3/subtitles/languages", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("languages status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var langs []subtitle.LanguageInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &langs); err != nil || len(langs) < 20 {
+		t.Fatalf("unexpected languages response: len=%d err=%v", len(langs), err)
+	}
+
+	// GET/PUT /api/v3/subtitles/config
+	rec = reqJSON(http.MethodGet, "/api/v3/subtitles/config", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("config get status=%d", rec.Code)
+	}
+	var subCfg subtitle.Settings
+	if err := json.Unmarshal(rec.Body.Bytes(), &subCfg); err != nil {
+		t.Fatal(err)
+	}
+	subCfg.MinScoreMovie = 65
+	rec = reqJSON(http.MethodPut, "/api/v3/subtitles/config", subCfg)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("config put status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// POST /api/v3/subtitles/profile
+	rec = reqJSON(http.MethodPost, "/api/v3/subtitles/profile", subtitle.Profile{
+		Name: "English + Serbian",
+		Items: []subtitle.LanguageItem{
+			{Code2: "en"},
+			{Code2: "sr"},
+		},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("profile create status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created subtitle.Profile
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.ID <= 0 {
+		t.Fatalf("unexpected created profile: %+v err=%v", created, err)
+	}
+
+	// GET/PUT /api/v3/subtitles/provider
+	rec = reqJSON(http.MethodGet, "/api/v3/subtitles/provider", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("providers list status=%d", rec.Code)
+	}
+	var providers []subtitle.ProviderConfig
+	if err := json.Unmarshal(rec.Body.Bytes(), &providers); err != nil || len(providers) != 3 {
+		t.Fatalf("expected 3 seeded providers, got %d err=%v", len(providers), err)
+	}
+
+	// Update OpenSubtitles provider and verify secret masking in response.
+	rec = reqJSON(http.MethodPut, "/api/v3/subtitles/provider/opensubtitlescom", map[string]any{
+		"enabled":  true,
+		"priority": 1,
+		"settings": map[string]any{
+			"apiKey":   "raw-api-key-value",
+			"username": "alice",
+			"password": "raw-password-value",
+			"useHash":  true,
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("provider update status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte("raw-api-key-value")) || bytes.Contains(rec.Body.Bytes(), []byte("raw-password-value")) {
+		t.Fatalf("secrets leaked in provider response: %s", rec.Body.String())
+	}
+
+	// GET /api/v3/subtitles/wanted, history, blocklist
+	for _, ep := range []string{"/api/v3/subtitles/wanted", "/api/v3/subtitles/history", "/api/v3/subtitles/blocklist"} {
+		rec = reqJSON(http.MethodGet, ep, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// DELETE created profile
+	rec = reqJSON(http.MethodDelete, "/api/v3/subtitles/profile/"+strconv.FormatInt(created.ID, 10), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("profile delete status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

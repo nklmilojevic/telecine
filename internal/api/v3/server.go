@@ -27,6 +27,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
 const (
@@ -50,6 +51,7 @@ type ServerConfig struct {
 	EventBus             *scheduler.EventBus
 	Organizer            *organizer.Builder
 	Prober               mediainfo.Prober
+	Subtitles            *subtitle.Service
 	Redactor             *config.Redactor
 	Logger               *slog.Logger
 	UIHandler            http.Handler
@@ -87,6 +89,7 @@ type Server struct {
 	eventBus              *scheduler.EventBus
 	organizer             *organizer.Builder
 	prober                mediainfo.Prober
+	subtitles             *subtitle.Service
 	redactor              *config.Redactor
 	logger                *slog.Logger
 	uiHandler             http.Handler
@@ -152,6 +155,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		bus = cfg.Service.EventBus()
 	}
 
+	subSvc := cfg.Subtitles
+	if subSvc == nil {
+		subSvc = subtitle.NewService(cfg.Store, nil, logger, nil)
+	}
+
 	idxFactory := cfg.IndexerFactory
 	if idxFactory == nil {
 		idxFactory = func(c domain.IndexerConfig) (indexer.Client, error) {
@@ -196,6 +204,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		eventBus:              bus,
 		organizer:             cfg.Organizer,
 		prober:                prober,
+		subtitles:             subSvc,
 		redactor:              redactor,
 		logger:                logger,
 		uiHandler:             cfg.UIHandler,

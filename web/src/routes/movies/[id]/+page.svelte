@@ -14,7 +14,8 @@
 		Star,
 		BookmarkCheck,
 		Bookmark,
-		HardDrive
+		HardDrive,
+		Captions
 	} from '@lucide/svelte';
 	import { api, ApiError } from '$lib/api';
 	import { eventStore } from '$lib/events.svelte';
@@ -38,8 +39,11 @@
 	import StatusPill from '$lib/components/StatusPill.svelte';
 	import ModalDialog from '$lib/components/ModalDialog.svelte';
 	import InteractiveSearchModal from '$lib/components/InteractiveSearchModal.svelte';
+	import SubtitleModal from '$lib/components/SubtitleModal.svelte';
 
 	const movieId = $derived(Number(page.params.id));
+
+	let subtitlesOpen = $state(false);
 
 	let movie = $state<MovieResource | null>(null);
 	let history = $state<HistoryResource[]>([]);
@@ -359,6 +363,15 @@
 							<span>Interactive search</span>
 						</button>
 
+						<button
+							type="button"
+							onclick={() => (subtitlesOpen = true)}
+							class="inline-flex items-center gap-1.5 rounded-lg border border-[#252936] bg-[#1a1d26] px-3.5 py-2 text-[13px] font-medium text-[#eef0f4] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-[#e5a00d]/50 hover:text-[#f5b82e]"
+						>
+							<Captions size={14} />
+							<span>Subtitles</span>
+						</button>
+
 						<div class="grid w-full grid-cols-2 gap-px overflow-hidden rounded-lg border border-[#252936] bg-[#252936] sm:inline-flex sm:w-auto sm:flex-nowrap">
 							<button
 								type="button"
@@ -653,5 +666,13 @@
 				</button>
 			{/snippet}
 		</ModalDialog>
+
+		<SubtitleModal
+			open={subtitlesOpen}
+			mediaType="movie"
+			movieId={movie.id}
+			title={movie.title}
+			onclose={() => (subtitlesOpen = false)}
+		/>
 	{/if}
 </div>

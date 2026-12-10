@@ -36,6 +36,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+	"github.com/nklmilojevic/telecine/internal/subtitle"
 	"github.com/nklmilojevic/telecine/internal/webui"
 )
 
@@ -876,6 +877,18 @@ func runServe(
 	bus := scheduler.NewEventBus()
 	defer bus.Close()
 
+	subSvc := subtitle.NewService(st, nil, logger, func(eventType string, payload any) {
+		bus.Publish(scheduler.Event{
+			Type:      scheduler.EventType(eventType),
+			Action:    scheduler.EventActionUpdated,
+			Resource:  payload,
+			Timestamp: time.Now().UTC(),
+		})
+	})
+	if err := subSvc.SeedDefaults(ctx); err != nil {
+		return fmt.Errorf("seed subtitle defaults: %w", err)
+	}
+
 	svc, err := scheduler.NewService(
 		scheduler.ServiceConfig{
 			Store:          st,
@@ -891,6 +904,33 @@ func runServe(
 		scheduler.WithEpisodeEngine(episodeEngine),
 		scheduler.WithIndexerHub(indexerHub),
 		scheduler.WithStatsRecorder(statsRec),
+		scheduler.WithOnMovieImported(func(subCtx context.Context, movieID int64) {
+			settings, sErr := subSvc.GetSettings(subCtx)
+			if sErr != nil || !settings.AutoSearchOnImport {
+				return
+			}
+			if _, aErr := subSvc.AutoSearchMovie(subCtx, movieID); aErr != nil {
+				logger.Warn("auto subtitle search after movie import failed", slog.Int64("movieId", movieID), slog.Any("error", aErr))
+			}
+		}),
+		scheduler.WithOnEpisodesImported(func(subCtx context.Context, episodeIDs []int64) {
+			settings, sErr := subSvc.GetSettings(subCtx)
+			if sErr != nil || !settings.AutoSearchOnImport {
+				return
+			}
+			for _, epID := range episodeIDs {
+				if _, aErr := subSvc.AutoSearchEpisode(subCtx, epID); aErr != nil {
+					logger.Warn("auto subtitle search after episode import failed", slog.Int64("episodeId", epID), slog.Any("error", aErr))
+				}
+			}
+		}),
+		scheduler.WithSubtitleSearcher(func(subCtx context.Context) (string, error) {
+			sum, sErr := subSvc.ScanWantedAndDownload(subCtx)
+			if sErr != nil {
+				return "", sErr
+			}
+			return fmt.Sprintf("Subtitle search scanned %d item(s), downloaded %d subtitle(s)", sum.Scanned, sum.Downloaded), nil
+		}),
 	)
 	if err != nil {
 		return fmt.Errorf("init scheduler service: %w", err)
@@ -912,6 +952,7 @@ func runServe(
 		EventBus:      bus,
 		Organizer:     builder,
 		Prober:        prober,
+		Subtitles:     subSvc,
 		Redactor:      redactor,
 		Logger:        logger,
 		Version:       version,

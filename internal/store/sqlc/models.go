@@ -210,6 +210,7 @@ type Movie struct {
 	AddedAt             string         `json:"added_at"`
 	LastInfoSync        sql.NullString `json:"last_info_sync"`
 	LastSearchTime      sql.NullString `json:"last_search_time"`
+	SubtitleProfileID   sql.NullInt64  `json:"subtitle_profile_id"`
 }
 
 type MovieAltTitle struct {
@@ -335,6 +336,7 @@ type Series struct {
 	FirstAired         sql.NullString `json:"first_aired"`
 	AddedAt            string         `json:"added_at"`
 	LastInfoSync       sql.NullString `json:"last_info_sync"`
+	SubtitleProfileID  sql.NullInt64  `json:"subtitle_profile_id"`
 }
 
 type SeriesAltTitle struct {
@@ -377,6 +379,52 @@ type Setting struct {
 	Key       string `json:"key"`
 	ValueJson string `json:"value_json"`
 	UpdatedAt string `json:"updated_at"`
+}
+
+type SubtitleBlocklist struct {
+	ID            int64         `json:"id"`
+	MediaType     string        `json:"media_type"`
+	MovieID       sql.NullInt64 `json:"movie_id"`
+	EpisodeID     sql.NullInt64 `json:"episode_id"`
+	Provider      string        `json:"provider"`
+	ProviderSubID string        `json:"provider_sub_id"`
+	Language      string        `json:"language"`
+	CreatedAt     string        `json:"created_at"`
+}
+
+type SubtitleHistory struct {
+	ID           int64         `json:"id"`
+	MediaType    string        `json:"media_type"`
+	MovieID      sql.NullInt64 `json:"movie_id"`
+	SeriesID     sql.NullInt64 `json:"series_id"`
+	EpisodeID    sql.NullInt64 `json:"episode_id"`
+	Action       string        `json:"action"`
+	Provider     string        `json:"provider"`
+	Language     string        `json:"language"`
+	Forced       int64         `json:"forced"`
+	Hi           int64         `json:"hi"`
+	Score        float64       `json:"score"`
+	SubtitlePath string        `json:"subtitle_path"`
+	Description  string        `json:"description"`
+	CreatedAt    string        `json:"created_at"`
+}
+
+type SubtitleProfile struct {
+	ID                 int64  `json:"id"`
+	Name               string `json:"name"`
+	ItemsJson          string `json:"items_json"`
+	CutoffCode2        string `json:"cutoff_code2"`
+	MustContainJson    string `json:"must_contain_json"`
+	MustNotContainJson string `json:"must_not_contain_json"`
+}
+
+type SubtitleProvider struct {
+	ID           int64  `json:"id"`
+	Kind         string `json:"kind"`
+	Name         string `json:"name"`
+	Enabled      int64  `json:"enabled"`
+	Priority     int64  `json:"priority"`
+	SettingsJson string `json:"settings_json"`
 }
 
 type Tag struct {

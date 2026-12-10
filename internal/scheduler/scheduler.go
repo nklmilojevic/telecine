@@ -19,6 +19,7 @@ type ScheduleConfig struct {
 	RefreshMovie              time.Duration
 	RefreshSeries             time.Duration
 	Housekeeping              time.Duration
+	SubtitleSearch            time.Duration
 }
 
 // DefaultScheduleConfig returns Radarr/Sonarr-aligned periodic task intervals.
@@ -29,6 +30,7 @@ func DefaultScheduleConfig() ScheduleConfig {
 		RefreshMovie:              12 * time.Hour,
 		RefreshSeries:             12 * time.Hour,
 		Housekeeping:              24 * time.Hour,
+		SubtitleSearch:            6 * time.Hour,
 	}
 }
 
@@ -97,6 +99,9 @@ func NewScheduler(runner *CommandRunner, cfg ScheduleConfig, opts ...SchedulerOp
 	if cfg.Housekeeping <= 0 {
 		cfg.Housekeeping = def.Housekeeping
 	}
+	if cfg.SubtitleSearch <= 0 {
+		cfg.SubtitleSearch = def.SubtitleSearch
+	}
 
 	s := &Scheduler{
 		runner: runner,
@@ -121,6 +126,7 @@ func NewScheduler(runner *CommandRunner, cfg ScheduleConfig, opts ...SchedulerOp
 		{3, "Refresh Movie", CommandRefreshMovie, cfg.RefreshMovie},
 		{4, "Refresh Series", CommandRefreshSeries, cfg.RefreshSeries},
 		{5, "Housekeeping", CommandHousekeeping, cfg.Housekeeping},
+		{6, "Subtitle Search", CommandSubtitleSearch, cfg.SubtitleSearch},
 	}
 
 	for _, e := range entries {

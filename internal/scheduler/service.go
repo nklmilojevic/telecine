@@ -138,6 +138,63 @@ type Service struct {
 	livePollInFlight        bool
 	clientRootsMu           sync.Mutex
 	clientRoots             map[int64]cachedClientRoots
+	onMovieImported         func(context.Context, int64)
+	onEpisodesImported      func(context.Context, []int64)
+	subtitleSearcher        func(context.Context) (string, error)
+}
+
+// WithOnMovieImported registers an asynchronous callback invoked after a movie file is imported.
+func WithOnMovieImported(fn func(context.Context, int64)) ServiceOption {
+	return func(s *Service) {
+		s.onMovieImported = fn
+	}
+}
+
+// WithOnEpisodesImported registers an asynchronous callback invoked after episode files are imported.
+func WithOnEpisodesImported(fn func(context.Context, []int64)) ServiceOption {
+	return func(s *Service) {
+		s.onEpisodesImported = fn
+	}
+}
+
+// WithSubtitleSearcher wires the periodic SubtitleSearch command implementation.
+func WithSubtitleSearcher(fn func(context.Context) (string, error)) ServiceOption {
+	return func(s *Service) {
+		s.subtitleSearcher = fn
+	}
+}
+
+// SearchWantedSubtitles runs the configured subtitle wanted search callback.
+func (s *Service) SearchWantedSubtitles(ctx context.Context) (string, error) {
+	if s.subtitleSearcher == nil {
+		return "Subtitle search not configured", nil
+	}
+	return s.subtitleSearcher(ctx)
+}
+
+func (s *Service) triggerMovieImported(movieID int64) {
+	if s.onMovieImported == nil || movieID <= 0 {
+		return
+	}
+	fn := s.onMovieImported
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		fn(ctx, movieID)
+	}()
+}
+
+func (s *Service) triggerEpisodesImported(episodeIDs []int64) {
+	if s.onEpisodesImported == nil || len(episodeIDs) == 0 {
+		return
+	}
+	fn := s.onEpisodesImported
+	ids := append([]int64(nil), episodeIDs...)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		fn(ctx, ids)
+	}()
 }
 
 // NewService constructs a Service from cfg and optional ServiceOptions.
@@ -846,6 +903,7 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 			Timestamp:      s.nowFn().UTC(),
 		})
 		s.publishEvent(EventMovieFile, EventActionCreated, mfCopy)
+		s.triggerMovieImported(movie.ID)
 	}
 
 	return 1, nil
@@ -1111,6 +1169,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 							Timestamp:      now,
 						})
 						s.publishEvent(EventMovieFile, EventActionCreated, mfCopy)
+						s.triggerMovieImported(movie.ID)
 					}
 				} else {
 					// Completed download import failures (filesystem, naming, destination conflict, etc.)

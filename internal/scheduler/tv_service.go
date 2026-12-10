@@ -1522,6 +1522,18 @@ func (s *Service) emitTVImportEffects(
 	}
 	if len(impRes.ImportedFiles) > 0 {
 		s.publishEvent(EventSeriesUpdated, EventActionUpdated, seriesCopy)
+		var importedEpIDs []int64
+		for _, impFile := range impRes.ImportedFiles {
+			if impFile.AlreadyImported {
+				continue
+			}
+			for _, ep := range impFile.Episodes {
+				if ep.ID > 0 {
+					importedEpIDs = append(importedEpIDs, ep.ID)
+				}
+			}
+		}
+		s.triggerEpisodesImported(importedEpIDs)
 	}
 }
 

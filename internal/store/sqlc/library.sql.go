@@ -96,7 +96,7 @@ INSERT INTO movies (
     ?, ?, ?,
     ?, ?, ?
 )
-RETURNING id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time
+RETURNING id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time, subtitle_profile_id
 `
 
 type CreateMovieParams struct {
@@ -207,6 +207,7 @@ func (q *Queries) CreateMovie(ctx context.Context, arg CreateMovieParams) (Movie
 		&i.AddedAt,
 		&i.LastInfoSync,
 		&i.LastSearchTime,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
@@ -421,7 +422,7 @@ func (q *Queries) GetImportExclusionByTMDBID(ctx context.Context, tmdbID int64) 
 }
 
 const getMovie = `-- name: GetMovie :one
-SELECT id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time FROM movies WHERE id = ?
+SELECT id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time, subtitle_profile_id FROM movies WHERE id = ?
 `
 
 func (q *Queries) GetMovie(ctx context.Context, id int64) (Movie, error) {
@@ -462,12 +463,13 @@ func (q *Queries) GetMovie(ctx context.Context, id int64) (Movie, error) {
 		&i.AddedAt,
 		&i.LastInfoSync,
 		&i.LastSearchTime,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
 
 const getMovieByIMDbID = `-- name: GetMovieByIMDbID :many
-SELECT id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time FROM movies WHERE imdb_id = ? ORDER BY id
+SELECT id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time, subtitle_profile_id FROM movies WHERE imdb_id = ? ORDER BY id
 `
 
 func (q *Queries) GetMovieByIMDbID(ctx context.Context, imdbID string) ([]Movie, error) {
@@ -514,6 +516,7 @@ func (q *Queries) GetMovieByIMDbID(ctx context.Context, imdbID string) ([]Movie,
 			&i.AddedAt,
 			&i.LastInfoSync,
 			&i.LastSearchTime,
+			&i.SubtitleProfileID,
 		); err != nil {
 			return nil, err
 		}
@@ -529,7 +532,7 @@ func (q *Queries) GetMovieByIMDbID(ctx context.Context, imdbID string) ([]Movie,
 }
 
 const getMovieByTMDBID = `-- name: GetMovieByTMDBID :one
-SELECT id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time FROM movies WHERE tmdb_id = ?
+SELECT id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time, subtitle_profile_id FROM movies WHERE tmdb_id = ?
 `
 
 func (q *Queries) GetMovieByTMDBID(ctx context.Context, tmdbID int64) (Movie, error) {
@@ -570,6 +573,7 @@ func (q *Queries) GetMovieByTMDBID(ctx context.Context, tmdbID int64) (Movie, er
 		&i.AddedAt,
 		&i.LastInfoSync,
 		&i.LastSearchTime,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
@@ -702,7 +706,7 @@ INSERT INTO movies (
     ?, ?, ?,
     ?, ?, ?
 )
-RETURNING id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time
+RETURNING id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time, subtitle_profile_id
 `
 
 type InsertMovieWithIDParams struct {
@@ -815,6 +819,7 @@ func (q *Queries) InsertMovieWithID(ctx context.Context, arg InsertMovieWithIDPa
 		&i.AddedAt,
 		&i.LastInfoSync,
 		&i.LastSearchTime,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }
@@ -1029,7 +1034,7 @@ func (q *Queries) ListMovieFilesByMovie(ctx context.Context, movieID int64) ([]M
 }
 
 const listMovies = `-- name: ListMovies :many
-SELECT id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time FROM movies ORDER BY sort_title, title, id
+SELECT id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time, subtitle_profile_id FROM movies ORDER BY sort_title, title, id
 `
 
 func (q *Queries) ListMovies(ctx context.Context) ([]Movie, error) {
@@ -1076,6 +1081,7 @@ func (q *Queries) ListMovies(ctx context.Context) ([]Movie, error) {
 			&i.AddedAt,
 			&i.LastInfoSync,
 			&i.LastSearchTime,
+			&i.SubtitleProfileID,
 		); err != nil {
 			return nil, err
 		}
@@ -1200,7 +1206,7 @@ SET imdb_id = ?, title = ?, original_title = ?, sort_title = ?, clean_title = ?,
     images_json = ?, in_cinemas = ?, physical_release = ?, digital_release = ?,
     last_info_sync = ?, last_search_time = ?
 WHERE id = ?
-RETURNING id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time
+RETURNING id, tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, secondary_year, overview, runtime, status, minimum_availability, monitored, path, root_folder_path, quality_profile_id, collection_tmdb_id, collection_title, original_language_id, genres_json, certification, studio, website, youtube_trailer_id, popularity, ratings_json, images_json, in_cinemas, physical_release, digital_release, added_at, last_info_sync, last_search_time, subtitle_profile_id
 `
 
 type UpdateMovieParams struct {
@@ -1309,6 +1315,7 @@ func (q *Queries) UpdateMovie(ctx context.Context, arg UpdateMovieParams) (Movie
 		&i.AddedAt,
 		&i.LastInfoSync,
 		&i.LastSearchTime,
+		&i.SubtitleProfileID,
 	)
 	return i, err
 }

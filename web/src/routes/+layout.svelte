@@ -8,6 +8,7 @@
 	import {
 		Film,
 		Tv,
+		Captions,
 		CalendarDays,
 		Search,
 		PlusCircle,
@@ -58,6 +59,7 @@
 	const navItems = [
 		{ href: '/' as const, label: 'Movies', icon: Film, matchExact: true },
 		{ href: '/series' as const, label: 'Series', icon: Tv, matchExact: false },
+		{ href: '/subtitles' as const, label: 'Subtitles', icon: Captions, matchExact: false },
 		{ href: '/calendar' as const, label: 'Calendar', icon: CalendarDays, matchExact: false },
 		{ href: '/search' as const, label: 'Search', icon: Search, matchExact: false },
 		{ href: '/add' as const, label: 'Add media', icon: PlusCircle, matchExact: false },
