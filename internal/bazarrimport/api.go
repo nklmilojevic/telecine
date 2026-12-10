@@ -22,15 +22,18 @@ const (
 func extractFromLiveAPI(ctx context.Context, baseURL, apiKey string, includeHistory bool, baseClient *http.Client) (*Snapshot, error) {
 	rawBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if rawBase == "" {
-		return nil, fmt.Errorf("bazarr URL is required")
+		return nil, fmt.Errorf("%w: bazarr URL is required", ErrInvalidInput)
 	}
 	if strings.TrimSpace(apiKey) == "" {
-		return nil, fmt.Errorf("bazarr API key is required")
+		return nil, fmt.Errorf("%w: bazarr API key is required", ErrInvalidInput)
 	}
 
 	parsedBase, err := url.Parse(rawBase)
 	if err != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" {
-		return nil, fmt.Errorf("invalid bazarr URL")
+		return nil, fmt.Errorf("%w: invalid bazarr URL", ErrInvalidInput)
+	}
+	if parsedBase.RawQuery != "" || parsedBase.ForceQuery || parsedBase.Fragment != "" {
+		return nil, fmt.Errorf("%w: bazarr base URL must not include a query string or fragment", ErrInvalidInput)
 	}
 
 	client := newSameOriginClient(baseClient, parsedBase)
@@ -121,7 +124,7 @@ func fetchBazarrMoviesPaginated(ctx context.Context, client *http.Client, baseUR
 			return fmt.Errorf("fetch bazarr /api/movies (start=%d): %w", start, err)
 		}
 		var page struct {
-			Data []struct {
+			Data *[]struct {
 				TMDBID    any    `json:"tmdbId"`
 				IMDbID    string `json:"imdbId"`
 				Title     string `json:"title"`
@@ -132,7 +135,11 @@ func fetchBazarrMoviesPaginated(ctx context.Context, client *http.Client, baseUR
 		if err := json.Unmarshal(raw, &page); err != nil {
 			return fmt.Errorf("decode bazarr /api/movies JSON: %w", err)
 		}
-		for _, m := range page.Data {
+		if page.Data == nil {
+			return fmt.Errorf("decode bazarr /api/movies JSON: missing \"data\" array")
+		}
+		rows := *page.Data
+		for _, m := range rows {
 			if m.ProfileID == nil || *m.ProfileID <= 0 {
 				continue
 			}
@@ -144,14 +151,14 @@ func fetchBazarrMoviesPaginated(ctx context.Context, client *http.Client, baseUR
 				BazarrProfileID: *m.ProfileID,
 			})
 		}
-		if len(page.Data) == 0 {
+		if len(rows) == 0 {
 			break
 		}
-		start += len(page.Data)
+		start += len(rows)
 		if page.Total > 0 && start >= page.Total {
 			break
 		}
-		if len(page.Data) < bazarrAPIPageSize && page.Total == 0 {
+		if len(rows) < bazarrAPIPageSize && page.Total == 0 {
 			break
 		}
 	}
@@ -167,7 +174,7 @@ func fetchBazarrSeriesPaginated(ctx context.Context, client *http.Client, baseUR
 			return fmt.Errorf("fetch bazarr /api/series (start=%d): %w", start, err)
 		}
 		var page struct {
-			Data []struct {
+			Data *[]struct {
 				TVDBID    any    `json:"tvdbId"`
 				IMDbID    string `json:"imdbId"`
 				Title     string `json:"title"`
@@ -178,7 +185,11 @@ func fetchBazarrSeriesPaginated(ctx context.Context, client *http.Client, baseUR
 		if err := json.Unmarshal(raw, &page); err != nil {
 			return fmt.Errorf("decode bazarr /api/series JSON: %w", err)
 		}
-		for _, s := range page.Data {
+		if page.Data == nil {
+			return fmt.Errorf("decode bazarr /api/series JSON: missing \"data\" array")
+		}
+		rows := *page.Data
+		for _, s := range rows {
 			if s.ProfileID == nil || *s.ProfileID <= 0 {
 				continue
 			}
@@ -190,14 +201,14 @@ func fetchBazarrSeriesPaginated(ctx context.Context, client *http.Client, baseUR
 				BazarrProfileID: *s.ProfileID,
 			})
 		}
-		if len(page.Data) == 0 {
+		if len(rows) == 0 {
 			break
 		}
-		start += len(page.Data)
+		start += len(rows)
 		if page.Total > 0 && start >= page.Total {
 			break
 		}
-		if len(page.Data) < bazarrAPIPageSize && page.Total == 0 {
+		if len(rows) < bazarrAPIPageSize && page.Total == 0 {
 			break
 		}
 	}

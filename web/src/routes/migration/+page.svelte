@@ -165,9 +165,8 @@
 	const cfg = $derived(SOURCE_CONFIG[sourceApp]);
 
 	function applySourceDefaults(next: MigrationSourceApp) {
-		if (next !== sourceApp) {
-			liveApiSecret = '';
-		}
+		if (next === sourceApp) return;
+		liveApiSecret = '';
 		sourceApp = next;
 		const c = SOURCE_CONFIG[next];
 		liveApiUrl = c.defaultUrl;
@@ -789,7 +788,11 @@
 							Drop your {cfg.label} backup zip here, or click to browse
 						</p>
 						<p class="mt-1 text-[13px] text-[#8e96a6]">
-							Accepts <code class="font-mono text-[#eef0f4]">{cfg.zipPattern}</code> containing <code class="font-mono text-[#eef0f4]">{cfg.dbName}</code> and optional <code class="font-mono text-[#eef0f4]">{cfg.configName}</code> (up to 256 MiB).
+							{#if sourceApp === 'bazarr'}
+								Accepts <code class="font-mono text-[#eef0f4]">{cfg.zipPattern}</code> containing <code class="font-mono text-[#eef0f4]">{cfg.dbName}</code>, <code class="font-mono text-[#eef0f4]">{cfg.configName}</code>, or both (up to 256 MiB).
+							{:else}
+								Accepts <code class="font-mono text-[#eef0f4]">{cfg.zipPattern}</code> containing <code class="font-mono text-[#eef0f4]">{cfg.dbName}</code> and optional <code class="font-mono text-[#eef0f4]">{cfg.configName}</code> (up to 256 MiB).
+							{/if}
 						</p>
 					</label>
 				{/if}

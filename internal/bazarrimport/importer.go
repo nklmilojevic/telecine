@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,11 +14,23 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
+	_ "modernc.org/sqlite"
 )
 
 // Import migrates Bazarr language profiles, providers, global subtitle settings,
 // movie/series profile assignments, blocklist, and history into Telecine.
 func Import(ctx context.Context, opts Options) (Report, error) {
+	// Reject identical source and target DB before opening any writer or running migrations.
+	if opts.TargetStore == nil && strings.TrimSpace(opts.FromDB) != "" && strings.TrimSpace(opts.TargetDB) != "" {
+		same, err := isSameSQLiteFile(opts.FromDB, opts.TargetDB)
+		if err != nil {
+			return Report{}, fmt.Errorf("compare source and target DB paths: %w", err)
+		}
+		if same {
+			return Report{}, fmt.Errorf("%w: source Bazarr DB and target Telecine DB refer to the same file", ErrInvalidInput)
+		}
+	}
+
 	snap, err := extractSnapshot(ctx, opts)
 	if err != nil {
 		return Report{}, err
@@ -28,11 +40,11 @@ func Import(ctx context.Context, opts Options) (Report, error) {
 	var cleanup func()
 	if st == nil {
 		if strings.TrimSpace(opts.TargetDB) == "" {
-			return Report{}, errors.New("target store or target DB path is required")
+			return Report{}, fmt.Errorf("%w: target store or target DB path is required", ErrInvalidInput)
 		}
 		if opts.DryRun {
-			// Preview against an isolated temporary database so --dry-run never creates
-			// target directories or runs schema migrations on the live database file.
+			// Preview against a consistent SQLite snapshot in a temp dir so --dry-run
+			// never creates target directories or runs schema migrations on the live DB.
 			tmpStore, tmpCleanup, err := openDryRunTargetStore(ctx, opts.TargetDB)
 			if err != nil {
 				return Report{}, err
@@ -55,6 +67,26 @@ func Import(ctx context.Context, opts Options) (Report, error) {
 	return applySnapshot(ctx, st, snap, opts.DryRun)
 }
 
+func isSameSQLiteFile(a, b string) (bool, error) {
+	absA, err := filepath.Abs(strings.TrimSpace(a))
+	if err != nil {
+		return false, err
+	}
+	absB, err := filepath.Abs(strings.TrimSpace(b))
+	if err != nil {
+		return false, err
+	}
+	if filepath.Clean(absA) == filepath.Clean(absB) {
+		return true, nil
+	}
+	fiA, errA := os.Stat(absA)
+	fiB, errB := os.Stat(absB)
+	if errA == nil && errB == nil {
+		return os.SameFile(fiA, fiB), nil
+	}
+	return false, nil
+}
+
 func openDryRunTargetStore(ctx context.Context, targetDBPath string) (*store.Store, func(), error) {
 	tmpDir, err := os.MkdirTemp("", "telecine-bazarr-dryrun-*")
 	if err != nil {
@@ -62,17 +94,18 @@ func openDryRunTargetStore(ctx context.Context, targetDBPath string) (*store.Sto
 	}
 	tmpDB := filepath.Join(tmpDir, "telecine-preview.db")
 
-	if _, statErr := os.Stat(targetDBPath); statErr == nil {
-		if err := copySQLiteFile(targetDBPath, tmpDB); err != nil {
+	_, statErr := os.Stat(targetDBPath)
+	switch {
+	case statErr == nil:
+		if err := snapshotSQLiteConsistent(ctx, targetDBPath, tmpDB); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return nil, nil, fmt.Errorf("snapshot target DB for dry-run: %w", err)
 		}
-		// Copy sidecar WAL/SHM if present so uncommitted WAL pages are visible in preview.
-		for _, suffix := range []string{"-wal", "-shm"} {
-			if _, err := os.Stat(targetDBPath + suffix); err == nil {
-				_ = copySQLiteFile(targetDBPath+suffix, tmpDB+suffix)
-			}
-		}
+	case errors.Is(statErr, os.ErrNotExist):
+		// Target does not exist yet: preview against a fresh empty temp DB without touching targetDBPath.
+	default:
+		_ = os.RemoveAll(tmpDir)
+		return nil, nil, fmt.Errorf("inspect target DB %q: %w", targetDBPath, statErr)
 	}
 
 	st, err := store.Open(ctx, tmpDB)
@@ -87,22 +120,32 @@ func openDryRunTargetStore(ctx context.Context, targetDBPath string) (*store.Sto
 	return st, cleanup, nil
 }
 
-func copySQLiteFile(src, dst string) error {
-	in, err := os.Open(src)
+// snapshotSQLiteConsistent captures a single consistent SQLite snapshot (including committed WAL pages)
+// using SQLite's VACUUM INTO from a read-only source handle (mode=ro without query_only, since SQLite
+// blocks VACUUM INTO when PRAGMA query_only=ON is active).
+func snapshotSQLiteConsistent(ctx context.Context, srcPath, dstPath string) error {
+	absSrc, err := filepath.Abs(srcPath)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = in.Close() }()
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(5000)")
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absSrc),
+		RawQuery: q.Encode(),
+	}
+	srcDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = srcDB.Close() }()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
+	if _, err := srcDB.ExecContext(ctx, `VACUUM INTO ?`, dstPath); err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	return nil
 }
 
 func extractSnapshot(ctx context.Context, opts Options) (*Snapshot, error) {
@@ -121,10 +164,10 @@ func extractSnapshot(ctx context.Context, opts Options) (*Snapshot, error) {
 		groups++
 	}
 	if groups == 0 {
-		return nil, errors.New("must specify one of BackupZip, FromDB/ConfigYAML, or FromURL")
+		return nil, fmt.Errorf("%w: must specify one of BackupZip, FromDB/ConfigYAML, or FromURL", ErrInvalidInput)
 	}
 	if groups > 1 {
-		return nil, errors.New("specify only one of BackupZip, FromDB/ConfigYAML, or FromURL")
+		return nil, fmt.Errorf("%w: specify only one of BackupZip, FromDB/ConfigYAML, or FromURL", ErrInvalidInput)
 	}
 
 	switch {
@@ -149,10 +192,12 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 	report := Report{
 		Source:             snap.Source,
 		DryRun:             dryRun,
-		SkippedProviders:   append([]SkippedProvider(nil), snap.SkippedProviders...),
-		MaskedSecretFields: append([]MaskedCredentialProvider(nil), snap.MaskedSecretFields...),
+		SkippedProviders:   make([]SkippedProvider, 0, len(snap.SkippedProviders)),
+		MaskedSecretFields: make([]MaskedCredentialProvider, 0, len(snap.MaskedSecretFields)),
 		Warnings:           append([]string(nil), snap.Warnings...),
 	}
+	report.SkippedProviders = append(report.SkippedProviders, snap.SkippedProviders...)
+	report.MaskedSecretFields = append(report.MaskedSecretFields, snap.MaskedSecretFields...)
 
 	subSvc := subtitle.NewService(st, nil, nil, nil)
 
@@ -166,7 +211,8 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		byName[strings.ToLower(strings.TrimSpace(p.Name))] = p
 	}
 	profileIDMap := make(map[int64]int64, len(snap.Profiles))
-	var syntheticID int64 = 100000
+	// Use negative synthetic IDs during dry-run so they never collide with real SQLite autoincrement IDs.
+	var syntheticID int64
 
 	for _, bp := range snap.Profiles {
 		report.Counts.LanguageProfiles.Total++
@@ -183,24 +229,32 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 			MustNotContain: bp.MustNotContain,
 		}
 		if prev, exists := byName[key]; exists {
-			profileIDMap[bp.BazarrID] = prev.ID
 			if profilesEqual(prev, desired) {
+				profileIDMap[bp.BazarrID] = prev.ID
 				report.Counts.LanguageProfiles.Unchanged++
 				continue
 			}
-			if !dryRun {
-				updated, uerr := subSvc.UpdateProfile(ctx, prev.ID, desired)
-				if uerr != nil {
-					report.Counts.LanguageProfiles.Skipped++
-					report.Warnings = append(report.Warnings, fmt.Sprintf("Failed to update profile %q: %v", bp.Name, uerr))
-					continue
-				}
-				byName[key] = updated
+			if dryRun {
+				desired.ID = prev.ID
+				byName[key] = desired
+				profileIDMap[bp.BazarrID] = prev.ID
+				report.Counts.LanguageProfiles.Updated++
+				continue
 			}
+			updated, uerr := subSvc.UpdateProfile(ctx, prev.ID, desired)
+			if uerr != nil {
+				report.Counts.LanguageProfiles.Skipped++
+				report.Warnings = append(report.Warnings, fmt.Sprintf("Failed to update profile %q: %v", bp.Name, uerr))
+				continue
+			}
+			byName[key] = updated
+			profileIDMap[bp.BazarrID] = updated.ID
 			report.Counts.LanguageProfiles.Updated++
 		} else {
 			if dryRun {
-				syntheticID++
+				syntheticID--
+				desired.ID = syntheticID
+				byName[key] = desired
 				profileIDMap[bp.BazarrID] = syntheticID
 				report.Counts.LanguageProfiles.Created++
 				continue
@@ -235,7 +289,6 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		nextEnabled := bp.Enabled
 		nextPriority := bp.Priority
 		if nextPriority == 0 {
-			// Sentinel from opensubtitlescom-only section: preserve current enabled/priority.
 			if exists {
 				nextEnabled = prev.Enabled != 0
 				nextPriority = int(prev.Priority)
@@ -247,7 +300,6 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 
 		settingsToSave, osEffectiveAPIKey := overlayProviderSettings(bp.Kind, prev.SettingsJson, exists, bp.OpenSubtitlesPatch)
 
-		// Warn about missing OpenSubtitles API key ONLY after merging existing Telecine credentials.
 		if bp.Kind == subtitle.ProviderKindOpenSubtitles && nextEnabled && strings.TrimSpace(osEffectiveAPIKey) == "" {
 			report.MaskedSecretFields = append(report.MaskedSecretFields, MaskedCredentialProvider{
 				Kind:           "subtitle_provider",
@@ -307,6 +359,8 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				nextCfg.DefaultMovieProfileID = 0
 			} else if mapped, ok := profileIDMap[snap.Settings.DefaultMovieProfile]; ok {
 				nextCfg.DefaultMovieProfileID = mapped
+			} else {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("Could not map Bazarr default movie profile ID %d (include bazarr.db alongside config.yaml to migrate language profiles).", snap.Settings.DefaultMovieProfile))
 			}
 		}
 		if snap.Settings.DefaultSeriesProfileSet {
@@ -314,6 +368,8 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				nextCfg.DefaultSeriesProfileID = 0
 			} else if mapped, ok := profileIDMap[snap.Settings.DefaultSeriesProfile]; ok {
 				nextCfg.DefaultSeriesProfileID = mapped
+			} else {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("Could not map Bazarr default series profile ID %d (include bazarr.db alongside config.yaml to migrate language profiles).", snap.Settings.DefaultSeriesProfile))
 			}
 		}
 		if nextCfg == currentCfg {
@@ -326,6 +382,11 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 			}
 			report.Counts.Settings.Updated = 1
 		}
+	}
+
+	// Early return for settings/provider-only imports so we don't scan the full library unnecessarily.
+	if len(snap.MovieAssignments) == 0 && len(snap.SeriesAssignments) == 0 && len(snap.Blocklist) == 0 && len(snap.History) == 0 {
+		return report, nil
 	}
 
 	// Build Telecine movie/series/episode lookup indexes.
@@ -415,27 +476,38 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		report.Counts.SeriesAssignments.Updated++
 	}
 
-	// Helper for episode lookup by (telecineSeriesID, season, episode).
+	// Helper for episode lookup by (telecineSeriesID, season, episode) propagating non-ErrNoRows errors.
 	epCache := make(map[string]int64)
-	lookupEpisodeID := func(seriesID int64, season, episode int) (int64, bool) {
+	lookupEpisodeID := func(seriesID int64, season, episode int) (int64, bool, error) {
 		key := fmt.Sprintf("%d:%d:%d", seriesID, season, episode)
 		if id, ok := epCache[key]; ok {
-			return id, id > 0
+			return id, id > 0, nil
 		}
 		ep, err := st.ReadQueries().GetEpisodeBySeriesSeasonEpisode(ctx, sqlc.GetEpisodeBySeriesSeasonEpisodeParams{
 			SeriesID:      seriesID,
 			SeasonNumber:  int64(season),
 			EpisodeNumber: int64(episode),
 		})
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			epCache[key] = 0
-			return 0, false
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, fmt.Errorf("lookup episode S%02dE%02d for series %d: %w", season, episode, seriesID, err)
 		}
 		epCache[key] = ep.ID
-		return ep.ID, true
+		return ep.ID, true, nil
 	}
 
-	// 6. Subtitle Blocklist (propagates membership & insert errors cleanly)
+	// 6. Subtitle Blocklist (deduplicates within preview AND checks destination DB)
+	type blocklistKey struct {
+		mediaType     string
+		targetID      int64
+		provider      string
+		providerSubID string
+	}
+	seenBlocklist := make(map[blocklistKey]struct{}, len(snap.Blocklist))
+
 	for _, bl := range snap.Blocklist {
 		report.Counts.Blocklist.Total++
 		if bl.Provider == "" || bl.ProviderSubID == "" {
@@ -449,6 +521,11 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				report.Counts.Blocklist.Skipped++
 				continue
 			}
+			bk := blocklistKey{mediaType: "movie", targetID: m.ID, provider: bl.Provider, providerSubID: bl.ProviderSubID}
+			if _, dup := seenBlocklist[bk]; dup {
+				report.Counts.Blocklist.Unchanged++
+				continue
+			}
 			cnt, err := st.ReadQueries().IsSubtitleBlocklistedForMovie(ctx, sqlc.IsSubtitleBlocklistedForMovieParams{
 				MovieID:       sql.NullInt64{Int64: m.ID, Valid: true},
 				Provider:      bl.Provider,
@@ -458,6 +535,7 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				return report, fmt.Errorf("check movie subtitle blocklist: %w", err)
 			}
 			if cnt > 0 {
+				seenBlocklist[bk] = struct{}{}
 				report.Counts.Blocklist.Unchanged++
 				continue
 			}
@@ -473,6 +551,7 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 					return report, fmt.Errorf("insert movie subtitle blocklist: %w", err)
 				}
 			}
+			seenBlocklist[bk] = struct{}{}
 			report.Counts.Blocklist.Created++
 		} else {
 			ser, found := lookupSeries(seriesByTVDB, seriesByIMDb, bl.TVDBID, bl.IMDbID)
@@ -480,9 +559,17 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				report.Counts.Blocklist.Skipped++
 				continue
 			}
-			epID, ok := lookupEpisodeID(ser.ID, bl.SeasonNumber, bl.EpisodeNumber)
+			epID, ok, err := lookupEpisodeID(ser.ID, bl.SeasonNumber, bl.EpisodeNumber)
+			if err != nil {
+				return report, err
+			}
 			if !ok {
 				report.Counts.Blocklist.Skipped++
+				continue
+			}
+			bk := blocklistKey{mediaType: "series", targetID: epID, provider: bl.Provider, providerSubID: bl.ProviderSubID}
+			if _, dup := seenBlocklist[bk]; dup {
+				report.Counts.Blocklist.Unchanged++
 				continue
 			}
 			cnt, err := st.ReadQueries().IsSubtitleBlocklistedForEpisode(ctx, sqlc.IsSubtitleBlocklistedForEpisodeParams{
@@ -494,6 +581,7 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				return report, fmt.Errorf("check episode subtitle blocklist: %w", err)
 			}
 			if cnt > 0 {
+				seenBlocklist[bk] = struct{}{}
 				report.Counts.Blocklist.Unchanged++
 				continue
 			}
@@ -509,11 +597,12 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 					return report, fmt.Errorf("insert episode subtitle blocklist: %w", err)
 				}
 			}
+			seenBlocklist[bk] = struct{}{}
 			report.Counts.Blocklist.Created++
 		}
 	}
 
-	// 7. Subtitle History (loads complete target history with checked paging & full structured key)
+	// 7. Subtitle History (loads complete target history; keeps unmatched source media out of zero-ID bucket)
 	if len(snap.History) > 0 {
 		seenHist, err := loadAllHistoryKeys(ctx, st)
 		if err != nil {
@@ -522,18 +611,37 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		for _, h := range snap.History {
 			report.Counts.History.Total++
 			var movieID, seriesID, episodeID sql.NullInt64
+			var unmatchedRef string
 			if h.MediaType == "movie" {
 				if m, ok := lookupMovie(movieByTMDB, movieByIMDb, h.TMDBID, h.IMDbID); ok {
 					movieID = sql.NullInt64{Int64: m.ID, Valid: true}
+				} else if h.TMDBID > 0 || h.IMDbID != "" {
+					unmatchedRef = fmt.Sprintf("movie:%d:%s", h.TMDBID, strings.ToLower(strings.TrimSpace(h.IMDbID)))
 				}
-			} else if ser, ok := lookupSeries(seriesByTVDB, seriesByIMDb, h.TVDBID, h.IMDbID); ok {
-				seriesID = sql.NullInt64{Int64: ser.ID, Valid: true}
-				if epID, okEp := lookupEpisodeID(ser.ID, h.SeasonNumber, h.EpisodeNumber); okEp {
-					episodeID = sql.NullInt64{Int64: epID, Valid: true}
+			} else {
+				if ser, ok := lookupSeries(seriesByTVDB, seriesByIMDb, h.TVDBID, h.IMDbID); ok {
+					seriesID = sql.NullInt64{Int64: ser.ID, Valid: true}
+					epID, okEp, err := lookupEpisodeID(ser.ID, h.SeasonNumber, h.EpisodeNumber)
+					if err != nil {
+						return report, err
+					}
+					if okEp {
+						episodeID = sql.NullInt64{Int64: epID, Valid: true}
+					} else {
+						unmatchedRef = fmt.Sprintf("ep:%d:s%de%d", ser.ID, h.SeasonNumber, h.EpisodeNumber)
+					}
+				} else if h.TVDBID > 0 || h.IMDbID != "" {
+					unmatchedRef = fmt.Sprintf("series:%d:%s:s%de%d", h.TVDBID, strings.ToLower(strings.TrimSpace(h.IMDbID)), h.SeasonNumber, h.EpisodeNumber)
 				}
 			}
 
 			tsStr := formatTimestampCanonical(h.Timestamp)
+			desc := h.Description
+			// For unmatched media with empty path/description, attach the source ref so distinct
+			// unmatched media events don't collapse into a shared zero-ID dedupe bucket across runs.
+			if unmatchedRef != "" && h.SubtitlePath == "" && desc == "" {
+				desc = "[" + unmatchedRef + "]"
+			}
 			key := historyDedupeKey(
 				h.MediaType,
 				movieID.Int64,
@@ -545,12 +653,27 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				h.Forced,
 				h.HI,
 				h.SubtitlePath,
-				h.Description,
+				desc,
 				tsStr,
+				unmatchedRef,
 			)
+			// Also check DB-loaded key (which has empty unmatchedRef) so reruns remain idempotent!
+			dbKey := key
+			dbKey.unmatchedRef = ""
 			if _, dup := seenHist[key]; dup {
 				report.Counts.History.Unchanged++
 				continue
+			}
+			if unmatchedRef == "" {
+				if _, dup := seenHist[dbKey]; dup {
+					report.Counts.History.Unchanged++
+					continue
+				}
+			} else if h.SubtitlePath != "" || desc != "" {
+				if _, dup := seenHist[dbKey]; dup {
+					report.Counts.History.Unchanged++
+					continue
+				}
 			}
 			if !dryRun {
 				if _, err := st.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
@@ -565,7 +688,7 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 					Hi:           boolToInt64(h.HI),
 					Score:        h.Score,
 					SubtitlePath: h.SubtitlePath,
-					Description:  h.Description,
+					Description:  desc,
 					CreatedAt:    tsStr,
 				}); err != nil {
 					return report, fmt.Errorf("insert subtitle history: %w", err)
@@ -643,6 +766,7 @@ type historyKey struct {
 	subtitlePath string
 	description  string
 	createdAt    string
+	unmatchedRef string
 }
 
 func historyDedupeKey(
@@ -650,7 +774,7 @@ func historyDedupeKey(
 	movieID, seriesID, episodeID int64,
 	action, provider, lang string,
 	forced, hi bool,
-	subPath, desc, ts string,
+	subPath, desc, ts, unmatchedRef string,
 ) historyKey {
 	return historyKey{
 		mediaType:    mediaType,
@@ -665,6 +789,7 @@ func historyDedupeKey(
 		subtitlePath: subPath,
 		description:  desc,
 		createdAt:    ts,
+		unmatchedRef: unmatchedRef,
 	}
 }
 
@@ -694,6 +819,7 @@ func loadAllHistoryKeys(ctx context.Context, st *store.Store) (map[historyKey]st
 				r.SubtitlePath,
 				r.Description,
 				r.CreatedAt,
+				"",
 			)
 			seen[k] = struct{}{}
 		}

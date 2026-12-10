@@ -113,7 +113,7 @@ type bazarrYAMLConfig struct {
 func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bool) (*Snapshot, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return nil, fmt.Errorf("open bazarr backup zip: %w", err)
+		return nil, fmt.Errorf("%w: open bazarr backup zip: %w", ErrInvalidInput, err)
 	}
 	defer func() { _ = zr.Close() }()
 
@@ -133,14 +133,14 @@ func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bo
 		}
 		cleanName := filepath.Clean(f.Name)
 		if strings.HasPrefix(cleanName, "..") || filepath.IsAbs(cleanName) || strings.Contains(cleanName, string(filepath.Separator)+"..") {
-			return nil, fmt.Errorf("unsafe path in bazarr backup zip: %q", f.Name)
+			return nil, fmt.Errorf("%w: unsafe path in bazarr backup zip: %q", ErrInvalidInput, f.Name)
 		}
 		baseLower := strings.ToLower(filepath.Base(cleanName))
 		switch {
 		case baseLower == "bazarr.db":
 			exactDBCount++
 			if exactDBCount > 1 {
-				return nil, fmt.Errorf("bazarr backup zip contains duplicate bazarr.db entries")
+				return nil, fmt.Errorf("%w: bazarr backup zip contains duplicate bazarr.db entries", ErrInvalidInput)
 			}
 			exactDBEntry = f
 		case strings.HasSuffix(baseLower, ".db"):
@@ -151,7 +151,7 @@ func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bo
 		case baseLower == "config.yaml" || baseLower == "config.yml":
 			yamlCount++
 			if yamlCount > 1 {
-				return nil, fmt.Errorf("bazarr backup zip contains duplicate config.yaml entries")
+				return nil, fmt.Errorf("%w: bazarr backup zip contains duplicate config.yaml entries", ErrInvalidInput)
 			}
 			yamlEntry = f
 		}
@@ -160,13 +160,13 @@ func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bo
 	selectedDB := exactDBEntry
 	if selectedDB == nil {
 		if otherDBCount > 1 {
-			return nil, fmt.Errorf("bazarr backup zip contains multiple ambiguous .db files")
+			return nil, fmt.Errorf("%w: bazarr backup zip contains multiple ambiguous .db files", ErrInvalidInput)
 		}
 		selectedDB = otherDBEntry
 	}
 
 	if selectedDB == nil && yamlEntry == nil {
-		return nil, errors.New("bazarr backup zip contains neither bazarr.db nor config.yaml")
+		return nil, fmt.Errorf("%w: bazarr backup zip contains neither bazarr.db nor config.yaml", ErrInvalidInput)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "telecine-bazarr-import-*")
@@ -273,7 +273,7 @@ func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []by
 
 	if strings.TrimSpace(dbPath) == "" {
 		if !hasRecognizedYAML {
-			return nil, errors.New("config.yaml contains no recognized Bazarr settings")
+			return nil, fmt.Errorf("%w: config.yaml contains no recognized Bazarr settings", ErrInvalidInput)
 		}
 		return snap, nil
 	}
@@ -304,7 +304,7 @@ func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []by
 		}
 	}
 	if !hasBazarrTable {
-		return nil, errors.New("SQLite file does not contain any recognized Bazarr tables")
+		return nil, fmt.Errorf("%w: SQLite file does not contain any recognized Bazarr tables", ErrInvalidInput)
 	}
 
 	if err := loadBazarrProfilesSQLite(ctx, db, snap); err != nil {
@@ -338,7 +338,7 @@ func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []by
 func applyBazarrYAML(snap *Snapshot, yamlBytes []byte) (bool, error) {
 	var cfg bazarrYAMLConfig
 	if err := yaml.Unmarshal(yamlBytes, &cfg); err != nil {
-		return false, fmt.Errorf("parse bazarr config.yaml: %w", err)
+		return false, fmt.Errorf("%w: parse bazarr config.yaml: %w", ErrInvalidInput, err)
 	}
 
 	if cfg.General == nil && cfg.OpenSubtitlesCom == nil {
@@ -918,8 +918,8 @@ func loadBazarrHistorySQLite(
 	return nil
 }
 
-// normalizeBazarrHistoryScore converts Bazarr raw scores to Telecine's 0..100 scale.
-// Bazarr v1.6.2 computes score * 100 / score_out_of (default max: 120 for movies, 360 for episodes).
+// normalizeBazarrHistoryScore converts Bazarr raw scores to Telecine's 0..100 scale,
+// preserving fractional percentages to two decimal places (e.g. 325/360 -> 90.28).
 func normalizeBazarrHistoryScore(score, scoreOutOf sql.NullFloat64, legacyMax float64) float64 {
 	if !score.Valid || score.Float64 <= 0 {
 		return 0
@@ -930,10 +930,9 @@ func normalizeBazarrHistoryScore(score, scoreOutOf sql.NullFloat64, legacyMax fl
 	} else if score.Float64 > 100 && legacyMax > 0 {
 		denom = legacyMax
 	} else {
-		// Older schemas without score_out_of where score is already <= 100: treat as 0..100 percentage.
 		return math.Round(score.Float64*100) / 100
 	}
-	pct := math.Round((score.Float64 * 100.0) / denom)
+	pct := math.Round(((score.Float64*100.0)/denom)*100) / 100
 	if pct < 0 {
 		return 0
 	}

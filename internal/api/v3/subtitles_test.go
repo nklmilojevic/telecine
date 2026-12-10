@@ -214,4 +214,26 @@ func TestBazarrMigrationEndpoint(t *testing.T) {
 	if gotCfg.MinScoreEpisode != 78 || gotCfg.MinScoreMovie != 72 {
 		t.Fatalf("expected imported scores 72/78, got %+v", gotCfg)
 	}
+
+	// Unrelated ZIP (no bazarr.db or config.yaml) must return HTTP 400 (not 500).
+	var badZip bytes.Buffer
+	bzw := zip.NewWriter(&badZip)
+	bf, _ := bzw.Create("readme.txt")
+	_, _ = bf.Write([]byte("not a bazarr backup"))
+	_ = bzw.Close()
+
+	var badBody bytes.Buffer
+	bmw := multipart.NewWriter(&badBody)
+	bfw, _ := bmw.CreateFormFile("file", "unrelated.zip")
+	_, _ = bfw.Write(badZip.Bytes())
+	_ = bmw.Close()
+
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v3/migration/bazarr", &badBody)
+	badReq.Header.Set("X-Api-Key", cfg.APIKey)
+	badReq.Header.Set("Content-Type", bmw.FormDataContentType())
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for unrelated zip, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
 }

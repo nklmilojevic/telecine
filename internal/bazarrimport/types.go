@@ -2,6 +2,7 @@ package bazarrimport
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -12,6 +13,9 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
+
+// ErrInvalidInput marks caller-supplied Bazarr backup, URL, or option errors (mapped to HTTP 400).
+var ErrInvalidInput = errors.New("invalid bazarr migration input")
 
 // Options configures a Bazarr migration import run.
 type Options struct {

@@ -826,8 +826,8 @@ export interface BazarrMigrationReport {
 		blocklist: MigrationEntityCounts;
 		history: MigrationEntityCounts;
 	};
-	skippedProviders: SkippedProvider[];
-	maskedSecretFields: MaskedSecretProvider[];
+	skippedProviders: SkippedProvider[] | null;
+	maskedSecretFields: MaskedSecretProvider[] | null;
 	warnings?: string[];
 }
 

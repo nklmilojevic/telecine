@@ -43,8 +43,9 @@ type Service struct {
 	logger     *slog.Logger
 	publish    EventPublisher
 
-	mu        sync.Mutex
-	providers map[ProviderKind]cachedProvider
+	mu         sync.Mutex
+	cacheEpoch uint64
+	providers  map[ProviderKind]cachedProvider
 }
 
 // NewService constructs a subtitle Service backed by st.
@@ -67,6 +68,7 @@ func NewService(st *store.Store, httpClient *http.Client, logger *slog.Logger, p
 // ResetProviderCache clears cached provider clients so newly migrated credentials take effect immediately.
 func (s *Service) ResetProviderCache() {
 	s.mu.Lock()
+	s.cacheEpoch++
 	clear(s.providers)
 	s.mu.Unlock()
 }
@@ -323,6 +325,7 @@ func (s *Service) UpdateProvider(ctx context.Context, kind ProviderKind, enabled
 	}
 
 	s.mu.Lock()
+	s.cacheEpoch++
 	delete(s.providers, kind)
 	s.mu.Unlock()
 
@@ -1304,6 +1307,7 @@ func (s *Service) getProviderInstance(ctx context.Context, kind ProviderKind) (P
 func (s *Service) getOrBuildProvider(kind ProviderKind, raw json.RawMessage) (Provider, error) {
 	fingerprint := strings.TrimSpace(string(raw))
 	s.mu.Lock()
+	epoch := s.cacheEpoch
 	if existing, ok := s.providers[kind]; ok && existing.settingsJSON == fingerprint {
 		s.mu.Unlock()
 		return existing.provider, nil
@@ -1315,10 +1319,9 @@ func (s *Service) getOrBuildProvider(kind ProviderKind, raw json.RawMessage) (Pr
 		return nil, err
 	}
 
-	// Only cache if the slot is empty or still matches the same settings fingerprint;
-	// never overwrite a newer client built for updated settings.
+	// Replace any stale cached entry only if no invalidation occurred while building.
 	s.mu.Lock()
-	if cur, ok := s.providers[kind]; !ok || cur.settingsJSON == fingerprint {
+	if s.cacheEpoch == epoch {
 		s.providers[kind] = cachedProvider{settingsJSON: fingerprint, provider: prov}
 	}
 	s.mu.Unlock()

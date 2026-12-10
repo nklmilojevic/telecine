@@ -138,14 +138,14 @@ CREATE TABLE table_history (
 	if err != nil {
 		t.Fatalf("insert episode blacklist: %v", err)
 	}
-	// Realistic Bazarr v1.6.2 scores (108/120 = 90%, 324/360 = 90%)
+	// Realistic Bazarr v1.6.2 scores (108/120 = 90%, 325/360 = 90.28% fractional!)
 	_, err = db.Exec(`INSERT INTO table_history_movie (id, radarrId, action, provider, language, score, score_out_of, subtitles_path, description, timestamp) VALUES
 		(1, 10, 1, 'opensubtitlescom', 'en', 108, 120, '/media/Movies/Arrival (2016)/Arrival.en.srt', 'Downloaded English subtitles', '2026-01-17 08:30:00.123456')`)
 	if err != nil {
 		t.Fatalf("insert movie history: %v", err)
 	}
 	_, err = db.Exec(`INSERT INTO table_history (id, sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, score_out_of, subtitles_path, description, timestamp) VALUES
-		(1, 20, 201, 5, 'gestdown', 'sr:hi', 324, 360, '/media/TV/Severance/S01E01.sr.hi.srt', 'Synced Serbian HI subtitles', '2026-01-18 09:45:00')`)
+		(1, 20, 201, 5, 'gestdown', 'sr:hi', 325, 360, '/media/TV/Severance/S01E01.sr.hi.srt', 'Synced Serbian HI subtitles', '2026-01-18 09:45:00')`)
 	if err != nil {
 		t.Fatalf("insert episode history: %v", err)
 	}
@@ -348,17 +348,22 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 		t.Fatalf("expected quote-aware MustContain, got %+v", profs[0].MustContain)
 	}
 
-	// Verify history score normalized to 90% and action 5 mapped to "synced"!
+	// Verify history score preserves fractional percentages (90% movie, 90.28% series) and action 5 -> "synced"!
 	histRows, totalHist, err := subSvc.ListHistory(ctx, 1, 10)
 	if err != nil || totalHist != 2 {
 		t.Fatalf("expected 2 history rows, got total=%d err=%v", totalHist, err)
 	}
 	for _, h := range histRows {
-		if h.Score != 90 {
-			t.Fatalf("expected normalized score 90, got %v for %+v", h.Score, h)
+		if h.MediaType == "movie" && h.Score != 90 {
+			t.Fatalf("expected movie score 90, got %v for %+v", h.Score, h)
 		}
-		if h.MediaType == "series" && h.Action != "synced" {
-			t.Fatalf("expected action 5 -> synced, got %q", h.Action)
+		if h.MediaType == "series" {
+			if h.Score != 90.28 {
+				t.Fatalf("expected fractional series score 90.28, got %v", h.Score)
+			}
+			if h.Action != "synced" {
+				t.Fatalf("expected action 5 -> synced, got %q", h.Action)
+			}
 		}
 	}
 
@@ -554,15 +559,16 @@ func TestLiveAPISecurityPaginationAndSubzeroArray(t *testing.T) {
 				},
 			})
 		case "/api/movies":
+			// Bazarr v1.6.2 returns imdbId and radarrId (not tmdbId).
 			start, _ := strconv.Atoi(r.URL.Query().Get("start"))
 			if start == 0 {
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"data":  []map[string]any{{"tmdbId": 100, "title": "Movie 1", "profileId": 1}},
+					"data":  []map[string]any{{"radarrId": 1, "imdbId": "tt2543164", "title": "Arrival", "profileId": 1}},
 					"total": 2,
 				})
 			} else {
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"data":  []map[string]any{{"tmdbId": 200, "title": "Movie 2", "profileId": 1}},
+					"data":  []map[string]any{{"radarrId": 2, "imdbId": "tt1160419", "title": "Dune", "profileId": 1}},
 					"total": 2,
 				})
 			}
@@ -601,6 +607,39 @@ func TestLiveAPISecurityPaginationAndSubzeroArray(t *testing.T) {
 		t.Fatal("expected error on HTML login page response")
 	}
 
+	// URL with query or fragment must be rejected!
+	if _, err := Import(ctx, Options{
+		FromURL:     srv.URL + "?foo=bar",
+		FromAPIKey:  "bazarr-secret",
+		HTTPClient:  srv.Client(),
+		TargetStore: st,
+	}); err == nil {
+		t.Fatal("expected error for URL with query string")
+	}
+	if _, err := Import(ctx, Options{
+		FromURL:     srv.URL + "#frag",
+		FromAPIKey:  "bazarr-secret",
+		HTTPClient:  srv.Client(),
+		TargetStore: st,
+	}); err == nil {
+		t.Fatal("expected error for URL with fragment")
+	}
+
+	// Seed a movie matched by IMDb ID to verify live movie profile assignment!
+	qp, _ := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD-1080p", UpgradeAllowed: 1, Cutoff: 4, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	seededMovie, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 329865, ImdbID: "tt2543164", Title: "Arrival", OriginalTitle: "Arrival",
+		SortTitle: "arrival", CleanTitle: "arrival", Year: 2016, Status: "released",
+		MinimumAvailability: "released", Monitored: 1, Path: "/media/Arrival", RootFolderPath: "/media",
+		QualityProfileID: qp.ID, OriginalLanguageID: 1, GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`,
+		AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// URL with reverse-proxy userinfo must be sanitized in Report.Source!
 	urlWithCreds := strings.Replace(srv.URL, "http://", "http://proxyuser:proxypass@", 1)
 	rep, err := Import(ctx, Options{
@@ -615,8 +654,12 @@ func TestLiveAPISecurityPaginationAndSubzeroArray(t *testing.T) {
 	if strings.Contains(rep.Source, "proxyuser") || strings.Contains(rep.Source, "proxypass") {
 		t.Fatalf("credentials leaked into Report.Source: %q", rep.Source)
 	}
-	if rep.Counts.MovieAssignments.Total != 2 {
-		t.Fatalf("expected multi-page movie pagination total=2, got %d", rep.Counts.MovieAssignments.Total)
+	if rep.Counts.MovieAssignments.Total != 2 || rep.Counts.MovieAssignments.Updated != 1 {
+		t.Fatalf("expected multi-page movie pagination total=2 updated=1, got %+v", rep.Counts.MovieAssignments)
+	}
+	updatedMovie, _ := st.ReadQueries().GetMovie(ctx, seededMovie.ID)
+	if !updatedMovie.SubtitleProfileID.Valid || updatedMovie.SubtitleProfileID.Int64 <= 0 {
+		t.Fatalf("expected live movie IMDb match to assign subtitle profile, got %+v", updatedMovie.SubtitleProfileID)
 	}
 	subSvc := subtitle.NewService(st, nil, nil, nil)
 	cfg, _ := subSvc.GetSettings(ctx)
@@ -646,5 +689,127 @@ func TestActionMappingAndDeterministicTimestamps(t *testing.T) {
 	ts2, ok2 := parseBazarrTimestamp("not-a-timestamp")
 	if ok1 || ok2 || !ts1.IsZero() || !ts2.IsZero() {
 		t.Fatalf("expected deterministic zero timestamps on invalid input, got %v/%v %v/%v", ts1, ok1, ts2, ok2)
+	}
+}
+
+func TestSameSourceAndTargetDBRejected(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bazarr.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Exec(`CREATE TABLE table_languages_profiles (profileId INTEGER PRIMARY KEY, name TEXT NOT NULL, cutoff INTEGER, items TEXT NOT NULL, mustContain TEXT, mustNotContain TEXT)`)
+	_ = db.Close()
+
+	_, err = Import(context.Background(), Options{
+		FromDB:   dbPath,
+		TargetDB: dbPath,
+	})
+	if err == nil || !strings.Contains(err.Error(), "same file") {
+		t.Fatalf("expected same file error, got %v", err)
+	}
+}
+
+func TestConfigOnlyDefaultProfileWarning(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	yamlPath := filepath.Join(dir, "config.yaml")
+	_ = os.WriteFile(yamlPath, []byte(`
+general:
+  movie_default_enabled: true
+  movie_default_profile: 99
+  serie_default_enabled: true
+  serie_default_profile: 88
+`), 0o600)
+
+	rep, err := Import(ctx, Options{ConfigYAML: yamlPath, TargetStore: st})
+	if err != nil {
+		t.Fatalf("config-only import failed: %v", err)
+	}
+	if len(rep.Warnings) < 2 {
+		t.Fatalf("expected warnings for unmapped default movie & series profiles, got %+v", rep.Warnings)
+	}
+}
+
+func TestDryRunExistingWALTargetSnapshotAndDuplicateBlocklist(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	targetDB := filepath.Join(dir, "telecine.db")
+
+	// Open a live WAL-mode Telecine store and insert a movie + existing profile.
+	// Keep the store open so WAL frames stay active while dry-run snapshots via VACUUM INTO.
+	liveStore, err := store.Open(ctx, targetDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = liveStore.Close() }()
+
+	qp, err := liveStore.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD-1080p", UpgradeAllowed: 1, Cutoff: 4, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	movie, err := liveStore.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 157336, ImdbID: "tt0816692", Title: "Interstellar", OriginalTitle: "Interstellar",
+		SortTitle: "interstellar", CleanTitle: "interstellar", Year: 2014, Status: "released",
+		MinimumAvailability: "released", Monitored: 1, Path: "/media/Interstellar", RootFolderPath: "/media",
+		QualityProfileID: qp.ID, OriginalLanguageID: 1, GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`,
+		AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a Bazarr DB containing duplicate movie blocklist entries for the same subs_id.
+	bazarrDB := filepath.Join(dir, "bazarr.db")
+	bdb, err := sql.Open("sqlite", bazarrDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = bdb.Exec(`
+		CREATE TABLE table_languages_profiles (profileId INTEGER PRIMARY KEY, name TEXT NOT NULL, cutoff INTEGER, items TEXT NOT NULL, mustContain TEXT, mustNotContain TEXT);
+		CREATE TABLE table_movies (radarrId INTEGER PRIMARY KEY, tmdbId TEXT, imdbId TEXT, title TEXT, profileId INTEGER);
+		CREATE TABLE table_blacklist_movie (id INTEGER PRIMARY KEY, radarr_id INTEGER, provider TEXT, subs_id TEXT, language TEXT, timestamp INTEGER);
+		INSERT INTO table_languages_profiles VALUES (1, 'English + Serbian', 1, '[{"id":1,"language":"en","hi":"False","forced":"False"}]', '[]', '[]');
+		INSERT INTO table_movies VALUES (10, '157336', 'tt0816692', 'Interstellar', 1);
+		INSERT INTO table_blacklist_movie VALUES (1, 10, 'opensubtitlescom', 'dup-sub-1', 'en', 1735689600);
+		INSERT INTO table_blacklist_movie VALUES (2, 10, 'opensubtitlescom', 'dup-sub-1', 'en', 1735689601);
+	`)
+	_ = bdb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run against targetDB path (not TargetStore) to exercise openDryRunTargetStore + VACUUM INTO.
+	rep, err := Import(ctx, Options{
+		FromDB:   bazarrDB,
+		TargetDB: targetDB,
+		DryRun:   true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run against live WAL target DB failed: %v", err)
+	}
+	if rep.Counts.MovieAssignments.Updated != 1 {
+		t.Fatalf("expected WAL snapshot to see seeded movie (updated=1), got %+v", rep.Counts.MovieAssignments)
+	}
+	if rep.Counts.Blocklist.Created != 1 || rep.Counts.Blocklist.Unchanged != 1 {
+		t.Fatalf("expected duplicate blocklist rows deduplicated in dry-run (created=1, unchanged=1), got %+v", rep.Counts.Blocklist)
+	}
+
+	// Confirm the live target DB was NOT mutated by dry-run!
+	afterMovie, err := liveStore.ReadQueries().GetMovie(ctx, movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterMovie.SubtitleProfileID.Valid {
+		t.Fatalf("dry-run mutated live target DB movie subtitle profile: %+v", afterMovie.SubtitleProfileID)
 	}
 }

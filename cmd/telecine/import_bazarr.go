@@ -74,7 +74,7 @@ func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOpti
 	fs.StringVar(&opts.fromAPIKey, "from-api-key", "", "Live Bazarr API key")
 	fs.StringVar(&opts.telecineConfigPath, "config", "", "Path to Telecine config file")
 	fs.StringVar(&opts.dataDir, "data-dir", "", "Telecine data directory override")
-	fs.StringVar(&opts.telecineDBPath, "db", "", "Telecine SQLite DB path override")
+	fs.StringVar(&opts.telecineDBPath, "db-path", "", "Telecine SQLite DB path override")
 	fs.BoolVar(&opts.includeHistory, "include-history", true, "Import Bazarr subtitle history")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview migration without writing changes")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit JSON report")
@@ -89,7 +89,7 @@ func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOpti
 		switch f.Name {
 		case "data-dir":
 			opts.dataDirSet = true
-		case "db":
+		case "db-path":
 			opts.telecineDBPathSet = true
 		}
 	})
