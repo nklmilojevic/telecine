@@ -25,6 +25,8 @@ const (
 var (
 	// ErrDownloadNotReady indicates the download still contains partial markers or recently modified files.
 	ErrDownloadNotReady = errors.New("download is not ready for import")
+	// ErrSourceNotFound indicates the requested source path itself does not exist on disk.
+	ErrSourceNotFound = errors.New("source path not found")
 	// ErrNoVideoFiles indicates no recognized video files were found in the source path.
 	ErrNoVideoFiles = errors.New("no video files found")
 	// ErrSampleOnly indicates only sample video files were found.
@@ -145,6 +147,9 @@ func scanDownloadMedia(
 ) (DownloadScanResult, error) {
 	info, err := os.Stat(resolvedSource)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DownloadScanResult{}, fmt.Errorf("%w: stat source %q: %w", ErrSourceNotFound, resolvedSource, err)
+		}
 		return DownloadScanResult{}, fmt.Errorf("stat source %q: %w", resolvedSource, err)
 	}
 

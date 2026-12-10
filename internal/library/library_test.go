@@ -604,12 +604,14 @@ func TestMovieDeleteAndUpdateRestrictedToConfiguredRootFolders(t *testing.T) {
 		t.Fatalf("GetMovie: %v", err)
 	}
 
-	// UpdateMovie must reject RootFolderPath="/" + outside Path when root folders are configured.
+	volumeRoot := filepath.VolumeName(outsideDir) + string(filepath.Separator)
+
+	// UpdateMovie must reject volume root + outside Path when root folders are configured.
 	badRoot := *loaded
-	badRoot.RootFolderPath = "/"
+	badRoot.RootFolderPath = volumeRoot
 	badRoot.Path = outsideDir
 	if _, err := svc.UpdateMovie(ctx, badRoot); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
-		t.Fatalf("UpdateMovie with rootFolderPath='/' expected ErrPathOutsideAllowedRoot, got %v", err)
+		t.Fatalf("UpdateMovie with rootFolderPath=%q expected ErrPathOutsideAllowedRoot, got %v", volumeRoot, err)
 	}
 
 	// UpdateMovie must reject empty RootFolderPath + outside Path when root folders are configured.
@@ -620,9 +622,9 @@ func TestMovieDeleteAndUpdateRestrictedToConfiguredRootFolders(t *testing.T) {
 		t.Fatalf("UpdateMovie with empty rootFolderPath expected ErrPathOutsideAllowedRoot, got %v", err)
 	}
 
-	// Even if SQLite row already contains root_folder_path="/" and path=outsideDir,
+	// Even if SQLite row already contains volume root and path=outsideDir,
 	// DeleteMovie(DeleteFiles: true) must refuse deletion outside configured root folders.
-	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = '/', path = ? WHERE id = ?`, outsideDir, movieRow.ID); err != nil {
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = ?, path = ? WHERE id = ?`, volumeRoot, outsideDir, movieRow.ID); err != nil {
 		t.Fatalf("corrupt movie row: %v", err)
 	}
 	if err := svc.DeleteMovie(ctx, movieRow.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {

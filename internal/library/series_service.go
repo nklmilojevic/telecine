@@ -1231,15 +1231,15 @@ func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain
 }
 
 func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc.Series, ef sqlc.EpisodeFile) error {
-	targetPath := strings.TrimSpace(ef.Path)
-	if targetPath == "" && strings.TrimSpace(ef.RelativePath) != "" && strings.TrimSpace(series.Path) != "" {
-		rel := strings.TrimSpace(ef.RelativePath)
-		if hasDotDot(rel) || filepath.IsAbs(rel) {
+	targetPath := ef.Path
+	if (targetPath == "" || filepath.Clean(targetPath) == ".") && ef.RelativePath != "" && filepath.Clean(ef.RelativePath) != "." && series.Path != "" {
+		rel := filepath.FromSlash(ef.RelativePath)
+		if hasDotDot(ef.RelativePath) || filepath.IsAbs(rel) {
 			return fmt.Errorf("%w: unsafe episode relative path %q", importer.ErrPathTraversal, ef.RelativePath)
 		}
 		targetPath = filepath.Join(series.Path, rel)
 	}
-	if targetPath == "" {
+	if targetPath == "" || filepath.Clean(targetPath) == "." {
 		return nil
 	}
 	if hasDotDot(targetPath) {

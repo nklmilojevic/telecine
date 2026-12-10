@@ -1134,3 +1134,128 @@ func TestDeleteSeriesAndEpisodeFileRefuseInRootSymlinkLeaves(t *testing.T) {
 		t.Fatalf("symlink episode file unexpectedly removed: %v", err)
 	}
 }
+
+func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "tv")
+	seriesDir := filepath.Join(rootDir, "Space Show")
+	seasonDir := filepath.Join(seriesDir, "Season 01")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	series, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91050,
+		Title:            "Space Show",
+		CleanTitle:       "space show",
+		SortTitle:        "space show",
+		TitleSlug:        "space-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             seriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+
+	svc := library.NewSeriesService(st, nil)
+
+	// Case 1: Stored absolute Path with trailing space must delete the exact whitespace-named file
+	// and leave the trimmed sibling untouched.
+	epTrailingSpace := filepath.Join(seasonDir, "Space.Show.S01E01.mkv ")
+	epTrimmed1 := filepath.Join(seasonDir, "Space.Show.S01E01.mkv")
+	if err := os.WriteFile(epTrailingSpace, []byte("trailing-space"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(epTrimmed1, []byte("trimmed-keep-1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ef1, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      series.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", "Space.Show.S01E01.mkv "),
+		Path:          epTrailingSpace,
+		Size:          14,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile ef1: %v", err)
+	}
+	if err := svc.DeleteEpisodeFile(ctx, ef1.ID, true); err != nil {
+		t.Fatalf("DeleteEpisodeFile(ef1): %v", err)
+	}
+	if _, err := os.Lstat(epTrailingSpace); !os.IsNotExist(err) {
+		t.Fatalf("expected trailing-space file deleted, err=%v", err)
+	}
+	if got, err := os.ReadFile(epTrimmed1); err != nil || string(got) != "trimmed-keep-1" {
+		t.Fatalf("trimmed sibling 1 altered or deleted: got=%q err=%v", string(got), err)
+	}
+
+	// Case 2: Relative-only row with leading/trailing spaces must delete the exact file
+	// and leave the trimmed sibling untouched.
+	epRelSpace := filepath.Join(seasonDir, " Space.Show.S01E02.mkv ")
+	epTrimmed2 := filepath.Join(seasonDir, "Space.Show.S01E02.mkv")
+	if err := os.WriteFile(epRelSpace, []byte("rel-space"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(epTrimmed2, []byte("trimmed-keep-2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ef2, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      series.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", " Space.Show.S01E02.mkv "),
+		Path:          "",
+		Size:          9,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile ef2: %v", err)
+	}
+	if err := svc.DeleteEpisodeFile(ctx, ef2.ID, true); err != nil {
+		t.Fatalf("DeleteEpisodeFile(ef2): %v", err)
+	}
+	if _, err := os.Lstat(epRelSpace); !os.IsNotExist(err) {
+		t.Fatalf("expected whitespace relative-path file deleted, err=%v", err)
+	}
+	if got, err := os.ReadFile(epTrimmed2); err != nil || string(got) != "trimmed-keep-2" {
+		t.Fatalf("trimmed sibling 2 altered or deleted: got=%q err=%v", string(got), err)
+	}
+}

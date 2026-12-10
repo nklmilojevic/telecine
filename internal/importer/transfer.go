@@ -43,10 +43,11 @@ const (
 	TransferModeMove     TransferMode = "move"
 )
 
-// TransferHooks allows tests to inject link/rename behavior (e.g. deterministic EXDEV simulation).
+// TransferHooks allows tests to inject link/rename/remove behavior (e.g. deterministic EXDEV or unlink failure simulation).
 type TransferHooks struct {
 	Link   func(oldname, newname string) error
 	Rename func(oldpath, newpath string) error
+	Remove func(name string) error
 }
 
 func (h TransferHooks) linkFn() func(oldname, newname string) error {
@@ -61,6 +62,13 @@ func (h TransferHooks) renameFn() func(oldpath, newpath string) error {
 		return h.Rename
 	}
 	return os.Rename
+}
+
+func (h TransferHooks) removeFn() func(name string) error {
+	if h.Remove != nil {
+		return h.Remove
+	}
+	return os.Remove
 }
 
 // TransferResult summarizes the outcome of a TransferFile operation.
