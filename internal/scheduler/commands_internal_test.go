@@ -1001,6 +1001,39 @@ func TestEnqueueScanDoesNotReuseAnOlderOccupantBinding(t *testing.T) {
 	}
 }
 
+func TestEnqueueConcurrentPathScansShareAnActiveCommand(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	runner := NewCommandRunner(openInternalTestStore(t), NewEventBus())
+	runner.RegisterHandler(CommandDownloadedEpisodesScan, func(context.Context, domain.Command) (string, error) {
+		return "ok", nil
+	})
+	path := t.TempDir()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	keys := []string{"client-one", "client-two", "client-three", "client-four"}
+	commands := make([]domain.Command, len(keys))
+	errs := make([]error, len(keys))
+	for i, key := range keys {
+		wg.Go(func() {
+			<-start
+			commands[i], errs[i] = runner.Enqueue(ctx, EnqueueCommandRequest{
+				Name:             CommandDownloadedEpisodesScan,
+				DeduplicationKey: key,
+				Body:             DownloadedEpisodesScanBody{Path: path, ImportMode: "copy"},
+			})
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i, cmd := range commands {
+		if errs[i] != nil || cmd.ID == 0 || cmd.ID != commands[0].ID {
+			t.Fatalf("enqueue %d: id = %d, err = %v; want active command %d", i, cmd.ID, errs[i], commands[0].ID)
+		}
+	}
+}
+
 func TestValidateBoundScanTargetWithoutFileIdentity(t *testing.T) {
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -1011,7 +1044,7 @@ func TestValidateBoundScanTargetWithoutFileIdentity(t *testing.T) {
 	}
 	alias := filepath.Join(tmp, "alias")
 	if err := os.Symlink(tmp, alias); err != nil {
-		if runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) {
+		if symlinkPrivilegeNotHeld(err) {
 			t.Skipf("symlink creation requires privileges: %v", err)
 		}
 		t.Fatal(err)

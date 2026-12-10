@@ -400,10 +400,19 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); err != nil {
 		t.Fatalf("imports with known separate capacity should fit: %v", err)
 	}
-	unknown := errors.New("capacity identity unavailable")
-	svcBind.sameCapacityProvider = func(_, _ string) (bool, error) { return false, unknown }
-	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); !errors.Is(err, ErrInsufficientDiskSpace) || !errors.Is(err, unknown) {
-		t.Fatalf("unknown capacity relationship must block import, got %v", err)
+	svcBind.sameCapacityProvider = func(_, _ string) (bool, error) { return false, errors.New("capacity identity unavailable") }
+	const combined = 2 * epSize
+	for _, shortPath := range []string{"", s1Dir, s2Dir} {
+		svcBind.freeSpaceProvider = func(path string) (int64, error) {
+			if path == shortPath {
+				return combined - 1, nil
+			}
+			return combined, nil
+		}
+		err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil)
+		if shortPath == "" && err != nil || shortPath != "" && !errors.Is(err, ErrInsufficientDiskSpace) {
+			t.Fatalf("unknown capacity with shortfall at %q: %v", shortPath, err)
+		}
 	}
 }
 
@@ -613,9 +622,40 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 		return svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now)
 	}
 	persist()
-	if err := retry(); err == nil || !strings.Contains(err.Error(), "missing before transfer") {
-		t.Fatalf("retry with no source or destination: %v", err)
+	if err := retry(); err == nil || !strings.Contains(err.Error(), "restore the original subtitle") {
+		t.Fatalf("retry with no legacy source: %v", err)
 	}
+
+	t.Run("restore legacy source", func(t *testing.T) {
+		if err := os.WriteFile(destSub, []byte("library subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := retry(); err == nil || !strings.Contains(err.Error(), "restore the original subtitle") {
+			t.Fatalf("library subtitle alone must not retire a legacy move: %v", err)
+		}
+		if err := os.WriteFile(missingSub, []byte("restored subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		svc.freeSpaceProvider = func(string) (int64, error) { return 0, nil }
+		t.Cleanup(func() { svc.freeSpaceProvider = nil })
+		if err := retry(); !errors.Is(err, ErrInsufficientDiskSpace) {
+			t.Fatalf("retry with insufficient free space: %v", err)
+		}
+		pending, err := svc.loadTVPendingSidecars(ctx, 1, series.ID, item.DownloadID)
+		if err != nil || len(pending) != 1 || pending[0].MoveSourceSHA256 == "" {
+			t.Fatalf("restored source digest was not saved: %+v, %v", pending, err)
+		}
+		if got, err := os.ReadFile(destSub); err != nil || string(got) != "library subtitle" {
+			t.Fatalf("library subtitle = %q, %v", got, err)
+		}
+		svc.freeSpaceProvider = func(string) (int64, error) { return 1024, nil }
+		if err := retry(); err != nil {
+			t.Fatalf("retry with restored subtitle: %v", err)
+		}
+		if got, err := os.ReadFile(destSub); err != nil || string(got) != "restored subtitle" {
+			t.Fatalf("restored library subtitle = %q, %v", got, err)
+		}
+	})
 
 	if err := os.WriteFile(missingSub, []byte("new subtitle"), 0o644); err != nil {
 		t.Fatal(err)
@@ -809,7 +849,7 @@ func TestRound10SidecarTransferLongNamesSymlinkDestAndRecyclePreservation(t *tes
 }
 
 // Round-10 P1 (#1):
-// Enqueue must propagate non-ErrNoRows errors from getScanTargetForCommandTx instead of swallowing them.
+// Enqueue must propagate unexpected errors while reading the scan binding.
 func TestRound10EnqueuePropagatesScanBindingLookupFailure(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -831,8 +871,7 @@ func TestRound10EnqueuePropagatesScanBindingLookupFailure(t *testing.T) {
 		t.Fatalf("first enqueue: %v", err)
 	}
 
-	// Corrupt/drop command_scan_targets after scanTargetReady is cached so getScanTargetForCommandTx
-	// returns a real SQLite error on the next Enqueue conflict/dedup check.
+	// Drop command_scan_targets after initialization so reading the binding returns a SQLite error.
 	if _, err := st.WriterDB().ExecContext(ctx, `DROP TABLE command_scan_targets`); err != nil {
 		t.Fatalf("drop command_scan_targets: %v", err)
 	}

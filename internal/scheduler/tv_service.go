@@ -2026,44 +2026,19 @@ func (s *Service) validateTVImportFreeSpace(
 	}
 	mode := effectiveEpisodeTransferMode(reqMode, protocol, canMoveFiles, tvMM.hardlinkEnabled)
 
-	type destFSGroup struct {
-		probePath     string
-		requiredBytes int64
-	}
-	var groups []destFSGroup
-	addToGroup := func(probeTarget string, charge int64) error {
-		groupIdx := -1
-		for i := range groups {
-			if groups[i].probePath == probeTarget {
-				groupIdx = i
-				break
-			}
-			same, err := s.isSameCapacityFilesystem(groups[i].probePath, probeTarget)
-			if err != nil {
-				return fmt.Errorf("%w: cannot compare capacity of %q and %q: %w", ErrInsufficientDiskSpace, groups[i].probePath, probeTarget, err)
-			}
-			if same {
-				groupIdx = i
-				break
-			}
+	var probePaths []string
+	probeBytes := make(map[string]int64)
+	addCharge := func(probePath string, charge int64) {
+		if _, ok := probeBytes[probePath]; !ok {
+			probePaths = append(probePaths, probePath)
 		}
-		if groupIdx < 0 {
-			groups = append(groups, destFSGroup{
-				probePath:     probeTarget,
-				requiredBytes: charge,
-			})
-		} else {
-			groups[groupIdx].requiredBytes += charge
-		}
-		return nil
+		probeBytes[probePath] += charge
 	}
 
-	pendingCount := 0
 	for _, c := range candidates {
 		if c.AlreadyImported || len(c.Episodes) == 0 || isTVImportCandidateNoOp(series, seriesDir, naming, c) {
 			continue
 		}
-		pendingCount++
 
 		destPath := plannedEpisodeCandidateDest(series, seriesDir, naming, c)
 		destProbe := destPath
@@ -2123,9 +2098,7 @@ func (s *Service) validateTVImportFreeSpace(
 			}
 		}
 
-		if err := addToGroup(probeTarget, charge); err != nil {
-			return err
-		}
+		addCharge(probeTarget, charge)
 	}
 
 	for _, pe := range plannedSidecars {
@@ -2139,7 +2112,6 @@ func (s *Service) validateTVImportFreeSpace(
 		if serr != nil || !sinfo.Mode().IsRegular() {
 			continue
 		}
-		pendingCount++
 
 		probeTarget := resolveExistingAncestorOrClean(pe.DestPath)
 		sidecarMode := importer.TransferMode(pe.Mode)
@@ -2170,31 +2142,56 @@ func (s *Service) validateTVImportFreeSpace(
 		if chargesCopyBytes && sinfo.Size() > 0 {
 			charge = sinfo.Size()
 		}
-		if err := addToGroup(probeTarget, charge); err != nil {
-			return err
-		}
+		addCharge(probeTarget, charge)
 	}
 
-	if pendingCount == 0 {
-		return nil
+	type capacityProbe struct {
+		path  string
+		bytes int64
 	}
-	minFreeBytes := tvMM.minimumFreeSpaceWhenImporting * 1024 * 1024
-	if minFreeBytes < 0 {
-		minFreeBytes = 0
+	var groups []capacityProbe
+	var unknownCapacity bool
+groupPaths:
+	for _, probe := range probePaths {
+		for i := range groups {
+			same, err := s.isSameCapacityFilesystem(groups[i].path, probe)
+			if err != nil {
+				unknownCapacity = true
+				break groupPaths
+			}
+			if same {
+				groups[i].bytes += probeBytes[probe]
+				continue groupPaths
+			}
+		}
+		groups = append(groups, capacityProbe{probe, probeBytes[probe]})
 	}
-	for _, grp := range groups {
-		avail, err := s.measureAvailableSpaceForPath(grp.probePath)
+	if unknownCapacity {
+		// An unidentified volume (for example, an SMB share) may share capacity with any destination.
+		var totalBytes int64
+		for _, bytes := range probeBytes {
+			totalBytes += bytes
+		}
+		groups = groups[:0]
+		for _, probe := range probePaths {
+			groups = append(groups, capacityProbe{probe, totalBytes})
+		}
+	}
+	minFreeBytes := max(tvMM.minimumFreeSpaceWhenImporting*1024*1024, 0)
+	for _, group := range groups {
+		probe, requiredBytes := group.path, group.bytes
+		avail, err := s.measureAvailableSpaceForPath(probe)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
 		}
-		remaining := avail - grp.requiredBytes
+		remaining := avail - requiredBytes
 		if remaining < minFreeBytes {
 			return fmt.Errorf(
 				"%w: destination %q needs %d bytes (%d bytes media + %d bytes reserve), only %d bytes available",
 				ErrInsufficientDiskSpace,
-				grp.probePath,
-				grp.requiredBytes+minFreeBytes,
-				grp.requiredBytes,
+				probe,
+				requiredBytes+minFreeBytes,
+				requiredBytes,
 				minFreeBytes,
 				avail,
 			)
@@ -2935,18 +2932,8 @@ func (s *Service) planTVPendingSidecars(
 				DownloadDir: sidecars.DownloadDir,
 			}
 			if mode == importer.TransferModeMove {
-				entry.MoveSourceSHA256, err = regularSidecarSHA256(entry.SourcePath)
-				if err != nil {
-					return nil, fmt.Errorf("record pending move source %q: %w", entry.SourcePath, err)
-				}
-				if dest, destErr := ensureContainedNonSymlinkLeaf(resolvedSeriesDir, entry.DestPath); destErr == nil {
-					if digest, digestErr := regularSidecarSHA256(dest); digest == entry.MoveSourceSHA256 || (digestErr != nil && !errors.Is(digestErr, os.ErrNotExist)) {
-						// A matching or unverified prior destination cannot prove completion without a different file ID.
-						id := scanTargetFileIdentity(dest)
-						entry.PriorMatchingDestID = &id
-					}
-				} else {
-					entry.PriorMatchingDestID = new(string)
+				if err := entry.recordMoveSource(resolvedSeriesDir); err != nil {
+					return nil, err
 				}
 			}
 			planned = append(planned, entry)
@@ -2972,13 +2959,18 @@ func (s *Service) persistPlannedTVPendingSidecars(
 		return err
 	}
 	merged := make([]tvPendingSidecarEntry, 0, len(existing)+len(planned))
-	seen := make(map[string]struct{}, len(existing)+len(planned))
+	seen := make(map[string]int, len(existing)+len(planned))
 	addEntry := func(pe tvPendingSidecarEntry) {
 		key := filepath.Clean(pe.SourcePath) + "\x00" + filepath.Clean(pe.DestPath)
-		if _, dup := seen[key]; dup {
+		if i, dup := seen[key]; dup {
+			old := &merged[i]
+			if old.Mode == string(importer.TransferModeMove) && old.MoveSourceSHA256 == "" && pe.MoveSourceSHA256 != "" {
+				old.MoveSourceSHA256 = pe.MoveSourceSHA256
+				old.PriorMatchingDestID = pe.PriorMatchingDestID
+			}
 			return
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(merged)
 		merged = append(merged, pe)
 	}
 	for _, pe := range existing {
@@ -3152,6 +3144,9 @@ func (s *Service) retryPendingTVSidecars(
 						}
 						continue
 					}
+					if pe.Mode == string(importer.TransferModeMove) && pe.MoveSourceSHA256 == "" {
+						return fmt.Errorf("pending sidecar source %q missing before transfer to %q: legacy move has no source digest; restore the original subtitle from the download or a verified backup and retry", pe.SourcePath, sidecarDest)
+					}
 					return fmt.Errorf("pending sidecar source %q missing before transfer to %q", pe.SourcePath, sidecarDest)
 				}
 				return fmt.Errorf("stat pending sidecar source %q: %w", sidecarSrc, lstatErr)
@@ -3168,6 +3163,15 @@ func (s *Service) retryPendingTVSidecars(
 				sidecarMode = importer.TransferModeCopy
 			}
 			pe.SourcePath, pe.DestPath, pe.Mode = sidecarSrc, sidecarDest, string(sidecarMode)
+			if sidecarMode == importer.TransferModeMove && pe.MoveSourceSHA256 == "" {
+				if err := pe.recordMoveSource(entrySeriesDir); err != nil {
+					return err
+				}
+				remaining[0] = pe
+				if err := s.saveTVPendingSidecars(ctx, clientID, series.ID, item.DownloadID, remaining, now); err != nil {
+					return err
+				}
+			}
 			if err := s.validateTVImportFreeSpace(series, entrySeriesDir, settings.tvNaming, settings.tvMediaManagement, sidecarMode, item.Protocol, item.CanMoveFiles, nil, []tvPendingSidecarEntry{pe}); err != nil {
 				return err
 			}
@@ -3302,6 +3306,23 @@ func (s *Service) retryPendingTVSidecars(
 		}
 	}
 
+	return nil
+}
+
+func (pe *tvPendingSidecarEntry) recordMoveSource(seriesDir string) error {
+	digest, err := regularSidecarSHA256(pe.SourcePath)
+	if err != nil {
+		return fmt.Errorf("record pending move source %q: %w", pe.SourcePath, err)
+	}
+	pe.MoveSourceSHA256 = digest
+	dest, err := ensureContainedNonSymlinkLeaf(seriesDir, pe.DestPath)
+	if err != nil {
+		pe.PriorMatchingDestID = new(string)
+	} else if prior, err := regularSidecarSHA256(dest); prior == digest || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+		// A matching or unverified prior destination cannot prove completion without a different file ID.
+		id := scanTargetFileIdentity(dest)
+		pe.PriorMatchingDestID = &id
+	}
 	return nil
 }
 

@@ -528,7 +528,8 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 		}
 	}
 
-	if isScan && incomingPath != "" {
+	pathScan := isScan && incomingPath != ""
+	if pathScan {
 		if err := r.ensureScanTargetIndex(ctx); err != nil {
 			return domain.Command{}, err
 		}
@@ -544,52 +545,22 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 		out        domain.Command
 		createdNew bool
 	)
-	err = r.withWriteTx(ctx, func(tx *sql.Tx, q *sqlc.Queries) error {
-		existing, gerr := q.GetActiveCommandByDedupKey(ctx, dedupKey)
-		if gerr == nil {
-			conv, cerr := commandFromSQLC(existing)
-			if cerr != nil {
-				return cerr
-			}
-			var existingBoundPath, existingBoundID string
-			if isScan && incomingPath != "" {
-				var berr error
-				existingBoundPath, existingBoundID, berr = getScanTargetForCommandTx(ctx, tx, conv.ID)
-				if berr != nil && !errors.Is(berr, sql.ErrNoRows) {
-					return fmt.Errorf("load bound scan target for command %d: %w", conv.ID, berr)
-				}
-			}
-			if existingBoundPath == "" || validateBoundScanTarget(existingBoundPath, existingBoundID) == nil {
-				if conflictErr := checkScanImportModeConflict(name, conv, existingBoundPath, existingBoundID, incomingPath, incomingTargetID, incomingMode); conflictErr != nil {
-					return conflictErr
-				}
-				out = conv
-				return nil
-			}
-		} else if !errors.Is(gerr, sql.ErrNoRows) {
-			return fmt.Errorf("check active command deduplication: %w", gerr)
+	var check func(activeScanCandidate) (bool, error)
+	enqueue := func(tx *sql.Tx, q *sqlc.Queries) error {
+		var existing sqlc.Command
+		var lookupErr error
+		if pathScan {
+			// New or changed active rows must be checked without holding the writer.
+			existing, lookupErr = findActiveScanCandidate(ctx, tx, dedupKey, name, incomingPath, incomingTargetID, check)
+		} else {
+			existing, lookupErr = q.GetActiveCommandByDedupKey(ctx, dedupKey)
 		}
-
-		// For path-targeted scan commands, also check active commands by indexed normalized scan
-		// target and filesystem identity so differing downloadClientIds, symlink aliases,
-		// case-only aliases, or custom deduplication keys cannot enqueue duplicate or
-		// conflicting transfer modes on the same source.
-		if isScan && incomingPath != "" {
-			existingRow, existingBoundPath, existingBoundID, terr := getActiveScanCommandByTargetTx(ctx, tx, name, incomingPath, incomingTargetID)
-			if terr == nil {
-				conv, cerr := commandFromSQLC(existingRow)
-				if cerr != nil {
-					return cerr
-				}
-				if conflictErr := checkScanImportModeConflict(name, conv, existingBoundPath, existingBoundID, incomingPath, incomingTargetID, incomingMode); conflictErr != nil {
-					return conflictErr
-				}
-				out = conv
-				return nil
-			}
-			if !errors.Is(terr, sql.ErrNoRows) {
-				return fmt.Errorf("lookup active scan command by target: %w", terr)
-			}
+		if lookupErr == nil {
+			out, lookupErr = commandFromSQLC(existing)
+			return lookupErr
+		}
+		if !errors.Is(lookupErr, sql.ErrNoRows) {
+			return fmt.Errorf("check active command deduplication: %w", lookupErr)
 		}
 
 		cmd := domain.NewCommand(name, bodyJSON, dedupKey, trigger, req.Priority, now)
@@ -607,7 +578,7 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 		if cerr != nil {
 			return fmt.Errorf("create command: %w", cerr)
 		}
-		if isScan && incomingPath != "" {
+		if pathScan {
 			if _, ierr := tx.ExecContext(
 				ctx,
 				`INSERT OR REPLACE INTO command_scan_targets (command_id, name, scan_target, scan_target_id) VALUES (?, ?, ?, ?)`,
@@ -626,9 +597,48 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 		out = conv
 		createdNew = true
 		return nil
-	})
-	if err != nil {
-		return domain.Command{}, err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return domain.Command{}, err
+		}
+		if pathScan {
+			type verdict struct {
+				valid bool
+				err   error
+			}
+			checked := make(map[activeScanCandidate]verdict)
+			_, err := findActiveScanCandidate(ctx, r.store.ReaderDB(), dedupKey, name, incomingPath, incomingTargetID, func(c activeScanCandidate) (bool, error) {
+				v, ok := checked[c]
+				if !ok {
+					v.valid = c.path == "" || validateBoundScanTarget(c.path, c.targetID) == nil
+					if v.valid {
+						v.err = checkScanImportModeConflict(name, c.row, c.path, c.targetID, incomingPath, incomingTargetID, incomingMode)
+					}
+					checked[c] = v
+				}
+				return v.valid, nil
+			})
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return domain.Command{}, err
+			}
+			check = func(c activeScanCandidate) (bool, error) {
+				v, ok := checked[c]
+				if !ok {
+					return false, errScanCandidatesChanged
+				}
+				return v.valid, v.err
+			}
+		}
+
+		err = r.withWriteTx(ctx, enqueue)
+		if errors.Is(err, errScanCandidatesChanged) {
+			continue
+		}
+		if err != nil {
+			return domain.Command{}, err
+		}
+		break
 	}
 
 	if createdNew {
@@ -1288,7 +1298,6 @@ JOIN commands c ON c.id = t.command_id
 WHERE t.name = ? AND t.scan_target = ? AND (t.scan_target_id = '' OR t.scan_target_id = ?)
   AND c.status IN ('queued', 'started')
 ORDER BY c.id DESC
-LIMIT 1
 `
 
 const activeScanCommandByTargetIDSQL = `
@@ -1465,65 +1474,67 @@ func tableHasColumnTx(ctx context.Context, tx *sql.Tx, tableName, colName string
 	return false, rows.Err()
 }
 
-func getScanTargetForCommandTx(ctx context.Context, tx *sql.Tx, commandID int64) (string, string, error) {
-	var target, targetID string
-	err := tx.QueryRowContext(
-		ctx,
-		`SELECT scan_target, scan_target_id FROM command_scan_targets WHERE command_id = ?`,
-		commandID,
-	).Scan(&target, &targetID)
-	if err != nil {
-		return "", "", err
-	}
-	return target, targetID, nil
+var errScanCandidatesChanged = errors.New("active scan candidates changed")
+
+type activeScanCandidate struct {
+	row      sqlc.Command
+	path     string
+	targetID string
 }
 
-func getActiveScanCommandByTargetTx(ctx context.Context, tx *sql.Tx, name, normalizedTarget, targetID string) (sqlc.Command, string, string, error) {
-	trimmedName := strings.TrimSpace(name)
-	row, boundTarget, boundID, err := scanActiveScanCommandRow(tx.QueryRowContext(ctx, activeScanCommandByTargetSQL, trimmedName, normalizedTarget, targetID))
-	if err == nil || !errors.Is(err, sql.ErrNoRows) || targetID == "" {
-		return row, boundTarget, boundID, err
+func findActiveScanCandidate(ctx context.Context, db sqlc.DBTX, dedupKey, name, target, targetID string, check func(activeScanCandidate) (bool, error)) (sqlc.Command, error) {
+	row, err := sqlc.New(db).GetActiveCommandByDedupKey(ctx, dedupKey)
+	if err == nil {
+		c := activeScanCandidate{row: row}
+		err := db.QueryRowContext(ctx,
+			`SELECT scan_target, scan_target_id FROM command_scan_targets WHERE command_id = ?`, row.ID,
+		).Scan(&c.path, &c.targetID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return sqlc.Command{}, fmt.Errorf("load bound scan target for command %d: %w", row.ID, err)
+		}
+		if ok, err := check(c); err != nil || ok {
+			return c.row, err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return sqlc.Command{}, fmt.Errorf("lookup active command by deduplication key: %w", err)
 	}
-	rows, err := tx.QueryContext(ctx, activeScanCommandByTargetIDSQL, trimmedName, targetID)
+
+	// Also match indexed paths and filesystem identities across client IDs and custom deduplication keys.
+	rows, err := db.QueryContext(ctx, activeScanCommandByTargetSQL, name, target, targetID)
 	if err != nil {
-		return sqlc.Command{}, "", "", err
+		return sqlc.Command{}, err
 	}
+	row, err = findCheckedScanCandidate(rows, check)
+	if !errors.Is(err, sql.ErrNoRows) || targetID == "" {
+		return row, err
+	}
+	rows, err = db.QueryContext(ctx, activeScanCommandByTargetIDSQL, name, targetID)
+	if err != nil {
+		return sqlc.Command{}, err
+	}
+	return findCheckedScanCandidate(rows, check)
+}
+
+func findCheckedScanCandidate(rows *sql.Rows, check func(activeScanCandidate) (bool, error)) (sqlc.Command, error) {
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		row, boundTarget, boundID, err = scanActiveScanCommandRow(rows)
-		if err != nil || validateBoundScanTarget(boundTarget, boundID) == nil {
-			return row, boundTarget, boundID, err
+		var c activeScanCandidate
+		row := &c.row
+		if err := rows.Scan(
+			&row.ID, &row.Name, &row.BodyJson, &row.Priority, &row.Status, &row.TriggerSource,
+			&row.DeduplicationKey, &row.Message, &row.Exception, &row.QueuedAt, &row.StartedAt, &row.EndedAt,
+			&c.path, &c.targetID,
+		); err != nil {
+			return sqlc.Command{}, err
+		}
+		if ok, err := check(c); err != nil || ok {
+			return c.row, err
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return sqlc.Command{}, "", "", err
+		return sqlc.Command{}, err
 	}
-	return sqlc.Command{}, "", "", sql.ErrNoRows
-}
-
-func scanActiveScanCommandRow(r interface{ Scan(...any) error }) (sqlc.Command, string, string, error) {
-	var (
-		row         sqlc.Command
-		boundTarget string
-		boundID     string
-	)
-	err := r.Scan(
-		&row.ID,
-		&row.Name,
-		&row.BodyJson,
-		&row.Priority,
-		&row.Status,
-		&row.TriggerSource,
-		&row.DeduplicationKey,
-		&row.Message,
-		&row.Exception,
-		&row.QueuedAt,
-		&row.StartedAt,
-		&row.EndedAt,
-		&boundTarget,
-		&boundID,
-	)
-	return row, boundTarget, boundID, err
+	return sqlc.Command{}, sql.ErrNoRows
 }
 
 func (r *CommandRunner) bindScanCommandForExecution(ctx context.Context, cmd domain.Command) (domain.Command, error) {
@@ -1722,7 +1733,7 @@ func parseScanCommandModeOnly(name, bodyJSON string) (bool, string, error) {
 
 func checkScanImportModeConflict(
 	name string,
-	existing domain.Command,
+	existing sqlc.Command,
 	existingBoundPath string,
 	existingBoundID string,
 	incomingPath string,
@@ -1741,7 +1752,7 @@ func checkScanImportModeConflict(
 	prevID := strings.TrimSpace(existingBoundID)
 	var prevMode string
 	if prevPath != "" || prevID != "" {
-		isPrevScan, mode, err := parseScanCommandModeOnly(existing.Name, existing.BodyJSON)
+		isPrevScan, mode, err := parseScanCommandModeOnly(existing.Name, existing.BodyJson)
 		if err != nil {
 			return err
 		}
@@ -1750,7 +1761,7 @@ func checkScanImportModeConflict(
 		}
 		prevMode = mode
 	} else {
-		isPrevScan, parsedPath, parsedID, _, mode, err := parseScanCommandTarget(existing.Name, existing.BodyJSON)
+		isPrevScan, parsedPath, parsedID, _, mode, err := parseScanCommandTarget(existing.Name, existing.BodyJson)
 		if err != nil {
 			return err
 		}

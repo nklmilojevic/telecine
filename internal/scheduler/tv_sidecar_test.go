@@ -106,6 +106,37 @@ func TestPlanTVPendingSidecarsUsesImporterSingleVideoAssessment(t *testing.T) {
 	}
 }
 
+func TestPersistPlannedTVPendingSidecarsBackfillsLegacyMove(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	svc, err := NewService(ServiceConfig{Store: openInternalTestStore(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	entry := tvPendingSidecarEntry{
+		SourcePath: filepath.Join(tmp, "download.srt"),
+		DestPath:   filepath.Join(tmp, "library.srt"),
+		Mode:       string(importer.TransferModeMove),
+	}
+	if err := os.WriteFile(entry.SourcePath, []byte("subtitle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.saveTVPendingSidecars(ctx, 1, 2, "download", []tvPendingSidecarEntry{entry}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := entry.recordMoveSource(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.persistPlannedTVPendingSidecars(ctx, 1, 2, "download", []tvPendingSidecarEntry{entry}, now); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := svc.loadTVPendingSidecars(ctx, 1, 2, "download")
+	if err != nil || len(pending) != 1 || pending[0].MoveSourceSHA256 != entry.MoveSourceSHA256 {
+		t.Fatalf("replanned legacy move was not backfilled: %+v, %v", pending, err)
+	}
+}
+
 func TestPendingSidecarCompletedMoveRejectsIdenticalPreexistingDestination(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "library.srt")
 	if err := os.WriteFile(dest, []byte("identical subtitle"), 0o644); err != nil {
