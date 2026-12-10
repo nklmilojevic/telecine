@@ -861,7 +861,7 @@ func resolveSonarrMovieCategory(fi fieldIndex, prevCategory, prevTVCategory, tvC
 func downloadClientSettingsToFields(impl string, settings domain.DownloadClientSettings) []FieldResource {
 	qbitPrioOpts := []SelectOptionResource{{Value: 0, Name: "Last", Order: 0}, {Value: 1, Name: "First", Order: 1}}
 	qbitStateOpts := []SelectOptionResource{{Value: 0, Name: "Started", Order: 0, Hint: "(0)"}, {Value: 1, Name: "Force Started", Order: 1, Hint: "(1)"}, {Value: 2, Name: "Stopped", Order: 2, Hint: "(2)"}}
-	qbitLayoutOpts := []SelectOptionResource{{Value: 0, Name: "Default", Order: 0}, {Value: 1, Name: "Original", Order: 1}, {Value: 2, Name: "Subfolder", Order: 2}}
+	qbitLayoutOpts := []SelectOptionResource{{Value: 0, Name: "Default", Order: 0}, {Value: 1, Name: "Original", Order: 1}, {Value: 2, Name: "Subfolder", Order: 2}, {Value: 3, Name: "NoSubfolder", Order: 3}}
 	sabPrioOpts := []SelectOptionResource{{Value: -100, Name: "Default", Order: -100}, {Value: -2, Name: "Paused", Order: -2}, {Value: -1, Name: "Low", Order: -1}, {Value: 0, Name: "Normal", Order: 0}, {Value: 1, Name: "High", Order: 1}, {Value: 2, Name: "Force", Order: 2}}
 	nzbgetPrioOpts := []SelectOptionResource{{Value: -100, Name: "VeryLow", Order: -100}, {Value: -50, Name: "Low", Order: -50}, {Value: 0, Name: "Normal", Order: 0}, {Value: 50, Name: "High", Order: 50}, {Value: 100, Name: "VeryHigh", Order: 100}, {Value: 900, Name: "Force", Order: 900}}
 

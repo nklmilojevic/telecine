@@ -433,6 +433,9 @@ func TestTVBuilder_ComponentByteLimitsAndUnsafeSegmentFiltering(t *testing.T) {
 		if !strings.HasSuffix(name, ".mkv") {
 			t.Fatalf("expected .mkv suffix, got %q", name)
 		}
+		if !strings.Contains(name, "S01E02") {
+			t.Fatalf("expected episode identifier S01E02 to survive series title shortening, got %q", name)
+		}
 
 		fullPath := b.BuildFilePath(eps, series, ef, "mkv", nil)
 		base := filepath.Base(fullPath)
@@ -441,6 +444,132 @@ func TestTVBuilder_ComponentByteLimitsAndUnsafeSegmentFiltering(t *testing.T) {
 		}
 		if !strings.HasSuffix(base, ".mkv") {
 			t.Fatalf("expected .mkv suffix on full path base, got %q", base)
+		}
+		if !strings.Contains(base, "S01E02") {
+			t.Fatalf("expected S01E02 in BuildFilePath base, got %q", base)
+		}
+
+		eps3 := []domain.Episode{{SeasonNumber: 1, EpisodeNumber: 3, Title: "Episode Three"}}
+		fullPath3 := b.BuildFilePath(eps3, series, ef, "mkv", nil)
+		if !strings.Contains(filepath.Base(fullPath3), "S01E03") {
+			t.Fatalf("expected S01E03 in second episode path, got %q", fullPath3)
+		}
+		if fullPath3 == fullPath {
+			t.Fatalf("expected distinct paths for E02 and E03, both produced %q", fullPath)
+		}
+	})
+
+	t.Run("reserves extension space on last surviving component when trailing pattern is empty", func(t *testing.T) {
+		cfg := domain.DefaultTVNamingConfig()
+		cfg.RenameEpisodes = true
+		cfg.StandardEpisodeFormat = "{Series Title}/{ImdbId}"
+
+		b := organizer.NewTVBuilder(cfg)
+		series := domain.Series{
+			Title:        longTitle,
+			IMDbID:       "",
+			Path:         "/tv/long-series",
+			SeasonFolder: false,
+		}
+		eps := []domain.Episode{{SeasonNumber: 1, EpisodeNumber: 1, Title: "Pilot"}}
+		ef := domain.EpisodeFile{Quality: domain.NewQualityModel(domain.QualityWEBDL1080p, domain.NewRevision())}
+
+		name := b.BuildFileName(eps, series, ef, ".mkv", nil)
+		if len(name) > organizer.MaxFileNameBytes {
+			t.Fatalf("BuildFileName byte length %d exceeds %d: %q", len(name), organizer.MaxFileNameBytes, name)
+		}
+		if !strings.HasSuffix(name, ".mkv") {
+			t.Fatalf("expected .mkv suffix, got %q", name)
+		}
+		if strings.Contains(name, string(filepath.Separator)) {
+			t.Fatalf("expected empty trailing token dropped with single basename component, got %q", name)
+		}
+
+		fullPath := b.BuildFilePath(eps, series, ef, "mkv", nil)
+		base := filepath.Base(fullPath)
+		if len(base) > organizer.MaxFileNameBytes {
+			t.Fatalf("BuildFilePath base byte length %d exceeds %d: %q", len(base), organizer.MaxFileNameBytes, base)
+		}
+		if !strings.HasSuffix(base, ".mkv") {
+			t.Fatalf("expected .mkv suffix on fullPath base, got %q", base)
+		}
+	})
+
+	t.Run("does not reset exhausted path budget and enforces budget across nested patterns", func(t *testing.T) {
+		cfg := domain.DefaultTVNamingConfig()
+		cfg.RenameEpisodes = true
+		cfg.StandardEpisodeFormat = "{Series Title} - S{season:00}E{episode:00}"
+
+		series := domain.Series{
+			Title:        "Show",
+			Path:         "/tv/show",
+			SeasonFolder: true,
+		}
+		eps := []domain.Episode{{SeasonNumber: 1, EpisodeNumber: 2, Title: "Pilot"}}
+		ef := domain.EpisodeFile{Quality: domain.NewQualityModel(domain.QualityWEBDL1080p, domain.NewRevision())}
+
+		seasonPath := organizer.NewTVBuilder(cfg).BuildSeasonPath(series, 1) // "/tv/show/Season 01"
+
+		// Exact exhaustion: only enough bytes left for "/" + ".mkv" (0 bytes for basename).
+		exactBudget := len(seasonPath) + 1 + len(".mkv")
+		bExact := organizer.NewTVBuilder(cfg, organizer.TVOptions{MaxFilePathBytes: exactBudget})
+		if got := bExact.BuildFilePath(eps, series, ef, ".mkv", nil); got != "" {
+			t.Fatalf("expected empty failure path on exact exhaustion (budget=%d), got %q", exactBudget, got)
+		}
+
+		// Over-exhaustion: seasonPath already exceeds MaxFilePathBytes.
+		overBudget := len(seasonPath) - 2
+		bOver := organizer.NewTVBuilder(cfg, organizer.TVOptions{MaxFilePathBytes: overBudget})
+		if got := bOver.BuildFilePath(eps, series, ef, ".mkv", nil); got != "" {
+			t.Fatalf("expected empty failure path when seasonPath exceeds budget (budget=%d), got %q", overBudget, got)
+		}
+
+		// Nested pattern must share remainingPathLength across all retained segments and separators.
+		nestedCfg := domain.DefaultTVNamingConfig()
+		nestedCfg.RenameEpisodes = true
+		nestedCfg.StandardEpisodeFormat = "SubFolder/{Series Title} - S{season:00}E{episode:00}"
+
+		nestedSeries := domain.Series{
+			Title:        strings.Repeat("A", 80),
+			Path:         "/tv/s",
+			SeasonFolder: false,
+		}
+		const maxNestedPath = 48
+		bNested := organizer.NewTVBuilder(nestedCfg, organizer.TVOptions{MaxFilePathBytes: maxNestedPath})
+		nestedPath := bNested.BuildFilePath(eps, nestedSeries, ef, ".mkv", nil)
+		if nestedPath == "" {
+			t.Fatalf("expected non-empty nested path within %d bytes", maxNestedPath)
+		}
+		if len(nestedPath) > maxNestedPath {
+			t.Fatalf("nested path length %d exceeds MaxFilePathBytes %d: %q", len(nestedPath), maxNestedPath, nestedPath)
+		}
+		if !strings.Contains(filepath.Base(nestedPath), "S01E02") || !strings.HasSuffix(nestedPath, ".mkv") {
+			t.Fatalf("expected S01E02 and .mkv preserved in nested path, got %q", nestedPath)
+		}
+
+		// Nested pattern where two long segments would each fit in remainingPathLength individually
+		// must share the budget across all retained segments and separators.
+		doubleLongCfg := domain.DefaultTVNamingConfig()
+		doubleLongCfg.RenameEpisodes = true
+		doubleLongCfg.StandardEpisodeFormat = "{Series Title}/{Series Title} - S{season:00}E{episode:00}"
+		const doubleLongMax = 120
+		bDoubleLong := organizer.NewTVBuilder(doubleLongCfg, organizer.TVOptions{MaxFilePathBytes: doubleLongMax})
+		doubleLongPath := bDoubleLong.BuildFilePath(eps, nestedSeries, ef, ".mkv", nil)
+		if doubleLongPath == "" {
+			t.Fatalf("expected non-empty double-long nested path within %d bytes", doubleLongMax)
+		}
+		if len(doubleLongPath) > doubleLongMax {
+			t.Fatalf("double-long nested path length %d exceeds MaxFilePathBytes %d: %q", len(doubleLongPath), doubleLongMax, doubleLongPath)
+		}
+		if !strings.Contains(filepath.Base(doubleLongPath), "S01E02") || !strings.HasSuffix(doubleLongPath, ".mkv") {
+			t.Fatalf("expected S01E02 and .mkv preserved in double-long nested path, got %q", doubleLongPath)
+		}
+
+		// Nested pattern where directory + separator + ext leaves 0 bytes for basename must fail.
+		nestedExactBudget := len(nestedSeries.Path) + 1 + len("SubFolder") + 1 + len(".mkv")
+		bNestedExact := organizer.NewTVBuilder(nestedCfg, organizer.TVOptions{MaxFilePathBytes: nestedExactBudget})
+		if got := bNestedExact.BuildFilePath(eps, nestedSeries, ef, ".mkv", nil); got != "" {
+			t.Fatalf("expected empty failure path when nested budget %d leaves no room for basename, got %q", nestedExactBudget, got)
 		}
 	})
 

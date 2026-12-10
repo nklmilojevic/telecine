@@ -449,7 +449,7 @@ func TestParseFFProbeJSONComplexPayloads(t *testing.T) {
 }
 
 func TestFFProbeFrameSideDataHDR10Plus(t *testing.T) {
-	t.Run("probes first video frame side_data_list for HDR10+", func(t *testing.T) {
+	t.Run("probes first video frame side_data_type for HDR10+", func(t *testing.T) {
 		dir := t.TempDir()
 		dummyFile := filepath.Join(dir, "hdr10plus.mkv")
 		if err := os.WriteFile(dummyFile, []byte("x"), 0o600); err != nil {
@@ -459,9 +459,9 @@ func TestFFProbeFrameSideDataHDR10Plus(t *testing.T) {
 		fakeBin := filepath.Join(dir, "fake-ffprobe")
 		script := `#!/bin/sh
 case " $* " in
-  *" -show_entries frame=side_data_list "*)
+  *" -show_entries frame_side_data=side_data_type "*)
     case " $* " in
-      *" -select_streams v:0 "*) ;;
+      *" -select_streams 0 "*) ;;
       *) echo "unexpected stream selector: $*" >&2; exit 2 ;;
     esac
     case " $* " in
@@ -517,7 +517,7 @@ esac
 		}
 	})
 
-	t.Run("probes primary video ordinal after attached_pic for DV HDR10+", func(t *testing.T) {
+	t.Run("probes primary video absolute stream index after audio and attached_pic for DV HDR10+", func(t *testing.T) {
 		dir := t.TempDir()
 		dummyFile := filepath.Join(dir, "dv_hdr10plus.mkv")
 		if err := os.WriteFile(dummyFile, []byte("x"), 0o600); err != nil {
@@ -527,10 +527,10 @@ esac
 		fakeBin := filepath.Join(dir, "fake-ffprobe-dv")
 		script := `#!/bin/sh
 case " $* " in
-  *" -show_entries frame=side_data_list "*)
+  *" -show_entries frame_side_data=side_data_type "*)
     case " $* " in
-      *" -select_streams v:1 "*) ;;
-      *) echo "expected -select_streams v:1, got: $*" >&2; exit 2 ;;
+      *" -select_streams 2 "*) ;;
+      *) echo "expected -select_streams 2, got: $*" >&2; exit 2 ;;
     esac
     cat <<'JSON'
 {
@@ -550,6 +550,12 @@ JSON
   "streams": [
     {
       "index": 0,
+      "codec_name": "aac",
+      "codec_type": "audio",
+      "channels": 2
+    },
+    {
+      "index": 1,
       "codec_name": "mjpeg",
       "codec_type": "video",
       "width": 600,
@@ -557,7 +563,7 @@ JSON
       "disposition": {"attached_pic": 1}
     },
     {
-      "index": 1,
+      "index": 2,
       "codec_name": "hevc",
       "codec_type": "video",
       "width": 3840,
@@ -589,26 +595,154 @@ esac
 		}
 	})
 
-	t.Run("real ffprobe handles bt2020 smpte2084 second pass cleanly", func(t *testing.T) {
+	t.Run("propagates cancellation, deadline, and output-limit errors from frame pass", func(t *testing.T) {
+		dir := t.TempDir()
+		dummyFile := filepath.Join(dir, "cancel.mkv")
+		if err := os.WriteFile(dummyFile, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write dummy file: %v", err)
+		}
+
+		streamJSON := `{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "hevc",
+      "codec_type": "video",
+      "width": 3840,
+      "height": 2160,
+      "pix_fmt": "yuv420p10le",
+      "color_primaries": "bt2020",
+      "color_transfer": "smpte2084"
+    }
+  ],
+  "format": {"format_name": "matroska", "duration": "120.0"}
+}`
+
+		t.Run("context cancelled during frame pass", func(t *testing.T) {
+			marker := filepath.Join(dir, "pass2-started")
+			fakeBin := filepath.Join(dir, "fake-ffprobe-cancel")
+			script := "#!/bin/sh\n" +
+				"case \" $* \" in\n" +
+				"  *\" -show_entries frame_side_data=side_data_type \"*)\n" +
+				"    touch \"" + marker + "\"\n" +
+				"    exec sleep 10\n" +
+				"    ;;\n" +
+				"  *)\n" +
+				"    cat <<'JSON'\n" + streamJSON + "\nJSON\n" +
+				"    ;;\n" +
+				"esac\n"
+			if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+				t.Fatalf("write fake ffprobe: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, err := os.Stat(marker); err == nil {
+						cancel()
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+
+			_, err := mediainfo.NewFFProbe(mediainfo.WithBinary(fakeBin), mediainfo.WithTimeout(5*time.Second)).Probe(ctx, dummyFile)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled from second pass, got %v", err)
+			}
+		})
+
+		t.Run("deadline exceeded during frame pass", func(t *testing.T) {
+			fakeBin := filepath.Join(dir, "fake-ffprobe-timeout")
+			script := "#!/bin/sh\n" +
+				"case \" $* \" in\n" +
+				"  *\" -show_entries frame_side_data=side_data_type \"*)\n" +
+				"    exec sleep 10\n" +
+				"    ;;\n" +
+				"  *)\n" +
+				"    cat <<'JSON'\n" + streamJSON + "\nJSON\n" +
+				"    ;;\n" +
+				"esac\n"
+			if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+				t.Fatalf("write fake ffprobe: %v", err)
+			}
+
+			_, err := mediainfo.NewFFProbe(mediainfo.WithBinary(fakeBin), mediainfo.WithTimeout(250*time.Millisecond)).Probe(context.Background(), dummyFile)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected context.DeadlineExceeded from second pass, got %v", err)
+			}
+		})
+
+		t.Run("ErrOutputTooLarge during frame pass", func(t *testing.T) {
+			fakeBin := filepath.Join(dir, "fake-ffprobe-toolarge")
+			script := "#!/bin/sh\n" +
+				"case \" $* \" in\n" +
+				"  *\" -show_entries frame_side_data=side_data_type \"*)\n" +
+				"    awk 'BEGIN { for (i = 0; i < 4096; i++) printf \"x\" }'\n" +
+				"    ;;\n" +
+				"  *)\n" +
+				"    cat <<'JSON'\n" + streamJSON + "\nJSON\n" +
+				"    ;;\n" +
+				"esac\n"
+			if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+				t.Fatalf("write fake ffprobe: %v", err)
+			}
+
+			_, err := mediainfo.NewFFProbe(mediainfo.WithBinary(fakeBin), mediainfo.WithMaxOutputBytes(1024)).Probe(context.Background(), dummyFile)
+			if !errors.Is(err, mediainfo.ErrOutputTooLarge) {
+				t.Fatalf("expected ErrOutputTooLarge from second pass, got %v", err)
+			}
+		})
+	})
+
+	t.Run("real ffprobe decodes frame side_data_type to classify HDR10", func(t *testing.T) {
 		requireFFmpegTools(t)
 
 		dir := t.TempDir()
-		videoPath := filepath.Join(dir, "pq10.mkv")
+		videoPath := filepath.Join(dir, "hdr10_frame_side_data.mkv")
 		runFFmpeg(t,
 			"-y",
-			"-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=24",
+			"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=0.2",
+			"-f", "lavfi", "-i", "testsrc=duration=0.2:size=64x64:rate=24",
+			"-map", "0:a", "-map", "1:v",
+			"-c:a", "aac",
 			"-c:v", "libx265", "-pix_fmt", "yuv420p10le",
-			"-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+			"-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
 			"-f", "matroska",
 			videoPath,
 		)
 
+		// Prove the first pass alone lacks Mastering/Content-Light side data and only sees PQ10.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		streamOnlyOut, err := exec.CommandContext(ctx, "ffprobe",
+			"-v", "quiet",
+			"-print_format", "json",
+			"-show_format",
+			"-show_streams",
+			"--",
+			videoPath,
+		).Output()
+		if err != nil {
+			t.Fatalf("stream-only ffprobe failed: %v", err)
+		}
+		streamOnlyMI, err := mediainfo.ParseFFProbeJSON(streamOnlyOut)
+		if err != nil {
+			t.Fatalf("ParseFFProbeJSON failed: %v", err)
+		}
+		if streamOnlyMI.VideoHDRFormat != domain.HDRFormatPQ10 {
+			t.Fatalf("stream-only VideoHDRFormat = %q, want %q (fixture must rely on frame pass)", streamOnlyMI.VideoHDRFormat, domain.HDRFormatPQ10)
+		}
+
+		// Probe must run the second frame pass against absolute stream index 1 and decode Mastering/Content-Light side_data_type.
 		mi, err := mediainfo.NewFFProbe().Probe(context.Background(), videoPath)
 		if err != nil {
-			t.Fatalf("Probe failed on bt2020/smpte2084 stream: %v", err)
+			t.Fatalf("Probe failed on HDR10 frame-side-data stream: %v", err)
 		}
-		if mi.VideoHDRFormat != domain.HDRFormatPQ10 {
-			t.Fatalf("VideoHDRFormat = %q, want %q", mi.VideoHDRFormat, domain.HDRFormatPQ10)
+		if mi.VideoHDRFormat != domain.HDRFormatHDR10 {
+			t.Fatalf("VideoHDRFormat = %q, want %q (second pass must decode frame side_data_type)", mi.VideoHDRFormat, domain.HDRFormatHDR10)
 		}
 	})
 }

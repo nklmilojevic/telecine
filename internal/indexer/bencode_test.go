@@ -458,4 +458,79 @@ func TestParseTorrentV1SingleFile_RejectsUnsafeInfoName(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("valid name.utf-8 with invalid fallback name is rejected", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"length":       int64(1024),
+			"name":         "../evil.mkv",
+			"name.utf-8":   "safe-movie.mkv",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0x01}, 20),
+		})
+		if err != nil {
+			t.Fatalf("encode info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode torrent: %v", err)
+		}
+		if _, err := indexer.ParseTorrent(torrentBytes); !errors.Is(err, indexer.ErrInvalidTorrent) {
+			t.Fatalf("expected ErrInvalidTorrent when fallback name is invalid, got %v", err)
+		}
+	})
+
+	t.Run("valid name.utf-8 and valid fallback name returns preferred name.utf-8", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"length":       int64(1024),
+			"name":         "fallback.mkv",
+			"name.utf-8":   "preferred-utf8.mkv",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0x01}, 20),
+		})
+		if err != nil {
+			t.Fatalf("encode info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode torrent: %v", err)
+		}
+		meta, err := indexer.ParseTorrent(torrentBytes)
+		if err != nil {
+			t.Fatalf("ParseTorrent failed: %v", err)
+		}
+		if meta.Name != "preferred-utf8.mkv" {
+			t.Fatalf("meta.Name = %q, want %q", meta.Name, "preferred-utf8.mkv")
+		}
+	})
+
+	t.Run("valid path.utf-8 with invalid fallback path is rejected", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"name":         "bundle",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0x01}, 20),
+			"files": []any{
+				map[string]any{
+					"length":     int64(1024),
+					"path":       []string{"..", "evil.mkv"},
+					"path.utf-8": []string{"safe", "movie.mkv"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("encode info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode torrent: %v", err)
+		}
+		if _, err := indexer.ParseTorrent(torrentBytes); !errors.Is(err, indexer.ErrInvalidTorrent) {
+			t.Fatalf("expected ErrInvalidTorrent when fallback path is invalid, got %v", err)
+		}
+	})
 }

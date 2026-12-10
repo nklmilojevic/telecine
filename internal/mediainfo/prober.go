@@ -148,14 +148,19 @@ func (p *FFProbe) Probe(ctx context.Context, filePath string) (*domain.MediaInfo
 			"-print_format", "json",
 			"-select_streams", selector,
 			"-read_intervals", "%+#1",
-			"-show_entries", "frame=side_data_list",
+			"-show_entries", "frame_side_data=side_data_type",
 			"--",
 			filePath,
 		)
-		if frameErr == nil {
-			if frameOut, parseErr := decodeFFProbeJSON(frameData); parseErr == nil && len(frameOut.Frames) > 0 {
-				raw.Frames = frameOut.Frames
+		if frameErr != nil {
+			if errors.Is(frameErr, ErrOutputTooLarge) ||
+				errors.Is(frameErr, context.Canceled) ||
+				errors.Is(frameErr, context.DeadlineExceeded) ||
+				probeCtx.Err() != nil {
+				return nil, frameErr
 			}
+		} else if frameOut, parseErr := decodeFFProbeJSON(frameData); parseErr == nil && len(frameOut.Frames) > 0 {
+			raw.Frames = frameOut.Frames
 		}
 	}
 
@@ -170,6 +175,10 @@ func runFFProbe(
 	filePath string,
 	args ...string,
 ) ([]byte, error) {
+	if err := probeCtx.Err(); err != nil {
+		return nil, fmt.Errorf("ffprobe %q timed out or cancelled: %w", filePath, err)
+	}
+
 	// Never invoke a shell; pass explicit argv directly to exec.CommandContext.
 	cmd := exec.CommandContext(probeCtx, bin, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
@@ -184,6 +193,9 @@ func runFFProbe(
 	}
 
 	if err := cmd.Start(); err != nil {
+		if probeCtx.Err() != nil {
+			return nil, fmt.Errorf("ffprobe %q timed out or cancelled: %w", filePath, probeCtx.Err())
+		}
 		return nil, fmt.Errorf("start ffprobe: %w", err)
 	}
 

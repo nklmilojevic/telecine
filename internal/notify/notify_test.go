@@ -1166,21 +1166,39 @@ func TestPlexNotifier_LargeLibrarySectionsPayloadOver4KiB(t *testing.T) {
 		t.Fatalf("expected section 99 refresh, got %v", refreshed)
 	}
 
-	// Verify non-2xx error body remains capped at maxErrorBodyBytes.
+	// Verify non-2xx error body remains capped at maxErrorBodyBytes even when caller opts into maxResponseBodyBytes.
 	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(strings.Repeat("x", maxErrorBodyBytes*3)))
 	}))
 	defer errSrv.Close()
 
-	status, body, err := doJSONRequest(context.Background(), errSrv.Client(), http.MethodGet, errSrv.URL, nil, nil, "", "")
+	status, body, err := doJSONRequestWithLimit(context.Background(), errSrv.Client(), http.MethodGet, errSrv.URL, nil, nil, "", "", maxResponseBodyBytes)
 	if err != nil {
-		t.Fatalf("doJSONRequest error path: %v", err)
+		t.Fatalf("doJSONRequestWithLimit error path: %v", err)
 	}
 	if status != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", status)
 	}
 	if len(body) != maxErrorBodyBytes {
 		t.Fatalf("error body length = %d, want %d", len(body), maxErrorBodyBytes)
+	}
+
+	// Verify default doJSONRequest caps large 2xx bodies at maxErrorBodyBytes instead of buffering 2 MiB.
+	largeOKSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("y", maxErrorBodyBytes*4)))
+	}))
+	defer largeOKSrv.Close()
+
+	okStatus, okBody, err := doJSONRequest(context.Background(), largeOKSrv.Client(), http.MethodGet, largeOKSrv.URL, nil, nil, "", "")
+	if err != nil {
+		t.Fatalf("doJSONRequest 2xx path: %v", err)
+	}
+	if okStatus != http.StatusOK {
+		t.Fatalf("status = %d, want 200", okStatus)
+	}
+	if len(okBody) != maxErrorBodyBytes {
+		t.Fatalf("default 2xx body length = %d, want %d", len(okBody), maxErrorBodyBytes)
 	}
 }

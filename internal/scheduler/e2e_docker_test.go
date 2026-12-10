@@ -194,7 +194,7 @@ func TestDockerE2EQBittorrentEndToEnd(t *testing.T) {
 		Username:      "admin",
 		Password:      password,
 		Category:      "movies",
-		ContentLayout: 2, // NoSubfolder
+		ContentLayout: 3, // NoSubfolder
 	}
 	qbitSettingsBytes, err := json.Marshal(qbitSettings)
 	if err != nil {

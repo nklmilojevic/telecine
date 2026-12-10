@@ -84,23 +84,22 @@ func decodeFFProbeJSON(data []byte) (ffprobeOutput, error) {
 	return raw, nil
 }
 
-func parseFFProbeOutput(raw ffprobeOutput) *domain.MediaInfo {
-	streams := append([]ffprobeStream(nil), raw.Streams...)
+func sortedStreams(raw []ffprobeStream) []ffprobeStream {
+	streams := append([]ffprobeStream(nil), raw...)
 	sort.SliceStable(streams, func(i, j int) bool {
 		return streams[i].Index < streams[j].Index
 	})
+	return streams
+}
 
-	var videoCandidates []ffprobeStream
+func parseFFProbeOutput(raw ffprobeOutput) *domain.MediaInfo {
+	streams := sortedStreams(raw.Streams)
+
 	var audioCandidates []ffprobeStream
 	var subCandidates []ffprobeStream
 
 	for _, s := range streams {
 		switch strings.ToLower(strings.TrimSpace(s.CodecType)) {
-		case "video":
-			if s.Disposition["attached_pic"] == 1 || s.Disposition["timed_thumbnails"] == 1 {
-				continue
-			}
-			videoCandidates = append(videoCandidates, s)
 		case "audio":
 			audioCandidates = append(audioCandidates, s)
 		case "subtitle":
@@ -114,7 +113,7 @@ func parseFFProbeOutput(raw ffprobeOutput) *domain.MediaInfo {
 		VideoHDRFormat:  domain.HDRFormatNone,
 	}
 
-	primaryVideo, hasVideo := selectPrimaryVideoStream(videoCandidates)
+	primaryVideo, hasVideo := selectPrimaryVideoStream(streams)
 	var frameSideData []map[string]any
 	if len(raw.Frames) > 0 {
 		frameSideData = raw.Frames[0].SideDataList
@@ -143,46 +142,16 @@ func parseFFProbeOutput(raw ffprobeOutput) *domain.MediaInfo {
 
 // primaryVideoFrameProbeSelector reports whether the primary video stream may carry
 // frame-level HDR side data (such as HDR10+ dynamic metadata) and returns the ffprobe
-// stream specifier (e.g. "v:0") for that stream.
+// absolute stream index specifier (e.g. "0", "2") for that stream.
 func primaryVideoFrameProbeSelector(raw ffprobeOutput) (string, bool) {
 	if len(raw.Frames) > 0 {
 		return "", false
 	}
 
-	streams := append([]ffprobeStream(nil), raw.Streams...)
-	sort.SliceStable(streams, func(i, j int) bool {
-		return streams[i].Index < streams[j].Index
-	})
-
-	var (
-		videoCandidates []ffprobeStream
-		videoOrdinals   []int
-		ordinal         int
-	)
-	for _, s := range streams {
-		if !strings.EqualFold(strings.TrimSpace(s.CodecType), "video") {
-			continue
-		}
-		curOrdinal := ordinal
-		ordinal++
-		if s.Disposition["attached_pic"] == 1 || s.Disposition["timed_thumbnails"] == 1 {
-			continue
-		}
-		videoCandidates = append(videoCandidates, s)
-		videoOrdinals = append(videoOrdinals, curOrdinal)
-	}
-
-	if len(videoCandidates) == 0 {
+	primaryVideo, ok := selectPrimaryVideoStream(sortedStreams(raw.Streams))
+	if !ok || primaryVideo.Index < 0 {
 		return "", false
 	}
-	selectedIdx := 0
-	for i, s := range videoCandidates {
-		if !isImageCodec(s.CodecName) {
-			selectedIdx = i
-			break
-		}
-	}
-	primaryVideo := videoCandidates[selectedIdx]
 
 	if detectBitDepth(primaryVideo.BitsPerRawSample, primaryVideo.PixFmt) < 10 {
 		return "", false
@@ -198,19 +167,28 @@ func primaryVideoFrameProbeSelector(raw ffprobeOutput) (string, bool) {
 		return "", false
 	}
 
-	return fmt.Sprintf("v:%d", videoOrdinals[selectedIdx]), true
+	return strconv.Itoa(primaryVideo.Index), true
 }
 
-func selectPrimaryVideoStream(candidates []ffprobeStream) (ffprobeStream, bool) {
-	if len(candidates) == 0 {
-		return ffprobeStream{}, false
-	}
-	for _, s := range candidates {
+func selectPrimaryVideoStream(streams []ffprobeStream) (ffprobeStream, bool) {
+	var fallback ffprobeStream
+	hasFallback := false
+	for _, s := range streams {
+		if !strings.EqualFold(strings.TrimSpace(s.CodecType), "video") {
+			continue
+		}
+		if s.Disposition["attached_pic"] == 1 || s.Disposition["timed_thumbnails"] == 1 {
+			continue
+		}
 		if !isImageCodec(s.CodecName) {
 			return s, true
 		}
+		if !hasFallback {
+			fallback = s
+			hasFallback = true
+		}
 	}
-	return candidates[0], true
+	return fallback, hasFallback
 }
 
 func isImageCodec(codec string) bool {

@@ -944,6 +944,7 @@ func downloadClientSettingsToFields(impl string, settings domain.DownloadClientS
 		{Value: 0, Name: "Default", Order: 0},
 		{Value: 1, Name: "Original", Order: 1},
 		{Value: 2, Name: "Subfolder", Order: 2},
+		{Value: 3, Name: "NoSubfolder", Order: 3},
 	}
 	sabPrioOpts := []SelectOptionResource{
 		{Value: -100, Name: "Default", Order: -100},

@@ -126,7 +126,7 @@ func (p *plexNotifier) headers() map[string]string {
 
 func (p *plexNotifier) fetchSections(ctx context.Context) ([]plexSection, error) {
 	targetURL := p.baseURL + "/library/sections"
-	status, body, err := doJSONRequest(ctx, p.client, http.MethodGet, targetURL, nil, p.headers(), "", "")
+	status, body, err := doJSONRequestWithLimit(ctx, p.client, http.MethodGet, targetURL, nil, p.headers(), "", "", maxResponseBodyBytes)
 	if err != nil {
 		return nil, combineRedactor(p.baseRed, p.ownRed, fmt.Errorf("plex %q request failed: %w", p.cfg.Name, err))
 	}

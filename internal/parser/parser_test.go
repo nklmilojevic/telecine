@@ -171,3 +171,51 @@ func TestParseMovieTitle_WebsitePrefixDoesNotCorruptSimpleReleaseTitle(t *testin
 		}
 	}
 }
+
+func TestParseMovieTitle_ReplacesCapturedTitleSpanNotFirstOccurrence(t *testing.T) {
+	t.Run("subgroup repeating captured title replaces title span not subgroup", func(t *testing.T) {
+		got := parser.ParseMovieTitleWithDir("[Spanish] Spanish (2020) [1080p] [ABCD1234].mkv", false)
+		if got == nil {
+			t.Fatal("ParseMovieTitleWithDir returned nil")
+		}
+		if got.PrimaryMovieTitle() != "Spanish" || got.Year != 2020 {
+			t.Fatalf("unexpected movie identity: title=%q year=%d", got.PrimaryMovieTitle(), got.Year)
+		}
+		if got.ReleaseGroup != "Spanish" {
+			t.Fatalf("ReleaseGroup = %q, want %q", got.ReleaseGroup, "Spanish")
+		}
+		wantSimple := "[Spanish] A Movie (2020) [1080p] [ABCD1234]"
+		if got.SimpleReleaseTitle != wantSimple {
+			t.Fatalf("SimpleReleaseTitle = %q, want %q", got.SimpleReleaseTitle, wantSimple)
+		}
+		for _, lang := range got.Languages {
+			if lang.ID == domain.LanguageSpanish.ID {
+				t.Fatalf("captured movie title leaked into language detection: SimpleReleaseTitle=%q langs=%+v",
+					got.SimpleReleaseTitle, got.Languages)
+			}
+		}
+	})
+
+	t.Run("title containing internal removed token replaces aligned span", func(t *testing.T) {
+		got := parser.ParseMovieTitleWithDir("The.French.10bit.Connection.1971.1080p.BluRay-GRP", false)
+		if got == nil {
+			t.Fatal("ParseMovieTitleWithDir returned nil")
+		}
+		if got.Year != 1971 || got.ReleaseGroup != "GRP" {
+			t.Fatalf("unexpected identity: title=%q year=%d group=%q", got.PrimaryMovieTitle(), got.Year, got.ReleaseGroup)
+		}
+		if strings.Contains(got.SimpleReleaseTitle, "French") {
+			t.Fatalf("title containing removed token was not replaced in SimpleReleaseTitle: %q", got.SimpleReleaseTitle)
+		}
+		wantSimple := "A.Movie.1971.1080p.BluRay-GRP"
+		if got.SimpleReleaseTitle != wantSimple {
+			t.Fatalf("SimpleReleaseTitle = %q, want %q", got.SimpleReleaseTitle, wantSimple)
+		}
+		for _, lang := range got.Languages {
+			if lang.ID == domain.LanguageFrench.ID {
+				t.Fatalf("French title leaked into language detection: SimpleReleaseTitle=%q langs=%+v",
+					got.SimpleReleaseTitle, got.Languages)
+			}
+		}
+	})
+}
