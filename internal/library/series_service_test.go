@@ -836,17 +836,21 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 	}
 
 	cases := []struct {
-		name               string
-		tvdbID             int
-		option             string
-		seasonsOverride    []domain.Season
-		wantMonitoredPairs map[[2]int]bool
+		name                string
+		tvdbID              int
+		option              string
+		seasonsOverride     []domain.Season
+		wantSeasonMonitored map[int]bool
+		wantMonitoredPairs  map[[2]int]bool
 	}{
 		{
 			name:            "none",
 			tvdbID:          910001,
 			option:          "none",
 			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: false,
+			},
 			wantMonitoredPairs: map[[2]int]bool{
 				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
 			},
@@ -856,6 +860,9 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 			tvdbID:          910002,
 			option:          "future",
 			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: true,
+			},
 			wantMonitoredPairs: map[[2]int]bool{
 				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: true,
 			},
@@ -865,6 +872,9 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 			tvdbID:          910003,
 			option:          "firstSeason",
 			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: true, 2: false,
+			},
 			wantMonitoredPairs: map[[2]int]bool{
 				{0, 1}: false, {1, 1}: true, {1, 2}: true, {2, 1}: false, {2, 2}: false,
 			},
@@ -874,6 +884,9 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 			tvdbID:          910004,
 			option:          "latestSeason",
 			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: true,
+			},
 			wantMonitoredPairs: map[[2]int]bool{
 				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: true, {2, 2}: true,
 			},
@@ -883,6 +896,9 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 			tvdbID:          910005,
 			option:          "pilot",
 			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: true, 2: false,
+			},
 			wantMonitoredPairs: map[[2]int]bool{
 				{0, 1}: false, {1, 1}: true, {1, 2}: false, {2, 1}: false, {2, 2}: false,
 			},
@@ -892,6 +908,9 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 			tvdbID:          910006,
 			option:          "existing",
 			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: false,
+			},
 			wantMonitoredPairs: map[[2]int]bool{
 				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
 			},
@@ -903,6 +922,9 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 			seasonsOverride: []domain.Season{
 				{SeasonNumber: 1, Monitored: false},
 				{SeasonNumber: 2, Monitored: true},
+			},
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: false,
 			},
 			wantMonitoredPairs: map[[2]int]bool{
 				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
@@ -943,6 +965,21 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatalf("Add(%s): %v", tc.name, err)
+			}
+
+			persisted, err := svc.Get(ctx, added.ID)
+			if err != nil {
+				t.Fatalf("Get(%d): %v", added.ID, err)
+			}
+			gotSeasonMonitored := make(map[int]bool, len(persisted.Seasons))
+			for _, season := range persisted.Seasons {
+				if _, dup := gotSeasonMonitored[season.SeasonNumber]; dup {
+					t.Fatalf("mode %s duplicate season %d", tc.name, season.SeasonNumber)
+				}
+				gotSeasonMonitored[season.SeasonNumber] = season.Monitored
+			}
+			if !maps.Equal(gotSeasonMonitored, tc.wantSeasonMonitored) {
+				t.Fatalf("mode %s persisted season monitored map = %v, want %v", tc.name, gotSeasonMonitored, tc.wantSeasonMonitored)
 			}
 
 			eps, err := svc.ListEpisodes(ctx, added.ID, nil)

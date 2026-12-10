@@ -650,10 +650,8 @@ func sortParsedReleases(items []ParsedRelease) []ParsedRelease {
 	if len(items) == 0 {
 		return nil
 	}
-	out := make([]ParsedRelease, len(items))
-	copy(out, items)
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i].Release, out[j].Release
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i].Release, items[j].Release
 		sa, sb := effectiveSeeders(a.Seeders), effectiveSeeders(b.Seeders)
 		if sa != sb {
 			return sa > sb
@@ -669,7 +667,7 @@ func sortParsedReleases(items []ParsedRelease) []ParsedRelease {
 		}
 		return a.Title < b.Title
 	})
-	return out
+	return items
 }
 
 func isBetterRelease(cand, cur domain.ReleaseInfo) bool {

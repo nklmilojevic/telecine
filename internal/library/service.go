@@ -404,15 +404,9 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 	}
 
 	if strings.TrimSpace(movie.Path) != "" {
-		roots, err := s.store.ReadQueries().ListRootFolders(ctx)
+		configuredRoots, err := s.knownRootFolders(ctx, "")
 		if err != nil {
-			return nil, fmt.Errorf("list root folders: %w", err)
-		}
-		var configuredRoots []string
-		for _, rf := range roots {
-			if strings.TrimSpace(rf.Path) != "" {
-				configuredRoots = append(configuredRoots, rf.Path)
-			}
+			return nil, err
 		}
 		if len(configuredRoots) > 0 {
 			if err := validateMoviePathInRoots(configuredRoots, movie.Path); err != nil {

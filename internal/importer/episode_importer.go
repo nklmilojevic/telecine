@@ -238,20 +238,20 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return &ImportEpisodeResult{SkippedFiles: append([]SkippedImportFile(nil), scanRes.SkippedSamples...)}, err
 	}
 
-	// Reconcile any leftover recovery backups before checking SameFile or staging a new upgrade.
+	// Reconcile any leftover recovery backups confined to this series before checking SameFile or staging a new upgrade.
 	for _, row := range existingRows {
-		rowPath := strings.TrimSpace(row.Path)
-		if rowPath == "" && row.RelativePath != "" {
-			rowPath = filepath.Join(seriesDir, filepath.FromSlash(row.RelativePath))
-		}
+		rowPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
 		if rowPath == "" {
 			continue
 		}
-		resolvedOld, cerr := EnsureContained(matchedRoot, rowPath)
+		resolvedOld, cerr := EnsureContained(seriesDir, rowPath)
 		if cerr != nil {
 			continue
 		}
-		if rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.Size, matchedRoot); rerr != nil {
+		if _, cerr := EnsureContained(matchedRoot, resolvedOld); cerr != nil {
+			continue
+		}
+		if _, rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.ID, matchedRoot); rerr != nil {
 			return nil, rerr
 		}
 	}
@@ -468,7 +468,8 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		if err != nil {
 			return result, err
 		}
-		sameDestPathAsOld := episodeRowsContainPath(supersededRows, destPath) && !sameInode
+		replacedRow, hasSameDest := findEpisodeRowAtPath(supersededRows, seriesDir, destPath)
+		sameDestPathAsOld := hasSameDest && !sameInode
 
 		var (
 			transferRes  TransferResult
@@ -497,20 +498,34 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				}
 			}
 
-			if _, statErr := os.Stat(destPath); statErr == nil {
-				candBackup := backupPathForDest(destPath)
-				if _, berr := os.Lstat(candBackup); berr == nil {
+			destInfo, statErr := os.Lstat(destPath)
+			if statErr == nil {
+				if destInfo.Mode()&os.ModeSymlink != 0 {
 					_ = os.Remove(stagedTmp)
-					return result, fmt.Errorf("refusing to overwrite existing recovery backup %q for %q", candBackup, destPath)
-				} else if !errors.Is(berr, os.ErrNotExist) {
-					_ = os.Remove(stagedTmp)
-					return result, fmt.Errorf("stat recovery backup %q: %w", candBackup, berr)
+					return result, fmt.Errorf("%w: refusing to back up symlink destination %q", ErrPathTraversal, destPath)
 				}
+				if !destInfo.Mode().IsRegular() {
+					_ = os.Remove(stagedTmp)
+					return result, fmt.Errorf("refusing to back up non-regular destination %q (mode %s)", destPath, destInfo.Mode())
+				}
+				existingBackups, berr := findRecoveryBackups(destPath)
+				if berr != nil {
+					_ = os.Remove(stagedTmp)
+					return result, berr
+				}
+				if len(existingBackups) > 0 {
+					_ = os.Remove(stagedTmp)
+					return result, fmt.Errorf("refusing to overwrite existing recovery backup %q for %q", existingBackups[0].path, destPath)
+				}
+				candBackup := backupPathForDestRow(destPath, replacedRow.ID)
 				if err := renameFn(destPath, candBackup); err != nil {
 					_ = os.Remove(stagedTmp)
 					return result, fmt.Errorf("backup replaced episode file: %w", err)
 				}
 				backupTmp = candBackup
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				_ = os.Remove(stagedTmp)
+				return result, fmt.Errorf("lstat destination %q: %w", destPath, statErr)
 			}
 			if err := renameFn(stagedTmp, destPath); err != nil {
 				promoteErr := fmt.Errorf("promote staged upgrade episode file %q -> %q: %w", stagedTmp, destPath, err)
@@ -624,19 +639,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 		}
 
-		if cleanupErr := errors.Join(rerr, backupErr, sourceCleanupErr); cleanupErr != nil {
-			result.ImportedFiles = append(result.ImportedFiles, ImportedEpisodeFile{
-				EpisodeFile:     createdEF,
-				Episodes:        matchedEpisodes,
-				DestinationPath: destPath,
-				TransferUsed:    transferRes.ModeUsed,
-				ReplacedFiles:   replacedDomain,
-				RecycledFiles:   recycledFiles,
-			})
-			return result, cleanupErr
-		}
-
-		transferredExtras, err := imp.transferMatchedSidecars(
+		// Transfer matched subtitles/sidecars before returning any post-commit cleanup error so
+		// pending subtitles are not skipped when the committed episode is marked already-imported on retry.
+		transferredExtras, sidecarErr := imp.transferMatchedSidecars(
 			ctx,
 			cand.Path,
 			destPath,
@@ -649,17 +654,6 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			mode,
 			isSingleVideo,
 		)
-		if err != nil {
-			result.ImportedFiles = append(result.ImportedFiles, ImportedEpisodeFile{
-				EpisodeFile:     createdEF,
-				Episodes:        matchedEpisodes,
-				DestinationPath: destPath,
-				TransferUsed:    transferRes.ModeUsed,
-				ReplacedFiles:   replacedDomain,
-				RecycledFiles:   recycledFiles,
-			})
-			return result, err
-		}
 
 		result.ImportedFiles = append(result.ImportedFiles, ImportedEpisodeFile{
 			EpisodeFile:     createdEF,
@@ -670,6 +664,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			RecycledFiles:   recycledFiles,
 			ExtraFiles:      transferredExtras,
 		})
+
+		if postCommitErr := errors.Join(rerr, backupErr, sourceCleanupErr, sidecarErr); postCommitErr != nil {
+			return result, postCommitErr
+		}
 	}
 
 	for _, nonVid := range scanRes.NonVideoFiles {
@@ -1106,10 +1104,7 @@ func (imp *Importer) disposeReplacedEpisodeFiles(
 	}
 
 	for _, oldRow := range supersededRows {
-		oldPath := strings.TrimSpace(oldRow.Path)
-		if oldPath == "" && oldRow.RelativePath != "" {
-			oldPath = filepath.Join(seriesDir, filepath.FromSlash(oldRow.RelativePath))
-		}
+		oldPath := storedRowPath(oldRow.Path, oldRow.RelativePath, seriesDir)
 		if oldPath == "" {
 			continue
 		}
@@ -1244,6 +1239,7 @@ func (imp *Importer) transferMatchedSidecars(
 	}
 
 	var transferred []string
+	var cleanupErrs []error
 	for _, sidecarSrc := range sidecarPool {
 		if claimed[sidecarSrc] {
 			continue
@@ -1279,19 +1275,19 @@ func (imp *Importer) transferMatchedSidecars(
 
 		rawSidecarDest := destBase + suffix + ext
 		if hasDotDotSegment(rawSidecarDest) {
-			return nil, fmt.Errorf("%w: invalid sidecar destination %q", ErrPathTraversal, rawSidecarDest)
+			return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("%w: invalid sidecar destination %q", ErrPathTraversal, rawSidecarDest))...)
 		}
 		sidecarDest, err := EnsureContained(seriesDir, rawSidecarDest)
 		if err != nil {
-			return nil, err
+			return transferred, errors.Join(append(cleanupErrs, err)...)
 		}
 		if _, err := EnsureContained(matchedRoot, sidecarDest); err != nil {
-			return nil, err
+			return transferred, errors.Join(append(cleanupErrs, err)...)
 		}
 
 		sameSidecar, err := SameFile(sidecarSrc, sidecarDest)
 		if err != nil {
-			return nil, err
+			return transferred, errors.Join(append(cleanupErrs, err)...)
 		}
 		if sameSidecar {
 			claimed[sidecarSrc] = true
@@ -1303,10 +1299,10 @@ func (imp *Importer) transferMatchedSidecars(
 		if _, lerr := os.Lstat(sidecarDest); lerr == nil {
 			if strings.TrimSpace(imp.cfg.RecycleBinPath) != "" {
 				if _, rerr := moveToRecycleBin(ctx, sidecarDest, matchedRoot, imp.cfg.RecycleBinPath, imp.cfg.TransferHooks); rerr != nil {
-					return nil, rerr
+					return transferred, errors.Join(append(cleanupErrs, rerr)...)
 				}
 			} else if rerr := os.Remove(sidecarDest); rerr != nil && !os.IsNotExist(rerr) {
-				return nil, fmt.Errorf("remove existing sidecar %q: %w", sidecarDest, rerr)
+				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("remove existing sidecar %q: %w", sidecarDest, rerr))...)
 			}
 		}
 
@@ -1316,18 +1312,18 @@ func (imp *Importer) transferMatchedSidecars(
 		}
 		sidecarRes, err := TransferFile(ctx, sidecarSrc, sidecarDest, sidecarMode, imp.cfg.TransferHooks)
 		if err != nil {
-			return nil, fmt.Errorf("transfer sidecar %q: %w", sidecarSrc, err)
+			return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("transfer sidecar %q: %w", sidecarSrc, err))...)
 		}
 		if sidecarMode == TransferModeMove && sidecarRes.FallbackCopied {
 			if err := os.Remove(sidecarSrc); err != nil && !os.IsNotExist(err) {
-				return nil, fmt.Errorf("remove moved sidecar source %q: %w", sidecarSrc, err)
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("remove moved sidecar source %q: %w", sidecarSrc, err))
 			}
 		}
 		claimed[sidecarSrc] = true
 		transferred = append(transferred, sidecarDest)
 	}
 
-	return transferred, nil
+	return transferred, errors.Join(cleanupErrs...)
 }
 
 func sameEpisodeNumberSet(parsed *domain.ParsedEpisodeInfo, matched []domain.Episode) bool {
@@ -1439,14 +1435,21 @@ func allEpisodesLinkedTo(episodes []domain.Episode, episodeFileID int64) bool {
 	return true
 }
 
-func episodeRowsContainPath(rows []sqlc.EpisodeFile, targetPath string) bool {
+func findEpisodeRowAtPath(rows []sqlc.EpisodeFile, seriesDir, targetPath string) (sqlc.EpisodeFile, bool) {
 	cleaned := filepath.Clean(targetPath)
 	for _, r := range rows {
-		if filepath.Clean(r.Path) == cleaned {
-			return true
+		rowPath := storedRowPath(r.Path, r.RelativePath, seriesDir)
+		if rowPath == "" {
+			continue
+		}
+		if filepath.Clean(rowPath) == cleaned {
+			return r, true
+		}
+		if resolved, err := resolvePathWithMissingTail(rowPath); err == nil && filepath.Clean(resolved) == cleaned {
+			return r, true
 		}
 	}
-	return false
+	return sqlc.EpisodeFile{}, false
 }
 
 func expectedEpisodesForDownload(series domain.Series, episodes []domain.Episode, req ImportEpisodeRequest) []domain.Episode {

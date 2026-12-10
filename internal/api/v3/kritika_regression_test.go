@@ -1,12 +1,9 @@
 package v3
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,35 +14,23 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-func doV3JSONRequest(t *testing.T, h *apiTestHarness, method, target string, body any) *httptest.ResponseRecorder {
-	t.Helper()
-	var buf bytes.Buffer
-	if body != nil {
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			t.Fatalf("encode body: %v", err)
-		}
-	}
-	req := httptest.NewRequest(method, target, &buf)
-	req.Header.Set("X-Api-Key", "test-super-secret-api-key-123456")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	rec := httptest.NewRecorder()
-	h.srv.Handler().ServeHTTP(rec, req)
-	return rec
-}
-
 func TestUpdateMovieAndEditorRejectInvalidMoveBeforePersisting(t *testing.T) {
 	ctx := context.Background()
 	h := newAPITestHarness(t)
 
+	validRoot := filepath.Join(h.tempDir, "valid-movies")
 	oldRoot := filepath.Join(h.tempDir, "old-movies")
 	newRoot := filepath.Join(h.tempDir, "new-movies")
+	validMovieDir := filepath.Join(validRoot, "Arrival (2016)")
 	oldMovieDir := filepath.Join(oldRoot, "Inception (2010)")
-	for _, d := range []string{oldMovieDir, newRoot} {
+	for _, d := range []string{validMovieDir, oldMovieDir, newRoot} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	validMovieFile := filepath.Join(validMovieDir, "Arrival (2016).mkv")
+	if err := os.WriteFile(validMovieFile, []byte("valid-movie-bytes"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	movieFile := filepath.Join(oldMovieDir, "Inception (2010).mkv")
 	if err := os.WriteFile(movieFile, []byte("movie-bytes"), 0o644); err != nil {
@@ -53,6 +38,14 @@ func TestUpdateMovieAndEditorRejectInvalidMoveBeforePersisting(t *testing.T) {
 	}
 
 	nowStr := h.now.Format(time.RFC3339Nano)
+	if _, err := h.store.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       validRoot,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	oldRootRow, err := h.store.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
 		Path:       oldRoot,
 		Accessible: 1,
@@ -76,6 +69,29 @@ func TestUpdateMovieAndEditorRejectInvalidMoveBeforePersisting(t *testing.T) {
 		Cutoff:         7,
 		ItemsJson:      "[]",
 		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validMovieRow, err := h.store.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              329865,
+		ImdbID:              "tt2543164",
+		Title:               "Arrival",
+		OriginalTitle:       "Arrival",
+		SortTitle:           "arrival",
+		CleanTitle:          "arrival",
+		Year:                2016,
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                validMovieDir,
+		RootFolderPath:      validRoot,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +128,7 @@ func TestUpdateMovieAndEditorRejectInvalidMoveBeforePersisting(t *testing.T) {
 	newMovieDir := filepath.Join(newRoot, "Inception (2010)")
 
 	// 1. PUT /api/v3/movie/{id}?moveFiles=true must reject before saving the new path.
-	rec := doV3JSONRequest(t, h, http.MethodPut, fmt.Sprintf("/api/v3/movie/%d?moveFiles=true", movieRow.ID), MovieResource{
+	rec := h.doRaw(t, http.MethodPut, fmt.Sprintf("/api/v3/movie/%d?moveFiles=true", movieRow.ID), MovieResource{
 		ID:                  movieRow.ID,
 		TMDBID:              27205,
 		QualityProfileID:    qp.ID,
@@ -120,7 +136,7 @@ func TestUpdateMovieAndEditorRejectInvalidMoveBeforePersisting(t *testing.T) {
 		Monitored:           true,
 		RootFolderPath:      newRoot,
 		Path:                newMovieDir,
-	})
+	}, true)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("PUT /api/v3/movie/{id}?moveFiles=true status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -135,15 +151,29 @@ func TestUpdateMovieAndEditorRejectInvalidMoveBeforePersisting(t *testing.T) {
 		t.Fatalf("expected original file untouched: %v", err)
 	}
 
-	// 2. PUT /api/v3/movie/editor with moveFiles=true must also reject before persisting.
+	// 2. PUT /api/v3/movie/editor with moveFiles=true places a valid movie BEFORE the invalid one
+	// in the batch and must reject before persisting or moving EITHER movie.
 	moveTrue := true
-	recEditor := doV3JSONRequest(t, h, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{
-		MovieIDs:       []int64{movieRow.ID},
+	recEditor := h.doRaw(t, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{
+		MovieIDs:       []int64{validMovieRow.ID, movieRow.ID},
 		RootFolderPath: &newRoot,
 		MoveFiles:      &moveTrue,
-	})
+	}, true)
 	if recEditor.Code != http.StatusBadRequest {
 		t.Fatalf("PUT /api/v3/movie/editor status = %d, want 400 (body=%s)", recEditor.Code, recEditor.Body.String())
+	}
+	afterEditorValid, err := h.store.ReadQueries().GetMovie(ctx, validMovieRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterEditorValid.Path != validMovieDir || afterEditorValid.RootFolderPath != validRoot {
+		t.Fatalf("leading valid movie row mutated by rejected editor batch: path=%q root=%q, want %q / %q", afterEditorValid.Path, afterEditorValid.RootFolderPath, validMovieDir, validRoot)
+	}
+	if _, err := os.Stat(validMovieFile); err != nil {
+		t.Fatalf("expected leading valid movie file untouched: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(newRoot, "Arrival (2016)")); !os.IsNotExist(err) {
+		t.Fatalf("expected leading valid movie not moved into newRoot, lstat err=%v", err)
 	}
 	afterEditor, err := h.store.ReadQueries().GetMovie(ctx, movieRow.ID)
 	if err != nil {
@@ -247,7 +277,7 @@ func TestUpdateMovieAndEditorRejectSymlinkLeafMove(t *testing.T) {
 	destDir := filepath.Join(secondRoot, "Inception (2010)")
 
 	// PUT /api/v3/movie/{id}?moveFiles=true must reject moving a symlink leaf.
-	rec := doV3JSONRequest(t, h, http.MethodPut, fmt.Sprintf("/api/v3/movie/%d?moveFiles=true", aliasRow.ID), MovieResource{
+	rec := h.doRaw(t, http.MethodPut, fmt.Sprintf("/api/v3/movie/%d?moveFiles=true", aliasRow.ID), MovieResource{
 		ID:                  aliasRow.ID,
 		TMDBID:              27205,
 		QualityProfileID:    qp.ID,
@@ -255,18 +285,18 @@ func TestUpdateMovieAndEditorRejectSymlinkLeafMove(t *testing.T) {
 		Monitored:           true,
 		RootFolderPath:      secondRoot,
 		Path:                destDir,
-	})
+	}, true)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("PUT symlink move status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
 	}
 
 	// PUT /api/v3/movie/editor with moveFiles=true must also reject moving a symlink leaf.
 	moveTrue := true
-	recEditor := doV3JSONRequest(t, h, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{
+	recEditor := h.doRaw(t, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{
 		MovieIDs:       []int64{aliasRow.ID},
 		RootFolderPath: &secondRoot,
 		MoveFiles:      &moveTrue,
-	})
+	}, true)
 	if recEditor.Code != http.StatusBadRequest {
 		t.Fatalf("editor symlink move status = %d, want 400 (body=%s)", recEditor.Code, recEditor.Body.String())
 	}
@@ -327,11 +357,11 @@ func TestPostCommandReturnsConflictOnConflictingScanImportMode(t *testing.T) {
 	t.Cleanup(h.runner.Stop)
 
 	scanPath := filepath.Join(h.downloadsDir, "conflict-movie")
-	rec1 := doV3JSONRequest(t, h, http.MethodPost, "/api/v3/command", CommandPostRequest{
+	rec1 := h.doRaw(t, http.MethodPost, "/api/v3/command", CommandPostRequest{
 		Name:       scheduler.CommandDownloadedMoviesScan,
 		Path:       scanPath,
 		ImportMode: "move",
-	})
+	}, true)
 	if rec1.Code != http.StatusCreated {
 		t.Fatalf("initial POST /api/v3/command status = %d, want 201 (body=%s)", rec1.Code, rec1.Body.String())
 	}
@@ -342,11 +372,11 @@ func TestPostCommandReturnsConflictOnConflictingScanImportMode(t *testing.T) {
 		t.Fatalf("timed out waiting for first scan command to start")
 	}
 
-	rec2 := doV3JSONRequest(t, h, http.MethodPost, "/api/v3/command", CommandPostRequest{
+	rec2 := h.doRaw(t, http.MethodPost, "/api/v3/command", CommandPostRequest{
 		Name:       scheduler.CommandDownloadedMoviesScan,
 		Path:       scanPath,
 		ImportMode: "copy",
-	})
+	}, true)
 	if rec2.Code != http.StatusConflict {
 		t.Fatalf("conflicting POST /api/v3/command status = %d, want 409 (body=%s)", rec2.Code, rec2.Body.String())
 	}

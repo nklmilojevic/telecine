@@ -69,10 +69,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
 	// before taking the disk snapshot or altering episode_files / episode links.
 	for _, row := range existingRows {
-		rowPath := strings.TrimSpace(row.Path)
-		if rowPath == "" && row.RelativePath != "" {
-			rowPath = filepath.Join(seriesDir, filepath.FromSlash(row.RelativePath))
-		}
+		rowPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
 		if rowPath == "" {
 			continue
 		}
@@ -83,7 +80,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 		if _, cerr := EnsureContained(matchedRoot, resolvedOld); cerr != nil {
 			continue
 		}
-		if rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.Size, matchedRoot); rerr != nil {
+		if _, rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.ID, matchedRoot); rerr != nil {
 			return nil, rerr
 		}
 	}
@@ -133,17 +130,17 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	existingCount := 0
 
 	for _, row := range existingRows {
-		existingPath := filepath.Clean(row.Path)
-		if existingPath == "" || existingPath == "." {
-			existingPath = filepath.Clean(filepath.Join(seriesDir, filepath.FromSlash(row.RelativePath)))
-		}
-		resolvedExisting, cerr := EnsureContained(seriesDir, existingPath)
+		existingPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
 		var info os.FileInfo
 		var onDisk bool
-		if cerr == nil {
-			info, onDisk = diskFiles[filepath.Clean(resolvedExisting)]
-			if onDisk {
-				seenDisk[filepath.Clean(resolvedExisting)] = true
+		var resolvedExisting string
+		if existingPath != "" {
+			if resolved, cerr := EnsureContained(seriesDir, existingPath); cerr == nil {
+				resolvedExisting = resolved
+				info, onDisk = diskFiles[filepath.Clean(resolvedExisting)]
+				if onDisk {
+					seenDisk[filepath.Clean(resolvedExisting)] = true
+				}
 			}
 		}
 

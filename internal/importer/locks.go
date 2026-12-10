@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -24,15 +23,17 @@ type mediaLockKey struct {
 }
 
 type mediaLockEntry struct {
-	refs int
-	ch   chan struct{}
+	refs    int
+	waiters int
+	ch      chan struct{}
 }
 
 // mediaLockTable coordinates per-movie and per-series exclusive locks across all Importer
 // instances sharing the same backing store (including ephemeral scheduler/API instances).
 type mediaLockTable struct {
-	mu      sync.Mutex
-	entries map[mediaLockKey]*mediaLockEntry
+	mu           sync.Mutex
+	entries      map[mediaLockKey]*mediaLockEntry
+	waiterChange chan struct{}
 }
 
 var sharedMediaLocks = &mediaLockTable{
@@ -43,7 +44,7 @@ func storeLockScope(st *store.Store) string {
 	if st == nil {
 		return ""
 	}
-	p := strings.TrimSpace(st.Path())
+	p := st.Path()
 	if p == "" {
 		return fmt.Sprintf("store:%p", st)
 	}
@@ -70,28 +71,70 @@ func (t *mediaLockTable) acquire(ctx context.Context, key mediaLockKey) (func(),
 	entry.refs++
 	t.mu.Unlock()
 
-	select {
-	case entry.ch <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-entry.ch
-				t.mu.Lock()
-				entry.refs--
-				if entry.refs == 0 {
-					delete(t.entries, key)
-				}
-				t.mu.Unlock()
-			})
-		}, nil
-	case <-ctx.Done():
+	release := func() {
+		<-entry.ch
 		t.mu.Lock()
 		entry.refs--
 		if entry.refs == 0 {
 			delete(t.entries, key)
 		}
 		t.mu.Unlock()
+	}
+	var once sync.Once
+	unlock := func() {
+		once.Do(release)
+	}
+
+	select {
+	case entry.ch <- struct{}{}:
+		return unlock, nil
+	default:
+	}
+
+	t.mu.Lock()
+	entry.waiters++
+	if t.waiterChange != nil {
+		close(t.waiterChange)
+		t.waiterChange = nil
+	}
+	t.mu.Unlock()
+
+	select {
+	case entry.ch <- struct{}{}:
+		t.mu.Lock()
+		entry.waiters--
+		t.mu.Unlock()
+		return unlock, nil
+	case <-ctx.Done():
+		t.mu.Lock()
+		entry.waiters--
+		entry.refs--
+		if entry.refs == 0 {
+			delete(t.entries, key)
+		}
+		t.mu.Unlock()
 		return nil, ctx.Err()
+	}
+}
+
+func (t *mediaLockTable) waitForContention(ctx context.Context, key mediaLockKey) error {
+	for {
+		t.mu.Lock()
+		if entry, ok := t.entries[key]; ok && entry.waiters > 0 {
+			t.mu.Unlock()
+			return nil
+		}
+		if t.waiterChange == nil {
+			t.waiterChange = make(chan struct{})
+		}
+		ch := t.waiterChange
+		t.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 

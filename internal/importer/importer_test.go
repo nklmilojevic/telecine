@@ -1,6 +1,7 @@
 package importer_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -783,14 +784,18 @@ func TestRescanMovie(t *testing.T) {
 	}
 }
 
+var errSimulatedPostTransferProbe = errors.New("simulated post-transfer probe failure")
+
 type failOnPathProber struct {
 	inner    mediainfo.Prober
 	failPath string
+	hits     int
 }
 
-func (p failOnPathProber) Probe(ctx context.Context, filePath string) (*domain.MediaInfo, error) {
+func (p *failOnPathProber) Probe(ctx context.Context, filePath string) (*domain.MediaInfo, error) {
 	if filepath.Clean(filePath) == filepath.Clean(p.failPath) {
-		return nil, errors.New("simulated post-transfer probe failure")
+		p.hits++
+		return nil, errSimulatedPostTransferProbe
 	}
 	return p.inner.Probe(ctx, filePath)
 }
@@ -825,9 +830,10 @@ func TestMoveEXDEVFallbackPreservesSourceOnFailureAndRemovesOnCommit(t *testing.
 		MovieFolderFormat:        "{Movie Title} ({Release Year})",
 		StandardMovieFormat:      "{Movie Title} ({Release Year}) {Quality Full}",
 	}
+	probeFailer := &failOnPathProber{inner: mediainfo.NewFFProbe(), failPath: expectedDest}
 	impProbeFail := importer.New(
 		env.store,
-		failOnPathProber{inner: mediainfo.NewFFProbe(), failPath: expectedDest},
+		probeFailer,
 		organizer.NewBuilder(namingCfg),
 		importer.Config{
 			HardlinkEnabled:     false,
@@ -848,11 +854,14 @@ func TestMoveEXDEVFallbackPreservesSourceOnFailureAndRemovesOnCommit(t *testing.
 		Protocol:     domain.ProtocolUsenet,
 		CanMoveFiles: true,
 		TransferMode: importer.TransferModeMove,
-	}); err == nil {
-		t.Fatalf("expected probe failure after EXDEV fallback move")
+	}); !errors.Is(err, errSimulatedPostTransferProbe) {
+		t.Fatalf("expected injected post-transfer probe error (%v), got: %v", errSimulatedPostTransferProbe, err)
 	}
-	if gotBytes, rerr := os.ReadFile(srcFile); rerr != nil || len(gotBytes) != len(origBytes) {
-		t.Fatalf("expected source preserved after probe failure: err=%v len=%d want=%d", rerr, len(gotBytes), len(origBytes))
+	if probeFailer.hits != 1 {
+		t.Fatalf("expected post-transfer probe hook to be reached once, got %d hits", probeFailer.hits)
+	}
+	if gotBytes, rerr := os.ReadFile(srcFile); rerr != nil || !bytes.Equal(gotBytes, origBytes) {
+		t.Fatalf("expected source contents preserved verbatim after probe failure: err=%v len=%d want=%d", rerr, len(gotBytes), len(origBytes))
 	}
 	if _, serr := os.Stat(expectedDest); !os.IsNotExist(serr) {
 		t.Fatalf("expected destination rolled back after probe failure, stat err=%v", serr)
@@ -880,11 +889,11 @@ func TestMoveEXDEVFallbackPreservesSourceOnFailureAndRemovesOnCommit(t *testing.
 		Protocol:     domain.ProtocolUsenet,
 		CanMoveFiles: true,
 		TransferMode: importer.TransferModeMove,
-	}); err == nil {
-		t.Fatalf("expected DB commit failure after EXDEV fallback move")
+	}); err == nil || !strings.Contains(err.Error(), "simulated db commit failure") {
+		t.Fatalf("expected injected DB commit failure after EXDEV fallback move, got: %v", err)
 	}
-	if gotBytes, rerr := os.ReadFile(srcFile); rerr != nil || len(gotBytes) != len(origBytes) {
-		t.Fatalf("expected source preserved after DB failure: err=%v len=%d want=%d", rerr, len(gotBytes), len(origBytes))
+	if gotBytes, rerr := os.ReadFile(srcFile); rerr != nil || !bytes.Equal(gotBytes, origBytes) {
+		t.Fatalf("expected source contents preserved verbatim after DB failure: err=%v len=%d want=%d", rerr, len(gotBytes), len(origBytes))
 	}
 	if _, serr := os.Stat(expectedDest); !os.IsNotExist(serr) {
 		t.Fatalf("expected destination rolled back after DB failure, stat err=%v", serr)
@@ -912,8 +921,8 @@ func TestMoveEXDEVFallbackPreservesSourceOnFailureAndRemovesOnCommit(t *testing.
 	if _, serr := os.Stat(srcFile); !os.IsNotExist(serr) {
 		t.Fatalf("expected source removed after successful EXDEV move commit, stat err=%v", serr)
 	}
-	if _, serr := os.Stat(res.DestinationPath); serr != nil {
-		t.Fatalf("expected destination present at %q: %v", res.DestinationPath, serr)
+	if gotBytes, rerr := os.ReadFile(res.DestinationPath); rerr != nil || !bytes.Equal(gotBytes, origBytes) {
+		t.Fatalf("expected destination contents preserved verbatim at %q: err=%v len=%d want=%d", res.DestinationPath, rerr, len(gotBytes), len(origBytes))
 	}
 }
 
@@ -1131,7 +1140,7 @@ func TestMovieRollbackSamePathUpgradePreservesDestOnRestoreError(t *testing.T) {
 		t.Fatalf("initial import: %v", err)
 	}
 	destPath := resOld.DestinationPath
-	backupPath := destPath + importer.BackupFileSuffix
+	backupPath := importer.BackupPathForRow(destPath, resOld.MovieFile.ID)
 
 	srcNew := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
 	generateTestVideo(t, srcNew, 5, oldTime)
@@ -1363,7 +1372,7 @@ func TestRescanMovieRecoversInterruptedBackupBeforeSnapshot(t *testing.T) {
 			t.Fatalf("initial import: %v", err)
 		}
 		destPath := resOld.DestinationPath
-		backupPath := destPath + importer.BackupFileSuffix
+		backupPath := importer.BackupPathForRow(destPath, resOld.MovieFile.ID)
 
 		// Simulate crash after promoting a differently sized replacement, before DB commit.
 		srcUncommitted := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-POSTNEW.mkv")
@@ -1455,7 +1464,7 @@ func TestRescanMovieWaitsForActiveSamePathUpgradeAcrossInstances(t *testing.T) {
 		t.Fatalf("initial import: %v", err)
 	}
 	destPath := resOld.DestinationPath
-	backupPath := destPath + importer.BackupFileSuffix
+	backupPath := importer.BackupPathForRow(destPath, resOld.MovieFile.ID)
 
 	srcNew := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
 	generateTestVideo(t, srcNew, 5, oldTime)
@@ -1533,12 +1542,18 @@ func TestRescanMovieWaitsForActiveSamePathUpgradeAcrossInstances(t *testing.T) {
 		rescanDone <- rescanOutcome{res: res, err: rerr}
 	}()
 
-	// RescanMovie must stay blocked on the shared per-movie lock until the upgrade commits and cleans up.
+	// Deterministically wait until RescanMovie is queued on the shared per-movie lock.
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	if err := importer.WaitForMovieLockContention(waitCtx, env.store, env.movie.ID); err != nil {
+		close(releasePromoteCh)
+		t.Fatalf("timed out waiting for RescanMovie to contend on per-movie lock: %v", err)
+	}
 	select {
 	case out := <-rescanDone:
 		close(releasePromoteCh)
 		t.Fatalf("RescanMovie completed before active upgrade released lock: res=%+v err=%v", out.res, out.err)
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	if got := statSize(t, destPath); got != newSize {
 		close(releasePromoteCh)
@@ -1574,7 +1589,7 @@ func TestRescanMovieWaitsForActiveSamePathUpgradeAcrossInstances(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read final destPath: %v", err)
 	}
-	if len(gotBytes) != len(wantBytes) || string(gotBytes) != string(wantBytes) {
+	if !bytes.Equal(gotBytes, wantBytes) {
 		t.Fatalf("committed replacement content did not survive: got %d bytes, want %d bytes", len(gotBytes), len(wantBytes))
 	}
 	if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
@@ -1587,5 +1602,520 @@ func TestRescanMovieWaitsForActiveSamePathUpgradeAcrossInstances(t *testing.T) {
 	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(ctx, env.movie.ID)
 	if err != nil || len(rows) != 1 || rows[0].Size != newSize {
 		t.Fatalf("expected single committed movie_file with size %d, got rows=%+v err=%v", newSize, rows, err)
+	}
+}
+
+func TestMovieBackupReconciliationByRowIdentitySameLength(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+
+	t.Run("restores uncommitted same-length promotion even when DB size matches dest", func(t *testing.T) {
+		env := setupTestEnv(t)
+		oldTime := env.now.Add(-1 * time.Minute)
+		srcOld := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-SAME1.mkv")
+		generateTestVideo(t, srcOld, 2, oldTime)
+
+		imp := newTestImporter(env)
+		resOld, err := imp.ImportDownload(ctx, importer.ImportRequest{
+			DownloadID: "dl-same-len-old",
+			Title:      "Arrival.2016.1080p.WEB-DL.x264-SAME1",
+			SourcePath: srcOld,
+			MovieID:    env.movie.ID,
+			Protocol:   domain.ProtocolTorrent,
+		})
+		if err != nil {
+			t.Fatalf("initial import: %v", err)
+		}
+		destPath := resOld.DestinationPath
+		oldBytes, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		backupPath := importer.BackupPathForRow(destPath, resOld.MovieFile.ID)
+
+		// Construct distinct content with the exact same byte length as the committed file.
+		uncommittedBytes := append([]byte(nil), oldBytes...)
+		uncommittedBytes[len(uncommittedBytes)-1] ^= 0xff
+		if bytes.Equal(uncommittedBytes, oldBytes) {
+			t.Fatalf("expected distinct bytes with identical length")
+		}
+
+		// Simulate crash after promoting uncommitted replacement, before DB commit.
+		if err := os.Rename(destPath, backupPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(destPath, uncommittedBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rescanRes, err := imp.RescanMovie(ctx, env.movie.ID)
+		if err != nil {
+			t.Fatalf("RescanMovie failed: %v", err)
+		}
+		if len(rescanRes.Removed) != 0 || len(rescanRes.Updated) != 0 {
+			t.Fatalf("expected no DB changes after restoring original, got %+v", rescanRes)
+		}
+		gotBytes, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, oldBytes) {
+			t.Fatalf("expected original committed bytes restored by row identity")
+		}
+		if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
+			t.Fatalf("expected backup %q moved back to destPath, err=%v", backupPath, err)
+		}
+	})
+
+	t.Run("disposes stale backup after committed same-length upgrade", func(t *testing.T) {
+		env := setupTestEnv(t)
+		oldTime := env.now.Add(-1 * time.Minute)
+		srcOld := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-SAME2A.mkv")
+		generateTestVideo(t, srcOld, 2, oldTime)
+
+		imp := newTestImporter(env)
+		resOld, err := imp.ImportDownload(ctx, importer.ImportRequest{
+			DownloadID: "dl-same-len-commit-old",
+			Title:      "Arrival.2016.1080p.WEB-DL.x264-SAME2A",
+			SourcePath: srcOld,
+			MovieID:    env.movie.ID,
+			Protocol:   domain.ProtocolTorrent,
+		})
+		if err != nil {
+			t.Fatalf("initial import: %v", err)
+		}
+
+		srcNew := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-SAME2B.mkv")
+		generateTestVideo(t, srcNew, 2, oldTime)
+		oldBytes, err := os.ReadFile(resOld.DestinationPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resNew, err := imp.ImportDownload(ctx, importer.ImportRequest{
+			DownloadID: "dl-same-len-commit-new",
+			Title:      "Arrival.2016.1080p.WEB-DL.x264-SAME2B",
+			SourcePath: srcNew,
+			MovieID:    env.movie.ID,
+			Protocol:   domain.ProtocolTorrent,
+		})
+		if err != nil {
+			t.Fatalf("upgrade import: %v", err)
+		}
+		if resNew.MovieFile.ID <= resOld.MovieFile.ID {
+			t.Fatalf("expected strictly increasing row IDs: new=%d old=%d", resNew.MovieFile.ID, resOld.MovieFile.ID)
+		}
+		newBytes, err := os.ReadFile(resNew.DestinationPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate crash after DB commit of resNew, before disposing old row's backup (even with identical size).
+		staleBackup := importer.BackupPathForRow(resNew.DestinationPath, resOld.MovieFile.ID)
+		if err := os.WriteFile(staleBackup, oldBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := imp.RescanMovie(ctx, env.movie.ID); err != nil {
+			t.Fatalf("RescanMovie failed: %v", err)
+		}
+		if _, err := os.Lstat(staleBackup); !os.IsNotExist(err) {
+			t.Fatalf("expected stale backup %q disposed after committed upgrade, err=%v", staleBackup, err)
+		}
+		gotBytes, err := os.ReadFile(resNew.DestinationPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, newBytes) {
+			t.Fatalf("expected committed replacement bytes preserved")
+		}
+	})
+}
+
+func TestMovieSamePathUpgradeRefusesDirectoryAtDestination(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	srcFile := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-DIRTEST.mkv")
+	generateTestVideo(t, srcFile, 2, oldTime)
+
+	expectedDest := filepath.Join(mustEvalPath(t, env.movie.Path), "Arrival (2016) WEBDL-1080p.mkv")
+	if err := os.MkdirAll(expectedDest, 0o750); err != nil {
+		t.Fatalf("mkdir expectedDest: %v", err)
+	}
+	marker := filepath.Join(expectedDest, "keep.txt")
+	if err := os.WriteFile(marker, []byte("precious"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	imp := newTestImporter(env)
+	_, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-dir-dest",
+		Title:      "Arrival.2016.1080p.WEB-DL.x264-DIRTEST",
+		SourcePath: srcFile,
+		MovieID:    env.movie.ID,
+		Protocol:   domain.ProtocolTorrent,
+	})
+	if err == nil {
+		t.Fatalf("expected error when destination path is a directory")
+	}
+	info, lerr := os.Lstat(expectedDest)
+	if lerr != nil || !info.IsDir() {
+		t.Fatalf("expected directory at %q preserved untouched, info=%v err=%v", expectedDest, info, lerr)
+	}
+	if got, rerr := os.ReadFile(marker); rerr != nil || string(got) != "precious" {
+		t.Fatalf("expected directory contents untouched: err=%v got=%q", rerr, string(got))
+	}
+	entries, err := os.ReadDir(filepath.Dir(expectedDest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), importer.BackupFileSuffix) {
+			t.Fatalf("unexpected recovery backup created for directory destination: %q", entry.Name())
+		}
+	}
+}
+
+func TestMoviePostCommitCleanupFailureRemainsActionableAcrossRetries(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permissions")
+	}
+	requireFFmpeg(t)
+	ctx := context.Background()
+
+	t.Run("EXDEV move source cleanup failure stays ImportBlocked until resolved", func(t *testing.T) {
+		env := setupTestEnv(t)
+		oldTime := env.now.Add(-1 * time.Minute)
+
+		roDir := filepath.Join(env.downloadDir, "ro-retry-src")
+		if err := os.MkdirAll(roDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+		srcFile := filepath.Join(roDir, "Arrival.2016.1080p.WEB-DL.x264-RORETRY.mkv")
+		generateTestVideo(t, srcFile, 2, oldTime)
+		resolvedSrcFile := mustEvalPath(t, srcFile)
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatalf("chmod roDir: %v", err)
+		}
+
+		impEXDEV := newTestImporter(env, func(cfg *importer.Config) {
+			cfg.TransferHooks = importer.TransferHooks{
+				Rename: func(oldpath, newpath string) error {
+					if filepath.Clean(oldpath) == filepath.Clean(resolvedSrcFile) {
+						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+					}
+					return os.Rename(oldpath, newpath)
+				},
+			}
+		})
+
+		req := importer.ImportRequest{
+			DownloadID:   "dl-move-ro-retry",
+			Title:        "Arrival.2016.1080p.WEB-DL.x264-RORETRY",
+			SourcePath:   srcFile,
+			MovieID:      env.movie.ID,
+			Protocol:     domain.ProtocolUsenet,
+			CanMoveFiles: true,
+			TransferMode: importer.TransferModeMove,
+		}
+
+		// Attempt 1: DB commits, source removal fails -> ImportBlocked + error.
+		res1, err1 := impEXDEV.ImportDownload(ctx, req)
+		if err1 == nil {
+			t.Fatalf("attempt 1: expected source cleanup error")
+		}
+		if res1 == nil || res1.TrackedDownload == nil || res1.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
+			t.Fatalf("attempt 1: expected TrackedDownloadStateImportBlocked, got %+v", res1)
+		}
+
+		// Attempt 2 while source dir is STILL read-only: must NOT silently succeed.
+		req.TrackedDownload = res1.TrackedDownload
+		res2, err2 := impEXDEV.ImportDownload(ctx, req)
+		if err2 == nil {
+			t.Fatalf("attempt 2: expected retry to keep failing while source file cannot be removed")
+		}
+		if res2 == nil || res2.TrackedDownload == nil || res2.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
+			t.Fatalf("attempt 2: expected TrackedDownloadStateImportBlocked, got %+v", res2)
+		}
+		if _, serr := os.Stat(srcFile); serr != nil {
+			t.Fatalf("attempt 2: expected source file still present while read-only: %v", serr)
+		}
+
+		// Fix directory permissions and retry Attempt 3: cleanup completes and marks Imported.
+		if err := os.Chmod(roDir, 0o755); err != nil {
+			t.Fatalf("chmod writable: %v", err)
+		}
+		req.TrackedDownload = res2.TrackedDownload
+		res3, err3 := impEXDEV.ImportDownload(ctx, req)
+		if err3 != nil {
+			t.Fatalf("attempt 3: expected retry after fixing permissions to succeed, got: %v", err3)
+		}
+		if !res3.AlreadyImported {
+			t.Fatalf("attempt 3: expected AlreadyImported=true")
+		}
+		if res3.TrackedDownload == nil || res3.TrackedDownload.State != domain.TrackedDownloadStateImported {
+			t.Fatalf("attempt 3: expected TrackedDownloadStateImported, got %+v", res3.TrackedDownload)
+		}
+		if _, serr := os.Stat(srcFile); !os.IsNotExist(serr) {
+			t.Fatalf("attempt 3: expected source file removed on retry, stat err=%v", serr)
+		}
+	})
+
+	t.Run("same-path upgrade backup disposal failure stays ImportBlocked until resolved", func(t *testing.T) {
+		env := setupTestEnv(t)
+		oldTime := env.now.Add(-1 * time.Minute)
+
+		srcOld := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-UPOLD.mkv")
+		generateTestVideo(t, srcOld, 2, oldTime)
+		oldSize := statSize(t, srcOld)
+		imp := newTestImporter(env)
+		resOld, err := imp.ImportDownload(ctx, importer.ImportRequest{
+			DownloadID: "dl-bak-retry-old",
+			Title:      "Arrival.2016.1080p.WEB-DL.x264-UPOLD",
+			SourcePath: srcOld,
+			MovieID:    env.movie.ID,
+			Protocol:   domain.ProtocolTorrent,
+		})
+		if err != nil {
+			t.Fatalf("initial import: %v", err)
+		}
+		backupPath := importer.BackupPathForRow(resOld.DestinationPath, resOld.MovieFile.ID)
+
+		srcNew := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-UPNEW.mkv")
+		generateTestVideo(t, srcNew, 5, oldTime)
+
+		badRecycle := filepath.Join(t.TempDir(), "file-blocking-recycle")
+		if err := os.WriteFile(badRecycle, []byte("block"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		impBad := newTestImporter(env, func(cfg *importer.Config) {
+			cfg.RecycleBinPath = badRecycle
+		})
+
+		req := importer.ImportRequest{
+			DownloadID: "dl-bak-retry-new",
+			Title:      "Arrival.2016.1080p.WEB-DL.x264-UPNEW",
+			SourcePath: srcNew,
+			MovieID:    env.movie.ID,
+			Protocol:   domain.ProtocolTorrent,
+		}
+
+		res1, err1 := impBad.ImportDownload(ctx, req)
+		if err1 == nil {
+			t.Fatalf("attempt 1: expected recycle bin disposal failure")
+		}
+		if res1 == nil || res1.TrackedDownload == nil || res1.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
+			t.Fatalf("attempt 1: expected TrackedDownloadStateImportBlocked, got %+v", res1)
+		}
+		if _, serr := os.Lstat(backupPath); serr != nil {
+			t.Fatalf("attempt 1: expected backup %q still on disk after failed disposal: %v", backupPath, serr)
+		}
+
+		// Retry with same broken recycle bin: must stay ImportBlocked and error.
+		req.TrackedDownload = res1.TrackedDownload
+		res2, err2 := impBad.ImportDownload(ctx, req)
+		if err2 == nil {
+			t.Fatalf("attempt 2: expected retry with broken recycle bin to keep failing")
+		}
+		if res2 == nil || res2.TrackedDownload == nil || res2.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
+			t.Fatalf("attempt 2: expected TrackedDownloadStateImportBlocked, got %+v", res2)
+		}
+
+		// Retry with working recycle bin: disposes backup and marks Imported.
+		goodRecycle := filepath.Join(t.TempDir(), "good-recycle")
+		impGood := newTestImporter(env, func(cfg *importer.Config) {
+			cfg.RecycleBinPath = goodRecycle
+		})
+		req.TrackedDownload = res2.TrackedDownload
+		res3, err3 := impGood.ImportDownload(ctx, req)
+		if err3 != nil {
+			t.Fatalf("attempt 3: expected retry with healthy recycle bin to succeed, got: %v", err3)
+		}
+		if !res3.AlreadyImported || res3.TrackedDownload.State != domain.TrackedDownloadStateImported {
+			t.Fatalf("attempt 3: expected AlreadyImported=true and Imported state, got %+v", res3)
+		}
+		if _, serr := os.Lstat(backupPath); !os.IsNotExist(serr) {
+			t.Fatalf("attempt 3: expected backup %q disposed, err=%v", backupPath, serr)
+		}
+		if len(res3.RecycledFiles) != 1 || statSize(t, res3.RecycledFiles[0]) != oldSize {
+			t.Fatalf("attempt 3: expected old backup recycled with size %d, got %+v", oldSize, res3.RecycledFiles)
+		}
+	})
+}
+
+func TestMovieBackupRecoveryPreservesStoredFilenameWhitespace(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+
+	t.Run("RescanMovie preserves leading whitespace in RelativePath", func(t *testing.T) {
+		env := setupTestEnv(t)
+		oldTime := env.now.Add(-1 * time.Minute)
+
+		realMovieDir := mustEvalPath(t, env.movie.Path)
+		fileName := " Arrival (2016) WEBDL-1080p.mkv"
+		destPath := filepath.Join(realMovieDir, fileName)
+		generateTestVideo(t, destPath, 2, oldTime)
+		origBytes, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		qualJSON, err := json.Marshal(domain.QualityModel{Quality: domain.QualityWEBDL1080p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mfRow, err := env.store.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+			MovieID:       env.movie.ID,
+			RelativePath:  fileName,
+			Path:          "",
+			Size:          int64(len(origBytes)),
+			DateAdded:     env.now.Format(time.RFC3339Nano),
+			QualityJson:   string(qualJSON),
+			LanguagesJson: "[]",
+			ReleaseGroup:  "GRP",
+		})
+		if err != nil {
+			t.Fatalf("CreateMovieFile: %v", err)
+		}
+
+		backupPath := importer.BackupPathForRow(destPath, mfRow.ID)
+		if err := os.Rename(destPath, backupPath); err != nil {
+			t.Fatalf("simulate interrupted backup: %v", err)
+		}
+
+		imp := newTestImporter(env)
+		rescanRes, err := imp.RescanMovie(ctx, env.movie.ID)
+		if err != nil {
+			t.Fatalf("RescanMovie failed: %v", err)
+		}
+		if len(rescanRes.Removed) != 0 {
+			t.Fatalf("expected 0 removed rows, got %+v", rescanRes)
+		}
+		gotBytes, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatalf("expected leading-space movie file restored at %q: %v", destPath, err)
+		}
+		if !bytes.Equal(gotBytes, origBytes) {
+			t.Fatalf("restored bytes mismatch for leading-space movie filename")
+		}
+		if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
+			t.Fatalf("expected backup %q restored away, err=%v", backupPath, err)
+		}
+	})
+
+	t.Run("ImportDownload preserves trailing whitespace in stored Path", func(t *testing.T) {
+		env := setupTestEnv(t)
+		oldTime := env.now.Add(-1 * time.Minute)
+
+		realMovieDir := mustEvalPath(t, env.movie.Path)
+		fileName := "Arrival (2016) WEBDL-1080p.mkv "
+		destPath := filepath.Join(realMovieDir, fileName)
+		generateTestVideo(t, destPath, 2, oldTime)
+		origBytes, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		qualJSON, err := json.Marshal(domain.QualityModel{Quality: domain.QualityWEBDL1080p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mfRow, err := env.store.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+			MovieID:       env.movie.ID,
+			RelativePath:  fileName,
+			Path:          destPath,
+			Size:          int64(len(origBytes)),
+			DateAdded:     env.now.Format(time.RFC3339Nano),
+			QualityJson:   string(qualJSON),
+			LanguagesJson: "[]",
+			ReleaseGroup:  "GRP",
+		})
+		if err != nil {
+			t.Fatalf("CreateMovieFile: %v", err)
+		}
+
+		backupPath := importer.BackupPathForRow(destPath, mfRow.ID)
+		if err := os.Rename(destPath, backupPath); err != nil {
+			t.Fatalf("simulate interrupted backup: %v", err)
+		}
+
+		// Trigger ImportDownload with a DB commit failure so backup recovery runs without deleting the old file.
+		if _, err := env.store.WriterDB().ExecContext(ctx, `
+			CREATE TRIGGER fail_ws_import BEFORE INSERT ON history
+			BEGIN
+				SELECT RAISE(ABORT, 'abort after recovery');
+			END;
+		`); err != nil {
+			t.Fatal(err)
+		}
+		srcNew := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-WS.mkv")
+		generateTestVideo(t, srcNew, 3, oldTime)
+		imp := newTestImporter(env)
+		if _, err := imp.ImportDownload(ctx, importer.ImportRequest{
+			DownloadID: "dl-ws-path",
+			Title:      "Arrival.2016.1080p.WEB-DL.x264-WS",
+			SourcePath: srcNew,
+			MovieID:    env.movie.ID,
+			Protocol:   domain.ProtocolTorrent,
+		}); err == nil {
+			t.Fatalf("expected simulated DB failure")
+		}
+
+		gotBytes, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatalf("expected trailing-space movie file restored at %q: %v", destPath, err)
+		}
+		if !bytes.Equal(gotBytes, origBytes) {
+			t.Fatalf("restored bytes mismatch for trailing-space movie Path")
+		}
+		if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
+			t.Fatalf("expected backup %q restored away, err=%v", backupPath, err)
+		}
+	})
+}
+
+func TestStoreLockScopePreservesDatabaseFilenameWhitespace(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	dbNormal := filepath.Join(dir, "telecine.db")
+	dbTrailingSpace := filepath.Join(dir, "telecine.db ")
+	dbSymlink := filepath.Join(dir, "alias.db")
+
+	stNormal, err := store.Open(ctx, dbNormal)
+	if err != nil {
+		t.Fatalf("open normal db: %v", err)
+	}
+	t.Cleanup(func() { _ = stNormal.Close() })
+
+	stSpace, err := store.Open(ctx, dbTrailingSpace)
+	if err != nil {
+		t.Fatalf("open trailing-space db: %v", err)
+	}
+	t.Cleanup(func() { _ = stSpace.Close() })
+
+	if err := os.Symlink(dbTrailingSpace, dbSymlink); err != nil {
+		t.Fatalf("symlink db: %v", err)
+	}
+	stAlias, err := store.Open(ctx, dbSymlink)
+	if err != nil {
+		t.Fatalf("open symlink db: %v", err)
+	}
+	t.Cleanup(func() { _ = stAlias.Close() })
+
+	scopeNormal := importer.StoreLockScopeForTest(stNormal)
+	scopeSpace := importer.StoreLockScopeForTest(stSpace)
+	scopeAlias := importer.StoreLockScopeForTest(stAlias)
+
+	if scopeNormal == scopeSpace {
+		t.Fatalf("expected distinct lock scopes for %q and %q, both got %q", dbNormal, dbTrailingSpace, scopeNormal)
+	}
+	if scopeSpace != scopeAlias {
+		t.Fatalf("expected symlink to trailing-space DB to share lock scope: space=%q alias=%q", scopeSpace, scopeAlias)
 	}
 }

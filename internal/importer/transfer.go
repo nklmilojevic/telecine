@@ -10,6 +10,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -22,6 +24,10 @@ const (
 	// Unlike TempFileSuffix, backups are never deleted by CleanupStaleTempFiles.
 	BackupFileSuffix = ".telecine.bak"
 	maxTempNameLen   = 255
+
+	backupRowTagPrefix = ".id"
+	// maxBackupRowTagLen is len(".id") + len("9223372036854775807") = 22 bytes.
+	maxBackupRowTagLen = len(backupRowTagPrefix) + 19
 )
 
 var (
@@ -62,6 +68,9 @@ func (h TransferHooks) renameFn() func(oldpath, newpath string) error {
 type TransferResult struct {
 	ModeUsed       TransferMode
 	AlreadyPresent bool
+	// FallbackCopied is true when a hardlink or move fell back to an atomic copy across devices (EXDEV).
+	// For TransferModeMove, TransferFile intentionally leaves src intact so callers can remove src only
+	// after post-transfer verification and database commit succeed.
 	FallbackCopied bool
 }
 
@@ -83,6 +92,10 @@ func SameFile(src, dst string) (bool, error) {
 
 // TransferFile places src at dst atomically according to mode, converging idempotently
 // when dst already matches src's inode and size.
+//
+// When mode is TransferModeMove and os.Rename fails with EXDEV, TransferFile copies src
+// atomically to dst and intentionally leaves src on disk with FallbackCopied=true. The caller
+// finishes the cross-device move by removing src only after verification and commit succeed.
 func TransferFile(ctx context.Context, src, dst string, mode TransferMode, hooks TransferHooks) (TransferResult, error) {
 	if err := ctx.Err(); err != nil {
 		return TransferResult{}, err
@@ -144,6 +157,8 @@ func TransferFile(ctx context.Context, src, dst string, mode TransferMode, hooks
 		if err := copyAtomic(ctx, src, dst, renameFn); err != nil {
 			return TransferResult{}, err
 		}
+		// Leave src intact on EXDEV; the caller completes the cross-device move by removing
+		// src after post-transfer verification and DB commit succeed.
 		return TransferResult{ModeUsed: TransferModeCopy, FallbackCopied: true}, nil
 
 	default:
@@ -220,10 +235,98 @@ func tempPathForDest(dst string) string {
 	return suffixedPathForDest(dst, TempFileSuffix)
 }
 
-// backupPathForDest returns a deterministic recovery backup path in the same directory as dst
-// using BackupFileSuffix so CleanupStaleTempFiles never deletes an interrupted upgrade's original.
+// backupPathForDest returns the legacy untagged recovery backup path in the same directory as dst.
 func backupPathForDest(dst string) string {
 	return suffixedPathForDest(dst, BackupFileSuffix)
+}
+
+// backupPrefixForDest returns the directory and deterministic basename prefix shared by all
+// row-tagged recovery backups for dst, independent of rowID so backups remain discoverable
+// after a replacement row commits with a newer AUTOINCREMENT ID.
+func backupPrefixForDest(dst string) (dir, prefix string) {
+	dir = filepath.Dir(dst)
+	base := filepath.Base(dst)
+	if len(base)+maxBackupRowTagLen+len(BackupFileSuffix) <= maxTempNameLen {
+		return dir, base
+	}
+	sum := sha256.Sum256([]byte(base + BackupFileSuffix))
+	hashTag := "." + hex.EncodeToString(sum[:8])
+	budget := maxTempNameLen - len(hashTag) - maxBackupRowTagLen - len(BackupFileSuffix)
+	if budget < 0 {
+		budget = 0
+	}
+	return dir, truncateUTF8Bytes(base, budget) + hashTag
+}
+
+// backupPathForDestRow returns a deterministic recovery backup path in the same directory as dst
+// tagged with the superseded DB row ID so recovery proves commit state by row identity rather than
+// file length, while still ending in BackupFileSuffix.
+func backupPathForDestRow(dst string, rowID int64) string {
+	if rowID <= 0 {
+		return backupPathForDest(dst)
+	}
+	dir, prefix := backupPrefixForDest(dst)
+	return filepath.Join(dir, fmt.Sprintf("%s%s%d%s", prefix, backupRowTagPrefix, rowID, BackupFileSuffix))
+}
+
+type recoveryBackup struct {
+	path     string
+	rowID    int64
+	hasRowID bool
+}
+
+func findRecoveryBackups(dst string) ([]recoveryBackup, error) {
+	dir, prefix := backupPrefixForDest(dst)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read directory %q for recovery backups: %w", dir, err)
+	}
+
+	taggedPrefix := prefix + backupRowTagPrefix
+	legacyName := filepath.Base(backupPathForDest(dst))
+
+	var found []recoveryBackup
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, BackupFileSuffix) {
+			continue
+		}
+		if strings.HasPrefix(name, taggedPrefix) {
+			idStr := strings.TrimSuffix(strings.TrimPrefix(name, taggedPrefix), BackupFileSuffix)
+			if rowID, ok := parsePositiveRowID(idStr); ok {
+				found = append(found, recoveryBackup{
+					path:     filepath.Join(dir, name),
+					rowID:    rowID,
+					hasRowID: true,
+				})
+				continue
+			}
+		}
+		if name == legacyName {
+			found = append(found, recoveryBackup{
+				path:     filepath.Join(dir, name),
+				hasRowID: false,
+			})
+		}
+	}
+	sort.Slice(found, func(i, j int) bool {
+		return found[i].path < found[j].path
+	})
+	return found, nil
+}
+
+func parsePositiveRowID(s string) (int64, bool) {
+	if s == "" || s[0] < '1' || s[0] > '9' {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, strconv.FormatInt(id, 10) == s
 }
 
 func suffixedPathForDest(dst, suffix string) string {
