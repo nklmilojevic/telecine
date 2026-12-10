@@ -77,10 +77,7 @@ func (j *jellyfinNotifier) Notify(ctx context.Context, event Event) error {
 		},
 	}
 
-	targetURL := j.baseURL + "/Library/Movies/Updated"
-	if event.isSeriesEvent() {
-		targetURL = j.baseURL + "/Library/Media/Updated"
-	}
+	targetURL := j.baseURL + "/Library/Media/Updated"
 	status, body, err := doJSONRequest(ctx, j.client, http.MethodPost, targetURL, payload, j.headers(), "", "")
 	if err != nil {
 		return combineRedactor(j.baseRed, j.ownRed, fmt.Errorf("jellyfin %q update failed: %w", j.cfg.Name, err))

@@ -338,9 +338,14 @@ func (s *Spec) resolveSchema(sc *Schema, activeRefs map[string]bool) (*Schema, b
 	nullable := sc.Nullable
 	cur := sc
 	localSeen := make(map[string]bool)
-	for cur.Ref != "" {
+	for hop := 0; cur.Ref != ""; hop++ {
 		if localSeen[cur.Ref] {
 			return nil, false, fmt.Errorf("cyclic schema $ref %q", cur.Ref)
+		}
+		if hop > 0 && activeRefs[cur.Ref] {
+			// Guard against recursive schema definition reached via a subsequent hop
+			// on the same validation frame.
+			return &Schema{}, nullable, nil
 		}
 		localSeen[cur.Ref] = true
 		const prefix = "#/components/schemas/"
@@ -351,10 +356,6 @@ func (s *Spec) resolveSchema(sc *Schema, activeRefs map[string]bool) (*Schema, b
 		target, ok := s.Components.Schemas[name]
 		if !ok || target == nil {
 			return nil, false, fmt.Errorf("unresolved schema $ref %q", cur.Ref)
-		}
-		if activeRefs[cur.Ref] {
-			// Guard against recursive schema definition on the same validation frame.
-			return target, nullable || target.Nullable, nil
 		}
 		if target.Nullable {
 			nullable = true

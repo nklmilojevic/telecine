@@ -425,3 +425,37 @@ func TestParseMagnet(t *testing.T) {
 		}
 	})
 }
+
+func TestParseTorrentV1SingleFile_RejectsUnsafeInfoName(t *testing.T) {
+	badNames := []string{
+		"../evil",
+		"a/b",
+		`a\b`,
+		"..",
+		".",
+	}
+
+	for _, badName := range badNames {
+		t.Run(badName, func(t *testing.T) {
+			infoRaw, err := indexer.EncodeBencode(map[string]any{
+				"length":       int64(1024),
+				"name":         badName,
+				"piece length": int64(16384),
+				"pieces":       bytes.Repeat([]byte{0x01}, 20),
+			})
+			if err != nil {
+				t.Fatalf("encode info: %v", err)
+			}
+			torrentBytes, err := indexer.EncodeBencode(map[string]any{
+				"info": indexer.BencodeRaw(infoRaw),
+			})
+			if err != nil {
+				t.Fatalf("encode torrent: %v", err)
+			}
+
+			if _, err := indexer.ParseTorrent(torrentBytes); !errors.Is(err, indexer.ErrInvalidTorrent) {
+				t.Fatalf("expected ErrInvalidTorrent for info.name=%q, got %v", badName, err)
+			}
+		})
+	}
+}

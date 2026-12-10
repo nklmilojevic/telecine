@@ -158,7 +158,19 @@ func (h *Hub) defaultClientFactory(cfg domain.IndexerConfig, proxy *domain.Index
 	if h.redactor != nil {
 		opts = append(opts, WithRedactor(h.redactor))
 	}
-	return NewClient(cfg, opts...)
+	client, err := NewClient(cfg, opts...)
+	if err != nil {
+		if httpClient.Transport != nil {
+			httpClient.CloseIdleConnections()
+		}
+		return nil, err
+	}
+	if httpClient.Transport != nil {
+		if nc, ok := client.(*nabClient); ok {
+			nc.ownsTransport = true
+		}
+	}
+	return client, nil
 }
 
 // SearchMovies fans out a movie search across all enabled indexers.
@@ -422,6 +434,9 @@ func (h *Hub) fanOut(
 				})
 				mu.Unlock()
 				return
+			}
+			if closer, ok := client.(interface{ closeIdleConnections() }); ok {
+				defer closer.closeIdleConnections()
 			}
 
 			idxCtx, cancel := context.WithTimeout(ctx, h.perIdxTimeout)
@@ -782,8 +797,8 @@ func RenderTorznabXMLWithAttrs(releases []ParsedRelease, title string) ([]byte, 
 		if rel.TMDBID > 0 {
 			outAttrs = append(outAttrs, rssOutTorznabAt{Name: "tmdbid", Value: strconv.Itoa(rel.TMDBID)})
 		}
-		if rel.IMDbID != "" {
-			outAttrs = append(outAttrs, rssOutTorznabAt{Name: "imdb", Value: rel.IMDbID})
+		if imdbDigits := formatIMDbDigits(rel.IMDbID); imdbDigits != "" {
+			outAttrs = append(outAttrs, rssOutTorznabAt{Name: "imdb", Value: imdbDigits})
 		}
 		if attrs.TVDBID > 0 {
 			outAttrs = append(outAttrs, rssOutTorznabAt{Name: "tvdbid", Value: strconv.Itoa(attrs.TVDBID)})
@@ -883,8 +898,8 @@ func renderFlagAttrs(flags domain.IndexerFlag) []rssOutTorznabAt {
 	if flags.Has(domain.IndexerFlagPTPApproved) {
 		tags = append(tags, "ptp_approved")
 	}
-	if len(tags) > 0 {
-		attrs = append(attrs, rssOutTorznabAt{Name: "tag", Value: strings.Join(tags, ",")})
+	for _, tag := range tags {
+		attrs = append(attrs, rssOutTorznabAt{Name: "tag", Value: tag})
 	}
 	return attrs
 }

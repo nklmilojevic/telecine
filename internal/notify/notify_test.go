@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -525,7 +526,7 @@ func TestJellyfinNotifier(t *testing.T) {
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"ServerName":"Jellyfin"}`))
-		case "/Library/Movies/Updated":
+		case "/Library/Media/Updated":
 			if should404 {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -589,7 +590,7 @@ func TestJellyfinNotifier(t *testing.T) {
 	return404 = true
 	mu.Unlock()
 
-	// Verify /Library/Refresh fallback when /Library/Movies/Updated returns 404
+	// Verify /Library/Refresh fallback when /Library/Media/Updated returns 404
 	if err := n.Notify(context.Background(), Event{
 		Type:  EventMovieDelete,
 		Movie: sampleMovie(),
@@ -1078,5 +1079,108 @@ func TestHTTPNotifierSecretRedaction(t *testing.T) {
 	err = an.Test(ctx)
 	if err == nil || strings.Contains(err.Error(), appriseKey) || strings.Contains(err.Error(), apprisePass) {
 		t.Errorf("apprise secret leaked or nil err: %v", err)
+	}
+}
+
+func TestPlexNotifier_LargeLibrarySectionsPayloadOver4KiB(t *testing.T) {
+	type plexLoc struct {
+		Path string `json:"path"`
+	}
+	type plexDir struct {
+		Key      string    `json:"key"`
+		Title    string    `json:"title"`
+		Type     string    `json:"type"`
+		Location []plexLoc `json:"Location"`
+	}
+
+	// Build a /library/sections JSON payload well over 4 KiB with the matching movie section at the end.
+	dirs := make([]plexDir, 0, 51)
+	for i := 1; i <= 50; i++ {
+		dirs = append(dirs, plexDir{
+			Key:      fmt.Sprintf("%d", i),
+			Title:    fmt.Sprintf("Archive Library Section %02d With Descriptive Name", i),
+			Type:     "show",
+			Location: []plexLoc{{Path: fmt.Sprintf("/plex/archive/section-%02d/shows/library-root", i)}},
+		})
+	}
+	dirs = append(dirs, plexDir{
+		Key:      "99",
+		Title:    "Movies",
+		Type:     "movie",
+		Location: []plexLoc{{Path: "/plex/movies"}},
+	})
+
+	payloadBytes, err := json.Marshal(map[string]any{
+		"MediaContainer": map[string]any{
+			"Directory": dirs,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal sections: %v", err)
+	}
+	if len(payloadBytes) <= maxErrorBodyBytes {
+		t.Fatalf("test fixture must exceed %d bytes, got %d", maxErrorBodyBytes, len(payloadBytes))
+	}
+
+	var refreshed []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/library/sections":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(payloadBytes)
+		case "/library/sections/99/refresh":
+			refreshed = append(refreshed, r.URL.RequestURI())
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	host, port := hostAndPortFromURL(t, srv.URL)
+	n, err := NewNotifier(domain.NotificationConfig{
+		ID:      10,
+		Kind:    domain.NotificationKindPlex,
+		Name:    "LargePlex",
+		Enabled: true,
+		Settings: domain.PlexSettings{
+			Host:          host,
+			Port:          port,
+			AuthToken:     "plex-token",
+			UpdateLibrary: true,
+			MapFrom:       "/media/movies",
+			MapTo:         "/plex/movies",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNotifier: %v", err)
+	}
+
+	if err := n.Notify(context.Background(), Event{
+		Type:  EventDownload,
+		Movie: sampleMovie(),
+	}); err != nil {
+		t.Fatalf("Notify with >4KiB sections payload failed: %v", err)
+	}
+	if len(refreshed) != 1 || !strings.HasPrefix(refreshed[0], "/library/sections/99/refresh") {
+		t.Fatalf("expected section 99 refresh, got %v", refreshed)
+	}
+
+	// Verify non-2xx error body remains capped at maxErrorBodyBytes.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(strings.Repeat("x", maxErrorBodyBytes*3)))
+	}))
+	defer errSrv.Close()
+
+	status, body, err := doJSONRequest(context.Background(), errSrv.Client(), http.MethodGet, errSrv.URL, nil, nil, "", "")
+	if err != nil {
+		t.Fatalf("doJSONRequest error path: %v", err)
+	}
+	if status != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", status)
+	}
+	if len(body) != maxErrorBodyBytes {
+		t.Fatalf("error body length = %d, want %d", len(body), maxErrorBodyBytes)
 	}
 }

@@ -197,7 +197,10 @@ func (b *TVBuilder) buildFileName(episodes []domain.Episode, series domain.Serie
 		b.addCustomFormatTokens(handlers, series, episodeFile, customFormats)
 
 		component := strings.TrimSpace(b.replaceTokens(seg, handlers, true))
-		maxSegLen := min(b.maxFileNameBytes, maxPath)
+		maxSegLen := b.maxFileNameBytes
+		if maxPath > 0 && maxPath < maxSegLen {
+			maxSegLen = maxPath
+		}
 		if i == len(splitPatterns)-1 {
 			maxSegLen -= len(ext)
 		}
@@ -212,7 +215,16 @@ func (b *TVBuilder) buildFileName(episodes []domain.Episode, series domain.Serie
 		component = strings.ReplaceAll(component, "{ellipsis}", "...")
 		component = ReplaceReservedDeviceNames(component)
 
-		if component == "." || component == ".." {
+		limit := maxSegLen
+		if limit <= 0 {
+			limit = b.maxFileNameBytes
+			if i == len(splitPatterns)-1 && limit > len(ext) {
+				limit -= len(ext)
+			}
+		}
+		component = truncateComponentBytes(component, limit)
+
+		if isUnsafeOrEmptySegment(component) {
 			continue
 		}
 		components = append(components, component)
@@ -258,8 +270,21 @@ func (b *TVBuilder) BuildSeasonPath(series domain.Series, seasonNumber int) stri
 	path := series.Path
 	if series.SeasonFolder {
 		seasonFolder := b.GetSeasonFolder(series, seasonNumber)
-		seasonFolder = CleanTVFileNameWithConfig(seasonFolder, b.config)
-		path = filepath.Join(path, seasonFolder)
+		if seasonFolder != "" {
+			segs := splitPathSegments(seasonFolder)
+			cleaned := make([]string, 0, len(segs))
+			for _, seg := range segs {
+				seg = CleanTVFileNameWithConfig(seg, b.config)
+				seg = truncateComponentBytes(seg, b.maxFileNameBytes)
+				if isUnsafeOrEmptySegment(seg) {
+					continue
+				}
+				cleaned = append(cleaned, seg)
+			}
+			if len(cleaned) > 0 {
+				path = filepath.Join(append([]string{path}, cleaned...)...)
+			}
+		}
 	}
 	return path
 }
@@ -274,11 +299,24 @@ func (b *TVBuilder) GetSeriesFolder(series domain.Series) string {
 	b.addSeriesTokens(handlers, series, series.Title)
 	b.addIDTokens(handlers, series)
 
-	folderName := b.replaceTokens(b.config.SeriesFolderFormat, handlers, false)
-	folderName = CleanFolderName(folderName)
-	folderName = ReplaceReservedDeviceNames(folderName)
-	folderName = strings.ReplaceAll(folderName, "{ellipsis}", "...")
-	return folderName
+	splitPatterns := splitPathSegments(b.config.SeriesFolderFormat)
+	components := make([]string, 0, len(splitPatterns))
+	for _, seg := range splitPatterns {
+		component := b.replaceTokens(seg, handlers, false)
+		component = CleanFolderName(component)
+		component = strings.ReplaceAll(component, "{ellipsis}", "...")
+		component = ReplaceReservedDeviceNames(component)
+		component = truncateComponentBytes(component, b.maxFileNameBytes)
+		if isUnsafeOrEmptySegment(component) {
+			continue
+		}
+		components = append(components, component)
+	}
+
+	if len(components) == 0 {
+		return ""
+	}
+	return filepath.Join(components...)
 }
 
 // GetSeasonFolder renders the season folder name from SeasonFolderFormat or SpecialsFolderFormat.
@@ -302,11 +340,24 @@ func (b *TVBuilder) GetSeasonFolder(series domain.Series, seasonNumber int) stri
 	addSeasonNumberToken(handlers, seasonNumber)
 	addSeasonTitleToken(handlers, seasonTitle)
 
-	folderName := b.replaceTokens(format, handlers, false)
-	folderName = strings.Trim(CleanFolderName(folderName), " .-_")
-	folderName = ReplaceReservedDeviceNames(folderName)
-	folderName = strings.ReplaceAll(folderName, "{ellipsis}", "...")
-	return folderName
+	splitPatterns := splitPathSegments(format)
+	components := make([]string, 0, len(splitPatterns))
+	for _, seg := range splitPatterns {
+		component := b.replaceTokens(seg, handlers, false)
+		component = strings.Trim(CleanFolderName(component), " .-_")
+		component = strings.ReplaceAll(component, "{ellipsis}", "...")
+		component = ReplaceReservedDeviceNames(component)
+		component = truncateComponentBytes(component, b.maxFileNameBytes)
+		if isUnsafeOrEmptySegment(component) {
+			continue
+		}
+		components = append(components, component)
+	}
+
+	if len(components) == 0 {
+		return ""
+	}
+	return filepath.Join(components...)
 }
 
 // RequiresEpisodeTitle reports whether the applicable format contains an episode title token.

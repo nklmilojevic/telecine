@@ -189,7 +189,7 @@ func ParseMovieTitleWithDir(title string, isDir bool) *domain.ParsedMovieInfo {
 				placeholder = "A.Movie"
 			}
 			if hasTitleGroup {
-				simpleReleaseTitle = replaceRuneRange(simpleReleaseTitle, titleGroup.Index, titleGroup.Length, placeholder)
+				simpleReleaseTitle = strings.Replace(simpleReleaseTitle, replaceStr, placeholder, 1)
 			} else {
 				simpleReleaseTitle = strings.ReplaceAll(simpleReleaseTitle, replaceStr, placeholder)
 			}
@@ -485,23 +485,6 @@ func removeAccent(s string) string {
 		}
 	}
 	return norm.NFC.String(b.String())
-}
-
-func replaceRuneRange(s string, start, length int, replacement string) string {
-	runes := []rune(s)
-	if start < 0 || start > len(runes) {
-		return s
-	}
-	end := start + length
-	if end > len(runes) {
-		end = len(runes)
-	}
-	repRunes := []rune(replacement)
-	out := make([]rune, 0, len(runes)-length+len(repRunes))
-	out = append(out, runes[:start]...)
-	out = append(out, repRunes...)
-	out = append(out, runes[end:]...)
-	return string(out)
 }
 
 func splitPathParts(p string) (dirName, fileName, ext string) {

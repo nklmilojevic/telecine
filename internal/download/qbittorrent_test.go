@@ -340,7 +340,7 @@ func TestQBittorrentAddStatesDeleteAndPostImport(t *testing.T) {
 	if gotMultipartFilename != "Movie.2024.torrent" || gotMultipartData != string(torrentBytes) {
 		t.Fatalf("unexpected multipart file: name=%q len=%d", gotMultipartFilename, len(gotMultipartData))
 	}
-	if gotCategory != "movies" || gotPaused != "true" || gotStopped != "true" || gotSeq != "true" || gotFirstLast != "true" || gotLayout != "Subfolder" {
+	if gotCategory != "movies" || gotPaused != "true" || gotStopped != "true" || gotSeq != "true" || gotFirstLast != "true" || gotLayout != "Original" {
 		t.Fatalf("unexpected add params: cat=%q paused=%q stopped=%q seq=%q fl=%q layout=%q", gotCategory, gotPaused, gotStopped, gotSeq, gotFirstLast, gotLayout)
 	}
 
@@ -486,5 +486,66 @@ func TestQBittorrentV5Login204AndJSONAdd(t *testing.T) {
 		Data:     torrentBytes,
 	}); !errors.Is(err, ErrRequestFailed) {
 		t.Fatalf("expected ErrRequestFailed when failure_count=1, got %v", err)
+	}
+}
+
+func TestQBittorrent_ContentLayoutMapping(t *testing.T) {
+	cases := []struct {
+		name       string
+		setting    int
+		wantLayout string
+		wantSet    bool
+	}{
+		{name: "default_omitted", setting: 0, wantLayout: "", wantSet: false},
+		{name: "original", setting: 1, wantLayout: "Original", wantSet: true},
+		{name: "subfolder", setting: 2, wantLayout: "Subfolder", wantSet: true},
+		{name: "no_subfolder", setting: 3, wantLayout: "NoSubfolder", wantSet: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotLayout string
+			var gotSet bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v2/torrents/add" {
+					http.NotFound(w, r)
+					return
+				}
+				if err := r.ParseForm(); err != nil {
+					t.Errorf("ParseForm: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				gotLayout = r.Form.Get("contentLayout")
+				_, gotSet = r.Form["contentLayout"]
+				_, _ = io.WriteString(w, "Ok.")
+			}))
+			defer srv.Close()
+
+			host, port := parseServerHostPort(t, srv.URL)
+			client, err := NewClient(domain.DownloadClientConfig{
+				Kind: domain.DownloadClientKindQBittorrent,
+				Name: "qBitLayout",
+				Settings: domain.QBittorrentSettings{
+					Host:          host,
+					Port:          port,
+					ContentLayout: tc.setting,
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			_, err = client.Add(context.Background(), AddRequest{
+				DownloadURL: "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=LayoutMovie",
+			})
+			if err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			if gotSet != tc.wantSet || gotLayout != tc.wantLayout {
+				t.Fatalf("contentLayout = (%q, present=%v), want (%q, present=%v)",
+					gotLayout, gotSet, tc.wantLayout, tc.wantSet)
+			}
+		})
 	}
 }

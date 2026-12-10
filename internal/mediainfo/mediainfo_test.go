@@ -447,3 +447,168 @@ func TestParseFFProbeJSONComplexPayloads(t *testing.T) {
 		}
 	})
 }
+
+func TestFFProbeFrameSideDataHDR10Plus(t *testing.T) {
+	t.Run("probes first video frame side_data_list for HDR10+", func(t *testing.T) {
+		dir := t.TempDir()
+		dummyFile := filepath.Join(dir, "hdr10plus.mkv")
+		if err := os.WriteFile(dummyFile, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write dummy file: %v", err)
+		}
+
+		fakeBin := filepath.Join(dir, "fake-ffprobe")
+		script := `#!/bin/sh
+case " $* " in
+  *" -show_entries frame=side_data_list "*)
+    case " $* " in
+      *" -select_streams v:0 "*) ;;
+      *) echo "unexpected stream selector: $*" >&2; exit 2 ;;
+    esac
+    case " $* " in
+      *" -read_intervals %+#1 "*) ;;
+      *) echo "missing read_intervals: $*" >&2; exit 3 ;;
+    esac
+    cat <<'JSON'
+{
+  "frames": [
+    {
+      "side_data_list": [
+        {"side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}
+      ]
+    }
+  ]
+}
+JSON
+    ;;
+  *)
+    cat <<'JSON'
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "hevc",
+      "codec_type": "video",
+      "width": 3840,
+      "height": 2160,
+      "pix_fmt": "yuv420p10le",
+      "color_primaries": "bt2020",
+      "color_transfer": "smpte2084",
+      "side_data_list": [
+        {"side_data_type": "Mastering display metadata"}
+      ]
+    }
+  ],
+  "format": {"format_name": "matroska", "duration": "120.0"}
+}
+JSON
+    ;;
+esac
+`
+		if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+			t.Fatalf("write fake ffprobe: %v", err)
+		}
+
+		mi, err := mediainfo.NewFFProbe(mediainfo.WithBinary(fakeBin)).Probe(context.Background(), dummyFile)
+		if err != nil {
+			t.Fatalf("Probe failed: %v", err)
+		}
+		if mi.VideoHDRFormat != domain.HDRFormatHDR10Plus {
+			t.Fatalf("VideoHDRFormat = %q, want %q", mi.VideoHDRFormat, domain.HDRFormatHDR10Plus)
+		}
+	})
+
+	t.Run("probes primary video ordinal after attached_pic for DV HDR10+", func(t *testing.T) {
+		dir := t.TempDir()
+		dummyFile := filepath.Join(dir, "dv_hdr10plus.mkv")
+		if err := os.WriteFile(dummyFile, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write dummy file: %v", err)
+		}
+
+		fakeBin := filepath.Join(dir, "fake-ffprobe-dv")
+		script := `#!/bin/sh
+case " $* " in
+  *" -show_entries frame=side_data_list "*)
+    case " $* " in
+      *" -select_streams v:1 "*) ;;
+      *) echo "expected -select_streams v:1, got: $*" >&2; exit 2 ;;
+    esac
+    cat <<'JSON'
+{
+  "frames": [
+    {
+      "side_data_list": [
+        {"side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}
+      ]
+    }
+  ]
+}
+JSON
+    ;;
+  *)
+    cat <<'JSON'
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "mjpeg",
+      "codec_type": "video",
+      "width": 600,
+      "height": 900,
+      "disposition": {"attached_pic": 1}
+    },
+    {
+      "index": 1,
+      "codec_name": "hevc",
+      "codec_type": "video",
+      "width": 3840,
+      "height": 2160,
+      "pix_fmt": "yuv420p10le",
+      "color_primaries": "bt2020",
+      "color_transfer": "smpte2084",
+      "side_data_list": [
+        {"side_data_type": "DOVI configuration record", "dv_bl_signal_compatibility_id": 1}
+      ]
+    }
+  ],
+  "format": {"format_name": "matroska", "duration": "120.0"}
+}
+JSON
+    ;;
+esac
+`
+		if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+			t.Fatalf("write fake ffprobe: %v", err)
+		}
+
+		mi, err := mediainfo.NewFFProbe(mediainfo.WithBinary(fakeBin)).Probe(context.Background(), dummyFile)
+		if err != nil {
+			t.Fatalf("Probe failed: %v", err)
+		}
+		if mi.VideoHDRFormat != domain.HDRFormatDolbyVisionHDR10Pl {
+			t.Fatalf("VideoHDRFormat = %q, want %q", mi.VideoHDRFormat, domain.HDRFormatDolbyVisionHDR10Pl)
+		}
+	})
+
+	t.Run("real ffprobe handles bt2020 smpte2084 second pass cleanly", func(t *testing.T) {
+		requireFFmpegTools(t)
+
+		dir := t.TempDir()
+		videoPath := filepath.Join(dir, "pq10.mkv")
+		runFFmpeg(t,
+			"-y",
+			"-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=24",
+			"-c:v", "libx265", "-pix_fmt", "yuv420p10le",
+			"-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+			"-f", "matroska",
+			videoPath,
+		)
+
+		mi, err := mediainfo.NewFFProbe().Probe(context.Background(), videoPath)
+		if err != nil {
+			t.Fatalf("Probe failed on bt2020/smpte2084 stream: %v", err)
+		}
+		if mi.VideoHDRFormat != domain.HDRFormatPQ10 {
+			t.Fatalf("VideoHDRFormat = %q, want %q", mi.VideoHDRFormat, domain.HDRFormatPQ10)
+		}
+	})
+}

@@ -169,6 +169,9 @@ func extractTorrentName(infoNode bencodeNode) (string, error) {
 			}
 			name := string(n.bytes)
 			if name != "" {
+				if err := validatePathSegment(name); err != nil {
+					return "", err
+				}
 				return name, nil
 			}
 		}

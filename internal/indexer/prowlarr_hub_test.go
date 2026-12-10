@@ -989,3 +989,101 @@ func TestRenderTorznabXMLRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected round-tripped caps: %+v", roundCaps)
 	}
 }
+
+func TestRenderTorznabXML_IMDbFormattingAndSeparateTagAttrs(t *testing.T) {
+	releases := []domain.ReleaseInfo{
+		{
+			GUID:         "imdb-7digit",
+			Title:        "Fight.Club.1999.1080p.BluRay-GRP",
+			DownloadURL:  "https://example.com/1.torrent",
+			IMDbID:       "tt0137523",
+			IndexerFlags: domain.IndexerFlagGInternal | domain.IndexerFlagGScene | domain.IndexerFlagPTPGolden,
+		},
+		{
+			GUID:        "imdb-8digit",
+			Title:       "Eight.Digit.2024.1080p.WEB-DL-GRP",
+			DownloadURL: "https://example.com/2.torrent",
+			IMDbID:      "tt12345678",
+		},
+		{
+			GUID:        "imdb-short-numeric",
+			Title:       "Short.IMDb.1999.1080p.BluRay-GRP",
+			DownloadURL: "https://example.com/3.torrent",
+			IMDbID:      "137523",
+		},
+	}
+
+	xmlBytes, err := indexer.RenderTorznabXML(releases, "Test Feed")
+	if err != nil {
+		t.Fatalf("RenderTorznabXML failed: %v", err)
+	}
+	xmlStr := string(xmlBytes)
+
+	if strings.Contains(xmlStr, `name="imdb" value="tt`) {
+		t.Fatalf("imdb attr must not include tt prefix:\n%s", xmlStr)
+	}
+	if count := strings.Count(xmlStr, `<torznab:attr name="imdb" value="0137523"></torznab:attr>`); count != 2 {
+		t.Fatalf("expected 2 zero-padded 0137523 imdb attrs, got %d:\n%s", count, xmlStr)
+	}
+	if !strings.Contains(xmlStr, `<torznab:attr name="imdb" value="12345678"></torznab:attr>`) {
+		t.Fatalf("expected 8-digit imdb attr preserved without truncation:\n%s", xmlStr)
+	}
+
+	// Flags must be emitted as individual tag attributes, never comma-joined.
+	if strings.Contains(xmlStr, `name="tag" value="internal,scene`) {
+		t.Fatalf("tag attributes must not be comma-joined:\n%s", xmlStr)
+	}
+	for _, wantTag := range []string{"internal", "scene", "ptp_golden"} {
+		wantAttr := `<torznab:attr name="tag" value="` + wantTag + `"></torznab:attr>`
+		if !strings.Contains(xmlStr, wantAttr) {
+			t.Fatalf("missing separate tag attribute %s:\n%s", wantAttr, xmlStr)
+		}
+	}
+}
+
+func TestProxyHTTPClient_ClonesDefaultTransportTimeouts(t *testing.T) {
+	httpClient, err := indexer.NewProxyHTTPClient(&domain.IndexerProxyConfig{
+		Name: "HTTPProxy",
+		Kind: domain.IndexerProxyKindHTTP,
+		Host: "127.0.0.1",
+		Port: 8080,
+	}, 15*time.Second)
+	if err != nil {
+		t.Fatalf("NewProxyHTTPClient(http): %v", err)
+	}
+	httpTr, ok := httpClient.Transport.(*http.Transport)
+	if !ok || httpTr == nil {
+		t.Fatalf("expected *http.Transport for HTTP proxy, got %T", httpClient.Transport)
+	}
+	if httpTr.IdleConnTimeout <= 0 || httpTr.TLSHandshakeTimeout <= 0 || httpTr.ExpectContinueTimeout <= 0 {
+		t.Fatalf("HTTP proxy transport missing default timeouts: idle=%v tls=%v expect=%v",
+			httpTr.IdleConnTimeout, httpTr.TLSHandshakeTimeout, httpTr.ExpectContinueTimeout)
+	}
+	if httpTr == http.DefaultTransport {
+		t.Fatal("HTTP proxy transport must be a clone, not http.DefaultTransport itself")
+	}
+
+	socksClient, err := indexer.NewProxyHTTPClient(&domain.IndexerProxyConfig{
+		Name: "SOCKS5Proxy",
+		Kind: domain.IndexerProxyKindSOCKS5,
+		Host: "127.0.0.1",
+		Port: 1080,
+	}, 15*time.Second)
+	if err != nil {
+		t.Fatalf("NewProxyHTTPClient(socks5): %v", err)
+	}
+	socksTr, ok := socksClient.Transport.(*http.Transport)
+	if !ok || socksTr == nil {
+		t.Fatalf("expected *http.Transport for SOCKS5 proxy, got %T", socksClient.Transport)
+	}
+	if socksTr.IdleConnTimeout <= 0 || socksTr.TLSHandshakeTimeout <= 0 || socksTr.ExpectContinueTimeout <= 0 {
+		t.Fatalf("SOCKS5 proxy transport missing default timeouts: idle=%v tls=%v expect=%v",
+			socksTr.IdleConnTimeout, socksTr.TLSHandshakeTimeout, socksTr.ExpectContinueTimeout)
+	}
+	if socksTr.Proxy != nil {
+		t.Fatal("SOCKS5 proxy transport must clear inherited Proxy function")
+	}
+	if socksTr.DialContext == nil {
+		t.Fatal("SOCKS5 proxy transport must set DialContext")
+	}
+}

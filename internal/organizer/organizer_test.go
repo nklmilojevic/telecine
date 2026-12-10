@@ -404,3 +404,96 @@ func TestTokenAndFilenameByteLengthTruncation(t *testing.T) {
 		}
 	})
 }
+
+func TestTVBuilder_ComponentByteLimitsAndUnsafeSegmentFiltering(t *testing.T) {
+	// 100 3-byte runes = 300 UTF-8 bytes (> 255 byte filesystem component limit).
+	longTitle := strings.Repeat("語", 100)
+
+	t.Run("BuildFileName and BuildFilePath truncate non-episode-title components and drop empty/unsafe segments", func(t *testing.T) {
+		cfg := domain.DefaultTVNamingConfig()
+		cfg.RenameEpisodes = true
+		cfg.StandardEpisodeFormat = "../{ImdbId}/./{Series Title} - S{season:00}E{episode:00}"
+
+		b := organizer.NewTVBuilder(cfg)
+		series := domain.Series{
+			Title:        longTitle,
+			Path:         "/tv/long-series",
+			SeasonFolder: true,
+		}
+		eps := []domain.Episode{{SeasonNumber: 1, EpisodeNumber: 2, Title: "Pilot"}}
+		ef := domain.EpisodeFile{Quality: domain.NewQualityModel(domain.QualityWEBDL1080p, domain.NewRevision())}
+
+		name := b.BuildFileName(eps, series, ef, ".mkv", nil)
+		if strings.Contains(name, "..") || strings.HasPrefix(name, string(filepath.Separator)) {
+			t.Fatalf("unsafe or leading-separator filename: %q", name)
+		}
+		if len(name) > organizer.MaxFileNameBytes {
+			t.Fatalf("BuildFileName byte length %d exceeds %d: %q", len(name), organizer.MaxFileNameBytes, name)
+		}
+		if !strings.HasSuffix(name, ".mkv") {
+			t.Fatalf("expected .mkv suffix, got %q", name)
+		}
+
+		fullPath := b.BuildFilePath(eps, series, ef, "mkv", nil)
+		base := filepath.Base(fullPath)
+		if len(base) > organizer.MaxFileNameBytes {
+			t.Fatalf("BuildFilePath base byte length %d exceeds %d", len(base), organizer.MaxFileNameBytes)
+		}
+		if !strings.HasSuffix(base, ".mkv") {
+			t.Fatalf("expected .mkv suffix on full path base, got %q", base)
+		}
+	})
+
+	t.Run("GetSeriesFolder splits segments, drops traversal/empty segments, and enforces 255-byte limit", func(t *testing.T) {
+		cfg := domain.DefaultTVNamingConfig()
+		cfg.SeriesFolderFormat = "../{ImdbId}/./{Series TitleFirstCharacter}/{Series Title}"
+
+		b := organizer.NewTVBuilder(cfg)
+		folder := b.GetSeriesFolder(domain.Series{Title: longTitle})
+		segs := strings.Split(folder, string(filepath.Separator))
+		if len(segs) != 2 {
+			t.Fatalf("expected 2 safe segments, got %d (%q)", len(segs), folder)
+		}
+		for _, seg := range segs {
+			if seg == "" || seg == "." || seg == ".." {
+				t.Fatalf("unexpected unsafe segment %q in %q", seg, folder)
+			}
+			if len(seg) > organizer.MaxFileNameBytes {
+				t.Fatalf("segment length %d exceeds %d: %q", len(seg), organizer.MaxFileNameBytes, seg)
+			}
+		}
+	})
+
+	t.Run("GetSeasonFolder and BuildSeasonPath split segments, drop traversal/empty segments, and enforce 255-byte limit", func(t *testing.T) {
+		cfg := domain.DefaultTVNamingConfig()
+		cfg.SeasonFolderFormat = "../{ImdbId}/./{Season Title}/Season {season:00}"
+
+		b := organizer.NewTVBuilder(cfg, organizer.TVOptions{
+			SeasonTitles: map[int]string{1: longTitle},
+		})
+		series := domain.Series{
+			Title:        "Test Show",
+			Path:         "/tv/Test Show",
+			SeasonFolder: true,
+		}
+		seasonFolder := b.GetSeasonFolder(series, 1)
+		segs := strings.Split(seasonFolder, string(filepath.Separator))
+		if len(segs) != 2 {
+			t.Fatalf("expected 2 safe season folder segments, got %d (%q)", len(segs), seasonFolder)
+		}
+		if len(segs[0]) > organizer.MaxFileNameBytes {
+			t.Fatalf("season title segment length %d exceeds %d", len(segs[0]), organizer.MaxFileNameBytes)
+		}
+		if segs[1] != "Season 01" {
+			t.Fatalf("second segment = %q, want %q", segs[1], "Season 01")
+		}
+
+		seasonPath := b.BuildSeasonPath(series, 1)
+		if !strings.HasPrefix(seasonPath, filepath.Clean(series.Path)+string(filepath.Separator)) {
+			t.Fatalf("seasonPath escaped series.Path: %q", seasonPath)
+		}
+		if !strings.HasSuffix(seasonPath, filepath.Join(segs[0], "Season 01")) {
+			t.Fatalf("unexpected seasonPath: %q", seasonPath)
+		}
+	})
+}

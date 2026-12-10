@@ -115,10 +115,12 @@ func (p *FFProbe) Probe(ctx context.Context, filePath string) (*domain.MediaInfo
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Never invoke a shell; pass explicit argv directly to exec.CommandContext.
-	cmd := exec.CommandContext(
+	stdoutData, err := runFFProbe(
 		probeCtx,
+		cancel,
 		bin,
+		maxBytes,
+		filePath,
 		"-v", "quiet",
 		"-print_format", "json",
 		"-show_format",
@@ -126,6 +128,50 @@ func (p *FFProbe) Probe(ctx context.Context, filePath string) (*domain.MediaInfo
 		"--",
 		filePath,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, err := decodeFFProbeJSON(stdoutData)
+	if err != nil {
+		return nil, fmt.Errorf("parse ffprobe output for %q: %w", filePath, err)
+	}
+
+	if selector, needFrames := primaryVideoFrameProbeSelector(raw); needFrames {
+		frameData, frameErr := runFFProbe(
+			probeCtx,
+			cancel,
+			bin,
+			maxBytes,
+			filePath,
+			"-v", "quiet",
+			"-print_format", "json",
+			"-select_streams", selector,
+			"-read_intervals", "%+#1",
+			"-show_entries", "frame=side_data_list",
+			"--",
+			filePath,
+		)
+		if frameErr == nil {
+			if frameOut, parseErr := decodeFFProbeJSON(frameData); parseErr == nil && len(frameOut.Frames) > 0 {
+				raw.Frames = frameOut.Frames
+			}
+		}
+	}
+
+	return parseFFProbeOutput(raw), nil
+}
+
+func runFFProbe(
+	probeCtx context.Context,
+	cancel context.CancelFunc,
+	bin string,
+	maxBytes int64,
+	filePath string,
+	args ...string,
+) ([]byte, error) {
+	// Never invoke a shell; pass explicit argv directly to exec.CommandContext.
+	cmd := exec.CommandContext(probeCtx, bin, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
 
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -183,9 +229,5 @@ func (p *FFProbe) Probe(ctx context.Context, filePath string) (*domain.MediaInfo
 		return nil, fmt.Errorf("ffprobe failed for %q: %w", filePath, waitErr)
 	}
 
-	mi, err := ParseFFProbeJSON(stdoutData)
-	if err != nil {
-		return nil, fmt.Errorf("parse ffprobe output for %q: %w", filePath, err)
-	}
-	return mi, nil
+	return stdoutData, nil
 }

@@ -65,15 +65,26 @@ type ffprobeStream struct {
 
 // ParseFFProbeJSON parses raw ffprobe JSON output into a domain.MediaInfo model.
 func ParseFFProbeJSON(data []byte) (*domain.MediaInfo, error) {
+	raw, err := decodeFFProbeJSON(data)
+	if err != nil {
+		return nil, err
+	}
+	return parseFFProbeOutput(raw), nil
+}
+
+func decodeFFProbeJSON(data []byte) (ffprobeOutput, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
-		return nil, errors.New("empty ffprobe JSON")
+		return ffprobeOutput{}, errors.New("empty ffprobe JSON")
 	}
 
 	var raw ffprobeOutput
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("unmarshal ffprobe JSON: %w", err)
+		return ffprobeOutput{}, fmt.Errorf("unmarshal ffprobe JSON: %w", err)
 	}
+	return raw, nil
+}
 
+func parseFFProbeOutput(raw ffprobeOutput) *domain.MediaInfo {
 	streams := append([]ffprobeStream(nil), raw.Streams...)
 	sort.SliceStable(streams, func(i, j int) bool {
 		return streams[i].Index < streams[j].Index
@@ -127,7 +138,67 @@ func ParseFFProbeJSON(data []byte) (*domain.MediaInfo, error) {
 
 	mi.RuntimeSeconds = bestRuntimeSeconds(videoDur, audioDur, formatDur)
 
-	return mi, nil
+	return mi
+}
+
+// primaryVideoFrameProbeSelector reports whether the primary video stream may carry
+// frame-level HDR side data (such as HDR10+ dynamic metadata) and returns the ffprobe
+// stream specifier (e.g. "v:0") for that stream.
+func primaryVideoFrameProbeSelector(raw ffprobeOutput) (string, bool) {
+	if len(raw.Frames) > 0 {
+		return "", false
+	}
+
+	streams := append([]ffprobeStream(nil), raw.Streams...)
+	sort.SliceStable(streams, func(i, j int) bool {
+		return streams[i].Index < streams[j].Index
+	})
+
+	var (
+		videoCandidates []ffprobeStream
+		videoOrdinals   []int
+		ordinal         int
+	)
+	for _, s := range streams {
+		if !strings.EqualFold(strings.TrimSpace(s.CodecType), "video") {
+			continue
+		}
+		curOrdinal := ordinal
+		ordinal++
+		if s.Disposition["attached_pic"] == 1 || s.Disposition["timed_thumbnails"] == 1 {
+			continue
+		}
+		videoCandidates = append(videoCandidates, s)
+		videoOrdinals = append(videoOrdinals, curOrdinal)
+	}
+
+	if len(videoCandidates) == 0 {
+		return "", false
+	}
+	selectedIdx := 0
+	for i, s := range videoCandidates {
+		if !isImageCodec(s.CodecName) {
+			selectedIdx = i
+			break
+		}
+	}
+	primaryVideo := videoCandidates[selectedIdx]
+
+	if detectBitDepth(primaryVideo.BitsPerRawSample, primaryVideo.PixFmt) < 10 {
+		return "", false
+	}
+	if _, hasHDR10Plus := findSideData(primaryVideo.SideDataList, sideDataHDR10Plus); hasHDR10Plus {
+		return "", false
+	}
+
+	_, hasDOVI := findSideData(primaryVideo.SideDataList, sideDataDOVIConfig)
+	isBT2020PQ := strings.EqualFold(strings.TrimSpace(primaryVideo.ColorPrimaries), "bt2020") &&
+		strings.EqualFold(strings.TrimSpace(primaryVideo.ColorTransfer), "smpte2084")
+	if !hasDOVI && !isBT2020PQ {
+		return "", false
+	}
+
+	return fmt.Sprintf("v:%d", videoOrdinals[selectedIdx]), true
 }
 
 func selectPrimaryVideoStream(candidates []ffprobeStream) (ffprobeStream, bool) {

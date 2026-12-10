@@ -19,8 +19,9 @@ import (
 const qbitInfiniteETA = 8640000
 
 var qbitContentLayouts = map[int]string{
-	1: "Subfolder",
-	2: "NoSubfolder",
+	1: "Original",
+	2: "Subfolder",
+	3: "NoSubfolder",
 }
 
 type qbitStateSpec struct {

@@ -166,7 +166,11 @@ func doJSONRequest(
 		_ = resp.Body.Close()
 	}()
 
-	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	limit := int64(maxErrorBodyBytes)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		limit = maxResponseBodyBytes
+	}
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if readErr != nil {
 		return resp.StatusCode, nil, fmt.Errorf("read response body (status %d): %w", resp.StatusCode, readErr)
 	}
@@ -176,6 +180,9 @@ func doJSONRequest(
 func checkHTTPStatus(status int, body []byte) error {
 	if status >= 200 && status < 300 {
 		return nil
+	}
+	if len(body) > maxErrorBodyBytes {
+		body = body[:maxErrorBodyBytes]
 	}
 	snippet := strings.TrimSpace(string(body))
 	if snippet != "" {

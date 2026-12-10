@@ -37,9 +37,16 @@ type nabClient struct {
 	additionalParameters string
 	removeYear           bool
 	httpClient           *http.Client
+	ownsTransport        bool
 	userAgent            string
 	nowFn                func() time.Time
 	redact               func(string) string
+}
+
+func (c *nabClient) closeIdleConnections() {
+	if c != nil && c.ownsTransport && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func (c *nabClient) Config() domain.IndexerConfig {
@@ -1110,14 +1117,20 @@ func applyNabAttr(rel *domain.ReleaseInfo, attrs *ReleaseAttrs, name, value stri
 		}
 	case "language":
 		parsed := parser.ParseLanguages(value)
-		var filtered []domain.Language
 		for _, l := range parsed {
-			if l.ID != domain.LanguageUnknown.ID {
-				filtered = append(filtered, l)
+			if l.ID == domain.LanguageUnknown.ID {
+				continue
 			}
-		}
-		if len(filtered) > 0 {
-			rel.Languages = filtered
+			exists := false
+			for _, existing := range rel.Languages {
+				if existing.ID == l.ID {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				rel.Languages = append(rel.Languages, l)
+			}
 		}
 	}
 }
@@ -1231,13 +1244,21 @@ func normalizeIMDbDigits(raw string) string {
 	return s
 }
 
-func formatIMDbID(raw string) string {
+func formatIMDbDigits(raw string) string {
 	digits := normalizeIMDbDigits(raw)
 	if digits == "" {
 		return ""
 	}
 	for len(digits) < 7 {
 		digits = "0" + digits
+	}
+	return digits
+}
+
+func formatIMDbID(raw string) string {
+	digits := formatIMDbDigits(raw)
+	if digits == "" {
+		return ""
 	}
 	return "tt" + digits
 }

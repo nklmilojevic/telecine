@@ -28,7 +28,7 @@ func (EpisodeQualityAllowedByProfileSpecification) IsSatisfiedBy(remote RemoteEp
 		return reject(RejectionQualityNotWanted, fmt.Sprintf("%s is not wanted in profile", parsed.Quality.Quality.Name), RejectionPermanent)
 	}
 	idx, _ := ProfileQualityIndex(profile, parsed.Quality.Quality.ID, false)
-	if !profile.Items[idx].Allowed {
+	if idx < 0 || !profile.Items[idx].Allowed {
 		return reject(RejectionQualityNotWanted, fmt.Sprintf("%s is not wanted in profile", parsed.Quality.Quality.Name), RejectionPermanent)
 	}
 	return nil

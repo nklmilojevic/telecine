@@ -23,7 +23,7 @@ func (QualityAllowedByProfileSpecification) IsSatisfiedBy(c Candidate, ctx EvalC
 		return reject(RejectionQualityNotWanted, fmt.Sprintf("%s is not wanted in profile", c.Parsed.Quality.Quality.Name), RejectionPermanent)
 	}
 	idx, _ := ProfileQualityIndex(profile, c.Parsed.Quality.Quality.ID, false)
-	if !profile.Items[idx].Allowed {
+	if idx < 0 || !profile.Items[idx].Allowed {
 		return reject(RejectionQualityNotWanted, fmt.Sprintf("%s is not wanted in profile", c.Parsed.Quality.Quality.Name), RejectionPermanent)
 	}
 	return nil
