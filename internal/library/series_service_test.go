@@ -1000,3 +1000,137 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteSeriesAndEpisodeFileRefuseInRootSymlinkLeaves(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "tv")
+	siblingSeriesDir := filepath.Join(rootDir, "Sibling Show")
+	if err := os.MkdirAll(siblingSeriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	siblingSentinel := filepath.Join(siblingSeriesDir, "keep.mkv")
+	if err := os.WriteFile(siblingSentinel, []byte("keep-series"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	svc := library.NewSeriesService(st, nil)
+
+	// Subtest 1: DeleteSeries refuses an in-root symlink leaf pointing at a sibling series directory.
+	symlinkSeriesDir := filepath.Join(rootDir, "Linked Show")
+	if err := os.Symlink(siblingSeriesDir, symlinkSeriesDir); err != nil {
+		t.Fatalf("Symlink series: %v", err)
+	}
+	linkedSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91001,
+		Title:            "Linked Show",
+		CleanTitle:       "linked show",
+		SortTitle:        "linked show",
+		TitleSlug:        "linked-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             symlinkSeriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries linked: %v", err)
+	}
+	if err := svc.Delete(ctx, linkedSeries.ID, true); !errors.Is(err, importer.ErrPathTraversal) {
+		t.Fatalf("Delete on in-root symlink series dir error = %v, want ErrPathTraversal", err)
+	}
+	if _, err := os.Stat(siblingSentinel); err != nil {
+		t.Fatalf("sibling series sentinel deleted through symlink: %v", err)
+	}
+
+	// Subtest 2: DeleteEpisodeFile refuses a symlink leaf pointing at another file inside the series dir.
+	realSeriesDir := filepath.Join(rootDir, "Real Show")
+	seasonDir := filepath.Join(realSeriesDir, "Season 01")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realEpPath := filepath.Join(seasonDir, "Real.Show.S01E01.mkv")
+	if err := os.WriteFile(realEpPath, []byte("real-episode"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkEpPath := filepath.Join(seasonDir, "Real.Show.S01E02.mkv")
+	if err := os.Symlink(realEpPath, linkEpPath); err != nil {
+		t.Fatalf("Symlink episode file: %v", err)
+	}
+
+	realSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91002,
+		Title:            "Real Show",
+		CleanTitle:       "real show",
+		SortTitle:        "real show",
+		TitleSlug:        "real-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             realSeriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries real: %v", err)
+	}
+	efRow, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      realSeries.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", "Real.Show.S01E02.mkv"),
+		Path:          linkEpPath,
+		Size:          12,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile: %v", err)
+	}
+
+	if err := svc.DeleteEpisodeFile(ctx, efRow.ID, true); !errors.Is(err, importer.ErrPathTraversal) {
+		t.Fatalf("DeleteEpisodeFile on symlink leaf error = %v, want ErrPathTraversal", err)
+	}
+	if _, err := os.Stat(realEpPath); err != nil {
+		t.Fatalf("target episode file deleted via symlink: %v", err)
+	}
+	if _, err := os.Lstat(linkEpPath); err != nil {
+		t.Fatalf("symlink episode file unexpectedly removed: %v", err)
+	}
+}

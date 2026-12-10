@@ -73,22 +73,8 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 
 	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
 	// before taking the disk snapshot or altering episode_files / episode links.
-	backupScanner := newRecoveryBackupScanner()
-	for _, row := range existingRows {
-		rowPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
-		if rowPath == "" {
-			continue
-		}
-		leafOld, cerr := resolveContainedLeaf(seriesDir, rowPath)
-		if cerr != nil {
-			continue
-		}
-		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
-			continue
-		}
-		if _, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot); rerr != nil {
-			return nil, rerr
-		}
+	if err := imp.reconcileSeriesRecoveryBackups(ctx, existingRows, seriesDir, matchedRoot); err != nil {
+		return nil, err
 	}
 
 	diskFiles := make(map[string]os.FileInfo)

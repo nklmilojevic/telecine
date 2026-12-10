@@ -423,7 +423,7 @@ func suffixedPathForDest(dst, suffix string) string {
 	if len(base)+len(suffix) <= maxTempNameLen {
 		return dst + suffix
 	}
-	sum := sha256.Sum256([]byte(base + suffix))
+	sum := sha256.Sum256([]byte(base))
 	hashTag := "." + hex.EncodeToString(sum[:8])
 	budget := maxTempNameLen - len(hashTag) - len(suffix)
 	if budget < 0 {

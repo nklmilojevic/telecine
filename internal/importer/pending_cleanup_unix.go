@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-func statSysID(info os.FileInfo) string {
+func statPathSysID(_ string, info os.FileInfo) string {
 	if info == nil {
 		return ""
 	}

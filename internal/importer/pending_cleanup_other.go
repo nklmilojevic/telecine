@@ -1,9 +1,9 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package importer
 
 import "os"
 
-func statSysID(_ os.FileInfo) string {
+func statPathSysID(_ string, _ os.FileInfo) string {
 	return ""
 }

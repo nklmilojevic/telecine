@@ -666,16 +666,30 @@ func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) 
 
 	// If the movie directory does not exist on disk, still reject unsafe paths
 	// while avoiding unnecessary I/O failures on already-removed folders.
-	if _, statErr := os.Lstat(movie.Path); errors.Is(statErr, os.ErrNotExist) {
+	if strings.TrimSpace(movie.Path) == "" {
+		return validateMoviePathInRoots(candidateRoots, movie.Path)
+	}
+	if hasDotDot(movie.Path) {
+		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
+	}
+	cleanMoviePath := filepath.Clean(movie.Path)
+	linfo, lerr := os.Lstat(cleanMoviePath)
+	if errors.Is(lerr, os.ErrNotExist) {
 		if err := validateMoviePathInRoots(candidateRoots, movie.Path); err != nil {
 			return err
 		}
 		return nil
 	}
+	if lerr != nil {
+		return fmt.Errorf("lstat %q: %w", movie.Path, lerr)
+	}
 
 	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(candidateRoots, movie.Path)
 	if err != nil {
 		return err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, movie.Path)
 	}
 	if resolvedTarget == matchedBase {
 		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
@@ -702,15 +716,27 @@ func validateMoviePathInRoots(roots []string, targetPath string) error {
 	var lastErr error
 	for _, root := range roots {
 		info, statErr := os.Stat(root)
-		rootExists := statErr == nil && info.IsDir()
-		if rootExists {
+		switch {
+		case statErr == nil && info.IsDir():
 			existingRoots = append(existingRoots, root)
+		case statErr == nil:
+			if validateContainedLexical(root, cleanTarget) == nil {
+				lastErr = fmt.Errorf("%w: root folder %q is not a directory", ErrInvalidRootFolder, root)
+			}
+			continue
+		case errors.Is(statErr, os.ErrNotExist):
+			// Missing root: allow lexical fallback only when root genuinely does not exist.
+		default:
+			if validateContainedLexical(root, cleanTarget) == nil || lastErr == nil {
+				lastErr = fmt.Errorf("stat root folder %q: %w", root, statErr)
+			}
+			continue
 		}
 
 		if lerr := validateContainedLexical(root, cleanTarget); lerr != nil {
 			continue
 		}
-		if !rootExists {
+		if errors.Is(statErr, os.ErrNotExist) {
 			if err := ensureTargetDoesNotAffectAnyRoot(cleanTarget, roots); err != nil {
 				lastErr = err
 				continue
