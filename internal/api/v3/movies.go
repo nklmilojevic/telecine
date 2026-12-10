@@ -561,21 +561,28 @@ func (s *Server) moveMovieDirIfPresent(ctx context.Context, oldPath string, save
 	if err != nil {
 		return fmt.Errorf("movie %d was updated but its move could not be revalidated: %w", saved.ID, err)
 	}
-	if _, err := os.Stat(resolvedOld); err != nil {
+	if _, err := os.Stat(resolvedOld); errors.Is(err, os.ErrNotExist) {
 		return nil
+	} else if err != nil {
+		return fmt.Errorf("inspect movie source: %w", err)
 	}
 	if _, err := os.Stat(resolvedNew); err == nil {
-		return nil
+		return fmt.Errorf("movie destination %q already exists", resolvedNew)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect movie destination: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(resolvedNew), 0o750); err != nil {
-		return nil
+		return fmt.Errorf("create movie destination parent: %w", err)
 	}
 	if err := os.Rename(resolvedOld, resolvedNew); err != nil {
-		return nil
+		return fmt.Errorf("move movie directory: %w", err)
 	}
 	mf, err := s.store.ReadQueries().GetMovieFileByMovieID(ctx, saved.ID)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load moved movie file: %w", err)
 	}
 	newFilePath := filepath.Join(resolvedNew, mf.RelativePath)
 	_, _ = s.store.WriteQueries().UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{

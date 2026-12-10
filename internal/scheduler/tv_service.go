@@ -3377,7 +3377,7 @@ func captureSidecarFileIdentity(path string) (sidecarFileIdentity, error) {
 	return sidecarFileIdentity{
 		size:            info.Size(),
 		modTimeUnixNano: info.ModTime().UnixNano(),
-		sysID:           statSysID(info),
+		sysID:           sidecarSourceSysID(path, info),
 	}, nil
 }
 
@@ -3449,7 +3449,7 @@ func removeMovedSidecarSourceIfVerified(sidecarSrc, sidecarDest string, expected
 	actual := sidecarFileIdentity{
 		size:            srcInfo.Size(),
 		modTimeUnixNano: srcInfo.ModTime().UnixNano(),
-		sysID:           statSysID(srcInfo),
+		sysID:           sidecarSourceSysID(sidecarSrc, srcInfo),
 	}
 	if actual.size != expected.size || actual.modTimeUnixNano != expected.modTimeUnixNano || (expected.sysID != "" && actual.sysID != expected.sysID) {
 		return fmt.Errorf("refusing to remove moved sidecar source %q: %w", sidecarSrc, errSidecarSourceIdentityChanged)

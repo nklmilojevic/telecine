@@ -471,10 +471,11 @@ func syncTrackedDownloadFromItemWithOptions(td *domain.TrackedDownload, item dow
 
 	switch item.Status {
 	case download.ItemStatusDownloading:
-		if td.State == domain.TrackedDownloadStateImportBlocked {
+		switch td.State {
+		case domain.TrackedDownloadStateImportBlocked:
 			// The client has resumed transferring data rather than waiting for import.
 			td.State = domain.TrackedDownloadStateDownloading
-		} else if td.State == domain.TrackedDownloadStateQueued {
+		case domain.TrackedDownloadStateQueued:
 			_ = td.Transition(domain.TrackedDownloadStateDownloading)
 		}
 	case download.ItemStatusWarning:

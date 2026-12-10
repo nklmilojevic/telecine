@@ -388,7 +388,7 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 		WithFreeSpaceProvider(func(string) (int64, error) { return availBytes, nil }),
 		WithSameFilesystemProvider(func(a, b string) (bool, error) { return false, nil }),
 		WithSameCapacityProvider(func(a, b string) (bool, error) {
-			if !(a == s1Dir && b == s2Dir || a == s2Dir && b == s1Dir) {
+			if (a != s1Dir || b != s2Dir) && (a != s2Dir || b != s1Dir) {
 				t.Fatalf("capacity comparison = (%q, %q), want %q and %q in either order", a, b, s1Dir, s2Dir)
 			}
 			return true, nil
