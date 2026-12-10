@@ -588,6 +588,12 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 		tvQueueChanged bool
 	)
 
+	enabledClients := 0
+	for _, entry := range clients {
+		if entry.cfg.Enabled {
+			enabledClients++
+		}
+	}
 	for _, entry := range clients {
 		if ctx.Err() != nil {
 			break
@@ -596,11 +602,18 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 		if !clientCfg.Enabled {
 			continue
 		}
+		remainingClients := enabledClients
+		enabledClients--
 		client, cerr := s.buildDownloadClient(entry)
 		if cerr != nil {
 			continue
 		}
-		items, gerr := s.listClientItems(ctx, client, entry)
+		clientCtx, cancel := ctx, func() {}
+		if deadline, ok := ctx.Deadline(); ok && remainingClients > 1 {
+			clientCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(remainingClients))
+		}
+		items, gerr := s.listClientItems(clientCtx, client, entry)
+		cancel()
 		if gerr != nil {
 			continue
 		}
@@ -626,7 +639,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				td := existing.td
 				prevSnap := snapshotTrackedChange(td)
 				baseHistory := unwrapHistoryEvents(dlRecords)
-				completion, _ := s.decideDownloadCompletion(ctx, downloadCompletionKey{clientCfg.ID, item.DownloadID, domain.MediaTypeSeries, existing.seriesID}, item.Title, dlRecords)
+				completion, _ := s.decideDownloadCompletion(ctx, completionKeyForItem(clientCfg, item, domain.MediaTypeSeries, existing.seriesID), item.Title, dlRecords)
 				syncTrackedDownloadForRefresh(&td, item, baseHistory, completion, now)
 				s.tracked.UpsertTV(td, existing.seriesID, existing.episodeIDs, existing.seasonNumber)
 				if prevSnap.changed(td) {
@@ -638,7 +651,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				td := existing.td
 				prevSnap := snapshotTrackedChange(td)
 				dlHistory := unwrapHistoryEvents(dlRecords)
-				completion, _ := s.decideDownloadCompletion(ctx, downloadCompletionKey{clientCfg.ID, item.DownloadID, domain.MediaTypeMovie, *existing.td.MovieID}, item.Title, dlRecords)
+				completion, _ := s.decideDownloadCompletion(ctx, completionKeyForItem(clientCfg, item, domain.MediaTypeMovie, *existing.td.MovieID), item.Title, dlRecords)
 				syncTrackedDownloadForRefresh(&td, item, dlHistory, completion, now)
 				s.tracked.Upsert(td)
 				if prevSnap.changed(td) {
@@ -675,7 +688,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(clientCfg.ID, item, tvState, dlRecords, now)
 				prevSnap := snapshotTrackedChange(td)
 				baseHistory := unwrapHistoryEvents(dlRecords)
-				completion, _ := s.decideDownloadCompletion(ctx, downloadCompletionKey{clientCfg.ID, item.DownloadID, domain.MediaTypeSeries, seriesID}, item.Title, dlRecords)
+				completion, _ := s.decideDownloadCompletion(ctx, completionKeyForItem(clientCfg, item, domain.MediaTypeSeries, seriesID), item.Title, dlRecords)
 				syncTrackedDownloadForRefresh(&td, item, baseHistory, completion, now)
 				s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
 				if prevSnap.changed(td) {
@@ -703,7 +716,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 			if td.MovieID != nil {
 				movieID = *td.MovieID
 			}
-			completion, _ := s.decideDownloadCompletion(ctx, downloadCompletionKey{clientCfg.ID, item.DownloadID, domain.MediaTypeMovie, movieID}, item.Title, dlRecords)
+			completion, _ := s.decideDownloadCompletion(ctx, completionKeyForItem(clientCfg, item, domain.MediaTypeMovie, movieID), item.Title, dlRecords)
 			syncTrackedDownloadForRefresh(&td, item, dlHistory, completion, now)
 			s.tracked.Upsert(td)
 			if prevSnap.changed(td) {
@@ -1271,7 +1284,7 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 		Protocol:            domain.ProtocolTorrent,
 		TransferMode:        mode,
 	})
-	if err != nil {
+	if res == nil || res.MovieFile.ID <= 0 || (err != nil && res.AlreadyImported) {
 		return 0, err
 	}
 
@@ -1296,7 +1309,7 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 		s.triggerMovieImported(movie.ID)
 	}
 
-	return 1, nil
+	return 1, err
 }
 
 func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (DownloadPollResult, error) {
@@ -1324,10 +1337,6 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
-	historyRecords, err := s.loadHistoryRecords(ctx)
-	if err != nil {
-		return DownloadPollResult{}, err
-	}
 	mappings, err := s.loadRemotePathMappings(ctx)
 	if err != nil {
 		return DownloadPollResult{}, err
@@ -1340,8 +1349,6 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
-
-	historyByDownload := indexHistoryRecordsByDownloadID(historyRecords)
 
 	var (
 		res              DownloadPollResult
@@ -1399,7 +1406,12 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			}
 
 			now := s.nowFn().UTC()
-			dlRecords, serr := s.scopeHistoryRecordsForClient(ctx, clientCfg.ID, clientCfg.Name, item.DownloadID, historyByDownload[normID])
+			records, herr := s.loadHistoryRecordsByDownloadID(ctx, item.DownloadID)
+			if herr != nil {
+				pollErrors = append(pollErrors, herr)
+				continue
+			}
+			dlRecords, serr := s.scopeHistoryRecordsForClient(ctx, clientCfg.ID, clientCfg.Name, item.DownloadID, records)
 			if serr != nil {
 				pollErrors = append(pollErrors, serr)
 				continue
@@ -1434,7 +1446,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			if td.MovieID != nil {
 				movieID = *td.MovieID
 			}
-			completionKey := downloadCompletionKey{clientCfg.ID, item.DownloadID, domain.MediaTypeMovie, movieID}
+			completionKey := completionKeyForItem(clientCfg, item, domain.MediaTypeMovie, movieID)
 			completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlRecords)
 			completion.reconcileTracked(&td, now)
 			if merr != nil || completion.state == downloadComplete {
@@ -1519,7 +1531,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 				// block import unless it is an upgrade under the movie's quality profile or retrying
 				// post-commit cleanup for an already-committed import of this download.
 				hasMatchingImport := slices.ContainsFunc(dlRecords, func(hr historyRecord) bool {
-					return completionKey.matchesImport(hr) && movieImportMatchesRelease(item.Title, hr.SourceTitle)
+					return completionKey.matchesCurrentImport(hr) && movieImportMatchesRelease(item.Title, hr.SourceTitle)
 				})
 				if hadExistingFile && !hasHistoryEventType(dlHistory, domain.HistoryEventGrabbed) && !hasMatchingImport {
 					if reason := s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, td.Quality, settings.mediaManagement); reason != decision.UpgradeRejectNone {
@@ -3274,18 +3286,6 @@ func unwrapHistoryEvents(recs []historyRecord) []domain.HistoryEvent {
 	out := make([]domain.HistoryEvent, len(recs))
 	for i := range recs {
 		out[i] = recs[i].HistoryEvent
-	}
-	return out
-}
-
-func indexHistoryRecordsByDownloadID(events []historyRecord) map[string][]historyRecord {
-	out := make(map[string][]historyRecord)
-	for _, ev := range events {
-		norm := strings.ToUpper(strings.TrimSpace(ev.DownloadID))
-		if norm == "" {
-			continue
-		}
-		out[norm] = append(out[norm], ev)
 	}
 	return out
 }

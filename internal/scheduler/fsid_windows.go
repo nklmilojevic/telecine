@@ -60,7 +60,7 @@ func windowsFileIdentity(targetPath string, nonReparseLeaf bool) string {
 		windows.FileIdInfo,
 		(*byte)(unsafe.Pointer(&idInfo)),
 		uint32(unsafe.Sizeof(idInfo)),
-	); err == nil && (!nonReparseLeaf || idInfo.FileID != ([16]byte{})) {
+	); err == nil && idInfo.FileID != ([16]byte{}) {
 		return fmt.Sprintf("win128:%016x:%x", idInfo.VolumeSerialNumber, idInfo.FileID)
 	}
 
@@ -69,7 +69,7 @@ func windowsFileIdentity(targetPath string, nonReparseLeaf bool) string {
 			return ""
 		}
 	}
-	if nonReparseLeaf && info.FileIndexHigh == 0 && info.FileIndexLow == 0 {
+	if info.FileIndexHigh == 0 && info.FileIndexLow == 0 {
 		return ""
 	}
 	return fmt.Sprintf("win:%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)

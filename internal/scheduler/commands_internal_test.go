@@ -897,18 +897,27 @@ func TestPathScanBindsResolvedTargetAcrossSymlinkRetarget(t *testing.T) {
 func TestPathScanRecognizesCaseAliasesOnCaseInsensitiveFS(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
+	storedDir := filepath.Join(tmp, "downloads", "CaseDir")
 	lowerDir := filepath.Join(tmp, "downloads", "casedir")
-	upperDir := filepath.Join(tmp, "downloads", "CaseDir")
-	if err := os.MkdirAll(lowerDir, 0o755); err != nil {
+	upperDir := filepath.Join(tmp, "downloads", "CASEDIR")
+	if err := os.MkdirAll(storedDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	infoLower, err := os.Stat(lowerDir)
+	storedInfo, err := os.Stat(storedDir)
 	if err != nil {
-		t.Fatalf("Stat lowerDir: %v", err)
+		t.Fatal(err)
 	}
-	infoUpper, err := os.Stat(upperDir)
-	if err != nil || !os.SameFile(infoLower, infoUpper) {
-		t.Skipf("filesystem is case-sensitive; skipping case-alias scan test")
+	for _, alias := range []string{lowerDir, upperDir} {
+		info, err := os.Stat(alias)
+		if errors.Is(err, os.ErrNotExist) {
+			t.Skip("filesystem is case-sensitive")
+		}
+		if err != nil {
+			t.Fatalf("stat case alias %q: %v", alias, err)
+		}
+		if !os.SameFile(storedInfo, info) {
+			t.Fatalf("case alias %q did not resolve to %q", alias, storedDir)
+		}
 	}
 
 	st := openInternalTestStore(t)

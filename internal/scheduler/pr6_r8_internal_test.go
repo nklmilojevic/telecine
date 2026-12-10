@@ -164,9 +164,8 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 			t.Fatal(err)
 		}
 		origMod := origInfo.ModTime()
-		switch runtime.GOOS {
-		case "windows", "plan9", "js", "wasip1":
-			t.Skip("platform has no statSysID implementation")
+		if sidecarSourceSysID(src, origInfo) == "" {
+			t.Skip("filesystem does not expose a stable file ID")
 		}
 
 		hooks := importer.TransferHooks{

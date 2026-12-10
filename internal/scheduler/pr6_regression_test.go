@@ -71,8 +71,10 @@ func TestPartialSeasonPackImportDoesNotMarkDownloadCompleteOrDeleteClientItem(t 
 			RemoveCompletedDownloads: true,
 		},
 	}
+	addedAt := baseNow.Add(-time.Hour)
 	dlClient.setItems(download.DownloadItem{
 		DownloadID:   "TV-PACK-PARTIAL-1",
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01.1080p.BluRay-PACK",
 		Category:     "tv",
 		Protocol:     domain.ProtocolTorrent,

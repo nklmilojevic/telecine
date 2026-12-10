@@ -1545,8 +1545,16 @@ func TestTVRecycleBinDefaultAndExplicitEmptyIgnoreMovieRecycleBin(t *testing.T) 
 	if _, err := svc.DownloadedEpisodesScan(ctx, ep1V1, 0); err != nil {
 		t.Fatalf("import ep1V1: %v", err)
 	}
+	ep1Before, err := st.ReadQueries().GetEpisode(ctx, epRows[0].ID)
+	if err != nil || !ep1Before.EpisodeFileID.Valid {
+		t.Fatalf("expected E01 imported before upgrade: row=%+v err=%v", ep1Before, err)
+	}
 	if _, err := svc.DownloadedEpisodesScan(ctx, ep1V2, 0); err != nil {
 		t.Fatalf("upgrade ep1V2: %v", err)
+	}
+	ep1After, err := st.ReadQueries().GetEpisode(ctx, epRows[0].ID)
+	if err != nil || !ep1After.EpisodeFileID.Valid || ep1After.EpisodeFileID == ep1Before.EpisodeFileID {
+		t.Fatalf("expected E01 linked to a new file: before=%+v after=%+v err=%v", ep1Before.EpisodeFileID, ep1After.EpisodeFileID, err)
 	}
 	if got := countFilesRecursive(t, globalRecycle); got != 0 {
 		t.Fatalf("absent tv recycleBin should not inherit movie recycle bin: got %d recycled files, want 0", got)

@@ -27,13 +27,14 @@ func TestCompletedPackRequiresProofEvenWhenCachedAsImported(t *testing.T) {
 	}
 
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	addedAt := now.Add(-time.Hour)
 	const episodeTitle = "Severance.S01E01.1080p.WEB-DL"
 	packDir := filepath.Join(dlDir, "Severance.S01.1080p.WEB-DL")
 	seedFakeVideoFile(t, filepath.Join(packDir, episodeTitle+".mkv"), "episode one", now.Add(-time.Minute))
 	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: clientRow.ID, Name: clientRow.Name, Enabled: true}}
 	item := download.DownloadItem{
 		DownloadID: "42", Title: episodeTitle, OutputPath: packDir, Category: "tv",
-		Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted,
+		Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, AddedAt: &addedAt,
 	}
 	client.setItems(item)
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
@@ -95,6 +96,7 @@ func TestMovieRetryCannotPromoteAnotherClientsLegacyImport(t *testing.T) {
 	}
 
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	addedAt := now.Add(-time.Hour)
 	const release = "Arrival.2016.1080p.WEB-DL.x264-GROUP"
 	ownerDir := filepath.Join(dlDir, "first")
 	seedFakeVideoFile(t, filepath.Join(ownerDir, release+".mkv"), "first client's movie", now.Add(-time.Minute))
@@ -102,7 +104,7 @@ func TestMovieRetryCannotPromoteAnotherClientsLegacyImport(t *testing.T) {
 	other := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: otherRow.ID, Name: otherRow.Name, Enabled: true}}
 	item := download.DownloadItem{
 		DownloadID: "42", Title: release, OutputPath: ownerDir, Category: "movies", Protocol: domain.ProtocolUsenet,
-		Status: download.ItemStatusCompleted, CanBeRemoved: true,
+		Status: download.ItemStatusCompleted, CanBeRemoved: true, AddedAt: &addedAt,
 	}
 	owner.setItems(item)
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
@@ -146,11 +148,12 @@ func TestMovieRetryCannotPromoteAnotherClientsLegacyImport(t *testing.T) {
 func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
 	const packTitle = "Severance.S01.1080p.WEB-DL"
 	for _, tc := range []struct {
-		name, importedTitle string
-		wantRemoval         bool
+		name, currentTitle, importedTitle string
+		wantRemoval                       bool
 	}{
-		{"whole pack history", packTitle, true},
-		{"single episode history", "Severance.S01E01.1080p.WEB-DL", false},
+		{"whole pack history", packTitle, packTitle, true},
+		{"single episode history", packTitle, "Severance.S01E01.1080p.WEB-DL", false},
+		{"no parseable current title", "", packTitle, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -162,14 +165,15 @@ func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
 			if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, clientRow.ID); err != nil {
 				t.Fatal(err)
 			}
+			addedAt := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
 			item := download.DownloadItem{
-				DownloadID: "42", Title: packTitle, Category: "tv", Protocol: domain.ProtocolTorrent,
-				Status: download.ItemStatusCompleted, CanBeRemoved: true,
+				DownloadID: "42", Title: tc.currentTitle, Category: "tv", Protocol: domain.ProtocolTorrent,
+				Status: download.ItemStatusCompleted, CanBeRemoved: true, AddedAt: &addedAt,
 			}
 			if _, err := st.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
 				SeriesID: sql.NullInt64{Int64: series.ID, Valid: true}, SourceTitle: tc.importedTitle,
 				EventType: string(domain.HistoryEventImported), DownloadID: item.DownloadID,
-				DataJson: "{}", Date: time.Now().UTC().Format(time.RFC3339),
+				DataJson: fmt.Sprintf(`{"downloadClientId":%d}`, clientRow.ID), Date: addedAt.Add(time.Minute).Format(time.RFC3339),
 			}); err != nil {
 				t.Fatal(err)
 			}

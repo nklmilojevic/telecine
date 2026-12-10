@@ -41,10 +41,11 @@ func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t
 			}
 
 			now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			addedAt := now.Add(-time.Hour)
 			const episodeTitle = "Severance.S01E01.1080p.WEB-DL"
 			item := download.DownloadItem{
 				DownloadID: "TV-COMPLETION", Title: episodeTitle, OutputPath: filepath.Join(dlDir, episodeTitle),
-				Category: "tv", Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, CanBeRemoved: true,
+				Category: "tv", Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, CanBeRemoved: true, AddedAt: &addedAt,
 			}
 			var restoreEpisode string
 			switch scenario {
@@ -206,8 +207,10 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 			RemoveCompletedDownloads: true,
 		},
 	}
-	dlClient.setItems(download.DownloadItem{
+	addedAt := baseNow.Add(-time.Hour)
+	item := download.DownloadItem{
 		DownloadID:   "TV-SUB-FAIL-1",
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01E01.1080p.WEB-DL.x264-SUBFAIL",
 		Category:     "tv",
 		Protocol:     domain.ProtocolTorrent,
@@ -215,7 +218,8 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 		TotalSize:    4000,
 		OutputPath:   relDir,
 		CanBeRemoved: true,
-	})
+	}
+	dlClient.setItems(item)
 
 	newSvc := func() *scheduler.Service {
 		t.Helper()
@@ -288,6 +292,13 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("client item must NOT be removed after restart before sidecar transfers: removed=%v", removed)
 	}
+	failed := item
+	failed.Status = download.ItemStatusFailed
+	dlClient.setItems(failed)
+	if poll, err := svcRestarted.RefreshMonitoredDownloads(ctx); err != nil || poll.Failed != 0 {
+		t.Fatalf("failed client status during import recovery = %+v, %v; want no failure handling", poll, err)
+	}
+	dlClient.setItems(item)
 	nowNano.Store(baseNow.Add(25 * time.Second).UnixNano())
 	svcRestarted.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
 	if q := svcRestarted.ListTVQueue(); len(q) != 1 || q[0].State != domain.TrackedDownloadStateImportBlocked {
@@ -327,6 +338,7 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 	svcAfterComplete := newSvc()
 	completedItem := download.DownloadItem{
 		DownloadID:   "TV-SUB-FAIL-1",
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01E01.1080p.WEB-DL.x264-SUBFAIL",
 		Category:     "tv",
 		Protocol:     domain.ProtocolTorrent,
@@ -387,6 +399,25 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 	}
 	if !foundCompletedLive {
 		t.Fatalf("expected TV-SUB-FAIL-1 discovered by live refresh in TV queue, got %+v", svcLive.ListTVQueue())
+	}
+
+	replacementAt := baseNow.Add(50 * time.Second)
+	completedItem.AddedAt = &replacementAt
+	completedItem.OutputPath = filepath.Join(dlDir, "new-download")
+	completedItem.CanBeRemoved = true
+	dlClient.setItems(completedItem, activeItem)
+	nowNano.Store(baseNow.Add(60 * time.Second).UnixNano())
+	svcLive.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
+	for _, q := range svcLive.ListTVQueue() {
+		if q.ID == completedItem.DownloadID && q.State == domain.TrackedDownloadStateImported {
+			t.Fatalf("live refresh reused the previous item's completion: %+v", q)
+		}
+	}
+	if poll, err := svcLive.RefreshMonitoredDownloads(ctx); err != nil || poll.Imported != 0 || poll.Blocked != 1 {
+		t.Fatalf("replacement download poll = %+v, %v; want blocked without importing", poll, err)
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("removed = %v; want only the previously completed item removed", removed)
 	}
 }
 
@@ -507,9 +538,7 @@ func TestScanCommandTargetCanonicalizesSymlinksAndPreservesBodyAndMissingPaths(t
 	if err := os.MkdirAll(realDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(realDir, linkDir); err != nil {
-		t.Skipf("symlinks unsupported on this platform: %v", err)
-	}
+	symlinkErr := os.Symlink(realDir, linkDir)
 
 	st := openTestStore(t, tmp)
 	runner := scheduler.NewCommandRunner(st, scheduler.NewEventBus(), scheduler.WithWorkerCount(1))
@@ -520,7 +549,10 @@ func TestScanCommandTargetCanonicalizesSymlinksAndPreservesBodyAndMissingPaths(t
 	}
 
 	for _, cmdName := range []string{"DownloadedMoviesScan", "DownloadedEpisodesScan"} {
-		t.Run(cmdName, func(t *testing.T) {
+		t.Run(cmdName+"/symlink", func(t *testing.T) {
+			if symlinkErr != nil {
+				t.Skipf("symlinks unavailable: %v", symlinkErr)
+			}
 			// BuildDeduplicationKey must yield identical keys for real path and symlink.
 			realBody, _ := json.Marshal(map[string]any{"path": realDir, "importMode": "copy"})
 			linkBody, _ := json.Marshal(map[string]any{"path": linkDir, "importMode": "move"})
@@ -578,6 +610,8 @@ func TestScanCommandTargetCanonicalizesSymlinksAndPreservesBodyAndMissingPaths(t
 				t.Fatalf("expected same-mode realDir scan to deduplicate to ID %d, got %d", first.ID, dup.ID)
 			}
 
+		})
+		t.Run(cmdName+"/missing_path", func(t *testing.T) {
 			// Missing paths without traversal segments still normalize cleanly and detect conflicts.
 			missingA := filepath.Join(tmp, "downloads", "not-yet-created") + filepath.FromSlash("/./leaf/")
 			missingB := filepath.Join(tmp, "downloads", "not-yet-created", "leaf")
@@ -983,8 +1017,10 @@ func TestTVPartialSeasonPackEmitsImportEffectsOncePerCommittedEpisodeAcrossRetry
 	dlClient := &mockDownloadClient{
 		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
 	}
+	addedAt := now.Add(-time.Hour)
 	dlClient.setItems(download.DownloadItem{
 		DownloadID: "TV-PARTIAL-EFFECTS-1",
+		AddedAt:    &addedAt,
 		Title:      "Severance.S01.1080p.WEB-DL.x264-EFFECTS",
 		Category:   "tv",
 		Protocol:   domain.ProtocolTorrent,
@@ -1574,7 +1610,7 @@ func TestTVExternalUpgradeScoresOriginalFilePathWhenSceneNameEmpty(t *testing.T)
 	if err != nil || len(efBefore) != 1 {
 		t.Fatalf("ListEpisodeFilesBySeries: %d err=%v", len(efBefore), err)
 	}
-	if strings.Contains(efBefore[0].Path, "ATVP") || !strings.Contains(efBefore[0].OriginalFilePath, "ATVP") {
+	if strings.Contains(filepath.Base(efBefore[0].Path), "ATVP") || !strings.Contains(filepath.Base(efBefore[0].OriginalFilePath), "ATVP") {
 		t.Fatalf("unexpected fixture paths: path=%q orig=%q", efBefore[0].Path, efBefore[0].OriginalFilePath)
 	}
 

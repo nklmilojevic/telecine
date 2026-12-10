@@ -61,14 +61,19 @@ func defaultSameStorageDevice(srcPath, dstPath string) (bool, error) {
 	if err := unix.Statfs(src, &srcFS); err != nil {
 		return false, fmt.Errorf("statfs %q: %w", src, err)
 	}
-	if uint32(srcFS.Type) != unix.BTRFS_SUPER_MAGIC {
+	const zfsSuperMagic = 0x2fc12fc1
+	srcType := uint32(srcFS.Type)
+	if srcType != unix.BTRFS_SUPER_MAGIC && srcType != zfsSuperMagic {
 		return false, nil
 	}
 	if err := unix.Statfs(dst, &dstFS); err != nil {
 		return false, fmt.Errorf("statfs %q: %w", dst, err)
 	}
-	if uint32(dstFS.Type) != unix.BTRFS_SUPER_MAGIC {
+	if uint32(dstFS.Type) != srcType {
 		return false, nil
+	}
+	if srcType == zfsSuperMagic {
+		return false, errors.New("ZFS pool identity unavailable for distinct datasets")
 	}
 	// Btrfs can assign a different st_dev and statfs f_fsid to each subvolume.
 	srcID, err := linuxBtrfsFilesystemID(src)

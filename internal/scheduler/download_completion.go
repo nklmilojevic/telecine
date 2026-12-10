@@ -24,23 +24,44 @@ const (
 )
 
 type downloadCompletionMarker struct {
-	ClientID    int64  `json:"clientId"`
-	MovieID     int64  `json:"movieId,omitempty"`
-	SeriesID    int64  `json:"seriesId,omitempty"`
-	DownloadID  string `json:"downloadId"`
-	CompletedAt string `json:"completedAt"`
+	ClientID      int64  `json:"clientId"`
+	MovieID       int64  `json:"movieId,omitempty"`
+	SeriesID      int64  `json:"seriesId,omitempty"`
+	DownloadID    string `json:"downloadId"`
+	ItemTimestamp string `json:"itemTimestamp,omitempty"`
+	CompletedAt   string `json:"completedAt"`
 }
 
 func downloadCompletionCacheKey(prefix string, clientID int64, downloadID string) string {
 	return fmt.Sprintf("%s%d:%s", prefix, clientID, strings.ToUpper(strings.TrimSpace(downloadID)))
 }
 
-// downloadCompletionKey binds evidence to the client-local download and its library target.
 type downloadCompletionKey struct {
-	clientID   int64
-	downloadID string
-	mediaType  domain.MediaType
-	mediaID    int64
+	clientID      int64
+	downloadID    string
+	mediaType     domain.MediaType
+	mediaID       int64
+	itemTimestamp time.Time
+}
+
+func completionKeyForItem(cfg domain.DownloadClientConfig, item download.DownloadItem, mediaType domain.MediaType, mediaID int64) downloadCompletionKey {
+	return downloadCompletionKey{cfg.ID, item.DownloadID, mediaType, mediaID, downloadItemTimestamp(cfg.Kind, item)}
+}
+
+func downloadItemTimestamp(kind domain.DownloadClientKind, item download.DownloadItem) time.Time {
+	if item.AddedAt == nil || item.AddedAt.IsZero() {
+		return time.Time{}
+	}
+	switch kind {
+	case domain.DownloadClientKindQBittorrent, domain.DownloadClientKindTransmission:
+		return item.AddedAt.UTC()
+	case domain.DownloadClientKindSABnzbd, domain.DownloadClientKindNZBGet:
+		// These clients expose a terminal history timestamp, not a queue creation time.
+		if item.Status == download.ItemStatusCompleted {
+			return item.AddedAt.UTC()
+		}
+	}
+	return time.Time{}
 }
 
 type downloadCompletionState uint8
@@ -65,10 +86,13 @@ func (k downloadCompletionKey) matchesImport(hr historyRecord) bool {
 	if hr.EventType != domain.HistoryEventImported || !strings.EqualFold(strings.TrimSpace(hr.DownloadID), strings.TrimSpace(k.downloadID)) {
 		return false
 	}
-	if cid, ok := historyRecordClientID(hr); ok && cid != k.clientID {
-		return false
-	}
-	return k.matchesHistoryMedia(hr)
+	cid, owned := historyRecordClientID(hr)
+	return (!owned || cid == k.clientID) && k.matchesHistoryMedia(hr)
+}
+
+func (k downloadCompletionKey) matchesCurrentImport(hr historyRecord) bool {
+	cid, owned := historyRecordClientID(hr)
+	return owned && cid == k.clientID && !k.itemTimestamp.IsZero() && hr.Date.After(k.itemTimestamp) && k.matchesImport(hr)
 }
 
 func (k downloadCompletionKey) matchesHistoryMedia(hr historyRecord) bool {
@@ -95,9 +119,10 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		kind, prefix = "tv", tvDownloadCompleteCachePrefix
 	}
 	row, err := s.store.ReadQueries().GetMetadataCache(ctx, downloadCompletionCacheKey(prefix, key.clientID, key.downloadID))
-	hasMarker := err == nil
+	var markerMatches bool
+	noMarker := errors.Is(err, sql.ErrNoRows)
 	switch {
-	case hasMarker:
+	case err == nil:
 		var marker downloadCompletionMarker
 		if err := json.Unmarshal([]byte(row.PayloadJson), &marker); err != nil {
 			return downloadNeedsRecovery, fmt.Errorf("decode %s download completion marker %q: %w", kind, key.downloadID, err)
@@ -112,10 +137,14 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		if marker.ClientID != key.clientID || !strings.EqualFold(strings.TrimSpace(marker.DownloadID), strings.TrimSpace(key.downloadID)) {
 			return downloadNeedsRecovery, fmt.Errorf("mismatched %s download completion marker %q", kind, key.downloadID)
 		}
-		if mediaID != key.mediaID {
-			return downloadIncomplete, nil
+		if mediaID == key.mediaID && marker.ItemTimestamp != "" && !key.itemTimestamp.IsZero() {
+			recorded, err := time.Parse(time.RFC3339Nano, marker.ItemTimestamp)
+			if err != nil {
+				return downloadNeedsRecovery, fmt.Errorf("decode %s download completion marker %q item timestamp: %w", kind, key.downloadID, err)
+			}
+			markerMatches = recorded.Equal(key.itemTimestamp)
 		}
-	case !errors.Is(err, sql.ErrNoRows):
+	case !noMarker:
 		return downloadNeedsRecovery, fmt.Errorf("read %s download completion marker %q: %w", kind, key.downloadID, err)
 	}
 
@@ -134,7 +163,7 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		}
 	}
 
-	if !hasMarker {
+	if !markerMatches {
 		var wholeDownload, episodeImport bool
 		for _, hr := range history {
 			if !key.matchesImport(hr) {
@@ -158,7 +187,10 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 			} else if !movieImportMatchesRelease(title, hr.SourceTitle) {
 				continue
 			}
-			wholeDownload = true
+			// An existing unbound or mismatched marker cannot be overridden by legacy proof.
+			if noMarker && key.matchesCurrentImport(hr) {
+				wholeDownload = true
+			}
 		}
 		if episodeImport {
 			return downloadNeedsRecovery, nil
@@ -193,12 +225,12 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 }
 
 func movieImportMatchesRelease(title, sourceTitle string) bool {
-	if strings.EqualFold(strings.TrimSpace(title), strings.TrimSpace(sourceTitle)) {
+	if strings.TrimSpace(title) != "" && strings.EqualFold(strings.TrimSpace(title), strings.TrimSpace(sourceTitle)) {
 		return true
 	}
 	current, recorded := parser.ParseMovieTitle(title), parser.ParseMovieTitle(sourceTitle)
 	if current == nil || recorded == nil {
-		return true
+		return false
 	}
 	return (current.Year == 0 || recorded.Year == 0 || current.Year == recorded.Year) &&
 		parser.NormalizeTitle(current.PrimaryMovieTitle()) == parser.NormalizeTitle(recorded.PrimaryMovieTitle())
@@ -207,7 +239,7 @@ func movieImportMatchesRelease(title, sourceTitle string) bool {
 func legacyTVImportMatchesRelease(title, sourceTitle string) bool {
 	current := parseEpisodeOrSeasonTitle(title)
 	if current == nil || current.Episode == nil {
-		return true
+		return false
 	}
 	legacy := parseEpisodeOrSeasonTitle(sourceTitle)
 	if legacy == nil || legacy.Episode == nil {
@@ -258,6 +290,9 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 	marker := downloadCompletionMarker{
 		ClientID: key.clientID, DownloadID: strings.ToUpper(strings.TrimSpace(key.downloadID)), CompletedAt: timestamp,
 	}
+	if !key.itemTimestamp.IsZero() {
+		marker.ItemTimestamp = key.itemTimestamp.Format(time.RFC3339Nano)
+	}
 	if key.mediaType == domain.MediaTypeMovie {
 		marker.MovieID = key.mediaID
 	} else {
@@ -281,6 +316,7 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem) {
 	if d.state == downloadComplete && d.key.clientID == cfg.ID &&
 		strings.EqualFold(strings.TrimSpace(d.key.downloadID), strings.TrimSpace(item.DownloadID)) &&
+		d.key.itemTimestamp.Equal(downloadItemTimestamp(cfg.Kind, item)) &&
 		cfg.RemoveCompletedDownloads && item.Status == download.ItemStatusCompleted && item.CanBeRemoved {
 		_ = client.RemoveItem(ctx, item.DownloadID, true)
 	}

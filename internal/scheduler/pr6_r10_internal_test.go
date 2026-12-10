@@ -285,7 +285,7 @@ func TestRound10IsTVDownloadImportCompleteRejectsMalformedEpisodeIDs(t *testing.
 		SourceTitle: "Show.S01E01",
 		EventType:   string(domain.HistoryEventImported),
 		DownloadID:  downloadID,
-		DataJson:    `{"episodeIds":"[not-valid-json"}`,
+		DataJson:    `{"episodeIds":[1,{}]}`,
 		Date:        "2026-12-10T12:00:00Z",
 	}); err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestRound10IsTVDownloadImportCompleteRejectsMalformedEpisodeIDs(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	completion, err := svc.decideDownloadCompletion(ctx, downloadCompletionKey{1, downloadID, domain.MediaTypeSeries, series.ID}, "", records)
+	completion, err := svc.decideDownloadCompletion(ctx, downloadCompletionKey{clientID: 1, downloadID: downloadID, mediaType: domain.MediaTypeSeries, mediaID: series.ID}, "Show.S01E01", records)
 	if completion.state != downloadNeedsRecovery || err == nil || !strings.Contains(err.Error(), "decode legacy history episodeIds") {
 		t.Fatalf("expected episodeIds decode error, got state=%v err=%v", completion.state, err)
 	}
@@ -368,6 +368,10 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 	availBytes = 6 * 1024 * 1024
 	if err := svc.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeMove, domain.ProtocolUsenet, true, cands, plannedSidecars); err != nil {
 		t.Fatalf("expected free-space check to pass with 6 MiB available for 5 MiB sidecar, got %v", err)
+	}
+	oversizedReserve := tvMediaManagementSettings{minimumFreeSpaceWhenImporting: 1 << 43}
+	if err := svc.validateTVImportFreeSpace(series, seriesDir, naming, oversizedReserve, importer.TransferModeMove, domain.ProtocolUsenet, true, cands, plannedSidecars); !errors.Is(err, ErrInsufficientDiskSpace) {
+		t.Fatalf("reserve outside the byte range should refuse import: %v", err)
 	}
 
 	// #18: Separate bind mounts for Season 01 & Season 02 share one backing disk capacity pool.
@@ -781,16 +785,19 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 		t.Fatalf("retried subtitle = %q, %v", got, err)
 	}
 
-	if runtime.GOOS != "windows" {
+	t.Run("pending source must be a regular file", func(t *testing.T) {
 		entry.SourcePath = filepath.Join(allowedDir, "subtitle-alias.srt")
 		if err := os.Symlink(missingSub, entry.SourcePath); err != nil {
+			if symlinkPrivilegeNotHeld(err) || errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
 			t.Fatal(err)
 		}
 		persist()
 		if err := retry(); !errors.Is(err, importer.ErrPathTraversal) {
 			t.Fatalf("pending retry must use a regular source leaf: %v", err)
 		}
-	}
+	})
 }
 
 // Round-10 P1 (#25, #26, #27):

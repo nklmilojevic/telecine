@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -908,6 +909,11 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 	if seriesID <= 0 {
 		return 0, errors.New("seriesId is required")
 	}
+	unlock, err := importer.LockSeries(ctx, s.store, seriesID)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 
 	seriesByID, _, err := s.loadAllSeries(ctx)
 	if err != nil {
@@ -1410,7 +1416,7 @@ func (s *Service) processPolledTVItem(
 	td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(entry.cfg.ID, item, *tvState, dlHistory, now)
 	prevSnap := snapshotTrackedChange(td)
 
-	completionKey := downloadCompletionKey{entry.cfg.ID, item.DownloadID, domain.MediaTypeSeries, seriesID}
+	completionKey := completionKeyForItem(entry.cfg, item, domain.MediaTypeSeries, seriesID)
 	completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
 	completion.reconcileTracked(&td, now)
 	if merr != nil || completion.state == downloadComplete {
@@ -1433,10 +1439,14 @@ func (s *Service) processPolledTVItem(
 		return
 	}
 
-	syncTrackedDownloadFromItem(&td, item, now)
+	syncTrackedDownloadFromItemWithOptions(&td, item, now, completion.state != downloadNeedsRecovery)
 
 	switch item.Status {
 	case download.ItemStatusFailed:
+		if completion.state == downloadNeedsRecovery {
+			td.State = domain.TrackedDownloadStateImportBlocked
+			break
+		}
 		target, ferr := s.handleFailedTVDownload(ctx, client, entry.cfg, item, &td, seriesID, epIDs, seasonNum, *tvState, dlHistory, now)
 		if ferr != nil {
 			*pollErrors = append(*pollErrors, ferr)
@@ -1642,7 +1652,7 @@ func validateTVDownloadImportResult(key downloadCompletionKey, series domain.Ser
 	priorImports := make(map[int64]struct{})
 	for _, event := range history {
 		switch {
-		case key.matchesImport(event):
+		case key.matchesCurrentImport(event):
 			if event.EpisodeID != nil && *event.EpisodeID > 0 {
 				priorImports[*event.EpisodeID] = struct{}{}
 			}
@@ -2108,6 +2118,11 @@ func (s *Service) validateTVImportFreeSpace(
 	if tvMM.skipFreeSpaceCheckWhenImporting {
 		return nil
 	}
+	const bytesPerMiB = 1 << 20
+	if tvMM.minimumFreeSpaceWhenImporting > math.MaxInt64/bytesPerMiB {
+		return fmt.Errorf("%w: TV import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, tvMM.minimumFreeSpaceWhenImporting)
+	}
+	minFreeBytes := max(tvMM.minimumFreeSpaceWhenImporting, 0) * bytesPerMiB
 	mode := effectiveEpisodeTransferMode(reqMode, protocol, canMoveFiles, tvMM.hardlinkEnabled)
 
 	var probePaths []string
@@ -2261,7 +2276,6 @@ groupPaths:
 			groups = append(groups, capacityProbe{probe, totalBytes})
 		}
 	}
-	minFreeBytes := max(tvMM.minimumFreeSpaceWhenImporting*1024*1024, 0)
 	for _, group := range groups {
 		probe, requiredBytes := group.path, group.bytes
 		avail, err := s.measureAvailableSpaceForPath(probe)
@@ -2271,10 +2285,9 @@ groupPaths:
 		remaining := avail - requiredBytes
 		if remaining < minFreeBytes {
 			return fmt.Errorf(
-				"%w: destination %q needs %d bytes (%d bytes media + %d bytes reserve), only %d bytes available",
+				"%w: destination %q needs %d bytes for media and %d bytes in reserve, only %d bytes available",
 				ErrInsufficientDiskSpace,
 				probe,
-				requiredBytes+minFreeBytes,
 				requiredBytes,
 				minFreeBytes,
 				avail,
@@ -2740,19 +2753,6 @@ func scanTVSidecarPool(
 	return sourceVideos, sidecarPool, nil
 }
 
-func isSingleNonSampleVideoPool(sourceVideos []string, fallbackCount int) bool {
-	nonSample := 0
-	for _, vid := range sourceVideos {
-		if !importer.HasSampleName(vid) {
-			nonSample++
-		}
-	}
-	if nonSample > 0 {
-		return nonSample == 1
-	}
-	return fallbackCount == 1
-}
-
 func committedEpisodeCandidateDest(seriesDir string, series domain.Series, c importer.EpisodeCandidateAssessment) string {
 	for _, ef := range c.ExistingFiles {
 		p := episodeFileFullPath(seriesDir, series, ef)
@@ -3150,13 +3150,23 @@ func (s *Service) retryPendingTVSidecars(
 				sidecarMode = importer.TransferModeCopy
 			}
 			pe.SourcePath, pe.DestPath, pe.Mode = sidecarSrc, sidecarDest, string(sidecarMode)
-			if sidecarMode == importer.TransferModeMove && pe.MoveSourceSHA256 == "" {
-				if err := pe.recordMoveSource(resolvedSeriesDir); err != nil {
-					return err
-				}
-				remaining[0] = pe
-				if err := s.saveTVPendingSidecars(ctx, clientID, series.ID, item.DownloadID, remaining, now); err != nil {
-					return err
+			if sidecarMode == importer.TransferModeMove {
+				if pe.MoveSourceSHA256 == "" {
+					if err := pe.recordMoveSource(resolvedSeriesDir); err != nil {
+						return err
+					}
+					remaining[0] = pe
+					if err := s.saveTVPendingSidecars(ctx, clientID, series.ID, item.DownloadID, remaining, now); err != nil {
+						return err
+					}
+				} else {
+					digest, err := regularSidecarSHA256(sidecarSrc)
+					if err != nil {
+						return fmt.Errorf("verify pending move source %q: %w", sidecarSrc, err)
+					}
+					if digest != pe.MoveSourceSHA256 {
+						return fmt.Errorf("pending move source %q no longer matches its saved digest", sidecarSrc)
+					}
 				}
 			}
 			if err := s.validateTVImportFreeSpace(series, resolvedSeriesDir, settings.tvNaming, settings.tvMediaManagement, sidecarMode, item.Protocol, item.CanMoveFiles, nil, []tvPendingSidecarEntry{pe}); err != nil {
@@ -3214,7 +3224,8 @@ func (s *Service) retryPendingTVSidecars(
 	}
 
 	mode := effectiveEpisodeTransferMode("", item.Protocol, item.CanMoveFiles, settings.tvMediaManagement.hardlinkEnabled)
-	isSingleVideo := isSingleNonSampleVideoPool(sourceVideos, len(impRes.ImportedFiles))
+	sourceVideos = slices.DeleteFunc(sourceVideos, importer.HasSampleName)
+	isSingleVideo := len(sourceVideos) == 1 || (len(sourceVideos) == 0 && len(impRes.ImportedFiles) == 1)
 	claimed := make(map[string]bool)
 	var planned []tvPendingSidecarEntry
 
@@ -3230,6 +3241,15 @@ func (s *Service) retryPendingTVSidecars(
 			continue
 		}
 
+		if len(sourceVideos) == 1 {
+			parsed := parser.ParseEpisodePath(sourceVideos[0])
+			if hasParsedTVEpisodeTarget(parsed) {
+				cleanTitle := parser.CleanSeriesTitle(parsed.SeriesTitle)
+				if !sameTVEpisodeNumberSet(parsed, impFile.Episodes) || (cleanTitle != "" && !seriesMatchesCleanTitle(series, cleanTitle)) {
+					return fmt.Errorf("%w: source video %q does not match the imported episodes", importer.ErrNoMatchedEpisodes, sourceVideos[0])
+				}
+			}
+		}
 		videoSrcPath := matchSourceVideoForImportedEpisode(resolvedSource, sourceIsDir, sourceVideos, impFile)
 		var srcStem, srcDir string
 		if videoSrcPath != "" {

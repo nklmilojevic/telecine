@@ -164,17 +164,24 @@ func TestPersistPlannedTVPendingSidecarsBackfillsLegacyMove(t *testing.T) {
 }
 
 func TestPendingSidecarCompletedMoveRejectsIdenticalPreexistingDestination(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), "library.srt")
-	if err := os.WriteFile(dest, []byte("identical subtitle"), 0o644); err != nil {
+	dir := t.TempDir()
+	entry := tvPendingSidecarEntry{
+		SourcePath: filepath.Join(dir, "download.srt"),
+		DestPath:   filepath.Join(dir, "library.srt"),
+		Mode:       string(importer.TransferModeMove),
+	}
+	for _, path := range []string{entry.SourcePath, entry.DestPath} {
+		if err := os.WriteFile(path, []byte("identical subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := entry.recordMoveSource(dir); err != nil {
 		t.Fatal(err)
 	}
-	digest, err := regularSidecarSHA256(dest)
-	if err != nil {
-		t.Fatal(err)
+	if want := scanTargetFileIdentity(entry.DestPath); entry.PriorMatchingDestID == nil || *entry.PriorMatchingDestID != want {
+		t.Fatalf("planning did not record identity %q for the identical subtitle destination", want)
 	}
-	id := scanTargetFileIdentity(dest)
-	entry := tvPendingSidecarEntry{Mode: string(importer.TransferModeMove), MoveSourceSHA256: digest, PriorMatchingDestID: &id}
-	if entry.completedMoveAt(dest) {
+	if entry.completedMoveAt(entry.DestPath) {
 		t.Fatal("a preexisting destination with identical contents is not a completed move")
 	}
 }

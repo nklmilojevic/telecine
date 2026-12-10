@@ -1668,7 +1668,7 @@ func normalizeScanTargetPath(raw string) (string, error) {
 	}
 	absPath, err := filepath.Abs(raw)
 	if err != nil {
-		absPath = filepath.Clean(raw)
+		return "", fmt.Errorf("make scan path %q absolute: %w", raw, err)
 	}
 	if resolved, err := resolvePathForScanIdentity(absPath); err == nil && resolved != "" {
 		return filepath.Clean(resolved), nil
@@ -1771,7 +1771,7 @@ func sameScanTarget(path, id, incomingPath, incomingID string) bool {
 	}
 	matches := 0
 	for _, entry := range entries {
-		if entry.Name() == name || entry.Name() == incomingName {
+		if strings.EqualFold(entry.Name(), name) {
 			matches++
 		}
 	}

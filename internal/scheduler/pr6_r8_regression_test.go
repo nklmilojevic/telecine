@@ -118,8 +118,10 @@ func TestTVMovePackRecoversEarlierEpisodeSidecarWhenRetryImportsOnlySecondEpisod
 			RemoveCompletedDownloads: true,
 		},
 	}
+	addedAt := baseNow.Add(-time.Hour)
 	dlClient.setItems(download.DownloadItem{
 		DownloadID:   "TV-MOVE-PACK-1",
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01.1080p.WEB-DL.x264-MOVEPACK",
 		Category:     "tv",
 		Protocol:     domain.ProtocolUsenet,
@@ -353,8 +355,10 @@ func TestTVSidecarRetryWithSampleVideoAndUnnumberedSubtitleAcrossRestart(t *test
 	dlClient := &mockDownloadClient{
 		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
 	}
+	addedAt := baseNow.Add(-time.Hour)
 	dlClient.setItems(download.DownloadItem{
 		DownloadID:   "TV-SAMPLE-SUB-1",
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01E01.1080p.WEB-DL.x264-GRP",
 		Category:     "tv",
 		Protocol:     domain.ProtocolTorrent,
@@ -473,8 +477,10 @@ func TestTVSidecarRetryRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
 	dlClient := &mockDownloadClient{
 		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
 	}
+	addedAt := now.Add(-time.Hour)
 	dlClient.setItems(download.DownloadItem{
 		DownloadID:   "TV-SYMLINK-SUB-1",
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01E01.1080p.WEB-DL.x264-SYMLINK",
 		Category:     "tv",
 		Protocol:     domain.ProtocolTorrent,
@@ -544,7 +550,7 @@ func TestTVSidecarRetryRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
 // PR #6 Round-8 P1 (4877015549):
 // Live refresh must apply progress from a responsive first client immediately rather than
 // buffering it until a slow second client exhausts the refresh context deadline.
-func TestRefreshActiveDownloadsAppliesHealthyClientBeforeLaterClientTimesOut(t *testing.T) {
+func TestRefreshActiveDownloadsAppliesHealthyClientDespiteSlowClient(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	movieRoot := filepath.Join(tmp, "movies")
@@ -674,6 +680,25 @@ func TestRefreshActiveDownloadsAppliesHealthyClientBeforeLaterClientTimesOut(t *
 	}
 	if !observed {
 		t.Fatalf("expected fast client SizeLeft=200 to be observable while slowClient was still blocked; final queue=%+v", svc.TrackedDownloads())
+	}
+
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET priority = 2 WHERE id = ?`, fastRow.ID); err != nil {
+		t.Fatal(err)
+	}
+	slowClient.onGetItems = func(callCtx context.Context) ([]download.DownloadItem, error) {
+		<-callCtx.Done()
+		return nil, callCtx.Err()
+	}
+	fastClient.setItems(download.DownloadItem{
+		DownloadID: "FAST-DL-1", Category: "movies", Status: download.ItemStatusDownloading,
+		TotalSize: 1000, RemainingSize: 100,
+	})
+	nowNano.Store(baseNow.Add(30 * time.Second).UnixNano())
+	refreshCtx, cancelRefresh := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelRefresh()
+	svc.RefreshActiveDownloadsIfStale(refreshCtx, 2*time.Second)
+	if queue := svc.TrackedDownloads(); len(queue) != 1 || queue[0].SizeLeft != 100 {
+		t.Fatalf("first client's timeout prevented the later client from updating progress: %+v", queue)
 	}
 }
 
@@ -1043,7 +1068,10 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 	// Full poll: must ALSO NOT mark any of the 4 items Imported or remove any of them!
 	nowNano.Store(now.Add(30 * time.Second).UnixNano())
 	fullPoll, err := svc.RefreshMonitoredDownloads(ctx)
-	for _, detail := range []string{"decode movie download completion marker", "incomplete movie download completion marker"} {
+	for _, detail := range []string{
+		"decode movie download completion marker", "incomplete movie download completion marker",
+		"decode tv download completion marker", "incomplete tv download completion marker",
+	} {
 		if err == nil || !strings.Contains(err.Error(), detail) {
 			t.Fatalf("full poll = %+v, %v; want reconciliation error containing %q", fullPoll, err, detail)
 		}
@@ -1288,7 +1316,7 @@ func TestTVSidecarRetryPreservesExistingSubtitleOnFailureAndUsesRecycleBin(t *te
 		LanguagesJson: `[{"id":1,"name":"English"}]`,
 		Date:          nowStr,
 		EventType:     string(domain.HistoryEventImported),
-		DataJson:      `{"episodeIds":[` + fmt.Sprintf("%d", epRows[0].ID) + `]}`,
+		DataJson:      fmt.Sprintf(`{"episodeIds":[%d],"downloadClientId":%d}`, epRows[0].ID, dlRow.ID),
 		DownloadID:    "TV-RECY-SUB-1",
 	}); err != nil {
 		t.Fatal(err)
@@ -1297,8 +1325,10 @@ func TestTVSidecarRetryPreservesExistingSubtitleOnFailureAndUsesRecycleBin(t *te
 	dlClient := &mockDownloadClient{
 		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
 	}
+	addedAt := now.Add(-time.Hour)
 	dlClient.setItems(download.DownloadItem{
 		DownloadID: "TV-RECY-SUB-1",
+		AddedAt:    &addedAt,
 		Title:      "Severance.S01E01.1080p.WEB-DL.x264-RECY",
 		Category:   "tv",
 		Protocol:   domain.ProtocolTorrent,
@@ -1497,7 +1527,7 @@ func TestMovieCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *
 	}
 }
 
-func TestFullMoviePollOnlyHonorsCompletionMarkerForMatchingMovie(t *testing.T) {
+func TestFullMoviePollOnlyHonorsCompletionMarkerForMatchingItemAndMovie(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	st := openTestStore(t, tmp)
@@ -1511,22 +1541,39 @@ func TestFullMoviePollOnlyHonorsCompletionMarkerForMatchingMovie(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mkItem := func(id, title string) download.DownloadItem {
-		return download.DownloadItem{DownloadID: id, Title: title, Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, CanBeRemoved: true}
-	}
-	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true}}
-	client.setItems(mkItem("MATCHED", "Arrival.2016.1080p.WEB-DL"), mkItem("UNMATCHED", "Not.In.Library.2026.1080p.WEB-DL"))
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, id := range []string{"MATCHED", "UNMATCHED"} {
+	addedAt := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	replacementAt := addedAt.Add(time.Hour)
+	const title = "Arrival.2016.1080p.WEB-DL"
+	var items []download.DownloadItem
+	for _, entry := range []struct {
+		id, title string
+		addedAt   *time.Time
+	}{
+		{"MATCHED", title, &addedAt},
+		{"UNMATCHED", "Not.In.Library.2026.1080p.WEB-DL", &addedAt},
+		{"NEW-ITEM", title, &replacementAt},
+		{"NO-CLIENT-TIME", title, nil},
+		{"UNBOUND-MARKER", title, &addedAt},
+	} {
+		items = append(items, download.DownloadItem{
+			DownloadID: entry.id, Title: entry.title, AddedAt: entry.addedAt,
+			Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, CanBeRemoved: true,
+		})
+		markerTime := addedAt.Format(time.RFC3339)
+		if entry.id == "UNBOUND-MARKER" {
+			markerTime = ""
+		}
 		if _, err := st.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
-			CacheKey:    fmt.Sprintf("movie:download_import_complete:%d:%s", dlRow.ID, id),
-			PayloadJson: fmt.Sprintf(`{"clientId":%d,"movieId":%d,"downloadId":%q}`, dlRow.ID, movie.ID, id),
-			FetchedAt:   now,
+			CacheKey:    fmt.Sprintf("movie:download_import_complete:%d:%s", dlRow.ID, entry.id),
+			PayloadJson: fmt.Sprintf(`{"clientId":%d,"movieId":%d,"downloadId":%q,"itemTimestamp":%q}`, dlRow.ID, movie.ID, entry.id, markerTime),
+			FetchedAt:   addedAt.Add(time.Minute).Format(time.RFC3339),
 			ExpiresAt:   "9999-12-31T23:59:59Z",
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true}}
+	client.setItems(items...)
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
 		Store: st, RootFolders: []string{root},
 		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
@@ -1534,11 +1581,11 @@ func TestFullMoviePollOnlyHonorsCompletionMarkerForMatchingMovie(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Polled != 2 || poll.Blocked != 1 {
-		t.Fatalf("poll = %+v, %v; want the unmatched movie blocked", poll, err)
+	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Polled != len(items) || poll.Blocked != len(items)-1 {
+		t.Fatalf("poll = %+v, %v; want items without matching completion blocked", poll, err)
 	}
 	if removed := client.snapshotRemoved(); len(removed) != 1 || removed[0] != "MATCHED" {
-		t.Fatalf("removed = %v; want only the download with a matching library movie removed", removed)
+		t.Fatalf("removed = %v; want only the item matching the completion marker removed", removed)
 	}
 }
 
@@ -1599,8 +1646,10 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 		getItemsCalls.Add(1)
 		return dlClient.mockDownloadClient.GetItems(ctx)
 	}
+	addedAt := baseNow.Add(-time.Hour)
 	postCommitItem := download.DownloadItem{
 		DownloadID:   "MV-POSTCOMMIT-1",
+		AddedAt:      &addedAt,
 		Title:        "Arrival.2016.1080p.WEB-DL.x264-POSTCOMMIT",
 		Category:     "movies",
 		Protocol:     domain.ProtocolUsenet,
