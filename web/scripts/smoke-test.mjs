@@ -386,6 +386,22 @@ async function main() {
 			await page.getByRole('button', { name: 'Preview (dry run)' }).click();
 			await page.getByRole('heading', { name: 'Dry-run preview' }).waitFor({ timeout: 10000 });
 			await page.getByRole('button', { name: 'Run import now' }).waitFor({ timeout: 5000 });
+			// Active-tab guard: switching to Live Bazarr API hides confirmation; returning restores it.
+			await page.getByRole('tab', { name: 'Live Bazarr API', exact: true }).click();
+			await page.getByRole('button', { name: 'Run import now' }).waitFor({ state: 'detached', timeout: 5000 });
+			await page.getByRole('tab', { name: 'Upload backup zip', exact: true }).click();
+			await page.getByRole('button', { name: 'Run import now' }).waitFor({ timeout: 5000 });
+			// Selecting an empty replacement zip must clear the previous file, disable preview/import, and hide confirmation.
+			await page.locator('#migration-backup-file').setInputFiles({
+				name: 'empty.zip',
+				mimeType: 'application/zip',
+				buffer: Buffer.alloc(0)
+			});
+			await page.getByRole('button', { name: 'Run import now' }).waitFor({ state: 'detached', timeout: 5000 });
+			if (!(await page.getByRole('button', { name: 'Preview (dry run)' }).isDisabled())) {
+				throw new Error('Expected Preview button to be disabled after selecting an empty replacement zip');
+			}
+			// Selecting a second valid zip must keep the stale preview confirmation hidden.
 			await page.locator('#migration-backup-file').setInputFiles({
 				name: 'bazarr_backup_v1.6.2_b.zip',
 				mimeType: 'application/zip',

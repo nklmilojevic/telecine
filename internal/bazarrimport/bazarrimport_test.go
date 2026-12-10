@@ -500,7 +500,7 @@ func TestZipValidationDuplicateAndZipSlip(t *testing.T) {
 	_, _ = w.Write([]byte("nope"))
 	_ = zw.Close()
 	_ = f.Close()
-	if _, err := extractFromBackupZip(context.Background(), badZip, false); err == nil || !strings.Contains(err.Error(), "unsafe path") {
+	if _, err := extractFromBackupZip(context.Background(), badZip, false, nil); err == nil || !strings.Contains(err.Error(), "unsafe path") {
 		t.Fatalf("expected unsafe path error, got %v", err)
 	}
 
@@ -514,7 +514,7 @@ func TestZipValidationDuplicateAndZipSlip(t *testing.T) {
 	_, _ = w2.Write([]byte("general:\n  minimum_score: 80\n"))
 	_ = zw2.Close()
 	_ = f2.Close()
-	if _, err := extractFromBackupZip(context.Background(), dupZip, false); err == nil || !strings.Contains(err.Error(), "duplicate") {
+	if _, err := extractFromBackupZip(context.Background(), dupZip, false, nil); err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("expected duplicate config.yaml error, got %v", err)
 	}
 }
@@ -992,6 +992,205 @@ func TestRound3CorrectnessAndBounds(t *testing.T) {
 		joined := strings.Join(rep.Warnings, "\n")
 		if !strings.Contains(joined, "audio_exclude/audio_only_include") || !strings.Contains(joined, "omitted cutoff") {
 			t.Fatalf("expected live audio restriction and HI cutoff warnings, got %v", rep.Warnings)
+		}
+	})
+}
+
+func TestRound4EdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("colliding source profile names disambiguated and preserve separate assignments", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		qp, _ := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+			Name: "HD-1080p", UpgradeAllowed: 1, Cutoff: 4, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+		})
+		m1, _ := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+			TmdbID: 111, ImdbID: "tt0000111", Title: "Movie One", OriginalTitle: "Movie One",
+			SortTitle: "movie one", CleanTitle: "movieone", Year: 2020, Status: "released",
+			MinimumAvailability: "released", Monitored: 1, Path: "/media/M1", RootFolderPath: "/media",
+			QualityProfileID: qp.ID, OriginalLanguageID: 1, GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`,
+			AddedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+		m2, _ := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+			TmdbID: 222, ImdbID: "tt0000222", Title: "Movie Two", OriginalTitle: "Movie Two",
+			SortTitle: "movie two", CleanTitle: "movietwo", Year: 2021, Status: "released",
+			MinimumAvailability: "released", Monitored: 1, Path: "/media/M2", RootFolderPath: "/media",
+			QualityProfileID: qp.ID, OriginalLanguageID: 1, GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`,
+			AddedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+
+		bdbPath := filepath.Join(dir, "bazarr.db")
+		bdb, _ := sql.Open("sqlite", bdbPath)
+		_, err = bdb.Exec(`
+			CREATE TABLE table_languages_profiles (profileId INTEGER PRIMARY KEY, name TEXT NOT NULL, cutoff INTEGER, items TEXT NOT NULL, mustContain TEXT, mustNotContain TEXT);
+			CREATE TABLE table_movies (radarrId INTEGER PRIMARY KEY, tmdbId TEXT, imdbId TEXT, title TEXT, profileId INTEGER);
+			INSERT INTO table_languages_profiles VALUES (1, 'Default', NULL, '[{"id":1,"language":"en","hi":"False","forced":"False"}]', '[]', '[]');
+			INSERT INTO table_languages_profiles VALUES (2, ' default ', NULL, '[{"id":1,"language":"sr","hi":"False","forced":"False"}]', '[]', '[]');
+			INSERT INTO table_movies VALUES (10, '111', 'tt0000111', 'Movie One', 1);
+			INSERT INTO table_movies VALUES (20, '222', 'tt0000222', 'Movie Two', 2);
+		`)
+		_ = bdb.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := Import(ctx, Options{FromDB: bdbPath, TargetStore: st})
+		if err != nil {
+			t.Fatalf("import failed: %v", err)
+		}
+		if rep.Counts.LanguageProfiles.Created != 2 {
+			t.Fatalf("expected 2 disambiguated profiles created, got %+v", rep.Counts.LanguageProfiles)
+		}
+		gotM1, _ := st.ReadQueries().GetMovie(ctx, m1.ID)
+		gotM2, _ := st.ReadQueries().GetMovie(ctx, m2.ID)
+		if !gotM1.SubtitleProfileID.Valid || !gotM2.SubtitleProfileID.Valid || gotM1.SubtitleProfileID.Int64 == gotM2.SubtitleProfileID.Int64 {
+			t.Fatalf("expected distinct subtitle profile IDs for m1 and m2, got %+v vs %+v", gotM1.SubtitleProfileID, gotM2.SubtitleProfileID)
+		}
+	})
+
+	t.Run("out-of-range minimum scores clamped and unchanged on rerun", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		yamlPath := filepath.Join(dir, "config.yaml")
+		_ = os.WriteFile(yamlPath, []byte("general:\n  minimum_score: 150\n  minimum_score_movie: -10\n"), 0o600)
+
+		rep1, err := Import(ctx, Options{ConfigYAML: yamlPath, TargetStore: st})
+		if err != nil {
+			t.Fatalf("run 1: %v", err)
+		}
+		if rep1.Counts.Settings.Updated != 1 {
+			t.Fatalf("expected run 1 updated=1, got %+v", rep1.Counts.Settings)
+		}
+		rep2, err := Import(ctx, Options{ConfigYAML: yamlPath, TargetStore: st})
+		if err != nil {
+			t.Fatalf("run 2: %v", err)
+		}
+		if rep2.Counts.Settings.Unchanged != 1 || rep2.Counts.Settings.Updated != 0 {
+			t.Fatalf("expected run 2 unchanged=1 updated=0, got %+v", rep2.Counts.Settings)
+		}
+	})
+
+	t.Run("history stays idempotent after library movie is imported later", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		bdbPath := filepath.Join(dir, "bazarr.db")
+		bdb, _ := sql.Open("sqlite", bdbPath)
+		_, err = bdb.Exec(`
+			CREATE TABLE table_movies (radarrId INTEGER PRIMARY KEY, tmdbId TEXT, imdbId TEXT, title TEXT, profileId INTEGER);
+			CREATE TABLE table_history_movie (id INTEGER PRIMARY KEY, radarrId INTEGER, action INTEGER, provider TEXT, language TEXT, score REAL, score_out_of REAL, subtitles_path TEXT, description TEXT, timestamp TEXT);
+			INSERT INTO table_movies VALUES (1, '7777', 'tt0007777', 'Later Movie', NULL);
+			INSERT INTO table_history_movie VALUES (1, 1, 1, 'opensubtitlescom', 'en', 114, 120, '/subs/later.en.srt', 'Downloaded en', '2026-01-15 12:00:00');
+		`)
+		_ = bdb.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1: movie does NOT exist in Telecine yet.
+		rep1, err := Import(ctx, Options{FromDB: bdbPath, TargetStore: st, IncludeHistory: true})
+		if err != nil {
+			t.Fatalf("run 1: %v", err)
+		}
+		if rep1.Counts.History.Created != 1 {
+			t.Fatalf("expected 1 history row created before library import, got %+v", rep1.Counts.History)
+		}
+
+		// Now user imports the movie into Telecine.
+		qp, _ := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+			Name: "HD-1080p", UpgradeAllowed: 1, Cutoff: 4, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+		})
+		_, err = st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+			TmdbID: 7777, ImdbID: "tt0007777", Title: "Later Movie", OriginalTitle: "Later Movie",
+			SortTitle: "later movie", CleanTitle: "latermovie", Year: 2022, Status: "released",
+			MinimumAvailability: "released", Monitored: 1, Path: "/media/Later", RootFolderPath: "/media",
+			QualityProfileID: qp.ID, OriginalLanguageID: 1, GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`,
+			AddedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 2: movie now exists — must recognize earlier unmatched import and NOT duplicate!
+		rep2, err := Import(ctx, Options{FromDB: bdbPath, TargetStore: st, IncludeHistory: true})
+		if err != nil {
+			t.Fatalf("run 2: %v", err)
+		}
+		if rep2.Counts.History.Unchanged != 1 || rep2.Counts.History.Created != 0 {
+			t.Fatalf("expected run 2 after library import to be Unchanged=1 Created=0, got %+v", rep2.Counts.History)
+		}
+	})
+
+	t.Run("unsupported item, any-language cutoff 65535, HI Excluded cutoff, and non-UTC source timezone", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		bdbPath := filepath.Join(dir, "bazarr.db")
+		bdb, _ := sql.Open("sqlite", bdbPath)
+		_, err = bdb.Exec(`
+			CREATE TABLE table_languages_profiles (profileId INTEGER PRIMARY KEY, name TEXT NOT NULL, cutoff INTEGER, items TEXT NOT NULL, mustContain TEXT, mustNotContain TEXT);
+			CREATE TABLE table_movies (radarrId INTEGER PRIMARY KEY, tmdbId TEXT, imdbId TEXT, title TEXT, profileId INTEGER);
+			CREATE TABLE table_history_movie (id INTEGER PRIMARY KEY, radarrId INTEGER, action INTEGER, provider TEXT, language TEXT, score REAL, score_out_of REAL, subtitles_path TEXT, description TEXT, timestamp TEXT);
+			INSERT INTO table_languages_profiles VALUES (1, 'Any Cutoff Partial', 65535, '[{"id":1,"language":"en","hi":"False","forced":"False"},{"id":2,"language":"zz_unsupported","hi":"False","forced":"False"},{"id":3,"language":"sr","hi":"False","forced":"False"}]', '[]', '[]');
+			INSERT INTO table_languages_profiles VALUES (2, 'HI Excluded Cutoff', 1, '[{"id":1,"language":"en","hi":"Excluded","forced":"False"}]', '[]', '[]');
+			INSERT INTO table_movies VALUES (1, '8888', 'tt0008888', 'TZ Movie', 1);
+			INSERT INTO table_history_movie VALUES (1, 1, 1, 'opensubtitlescom', 'en', 100, 120, '/subs/tz.en.srt', 'Local time event', '2026-01-15 12:00:00');
+		`)
+		_ = bdb.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Invalid timezone rejected as ErrInvalidInput.
+		if _, err := Import(ctx, Options{FromDB: bdbPath, TargetStore: st, SourceTimezone: "Not/A_Real_Zone"}); err == nil {
+			t.Fatal("expected invalid timezone error")
+		}
+
+		rep, err := Import(ctx, Options{FromDB: bdbPath, TargetStore: st, IncludeHistory: true, SourceTimezone: "America/New_York"})
+		if err != nil {
+			t.Fatalf("import with timezone failed: %v", err)
+		}
+		joined := strings.Join(rep.Warnings, "\n")
+		if !strings.Contains(joined, "Skipped unsupported language") {
+			t.Fatalf("expected unsupported language warning, got %v", rep.Warnings)
+		}
+		if !strings.Contains(joined, "65535") {
+			t.Fatalf("expected any-language cutoff 65535 warning, got %v", rep.Warnings)
+		}
+		if !strings.Contains(joined, "hi_excluded=true") {
+			t.Fatalf("expected HI Excluded cutoff warning, got %v", rep.Warnings)
+		}
+
+		subSvc := subtitle.NewService(st, nil, nil, nil)
+		profs, _ := subSvc.ListProfiles(ctx)
+		for _, p := range profs {
+			if p.CutoffCode2 != "" {
+				t.Fatalf("expected both profiles to omit unrepresentable cutoff, got %+v", p)
+			}
+		}
+
+		histRows, _ := st.ReadQueries().ListSubtitleHistory(ctx, sqlc.ListSubtitleHistoryParams{Limit: 10, Offset: 0})
+		if len(histRows) != 1 || histRows[0].CreatedAt != "2026-01-15T17:00:00Z" {
+			t.Fatalf("expected 12:00 America/New_York converted to 2026-01-15T17:00:00Z, got %+v", histRows)
 		}
 	})
 }

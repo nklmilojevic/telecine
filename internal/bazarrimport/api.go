@@ -116,7 +116,7 @@ func extractFromLiveAPI(ctx context.Context, baseURL, apiKey string, includeHist
 	}
 
 	if includeHistory {
-		snap.Warnings = append(snap.Warnings, "Live Bazarr API migration imports settings, providers, language profiles, and movie/series assignments; upload a Bazarr backup ZIP to also import full subtitle history and blocklist.")
+		snap.Warnings = append(snap.Warnings, "Live Bazarr API migration imports settings, providers, language profiles, and movie/series assignments; upload a Bazarr backup ZIP containing bazarr.db to also import full subtitle history and blocklist (config-only backups lack those records).")
 	}
 	return snap, nil
 }

@@ -276,4 +276,26 @@ func TestBazarrMigrationEndpoint(t *testing.T) {
 	if liveRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400 for rejected live Bazarr API key, got %d body=%s", liveRec.Code, liveRec.Body.String())
 	}
+
+	// Valid ZIP containing non-SQLite bytes as bazarr.db must return HTTP 400 (not 500).
+	var corruptZip bytes.Buffer
+	czw := zip.NewWriter(&corruptZip)
+	cf, _ := czw.Create("bazarr.db")
+	_, _ = cf.Write([]byte("this is definitely not a sqlite database file"))
+	_ = czw.Close()
+
+	var corruptBody bytes.Buffer
+	cmw := multipart.NewWriter(&corruptBody)
+	cfw, _ := cmw.CreateFormFile("file", "corrupt.zip")
+	_, _ = cfw.Write(corruptZip.Bytes())
+	_ = cmw.Close()
+
+	corruptReq := httptest.NewRequest(http.MethodPost, "/api/v3/migration/bazarr", &corruptBody)
+	corruptReq.Header.Set("X-Api-Key", cfg.APIKey)
+	corruptReq.Header.Set("Content-Type", cmw.FormDataContentType())
+	corruptRec := httptest.NewRecorder()
+	srv.ServeHTTP(corruptRec, corruptReq)
+	if corruptRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for non-SQLite bazarr.db entry, got %d body=%s", corruptRec.Code, corruptRec.Body.String())
+	}
 }

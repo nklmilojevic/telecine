@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -170,9 +171,18 @@ func extractSnapshot(ctx context.Context, opts Options) (*Snapshot, error) {
 		return nil, fmt.Errorf("%w: specify only one of BackupZip, FromDB/ConfigYAML, or FromURL", ErrInvalidInput)
 	}
 
+	var sourceLoc *time.Location
+	if tz := strings.TrimSpace(opts.SourceTimezone); tz != "" {
+		loc, err := time.LoadLocation(tz)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid source timezone %q: %w", ErrInvalidInput, tz, err)
+		}
+		sourceLoc = loc
+	}
+
 	switch {
 	case hasZip:
-		return extractFromBackupZip(ctx, opts.BackupZip, opts.IncludeHistory)
+		return extractFromBackupZip(ctx, opts.BackupZip, opts.IncludeHistory, sourceLoc)
 	case hasLocal:
 		var yamlBytes []byte
 		if strings.TrimSpace(opts.ConfigYAML) != "" {
@@ -182,7 +192,7 @@ func extractSnapshot(ctx context.Context, opts Options) (*Snapshot, error) {
 			}
 			yamlBytes = data
 		}
-		return extractFromSQLiteAndYAML(ctx, opts.FromDB, yamlBytes, opts.IncludeHistory)
+		return extractFromSQLiteAndYAML(ctx, opts.FromDB, yamlBytes, opts.IncludeHistory, sourceLoc)
 	default:
 		return extractFromLiveAPI(ctx, opts.FromURL, opts.FromAPIKey, opts.IncludeHistory, opts.HTTPClient)
 	}
@@ -214,15 +224,41 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 	// Use negative synthetic IDs during dry-run so they never collide with real SQLite autoincrement IDs.
 	var syntheticID int64
 
+	// Preflight distinct source Bazarr profile IDs sharing the same normalized name so
+	// assignments for different Bazarr profiles never collapse onto a single profile.
+	nameToIDs := make(map[string]map[int64]struct{}, len(snap.Profiles))
+	for _, bp := range snap.Profiles {
+		key := strings.ToLower(strings.TrimSpace(bp.Name))
+		if key == "" {
+			continue
+		}
+		if nameToIDs[key] == nil {
+			nameToIDs[key] = make(map[int64]struct{})
+		}
+		nameToIDs[key][bp.BazarrID] = struct{}{}
+	}
+	collidingNames := make(map[string]bool)
+	for key, ids := range nameToIDs {
+		if len(ids) > 1 {
+			collidingNames[key] = true
+		}
+	}
+
 	for _, bp := range snap.Profiles {
 		report.Counts.LanguageProfiles.Total++
-		key := strings.ToLower(strings.TrimSpace(bp.Name))
+		trimmedName := strings.TrimSpace(bp.Name)
+		key := strings.ToLower(trimmedName)
 		if key == "" {
 			report.Counts.LanguageProfiles.Skipped++
 			continue
 		}
+		if collidingNames[key] {
+			trimmedName = fmt.Sprintf("%s (Bazarr #%d)", trimmedName, bp.BazarrID)
+			key = strings.ToLower(trimmedName)
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Bazarr profile ID %d collided on normalized name %q; imported as %q to preserve separate assignments", bp.BazarrID, bp.Name, trimmedName))
+		}
 		desired, nerr := subtitle.NormalizeProfile(subtitle.Profile{
-			Name:           bp.Name,
+			Name:           trimmedName,
 			Items:          bp.Items,
 			CutoffCode2:    bp.CutoffCode2,
 			MustContain:    bp.MustContain,
@@ -342,10 +378,10 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		}
 		nextCfg := currentCfg
 		if snap.Settings.MinScoreMovie != nil {
-			nextCfg.MinScoreMovie = *snap.Settings.MinScoreMovie
+			nextCfg.MinScoreMovie = clampSubtitleScore(*snap.Settings.MinScoreMovie)
 		}
 		if snap.Settings.MinScoreEpisode != nil {
-			nextCfg.MinScoreEpisode = *snap.Settings.MinScoreEpisode
+			nextCfg.MinScoreEpisode = clampSubtitleScore(*snap.Settings.MinScoreEpisode)
 		}
 		if snap.Settings.UTF8Encode != nil {
 			nextCfg.UTF8Encode = *snap.Settings.UTF8Encode
@@ -617,47 +653,46 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 			report.Counts.History.Total++
 			var movieID, seriesID, episodeID sql.NullInt64
 			var unmatchedRef string
+			var priorUnmatchedRefs []string
 			if h.MediaType == "movie" {
+				if h.TMDBID > 0 || h.IMDbID != "" {
+					priorUnmatchedRefs = append(priorUnmatchedRefs, fmt.Sprintf("movie:%d:%s", h.TMDBID, strings.ToLower(strings.TrimSpace(h.IMDbID))))
+				}
+				if h.SourceRef != "" {
+					priorUnmatchedRefs = append(priorUnmatchedRefs, h.SourceRef)
+				}
 				if m, ok := lookupMovie(movieByTMDB, movieByIMDb, h.TMDBID, h.IMDbID); ok {
 					movieID = sql.NullInt64{Int64: m.ID, Valid: true}
-				} else if h.TMDBID > 0 || h.IMDbID != "" {
-					unmatchedRef = fmt.Sprintf("movie:%d:%s", h.TMDBID, strings.ToLower(strings.TrimSpace(h.IMDbID)))
-				} else if h.SourceRef != "" {
-					unmatchedRef = h.SourceRef
+				} else if len(priorUnmatchedRefs) > 0 {
+					unmatchedRef = priorUnmatchedRefs[0]
 				}
 			} else {
+				if h.TVDBID > 0 || h.IMDbID != "" {
+					priorUnmatchedRefs = append(priorUnmatchedRefs, fmt.Sprintf("series:%d:%s:s%de%d", h.TVDBID, strings.ToLower(strings.TrimSpace(h.IMDbID)), h.SeasonNumber, h.EpisodeNumber))
+				}
+				if h.SourceRef != "" {
+					priorUnmatchedRefs = append(priorUnmatchedRefs, h.SourceRef)
+				}
 				if ser, ok := lookupSeries(seriesByTVDB, seriesByIMDb, h.TVDBID, h.IMDbID); ok {
 					seriesID = sql.NullInt64{Int64: ser.ID, Valid: true}
+					epRef := fmt.Sprintf("ep:%d:s%de%d", ser.ID, h.SeasonNumber, h.EpisodeNumber)
 					epID, okEp, err := lookupEpisodeID(ser.ID, h.SeasonNumber, h.EpisodeNumber)
 					if err != nil {
 						return report, err
 					}
 					if okEp {
 						episodeID = sql.NullInt64{Int64: epID, Valid: true}
+						priorUnmatchedRefs = append(priorUnmatchedRefs, epRef)
 					} else {
-						unmatchedRef = fmt.Sprintf("ep:%d:s%de%d", ser.ID, h.SeasonNumber, h.EpisodeNumber)
+						unmatchedRef = epRef
 					}
-				} else if h.TVDBID > 0 || h.IMDbID != "" {
-					unmatchedRef = fmt.Sprintf("series:%d:%s:s%de%d", h.TVDBID, strings.ToLower(strings.TrimSpace(h.IMDbID)), h.SeasonNumber, h.EpisodeNumber)
-				} else if h.SourceRef != "" {
-					unmatchedRef = h.SourceRef
+				} else if len(priorUnmatchedRefs) > 0 {
+					unmatchedRef = priorUnmatchedRefs[0]
 				}
 			}
 
 			tsStr := formatTimestampCanonical(h.Timestamp)
-			desc := h.Description
-			// Whenever a history event belongs to media not yet in Telecine, embed the
-			// upstream media identity in description so distinct unmatched media events
-			// never collide on run 1 or on subsequent idempotent reruns.
-			if unmatchedRef != "" {
-				tag := "[" + unmatchedRef + "]"
-				switch {
-				case desc == "":
-					desc = tag
-				case !strings.Contains(desc, tag):
-					desc = desc + " " + tag
-				}
-			}
+			desc := appendUnmatchedRefTag(h.Description, unmatchedRef)
 			key := historyDedupeKey(
 				h.MediaType,
 				movieID.Int64,
@@ -673,6 +708,41 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				tsStr,
 			)
 			if _, dup := seenHist[key]; dup {
+				report.Counts.History.Unchanged++
+				continue
+			}
+			// If this event was previously imported before the movie/series/episode existed in
+			// Telecine (with movieID/episodeID = 0 and a source identity tag in description),
+			// recognize it as already imported so re-running after library import stays idempotent.
+			alreadyImportedUnmatched := false
+			if movieID.Valid || episodeID.Valid {
+				for _, prevRef := range priorUnmatchedRefs {
+					prevDesc := appendUnmatchedRefTag(h.Description, prevRef)
+					var prevSeriesID int64
+					if strings.HasPrefix(prevRef, "ep:") {
+						prevSeriesID = seriesID.Int64
+					}
+					prevKey := historyDedupeKey(
+						h.MediaType,
+						0,
+						prevSeriesID,
+						0,
+						h.Action,
+						h.Provider,
+						h.Language,
+						h.Forced,
+						h.HI,
+						h.SubtitlePath,
+						prevDesc,
+						tsStr,
+					)
+					if _, dup := seenHist[prevKey]; dup {
+						alreadyImportedUnmatched = true
+						break
+					}
+				}
+			}
+			if alreadyImportedUnmatched {
 				report.Counts.History.Unchanged++
 				continue
 			}
@@ -701,6 +771,31 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 	}
 
 	return report, nil
+}
+
+func clampSubtitleScore(score int) int {
+	if score < 0 {
+		return 0
+	}
+	if score > 100 {
+		return 100
+	}
+	return score
+}
+
+func appendUnmatchedRefTag(desc, ref string) string {
+	if ref == "" {
+		return desc
+	}
+	tag := "[" + ref + "]"
+	switch {
+	case desc == "":
+		return tag
+	case strings.Contains(desc, tag):
+		return desc
+	default:
+		return desc + " " + tag
+	}
 }
 
 func overlayProviderSettings(kind subtitle.ProviderKind, prevJSON string, exists bool, osPatch *OpenSubtitlesPatch) (json.RawMessage, string) {

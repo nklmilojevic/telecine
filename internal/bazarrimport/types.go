@@ -27,6 +27,10 @@ type Options struct {
 	TargetDB       string
 	IncludeHistory bool
 	DryRun         bool
+	// SourceTimezone is an optional IANA timezone name (e.g. "America/New_York") used to
+	// interpret naive wall-clock timestamps stored by Bazarr SQLite history/blocklist tables.
+	// When empty, naive timestamps default to UTC.
+	SourceTimezone string
 	HTTPClient     *http.Client
 	Redactor       *config.Redactor
 	TargetStore    *store.Store
@@ -245,17 +249,26 @@ func parseBazarrProfileItems(profileName, rawJSON string, cutoffID *int64) ([]su
 	items := make([]subtitle.LanguageItem, 0, len(rawItems))
 	var cutoffCode2 string
 	var warnings []string
+	trimmedName := strings.TrimSpace(profileName)
+	if cutoffID != nil && *cutoffID == 65535 {
+		warnings = append(warnings, fmt.Sprintf(
+			"Bazarr profile %q uses Bazarr's \"Any\" language cutoff (65535), which Telecine cannot represent; omitted cutoff",
+			trimmedName,
+		))
+	}
 	for _, ri := range rawItems {
 		code2, ok := subtitle.NormalizeLanguageCode(ri.Language)
 		if !ok {
+			warnings = append(warnings, fmt.Sprintf("Skipped unsupported language %q in Bazarr profile %q", ri.Language, trimmedName))
 			continue
 		}
 		forced := parseFlexBool(ri.Forced)
 		hi := parseFlexBool(ri.HI)
+		hiExcluded := isBazarrExcluded(ri.HI)
 		if parseFlexBool(ri.AudioExclude) || parseFlexBool(ri.AudioOnlyInclude) {
 			warnings = append(warnings, fmt.Sprintf(
 				"Bazarr profile %q language %s uses audio_exclude/audio_only_include which Telecine does not model; imported without audio-track restriction",
-				strings.TrimSpace(profileName), code2,
+				trimmedName, code2,
 			))
 		}
 		items = append(items, subtitle.LanguageItem{
@@ -266,10 +279,10 @@ func parseBazarrProfileItems(profileName, rawJSON string, cutoffID *int64) ([]su
 		})
 		if cutoffID != nil && *cutoffID > 0 && *cutoffID != 65535 {
 			if idVal, ok := parseFlexInt64(ri.ID); ok && idVal == *cutoffID {
-				if forced || hi {
+				if forced || hi || hiExcluded {
 					warnings = append(warnings, fmt.Sprintf(
-						"Bazarr profile %q cutoff targets %s (forced=%t, hi=%t), which cannot be represented as a language-only cutoff in Telecine; omitted cutoff",
-						strings.TrimSpace(profileName), code2, forced, hi,
+						"Bazarr profile %q cutoff targets %s (forced=%t, hi=%t, hi_excluded=%t), which cannot be represented as a language-only cutoff in Telecine; omitted cutoff",
+						trimmedName, code2, forced, hi, hiExcluded,
 					))
 				} else {
 					cutoffCode2 = code2
@@ -278,6 +291,14 @@ func parseBazarrProfileItems(profileName, rawJSON string, cutoffID *int64) ([]su
 		}
 	}
 	return items, cutoffCode2, warnings
+}
+
+func isBazarrExcluded(v any) bool {
+	s, ok := v.(string)
+	if !ok {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(s), "excluded")
 }
 
 // parsePythonOrJSONStringList parses either a JSON array (["a","b"]) or a Python literal list
@@ -431,15 +452,35 @@ func mapBazarrAction(action int) string {
 	}
 }
 
-// parseBazarrTimestamp parses Bazarr timestamp strings deterministically without falling back to time.Now().
+// parseBazarrTimestamp parses Bazarr timestamp strings in UTC without falling back to time.Now().
 func parseBazarrTimestamp(raw string) (time.Time, bool) {
+	t, ok, _ := parseBazarrTimestampInLocation(raw, time.UTC)
+	return t, ok
+}
+
+// parseBazarrTimestampInLocation parses offset-bearing timestamps using their own offset
+// and naive wall-clock timestamps using loc (returning wasNaive=true when loc was applied).
+func parseBazarrTimestampInLocation(raw string, loc *time.Location) (time.Time, bool, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
-	layouts := []string{
+	if loc == nil {
+		loc = time.UTC
+	}
+	offsetLayouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+	}
+	for _, layout := range offsetLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true, false
+		}
+	}
+	naiveLayouts := []string{
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05.999999",
 		"2006-01-02 15:04:05",
@@ -447,15 +488,15 @@ func parseBazarrTimestamp(raw string) (time.Time, bool) {
 		"2006-01-02T15:04:05.999999",
 		"2006-01-02T15:04:05",
 	}
-	for _, layout := range layouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t.UTC(), true
+	for _, layout := range naiveLayouts {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return t.UTC(), true, true
 		}
 	}
 	if sec, err := strconv.ParseInt(s, 10, 64); err == nil && sec > 0 {
-		return time.Unix(sec, 0).UTC(), true
+		return time.Unix(sec, 0).UTC(), true, false
 	}
-	return time.Time{}, false
+	return time.Time{}, false, false
 }
 
 // formatTimestampCanonical encodes timestamps with full nanosecond precision when valid,

@@ -233,10 +233,12 @@
 			return;
 		}
 		if (!file.name.toLowerCase().endsWith('.zip')) {
+			clearSelectedFile();
 			runError = `Select a ${cfg.label} backup .zip file.`;
 			return;
 		}
 		if (file.size === 0) {
+			clearSelectedFile();
 			runError = 'Selected backup zip file is empty.';
 			return;
 		}
@@ -578,9 +580,13 @@
 			}
 		} else {
 			const urlArg = cliLiveUrl.trim() || cfg.defaultUrl;
-			const keyArg = cliLiveApiKey.trim() || cfg.keyPlaceholder;
 			parts.push(`--url ${shellQuote(urlArg)}`);
-			parts.push(`--api-key ${shellQuote(keyArg)}`);
+			if (sourceApp === 'bazarr') {
+				parts.push('--api-key "$BAZARR_API_KEY"');
+			} else {
+				const keyArg = cliLiveApiKey.trim() || cfg.keyPlaceholder;
+				parts.push(`--api-key ${shellQuote(keyArg)}`);
+			}
 			if (sourceApp === 'radarr' && cliIncludeHistory) {
 				parts.push('--include-history');
 			}
@@ -890,7 +896,7 @@
 
 				<p class="rounded-lg bg-[#e5a00d]/10 px-3.5 py-2.5 text-[13px] text-[#f5b82e]">
 					{#if sourceApp === 'bazarr'}
-						Live Bazarr API migration imports settings, providers, language profiles, and movie/series profile assignments. Upload a Bazarr backup zip to also import full subtitle history and blocklist.
+						Live Bazarr API migration imports settings, providers, language profiles, and movie/series profile assignments. Full subtitle history and blocklist require uploading a Bazarr backup zip containing <code class="font-mono">bazarr.db</code> (config-only backups such as PostgreSQL Bazarr backups lack those records).
 					{:else}
 						{cfg.label} masks secrets over <code class="font-mono">{cfg.apiPathHint}</code>, so imported indexers, download clients, and notifications will need credentials re-entered in Settings.
 					{/if}
@@ -1002,15 +1008,25 @@
 									class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2 font-mono text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
 								/>
 							</div>
-							<div>
-								<label for="mig-key" class="block text-[13px] font-medium text-[#8e96a6]">{cfg.label} API key</label>
-								<input
-									id="mig-key"
-									type="text"
-									bind:value={cliLiveApiKey}
-									class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2 font-mono text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
-								/>
-							</div>
+							{#if sourceApp === 'bazarr'}
+								<div class="rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2.5 text-[12px] text-[#8e96a6]">
+									<p class="font-medium text-[#eef0f4]">Keep your Bazarr API key out of shell history</p>
+									<p class="mt-1">
+										Set it first with a hidden prompt:
+										<code class="font-mono text-[#f5b82e]">read -rs -p 'Bazarr API key: ' BAZARR_API_KEY && echo</code>
+									</p>
+								</div>
+							{:else}
+								<div>
+									<label for="mig-key" class="block text-[13px] font-medium text-[#8e96a6]">{cfg.label} API key</label>
+									<input
+										id="mig-key"
+										type="text"
+										bind:value={cliLiveApiKey}
+										class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2 font-mono text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
+									/>
+								</div>
+							{/if}
 						</div>
 						<div class="flex flex-wrap gap-5">
 							{#if sourceApp === 'radarr'}

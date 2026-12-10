@@ -27,6 +27,7 @@ type importBazarrOptions struct {
 	includeHistory     bool
 	dryRun             bool
 	jsonOutput         bool
+	sourceTimezone     string
 }
 
 func runImportBazarrCmd(
@@ -76,6 +77,7 @@ func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOpti
 	fs.StringVar(&opts.dataDir, "data-dir", "", "Telecine data directory override")
 	fs.StringVar(&opts.telecineDBPath, "db-path", "", "Telecine SQLite DB path override")
 	fs.BoolVar(&opts.includeHistory, "include-history", true, "Import Bazarr subtitle history")
+	fs.StringVar(&opts.sourceTimezone, "source-timezone", "", "IANA timezone for naive Bazarr history/blocklist timestamps (defaults to UTC)")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview migration without writing changes")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit JSON report")
 
@@ -158,6 +160,7 @@ func executeImportBazarr(
 		TargetDB:       cfg.DBPath,
 		IncludeHistory: opts.includeHistory,
 		DryRun:         opts.dryRun,
+		SourceTimezone: opts.sourceTimezone,
 		Redactor:       redactor,
 	})
 	if err != nil {

@@ -14,10 +14,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/subtitle"
 	"gopkg.in/yaml.v3"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 const (
@@ -110,7 +111,7 @@ type bazarrYAMLConfig struct {
 	OpenSubtitlesCom *bazarrYAMLOpenSubtitles `yaml:"opensubtitlescom"`
 }
 
-func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bool) (*Snapshot, error) {
+func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bool, sourceLoc *time.Location) (*Snapshot, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: open bazarr backup zip: %w", ErrInvalidInput, err)
@@ -193,7 +194,7 @@ func extractFromBackupZip(ctx context.Context, zipPath string, includeHistory bo
 		yamlBytes = data
 	}
 
-	snap, err := extractFromSQLiteAndYAML(ctx, dbPath, yamlBytes, includeHistory)
+	snap, err := extractFromSQLiteAndYAML(ctx, dbPath, yamlBytes, includeHistory, sourceLoc)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +255,7 @@ var recognizedBazarrTables = []string{
 	"table_blacklist_movie",
 }
 
-func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []byte, includeHistory bool) (*Snapshot, error) {
+func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []byte, includeHistory bool, sourceLoc *time.Location) (*Snapshot, error) {
 	snap := &Snapshot{
 		Source:             "sqlite",
 		SkippedProviders:   []SkippedProvider{},
@@ -285,18 +286,18 @@ func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []by
 	dsn := buildReadOnlySQLiteDSN(absDB)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open bazarr sqlite: %w", err)
+		return nil, classifySourceSQLiteErr("open bazarr sqlite", err)
 	}
 	defer func() { _ = db.Close() }()
 	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("ping bazarr sqlite: %w", err)
+		return nil, classifySourceSQLiteErr("ping bazarr sqlite", err)
 	}
 
 	hasBazarrTable := false
 	for _, tbl := range recognizedBazarrTables {
 		exists, err := tableExists(ctx, db, tbl)
 		if err != nil {
-			return nil, fmt.Errorf("inspect bazarr database schema: %w", err)
+			return nil, classifySourceSQLiteErr("inspect bazarr database schema", err)
 		}
 		if exists {
 			hasBazarrTable = true
@@ -308,29 +309,54 @@ func extractFromSQLiteAndYAML(ctx context.Context, dbPath string, yamlBytes []by
 	}
 
 	if err := loadBazarrProfilesSQLite(ctx, db, snap); err != nil {
-		return nil, err
+		return nil, classifySourceSQLiteErr("load bazarr profiles", err)
 	}
 	radarrByID, err := loadBazarrMoviesSQLite(ctx, db, snap)
 	if err != nil {
-		return nil, err
+		return nil, classifySourceSQLiteErr("load bazarr movies", err)
 	}
 	sonarrSeriesByID, err := loadBazarrShowsSQLite(ctx, db, snap)
 	if err != nil {
-		return nil, err
+		return nil, classifySourceSQLiteErr("load bazarr shows", err)
 	}
 	sonarrEpByID, err := loadBazarrEpisodesMapSQLite(ctx, db)
 	if err != nil {
-		return nil, err
+		return nil, classifySourceSQLiteErr("load bazarr episodes", err)
 	}
-	if err := loadBazarrBlocklistSQLite(ctx, db, snap, radarrByID, sonarrSeriesByID, sonarrEpByID); err != nil {
-		return nil, err
+	naiveCount := 0
+	if err := loadBazarrBlocklistSQLite(ctx, db, snap, radarrByID, sonarrSeriesByID, sonarrEpByID, sourceLoc, &naiveCount); err != nil {
+		return nil, classifySourceSQLiteErr("load bazarr blocklist", err)
 	}
 	if includeHistory {
-		if err := loadBazarrHistorySQLite(ctx, db, snap, radarrByID, sonarrSeriesByID, sonarrEpByID); err != nil {
-			return nil, err
+		if err := loadBazarrHistorySQLite(ctx, db, snap, radarrByID, sonarrSeriesByID, sonarrEpByID, sourceLoc, &naiveCount); err != nil {
+			return nil, classifySourceSQLiteErr("load bazarr history", err)
 		}
 	}
+	if sourceLoc == nil && naiveCount > 0 {
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("Parsed %d naive Bazarr history/blocklist timestamp(s) as UTC because no source timezone was specified (pass --source-timezone if Bazarr ran in a non-UTC timezone).", naiveCount))
+	}
 	return snap, nil
+}
+
+// classifySourceSQLiteErr wraps SQLite not-a-database (26) and corrupt-database (11)
+// errors as ErrInvalidInput so invalid uploaded databases return HTTP 400 while genuine
+// I/O failures remain internal errors.
+func classifySourceSQLiteErr(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var sqlErr *sqlite.Error
+	if errors.As(err, &sqlErr) {
+		primaryCode := sqlErr.Code() & 0xff
+		if primaryCode == 26 || primaryCode == 11 { // SQLITE_NOTADB, SQLITE_CORRUPT
+			return fmt.Errorf("%w: %s: %w", ErrInvalidInput, op, err)
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "file is not a database") || strings.Contains(lower, "database disk image is malformed") {
+		return fmt.Errorf("%w: %s: %w", ErrInvalidInput, op, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }
 
 // applyBazarrYAML decodes Bazarr YAML config into snap, returning true if any recognized Bazarr section
@@ -706,6 +732,8 @@ func loadBazarrBlocklistSQLite(
 	movies map[int64]bazarrMovieRef,
 	shows map[int64]bazarrSeriesRef,
 	episodes map[int64]bazarrEpisodeRef,
+	sourceLoc *time.Location,
+	naiveCount *int,
 ) error {
 	hasMovieBL, err := tableExists(ctx, db, "table_blacklist_movie")
 	if err != nil {
@@ -731,7 +759,10 @@ func loadBazarrBlocklistSQLite(
 			if code2 == "" {
 				code2 = strings.TrimSpace(lang.String)
 			}
-			parsedTS, validTS := parseBazarrTimestamp(ts.String)
+			parsedTS, validTS, wasNaive := parseBazarrTimestampInLocation(ts.String, sourceLoc)
+			if wasNaive && naiveCount != nil {
+				*naiveCount++
+			}
 			if !validTS && strings.TrimSpace(ts.String) != "" {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on movie blocklist entry %s; stored with zero timestamp", ts.String, subsID.String))
 			}
@@ -777,7 +808,10 @@ func loadBazarrBlocklistSQLite(
 			if code2 == "" {
 				code2 = strings.TrimSpace(lang.String)
 			}
-			parsedTS, validTS := parseBazarrTimestamp(ts.String)
+			parsedTS, validTS, wasNaive := parseBazarrTimestampInLocation(ts.String, sourceLoc)
+			if wasNaive && naiveCount != nil {
+				*naiveCount++
+			}
 			if !validTS && strings.TrimSpace(ts.String) != "" {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on episode blocklist entry %s; stored with zero timestamp", ts.String, subsID.String))
 			}
@@ -809,6 +843,8 @@ func loadBazarrHistorySQLite(
 	movies map[int64]bazarrMovieRef,
 	shows map[int64]bazarrSeriesRef,
 	episodes map[int64]bazarrEpisodeRef,
+	sourceLoc *time.Location,
+	naiveCount *int,
 ) error {
 	hasMovieHist, err := tableExists(ctx, db, "table_history_movie")
 	if err != nil {
@@ -840,7 +876,10 @@ func loadBazarrHistorySQLite(
 			if code2 == "" {
 				code2 = strings.TrimSpace(lang.String)
 			}
-			parsedTS, validTS := parseBazarrTimestamp(ts.String)
+			parsedTS, validTS, wasNaive := parseBazarrTimestampInLocation(ts.String, sourceLoc)
+			if wasNaive && naiveCount != nil {
+				*naiveCount++
+			}
 			if !validTS && strings.TrimSpace(ts.String) != "" {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on movie history entry; stored with zero timestamp", ts.String))
 			}
@@ -902,7 +941,10 @@ func loadBazarrHistorySQLite(
 			if code2 == "" {
 				code2 = strings.TrimSpace(lang.String)
 			}
-			parsedTS, validTS := parseBazarrTimestamp(ts.String)
+			parsedTS, validTS, wasNaive := parseBazarrTimestampInLocation(ts.String, sourceLoc)
+			if wasNaive && naiveCount != nil {
+				*naiveCount++
+			}
 			if !validTS && strings.TrimSpace(ts.String) != "" {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on episode history entry; stored with zero timestamp", ts.String))
 			}
