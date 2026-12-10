@@ -143,13 +143,19 @@ func ParseTorrent(data []byte) (*TorrentMeta, error) {
 		}
 		meta.Files = files
 		meta.TotalSize = total
-	} else {
+	}
+
+	_, hasV1Files := infoNode.lookup("files")
+	_, hasV1Length := infoNode.lookup("length")
+	if hasPieces || hasV1Files || hasV1Length {
 		files, total, err := parseV1Files(infoNode, name)
 		if err != nil {
 			return nil, err
 		}
-		meta.Files = files
-		meta.TotalSize = total
+		if !hasFileTree {
+			meta.Files = files
+			meta.TotalSize = total
+		}
 	}
 
 	if meta.InfoHashV1 != "" {
