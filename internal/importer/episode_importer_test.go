@@ -1686,3 +1686,170 @@ func TestImportEpisodeDownloadRejectsOverlappingCandidatesForMissingEpisode(t *t
 		t.Fatalf("expected episode 1 to remain unlinked, got %+v", ep1.EpisodeFileID)
 	}
 }
+
+func TestRescanSeriesWaitsForActiveEpisodeUpgradeAcrossInstances(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+
+	oldTime := env.now.Add(-1 * time.Minute)
+	srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, srcOld, 2, oldTime)
+	origSize := statSize(t, srcOld)
+
+	impInit := newTVTestImporter(env)
+	resOld, err := impInit.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: srcOld,
+		DownloadID: "tv-race-old",
+		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-OLD",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("initial episode import: %v", err)
+	}
+	destPath := resOld.ImportedFiles[0].DestinationPath
+	epID := resOld.ImportedFiles[0].Episodes[0].ID
+	backupPath := destPath + importer.BackupFileSuffix
+
+	srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, srcNew, 5, oldTime)
+	newSize := statSize(t, srcNew)
+	if newSize == origSize {
+		t.Fatalf("test setup requires distinct replacement size (%d)", newSize)
+	}
+	wantBytes, err := os.ReadFile(srcNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	promotedCh := make(chan struct{})
+	releasePromoteCh := make(chan struct{})
+	impUpgrade := newTVTestImporter(env, func(cfg *importer.Config) {
+		cfg.RecycleBinPath = ""
+		cfg.TransferHooks = importer.TransferHooks{
+			Rename: func(oldpath, newpath string) error {
+				if err := os.Rename(oldpath, newpath); err != nil {
+					return err
+				}
+				if filepath.Clean(newpath) == filepath.Clean(destPath) && strings.HasSuffix(oldpath, importer.TempFileSuffix) {
+					close(promotedCh)
+					<-releasePromoteCh
+				}
+				return nil
+			},
+		}
+	})
+	// Separate importer instance sharing the same store, matching scheduler-created importers.
+	impRescan := newTVTestImporter(env)
+
+	type importOutcome struct {
+		res *importer.ImportEpisodeResult
+		err error
+	}
+	importDone := make(chan importOutcome, 1)
+	go func() {
+		res, ierr := impUpgrade.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+			Series:       env.series,
+			Episodes:     env.episodes,
+			SourcePath:   srcNew,
+			DownloadID:   "tv-race-new",
+			SceneName:    "Severance.S01E01.1080p.WEB-DL.x264-NEW",
+			Mode:         importer.TransferModeMove,
+			Naming:       testTVNamingConfig(),
+			Protocol:     domain.ProtocolUsenet,
+			CanMoveFiles: true,
+		})
+		importDone <- importOutcome{res: res, err: ierr}
+	}()
+
+	select {
+	case <-promotedCh:
+	case <-time.After(10 * time.Second):
+		close(releasePromoteCh)
+		t.Fatalf("timed out waiting for episode upgrade promotion boundary")
+	}
+
+	if _, err := os.Lstat(backupPath); err != nil {
+		close(releasePromoteCh)
+		t.Fatalf("expected backup %q present at promotion boundary: %v", backupPath, err)
+	}
+	if got := statSize(t, destPath); got != newSize {
+		close(releasePromoteCh)
+		t.Fatalf("destPath size at promotion boundary = %d, want %d", got, newSize)
+	}
+
+	type rescanOutcome struct {
+		res *importer.RescanSeriesResult
+		err error
+	}
+	rescanDone := make(chan rescanOutcome, 1)
+	go func() {
+		res, rerr := impRescan.RescanSeries(ctx, env.series)
+		rescanDone <- rescanOutcome{res: res, err: rerr}
+	}()
+
+	// RescanSeries must stay blocked on the shared per-series lock until the upgrade commits and cleans up.
+	select {
+	case out := <-rescanDone:
+		close(releasePromoteCh)
+		t.Fatalf("RescanSeries completed before active upgrade released lock: res=%+v err=%v", out.res, out.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := statSize(t, destPath); got != newSize {
+		close(releasePromoteCh)
+		t.Fatalf("RescanSeries modified destPath while upgrade paused: size=%d want=%d", got, newSize)
+	}
+
+	close(releasePromoteCh)
+
+	var impOut importOutcome
+	select {
+	case impOut = <-importDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for episode upgrade to finish")
+	}
+	if impOut.err != nil {
+		t.Fatalf("upgrade ImportEpisodeDownload failed: %v", impOut.err)
+	}
+
+	var rescanOut rescanOutcome
+	select {
+	case rescanOut = <-rescanDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for RescanSeries to finish after lock release")
+	}
+	if rescanOut.err != nil {
+		t.Fatalf("RescanSeries failed: %v", rescanOut.err)
+	}
+	if rescanOut.res.Removed != 0 || rescanOut.res.Added != 0 || rescanOut.res.Updated != 0 || rescanOut.res.Existing != 1 {
+		t.Fatalf("expected clean RescanSeries after upgrade commit, got %+v", rescanOut.res)
+	}
+
+	gotBytes, err := os.ReadFile(destPath)
+	if err != nil {
+		t.Fatalf("read final destPath: %v", err)
+	}
+	if len(gotBytes) != len(wantBytes) || string(gotBytes) != string(wantBytes) {
+		t.Fatalf("committed episode replacement did not survive: got %d bytes, want %d bytes", len(gotBytes), len(wantBytes))
+	}
+	if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
+		t.Fatalf("expected backup %q disposed after upgrade, err=%v", backupPath, err)
+	}
+	if _, err := os.Stat(srcNew); !os.IsNotExist(err) {
+		t.Fatalf("expected move source %q removed after upgrade, err=%v", srcNew, err)
+	}
+
+	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil || len(efRows) != 1 || efRows[0].Size != newSize {
+		t.Fatalf("expected single committed episode_file with size %d, got rows=%+v err=%v", newSize, efRows, err)
+	}
+	epRow, err := env.store.ReadQueries().GetEpisode(ctx, epID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !epRow.EpisodeFileID.Valid || epRow.EpisodeFileID.Int64 != efRows[0].ID {
+		t.Fatalf("episode link = %+v, want %d", epRow.EpisodeFileID, efRows[0].ID)
+	}
+}

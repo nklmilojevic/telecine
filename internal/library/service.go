@@ -609,11 +609,11 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 	if hasDotDot(newPath) {
 		return "", "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, newPath)
 	}
-	cleanOld := filepath.Clean(strings.TrimSpace(oldPath))
+	cleanOld := filepath.Clean(oldPath)
 	if strings.TrimSpace(oldPath) == "" || !filepath.IsAbs(cleanOld) {
 		return "", "", fmt.Errorf("%w: source movie path %q must be absolute", ErrInvalidRootFolder, oldPath)
 	}
-	cleanNew := filepath.Clean(strings.TrimSpace(newPath))
+	cleanNew := filepath.Clean(newPath)
 	if strings.TrimSpace(newPath) == "" || !filepath.IsAbs(cleanNew) {
 		return "", "", fmt.Errorf("%w: destination movie path %q must be absolute", ErrInvalidRootFolder, newPath)
 	}
@@ -696,8 +696,11 @@ func validateMoviePathInRoots(roots []string, targetPath string) error {
 	if hasDotDot(targetPath) {
 		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
 	}
-	trimmedTarget := strings.TrimSpace(targetPath)
-	if trimmedTarget == "" || !filepath.IsAbs(filepath.Clean(trimmedTarget)) {
+	if strings.TrimSpace(targetPath) == "" {
+		return fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, targetPath)
+	}
+	cleanTarget := filepath.Clean(targetPath)
+	if !filepath.IsAbs(cleanTarget) {
 		return fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, targetPath)
 	}
 
@@ -710,17 +713,17 @@ func validateMoviePathInRoots(roots []string, targetPath string) error {
 			existingRoots = append(existingRoots, root)
 		}
 
-		if lerr := validateContainedLexical(root, targetPath); lerr != nil {
+		if lerr := validateContainedLexical(root, cleanTarget); lerr != nil {
 			continue
 		}
 		if !rootExists {
-			if err := ensureTargetDoesNotAffectAnyRoot(filepath.Clean(trimmedTarget), roots); err != nil {
+			if err := ensureTargetDoesNotAffectAnyRoot(cleanTarget, roots); err != nil {
 				lastErr = err
 				continue
 			}
 			return nil
 		}
-		resolvedTarget, cerr := importer.EnsureContained(root, targetPath)
+		resolvedTarget, cerr := importer.EnsureContained(root, cleanTarget)
 		if cerr != nil {
 			if errors.Is(cerr, importer.ErrPathTraversal) {
 				return cerr
@@ -745,7 +748,7 @@ func validateMoviePathInRoots(roots []string, targetPath string) error {
 	}
 
 	if len(existingRoots) > 0 {
-		resolvedTarget, matchedBase, cerr := importer.EnsureContainedInAny(existingRoots, targetPath)
+		resolvedTarget, matchedBase, cerr := importer.EnsureContainedInAny(existingRoots, cleanTarget)
 		if cerr == nil {
 			if resolvedTarget == matchedBase {
 				return fmt.Errorf("%w: %q resolves to root folder %q", importer.ErrPathOutsideAllowedRoot, targetPath, matchedBase)
@@ -829,17 +832,136 @@ func ensureTargetDoesNotAffectAnyRoot(resolvedTarget string, roots []string) err
 		if err != nil {
 			return err
 		}
-		// Check both the final resolved root directory (and its ancestors) and every
-		// configured path component used to reach the root (protecting symlink components
-		// and case-insensitive aliases).
+		chainPaths, err := collectRootResolutionPaths(absRoot)
+		if err != nil {
+			return err
+		}
+		// Check the final resolved root directory, the configured root path, and every
+		// intermediate link/component traversed along the root's symlink chain (protecting
+		// multi-hop symlinks, dangling chains, and case-insensitive aliases).
 		if err := checkPathAndAncestors(resolvedRoot, resolvedRoot); err != nil {
 			return err
 		}
 		if err := checkPathAndAncestors(absRoot, root); err != nil {
 			return err
 		}
+		for _, chainPath := range chainPaths {
+			if err := checkPathAndAncestors(chainPath, root); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// collectRootResolutionPaths resolves absRoot one path component and one symlink hop at a time,
+// returning every intermediate link and directory component traversed along the chain.
+func collectRootResolutionPaths(absRoot string) ([]string, error) {
+	const maxSymlinks = 255
+	current, queue := splitPathComponents(filepath.Clean(absRoot))
+	if current == "" {
+		return nil, fmt.Errorf("root folder %q must be absolute", absRoot)
+	}
+
+	paths := make([]string, 0, len(queue)+2)
+	seen := make(map[string]struct{}, len(queue)+2)
+	record := func(p string) {
+		c := filepath.Clean(p)
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			paths = append(paths, c)
+		}
+	}
+	record(current)
+
+	linksFollowed := 0
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			current = filepath.Dir(current)
+			record(current)
+			continue
+		}
+
+		next := filepath.Join(current, comp)
+		record(next)
+
+		info, lerr := os.Lstat(next)
+		if errors.Is(lerr, os.ErrNotExist) {
+			current = next
+			for _, rem := range queue {
+				if rem == "" || rem == "." {
+					continue
+				}
+				if rem == ".." {
+					current = filepath.Dir(current)
+				} else {
+					current = filepath.Join(current, rem)
+				}
+				record(current)
+			}
+			break
+		}
+		if lerr != nil {
+			return nil, fmt.Errorf("lstat root path component %q for %q: %w", next, absRoot, lerr)
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			linksFollowed++
+			if linksFollowed > maxSymlinks {
+				return nil, fmt.Errorf("too many symlinks resolving root folder %q", absRoot)
+			}
+			linkTarget, rerr := os.Readlink(next)
+			if rerr != nil {
+				return nil, fmt.Errorf("readlink %q for root folder %q: %w", next, absRoot, rerr)
+			}
+			linkRoot, linkParts := splitPathComponents(linkTarget)
+			if filepath.IsAbs(linkTarget) {
+				current = linkRoot
+			}
+			newQueue := make([]string, 0, len(linkParts)+len(queue))
+			newQueue = append(newQueue, linkParts...)
+			newQueue = append(newQueue, queue...)
+			queue = newQueue
+			continue
+		}
+
+		current = next
+	}
+
+	return paths, nil
+}
+
+func splitPathComponents(p string) (string, []string) {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	var rootPrefix string
+	if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+		rootPrefix = vol + string(filepath.Separator)
+		for len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+			rest = rest[1:]
+		}
+	} else {
+		rootPrefix = vol
+	}
+	var parts []string
+	start := 0
+	for i := 0; i < len(rest); i++ {
+		if os.IsPathSeparator(rest[i]) {
+			if i > start {
+				parts = append(parts, rest[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(rest) {
+		parts = append(parts, rest[start:])
+	}
+	return rootPrefix, parts
 }
 
 func resolveExistingPrefix(p string) (string, bool) {

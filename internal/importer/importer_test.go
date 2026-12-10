@@ -1432,3 +1432,160 @@ func TestRescanMovieRecoversInterruptedBackupBeforeSnapshot(t *testing.T) {
 		}
 	})
 }
+
+func TestRescanMovieWaitsForActiveSamePathUpgradeAcrossInstances(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+
+	oldTime := env.now.Add(-1 * time.Minute)
+	srcOld := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, srcOld, 2, oldTime)
+	origSize := statSize(t, srcOld)
+
+	impInit := newTestImporter(env)
+	resOld, err := impInit.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-movie-race-old",
+		Title:      "Arrival.2016.1080p.WEB-DL.x264-OLD",
+		SourcePath: srcOld,
+		MovieID:    env.movie.ID,
+		Protocol:   domain.ProtocolTorrent,
+	})
+	if err != nil {
+		t.Fatalf("initial import: %v", err)
+	}
+	destPath := resOld.DestinationPath
+	backupPath := destPath + importer.BackupFileSuffix
+
+	srcNew := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, srcNew, 5, oldTime)
+	newSize := statSize(t, srcNew)
+	if newSize == origSize {
+		t.Fatalf("test setup requires distinct replacement size (%d)", newSize)
+	}
+	wantBytes, err := os.ReadFile(srcNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	promotedCh := make(chan struct{})
+	releasePromoteCh := make(chan struct{})
+	impUpgrade := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.RecycleBinPath = ""
+		cfg.TransferHooks = importer.TransferHooks{
+			Rename: func(oldpath, newpath string) error {
+				if err := os.Rename(oldpath, newpath); err != nil {
+					return err
+				}
+				if filepath.Clean(newpath) == filepath.Clean(destPath) && strings.HasSuffix(oldpath, importer.TempFileSuffix) {
+					close(promotedCh)
+					<-releasePromoteCh
+				}
+				return nil
+			},
+		}
+	})
+	// Separate importer instance sharing the same store, matching scheduler-created importers.
+	impRescan := newTestImporter(env)
+
+	type importOutcome struct {
+		res *importer.ImportResult
+		err error
+	}
+	importDone := make(chan importOutcome, 1)
+	go func() {
+		res, ierr := impUpgrade.ImportDownload(ctx, importer.ImportRequest{
+			DownloadID:   "dl-movie-race-new",
+			Title:        "Arrival.2016.1080p.WEB-DL.x264-NEW",
+			SourcePath:   srcNew,
+			MovieID:      env.movie.ID,
+			Protocol:     domain.ProtocolUsenet,
+			CanMoveFiles: true,
+			TransferMode: importer.TransferModeMove,
+		})
+		importDone <- importOutcome{res: res, err: ierr}
+	}()
+
+	select {
+	case <-promotedCh:
+	case <-time.After(10 * time.Second):
+		close(releasePromoteCh)
+		t.Fatalf("timed out waiting for movie upgrade promotion boundary")
+	}
+
+	// Verify we are paused right between promotion and DB commit: backup exists and dest holds new file.
+	if _, err := os.Lstat(backupPath); err != nil {
+		close(releasePromoteCh)
+		t.Fatalf("expected backup %q present at promotion boundary: %v", backupPath, err)
+	}
+	if got := statSize(t, destPath); got != newSize {
+		close(releasePromoteCh)
+		t.Fatalf("destPath size at promotion boundary = %d, want %d", got, newSize)
+	}
+
+	type rescanOutcome struct {
+		res *importer.RescanResult
+		err error
+	}
+	rescanDone := make(chan rescanOutcome, 1)
+	go func() {
+		res, rerr := impRescan.RescanMovie(ctx, env.movie.ID)
+		rescanDone <- rescanOutcome{res: res, err: rerr}
+	}()
+
+	// RescanMovie must stay blocked on the shared per-movie lock until the upgrade commits and cleans up.
+	select {
+	case out := <-rescanDone:
+		close(releasePromoteCh)
+		t.Fatalf("RescanMovie completed before active upgrade released lock: res=%+v err=%v", out.res, out.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := statSize(t, destPath); got != newSize {
+		close(releasePromoteCh)
+		t.Fatalf("RescanMovie modified destPath while upgrade paused: size=%d want=%d", got, newSize)
+	}
+
+	close(releasePromoteCh)
+
+	var impOut importOutcome
+	select {
+	case impOut = <-importDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for movie upgrade to finish")
+	}
+	if impOut.err != nil {
+		t.Fatalf("upgrade ImportDownload failed: %v", impOut.err)
+	}
+
+	var rescanOut rescanOutcome
+	select {
+	case rescanOut = <-rescanDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for RescanMovie to finish after lock release")
+	}
+	if rescanOut.err != nil {
+		t.Fatalf("RescanMovie failed: %v", rescanOut.err)
+	}
+	if len(rescanOut.res.Removed) != 0 || len(rescanOut.res.Added) != 0 || len(rescanOut.res.Updated) != 0 {
+		t.Fatalf("expected clean RescanMovie after upgrade commit, got %+v", rescanOut.res)
+	}
+
+	gotBytes, err := os.ReadFile(destPath)
+	if err != nil {
+		t.Fatalf("read final destPath: %v", err)
+	}
+	if len(gotBytes) != len(wantBytes) || string(gotBytes) != string(wantBytes) {
+		t.Fatalf("committed replacement content did not survive: got %d bytes, want %d bytes", len(gotBytes), len(wantBytes))
+	}
+	if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
+		t.Fatalf("expected backup %q disposed after upgrade, err=%v", backupPath, err)
+	}
+	if _, err := os.Stat(srcNew); !os.IsNotExist(err) {
+		t.Fatalf("expected move source %q removed after upgrade, err=%v", srcNew, err)
+	}
+
+	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(ctx, env.movie.ID)
+	if err != nil || len(rows) != 1 || rows[0].Size != newSize {
+		t.Fatalf("expected single committed movie_file with size %d, got rows=%+v err=%v", newSize, rows, err)
+	}
+}

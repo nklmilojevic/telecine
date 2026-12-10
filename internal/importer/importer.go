@@ -143,6 +143,15 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
 	}
 
+	if req.MovieID > 0 {
+		unlock, lockErr := imp.lockMovie(ctx, req.MovieID)
+		if lockErr != nil {
+			imp.failTrackedDownload(td, now, "Import canceled", lockErr.Error())
+			return &ImportResult{TrackedDownload: td}, lockErr
+		}
+		defer unlock()
+	}
+
 	movieRow, err := imp.store.ReadQueries().GetMovie(ctx, req.MovieID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -498,6 +507,13 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanResult, error) {
 	if imp.store == nil || imp.prober == nil {
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
+	}
+	if movieID > 0 {
+		unlock, lockErr := imp.lockMovie(ctx, movieID)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		defer unlock()
 	}
 	now := imp.cfg.Clock().UTC()
 

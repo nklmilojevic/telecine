@@ -149,10 +149,10 @@ func TestCommandRunnerExecutesQueuedCommandsConcurrently(t *testing.T) {
 	st := openInternalTestStore(t)
 	runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(2))
 
-	idleCh := make(chan struct{}, 8)
-	runner.onWorkerIdle = func() {
+	idleCh := make(chan int, 16)
+	runner.onWorkerIdle = func(workerID int) {
 		select {
-		case idleCh <- struct{}{}:
+		case idleCh <- workerID:
 		default:
 		}
 	}
@@ -174,16 +174,22 @@ func TestCommandRunnerExecutesQueuedCommandsConcurrently(t *testing.T) {
 	}
 	defer runner.Stop()
 
-	// Wait until BOTH workers are simultaneously parked in the idle wait with no pending
-	// initial wake token in wakeCh, so the single signalWake() below is the sole trigger.
+	// Wait for three idle-hook notifications: one initial idle entry from each distinct
+	// worker plus the re-entry after Start()'s single startup wakeup. No other wakeup is
+	// sent before seeding, so once 3 notifications from 2 distinct workers arrive, Start()'s
+	// wake token has been consumed and both workers are parked on wakeCh.
 	deadline := time.After(2 * time.Second)
-	for runner.idleWorkers.Load() != 2 || len(runner.wakeCh) != 0 {
+	seenWorkers := make(map[int]int, 2)
+	for totalIdle := 0; totalIdle < 3; totalIdle++ {
 		select {
-		case <-idleCh:
-		case <-time.After(2 * time.Millisecond):
+		case workerID := <-idleCh:
+			seenWorkers[workerID]++
 		case <-deadline:
-			t.Fatalf("timed out waiting for 2 idle workers (idle=%d, wakeLen=%d)", runner.idleWorkers.Load(), len(runner.wakeCh))
+			t.Fatalf("timed out waiting for startup idle barrier (total=%d, seenWorkers=%v)", totalIdle, seenWorkers)
 		}
+	}
+	if len(seenWorkers) != 2 {
+		t.Fatalf("expected 2 distinct workers to reach idle barrier, got %v", seenWorkers)
 	}
 
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)

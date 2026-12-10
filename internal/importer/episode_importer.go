@@ -108,6 +108,12 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return nil, fmt.Errorf("%w: invalid series id %d", ErrSeriesNotFound, req.Series.ID)
 	}
 
+	unlock, lockErr := imp.lockSeries(ctx, req.Series.ID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+
 	now := imp.cfg.Clock().UTC()
 	naming := effectiveTVNaming(req.Naming)
 

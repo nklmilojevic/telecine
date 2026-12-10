@@ -194,9 +194,8 @@ type CommandRunner struct {
 	wg          sync.WaitGroup
 	wakeCh      chan struct{}
 
-	// Unexported test hooks and state for deterministic worker/claim boundary synchronization.
-	idleWorkers  atomic.Int32
-	onWorkerIdle func()
+	// Unexported test hooks for deterministic worker/claim boundary synchronization.
+	onWorkerIdle func(workerID int)
 	onAfterClaim func(cmdID int64)
 }
 
@@ -460,9 +459,9 @@ func (r *CommandRunner) Start(ctx context.Context) error {
 	r.cancel = cancel
 	r.started = true
 
-	for range r.workerCount {
+	for workerID := range r.workerCount {
 		r.wg.Add(1)
-		go r.workerLoop(runCtx)
+		go r.workerLoop(runCtx, workerID)
 	}
 	r.signalWake()
 	return nil
@@ -860,7 +859,7 @@ func (r *CommandRunner) reconcileInterruptedCommands(ctx context.Context) error 
 	return nil
 }
 
-func (r *CommandRunner) workerLoop(ctx context.Context) {
+func (r *CommandRunner) workerLoop(ctx context.Context, workerID int) {
 	defer r.wg.Done()
 
 	for {
@@ -881,16 +880,13 @@ func (r *CommandRunner) workerLoop(ctx context.Context) {
 			continue
 		}
 		if !ok {
-			r.idleWorkers.Add(1)
 			if r.onWorkerIdle != nil {
-				r.onWorkerIdle()
+				r.onWorkerIdle(workerID)
 			}
 			select {
 			case <-ctx.Done():
-				r.idleWorkers.Add(-1)
 				return
 			case <-r.wakeCh:
-				r.idleWorkers.Add(-1)
 			}
 			continue
 		}

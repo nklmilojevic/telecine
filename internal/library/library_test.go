@@ -1168,3 +1168,283 @@ func TestDeleteAndMoveRejectMovieDirContainingRootSymlink(t *testing.T) {
 		t.Fatalf("external media sentinel missing: %v", err)
 	}
 }
+
+func TestValidateMovieMovePreservesTrailingSpaceOverUnspacedSibling(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	unspacedDir := filepath.Join(rootDir, "Film")
+	spacedDir := filepath.Join(rootDir, "Film ")
+	for _, d := range []string{unspacedDir, spacedDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(unspacedDir, "unspaced.mkv"), []byte("unspaced"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spacedDir, "spaced.mkv"), []byte("spaced"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	spacedDest := filepath.Join(rootDir, "Moved Film ")
+	resolvedOld, resolvedNew, err := svc.ValidateMovieMove(ctx, spacedDir, spacedDest)
+	if err != nil {
+		t.Fatalf("ValidateMovieMove trailing space failed: %v", err)
+	}
+	if filepath.Base(resolvedOld) != "Film " {
+		t.Fatalf("resolvedOld = %q (base %q), want base %q", resolvedOld, filepath.Base(resolvedOld), "Film ")
+	}
+	if filepath.Base(resolvedNew) != "Moved Film " {
+		t.Fatalf("resolvedNew = %q (base %q), want base %q", resolvedNew, filepath.Base(resolvedNew), "Moved Film ")
+	}
+	if err := os.Rename(resolvedOld, resolvedNew); err != nil {
+		t.Fatalf("Rename(%q, %q): %v", resolvedOld, resolvedNew, err)
+	}
+	if _, err := os.Stat(filepath.Join(unspacedDir, "unspaced.mkv")); err != nil {
+		t.Fatalf("unspaced sibling directory was unexpectedly affected: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(spacedDest, "spaced.mkv")); err != nil {
+		t.Fatalf("spaced destination missing moved file: %v", err)
+	}
+}
+
+func TestUpdateMovieRejectsLeadingSpaceRelativePathResolvingUnderRoot(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	movieDir := filepath.Join(rootDir, "Arrival (2016)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	movieRow, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              991004,
+		ImdbID:              "tt991004",
+		Title:               "Arrival",
+		OriginalTitle:       "Arrival",
+		SortTitle:           "arrival",
+		CleanTitle:          "arrival",
+		Year:                2016,
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                movieDir,
+		RootFolderPath:      rootDir,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie: %v", err)
+	}
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// From rootDir as cwd, " /Arrival (2016)" is relative on disk ("<rootDir>/ /Arrival (2016)")
+	// even though strings.TrimSpace(" /Arrival (2016)") starts with '/'.
+	t.Chdir(rootDir)
+
+	loaded, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie: %v", err)
+	}
+	badUpdate := *loaded
+	badUpdate.Path = " /Arrival (2016)"
+	if _, err := svc.UpdateMovie(ctx, badUpdate); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("UpdateMovie with leading-space relative path error = %v, want ErrInvalidRootFolder", err)
+	}
+
+	after, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie after rejected update: %v", err)
+	}
+	if after.Path != movieDir {
+		t.Fatalf("movie path changed to %q, want %q", after.Path, movieDir)
+	}
+}
+
+func TestDeleteMoveUpdateProtectIntermediateLinksInRootSymlinkChain(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	parentRoot := filepath.Join(tmp, "movies")
+	movieDir := filepath.Join(parentRoot, "ChainHolder (2024)")
+	siblingDir := filepath.Join(parentRoot, "Unaffected (2024)")
+	linksDir := filepath.Join(tmp, "links")
+	externalMedia := filepath.Join(tmp, "external-storage")
+	for _, d := range []string{movieDir, siblingDir, linksDir, externalMedia} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sentinel := filepath.Join(externalMedia, "SENTINEL.mkv")
+	if err := os.WriteFile(sentinel, []byte("media"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a multi-hop symlink chain for a second configured root:
+	//   links/chain-root -> movies/ChainHolder (2024)/mid-hop -> external-storage
+	// Deleting or moving movieDir would break links/chain-root even though neither
+	// links/chain-root nor external-storage lives inside movieDir.
+	midHop := filepath.Join(movieDir, "mid-hop")
+	if err := os.Symlink(externalMedia, midHop); err != nil {
+		t.Fatalf("symlink midHop: %v", err)
+	}
+	chainRoot := filepath.Join(linksDir, "chain-root")
+	if err := os.Symlink(midHop, chainRoot); err != nil {
+		t.Fatalf("symlink chainRoot: %v", err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, root := range []string{parentRoot, chainRoot} {
+		if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+			Path:       root,
+			Accessible: 1,
+			CreatedAt:  nowStr,
+			UpdatedAt:  nowStr,
+		}); err != nil {
+			t.Fatalf("CreateRootFolder(%q): %v", root, err)
+		}
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	movieRow, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              991005,
+		ImdbID:              "tt991005",
+		Title:               "ChainHolder",
+		OriginalTitle:       "ChainHolder",
+		SortTitle:           "chainholder",
+		CleanTitle:          "chainholder",
+		Year:                2024,
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                movieDir,
+		RootFolderPath:      parentRoot,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie: %v", err)
+	}
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Deleting movieDir must be refused because it would unlink midHop in chainRoot's symlink chain.
+	if err := svc.DeleteMovie(ctx, movieRow.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("DeleteMovie targeting dir with intermediate root symlink error = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+	if _, err := os.Lstat(midHop); err != nil {
+		t.Fatalf("intermediate symlink %q was removed: %v", midHop, err)
+	}
+	if _, err := os.Stat(chainRoot); err != nil {
+		t.Fatalf("configured root %q became unusable: %v", chainRoot, err)
+	}
+
+	// Moving movieDir must also be refused.
+	movedDest := filepath.Join(parentRoot, "Moved ChainHolder (2024)")
+	if _, _, err := svc.ValidateMovieMove(ctx, movieDir, movedDest); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("ValidateMovieMove targeting dir with intermediate root symlink error = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+
+	// Updating a movie to point at movieDir must also be refused.
+	loaded, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie: %v", err)
+	}
+	if _, err := svc.UpdateMovie(ctx, *loaded); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("UpdateMovie targeting dir with intermediate root symlink error = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+
+	// An unrelated sibling directory must still be allowed.
+	movedSibling := filepath.Join(parentRoot, "Moved Unaffected (2024)")
+	if _, _, err := svc.ValidateMovieMove(ctx, siblingDir, movedSibling); err != nil {
+		t.Fatalf("ValidateMovieMove on unaffected sibling failed: %v", err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("external media sentinel missing: %v", err)
+	}
+}

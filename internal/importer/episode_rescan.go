@@ -30,6 +30,13 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	if series.ID <= 0 {
 		return nil, fmt.Errorf("%w: invalid series id %d", ErrSeriesNotFound, series.ID)
 	}
+
+	unlock, lockErr := imp.lockSeries(ctx, series.ID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+
 	now := imp.cfg.Clock().UTC()
 
 	seriesRow, err := imp.store.ReadQueries().GetSeries(ctx, series.ID)
