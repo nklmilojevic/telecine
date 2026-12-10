@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -228,7 +227,7 @@ func applyWithQueries(
 	if err != nil {
 		return Report{}, fmt.Errorf("list indexers: %w", err)
 	}
-	proxyRoutes, err := applyIndexerProxies(ctx, q, snap.IndexerProxies, existingIndexers, tagIDMap, maskedLookup, dryRun, &report)
+	proxyRoutes, err := applyIndexerProxies(ctx, q, snap.IndexerProxies, snap.rejectedProxySelectors, existingIndexers, tagIDMap, maskedLookup, dryRun, &report)
 	if err != nil {
 		return Report{}, err
 	}
@@ -336,8 +335,8 @@ func applyIndexers(
 		byName[r.Name] = r
 	}
 
-	skipRejectedProxy := func(name string, tags []int64) bool {
-		if proxyRoutes.keepsRequestedRoute(tags) {
+	skipProxyMismatch := func(name string, sourceTags, targetTags []int64, hasIncomingCredentials bool) bool {
+		if proxyRoutes.keepsRequestedRoute(sourceTags, targetTags, hasIncomingCredentials) {
 			return false
 		}
 		report.Counts.Indexers.Skipped++
@@ -367,6 +366,7 @@ func applyIndexers(
 		tagsJSON, _ := json.Marshal(tags)
 		maskedFields := maskedLookup[maskedProviderKey{kind: "indexer", name: name}]
 		mask := migrationcred.MaskedFields{APIKey: maskedFields["apikey"], ClearUnavailable: true}
+		hasIncomingCredentials := indexerHasCredentials(idx.Settings, mask.APIKey)
 
 		if ex, ok := byName[name]; ok {
 			var exSettings domain.IndexerSettings
@@ -407,7 +407,7 @@ func applyIndexers(
 				}
 			}
 			slices.Sort(mergedTags)
-			if skipRejectedProxy(name, mergedTags) {
+			if skipProxyMismatch(name, idx.Tags, mergedTags, hasIncomingCredentials) {
 				continue
 			}
 			mergedTagsJSON, _ := json.Marshal(mergedTags)
@@ -459,7 +459,7 @@ func applyIndexers(
 			continue
 		}
 
-		if skipRejectedProxy(name, tags) {
+		if skipProxyMismatch(name, idx.Tags, tags, hasIncomingCredentials) {
 			continue
 		}
 		cleanSettings, _, _ := migrationcred.MergeIndexerAPIKey(idx.Settings, nil, mask, "", nil, nil)
@@ -506,6 +506,7 @@ func applyIndexerProxies(
 	ctx context.Context,
 	q *sqlc.Queries,
 	proxies []domain.IndexerProxyConfig,
+	rejected []rejectedProxySelector,
 	existingIndexers []sqlc.Indexer,
 	tagIDMap map[int64]int64,
 	maskedLookup map[maskedProviderKey]map[string]bool,
@@ -516,17 +517,15 @@ func applyIndexerProxies(
 	if err != nil {
 		return proxyRoutePlan{}, fmt.Errorf("list indexer proxies: %w", err)
 	}
-	plan := proxyRoutePlan{accepted: migrationcred.ReadProxyRoutes(rows)}
+	plan := newProxyRoutePlan(proxies, rejected, migrationcred.ReadProxyRoutes(rows))
 	if len(proxies) == 0 {
 		return plan, nil
 	}
-	plan.requested = slices.Clone(plan.accepted)
 	keyedTags := keyedIndexerTags(existingIndexers)
 	byName := make(map[string]int, len(rows))
 	for i, r := range rows {
 		byName[r.Name] = i
 	}
-	requestedSlots := maps.Clone(byName)
 
 	for _, p := range proxies {
 		name := strings.TrimSpace(p.Name)
@@ -534,23 +533,12 @@ func applyIndexerProxies(
 		p.Tags = remapTagIDs(p.Tags, tagIDMap)
 		report.Counts.IndexerProxies.Total++
 		if name == "" {
-			if plan.requested != nil {
-				plan.requested = append(plan.requested, p)
-			}
-			plan.hasRejected = true
+			plan.rejected[name] = true
 			report.Counts.IndexerProxies.Skipped++
 			report.Warnings = append(report.Warnings, "skipped indexer proxy with empty name")
 			continue
 		}
 
-		if plan.requested != nil {
-			if slot, exists := requestedSlots[name]; exists {
-				plan.requested[slot] = p
-			} else {
-				requestedSlots[name] = len(plan.requested)
-				plan.requested = append(plan.requested, p)
-			}
-		}
 		tagsJSON, _ := json.Marshal(p.Tags)
 		maskedFields := maskedLookup[maskedProviderKey{kind: "indexer_proxy", name: name}]
 		var storedJSON *string
@@ -559,7 +547,7 @@ func applyIndexerProxies(
 		if exists {
 			ex = rows[slot]
 			if ex.Kind != string(p.Kind) {
-				plan.hasRejected = true
+				plan.rejected[name] = true
 				report.Counts.IndexerProxies.Skipped++
 				report.Warnings = append(report.Warnings, fmt.Sprintf(
 					"skipped indexer proxy %q: name collides with existing kind %q vs incoming kind %q",
@@ -571,7 +559,7 @@ func applyIndexerProxies(
 		}
 		password, allowed := migrationcred.MergeProxyPassword(p, storedJSON, maskedFields["password"])
 		if !allowed {
-			plan.hasRejected = true
+			plan.rejected[name] = true
 			report.Counts.IndexerProxies.Skipped++
 			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped indexer proxy %q: masked credentials cannot be bound to the stored endpoint and account", name))
 			continue
@@ -593,8 +581,11 @@ func applyIndexerProxies(
 		}
 
 		var planned []domain.IndexerProxyConfig
-		if plan.accepted != nil {
-			planned = slices.Clone(plan.accepted)
+		if plan.accepted != nil && keyedTags != nil {
+			planned = plan.accepted
+			if len(keyedTags) != 0 {
+				planned = slices.Clone(planned)
+			}
 			if exists {
 				planned[slot] = p
 			} else {
@@ -603,7 +594,7 @@ func applyIndexerProxies(
 			}
 		}
 		if !preservesProxyRoutes(keyedTags, plan.accepted, planned) {
-			plan.hasRejected = true
+			plan.rejected[name] = true
 			report.Counts.IndexerProxies.Skipped++
 			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped indexer proxy %q: stored indexer credentials cannot be bound to the planned proxy route", name))
 			continue
@@ -817,7 +808,7 @@ func applyNotifications(
 			mergedSettings, conflict := migrationcred.MergeNotificationSecrets(n.Settings, &ex.SettingsJson, isMasked, true)
 			if conflict != "" {
 				report.Counts.Notifications.Skipped++
-				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped notification %q: masked credentials cannot be reused across changed %s", name, conflict))
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped notification %q: masked credentials cannot be reused: %s", name, conflict))
 				continue
 			}
 			settingsJSON, merr := json.Marshal(mergedSettings)

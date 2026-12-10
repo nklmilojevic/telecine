@@ -1390,6 +1390,37 @@ func TestReadLiveAPIPaginationBoundsAndNonProgress(t *testing.T) {
 		}
 	})
 
+	t.Run("history imports both pages", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := newMinimalSonarrServer(nil, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			first, last := 1, 200
+			if page == 2 {
+				first, last = 201, 201
+			} else if page != 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			records := make([]json.RawMessage, 0, last-first+1)
+			for id := first; id <= last; id++ {
+				records = append(records, json.RawMessage(fmt.Sprintf(`{"id":%d,"seriesId":1,"sourceTitle":"Item%d","date":"2024-01-01T00:00:00Z","eventType":"grabbed"}`, id, id)))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"page": page, "pageSize": 200, "totalRecords": 201, "records": records})
+		})
+		defer srv.Close()
+
+		snap, err := sonarrimport.ReadLiveAPI(context.Background(), srv.URL, "key", srv.Client(), nil)
+		if err != nil || len(snap.History) != 201 || calls.Load() != 2 {
+			t.Fatalf("expected 201 history events in two requests, got %d events and %d requests, err=%v", len(snap.History), calls.Load(), err)
+		}
+		for i, event := range snap.History {
+			if event.ID != int64(i+1) {
+				t.Fatalf("history[%d] has ID %d", i, event.ID)
+			}
+		}
+	})
+
 	t.Run("blocklist exceeding max page cap terminates", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := newMinimalSonarrServer(func(w http.ResponseWriter, r *http.Request) {
@@ -1439,6 +1470,24 @@ func TestRunRejectsSameSourceAndTargetDB(t *testing.T) {
 		}
 		if gotHash := sha256File(t, sonarrDB); gotHash != beforeHash {
 			t.Fatalf("source DB was modified despite same-file rejection")
+		}
+	})
+
+	t.Run("missing source fails path comparison", func(t *testing.T) {
+		_, err := sonarrimport.Run(ctx, sonarrimport.Options{
+			FromDB: filepath.Join(dir, "missing-source.db"), TargetDB: filepath.Join(dir, "new-target.db"),
+		})
+		if err == nil || !strings.Contains(err.Error(), "compare source and target DB paths") {
+			t.Fatalf("expected path comparison error, got %v", err)
+		}
+	})
+
+	t.Run("uninspectable target fails path comparison", func(t *testing.T) {
+		target := filepath.Join(dir, "loop.db")
+		createTestSymlink(t, target, target)
+		_, err := sonarrimport.Run(ctx, sonarrimport.Options{FromDB: sonarrDB, TargetDB: target})
+		if err == nil || !strings.Contains(err.Error(), "compare source and target DB paths") {
+			t.Fatalf("expected path comparison error, got %v", err)
 		}
 	})
 
@@ -2042,5 +2091,37 @@ func TestRunPreservesContextErrorsAfterRedaction(t *testing.T) {
 				t.Fatalf("Run error exposed the API key: %v", err)
 			}
 		})
+	}
+}
+
+func TestApplySnapshotSkipsMaskedWebhookBindingConflictWithoutDuplicate(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTempStore(t)
+	stored, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Name: "Series webhook", Kind: string(domain.NotificationKindWebhook), MediaScope: string(domain.MediaTypeSeries), Enabled: 1,
+		SettingsJson: `{"url":"https://original.example/notify","method":"POST","username":"admin","password":"stored-password"}`,
+		TriggersJson: `{"onGrab":true}`, TagsJson: `[]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := sonarrimport.Snapshot{
+		Source: "live_api",
+		Notifications: []domain.NotificationConfig{{
+			Name: stored.Name, Kind: domain.NotificationKindWebhook, MediaScope: domain.MediaTypeSeries, Enabled: true,
+			Settings: domain.WebhookSettings{URL: "https://new.example/notify", Method: "POST", Username: "admin"},
+			Triggers: domain.NotificationTriggers{OnGrab: true},
+		}},
+		MaskedSecretFields: []sonarrimport.MaskedCredentialProvider{{Kind: "notification", Name: stored.Name, MaskedFields: []string{"password"}}},
+	}
+	for _, dryRun := range []bool{true, false} {
+		rep, err := sonarrimport.ApplySnapshot(ctx, st, snap, sonarrimport.Options{DryRun: dryRun})
+		if err != nil || rep.Counts.Notifications.Skipped != 1 || rep.Counts.Notifications.Created != 0 ||
+			!strings.Contains(strings.Join(rep.Warnings, "\n"), "notification endpoint or account changed") {
+			t.Fatalf("dryRun=%t: expected notification skip, report=%+v err=%v", dryRun, rep, err)
+		}
+		if rows, err := st.ReadQueries().ListNotifications(ctx); err != nil || !slices.Equal(rows, []sqlc.Notification{stored}) {
+			t.Fatalf("dryRun=%t: original row was changed or duplicated, err=%v", dryRun, err)
+		}
 	}
 }

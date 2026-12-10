@@ -75,15 +75,18 @@ func isSameSQLiteFile(a, b string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if filepath.Clean(absA) == filepath.Clean(absB) {
-		return true, nil
+	fiA, err := os.Stat(absA)
+	if err != nil {
+		return false, err
 	}
-	fiA, errA := os.Stat(absA)
-	fiB, errB := os.Stat(absB)
-	if errA == nil && errB == nil {
-		return os.SameFile(fiA, fiB), nil
+	fiB, err := os.Stat(absB)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	return false, nil
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(fiA, fiB), nil
 }
 
 func openTargetStore(ctx context.Context, opts Options) (*store.Store, func(), error) {
@@ -2123,12 +2126,16 @@ func applyNotifications(
 					altCand.Name = origName
 					if conflict := preserveMaskedNotificationSecrets(&altCand, altEx.SettingsJson, masked); conflict != "" {
 						report.Counts.Notifications.Skipped++
-						report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: skipped update because masked credentials cannot be reused across changed %s", targetName, conflict))
+						report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: skipped because masked credentials cannot be reused: %s", targetName, conflict))
 						continue
 					}
 					n.Settings = altCand.Settings
 					altCopy := altEx
 					matchedExisting = &altCopy
+				} else if conflict != "" {
+					report.Counts.Notifications.Skipped++
+					report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: skipped because masked credentials cannot be reused: %s", origName, conflict))
+					continue
 				}
 			}
 		}

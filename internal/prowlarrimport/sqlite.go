@@ -401,11 +401,12 @@ func readSQLiteSnapshot(ctx context.Context, db *sql.DB) (Snapshot, error) {
 		snap.Warnings = append(snap.Warnings, warns...)
 	}
 	if tbl, ok := tables["indexerproxies"]; ok {
-		proxies, skipped, warns, perr := readSQLiteIndexerProxies(ctx, tx, tbl)
+		proxies, rejected, skipped, warns, perr := readSQLiteIndexerProxies(ctx, tx, tbl)
 		if perr != nil {
 			return Snapshot{}, perr
 		}
 		snap.IndexerProxies = proxies
+		snap.rejectedProxySelectors = rejected
 		snap.SkippedProviders = append(snap.SkippedProviders, skipped...)
 		snap.Warnings = append(snap.Warnings, warns...)
 	}
@@ -644,19 +645,20 @@ func readSQLiteIndexers(ctx context.Context, db sqliteQuerier, tableName string)
 	return out, skipped, warnings, nil
 }
 
-func readSQLiteIndexerProxies(ctx context.Context, db sqliteQuerier, tableName string) ([]domain.IndexerProxyConfig, []SkippedProvider, []string, error) {
+func readSQLiteIndexerProxies(ctx context.Context, db sqliteQuerier, tableName string) ([]domain.IndexerProxyConfig, []rejectedProxySelector, []SkippedProvider, []string, error) {
 	rows, _, err := queryTableRows(ctx, db, tableName, []string{
 		"id", "name", "implementation", "settings", "configcontract", "tags",
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	var out []domain.IndexerProxyConfig
+	var rejected []rejectedProxySelector
 	var skipped []SkippedProvider
 	var warnings []string
 
-	for _, r := range rows {
+	for pos, r := range rows {
 		id := int64(r.intVal(0, "id"))
 		name := r.str("", "name")
 		impl := r.str("", "implementation")
@@ -666,6 +668,7 @@ func readSQLiteIndexerProxies(ctx context.Context, db sqliteQuerier, tableName s
 
 		settingsMap, merr := decodeJSONMap(settingsRaw)
 		if merr != nil {
+			rejected = append(rejected, rejectedProxySelector{pos, strings.TrimSpace(name), tags})
 			warnings = append(warnings, fmt.Sprintf("indexer proxy %q: invalid settings JSON: %v", name, merr))
 			continue
 		}
@@ -673,12 +676,13 @@ func readSQLiteIndexerProxies(ctx context.Context, db sqliteQuerier, tableName s
 			id, name, impl, contract, tags, newPropMapFromMap(settingsMap),
 		)
 		if sp != nil {
+			rejected = append(rejected, rejectedProxySelector{pos, strings.TrimSpace(name), tags})
 			skipped = append(skipped, *sp)
 			continue
 		}
 		out = append(out, cfg)
 	}
-	return out, skipped, warnings, nil
+	return out, rejected, skipped, warnings, nil
 }
 
 func readSQLiteDownloadClients(ctx context.Context, db sqliteQuerier, tableName string) ([]domain.DownloadClientConfig, []SkippedProvider, []string, error) {

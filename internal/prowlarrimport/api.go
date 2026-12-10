@@ -244,12 +244,13 @@ func (c *apiClient) fetchIndexerProxies(ctx context.Context, snap *Snapshot) err
 	if err := c.getJSON(ctx, "/api/v1/indexerproxy", &rows); err != nil {
 		return err
 	}
-	for _, r := range rows {
+	for pos, r := range rows {
 		cfg, sp, mp := convertIndexerProxy(
 			r.ID, r.Name, r.Implementation, r.ConfigContract,
 			r.Tags, propMapFromFields(r.Fields),
 		)
 		if sp != nil {
+			snap.rejectedProxySelectors = append(snap.rejectedProxySelectors, rejectedProxySelector{pos, strings.TrimSpace(r.Name), r.Tags})
 			snap.SkippedProviders = append(snap.SkippedProviders, *sp)
 			continue
 		}

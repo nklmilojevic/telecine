@@ -1,6 +1,7 @@
 package sqlitesnap
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -330,6 +331,27 @@ func TestStageOfflineWALWritesDirectlyWithoutExtraVacuumAndCleansPartial(t *test
 		t.Fatalf("unexpected recovered rows from direct offline staging: %v", got)
 	}
 
+	t.Run("existing empty SHM", func(t *testing.T) {
+		if err := os.WriteFile(offDB+"-shm", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(dstDir, "preview-empty-shm.db")
+		if err := SnapshotConsistent(ctx, offDB, dst); err != nil {
+			t.Fatal(err)
+		}
+		if got := readItemNames(t, dst, "rw"); len(got) != 2 || got[0] != "in-main" || got[1] != "only-in-wal" {
+			t.Fatalf("did not recover committed WAL row: %v", got)
+		}
+		for _, src := range []struct {
+			path string
+			want []byte
+		}{{offDB, dbBytes}, {offDB + "-wal", walBytes}, {offDB + "-shm", nil}} {
+			if data, err := os.ReadFile(src.path); err != nil || !bytes.Equal(data, src.want) {
+				t.Fatalf("source changed at %s, err=%v", src.path, err)
+			}
+		}
+	})
+
 	blockedDst := filepath.Join(dstDir, "blocked.db")
 	if err := os.Mkdir(blockedDst+"-wal", 0o700); err != nil {
 		t.Fatal(err)
@@ -337,11 +359,57 @@ func TestStageOfflineWALWritesDirectlyWithoutExtraVacuumAndCleansPartial(t *test
 	if err := os.WriteFile(filepath.Join(blockedDst+"-wal", "sentinel"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := StageOfflineWALFiles(ctx, offDB, blockedDst); err == nil || !strings.Contains(err.Error(), "stage target DB -wal:") {
-		t.Fatalf("want staging to fail while writing WAL, got %v", err)
+	if err := StageOfflineWALFiles(ctx, offDB, blockedDst); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("want staging to reject an occupied destination sidecar, got %v", err)
 	}
 	if _, err := os.Stat(blockedDst); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("want staged main DB removed after WAL copy fails, got %v", err)
+		t.Fatalf("occupied destination sidecar must not leave a staged database, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(blockedDst+"-wal", "sentinel")); err != nil {
+		t.Fatalf("existing sidecar contents changed: %v", err)
+	}
+}
+
+func TestSnapshotConsistentRejectsOccupiedOrAliasedDestination(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		name := "live WAL"
+		if !live {
+			name = "offline WAL"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			src := filepath.Join(dir, "source.db")
+			writer := seedWALTestDB(t, src, []string{"original"})
+			defer func() { _ = writer.Close() }()
+			if !live {
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.Stat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst := filepath.Join(dir, "occupied.db")
+			if err := os.WriteFile(dst, []byte("sentinel"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{dst, src} {
+				if err := SnapshotConsistent(ctx, src, path); !errors.Is(err, os.ErrExist) {
+					t.Fatalf("wanted occupied destination error for %q, got %v", path, err)
+				}
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != "sentinel" {
+				t.Fatalf("existing destination changed, err=%v", err)
+			}
+			if after, err := os.Stat(src); err != nil || !sameFileSnapshot(before, after) {
+				t.Fatalf("source file changed, err=%v", err)
+			}
+			if got := readItemNames(t, src, "rw"); len(got) != 1 || got[0] != "original" {
+				t.Fatalf("source contents changed: %v", got)
+			}
+		})
 	}
 }
 

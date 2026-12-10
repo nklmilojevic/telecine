@@ -164,6 +164,8 @@ type Snapshot struct {
 	SkippedProviders   []SkippedProvider
 	MaskedSecretFields []MaskedCredentialProvider
 	Warnings           []string
+
+	rejectedProxySelectors []rejectedProxySelector
 }
 
 type indexerProxySettingsPayload struct {

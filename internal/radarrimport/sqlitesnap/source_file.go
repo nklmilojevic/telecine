@@ -1,6 +1,7 @@
 package sqlitesnap
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -76,15 +77,18 @@ func (f *sourceFile) methods() *sqlite3.Tsqlite3_io_methods {
 
 func (f *sourceFile) Close() error {
 	defer f.tls.Close()
+	var unlockErr, closeErr error
 	if f.needsUnlock {
 		methods := f.methods()
 		unlock := *(*func(*libc.TLS, uintptr, int32) int32)(unsafe.Pointer(&methods.FxUnlock))
-		_ = unlock(f.tls, f.ptr, sqlite3.SQLITE_LOCK_NONE)
+		if rc := unlock(f.tls, f.ptr, sqlite3.SQLITE_LOCK_NONE); rc != sqlite3.SQLITE_OK {
+			unlockErr = sourceFileError(rc)
+		}
 	}
 	if rc := sqlite3.Xsqlite3_close(f.tls, f.db); rc != sqlite3.SQLITE_OK {
-		return sourceFileError(rc)
+		closeErr = sourceFileError(rc)
 	}
-	return nil
+	return errors.Join(unlockErr, closeErr)
 }
 
 func (f *sourceFile) ReadAt(p []byte, offset int64) (int, error) {

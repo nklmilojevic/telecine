@@ -462,7 +462,6 @@ func liveROShmMap(tls *libc.TLS, pFile uintptr, iRegion int32, szRegion int32, i
 		return sqlite3.SQLITE_CANTOPEN
 	}
 
-	var fi os.FileInfo
 	var err error
 	if runtime.GOOS == "windows" {
 		// Keep the existing sidecar open against deletion while SQLite maps it.
@@ -470,21 +469,16 @@ func liveROShmMap(tls *libc.TLS, pFile uintptr, iRegion int32, szRegion int32, i
 		shmFile, err = os.Open(st.shmPath)
 		if err == nil {
 			defer func() { _ = shmFile.Close() }()
-			fi, err = shmFile.Stat()
 		}
 	} else {
 		// Closing a second descriptor would drop SQLite's process-scoped POSIX
 		// locks on this inode. SQLite opens it without O_CREAT via readonly_shm=1.
-		fi, err = os.Stat(st.shmPath)
+		_, err = os.Stat(st.shmPath)
 	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			st.guard.markSidecarBlocked()
 		}
-		return sqlite3.SQLITE_CANTOPEN
-	}
-	if fi.Size() == 0 {
-		st.guard.markSidecarBlocked()
 		return sqlite3.SQLITE_CANTOPEN
 	}
 
@@ -493,7 +487,12 @@ func liveROShmMap(tls *libc.TLS, pFile uintptr, iRegion int32, szRegion int32, i
 		return sqlite3.SQLITE_CANTOPEN
 	}
 	fn := *(*func(*libc.TLS, uintptr, int32, int32, int32, uintptr) int32)(unsafe.Pointer(&orig.FxShmMap))
-	return fn(tls, pFile+wrapperHeaderSize, iRegion, szRegion, 0, pp)
+	rc := fn(tls, pFile+wrapperHeaderSize, iRegion, szRegion, 0, pp)
+	if rc == sqlite3.SQLITE_OK {
+		// SQLite may reuse a same-process writer's writable mapping.
+		return sqlite3.SQLITE_READONLY
+	}
+	return rc
 }
 
 func liveROShmLock(tls *libc.TLS, pFile uintptr, ofst int32, n int32, flags int32) int32 {

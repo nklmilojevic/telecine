@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/indexer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -803,20 +804,5 @@ func fieldIntSlice(m map[string]any, key string) []int {
 
 // matchIndexerProxy picks the first proxy matching any tag on the indexer, or a tagless proxy if present.
 func matchIndexerProxy(cfg domain.IndexerConfig, proxies []domain.IndexerProxyConfig) *domain.IndexerProxyConfig {
-	if len(proxies) == 0 {
-		return nil
-	}
-	idxTags := make(map[int64]struct{}, len(cfg.Tags))
-	for _, t := range cfg.Tags {
-		idxTags[t] = struct{}{}
-	}
-	for i := range proxies {
-		p := &proxies[i]
-		for _, pt := range p.Tags {
-			if _, ok := idxTags[pt]; ok {
-				return p
-			}
-		}
-	}
-	return nil
+	return indexer.ResolveProxy(cfg.Tags, proxies)
 }

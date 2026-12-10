@@ -21,7 +21,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
-var urlUserinfoPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@"]+)@`)
+var urlUserinfoPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#\s"<>]+)@`)
 
 type redactedError struct {
 	msg   string
@@ -415,7 +415,7 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		settingsToSave, osEffectiveAPIKey, allowed := overlayProviderSettings(bp.Kind, prev.SettingsJson, exists, bp.OpenSubtitlesPatch)
 		if !allowed {
 			report.Counts.Providers.Skipped++
-			report.Warnings = append(report.Warnings, "Skipped OpenSubtitles.com provider: stored credentials cannot be bound to the imported endpoint and account.")
+			report.Warnings = append(report.Warnings, "Skipped OpenSubtitles.com provider: credentials cannot be bound to the resulting endpoint and account.")
 			continue
 		}
 

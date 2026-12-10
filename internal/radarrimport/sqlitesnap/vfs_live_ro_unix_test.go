@@ -4,6 +4,7 @@ package sqlitesnap
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -83,5 +84,33 @@ func TestOpenLiveReadOnlyPreservesSHMDeadManLock(t *testing.T) {
 	}
 	if lock.Type != syscall.F_RDLCK || int(lock.Pid) != cmd.Process.Pid {
 		t.Fatalf("want live reader's shared SHM dead-man lock, got type=%d pid=%d", lock.Type, lock.Pid)
+	}
+}
+
+func TestSnapshotConsistentPreservesSameProcessWriterSHM(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "writer.db")
+	writer := seedWALTestDB(t, src, []string{"committed"})
+	shm, err := os.Open(src + "-shm")
+	if err != nil {
+		_ = writer.Close()
+		t.Fatal(err)
+	}
+	// Keep the descriptor open until the writer closes to preserve POSIX locks.
+	defer func() { _ = shm.Close() }()
+	defer func() { _ = writer.Close() }()
+	before, err := io.ReadAll(shm)
+	if err != nil || len(before) == 0 {
+		t.Fatalf("read initialized SHM: size=%d err=%v", len(before), err)
+	}
+	dst := filepath.Join(t.TempDir(), "snapshot.db")
+	if err := SnapshotConsistent(context.Background(), src, dst); err != nil {
+		t.Fatal(err)
+	}
+	after := make([]byte, len(before))
+	if _, err := shm.ReadAt(after, 0); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("live preview changed the writer's SHM, err=%v", err)
+	}
+	if got := readItemNames(t, dst, "ro"); len(got) != 1 || got[0] != "committed" {
+		t.Fatalf("live snapshot did not capture the committed row: %v", got)
 	}
 }

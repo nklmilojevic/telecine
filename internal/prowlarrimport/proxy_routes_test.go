@@ -2,6 +2,7 @@ package prowlarrimport_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -222,5 +223,121 @@ func TestApplySnapshotUpdatesIndexerAtExplicitDefaultPort(t *testing.T) {
 	rows, err := st.ReadQueries().ListIndexers(ctx)
 	if err != nil || len(rows) != 1 || rows[0].Priority != 30 {
 		t.Fatalf("expected stored indexer with updated priority, count=%d err=%v", len(rows), err)
+	}
+	var settings domain.NewznabSettings
+	if err := json.Unmarshal([]byte(rows[0].SettingsJson), &settings); err != nil || settings.APIKey != "stored-test-key" {
+		t.Fatalf("same endpoint update did not retain the stored key, err=%v", err)
+	}
+}
+
+func TestApplySnapshotChecksIncomingIndexerSourceRoute(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTempStore(t)
+	if _, err := st.WriteQueries().CreateIndexerProxy(ctx, sqlc.CreateIndexerProxyParams{
+		Name: "Global", Kind: string(domain.IndexerProxyKindFlareSolverr), TagsJson: `[]`,
+		SettingsJson: `{"host":"proxy.example","port":8191}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap := prowlarrimport.Snapshot{Indexers: []domain.IndexerConfig{{
+		Name: "Indexer", Kind: domain.IndexerKindNewznab,
+		Settings: domain.NewznabSettings{BaseURL: "https://indexer.example", APIKey: "incoming-test-key"},
+	}}}
+	for _, dryRun := range []bool{true, false} {
+		report, err := prowlarrimport.ApplySnapshot(ctx, st, snap, prowlarrimport.Options{DryRun: dryRun})
+		if err != nil || report.Counts.Indexers.Created != 0 || report.Counts.Indexers.Skipped != 1 ||
+			!strings.Contains(strings.Join(report.Warnings, "\n"), "requested proxy route") {
+			t.Fatalf("dryRun=%t: expected mismatched route skip, report=%+v err=%v", dryRun, report, err)
+		}
+	}
+	if rows, err := st.ReadQueries().ListIndexers(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("indexer stored on mismatched route, count=%d err=%v", len(rows), err)
+	}
+	snap.IndexerProxies = []domain.IndexerProxyConfig{{Name: "Global", Kind: domain.IndexerProxyKindFlareSolverr, Host: "proxy.example", Port: 8191}}
+	report, err := prowlarrimport.ApplySnapshot(ctx, st, snap, prowlarrimport.Options{})
+	if err != nil || report.Counts.Indexers.Created != 1 {
+		t.Fatalf("expected same-route import, report=%+v err=%v", report, err)
+	}
+}
+
+func TestApplySnapshotProtectsIndexerURLCredentialsWhenChangingProxy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings domain.IndexerSettings
+	}{
+		{"additional parameters", domain.NewznabSettings{BaseURL: "https://indexer.example", AdditionalParameters: "apikey=fixture-key"}},
+		{"URL userinfo", domain.TorznabSettings{BaseURL: "https://fixture-user:fixture-pass@indexer.example"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, _ := openTempStore(t)
+			proxy := domain.IndexerProxyConfig{Name: "Proxy", Kind: domain.IndexerProxyKindFlareSolverr, Host: "original.example", Port: 8191}
+			snap := prowlarrimport.Snapshot{
+				IndexerProxies: []domain.IndexerProxyConfig{proxy},
+				Indexers:       []domain.IndexerConfig{{Name: "Stored", Kind: tc.settings.IndexerKind(), Settings: tc.settings}},
+			}
+			if rep, err := prowlarrimport.ApplySnapshot(ctx, st, snap, prowlarrimport.Options{}); err != nil || rep.Counts.Indexers.Created != 1 {
+				t.Fatalf("seed indexer: report=%+v err=%v", rep, err)
+			}
+			before, err := st.ReadQueries().GetIndexerProxyByName(ctx, proxy.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap.Indexers = nil
+			snap.IndexerProxies[0].Host = "replacement.example"
+			for _, dryRun := range []bool{true, false} {
+				rep, err := prowlarrimport.ApplySnapshot(ctx, st, snap, prowlarrimport.Options{DryRun: dryRun})
+				if err != nil || rep.Counts.IndexerProxies.Skipped != 1 {
+					t.Fatalf("dryRun=%t: expected stored route to be protected, report=%+v err=%v", dryRun, rep, err)
+				}
+			}
+			if after, err := st.ReadQueries().GetIndexerProxyByName(ctx, proxy.Name); err != nil || after != before {
+				t.Fatalf("stored proxy changed, err=%v", err)
+			}
+		})
+	}
+}
+
+func TestReadSQLiteKeepsRejectedProxySelectorOrder(t *testing.T) {
+	ctx := context.Background()
+	fixture := buildSyntheticProwlarrFixture(t)
+	db, err := sql.Open("sqlite", fixture.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(ctx, `UPDATE IndexerProxies SET Settings = '{}' WHERE Name = 'SocksProxy'`)
+	closeErr := db.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("update proxy fixture: exec=%v close=%v", err, closeErr)
+	}
+	st, _ := openTempStore(t)
+	for _, dryRun := range []bool{true, false} {
+		rep, err := prowlarrimport.Run(ctx, prowlarrimport.Options{FromDB: fixture.dbPath, TargetStore: st, DryRun: dryRun})
+		if err != nil || rep.Counts.Indexers.Created != 2 || rep.Counts.Indexers.Skipped != 1 ||
+			!strings.Contains(strings.Join(rep.Warnings, "\n"), `skipped indexer "UsenetObjCats": its requested proxy route`) {
+			t.Fatalf("dryRun=%t: expected only the dependent indexer to be skipped, report=%+v err=%v", dryRun, rep, err)
+		}
+	}
+}
+
+func TestApplySnapshotKeepsProxyWhenStoredIndexerOwnershipIsUnreadable(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTempStore(t)
+	if _, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+		Name: "Stored", Kind: string(domain.IndexerKindNewznab), SettingsJson: `{"baseUrl":"https://indexer.example","apiKey":"stored-key"}`, TagsJson: `not JSON`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap := prowlarrimport.Snapshot{
+		IndexerProxies: []domain.IndexerProxyConfig{{Name: "Proxy", Kind: domain.IndexerProxyKindFlareSolverr, Host: "proxy.example", Port: 8191}},
+	}
+	for _, dryRun := range []bool{true, false} {
+		rep, err := prowlarrimport.ApplySnapshot(ctx, st, snap, prowlarrimport.Options{DryRun: dryRun})
+		if err != nil || rep.Counts.IndexerProxies.Skipped != 1 || rep.Counts.IndexerProxies.Created != 0 {
+			t.Fatalf("dryRun=%t: unknown ownership should prevent a proxy change, report=%+v err=%v", dryRun, rep, err)
+		}
+	}
+	if rows, err := st.ReadQueries().ListIndexerProxies(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("proxy was created without established ownership, count=%d err=%v", len(rows), err)
 	}
 }

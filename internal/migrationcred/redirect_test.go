@@ -53,3 +53,27 @@ func TestSameOriginClientLimitsRedirectsBeforeCallingHook(t *testing.T) {
 		t.Fatalf("expected redirect limit, got %v", err)
 	}
 }
+
+func TestSameOriginClientChecksRequestAfterRedirectHook(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*http.Request)
+	}{
+		{"URL authority", func(req *http.Request) { req.URL.Host = "other.example" }},
+		{"Host override", func(req *http.Request) { req.Host = "other.example" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := &url.URL{Scheme: "https", Host: "indexer.example"}
+			called := false
+			base := &http.Client{CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+				called = true
+				tc.mutate(req)
+				return nil
+			}}
+			next := *origin
+			if err := SameOriginClient(base, origin).CheckRedirect(&http.Request{URL: &next}, nil); err == nil || !called {
+				t.Fatalf("expected rejection after caller hook, called=%t err=%v", called, err)
+			}
+		})
+	}
+}

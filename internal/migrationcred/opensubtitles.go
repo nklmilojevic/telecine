@@ -7,8 +7,15 @@ import (
 )
 
 // MergeOpenSubtitlesSecrets treats omitted Bazarr credentials like masks. The
-// settings passed here already include Telecine's base URL override.
+// incoming settings include Telecine's base URL override, but fresh Bazarr
+// credentials belong to the standard endpoint.
 func MergeOpenSubtitlesSecrets(incoming, stored subtitle.OpenSubtitlesSettings, unreadable bool) (subtitle.OpenSubtitlesSettings, bool) {
+	source := incoming
+	source.BaseURL = ""
+	if (savedSecret(incoming.APIKey) || savedSecret(incoming.Password)) &&
+		(unreadable || !openSubtitlesRoute(incoming).permitsReuse(openSubtitlesRoute(source))) {
+		return incoming, false
+	}
 	binding := secretBinding{
 		incoming: openSubtitlesRoute(incoming), stored: openSubtitlesRoute(stored),
 		unreadable: unreadable, clearUnavailable: true,

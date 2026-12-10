@@ -113,6 +113,8 @@ func applyWithQueries(
 		SkippedProviders:      skippedProviders,
 		MaskedSecretProviders: maskedProviders,
 		Warnings:              slices.Clone(snap.Warnings),
+
+		UnresolvedSecretProviders: []MaskedCredentialProvider{},
 	}
 
 	// 1. RootFolders
@@ -181,7 +183,10 @@ func applyWithQueries(
 	}
 
 	// 11. Providers (Indexers, DownloadClients, Notifications)
-	maskedSet := buildMaskedFieldSet(snap.MaskedSecretProviders)
+	var maskedSet maskedFieldSet
+	if snap.Source != "sqlite_db" && snap.Source != "backup_zip" {
+		maskedSet = buildMaskedFieldSet(snap.MaskedSecretProviders)
+	}
 	if err := applyIndexers(ctx, q, snap.Indexers, tagIDMap, maskedSet, dryRun, &report); err != nil {
 		return Report{}, err
 	}
@@ -1374,33 +1379,60 @@ func applyMovieFiles(
 	return nil
 }
 
-type maskedFieldSet map[string]map[string]bool
+type maskedFieldSet map[string]MaskedCredentialProvider
+
+func maskedProviderKey(kind, name string) string {
+	return kind + "\x00" + strings.TrimSpace(name)
+}
 
 func buildMaskedFieldSet(items []MaskedCredentialProvider) maskedFieldSet {
-	out := make(maskedFieldSet)
-	for _, it := range items {
-		k := it.Kind + "\x00" + strings.TrimSpace(it.Name)
-		fields := out[k]
-		if fields == nil {
-			fields = make(map[string]bool, len(it.MaskedFields))
-			out[k] = fields
+	out := make(maskedFieldSet, len(items))
+	for _, item := range items {
+		key := maskedProviderKey(item.Kind, item.Name)
+		if prev, exists := out[key]; exists {
+			item.MaskedFields = append(slices.Clone(prev.MaskedFields), item.MaskedFields...)
 		}
-		for _, f := range it.MaskedFields {
-			fields[strings.ToLower(strings.TrimSpace(f))] = true
-		}
+		out[key] = item
 	}
 	return out
 }
 
 func (m maskedFieldSet) isMasked(kind, name, field string) bool {
-	fields := m[kind+"\x00"+strings.TrimSpace(name)]
-	if fields == nil {
-		return false
+	return slices.ContainsFunc(m[maskedProviderKey(kind, name)].MaskedFields, func(f string) bool {
+		return strings.EqualFold(strings.TrimSpace(f), field)
+	})
+}
+
+func (m maskedFieldSet) recordUnresolved(report *Report, kind, sourceName, targetName string, settingsJSON []byte) {
+	provider, ok := m[maskedProviderKey(kind, sourceName)]
+	if !ok {
+		return
 	}
-	return fields[strings.ToLower(strings.TrimSpace(field))]
+	var settings map[string]json.RawMessage
+	_ = json.Unmarshal(settingsJSON, &settings)
+	fields := make([]string, 0, len(provider.MaskedFields))
+	for _, field := range provider.MaskedFields {
+		var value string
+		for key, raw := range settings {
+			if strings.EqualFold(key, field) {
+				_ = json.Unmarshal(raw, &value)
+				break
+			}
+		}
+		if value == "" || strings.TrimSpace(value) == maskedSecret {
+			fields = append(fields, field)
+		}
+	}
+	if len(fields) != 0 {
+		provider.Name, provider.MaskedFields = targetName, fields
+		report.UnresolvedSecretProviders = append(report.UnresolvedSecretProviders, provider)
+	}
 }
 
 func preserveMaskedNotificationSecrets(n *domain.NotificationConfig, existingSettingsJSON string, masked maskedFieldSet) string {
+	if masked == nil {
+		return ""
+	}
 	settings, conflict := migrationcred.MergeNotificationSecrets(n.Settings, &existingSettingsJSON, func(field string) bool {
 		return masked.isMasked("notification", n.Name, field)
 	}, false)
@@ -1433,7 +1465,7 @@ func applyIndexers(
 		tagsJSON, _ := json.Marshal(tags)
 
 		if ex, ok := byName[idx.Name]; ok {
-			if ex.Kind == string(idx.Kind) {
+			if ex.Kind == string(idx.Kind) && masked != nil {
 				mask := migrationcred.MaskedFields{APIKey: masked.isMasked("indexer", idx.Name, "apiKey")}
 				settings, conflict, err := migrationcred.MergeIndexerAPIKey(idx.Settings, &ex.SettingsJson, mask, ex.TagsJson, tags, loadProxyRoutes)
 				if err != nil {
@@ -1450,6 +1482,7 @@ func applyIndexers(
 			if merr != nil {
 				return fmt.Errorf("marshal indexer %q settings: %w", idx.Name, merr)
 			}
+			masked.recordUnresolved(report, "indexer", idx.Name, idx.Name, settingsJSON)
 			if ex.Kind == string(idx.Kind) &&
 				ex.Enabled == boolToInt64(idx.Enabled) &&
 				ex.EnableRss == boolToInt64(idx.EnableRSS) &&
@@ -1487,6 +1520,7 @@ func applyIndexers(
 		if merr != nil {
 			return fmt.Errorf("marshal indexer %q settings: %w", idx.Name, merr)
 		}
+		masked.recordUnresolved(report, "indexer", idx.Name, idx.Name, settingsJSON)
 		if !dryRun {
 			created, cerr := q.CreateIndexer(ctx, sqlc.CreateIndexerParams{
 				Kind:                    string(idx.Kind),
@@ -1560,20 +1594,23 @@ func applyDownloadClients(
 		if ex, ok := byName[dc.Name]; ok {
 			if ex.Kind == string(dc.Kind) {
 				prev, _ := domain.UnmarshalDownloadClientSettings(dc.Kind, []byte(ex.SettingsJson))
-				mask := migrationcred.MaskedFields{APIKey: masked.isMasked("download_client", dc.Name, "apiKey"), Password: masked.isMasked("download_client", dc.Name, "password")}
-				settings, allowed := migrationcred.MergeDownloadClientSecrets(dc.Settings, prev, true, mask)
-				if !allowed {
-					report.DownloadClients.Skipped++
-					report.Warnings = append(report.Warnings, fmt.Sprintf("download client %q: masked credentials cannot be bound to the stored endpoint and account", dc.Name))
-					continue
+				if masked != nil {
+					mask := migrationcred.MaskedFields{APIKey: masked.isMasked("download_client", dc.Name, "apiKey"), Password: masked.isMasked("download_client", dc.Name, "password")}
+					settings, allowed := migrationcred.MergeDownloadClientSecrets(dc.Settings, prev, true, mask)
+					if !allowed {
+						report.DownloadClients.Skipped++
+						report.Warnings = append(report.Warnings, fmt.Sprintf("download client %q: masked credentials cannot be bound to the stored endpoint and account", dc.Name))
+						continue
+					}
+					dc.Settings = settings
 				}
-				dc.Settings = settings
 				preserveExistingDownloadClientTVCategory(&dc, prev)
 			}
 			settingsJSON, merr := json.Marshal(dc.Settings)
 			if merr != nil {
 				return fmt.Errorf("marshal download client %q settings: %w", dc.Name, merr)
 			}
+			masked.recordUnresolved(report, "download_client", dc.Name, dc.Name, settingsJSON)
 			if ex.Kind == string(dc.Kind) &&
 				ex.Enabled == boolToInt64(dc.Enabled) &&
 				ex.Priority == int64(dc.Priority) &&
@@ -1609,6 +1646,7 @@ func applyDownloadClients(
 		if merr != nil {
 			return fmt.Errorf("marshal download client %q settings: %w", dc.Name, merr)
 		}
+		masked.recordUnresolved(report, "download_client", dc.Name, dc.Name, settingsJSON)
 		if !dryRun {
 			created, cerr := q.CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
 				Kind:                     string(dc.Kind),
@@ -1660,7 +1698,11 @@ func applyNotifications(
 
 		targetName := origName
 		if ex, ok := byName[targetName]; ok {
-			scopeConflict := ex.MediaScope != "" && n.MediaScope != "" && ex.MediaScope != string(n.MediaScope)
+			incomingScope := n.MediaScope
+			if incomingScope == "" {
+				incomingScope = domain.MediaTypeMovie
+			}
+			scopeConflict := ex.MediaScope != "" && ex.MediaScope != string(incomingScope)
 			if ex.Kind == string(n.Kind) && !scopeConflict {
 				cand := n
 				if preserveMaskedNotificationSecrets(&cand, ex.SettingsJson, masked) == "" {
@@ -1669,6 +1711,7 @@ func applyNotifications(
 						return fmt.Errorf("marshal notification %q settings: %w", origName, cerr)
 					}
 					if ex.SettingsJson == string(candSettingsJSON) {
+						masked.recordUnresolved(report, "notification", origName, targetName, candSettingsJSON)
 						if ex.Enabled == boolToInt64(cand.Enabled) &&
 							ex.MediaScope == string(cand.MediaScope) &&
 							ex.TriggersJson == string(triggersJSON) &&
@@ -1708,7 +1751,7 @@ func applyNotifications(
 					altCand.Name = origName
 					if conflict := preserveMaskedNotificationSecrets(&altCand, altEx.SettingsJson, masked); conflict != "" {
 						report.Notifications.Skipped++
-						report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: skipped update because masked credentials cannot be reused across changed %s", targetName, conflict))
+						report.Warnings = append(report.Warnings, fmt.Sprintf("notification %q: skipped because masked credentials cannot be reused: %s", targetName, conflict))
 						continue
 					}
 					n.Settings = altCand.Settings
@@ -1717,6 +1760,7 @@ func applyNotifications(
 				if merr != nil {
 					return fmt.Errorf("marshal notification %q settings: %w", targetName, merr)
 				}
+				masked.recordUnresolved(report, "notification", origName, targetName, settingsJSON)
 				if altEx.Kind == string(n.Kind) &&
 					altEx.Enabled == boolToInt64(n.Enabled) &&
 					altEx.MediaScope == string(n.MediaScope) &&
@@ -1751,6 +1795,7 @@ func applyNotifications(
 		if merr != nil {
 			return fmt.Errorf("marshal notification %q settings: %w", targetName, merr)
 		}
+		masked.recordUnresolved(report, "notification", origName, targetName, settingsJSON)
 		if !dryRun {
 			created, cerr := q.CreateNotification(ctx, sqlc.CreateNotificationParams{
 				Kind:         string(n.Kind),

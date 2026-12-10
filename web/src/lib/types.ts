@@ -767,6 +767,7 @@ export interface RadarrMigrationReport {
 	mediaManagementUpdated: boolean;
 	skippedProviders: SkippedProvider[];
 	maskedSecretProviders: MaskedSecretProvider[];
+	unresolvedSecretProviders: MaskedSecretProvider[];
 	warnings?: string[];
 }
 

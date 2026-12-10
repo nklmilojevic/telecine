@@ -43,18 +43,24 @@ func MergeNotificationSecrets(incoming domain.NotificationSettings, storedJSON *
 		if ok {
 			return s, ""
 		}
-		return incoming, "notification endpoint"
 	case domain.JellyfinSettings:
 		p, _ := stored.(domain.JellyfinSettings)
 		s.APIKey, ok = merge(s.APIKey, p.APIKey, "apikey", mediaServerRoute(s.Host, s.Port, s.UseSSL, s.URLBase), mediaServerRoute(p.Host, p.Port, p.UseSSL, p.URLBase))
 		if ok {
 			return s, ""
 		}
-		return incoming, "notification endpoint"
 	default:
 		return incoming, ""
 	}
-	return incoming, "notification endpoint or account"
+	if binding.unreadable {
+		return incoming, "stored notification settings are unreadable"
+	}
+	switch incoming.(type) {
+	case domain.PlexSettings, domain.JellyfinSettings:
+		return incoming, "notification endpoint changed"
+	default:
+		return incoming, "notification endpoint or account changed"
+	}
 }
 
 func webhookRoute(s domain.WebhookSettings) effectiveRoute {
@@ -73,6 +79,7 @@ func appriseRoute(s domain.AppriseSettings) effectiveRoute {
 	path := "/notify"
 	if key != "" {
 		path += "/" + url.PathEscape(key)
+		stateless = ""
 	} else if stateless == "" {
 		return effectiveRoute{}
 	}

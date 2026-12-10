@@ -216,10 +216,10 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	// Pre-configure custom baseUrl overrides and an existing OpenSubtitles API key to verify preservation!
+	// Preserve endpoint overrides, but import fresh OpenSubtitles credentials only at the standard endpoint.
 	subSvc := subtitle.NewService(st, nil, nil, nil)
 	osInit, _ := json.Marshal(subtitle.OpenSubtitlesSettings{
-		BaseURL:  "https://custom-os.example/api/v1",
+		BaseURL:  "https://API.OPENSUBTITLES.COM:443/api/v1/",
 		APIKey:   "existing-os-key",
 		Username: "alice",
 		UseHash:  true,
@@ -329,8 +329,10 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 	for _, p := range provs {
 		switch p.Kind {
 		case string(subtitle.ProviderKindOpenSubtitles):
-			if !strings.Contains(p.SettingsJson, "https://custom-os.example/api/v1") || !strings.Contains(p.SettingsJson, "existing-os-key") {
-				t.Fatalf("opensubtitles baseUrl/apiKey not preserved: %s", p.SettingsJson)
+			var settings subtitle.OpenSubtitlesSettings
+			if err := json.Unmarshal([]byte(p.SettingsJson), &settings); err != nil || settings.BaseURL != "https://API.OPENSUBTITLES.COM:443/api/v1/" ||
+				settings.APIKey != "existing-os-key" || settings.Password != "secret-password" {
+				t.Fatalf("OpenSubtitles settings were not reconciled at the standard endpoint, err=%v", err)
 			}
 		case string(subtitle.ProviderKindGestdown):
 			if !strings.Contains(p.SettingsJson, "https://custom-gd.example") {
@@ -1450,7 +1452,7 @@ func TestImportRedactsErrorsAndWarnings(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
 			case "/api/system/settings":
-				_, _ = fmt.Fprintf(w, `{"general":{"enabled_providers":["https://provuser:prov'pass@sub.example/api","custom-provider-%s"]}}`, apiKey)
+				_, _ = fmt.Fprintf(w, `{"general":{"enabled_providers":["https://provuser:prov'pass@last-half@sub.example/api?keep=ref@site","custom-provider-%s"]}}`, apiKey)
 			case "/api/system/languages/profiles":
 				_, _ = w.Write([]byte(`[]`))
 			case "/api/movies", "/api/series":
@@ -1480,13 +1482,13 @@ func TestImportRedactsErrorsAndWarnings(t *testing.T) {
 			t.Fatalf("marshal report JSON: %v", err)
 		}
 		jsonStr := string(rawJSON)
-		for _, secret := range []string{"provuser", "prov'pass", apiKey, strings.ToLower(apiKey)} {
+		for _, secret := range []string{"provuser", "prov'pass", "last-half", apiKey, strings.ToLower(apiKey)} {
 			if strings.Contains(jsonStr, secret) {
 				t.Fatalf("secret %q leaked in marshaled report JSON: %s", secret, jsonStr)
 			}
 		}
-		if !strings.Contains(jsonStr, "[REDACTED]") {
-			t.Fatalf("expected [REDACTED] in marshaled report JSON: %s", jsonStr)
+		if !strings.Contains(jsonStr, "[REDACTED]@sub.example/api?keep=ref@site") {
+			t.Fatalf("expected redacted userinfo and unchanged URL path and query in report")
 		}
 	})
 }

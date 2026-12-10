@@ -608,8 +608,8 @@ func TestLiveAPIImporterFlagsMaskedSecretsAndPaginates(t *testing.T) {
 
 	// Verify FormatReportText renders masked credentials and skipped providers cleanly.
 	txt := radarrimport.FormatReportText(rep)
-	for _, want := range []string{"ProwlarrTorz", "********"[:0], "Masked", "Deluge", "MyPushover"} {
-		if want != "" && !strings.Contains(strings.ToLower(txt), strings.ToLower(want)) {
+	for _, want := range []string{"ProwlarrTorz", "Providers needing credentials", "Deluge", "MyPushover"} {
+		if !strings.Contains(strings.ToLower(txt), strings.ToLower(want)) {
 			t.Fatalf("expected %q in report text:\n%s", want, txt)
 		}
 	}
@@ -1322,6 +1322,7 @@ func TestLiveAPIImportAllowsEndpointChangeWhenStoredSecretIsStillMasked(t *testi
 		}
 		var settings struct {
 			BaseURL string `json:"baseUrl"`
+			APIKey  string `json:"apiKey"`
 		}
 		if err := json.Unmarshal([]byte(idx.SettingsJson), &settings); err != nil {
 			t.Fatalf("decode indexer %q settings: %v", idx.Name, err)
@@ -1329,11 +1330,18 @@ func TestLiveAPIImportAllowsEndpointChangeWhenStoredSecretIsStillMasked(t *testi
 		if settings.BaseURL != want {
 			t.Fatalf("indexer %q base URL = %q, want %q", idx.Name, settings.BaseURL, want)
 		}
+		if settings.APIKey != "********" {
+			t.Fatalf("indexer %q did not retain its masked key", idx.Name)
+		}
 	}
 
 	dcs, err := st.ReadQueries().ListDownloadClients(ctx)
-	if err != nil || len(dcs) != 1 || !strings.Contains(dcs[0].SettingsJson, "sab-new.local") {
-		t.Fatalf("download client host was not updated: %+v err=%v", dcs, err)
+	if err != nil || len(dcs) != 1 {
+		t.Fatalf("expected one stored download client, count=%d err=%v", len(dcs), err)
+	}
+	var sab domain.SABnzbdSettings
+	if err := json.Unmarshal([]byte(dcs[0].SettingsJson), &sab); err != nil || sab.Host != sabHost || sab.APIKey != "********" || sab.Password != "********" {
+		t.Fatalf("SAB host was not updated with both masks retained, err=%v", err)
 	}
 
 	requireMaskedPlex(plexHost)
@@ -1828,6 +1836,10 @@ func TestLiveAPIImportRound3CredentialBindingEdgeCases(t *testing.T) {
 		}
 		if !strings.Contains(n.SettingsJson, wantSecret) {
 			t.Fatalf("%s lost stored secret %q: %s", name, wantSecret, n.SettingsJson)
+		}
+		var triggers domain.NotificationTriggers
+		if err := json.Unmarshal([]byte(n.TriggersJson), &triggers); err != nil || !triggers.OnUpgrade {
+			t.Fatalf("%s did not persist the upgrade trigger, err=%v", name, err)
 		}
 	}
 }
@@ -2388,6 +2400,103 @@ func TestLiveAPIImportRound10CredentialBindingFixes(t *testing.T) {
 		}
 		if !strings.Contains(got.SettingsJson, tc.wantSecret) {
 			t.Fatalf("%s lost secret after phase 2: %s", tc.name, got.SettingsJson)
+		}
+	}
+}
+
+func TestApplySnapshotImportsLiteralDatabasePasswordAndKeepsTVCategory(t *testing.T) {
+	for _, source := range []string{"sqlite_db", "backup_zip"} {
+		t.Run(source, func(t *testing.T) {
+			ctx := context.Background()
+			st := openTempStore(t)
+			kind := domain.DownloadClientKindQBittorrent
+			if _, err := st.WriteQueries().CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
+				Name: "qBit", Kind: string(kind), SettingsJson: `{"host":"seedbox.example","port":8080,"password":"saved-password","tvCategory":"series"}`, TagsJson: `[]`,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			snap := radarrimport.Snapshot{Source: source, DownloadClients: []domain.DownloadClientConfig{{
+				Name: "qBit", Kind: kind, Settings: domain.QBittorrentSettings{Host: "seedbox.example", Port: 8080, Password: "********"},
+			}}}
+			rep, err := radarrimport.ApplySnapshot(ctx, st, snap, radarrimport.Options{})
+			if err != nil || rep.DownloadClients.Updated != 1 {
+				t.Fatalf("literal database password update: counts=%+v err=%v", rep.DownloadClients, err)
+			}
+			rows, err := st.ReadQueries().ListDownloadClients(ctx)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("expected one download client, count=%d err=%v", len(rows), err)
+			}
+			var settings domain.QBittorrentSettings
+			if err := json.Unmarshal([]byte(rows[0].SettingsJson), &settings); err != nil || settings.Password != "********" || settings.TVCategory != "series" {
+				t.Fatalf("literal password or TV category not persisted, err=%v", err)
+			}
+		})
+	}
+}
+
+func TestApplySnapshotReportsOnlyUnresolvedMasksAndKeepsSeriesNotification(t *testing.T) {
+	ctx := context.Background()
+	st := openTempStore(t)
+	plex := domain.PlexSettings{Host: "plex.example", Port: 32400, AuthToken: "saved-token", UpdateLibrary: true}
+	settingsJSON, err := json.Marshal(plex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	series, err := st.WriteQueries().CreateNotification(ctx, sqlc.CreateNotificationParams{
+		Name: "Shared Plex", Kind: string(domain.NotificationKindPlex), Enabled: 1, MediaScope: string(domain.MediaTypeSeries),
+		SettingsJson: string(settingsJSON), TriggersJson: `{"onSeriesAdded":true}`, TagsJson: `[]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+		Name: "Saved indexer", Kind: string(domain.IndexerKindNewznab), TagsJson: `[]`,
+		SettingsJson: `{"baseUrl":"https://indexer.example","apiKey":"saved-key"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plex.AuthToken = "********"
+	snap := radarrimport.Snapshot{
+		Source: "live_api",
+		Indexers: []domain.IndexerConfig{{
+			Name: "Saved indexer", Kind: domain.IndexerKindNewznab,
+			Settings: domain.NewznabSettings{BaseURL: "https://indexer.example", APIKey: "********"},
+		}},
+		Notifications: []domain.NotificationConfig{{
+			Name: "Shared Plex", Kind: domain.NotificationKindPlex, Settings: plex,
+			Triggers: domain.NotificationTriggers{OnUpgrade: true}, Enabled: true,
+		}},
+		MaskedSecretProviders: []radarrimport.MaskedCredentialProvider{
+			{Kind: "indexer", Name: "Saved indexer", MaskedFields: []string{"apiKey"}},
+			{Kind: "notification", Name: "Shared Plex", MaskedFields: []string{"authToken"}},
+		},
+	}
+	for _, dryRun := range []bool{true, false} {
+		rep, err := radarrimport.ApplySnapshot(ctx, st, snap, radarrimport.Options{DryRun: dryRun})
+		if err != nil || rep.Notifications.Created != 1 || rep.Notifications.Updated != 0 || len(rep.MaskedSecretProviders) != 2 || len(rep.UnresolvedSecretProviders) != 1 {
+			t.Fatalf("dryRun=%t: unexpected reconciliation outcome: report=%+v err=%v", dryRun, rep, err)
+		}
+		unresolved := rep.UnresolvedSecretProviders[0]
+		if unresolved.Name != "Shared Plex (Radarr)" || !slices.Equal(unresolved.MaskedFields, []string{"authToken"}) {
+			t.Fatalf("dryRun=%t: wrong re-entry instructions: %+v", dryRun, unresolved)
+		}
+		if text := radarrimport.FormatReportText(rep); strings.Contains(text, "Saved indexer") || !strings.Contains(text, unresolved.Name) {
+			t.Fatalf("dryRun=%t: CLI reports the wrong providers needing credentials", dryRun)
+		}
+		rows, err := st.ReadQueries().ListNotifications(ctx)
+		if err != nil || len(rows) == 0 {
+			t.Fatalf("dryRun=%t: notifications readback failed: %v", dryRun, err)
+		}
+		byName := make(map[string]sqlc.Notification, len(rows))
+		for _, row := range rows {
+			byName[row.Name] = row
+		}
+		if byName[series.Name] != series {
+			t.Fatalf("dryRun=%t: stored series notification changed", dryRun)
+		}
+		alt, exists := byName[unresolved.Name]
+		if exists != !dryRun || (exists && alt.MediaScope != string(domain.MediaTypeMovie)) {
+			t.Fatalf("dryRun=%t: wrong state for movie notification, exists=%t scope=%q", dryRun, exists, alt.MediaScope)
 		}
 	}
 }

@@ -100,7 +100,7 @@
 		extraNote?: string;
 		rows: Array<{ label: string; counts: MigrationEntityCounts }>;
 		skippedProviders: SkippedProvider[];
-		maskedSecretProviders: MaskedSecretProvider[];
+		providersNeedingCredentials: MaskedSecretProvider[];
 		warnings: string[];
 	}
 
@@ -308,7 +308,7 @@
 				{ label: 'History', counts: r.history }
 			],
 			skippedProviders: r.skippedProviders ?? [],
-			maskedSecretProviders: r.maskedSecretProviders ?? [],
+			providersNeedingCredentials: r.unresolvedSecretProviders ?? [],
 			warnings: r.warnings ?? []
 		};
 	}
@@ -338,7 +338,7 @@
 				{ label: 'Naming config', counts: r.counts.namingConfig }
 			],
 			skippedProviders: r.skippedProviders ?? [],
-			maskedSecretProviders: r.maskedSecretFields ?? [],
+			providersNeedingCredentials: r.maskedSecretFields ?? [],
 			warnings: r.warnings ?? []
 		};
 	}
@@ -358,7 +358,7 @@
 				{ label: 'Notifications', counts: r.counts.notifications }
 			],
 			skippedProviders: r.skippedProviders ?? [],
-			maskedSecretProviders: r.maskedSecretFields ?? [],
+			providersNeedingCredentials: r.maskedSecretFields ?? [],
 			warnings: r.warnings ?? []
 		};
 	}
@@ -379,7 +379,7 @@
 				{ label: 'Subtitle history', counts: r.counts.history }
 			],
 			skippedProviders: r.skippedProviders ?? [],
-			maskedSecretProviders: r.maskedSecretFields ?? [],
+			providersNeedingCredentials: r.maskedSecretFields ?? [],
 			warnings: r.warnings ?? []
 		};
 	}
@@ -1218,17 +1218,17 @@
 				</div>
 			{/if}
 
-			{#if report.maskedSecretProviders.length > 0}
+			{#if report.providersNeedingCredentials.length > 0}
 				<div class="border-t border-[#252936] pt-4">
 					<h3 class="flex items-center gap-2 text-sm font-semibold text-[#eef0f4]">
 						<AlertTriangle size={15} class="text-[#e5a00d]" />
-						<span>Providers with masked secrets ({report.maskedSecretProviders.length})</span>
+						<span>Providers needing credentials ({report.providersNeedingCredentials.length})</span>
 					</h3>
 					<p class="mt-1 text-[13px] text-[#8e96a6]">
 						Re-enter secret fields for these providers in Settings after migration.
 					</p>
 					<ul class="mt-2.5 divide-y divide-[#252936]/70 text-[13px]">
-						{#each report.maskedSecretProviders as mp (`${mp.kind}:${mp.name}:${mp.implementation}`)}
+						{#each report.providersNeedingCredentials as mp (`${mp.kind}:${mp.name}:${mp.implementation}`)}
 							<li class="flex flex-wrap items-baseline justify-between gap-2 py-2">
 								<span class="font-medium text-[#eef0f4]">
 									{mp.name} <span class="font-normal text-[#8e96a6]">({mp.kind}, {mp.implementation})</span>

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -468,20 +469,23 @@ func TestIdempotencyAndCoexistenceWithRadarrSonarrData(t *testing.T) {
 		t.Fatalf("seed tag: %v", err)
 	}
 
+	collisionTags := fmt.Sprintf("[%d]", existingTag.ID)
+
 	// Existing Radarr indexer with same name as Prowlarr's 'TrackerTorz' but different baseURL -> must NOT clobber!
 	if _, err := w.CreateIndexer(ctx, sqlc.CreateIndexerParams{
 		Kind: string(domain.IndexerKindNewznab), Name: "TrackerTorz", Enabled: 1, EnableRss: 1,
 		EnableAutomaticSearch: 1, EnableInteractiveSearch: 1, Priority: 10,
 		SettingsJson: `{"baseUrl":"https://radarr-existing.example","apiPath":"/api","apiKey":"keep-radarr-key","categories":[2000]}`,
-		TagsJson:     `[]`,
+		TagsJson:     collisionTags,
 	}); err != nil {
 		t.Fatalf("seed colliding indexer: %v", err)
 	}
 
-	// Existing proxy with same name 'HttpProxy' and different kind 'socks5' -> must NOT clobber!
+	// The colliding proxy serves the stored Radarr indexer, but must not replace
+	// either non-colliding source indexer's effective proxy.
 	if _, err := w.CreateIndexerProxy(ctx, sqlc.CreateIndexerProxyParams{
 		Kind: string(domain.IndexerProxyKindSOCKS5), Name: "HttpProxy",
-		SettingsJson: `{"host":"existing-socks","port":1080}`, TagsJson: `[]`,
+		SettingsJson: `{"host":"existing-socks","port":1080}`, TagsJson: collisionTags,
 	}); err != nil {
 		t.Fatalf("seed colliding proxy: %v", err)
 	}
@@ -511,6 +515,9 @@ func TestIdempotencyAndCoexistenceWithRadarrSonarrData(t *testing.T) {
 	idxs, err := st.ReadQueries().ListIndexers(ctx)
 	if err != nil {
 		t.Fatalf("ListIndexers: %v", err)
+	}
+	if len(idxs) != 3 {
+		t.Fatalf("expected the stored indexer and both route-compatible imports, got %d rows", len(idxs))
 	}
 	for _, ix := range idxs {
 		if ix.Name == "TrackerTorz" && !strings.Contains(ix.SettingsJson, "radarr-existing.example") {

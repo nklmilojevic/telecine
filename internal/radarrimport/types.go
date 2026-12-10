@@ -82,6 +82,9 @@ type Report struct {
 	SkippedProviders       []SkippedProvider          `json:"skippedProviders"`
 	MaskedSecretProviders  []MaskedCredentialProvider `json:"maskedSecretProviders"`
 	Warnings               []string                   `json:"warnings,omitempty"`
+
+	// UnresolvedSecretProviders lists only fields that need re-entry at the destination.
+	UnresolvedSecretProviders []MaskedCredentialProvider `json:"unresolvedSecretProviders"`
 }
 
 // ConfigXML holds fields extracted from Radarr's config.xml.
@@ -231,9 +234,9 @@ func FormatReportText(r Report) string {
 			fmt.Fprintf(&b, "  - [%s] %s (%s): %s\n", sp.Kind, sp.Name, sp.Implementation, sp.Reason)
 		}
 	}
-	if len(r.MaskedSecretProviders) > 0 {
-		b.WriteString("Providers with masked credentials (re-enter secrets in telecine):\n")
-		for _, mp := range r.MaskedSecretProviders {
+	if len(r.UnresolvedSecretProviders) > 0 {
+		b.WriteString("Providers needing credentials (re-enter secrets in Telecine):\n")
+		for _, mp := range r.UnresolvedSecretProviders {
 			fmt.Fprintf(&b, "  - [%s] %s (%s): fields=%s\n", mp.Kind, mp.Name, mp.Implementation, strings.Join(mp.MaskedFields, ", "))
 		}
 	}

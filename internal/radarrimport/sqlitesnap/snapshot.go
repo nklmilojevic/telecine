@@ -146,14 +146,14 @@ func readSQLiteWALHeader(f io.ReaderAt) (bool, error) {
 	return hdr[18] == 2 || hdr[19] == 2, nil
 }
 
-// CopyReaderToFileContext copies src to dstPath in bounded chunks while checking
+// CopyReaderToFileContext copies src to a new dstPath in bounded chunks while checking
 // ctx between reads so cancellation aborts promptly and releases any held lock.
 // Partial output is removed on error; Close errors are preserved on success.
 func CopyReaderToFileContext(ctx context.Context, src io.Reader, dstPath string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -201,11 +201,32 @@ func CopyReaderToFileContext(ctx context.Context, src io.Reader, dstPath string)
 	return nil
 }
 
-// RemoveStagedSQLiteFiles removes dstDBPath and any sibling -wal / -shm files.
-func RemoveStagedSQLiteFiles(dstDBPath string) {
-	_ = os.Remove(dstDBPath)
-	_ = os.Remove(dstDBPath + "-wal")
-	_ = os.Remove(dstDBPath + "-shm")
+func requireFreshDestination(path string) error {
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		candidate := path + suffix
+		if _, err := os.Lstat(candidate); err == nil {
+			return fmt.Errorf("snapshot destination %q: %w", candidate, os.ErrExist)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect snapshot destination %q: %w", candidate, err)
+		}
+	}
+	return nil
+}
+
+// A zero-length SHM is an uninitialized index. Offline staging verifies it
+// stays empty under the same SQLite lock used to copy the database and WAL.
+func offlineSHMInfo(path string) (os.FileInfo, error) {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stat target DB -shm: %w", err)
+	}
+	if !fi.Mode().IsRegular() || fi.Size() != 0 {
+		return nil, ErrLiveSHMAppeared
+	}
+	return fi, nil
 }
 
 func sameFileSnapshot(a, b os.FileInfo) bool {
@@ -228,11 +249,15 @@ func resolveSQLitePath(srcPath string) (string, error) {
 // the lock that no live -shm appeared and neither source file changed.
 //
 // If lock acquisition hits contention because a live WAL writer opened the DB
-// and created -shm concurrently, ErrLiveSHMAppeared is returned so callers can
+// and initialized -shm concurrently, ErrLiveSHMAppeared is returned so callers can
 // fall back to the live read-only path. Any partial destination files are
 // removed before returning an error.
 func StageOfflineWALFiles(ctx context.Context, absSrc, dstDBPath string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := requireFreshDestination(dstDBPath); err != nil {
 		return err
 	}
 
@@ -252,7 +277,7 @@ func StageOfflineWALFiles(ctx context.Context, absSrc, dstDBPath string) error {
 	dbFile, err := lockFn(absSrc)
 	if err != nil {
 		if errors.Is(err, ErrLockContended) {
-			if _, shmErr := os.Stat(shmPath); shmErr == nil {
+			if _, shmErr := offlineSHMInfo(shmPath); errors.Is(shmErr, ErrLiveSHMAppeared) {
 				return ErrLiveSHMAppeared
 			}
 		}
@@ -260,10 +285,9 @@ func StageOfflineWALFiles(ctx context.Context, absSrc, dstDBPath string) error {
 	}
 	defer func() { _ = dbFile.Close() }()
 
-	if _, shmErr := os.Stat(shmPath); shmErr == nil {
-		return ErrLiveSHMAppeared
-	} else if !errors.Is(shmErr, os.ErrNotExist) {
-		return fmt.Errorf("stat target DB -shm: %w", shmErr)
+	beforeSHM, err := offlineSHMInfo(shmPath)
+	if err != nil {
+		return err
 	}
 
 	isWAL, err := readSQLiteWALHeader(dbFile)
@@ -289,28 +313,33 @@ func StageOfflineWALFiles(ctx context.Context, absSrc, dstDBPath string) error {
 
 	// Stage directly at dstDBPath (and dstDBPath+"-wal") to avoid duplicating
 	// the entire database into a second temporary file via VACUUM INTO.
-	RemoveStagedSQLiteFiles(dstDBPath)
-	stagedOK := false
-	defer func() {
-		if !stagedOK {
-			RemoveStagedSQLiteFiles(dstDBPath)
-		}
-	}()
-
 	if err := CopyReaderToFileContext(ctx, io.NewSectionReader(dbFile, 0, beforeDB.Size()), dstDBPath); err != nil {
 		return fmt.Errorf("stage target DB: %w", err)
 	}
+	stagedOK := false
+	defer func() {
+		if !stagedOK {
+			_ = os.Remove(dstDBPath)
+		}
+	}()
 	if walFile != nil && beforeWAL.Size() > 0 {
-		if err := CopyReaderToFileContext(ctx, io.NewSectionReader(walFile, 0, beforeWAL.Size()), dstDBPath+"-wal"); err != nil {
+		dstWAL := dstDBPath + "-wal"
+		if err := CopyReaderToFileContext(ctx, io.NewSectionReader(walFile, 0, beforeWAL.Size()), dstWAL); err != nil {
 			return fmt.Errorf("stage target DB -wal: %w", err)
 		}
+		defer func() {
+			if !stagedOK {
+				_ = os.Remove(dstWAL)
+			}
+		}()
 	}
 
-	// Verify the source DB (and optional WAL) remained untouched and no -shm appeared under lock.
-	if _, shmErr := os.Stat(shmPath); shmErr == nil {
+	afterSHM, err := offlineSHMInfo(shmPath)
+	if err != nil {
+		return err
+	}
+	if (beforeSHM == nil) != (afterSHM == nil) || (beforeSHM != nil && !sameFileSnapshot(beforeSHM, afterSHM)) {
 		return ErrLiveSHMAppeared
-	} else if !errors.Is(shmErr, os.ErrNotExist) {
-		return fmt.Errorf("re-stat target DB -shm: %w", shmErr)
 	}
 	afterDB, err := os.Stat(absSrc)
 	if err != nil || !sameFileSnapshot(beforeDB, afterDB) || dbFile.moved() {
@@ -358,6 +387,21 @@ func OpenLiveReadOnly(absSrc string) (*sql.DB, *LiveROGuard, func(), error) {
 }
 
 func vacuumLiveReadOnlyNoCreate(ctx context.Context, absSrc, dstPath string) (err error, sidecarDisappeared bool) {
+	if err := requireFreshDestination(dstPath); err != nil {
+		return err, false
+	}
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return err, false
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(dstPath)
+		}
+	}()
+	if err := dst.Close(); err != nil {
+		return err, false
+	}
 	if err := ensureLiveROVFS(); err != nil {
 		return err, false
 	}
@@ -385,7 +429,7 @@ func vacuumLiveReadOnlyNoCreate(ctx context.Context, absSrc, dstPath string) (er
 		if guard.WasSidecarBlocked() {
 			return err, true
 		}
-		if _, shmErr := os.Stat(absSrc + "-shm"); errors.Is(shmErr, os.ErrNotExist) {
+		if _, shmErr := offlineSHMInfo(absSrc + "-shm"); shmErr == nil {
 			if isWAL, hdrErr := IsSQLiteWALHeader(absSrc); hdrErr == nil && isWAL {
 				return err, true
 			}
@@ -395,14 +439,17 @@ func vacuumLiveReadOnlyNoCreate(ctx context.Context, absSrc, dstPath string) (er
 	return nil, false
 }
 
-// HasLiveSHMOrProbe chooses the live read path when SHM is visible. If it
-// appears during a busy probe, a normal live WAL writer may now be readable.
+// HasLiveSHMOrProbe chooses the live read path when an initialized SHM is visible.
+// If it appears during a busy probe, a live WAL writer may now be readable.
 func HasLiveSHMOrProbe(ctx context.Context, absSrc string) (bool, error) {
 	shmPath := absSrc + "-shm"
-	if _, err := os.Stat(shmPath); err == nil {
-		return true, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("stat target DB -shm: %w", err)
+	if fi, err := offlineSHMInfo(shmPath); err != nil {
+		if errors.Is(err, ErrLiveSHMAppeared) {
+			return true, nil
+		}
+		return false, err
+	} else if fi != nil {
+		return false, nil // The offline path still requires the exclusive SQLite lock.
 	}
 
 	hooksMu.Lock()
@@ -413,7 +460,7 @@ func HasLiveSHMOrProbe(ctx context.Context, absSrc string) (bool, error) {
 	}
 	if err := ProbeNotExclusivelyLocked(ctx, absSrc); err != nil {
 		if IsSQLiteBusyOrLocked(err) {
-			if _, statErr := os.Stat(shmPath); statErr == nil {
+			if _, statErr := offlineSHMInfo(shmPath); errors.Is(statErr, ErrLiveSHMAppeared) {
 				return true, nil
 			}
 		}
@@ -426,13 +473,18 @@ func HasLiveSHMOrProbe(ctx context.Context, absSrc string) (bool, error) {
 // (and dstPath+"-wal" when staging an offline nonempty WAL) without mutating
 // srcPath or creating sidecars in its directory.
 //
-// For cleanly closed WAL databases without -shm, it acquires a source file lock
+// For offline WAL databases with absent or empty -shm, it acquires a source file lock
 // and stages directly to dstPath (letting callers recover any copied WAL when
 // opening the private copy). For live WAL databases (with -shm) or rollback-journal
 // databases, it runs VACUUM INTO via a read-only VFS that refuses source sidecar
 // creation, retrying via locked offline staging if the last writer closed mid-open.
 func SnapshotConsistent(ctx context.Context, srcPath, dstPath string) error {
 	absSrc, err := resolveSQLitePath(srcPath)
+	if err != nil {
+		return err
+	}
+
+	dstPath, err = filepath.Abs(dstPath)
 	if err != nil {
 		return err
 	}
@@ -469,7 +521,6 @@ func SnapshotConsistent(ctx context.Context, srcPath, dstPath string) error {
 		if liveErr == nil {
 			return nil
 		}
-		RemoveStagedSQLiteFiles(dstPath)
 		lastErr = liveErr
 		if sidecarDisappeared && attempt+1 < maxAttempts {
 			continue
