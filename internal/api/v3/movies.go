@@ -542,7 +542,10 @@ func (s *Server) handleUpdateMovie(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if shouldMove {
-		s.moveMovieDirIfPresent(ctx, existing.Path, saved)
+		if err := s.moveMovieDirIfPresent(ctx, existing.Path, saved); err != nil {
+			s.writeMovieMutationError(w, err, res)
+			return
+		}
 	}
 
 	hydrated, err := s.hydrateMovieResource(ctx, *saved, nil)
@@ -553,26 +556,26 @@ func (s *Server) handleUpdateMovie(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, hydrated)
 }
 
-func (s *Server) moveMovieDirIfPresent(ctx context.Context, oldPath string, saved *domain.Movie) {
+func (s *Server) moveMovieDirIfPresent(ctx context.Context, oldPath string, saved *domain.Movie) error {
 	resolvedOld, resolvedNew, err := s.library.ValidateMovieMove(ctx, oldPath, saved.Path)
 	if err != nil {
-		return
+		return fmt.Errorf("movie %d was updated but its move could not be revalidated: %w", saved.ID, err)
 	}
 	if _, err := os.Stat(resolvedOld); err != nil {
-		return
+		return nil
 	}
 	if _, err := os.Stat(resolvedNew); err == nil {
-		return
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(resolvedNew), 0o750); err != nil {
-		return
+		return nil
 	}
 	if err := os.Rename(resolvedOld, resolvedNew); err != nil {
-		return
+		return nil
 	}
 	mf, err := s.store.ReadQueries().GetMovieFileByMovieID(ctx, saved.ID)
 	if err != nil {
-		return
+		return nil
 	}
 	newFilePath := filepath.Join(resolvedNew, mf.RelativePath)
 	_, _ = s.store.WriteQueries().UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
@@ -589,6 +592,7 @@ func (s *Server) moveMovieDirIfPresent(ctx context.Context, oldPath string, save
 		IndexerFlags:     mf.IndexerFlags,
 		MediaInfoJson:    mf.MediaInfoJson,
 	})
+	return nil
 }
 
 func (s *Server) handleDeleteMovie(w http.ResponseWriter, r *http.Request) {
@@ -709,17 +713,19 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		}
 
 		shouldMove := moveFiles && existing.Path != "" && updated.Path != "" && filepath.Clean(existing.Path) != filepath.Clean(updated.Path)
-		if shouldMove {
-			if _, _, err := s.library.ValidateMovieMove(ctx, existing.Path, updated.Path); err != nil {
-				s.writeMovieMutationError(w, err, MovieResource{
-					ID:               updated.ID,
-					TMDBID:           updated.TMDBID,
-					QualityProfileID: updated.QualityProfileID,
-					RootFolderPath:   updated.RootFolderPath,
-					Path:             updated.Path,
-				})
-				return
-			}
+		err = s.library.ValidateMovieUpdate(ctx, updated)
+		if err == nil && shouldMove {
+			_, _, err = s.library.ValidateMovieMove(ctx, existing.Path, updated.Path)
+		}
+		if err != nil {
+			s.writeMovieMutationError(w, err, MovieResource{
+				ID:               updated.ID,
+				TMDBID:           updated.TMDBID,
+				QualityProfileID: updated.QualityProfileID,
+				RootFolderPath:   updated.RootFolderPath,
+				Path:             updated.Path,
+			})
+			return
 		}
 
 		planned = append(planned, plannedEditorUpdate{
@@ -731,6 +737,9 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 
 	for _, item := range planned {
 		saved, err := s.library.UpdateMovie(ctx, item.updated)
+		if err == nil && item.shouldMove {
+			err = s.moveMovieDirIfPresent(ctx, item.existingPath, saved)
+		}
 		if err != nil {
 			s.writeMovieMutationError(w, err, MovieResource{
 				ID:               item.updated.ID,
@@ -740,9 +749,6 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 				Path:             item.updated.Path,
 			})
 			return
-		}
-		if item.shouldMove {
-			s.moveMovieDirIfPresent(ctx, item.existingPath, saved)
 		}
 
 		hydrated, err := s.hydrateMovieResource(ctx, *saved, &state)

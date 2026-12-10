@@ -14,9 +14,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1940,6 +1942,20 @@ func TestHistoryPaginationSlicesBeforeHydration(t *testing.T) {
 	}
 }
 
+func requireTestSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	err := os.Symlink(target, link)
+	if err == nil {
+		return
+	}
+	const windowsPrivilegeNotHeld = syscall.Errno(1314)
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) ||
+		(runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld)) {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	t.Fatalf("create symlink %q: %v", link, err)
+}
+
 func TestMoveFilesRejectsSymlinkedDestinationParent(t *testing.T) {
 	h := newAPITestHarness(t)
 	ctx := context.Background()
@@ -1985,9 +2001,7 @@ func TestMoveFilesRejectsSymlinkedDestinationParent(t *testing.T) {
 		t.Fatalf("mkdir outsideDir: %v", err)
 	}
 	symlinkParent := filepath.Join(h.rootDir, "symlink-parent")
-	if err := os.Symlink(outsideDir, symlinkParent); err != nil {
-		t.Fatalf("Symlink: %v", err)
-	}
+	requireTestSymlink(t, outsideDir, symlinkParent)
 
 	escapedDest := filepath.Join(symlinkParent, "Inception (2010)")
 	movie.Path = escapedDest
@@ -2003,14 +2017,18 @@ func TestMoveFilesRejectsSymlinkedDestinationParent(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outsideDir, "Inception (2010)")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no directory created/moved inside %q, stat err=%v", outsideDir, err)
 	}
+}
 
-	// Also verify moveMovieDirIfPresent refuses an out-of-root oldPath directly.
-	validDest := filepath.Join(h.rootDir, "Inception Safe (2010)")
-	outsideOld := filepath.Join(outsideDir, "Preexisting")
-	if err := os.MkdirAll(outsideOld, 0o750); err != nil {
+func TestMoveMovieDirIfPresentReturnsRevalidationError(t *testing.T) {
+	h := newAPITestHarness(t)
+	if _, err := h.stRootFolder(t); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.moveMovieDirIfPresent(ctx, outsideOld, &domain.Movie{ID: movie.ID, Path: validDest})
+	validDest := filepath.Join(h.rootDir, "Inception (2010)")
+	outsideOld := t.TempDir()
+	if err := h.srv.moveMovieDirIfPresent(context.Background(), outsideOld, &domain.Movie{ID: 1, Path: validDest}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("move revalidation = %v, want ErrPathOutsideAllowedRoot", err)
+	}
 	if _, err := os.Stat(outsideOld); err != nil {
 		t.Fatalf("expected outsideOld untouched: %v", err)
 	}

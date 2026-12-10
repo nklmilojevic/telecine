@@ -521,7 +521,7 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 	}
 	defer unlock()
 
-	configuredRoots, err := knownRootFolders(ctx, s.store, "")
+	configuredRoots, err := configuredRootFolders(ctx, s.store)
 	if err != nil {
 		return nil, err
 	}
@@ -1248,16 +1248,16 @@ func (s *SeriesService) hydrateSeries(ctx context.Context, row sqlc.Series) (*do
 }
 
 func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain.Series) error {
-	candidateRoots, err := knownRootFolders(ctx, s.store, series.RootFolderPath)
+	allowedRoots, protectedRoots, err := deletionRootFolders(ctx, s.store, series.RootFolderPath)
 	if err != nil {
 		return err
 	}
-	if len(candidateRoots) == 0 {
+	if len(allowedRoots) == 0 {
 		return fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
 	}
 
 	if strings.TrimSpace(series.Path) == "" {
-		return validateMoviePathInRoots(candidateRoots, series.Path)
+		return validateMoviePathInRoots(allowedRoots, series.Path)
 	}
 	if hasDotDot(series.Path) {
 		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, series.Path)
@@ -1265,7 +1265,7 @@ func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain
 	cleanSeriesPath := filepath.Clean(series.Path)
 	linfo, lerr := os.Lstat(cleanSeriesPath)
 	if errors.Is(lerr, os.ErrNotExist) {
-		if err := validateMoviePathInRoots(candidateRoots, series.Path); err != nil {
+		if err := validateMoviePathInRoots(allowedRoots, series.Path); err != nil {
 			return err
 		}
 		return nil
@@ -1274,7 +1274,7 @@ func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain
 		return fmt.Errorf("lstat %q: %w", series.Path, lerr)
 	}
 
-	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(candidateRoots, series.Path)
+	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(allowedRoots, series.Path)
 	if err != nil {
 		return err
 	}
@@ -1284,7 +1284,7 @@ func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain
 	if resolvedTarget == matchedBase {
 		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
-	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, candidateRoots); err != nil {
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, protectedRoots); err != nil {
 		return err
 	}
 	return os.RemoveAll(resolvedTarget)
@@ -1306,11 +1306,11 @@ func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc
 		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
 	}
 
-	candidateRoots, err := knownRootFolders(ctx, s.store, series.RootFolderPath)
+	allowedRoots, protectedRoots, err := deletionRootFolders(ctx, s.store, series.RootFolderPath)
 	if err != nil {
 		return err
 	}
-	if len(candidateRoots) == 0 {
+	if len(allowedRoots) == 0 {
 		return fmt.Errorf("%w: cannot delete episode file without a validated root folder", ErrInvalidRootFolder)
 	}
 
@@ -1328,7 +1328,7 @@ func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc
 		if seriesLerr == nil && seriesLinfo.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: refusing to delete episode file under symlinked series path %q", importer.ErrPathTraversal, series.Path)
 		}
-		if err := validateMoviePathInRoots(candidateRoots, cleanSeriesPath); err != nil {
+		if err := validateMoviePathInRoots(allowedRoots, cleanSeriesPath); err != nil {
 			return err
 		}
 	}
@@ -1339,7 +1339,7 @@ func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc
 	}
 	linfo, lerr := os.Lstat(cleanTarget)
 	if errors.Is(lerr, os.ErrNotExist) {
-		if err := validateMoviePathInRoots(candidateRoots, cleanTarget); err != nil {
+		if err := validateMoviePathInRoots(allowedRoots, cleanTarget); err != nil {
 			return err
 		}
 		if hasSeriesPath {
@@ -1353,7 +1353,7 @@ func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc
 		return fmt.Errorf("lstat %q: %w", targetPath, lerr)
 	}
 
-	resolvedTarget, matchedRoot, err := importer.EnsureContainedInAny(candidateRoots, cleanTarget)
+	resolvedTarget, matchedRoot, err := importer.EnsureContainedInAny(allowedRoots, cleanTarget)
 	if err != nil {
 		return err
 	}
@@ -1363,7 +1363,7 @@ func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc
 	if resolvedTarget == matchedRoot {
 		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
-	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, candidateRoots); err != nil {
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, protectedRoots); err != nil {
 		return err
 	}
 	if hasSeriesPath {

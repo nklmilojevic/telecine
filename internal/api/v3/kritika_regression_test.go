@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -202,9 +204,7 @@ func TestUpdateMovieAndEditorRejectSymlinkLeafMove(t *testing.T) {
 
 	// Movie directory itself is a symlink pointing to the in-root sibling movie directory.
 	symlinkMovieDir := filepath.Join(h.rootDir, "Inception (2010)")
-	if err := os.Symlink(siblingDir, symlinkMovieDir); err != nil {
-		t.Fatal(err)
-	}
+	requireTestSymlink(t, siblingDir, symlinkMovieDir)
 
 	nowStr := h.now.Format(time.RFC3339Nano)
 	for _, rf := range []string{h.rootDir, secondRoot} {
@@ -325,13 +325,72 @@ func TestUpdateMovieAndEditorRejectSymlinkLeafMove(t *testing.T) {
 
 	// Validated parent-directory alias (real movie directory inside a symlinked parent dir) must still be allowed.
 	parentAlias := filepath.Join(h.tempDir, "movies-alias")
-	if err := os.Symlink(h.rootDir, parentAlias); err != nil {
-		t.Fatal(err)
-	}
+	requireTestSymlink(t, h.rootDir, parentAlias)
 	aliasedSiblingPath := filepath.Join(parentAlias, "Interstellar (2014)")
 	movedSiblingDest := filepath.Join(secondRoot, "Interstellar (2014)")
 	if _, _, err := h.srv.library.ValidateMovieMove(ctx, aliasedSiblingPath, movedSiblingDest); err != nil {
 		t.Fatalf("expected validated parent-directory alias move to succeed, got %v", err)
+	}
+}
+
+func TestMovieEditorPreflightsPendingImportCleanup(t *testing.T) {
+	h := newAPITestHarness(t)
+	ctx := context.Background()
+	if _, err := h.stRootFolder(t); err != nil {
+		t.Fatal(err)
+	}
+	destinationRoot := t.TempDir()
+	now := h.now.Format(time.RFC3339Nano)
+	if _, err := h.store.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path: destinationRoot, Accessible: 1, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := h.store.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD-1080p", Cutoff: 7, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(tmdbID int) *domain.Movie {
+		t.Helper()
+		movie, err := h.srv.library.AddMovie(ctx, library.AddMovieRequest{
+			TMDBID: tmdbID, QualityProfileID: profile.ID, RootFolderPath: h.rootDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return movie
+	}
+	first, pending := add(27205), add(157336)
+	if _, err := h.store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       fmt.Sprintf("importer:pending_cleanup:movie:%d", pending.ID),
+		ValueJson: `[{"id":"pending-move-source","kind":"source"}]`,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, moveFiles := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moveFiles=%t", moveFiles), func(t *testing.T) {
+			rec := h.doRaw(t, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{
+				MovieIDs:       []int64{first.ID, pending.ID},
+				RootFolderPath: &destinationRoot,
+				MoveFiles:      &moveFiles,
+			}, true)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "retry pending import cleanup") {
+				t.Fatalf("movie editor response = %d %s, want pending-cleanup validation error", rec.Code, rec.Body.String())
+			}
+			for _, want := range []*domain.Movie{first, pending} {
+				got, err := h.srv.library.GetMovie(ctx, want.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Path != want.Path || got.RootFolderPath != want.RootFolderPath {
+					t.Fatalf("editor changed movie %d to path %q, root %q", got.ID, got.Path, got.RootFolderPath)
+				}
+			}
+		})
 	}
 }
 

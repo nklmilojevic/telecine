@@ -754,6 +754,22 @@ func TestDeleteMovieProtectsNestedConfiguredRoots(t *testing.T) {
 	if _, err := os.Stat(grandchildSentinel); err != nil {
 		t.Fatalf("grandchild root contents were deleted: %v", err)
 	}
+
+	t.Run("stored root is protected after unconfiguring it", func(t *testing.T) {
+		root, err := st.ReadQueries().GetRootFolderByPath(ctx, childRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.WriteQueries().DeleteRootFolder(ctx, root.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.DeleteMovie(ctx, movieEqualChild.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+			t.Fatalf("DeleteMovie targeting stored root = %v, want ErrPathOutsideAllowedRoot", err)
+		}
+		if _, err := os.Stat(childSentinel); err != nil {
+			t.Fatalf("stored root contents were not preserved: %v", err)
+		}
+	})
 }
 
 func TestUpdateMovieAndValidateMoveRejectSymlinkedDestinationParent(t *testing.T) {
@@ -876,6 +892,22 @@ func TestUpdateMovieAndValidateMoveRejectSymlinkedDestinationParent(t *testing.T
 	if want := filepath.Join(realRoot, filepath.Base(validDest)); updated.Path != want {
 		t.Fatalf("UpdateMovie stored %q, want resolved in-root path %q", updated.Path, want)
 	}
+
+	t.Run("external symlink leaf is not a media path", func(t *testing.T) {
+		leaf := filepath.Join(outsideDir, "movie-alias")
+		if err := os.Symlink(oldMovieDir, leaf); err != nil {
+			t.Fatal(err)
+		}
+		update := *updated
+		update.Path = leaf
+		if _, err := svc.UpdateMovie(ctx, update); !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("UpdateMovie with external symlink leaf = %v, want ErrPathTraversal", err)
+		}
+		current, err := svc.GetMovie(ctx, updated.ID)
+		if err != nil || current.Path != updated.Path {
+			t.Fatalf("rejected update did not preserve the stored path: %+v, %v", current, err)
+		}
+	})
 }
 
 func TestDeleteAndUpdateMovieRejectCaseInsensitiveNestedRoot(t *testing.T) {
@@ -1659,6 +1691,53 @@ func TestDeleteMovieRefusesInRootSymlinkLeaf(t *testing.T) {
 	}
 	if _, err := os.Lstat(symlinkMoviePath); err != nil {
 		t.Fatalf("symlink leaf unexpectedly removed: %v", err)
+	}
+}
+
+type movieRefreshProvider struct {
+	metadata.Provider
+	lookup func() (*domain.Movie, error)
+}
+
+func (p movieRefreshProvider) LookupTMDB(context.Context, int) (*domain.Movie, error) {
+	return p.lookup()
+}
+
+func TestRefreshMoviePreservesPathEditedDuringMetadataLookup(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, root, profile, _, _ := setupLibraryFixture(t)
+	movie, err := svc.AddMovie(ctx, library.AddMovieRequest{TMDBID: 603, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRoot := filepath.Join(root, "new-library")
+	if err := os.MkdirAll(newRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	updated := *movie
+	updated.RootFolderPath = newRoot
+	updated.Path = filepath.Join(newRoot, filepath.Base(movie.Path))
+	fresh := *movie
+	fresh.Overview = "Refreshed movie overview"
+	refresher, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+		Provider: movieRefreshProvider{lookup: func() (*domain.Movie, error) {
+			if _, err := svc.UpdateMovie(ctx, updated); err != nil {
+				return nil, err
+			}
+			return &fresh, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := refresher.RefreshMovie(ctx, movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.Path != updated.Path || refreshed.RootFolderPath != updated.RootFolderPath || refreshed.Overview != fresh.Overview {
+		t.Fatalf("refresh did not preserve the edited location and apply metadata: %+v", refreshed)
 	}
 }
 

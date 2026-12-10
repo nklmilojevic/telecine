@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -377,57 +378,13 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 	if movie.ID <= 0 {
 		return nil, ErrMovieNotFound
 	}
-	if movie.MinimumAvailability != "" && !movie.MinimumAvailability.Valid() {
-		return nil, fmt.Errorf("invalid minimum_availability %q", movie.MinimumAvailability)
-	}
 	unlock, err := importer.LockMovie(ctx, s.store, movie.ID)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 
-	if strings.TrimSpace(movie.RootFolderPath) != "" {
-		cleanedRoot, err := validateRootFolderPath(movie.RootFolderPath)
-		if err != nil {
-			return nil, err
-		}
-		movie.RootFolderPath = cleanedRoot
-		if strings.TrimSpace(movie.Path) != "" {
-			if movie.Path, err = validatedMediaPath([]string{cleanedRoot}, movie.Path); err != nil {
-				return nil, err
-			}
-		}
-	} else if strings.TrimSpace(movie.Path) != "" {
-		if hasDotDot(movie.Path) {
-			return nil, fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
-		}
-		cleanedPath := filepath.Clean(movie.Path)
-		if !filepath.IsAbs(cleanedPath) {
-			return nil, fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, movie.Path)
-		}
-		movie.Path = cleanedPath
-	}
-
-	if strings.TrimSpace(movie.Path) != "" {
-		configuredRoots, err := knownRootFolders(ctx, s.store, "")
-		if err != nil {
-			return nil, err
-		}
-		if len(configuredRoots) > 0 {
-			if movie.Path, err = validatedMediaPath(configuredRoots, movie.Path); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	current, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrMovieNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get movie %d before update: %w", movie.ID, err)
-	}
-	if err := s.checkMovieImportCleanupBeforePathChange(ctx, movie.ID, current.Path, movie.Path); err != nil {
+	if err := s.validateMovieUpdate(ctx, &movie); err != nil {
 		return nil, err
 	}
 
@@ -460,6 +417,60 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 	}
 
 	return s.GetMovie(ctx, movie.ID)
+}
+
+// ValidateMovieUpdate checks the movie path and pending cleanup without writing the record.
+// UpdateMovie repeats these checks under the movie lock.
+func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie) error {
+	return s.validateMovieUpdate(ctx, &movie)
+}
+
+func (s *Service) validateMovieUpdate(ctx context.Context, movie *domain.Movie) error {
+	if movie.MinimumAvailability != "" && !movie.MinimumAvailability.Valid() {
+		return fmt.Errorf("invalid minimum_availability %q", movie.MinimumAvailability)
+	}
+	if strings.TrimSpace(movie.RootFolderPath) != "" {
+		cleanedRoot, err := validateRootFolderPath(movie.RootFolderPath)
+		if err != nil {
+			return err
+		}
+		movie.RootFolderPath = cleanedRoot
+		if strings.TrimSpace(movie.Path) != "" {
+			if movie.Path, err = validatedMediaPath([]string{cleanedRoot}, movie.Path); err != nil {
+				return err
+			}
+		}
+	} else if strings.TrimSpace(movie.Path) != "" {
+		if hasDotDot(movie.Path) {
+			return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
+		}
+		cleanedPath := filepath.Clean(movie.Path)
+		if !filepath.IsAbs(cleanedPath) {
+			return fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, movie.Path)
+		}
+		movie.Path = cleanedPath
+	}
+
+	if strings.TrimSpace(movie.Path) != "" {
+		configuredRoots, err := configuredRootFolders(ctx, s.store)
+		if err != nil {
+			return err
+		}
+		if len(configuredRoots) > 0 {
+			if movie.Path, err = validatedMediaPath(configuredRoots, movie.Path); err != nil {
+				return err
+			}
+		}
+	}
+
+	current, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrMovieNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("get movie %d before update: %w", movie.ID, err)
+	}
+	return s.checkMovieImportCleanupBeforePathChange(ctx, movie.ID, current.Path, movie.Path)
 }
 
 func (s *Service) checkMovieImportCleanupBeforePathChange(ctx context.Context, movieID int64, oldPath, newPath string) error {
@@ -570,10 +581,18 @@ func (s *Service) RefreshMovie(ctx context.Context, id int64) (*domain.Movie, er
 	altTitles := dedupeAltTitles(fresh.AlternateTitles)
 
 	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		params, perr := toUpdateMovieParams(updated)
-		if perr != nil {
-			return perr
+		current, err := q.GetMovie(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMovieNotFound
 		}
+		if err != nil {
+			return fmt.Errorf("load movie %d for refresh: %w", id, err)
+		}
+		params, err := toUpdateMovieParams(updated)
+		if err != nil {
+			return err
+		}
+		params.Path, params.RootFolderPath = current.Path, current.RootFolderPath
 		if _, err := q.UpdateMovie(ctx, params); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrMovieNotFound
@@ -611,21 +630,34 @@ func (s *Service) resolveMoviePath(rootFolder, explicitPath string, movie domain
 	return joined, nil
 }
 
-func knownRootFolders(ctx context.Context, st *store.Store, fallbackRoot string) ([]string, error) {
+func configuredRootFolders(ctx context.Context, st *store.Store) ([]string, error) {
 	roots, err := st.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list root folders: %w", err)
 	}
-	var candidateRoots []string
+	var paths []string
 	for _, rf := range roots {
 		if strings.TrimSpace(rf.Path) != "" {
-			candidateRoots = append(candidateRoots, rf.Path)
+			paths = append(paths, rf.Path)
 		}
 	}
-	if len(candidateRoots) == 0 && strings.TrimSpace(fallbackRoot) != "" {
-		candidateRoots = append(candidateRoots, fallbackRoot)
+	return paths, nil
+}
+
+// The stored root stays protected even when only configured roots may authorize deletion.
+func deletionRootFolders(ctx context.Context, st *store.Store, storedRoot string) (allowed, protected []string, err error) {
+	configured, err := configuredRootFolders(ctx, st)
+	if err != nil {
+		return nil, nil, err
 	}
-	return candidateRoots, nil
+	if strings.TrimSpace(storedRoot) == "" || slices.Contains(configured, storedRoot) {
+		return configured, configured, nil
+	}
+	if len(configured) == 0 {
+		fallback := []string{storedRoot}
+		return fallback, fallback, nil
+	}
+	return configured, append(configured, storedRoot), nil
 }
 
 // ValidateMovieMove resolves symlinks (including missing destination tails) on both oldPath
@@ -657,7 +689,7 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 		return "", "", fmt.Errorf("lstat source movie directory %q: %w", oldPath, lerr)
 	}
 
-	candidateRoots, err := knownRootFolders(ctx, s.store, "")
+	candidateRoots, err := configuredRootFolders(ctx, s.store)
 	if err != nil {
 		return "", "", err
 	}
@@ -705,18 +737,18 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 }
 
 func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
-	candidateRoots, err := knownRootFolders(ctx, s.store, movie.RootFolderPath)
+	allowedRoots, protectedRoots, err := deletionRootFolders(ctx, s.store, movie.RootFolderPath)
 	if err != nil {
 		return err
 	}
-	if len(candidateRoots) == 0 {
+	if len(allowedRoots) == 0 {
 		return fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
 	}
 
 	// If the movie directory does not exist on disk, still reject unsafe paths
 	// while avoiding unnecessary I/O failures on already-removed folders.
 	if strings.TrimSpace(movie.Path) == "" {
-		return validateMoviePathInRoots(candidateRoots, movie.Path)
+		return validateMoviePathInRoots(allowedRoots, movie.Path)
 	}
 	if hasDotDot(movie.Path) {
 		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
@@ -724,7 +756,7 @@ func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) 
 	cleanMoviePath := filepath.Clean(movie.Path)
 	linfo, lerr := os.Lstat(cleanMoviePath)
 	if errors.Is(lerr, os.ErrNotExist) {
-		if err := validateMoviePathInRoots(candidateRoots, movie.Path); err != nil {
+		if err := validateMoviePathInRoots(allowedRoots, movie.Path); err != nil {
 			return err
 		}
 		return nil
@@ -733,7 +765,7 @@ func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) 
 		return fmt.Errorf("lstat %q: %w", movie.Path, lerr)
 	}
 
-	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(candidateRoots, movie.Path)
+	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(allowedRoots, movie.Path)
 	if err != nil {
 		return err
 	}
@@ -743,7 +775,7 @@ func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) 
 	if resolvedTarget == matchedBase {
 		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
-	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, candidateRoots); err != nil {
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, protectedRoots); err != nil {
 		return err
 	}
 	return os.RemoveAll(resolvedTarget)
@@ -824,6 +856,16 @@ func validatedMediaPath(roots []string, targetPath string) (string, error) {
 	}
 
 	if len(existingRoots) > 0 {
+		info, err := os.Lstat(cleanTarget)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if lastErr != nil {
+				return "", lastErr
+			}
+			return "", fmt.Errorf("%w: refusing to canonicalize symlink media path %q", importer.ErrPathTraversal, targetPath)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("lstat media path %q: %w", targetPath, err)
+		}
 		resolvedTarget, matchedBase, cerr := importer.EnsureContainedInAny(existingRoots, cleanTarget)
 		if cerr == nil {
 			if resolvedTarget == matchedBase {
