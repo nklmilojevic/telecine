@@ -425,3 +425,226 @@ func TestParseMagnet(t *testing.T) {
 		}
 	})
 }
+
+func TestParseTorrentV1SingleFile_RejectsUnsafeInfoName(t *testing.T) {
+	badNames := []string{
+		"../evil",
+		"a/b",
+		`a\b`,
+		"..",
+		".",
+	}
+
+	for _, badName := range badNames {
+		t.Run(badName, func(t *testing.T) {
+			infoRaw, err := indexer.EncodeBencode(map[string]any{
+				"length":       int64(1024),
+				"name":         badName,
+				"piece length": int64(16384),
+				"pieces":       bytes.Repeat([]byte{0x01}, 20),
+			})
+			if err != nil {
+				t.Fatalf("encode info: %v", err)
+			}
+			torrentBytes, err := indexer.EncodeBencode(map[string]any{
+				"info": indexer.BencodeRaw(infoRaw),
+			})
+			if err != nil {
+				t.Fatalf("encode torrent: %v", err)
+			}
+
+			if _, err := indexer.ParseTorrent(torrentBytes); !errors.Is(err, indexer.ErrInvalidTorrent) {
+				t.Fatalf("expected ErrInvalidTorrent for info.name=%q, got %v", badName, err)
+			}
+		})
+	}
+
+	t.Run("valid name.utf-8 with invalid fallback name is rejected", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"length":       int64(1024),
+			"name":         "../evil.mkv",
+			"name.utf-8":   "safe-movie.mkv",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0x01}, 20),
+		})
+		if err != nil {
+			t.Fatalf("encode info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode torrent: %v", err)
+		}
+		if _, err := indexer.ParseTorrent(torrentBytes); !errors.Is(err, indexer.ErrInvalidTorrent) {
+			t.Fatalf("expected ErrInvalidTorrent when fallback name is invalid, got %v", err)
+		}
+	})
+
+	t.Run("valid name.utf-8 and valid fallback name returns preferred name.utf-8", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"length":       int64(1024),
+			"name":         "fallback.mkv",
+			"name.utf-8":   "preferred-utf8.mkv",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0x01}, 20),
+		})
+		if err != nil {
+			t.Fatalf("encode info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode torrent: %v", err)
+		}
+		meta, err := indexer.ParseTorrent(torrentBytes)
+		if err != nil {
+			t.Fatalf("ParseTorrent failed: %v", err)
+		}
+		if meta.Name != "preferred-utf8.mkv" {
+			t.Fatalf("meta.Name = %q, want %q", meta.Name, "preferred-utf8.mkv")
+		}
+	})
+
+	t.Run("valid path.utf-8 with invalid fallback path is rejected", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"name":         "bundle",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0x01}, 20),
+			"files": []any{
+				map[string]any{
+					"length":     int64(1024),
+					"path":       []string{"..", "evil.mkv"},
+					"path.utf-8": []string{"safe", "movie.mkv"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("encode info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode torrent: %v", err)
+		}
+		if _, err := indexer.ParseTorrent(torrentBytes); !errors.Is(err, indexer.ErrInvalidTorrent) {
+			t.Fatalf("expected ErrInvalidTorrent when fallback path is invalid, got %v", err)
+		}
+	})
+}
+
+func TestParseTorrentHybrid_ValidatesV1FilesAlongsideV2Tree(t *testing.T) {
+	piecesRoot := bytes.Repeat([]byte{0x22}, 32)
+	validV2Tree := map[string]any{
+		"Movie.2025": map[string]any{
+			"Movie.2025.mkv": map[string]any{
+				"": map[string]any{
+					"length":      int64(4096),
+					"pieces root": piecesRoot,
+				},
+			},
+		},
+	}
+
+	t.Run("rejects hybrid torrent with invalid v1 path alongside valid v2 tree", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"file tree": validV2Tree,
+			"files": []any{
+				map[string]any{
+					"length": int64(4096),
+					"path":   []string{"..", "evil.mkv"},
+				},
+			},
+			"meta version": int64(2),
+			"name":         "Movie.2025",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0xab}, 20),
+		})
+		if err != nil {
+			t.Fatalf("encode hybrid info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode hybrid torrent: %v", err)
+		}
+
+		if _, err := indexer.ParseTorrent(torrentBytes); !errors.Is(err, indexer.ErrInvalidTorrent) {
+			t.Fatalf("expected ErrInvalidTorrent for hybrid torrent with invalid v1 path, got %v", err)
+		}
+	})
+
+	t.Run("rejects hybrid torrent with invalid v1 fallback path alongside valid path.utf-8 and v2 tree", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"file tree": validV2Tree,
+			"files": []any{
+				map[string]any{
+					"length":     int64(4096),
+					"path":       []string{"..", "evil.mkv"},
+					"path.utf-8": []string{"Movie.2025.mkv"},
+				},
+			},
+			"meta version": int64(2),
+			"name":         "Movie.2025",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0xab}, 20),
+		})
+		if err != nil {
+			t.Fatalf("encode hybrid info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode hybrid torrent: %v", err)
+		}
+
+		if _, err := indexer.ParseTorrent(torrentBytes); !errors.Is(err, indexer.ErrInvalidTorrent) {
+			t.Fatalf("expected ErrInvalidTorrent for hybrid torrent with invalid v1 fallback path, got %v", err)
+		}
+	})
+
+	t.Run("accepts valid multi-file hybrid torrent and reports v2 tree files and total", func(t *testing.T) {
+		infoRaw, err := indexer.EncodeBencode(map[string]any{
+			"file tree": validV2Tree,
+			"files": []any{
+				map[string]any{
+					"length": int64(4096),
+					"path":   []string{"Movie.2025.mkv"},
+				},
+				map[string]any{
+					"attr":   "p",
+					"length": int64(12288),
+					"path":   []string{".pad", "12288"},
+				},
+			},
+			"meta version": int64(2),
+			"name":         "Movie.2025",
+			"piece length": int64(16384),
+			"pieces":       bytes.Repeat([]byte{0xab}, 20),
+		})
+		if err != nil {
+			t.Fatalf("encode hybrid info: %v", err)
+		}
+		torrentBytes, err := indexer.EncodeBencode(map[string]any{
+			"info": indexer.BencodeRaw(infoRaw),
+		})
+		if err != nil {
+			t.Fatalf("encode hybrid torrent: %v", err)
+		}
+
+		meta, err := indexer.ParseTorrent(torrentBytes)
+		if err != nil {
+			t.Fatalf("ParseTorrent valid hybrid failed: %v", err)
+		}
+		if meta.TotalSize != 4096 {
+			t.Fatalf("expected v2 TotalSize=4096, got %d", meta.TotalSize)
+		}
+		if len(meta.Files) != 1 || meta.Files[0].Path != "Movie.2025/Movie.2025.mkv" || meta.Files[0].Length != 4096 {
+			t.Fatalf("expected v2 file tree entry, got %#v", meta.Files)
+		}
+	})
+}

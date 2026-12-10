@@ -99,9 +99,8 @@ func NewProxyHTTPClient(proxy *domain.IndexerProxyConfig, baseTimeout time.Durat
 		if err != nil {
 			return nil, fmt.Errorf("invalid http proxy URL: %s", redactor.RedactString(err.Error()))
 		}
-		transport := &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
-		}
+		transport := cloneDefaultTransport()
+		transport.Proxy = http.ProxyURL(proxyURL)
 		return &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
@@ -115,9 +114,9 @@ func NewProxyHTTPClient(proxy *domain.IndexerProxyConfig, baseTimeout time.Durat
 			timeout:   timeout,
 			redact:    redactor.RedactString,
 		}
-		transport := &http.Transport{
-			DialContext: dialer.DialContext,
-		}
+		transport := cloneDefaultTransport()
+		transport.Proxy = nil
+		transport.DialContext = dialer.DialContext
 		return &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
@@ -145,6 +144,19 @@ func NewProxyHTTPClient(proxy *domain.IndexerProxyConfig, baseTimeout time.Durat
 
 	default:
 		return nil, fmt.Errorf("unsupported indexer proxy kind %q", proxy.Kind)
+	}
+}
+
+func cloneDefaultTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		return dt.Clone()
+	}
+	return &http.Transport{
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
 }
 

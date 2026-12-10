@@ -16,6 +16,7 @@ const (
 	defaultMaxOutputBytes = 64 << 10 // 64 KiB
 	defaultInstanceName   = "Telecine"
 	maxErrorBodyBytes     = 4 << 10 // 4 KiB
+	maxResponseBodyBytes  = 2 << 20 // 2 MiB
 )
 
 // EventType identifies a lifecycle notification event.

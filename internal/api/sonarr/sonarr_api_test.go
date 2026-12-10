@@ -641,6 +641,27 @@ func TestSonarrOpenAPIContract(t *testing.T) {
 	dcSchemaRec := h.doAndValidate(t, http.MethodGet, "/api/v3/downloadclient/schema", nil, http.StatusOK, "GET /api/v3/downloadclient/schema")
 	dcSchemas := decodeJSONBody[[]DownloadClientResource](t, dcSchemaRec)
 	qbitSchema := dcSchemas[0]
+	var qbitLayoutOpts []SelectOptionResource
+	for _, f := range qbitSchema.Fields {
+		if f.Name == "contentLayout" {
+			qbitLayoutOpts = f.SelectOptions
+			break
+		}
+	}
+	wantLayoutOpts := []SelectOptionResource{
+		{Value: float64(0), Name: "Default", Order: 0},
+		{Value: float64(1), Name: "Original", Order: 1},
+		{Value: float64(2), Name: "Subfolder", Order: 2},
+		{Value: float64(3), Name: "NoSubfolder", Order: 3},
+	}
+	if len(qbitLayoutOpts) != len(wantLayoutOpts) {
+		t.Fatalf("qBittorrent contentLayout options = %+v, want %+v", qbitLayoutOpts, wantLayoutOpts)
+	}
+	for i, want := range wantLayoutOpts {
+		if qbitLayoutOpts[i] != want {
+			t.Fatalf("qBittorrent contentLayout option[%d] = %+v, want %+v", i, qbitLayoutOpts[i], want)
+		}
+	}
 	qbitSchema.Name = "qBittorrentTV"
 	qbitSchema.Enable = true
 	qbitSchema.Fields = setField(qbitSchema.Fields, "password", "qb-secret-pass")

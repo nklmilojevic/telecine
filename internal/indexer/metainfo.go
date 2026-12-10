@@ -143,13 +143,19 @@ func ParseTorrent(data []byte) (*TorrentMeta, error) {
 		}
 		meta.Files = files
 		meta.TotalSize = total
-	} else {
+	}
+
+	_, hasV1Files := infoNode.lookup("files")
+	_, hasV1Length := infoNode.lookup("length")
+	if hasPieces || hasV1Files || hasV1Length {
 		files, total, err := parseV1Files(infoNode, name)
 		if err != nil {
 			return nil, err
 		}
-		meta.Files = files
-		meta.TotalSize = total
+		if !hasFileTree {
+			meta.Files = files
+			meta.TotalSize = total
+		}
 	}
 
 	if meta.InfoHashV1 != "" {
@@ -162,18 +168,30 @@ func ParseTorrent(data []byte) (*TorrentMeta, error) {
 }
 
 func extractTorrentName(infoNode bencodeNode) (string, error) {
+	var preferred string
 	for _, key := range []string{"name.utf-8", "name"} {
-		if n, ok := infoNode.lookup(key); ok {
-			if n.kind != bencodeKindBytes {
-				return "", fmt.Errorf("%w: %s must be a byte string", ErrInvalidTorrent, key)
-			}
-			name := string(n.bytes)
-			if name != "" {
-				return name, nil
-			}
+		n, ok := infoNode.lookup(key)
+		if !ok {
+			continue
+		}
+		if n.kind != bencodeKindBytes {
+			return "", fmt.Errorf("%w: %s must be a byte string", ErrInvalidTorrent, key)
+		}
+		name := string(n.bytes)
+		if name == "" {
+			continue
+		}
+		if err := validatePathSegment(name); err != nil {
+			return "", err
+		}
+		if preferred == "" {
+			preferred = name
 		}
 	}
-	return "", fmt.Errorf("%w: missing info.name", ErrInvalidTorrent)
+	if preferred == "" {
+		return "", fmt.Errorf("%w: missing info.name", ErrInvalidTorrent)
+	}
+	return preferred, nil
 }
 
 func extractTorrentTrackers(root bencodeNode) []string {
@@ -239,26 +257,35 @@ func parseV1Files(infoNode bencodeNode, name string) ([]TorrentFile, int64, erro
 		if !ok || fLenNode.kind != bencodeKindInt || fLenNode.num < 0 {
 			return nil, 0, fmt.Errorf("%w: invalid file length in info.files", ErrInvalidTorrent)
 		}
-		pathNode, ok := entry.lookup("path.utf-8")
-		if !ok {
-			pathNode, ok = entry.lookup("path")
+		var selectedPath string
+		for _, key := range []string{"path.utf-8", "path"} {
+			pathNode, ok := entry.lookup(key)
+			if !ok {
+				continue
+			}
+			if pathNode.kind != bencodeKindList || len(pathNode.list) == 0 {
+				return nil, 0, fmt.Errorf("%w: missing or invalid file %s in info.files", ErrInvalidTorrent, key)
+			}
+			segments := make([]string, 0, len(pathNode.list))
+			for _, segNode := range pathNode.list {
+				if segNode.kind != bencodeKindBytes {
+					return nil, 0, fmt.Errorf("%w: file path segment must be a byte string", ErrInvalidTorrent)
+				}
+				seg := string(segNode.bytes)
+				if err := validatePathSegment(seg); err != nil {
+					return nil, 0, err
+				}
+				segments = append(segments, seg)
+			}
+			if selectedPath == "" {
+				selectedPath = strings.Join(segments, "/")
+			}
 		}
-		if !ok || pathNode.kind != bencodeKindList || len(pathNode.list) == 0 {
+		if selectedPath == "" {
 			return nil, 0, fmt.Errorf("%w: missing or invalid file path in info.files", ErrInvalidTorrent)
 		}
-		segments := make([]string, 0, len(pathNode.list))
-		for _, segNode := range pathNode.list {
-			if segNode.kind != bencodeKindBytes {
-				return nil, 0, fmt.Errorf("%w: file path segment must be a byte string", ErrInvalidTorrent)
-			}
-			seg := string(segNode.bytes)
-			if err := validatePathSegment(seg); err != nil {
-				return nil, 0, err
-			}
-			segments = append(segments, seg)
-		}
 		files = append(files, TorrentFile{
-			Path:   strings.Join(segments, "/"),
+			Path:   selectedPath,
 			Length: fLenNode.num,
 		})
 		total += fLenNode.num

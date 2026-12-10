@@ -246,3 +246,83 @@ func TestEpisodeEngineEvaluateAll_PriorityShortCircuitAndDeletedFile(t *testing.
 		t.Fatalf("expected temporary RejectionAmbiguousNumbering, got %+v", resMixed)
 	}
 }
+
+func TestEpisodeProfileQuality_UnlistedRejectedRankedBelowZeroAndNoGroupSizeFallback(t *testing.T) {
+	q1080 := domain.QualityWEBDL1080p
+	profile := domain.QualityProfile{
+		ID:     20,
+		Name:   "WEBDL-1080p-Group-Only",
+		Cutoff: 1001,
+		Items: []domain.QualityProfileItem{
+			{
+				ID:      1001,
+				Name:    "WEB 1080p",
+				Allowed: true,
+				Items: []domain.QualityProfileItem{
+					{Quality: &q1080, Allowed: true},
+				},
+			},
+		},
+		Language: domain.LanguageAny,
+	}
+
+	ctx := decision.DefaultEpisodeDecisionContext()
+	ctx.Profile = profile
+	ctx.QualityProfileItemSizes = map[int]decision.QualitySizeBounds{
+		// Very tight max size on group 1001; an unlisted quality must NOT inherit these bounds.
+		1001: {MinSize: 0, MaxSize: f64Ptr(1), PreferredSize: f64Ptr(1)},
+	}
+
+	spec := decision.EpisodeQualityAllowedByProfileSpecification{}
+	for _, unlisted := range []domain.Quality{domain.QualityCAM, domain.QualityUnknown} {
+		re := decision.RemoteEpisode{
+			ParsedEpisodeInfo: &domain.ParsedEpisodeInfo{
+				Quality: domain.NewQualityModel(unlisted, domain.NewRevision()),
+			},
+		}
+		rej := spec.IsSatisfiedBy(re, ctx)
+		if rej == nil || rej.Code != decision.RejectionQualityNotWanted {
+			t.Fatalf("expected unlisted episode quality %s to be rejected when Items[0].Allowed=true, got %+v",
+				unlisted.Name, rej)
+		}
+	}
+
+	listedRE := decision.RemoteEpisode{
+		ParsedEpisodeInfo: &domain.ParsedEpisodeInfo{
+			Quality: domain.NewQualityModel(q1080, domain.NewRevision()),
+		},
+	}
+	if rej := spec.IsSatisfiedBy(listedRE, ctx); rej != nil {
+		t.Fatalf("expected listed quality in group 0 to be allowed, got %+v", rej)
+	}
+
+	dListed := decision.EpisodeDecision{RemoteEpisode: listedRE}
+	dUnlisted := decision.EpisodeDecision{
+		RemoteEpisode: decision.RemoteEpisode{
+			ParsedEpisodeInfo: &domain.ParsedEpisodeInfo{
+				Quality: domain.NewQualityModel(domain.QualityCAM, domain.NewRevision()),
+			},
+		},
+	}
+	if cmp := decision.CompareEpisodeDecisions(dListed, dUnlisted, ctx); cmp <= 0 {
+		t.Fatalf("expected listed episode quality to rank above unlisted quality, got %d", cmp)
+	}
+
+	// Verify effectiveQualityBounds does not fall back to profile.Items[0] group bounds for an unlisted quality.
+	sizeSpec := decision.EpisodeMaximumSizeSpecification{}
+	series := &domain.Series{ID: 1, Runtime: 60}
+	unlistedSized := decision.RemoteEpisode{
+		Series: series,
+		Episodes: []domain.Episode{
+			{ID: 1, SeasonNumber: 1, EpisodeNumber: 1, Runtime: 60},
+		},
+		ParsedEpisodeInfo: &domain.ParsedEpisodeInfo{
+			Quality: domain.NewQualityModel(domain.QualityCAM, domain.NewRevision()),
+		},
+		// 200 MiB exceeds group 1001's 1 MiB/min (60 MiB) max, but is well within default CAM max bounds.
+		Release: domain.ReleaseInfo{Size: 200 * mib},
+	}
+	if rej := sizeSpec.IsSatisfiedBy(unlistedSized, ctx); rej != nil {
+		t.Fatalf("unlisted quality must not inherit group 0 size bounds, got rejection %+v", rej)
+	}
+}

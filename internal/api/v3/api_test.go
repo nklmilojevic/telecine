@@ -1334,6 +1334,27 @@ func TestAPIv3ContractAndBehavior(t *testing.T) {
 		for _, sc := range dlSchemas {
 			schemaByImpl[sc.Implementation] = sc
 		}
+		var qbitLayoutOpts []SelectOptionResource
+		for _, f := range schemaByImpl["QBittorrent"].Fields {
+			if f.Name == "contentLayout" {
+				qbitLayoutOpts = f.SelectOptions
+				break
+			}
+		}
+		wantLayoutOpts := []SelectOptionResource{
+			{Value: float64(0), Name: "Default", Order: 0},
+			{Value: float64(1), Name: "Original", Order: 1},
+			{Value: float64(2), Name: "Subfolder", Order: 2},
+			{Value: float64(3), Name: "NoSubfolder", Order: 3},
+		}
+		if len(qbitLayoutOpts) != len(wantLayoutOpts) {
+			t.Fatalf("qBittorrent contentLayout options = %+v, want %+v", qbitLayoutOpts, wantLayoutOpts)
+		}
+		for i, want := range wantLayoutOpts {
+			if qbitLayoutOpts[i] != want {
+				t.Fatalf("qBittorrent contentLayout option[%d] = %+v, want %+v", i, qbitLayoutOpts[i], want)
+			}
+		}
 
 		var createdDLIDs []int64
 		var qbitRes DownloadClientResource

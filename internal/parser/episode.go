@@ -527,7 +527,7 @@ func parseEpisodeTitleAt(title string, now time.Time) *EpisodeParseResult {
 			continue
 		}
 
-		res, invalidDate := parseEpisodeMatchCollection(matches, releaseTitle, now)
+		res, invalidDate := parseEpisodeMatchCollection(matches, releaseTitle, simpleTitle, now)
 		if invalidDate {
 			break
 		}
@@ -559,7 +559,7 @@ func parseEpisodeTitleAt(title string, now time.Time) *EpisodeParseResult {
 	return nil
 }
 
-func parseEpisodeMatchCollection(matches []*regexp2.Match, releaseTitle string, now time.Time) (res *EpisodeParseResult, invalidDate bool) {
+func parseEpisodeMatchCollection(matches []*regexp2.Match, releaseTitle, simpleTitle string, now time.Time) (res *EpisodeParseResult, invalidDate bool) {
 	firstMatch := matches[0]
 	rawTitle, _ := groupValue(firstMatch, "title")
 	seriesName := strings.ReplaceAll(rawTitle, ".", " ")
@@ -762,11 +762,11 @@ func parseEpisodeMatchCollection(matches []*regexp2.Match, releaseTitle string, 
 		}
 	}
 
-	releaseRunes := []rune(releaseTitle)
-	if lastSeasonEpisodeIdx >= 0 && lastSeasonEpisodeIdx < len(releaseRunes) {
-		ep.ReleaseTokens = string(releaseRunes[lastSeasonEpisodeIdx:])
+	simpleRunes := []rune(simpleTitle)
+	if lastSeasonEpisodeIdx >= 0 && lastSeasonEpisodeIdx <= len(simpleRunes) {
+		ep.ReleaseTokens = string(simpleRunes[lastSeasonEpisodeIdx:])
 	} else {
-		ep.ReleaseTokens = releaseTitle
+		ep.ReleaseTokens = simpleTitle
 	}
 
 	ep.SeriesTitle = seriesName

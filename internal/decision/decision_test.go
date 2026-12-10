@@ -509,3 +509,71 @@ func TestSpecifications_HardcodeSubsSampleAndRequiredFlags(t *testing.T) {
 		t.Fatalf("expected matching required flag to pass, got %+v", r)
 	}
 }
+
+func TestProfileQualityIndex_UnlistedQualityRejectedAndRankedBelowIndexZero(t *testing.T) {
+	q1080 := domain.QualityBluray1080p
+	profile := domain.QualityProfile{
+		ID:     10,
+		Name:   "Bluray-1080p-Only",
+		Cutoff: q1080.ID,
+		Items: []domain.QualityProfileItem{
+			{Quality: &q1080, Allowed: true},
+		},
+		Language: domain.LanguageAny,
+	}
+
+	if idx, grp := decision.ProfileQualityIndex(profile, q1080.ID, false); idx != 0 || grp != 0 {
+		t.Fatalf("expected listed item at (0, 0), got (%d, %d)", idx, grp)
+	}
+	if idx, grp := decision.ProfileQualityIndex(profile, domain.QualityCAM.ID, false); idx != -1 || grp != 0 {
+		t.Fatalf("expected unlisted CAM at (-1, 0), got (%d, %d)", idx, grp)
+	}
+	if idx, grp := decision.ProfileQualityIndex(profile, domain.QualityUnknown.ID, false); idx != -1 || grp != 0 {
+		t.Fatalf("expected unlisted Unknown at (-1, 0), got (%d, %d)", idx, grp)
+	}
+
+	if cmp := decision.CompareProfileQuality(profile, domain.QualityCAM, q1080, false); cmp >= 0 {
+		t.Fatalf("expected unlisted CAM to rank below index 0 quality, got %d", cmp)
+	}
+	if cmp := decision.CompareProfileQualityID(profile, domain.QualityUnknown.ID, q1080.ID, false); cmp >= 0 {
+		t.Fatalf("expected unlisted Unknown ID to rank below index 0 quality ID, got %d", cmp)
+	}
+
+	ctx := decision.DefaultEvalContext()
+	ctx.QualityProfile = profile
+	spec := decision.QualityAllowedByProfileSpecification{}
+
+	for _, unlisted := range []domain.Quality{domain.QualityCAM, domain.QualityUnknown} {
+		cand := decision.Candidate{
+			Parsed: domain.ParsedMovieInfo{
+				Quality: domain.NewQualityModel(unlisted, domain.NewRevision()),
+			},
+		}
+		rej := spec.IsSatisfiedBy(cand, ctx)
+		if rej == nil || rej.Code != decision.RejectionQualityNotWanted {
+			t.Fatalf("expected unlisted quality %s to be rejected with %s when Items[0].Allowed=true, got %+v",
+				unlisted.Name, decision.RejectionQualityNotWanted, rej)
+		}
+	}
+
+	listedCand := decision.Candidate{
+		Parsed: domain.ParsedMovieInfo{
+			Quality: domain.NewQualityModel(q1080, domain.NewRevision()),
+		},
+	}
+	if rej := spec.IsSatisfiedBy(listedCand, ctx); rej != nil {
+		t.Fatalf("expected listed quality at index 0 to be allowed, got %+v", rej)
+	}
+
+	dListed := decision.Decision{Candidate: listedCand}
+	dUnlisted := decision.Decision{
+		Candidate: decision.Candidate{
+			Parsed: domain.ParsedMovieInfo{
+				Quality: domain.NewQualityModel(domain.QualityCAM, domain.NewRevision()),
+			},
+		},
+	}
+	if cmp := decision.CompareDecisions(dListed, dUnlisted, ctx); cmp <= 0 {
+		t.Fatalf("expected index 0 quality decision to prioritize above unlisted quality, got %d", cmp)
+	}
+}

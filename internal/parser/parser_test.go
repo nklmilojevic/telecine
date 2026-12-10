@@ -112,3 +112,110 @@ func TestRomanNumerals(t *testing.T) {
 		t.Fatalf("unexpected mapping: len=%d, item[3]=%+v", len(mapping), mapping[3])
 	}
 }
+
+func TestParseEpisodeTitle_ReleaseTokensUsesSimpleTitleIndices(t *testing.T) {
+	t.Run("websitePrefixRegex shift", func(t *testing.T) {
+		got := parser.ParseEpisodeTitle("www.site.com - The.Spanish.Show.S01E02.WEB-DL-GRP")
+		if got == nil {
+			t.Fatal("ParseEpisodeTitle returned nil")
+		}
+		if got.SeriesTitle != "The Spanish Show" || got.SeasonNumber != 1 || len(got.EpisodeNumbers) != 1 || got.EpisodeNumbers[0] != 2 {
+			t.Fatalf("unexpected episode identity: %+v", got)
+		}
+		if got.ReleaseTokens != ".WEB-DL-GRP" {
+			t.Fatalf("ReleaseTokens = %q, want %q", got.ReleaseTokens, ".WEB-DL-GRP")
+		}
+		for _, lang := range got.Languages {
+			if lang.ID == domain.LanguageSpanish.ID {
+				t.Fatalf("series title leaked into ReleaseTokens and falsely matched Spanish: tokens=%q langs=%+v",
+					got.ReleaseTokens, got.Languages)
+			}
+		}
+	})
+
+	t.Run("simpleEpisodeTitleRegex shift", func(t *testing.T) {
+		got := parser.ParseEpisodeTitle("1080p.French.Show.S02E05.German.WEB-DL-GRP")
+		if got == nil {
+			t.Fatal("ParseEpisodeTitle returned nil")
+		}
+		if got.ReleaseTokens != ".German.WEB-DL-GRP" {
+			t.Fatalf("ReleaseTokens = %q, want %q", got.ReleaseTokens, ".German.WEB-DL-GRP")
+		}
+		if len(got.Languages) != 1 || got.Languages[0].ID != domain.LanguageGerman.ID {
+			t.Fatalf("Languages = %+v, want [German]", got.Languages)
+		}
+	})
+}
+
+func TestParseMovieTitle_WebsitePrefixDoesNotCorruptSimpleReleaseTitle(t *testing.T) {
+	got := parser.ParseMovieTitleWithDir("www.site.com - The.Spanish.Prisoner.1997.1080p.BluRay-GRP", false)
+	if got == nil {
+		t.Fatal("ParseMovieTitleWithDir returned nil")
+	}
+	if got.PrimaryMovieTitle() != "The Spanish Prisoner" || got.Year != 1997 {
+		t.Fatalf("unexpected movie identity: title=%q year=%d", got.PrimaryMovieTitle(), got.Year)
+	}
+	if got.ReleaseGroup != "GRP" {
+		t.Fatalf("ReleaseGroup = %q, want %q", got.ReleaseGroup, "GRP")
+	}
+	if strings.Contains(got.SimpleReleaseTitle, "Spanish") || strings.Contains(got.SimpleReleaseTitle, "panish") {
+		t.Fatalf("SimpleReleaseTitle was corrupted by mismatched rune offsets: %q", got.SimpleReleaseTitle)
+	}
+	if !strings.Contains(got.SimpleReleaseTitle, "A.Movie.1997.1080p.BluRay-GRP") {
+		t.Fatalf("SimpleReleaseTitle = %q, expected A.Movie replacement intact", got.SimpleReleaseTitle)
+	}
+	for _, lang := range got.Languages {
+		if lang.ID == domain.LanguageSpanish.ID {
+			t.Fatalf("movie title leaked into language detection: SimpleReleaseTitle=%q langs=%+v",
+				got.SimpleReleaseTitle, got.Languages)
+		}
+	}
+}
+
+func TestParseMovieTitle_ReplacesCapturedTitleSpanNotFirstOccurrence(t *testing.T) {
+	t.Run("subgroup repeating captured title replaces title span not subgroup", func(t *testing.T) {
+		got := parser.ParseMovieTitleWithDir("[Spanish] Spanish (2020) [1080p] [ABCD1234].mkv", false)
+		if got == nil {
+			t.Fatal("ParseMovieTitleWithDir returned nil")
+		}
+		if got.PrimaryMovieTitle() != "Spanish" || got.Year != 2020 {
+			t.Fatalf("unexpected movie identity: title=%q year=%d", got.PrimaryMovieTitle(), got.Year)
+		}
+		if got.ReleaseGroup != "Spanish" {
+			t.Fatalf("ReleaseGroup = %q, want %q", got.ReleaseGroup, "Spanish")
+		}
+		wantSimple := "[Spanish] A Movie (2020) [1080p] [ABCD1234]"
+		if got.SimpleReleaseTitle != wantSimple {
+			t.Fatalf("SimpleReleaseTitle = %q, want %q", got.SimpleReleaseTitle, wantSimple)
+		}
+		for _, lang := range got.Languages {
+			if lang.ID == domain.LanguageSpanish.ID {
+				t.Fatalf("captured movie title leaked into language detection: SimpleReleaseTitle=%q langs=%+v",
+					got.SimpleReleaseTitle, got.Languages)
+			}
+		}
+	})
+
+	t.Run("title containing internal removed token replaces aligned span", func(t *testing.T) {
+		got := parser.ParseMovieTitleWithDir("The.French.10bit.Connection.1971.1080p.BluRay-GRP", false)
+		if got == nil {
+			t.Fatal("ParseMovieTitleWithDir returned nil")
+		}
+		if got.Year != 1971 || got.ReleaseGroup != "GRP" {
+			t.Fatalf("unexpected identity: title=%q year=%d group=%q", got.PrimaryMovieTitle(), got.Year, got.ReleaseGroup)
+		}
+		if strings.Contains(got.SimpleReleaseTitle, "French") {
+			t.Fatalf("title containing removed token was not replaced in SimpleReleaseTitle: %q", got.SimpleReleaseTitle)
+		}
+		wantSimple := "A.Movie.1971.1080p.BluRay-GRP"
+		if got.SimpleReleaseTitle != wantSimple {
+			t.Fatalf("SimpleReleaseTitle = %q, want %q", got.SimpleReleaseTitle, wantSimple)
+		}
+		for _, lang := range got.Languages {
+			if lang.ID == domain.LanguageFrench.ID {
+				t.Fatalf("French title leaked into language detection: SimpleReleaseTitle=%q langs=%+v",
+					got.SimpleReleaseTitle, got.Languages)
+			}
+		}
+	})
+}

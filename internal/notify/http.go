@@ -135,6 +135,20 @@ func doJSONRequest(
 	basicUser string,
 	basicPass string,
 ) (int, []byte, error) {
+	return doJSONRequestWithLimit(ctx, client, method, targetURL, payload, headers, basicUser, basicPass, maxErrorBodyBytes)
+}
+
+func doJSONRequestWithLimit(
+	ctx context.Context,
+	client *http.Client,
+	method string,
+	targetURL string,
+	payload any,
+	headers map[string]string,
+	basicUser string,
+	basicPass string,
+	maxSuccessBytes int64,
+) (int, []byte, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
@@ -166,7 +180,14 @@ func doJSONRequest(
 		_ = resp.Body.Close()
 	}()
 
-	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	limit := int64(maxErrorBodyBytes)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if maxSuccessBytes <= 0 {
+			return resp.StatusCode, nil, nil
+		}
+		limit = maxSuccessBytes
+	}
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if readErr != nil {
 		return resp.StatusCode, nil, fmt.Errorf("read response body (status %d): %w", resp.StatusCode, readErr)
 	}
@@ -176,6 +197,9 @@ func doJSONRequest(
 func checkHTTPStatus(status int, body []byte) error {
 	if status >= 200 && status < 300 {
 		return nil
+	}
+	if len(body) > maxErrorBodyBytes {
+		body = body[:maxErrorBodyBytes]
 	}
 	snippet := strings.TrimSpace(string(body))
 	if snippet != "" {

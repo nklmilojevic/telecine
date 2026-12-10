@@ -145,16 +145,19 @@ func ParseMovieTitleWithDir(title string, isDir bool) *domain.ParsedMovieInfo {
 	releaseTitle = strings.ReplaceAll(releaseTitle, "【", "[")
 	releaseTitle = strings.ReplaceAll(releaseTitle, "】", "]")
 
-	simpleTitle := simpleTitleRegex.Replace(releaseTitle)
-	simpleTitle = websitePrefixRegex.Replace(simpleTitle)
-	simpleTitle = websitePostfixRegex.Replace(simpleTitle)
-	simpleTitle = cleanTorrentSuffixRegex.Replace(simpleTitle)
+	releaseRunes := []rune(releaseTitle)
+	srcIdx := make([]int, len(releaseRunes))
+	for i := range srcIdx {
+		srcIdx[i] = i
+	}
 
-	simpleTitle = cleanQualityBracketsRegex.ReplaceAllFunc(simpleTitle, func(m regexp2.Match) string {
-		if parseQualityName(m.String()).Model.Quality.ID != domain.QualityUnknown.ID {
-			return ""
-		}
-		return m.String()
+	simpleTitle := releaseTitle
+	simpleTitle, srcIdx = stripMatchesTracked(simpleTitle, srcIdx, simpleTitleRegex.re, nil)
+	simpleTitle, srcIdx = stripMatchesTracked(simpleTitle, srcIdx, websitePrefixRegex.re, nil)
+	simpleTitle, srcIdx = stripMatchesTracked(simpleTitle, srcIdx, websitePostfixRegex.re, nil)
+	simpleTitle, srcIdx = stripMatchesTracked(simpleTitle, srcIdx, cleanTorrentSuffixRegex.re, nil)
+	simpleTitle, srcIdx = stripMatchesTracked(simpleTitle, srcIdx, cleanQualityBracketsRegex, func(m *regexp2.Match) bool {
+		return parseQualityName(m.String()).Model.Quality.ID != domain.QualityUnknown.ID
 	})
 
 	regexes := make([]*Regex, 0, len(reportMovieTitleRegex)+len(reportMovieTitleFolderRegex))
@@ -174,26 +177,28 @@ func ParseMovieTitleWithDir(title string, isDir bool) *domain.ParsedMovieInfo {
 			continue
 		}
 
-		simpleReleaseTitle := simpleReleaseTitleRegex.ReplaceAll(releaseTitle, "")
-
 		titleGroup := m.GroupByName("title")
-		hasTitleGroup := titleGroup != nil && len(titleGroup.Captures) > 0
+		hasTitleGroup := titleGroup != nil && len(titleGroup.Captures) > 0 && titleGroup.Length > 0
 		replaceStr := result.PrimaryMovieTitle()
 		if hasTitleGroup {
 			replaceStr = titleGroup.String()
 		}
 
+		replacedReleaseTitle := releaseTitle
 		if strings.TrimSpace(replaceStr) != "" {
 			placeholder := "A Movie"
 			if strings.Contains(replaceStr, ".") {
 				placeholder = "A.Movie"
 			}
-			if hasTitleGroup {
-				simpleReleaseTitle = replaceRuneRange(simpleReleaseTitle, titleGroup.Index, titleGroup.Length, placeholder)
+			if hasTitleGroup && titleGroup.Index >= 0 && titleGroup.Index+titleGroup.Length <= len(srcIdx) {
+				origStart := srcIdx[titleGroup.Index]
+				origEnd := srcIdx[titleGroup.Index+titleGroup.Length-1] + 1
+				replacedReleaseTitle = string(releaseRunes[:origStart]) + placeholder + string(releaseRunes[origEnd:])
 			} else {
-				simpleReleaseTitle = strings.ReplaceAll(simpleReleaseTitle, replaceStr, placeholder)
+				replacedReleaseTitle = strings.ReplaceAll(replacedReleaseTitle, replaceStr, placeholder)
 			}
 		}
+		simpleReleaseTitle := simpleReleaseTitleRegex.ReplaceAll(replacedReleaseTitle, "")
 
 		result.ReleaseGroup = ParseReleaseGroup(simpleReleaseTitle)
 		if subGroup := getSubGroup(m); strings.TrimSpace(subGroup) != "" {
@@ -415,6 +420,32 @@ func parseMovieMatch(m *regexp2.Match) *domain.ParsedMovieInfo {
 	return result
 }
 
+func stripMatchesTracked(s string, srcIdx []int, re *Regex, shouldStrip func(*regexp2.Match) bool) (string, []int) {
+	matches := re.FindAll(s)
+	if len(matches) == 0 {
+		return s, srcIdx
+	}
+
+	runes := []rune(s)
+	outRunes := make([]rune, 0, len(runes))
+	outIdx := make([]int, 0, len(srcIdx))
+	cursor := 0
+	for _, m := range matches {
+		if m.Index < cursor || m.Index+m.Length > len(runes) {
+			continue
+		}
+		if shouldStrip != nil && !shouldStrip(m) {
+			continue
+		}
+		outRunes = append(outRunes, runes[cursor:m.Index]...)
+		outIdx = append(outIdx, srcIdx[cursor:m.Index]...)
+		cursor = m.Index + m.Length
+	}
+	outRunes = append(outRunes, runes[cursor:]...)
+	outIdx = append(outIdx, srcIdx[cursor:]...)
+	return string(outRunes), outIdx
+}
+
 func validateBeforeParsing(title string) bool {
 	lower := strings.ToLower(title)
 	if strings.Contains(lower, "password") && strings.Contains(lower, "yenc") {
@@ -485,23 +516,6 @@ func removeAccent(s string) string {
 		}
 	}
 	return norm.NFC.String(b.String())
-}
-
-func replaceRuneRange(s string, start, length int, replacement string) string {
-	runes := []rune(s)
-	if start < 0 || start > len(runes) {
-		return s
-	}
-	end := start + length
-	if end > len(runes) {
-		end = len(runes)
-	}
-	repRunes := []rune(replacement)
-	out := make([]rune, 0, len(runes)-length+len(repRunes))
-	out = append(out, runes[:start]...)
-	out = append(out, repRunes...)
-	out = append(out, runes[end:]...)
-	return string(out)
 }
 
 func splitPathParts(p string) (dirName, fileName, ext string) {

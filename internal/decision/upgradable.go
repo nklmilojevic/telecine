@@ -6,8 +6,7 @@ import (
 )
 
 // ProfileQualityIndex returns the primary item index and optional inner group index
-// of qualityID inside profile.Items. Matches Radarr's QualityProfile.GetIndex semantics,
-// returning (0, 0) if qualityID is not present.
+// of qualityID inside profile.Items, returning (-1, 0) if qualityID is not present.
 func ProfileQualityIndex(profile domain.QualityProfile, qualityID int, respectGroupOrder bool) (int, int) {
 	for i, item := range profile.Items {
 		if item.Quality != nil && item.Quality.ID == qualityID {
@@ -25,7 +24,7 @@ func ProfileQualityIndex(profile domain.QualityProfile, qualityID int, respectGr
 			}
 		}
 	}
-	return 0, 0
+	return -1, 0
 }
 
 // CompareProfileQuality compares two Quality values by their rank inside profile.Items.

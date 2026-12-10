@@ -598,3 +598,43 @@ func TestBackoffTrackerProgressionResetAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestParseTorznabXML_AppendsAndDeduplicatesRepeatedLanguageAttrs(t *testing.T) {
+	feed := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>MultiLang Feed</title>
+    <item>
+      <title>Inception.2010.1080p.BluRay.MULTi-GRP</title>
+      <guid isPermaLink="false">multilang-1</guid>
+      <link>https://indexer.example/download/multilang.torrent</link>
+      <torznab:attr name="language" value="English"/>
+      <torznab:attr name="language" value="French"/>
+      <torznab:attr name="language" value="English"/>
+      <torznab:attr name="language" value="German"/>
+    </item>
+  </channel>
+</rss>`)
+
+	releases, err := indexer.ParseTorznabXML(feed, domain.IndexerConfig{
+		ID:   1,
+		Kind: domain.IndexerKindTorznab,
+		Name: "MultiLang",
+	})
+	if err != nil {
+		t.Fatalf("ParseTorznabXML failed: %v", err)
+	}
+	if len(releases) != 1 {
+		t.Fatalf("expected 1 release, got %d", len(releases))
+	}
+	want := []domain.Language{domain.LanguageEnglish, domain.LanguageFrench, domain.LanguageGerman}
+	got := releases[0].Languages
+	if len(got) != len(want) {
+		t.Fatalf("languages = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].ID != want[i].ID {
+			t.Fatalf("languages[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

@@ -143,8 +143,20 @@ func (b *TVBuilder) BuildFileName(episodes []domain.Episode, series domain.Serie
 }
 
 func (b *TVBuilder) buildFileName(episodes []domain.Episode, series domain.Series, episodeFile domain.EpisodeFile, ext string, maxPath int, customFormats []domain.CustomFormat) string {
+	if maxPath <= len(ext) {
+		return ""
+	}
+
 	if !b.config.RenameEpisodes {
-		return b.getOriginalTitle(episodeFile, true) + ext
+		orig := b.getOriginalTitle(episodeFile, true)
+		limit := min(b.maxFileNameBytes, maxPath) - len(ext)
+		if limit <= 0 || len(orig) > limit {
+			return ""
+		}
+		if isUnsafeOrEmptySegment(orig) {
+			return ""
+		}
+		return orig + ext
 	}
 
 	if len(episodes) == 0 {
@@ -176,56 +188,264 @@ func (b *TVBuilder) buildFileName(episodes []domain.Episode, series domain.Serie
 		return ""
 	}
 
-	components := make([]string, 0, len(splitPatterns))
-	for i, seg := range splitPatterns {
-		handlers := make(map[string]tvTokenHandler)
-		hasEpisodeID := patternHasEpisodeIdentifier(seg)
-
-		seg = addSeasonEpisodeNumberingTokens(seg, handlers, sortedEpisodes, b.config.MultiEpisodeStyle)
-		seg = addAbsoluteNumberingTokens(seg, handlers, series, sortedEpisodes, b.config.MultiEpisodeStyle)
-		seg = strings.ReplaceAll(seg, "...", "{{ellipsis}}")
-
-		b.updateMediaInfoIfNeeded(seg, &episodeFile, series)
-
-		b.addSeriesTokens(handlers, series, series.Title)
-		b.addIDTokens(handlers, series)
-		b.addEpisodeTokens(handlers, sortedEpisodes)
-		addEpisodeTitlePlaceholderTokens(handlers)
-		b.addEpisodeFileTokens(handlers, episodeFile, !hasEpisodeID || episodeFile.ID == 0)
-		b.addQualityTokens(handlers, series, episodeFile)
-		b.addMediaInfoTokens(handlers, episodeFile)
-		b.addCustomFormatTokens(handlers, series, episodeFile, customFormats)
-
-		component := strings.TrimSpace(b.replaceTokens(seg, handlers, true))
-		maxSegLen := min(b.maxFileNameBytes, maxPath)
-		if i == len(splitPatterns)-1 {
-			maxSegLen -= len(ext)
+	resolvedCFs := customFormats
+	if resolvedCFs == nil && b.customFormatCalc != nil {
+		resolvedCFs = b.customFormatCalc(episodeFile, series)
+		if resolvedCFs == nil {
+			resolvedCFs = []domain.CustomFormat{}
 		}
+	}
 
-		maxEpTitleLen := maxSegLen - b.getLengthWithoutEpisodeTitle(component)
-
-		addEpisodeTitleTokens(handlers, sortedEpisodes, maxEpTitleLen)
-		component = strings.TrimSpace(b.replaceTokens(component, handlers, false))
-
-		component = collapseSeparators(component)
-		component = regexReplaceAll(trimSeparatorsRegex, component, "")
-		component = strings.ReplaceAll(component, "{ellipsis}", "...")
-		component = ReplaceReservedDeviceNames(component)
-
-		if component == "." || component == ".." {
+	// Determine which pattern segments actually survive before assigning extension
+	// and per-segment path budgets, so dropped trailing tokens don't skip ext reservation.
+	retainedPatterns := make([]string, 0, len(splitPatterns))
+	for _, seg := range splitPatterns {
+		b.updateMediaInfoIfNeeded(seg, &episodeFile, series)
+		probe := b.renderSegmentOnce(seg, series, sortedEpisodes, episodeFile, resolvedCFs, b.maxFileNameBytes)
+		if isUnsafeOrEmptySegment(probe) {
 			continue
 		}
-		components = append(components, component)
+		retainedPatterns = append(retainedPatterns, seg)
 	}
-
-	if len(components) == 0 {
+	if len(retainedPatterns) == 0 {
 		return ""
 	}
+
+	totalSegBudget := maxPath - (len(retainedPatterns) - 1) - len(ext)
+	if totalSegBudget <= 0 {
+		return ""
+	}
+
+	maxCompLens := make([]int, len(retainedPatterns))
+	minCompLens := make([]int, len(retainedPatterns))
+	totalMinLen := 0
+	for i, seg := range retainedPatterns {
+		maxComp := b.maxFileNameBytes
+		if i == len(retainedPatterns)-1 {
+			maxComp -= len(ext)
+		}
+		if maxComp <= 0 {
+			return ""
+		}
+		maxCompLens[i] = maxComp
+
+		minLen, ok := b.minSegmentLength(seg, series, sortedEpisodes, episodeFile, resolvedCFs, maxComp)
+		if !ok {
+			return ""
+		}
+		minCompLens[i] = minLen
+		totalMinLen += minLen
+	}
+	if totalMinLen > totalSegBudget {
+		return ""
+	}
+
+	requiredAfter := make([]int, len(retainedPatterns))
+	for i := len(retainedPatterns) - 2; i >= 0; i-- {
+		requiredAfter[i] = requiredAfter[i+1] + minCompLens[i+1]
+	}
+
+	remainingSegBudget := totalSegBudget
+	components := make([]string, 0, len(retainedPatterns))
+	for i, seg := range retainedPatterns {
+		segBudget := min(maxCompLens[i], remainingSegBudget-requiredAfter[i])
+		if segBudget <= 0 {
+			return ""
+		}
+
+		component := b.renderTVSegment(seg, series, sortedEpisodes, episodeFile, resolvedCFs, segBudget)
+		if isUnsafeOrEmptySegment(component) {
+			return ""
+		}
+
+		components = append(components, component)
+		remainingSegBudget -= len(component)
+	}
+
 	joined := strings.Join(components, string(filepath.Separator))
-	if joined == "" && ext == "" {
+	if joined == "" {
 		return ""
 	}
 	return joined + ext
+}
+
+func (b *TVBuilder) minSegmentLength(
+	seg string,
+	series domain.Series,
+	sortedEpisodes []domain.Episode,
+	episodeFile domain.EpisodeFile,
+	customFormats []domain.CustomFormat,
+	maxCompLen int,
+) (int, bool) {
+	if maxCompLen <= 0 {
+		return 0, false
+	}
+
+	full := b.renderSegmentOnce(seg, series, sortedEpisodes, episodeFile, customFormats, maxCompLen)
+
+	// Measure the non-shrinkable core (empty series titles and 0 episode title budget).
+	cand0 := b.renderSegmentWithTitleBytes(seg, series, sortedEpisodes, episodeFile, customFormats, 0, 0)
+	if !isUnsafeOrEmptySegment(cand0) {
+		minLen := len(cand0)
+		if !isUnsafeOrEmptySegment(full) && len(full) < minLen {
+			minLen = len(full)
+		}
+		if minLen > maxCompLen {
+			return 0, false
+		}
+		return minLen, true
+	}
+
+	// Segment consists solely of shrinkable title text; find the smallest valid rendering.
+	if series.Title != "" || series.OriginalTitle != "" {
+		maxTitleBytes := max(len(series.Title), len(series.OriginalTitle))
+		lo, hi := 1, maxTitleBytes
+		bestLen := 0
+		found := false
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			cand := b.renderSegmentWithTitleBytes(seg, series, sortedEpisodes, episodeFile, customFormats, mid, 0)
+			if !isUnsafeOrEmptySegment(cand) {
+				bestLen = len(cand)
+				found = true
+				hi = mid - 1
+			} else {
+				lo = mid + 1
+			}
+		}
+		if found && bestLen <= maxCompLen {
+			return bestLen, true
+		}
+	}
+
+	if !isUnsafeOrEmptySegment(full) {
+		lo, hi := 1, maxCompLen
+		bestBudget := 0
+		found := false
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			cand := b.renderSegmentWithTitleBytes(seg, series, sortedEpisodes, episodeFile, customFormats, 0, mid)
+			if !isUnsafeOrEmptySegment(cand) && len(cand) <= mid {
+				bestBudget = mid
+				found = true
+				hi = mid - 1
+			} else {
+				lo = mid + 1
+			}
+		}
+		if found && bestBudget <= maxCompLen {
+			return bestBudget, true
+		}
+		if len(full) <= maxCompLen {
+			return maxCompLen, true
+		}
+	}
+
+	return 0, false
+}
+
+func (b *TVBuilder) renderTVSegment(
+	seg string,
+	series domain.Series,
+	sortedEpisodes []domain.Episode,
+	episodeFile domain.EpisodeFile,
+	customFormats []domain.CustomFormat,
+	maxSegLen int,
+) string {
+	if maxSegLen <= 0 {
+		return ""
+	}
+	component := b.renderSegmentOnce(seg, series, sortedEpisodes, episodeFile, customFormats, maxSegLen)
+	if len(component) <= maxSegLen {
+		return component
+	}
+	if series.Title != "" || series.OriginalTitle != "" {
+		maxLen := max(len(series.Title), len(series.OriginalTitle))
+		lo, hi := 0, maxLen-1
+		best := ""
+		found := false
+		for lo <= hi {
+			mid := lo + (hi-lo)/2
+			cand := b.renderSegmentWithTitleBytes(seg, series, sortedEpisodes, episodeFile, customFormats, mid, maxSegLen)
+			if len(cand) <= maxSegLen {
+				best = cand
+				found = true
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		if found && !isUnsafeOrEmptySegment(best) {
+			return best
+		}
+	}
+	return ""
+}
+
+func (b *TVBuilder) renderSegmentWithTitleBytes(
+	seg string,
+	series domain.Series,
+	sortedEpisodes []domain.Episode,
+	episodeFile domain.EpisodeFile,
+	customFormats []domain.CustomFormat,
+	titleBytes int,
+	maxSegLen int,
+) string {
+	shortSeries := series
+	shortSeries.Title = truncateSeriesTitle(series.Title, titleBytes)
+	shortSeries.OriginalTitle = truncateSeriesTitle(series.OriginalTitle, titleBytes)
+	cand := b.renderSegmentOnce(seg, shortSeries, sortedEpisodes, episodeFile, customFormats, maxSegLen)
+	if (series.Title != "" && shortSeries.Title == "") || (series.OriginalTitle != "" && shortSeries.OriginalTitle == "") {
+		cand = strings.TrimLeft(cand, " -._")
+	}
+	return cand
+}
+
+func (b *TVBuilder) renderSegmentOnce(
+	seg string,
+	series domain.Series,
+	sortedEpisodes []domain.Episode,
+	episodeFile domain.EpisodeFile,
+	customFormats []domain.CustomFormat,
+	maxSegLen int,
+) string {
+	handlers := make(map[string]tvTokenHandler)
+	hasEpisodeID := patternHasEpisodeIdentifier(seg)
+
+	seg = addSeasonEpisodeNumberingTokens(seg, handlers, sortedEpisodes, b.config.MultiEpisodeStyle)
+	seg = addAbsoluteNumberingTokens(seg, handlers, series, sortedEpisodes, b.config.MultiEpisodeStyle)
+	seg = strings.ReplaceAll(seg, "...", "{{ellipsis}}")
+
+	b.addSeriesTokens(handlers, series, series.Title)
+	b.addIDTokens(handlers, series)
+	b.addEpisodeTokens(handlers, sortedEpisodes)
+	addEpisodeTitlePlaceholderTokens(handlers)
+	b.addEpisodeFileTokens(handlers, episodeFile, !hasEpisodeID || episodeFile.ID == 0)
+	b.addQualityTokens(handlers, series, episodeFile)
+	b.addMediaInfoTokens(handlers, episodeFile)
+	b.addCustomFormatTokens(handlers, series, episodeFile, customFormats)
+
+	component := strings.TrimSpace(b.replaceTokens(seg, handlers, true))
+	maxEpTitleLen := maxSegLen - b.getLengthWithoutEpisodeTitle(component)
+
+	addEpisodeTitleTokens(handlers, sortedEpisodes, maxEpTitleLen)
+	component = strings.TrimSpace(b.replaceTokens(component, handlers, false))
+
+	component = collapseSeparators(component)
+	component = regexReplaceAll(trimSeparatorsRegex, component, "")
+	component = strings.ReplaceAll(component, "{ellipsis}", "...")
+	component = ReplaceReservedDeviceNames(component)
+	return component
+}
+
+func truncateSeriesTitle(title string, maxBytes int) string {
+	if maxBytes <= 0 || title == "" {
+		return ""
+	}
+	if len(title) <= maxBytes {
+		return title
+	}
+	return strings.TrimRight(truncateUTF8Bytes(title, maxBytes), " .")
 }
 
 // BuildFilePath builds the full target path for an episode file including season folder and extension.
@@ -247,8 +467,14 @@ func (b *TVBuilder) BuildFilePath(episodes []domain.Episode, series domain.Serie
 	})
 
 	seasonPath := b.BuildSeasonPath(series, sortedEpisodes[0].SeasonNumber)
-	remainingPathLength := b.maxFilePathBytes - len(seasonPath) - 1
+	remainingPathLength := b.maxFilePathBytes
+	if seasonPath != "" {
+		remainingPathLength -= len(seasonPath) + 1
+	}
 	fileName := b.buildFileName(sortedEpisodes, series, episodeFile, ext, remainingPathLength, customFormats)
+	if fileName == "" {
+		return ""
+	}
 
 	return filepath.Join(seasonPath, fileName)
 }
@@ -258,8 +484,21 @@ func (b *TVBuilder) BuildSeasonPath(series domain.Series, seasonNumber int) stri
 	path := series.Path
 	if series.SeasonFolder {
 		seasonFolder := b.GetSeasonFolder(series, seasonNumber)
-		seasonFolder = CleanTVFileNameWithConfig(seasonFolder, b.config)
-		path = filepath.Join(path, seasonFolder)
+		if seasonFolder != "" {
+			segs := splitPathSegments(seasonFolder)
+			cleaned := make([]string, 0, len(segs))
+			for _, seg := range segs {
+				seg = CleanTVFileNameWithConfig(seg, b.config)
+				seg = truncateComponentBytes(seg, b.maxFileNameBytes)
+				if isUnsafeOrEmptySegment(seg) {
+					continue
+				}
+				cleaned = append(cleaned, seg)
+			}
+			if len(cleaned) > 0 {
+				path = filepath.Join(append([]string{path}, cleaned...)...)
+			}
+		}
 	}
 	return path
 }
@@ -274,11 +513,24 @@ func (b *TVBuilder) GetSeriesFolder(series domain.Series) string {
 	b.addSeriesTokens(handlers, series, series.Title)
 	b.addIDTokens(handlers, series)
 
-	folderName := b.replaceTokens(b.config.SeriesFolderFormat, handlers, false)
-	folderName = CleanFolderName(folderName)
-	folderName = ReplaceReservedDeviceNames(folderName)
-	folderName = strings.ReplaceAll(folderName, "{ellipsis}", "...")
-	return folderName
+	splitPatterns := splitPathSegments(b.config.SeriesFolderFormat)
+	components := make([]string, 0, len(splitPatterns))
+	for _, seg := range splitPatterns {
+		component := b.replaceTokens(seg, handlers, false)
+		component = CleanFolderName(component)
+		component = strings.ReplaceAll(component, "{ellipsis}", "...")
+		component = ReplaceReservedDeviceNames(component)
+		component = truncateComponentBytes(component, b.maxFileNameBytes)
+		if isUnsafeOrEmptySegment(component) {
+			continue
+		}
+		components = append(components, component)
+	}
+
+	if len(components) == 0 {
+		return ""
+	}
+	return filepath.Join(components...)
 }
 
 // GetSeasonFolder renders the season folder name from SeasonFolderFormat or SpecialsFolderFormat.
@@ -302,11 +554,24 @@ func (b *TVBuilder) GetSeasonFolder(series domain.Series, seasonNumber int) stri
 	addSeasonNumberToken(handlers, seasonNumber)
 	addSeasonTitleToken(handlers, seasonTitle)
 
-	folderName := b.replaceTokens(format, handlers, false)
-	folderName = strings.Trim(CleanFolderName(folderName), " .-_")
-	folderName = ReplaceReservedDeviceNames(folderName)
-	folderName = strings.ReplaceAll(folderName, "{ellipsis}", "...")
-	return folderName
+	splitPatterns := splitPathSegments(format)
+	components := make([]string, 0, len(splitPatterns))
+	for _, seg := range splitPatterns {
+		component := b.replaceTokens(seg, handlers, false)
+		component = strings.Trim(CleanFolderName(component), " .-_")
+		component = strings.ReplaceAll(component, "{ellipsis}", "...")
+		component = ReplaceReservedDeviceNames(component)
+		component = truncateComponentBytes(component, b.maxFileNameBytes)
+		if isUnsafeOrEmptySegment(component) {
+			continue
+		}
+		components = append(components, component)
+	}
+
+	if len(components) == 0 {
+		return ""
+	}
+	return filepath.Join(components...)
 }
 
 // RequiresEpisodeTitle reports whether the applicable format contains an episode title token.
@@ -941,6 +1206,9 @@ func formatEpisodeTitle(titles []string, separator string, maxLength int, format
 			maxLength = maxFmtLen
 		}
 	}
+	if maxLength <= 0 {
+		return ""
+	}
 
 	sep := " " + strings.TrimSpace(separator) + " "
 	joined := strings.Join(titles, sep)
@@ -965,10 +1233,13 @@ func formatEpisodeTitle(titles []string, separator string, maxLength int, format
 	}
 
 	limit := maxLength - 3
-	if limit < 0 {
-		limit = 0
+	if limit <= 0 {
+		return ""
 	}
 	trunc := strings.TrimRight(truncateUTF8Bytes(firstTitle, limit), " .")
+	if trunc == "" {
+		return ""
+	}
 	return trunc + "{ellipsis}"
 }
 
