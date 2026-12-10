@@ -956,4 +956,13 @@ func TestTVCommandAdapterTranslatesCommandConflict(t *testing.T) {
 	if !errors.Is(err, sonarr.ErrCommandConflict) {
 		t.Fatalf("conflicting EnqueueCommand err = %v, want errors.Is(sonarr.ErrCommandConflict)", err)
 	}
+	if !errors.Is(err, scheduler.ErrCommandConflict) {
+		t.Fatalf("conflicting EnqueueCommand err = %v, want errors.Is(scheduler.ErrCommandConflict)", err)
+	}
+	if count := strings.Count(err.Error(), "conflicting active command"); count != 1 {
+		t.Fatalf("conflicting EnqueueCommand err = %q, want prefix once (got %d)", err.Error(), count)
+	}
+	if !strings.Contains(err.Error(), "importMode") {
+		t.Fatalf("conflicting EnqueueCommand err = %q, want importMode details preserved", err.Error())
+	}
 }

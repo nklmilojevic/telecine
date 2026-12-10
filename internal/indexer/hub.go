@@ -511,8 +511,8 @@ func (h *Hub) fanOut(
 
 	wg.Wait()
 
-	sortedAll := sortParsedReleases(allParsed)
 	deduped := deduplicateAndSortReleases(allParsed)
+	sortedAll := sortParsedReleases(allParsed)
 	sort.Slice(allErrors, func(i, j int) bool {
 		return allErrors[i].IndexerID < allErrors[j].IndexerID
 	})

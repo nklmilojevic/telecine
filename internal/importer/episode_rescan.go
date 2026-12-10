@@ -66,21 +66,27 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 		episodes = append(episodes, episodeFromSQLC(r))
 	}
 
+	pendingCleanup, err := imp.loadPendingCleanup(ctx, seriesPendingCleanupKey(mergedSeries.ID))
+	if err != nil {
+		return nil, err
+	}
+
 	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
 	// before taking the disk snapshot or altering episode_files / episode links.
+	backupScanner := newRecoveryBackupScanner()
 	for _, row := range existingRows {
 		rowPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
 		if rowPath == "" {
 			continue
 		}
-		resolvedOld, cerr := EnsureContained(seriesDir, rowPath)
+		leafOld, cerr := resolveContainedLeaf(seriesDir, rowPath)
 		if cerr != nil {
 			continue
 		}
-		if _, cerr := EnsureContained(matchedRoot, resolvedOld); cerr != nil {
+		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
 			continue
 		}
-		if _, rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.ID, matchedRoot); rerr != nil {
+		if _, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot); rerr != nil {
 			return nil, rerr
 		}
 	}
@@ -182,6 +188,9 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	sort.Strings(untrackedPaths)
 
 	for _, diskPath := range untrackedPaths {
+		if isPendingDisposalForPath(pendingCleanup, diskPath) {
+			continue
+		}
 		info := diskFiles[diskPath]
 		parsed := parser.ParseEpisodePath(diskPath)
 		if parsed == nil || !hasParsedEpisodeTarget(parsed) {

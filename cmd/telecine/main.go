@@ -553,11 +553,23 @@ func (a *tvCommandAdapter) EnqueueCommand(ctx context.Context, name string, body
 			return sonarr.CommandResource{}, fmt.Errorf("%w: %s", sonarr.ErrUnknownCommand, name)
 		}
 		if errors.Is(err, scheduler.ErrCommandConflict) {
-			return sonarr.CommandResource{}, fmt.Errorf("%w: %s", sonarr.ErrCommandConflict, err.Error())
+			return sonarr.CommandResource{}, sonarrConflictError{err: err}
 		}
 		return sonarr.CommandResource{}, err
 	}
 	return schedulerCommandToSonarrResource(cmd), nil
+}
+
+type sonarrConflictError struct {
+	err error
+}
+
+func (e sonarrConflictError) Error() string { return e.err.Error() }
+
+func (e sonarrConflictError) Unwrap() error { return e.err }
+
+func (e sonarrConflictError) Is(target error) bool {
+	return target == sonarr.ErrCommandConflict
 }
 
 func (a *tvCommandAdapter) ListCommands(ctx context.Context) ([]sonarr.CommandResource, error) {

@@ -1188,7 +1188,7 @@ func (s *SeriesService) hydrateSeries(ctx context.Context, row sqlc.Series) (*do
 }
 
 func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain.Series) error {
-	candidateRoots, err := s.knownRootFolders(ctx, series.RootFolderPath)
+	candidateRoots, err := knownRootFolders(ctx, s.store, series.RootFolderPath)
 	if err != nil {
 		return err
 	}
@@ -1229,7 +1229,7 @@ func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc
 	if strings.TrimSpace(series.Path) != "" {
 		allowedBases = append(allowedBases, series.Path)
 	} else {
-		roots, err := s.knownRootFolders(ctx, series.RootFolderPath)
+		roots, err := knownRootFolders(ctx, s.store, series.RootFolderPath)
 		if err != nil {
 			return err
 		}
@@ -1256,23 +1256,6 @@ func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc
 		return fmt.Errorf("%w: refusing to delete folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
 	return os.Remove(resolvedTarget)
-}
-
-func (s *SeriesService) knownRootFolders(ctx context.Context, fallbackRoot string) ([]string, error) {
-	roots, err := s.store.ReadQueries().ListRootFolders(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list root folders: %w", err)
-	}
-	var candidateRoots []string
-	for _, rf := range roots {
-		if strings.TrimSpace(rf.Path) != "" {
-			candidateRoots = append(candidateRoots, rf.Path)
-		}
-	}
-	if len(candidateRoots) == 0 && strings.TrimSpace(fallbackRoot) != "" {
-		candidateRoots = append(candidateRoots, fallbackRoot)
-	}
-	return candidateRoots, nil
 }
 
 func validateAddSeriesPathInputs(rawRoot, explicitPath string) error {

@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -275,9 +274,20 @@ type recoveryBackup struct {
 	hasRowID bool
 }
 
-func findRecoveryBackups(dst string) ([]recoveryBackup, error) {
-	dir, prefix := backupPrefixForDest(dst)
-	entries, err := os.ReadDir(dir)
+type indexedRecoveryBackup struct {
+	backup recoveryBackup
+	order  int
+}
+
+type dirRecoveryBackupIndex struct {
+	byTaggedPref map[string][]indexedRecoveryBackup
+	byLegacyName map[string]indexedRecoveryBackup
+}
+
+var readDirForBackups = os.ReadDir
+
+func indexDirRecoveryBackups(dir string) (*dirRecoveryBackupIndex, error) {
+	entries, err := readDirForBackups(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -285,37 +295,115 @@ func findRecoveryBackups(dst string) ([]recoveryBackup, error) {
 		return nil, fmt.Errorf("read directory %q for recovery backups: %w", dir, err)
 	}
 
-	taggedPrefix := prefix + backupRowTagPrefix
-	legacyName := filepath.Base(backupPathForDest(dst))
-
-	var found []recoveryBackup
-	for _, entry := range entries {
+	var idx *dirRecoveryBackupIndex
+	for order, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, BackupFileSuffix) {
 			continue
 		}
-		if strings.HasPrefix(name, taggedPrefix) {
-			idStr := strings.TrimSuffix(strings.TrimPrefix(name, taggedPrefix), BackupFileSuffix)
-			if rowID, ok := parsePositiveRowID(idStr); ok {
-				found = append(found, recoveryBackup{
-					path:     filepath.Join(dir, name),
-					rowID:    rowID,
-					hasRowID: true,
-				})
-				continue
+		if idx == nil {
+			idx = &dirRecoveryBackupIndex{
+				byTaggedPref: make(map[string][]indexedRecoveryBackup),
+				byLegacyName: make(map[string]indexedRecoveryBackup),
 			}
 		}
-		if name == legacyName {
-			found = append(found, recoveryBackup{
-				path:     filepath.Join(dir, name),
+
+		fullPath := filepath.Join(dir, name)
+		withoutSuffix := strings.TrimSuffix(name, BackupFileSuffix)
+		if tagPos := strings.LastIndex(withoutSuffix, backupRowTagPrefix); tagPos > 0 {
+			idStr := withoutSuffix[tagPos+len(backupRowTagPrefix):]
+			if rowID, ok := parsePositiveRowID(idStr); ok {
+				prefix := withoutSuffix[:tagPos]
+				idx.byTaggedPref[prefix] = append(idx.byTaggedPref[prefix], indexedRecoveryBackup{
+					backup: recoveryBackup{
+						path:     fullPath,
+						rowID:    rowID,
+						hasRowID: true,
+					},
+					order: order,
+				})
+			}
+		}
+		idx.byLegacyName[name] = indexedRecoveryBackup{
+			backup: recoveryBackup{
+				path:     fullPath,
 				hasRowID: false,
-			})
+			},
+			order: order,
 		}
 	}
-	sort.Slice(found, func(i, j int) bool {
-		return found[i].path < found[j].path
-	})
-	return found, nil
+	return idx, nil
+}
+
+func (idx *dirRecoveryBackupIndex) match(dst string) []recoveryBackup {
+	if idx == nil || (len(idx.byTaggedPref) == 0 && len(idx.byLegacyName) == 0) {
+		return nil
+	}
+
+	_, prefix := backupPrefixForDest(dst)
+	legacyName := filepath.Base(backupPathForDest(dst))
+
+	tagged := idx.byTaggedPref[prefix]
+	legacy, hasLegacy := idx.byLegacyName[legacyName]
+
+	if len(tagged) == 0 {
+		if !hasLegacy {
+			return nil
+		}
+		return []recoveryBackup{legacy.backup}
+	}
+
+	found := make([]recoveryBackup, 0, len(tagged)+1)
+	legacyInserted := !hasLegacy
+	for _, item := range tagged {
+		if !legacyInserted {
+			if legacy.order == item.order {
+				legacyInserted = true
+			} else if legacy.order < item.order {
+				found = append(found, legacy.backup)
+				legacyInserted = true
+			}
+		}
+		found = append(found, item.backup)
+	}
+	if !legacyInserted {
+		found = append(found, legacy.backup)
+	}
+	return found
+}
+
+type recoveryBackupScanner struct {
+	byDir map[string]*dirRecoveryBackupIndex
+}
+
+func newRecoveryBackupScanner() *recoveryBackupScanner {
+	return &recoveryBackupScanner{
+		byDir: make(map[string]*dirRecoveryBackupIndex),
+	}
+}
+
+func (s *recoveryBackupScanner) find(dst string) ([]recoveryBackup, error) {
+	dir, _ := backupPrefixForDest(dst)
+	cleanedDir := filepath.Clean(dir)
+	idx, ok := s.byDir[cleanedDir]
+	if !ok {
+		var err error
+		idx, err = indexDirRecoveryBackups(cleanedDir)
+		if err != nil {
+			return nil, err
+		}
+		s.byDir[cleanedDir] = idx
+	}
+	return idx.match(dst), nil
+}
+
+func findRecoveryBackups(dst string) ([]recoveryBackup, error) {
+	dir, _ := backupPrefixForDest(dst)
+	idx, err := indexDirRecoveryBackups(dir)
+	if err != nil {
+		return nil, err
+	}
+	return idx.match(dst), nil
 }
 
 func parsePositiveRowID(s string) (int64, bool) {

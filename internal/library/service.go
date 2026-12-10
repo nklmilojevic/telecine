@@ -404,7 +404,7 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 	}
 
 	if strings.TrimSpace(movie.Path) != "" {
-		configuredRoots, err := s.knownRootFolders(ctx, "")
+		configuredRoots, err := knownRootFolders(ctx, s.store, "")
 		if err != nil {
 			return nil, err
 		}
@@ -576,8 +576,8 @@ func (s *Service) resolveMoviePath(rootFolder, explicitPath string, movie domain
 	return joined, nil
 }
 
-func (s *Service) knownRootFolders(ctx context.Context, fallbackRoot string) ([]string, error) {
-	roots, err := s.store.ReadQueries().ListRootFolders(ctx)
+func knownRootFolders(ctx context.Context, st *store.Store, fallbackRoot string) ([]string, error) {
+	roots, err := st.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list root folders: %w", err)
 	}
@@ -622,7 +622,7 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 		return "", "", fmt.Errorf("lstat source movie directory %q: %w", oldPath, lerr)
 	}
 
-	candidateRoots, err := s.knownRootFolders(ctx, "")
+	candidateRoots, err := knownRootFolders(ctx, s.store, "")
 	if err != nil {
 		return "", "", err
 	}
@@ -656,7 +656,7 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 }
 
 func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
-	candidateRoots, err := s.knownRootFolders(ctx, movie.RootFolderPath)
+	candidateRoots, err := knownRootFolders(ctx, s.store, movie.RootFolderPath)
 	if err != nil {
 		return err
 	}
