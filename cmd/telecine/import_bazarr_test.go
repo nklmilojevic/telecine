@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
 
@@ -33,4 +34,16 @@ func TestParseImportBazarrOptionsValidation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("positional arg error never leaks api key", func(t *testing.T) {
+		var stderr bytes.Buffer
+		secret := "super-secret-bazarr-token-999"
+		_, err := parseImportBazarrOptions([]string{"stray-arg", "--api-key", secret}, &stderr)
+		if err == nil {
+			t.Fatal("expected error for stray positional argument")
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(stderr.String(), secret) {
+			t.Fatalf("secret leaked in error=%q stderr=%q", err.Error(), stderr.String())
+		}
+	})
 }

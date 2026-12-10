@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -812,4 +813,185 @@ func TestDryRunExistingWALTargetSnapshotAndDuplicateBlocklist(t *testing.T) {
 	if afterMovie.SubtitleProfileID.Valid {
 		t.Fatalf("dry-run mutated live target DB movie subtitle profile: %+v", afterMovie.SubtitleProfileID)
 	}
+}
+
+func TestRound3CorrectnessAndBounds(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("legacy score denominator consistent across 100 and 101", func(t *testing.T) {
+		s100 := normalizeBazarrHistoryScore(sql.NullFloat64{Float64: 100, Valid: true}, sql.NullFloat64{}, 120)
+		s101 := normalizeBazarrHistoryScore(sql.NullFloat64{Float64: 101, Valid: true}, sql.NullFloat64{}, 120)
+		if s100 != 83.33 || s101 != 84.17 {
+			t.Fatalf("expected monotonic legacy scores 83.33 and 84.17, got %v and %v", s100, s101)
+		}
+	})
+
+	t.Run("enabled default with missing profile ID preserves existing Telecine default", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		subSvc := subtitle.NewService(st, nil, nil, nil)
+		if err := subSvc.SeedDefaults(ctx); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := subSvc.GetSettings(ctx)
+		if before.DefaultMovieProfileID == 0 || before.DefaultSeriesProfileID == 0 {
+			t.Fatalf("expected seeded default profile IDs, got %+v", before)
+		}
+
+		yamlPath := filepath.Join(dir, "config.yaml")
+		_ = os.WriteFile(yamlPath, []byte("general:\n  movie_default_enabled: true\n  movie_default_profile: \"\"\n  serie_default_enabled: true\n"), 0o600)
+		rep, err := Import(ctx, Options{ConfigYAML: yamlPath, TargetStore: st})
+		if err != nil {
+			t.Fatalf("import failed: %v", err)
+		}
+		after, _ := subSvc.GetSettings(ctx)
+		if after.DefaultMovieProfileID != before.DefaultMovieProfileID || after.DefaultSeriesProfileID != before.DefaultSeriesProfileID {
+			t.Fatalf("missing default profile IDs cleared existing defaults: before=%+v after=%+v", before, after)
+		}
+		if len(rep.Warnings) < 2 {
+			t.Fatalf("expected warnings for missing movie/series default profile IDs, got %+v", rep.Warnings)
+		}
+	})
+
+	t.Run("duplicate normalized items unchanged on rerun, audio restrictions and forced cutoff warn", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		bdbPath := filepath.Join(dir, "bazarr.db")
+		bdb, _ := sql.Open("sqlite", bdbPath)
+		_, err = bdb.Exec(`
+			CREATE TABLE table_languages_profiles (profileId INTEGER PRIMARY KEY, name TEXT NOT NULL, cutoff INTEGER, items TEXT NOT NULL, mustContain TEXT, mustNotContain TEXT);
+			CREATE TABLE table_movies (radarrId INTEGER PRIMARY KEY, tmdbId TEXT, imdbId TEXT, title TEXT, profileId INTEGER);
+			CREATE TABLE table_history_movie (id INTEGER PRIMARY KEY, radarrId INTEGER, action INTEGER, provider TEXT, language TEXT, score REAL, score_out_of REAL, subtitles_path TEXT, description TEXT, timestamp TEXT);
+			INSERT INTO table_languages_profiles VALUES (
+				1,
+				'Forced Cutoff Profile',
+				2,
+				'[{"id":1,"language":"en","hi":"False","forced":"False","audio_exclude":"True"},{"id":3,"language":"eng","hi":"False","forced":"False"},{"id":2,"language":"en","hi":"False","forced":"True"}]',
+				'[]',
+				'[]'
+			);
+			INSERT INTO table_movies VALUES (1, '1001', 'tt0001001', 'Unmatched A', 1);
+			INSERT INTO table_movies VALUES (2, '1002', 'tt0001002', 'Unmatched B', 1);
+			INSERT INTO table_history_movie VALUES (1, 1, 1, 'opensubtitlescom', 'en', 110, 120, '', 'English downloaded', '2026-01-01 12:00:00');
+			INSERT INTO table_history_movie VALUES (2, 2, 1, 'opensubtitlescom', 'en', 110, 120, '', 'English downloaded', '2026-01-01 12:00:00');
+		`)
+		_ = bdb.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rep1, err := Import(ctx, Options{FromDB: bdbPath, TargetStore: st, IncludeHistory: true})
+		if err != nil {
+			t.Fatalf("first import: %v", err)
+		}
+		if rep1.Counts.LanguageProfiles.Created != 1 {
+			t.Fatalf("expected 1 created profile, got %+v", rep1.Counts.LanguageProfiles)
+		}
+		if rep1.Counts.History.Created != 2 {
+			t.Fatalf("expected 2 distinct unmatched history rows, got %+v", rep1.Counts.History)
+		}
+		joinedWarn := strings.Join(rep1.Warnings, "\n")
+		if !strings.Contains(joinedWarn, "audio_exclude/audio_only_include") {
+			t.Fatalf("expected audio restriction warning, got %v", rep1.Warnings)
+		}
+		if !strings.Contains(joinedWarn, "omitted cutoff") {
+			t.Fatalf("expected forced cutoff warning, got %v", rep1.Warnings)
+		}
+
+		subSvc := subtitle.NewService(st, nil, nil, nil)
+		profs, _ := subSvc.ListProfiles(ctx)
+		if len(profs) != 1 || profs[0].CutoffCode2 != "" || len(profs[0].Items) != 2 {
+			t.Fatalf("expected deduplicated 2 items and empty cutoff for forced cutoff item, got %+v", profs)
+		}
+
+		// Rerun must report Unchanged for both the deduplicated profile and the two unmatched history rows!
+		rep2, err := Import(ctx, Options{FromDB: bdbPath, TargetStore: st, IncludeHistory: true})
+		if err != nil {
+			t.Fatalf("second import: %v", err)
+		}
+		if rep2.Counts.LanguageProfiles.Unchanged != 1 || rep2.Counts.LanguageProfiles.Updated != 0 {
+			t.Fatalf("expected rerun profile Unchanged=1 Updated=0, got %+v", rep2.Counts.LanguageProfiles)
+		}
+		if rep2.Counts.History.Unchanged != 2 || rep2.Counts.History.Created != 0 {
+			t.Fatalf("expected rerun unmatched history Unchanged=2 Created=0, got %+v", rep2.Counts.History)
+		}
+	})
+
+	t.Run("live API rejects null profiles and repeated pagination pages without progress", func(t *testing.T) {
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// 1. Null profiles response rejected
+		nullSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/system/settings":
+				_, _ = w.Write([]byte(`{"general":{"minimum_score":70}}`))
+			case "/api/system/languages/profiles":
+				_, _ = w.Write([]byte(`null`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer nullSrv.Close()
+		if _, err := Import(ctx, Options{FromURL: nullSrv.URL, FromAPIKey: "k", HTTPClient: nullSrv.Client(), TargetStore: st}); err == nil || !strings.Contains(err.Error(), "null") {
+			t.Fatalf("expected null profiles error, got %v", err)
+		}
+
+		// 2. Repeated full page without total rejected
+		fullPageRows := make([]map[string]any, bazarrAPIPageSize)
+		for i := range fullPageRows {
+			fullPageRows[i] = map[string]any{"radarrId": i + 1, "imdbId": fmt.Sprintf("tt%07d", i+1), "title": "Loop", "profileId": 1}
+		}
+		loopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/system/settings":
+				_, _ = w.Write([]byte(`{"general":{"minimum_score":70}}`))
+			case "/api/system/languages/profiles":
+				_, _ = w.Write([]byte(`[{"profileId":1,"name":"Audio Restricted","cutoff":1,"items":[{"id":1,"language":"en","hi":"True","forced":"False","audio_only_include":"True"}]}]`))
+			case "/api/movies":
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": fullPageRows})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer loopSrv.Close()
+		if _, err := Import(ctx, Options{FromURL: loopSrv.URL, FromAPIKey: "k", HTTPClient: loopSrv.Client(), TargetStore: st}); err == nil || !strings.Contains(err.Error(), "repeated identical page") {
+			t.Fatalf("expected repeated pagination error, got %v", err)
+		}
+
+		// 3. Live API propagates audio restriction + HI cutoff warnings cleanly
+		warnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/system/settings":
+				_, _ = w.Write([]byte(`{"general":{"minimum_score":70}}`))
+			case "/api/system/languages/profiles":
+				_, _ = w.Write([]byte(`[{"profileId":1,"name":"Live HI Cutoff","cutoff":1,"items":[{"id":1,"language":"en","hi":"True","forced":"False","audio_only_include":"True"}]}]`))
+			case "/api/movies", "/api/series":
+				_, _ = w.Write([]byte(`{"data":[],"total":0}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer warnSrv.Close()
+		rep, err := Import(ctx, Options{FromURL: warnSrv.URL, FromAPIKey: "k", HTTPClient: warnSrv.Client(), TargetStore: st})
+		if err != nil {
+			t.Fatalf("live warning test failed: %v", err)
+		}
+		joined := strings.Join(rep.Warnings, "\n")
+		if !strings.Contains(joined, "audio_exclude/audio_only_include") || !strings.Contains(joined, "omitted cutoff") {
+			t.Fatalf("expected live audio restriction and HI cutoff warnings, got %v", rep.Warnings)
+		}
+	})
 }

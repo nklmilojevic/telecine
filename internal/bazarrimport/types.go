@@ -221,42 +221,63 @@ type BazarrHistoryEntry struct {
 	SubtitlePath  string
 	Description   string
 	Timestamp     time.Time
+	// SourceRef uniquely identifies the upstream Bazarr record (e.g. radarr:42) when
+	// TMDB/TVDB/IMDb IDs are absent or not yet present in Telecine.
+	SourceRef string
 }
 
 // --- Bazarr parsing helpers ---
 
 type rawBazarrProfileItem struct {
-	ID       any    `json:"id"`
-	Language string `json:"language"`
-	HI       any    `json:"hi"`
-	Forced   any    `json:"forced"`
+	ID               any    `json:"id"`
+	Language         string `json:"language"`
+	HI               any    `json:"hi"`
+	Forced           any    `json:"forced"`
+	AudioExclude     any    `json:"audio_exclude"`
+	AudioOnlyInclude any    `json:"audio_only_include"`
 }
 
-func parseBazarrProfileItems(rawJSON string, cutoffID *int64) ([]subtitle.LanguageItem, string) {
+func parseBazarrProfileItems(profileName, rawJSON string, cutoffID *int64) ([]subtitle.LanguageItem, string, []string) {
 	var rawItems []rawBazarrProfileItem
 	if err := json.Unmarshal([]byte(strings.TrimSpace(rawJSON)), &rawItems); err != nil {
-		return nil, ""
+		return nil, "", nil
 	}
 	items := make([]subtitle.LanguageItem, 0, len(rawItems))
 	var cutoffCode2 string
+	var warnings []string
 	for _, ri := range rawItems {
 		code2, ok := subtitle.NormalizeLanguageCode(ri.Language)
 		if !ok {
 			continue
 		}
+		forced := parseFlexBool(ri.Forced)
+		hi := parseFlexBool(ri.HI)
+		if parseFlexBool(ri.AudioExclude) || parseFlexBool(ri.AudioOnlyInclude) {
+			warnings = append(warnings, fmt.Sprintf(
+				"Bazarr profile %q language %s uses audio_exclude/audio_only_include which Telecine does not model; imported without audio-track restriction",
+				strings.TrimSpace(profileName), code2,
+			))
+		}
 		items = append(items, subtitle.LanguageItem{
 			Code2:  code2,
 			Name:   subtitle.LanguageDisplayName(code2),
-			Forced: parseFlexBool(ri.Forced),
-			HI:     parseFlexBool(ri.HI),
+			Forced: forced,
+			HI:     hi,
 		})
 		if cutoffID != nil && *cutoffID > 0 && *cutoffID != 65535 {
 			if idVal, ok := parseFlexInt64(ri.ID); ok && idVal == *cutoffID {
-				cutoffCode2 = code2
+				if forced || hi {
+					warnings = append(warnings, fmt.Sprintf(
+						"Bazarr profile %q cutoff targets %s (forced=%t, hi=%t), which cannot be represented as a language-only cutoff in Telecine; omitted cutoff",
+						strings.TrimSpace(profileName), code2, forced, hi,
+					))
+				} else {
+					cutoffCode2 = code2
+				}
 			}
 		}
 	}
-	return items, cutoffCode2
+	return items, cutoffCode2, warnings
 }
 
 // parsePythonOrJSONStringList parses either a JSON array (["a","b"]) or a Python literal list

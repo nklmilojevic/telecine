@@ -375,7 +375,7 @@
 	}
 
 	function currentInputMatchesPreview(snap: PreviewSnapshot | null): boolean {
-		if (!snap || snap.app !== sourceApp) return false;
+		if (!snap || snap.app !== sourceApp || snap.origin !== activeTab) return false;
 		if (snap.origin === 'upload') {
 			if (!selectedFile || snap.file !== selectedFile) return false;
 			if ((snap.app === 'radarr' || snap.app === 'bazarr') && snap.includeHistory !== includeHistory) {
@@ -628,7 +628,7 @@
 			</p>
 		</div>
 
-		<div class="inline-flex rounded-xl border border-[#252936] bg-[#13151b] p-1" role="tablist" aria-label="Migration source">
+		<div class="inline-flex max-w-full flex-wrap rounded-xl border border-[#252936] bg-[#13151b] p-1" role="tablist" aria-label="Migration source">
 			{#each sourceTabs as st (st.id)}
 				<button
 					type="button"

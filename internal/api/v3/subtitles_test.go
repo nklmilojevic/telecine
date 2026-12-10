@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/bazarrimport"
@@ -235,5 +237,43 @@ func TestBazarrMigrationEndpoint(t *testing.T) {
 	srv.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400 for unrelated zip, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// Compressed oversized config.yaml (>4 MiB uncompressed) must return HTTP 400 (not 500).
+	var bigZip bytes.Buffer
+	bigZW := zip.NewWriter(&bigZip)
+	bigF, _ := bigZW.Create("config.yaml")
+	_, _ = bigF.Write([]byte("general:\n  minimum_score: 70\n# " + strings.Repeat("A", (4<<20)+64) + "\n"))
+	_ = bigZW.Close()
+
+	var bigBody bytes.Buffer
+	bigMW := multipart.NewWriter(&bigBody)
+	bigFW, _ := bigMW.CreateFormFile("file", "oversized.zip")
+	_, _ = bigFW.Write(bigZip.Bytes())
+	_ = bigMW.Close()
+
+	bigReq := httptest.NewRequest(http.MethodPost, "/api/v3/migration/bazarr", &bigBody)
+	bigReq.Header.Set("X-Api-Key", cfg.APIKey)
+	bigReq.Header.Set("Content-Type", bigMW.FormDataContentType())
+	bigRec := httptest.NewRecorder()
+	srv.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for oversized zip entry, got %d body=%s", bigRec.Code, bigRec.Body.String())
+	}
+
+	// Rejected live Bazarr API key (upstream 401) must return HTTP 400 (not 500).
+	rejectBazarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer rejectBazarr.Close()
+
+	livePayload := fmt.Sprintf(`{"url":%q,"apiKey":"wrong-key","dryRun":true}`, rejectBazarr.URL)
+	liveReq := httptest.NewRequest(http.MethodPost, "/api/v3/migration/bazarr", strings.NewReader(livePayload))
+	liveReq.Header.Set("X-Api-Key", cfg.APIKey)
+	liveReq.Header.Set("Content-Type", "application/json")
+	liveRec := httptest.NewRecorder()
+	srv.ServeHTTP(liveRec, liveReq)
+	if liveRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for rejected live Bazarr API key, got %d body=%s", liveRec.Code, liveRec.Body.String())
 	}
 }

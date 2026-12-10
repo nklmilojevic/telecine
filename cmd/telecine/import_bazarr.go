@@ -83,7 +83,7 @@ func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOpti
 		return importBazarrOptions{}, err
 	}
 	if fs.NArg() > 0 {
-		return importBazarrOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return importBazarrOptions{}, errors.New("unexpected positional arguments")
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {

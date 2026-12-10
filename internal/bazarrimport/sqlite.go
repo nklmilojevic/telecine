@@ -221,7 +221,7 @@ func extractZipEntryToFile(f *zip.File, dest string, limit int64) error {
 		return closeErr
 	}
 	if n > limit {
-		return fmt.Errorf("entry exceeds safety limit of %d bytes", limit)
+		return fmt.Errorf("%w: entry exceeds safety limit of %d bytes", ErrInvalidInput, limit)
 	}
 	return nil
 }
@@ -238,7 +238,7 @@ func readZipEntryBytes(f *zip.File, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("entry exceeds safety limit of %d bytes", limit)
+		return nil, fmt.Errorf("%w: entry exceeds safety limit of %d bytes", ErrInvalidInput, limit)
 	}
 	return data, nil
 }
@@ -360,19 +360,27 @@ func applyBazarrYAML(snap *Snapshot, yamlBytes []byte) (bool, error) {
 			settings.StripHearingImpaired = &hasHI
 		}
 		if g.MovieDefaultEnabled != nil {
-			settings.DefaultMovieProfileSet = true
-			if *g.MovieDefaultEnabled {
-				if pid, ok := parseFlexInt64(g.MovieDefaultProfile); ok && pid > 0 {
-					settings.DefaultMovieProfile = pid
-				}
+			if !*g.MovieDefaultEnabled {
+				settings.DefaultMovieProfileSet = true
+				settings.DefaultMovieProfile = 0
+			} else if pid, ok := parseFlexInt64(g.MovieDefaultProfile); ok && pid > 0 {
+				settings.DefaultMovieProfileSet = true
+				settings.DefaultMovieProfile = pid
+			} else {
+				recognized = true
+				snap.Warnings = append(snap.Warnings, "Bazarr movie_default_enabled is true but movie_default_profile is missing or invalid; kept existing Telecine default movie subtitle profile")
 			}
 		}
 		if g.SerieDefaultEnabled != nil {
-			settings.DefaultSeriesProfileSet = true
-			if *g.SerieDefaultEnabled {
-				if pid, ok := parseFlexInt64(g.SerieDefaultProfile); ok && pid > 0 {
-					settings.DefaultSeriesProfile = pid
-				}
+			if !*g.SerieDefaultEnabled {
+				settings.DefaultSeriesProfileSet = true
+				settings.DefaultSeriesProfile = 0
+			} else if pid, ok := parseFlexInt64(g.SerieDefaultProfile); ok && pid > 0 {
+				settings.DefaultSeriesProfileSet = true
+				settings.DefaultSeriesProfile = pid
+			} else {
+				recognized = true
+				snap.Warnings = append(snap.Warnings, "Bazarr serie_default_enabled is true but serie_default_profile is missing or invalid; kept existing Telecine default series subtitle profile")
 			}
 		}
 		if hasAnySettingValue(settings) {
@@ -540,7 +548,8 @@ func loadBazarrProfilesSQLite(ctx context.Context, db *sql.DB, snap *Snapshot) e
 			v := cutoff.Int64
 			cutoffPtr = &v
 		}
-		items, cutoffCode2 := parseBazarrProfileItems(itemsJSON.String, cutoffPtr)
+		items, cutoffCode2, itemWarnings := parseBazarrProfileItems(name.String, itemsJSON.String, cutoffPtr)
+		snap.Warnings = append(snap.Warnings, itemWarnings...)
 		if len(items) == 0 {
 			snap.Warnings = append(snap.Warnings, fmt.Sprintf("Skipped Bazarr language profile %q (no recognized languages)", name.String))
 			continue
@@ -835,6 +844,10 @@ func loadBazarrHistorySQLite(
 			if !validTS && strings.TrimSpace(ts.String) != "" {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on movie history entry; stored with zero timestamp", ts.String))
 			}
+			sourceRef := ""
+			if radarrID.Valid && radarrID.Int64 > 0 {
+				sourceRef = fmt.Sprintf("radarr:%d", radarrID.Int64)
+			}
 			snap.History = append(snap.History, BazarrHistoryEntry{
 				MediaType:    "movie",
 				TMDBID:       mRef.TMDBID,
@@ -848,6 +861,7 @@ func loadBazarrHistorySQLite(
 				SubtitlePath: strings.TrimSpace(subPath.String),
 				Description:  strings.TrimSpace(desc.String),
 				Timestamp:    parsedTS,
+				SourceRef:    sourceRef,
 			})
 		}
 		rowErr := rows.Err()
@@ -892,6 +906,10 @@ func loadBazarrHistorySQLite(
 			if !validTS && strings.TrimSpace(ts.String) != "" {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("Unrecognized timestamp %q on episode history entry; stored with zero timestamp", ts.String))
 			}
+			sourceRef := ""
+			if seriesID.Valid || epID.Valid {
+				sourceRef = fmt.Sprintf("sonarr:%d:ep:%d", seriesID.Int64, epID.Int64)
+			}
 			snap.History = append(snap.History, BazarrHistoryEntry{
 				MediaType:     "series",
 				TVDBID:        sRef.TVDBID,
@@ -907,6 +925,7 @@ func loadBazarrHistorySQLite(
 				SubtitlePath:  strings.TrimSpace(subPath.String),
 				Description:   strings.TrimSpace(desc.String),
 				Timestamp:     parsedTS,
+				SourceRef:     sourceRef,
 			})
 		}
 		rowErr := rows.Err()
@@ -920,16 +939,17 @@ func loadBazarrHistorySQLite(
 
 // normalizeBazarrHistoryScore converts Bazarr raw scores to Telecine's 0..100 scale,
 // preserving fractional percentages to two decimal places (e.g. 325/360 -> 90.28).
+// When score_out_of is absent, legacy raw scores are consistently normalized by legacyMax
+// (120 for movies, 360 for episodes).
 func normalizeBazarrHistoryScore(score, scoreOutOf sql.NullFloat64, legacyMax float64) float64 {
 	if !score.Valid || score.Float64 <= 0 {
 		return 0
 	}
-	denom := 0.0
+	denom := legacyMax
 	if scoreOutOf.Valid && scoreOutOf.Float64 > 0 {
 		denom = scoreOutOf.Float64
-	} else if score.Float64 > 100 && legacyMax > 0 {
-		denom = legacyMax
-	} else {
+	}
+	if denom <= 0 {
 		return math.Round(score.Float64*100) / 100
 	}
 	pct := math.Round(((score.Float64*100.0)/denom)*100) / 100

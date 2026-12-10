@@ -221,12 +221,17 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 			report.Counts.LanguageProfiles.Skipped++
 			continue
 		}
-		desired := subtitle.Profile{
+		desired, nerr := subtitle.NormalizeProfile(subtitle.Profile{
 			Name:           bp.Name,
 			Items:          bp.Items,
 			CutoffCode2:    bp.CutoffCode2,
 			MustContain:    bp.MustContain,
 			MustNotContain: bp.MustNotContain,
+		})
+		if nerr != nil {
+			report.Counts.LanguageProfiles.Skipped++
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Skipped profile %q: %v", bp.Name, nerr))
+			continue
 		}
 		if prev, exists := byName[key]; exists {
 			if profilesEqual(prev, desired) {
@@ -617,6 +622,8 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 					movieID = sql.NullInt64{Int64: m.ID, Valid: true}
 				} else if h.TMDBID > 0 || h.IMDbID != "" {
 					unmatchedRef = fmt.Sprintf("movie:%d:%s", h.TMDBID, strings.ToLower(strings.TrimSpace(h.IMDbID)))
+				} else if h.SourceRef != "" {
+					unmatchedRef = h.SourceRef
 				}
 			} else {
 				if ser, ok := lookupSeries(seriesByTVDB, seriesByIMDb, h.TVDBID, h.IMDbID); ok {
@@ -632,15 +639,24 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 					}
 				} else if h.TVDBID > 0 || h.IMDbID != "" {
 					unmatchedRef = fmt.Sprintf("series:%d:%s:s%de%d", h.TVDBID, strings.ToLower(strings.TrimSpace(h.IMDbID)), h.SeasonNumber, h.EpisodeNumber)
+				} else if h.SourceRef != "" {
+					unmatchedRef = h.SourceRef
 				}
 			}
 
 			tsStr := formatTimestampCanonical(h.Timestamp)
 			desc := h.Description
-			// For unmatched media with empty path/description, attach the source ref so distinct
-			// unmatched media events don't collapse into a shared zero-ID dedupe bucket across runs.
-			if unmatchedRef != "" && h.SubtitlePath == "" && desc == "" {
-				desc = "[" + unmatchedRef + "]"
+			// Whenever a history event belongs to media not yet in Telecine, embed the
+			// upstream media identity in description so distinct unmatched media events
+			// never collide on run 1 or on subsequent idempotent reruns.
+			if unmatchedRef != "" {
+				tag := "[" + unmatchedRef + "]"
+				switch {
+				case desc == "":
+					desc = tag
+				case !strings.Contains(desc, tag):
+					desc = desc + " " + tag
+				}
 			}
 			key := historyDedupeKey(
 				h.MediaType,
@@ -655,25 +671,10 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				h.SubtitlePath,
 				desc,
 				tsStr,
-				unmatchedRef,
 			)
-			// Also check DB-loaded key (which has empty unmatchedRef) so reruns remain idempotent!
-			dbKey := key
-			dbKey.unmatchedRef = ""
 			if _, dup := seenHist[key]; dup {
 				report.Counts.History.Unchanged++
 				continue
-			}
-			if unmatchedRef == "" {
-				if _, dup := seenHist[dbKey]; dup {
-					report.Counts.History.Unchanged++
-					continue
-				}
-			} else if h.SubtitlePath != "" || desc != "" {
-				if _, dup := seenHist[dbKey]; dup {
-					report.Counts.History.Unchanged++
-					continue
-				}
 			}
 			if !dryRun {
 				if _, err := st.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
@@ -766,7 +767,6 @@ type historyKey struct {
 	subtitlePath string
 	description  string
 	createdAt    string
-	unmatchedRef string
 }
 
 func historyDedupeKey(
@@ -774,7 +774,7 @@ func historyDedupeKey(
 	movieID, seriesID, episodeID int64,
 	action, provider, lang string,
 	forced, hi bool,
-	subPath, desc, ts, unmatchedRef string,
+	subPath, desc, ts string,
 ) historyKey {
 	return historyKey{
 		mediaType:    mediaType,
@@ -789,7 +789,6 @@ func historyDedupeKey(
 		subtitlePath: subPath,
 		description:  desc,
 		createdAt:    ts,
-		unmatchedRef: unmatchedRef,
 	}
 }
 
@@ -819,7 +818,6 @@ func loadAllHistoryKeys(ctx context.Context, st *store.Store) (map[historyKey]st
 				r.SubtitlePath,
 				r.Description,
 				r.CreatedAt,
-				"",
 			)
 			seen[k] = struct{}{}
 		}

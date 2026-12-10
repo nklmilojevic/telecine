@@ -95,7 +95,7 @@ telecine import-radarr   --from-db /path/to/radarr_backup.zip   --data-dir /conf
 telecine import-sonarr   --from-db /path/to/sonarr_backup.zip   --data-dir /config --dry-run
 telecine import-prowlarr --from-db /path/to/prowlarr_backup.zip --data-dir /config --dry-run
 telecine import-bazarr   --backup /path/to/bazarr_backup.zip    --data-dir /config --dry-run
-telecine import-bazarr   --url http://bazarr:6767 --api-key <KEY> --data-dir /config --dry-run
+telecine import-bazarr   --url http://bazarr:6767 --api-key "$BAZARR_API_KEY" --data-dir /config --dry-run
 ```
 
 Re-running any import is idempotent and skips unsupported providers with an explicit summary. For Bazarr, live API imports migrate settings, providers, language profiles, and movie/series profile assignments; supply a backup `.zip` (or `--from-db bazarr.db`) to also migrate subtitle history and blocklist.

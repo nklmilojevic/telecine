@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 const BASE_URL = (process.env.TELECINE_URL || 'http://127.0.0.1:7878').replace(/\/+$/, '');
@@ -374,46 +375,13 @@ async function main() {
 			await page.locator('main').getByRole('heading', { name: 'Bazarr migration' }).waitFor({ timeout: 10000 });
 			await page.getByText('Drop your Bazarr backup zip here').waitFor({ timeout: 5000 });
 			await assertNoHorizontalOverflow(page, 'desktop /migration?source=bazarr');
-			const makeMiniZip = (filename, content) => {
-				const nameBuf = Buffer.from(filename, 'utf8');
-				const dataBuf = Buffer.from(content, 'utf8');
-				let crc = 0xffffffff;
-				for (const byte of dataBuf) {
-					crc ^= byte;
-					for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-				}
-				crc = (crc ^ 0xffffffff) >>> 0;
-				const lfh = Buffer.alloc(30);
-				lfh.writeUInt32LE(0x04034b50, 0);
-				lfh.writeUInt16LE(20, 4);
-				lfh.writeUInt32LE(crc, 14);
-				lfh.writeUInt32LE(dataBuf.length, 18);
-				lfh.writeUInt32LE(dataBuf.length, 22);
-				lfh.writeUInt16LE(nameBuf.length, 26);
-				const cdh = Buffer.alloc(46);
-				cdh.writeUInt32LE(0x02014b50, 0);
-				cdh.writeUInt16LE(20, 4);
-				cdh.writeUInt16LE(20, 6);
-				cdh.writeUInt32LE(crc, 16);
-				cdh.writeUInt32LE(dataBuf.length, 20);
-				cdh.writeUInt32LE(dataBuf.length, 24);
-				cdh.writeUInt16LE(nameBuf.length, 28);
-				const cdOffset = lfh.length + nameBuf.length + dataBuf.length;
-				const cdSize = cdh.length + nameBuf.length;
-				const eocd = Buffer.alloc(22);
-				eocd.writeUInt32LE(0x06054b50, 0);
-				eocd.writeUInt16LE(1, 8);
-				eocd.writeUInt16LE(1, 10);
-				eocd.writeUInt32LE(cdSize, 12);
-				eocd.writeUInt32LE(cdOffset, 16);
-				return Buffer.concat([lfh, nameBuf, dataBuf, cdh, nameBuf, eocd]);
-			};
-			const bazarrZip1 = makeMiniZip('config.yaml', 'general:\n  minimum_score: 77\n');
-			const bazarrZip2 = makeMiniZip('config.yaml', 'general:\n  minimum_score: 88\n');
+			const bazarrZipFixture = fs.readFileSync(
+				path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'bazarr-config-only.zip')
+			);
 			await page.locator('#migration-backup-file').setInputFiles({
 				name: 'bazarr_backup_v1.6.2_a.zip',
 				mimeType: 'application/zip',
-				buffer: bazarrZip1
+				buffer: bazarrZipFixture
 			});
 			await page.getByRole('button', { name: 'Preview (dry run)' }).click();
 			await page.getByRole('heading', { name: 'Dry-run preview' }).waitFor({ timeout: 10000 });
@@ -421,7 +389,7 @@ async function main() {
 			await page.locator('#migration-backup-file').setInputFiles({
 				name: 'bazarr_backup_v1.6.2_b.zip',
 				mimeType: 'application/zip',
-				buffer: bazarrZip2
+				buffer: bazarrZipFixture
 			});
 			if ((await page.getByRole('button', { name: 'Run import now' }).count()) !== 0) {
 				throw new Error('Expected Run import now button to disappear after replacing previewed Bazarr zip');

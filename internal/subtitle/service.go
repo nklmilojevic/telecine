@@ -1459,6 +1459,12 @@ func matchDesiredLanguage(desired []LanguageItem, cand Candidate) *LanguageItem 
 	return fallback
 }
 
+// NormalizeProfile validates and normalizes a subtitle profile using the same
+// deduplication and trimming rules applied when saving profiles.
+func NormalizeProfile(in Profile) (Profile, error) {
+	return normalizeProfileInput(in)
+}
+
 func normalizeProfileInput(in Profile) (Profile, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {

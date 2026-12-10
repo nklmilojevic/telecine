@@ -1,6 +1,7 @@
 package bazarrimport
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 const (
 	maxBazarrAPIResponseBytes int64 = 16 << 20 // 16 MiB per page
 	bazarrAPIPageSize               = 500
+	maxBazarrAPIPages               = 500 // 250,000 rows max per collection
 	maxBazarrAPIRedirects           = 10
 )
 
@@ -82,9 +84,13 @@ func extractFromLiveAPI(ctx context.Context, baseURL, apiKey string, includeHist
 	if err := json.Unmarshal(profRaw, &rawProfiles); err != nil {
 		return nil, fmt.Errorf("decode bazarr /api/system/languages/profiles JSON: %w", err)
 	}
+	if rawProfiles == nil {
+		return nil, fmt.Errorf("decode bazarr /api/system/languages/profiles JSON: null response")
+	}
 	for _, rp := range rawProfiles {
 		itemsBytes, _ := json.Marshal(rp.Items)
-		items, cutoffCode2 := parseBazarrProfileItems(string(itemsBytes), rp.Cutoff)
+		items, cutoffCode2, itemWarnings := parseBazarrProfileItems(rp.Name, string(itemsBytes), rp.Cutoff)
+		snap.Warnings = append(snap.Warnings, itemWarnings...)
 		if len(items) == 0 {
 			snap.Warnings = append(snap.Warnings, fmt.Sprintf("Skipped Bazarr language profile %q (no recognized languages)", rp.Name))
 			continue
@@ -117,12 +123,20 @@ func extractFromLiveAPI(ctx context.Context, baseURL, apiKey string, includeHist
 
 func fetchBazarrMoviesPaginated(ctx context.Context, client *http.Client, baseURL, apiKey string, snap *Snapshot) error {
 	start := 0
-	for {
+	var prevRaw []byte
+	for pageNum := 0; ; pageNum++ {
+		if pageNum >= maxBazarrAPIPages {
+			return fmt.Errorf("bazarr /api/movies pagination exceeded %d-page safety limit", maxBazarrAPIPages)
+		}
 		endpoint := fmt.Sprintf("%s/api/movies?start=%d&length=%d", baseURL, start, bazarrAPIPageSize)
 		raw, err := bazarrAPIGet(ctx, client, endpoint, apiKey)
 		if err != nil {
 			return fmt.Errorf("fetch bazarr /api/movies (start=%d): %w", start, err)
 		}
+		if prevRaw != nil && bytes.Equal(raw, prevRaw) {
+			return fmt.Errorf("bazarr /api/movies pagination repeated identical page at start=%d without progress", start)
+		}
+		prevRaw = raw
 		var page struct {
 			Data *[]struct {
 				TMDBID    any    `json:"tmdbId"`
@@ -167,12 +181,20 @@ func fetchBazarrMoviesPaginated(ctx context.Context, client *http.Client, baseUR
 
 func fetchBazarrSeriesPaginated(ctx context.Context, client *http.Client, baseURL, apiKey string, snap *Snapshot) error {
 	start := 0
-	for {
+	var prevRaw []byte
+	for pageNum := 0; ; pageNum++ {
+		if pageNum >= maxBazarrAPIPages {
+			return fmt.Errorf("bazarr /api/series pagination exceeded %d-page safety limit", maxBazarrAPIPages)
+		}
 		endpoint := fmt.Sprintf("%s/api/series?start=%d&length=%d", baseURL, start, bazarrAPIPageSize)
 		raw, err := bazarrAPIGet(ctx, client, endpoint, apiKey)
 		if err != nil {
 			return fmt.Errorf("fetch bazarr /api/series (start=%d): %w", start, err)
 		}
+		if prevRaw != nil && bytes.Equal(raw, prevRaw) {
+			return fmt.Errorf("bazarr /api/series pagination repeated identical page at start=%d without progress", start)
+		}
+		prevRaw = raw
 		var page struct {
 			Data *[]struct {
 				TVDBID    any    `json:"tvdbId"`
@@ -281,7 +303,7 @@ func bazarrAPIGet(ctx context.Context, client *http.Client, endpoint, apiKey str
 		return nil, fmt.Errorf("bazarr API response exceeds %d byte limit", maxBazarrAPIResponseBytes)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("bazarr authentication failed (HTTP %d)", resp.StatusCode)
+		return nil, fmt.Errorf("%w: bazarr authentication failed (HTTP %d)", ErrInvalidInput, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("bazarr API returned HTTP %d", resp.StatusCode)
