@@ -32,6 +32,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+	"github.com/nklmilojevic/telecine/internal/subtitle"
 	"github.com/nklmilojevic/telecine/internal/webui"
 )
 
@@ -1055,6 +1056,31 @@ func TestHeadlessChromeSmoke(t *testing.T) {
 		indexer.WithHubClientFactory(prowlarrClientFactory),
 	)
 
+	subSvc := subtitle.NewService(st, nil, logger, nil)
+	if err := subSvc.SeedDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Seed 30 subtitle history and 30 subtitle blocklist entries to exercise /subtitles pagination.
+	subBaseTS := nowFn().Add(-2 * time.Hour)
+	for i := 1; i <= 30; i++ {
+		ts := subBaseTS.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
+		if _, err := st.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
+			MediaType: "movie", Action: "downloaded", Provider: "opensubtitlescom",
+			Language: "en", Score: 92,
+			SubtitlePath: fmt.Sprintf("/media/smoke-sub-%02d.en.srt", i),
+			Description:  fmt.Sprintf("Smoke subtitle history #%02d", i),
+			CreatedAt:    ts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.WriteQueries().CreateSubtitleBlocklist(ctx, sqlc.CreateSubtitleBlocklistParams{
+			MediaType: "movie", Provider: "opensubtitlescom",
+			ProviderSubID: fmt.Sprintf("smoke-bl-%02d", i), Language: "en", CreatedAt: ts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	apiSrv, err := v3.NewServer(v3.ServerConfig{
 		Config:                &cfg,
 		Store:                 st,
@@ -1062,6 +1088,7 @@ func TestHeadlessChromeSmoke(t *testing.T) {
 		Metadata:              meta,
 		Importer:              imp,
 		Service:               svc,
+		Subtitles:             subSvc,
 		CommandRunner:         runner,
 		EventBus:              bus,
 		Organizer:             builder,

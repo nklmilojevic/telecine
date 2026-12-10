@@ -414,6 +414,31 @@ async function main() {
 				path: path.join(OUT_DIR, 'desktop-migration-bazarr.png'),
 				fullPage: false
 			});
+
+			// L) Subtitles pagination across History and Blocklist tabs
+			await page.goto(`${BASE_URL}/subtitles`, { waitUntil: 'networkidle' });
+			await page.locator('main').getByRole('heading', { name: 'Subtitles', exact: true }).waitFor({ timeout: 10000 });
+			await assertNoHorizontalOverflow(page, 'desktop /subtitles');
+			await page.getByRole('tab', { name: /History/ }).click();
+			await page.getByText('Showing 1–25 of 30 · Page 1 of 2').waitFor({ timeout: 10000 });
+			await page.getByText('Smoke subtitle history #30').waitFor({ timeout: 5000 });
+			await page.getByRole('button', { name: 'Next' }).click();
+			await page.getByText('Showing 26–30 of 30 · Page 2 of 2').waitFor({ timeout: 10000 });
+			await page.getByText('Smoke subtitle history #01').waitFor({ timeout: 5000 });
+			await page.getByRole('button', { name: 'Prev' }).click();
+			await page.getByText('Showing 1–25 of 30 · Page 1 of 2').waitFor({ timeout: 10000 });
+			await page.getByLabel('Rows per page').selectOption('50');
+			await page.getByText('Showing 1–30 of 30 · Page 1 of 1').waitFor({ timeout: 10000 });
+			await page.getByLabel('Rows per page').selectOption('25');
+			await page.getByText('Showing 1–25 of 30 · Page 1 of 2').waitFor({ timeout: 10000 });
+			await page.getByRole('tab', { name: /Blocklist/ }).click();
+			await page.getByText('Showing 1–25 of 30 · Page 1 of 2').waitFor({ timeout: 10000 });
+			await page.getByRole('button', { name: 'Next' }).click();
+			await page.getByText('Showing 26–30 of 30 · Page 2 of 2').waitFor({ timeout: 10000 });
+			await page.screenshot({
+				path: path.join(OUT_DIR, 'desktop-subtitles-pagination.png'),
+				fullPage: false
+			});
 		});
 
 		await desktopContext.close();
@@ -427,7 +452,8 @@ async function main() {
 			{ name: 'search', path: '/search', waitFor: 'Indexer search' },
 			{ name: 'add-series', path: '/add?type=series', waitFor: 'Add media' },
 			{ name: 'migration-sonarr', path: '/migration?source=sonarr', waitFor: 'Sonarr migration' },
-			{ name: 'migration-prowlarr', path: '/migration?source=prowlarr', waitFor: 'Prowlarr migration' }
+			{ name: 'migration-prowlarr', path: '/migration?source=prowlarr', waitFor: 'Prowlarr migration' },
+			{ name: 'subtitles', path: '/subtitles', waitFor: 'Subtitles' }
 		];
 
 		await assertNoErrors(mobilePage, async () => {

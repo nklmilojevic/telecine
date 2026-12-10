@@ -2,6 +2,7 @@ import type {
 	DiskSubtitleResource,
 	MediaSubtitlesResource,
 	SubtitleAutoSearchResult,
+	SubtitleBlocklistPageResource,
 	SubtitleBlocklistResource,
 	SubtitleCandidateResource,
 	SubtitleHistoryPageResource,
@@ -11,7 +12,7 @@ import type {
 	SubtitleProviderResource,
 	SubtitleScanWantedSummary,
 	SubtitleSettingsResource,
-	SubtitleWantedResource
+	SubtitleWantedPageResource
 } from '../types';
 import { apiFetch, qs } from './client';
 
@@ -55,13 +56,18 @@ export const subtitlesApi = {
 			body: JSON.stringify(settings ? { settings } : {})
 		}),
 
-	listWanted: (mediaType: 'all' | 'movie' | 'series' = 'all') =>
-		apiFetch<SubtitleWantedResource[]>(`/api/v3/subtitles/wanted${qs({ mediaType })}`),
+	listWanted: (mediaType: 'all' | 'movie' | 'series' = 'all', page = 1, pageSize = 25) =>
+		apiFetch<SubtitleWantedPageResource>(
+			`/api/v3/subtitles/wanted${qs({ mediaType, page, pageSize })}`
+		),
 	listHistory: (page = 1, pageSize = 25) =>
 		apiFetch<SubtitleHistoryPageResource>(
 			`/api/v3/subtitles/history${qs({ page, pageSize })}`
 		),
-	listBlocklist: () => apiFetch<SubtitleBlocklistResource[]>('/api/v3/subtitles/blocklist'),
+	listBlocklist: (page = 1, pageSize = 25) =>
+		apiFetch<SubtitleBlocklistPageResource>(
+			`/api/v3/subtitles/blocklist${qs({ page, pageSize })}`
+		),
 	addBlocklist: (item: {
 		mediaType: 'movie' | 'series';
 		movieId?: number;

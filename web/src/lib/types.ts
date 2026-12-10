@@ -1285,12 +1285,16 @@ export interface SubtitleHistoryResource {
 	createdAt: string;
 }
 
-export interface SubtitleHistoryPageResource {
+export interface SubtitlePageResource<T> {
 	page: number;
 	pageSize: number;
 	totalRecords: number;
-	records: SubtitleHistoryResource[];
+	records: T[];
 }
+
+export type SubtitleWantedPageResource = SubtitlePageResource<SubtitleWantedResource>;
+export type SubtitleHistoryPageResource = SubtitlePageResource<SubtitleHistoryResource>;
+export type SubtitleBlocklistPageResource = SubtitlePageResource<SubtitleBlocklistResource>;
 
 export interface SubtitleBlocklistResource {
 	id: number;

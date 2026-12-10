@@ -10,7 +10,9 @@
 		Trash2,
 		RefreshCw,
 		Film,
-		Tv
+		Tv,
+		ChevronLeft,
+		ChevronRight
 	} from '@lucide/svelte';
 	import { subtitlesApi } from '$lib/api/subtitles';
 	import { ApiError } from '$lib/api';
@@ -26,16 +28,30 @@
 	type ActiveTab = 'wanted' | 'history' | 'blocklist';
 	type MediaFilter = 'all' | 'movie' | 'series';
 
+	const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
+
 	let activeTab = $state<ActiveTab>('wanted');
 	let mediaFilter = $state<MediaFilter>('all');
+	let pageSize = $state<number>(25);
 	let loading = $state(true);
 	let searchingAll = $state(false);
 	let autoSearchingKey = $state('');
+	let deletingBlocklistId = $state<number | null>(null);
 
 	let wanted = $state<SubtitleWantedResource[]>([]);
+	let wantedPage = $state(1);
+	let wantedTotal = $state(0);
+	let wantedLoaded = $state(false);
+
 	let history = $state<SubtitleHistoryResource[]>([]);
+	let historyPage = $state(1);
 	let historyTotal = $state(0);
+	let historyLoaded = $state(false);
+
 	let blocklist = $state<SubtitleBlocklistResource[]>([]);
+	let blocklistPage = $state(1);
+	let blocklistTotal = $state(0);
+	let blocklistLoaded = $state(false);
 
 	let modalTarget = $state<{
 		mediaType: 'movie' | 'series';
@@ -45,39 +61,109 @@
 		title: string;
 	} | null>(null);
 
+	let loadSeq = 0;
+
 	onMount(() => {
 		void loadCurrentTab();
 	});
 
-	async function loadCurrentTab() {
+	async function loadCurrentTab(requestedPage?: number, allowClamp = true) {
+		const tab = activeTab;
+		const filter = mediaFilter;
+		const size = pageSize;
+		const targetPage = Math.max(
+			1,
+			requestedPage ??
+				(tab === 'wanted' ? wantedPage : tab === 'history' ? historyPage : blocklistPage)
+		);
+		const seq = ++loadSeq;
 		loading = true;
 		try {
-			if (activeTab === 'wanted') {
-				wanted = await subtitlesApi.listWanted(mediaFilter);
-			} else if (activeTab === 'history') {
-				const page = await subtitlesApi.listHistory(1, 50);
-				history = page.records;
-				historyTotal = page.totalRecords;
+			if (tab === 'wanted') {
+				const res = await subtitlesApi.listWanted(filter, targetPage, size);
+				if (seq !== loadSeq) return;
+				if (allowClamp && res.records.length === 0 && targetPage > 1 && res.totalRecords > 0) {
+					const clamped = Math.max(1, Math.ceil(res.totalRecords / size));
+					wantedPage = clamped;
+					await loadCurrentTab(clamped, false);
+					return;
+				}
+				wanted = res.records;
+				wantedPage = res.totalRecords === 0 ? 1 : res.page;
+				wantedTotal = res.totalRecords;
+				wantedLoaded = true;
+			} else if (tab === 'history') {
+				const res = await subtitlesApi.listHistory(targetPage, size);
+				if (seq !== loadSeq) return;
+				if (allowClamp && res.records.length === 0 && targetPage > 1 && res.totalRecords > 0) {
+					const clamped = Math.max(1, Math.ceil(res.totalRecords / size));
+					historyPage = clamped;
+					await loadCurrentTab(clamped, false);
+					return;
+				}
+				history = res.records;
+				historyPage = res.totalRecords === 0 ? 1 : res.page;
+				historyTotal = res.totalRecords;
+				historyLoaded = true;
 			} else {
-				blocklist = await subtitlesApi.listBlocklist();
+				const res = await subtitlesApi.listBlocklist(targetPage, size);
+				if (seq !== loadSeq) return;
+				if (allowClamp && res.records.length === 0 && targetPage > 1 && res.totalRecords > 0) {
+					const clamped = Math.max(1, Math.ceil(res.totalRecords / size));
+					blocklistPage = clamped;
+					await loadCurrentTab(clamped, false);
+					return;
+				}
+				blocklist = res.records;
+				blocklistPage = res.totalRecords === 0 ? 1 : res.page;
+				blocklistTotal = res.totalRecords;
+				blocklistLoaded = true;
 			}
 		} catch (err) {
+			if (seq !== loadSeq) return;
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to load subtitle data');
 		} finally {
-			loading = false;
+			if (seq === loadSeq) {
+				loading = false;
+			}
 		}
 	}
 
 	function switchTab(tab: ActiveTab) {
+		if (tab === activeTab) return;
 		activeTab = tab;
 		void loadCurrentTab();
 	}
 
 	function switchFilter(filter: MediaFilter) {
+		if (filter === mediaFilter) return;
 		mediaFilter = filter;
+		wantedPage = 1;
 		if (activeTab === 'wanted') {
-			void loadCurrentTab();
+			void loadCurrentTab(1);
 		}
+	}
+
+	function handlePageSizeChange(e: Event) {
+		const next = Number((e.currentTarget as HTMLSelectElement).value);
+		if (!Number.isFinite(next) || next < 1 || next === pageSize) return;
+		pageSize = next;
+		wantedPage = 1;
+		historyPage = 1;
+		blocklistPage = 1;
+		void loadCurrentTab(1);
+	}
+
+	function goToPage(nextPage: number) {
+		const safePage = Math.max(1, nextPage);
+		if (activeTab === 'wanted') {
+			wantedPage = safePage;
+		} else if (activeTab === 'history') {
+			historyPage = safePage;
+		} else {
+			blocklistPage = safePage;
+		}
+		void loadCurrentTab(safePage);
 	}
 
 	async function runSearchAllWanted() {
@@ -119,12 +205,18 @@
 	}
 
 	async function removeBlocklistItem(id: number) {
+		if (deletingBlocklistId !== null) return;
+		deletingBlocklistId = id;
 		try {
 			await subtitlesApi.deleteBlocklist(id);
-			blocklist = blocklist.filter((b) => b.id !== id);
 			toastStore.success('Removed from subtitle blocklist');
+			if (activeTab === 'blocklist') {
+				await loadCurrentTab(blocklistPage);
+			}
 		} catch (err) {
 			toastStore.error(err instanceof ApiError ? err.message : 'Failed to remove entry');
+		} finally {
+			deletingBlocklistId = null;
 		}
 	}
 
@@ -134,6 +226,51 @@
 		return `S${s}E${e}`;
 	}
 </script>
+
+{#snippet paginationBar(currentPage: number, totalRecords: number, recordCount: number)}
+	{@const totalPages = Math.max(1, Math.ceil(totalRecords / Math.max(1, pageSize)))}
+	{@const rangeStart = totalRecords === 0 || recordCount === 0 ? 0 : (currentPage - 1) * pageSize + 1}
+	{@const rangeEnd = rangeStart === 0 ? 0 : rangeStart + recordCount - 1}
+	<div class="flex flex-wrap items-center justify-between gap-3 text-[13px] text-[#8e96a6]">
+		<span class="tabular-nums">
+			Showing {rangeStart}–{rangeEnd} of {totalRecords} · Page {currentPage} of {totalPages}
+		</span>
+		<div class="flex flex-wrap items-center gap-2">
+			<label class="inline-flex items-center gap-2">
+				<span>Per page</span>
+				<select
+					aria-label="Rows per page"
+					value={String(pageSize)}
+					onchange={handlePageSizeChange}
+					disabled={loading}
+					class="rounded-lg border border-[#252936] bg-[#13151b] px-2.5 py-1.5 text-[13px] text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none disabled:opacity-40"
+				>
+					{#each PAGE_SIZE_OPTIONS as opt (opt)}
+						<option value={String(opt)}>{opt}</option>
+					{/each}
+				</select>
+			</label>
+			<div class="flex items-center gap-1.5">
+				<button
+					type="button"
+					disabled={loading || currentPage <= 1}
+					onclick={() => goToPage(currentPage - 1)}
+					class="inline-flex items-center gap-1 rounded-lg border border-[#252936] bg-[#13151b] px-3 py-1.5 transition-colors hover:text-[#eef0f4] disabled:cursor-not-allowed disabled:opacity-40"
+				>
+					<ChevronLeft size={14} /> Prev
+				</button>
+				<button
+					type="button"
+					disabled={loading || currentPage >= totalPages}
+					onclick={() => goToPage(currentPage + 1)}
+					class="inline-flex items-center gap-1 rounded-lg border border-[#252936] bg-[#13151b] px-3 py-1.5 transition-colors hover:text-[#eef0f4] disabled:cursor-not-allowed disabled:opacity-40"
+				>
+					Next <ChevronRight size={14} />
+				</button>
+			</div>
+		</div>
+	</div>
+{/snippet}
 
 <div class="space-y-6">
 	<!-- Header -->
@@ -168,9 +305,11 @@
 
 	<!-- Tabs & Filters -->
 	<div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#252936] pb-3">
-		<div class="flex items-center gap-1.5">
+		<div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Subtitles sections">
 			<button
 				type="button"
+				role="tab"
+				aria-selected={activeTab === 'wanted'}
 				onclick={() => switchTab('wanted')}
 				class={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-medium transition-colors ${
 					activeTab === 'wanted'
@@ -180,12 +319,14 @@
 			>
 				<Captions size={14} />
 				<span>Wanted</span>
-				{#if activeTab === 'wanted'}
-					<span class="rounded bg-[#252936] px-1.5 py-0.5 text-[11px] tabular-nums">{wanted.length}</span>
+				{#if wantedLoaded}
+					<span class="rounded bg-[#252936] px-1.5 py-0.5 text-[11px] tabular-nums">{wantedTotal}</span>
 				{/if}
 			</button>
 			<button
 				type="button"
+				role="tab"
+				aria-selected={activeTab === 'history'}
 				onclick={() => switchTab('history')}
 				class={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-medium transition-colors ${
 					activeTab === 'history'
@@ -195,12 +336,14 @@
 			>
 				<History size={14} />
 				<span>History</span>
-				{#if activeTab === 'history'}
+				{#if historyLoaded}
 					<span class="rounded bg-[#252936] px-1.5 py-0.5 text-[11px] tabular-nums">{historyTotal}</span>
 				{/if}
 			</button>
 			<button
 				type="button"
+				role="tab"
+				aria-selected={activeTab === 'blocklist'}
 				onclick={() => switchTab('blocklist')}
 				class={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-medium transition-colors ${
 					activeTab === 'blocklist'
@@ -210,6 +353,9 @@
 			>
 				<Ban size={14} />
 				<span>Blocklist</span>
+				{#if blocklistLoaded}
+					<span class="rounded bg-[#252936] px-1.5 py-0.5 text-[11px] tabular-nums">{blocklistTotal}</span>
+				{/if}
 			</button>
 		</div>
 
@@ -249,7 +395,7 @@
 	{:else if activeTab === 'wanted'}
 		{#if wanted.length === 0}
 			<div class="rounded-2xl border border-[#252936] bg-[#13151b] p-12 text-center">
-				<Captions size={28} class="mx-auto text-[#6d7485]" />
+				<Captions size={28} class="mx-auto text-[#8e96a6]" />
 				<h2 class="mt-3 text-base font-semibold text-[#eef0f4]">No missing subtitles</h2>
 				<p class="mt-1 text-[13px] text-[#8e96a6]">
 					All imported media files match their assigned subtitle profiles. Configure providers or default profiles in
@@ -344,6 +490,7 @@
 					</tbody>
 				</table>
 			</div>
+			{@render paginationBar(wantedPage, wantedTotal, wanted.length)}
 		{/if}
 	{:else if activeTab === 'history'}
 		{#if history.length === 0}
@@ -391,6 +538,7 @@
 					</tbody>
 				</table>
 			</div>
+			{@render paginationBar(historyPage, historyTotal, history.length)}
 		{/if}
 	{:else}
 		{#if blocklist.length === 0}
@@ -423,8 +571,9 @@
 								<td class="px-4 py-3 text-right">
 									<button
 										type="button"
+										disabled={deletingBlocklistId === b.id}
 										onclick={() => void removeBlocklistItem(b.id)}
-										class="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20"
+										class="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[12px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
 									>
 										<Trash2 size={12} />
 										<span>Remove</span>
@@ -435,6 +584,7 @@
 					</tbody>
 				</table>
 			</div>
+			{@render paginationBar(blocklistPage, blocklistTotal, blocklist.length)}
 		{/if}
 	{/if}
 </div>

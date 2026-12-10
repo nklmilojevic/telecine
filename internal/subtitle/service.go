@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,7 +27,35 @@ const (
 	subtitleSettingsKey = "subtitles"
 	secretMask          = "********"
 	maxWantedPerRun     = 50
+	DefaultPageSize     = 25
+	MaxPageSize         = 200
 )
+
+// NormalizePageParams clamps subtitle paging arguments into safe bounds.
+func NormalizePageParams(page, pageSize int) (int, int) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = DefaultPageSize
+	}
+	if pageSize > MaxPageSize {
+		pageSize = MaxPageSize
+	}
+	return page, pageSize
+}
+
+func pageOffset(page, pageSize int) (int64, bool) {
+	if page <= 1 {
+		return 0, true
+	}
+	pMinus1 := int64(page - 1)
+	ps := int64(pageSize)
+	if pMinus1 > math.MaxInt64/ps {
+		return 0, false
+	}
+	return pMinus1 * ps, true
+}
 
 // EventPublisher optionally broadcasts real-time SSE notifications when subtitles change.
 type EventPublisher func(eventType string, payload any)
@@ -822,6 +851,31 @@ func (s *Service) ListBlocklist(ctx context.Context) ([]BlocklistItem, error) {
 	return out, nil
 }
 
+// ListBlocklistPage returns paginated subtitle blocklist entries and the total count.
+func (s *Service) ListBlocklistPage(ctx context.Context, page, pageSize int) ([]BlocklistItem, int64, error) {
+	page, pageSize = NormalizePageParams(page, pageSize)
+	total, err := s.store.ReadQueries().CountSubtitleBlocklist(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("count subtitle blocklist: %w", err)
+	}
+	offset, ok := pageOffset(page, pageSize)
+	if !ok || offset >= total {
+		return []BlocklistItem{}, total, nil
+	}
+	rows, err := s.store.ReadQueries().ListSubtitleBlocklistPage(ctx, sqlc.ListSubtitleBlocklistPageParams{
+		Limit:  int64(pageSize),
+		Offset: offset,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("list subtitle blocklist page: %w", err)
+	}
+	out := make([]BlocklistItem, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, decodeBlocklistRow(r))
+	}
+	return out, total, nil
+}
+
 // DeleteBlocklist removes one entry from the subtitle blocklist.
 func (s *Service) DeleteBlocklist(ctx context.Context, id int64) error {
 	return s.store.WriteQueries().DeleteSubtitleBlocklist(ctx, id)
@@ -829,22 +883,18 @@ func (s *Service) DeleteBlocklist(ctx context.Context, id int64) error {
 
 // ListHistory returns paginated subtitle history rows and the total count.
 func (s *Service) ListHistory(ctx context.Context, page, pageSize int) ([]HistoryItem, int64, error) {
-	if page < 1 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 25
-	}
-	if pageSize > 200 {
-		pageSize = 200
-	}
+	page, pageSize = NormalizePageParams(page, pageSize)
 	total, err := s.store.ReadQueries().CountSubtitleHistory(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("count subtitle history: %w", err)
 	}
+	offset, ok := pageOffset(page, pageSize)
+	if !ok || offset >= total {
+		return []HistoryItem{}, total, nil
+	}
 	rows, err := s.store.ReadQueries().ListSubtitleHistory(ctx, sqlc.ListSubtitleHistoryParams{
 		Limit:  int64(pageSize),
-		Offset: int64((page - 1) * pageSize),
+		Offset: offset,
 	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("list subtitle history: %w", err)
