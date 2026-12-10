@@ -245,7 +245,7 @@ func TestRedactingHandlerLogValuerAndStringer(t *testing.T) {
 	secret := "super-secret-value-42"
 	redactor := config.NewRedactor(secret)
 
-	parsedURL, err := url.Parse("https://indexer.example/api?t=search&apikey=urlsecret123&q=dune")
+	parsedURL, err := url.Parse("https://alice:unregisteredUserinfoPass99@indexer.example/api?t=search&apikey=urlsecret123&q=dune")
 	if err != nil {
 		t.Fatalf("url.Parse: %v", err)
 	}
@@ -273,6 +273,7 @@ func TestRedactingHandlerLogValuerAndStringer(t *testing.T) {
 	logged := buf.String()
 	for _, leaked := range []string{
 		secret,
+		"unregisteredUserinfoPass99",
 		"urlsecret123",
 		"withbearer999",
 		"custombearer888",
@@ -283,6 +284,9 @@ func TestRedactingHandlerLogValuerAndStringer(t *testing.T) {
 		if strings.Contains(logged, leaked) {
 			t.Fatalf("log output leaked %q:\n%s", leaked, logged)
 		}
+	}
+	if !strings.Contains(logged, `"nil_url":null`) {
+		t.Fatalf("expected nil *url.URL to serialize as null:\n%s", logged)
 	}
 	if !strings.Contains(logged, "keep-this") || !strings.Contains(logged, "q=dune") {
 		t.Fatalf("expected non-sensitive fields to remain:\n%s", logged)

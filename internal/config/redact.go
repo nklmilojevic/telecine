@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"reflect"
 	"regexp"
 	"sort"
@@ -176,6 +177,11 @@ func (h *RedactingHandler) redactValue(v slog.Value) slog.Value {
 			return slog.StringValue(h.redactor.RedactString(val.Error()))
 		case []byte:
 			return slog.StringValue(h.redactor.RedactString(string(val)))
+		case *url.URL:
+			if val == nil {
+				return slog.AnyValue(nil)
+			}
+			return slog.StringValue(h.redactor.RedactString(val.Redacted()))
 		case fmt.Stringer:
 			if rv := reflect.ValueOf(val); rv.Kind() == reflect.Pointer && rv.IsNil() {
 				return v

@@ -193,6 +193,24 @@ func TestEnvPasswordLoadingAndRedaction(t *testing.T) {
 	if err := config.SaveAuthCredentials(cfgPath, "fileadmin", fileHash, config.AuthMethodForms); err != nil {
 		t.Fatalf("SaveAuthCredentials: %v", err)
 	}
+	// Retaining the persisted file hash when TELECINE_AUTH_PASSWORD matches it
+	// keeps existing signed browser sessions valid across restarts.
+	envMatching := map[string]string{
+		"TELECINE_DATA_DIR":      dir,
+		"TELECINE_AUTH_PASSWORD": "stale-file-password",
+	}
+	cfgSame, err := config.LoadWithEnv(cfgPath, func(k string) (string, bool) {
+		v, ok := envMatching[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnv matching password: %v", err)
+	}
+	if cfgSame.AuthPasswordHash != fileHash {
+		t.Fatalf("expected matching TELECINE_AUTH_PASSWORD to preserve persisted AuthPasswordHash %q, got %q", fileHash, cfgSame.AuthPasswordHash)
+	}
+
+	// TELECINE_AUTH_PASSWORD overrides a file-persisted auth_password_hash when it differs.
 	envOverride := map[string]string{
 		"TELECINE_DATA_DIR":      dir,
 		"TELECINE_AUTH_PASSWORD": "rotated-env-password",

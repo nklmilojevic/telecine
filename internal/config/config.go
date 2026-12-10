@@ -372,7 +372,7 @@ func applyEnvOverrides(cfg *Config, lookupEnv func(string) (string, bool)) error
 	}
 	if v, ok := lookupEnv("TELECINE_AUTH_PASSWORD"); ok && strings.TrimSpace(v) != "" {
 		cfg.authPasswordSecret = v
-		if !hasEnvPasswordHash {
+		if !hasEnvPasswordHash && !VerifyPassword(v, cfg.AuthPasswordHash) {
 			hash, err := HashPassword(v)
 			if err != nil {
 				return fmt.Errorf("hash TELECINE_AUTH_PASSWORD: %w", err)

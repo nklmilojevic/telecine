@@ -76,30 +76,8 @@ func Migrate(ctx context.Context, writer *sql.DB) error {
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}
 
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("begin migration %s: %w", name, err)
-		}
-
-		if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("execute migration %s: %w", name, err)
-		}
-		if err := verifyForeignKeyIntegrity(ctx, tx, name); err != nil {
-			_ = tx.Rollback()
+		if err := applyMigration(ctx, conn, name, sqlBytes); err != nil {
 			return err
-		}
-		if _, err := tx.ExecContext(
-			ctx,
-			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-			name,
-			time.Now().UTC().Format(time.RFC3339Nano),
-		); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record migration %s: %w", name, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %s: %w", name, err)
 		}
 	}
 
@@ -109,8 +87,42 @@ func Migrate(ctx context.Context, writer *sql.DB) error {
 	return nil
 }
 
-func verifyForeignKeyIntegrity(ctx context.Context, tx *sql.Tx, migrationName string) error {
-	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+func applyMigration(ctx context.Context, conn *sql.Conn, name string, sqlBytes []byte) error {
+	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+		return fmt.Errorf("begin migration %s: %w", name, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, _ = conn.ExecContext(rbCtx, `ROLLBACK`)
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx, string(sqlBytes)); err != nil {
+		return fmt.Errorf("execute migration %s: %w", name, err)
+	}
+	if err := verifyForeignKeyIntegrity(ctx, conn, name); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+		name,
+		time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		return fmt.Errorf("record migration %s: %w", name, err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit migration %s: %w", name, err)
+	}
+	committed = true
+	return nil
+}
+
+func verifyForeignKeyIntegrity(ctx context.Context, conn *sql.Conn, migrationName string) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {
 		return fmt.Errorf("foreign_key_check after %s: %w", migrationName, err)
 	}

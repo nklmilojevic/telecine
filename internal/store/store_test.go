@@ -595,10 +595,13 @@ func TestMigrateRestoresForeignKeysOnCanceledContext(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("precreate schema_migrations: %v", err)
 	}
+	if _, err := writer.ExecContext(bg, `CREATE TEMP TABLE migrate_conn_marker (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create temp marker table: %v", err)
+	}
 
 	// Hold a write transaction on a second connection so Migrate advances past
 	// PRAGMA foreign_keys = OFF and then fails with context.DeadlineExceeded
-	// while executing the first migration.
+	// while executing 001_initial.sql.
 	blocker, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatalf("open blocker: %v", err)
@@ -623,9 +626,26 @@ func TestMigrateRestoresForeignKeysOnCanceledContext(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded from blocked Migrate, got %v", err)
 	}
+	if !strings.Contains(err.Error(), "execute migration 001_initial.sql") {
+		t.Fatalf("expected error from executing 001_initial.sql, got %v", err)
+	}
+
+	checkConn, err := writer.Conn(bg)
+	if err != nil {
+		t.Fatalf("acquire writer conn for verification: %v", err)
+	}
+	defer func() { _ = checkConn.Close() }()
+
+	var markerName string
+	if err := checkConn.QueryRowContext(
+		bg,
+		`SELECT name FROM sqlite_temp_master WHERE type = 'table' AND name = 'migrate_conn_marker'`,
+	).Scan(&markerName); err != nil {
+		t.Fatalf("expected original pooled connection with temp marker table: %v", err)
+	}
 
 	var fk int
-	if err := writer.QueryRowContext(bg, `PRAGMA foreign_keys`).Scan(&fk); err != nil {
+	if err := checkConn.QueryRowContext(bg, `PRAGMA foreign_keys`).Scan(&fk); err != nil {
 		t.Fatalf("query PRAGMA foreign_keys: %v", err)
 	}
 	if fk != 1 {
