@@ -991,3 +991,271 @@ func TestImportDailyAndAnimeAndEXDEVFallback(t *testing.T) {
 		t.Fatalf("matched wrong anime episode: %+v", resAnime.ImportedFiles[0].Episodes)
 	}
 }
+
+func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	packDir := filepath.Join(env.downloadDir, "Severance.S01.1080p.WEB-DL-GRP")
+	ep1Src := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv")
+	ep2Src := filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-GRP.mkv")
+	ep3Src := filepath.Join(packDir, "Severance.S01E03.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, ep1Src, 3, oldTime)
+	generateTestVideo(t, ep2Src, 3, oldTime)
+	generateTestVideo(t, ep3Src, 3, oldTime)
+
+	// Abort commit specifically on episode 3 so episodes 1-2 succeed and episode 3 fails.
+	ep3ID := env.episodes[2].ID
+	if _, err := env.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_ep3_history BEFORE INSERT ON history
+		WHEN NEW.episode_id = `+itoa(int(ep3ID))+`
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated ep3 commit failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	imp := newTVTestImporter(env)
+	_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: packDir,
+		DownloadID: "tv-pack-partial-1",
+		SceneName:  "Severance.S01.1080p.WEB-DL-GRP",
+		Naming:     testTVNamingConfig(),
+	})
+	if err == nil {
+		t.Fatalf("expected partial season-pack import to fail on ep3")
+	}
+
+	efAfterPartial, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatalf("ListEpisodeFilesBySeries: %v", err)
+	}
+	if len(efAfterPartial) != 2 {
+		t.Fatalf("expected 2 episode files committed before ep3 failure, got %d", len(efAfterPartial))
+	}
+
+	// Drop trigger and retry the same DownloadID: ep1-2 must be skipped as already imported, ep3 must import.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_ep3_history;`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	resRetry, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: packDir,
+		DownloadID: "tv-pack-partial-1",
+		SceneName:  "Severance.S01.1080p.WEB-DL-GRP",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("retry ImportEpisodeDownload failed: %v", err)
+	}
+	if resRetry.AlreadyImported {
+		t.Fatalf("expected AlreadyImported=false when ep3 was newly imported on retry")
+	}
+	newlyImported := 0
+	alreadyImported := 0
+	for _, f := range resRetry.ImportedFiles {
+		if f.AlreadyImported {
+			alreadyImported++
+		} else {
+			newlyImported++
+		}
+	}
+	if alreadyImported != 2 || newlyImported != 1 {
+		t.Fatalf("expected 2 already-imported and 1 newly-imported on retry, got already=%d new=%d", alreadyImported, newlyImported)
+	}
+
+	ep3Row, err := env.store.ReadQueries().GetEpisode(ctx, ep3ID)
+	if err != nil {
+		t.Fatalf("GetEpisode ep3: %v", err)
+	}
+	if !ep3Row.EpisodeFileID.Valid {
+		t.Fatalf("expected ep3 linked to episode_file after retry")
+	}
+
+	// A subsequent retry when all 3 episodes are imported must return AlreadyImported=true.
+	resFullRetry, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: packDir,
+		DownloadID: "tv-pack-partial-1",
+		SceneName:  "Severance.S01.1080p.WEB-DL-GRP",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("third retry failed: %v", err)
+	}
+	if !resFullRetry.AlreadyImported {
+		t.Fatalf("expected AlreadyImported=true once all episodes are imported")
+	}
+}
+
+func TestMergeSeriesPreservesDBSeasonFolderAndUseSceneNumbering(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	nowStr := env.now.Format(time.RFC3339Nano)
+
+	seriesDir := filepath.Join(env.tvRoot, "Scene Show")
+	if err := os.MkdirAll(seriesDir, 0o750); err != nil {
+		t.Fatalf("mkdir seriesDir: %v", err)
+	}
+	serRow, err := env.store.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:             555001,
+		Title:              "Scene Show",
+		Status:             string(domain.SeriesStatusContinuing),
+		SeriesType:         string(domain.SeriesTypeStandard),
+		Monitored:          1,
+		SeasonFolder:       1,
+		UseSceneNumbering:  1,
+		Path:               seriesDir,
+		RootFolderPath:     env.tvRoot,
+		QualityProfileID:   env.qualityProf.ID,
+		OriginalLanguageID: int64(domain.LanguageEnglish.ID),
+		GenresJson:         "[]",
+		RatingsJson:        "{}",
+		ImagesJson:         "[]",
+		AddedAt:            nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+	epRow, err := env.store.WriteQueries().CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+		SeriesID:           serRow.ID,
+		TvdbID:             555101,
+		SeasonNumber:       1,
+		EpisodeNumber:      1,
+		SceneSeasonNumber:  sql.NullInt64{Int64: 2, Valid: true},
+		SceneEpisodeNumber: sql.NullInt64{Int64: 5, Valid: true},
+		Title:              "Scene Ep",
+		Runtime:            45,
+		Monitored:          1,
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisode: %v", err)
+	}
+
+	srcFile := filepath.Join(env.downloadDir, "Scene.Show.S02E05.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, srcFile, 3, oldTime)
+
+	// Pass req.Series with Title set and SeasonFolder=false, UseSceneNumbering=false;
+	// DB flags (true, true) must NOT be clobbered.
+	imp := newTVTestImporter(env)
+	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series: domain.Series{
+			ID:    serRow.ID,
+			Title: "Scene Show",
+		},
+		SourcePath: srcFile,
+		DownloadID: "tv-scene-flags-1",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("ImportEpisodeDownload failed: %v", err)
+	}
+	if len(res.ImportedFiles) != 1 || res.ImportedFiles[0].Episodes[0].ID != epRow.ID {
+		t.Fatalf("expected scene-numbered episode matched, got %+v", res.ImportedFiles)
+	}
+	wantDir := filepath.Join(mustEvalPath(t, seriesDir), "Season 01")
+	if filepath.Dir(res.ImportedFiles[0].DestinationPath) != wantDir {
+		t.Fatalf("DestinationPath = %q, want inside SeasonFolder %q", res.ImportedFiles[0].DestinationPath, wantDir)
+	}
+}
+
+func TestEpisodeSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, srcOld, 2, oldTime)
+	oldSize := statSize(t, srcOld)
+
+	imp := newTVTestImporter(env)
+	resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: srcOld,
+		DownloadID: "tv-same-old",
+		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-OLD",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatalf("initial episode import failed: %v", err)
+	}
+	destPath := resOld.ImportedFiles[0].DestinationPath
+
+	// Refresh episode linkage for upgrade requests.
+	ep1Row, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[0].ID)
+	if err != nil {
+		t.Fatalf("GetEpisode: %v", err)
+	}
+	efID := ep1Row.EpisodeFileID.Int64
+	epsWithLink := append([]domain.Episode(nil), env.episodes...)
+	epsWithLink[0].EpisodeFileID = &efID
+
+	srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, srcNew, 5, oldTime)
+	newSize := statSize(t, srcNew)
+	if newSize == oldSize {
+		t.Fatalf("expected distinct sizes for old (%d) and new (%d)", oldSize, newSize)
+	}
+
+	// Part A: DB failure must restore old file at destPath.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_ep_samepath BEFORE INSERT ON history
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated db tx failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	if _, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   epsWithLink,
+		SourcePath: srcNew,
+		DownloadID: "tv-same-dbfail",
+		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-NEW",
+		Naming:     testTVNamingConfig(),
+	}); err == nil {
+		t.Fatalf("expected DB failure on same-path episode upgrade")
+	}
+	if gotSize := statSize(t, destPath); gotSize != oldSize {
+		t.Fatalf("destPath size after DB rollback = %d, want original %d", gotSize, oldSize)
+	}
+
+	// Part B: Disposal failure after commit must leave promoted new file at destPath.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_ep_samepath;`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	badRecycle := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(badRecycle, []byte("block-mkdir"), 0o600); err != nil {
+		t.Fatalf("write badRecycle: %v", err)
+	}
+	impBadRecycle := newTVTestImporter(env, func(cfg *importer.Config) {
+		cfg.RecycleBinPath = badRecycle
+	})
+
+	if _, err := impBadRecycle.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   epsWithLink,
+		SourcePath: srcNew,
+		DownloadID: "tv-same-disposefail",
+		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-NEW",
+		Naming:     testTVNamingConfig(),
+	}); err == nil {
+		t.Fatalf("expected disposal failure on bad recycle bin")
+	}
+	if gotSize := statSize(t, destPath); gotSize != newSize {
+		t.Fatalf("destPath size after post-commit disposal failure = %d, want promoted new size %d", gotSize, newSize)
+	}
+}

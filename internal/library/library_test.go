@@ -528,3 +528,107 @@ func TestLibraryServiceLifecycle(t *testing.T) {
 		t.Fatalf("expected movie deleted from SQLite, got err=%v", err)
 	}
 }
+
+func TestMovieDeleteAndUpdateRestrictedToConfiguredRootFolders(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine-roots.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	rootDir := filepath.Join(t.TempDir(), "movies")
+	outsideDir := filepath.Join(t.TempDir(), "outside-victim")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll rootDir: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll outsideDir: %v", err)
+	}
+	victimFile := filepath.Join(outsideDir, "precious.txt")
+	if err := os.WriteFile(victimFile, []byte("do-not-delete"), 0o644); err != nil {
+		t.Fatalf("WriteFile victimFile: %v", err)
+	}
+
+	nowStr := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:       "HD-1080p",
+		Cutoff:     7,
+		ItemsJson:  `[]`,
+		LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	movieRow, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              999001,
+		Title:               "Boundary Test",
+		OriginalTitle:       "Boundary Test",
+		SortTitle:           "boundary test",
+		CleanTitle:          "boundarytest",
+		Year:                2024,
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                filepath.Join(rootDir, "Boundary Test (2024)"),
+		RootFolderPath:      rootDir,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie: %v", err)
+	}
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	loaded, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie: %v", err)
+	}
+
+	// UpdateMovie must reject RootFolderPath="/" + outside Path when root folders are configured.
+	badRoot := *loaded
+	badRoot.RootFolderPath = "/"
+	badRoot.Path = outsideDir
+	if _, err := svc.UpdateMovie(ctx, badRoot); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("UpdateMovie with rootFolderPath='/' expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+
+	// UpdateMovie must reject empty RootFolderPath + outside Path when root folders are configured.
+	emptyRoot := *loaded
+	emptyRoot.RootFolderPath = ""
+	emptyRoot.Path = outsideDir
+	if _, err := svc.UpdateMovie(ctx, emptyRoot); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("UpdateMovie with empty rootFolderPath expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+
+	// Even if SQLite row already contains root_folder_path="/" and path=outsideDir,
+	// DeleteMovie(DeleteFiles: true) must refuse deletion outside configured root folders.
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = '/', path = ? WHERE id = ?`, outsideDir, movieRow.ID); err != nil {
+		t.Fatalf("corrupt movie row: %v", err)
+	}
+	if err := svc.DeleteMovie(ctx, movieRow.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("DeleteMovie expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+	if _, err := os.Stat(victimFile); err != nil {
+		t.Fatalf("expected outside victim file intact after refused DeleteMovie, err=%v", err)
+	}
+}

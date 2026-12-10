@@ -11,8 +11,8 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
 
-// ScheduleConfig configures periodic task intervals. Zero or negative intervals keep the default;
-// set Disabled to true or use NewScheduler with explicit TaskSchedule entries to disable a task.
+// ScheduleConfig configures periodic task intervals. Zero or negative intervals fall back
+// to DefaultScheduleConfig().
 type ScheduleConfig struct {
 	RssSync                   time.Duration
 	RefreshMonitoredDownloads time.Duration

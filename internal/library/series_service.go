@@ -1441,7 +1441,11 @@ func applyMonitorOptions(
 		}
 	}
 
+	restrictive := opt != "all"
 	for _, ov := range overrides {
+		if restrictive && ov.Monitored {
+			continue
+		}
 		prev := seasonMonitored[ov.SeasonNumber]
 		seasonMonitored[ov.SeasonNumber] = ov.Monitored
 		if !ov.Monitored {

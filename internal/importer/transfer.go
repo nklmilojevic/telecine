@@ -141,9 +141,6 @@ func TransferFile(ctx context.Context, src, dst string, mode TransferMode, hooks
 		if err := copyAtomic(ctx, src, dst, renameFn); err != nil {
 			return TransferResult{}, err
 		}
-		if err := os.Remove(src); err != nil {
-			return TransferResult{}, fmt.Errorf("remove source %q after cross-device copy: %w", src, err)
-		}
 		return TransferResult{ModeUsed: TransferModeCopy, FallbackCopied: true}, nil
 
 	default:
@@ -217,19 +214,28 @@ func isEXDEV(err error) bool {
 // that always ends with TempFileSuffix and never exceeds maxTempNameLen (255) bytes for its
 // basename, avoiding ENAMETOOLONG when dst itself is near the filesystem filename limit.
 func tempPathForDest(dst string) string {
+	return tempPathForDestWithTag(dst, "")
+}
+
+func backupPathForDest(dst string) string {
+	return tempPathForDestWithTag(dst, ".bak")
+}
+
+func tempPathForDestWithTag(dst, tag string) string {
 	dir := filepath.Dir(dst)
 	base := filepath.Base(dst)
-	if len(base)+len(TempFileSuffix) <= maxTempNameLen {
-		return dst + TempFileSuffix
+	suffix := tag + TempFileSuffix
+	if len(base)+len(suffix) <= maxTempNameLen {
+		return dst + suffix
 	}
-	sum := sha256.Sum256([]byte(base))
+	sum := sha256.Sum256([]byte(base + tag))
 	hashTag := "." + hex.EncodeToString(sum[:8])
-	budget := maxTempNameLen - len(hashTag) - len(TempFileSuffix)
+	budget := maxTempNameLen - len(hashTag) - len(suffix)
 	if budget < 0 {
 		budget = 0
 	}
 	prefix := truncateUTF8Bytes(base, budget)
-	return filepath.Join(dir, prefix+hashTag+TempFileSuffix)
+	return filepath.Join(dir, prefix+hashTag+suffix)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

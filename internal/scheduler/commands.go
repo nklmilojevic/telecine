@@ -145,6 +145,7 @@ type EnqueueCommandRequest struct {
 type CommandHandler func(ctx context.Context, cmd domain.Command) (string, error)
 
 type activeCommand struct {
+	ctx     context.Context
 	cancel  context.CancelFunc
 	aborted atomic.Bool
 	done    chan struct{}
@@ -296,7 +297,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		if err := decodeCommandBody(cmd.BodyJSON, &body); err != nil {
 			return "", err
 		}
-		imported, err := svc.DownloadedMoviesScan(ctx, body.Path, body.DownloadClientID)
+		imported, err := svc.DownloadedMoviesScan(ctx, body.Path, body.DownloadClientID, body.ImportMode)
 		if err != nil {
 			return "", err
 		}
@@ -857,7 +858,7 @@ func (r *CommandRunner) workerLoop(ctx context.Context) {
 			return
 		}
 
-		cmd, ok, err := r.claimNextCommand(ctx)
+		cmd, entry, ok, err := r.claimNextCommand(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -878,17 +879,20 @@ func (r *CommandRunner) workerLoop(ctx context.Context) {
 			continue
 		}
 
-		r.executeClaimedCommand(ctx, cmd)
+		// Cascade wakeup to another idle worker so concurrently queued commands run in parallel.
+		r.signalWake()
+		r.executeClaimedCommand(ctx, cmd, entry)
 	}
 }
 
-func (r *CommandRunner) claimNextCommand(ctx context.Context) (domain.Command, bool, error) {
+func (r *CommandRunner) claimNextCommand(runnerCtx context.Context) (domain.Command, *activeCommand, bool, error) {
 	var claimed domain.Command
+	var entry *activeCommand
 	var found bool
 	now := r.nowFn().UTC()
 
-	err := r.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		rows, err := q.ListActiveCommands(ctx)
+	err := r.store.WithTx(runnerCtx, func(q *sqlc.Queries) error {
+		rows, err := q.ListActiveCommands(runnerCtx)
 		if err != nil {
 			return fmt.Errorf("list queued commands: %w", err)
 		}
@@ -903,53 +907,66 @@ func (r *CommandRunner) claimNextCommand(ctx context.Context) (domain.Command, b
 			if err := cmd.Start(now); err != nil {
 				return err
 			}
-			updated, uerr := updateCommandRow(ctx, q, cmd)
+			updated, uerr := updateCommandRow(runnerCtx, q, cmd)
 			if uerr != nil {
 				return uerr
 			}
+
+			// Register activeCommand while still holding the SQLite write transaction so
+			// AbortCommand cannot observe status='started' before r.active[id] exists.
+			cmdCtx, cancel := context.WithCancel(runnerCtx)
+			ent := &activeCommand{
+				ctx:    cmdCtx,
+				cancel: cancel,
+				done:   make(chan struct{}),
+			}
+			r.activeMu.Lock()
+			r.active[updated.ID] = ent
+			r.activeMu.Unlock()
+
 			claimed = updated
+			entry = ent
 			found = true
 			return nil
 		}
 		return nil
 	})
 	if err != nil {
-		return domain.Command{}, false, err
+		if entry != nil {
+			entry.cancel()
+			r.activeMu.Lock()
+			delete(r.active, claimed.ID)
+			r.activeMu.Unlock()
+			close(entry.done)
+		}
+		return domain.Command{}, nil, false, err
 	}
 	if found {
 		r.publishCommandEvent(EventActionUpdated, claimed)
 	}
-	return claimed, found, nil
+	return claimed, entry, found, nil
 }
 
-func (r *CommandRunner) executeClaimedCommand(runnerCtx context.Context, cmd domain.Command) {
-	cmdCtx, cancel := context.WithCancel(runnerCtx)
-	entry := &activeCommand{
-		cancel: cancel,
-		done:   make(chan struct{}),
-	}
-
-	r.activeMu.Lock()
-	r.active[cmd.ID] = entry
-	r.activeMu.Unlock()
-
+func (r *CommandRunner) executeClaimedCommand(runnerCtx context.Context, cmd domain.Command, entry *activeCommand) {
 	defer func() {
-		cancel()
+		entry.cancel()
 		r.activeMu.Lock()
 		delete(r.active, cmd.ID)
 		r.activeMu.Unlock()
 		close(entry.done)
 	}()
 
-	handler, ok := r.getHandler(cmd.Name)
 	var (
 		msg     string
 		execErr error
 	)
-	if !ok {
-		execErr = fmt.Errorf("%w: %s", ErrUnknownCommand, cmd.Name)
-	} else {
-		msg, execErr = handler(cmdCtx, cmd)
+	if !entry.aborted.Load() {
+		handler, ok := r.getHandler(cmd.Name)
+		if !ok {
+			execErr = fmt.Errorf("%w: %s", ErrUnknownCommand, cmd.Name)
+		} else {
+			msg, execErr = handler(entry.ctx, cmd)
+		}
 	}
 
 	now := r.nowFn().UTC()

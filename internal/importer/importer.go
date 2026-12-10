@@ -330,13 +330,16 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	var (
 		transferRes  TransferResult
 		stagedTmp    string
+		backupTmp    string
 		placedNew    bool
 		verifiedInfo *domain.MediaInfo
 	)
 
+	renameFn := imp.cfg.TransferHooks.renameFn()
 	if sameDestPathAsOld {
 		// Destination filename collides with an existing file we are upgrading.
-		// Stage to temp first so old file stays untouched until WithTx commits.
+		// Stage to temp, verify, back up old destPath, and promote stagedTmp into place
+		// before committing the DB transaction so disk and DB cannot diverge if disposal fails.
 		stagedTmp = tempPathForDest(destPath)
 		transferModeForStage := mode
 		if transferModeForStage == TransferModeMove {
@@ -352,6 +355,25 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			_ = os.Remove(stagedTmp)
 			imp.failTrackedDownload(td, now, "Post-transfer verification failed", err.Error())
 			return &ImportResult{TrackedDownload: td}, fmt.Errorf("verify placed file: %w", err)
+		}
+
+		if _, statErr := os.Stat(destPath); statErr == nil {
+			candBackup := backupPathForDest(destPath)
+			_ = os.Remove(candBackup)
+			if err := renameFn(destPath, candBackup); err != nil {
+				_ = os.Remove(stagedTmp)
+				imp.failTrackedDownload(td, now, "Backup replaced file failed", err.Error())
+				return &ImportResult{TrackedDownload: td}, fmt.Errorf("backup replaced file: %w", err)
+			}
+			backupTmp = candBackup
+		}
+		if err := renameFn(stagedTmp, destPath); err != nil {
+			if backupTmp != "" {
+				_ = renameFn(backupTmp, destPath)
+			}
+			_ = os.Remove(stagedTmp)
+			imp.failTrackedDownload(td, now, "Promote staged upgrade failed", err.Error())
+			return &ImportResult{TrackedDownload: td}, fmt.Errorf("promote staged upgrade file: %w", err)
 		}
 	} else {
 		transferRes, err = TransferFile(ctx, primary.Path, destPath, mode, imp.cfg.TransferHooks)
@@ -374,8 +396,8 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 
 	createdFile, err := imp.commitImportTx(ctx, movie, newMovieFile, existingRows, req, primary.Path, destPath, now)
 	if err != nil {
-		if stagedTmp != "" {
-			_ = os.Remove(stagedTmp)
+		if sameDestPathAsOld {
+			imp.rollbackSamePathUpgrade(destPath, backupTmp)
 		} else if placedNew {
 			imp.rollbackPlacedFile(destPath, primary.Path, transferRes)
 		}
@@ -383,39 +405,45 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return &ImportResult{TrackedDownload: td}, err
 	}
 
+	if mode == TransferModeMove && (sameDestPathAsOld || transferRes.FallbackCopied) {
+		_ = os.Remove(primary.Path)
+	}
+
 	var replacedFiles []string
 	var recycledFiles []string
 
-	if stagedTmp != "" {
-		recycled, removed, rerr := imp.disposeReplacedFiles(ctx, existingRows, "", movieDir, matchedRoot)
-		replacedFiles = append(replacedFiles, removed...)
-		recycledFiles = append(recycledFiles, recycled...)
-		if rerr != nil {
-			_ = os.Remove(stagedTmp)
-			return &ImportResult{TrackedDownload: td}, rerr
+	recycled, removed, rerr := imp.disposeReplacedFiles(ctx, existingRows, destPath, movieDir, matchedRoot)
+	replacedFiles = append(replacedFiles, removed...)
+	recycledFiles = append(recycledFiles, recycled...)
+
+	var backupErr error
+	if backupTmp != "" {
+		recycledPath, berr := imp.disposeBackedUpFile(ctx, backupTmp, destPath, matchedRoot)
+		if berr != nil {
+			backupErr = berr
+		} else {
+			if recycledPath != "" {
+				recycledFiles = append(recycledFiles, recycledPath)
+			}
+			replacedFiles = append(replacedFiles, destPath)
 		}
-		renameFn := imp.cfg.TransferHooks.renameFn()
-		if err := renameFn(stagedTmp, destPath); err != nil {
-			return &ImportResult{TrackedDownload: td}, fmt.Errorf("promote staged upgrade file: %w", err)
+	}
+
+	if rerr != nil || backupErr != nil {
+		disposalErr := rerr
+		if disposalErr == nil {
+			disposalErr = backupErr
 		}
-		if mode == TransferModeMove {
-			_ = os.Remove(primary.Path)
-		}
-	} else {
-		recycled, removed, rerr := imp.disposeReplacedFiles(ctx, existingRows, destPath, movieDir, matchedRoot)
-		replacedFiles = append(replacedFiles, removed...)
-		recycledFiles = append(recycledFiles, recycled...)
-		if rerr != nil {
-			// DB transaction already committed; report disposal error explicitly.
-			return &ImportResult{
-				MovieFile:       createdFile,
-				DestinationPath: destPath,
-				ReplacedFiles:   replacedFiles,
-				RecycledFiles:   recycledFiles,
-				Transfer:        transferRes,
-				TrackedDownload: td,
-			}, rerr
-		}
+		// DB transaction already committed and destPath already holds the promoted file;
+		// report disposal error explicitly without deleting destPath.
+		return &ImportResult{
+			MovieFile:       createdFile,
+			DestinationPath: destPath,
+			ReplacedFiles:   replacedFiles,
+			RecycledFiles:   recycledFiles,
+			Transfer:        transferRes,
+			TrackedDownload: td,
+		}, disposalErr
 	}
 
 	if err := transitionToImported(td, now); err != nil {
@@ -874,6 +902,28 @@ func (imp *Importer) rollbackPlacedFile(destPath, srcPath string, res TransferRe
 	_ = os.Remove(destPath)
 }
 
+func (imp *Importer) rollbackSamePathUpgrade(destPath, backupTmp string) {
+	if backupTmp == "" {
+		_ = os.Remove(destPath)
+		return
+	}
+	renameFn := imp.cfg.TransferHooks.renameFn()
+	if err := renameFn(backupTmp, destPath); err != nil {
+		_ = os.Remove(destPath)
+		_ = renameFn(backupTmp, destPath)
+	}
+}
+
+func (imp *Importer) disposeBackedUpFile(ctx context.Context, backupPath, logicalOrigPath, matchedRoot string) (string, error) {
+	if strings.TrimSpace(imp.cfg.RecycleBinPath) != "" {
+		return moveFileToRecycleBin(ctx, backupPath, logicalOrigPath, matchedRoot, imp.cfg.RecycleBinPath, imp.cfg.TransferHooks)
+	}
+	if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("remove replaced backup file %q: %w", backupPath, err)
+	}
+	return "", nil
+}
+
 func (imp *Importer) disposeReplacedFiles(
 	ctx context.Context,
 	existingRows []sqlc.MovieFile,
@@ -927,6 +977,10 @@ func (imp *Importer) disposeReplacedFiles(
 }
 
 func moveToRecycleBin(ctx context.Context, filePath, rootFolder, recycleBinDir string, hooks TransferHooks) (string, error) {
+	return moveFileToRecycleBin(ctx, filePath, filePath, rootFolder, recycleBinDir, hooks)
+}
+
+func moveFileToRecycleBin(ctx context.Context, srcPath, logicalOrigPath, rootFolder, recycleBinDir string, hooks TransferHooks) (string, error) {
 	if err := os.MkdirAll(recycleBinDir, 0o750); err != nil {
 		return "", fmt.Errorf("create recycle bin dir %q: %w", recycleBinDir, err)
 	}
@@ -934,12 +988,12 @@ func moveToRecycleBin(ctx context.Context, filePath, rootFolder, recycleBinDir s
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(realRoot, filePath)
+	rel, err := filepath.Rel(realRoot, logicalOrigPath)
 	if err != nil {
 		return "", fmt.Errorf("compute recycle bin relative path: %w", err)
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("%w: %q is outside %q", ErrPathOutsideAllowedRoot, filePath, realRoot)
+		return "", fmt.Errorf("%w: %q is outside %q", ErrPathOutsideAllowedRoot, logicalOrigPath, realRoot)
 	}
 
 	rawRecycleDest := filepath.Join(recycleBinDir, rel)
@@ -958,8 +1012,14 @@ func moveToRecycleBin(ctx context.Context, filePath, rootFolder, recycleBinDir s
 		recycleDest = fmt.Sprintf("%s.%d%s", stem, time.Now().UTC().UnixNano(), ext)
 	}
 
-	if _, err := TransferFile(ctx, filePath, recycleDest, TransferModeMove, hooks); err != nil {
-		return "", fmt.Errorf("move %q to recycle bin: %w", filePath, err)
+	transferRes, err := TransferFile(ctx, srcPath, recycleDest, TransferModeMove, hooks)
+	if err != nil {
+		return "", fmt.Errorf("move %q to recycle bin: %w", srcPath, err)
+	}
+	if transferRes.FallbackCopied {
+		if err := os.Remove(srcPath); err != nil && !os.IsNotExist(err) {
+			return "", fmt.Errorf("remove %q after cross-device recycle copy: %w", srcPath, err)
+		}
 	}
 	return recycleDest, nil
 }

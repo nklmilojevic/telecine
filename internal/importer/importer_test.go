@@ -781,3 +781,233 @@ func TestRescanMovie(t *testing.T) {
 		}
 	}
 }
+
+type failOnPathProber struct {
+	inner    mediainfo.Prober
+	failPath string
+}
+
+func (p failOnPathProber) Probe(ctx context.Context, filePath string) (*domain.MediaInfo, error) {
+	if filepath.Clean(filePath) == filepath.Clean(p.failPath) {
+		return nil, errors.New("simulated post-transfer probe failure")
+	}
+	return p.inner.Probe(ctx, filePath)
+}
+
+func TestMoveEXDEVFallbackPreservesSourceOnFailureAndRemovesOnCommit(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	srcFile := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-EXDEV.mkv")
+	generateTestVideo(t, srcFile, 3, oldTime)
+	origBytes, err := os.ReadFile(srcFile)
+	if err != nil {
+		t.Fatalf("ReadFile src: %v", err)
+	}
+
+	crossDeviceRename := func(oldpath, newpath string) error {
+		if filepath.Dir(oldpath) != filepath.Dir(newpath) {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	expectedDest := filepath.Join(mustEvalPath(t, env.movie.Path), "Arrival (2016) WEBDL-1080p.mkv")
+
+	// Part A: Post-transfer probe failure must preserve src and remove dest.
+	namingCfg := organizer.NamingConfig{
+		RenameMovies:             true,
+		ReplaceIllegalCharacters: true,
+		ColonReplacementFormat:   organizer.ColonReplacementSmart,
+		MovieFolderFormat:        "{Movie Title} ({Release Year})",
+		StandardMovieFormat:      "{Movie Title} ({Release Year}) {Quality Full}",
+	}
+	impProbeFail := importer.New(
+		env.store,
+		failOnPathProber{inner: mediainfo.NewFFProbe(), failPath: expectedDest},
+		organizer.NewBuilder(namingCfg),
+		importer.Config{
+			HardlinkEnabled:     false,
+			RecycleBinPath:      env.recycleDir,
+			ReadinessAge:        10 * time.Second,
+			SampleMinDuration:   1 * time.Second,
+			AllowedDownloadDirs: []string{env.downloadDir},
+			NamingConfig:        namingCfg,
+			Clock:               func() time.Time { return env.now },
+			TransferHooks:       importer.TransferHooks{Rename: crossDeviceRename},
+		},
+	)
+	if _, err := impProbeFail.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:   "dl-exdev-probe-fail",
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-EXDEV",
+		SourcePath:   srcFile,
+		MovieID:      env.movie.ID,
+		Protocol:     domain.ProtocolUsenet,
+		CanMoveFiles: true,
+		TransferMode: importer.TransferModeMove,
+	}); err == nil {
+		t.Fatalf("expected probe failure after EXDEV fallback move")
+	}
+	if gotBytes, rerr := os.ReadFile(srcFile); rerr != nil || len(gotBytes) != len(origBytes) {
+		t.Fatalf("expected source preserved after probe failure: err=%v len=%d want=%d", rerr, len(gotBytes), len(origBytes))
+	}
+	if _, serr := os.Stat(expectedDest); !os.IsNotExist(serr) {
+		t.Fatalf("expected destination rolled back after probe failure, stat err=%v", serr)
+	}
+
+	// Part B: DB commit failure must preserve src and remove dest.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_history_exdev BEFORE INSERT ON history
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated db commit failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	imp := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.HardlinkEnabled = false
+		cfg.TransferHooks = importer.TransferHooks{Rename: crossDeviceRename}
+	})
+	if _, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:   "dl-exdev-db-fail",
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-EXDEV",
+		SourcePath:   srcFile,
+		MovieID:      env.movie.ID,
+		Protocol:     domain.ProtocolUsenet,
+		CanMoveFiles: true,
+		TransferMode: importer.TransferModeMove,
+	}); err == nil {
+		t.Fatalf("expected DB commit failure after EXDEV fallback move")
+	}
+	if gotBytes, rerr := os.ReadFile(srcFile); rerr != nil || len(gotBytes) != len(origBytes) {
+		t.Fatalf("expected source preserved after DB failure: err=%v len=%d want=%d", rerr, len(gotBytes), len(origBytes))
+	}
+	if _, serr := os.Stat(expectedDest); !os.IsNotExist(serr) {
+		t.Fatalf("expected destination rolled back after DB failure, stat err=%v", serr)
+	}
+
+	// Part C: Successful commit removes source and leaves destination intact.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_history_exdev;`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	res, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:   "dl-exdev-ok",
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-EXDEV",
+		SourcePath:   srcFile,
+		MovieID:      env.movie.ID,
+		Protocol:     domain.ProtocolUsenet,
+		CanMoveFiles: true,
+		TransferMode: importer.TransferModeMove,
+	})
+	if err != nil {
+		t.Fatalf("EXDEV fallback move commit failed: %v", err)
+	}
+	if !res.Transfer.FallbackCopied {
+		t.Fatalf("expected FallbackCopied=true, got %+v", res.Transfer)
+	}
+	if _, serr := os.Stat(srcFile); !os.IsNotExist(serr) {
+		t.Fatalf("expected source removed after successful EXDEV move commit, stat err=%v", serr)
+	}
+	if _, serr := os.Stat(res.DestinationPath); serr != nil {
+		t.Fatalf("expected destination present at %q: %v", res.DestinationPath, serr)
+	}
+}
+
+func TestSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	// Step 1: Import initial 1080p WEB-DL (2s video).
+	srcOld := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, srcOld, 2, oldTime)
+	oldSize := statSize(t, srcOld)
+
+	imp := newTestImporter(env)
+	resOld, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-same-old",
+		Title:      "Arrival.2016.1080p.WEB-DL.x264-OLD",
+		SourcePath: srcOld,
+		MovieID:    env.movie.ID,
+		Protocol:   domain.ProtocolTorrent,
+	})
+	if err != nil {
+		t.Fatalf("initial import failed: %v", err)
+	}
+
+	// Step 2: Same-path upgrade with DB failure must roll back destPath to old file.
+	srcNew := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, srcNew, 5, oldTime)
+	newSize := statSize(t, srcNew)
+	if newSize == oldSize {
+		t.Fatalf("expected distinct sizes for old (%d) and new (%d)", oldSize, newSize)
+	}
+
+	if _, err := env.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_history_samepath BEFORE INSERT ON history
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated db commit failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	if _, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-same-dbfail",
+		Title:      "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		SourcePath: srcNew,
+		MovieID:    env.movie.ID,
+		Protocol:   domain.ProtocolTorrent,
+	}); err == nil {
+		t.Fatalf("expected DB failure during same-path upgrade")
+	}
+	if gotSize := statSize(t, resOld.DestinationPath); gotSize != oldSize {
+		t.Fatalf("destPath size after DB rollback = %d, want original %d", gotSize, oldSize)
+	}
+
+	// Step 3: Drop trigger, force disposal failure (RecycleBinPath points to a file, not a dir).
+	// New file must ALREADY be promoted at destPath matching committed DB row.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_history_samepath;`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	badRecycle := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(badRecycle, []byte("block-mkdir"), 0o600); err != nil {
+		t.Fatalf("write badRecycle: %v", err)
+	}
+	impBadRecycle := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.RecycleBinPath = badRecycle
+	})
+
+	resUpgrade, err := impBadRecycle.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-same-disposefail",
+		Title:      "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		SourcePath: srcNew,
+		MovieID:    env.movie.ID,
+		Protocol:   domain.ProtocolTorrent,
+	})
+	if err == nil {
+		t.Fatalf("expected recycle bin disposal error")
+	}
+	if resUpgrade == nil || resUpgrade.MovieFile.ID == 0 {
+		t.Fatalf("expected committed MovieFile in result despite disposal error, got %+v", resUpgrade)
+	}
+	if resUpgrade.DestinationPath != resOld.DestinationPath {
+		t.Fatalf("expected same-path upgrade: got %q, want %q", resUpgrade.DestinationPath, resOld.DestinationPath)
+	}
+	if gotSize := statSize(t, resOld.DestinationPath); gotSize != newSize {
+		t.Fatalf("destPath size after post-commit disposal failure = %d, want promoted new size %d", gotSize, newSize)
+	}
+}
+
+func statSize(t *testing.T, p string) int64 {
+	t.Helper()
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("stat %q: %v", p, err)
+	}
+	return info.Size()
+}

@@ -819,3 +819,145 @@ func TestSeriesDeleteSafetyAndCascades(t *testing.T) {
 		t.Fatalf("expected rootDir intact after refused Delete, err=%v", err)
 	}
 }
+
+func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
+	ctx := context.Background()
+	_, svc, provider, rootDir, profileID, _, _, fixedNow := setupSeriesFixture(t)
+
+	past1 := fixedNow.Add(-40 * 24 * time.Hour)
+	past2 := fixedNow.Add(-10 * 24 * time.Hour)
+	future1 := fixedNow.Add(10 * 24 * time.Hour)
+
+	lookupSeasons := []domain.Season{
+		{SeasonNumber: 0, Monitored: false},
+		{SeasonNumber: 1, Monitored: true},
+		{SeasonNumber: 2, Monitored: true},
+	}
+
+	cases := []struct {
+		name               string
+		tvdbID             int
+		option             string
+		seasonsOverride    []domain.Season
+		wantMonitoredPairs map[[2]int]bool
+	}{
+		{
+			name:            "none",
+			tvdbID:          910001,
+			option:          "none",
+			seasonsOverride: lookupSeasons,
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
+			},
+		},
+		{
+			name:            "future",
+			tvdbID:          910002,
+			option:          "future",
+			seasonsOverride: lookupSeasons,
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: true,
+			},
+		},
+		{
+			name:            "firstSeason",
+			tvdbID:          910003,
+			option:          "firstSeason",
+			seasonsOverride: lookupSeasons,
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: true, {1, 2}: true, {2, 1}: false, {2, 2}: false,
+			},
+		},
+		{
+			name:            "latestSeason",
+			tvdbID:          910004,
+			option:          "latestSeason",
+			seasonsOverride: lookupSeasons,
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: true, {2, 2}: true,
+			},
+		},
+		{
+			name:            "pilot",
+			tvdbID:          910005,
+			option:          "pilot",
+			seasonsOverride: lookupSeasons,
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: true, {1, 2}: false, {2, 1}: false, {2, 2}: false,
+			},
+		},
+		{
+			name:            "existing",
+			tvdbID:          910006,
+			option:          "existing",
+			seasonsOverride: lookupSeasons,
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
+			},
+		},
+		{
+			name:   "firstSeason_honors_explicit_false_exclusion",
+			tvdbID: 910007,
+			option: "firstSeason",
+			seasonsOverride: []domain.Season{
+				{SeasonNumber: 1, Monitored: false},
+				{SeasonNumber: 2, Monitored: true},
+			},
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider.byTVDB[tc.tvdbID] = &metadata.TVSeriesDetails{
+				Series: domain.Series{
+					TVDBID: tc.tvdbID,
+					Title:  fmt.Sprintf("Monitor Test %s", tc.name),
+					Year:   2025,
+					Status: domain.SeriesStatusContinuing,
+					Seasons: []domain.Season{
+						{SeasonNumber: 0},
+						{SeasonNumber: 1},
+						{SeasonNumber: 2},
+					},
+				},
+				Episodes: []domain.Episode{
+					{TVDBID: tc.tvdbID*10 + 1, SeasonNumber: 0, EpisodeNumber: 1, Title: "Special", AirDate: past1.Format("2006-01-02"), AirDateUTC: &past1},
+					{TVDBID: tc.tvdbID*10 + 2, SeasonNumber: 1, EpisodeNumber: 1, Title: "Pilot", AirDate: past1.Format("2006-01-02"), AirDateUTC: &past1},
+					{TVDBID: tc.tvdbID*10 + 3, SeasonNumber: 1, EpisodeNumber: 2, Title: "S1E2", AirDate: past2.Format("2006-01-02"), AirDateUTC: &past2},
+					{TVDBID: tc.tvdbID*10 + 4, SeasonNumber: 2, EpisodeNumber: 1, Title: "S2E1", AirDate: past2.Format("2006-01-02"), AirDateUTC: &past2},
+					{TVDBID: tc.tvdbID*10 + 5, SeasonNumber: 2, EpisodeNumber: 2, Title: "S2E2 Future", AirDate: future1.Format("2006-01-02"), AirDateUTC: &future1},
+				},
+			}
+
+			added, err := svc.Add(ctx, library.AddSeriesRequest{
+				TVDBID:           tc.tvdbID,
+				QualityProfileID: profileID,
+				RootFolderPath:   rootDir,
+				Monitored:        true,
+				MonitorOption:    tc.option,
+				Seasons:          tc.seasonsOverride,
+			})
+			if err != nil {
+				t.Fatalf("Add(%s): %v", tc.name, err)
+			}
+
+			eps, err := svc.ListEpisodes(ctx, added.ID, nil)
+			if err != nil {
+				t.Fatalf("ListEpisodes: %v", err)
+			}
+			for _, ep := range eps {
+				key := [2]int{ep.SeasonNumber, ep.EpisodeNumber}
+				want, ok := tc.wantMonitoredPairs[key]
+				if !ok {
+					t.Fatalf("unexpected episode %v", key)
+				}
+				if ep.Monitored != want {
+					t.Fatalf("mode %s S%02dE%02d Monitored = %v, want %v", tc.name, ep.SeasonNumber, ep.EpisodeNumber, ep.Monitored, want)
+				}
+			}
+		})
+	}
+}

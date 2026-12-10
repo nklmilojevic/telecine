@@ -378,8 +378,6 @@ func mergeSeriesWithDB(dbSeries, reqSeries domain.Series) domain.Series {
 	}
 	if strings.TrimSpace(reqSeries.Title) != "" {
 		out.Title = reqSeries.Title
-		out.SeasonFolder = reqSeries.SeasonFolder
-		out.UseSceneNumbering = reqSeries.UseSceneNumbering
 	}
 	if reqSeries.OriginalTitle != "" {
 		out.OriginalTitle = reqSeries.OriginalTitle

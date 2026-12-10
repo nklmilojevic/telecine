@@ -96,6 +96,37 @@ type mediaManagementStored struct {
 	RecycleBinPath     string `json:"recycleBinPath,omitempty"`
 }
 
+type tvMediaManagementStored struct {
+	AutoUnmonitorPreviouslyDownloadedEpisodes *bool    `json:"autoUnmonitorPreviouslyDownloadedEpisodes,omitempty"`
+	RecycleBin                                *string  `json:"recycleBin,omitempty"`
+	RecycleBinPath                            *string  `json:"recycleBinPath,omitempty"`
+	DownloadPropersAndRepacks                 *string  `json:"downloadPropersAndRepacks,omitempty"`
+	SkipFreeSpaceCheckWhenImporting           *bool    `json:"skipFreeSpaceCheckWhenImporting,omitempty"`
+	MinimumFreeSpaceWhenImporting             *int64   `json:"minimumFreeSpaceWhenImporting,omitempty"`
+	CopyUsingHardlinks                        *bool    `json:"copyUsingHardlinks,omitempty"`
+	HardlinkEnabled                           *bool    `json:"hardlinkEnabled,omitempty"`
+	UseHardlinks                              *bool    `json:"useHardlinks,omitempty"`
+	ImportExtraFiles                          *bool    `json:"importExtraFiles,omitempty"`
+	ExtraFileExtensions                       *string  `json:"extraFileExtensions,omitempty"`
+	SeasonPackUpgrade                         *string  `json:"seasonPackUpgrade,omitempty"`
+	SeasonPackUpgradeThreshold                *float64 `json:"seasonPackUpgradeThreshold,omitempty"`
+	EnableCompletedDownloadHandling           *bool    `json:"enableCompletedDownloadHandling,omitempty"`
+}
+
+type tvMediaManagementSettings struct {
+	downloadPropersAndRepacks            decision.ProperDownloadType
+	seasonPackUpgrade                    decision.SeasonPackUpgradeType
+	seasonPackUpgradeThreshold           float64
+	hardlinkEnabled                      bool
+	recycleBinPath                       string
+	importExtraFiles                     bool
+	extraFileExtensions                  []string
+	autoUnmonitorPreviouslyDownloadedEps bool
+	skipFreeSpaceCheckWhenImporting      bool
+	minimumFreeSpaceWhenImporting        int64
+	enableCompletedDownloadHandling      bool
+}
+
 // Service coordinates RSS sync, movie and TV search, release grabbing, download polling,
 // file importing, failed download handling, renaming, and housekeeping.
 type cachedClientRoots struct {
@@ -121,6 +152,7 @@ type Service struct {
 	backoff                 *indexer.BackoffTracker
 	bus                     *EventBus
 	indexerFactory          func(domain.IndexerConfig) (indexer.Client, error)
+	hasCustomIndexerFactory bool
 	downloadClientFactory   func(domain.DownloadClientConfig) (download.Client, error)
 	hasCustomDownloadClient bool
 	notifierFactory         func(domain.NotificationConfig) (notify.Notifier, error)
@@ -133,11 +165,17 @@ type Service struct {
 	applicationURL          string
 	nowFn                   func() time.Time
 	tracked                 *trackedDownloadStore
+	pollMu                  sync.Mutex
 	livePollMu              sync.Mutex
 	lastLivePoll            time.Time
 	livePollInFlight        bool
 	clientRootsMu           sync.Mutex
 	clientRoots             map[int64]cachedClientRoots
+	bgMu                    sync.Mutex
+	bgCtx                   context.Context
+	bgCancel                context.CancelFunc
+	bgWG                    sync.WaitGroup
+	stopped                 bool
 	onMovieImported         func(context.Context, int64)
 	onEpisodesImported      func(context.Context, []int64)
 	subtitleSearcher        func(context.Context) (string, error)
@@ -172,13 +210,41 @@ func (s *Service) SearchWantedSubtitles(ctx context.Context) (string, error) {
 	return s.subtitleSearcher(ctx)
 }
 
+// Stop cancels and waits for any detached background post-import goroutines.
+func (s *Service) Stop() {
+	s.bgMu.Lock()
+	if s.stopped {
+		s.bgMu.Unlock()
+		s.bgWG.Wait()
+		return
+	}
+	s.stopped = true
+	cancel := s.bgCancel
+	s.bgMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	s.bgWG.Wait()
+}
+
 func (s *Service) triggerMovieImported(movieID int64) {
 	if s.onMovieImported == nil || movieID <= 0 {
 		return
 	}
 	fn := s.onMovieImported
+	s.bgMu.Lock()
+	if s.stopped {
+		s.bgMu.Unlock()
+		return
+	}
+	baseCtx := s.bgCtx
+	s.bgWG.Add(1)
+	s.bgMu.Unlock()
+
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(baseCtx, 60*time.Second)
 		defer cancel()
 		fn(ctx, movieID)
 	}()
@@ -190,8 +256,18 @@ func (s *Service) triggerEpisodesImported(episodeIDs []int64) {
 	}
 	fn := s.onEpisodesImported
 	ids := append([]int64(nil), episodeIDs...)
+	s.bgMu.Lock()
+	if s.stopped {
+		s.bgMu.Unlock()
+		return
+	}
+	baseCtx := s.bgCtx
+	s.bgWG.Add(1)
+	s.bgMu.Unlock()
+
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer s.bgWG.Done()
+		ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 		defer cancel()
 		fn(ctx, ids)
 	}()
@@ -231,6 +307,7 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) (*Service, error) {
 		bus = NewEventBus(WithEventBusClock(cfg.Clock))
 	}
 
+	hasCustomIdx := cfg.IndexerFactory != nil
 	idxFactory := cfg.IndexerFactory
 	if idxFactory == nil {
 		idxFactory = func(c domain.IndexerConfig) (indexer.Client, error) {
@@ -263,6 +340,8 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) (*Service, error) {
 		retention = defaultCommandRetention
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
 	s := &Service{
 		store:                   cfg.Store,
 		library:                 libSvc,
@@ -276,6 +355,7 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) (*Service, error) {
 		backoff:                 backoff,
 		bus:                     bus,
 		indexerFactory:          idxFactory,
+		hasCustomIndexerFactory: hasCustomIdx,
 		downloadClientFactory:   dlFactory,
 		hasCustomDownloadClient: hasCustomDL,
 		notifierFactory:         notifyFactory,
@@ -289,6 +369,8 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) (*Service, error) {
 		nowFn:                   nowFn,
 		tracked:                 newTrackedDownloadStore(),
 		clientRoots:             make(map[int64]cachedClientRoots),
+		bgCtx:                   bgCtx,
+		bgCancel:                bgCancel,
 	}
 
 	for _, opt := range opts {
@@ -349,8 +431,10 @@ func (s *Service) HasActiveDownloads() bool {
 	return s.tracked.HasActive()
 }
 
-// RefreshActiveDownloadsIfStale polls download clients at most once per minInterval
-// when non-terminal tracked downloads exist.
+// RefreshActiveDownloadsIfStale polls download clients for live progress/status updates
+// at most once per minInterval when non-terminal tracked downloads exist. It never executes
+// disk imports inside the short HTTP refresh timeout and skips immediately if a full poll
+// already holds pollMu.
 func (s *Service) RefreshActiveDownloadsIfStale(ctx context.Context, minInterval time.Duration) {
 	if !s.HasActiveDownloads() {
 		return
@@ -362,10 +446,15 @@ func (s *Service) RefreshActiveDownloadsIfStale(ctx context.Context, minInterval
 		s.livePollMu.Unlock()
 		return
 	}
+	if !s.pollMu.TryLock() {
+		s.livePollMu.Unlock()
+		return
+	}
 	s.livePollInFlight = true
 	s.livePollMu.Unlock()
 
 	defer func() {
+		s.pollMu.Unlock()
 		s.livePollMu.Lock()
 		s.livePollInFlight = false
 		s.lastLivePoll = s.nowFn().UTC()
@@ -374,7 +463,112 @@ func (s *Service) RefreshActiveDownloadsIfStale(ctx context.Context, minInterval
 
 	pollCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	_, _ = s.RefreshMonitoredDownloads(pollCtx)
+	s.refreshActiveDownloadStatus(pollCtx)
+}
+
+func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
+	clients, err := s.loadDownloadClientEntries(ctx)
+	if err != nil {
+		return
+	}
+	movies, _, _, err := s.loadMovies(ctx)
+	if err != nil {
+		return
+	}
+	tvState, err := s.loadTVDecisionState(ctx, nil, nil)
+	if err != nil {
+		return
+	}
+	historyRecords, err := s.loadHistoryRecords(ctx)
+	if err != nil {
+		return
+	}
+	historyByDownload := indexHistoryRecordsByDownloadID(historyRecords)
+
+	var (
+		queueChanged   bool
+		tvQueueChanged bool
+	)
+
+	for _, entry := range clients {
+		clientCfg := entry.cfg
+		if !clientCfg.Enabled {
+			continue
+		}
+		client, cerr := s.buildDownloadClient(entry)
+		if cerr != nil {
+			continue
+		}
+		items, gerr := s.listClientItems(ctx, client, entry)
+		if gerr != nil {
+			continue
+		}
+
+		activeIDs := make(map[string]struct{}, len(items))
+		for _, item := range items {
+			normID := strings.ToUpper(strings.TrimSpace(item.DownloadID))
+			if normID != "" {
+				activeIDs[normID] = struct{}{}
+			}
+			now := s.nowFn().UTC()
+			dlRecords := historyByDownload[normID]
+
+			if s.resolveDownloadMediaType(clientCfg.ID, item, entry, dlRecords, movies, tvState) == domain.MediaTypeSeries {
+				baseHistory := make([]domain.HistoryEvent, 0, len(dlRecords))
+				for _, hr := range dlRecords {
+					baseHistory = append(baseHistory, hr.HistoryEvent)
+				}
+				td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(clientCfg.ID, item, tvState, dlRecords, now)
+				prevSnap := snapshotTrackedChange(td)
+				if hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
+					fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
+					td.SizeLeft = 0
+					td.TimeLeft = nil
+				} else if hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
+					fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
+				} else {
+					syncTrackedDownloadProgressFromItem(&td, item, now)
+				}
+				s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
+				if prevSnap.changed(td) {
+					tvQueueChanged = true
+				}
+				continue
+			}
+
+			dlHistory := unwrapHistoryEvents(dlRecords)
+			td := s.reconcileTrackedDownload(clientCfg.ID, item, movies, dlHistory, now)
+			prevSnap := snapshotTrackedChange(td)
+			if hasHistoryEventType(dlHistory, domain.HistoryEventImported) {
+				fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
+				td.SizeLeft = 0
+				td.TimeLeft = nil
+			} else if hasHistoryEventType(dlHistory, domain.HistoryEventFailed) {
+				fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
+			} else {
+				syncTrackedDownloadProgressFromItem(&td, item, now)
+			}
+			s.tracked.Upsert(td)
+			if prevSnap.changed(td) {
+				queueChanged = true
+			}
+		}
+
+		moviePruned, tvPruned := s.tracked.PruneClientMissing(clientCfg.ID, activeIDs)
+		if moviePruned {
+			queueChanged = true
+		}
+		if tvPruned {
+			tvQueueChanged = true
+		}
+	}
+
+	if queueChanged {
+		s.publishEvent(EventQueue, EventActionSync, s.tracked.Snapshot())
+	}
+	if tvQueueChanged {
+		s.publishEvent(EventQueueUpdated, EventActionSync, s.ListTVQueue())
+	}
 }
 
 // TrackedDownloadByQueueID looks up a tracked download by its deterministic queue ID.
@@ -474,6 +668,7 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 	)
 
 	if len(state.movies) > 0 || len(tvState.series) == 0 {
+		var eligible []domain.IndexerConfig
 		for _, cfg := range indexers {
 			if !cfg.Enabled || !cfg.EnableRSS {
 				continue
@@ -481,30 +676,19 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 			if blocked, _ := s.backoff.IsBlocked(cfg.ID); blocked {
 				continue
 			}
-			client, cerr := s.indexerFactory(cfg)
-			if cerr != nil {
-				fetchErrs = append(fetchErrs, cerr)
-				continue
-			}
+			eligible = append(eligible, cfg)
 			queriedIDs[cfg.ID] = struct{}{}
-			items, ferr := client.FetchRSS(ctx)
-			if ferr != nil {
-				s.recordIndexerFailure(cfg.ID, ferr)
-				fetchErrs = append(fetchErrs, fmt.Errorf("indexer %q: %w", cfg.Name, ferr))
-				continue
+		}
+		if len(eligible) > 0 {
+			hubRes := s.indexerHub.FetchRSS(ctx, eligible, proxies)
+			for _, e := range hubRes.Errors {
+				if e.Blocked {
+					continue
+				}
+				fetchErrs = append(fetchErrs, fmt.Errorf("indexer %q: %s", e.IndexerName, e.Error))
 			}
-			s.backoff.RecordSuccess(cfg.ID)
-			for i := range items {
-				if items[i].IndexerID == 0 {
-					items[i].IndexerID = cfg.ID
-				}
-				if items[i].Indexer == "" {
-					items[i].Indexer = cfg.Name
-				}
-				if items[i].IndexerPriority == 0 {
-					items[i].IndexerPriority = cfg.Priority
-				}
-				movieReleases = append(movieReleases, items[i])
+			for _, pr := range hubRes.Parsed {
+				movieReleases = append(movieReleases, pr.Release)
 			}
 		}
 	}
@@ -586,7 +770,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			return grabbed, fmt.Errorf("movie %d not found", movieID)
 		}
 
-		var releases []domain.ReleaseInfo
+		var matchingIdx []domain.IndexerConfig
 		for _, cfg := range indexers {
 			if !cfg.Enabled || !cfg.EnableAutomaticSearch {
 				continue
@@ -597,33 +781,19 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			if blocked, _ := s.backoff.IsBlocked(cfg.ID); blocked {
 				continue
 			}
+			matchingIdx = append(matchingIdx, cfg)
+		}
 
-			client, cerr := s.indexerFactory(cfg)
-			if cerr != nil {
-				continue
-			}
-			found, serr := client.SearchMovie(ctx, indexer.MovieQuery{
+		var releases []domain.ReleaseInfo
+		if len(matchingIdx) > 0 {
+			hubRes := s.indexerHub.SearchMovies(ctx, matchingIdx, proxies, indexer.MovieQuery{
 				Title:  movie.Title,
 				Year:   movie.Year,
 				TMDBID: movie.TMDBID,
 				IMDbID: movie.IMDbID,
 			})
-			if serr != nil {
-				s.recordIndexerFailure(cfg.ID, serr)
-				continue
-			}
-			s.backoff.RecordSuccess(cfg.ID)
-			for i := range found {
-				if found[i].IndexerID == 0 {
-					found[i].IndexerID = cfg.ID
-				}
-				if found[i].Indexer == "" {
-					found[i].Indexer = cfg.Name
-				}
-				if found[i].IndexerPriority == 0 {
-					found[i].IndexerPriority = cfg.Priority
-				}
-				releases = append(releases, found[i])
+			for _, pr := range hubRes.Parsed {
+				releases = append(releases, pr.Release)
 			}
 		}
 
@@ -681,9 +851,11 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		return domain.TrackedDownload{}, err
 	}
 
+	proxies, _ := s.loadIndexerProxies(ctx)
+
 	var payload *indexer.DownloadedPayload
 	if idxCfg, ok := idxMap[release.IndexerID]; ok {
-		idxClient, cerr := s.indexerFactory(idxCfg)
+		idxClient, cerr := s.buildIndexerClient(idxCfg, proxies)
 		if cerr != nil {
 			return domain.TrackedDownload{}, cerr
 		}
@@ -841,7 +1013,7 @@ func (s *Service) RefreshMonitoredDownloads(ctx context.Context) (DownloadPollRe
 }
 
 // DownloadedMoviesScan imports completed downloads for a given path or across download clients.
-func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, downloadClientID int64) (int, error) {
+func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, downloadClientID int64, importMode ...string) (int, error) {
 	trimmed := strings.TrimSpace(scanPath)
 	if trimmed == "" {
 		res, err := s.pollDownloadClients(ctx, downloadClientID)
@@ -874,12 +1046,25 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 	}
 	_, hadExistingFile := movieFiles[movie.ID]
 
+	var mode importer.TransferMode
+	if len(importMode) > 0 {
+		switch strings.ToLower(strings.TrimSpace(importMode[0])) {
+		case "move":
+			mode = importer.TransferModeMove
+		case "copy":
+			mode = importer.TransferModeCopy
+		case "hardlink":
+			mode = importer.TransferModeHardlink
+		}
+	}
+
 	res, err := imp.ImportDownload(ctx, importer.ImportRequest{
 		Title:               title,
 		SourcePath:          resolvedPath,
 		AllowedDownloadDirs: allowedDirs,
 		MovieID:             movie.ID,
 		Protocol:            domain.ProtocolTorrent,
+		TransferMode:        mode,
 	})
 	if err != nil {
 		return 0, err
@@ -910,6 +1095,14 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 }
 
 func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (DownloadPollResult, error) {
+	s.pollMu.Lock()
+	pollLocked := true
+	defer func() {
+		if pollLocked {
+			s.pollMu.Unlock()
+		}
+	}()
+
 	clients, err := s.loadDownloadClientEntries(ctx)
 	if err != nil {
 		return DownloadPollResult{}, err
@@ -935,6 +1128,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		return DownloadPollResult{}, err
 	}
 	imp, err := s.buildImporter(ctx)
+	if err != nil {
+		return DownloadPollResult{}, err
+	}
+	tvImp, err := s.buildTVImporter(ctx)
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
@@ -1006,10 +1203,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					clientHost,
 					allowedDirs,
 					item,
-					tvState,
+					&tvState,
 					dlRecords,
 					settings,
-					imp,
+					tvImp,
 					now,
 					&res,
 					&failedTVTargets,
@@ -1207,6 +1404,9 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if tvQueueChanged {
 		s.publishEvent(EventQueueUpdated, EventActionSync, s.ListTVQueue())
 	}
+
+	pollLocked = false
+	s.pollMu.Unlock()
 
 	if len(failedMovies) > 0 {
 		grabbed, serr := s.SearchMovies(ctx, failedMovies, false)
@@ -1560,6 +1760,9 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		if strings.TrimSpace(rawDest) == "" {
 			continue
 		}
+		if _, derr := importer.EnsureContained(matchedRoot, rawDest); derr != nil {
+			return renamed, derr
+		}
 		if err := os.MkdirAll(filepath.Dir(rawDest), 0o750); err != nil {
 			return renamed, fmt.Errorf("create target dir: %w", err)
 		}
@@ -1755,13 +1958,14 @@ type decisionState struct {
 }
 
 type loadedSettings struct {
-	naming          organizer.NamingConfig
-	tvNaming        domain.TVNamingConfig
-	mediaManagement decision.MediaManagementConfig
-	hardlinkEnabled bool
-	recycleBinPath  string
-	delayProfiles   []decision.DelayProfile
-	releaseProfiles []decision.ReleaseProfile
+	naming            organizer.NamingConfig
+	tvNaming          domain.TVNamingConfig
+	mediaManagement   decision.MediaManagementConfig
+	tvMediaManagement tvMediaManagementSettings
+	hardlinkEnabled   bool
+	recycleBinPath    string
+	delayProfiles     []decision.DelayProfile
+	releaseProfiles   []decision.ReleaseProfile
 }
 
 func (s *Service) loadDecisionState(ctx context.Context, idxMap map[int64]domain.IndexerConfig) (decisionState, error) {
@@ -1866,7 +2070,27 @@ func (s *Service) groupReleasesByMovie(releases []domain.ReleaseInfo, evalCtx de
 	return grouped, nil
 }
 
+func (s *Service) buildIndexerClient(cfg domain.IndexerConfig, proxies []domain.IndexerProxyConfig) (indexer.Client, error) {
+	if s.hasCustomIndexerFactory {
+		return s.indexerFactory(cfg)
+	}
+	proxy := indexer.ResolveProxy(cfg.Tags, proxies)
+	httpClient, err := indexer.NewProxyHTTPClient(proxy, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return indexer.NewClient(cfg, indexer.WithHTTPClient(httpClient), indexer.WithClock(s.nowFn))
+}
+
 func (s *Service) buildImporter(ctx context.Context) (*importer.Importer, error) {
+	return s.buildImporterForMediaType(ctx, domain.MediaTypeMovie)
+}
+
+func (s *Service) buildTVImporter(ctx context.Context) (*importer.Importer, error) {
+	return s.buildImporterForMediaType(ctx, domain.MediaTypeSeries)
+}
+
+func (s *Service) buildImporterForMediaType(ctx context.Context, mediaType domain.MediaType) (*importer.Importer, error) {
 	if s.customImporter != nil {
 		return s.customImporter, nil
 	}
@@ -1895,8 +2119,13 @@ func (s *Service) buildImporter(ctx context.Context) (*importer.Importer, error)
 		QualityDefinitions: qDefs,
 	})
 	cfg := importer.DefaultConfig()
-	cfg.HardlinkEnabled = settings.hardlinkEnabled
-	cfg.RecycleBinPath = settings.recycleBinPath
+	if mediaType == domain.MediaTypeSeries {
+		cfg.HardlinkEnabled = settings.tvMediaManagement.hardlinkEnabled
+		cfg.RecycleBinPath = settings.tvMediaManagement.recycleBinPath
+	} else {
+		cfg.HardlinkEnabled = settings.hardlinkEnabled
+		cfg.RecycleBinPath = settings.recycleBinPath
+	}
 	cfg.RootFolders = roots
 	cfg.AllowedDownloadDirs = s.collectAllowedDirs("", mappings, s.cachedClientOutputRoots(mappings))
 	cfg.RemotePathMappings = mappings
@@ -2745,6 +2974,65 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 		return out, fmt.Errorf("get mediamanagement setting: %w", err)
 	}
 
+	out.tvMediaManagement = tvMediaManagementSettings{
+		downloadPropersAndRepacks:       out.mediaManagement.DownloadPropersAndRepacks,
+		seasonPackUpgrade:               decision.SeasonPackUpgradeAll,
+		seasonPackUpgradeThreshold:      100.0,
+		hardlinkEnabled:                 out.hardlinkEnabled,
+		recycleBinPath:                  out.recycleBinPath,
+		skipFreeSpaceCheckWhenImporting: out.mediaManagement.SkipFreeSpaceCheckWhenImporting,
+		minimumFreeSpaceWhenImporting:   out.mediaManagement.MinimumFreeSpaceWhenImporting,
+		enableCompletedDownloadHandling: out.mediaManagement.EnableCompletedDownloadHandling,
+	}
+
+	if row, err := q.GetSetting(ctx, "tv_mediamanagement"); err == nil && strings.TrimSpace(row.ValueJson) != "" {
+		var stored tvMediaManagementStored
+		if uerr := json.Unmarshal([]byte(row.ValueJson), &stored); uerr != nil {
+			return out, fmt.Errorf("unmarshal tv_mediamanagement setting: %w", uerr)
+		}
+		if stored.HardlinkEnabled != nil {
+			out.tvMediaManagement.hardlinkEnabled = *stored.HardlinkEnabled
+		} else if stored.CopyUsingHardlinks != nil {
+			out.tvMediaManagement.hardlinkEnabled = *stored.CopyUsingHardlinks
+		} else if stored.UseHardlinks != nil {
+			out.tvMediaManagement.hardlinkEnabled = *stored.UseHardlinks
+		}
+		if stored.RecycleBinPath != nil && strings.TrimSpace(*stored.RecycleBinPath) != "" {
+			out.tvMediaManagement.recycleBinPath = strings.TrimSpace(*stored.RecycleBinPath)
+		} else if stored.RecycleBin != nil && strings.TrimSpace(*stored.RecycleBin) != "" {
+			out.tvMediaManagement.recycleBinPath = strings.TrimSpace(*stored.RecycleBin)
+		}
+		if stored.ImportExtraFiles != nil {
+			out.tvMediaManagement.importExtraFiles = *stored.ImportExtraFiles
+		}
+		if out.tvMediaManagement.importExtraFiles && stored.ExtraFileExtensions != nil {
+			out.tvMediaManagement.extraFileExtensions = parseExtraFileExtensions(*stored.ExtraFileExtensions)
+		}
+		if stored.DownloadPropersAndRepacks != nil && strings.TrimSpace(*stored.DownloadPropersAndRepacks) != "" {
+			out.tvMediaManagement.downloadPropersAndRepacks = decision.ProperDownloadType(strings.TrimSpace(*stored.DownloadPropersAndRepacks))
+		}
+		if stored.SeasonPackUpgrade != nil && strings.TrimSpace(*stored.SeasonPackUpgrade) != "" {
+			out.tvMediaManagement.seasonPackUpgrade = parseSeasonPackUpgradeType(*stored.SeasonPackUpgrade)
+		}
+		if stored.SeasonPackUpgradeThreshold != nil {
+			out.tvMediaManagement.seasonPackUpgradeThreshold = *stored.SeasonPackUpgradeThreshold
+		}
+		if stored.AutoUnmonitorPreviouslyDownloadedEpisodes != nil {
+			out.tvMediaManagement.autoUnmonitorPreviouslyDownloadedEps = *stored.AutoUnmonitorPreviouslyDownloadedEpisodes
+		}
+		if stored.SkipFreeSpaceCheckWhenImporting != nil {
+			out.tvMediaManagement.skipFreeSpaceCheckWhenImporting = *stored.SkipFreeSpaceCheckWhenImporting
+		}
+		if stored.MinimumFreeSpaceWhenImporting != nil {
+			out.tvMediaManagement.minimumFreeSpaceWhenImporting = *stored.MinimumFreeSpaceWhenImporting
+		}
+		if stored.EnableCompletedDownloadHandling != nil {
+			out.tvMediaManagement.enableCompletedDownloadHandling = *stored.EnableCompletedDownloadHandling
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return out, fmt.Errorf("get tv_mediamanagement setting: %w", err)
+	}
+
 	if row, err := q.GetSetting(ctx, "delay_profiles"); err == nil && strings.TrimSpace(row.ValueJson) != "" {
 		if uerr := json.Unmarshal([]byte(row.ValueJson), &out.delayProfiles); uerr != nil {
 			return out, fmt.Errorf("unmarshal delay_profiles setting: %w", uerr)
@@ -2762,6 +3050,40 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 	}
 
 	return out, nil
+}
+
+func parseExtraFileExtensions(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
+	})
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		norm := strings.ToLower(strings.TrimSpace(p))
+		if norm == "" {
+			continue
+		}
+		if !strings.HasPrefix(norm, ".") {
+			norm = "." + norm
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func parseSeasonPackUpgradeType(raw string) decision.SeasonPackUpgradeType {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "any":
+		return decision.SeasonPackUpgradeAny
+	case "threshold":
+		return decision.SeasonPackUpgradeThreshold
+	default:
+		return decision.SeasonPackUpgradeAll
+	}
 }
 
 func (s *Service) checkCompletedMovieUpgrade(

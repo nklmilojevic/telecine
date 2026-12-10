@@ -1069,6 +1069,7 @@ func runServe(
 		}
 		return fmt.Errorf("start scheduler: %w", err)
 	}
+	defer svc.Stop()
 	defer sched.Stop()
 
 	errCh := make(chan error, len(bindings))
@@ -1103,6 +1104,7 @@ func runServe(
 			}
 		}
 		sched.Stop()
+		svc.Stop()
 		return firstErr
 	}
 

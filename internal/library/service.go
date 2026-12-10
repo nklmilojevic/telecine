@@ -390,6 +390,41 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 			if err := validateContainedLexical(cleanedRoot, movie.Path); err != nil {
 				return nil, err
 			}
+			movie.Path = filepath.Clean(movie.Path)
+		}
+	} else if strings.TrimSpace(movie.Path) != "" {
+		if hasDotDot(movie.Path) {
+			return nil, fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
+		}
+		cleanedPath := filepath.Clean(movie.Path)
+		if !filepath.IsAbs(cleanedPath) {
+			return nil, fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, movie.Path)
+		}
+		movie.Path = cleanedPath
+	}
+
+	if strings.TrimSpace(movie.Path) != "" {
+		roots, err := s.store.ReadQueries().ListRootFolders(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list root folders: %w", err)
+		}
+		var configuredRoots []string
+		for _, rf := range roots {
+			if strings.TrimSpace(rf.Path) != "" {
+				configuredRoots = append(configuredRoots, rf.Path)
+			}
+		}
+		if len(configuredRoots) > 0 {
+			contained := false
+			for _, root := range configuredRoots {
+				if validateContainedLexical(root, movie.Path) == nil {
+					contained = true
+					break
+				}
+			}
+			if !contained {
+				return nil, fmt.Errorf("%w: movie path %q is outside configured root folders", importer.ErrPathOutsideAllowedRoot, movie.Path)
+			}
 		}
 	}
 
@@ -554,17 +589,27 @@ func (s *Service) resolveMoviePath(rootFolder, explicitPath string, movie domain
 	return joined, nil
 }
 
-func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
-	var candidateRoots []string
-	if strings.TrimSpace(movie.RootFolderPath) != "" {
-		candidateRoots = append(candidateRoots, movie.RootFolderPath)
-	}
+func (s *Service) knownRootFolders(ctx context.Context, fallbackRoot string) ([]string, error) {
 	roots, err := s.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
-		return fmt.Errorf("list root folders: %w", err)
+		return nil, fmt.Errorf("list root folders: %w", err)
 	}
+	var candidateRoots []string
 	for _, rf := range roots {
-		candidateRoots = append(candidateRoots, rf.Path)
+		if strings.TrimSpace(rf.Path) != "" {
+			candidateRoots = append(candidateRoots, rf.Path)
+		}
+	}
+	if len(candidateRoots) == 0 && strings.TrimSpace(fallbackRoot) != "" {
+		candidateRoots = append(candidateRoots, fallbackRoot)
+	}
+	return candidateRoots, nil
+}
+
+func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
+	candidateRoots, err := s.knownRootFolders(ctx, movie.RootFolderPath)
+	if err != nil {
+		return err
 	}
 	if len(candidateRoots) == 0 {
 		return fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)

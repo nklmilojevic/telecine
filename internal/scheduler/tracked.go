@@ -33,9 +33,29 @@ type trackedEntry struct {
 	seasonNumber *int
 }
 
+func dedupeStatusMessages(msgs []domain.TrackedDownloadStatusMessage) []domain.TrackedDownloadStatusMessage {
+	if len(msgs) <= 1 {
+		return append([]domain.TrackedDownloadStatusMessage(nil), msgs...)
+	}
+	seen := make(map[string]struct{}, len(msgs))
+	out := make([]domain.TrackedDownloadStatusMessage, 0, len(msgs))
+	for _, m := range msgs {
+		key := m.Title + "\x00" + strings.Join(m.Messages, "\x01")
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, domain.TrackedDownloadStatusMessage{
+			Title:    m.Title,
+			Messages: append([]string(nil), m.Messages...),
+		})
+	}
+	return out
+}
+
 func (e trackedEntry) clone() trackedEntry {
 	cp := e
-	cp.td.StatusMessages = append([]domain.TrackedDownloadStatusMessage(nil), e.td.StatusMessages...)
+	cp.td.StatusMessages = dedupeStatusMessages(e.td.StatusMessages)
 	if e.td.TimeLeft != nil {
 		tl := *e.td.TimeLeft
 		cp.td.TimeLeft = &tl
@@ -440,6 +460,10 @@ func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.Downl
 		}
 	}
 	td.UpdatedAt = now.UTC()
+	// Reset previous poll cycle warnings/errors so persistent blocked/warned items do not
+	// accumulate duplicate status messages across poll cycles and recovered items clear warnings.
+	td.StatusMessages = nil
+	td.Status = domain.TrackedDownloadStatusOk
 
 	switch item.Status {
 	case download.ItemStatusDownloading:
@@ -469,6 +493,28 @@ func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.Downl
 		}
 		td.SetError("Download failed", msg)
 	}
+}
+
+// syncTrackedDownloadProgressFromItem updates live transfer progress and client status during
+// lightweight HTTP queue refreshes without running disk imports or clobbering ImportBlocked
+// state/messages on already-completed items.
+func syncTrackedDownloadProgressFromItem(td *domain.TrackedDownload, item download.DownloadItem, now time.Time) {
+	if td == nil {
+		return
+	}
+	if item.Status == download.ItemStatusCompleted && td.State == domain.TrackedDownloadStateImportBlocked {
+		td.SizeLeft = 0
+		td.TimeLeft = nil
+		td.ClientStatusDetail = ""
+		if cs := strings.TrimSpace(item.ClientStatus); cs != "" {
+			td.ClientStatus = cs
+		} else {
+			td.ClientStatus = string(item.Status)
+		}
+		td.UpdatedAt = now.UTC()
+		return
+	}
+	syncTrackedDownloadFromItem(td, item, now)
 }
 
 func fastForwardTrackedState(td *domain.TrackedDownload, target domain.TrackedDownloadState, now time.Time) {
