@@ -72,7 +72,8 @@ func TestMovieCompletionAndPendingRemovalCommitTogether(t *testing.T) {
 	}
 	const clientID, movieID, downloadID = 1, 2, "download"
 	now := time.Now()
-	if err := svc.markMovieDownloadImportPending(ctx, clientID, movieID, downloadID, now); err != nil {
+	key := downloadCompletionKey{clientID, downloadID, domain.MediaTypeMovie, movieID}
+	if err := svc.markMovieDownloadImportPending(ctx, key, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.WriterDB().ExecContext(ctx, `CREATE TRIGGER block_pending_delete BEFORE DELETE ON metadata_cache
@@ -80,14 +81,14 @@ WHEN OLD.cache_key LIKE 'movie:download_import_pending:%'
 BEGIN SELECT RAISE(ABORT, 'injected pending deletion failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.markMovieDownloadImportComplete(ctx, clientID, movieID, downloadID, now); err == nil || !strings.Contains(err.Error(), "injected pending deletion failure") {
+	if _, err := svc.persistDownloadCompletion(ctx, key, now); err == nil || !strings.Contains(err.Error(), "injected pending deletion failure") {
 		t.Fatalf("mark complete = %v, want injected delete error", err)
 	}
 	assertMarkerState := func(completed bool) {
 		t.Helper()
 		for key, want := range map[string]bool{
-			movieDownloadPendingCacheKey(clientID, downloadID):  !completed,
-			movieDownloadCompleteCacheKey(clientID, downloadID): completed,
+			downloadCompletionCacheKey(movieDownloadPendingCachePrefix, clientID, downloadID):  !completed,
+			downloadCompletionCacheKey(movieDownloadCompleteCachePrefix, clientID, downloadID): completed,
 		} {
 			if exists, err := svc.hasMetadataCacheKey(ctx, key); err != nil || exists != want {
 				t.Fatalf("marker %q exists = %v, %v; want %v", key, exists, err, want)
@@ -98,7 +99,7 @@ BEGIN SELECT RAISE(ABORT, 'injected pending deletion failure'); END`); err != ni
 	if _, err := st.WriterDB().ExecContext(ctx, `DROP TRIGGER block_pending_delete`); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.markMovieDownloadImportComplete(ctx, clientID, movieID, downloadID, now); err != nil {
+	if _, err := svc.persistDownloadCompletion(ctx, key, now); err != nil {
 		t.Fatal(err)
 	}
 	assertMarkerState(true)

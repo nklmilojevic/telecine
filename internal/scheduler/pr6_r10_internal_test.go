@@ -294,9 +294,9 @@ func TestRound10IsTVDownloadImportCompleteRejectsMalformedEpisodeIDs(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	complete, err := svc.isTVDownloadImportComplete(ctx, 1, downloadID, series.ID, records)
-	if complete || err == nil || !strings.Contains(err.Error(), "decode legacy history episodeIds") {
-		t.Fatalf("expected episodeIds decode error, got complete=%v err=%v", complete, err)
+	completion, err := svc.decideDownloadCompletion(ctx, downloadCompletionKey{1, downloadID, domain.MediaTypeSeries, series.ID}, "", records)
+	if completion.state != downloadNeedsRecovery || err == nil || !strings.Contains(err.Error(), "decode legacy history episodeIds") {
+		t.Fatalf("expected episodeIds decode error, got state=%v err=%v", completion.state, err)
 	}
 }
 

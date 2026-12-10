@@ -1,0 +1,310 @@
+package scheduler
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/parser"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+const (
+	movieDownloadCompleteCachePrefix = "movie:download_import_complete:"
+	movieDownloadPendingCachePrefix  = "movie:download_import_pending:"
+	tvDownloadCompleteCachePrefix    = "tv:download_import_complete:"
+)
+
+type downloadCompletionMarker struct {
+	ClientID    int64  `json:"clientId"`
+	MovieID     int64  `json:"movieId,omitempty"`
+	SeriesID    int64  `json:"seriesId,omitempty"`
+	DownloadID  string `json:"downloadId"`
+	CompletedAt string `json:"completedAt"`
+}
+
+func downloadCompletionCacheKey(prefix string, clientID int64, downloadID string) string {
+	return fmt.Sprintf("%s%d:%s", prefix, clientID, strings.ToUpper(strings.TrimSpace(downloadID)))
+}
+
+// downloadCompletionKey binds evidence to the client-local download and its library target.
+type downloadCompletionKey struct {
+	clientID   int64
+	downloadID string
+	mediaType  domain.MediaType
+	mediaID    int64
+}
+
+type downloadCompletionState uint8
+
+const (
+	downloadIncomplete downloadCompletionState = iota
+	downloadComplete
+	downloadNeedsRecovery
+)
+
+type downloadCompletionDecision struct {
+	key   downloadCompletionKey
+	state downloadCompletionState
+}
+
+func (k downloadCompletionKey) valid() bool {
+	return k.clientID > 0 && strings.TrimSpace(k.downloadID) != "" && k.mediaID > 0 &&
+		(k.mediaType == domain.MediaTypeMovie || k.mediaType == domain.MediaTypeSeries)
+}
+
+func (k downloadCompletionKey) matchesImport(hr historyRecord) bool {
+	if hr.EventType != domain.HistoryEventImported || !strings.EqualFold(strings.TrimSpace(hr.DownloadID), strings.TrimSpace(k.downloadID)) {
+		return false
+	}
+	if cid, ok := historyRecordClientID(hr); ok && cid != k.clientID {
+		return false
+	}
+	return k.matchesHistoryMedia(hr)
+}
+
+func (k downloadCompletionKey) matchesHistoryMedia(hr historyRecord) bool {
+	if k.mediaType == domain.MediaTypeSeries {
+		return hr.SeriesID != nil && *hr.SeriesID == k.mediaID
+	}
+	return hr.MovieID != nil && *hr.MovieID == k.mediaID
+}
+
+// decideDownloadCompletion consumes client-scoped history. Episode rows are retry evidence,
+// never whole-download proof. Legacy download-level rows need an extant target and no pending work.
+func (s *Service) decideDownloadCompletion(ctx context.Context, key downloadCompletionKey, title string, history []historyRecord) (downloadCompletionDecision, error) {
+	state, err := s.readDownloadCompletion(ctx, key, title, history)
+	return downloadCompletionDecision{key: key, state: state}, err
+}
+
+func (s *Service) readDownloadCompletion(ctx context.Context, key downloadCompletionKey, title string, history []historyRecord) (downloadCompletionState, error) {
+	if !key.valid() {
+		return downloadIncomplete, nil
+	}
+
+	kind, prefix := "movie", movieDownloadCompleteCachePrefix
+	if key.mediaType == domain.MediaTypeSeries {
+		kind, prefix = "tv", tvDownloadCompleteCachePrefix
+	}
+	row, err := s.store.ReadQueries().GetMetadataCache(ctx, downloadCompletionCacheKey(prefix, key.clientID, key.downloadID))
+	hasMarker := err == nil
+	switch {
+	case hasMarker:
+		var marker downloadCompletionMarker
+		if err := json.Unmarshal([]byte(row.PayloadJson), &marker); err != nil {
+			return downloadNeedsRecovery, fmt.Errorf("decode %s download completion marker %q: %w", kind, key.downloadID, err)
+		}
+		mediaID := marker.MovieID
+		if key.mediaType == domain.MediaTypeSeries {
+			mediaID = marker.SeriesID
+		}
+		if marker.ClientID <= 0 || mediaID <= 0 || strings.TrimSpace(marker.DownloadID) == "" {
+			return downloadNeedsRecovery, fmt.Errorf("incomplete %s download completion marker %q", kind, key.downloadID)
+		}
+		if marker.ClientID != key.clientID || !strings.EqualFold(strings.TrimSpace(marker.DownloadID), strings.TrimSpace(key.downloadID)) {
+			return downloadNeedsRecovery, fmt.Errorf("mismatched %s download completion marker %q", kind, key.downloadID)
+		}
+		if mediaID != key.mediaID {
+			return downloadIncomplete, nil
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return downloadNeedsRecovery, fmt.Errorf("read %s download completion marker %q: %w", kind, key.downloadID, err)
+	}
+
+	if key.mediaType == domain.MediaTypeMovie {
+		pending, err := s.hasMetadataCacheKey(ctx, downloadCompletionCacheKey(movieDownloadPendingCachePrefix, key.clientID, key.downloadID))
+		if err != nil {
+			return downloadNeedsRecovery, fmt.Errorf("read movie download pending marker %q: %w", key.downloadID, err)
+		}
+		if pending {
+			return downloadNeedsRecovery, nil
+		}
+	} else {
+		pending, err := s.loadTVPendingSidecars(ctx, key.clientID, key.mediaID, key.downloadID)
+		if err != nil || len(pending) > 0 {
+			return downloadNeedsRecovery, err
+		}
+	}
+
+	if !hasMarker {
+		var wholeDownload, episodeImport bool
+		for _, hr := range history {
+			if !key.matchesImport(hr) {
+				continue
+			}
+			if key.mediaType == domain.MediaTypeSeries {
+				if hr.EpisodeID != nil && *hr.EpisodeID > 0 {
+					episodeImport = true
+					continue
+				}
+				if raw := strings.TrimSpace(hr.Data["episodeIds"]); raw != "" {
+					if _, err := decodeInt64Slice(raw); err != nil {
+						return downloadNeedsRecovery, fmt.Errorf("decode legacy history episodeIds for %q: %w", key.downloadID, err)
+					}
+					episodeImport = true
+					continue
+				}
+				if !legacyTVImportMatchesRelease(title, hr.SourceTitle) {
+					continue
+				}
+			} else if !movieImportMatchesRelease(title, hr.SourceTitle) {
+				continue
+			}
+			wholeDownload = true
+		}
+		if episodeImport {
+			return downloadNeedsRecovery, nil
+		}
+		if !wholeDownload {
+			return downloadIncomplete, nil
+		}
+
+		var pending bool
+		if key.mediaType == domain.MediaTypeMovie {
+			pending, err = importer.MovieCleanupPending(ctx, s.store, key.mediaID)
+		} else {
+			pending, err = importer.SeriesCleanupPending(ctx, s.store, key.mediaID)
+		}
+		if err != nil || pending {
+			return downloadNeedsRecovery, err
+		}
+	}
+
+	if key.mediaType == domain.MediaTypeMovie {
+		_, err = s.store.ReadQueries().GetMovie(ctx, key.mediaID)
+	} else {
+		_, err = s.store.ReadQueries().GetSeries(ctx, key.mediaID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return downloadIncomplete, nil
+	}
+	if err != nil {
+		return downloadNeedsRecovery, fmt.Errorf("verify completion marker %s %d: %w", kind, key.mediaID, err)
+	}
+	return downloadComplete, nil
+}
+
+func movieImportMatchesRelease(title, sourceTitle string) bool {
+	if strings.EqualFold(strings.TrimSpace(title), strings.TrimSpace(sourceTitle)) {
+		return true
+	}
+	current, recorded := parser.ParseMovieTitle(title), parser.ParseMovieTitle(sourceTitle)
+	if current == nil || recorded == nil {
+		return true
+	}
+	return (current.Year == 0 || recorded.Year == 0 || current.Year == recorded.Year) &&
+		parser.NormalizeTitle(current.PrimaryMovieTitle()) == parser.NormalizeTitle(recorded.PrimaryMovieTitle())
+}
+
+func legacyTVImportMatchesRelease(title, sourceTitle string) bool {
+	current := parseEpisodeOrSeasonTitle(title)
+	if current == nil || current.Episode == nil {
+		return true
+	}
+	legacy := parseEpisodeOrSeasonTitle(sourceTitle)
+	if legacy == nil || legacy.Episode == nil {
+		return false
+	}
+	a, b := current.Episode, legacy.Episode
+	return a.SeriesTitleClean == b.SeriesTitleClean && a.FullSeason == b.FullSeason &&
+		a.SeasonNumber == b.SeasonNumber && a.SeasonPart == b.SeasonPart && a.AirDate == b.AirDate &&
+		slices.Equal(current.SeasonNumbers, legacy.SeasonNumbers) && slices.Equal(a.EpisodeNumbers, b.EpisodeNumbers) &&
+		slices.Equal(a.AbsoluteEpisodeNumbers, b.AbsoluteEpisodeNumbers) && slices.Equal(a.SpecialAbsoluteEpisodeNumbers, b.SpecialAbsoluteEpisodeNumbers)
+}
+
+// persistDownloadCompletion is called only after the whole import and cleanup have succeeded.
+func (s *Service) persistDownloadCompletion(ctx context.Context, key downloadCompletionKey, now time.Time) (downloadCompletionDecision, error) {
+	decision := downloadCompletionDecision{key: key, state: downloadNeedsRecovery}
+	if !key.valid() {
+		return decision, errors.New("cannot persist completion without a client, download and media target")
+	}
+	if key.mediaType == domain.MediaTypeMovie {
+		err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+			if err := writeDownloadCompletionMarker(ctx, q, movieDownloadCompleteCachePrefix, key, now); err != nil {
+				return err
+			}
+			if err := q.DeleteMetadataCache(ctx, downloadCompletionCacheKey(movieDownloadPendingCachePrefix, key.clientID, key.downloadID)); err != nil {
+				return fmt.Errorf("clear movie download pending marker for %q: %w", key.downloadID, err)
+			}
+			return nil
+		})
+		if err != nil {
+			return decision, err
+		}
+	} else if err := writeDownloadCompletionMarker(ctx, s.store.WriteQueries(), tvDownloadCompleteCachePrefix, key, now); err != nil {
+		return decision, err
+	}
+	decision.state = downloadComplete
+	return decision, nil
+}
+
+func (s *Service) markMovieDownloadImportPending(ctx context.Context, key downloadCompletionKey, now time.Time) error {
+	if !key.valid() {
+		return errors.New("cannot persist pending completion without a client, download and media target")
+	}
+	return writeDownloadCompletionMarker(ctx, s.store.WriteQueries(), movieDownloadPendingCachePrefix, key, now)
+}
+
+func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix string, key downloadCompletionKey, now time.Time) error {
+	timestamp := now.UTC().Format(time.RFC3339Nano)
+	marker := downloadCompletionMarker{
+		ClientID: key.clientID, DownloadID: strings.ToUpper(strings.TrimSpace(key.downloadID)), CompletedAt: timestamp,
+	}
+	if key.mediaType == domain.MediaTypeMovie {
+		marker.MovieID = key.mediaID
+	} else {
+		marker.SeriesID = key.mediaID
+	}
+	payload, err := json.Marshal(marker)
+	if err != nil {
+		return fmt.Errorf("marshal download completion marker %q: %w", key.downloadID, err)
+	}
+	if _, err := q.UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
+		CacheKey:    downloadCompletionCacheKey(prefix, key.clientID, key.downloadID),
+		PayloadJson: string(payload),
+		FetchedAt:   timestamp,
+		ExpiresAt:   "9999-12-31T23:59:59Z",
+	}); err != nil {
+		return fmt.Errorf("persist download marker %q for %q: %w", prefix, key.downloadID, err)
+	}
+	return nil
+}
+
+func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem) {
+	if d.state == downloadComplete && d.key.clientID == cfg.ID &&
+		strings.EqualFold(strings.TrimSpace(d.key.downloadID), strings.TrimSpace(item.DownloadID)) &&
+		cfg.RemoveCompletedDownloads && item.Status == download.ItemStatusCompleted && item.CanBeRemoved {
+		_ = client.RemoveItem(ctx, item.DownloadID, true)
+	}
+}
+
+func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload, now time.Time) {
+	if d.state == downloadComplete {
+		fastForwardTrackedState(td, domain.TrackedDownloadStateImported, now)
+		td.SizeLeft = 0
+		td.TimeLeft = nil
+	} else if td.State == domain.TrackedDownloadStateImported {
+		// Cached queue state is not proof, and Imported is normally terminal.
+		td.State = domain.TrackedDownloadStateImportBlocked
+	}
+}
+
+func syncTrackedDownloadForRefresh(td *domain.TrackedDownload, item download.DownloadItem, history []domain.HistoryEvent, completion downloadCompletionDecision, now time.Time) {
+	completion.reconcileTracked(td, now)
+	if completion.state == downloadComplete {
+		return
+	}
+	if completion.state != downloadNeedsRecovery && hasHistoryEventType(history, domain.HistoryEventFailed) {
+		fastForwardTrackedState(td, domain.TrackedDownloadStateFailed, now)
+		return
+	}
+	syncTrackedDownloadProgressFromItem(td, item, now)
+}
