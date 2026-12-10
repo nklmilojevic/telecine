@@ -1146,8 +1146,11 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 	if err != nil {
 		return DiskSubtitle{}, err
 	}
-	if filepath.Dir(filepath.Clean(destPath)) != filepath.Clean(filepath.Dir(target.VideoPath)) {
-		return DiskSubtitle{}, ErrInvalidSubtitlePath
+	if err := validateSidecarOwnership(target.VideoPath, destPath); err != nil {
+		return DiskSubtitle{}, err
+	}
+	if err := ensureRegularOrMissingDestination(destPath); err != nil {
+		return DiskSubtitle{}, err
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)

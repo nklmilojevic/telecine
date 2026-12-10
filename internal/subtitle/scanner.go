@@ -1,6 +1,7 @@
 package subtitle
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -362,45 +363,21 @@ func BuildSidecarPath(videoPath, code2 string, forced, hi, singleNoSuffix bool) 
 	return destPath, nil
 }
 
-// WriteSidecarAtomic writes subtitle bytes atomically adjacent to videoPath.
-func WriteSidecarAtomic(destPath string, content []byte) error {
-	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("ensure subtitle dir: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, ".telecine-sub-*.tmp")
+func ensureRegularOrMissingDestination(destPath string) error {
+	fi, err := os.Lstat(destPath)
 	if err != nil {
-		return fmt.Errorf("create temp subtitle file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-	}()
-
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp subtitle file: %w", err)
+		return fmt.Errorf("stat subtitle destination %q: %w", destPath, err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp subtitle file: %w", err)
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: destination %q is not a regular file", ErrInvalidSubtitlePath, destPath)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp subtitle file: %w", err)
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		return fmt.Errorf("rename subtitle into place: %w", err)
-	}
-	cleanup = false
 	return nil
 }
 
-// DeleteSidecarSafely deletes subPath only if it is an adjacent, non-symlink sidecar file
-// belonging to videoPath inside videoPath's resolved directory.
-func DeleteSidecarSafely(videoPath, subPath string) error {
+func validateSidecarOwnership(videoPath, subPath string) error {
 	if strings.TrimSpace(videoPath) == "" || strings.TrimSpace(subPath) == "" {
 		return ErrInvalidSubtitlePath
 	}
@@ -429,21 +406,78 @@ func DeleteSidecarSafely(videoPath, subPath string) error {
 	if rest != "" {
 		entries, readErr := os.ReadDir(cleanVideoDir)
 		if readErr != nil {
-			if !os.IsNotExist(readErr) {
+			if !errors.Is(readErr, os.ErrNotExist) {
 				return ErrInvalidSubtitlePath
 			}
 		} else {
 			videoExt := strings.ToLower(filepath.Ext(videoBase))
 			siblingVideoStems := collectSiblingVideoStems(cleanVideoDir, entries, videoExt)
-			if hasLongerMatchingVideoStem(videoStem, subNoExt, siblingVideoStems) {
-				return ErrInvalidSubtitlePath
+			if _, owned := ownedSidecarSuffix(videoStem, subNoExt, siblingVideoStems); !owned {
+				return fmt.Errorf("%w: %q is owned by a sibling video file", ErrInvalidSubtitlePath, subBase)
 			}
 		}
 	}
+	return nil
+}
+
+// WriteSidecarAtomic writes subtitle bytes atomically adjacent to videoPath.
+func WriteSidecarAtomic(destPath string, content []byte) error {
+	if strings.TrimSpace(destPath) == "" {
+		return ErrInvalidSubtitlePath
+	}
+	if err := ensureRegularOrMissingDestination(destPath); err != nil {
+		return err
+	}
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("ensure subtitle dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".telecine-sub-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp subtitle file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp subtitle file: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp subtitle file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp subtitle file: %w", err)
+	}
+	if err := ensureRegularOrMissingDestination(destPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("rename subtitle into place: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// DeleteSidecarSafely deletes subPath only if it is an adjacent, non-symlink sidecar file
+// belonging to videoPath inside videoPath's resolved directory.
+func DeleteSidecarSafely(videoPath, subPath string) error {
+	if err := validateSidecarOwnership(videoPath, subPath); err != nil {
+		return err
+	}
+	cleanVideo := filepath.Clean(videoPath)
+	cleanSub := filepath.Clean(subPath)
+	cleanVideoDir := filepath.Clean(filepath.Dir(cleanVideo))
 
 	fi, err := os.Lstat(cleanSub)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return ErrNotFound
 		}
 		return fmt.Errorf("stat subtitle %q: %w", cleanSub, err)
@@ -469,7 +503,7 @@ func DeleteSidecarSafely(videoPath, subPath string) error {
 	}
 
 	if err := os.Remove(cleanSub); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return ErrNotFound
 		}
 		return fmt.Errorf("remove subtitle %q: %w", cleanSub, err)

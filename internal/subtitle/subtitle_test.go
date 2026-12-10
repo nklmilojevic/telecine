@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -1616,8 +1617,232 @@ func TestDeleteSidecarSafelyRejectsNonRegularFiles(t *testing.T) {
 	if err := DeleteSidecarSafely(video, sockSub); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath deleting Unix socket, got %v", err)
 	}
+	if err := WriteSidecarAtomic(sockSub, []byte("1\n00:00:01,000 --> 00:00:02,000\nOverwrite\n")); !errors.Is(err, ErrInvalidSubtitlePath) {
+		t.Fatalf("expected ErrInvalidSubtitlePath overwriting Unix socket, got %v", err)
+	}
 	if fi, err := os.Lstat(sockSub); err != nil || fi.Mode()&os.ModeSocket == 0 {
 		t.Fatalf("expected Unix socket to remain untouched, fi=%v err=%v", fi, err)
+	}
+	entries, err := os.ReadDir(shortDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".telecine-sub-") {
+			t.Fatalf("unexpected leftover temp file %q after rejected write", entry.Name())
+		}
+	}
+}
+
+func TestWriteSidecarAtomicProtectsSpecialFilesAndDistinguishesStatErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	// Named pipe (FIFO) must not be overwritten.
+	fifoSub := filepath.Join(dir, "Film.en.srt")
+	if err := syscall.Mkfifo(fifoSub, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	if err := WriteSidecarAtomic(fifoSub, []byte("payload")); !errors.Is(err, ErrInvalidSubtitlePath) {
+		t.Fatalf("expected ErrInvalidSubtitlePath for FIFO, got %v", err)
+	}
+	if fi, err := os.Lstat(fifoSub); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("expected FIFO to remain untouched, fi=%v err=%v", fi, err)
+	}
+
+	// Symlink must not be replaced.
+	targetFile := filepath.Join(dir, "real.srt")
+	if err := os.WriteFile(targetFile, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkSub := filepath.Join(dir, "Film.fr.srt")
+	if err := os.Symlink(targetFile, linkSub); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSidecarAtomic(linkSub, []byte("replaced")); !errors.Is(err, ErrInvalidSubtitlePath) {
+		t.Fatalf("expected ErrInvalidSubtitlePath for symlink, got %v", err)
+	}
+	if fi, err := os.Lstat(linkSub); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink to remain untouched, fi=%v err=%v", fi, err)
+	}
+	if got, err := os.ReadFile(targetFile); err != nil || string(got) != "original" {
+		t.Fatalf("expected symlink target unchanged, got %q err=%v", string(got), err)
+	}
+
+	// Non-ENOENT stat error (parent component is a regular file) must fail with a stat error, not ErrInvalidSubtitlePath.
+	notADir := filepath.Join(dir, "regular-file")
+	if err := os.WriteFile(notADir, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSidecarAtomic(filepath.Join(notADir, "Film.en.srt"), []byte("payload")); err == nil || errors.Is(err, ErrInvalidSubtitlePath) {
+		t.Fatalf("expected non-ErrInvalidSubtitlePath stat error for ENOTDIR parent, got %v", err)
+	}
+
+	// Writing to a nonexistent path (including new subdir) and replacing a regular file both succeed.
+	freshSub := filepath.Join(dir, "nested", "Film.de.srt")
+	if err := WriteSidecarAtomic(freshSub, []byte("first")); err != nil {
+		t.Fatalf("WriteSidecarAtomic fresh path: %v", err)
+	}
+	if err := WriteSidecarAtomic(freshSub, []byte("second")); err != nil {
+		t.Fatalf("WriteSidecarAtomic overwrite regular file: %v", err)
+	}
+	if got, err := os.ReadFile(freshSub); err != nil || string(got) != "second" {
+		t.Fatalf("expected updated regular subtitle content, got %q err=%v", string(got), err)
+	}
+}
+
+func TestDownloadForMovieRejectsSiblingOwnedDestination(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var downloadHits atomic.Int32
+	var srvURL string
+	mockOS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok"})
+		case "/subtitles":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{
+						"id": "os-en",
+						"attributes": map[string]any{
+							"language":        "en",
+							"release":         "Film.2024.1080p.WEB-DL-FLUX",
+							"moviehash_match": true,
+							"files":           []map[string]any{{"file_id": 201, "file_name": "film.en.srt"}},
+						},
+					},
+				},
+			})
+		case "/download":
+			downloadHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"link": srvURL + "/dl/sub.srt"})
+		case "/dl/sub.srt":
+			_, _ = io.WriteString(w, "1\n00:00:01,000 --> 00:00:02,000\nDownloaded subtitle\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockOS.Close()
+	srvURL = mockOS.URL
+
+	svc := NewService(st, mockOS.Client(), nil, nil)
+	if err := svc.SeedDefaults(ctx); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	osCfgJSON, _ := json.Marshal(OpenSubtitlesSettings{
+		BaseURL:  mockOS.URL,
+		APIKey:   "key",
+		Username: "u",
+		Password: "p",
+		UseHash:  true,
+	})
+	if _, err := svc.UpdateProvider(ctx, ProviderKindOpenSubtitles, true, 1, osCfgJSON); err != nil {
+		t.Fatalf("UpdateProvider: %v", err)
+	}
+	_, _ = svc.UpdateProvider(ctx, ProviderKindGestdown, false, 2, json.RawMessage(`{}`))
+	_, _ = svc.UpdateProvider(ctx, ProviderKindTVSubtitles, false, 3, json.RawMessage(`{}`))
+
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD", UpgradeAllowed: 1, Cutoff: 4, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	movieDir := filepath.Join(dir, "movies", "Film")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	filmVideo := filepath.Join(movieDir, "Film.mkv")
+	siblingVideo := filepath.Join(movieDir, "Film.en.mkv")
+	siblingSub := filepath.Join(movieDir, "Film.en.srt")
+	const siblingSubBody = "1\n00:00:01,000 --> 00:00:02,000\nSibling subtitle\n"
+
+	if err := os.WriteFile(filmVideo, make([]byte, 128*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingVideo, []byte("sibling video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingSub, []byte(siblingSubBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	movie, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 3, ImdbID: "tt0000003", Title: "Film", OriginalTitle: "Film", SortTitle: "film", CleanTitle: "film",
+		Year: 2024, Status: "released", MinimumAvailability: "released", Monitored: 1,
+		Path: movieDir, RootFolderPath: filepath.Join(dir, "movies"), QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`, AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie: %v", err)
+	}
+	if _, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie.ID, RelativePath: "Film.mkv", Path: filmVideo, Size: 128 * 1024,
+		DateAdded: time.Now().UTC().Format(time.RFC3339), SceneName: "Film.2024.1080p.WEB-DL-FLUX", ReleaseGroup: "FLUX",
+		QualityJson: `{"quality":{"id":3,"name":"WEBDL-1080p","source":"webdl","resolution":1080}}`, LanguagesJson: `[]`,
+	}); err != nil {
+		t.Fatalf("CreateMovieFile: %v", err)
+	}
+
+	// Verify Film.en.srt is owned by Film.en.mkv, leaving English missing for Film.mkv.
+	if subs := ScanVideoSubtitles(filmVideo, nil, DefaultSettings()); len(subs) != 0 {
+		t.Fatalf("expected Film.mkv to have 0 subtitles, got %+v", subs)
+	}
+	if subs := ScanVideoSubtitles(siblingVideo, nil, DefaultSettings()); len(subs) != 1 || subs[0].Path != siblingSub {
+		t.Fatalf("expected Film.en.mkv to own Film.en.srt, got %+v", subs)
+	}
+
+	// Manual download of English for Film.mkv would target Film.en.srt (owned by Film.en.mkv):
+	// must be rejected before calling the provider and without modifying Film.en.srt.
+	_, err = svc.DownloadForMovie(ctx, movie.ID, Candidate{
+		ID:       "201",
+		Provider: string(ProviderKindOpenSubtitles),
+		Language: "en",
+		FileID:   201,
+	})
+	if !errors.Is(err, ErrInvalidSubtitlePath) {
+		t.Fatalf("expected ErrInvalidSubtitlePath for sibling-owned destination, got %v", err)
+	}
+	if downloadHits.Load() != 0 {
+		t.Fatalf("expected 0 provider download calls, got %d", downloadHits.Load())
+	}
+	if got, err := os.ReadFile(siblingSub); err != nil || string(got) != siblingSubBody {
+		t.Fatalf("expected Film.en.srt to remain unchanged, got %q err=%v", string(got), err)
+	}
+
+	// Auto-search must also reject Film.en.srt without calling /download or touching Film.en.srt.
+	autoRes, err := svc.AutoSearchMovie(ctx, movie.ID)
+	if err != nil {
+		t.Fatalf("AutoSearchMovie unexpected fatal error: %v", err)
+	}
+	if len(autoRes.Downloaded) != 0 || len(autoRes.Errors) != 1 {
+		t.Fatalf("expected auto-search to reject ambiguous destination cleanly, got %+v", autoRes)
+	}
+	if downloadHits.Load() != 0 {
+		t.Fatalf("expected 0 provider download calls during auto-search, got %d", downloadHits.Load())
+	}
+	if got, err := os.ReadFile(siblingSub); err != nil || string(got) != siblingSubBody {
+		t.Fatalf("expected Film.en.srt unchanged after auto-search, got %q err=%v", string(got), err)
+	}
+
+	// A non-colliding language (French -> Film.fr.srt) is still downloadable for Film.mkv.
+	frSub, err := svc.DownloadForMovie(ctx, movie.ID, Candidate{
+		ID:       "202",
+		Provider: string(ProviderKindOpenSubtitles),
+		Language: "fr",
+		FileID:   202,
+	})
+	if err != nil {
+		t.Fatalf("expected non-colliding French download to succeed, got %v", err)
+	}
+	if filepath.Base(frSub.Path) != "Film.fr.srt" || downloadHits.Load() != 1 {
+		t.Fatalf("unexpected French download result: sub=%+v hits=%d", frSub, downloadHits.Load())
 	}
 }
 
@@ -1632,49 +1857,100 @@ func TestScoreCandidateCapsSubtotalBeforeFlagPenalties(t *testing.T) {
 		VideoCodec:   "H264",
 		AudioCodec:   "DDP5.1",
 	}
-	desired := LanguageItem{Code2: "en", Forced: false, HI: false}
 
-	hashHI := Candidate{
-		ID:          "hash-cand",
-		Language:    "en",
-		HashMatched: true,
-		HI:          true,
-		Forced:      false,
-	}
-	releaseHI := Candidate{
-		ID:          "release-cand",
-		Language:    "en",
-		HashMatched: false,
-		HI:          true,
-		Forced:      false,
-		ReleaseInfo: "Dune.2021.1080p.WEB-DL.DDP5.1.H264-FLUX",
-	}
-
-	ScoreCandidate(target, desired, &hashHI)
-	ScoreCandidate(target, desired, &releaseHI)
-
-	if hashHI.Score != 90 {
-		t.Fatalf("expected hash HI-mismatch score 90, got %d", hashHI.Score)
-	}
-	if releaseHI.Score != 90 {
-		t.Fatalf("expected full-release HI-mismatch score 90 (capped before penalty), got %d", releaseHI.Score)
-	}
-
-	ranked := []Candidate{releaseHI, hashHI}
-	slices.SortFunc(ranked, func(a, b Candidate) int {
-		if c := cmp.Compare(b.Score, a.Score); c != 0 {
-			return c
-		}
-		if a.HashMatched != b.HashMatched {
-			if a.HashMatched {
-				return -1
+	sortCandidates := func(cands []Candidate) {
+		slices.SortFunc(cands, func(a, b Candidate) int {
+			if c := cmp.Compare(b.Score, a.Score); c != 0 {
+				return c
 			}
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-	if ranked[0].ID != "hash-cand" {
-		t.Fatalf("expected hash match to outrank release match with identical HI mismatch, got %+v", ranked)
+			if a.HashMatched != b.HashMatched {
+				if a.HashMatched {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+	}
+
+	cases := []struct {
+		name      string
+		desired   LanguageItem
+		candHI    bool
+		candForce bool
+		wantScore int
+	}{
+		{
+			name:      "unwanted HI mismatch",
+			desired:   LanguageItem{Code2: "en", Forced: false, HI: false},
+			candHI:    true,
+			candForce: false,
+			wantScore: 90,
+		},
+		{
+			name:      "unwanted forced mismatch with HI match bonus",
+			desired:   LanguageItem{Code2: "en", Forced: false, HI: false},
+			candHI:    false,
+			candForce: true,
+			wantScore: 70,
+		},
+		{
+			name:      "unwanted HI mismatch with forced match bonus",
+			desired:   LanguageItem{Code2: "en", Forced: true, HI: false},
+			candHI:    true,
+			candForce: true,
+			wantScore: 90,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hashCand := Candidate{
+				ID:          "hash-cand",
+				Language:    "en",
+				HashMatched: true,
+				HI:          tc.candHI,
+				Forced:      tc.candForce,
+			}
+			releaseCand := Candidate{
+				ID:          "release-cand",
+				Language:    "en",
+				HashMatched: false,
+				HI:          tc.candHI,
+				Forced:      tc.candForce,
+				ReleaseInfo: "Dune.2021.1080p.WEB-DL.DDP5.1.H264-FLUX",
+			}
+
+			ScoreCandidate(target, tc.desired, &hashCand)
+			ScoreCandidate(target, tc.desired, &releaseCand)
+
+			if hashCand.Score != tc.wantScore {
+				t.Fatalf("expected hash score %d, got %d", tc.wantScore, hashCand.Score)
+			}
+			if releaseCand.Score != tc.wantScore {
+				t.Fatalf("expected full-release score %d (capped before penalty), got %d", tc.wantScore, releaseCand.Score)
+			}
+
+			ranked := []Candidate{releaseCand, hashCand}
+			sortCandidates(ranked)
+			if ranked[0].ID != "hash-cand" {
+				t.Fatalf("expected hash match to outrank release match with identical flags, got %+v", ranked)
+			}
+		})
+	}
+
+	// Partial release match below maxScore still retains HI (+2) and Forced (+5) match bonuses.
+	partial := Candidate{
+		ID:          "partial",
+		Language:    "en",
+		ReleaseInfo: "Dune.2021.720p-FLUX",
+		HI:          true,
+		Forced:      true,
+	}
+	ScoreCandidate(target, LanguageItem{Code2: "en", Forced: true, HI: true}, &partial)
+	// 40 (title) + 20 (release_group) + 2 (HI) + 5 (forced) = 67
+	if partial.Score != 67 {
+		t.Fatalf("expected partial release with HI+forced match to score 67, got %d", partial.Score)
 	}
 }
 

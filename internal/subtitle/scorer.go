@@ -81,11 +81,10 @@ func ScoreCandidate(target SearchTarget, desired LanguageItem, cand *Candidate) 
 		}
 	}
 
-	if score > maxScore {
-		score = maxScore
-	}
-
 	// Hearing impaired & forced alignment.
+	// Apply positive bonuses before capping at maxScore so surplus release or
+	// bonus points can never offset a mismatch penalty relative to a hash match.
+	penalty := 0
 	if cand.HI == desired.HI {
 		if !cand.HashMatched {
 			score += 2
@@ -94,7 +93,7 @@ func ScoreCandidate(target SearchTarget, desired LanguageItem, cand *Candidate) 
 			matches = append(matches, "hearing_impaired")
 		}
 	} else {
-		score -= 10
+		penalty += 10
 	}
 	if cand.Forced == desired.Forced {
 		if desired.Forced {
@@ -104,8 +103,13 @@ func ScoreCandidate(target SearchTarget, desired LanguageItem, cand *Candidate) 
 			matches = append(matches, "forced")
 		}
 	} else {
-		score -= 30
+		penalty += 30
 	}
+
+	if score > maxScore {
+		score = maxScore
+	}
+	score -= penalty
 
 	if score < 0 {
 		score = 0
