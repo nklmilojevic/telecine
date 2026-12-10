@@ -678,68 +678,54 @@ func TestFirstPathScanEnqueueOverlappingQueuedAbortDoesNotDeadlock(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// Simulate an in-progress transaction holding the SQLite writer connection while the first
-	// path-scan Enqueue holds scanTargetMu and waits for the writer, and a concurrent AbortCommand
-	// calls isScanTargetReady inside its own writer transaction.
 	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	startCh := make(chan struct{})
-	var wg sync.WaitGroup
-	errs := make(chan error, 2)
+	initializing := make(chan struct{})
+	releaseInit := make(chan struct{})
+	defer close(releaseInit)
+	runner.onBeforeScanIndexWrite = func() {
+		close(initializing)
+		<-releaseInit
+	}
 
-	wg.Add(2)
+	enqueued := make(chan error, 1)
 	go func() {
-		defer wg.Done()
-		<-startCh
-		if _, aerr := runner.AbortCommand(opCtx, queuedCmd.ID); aerr != nil {
-			errs <- aerr
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		<-startCh
-		if _, eerr := runner.Enqueue(opCtx, EnqueueCommandRequest{
-			Name:    "DownloadedMoviesScan",
-			Body:    map[string]any{"path": scanDir, "importMode": "copy"},
+		_, err := runner.Enqueue(opCtx, EnqueueCommandRequest{
+			Name:    CommandDownloadedMoviesScan,
+			Body:    DownloadedMoviesScanBody{Path: scanDir, ImportMode: "copy"},
 			Trigger: domain.CommandTriggerManual,
-		}); eerr != nil {
-			errs <- eerr
-		}
+		})
+		enqueued <- err
 	}()
-
-	close(startCh)
-	doneCh := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(doneCh)
-	}()
-
 	select {
-	case <-doneCh:
+	case <-initializing:
 	case <-opCtx.Done():
-		t.Fatalf("deadlock or timeout while overlapping first path-scan Enqueue and AbortCommand: %v", opCtx.Err())
-	}
-	close(errs)
-	for e := range errs {
-		t.Fatalf("unexpected concurrent error: %v", e)
+		t.Fatal("first scan enqueue did not begin index initialization")
 	}
 
-	// Also prove directly that holding scanTargetMu does not block isScanTargetReady().
-	runner.scanTargetMu.Lock()
-	readyCh := make(chan bool, 1)
+	aborted := make(chan error, 1)
 	go func() {
-		readyCh <- runner.isScanTargetReady()
+		_, err := runner.AbortCommand(opCtx, queuedCmd.ID)
+		aborted <- err
 	}()
 	select {
-	case ready := <-readyCh:
-		runner.scanTargetMu.Unlock()
-		if !ready {
-			t.Fatalf("expected scanTargetReady to be true after path-scan enqueue")
+	case err := <-aborted:
+		if err != nil {
+			t.Fatalf("AbortCommand while scan index initializes: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		runner.scanTargetMu.Unlock()
-		t.Fatalf("isScanTargetReady() blocked while scanTargetMu was held")
+	case <-opCtx.Done():
+		t.Fatal("AbortCommand blocked while scan index initialization held scanTargetMu")
+	}
+
+	releaseInit <- struct{}{}
+	select {
+	case err := <-enqueued:
+		if err != nil {
+			t.Fatalf("first scan enqueue after abort: %v", err)
+		}
+	case <-opCtx.Done():
+		t.Fatal("first scan enqueue did not finish after abort")
 	}
 }
 
@@ -759,7 +745,10 @@ func TestPathScanBindsResolvedTargetAcrossSymlinkRetarget(t *testing.T) {
 		}
 	}
 	if err := os.Symlink(dirA, alias); err != nil {
-		t.Skipf("symlinks unsupported on this platform: %v", err)
+		if symlinkPrivilegeNotHeld(err) || errors.Is(err, errors.ErrUnsupported) {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Fatalf("create scan alias: %v", err)
 	}
 	realDirA, err := filepath.EvalSymlinks(dirA)
 	if err != nil {
@@ -998,6 +987,39 @@ func TestEnqueueScanDoesNotReuseAnOlderOccupantBinding(t *testing.T) {
 	again, err := enqueue("copy", "")
 	if err != nil || again.ID != current.ID {
 		t.Fatalf("deduplication reused wrong command: got=%d want=%d err=%v", again.ID, current.ID, err)
+	}
+}
+
+func TestEnqueueScanKeepsDistinctHardLinkNames(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	first := filepath.Join(dir, "First.Movie.2026.mkv")
+	second := filepath.Join(dir, "Second.Movie.2026.mkv")
+	if err := os.WriteFile(first, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(first, second); err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			t.Skipf("hard links unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	runner := NewCommandRunner(openInternalTestStore(t), nil)
+	runner.RegisterHandler(CommandDownloadedMoviesScan, func(context.Context, domain.Command) (string, error) { return "", nil })
+	var ids []int64
+	for _, path := range []string{first, second, second} {
+		cmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+			Name:             CommandDownloadedMoviesScan,
+			Body:             DownloadedMoviesScanBody{Path: path},
+			DeduplicationKey: "scan",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, cmd.ID)
+	}
+	if ids[0] == ids[1] || ids[1] != ids[2] {
+		t.Fatalf("command IDs = %v; different names must enqueue separately and the same name must deduplicate", ids)
 	}
 }
 

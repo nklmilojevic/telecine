@@ -1042,8 +1042,14 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 
 	// Full poll: must ALSO NOT mark any of the 4 items Imported or remove any of them!
 	nowNano.Store(now.Add(30 * time.Second).UnixNano())
-	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
-		t.Fatalf("RefreshMonitoredDownloads: %v", err)
+	fullPoll, err := svc.RefreshMonitoredDownloads(ctx)
+	for _, detail := range []string{"decode movie download completion marker", "incomplete movie download completion marker"} {
+		if err == nil || !strings.Contains(err.Error(), detail) {
+			t.Fatalf("full poll = %+v, %v; want reconciliation error containing %q", fullPoll, err, detail)
+		}
+	}
+	if fullPoll.Polled != 4 {
+		t.Fatalf("full poll = %+v; want all four items checked despite reconciliation errors", fullPoll)
 	}
 	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("corrupt/incomplete completion markers must NEVER authorize client removal, removed=%v", removed)
@@ -1491,18 +1497,60 @@ func TestMovieCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *
 	}
 }
 
+func TestFullMoviePollOnlyHonorsCompletionMarkerForMatchingMovie(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openTestStore(t, tmp)
+	root := filepath.Join(tmp, "movies")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, movie := seedTestProfileAndMovie(t, st, root, "Arrival", 2016, 329865, "tt2543164")
+	dlRow := seedMockDownloadClientRow(t, st, "movie-marker")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	mkItem := func(id, title string) download.DownloadItem {
+		return download.DownloadItem{DownloadID: id, Title: title, Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, CanBeRemoved: true}
+	}
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true}}
+	client.setItems(mkItem("MATCHED", "Arrival.2016.1080p.WEB-DL"), mkItem("UNMATCHED", "Not.In.Library.2026.1080p.WEB-DL"))
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, id := range []string{"MATCHED", "UNMATCHED"} {
+		if _, err := st.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
+			CacheKey:    fmt.Sprintf("movie:download_import_complete:%d:%s", dlRow.ID, id),
+			PayloadJson: fmt.Sprintf(`{"clientId":%d,"movieId":%d,"downloadId":%q}`, dlRow.ID, movie.ID, id),
+			FetchedAt:   now,
+			ExpiresAt:   "9999-12-31T23:59:59Z",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, RootFolders: []string{root},
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Polled != 2 || poll.Blocked != 1 {
+		t.Fatalf("poll = %+v, %v; want the unmatched movie blocked", poll, err)
+	}
+	if removed := client.snapshotRemoved(); len(removed) != 1 || removed[0] != "MATCHED" {
+		t.Fatalf("removed = %v; want only the download with a matching library movie removed", removed)
+	}
+}
+
 // Local P0 #1 (Part B):
 // When movie ImportDownload commits the movie file and writes HistoryEventImported, then fails
-// post-commit source cleanup (e.g. EXDEV fallback copy + unwritable download directory):
+// post-commit source cleanup:
 //  1. Notification & EventMovieFile SSE ARE emitted immediately on attempt 1 (not lost on retry).
 //  2. Neither full poll nor live refresh short-circuits to Imported or deletes client data while
 //     cleanup is pending (even across restart).
 //  3. Once unblocked, retry finishes cleanup, persists durable completion, removes client item,
 //     and does NOT duplicate notifications or EventMovieFile SSE.
 func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("POSIX directory permission test requires non-root Unix")
-	}
 	ctx := context.Background()
 	tmp := t.TempDir()
 	movieRoot := filepath.Join(tmp, "movies")
@@ -1538,13 +1586,8 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 	relDir := filepath.Join(dlDir, "Arrival.2016.1080p.WEB-DL.x264-POSTCOMMIT")
 	srcVid := filepath.Join(relDir, "Arrival.2016.1080p.WEB-DL.x264-POSTCOMMIT.mkv")
 	seedFakeVideoFile(t, srcVid, "arrival-postcommit-bytes", baseNow.Add(-2*time.Minute))
-	defer func() { _ = os.Chmod(relDir, 0o755) }()
-
-	// Force EXDEV on rename from relDir so move falls back to copy + os.Remove(srcVid),
-	// and chmod relDir 0555 so os.Remove(srcVid) fails AFTER DB commit & HistoryEventImported!
-	if err := os.Chmod(relDir, 0o555); err != nil {
-		t.Fatalf("chmod relDir 0555: %v", err)
-	}
+	cleanupBlocked := true
+	var cleanupAttempts int
 
 	var getItemsCalls atomic.Int32
 	dlClient := &blockingMockDownloadClient{
@@ -1569,7 +1612,10 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 	}
 	dlClient.setItems(postCommitItem)
 
-	resolvedRelDir, _ := filepath.EvalSymlinks(relDir)
+	resolvedRelDir, err := filepath.EvalSymlinks(relDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	newImp := func() *importer.Importer {
 		cfg := importer.DefaultConfig()
 		cfg.ReadinessAge = 5 * time.Second
@@ -1578,10 +1624,19 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 		cfg.TransferHooks = importer.TransferHooks{
 			Rename: func(oldp, newp string) error {
 				dir := filepath.Dir(oldp)
-				if dir == filepath.Clean(relDir) || (resolvedRelDir != "" && dir == filepath.Clean(resolvedRelDir)) {
+				if dir == filepath.Clean(relDir) || dir == filepath.Clean(resolvedRelDir) {
 					return &os.LinkError{Op: "rename", Err: syscall.EXDEV}
 				}
 				return os.Rename(oldp, newp)
+			},
+			Remove: func(path string) error {
+				if filepath.Base(path) == filepath.Base(srcVid) {
+					cleanupAttempts++
+					if cleanupBlocked {
+						return &os.PathError{Op: "remove", Path: path, Err: os.ErrPermission}
+					}
+				}
+				return os.Remove(path)
 			},
 		}
 		return importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
@@ -1691,12 +1746,20 @@ doneDrain1:
 		t.Fatalf("expected MV-POSTCOMMIT-1 to be present in restarted service TrackedDownloads after live refresh, got %+v", svcRestartPending.TrackedDownloads())
 	}
 
-	// Unblock relDir permissions and retry on restarted service: cleanup succeeds, durable completion
-	// is written, client item is removed, and NO duplicate notifications/SSE are emitted!
-	dlClient.setItems(postCommitItem)
-	if err := os.Chmod(relDir, 0o755); err != nil {
-		t.Fatal(err)
+	attemptsBeforeRestartPoll := cleanupAttempts
+	pollStillBlocked, err := svcRestartPending.RefreshMonitoredDownloads(ctx)
+	if err != nil || pollStillBlocked.Imported != 0 || pollStillBlocked.Blocked != 1 {
+		t.Fatalf("full poll after restart with cleanup blocked = %+v, %v", pollStillBlocked, err)
 	}
+	if cleanupAttempts <= attemptsBeforeRestartPoll {
+		t.Fatal("full poll after restart did not retry pending source cleanup")
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("full poll after restart removed a download with pending cleanup: %v", removed)
+	}
+
+	dlClient.setItems(postCommitItem)
+	cleanupBlocked = false
 	nowNano.Store(baseNow.Add(40 * time.Second).UnixNano())
 	poll2, err := svcRestartPending.RefreshMonitoredDownloads(ctx)
 	if err != nil {

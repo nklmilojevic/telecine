@@ -59,8 +59,7 @@ func windowsVolumeIdentity(targetPath string) (string, error) {
 			}
 		}
 		if dosPath, derr := getFinalPathNameByHandle(h, winVolumeNameDOS); derr == nil {
-			stripped := strings.TrimPrefix(dosPath, `\\?\`)
-			if vol, verr := windowsVolumeGUIDForMountPoint(stripped); verr == nil && vol != "" {
+			if vol, verr := windowsVolumeGUIDForMountPoint(dosPath); verr == nil && vol != "" {
 				return vol, nil
 			}
 		}
@@ -90,6 +89,7 @@ func getFinalPathNameByHandle(h windows.Handle, flags uint32) (string, error) {
 }
 
 func windowsVolumeGUIDForMountPoint(p string) (string, error) {
+	p = windowsExtendedPath(p)
 	ptr, err := windows.UTF16PtrFromString(p)
 	if err != nil {
 		return "", err

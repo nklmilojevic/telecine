@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
@@ -260,4 +262,36 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 			t.Fatalf("dst content = %q, want clean-subtitle", string(gotDst))
 		}
 	})
+}
+
+func TestRetryPendingTVSidecarsPropagatesLegacyDirectoryReadError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX directory permission test requires non-root Unix")
+	}
+	ctx := context.Background()
+	root, downloadDir := t.TempDir(), t.TempDir()
+	series := domain.Series{ID: 1, RootFolderPath: root}
+	item := download.DownloadItem{DownloadID: "legacy", OutputPath: filepath.Join(downloadDir, "Show.S01E01.mkv")}
+	if err := os.WriteFile(item.OutputPath, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(downloadDir, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(downloadDir, 0o755) })
+	svc, err := NewService(ServiceConfig{Store: openInternalTestStore(t), RootFolders: []string{root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impRes := &importer.ImportEpisodeResult{
+		AlreadyImported: true,
+		ImportedFiles: []importer.ImportedEpisodeFile{{
+			AlreadyImported: true,
+			Episodes:        []domain.Episode{{ID: 1, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1}},
+		}},
+	}
+	err = svc.retryPendingTVSidecars(ctx, 1, series, root, item, "", []string{downloadDir}, loadedSettings{}, impRes, time.Now())
+	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "read sidecar directory") {
+		t.Fatalf("legacy subtitle retry = %v; want read sidecar directory permission error", err)
+	}
 }

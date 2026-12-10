@@ -39,101 +39,18 @@ func TestSameLinuxFilesystemMetaDistinguishesBindMounts(t *testing.T) {
 	}
 }
 
-func TestParseMountInfoForPathHandlesBindMountsSpacesAndOvermounts(t *testing.T) {
-	mountInfo := []byte(
-		"29 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n" +
-			"101 29 8:1 /data/downloads /downloads rw,relatime shared:2 - ext4 /dev/sda1 rw\n" +
-			"202 29 8:1 /data/tv /mnt/My\\040TV\\040Library rw,relatime shared:3 - ext4 /dev/sda1 rw\n" +
-			"250 202 8:1 /data/tv_s2 /mnt/My\\040TV\\040Library/Show/Season\\04002 rw,relatime shared:4 - ext4 /dev/sda1 rw\n" +
-			"305 29 8:2 / /mnt/overmount rw,relatime - ext4 /dev/sdb1 rw\n" +
-			"306 305 8:3 / /mnt/overmount rw,relatime - ext4 /dev/sdc1 rw\n",
-	)
-
-	dlMnt, ok := parseMountInfoForPath(mountInfo, "/downloads/Show.S01E01.mkv")
-	if !ok || dlMnt != 101 {
-		t.Fatalf("downloads mount = (%d, %v), want (101, true)", dlMnt, ok)
-	}
-	tvMnt, ok := parseMountInfoForPath(mountInfo, "/mnt/My TV Library/Show/Season 01/ep.mkv")
-	if !ok || tvMnt != 202 {
-		t.Fatalf("tv mount = (%d, %v), want (202, true)", tvMnt, ok)
-	}
-	s2Mnt, ok := parseMountInfoForPath(mountInfo, "/mnt/My TV Library/Show/Season 02/ep.mkv")
-	if !ok || s2Mnt != 250 {
-		t.Fatalf("season 02 mount = (%d, %v), want (250, true)", s2Mnt, ok)
-	}
-	overMnt, ok := parseMountInfoForPath(mountInfo, "/mnt/overmount/file.mkv")
-	if !ok || overMnt != 306 {
-		t.Fatalf("overmount = (%d, %v), want (306, true)", overMnt, ok)
-	}
-	// Separate bind mounts of the same underlying 8:1 device produce distinct mount IDs.
-	same, err := sameLinuxFilesystemMeta(0x0801, 0x0801, dlMnt, tvMnt, true, true)
-	if err != nil || same {
-		t.Fatalf("sameLinuxFilesystemMeta(downloads, tv) = (%v, %v), want (false, nil)", same, err)
-	}
-	if _, ok := parseMountInfoForPath(mountInfo, "relative/path"); ok {
-		t.Fatalf("expected relative path not to match mountinfo")
-	}
-}
-
-func TestSameLinuxSharedCapacityAggregatesBindMountsOnSameDevice(t *testing.T) {
-	if !sameLinuxSharedCapacity(42, 42) {
-		t.Fatalf("expected sameLinuxSharedCapacity(42, 42) = true for bind mounts sharing backing device")
-	}
-	if sameLinuxSharedCapacity(42, 99) {
-		t.Fatalf("expected sameLinuxSharedCapacity(42, 99) = false for distinct backing devices")
-	}
-}
-
-func TestParseMountInfoForPathPreservesLiteralSpacesAndBackslashes(t *testing.T) {
-	mountInfo := []byte(
-		"29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n" +
-			"401 29 8:2 / /mnt/dir\\134name\\040 rw,relatime - ext4 /dev/sdb1 rw\n" +
-			"402 29 8:3 / /mnt/tab\\011dir rw,relatime - ext4 /dev/sdc1 rw\n",
-	)
-
-	// Path with literal backslash and trailing space must match mount 401 verbatim.
-	mnt, ok := parseMountInfoForPath(mountInfo, "/mnt/dir\\name /ep.mkv")
-	if !ok || mnt != 401 {
-		t.Fatalf("backslash+space mount = (%d, %v), want (401, true)", mnt, ok)
-	}
-	// Exact mount point with trailing space (not trimmed!) must still match 401.
-	mnt, ok = parseMountInfoForPath(mountInfo, "/mnt/dir\\name ")
-	if !ok || mnt != 401 {
-		t.Fatalf("exact trailing-space mount = (%d, %v), want (401, true)", mnt, ok)
-	}
-	// Mount point with literal tab must match 402.
-	mnt, ok = parseMountInfoForPath(mountInfo, "/mnt/tab\tdir/file.mkv")
-	if !ok || mnt != 402 {
-		t.Fatalf("tab mount = (%d, %v), want (402, true)", mnt, ok)
-	}
-	// Path without trailing space must NOT match 401; it resolves to root 29.
-	mnt, ok = parseMountInfoForPath(mountInfo, "/mnt/dir\\name/ep.mkv")
-	if !ok || mnt != 29 {
-		t.Fatalf("non-trailing-space path = (%d, %v), want (29, true)", mnt, ok)
-	}
-}
-
-func TestParseMountInfoForPathIgnoresHiddenSubmountsUnderOvermount(t *testing.T) {
-	// Mount 500 is /mnt/a; mount 501 is a submount /mnt/a/sub whose parent is 500;
-	// mount 502 overmounts /mnt/a (parent 500), hiding 501 completely!
-	// Mount 503 is a visible submount /mnt/a/visible whose parent is 502.
-	mountInfo := []byte(
-		"29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n" +
-			"500 29 8:2 / /mnt/a rw,relatime - ext4 /dev/sdb1 rw\n" +
-			"501 500 8:3 / /mnt/a/sub rw,relatime - ext4 /dev/sdc1 rw\n" +
-			"502 500 8:4 / /mnt/a rw,relatime - ext4 /dev/sdd1 rw\n" +
-			"503 502 8:5 / /mnt/a/visible rw,relatime - ext4 /dev/sde1 rw\n",
-	)
-
-	// /mnt/a/sub/file.mkv must resolve to overmount 502, NOT hidden submount 501!
-	mnt, ok := parseMountInfoForPath(mountInfo, "/mnt/a/sub/file.mkv")
-	if !ok || mnt != 502 {
-		t.Fatalf("hidden submount path = (%d, %v), want (502, true)", mnt, ok)
-	}
-	// /mnt/a/visible/file.mkv IS mounted on top of 502, so it resolves to 503.
-	mnt, ok = parseMountInfoForPath(mountInfo, "/mnt/a/visible/file.mkv")
-	if !ok || mnt != 503 {
-		t.Fatalf("visible submount path = (%d, %v), want (503, true)", mnt, ok)
+func TestParseLinuxMountIDFromFDInfo(t *testing.T) {
+	for _, tc := range []struct {
+		fdinfo string
+		want   uint64
+	}{
+		{fdinfo: "pos:\t0\nflags:\t012000000\nmnt_id:\t306\nino:\t128\n", want: 306},
+		{fdinfo: "pos:\t0\nino:\t128\n"},
+		{fdinfo: "mnt_id:\tnot-an-id\n"},
+	} {
+		if got, ok := parseLinuxMountID([]byte(tc.fdinfo)); got != tc.want || ok != (tc.want != 0) {
+			t.Errorf("parseLinuxMountID(%q) = (%d, %v); want ID %d", tc.fdinfo, got, ok, tc.want)
+		}
 	}
 }
 

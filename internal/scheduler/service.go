@@ -167,7 +167,7 @@ type Service struct {
 	applicationURL          string
 	nowFn                   func() time.Time
 	tracked                 *trackedDownloadStore
-	pollMu                  sync.Mutex
+	pollGate                chan struct{}
 	livePollMu              sync.Mutex
 	lastLivePoll            time.Time
 	livePollInFlight        bool
@@ -402,6 +402,7 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) (*Service, error) {
 		applicationURL:          cfg.ApplicationURL,
 		nowFn:                   nowFn,
 		tracked:                 newTrackedDownloadStore(),
+		pollGate:                make(chan struct{}, 1),
 		clientRoots:             make(map[int64]cachedClientRoots),
 		bgCtx:                   bgCtx,
 		bgCancel:                bgCancel,
@@ -468,7 +469,7 @@ func (s *Service) HasActiveDownloads() bool {
 // RefreshActiveDownloadsIfStale polls download clients for live progress/status updates
 // at most once per minInterval when non-terminal tracked downloads exist. It never executes
 // disk imports inside the short HTTP refresh timeout and skips immediately if a full poll
-// already holds pollMu.
+// already holds the poll gate.
 func (s *Service) RefreshActiveDownloadsIfStale(ctx context.Context, minInterval time.Duration) {
 	if !s.HasActiveDownloads() {
 		return
@@ -480,7 +481,9 @@ func (s *Service) RefreshActiveDownloadsIfStale(ctx context.Context, minInterval
 		s.livePollMu.Unlock()
 		return
 	}
-	if !s.pollMu.TryLock() {
+	select {
+	case s.pollGate <- struct{}{}:
+	default:
 		s.livePollMu.Unlock()
 		return
 	}
@@ -488,7 +491,7 @@ func (s *Service) RefreshActiveDownloadsIfStale(ctx context.Context, minInterval
 	s.livePollMu.Unlock()
 
 	defer func() {
-		s.pollMu.Unlock()
+		<-s.pollGate
 		s.livePollMu.Lock()
 		s.livePollInFlight = false
 		s.lastLivePoll = s.nowFn().UTC()
@@ -819,9 +822,15 @@ func (s *Service) RemoveTrackedDownload(ctx context.Context, queueID int64, remo
 	}
 
 	if blocklist && movieID > 0 {
-		dlHistory, herr := s.loadHistoryByDownloadID(ctx, td.ID)
-		if herr != nil {
-			return herr
+		records, err := s.loadClientGrabHistoryByDownloadID(ctx, td.DownloadClientID, td.ID)
+		if err != nil {
+			return err
+		}
+		var dlHistory []domain.HistoryEvent
+		for _, hr := range records {
+			if hr.MovieID != nil && *hr.MovieID == movieID {
+				dlHistory = append(dlHistory, hr.HistoryEvent)
+			}
 		}
 		meta := buildBlocklistMetadata(td.ID, td.Title, td.Protocol, td.Indexer, td.Quality, dlHistory)
 		qualJSON, qerr := json.Marshal(meta.quality)
@@ -1335,11 +1344,15 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 }
 
 func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (DownloadPollResult, error) {
-	s.pollMu.Lock()
+	select {
+	case <-ctx.Done():
+		return DownloadPollResult{}, ctx.Err()
+	case s.pollGate <- struct{}{}:
+	}
 	pollLocked := true
 	defer func() {
 		if pollLocked {
-			s.pollMu.Unlock()
+			<-s.pollGate
 		}
 	}()
 
@@ -1676,7 +1689,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	}
 
 	pollLocked = false
-	s.pollMu.Unlock()
+	<-s.pollGate
 
 	if len(failedMovies) > 0 {
 		grabbed, serr := s.SearchMovies(ctx, failedMovies, false)
@@ -1692,10 +1705,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		pollErrors = append(pollErrors, rerrs...)
 	}
 
-	if len(pollErrors) > 0 && res.Polled == 0 && res.Imported == 0 && res.Failed == 0 {
-		return res, errors.Join(pollErrors...)
-	}
-	return res, nil
+	return res, errors.Join(append(pollErrors, ctx.Err())...)
 }
 
 const (
@@ -1921,21 +1931,21 @@ func (s *Service) markMovieDownloadImportComplete(ctx context.Context, clientID,
 	if err != nil {
 		return fmt.Errorf("marshal movie download completion marker: %w", err)
 	}
-	if _, err := s.store.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
-		CacheKey:    key,
-		PayloadJson: string(payload),
-		Etag:        "",
-		FetchedAt:   now.UTC().Format(time.RFC3339Nano),
-		ExpiresAt:   "9999-12-31T23:59:59Z",
-	}); err != nil {
-		return fmt.Errorf("persist movie download completion marker for %q: %w", downloadID, err)
-	}
-	if pendKey := movieDownloadPendingCacheKey(clientID, downloadID); pendKey != "" {
-		if derr := s.store.WriteQueries().DeleteMetadataCache(ctx, pendKey); derr != nil && !errors.Is(derr, sql.ErrNoRows) {
-			return fmt.Errorf("clear movie download pending marker for %q: %w", downloadID, derr)
+	return s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		if _, err := q.UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
+			CacheKey:    key,
+			PayloadJson: string(payload),
+			Etag:        "",
+			FetchedAt:   now.UTC().Format(time.RFC3339Nano),
+			ExpiresAt:   "9999-12-31T23:59:59Z",
+		}); err != nil {
+			return fmt.Errorf("persist movie download completion marker for %q: %w", downloadID, err)
 		}
-	}
-	return nil
+		if err := q.DeleteMetadataCache(ctx, movieDownloadPendingCacheKey(clientID, downloadID)); err != nil {
+			return fmt.Errorf("clear movie download pending marker for %q: %w", downloadID, err)
+		}
+		return nil
+	})
 }
 
 func (s *Service) markMovieDownloadImportPending(ctx context.Context, clientID, movieID int64, downloadID string, now time.Time) error {
@@ -1994,7 +2004,7 @@ func (s *Service) isMovieDownloadImportComplete(
 	dlRecords []historyRecord,
 ) (bool, error) {
 	norm := strings.ToUpper(strings.TrimSpace(downloadID))
-	if clientID <= 0 || norm == "" {
+	if clientID <= 0 || norm == "" || movieID <= 0 {
 		return false, nil
 	}
 
@@ -2011,17 +2021,15 @@ func (s *Service) isMovieDownloadImportComplete(
 			if marker.ClientID != clientID || strings.ToUpper(strings.TrimSpace(marker.DownloadID)) != norm {
 				return false, fmt.Errorf("mismatched movie download completion marker %q", downloadID)
 			}
-			if movieID > 0 && marker.MovieID != movieID {
+			if marker.MovieID != movieID {
 				return false, nil
 			}
-			return true, nil
+			return s.movieCompletionMatchesLibrary(ctx, movieID)
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return false, fmt.Errorf("read movie download completion marker %q: %w", downloadID, err)
 		}
 	}
 
-	var matchedMovieIDs []int64
-	seenMovieID := make(map[int64]struct{})
 	hasMatchedImport := false
 	hasOwnClientImport := false
 	for _, ev := range dlRecords {
@@ -2032,22 +2040,12 @@ func (s *Service) isMovieDownloadImportComplete(
 		if hasCID && cid != clientID {
 			continue
 		}
-		evMovieID := int64(0)
-		if ev.MovieID != nil {
-			evMovieID = *ev.MovieID
-		}
-		if movieID > 0 && evMovieID != movieID {
+		if ev.MovieID == nil || *ev.MovieID != movieID {
 			continue
 		}
 		hasMatchedImport = true
-		if hasCID && cid == clientID {
+		if hasCID {
 			hasOwnClientImport = true
-		}
-		if evMovieID > 0 {
-			if _, dup := seenMovieID[evMovieID]; !dup {
-				seenMovieID[evMovieID] = struct{}{}
-				matchedMovieIDs = append(matchedMovieIDs, evMovieID)
-			}
 		}
 	}
 	if !hasMatchedImport {
@@ -2064,26 +2062,9 @@ func (s *Service) isMovieDownloadImportComplete(
 		}
 	}
 
-	if movieID > 0 {
-		hasCleanup, err := s.hasPendingMovieImporterCleanup(ctx, movieID)
-		if err != nil {
-			return false, err
-		}
-		if hasCleanup {
-			return false, nil
-		}
-	}
-	for _, evMovieID := range matchedMovieIDs {
-		if evMovieID == movieID {
-			continue
-		}
-		hasCleanup, cerr := s.hasPendingMovieImporterCleanup(ctx, evMovieID)
-		if cerr != nil {
-			return false, cerr
-		}
-		if hasCleanup {
-			return false, nil
-		}
+	hasCleanup, err := s.hasPendingMovieImporterCleanup(ctx, movieID)
+	if err != nil || hasCleanup {
+		return false, err
 	}
 
 	if !hasOwnClientImport {
@@ -2103,6 +2084,16 @@ func (s *Service) isMovieDownloadImportComplete(
 		}
 	}
 
+	return s.movieCompletionMatchesLibrary(ctx, movieID)
+}
+
+func (s *Service) movieCompletionMatchesLibrary(ctx context.Context, movieID int64) (bool, error) {
+	if _, err := s.store.ReadQueries().GetMovie(ctx, movieID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("verify completion marker movie %d: %w", movieID, err)
+	}
 	return true, nil
 }
 
@@ -3489,12 +3480,25 @@ func (s *Service) loadHistoryRecordsByDownloadID(ctx context.Context, downloadID
 	return out, nil
 }
 
-func (s *Service) loadHistoryByDownloadID(ctx context.Context, downloadID string) ([]domain.HistoryEvent, error) {
-	recs, err := s.loadHistoryRecordsByDownloadID(ctx, downloadID)
-	if err != nil {
+func (s *Service) loadClientGrabHistoryByDownloadID(ctx context.Context, clientID int64, downloadID string) ([]historyRecord, error) {
+	records, err := s.loadHistoryRecordsByDownloadID(ctx, downloadID)
+	if err != nil || len(records) == 0 {
 		return nil, err
 	}
-	return unwrapHistoryEvents(recs), nil
+	client, err := s.store.ReadQueries().GetDownloadClient(ctx, clientID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("load download client %d for blocklist history: %w", clientID, err)
+	}
+	name := strings.TrimSpace(client.Name)
+	return slices.DeleteFunc(records, func(hr historyRecord) bool {
+		if hr.EventType != domain.HistoryEventGrabbed {
+			return true
+		}
+		if id, ok := historyRecordClientID(hr); ok {
+			return id != clientID
+		}
+		return name == "" || !strings.EqualFold(strings.TrimSpace(hr.Data["downloadClient"]), name)
+	}), nil
 }
 
 func (s *Service) loadNotifications(ctx context.Context) ([]domain.NotificationConfig, error) {
@@ -3772,13 +3776,11 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 	}
 
 	out.tvMediaManagement = tvMediaManagementSettings{
-		downloadPropersAndRepacks:       out.mediaManagement.DownloadPropersAndRepacks,
+		downloadPropersAndRepacks:       decision.ProperDownloadPreferAndUpgrade,
 		seasonPackUpgrade:               decision.SeasonPackUpgradeAll,
 		seasonPackUpgradeThreshold:      100.0,
-		hardlinkEnabled:                 out.hardlinkEnabled,
-		recycleBinPath:                  out.recycleBinPath,
-		skipFreeSpaceCheckWhenImporting: out.mediaManagement.SkipFreeSpaceCheckWhenImporting,
-		minimumFreeSpaceWhenImporting:   out.mediaManagement.MinimumFreeSpaceWhenImporting,
+		hardlinkEnabled:                 true,
+		minimumFreeSpaceWhenImporting:   100,
 		enableCompletedDownloadHandling: out.mediaManagement.EnableCompletedDownloadHandling,
 	}
 
@@ -3802,8 +3804,12 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 		if stored.ImportExtraFiles != nil {
 			out.tvMediaManagement.importExtraFiles = *stored.ImportExtraFiles
 		}
-		if out.tvMediaManagement.importExtraFiles && stored.ExtraFileExtensions != nil {
-			out.tvMediaManagement.extraFileExtensions = parseExtraFileExtensions(*stored.ExtraFileExtensions)
+		if out.tvMediaManagement.importExtraFiles {
+			extensions := "srt"
+			if stored.ExtraFileExtensions != nil {
+				extensions = *stored.ExtraFileExtensions
+			}
+			out.tvMediaManagement.extraFileExtensions = parseExtraFileExtensions(extensions)
 		}
 		if stored.DownloadPropersAndRepacks != nil && strings.TrimSpace(*stored.DownloadPropersAndRepacks) != "" {
 			out.tvMediaManagement.downloadPropersAndRepacks = decision.ProperDownloadType(strings.TrimSpace(*stored.DownloadPropersAndRepacks))

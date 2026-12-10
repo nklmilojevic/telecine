@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/windows"
 )
@@ -18,7 +19,11 @@ func defaultAvailableDiskSpace(targetPath string) (int64, error) {
 	if !info.IsDir() {
 		cur = filepath.Dir(cur)
 	}
-	dirPtr, err := windows.UTF16PtrFromString(cur)
+	dir := windowsExtendedPath(cur)
+	if strings.HasPrefix(strings.ToUpper(dir), `\\?\UNC\`) && !strings.HasSuffix(dir, `\`) {
+		dir += `\`
+	}
+	dirPtr, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return 0, fmt.Errorf("encode windows path %q: %w", cur, err)
 	}

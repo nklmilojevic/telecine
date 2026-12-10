@@ -172,7 +172,7 @@ func TestPollDownloadClientsSerializedAndLiveRefreshSkipsDiskImport(t *testing.T
 		t.Fatalf("NewService: %v", err)
 	}
 
-	// Part A: Concurrent RefreshMonitoredDownloads calls must be serialized by pollMu
+	// Part A: Concurrent RefreshMonitoredDownloads calls must be serialized by the poll gate
 	// and all three polls must actually execute without error.
 	var wg sync.WaitGroup
 	pollErrs := make([]error, 3)
@@ -222,8 +222,8 @@ func TestPollDownloadClientsSerializedAndLiveRefreshSkipsDiskImport(t *testing.T
 		t.Fatalf("expected updated live progress (SizeLeft=0), got %+v", tracked)
 	}
 
-	// Part C: While a full RefreshMonitoredDownloads holds pollMu, RefreshActiveDownloadsIfStale
-	// must skip immediately rather than blocking on pollMu.
+	// Part C: While a full RefreshMonitoredDownloads holds the poll gate, RefreshActiveDownloadsIfStale
+	// must skip immediately rather than blocking on the poll gate.
 	client.delay = 0
 	client.enteredCh = make(chan struct{}, 1)
 	client.releaseCh = make(chan struct{})
@@ -262,6 +262,22 @@ func TestPollDownloadClientsSerializedAndLiveRefreshSkipsDiskImport(t *testing.T
 		t.Fatalf("timed out waiting for full poll to enter GetItems")
 	}
 
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	waiting := make(chan error, 1)
+	go func() {
+		_, err := svc.RefreshMonitoredDownloads(waitCtx)
+		waiting <- err
+	}()
+	cancelWait()
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled poll waiting behind full poll = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled poll did not return while full poll held the gate")
+	}
+
 	liveStarted.Store(true)
 	go func() {
 		defer close(liveDone)
@@ -271,7 +287,7 @@ func TestPollDownloadClientsSerializedAndLiveRefreshSkipsDiskImport(t *testing.T
 	case <-liveDone:
 	case <-time.After(200 * time.Millisecond):
 		unblock()
-		t.Fatalf("RefreshActiveDownloadsIfStale blocked for >200ms while pollMu was held")
+		t.Fatalf("RefreshActiveDownloadsIfStale blocked for >200ms while the poll gate was held")
 	}
 
 	unblock()
@@ -1473,8 +1489,8 @@ func TestMalformedIndexerProxyFailsClosedForMovieAndTVOperations(t *testing.T) {
 	}
 }
 
-// Round-2 P1 #14: Explicitly empty TV recycleBin disables recycling even when global recycleBin is set.
-func TestTVRecycleBinExplicitEmptyOverridesGlobalWhileAbsentInheritsGlobal(t *testing.T) {
+// The Sonarr recycle-bin default is empty, independent of the Radarr configuration.
+func TestTVRecycleBinDefaultAndExplicitEmptyIgnoreMovieRecycleBin(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot := filepath.Join(tmp, "tv")
@@ -1513,7 +1529,7 @@ func TestTVRecycleBinExplicitEmptyOverridesGlobalWhileAbsentInheritsGlobal(t *te
 		t.Fatal(err)
 	}
 
-	// 1. Absent recycleBin in tv_mediamanagement inherits globalRecycle.
+	// 1. Absent recycleBin in tv_mediamanagement uses the Sonarr default.
 	tvAbsent, _ := json.Marshal(map[string]any{"copyUsingHardlinks": false})
 	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
 		Key:       "tv_mediamanagement",
@@ -1532,8 +1548,8 @@ func TestTVRecycleBinExplicitEmptyOverridesGlobalWhileAbsentInheritsGlobal(t *te
 	if _, err := svc.DownloadedEpisodesScan(ctx, ep1V2, 0); err != nil {
 		t.Fatalf("upgrade ep1V2: %v", err)
 	}
-	if got := countFilesRecursive(t, globalRecycle); got != 1 {
-		t.Fatalf("absent tv recycleBin should inherit globalRecycle: got %d recycled files, want 1", got)
+	if got := countFilesRecursive(t, globalRecycle); got != 0 {
+		t.Fatalf("absent tv recycleBin should not inherit movie recycle bin: got %d recycled files, want 0", got)
 	}
 
 	// 2. Explicit empty recycleBin "" in tv_mediamanagement disables recycling.
@@ -1586,8 +1602,8 @@ func TestTVRecycleBinExplicitEmptyOverridesGlobalWhileAbsentInheritsGlobal(t *te
 	if _, statErr := os.Stat(ef2After.Path); statErr != nil {
 		t.Fatalf("expected upgraded E02 file %q present on disk: %v", ef2After.Path, statErr)
 	}
-	if got := countFilesRecursive(t, globalRecycle); got != 1 {
-		t.Fatalf("explicit empty tv recycleBin should disable recycling: globalRecycle count = %d, want 1", got)
+	if got := countFilesRecursive(t, globalRecycle); got != 0 {
+		t.Fatalf("explicit empty tv recycleBin should disable recycling: globalRecycle count = %d, want 0", got)
 	}
 }
 
@@ -1641,6 +1657,19 @@ func TestRepeatedMessagelessClientWarningRetainsWarningStatus(t *testing.T) {
 		if tracked[0].Status != domain.TrackedDownloadStatusWarning {
 			t.Fatalf("poll %d status = %q, want warning", poll, tracked[0].Status)
 		}
+	}
+
+	dlClient.setItems(download.DownloadItem{
+		DownloadID: "WARN-EMPTY-MSG",
+		Status:     download.ItemStatusDownloading,
+		Protocol:   domain.ProtocolTorrent,
+	})
+	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tracked := svc.TrackedDownloads()
+	if len(tracked) != 1 || tracked[0].State != domain.TrackedDownloadStateDownloading || tracked[0].Status != domain.TrackedDownloadStatusOk || len(tracked[0].StatusMessages) != 0 {
+		t.Fatalf("queue after client resumed downloading = %+v", tracked)
 	}
 }
 

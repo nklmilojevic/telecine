@@ -17,6 +17,10 @@ type windowsFileIDInfo struct {
 }
 
 func scanTargetFileIdentity(targetPath string) string {
+	return windowsFileIdentity(targetPath, false)
+}
+
+func windowsFileIdentity(targetPath string, nonReparseLeaf bool) string {
 	if targetPath == "" {
 		return ""
 	}
@@ -24,13 +28,17 @@ func scanTargetFileIdentity(targetPath string) string {
 	if err != nil {
 		return ""
 	}
+	flags := uint32(windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if nonReparseLeaf {
+		flags |= windows.FILE_FLAG_OPEN_REPARSE_POINT
+	}
 	h, err := windows.CreateFile(
 		pathPtr,
 		0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		flags,
 		0,
 	)
 	if err != nil {
@@ -38,18 +46,30 @@ func scanTargetFileIdentity(targetPath string) string {
 	}
 	defer func() { _ = windows.CloseHandle(h) }()
 
+	var info windows.ByHandleFileInformation
+	if nonReparseLeaf {
+		if err := windows.GetFileInformationByHandle(h, &info); err != nil ||
+			info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+			return ""
+		}
+	}
+
 	var idInfo windowsFileIDInfo
 	if err := windows.GetFileInformationByHandleEx(
 		h,
 		windows.FileIdInfo,
 		(*byte)(unsafe.Pointer(&idInfo)),
 		uint32(unsafe.Sizeof(idInfo)),
-	); err == nil {
+	); err == nil && (!nonReparseLeaf || idInfo.FileID != ([16]byte{})) {
 		return fmt.Sprintf("win128:%016x:%x", idInfo.VolumeSerialNumber, idInfo.FileID)
 	}
 
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+	if !nonReparseLeaf {
+		if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+			return ""
+		}
+	}
+	if nonReparseLeaf && info.FileIndexHigh == 0 && info.FileIndexLow == 0 {
 		return ""
 	}
 	return fmt.Sprintf("win:%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
