@@ -375,20 +375,34 @@ func (s *Service) ListMovies(ctx context.Context) ([]domain.Movie, error) {
 
 // UpdateMovie updates an existing movie record and its tag associations atomically.
 func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.Movie, error) {
-	if movie.ID <= 0 {
+	return s.EditMovie(ctx, movie.ID, false, func(domain.Movie) domain.Movie { return movie })
+}
+
+// EditMovie applies an edit to the current movie under the importer lock and
+// commits the new path only if the requested filesystem move succeeds.
+func (s *Service) EditMovie(ctx context.Context, id int64, moveFiles bool, edit func(domain.Movie) domain.Movie) (*domain.Movie, error) {
+	if id <= 0 {
 		return nil, ErrMovieNotFound
 	}
-	unlock, err := importer.LockMovie(ctx, s.store, movie.ID)
+	unlock, err := importer.LockMovie(ctx, s.store, id)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 
-	if err := s.validateMovieUpdate(ctx, &movie); err != nil {
+	current, err := s.GetMovie(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	movie := edit(*current)
+	movie.ID = id
+	oldDir, newDir, err := s.validateMovieEdit(ctx, *current, &movie, moveFiles)
+	if err != nil {
 		return nil, err
 	}
 
 	tags := dedupeInt64s(movie.Tags)
+	var moved os.FileInfo
 	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		params, err := toUpdateMovieParams(movie)
 		if err != nil {
@@ -411,21 +425,42 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 				return fmt.Errorf("add movie tag %d: %w", tagID, err)
 			}
 		}
-		return nil
+		if oldDir == "" {
+			return nil
+		}
+		info, err := moveMovieDir(ctx, q, id, oldDir, newDir)
+		moved = info
+		return err
 	}); err != nil {
+		if moved != nil {
+			if rollbackErr := rollbackMovieDirMove(oldDir, newDir, moved); rollbackErr != nil {
+				err = errors.Join(err, fmt.Errorf("roll back movie directory move: %w", rollbackErr))
+			}
+		}
 		return nil, err
 	}
 
-	return s.GetMovie(ctx, movie.ID)
+	return s.GetMovie(ctx, id)
 }
 
-// ValidateMovieUpdate checks the movie path and pending cleanup without writing the record.
-// UpdateMovie repeats these checks under the movie lock.
-func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie) error {
-	return s.validateMovieUpdate(ctx, &movie)
+// ValidateMovieEdit preflights a proposed edit without writing the record.
+// EditMovie repeats these checks using the current movie under its lock.
+func (s *Service) ValidateMovieEdit(ctx context.Context, current, movie domain.Movie, moveFiles bool) error {
+	_, _, err := s.validateMovieEdit(ctx, current, &movie, moveFiles)
+	return err
 }
 
-func (s *Service) validateMovieUpdate(ctx context.Context, movie *domain.Movie) error {
+func (s *Service) validateMovieEdit(ctx context.Context, current domain.Movie, movie *domain.Movie, moveFiles bool) (string, string, error) {
+	if err := s.validateMovieUpdate(ctx, current.Path, movie); err != nil {
+		return "", "", err
+	}
+	if moveFiles && current.Path != "" && movie.Path != "" && filepath.Clean(current.Path) != filepath.Clean(movie.Path) {
+		return s.validateMovieMove(ctx, current.Path, movie.Path, current.RootFolderPath)
+	}
+	return "", "", nil
+}
+
+func (s *Service) validateMovieUpdate(ctx context.Context, oldPath string, movie *domain.Movie) error {
 	if movie.MinimumAvailability != "" && !movie.MinimumAvailability.Valid() {
 		return fmt.Errorf("invalid minimum_availability %q", movie.MinimumAvailability)
 	}
@@ -463,14 +498,76 @@ func (s *Service) validateMovieUpdate(ctx context.Context, movie *domain.Movie) 
 		}
 	}
 
-	current, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrMovieNotFound
+	return s.checkMovieImportCleanupBeforePathChange(ctx, movie.ID, oldPath, movie.Path)
+}
+
+func moveMovieDir(ctx context.Context, q *sqlc.Queries, movieID int64, oldDir, newDir string) (os.FileInfo, error) {
+	info, err := os.Lstat(oldDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("get movie %d before update: %w", movie.ID, err)
+		return nil, fmt.Errorf("inspect movie source: %w", err)
 	}
-	return s.checkMovieImportCleanupBeforePathChange(ctx, movie.ID, current.Path, movie.Path)
+	if !info.IsDir() {
+		return nil, fmt.Errorf("movie source %q is not a directory", oldDir)
+	}
+	if err := requireAbsentMovieDir(newDir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(newDir), 0o750); err != nil {
+		return nil, fmt.Errorf("create movie destination parent: %w", err)
+	}
+	mf, err := q.GetMovieFileByMovieID(ctx, movieID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("load movie file for move: %w", err)
+	}
+	if err == nil {
+		_, err := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
+			ID:               mf.ID,
+			RelativePath:     mf.RelativePath,
+			Path:             filepath.Join(newDir, mf.RelativePath),
+			Size:             mf.Size,
+			OriginalFilePath: mf.OriginalFilePath,
+			SceneName:        mf.SceneName,
+			ReleaseGroup:     mf.ReleaseGroup,
+			Edition:          mf.Edition,
+			QualityJson:      mf.QualityJson,
+			LanguagesJson:    mf.LanguagesJson,
+			IndexerFlags:     mf.IndexerFlags,
+			MediaInfoJson:    mf.MediaInfoJson,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("update movie file path: %w", err)
+		}
+	}
+	if err := os.Rename(oldDir, newDir); err != nil {
+		return nil, fmt.Errorf("move movie directory: %w", err)
+	}
+	return info, nil
+}
+
+func requireAbsentMovieDir(path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("movie destination %q already exists", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect movie destination: %w", err)
+	}
+	return nil
+}
+
+func rollbackMovieDirMove(oldDir, newDir string, moved os.FileInfo) error {
+	if err := requireAbsentMovieDir(oldDir); err != nil {
+		return err
+	}
+	current, err := os.Lstat(newDir)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(moved, current) {
+		return fmt.Errorf("moved movie directory %q changed", newDir)
+	}
+	return os.Rename(newDir, oldDir)
 }
 
 func (s *Service) checkMovieImportCleanupBeforePathChange(ctx context.Context, movieID int64, oldPath, newPath string) error {
@@ -650,20 +747,28 @@ func deletionRootFolders(ctx context.Context, st *store.Store, storedRoot string
 	if err != nil {
 		return nil, nil, err
 	}
-	if strings.TrimSpace(storedRoot) == "" || slices.Contains(configured, storedRoot) {
-		return configured, configured, nil
-	}
+	protected = protectedMediaRoots(configured, storedRoot)
 	if len(configured) == 0 {
-		fallback := []string{storedRoot}
-		return fallback, fallback, nil
+		return protected, protected, nil
 	}
-	return configured, append(configured, storedRoot), nil
+	return configured, protected, nil
+}
+
+func protectedMediaRoots(configured []string, storedRoot string) []string {
+	if strings.TrimSpace(storedRoot) == "" || slices.Contains(configured, storedRoot) {
+		return configured
+	}
+	return append(configured, storedRoot)
 }
 
 // ValidateMovieMove resolves symlinks (including missing destination tails) on both oldPath
 // and newPath, verifying strict containment within configured root folders and ensuring neither
 // path equals or contains any configured root.
 func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string) (resolvedOld, resolvedNew string, err error) {
+	return s.validateMovieMove(ctx, oldPath, newPath, "")
+}
+
+func (s *Service) validateMovieMove(ctx context.Context, oldPath, newPath, storedRoot string) (resolvedOld, resolvedNew string, err error) {
 	if hasDotDot(oldPath) {
 		return "", "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, oldPath)
 	}
@@ -696,6 +801,7 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 	if len(candidateRoots) == 0 {
 		return "", "", fmt.Errorf("%w: cannot move movie files without a configured root folder", ErrInvalidRootFolder)
 	}
+	protectedRoots := protectedMediaRoots(candidateRoots, storedRoot)
 
 	resolvedOld, oldBase, err := importer.EnsureContainedInAny(candidateRoots, cleanOld)
 	if err != nil {
@@ -704,7 +810,7 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 	if resolvedOld == oldBase {
 		return "", "", fmt.Errorf("%w: refusing to move root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedOld)
 	}
-	if err := ensureTargetDoesNotAffectAnyRoot(resolvedOld, candidateRoots); err != nil {
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedOld, protectedRoots); err != nil {
 		return "", "", err
 	}
 
@@ -715,7 +821,7 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 	if resolvedNew == newBase {
 		return "", "", fmt.Errorf("%w: destination path %q must be a strict subdirectory of root folder", importer.ErrPathOutsideAllowedRoot, resolvedNew)
 	}
-	if err := ensureTargetDoesNotAffectAnyRoot(resolvedNew, candidateRoots); err != nil {
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedNew, protectedRoots); err != nil {
 		return "", "", err
 	}
 

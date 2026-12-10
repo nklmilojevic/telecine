@@ -1361,10 +1361,6 @@ func (imp *Importer) tryReconcileManualMovieCleanup(
 		committedCleanPaths[cleanLeaf] = struct{}{}
 		committedByClean[cleanLeaf] = row
 	}
-	if len(committedCleanPaths) == 0 {
-		return nil, nil, false
-	}
-
 	var matchedActions []pendingCleanupAction
 	var retainedErr error
 	if candidatePath != "" {
@@ -1375,6 +1371,7 @@ func (imp *Importer) tryReconcileManualMovieCleanup(
 				return nil, fmt.Errorf("inspect manual candidate %q: %w", candClean, lerr), true
 			}
 		} else {
+			retireIDs := make(map[string]struct{})
 			for _, act := range manualPending {
 				if strings.TrimSpace(act.SourcePath) == "" || filepath.Clean(act.SourcePath) != candClean {
 					continue
@@ -1387,12 +1384,25 @@ func (imp *Importer) tryReconcileManualMovieCleanup(
 					return &ImportResult{TrackedDownload: td}, err, true
 				}
 				if merr != nil || !srcMatched {
+					if merr == nil && act.Kind == pendingCleanupKindSource {
+						retire, _, _, err := imp.executePendingCleanupAction(ctx, act, movieDir, matchedRoot, allowedDirs, committedCleanPaths)
+						if err != nil {
+							imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", err.Error())
+							return &ImportResult{TrackedDownload: td}, err, true
+						}
+						if retire {
+							retireIDs[act.ID] = struct{}{}
+						}
+					}
 					continue
 				}
 				if strings.TrimSpace(act.KeepPath) == "" || !isCommittedLibraryPath(act.KeepPath, committedCleanPaths) {
 					continue
 				}
 				matchedActions = append(matchedActions, act)
+			}
+			if err := imp.updatePendingCleanup(ctx, moviePendingCleanupKey(movie.ID), retireIDs, nil, now); err != nil {
+				return &ImportResult{TrackedDownload: td}, err, true
 			}
 		}
 	} else {
@@ -1644,9 +1654,15 @@ func historyRowMatchesClient(dataJSON string, clientID int64, hasOtherClientOwne
 }
 
 func moveFileToRecycleBin(ctx context.Context, srcPath, logicalOrigPath, rootFolder, recycleBinDir string, hooks TransferHooks) (string, error) {
-	srcIdentity, idErr := captureFileIdentity(ctx, srcPath)
-	if idErr != nil {
-		return "", fmt.Errorf("inspect recycle source %q: %w", srcPath, idErr)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	srcInfo, err := os.Lstat(srcPath)
+	if err != nil {
+		return "", fmt.Errorf("inspect recycle source %q: %w", srcPath, err)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("recycle source %q is not a regular file (mode %s)", srcPath, srcInfo.Mode())
 	}
 	if err := os.MkdirAll(recycleBinDir, 0o750); err != nil {
 		return "", fmt.Errorf("create recycle bin dir %q: %w", recycleBinDir, err)
@@ -1679,19 +1695,31 @@ func moveFileToRecycleBin(ctx context.Context, srcPath, logicalOrigPath, rootFol
 		recycleDest = suffixedPathForDest(stem, fmt.Sprintf(".%d%s", time.Now().UTC().UnixNano(), ext))
 	}
 
-	transferRes, err := TransferFile(ctx, srcPath, recycleDest, TransferModeMove, hooks)
+	var srcIdentity fileIdentity
+	transferHooks := hooks
+	rename := hooks.renameFn()
+	transferHooks.Rename = func(from, to string) error {
+		if from != srcPath {
+			return rename(from, to)
+		}
+		if err := verifyFileSnapshot(srcPath, srcInfo); err != nil {
+			return fmt.Errorf("recheck recycle source %q: %w", srcPath, err)
+		}
+		err := rename(from, to)
+		if isEXDEV(err) {
+			var identityErr error
+			srcIdentity, identityErr = captureFileIdentityFromSnapshot(ctx, srcPath, srcInfo)
+			if identityErr != nil {
+				return fmt.Errorf("inspect cross-device recycle source %q: %w", srcPath, identityErr)
+			}
+		}
+		return err
+	}
+	transferRes, err := TransferFile(ctx, srcPath, recycleDest, TransferModeMove, transferHooks)
 	if err != nil {
 		return "", fmt.Errorf("move %q to recycle bin: %w", srcPath, err)
 	}
 	if transferRes.FallbackCopied {
-		// Verify both the copied recycle destination and the pre-transfer identity of srcPath
-		// before unlinking srcPath so a concurrent swap or missing copy cannot lose data.
-		rollbackCopy := func(cause error) (string, error) {
-			if rbErr := os.Remove(recycleDest); rbErr != nil && !os.IsNotExist(rbErr) {
-				return "", errors.Join(cause, fmt.Errorf("rollback recycle copy %q: %w", recycleDest, rbErr))
-			}
-			return "", cause
-		}
 		destInfo, derr := os.Lstat(recycleDest)
 		if derr != nil {
 			return "", fmt.Errorf("verify recycle copy %q before removing %q: %w", recycleDest, srcPath, derr)
@@ -1724,22 +1752,25 @@ func moveFileToRecycleBin(ctx context.Context, srcPath, logicalOrigPath, rootFol
 			// only surviving copy of the original file and refuse to remove the replacement at srcPath.
 			return "", fmt.Errorf("refusing to remove %q after cross-device recycle copy (preserved recycle copy %q): source identity changed", srcPath, recycleDest)
 		}
-		if err := verifyFileSnapshot(recycleDest, destInfo); err != nil {
-			return "", fmt.Errorf("recheck recycle copy %q before removing %q: %w", recycleDest, srcPath, err)
-		}
-		if err := verifyFileSnapshot(srcPath, srcInfo); err != nil {
-			return "", fmt.Errorf("recheck recycle source %q: %w", srcPath, err)
-		}
-		if err := hooks.removeFn()(srcPath); err != nil && !os.IsNotExist(err) {
+		action := newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, srcPath, recycleDest, srcIdentity)
+		if err := removeVerifiedSource(ctx, action, srcPath, srcInfo, false, recycleDest, destInfo, hooks); err != nil {
 			cause := fmt.Errorf("remove %q after cross-device recycle copy: %w", srcPath, err)
-			if current, err := os.Lstat(srcPath); err == nil {
-				if matches, err := srcIdentity.matchesFile(ctx, srcPath, current); err == nil && matches {
-					if err := verifyFileSnapshot(recycleDest, destInfo); err == nil {
-						return rollbackCopy(cause)
-					}
-				}
+			// Roll back the duplicate only when the original is back in place and
+			// there is no unresolved held entry. Otherwise preserve the copy.
+			if _, holdErr := os.Lstat(action.sourceHoldPath(srcPath)); !errors.Is(holdErr, os.ErrNotExist) {
+				return "", fmt.Errorf("preserved recycle copy %q: %w", recycleDest, cause)
 			}
-			return "", cause
+			if originalMatches, matchErr := srcIdentity.matchesFile(ctx, srcPath, srcInfo); matchErr == nil && originalMatches {
+				copyID := fileIdentity{
+					Size: destInfo.Size(), ModTimeUnix: destInfo.ModTime().UnixNano(), ContentHash: destHash,
+				}
+				rollback := newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, recycleDest, srcPath, copyID)
+				if rollbackErr := removeVerifiedSource(ctx, rollback, recycleDest, destInfo, false, srcPath, srcInfo, TransferHooks{}); rollbackErr != nil {
+					return "", errors.Join(cause, fmt.Errorf("roll back recycle copy %q: %w", recycleDest, rollbackErr))
+				}
+				return "", cause
+			}
+			return "", fmt.Errorf("preserved recycle copy %q: %w", recycleDest, cause)
 		}
 	}
 	return recycleDest, nil

@@ -2914,9 +2914,6 @@ func TestImportEpisodeMoveRecoveryPartialAndUnparsedPacks(t *testing.T) {
 
 func TestImportEpisodeTwoEpisodeMovePackReconcilesMovedEp1OnRetry(t *testing.T) {
 	requireFFmpeg(t)
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores read-only directory permissions")
-	}
 	ctx := context.Background()
 	env := setupTVTestEnv(t)
 	oldTime := env.now.Add(-1 * time.Minute)
@@ -2934,24 +2931,22 @@ func TestImportEpisodeTwoEpisodeMovePackReconcilesMovedEp1OnRetry(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Let ep1.mkv move cleanly, force EXDEV on ep1.en.srt, and lock packDir read-only
-	// when ep1.en.srt's staged copy promotes so ep1.en.srt source unlink fails and ep2 cannot move.
-	locked := false
-	t.Cleanup(func() { _ = os.Chmod(packDir, 0o755) })
+	// Fail only ep1's subtitle unlink after its video has moved.
+	unlinkErr := errors.New("injected ep1 subtitle unlink failure")
+	blockUnlink := true
 	imp := newTVTestImporter(env, func(cfg *importer.Config) {
 		cfg.TransferHooks = importer.TransferHooks{
 			Rename: func(oldpath, newpath string) error {
 				if filepath.Base(oldpath) == filepath.Base(ep1Sub) {
 					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
 				}
-				if strings.HasSuffix(oldpath, importer.TempFileSuffix) && strings.HasSuffix(newpath, ".srt") && !locked {
-					locked = true
-					if err := os.Rename(oldpath, newpath); err != nil {
-						return err
-					}
-					return os.Chmod(packDir, 0o555)
-				}
 				return os.Rename(oldpath, newpath)
+			},
+			Remove: func(path string) error {
+				if blockUnlink && filepath.Base(path) == filepath.Base(ep1Sub) {
+					return unlinkErr
+				}
+				return os.Remove(path)
 			},
 		}
 	})
@@ -2967,8 +2962,8 @@ func TestImportEpisodeTwoEpisodeMovePackReconcilesMovedEp1OnRetry(t *testing.T) 
 		Naming:       testTVNamingConfig(),
 	}
 	_, err1 := imp.ImportEpisodeDownload(ctx, req)
-	if err1 == nil {
-		t.Fatalf("expected failure when ep1 sidecar unlink / ep2 move hits read-only packDir")
+	if !errors.Is(err1, unlinkErr) {
+		t.Fatalf("expected injected ep1 subtitle unlink error, got %v", err1)
 	}
 	if _, serr := os.Lstat(ep1Src); !os.IsNotExist(serr) {
 		t.Fatalf("expected ep1.mkv already moved out of packDir, err=%v", serr)
@@ -2980,12 +2975,10 @@ func TestImportEpisodeTwoEpisodeMovePackReconcilesMovedEp1OnRetry(t *testing.T) 
 		t.Fatalf("expected ep2.mkv still remaining in packDir: %v", serr)
 	}
 
-	// Restore writable packDir and retry: scan sees only ep2.mkv, yet ep1's pending
+	// Retry: scan sees only ep2.mkv, yet ep1's pending
 	// sidecar cleanup must be retired and BOTH ep1 (AlreadyImported=true) and ep2
 	// (AlreadyImported=false) must be reported once.
-	if err := os.Chmod(packDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	blockUnlink = false
 	res2, err2 := imp.ImportEpisodeDownload(ctx, req)
 	if err2 != nil {
 		t.Fatalf("retry failed: %v", err2)
@@ -3266,9 +3259,6 @@ func TestImportEpisodeMovePreTransferIdentityAndMissingSidecarDest(t *testing.T)
 	})
 
 	t.Run("missing_sidecar_dest_refuses_source_delete", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("root ignores read-only directory permissions")
-		}
 		ctx := context.Background()
 		env := setupTVTestEnv(t)
 		oldTime := env.now.Add(-1 * time.Minute)
@@ -3285,24 +3275,25 @@ func TestImportEpisodeMovePreTransferIdentityAndMissingSidecarDest(t *testing.T)
 			t.Fatal(err)
 		}
 
-		locked := false
+		unlinkErr := errors.New("injected subtitle unlink failure")
+		blockUnlink := true
 		var capturedSubDest string
-		t.Cleanup(func() { _ = os.Chmod(dlDir, 0o755) })
 		imp := newTVTestImporter(env, func(cfg *importer.Config) {
 			cfg.TransferHooks = importer.TransferHooks{
 				Rename: func(oldpath, newpath string) error {
 					if filepath.Base(oldpath) == filepath.Base(subSrc) {
 						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
 					}
-					if strings.HasSuffix(oldpath, importer.TempFileSuffix) && strings.HasSuffix(newpath, ".srt") && !locked {
-						locked = true
+					if strings.HasSuffix(oldpath, importer.TempFileSuffix) && strings.HasSuffix(newpath, ".srt") {
 						capturedSubDest = newpath
-						if err := os.Rename(oldpath, newpath); err != nil {
-							return err
-						}
-						return os.Chmod(dlDir, 0o555)
 					}
 					return os.Rename(oldpath, newpath)
+				},
+				Remove: func(path string) error {
+					if blockUnlink && filepath.Base(path) == filepath.Base(subSrc) {
+						return unlinkErr
+					}
+					return os.Remove(path)
 				},
 			}
 		})
@@ -3318,8 +3309,8 @@ func TestImportEpisodeMovePreTransferIdentityAndMissingSidecarDest(t *testing.T)
 			Naming:       testTVNamingConfig(),
 		}
 		_, err1 := imp.ImportEpisodeDownload(ctx, req)
-		if err1 == nil {
-			t.Fatalf("expected sidecar unlink failure on read-only dlDir")
+		if !errors.Is(err1, unlinkErr) {
+			t.Fatalf("expected injected subtitle unlink error, got %v", err1)
 		}
 		if capturedSubDest == "" {
 			t.Fatalf("expected sidecar destination path captured")
@@ -3328,13 +3319,11 @@ func TestImportEpisodeMovePreTransferIdentityAndMissingSidecarDest(t *testing.T)
 		if err := os.Remove(capturedSubDest); err != nil {
 			t.Fatalf("remove library sidecarDest: %v", err)
 		}
-		if err := os.Chmod(dlDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		blockUnlink = false
 
 		_, errRetry := imp.ImportEpisodeDownload(ctx, req)
-		if errRetry == nil {
-			t.Fatalf("expected retry to fail when library sidecar destination is missing")
+		if !errors.Is(errRetry, os.ErrNotExist) {
+			t.Fatalf("expected missing library sidecar destination error, got %v", errRetry)
 		}
 		gotSub, serr := os.ReadFile(subSrc)
 		if serr != nil || !bytes.Equal(gotSub, subBytes) {
@@ -3676,9 +3665,6 @@ func TestManualEpisodePackRetryReplaysAbsentMemberCleanup(t *testing.T) {
 
 func TestEpisodeImportDoesNotCommitWhenReplacedInspectionFails(t *testing.T) {
 	requireFFmpeg(t)
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores chmod 0000 permissions")
-	}
 	ctx := context.Background()
 	env := setupTVTestEnv(t)
 	oldTime := env.now.Add(-1 * time.Minute)
@@ -3706,6 +3692,12 @@ func TestEpisodeImportDoesNotCommitWhenReplacedInspectionFails(t *testing.T) {
 		t.Fatalf("chmod 0000 old episode: %v", err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(oldDest, 0o644) })
+	if f, err := os.Open(oldDest); err == nil {
+		_ = f.Close()
+		t.Skip("chmod 0000 does not prevent opening the fixture on this host")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("verify unreadable old episode: %v", err)
+	}
 
 	srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPINSPNEW.mkv")
 	generateTestVideo(t, srcNew, 3, oldTime)

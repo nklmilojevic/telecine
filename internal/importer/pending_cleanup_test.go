@@ -511,6 +511,82 @@ func TestPendingCleanupRetriesOnlyRunForOriginatingClient(t *testing.T) {
 	}
 }
 
+func TestPendingSourceCleanupFinishesInterruptedRestoration(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, dst := filepath.Join(dir, "source.mkv"), filepath.Join(dir, "retained.mkv")
+	for _, path := range []string{src, dst} {
+		if err := os.WriteFile(path, []byte("video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srcID, err := captureFileIdentity(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepID, err := captureFileIdentity(ctx, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := newPendingCleanupAction(pendingCleanupKindSource, "download", 1, nil, src, dst, srcID)
+	action.KeepIdentity = &keepID
+	held := action.sourceHoldPath(src)
+	if err := os.Mkdir(filepath.Dir(held), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(src, held); err != nil {
+		t.Fatal(err)
+	}
+	imp := &Importer{}
+	retired, _, _, err := imp.executePendingCleanupAction(ctx, action, dir, dir, []string{dir}, map[string]struct{}{dst: {}})
+	if err != nil || !retired {
+		t.Fatalf("resumed cleanup retired=%t, err=%v", retired, err)
+	}
+	for _, path := range []string{held, src} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("interrupted source entry %q still present: %v", path, err)
+		}
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "video" {
+		t.Fatalf("retained copy = %q, %v", got, err)
+	}
+}
+
+func TestPendingReplacedCleanupRemovesDistinctHardLink(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, keep := filepath.Join(dir, "prior.mkv"), filepath.Join(dir, "retained.mkv")
+	if err := os.WriteFile(keep, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(keep, prior); err != nil {
+		t.Fatal(err)
+	}
+	id, err := captureFileIdentity(ctx, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := newPendingCleanupAction(pendingCleanupKindReplaced, "download", 1, nil, prior, keep, id)
+	action.KeepIdentity = &id
+	imp := &Importer{}
+	retired, _, _, err := imp.executePendingCleanupAction(ctx, action, dir, dir, nil, map[string]struct{}{keep: {}})
+	if err != nil || !retired {
+		t.Fatalf("cleanup retired=%t, err=%v", retired, err)
+	}
+	if _, err := os.Lstat(prior); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("obsolete hard link still present: %v", err)
+	}
+	if got, err := os.ReadFile(keep); err != nil || string(got) != "video" {
+		t.Fatalf("retained copy = %q, %v", got, err)
+	}
+}
+
 func TestPendingCleanupKeepsUnknownJournalAction(t *testing.T) {
 	var existing []pendingCleanupAction
 	const future = `{"id":"unsent","kind":"future","path":"preserve","metadata":{"needed":true}}`

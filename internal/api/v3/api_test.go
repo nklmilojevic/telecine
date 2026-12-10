@@ -2019,20 +2019,74 @@ func TestMoveFilesRejectsSymlinkedDestinationParent(t *testing.T) {
 	}
 }
 
-func TestMoveMovieDirIfPresentReturnsRevalidationError(t *testing.T) {
+func TestMovieMoveCanRetryAfterOccupiedDestination(t *testing.T) {
 	h := newAPITestHarness(t)
+	ctx := t.Context()
 	if _, err := h.stRootFolder(t); err != nil {
 		t.Fatal(err)
 	}
-	validDest := filepath.Join(h.rootDir, "Inception (2010)")
-	outsideOld := t.TempDir()
-	if err := h.srv.moveMovieDirIfPresent(context.Background(), outsideOld, &domain.Movie{ID: 1, Path: validDest}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
-		t.Fatalf("move revalidation = %v, want ErrPathOutsideAllowedRoot", err)
+	profile, err := h.store.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD-1080p", Cutoff: 7, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(outsideOld); err != nil {
-		t.Fatalf("expected outsideOld untouched: %v", err)
+	movie, err := h.srv.library.AddMovie(ctx, library.AddMovieRequest{
+		TMDBID: 27205, QualityProfileID: profile.ID, RootFolderPath: h.rootDir,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(validDest); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected validDest not created from out-of-root oldPath, err=%v", err)
+	destination := filepath.Join(h.rootDir, "Moved Inception")
+	for _, dir := range []string{movie.Path, destination} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const filename = "video.mkv"
+	source := filepath.Join(movie.Path, filename)
+	if err := os.WriteFile(source, []byte("movie"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie.ID, RelativePath: filename, Path: source, Size: 5,
+		DateAdded: h.now.Format(time.RFC3339Nano), QualityJson: `{}`, LanguagesJson: `[]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := fmt.Sprintf("/api/v3/movie/%d?moveFiles=true", movie.ID)
+	body := MovieResource{ID: movie.ID, Path: destination}
+	assertPaths := func(dir string) {
+		t.Helper()
+		got, err := h.srv.library.GetMovie(ctx, movie.ID)
+		if err != nil || got.Path != dir {
+			t.Fatalf("movie = %+v, %v; want path %q", got, err, dir)
+		}
+		file := filepath.Join(dir, filename)
+		wantInfo, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, err := h.store.ReadQueries().GetMovieFileByMovieID(ctx, movie.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(row.Path); err != nil || !os.SameFile(wantInfo, info) {
+			t.Fatalf("movie file path %q does not refer to %q: %v", row.Path, file, err)
+		}
+	}
+	if rec := h.doRaw(t, http.MethodPut, endpoint, body, true); rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "already exists") {
+		t.Fatalf("occupied move = %d %s", rec.Code, rec.Body.String())
+	}
+	assertPaths(movie.Path)
+	if err := os.Remove(destination); err != nil {
+		t.Fatal(err)
+	}
+	if rec := h.doRaw(t, http.MethodPut, endpoint, body, true); rec.Code != http.StatusAccepted {
+		t.Fatalf("retry move = %d %s", rec.Code, rec.Body.String())
+	}
+	assertPaths(destination)
+	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old movie file still present: %v", err)
 	}
 }

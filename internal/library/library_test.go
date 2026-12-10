@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -23,6 +25,17 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
+
+func requireLibrarySymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		const windowsPrivilegeNotHeld = syscall.Errno(1314)
+		if runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld) {
+			t.Skipf("symlink privilege unavailable: %v", err)
+		}
+		t.Fatalf("create symlink %q: %v", link, err)
+	}
+}
 
 func ptrTime(t time.Time) *time.Time {
 	return &t
@@ -493,9 +506,7 @@ func TestLibraryServiceLifecycle(t *testing.T) {
 		t.Fatalf("MkdirAll outsideDir: %v", err)
 	}
 	escapeLink := filepath.Join(rootDir, "The Matrix (1999)")
-	if err := os.Symlink(outsideDir, escapeLink); err != nil {
-		t.Fatalf("Symlink: %v", err)
-	}
+	requireLibrarySymlink(t, outsideDir, escapeLink)
 	if err := svc.DeleteMovie(ctx, added.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
 		t.Fatalf("expected ErrPathOutsideAllowedRoot when movie path symlinks outside root, got %v", err)
 	}
@@ -766,6 +777,13 @@ func TestDeleteMovieProtectsNestedConfiguredRoots(t *testing.T) {
 		if err := svc.DeleteMovie(ctx, movieEqualChild.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
 			t.Fatalf("DeleteMovie targeting stored root = %v, want ErrPathOutsideAllowedRoot", err)
 		}
+		if _, err := svc.EditMovie(ctx, movieEqualChild.ID, true, func(movie domain.Movie) domain.Movie {
+			movie.RootFolderPath = parentRoot
+			movie.Path = filepath.Join(parentRoot, "Moved")
+			return movie
+		}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+			t.Fatalf("movie move targeting stored root = %v, want ErrPathOutsideAllowedRoot", err)
+		}
 		if _, err := os.Stat(childSentinel); err != nil {
 			t.Fatalf("stored root contents were not preserved: %v", err)
 		}
@@ -791,9 +809,7 @@ func TestUpdateMovieAndValidateMoveRejectSymlinkedDestinationParent(t *testing.T
 	}
 	// Symlink inside rootDir pointing outside rootDir.
 	symlinkParent := filepath.Join(rootDir, "escaped-parent")
-	if err := os.Symlink(outsideDir, symlinkParent); err != nil {
-		t.Fatalf("Symlink: %v", err)
-	}
+	requireLibrarySymlink(t, outsideDir, symlinkParent)
 
 	nowStr := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
@@ -876,9 +892,7 @@ func TestUpdateMovieAndValidateMoveRejectSymlinkedDestinationParent(t *testing.T
 	}
 
 	alias := filepath.Join(outsideDir, "library-alias")
-	if err := os.Symlink(rootDir, alias); err != nil {
-		t.Fatal(err)
-	}
+	requireLibrarySymlink(t, rootDir, alias)
 	aliasedUpdate := *loaded
 	aliasedUpdate.Path = filepath.Join(alias, filepath.Base(validDest))
 	updated, err := svc.UpdateMovie(ctx, aliasedUpdate)
@@ -895,9 +909,7 @@ func TestUpdateMovieAndValidateMoveRejectSymlinkedDestinationParent(t *testing.T
 
 	t.Run("external symlink leaf is not a media path", func(t *testing.T) {
 		leaf := filepath.Join(outsideDir, "movie-alias")
-		if err := os.Symlink(oldMovieDir, leaf); err != nil {
-			t.Fatal(err)
-		}
+		requireLibrarySymlink(t, oldMovieDir, leaf)
 		update := *updated
 		update.Path = leaf
 		if _, err := svc.UpdateMovie(ctx, update); !errors.Is(err, importer.ErrPathTraversal) {
@@ -1145,9 +1157,7 @@ func TestDeleteAndMoveRejectMovieDirContainingRootSymlink(t *testing.T) {
 
 	// Register a second root whose configured path is a symlink inside movieDir pointing elsewhere.
 	symlinkRoot := filepath.Join(movieDir, "linked-root")
-	if err := os.Symlink(externalMedia, symlinkRoot); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
+	requireLibrarySymlink(t, externalMedia, symlinkRoot)
 
 	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
 	if err != nil {
@@ -1414,13 +1424,9 @@ func TestDeleteMoveUpdateProtectIntermediateLinksInRootSymlinkChain(t *testing.T
 	// Deleting or moving movieDir would break links/chain-root even though neither
 	// links/chain-root nor external-storage lives inside movieDir.
 	midHop := filepath.Join(movieDir, "mid-hop")
-	if err := os.Symlink(externalMedia, midHop); err != nil {
-		t.Fatalf("symlink midHop: %v", err)
-	}
+	requireLibrarySymlink(t, externalMedia, midHop)
 	chainRoot := filepath.Join(linksDir, "chain-root")
-	if err := os.Symlink(midHop, chainRoot); err != nil {
-		t.Fatalf("symlink chainRoot: %v", err)
-	}
+	requireLibrarySymlink(t, midHop, chainRoot)
 
 	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
 	if err != nil {
@@ -1623,9 +1629,7 @@ func TestDeleteMovieRefusesInRootSymlinkLeaf(t *testing.T) {
 	}
 
 	symlinkMoviePath := filepath.Join(rootDir, "Target Movie (2002)")
-	if err := os.Symlink(siblingDir, symlinkMoviePath); err != nil {
-		t.Fatalf("Symlink: %v", err)
-	}
+	requireLibrarySymlink(t, siblingDir, symlinkMoviePath)
 
 	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
 	if err != nil {

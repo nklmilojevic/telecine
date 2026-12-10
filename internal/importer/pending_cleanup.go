@@ -191,6 +191,10 @@ func captureTransferIdentity(ctx context.Context, path string, neededForCleanup 
 	if !neededForCleanup {
 		return fileIdentity{}, nil
 	}
+	return captureFileIdentityFromSnapshot(ctx, path, info)
+}
+
+func captureFileIdentityFromSnapshot(ctx context.Context, path string, info os.FileInfo) (fileIdentity, error) {
 	sysID := statPathSysID(path, info)
 	contentHash, err := computeFileContentHash(ctx, path, info)
 	if err != nil {
@@ -582,7 +586,7 @@ func isSourceHoldDir(name string) bool {
 
 // removeVerifiedSource moves the entry into a private directory before checking
 // which file was moved. Never unlink the public download pathname directly.
-func (imp *Importer) removeVerifiedSource(ctx context.Context, action pendingCleanupAction, leafPath string, verified os.FileInfo, held bool, destPath string, destInfo os.FileInfo) error {
+func removeVerifiedSource(ctx context.Context, action pendingCleanupAction, leafPath string, verified os.FileInfo, held bool, destPath string, destInfo os.FileInfo, hooks TransferHooks) error {
 	parent, err := os.OpenRoot(filepath.Dir(leafPath))
 	if err != nil {
 		return err
@@ -674,8 +678,8 @@ func (imp *Importer) removeVerifiedSource(ctx context.Context, action pendingCle
 	if err := verifyFileSnapshot(destPath, destInfo); err != nil {
 		return restore(fmt.Errorf("recheck retained copy %q: %w", destPath, err))
 	}
-	if imp.cfg.TransferHooks.Remove != nil {
-		err = imp.cfg.TransferHooks.Remove(holdPath)
+	if hooks.Remove != nil {
+		err = hooks.Remove(holdPath)
 	} else {
 		err = hold.Remove(leaf)
 	}
@@ -683,6 +687,75 @@ func (imp *Importer) removeVerifiedSource(ctx context.Context, action pendingCle
 		return restore(err)
 	}
 	return nil
+}
+
+// sameFileEntry distinguishes aliases of the same directory entry from
+// separate hard links. Neither inode identity nor path spelling alone suffices.
+func sameFileEntry(path string, info os.FileInfo, other string) (bool, error) {
+	if filepath.Clean(path) == filepath.Clean(other) {
+		return true, nil
+	}
+	otherInfo, err := os.Lstat(other)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if otherInfo.Mode()&os.ModeSymlink != 0 {
+		target, err := filepath.EvalSymlinks(other)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		other = target
+		otherInfo, err = os.Lstat(other)
+		if err != nil {
+			return false, err
+		}
+	}
+	if !os.SameFile(info, otherInfo) {
+		return false, nil
+	}
+	dir, otherDir := filepath.Dir(path), filepath.Dir(other)
+	if dir != otherDir {
+		a, err := os.Stat(dir)
+		if err != nil {
+			return false, err
+		}
+		b, err := os.Stat(otherDir)
+		if err != nil || !os.SameFile(a, b) {
+			return false, err
+		}
+	}
+	name, otherName := filepath.Base(path), filepath.Base(other)
+	if name == otherName {
+		return true, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	var exact, exactOther bool
+	for _, entry := range entries {
+		exact = exact || entry.Name() == name
+		exactOther = exactOther || entry.Name() == otherName
+	}
+	return !exact || !exactOther, nil
+}
+
+func cleanupPathIsRetained(path string, info os.FileInfo, keepPath string, committedCleanPaths map[string]struct{}) (bool, error) {
+	if retained, err := sameFileEntry(path, info, keepPath); retained || err != nil {
+		return retained, err
+	}
+	for committedPath := range committedCleanPaths {
+		if retained, err := sameFileEntry(path, info, committedPath); retained || err != nil {
+			return retained, err
+		}
+	}
+	return false, nil
 }
 
 func (imp *Importer) executePendingCleanupAction(
@@ -747,23 +820,26 @@ func (imp *Importer) executePendingCleanupAction(
 			return false, "", "", verr
 		}
 
-		if filepath.Clean(leafPath) == filepath.Clean(destLeaf) || os.SameFile(linfo, destInfo) {
+		if retained, err := cleanupPathIsRetained(verifiedPath, linfo, destLeaf, committedCleanPaths); err != nil {
+			return false, "", "", fmt.Errorf("check retained paths for moved source %q: %w", verifiedPath, err)
+		} else if retained {
 			return true, "", "", nil
 		}
-		for committedPath := range committedCleanPaths {
-			if filepath.Clean(leafPath) == committedPath {
-				return true, "", "", nil
+		// Restoration links the held entry back to the public name before removing
+		// the hold. A retry may need to finish the interrupted move at both names.
+		restored := false
+		if held {
+			public, err := os.Lstat(leafPath)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, "", "", fmt.Errorf("inspect restored move source %q: %w", leafPath, err)
 			}
-			same, serr := SameFile(verifiedPath, committedPath)
-			if serr != nil && !errors.Is(serr, os.ErrNotExist) {
-				return false, "", "", fmt.Errorf("compare moved source %q with committed file %q: %w", verifiedPath, committedPath, serr)
-			}
-			if same {
-				return true, "", "", nil
-			}
+			restored = err == nil && os.SameFile(linfo, public)
 		}
-		if err := imp.removeVerifiedSource(ctx, action, leafPath, linfo, held, destLeaf, destInfo); err != nil {
+		if err := removeVerifiedSource(ctx, action, leafPath, linfo, held, destLeaf, destInfo, imp.cfg.TransferHooks); err != nil {
 			return false, "", "", fmt.Errorf("remove moved source file %q: %w", leafPath, err)
+		}
+		if restored {
+			return imp.executePendingCleanupAction(ctx, action, mediaDir, matchedRoot, allowedDownloadDirs, committedCleanPaths)
 		}
 		return true, "", "", nil
 
@@ -796,20 +872,10 @@ func (imp *Importer) executePendingCleanupAction(
 		if verr != nil {
 			return false, "", "", verr
 		}
-		if filepath.Clean(leafPath) == filepath.Clean(destLeaf) || os.SameFile(linfo, destInfo) {
+		if retained, err := cleanupPathIsRetained(leafPath, linfo, destLeaf, committedCleanPaths); err != nil {
+			return false, "", "", fmt.Errorf("check retained paths for replaced file %q: %w", leafPath, err)
+		} else if retained {
 			return true, "", "", nil
-		}
-		if _, isCommitted := committedCleanPaths[filepath.Clean(leafPath)]; isCommitted {
-			return true, "", "", nil
-		}
-		for committedPath := range committedCleanPaths {
-			same, serr := SameFile(leafPath, committedPath)
-			if serr != nil && !errors.Is(serr, os.ErrNotExist) {
-				return false, "", "", fmt.Errorf("compare replaced file %q with committed file %q: %w", leafPath, committedPath, serr)
-			}
-			if same {
-				return true, "", "", nil
-			}
 		}
 		if err := verifyFileSnapshot(leafPath, linfo); err != nil {
 			return false, "", "", fmt.Errorf("recheck replaced file %q: %w", leafPath, err)

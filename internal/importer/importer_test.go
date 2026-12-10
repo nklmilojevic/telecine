@@ -1870,24 +1870,19 @@ func TestMoviePostCommitCleanupFailureRemainsActionableAcrossRetries(t *testing.
 	ctx := context.Background()
 
 	t.Run("EXDEV move source cleanup failure stays ImportBlocked until resolved", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("root bypasses directory write permissions")
-		}
 		env := setupTestEnv(t)
 		oldTime := env.now.Add(-1 * time.Minute)
 
-		roDir := filepath.Join(env.downloadDir, "ro-retry-src")
-		if err := os.MkdirAll(roDir, 0o755); err != nil {
+		srcDir := filepath.Join(env.downloadDir, "retry-src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
 
-		srcFile := filepath.Join(roDir, "Arrival.2016.1080p.WEB-DL.x264-RORETRY.mkv")
+		srcFile := filepath.Join(srcDir, "Arrival.2016.1080p.WEB-DL.x264-RORETRY.mkv")
 		generateTestVideo(t, srcFile, 2, oldTime)
 		resolvedSrcFile := mustEvalPath(t, srcFile)
-		if err := os.Chmod(roDir, 0o555); err != nil {
-			t.Fatalf("chmod roDir: %v", err)
-		}
+		unlinkErr := errors.New("injected movie source unlink failure")
+		blockUnlink := true
 
 		impEXDEV := newTestImporter(env, func(cfg *importer.Config) {
 			cfg.TransferHooks = importer.TransferHooks{
@@ -1896,6 +1891,12 @@ func TestMoviePostCommitCleanupFailureRemainsActionableAcrossRetries(t *testing.
 						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
 					}
 					return os.Rename(oldpath, newpath)
+				},
+				Remove: func(path string) error {
+					if blockUnlink && filepath.Base(path) == filepath.Base(srcFile) {
+						return unlinkErr
+					}
+					return os.Remove(path)
 				},
 			}
 		})
@@ -1912,34 +1913,32 @@ func TestMoviePostCommitCleanupFailureRemainsActionableAcrossRetries(t *testing.
 
 		// Attempt 1: DB commits, source removal fails -> ImportBlocked + error.
 		res1, err1 := impEXDEV.ImportDownload(ctx, req)
-		if err1 == nil {
-			t.Fatalf("attempt 1: expected source cleanup error")
+		if !errors.Is(err1, unlinkErr) {
+			t.Fatalf("attempt 1: expected injected source cleanup error, got %v", err1)
 		}
 		if res1 == nil || res1.TrackedDownload == nil || res1.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
 			t.Fatalf("attempt 1: expected TrackedDownloadStateImportBlocked, got %+v", res1)
 		}
 
-		// Attempt 2 while source dir is STILL read-only: must NOT silently succeed.
+		// Attempt 2 with unlink still blocked must report the same failure.
 		req.TrackedDownload = res1.TrackedDownload
 		res2, err2 := impEXDEV.ImportDownload(ctx, req)
-		if err2 == nil {
-			t.Fatalf("attempt 2: expected retry to keep failing while source file cannot be removed")
+		if !errors.Is(err2, unlinkErr) {
+			t.Fatalf("attempt 2: expected injected source cleanup error, got %v", err2)
 		}
 		if res2 == nil || res2.TrackedDownload == nil || res2.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
 			t.Fatalf("attempt 2: expected TrackedDownloadStateImportBlocked, got %+v", res2)
 		}
 		if _, serr := os.Stat(srcFile); serr != nil {
-			t.Fatalf("attempt 2: expected source file still present while read-only: %v", serr)
+			t.Fatalf("attempt 2: expected source file still present while unlink is blocked: %v", serr)
 		}
 
-		// Fix directory permissions and retry Attempt 3: cleanup completes and marks Imported.
-		if err := os.Chmod(roDir, 0o755); err != nil {
-			t.Fatalf("chmod writable: %v", err)
-		}
+		// Attempt 3: allow the unlink so cleanup completes and marks Imported.
+		blockUnlink = false
 		req.TrackedDownload = res2.TrackedDownload
 		res3, err3 := impEXDEV.ImportDownload(ctx, req)
 		if err3 != nil {
-			t.Fatalf("attempt 3: expected retry after fixing permissions to succeed, got: %v", err3)
+			t.Fatalf("attempt 3: expected retry after allowing unlink to succeed, got: %v", err3)
 		}
 		if !res3.AlreadyImported {
 			t.Fatalf("attempt 3: expected AlreadyImported=true")
@@ -2803,7 +2802,10 @@ func TestMovieRecycleBinCrossDeviceDoesNotDuplicateOnUnlinkFailure(t *testing.T)
 				return os.Rename(oldpath, newpath)
 			},
 			Remove: func(path string) error {
-				if failUnlink && filepath.Clean(path) == filepath.Clean(resOld.DestinationPath) {
+				if filepath.Clean(path) == filepath.Clean(resOld.DestinationPath) {
+					t.Fatalf("recycle tried to unlink the public source name %q", path)
+				}
+				if failUnlink && filepath.Base(path) == filepath.Base(resOld.DestinationPath) {
 					return &os.PathError{Op: "remove", Path: path, Err: os.ErrPermission}
 				}
 				return os.Remove(path)
@@ -2835,8 +2837,8 @@ func TestMovieRecycleBinCrossDeviceDoesNotDuplicateOnUnlinkFailure(t *testing.T)
 			t.Fatalf("retry %d: expected injected unlink failure", attempt+1)
 		}
 		var pathErr *os.PathError
-		if !errors.As(errRetry, &pathErr) || pathErr.Op != "remove" || filepath.Clean(pathErr.Path) != filepath.Clean(resOld.DestinationPath) || !errors.Is(errRetry, os.ErrPermission) {
-			t.Fatalf("retry %d: expected remove permission PathError for %q, got %v", attempt+1, resOld.DestinationPath, errRetry)
+		if !errors.As(errRetry, &pathErr) || pathErr.Op != "remove" || filepath.Base(pathErr.Path) != filepath.Base(resOld.DestinationPath) || !errors.Is(errRetry, os.ErrPermission) {
+			t.Fatalf("retry %d: expected remove permission error for held %q, got %v", attempt+1, resOld.DestinationPath, errRetry)
 		}
 		upgradeReq.TrackedDownload = resRetry.TrackedDownload
 		if gotCount := countRegularFiles(env.recycleDir); gotCount != 0 {
