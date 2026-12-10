@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,10 @@ func TestAbortCommandImmediatelyAfterClaimRaceFree(t *testing.T) {
 
 	claimedCh := make(chan int64, 1)
 	releaseClaimCh := make(chan struct{})
+	var releaseClaimOnce sync.Once
+	releaseClaim := func() {
+		releaseClaimOnce.Do(func() { close(releaseClaimCh) })
+	}
 	var handlerRan atomic.Bool
 
 	runner.onAfterClaim = func(cmdID int64) {
@@ -53,6 +58,8 @@ func TestAbortCommandImmediatelyAfterClaimRaceFree(t *testing.T) {
 		t.Fatalf("runner.Start: %v", err)
 	}
 	defer runner.Stop()
+	// Registered after runner.Stop so LIFO guarantees releaseClaim runs before Stop waits on workers.
+	defer releaseClaim()
 
 	cmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
 		Name:             "SlowAbortable",
@@ -71,18 +78,15 @@ func TestAbortCommandImmediatelyAfterClaimRaceFree(t *testing.T) {
 			t.Fatalf("claimed command ID = %d, want %d", gotID, cmd.ID)
 		}
 	case <-time.After(2 * time.Second):
-		close(releaseClaimCh)
 		t.Fatalf("timed out waiting for worker to claim command")
 	}
 
 	// Confirm the row is visibly 'started' in SQLite before calling AbortCommand.
 	mid, err := runner.GetCommand(ctx, cmd.ID)
 	if err != nil {
-		close(releaseClaimCh)
 		t.Fatalf("GetCommand after claim: %v", err)
 	}
 	if mid.Status != domain.CommandStatusStarted {
-		close(releaseClaimCh)
 		t.Fatalf("command status after claim = %q, want started", mid.Status)
 	}
 
@@ -96,26 +100,37 @@ func TestAbortCommandImmediatelyAfterClaimRaceFree(t *testing.T) {
 		abortCh <- abortResult{cmd: aborted, err: aerr}
 	}()
 
-	// Wait until AbortCommand has marked the active entry aborted (and canceled its context),
-	// then release the worker into executeClaimedCommand.
+	// Wait until AbortCommand has BOTH marked the active entry aborted AND canceled its context
+	// before releasing the worker into executeClaimedCommand.
 	waitDeadline := time.After(2 * time.Second)
+	var observedCtxErr error
 	for {
 		runner.activeMu.Lock()
 		ent := runner.active[cmd.ID]
-		isAborted := ent != nil && ent.aborted.Load()
+		var (
+			isAborted bool
+			ctxErr    error
+		)
+		if ent != nil {
+			isAborted = ent.aborted.Load()
+			ctxErr = ent.ctx.Err()
+		}
 		runner.activeMu.Unlock()
-		if isAborted {
+		if isAborted && ctxErr != nil {
+			observedCtxErr = ctxErr
 			break
 		}
 		select {
 		case <-waitDeadline:
-			close(releaseClaimCh)
-			t.Fatalf("timed out waiting for AbortCommand to mark active entry aborted")
+			t.Fatalf("timed out waiting for AbortCommand to mark active entry aborted and cancel its context")
 		default:
 			time.Sleep(time.Millisecond)
 		}
 	}
-	close(releaseClaimCh)
+	if !errors.Is(observedCtxErr, context.Canceled) {
+		t.Fatalf("active entry ctx.Err() = %v, want context.Canceled before releasing worker", observedCtxErr)
+	}
+	releaseClaim()
 
 	select {
 	case res := <-abortCh:
@@ -258,15 +273,25 @@ func TestCommandRunnerExecutesQueuedCommandsConcurrently(t *testing.T) {
 	}
 }
 
-// Finding 11 (P1): Failed claim cleanup must only remove its own activeCommand pointer so
+// Failed claim cleanup in claimNextCommand must only remove its own activeCommand pointer so
 // a replacement claim by another worker keeps its cancellation handle intact.
 func TestFailedClaimCleanupRespectsActiveEntryOwnership(t *testing.T) {
 	ctx := context.Background()
 	st := openInternalTestStore(t)
 	runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
 
-	// Register a replacement active entry for command ID 42, then simulate an older entry
-	// finishing cleanup via executeClaimedCommand / pointer-guarded deletion.
+	runner.RegisterHandler("Noop", func(context.Context, domain.Command) (string, error) {
+		return "ok", nil
+	})
+	cmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:             "Noop",
+		DeduplicationKey: "failed-claim-ownership",
+		Trigger:          domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
 	newCtx, newCancel := context.WithCancel(ctx)
 	defer newCancel()
 	replacement := &activeCommand{
@@ -274,69 +299,237 @@ func TestFailedClaimCleanupRespectsActiveEntryOwnership(t *testing.T) {
 		cancel: newCancel,
 		done:   make(chan struct{}),
 	}
-	staleCtx, staleCancel := context.WithCancel(ctx)
-	stale := &activeCommand{
-		ctx:    staleCtx,
-		cancel: staleCancel,
-		done:   make(chan struct{}),
+
+	var stale *activeCommand
+	simErr := errors.New("simulated claim commit failure")
+	runner.onBeforeClaimCommit = func(cmdID int64) error {
+		if cmdID != cmd.ID {
+			t.Errorf("onBeforeClaimCommit cmdID = %d, want %d", cmdID, cmd.ID)
+		}
+		runner.activeMu.Lock()
+		stale = runner.active[cmdID]
+		runner.active[cmdID] = replacement
+		runner.activeMu.Unlock()
+		return simErr
 	}
-	stale.aborted.Store(true)
+
+	_, claimedEntry, claimed, err := runner.claimNextCommand(ctx)
+	if !errors.Is(err, simErr) {
+		t.Fatalf("claimNextCommand err = %v, want %v", err, simErr)
+	}
+	if claimed || claimedEntry != nil {
+		t.Fatalf("claimNextCommand returned claimed=%v entry=%v on rollback, want false/nil", claimed, claimedEntry)
+	}
+	if stale == nil {
+		t.Fatalf("expected claimNextCommand to register an activeCommand before commit")
+	}
 
 	runner.activeMu.Lock()
-	runner.active[42] = replacement
-	runner.activeMu.Unlock()
-
-	// Running executeClaimedCommand with the stale entry must NOT delete replacement from r.active[42].
-	runner.executeClaimedCommand(ctx, domain.Command{ID: 42, Name: "Noop"}, stale)
-
-	runner.activeMu.Lock()
-	got := runner.active[42]
+	got := runner.active[cmd.ID]
 	runner.activeMu.Unlock()
 	if got != replacement {
-		t.Fatalf("r.active[42] = %p, want replacement %p preserved", got, replacement)
+		t.Fatalf("r.active[%d] = %p, want replacement %p preserved", cmd.ID, got, replacement)
+	}
+	if !stale.rolledBack.Load() {
+		t.Fatalf("expected stale.rolledBack = true after failed claim")
 	}
 	select {
 	case <-stale.done:
 	default:
-		t.Fatalf("expected stale.done closed")
+		t.Fatalf("expected stale.done closed after failed claim")
 	}
 	if newCtx.Err() != nil {
 		t.Fatalf("replacement context unexpectedly canceled: %v", newCtx.Err())
 	}
+
+	stored, err := runner.GetCommand(ctx, cmd.ID)
+	if err != nil {
+		t.Fatalf("GetCommand: %v", err)
+	}
+	if stored.Status != domain.CommandStatusQueued {
+		t.Fatalf("persisted status after failed claim = %q, want queued", stored.Status)
+	}
 }
 
-func TestValidateCompletedTVUpgradeCandidatesRejectsOverlappingMissingEpisodes(t *testing.T) {
-	svc := &Service{}
-	series := domain.Series{ID: 1, QualityProfileID: 10}
-	tvState := tvDecisionState{
-		profiles: map[int64]domain.QualityProfile{
-			10: {
-				ID:             10,
-				UpgradeAllowed: true,
-				Cutoff:         domain.QualityWEBDL1080p.ID,
-				Items: []domain.QualityProfileItem{
-					{Quality: &domain.QualityHDTV720p, Allowed: true},
-					{Quality: &domain.QualityWEBDL1080p, Allowed: true},
-				},
+// Regression test for PR #6 finding: AbortCommand must retry cancellation when the active claim
+// it observed rolls back instead of returning a still-queued command.
+func TestAbortCommandRetriesWhenObservedClaimRollsBack(t *testing.T) {
+	ctx := context.Background()
+	st := openInternalTestStore(t)
+	runner := NewCommandRunner(st, NewEventBus(), WithWorkerCount(1))
+
+	runner.RegisterHandler("RollbackAbortCmd", func(context.Context, domain.Command) (string, error) {
+		return "ok", nil
+	})
+	cmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:             "RollbackAbortCmd",
+		DeduplicationKey: "abort-rollback-retry",
+		Trigger:          domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	beforeCommitCh := make(chan int64, 1)
+	releaseRollbackCh := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRollback := func() {
+		releaseOnce.Do(func() { close(releaseRollbackCh) })
+	}
+	defer releaseRollback()
+
+	simErr := errors.New("simulated tx commit failure")
+	runner.onBeforeClaimCommit = func(cmdID int64) error {
+		beforeCommitCh <- cmdID
+		<-releaseRollbackCh
+		return simErr
+	}
+
+	claimErrCh := make(chan error, 1)
+	go func() {
+		_, _, _, cerr := runner.claimNextCommand(ctx)
+		claimErrCh <- cerr
+	}()
+
+	select {
+	case gotID := <-beforeCommitCh:
+		if gotID != cmd.ID {
+			t.Fatalf("beforeCommit cmdID = %d, want %d", gotID, cmd.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for claimNextCommand pre-commit hook")
+	}
+
+	type abortRes struct {
+		cmd domain.Command
+		err error
+	}
+	abortCh := make(chan abortRes, 1)
+	go func() {
+		aborted, aerr := runner.AbortCommand(ctx, cmd.ID)
+		abortCh <- abortRes{cmd: aborted, err: aerr}
+	}()
+
+	// Wait until AbortCommand observes the uncommitted active entry and cancels it.
+	waitDeadline := time.After(2 * time.Second)
+	for {
+		runner.activeMu.Lock()
+		ent := runner.active[cmd.ID]
+		ready := ent != nil && ent.aborted.Load() && ent.ctx.Err() != nil
+		runner.activeMu.Unlock()
+		if ready {
+			break
+		}
+		select {
+		case <-waitDeadline:
+			t.Fatalf("timed out waiting for AbortCommand to observe uncommitted active entry")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Trigger claim rollback; AbortCommand must wake on entry.done, notice entry.rolledBack,
+	// and retry cancellation against the still-queued row.
+	releaseRollback()
+
+	select {
+	case cerr := <-claimErrCh:
+		if !errors.Is(cerr, simErr) {
+			t.Fatalf("claimNextCommand err = %v, want %v", cerr, simErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for claimNextCommand rollback")
+	}
+
+	select {
+	case res := <-abortCh:
+		if res.err != nil {
+			t.Fatalf("AbortCommand error: %v", res.err)
+		}
+		if res.cmd.Status != domain.CommandStatusAborted {
+			t.Fatalf("AbortCommand returned status %q, want aborted", res.cmd.Status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for AbortCommand to complete after rollback")
+	}
+
+	stored, err := runner.GetCommand(ctx, cmd.ID)
+	if err != nil {
+		t.Fatalf("GetCommand final: %v", err)
+	}
+	if stored.Status != domain.CommandStatusAborted {
+		t.Fatalf("persisted status = %q, want aborted", stored.Status)
+	}
+}
+
+// Regression test for PR #6 finding: updateTVStateAfterImport must maintain episodeFilesBySeries
+// so subsequent refreshSeriesTVState calls clean up stale per-file index entries.
+func TestUpdateTVStateAfterImportUpdatesSeriesFileIndex(t *testing.T) {
+	ctx := context.Background()
+	st := openInternalTestStore(t)
+	svc, err := NewService(ServiceConfig{Store: st})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	oldID := int64(10)
+	tvState := &tvDecisionState{
+		episodesBySeries: map[int64][]domain.Episode{
+			1: {
+				{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1, EpisodeFileID: &oldID},
+				{ID: 102, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 2},
 			},
 		},
-	}
-	ep1 := domain.Episode{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1}
-	candidates := []importer.EpisodeCandidateAssessment{
-		{
-			SourcePath:  "/downloads/A-Show.S01E01.1080p.WEB-DL.mkv",
-			Episodes:    []domain.Episode{ep1},
-			EpisodeFile: domain.EpisodeFile{Quality: domain.QualityModel{Quality: domain.QualityWEBDL1080p}},
+		episodesByID: map[int64]domain.Episode{
+			101: {ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1, EpisodeFileID: &oldID},
+			102: {ID: 102, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 2},
 		},
-		{
-			SourcePath:  "/downloads/Z-Show.S01E01.720p.HDTV.mkv",
-			Episodes:    []domain.Episode{ep1},
-			EpisodeFile: domain.EpisodeFile{Quality: domain.QualityModel{Quality: domain.QualityHDTV720p}},
+		episodeFilesByID: map[int64]domain.EpisodeFile{
+			10: {ID: 10, SeriesID: 1, Path: "/tv/Show/S01E01-old.mkv"},
+		},
+		episodesByFileID: map[int64][]domain.Episode{
+			10: {{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1, EpisodeFileID: &oldID}},
+		},
+		episodeFilesBySeries: map[int64][]domain.EpisodeFile{
+			1: {{ID: 10, SeriesID: 1, Path: "/tv/Show/S01E01-old.mkv"}},
 		},
 	}
 
-	err := svc.validateCompletedTVUpgradeCandidates(series, tvState, "Show.S01E01", tvMediaManagementSettings{}, candidates)
-	if !errors.Is(err, importer.ErrAmbiguousEpisodeCandidates) {
-		t.Fatalf("validateCompletedTVUpgradeCandidates overlapping missing episodes error = %v, want ErrAmbiguousEpisodeCandidates", err)
+	updateTVStateAfterImport(tvState, 1, &importer.ImportEpisodeResult{
+		ImportedFiles: []importer.ImportedEpisodeFile{
+			{
+				EpisodeFile:   domain.EpisodeFile{ID: 20, SeriesID: 1, Path: "/tv/Show/S01E01-new.mkv"},
+				Episodes:      []domain.Episode{{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1}},
+				ReplacedFiles: []domain.EpisodeFile{{ID: 10, SeriesID: 1}},
+			},
+			{
+				EpisodeFile: domain.EpisodeFile{ID: 21, SeriesID: 1, Path: "/tv/Show/S01E02.mkv"},
+				Episodes:    []domain.Episode{{ID: 102, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 2}},
+			},
+		},
+	})
+
+	seriesFiles := tvState.episodeFilesBySeries[1]
+	if len(seriesFiles) != 2 {
+		t.Fatalf("episodeFilesBySeries[1] len = %d, want 2 (%+v)", len(seriesFiles), seriesFiles)
+	}
+	gotIDs := map[int64]bool{}
+	for _, ef := range seriesFiles {
+		gotIDs[ef.ID] = true
+	}
+	if gotIDs[10] || !gotIDs[20] || !gotIDs[21] {
+		t.Fatalf("episodeFilesBySeries[1] IDs = %v, want {20, 21} without replaced 10", gotIDs)
+	}
+
+	// Reloading series 1 from the empty DB must purge newly added files 20 & 21 from
+	// episodeFilesByID and episodesByFileID using episodeFilesBySeries[1].
+	if err := svc.refreshSeriesTVState(ctx, tvState, 1); err != nil {
+		t.Fatalf("refreshSeriesTVState: %v", err)
+	}
+	if len(tvState.episodeFilesByID) != 0 {
+		t.Fatalf("expected episodeFilesByID purged after refresh, got %+v", tvState.episodeFilesByID)
+	}
+	if len(tvState.episodesByFileID) != 0 {
+		t.Fatalf("expected episodesByFileID purged after refresh, got %+v", tvState.episodesByFileID)
 	}
 }

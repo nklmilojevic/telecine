@@ -487,10 +487,35 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	tvState, err := s.loadTVDecisionState(ctx, nil, nil)
+	seriesByID, seriesList, err := s.loadAllSeries(ctx)
 	if err != nil {
 		return
 	}
+	tvState := tvDecisionState{
+		series:           seriesList,
+		seriesByID:       seriesByID,
+		episodesBySeries: make(map[int64][]domain.Episode),
+		episodesByID:     make(map[int64]domain.Episode),
+	}
+	loadedSeriesEpisodes := make(map[int64]bool)
+	ensureSeriesEpisodes := func(seriesID int64) {
+		if seriesID <= 0 || loadedSeriesEpisodes[seriesID] {
+			return
+		}
+		loadedSeriesEpisodes[seriesID] = true
+		epRows, eerr := s.store.ReadQueries().ListEpisodesBySeries(ctx, seriesID)
+		if eerr != nil {
+			return
+		}
+		eps := make([]domain.Episode, 0, len(epRows))
+		for _, er := range epRows {
+			ep := episodeFromSQLC(er)
+			eps = append(eps, ep)
+			tvState.episodesByID[ep.ID] = ep
+		}
+		tvState.episodesBySeries[seriesID] = eps
+	}
+
 	historyRecords, err := s.loadHistoryRecords(ctx)
 	if err != nil {
 		return
@@ -530,9 +555,19 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				for _, hr := range dlRecords {
 					baseHistory = append(baseHistory, hr.HistoryEvent)
 				}
+				if existing, ok := s.tracked.GetEntry(clientCfg.ID, item.DownloadID); !ok || existing.mediaType != domain.MediaTypeSeries || existing.seriesID <= 0 {
+					if sid := resolveTVSeriesIDForDownload(item, tvState, dlRecords); sid > 0 {
+						ensureSeriesEpisodes(sid)
+					}
+				} else if hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
+					ensureSeriesEpisodes(existing.seriesID)
+				}
 				td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(clientCfg.ID, item, tvState, dlRecords, now)
+				if seriesID > 0 && hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
+					ensureSeriesEpisodes(seriesID)
+				}
 				prevSnap := snapshotTrackedChange(td)
-				if hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
+				if td.State == domain.TrackedDownloadStateImported || isTVDownloadFullyImported(item, seriesID, tvState, dlRecords) {
 					fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
 					td.SizeLeft = 0
 					td.TimeLeft = nil

@@ -409,6 +409,10 @@ func (s *trackedDownloadStore) ToQueuedEpisodeReleases(seriesByID map[int64]doma
 }
 
 func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.DownloadItem, now time.Time) {
+	syncTrackedDownloadFromItemWithOptions(td, item, now, true)
+}
+
+func syncTrackedDownloadFromItemWithOptions(td *domain.TrackedDownload, item download.DownloadItem, now time.Time, allowTerminalFailure bool) {
 	if td == nil {
 		return
 	}
@@ -486,7 +490,7 @@ func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.Downl
 			_ = td.Transition(domain.TrackedDownloadStateImportPending)
 		}
 	case download.ItemStatusFailed:
-		if td.State != domain.TrackedDownloadStateFailed && !td.State.IsTerminal() {
+		if allowTerminalFailure && td.State != domain.TrackedDownloadStateFailed && !td.State.IsTerminal() {
 			_ = td.Transition(domain.TrackedDownloadStateFailed)
 		}
 		msg := strings.TrimSpace(item.Message)
@@ -498,8 +502,9 @@ func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.Downl
 }
 
 // syncTrackedDownloadProgressFromItem updates live transfer progress and client status during
-// lightweight HTTP queue refreshes without running disk imports or clobbering ImportBlocked
-// state/messages on already-completed items.
+// lightweight HTTP queue refreshes without running disk imports, clobbering ImportBlocked
+// state/messages on already-completed items, or performing terminal failure transitions
+// (which belong to the full poll so blocklisting, history, removal, and retries run).
 func syncTrackedDownloadProgressFromItem(td *domain.TrackedDownload, item download.DownloadItem, now time.Time) {
 	if td == nil {
 		return
@@ -516,7 +521,7 @@ func syncTrackedDownloadProgressFromItem(td *domain.TrackedDownload, item downlo
 		td.UpdatedAt = now.UTC()
 		return
 	}
-	syncTrackedDownloadFromItem(td, item, now)
+	syncTrackedDownloadFromItemWithOptions(td, item, now, false)
 }
 
 func fastForwardTrackedState(td *domain.TrackedDownload, target domain.TrackedDownloadState, now time.Time) {

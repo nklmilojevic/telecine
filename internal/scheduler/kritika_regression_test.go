@@ -1334,12 +1334,16 @@ func TestMovieRSSAndSearchFallbackToAlternateIndexerOnGrabFailure(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewService 2: %v", err)
 	}
+	primaryBeforeSearch := primaryDownloads.Load()
 	grabbed, err := svc2.SearchMovies(ctx, []int64{movieRow.ID}, true)
 	if err != nil {
 		t.Fatalf("SearchMovies: %v", err)
 	}
 	if grabbed != 1 {
 		t.Fatalf("SearchMovies grabbed = %d, want 1 via backup indexer", grabbed)
+	}
+	if primaryDownloads.Load() <= primaryBeforeSearch {
+		t.Fatalf("expected SearchMovies to try primary indexer before backup fallback: primary before=%d after=%d", primaryBeforeSearch, primaryDownloads.Load())
 	}
 	if backupDownloads.Load() != 2 {
 		t.Fatalf("expected backup download count = 2 after SearchMovies, got %d", backupDownloads.Load())
@@ -1460,7 +1464,7 @@ func TestTVRecycleBinExplicitEmptyOverridesGlobalWhileAbsentInheritsGlobal(t *te
 	}
 
 	st := openTestStore(t, tmp)
-	seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	_, _, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	nowStr := now.Format(time.RFC3339)
 
@@ -1525,8 +1529,39 @@ func TestTVRecycleBinExplicitEmptyOverridesGlobalWhileAbsentInheritsGlobal(t *te
 	if _, err := svc.DownloadedEpisodesScan(ctx, ep2V1, 0); err != nil {
 		t.Fatalf("import ep2V1: %v", err)
 	}
+	ep2Before, err := st.ReadQueries().GetEpisode(ctx, epRows[1].ID)
+	if err != nil || !ep2Before.EpisodeFileID.Valid {
+		t.Fatalf("expected E02 imported before upgrade: row=%+v err=%v", ep2Before, err)
+	}
+	ef2Before, err := st.ReadQueries().GetEpisodeFile(ctx, ep2Before.EpisodeFileID.Int64)
+	if err != nil {
+		t.Fatalf("GetEpisodeFile E02 before: %v", err)
+	}
+	if !strings.Contains(ef2Before.QualityJson, "WEBDL-720p") {
+		t.Fatalf("expected E02 initial quality WEBDL-720p, got %s", ef2Before.QualityJson)
+	}
 	if _, err := svc.DownloadedEpisodesScan(ctx, ep2V2, 0); err != nil {
 		t.Fatalf("upgrade ep2V2: %v", err)
+	}
+	ep2After, err := st.ReadQueries().GetEpisode(ctx, epRows[1].ID)
+	if err != nil || !ep2After.EpisodeFileID.Valid {
+		t.Fatalf("expected E02 linked after upgrade: row=%+v err=%v", ep2After, err)
+	}
+	if ep2After.EpisodeFileID.Int64 == ep2Before.EpisodeFileID.Int64 {
+		t.Fatalf("expected E02 episode file ID to change after upgrade (stayed %d)", ep2After.EpisodeFileID.Int64)
+	}
+	ef2After, err := st.ReadQueries().GetEpisodeFile(ctx, ep2After.EpisodeFileID.Int64)
+	if err != nil {
+		t.Fatalf("GetEpisodeFile E02 after: %v", err)
+	}
+	if !strings.Contains(ef2After.QualityJson, "Bluray-1080p") {
+		t.Fatalf("expected E02 upgraded quality Bluray-1080p, got %s", ef2After.QualityJson)
+	}
+	if _, statErr := os.Stat(ef2Before.Path); !os.IsNotExist(statErr) {
+		t.Fatalf("expected replaced E02 file %q deleted from disk, stat err=%v", ef2Before.Path, statErr)
+	}
+	if _, statErr := os.Stat(ef2After.Path); statErr != nil {
+		t.Fatalf("expected upgraded E02 file %q present on disk: %v", ef2After.Path, statErr)
 	}
 	if got := countFilesRecursive(t, globalRecycle); got != 1 {
 		t.Fatalf("explicit empty tv recycleBin should disable recycling: globalRecycle count = %d, want 1", got)
@@ -1636,14 +1671,17 @@ func TestTVExternalUpgradeEvaluatesActualEpisodeFilesAndRejectsMultiEpisodePackE
 		t.Fatal(err)
 	}
 
-	// Seed E01 with 1080p BluRay. E02 remains missing.
-	ep1High := filepath.Join(dlDir, "Severance.S01E01.1080p.BluRay.x264-HIGH.mkv")
-	seedFakeVideoFile(t, ep1High, "ep1-bluray", now.Add(-2*time.Minute))
-	if _, err := svc.DownloadedEpisodesScan(ctx, ep1High, 0); err != nil {
-		t.Fatalf("seed ep1High: %v", err)
+	// Seed E01 with 1080p WEB-DL (below the Bluray-1080p profile cutoff) so the advertised
+	// 1080p BluRay client title would qualify as an upgrade while the actual 720p WEB-DL file
+	// on disk is a downgrade. E02 remains missing.
+	ep1Existing := filepath.Join(dlDir, "Severance.S01E01.1080p.WEB-DL.x264-EXISTING.mkv")
+	seedFakeVideoFile(t, ep1Existing, "ep1-webdl-1080p", now.Add(-2*time.Minute))
+	if _, err := svc.DownloadedEpisodesScan(ctx, ep1Existing, 0); err != nil {
+		t.Fatalf("seed ep1Existing: %v", err)
 	}
 
-	// Case 1 (#17): Client title claims 1080p BluRay, actual filename is 720p WEB-DL.
+	// Case 1 (#17): Client title advertises 1080p BluRay (an upgrade over WEBDL-1080p),
+	// while the actual filename inside is 720p WEB-DL (a downgrade).
 	misleadingDir := filepath.Join(dlDir, "Severance.S01E01.1080p.BluRay.x264-FAKE")
 	actualLowFile := filepath.Join(misleadingDir, "Severance.S01E01.720p.WEB-DL.x264-ACTUAL.mkv")
 	seedFakeVideoFile(t, actualLowFile, "actual-720p", now.Add(-2*time.Minute))
@@ -1685,8 +1723,8 @@ func TestTVExternalUpgradeEvaluatesActualEpisodeFilesAndRejectsMultiEpisodePackE
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(efRows) != 1 || !strings.Contains(efRows[0].QualityJson, "Bluray-1080p") {
-		t.Fatalf("expected original Bluray-1080p untouched, got %+v", efRows)
+	if len(efRows) != 1 || !strings.Contains(efRows[0].QualityJson, "WEBDL-1080p") {
+		t.Fatalf("expected original WEBDL-1080p untouched, got %+v", efRows)
 	}
 }
 
@@ -1842,9 +1880,13 @@ func TestTVFreeSpaceLimitRejectsInsufficientSpaceAndHonorsZeroReserve(t *testing
 		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
 	}
 
-	// 1. Available space (10 MiB) < release size (50 MiB): must be rejected by EpisodeFreeSpaceSpecification.
-	var availBytes atomic.Int64
-	availBytes.Store(10 * 1024 * 1024)
+	// Hold available space constant at 60 MiB (< 50 MiB release + 100 MiB default reserve,
+	// >= 50 MiB release + 0 MiB reserve) and verify the probe targets seriesRow.Path.
+	const constantAvailBytes = int64(60 * 1024 * 1024)
+	var (
+		probedMu    sync.Mutex
+		probedPaths []string
+	)
 	svc, err := scheduler.NewService(
 		scheduler.ServiceConfig{
 			Store: st,
@@ -1854,23 +1896,39 @@ func TestTVFreeSpaceLimitRejectsInsufficientSpaceAndHonorsZeroReserve(t *testing
 			RootFolders: []string{tvRoot},
 			Clock:       func() time.Time { return now },
 		},
-		scheduler.WithFreeSpaceProvider(func(_ string) (int64, error) {
-			return availBytes.Load(), nil
+		scheduler.WithFreeSpaceProvider(func(path string) (int64, error) {
+			probedMu.Lock()
+			probedPaths = append(probedPaths, path)
+			probedMu.Unlock()
+			return constantAvailBytes, nil
 		}),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	// 1. Default 100 MiB reserve with 60 MiB available for a 50 MiB release: remaining (10 MiB) < 100 MiB -> rejected.
 	grabbed, err := svc.SearchSeries(ctx, seriesRow.ID, true)
 	if err != nil {
-		t.Fatalf("SearchSeries low space: %v", err)
+		t.Fatalf("SearchSeries default reserve: %v", err)
 	}
 	if grabbed != 0 {
-		t.Fatalf("expected 0 grabs when available space (10 MiB) < release size (50 MiB), got %d", grabbed)
+		t.Fatalf("expected 0 grabs with default 100 MiB reserve and 60 MiB free for 50 MiB release, got %d", grabbed)
+	}
+	probedMu.Lock()
+	gotPaths := append([]string(nil), probedPaths...)
+	probedMu.Unlock()
+	wantSeriesPath := filepath.Clean(seriesRow.Path)
+	if len(gotPaths) == 0 {
+		t.Fatalf("expected free-space provider to be invoked for series %q", wantSeriesPath)
+	}
+	for _, p := range gotPaths {
+		if p != wantSeriesPath {
+			t.Fatalf("free-space probe path = %q, want selected series path %q", p, wantSeriesPath)
+		}
 	}
 
-	// 2. Explicit zero reserve (minimumFreeSpaceWhenImporting=0) with 60 MiB available (< default 100 MiB reserve)
+	// 2. Explicit zero reserve (minimumFreeSpaceWhenImporting=0) with available space STILL 60 MiB
 	// must approve the 50 MiB release because remaining (10 MiB) >= 0.
 	tvZeroReserve, _ := json.Marshal(map[string]any{
 		"skipFreeSpaceCheckWhenImporting": false,
@@ -1883,14 +1941,13 @@ func TestTVFreeSpaceLimitRejectsInsufficientSpaceAndHonorsZeroReserve(t *testing
 	}); err != nil {
 		t.Fatal(err)
 	}
-	availBytes.Store(60 * 1024 * 1024)
 
 	grabbedZero, err := svc.SearchSeries(ctx, seriesRow.ID, true)
 	if err != nil {
 		t.Fatalf("SearchSeries zero reserve: %v", err)
 	}
 	if grabbedZero != 1 {
-		t.Fatalf("expected 1 grab with explicit zero reserve and 60 MiB free for 50 MiB release, got %d (reason=%s)", grabbedZero, decision.RejectionMinimumFreeSpace)
+		t.Fatalf("expected 1 grab with explicit zero reserve and constant 60 MiB free for 50 MiB release, got %d (reason=%s)", grabbedZero, decision.RejectionMinimumFreeSpace)
 	}
 }
 

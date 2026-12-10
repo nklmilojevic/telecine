@@ -147,10 +147,11 @@ type EnqueueCommandRequest struct {
 type CommandHandler func(ctx context.Context, cmd domain.Command) (string, error)
 
 type activeCommand struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	aborted atomic.Bool
-	done    chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	aborted    atomic.Bool
+	rolledBack atomic.Bool
+	done       chan struct{}
 }
 
 // CommandRunnerOption configures a CommandRunner.
@@ -195,8 +196,9 @@ type CommandRunner struct {
 	wakeCh      chan struct{}
 
 	// Unexported test hooks for deterministic worker/claim boundary synchronization.
-	onWorkerIdle func(workerID int)
-	onAfterClaim func(cmdID int64)
+	onWorkerIdle        func(workerID int)
+	onAfterClaim        func(cmdID int64)
+	onBeforeClaimCommit func(cmdID int64) error
 }
 
 // NewCommandRunner constructs a CommandRunner backed by st and optional EventBus.
@@ -539,6 +541,36 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 			return fmt.Errorf("check active command deduplication: %w", gerr)
 		}
 
+		// For path-targeted scan commands, also check active commands by actual scan target
+		// so differing downloadClientIds or custom deduplication keys cannot enqueue
+		// duplicate or conflicting transfer modes on the same path.
+		if isScan, incomingPath, _, _, serr := parseScanCommandTarget(name, bodyJSON); serr != nil {
+			return serr
+		} else if isScan && incomingPath != "" {
+			activeRows, lerr := q.ListActiveCommands(ctx)
+			if lerr != nil {
+				return fmt.Errorf("list active commands for scan target check: %w", lerr)
+			}
+			for _, row := range activeRows {
+				if strings.TrimSpace(row.Name) != name {
+					continue
+				}
+				conv, cerr := commandFromSQLC(row)
+				if cerr != nil {
+					return cerr
+				}
+				_, existingPath, _, _, perr := parseScanCommandTarget(conv.Name, conv.BodyJSON)
+				if perr != nil || existingPath == "" || existingPath != incomingPath {
+					continue
+				}
+				if conflictErr := checkScanImportModeConflict(name, conv, bodyJSON); conflictErr != nil {
+					return conflictErr
+				}
+				out = conv
+				return nil
+			}
+		}
+
 		cmd := domain.NewCommand(name, bodyJSON, dedupKey, trigger, req.Priority, now)
 		row, cerr := q.CreateCommand(ctx, sqlc.CreateCommandParams{
 			Name:             cmd.Name,
@@ -623,86 +655,107 @@ func (r *CommandRunner) AbortCommand(ctx context.Context, id int64) (domain.Comm
 		return domain.Command{}, errors.New("command runner requires store")
 	}
 
-	r.activeMu.Lock()
-	entry := r.active[id]
-	if entry != nil {
-		entry.aborted.Store(true)
-		entry.cancel()
-	}
-	r.activeMu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return domain.Command{}, err
+		}
 
-	if entry != nil {
-		select {
-		case <-entry.done:
-			return r.GetCommand(ctx, id)
-		case <-ctx.Done():
-			return domain.Command{}, ctx.Err()
-		}
-	}
-
-	var (
-		out     domain.Command
-		changed bool
-	)
-	now := r.nowFn().UTC()
-	err := r.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		row, gerr := q.GetCommand(ctx, id)
-		if gerr != nil {
-			if errors.Is(gerr, sql.ErrNoRows) {
-				return fmt.Errorf("%w: %d", ErrCommandNotFound, id)
-			}
-			return fmt.Errorf("get command %d: %w", id, gerr)
-		}
-		cmd, cerr := commandFromSQLC(row)
-		if cerr != nil {
-			return cerr
-		}
-		if cmd.Status.IsTerminal() {
-			return fmt.Errorf("%w: command %d is already %s", domain.ErrInvalidStateTransition, id, cmd.Status)
-		}
-		if cmd.Status == domain.CommandStatusStarted {
-			// A worker is transitioning it right now; check active map on return.
-			out = cmd
-			return nil
-		}
-		if err := cmd.Abort(now, "Command aborted"); err != nil {
-			return err
-		}
-		updated, uerr := updateCommandRow(ctx, q, cmd)
-		if uerr != nil {
-			return uerr
-		}
-		out = updated
-		changed = true
-		return nil
-	})
-	if err != nil {
-		return domain.Command{}, err
-	}
-
-	if !changed && out.Status == domain.CommandStatusStarted {
-		// Re-check in case worker registered between our first check and WithTx.
 		r.activeMu.Lock()
-		entry = r.active[id]
+		entry := r.active[id]
 		if entry != nil {
 			entry.aborted.Store(true)
 			entry.cancel()
 		}
 		r.activeMu.Unlock()
+
 		if entry != nil {
 			select {
 			case <-entry.done:
+				if entry.rolledBack.Load() {
+					// The observed claim rolled back before committing status='started';
+					// retry cancellation against SQLite or any replacement active claim.
+					continue
+				}
+				return r.GetCommand(ctx, id)
 			case <-ctx.Done():
 				return domain.Command{}, ctx.Err()
 			}
 		}
-		return r.GetCommand(ctx, id)
-	}
 
-	if changed {
-		r.publishCommandEvent(EventActionUpdated, out)
+		var (
+			out     domain.Command
+			changed bool
+		)
+		now := r.nowFn().UTC()
+		err := r.store.WithTx(ctx, func(q *sqlc.Queries) error {
+			row, gerr := q.GetCommand(ctx, id)
+			if gerr != nil {
+				if errors.Is(gerr, sql.ErrNoRows) {
+					return fmt.Errorf("%w: %d", ErrCommandNotFound, id)
+				}
+				return fmt.Errorf("get command %d: %w", id, gerr)
+			}
+			cmd, cerr := commandFromSQLC(row)
+			if cerr != nil {
+				return cerr
+			}
+			if cmd.Status.IsTerminal() {
+				return fmt.Errorf("%w: command %d is already %s", domain.ErrInvalidStateTransition, id, cmd.Status)
+			}
+			if cmd.Status == domain.CommandStatusStarted {
+				// A worker is transitioning it right now; check active map on return.
+				out = cmd
+				return nil
+			}
+			if err := cmd.Abort(now, "Command aborted"); err != nil {
+				return err
+			}
+			updated, uerr := updateCommandRow(ctx, q, cmd)
+			if uerr != nil {
+				return uerr
+			}
+			out = updated
+			changed = true
+			return nil
+		})
+		if err != nil {
+			return domain.Command{}, err
+		}
+
+		if !changed && out.Status == domain.CommandStatusStarted {
+			// Re-check in case worker registered between our first check and WithTx.
+			r.activeMu.Lock()
+			entry = r.active[id]
+			if entry != nil {
+				entry.aborted.Store(true)
+				entry.cancel()
+			}
+			r.activeMu.Unlock()
+			if entry != nil {
+				select {
+				case <-entry.done:
+					if entry.rolledBack.Load() {
+						continue
+					}
+				case <-ctx.Done():
+					return domain.Command{}, ctx.Err()
+				}
+			}
+			cmd, gerr := r.GetCommand(ctx, id)
+			if gerr != nil {
+				return domain.Command{}, gerr
+			}
+			if !cmd.Status.IsTerminal() {
+				continue
+			}
+			return cmd, nil
+		}
+
+		if changed {
+			r.publishCommandEvent(EventActionUpdated, out)
+		}
+		return out, nil
 	}
-	return out, nil
 }
 
 // BuildDeduplicationKey builds a deterministic deduplication key for command name and body JSON.
@@ -739,18 +792,15 @@ func BuildDeduplicationKey(name, bodyJSON string) (string, error) {
 			return "", err
 		}
 		return trimmedName + ":" + formatIDListKey(body.MovieIDs), nil
-	case CommandDownloadedMoviesScan:
-		var body DownloadedMoviesScanBody
-		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+	case CommandDownloadedMoviesScan, CommandDownloadedEpisodesScan:
+		_, cleanedPath, clientID, _, err := parseScanCommandTarget(trimmedName, bodyJSON)
+		if err != nil {
 			return "", err
 		}
-		p := strings.TrimSpace(body.Path)
-		if p != "" {
-			p = filepath.Clean(p)
-		} else {
-			p = "all"
+		if cleanedPath != "" {
+			return fmt.Sprintf("%s:path:%s", trimmedName, cleanedPath), nil
 		}
-		return fmt.Sprintf("%s:%d:%s", trimmedName, body.DownloadClientID, p), nil
+		return fmt.Sprintf("%s:%d:all", trimmedName, clientID), nil
 	case CommandSeriesSearch:
 		var body SeriesSearchBody
 		if err := decodeCommandBody(bodyJSON, &body); err != nil {
@@ -801,18 +851,6 @@ func BuildDeduplicationKey(name, bodyJSON string) (string, error) {
 			formatIDListKey(normalizeIDList(body.SeriesID, body.SeriesIDs)),
 			formatIDListKey(body.Files),
 		), nil
-	case CommandDownloadedEpisodesScan:
-		var body DownloadedEpisodesScanBody
-		if err := decodeCommandBody(bodyJSON, &body); err != nil {
-			return "", err
-		}
-		p := strings.TrimSpace(body.Path)
-		if p != "" {
-			p = filepath.Clean(p)
-		} else {
-			p = "all"
-		}
-		return fmt.Sprintf("%s:%d:%s", trimmedName, body.DownloadClientID, p), nil
 	case CommandRssSync, CommandRefreshMonitoredDownloads, CommandHousekeeping:
 		return trimmedName, nil
 	default:
@@ -942,12 +980,18 @@ func (r *CommandRunner) claimNextCommand(runnerCtx context.Context) (domain.Comm
 			claimed = updated
 			entry = ent
 			found = true
+			if r.onBeforeClaimCommit != nil {
+				if hookErr := r.onBeforeClaimCommit(updated.ID); hookErr != nil {
+					return hookErr
+				}
+			}
 			return nil
 		}
 		return nil
 	})
 	if err != nil {
 		if entry != nil {
+			entry.rolledBack.Store(true)
 			entry.cancel()
 			r.activeMu.Lock()
 			if r.active[claimed.ID] == entry {
@@ -1168,34 +1212,55 @@ func commandFromSQLC(row sqlc.Command) (domain.Command, error) {
 	}, nil
 }
 
-func checkScanImportModeConflict(name string, existing domain.Command, incomingBodyJSON string) error {
+func parseScanCommandTarget(name, bodyJSON string) (isScan bool, cleanedPath string, clientID int64, mode string, err error) {
 	switch strings.TrimSpace(name) {
 	case CommandDownloadedMoviesScan:
-		var prev, next DownloadedMoviesScanBody
-		if err := decodeCommandBody(existing.BodyJSON, &prev); err != nil {
-			return err
+		var body DownloadedMoviesScanBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return false, "", 0, "", err
 		}
-		if err := decodeCommandBody(incomingBodyJSON, &next); err != nil {
-			return err
+		p := strings.TrimSpace(body.Path)
+		if p != "" {
+			p = filepath.Clean(p)
 		}
-		prevMode := normalizeScanImportMode(prev.ImportMode)
-		nextMode := normalizeScanImportMode(next.ImportMode)
-		if prevMode != nextMode {
-			return fmt.Errorf("%w: active %s command %d uses importMode=%q, cannot enqueue importMode=%q for the same path", ErrCommandConflict, name, existing.ID, prevMode, nextMode)
-		}
+		return true, p, body.DownloadClientID, normalizeScanImportMode(body.ImportMode), nil
 	case CommandDownloadedEpisodesScan:
-		var prev, next DownloadedEpisodesScanBody
-		if err := decodeCommandBody(existing.BodyJSON, &prev); err != nil {
-			return err
+		var body DownloadedEpisodesScanBody
+		if err := decodeCommandBody(bodyJSON, &body); err != nil {
+			return false, "", 0, "", err
 		}
-		if err := decodeCommandBody(incomingBodyJSON, &next); err != nil {
-			return err
+		p := strings.TrimSpace(body.Path)
+		if p != "" {
+			p = filepath.Clean(p)
 		}
-		prevMode := normalizeScanImportMode(prev.ImportMode)
-		nextMode := normalizeScanImportMode(next.ImportMode)
-		if prevMode != nextMode {
-			return fmt.Errorf("%w: active %s command %d uses importMode=%q, cannot enqueue importMode=%q for the same path", ErrCommandConflict, name, existing.ID, prevMode, nextMode)
-		}
+		return true, p, body.DownloadClientID, normalizeScanImportMode(body.ImportMode), nil
+	default:
+		return false, "", 0, "", nil
+	}
+}
+
+func checkScanImportModeConflict(name string, existing domain.Command, incomingBodyJSON string) error {
+	trimmedName := strings.TrimSpace(name)
+	if strings.TrimSpace(existing.Name) != trimmedName {
+		return nil
+	}
+	isPrevScan, prevPath, _, prevMode, err := parseScanCommandTarget(existing.Name, existing.BodyJSON)
+	if err != nil {
+		return err
+	}
+	isNextScan, nextPath, _, nextMode, err := parseScanCommandTarget(trimmedName, incomingBodyJSON)
+	if err != nil {
+		return err
+	}
+	if !isPrevScan || !isNextScan {
+		return nil
+	}
+	// Only path-based scans use importMode; client-poll scans (empty path) ignore importMode.
+	if prevPath == "" || nextPath == "" || prevPath != nextPath {
+		return nil
+	}
+	if prevMode != nextMode {
+		return fmt.Errorf("%w: active %s command %d uses importMode=%q, cannot enqueue importMode=%q for the same path", ErrCommandConflict, trimmedName, existing.ID, prevMode, nextMode)
 	}
 	return nil
 }
