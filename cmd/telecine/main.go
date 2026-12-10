@@ -326,18 +326,21 @@ func seedDefaultQualityProfile(ctx context.Context, st *store.Store) error {
 		return fmt.Errorf("marshal default quality profile items: %w", err)
 	}
 
-	if _, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
-		Name:                  "HD-1080p",
-		UpgradeAllowed:        1,
-		Cutoff:                int64(domain.QualityBluray1080p.ID),
-		ItemsJson:             string(itemsJSON),
-		MinFormatScore:        0,
-		CutoffFormatScore:     0,
-		MinUpgradeFormatScore: 1,
-		FormatItemsJson:       "[]",
-		LanguageID:            int64(domain.LanguageOriginal.ID),
-	}); err != nil {
-		return fmt.Errorf("seed default quality profile: %w", err)
+	for _, mt := range []domain.MediaType{domain.MediaTypeMovie, domain.MediaTypeSeries} {
+		if _, err := st.WriteQueries().CreateQualityProfileWithMediaType(ctx, sqlc.CreateQualityProfileWithMediaTypeParams{
+			Name:                  "HD-1080p",
+			MediaType:             string(mt),
+			UpgradeAllowed:        1,
+			Cutoff:                int64(domain.QualityBluray1080p.ID),
+			ItemsJson:             string(itemsJSON),
+			MinFormatScore:        0,
+			CutoffFormatScore:     0,
+			MinUpgradeFormatScore: 1,
+			FormatItemsJson:       "[]",
+			LanguageID:            int64(domain.LanguageOriginal.ID),
+		}); err != nil {
+			return fmt.Errorf("seed default %s quality profile: %w", mt, err)
+		}
 	}
 	return nil
 }

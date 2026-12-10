@@ -76,12 +76,15 @@ func seedTRaSHCustomFormats(t *testing.T, st *store.Store) {
 		if err != nil {
 			t.Fatalf("marshal CF %s: %v", d.name, err)
 		}
-		if _, err := st.WriteQueries().CreateCustomFormat(ctx, sqlc.CreateCustomFormatParams{
-			Name:                            d.name,
-			IncludeCustomFormatWhenRenaming: 1,
-			SpecificationsJson:              string(raw),
-		}); err != nil {
-			t.Fatalf("CreateCustomFormat(%s): %v", d.name, err)
+		for _, mt := range []domain.MediaType{domain.MediaTypeMovie, domain.MediaTypeSeries} {
+			if _, err := st.WriteQueries().CreateCustomFormatWithMediaType(ctx, sqlc.CreateCustomFormatWithMediaTypeParams{
+				Name:                            d.name,
+				MediaType:                       string(mt),
+				IncludeCustomFormatWhenRenaming: 1,
+				SpecificationsJson:              string(raw),
+			}); err != nil {
+				t.Fatalf("CreateCustomFormat(%s, %s): %v", d.name, mt, err)
+			}
 		}
 	}
 }

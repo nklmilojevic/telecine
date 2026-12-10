@@ -48,14 +48,36 @@ INSERT INTO quality_profiles (
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *;
 
+-- name: CreateQualityProfileWithMediaType :one
+INSERT INTO quality_profiles (
+    name, media_type, upgrade_allowed, cutoff, items_json,
+    min_format_score, cutoff_format_score, min_upgrade_format_score,
+    format_items_json, language_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING *;
+
+-- name: InsertQualityProfileWithIDAndMediaType :one
+INSERT INTO quality_profiles (
+    id, name, media_type, upgrade_allowed, cutoff, items_json,
+    min_format_score, cutoff_format_score, min_upgrade_format_score,
+    format_items_json, language_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING *;
+
 -- name: GetQualityProfile :one
 SELECT * FROM quality_profiles WHERE id = ?;
 
 -- name: GetQualityProfileByName :one
-SELECT * FROM quality_profiles WHERE name = ?;
+SELECT * FROM quality_profiles WHERE name = ? LIMIT 1;
+
+-- name: GetQualityProfileByNameAndMediaType :one
+SELECT * FROM quality_profiles WHERE name = ? AND media_type = ?;
 
 -- name: ListQualityProfiles :many
 SELECT * FROM quality_profiles ORDER BY id;
+
+-- name: ListQualityProfilesByMediaType :many
+SELECT * FROM quality_profiles WHERE media_type = ? ORDER BY id;
 
 -- name: UpdateQualityProfile :one
 UPDATE quality_profiles
@@ -78,14 +100,30 @@ INSERT INTO custom_formats (id, name, include_custom_format_when_renaming, speci
 VALUES (?, ?, ?, ?)
 RETURNING *;
 
+-- name: CreateCustomFormatWithMediaType :one
+INSERT INTO custom_formats (name, media_type, include_custom_format_when_renaming, specifications_json)
+VALUES (?, ?, ?, ?)
+RETURNING *;
+
+-- name: InsertCustomFormatWithIDAndMediaType :one
+INSERT INTO custom_formats (id, name, media_type, include_custom_format_when_renaming, specifications_json)
+VALUES (?, ?, ?, ?, ?)
+RETURNING *;
+
 -- name: GetCustomFormat :one
 SELECT * FROM custom_formats WHERE id = ?;
 
 -- name: GetCustomFormatByName :one
-SELECT * FROM custom_formats WHERE name = ?;
+SELECT * FROM custom_formats WHERE name = ? LIMIT 1;
+
+-- name: GetCustomFormatByNameAndMediaType :one
+SELECT * FROM custom_formats WHERE name = ? AND media_type = ?;
 
 -- name: ListCustomFormats :many
 SELECT * FROM custom_formats ORDER BY id;
+
+-- name: ListCustomFormatsByMediaType :many
+SELECT * FROM custom_formats WHERE media_type = ? ORDER BY id;
 
 -- name: UpdateCustomFormat :one
 UPDATE custom_formats

@@ -578,8 +578,12 @@ func TestSonarrMigrationMultipartLiveAndPreserveAPIKey(t *testing.T) {
 	newReq.Header.Set("X-Api-Key", sonarrKey)
 	newRec := httptest.NewRecorder()
 	srv.ServeHTTP(newRec, newReq)
-	if newRec.Code != http.StatusOK || !strings.Contains(newRec.Body.String(), `"WEB-1080p"`) {
+	if newRec.Code != http.StatusOK {
 		t.Fatalf("new key status = %d, body=%s", newRec.Code, newRec.Body.String())
+	}
+	tvProfiles, err := srv.store.ReadQueries().ListQualityProfilesByMediaType(context.Background(), "series")
+	if err != nil || len(tvProfiles) == 0 || tvProfiles[0].Name != "WEB-1080p" {
+		t.Fatalf("expected series-scoped WEB-1080p profile after Sonarr import, got %+v (err=%v)", tvProfiles, err)
 	}
 
 	// Live API multipart form (fromUrl + fromApiKey) like web UI sends.

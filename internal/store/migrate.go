@@ -43,16 +43,38 @@ func Migrate(ctx context.Context, writer *sql.DB) error {
 		return err
 	}
 
+	var pending []string
 	for _, name := range files {
-		if applied[name] {
-			continue
+		if !applied[name] {
+			pending = append(pending, name)
 		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	// Borrow a dedicated connection so PRAGMA foreign_keys can be toggled cleanly
+	// around table-rebuild migrations (SQLite ignores foreign_keys changes inside a tx).
+	conn, err := writer.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("disable foreign_keys for migration: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+	}()
+
+	for _, name := range pending {
 		sqlBytes, err := fs.ReadFile(migrationsFS, "migrations/"+name)
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}
 
-		tx, err := writer.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin migration %s: %w", name, err)
 		}
@@ -60,6 +82,10 @@ func Migrate(ctx context.Context, writer *sql.DB) error {
 		if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("execute migration %s: %w", name, err)
+		}
+		if err := verifyForeignKeyIntegrity(ctx, tx, name); err != nil {
+			_ = tx.Rollback()
+			return err
 		}
 		if _, err := tx.ExecContext(
 			ctx,
@@ -75,7 +101,25 @@ func Migrate(ctx context.Context, writer *sql.DB) error {
 		}
 	}
 
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		return fmt.Errorf("re-enable foreign_keys after migration: %w", err)
+	}
 	return nil
+}
+
+func verifyForeignKeyIntegrity(ctx context.Context, tx *sql.Tx, migrationName string) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("foreign_key_check after %s: %w", migrationName, err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		var tbl, parent string
+		var rowID, fkid sql.NullInt64
+		_ = rows.Scan(&tbl, &rowID, &parent, &fkid)
+		return fmt.Errorf("foreign_key_check failed after %s: table=%s rowid=%v parent=%s", migrationName, tbl, rowID.Int64, parent)
+	}
+	return rows.Err()
 }
 
 func loadAppliedMigrations(ctx context.Context, db *sql.DB) (map[string]bool, error) {

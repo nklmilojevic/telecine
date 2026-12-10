@@ -291,7 +291,7 @@ func (s *Server) handleGetLanguage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) loadCustomFormatsList(ctx context.Context) ([]domain.CustomFormat, error) {
-	rows, err := s.store.ReadQueries().ListCustomFormats(ctx)
+	rows, err := s.store.ReadQueries().ListCustomFormatsByMediaType(ctx, string(domain.MediaTypeSeries))
 	if err != nil {
 		return nil, fmt.Errorf("list custom formats: %w", err)
 	}

@@ -155,8 +155,11 @@ func TestSeedDefaultsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListQualityProfiles: %v", err)
 	}
-	if len(profiles) != 1 {
-		t.Fatalf("quality_profiles count = %d, want 1", len(profiles))
+	if len(profiles) != 2 {
+		t.Fatalf("quality_profiles count = %d, want 2 (movie + series)", len(profiles))
+	}
+	if profiles[0].MediaType != string(domain.MediaTypeMovie) || profiles[1].MediaType != string(domain.MediaTypeSeries) {
+		t.Fatalf("unexpected default profile media types: %q, %q", profiles[0].MediaType, profiles[1].MediaType)
 	}
 	p := profiles[0]
 	if p.Name != "HD-1080p" {

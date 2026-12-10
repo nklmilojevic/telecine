@@ -493,7 +493,7 @@ func parsedMovieMatchesTitleAndYear(m domain.Movie, parsed domain.ParsedMovieInf
 }
 
 func (s *Server) loadCustomFormats(ctx context.Context) ([]domain.CustomFormat, error) {
-	rows, err := s.store.ReadQueries().ListCustomFormats(ctx)
+	rows, err := s.store.ReadQueries().ListCustomFormatsByMediaType(ctx, string(domain.MediaTypeMovie))
 	if err != nil {
 		return nil, fmt.Errorf("list custom formats: %w", err)
 	}

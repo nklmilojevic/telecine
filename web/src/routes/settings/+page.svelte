@@ -90,11 +90,16 @@
 	let addingTvRoot = $state(false);
 
 	let profiles = $state<QualityProfileResource[]>([]);
+	let tvProfiles = $state<QualityProfileResource[]>([]);
 	let profileSchema = $state<QualityProfileResource | null>(null);
+	let tvProfileSchema = $state<QualityProfileResource | null>(null);
+	let profileScope = $state<'movie' | 'series'>('movie');
 	let languages = $state<LanguageResource[]>([]);
 
 	let customFormats = $state<CustomFormatResource[]>([]);
+	let tvCustomFormats = $state<CustomFormatResource[]>([]);
 	let cfSchemas = $state<CustomFormatSpecificationSchema[]>([]);
+	let cfScope = $state<'movie' | 'series'>('movie');
 
 	let indexers = $state<IndexerResource[]>([]);
 	let indexerSchemas = $state<IndexerResource[]>([]);
@@ -237,9 +242,22 @@
 			tasks = taskList;
 			namingExamples = await api.getNamingExamples(naming);
 
-			const [tvRfRes, tvNamRes, proxiesRes, statsRes, tagsRes, authRes] = await Promise.allSettled([
+			const [
+				tvRfRes,
+				tvNamRes,
+				tvQpRes,
+				tvQpsRes,
+				tvCfRes,
+				proxiesRes,
+				statsRes,
+				tagsRes,
+				authRes
+			] = await Promise.allSettled([
 				sonarrApi.listRootFolders(),
 				sonarrApi.getNamingConfig(),
+				sonarrApi.listQualityProfiles(),
+				sonarrApi.getQualityProfileSchema(),
+				sonarrApi.listCustomFormats(),
 				prowlarrApi.listIndexerProxies(),
 				prowlarrApi.getIndexerStats(),
 				api.listTags(),
@@ -247,6 +265,9 @@
 			]);
 			if (tvRfRes.status === 'fulfilled') tvRootFolders = tvRfRes.value;
 			if (tvNamRes.status === 'fulfilled') tvNamingCfg = tvNamRes.value;
+			if (tvQpRes.status === 'fulfilled') tvProfiles = tvQpRes.value;
+			if (tvQpsRes.status === 'fulfilled') tvProfileSchema = tvQpsRes.value;
+			if (tvCfRes.status === 'fulfilled') tvCustomFormats = tvCfRes.value;
 			if (proxiesRes.status === 'fulfilled') indexerProxies = proxiesRes.value;
 			if (statsRes.status === 'fulfilled') indexerStats = statsRes.value.indexers;
 			if (tagsRes.status === 'fulfilled') tags = tagsRes.value;
@@ -427,6 +448,17 @@
 
 	// Quality Profiles
 	async function saveQualityProfile(prof: QualityProfileResource, isNew: boolean) {
+		if (profileScope === 'series') {
+			if (isNew) {
+				await sonarrApi.createQualityProfile(prof);
+				toastStore.success('Created TV quality profile', prof.name);
+			} else {
+				await sonarrApi.updateQualityProfile(prof);
+				toastStore.success('Saved TV quality profile', prof.name);
+			}
+			tvProfiles = await sonarrApi.listQualityProfiles();
+			return;
+		}
 		if (isNew) {
 			await api.createQualityProfile(prof);
 			toastStore.success('Created quality profile', prof.name);
@@ -439,6 +471,12 @@
 
 	async function deleteQualityProfile(prof: QualityProfileResource) {
 		try {
+			if (profileScope === 'series') {
+				await sonarrApi.deleteQualityProfile(prof.id);
+				toastStore.success('Deleted TV quality profile', prof.name);
+				tvProfiles = await sonarrApi.listQualityProfiles();
+				return;
+			}
 			await api.deleteQualityProfile(prof.id);
 			toastStore.success('Deleted quality profile', prof.name);
 			profiles = await api.listQualityProfiles();
@@ -449,6 +487,20 @@
 
 	// Custom Formats
 	async function saveCustomFormat(cf: CustomFormatResource, isNew: boolean) {
+		if (cfScope === 'series') {
+			if (isNew) {
+				await sonarrApi.createCustomFormat(cf);
+				toastStore.success('Created TV Custom Format', cf.name);
+			} else {
+				await sonarrApi.updateCustomFormat(cf);
+				toastStore.success('Saved TV Custom Format', cf.name);
+			}
+			[tvCustomFormats, tvProfiles] = await Promise.all([
+				sonarrApi.listCustomFormats(),
+				sonarrApi.listQualityProfiles()
+			]);
+			return;
+		}
 		if (isNew) {
 			await api.createCustomFormat(cf);
 			toastStore.success('Created Custom Format', cf.name);
@@ -464,6 +516,15 @@
 
 	async function deleteCustomFormat(cf: CustomFormatResource) {
 		try {
+			if (cfScope === 'series') {
+				await sonarrApi.deleteCustomFormat(cf.id);
+				toastStore.success('Deleted TV Custom Format', cf.name);
+				[tvCustomFormats, tvProfiles] = await Promise.all([
+					sonarrApi.listCustomFormats(),
+					sonarrApi.listQualityProfiles()
+				]);
+				return;
+			}
 			await api.deleteCustomFormat(cf.id);
 			toastStore.success('Deleted Custom Format', cf.name);
 			[customFormats, profiles] = await Promise.all([
@@ -883,8 +944,37 @@
 			{/if}
 		</div>
 	{:else if activeTab === 'profiles'}
+		{@const visibleProfiles = profileScope === 'series' ? tvProfiles : profiles}
 		<div class="space-y-4">
-			<div class="flex justify-end">
+			<div class="flex flex-wrap items-center justify-between gap-3">
+				<div class="inline-flex rounded-lg border border-[#252936] bg-[#0b0c0f] p-1" role="tablist" aria-label="Profile media scope">
+					<button
+						type="button"
+						role="tab"
+						aria-selected={profileScope === 'movie'}
+						onclick={() => (profileScope = 'movie')}
+						class={`rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+							profileScope === 'movie'
+								? 'bg-[#e5a00d] text-[#0b0c0f]'
+								: 'text-[#8e96a6] hover:text-[#eef0f4]'
+						}`}
+					>
+						Movies ({profiles.length})
+					</button>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={profileScope === 'series'}
+						onclick={() => (profileScope = 'series')}
+						class={`rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+							profileScope === 'series'
+								? 'bg-[#e5a00d] text-[#0b0c0f]'
+								: 'text-[#8e96a6] hover:text-[#eef0f4]'
+						}`}
+					>
+						TV Series ({tvProfiles.length})
+					</button>
+				</div>
 				<button
 					type="button"
 					onclick={() => {
@@ -899,7 +989,7 @@
 			</div>
 
 			<div class="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-				{#each profiles as prof (prof.id)}
+				{#each visibleProfiles as prof (prof.id)}
 					{@const allowedCount = prof.items.filter((i) => i.allowed).length}
 					<div class="flex flex-col justify-between rounded-xl border border-[#252936] bg-[#13151b] p-5">
 						<div>
@@ -910,7 +1000,7 @@
 								</span>
 							</div>
 							<p class="mt-2 text-[13px] text-[#8e96a6] tabular-nums">
-								{allowedCount} allowed qualities · Language: {prof.language.name}
+								{allowedCount} allowed qualities{#if prof.language?.name} · Language: {prof.language.name}{/if}
 							</p>
 							<p class="mt-1 text-[13px] text-[#8e96a6] tabular-nums">
 								Min CF score: {prof.minFormatScore} · Cutoff CF score: {prof.cutoffFormatScore}
@@ -942,11 +1032,42 @@
 			</div>
 		</div>
 	{:else if activeTab === 'customformats'}
+		{@const visibleCustomFormats = cfScope === 'series' ? tvCustomFormats : customFormats}
 		<div class="space-y-4">
-			<div class="flex items-center justify-between">
-				<p class="text-[13px] text-[#8e96a6] tabular-nums">
-					{customFormats.length} custom format(s) configured (Recyclarr / TRaSH compatible)
-				</p>
+			<div class="flex flex-wrap items-center justify-between gap-3">
+				<div class="flex flex-wrap items-center gap-3">
+					<div class="inline-flex rounded-lg border border-[#252936] bg-[#0b0c0f] p-1" role="tablist" aria-label="Custom format media scope">
+						<button
+							type="button"
+							role="tab"
+							aria-selected={cfScope === 'movie'}
+							onclick={() => (cfScope = 'movie')}
+							class={`rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+								cfScope === 'movie'
+									? 'bg-[#e5a00d] text-[#0b0c0f]'
+									: 'text-[#8e96a6] hover:text-[#eef0f4]'
+							}`}
+						>
+							Movies ({customFormats.length})
+						</button>
+						<button
+							type="button"
+							role="tab"
+							aria-selected={cfScope === 'series'}
+							onclick={() => (cfScope = 'series')}
+							class={`rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+								cfScope === 'series'
+									? 'bg-[#e5a00d] text-[#0b0c0f]'
+									: 'text-[#8e96a6] hover:text-[#eef0f4]'
+							}`}
+						>
+							TV Series ({tvCustomFormats.length})
+						</button>
+					</div>
+					<p class="text-[13px] text-[#8e96a6] tabular-nums">
+						{visibleCustomFormats.length} custom format(s) (Recyclarr / TRaSH compatible)
+					</p>
+				</div>
 				<button
 					type="button"
 					onclick={() => {
@@ -960,13 +1081,13 @@
 				</button>
 			</div>
 
-			{#if customFormats.length === 0}
+			{#if visibleCustomFormats.length === 0}
 				<div class="rounded-2xl border border-dashed border-[#252936] bg-[#13151b]/60 py-14 text-center text-sm text-[#8e96a6]">
 					No custom formats yet. Add one or sync via Recyclarr.
 				</div>
 			{:else}
 				<div class="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-					{#each customFormats as cf (cf.id)}
+					{#each visibleCustomFormats as cf (cf.id)}
 						<div class="flex flex-col justify-between rounded-xl border border-[#252936] bg-[#13151b] p-5">
 							<div>
 								<h2 class="text-lg font-semibold text-[#eef0f4]">{cf.name}</h2>
@@ -1868,7 +1989,7 @@
 
 <QualityProfileModal
 	open={profileModalOpen}
-	schema={profileSchema}
+	schema={profileScope === 'series' ? (tvProfileSchema ?? profileSchema) : profileSchema}
 	editing={profileEditing}
 	{languages}
 	onclose={() => (profileModalOpen = false)}

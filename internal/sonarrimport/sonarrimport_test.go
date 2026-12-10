@@ -1173,3 +1173,115 @@ func TestSharedDownloadClientCategoriesPreservedAcrossRadarrAndSonarr(t *testing
 	}
 	assertBothCategories("after radarr->sonarr->radarr")
 }
+
+func TestSameNamedQualityProfilesAndCustomFormatsStayIsolatedAcrossRadarrAndSonarr(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	qBluray := domain.QualityBluray1080p
+	qHDTV := domain.QualityHDTV1080p
+
+	// 1. Radarr imports "HD-1080p" (cutoff=Bluray-1080p, LQ=-10000) and "LQ" (movie bad group "YIFY").
+	radarrSnap := radarrimport.Snapshot{
+		Source: "sqlite_db",
+		CustomFormats: []domain.CustomFormat{
+			{
+				ID:   1,
+				Name: "LQ",
+				Specifications: []domain.CustomFormatSpecification{
+					{Spec: domain.ReleaseGroupSpecification{Name: "YIFY", Pattern: `^(YIFY)$`}},
+				},
+			},
+		},
+		QualityProfiles: []domain.QualityProfile{
+			{
+				ID:                4,
+				Name:              "HD-1080p",
+				UpgradeAllowed:    false,
+				Cutoff:            qBluray.ID,
+				CutoffFormatScore: 10000,
+				Items:             []domain.QualityProfileItem{{Quality: &qBluray, Allowed: true}},
+				FormatItems:       []domain.ProfileFormatItem{{FormatID: 1, FormatName: "LQ", Score: -10000}},
+				Language:          domain.LanguageOriginal,
+			},
+		},
+	}
+	if _, err := radarrimport.ApplySnapshot(ctx, st, radarrSnap, radarrimport.Options{}); err != nil {
+		t.Fatalf("radarr ApplySnapshot: %v", err)
+	}
+
+	// 2. Sonarr imports "HD-1080p" (cutoff=HDTV-1080p, 0 CF scores) and "LQ" (TV bad group "MeGusta").
+	sonarrSnap := sonarrimport.Snapshot{
+		Source: "sqlite_db",
+		CustomFormats: []domain.CustomFormat{
+			{
+				ID:   1,
+				Name: "LQ",
+				Specifications: []domain.CustomFormatSpecification{
+					{Spec: domain.ReleaseGroupSpecification{Name: "MeGusta", Pattern: `^(MeGusta)$`}},
+				},
+			},
+		},
+		QualityProfiles: []domain.QualityProfile{
+			{
+				ID:                4,
+				Name:              "HD-1080p",
+				UpgradeAllowed:    true,
+				Cutoff:            qHDTV.ID,
+				CutoffFormatScore: 0,
+				Items:             []domain.QualityProfileItem{{Quality: &qHDTV, Allowed: true}},
+				FormatItems:       []domain.ProfileFormatItem{{FormatID: 1, FormatName: "LQ", Score: 0}},
+				Language:          domain.LanguageOriginal,
+			},
+		},
+	}
+	rep1, err := sonarrimport.ApplySnapshot(ctx, st, sonarrSnap, sonarrimport.Options{})
+	if err != nil {
+		t.Fatalf("sonarr ApplySnapshot: %v", err)
+	}
+	if rep1.Counts.QualityProfiles.Created != 1 || rep1.Counts.CustomFormats.Created != 1 {
+		t.Fatalf("expected Sonarr to create separate series profile+CF, got qp=%+v cf=%+v", rep1.Counts.QualityProfiles, rep1.Counts.CustomFormats)
+	}
+
+	// Verify Radarr's HD-1080p & LQ are 100% intact.
+	movieProfs, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeMovie))
+	if err != nil || len(movieProfs) != 1 {
+		t.Fatalf("movie profiles = %+v (err=%v)", movieProfs, err)
+	}
+	if movieProfs[0].Cutoff != int64(qBluray.ID) || movieProfs[0].CutoffFormatScore != 10000 || !strings.Contains(movieProfs[0].FormatItemsJson, `-10000`) {
+		t.Fatalf("Radarr HD-1080p was clobbered: %+v", movieProfs[0])
+	}
+	movieCFs, err := st.ReadQueries().ListCustomFormatsByMediaType(ctx, string(domain.MediaTypeMovie))
+	if err != nil || len(movieCFs) != 1 || !strings.Contains(movieCFs[0].SpecificationsJson, "YIFY") {
+		t.Fatalf("Radarr LQ CF was clobbered: %+v (err=%v)", movieCFs, err)
+	}
+
+	// Verify Sonarr's HD-1080p & LQ are separate and intact.
+	tvProfs, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeSeries))
+	if err != nil || len(tvProfs) != 1 {
+		t.Fatalf("series profiles = %+v (err=%v)", tvProfs, err)
+	}
+	if tvProfs[0].Cutoff != int64(qHDTV.ID) || tvProfs[0].ID == movieProfs[0].ID {
+		t.Fatalf("unexpected Sonarr HD-1080p: %+v", tvProfs[0])
+	}
+	tvCFs, err := st.ReadQueries().ListCustomFormatsByMediaType(ctx, string(domain.MediaTypeSeries))
+	if err != nil || len(tvCFs) != 1 || !strings.Contains(tvCFs[0].SpecificationsJson, "MeGusta") {
+		t.Fatalf("unexpected Sonarr LQ CF: %+v (err=%v)", tvCFs, err)
+	}
+
+	// Re-running both must be 100% idempotent.
+	rep2, err := sonarrimport.ApplySnapshot(ctx, st, sonarrSnap, sonarrimport.Options{})
+	if err != nil || rep2.Counts.QualityProfiles.Unchanged != 1 || rep2.Counts.CustomFormats.Unchanged != 1 {
+		t.Fatalf("2nd sonarr run not idempotent: qp=%+v cf=%+v err=%v", rep2.Counts.QualityProfiles, rep2.Counts.CustomFormats, err)
+	}
+	rep3, err := radarrimport.ApplySnapshot(ctx, st, radarrSnap, radarrimport.Options{})
+	if err != nil || rep3.QualityProfiles.Unchanged != 1 || rep3.CustomFormats.Unchanged != 1 {
+		t.Fatalf("2nd radarr run not idempotent: qp=%+v cf=%+v err=%v", rep3.QualityProfiles, rep3.CustomFormats, err)
+	}
+}

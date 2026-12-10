@@ -280,9 +280,11 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SourceTitle TEXT NOT
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO QualityProfiles (Id, Name, Cutoff, Items, Language, FormatItems, UpgradeAllowed, MinFormatScore, CutoffFormatScore, MinUpgradeFormatScore)
 		 VALUES (1, 'HD Bluray + WEB', 7, ?, 1, ?, 1, 0, 10000, 1),
-		        (2, 'UHD Bluray + WEB', 19, ?, 1, ?, 1, 0, 10000, 1)`,
+		        (2, 'UHD Bluray + WEB', 19, ?, 1, ?, 1, 0, 10000, 1),
+		        (3, 'HD-1080p', 7, ?, 1, ?, 0, 0, 10000, 1)`,
 		hdItemsJSON, mustJSON(formatItemsHD),
 		uhdItemsJSON, mustJSON(formatItemsUHD),
+		hdItemsJSON, mustJSON(formatItemsHD),
 	); err != nil {
 		_ = tx.Rollback()
 		_ = db.Close()
@@ -585,9 +587,11 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO QualityProfiles (Id, Name, Cutoff, Items, Language, FormatItems, UpgradeAllowed, MinFormatScore, CutoffFormatScore, MinUpgradeFormatScore)
 		 VALUES (1, 'WEB-1080p', 3, ?, 1, ?, 1, 0, 10000, 1),
-		        (2, 'WEB-2160p', 18, ?, 1, ?, 1, 0, 10000, 1)`,
+		        (2, 'WEB-2160p', 18, ?, 1, ?, 1, 0, 10000, 1),
+		        (3, 'HD-1080p', 3, ?, 1, '[]', 1, 0, 0, 1)`,
 		tvItems1080, mustJSON(formatItemsTV),
 		tvItems2160, mustJSON(formatItemsTV),
+		tvItems1080,
 	); err != nil {
 		_ = tx.Rollback()
 		_ = db.Close()

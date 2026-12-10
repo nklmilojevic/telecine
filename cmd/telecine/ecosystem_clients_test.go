@@ -636,12 +636,11 @@ func TestEcosystemClientsContracts(t *testing.T) {
 		doJSON(t, http.MethodPost, baseURL+"/api/v3/customformat", badCF, http.StatusBadRequest, false)
 		doJSON(t, http.MethodPost, baseURL+"/sonarr/api/v3/customformat", badCF, http.StatusBadRequest, false)
 
-		// Creating a CF directly in SQLite (simulating migration) must still appear backfilled with score 0
-		// on GET /api/v3/qualityprofile and GET /sonarr/api/v3/qualityprofile.
-		var createdCF struct {
+		// Creating same-named CFs on Radarr and Sonarr must stay isolated and backfill cleanly per media_type.
+		var createdMovieCF, createdTVCF struct {
 			ID int64 `json:"id"`
 		}
-		rawCF := doJSON(t, http.MethodPost, baseURL+"/api/v3/customformat", map[string]any{
+		cfPayload := map[string]any{
 			"name":                            "BackfillCheckCF",
 			"includeCustomFormatWhenRenaming": false,
 			"specifications": []map[string]any{
@@ -653,25 +652,47 @@ func TestEcosystemClientsContracts(t *testing.T) {
 					"fields":         []map[string]any{{"name": "value", "value": `\bHDR\b`}},
 				},
 			},
-		}, http.StatusCreated, false)
-		_ = json.Unmarshal(rawCF, &createdCF)
+		}
+		rawMovieCF := doJSON(t, http.MethodPost, baseURL+"/api/v3/customformat", cfPayload, http.StatusCreated, false)
+		_ = json.Unmarshal(rawMovieCF, &createdMovieCF)
+		rawTVCF := doJSON(t, http.MethodPost, baseURL+"/sonarr/api/v3/customformat", cfPayload, http.StatusCreated, false)
+		_ = json.Unmarshal(rawTVCF, &createdTVCF)
+		if createdMovieCF.ID == 0 || createdTVCF.ID == 0 || createdMovieCF.ID == createdTVCF.ID {
+			t.Fatalf("expected distinct movie/tv CF IDs for same name, got movie=%d tv=%d", createdMovieCF.ID, createdTVCF.ID)
+		}
 
-		// Clear format_items_json on the profile directly in DB to simulate a pre-CF profile.
+		// Discover seeded TV profile ID via Sonarr API.
+		var tvProfs []struct {
+			ID int64 `json:"id"`
+		}
+		rawTVProfs := doJSON(t, http.MethodGet, baseURL+"/sonarr/api/v3/qualityprofile", nil, http.StatusOK, false)
+		_ = json.Unmarshal(rawTVProfs, &tvProfs)
+		if len(tvProfs) == 0 {
+			t.Fatal("expected seeded TV quality profile on /sonarr/api/v3/qualityprofile")
+		}
+		tvProfileID := tvProfs[0].ID
+
+		// Clear format_items_json on both profiles directly in DB to simulate pre-CF profiles.
 		db, derr := sql.Open("sqlite", filepath.Join(dataDir, "telecine.db"))
 		if derr != nil {
 			t.Fatalf("open sqlite db: %v", derr)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE quality_profiles SET format_items_json = '[]' WHERE id = ?`, profileID); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE quality_profiles SET format_items_json = '[]' WHERE id IN (?, ?)`, profileID, tvProfileID); err != nil {
 			_ = db.Close()
 			t.Fatalf("reset profile format_items_json: %v", err)
 		}
 		_ = db.Close()
 
-		for _, ep := range []string{
-			fmt.Sprintf("%s/api/v3/qualityprofile/%d", baseURL, profileID),
-			fmt.Sprintf("%s/sonarr/api/v3/qualityprofile/%d", baseURL, profileID),
-		} {
-			rawProf := doJSON(t, http.MethodGet, ep, nil, http.StatusOK, false)
+		checks := []struct {
+			ep       string
+			wantCFID int64
+			forbidID int64
+		}{
+			{fmt.Sprintf("%s/api/v3/qualityprofile/%d", baseURL, profileID), createdMovieCF.ID, createdTVCF.ID},
+			{fmt.Sprintf("%s/sonarr/api/v3/qualityprofile/%d", baseURL, tvProfileID), createdTVCF.ID, createdMovieCF.ID},
+		}
+		for _, chk := range checks {
+			rawProf := doJSON(t, http.MethodGet, chk.ep, nil, http.StatusOK, false)
 			var prof struct {
 				FormatItems []struct {
 					Format int64  `json:"format"`
@@ -680,20 +701,23 @@ func TestEcosystemClientsContracts(t *testing.T) {
 				} `json:"formatItems"`
 			}
 			if err := json.Unmarshal(rawProf, &prof); err != nil {
-				t.Fatalf("decode %s: %v", ep, err)
+				t.Fatalf("decode %s: %v", chk.ep, err)
 			}
 			found := false
 			for _, fi := range prof.FormatItems {
-				if fi.Format == createdCF.ID && fi.Name == "BackfillCheckCF" && fi.Score == 0 {
+				if fi.Format == chk.forbidID {
+					t.Fatalf("%s leaked cross-media CF id=%d into formatItems", chk.ep, chk.forbidID)
+				}
+				if fi.Format == chk.wantCFID && fi.Name == "BackfillCheckCF" && fi.Score == 0 {
 					found = true
-					break
 				}
 			}
 			if !found {
-				t.Fatalf("%s did not backfill BackfillCheckCF (id=%d) with score=0: %+v", ep, createdCF.ID, prof.FormatItems)
+				t.Fatalf("%s did not backfill BackfillCheckCF (id=%d) with score=0: %+v", chk.ep, chk.wantCFID, prof.FormatItems)
 			}
 		}
 
-		doJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/v3/customformat/%d", baseURL, createdCF.ID), nil, http.StatusOK, false)
+		doJSON(t, http.MethodDelete, fmt.Sprintf("%s/api/v3/customformat/%d", baseURL, createdMovieCF.ID), nil, http.StatusOK, false)
+		doJSON(t, http.MethodDelete, fmt.Sprintf("%s/sonarr/api/v3/customformat/%d", baseURL, createdTVCF.ID), nil, http.StatusOK, false)
 	})
 }

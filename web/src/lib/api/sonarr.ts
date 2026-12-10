@@ -1,5 +1,7 @@
 import type {
 	CommandResource,
+	CustomFormatResource,
+	CustomFormatSpecificationSchema,
 	EpisodeResource,
 	PagingResource,
 	QualityProfileResource,
@@ -109,6 +111,39 @@ export const sonarrApi = {
 			method: 'DELETE'
 		}),
 	listQualityProfiles: () => apiFetch<QualityProfileResource[]>('/sonarr/api/v3/qualityprofile'),
+	getQualityProfileSchema: () =>
+		apiFetch<QualityProfileResource>('/sonarr/api/v3/qualityprofile/schema'),
+	createQualityProfile: (profile: QualityProfileResource) =>
+		apiFetch<QualityProfileResource>('/sonarr/api/v3/qualityprofile', {
+			method: 'POST',
+			body: JSON.stringify(profile)
+		}),
+	updateQualityProfile: (profile: QualityProfileResource) =>
+		apiFetch<QualityProfileResource>(`/sonarr/api/v3/qualityprofile/${profile.id}`, {
+			method: 'PUT',
+			body: JSON.stringify(profile)
+		}),
+	deleteQualityProfile: (id: number) =>
+		apiFetch<Record<string, never>>(`/sonarr/api/v3/qualityprofile/${id}`, {
+			method: 'DELETE'
+		}),
+	listCustomFormats: () => apiFetch<CustomFormatResource[]>('/sonarr/api/v3/customformat'),
+	getCustomFormatSchema: () =>
+		apiFetch<CustomFormatSpecificationSchema[]>('/sonarr/api/v3/customformat/schema'),
+	createCustomFormat: (cf: CustomFormatResource) =>
+		apiFetch<CustomFormatResource>('/sonarr/api/v3/customformat', {
+			method: 'POST',
+			body: JSON.stringify(cf)
+		}),
+	updateCustomFormat: (cf: CustomFormatResource) =>
+		apiFetch<CustomFormatResource>(`/sonarr/api/v3/customformat/${cf.id}`, {
+			method: 'PUT',
+			body: JSON.stringify(cf)
+		}),
+	deleteCustomFormat: (id: number) =>
+		apiFetch<Record<string, never>>(`/sonarr/api/v3/customformat/${id}`, {
+			method: 'DELETE'
+		}),
 	getNamingConfig: () => apiFetch<TVNamingConfigResource>('/sonarr/api/v3/config/naming'),
 	updateNamingConfig: (cfg: TVNamingConfigResource) =>
 		apiFetch<TVNamingConfigResource>('/sonarr/api/v3/config/naming', {

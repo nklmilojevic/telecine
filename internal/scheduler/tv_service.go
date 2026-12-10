@@ -908,7 +908,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 	if err != nil {
 		return 0, err
 	}
-	cfs, err := s.loadCustomFormats(ctx)
+	cfs, err := s.loadCustomFormatsByMediaType(ctx, domain.MediaTypeSeries)
 	if err != nil {
 		return 0, err
 	}
@@ -1164,7 +1164,7 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 	if err != nil {
 		return 0, err
 	}
-	cfs, err := s.loadCustomFormats(ctx)
+	cfs, err := s.loadCustomFormatsByMediaType(ctx, domain.MediaTypeSeries)
 	if err != nil {
 		return 0, err
 	}
@@ -1898,7 +1898,7 @@ func (s *Service) loadTVDecisionState(ctx context.Context, idxMap map[int64]doma
 	if err != nil {
 		return tvDecisionState{}, err
 	}
-	cfs, err := s.loadCustomFormats(ctx)
+	cfs, err := s.loadCustomFormatsByMediaType(ctx, domain.MediaTypeSeries)
 	if err != nil {
 		return tvDecisionState{}, err
 	}

@@ -43,6 +43,7 @@ type Command struct {
 type CustomFormat struct {
 	ID                              int64  `json:"id"`
 	Name                            string `json:"name"`
+	MediaType                       string `json:"media_type"`
 	IncludeCustomFormatWhenRenaming int64  `json:"include_custom_format_when_renaming"`
 	SpecificationsJson              string `json:"specifications_json"`
 }
@@ -266,6 +267,7 @@ type QualityDefinition struct {
 type QualityProfile struct {
 	ID                    int64  `json:"id"`
 	Name                  string `json:"name"`
+	MediaType             string `json:"media_type"`
 	UpgradeAllowed        int64  `json:"upgrade_allowed"`
 	Cutoff                int64  `json:"cutoff"`
 	ItemsJson             string `json:"items_json"`

@@ -542,20 +542,26 @@ func applyCustomFormats(
 	dryRun bool,
 	report *Report,
 ) (map[int64]int64, map[int64]string, error) {
-	existingRows, err := q.ListCustomFormats(ctx)
+	allRows, err := q.ListCustomFormats(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list custom formats: %w", err)
 	}
-	cfsEmpty := len(existingRows) == 0
+	cfsEmpty := len(allRows) == 0
+	existingRows, err := q.ListCustomFormatsByMediaType(ctx, string(domain.MediaTypeSeries))
+	if err != nil {
+		return nil, nil, fmt.Errorf("list series custom formats: %w", err)
+	}
 	byName := make(map[string]sqlc.CustomFormat, len(existingRows))
 	nameMap := make(map[int64]string, len(existingRows))
 	var maxID int64
-	for _, r := range existingRows {
-		byName[r.Name] = r
-		nameMap[r.ID] = r.Name
+	for _, r := range allRows {
 		if r.ID > maxID {
 			maxID = r.ID
 		}
+	}
+	for _, r := range existingRows {
+		byName[r.Name] = r
+		nameMap[r.ID] = r.Name
 	}
 
 	idMap := make(map[int64]int64, len(cfs))
@@ -615,9 +621,10 @@ func applyCustomFormats(
 				SpecificationsJson:              string(specsJSON),
 			}
 		} else if cfsEmpty && cf.ID > 0 {
-			created, cerr := q.InsertCustomFormatWithID(ctx, sqlc.InsertCustomFormatWithIDParams{
+			created, cerr := q.InsertCustomFormatWithIDAndMediaType(ctx, sqlc.InsertCustomFormatWithIDAndMediaTypeParams{
 				ID:                              cf.ID,
 				Name:                            name,
+				MediaType:                       string(domain.MediaTypeSeries),
 				IncludeCustomFormatWhenRenaming: inc,
 				SpecificationsJson:              string(specsJSON),
 			})
@@ -627,8 +634,9 @@ func applyCustomFormats(
 			assignedID = created.ID
 			byName[name] = created
 		} else {
-			created, cerr := q.CreateCustomFormat(ctx, sqlc.CreateCustomFormatParams{
+			created, cerr := q.CreateCustomFormatWithMediaType(ctx, sqlc.CreateCustomFormatWithMediaTypeParams{
 				Name:                            name,
+				MediaType:                       string(domain.MediaTypeSeries),
 				IncludeCustomFormatWhenRenaming: inc,
 				SpecificationsJson:              string(specsJSON),
 			})
@@ -654,20 +662,26 @@ func applyQualityProfiles(
 	dryRun bool,
 	report *Report,
 ) (map[int64]int64, int64, error) {
-	existingRows, err := q.ListQualityProfiles(ctx)
+	allRows, err := q.ListQualityProfiles(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list quality profiles: %w", err)
 	}
-	qpsEmpty := len(existingRows) == 0
+	qpsEmpty := len(allRows) == 0
+	existingRows, err := q.ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeSeries))
+	if err != nil {
+		return nil, 0, fmt.Errorf("list series quality profiles: %w", err)
+	}
 	byName := make(map[string]sqlc.QualityProfile, len(existingRows))
 	var maxID, fallbackID int64
+	for _, r := range allRows {
+		if r.ID > maxID {
+			maxID = r.ID
+		}
+	}
 	for _, r := range existingRows {
 		byName[r.Name] = r
 		if fallbackID == 0 {
 			fallbackID = r.ID
-		}
-		if r.ID > maxID {
-			maxID = r.ID
 		}
 	}
 
@@ -766,9 +780,10 @@ func applyQualityProfiles(
 			}
 			byName[name] = sqlc.QualityProfile{ID: assignedID, Name: name}
 		} else if qpsEmpty && qp.ID > 0 {
-			created, cerr := q.InsertQualityProfileWithID(ctx, sqlc.InsertQualityProfileWithIDParams{
+			created, cerr := q.InsertQualityProfileWithIDAndMediaType(ctx, sqlc.InsertQualityProfileWithIDAndMediaTypeParams{
 				ID:                    qp.ID,
 				Name:                  name,
+				MediaType:             string(domain.MediaTypeSeries),
 				UpgradeAllowed:        upgAllowed,
 				Cutoff:                int64(qp.Cutoff),
 				ItemsJson:             string(itemsJSON),
@@ -784,8 +799,9 @@ func applyQualityProfiles(
 			assignedID = created.ID
 			byName[name] = created
 		} else {
-			created, cerr := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+			created, cerr := q.CreateQualityProfileWithMediaType(ctx, sqlc.CreateQualityProfileWithMediaTypeParams{
 				Name:                  name,
+				MediaType:             string(domain.MediaTypeSeries),
 				UpgradeAllowed:        upgAllowed,
 				Cutoff:                int64(qp.Cutoff),
 				ItemsJson:             string(itemsJSON),

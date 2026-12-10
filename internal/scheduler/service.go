@@ -2196,9 +2196,13 @@ func (s *Service) loadQualityDefinitions(ctx context.Context) (map[int]domain.Qu
 }
 
 func (s *Service) loadCustomFormats(ctx context.Context) ([]domain.CustomFormat, error) {
-	rows, err := s.store.ReadQueries().ListCustomFormats(ctx)
+	return s.loadCustomFormatsByMediaType(ctx, domain.MediaTypeMovie)
+}
+
+func (s *Service) loadCustomFormatsByMediaType(ctx context.Context, mediaType domain.MediaType) ([]domain.CustomFormat, error) {
+	rows, err := s.store.ReadQueries().ListCustomFormatsByMediaType(ctx, string(mediaType))
 	if err != nil {
-		return nil, fmt.Errorf("list custom formats: %w", err)
+		return nil, fmt.Errorf("list %s custom formats: %w", mediaType, err)
 	}
 	out := make([]domain.CustomFormat, 0, len(rows))
 	for _, r := range rows {

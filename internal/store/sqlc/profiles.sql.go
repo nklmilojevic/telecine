@@ -36,7 +36,7 @@ func (q *Queries) ClearMovieTags(ctx context.Context, movieID int64) error {
 const createCustomFormat = `-- name: CreateCustomFormat :one
 INSERT INTO custom_formats (name, include_custom_format_when_renaming, specifications_json)
 VALUES (?, ?, ?)
-RETURNING id, name, include_custom_format_when_renaming, specifications_json
+RETURNING id, name, media_type, include_custom_format_when_renaming, specifications_json
 `
 
 type CreateCustomFormatParams struct {
@@ -51,6 +51,38 @@ func (q *Queries) CreateCustomFormat(ctx context.Context, arg CreateCustomFormat
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
+		&i.IncludeCustomFormatWhenRenaming,
+		&i.SpecificationsJson,
+	)
+	return i, err
+}
+
+const createCustomFormatWithMediaType = `-- name: CreateCustomFormatWithMediaType :one
+INSERT INTO custom_formats (name, media_type, include_custom_format_when_renaming, specifications_json)
+VALUES (?, ?, ?, ?)
+RETURNING id, name, media_type, include_custom_format_when_renaming, specifications_json
+`
+
+type CreateCustomFormatWithMediaTypeParams struct {
+	Name                            string `json:"name"`
+	MediaType                       string `json:"media_type"`
+	IncludeCustomFormatWhenRenaming int64  `json:"include_custom_format_when_renaming"`
+	SpecificationsJson              string `json:"specifications_json"`
+}
+
+func (q *Queries) CreateCustomFormatWithMediaType(ctx context.Context, arg CreateCustomFormatWithMediaTypeParams) (CustomFormat, error) {
+	row := q.db.QueryRowContext(ctx, createCustomFormatWithMediaType,
+		arg.Name,
+		arg.MediaType,
+		arg.IncludeCustomFormatWhenRenaming,
+		arg.SpecificationsJson,
+	)
+	var i CustomFormat
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.MediaType,
 		&i.IncludeCustomFormatWhenRenaming,
 		&i.SpecificationsJson,
 	)
@@ -63,7 +95,7 @@ INSERT INTO quality_profiles (
     min_format_score, cutoff_format_score, min_upgrade_format_score,
     format_items_json, language_id
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, name, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id
+RETURNING id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id
 `
 
 type CreateQualityProfileParams struct {
@@ -94,6 +126,59 @@ func (q *Queries) CreateQualityProfile(ctx context.Context, arg CreateQualityPro
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
+		&i.UpgradeAllowed,
+		&i.Cutoff,
+		&i.ItemsJson,
+		&i.MinFormatScore,
+		&i.CutoffFormatScore,
+		&i.MinUpgradeFormatScore,
+		&i.FormatItemsJson,
+		&i.LanguageID,
+	)
+	return i, err
+}
+
+const createQualityProfileWithMediaType = `-- name: CreateQualityProfileWithMediaType :one
+INSERT INTO quality_profiles (
+    name, media_type, upgrade_allowed, cutoff, items_json,
+    min_format_score, cutoff_format_score, min_upgrade_format_score,
+    format_items_json, language_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id
+`
+
+type CreateQualityProfileWithMediaTypeParams struct {
+	Name                  string `json:"name"`
+	MediaType             string `json:"media_type"`
+	UpgradeAllowed        int64  `json:"upgrade_allowed"`
+	Cutoff                int64  `json:"cutoff"`
+	ItemsJson             string `json:"items_json"`
+	MinFormatScore        int64  `json:"min_format_score"`
+	CutoffFormatScore     int64  `json:"cutoff_format_score"`
+	MinUpgradeFormatScore int64  `json:"min_upgrade_format_score"`
+	FormatItemsJson       string `json:"format_items_json"`
+	LanguageID            int64  `json:"language_id"`
+}
+
+func (q *Queries) CreateQualityProfileWithMediaType(ctx context.Context, arg CreateQualityProfileWithMediaTypeParams) (QualityProfile, error) {
+	row := q.db.QueryRowContext(ctx, createQualityProfileWithMediaType,
+		arg.Name,
+		arg.MediaType,
+		arg.UpgradeAllowed,
+		arg.Cutoff,
+		arg.ItemsJson,
+		arg.MinFormatScore,
+		arg.CutoffFormatScore,
+		arg.MinUpgradeFormatScore,
+		arg.FormatItemsJson,
+		arg.LanguageID,
+	)
+	var i QualityProfile
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.MediaType,
 		&i.UpgradeAllowed,
 		&i.Cutoff,
 		&i.ItemsJson,
@@ -145,7 +230,7 @@ func (q *Queries) DeleteTag(ctx context.Context, id int64) error {
 }
 
 const getCustomFormat = `-- name: GetCustomFormat :one
-SELECT id, name, include_custom_format_when_renaming, specifications_json FROM custom_formats WHERE id = ?
+SELECT id, name, media_type, include_custom_format_when_renaming, specifications_json FROM custom_formats WHERE id = ?
 `
 
 func (q *Queries) GetCustomFormat(ctx context.Context, id int64) (CustomFormat, error) {
@@ -154,6 +239,7 @@ func (q *Queries) GetCustomFormat(ctx context.Context, id int64) (CustomFormat, 
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
 		&i.IncludeCustomFormatWhenRenaming,
 		&i.SpecificationsJson,
 	)
@@ -161,7 +247,7 @@ func (q *Queries) GetCustomFormat(ctx context.Context, id int64) (CustomFormat, 
 }
 
 const getCustomFormatByName = `-- name: GetCustomFormatByName :one
-SELECT id, name, include_custom_format_when_renaming, specifications_json FROM custom_formats WHERE name = ?
+SELECT id, name, media_type, include_custom_format_when_renaming, specifications_json FROM custom_formats WHERE name = ? LIMIT 1
 `
 
 func (q *Queries) GetCustomFormatByName(ctx context.Context, name string) (CustomFormat, error) {
@@ -170,6 +256,29 @@ func (q *Queries) GetCustomFormatByName(ctx context.Context, name string) (Custo
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
+		&i.IncludeCustomFormatWhenRenaming,
+		&i.SpecificationsJson,
+	)
+	return i, err
+}
+
+const getCustomFormatByNameAndMediaType = `-- name: GetCustomFormatByNameAndMediaType :one
+SELECT id, name, media_type, include_custom_format_when_renaming, specifications_json FROM custom_formats WHERE name = ? AND media_type = ?
+`
+
+type GetCustomFormatByNameAndMediaTypeParams struct {
+	Name      string `json:"name"`
+	MediaType string `json:"media_type"`
+}
+
+func (q *Queries) GetCustomFormatByNameAndMediaType(ctx context.Context, arg GetCustomFormatByNameAndMediaTypeParams) (CustomFormat, error) {
+	row := q.db.QueryRowContext(ctx, getCustomFormatByNameAndMediaType, arg.Name, arg.MediaType)
+	var i CustomFormat
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.MediaType,
 		&i.IncludeCustomFormatWhenRenaming,
 		&i.SpecificationsJson,
 	)
@@ -217,7 +326,7 @@ func (q *Queries) GetQualityDefinitionByQualityID(ctx context.Context, qualityID
 }
 
 const getQualityProfile = `-- name: GetQualityProfile :one
-SELECT id, name, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id FROM quality_profiles WHERE id = ?
+SELECT id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id FROM quality_profiles WHERE id = ?
 `
 
 func (q *Queries) GetQualityProfile(ctx context.Context, id int64) (QualityProfile, error) {
@@ -226,6 +335,7 @@ func (q *Queries) GetQualityProfile(ctx context.Context, id int64) (QualityProfi
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
 		&i.UpgradeAllowed,
 		&i.Cutoff,
 		&i.ItemsJson,
@@ -239,7 +349,7 @@ func (q *Queries) GetQualityProfile(ctx context.Context, id int64) (QualityProfi
 }
 
 const getQualityProfileByName = `-- name: GetQualityProfileByName :one
-SELECT id, name, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id FROM quality_profiles WHERE name = ?
+SELECT id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id FROM quality_profiles WHERE name = ? LIMIT 1
 `
 
 func (q *Queries) GetQualityProfileByName(ctx context.Context, name string) (QualityProfile, error) {
@@ -248,6 +358,35 @@ func (q *Queries) GetQualityProfileByName(ctx context.Context, name string) (Qua
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
+		&i.UpgradeAllowed,
+		&i.Cutoff,
+		&i.ItemsJson,
+		&i.MinFormatScore,
+		&i.CutoffFormatScore,
+		&i.MinUpgradeFormatScore,
+		&i.FormatItemsJson,
+		&i.LanguageID,
+	)
+	return i, err
+}
+
+const getQualityProfileByNameAndMediaType = `-- name: GetQualityProfileByNameAndMediaType :one
+SELECT id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id FROM quality_profiles WHERE name = ? AND media_type = ?
+`
+
+type GetQualityProfileByNameAndMediaTypeParams struct {
+	Name      string `json:"name"`
+	MediaType string `json:"media_type"`
+}
+
+func (q *Queries) GetQualityProfileByNameAndMediaType(ctx context.Context, arg GetQualityProfileByNameAndMediaTypeParams) (QualityProfile, error) {
+	row := q.db.QueryRowContext(ctx, getQualityProfileByNameAndMediaType, arg.Name, arg.MediaType)
+	var i QualityProfile
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.MediaType,
 		&i.UpgradeAllowed,
 		&i.Cutoff,
 		&i.ItemsJson,
@@ -285,7 +424,7 @@ func (q *Queries) GetTagByLabel(ctx context.Context, label string) (Tag, error) 
 const insertCustomFormatWithID = `-- name: InsertCustomFormatWithID :one
 INSERT INTO custom_formats (id, name, include_custom_format_when_renaming, specifications_json)
 VALUES (?, ?, ?, ?)
-RETURNING id, name, include_custom_format_when_renaming, specifications_json
+RETURNING id, name, media_type, include_custom_format_when_renaming, specifications_json
 `
 
 type InsertCustomFormatWithIDParams struct {
@@ -306,6 +445,40 @@ func (q *Queries) InsertCustomFormatWithID(ctx context.Context, arg InsertCustom
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
+		&i.IncludeCustomFormatWhenRenaming,
+		&i.SpecificationsJson,
+	)
+	return i, err
+}
+
+const insertCustomFormatWithIDAndMediaType = `-- name: InsertCustomFormatWithIDAndMediaType :one
+INSERT INTO custom_formats (id, name, media_type, include_custom_format_when_renaming, specifications_json)
+VALUES (?, ?, ?, ?, ?)
+RETURNING id, name, media_type, include_custom_format_when_renaming, specifications_json
+`
+
+type InsertCustomFormatWithIDAndMediaTypeParams struct {
+	ID                              int64  `json:"id"`
+	Name                            string `json:"name"`
+	MediaType                       string `json:"media_type"`
+	IncludeCustomFormatWhenRenaming int64  `json:"include_custom_format_when_renaming"`
+	SpecificationsJson              string `json:"specifications_json"`
+}
+
+func (q *Queries) InsertCustomFormatWithIDAndMediaType(ctx context.Context, arg InsertCustomFormatWithIDAndMediaTypeParams) (CustomFormat, error) {
+	row := q.db.QueryRowContext(ctx, insertCustomFormatWithIDAndMediaType,
+		arg.ID,
+		arg.Name,
+		arg.MediaType,
+		arg.IncludeCustomFormatWhenRenaming,
+		arg.SpecificationsJson,
+	)
+	var i CustomFormat
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.MediaType,
 		&i.IncludeCustomFormatWhenRenaming,
 		&i.SpecificationsJson,
 	)
@@ -318,7 +491,7 @@ INSERT INTO quality_profiles (
     min_format_score, cutoff_format_score, min_upgrade_format_score,
     format_items_json, language_id
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, name, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id
+RETURNING id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id
 `
 
 type InsertQualityProfileWithIDParams struct {
@@ -351,6 +524,61 @@ func (q *Queries) InsertQualityProfileWithID(ctx context.Context, arg InsertQual
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
+		&i.UpgradeAllowed,
+		&i.Cutoff,
+		&i.ItemsJson,
+		&i.MinFormatScore,
+		&i.CutoffFormatScore,
+		&i.MinUpgradeFormatScore,
+		&i.FormatItemsJson,
+		&i.LanguageID,
+	)
+	return i, err
+}
+
+const insertQualityProfileWithIDAndMediaType = `-- name: InsertQualityProfileWithIDAndMediaType :one
+INSERT INTO quality_profiles (
+    id, name, media_type, upgrade_allowed, cutoff, items_json,
+    min_format_score, cutoff_format_score, min_upgrade_format_score,
+    format_items_json, language_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id
+`
+
+type InsertQualityProfileWithIDAndMediaTypeParams struct {
+	ID                    int64  `json:"id"`
+	Name                  string `json:"name"`
+	MediaType             string `json:"media_type"`
+	UpgradeAllowed        int64  `json:"upgrade_allowed"`
+	Cutoff                int64  `json:"cutoff"`
+	ItemsJson             string `json:"items_json"`
+	MinFormatScore        int64  `json:"min_format_score"`
+	CutoffFormatScore     int64  `json:"cutoff_format_score"`
+	MinUpgradeFormatScore int64  `json:"min_upgrade_format_score"`
+	FormatItemsJson       string `json:"format_items_json"`
+	LanguageID            int64  `json:"language_id"`
+}
+
+func (q *Queries) InsertQualityProfileWithIDAndMediaType(ctx context.Context, arg InsertQualityProfileWithIDAndMediaTypeParams) (QualityProfile, error) {
+	row := q.db.QueryRowContext(ctx, insertQualityProfileWithIDAndMediaType,
+		arg.ID,
+		arg.Name,
+		arg.MediaType,
+		arg.UpgradeAllowed,
+		arg.Cutoff,
+		arg.ItemsJson,
+		arg.MinFormatScore,
+		arg.CutoffFormatScore,
+		arg.MinUpgradeFormatScore,
+		arg.FormatItemsJson,
+		arg.LanguageID,
+	)
+	var i QualityProfile
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.MediaType,
 		&i.UpgradeAllowed,
 		&i.Cutoff,
 		&i.ItemsJson,
@@ -380,7 +608,7 @@ func (q *Queries) InsertTagWithID(ctx context.Context, arg InsertTagWithIDParams
 }
 
 const listCustomFormats = `-- name: ListCustomFormats :many
-SELECT id, name, include_custom_format_when_renaming, specifications_json FROM custom_formats ORDER BY id
+SELECT id, name, media_type, include_custom_format_when_renaming, specifications_json FROM custom_formats ORDER BY id
 `
 
 func (q *Queries) ListCustomFormats(ctx context.Context) ([]CustomFormat, error) {
@@ -395,6 +623,40 @@ func (q *Queries) ListCustomFormats(ctx context.Context) ([]CustomFormat, error)
 		if err := rows.Scan(
 			&i.ID,
 			&i.Name,
+			&i.MediaType,
+			&i.IncludeCustomFormatWhenRenaming,
+			&i.SpecificationsJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCustomFormatsByMediaType = `-- name: ListCustomFormatsByMediaType :many
+SELECT id, name, media_type, include_custom_format_when_renaming, specifications_json FROM custom_formats WHERE media_type = ? ORDER BY id
+`
+
+func (q *Queries) ListCustomFormatsByMediaType(ctx context.Context, mediaType string) ([]CustomFormat, error) {
+	rows, err := q.db.QueryContext(ctx, listCustomFormatsByMediaType, mediaType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CustomFormat{}
+	for rows.Next() {
+		var i CustomFormat
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.MediaType,
 			&i.IncludeCustomFormatWhenRenaming,
 			&i.SpecificationsJson,
 		); err != nil {
@@ -479,7 +741,7 @@ func (q *Queries) ListQualityDefinitions(ctx context.Context) ([]QualityDefiniti
 }
 
 const listQualityProfiles = `-- name: ListQualityProfiles :many
-SELECT id, name, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id FROM quality_profiles ORDER BY id
+SELECT id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id FROM quality_profiles ORDER BY id
 `
 
 func (q *Queries) ListQualityProfiles(ctx context.Context) ([]QualityProfile, error) {
@@ -494,6 +756,46 @@ func (q *Queries) ListQualityProfiles(ctx context.Context) ([]QualityProfile, er
 		if err := rows.Scan(
 			&i.ID,
 			&i.Name,
+			&i.MediaType,
+			&i.UpgradeAllowed,
+			&i.Cutoff,
+			&i.ItemsJson,
+			&i.MinFormatScore,
+			&i.CutoffFormatScore,
+			&i.MinUpgradeFormatScore,
+			&i.FormatItemsJson,
+			&i.LanguageID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listQualityProfilesByMediaType = `-- name: ListQualityProfilesByMediaType :many
+SELECT id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id FROM quality_profiles WHERE media_type = ? ORDER BY id
+`
+
+func (q *Queries) ListQualityProfilesByMediaType(ctx context.Context, mediaType string) ([]QualityProfile, error) {
+	rows, err := q.db.QueryContext(ctx, listQualityProfilesByMediaType, mediaType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []QualityProfile{}
+	for rows.Next() {
+		var i QualityProfile
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.MediaType,
 			&i.UpgradeAllowed,
 			&i.Cutoff,
 			&i.ItemsJson,
@@ -561,7 +863,7 @@ const updateCustomFormat = `-- name: UpdateCustomFormat :one
 UPDATE custom_formats
 SET name = ?, include_custom_format_when_renaming = ?, specifications_json = ?
 WHERE id = ?
-RETURNING id, name, include_custom_format_when_renaming, specifications_json
+RETURNING id, name, media_type, include_custom_format_when_renaming, specifications_json
 `
 
 type UpdateCustomFormatParams struct {
@@ -582,6 +884,7 @@ func (q *Queries) UpdateCustomFormat(ctx context.Context, arg UpdateCustomFormat
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
 		&i.IncludeCustomFormatWhenRenaming,
 		&i.SpecificationsJson,
 	)
@@ -676,7 +979,7 @@ SET name = ?, upgrade_allowed = ?, cutoff = ?, items_json = ?,
     min_format_score = ?, cutoff_format_score = ?, min_upgrade_format_score = ?,
     format_items_json = ?, language_id = ?
 WHERE id = ?
-RETURNING id, name, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id
+RETURNING id, name, media_type, upgrade_allowed, cutoff, items_json, min_format_score, cutoff_format_score, min_upgrade_format_score, format_items_json, language_id
 `
 
 type UpdateQualityProfileParams struct {
@@ -709,6 +1012,7 @@ func (q *Queries) UpdateQualityProfile(ctx context.Context, arg UpdateQualityPro
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
+		&i.MediaType,
 		&i.UpgradeAllowed,
 		&i.Cutoff,
 		&i.ItemsJson,

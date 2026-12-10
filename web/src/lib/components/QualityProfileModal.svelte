@@ -28,6 +28,12 @@
 			if (!editing) {
 				nextDraft.name = '';
 			}
+			if (!nextDraft.language) {
+				nextDraft.language = languages[0] ?? { id: 1, name: 'English' };
+			}
+			if (!Array.isArray(nextDraft.formatItems)) {
+				nextDraft.formatItems = [];
+			}
 			draft = nextDraft;
 		} else {
 			draft = null;

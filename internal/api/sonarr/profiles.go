@@ -162,8 +162,9 @@ func (s *Server) handleCreateCustomFormat(w http.ResponseWriter, r *http.Request
 	var created sqlc.CustomFormat
 	if err := s.store.WithTx(r.Context(), func(q *sqlc.Queries) error {
 		var cerr error
-		created, cerr = q.CreateCustomFormat(r.Context(), sqlc.CreateCustomFormatParams{
+		created, cerr = q.CreateCustomFormatWithMediaType(r.Context(), sqlc.CreateCustomFormatWithMediaTypeParams{
 			Name:                            cf.Name,
+			MediaType:                       string(domain.MediaTypeSeries),
 			IncludeCustomFormatWhenRenaming: boolToInt64(cf.IncludeCustomFormatWhenRenaming),
 			SpecificationsJson:              string(specsJSON),
 		})
@@ -383,7 +384,10 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 			AttemptedValue: res.Name,
 		})
 	} else {
-		existing, err := s.store.ReadQueries().GetCustomFormatByName(ctx, name)
+		existing, err := s.store.ReadQueries().GetCustomFormatByNameAndMediaType(ctx, sqlc.GetCustomFormatByNameAndMediaTypeParams{
+			Name:      name,
+			MediaType: string(domain.MediaTypeSeries),
+		})
 		if err == nil && existing.ID != res.ID {
 			failures = append(failures, ValidationFailure{
 				PropertyName:   "name",
@@ -443,7 +447,7 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 }
 
 func syncProfilesCustomFormatAdded(ctx context.Context, q *sqlc.Queries, cfID int64) error {
-	profiles, err := q.ListQualityProfiles(ctx)
+	profiles, err := q.ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeSeries))
 	if err != nil {
 		return fmt.Errorf("list quality profiles for cf add: %w", err)
 	}
@@ -493,7 +497,7 @@ func syncProfilesCustomFormatDeleted(ctx context.Context, q *sqlc.Queries, delet
 	for _, id := range deletedIDs {
 		removed[id] = struct{}{}
 	}
-	profiles, err := q.ListQualityProfiles(ctx)
+	profiles, err := q.ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeSeries))
 	if err != nil {
 		return fmt.Errorf("list quality profiles for cf delete: %w", err)
 	}
@@ -547,7 +551,7 @@ func syncProfilesCustomFormatDeleted(ctx context.Context, q *sqlc.Queries, delet
 // --- Quality Profiles ---
 
 func (s *Server) handleListQualityProfiles(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.store.ReadQueries().ListQualityProfiles(r.Context())
+	rows, err := s.store.ReadQueries().ListQualityProfilesByMediaType(r.Context(), string(domain.MediaTypeSeries))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
@@ -621,8 +625,9 @@ func (s *Server) handleCreateQualityProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	created, err := s.store.WriteQueries().CreateQualityProfile(r.Context(), sqlc.CreateQualityProfileParams{
+	created, err := s.store.WriteQueries().CreateQualityProfileWithMediaType(r.Context(), sqlc.CreateQualityProfileWithMediaTypeParams{
 		Name:                  qp.Name,
+		MediaType:             string(domain.MediaTypeSeries),
 		UpgradeAllowed:        boolToInt64(qp.UpgradeAllowed),
 		Cutoff:                int64(qp.Cutoff),
 		ItemsJson:             itemsJSON,
@@ -858,7 +863,10 @@ func (s *Server) validateAndBuildQualityProfile(ctx context.Context, res Quality
 			AttemptedValue: res.Name,
 		})
 	} else {
-		existing, err := s.store.ReadQueries().GetQualityProfileByName(ctx, name)
+		existing, err := s.store.ReadQueries().GetQualityProfileByNameAndMediaType(ctx, sqlc.GetQualityProfileByNameAndMediaTypeParams{
+			Name:      name,
+			MediaType: string(domain.MediaTypeSeries),
+		})
 		if err == nil && existing.ID != res.ID {
 			failures = append(failures, ValidationFailure{
 				PropertyName:   "name",
