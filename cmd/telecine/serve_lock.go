@@ -18,6 +18,11 @@ func lockServingDatabase(dbPath string) (*os.File, error) {
 	}
 	path, err := filepath.EvalSymlinks(absPath)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(absPath); statErr == nil {
+			return nil, fmt.Errorf("resolve database path %q: %w", absPath, err)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
 		parent, err = filepath.EvalSymlinks(parent)
 		path = filepath.Join(parent, filepath.Base(absPath))
 	}

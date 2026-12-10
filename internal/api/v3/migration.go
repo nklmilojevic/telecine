@@ -17,6 +17,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/prowlarrimport"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
 	"github.com/nklmilojevic/telecine/internal/sonarrimport"
+	"github.com/nklmilojevic/telecine/internal/store"
 )
 
 const (
@@ -116,8 +117,7 @@ func (s *Server) handleRadarrMigration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !opts.DryRun && opts.PreserveAPIKey && s.isAPIKeyManagedByEnv() {
-		writeError(w, http.StatusConflict, errAPIKeyManagedByEnv.Error(), s.redactor)
+	if !s.preflightMigrationAPIKeyPreservation(w, opts.DryRun, opts.PreserveAPIKey) {
 		return
 	}
 
@@ -156,8 +156,7 @@ func (s *Server) handleSonarrMigration(w http.ResponseWriter, r *http.Request) {
 		writeError(w, parseStatus, redactWithExtra(s.redactor, parseErrMsg, extraSecrets...), nil)
 		return
 	}
-	if !req.DryRun && req.PreserveAPIKey && s.isAPIKeyManagedByEnv() {
-		writeError(w, http.StatusConflict, errAPIKeyManagedByEnv.Error(), s.redactor)
+	if !s.preflightMigrationAPIKeyPreservation(w, req.DryRun, req.PreserveAPIKey) {
 		return
 	}
 
@@ -205,8 +204,7 @@ func (s *Server) handleProwlarrMigration(w http.ResponseWriter, r *http.Request)
 		writeError(w, parseStatus, redactWithExtra(s.redactor, parseErrMsg, extraSecrets...), nil)
 		return
 	}
-	if !req.DryRun && req.PreserveAPIKey && s.isAPIKeyManagedByEnv() {
-		writeError(w, http.StatusConflict, errAPIKeyManagedByEnv.Error(), s.redactor)
+	if !s.preflightMigrationAPIKeyPreservation(w, req.DryRun, req.PreserveAPIKey) {
 		return
 	}
 
@@ -280,15 +278,32 @@ var (
 	errAPIKeyActivationUnauthorized = errors.New("unauthorized")
 )
 
+func (s *Server) preflightMigrationAPIKeyPreservation(w http.ResponseWriter, dryRun, preserve bool) bool {
+	if dryRun || !preserve {
+		return true
+	}
+	if s.isAPIKeyManagedByEnv() {
+		writeError(w, http.StatusConflict, errAPIKeyManagedByEnv.Error(), s.redactor)
+		return false
+	}
+	if s.configPath != "" {
+		if err := s.syncConfigDir(s.configPath); err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("cannot import and preserve API key without durable config directory sync: %v", err), s.redactor)
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) writeAPIKeyActivationError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	switch {
 	case errors.Is(err, errAPIKeyActivationUnauthorized):
 		status = http.StatusUnauthorized
-	case errors.Is(err, errAPIKeyManagedByEnv):
+	case errors.Is(err, errAPIKeyManagedByEnv), errors.Is(err, store.ErrAPIKeyRotationPending):
 		status = http.StatusConflict
 	}
-	writeError(w, status, err.Error(), s.redactor)
+	writeError(w, status, "data import committed, but API key activation failed: "+err.Error(), s.redactor)
 }
 
 func (s *Server) activatePreservedAPIKey(w http.ResponseWriter, r *http.Request, extractedKey string) (string, error) {

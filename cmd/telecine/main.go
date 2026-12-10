@@ -214,12 +214,16 @@ func resolveConfigPath(opts serveOptions, lookupEnv func(string) (string, bool))
 }
 
 func loadAndOverrideConfig(opts serveOptions, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
-	return loadAndOverrideConfigWithInit(opts, lookupEnv, config.InitOverrides{})
+	return loadAndOverrideConfigWithInit(opts, lookupEnv, config.InitOverrides{}, false)
 }
 
-func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (string, bool), init config.InitOverrides) (config.Config, string, error) {
+func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (string, bool), init config.InitOverrides, readOnly bool) (config.Config, string, error) {
 	configPath := resolveConfigPath(opts, lookupEnv)
-	cfg, err := config.LoadWithEnvAndInit(configPath, lookupEnv, init)
+	load := config.LoadWithEnvAndInit
+	if readOnly {
+		load = config.ReadWithEnv
+	}
+	cfg, err := load(configPath, lookupEnv, init)
 	if err != nil {
 		return config.Config{}, "", err
 	}
@@ -238,8 +242,10 @@ func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (st
 		cfg.Port = opts.port
 	}
 
-	if err := cfg.Validate(); err != nil {
-		return config.Config{}, "", err
+	if !readOnly {
+		if err := cfg.Validate(); err != nil {
+			return config.Config{}, "", err
+		}
 	}
 	return cfg, configPath, nil
 }
@@ -831,12 +837,12 @@ func runServe(
 	logOut io.Writer,
 	lookupEnv func(string) (string, bool),
 ) error {
-	cfg, configPath, err := loadAndOverrideConfig(opts, lookupEnv)
+	resolved, _, err := loadAndOverrideConfigWithInit(opts, lookupEnv, config.InitOverrides{}, true)
 	if err != nil {
 		return err
 	}
 
-	dbPath := cfg.DBPath
+	dbPath := resolved.DBPath
 	serveLock, err := lockServingDatabase(dbPath)
 	if err != nil {
 		return fmt.Errorf("acquire serving lock: %w", err)
@@ -844,7 +850,7 @@ func runServe(
 	defer func() { _ = serveLock.Close() }()
 
 	// A previous server may have replaced the config just before releasing the lock.
-	cfg, configPath, err = loadAndOverrideConfig(opts, lookupEnv)
+	cfg, configPath, err := loadAndOverrideConfig(opts, lookupEnv)
 	if err != nil {
 		return err
 	}

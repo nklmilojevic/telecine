@@ -174,6 +174,21 @@ func (h *Hub) defaultClientFactory(cfg domain.IndexerConfig, proxy *domain.Index
 	return client, nil
 }
 
+// TestIndexer tests an indexer with the same client and proxy selection used for search.
+func (h *Hub) TestIndexer(ctx context.Context, cfg domain.IndexerConfig, proxies []domain.IndexerProxyConfig) error {
+	client, err := h.clientFactory(cfg, ResolveProxy(cfg.Tags, proxies))
+	if err != nil {
+		return err
+	}
+	if closer, ok := client.(interface{ closeIdleConnections() }); ok {
+		defer closer.closeIdleConnections()
+	}
+	ctx, cancel := context.WithTimeout(ctx, h.perIdxTimeout)
+	defer cancel()
+	_, err = client.Test(ctx)
+	return err
+}
+
 // SearchMovies fans out a movie search across all enabled indexers.
 func (h *Hub) SearchMovies(
 	ctx context.Context,

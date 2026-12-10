@@ -2215,6 +2215,41 @@ func TestDownloadForMovieRejectsReplacedFileAndFollowsRelocatedFile(t *testing.T
 		t.Fatalf("unexpected sidecar written beside old release, stat err=%v", err)
 	}
 
+	t.Run("different-sized replacement before rescan", func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		unblock := func() { once.Do(func() { close(release) }) }
+		defer unblock()
+		setBlock(entered, release)
+		errorCh := make(chan error, 1)
+		go func() {
+			_, err := svc.DownloadForMovie(ctx, movie1.ID, Candidate{
+				ID: "302", Provider: string(ProviderKindOpenSubtitles), Language: "en", FileID: 302,
+			})
+			errorCh <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for provider download")
+		}
+		if err := os.WriteFile(newVideo, []byte("different-sized video not yet rescanned"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unblock()
+		select {
+		case err := <-errorCh:
+			if !errors.Is(err, ErrStaleMediaFile) {
+				t.Fatalf("download after unscanned replacement: %v, want ErrStaleMediaFile", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stale download result")
+		}
+		if got, err := os.ReadFile(newExistingSub); err != nil || string(got) != existingNewSubBody {
+			t.Fatalf("existing sidecar changed: %q, %v", got, err)
+		}
+	})
+
 	// Subcase 2: Same movie file (unchanged movie_files row ID) is relocated to a new directory during download.
 	// Download must follow the relocated path and write the sidecar beside the moved video.
 	dirOld := filepath.Join(dir, "movies-a", "MovedFilm")
@@ -2370,14 +2405,18 @@ func TestDownloadForMovieRejectsReplacedFileAndFollowsRelocatedFile(t *testing.T
 }
 
 func TestDownloadForMovieSingleLanguageNoSuffixKeepsSuffixForNonProfileLanguage(t *testing.T) {
-	testMovieSubtitleSuffixAfterSettingsChange(t, false)
+	testMovieSubtitleSuffix(t, "profile")
 }
 
 func TestDownloadForMovieUsesFinalSettingsForSubtitleSuffix(t *testing.T) {
-	testMovieSubtitleSuffixAfterSettingsChange(t, true)
+	testMovieSubtitleSuffix(t, "settings")
 }
 
-func testMovieSubtitleSuffixAfterSettingsChange(t *testing.T, changeSettings bool) {
+func TestDownloadForMovieOmitsSuffixForMatchingSingleLanguage(t *testing.T) {
+	testMovieSubtitleSuffix(t, "")
+}
+
+func testMovieSubtitleSuffix(t *testing.T, change string) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -2472,7 +2511,7 @@ func testMovieSubtitleSuffixAfterSettingsChange(t *testing.T, changeSettings boo
 	if err != nil {
 		t.Fatalf("CreateMovie: %v", err)
 	}
-	if changeSettings {
+	if change == "settings" {
 		cfg.DefaultMovieProfileID = prof.ID
 		if _, err := svc.SaveSettings(ctx, cfg); err != nil {
 			t.Fatal(err)
@@ -2508,17 +2547,18 @@ func testMovieSubtitleSuffixAfterSettingsChange(t *testing.T, changeSettings boo
 		t.Fatal("timed out waiting for provider download to enter")
 	}
 
-	if changeSettings {
+	switch change {
+	case "settings":
 		cfg.SingleLanguageNoSuffix = false
 		if _, err := svc.SaveSettings(ctx, cfg); err != nil {
 			t.Fatal(err)
 		}
-	} else if _, err := svc.UpdateProfile(ctx, prof.ID, Profile{
-		ID:    prof.ID,
-		Name:  "FrOnly",
-		Items: []LanguageItem{{Code2: "fr"}},
-	}); err != nil {
-		t.Fatalf("UpdateProfile: %v", err)
+	case "profile":
+		if _, err := svc.UpdateProfile(ctx, prof.ID, Profile{
+			ID: prof.ID, Name: "FrOnly", Items: []LanguageItem{{Code2: "fr"}},
+		}); err != nil {
+			t.Fatalf("UpdateProfile: %v", err)
+		}
 	}
 	unlock()
 
@@ -2527,14 +2567,22 @@ func testMovieSubtitleSuffixAfterSettingsChange(t *testing.T, changeSettings boo
 		if res.err != nil {
 			t.Fatalf("DownloadForMovie failed: %v", res.err)
 		}
-		wantEnPath := filepath.Join(movieDir, "ProfileFilm.en.srt")
+		suffixedSub := filepath.Join(movieDir, "ProfileFilm.en.srt")
+		wantEnPath := suffixedSub
+		if change == "" {
+			wantEnPath = unsuffixedSub
+		}
 		if res.sub.Path != wantEnPath {
-			t.Fatalf("English subtitle path = %q, want %q (must keep .en suffix)", res.sub.Path, wantEnPath)
+			t.Fatalf("English subtitle path = %q, want %q", res.sub.Path, wantEnPath)
 		}
 		if got, err := os.ReadFile(wantEnPath); err != nil || strings.TrimSpace(string(got)) != strings.TrimSpace(enSRT) {
 			t.Fatalf("English sidecar contents = %q err=%v", string(got), err)
 		}
-		if got, err := os.ReadFile(unsuffixedSub); err != nil || string(got) != frUnsuffixedSRT {
+		if change == "" {
+			if _, err := os.Stat(suffixedSub); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected suffixed English sidecar: %v", err)
+			}
+		} else if got, err := os.ReadFile(unsuffixedSub); err != nil || string(got) != frUnsuffixedSRT {
 			t.Fatalf("pre-existing unsuffixed French subtitle was overwritten: got %q err=%v", string(got), err)
 		}
 	case <-time.After(3 * time.Second):

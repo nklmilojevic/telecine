@@ -2709,7 +2709,7 @@ func TestSceneNumberCollisionGrabAndImportOnlyApprovedEpisode(t *testing.T) {
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
 		Clock:               func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}

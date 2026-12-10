@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -74,6 +75,55 @@ func TestHostConfigWriteRequiresCurrentAuthorization(t *testing.T) {
 	}
 }
 
+func TestSonarrHostConfigWritesResponseAfterReleasingCredentialLock(t *testing.T) {
+	srv, st, _, _ := newAuthTestServer(t, config.AuthMethodForms)
+	tv, err := sonarr.NewServer(sonarr.ServerConfig{Store: st, HostCredentials: srv, APIKeyFunc: srv.CurrentAPIKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"saved update", `{"instanceName":"Updated"}`, http.StatusAccepted},
+		{"invalid host setting", `{"proxyType":"invalid"}`, http.StatusBadRequest},
+		{"pending rotation", `{"instanceName":"Not updated"}`, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.status == http.StatusConflict {
+				if err := srv.saveSettingJSON(context.Background(), store.PendingAPIKeyRotationSetting, struct{}{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recorder := httptest.NewRecorder()
+			writer := hostResponseWriter{ResponseRecorder: recorder, beforeHeader: func() {
+				if !srv.authWriteMu.TryLock() {
+					t.Error("response began while the credential write lock was held")
+					return
+				}
+				srv.authWriteMu.Unlock()
+			}}
+			req := httptest.NewRequest(http.MethodPut, "/api/v3/config/host", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Api-Key", srv.CurrentAPIKey())
+			tv.ServeHTTP(writer, req)
+			if recorder.Code != tc.status {
+				t.Fatalf("status %d, want %d: %s", recorder.Code, tc.status, recorder.Body.String())
+			}
+		})
+	}
+}
+
+type hostResponseWriter struct {
+	*httptest.ResponseRecorder
+	beforeHeader func()
+}
+
+func (w hostResponseWriter) WriteHeader(status int) {
+	w.beforeHeader()
+	w.ResponseRecorder.WriteHeader(status)
+}
+
 func TestHostConfigReadUsesAuthorizedCredentialSnapshot(t *testing.T) {
 	srv, _, _, _ := newAuthTestServer(t, config.AuthMethodForms)
 	key := srv.CurrentAPIKey()
@@ -97,6 +147,15 @@ func TestHostConfigReadUsesAuthorizedCredentialSnapshot(t *testing.T) {
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func requireConfigDirectorySync(t *testing.T, configPath string) {
+	t.Helper()
+	if err := config.SyncConfigDirectory(configPath); errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL) {
+		t.Skipf("config directory sync unsupported: %v", err)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestHostConfigRestoredKeyDoesNotRestoreBrowserSessions(t *testing.T) {
 	t.Parallel()
@@ -122,6 +181,7 @@ func TestHostConfigRestoredKeyDoesNotRestoreBrowserSessions(t *testing.T) {
 	if err := config.Save(configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
+	requireConfigDirectorySync(t, configPath)
 	now := time.Now().UTC()
 	boot := func() *Server {
 		t.Helper()
@@ -228,6 +288,7 @@ func TestHostConfigRecoversPendingAPIKeyRotationOnStartup(t *testing.T) {
 			if err := config.Save(configPath, cfg); err != nil {
 				t.Fatal(err)
 			}
+			requireConfigDirectorySync(t, configPath)
 			srv, err := NewServer(ServerConfig{Config: &cfg, ConfigPath: configPath, Store: st})
 			if err != nil {
 				t.Fatal(err)
@@ -313,16 +374,49 @@ func TestHostConfigRotationPreflightsConfigDirectory(t *testing.T) {
 	}
 }
 
+func TestHostConfigRotationRequiresItsExistingConfigAndExpectedKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		change        func(string) error
+	}{
+		{"missing config", "persist API key", os.Remove},
+		{"changed file key", "no longer matches the expected key", func(path string) error {
+			return config.SaveAPIKey(path, config.Default(), "externally-replaced-test-key")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, st, configPath, _ := newAuthTestServer(t, config.AuthMethodForms)
+			key := srv.CurrentAPIKey()
+			if err := tc.change(configPath); err != nil {
+				t.Fatal(err)
+			}
+			before, beforeErr := os.ReadFile(configPath)
+			if beforeErr != nil && !errors.Is(beforeErr, os.ErrNotExist) {
+				t.Fatal(beforeErr)
+			}
+			srv.syncConfigDir = func(string) error { return nil }
+			rec := putRotationTestHost(srv, key, "/api/v3/config/host?rotateApiKey=true", `{"apiKey":"rotation-test-replacement-key"}`)
+			if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), tc.message) {
+				t.Fatalf("rotation: status %d, body %s", rec.Code, rec.Body.String())
+			}
+			after, afterErr := os.ReadFile(configPath)
+			if (beforeErr == nil && (afterErr != nil || !bytes.Equal(before, after))) ||
+				(beforeErr != nil && !errors.Is(afterErr, os.ErrNotExist)) || srv.CurrentAPIKey() != key {
+				t.Fatalf("rotation changed the live key or persisted config: %v", afterErr)
+			}
+			if _, err := st.ReadQueries().GetSetting(context.Background(), store.PendingAPIKeyRotationSetting); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("pending journal after refusal: %v, want absent", err)
+			}
+		})
+	}
+}
+
 func TestPendingHostRotationPreservesSecretsAndBlocksHostEditsUntilRestart(t *testing.T) {
 	ctx := context.Background()
 	srv, st, configPath, _ := newAuthTestServer(t, config.AuthMethodForms)
 	oldKey := srv.CurrentAPIKey()
 	const newKey = "rotation-test-new-key"
-	if err := config.SyncConfigDirectory(configPath); errors.Is(err, errors.ErrUnsupported) {
-		t.Skip("config directory sync unsupported")
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	requireConfigDirectorySync(t, configPath)
 
 	const credentials = `{"password":"synthetic-host-password","oidcClientSecret":"synthetic-oidc-secret","proxyPassword":"synthetic-proxy-password","sslCertPassword":"synthetic-ssl-password"}`
 	if rec := putRotationTestHost(srv, oldKey, "/api/v3/config/host", credentials); rec.Code != http.StatusAccepted {

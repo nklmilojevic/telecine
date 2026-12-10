@@ -565,31 +565,44 @@ func (s *Server) updateHostConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 		return
 	}
-	write := func(apiKey string) { s.updateAuthorizedHostConfig(w, r, rawBody, apiKey) }
+	var result hostConfigUpdateResult
+	update := func(apiKey string) { result = s.updateAuthorizedHostConfig(r.Context(), rawBody, apiKey) }
+	var authorized bool
 	if s.hostCredentials != nil {
-		if s.hostCredentials.WithAuthorizedAPIKeyWrite(r, write) {
-			return
-		}
+		authorized = s.hostCredentials.WithAuthorizedAPIKeyWrite(r, update)
 	} else if apiKey, ok := s.authorizedHostAPIKey(r); ok {
-		write(apiKey)
-		return
+		update(apiKey)
+		authorized = true
 	}
-	writeError(w, http.StatusUnauthorized, "Unauthorized", s.redactor)
+	switch {
+	case !authorized:
+		writeError(w, http.StatusUnauthorized, "Unauthorized", s.redactor)
+	case result.err != nil:
+		writeError(w, result.status, result.err.Error(), s.redactor)
+	case len(result.failures) > 0:
+		writeValidationErrors(w, result.status, result.failures, s.redactor)
+	default:
+		writeJSON(w, result.status, result.host)
+	}
 }
 
-func (s *Server) updateAuthorizedHostConfig(w http.ResponseWriter, r *http.Request, rawBody []byte, apiKey string) {
-	ctx := r.Context()
+type hostConfigUpdateResult struct {
+	status   int
+	host     HostConfigResource
+	failures []ValidationFailure
+	err      error
+}
+
+func (s *Server) updateAuthorizedHostConfig(ctx context.Context, rawBody []byte, apiKey string) hostConfigUpdateResult {
 	existing, err := s.currentHostConfig(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
-		return
+		return hostConfigUpdateResult{status: http.StatusInternalServerError, err: err}
 	}
 	existing.APIKey = apiKey
 
 	reqCfg := existing
 	if err := json.Unmarshal(rawBody, &reqCfg); err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err), s.redactor)
-		return
+		return hostConfigUpdateResult{status: http.StatusBadRequest, err: fmt.Errorf("invalid JSON: %w", err)}
 	}
 	reqCfg.ID = 1
 
@@ -627,8 +640,7 @@ func (s *Server) updateAuthorizedHostConfig(w http.ResponseWriter, r *http.Reque
 		})
 	}
 	if len(failures) > 0 {
-		writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
-		return
+		return hostConfigUpdateResult{status: http.StatusBadRequest, failures: failures}
 	}
 
 	if reqCfg.Password == maskedSecret {
@@ -661,11 +673,10 @@ func (s *Server) updateAuthorizedHostConfig(w http.ResponseWriter, r *http.Reque
 		if errors.Is(err, store.ErrAPIKeyRotationPending) {
 			status = http.StatusConflict
 		}
-		writeError(w, status, err.Error(), s.redactor)
-		return
+		return hostConfigUpdateResult{status: status, err: err}
 	}
 
-	writeJSON(w, http.StatusAccepted, maskHostSecrets(reqCfg))
+	return hostConfigUpdateResult{status: http.StatusAccepted, host: maskHostSecrets(reqCfg)}
 }
 
 func (s *Server) saveSettingJSON(ctx context.Context, key string, val any) error {

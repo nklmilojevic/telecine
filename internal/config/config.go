@@ -82,6 +82,16 @@ func LoadWithEnv(path string, lookupEnv func(string) (string, bool)) (Config, er
 // newly created config file when path does not yet exist. Existing config files and environment
 // overrides are never overwritten on disk.
 func LoadWithEnvAndInit(path string, lookupEnv func(string) (string, bool), init InitOverrides) (Config, error) {
+	return loadWithEnv(path, lookupEnv, init, true)
+}
+
+// ReadWithEnv resolves the effective config without generating a key or writing the file.
+// A missing API key is allowed until initialization.
+func ReadWithEnv(path string, lookupEnv func(string) (string, bool), init InitOverrides) (Config, error) {
+	return loadWithEnv(path, lookupEnv, init, false)
+}
+
+func loadWithEnv(path string, lookupEnv func(string) (string, bool), init InitOverrides, initialize bool) (Config, error) {
 	cfg := Default()
 	fileExists := false
 
@@ -120,16 +130,18 @@ func LoadWithEnvAndInit(path string, lookupEnv func(string) (string, bool), init
 	}
 
 	persistReason := ""
-	if strings.TrimSpace(cfg.APIKey) == "" {
-		key, err := GenerateAPIKey()
-		if err != nil {
-			return Config{}, fmt.Errorf("generate api key: %w", err)
+	if initialize {
+		if strings.TrimSpace(cfg.APIKey) == "" {
+			key, err := GenerateAPIKey()
+			if err != nil {
+				return Config{}, fmt.Errorf("generate api key: %w", err)
+			}
+			cfg.APIKey = key
+			fileCfg.APIKey = key
+			persistReason = "generated api key"
+		} else if !fileExists && hasInitOverrides {
+			persistReason = "initialized config"
 		}
-		cfg.APIKey = key
-		fileCfg.APIKey = key
-		persistReason = "generated api key"
-	} else if !fileExists && hasInitOverrides {
-		persistReason = "initialized config"
 	}
 
 	if cfg.DBPath == "" {
@@ -140,7 +152,7 @@ func LoadWithEnvAndInit(path string, lookupEnv func(string) (string, bool), init
 		cfg.AuthMethod = norm
 	}
 
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.validate(initialize); err != nil {
 		return Config{}, err
 	}
 	if path != "" && persistReason != "" {
@@ -182,6 +194,15 @@ func ReadFileAPIKey(path string) (string, error) {
 // SaveAPIKey loads any existing config file at path (falling back to baseCfg when no file exists),
 // updates APIKey, and saves atomically while preserving an explicit or omitted db_path on disk.
 func SaveAPIKey(path string, baseCfg Config, newAPIKey string) error {
+	return saveAPIKey(path, baseCfg, nil, newAPIKey)
+}
+
+// ReplaceFileAPIKey updates an existing config only if its key matches expectedKey.
+func ReplaceFileAPIKey(path, expectedKey, newAPIKey string) error {
+	return saveAPIKey(path, Default(), &expectedKey, newAPIKey)
+}
+
+func saveAPIKey(path string, baseCfg Config, expectedKey *string, newAPIKey string) error {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
 		return errors.New("config path must not be empty")
@@ -194,8 +215,11 @@ func SaveAPIKey(path string, baseCfg Config, newAPIKey string) error {
 				return fmt.Errorf("decode %q: %w", trimmed, derr)
 			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if expectedKey != nil || !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if expectedKey != nil && !VerifyAPIKey(cfg.APIKey, *expectedKey) {
+		return errors.New("config file API key no longer matches the expected key")
 	}
 	cfg.APIKey = strings.TrimSpace(newAPIKey)
 	return savePreservingImplicitDBPath(trimmed, cfg)
@@ -263,6 +287,10 @@ func savePreservingImplicitDBPath(path string, cfg Config) error {
 
 // Validate checks configuration invariants.
 func (c Config) Validate() error {
+	return c.validate(true)
+}
+
+func (c Config) validate(requireAPIKey bool) error {
 	if c.Port < 1 || c.Port > 65535 {
 		return fmt.Errorf("invalid port %d: must be between 1 and 65535", c.Port)
 	}
@@ -278,7 +306,7 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.DBPath) == "" {
 		return errors.New("db_path must not be empty")
 	}
-	if strings.TrimSpace(c.APIKey) == "" {
+	if requireAPIKey && strings.TrimSpace(c.APIKey) == "" {
 		return errors.New("api_key must not be empty")
 	}
 	if _, ok := NormalizeAuthMethod(c.AuthMethod); !ok {

@@ -73,25 +73,27 @@ func QualitySourceFromRadarrID(id int) (QualitySource, bool) {
 	return s, ok
 }
 
-// SonarrID returns Sonarr's numeric QualitySource enum value (0..7).
-func (s QualitySource) SonarrID() int {
+// SonarrID returns Sonarr's numeric QualitySource enum value, if one exists.
+func (s QualitySource) SonarrID() (int, bool) {
 	switch s {
+	case QualitySourceUnknown:
+		return 0, true
 	case QualitySourceTV:
-		return 1
+		return 1, true
 	case QualitySourceTVRaw:
-		return 2
+		return 2, true
 	case QualitySourceWEBDL:
-		return 3
+		return 3, true
 	case QualitySourceWEBRip:
-		return 4
+		return 4, true
 	case QualitySourceDVD:
-		return 5
+		return 5, true
 	case QualitySourceBluray:
-		return 6
+		return 6, true
 	case QualitySourceBlurayRaw:
-		return 7
+		return 7, true
 	default:
-		return 0
+		return 0, false
 	}
 }
 
@@ -119,9 +121,10 @@ func QualitySourceFromSonarrID(id int) (QualitySource, bool) {
 	}
 }
 
-// QualitySourceFromSonarrName resolves Sonarr's string QualitySource names and raw aliases.
+// QualitySourceFromSonarrName resolves Sonarr aliases and canonical source names used by imports.
 func QualitySourceFromSonarrName(name string) (QualitySource, bool) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	switch normalized {
 	case "unknown":
 		return QualitySourceUnknown, true
 	case "television", "tv":
@@ -139,6 +142,9 @@ func QualitySourceFromSonarrName(name string) (QualitySource, bool) {
 	case "blurayraw":
 		return QualitySourceBlurayRaw, true
 	default:
+		if source := QualitySource(normalized); source.Valid() {
+			return source, true
+		}
 		return "", false
 	}
 }

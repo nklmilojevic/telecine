@@ -1503,10 +1503,8 @@ func (s *Service) processPolledTVItem(
 		}
 
 		sceneName := item.Title
-		isGrabbed := false
 		for _, hr := range dlHistory {
 			if hr.EventType == domain.HistoryEventGrabbed && completionKey.matchesHistoryMedia(hr) {
-				isGrabbed = true
 				if strings.TrimSpace(hr.SourceTitle) != "" {
 					sceneName = hr.SourceTitle
 				}
@@ -1516,11 +1514,11 @@ func (s *Service) processPolledTVItem(
 
 		seriesDir := s.resolveTVSeriesDir(ctx, series, settings.tvNaming)
 
-		grabbedEpIDs := grabbedEpisodeIDsFromHistory(dlHistory)
+		grabbedEpIDs := grabbedEpisodeIDsFromHistory(completionKey, dlHistory)
 		var assessed []importer.EpisodeCandidateAssessment
 		validateCandidates := func(candidates []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) error {
 			assessed = candidates
-			toValidate := unapprovedGrabCandidates(candidates, isGrabbed, grabbedEpIDs)
+			toValidate := unapprovedGrabCandidates(candidates, grabbedEpIDs)
 			if err := s.validateCompletedTVUpgradeCandidates(series, *tvState, sceneName, settings.tvMediaManagement, toValidate); err != nil {
 				return err
 			}
@@ -2224,11 +2222,11 @@ func evaluateCompletedTVEpisodeUpgrade(
 	return decision.IsUpgradable(profile, current, currentCFs, candidate, candidateCFs, properType)
 }
 
-func grabbedEpisodeIDsFromHistory(dlHistory []historyRecord) map[int64]struct{} {
+func grabbedEpisodeIDsFromHistory(key downloadCompletionKey, dlHistory []historyRecord) map[int64]struct{} {
 	ids := make(map[int64]struct{})
 	var seenLists map[string]struct{}
 	for _, ev := range dlHistory {
-		if ev.EventType != domain.HistoryEventGrabbed {
+		if ev.EventType != domain.HistoryEventGrabbed || !key.matchesHistoryMedia(ev) {
 			continue
 		}
 		if ev.EpisodeID != nil && *ev.EpisodeID > 0 {
@@ -2256,7 +2254,6 @@ func grabbedEpisodeIDsFromHistory(dlHistory []historyRecord) map[int64]struct{} 
 
 func unapprovedGrabCandidates(
 	candidates []importer.EpisodeCandidateAssessment,
-	isGrabbed bool,
 	grabbedEpIDs map[int64]struct{},
 ) []importer.EpisodeCandidateAssessment {
 	var unapproved []importer.EpisodeCandidateAssessment
@@ -2264,7 +2261,7 @@ func unapprovedGrabCandidates(
 		if c.AlreadyImported || c.DestinationNoOp || len(c.Episodes) == 0 {
 			continue
 		}
-		if !isGrabbed || len(grabbedEpIDs) == 0 {
+		if len(grabbedEpIDs) == 0 {
 			unapproved = append(unapproved, c)
 			continue
 		}

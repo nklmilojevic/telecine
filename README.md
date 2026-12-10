@@ -92,12 +92,20 @@ Authenticate with the current key and send the replacement to the Radarr-compati
 host endpoint. Omit `apiKey` when editing other host settings, and save changes to
 host passwords or client secrets in a separate request before rotating.
 
+In a private directory, create `current-key.header` and `replacement-key.json` with
+permissions `0600` before entering either key. Use a trusted editor (without backup
+files) to put `X-Api-Key: <current key>` on a single line in the header file and
+`{"apiKey":"<replacement key>"}` in the JSON file. Run curl from that directory:
+
 ```bash
-curl --request PUT 'http://localhost:8080/api/v3/config/host?rotateApiKey=true' \
-  --header "X-Api-Key: $CURRENT_API_KEY" \
+curl --silent --show-error --output /dev/null --write-out '%{http_code}\n' \
+  --request PUT 'http://localhost:8080/api/v3/config/host?rotateApiKey=true' \
+  --header @current-key.header \
   --header 'Content-Type: application/json' \
-  --data '{"apiKey":"<new-api-key>"}'
+  --data-binary @replacement-key.json
 ```
+
+A `202` response means rotation succeeded. Remove both credential files afterward.
 
 To deliberately restore a previously superseded key, use `allowSupersededApiKey=true`
 instead. If `TELECINE_API_KEY` manages the key, change the environment variable and

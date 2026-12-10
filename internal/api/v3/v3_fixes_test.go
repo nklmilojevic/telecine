@@ -54,6 +54,8 @@ func TestHostConfigLiveAPIKeyAuthMethodAndSecretRedaction(t *testing.T) {
 	}
 
 	redactor := config.NewRedactor(cfg.Secrets()...)
+	requireConfigDirectorySync(t, cfgPath)
+
 	srv, err := NewServer(ServerConfig{
 		Config:     &cfg,
 		ConfigPath: cfgPath,
@@ -188,6 +190,8 @@ func TestActivatePreservedAPIKeyConcurrentRaceSafe(t *testing.T) {
 	if err := config.SaveAPIKey(cfgPath, cfg, cfg.APIKey); err != nil {
 		t.Fatalf("SaveAPIKey: %v", err)
 	}
+
+	requireConfigDirectorySync(t, cfgPath)
 
 	srv, err := NewServer(ServerConfig{
 		Config:     &cfg,
@@ -1147,6 +1151,8 @@ func TestHostConfigPartialPUTConcurrencyFailedSaveRollbackAndEnvManagedKey(t *te
 		t.Fatalf("config.Save: %v", err)
 	}
 
+	requireConfigDirectorySync(t, cfgPath)
+
 	srv, err := NewServer(ServerConfig{
 		Config:     &cfg,
 		ConfigPath: cfgPath,
@@ -1238,6 +1244,18 @@ func TestHostConfigPartialPUTConcurrencyFailedSaveRollbackAndEnvManagedKey(t *te
 	}
 	if reloadedAfterRotate.APIKey != rotatedKey {
 		t.Fatalf("persisted config key after concurrent PUTs = %q, want %q", reloadedAfterRotate.APIKey, rotatedKey)
+	}
+
+	storedAfterRotate, err := st.ReadQueries().GetSetting(ctx, settingKeyHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hostAfterRotate HostConfigResource
+	if err := json.Unmarshal([]byte(storedAfterRotate.ValueJson), &hostAfterRotate); err != nil {
+		t.Fatal(err)
+	}
+	if hostAfterRotate.LogLevel != "debug" {
+		t.Fatalf("persisted logLevel after concurrent PUTs = %q, want debug", hostAfterRotate.LogLevel)
 	}
 
 	// 3) Malformed stored host setting must NOT cause activatePreservedAPIKey to fail after activation.
@@ -1572,6 +1590,8 @@ func TestHostConfigKeyRotationDoesNotLeakEnvOnlySecrets(t *testing.T) {
 		t.Fatalf("expected env-injected TMDBAPIKey, got %q", cfg.TMDBAPIKey)
 	}
 
+	requireConfigDirectorySync(t, cfgPath)
+
 	srv, err := NewServer(ServerConfig{
 		Config:     &cfg,
 		ConfigPath: cfgPath,
@@ -1644,6 +1664,8 @@ func TestSonarrAndProwlarrMigrationPreserveAPIKeySerializesExistingConfig(t *tes
 	if err != nil {
 		t.Fatalf("LoadWithEnv: %v", err)
 	}
+
+	requireConfigDirectorySync(t, cfgPath)
 
 	srv, err := NewServer(ServerConfig{
 		Config:     &cfg,
@@ -2237,6 +2259,8 @@ func TestRotateAPIKeyKeepsImplicitDBPathWithEnvDataDir(t *testing.T) {
 		t.Fatalf("initial DBPath = %q, want %q", cfg.DBPath, wantDB)
 	}
 
+	requireConfigDirectorySync(t, cfgPath)
+
 	st, err := store.Open(ctx, cfg.DBPath)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -2271,6 +2295,8 @@ func TestRotateAPIKeyKeepsImplicitDBPathWithEnvDataDir(t *testing.T) {
 		t.Fatalf("PUT /api/v3/config/host status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
+	envDataDir = t.TempDir()
+	wantDB = filepath.Join(envDataDir, "telecine.db")
 	reloaded, err := config.LoadWithEnv(cfgPath, lookup)
 	if err != nil {
 		t.Fatalf("reload config with TELECINE_DATA_DIR: %v", err)
@@ -2611,6 +2637,8 @@ func TestHostConfigRejectsSupersededAPIKeyWithoutExplicitIntent(t *testing.T) {
 		t.Fatalf("SaveAPIKey: %v", err)
 	}
 
+	requireConfigDirectorySync(t, cfgPath)
+
 	srv, err := NewServer(ServerConfig{
 		Config:     &cfg,
 		ConfigPath: cfgPath,
@@ -2823,6 +2851,8 @@ func TestHostConfigKeyRotationPreservesFormsSessionExpiry(t *testing.T) {
 	}
 
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	requireConfigDirectorySync(t, cfgPath)
+
 	srv, err := NewServer(ServerConfig{
 		Config:     &cfg,
 		ConfigPath: cfgPath,

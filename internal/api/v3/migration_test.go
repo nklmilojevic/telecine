@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	_ "modernc.org/sqlite"
 )
@@ -146,6 +148,53 @@ func requireMigrationKeyPersistenceBoundary(t *testing.T, srv *Server) {
 	}
 }
 
+func TestMigrationPreserveAPIKeyPreflightAndPostImportConflict(t *testing.T) {
+	const sourceKey = "migration-source-test-key"
+	for _, app := range []struct {
+		name, field, table string
+		backup             func(*testing.T, string) []byte
+	}{
+		{"radarr", "backup", "movies", buildTestRadarrBackupZip},
+		{"sonarr", "file", "series", buildTestSonarrBackupZip},
+		{"prowlarr", "file", "indexers", buildTestProwlarrBackupZip},
+	} {
+		t.Run(app.name, func(t *testing.T) {
+			zip := app.backup(t, sourceKey)
+			for _, tc := range []struct {
+				name, message string
+				status, rows  int
+			}{
+				{"directory sync unavailable", "without durable config directory sync", http.StatusInternalServerError, 0},
+				{"pending rotation", "data import committed, but API key activation failed: an API key rotation is already pending", http.StatusConflict, 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					srv, _, _, _ := newAuthTestServer(t, config.AuthMethodForms)
+					key := srv.CurrentAPIKey()
+					if tc.status == http.StatusConflict {
+						srv.syncConfigDir = func(string) error { return nil }
+						if err := srv.saveSettingJSON(context.Background(), store.PendingAPIKeyRotationSetting, struct{}{}); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						srv.syncConfigDir = func(string) error { return errors.ErrUnsupported }
+					}
+					rec := doAppMultipartMigration(t, srv, "/api/v3/migration/"+app.name, key, app.field, app.name+".zip", zip, map[string]string{"preserveApiKey": "true"})
+					if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.message) {
+						t.Fatalf("migration: status %d, body %s; want %d and %q", rec.Code, rec.Body.String(), tc.status, tc.message)
+					}
+					var rows int
+					if err := srv.store.ReaderDB().QueryRow("SELECT COUNT(*) FROM " + app.table).Scan(&rows); err != nil || rows != tc.rows {
+						t.Fatalf("imported rows = %d, err = %v, want %d rows", rows, err, tc.rows)
+					}
+					if srv.CurrentAPIKey() != key {
+						t.Fatal("failed key activation changed the live key")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestRadarrMigrationMultipartAndPreserveAPIKey(t *testing.T) {
 	cfgDir := t.TempDir()
 	cfgPath := filepath.Join(cfgDir, "config.yaml")
@@ -162,6 +211,7 @@ func TestRadarrMigrationMultipartAndPreserveAPIKey(t *testing.T) {
 		t.Fatalf("seed config.yaml: %v", err)
 	}
 
+	requireConfigDirectorySync(t, cfgPath)
 	requireMigrationKeyPersistenceBoundary(t, srv)
 	zipBytes := buildTestRadarrBackupZip(t, radarrKey)
 
@@ -555,6 +605,7 @@ func TestSonarrMigrationMultipartLiveAndPreserveAPIKey(t *testing.T) {
 		t.Fatalf("seed config.yaml: %v", err)
 	}
 
+	requireConfigDirectorySync(t, cfgPath)
 	requireMigrationKeyPersistenceBoundary(t, srv)
 	zipBytes := buildTestSonarrBackupZip(t, sonarrKey)
 
@@ -684,6 +735,7 @@ func TestProwlarrMigrationMultipartLiveAndPreserveAPIKey(t *testing.T) {
 		t.Fatalf("seed config.yaml: %v", err)
 	}
 
+	requireConfigDirectorySync(t, cfgPath)
 	requireMigrationKeyPersistenceBoundary(t, srv)
 	zipBytes := buildTestProwlarrBackupZip(t, prowlarrKey)
 

@@ -2540,9 +2540,6 @@ func (s *Service) buildImporterWithInputs(inputs importerInputs, mediaType domai
 	cfg.NamingConfig = inputs.settings.naming
 	cfg.CustomFormats = inputs.cfs
 	cfg.Clock = s.nowFn
-	if s.library != nil {
-		cfg.MovieLocker = s.library.LockMovie
-	}
 	if s.readinessAge > 0 {
 		cfg.ReadinessAge = s.readinessAge
 	}

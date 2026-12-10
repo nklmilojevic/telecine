@@ -150,7 +150,7 @@ func (s *Server) rotateAPIKey(w http.ResponseWriter, r *http.Request, state cred
 		}); err != nil {
 			return err
 		}
-		if err := config.SaveAPIKey(s.configPath, config.Default(), nextKey); err != nil {
+		if err := config.ReplaceFileAPIKey(s.configPath, previousKey, nextKey); err != nil {
 			return s.discardAPIKeyRotation(ctx, fmt.Errorf("persist API key: %w", err))
 		}
 		if err := s.syncConfigDir(s.configPath); err != nil {
@@ -161,7 +161,7 @@ func (s *Server) rotateAPIKey(w http.ResponseWriter, r *http.Request, state cred
 		if !journaled {
 			return err
 		}
-		if rollbackErr := config.SaveAPIKey(s.configPath, config.Default(), previousKey); rollbackErr != nil {
+		if rollbackErr := config.ReplaceFileAPIKey(s.configPath, nextKey, previousKey); rollbackErr != nil {
 			return fmt.Errorf("%w (config rollback failed: %v; restart to reconcile the pending rotation)", err, rollbackErr)
 		}
 		if syncErr := s.syncConfigDir(s.configPath); syncErr != nil {

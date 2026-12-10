@@ -151,7 +151,7 @@ func (s *Server) handleCreateCustomFormat(w http.ResponseWriter, r *http.Request
 	}
 	res.ID = 0
 
-	cf, failures := s.validateAndBuildCustomFormat(r.Context(), res)
+	cf, failures := s.validateAndBuildCustomFormat(r.Context(), res, nil)
 	if len(failures) > 0 {
 		writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
 		return
@@ -233,7 +233,12 @@ func (s *Server) handleUpdateCustomFormat(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	cf, failures := s.validateAndBuildCustomFormat(r.Context(), res)
+	existing, err := customFormatFromSQLC(existingRow)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	cf, failures := s.validateAndBuildCustomFormat(r.Context(), res, existing.Specifications)
 	if len(failures) > 0 {
 		writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
 		return
@@ -406,7 +411,7 @@ func (s *Server) handleCustomFormatSchema(w http.ResponseWriter, _ *http.Request
 	writeJSON(w, http.StatusOK, customFormatSchemaResources())
 }
 
-func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFormatResource) (domain.CustomFormat, []ValidationFailure) {
+func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFormatResource, existingSpecs []domain.CustomFormatSpecification) (domain.CustomFormat, []ValidationFailure) {
 	var failures []ValidationFailure
 	name := strings.TrimSpace(res.Name)
 	if name == "" {
@@ -464,6 +469,7 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 	if len(failures) > 0 {
 		return domain.CustomFormat{}, failures
 	}
+	preserveSourceMatching(specs, existingSpecs)
 
 	inc := false
 	if res.IncludeCustomFormatWhenRenaming != nil {
@@ -476,6 +482,33 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 		IncludeCustomFormatWhenRenaming: inc,
 		Specifications:                  specs,
 	}, nil
+}
+
+func preserveSourceMatching(specs, existing []domain.CustomFormatSpecification) {
+	if len(existing) == 0 {
+		return
+	}
+	type sourceCondition struct {
+		name   string
+		source domain.QualitySource
+	}
+	stored := make(map[sourceCondition][]bool)
+	for _, spec := range existing {
+		if source, ok := spec.Spec.(domain.SourceSpecification); ok {
+			key := sourceCondition{source.Name, source.Source}
+			stored[key] = append(stored[key], source.DistinguishRaw)
+		}
+	}
+	for i, spec := range specs {
+		if source, ok := spec.Spec.(domain.SourceSpecification); ok {
+			key := sourceCondition{source.Name, source.Source}
+			if matches := stored[key]; len(matches) > 0 {
+				source.DistinguishRaw = matches[0]
+				specs[i].Spec = source
+				stored[key] = matches[1:]
+			}
+		}
+	}
 }
 
 func syncProfilesCustomFormatAdded(ctx context.Context, q *sqlc.Queries, cfID int64) error {

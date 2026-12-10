@@ -299,10 +299,15 @@ func TestGetReleasesUsesProxyAwareDefaultFactoryWhenNoCustomFactoryInjected(t *t
 	t.Cleanup(func() { _ = st.Close() })
 
 	// Start an HTTP proxy server that records requests and serves a minimal Torznab XML response.
-	var proxyHits atomic.Int32
+	var proxyHits, capsHits atomic.Int32
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxyHits.Add(1)
 		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Get("t") == "caps" {
+			capsHits.Add(1)
+			_, _ = w.Write([]byte(`<caps><searching><tv-search available="yes" supportedParams="q,season,ep"/></searching></caps>`))
+			return
+		}
 		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
   <channel>
@@ -346,7 +351,7 @@ func TestGetReleasesUsesProxyAwareDefaultFactoryWhenNoCustomFactoryInjected(t *t
 		APIKey:     "key",
 		Categories: []int{5000},
 	})
-	if _, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
+	idxRow, err := st.WriteQueries().CreateIndexer(ctx, sqlc.CreateIndexerParams{
 		Kind:                    string(domain.IndexerKindTorznab),
 		Name:                    "ProxiedIndexer",
 		Enabled:                 1,
@@ -356,7 +361,8 @@ func TestGetReleasesUsesProxyAwareDefaultFactoryWhenNoCustomFactoryInjected(t *t
 		Priority:                25,
 		TagsJson:                `[]`,
 		SettingsJson:            string(idxSettings),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateIndexer: %v", err)
 	}
 
@@ -425,6 +431,33 @@ func TestGetReleasesUsesProxyAwareDefaultFactoryWhenNoCustomFactoryInjected(t *t
 	}
 	if len(releases) != 1 || !strings.Contains(releases[0].Title, "PROXY") {
 		t.Fatalf("expected proxied release, got %+v", releases)
+	}
+
+	idx, err := srv.getIndexer(ctx, idxRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(indexerToResource(idx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	testReq := httptest.NewRequest(http.MethodPost, "/api/v3/indexer/test", strings.NewReader(string(body)))
+	testReq.Header.Set("X-Api-Key", cfg.APIKey)
+	testReq.Header.Set("Content-Type", "application/json")
+	testRec := httptest.NewRecorder()
+	srv.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusNoContent || capsHits.Load() != 1 {
+		t.Fatalf("POST indexer/test: status %d, proxied caps requests %d, body %s", testRec.Code, capsHits.Load(), testRec.Body.String())
+	}
+
+	testAllReq := httptest.NewRequest(http.MethodPost, "/api/v3/indexer/testall", nil)
+	testAllReq.Header.Set("X-Api-Key", cfg.APIKey)
+	testAllRec := httptest.NewRecorder()
+	srv.ServeHTTP(testAllRec, testAllReq)
+	var results []ProviderTestAllResult
+	if err := json.Unmarshal(testAllRec.Body.Bytes(), &results); testAllRec.Code != http.StatusOK || err != nil ||
+		len(results) != 1 || !results[0].IsValid || results[0].ID != idxRow.ID || capsHits.Load() != 2 {
+		t.Fatalf("POST indexer/testall: status %d, proxied caps requests %d, body %s", testAllRec.Code, capsHits.Load(), testAllRec.Body.String())
 	}
 }
 
@@ -1207,6 +1240,9 @@ func TestListSeriesBulkHydrationMatchesSingleSeries(t *testing.T) {
 		if got.NextAiring == nil || *got.NextAiring != futureAirUTC || got.PreviousAiring == nil || *got.PreviousAiring != wantPrevAir || got.LastAired == nil || *got.LastAired != wantPrevAir {
 			t.Fatalf("series %d air dates unexpected: next=%v prev=%v last=%v (want prev=%q)", id, got.NextAiring, got.PreviousAiring, got.LastAired, wantPrevAir)
 		}
+		if wantAiredEps == 2 && got.Statistics.PercentOfEpisodes != 50 {
+			t.Fatalf("series %d completion = %v%%, want 50%%", id, got.Statistics.PercentOfEpisodes)
+		}
 		if !reflect.DeepEqual(got.Statistics, single.Statistics) || !reflect.DeepEqual(got.Statistics, direct.Statistics) {
 			t.Fatalf("series %d stats mismatch: bulk=%+v single=%+v direct=%+v", id, got.Statistics, single.Statistics, direct.Statistics)
 		}
@@ -1231,12 +1267,15 @@ func TestListSeriesBulkHydrationMatchesSingleSeries(t *testing.T) {
 				if s.Statistics.EpisodeFileCount != 1 || s.Statistics.SizeOnDisk != wantSize || s.Statistics.EpisodeCount != wantAiredEps || s.Statistics.TotalEpisodeCount != wantAiredEps+1 {
 					t.Fatalf("series %d season 1 stats=%+v", id, s.Statistics)
 				}
+				if wantAiredEps == 2 && s.Statistics.PercentOfEpisodes != 50 {
+					t.Fatalf("series %d season 1 completion = %v%%, want 50%%", id, s.Statistics.PercentOfEpisodes)
+				}
 				if !reflect.DeepEqual(s.Statistics.ReleaseGroups, []string{fmt.Sprintf("GRP%d", i+1)}) {
 					t.Fatalf("series %d season 1 releaseGroups=%v", id, s.Statistics.ReleaseGroups)
 				}
 			}
 			if s.SeasonNumber == 2 {
-				if s.Statistics.EpisodeCount != 0 || s.Statistics.TotalEpisodeCount != 2 || s.Statistics.NextAiring == nil || *s.Statistics.NextAiring != earlierAir.Format(time.RFC3339) {
+				if s.Statistics.EpisodeCount != 0 || s.Statistics.TotalEpisodeCount != 2 || s.Statistics.PercentOfEpisodes != 0 || s.Statistics.NextAiring == nil || *s.Statistics.NextAiring != earlierAir.Format(time.RFC3339) {
 					t.Fatalf("series %d season 2 stats=%+v", id, s.Statistics)
 				}
 			}
@@ -1999,13 +2038,19 @@ func TestSonarrHostConfigRejectsAPIKeyChangeAndDoesNotPersistLiveKey(t *testing.
 		t.Fatalf("NewServer: %v", err)
 	}
 	for _, path := range []string{"/api/v3/config/host", "/api/v3/config/host/1"} {
-		req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(`{"instanceName":"ShouldNotSave"}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Api-Key", envLiveKey)
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("PUT %s with denied shared authorization: status=%d, want 401", path, rec.Code)
+		for _, method := range []string{http.MethodGet, http.MethodPut} {
+			body := ""
+			if method == http.MethodPut {
+				body = `{"instanceName":"ShouldNotSave"}`
+			}
+			req := httptest.NewRequest(method, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Api-Key", envLiveKey)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), envLiveKey) {
+				t.Fatalf("%s %s with denied shared authorization: want 401 without the live key, got %d", method, path, rec.Code)
+			}
 		}
 	}
 	sharedAuthorized = true
@@ -2189,6 +2234,7 @@ func TestManualSeasonPackGrabRecordsAllEpisodeIDsInHistory(t *testing.T) {
 	}
 
 	recordedRowEpIDs := make(map[int64]bool, len(epIDs))
+	packLists := 0
 	for _, hr := range histRows {
 		if hr.EventType != string(domain.HistoryEventGrabbed) {
 			t.Fatalf("unexpected history event type %q", hr.EventType)
@@ -2202,6 +2248,10 @@ func TestManualSeasonPackGrabRecordsAllEpisodeIDsInHistory(t *testing.T) {
 		if err := json.Unmarshal([]byte(hr.DataJson), &data); err != nil {
 			t.Fatalf("unmarshal DataJson %q: %v", hr.DataJson, err)
 		}
+		if data["episodeIds"] == "" {
+			continue
+		}
+		packLists++
 		var dataEpIDs []int64
 		if err := json.Unmarshal([]byte(data["episodeIds"]), &dataEpIDs); err != nil {
 			t.Fatalf("unmarshal data.episodeIds %q: %v", data["episodeIds"], err)
@@ -2209,6 +2259,9 @@ func TestManualSeasonPackGrabRecordsAllEpisodeIDsInHistory(t *testing.T) {
 		if !reflect.DeepEqual(dataEpIDs, epIDs) {
 			t.Fatalf("history data.episodeIds = %v, want %v", dataEpIDs, epIDs)
 		}
+	}
+	if packLists != 1 {
+		t.Fatalf("expected one complete episode list, found %d", packLists)
 	}
 	for _, wantID := range epIDs {
 		if !recordedRowEpIDs[wantID] {

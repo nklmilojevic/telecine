@@ -295,7 +295,12 @@ func (s *Server) handleTestIndexer(w http.ResponseWriter, r *http.Request) {
 		writeProviderError(w, err, s.redactor)
 		return
 	}
-	if err := s.testIndexerConfig(r.Context(), cfg); err != nil {
+	test, err := s.newIndexerTester(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if err := test(cfg); err != nil {
 		writeValidationErrors(w, http.StatusBadRequest, []ValidationFailure{{
 			ErrorMessage: err.Error(),
 			Severity:     "error",
@@ -311,20 +316,29 @@ func (s *Server) handleTestAllIndexers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	test, err := s.newIndexerTester(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
 	results := make([]ProviderTestAllResult, 0, len(items))
 	for _, cfg := range items {
-		results = append(results, runTestAllEntry(cfg.ID, s.testIndexerConfig(r.Context(), cfg), s.redactor))
+		results = append(results, runTestAllEntry(cfg.ID, test(cfg), s.redactor))
 	}
 	writeJSON(w, http.StatusOK, results)
 }
 
-func (s *Server) testIndexerConfig(ctx context.Context, cfg domain.IndexerConfig) error {
-	client, err := s.indexerFactory(cfg)
-	if err != nil {
-		return err
+func (s *Server) newIndexerTester(ctx context.Context) (func(domain.IndexerConfig) error, error) {
+	var proxies []domain.IndexerProxyConfig
+	if !s.customIndexerFactory {
+		var err error
+		proxies, err = s.loadIndexerProxies(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	_, err = client.Test(ctx)
-	return err
+	hub := s.newIndexerHub()
+	return func(cfg domain.IndexerConfig) error { return hub.TestIndexer(ctx, cfg, proxies) }, nil
 }
 
 func (s *Server) handleBulkUpdateIndexers(w http.ResponseWriter, r *http.Request) {

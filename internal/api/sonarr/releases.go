@@ -145,19 +145,7 @@ func (s *Server) handleGetReleases(w http.ResponseWriter, r *http.Request) {
 		epNumPtr = &en
 	}
 
-	hubOpts := []indexer.HubOption{
-		indexer.WithHubStats(s.stats),
-		indexer.WithHubClock(s.nowFn),
-		indexer.WithHubRedactor(s.redactor),
-	}
-	if s.customIndexerFactory {
-		hubOpts = append(hubOpts, indexer.WithHubClientFactory(func(cfg domain.IndexerConfig, _ *domain.IndexerProxyConfig) (indexer.Client, error) {
-			return s.indexerFactory(cfg)
-		}))
-	}
-	hub := indexer.NewHub(hubOpts...)
-
-	searchRes := hub.SearchTV(ctx, eligible, proxies, indexer.TVSearchQuery{
+	searchRes := s.newIndexerHub().SearchTV(ctx, eligible, proxies, indexer.TVSearchQuery{
 		Title:   ser.Title,
 		TVDBID:  ser.TVDBID,
 		IMDbID:  ser.IMDbID,
@@ -686,17 +674,22 @@ func (s *Server) performGrab(ctx context.Context, ser domain.Series, eps []domai
 		"downloadClient": chosen.Name,
 		"guid":           rel.GUID,
 	}
-	if len(epIDs) > 0 {
-		if epBytes, merr := json.Marshal(epIDs); merr == nil {
-			dataMap["episodeIds"] = string(epBytes)
-		}
-	}
 	dataBytes, _ := json.Marshal(dataMap)
+	packData := dataBytes
+	if len(epIDs) > 0 {
+		epBytes, _ := json.Marshal(epIDs)
+		dataMap["episodeIds"] = string(epBytes)
+		packData, _ = json.Marshal(dataMap)
+	}
 	nowStr := formatTimeUTC(s.nowFn())
 
 	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		if len(eps) > 0 {
-			for _, ep := range eps {
+			for i, ep := range eps {
+				rowData := dataBytes
+				if i == 0 {
+					rowData = packData
+				}
 				if _, herr := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
 					SeriesID:      sql.NullInt64{Int64: ser.ID, Valid: true},
 					EpisodeID:     sql.NullInt64{Int64: ep.ID, Valid: true},
@@ -705,7 +698,7 @@ func (s *Server) performGrab(ctx context.Context, ser domain.Series, eps []domai
 					LanguagesJson: string(lBytes),
 					EventType:     string(domain.HistoryEventGrabbed),
 					DownloadID:    dlID,
-					DataJson:      string(dataBytes),
+					DataJson:      string(rowData),
 					Date:          nowStr,
 				}); herr != nil {
 					return herr

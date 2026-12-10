@@ -23,6 +23,34 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store"
 )
 
+func TestIssueVerifiedLoginSessionUsesCurrentSigningCredentials(t *testing.T) {
+	srv, _, _, _ := newAuthTestServer(t, config.AuthMethodForms)
+	srv.setAuthState(config.AuthMethodForms, "admin", "verified-account-hash")
+	verified := srv.CurrentAuthState()
+	login := httptest.NewRequest(http.MethodPost, "/api/v3/auth/login", nil)
+
+	srv.setAPIKey("new-login-session-signing-key", "rotated-session-generation")
+	rec := httptest.NewRecorder()
+	if state, ok := srv.issueVerifiedLoginSession(rec, login, verified, false); !ok || state != verified {
+		t.Fatal("key rotation did not allow the unchanged verified account to log in")
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("login issued %d cookies, want one", len(cookies))
+	}
+	check := httptest.NewRequest(http.MethodGet, "/api/v3/auth/status", nil)
+	check.AddCookie(cookies[0])
+	if !srv.ValidateBrowserSession(check) {
+		t.Fatal("fresh login cookie is not valid under the rotated key and generation")
+	}
+
+	srv.setAuthState(config.AuthMethodForms, verified.Username, "changed-account-hash")
+	rec = httptest.NewRecorder()
+	if _, ok := srv.issueVerifiedLoginSession(rec, login, verified, false); ok || len(rec.Result().Cookies()) != 0 {
+		t.Fatal("stale account verification issued a cookie")
+	}
+}
+
 func newAuthTestServer(t *testing.T, authMethod string) (*Server, *store.Store, string, *time.Time) {
 	t.Helper()
 	dir := t.TempDir()

@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/api/sonarr"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -2144,7 +2145,8 @@ func TestSonarrImportCustomFormatSourceMappingAndDistinguishRaw(t *testing.T) {
 		{"type":"SourceSpecification","body":{"name":"BlurayRadarrFallback","value":9,"negate":false,"required":false}},
 		{"type":"SourceSpecification","body":{"name":"TVRawStr1","value":"televisionraw","negate":false,"required":false}},
 		{"type":"SourceSpecification","body":{"name":"TVRawStr2","value":"tvraw","negate":false,"required":false}},
-		{"type":"SourceSpecification","body":{"name":"BlurayRawStr","value":"blurayraw","negate":false,"required":false}}
+		{"type":"SourceSpecification","body":{"name":"BlurayRawStr","value":"blurayraw","negate":false,"required":false}},
+		{"type":"SourceSpecification","body":{"name":"CAM","value":"cam","negate":false,"required":false}}
 	]`
 	if _, err := db.Exec(`INSERT INTO CustomFormats (Id, Name, Specifications, IncludeCustomFormatWhenRenaming) VALUES (99, 'Sonarr-Sources-Test', ?, 0)`, specsJSON); err != nil {
 		_ = db.Close()
@@ -2178,8 +2180,54 @@ func TestSonarrImportCustomFormatSourceMappingAndDistinguishRaw(t *testing.T) {
 		t.Fatalf("expected imported custom format 'Sonarr-Sources-Test', got %+v", cfs)
 	}
 
+	const key = "sonarr-custom-format-test-key"
+	srv, err := sonarr.NewServer(sonarr.ServerConfig{Store: st, APIKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/api/v3/customformat/%d", found.ID)
+	get := httptest.NewRequest(http.MethodGet, path, nil)
+	get.Header.Set("X-Api-Key", key)
+	getRec := httptest.NewRecorder()
+	srv.ServeHTTP(getRec, get)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET imported custom format: %d %s", getRec.Code, getRec.Body.String())
+	}
+	var updated sonarr.CustomFormatResource
+	if err := json.Unmarshal(getRec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	returned := map[string]any{}
+	for _, spec := range updated.Specifications {
+		for _, field := range spec.Fields {
+			if field.Name == "value" {
+				returned[spec.Name] = field.Value
+			}
+		}
+	}
+	if returned["CAM"] != "cam" || returned["BlurayRadarrFallback"] != float64(6) {
+		t.Fatalf("CAM and fallback Blu-ray API values = %v and %v, want cam and 6", returned["CAM"], returned["BlurayRadarrFallback"])
+	}
+	updated.Name += " (edited)"
+	body, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := httptest.NewRequest(http.MethodPut, path, strings.NewReader(string(body)))
+	put.Header.Set("X-Api-Key", key)
+	put.Header.Set("Content-Type", "application/json")
+	putRec := httptest.NewRecorder()
+	srv.ServeHTTP(putRec, put)
+	if putRec.Code != http.StatusAccepted {
+		t.Fatalf("PUT imported custom format: %d %s", putRec.Code, putRec.Body.String())
+	}
+	row, err := st.ReadQueries().GetCustomFormat(ctx, found.ID)
+	if err != nil || row.Name != updated.Name {
+		t.Fatalf("custom format edit was not persisted: %v", err)
+	}
+
 	var specs []domain.CustomFormatSpecification
-	if err := json.Unmarshal([]byte(found.SpecificationsJson), &specs); err != nil {
+	if err := json.Unmarshal([]byte(row.SpecificationsJson), &specs); err != nil {
 		t.Fatalf("unmarshal specifications: %v", err)
 	}
 	type wantSpec struct {
@@ -2196,6 +2244,7 @@ func TestSonarrImportCustomFormatSourceMappingAndDistinguishRaw(t *testing.T) {
 		"TVRawStr1":            {source: domain.QualitySourceTVRaw, distinguishRaw: false},
 		"TVRawStr2":            {source: domain.QualitySourceTVRaw, distinguishRaw: false},
 		"BlurayRawStr":         {source: domain.QualitySourceBlurayRaw, distinguishRaw: false},
+		"CAM":                  {source: domain.QualitySourceCAM, distinguishRaw: false},
 	}
 	if len(specs) != len(wantByName) {
 		t.Fatalf("got %d specifications, want %d", len(specs), len(wantByName))

@@ -145,7 +145,7 @@ func TestSchedulerMovieImportSerializesWithSubtitleSidecarWrite(t *testing.T) {
 		t.Fatalf("scheduler.NewService: %v", err)
 	}
 
-	// Build importer directly via scheduler.buildImporter so we verify its MovieLocker wiring.
+	// Verify the scheduler-built importer's default store lock contends with subtitle writes.
 	imp, err := schedSvc.buildImporter(ctx)
 	if err != nil {
 		t.Fatalf("schedSvc.buildImporter: %v", err)

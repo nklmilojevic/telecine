@@ -1798,7 +1798,11 @@ func customFormatSpecToSchema(spec domain.CustomFormatSpec) CustomFormatSpecific
 		fields = []FieldResource{{Name: "value", Label: "Flag", Type: "select", SelectOptions: indexerFlagSelectOptions(), Value: int(s.Flag)}}
 	case domain.SourceSpecification:
 		implName = "Source"
-		fields = []FieldResource{{Name: "value", Label: "Source", Type: "select", SelectOptions: qualitySourceSelectOptions(), Value: s.Source.SonarrID()}}
+		value := FieldResource{Name: "value", Label: "Source", Type: "textbox", Value: string(s.Source)}
+		if id, ok := s.Source.SonarrID(); ok {
+			value.Type, value.SelectOptions, value.Value = "select", qualitySourceSelectOptions(), id
+		}
+		fields = []FieldResource{value}
 	case domain.ResolutionSpecification:
 		implName = "Resolution"
 		fields = []FieldResource{{Name: "value", Label: "Resolution", Type: "select", SelectOptions: resolutionSelectOptions(), Value: s.Resolution}}

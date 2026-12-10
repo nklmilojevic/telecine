@@ -919,16 +919,11 @@ func convertCustomFormatSpec(specType, name string, negate, required bool, pm pr
 					return nil, fmt.Errorf("unknown quality source id %d", n)
 				}
 			} else if s, ok := v.(string); ok {
-				if mapped, valid := domain.QualitySourceFromSonarrName(s); valid {
-					src = mapped
-				} else {
-					cand := domain.QualitySource(strings.ToLower(strings.TrimSpace(s)))
-					if !cand.Valid() {
-						return nil, fmt.Errorf("unknown quality source %q", s)
-					}
-					src = cand
-					useSonarrSemantics = false
+				mapped, valid := domain.QualitySourceFromSonarrName(s)
+				if !valid {
+					return nil, fmt.Errorf("unknown quality source %q", s)
 				}
+				src = mapped
 			}
 		}
 		if useSonarrSemantics {

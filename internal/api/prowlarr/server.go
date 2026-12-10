@@ -280,15 +280,15 @@ func (c *searchCache) put(parsed []indexer.ParsedRelease) []indexer.ParsedReleas
 	batchKeys := make(map[string]struct{}, capHint)
 
 	for _, p := range parsed {
+		if c.maxSize > 0 && len(kept) >= c.maxSize {
+			break
+		}
 		if strings.TrimSpace(p.Release.GUID) == "" {
 			continue
 		}
 		key := cacheKey(p.Release.IndexerID, p.Release.GUID)
 		if _, inBatch := batchKeys[key]; inBatch {
 			continue
-		}
-		if c.maxSize > 0 && len(kept) >= c.maxSize {
-			break
 		}
 		batchKeys[key] = struct{}{}
 		kept = append(kept, p)

@@ -41,6 +41,41 @@ func TestValidateTVImportFreeSpaceUsesImporterDestination(t *testing.T) {
 	}
 }
 
+func TestGrabbedEpisodeIDsFromHistoryUsesPackRowsForMatchingSeries(t *testing.T) {
+	seriesID, otherSeriesID := int64(1), int64(2)
+	first, second, third, unrelated := int64(11), int64(12), int64(13), int64(21)
+	key := downloadCompletionKey{mediaType: domain.MediaTypeSeries, mediaID: seriesID}
+	grabbed := domain.HistoryEvent{EventType: domain.HistoryEventGrabbed}
+	pack := grabbed
+	pack.Data = map[string]string{"episodeIds": "[11,12,13]"}
+	history := []historyRecord{
+		{HistoryEvent: grabbed, SeriesID: &seriesID, EpisodeID: &second},
+		{HistoryEvent: grabbed, SeriesID: &seriesID, EpisodeID: &third},
+		{HistoryEvent: grabbed, SeriesID: &otherSeriesID, EpisodeID: &unrelated},
+		{HistoryEvent: pack, SeriesID: &seriesID, EpisodeID: &first},
+	}
+	for _, tc := range []struct {
+		name    string
+		records []historyRecord
+		want    []int64
+	}{
+		{"pack rows", history, []int64{first, second, third}},
+		{"individual rows only", history[:3], []int64{second, third}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids := grabbedEpisodeIDsFromHistory(key, tc.records)
+			if len(ids) != len(tc.want) {
+				t.Fatalf("approved episodes = %v, want %v", ids, tc.want)
+			}
+			for _, id := range tc.want {
+				if _, ok := ids[id]; !ok {
+					t.Fatalf("missing approved episode %d in %v", id, ids)
+				}
+			}
+		})
+	}
+}
+
 func TestCompletedTVUpgradeChecksUnapprovedEpisodeInMultiEpisodeFile(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -55,23 +90,17 @@ func TestCompletedTVUpgradeChecksUnapprovedEpisodeInMultiEpisodeFile(t *testing.
 		EpisodeFile: domain.EpisodeFile{Quality: domain.QualityModel{Quality: domain.QualityWEBDL720p}},
 	}
 	existing.Path = filepath.Join(dir, "Example - S01E02.mkv")
-	if err := os.WriteFile(existing.Path, []byte("video"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(existing.Path, candidate.SourcePath); err != nil {
-		t.Fatal(err)
-	}
 	candidate.ExistingFiles = []domain.EpisodeFile{existing}
 	grabbed := map[int64]struct{}{approved.ID: {}}
 	candidate.DestinationPath = existing.Path
 	candidate.DestinationNoOp = true
-	if got := unapprovedGrabCandidates([]importer.EpisodeCandidateAssessment{candidate}, true, grabbed); len(got) != 0 {
+	if got := unapprovedGrabCandidates([]importer.EpisodeCandidateAssessment{candidate}, grabbed); len(got) != 0 {
 		t.Fatal("a candidate the importer will not transfer does not need upgrade validation")
 	}
 	candidate.Episodes = []domain.Episode{approved, unapproved}
 	candidate.DestinationPath = filepath.Join(dir, "Example - S01E01-E02.mkv")
 	candidate.DestinationNoOp = false
-	toValidate := unapprovedGrabCandidates([]importer.EpisodeCandidateAssessment{candidate}, true, grabbed)
+	toValidate := unapprovedGrabCandidates([]importer.EpisodeCandidateAssessment{candidate}, grabbed)
 	if len(toValidate) != 1 || len(toValidate[0].Episodes) != 1 || toValidate[0].Episodes[0].ID != unapproved.ID {
 		t.Fatalf("upgrade candidates = %+v, want unapproved episode %d", toValidate, unapproved.ID)
 	}

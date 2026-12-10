@@ -52,17 +52,19 @@ func executeImportProwlarr(
 		lookupEnv = os.LookupEnv
 	}
 
-	cfg, initBase, telecineCfgPath, err := resolveTelecineImportConfig(telecineImportPathOpts{
+	cfg, initBase, telecineCfgPath, unlock, err := prepareTelecineImportConfig(ctx, telecineImportPathOpts{
 		telecineConfigPath: opts.telecineConfigPath,
 		dataDir:            opts.dataDir,
 		telecineDBPath:     opts.telecineDBPath,
 		dryRun:             opts.dryRun,
+		preserveAPIKey:     opts.preserveAPIKey,
 		dataDirSet:         opts.dataDirSet,
 		telecineDBPathSet:  opts.telecineDBPathSet,
 	}, lookupEnv)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 
 	fromDB, backupZip := opts.resolveSourcePaths()
 	redactor := config.NewRedactor(cfg.Secrets()...)

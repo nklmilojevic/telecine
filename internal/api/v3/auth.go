@@ -287,24 +287,35 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	userMatch := subtle.ConstantTimeCompare([]byte(username), []byte(state.Username)) == 1
 	passMatch := config.VerifyPassword(req.Password, state.PasswordHash)
 
-	if !hasCreds || !userMatch || !passMatch {
-		if s.loginLimiter != nil {
-			s.loginLimiter.recordFailure(ip)
+	if hasCreds && userMatch && passMatch {
+		if current, ok := s.issueVerifiedLoginSession(w, r, state.AuthState, req.RememberMe); ok {
+			if s.loginLimiter != nil {
+				s.loginLimiter.reset(ip)
+			}
+			writeJSON(w, http.StatusOK, authStatusResponse{
+				Authenticated:  true,
+				HasCredentials: true,
+				AuthMethod:     current.Method,
+				Username:       current.Username,
+			})
+			return
 		}
-		writeError(w, http.StatusUnauthorized, "Invalid username or password", s.redactor)
-		return
 	}
-
 	if s.loginLimiter != nil {
-		s.loginLimiter.reset(ip)
+		s.loginLimiter.recordFailure(ip)
 	}
-	s.setSessionCookie(w, r, state, req.RememberMe)
-	writeJSON(w, http.StatusOK, authStatusResponse{
-		Authenticated:  true,
-		HasCredentials: true,
-		AuthMethod:     state.Method,
-		Username:       state.Username,
-	})
+	writeError(w, http.StatusUnauthorized, "Invalid username or password", s.redactor)
+}
+
+func (s *Server) issueVerifiedLoginSession(w http.ResponseWriter, r *http.Request, verified AuthState, rememberMe bool) (AuthState, bool) {
+	s.authWriteMu.Lock()
+	defer s.authWriteMu.Unlock()
+	current := s.liveCredentials()
+	if current.AuthState != verified {
+		return AuthState{}, false
+	}
+	s.setSessionCookie(w, r, current, rememberMe)
+	return current.AuthState, true
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {

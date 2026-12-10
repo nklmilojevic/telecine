@@ -1226,6 +1226,9 @@ func (s *Server) scanManualImportFiles(ctx context.Context, baseDir, target stri
 		importer.DefaultSampleMinDuration,
 		s.nowFn().UTC(),
 	)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
 	if err == nil {
 		return cands, nil
 	}
@@ -1238,10 +1241,13 @@ func (s *Server) scanManualImportFiles(ctx context.Context, baseDir, target stri
 
 	// Fallback when ffprobe is unavailable or test files are synthetic stubs:
 	// scan directory entries directly and check video file extensions.
-	return scanManualImportFilesFallback(baseDir, target)
+	return scanManualImportFilesFallback(ctx, baseDir, target)
 }
 
-func scanManualImportFilesFallback(baseDir, target string) ([]importer.VideoCandidate, error) {
+func scanManualImportFilesFallback(ctx context.Context, baseDir, target string) ([]importer.VideoCandidate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, cerr := importer.EnsureContained(baseDir, target); cerr != nil {
 		return nil, cerr
 	}
@@ -1258,6 +1264,9 @@ func scanManualImportFilesFallback(baseDir, target string) ([]importer.VideoCand
 
 	var fallback []importer.VideoCandidate
 	if err := filepath.WalkDir(target, func(entryPath string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}

@@ -279,6 +279,20 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	return s, nil
 }
 
+func (s *Server) newIndexerHub() *indexer.Hub {
+	opts := []indexer.HubOption{
+		indexer.WithHubStats(s.stats),
+		indexer.WithHubClock(s.nowFn),
+		indexer.WithHubRedactor(s.redactor),
+	}
+	if s.customIndexerFactory {
+		opts = append(opts, indexer.WithHubClientFactory(func(cfg domain.IndexerConfig, _ *domain.IndexerProxyConfig) (indexer.Client, error) {
+			return s.indexerFactory(cfg)
+		}))
+	}
+	return indexer.NewHub(opts...)
+}
+
 // Handler returns the root HTTP handler including auth, logging, recovery, and URLBase middleware.
 func (s *Server) Handler() http.Handler {
 	return s.handler
