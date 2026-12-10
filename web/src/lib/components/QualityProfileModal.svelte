@@ -24,10 +24,11 @@
 		error = '';
 		const src = editing ?? schema;
 		if (src) {
-			draft = JSON.parse(JSON.stringify(src)) as QualityProfileResource;
+			const nextDraft = JSON.parse(JSON.stringify(src)) as QualityProfileResource;
 			if (!editing) {
-				draft.name = '';
+				nextDraft.name = '';
 			}
+			draft = nextDraft;
 		} else {
 			draft = null;
 		}
@@ -53,7 +54,14 @@
 		saving = true;
 		error = '';
 		try {
-			await onsave(draft, !editing);
+			const payload = JSON.parse(JSON.stringify(draft)) as QualityProfileResource;
+			if (
+				allowedCutoffOptions.length > 0 &&
+				!allowedCutoffOptions.some((opt) => opt.id === payload.cutoff)
+			) {
+				payload.cutoff = allowedCutoffOptions[0].id;
+			}
+			await onsave(payload, !editing);
 			onclose();
 		} catch (err) {
 			error = err instanceof ApiError ? err.message : 'Failed to save quality profile';

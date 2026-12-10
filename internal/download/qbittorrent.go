@@ -76,7 +76,7 @@ func newQBittorrentClient(cfg domain.DownloadClientConfig, s domain.QBittorrentS
 	return &qBittorrentClient{
 		cfg:        cfg,
 		settings:   s,
-		categories: newCategoryConfig(s.Category, opts.movieCategory, opts.tvCategory),
+		categories: newCategoryConfig(s.Category, opts.movieCategory, firstNonEmptyCategory(opts.tvCategory, s.TVCategory)),
 		baseURL:    baseURL,
 		httpClient: resolveHTTPClient(opts),
 		userAgent:  opts.userAgent,

@@ -164,6 +164,7 @@ type QBittorrentSettings struct {
 	Username           string `json:"username,omitempty"`
 	Password           string `json:"password,omitempty"`
 	Category           string `json:"category"`
+	TVCategory         string `json:"tvCategory,omitempty"`
 	PostImportCategory string `json:"postImportCategory,omitempty"`
 	RecentPriority     int    `json:"recentPriority"`
 	OlderPriority      int    `json:"olderPriority"`
@@ -187,6 +188,7 @@ type TransmissionSettings struct {
 	Username           string `json:"username,omitempty"`
 	Password           string `json:"password,omitempty"`
 	Category           string `json:"category,omitempty"`
+	TVCategory         string `json:"tvCategory,omitempty"`
 	PostImportCategory string `json:"postImportCategory,omitempty"`
 	Directory          string `json:"directory,omitempty"`
 	RecentPriority     int    `json:"recentPriority"`
@@ -209,6 +211,7 @@ type SABnzbdSettings struct {
 	Username       string `json:"username,omitempty"`
 	Password       string `json:"password,omitempty"`
 	Category       string `json:"category"`
+	TVCategory     string `json:"tvCategory,omitempty"`
 	RecentPriority int    `json:"recentPriority"`
 	OlderPriority  int    `json:"olderPriority"`
 }
@@ -225,6 +228,7 @@ type NZBGetSettings struct {
 	Username       string `json:"username,omitempty"`
 	Password       string `json:"password,omitempty"`
 	Category       string `json:"category"`
+	TVCategory     string `json:"tvCategory,omitempty"`
 	RecentPriority int    `json:"recentPriority"`
 	OlderPriority  int    `json:"olderPriority"`
 	AddPaused      bool   `json:"addPaused"`

@@ -61,7 +61,7 @@ func newSABnzbdClient(cfg domain.DownloadClientConfig, s domain.SABnzbdSettings,
 	return &sabnzbdClient{
 		cfg:        cfg,
 		settings:   s,
-		categories: newCategoryConfig(s.Category, opts.movieCategory, opts.tvCategory),
+		categories: newCategoryConfig(s.Category, opts.movieCategory, firstNonEmptyCategory(opts.tvCategory, s.TVCategory)),
 		apiURL:     joinURLPath(baseURL, "api"),
 		httpClient: resolveHTTPClient(opts),
 		userAgent:  opts.userAgent,

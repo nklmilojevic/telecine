@@ -1,9 +1,12 @@
 package prowlarr
 
 import (
+	"database/sql"
+	"errors"
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -46,6 +49,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /ping", s.handlePing)
 	s.mux.HandleFunc("HEAD /ping", s.handlePing)
 	s.mux.HandleFunc("GET /api/v1/system/status", s.handleSystemStatus)
+	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/tag", s.handleListTags)
+	s.mux.HandleFunc("POST /api/v1/tag", s.handleCreateTag)
+	s.mux.HandleFunc("DELETE /api/v1/tag/{id}", s.handleDeleteTag)
 
 	s.registerIndexerRoutes()
 	s.registerProxyRoutes()
@@ -102,6 +109,72 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, _ *http.Request) {
 		AppDataWritable:        true,
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+type tagResource struct {
+	ID    int64  `json:"id"`
+	Label string `json:"label"`
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, []map[string]any{})
+}
+
+func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.store.ReadQueries().ListTags(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	out := make([]tagResource, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, tagResource{ID: row.ID, Label: row.Label})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreateTag(w http.ResponseWriter, r *http.Request) {
+	var req tagResource
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+		return
+	}
+	label := strings.ToLower(strings.TrimSpace(req.Label))
+	if label == "" {
+		writeError(w, http.StatusBadRequest, "tag label is required", s.redactor)
+		return
+	}
+	if existing, err := s.store.ReadQueries().GetTagByLabel(r.Context(), label); err == nil {
+		writeJSON(w, http.StatusCreated, tagResource{ID: existing.ID, Label: existing.Label})
+		return
+	}
+	created, err := s.store.WriteQueries().CreateTag(r.Context(), label)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	writeJSON(w, http.StatusCreated, tagResource{ID: created.ID, Label: created.Label})
+}
+
+func (s *Server) handleDeleteTag(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid tag id", s.redactor)
+		return
+	}
+	if _, err := s.store.ReadQueries().GetTag(r.Context(), id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "tag not found", s.redactor)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if err := s.store.WriteQueries().DeleteTag(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct{}{})
 }
 
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {

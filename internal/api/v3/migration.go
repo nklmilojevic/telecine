@@ -121,7 +121,7 @@ func (s *Server) handleRadarrMigration(w http.ResponseWriter, r *http.Request) {
 
 	resp := RadarrMigrationResponse{Report: report}
 	if !opts.DryRun && opts.PreserveAPIKey && report.PreservedAPIKey && report.ExtractedAPIKey != "" {
-		newKey, err := s.activatePreservedAPIKey(r, report.ExtractedAPIKey, true)
+		newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey, true)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
@@ -164,7 +164,7 @@ func (s *Server) handleSonarrMigration(w http.ResponseWriter, r *http.Request) {
 
 	resp := SonarrMigrationResponse{Report: *report}
 	if !req.DryRun && req.PreserveAPIKey && report.APIKeyPreserved && report.ExtractedAPIKey != "" {
-		newKey, err := s.activatePreservedAPIKey(r, report.ExtractedAPIKey, targetCfgPath == "")
+		newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey, targetCfgPath == "")
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
@@ -207,7 +207,7 @@ func (s *Server) handleProwlarrMigration(w http.ResponseWriter, r *http.Request)
 
 	resp := ProwlarrMigrationResponse{Report: *report}
 	if !req.DryRun && req.PreserveAPIKey && report.APIKeyPreserved && report.ExtractedAPIKey != "" {
-		newKey, err := s.activatePreservedAPIKey(r, report.ExtractedAPIKey, targetCfgPath == "")
+		newKey, err := s.activatePreservedAPIKey(w, r, report.ExtractedAPIKey, targetCfgPath == "")
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
@@ -228,7 +228,8 @@ func (s *Server) existingConfigPath() string {
 	return ""
 }
 
-func (s *Server) activatePreservedAPIKey(r *http.Request, extractedKey string, saveConfig bool) (string, error) {
+func (s *Server) activatePreservedAPIKey(w http.ResponseWriter, r *http.Request, extractedKey string, saveConfig bool) (string, error) {
+	hadBrowserSession := s.ValidateBrowserSession(r)
 	if saveConfig && s.configPath != "" {
 		if err := config.SaveAPIKey(s.configPath, *s.cfg, extractedKey); err != nil {
 			return "", fmt.Errorf("persist preserved api key: %w", err)
@@ -238,6 +239,12 @@ func (s *Server) activatePreservedAPIKey(r *http.Request, extractedKey string, s
 		return "", fmt.Errorf("update host setting api key: %w", err)
 	}
 	s.setAPIKey(extractedKey)
+	if hadBrowserSession && w != nil {
+		state := s.CurrentAuthState()
+		if state.Username != "" && state.PasswordHash != "" {
+			s.setSessionCookie(w, r, state.Username, state.PasswordHash, true)
+		}
+	}
 	return extractedKey, nil
 }
 

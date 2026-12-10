@@ -33,17 +33,16 @@
 		if (!open) return;
 		error = '';
 		jsonMode = false;
-		if (editing) {
-			draft = JSON.parse(JSON.stringify(editing)) as CustomFormatResource;
-		} else {
-			draft = {
-				id: 0,
-				name: '',
-				includeCustomFormatWhenRenaming: false,
-				specifications: []
-			};
-		}
-		rawJson = JSON.stringify(draft, null, 2);
+		const nextDraft: CustomFormatResource = editing
+			? (JSON.parse(JSON.stringify(editing)) as CustomFormatResource)
+			: {
+					id: 0,
+					name: '',
+					includeCustomFormatWhenRenaming: false,
+					specifications: []
+				};
+		draft = nextDraft;
+		rawJson = JSON.stringify(nextDraft, null, 2);
 		selectedSpecImpl = schemas[0]?.implementation ?? '';
 	});
 

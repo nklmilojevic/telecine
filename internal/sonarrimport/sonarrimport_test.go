@@ -18,6 +18,8 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/radarrimport"
 	"github.com/nklmilojevic/telecine/internal/sonarrimport"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -1025,4 +1027,149 @@ VALUES ('Chaski', 1, 1, '{"url":"https://chaski.local/hooks/sonarr","method":1}'
 	if err != nil || len(notifs2) != 2 {
 		t.Fatalf("expected 2 notifications after 2nd run, got %d (err=%v)", len(notifs2), err)
 	}
+}
+
+func TestSharedDownloadClientCategoriesPreservedAcrossRadarrAndSonarr(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. Apply Radarr snapshot with shared SABnzbd & qBittorrent download clients.
+	radarrSnap := radarrimport.Snapshot{
+		Source: "sqlite_db",
+		DownloadClients: []domain.DownloadClientConfig{
+			{
+				Kind:     domain.DownloadClientKindSABnzbd,
+				Name:     "SABnzbd",
+				Enabled:  true,
+				Priority: 1,
+				Settings: domain.SABnzbdSettings{
+					Host:     "sabnzbd",
+					Port:     8080,
+					APIKey:   "sab-key",
+					Category: "movies",
+				},
+			},
+			{
+				Kind:     domain.DownloadClientKindQBittorrent,
+				Name:     "qBittorrent",
+				Enabled:  true,
+				Priority: 2,
+				Settings: domain.QBittorrentSettings{
+					Host:     "qbittorrent",
+					Port:     8081,
+					Username: "admin",
+					Password: "secret",
+					Category: "radarr",
+				},
+			},
+		},
+	}
+	if _, err := radarrimport.ApplySnapshot(ctx, st, radarrSnap, radarrimport.Options{}); err != nil {
+		t.Fatalf("radarr ApplySnapshot: %v", err)
+	}
+
+	// 2. Apply Sonarr snapshot with the SAME download client names and TV categories.
+	sonarrSnap := sonarrimport.Snapshot{
+		Source: "sqlite_db",
+		DownloadClients: []domain.DownloadClientConfig{
+			{
+				Kind:     domain.DownloadClientKindSABnzbd,
+				Name:     "SABnzbd",
+				Enabled:  true,
+				Priority: 1,
+				Settings: domain.SABnzbdSettings{
+					Host:       "sabnzbd",
+					Port:       8080,
+					APIKey:     "sab-key",
+					Category:   "tv-sonarr",
+					TVCategory: "tv-sonarr",
+				},
+			},
+			{
+				Kind:     domain.DownloadClientKindQBittorrent,
+				Name:     "qBittorrent",
+				Enabled:  true,
+				Priority: 2,
+				Settings: domain.QBittorrentSettings{
+					Host:       "qbittorrent",
+					Port:       8081,
+					Username:   "admin",
+					Password:   "secret",
+					Category:   "tv-qbit",
+					TVCategory: "tv-qbit",
+				},
+			},
+		},
+	}
+	rep1, err := sonarrimport.ApplySnapshot(ctx, st, sonarrSnap, sonarrimport.Options{})
+	if err != nil {
+		t.Fatalf("1st sonarr ApplySnapshot: %v", err)
+	}
+	if rep1.Counts.DownloadClients.Updated != 2 {
+		t.Fatalf("expected 2 updated download clients, got %+v", rep1.Counts.DownloadClients)
+	}
+
+	assertBothCategories := func(step string) {
+		t.Helper()
+		rows, lerr := st.ReadQueries().ListDownloadClients(ctx)
+		if lerr != nil || len(rows) != 2 {
+			t.Fatalf("%s: expected 2 download clients, got %d (err=%v)", step, len(rows), lerr)
+		}
+		for _, r := range rows {
+			settings, uerr := domain.UnmarshalDownloadClientSettings(domain.DownloadClientKind(r.Kind), []byte(r.SettingsJson))
+			if uerr != nil {
+				t.Fatalf("%s: unmarshal %s settings: %v", step, r.Name, uerr)
+			}
+			dlClient, cerr := download.NewClient(domain.DownloadClientConfig{
+				ID:       r.ID,
+				Kind:     domain.DownloadClientKind(r.Kind),
+				Name:     r.Name,
+				Enabled:  true,
+				Settings: settings,
+			})
+			if cerr != nil {
+				t.Fatalf("%s: NewClient(%s): %v", step, r.Name, cerr)
+			}
+			movieCat := download.CategoryForMedia(dlClient, domain.MediaTypeMovie)
+			tvCat := download.CategoryForMedia(dlClient, domain.MediaTypeSeries)
+			switch r.Name {
+			case "SABnzbd":
+				if movieCat != "movies" || tvCat != "tv-sonarr" {
+					t.Fatalf("%s: SABnzbd categories=(%q, %q), want (movies, tv-sonarr)", step, movieCat, tvCat)
+				}
+			case "qBittorrent":
+				if movieCat != "radarr" || tvCat != "tv-qbit" {
+					t.Fatalf("%s: qBittorrent categories=(%q, %q), want (radarr, tv-qbit)", step, movieCat, tvCat)
+				}
+			}
+		}
+	}
+
+	assertBothCategories("after radarr->sonarr")
+
+	// 3. Re-running Sonarr must be idempotent (Unchanged=2) and keep both categories.
+	rep2, err := sonarrimport.ApplySnapshot(ctx, st, sonarrSnap, sonarrimport.Options{})
+	if err != nil {
+		t.Fatalf("2nd sonarr ApplySnapshot: %v", err)
+	}
+	if rep2.Counts.DownloadClients.Unchanged != 2 {
+		t.Fatalf("expected 2 unchanged download clients on 2nd sonarr run, got %+v", rep2.Counts.DownloadClients)
+	}
+	assertBothCategories("after 2nd sonarr")
+
+	// 4. Re-running Radarr must NOT wipe out TVCategory (Unchanged=2).
+	rep3, err := radarrimport.ApplySnapshot(ctx, st, radarrSnap, radarrimport.Options{})
+	if err != nil {
+		t.Fatalf("2nd radarr ApplySnapshot: %v", err)
+	}
+	if rep3.DownloadClients.Unchanged != 2 {
+		t.Fatalf("expected 2 unchanged download clients on 2nd radarr run, got %+v", rep3.DownloadClients)
+	}
+	assertBothCategories("after radarr->sonarr->radarr")
 }

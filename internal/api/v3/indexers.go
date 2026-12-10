@@ -396,12 +396,13 @@ func (s *Server) handleGetReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	proxyTags := s.loadProxyTagSet(ctx)
 	var allReleases []domain.ReleaseInfo
 	for _, cfg := range st.indexerList {
 		if !cfg.Enabled || !cfg.EnableInteractiveSearch {
 			continue
 		}
-		if len(cfg.Tags) > 0 && !slicesOverlapInt64(cfg.Tags, movie.Tags) {
+		if !indexerMatchesMediaTags(cfg.Tags, movie.Tags, proxyTags) {
 			continue
 		}
 		client, cerr := s.indexerFactory(cfg)
@@ -1407,6 +1408,40 @@ func boolToInt64(v bool) int64 {
 		return 1
 	}
 	return 0
+}
+
+func (s *Server) loadProxyTagSet(ctx context.Context) map[int64]struct{} {
+	rows, err := s.store.ReadQueries().ListIndexerProxies(ctx)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	out := make(map[int64]struct{})
+	for _, r := range rows {
+		var tags []int64
+		if strings.TrimSpace(r.TagsJson) != "" && json.Unmarshal([]byte(r.TagsJson), &tags) == nil {
+			for _, tid := range tags {
+				out[tid] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+func indexerMatchesMediaTags(indexerTags, mediaTags []int64, proxyTags map[int64]struct{}) bool {
+	if len(indexerTags) == 0 {
+		return true
+	}
+	var restrict []int64
+	for _, tid := range indexerTags {
+		if _, isProxy := proxyTags[tid]; isProxy {
+			continue
+		}
+		restrict = append(restrict, tid)
+	}
+	if len(restrict) == 0 {
+		return true
+	}
+	return slicesOverlapInt64(restrict, mediaTags)
 }
 
 func slicesOverlapInt64(a, b []int64) bool {

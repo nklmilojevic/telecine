@@ -903,7 +903,6 @@ func runServe(
 		Store:         st,
 		Library:       libSvc,
 		Metadata:      metaProvider,
-		Importer:      imp,
 		Service:       svc,
 		CommandRunner: runner,
 		Scheduler:     sched,

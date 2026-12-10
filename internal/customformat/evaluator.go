@@ -351,6 +351,18 @@ type regexCacheKey struct {
 
 var sharedRegexCache sync.Map // map[regexCacheKey]*regexp2.Regexp
 
+// ValidatePattern verifies that pattern is a non-empty, valid .NET/PCRE2 regex
+// accepted by the Custom Format evaluator.
+func ValidatePattern(pattern string) error {
+	if pattern == "" {
+		return errors.New("regex pattern must not be empty")
+	}
+	if _, err := regexp2.Compile(pattern, regexp2.IgnoreCase); err != nil {
+		return fmt.Errorf("invalid regex %q: %w", pattern, err)
+	}
+	return nil
+}
+
 func (e *Evaluator) compileRegex(pattern string) (*regexp2.Regexp, error) {
 	if pattern == "" {
 		return nil, errors.New("regex pattern must not be empty")

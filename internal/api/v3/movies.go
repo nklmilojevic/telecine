@@ -46,6 +46,7 @@ var specialUnmappedFolders = map[string]struct{}{
 //nolint:unused // wired by Server.registerRoutes
 func (s *Server) registerMovieRoutes() {
 	s.mux.HandleFunc("GET /api/v3/movie", s.handleListMovies)
+	s.mux.HandleFunc("GET /api/v3/calendar", s.handleCalendar)
 	s.mux.HandleFunc("POST /api/v3/movie", s.handleAddMovie)
 	s.mux.HandleFunc("PUT /api/v3/movie/editor", s.handleMovieEditorPut)
 	s.mux.HandleFunc("DELETE /api/v3/movie/editor", s.handleMovieEditorDelete)
@@ -241,6 +242,93 @@ func (s *Server) handleListMovies(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]MovieResource, 0, len(movies))
 	for _, m := range movies {
+		res, err := s.hydrateMovieResource(ctx, m, &state)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			return
+		}
+		out = append(out, res)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCalendar(w http.ResponseWriter, r *http.Request) {
+	if s.library == nil {
+		writeError(w, http.StatusInternalServerError, "library service is not configured", s.redactor)
+		return
+	}
+	ctx := r.Context()
+	now := s.nowFn().UTC()
+	start := now.Add(-24 * time.Hour)
+	end := now.Add(30 * 24 * time.Hour)
+
+	if rawStart := strings.TrimSpace(r.URL.Query().Get("start")); rawStart != "" {
+		parsed, err := parseTimestampStr(rawStart)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid start timestamp", s.redactor)
+			return
+		}
+		start = parsed.UTC()
+	}
+	if rawEnd := strings.TrimSpace(r.URL.Query().Get("end")); rawEnd != "" {
+		parsed, err := parseTimestampStr(rawEnd)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid end timestamp", s.redactor)
+			return
+		}
+		end = parsed.UTC()
+	}
+
+	unmonitored := parseBoolQuery(r, "unmonitored", false)
+	tagFilter := parseInt64SetQuery(r, "tags")
+
+	movies, err := s.library.ListMovies(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+
+	inWindow := func(ts *time.Time) bool {
+		if ts == nil || ts.IsZero() {
+			return false
+		}
+		u := ts.UTC()
+		return !u.Before(start) && !u.After(end)
+	}
+
+	var matched []domain.Movie
+	for _, m := range movies {
+		if !unmonitored && !m.Monitored {
+			continue
+		}
+		if len(tagFilter) > 0 {
+			hasTag := false
+			for _, tid := range m.Tags {
+				if _, ok := tagFilter[tid]; ok {
+					hasTag = true
+					break
+				}
+			}
+			if !hasTag {
+				continue
+			}
+		}
+		if inWindow(m.InCinemas) || inWindow(m.DigitalRelease) || inWindow(m.PhysicalRelease) {
+			matched = append(matched, m)
+		}
+	}
+	if len(matched) == 0 {
+		writeJSON(w, http.StatusOK, []MovieResource{})
+		return
+	}
+
+	state, err := s.loadMovieHydrationState(ctx, true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	out := make([]MovieResource, 0, len(matched))
+	for _, m := range matched {
 		res, err := s.hydrateMovieResource(ctx, m, &state)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -1272,6 +1360,9 @@ func (s *Server) handleListRootFolders(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]RootFolderResource, 0, len(rows))
 	for _, row := range rows {
+		if row.MediaType != "" && row.MediaType != string(domain.MediaTypeMovie) {
+			continue
+		}
 		out = append(out, inspectRootFolder(row.ID, row.Path, moviePaths))
 	}
 	writeJSON(w, http.StatusOK, out)

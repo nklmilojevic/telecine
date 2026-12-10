@@ -1159,8 +1159,12 @@ func (s *Server) handleGetManualImport(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 
-		relPath, rerr := filepath.Rel(baseDir, cand.Path)
-		if rerr != nil {
+		resolvedBase := baseDir
+		if evalBase, berr := filepath.EvalSymlinks(baseDir); berr == nil {
+			resolvedBase = evalBase
+		}
+		relPath, rerr := filepath.Rel(resolvedBase, cand.Path)
+		if rerr != nil || strings.HasPrefix(relPath, "..") {
 			relPath = filepath.Base(cand.Path)
 		}
 		qm := qualityModelToResource(parsedVal.Quality)
@@ -1286,6 +1290,30 @@ func (s *Server) handlePostManualImport(w http.ResponseWriter, r *http.Request) 
 		cfg.ReadinessAge = time.Nanosecond
 		cfg.CustomFormats = snap.formats
 		cfg.Clock = s.nowFn
+		if mmRow, mmErr := s.store.ReadQueries().GetSetting(ctx, settingKeyMediaManagement); mmErr == nil && strings.TrimSpace(mmRow.ValueJson) != "" {
+			var mm struct {
+				CopyUsingHardlinks *bool  `json:"copyUsingHardlinks"`
+				HardlinkEnabled    *bool  `json:"hardlinkEnabled"`
+				UseHardlinks       *bool  `json:"useHardlinks"`
+				RecycleBin         string `json:"recycleBin"`
+				RecycleBinPath     string `json:"recycleBinPath"`
+			}
+			if json.Unmarshal([]byte(mmRow.ValueJson), &mm) == nil {
+				switch {
+				case mm.HardlinkEnabled != nil:
+					cfg.HardlinkEnabled = *mm.HardlinkEnabled
+				case mm.CopyUsingHardlinks != nil:
+					cfg.HardlinkEnabled = *mm.CopyUsingHardlinks
+				case mm.UseHardlinks != nil:
+					cfg.HardlinkEnabled = *mm.UseHardlinks
+				}
+				if strings.TrimSpace(mm.RecycleBinPath) != "" {
+					cfg.RecycleBinPath = strings.TrimSpace(mm.RecycleBinPath)
+				} else if strings.TrimSpace(mm.RecycleBin) != "" {
+					cfg.RecycleBinPath = strings.TrimSpace(mm.RecycleBin)
+				}
+			}
+		}
 		imp = importer.New(s.store, s.prober, builder, cfg)
 	}
 

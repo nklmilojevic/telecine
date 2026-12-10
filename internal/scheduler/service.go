@@ -519,6 +519,9 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 		return 0, err
 	}
 
+	proxies, _ := s.loadIndexerProxies(ctx)
+	proxyTags := buildProxyTagSet(proxies)
+
 	grabbed := 0
 	for _, movieID := range movieIDs {
 		movie, ok := state.movieByID[movieID]
@@ -531,7 +534,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			if !cfg.Enabled || !cfg.EnableAutomaticSearch {
 				continue
 			}
-			if len(cfg.Tags) > 0 && !hasAnyTagOverlap(cfg.Tags, movie.Tags) {
+			if !indexerMatchesMediaTags(cfg.Tags, movie.Tags, proxyTags) {
 				continue
 			}
 			if blocked, _ := s.backoff.IsBlocked(cfg.ID); blocked {
@@ -2957,6 +2960,36 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+func buildProxyTagSet(proxies []domain.IndexerProxyConfig) map[int64]struct{} {
+	if len(proxies) == 0 {
+		return nil
+	}
+	out := make(map[int64]struct{})
+	for _, p := range proxies {
+		for _, tid := range p.Tags {
+			out[tid] = struct{}{}
+		}
+	}
+	return out
+}
+
+func indexerMatchesMediaTags(indexerTags, mediaTags []int64, proxyTags map[int64]struct{}) bool {
+	if len(indexerTags) == 0 {
+		return true
+	}
+	var restrict []int64
+	for _, tid := range indexerTags {
+		if _, isProxy := proxyTags[tid]; isProxy {
+			continue
+		}
+		restrict = append(restrict, tid)
+	}
+	if len(restrict) == 0 {
+		return true
+	}
+	return hasAnyTagOverlap(restrict, mediaTags)
 }
 
 func hasAnyTagOverlap(a, b []int64) bool {

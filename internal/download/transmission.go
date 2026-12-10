@@ -39,7 +39,7 @@ func newTransmissionClient(cfg domain.DownloadClientConfig, s domain.Transmissio
 	return &transmissionClient{
 		cfg:        cfg,
 		settings:   s,
-		categories: newCategoryConfig(s.Category, opts.movieCategory, opts.tvCategory),
+		categories: newCategoryConfig(s.Category, opts.movieCategory, firstNonEmptyCategory(opts.tvCategory, s.TVCategory)),
 		rpcURL:     buildTransmissionRPCURL(baseURL),
 		httpClient: resolveHTTPClient(opts),
 		userAgent:  opts.userAgent,

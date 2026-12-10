@@ -121,12 +121,19 @@ func (s *Server) handleGetReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	proxyTags := make(map[int64]struct{})
+	for _, p := range proxies {
+		for _, tid := range p.Tags {
+			proxyTags[tid] = struct{}{}
+		}
+	}
+
 	eligible := make([]domain.IndexerConfig, 0, len(indexers))
 	for _, idx := range indexers {
 		if !idx.Enabled || !idx.EnableInteractiveSearch {
 			continue
 		}
-		if len(idx.Tags) > 0 && !slicesOverlapInt64(idx.Tags, ser.Tags) {
+		if !indexerMatchesSeriesTags(idx.Tags, ser.Tags, proxyTags) {
 			continue
 		}
 		eligible = append(eligible, idx)
@@ -804,4 +811,21 @@ func releaseInfoFromResource(req ReleaseResource) domain.ReleaseInfo {
 		Seeders:      req.Seeders,
 		Peers:        peers,
 	}
+}
+
+func indexerMatchesSeriesTags(indexerTags, seriesTags []int64, proxyTags map[int64]struct{}) bool {
+	if len(indexerTags) == 0 {
+		return true
+	}
+	var restrict []int64
+	for _, tid := range indexerTags {
+		if _, isProxy := proxyTags[tid]; isProxy {
+			continue
+		}
+		restrict = append(restrict, tid)
+	}
+	if len(restrict) == 0 {
+		return true
+	}
+	return slicesOverlapInt64(restrict, seriesTags)
 }

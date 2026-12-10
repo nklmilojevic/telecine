@@ -77,7 +77,9 @@
 	let deletingFile = $state(false);
 
 	async function loadDetail(silent = false) {
-		if (!seriesId || Number.isNaN(seriesId)) {
+		if (!seriesId || Number.isNaN(seriesId) || seriesId <= 0) {
+			series = null;
+			episodes = [];
 			error = 'Invalid series ID';
 			loading = false;
 			return;
@@ -119,11 +121,11 @@
 		}
 	}
 
-	let loadedSeriesId = 0;
+	let loadedSeriesParam: string | undefined = undefined;
 	$effect(() => {
-		const id = seriesId;
-		if (id && id !== loadedSeriesId) {
-			loadedSeriesId = id;
+		const rawId = page.params.id;
+		if (rawId !== loadedSeriesParam) {
+			loadedSeriesParam = rawId;
 			expandedSeasons = {};
 			void loadDetail();
 		}

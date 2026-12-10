@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -41,6 +42,58 @@ func (s *Server) registerProfileRoutes() {
 	s.mux.HandleFunc("PUT /api/v3/qualitydefinition/update", s.handleUpdateQualityDefinitionsBulk)
 	s.mux.HandleFunc("GET /api/v3/qualitydefinition/{id}", s.handleGetQualityDefinition)
 	s.mux.HandleFunc("PUT /api/v3/qualitydefinition/{id}", s.handleUpdateQualityDefinition)
+
+	// Sonarr v4 compatibility shim for Overseerr/Jellyseerr/Bazarr clients querying legacy language profiles.
+	s.mux.HandleFunc("GET /api/v3/languageprofile", s.handleListLanguageProfiles)
+	s.mux.HandleFunc("GET /api/v3/languageprofile/{id}", s.handleGetLanguageProfile)
+}
+
+type languageProfileItemResource struct {
+	Language LanguageDTO `json:"language"`
+	Allowed  bool        `json:"allowed"`
+}
+
+type languageProfileResource struct {
+	ID             int64                         `json:"id"`
+	Name           string                        `json:"name"`
+	UpgradeAllowed bool                          `json:"upgradeAllowed"`
+	Cutoff         LanguageDTO                   `json:"cutoff"`
+	Languages      []languageProfileItemResource `json:"languages"`
+}
+
+func defaultLanguageProfileResource() languageProfileResource {
+	langs := domain.AllLanguages()
+	items := make([]languageProfileItemResource, 0, len(langs))
+	for _, l := range langs {
+		items = append(items, languageProfileItemResource{
+			Language: languageToDTO(l),
+			Allowed:  l.ID == domain.LanguageEnglish.ID,
+		})
+	}
+	return languageProfileResource{
+		ID:             1,
+		Name:           "English",
+		UpgradeAllowed: false,
+		Cutoff:         languageToDTO(domain.LanguageEnglish),
+		Languages:      items,
+	}
+}
+
+func (s *Server) handleListLanguageProfiles(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, []languageProfileResource{defaultLanguageProfileResource()})
+}
+
+func (s *Server) handleGetLanguageProfile(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+		return
+	}
+	if id != 1 {
+		writeError(w, http.StatusNotFound, "Language profile not found", s.redactor)
+		return
+	}
+	writeJSON(w, http.StatusOK, defaultLanguageProfileResource())
 }
 
 type customFormatBulkRequest struct {
@@ -1204,14 +1257,37 @@ func qualityProfileToResource(qp domain.QualityProfile, cfNames map[int64]string
 	for _, it := range qp.Items {
 		items = append(items, qualityProfileItemToResource(it))
 	}
-	formatItems := make([]ProfileFormatItemResource, 0, len(qp.FormatItems))
+	formatItems := make([]ProfileFormatItemResource, 0, max(len(qp.FormatItems), len(cfNames)))
+	seen := make(map[int64]struct{}, len(qp.FormatItems))
 	for _, fi := range qp.FormatItems {
+		name := cfNames[fi.FormatID]
+		if name == "" {
+			name = fi.FormatName
+		}
+		seen[fi.FormatID] = struct{}{}
 		formatItems = append(formatItems, ProfileFormatItemResource{
 			ID:     fi.FormatID,
 			Format: fi.FormatID,
-			Name:   cfNames[fi.FormatID],
+			Name:   name,
 			Score:  fi.Score,
 		})
+	}
+	if len(cfNames) > 0 {
+		var missingIDs []int64
+		for cfID := range cfNames {
+			if _, ok := seen[cfID]; !ok {
+				missingIDs = append(missingIDs, cfID)
+			}
+		}
+		slices.Sort(missingIDs)
+		for _, cfID := range missingIDs {
+			formatItems = append(formatItems, ProfileFormatItemResource{
+				ID:     cfID,
+				Format: cfID,
+				Name:   cfNames[cfID],
+				Score:  0,
+			})
+		}
 	}
 	return QualityProfileResource{
 		ID:                    qp.ID,

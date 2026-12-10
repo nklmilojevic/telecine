@@ -1763,6 +1763,55 @@ func preserveMaskedIndexerSecrets(idx *domain.IndexerConfig, existingSettingsJSO
 	}
 }
 
+func preserveExistingDownloadClientMovieCategory(dc *domain.DownloadClientConfig, existingSettingsJSON string) {
+	prev, err := domain.UnmarshalDownloadClientSettings(dc.Kind, []byte(existingSettingsJSON))
+	if err != nil {
+		return
+	}
+	switch s := dc.Settings.(type) {
+	case domain.QBittorrentSettings:
+		if p, ok := prev.(domain.QBittorrentSettings); ok {
+			if s.TVCategory == "" {
+				s.TVCategory = s.Category
+			}
+			if p.Category != "" && p.Category != p.TVCategory {
+				s.Category = p.Category
+			}
+			dc.Settings = s
+		}
+	case domain.TransmissionSettings:
+		if p, ok := prev.(domain.TransmissionSettings); ok {
+			if s.TVCategory == "" {
+				s.TVCategory = s.Category
+			}
+			if p.Category != "" && p.Category != p.TVCategory {
+				s.Category = p.Category
+			}
+			dc.Settings = s
+		}
+	case domain.SABnzbdSettings:
+		if p, ok := prev.(domain.SABnzbdSettings); ok {
+			if s.TVCategory == "" {
+				s.TVCategory = s.Category
+			}
+			if p.Category != "" && p.Category != p.TVCategory {
+				s.Category = p.Category
+			}
+			dc.Settings = s
+		}
+	case domain.NZBGetSettings:
+		if p, ok := prev.(domain.NZBGetSettings); ok {
+			if s.TVCategory == "" {
+				s.TVCategory = s.Category
+			}
+			if p.Category != "" && p.Category != p.TVCategory {
+				s.Category = p.Category
+			}
+			dc.Settings = s
+		}
+	}
+}
+
 func preserveMaskedDownloadClientSecrets(dc *domain.DownloadClientConfig, existingSettingsJSON string, masked maskedFieldSet) {
 	maskKey := masked.isMasked("download_client", dc.Name, "apiKey")
 	maskPass := masked.isMasked("download_client", dc.Name, "password")
@@ -1968,6 +2017,7 @@ func applyDownloadClients(
 				report.Warnings = append(report.Warnings, fmt.Sprintf("download client %q: existing kind %q differs from incoming %q, skipping", dc.Name, ex.Kind, dc.Kind))
 				continue
 			}
+			preserveExistingDownloadClientMovieCategory(&dc, ex.SettingsJson)
 			preserveMaskedDownloadClientSecrets(&dc, ex.SettingsJson, masked)
 			settingsJSON, merr := json.Marshal(dc.Settings)
 			if merr != nil {

@@ -1438,6 +1438,35 @@ func applyIndexers(
 	return nil
 }
 
+func preserveExistingDownloadClientTVCategory(dc *domain.DownloadClientConfig, existingSettingsJSON string) {
+	prev, err := domain.UnmarshalDownloadClientSettings(dc.Kind, []byte(existingSettingsJSON))
+	if err != nil {
+		return
+	}
+	switch s := dc.Settings.(type) {
+	case domain.QBittorrentSettings:
+		if p, ok := prev.(domain.QBittorrentSettings); ok && s.TVCategory == "" && p.TVCategory != "" {
+			s.TVCategory = p.TVCategory
+			dc.Settings = s
+		}
+	case domain.TransmissionSettings:
+		if p, ok := prev.(domain.TransmissionSettings); ok && s.TVCategory == "" && p.TVCategory != "" {
+			s.TVCategory = p.TVCategory
+			dc.Settings = s
+		}
+	case domain.SABnzbdSettings:
+		if p, ok := prev.(domain.SABnzbdSettings); ok && s.TVCategory == "" && p.TVCategory != "" {
+			s.TVCategory = p.TVCategory
+			dc.Settings = s
+		}
+	case domain.NZBGetSettings:
+		if p, ok := prev.(domain.NZBGetSettings); ok && s.TVCategory == "" && p.TVCategory != "" {
+			s.TVCategory = p.TVCategory
+			dc.Settings = s
+		}
+	}
+}
+
 func applyDownloadClients(
 	ctx context.Context,
 	q *sqlc.Queries,
@@ -1457,14 +1486,17 @@ func applyDownloadClients(
 
 	for _, dc := range clients {
 		report.DownloadClients.Total++
-		settingsJSON, merr := json.Marshal(dc.Settings)
-		if merr != nil {
-			return fmt.Errorf("marshal download client %q settings: %w", dc.Name, merr)
-		}
 		tags := remapTagIDs(dc.Tags, tagIDMap)
 		tagsJSON, _ := json.Marshal(tags)
 
 		if ex, ok := byName[dc.Name]; ok {
+			if ex.Kind == string(dc.Kind) {
+				preserveExistingDownloadClientTVCategory(&dc, ex.SettingsJson)
+			}
+			settingsJSON, merr := json.Marshal(dc.Settings)
+			if merr != nil {
+				return fmt.Errorf("marshal download client %q settings: %w", dc.Name, merr)
+			}
 			if ex.Kind == string(dc.Kind) &&
 				ex.Enabled == boolToInt64(dc.Enabled) &&
 				ex.Priority == int64(dc.Priority) &&
@@ -1496,6 +1528,10 @@ func applyDownloadClients(
 			continue
 		}
 
+		settingsJSON, merr := json.Marshal(dc.Settings)
+		if merr != nil {
+			return fmt.Errorf("marshal download client %q settings: %w", dc.Name, merr)
+		}
 		if !dryRun {
 			created, cerr := q.CreateDownloadClient(ctx, sqlc.CreateDownloadClientParams{
 				Kind:                     string(dc.Kind),

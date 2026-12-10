@@ -212,7 +212,17 @@ func applyWithQueries(
 	if err != nil {
 		return Report{}, err
 	}
-	if err := applyIndexers(ctx, q, snap.Indexers, tagIDMap, maskedLookup, dryRun, &report); err != nil {
+	// In Prowlarr, indexer tags bind indexers to Indexer Proxies (e.g. FlareSolverr) rather than
+	// restricting which Radarr movies or Sonarr series may search them. Keep only proxy-referenced
+	// tags on imported Prowlarr indexers so operational Prowlarr tags ("usenet", "private", etc.)
+	// never hide indexers from untagged movies or series.
+	proxyTagIDs := make(map[int64]struct{})
+	for _, p := range snap.IndexerProxies {
+		for _, remapped := range remapTagIDs(p.Tags, tagIDMap) {
+			proxyTagIDs[remapped] = struct{}{}
+		}
+	}
+	if err := applyIndexers(ctx, q, snap.Indexers, tagIDMap, proxyTagIDs, maskedLookup, dryRun, &report); err != nil {
 		return Report{}, err
 	}
 	if err := applyIndexerProxies(ctx, q, snap.IndexerProxies, tagIDMap, maskedLookup, dryRun, &report); err != nil {
@@ -307,6 +317,7 @@ func applyIndexers(
 	q *sqlc.Queries,
 	indexers []domain.IndexerConfig,
 	tagIDMap map[int64]int64,
+	proxyTagIDs map[int64]struct{},
 	maskedLookup map[maskedProviderKey]map[string]bool,
 	dryRun bool,
 	report *Report,
@@ -329,7 +340,13 @@ func applyIndexers(
 			continue
 		}
 
-		tags := remapTagIDs(idx.Tags, tagIDMap)
+		remapped := remapTagIDs(idx.Tags, tagIDMap)
+		tags := make([]int64, 0, len(remapped))
+		for _, tid := range remapped {
+			if _, isProxyTag := proxyTagIDs[tid]; isProxyTag {
+				tags = append(tags, tid)
+			}
+		}
 		tagsJSON, _ := json.Marshal(tags)
 		maskedFields := maskedLookup[maskedProviderKey{kind: "indexer", name: name}]
 
@@ -352,6 +369,28 @@ func applyIndexers(
 				continue
 			}
 
+			// Preserve any existing Radarr/Sonarr tags on the indexer and union incoming proxy tags.
+			var exTags []int64
+			if strings.TrimSpace(ex.TagsJson) != "" {
+				_ = json.Unmarshal([]byte(ex.TagsJson), &exTags)
+			}
+			mergedTags := make([]int64, 0, len(exTags)+len(tags))
+			seenTag := make(map[int64]struct{}, len(exTags)+len(tags))
+			for _, tid := range exTags {
+				if _, dup := seenTag[tid]; !dup {
+					seenTag[tid] = struct{}{}
+					mergedTags = append(mergedTags, tid)
+				}
+			}
+			for _, tid := range tags {
+				if _, dup := seenTag[tid]; !dup {
+					seenTag[tid] = struct{}{}
+					mergedTags = append(mergedTags, tid)
+				}
+			}
+			slices.Sort(mergedTags)
+			mergedTagsJSON, _ := json.Marshal(mergedTags)
+
 			mergedSettings := mergeIndexerSecrets(idx.Settings, exSettings, maskedFields)
 			settingsJSON, merr := json.Marshal(mergedSettings)
 			if merr != nil {
@@ -365,7 +404,7 @@ func applyIndexers(
 				ex.EnableInteractiveSearch == boolToInt64(idx.EnableInteractiveSearch) &&
 				ex.Priority == int64(idx.Priority) &&
 				ex.SettingsJson == string(settingsJSON) &&
-				ex.TagsJson == string(tagsJSON) {
+				ex.TagsJson == string(mergedTagsJSON) {
 				report.Counts.Indexers.Unchanged++
 				continue
 			}
@@ -380,7 +419,7 @@ func applyIndexers(
 					EnableInteractiveSearch: boolToInt64(idx.EnableInteractiveSearch),
 					Priority:                int64(idx.Priority),
 					SettingsJson:            string(settingsJSON),
-					TagsJson:                string(tagsJSON),
+					TagsJson:                string(mergedTagsJSON),
 				})
 				if uerr != nil {
 					return fmt.Errorf("update indexer %q: %w", name, uerr)

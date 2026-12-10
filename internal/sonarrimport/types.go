@@ -1158,6 +1158,7 @@ func convertDownloadClient(
 	case strings.EqualFold(impl, "QBittorrent") || strings.EqualFold(contract, "QBittorrentSettings"):
 		kind = domain.DownloadClientKindQBittorrent
 		masked = checkMaskedFields(pm, "apiKey", "password")
+		tvCat := pm.str("tv-sonarr", "tvCategory", "category", "movieCategory")
 		settings = domain.QBittorrentSettings{
 			Host:               strings.TrimSpace(pm.str("localhost", "host")),
 			Port:               pm.intVal(8080, "port"),
@@ -1166,7 +1167,8 @@ func convertDownloadClient(
 			APIKey:             scrubMasked(pm.str("", "apiKey")),
 			Username:           pm.str("", "username"),
 			Password:           scrubMasked(pm.str("", "password")),
-			Category:           pm.str("tv-sonarr", "tvCategory", "category", "movieCategory"),
+			Category:           tvCat,
+			TVCategory:         tvCat,
 			PostImportCategory: pm.str("", "tvImportedCategory", "postImportCategory", "movieImportedCategory"),
 			RecentPriority:     pm.intVal(0, "recentTvPriority", "recentPriority", "recentMoviePriority"),
 			OlderPriority:      pm.intVal(0, "olderTvPriority", "olderPriority", "olderMoviePriority"),
@@ -1179,6 +1181,7 @@ func convertDownloadClient(
 	case strings.EqualFold(impl, "Transmission") || strings.EqualFold(contract, "TransmissionSettings"):
 		kind = domain.DownloadClientKindTransmission
 		masked = checkMaskedFields(pm, "password")
+		tvCat := pm.str("tv-sonarr", "tvCategory", "category", "movieCategory")
 		settings = domain.TransmissionSettings{
 			Host:               strings.TrimSpace(pm.str("localhost", "host")),
 			Port:               pm.intVal(9091, "port"),
@@ -1186,7 +1189,8 @@ func convertDownloadClient(
 			URLBase:            pm.str("/transmission/", "urlBase"),
 			Username:           pm.str("", "username"),
 			Password:           scrubMasked(pm.str("", "password")),
-			Category:           pm.str("tv-sonarr", "tvCategory", "category", "movieCategory"),
+			Category:           tvCat,
+			TVCategory:         tvCat,
 			PostImportCategory: pm.str("", "tvImportedCategory", "postImportCategory", "movieImportedCategory"),
 			Directory:          pm.str("", "tvDirectory", "directory", "movieDirectory"),
 			RecentPriority:     pm.intVal(0, "recentTvPriority", "recentPriority", "recentMoviePriority"),
@@ -1197,6 +1201,7 @@ func convertDownloadClient(
 	case strings.EqualFold(impl, "Sabnzbd") || strings.EqualFold(contract, "SabnzbdSettings"):
 		kind = domain.DownloadClientKindSABnzbd
 		masked = checkMaskedFields(pm, "apiKey", "password")
+		tvCat := pm.str("tv", "tvCategory", "category", "movieCategory")
 		settings = domain.SABnzbdSettings{
 			Host:           strings.TrimSpace(pm.str("localhost", "host")),
 			Port:           pm.intVal(8080, "port"),
@@ -1205,7 +1210,8 @@ func convertDownloadClient(
 			APIKey:         scrubMasked(pm.str("", "apiKey")),
 			Username:       pm.str("", "username"),
 			Password:       scrubMasked(pm.str("", "password")),
-			Category:       pm.str("tv", "tvCategory", "category", "movieCategory"),
+			Category:       tvCat,
+			TVCategory:     tvCat,
 			RecentPriority: pm.intVal(-100, "recentTvPriority", "recentPriority", "recentMoviePriority"),
 			OlderPriority:  pm.intVal(-100, "olderTvPriority", "olderPriority", "olderMoviePriority"),
 		}
@@ -1213,6 +1219,7 @@ func convertDownloadClient(
 	case strings.EqualFold(impl, "Nzbget") || strings.EqualFold(contract, "NzbgetSettings"):
 		kind = domain.DownloadClientKindNZBGet
 		masked = checkMaskedFields(pm, "password")
+		tvCat := pm.str("TV", "tvCategory", "category", "movieCategory")
 		settings = domain.NZBGetSettings{
 			Host:           strings.TrimSpace(pm.str("localhost", "host")),
 			Port:           pm.intVal(6789, "port"),
@@ -1220,7 +1227,8 @@ func convertDownloadClient(
 			URLBase:        strings.TrimSpace(pm.str("", "urlBase")),
 			Username:       pm.str("nzbget", "username"),
 			Password:       scrubMasked(pm.str("", "password")),
-			Category:       pm.str("TV", "tvCategory", "category", "movieCategory"),
+			Category:       tvCat,
+			TVCategory:     tvCat,
 			RecentPriority: pm.intVal(0, "recentTvPriority", "recentPriority", "recentMoviePriority"),
 			OlderPriority:  pm.intVal(0, "olderTvPriority", "olderPriority", "olderMoviePriority"),
 			AddPaused:      pm.boolVal(false, "addPaused"),

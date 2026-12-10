@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
 
@@ -840,6 +841,23 @@ func downloadClientSchemaResources() []DownloadClientResource {
 	return out
 }
 
+func effectiveTVCategory(tvCat, fallbackCat string) string {
+	if strings.TrimSpace(tvCat) != "" {
+		return strings.TrimSpace(tvCat)
+	}
+	return strings.TrimSpace(fallbackCat)
+}
+
+func resolveSonarrMovieCategory(fi fieldIndex, prevCategory, prevTVCategory, tvCat string) string {
+	if _, ok := fi.get("movieCategory"); ok {
+		return fi.str(tvCat, "movieCategory")
+	}
+	if strings.TrimSpace(prevCategory) != "" && strings.TrimSpace(prevCategory) != strings.TrimSpace(prevTVCategory) {
+		return prevCategory
+	}
+	return tvCat
+}
+
 func downloadClientSettingsToFields(impl string, settings domain.DownloadClientSettings) []FieldResource {
 	qbitPrioOpts := []SelectOptionResource{{Value: 0, Name: "Last", Order: 0}, {Value: 1, Name: "First", Order: 1}}
 	qbitStateOpts := []SelectOptionResource{{Value: 0, Name: "Started", Order: 0, Hint: "(0)"}, {Value: 1, Name: "Force Started", Order: 1, Hint: "(1)"}, {Value: 2, Name: "Stopped", Order: 2, Hint: "(2)"}}
@@ -857,7 +875,7 @@ func downloadClientSettingsToFields(impl string, settings domain.DownloadClientS
 			{Name: "apiKey", Label: "API Key", Type: "textbox", Privacy: "apiKey", Value: maskIfSecret(s.APIKey, "apiKey")},
 			{Name: "username", Label: "Username", Type: "textbox", Privacy: "userName", Value: s.Username},
 			{Name: "password", Label: "Password", Type: "password", Privacy: "password", Value: maskIfSecret(s.Password, "password")},
-			{Name: "tvCategory", Label: "Category", Type: "textbox", Value: s.Category},
+			{Name: "tvCategory", Label: "Category", Type: "textbox", Value: effectiveTVCategory(s.TVCategory, s.Category)},
 			{Name: "tvImportedCategory", Label: "Post-Import Category", Type: "textbox", Advanced: true, Value: s.PostImportCategory},
 			{Name: "recentTvPriority", Label: "Recent Priority", Type: "select", SelectOptions: qbitPrioOpts, Value: s.RecentPriority},
 			{Name: "olderTvPriority", Label: "Older Priority", Type: "select", SelectOptions: qbitPrioOpts, Value: s.OlderPriority},
@@ -874,7 +892,7 @@ func downloadClientSettingsToFields(impl string, settings domain.DownloadClientS
 			{Name: "urlBase", Label: "URL Base", Type: "textbox", Advanced: true, Value: s.URLBase},
 			{Name: "username", Label: "Username", Type: "textbox", Privacy: "userName", Value: s.Username},
 			{Name: "password", Label: "Password", Type: "password", Privacy: "password", Value: maskIfSecret(s.Password, "password")},
-			{Name: "tvCategory", Label: "Category", Type: "textbox", Value: s.Category},
+			{Name: "tvCategory", Label: "Category", Type: "textbox", Value: effectiveTVCategory(s.TVCategory, s.Category)},
 			{Name: "tvImportedCategory", Label: "Post-Import Category", Type: "textbox", Advanced: true, Value: s.PostImportCategory},
 			{Name: "tvDirectory", Label: "Directory", Type: "textbox", Advanced: true, Value: s.Directory},
 			{Name: "recentTvPriority", Label: "Recent Priority", Type: "select", SelectOptions: qbitPrioOpts, Value: s.RecentPriority},
@@ -890,7 +908,7 @@ func downloadClientSettingsToFields(impl string, settings domain.DownloadClientS
 			{Name: "apiKey", Label: "API Key", Type: "textbox", Privacy: "apiKey", Value: maskIfSecret(s.APIKey, "apiKey")},
 			{Name: "username", Label: "Username", Type: "textbox", Privacy: "userName", Value: s.Username},
 			{Name: "password", Label: "Password", Type: "password", Privacy: "password", Value: maskIfSecret(s.Password, "password")},
-			{Name: "tvCategory", Label: "Category", Type: "textbox", Value: s.Category},
+			{Name: "tvCategory", Label: "Category", Type: "textbox", Value: effectiveTVCategory(s.TVCategory, s.Category)},
 			{Name: "recentTvPriority", Label: "Recent Priority", Type: "select", SelectOptions: sabPrioOpts, Value: s.RecentPriority},
 			{Name: "olderTvPriority", Label: "Older Priority", Type: "select", SelectOptions: sabPrioOpts, Value: s.OlderPriority},
 		})
@@ -902,7 +920,7 @@ func downloadClientSettingsToFields(impl string, settings domain.DownloadClientS
 			{Name: "urlBase", Label: "URL Base", Type: "textbox", Advanced: true, Value: s.URLBase},
 			{Name: "username", Label: "Username", Type: "textbox", Privacy: "userName", Value: s.Username},
 			{Name: "password", Label: "Password", Type: "password", Privacy: "password", Value: maskIfSecret(s.Password, "password")},
-			{Name: "tvCategory", Label: "Category", Type: "textbox", Value: s.Category},
+			{Name: "tvCategory", Label: "Category", Type: "textbox", Value: effectiveTVCategory(s.TVCategory, s.Category)},
 			{Name: "recentTvPriority", Label: "Recent Priority", Type: "select", SelectOptions: nzbgetPrioOpts, Value: s.RecentPriority},
 			{Name: "olderTvPriority", Label: "Older Priority", Type: "select", SelectOptions: nzbgetPrioOpts, Value: s.OlderPriority},
 			{Name: "addPaused", Label: "Add Paused", Type: "checkbox", Value: s.AddPaused},
@@ -1032,6 +1050,7 @@ func parseQBittorrentFields(fi fieldIndex, existing *domain.DownloadClientConfig
 	if err != nil {
 		return domain.QBittorrentSettings{}, newValidationErr("contentLayout", err.Error(), nil)
 	}
+	tvCat := fi.str("tv-sonarr", "tvCategory", "movieCategory", "category")
 	return domain.QBittorrentSettings{
 		Host:               host,
 		Port:               port,
@@ -1040,7 +1059,8 @@ func parseQBittorrentFields(fi fieldIndex, existing *domain.DownloadClientConfig
 		APIKey:             fi.secret(prev.APIKey, "apiKey"),
 		Username:           fi.str("", "username"),
 		Password:           fi.secret(prev.Password, "password"),
-		Category:           fi.str("tv-sonarr", "tvCategory", "movieCategory", "category"),
+		Category:           resolveSonarrMovieCategory(fi, prev.Category, prev.TVCategory, tvCat),
+		TVCategory:         tvCat,
 		PostImportCategory: fi.str("", "tvImportedCategory", "movieImportedCategory", "postImportCategory"),
 		RecentPriority:     recentPrio,
 		OlderPriority:      olderPrio,
@@ -1077,6 +1097,7 @@ func parseTransmissionFields(fi fieldIndex, existing *domain.DownloadClientConfi
 	if err != nil {
 		return domain.TransmissionSettings{}, newValidationErr("addPaused", err.Error(), nil)
 	}
+	tvCat := fi.str("tv-sonarr", "tvCategory", "movieCategory", "category")
 	return domain.TransmissionSettings{
 		Host:               host,
 		Port:               port,
@@ -1084,7 +1105,8 @@ func parseTransmissionFields(fi fieldIndex, existing *domain.DownloadClientConfi
 		URLBase:            urlBase,
 		Username:           fi.str("", "username"),
 		Password:           fi.secret(prev.Password, "password"),
-		Category:           fi.str("tv-sonarr", "tvCategory", "movieCategory", "category"),
+		Category:           resolveSonarrMovieCategory(fi, prev.Category, prev.TVCategory, tvCat),
+		TVCategory:         tvCat,
 		PostImportCategory: fi.str("", "tvImportedCategory", "movieImportedCategory", "postImportCategory"),
 		Directory:          fi.str("", "tvDirectory", "movieDirectory", "directory"),
 		RecentPriority:     recentPrio,
@@ -1116,6 +1138,7 @@ func parseSABnzbdFields(fi fieldIndex, existing *domain.DownloadClientConfig) (d
 	if err != nil {
 		return domain.SABnzbdSettings{}, newValidationErr("olderTvPriority", err.Error(), nil)
 	}
+	tvCat := fi.str("tv", "tvCategory", "movieCategory", "category")
 	return domain.SABnzbdSettings{
 		Host:           host,
 		Port:           port,
@@ -1124,7 +1147,8 @@ func parseSABnzbdFields(fi fieldIndex, existing *domain.DownloadClientConfig) (d
 		APIKey:         apiKey,
 		Username:       fi.str("", "username"),
 		Password:       fi.secret(prev.Password, "password"),
-		Category:       fi.str("tv", "tvCategory", "movieCategory", "category"),
+		Category:       resolveSonarrMovieCategory(fi, prev.Category, prev.TVCategory, tvCat),
+		TVCategory:     tvCat,
 		RecentPriority: recentPrio,
 		OlderPriority:  olderPrio,
 	}, nil
@@ -1153,6 +1177,7 @@ func parseNZBGetFields(fi fieldIndex, existing *domain.DownloadClientConfig) (do
 	if err != nil {
 		return domain.NZBGetSettings{}, newValidationErr("addPaused", err.Error(), nil)
 	}
+	tvCat := fi.str("Series", "tvCategory", "movieCategory", "category")
 	return domain.NZBGetSettings{
 		Host:           host,
 		Port:           port,
@@ -1160,7 +1185,8 @@ func parseNZBGetFields(fi fieldIndex, existing *domain.DownloadClientConfig) (do
 		URLBase:        urlBase,
 		Username:       fi.str("", "username"),
 		Password:       fi.secret(prev.Password, "password"),
-		Category:       fi.str("Series", "tvCategory", "movieCategory", "category"),
+		Category:       resolveSonarrMovieCategory(fi, prev.Category, prev.TVCategory, tvCat),
+		TVCategory:     tvCat,
 		RecentPriority: recentPrio,
 		OlderPriority:  olderPrio,
 		AddPaused:      addPaused,
@@ -1811,11 +1837,23 @@ func customFormatSpecFromSchema(schema CustomFormatSpecificationSchema) (domain.
 	var spec domain.CustomFormatSpec
 	switch domain.CustomFormatSpecType(impl) {
 	case domain.CustomFormatSpecReleaseTitle:
-		spec = domain.ReleaseTitleSpecification{Name: schema.Name, Negate: schema.Negate, Required: schema.Required, Pattern: fi.str("", "value")}
+		pattern := fi.str("", "value")
+		if err := customformat.ValidatePattern(pattern); err != nil {
+			return nil, newValidationErr("value", err.Error(), pattern)
+		}
+		spec = domain.ReleaseTitleSpecification{Name: schema.Name, Negate: schema.Negate, Required: schema.Required, Pattern: pattern}
 	case domain.CustomFormatSpecEdition:
-		spec = domain.EditionSpecification{Name: schema.Name, Negate: schema.Negate, Required: schema.Required, Pattern: fi.str("", "value")}
+		pattern := fi.str("", "value")
+		if err := customformat.ValidatePattern(pattern); err != nil {
+			return nil, newValidationErr("value", err.Error(), pattern)
+		}
+		spec = domain.EditionSpecification{Name: schema.Name, Negate: schema.Negate, Required: schema.Required, Pattern: pattern}
 	case domain.CustomFormatSpecReleaseGroup:
-		spec = domain.ReleaseGroupSpecification{Name: schema.Name, Negate: schema.Negate, Required: schema.Required, Pattern: fi.str("", "value")}
+		pattern := fi.str("", "value")
+		if err := customformat.ValidatePattern(pattern); err != nil {
+			return nil, newValidationErr("value", err.Error(), pattern)
+		}
+		spec = domain.ReleaseGroupSpecification{Name: schema.Name, Negate: schema.Negate, Required: schema.Required, Pattern: pattern}
 	case domain.CustomFormatSpecLanguage:
 		langID, err := fi.intVal(0, "value")
 		if err != nil {

@@ -46,7 +46,7 @@ func newNZBGetClient(cfg domain.DownloadClientConfig, s domain.NZBGetSettings, o
 	return &nzbgetClient{
 		cfg:        cfg,
 		settings:   s,
-		categories: newCategoryConfig(s.Category, opts.movieCategory, opts.tvCategory),
+		categories: newCategoryConfig(s.Category, opts.movieCategory, firstNonEmptyCategory(opts.tvCategory, s.TVCategory)),
 		rpcURL:     joinURLPath(baseURL, "jsonrpc"),
 		httpClient: resolveHTTPClient(opts),
 		userAgent:  opts.userAgent,

@@ -1637,15 +1637,15 @@
 				<form onsubmit={saveHostConfig} class="space-y-4 rounded-xl border border-[#252936] bg-[#13151b] p-6">
 					<div class="flex flex-wrap items-center justify-between gap-3">
 						<h2 class="text-lg font-semibold text-[#eef0f4]">Host &amp; security</h2>
-						<div class="flex items-center gap-2">
-							<span class="text-[13px] text-[#8e96a6]">API key:</span>
-							<code class="rounded border border-[#252936] bg-[#0b0c0f] px-2.5 py-1 font-mono text-[13px] text-[#f5b82e]">
+						<div class="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+							<span class="shrink-0 text-[13px] text-[#8e96a6]">API key:</span>
+							<code class="min-w-0 max-w-full break-all rounded border border-[#252936] bg-[#0b0c0f] px-2.5 py-1 font-mono text-[13px] text-[#f5b82e]">
 								{hostCfg.apiKey}
 							</code>
 							<button
 								type="button"
 								onclick={() => void copyApiKey()}
-								class="inline-flex items-center gap-1 rounded-lg border border-[#252936] bg-[#1a1d26] px-2.5 py-1 text-[13px] text-[#eef0f4] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-[#32384a]"
+								class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#252936] bg-[#1a1d26] px-2.5 py-1 text-[13px] text-[#eef0f4] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-[#32384a]"
 							>
 								{#if copiedApiKey}
 									<Check size={13} class="text-emerald-400" />

@@ -223,7 +223,7 @@ func (s *Service) SearchSeries(ctx context.Context, seriesID int64, isUserInvoke
 		return 0, fmt.Errorf("series %d not found", seriesID)
 	}
 
-	matchingIdx := filterAutoSearchIndexers(indexers, series.Tags)
+	matchingIdx := filterAutoSearchIndexers(indexers, series.Tags, proxies)
 	if len(matchingIdx) == 0 {
 		return 0, nil
 	}
@@ -281,7 +281,7 @@ func (s *Service) SearchSeason(ctx context.Context, seriesID int64, seasonNumber
 		return 0, fmt.Errorf("series %d not found", seriesID)
 	}
 
-	matchingIdx := filterAutoSearchIndexers(indexers, series.Tags)
+	matchingIdx := filterAutoSearchIndexers(indexers, series.Tags, proxies)
 	if len(matchingIdx) == 0 {
 		return 0, nil
 	}
@@ -360,7 +360,7 @@ func (s *Service) SearchEpisodes(ctx context.Context, episodeIDs []int64, isUser
 			return grabbed, fmt.Errorf("series %d not found", ep.SeriesID)
 		}
 
-		matchingIdx := filterAutoSearchIndexers(indexers, series.Tags)
+		matchingIdx := filterAutoSearchIndexers(indexers, series.Tags, proxies)
 		if len(matchingIdx) == 0 {
 			continue
 		}
@@ -481,7 +481,7 @@ func (s *Service) MissingEpisodeSearch(ctx context.Context, seriesID int64, isUs
 			continue
 		}
 		series := tvState.seriesByID[k.seriesID]
-		matchingIdx := filterAutoSearchIndexers(indexers, series.Tags)
+		matchingIdx := filterAutoSearchIndexers(indexers, series.Tags, proxies)
 		if len(matchingIdx) == 0 {
 			continue
 		}
@@ -2226,13 +2226,14 @@ func (s *Service) recordIndexerGrab(ctx context.Context, indexerID int64, query 
 	}
 }
 
-func filterAutoSearchIndexers(indexers []domain.IndexerConfig, tags []int64) []domain.IndexerConfig {
+func filterAutoSearchIndexers(indexers []domain.IndexerConfig, tags []int64, proxies []domain.IndexerProxyConfig) []domain.IndexerConfig {
+	proxyTags := buildProxyTagSet(proxies)
 	var out []domain.IndexerConfig
 	for _, cfg := range indexers {
 		if !cfg.Enabled || !cfg.EnableAutomaticSearch {
 			continue
 		}
-		if len(cfg.Tags) > 0 && !hasAnyTagOverlap(cfg.Tags, tags) {
+		if !indexerMatchesMediaTags(cfg.Tags, tags, proxyTags) {
 			continue
 		}
 		out = append(out, cfg)

@@ -2,6 +2,7 @@ package v3
 
 import (
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1347,18 +1348,37 @@ func qualityProfileToResource(qp domain.QualityProfile, cfNames map[int64]string
 	for _, it := range qp.Items {
 		items = append(items, qualityProfileItemToResource(it))
 	}
-	formatItems := make([]ProfileFormatItemResource, 0, len(qp.FormatItems))
+	formatItems := make([]ProfileFormatItemResource, 0, max(len(qp.FormatItems), len(cfNames)))
+	seen := make(map[int64]struct{}, len(qp.FormatItems))
 	for _, fi := range qp.FormatItems {
 		name := fi.FormatName
 		if name == "" && cfNames != nil {
 			name = cfNames[fi.FormatID]
 		}
+		seen[fi.FormatID] = struct{}{}
 		formatItems = append(formatItems, ProfileFormatItemResource{
 			ID:     fi.FormatID,
 			Format: fi.FormatID,
 			Name:   name,
 			Score:  fi.Score,
 		})
+	}
+	if len(cfNames) > 0 {
+		var missingIDs []int64
+		for cfID := range cfNames {
+			if _, ok := seen[cfID]; !ok {
+				missingIDs = append(missingIDs, cfID)
+			}
+		}
+		slices.Sort(missingIDs)
+		for _, cfID := range missingIDs {
+			formatItems = append(formatItems, ProfileFormatItemResource{
+				ID:     cfID,
+				Format: cfID,
+				Name:   cfNames[cfID],
+				Score:  0,
+			})
+		}
 	}
 	lang := qp.Language
 	if lang.ID == 0 && lang.Name == "" {

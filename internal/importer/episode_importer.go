@@ -231,6 +231,11 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			if releaseTitle == "" {
 				releaseTitle = filepath.Base(cand.Path)
 			}
+			// For season packs where inner episode files omit release/streaming tags (e.g. "S01E01.mkv"),
+			// include the pack's SceneName so release-level Custom Formats ([ATVP], [DV], etc.) still match.
+			if packScene := strings.TrimSpace(req.SceneName); packScene != "" && !strings.EqualFold(releaseTitle, packScene) {
+				releaseTitle = releaseTitle + " " + packScene
+			}
 			cfInput := customformat.Input{
 				SimpleReleaseTitle: parser.SimplifyTitle(releaseTitle),
 				Filename:           filepath.Base(cand.Path),
@@ -643,8 +648,12 @@ func buildEpisodeFileMetadata(
 	var langs []domain.Language
 	releaseGroup := strings.TrimSpace(req.ReleaseGroup)
 
+	fileQualityFromName := false
 	if fileParsed != nil {
 		if fileParsed.Quality.Quality.ID != domain.QualityUnknown.ID {
+			qSrc := parser.ParseQualityWithSources(filepath.Base(cand.Path))
+			fileQualityFromName = qSrc.SourceDetectionSource == parser.QualityDetectionName ||
+				qSrc.ResolutionDetectionSource == parser.QualityDetectionName
 			quality = fileParsed.Quality
 		}
 		if len(fileParsed.Languages) > 0 {
@@ -655,7 +664,7 @@ func buildEpisodeFileMetadata(
 		}
 	}
 	if sceneParsed != nil {
-		if quality.Quality.ID == domain.QualityUnknown.ID && sceneParsed.Quality.Quality.ID != domain.QualityUnknown.ID {
+		if (!fileQualityFromName || quality.Quality.ID == domain.QualityUnknown.ID) && sceneParsed.Quality.Quality.ID != domain.QualityUnknown.ID {
 			quality = sceneParsed.Quality
 		}
 		if len(langs) == 0 && len(sceneParsed.Languages) > 0 {

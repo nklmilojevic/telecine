@@ -143,6 +143,20 @@ func matchingCategoryLabel(filterCats, labels []string) (string, bool) {
 	return "", false
 }
 
+func firstNonEmptyCategory(primary, fallback string) string {
+	if trimmed := strings.TrimSpace(primary); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(fallback)
+}
+
+func categoryForSettings(mediaType domain.MediaType, movieCat, tvCat string) string {
+	if mediaType == domain.MediaTypeSeries && strings.TrimSpace(tvCat) != "" {
+		return strings.TrimSpace(tvCat)
+	}
+	return strings.TrimSpace(movieCat)
+}
+
 // CategoryForMedia resolves the configured download category for mediaType on client.
 func CategoryForMedia(client Client, mediaType domain.MediaType) string {
 	if client == nil {
@@ -153,28 +167,28 @@ func CategoryForMedia(client Client, mediaType domain.MediaType) string {
 	}
 	switch s := client.Config().Settings.(type) {
 	case domain.QBittorrentSettings:
-		return strings.TrimSpace(s.Category)
+		return categoryForSettings(mediaType, s.Category, s.TVCategory)
 	case *domain.QBittorrentSettings:
 		if s != nil {
-			return strings.TrimSpace(s.Category)
+			return categoryForSettings(mediaType, s.Category, s.TVCategory)
 		}
 	case domain.TransmissionSettings:
-		return strings.TrimSpace(s.Category)
+		return categoryForSettings(mediaType, s.Category, s.TVCategory)
 	case *domain.TransmissionSettings:
 		if s != nil {
-			return strings.TrimSpace(s.Category)
+			return categoryForSettings(mediaType, s.Category, s.TVCategory)
 		}
 	case domain.SABnzbdSettings:
-		return strings.TrimSpace(s.Category)
+		return categoryForSettings(mediaType, s.Category, s.TVCategory)
 	case *domain.SABnzbdSettings:
 		if s != nil {
-			return strings.TrimSpace(s.Category)
+			return categoryForSettings(mediaType, s.Category, s.TVCategory)
 		}
 	case domain.NZBGetSettings:
-		return strings.TrimSpace(s.Category)
+		return categoryForSettings(mediaType, s.Category, s.TVCategory)
 	case *domain.NZBGetSettings:
 		if s != nil {
-			return strings.TrimSpace(s.Category)
+			return categoryForSettings(mediaType, s.Category, s.TVCategory)
 		}
 	}
 	return ""
