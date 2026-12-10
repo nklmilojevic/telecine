@@ -3613,7 +3613,19 @@ func historyRecordFromSQLC(r sqlc.History) (historyRecord, error) {
 	}
 	var data map[string]string
 	if strings.TrimSpace(r.DataJson) != "" {
-		_ = json.Unmarshal([]byte(r.DataJson), &data)
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(r.DataJson), &fields); err != nil {
+			return historyRecord{}, fmt.Errorf("unmarshal history %d data: %w", r.ID, err)
+		}
+		data = make(map[string]string, len(fields))
+		for key, raw := range fields {
+			var value string
+			if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &value) == nil {
+				data[key] = value
+			} else if key == "episodeIds" {
+				data[key] = string(raw)
+			}
+		}
 	}
 	dt, _ := parseTimestamp(r.Date)
 	return historyRecord{
