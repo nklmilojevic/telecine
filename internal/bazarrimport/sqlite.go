@@ -740,7 +740,7 @@ func loadBazarrBlocklistSQLite(
 		return fmt.Errorf("check table_blacklist_movie: %w", err)
 	}
 	if hasMovieBL {
-		rows, err := db.QueryContext(ctx, `SELECT radarr_id, provider, subs_id, language, timestamp FROM table_blacklist_movie`)
+		rows, err := db.QueryContext(ctx, `SELECT radarr_id, provider, subs_id, language, CAST(timestamp AS TEXT) FROM table_blacklist_movie`)
 		if err != nil {
 			return fmt.Errorf("query table_blacklist_movie: %w", err)
 		}
@@ -788,7 +788,7 @@ func loadBazarrBlocklistSQLite(
 		return fmt.Errorf("check table_blacklist: %w", err)
 	}
 	if hasEpBL {
-		rows, err := db.QueryContext(ctx, `SELECT sonarr_series_id, sonarr_episode_id, provider, subs_id, language, timestamp FROM table_blacklist`)
+		rows, err := db.QueryContext(ctx, `SELECT sonarr_series_id, sonarr_episode_id, provider, subs_id, language, CAST(timestamp AS TEXT) FROM table_blacklist`)
 		if err != nil {
 			return fmt.Errorf("query table_blacklist: %w", err)
 		}
@@ -855,9 +855,9 @@ func loadBazarrHistorySQLite(
 		if err != nil {
 			return fmt.Errorf("inspect table_history_movie columns: %w", err)
 		}
-		query := `SELECT radarrId, action, provider, language, score, NULL, subtitles_path, description, timestamp FROM table_history_movie ORDER BY id ASC`
+		query := `SELECT radarrId, action, provider, language, score, NULL, subtitles_path, description, CAST(timestamp AS TEXT) FROM table_history_movie ORDER BY id ASC`
 		if hasScoreOutOf {
-			query = `SELECT radarrId, action, provider, language, score, score_out_of, subtitles_path, description, timestamp FROM table_history_movie ORDER BY id ASC`
+			query = `SELECT radarrId, action, provider, language, score, score_out_of, subtitles_path, description, CAST(timestamp AS TEXT) FROM table_history_movie ORDER BY id ASC`
 		}
 		rows, err := db.QueryContext(ctx, query)
 		if err != nil {
@@ -919,9 +919,9 @@ func loadBazarrHistorySQLite(
 		if err != nil {
 			return fmt.Errorf("inspect table_history columns: %w", err)
 		}
-		query := `SELECT sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, NULL, subtitles_path, description, timestamp FROM table_history ORDER BY id ASC`
+		query := `SELECT sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, NULL, subtitles_path, description, CAST(timestamp AS TEXT) FROM table_history ORDER BY id ASC`
 		if hasScoreOutOf {
-			query = `SELECT sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, score_out_of, subtitles_path, description, timestamp FROM table_history ORDER BY id ASC`
+			query = `SELECT sonarrSeriesId, sonarrEpisodeId, action, provider, language, score, score_out_of, subtitles_path, description, CAST(timestamp AS TEXT) FROM table_history ORDER BY id ASC`
 		}
 		rows, err := db.QueryContext(ctx, query)
 		if err != nil {

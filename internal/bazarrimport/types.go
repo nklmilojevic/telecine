@@ -252,7 +252,7 @@ func parseBazarrProfileItems(profileName, rawJSON string, cutoffID *int64) ([]su
 	trimmedName := strings.TrimSpace(profileName)
 	if cutoffID != nil && *cutoffID == 65535 {
 		warnings = append(warnings, fmt.Sprintf(
-			"Bazarr profile %q uses Bazarr's \"Any\" language cutoff (65535), which Telecine cannot represent; omitted cutoff",
+			"Bazarr profile %q uses Bazarr's \"Any\" language cutoff (65535), where any listed language satisfies the cutoff; Telecine omits that cutoff and will continue searching for all remaining missing languages in the profile",
 			trimmedName,
 		))
 	}

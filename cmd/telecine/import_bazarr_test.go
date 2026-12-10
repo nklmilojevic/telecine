@@ -46,4 +46,46 @@ func TestParseImportBazarrOptionsValidation(t *testing.T) {
 			t.Fatalf("secret leaked in error=%q stderr=%q", err.Error(), stderr.String())
 		}
 	})
+
+	t.Run("api-key-stdin reads key and validates conflicts", func(t *testing.T) {
+		var stderr bytes.Buffer
+		opts, err := parseImportBazarrOptionsWithInput(
+			[]string{"--url", "http://bazarr:6767", "--api-key-stdin"},
+			strings.NewReader("stdin-secret-key\n"),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("expected valid --api-key-stdin, got %v", err)
+		}
+		if opts.fromAPIKey != "stdin-secret-key" {
+			t.Fatalf("expected trimmed stdin key, got %q", opts.fromAPIKey)
+		}
+
+		// Conflict with --api-key
+		if _, err := parseImportBazarrOptionsWithInput(
+			[]string{"--url", "http://bazarr:6767", "--api-key", "a", "--api-key-stdin"},
+			strings.NewReader("b\n"),
+			&stderr,
+		); err == nil {
+			t.Fatal("expected error when both --api-key and --api-key-stdin are set")
+		}
+
+		// Without --url
+		if _, err := parseImportBazarrOptionsWithInput(
+			[]string{"--backup", "a.zip", "--api-key-stdin"},
+			strings.NewReader("b\n"),
+			&stderr,
+		); err == nil {
+			t.Fatal("expected error when --api-key-stdin is used without --url")
+		}
+
+		// Empty stdin
+		if _, err := parseImportBazarrOptionsWithInput(
+			[]string{"--url", "http://bazarr:6767", "--api-key-stdin"},
+			strings.NewReader("   \n"),
+			&stderr,
+		); err == nil {
+			t.Fatal("expected error when stdin API key is empty")
+		}
+	})
 }

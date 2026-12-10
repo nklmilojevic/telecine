@@ -244,6 +244,8 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		}
 	}
 
+	plannedCollisionKeys := make(map[string]struct{})
+
 	for _, bp := range snap.Profiles {
 		report.Counts.LanguageProfiles.Total++
 		trimmedName := strings.TrimSpace(bp.Name)
@@ -253,8 +255,29 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 			continue
 		}
 		if collidingNames[key] {
-			trimmedName = fmt.Sprintf("%s (Bazarr #%d)", trimmedName, bp.BazarrID)
+			baseName := fmt.Sprintf("%s (Bazarr #%d)", trimmedName, bp.BazarrID)
+			candidate := baseName
+			for suffix := 2; ; suffix++ {
+				candKey := strings.ToLower(candidate)
+				if _, used := plannedCollisionKeys[candKey]; !used {
+					if prev, exists := byName[candKey]; !exists {
+						break
+					} else if normCand, nerr := subtitle.NormalizeProfile(subtitle.Profile{
+						Name:           candidate,
+						Items:          bp.Items,
+						CutoffCode2:    bp.CutoffCode2,
+						MustContain:    bp.MustContain,
+						MustNotContain: bp.MustNotContain,
+					}); nerr == nil && profilesEqual(prev, normCand) {
+						// Matches an already-imported profile with identical content (idempotent rerun).
+						break
+					}
+				}
+				candidate = fmt.Sprintf("%s (%d)", baseName, suffix)
+			}
+			trimmedName = candidate
 			key = strings.ToLower(trimmedName)
+			plannedCollisionKeys[key] = struct{}{}
 			report.Warnings = append(report.Warnings, fmt.Sprintf("Bazarr profile ID %d collided on normalized name %q; imported as %q to preserve separate assignments", bp.BazarrID, bp.Name, trimmedName))
 		}
 		desired, nerr := subtitle.NormalizeProfile(subtitle.Profile{
@@ -712,10 +735,10 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 				continue
 			}
 			// If this event was previously imported before the movie/series/episode existed in
-			// Telecine (with movieID/episodeID = 0 and a source identity tag in description),
+			// Telecine (with movieID/seriesID/episodeID = 0 and a source identity tag in description),
 			// recognize it as already imported so re-running after library import stays idempotent.
 			alreadyImportedUnmatched := false
-			if movieID.Valid || episodeID.Valid {
+			if movieID.Valid || seriesID.Valid || episodeID.Valid {
 				for _, prevRef := range priorUnmatchedRefs {
 					prevDesc := appendUnmatchedRefTag(h.Description, prevRef)
 					var prevSeriesID int64

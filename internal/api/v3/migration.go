@@ -56,6 +56,7 @@ type appMigrationRequest struct {
 	BackupZipPath  string
 	FromURL        string
 	FromAPIKey     string
+	SourceTimezone string
 	DryRun         bool
 	IncludeHistory bool
 	PreserveAPIKey bool
@@ -66,6 +67,7 @@ type appMigrationJSONRequest struct {
 	URL            string `json:"url"`
 	FromAPIKey     string `json:"fromApiKey"`
 	APIKey         string `json:"apiKey"`
+	SourceTimezone string `json:"sourceTimezone"`
 	DryRun         bool   `json:"dryRun"`
 	IncludeHistory bool   `json:"includeHistory"`
 	PreserveAPIKey bool   `json:"preserveApiKey"`
@@ -242,6 +244,7 @@ func (s *Server) handleBazarrMigration(w http.ResponseWriter, r *http.Request) {
 		TargetDB:       s.cfg.DBPath,
 		IncludeHistory: req.IncludeHistory,
 		DryRun:         req.DryRun,
+		SourceTimezone: req.SourceTimezone,
 		Redactor:       s.redactor,
 	})
 	if err != nil {
@@ -367,7 +370,7 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 			}
 			tmpPath = savedPath
 
-		case "fromUrl", "url", "fromApiKey", "apiKey":
+		case "fromUrl", "url", "fromApiKey", "apiKey", "sourceTimezone":
 			raw, rerr := readFormFieldString(part, maxMigrationFormFieldBytes)
 			_ = part.Close()
 			if rerr != nil {
@@ -390,6 +393,8 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 				if req.FromAPIKey == "" {
 					req.FromAPIKey = raw
 				}
+			case "sourceTimezone":
+				req.SourceTimezone = strings.TrimSpace(raw)
 			}
 
 		case "dryRun", "preserveApiKey", "includeHistory":
@@ -463,6 +468,7 @@ func parseAppJSONRequest(r *http.Request) (appMigrationRequest, int, string) {
 	req := appMigrationRequest{
 		FromURL:        fromURL,
 		FromAPIKey:     fromKey,
+		SourceTimezone: strings.TrimSpace(body.SourceTimezone),
 		DryRun:         body.DryRun,
 		IncludeHistory: body.IncludeHistory,
 		PreserveAPIKey: body.PreserveAPIKey,
@@ -490,8 +496,9 @@ func parseAppFormRequest(w http.ResponseWriter, r *http.Request) (appMigrationRe
 		fromKey = strings.TrimSpace(r.FormValue("apiKey"))
 	}
 	req := appMigrationRequest{
-		FromURL:    fromURL,
-		FromAPIKey: fromKey,
+		FromURL:        fromURL,
+		FromAPIKey:     fromKey,
+		SourceTimezone: strings.TrimSpace(r.FormValue("sourceTimezone")),
 	}
 	for _, field := range []string{"dryRun", "preserveApiKey", "includeHistory"} {
 		if raw := strings.TrimSpace(r.FormValue(field)); raw != "" {

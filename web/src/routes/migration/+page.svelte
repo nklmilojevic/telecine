@@ -128,6 +128,7 @@
 	let includeHistory = $state(true);
 	let preserveApiKey = $state(true);
 	let dryRunDefault = $state(false);
+	let sourceTimezone = $state('');
 
 	// Live API state
 	let liveApiUrl = $state(SOURCE_CONFIG.radarr.defaultUrl);
@@ -141,6 +142,7 @@
 		apiKey: string;
 		includeHistory: boolean;
 		preserveApiKey: boolean;
+		sourceTimezone: string;
 	}
 
 	// Execution & report state
@@ -157,6 +159,7 @@
 	let cliBackupPath = $state(SOURCE_CONFIG.radarr.cliSampleZip);
 	let cliPreserveApiKey = $state(true);
 	let cliIncludeHistory = $state(true);
+	let cliSourceTimezone = $state('');
 	let cliDryRun = $state(true);
 	let cliLiveUrl = $state(SOURCE_CONFIG.radarr.defaultUrl);
 	let cliLiveApiKey = $state(SOURCE_CONFIG.radarr.keyPlaceholder);
@@ -230,6 +233,7 @@
 		runError = '';
 		if (!file) {
 			selectedFile = null;
+			if (previewSnapshot?.origin === 'upload') previewSnapshot = null;
 			return;
 		}
 		if (!file.name.toLowerCase().endsWith('.zip')) {
@@ -242,6 +246,9 @@
 			runError = 'Selected backup zip file is empty.';
 			return;
 		}
+		if (previewSnapshot?.origin === 'upload' && previewSnapshot.file !== file) {
+			previewSnapshot = null;
+		}
 		selectedFile = file;
 	}
 
@@ -253,6 +260,7 @@
 
 	function clearSelectedFile() {
 		selectedFile = null;
+		if (previewSnapshot?.origin === 'upload') previewSnapshot = null;
 		runError = '';
 		fileResetKey += 1;
 	}
@@ -376,11 +384,14 @@
 		};
 	}
 
-	function currentInputMatchesPreview(snap: PreviewSnapshot | null): boolean {
-		if (!snap || snap.app !== sourceApp || snap.origin !== activeTab) return false;
+	function previewSourceInputsMatch(snap: PreviewSnapshot | null): boolean {
+		if (!snap || snap.app !== sourceApp) return false;
 		if (snap.origin === 'upload') {
 			if (!selectedFile || snap.file !== selectedFile) return false;
 			if ((snap.app === 'radarr' || snap.app === 'bazarr') && snap.includeHistory !== includeHistory) {
+				return false;
+			}
+			if (snap.app === 'bazarr' && snap.sourceTimezone !== sourceTimezone.trim()) {
 				return false;
 			}
 			if (snap.app !== 'bazarr' && snap.preserveApiKey !== preserveApiKey) {
@@ -396,6 +407,11 @@
 		return true;
 	}
 
+	function currentInputMatchesPreview(snap: PreviewSnapshot | null): boolean {
+		if (!snap || snap.origin !== activeTab) return false;
+		return previewSourceInputsMatch(snap);
+	}
+
 	async function finishMigrationResult(
 		normalized: NormalizedReport,
 		origin: 'upload' | 'live',
@@ -404,7 +420,7 @@
 		report = normalized;
 		lastRunOrigin = origin;
 		lastRunApp = normalized.app;
-		previewSnapshot = normalized.dryRun ? snap : null;
+		previewSnapshot = normalized.dryRun && previewSourceInputsMatch(snap) ? snap : null;
 		if (!normalized.dryRun) {
 			const previousKey = getStoredApiKey();
 			if (normalized.newApiKey && normalized.newApiKey !== previousKey) {
@@ -430,6 +446,7 @@
 		const file = override?.file ?? selectedFile;
 		const incHistory = override?.includeHistory ?? includeHistory;
 		const keepKey = override?.preserveApiKey ?? preserveApiKey;
+		const tz = (override?.sourceTimezone ?? sourceTimezone).trim();
 		if (!file || running) return;
 		const snap: PreviewSnapshot = {
 			app,
@@ -438,7 +455,8 @@
 			url: '',
 			apiKey: '',
 			includeHistory: incHistory,
-			preserveApiKey: keepKey
+			preserveApiKey: keepKey,
+			sourceTimezone: tz
 		};
 		running = true;
 		runningAction = dryRun ? 'preview' : 'import';
@@ -466,7 +484,8 @@
 			} else {
 				const raw = await api.importBazarrBackup(file, {
 					dryRun,
-					includeHistory: incHistory
+					includeHistory: incHistory,
+					sourceTimezone: tz
 				});
 				await finishMigrationResult(normalizeBazarrReport(raw), 'upload', snap);
 			}
@@ -492,7 +511,8 @@
 			url,
 			apiKey,
 			includeHistory: incHistory,
-			preserveApiKey: keepKey
+			preserveApiKey: keepKey,
+			sourceTimezone: ''
 		};
 		running = true;
 		runningAction = dryRun ? 'preview' : 'import';
@@ -575,21 +595,26 @@
 				if (!cliIncludeHistory) {
 					parts.push('--include-history=false');
 				}
+				if (cliSourceTimezone.trim()) {
+					parts.push(`--source-timezone ${shellQuote(cliSourceTimezone.trim())}`);
+				}
 			} else if (sourceApp === 'radarr' && cliIncludeHistory) {
 				parts.push('--include-history');
 			}
-		} else {
-			const urlArg = cliLiveUrl.trim() || cfg.defaultUrl;
-			parts.push(`--url ${shellQuote(urlArg)}`);
-			if (sourceApp === 'bazarr') {
-				parts.push('--api-key "$BAZARR_API_KEY"');
-			} else {
-				const keyArg = cliLiveApiKey.trim() || cfg.keyPlaceholder;
-				parts.push(`--api-key ${shellQuote(keyArg)}`);
-			}
-			if (sourceApp === 'radarr' && cliIncludeHistory) {
-				parts.push('--include-history');
-			}
+			if (cliDryRun) parts.push('--dry-run');
+			return parts.join(' ');
+		}
+		const urlArg = cliLiveUrl.trim() || cfg.defaultUrl;
+		parts.push(`--url ${shellQuote(urlArg)}`);
+		if (sourceApp === 'bazarr') {
+			parts.push('--api-key-stdin');
+			if (cliDryRun) parts.push('--dry-run');
+			return `printf '%s\\n' "$BAZARR_API_KEY" | ${parts.join(' ')}`;
+		}
+		const keyArg = cliLiveApiKey.trim() || cfg.keyPlaceholder;
+		parts.push(`--api-key ${shellQuote(keyArg)}`);
+		if (sourceApp === 'radarr' && cliIncludeHistory) {
+			parts.push('--include-history');
 		}
 		if (cliDryRun) parts.push('--dry-run');
 		return parts.join(' ');
@@ -822,6 +847,24 @@
 					</label>
 				</div>
 
+				{#if sourceApp === 'bazarr'}
+					<div class="max-w-sm">
+						<label for="bazarr-source-tz" class="block text-[13px] font-medium text-[#8e96a6]">
+							Bazarr source timezone <span class="font-normal text-[#636b7e]">(optional, defaults to UTC)</span>
+						</label>
+						<input
+							id="bazarr-source-tz"
+							type="text"
+							bind:value={sourceTimezone}
+							placeholder="UTC (or e.g. Europe/Belgrade)"
+							class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2 font-mono text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
+						/>
+						<p class="mt-1 text-[12px] text-[#636b7e]">
+							Used to interpret naive wall-clock timestamps in Bazarr’s history and blocklist tables.
+						</p>
+					</div>
+				{/if}
+
 				<div class="flex flex-wrap items-center gap-3">
 					<button
 						type="button"
@@ -862,6 +905,9 @@
 							id="live-mig-url"
 							type="url"
 							bind:value={liveApiUrl}
+							oninput={() => {
+								if (previewSnapshot?.origin === 'live') previewSnapshot = null;
+							}}
 							placeholder={cfg.defaultUrl}
 							class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2 font-mono text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
 						/>
@@ -875,6 +921,9 @@
 							type="password"
 							autocomplete="off"
 							bind:value={liveApiSecret}
+							oninput={() => {
+								if (previewSnapshot?.origin === 'live') previewSnapshot = null;
+							}}
 							placeholder={`Enter ${cfg.label} API key`}
 							class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2 font-mono text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
 						/>
@@ -977,6 +1026,20 @@
 								class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2 font-mono text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
 							/>
 						</div>
+						{#if sourceApp === 'bazarr'}
+							<div class="max-w-sm">
+								<label for="mig-source-tz" class="block text-[13px] font-medium text-[#8e96a6]">
+									Bazarr source timezone <span class="font-normal text-[#636b7e]">(optional)</span>
+								</label>
+								<input
+									id="mig-source-tz"
+									type="text"
+									bind:value={cliSourceTimezone}
+									placeholder="UTC (or e.g. Europe/Belgrade)"
+									class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2 font-mono text-sm text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
+								/>
+							</div>
+						{/if}
 						<div class="flex flex-wrap gap-5">
 							{#if sourceApp !== 'bazarr'}
 								<label class="flex items-center gap-2 text-[13px] text-[#eef0f4]">
@@ -1010,9 +1073,9 @@
 							</div>
 							{#if sourceApp === 'bazarr'}
 								<div class="rounded-lg border border-[#252936] bg-[#0b0c0f] px-3.5 py-2.5 text-[12px] text-[#8e96a6]">
-									<p class="font-medium text-[#eef0f4]">Keep your Bazarr API key out of shell history</p>
+									<p class="font-medium text-[#eef0f4]">Keep your Bazarr API key out of shell history and process arguments</p>
 									<p class="mt-1">
-										Set it first with a hidden prompt:
+										Prompt silently first, then pipe via stdin:
 										<code class="font-mono text-[#f5b82e]">read -rs -p 'Bazarr API key: ' BAZARR_API_KEY && echo</code>
 									</p>
 								</div>

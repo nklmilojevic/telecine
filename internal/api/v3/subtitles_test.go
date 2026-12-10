@@ -298,4 +298,39 @@ func TestBazarrMigrationEndpoint(t *testing.T) {
 	if corruptRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400 for non-SQLite bazarr.db entry, got %d body=%s", corruptRec.Code, corruptRec.Body.String())
 	}
+
+	// Non-UTC sourceTimezone must be forwarded through multipart upload and rejected if invalid.
+	var tzBody bytes.Buffer
+	tzMW := multipart.NewWriter(&tzBody)
+	tzFW, _ := tzMW.CreateFormFile("file", "bazarr_tz.zip")
+	_, _ = tzFW.Write(zipBuf.Bytes())
+	_ = tzMW.WriteField("dryRun", "true")
+	_ = tzMW.WriteField("sourceTimezone", "America/New_York")
+	_ = tzMW.Close()
+
+	tzReq := httptest.NewRequest(http.MethodPost, "/api/v3/migration/bazarr", &tzBody)
+	tzReq.Header.Set("X-Api-Key", cfg.APIKey)
+	tzReq.Header.Set("Content-Type", tzMW.FormDataContentType())
+	tzRec := httptest.NewRecorder()
+	srv.ServeHTTP(tzRec, tzReq)
+	if tzRec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 for valid sourceTimezone, got %d body=%s", tzRec.Code, tzRec.Body.String())
+	}
+
+	var badTZBody bytes.Buffer
+	badTZMW := multipart.NewWriter(&badTZBody)
+	badTZFW, _ := badTZMW.CreateFormFile("file", "bazarr_bad_tz.zip")
+	_, _ = badTZFW.Write(zipBuf.Bytes())
+	_ = badTZMW.WriteField("dryRun", "true")
+	_ = badTZMW.WriteField("sourceTimezone", "Invalid/Zone")
+	_ = badTZMW.Close()
+
+	badTZReq := httptest.NewRequest(http.MethodPost, "/api/v3/migration/bazarr", &badTZBody)
+	badTZReq.Header.Set("X-Api-Key", cfg.APIKey)
+	badTZReq.Header.Set("Content-Type", badTZMW.FormDataContentType())
+	badTZRec := httptest.NewRecorder()
+	srv.ServeHTTP(badTZRec, badTZReq)
+	if badTZRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for invalid sourceTimezone, got %d body=%s", badTZRec.Code, badTZRec.Body.String())
+	}
 }

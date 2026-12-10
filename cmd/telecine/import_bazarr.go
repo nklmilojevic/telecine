@@ -19,6 +19,7 @@ type importBazarrOptions struct {
 	configYAML         string
 	fromURL            string
 	fromAPIKey         string
+	apiKeyStdin        bool
 	telecineConfigPath string
 	dataDir            string
 	telecineDBPath     string
@@ -37,7 +38,7 @@ func runImportBazarrCmd(
 	stderr io.Writer,
 	lookupEnv func(string) (string, bool),
 ) int {
-	opts, err := parseImportBazarrOptions(args, stderr)
+	opts, err := parseImportBazarrOptionsWithInput(args, os.Stdin, stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -61,6 +62,10 @@ func runImportBazarrCmd(
 }
 
 func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOptions, error) {
+	return parseImportBazarrOptionsWithInput(args, nil, stderr)
+}
+
+func parseImportBazarrOptionsWithInput(args []string, stdin io.Reader, stderr io.Writer) (importBazarrOptions, error) {
 	var opts importBazarrOptions
 	fs := flag.NewFlagSet("import-bazarr", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -73,6 +78,7 @@ func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOpti
 	fs.StringVar(&opts.fromURL, "from-url", "", "Live Bazarr base URL")
 	fs.StringVar(&opts.fromAPIKey, "api-key", "", "Live Bazarr API key")
 	fs.StringVar(&opts.fromAPIKey, "from-api-key", "", "Live Bazarr API key")
+	fs.BoolVar(&opts.apiKeyStdin, "api-key-stdin", false, "Read live Bazarr API key from stdin")
 	fs.StringVar(&opts.telecineConfigPath, "config", "", "Path to Telecine config file")
 	fs.StringVar(&opts.dataDir, "data-dir", "", "Telecine data directory override")
 	fs.StringVar(&opts.telecineDBPath, "db-path", "", "Telecine SQLite DB path override")
@@ -115,11 +121,29 @@ func parseImportBazarrOptions(args []string, stderr io.Writer) (importBazarrOpti
 	if sourceGroups > 1 {
 		return importBazarrOptions{}, errors.New("specify only one source: --backup, --from-db/--config-yaml, or --url")
 	}
-	if hasLiveURL && strings.TrimSpace(opts.fromAPIKey) == "" {
-		return importBazarrOptions{}, errors.New("--api-key is required when using --url")
+	hasFlagKey := strings.TrimSpace(opts.fromAPIKey) != ""
+	if hasFlagKey && opts.apiKeyStdin {
+		return importBazarrOptions{}, errors.New("cannot specify both --api-key and --api-key-stdin")
 	}
-	if !hasLiveURL && strings.TrimSpace(opts.fromAPIKey) != "" {
-		return importBazarrOptions{}, errors.New("--api-key can only be used with --url")
+	if !hasLiveURL && (hasFlagKey || opts.apiKeyStdin) {
+		return importBazarrOptions{}, errors.New("--api-key / --api-key-stdin can only be used with --url")
+	}
+	if hasLiveURL && !hasFlagKey && !opts.apiKeyStdin {
+		return importBazarrOptions{}, errors.New("--api-key or --api-key-stdin is required when using --url")
+	}
+	if opts.apiKeyStdin {
+		if stdin == nil {
+			return importBazarrOptions{}, errors.New("--api-key-stdin requires readable stdin")
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(stdin, 8192))
+		if rerr != nil {
+			return importBazarrOptions{}, fmt.Errorf("read API key from stdin: %w", rerr)
+		}
+		key := strings.TrimSpace(string(raw))
+		if key == "" {
+			return importBazarrOptions{}, errors.New("API key read from stdin is empty")
+		}
+		opts.fromAPIKey = key
 	}
 
 	return opts, nil

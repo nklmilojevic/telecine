@@ -1025,6 +1025,17 @@ func TestRound4EdgeCases(t *testing.T) {
 			AddedAt: time.Now().UTC().Format(time.RFC3339),
 		})
 
+		// Seed an unrelated Telecine profile that happens to match the first disambiguated name
+		// so we prove colliding source names never overwrite unrelated target profiles.
+		subSvc := subtitle.NewService(st, nil, nil, nil)
+		unrelated, err := subSvc.CreateProfile(ctx, subtitle.Profile{
+			Name:  "Default (Bazarr #2)",
+			Items: []subtitle.LanguageItem{{Code2: "fr"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
 		bdbPath := filepath.Join(dir, "bazarr.db")
 		bdb, _ := sql.Open("sqlite", bdbPath)
 		_, err = bdb.Exec(`
@@ -1044,13 +1055,25 @@ func TestRound4EdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("import failed: %v", err)
 		}
-		if rep.Counts.LanguageProfiles.Created != 2 {
-			t.Fatalf("expected 2 disambiguated profiles created, got %+v", rep.Counts.LanguageProfiles)
+		if rep.Counts.LanguageProfiles.Created != 2 || rep.Counts.LanguageProfiles.Updated != 0 {
+			t.Fatalf("expected 2 new disambiguated profiles (no overwrite of unrelated), got %+v", rep.Counts.LanguageProfiles)
+		}
+		keptUnrelated, err := subSvc.GetProfile(ctx, unrelated.ID)
+		if err != nil || len(keptUnrelated.Items) != 1 || keptUnrelated.Items[0].Code2 != "fr" {
+			t.Fatalf("unrelated Telecine profile was overwritten: %+v err=%v", keptUnrelated, err)
 		}
 		gotM1, _ := st.ReadQueries().GetMovie(ctx, m1.ID)
 		gotM2, _ := st.ReadQueries().GetMovie(ctx, m2.ID)
-		if !gotM1.SubtitleProfileID.Valid || !gotM2.SubtitleProfileID.Valid || gotM1.SubtitleProfileID.Int64 == gotM2.SubtitleProfileID.Int64 {
-			t.Fatalf("expected distinct subtitle profile IDs for m1 and m2, got %+v vs %+v", gotM1.SubtitleProfileID, gotM2.SubtitleProfileID)
+		if !gotM1.SubtitleProfileID.Valid || !gotM2.SubtitleProfileID.Valid || gotM1.SubtitleProfileID.Int64 == gotM2.SubtitleProfileID.Int64 || gotM2.SubtitleProfileID.Int64 == unrelated.ID {
+			t.Fatalf("expected distinct subtitle profile IDs not colliding with unrelated, got m1=%+v m2=%+v unrelated=%d", gotM1.SubtitleProfileID, gotM2.SubtitleProfileID, unrelated.ID)
+		}
+		// Rerun must stay idempotent!
+		rep2, err := Import(ctx, Options{FromDB: bdbPath, TargetStore: st})
+		if err != nil {
+			t.Fatalf("rerun failed: %v", err)
+		}
+		if rep2.Counts.LanguageProfiles.Unchanged != 2 || rep2.Counts.LanguageProfiles.Created != 0 {
+			t.Fatalf("expected idempotent rerun Unchanged=2, got %+v", rep2.Counts.LanguageProfiles)
 		}
 	})
 
@@ -1144,12 +1167,14 @@ func TestRound4EdgeCases(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
+		// Use DATETIME column type (matching real Bazarr database.py) to verify CAST(timestamp AS TEXT)
+		// keeps naive wall-clock values intact before applying SourceTimezone!
 		bdbPath := filepath.Join(dir, "bazarr.db")
 		bdb, _ := sql.Open("sqlite", bdbPath)
 		_, err = bdb.Exec(`
 			CREATE TABLE table_languages_profiles (profileId INTEGER PRIMARY KEY, name TEXT NOT NULL, cutoff INTEGER, items TEXT NOT NULL, mustContain TEXT, mustNotContain TEXT);
 			CREATE TABLE table_movies (radarrId INTEGER PRIMARY KEY, tmdbId TEXT, imdbId TEXT, title TEXT, profileId INTEGER);
-			CREATE TABLE table_history_movie (id INTEGER PRIMARY KEY, radarrId INTEGER, action INTEGER, provider TEXT, language TEXT, score REAL, score_out_of REAL, subtitles_path TEXT, description TEXT, timestamp TEXT);
+			CREATE TABLE table_history_movie (id INTEGER PRIMARY KEY, radarrId INTEGER, action INTEGER, provider TEXT, language TEXT, score REAL, score_out_of REAL, subtitles_path TEXT, description TEXT, timestamp DATETIME);
 			INSERT INTO table_languages_profiles VALUES (1, 'Any Cutoff Partial', 65535, '[{"id":1,"language":"en","hi":"False","forced":"False"},{"id":2,"language":"zz_unsupported","hi":"False","forced":"False"},{"id":3,"language":"sr","hi":"False","forced":"False"}]', '[]', '[]');
 			INSERT INTO table_languages_profiles VALUES (2, 'HI Excluded Cutoff', 1, '[{"id":1,"language":"en","hi":"Excluded","forced":"False"}]', '[]', '[]');
 			INSERT INTO table_movies VALUES (1, '8888', 'tt0008888', 'TZ Movie', 1);

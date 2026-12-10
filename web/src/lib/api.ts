@@ -435,12 +435,15 @@ export const api = {
 	},
 	importBazarrBackup: (
 		file: File,
-		opts: { dryRun: boolean; includeHistory: boolean }
+		opts: { dryRun: boolean; includeHistory: boolean; sourceTimezone?: string }
 	) => {
 		const formData = new FormData();
 		formData.append('file', file);
 		formData.append('dryRun', String(opts.dryRun));
 		formData.append('includeHistory', String(opts.includeHistory));
+		if (opts.sourceTimezone?.trim()) {
+			formData.append('sourceTimezone', opts.sourceTimezone.trim());
+		}
 		return apiFetch<BazarrMigrationReport>('/api/v3/migration/bazarr', {
 			method: 'POST',
 			body: formData
