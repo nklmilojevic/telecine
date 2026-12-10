@@ -5,27 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-
-	"github.com/nklmilojevic/telecine/internal/store"
 )
 
 func (act pendingCleanupAction) isSidecarPromotion() bool {
 	return act.Kind == pendingCleanupKindReplaced && act.IsSidecar && act.SidecarStagePath != ""
-}
-
-// SeriesSidecarPromotionPending reports whether a subtitle replacement needs reconciliation.
-// Callers changing the series path must hold LockSeries until the update completes.
-func SeriesSidecarPromotionPending(ctx context.Context, st *store.Store, seriesID int64) (bool, error) {
-	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), seriesPendingCleanupKey(seriesID))
-	if err != nil {
-		return false, err
-	}
-	for _, act := range actions {
-		if act.isSidecarPromotion() {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func sidecarStagePath(dest string) string {
@@ -62,7 +45,7 @@ func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, key, seriesD
 			}
 		}
 	}
-	stageInfo, err := verifiedSidecarPromotionFile(stage, *act.KeepIdentity)
+	stageInfo, err := verifiedSidecarPromotionFile(ctx, stage, *act.KeepIdentity)
 	if err != nil {
 		return false, err
 	}
@@ -72,12 +55,12 @@ func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, key, seriesD
 	}
 	promoted := false
 	if destInfo != nil {
-		promoted, err = act.KeepIdentity.matchesFile(dest, destInfo)
+		promoted, err = act.KeepIdentity.matchesFile(ctx, dest, destInfo)
 		if err != nil {
 			return false, err
 		}
 		if !promoted {
-			old, err := act.Identity.matchesFile(dest, destInfo)
+			old, err := act.Identity.matchesFile(ctx, dest, destInfo)
 			if err != nil {
 				return false, err
 			}
@@ -87,7 +70,7 @@ func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, key, seriesD
 		}
 	}
 	if !promoted {
-		backupInfo, err := verifiedSidecarPromotionFile(backup, act.Identity)
+		backupInfo, err := verifiedSidecarPromotionFile(ctx, backup, act.Identity)
 		if err != nil {
 			return false, err
 		}
@@ -140,7 +123,7 @@ func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, key, seriesD
 	return promoted, imp.updatePendingCleanup(ctx, key, retired, completed, imp.cfg.Clock().UTC())
 }
 
-func verifiedSidecarPromotionFile(path string, identity fileIdentity) (os.FileInfo, error) {
+func verifiedSidecarPromotionFile(ctx context.Context, path string, identity fileIdentity) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -148,7 +131,7 @@ func verifiedSidecarPromotionFile(path string, identity fileIdentity) (os.FileIn
 	if err != nil {
 		return nil, err
 	}
-	matches, err := identity.matchesFile(path, info)
+	matches, err := identity.matchesFile(ctx, path, info)
 	if err != nil {
 		return nil, err
 	}
@@ -158,8 +141,8 @@ func verifiedSidecarPromotionFile(path string, identity fileIdentity) (os.FileIn
 	return info, nil
 }
 
-func moveVerifiedSidecarFileNoReplace(from, dest string, identity fileIdentity, hooks TransferHooks) error {
-	info, err := verifiedSidecarPromotionFile(from, identity)
+func moveVerifiedSidecarFileNoReplace(ctx context.Context, from, dest string, identity fileIdentity, hooks TransferHooks) error {
+	info, err := verifiedSidecarPromotionFile(ctx, from, identity)
 	if err != nil {
 		return err
 	}

@@ -635,12 +635,12 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 			}
 		}
 		if filepath.Clean(path) != filepath.Clean(snapshot.Path) || filepath.Clean(root) != filepath.Clean(snapshot.RootFolderPath) {
-			pending, err := importer.SeriesSidecarPromotionPending(ctx, s.store, series.ID)
+			pending, err := importer.SeriesCleanupPending(ctx, s.store, series.ID)
 			if err != nil {
 				return nil, err
 			}
 			if pending {
-				return nil, fmt.Errorf("%w: retry pending subtitle promotion before changing the series path or root folder", ErrInvalidRootFolder)
+				return nil, fmt.Errorf("%w: retry pending import cleanup before changing the series path or root folder", ErrInvalidRootFolder)
 			}
 		}
 		err = s.store.WithTx(ctx, writeUpdate)

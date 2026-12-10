@@ -200,7 +200,7 @@ func scanDownloadMedia(
 
 			name := d.Name()
 			if d.IsDir() {
-				if strings.HasPrefix(name, sourceHoldDirPrefix) {
+				if isSourceHoldDir(name) {
 					return filepath.SkipDir
 				}
 				if isUnpackingDirName(name) {

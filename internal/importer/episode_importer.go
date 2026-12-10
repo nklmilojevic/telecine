@@ -382,7 +382,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		alreadyHit := len(importedEpisodeIDs) > 0 && allEpisodesInIDSet(matchedEpisodes, importedEpisodeIDs)
 		var matchedManual []pendingCleanupAction
 		if !alreadyHit && len(manualPendingActions) > 0 {
-			matchedManual = matchManualPendingActionsForCandidate(manualPendingActions, cand.Path, manualCommittedCleanPaths)
+			matchedManual = matchManualPendingActionsForCandidate(ctx, manualPendingActions, cand.Path, manualCommittedCleanPaths)
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			if len(matchedManual) > 0 {
 				alreadyHit = true
 				for _, act := range matchedManual {
@@ -524,6 +527,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 	} else if len(manualPendingActions) > 0 {
 		absentManualActions, absentEpIDSet := matchAbsentManualPendingActions(
+			ctx,
 			manualPendingActions,
 			req.DownloadClientID,
 			resolvedSource,
@@ -532,6 +536,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			manualCommittedCleanPaths,
 			matchedManualActionIDs,
 		)
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		if len(absentManualActions) > 0 {
 			cleanedPaths, cleanupErr := imp.executeEpisodePendingActionsWithCommitted(
 				ctx,
@@ -658,7 +665,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		replacedRow, hasSameDest := findEpisodeRowAtPath(supersededRows, seriesDir, destPath)
 		sameDestPathAsOld := hasSameDest && !sameInode
 
-		preTransferSrcID, srcIDErr := captureFileIdentity(cand.Path)
+		needsSourceIdentity := mode == TransferModeMove || len(supersededRows) > 0 ||
+			(strings.TrimSpace(req.DownloadID) == "" && len(sidecarPool) > 0)
+		preTransferSrcID, srcIDErr := captureTransferIdentity(ctx, cand.Path, needsSourceIdentity)
 		if srcIDErr != nil {
 			return result, fmt.Errorf("inspect source episode file %q: %w", cand.Path, srcIDErr)
 		}
@@ -747,18 +756,6 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 		newEF.MediaInfo = verifiedInfo
 
-		destID, destIDErr := captureFileIdentity(destPath)
-		if destIDErr != nil {
-			if sameDestPathAsOld {
-				if restoreErr := imp.rollbackSamePathUpgrade(destPath, backupTmp); restoreErr != nil {
-					destIDErr = errors.Join(destIDErr, restoreErr)
-				}
-			} else if placedNew {
-				imp.rollbackPlacedFile(destPath, cand.Path, transferRes)
-			}
-			return result, fmt.Errorf("inspect destination episode file %q: %w", destPath, destIDErr)
-		}
-
 		existingAtSameInodeID := int64(0)
 		if sameInode {
 			if existingEF, ok := findEpisodeFileByPath(existingByID, destPath); ok {
@@ -779,27 +776,30 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		hasSourceAction := false
 		var backupAction pendingCleanupAction
 		hasBackupAction := false
-		srcIDCopy := preTransferSrcID
-		destIDCopy := destID
+		var sourceIdentity *fileIdentity
+		if needsSourceIdentity {
+			sourceIdentity = &preTransferSrcID
+		}
+		var destID fileIdentity
 		if needsSourceCleanup {
 			sourceAction = newPendingCleanupAction(pendingCleanupKindSource, req.DownloadID, req.DownloadClientID, matchedEpIDs, cand.Path, destPath, preTransferSrcID)
-			sourceAction.KeepIdentity = &destIDCopy
+			sourceAction.KeepIdentity = &destID
 			sourceAction.SourcePath = filepath.Clean(cand.Path)
-			sourceAction.SourceIdentity = &srcIDCopy
+			sourceAction.SourceIdentity = sourceIdentity
 			pendingActions = append(pendingActions, sourceAction)
 			hasSourceAction = true
 		}
 		if backupTmp != "" {
-			bakID, berr := captureFileIdentity(backupTmp)
+			bakID, berr := captureFileIdentity(ctx, backupTmp)
 			if berr != nil {
 				if !errors.Is(berr, os.ErrNotExist) {
 					replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("inspect backup episode file %q: %w", backupTmp, berr))
 				}
 			} else {
 				backupAction = newPendingCleanupAction(pendingCleanupKindReplaced, req.DownloadID, req.DownloadClientID, matchedEpIDs, backupTmp, destPath, bakID)
-				backupAction.KeepIdentity = &destIDCopy
+				backupAction.KeepIdentity = &destID
 				backupAction.SourcePath = filepath.Clean(cand.Path)
-				backupAction.SourceIdentity = &srcIDCopy
+				backupAction.SourceIdentity = sourceIdentity
 				pendingActions = append(pendingActions, backupAction)
 				hasBackupAction = true
 			}
@@ -826,7 +826,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			if filepath.Clean(leafOld) == destClean {
 				continue
 			}
-			oldID, oerr := captureFileIdentity(leafOld)
+			oldID, oerr := captureFileIdentity(ctx, leafOld)
 			if errors.Is(oerr, os.ErrNotExist) {
 				continue
 			}
@@ -835,9 +835,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				continue
 			}
 			act := newPendingCleanupAction(pendingCleanupKindReplaced, req.DownloadID, req.DownloadClientID, matchedEpIDs, leafOld, destPath, oldID)
-			act.KeepIdentity = &destIDCopy
+			act.KeepIdentity = &destID
 			act.SourcePath = filepath.Clean(cand.Path)
-			act.SourceIdentity = &srcIDCopy
+			act.SourceIdentity = sourceIdentity
 			pendingActions = append(pendingActions, act)
 			replacedActions = append(replacedActions, act)
 		}
@@ -850,6 +850,21 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				imp.rollbackPlacedFile(destPath, cand.Path, transferRes)
 			}
 			return result, replacedPrepErr
+		}
+
+		destID, destIDErr := captureTransferIdentity(ctx, destPath, len(pendingActions) > 0)
+		if destIDErr == nil && needsSourceCleanup {
+			destIDErr = verifyMoveCopyContents(preTransferSrcID, destID, destPath)
+		}
+		if destIDErr != nil {
+			if sameDestPathAsOld {
+				if restoreErr := imp.rollbackSamePathUpgrade(destPath, backupTmp); restoreErr != nil {
+					destIDErr = errors.Join(destIDErr, restoreErr)
+				}
+			} else if placedNew {
+				imp.rollbackPlacedFile(destPath, cand.Path, transferRes)
+			}
+			return result, fmt.Errorf("inspect destination episode file %q: %w", destPath, destIDErr)
 		}
 
 		createdEF, err := imp.commitEpisodeImportTx(
@@ -965,7 +980,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			series.ID,
 			retireIDs,
 			cand.Path,
-			&srcIDCopy,
+			sourceIdentity,
 			destPath,
 			seriesDir,
 			matchedRoot,
@@ -1430,10 +1445,7 @@ func (imp *Importer) commitEpisodeImportTx(
 	return committed, nil
 }
 
-const (
-	legacySidecarBackupSuffix = ".replace.bak"
-	longSidecarBackupDir      = ".telecine-sidecar-backups"
-)
+const longSidecarBackupDir = ".telecine-sidecar-backups"
 
 func sidecarBackupPath(dest string) string {
 	if len(filepath.Base(dest))+len(BackupFileSuffix) <= maxTempNameLen {
@@ -1538,8 +1550,6 @@ func (imp *Importer) reconcileSeriesRecoveryBackups(
 						continue
 					}
 				}
-			case strings.HasSuffix(name, legacySidecarBackupSuffix):
-				origName = strings.TrimSuffix(name, legacySidecarBackupSuffix)
 			default:
 				continue
 			}
@@ -1578,7 +1588,7 @@ func (imp *Importer) reconcileInterruptedSidecarBackup(
 	pendingActions []pendingCleanupAction,
 ) error {
 	backupPath := sidecarBackupPath(sidecarDest)
-	paths := []string{backupPath, suffixedPathForDest(sidecarDest, legacySidecarBackupSuffix)}
+	paths := []string{backupPath}
 	if legacy := backupPathForDest(sidecarDest); legacy != backupPath {
 		if info, err := os.Lstat(filepath.Dir(backupPath)); err == nil && !info.IsDir() {
 			return fmt.Errorf("sidecar backup path %q is not a directory", filepath.Dir(backupPath))
@@ -1666,6 +1676,7 @@ func buildCommittedEpisodeCleanPaths(seriesDir, matchedRoot string, existingByID
 }
 
 func matchManualPendingActionsForCandidate(
+	ctx context.Context,
 	manualPending []pendingCleanupAction,
 	candidatePath string,
 	committedCleanPaths map[string]struct{},
@@ -1687,7 +1698,7 @@ func matchManualPendingActionsForCandidate(
 		if act.SourceIdentity == nil {
 			continue
 		}
-		srcMatched, merr := act.SourceIdentity.matchesFile(candClean, candInfo)
+		srcMatched, merr := act.SourceIdentity.matchesFile(ctx, candClean, candInfo)
 		if merr != nil || !srcMatched {
 			continue
 		}
@@ -1703,6 +1714,7 @@ func matchManualPendingActionsForCandidate(
 }
 
 func matchAbsentManualPendingActions(
+	ctx context.Context,
 	manualPending []pendingCleanupAction,
 	downloadClientID int64,
 	resolvedSource string,
@@ -1738,7 +1750,7 @@ func matchAbsentManualPendingActions(
 		if _, lerr := os.Lstat(actSrcClean); !errors.Is(lerr, os.ErrNotExist) {
 			continue
 		}
-		if _, _, err := verifyRetainedCopy(act, "reconcile manual episode cleanup for", act.Path, seriesDir, matchedRoot, committedCleanPaths); err != nil {
+		if _, _, err := verifyRetainedCopy(ctx, act, "reconcile manual episode cleanup for", act.Path, seriesDir, matchedRoot, committedCleanPaths); err != nil {
 			continue
 		}
 		matchedActions = append(matchedActions, act)
@@ -1769,6 +1781,7 @@ func (imp *Importer) tryReconcileManualEpisodeCleanupOnEmptySource(
 	}
 	committedCleanPaths := buildCommittedEpisodeCleanPaths(seriesDir, matchedRoot, existingByID)
 	matchedActions, epIDSet := matchAbsentManualPendingActions(
+		ctx,
 		allPending,
 		downloadClientID,
 		resolvedSource,
@@ -1777,6 +1790,9 @@ func (imp *Importer) tryReconcileManualEpisodeCleanupOnEmptySource(
 		committedCleanPaths,
 		nil,
 	)
+	if err := ctx.Err(); err != nil {
+		return &ImportEpisodeResult{SkippedFiles: skippedSamples}, err, true
+	}
 	if len(matchedActions) == 0 {
 		return nil, nil, false
 	}
@@ -2096,12 +2112,12 @@ func (imp *Importer) transferMatchedSidecars(
 			continue
 		}
 
-		preSidecarSrcID, srcIDErr := captureFileIdentity(sidecarSrc)
+		preSidecarSrcID, srcIDErr := captureFileIdentity(ctx, sidecarSrc)
 		if srcIDErr != nil {
 			return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("inspect sidecar source %q: %w", sidecarSrc, srcIDErr))...)
 		}
 
-		oldSidecarID, lerr := captureFileIdentity(sidecarDest)
+		oldSidecarID, lerr := captureFileIdentity(ctx, sidecarDest)
 		destExists := lerr == nil
 		if !destExists && !errors.Is(lerr, os.ErrNotExist) {
 			return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("inspect sidecar destination %q: %w", sidecarDest, lerr))...)
@@ -2124,7 +2140,7 @@ func (imp *Importer) transferMatchedSidecars(
 			if _, err := TransferFile(ctx, sidecarSrc, stagedSidecar, stageMode, imp.cfg.TransferHooks); err != nil {
 				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("stage sidecar %q: %w", sidecarSrc, err))...)
 			}
-			sidecarDestID, err = captureFileIdentity(stagedSidecar)
+			sidecarDestID, err = captureFileIdentity(ctx, stagedSidecar)
 			if err != nil {
 				_ = os.Remove(stagedSidecar)
 				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("inspect staged sidecar %q: %w", stagedSidecar, err))...)
@@ -2143,7 +2159,7 @@ func (imp *Importer) transferMatchedSidecars(
 				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("transfer sidecar %q: %w", sidecarSrc, err))...)
 			}
 			if sidecarMode == TransferModeMove && res.FallbackCopied {
-				sidecarDestID, err = captureFileIdentity(sidecarDest)
+				sidecarDestID, err = captureFileIdentity(ctx, sidecarDest)
 				if err != nil {
 					cleanupErrs = append(cleanupErrs, fmt.Errorf("inspect transferred sidecar destination %q: %w", sidecarDest, err))
 				} else if sidecarDestID.ContentHash != preSidecarSrcID.ContentHash {
@@ -2169,12 +2185,12 @@ func (imp *Importer) transferMatchedSidecars(
 		}
 		if destExists {
 			stage := actions[0].SidecarStagePath
-			if err := moveVerifiedSidecarFileNoReplace(stagedSidecar, stage, sidecarDestID, imp.cfg.TransferHooks); err != nil {
+			if err := moveVerifiedSidecarFileNoReplace(ctx, stagedSidecar, stage, sidecarDestID, imp.cfg.TransferHooks); err != nil {
 				_, restoreErr := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, false)
 				stageErr := fmt.Errorf("preserve staged subtitle %q: %w", stagedSidecar, err)
 				return transferred, errors.Join(append(cleanupErrs, stageErr, restoreErr)...)
 			}
-			if err := stageSidecarBackup(sidecarDest, actions[0].Path, oldSidecarID, imp.cfg.TransferHooks); err != nil {
+			if err := stageSidecarBackup(ctx, sidecarDest, actions[0].Path, oldSidecarID, imp.cfg.TransferHooks); err != nil {
 				return transferred, errors.Join(append(cleanupErrs, err)...)
 			}
 			promoted, err := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, true)
@@ -2206,7 +2222,7 @@ func (imp *Importer) transferMatchedSidecars(
 	return transferred, errors.Join(cleanupErrs...)
 }
 
-func stageSidecarBackup(dest, backup string, identity fileIdentity, hooks TransferHooks) error {
+func stageSidecarBackup(ctx context.Context, dest, backup string, identity fileIdentity, hooks TransferHooks) error {
 	if dir := filepath.Dir(backup); dir != filepath.Dir(dest) {
 		if err := os.Mkdir(dir, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("create sidecar backup directory %q: %w", dir, err)
@@ -2217,7 +2233,7 @@ func stageSidecarBackup(dest, backup string, identity fileIdentity, hooks Transf
 			return fmt.Errorf("sidecar backup path %q is not a directory", dir)
 		}
 	}
-	if err := moveVerifiedSidecarFileNoReplace(dest, backup, identity, hooks); err != nil {
+	if err := moveVerifiedSidecarFileNoReplace(ctx, dest, backup, identity, hooks); err != nil {
 		return fmt.Errorf("backup existing sidecar %q: %w", dest, err)
 	}
 	return nil

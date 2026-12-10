@@ -78,7 +78,7 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 				if err := os.WriteFile(name, []byte(contents), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				id, err := captureFileIdentity(name)
+				id, err := captureFileIdentity(t.Context(), name)
 				if err != nil {
 					t.Fatal(err)
 				}

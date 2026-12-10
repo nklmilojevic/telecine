@@ -595,7 +595,7 @@ func TestSeriesRefreshKeepsPathEditedDuringMetadataLookup(t *testing.T) {
 	}
 }
 
-func TestSeriesUpdateRequiresPendingSubtitlePromotionBeforeChangingPath(t *testing.T) {
+func TestSeriesUpdateRequiresPendingImportCleanupBeforeChangingPath(t *testing.T) {
 	ctx := context.Background()
 	st, svc, _, root, profile, _, _, now := setupSeriesFixture(t)
 	series, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
@@ -611,12 +611,17 @@ func TestSeriesUpdateRequiresPendingSubtitlePromotionBeforeChangingPath(t *testi
 			t.Fatal(err)
 		}
 	}
-	saveJournal(`[{"id":"pending-promotion","kind":"replaced","isSidecar":true,"sidecarStagePath":"staged.srt"}]`)
-
 	updated := *series
 	updated.Path = filepath.Join(root, "Severance renamed")
-	if _, err := svc.Update(ctx, updated); !errors.Is(err, library.ErrInvalidRootFolder) {
-		t.Fatalf("path update should require subtitle promotion first, got %v", err)
+	for _, journal := range []string{
+		`[{"id":"pending-promotion","kind":"replaced","isSidecar":true,"sidecarStagePath":"staged.srt"}]`,
+		`[{"id":"pending-source-cleanup","kind":"source"}]`,
+		`[{"id":"pending-replaced-cleanup","kind":"replaced","isSidecar":true}]`,
+	} {
+		saveJournal(journal)
+		if _, err := svc.Update(ctx, updated); !errors.Is(err, library.ErrInvalidRootFolder) {
+			t.Fatalf("path update should require completion of %s, got %v", journal, err)
+		}
 	}
 	current, err := svc.Get(ctx, series.ID)
 	if err != nil || current.Path != series.Path {
@@ -624,12 +629,12 @@ func TestSeriesUpdateRequiresPendingSubtitlePromotionBeforeChangingPath(t *testi
 	}
 	current.Monitored = !current.Monitored
 	if saved, err := svc.Update(ctx, *current); err != nil || saved.Monitored != current.Monitored {
-		t.Fatalf("pending promotion should not block non-path edits: %+v, %v", saved, err)
+		t.Fatalf("pending cleanup should not block non-path edits: %+v, %v", saved, err)
 	}
 
-	saveJournal(`[{"id":"pending-cleanup","kind":"replaced","isSidecar":true}]`)
+	saveJournal(`[]`)
 	if saved, err := svc.Update(ctx, updated); err != nil || saved.Path != updated.Path {
-		t.Fatalf("path update should work after promotion: %+v, %v", saved, err)
+		t.Fatalf("path update should work after cleanup: %+v, %v", saved, err)
 	}
 }
 

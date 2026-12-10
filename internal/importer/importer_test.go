@@ -1049,6 +1049,23 @@ func TestSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *testing.T
 	if gotSize := statSize(t, resOld.DestinationPath); gotSize != newSize {
 		t.Fatalf("destPath size after post-commit disposal failure = %d, want promoted new size %d", gotSize, newSize)
 	}
+
+	if _, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "another-download",
+		Title:      "Arrival.2016.1080p.WEB-DL.x264-OLD",
+		SourcePath: srcOld,
+		MovieID:    env.movie.ID,
+		Protocol:   domain.ProtocolTorrent,
+	}); err == nil || !strings.Contains(err.Error(), "retry pending import cleanup") {
+		t.Fatalf("another download should not supersede the retained movie, got %v", err)
+	}
+	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(ctx, env.movie.ID)
+	if err != nil || len(rows) != 1 || rows[0].ID != resUpgrade.MovieFile.ID {
+		t.Fatalf("blocked upgrade changed the retained movie row: rows=%+v, err=%v", rows, err)
+	}
+	if gotSize := statSize(t, resOld.DestinationPath); gotSize != newSize {
+		t.Fatalf("blocked upgrade changed the retained movie on disk: size=%d, want %d", gotSize, newSize)
+	}
 }
 
 func statSize(t *testing.T, p string) int64 {
@@ -2733,9 +2750,6 @@ func TestMovieRetryStaysBlockedWhenSourceCannotBeInspected(t *testing.T) {
 }
 
 func TestMovieRecycleBinCrossDeviceDoesNotDuplicateOnUnlinkFailure(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root bypasses directory write permissions")
-	}
 	requireFFmpeg(t)
 	ctx := context.Background()
 	env := setupTestEnv(t)
@@ -2777,12 +2791,7 @@ func TestMovieRecycleBinCrossDeviceDoesNotDuplicateOnUnlinkFailure(t *testing.T)
 		t.Fatalf("expected initial upgrade disposal error")
 	}
 
-	// Now point to a valid recycle bin with EXDEV rename and make movieDir read-only so unlinking oldPath fails.
-	movieDir := filepath.Dir(resOld.DestinationPath)
-	t.Cleanup(func() { _ = os.Chmod(movieDir, 0o755) })
-	if err := os.Chmod(movieDir, 0o555); err != nil {
-		t.Fatal(err)
-	}
+	failUnlink := true
 	impEXDEVRecycle := newTestImporter(env, func(cfg *importer.Config) {
 		cfg.RecycleBinPath = env.recycleDir
 		cfg.TransferHooks = importer.TransferHooks{
@@ -2792,18 +2801,29 @@ func TestMovieRecycleBinCrossDeviceDoesNotDuplicateOnUnlinkFailure(t *testing.T)
 				}
 				return os.Rename(oldpath, newpath)
 			},
+			Remove: func(path string) error {
+				if failUnlink && filepath.Clean(path) == filepath.Clean(resOld.DestinationPath) {
+					return &os.PathError{Op: "remove", Path: path, Err: os.ErrPermission}
+				}
+				return os.Remove(path)
+			},
 		}
 	})
 
 	countRegularFiles := func(root string) int {
 		t.Helper()
 		count := 0
-		_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
+		if err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.Type().IsRegular() {
 				count++
 			}
 			return nil
-		})
+		}); err != nil {
+			t.Fatalf("walk recycle bin %q: %v", root, err)
+		}
 		return count
 	}
 
@@ -2811,7 +2831,7 @@ func TestMovieRecycleBinCrossDeviceDoesNotDuplicateOnUnlinkFailure(t *testing.T)
 	for attempt := 0; attempt < 3; attempt++ {
 		resRetry, errRetry := impEXDEVRecycle.ImportDownload(ctx, upgradeReq)
 		if errRetry == nil {
-			t.Fatalf("retry %d: expected unlink failure in read-only movieDir", attempt+1)
+			t.Fatalf("retry %d: expected injected unlink failure", attempt+1)
 		}
 		var pathErr *os.PathError
 		if !errors.As(errRetry, &pathErr) || pathErr.Op != "remove" || filepath.Clean(pathErr.Path) != filepath.Clean(resOld.DestinationPath) || !errors.Is(errRetry, os.ErrPermission) {
@@ -2823,13 +2843,11 @@ func TestMovieRecycleBinCrossDeviceDoesNotDuplicateOnUnlinkFailure(t *testing.T)
 		}
 	}
 
-	// Restore permissions and confirm a single recycled copy succeeds.
-	if err := os.Chmod(movieDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// Confirm retry leaves a single recycled copy once unlink succeeds.
+	failUnlink = false
 	resFinal, errFinal := impEXDEVRecycle.ImportDownload(ctx, upgradeReq)
 	if errFinal != nil {
-		t.Fatalf("final retry after restoring permissions failed: %v", errFinal)
+		t.Fatalf("final retry after clearing unlink failure failed: %v", errFinal)
 	}
 	if !resFinal.AlreadyImported || resFinal.TrackedDownload.State != domain.TrackedDownloadStateImported {
 		t.Fatalf("expected AlreadyImported + Imported, got %+v", resFinal)
@@ -2840,6 +2858,71 @@ func TestMovieRecycleBinCrossDeviceDoesNotDuplicateOnUnlinkFailure(t *testing.T)
 	if gotCount := countRegularFiles(env.recycleDir); gotCount != 1 {
 		t.Fatalf("expected exactly 1 recycled file after final retry, got %d", gotCount)
 	}
+}
+
+func TestImportRejectsMismatchedMoveCopyBeforeCommit(t *testing.T) {
+	fixture := func(t *testing.T, st *store.Store, downloads, name string, now time.Time) (*importer.Importer, string) {
+		t.Helper()
+		source := filepath.Join(downloads, name)
+		if err := os.WriteFile(source, []byte("source video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		old := now.Add(-time.Hour)
+		if err := os.Chtimes(source, old, old); err != nil {
+			t.Fatal(err)
+		}
+		cfg := importer.DefaultConfig()
+		cfg.AllowedDownloadDirs = []string{downloads}
+		cfg.Clock = func() time.Time { return now }
+		cfg.TransferHooks.Rename = func(from, to string) error {
+			if filepath.Base(from) == name {
+				return syscall.EXDEV
+			}
+			if strings.HasSuffix(from, importer.TempFileSuffix) {
+				if err := os.WriteFile(from, []byte("copied video"), 0o644); err != nil {
+					return err
+				}
+			}
+			return os.Rename(from, to)
+		}
+		prober := funcProber(func(context.Context, string) (*domain.MediaInfo, error) {
+			return &domain.MediaInfo{RuntimeSeconds: 3600}, nil
+		})
+		return importer.New(st, prober, nil, cfg), source
+	}
+	check := func(t *testing.T, source string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "differs from the move source") {
+			t.Fatalf("import should report a mismatched copy, got %v", err)
+		}
+		if got, err := os.ReadFile(source); err != nil || string(got) != "source video" {
+			t.Fatalf("source was not preserved: %q, %v", got, err)
+		}
+	}
+	t.Run("movie", func(t *testing.T) {
+		env := setupTestEnv(t)
+		imp, source := fixture(t, env.store, env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-COPY.mkv", env.now)
+		_, err := imp.ImportDownload(t.Context(), importer.ImportRequest{
+			MovieID: env.movie.ID, SourcePath: source, Title: filepath.Base(source),
+			Protocol: domain.ProtocolUsenet, TransferMode: importer.TransferModeMove, CanMoveFiles: true,
+		})
+		check(t, source, err)
+		if rows, err := env.store.ReadQueries().ListMovieFilesByMovie(t.Context(), env.movie.ID); err != nil || len(rows) != 0 {
+			t.Fatalf("mismatched copy must not be committed: rows=%+v, err=%v", rows, err)
+		}
+	})
+	t.Run("episode", func(t *testing.T) {
+		env := setupTVTestEnv(t)
+		imp, source := fixture(t, env.store, env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-COPY.mkv", env.now)
+		_, err := imp.ImportEpisodeDownload(t.Context(), importer.ImportEpisodeRequest{
+			Series: env.series, Episodes: env.episodes, SourcePath: source, Naming: testTVNamingConfig(),
+			Mode: importer.TransferModeMove, CanMoveFiles: true,
+		})
+		check(t, source, err)
+		if rows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(t.Context(), env.series.ID); err != nil || len(rows) != 0 {
+			t.Fatalf("mismatched copy must not be committed: rows=%+v, err=%v", rows, err)
+		}
+	})
 }
 
 func TestMovieFirstPostCommitMoveUnlinkVerifiesPreTransferIdentity(t *testing.T) {
@@ -3432,16 +3515,28 @@ func TestMovieManualMovePersistsBackupOnlyCleanupAcrossRetry(t *testing.T) {
 		t.Fatalf("expected backup-only pending cleanup journal persisted at %q, got row=%+v err=%v", key, rowBefore, qerr)
 	}
 
-	// Step 3: Fix RecycleBinPath and retry manual move with the now-missing source path.
-	resRetry, errRetry := imp.ImportDownload(ctx, importer.ImportRequest{
-		DownloadID:   "",
+	retryReq := importer.ImportRequest{
 		Title:        "Arrival.2016.1080p.WEB-DL.x264-BAKNEW",
 		SourcePath:   srcNew,
 		MovieID:      env.movie.ID,
 		Protocol:     domain.ProtocolUsenet,
 		TransferMode: importer.TransferModeMove,
 		CanMoveFiles: true,
-	})
+	}
+	savedDest := resOld.DestinationPath + ".saved"
+	if err := os.Rename(resOld.DestinationPath, savedDest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := imp.ImportDownload(ctx, retryReq); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), resOld.DestinationPath) {
+		t.Fatalf("empty manual retry should report its missing retained copy, got %v", err)
+	}
+	if _, err := os.Lstat(bakMatches[0]); err != nil {
+		t.Fatalf("retry without retained copy should preserve the backup: %v", err)
+	}
+	if err := os.Rename(savedDest, resOld.DestinationPath); err != nil {
+		t.Fatal(err)
+	}
+	resRetry, errRetry := imp.ImportDownload(ctx, retryReq)
 	if errRetry != nil {
 		t.Fatalf("manual backup-only cleanup retry failed: %v", errRetry)
 	}

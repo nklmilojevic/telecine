@@ -1287,8 +1287,8 @@ func TestEpisodeSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *te
 		DownloadID: "tv-same-dbfail",
 		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-NEW",
 		Naming:     testTVNamingConfig(),
-	}); err == nil {
-		t.Fatalf("expected DB failure on same-path episode upgrade")
+	}); err == nil || !strings.Contains(err.Error(), "simulated db tx failure") {
+		t.Fatalf("expected injected history failure on same-path episode upgrade, got %v", err)
 	}
 	if gotSize := statSize(t, destPath); gotSize != oldSize {
 		t.Fatalf("destPath size after DB rollback = %d, want original %d", gotSize, oldSize)
@@ -2504,40 +2504,41 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("EXDEV move retries remove video and sidecar sources without duplicating history or deleting reused paths", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("root bypasses directory write permissions")
-		}
 		env := setupTVTestEnv(t)
 		oldTime := env.now.Add(-1 * time.Minute)
 
-		roDir := filepath.Join(env.downloadDir, "ro-ep-move-retry")
-		if err := os.MkdirAll(roDir, 0o755); err != nil {
+		downloadDir := filepath.Join(env.downloadDir, "ep-move-retry")
+		if err := os.MkdirAll(downloadDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
 
 		stem := "Severance.S01E01.1080p.WEB-DL.x264-MOVERETRY"
-		srcVideo := filepath.Join(roDir, stem+".mkv")
+		srcVideo := filepath.Join(downloadDir, stem+".mkv")
 		generateTestVideo(t, srcVideo, 2, oldTime)
-		srcSub := filepath.Join(roDir, stem+".en.srt")
+		srcSub := filepath.Join(downloadDir, stem+".en.srt")
 		if err := os.WriteFile(srcSub, []byte("1\n00:00:00,000 --> 00:00:01,000\nHi\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chtimes(srcSub, oldTime, oldTime); err != nil {
 			t.Fatal(err)
 		}
-		resolvedRoDir := mustEvalPath(t, roDir)
-		if err := os.Chmod(roDir, 0o555); err != nil {
-			t.Fatal(err)
-		}
+		resolvedDir := mustEvalPath(t, downloadDir)
+		unlinkErr := errors.New("injected episode move unlink failure")
+		failUnlink := true
 
 		impEXDEV := newTVTestImporter(env, func(cfg *importer.Config) {
 			cfg.TransferHooks = importer.TransferHooks{
 				Rename: func(oldpath, newpath string) error {
-					if filepath.Clean(filepath.Dir(oldpath)) == filepath.Clean(resolvedRoDir) {
+					if filepath.Clean(filepath.Dir(oldpath)) == filepath.Clean(resolvedDir) {
 						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
 					}
 					return os.Rename(oldpath, newpath)
+				},
+				Remove: func(path string) error {
+					if failUnlink && (filepath.Base(path) == filepath.Base(srcVideo) || filepath.Base(path) == filepath.Base(srcSub)) {
+						return unlinkErr
+					}
+					return os.Remove(path)
 				},
 			}
 		})
@@ -2545,7 +2546,7 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 		req := importer.ImportEpisodeRequest{
 			Series:       env.series,
 			Episodes:     env.episodes,
-			SourcePath:   roDir,
+			SourcePath:   downloadDir,
 			DownloadID:   "tv-move-retry-1",
 			SceneName:    stem,
 			Mode:         importer.TransferModeMove,
@@ -2555,8 +2556,8 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 
 		// Attempt 1: commits episode & transfers subtitle, fails source removal.
 		res1, err1 := impEXDEV.ImportEpisodeDownload(ctx, req)
-		if err1 == nil {
-			t.Fatalf("attempt 1: expected source cleanup failure")
+		if !errors.Is(err1, unlinkErr) {
+			t.Fatalf("attempt 1: expected injected source cleanup failure, got %v", err1)
 		}
 		if res1 == nil || len(res1.ImportedFiles) != 1 {
 			t.Fatalf("attempt 1: expected 1 committed episode file, got %+v", res1)
@@ -2567,21 +2568,19 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Attempt 2 while STILL read-only: MUST continue returning error.
-		if _, err2 := impEXDEV.ImportEpisodeDownload(ctx, req); err2 == nil {
-			t.Fatalf("attempt 2: expected retry while read-only to keep failing")
+		// Attempt 2 still fails to remove the source files.
+		if _, err2 := impEXDEV.ImportEpisodeDownload(ctx, req); !errors.Is(err2, unlinkErr) {
+			t.Fatalf("attempt 2: expected injected source cleanup failure, got %v", err2)
 		}
 		if _, serr := os.Lstat(srcVideo); serr != nil {
 			t.Fatalf("attempt 2: expected source video still present: %v", serr)
 		}
 
-		// Make writable and retry Attempt 3: cleans up both source video and sidecar, returns AlreadyImported + nil error.
-		if err := os.Chmod(roDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		// Attempt 3 cleans up both source files without another import.
+		failUnlink = false
 		res3, err3 := impEXDEV.ImportEpisodeDownload(ctx, req)
 		if err3 != nil {
-			t.Fatalf("attempt 3: expected retry after restoring permissions to succeed, got: %v", err3)
+			t.Fatalf("attempt 3: expected retry after clearing unlink failure to succeed, got: %v", err3)
 		}
 		if !res3.AlreadyImported {
 			t.Fatalf("attempt 3: expected AlreadyImported=true")
@@ -2602,7 +2601,7 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 		}
 
 		// Recreate a new video at the same path and retry Attempt 4: completed cleanup must NOT replay!
-		recreated := filepath.Join(roDir, stem+".mkv")
+		recreated := filepath.Join(downloadDir, stem+".mkv")
 		generateTestVideo(t, recreated, 3, oldTime)
 		recreatedBytes, err := os.ReadFile(recreated)
 		if err != nil {
