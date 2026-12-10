@@ -102,9 +102,10 @@ func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, key, seriesD
 	var completed []pendingCleanupAction
 	retired := make(map[string]struct{})
 	for _, candidate := range actions {
-		if candidate.ID != act.ID && !(candidate.Kind == pendingCleanupKindSource && candidate.IsSidecar &&
+		pairedSource := candidate.Kind == pendingCleanupKindSource && candidate.IsSidecar &&
 			candidate.SidecarStagePath == stage && candidate.KeepPath == dest && candidate.KeepIdentity != nil &&
-			*candidate.KeepIdentity == *act.KeepIdentity && candidate.matchesDownload(act.DownloadID, *act.DownloadClientID)) {
+			*candidate.KeepIdentity == *act.KeepIdentity && candidate.matchesDownload(act.DownloadID, *act.DownloadClientID)
+		if candidate.ID != act.ID && !pairedSource {
 			continue
 		}
 		if promoted {
