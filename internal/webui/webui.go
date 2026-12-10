@@ -14,14 +14,20 @@ import (
 var distFS embed.FS
 
 // Handler returns an http.Handler serving the embedded Telecine SvelteKit SPA.
+// If the frontend bundle has not been built yet (e.g. fresh checkout before `make build-ui`),
+// it serves HTTP 503 with build instructions rather than panicking.
 func Handler() http.Handler {
 	sub, err := fs.Sub(distFS, "dist")
 	if err != nil {
-		panic("webui: embedded dist filesystem missing: " + err.Error())
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "Telecine web UI not built; run make build-ui", http.StatusServiceUnavailable)
+		})
 	}
 	indexHTML, err := fs.ReadFile(sub, "index.html")
 	if err != nil {
-		panic("webui: embedded dist/index.html missing: " + err.Error())
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "Telecine web UI not built; run make build-ui", http.StatusServiceUnavailable)
+		})
 	}
 	fileServer := http.FileServer(http.FS(sub))
 

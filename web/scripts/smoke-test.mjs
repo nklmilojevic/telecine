@@ -433,8 +433,10 @@ async function main() {
 			await page.getByText('Showing 1–25 of 30 · Page 1 of 2').waitFor({ timeout: 10000 });
 			await page.getByRole('tab', { name: /Blocklist/ }).click();
 			await page.getByText('Showing 1–25 of 30 · Page 1 of 2').waitFor({ timeout: 10000 });
+			await page.getByText('smoke-bl-30', { exact: true }).waitFor({ timeout: 5000 });
 			await page.getByRole('button', { name: 'Next' }).click();
 			await page.getByText('Showing 26–30 of 30 · Page 2 of 2').waitFor({ timeout: 10000 });
+			await page.getByText('smoke-bl-01', { exact: true }).waitFor({ timeout: 5000 });
 			await page.screenshot({
 				path: path.join(OUT_DIR, 'desktop-subtitles-pagination.png'),
 				fullPage: false
@@ -472,6 +474,13 @@ async function main() {
 				}
 				if (route.path === '/calendar') {
 					await mobilePage.locator('main').getByText('Severance').first().waitFor({ timeout: 10000 });
+				}
+				if (route.path === '/subtitles') {
+					await mobilePage.getByRole('tab', { name: /History/ }).click();
+					await mobilePage.getByText('Showing 1–25 of 30 · Page 1 of 2').waitFor({ timeout: 10000 });
+					await mobilePage.getByRole('button', { name: 'Next' }).click();
+					await mobilePage.getByText('Showing 26–30 of 30 · Page 2 of 2').waitFor({ timeout: 10000 });
+					await assertNoHorizontalOverflow(mobilePage, 'mobile /subtitles history page 2');
 				}
 				if (route.path === '/search') {
 					await mobilePage.getByPlaceholder('Search releases across indexers...').fill('Severance');

@@ -22,6 +22,9 @@ func TestHandlerServesIndexAndAssetsAndSPARoutes(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
+	if rec.Code == http.StatusServiceUnavailable && strings.Contains(rec.Body.String(), "make build-ui") {
+		t.Skip("web UI dist not built; run make build-ui to test embedded SPA serving")
+	}
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET / status = %d, want 200", rec.Code)
 	}

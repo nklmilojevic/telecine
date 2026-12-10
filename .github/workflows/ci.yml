@@ -10,31 +10,6 @@ permissions:
   contents: read
 
 jobs:
-  go:
-    name: Go build, test & lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Install ffprobe
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-
-      - name: Build static binary
-        run: CGO_ENABLED=0 go build -o bin/telecine ./cmd/telecine
-
-      - name: Test with race detector
-        run: go test -count=1 -race ./...
-
-      - name: Lint
-        uses: golangci/golangci-lint-action@v7
-        with:
-          version: latest
-
   web:
     name: Web UI typecheck & build
     runs-on: ubuntu-latest
@@ -59,3 +34,43 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+      - name: Upload built web UI bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: webui-dist
+          path: internal/webui/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  go:
+    name: Go build, test & lint
+    needs: [web]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built web UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: webui-dist
+          path: internal/webui/dist
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install ffprobe
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -o bin/telecine ./cmd/telecine
+
+      - name: Test with race detector
+        run: go test -count=1 -race ./...
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest

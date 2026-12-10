@@ -56,9 +56,19 @@ export const subtitlesApi = {
 			body: JSON.stringify(settings ? { settings } : {})
 		}),
 
-	listWanted: (mediaType: 'all' | 'movie' | 'series' = 'all', page = 1, pageSize = 25) =>
+	listWanted: (
+		mediaType: 'all' | 'movie' | 'series' = 'all',
+		page = 1,
+		pageSize = 25,
+		refresh = false
+	) =>
 		apiFetch<SubtitleWantedPageResource>(
-			`/api/v3/subtitles/wanted${qs({ mediaType, page, pageSize })}`
+			`/api/v3/subtitles/wanted${qs({
+				mediaType,
+				page,
+				pageSize,
+				refresh: refresh ? 'true' : undefined
+			})}`
 		),
 	listHistory: (page = 1, pageSize = 25) =>
 		apiFetch<SubtitleHistoryPageResource>(

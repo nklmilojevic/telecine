@@ -29,6 +29,7 @@ const (
 	maxWantedPerRun     = 50
 	DefaultPageSize     = 25
 	MaxPageSize         = 200
+	wantedCacheTTL      = 30 * time.Second
 )
 
 // NormalizePageParams clamps subtitle paging arguments into safe bounds.
@@ -66,15 +67,22 @@ type cachedProvider struct {
 	provider     Provider
 }
 
+type cachedWanted struct {
+	items     []WantedItem
+	fetchedAt time.Time
+}
+
 type Service struct {
 	store      *store.Store
 	httpClient *http.Client
 	logger     *slog.Logger
 	publish    EventPublisher
 
-	mu         sync.Mutex
-	cacheEpoch uint64
-	providers  map[ProviderKind]cachedProvider
+	mu          sync.Mutex
+	cacheEpoch  uint64
+	providers   map[ProviderKind]cachedProvider
+	wantedEpoch uint64
+	wantedCache map[string]cachedWanted
 }
 
 // NewService constructs a subtitle Service backed by st.
@@ -86,19 +94,31 @@ func NewService(st *store.Store, httpClient *http.Client, logger *slog.Logger, p
 		logger = slog.Default()
 	}
 	return &Service{
-		store:      st,
-		httpClient: httpClient,
-		logger:     logger,
-		publish:    publish,
-		providers:  make(map[ProviderKind]cachedProvider),
+		store:       st,
+		httpClient:  httpClient,
+		logger:      logger,
+		publish:     publish,
+		providers:   make(map[ProviderKind]cachedProvider),
+		wantedCache: make(map[string]cachedWanted),
 	}
 }
 
-// ResetProviderCache clears cached provider clients so newly migrated credentials take effect immediately.
+// ResetProviderCache clears cached provider clients and wanted snapshots so newly migrated
+// credentials, profiles, and assignments take effect immediately.
 func (s *Service) ResetProviderCache() {
 	s.mu.Lock()
 	s.cacheEpoch++
 	clear(s.providers)
+	s.wantedEpoch++
+	clear(s.wantedCache)
+	s.mu.Unlock()
+}
+
+// InvalidateWantedCache clears cached wanted subtitle snapshots.
+func (s *Service) InvalidateWantedCache() {
+	s.mu.Lock()
+	s.wantedEpoch++
+	clear(s.wantedCache)
 	s.mu.Unlock()
 }
 
@@ -229,6 +249,7 @@ func (s *Service) SaveSettings(ctx context.Context, cfg Settings) (Settings, err
 	}); err != nil {
 		return cfg, fmt.Errorf("save subtitle settings: %w", err)
 	}
+	s.InvalidateWantedCache()
 	return cfg, nil
 }
 
@@ -274,6 +295,7 @@ func (s *Service) CreateProfile(ctx context.Context, in Profile) (Profile, error
 	if err != nil {
 		return Profile{}, fmt.Errorf("create subtitle profile: %w", err)
 	}
+	s.InvalidateWantedCache()
 	return decodeProfileRow(row), nil
 }
 
@@ -298,6 +320,7 @@ func (s *Service) UpdateProfile(ctx context.Context, id int64, in Profile) (Prof
 	if err != nil {
 		return Profile{}, fmt.Errorf("update subtitle profile: %w", err)
 	}
+	s.InvalidateWantedCache()
 	return decodeProfileRow(row), nil
 }
 
@@ -306,7 +329,11 @@ func (s *Service) DeleteProfile(ctx context.Context, id int64) error {
 	if _, err := s.store.ReadQueries().GetSubtitleProfile(ctx, id); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
-	return s.store.WriteQueries().DeleteSubtitleProfile(ctx, id)
+	if err := s.store.WriteQueries().DeleteSubtitleProfile(ctx, id); err != nil {
+		return err
+	}
+	s.InvalidateWantedCache()
+	return nil
 }
 
 // ListProviders returns all configured subtitle providers with sensitive credentials masked.
@@ -405,10 +432,14 @@ func (s *Service) SetMovieProfile(ctx context.Context, movieID, profileID int64)
 		}
 		val = sql.NullInt64{Int64: profileID, Valid: true}
 	}
-	return s.store.WriteQueries().UpdateMovieSubtitleProfile(ctx, sqlc.UpdateMovieSubtitleProfileParams{
+	if err := s.store.WriteQueries().UpdateMovieSubtitleProfile(ctx, sqlc.UpdateMovieSubtitleProfileParams{
 		ID:                movieID,
 		SubtitleProfileID: val,
-	})
+	}); err != nil {
+		return err
+	}
+	s.InvalidateWantedCache()
+	return nil
 }
 
 // SetSeriesProfile assigns or clears (profileID == 0) a series' subtitle language profile.
@@ -423,10 +454,14 @@ func (s *Service) SetSeriesProfile(ctx context.Context, seriesID, profileID int6
 		}
 		val = sql.NullInt64{Int64: profileID, Valid: true}
 	}
-	return s.store.WriteQueries().UpdateSeriesSubtitleProfile(ctx, sqlc.UpdateSeriesSubtitleProfileParams{
+	if err := s.store.WriteQueries().UpdateSeriesSubtitleProfile(ctx, sqlc.UpdateSeriesSubtitleProfileParams{
 		ID:                seriesID,
 		SubtitleProfileID: val,
-	})
+	}); err != nil {
+		return err
+	}
+	s.InvalidateWantedCache()
+	return nil
 }
 
 // GetMovieSubtitles scans embedded + sidecar subtitles and computes missing languages for one movie.
@@ -515,6 +550,64 @@ func (s *Service) GetEpisodeSubtitles(ctx context.Context, episodeID int64) (Med
 		Existing:    existing,
 		Missing:     missing,
 	}, nil
+}
+
+func normalizeWantedFilterKey(mediaTypeFilter string) string {
+	switch strings.ToLower(strings.TrimSpace(mediaTypeFilter)) {
+	case "movie", "movies":
+		return "movie"
+	case "series", "episode", "episodes":
+		return "series"
+	default:
+		return "all"
+	}
+}
+
+// ListWantedPage returns a paginated slice of wanted subtitles along with the total count,
+// reusing a short-lived snapshot across consecutive page turns unless forceRefresh is true.
+func (s *Service) ListWantedPage(ctx context.Context, mediaTypeFilter string, page, pageSize int, forceRefresh bool) ([]WantedItem, int, error) {
+	page, pageSize = NormalizePageParams(page, pageSize)
+	filterKey := normalizeWantedFilterKey(mediaTypeFilter)
+
+	var all []WantedItem
+	var epoch uint64
+	hit := false
+	s.mu.Lock()
+	epoch = s.wantedEpoch
+	if !forceRefresh {
+		if entry, ok := s.wantedCache[filterKey]; ok && time.Since(entry.fetchedAt) < wantedCacheTTL {
+			all = entry.items
+			hit = true
+		}
+	}
+	s.mu.Unlock()
+
+	if !hit {
+		scanned, err := s.ListWanted(ctx, filterKey)
+		if err != nil {
+			return nil, 0, err
+		}
+		all = scanned
+		s.mu.Lock()
+		if s.wantedEpoch == epoch {
+			s.wantedCache[filterKey] = cachedWanted{
+				items:     all,
+				fetchedAt: time.Now(),
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	total := len(all)
+	offset, ok := pageOffset(page, pageSize)
+	if !ok || offset >= int64(total) {
+		return []WantedItem{}, total, nil
+	}
+	start := int(offset)
+	end := min(start+pageSize, total)
+	out := make([]WantedItem, end-start)
+	copy(out, all[start:end])
+	return out, total, nil
 }
 
 // ListWanted returns all imported movies and episodes that are missing one or more profile languages.
@@ -767,6 +860,7 @@ func (s *Service) DeleteMovieSubtitle(ctx context.Context, movieID int64, subPat
 		Description:  fmt.Sprintf("Deleted %s subtitle for %s", LanguageDisplayName(lang), target.Title),
 		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
 	})
+	s.InvalidateWantedCache()
 	s.emit("subtitleDeleted", map[string]any{"mediaType": "movie", "movieId": movieID, "path": subPath})
 	return nil
 }
@@ -794,6 +888,7 @@ func (s *Service) DeleteEpisodeSubtitle(ctx context.Context, episodeID int64, su
 		Description:  fmt.Sprintf("Deleted %s subtitle for %s S%02dE%02d", LanguageDisplayName(lang), target.SeriesTitle, target.SeasonNumber, target.EpisodeNumber),
 		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
 	})
+	s.InvalidateWantedCache()
 	s.emit("subtitleDeleted", map[string]any{"mediaType": "series", "episodeId": episodeID, "path": subPath})
 	return nil
 }
@@ -851,10 +946,18 @@ func (s *Service) ListBlocklist(ctx context.Context) ([]BlocklistItem, error) {
 	return out, nil
 }
 
-// ListBlocklistPage returns paginated subtitle blocklist entries and the total count.
+// ListBlocklistPage returns paginated subtitle blocklist entries and the total count
+// from a single read-only SQLite snapshot so total and records stay consistent.
 func (s *Service) ListBlocklistPage(ctx context.Context, page, pageSize int) ([]BlocklistItem, int64, error) {
 	page, pageSize = NormalizePageParams(page, pageSize)
-	total, err := s.store.ReadQueries().CountSubtitleBlocklist(ctx)
+	tx, err := s.store.ReaderDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin blocklist read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := sqlc.New(tx)
+	total, err := q.CountSubtitleBlocklist(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("count subtitle blocklist: %w", err)
 	}
@@ -862,7 +965,7 @@ func (s *Service) ListBlocklistPage(ctx context.Context, page, pageSize int) ([]
 	if !ok || offset >= total {
 		return []BlocklistItem{}, total, nil
 	}
-	rows, err := s.store.ReadQueries().ListSubtitleBlocklistPage(ctx, sqlc.ListSubtitleBlocklistPageParams{
+	rows, err := q.ListSubtitleBlocklistPage(ctx, sqlc.ListSubtitleBlocklistPageParams{
 		Limit:  int64(pageSize),
 		Offset: offset,
 	})
@@ -881,10 +984,18 @@ func (s *Service) DeleteBlocklist(ctx context.Context, id int64) error {
 	return s.store.WriteQueries().DeleteSubtitleBlocklist(ctx, id)
 }
 
-// ListHistory returns paginated subtitle history rows and the total count.
+// ListHistory returns paginated subtitle history rows and the total count
+// from a single read-only SQLite snapshot so total and records stay consistent.
 func (s *Service) ListHistory(ctx context.Context, page, pageSize int) ([]HistoryItem, int64, error) {
 	page, pageSize = NormalizePageParams(page, pageSize)
-	total, err := s.store.ReadQueries().CountSubtitleHistory(ctx)
+	tx, err := s.store.ReaderDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin history read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := sqlc.New(tx)
+	total, err := q.CountSubtitleHistory(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("count subtitle history: %w", err)
 	}
@@ -892,7 +1003,7 @@ func (s *Service) ListHistory(ctx context.Context, page, pageSize int) ([]Histor
 	if !ok || offset >= total {
 		return []HistoryItem{}, total, nil
 	}
-	rows, err := s.store.ReadQueries().ListSubtitleHistory(ctx, sqlc.ListSubtitleHistoryParams{
+	rows, err := q.ListSubtitleHistory(ctx, sqlc.ListSubtitleHistoryParams{
 		Limit:  int64(pageSize),
 		Offset: offset,
 	})
@@ -1087,6 +1198,7 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 		Path:         destPath,
 		Embedded:     false,
 	}
+	s.InvalidateWantedCache()
 	s.emit("subtitleDownloaded", map[string]any{
 		"mediaType": string(target.MediaType),
 		"movieId":   target.MovieID,

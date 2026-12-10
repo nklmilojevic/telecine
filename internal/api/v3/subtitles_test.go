@@ -442,16 +442,17 @@ func TestSubtitlePaginationEndpoints(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		url      string
-		wantPage int
-		wantSize int
-		wantRecs int
-		wantTot  int
+		url        string
+		wantPage   int
+		wantSize   int
+		wantTitles []string
+		wantTot    int
 	}{
-		{"/api/v3/subtitles/wanted?page=1&pageSize=2", 1, 2, 2, 3},
-		{"/api/v3/subtitles/wanted?page=2&pageSize=2", 2, 2, 1, 3},
-		{"/api/v3/subtitles/wanted?page=99&pageSize=2", 99, 2, 0, 3},
-		{"/api/v3/subtitles/wanted?page=1&pageSize=500", 1, subtitle.MaxPageSize, 3, 3},
+		{"/api/v3/subtitles/wanted?page=1&pageSize=2", 1, 2, []string{"Movie 1", "Movie 2"}, 3},
+		{"/api/v3/subtitles/wanted?page=2&pageSize=2", 2, 2, []string{"Movie 3"}, 3},
+		{"/api/v3/subtitles/wanted?page=99&pageSize=2", 99, 2, []string{}, 3},
+		{"/api/v3/subtitles/wanted?page=9223372036854775807&pageSize=2", 9223372036854775807, 2, []string{}, 3},
+		{"/api/v3/subtitles/wanted?page=1&pageSize=500", 1, subtitle.MaxPageSize, []string{"Movie 1", "Movie 2", "Movie 3"}, 3},
 	} {
 		rec := doGET(tc.url)
 		if rec.Code != http.StatusOK {
@@ -466,23 +467,54 @@ func TestSubtitlePaginationEndpoints(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
 			t.Fatalf("decode %s: %v", tc.url, err)
 		}
-		if page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != tc.wantRecs {
-			t.Fatalf("GET %s got %+v, want page=%d size=%d recs=%d total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantRecs, tc.wantTot)
+		if page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != len(tc.wantTitles) {
+			t.Fatalf("GET %s got %+v, want page=%d size=%d titles=%v total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantTitles, tc.wantTot)
+		}
+		for i, wantTitle := range tc.wantTitles {
+			if page.Records[i].Title != wantTitle {
+				t.Fatalf("GET %s record[%d].Title = %q, want %q", tc.url, i, page.Records[i].Title, wantTitle)
+			}
 		}
 	}
 
-	// 2. History: paginated pages, clamped pageSize, beyond-end empty page
+	// Verify Wanted snapshot reuse across consecutive pages and forced refresh after external sidecar edit.
+	if err := os.WriteFile(filepath.Join(mediaRoot, "Movie 1", "movie-1.en.srt"), []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Cached page 1 still reflects cached 3-item snapshot until refresh=true.
+	cachedRec := doGET("/api/v3/subtitles/wanted?page=1&pageSize=2")
+	var cachedPage struct {
+		TotalRecords int `json:"totalRecords"`
+	}
+	_ = json.Unmarshal(cachedRec.Body.Bytes(), &cachedPage)
+	if cachedPage.TotalRecords != 3 {
+		t.Fatalf("expected cached Wanted page to reuse snapshot (total=3), got %d", cachedPage.TotalRecords)
+	}
+	// Explicit refresh=true rescans disk and sees only 2 remaining wanted movies.
+	freshRec := doGET("/api/v3/subtitles/wanted?page=1&pageSize=2&refresh=true")
+	var freshPage struct {
+		TotalRecords int                   `json:"totalRecords"`
+		Records      []subtitle.WantedItem `json:"records"`
+	}
+	_ = json.Unmarshal(freshRec.Body.Bytes(), &freshPage)
+	if freshPage.TotalRecords != 2 || len(freshPage.Records) != 2 || freshPage.Records[0].Title != "Movie 2" {
+		t.Fatalf("expected refresh=true to rescan disk (total=2 starting with Movie 2), got %+v", freshPage)
+	}
+
+	// 2. History: paginated pages with exact descending order, clamped pageSize, overflow guard
 	for _, tc := range []struct {
-		url      string
-		wantPage int
-		wantSize int
-		wantRecs int
-		wantTot  int64
+		url       string
+		wantPage  int
+		wantSize  int
+		wantDescs []string
+		wantTot   int64
 	}{
-		{"/api/v3/subtitles/history?page=1&pageSize=2", 1, 2, 2, 5},
-		{"/api/v3/subtitles/history?page=3&pageSize=2", 3, 2, 1, 5},
-		{"/api/v3/subtitles/history?page=10&pageSize=2", 10, 2, 0, 5},
-		{"/api/v3/subtitles/history?page=1&pageSize=999", 1, subtitle.MaxPageSize, 5, 5},
+		{"/api/v3/subtitles/history?page=1&pageSize=2", 1, 2, []string{"History item 5", "History item 4"}, 5},
+		{"/api/v3/subtitles/history?page=2&pageSize=2", 2, 2, []string{"History item 3", "History item 2"}, 5},
+		{"/api/v3/subtitles/history?page=3&pageSize=2", 3, 2, []string{"History item 1"}, 5},
+		{"/api/v3/subtitles/history?page=10&pageSize=2", 10, 2, []string{}, 5},
+		{"/api/v3/subtitles/history?page=9223372036854775807&pageSize=2", 9223372036854775807, 2, []string{}, 5},
+		{"/api/v3/subtitles/history?page=1&pageSize=999", 1, subtitle.MaxPageSize, []string{"History item 5", "History item 4", "History item 3", "History item 2", "History item 1"}, 5},
 	} {
 		rec := doGET(tc.url)
 		if rec.Code != http.StatusOK {
@@ -497,12 +529,17 @@ func TestSubtitlePaginationEndpoints(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
 			t.Fatalf("decode %s: %v", tc.url, err)
 		}
-		if page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != tc.wantRecs {
-			t.Fatalf("GET %s got %+v, want page=%d size=%d recs=%d total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantRecs, tc.wantTot)
+		if page.Records == nil || page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != len(tc.wantDescs) {
+			t.Fatalf("GET %s got %+v, want page=%d size=%d descs=%v total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantDescs, tc.wantTot)
+		}
+		for i, wantDesc := range tc.wantDescs {
+			if page.Records[i].Description != wantDesc {
+				t.Fatalf("GET %s record[%d].Description = %q, want %q", tc.url, i, page.Records[i].Description, wantDesc)
+			}
 		}
 	}
 
-	// 3. Blocklist: unpaginated backward-compatible array + paginated object
+	// 3. Blocklist: unpaginated backward-compatible array + paginated object with exact descending order + overflow guard
 	if rec := doGET("/api/v3/subtitles/blocklist"); rec.Code != http.StatusOK {
 		t.Fatalf("unpaginated blocklist status=%d body=%s", rec.Code, rec.Body.String())
 	} else {
@@ -512,15 +549,17 @@ func TestSubtitlePaginationEndpoints(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		url      string
-		wantPage int
-		wantSize int
-		wantRecs int
-		wantTot  int64
+		url        string
+		wantPage   int
+		wantSize   int
+		wantSubIDs []string
+		wantTot    int64
 	}{
-		{"/api/v3/subtitles/blocklist?page=1&pageSize=2", 1, 2, 2, 5},
-		{"/api/v3/subtitles/blocklist?page=3&pageSize=2", 3, 2, 1, 5},
-		{"/api/v3/subtitles/blocklist?page=8&pageSize=2", 8, 2, 0, 5},
+		{"/api/v3/subtitles/blocklist?page=1&pageSize=2", 1, 2, []string{"sub-5", "sub-4"}, 5},
+		{"/api/v3/subtitles/blocklist?page=2&pageSize=2", 2, 2, []string{"sub-3", "sub-2"}, 5},
+		{"/api/v3/subtitles/blocklist?page=3&pageSize=2", 3, 2, []string{"sub-1"}, 5},
+		{"/api/v3/subtitles/blocklist?page=8&pageSize=2", 8, 2, []string{}, 5},
+		{"/api/v3/subtitles/blocklist?page=9223372036854775807&pageSize=2", 9223372036854775807, 2, []string{}, 5},
 	} {
 		rec := doGET(tc.url)
 		if rec.Code != http.StatusOK {
@@ -535,19 +574,31 @@ func TestSubtitlePaginationEndpoints(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
 			t.Fatalf("decode %s: %v", tc.url, err)
 		}
-		if page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != tc.wantRecs {
-			t.Fatalf("GET %s got %+v, want page=%d size=%d recs=%d total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantRecs, tc.wantTot)
+		if page.Records == nil || page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != len(tc.wantSubIDs) {
+			t.Fatalf("GET %s got %+v, want page=%d size=%d subIDs=%v total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantSubIDs, tc.wantTot)
+		}
+		for i, wantID := range tc.wantSubIDs {
+			if page.Records[i].ProviderSubID != wantID {
+				t.Fatalf("GET %s record[%d].ProviderSubID = %q, want %q", tc.url, i, page.Records[i].ProviderSubID, wantID)
+			}
 		}
 	}
 
-	// 4. Invalid paging parameters return HTTP 400 across all 3 endpoints
+	// 4. Invalid, blank, whitespace-only, and malformed-escape paging parameters return HTTP 400 across all 3 endpoints
 	for _, bad := range []string{
 		"/api/v3/subtitles/wanted?page=0",
+		"/api/v3/subtitles/wanted?page=",
+		"/api/v3/subtitles/wanted?page=%zz",
+		"/api/v3/subtitles/wanted?pageSize=%20",
 		"/api/v3/subtitles/wanted?pageSize=abc",
 		"/api/v3/subtitles/history?page=-1",
+		"/api/v3/subtitles/history?page=",
 		"/api/v3/subtitles/history?pageSize=0",
+		"/api/v3/subtitles/history?pageSize=%20",
 		"/api/v3/subtitles/blocklist?page=notanint",
+		"/api/v3/subtitles/blocklist?page=%zz",
 		"/api/v3/subtitles/blocklist?pageSize=-5",
+		"/api/v3/subtitles/blocklist?pageSize=",
 	} {
 		if rec := doGET(bad); rec.Code != http.StatusBadRequest {
 			t.Fatalf("GET %s expected HTTP 400, got %d body=%s", bad, rec.Code, rec.Body.String())
