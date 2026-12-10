@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -207,6 +208,84 @@ func TestRedactionAcrossLogsURLsAndErrors(t *testing.T) {
 	}
 	if !strings.Contains(logged, "ok-value") {
 		t.Fatalf("expected non-sensitive attribute to remain in log output:\n%s", logged)
+	}
+}
+
+type secretStringValuer struct {
+	val string
+}
+
+func (s secretStringValuer) LogValue() slog.Value {
+	return slog.StringValue(s.val)
+}
+
+type secretGroupValuer struct {
+	apiKey string
+	rawURL string
+	safe   string
+}
+
+func (s secretGroupValuer) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("api_key", s.apiKey),
+		slog.String("endpoint", s.rawURL),
+		slog.String("safe", s.safe),
+	)
+}
+
+type customStringer struct {
+	text string
+}
+
+func (c customStringer) String() string {
+	return c.text
+}
+
+func TestRedactingHandlerLogValuerAndStringer(t *testing.T) {
+	secret := "super-secret-value-42"
+	redactor := config.NewRedactor(secret)
+
+	parsedURL, err := url.Parse("https://indexer.example/api?t=search&apikey=urlsecret123&q=dune")
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	var buf bytes.Buffer
+	base := slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+	logger := slog.New(config.NewRedactingHandler(base, redactor)).With(
+		slog.Any("with_url", parsedURL),
+		slog.Any("with_valuer", secretStringValuer{val: "Bearer withbearer999 " + secret}),
+	)
+
+	var nilURL *url.URL
+	logger.Info("testing valuer and stringer",
+		slog.Any("endpoint_url", parsedURL),
+		slog.Any("nil_url", nilURL),
+		slog.Any("custom_str", customStringer{text: "Authorization: Bearer custombearer888 " + secret}),
+		slog.Any("valuer_str", secretStringValuer{val: "https://host/api?token=valtok777&secret=" + secret}),
+		slog.Any("valuer_group", secretGroupValuer{
+			apiKey: "groupedkey666",
+			rawURL: "https://host/api?api_key=groupedurl555&q=ok",
+			safe:   "keep-this",
+		}),
+	)
+
+	logged := buf.String()
+	for _, leaked := range []string{
+		secret,
+		"urlsecret123",
+		"withbearer999",
+		"custombearer888",
+		"valtok777",
+		"groupedkey666",
+		"groupedurl555",
+	} {
+		if strings.Contains(logged, leaked) {
+			t.Fatalf("log output leaked %q:\n%s", leaked, logged)
+		}
+	}
+	if !strings.Contains(logged, "keep-this") || !strings.Contains(logged, "q=dune") {
+		t.Fatalf("expected non-sensitive fields to remain:\n%s", logged)
 	}
 }
 

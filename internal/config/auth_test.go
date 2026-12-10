@@ -184,6 +184,49 @@ func TestEnvPasswordLoadingAndRedaction(t *testing.T) {
 	if cfg2.AuthPasswordHash != preHash {
 		t.Fatalf("expected explicit hash to take precedence over TELECINE_AUTH_PASSWORD")
 	}
+
+	// TELECINE_AUTH_PASSWORD overrides a file-persisted auth_password_hash.
+	fileHash, err := config.HashPassword("stale-file-password")
+	if err != nil {
+		t.Fatalf("HashPassword file: %v", err)
+	}
+	if err := config.SaveAuthCredentials(cfgPath, "fileadmin", fileHash, config.AuthMethodForms); err != nil {
+		t.Fatalf("SaveAuthCredentials: %v", err)
+	}
+	envOverride := map[string]string{
+		"TELECINE_DATA_DIR":      dir,
+		"TELECINE_AUTH_PASSWORD": "rotated-env-password",
+	}
+	cfg3, err := config.LoadWithEnv(cfgPath, func(k string) (string, bool) {
+		v, ok := envOverride[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnv 3: %v", err)
+	}
+	if !config.VerifyPassword("rotated-env-password", cfg3.AuthPasswordHash) {
+		t.Fatalf("expected TELECINE_AUTH_PASSWORD to override file-persisted auth_password_hash")
+	}
+	if config.VerifyPassword("stale-file-password", cfg3.AuthPasswordHash) {
+		t.Fatalf("expected stale file password to no longer verify when TELECINE_AUTH_PASSWORD is set")
+	}
+
+	// Explicit TELECINE_AUTH_PASSWORD_HASH still wins over TELECINE_AUTH_PASSWORD when file hash exists.
+	envBoth := map[string]string{
+		"TELECINE_DATA_DIR":           dir,
+		"TELECINE_AUTH_PASSWORD_HASH": preHash,
+		"TELECINE_AUTH_PASSWORD":      "ignored-env-password",
+	}
+	cfg4, err := config.LoadWithEnv(cfgPath, func(k string) (string, bool) {
+		v, ok := envBoth[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnv 4: %v", err)
+	}
+	if cfg4.AuthPasswordHash != preHash {
+		t.Fatalf("expected TELECINE_AUTH_PASSWORD_HASH to take precedence over TELECINE_AUTH_PASSWORD even with file hash")
+	}
 }
 
 func TestSaveAuthCredentials(t *testing.T) {

@@ -55,6 +55,7 @@ RUN \
 
 USER nobody:nogroup
 WORKDIR /config
+ENV TELECINE_DATA_DIR=/config
 VOLUME ["/config"]
 EXPOSE 8080 8989
 

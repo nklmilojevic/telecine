@@ -810,3 +810,116 @@ func TestServeUnifiedRoutingAndSonarrPort(t *testing.T) {
 		t.Fatalf("logs leaked API key")
 	}
 }
+
+func TestSeedDefaultQualityProfilePerMediaType(t *testing.T) {
+	ctx := context.Background()
+
+	openFresh := func(t *testing.T) *store.Store {
+		t.Helper()
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		return st
+	}
+
+	t.Run("empty store seeds both movie and series profiles idempotently", func(t *testing.T) {
+		st := openFresh(t)
+		if err := seedDefaultQualityProfile(ctx, st); err != nil {
+			t.Fatalf("first seedDefaultQualityProfile: %v", err)
+		}
+		if err := seedDefaultQualityProfile(ctx, st); err != nil {
+			t.Fatalf("second seedDefaultQualityProfile: %v", err)
+		}
+
+		movies, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeMovie))
+		if err != nil {
+			t.Fatalf("ListQualityProfilesByMediaType(movie): %v", err)
+		}
+		series, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeSeries))
+		if err != nil {
+			t.Fatalf("ListQualityProfilesByMediaType(series): %v", err)
+		}
+		if len(movies) != 1 || movies[0].Name != "HD-1080p" {
+			t.Fatalf("expected 1 movie HD-1080p profile, got %+v", movies)
+		}
+		if len(series) != 1 || series[0].Name != "HD-1080p" {
+			t.Fatalf("expected 1 series HD-1080p profile, got %+v", series)
+		}
+	})
+
+	t.Run("existing movie profile still seeds missing series profile", func(t *testing.T) {
+		st := openFresh(t)
+		if _, err := st.WriteQueries().CreateQualityProfileWithMediaType(ctx, sqlc.CreateQualityProfileWithMediaTypeParams{
+			Name:                  "Imported-4K",
+			MediaType:             string(domain.MediaTypeMovie),
+			UpgradeAllowed:        1,
+			Cutoff:                int64(domain.QualityBluray2160p.ID),
+			ItemsJson:             "[]",
+			MinFormatScore:        0,
+			CutoffFormatScore:     0,
+			MinUpgradeFormatScore: 1,
+			FormatItemsJson:       "[]",
+			LanguageID:            int64(domain.LanguageOriginal.ID),
+		}); err != nil {
+			t.Fatalf("create movie profile: %v", err)
+		}
+
+		if err := seedDefaultQualityProfile(ctx, st); err != nil {
+			t.Fatalf("seedDefaultQualityProfile: %v", err)
+		}
+
+		movies, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeMovie))
+		if err != nil {
+			t.Fatalf("ListQualityProfilesByMediaType(movie): %v", err)
+		}
+		series, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeSeries))
+		if err != nil {
+			t.Fatalf("ListQualityProfilesByMediaType(series): %v", err)
+		}
+		if len(movies) != 1 || movies[0].Name != "Imported-4K" {
+			t.Fatalf("expected existing movie profile untouched, got %+v", movies)
+		}
+		if len(series) != 1 || series[0].Name != "HD-1080p" {
+			t.Fatalf("expected missing series HD-1080p profile seeded, got %+v", series)
+		}
+	})
+
+	t.Run("existing series profile still seeds missing movie profile", func(t *testing.T) {
+		st := openFresh(t)
+		if _, err := st.WriteQueries().CreateQualityProfileWithMediaType(ctx, sqlc.CreateQualityProfileWithMediaTypeParams{
+			Name:                  "Imported-TV",
+			MediaType:             string(domain.MediaTypeSeries),
+			UpgradeAllowed:        1,
+			Cutoff:                int64(domain.QualityWEBDL1080p.ID),
+			ItemsJson:             "[]",
+			MinFormatScore:        0,
+			CutoffFormatScore:     0,
+			MinUpgradeFormatScore: 1,
+			FormatItemsJson:       "[]",
+			LanguageID:            int64(domain.LanguageOriginal.ID),
+		}); err != nil {
+			t.Fatalf("create series profile: %v", err)
+		}
+
+		if err := seedDefaultQualityProfile(ctx, st); err != nil {
+			t.Fatalf("seedDefaultQualityProfile: %v", err)
+		}
+
+		movies, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeMovie))
+		if err != nil {
+			t.Fatalf("ListQualityProfilesByMediaType(movie): %v", err)
+		}
+		series, err := st.ReadQueries().ListQualityProfilesByMediaType(ctx, string(domain.MediaTypeSeries))
+		if err != nil {
+			t.Fatalf("ListQualityProfilesByMediaType(series): %v", err)
+		}
+		if len(movies) != 1 || movies[0].Name != "HD-1080p" {
+			t.Fatalf("expected missing movie HD-1080p profile seeded, got %+v", movies)
+		}
+		if len(series) != 1 || series[0].Name != "Imported-TV" {
+			t.Fatalf("expected existing series profile untouched, got %+v", series)
+		}
+	})
+}

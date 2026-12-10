@@ -91,7 +91,7 @@ Telecine reads `config.yaml` (or `.toml`) from `--data-dir` (default `./data`, `
 Upload backup `.zip` archives (or connect to a live instance) directly in the web UI at `/migration`, or run the CLI:
 
 ```bash
-telecine import-radarr   --from-db /path/to/radarr_backup.zip   --data-dir /config --dry-run
+telecine import-radarr   --backup /path/to/radarr_backup.zip    --data-dir /config --dry-run
 telecine import-sonarr   --from-db /path/to/sonarr_backup.zip   --data-dir /config --dry-run
 telecine import-prowlarr --from-db /path/to/prowlarr_backup.zip --data-dir /config --dry-run
 telecine import-bazarr   --backup /path/to/bazarr_backup.zip    --data-dir /config --dry-run
@@ -102,7 +102,7 @@ Re-running any import is idempotent and skips unsupported providers with an expl
 
 ## Development
 
-Requirements: Go 1.25+, Node 22+ & pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
+Requirements: Go 1.27.4+, Node 22+ & pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
 
 ```bash
 make build-ui      # Build SvelteKit UI into internal/webui/dist

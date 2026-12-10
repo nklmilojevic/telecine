@@ -344,20 +344,22 @@ func (q *QBitServer) Advance(req QBitAdvanceRequest) (*qbitItem, error) {
 		return nil, fmt.Errorf("no matching qBittorrent item found")
 	}
 
-	target.State = state
 	lower := strings.ToLower(state)
 	isCompleted := lower == "uploading" || lower == "pausedup" || lower == "stoppedup" ||
 		lower == "stalledup" || lower == "forcedup" || lower == "queuedup"
-	releaseDir := filepath.Join(q.savePath, sanitizePathComponent(target.Name))
-	releaseName := target.Name
-	q.mu.Unlock()
 
 	if isCompleted {
+		releaseDir := filepath.Join(q.savePath, sanitizePathComponent(target.Name))
+		releaseName := target.Name
+		q.mu.Unlock()
+
 		totalBytes, err := q.fixtures.MaterializeRelease(releaseDir, releaseName, req.SeasonPack)
 		if err != nil {
 			return nil, fmt.Errorf("materialize qbit release %q: %w", releaseName, err)
 		}
+
 		q.mu.Lock()
+		target.State = state
 		target.ContentPath = releaseDir
 		target.Size = totalBytes
 		target.TotalSize = totalBytes
@@ -369,7 +371,7 @@ func (q *QBitServer) Advance(req QBitAdvanceRequest) (*qbitItem, error) {
 		return &cp, nil
 	}
 
-	q.mu.Lock()
+	target.State = state
 	cp := *target
 	q.mu.Unlock()
 	return &cp, nil

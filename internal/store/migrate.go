@@ -65,7 +65,9 @@ func Migrate(ctx context.Context, writer *sql.DB) error {
 		return fmt.Errorf("disable foreign_keys for migration: %w", err)
 	}
 	defer func() {
-		_, _ = conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(restoreCtx, `PRAGMA foreign_keys = ON`)
 	}()
 
 	for _, name := range pending {
