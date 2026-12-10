@@ -1534,6 +1534,7 @@ func (s *Service) processPolledTVItem(
 			Series:              series,
 			Episodes:            tvState.episodesBySeries[series.ID],
 			SourcePath:          item.OutputPath,
+			DownloadClientID:    entry.cfg.ID,
 			DownloadClientHost:  clientHost,
 			DownloadID:          item.DownloadID,
 			SceneName:           sceneName,
@@ -3330,6 +3331,37 @@ func (s *Service) transferSidecarWithHooks(
 		return fmt.Errorf("create sidecar directory for %q: %w", sidecarDest, err)
 	}
 
+	// Reconcile any outstanding backup left by an interrupted prior sidecar replacement:
+	// - If sidecarDest is missing, restore backupPath so the existing subtitle is recovered and
+	//   safely replaced/recycled rather than lost.
+	// - If sidecarDest already exists, dispose of the leftover backup via the recycle bin (or
+	//   remove it with error checking) before creating a new backup at backupPath.
+	backupPath := sidecarDest + importer.BackupFileSuffix
+	if binfo, berr := os.Lstat(backupPath); berr == nil {
+		if binfo.Mode()&os.ModeSymlink != 0 || !binfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: refusing non-regular sidecar backup %q", importer.ErrPathTraversal, backupPath)
+		}
+		if errors.Is(lerr, os.ErrNotExist) {
+			if rerr := os.Rename(backupPath, sidecarDest); rerr != nil {
+				return fmt.Errorf("recover outstanding sidecar backup %q -> %q: %w", backupPath, sidecarDest, rerr)
+			}
+			linfo, lerr = os.Lstat(sidecarDest)
+			if lerr != nil {
+				return fmt.Errorf("stat recovered sidecar %q: %w", sidecarDest, lerr)
+			}
+		} else {
+			if strings.TrimSpace(recycleBinPath) != "" {
+				if rerr := moveSidecarBackupToRecycleBin(ctx, backupPath, sidecarDest, matchedRoot, recycleBinPath, hooks); rerr != nil {
+					return fmt.Errorf("dispose outstanding sidecar backup %q: %w", backupPath, rerr)
+				}
+			} else if rmErr := os.Remove(backupPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove outstanding sidecar backup %q: %w", backupPath, rmErr)
+			}
+		}
+	} else if !errors.Is(berr, os.ErrNotExist) {
+		return fmt.Errorf("stat outstanding sidecar backup %q: %w", backupPath, berr)
+	}
+
 	if lerr == nil {
 		if linfo.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: refusing symlink destination %q", importer.ErrPathTraversal, sidecarDest)
@@ -3352,8 +3384,6 @@ func (s *Service) transferSidecarWithHooks(
 			return fmt.Errorf("stage replacement sidecar %q: %w", sidecarSrc, terr)
 		}
 
-		backupPath := sidecarDest + importer.BackupFileSuffix
-		_ = os.Remove(backupPath)
 		if berr := os.Rename(sidecarDest, backupPath); berr != nil {
 			_ = os.Remove(stagePath)
 			return fmt.Errorf("backup existing sidecar %q: %w", sidecarDest, berr)
@@ -3405,6 +3435,10 @@ func moveSidecarBackupToRecycleBin(
 	recycleBinDir string,
 	hooks importer.TransferHooks,
 ) error {
+	backupID, idErr := captureSidecarFileIdentity(backupPath)
+	if idErr != nil {
+		return fmt.Errorf("inspect sidecar backup %q before recycle: %w", backupPath, idErr)
+	}
 	if err := os.MkdirAll(recycleBinDir, 0o750); err != nil {
 		return fmt.Errorf("create recycle bin dir %q: %w", recycleBinDir, err)
 	}
@@ -3437,7 +3471,7 @@ func moveSidecarBackupToRecycleBin(
 		return fmt.Errorf("move %q to recycle bin: %w", backupPath, err)
 	}
 	if transferRes.FallbackCopied {
-		if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+		if err := removeMovedSidecarSourceIfVerified(backupPath, recycleDest, backupID); err != nil {
 			if rbErr := os.Remove(recycleDest); rbErr != nil && !os.IsNotExist(rbErr) {
 				return errors.Join(
 					fmt.Errorf("remove %q after cross-device recycle copy: %w", backupPath, err),

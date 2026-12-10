@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -19,7 +20,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
-	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
 var (
@@ -56,6 +56,7 @@ type ImportEpisodeRequest struct {
 	Series              domain.Series
 	Episodes            []domain.Episode
 	SourcePath          string
+	DownloadClientID    int64
 	DownloadClientHost  string
 	DownloadID          string
 	SceneName           string
@@ -137,8 +138,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		if herr != nil {
 			return nil, fmt.Errorf("list history by download id: %w", herr)
 		}
+		hasOtherClient := historyHasOtherClientOwnership(historyRows, req.DownloadClientID)
 		for _, h := range historyRows {
-			if h.EventType == string(domain.HistoryEventImported) && h.SeriesID.Valid && h.SeriesID.Int64 == series.ID {
+			if h.EventType == string(domain.HistoryEventImported) && h.SeriesID.Valid && h.SeriesID.Int64 == series.ID &&
+				historyRowMatchesClient(h.DataJson, req.DownloadClientID, hasOtherClient) {
 				if h.EpisodeID.Valid && h.EpisodeID.Int64 > 0 {
 					importedEpisodeIDs[h.EpisodeID.Int64] = struct{}{}
 				} else {
@@ -701,9 +704,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 
 		needsSourceCleanup := mode == TransferModeMove && (sameDestPathAsOld || transferRes.FallbackCopied)
 		var pendingActions []pendingCleanupAction
+		var replacedActions []pendingCleanupAction
+		var replacedPrepErr error
 		var sourceAction pendingCleanupAction
 		hasSourceAction := false
-		replacedActionIDByPath := make(map[string]string)
 		srcIDCopy := preTransferSrcID
 		destIDCopy := destID
 		if needsSourceCleanup {
@@ -717,27 +721,39 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		destClean := filepath.Clean(destPath)
 		for _, oldRow := range supersededRows {
 			oldPath, perr := storedRowPathChecked(oldRow.Path, oldRow.RelativePath, seriesDir)
-			if perr != nil || oldPath == "" {
+			if perr != nil {
+				replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("refusing to remove old episode file outside series folder: %w", perr))
 				continue
 			}
-			leafOld, cerr := resolveContainedLeaf(seriesDir, oldPath)
+			if oldPath == "" {
+				continue
+			}
+			leafOld, cerr := ensureContainedNonSymlinkLeaf(seriesDir, oldPath)
 			if cerr != nil {
+				replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("refusing to remove old episode file outside series folder: %w", cerr))
 				continue
 			}
-			if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
+			if _, cerr := ensureContainedNonSymlinkLeaf(matchedRoot, leafOld); cerr != nil {
+				replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("refusing to remove old episode file outside root folder: %w", cerr))
 				continue
 			}
 			if filepath.Clean(leafOld) == destClean {
 				continue
 			}
-			if oldID, oerr := captureFileIdentity(leafOld); oerr == nil {
-				act := newPendingCleanupAction(pendingCleanupKindReplaced, req.DownloadID, matchedEpIDs, leafOld, destPath, oldID)
-				act.KeepIdentity = &destIDCopy
-				act.SourcePath = filepath.Clean(cand.Path)
-				act.SourceIdentity = &srcIDCopy
-				pendingActions = append(pendingActions, act)
-				replacedActionIDByPath[filepath.Clean(leafOld)] = act.ID
+			oldID, oerr := captureFileIdentity(leafOld)
+			if errors.Is(oerr, os.ErrNotExist) {
+				continue
 			}
+			if oerr != nil {
+				replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("inspect replaced episode file %q: %w", leafOld, oerr))
+				continue
+			}
+			act := newPendingCleanupAction(pendingCleanupKindReplaced, req.DownloadID, matchedEpIDs, leafOld, destPath, oldID)
+			act.KeepIdentity = &destIDCopy
+			act.SourcePath = filepath.Clean(cand.Path)
+			act.SourceIdentity = &srcIDCopy
+			pendingActions = append(pendingActions, act)
+			replacedActions = append(replacedActions, act)
 		}
 
 		createdEF, err := imp.commitEpisodeImportTx(
@@ -765,9 +781,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 
 		retireIDs := make(map[string]struct{}, len(pendingActions))
+		committedClean := map[string]struct{}{destClean: {}}
 		var sourceCleanupErr error
 		if hasSourceAction {
-			committedClean := map[string]struct{}{destClean: {}}
 			retire, _, _, aerr := imp.executePendingCleanupAction(ctx, sourceAction, seriesDir, matchedRoot, allowedDirs, committedClean)
 			if aerr != nil {
 				sourceCleanupErr = aerr
@@ -811,19 +827,17 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 
 		var recycledFiles []string
-		recycled, removed, rerr := imp.disposeReplacedEpisodeFiles(ctx, supersededRows, destPath, seriesDir, matchedRoot)
-		recycledFiles = append(recycledFiles, recycled...)
-		for _, removedPath := range removed {
-			if actID, ok := replacedActionIDByPath[filepath.Clean(removedPath)]; ok {
-				retireIDs[actID] = struct{}{}
+		rerr := replacedPrepErr
+		for _, act := range replacedActions {
+			retire, _, recycledPath, aerr := imp.executePendingCleanupAction(ctx, act, seriesDir, matchedRoot, allowedDirs, committedClean)
+			if aerr != nil {
+				rerr = errors.Join(rerr, aerr)
 			}
-		}
-		for oldClean, actID := range replacedActionIDByPath {
-			if _, alreadyRetired := retireIDs[actID]; alreadyRetired {
-				continue
+			if recycledPath != "" {
+				recycledFiles = append(recycledFiles, recycledPath)
 			}
-			if _, lerr := os.Lstat(oldClean); errors.Is(lerr, os.ErrNotExist) {
-				retireIDs[actID] = struct{}{}
+			if retire {
+				retireIDs[act.ID] = struct{}{}
 			}
 		}
 
@@ -1226,6 +1240,9 @@ func (imp *Importer) commitEpisodeImportTx(
 		"droppedPath":  sourceFilePath,
 		"importedPath": destPath,
 	}
+	if req.DownloadClientID > 0 {
+		dataMap["downloadClientId"] = strconv.FormatInt(req.DownloadClientID, 10)
+	}
 	if req.IsUpgrade || len(supersededRows) > 0 {
 		dataMap["upgrade"] = "true"
 	}
@@ -1538,61 +1555,6 @@ func (imp *Importer) reconcilePendingEpisodeCleanup(
 		toRun = append(toRun, act)
 	}
 	return imp.executeEpisodePendingActions(ctx, seriesID, seriesDir, matchedRoot, allowedDirs, existingByID, toRun)
-}
-
-func (imp *Importer) disposeReplacedEpisodeFiles(
-	ctx context.Context,
-	supersededRows []sqlc.EpisodeFile,
-	keepDestPath string,
-	seriesDir string,
-	matchedRoot string,
-) (recycled []string, removed []string, err error) {
-	keepClean := ""
-	if keepDestPath != "" {
-		keepClean = filepath.Clean(keepDestPath)
-	}
-
-	for _, oldRow := range supersededRows {
-		oldPath, perr := storedRowPathChecked(oldRow.Path, oldRow.RelativePath, seriesDir)
-		if perr != nil {
-			return recycled, removed, fmt.Errorf("refusing to remove old episode file outside series folder: %w", perr)
-		}
-		if oldPath == "" {
-			continue
-		}
-		resolvedOld, cerr := ensureContainedNonSymlinkLeaf(seriesDir, oldPath)
-		if cerr != nil {
-			return recycled, removed, fmt.Errorf("refusing to remove old episode file outside series folder: %w", cerr)
-		}
-		if _, cerr := ensureContainedNonSymlinkLeaf(matchedRoot, resolvedOld); cerr != nil {
-			return recycled, removed, fmt.Errorf("refusing to remove old episode file outside root folder: %w", cerr)
-		}
-		if keepClean != "" && filepath.Clean(resolvedOld) == keepClean {
-			continue
-		}
-		if _, statErr := os.Lstat(resolvedOld); errors.Is(statErr, os.ErrNotExist) {
-			continue
-		} else if statErr != nil {
-			return recycled, removed, fmt.Errorf("lstat replaced episode file %q: %w", resolvedOld, statErr)
-		}
-
-		if strings.TrimSpace(imp.cfg.RecycleBinPath) != "" {
-			recycledPath, rerr := moveToRecycleBin(ctx, resolvedOld, matchedRoot, imp.cfg.RecycleBinPath, imp.cfg.TransferHooks)
-			if rerr != nil {
-				return recycled, removed, rerr
-			}
-			recycled = append(recycled, recycledPath)
-		} else {
-			if rerr := os.Remove(resolvedOld); rerr != nil && !os.IsNotExist(rerr) {
-				return recycled, removed, fmt.Errorf("remove replaced episode file %q: %w", resolvedOld, rerr)
-			}
-			if !hasCommittedSameDirStem(resolvedOld, nil, keepClean) {
-				subtitle.CleanupOrphanSidecars(resolvedOld)
-			}
-		}
-		removed = append(removed, resolvedOld)
-	}
-	return recycled, removed, nil
 }
 
 func collectSidecarPool(
