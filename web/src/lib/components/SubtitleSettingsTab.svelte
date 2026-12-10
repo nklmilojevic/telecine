@@ -208,13 +208,41 @@
 		profileModalOpen = true;
 	}
 
+	const cutoffOptions = $derived.by(() => {
+		const unique: SubtitleLanguageItem[] = [];
+		for (const item of profItems) {
+			if (!unique.some((existing) => existing.code2 === item.code2)) {
+				unique.push(item);
+			}
+		}
+		return unique;
+	});
+
+	function deduplicateLanguageItems(items: SubtitleLanguageItem[]): SubtitleLanguageItem[] {
+		const unique: SubtitleLanguageItem[] = [];
+		for (const item of items) {
+			if (
+				!unique.some(
+					(existing) =>
+						existing.code2 === item.code2 &&
+						existing.forced === item.forced &&
+						existing.hi === item.hi
+				)
+			) {
+				unique.push(item);
+			}
+		}
+		return unique;
+	}
+
 	function addLanguageItem() {
 		const info = languages.find((l) => l.code2 === newLangCode);
+		const label = info?.name ?? newLangCode.toUpperCase();
 		profItems = [
 			...profItems,
 			{
 				code2: newLangCode,
-				name: info?.name ?? newLangCode.toUpperCase(),
+				name: label,
 				forced: false,
 				hi: false
 			}
@@ -226,7 +254,8 @@
 	}
 
 	async function saveProfile() {
-		if (!profName.trim() || profItems.length === 0) {
+		const uniqueItems = deduplicateLanguageItems(profItems);
+		if (!profName.trim() || uniqueItems.length === 0) {
 			toastStore.error('Profile name and at least one language are required');
 			return;
 		}
@@ -234,7 +263,7 @@
 		try {
 			const payload = {
 				name: profName.trim(),
-				items: profItems,
+				items: uniqueItems,
 				cutoffCode2: profCutoff,
 				mustContain: profMustContain
 					.split(',')
@@ -562,7 +591,7 @@
 									{/if}
 								</div>
 								<div class="flex flex-wrap gap-1.5">
-									{#each prof.items as item (`${item.code2}:${item.forced}:${item.hi}`)}
+									{#each prof.items as item, itemIdx (`${item.code2}:${item.forced}:${item.hi}:${itemIdx}`)}
 										<span class="rounded-md border border-[#2c3140] bg-[#161922] px-2 py-0.5 text-[12px] text-[#eef0f4]">
 											{item.name || item.code2.toUpperCase()}{item.hi ? ' · HI' : ''}{item.forced ? ' · Forced' : ''}
 										</span>
@@ -768,7 +797,7 @@
 				class="w-full rounded-lg border border-[#2c3140] bg-[#161922] px-3 py-2 text-[13px] text-[#eef0f4] focus:border-[#e5a00d] focus:outline-none"
 			>
 				<option value="">None (download all languages)</option>
-				{#each profItems as item (`cutoff-${item.code2}-${item.forced}-${item.hi}`)}
+				{#each cutoffOptions as item (item.code2)}
 					<option value={item.code2}>{item.name || item.code2.toUpperCase()}</option>
 				{/each}
 			</select>

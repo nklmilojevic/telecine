@@ -1,5 +1,8 @@
 import type {
+	CustomFormatResource,
+	CustomFormatSpecificationSchema,
 	EpisodeResource,
+	FieldResource,
 	MediaInfoResource,
 	MovieFileResource,
 	MovieResource,
@@ -190,4 +193,295 @@ export function formatShortTime(iso: string | undefined | null): string {
 	const d = new Date(iso);
 	if (Number.isNaN(d.getTime()) || d.getUTCFullYear() <= 1) return '';
 	return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+const ALLOWED_LINK_PROTOCOLS = new Set(['http:', 'https:', 'magnet:']);
+
+export function safeExternalHref(raw?: string | null): string | null {
+	if (!raw) return null;
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	try {
+		const parsed = new URL(trimmed);
+		return ALLOWED_LINK_PROTOCOLS.has(parsed.protocol) ? parsed.href : null;
+	} catch {
+		return null;
+	}
+}
+
+export function resolveDirectReleaseHref(
+	magnetUrl?: string | null,
+	downloadUrl?: string | null
+): string | null {
+	return safeExternalHref(magnetUrl) ?? safeExternalHref(downloadUrl);
+}
+
+export function parsePositiveSafeIntegerId(raw: string | null | undefined): number | null {
+	if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) {
+		return null;
+	}
+	const n = Number(raw);
+	if (!Number.isSafeInteger(n) || String(n) !== raw) {
+		return null;
+	}
+	return n;
+}
+
+export function parseBackendBool(value: unknown, defaultValue = false): boolean {
+	if (value === undefined || value === null) return defaultValue;
+	if (typeof value === 'boolean') return value;
+	if (typeof value === 'number') {
+		if (!Number.isFinite(value)) {
+			throw new Error(`Invalid boolean value: ${String(value)}`);
+		}
+		return value !== 0;
+	}
+	if (typeof value === 'string') {
+		switch (value.trim()) {
+			case '1':
+			case 't':
+			case 'T':
+			case 'true':
+			case 'TRUE':
+			case 'True':
+				return true;
+			case '0':
+			case 'f':
+			case 'F':
+			case 'false':
+			case 'FALSE':
+			case 'False':
+				return false;
+			default:
+				throw new Error(`Invalid boolean value "${value}"`);
+		}
+	}
+	throw new Error(`Invalid boolean value: ${JSON.stringify(value)}`);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function normalizeCustomFormatDraft(
+	raw: unknown,
+	schemas: CustomFormatSpecificationSchema[] = []
+): CustomFormatResource {
+	if (!isRecord(raw)) {
+		throw new Error('Custom format JSON must be an object');
+	}
+	const cloned = structuredClone(raw) as Record<string, unknown>;
+	if (cloned.specifications === undefined) {
+		cloned.specifications = [];
+	}
+	if (!Array.isArray(cloned.specifications)) {
+		throw new Error('Custom format "specifications" must be an array');
+	}
+
+	const schemaFields = new Map<string, Map<string, FieldResource>>();
+	for (const sc of schemas) {
+		const implKey = sc.implementation.trim().toLowerCase();
+		const fieldMap = new Map<string, FieldResource>();
+		for (const f of sc.fields ?? []) {
+			fieldMap.set(f.name.trim().toLowerCase(), f);
+		}
+		schemaFields.set(implKey, fieldMap);
+	}
+
+	for (const spec of cloned.specifications) {
+		if (!isRecord(spec)) {
+			throw new Error('Each specification must be an object');
+		}
+		if (spec.fields === undefined) {
+			spec.fields = [];
+			continue;
+		}
+		if (!Array.isArray(spec.fields)) {
+			throw new Error('Specification "fields" must be an array');
+		}
+		const implName =
+			typeof spec.implementation === 'string' ? spec.implementation.trim().toLowerCase() : '';
+		const fieldMap = schemaFields.get(implName);
+
+		for (const field of spec.fields) {
+			if (!isRecord(field)) {
+				throw new Error('Each specification field must be an object');
+			}
+			const fieldName = typeof field.name === 'string' ? field.name : '';
+			const trimmedFieldName = fieldName.trim();
+			const schemaField = trimmedFieldName
+				? fieldMap?.get(trimmedFieldName.toLowerCase())
+				: undefined;
+			const effectiveType =
+				schemaField?.type ?? (typeof field.type === 'string' ? field.type : undefined);
+			if (schemaField) {
+				field.type = schemaField.type;
+				if (schemaField.selectOptions && schemaField.selectOptions.length > 0) {
+					field.selectOptions = schemaField.selectOptions.map((opt) => ({ ...opt }));
+				} else {
+					delete field.selectOptions;
+				}
+				if (schemaField.type === 'number') {
+					field.isFloat = Boolean(schemaField.isFloat);
+				}
+			}
+			if (effectiveType !== 'checkbox') continue;
+			try {
+				field.value = parseBackendBool(field.value, false);
+			} catch (err) {
+				const reason = err instanceof Error ? err.message : 'Invalid boolean value';
+				throw new Error(
+					trimmedFieldName ? `Field "${trimmedFieldName}": ${reason}` : reason
+				);
+			}
+		}
+	}
+
+	return cloned as unknown as CustomFormatResource;
+}
+
+function isWindowsPath(p: string): boolean {
+	return /^[A-Za-z]:(?:[\\/]|$)/.test(p) || p.startsWith('\\\\');
+}
+
+function trimTrailingSeparators(p: string, windows: boolean): string {
+	if (!windows) {
+		if (/^\/+$/.test(p)) return '/';
+		return p.replace(/\/+$/, '');
+	}
+	if (/^[A-Za-z]:[\\/]+$/.test(p)) return p.slice(0, 3);
+	if (/^\\+$/.test(p)) return p.length >= 2 ? '\\\\' : '\\';
+	if (p === '/') return p;
+	return p.replace(/[\\/]+$/, '');
+}
+
+interface ParsedPath {
+	kind: string;
+	segments: string[];
+	caseInsensitive: boolean;
+}
+
+function parsePath(p: string, windows: boolean): ParsedPath {
+	if (windows) {
+		if (/^[A-Za-z]:/.test(p)) {
+			return {
+				kind: `drive:${p[0].toLowerCase()}`,
+				segments: p.slice(2).split(/[\\/]+/).filter(Boolean),
+				caseInsensitive: true
+			};
+		}
+		if (p.startsWith('\\\\')) {
+			return {
+				kind: 'unc',
+				segments: p.slice(2).split(/[\\/]+/).filter(Boolean),
+				caseInsensitive: true
+			};
+		}
+		return {
+			kind: p.startsWith('/') || p.startsWith('\\') ? 'win-root-rel' : 'win-rel',
+			segments: p.split(/[\\/]+/).filter(Boolean),
+			caseInsensitive: true
+		};
+	}
+	return {
+		kind: p.startsWith('/') ? 'posix-abs' : 'posix-rel',
+		segments: p.split('/').filter(Boolean),
+		caseInsensitive: false
+	};
+}
+
+function segmentMatches(a: string, b: string, caseInsensitive: boolean): boolean {
+	return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function parsedPathsEqual(a: ParsedPath, b: ParsedPath): boolean {
+	if (a.kind !== b.kind || a.segments.length !== b.segments.length) return false;
+	const ci = a.caseInsensitive && b.caseInsensitive;
+	return a.segments.every((seg, i) => segmentMatches(seg, b.segments[i], ci));
+}
+
+function relativeSegmentsUnderRoot(path: ParsedPath, root: ParsedPath): string[] | null {
+	if (path.kind !== root.kind || path.segments.length <= root.segments.length) {
+		return null;
+	}
+	const ci = path.caseInsensitive && root.caseInsensitive;
+	for (let i = 0; i < root.segments.length; i += 1) {
+		if (!segmentMatches(path.segments[i], root.segments[i], ci)) {
+			return null;
+		}
+	}
+	return path.segments.slice(root.segments.length);
+}
+
+export function findContainingRootFolder(
+	targetPath: string | undefined,
+	rootPaths: string[]
+): string | undefined {
+	if (!targetPath || !targetPath.trim()) return undefined;
+	let bestRoot: string | undefined;
+	let bestLen = -1;
+	for (const candidate of rootPaths) {
+		const trimmedCandidate = candidate.trim();
+		if (!trimmedCandidate) continue;
+		const win = isWindowsPath(trimmedCandidate) || isWindowsPath(targetPath);
+		const parsedTarget = parsePath(trimTrailingSeparators(targetPath, win), win);
+		const parsedCandidate = parsePath(trimTrailingSeparators(trimmedCandidate, win), win);
+		if (relativeSegmentsUnderRoot(parsedTarget, parsedCandidate) !== null) {
+			if (parsedCandidate.segments.length > bestLen) {
+				bestLen = parsedCandidate.segments.length;
+				bestRoot = trimmedCandidate;
+			}
+		}
+	}
+	return bestRoot;
+}
+
+export function rebasePathForRoot(
+	currentPath: string | undefined,
+	oldRoot: string | undefined,
+	newRoot: string
+): string | undefined {
+	if (!currentPath || !currentPath.trim()) return currentPath;
+	const trimmedNewRoot = newRoot.trim();
+	if (!trimmedNewRoot) return currentPath;
+
+	const trimmedOldRoot = oldRoot?.trim() ?? '';
+	const sourcePath = currentPath;
+
+	const targetIsWindows = isWindowsPath(trimmedNewRoot);
+	const sourceIsWindows = isWindowsPath(trimmedOldRoot) || isWindowsPath(sourcePath);
+
+	const cleanNewRoot = trimTrailingSeparators(trimmedNewRoot, targetIsWindows);
+	const cleanOldRoot = trimmedOldRoot ? trimTrailingSeparators(trimmedOldRoot, sourceIsWindows) : '';
+	const cleanPath = trimTrailingSeparators(sourcePath, sourceIsWindows);
+	if (!cleanPath) return currentPath;
+
+	const parsedNew = parsePath(cleanNewRoot, targetIsWindows);
+	const parsedOld = cleanOldRoot ? parsePath(cleanOldRoot, sourceIsWindows) : null;
+	const parsedPath = parsePath(cleanPath, sourceIsWindows);
+
+	if (parsedOld && parsedPathsEqual(parsedOld, parsedNew)) {
+		return currentPath;
+	}
+
+	const sep = targetIsWindows
+		? trimmedNewRoot.includes('\\')
+			? '\\'
+			: trimmedNewRoot.includes('/')
+				? '/'
+				: '\\'
+		: '/';
+
+	let relSegments = parsedOld ? relativeSegmentsUnderRoot(parsedPath, parsedOld) : null;
+	if (!relSegments || relSegments.length === 0) {
+		const lastSegment = parsedPath.segments[parsedPath.segments.length - 1];
+		relSegments = lastSegment ? [lastSegment] : [];
+	}
+	const relJoined = relSegments.join(sep);
+	if (!relJoined) return currentPath;
+
+	if (cleanNewRoot === '/' || (targetIsWindows && /^[A-Za-z]:[\\/]$/.test(cleanNewRoot))) {
+		return `${cleanNewRoot}${relJoined}`;
+	}
+	return `${cleanNewRoot}${sep}${relJoined}`;
 }

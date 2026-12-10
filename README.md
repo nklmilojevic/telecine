@@ -132,15 +132,22 @@ Sonarr live API imports are limited to 500 pages each for history and blocklist 
 
 ## Development
 
-Requirements: Go 1.27.4+, Node 22+ & pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
+Requirements: Go 1.27.4+, Node 22.12+ & pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
 
 ```bash
-make build-ui      # Build SvelteKit UI into internal/webui/dist
-make build         # Build static bin/telecine
-make test          # Run full race-enabled Go test suite
-make lint          # Run golangci-lint
-make test-ui-smoke # Run headless Chrome UI smoke tests
-docker buildx bake # Build local multi-stage container image
+make build-ui       # Build SvelteKit UI into internal/webui/dist
+make build          # Build static bin/telecine
+make test           # Run full race-enabled Go test suite
+make lint           # Run golangci-lint
+pnpm --dir web test # Run frontend unit tests
+make test-ui-smoke  # Run headless Chrome UI smoke tests
+docker buildx bake  # Build local multi-stage container image
+```
+
+To run the Vite dev server against a local Go backend, `pnpm --dir web dev` proxies `/api`, `/sonarr`, `/prowlarr`, and `/ping` to `http://127.0.0.1:8080` by default. Set `TELECINE_DEV_BACKEND` in your shell or `web/.env.local` to point the dev proxy at a backend on another host or port:
+
+```bash
+TELECINE_DEV_BACKEND=http://127.0.0.1:7878 pnpm --dir web dev
 ```
 
 ## License

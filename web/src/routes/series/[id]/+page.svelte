@@ -32,10 +32,13 @@
 	import {
 		episodeCode,
 		episodeHasFile,
+		findContainingRootFolder,
 		formatBytes,
 		formatDate,
 		formatRuntime,
 		isEpisodeAired,
+		parsePositiveSafeIntegerId,
+		rebasePathForRoot,
 		seriesFanartUrl,
 		seriesPosterUrl,
 		seriesProgress
@@ -47,8 +50,6 @@
 		type SonarrReleaseTarget
 	} from '$lib/components/SonarrReleaseModal.svelte';
 	import SubtitleModal from '$lib/components/SubtitleModal.svelte';
-
-	const seriesId = $derived(Number(page.params.id));
 
 	let subtitleEpisodeTarget = $state<{ episodeId: number; title: string } | null>(null);
 
@@ -67,12 +68,14 @@
 	let pendingDeleteFile = $state<{ fileId: number; label: string } | null>(null);
 
 	// Edit state
+	let editSeriesId = $state<number | null>(null);
 	let editMonitored = $state(true);
 	let editProfileId = $state(1);
 	let editSeriesType = $state<SeriesType>('standard');
 	let editSeasonFolder = $state(true);
 	let editRootFolder = $state('');
-	let editMoveFiles = $state(false);
+	let initialEditRootFolder = $state('');
+	let editRootUnmatched = $state(false);
 	let savingEdit = $state(false);
 
 	// Delete state
@@ -80,29 +83,44 @@
 	let deleting = $state(false);
 	let deletingFile = $state(false);
 
-	async function loadDetail(silent = false) {
-		if (!seriesId || Number.isNaN(seriesId) || seriesId <= 0) {
-			series = null;
-			episodes = [];
-			error = 'Invalid series ID';
-			loading = false;
+	let visitToken = 0;
+	let activeSeriesId: number | null = null;
+	let detailInFlight = false;
+	let activeLoadVisit = 0;
+	let queuedRefreshVisit = 0;
+
+	async function loadDetail(silent: boolean, visit: number, targetId: number | null) {
+		if (targetId === null) {
+			if (visit === visitToken) {
+				series = null;
+				episodes = [];
+				error = 'Invalid series ID';
+				loading = false;
+			}
 			return;
 		}
-		if (!silent) loading = true;
-		error = '';
+		detailInFlight = true;
+		activeLoadVisit = visit;
+		if (!silent) {
+			loading = true;
+			error = '';
+		}
+		const seriesRequest = sonarrApi.getSeries(targetId);
 		try {
 			const [s, eps, profs, roots, tagList] = await Promise.all([
-				sonarrApi.getSeries(seriesId),
-				sonarrApi.listEpisodes(seriesId, true),
+				seriesRequest,
+				sonarrApi.listEpisodes(targetId, true),
 				sonarrApi.listQualityProfiles().catch(() => [] as QualityProfileResource[]),
 				sonarrApi.listRootFolders().catch(() => [] as RootFolderResource[]),
 				api.listTags().catch(() => [] as TagResource[])
 			]);
+			if (visit !== visitToken) return;
 			series = s;
 			episodes = eps;
 			profiles = profs;
 			rootFolders = roots;
 			tags = tagList;
+			error = '';
 
 			if (Object.keys(expandedSeasons).length === 0) {
 				const seasonNums = Array.from(
@@ -119,28 +137,83 @@
 				}
 			}
 		} catch (err) {
-			error = err instanceof ApiError ? err.message : 'Failed to load series';
+			const seriesError = await seriesRequest.then(() => null, (reason: unknown) => reason);
+			if (visit !== visitToken) return;
+			if (seriesError instanceof ApiError && seriesError.status === 404) {
+				series = null;
+				episodes = [];
+				error = 'Series not found';
+			} else if (!silent || !series) {
+				error = err instanceof ApiError ? err.message : 'Failed to load series';
+			}
 		} finally {
-			loading = false;
+			if (visit === visitToken) {
+				if (activeLoadVisit === visit) {
+					detailInFlight = false;
+				}
+				loading = false;
+				if (queuedRefreshVisit === visit) {
+					queuedRefreshVisit = 0;
+					void loadDetail(true, visit, targetId);
+				}
+			}
 		}
 	}
 
-	let loadedSeriesParam: string | undefined = undefined;
+	function scheduleSilentRefresh() {
+		const visit = visitToken;
+		const targetId = activeSeriesId;
+		if (targetId === null) return;
+		if (detailInFlight && activeLoadVisit === visit) {
+			queuedRefreshVisit = visit;
+			return;
+		}
+		void loadDetail(true, visit, targetId);
+	}
+
 	$effect(() => {
 		const rawId = page.params.id;
-		if (rawId !== loadedSeriesParam) {
-			loadedSeriesParam = rawId;
-			expandedSeasons = {};
-			void loadDetail();
-		}
+		const visit = ++visitToken;
+		const targetId = parsePositiveSafeIntegerId(rawId);
+		activeSeriesId = targetId;
+		expandedSeasons = {};
+		editOpen = false;
+		editSeriesId = null;
+		editRootFolder = '';
+		initialEditRootFolder = '';
+		editRootUnmatched = false;
+		savingEdit = false;
+		deleteOpen = false;
+		deleteFiles = false;
+		deleting = false;
+		pendingDeleteFile = null;
+		deletingFile = false;
+		releaseTarget = null;
+		subtitleEpisodeTarget = null;
+		series = null;
+		episodes = [];
+		detailInFlight = false;
+		activeLoadVisit = 0;
+		queuedRefreshVisit = 0;
+		void loadDetail(false, visit, targetId);
+
+		return () => {
+			if (visitToken === visit) {
+				visitToken += 1;
+			}
+			activeSeriesId = null;
+			detailInFlight = false;
+			activeLoadVisit = 0;
+			queuedRefreshVisit = 0;
+		};
 	});
 
-	let lastSeenRevision = 0;
+	let lastSeenRevision = $state.snapshot(eventStore.seriesRevision);
 	$effect(() => {
 		const rev = eventStore.seriesRevision;
 		if (rev > lastSeenRevision) {
 			lastSeenRevision = rev;
-			void loadDetail(true);
+			scheduleSilentRefresh();
 		}
 	});
 
@@ -152,14 +225,27 @@
 	}
 
 	function openEditModal() {
-		if (!series) return;
-		editMonitored = series.monitored;
-		editProfileId = series.qualityProfileId;
-		editSeriesType = (series.seriesType as SeriesType) || 'standard';
-		editSeasonFolder = series.seasonFolder;
-		editRootFolder = series.rootFolderPath || rootFolders[0]?.path || '';
-		editMoveFiles = false;
+		const target = series;
+		if (!target) return;
+		const configuredRootPaths = rootFolders.map((rf) => rf.path);
+		const matchedRoot =
+			(target.rootFolderPath &&
+				configuredRootPaths.find((p) => p === target.rootFolderPath)) ||
+			findContainingRootFolder(target.path, configuredRootPaths);
+		editSeriesId = target.id;
+		editMonitored = target.monitored;
+		editProfileId = target.qualityProfileId;
+		editSeriesType = (target.seriesType as SeriesType) || 'standard';
+		editSeasonFolder = target.seasonFolder;
+		editRootUnmatched = !matchedRoot;
+		editRootFolder = matchedRoot ?? '';
+		initialEditRootFolder = editRootFolder;
 		editOpen = true;
+	}
+
+	function closeEditModal() {
+		editOpen = false;
+		editSeriesId = null;
 	}
 
 	async function triggerCommand(
@@ -171,22 +257,27 @@
 		},
 		label: string
 	) {
+		const title = series?.title;
 		try {
 			await sonarrApi.postCommand(body);
-			toastStore.info(`${label} queued`, series?.title);
+			toastStore.info(`${label} queued`, title);
 		} catch (err) {
 			toastStore.error(`${label} failed`, err instanceof ApiError ? err.message : 'Command error');
 		}
 	}
 
 	async function toggleSeriesMonitored() {
-		if (!series) return;
+		const target = series;
+		if (!target) return;
+		const visit = visitToken;
 		try {
 			const updated = await sonarrApi.updateSeries({
-				...series,
-				monitored: !series.monitored
+				...target,
+				monitored: !target.monitored
 			});
-			series = updated;
+			if (visit === visitToken) {
+				series = updated;
+			}
 			toastStore.success(
 				updated.monitored ? 'Series monitored' : 'Series unmonitored',
 				updated.title
@@ -197,22 +288,26 @@
 	}
 
 	async function toggleSeasonMonitored(seasonNumber: number, nextMonitored: boolean, seasonEpisodeIds: number[]) {
-		if (!series) return;
+		const target = series;
+		if (!target) return;
+		const visit = visitToken;
 		try {
-			const updatedSeasons = (series.seasons ?? []).map((sn) =>
+			const updatedSeasons = (target.seasons ?? []).map((sn) =>
 				sn.seasonNumber === seasonNumber ? { ...sn, monitored: nextMonitored } : sn
 			);
 			const requests: Promise<unknown>[] = [
-				sonarrApi.updateSeries({ ...series, seasons: updatedSeasons })
+				sonarrApi.updateSeries({ ...target, seasons: updatedSeasons })
 			];
 			if (seasonEpisodeIds.length > 0) {
 				requests.push(sonarrApi.setEpisodesMonitored(seasonEpisodeIds, nextMonitored));
 			}
 			const [updatedSeries] = await Promise.all(requests);
-			series = updatedSeries as SeriesResource;
-			episodes = episodes.map((ep) =>
-				ep.seasonNumber === seasonNumber ? { ...ep, monitored: nextMonitored } : ep
-			);
+			if (visit === visitToken) {
+				series = updatedSeries as SeriesResource;
+				episodes = episodes.map((ep) =>
+					ep.seasonNumber === seasonNumber ? { ...ep, monitored: nextMonitored } : ep
+				);
+			}
 			toastStore.success(
 				`${seasonNumber === 0 ? 'Specials' : `Season ${seasonNumber}`} ${nextMonitored ? 'monitored' : 'unmonitored'}`
 			);
@@ -223,9 +318,12 @@
 
 	async function toggleEpisodeMonitored(ep: EpisodeResource) {
 		const next = !ep.monitored;
+		const visit = visitToken;
 		try {
 			await sonarrApi.setEpisodesMonitored([ep.id], next);
-			episodes = episodes.map((item) => (item.id === ep.id ? { ...item, monitored: next } : item));
+			if (visit === visitToken) {
+				episodes = episodes.map((item) => (item.id === ep.id ? { ...item, monitored: next } : item));
+			}
 			toastStore.success(
 				`${episodeCode(ep.seasonNumber, ep.episodeNumber)} ${next ? 'monitored' : 'unmonitored'}`
 			);
@@ -236,57 +334,83 @@
 
 	async function saveEdit(e: SubmitEvent) {
 		e.preventDefault();
-		if (!series) return;
+		const target = series;
+		if (!target || editSeriesId === null || editSeriesId !== activeSeriesId || editSeriesId !== target.id) {
+			return;
+		}
+		const visit = visitToken;
 		savingEdit = true;
 		try {
-			const updated = await sonarrApi.updateSeries(
-				{
-					...series,
-					monitored: editMonitored,
-					qualityProfileId: editProfileId,
-					seriesType: editSeriesType,
-					seasonFolder: editSeasonFolder,
-					rootFolderPath: editRootFolder
-				},
-				editMoveFiles
-			);
-			series = updated;
-			editOpen = false;
+			const rootChanged = editRootFolder !== initialEditRootFolder && Boolean(editRootFolder);
+			let nextPath = target.path;
+			let nextRootFolderPath = target.rootFolderPath;
+			if (rootChanged) {
+				const currentRoot = initialEditRootFolder || target.rootFolderPath;
+				nextPath = rebasePathForRoot(target.path, currentRoot, editRootFolder);
+				nextRootFolderPath = editRootFolder;
+			}
+			const updated = await sonarrApi.updateSeries({
+				...target,
+				monitored: editMonitored,
+				qualityProfileId: editProfileId,
+				seriesType: editSeriesType,
+				seasonFolder: editSeasonFolder,
+				rootFolderPath: nextRootFolderPath,
+				path: nextPath
+			});
+			if (visit === visitToken) {
+				series = updated;
+				closeEditModal();
+			}
 			toastStore.success('Saved series settings', updated.title);
 		} catch (err) {
 			toastStore.error('Failed to update series', err instanceof ApiError ? err.message : 'Error');
 		} finally {
-			savingEdit = false;
+			if (visit === visitToken) {
+				savingEdit = false;
+			}
 		}
 	}
 
 	async function confirmDeleteSeries() {
-		if (!series) return;
+		const target = series;
+		if (!target) return;
+		const visit = visitToken;
 		deleting = true;
 		try {
-			await sonarrApi.deleteSeries(series.id, deleteFiles);
-			toastStore.success('Deleted series', series.title);
-			deleteOpen = false;
-			await goto(resolve('/series'));
+			await sonarrApi.deleteSeries(target.id, deleteFiles);
+			toastStore.success('Deleted series', target.title);
+			if (visit === visitToken) {
+				deleteOpen = false;
+				await goto(resolve('/series'));
+			}
 		} catch (err) {
 			toastStore.error('Delete failed', err instanceof ApiError ? err.message : 'Error');
 		} finally {
-			deleting = false;
+			if (visit === visitToken) {
+				deleting = false;
+			}
 		}
 	}
 
 	async function confirmDeleteEpisodeFile() {
-		if (!pendingDeleteFile) return;
+		const targetFile = pendingDeleteFile;
+		if (!targetFile) return;
+		const visit = visitToken;
 		deletingFile = true;
 		try {
-			await sonarrApi.deleteEpisodeFile(pendingDeleteFile.fileId);
-			toastStore.success('Deleted episode file', pendingDeleteFile.label);
-			pendingDeleteFile = null;
-			await loadDetail(true);
+			await sonarrApi.deleteEpisodeFile(targetFile.fileId);
+			toastStore.success('Deleted episode file', targetFile.label);
+			if (visit === visitToken) {
+				pendingDeleteFile = null;
+				scheduleSilentRefresh();
+			}
 		} catch (err) {
 			toastStore.error('Delete failed', err instanceof ApiError ? err.message : 'Error');
 		} finally {
-			deletingFile = false;
+			if (visit === visitToken) {
+				deletingFile = false;
+			}
 		}
 	}
 
@@ -797,7 +921,7 @@
 			open={Boolean(releaseTarget)}
 			target={releaseTarget}
 			onclose={() => (releaseTarget = null)}
-			ongrabbed={() => void loadDetail(true)}
+			ongrabbed={() => scheduleSilentRefresh()}
 		/>
 
 		<SubtitleModal
@@ -815,7 +939,7 @@
 			size="md"
 			title={`Edit ${series.title}`}
 			subtitle="Update monitoring, quality profile, series type, season folders, or root folder."
-			onclose={() => (editOpen = false)}
+			onclose={closeEditModal}
 		>
 			<form id="edit-series-form" onsubmit={saveEdit} class="space-y-4">
 				<div class="flex flex-wrap gap-6">
@@ -856,28 +980,29 @@
 				</div>
 
 				<div>
-					<label for="edit-series-root" class="block text-[13px] font-medium text-[#8e96a6]">Root folder</label>
+					<label for="edit-series-root" class="block text-[13px] font-medium text-[#8e96a6]">Root folder (catalog path)</label>
 					<select
 						id="edit-series-root"
 						bind:value={editRootFolder}
 						class="mt-1.5 w-full rounded-lg border border-[#252936] bg-[#0b0c0f] px-3 py-2 font-mono text-[13px] text-[#eef0f4]"
 					>
+						{#if editRootUnmatched}
+							<option value="">Keep current path{series.path ? ` (${series.path})` : ''}</option>
+						{/if}
 						{#each rootFolders as rf (rf.id)}
 							<option value={rf.path}>{rf.path}</option>
 						{/each}
 					</select>
+					<p class="mt-1.5 text-[12px] text-[#8e96a6]">
+						Changing the root folder updates the catalog path only. Relocate existing series files on disk separately.
+					</p>
 				</div>
-
-				<label class="flex items-center gap-2.5 text-[13px] text-[#8e96a6]">
-					<input type="checkbox" bind:checked={editMoveFiles} class="accent-[#e5a00d]" />
-					<span>Move files on disk if root folder changed</span>
-				</label>
 			</form>
 
 			{#snippet footer()}
 				<button
 					type="button"
-					onclick={() => (editOpen = false)}
+					onclick={closeEditModal}
 					class="rounded-lg border border-[#252936] px-3.5 py-2 text-[13px] font-medium text-[#8e96a6]"
 				>
 					Cancel

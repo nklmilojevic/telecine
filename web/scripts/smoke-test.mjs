@@ -118,6 +118,70 @@ async function assertNoErrors(page, fn) {
 	}
 }
 
+async function assertDetailRefreshAfterDeletion(
+	browser,
+	{ kind, path, primaryPath, auxiliaryPath, title, content, notFound }
+) {
+	const page = await browser.newPage();
+	try {
+		await page.addInitScript((eventType) => {
+			const NativeEventSource = window.EventSource;
+			window.EventSource = class extends NativeEventSource {
+				constructor(url, options) {
+					super(url, options);
+					window.addEventListener('smoke:detail-revision', () => {
+						this.dispatchEvent(new MessageEvent(eventType, { data: '{}' }));
+					});
+				}
+			};
+		}, kind);
+		await page.goto(`${BASE_URL}${path}?apikey=${encodeURIComponent(API_KEY)}`);
+		const heading = page.getByRole('heading', { name: title });
+		const detailContent = page.getByText(content, { exact: true });
+		const edit = page.getByRole('button', { name: 'Edit', exact: true });
+		await heading.waitFor();
+		await detailContent.waitFor();
+		await edit.waitFor();
+		await page.locator('[data-sse-state="connected"]').waitFor();
+
+		const waitForStatus = (pathname, status) =>
+			page.waitForResponse((response) => new URL(response.url()).pathname === pathname && response.status() === status);
+		const refresh = async (pathname, status) => {
+			const response = waitForStatus(pathname, status);
+			await page.evaluate(() => window.dispatchEvent(new Event('smoke:detail-revision')));
+			await (await response).finished();
+		};
+		const primaryPattern = `**${primaryPath}`;
+		const auxiliaryPattern = `**${auxiliaryPath}?*`;
+		await page.route(primaryPattern, (route) => route.fulfill({ status: 503, json: { message: 'Try again' } }));
+		await refresh(primaryPath, 503);
+		await heading.waitFor();
+		await edit.waitFor();
+		await page.unroute(primaryPattern);
+
+		await page.route(auxiliaryPattern, (route) =>
+			route.fulfill({ status: 404, json: { message: 'Auxiliary data not found' } })
+		);
+		await refresh(auxiliaryPath, 404);
+		await detailContent.waitFor();
+		await edit.waitFor();
+
+		const auxiliaryMissingOnDelete = waitForStatus(auxiliaryPath, 404);
+		await page.route(primaryPattern, async (route) => {
+			await (await auxiliaryMissingOnDelete).finished();
+			await route.fulfill({ status: 404, json: { message: notFound } });
+		});
+		await refresh(primaryPath, 404);
+		await page.getByText(notFound, { exact: true }).waitFor({ timeout: 5000 });
+		await heading.waitFor({ state: 'hidden' });
+		await detailContent.waitFor({ state: 'hidden' });
+		await edit.waitFor({ state: 'hidden' });
+		console.log(`Detail refresh passed for ${path}`);
+	} finally {
+		await page.close();
+	}
+}
+
 async function main() {
 	const browser = await chromium.launch({
 		executablePath: CHROME_PATH,
@@ -126,6 +190,29 @@ async function main() {
 	});
 
 	try {
+		for (const detail of [
+			{
+				kind: 'movie',
+				path: '/movies/1',
+				primaryPath: '/api/v3/movie/1',
+				auxiliaryPath: '/api/v3/history/movie',
+				title: 'Inception',
+				content: 'Inception.2010.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1-FraMeSToR',
+				notFound: 'Movie not found'
+			},
+			{
+				kind: 'series',
+				path: '/series/1',
+				primaryPath: '/sonarr/api/v3/series/1',
+				auxiliaryPath: '/sonarr/api/v3/episode',
+				title: 'Breaking Bad',
+				content: 'Seven Thirty-Seven',
+				notFound: 'Series not found'
+			}
+		]) {
+			await assertDetailRefreshAfterDeletion(browser, detail);
+		}
+
 		// 1. Desktop 1440x900 walkthrough with ?apikey= persistence
 		const desktopContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 		const page = await desktopContext.newPage();
@@ -230,11 +317,256 @@ async function main() {
 			await page.keyboard.press('Escape');
 			await page.waitForTimeout(150);
 
+			// D2) Unmatched series path is preserved on unrelated edits (monitoring only)
+			const unmatchedSeriesPattern = '**/sonarr/api/v3/series/1';
+			let capturedSeriesUpdate = null;
+			await page.route(unmatchedSeriesPattern, async (route) => {
+				const method = route.request().method();
+				if (method === 'GET') {
+					const resp = await route.fetch();
+					const body = await resp.json();
+					body.rootFolderPath = '';
+					body.path = '/unmatched/Breaking Bad';
+					await route.fulfill({ response: resp, json: body });
+					return;
+				}
+				if (method === 'PUT') {
+					capturedSeriesUpdate = route.request().postDataJSON();
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify(capturedSeriesUpdate)
+					});
+					return;
+				}
+				await route.continue();
+			});
+			try {
+				await page.goto(`${BASE_URL}/series/1`, { waitUntil: 'networkidle' });
+				await page.getByRole('button', { name: 'Edit', exact: true }).click();
+				const rootSelect = page.getByLabel('Root folder (catalog path)');
+				await rootSelect.waitFor({ timeout: 5000 });
+				if ((await rootSelect.inputValue()) !== '') {
+					throw new Error(
+						`Expected unmatched series root select to default to keep-current (''), got ${JSON.stringify(await rootSelect.inputValue())}`
+					);
+				}
+				const editForm = page.locator('#edit-series-form');
+				await editForm.getByLabel('Monitored').click();
+				await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+				await editForm.waitFor({ state: 'detached', timeout: 5000 });
+				if (!capturedSeriesUpdate) {
+					throw new Error('Expected PUT /sonarr/api/v3/series/1 when saving series edits');
+				}
+				if (capturedSeriesUpdate.path !== '/unmatched/Breaking Bad') {
+					throw new Error(
+						`Expected unmatched series path to remain '/unmatched/Breaking Bad', got ${JSON.stringify(capturedSeriesUpdate.path)}`
+					);
+				}
+				if (capturedSeriesUpdate.rootFolderPath) {
+					throw new Error(
+						`Expected unmatched series rootFolderPath to remain empty, got ${JSON.stringify(capturedSeriesUpdate.rootFolderPath)}`
+					);
+				}
+			} finally {
+				await page.unroute(unmatchedSeriesPattern);
+			}
+
+			// D3) Series with an unconfigured recorded ancestor (/tv) and configured nested root (/tv/anime)
+			// preserves both stored path fields on unrelated edits (monitoring only), and rebases from
+			// the preselected /tv/anime root when switching to /archive (-> /archive/Show).
+			const nestedSeriesPattern = '**/sonarr/api/v3/series/1';
+			const nestedRootsPattern = '**/sonarr/api/v3/rootfolder';
+			let capturedNestedSeriesUpdate = null;
+			await page.route(nestedRootsPattern, async (route) => {
+				if (route.request().method() === 'GET') {
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify([
+							{ id: 1, path: '/tv/anime', accessible: true, freeSpace: 1073741824 },
+							{ id: 2, path: '/archive', accessible: true, freeSpace: 1073741824 }
+						])
+					});
+					return;
+				}
+				await route.continue();
+			});
+			await page.route(nestedSeriesPattern, async (route) => {
+				const method = route.request().method();
+				if (method === 'GET') {
+					const resp = await route.fetch();
+					const body = await resp.json();
+					body.rootFolderPath = '/tv';
+					body.path = '/tv/anime/Show';
+					await route.fulfill({ response: resp, json: body });
+					return;
+				}
+				if (method === 'PUT') {
+					capturedNestedSeriesUpdate = route.request().postDataJSON();
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify(capturedNestedSeriesUpdate)
+					});
+					return;
+				}
+				await route.continue();
+			});
+			try {
+				await page.goto(`${BASE_URL}/series/1`, { waitUntil: 'networkidle' });
+				await page.getByRole('button', { name: 'Edit', exact: true }).click();
+				const rootSelect = page.getByLabel('Root folder (catalog path)');
+				await rootSelect.waitFor({ timeout: 5000 });
+				if ((await rootSelect.inputValue()) !== '/tv/anime') {
+					throw new Error(
+						`Expected nested-root series select to preselect '/tv/anime', got ${JSON.stringify(await rootSelect.inputValue())}`
+					);
+				}
+				const editForm = page.locator('#edit-series-form');
+				await editForm.getByLabel('Monitored').click();
+				await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+				await editForm.waitFor({ state: 'detached', timeout: 5000 });
+				if (!capturedNestedSeriesUpdate) {
+					throw new Error('Expected PUT /sonarr/api/v3/series/1 when saving nested-root series edits');
+				}
+				if (capturedNestedSeriesUpdate.rootFolderPath !== '/tv') {
+					throw new Error(
+						`Expected nested-root series rootFolderPath to remain '/tv', got ${JSON.stringify(capturedNestedSeriesUpdate.rootFolderPath)}`
+					);
+				}
+				if (capturedNestedSeriesUpdate.path !== '/tv/anime/Show') {
+					throw new Error(
+						`Expected nested-root series path to remain '/tv/anime/Show', got ${JSON.stringify(capturedNestedSeriesUpdate.path)}`
+					);
+				}
+
+				// Now switch from the preselected /tv/anime root to /archive and verify rebasing strips /tv/anime
+				capturedNestedSeriesUpdate = null;
+				await page.getByRole('button', { name: 'Edit', exact: true }).click();
+				await rootSelect.waitFor({ timeout: 5000 });
+				if ((await rootSelect.inputValue()) !== '/tv/anime') {
+					throw new Error(
+						`Expected nested-root series select to remain preselected to '/tv/anime', got ${JSON.stringify(await rootSelect.inputValue())}`
+					);
+				}
+				await rootSelect.selectOption('/archive');
+				await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+				await editForm.waitFor({ state: 'detached', timeout: 5000 });
+				if (!capturedNestedSeriesUpdate) {
+					throw new Error('Expected PUT /sonarr/api/v3/series/1 when switching nested-root series to /archive');
+				}
+				if (capturedNestedSeriesUpdate.rootFolderPath !== '/archive') {
+					throw new Error(
+						`Expected switched series rootFolderPath '/archive', got ${JSON.stringify(capturedNestedSeriesUpdate.rootFolderPath)}`
+					);
+				}
+				if (capturedNestedSeriesUpdate.path !== '/archive/Show') {
+					throw new Error(
+						`Expected switched series path '/archive/Show', got ${JSON.stringify(capturedNestedSeriesUpdate.path)}`
+					);
+				}
+			} finally {
+				await page.unroute(nestedSeriesPattern);
+				await page.unroute(nestedRootsPattern);
+			}
+
 			// E) Calendar (/calendar) — verify seeded current-week episodes render
 			await page.goto(`${BASE_URL}/calendar`, { waitUntil: 'networkidle' });
 			await page.locator('main').getByText('Severance').first().waitFor({ timeout: 10000 });
 			await page.locator('main').getByText('Andor').first().waitFor({ timeout: 10000 });
 			await assertNoHorizontalOverflow(page, 'desktop /calendar');
+
+			// E2) Calendar out-of-order period responses: delayed earlier period must not overwrite newer period
+			const calendarPattern = '**/sonarr/api/v3/calendar*';
+			let calendarInterceptCount = 0;
+			let releaseFirstCalendarResponse = () => {};
+			const firstCalendarGate = new Promise((resolve) => {
+				releaseFirstCalendarResponse = resolve;
+			});
+			await page.route(calendarPattern, async (route) => {
+				const url = new URL(route.request().url());
+				const startParam = url.searchParams.get('start') || '';
+				const startMs = Date.parse(startParam);
+				const airDateUtc = Number.isNaN(startMs)
+					? new Date().toISOString()
+					: new Date(startMs + 36 * 60 * 60 * 1000).toISOString();
+				const airDate = airDateUtc.slice(0, 10);
+				calendarInterceptCount += 1;
+				if (calendarInterceptCount === 1) {
+					await firstCalendarGate;
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify([
+							{
+								id: 90001,
+								seriesId: 1,
+								seasonNumber: 1,
+								episodeNumber: 1,
+								title: 'Stale Period Episode',
+								airDate,
+								airDateUtc,
+								hasFile: false,
+								monitored: true,
+								series: { id: 1, title: 'Stale Period Show' }
+							}
+						])
+					});
+					return;
+				}
+				await route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify([
+						{
+							id: 90002,
+							seriesId: 2,
+							seasonNumber: 1,
+							episodeNumber: 2,
+							title: 'Current Period Episode',
+							airDate,
+							airDateUtc,
+							hasFile: false,
+							monitored: true,
+							series: { id: 2, title: 'Current Period Show' }
+						}
+					])
+				});
+			});
+			try {
+				const nextPeriodBtn = page.getByRole('button', { name: 'Next period', exact: true });
+				const firstCalendarReqPromise = page.waitForRequest(
+					(req) => new URL(req.url()).pathname.endsWith('/sonarr/api/v3/calendar'),
+					{ timeout: 5000 }
+				);
+				await nextPeriodBtn.click();
+				const firstCalendarReq = await firstCalendarReqPromise;
+				const firstStartParam = new URL(firstCalendarReq.url()).searchParams.get('start') || '';
+
+				await nextPeriodBtn.click();
+				await page.locator('main').getByText('Current Period Episode').waitFor({ timeout: 5000 });
+
+				const firstCalendarRespPromise = page.waitForResponse(
+					(res) =>
+						new URL(res.url()).pathname.endsWith('/sonarr/api/v3/calendar') &&
+						new URL(res.url()).searchParams.get('start') === firstStartParam,
+					{ timeout: 5000 }
+				);
+				releaseFirstCalendarResponse();
+				await firstCalendarRespPromise;
+				await page.waitForTimeout(150);
+
+				if ((await page.locator('main').getByText('Current Period Episode').count()) !== 1) {
+					throw new Error('Expected Current Period Episode to remain visible after stale calendar response resolved');
+				}
+				if ((await page.locator('main').getByText('Stale Period Episode').count()) !== 0) {
+					throw new Error('Unexpected Stale Period Episode overwrote current calendar period');
+				}
+			} finally {
+				releaseFirstCalendarResponse();
+				await page.unroute(calendarPattern);
+			}
 
 			// F) Prowlarr Unified Search (/search) — query, multi-indexer results, stats & Torznab URL
 			await page.goto(`${BASE_URL}/search`, { waitUntil: 'networkidle' });
@@ -254,12 +586,171 @@ async function main() {
 				fullPage: false
 			});
 
+			// F2) External link allowlist & fallback regression on /search
+			const searchRoutePattern = '**/prowlarr/api/v1/search*';
+			await page.route(searchRoutePattern, async (route) => {
+				await route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify([
+						{
+							guid: 'link-fallback-1',
+							indexerId: 1,
+							indexer: 'MockIndexer',
+							title: 'Mock.Fallback.HTTPS.2160p',
+							protocol: 'torrent',
+							size: 1024,
+							age: 1,
+							seeders: 10,
+							leechers: 2,
+							magnetUrl: 'javascript:alert(1)',
+							downloadUrl: 'https://downloads.example/fallback.torrent',
+							categories: []
+						},
+						{
+							guid: 'link-rejected-2',
+							indexerId: 1,
+							indexer: 'MockIndexer',
+							title: 'Mock.Rejected.Links.1080p',
+							protocol: 'torrent',
+							size: 1024,
+							age: 1,
+							seeders: 5,
+							leechers: 1,
+							magnetUrl: 'javascript:alert(1)',
+							downloadUrl: 'data:text/html,<script>alert(1)</script>',
+							categories: []
+						}
+					])
+				});
+			});
+			try {
+				await page.getByPlaceholder('Search releases across indexers...').fill('LinkAllowlist');
+				await page.getByRole('button', { name: 'Search', exact: true }).click();
+				await page.getByText('Mock.Fallback.HTTPS.2160p').waitFor({ timeout: 5000 });
+				await page.getByText('Mock.Rejected.Links.1080p').waitFor({ timeout: 5000 });
+
+				const fallbackLink = page.getByRole('link', {
+					name: 'Open link for Mock.Fallback.HTTPS.2160p'
+				});
+				await fallbackLink.waitFor({ timeout: 5000 });
+				const fallbackHref = await fallbackLink.getAttribute('href');
+				if (fallbackHref !== 'https://downloads.example/fallback.torrent') {
+					throw new Error(`Expected HTTPS fallback href, got ${JSON.stringify(fallbackHref)}`);
+				}
+
+				const rejectedLinkCount = await page
+					.getByRole('link', { name: 'Open link for Mock.Rejected.Links.1080p' })
+					.count();
+				if (rejectedLinkCount !== 0) {
+					throw new Error(`Expected no direct link when both URLs are rejected, got ${rejectedLinkCount}`);
+				}
+			} finally {
+				await page.unroute(searchRoutePattern);
+			}
+
 			// G) Add Movie lookup (/add) & Add Series lookup (/add?type=series)
 			await page.goto(`${BASE_URL}/add`, { waitUntil: 'networkidle' });
 			await page.getByPlaceholder('Search for a film...').fill('Dune');
 			await page.getByRole('button', { name: 'Search', exact: true }).click();
 			await page.locator('main').getByText('Dune').first().waitFor({ timeout: 10000 });
 			await assertNoHorizontalOverflow(page, 'desktop /add');
+
+			// G2) Overlapping out-of-order lookups on /add: newer search must stay enabled during
+			// debounce and win over a delayed earlier response.
+			const movieLookupPattern = '**/api/v3/movie/lookup*';
+			let releaseStaleResponse = () => {};
+			const staleGate = new Promise((resolve) => {
+				releaseStaleResponse = resolve;
+			});
+			await page.route(movieLookupPattern, async (route) => {
+				const url = new URL(route.request().url());
+				const term = url.searchParams.get('term') || '';
+				if (term === 'StaleFilm') {
+					await staleGate;
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify([
+							{
+								id: 0,
+								tmdbId: 990001,
+								title: 'Stale Overlap Film',
+								year: 2020,
+								runtime: 100,
+								studio: 'Old Studio',
+								overview: 'Delayed response from an earlier lookup that must be ignored.',
+								images: []
+							}
+						])
+					});
+					return;
+				}
+				if (term === 'FreshFilm') {
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify([
+							{
+								id: 0,
+								tmdbId: 990002,
+								title: 'Fresh Overlap Film',
+								year: 2025,
+								runtime: 120,
+								studio: 'New Studio',
+								overview: 'Newer lookup response that must remain displayed.',
+								images: []
+							}
+						])
+					});
+					return;
+				}
+				await route.continue();
+			});
+			try {
+				const movieInput = page.getByPlaceholder('Search for a film...');
+				const searchButton = page.getByRole('button', { name: 'Search', exact: true });
+
+				const staleRequestPromise = page.waitForRequest(
+					(req) => {
+						const url = new URL(req.url());
+						return (
+							url.pathname.endsWith('/api/v3/movie/lookup') &&
+							url.searchParams.get('term') === 'StaleFilm'
+						);
+					},
+					{ timeout: 5000 }
+				);
+				await movieInput.fill('StaleFilm');
+				await staleRequestPromise;
+
+				// Typing a new query supersedes the in-flight request and keeps Search enabled during debounce
+				await movieInput.fill('FreshFilm');
+				if (await searchButton.isDisabled()) {
+					throw new Error('Expected Search button to remain enabled while debounce is pending');
+				}
+				await searchButton.click();
+				await page.locator('main').getByText('Fresh Overlap Film').waitFor({ timeout: 5000 });
+
+				// Release the delayed earlier lookup and verify it does not clobber the newer results
+				const staleResponsePromise = page.waitForResponse(
+					(res) => res.url().includes('/api/v3/movie/lookup') && res.url().includes('StaleFilm'),
+					{ timeout: 5000 }
+				);
+				releaseStaleResponse();
+				await staleResponsePromise;
+				await page.waitForTimeout(150);
+
+				if ((await page.locator('main').getByText('Fresh Overlap Film').count()) !== 1) {
+					throw new Error('Expected Fresh Overlap Film to remain rendered after stale lookup resolved');
+				}
+				if ((await page.locator('main').getByText('Stale Overlap Film').count()) !== 0) {
+					throw new Error('Unexpected Stale Overlap Film overwrote newer lookup results');
+				}
+			} finally {
+				releaseStaleResponse();
+				await page.unroute(movieLookupPattern);
+			}
 
 			await page.goto(`${BASE_URL}/add?type=series`, { waitUntil: 'networkidle' });
 			await page.getByPlaceholder('Search for a TV series...').fill('The Bear');
@@ -304,6 +795,39 @@ async function main() {
 				path: path.join(OUT_DIR, 'desktop-settings-general.png'),
 				fullPage: false
 			});
+
+			// Verify ordinary host settings save omits read-only apiKey
+			const hostConfigPattern = '**/api/v3/config/host';
+			let capturedHostUpdate = null;
+			await page.route(hostConfigPattern, async (route) => {
+				if (route.request().method() === 'PUT') {
+					capturedHostUpdate = route.request().postDataJSON();
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify({ ...capturedHostUpdate, apiKey: API_KEY })
+					});
+					return;
+				}
+				await route.continue();
+			});
+			try {
+				const putHostResponse = page.waitForResponse(
+					(res) => res.url().includes('/api/v3/config/host') && res.request().method() === 'PUT'
+				);
+				await page.getByRole('button', { name: 'Save host settings', exact: true }).click();
+				await putHostResponse;
+				if (!capturedHostUpdate) {
+					throw new Error('Expected PUT /api/v3/config/host when saving host settings');
+				}
+				if ('apiKey' in capturedHostUpdate) {
+					throw new Error(
+						`Expected ordinary host settings save to omit read-only apiKey, got keys ${JSON.stringify(Object.keys(capturedHostUpdate))}`
+					);
+				}
+			} finally {
+				await page.unroute(hostConfigPattern);
+			}
 
 			await page.getByRole('tab', { name: 'TV root folders', exact: true }).click();
 			await page.locator('main').getByText('/tv').first().waitFor({ timeout: 5000 });

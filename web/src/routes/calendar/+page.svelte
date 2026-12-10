@@ -93,21 +93,29 @@
 		return `${startStr} to ${endStr}`;
 	});
 
+	let calendarSeq = 0;
+
 	async function loadCalendar() {
+		const seq = ++calendarSeq;
 		loading = true;
 		error = '';
 		try {
-			episodes = await sonarrApi.getCalendar({
+			const res = await sonarrApi.getCalendar({
 				start: range.start.toISOString(),
 				end: range.end.toISOString(),
 				unmonitored: showUnmonitored,
 				includeSeries: true
 			});
+			if (seq !== calendarSeq) return;
+			episodes = res;
 		} catch (err) {
+			if (seq !== calendarSeq) return;
 			error = err instanceof ApiError ? err.message : 'Failed to load calendar';
 			episodes = [];
 		} finally {
-			loading = false;
+			if (seq === calendarSeq) {
+				loading = false;
+			}
 		}
 	}
 

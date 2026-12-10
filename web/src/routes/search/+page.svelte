@@ -18,7 +18,7 @@
 		ProwlarrSearchResult,
 		ProwlarrSearchType
 	} from '$lib/types';
-	import { formatAge, formatBytes } from '$lib/utils';
+	import { formatAge, formatBytes, resolveDirectReleaseHref } from '$lib/utils';
 
 	let query = $state('');
 	let searchType = $state<ProwlarrSearchType>('search');
@@ -292,7 +292,7 @@
 					</thead>
 					<tbody class="divide-y divide-[#252936]/70">
 						{#each results as res (`${res.guid}:${res.indexerId}`)}
-							{@const directHref = res.magnetUrl || res.downloadUrl}
+							{@const directHref = resolveDirectReleaseHref(res.magnetUrl, res.downloadUrl)}
 							<tr class="transition-colors duration-[160ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[#1a1d26]/65">
 								<td class="max-w-[360px] px-4 py-3 align-top">
 									<div class="font-mono font-medium text-[#eef0f4] break-all">

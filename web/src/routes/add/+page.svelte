@@ -32,6 +32,7 @@
 	let movieResults = $state<MovieResource[]>([]);
 	let seriesResults = $state<SeriesResource[]>([]);
 	let searching = $state(false);
+	let debouncePending = $state(false);
 	let searchedOnce = $state(false);
 	let searchError = $state('');
 
@@ -61,49 +62,68 @@
 	let addError = $state('');
 
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+	let lookupSeq = 0;
 
-	onMount(async () => {
+	onMount(() => {
 		const initialType = page.url.searchParams.get('type');
 		if (initialType === 'series' || initialType === 'tv') {
 			mediaMode = 'series';
 		}
 
-		const [mRootsRes, tvRootsRes, mProfsRes, tvProfsRes] = await Promise.allSettled([
-			api.listRootFolders(),
-			sonarrApi.listRootFolders(),
-			api.listQualityProfiles(),
-			sonarrApi.listQualityProfiles()
-		]);
+		void (async () => {
+			const [mRootsRes, tvRootsRes, mProfsRes, tvProfsRes] = await Promise.allSettled([
+				api.listRootFolders(),
+				sonarrApi.listRootFolders(),
+				api.listQualityProfiles(),
+				sonarrApi.listQualityProfiles()
+			]);
 
-		if (mRootsRes.status === 'fulfilled') {
-			movieRootFolders = mRootsRes.value;
-			if (movieRootFolders.length > 0) rootFolderPath = movieRootFolders[0].path;
-		}
-		if (tvRootsRes.status === 'fulfilled') {
-			tvRootFolders = tvRootsRes.value;
-			if (tvRootFolders.length > 0) tvRootFolderPath = tvRootFolders[0].path;
-		}
-		if (mProfsRes.status === 'fulfilled') {
-			movieProfiles = mProfsRes.value;
-			if (movieProfiles.length > 0) qualityProfileId = movieProfiles[0].id;
-		}
-		if (tvProfsRes.status === 'fulfilled' && tvProfsRes.value.length > 0) {
-			tvProfiles = tvProfsRes.value;
-		} else {
-			tvProfiles = movieProfiles;
-		}
-		if (tvProfiles.length > 0) {
-			tvQualityProfileId = tvProfiles[0].id;
-		}
+			if (mRootsRes.status === 'fulfilled') {
+				movieRootFolders = mRootsRes.value;
+				if (movieRootFolders.length > 0) rootFolderPath = movieRootFolders[0].path;
+			}
+			if (tvRootsRes.status === 'fulfilled') {
+				tvRootFolders = tvRootsRes.value;
+				if (tvRootFolders.length > 0) tvRootFolderPath = tvRootFolders[0].path;
+			}
+			if (mProfsRes.status === 'fulfilled') {
+				movieProfiles = mProfsRes.value;
+				if (movieProfiles.length > 0) qualityProfileId = movieProfiles[0].id;
+			}
+			if (tvProfsRes.status === 'fulfilled' && tvProfsRes.value.length > 0) {
+				tvProfiles = tvProfsRes.value;
+			} else {
+				tvProfiles = movieProfiles;
+			}
+			if (tvProfiles.length > 0) {
+				tvQualityProfileId = tvProfiles[0].id;
+			}
+		})();
+
+		return () => {
+			if (debounceTimer) {
+				clearTimeout(debounceTimer);
+				debounceTimer = null;
+			}
+			debouncePending = false;
+			lookupSeq += 1;
+		};
 	});
 
 	function switchMode(next: MediaMode) {
 		if (mediaMode === next) return;
 		mediaMode = next;
+		if (debounceTimer) {
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
+		}
+		debouncePending = false;
+		lookupSeq += 1;
 		searchError = '';
 		if (query.trim()) {
 			void runLookup(query);
 		} else {
+			searching = false;
 			movieResults = [];
 			seriesResults = [];
 			searchedOnce = false;
@@ -111,41 +131,74 @@
 	}
 
 	async function runLookup(term: string) {
+		const seq = ++lookupSeq;
 		const trimmed = term.trim();
 		if (!trimmed) {
+			searching = false;
+			searchError = '';
 			movieResults = [];
 			seriesResults = [];
 			searchedOnce = false;
 			return;
 		}
+		const mode = mediaMode;
 		searching = true;
 		searchError = '';
 		searchedOnce = true;
 		try {
-			if (mediaMode === 'movies') {
-				movieResults = await api.lookupMovies(trimmed);
+			if (mode === 'movies') {
+				const res = await api.lookupMovies(trimmed);
+				if (seq !== lookupSeq) return;
+				movieResults = res;
 			} else {
-				seriesResults = await sonarrApi.lookupSeries(trimmed);
+				const res = await sonarrApi.lookupSeries(trimmed);
+				if (seq !== lookupSeq) return;
+				seriesResults = res;
 			}
 		} catch (err) {
+			if (seq !== lookupSeq) return;
 			searchError = err instanceof ApiError ? err.message : 'Lookup failed';
 			movieResults = [];
 			seriesResults = [];
 		} finally {
-			searching = false;
+			if (seq === lookupSeq) {
+				searching = false;
+			}
 		}
 	}
 
-	function handleInput() {
-		if (debounceTimer) clearTimeout(debounceTimer);
+	function handleInput(e: Event & { currentTarget: HTMLInputElement }) {
+		if (debounceTimer) {
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
+		}
+		lookupSeq += 1;
+		searching = false;
+		const nextQuery = e.currentTarget.value;
+		if (!nextQuery.trim()) {
+			debouncePending = false;
+			searchError = '';
+			movieResults = [];
+			seriesResults = [];
+			searchedOnce = false;
+			return;
+		}
+		searchError = '';
+		debouncePending = true;
 		debounceTimer = setTimeout(() => {
-			void runLookup(query);
+			debounceTimer = null;
+			debouncePending = false;
+			void runLookup(nextQuery);
 		}, 350);
 	}
 
 	function handleSearchSubmit(e: SubmitEvent) {
 		e.preventDefault();
-		if (debounceTimer) clearTimeout(debounceTimer);
+		if (debounceTimer) {
+			clearTimeout(debounceTimer);
+			debounceTimer = null;
+		}
+		debouncePending = false;
 		void runLookup(query);
 	}
 
@@ -305,7 +358,7 @@
 		<div class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-sm text-rose-300">
 			{searchError}
 		</div>
-	{:else if searching}
+	{:else if searching || debouncePending}
 		<div class="grid gap-4 md:grid-cols-2">
 			{#each Array(4) as _, i (i)}
 				<div class="flex animate-pulse gap-4 rounded-xl border border-[#252936] bg-[#13151b] p-4">
