@@ -18,7 +18,10 @@ import (
 const (
 	// TempFileSuffix marks in-progress atomic writes so crashed transfers can be cleaned up safely.
 	TempFileSuffix = ".telecine.tmp"
-	maxTempNameLen = 255
+	// BackupFileSuffix marks recoverable pre-promotion backups during same-path upgrades.
+	// Unlike TempFileSuffix, backups are never deleted by CleanupStaleTempFiles.
+	BackupFileSuffix = ".telecine.bak"
+	maxTempNameLen   = 255
 )
 
 var (
@@ -214,21 +217,22 @@ func isEXDEV(err error) bool {
 // that always ends with TempFileSuffix and never exceeds maxTempNameLen (255) bytes for its
 // basename, avoiding ENAMETOOLONG when dst itself is near the filesystem filename limit.
 func tempPathForDest(dst string) string {
-	return tempPathForDestWithTag(dst, "")
+	return suffixedPathForDest(dst, TempFileSuffix)
 }
 
+// backupPathForDest returns a deterministic recovery backup path in the same directory as dst
+// using BackupFileSuffix so CleanupStaleTempFiles never deletes an interrupted upgrade's original.
 func backupPathForDest(dst string) string {
-	return tempPathForDestWithTag(dst, ".bak")
+	return suffixedPathForDest(dst, BackupFileSuffix)
 }
 
-func tempPathForDestWithTag(dst, tag string) string {
+func suffixedPathForDest(dst, suffix string) string {
 	dir := filepath.Dir(dst)
 	base := filepath.Base(dst)
-	suffix := tag + TempFileSuffix
 	if len(base)+len(suffix) <= maxTempNameLen {
 		return dst + suffix
 	}
-	sum := sha256.Sum256([]byte(base + tag))
+	sum := sha256.Sum256([]byte(base + suffix))
 	hashTag := "." + hex.EncodeToString(sum[:8])
 	budget := maxTempNameLen - len(hashTag) - len(suffix)
 	if budget < 0 {

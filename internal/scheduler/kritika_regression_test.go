@@ -17,10 +17,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
@@ -31,6 +31,7 @@ import (
 
 type slowCountingDownloadClient struct {
 	mockDownloadClient
+	calls       atomic.Int32
 	inFlight    atomic.Int32
 	maxInFlight atomic.Int32
 	delay       time.Duration
@@ -39,6 +40,7 @@ type slowCountingDownloadClient struct {
 }
 
 func (c *slowCountingDownloadClient) GetItems(ctx context.Context) ([]download.DownloadItem, error) {
+	c.calls.Add(1)
 	cur := c.inFlight.Add(1)
 	defer c.inFlight.Add(-1)
 	for {
@@ -150,16 +152,26 @@ func TestPollDownloadClientsSerializedAndLiveRefreshSkipsDiskImport(t *testing.T
 		t.Fatalf("NewService: %v", err)
 	}
 
-	// Part A: Concurrent RefreshMonitoredDownloads calls must be serialized by pollMu.
+	// Part A: Concurrent RefreshMonitoredDownloads calls must be serialized by pollMu
+	// and all three polls must actually execute without error.
 	var wg sync.WaitGroup
-	for range 3 {
+	pollErrs := make([]error, 3)
+	for i := range 3 {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
-			_, _ = svc.RefreshMonitoredDownloads(ctx)
-		}()
+			_, pollErrs[idx] = svc.RefreshMonitoredDownloads(ctx)
+		}(i)
 	}
 	wg.Wait()
+	for i, perr := range pollErrs {
+		if perr != nil {
+			t.Fatalf("poll %d failed: %v", i, perr)
+		}
+	}
+	if got := client.calls.Load(); got != 3 {
+		t.Fatalf("GetItems call count = %d, want 3", got)
+	}
 	if got := client.maxInFlight.Load(); got != 1 {
 		t.Fatalf("max concurrent GetItems in pollDownloadClients = %d, want 1", got)
 	}
@@ -195,20 +207,56 @@ func TestPollDownloadClientsSerializedAndLiveRefreshSkipsDiskImport(t *testing.T
 	client.delay = 0
 	client.enteredCh = make(chan struct{}, 1)
 	client.releaseCh = make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() {
+		releaseOnce.Do(func() { close(client.releaseCh) })
+	}
 	pollDone := make(chan struct{})
+	var pollErr error
 	go func() {
 		defer close(pollDone)
-		_, _ = svc.RefreshMonitoredDownloads(ctx)
+		_, pollErr = svc.RefreshMonitoredDownloads(ctx)
 	}()
-	<-client.enteredCh
+	t.Cleanup(func() {
+		unblock()
+		select {
+		case <-pollDone:
+		case <-time.After(2 * time.Second):
+		}
+	})
 
-	start := time.Now()
-	svc.RefreshActiveDownloadsIfStale(ctx, 0)
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("RefreshActiveDownloadsIfStale blocked for %v while pollMu was held", elapsed)
+	select {
+	case <-client.enteredCh:
+	case <-pollDone:
+		t.Fatalf("full poll exited before entering GetItems (err=%v)", pollErr)
+	case <-time.After(2 * time.Second):
+		unblock()
+		<-pollDone
+		t.Fatalf("timed out waiting for full poll to enter GetItems")
 	}
-	close(client.releaseCh)
-	<-pollDone
+
+	liveDone := make(chan struct{})
+	go func() {
+		defer close(liveDone)
+		svc.RefreshActiveDownloadsIfStale(ctx, 0)
+	}()
+	select {
+	case <-liveDone:
+	case <-time.After(200 * time.Millisecond):
+		unblock()
+		<-pollDone
+		t.Fatalf("RefreshActiveDownloadsIfStale blocked for >200ms while pollMu was held")
+	}
+
+	unblock()
+	select {
+	case <-pollDone:
+		if pollErr != nil {
+			t.Fatalf("full poll failed: %v", pollErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for full poll to complete")
+	}
 
 	// Full poll should now have completed the import.
 	filesAfter, err := st.ReadQueries().ListMovieFilesByMovie(ctx, movieRow.ID)
@@ -245,9 +293,15 @@ func TestIndexerProxyRoutingForMovieRSSSearchAndGrabs(t *testing.T) {
 			w.Header().Set("Content-Type", "application/x-bittorrent")
 			_, _ = w.Write([]byte("d8:announce15:http://test.org4:infod6:lengthi1024e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee"))
 		default:
-			tParam := r.URL.Query().Get("t")
+			q := r.URL.Query()
+			tParam := q.Get("t")
 			w.Header().Set("Content-Type", "application/rss+xml")
-			if tParam == "movie" {
+			if tParam == "tvsearch" {
+				_, _ = io.WriteString(w, buildTorznabFeedXML())
+				return
+			}
+			isTargetedMovieSearch := tParam == "movie" && (q.Get("tmdbid") != "" || q.Get("imdbid") != "" || q.Get("q") != "")
+			if isTargetedMovieSearch {
 				_, _ = io.WriteString(w, buildTorznabFeedXML(
 					torznabItemXML(
 						"Arrival.2016.1080p.WEB-DL.x264-PROXY",
@@ -345,8 +399,14 @@ func TestIndexerProxyRoutingForMovieRSSSearchAndGrabs(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	// 1. Movie RSS sync must route feed fetch + grab payload through proxy.
-	beforeRSS := proxyHits.Load()
+	snapshotProxyPaths := func() []string {
+		proxyPathsMu.Lock()
+		defer proxyPathsMu.Unlock()
+		return append([]string(nil), proxyPaths...)
+	}
+
+	// 1. Movie RSS sync must route untargeted movie feed AND its specific payload through proxy.
+	beforeRSSLen := len(snapshotProxyPaths())
 	rssRes, err := svc.RssSync(ctx)
 	if err != nil {
 		t.Fatalf("RssSync: %v", err)
@@ -354,18 +414,46 @@ func TestIndexerProxyRoutingForMovieRSSSearchAndGrabs(t *testing.T) {
 	if rssRes.Grabbed < 1 {
 		t.Fatalf("expected RssSync to grab release, got %+v", rssRes)
 	}
-	if proxyHits.Load() <= beforeRSS+1 {
-		t.Fatalf("expected RSS feed + download payload routed through proxy, hits delta = %d", proxyHits.Load()-beforeRSS)
+	rssPaths := snapshotProxyPaths()[beforeRSSLen:]
+	var sawMovieRSSFeed, sawMovieRSSPayload bool
+	for _, raw := range rssPaths {
+		u, perr := url.Parse(raw)
+		if perr != nil {
+			continue
+		}
+		q := u.Query()
+		if q.Get("t") == "movie" && q.Get("tmdbid") == "" && q.Get("imdbid") == "" && q.Get("q") == "" {
+			sawMovieRSSFeed = true
+		}
+		if u.Path == "/download/movie-rss.torrent" {
+			sawMovieRSSPayload = true
+		}
+	}
+	if !sawMovieRSSFeed || !sawMovieRSSPayload {
+		t.Fatalf("expected untargeted movie RSS feed and /download/movie-rss.torrent through proxy; got %v", rssPaths)
 	}
 
-	// 2. Movie SearchMovies must route search query through proxy.
-	beforeSearch := proxyHits.Load()
+	// 2. Movie SearchMovies must route the targeted movie query (with tmdbid) through proxy.
+	beforeSearchLen := len(snapshotProxyPaths())
 	_, err = svc.SearchMovies(ctx, []int64{movieRow.ID}, true)
 	if err != nil {
 		t.Fatalf("SearchMovies: %v", err)
 	}
-	if proxyHits.Load() <= beforeSearch {
-		t.Fatalf("expected SearchMovies routed through proxy, hits before=%d after=%d", beforeSearch, proxyHits.Load())
+	searchPaths := snapshotProxyPaths()[beforeSearchLen:]
+	sawTargetedMovieSearch := false
+	for _, raw := range searchPaths {
+		u, perr := url.Parse(raw)
+		if perr != nil {
+			continue
+		}
+		q := u.Query()
+		if q.Get("t") == "movie" && q.Get("tmdbid") == "329865" {
+			sawTargetedMovieSearch = true
+			break
+		}
+	}
+	if !sawTargetedMovieSearch {
+		t.Fatalf("expected SearchMovies targeted t=movie&tmdbid=329865 query routed through proxy; got %v", searchPaths)
 	}
 
 	// 3. Direct GrabRelease must route payload fetch through proxy.
@@ -673,16 +761,8 @@ func TestTVMediaManagementSettingOverridesGlobalForTVImportsAndDecisions(t *test
 	if err != nil {
 		t.Fatalf("stat dst %q: %v", efRows[0].Path, err)
 	}
-	srcSys, ok := srcStat.Sys().(*syscall.Stat_t)
-	if !ok {
-		t.Fatalf("unexpected srcStat.Sys() type %T", srcStat.Sys())
-	}
-	dstSys, ok := dstStat.Sys().(*syscall.Stat_t)
-	if !ok {
-		t.Fatalf("unexpected dstStat.Sys() type %T", dstStat.Sys())
-	}
-	if srcSys.Ino == dstSys.Ino {
-		t.Fatalf("expected copy (distinct inodes) because tv_mediamanagement copyUsingHardlinks=false")
+	if os.SameFile(srcStat, dstStat) {
+		t.Fatalf("expected copy (distinct files) because tv_mediamanagement copyUsingHardlinks=false")
 	}
 	expectedNFO := strings.TrimSuffix(efRows[0].Path, filepath.Ext(efRows[0].Path)) + ".nfo"
 	if _, err := os.Stat(expectedNFO); err != nil {
@@ -726,12 +806,17 @@ func TestTVMediaManagementSettingOverridesGlobalForTVImportsAndDecisions(t *test
 func countFilesRecursive(t *testing.T, dir string) int {
 	t.Helper()
 	count := 0
-	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
+	if err := filepath.WalkDir(dir, func(_ string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() {
 			count++
 		}
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("countFilesRecursive(%q): %v", dir, err)
+	}
 	return count
 }
 
@@ -798,112 +883,12 @@ func TestDownloadedMoviesScanForwardsImportMode(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("expected 1 movie_file imported, got %d (err=%v)", len(files), err)
 	}
+	// Findings 14 & 15 (TestAbortCommandImmediatelyAfterClaimRaceFree and
+	// TestCommandRunnerExecutesQueuedCommandsConcurrently) live in commands_internal_test.go
+	// with deterministic worker/claim synchronization barriers.
 }
 
-// Finding 14: Close race between claimNextCommand and r.active registration in AbortCommand.
-func TestAbortCommandImmediatelyAfterClaimRaceFree(t *testing.T) {
-	ctx := context.Background()
-	st := openTestStore(t, t.TempDir())
-	runner := scheduler.NewCommandRunner(st, scheduler.NewEventBus(), scheduler.WithWorkerCount(2))
-
-	runner.RegisterHandler("SlowAbortable", func(hCtx context.Context, _ domain.Command) (string, error) {
-		select {
-		case <-hCtx.Done():
-			return "", hCtx.Err()
-		case <-time.After(3 * time.Second):
-			return "finished", nil
-		}
-	})
-
-	if err := runner.Start(ctx); err != nil {
-		t.Fatalf("runner.Start: %v", err)
-	}
-	defer runner.Stop()
-
-	for i := range 15 {
-		cmd, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
-			Name:             "SlowAbortable",
-			DeduplicationKey: fmt.Sprintf("abort-race-%d", i),
-			Trigger:          domain.CommandTriggerManual,
-		})
-		if err != nil {
-			t.Fatalf("iter %d EnqueueCommand: %v", i, err)
-		}
-		aborted, err := runner.AbortCommand(ctx, cmd.ID)
-		if err != nil {
-			t.Fatalf("iter %d AbortCommand: %v", i, err)
-		}
-		if aborted.Status != domain.CommandStatusAborted {
-			t.Fatalf("iter %d AbortCommand returned status %q, want aborted", i, aborted.Status)
-		}
-	}
-}
-
-// Finding 15: Cascade worker wakeups after claiming a command so workers run concurrently.
-func TestCommandRunnerExecutesQueuedCommandsConcurrently(t *testing.T) {
-	ctx := context.Background()
-	st := openTestStore(t, t.TempDir())
-	runner := scheduler.NewCommandRunner(st, scheduler.NewEventBus(), scheduler.WithWorkerCount(2))
-
-	entered := make(chan struct{}, 2)
-	release := make(chan struct{})
-	var bothEntered atomic.Bool
-
-	runner.RegisterHandler("BarrierCmd", func(hCtx context.Context, _ domain.Command) (string, error) {
-		entered <- struct{}{}
-		select {
-		case <-release:
-			return "ok", nil
-		case <-hCtx.Done():
-			return "", hCtx.Err()
-		}
-	})
-
-	if err := runner.Start(ctx); err != nil {
-		t.Fatalf("runner.Start: %v", err)
-	}
-	defer runner.Stop()
-
-	// Allow workers to settle onto wakeCh before enqueueing two commands back-to-back.
-	time.Sleep(25 * time.Millisecond)
-
-	cmd1, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
-		Name:             "BarrierCmd",
-		DeduplicationKey: "conc-1",
-		Trigger:          domain.CommandTriggerManual,
-	})
-	if err != nil {
-		t.Fatalf("enqueue cmd1: %v", err)
-	}
-	cmd2, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
-		Name:             "BarrierCmd",
-		DeduplicationKey: "conc-2",
-		Trigger:          domain.CommandTriggerManual,
-	})
-	if err != nil {
-		t.Fatalf("enqueue cmd2: %v", err)
-	}
-
-	deadline := time.After(2 * time.Second)
-	for range 2 {
-		select {
-		case <-entered:
-		case <-deadline:
-			close(release)
-			t.Fatalf("expected 2 workers to run concurrently, but timed out waiting for second worker")
-		}
-	}
-	bothEntered.Store(true)
-	close(release)
-
-	d1 := waitCommandTerminal(t, runner, cmd1.ID)
-	d2 := waitCommandTerminal(t, runner, cmd2.ID)
-	if !bothEntered.Load() || d1.Status != domain.CommandStatusCompleted || d2.Status != domain.CommandStatusCompleted {
-		t.Fatalf("unexpected statuses: d1=%q d2=%q", d1.Status, d2.Status)
-	}
-}
-
-// Finding 17: Service.Stop cancels and waits for detached post-import subtitle goroutines.
+// Finding 17: Service.Stop cancels (context.Canceled, not timeout) and waits for detached post-import callbacks.
 func TestServiceStopCancelsAndWaitsForPostImportCallbacks(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -924,7 +909,7 @@ func TestServiceStopCancelsAndWaitsForPostImportCallbacks(t *testing.T) {
 	seedFakeVideoFile(t, srcFile, "movie-stop-bytes", now.Add(-2*time.Minute))
 
 	started := make(chan struct{})
-	var canceled atomic.Bool
+	cbErrCh := make(chan error, 1)
 	var finished atomic.Bool
 
 	svc, err := scheduler.NewService(
@@ -940,7 +925,7 @@ func TestServiceStopCancelsAndWaitsForPostImportCallbacks(t *testing.T) {
 		scheduler.WithOnMovieImported(func(cbCtx context.Context, _ int64) {
 			close(started)
 			<-cbCtx.Done()
-			canceled.Store(true)
+			cbErrCh <- cbCtx.Err()
 			time.Sleep(20 * time.Millisecond)
 			finished.Store(true)
 		}),
@@ -959,9 +944,27 @@ func TestServiceStopCancelsAndWaitsForPostImportCallbacks(t *testing.T) {
 		t.Fatalf("timed out waiting for post-import callback to start")
 	}
 
-	svc.Stop()
-	if !canceled.Load() || !finished.Load() {
-		t.Fatalf("expected Stop() to cancel and wait for callback: canceled=%v finished=%v", canceled.Load(), finished.Load())
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		svc.Stop()
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("svc.Stop() did not cancel and finish callback within 1s")
+	}
+
+	select {
+	case cbErr := <-cbErrCh:
+		if !errors.Is(cbErr, context.Canceled) {
+			t.Fatalf("callback ctx.Err() = %v, want context.Canceled (not timeout)", cbErr)
+		}
+	default:
+		t.Fatalf("expected callback to observe cancellation error")
+	}
+	if !finished.Load() {
+		t.Fatalf("expected Stop() to wait for callback completion")
 	}
 }
 
@@ -1148,5 +1151,739 @@ func TestTrackedDownloadStatusMessagesDoNotAccumulateAcrossPolls(t *testing.T) {
 		if len(td.StatusMessages) != 1 {
 			t.Fatalf("download %q accumulated %d status messages across 5 polls, want 1: %+v", td.ID, len(td.StatusMessages), td.StatusMessages)
 		}
+	}
+}
+
+// Round-2 P1 #10: Conflicting import modes for the same active DownloadedMoviesScan return ErrCommandConflict.
+func TestDownloadedMoviesScanDeduplicationRejectsConflictingImportModes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t, t.TempDir())
+	runner := scheduler.NewCommandRunner(st, scheduler.NewEventBus(), scheduler.WithWorkerCount(1))
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	runner.RegisterHandler(scheduler.CommandDownloadedMoviesScan, func(hCtx context.Context, _ domain.Command) (string, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return "ok", nil
+		case <-hCtx.Done():
+			return "", hCtx.Err()
+		}
+	})
+	if err := runner.Start(ctx); err != nil {
+		t.Fatalf("runner.Start: %v", err)
+	}
+	defer runner.Stop()
+	defer close(release)
+
+	first, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
+		Name: scheduler.CommandDownloadedMoviesScan,
+		Body: scheduler.DownloadedMoviesScanBody{
+			Path:             "/downloads/Arrival.2016.mkv",
+			DownloadClientID: 1,
+			ImportMode:       "move",
+		},
+		Trigger: domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("enqueue move scan: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for move scan to start")
+	}
+
+	// Same normalized mode deduplicates to the active command.
+	sameMode, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
+		Name: scheduler.CommandDownloadedMoviesScan,
+		Body: scheduler.DownloadedMoviesScanBody{
+			Path:             "/downloads/Arrival.2016.mkv",
+			DownloadClientID: 1,
+			ImportMode:       "MOVE",
+		},
+		Trigger: domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("same-mode dedup failed: %v", err)
+	}
+	if sameMode.ID != first.ID {
+		t.Fatalf("same-mode enqueue returned ID %d, want deduped %d", sameMode.ID, first.ID)
+	}
+
+	// Conflicting mode ("copy" while "move" is active) must return ErrCommandConflict.
+	if _, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
+		Name: scheduler.CommandDownloadedMoviesScan,
+		Body: scheduler.DownloadedMoviesScanBody{
+			Path:             "/downloads/Arrival.2016.mkv",
+			DownloadClientID: 1,
+			ImportMode:       "copy",
+		},
+		Trigger: domain.CommandTriggerManual,
+	}); !errors.Is(err, scheduler.ErrCommandConflict) {
+		t.Fatalf("conflicting copy enqueue error = %v, want ErrCommandConflict", err)
+	}
+}
+
+// Round-2 P1 #12: Retain alternate indexers with same infohash/GUID until movie grab succeeds.
+func TestMovieRSSAndSearchFallbackToAlternateIndexerOnGrabFailure(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := openTestStore(t, tmp)
+	_, movieRow := seedTestProfileAndMovie(t, st, rootDir, "Arrival", 2016, 329865, "tt2543164")
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	sharedHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	var primaryURL, backupURL string
+	var primaryDownloads, backupDownloads atomic.Int32
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			primaryDownloads.Add(1)
+			http.Error(w, "download broken", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, buildTorznabFeedXML(
+			torznabItemXML(
+				"Arrival.2016.1080p.WEB-DL.x264-SHARED",
+				"guid-shared-1",
+				primaryURL+"/download/fail.torrent",
+				2<<30,
+				sharedHash,
+				329865,
+				50,
+			),
+		))
+	}))
+	defer primarySrv.Close()
+	primaryURL = primarySrv.URL
+
+	backupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			backupDownloads.Add(1)
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			_, _ = w.Write([]byte("d8:announce15:http://test.org4:infod6:lengthi1024e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, buildTorznabFeedXML(
+			torznabItemXML(
+				"Arrival.2016.1080p.WEB-DL.x264-SHARED",
+				"guid-shared-1",
+				backupURL+"/download/ok.torrent",
+				2<<30,
+				sharedHash,
+				329865,
+				20,
+			),
+		))
+	}))
+	defer backupSrv.Close()
+	backupURL = backupSrv.URL
+
+	// Primary has higher priority (lower number) and more seeders, so Hub prefers it first.
+	seedTorznabIndexer(t, st, "primary-failing", primaryURL, 1)
+	seedTorznabIndexer(t, st, "backup-working", backupURL, 50)
+
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	rssRes, err := svc.RssSync(ctx)
+	if err != nil {
+		t.Fatalf("RssSync: %v", err)
+	}
+	if rssRes.Grabbed != 1 {
+		t.Fatalf("RssSync Grabbed = %d, want 1 via backup indexer (errors=%v)", rssRes.Grabbed, rssRes.GrabErrors)
+	}
+	if primaryDownloads.Load() < 1 || backupDownloads.Load() != 1 {
+		t.Fatalf("RssSync downloads primary=%d backup=%d, want >=1 and 1", primaryDownloads.Load(), backupDownloads.Load())
+	}
+
+	// Clear tracked queue and verify SearchMovies also falls back to backup indexer.
+	svc2, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService 2: %v", err)
+	}
+	grabbed, err := svc2.SearchMovies(ctx, []int64{movieRow.ID}, true)
+	if err != nil {
+		t.Fatalf("SearchMovies: %v", err)
+	}
+	if grabbed != 1 {
+		t.Fatalf("SearchMovies grabbed = %d, want 1 via backup indexer", grabbed)
+	}
+	if backupDownloads.Load() != 2 {
+		t.Fatalf("expected backup download count = 2 after SearchMovies, got %d", backupDownloads.Load())
+	}
+}
+
+// Round-2 P1 #13 & #16: Fail closed when indexer proxy lookup fails in SearchMovies, GrabRelease,
+// and GrabEpisodeRelease (while synthetic grabs without known indexer ID stay independent).
+func TestMalformedIndexerProxyFailsClosedForMovieAndTVOperations(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	movieRoot := filepath.Join(tmp, "movies")
+	tvRoot := filepath.Join(tmp, "tv")
+	for _, d := range []string{movieRoot, tvRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := openTestStore(t, tmp)
+	_, movieRow := seedTestProfileAndMovie(t, st, movieRoot, "Arrival", 2016, 329865, "tt2543164")
+	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	var directHits atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		directHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	idxID := seedTorznabIndexer(t, st, "real-indexer", backend.URL, 25)
+	// Insert malformed proxy settings JSON so loadIndexerProxies fails.
+	if _, err := st.WriteQueries().CreateIndexerProxy(ctx, sqlc.CreateIndexerProxyParams{
+		Kind:         string(domain.IndexerProxyKindHTTP),
+		Name:         "corrupt-proxy",
+		SettingsJson: `{not-valid-json`,
+		TagsJson:     "[]",
+	}); err != nil {
+		t.Fatalf("CreateIndexerProxy: %v", err)
+	}
+
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	if _, err := svc.SearchMovies(ctx, []int64{movieRow.ID}, true); err == nil {
+		t.Fatalf("SearchMovies expected error on malformed proxy row")
+	}
+	if _, err := svc.GrabRelease(ctx, domain.Movie{ID: movieRow.ID, Title: movieRow.Title, Year: int(movieRow.Year)}, domain.ReleaseInfo{
+		IndexerID:   idxID,
+		Indexer:     "real-indexer",
+		Title:       "Arrival.2016.1080p.WEB-DL-PROXYFAIL",
+		DownloadURL: backend.URL + "/download/m.torrent",
+		Protocol:    domain.ProtocolTorrent,
+	}); err == nil {
+		t.Fatalf("GrabRelease expected error on malformed proxy row for known indexer")
+	}
+	if _, err := svc.GrabEpisodeRelease(
+		ctx,
+		domain.Series{ID: seriesRow.ID, Title: seriesRow.Title, Year: int(seriesRow.Year)},
+		[]domain.Episode{{ID: epRows[0].ID, SeriesID: seriesRow.ID, SeasonNumber: 1, EpisodeNumber: 1}},
+		domain.ReleaseInfo{
+			IndexerID:   idxID,
+			Indexer:     "real-indexer",
+			Title:       "Severance.S01E01.1080p.WEB-DL-PROXYFAIL",
+			DownloadURL: backend.URL + "/download/tv.torrent",
+			Protocol:    domain.ProtocolTorrent,
+		},
+	); err == nil {
+		t.Fatalf("GrabEpisodeRelease expected error on malformed proxy row for known indexer")
+	}
+	if directHits.Load() != 0 {
+		t.Fatalf("expected 0 direct backend requests when proxy lookup failed, got %d", directHits.Load())
+	}
+
+	// Synthetic grabs (unknown IndexerID=0 with magnetUrl) remain independent of proxy lookup.
+	if _, err := svc.GrabRelease(ctx, domain.Movie{ID: movieRow.ID, Title: movieRow.Title, Year: int(movieRow.Year)}, domain.ReleaseInfo{
+		Title:     "Arrival.2016.1080p.WEB-DL-SYNTH",
+		MagnetURL: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Protocol:  domain.ProtocolTorrent,
+	}); err != nil {
+		t.Fatalf("synthetic GrabRelease failed: %v", err)
+	}
+	if _, err := svc.GrabEpisodeRelease(
+		ctx,
+		domain.Series{ID: seriesRow.ID, Title: seriesRow.Title, Year: int(seriesRow.Year)},
+		[]domain.Episode{{ID: epRows[0].ID, SeriesID: seriesRow.ID, SeasonNumber: 1, EpisodeNumber: 1}},
+		domain.ReleaseInfo{
+			Title:     "Severance.S01E01.1080p.WEB-DL-SYNTH",
+			MagnetURL: "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc",
+			Protocol:  domain.ProtocolTorrent,
+		},
+	); err != nil {
+		t.Fatalf("synthetic GrabEpisodeRelease failed: %v", err)
+	}
+}
+
+// Round-2 P1 #14: Explicitly empty TV recycleBin disables recycling even when global recycleBin is set.
+func TestTVRecycleBinExplicitEmptyOverridesGlobalWhileAbsentInheritsGlobal(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot := filepath.Join(tmp, "tv")
+	dlDir := filepath.Join(tmp, "downloads")
+	globalRecycle := filepath.Join(tmp, "global-recycle")
+	for _, d := range []string{tvRoot, dlDir, globalRecycle} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := openTestStore(t, tmp)
+	seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339)
+
+	globalMM, _ := json.Marshal(map[string]any{"recycleBin": globalRecycle})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "mediamanagement",
+		ValueJson: string(globalMM),
+		UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store:               st,
+		Prober:              &stubSchedulerProber{},
+		AllowedDownloadDirs: []string{dlDir},
+		RootFolders:         []string{tvRoot},
+		ReadinessAge:        5 * time.Second,
+		SampleMinDuration:   1 * time.Second,
+		Clock:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Absent recycleBin in tv_mediamanagement inherits globalRecycle.
+	tvAbsent, _ := json.Marshal(map[string]any{"copyUsingHardlinks": false})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "tv_mediamanagement",
+		ValueJson: string(tvAbsent),
+		UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ep1V1 := filepath.Join(dlDir, "Severance.S01E01.720p.WEB-DL.x264-V1.mkv")
+	ep1V2 := filepath.Join(dlDir, "Severance.S01E01.1080p.BluRay.x264-V2.mkv")
+	seedFakeVideoFile(t, ep1V1, "v1", now.Add(-2*time.Minute))
+	seedFakeVideoFile(t, ep1V2, "v2", now.Add(-2*time.Minute))
+	if _, err := svc.DownloadedEpisodesScan(ctx, ep1V1, 0); err != nil {
+		t.Fatalf("import ep1V1: %v", err)
+	}
+	if _, err := svc.DownloadedEpisodesScan(ctx, ep1V2, 0); err != nil {
+		t.Fatalf("upgrade ep1V2: %v", err)
+	}
+	if got := countFilesRecursive(t, globalRecycle); got != 1 {
+		t.Fatalf("absent tv recycleBin should inherit globalRecycle: got %d recycled files, want 1", got)
+	}
+
+	// 2. Explicit empty recycleBin "" in tv_mediamanagement disables recycling.
+	tvEmpty, _ := json.Marshal(map[string]any{"recycleBin": ""})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "tv_mediamanagement",
+		ValueJson: string(tvEmpty),
+		UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ep2V1 := filepath.Join(dlDir, "Severance.S01E02.720p.WEB-DL.x264-V1.mkv")
+	ep2V2 := filepath.Join(dlDir, "Severance.S01E02.1080p.BluRay.x264-V2.mkv")
+	seedFakeVideoFile(t, ep2V1, "e2v1", now.Add(-2*time.Minute))
+	seedFakeVideoFile(t, ep2V2, "e2v2", now.Add(-2*time.Minute))
+	if _, err := svc.DownloadedEpisodesScan(ctx, ep2V1, 0); err != nil {
+		t.Fatalf("import ep2V1: %v", err)
+	}
+	if _, err := svc.DownloadedEpisodesScan(ctx, ep2V2, 0); err != nil {
+		t.Fatalf("upgrade ep2V2: %v", err)
+	}
+	if got := countFilesRecursive(t, globalRecycle); got != 1 {
+		t.Fatalf("explicit empty tv recycleBin should disable recycling: globalRecycle count = %d, want 1", got)
+	}
+}
+
+// Round-2 P1 #15: Repeated message-less warnings retain warning severity across polls.
+func TestRepeatedMessagelessClientWarningRetainsWarningStatus(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := openTestStore(t, tmp)
+	seedTestProfileAndMovie(t, st, rootDir, "Arrival", 2016, 329865, "tt2543164")
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+	dlClient.setItems(download.DownloadItem{
+		DownloadID: "WARN-EMPTY-MSG",
+		Title:      "Arrival.2016.1080p.WEB-DL.x264-EMPTYWARN",
+		Protocol:   domain.ProtocolTorrent,
+		Status:     download.ItemStatusWarning,
+		Message:    "",
+		TotalSize:  1000,
+	})
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+		RootFolders: []string{rootDir},
+		Clock:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for poll := 1; poll <= 2; poll++ {
+		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+			t.Fatalf("poll %d: %v", poll, err)
+		}
+		tracked := svc.TrackedDownloads()
+		if len(tracked) != 1 {
+			t.Fatalf("poll %d tracked len = %d, want 1", poll, len(tracked))
+		}
+		if tracked[0].State != domain.TrackedDownloadStateImportBlocked {
+			t.Fatalf("poll %d state = %q, want import_blocked", poll, tracked[0].State)
+		}
+		if tracked[0].Status != domain.TrackedDownloadStatusWarning {
+			t.Fatalf("poll %d status = %q, want warning", poll, tracked[0].Status)
+		}
+	}
+}
+
+// Round-2 P1 #17 & #19:
+//   - Misleading download client title (1080p BluRay) whose actual episode filename is 720p WEB-DL
+//     must be rejected against existing 1080p BluRay before transfer.
+//   - Ordinary multi-episode file (S01E01E02) under seasonPackUpgrade=any must NOT replace
+//     higher-quality E01 even when E02 is missing.
+func TestTVExternalUpgradeEvaluatesActualEpisodeFilesAndRejectsMultiEpisodePackException(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot := filepath.Join(tmp, "tv")
+	dlDir := filepath.Join(tmp, "downloads")
+	for _, d := range []string{tvRoot, dlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := openTestStore(t, tmp)
+	_, seriesRow, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 3)
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339)
+	tvMM, _ := json.Marshal(map[string]any{"seasonPackUpgrade": "any"})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "tv_mediamanagement",
+		ValueJson: string(tvMM),
+		UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+		Prober:              &stubSchedulerProber{},
+		AllowedDownloadDirs: []string{dlDir},
+		RootFolders:         []string{tvRoot},
+		ReadinessAge:        5 * time.Second,
+		SampleMinDuration:   1 * time.Second,
+		Clock:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed E01 with 1080p BluRay. E02 remains missing.
+	ep1High := filepath.Join(dlDir, "Severance.S01E01.1080p.BluRay.x264-HIGH.mkv")
+	seedFakeVideoFile(t, ep1High, "ep1-bluray", now.Add(-2*time.Minute))
+	if _, err := svc.DownloadedEpisodesScan(ctx, ep1High, 0); err != nil {
+		t.Fatalf("seed ep1High: %v", err)
+	}
+
+	// Case 1 (#17): Client title claims 1080p BluRay, actual filename is 720p WEB-DL.
+	misleadingDir := filepath.Join(dlDir, "Severance.S01E01.1080p.BluRay.x264-FAKE")
+	actualLowFile := filepath.Join(misleadingDir, "Severance.S01E01.720p.WEB-DL.x264-ACTUAL.mkv")
+	seedFakeVideoFile(t, actualLowFile, "actual-720p", now.Add(-2*time.Minute))
+
+	// Case 2 (#19): Double episode S01E01E02 (not FullSeason) in 720p WEB-DL while E02 is missing.
+	doubleEpFile := filepath.Join(dlDir, "Severance.S01E01E02.720p.WEB-DL.x264-DBL.mkv")
+	seedFakeVideoFile(t, doubleEpFile, "double-720p", now.Add(-2*time.Minute))
+
+	dlClient.setItems(
+		download.DownloadItem{
+			DownloadID: "TV-MISLEADING-1",
+			Title:      "Severance.S01E01.1080p.BluRay.x264-FAKE",
+			Category:   "tv",
+			Protocol:   domain.ProtocolTorrent,
+			Status:     download.ItemStatusCompleted,
+			TotalSize:  1500,
+			OutputPath: misleadingDir,
+		},
+		download.DownloadItem{
+			DownloadID: "TV-DOUBLE-EP-2",
+			Title:      "Severance.S01E01E02.720p.WEB-DL.x264-DBL",
+			Category:   "tv",
+			Protocol:   domain.ProtocolTorrent,
+			Status:     download.ItemStatusCompleted,
+			TotalSize:  1500,
+			OutputPath: doubleEpFile,
+		},
+	)
+
+	pollRes, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		t.Fatalf("RefreshMonitoredDownloads: %v", err)
+	}
+	if pollRes.Imported != 0 || pollRes.Blocked != 2 {
+		t.Fatalf("pollRes = %+v, want Imported=0 Blocked=2", pollRes)
+	}
+
+	efRows, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(efRows) != 1 || !strings.Contains(efRows[0].QualityJson, "Bluray-1080p") {
+		t.Fatalf("expected original Bluray-1080p untouched, got %+v", efRows)
+	}
+}
+
+// Round-2 P1 #18: Partial failure in a multi-file pack refreshes tvState so a subsequent lower-quality
+// completion in the same poll cycle cannot downgrade the already-committed episode.
+func TestTVPartialPackImportErrorRefreshesStateBeforeLaterPollItem(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot := filepath.Join(tmp, "tv")
+	dlDir := filepath.Join(tmp, "downloads")
+	for _, d := range []string{tvRoot, dlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := openTestStore(t, tmp)
+	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	packDir := filepath.Join(dlDir, "Severance.S01.1080p.BluRay-PARTIAL")
+	ep1High := filepath.Join(packDir, "Severance.S01E01.1080p.BluRay.x264-HIGH.mkv")
+	ep2High := filepath.Join(packDir, "Severance.S01E02.1080p.BluRay.x264-HIGH.mkv")
+	seedFakeVideoFile(t, ep1High, "ep1-bluray", now.Add(-2*time.Minute))
+	seedFakeVideoFile(t, ep2High, "ep2-bluray", now.Add(-2*time.Minute))
+
+	ep1Low := filepath.Join(dlDir, "Severance.S01E01.720p.WEB-DL.x264-LOW.mkv")
+	seedFakeVideoFile(t, ep1Low, "ep1-720p", now.Add(-2*time.Minute))
+
+	// Fail DB history insert ONLY on ep2 so ep1 commits and then the pack returns an error.
+	if _, err := st.WriterDB().ExecContext(ctx, fmt.Sprintf(`
+		CREATE TRIGGER fail_ep2_partial_poll BEFORE INSERT ON history
+		WHEN NEW.episode_id = %d
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated ep2 failure');
+		END;
+	`, epRows[1].ID)); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+	dlClient.setItems(
+		download.DownloadItem{
+			DownloadID: "TV-PARTIAL-PACK",
+			Title:      "Severance.S01.1080p.BluRay-PARTIAL",
+			Category:   "tv",
+			Protocol:   domain.ProtocolTorrent,
+			Status:     download.ItemStatusCompleted,
+			TotalSize:  4000,
+			OutputPath: packDir,
+		},
+		download.DownloadItem{
+			DownloadID: "TV-LOWER-AFTER-PARTIAL",
+			Title:      "Severance.S01E01.720p.WEB-DL.x264-LOW",
+			Category:   "tv",
+			Protocol:   domain.ProtocolTorrent,
+			Status:     download.ItemStatusCompleted,
+			TotalSize:  1000,
+			OutputPath: ep1Low,
+		},
+	)
+
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+		Prober:              &stubSchedulerProber{},
+		AllowedDownloadDirs: []string{dlDir},
+		RootFolders:         []string{tvRoot},
+		ReadinessAge:        5 * time.Second,
+		SampleMinDuration:   1 * time.Second,
+		Clock:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pollRes, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		t.Fatalf("RefreshMonitoredDownloads: %v", err)
+	}
+	if pollRes.Imported != 0 || pollRes.Blocked != 2 {
+		t.Fatalf("pollRes = %+v, want Imported=0 Blocked=2", pollRes)
+	}
+
+	// E01 must retain its committed Bluray-1080p file and NOT be downgraded by item 2.
+	efRows, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(efRows) != 1 || !strings.Contains(efRows[0].QualityJson, "Bluray-1080p") {
+		t.Fatalf("expected committed Bluray-1080p preserved, got %+v", efRows)
+	}
+	foundNotUpgrade := false
+	for _, q := range svc.ListTVQueue() {
+		if q.ID == "TV-LOWER-AFTER-PARTIAL" && len(q.StatusMessages) > 0 && q.StatusMessages[0].Title == "Not an upgrade" {
+			foundNotUpgrade = true
+		}
+	}
+	if !foundNotUpgrade {
+		t.Fatalf("expected TV-LOWER-AFTER-PARTIAL blocked with 'Not an upgrade', queue=%+v", svc.ListTVQueue())
+	}
+}
+
+// Round-2 P1 #20: Wire per-series free space into TV scheduler evaluation and honor explicit zero reserve.
+func TestTVFreeSpaceLimitRejectsInsufficientSpaceAndHonorsZeroReserve(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot := filepath.Join(tmp, "tv")
+	if err := os.MkdirAll(tvRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := openTestStore(t, tmp)
+	_, seriesRow, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339)
+
+	const releaseSize = int64(50 * 1024 * 1024) // 50 MiB
+	var backendURL string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			_, _ = w.Write([]byte("d8:announce15:http://test.org4:infod6:lengthi1024e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+<item>
+  <title>Severance.S01E01.1080p.WEB-DL.x264-SPACE</title>
+  <guid>guid-space-1</guid>
+  <enclosure url="%s/download/space.torrent" length="%d" type="application/x-bittorrent"/>
+  <torznab:attr name="tvdbid" value="371980"/>
+  <torznab:attr name="season" value="1"/>
+  <torznab:attr name="episode" value="1"/>
+  <torznab:attr name="seeders" value="25"/>
+  <torznab:attr name="infohash" value="dddddddddddddddddddddddddddddddddddddddd"/>
+</item>
+</channel></rss>`, backendURL, releaseSize))
+	}))
+	defer backend.Close()
+	backendURL = backend.URL
+	seedTorznabIndexer(t, st, "space-idx", backendURL, 25)
+
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+
+	// 1. Available space (10 MiB) < release size (50 MiB): must be rejected by EpisodeFreeSpaceSpecification.
+	var availBytes atomic.Int64
+	availBytes.Store(10 * 1024 * 1024)
+	svc, err := scheduler.NewService(
+		scheduler.ServiceConfig{
+			Store: st,
+			DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+				return dlClient, nil
+			},
+			RootFolders: []string{tvRoot},
+			Clock:       func() time.Time { return now },
+		},
+		scheduler.WithFreeSpaceProvider(func(_ string) (int64, error) {
+			return availBytes.Load(), nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	grabbed, err := svc.SearchSeries(ctx, seriesRow.ID, true)
+	if err != nil {
+		t.Fatalf("SearchSeries low space: %v", err)
+	}
+	if grabbed != 0 {
+		t.Fatalf("expected 0 grabs when available space (10 MiB) < release size (50 MiB), got %d", grabbed)
+	}
+
+	// 2. Explicit zero reserve (minimumFreeSpaceWhenImporting=0) with 60 MiB available (< default 100 MiB reserve)
+	// must approve the 50 MiB release because remaining (10 MiB) >= 0.
+	tvZeroReserve, _ := json.Marshal(map[string]any{
+		"skipFreeSpaceCheckWhenImporting": false,
+		"minimumFreeSpaceWhenImporting":   0,
+	})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "tv_mediamanagement",
+		ValueJson: string(tvZeroReserve),
+		UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	availBytes.Store(60 * 1024 * 1024)
+
+	grabbedZero, err := svc.SearchSeries(ctx, seriesRow.ID, true)
+	if err != nil {
+		t.Fatalf("SearchSeries zero reserve: %v", err)
+	}
+	if grabbedZero != 1 {
+		t.Fatalf("expected 1 grab with explicit zero reserve and 60 MiB free for 50 MiB release, got %d (reason=%s)", grabbedZero, decision.RejectionMinimumFreeSpace)
 	}
 }

@@ -1197,12 +1197,10 @@ func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain
 	}
 
 	if _, statErr := os.Lstat(series.Path); errors.Is(statErr, os.ErrNotExist) {
-		for _, root := range candidateRoots {
-			if validateContainedLexical(root, series.Path) == nil {
-				return nil
-			}
+		if err := validateMoviePathInRoots(candidateRoots, series.Path); err != nil {
+			return err
 		}
-		return fmt.Errorf("%w: series path %q is outside allowed root folders", importer.ErrPathOutsideAllowedRoot, series.Path)
+		return nil
 	}
 
 	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(candidateRoots, series.Path)
@@ -1211,6 +1209,9 @@ func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain
 	}
 	if resolvedTarget == matchedBase {
 		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
+	}
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, candidateRoots); err != nil {
+		return err
 	}
 	return os.RemoveAll(resolvedTarget)
 }

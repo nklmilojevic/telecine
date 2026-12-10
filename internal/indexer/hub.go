@@ -100,9 +100,10 @@ type IndexerErrorDetail struct {
 
 // HubSearchResult aggregates deduplicated releases and partial per-indexer errors.
 type HubSearchResult struct {
-	Releases []domain.ReleaseInfo `json:"releases"`
-	Parsed   []ParsedRelease      `json:"parsed,omitempty"`
-	Errors   []IndexerErrorDetail `json:"errors,omitempty"`
+	Releases  []domain.ReleaseInfo `json:"releases"`
+	Parsed    []ParsedRelease      `json:"parsed,omitempty"`
+	AllParsed []ParsedRelease      `json:"-"`
+	Errors    []IndexerErrorDetail `json:"errors,omitempty"`
 }
 
 // Hub coordinates parallel multi-indexer search, backoff, proxy selection, deduplication, and stats telemetry.
@@ -510,15 +511,17 @@ func (h *Hub) fanOut(
 
 	wg.Wait()
 
+	sortedAll := sortParsedReleases(allParsed)
 	deduped := deduplicateAndSortReleases(allParsed)
 	sort.Slice(allErrors, func(i, j int) bool {
 		return allErrors[i].IndexerID < allErrors[j].IndexerID
 	})
 
 	return HubSearchResult{
-		Releases: extractReleases(deduped),
-		Parsed:   deduped,
-		Errors:   allErrors,
+		Releases:  extractReleases(deduped),
+		Parsed:    deduped,
+		AllParsed: sortedAll,
+		Errors:    allErrors,
 	}
 }
 
@@ -640,8 +643,17 @@ func deduplicateAndSortReleases(items []ParsedRelease) []ParsedRelease {
 		}
 	}
 
-	sort.SliceStable(deduped, func(i, j int) bool {
-		a, b := deduped[i].Release, deduped[j].Release
+	return sortParsedReleases(deduped)
+}
+
+func sortParsedReleases(items []ParsedRelease) []ParsedRelease {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]ParsedRelease, len(items))
+	copy(out, items)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i].Release, out[j].Release
 		sa, sb := effectiveSeeders(a.Seeders), effectiveSeeders(b.Seeders)
 		if sa != sb {
 			return sa > sb
@@ -657,8 +669,7 @@ func deduplicateAndSortReleases(items []ParsedRelease) []ParsedRelease {
 		}
 		return a.Title < b.Title
 	})
-
-	return deduped
+	return out
 }
 
 func isBetterRelease(cand, cur domain.ReleaseInfo) bool {

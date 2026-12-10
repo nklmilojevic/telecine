@@ -297,6 +297,26 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return &ImportResult{TrackedDownload: td}, fmt.Errorf("list existing movie files: %w", err)
 	}
 
+	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
+	// before checking SameFile or staging a new upgrade.
+	for _, row := range existingRows {
+		rowPath := strings.TrimSpace(row.Path)
+		if rowPath == "" && row.RelativePath != "" {
+			rowPath = filepath.Join(movieDir, filepath.FromSlash(row.RelativePath))
+		}
+		if rowPath == "" {
+			continue
+		}
+		resolvedOld, cerr := EnsureContained(matchedRoot, rowPath)
+		if cerr != nil {
+			continue
+		}
+		if rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.Size, matchedRoot); rerr != nil {
+			imp.failTrackedDownload(td, now, "Backup reconciliation failed", rerr.Error())
+			return &ImportResult{TrackedDownload: td}, rerr
+		}
+	}
+
 	// Same-inode idempotency: if dest already shares inode + size with source and DB already has it, converge cleanly.
 	sameInode, sameErr := SameFile(primary.Path, destPath)
 	if sameErr != nil {
@@ -359,7 +379,16 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 
 		if _, statErr := os.Stat(destPath); statErr == nil {
 			candBackup := backupPathForDest(destPath)
-			_ = os.Remove(candBackup)
+			if _, berr := os.Lstat(candBackup); berr == nil {
+				_ = os.Remove(stagedTmp)
+				err := fmt.Errorf("refusing to overwrite existing recovery backup %q for %q", candBackup, destPath)
+				imp.failTrackedDownload(td, now, "Backup replaced file failed", err.Error())
+				return &ImportResult{TrackedDownload: td}, err
+			} else if !errors.Is(berr, os.ErrNotExist) {
+				_ = os.Remove(stagedTmp)
+				imp.failTrackedDownload(td, now, "Backup replaced file failed", berr.Error())
+				return &ImportResult{TrackedDownload: td}, fmt.Errorf("stat recovery backup %q: %w", candBackup, berr)
+			}
 			if err := renameFn(destPath, candBackup); err != nil {
 				_ = os.Remove(stagedTmp)
 				imp.failTrackedDownload(td, now, "Backup replaced file failed", err.Error())
@@ -368,12 +397,15 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			backupTmp = candBackup
 		}
 		if err := renameFn(stagedTmp, destPath); err != nil {
+			promoteErr := fmt.Errorf("promote staged upgrade file %q -> %q: %w", stagedTmp, destPath, err)
 			if backupTmp != "" {
-				_ = renameFn(backupTmp, destPath)
+				if restoreErr := renameFn(backupTmp, destPath); restoreErr != nil {
+					promoteErr = errors.Join(promoteErr, fmt.Errorf("restore backup %q to %q: %w", backupTmp, destPath, restoreErr))
+				}
 			}
 			_ = os.Remove(stagedTmp)
-			imp.failTrackedDownload(td, now, "Promote staged upgrade failed", err.Error())
-			return &ImportResult{TrackedDownload: td}, fmt.Errorf("promote staged upgrade file: %w", err)
+			imp.failTrackedDownload(td, now, "Promote staged upgrade failed", promoteErr.Error())
+			return &ImportResult{TrackedDownload: td}, promoteErr
 		}
 	} else {
 		transferRes, err = TransferFile(ctx, primary.Path, destPath, mode, imp.cfg.TransferHooks)
@@ -397,7 +429,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	createdFile, err := imp.commitImportTx(ctx, movie, newMovieFile, existingRows, req, primary.Path, destPath, now)
 	if err != nil {
 		if sameDestPathAsOld {
-			imp.rollbackSamePathUpgrade(destPath, backupTmp)
+			if restoreErr := imp.rollbackSamePathUpgrade(destPath, backupTmp); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
 		} else if placedNew {
 			imp.rollbackPlacedFile(destPath, primary.Path, transferRes)
 		}
@@ -405,8 +439,11 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return &ImportResult{TrackedDownload: td}, err
 	}
 
+	var sourceCleanupErr error
 	if mode == TransferModeMove && (sameDestPathAsOld || transferRes.FallbackCopied) {
-		_ = os.Remove(primary.Path)
+		if rmErr := os.Remove(primary.Path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			sourceCleanupErr = fmt.Errorf("remove moved source file %q: %w", primary.Path, rmErr)
+		}
 	}
 
 	var replacedFiles []string
@@ -429,13 +466,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		}
 	}
 
-	if rerr != nil || backupErr != nil {
-		disposalErr := rerr
-		if disposalErr == nil {
-			disposalErr = backupErr
-		}
+	if cleanupErr := errors.Join(rerr, backupErr, sourceCleanupErr); cleanupErr != nil {
 		// DB transaction already committed and destPath already holds the promoted file;
-		// report disposal error explicitly without deleting destPath.
+		// report post-commit cleanup/disposal errors explicitly without deleting destPath.
 		return &ImportResult{
 			MovieFile:       createdFile,
 			DestinationPath: destPath,
@@ -443,7 +476,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			RecycledFiles:   recycledFiles,
 			Transfer:        transferRes,
 			TrackedDownload: td,
-		}, disposalErr
+		}, cleanupErr
 	}
 
 	if err := transitionToImported(td, now); err != nil {
@@ -507,7 +540,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 			if d.IsDir() {
 				return nil
 			}
-			if strings.HasSuffix(d.Name(), TempFileSuffix) || !IsVideoFile(resolved) {
+			if strings.HasSuffix(d.Name(), TempFileSuffix) || strings.HasSuffix(d.Name(), BackupFileSuffix) || !IsVideoFile(resolved) {
 				return nil
 			}
 			info, serr := os.Stat(resolved)
@@ -902,16 +935,61 @@ func (imp *Importer) rollbackPlacedFile(destPath, srcPath string, res TransferRe
 	_ = os.Remove(destPath)
 }
 
-func (imp *Importer) rollbackSamePathUpgrade(destPath, backupTmp string) {
+func (imp *Importer) rollbackSamePathUpgrade(destPath, backupTmp string) error {
 	if backupTmp == "" {
-		_ = os.Remove(destPath)
-		return
+		if err := os.Remove(destPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove promoted file %q: %w", destPath, err)
+		}
+		return nil
 	}
 	renameFn := imp.cfg.TransferHooks.renameFn()
 	if err := renameFn(backupTmp, destPath); err != nil {
-		_ = os.Remove(destPath)
-		_ = renameFn(backupTmp, destPath)
+		return fmt.Errorf("restore backup %q to %q: %w", backupTmp, destPath, err)
 	}
+	return nil
+}
+
+// reconcileInterruptedBackup reconciles a leftover recovery backup against committed DB state
+// before another upgrade touches destPath. It restores missing or uncommitted originals and
+// disposes backups only when destPath is provably the committed file.
+func (imp *Importer) reconcileInterruptedBackup(ctx context.Context, destPath string, committedSize int64, matchedRoot string) error {
+	backupPath := backupPathForDest(destPath)
+	backupInfo, berr := os.Stat(backupPath)
+	if errors.Is(berr, os.ErrNotExist) {
+		return nil
+	}
+	if berr != nil {
+		return fmt.Errorf("stat recovery backup %q: %w", backupPath, berr)
+	}
+
+	renameFn := imp.cfg.TransferHooks.renameFn()
+	destInfo, derr := os.Stat(destPath)
+	if errors.Is(derr, os.ErrNotExist) {
+		if err := renameFn(backupPath, destPath); err != nil {
+			return fmt.Errorf("restore interrupted backup %q to %q: %w", backupPath, destPath, err)
+		}
+		return nil
+	}
+	if derr != nil {
+		return fmt.Errorf("stat destination %q during backup reconciliation: %w", destPath, derr)
+	}
+
+	if committedSize >= 0 {
+		destMatches := destInfo.Size() == committedSize
+		backupMatches := backupInfo.Size() == committedSize
+		switch {
+		case backupMatches && !destMatches:
+			if err := renameFn(backupPath, destPath); err != nil {
+				return fmt.Errorf("restore committed backup %q over uncommitted %q: %w", backupPath, destPath, err)
+			}
+			return nil
+		case destMatches && !backupMatches:
+			_, err := imp.disposeBackedUpFile(ctx, backupPath, destPath, matchedRoot)
+			return err
+		}
+	}
+
+	return fmt.Errorf("cannot safely reconcile recovery backup %q for %q against committed size %d", backupPath, destPath, committedSize)
 }
 
 func (imp *Importer) disposeBackedUpFile(ctx context.Context, backupPath, logicalOrigPath, matchedRoot string) (string, error) {

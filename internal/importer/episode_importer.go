@@ -36,6 +36,17 @@ var defaultSubtitleExtensions = map[string]struct{}{
 	".vtt": {},
 }
 
+// EpisodeCandidateAssessment describes a resolved video file candidate before transfer.
+type EpisodeCandidateAssessment struct {
+	SourcePath      string
+	Episodes        []domain.Episode
+	EpisodeFile     domain.EpisodeFile
+	CustomFormats   []domain.CustomFormat
+	ExistingFiles   []domain.EpisodeFile
+	Parsed          *domain.ParsedEpisodeInfo
+	AlreadyImported bool
+}
+
 // ImportEpisodeRequest describes a completed TV download (single episode, multi-episode, or season pack).
 type ImportEpisodeRequest struct {
 	Series              domain.Series
@@ -54,6 +65,7 @@ type ImportEpisodeRequest struct {
 	Protocol            domain.Protocol
 	CanMoveFiles        bool
 	IndexerFlags        domain.IndexerFlag
+	ValidateCandidates  func(candidates []EpisodeCandidateAssessment) error
 }
 
 // ImportedEpisodeFile describes a single video file imported into a series library folder.
@@ -157,36 +169,29 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return nil, err
 	}
 
-	scanRes, err := scanDownloadMedia(
-		ctx,
-		imp.prober,
-		matchedDownloadDir,
-		resolvedSource,
-		series.Runtime,
-		imp.cfg.ReadinessAge,
-		imp.cfg.SampleMinDuration,
-		now,
-	)
-	if err != nil {
-		if len(importedEpisodeIDs) > 0 && (os.IsNotExist(err) || errors.Is(err, ErrNoVideoFiles)) {
-			return &ImportEpisodeResult{AlreadyImported: true}, nil
-		}
-		return &ImportEpisodeResult{SkippedFiles: append([]SkippedImportFile(nil), scanRes.SkippedSamples...)}, err
+	dbEpRows, eerr := imp.store.ReadQueries().ListEpisodesBySeries(ctx, series.ID)
+	if eerr != nil {
+		return nil, fmt.Errorf("list episodes for series %d: %w", series.ID, eerr)
+	}
+	dbEpisodesByID := make(map[int64]domain.Episode, len(dbEpRows))
+	dbEpisodes := make([]domain.Episode, 0, len(dbEpRows))
+	for _, r := range dbEpRows {
+		ep := episodeFromSQLC(r)
+		dbEpisodesByID[ep.ID] = ep
+		dbEpisodes = append(dbEpisodes, ep)
 	}
 
 	episodes := req.Episodes
 	if len(episodes) == 0 {
-		epRows, eerr := imp.store.ReadQueries().ListEpisodesBySeries(ctx, series.ID)
-		if eerr != nil {
-			return nil, fmt.Errorf("list episodes for series %d: %w", series.ID, eerr)
-		}
-		episodes = make([]domain.Episode, 0, len(epRows))
-		for _, r := range epRows {
-			episodes = append(episodes, episodeFromSQLC(r))
-		}
+		episodes = dbEpisodes
 	} else {
 		copied := make([]domain.Episode, len(episodes))
 		copy(copied, episodes)
+		for i := range copied {
+			if dbEp, ok := dbEpisodesByID[copied[i].ID]; ok {
+				copied[i].EpisodeFileID = dbEp.EpisodeFileID
+			}
+		}
 		episodes = copied
 	}
 
@@ -199,6 +204,50 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		existingByID[row.ID] = row
 	}
 
+	mode := imp.selectEpisodeTransferMode(req)
+
+	scanRes, err := scanDownloadMedia(
+		ctx,
+		imp.prober,
+		matchedDownloadDir,
+		resolvedSource,
+		series.Runtime,
+		imp.cfg.ReadinessAge,
+		imp.cfg.SampleMinDuration,
+		now,
+	)
+	if err != nil {
+		if len(importedEpisodeIDs) > 0 && (errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrNoVideoFiles)) {
+			expected := expectedEpisodesForDownload(series, episodes, req)
+			if len(expected) > 0 && allEpisodesInIDSet(expected, importedEpisodeIDs) {
+				resolvedFiles := resolveExistingEpisodeFiles(expected, dbEpisodesByID, existingByID, mode)
+				return &ImportEpisodeResult{
+					ImportedFiles:   resolvedFiles,
+					AlreadyImported: true,
+				}, nil
+			}
+		}
+		return &ImportEpisodeResult{SkippedFiles: append([]SkippedImportFile(nil), scanRes.SkippedSamples...)}, err
+	}
+
+	// Reconcile any leftover recovery backups before checking SameFile or staging a new upgrade.
+	for _, row := range existingRows {
+		rowPath := strings.TrimSpace(row.Path)
+		if rowPath == "" && row.RelativePath != "" {
+			rowPath = filepath.Join(seriesDir, filepath.FromSlash(row.RelativePath))
+		}
+		if rowPath == "" {
+			continue
+		}
+		resolvedOld, cerr := EnsureContained(matchedRoot, rowPath)
+		if cerr != nil {
+			continue
+		}
+		if rerr := imp.reconcileInterruptedBackup(ctx, resolvedOld, row.Size, matchedRoot); rerr != nil {
+			return nil, rerr
+		}
+	}
+
 	sidecarPool, extraExts := collectSidecarPool(resolvedSource, matchedDownloadDir, scanRes.NonVideoFiles, req.ExtraFileExtensions)
 	claimedSidecars := make(map[string]bool)
 
@@ -209,8 +258,20 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	isSingleVideo := len(scanRes.Videos) == 1
 	seriesForBuild := series
 	seriesForBuild.Path = seriesDir
-	mode := imp.selectEpisodeTransferMode(req)
 	sceneParsed := parser.ParseEpisodeTitle(req.SceneName)
+
+	type preparedEpisodeCandidate struct {
+		cand            VideoCandidate
+		fileParsed      *domain.ParsedEpisodeInfo
+		matchedEpisodes []domain.Episode
+		newEF           domain.EpisodeFile
+		matchedCFs      []domain.CustomFormat
+		alreadyImported bool
+	}
+
+	prepared := make([]preparedEpisodeCandidate, 0, len(scanRes.Videos))
+	assessments := make([]EpisodeCandidateAssessment, 0, len(scanRes.Videos))
+	historySkippedCount := 0
 
 	for _, cand := range scanRes.Videos {
 		if err := ctx.Err(); err != nil {
@@ -238,30 +299,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			continue
 		}
 
-		if len(importedEpisodeIDs) > 0 && allEpisodesInIDSet(matchedEpisodes, importedEpisodeIDs) {
-			var existingEF domain.EpisodeFile
-			var existingDest string
-			if matchedEpisodes[0].EpisodeFileID != nil {
-				if row, ok := existingByID[*matchedEpisodes[0].EpisodeFileID]; ok {
-					if efDomain, convErr := episodeFileFromSQLC(row); convErr == nil {
-						existingEF = efDomain
-						existingDest = efDomain.Path
-					}
-				}
-			}
-			result.ImportedFiles = append(result.ImportedFiles, ImportedEpisodeFile{
-				EpisodeFile:     existingEF,
-				Episodes:        matchedEpisodes,
-				DestinationPath: existingDest,
-				TransferUsed:    mode,
-				AlreadyImported: true,
-			})
-			continue
-		}
-
+		alreadyHit := len(importedEpisodeIDs) > 0 && allEpisodesInIDSet(matchedEpisodes, importedEpisodeIDs)
 		newEF := buildEpisodeFileMetadata(series, matchedEpisodes, req, resolvedSource, cand, fileParsed, sceneParsed, isSingleVideo, now)
 		var matchedCFs []domain.CustomFormat
-		if len(req.CustomFormats) > 0 {
+		if !alreadyHit && len(req.CustomFormats) > 0 {
 			releaseTitle := strings.TrimSpace(newEF.SceneName)
 			if releaseTitle == "" {
 				releaseTitle = filepath.Base(cand.Path)
@@ -286,49 +327,102 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				matchedCFs = matched
 			}
 		}
+
+		prepared = append(prepared, preparedEpisodeCandidate{
+			cand:            cand,
+			fileParsed:      fileParsed,
+			matchedEpisodes: matchedEpisodes,
+			newEF:           newEF,
+			matchedCFs:      matchedCFs,
+			alreadyImported: alreadyHit,
+		})
+
+		if req.ValidateCandidates != nil {
+			assessments = append(assessments, EpisodeCandidateAssessment{
+				SourcePath:      cand.Path,
+				Episodes:        append([]domain.Episode(nil), matchedEpisodes...),
+				EpisodeFile:     newEF,
+				CustomFormats:   append([]domain.CustomFormat(nil), matchedCFs...),
+				ExistingFiles:   existingFilesForEpisodes(matchedEpisodes, dbEpisodesByID, existingByID),
+				Parsed:          fileParsed,
+				AlreadyImported: alreadyHit,
+			})
+		}
+	}
+
+	if req.ValidateCandidates != nil && len(assessments) > 0 {
+		if err := req.ValidateCandidates(assessments); err != nil {
+			return result, err
+		}
+	}
+
+	for _, item := range prepared {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		cand := item.cand
+		matchedEpisodes := item.matchedEpisodes
+		newEF := item.newEF
+		matchedCFs := item.matchedCFs
+
+		if item.alreadyImported {
+			historySkippedCount++
+			resolvedFiles := resolveExistingEpisodeFiles(matchedEpisodes, dbEpisodesByID, existingByID, mode)
+			result.ImportedFiles = append(result.ImportedFiles, resolvedFiles...)
+			continue
+		}
+
+		// Refresh matched episode file links from current in-memory state in case an earlier
+		// file in this same download already updated an episode.
+		for i := range matchedEpisodes {
+			if cur, ok := dbEpisodesByID[matchedEpisodes[i].ID]; ok {
+				matchedEpisodes[i].EpisodeFileID = cur.EpisodeFileID
+			}
+		}
+
 		ext := filepath.Ext(cand.Path)
 		rawDestPath := organizer.BuildEpisodeFilePath(matchedEpisodes, seriesForBuild, newEF, naming, ext, matchedCFs)
 		if strings.TrimSpace(rawDestPath) == "" || hasDotDotSegment(rawDestPath) {
-			return nil, fmt.Errorf("%w: invalid organized episode destination path %q", ErrPathTraversal, rawDestPath)
+			return result, fmt.Errorf("%w: invalid organized episode destination path %q", ErrPathTraversal, rawDestPath)
 		}
 
 		// Verify containment against the existing root folder BEFORE creating directories
 		// so symlinked series or season folders cannot escape.
 		if _, cerr := EnsureContained(matchedRoot, rawDestPath); cerr != nil {
-			return nil, cerr
+			return result, cerr
 		}
 		if _, statErr := os.Lstat(seriesDir); statErr == nil {
 			if _, cerr := EnsureContained(seriesDir, rawDestPath); cerr != nil {
-				return nil, cerr
+				return result, cerr
 			}
 		}
 		if err := os.MkdirAll(filepath.Dir(rawDestPath), 0o750); err != nil {
-			return nil, fmt.Errorf("create episode destination directory: %w", err)
+			return result, fmt.Errorf("create episode destination directory: %w", err)
 		}
 		destPath, err := EnsureContained(seriesDir, rawDestPath)
 		if err != nil {
-			return nil, err
+			return result, err
 		}
 		if _, err := EnsureContained(matchedRoot, destPath); err != nil {
-			return nil, err
+			return result, err
 		}
 
 		relPath, err := filepath.Rel(seriesDir, destPath)
 		if err != nil {
-			return nil, fmt.Errorf("compute relative episode path: %w", err)
+			return result, fmt.Errorf("compute relative episode path: %w", err)
 		}
 		newEF.Path = destPath
 		newEF.RelativePath = filepath.ToSlash(relPath)
 
 		sameInode, sameErr := SameFile(cand.Path, destPath)
 		if sameErr != nil {
-			return nil, sameErr
+			return result, sameErr
 		}
 		if sameInode {
 			if existingEF, ok := findEpisodeFileByPath(existingByID, destPath); ok && allEpisodesLinkedTo(matchedEpisodes, existingEF.ID) {
 				efDomain, convErr := episodeFileFromSQLC(existingEF)
 				if convErr != nil {
-					return nil, convErr
+					return result, convErr
 				}
 				result.ImportedFiles = append(result.ImportedFiles, ImportedEpisodeFile{
 					EpisodeFile:     efDomain,
@@ -343,7 +437,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 
 		supersededRows, err := imp.findSupersededEpisodeFiles(ctx, matchedEpisodes, episodes, existingByID)
 		if err != nil {
-			return nil, err
+			return result, err
 		}
 		sameDestPathAsOld := episodeRowsContainPath(supersededRows, destPath) && !sameInode
 
@@ -364,36 +458,45 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 			transferRes, err = TransferFile(ctx, cand.Path, stagedTmp, stageMode, imp.cfg.TransferHooks)
 			if err != nil {
-				return nil, err
+				return result, err
 			}
 			if imp.prober != nil {
 				verifiedInfo, err = imp.prober.Probe(ctx, stagedTmp)
 				if err != nil {
 					_ = os.Remove(stagedTmp)
-					return nil, fmt.Errorf("verify staged episode file %q: %w", stagedTmp, err)
+					return result, fmt.Errorf("verify staged episode file %q: %w", stagedTmp, err)
 				}
 			}
 
 			if _, statErr := os.Stat(destPath); statErr == nil {
 				candBackup := backupPathForDest(destPath)
-				_ = os.Remove(candBackup)
+				if _, berr := os.Lstat(candBackup); berr == nil {
+					_ = os.Remove(stagedTmp)
+					return result, fmt.Errorf("refusing to overwrite existing recovery backup %q for %q", candBackup, destPath)
+				} else if !errors.Is(berr, os.ErrNotExist) {
+					_ = os.Remove(stagedTmp)
+					return result, fmt.Errorf("stat recovery backup %q: %w", candBackup, berr)
+				}
 				if err := renameFn(destPath, candBackup); err != nil {
 					_ = os.Remove(stagedTmp)
-					return nil, fmt.Errorf("backup replaced episode file: %w", err)
+					return result, fmt.Errorf("backup replaced episode file: %w", err)
 				}
 				backupTmp = candBackup
 			}
 			if err := renameFn(stagedTmp, destPath); err != nil {
+				promoteErr := fmt.Errorf("promote staged upgrade episode file %q -> %q: %w", stagedTmp, destPath, err)
 				if backupTmp != "" {
-					_ = renameFn(backupTmp, destPath)
+					if restoreErr := renameFn(backupTmp, destPath); restoreErr != nil {
+						promoteErr = errors.Join(promoteErr, fmt.Errorf("restore backup %q to %q: %w", backupTmp, destPath, restoreErr))
+					}
 				}
 				_ = os.Remove(stagedTmp)
-				return nil, fmt.Errorf("promote staged upgrade episode file: %w", err)
+				return result, promoteErr
 			}
 		} else {
 			transferRes, err = TransferFile(ctx, cand.Path, destPath, mode, imp.cfg.TransferHooks)
 			if err != nil {
-				return nil, err
+				return result, err
 			}
 			placedNew = !transferRes.AlreadyPresent
 			if imp.prober != nil {
@@ -402,7 +505,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 					if placedNew {
 						imp.rollbackPlacedFile(destPath, cand.Path, transferRes)
 					}
-					return nil, fmt.Errorf("verify placed episode file %q: %w", destPath, err)
+					return result, fmt.Errorf("verify placed episode file %q: %w", destPath, err)
 				}
 			}
 		}
@@ -429,27 +532,38 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		)
 		if err != nil {
 			if sameDestPathAsOld {
-				imp.rollbackSamePathUpgrade(destPath, backupTmp)
+				if restoreErr := imp.rollbackSamePathUpgrade(destPath, backupTmp); restoreErr != nil {
+					err = errors.Join(err, restoreErr)
+				}
 			} else if placedNew {
 				imp.rollbackPlacedFile(destPath, cand.Path, transferRes)
 			}
-			return nil, err
+			return result, err
 		}
 
+		var sourceCleanupErr error
 		if mode == TransferModeMove && (sameDestPathAsOld || transferRes.FallbackCopied) {
-			_ = os.Remove(cand.Path)
+			if rmErr := os.Remove(cand.Path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				sourceCleanupErr = fmt.Errorf("remove moved source episode file %q: %w", cand.Path, rmErr)
+			}
 		}
 
 		// Update in-memory episode and file state so later files in a season pack see the commit.
 		linkedID := createdEF.ID
 		matchedIDSet := make(map[int64]struct{}, len(matchedEpisodes))
 		for i := range matchedEpisodes {
-			matchedEpisodes[i].EpisodeFileID = &linkedID
+			idCopy := linkedID
+			matchedEpisodes[i].EpisodeFileID = &idCopy
 			matchedIDSet[matchedEpisodes[i].ID] = struct{}{}
+			if dbEp, ok := dbEpisodesByID[matchedEpisodes[i].ID]; ok {
+				dbEp.EpisodeFileID = &idCopy
+				dbEpisodesByID[matchedEpisodes[i].ID] = dbEp
+			}
 		}
 		for i := range episodes {
 			if _, ok := matchedIDSet[episodes[i].ID]; ok {
-				episodes[i].EpisodeFileID = &linkedID
+				idCopy := linkedID
+				episodes[i].EpisodeFileID = &idCopy
 			}
 		}
 		for _, oldRow := range supersededRows {
@@ -480,11 +594,17 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				recycledFiles = append(recycledFiles, recycledPath)
 			}
 		}
-		if rerr != nil {
-			return nil, rerr
-		}
-		if backupErr != nil {
-			return nil, backupErr
+
+		if cleanupErr := errors.Join(rerr, backupErr, sourceCleanupErr); cleanupErr != nil {
+			result.ImportedFiles = append(result.ImportedFiles, ImportedEpisodeFile{
+				EpisodeFile:     createdEF,
+				Episodes:        matchedEpisodes,
+				DestinationPath: destPath,
+				TransferUsed:    transferRes.ModeUsed,
+				ReplacedFiles:   replacedDomain,
+				RecycledFiles:   recycledFiles,
+			})
+			return result, cleanupErr
 		}
 
 		transferredExtras, err := imp.transferMatchedSidecars(
@@ -501,7 +621,15 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			isSingleVideo,
 		)
 		if err != nil {
-			return nil, err
+			result.ImportedFiles = append(result.ImportedFiles, ImportedEpisodeFile{
+				EpisodeFile:     createdEF,
+				Episodes:        matchedEpisodes,
+				DestinationPath: destPath,
+				TransferUsed:    transferRes.ModeUsed,
+				ReplacedFiles:   replacedDomain,
+				RecycledFiles:   recycledFiles,
+			})
+			return result, err
 		}
 
 		result.ImportedFiles = append(result.ImportedFiles, ImportedEpisodeFile{
@@ -525,6 +653,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	}
 
 	if len(result.ImportedFiles) == 0 {
+		if historySkippedCount > 0 {
+			result.AlreadyImported = true
+			return result, nil
+		}
 		return result, ErrNoMatchedEpisodes
 	}
 
@@ -1030,7 +1162,7 @@ func collectSidecarPool(
 		vidStem := strings.ToLower(strings.TrimSuffix(filepath.Base(resolvedSource), filepath.Ext(resolvedSource)))
 		if entries, rerr := os.ReadDir(parentDir); rerr == nil {
 			for _, e := range entries {
-				if e.IsDir() || HasPartialMarker(e.Name()) || strings.HasSuffix(e.Name(), TempFileSuffix) {
+				if e.IsDir() || HasPartialMarker(e.Name()) || strings.HasSuffix(e.Name(), TempFileSuffix) || strings.HasSuffix(e.Name(), BackupFileSuffix) {
 					continue
 				}
 				candidate := filepath.Join(parentDir, e.Name())
@@ -1286,4 +1418,120 @@ func episodeRowsContainPath(rows []sqlc.EpisodeFile, targetPath string) bool {
 		}
 	}
 	return false
+}
+
+func expectedEpisodesForDownload(series domain.Series, episodes []domain.Episode, req ImportEpisodeRequest) []domain.Episode {
+	candidates := []string{strings.TrimSpace(req.SceneName), strings.TrimSpace(req.SourcePath)}
+	for _, raw := range candidates {
+		if raw == "" {
+			continue
+		}
+		var parsed *domain.ParsedEpisodeInfo
+		if raw == strings.TrimSpace(req.SourcePath) {
+			parsed = parser.ParseEpisodePath(raw)
+		} else {
+			parsed = parser.ParseEpisodeTitle(raw)
+		}
+		if parsed == nil {
+			continue
+		}
+		if hasParsedEpisodeTarget(parsed) {
+			if matched := matchEpisodes(series, episodes, parsed); len(matched) > 0 {
+				return matched
+			}
+		}
+		if parsed.FullSeason && parsed.SeasonNumber >= 0 {
+			var seasonEps []domain.Episode
+			for _, ep := range episodes {
+				if ep.SeasonNumber == parsed.SeasonNumber {
+					seasonEps = append(seasonEps, ep)
+				}
+			}
+			if len(seasonEps) > 0 {
+				sortMatchedEpisodes(seasonEps)
+				return seasonEps
+			}
+		}
+	}
+	if len(req.Episodes) > 0 {
+		return episodes
+	}
+	return nil
+}
+
+func resolveExistingEpisodeFiles(
+	matchedEpisodes []domain.Episode,
+	dbEpisodesByID map[int64]domain.Episode,
+	existingByID map[int64]sqlc.EpisodeFile,
+	mode TransferMode,
+) []ImportedEpisodeFile {
+	var fileOrder []int64
+	epsByFile := make(map[int64][]domain.Episode)
+	for _, ep := range matchedEpisodes {
+		cur := ep
+		if dbEp, ok := dbEpisodesByID[ep.ID]; ok {
+			cur.EpisodeFileID = dbEp.EpisodeFileID
+		}
+		if cur.EpisodeFileID == nil || *cur.EpisodeFileID <= 0 {
+			continue
+		}
+		fid := *cur.EpisodeFileID
+		if _, ok := existingByID[fid]; !ok {
+			continue
+		}
+		if _, seen := epsByFile[fid]; !seen {
+			fileOrder = append(fileOrder, fid)
+		}
+		epsByFile[fid] = append(epsByFile[fid], cur)
+	}
+
+	out := make([]ImportedEpisodeFile, 0, len(fileOrder))
+	for _, fid := range fileOrder {
+		row := existingByID[fid]
+		efDomain, err := episodeFileFromSQLC(row)
+		if err != nil {
+			continue
+		}
+		out = append(out, ImportedEpisodeFile{
+			EpisodeFile:     efDomain,
+			Episodes:        epsByFile[fid],
+			DestinationPath: efDomain.Path,
+			TransferUsed:    mode,
+			AlreadyImported: true,
+		})
+	}
+	return out
+}
+
+func existingFilesForEpisodes(
+	matchedEpisodes []domain.Episode,
+	dbEpisodesByID map[int64]domain.Episode,
+	existingByID map[int64]sqlc.EpisodeFile,
+) []domain.EpisodeFile {
+	seen := make(map[int64]struct{})
+	var files []domain.EpisodeFile
+	for _, ep := range matchedEpisodes {
+		fidPtr := ep.EpisodeFileID
+		if dbEp, ok := dbEpisodesByID[ep.ID]; ok {
+			fidPtr = dbEp.EpisodeFileID
+		}
+		if fidPtr == nil || *fidPtr <= 0 {
+			continue
+		}
+		fid := *fidPtr
+		if _, dup := seen[fid]; dup {
+			continue
+		}
+		row, ok := existingByID[fid]
+		if !ok {
+			continue
+		}
+		ef, err := episodeFileFromSQLC(row)
+		if err != nil {
+			continue
+		}
+		seen[fid] = struct{}{}
+		files = append(files, ef)
+	}
+	return files
 }

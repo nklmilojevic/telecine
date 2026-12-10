@@ -1939,3 +1939,82 @@ func TestHistoryPaginationSlicesBeforeHydration(t *testing.T) {
 		t.Fatalf("page 2 last record = %q, want 080", page.Records[19].SourceTitle)
 	}
 }
+
+func TestMoveFilesRejectsSymlinkedDestinationParent(t *testing.T) {
+	h := newAPITestHarness(t)
+	ctx := context.Background()
+
+	if _, err := h.stRootFolder(t); err != nil {
+		t.Fatalf("stRootFolder: %v", err)
+	}
+	qp, err := h.store.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:              "HD-1080p",
+		UpgradeAllowed:    1,
+		Cutoff:            3,
+		ItemsJson:         `[]`,
+		FormatItemsJson:   `[]`,
+		MinFormatScore:    0,
+		CutoffFormatScore: 0,
+		LanguageID:        1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	addRec := h.doRaw(t, http.MethodPost, "/api/v3/movie", MovieResource{
+		TMDBID:           27205,
+		QualityProfileID: qp.ID,
+		RootFolderPath:   h.rootDir,
+		Monitored:        true,
+	}, true)
+	if addRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v3/movie = %d: %s", addRec.Code, addRec.Body.String())
+	}
+	movie := decodeBody[MovieResource](t, addRec)
+
+	if err := os.MkdirAll(movie.Path, 0o750); err != nil {
+		t.Fatalf("mkdir movie.Path: %v", err)
+	}
+	movieSentinel := filepath.Join(movie.Path, "Inception.mkv")
+	if err := os.WriteFile(movieSentinel, []byte("movie-bytes"), 0o640); err != nil {
+		t.Fatalf("write movieSentinel: %v", err)
+	}
+
+	outsideDir := filepath.Join(t.TempDir(), "outside-target")
+	if err := os.MkdirAll(outsideDir, 0o750); err != nil {
+		t.Fatalf("mkdir outsideDir: %v", err)
+	}
+	symlinkParent := filepath.Join(h.rootDir, "symlink-parent")
+	if err := os.Symlink(outsideDir, symlinkParent); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	escapedDest := filepath.Join(symlinkParent, "Inception (2010)")
+	movie.Path = escapedDest
+	putRec := h.doRaw(t, http.MethodPut, fmt.Sprintf("/api/v3/movie/%d?moveFiles=true", movie.ID), movie, true)
+	if putRec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT /api/v3/movie/%d?moveFiles=true with symlinked parent = %d, want 400: %s", movie.ID, putRec.Code, putRec.Body.String())
+	}
+
+	// Verify movie directory did NOT move outside configured roots and original file remains.
+	if _, err := os.Stat(movieSentinel); err != nil {
+		t.Fatalf("expected original movie file intact at %q: %v", movieSentinel, err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "Inception (2010)")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no directory created/moved inside %q, stat err=%v", outsideDir, err)
+	}
+
+	// Also verify moveMovieDirIfPresent refuses an out-of-root oldPath directly.
+	validDest := filepath.Join(h.rootDir, "Inception Safe (2010)")
+	outsideOld := filepath.Join(outsideDir, "Preexisting")
+	if err := os.MkdirAll(outsideOld, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.moveMovieDirIfPresent(ctx, outsideOld, &domain.Movie{ID: movie.ID, Path: validDest})
+	if _, err := os.Stat(outsideOld); err != nil {
+		t.Fatalf("expected outsideOld untouched: %v", err)
+	}
+	if _, err := os.Stat(validDest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected validDest not created from out-of-root oldPath, err=%v", err)
+	}
+}

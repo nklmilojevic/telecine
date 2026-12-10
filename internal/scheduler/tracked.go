@@ -474,8 +474,10 @@ func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.Downl
 		if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
 			_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
 		}
-		if strings.TrimSpace(item.Message) != "" {
-			td.Warn("Download client warning", item.Message)
+		if msg := strings.TrimSpace(item.Message); msg != "" {
+			td.Warn("Download client warning", msg)
+		} else if td.Status != domain.TrackedDownloadStatusError {
+			td.Status = domain.TrackedDownloadStatusWarning
 		}
 	case download.ItemStatusCompleted:
 		if td.State == domain.TrackedDownloadStateQueued ||

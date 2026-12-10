@@ -75,7 +75,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 			if d.IsDir() {
 				return nil
 			}
-			if strings.HasSuffix(d.Name(), TempFileSuffix) || !IsVideoFile(resolved) {
+			if strings.HasSuffix(d.Name(), TempFileSuffix) || strings.HasSuffix(d.Name(), BackupFileSuffix) || !IsVideoFile(resolved) {
 				return nil
 			}
 			info, serr := os.Stat(resolved)

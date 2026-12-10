@@ -540,23 +540,27 @@ func (s *Server) handleUpdateMovie(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) moveMovieDirIfPresent(ctx context.Context, oldPath string, saved *domain.Movie) {
-	if _, err := os.Stat(oldPath); err != nil {
+	resolvedOld, resolvedNew, err := s.library.ValidateMovieMove(ctx, oldPath, saved.Path)
+	if err != nil {
 		return
 	}
-	if _, err := os.Stat(saved.Path); err == nil {
+	if _, err := os.Stat(resolvedOld); err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(saved.Path), 0o750); err != nil {
+	if _, err := os.Stat(resolvedNew); err == nil {
 		return
 	}
-	if err := os.Rename(oldPath, saved.Path); err != nil {
+	if err := os.MkdirAll(filepath.Dir(resolvedNew), 0o750); err != nil {
+		return
+	}
+	if err := os.Rename(resolvedOld, resolvedNew); err != nil {
 		return
 	}
 	mf, err := s.store.ReadQueries().GetMovieFileByMovieID(ctx, saved.ID)
 	if err != nil {
 		return
 	}
-	newFilePath := filepath.Join(saved.Path, mf.RelativePath)
+	newFilePath := filepath.Join(resolvedNew, mf.RelativePath)
 	_, _ = s.store.WriteQueries().UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
 		ID:               mf.ID,
 		RelativePath:     mf.RelativePath,

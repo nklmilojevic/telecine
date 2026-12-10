@@ -179,6 +179,16 @@ type Service struct {
 	onMovieImported         func(context.Context, int64)
 	onEpisodesImported      func(context.Context, []int64)
 	subtitleSearcher        func(context.Context) (string, error)
+	freeSpaceProvider       func(path string) (int64, error)
+}
+
+// WithFreeSpaceProvider overrides how available disk space (in bytes) is measured for a path.
+func WithFreeSpaceProvider(fn func(path string) (int64, error)) ServiceOption {
+	return func(s *Service) {
+		if fn != nil {
+			s.freeSpaceProvider = fn
+		}
+	}
 }
 
 // WithOnMovieImported registers an asynchronous callback invoked after a movie file is imported.
@@ -687,7 +697,7 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 				}
 				fetchErrs = append(fetchErrs, fmt.Errorf("indexer %q: %s", e.IndexerName, e.Error))
 			}
-			for _, pr := range hubRes.Parsed {
+			for _, pr := range hubParsedForGrab(hubRes) {
 				movieReleases = append(movieReleases, pr.Release)
 			}
 		}
@@ -744,6 +754,13 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 	return res, nil
 }
 
+func hubParsedForGrab(hubRes indexer.HubSearchResult) []indexer.ParsedRelease {
+	if len(hubRes.AllParsed) > 0 {
+		return hubRes.AllParsed
+	}
+	return hubRes.Parsed
+}
+
 // SearchMovies searches automatic-search-enabled indexers for each movie ID and grabs
 // the highest-ranked approved release when found.
 func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvoked bool) (int, error) {
@@ -760,7 +777,10 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 		return 0, err
 	}
 
-	proxies, _ := s.loadIndexerProxies(ctx)
+	proxies, err := s.loadIndexerProxies(ctx)
+	if err != nil {
+		return 0, err
+	}
 	proxyTags := buildProxyTagSet(proxies)
 
 	grabbed := 0
@@ -792,7 +812,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 				TMDBID: movie.TMDBID,
 				IMDbID: movie.IMDbID,
 			})
-			for _, pr := range hubRes.Parsed {
+			for _, pr := range hubParsedForGrab(hubRes) {
 				releases = append(releases, pr.Release)
 			}
 		}
@@ -851,10 +871,12 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		return domain.TrackedDownload{}, err
 	}
 
-	proxies, _ := s.loadIndexerProxies(ctx)
-
 	var payload *indexer.DownloadedPayload
 	if idxCfg, ok := idxMap[release.IndexerID]; ok {
+		proxies, perr := s.loadIndexerProxies(ctx)
+		if perr != nil {
+			return domain.TrackedDownload{}, perr
+		}
 		idxClient, cerr := s.buildIndexerClient(idxCfg, proxies)
 		if cerr != nil {
 			return domain.TrackedDownload{}, cerr
@@ -2997,9 +3019,9 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 		} else if stored.UseHardlinks != nil {
 			out.tvMediaManagement.hardlinkEnabled = *stored.UseHardlinks
 		}
-		if stored.RecycleBinPath != nil && strings.TrimSpace(*stored.RecycleBinPath) != "" {
+		if stored.RecycleBinPath != nil {
 			out.tvMediaManagement.recycleBinPath = strings.TrimSpace(*stored.RecycleBinPath)
-		} else if stored.RecycleBin != nil && strings.TrimSpace(*stored.RecycleBin) != "" {
+		} else if stored.RecycleBin != nil {
 			out.tvMediaManagement.recycleBinPath = strings.TrimSpace(*stored.RecycleBin)
 		}
 		if stored.ImportExtraFiles != nil {

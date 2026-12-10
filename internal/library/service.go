@@ -387,7 +387,7 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 		}
 		movie.RootFolderPath = cleanedRoot
 		if strings.TrimSpace(movie.Path) != "" {
-			if err := validateContainedLexical(cleanedRoot, movie.Path); err != nil {
+			if err := validateMoviePathInRoots([]string{cleanedRoot}, movie.Path); err != nil {
 				return nil, err
 			}
 			movie.Path = filepath.Clean(movie.Path)
@@ -415,15 +415,8 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 			}
 		}
 		if len(configuredRoots) > 0 {
-			contained := false
-			for _, root := range configuredRoots {
-				if validateContainedLexical(root, movie.Path) == nil {
-					contained = true
-					break
-				}
-			}
-			if !contained {
-				return nil, fmt.Errorf("%w: movie path %q is outside configured root folders", importer.ErrPathOutsideAllowedRoot, movie.Path)
+			if err := validateMoviePathInRoots(configuredRoots, movie.Path); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -606,6 +599,43 @@ func (s *Service) knownRootFolders(ctx context.Context, fallbackRoot string) ([]
 	return candidateRoots, nil
 }
 
+// ValidateMovieMove resolves symlinks (including missing destination tails) on both oldPath
+// and newPath, verifying strict containment within configured root folders and ensuring neither
+// path equals or contains any configured root.
+func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string) (resolvedOld, resolvedNew string, err error) {
+	candidateRoots, err := s.knownRootFolders(ctx, "")
+	if err != nil {
+		return "", "", err
+	}
+	if len(candidateRoots) == 0 {
+		return "", "", fmt.Errorf("%w: cannot move movie files without a configured root folder", ErrInvalidRootFolder)
+	}
+
+	resolvedOld, oldBase, err := importer.EnsureContainedInAny(candidateRoots, oldPath)
+	if err != nil {
+		return "", "", fmt.Errorf("validate source movie directory: %w", err)
+	}
+	if resolvedOld == oldBase {
+		return "", "", fmt.Errorf("%w: refusing to move root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedOld)
+	}
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedOld, candidateRoots); err != nil {
+		return "", "", err
+	}
+
+	resolvedNew, newBase, err := importer.EnsureContainedInAny(candidateRoots, newPath)
+	if err != nil {
+		return "", "", fmt.Errorf("validate destination movie directory: %w", err)
+	}
+	if resolvedNew == newBase {
+		return "", "", fmt.Errorf("%w: destination path %q must be a strict subdirectory of root folder", importer.ErrPathOutsideAllowedRoot, resolvedNew)
+	}
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedNew, candidateRoots); err != nil {
+		return "", "", err
+	}
+
+	return resolvedOld, resolvedNew, nil
+}
+
 func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
 	candidateRoots, err := s.knownRootFolders(ctx, movie.RootFolderPath)
 	if err != nil {
@@ -615,15 +645,13 @@ func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) 
 		return fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
 	}
 
-	// If neither the movie directory nor its root exists on disk, still reject unsafe paths
+	// If the movie directory does not exist on disk, still reject unsafe paths
 	// while avoiding unnecessary I/O failures on already-removed folders.
 	if _, statErr := os.Lstat(movie.Path); errors.Is(statErr, os.ErrNotExist) {
-		for _, root := range candidateRoots {
-			if validateContainedLexical(root, movie.Path) == nil {
-				return nil
-			}
+		if err := validateMoviePathInRoots(candidateRoots, movie.Path); err != nil {
+			return err
 		}
-		return fmt.Errorf("%w: movie path %q is outside allowed root folders", importer.ErrPathOutsideAllowedRoot, movie.Path)
+		return nil
 	}
 
 	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(candidateRoots, movie.Path)
@@ -633,7 +661,123 @@ func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) 
 	if resolvedTarget == matchedBase {
 		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, candidateRoots); err != nil {
+		return err
+	}
 	return os.RemoveAll(resolvedTarget)
+}
+
+func validateMoviePathInRoots(roots []string, targetPath string) error {
+	if hasDotDot(targetPath) {
+		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
+	}
+
+	var existingRoots []string
+	var lastErr error
+	for _, root := range roots {
+		info, statErr := os.Stat(root)
+		rootExists := statErr == nil && info.IsDir()
+		if rootExists {
+			existingRoots = append(existingRoots, root)
+		}
+
+		if lerr := validateContainedLexical(root, targetPath); lerr != nil {
+			continue
+		}
+		if !rootExists {
+			if err := ensureTargetDoesNotAffectAnyRootLexical(targetPath, roots); err != nil {
+				lastErr = err
+				continue
+			}
+			return nil
+		}
+		resolvedTarget, cerr := importer.EnsureContained(root, targetPath)
+		if cerr != nil {
+			if errors.Is(cerr, importer.ErrPathTraversal) {
+				return cerr
+			}
+			lastErr = cerr
+			continue
+		}
+		realRoot, rerr := resolveRootForCompare(root)
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resolvedTarget == realRoot {
+			lastErr = fmt.Errorf("%w: %q resolves to root folder %q", importer.ErrPathOutsideAllowedRoot, targetPath, realRoot)
+			continue
+		}
+		if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, roots); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+
+	if len(existingRoots) > 0 {
+		resolvedTarget, matchedBase, cerr := importer.EnsureContainedInAny(existingRoots, targetPath)
+		if cerr == nil {
+			if resolvedTarget == matchedBase {
+				return fmt.Errorf("%w: %q resolves to root folder %q", importer.ErrPathOutsideAllowedRoot, targetPath, matchedBase)
+			}
+			if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, roots); err != nil {
+				return err
+			}
+			return nil
+		}
+		if errors.Is(cerr, importer.ErrPathTraversal) {
+			return cerr
+		}
+		if lastErr == nil {
+			lastErr = cerr
+		}
+	}
+
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("%w: movie path %q is outside configured root folders", importer.ErrPathOutsideAllowedRoot, targetPath)
+}
+
+func ensureTargetDoesNotAffectAnyRoot(resolvedTarget string, roots []string) error {
+	cleanTarget := filepath.Clean(resolvedTarget)
+	for _, root := range roots {
+		resolvedRoot, err := resolveRootForCompare(root)
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(cleanTarget, resolvedRoot)
+		if rerr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			return fmt.Errorf("%w: refusing to target configured root folder %q via %q", importer.ErrPathOutsideAllowedRoot, resolvedRoot, cleanTarget)
+		}
+	}
+	return nil
+}
+
+func ensureTargetDoesNotAffectAnyRootLexical(targetPath string, roots []string) error {
+	cleanTarget := filepath.Clean(targetPath)
+	for _, root := range roots {
+		cleanRoot := filepath.Clean(root)
+		rel, rerr := filepath.Rel(cleanTarget, cleanRoot)
+		if rerr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			return fmt.Errorf("%w: refusing to target configured root folder %q via %q", importer.ErrPathOutsideAllowedRoot, cleanRoot, cleanTarget)
+		}
+	}
+	return nil
+}
+
+func resolveRootForCompare(root string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve root folder %q: %w", root, err)
+	}
+	if realRoot, serr := filepath.EvalSymlinks(absRoot); serr == nil {
+		return filepath.Clean(realRoot), nil
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return "", fmt.Errorf("evaluate symlinks on root folder %q: %w", root, serr)
+	}
+	return filepath.Clean(absRoot), nil
 }
 
 func validateRootFolderPath(raw string) (string, error) {

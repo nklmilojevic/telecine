@@ -205,7 +205,7 @@ func scanDownloadMedia(
 				return fmt.Errorf("%w: partial marker %q", ErrDownloadNotReady, entryPath)
 			}
 
-			if strings.HasSuffix(name, TempFileSuffix) {
+			if strings.HasSuffix(name, TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
 				return nil
 			}
 

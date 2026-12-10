@@ -632,3 +632,222 @@ func TestMovieDeleteAndUpdateRestrictedToConfiguredRootFolders(t *testing.T) {
 		t.Fatalf("expected outside victim file intact after refused DeleteMovie, err=%v", err)
 	}
 }
+
+func TestDeleteMovieProtectsNestedConfiguredRoots(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine-nested.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	parentRoot := filepath.Join(tmp, "library")
+	childRoot := filepath.Join(parentRoot, "kids")
+	nestedSub := filepath.Join(parentRoot, "archive")
+	grandchildRoot := filepath.Join(nestedSub, "4k")
+	for _, d := range []string{parentRoot, childRoot, nestedSub, grandchildRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	childSentinel := filepath.Join(childRoot, "keep-child.mkv")
+	if err := os.WriteFile(childSentinel, []byte("precious-kids"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	grandchildSentinel := filepath.Join(grandchildRoot, "keep-4k.mkv")
+	if err := os.WriteFile(grandchildSentinel, []byte("precious-4k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	nowStr := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	for _, rfPath := range []string{parentRoot, childRoot, grandchildRoot} {
+		if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+			Path:       rfPath,
+			Accessible: 1,
+			CreatedAt:  nowStr,
+			UpdatedAt:  nowStr,
+		}); err != nil {
+			t.Fatalf("CreateRootFolder(%q): %v", rfPath, err)
+		}
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:       "HD-1080p",
+		Cutoff:     7,
+		ItemsJson:  `[]`,
+		LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	// Case 1: Movie path equals nested child root while parentRoot sorts first in ListRootFolders.
+	movieEqualChild, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              888001,
+		Title:               "Nested Child Target",
+		OriginalTitle:       "Nested Child Target",
+		SortTitle:           "nested child target",
+		CleanTitle:          "nestedchildtarget",
+		Year:                2024,
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                childRoot,
+		RootFolderPath:      childRoot,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie equal child: %v", err)
+	}
+
+	// Case 2: Movie path is an ancestor directory containing grandchildRoot.
+	movieContainsRoot, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              888002,
+		Title:               "Ancestor Target",
+		OriginalTitle:       "Ancestor Target",
+		SortTitle:           "ancestor target",
+		CleanTitle:          "ancestortarget",
+		Year:                2024,
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                nestedSub,
+		RootFolderPath:      parentRoot,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie ancestor: %v", err)
+	}
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	if err := svc.DeleteMovie(ctx, movieEqualChild.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("DeleteMovie targeting nested child root expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+	if _, err := os.Stat(childSentinel); err != nil {
+		t.Fatalf("nested child root contents were deleted: %v", err)
+	}
+
+	if err := svc.DeleteMovie(ctx, movieContainsRoot.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("DeleteMovie targeting ancestor of nested root expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+	if _, err := os.Stat(grandchildSentinel); err != nil {
+		t.Fatalf("grandchild root contents were deleted: %v", err)
+	}
+}
+
+func TestUpdateMovieAndValidateMoveRejectSymlinkedDestinationParent(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine-move.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	rootDir := filepath.Join(tmp, "movies")
+	outsideDir := filepath.Join(tmp, "outside")
+	oldMovieDir := filepath.Join(rootDir, "Arrival (2016)")
+	for _, d := range []string{rootDir, outsideDir, oldMovieDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Symlink inside rootDir pointing outside rootDir.
+	symlinkParent := filepath.Join(rootDir, "escaped-parent")
+	if err := os.Symlink(outsideDir, symlinkParent); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	nowStr := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:       "HD-1080p",
+		Cutoff:     7,
+		ItemsJson:  `[]`,
+		LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	movieRow, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              777001,
+		Title:               "Arrival",
+		OriginalTitle:       "Arrival",
+		SortTitle:           "arrival",
+		CleanTitle:          "arrival",
+		Year:                2016,
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                oldMovieDir,
+		RootFolderPath:      rootDir,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  1,
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		AddedAt:             nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie: %v", err)
+	}
+
+	svc, err := library.NewService(library.ServiceConfig{
+		Store:     st,
+		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	loaded, err := svc.GetMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatalf("GetMovie: %v", err)
+	}
+
+	// Destination with missing tail under a symlinked parent pointing outside rootDir.
+	escapedDest := filepath.Join(symlinkParent, "Arrival (2016)")
+	badUpdate := *loaded
+	badUpdate.Path = escapedDest
+	if _, err := svc.UpdateMovie(ctx, badUpdate); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("UpdateMovie with symlinked parent expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+
+	// ValidateMovieMove must reject both escaped destination and escaped/root source.
+	if _, _, err := svc.ValidateMovieMove(ctx, oldMovieDir, escapedDest); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("ValidateMovieMove escaped dest expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+	if _, _, err := svc.ValidateMovieMove(ctx, outsideDir, filepath.Join(rootDir, "Valid (2016)")); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("ValidateMovieMove outside src expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+	if _, _, err := svc.ValidateMovieMove(ctx, rootDir, filepath.Join(rootDir, "Valid (2016)")); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("ValidateMovieMove root src expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+	validDest := filepath.Join(rootDir, "Arrival Renamed (2016)")
+	if _, _, err := svc.ValidateMovieMove(ctx, oldMovieDir, validDest); err != nil {
+		t.Fatalf("ValidateMovieMove valid move failed: %v", err)
+	}
+}

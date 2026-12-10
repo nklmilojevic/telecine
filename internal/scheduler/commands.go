@@ -46,6 +46,8 @@ var (
 	ErrUnknownCommand = errors.New("unknown command")
 	// ErrCommandNotFound indicates the requested command ID does not exist.
 	ErrCommandNotFound = errors.New("command not found")
+	// ErrCommandConflict indicates an active command on the same target uses conflicting options.
+	ErrCommandConflict = errors.New("conflicting active command")
 )
 
 // MoviesSearchBody is the JSON body for the MoviesSearch command.
@@ -191,6 +193,10 @@ type CommandRunner struct {
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
 	wakeCh      chan struct{}
+
+	// Unexported test hooks for deterministic worker/claim boundary synchronization.
+	onWorkerIdle func()
+	onAfterClaim func(cmdID int64)
 }
 
 // NewCommandRunner constructs a CommandRunner backed by st and optional EventBus.
@@ -522,6 +528,9 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 			conv, cerr := commandFromSQLC(existing)
 			if cerr != nil {
 				return cerr
+			}
+			if conflictErr := checkScanImportModeConflict(name, conv, bodyJSON); conflictErr != nil {
+				return conflictErr
 			}
 			out = conv
 			return nil
@@ -871,6 +880,9 @@ func (r *CommandRunner) workerLoop(ctx context.Context) {
 			continue
 		}
 		if !ok {
+			if r.onWorkerIdle != nil {
+				r.onWorkerIdle()
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -881,6 +893,9 @@ func (r *CommandRunner) workerLoop(ctx context.Context) {
 
 		// Cascade wakeup to another idle worker so concurrently queued commands run in parallel.
 		r.signalWake()
+		if r.onAfterClaim != nil {
+			r.onAfterClaim(cmd.ID)
+		}
 		r.executeClaimedCommand(ctx, cmd, entry)
 	}
 }
@@ -935,7 +950,9 @@ func (r *CommandRunner) claimNextCommand(runnerCtx context.Context) (domain.Comm
 		if entry != nil {
 			entry.cancel()
 			r.activeMu.Lock()
-			delete(r.active, claimed.ID)
+			if r.active[claimed.ID] == entry {
+				delete(r.active, claimed.ID)
+			}
 			r.activeMu.Unlock()
 			close(entry.done)
 		}
@@ -951,7 +968,9 @@ func (r *CommandRunner) executeClaimedCommand(runnerCtx context.Context, cmd dom
 	defer func() {
 		entry.cancel()
 		r.activeMu.Lock()
-		delete(r.active, cmd.ID)
+		if r.active[cmd.ID] == entry {
+			delete(r.active, cmd.ID)
+		}
 		r.activeMu.Unlock()
 		close(entry.done)
 	}()
@@ -1147,6 +1166,51 @@ func commandFromSQLC(row sqlc.Command) (domain.Command, error) {
 		StartedAt:        startedAt,
 		EndedAt:          endedAt,
 	}, nil
+}
+
+func checkScanImportModeConflict(name string, existing domain.Command, incomingBodyJSON string) error {
+	switch strings.TrimSpace(name) {
+	case CommandDownloadedMoviesScan:
+		var prev, next DownloadedMoviesScanBody
+		if err := decodeCommandBody(existing.BodyJSON, &prev); err != nil {
+			return err
+		}
+		if err := decodeCommandBody(incomingBodyJSON, &next); err != nil {
+			return err
+		}
+		prevMode := normalizeScanImportMode(prev.ImportMode)
+		nextMode := normalizeScanImportMode(next.ImportMode)
+		if prevMode != nextMode {
+			return fmt.Errorf("%w: active %s command %d uses importMode=%q, cannot enqueue importMode=%q for the same path", ErrCommandConflict, name, existing.ID, prevMode, nextMode)
+		}
+	case CommandDownloadedEpisodesScan:
+		var prev, next DownloadedEpisodesScanBody
+		if err := decodeCommandBody(existing.BodyJSON, &prev); err != nil {
+			return err
+		}
+		if err := decodeCommandBody(incomingBodyJSON, &next); err != nil {
+			return err
+		}
+		prevMode := normalizeScanImportMode(prev.ImportMode)
+		nextMode := normalizeScanImportMode(next.ImportMode)
+		if prevMode != nextMode {
+			return fmt.Errorf("%w: active %s command %d uses importMode=%q, cannot enqueue importMode=%q for the same path", ErrCommandConflict, name, existing.ID, prevMode, nextMode)
+		}
+	}
+	return nil
+}
+
+func normalizeScanImportMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "move":
+		return "move"
+	case "copy":
+		return "copy"
+	case "hardlink":
+		return "hardlink"
+	default:
+		return "auto"
+	}
 }
 
 func nullTimeStr(t *time.Time) sql.NullString {

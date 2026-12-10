@@ -106,6 +106,15 @@ type tvDecisionState struct {
 	indexers             map[int64]domain.IndexerConfig
 	proxies              []domain.IndexerProxyConfig
 	settings             loadedSettings
+	staleSeries          map[int64]bool
+}
+
+type tvUpgradeRejectedError struct {
+	reason decision.UpgradeRejectReason
+}
+
+func (e *tvUpgradeRejectedError) Error() string {
+	return fmt.Sprintf("Not an upgrade for existing episode file (%s)", e.reason)
 }
 
 type failedTVRetryTarget struct {
@@ -547,10 +556,12 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 		return TrackedTVDownload{}, err
 	}
 
-	proxies, _ := s.loadIndexerProxies(ctx)
-
 	var payload *indexer.DownloadedPayload
 	if idxCfg, ok := idxMap[release.IndexerID]; ok {
+		proxies, perr := s.loadIndexerProxies(ctx)
+		if perr != nil {
+			return TrackedTVDownload{}, perr
+		}
 		idxClient, cerr := s.buildIndexerClient(idxCfg, proxies)
 		if cerr != nil {
 			return TrackedTVDownload{}, cerr
@@ -1286,6 +1297,7 @@ func (s *Service) evaluateAndGrabTVReleases(
 	}
 
 	var decisions []decision.EpisodeDecision
+	freeSpaceCache := make(map[string]*int64)
 	for _, pr := range parsedReleases {
 		remote, matched := mapParsedReleaseToRemoteEpisode(pr, tvCtx, episodeFilesByID)
 		if !matched {
@@ -1293,7 +1305,13 @@ func (s *Service) evaluateAndGrabTVReleases(
 		}
 		remote.ReleaseSource = source
 		remote.MappedFromSearch = tvCtx.SearchCriteria != nil
-		decisions = append(decisions, s.episodeEngine.Evaluate(tvCtx, remote))
+		evalCtx := tvCtx
+		if !evalCtx.SkipFreeSpaceCheck && remote.Series != nil {
+			if avail := s.availableSpaceForSeriesCached(*remote.Series, freeSpaceCache); avail != nil {
+				evalCtx.FreeSpaceBytes = avail
+			}
+		}
+		decisions = append(decisions, s.episodeEngine.Evaluate(evalCtx, remote))
 	}
 	if len(decisions) == 0 {
 		return 0, newlyGrabbed, nil
@@ -1437,6 +1455,18 @@ func (s *Service) processPolledTVItem(
 			}
 			return
 		}
+		if tvState.staleSeries[series.ID] {
+			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
+				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
+			}
+			td.Warn("Series state stale", fmt.Sprintf("Skipped import for series %d after earlier state refresh error", series.ID))
+			res.Blocked++
+			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
+			if prevSnap.changed(td) {
+				*tvQueueChanged = true
+			}
+			return
+		}
 
 		sceneName := item.Title
 		if grabbed := latestHistoryEventOfType(baseHistory, domain.HistoryEventGrabbed); grabbed != nil && strings.TrimSpace(grabbed.SourceTitle) != "" {
@@ -1444,19 +1474,12 @@ func (s *Service) processPolledTVItem(
 		}
 
 		// Downgrade protection: if this completed TV download was NOT grabbed by Telecine,
-		// verify it upgrades existing episode files under the series' quality profile.
+		// evaluate the upgrade against the importer's resolved candidate metadata and matched
+		// episodes before transferring or superseding any files on disk.
+		var validateCandidates func([]importer.EpisodeCandidateAssessment) error
 		if !hasHistoryEventType(baseHistory, domain.HistoryEventGrabbed) {
-			if reason := s.checkCompletedTVUpgrade(series, *tvState, epIDs, sceneName, td.Quality, settings.tvMediaManagement); reason != decision.UpgradeRejectNone {
-				if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
-					_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
-				}
-				td.Warn("Not an upgrade", fmt.Sprintf("Not an upgrade for existing episode file (%s)", reason))
-				res.Blocked++
-				s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-				if prevSnap.changed(td) {
-					*tvQueueChanged = true
-				}
-				return
+			validateCandidates = func(candidates []importer.EpisodeCandidateAssessment) error {
+				return s.validateCompletedTVUpgradeCandidates(series, *tvState, sceneName, settings.tvMediaManagement, candidates)
 			}
 		}
 
@@ -1473,6 +1496,7 @@ func (s *Service) processPolledTVItem(
 			AllowedDownloadDirs: allowedDirs,
 			Protocol:            item.Protocol,
 			CanMoveFiles:        item.CanMoveFiles,
+			ValidateCandidates:  validateCandidates,
 		})
 
 		if impErr == nil {
@@ -1491,16 +1515,36 @@ func (s *Service) processPolledTVItem(
 				s.emitTVImportEffects(ctx, series, impRes, entry.cfg.Name, item.DownloadID, now)
 			}
 		} else {
+			// A multi-file import may have committed earlier episodes before failing on a later
+			// file or sidecar. Refresh series episode/file maps from SQLite so subsequent items
+			// in the same poll cycle evaluate against committed state.
+			var upgErr *tvUpgradeRejectedError
+			isUpgradeReject := errors.As(impErr, &upgErr)
+			if !isUpgradeReject {
+				if rerr := s.refreshSeriesTVState(ctx, tvState, series.ID); rerr != nil {
+					if impRes != nil && len(impRes.ImportedFiles) > 0 {
+						updateTVStateAfterImport(tvState, series.ID, impRes)
+					}
+					if tvState.staleSeries == nil {
+						tvState.staleSeries = make(map[int64]bool)
+					}
+					tvState.staleSeries[series.ID] = true
+				}
+			}
+
 			// Completed TV download import errors must block for retry/manual inspection
 			// rather than blocklisting and deleting a valid completed download.
 			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
 				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
 			}
 			title := "Import blocked"
-			if !isBlockedTVImportErr(impErr) {
+			msg := impErr.Error()
+			if isUpgradeReject {
+				title = "Not an upgrade"
+			} else if !isBlockedTVImportErr(impErr) {
 				title = "Import failed"
 			}
-			td.Warn(title, impErr.Error())
+			td.Warn(title, msg)
 			res.Blocked++
 		}
 	}
@@ -1549,151 +1593,163 @@ func updateTVStateAfterImport(tvState *tvDecisionState, seriesID int64, impRes *
 	tvState.episodesBySeries[seriesID] = seriesEps
 }
 
-func (s *Service) checkCompletedTVUpgrade(
+func (s *Service) refreshSeriesTVState(ctx context.Context, tvState *tvDecisionState, seriesID int64) error {
+	if tvState == nil {
+		return nil
+	}
+	q := s.store.ReadQueries()
+	epRows, err := q.ListEpisodesBySeries(ctx, seriesID)
+	if err != nil {
+		return fmt.Errorf("reload episodes for series %d: %w", seriesID, err)
+	}
+	efRows, err := q.ListEpisodeFilesBySeries(ctx, seriesID)
+	if err != nil {
+		return fmt.Errorf("reload episode files for series %d: %w", seriesID, err)
+	}
+
+	for _, oldEF := range tvState.episodeFilesBySeries[seriesID] {
+		delete(tvState.episodeFilesByID, oldEF.ID)
+		delete(tvState.episodesByFileID, oldEF.ID)
+	}
+
+	eps := make([]domain.Episode, 0, len(epRows))
+	for _, r := range epRows {
+		ep := episodeFromSQLC(r)
+		eps = append(eps, ep)
+		tvState.episodesByID[ep.ID] = ep
+		if ep.EpisodeFileID != nil && *ep.EpisodeFileID > 0 {
+			tvState.episodesByFileID[*ep.EpisodeFileID] = append(tvState.episodesByFileID[*ep.EpisodeFileID], ep)
+		}
+	}
+	tvState.episodesBySeries[seriesID] = eps
+
+	efs := make([]domain.EpisodeFile, 0, len(efRows))
+	for _, efr := range efRows {
+		ef, convErr := episodeFileFromSQLC(efr)
+		if convErr != nil {
+			return convErr
+		}
+		efs = append(efs, ef)
+		tvState.episodeFilesByID[ef.ID] = ef
+	}
+	tvState.episodeFilesBySeries[seriesID] = efs
+	return nil
+}
+
+func (s *Service) validateCompletedTVUpgradeCandidates(
 	series domain.Series,
 	tvState tvDecisionState,
-	epIDs []int64,
 	sourceTitle string,
-	trackedQuality *domain.QualityModel,
 	tvMM tvMediaManagementSettings,
-) decision.UpgradeRejectReason {
+	candidates []importer.EpisodeCandidateAssessment,
+) error {
 	profile, ok := tvState.profiles[series.QualityProfileID]
 	if !ok {
-		return decision.UpgradeRejectNone
+		return nil
+	}
+
+	var pending []importer.EpisodeCandidateAssessment
+	hasAnyExisting := false
+	for _, c := range candidates {
+		if c.AlreadyImported || len(c.Episodes) == 0 {
+			continue
+		}
+		pending = append(pending, c)
+		if len(c.ExistingFiles) > 0 {
+			hasAnyExisting = true
+		}
+	}
+	if len(pending) == 0 || !hasAnyExisting {
+		return nil
 	}
 
 	parsedRes := parseEpisodeOrSeasonTitle(sourceTitle)
 	var parsed *domain.ParsedEpisodeInfo
-	var seasonNums []int
 	if parsedRes != nil {
 		parsed = parsedRes.Episode
-		seasonNums = parsedRes.SeasonNumbers
 	}
+	isSeasonPack := parsed != nil && parsed.FullSeason
 
-	candQuality := parser.ParseQuality(sourceTitle)
-	if candQuality.Quality.ID == 0 && parsed != nil && parsed.Quality.Quality.ID != 0 {
-		candQuality = parsed.Quality
-	}
-	if candQuality.Quality.ID == 0 && trackedQuality != nil {
-		candQuality = *trackedQuality
-	}
-	if candQuality.Quality.ID == 0 {
-		return decision.UpgradeRejectNone
-	}
-
-	targetEpisodes := make([]domain.Episode, 0, len(epIDs))
-	for _, id := range epIDs {
-		if ep, exists := tvState.episodesByID[id]; exists {
-			targetEpisodes = append(targetEpisodes, ep)
-		}
-	}
-	if len(targetEpisodes) == 0 && parsed != nil {
-		targetEpisodes = matchParsedEpisodes(series, tvState.episodesBySeries[series.ID], parsed, seasonNums)
-	}
-	if len(targetEpisodes) == 0 {
-		return decision.UpgradeRejectNone
-	}
-
-	seenFileIDs := make(map[int64]struct{})
-	var existingFiles []domain.EpisodeFile
-	missingCount := 0
-	for _, ep := range targetEpisodes {
-		if ep.EpisodeFileID == nil || *ep.EpisodeFileID <= 0 {
-			missingCount++
-			continue
-		}
-		ef, exists := tvState.episodeFilesByID[*ep.EpisodeFileID]
-		if !exists {
-			missingCount++
-			continue
-		}
-		if _, dup := seenFileIDs[ef.ID]; !dup {
-			seenFileIDs[ef.ID] = struct{}{}
-			existingFiles = append(existingFiles, ef)
-		}
-	}
-	if len(existingFiles) == 0 {
-		return decision.UpgradeRejectNone
-	}
-
-	if !profileAllowsQuality(profile, candQuality.Quality.ID) {
-		return decision.UpgradeRejectBetterQuality
-	}
-
-	var candCFs []domain.CustomFormat
-	if len(tvState.formats) > 0 {
-		candLangs := parser.ParseLanguages(sourceTitle)
-		if len(candLangs) == 0 {
-			candLangs = []domain.Language{domain.LanguageUnknown}
-		}
-		candGroup := ""
-		if parsed != nil {
-			candGroup = parsed.ReleaseGroup
-		}
-		candInput := customformat.Input{
-			SimpleReleaseTitle: parser.SimplifyTitle(sourceTitle),
-			Filename:           sourceTitle,
-			ReleaseGroup:       candGroup,
-			Quality:            candQuality,
-			Languages:          candLangs,
-			OriginalLanguage:   series.OriginalLanguage,
-			Year:               series.Year,
-		}
-		if m, cerr := customformat.Calculate(tvState.formats, candInput); cerr == nil {
-			candCFs = m
-		}
-	}
-
-	isSeasonPack := (parsed != nil && parsed.FullSeason) || len(targetEpisodes) > 1
 	if isSeasonPack {
-		upgradedCount := missingCount
+		total := 0
+		upgradedCount := 0
 		var firstReject decision.UpgradeRejectReason
-		for _, ep := range targetEpisodes {
-			if ep.EpisodeFileID == nil || *ep.EpisodeFileID <= 0 {
-				continue
+		for _, cand := range pending {
+			existingByID := make(map[int64]domain.EpisodeFile, len(cand.ExistingFiles))
+			for _, ef := range cand.ExistingFiles {
+				existingByID[ef.ID] = ef
 			}
-			ef, exists := tvState.episodeFilesByID[*ep.EpisodeFileID]
-			if !exists {
-				continue
-			}
-			existingCFs := calculateEpisodeFileCFs(tvState.formats, series, ef)
-			reason := decision.IsUpgradable(profile, ef.Quality, existingCFs, candQuality, candCFs, tvMM.downloadPropersAndRepacks)
-			if reason == decision.UpgradeRejectNone {
-				upgradedCount++
-			} else if firstReject == decision.UpgradeRejectNone {
-				firstReject = reason
+			candQuality := cand.EpisodeFile.Quality
+			for _, ep := range cand.Episodes {
+				total++
+				if ep.EpisodeFileID == nil || *ep.EpisodeFileID <= 0 {
+					upgradedCount++
+					continue
+				}
+				ef, exists := existingByID[*ep.EpisodeFileID]
+				if !exists {
+					ef, exists = tvState.episodeFilesByID[*ep.EpisodeFileID]
+				}
+				if !exists {
+					upgradedCount++
+					continue
+				}
+				if candQuality.Quality.ID == domain.QualityUnknown.ID || !profileAllowsQuality(profile, candQuality.Quality.ID) {
+					if firstReject == decision.UpgradeRejectNone {
+						firstReject = decision.UpgradeRejectBetterQuality
+					}
+					continue
+				}
+				existingCFs := calculateEpisodeFileCFs(tvState.formats, series, ef)
+				reason := decision.IsUpgradable(profile, ef.Quality, existingCFs, candQuality, cand.CustomFormats, tvMM.downloadPropersAndRepacks)
+				if reason == decision.UpgradeRejectNone {
+					upgradedCount++
+				} else if firstReject == decision.UpgradeRejectNone {
+					firstReject = reason
+				}
 			}
 		}
 
-		total := len(targetEpisodes)
+		if total == 0 {
+			return nil
+		}
 		pct := float64(upgradedCount) / float64(total) * 100.0
 		switch tvMM.seasonPackUpgrade {
 		case decision.SeasonPackUpgradeAny:
 			if upgradedCount > 0 {
-				return decision.UpgradeRejectNone
+				return nil
 			}
 		case decision.SeasonPackUpgradeThreshold:
 			if pct >= tvMM.seasonPackUpgradeThreshold {
-				return decision.UpgradeRejectNone
+				return nil
 			}
 		default:
 			if upgradedCount == total {
-				return decision.UpgradeRejectNone
+				return nil
 			}
 		}
-		if firstReject != decision.UpgradeRejectNone {
-			return firstReject
+		if firstReject == decision.UpgradeRejectNone {
+			firstReject = decision.UpgradeRejectBetterQuality
 		}
-		return decision.UpgradeRejectBetterQuality
+		return &tvUpgradeRejectedError{reason: firstReject}
 	}
 
-	for _, ef := range existingFiles {
-		existingCFs := calculateEpisodeFileCFs(tvState.formats, series, ef)
-		if reason := decision.IsUpgradable(profile, ef.Quality, existingCFs, candQuality, candCFs, tvMM.downloadPropersAndRepacks); reason != decision.UpgradeRejectNone {
-			return reason
+	for _, cand := range pending {
+		if len(cand.ExistingFiles) == 0 {
+			continue
+		}
+		candQuality := cand.EpisodeFile.Quality
+		if candQuality.Quality.ID == domain.QualityUnknown.ID || !profileAllowsQuality(profile, candQuality.Quality.ID) {
+			return &tvUpgradeRejectedError{reason: decision.UpgradeRejectBetterQuality}
+		}
+		for _, ef := range cand.ExistingFiles {
+			existingCFs := calculateEpisodeFileCFs(tvState.formats, series, ef)
+			if reason := decision.IsUpgradable(profile, ef.Quality, existingCFs, candQuality, cand.CustomFormats, tvMM.downloadPropersAndRepacks); reason != decision.UpgradeRejectNone {
+				return &tvUpgradeRejectedError{reason: reason}
+			}
 		}
 	}
-	return decision.UpgradeRejectNone
+	return nil
 }
 
 func calculateEpisodeFileCFs(formats []domain.CustomFormat, series domain.Series, ef domain.EpisodeFile) []domain.CustomFormat {
@@ -2235,7 +2291,7 @@ func (s *Service) buildTVEvalContext(st tvDecisionState, criteria *decision.Epis
 	ctx.SeasonPackUpgradeThreshold = st.settings.tvMediaManagement.seasonPackUpgradeThreshold
 	ctx.AutoUnmonitorPreviouslyDownloadedEps = st.settings.tvMediaManagement.autoUnmonitorPreviouslyDownloadedEps
 	ctx.SkipFreeSpaceCheck = st.settings.tvMediaManagement.skipFreeSpaceCheckWhenImporting
-	if st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting > 0 {
+	if st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting >= 0 {
 		ctx.MinimumFreeSpaceBytes = st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting * 1024 * 1024
 	}
 	ctx.EnableCompletedDownloadHandling = st.settings.tvMediaManagement.enableCompletedDownloadHandling
@@ -2248,8 +2304,43 @@ func (s *Service) buildTVEvalContext(st tvDecisionState, criteria *decision.Epis
 			bySeason[ep.SeasonNumber] = append(bySeason[ep.SeasonNumber], ep)
 		}
 		ctx.SeasonEpisodes = bySeason
+		if !ctx.SkipFreeSpaceCheck {
+			if ser, ok := st.seriesByID[criteria.SeriesID]; ok {
+				ctx.FreeSpaceBytes = s.availableSpaceForSeriesCached(ser, nil)
+			}
+		}
 	}
 	return ctx
+}
+
+func (s *Service) availableSpaceForSeriesCached(series domain.Series, cache map[string]*int64) *int64 {
+	targetPath := strings.TrimSpace(series.Path)
+	if targetPath == "" {
+		targetPath = strings.TrimSpace(series.RootFolderPath)
+	}
+	if targetPath == "" {
+		return nil
+	}
+	key := filepath.Clean(targetPath)
+	if cache != nil {
+		if cached, ok := cache[key]; ok {
+			return cached
+		}
+	}
+	provider := s.freeSpaceProvider
+	if provider == nil {
+		provider = defaultAvailableDiskSpace
+	}
+	avail, err := provider(key)
+	var out *int64
+	if err == nil && avail >= 0 {
+		v := avail
+		out = &v
+	}
+	if cache != nil {
+		cache[key] = out
+	}
+	return out
 }
 
 func (s *Service) loadAllSeries(ctx context.Context) (map[int64]domain.Series, []domain.Series, error) {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -948,15 +949,16 @@ func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ListEpisodes: %v", err)
 			}
+			gotMonitoredPairs := make(map[[2]int]bool, len(eps))
 			for _, ep := range eps {
 				key := [2]int{ep.SeasonNumber, ep.EpisodeNumber}
-				want, ok := tc.wantMonitoredPairs[key]
-				if !ok {
-					t.Fatalf("unexpected episode %v", key)
+				if _, dup := gotMonitoredPairs[key]; dup {
+					t.Fatalf("mode %s duplicate episode %v", tc.name, key)
 				}
-				if ep.Monitored != want {
-					t.Fatalf("mode %s S%02dE%02d Monitored = %v, want %v", tc.name, ep.SeasonNumber, ep.EpisodeNumber, ep.Monitored, want)
-				}
+				gotMonitoredPairs[key] = ep.Monitored
+			}
+			if !maps.Equal(gotMonitoredPairs, tc.wantMonitoredPairs) {
+				t.Fatalf("mode %s persisted monitored map = %v, want %v", tc.name, gotMonitoredPairs, tc.wantMonitoredPairs)
 			}
 		})
 	}
