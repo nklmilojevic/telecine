@@ -240,17 +240,17 @@ func newTestImporter(env *testEnv, opts ...func(*importer.Config)) *importer.Imp
 	return importer.New(env.store, mediainfo.NewFFProbe(), organizer.NewBuilder(cfg.NamingConfig), cfg)
 }
 
-func inodeOf(t *testing.T, p string) uint64 {
+func sameTestFile(t *testing.T, first, second string) bool {
 	t.Helper()
-	info, err := os.Stat(p)
+	firstInfo, err := os.Stat(first)
 	if err != nil {
-		t.Fatalf("stat %q: %v", p, err)
+		t.Fatalf("stat %q: %v", first, err)
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		t.Fatalf("unexpected Stat_t type %T", info.Sys())
+	secondInfo, err := os.Stat(second)
+	if err != nil {
+		t.Fatalf("stat %q: %v", second, err)
 	}
-	return st.Ino
+	return os.SameFile(firstInfo, secondInfo)
 }
 
 func TestApplyRemotePathMappings(t *testing.T) {
@@ -319,20 +319,8 @@ func TestHardlinkImportWithRealFFProbeAndIdempotency(t *testing.T) {
 		t.Fatalf("expected AlreadyImported=false on first import")
 	}
 
-	// Verify true hardlink (os.SameFile + matching inode).
-	srcInfo, err := os.Stat(featureFile)
-	if err != nil {
-		t.Fatalf("stat src: %v", err)
-	}
-	dstInfo, err := os.Stat(res.DestinationPath)
-	if err != nil {
-		t.Fatalf("stat dst: %v", err)
-	}
-	if !os.SameFile(srcInfo, dstInfo) {
-		t.Fatalf("expected os.SameFile(src, dst) == true")
-	}
-	if inodeOf(t, featureFile) != inodeOf(t, res.DestinationPath) {
-		t.Fatalf("expected identical inodes for hardlink")
+	if !sameTestFile(t, featureFile, res.DestinationPath) {
+		t.Fatal("expected source and destination to share the same file")
 	}
 
 	// Verify media_info_json persisted in SQLite.
@@ -448,7 +436,7 @@ func TestEXDEVFallbackAtomicCopyAndStaleTempCleanup(t *testing.T) {
 	if !res.Transfer.FallbackCopied || res.Transfer.ModeUsed != importer.TransferModeCopy {
 		t.Fatalf("expected FallbackCopied=true and ModeUsed=copy, got %+v", res.Transfer)
 	}
-	if inodeOf(t, srcFile) == inodeOf(t, res.DestinationPath) {
+	if sameTestFile(t, srcFile, res.DestinationPath) {
 		t.Fatalf("expected distinct inodes after EXDEV copy fallback")
 	}
 	if _, err := os.Stat(staleDestTmp); !os.IsNotExist(err) {
@@ -1241,26 +1229,15 @@ func TestMovieRollbackSamePathUpgradePreservesDestOnRestoreError(t *testing.T) {
 }
 
 func TestMovieImportMoveReportsSourceCleanupFailureAfterCommit(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root bypasses directory write permissions")
-	}
 	requireFFmpeg(t)
 	ctx := context.Background()
 	env := setupTestEnv(t)
 	oldTime := env.now.Add(-1 * time.Minute)
 
-	roDir := filepath.Join(env.downloadDir, "readonly-src")
-	if err := os.MkdirAll(roDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
-
-	srcFile := filepath.Join(roDir, "Arrival.2016.1080p.WEB-DL.x264-RO.mkv")
+	srcFile := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-RO.mkv")
 	generateTestVideo(t, srcFile, 2, oldTime)
 	resolvedSrcFile := mustEvalPath(t, srcFile)
-	if err := os.Chmod(roDir, 0o555); err != nil {
-		t.Fatalf("chmod roDir: %v", err)
-	}
+	unlinkErr := errors.New("injected movie source unlink failure")
 
 	impEXDEV := newTestImporter(env, func(cfg *importer.Config) {
 		cfg.TransferHooks = importer.TransferHooks{
@@ -1270,20 +1247,26 @@ func TestMovieImportMoveReportsSourceCleanupFailureAfterCommit(t *testing.T) {
 				}
 				return os.Rename(oldpath, newpath)
 			},
+			Remove: func(name string) error {
+				if filepath.Base(name) == filepath.Base(srcFile) {
+					return unlinkErr
+				}
+				return os.Remove(name)
+			},
 		}
 	})
 
-	res, err := impEXDEV.ImportDownload(ctx, importer.ImportRequest{
-		DownloadID:   "dl-move-ro",
+	req := importer.ImportRequest{
 		Title:        "Arrival.2016.1080p.WEB-DL.x264-RO",
 		SourcePath:   srcFile,
 		MovieID:      env.movie.ID,
 		Protocol:     domain.ProtocolUsenet,
 		CanMoveFiles: true,
 		TransferMode: importer.TransferModeMove,
-	})
-	if err == nil {
-		t.Fatalf("expected source cleanup error when source directory is read-only")
+	}
+	res, err := impEXDEV.ImportDownload(ctx, req)
+	if !errors.Is(err, unlinkErr) {
+		t.Fatalf("expected injected source cleanup error, got %v", err)
 	}
 	if !strings.Contains(err.Error(), resolvedSrcFile) {
 		t.Fatalf("expected error to identify source path %q, got: %v", resolvedSrcFile, err)
@@ -1293,6 +1276,17 @@ func TestMovieImportMoveReportsSourceCleanupFailureAfterCommit(t *testing.T) {
 	}
 	if _, serr := os.Stat(res.DestinationPath); serr != nil {
 		t.Fatalf("expected committed destination file preserved at %q: %v", res.DestinationPath, serr)
+	}
+	if err := os.Remove(srcFile); err != nil {
+		t.Fatalf("finish source removal before retry: %v", err)
+	}
+	retry, err := newTestImporter(env).ImportDownload(ctx, req)
+	if err != nil || retry == nil || !retry.AlreadyImported || retry.MovieFile.ID != res.MovieFile.ID {
+		t.Fatalf("empty manual retry should return the committed file: %+v, %v", retry, err)
+	}
+	key := "importer:pending_cleanup:movie:" + itoa(int(env.movie.ID))
+	if _, err := env.store.ReadQueries().GetSetting(ctx, key); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("empty manual retry did not retire source cleanup: %v", err)
 	}
 }
 
@@ -2137,8 +2131,8 @@ func TestMovieBackupRecoveryPreservesStoredFilenameWhitespace(t *testing.T) {
 			SourcePath: srcNew,
 			MovieID:    env.movie.ID,
 			Protocol:   domain.ProtocolTorrent,
-		}); err == nil {
-			t.Fatalf("expected simulated DB failure")
+		}); err == nil || !strings.Contains(err.Error(), "abort after recovery") {
+			t.Fatalf("expected injected history failure, got %v", err)
 		}
 
 		gotBytes, err := os.ReadFile(destPath)

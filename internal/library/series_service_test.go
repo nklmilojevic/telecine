@@ -1196,8 +1196,8 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 
 	// Case 1: Leading-space filename runs on all OSes (including Windows).
 	t.Run("leading space relative path", func(t *testing.T) {
-		epLeadingSpace := filepath.Join(seasonDir, " Space.Show.S01E03.mkv")
-		epTrimmedLeading := filepath.Join(seasonDir, "Space.Show.S01E03.mkv")
+		epLeadingSpace := filepath.Join(seriesDir, " Space.Show.S01E03.mkv")
+		epTrimmedLeading := filepath.Join(seriesDir, "Space.Show.S01E03.mkv")
 		if err := os.WriteFile(epLeadingSpace, []byte("leading-space"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1207,7 +1207,7 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 		efLead, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
 			SeriesID:      series.ID,
 			SeasonNumber:  1,
-			RelativePath:  filepath.Join("Season 01", " Space.Show.S01E03.mkv"),
+			RelativePath:  " Space.Show.S01E03.mkv",
 			Path:          "",
 			Size:          13,
 			DateAdded:     nowStr,

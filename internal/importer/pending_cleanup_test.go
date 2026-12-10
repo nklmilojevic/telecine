@@ -3,12 +3,19 @@ package importer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 func TestFileIdentityNonUnixContentHashRejectsEqualSizeEqualMtimeReplacement(t *testing.T) {
@@ -96,7 +103,7 @@ func TestFileIdentityNonUnixContentHashRejectsEqualSizeEqualMtimeReplacement(t *
 		t.Fatalf("captureFileIdentity(destPath): %v", err)
 	}
 	imp := &Importer{}
-	act := newPendingCleanupAction(pendingCleanupKindSource, "dl-weak", nil, srcPath, destPath, weakID)
+	act := newPendingCleanupAction(pendingCleanupKindSource, "dl-weak", 0, nil, srcPath, destPath, weakID)
 	act.KeepIdentity = &destID
 	committed := map[string]struct{}{filepath.Clean(destPath): {}}
 
@@ -106,6 +113,57 @@ func TestFileIdentityNonUnixContentHashRejectsEqualSizeEqualMtimeReplacement(t *
 	}
 	if _, statErr := os.Lstat(srcPath); statErr != nil {
 		t.Fatalf("expected source file to survive fail-closed identity check: %v", statErr)
+	}
+}
+
+func TestMoveFileToRecycleBinVerifiesCrossDeviceCopy(t *testing.T) {
+	for _, corruptCopy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("corrupt copy=%t", corruptCopy), func(t *testing.T) {
+			tmp := t.TempDir()
+			root := filepath.Join(tmp, "library")
+			if err := os.Mkdir(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			root, err := filepath.EvalSymlinks(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := filepath.Join(root, "video.mkv")
+			payload := []byte("complete video")
+			if err := os.WriteFile(src, payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			hooks := TransferHooks{Rename: func(from, to string) error {
+				if from == src {
+					return syscall.EXDEV
+				}
+				if corruptCopy {
+					if err := os.WriteFile(from, []byte("damaged video!"), 0o644); err != nil {
+						return err
+					}
+				}
+				return os.Rename(from, to)
+			}}
+			recycled, err := moveFileToRecycleBin(context.Background(), src, src, root, filepath.Join(tmp, "recycle"), hooks)
+			if corruptCopy {
+				if err == nil {
+					t.Fatal("recycle accepted a corrupt copy")
+				}
+				if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("source not preserved: %q, %v", got, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(recycled); err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("recycle copy = %q, %v", got, err)
+			}
+			if _, err := os.Lstat(src); !os.IsNotExist(err) {
+				t.Fatalf("source still exists after verified recycle copy: %v", err)
+			}
+		})
 	}
 }
 
@@ -182,7 +240,7 @@ func TestMoveFileToRecycleBinPreservesCopyOnSourceIdentityMismatch(t *testing.T)
 	}
 }
 
-func TestFileIdentityLargeFileRejectsSampledOnlyAndDetectsMiddleMutation(t *testing.T) {
+func TestFileIdentityCapturesEntireLargeFileAndRejectsLegacySampledJournal(t *testing.T) {
 	tmp := t.TempDir()
 	srcDir := filepath.Join(tmp, "downloads")
 	libDir := filepath.Join(tmp, "movies")
@@ -193,9 +251,7 @@ func TestFileIdentityLargeFileRejectsSampledOnlyAndDetectsMiddleMutation(t *test
 		}
 	}
 
-	// > 2 * fileIdentitySampleBytes (128 KiB) so sampled hashing skips the middle.
-	const payloadSize = 200 * 1024
-	payload := bytes.Repeat([]byte("A"), payloadSize)
+	payload := bytes.Repeat([]byte("ABCD"), 50*1024)
 	srcPath := filepath.Join(srcDir, "large.mkv")
 	destPath := filepath.Join(movieDir, "Arrival (2016).mkv")
 	fixedTime := time.Date(2025, 6, 7, 8, 9, 10, 0, time.UTC)
@@ -210,35 +266,26 @@ func TestFileIdentityLargeFileRejectsSampledOnlyAndDetectsMiddleMutation(t *test
 		t.Fatal(err)
 	}
 
-	// 1. Sampled-only identity (SysID == "", ContentHash prefixed with "sample:") MUST fail closed.
 	id, err := captureFileIdentity(srcPath)
 	if err != nil {
-		t.Fatalf("captureFileIdentity: %v", err)
+		t.Fatal(err)
 	}
-	if id.SysID != "" && !strings.HasPrefix(id.ContentHash, fileIdentitySampleHashPrefix) {
-		t.Fatalf("expected Unix large-file identity to use sampled hash prefix, got %q", id.ContentHash)
+	want := fmt.Sprintf("full:%x", sha256.Sum256(append(fmt.Appendf(nil, "size:%d\x00", len(payload)), payload...)))
+	if id.ContentHash != want {
+		t.Fatalf("captured digest %q, want full-file digest %q", id.ContentHash, want)
 	}
-	sampledOnly := id
-	sampledOnly.SysID = ""
-	if !strings.HasPrefix(sampledOnly.ContentHash, fileIdentitySampleHashPrefix) {
-		// Force a sampled digest explicitly in case running on a platform without SysID.
-		linfo, lerr := os.Lstat(srcPath)
-		if lerr != nil {
-			t.Fatal(lerr)
-		}
-		h, herr := computeFileContentHash(srcPath, linfo, false)
-		if herr != nil {
-			t.Fatal(herr)
-		}
-		sampledOnly.ContentHash = h
-	}
+	legacy := id
+	legacy.ContentHash = "sample:" + strings.Repeat("0", 64)
 
 	info, err := os.Lstat(srcPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, merr := sampledOnly.matchesFile(srcPath, info); merr == nil || ok {
-		t.Fatalf("expected sampled-only identity without SysID to fail closed, got ok=%v err=%v", ok, merr)
+	if ok, err := id.matchesFile(srcPath, info); err != nil || !ok {
+		t.Fatalf("expected full identity to verify: matched=%v err=%v", ok, err)
+	}
+	if ok, err := legacy.matchesFile(srcPath, info); err == nil || ok {
+		t.Fatalf("expected legacy sampled identity to fail closed: matched=%v err=%v", ok, err)
 	}
 
 	destID, err := captureFileIdentity(destPath)
@@ -246,7 +293,7 @@ func TestFileIdentityLargeFileRejectsSampledOnlyAndDetectsMiddleMutation(t *test
 		t.Fatal(err)
 	}
 	imp := &Importer{}
-	act := newPendingCleanupAction(pendingCleanupKindSource, "dl-sampled", nil, srcPath, destPath, sampledOnly)
+	act := newPendingCleanupAction(pendingCleanupKindSource, "dl-sampled", 0, nil, srcPath, destPath, legacy)
 	act.KeepIdentity = &destID
 	committed := map[string]struct{}{filepath.Clean(destPath): {}}
 	retire, _, _, execErr := imp.executePendingCleanupAction(context.Background(), act, movieDir, libDir, []string{srcDir}, committed)
@@ -257,38 +304,10 @@ func TestFileIdentityLargeFileRejectsSampledOnlyAndDetectsMiddleMutation(t *test
 		t.Fatalf("expected srcPath to survive sampled-only rejection: %v", serr)
 	}
 
-	// 2. Full-file digest (SysID == "", "full:...") matches original and detects a 1-byte mutation
-	// in the unsampled middle region even with identical size, mtime, head, and tail.
-	fullHash, err := computeFileContentHash(srcPath, info, true)
-	if err != nil {
-		t.Fatalf("computeFileContentHash(full=true): %v", err)
-	}
-	if !strings.HasPrefix(fullHash, fileIdentityFullHashPrefix) {
-		t.Fatalf("expected full digest prefix %q, got %q", fileIdentityFullHashPrefix, fullHash)
-	}
-	fullOnly := fileIdentity{
-		Size:        info.Size(),
-		ModTimeUnix: info.ModTime().UnixNano(),
-		ContentHash: fullHash,
-	}
-	if ok, merr := fullOnly.matchesFile(srcPath, info); merr != nil || !ok {
-		t.Fatalf("expected full-file identity to match original large file, got ok=%v err=%v", ok, merr)
-	}
-
-	mutated := append([]byte(nil), payload...)
-	mutated[100*1024] = 'B' // middle byte outside first/last 64 KiB
-	if err := os.WriteFile(srcPath, mutated, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(srcPath, fixedTime, fixedTime); err != nil {
-		t.Fatal(err)
-	}
-	mutInfo, err := os.Lstat(srcPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, merr := fullOnly.matchesFile(srcPath, mutInfo); merr != nil || ok {
-		t.Fatalf("expected full-file identity to reject middle-byte mutation (ok=false, err=nil), got ok=%v err=%v", ok, merr)
+	if pending, err := isPendingDisposalForPath([]pendingCleanupAction{
+		newPendingCleanupAction(pendingCleanupKindReplaced, "dl-sampled", 0, nil, srcPath, destPath, legacy),
+	}, srcPath); err == nil || pending {
+		t.Fatalf("rescan should report unverifiable pending disposal, got pending=%v err=%v", pending, err)
 	}
 }
 
@@ -318,7 +337,7 @@ func TestPendingReplacedCleanupRefusesDisposalWhenRetainedCopyMissingOrModified(
 	}
 
 	imp := &Importer{}
-	act := newPendingCleanupAction(pendingCleanupKindReplaced, "dl-rep", nil, oldPath, keepPath, oldID)
+	act := newPendingCleanupAction(pendingCleanupKindReplaced, "dl-rep", 0, nil, oldPath, keepPath, oldID)
 	act.KeepIdentity = &keepID
 	committed := map[string]struct{}{filepath.Clean(keepPath): {}}
 
@@ -344,6 +363,140 @@ func TestPendingReplacedCleanupRefusesDisposalWhenRetainedCopyMissingOrModified(
 	}
 	if _, serr := os.Lstat(oldPath); serr != nil {
 		t.Fatalf("expected oldPath preserved when retained copy missing: %v", serr)
+	}
+}
+
+func TestPendingCleanupRetriesOnlyRunForOriginatingClient(t *testing.T) {
+	for _, tv := range []bool{false, true} {
+		name := "movie"
+		if tv {
+			name = "episode"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			mediaDir := filepath.Join(tmp, "library", "show")
+			downloadDir := filepath.Join(tmp, "downloads")
+			for _, dir := range []string{mediaDir, downloadDir} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			root := filepath.Dir(mediaDir)
+			imp := New(st, nil, nil, Config{RootFolders: []string{root}, AllowedDownloadDirs: []string{downloadDir}})
+			src, dst := filepath.Join(downloadDir, "video.mkv"), filepath.Join(mediaDir, "video.mkv")
+			for _, path := range []string{src, dst} {
+				if err := os.WriteFile(path, []byte("transferred video"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			srcID, err := captureFileIdentity(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			destID, err := captureFileIdentity(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const downloadID = "shared-download-id"
+			const owner = 10
+			action := newPendingCleanupAction(pendingCleanupKindSource, downloadID, owner, []int64{1}, src, dst, srcID)
+			action.KeepIdentity = &destID
+			key := moviePendingCleanupKey(1)
+			if tv {
+				key = seriesPendingCleanupKey(1)
+			}
+			if err := imp.updatePendingCleanup(ctx, key, nil, []pendingCleanupAction{action}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			retry := func(clientID int64) error {
+				if tv {
+					_, err := imp.reconcilePendingEpisodeCleanup(ctx, 1, downloadID, clientID, []domain.Episode{{ID: 1}}, "", mediaDir, root, []string{downloadDir}, map[int64]sqlc.EpisodeFile{1: {Path: dst}})
+					return err
+				}
+				_, _, err := imp.reconcilePostCommitCleanupOnRetry(ctx, ImportRequest{DownloadID: downloadID, DownloadClientID: clientID}, domain.Movie{ID: 1, Path: mediaDir}, []sqlc.MovieFile{{Path: dst}})
+				return err
+			}
+			if err := retry(owner + 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(src); err != nil {
+				t.Fatalf("non-owning retry affected source: %v", err)
+			}
+			if tv {
+				// Resume a move interrupted after it set the source aside for unlinking.
+				held := action.sourceHoldPath(src)
+				if err := os.Mkdir(filepath.Dir(held), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(src, held); err != nil {
+					t.Fatal(err)
+				}
+				if err := retry(owner); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(held); !os.IsNotExist(err) {
+					t.Fatalf("confirmed held source still exists after retry: %v", err)
+				}
+			} else if err := retry(owner); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(src); !os.IsNotExist(err) {
+				t.Fatalf("owning retry did not remove source: %v", err)
+			}
+			if actions, err := imp.loadPendingCleanup(ctx, key); err != nil || len(actions) != 0 {
+				t.Fatalf("owning retry did not retire cleanup: %+v, %v", actions, err)
+			}
+		})
+	}
+}
+
+func TestPendingCleanupKeepsUnknownJournalAction(t *testing.T) {
+	var existing []pendingCleanupAction
+	const future = `{"id":"unsent","kind":"future","path":"preserve","metadata":{"needed":true}}`
+	if err := json.Unmarshal([]byte(`[{"id":"done","kind":"source"},`+future+`]`), &existing); err != nil {
+		t.Fatal(err)
+	}
+	imp := &Importer{}
+	retire, _, _, err := imp.executePendingCleanupAction(context.Background(), existing[1], "", "", nil, nil)
+	if err == nil || retire {
+		t.Fatalf("unknown cleanup action should remain pending: retire=%v err=%v", retire, err)
+	}
+	remaining, err := json.Marshal(mergePendingCleanupActions(existing, map[string]struct{}{"done": {}}, nil))
+	if err != nil || string(remaining) != "["+future+"]" {
+		t.Fatalf("unexpected rewritten journal: %s, %v", remaining, err)
+	}
+}
+
+func TestRescanRestoresLongSidecarBackupWithOriginalName(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "Show.S01E01."+strings.Repeat("language-tag-", 18)+".srt")
+	backup := sidecarBackupPath(dest)
+	if backup == dest+BackupFileSuffix {
+		t.Fatal("expected long-name backup")
+	}
+	if err := os.WriteFile(dest, []byte("original subtitle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSidecarBackup(dest, backup, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	imp := &Importer{}
+	rows := []sqlc.EpisodeFile{{Path: filepath.Join(dir, "Show.S01E01.mkv"), ID: 1}}
+	if err := imp.reconcileSeriesRecoveryBackups(ctx, rows, dir, dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "original subtitle" {
+		t.Fatalf("subtitle not recovered at exact original name: %q, %v", got, err)
+	}
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		t.Fatalf("backup path still exists after restoring: %v", err)
 	}
 }
 

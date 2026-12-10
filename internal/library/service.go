@@ -387,10 +387,9 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 		}
 		movie.RootFolderPath = cleanedRoot
 		if strings.TrimSpace(movie.Path) != "" {
-			if err := validateMoviePathInRoots([]string{cleanedRoot}, movie.Path); err != nil {
+			if movie.Path, err = validatedMediaPath([]string{cleanedRoot}, movie.Path); err != nil {
 				return nil, err
 			}
-			movie.Path = filepath.Clean(movie.Path)
 		}
 	} else if strings.TrimSpace(movie.Path) != "" {
 		if hasDotDot(movie.Path) {
@@ -409,7 +408,7 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 			return nil, err
 		}
 		if len(configuredRoots) > 0 {
-			if err := validateMoviePathInRoots(configuredRoots, movie.Path); err != nil {
+			if movie.Path, err = validatedMediaPath(configuredRoots, movie.Path); err != nil {
 				return nil, err
 			}
 		}
@@ -652,6 +651,20 @@ func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string
 		return "", "", err
 	}
 
+	oldInfo, _ := os.Stat(resolvedOld)
+	for ancestor := resolvedNew; ; ancestor = filepath.Dir(ancestor) {
+		if ancestor == resolvedOld {
+			return "", "", fmt.Errorf("%w: destination %q is inside source movie directory %q", importer.ErrPathOutsideAllowedRoot, resolvedNew, resolvedOld)
+		}
+		if oldInfo != nil {
+			if info, err := os.Stat(ancestor); err == nil && os.SameFile(oldInfo, info) {
+				return "", "", fmt.Errorf("%w: destination %q is inside source movie directory %q", importer.ErrPathOutsideAllowedRoot, resolvedNew, resolvedOld)
+			}
+		}
+		if filepath.Dir(ancestor) == ancestor {
+			break
+		}
+	}
 	return resolvedOld, resolvedNew, nil
 }
 
@@ -701,15 +714,22 @@ func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) 
 }
 
 func validateMoviePathInRoots(roots []string, targetPath string) error {
+	_, err := validatedMediaPath(roots, targetPath)
+	return err
+}
+
+// validatedMediaPath retains the configured root spelling for paths below it.
+// A path accepted only through its resolved target must be stored resolved.
+func validatedMediaPath(roots []string, targetPath string) (string, error) {
 	if hasDotDot(targetPath) {
-		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
+		return "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
 	}
 	if strings.TrimSpace(targetPath) == "" {
-		return fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, targetPath)
+		return "", fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, targetPath)
 	}
 	cleanTarget := filepath.Clean(targetPath)
 	if !filepath.IsAbs(cleanTarget) {
-		return fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, targetPath)
+		return "", fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, targetPath)
 	}
 
 	var existingRoots []string
@@ -741,12 +761,12 @@ func validateMoviePathInRoots(roots []string, targetPath string) error {
 				lastErr = err
 				continue
 			}
-			return nil
+			return cleanTarget, nil
 		}
 		resolvedTarget, cerr := importer.EnsureContained(root, cleanTarget)
 		if cerr != nil {
 			if errors.Is(cerr, importer.ErrPathTraversal) {
-				return cerr
+				return "", cerr
 			}
 			lastErr = cerr
 			continue
@@ -764,22 +784,22 @@ func validateMoviePathInRoots(roots []string, targetPath string) error {
 			lastErr = err
 			continue
 		}
-		return nil
+		return cleanTarget, nil
 	}
 
 	if len(existingRoots) > 0 {
 		resolvedTarget, matchedBase, cerr := importer.EnsureContainedInAny(existingRoots, cleanTarget)
 		if cerr == nil {
 			if resolvedTarget == matchedBase {
-				return fmt.Errorf("%w: %q resolves to root folder %q", importer.ErrPathOutsideAllowedRoot, targetPath, matchedBase)
+				return "", fmt.Errorf("%w: %q resolves to root folder %q", importer.ErrPathOutsideAllowedRoot, targetPath, matchedBase)
 			}
 			if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, roots); err != nil {
-				return err
+				return "", err
 			}
-			return nil
+			return resolvedTarget, nil
 		}
 		if errors.Is(cerr, importer.ErrPathTraversal) {
-			return cerr
+			return "", cerr
 		}
 		if lastErr == nil {
 			lastErr = cerr
@@ -787,9 +807,9 @@ func validateMoviePathInRoots(roots []string, targetPath string) error {
 	}
 
 	if lastErr != nil {
-		return lastErr
+		return "", lastErr
 	}
-	return fmt.Errorf("%w: movie path %q is outside configured root folders", importer.ErrPathOutsideAllowedRoot, targetPath)
+	return "", fmt.Errorf("%w: movie path %q is outside configured root folders", importer.ErrPathOutsideAllowedRoot, targetPath)
 }
 
 func ensureTargetDoesNotAffectAnyRoot(resolvedTarget string, roots []string) error {

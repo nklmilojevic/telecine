@@ -200,6 +200,9 @@ func scanDownloadMedia(
 
 			name := d.Name()
 			if d.IsDir() {
+				if strings.HasPrefix(name, sourceHoldDirPrefix) {
+					return filepath.SkipDir
+				}
 				if isUnpackingDirName(name) {
 					return fmt.Errorf("%w: unpacking directory %q", ErrDownloadNotReady, entryPath)
 				}

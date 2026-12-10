@@ -503,13 +503,8 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 			return nil, err
 		}
 		series.RootFolderPath = cleanedRoot
-		if strings.TrimSpace(series.Path) != "" {
-			if err := validateMoviePathInRoots([]string{cleanedRoot}, series.Path); err != nil {
-				return nil, err
-			}
-			series.Path = filepath.Clean(series.Path)
-		}
-	} else if strings.TrimSpace(series.Path) != "" {
+	}
+	if strings.TrimSpace(series.Path) != "" {
 		if hasDotDot(series.Path) {
 			return nil, fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, series.Path)
 		}
@@ -526,8 +521,10 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 	}
 
 	tags := dedupeInt64s(series.Tags)
-
-	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	pathChanged := errors.New("series path changed during validation")
+	var snapshot sqlc.Series
+	var path string
+	writeUpdate := func(q *sqlc.Queries) error {
 		existingRow, err := q.GetSeries(ctx, series.ID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -535,24 +532,18 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 			}
 			return fmt.Errorf("load existing series %d: %w", series.ID, err)
 		}
+		if existingRow.Path != snapshot.Path || existingRow.RootFolderPath != snapshot.RootFolderPath {
+			return pathChanged
+		}
 		existing, err := seriesFromSQLC(existingRow)
 		if err != nil {
 			return err
 		}
 
 		merged := mergeSeriesForUpdate(existing, series)
+		merged.Path = path
 		if merged.QualityProfileID <= 0 {
 			return fmt.Errorf("invalid quality_profile_id %d", merged.QualityProfileID)
-		}
-		if strings.TrimSpace(merged.RootFolderPath) != "" && strings.TrimSpace(merged.Path) != "" {
-			if err := validateMoviePathInRoots([]string{merged.RootFolderPath}, merged.Path); err != nil {
-				return err
-			}
-		}
-		if len(configuredRoots) > 0 && strings.TrimSpace(merged.Path) != "" {
-			if err := validateMoviePathInRoots(configuredRoots, merged.Path); err != nil {
-				return err
-			}
 		}
 
 		params, err := toUpdateSeriesParams(merged)
@@ -605,11 +596,47 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 		}
 
 		return nil
-	}); err != nil {
-		return nil, err
 	}
 
-	return s.Get(ctx, series.ID)
+	for {
+		snapshot, err = s.store.ReadQueries().GetSeries(ctx, series.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrSeriesNotFound
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load existing series %d: %w", series.ID, err)
+		}
+		path = series.Path
+		root := series.RootFolderPath
+		if strings.TrimSpace(path) == "" {
+			path = snapshot.Path
+		}
+		if strings.TrimSpace(root) == "" {
+			root = snapshot.RootFolderPath
+		}
+		if strings.TrimSpace(path) != "" {
+			if strings.TrimSpace(root) != "" {
+				path, err = validatedMediaPath([]string{root}, path)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if len(configuredRoots) > 0 {
+				path, err = validatedMediaPath(configuredRoots, path)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		err = s.store.WithTx(ctx, writeUpdate)
+		if errors.Is(err, pathChanged) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return s.Get(ctx, series.ID)
+	}
 }
 
 // Delete removes a series from the database (cascading seasons, episodes, episode files,

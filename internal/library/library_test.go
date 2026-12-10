@@ -848,9 +848,31 @@ func TestUpdateMovieAndValidateMoveRejectSymlinkedDestinationParent(t *testing.T
 	if _, _, err := svc.ValidateMovieMove(ctx, rootDir, filepath.Join(rootDir, "Valid (2016)")); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
 		t.Fatalf("ValidateMovieMove root src expected ErrPathOutsideAllowedRoot, got %v", err)
 	}
+	nestedDest := filepath.Join(oldMovieDir, "nested", "Arrival (2016)")
+	if _, _, err := svc.ValidateMovieMove(ctx, oldMovieDir, nestedDest); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("ValidateMovieMove nested destination accepted: %v", err)
+	}
 	validDest := filepath.Join(rootDir, "Arrival Renamed (2016)")
 	if _, _, err := svc.ValidateMovieMove(ctx, oldMovieDir, validDest); err != nil {
 		t.Fatalf("ValidateMovieMove valid move failed: %v", err)
+	}
+
+	alias := filepath.Join(outsideDir, "library-alias")
+	if err := os.Symlink(rootDir, alias); err != nil {
+		t.Fatal(err)
+	}
+	aliasedUpdate := *loaded
+	aliasedUpdate.Path = filepath.Join(alias, filepath.Base(validDest))
+	updated, err := svc.UpdateMovie(ctx, aliasedUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realRoot, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(realRoot, filepath.Base(validDest)); updated.Path != want {
+		t.Fatalf("UpdateMovie stored %q, want resolved in-root path %q", updated.Path, want)
 	}
 }
 

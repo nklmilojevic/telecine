@@ -25,9 +25,8 @@ const (
 	pendingCleanupKindSource   pendingCleanupKind = "source"
 	pendingCleanupKindReplaced pendingCleanupKind = "replaced"
 
-	fileIdentityHashChunkSize    int64 = 64 * 1024
-	fileIdentityFullHashPrefix         = "full:"
-	fileIdentitySampleHashPrefix       = "sample:"
+	fileIdentityFullHashPrefix = "full:"
+	sourceHoldDirPrefix        = ".telecine-source-"
 )
 
 type fileIdentity struct {
@@ -38,17 +37,40 @@ type fileIdentity struct {
 }
 
 type pendingCleanupAction struct {
-	ID             string             `json:"id"`
-	DownloadID     string             `json:"downloadId,omitempty"`
-	EpisodeIDs     []int64            `json:"episodeIds,omitempty"`
-	Kind           pendingCleanupKind `json:"kind"`
-	Path           string             `json:"path"`
-	KeepPath       string             `json:"keepPath,omitempty"`
-	KeepIdentity   *fileIdentity      `json:"keepIdentity,omitempty"`
-	SourcePath     string             `json:"sourcePath,omitempty"`
-	SourceIdentity *fileIdentity      `json:"sourceIdentity,omitempty"`
-	IsSidecar      bool               `json:"isSidecar,omitempty"`
-	Identity       fileIdentity       `json:"identity"`
+	ID               string             `json:"id"`
+	DownloadID       string             `json:"downloadId,omitempty"`
+	DownloadClientID *int64             `json:"downloadClientId,omitempty"`
+	EpisodeIDs       []int64            `json:"episodeIds,omitempty"`
+	Kind             pendingCleanupKind `json:"kind"`
+	Path             string             `json:"path"`
+	KeepPath         string             `json:"keepPath,omitempty"`
+	KeepIdentity     *fileIdentity      `json:"keepIdentity,omitempty"`
+	SourcePath       string             `json:"sourcePath,omitempty"`
+	SourceIdentity   *fileIdentity      `json:"sourceIdentity,omitempty"`
+	IsSidecar        bool               `json:"isSidecar,omitempty"`
+	Identity         fileIdentity       `json:"identity"`
+	rawUnknown       json.RawMessage
+}
+
+type pendingCleanupJSON pendingCleanupAction
+
+func (action *pendingCleanupAction) UnmarshalJSON(raw []byte) error {
+	var decoded pendingCleanupJSON
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	*action = pendingCleanupAction(decoded)
+	if action.Kind != pendingCleanupKindSource && action.Kind != pendingCleanupKindReplaced {
+		action.rawUnknown = append(json.RawMessage(nil), raw...)
+	}
+	return nil
+}
+
+func (action pendingCleanupAction) MarshalJSON() ([]byte, error) {
+	if action.rawUnknown != nil {
+		return action.rawUnknown, nil
+	}
+	return json.Marshal(pendingCleanupJSON(action))
 }
 
 func moviePendingCleanupKey(movieID int64) string {
@@ -59,7 +81,7 @@ func seriesPendingCleanupKey(seriesID int64) string {
 	return fmt.Sprintf("importer:pending_cleanup:series:%d", seriesID)
 }
 
-func computeFileContentHash(path string, linfo os.FileInfo, full bool) (string, error) {
+func computeFileContentHash(path string, linfo os.FileInfo) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -83,38 +105,36 @@ func computeFileContentHash(path string, linfo os.FileInfo, full bool) (string, 
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "size:%d\x00", size)
 
-	var prefix string
-	if full || size <= 2*fileIdentityHashChunkSize {
-		if _, err := io.CopyN(h, f, size); err != nil {
-			return "", err
-		}
-		var trailing [1]byte
-		if n, rerr := f.Read(trailing[:]); n != 0 || (rerr != nil && !errors.Is(rerr, io.EOF)) {
-			return "", fmt.Errorf("file %q changed while reading full identity", path)
-		}
-		prefix = fileIdentityFullHashPrefix
-	} else {
-		if _, err := io.CopyN(h, f, fileIdentityHashChunkSize); err != nil {
-			return "", err
-		}
-		_, _ = h.Write([]byte("\x00tail\x00"))
-		if _, err := f.Seek(size-fileIdentityHashChunkSize, io.SeekStart); err != nil {
-			return "", err
-		}
-		if _, err := io.CopyN(h, f, fileIdentityHashChunkSize); err != nil {
-			return "", err
-		}
-		prefix = fileIdentitySampleHashPrefix
+	if _, err := io.CopyN(h, f, size); err != nil {
+		return "", err
+	}
+	var trailing [1]byte
+	if n, rerr := f.Read(trailing[:]); n != 0 || (rerr != nil && !errors.Is(rerr, io.EOF)) {
+		return "", fmt.Errorf("file %q changed while reading full identity", path)
 	}
 
 	afterInfo, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
-	if !afterInfo.Mode().IsRegular() || !os.SameFile(linfo, afterInfo) || afterInfo.Size() != size {
+	if !afterInfo.Mode().IsRegular() || !os.SameFile(linfo, afterInfo) || afterInfo.Size() != size || !afterInfo.ModTime().Equal(linfo.ModTime()) {
 		return "", fmt.Errorf("file %q changed while reading identity", path)
 	}
-	return prefix + hex.EncodeToString(h.Sum(nil)), nil
+	if err := verifyFileSnapshot(path, linfo); err != nil {
+		return "", err
+	}
+	return fileIdentityFullHashPrefix + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func verifyFileSnapshot(path string, before os.FileInfo) error {
+	after, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return fmt.Errorf("file %q changed since verification", path)
+	}
+	return nil
 }
 
 func captureFileIdentity(path string) (fileIdentity, error) {
@@ -126,7 +146,7 @@ func captureFileIdentity(path string) (fileIdentity, error) {
 		return fileIdentity{}, fmt.Errorf("path %q is not a regular file (mode %s)", path, info.Mode())
 	}
 	sysID := statPathSysID(path, info)
-	contentHash, err := computeFileContentHash(path, info, sysID == "")
+	contentHash, err := computeFileContentHash(path, info)
 	if err != nil {
 		return fileIdentity{}, fmt.Errorf("compute identity digest for %q: %w", path, err)
 	}
@@ -138,18 +158,11 @@ func captureFileIdentity(path string) (fileIdentity, error) {
 	}, nil
 }
 
-// matchesFile verifies whether path/info matches id. It never authorizes a match on
-// size and mtime alone, nor on a sampled content digest without a verifiable platform SysID:
-// when no platform SysID is present, a full-file content digest is required so destructive
-// cleanup fails closed.
+// matchesFile requires a full digest. An old journal with only a sampled digest
+// cannot authorize cleanup of a file that still matches its recorded metadata.
 func (id fileIdentity) matchesFile(path string, info os.FileInfo) (bool, error) {
 	if info == nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false, nil
-	}
-	isFullHash := strings.HasPrefix(id.ContentHash, fileIdentityFullHashPrefix)
-	isSampleHash := strings.HasPrefix(id.ContentHash, fileIdentitySampleHashPrefix)
-	if id.SysID == "" && !isFullHash {
-		return false, fmt.Errorf("missing verifiable platform file identity or full content digest for %q", path)
 	}
 	if info.Size() != id.Size || info.ModTime().UTC().UnixNano() != id.ModTimeUnix {
 		return false, nil
@@ -163,32 +176,24 @@ func (id fileIdentity) matchesFile(path string, info os.FileInfo) (bool, error) 
 			return false, nil
 		}
 	}
-	if id.ContentHash != "" {
-		var (
-			curHash string
-			err     error
-		)
-		switch {
-		case isFullHash:
-			curHash, err = computeFileContentHash(path, info, true)
-		case isSampleHash:
-			curHash, err = computeFileContentHash(path, info, false)
-		default:
-			return false, fmt.Errorf("unrecognized content digest format for %q", path)
-		}
-		if err != nil {
-			return false, fmt.Errorf("verify content digest for %q: %w", path, err)
-		}
-		if curHash != id.ContentHash {
-			return false, nil
-		}
+	digest, ok := strings.CutPrefix(id.ContentHash, fileIdentityFullHashPrefix)
+	if !ok || len(digest) != hex.EncodedLen(sha256.Size) {
+		return false, fmt.Errorf("missing full content digest for %q", path)
 	}
-	return true, nil
+	if _, err := hex.DecodeString(digest); err != nil {
+		return false, fmt.Errorf("invalid content digest for %q: %w", path, err)
+	}
+	curHash, err := computeFileContentHash(path, info)
+	if err != nil {
+		return false, fmt.Errorf("verify content digest for %q: %w", path, err)
+	}
+	return curHash == id.ContentHash, nil
 }
 
 func newPendingCleanupAction(
 	kind pendingCleanupKind,
 	downloadID string,
+	downloadClientID int64,
 	episodeIDs []int64,
 	path string,
 	keepPath string,
@@ -202,6 +207,7 @@ func newPendingCleanupAction(
 	sum := sha256.Sum256([]byte(strings.Join([]string{
 		string(kind),
 		downloadID,
+		strconv.FormatInt(downloadClientID, 10),
 		cleaned,
 		cleanedKeep,
 		identity.SysID,
@@ -216,14 +222,26 @@ func newPendingCleanupAction(
 	}
 
 	return pendingCleanupAction{
-		ID:         hex.EncodeToString(sum[:8]),
-		DownloadID: downloadID,
-		EpisodeIDs: epCopy,
-		Kind:       kind,
-		Path:       cleaned,
-		KeepPath:   cleanedKeep,
-		Identity:   identity,
+		ID:               hex.EncodeToString(sum[:8]),
+		DownloadID:       downloadID,
+		DownloadClientID: &downloadClientID,
+		EpisodeIDs:       epCopy,
+		Kind:             kind,
+		Path:             cleaned,
+		KeepPath:         cleanedKeep,
+		Identity:         identity,
 	}
+}
+
+func (action pendingCleanupAction) matchesDownload(downloadID string, downloadClientID int64) bool {
+	if strings.TrimSpace(downloadID) == "" {
+		if strings.TrimSpace(action.DownloadID) != "" {
+			return false
+		}
+		return (action.DownloadClientID == nil && downloadClientID == 0) ||
+			(action.DownloadClientID != nil && *action.DownloadClientID == downloadClientID)
+	}
+	return action.DownloadID == downloadID && action.DownloadClientID != nil && *action.DownloadClientID == downloadClientID
 }
 
 func loadPendingCleanupTx(ctx context.Context, q *sqlc.Queries, key string) ([]pendingCleanupAction, error) {
@@ -281,6 +299,10 @@ func mergePendingCleanupActions(existing []pendingCleanupAction, retireIDs map[s
 	out := make([]pendingCleanupAction, 0, len(existing)+len(additions))
 	indexByID := make(map[string]int, len(existing)+len(additions))
 	for _, act := range existing {
+		if act.rawUnknown != nil {
+			out = append(out, act)
+			continue
+		}
 		if _, retired := retireIDs[act.ID]; retired {
 			continue
 		}
@@ -329,15 +351,8 @@ func (imp *Importer) updatePendingCleanup(
 	})
 }
 
-func isPendingDisposalForPath(actions []pendingCleanupAction, diskPath string) bool {
-	if len(actions) == 0 {
-		return false
-	}
+func isPendingDisposalForPath(actions []pendingCleanupAction, diskPath string) (bool, error) {
 	cleanedDisk := filepath.Clean(diskPath)
-	linfo, lerr := os.Lstat(cleanedDisk)
-	if lerr != nil {
-		return false
-	}
 	for _, act := range actions {
 		if act.Kind != pendingCleanupKindReplaced {
 			continue
@@ -348,13 +363,19 @@ func isPendingDisposalForPath(actions []pendingCleanupAction, diskPath string) b
 				pathMatches = true
 			}
 		}
-		if pathMatches {
-			if matched, merr := act.Identity.matchesFile(cleanedDisk, linfo); merr == nil && matched {
-				return true
-			}
+		if !pathMatches {
+			continue
+		}
+		linfo, err := os.Lstat(cleanedDisk)
+		if err != nil {
+			return false, err
+		}
+		matched, err := act.Identity.matchesFile(cleanedDisk, linfo)
+		if err != nil || matched {
+			return matched, err
 		}
 	}
-	return false
+	return false, nil
 }
 
 // hasPendingReplacedActionForPath reports whether targetPath is tracked by any persisted
@@ -486,6 +507,93 @@ func verifyRetainedCopy(
 	return destLeaf, destInfo, nil
 }
 
+func (action pendingCleanupAction) sourceHoldPath(leafPath string) string {
+	sum := sha256.Sum256([]byte(action.ID))
+	return filepath.Join(filepath.Dir(leafPath), sourceHoldDirPrefix+hex.EncodeToString(sum[:8]), filepath.Base(leafPath))
+}
+
+// removeVerifiedSource moves the entry into a private directory before checking
+// which file was moved. Never unlink the public download pathname directly.
+func (imp *Importer) removeVerifiedSource(action pendingCleanupAction, leafPath string, verified os.FileInfo, held bool, destPath string, destInfo os.FileInfo) error {
+	parent, err := os.OpenRoot(filepath.Dir(leafPath))
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	leaf := filepath.Base(leafPath)
+	holdPath := action.sourceHoldPath(leafPath)
+	holdDir := filepath.Base(filepath.Dir(holdPath))
+	holdLeaf := filepath.Join(holdDir, leaf)
+	if !held {
+		if err := parent.Mkdir(holdDir, 0o700); err != nil {
+			return err
+		}
+	}
+	defer parent.Remove(holdDir) // Nonempty holds must survive for recovery.
+	info, err := parent.Lstat(holdDir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("source cleanup hold %q is not a directory", holdDir)
+	}
+	hold, err := parent.OpenRoot(holdDir)
+	if err != nil {
+		return err
+	}
+	defer hold.Close()
+	opened, err := hold.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("source cleanup hold %q changed", holdDir)
+	}
+	if !held {
+		if err := parent.Rename(leaf, holdLeaf); err != nil {
+			return err
+		}
+	}
+	restore := func(cause error) error {
+		// Link does not overwrite a file that has since appeared at leaf.
+		if err := parent.Link(holdLeaf, leaf); err != nil {
+			return errors.Join(cause, fmt.Errorf("preserved source in %q: %w", holdPath, err))
+		}
+		saved, err := hold.Lstat(leaf)
+		restored, linkErr := parent.Lstat(leaf)
+		if err != nil || linkErr != nil || !os.SameFile(saved, restored) {
+			return errors.Join(cause, fmt.Errorf("could not confirm restoration of source hold %q", holdPath), err, linkErr)
+		}
+		if err := hold.Remove(leaf); err != nil {
+			return errors.Join(cause, fmt.Errorf("remove restored source hold %q: %w", holdPath, err))
+		}
+		return cause
+	}
+	staged, err := hold.Lstat(leaf)
+	if err != nil {
+		return fmt.Errorf("inspect source cleanup hold %q: %w", holdPath, err)
+	}
+	if !os.SameFile(verified, staged) {
+		return restore(fmt.Errorf("file moved into source cleanup hold %q changed", holdPath))
+	}
+	matched, err := action.Identity.matchesFile(holdPath, staged)
+	if err != nil || !matched {
+		return restore(errors.Join(fmt.Errorf("cannot verify file in source cleanup hold %q", holdPath), err))
+	}
+	if err := verifyFileSnapshot(destPath, destInfo); err != nil {
+		return restore(fmt.Errorf("recheck retained copy %q: %w", destPath, err))
+	}
+	if imp.cfg.TransferHooks.Remove != nil {
+		err = imp.cfg.TransferHooks.Remove(holdPath)
+	} else {
+		err = hold.Remove(leaf)
+	}
+	if err != nil {
+		return restore(err)
+	}
+	return nil
+}
+
 func (imp *Importer) executePendingCleanupAction(
 	ctx context.Context,
 	action pendingCleanupAction,
@@ -502,18 +610,31 @@ func (imp *Importer) executePendingCleanupAction(
 			return false, "", "", fmt.Errorf("validate moved source file %q: %w", action.Path, cerr)
 		}
 		linfo, lerr := os.Lstat(leafPath)
+		verifiedPath := leafPath
+		held := false
 		if errors.Is(lerr, os.ErrNotExist) {
-			return true, "", "", nil
+			verifiedPath = action.sourceHoldPath(leafPath)
+			linfo, lerr = os.Lstat(verifiedPath)
+			if errors.Is(lerr, os.ErrNotExist) {
+				return true, "", "", nil
+			}
+			held = true
 		}
 		if lerr != nil {
-			return false, "", "", fmt.Errorf("lstat moved source file %q: %w", leafPath, lerr)
+			return false, "", "", fmt.Errorf("lstat moved source file %q: %w", verifiedPath, lerr)
 		}
-		matched, merr := action.Identity.matchesFile(leafPath, linfo)
+		matched, merr := action.Identity.matchesFile(verifiedPath, linfo)
 		if merr != nil {
-			return false, "", "", fmt.Errorf("verify moved source file %q: %w", leafPath, merr)
+			return false, "", "", fmt.Errorf("verify moved source file %q: %w", verifiedPath, merr)
 		}
 		if !matched {
-			// A different file now occupies the reused path; retire the obsolete action without deleting it.
+			if held {
+				return false, "", "", fmt.Errorf("refusing to unlink an unrecognized file in source cleanup hold %q", verifiedPath)
+			}
+			holdPath := action.sourceHoldPath(leafPath)
+			if _, err := os.Lstat(holdPath); !errors.Is(err, os.ErrNotExist) {
+				return false, "", "", fmt.Errorf("source pathname changed while cleanup hold %q is unresolved", holdPath)
+			}
 			return true, "", "", nil
 		}
 
@@ -530,16 +651,16 @@ func (imp *Importer) executePendingCleanupAction(
 			if filepath.Clean(leafPath) == committedPath {
 				return true, "", "", nil
 			}
-			same, serr := SameFile(leafPath, committedPath)
+			same, serr := SameFile(verifiedPath, committedPath)
 			if serr != nil && !errors.Is(serr, os.ErrNotExist) {
-				return false, "", "", fmt.Errorf("compare moved source %q with committed file %q: %w", leafPath, committedPath, serr)
+				return false, "", "", fmt.Errorf("compare moved source %q with committed file %q: %w", verifiedPath, committedPath, serr)
 			}
 			if same {
 				return true, "", "", nil
 			}
 		}
-		if rmErr := removeFn(leafPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return false, "", "", fmt.Errorf("remove moved source file %q: %w", leafPath, rmErr)
+		if err := imp.removeVerifiedSource(action, leafPath, linfo, held, destLeaf, destInfo); err != nil {
+			return false, "", "", fmt.Errorf("remove moved source file %q: %w", leafPath, err)
 		}
 		return true, "", "", nil
 
@@ -587,7 +708,14 @@ func (imp *Importer) executePendingCleanupAction(
 				return true, "", "", nil
 			}
 		}
-		isBackup := strings.HasSuffix(leafPath, BackupFileSuffix)
+		if err := verifyFileSnapshot(leafPath, linfo); err != nil {
+			return false, "", "", fmt.Errorf("recheck replaced file %q: %w", leafPath, err)
+		}
+		if err := verifyFileSnapshot(destLeaf, destInfo); err != nil {
+			return false, "", "", fmt.Errorf("recheck retained copy %q: %w", destLeaf, err)
+		}
+		isBackup := strings.HasSuffix(leafPath, BackupFileSuffix) ||
+			(action.IsSidecar && filepath.Base(filepath.Dir(leafPath)) == longSidecarBackupDir)
 		if strings.TrimSpace(imp.cfg.RecycleBinPath) != "" {
 			logicalOrig := leafPath
 			if isBackup {
@@ -608,6 +736,6 @@ func (imp *Importer) executePendingCleanupAction(
 		return true, leafPath, "", nil
 
 	default:
-		return true, "", "", nil
+		return false, "", "", fmt.Errorf("unrecognized pending cleanup kind %q for %q", action.Kind, action.Path)
 	}
 }

@@ -174,7 +174,11 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	sort.Strings(untrackedPaths)
 
 	for _, diskPath := range untrackedPaths {
-		if isPendingDisposalForPath(pendingCleanup, diskPath) {
+		pending, err := isPendingDisposalForPath(pendingCleanup, diskPath)
+		if err != nil {
+			return nil, fmt.Errorf("verify pending episode disposal %q: %w", diskPath, err)
+		}
+		if pending {
 			continue
 		}
 		info := diskFiles[diskPath]
