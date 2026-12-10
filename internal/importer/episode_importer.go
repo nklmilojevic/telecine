@@ -1239,7 +1239,8 @@ func buildEpisodeFileMetadata(
 	}
 
 	sceneName := strings.TrimSuffix(filepath.Base(cand.Path), filepath.Ext(cand.Path))
-	if isSingleVideo && strings.TrimSpace(req.SceneName) != "" {
+	// A pack may have only one video left on retry; its release title is not that video's name.
+	if isSingleVideo && (sceneParsed == nil || !sceneParsed.FullSeason) && strings.TrimSpace(req.SceneName) != "" {
 		sceneName = strings.TrimSpace(req.SceneName)
 	}
 

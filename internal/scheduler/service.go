@@ -3622,8 +3622,16 @@ func historyRecordFromSQLC(r sqlc.History) (historyRecord, error) {
 			var value string
 			if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &value) == nil {
 				data[key] = value
-			} else if key == "episodeIds" {
+				continue
+			}
+			switch key {
+			case "episodeIds":
 				data[key] = string(raw)
+			case "downloadClientId":
+				var id int64
+				if json.Unmarshal(raw, &id) == nil && id > 0 {
+					data[key] = strconv.FormatInt(id, 10)
+				}
 			}
 		}
 	}

@@ -2711,22 +2711,23 @@ func TestMovieRetryStaysBlockedWhenSourceCannotBeInspected(t *testing.T) {
 		TransferMode: importer.TransferModeMove,
 	}
 	res1, err1 := imp.ImportDownload(ctx, req)
-	if err1 == nil {
-		t.Fatalf("expected attempt 1 cleanup error")
+	if !errors.Is(err1, os.ErrPermission) {
+		t.Fatalf("initial cleanup = %v, want permission error", err1)
+	}
+	if res1 == nil || res1.TrackedDownload == nil || res1.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
+		t.Fatalf("expected initial import to remain blocked on cleanup, got %+v", res1)
 	}
 
-	// Remove search/read permissions so os.Lstat(srcFile) fails with EACCES (not ErrNotExist).
+	// Remove search permission so neither the source nor its cleanup hold can be inspected.
 	if err := os.Chmod(roDir, 0o000); err != nil {
 		t.Fatal(err)
 	}
 
 	req.TrackedDownload = res1.TrackedDownload
 	res2, err2 := imp.ImportDownload(ctx, req)
-	if err2 == nil {
-		t.Fatalf("expected retry to stay blocked when os.Lstat returns permission error")
-	}
-	if !strings.Contains(err2.Error(), filepath.Base(srcFile)) {
-		t.Fatalf("expected path-qualified Lstat error, got: %v", err2)
+	var pathErr *os.PathError
+	if !errors.Is(err2, os.ErrPermission) || !errors.As(err2, &pathErr) || pathErr.Op != "lstat" || !strings.Contains(err2.Error(), resolvedSrc) {
+		t.Fatalf("retry cleanup = %v, want an lstat permission error identifying source %q", err2, resolvedSrc)
 	}
 	if res2 == nil || res2.TrackedDownload == nil || res2.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
 		t.Fatalf("expected TrackedDownloadStateImportBlocked, got %+v", res2)

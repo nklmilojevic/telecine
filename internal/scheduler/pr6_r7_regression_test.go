@@ -108,9 +108,32 @@ func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t
 				t.Fatalf("library episode files = %d, want %d: %v", len(files), wantFiles, err)
 			}
 			if restoreEpisode != "" {
+				if _, err := os.Lstat(filepath.Join(item.OutputPath, episodeTitle+".mkv")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("first episode should have moved before retry, lstat = %v", err)
+				}
 				seedFakeVideoFile(t, restoreEpisode, "episode two", now.Add(-time.Minute))
-				if result := poll(); result.Imported != 1 || result.Blocked != 0 || len(dlClient.snapshotRemoved()) != 1 {
-					t.Fatalf("poll after remaining episode arrived = %+v, removed = %v", result, dlClient.snapshotRemoved())
+				result := poll()
+				marked, removed := dlClient.snapshotMarked(), dlClient.snapshotRemoved()
+				if result.Imported != 1 || result.Blocked != 0 || len(marked) != 1 || len(removed) != 1 {
+					t.Fatalf("poll after remaining episode arrived = %+v, marked = %v, removed = %v", result, marked, removed)
+				}
+				if _, err := st.ReadQueries().GetMetadataCache(ctx, marker); err != nil {
+					t.Fatalf("completed pack marker: %v", err)
+				}
+				wantNames := []string{episodeTitle + ".mkv", filepath.Base(restoreEpisode)}
+				wantContents := []string{"episode one", "episode two"}
+				for i, ep := range episodes {
+					linked, err := st.ReadQueries().GetEpisode(ctx, ep.ID)
+					if err != nil || !linked.EpisodeFileID.Valid {
+						t.Fatalf("episode %d has no committed file: %v", ep.ID, err)
+					}
+					file, err := st.ReadQueries().GetEpisodeFile(ctx, linked.EpisodeFileID.Int64)
+					if err != nil || filepath.Base(file.Path) != wantNames[i] {
+						t.Fatalf("episode %d file = %q, want %q: %v", ep.ID, file.Path, wantNames[i], err)
+					}
+					if got, err := os.ReadFile(file.Path); err != nil || string(got) != wantContents[i] {
+						t.Fatalf("episode %d contents = %q, want %q: %v", ep.ID, got, wantContents[i], err)
+					}
 				}
 			}
 		})

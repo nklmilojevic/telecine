@@ -713,7 +713,7 @@ func (imp *Importer) executePendingCleanupAction(
 			}
 			linfo, lerr = os.Lstat(holdPath)
 		} else if !errors.Is(lerr, os.ErrNotExist) {
-			return false, "", "", fmt.Errorf("lstat source cleanup hold %q: %w", holdDir, lerr)
+			return false, "", "", fmt.Errorf("inspect moved source file %q: lstat cleanup hold %q: %w", leafPath, holdDir, lerr)
 		}
 		held := lerr == nil
 		verifiedPath := holdPath

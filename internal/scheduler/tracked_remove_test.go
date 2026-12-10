@@ -113,23 +113,36 @@ func TestRemoveTrackedDownload(t *testing.T) {
 		t.Fatalf("expected ErrTrackedDownloadNotFound, got %v", err)
 	}
 
+	otherMovie, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:           157336,
+		Title:            "Interstellar",
+		QualityProfileID: movie.QualityProfileID,
+		AddedAt:          fixedNow.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	const ownRelease = "Inception.2010.1080p.BluRay.x264-OWN"
 	for _, grab := range []struct {
-		clientID int64
-		title    string
-		date     time.Time
+		movieID    int64
+		clientID   int64
+		clientName string
+		title      string
+		date       time.Time
 	}{
-		{dlRow.ID, ownRelease, fixedNow},
-		{dlRow.ID + 1, "Inception.2010.720p.WEB-DL-OTHER", fixedNow.Add(time.Second)},
+		{movie.ID, dlRow.ID, "previous-client-name", ownRelease, fixedNow},
+		{movie.ID, dlRow.ID + 1, dlRow.Name, "Inception.2010.720p.WEB-DL-OTHER", fixedNow.Add(time.Second)},
+		{otherMovie.ID, dlRow.ID, dlRow.Name, "Interstellar.2014.1080p.BluRay.x264-OTHER", fixedNow.Add(2 * time.Second)},
 	} {
 		if _, err := st.WriteQueries().CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
-			MovieID:       sql.NullInt64{Int64: movie.ID, Valid: true},
+			MovieID:       sql.NullInt64{Int64: grab.movieID, Valid: true},
 			SourceTitle:   grab.title,
 			QualityJson:   `{}`,
 			LanguagesJson: `[]`,
 			EventType:     string(domain.HistoryEventGrabbed),
 			DownloadID:    " \t" + strings.ToLower(dlID) + "\r\n",
-			DataJson:      fmt.Sprintf(`{"downloadClientId":%d}`, grab.clientID),
+			DataJson:      fmt.Sprintf(`{"downloadClientId":%d,"downloadClient":%q}`, grab.clientID, grab.clientName),
 			Date:          grab.date.Format(time.RFC3339),
 		}); err != nil {
 			t.Fatal(err)

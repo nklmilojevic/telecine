@@ -270,7 +270,11 @@ func TestRetryPendingTVSidecarsPropagatesLegacyDirectoryReadError(t *testing.T) 
 	}
 	ctx := context.Background()
 	root, downloadDir := t.TempDir(), t.TempDir()
-	series := domain.Series{ID: 1, RootFolderPath: root}
+	st := openInternalTestStore(t)
+	series := createTVSidecarTestSeries(t, st, filepath.Join(root, "Show"))
+	if err := os.Mkdir(series.Path, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	item := download.DownloadItem{DownloadID: "legacy", OutputPath: filepath.Join(downloadDir, "Show.S01E01.mkv")}
 	if err := os.WriteFile(item.OutputPath, []byte("video"), 0o644); err != nil {
 		t.Fatal(err)
@@ -279,7 +283,7 @@ func TestRetryPendingTVSidecarsPropagatesLegacyDirectoryReadError(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(downloadDir, 0o755) })
-	svc, err := NewService(ServiceConfig{Store: openInternalTestStore(t), RootFolders: []string{root}})
+	svc, err := NewService(ServiceConfig{Store: st, RootFolders: []string{root}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,10 +291,10 @@ func TestRetryPendingTVSidecarsPropagatesLegacyDirectoryReadError(t *testing.T) 
 		AlreadyImported: true,
 		ImportedFiles: []importer.ImportedEpisodeFile{{
 			AlreadyImported: true,
-			Episodes:        []domain.Episode{{ID: 1, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1}},
+			Episodes:        []domain.Episode{{ID: 1, SeriesID: series.ID, SeasonNumber: 1, EpisodeNumber: 1}},
 		}},
 	}
-	err = svc.retryPendingTVSidecars(ctx, 1, series, root, item, "", []string{downloadDir}, loadedSettings{}, impRes, time.Now())
+	err = svc.retryPendingTVSidecars(ctx, 1, series, series.Path, item, "", []string{downloadDir}, loadedSettings{}, impRes, time.Now())
 	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "read sidecar directory") {
 		t.Fatalf("legacy subtitle retry = %v; want read sidecar directory permission error", err)
 	}
