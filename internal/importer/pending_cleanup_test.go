@@ -386,7 +386,7 @@ func TestPendingCleanupRetriesOnlyRunForOriginatingClient(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer st.Close()
+			defer func() { _ = st.Close() }()
 			root := filepath.Dir(mediaDir)
 			imp := New(st, nil, nil, Config{RootFolders: []string{root}, AllowedDownloadDirs: []string{downloadDir}})
 			src, dst := filepath.Join(downloadDir, "video.mkv"), filepath.Join(mediaDir, "video.mkv")

@@ -519,7 +519,7 @@ func (imp *Importer) removeVerifiedSource(action pendingCleanupAction, leafPath 
 	if err != nil {
 		return err
 	}
-	defer parent.Close()
+	defer func() { _ = parent.Close() }()
 	leaf := filepath.Base(leafPath)
 	holdPath := action.sourceHoldPath(leafPath)
 	holdDir := filepath.Base(filepath.Dir(holdPath))
@@ -529,7 +529,7 @@ func (imp *Importer) removeVerifiedSource(action pendingCleanupAction, leafPath 
 			return err
 		}
 	}
-	defer parent.Remove(holdDir) // Nonempty holds must survive for recovery.
+	defer func() { _ = parent.Remove(holdDir) }() // Nonempty holds must survive for recovery.
 	info, err := parent.Lstat(holdDir)
 	if err != nil {
 		return err
@@ -541,7 +541,7 @@ func (imp *Importer) removeVerifiedSource(action pendingCleanupAction, leafPath 
 	if err != nil {
 		return err
 	}
-	defer hold.Close()
+	defer func() { _ = hold.Close() }()
 	opened, err := hold.Stat(".")
 	if err != nil {
 		return err
