@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 const BASE_URL = (process.env.TELECINE_URL || 'http://127.0.0.1:7878').replace(/\/+$/, '');
@@ -366,6 +367,51 @@ async function main() {
 			await assertNoHorizontalOverflow(page, 'desktop /migration?source=prowlarr');
 			await page.screenshot({
 				path: path.join(OUT_DIR, 'desktop-migration-prowlarr.png'),
+				fullPage: false
+			});
+
+			// K) Bazarr migration tab: preview zip, verify confirmation, replace zip, verify confirmation clears
+			await page.goto(`${BASE_URL}/migration?source=bazarr`, { waitUntil: 'networkidle' });
+			await page.locator('main').getByRole('heading', { name: 'Bazarr migration' }).waitFor({ timeout: 10000 });
+			await page.getByText('Drop your Bazarr backup zip here').waitFor({ timeout: 5000 });
+			await assertNoHorizontalOverflow(page, 'desktop /migration?source=bazarr');
+			const bazarrZipFixture = fs.readFileSync(
+				path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'bazarr-config-only.zip')
+			);
+			await page.locator('#migration-backup-file').setInputFiles({
+				name: 'bazarr_backup_v1.6.2_a.zip',
+				mimeType: 'application/zip',
+				buffer: bazarrZipFixture
+			});
+			await page.getByRole('button', { name: 'Preview (dry run)' }).click();
+			await page.getByRole('heading', { name: 'Dry-run preview' }).waitFor({ timeout: 10000 });
+			await page.getByRole('button', { name: 'Run import now' }).waitFor({ timeout: 5000 });
+			// Active-tab guard: switching to Live Bazarr API hides confirmation; returning restores it.
+			await page.getByRole('tab', { name: 'Live Bazarr API', exact: true }).click();
+			await page.getByRole('button', { name: 'Run import now' }).waitFor({ state: 'detached', timeout: 5000 });
+			await page.getByRole('tab', { name: 'Upload backup zip', exact: true }).click();
+			await page.getByRole('button', { name: 'Run import now' }).waitFor({ timeout: 5000 });
+			// Selecting an empty replacement zip must clear the previous file, disable preview/import, and hide confirmation.
+			await page.locator('#migration-backup-file').setInputFiles({
+				name: 'empty.zip',
+				mimeType: 'application/zip',
+				buffer: Buffer.alloc(0)
+			});
+			await page.getByRole('button', { name: 'Run import now' }).waitFor({ state: 'detached', timeout: 5000 });
+			if (!(await page.getByRole('button', { name: 'Preview (dry run)' }).isDisabled())) {
+				throw new Error('Expected Preview button to be disabled after selecting an empty replacement zip');
+			}
+			// Selecting a second valid zip must keep the stale preview confirmation hidden.
+			await page.locator('#migration-backup-file').setInputFiles({
+				name: 'bazarr_backup_v1.6.2_b.zip',
+				mimeType: 'application/zip',
+				buffer: bazarrZipFixture
+			});
+			if ((await page.getByRole('button', { name: 'Run import now' }).count()) !== 0) {
+				throw new Error('Expected Run import now button to disappear after replacing previewed Bazarr zip');
+			}
+			await page.screenshot({
+				path: path.join(OUT_DIR, 'desktop-migration-bazarr.png'),
 				fullPage: false
 			});
 		});

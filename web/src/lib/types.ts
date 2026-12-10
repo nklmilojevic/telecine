@@ -814,6 +814,23 @@ export interface ProwlarrMigrationReport {
 	warnings?: string[];
 }
 
+export interface BazarrMigrationReport {
+	source: string;
+	dryRun: boolean;
+	counts: {
+		languageProfiles: MigrationEntityCounts;
+		providers: MigrationEntityCounts;
+		settings: MigrationEntityCounts;
+		movieAssignments: MigrationEntityCounts;
+		seriesAssignments: MigrationEntityCounts;
+		blocklist: MigrationEntityCounts;
+		history: MigrationEntityCounts;
+	};
+	skippedProviders: SkippedProvider[] | null;
+	maskedSecretFields: MaskedSecretProvider[] | null;
+	warnings?: string[];
+}
+
 // --- Sonarr TV Series Types ---
 
 export type SeriesStatus = 'continuing' | 'ended' | 'upcoming' | 'deleted';

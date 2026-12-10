@@ -32,14 +32,20 @@ const (
 type EventPublisher func(eventType string, payload any)
 
 // Service orchestrates subtitle profiles, providers, scanning, searching, downloading, and history.
+type cachedProvider struct {
+	settingsJSON string
+	provider     Provider
+}
+
 type Service struct {
 	store      *store.Store
 	httpClient *http.Client
 	logger     *slog.Logger
 	publish    EventPublisher
 
-	mu        sync.Mutex
-	providers map[ProviderKind]Provider
+	mu         sync.Mutex
+	cacheEpoch uint64
+	providers  map[ProviderKind]cachedProvider
 }
 
 // NewService constructs a subtitle Service backed by st.
@@ -55,8 +61,16 @@ func NewService(st *store.Store, httpClient *http.Client, logger *slog.Logger, p
 		httpClient: httpClient,
 		logger:     logger,
 		publish:    publish,
-		providers:  make(map[ProviderKind]Provider),
+		providers:  make(map[ProviderKind]cachedProvider),
 	}
+}
+
+// ResetProviderCache clears cached provider clients so newly migrated credentials take effect immediately.
+func (s *Service) ResetProviderCache() {
+	s.mu.Lock()
+	s.cacheEpoch++
+	clear(s.providers)
+	s.mu.Unlock()
 }
 
 // SeedDefaults ensures at least one default language profile and all 3 supported provider rows exist.
@@ -311,6 +325,7 @@ func (s *Service) UpdateProvider(ctx context.Context, kind ProviderKind, enabled
 	}
 
 	s.mu.Lock()
+	s.cacheEpoch++
 	delete(s.providers, kind)
 	s.mu.Unlock()
 
@@ -1290,10 +1305,12 @@ func (s *Service) getProviderInstance(ctx context.Context, kind ProviderKind) (P
 }
 
 func (s *Service) getOrBuildProvider(kind ProviderKind, raw json.RawMessage) (Provider, error) {
+	fingerprint := strings.TrimSpace(string(raw))
 	s.mu.Lock()
-	if existing, ok := s.providers[kind]; ok {
+	epoch := s.cacheEpoch
+	if existing, ok := s.providers[kind]; ok && existing.settingsJSON == fingerprint {
 		s.mu.Unlock()
-		return existing, nil
+		return existing.provider, nil
 	}
 	s.mu.Unlock()
 
@@ -1302,8 +1319,11 @@ func (s *Service) getOrBuildProvider(kind ProviderKind, raw json.RawMessage) (Pr
 		return nil, err
 	}
 
+	// Replace any stale cached entry only if no invalidation occurred while building.
 	s.mu.Lock()
-	s.providers[kind] = prov
+	if s.cacheEpoch == epoch {
+		s.providers[kind] = cachedProvider{settingsJSON: fingerprint, provider: prov}
+	}
 	s.mu.Unlock()
 	return prov, nil
 }
@@ -1437,6 +1457,12 @@ func matchDesiredLanguage(desired []LanguageItem, cand Candidate) *LanguageItem 
 		}
 	}
 	return fallback
+}
+
+// NormalizeProfile validates and normalizes a subtitle profile using the same
+// deduplication and trimming rules applied when saving profiles.
+func NormalizeProfile(in Profile) (Profile, error) {
+	return normalizeProfileInput(in)
 }
 
 func normalizeProfileInput(in Profile) (Profile, error) {

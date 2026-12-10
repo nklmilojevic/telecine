@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nklmilojevic/telecine/internal/bazarrimport"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/prowlarrimport"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
@@ -55,7 +56,9 @@ type appMigrationRequest struct {
 	BackupZipPath  string
 	FromURL        string
 	FromAPIKey     string
+	SourceTimezone string
 	DryRun         bool
+	IncludeHistory bool
 	PreserveAPIKey bool
 }
 
@@ -64,7 +67,9 @@ type appMigrationJSONRequest struct {
 	URL            string `json:"url"`
 	FromAPIKey     string `json:"fromApiKey"`
 	APIKey         string `json:"apiKey"`
+	SourceTimezone string `json:"sourceTimezone"`
 	DryRun         bool   `json:"dryRun"`
+	IncludeHistory bool   `json:"includeHistory"`
 	PreserveAPIKey bool   `json:"preserveApiKey"`
 }
 
@@ -72,6 +77,7 @@ func (s *Server) registerMigrationRoutes() {
 	s.mux.HandleFunc("POST /api/v3/migration/radarr", s.handleRadarrMigration)
 	s.mux.HandleFunc("POST /api/v3/migration/sonarr", s.handleSonarrMigration)
 	s.mux.HandleFunc("POST /api/v3/migration/prowlarr", s.handleProwlarrMigration)
+	s.mux.HandleFunc("POST /api/v3/migration/bazarr", s.handleBazarrMigration)
 }
 
 func (s *Server) handleRadarrMigration(w http.ResponseWriter, r *http.Request) {
@@ -218,6 +224,42 @@ func (s *Server) handleProwlarrMigration(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleBazarrMigration(w http.ResponseWriter, r *http.Request) {
+	req, cleanupPath, extraSecrets, parseStatus, parseErrMsg := s.parseAppMigrationRequest(w, r)
+	defer func() {
+		if cleanupPath != "" {
+			_ = os.Remove(cleanupPath)
+		}
+	}()
+	if parseErrMsg != "" {
+		writeError(w, parseStatus, redactWithExtra(s.redactor, parseErrMsg, extraSecrets...), nil)
+		return
+	}
+
+	report, err := bazarrimport.Import(r.Context(), bazarrimport.Options{
+		BackupZip:      req.BackupZipPath,
+		FromURL:        req.FromURL,
+		FromAPIKey:     req.FromAPIKey,
+		TargetStore:    s.store,
+		TargetDB:       s.cfg.DBPath,
+		IncludeHistory: req.IncludeHistory,
+		DryRun:         req.DryRun,
+		SourceTimezone: req.SourceTimezone,
+		Redactor:       s.redactor,
+	})
+	if err != nil {
+		status := classifyMigrationError(err)
+		writeError(w, status, redactWithExtra(s.redactor, err.Error(), extraSecrets...), nil)
+		return
+	}
+
+	if !req.DryRun && s.subtitles != nil {
+		s.subtitles.ResetProviderCache()
+	}
+
+	writeJSON(w, http.StatusOK, report)
+}
+
 func (s *Server) existingConfigPath() string {
 	if s.configPath == "" {
 		return ""
@@ -328,7 +370,7 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 			}
 			tmpPath = savedPath
 
-		case "fromUrl", "url", "fromApiKey", "apiKey":
+		case "fromUrl", "url", "fromApiKey", "apiKey", "sourceTimezone":
 			raw, rerr := readFormFieldString(part, maxMigrationFormFieldBytes)
 			_ = part.Close()
 			if rerr != nil {
@@ -351,9 +393,11 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 				if req.FromAPIKey == "" {
 					req.FromAPIKey = raw
 				}
+			case "sourceTimezone":
+				req.SourceTimezone = strings.TrimSpace(raw)
 			}
 
-		case "dryRun", "preserveApiKey":
+		case "dryRun", "preserveApiKey", "includeHistory":
 			raw, rerr := readFormFieldString(part, maxMigrationFormFieldBytes)
 			_ = part.Close()
 			if rerr != nil {
@@ -376,6 +420,8 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 				req.DryRun = val
 			case "preserveApiKey":
 				req.PreserveAPIKey = val
+			case "includeHistory":
+				req.IncludeHistory = val
 			}
 
 		default:
@@ -422,7 +468,9 @@ func parseAppJSONRequest(r *http.Request) (appMigrationRequest, int, string) {
 	req := appMigrationRequest{
 		FromURL:        fromURL,
 		FromAPIKey:     fromKey,
+		SourceTimezone: strings.TrimSpace(body.SourceTimezone),
 		DryRun:         body.DryRun,
+		IncludeHistory: body.IncludeHistory,
 		PreserveAPIKey: body.PreserveAPIKey,
 	}
 	if errMsg := validateMigrationLiveParams(req.FromURL, req.FromAPIKey); errMsg != "" {
@@ -448,19 +496,23 @@ func parseAppFormRequest(w http.ResponseWriter, r *http.Request) (appMigrationRe
 		fromKey = strings.TrimSpace(r.FormValue("apiKey"))
 	}
 	req := appMigrationRequest{
-		FromURL:    fromURL,
-		FromAPIKey: fromKey,
+		FromURL:        fromURL,
+		FromAPIKey:     fromKey,
+		SourceTimezone: strings.TrimSpace(r.FormValue("sourceTimezone")),
 	}
-	for _, field := range []string{"dryRun", "preserveApiKey"} {
+	for _, field := range []string{"dryRun", "preserveApiKey", "includeHistory"} {
 		if raw := strings.TrimSpace(r.FormValue(field)); raw != "" {
 			val, err := strconv.ParseBool(raw)
 			if err != nil {
 				return req, http.StatusBadRequest, fmt.Sprintf("invalid boolean for %q: %q", field, raw)
 			}
-			if field == "dryRun" {
+			switch field {
+			case "dryRun":
 				req.DryRun = val
-			} else {
+			case "preserveApiKey":
 				req.PreserveAPIKey = val
+			case "includeHistory":
+				req.IncludeHistory = val
 			}
 		}
 	}
@@ -684,7 +736,8 @@ func redactWithExtra(base *config.Redactor, msg string, extraSecrets ...string) 
 }
 
 func classifyMigrationError(err error) int {
-	if errors.Is(err, zip.ErrFormat) || errors.Is(err, zip.ErrChecksum) || errors.Is(err, zip.ErrAlgorithm) {
+	if errors.Is(err, bazarrimport.ErrInvalidInput) ||
+		errors.Is(err, zip.ErrFormat) || errors.Is(err, zip.ErrChecksum) || errors.Is(err, zip.ErrAlgorithm) {
 		return http.StatusBadRequest
 	}
 	msg := err.Error()

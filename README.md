@@ -22,7 +22,7 @@ Single-binary Go media manager unifying movie management (Radarr `/api/v3`), TV 
 - **Browser Forms auth + API keys:**
   - Sign in to the web UI with username and password (PBKDF2-SHA256 + `HttpOnly` signed session cookie), configure credentials on first visit or via environment variables, or use `external`/`none` behind an auth proxy. `X-Api-Key` / `?apikey=` remains active for API clients.
 - **One-step migration:**
-  - Idempotent offline backup `.zip` / SQLite DB and live API importers for Radarr, Sonarr, and Prowlarr — via CLI (`telecine import-radarr`, `import-sonarr`, `import-prowlarr`) or drag-and-drop upload in `/migration`.
+  - Idempotent offline backup `.zip` / SQLite DB and live API importers for Radarr, Sonarr, Prowlarr, and Bazarr — via CLI (`telecine import-radarr`, `import-sonarr`, `import-prowlarr`, `import-bazarr`) or drag-and-drop upload in `/migration`.
 
 ## Quick Start
 
@@ -86,7 +86,7 @@ Telecine reads `config.yaml` (or `.toml`) from `--data-dir` (default `./data`, `
 | Torznab Proxy | `/prowlarr/all/api`, `/prowlarr/{id}/api` | — |
 | Health Probe | `/ping` | `:8989/ping` |
 
-## Migrating from Radarr, Sonarr, or Prowlarr
+## Migrating from Radarr, Sonarr, Prowlarr, or Bazarr
 
 Upload backup `.zip` archives (or connect to a live instance) directly in the web UI at `/migration`, or run the CLI:
 
@@ -94,9 +94,11 @@ Upload backup `.zip` archives (or connect to a live instance) directly in the we
 telecine import-radarr   --from-db /path/to/radarr_backup.zip   --data-dir /config --dry-run
 telecine import-sonarr   --from-db /path/to/sonarr_backup.zip   --data-dir /config --dry-run
 telecine import-prowlarr --from-db /path/to/prowlarr_backup.zip --data-dir /config --dry-run
+telecine import-bazarr   --backup /path/to/bazarr_backup.zip    --data-dir /config --dry-run
+printf '%s\n' "$BAZARR_API_KEY" | telecine import-bazarr --url http://bazarr:6767 --api-key-stdin --data-dir /config --dry-run
 ```
 
-Re-running any import is idempotent and skips unsupported providers with an explicit summary.
+Re-running any import is idempotent and skips unsupported providers with an explicit summary. For Bazarr, live API imports migrate settings, providers, language profiles, and movie/series profile assignments; supply a backup `.zip` (or `--from-db bazarr.db`) to also migrate subtitle history and blocklist.
 
 ## Development
 
