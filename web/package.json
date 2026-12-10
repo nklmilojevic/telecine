@@ -5,7 +5,7 @@
 	"type": "module",
 	"scripts": {
 		"dev": "vite dev",
-		"build": "vite build",
+		"build": "vite build && node -e \"require('node:fs').writeFileSync('../internal/webui/dist/.gitkeep', '')\"",
 		"preview": "vite preview",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"smoke": "node scripts/smoke-test.mjs"

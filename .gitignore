@@ -9,4 +9,6 @@ decisions.tsv
 web/node_modules/
 web/.svelte-kit/
 web/dist/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
 test/e2e/.tmp/

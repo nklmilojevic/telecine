@@ -18,6 +18,11 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+if [[ ! -f "${ROOT_DIR}/internal/webui/dist/index.html" ]]; then
+  echo "[qa] Building Web UI bundle..."
+  (cd "${ROOT_DIR}/web" && pnpm install --frozen-lockfile && pnpm build)
+fi
+
 echo "[qa] Building Telecine binary..."
 (cd "${ROOT_DIR}" && go build -o "${TELECINE_BIN}" ./cmd/telecine)
 

@@ -4,19 +4,23 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/bazarrimport"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
@@ -332,5 +336,272 @@ func TestBazarrMigrationEndpoint(t *testing.T) {
 	srv.ServeHTTP(badTZRec, badTZReq)
 	if badTZRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400 for invalid sourceTimezone, got %d body=%s", badTZRec.Code, badTZRec.Body.String())
+	}
+}
+
+func TestSubtitlePaginationEndpoints(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmpDir, "telecine.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	subSvc := subtitle.NewService(st, nil, nil, nil)
+	if err := subSvc.SeedDefaults(ctx); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+
+	// Seed 3 movies with media files and no sidecar subtitles so all 3 appear in Wanted.
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name: "HD-1080p", UpgradeAllowed: 1, Cutoff: 4, ItemsJson: `[]`, FormatItemsJson: `[]`, LanguageID: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaRoot := filepath.Join(tmpDir, "movies")
+	for i := 1; i <= 3; i++ {
+		movieDir := filepath.Join(mediaRoot, fmt.Sprintf("Movie %d", i))
+		if err := os.MkdirAll(movieDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		videoPath := filepath.Join(movieDir, fmt.Sprintf("movie-%d.mkv", i))
+		if err := os.WriteFile(videoPath, []byte("fake"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+			TmdbID: int64(9000 + i), ImdbID: fmt.Sprintf("tt000900%d", i),
+			Title: fmt.Sprintf("Movie %d", i), OriginalTitle: fmt.Sprintf("Movie %d", i),
+			SortTitle: fmt.Sprintf("movie %d", i), CleanTitle: fmt.Sprintf("movie%d", i),
+			Year: 2020 + int64(i), Status: "released", MinimumAvailability: "released",
+			Monitored: 1, Path: movieDir, RootFolderPath: mediaRoot,
+			QualityProfileID: qp.ID, OriginalLanguageID: 1,
+			GenresJson: `[]`, RatingsJson: `{}`, ImagesJson: `[]`,
+			AddedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+			MovieID: m.ID, RelativePath: fmt.Sprintf("movie-%d.mkv", i), Path: videoPath,
+			Size: 4, DateAdded: time.Now().UTC().Format(time.RFC3339),
+			QualityJson: `{}`, LanguagesJson: `[]`, MediaInfoJson: sql.NullString{String: `{}`, Valid: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed 5 subtitle history entries and 5 subtitle blocklist entries.
+	baseTS := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := 1; i <= 5; i++ {
+		ts := baseTS.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
+		if _, err := st.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
+			MediaType: "movie", Action: "downloaded", Provider: "opensubtitlescom",
+			Language: "en", Score: float64(80 + i),
+			SubtitlePath: fmt.Sprintf("/subs/m-%d.en.srt", i),
+			Description:  fmt.Sprintf("History item %d", i),
+			CreatedAt:    ts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.WriteQueries().CreateSubtitleBlocklist(ctx, sqlc.CreateSubtitleBlocklistParams{
+			MediaType: "movie", Provider: "opensubtitlescom",
+			ProviderSubID: fmt.Sprintf("sub-%d", i), Language: "en", CreatedAt: ts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.Default()
+	cfg.APIKey = "test-sub-page-key"
+	srv, err := NewServer(ServerConfig{
+		Config:    &cfg,
+		Store:     st,
+		Subtitles: subSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	doGET := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Api-Key", cfg.APIKey)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Wanted: unpaginated backward-compatible array + paginated object + invalid param 400
+	if rec := doGET("/api/v3/subtitles/wanted"); rec.Code != http.StatusOK {
+		t.Fatalf("unpaginated wanted status=%d body=%s", rec.Code, rec.Body.String())
+	} else {
+		var list []subtitle.WantedItem
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list) != 3 {
+			t.Fatalf("expected 3 wanted items array, err=%v len=%d", err, len(list))
+		}
+	}
+	for _, tc := range []struct {
+		url        string
+		wantPage   int
+		wantSize   int
+		wantTitles []string
+		wantTot    int
+	}{
+		{"/api/v3/subtitles/wanted?page=1&pageSize=2", 1, 2, []string{"Movie 1", "Movie 2"}, 3},
+		{"/api/v3/subtitles/wanted?page=2&pageSize=2", 2, 2, []string{"Movie 3"}, 3},
+		{"/api/v3/subtitles/wanted?page=99&pageSize=2", 99, 2, []string{}, 3},
+		{"/api/v3/subtitles/wanted?page=9223372036854775807&pageSize=2", 9223372036854775807, 2, []string{}, 3},
+		{"/api/v3/subtitles/wanted?page=1&pageSize=500", 1, subtitle.MaxPageSize, []string{"Movie 1", "Movie 2", "Movie 3"}, 3},
+	} {
+		rec := doGET(tc.url)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", tc.url, rec.Code, rec.Body.String())
+		}
+		var page struct {
+			Page         int                   `json:"page"`
+			PageSize     int                   `json:"pageSize"`
+			TotalRecords int                   `json:"totalRecords"`
+			Records      []subtitle.WantedItem `json:"records"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode %s: %v", tc.url, err)
+		}
+		if page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != len(tc.wantTitles) {
+			t.Fatalf("GET %s got %+v, want page=%d size=%d titles=%v total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantTitles, tc.wantTot)
+		}
+		for i, wantTitle := range tc.wantTitles {
+			if page.Records[i].Title != wantTitle {
+				t.Fatalf("GET %s record[%d].Title = %q, want %q", tc.url, i, page.Records[i].Title, wantTitle)
+			}
+		}
+	}
+
+	// Verify Wanted snapshot reuse across consecutive pages and forced refresh after external sidecar edit.
+	if err := os.WriteFile(filepath.Join(mediaRoot, "Movie 1", "movie-1.en.srt"), []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Cached page 1 still reflects cached 3-item snapshot until refresh=true.
+	cachedRec := doGET("/api/v3/subtitles/wanted?page=1&pageSize=2")
+	var cachedPage struct {
+		TotalRecords int `json:"totalRecords"`
+	}
+	_ = json.Unmarshal(cachedRec.Body.Bytes(), &cachedPage)
+	if cachedPage.TotalRecords != 3 {
+		t.Fatalf("expected cached Wanted page to reuse snapshot (total=3), got %d", cachedPage.TotalRecords)
+	}
+	// Explicit refresh=true rescans disk and sees only 2 remaining wanted movies.
+	freshRec := doGET("/api/v3/subtitles/wanted?page=1&pageSize=2&refresh=true")
+	var freshPage struct {
+		TotalRecords int                   `json:"totalRecords"`
+		Records      []subtitle.WantedItem `json:"records"`
+	}
+	_ = json.Unmarshal(freshRec.Body.Bytes(), &freshPage)
+	if freshPage.TotalRecords != 2 || len(freshPage.Records) != 2 || freshPage.Records[0].Title != "Movie 2" {
+		t.Fatalf("expected refresh=true to rescan disk (total=2 starting with Movie 2), got %+v", freshPage)
+	}
+
+	// 2. History: paginated pages with exact descending order, clamped pageSize, overflow guard
+	for _, tc := range []struct {
+		url       string
+		wantPage  int
+		wantSize  int
+		wantDescs []string
+		wantTot   int64
+	}{
+		{"/api/v3/subtitles/history?page=1&pageSize=2", 1, 2, []string{"History item 5", "History item 4"}, 5},
+		{"/api/v3/subtitles/history?page=2&pageSize=2", 2, 2, []string{"History item 3", "History item 2"}, 5},
+		{"/api/v3/subtitles/history?page=3&pageSize=2", 3, 2, []string{"History item 1"}, 5},
+		{"/api/v3/subtitles/history?page=10&pageSize=2", 10, 2, []string{}, 5},
+		{"/api/v3/subtitles/history?page=9223372036854775807&pageSize=2", 9223372036854775807, 2, []string{}, 5},
+		{"/api/v3/subtitles/history?page=1&pageSize=999", 1, subtitle.MaxPageSize, []string{"History item 5", "History item 4", "History item 3", "History item 2", "History item 1"}, 5},
+	} {
+		rec := doGET(tc.url)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", tc.url, rec.Code, rec.Body.String())
+		}
+		var page struct {
+			Page         int                    `json:"page"`
+			PageSize     int                    `json:"pageSize"`
+			TotalRecords int64                  `json:"totalRecords"`
+			Records      []subtitle.HistoryItem `json:"records"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode %s: %v", tc.url, err)
+		}
+		if page.Records == nil || page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != len(tc.wantDescs) {
+			t.Fatalf("GET %s got %+v, want page=%d size=%d descs=%v total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantDescs, tc.wantTot)
+		}
+		for i, wantDesc := range tc.wantDescs {
+			if page.Records[i].Description != wantDesc {
+				t.Fatalf("GET %s record[%d].Description = %q, want %q", tc.url, i, page.Records[i].Description, wantDesc)
+			}
+		}
+	}
+
+	// 3. Blocklist: unpaginated backward-compatible array + paginated object with exact descending order + overflow guard
+	if rec := doGET("/api/v3/subtitles/blocklist"); rec.Code != http.StatusOK {
+		t.Fatalf("unpaginated blocklist status=%d body=%s", rec.Code, rec.Body.String())
+	} else {
+		var list []subtitle.BlocklistItem
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list) != 5 {
+			t.Fatalf("expected 5 blocklist items array, err=%v len=%d", err, len(list))
+		}
+	}
+	for _, tc := range []struct {
+		url        string
+		wantPage   int
+		wantSize   int
+		wantSubIDs []string
+		wantTot    int64
+	}{
+		{"/api/v3/subtitles/blocklist?page=1&pageSize=2", 1, 2, []string{"sub-5", "sub-4"}, 5},
+		{"/api/v3/subtitles/blocklist?page=2&pageSize=2", 2, 2, []string{"sub-3", "sub-2"}, 5},
+		{"/api/v3/subtitles/blocklist?page=3&pageSize=2", 3, 2, []string{"sub-1"}, 5},
+		{"/api/v3/subtitles/blocklist?page=8&pageSize=2", 8, 2, []string{}, 5},
+		{"/api/v3/subtitles/blocklist?page=9223372036854775807&pageSize=2", 9223372036854775807, 2, []string{}, 5},
+	} {
+		rec := doGET(tc.url)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", tc.url, rec.Code, rec.Body.String())
+		}
+		var page struct {
+			Page         int                      `json:"page"`
+			PageSize     int                      `json:"pageSize"`
+			TotalRecords int64                    `json:"totalRecords"`
+			Records      []subtitle.BlocklistItem `json:"records"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode %s: %v", tc.url, err)
+		}
+		if page.Records == nil || page.Page != tc.wantPage || page.PageSize != tc.wantSize || page.TotalRecords != tc.wantTot || len(page.Records) != len(tc.wantSubIDs) {
+			t.Fatalf("GET %s got %+v, want page=%d size=%d subIDs=%v total=%d", tc.url, page, tc.wantPage, tc.wantSize, tc.wantSubIDs, tc.wantTot)
+		}
+		for i, wantID := range tc.wantSubIDs {
+			if page.Records[i].ProviderSubID != wantID {
+				t.Fatalf("GET %s record[%d].ProviderSubID = %q, want %q", tc.url, i, page.Records[i].ProviderSubID, wantID)
+			}
+		}
+	}
+
+	// 4. Invalid, blank, whitespace-only, and malformed-escape paging parameters return HTTP 400 across all 3 endpoints
+	for _, bad := range []string{
+		"/api/v3/subtitles/wanted?page=0",
+		"/api/v3/subtitles/wanted?page=",
+		"/api/v3/subtitles/wanted?page=%zz",
+		"/api/v3/subtitles/wanted?pageSize=%20",
+		"/api/v3/subtitles/wanted?pageSize=abc",
+		"/api/v3/subtitles/history?page=-1",
+		"/api/v3/subtitles/history?page=",
+		"/api/v3/subtitles/history?pageSize=0",
+		"/api/v3/subtitles/history?pageSize=%20",
+		"/api/v3/subtitles/blocklist?page=notanint",
+		"/api/v3/subtitles/blocklist?page=%zz",
+		"/api/v3/subtitles/blocklist?pageSize=-5",
+		"/api/v3/subtitles/blocklist?pageSize=",
+	} {
+		if rec := doGET(bad); rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s expected HTTP 400, got %d body=%s", bad, rec.Code, rec.Body.String())
+		}
 	}
 }

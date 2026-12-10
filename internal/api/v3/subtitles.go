@@ -3,7 +3,9 @@ package v3
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -206,24 +208,74 @@ func (s *Server) handleSubtitleProviderTest(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+func parseSubtitlePaging(r *http.Request) (page, pageSize int, paginated bool, err error) {
+	q, qerr := url.ParseQuery(r.URL.RawQuery)
+	if qerr != nil {
+		return 0, 0, false, fmt.Errorf("invalid query string: %w", qerr)
+	}
+	hasPage := q.Has("page")
+	hasPageSize := q.Has("pageSize")
+	paginated = hasPage || hasPageSize
+
+	page = 1
+	if hasPage {
+		raw := strings.TrimSpace(q.Get("page"))
+		v, perr := strconv.Atoi(raw)
+		if perr != nil || v < 1 {
+			return 0, 0, paginated, fmt.Errorf("invalid page query parameter %q: must be an integer >= 1", raw)
+		}
+		page = v
+	}
+
+	pageSize = subtitle.DefaultPageSize
+	if hasPageSize {
+		raw := strings.TrimSpace(q.Get("pageSize"))
+		v, perr := strconv.Atoi(raw)
+		if perr != nil || v < 1 {
+			return 0, 0, paginated, fmt.Errorf("invalid pageSize query parameter %q: must be an integer >= 1", raw)
+		}
+		pageSize = v
+	}
+
+	page, pageSize = subtitle.NormalizePageParams(page, pageSize)
+	return page, pageSize, paginated, nil
+}
+
 func (s *Server) handleSubtitleWantedList(w http.ResponseWriter, r *http.Request) {
+	page, pageSize, paginated, err := parseSubtitlePaging(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+		return
+	}
 	mediaType := strings.TrimSpace(r.URL.Query().Get("mediaType"))
-	items, err := s.subtitles.ListWanted(r.Context(), mediaType)
+	forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true") || strings.TrimSpace(r.URL.Query().Get("refresh")) == "1"
+	if !paginated {
+		items, err := s.subtitles.ListWanted(r.Context(), mediaType)
+		if err != nil {
+			s.writeSubtitleErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, items)
+		return
+	}
+	records, total, err := s.subtitles.ListWantedPage(r.Context(), mediaType, page, pageSize, forceRefresh)
 	if err != nil {
 		s.writeSubtitleErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"page":         page,
+		"pageSize":     pageSize,
+		"totalRecords": total,
+		"records":      records,
+	})
 }
 
 func (s *Server) handleSubtitleHistoryList(w http.ResponseWriter, r *http.Request) {
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	pageSize, _ := strconv.Atoi(r.URL.Query().Get("pageSize"))
-	if page < 1 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 25
+	page, pageSize, _, err := parseSubtitlePaging(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+		return
 	}
 	records, total, err := s.subtitles.ListHistory(r.Context(), page, pageSize)
 	if err != nil {
@@ -239,12 +291,31 @@ func (s *Server) handleSubtitleHistoryList(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleSubtitleBlocklistList(w http.ResponseWriter, r *http.Request) {
-	items, err := s.subtitles.ListBlocklist(r.Context())
+	page, pageSize, paginated, err := parseSubtitlePaging(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
+		return
+	}
+	if !paginated {
+		items, err := s.subtitles.ListBlocklist(r.Context())
+		if err != nil {
+			s.writeSubtitleErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, items)
+		return
+	}
+	records, total, err := s.subtitles.ListBlocklistPage(r.Context(), page, pageSize)
 	if err != nil {
 		s.writeSubtitleErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"page":         page,
+		"pageSize":     pageSize,
+		"totalRecords": total,
+		"records":      records,
+	})
 }
 
 func (s *Server) handleSubtitleBlocklistAdd(w http.ResponseWriter, r *http.Request) {

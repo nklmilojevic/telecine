@@ -10,6 +10,17 @@ import (
 	"database/sql"
 )
 
+const countSubtitleBlocklist = `-- name: CountSubtitleBlocklist :one
+SELECT COUNT(*) FROM subtitle_blocklist
+`
+
+func (q *Queries) CountSubtitleBlocklist(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countSubtitleBlocklist)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countSubtitleHistory = `-- name: CountSubtitleHistory :one
 SELECT COUNT(*) FROM subtitle_history
 `
@@ -278,6 +289,49 @@ ORDER BY created_at DESC, id DESC
 
 func (q *Queries) ListSubtitleBlocklist(ctx context.Context) ([]SubtitleBlocklist, error) {
 	rows, err := q.db.QueryContext(ctx, listSubtitleBlocklist)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SubtitleBlocklist{}
+	for rows.Next() {
+		var i SubtitleBlocklist
+		if err := rows.Scan(
+			&i.ID,
+			&i.MediaType,
+			&i.MovieID,
+			&i.EpisodeID,
+			&i.Provider,
+			&i.ProviderSubID,
+			&i.Language,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSubtitleBlocklistPage = `-- name: ListSubtitleBlocklistPage :many
+SELECT id, media_type, movie_id, episode_id, provider, provider_sub_id, language, created_at FROM subtitle_blocklist
+ORDER BY created_at DESC, id DESC
+LIMIT ? OFFSET ?
+`
+
+type ListSubtitleBlocklistPageParams struct {
+	Limit  int64 `json:"limit"`
+	Offset int64 `json:"offset"`
+}
+
+func (q *Queries) ListSubtitleBlocklistPage(ctx context.Context, arg ListSubtitleBlocklistPageParams) ([]SubtitleBlocklist, error) {
+	rows, err := q.db.QueryContext(ctx, listSubtitleBlocklistPage, arg.Limit, arg.Offset)
 	if err != nil {
 		return nil, err
 	}

@@ -91,6 +91,14 @@ RETURNING *;
 SELECT * FROM subtitle_blocklist
 ORDER BY created_at DESC, id DESC;
 
+-- name: ListSubtitleBlocklistPage :many
+SELECT * FROM subtitle_blocklist
+ORDER BY created_at DESC, id DESC
+LIMIT ? OFFSET ?;
+
+-- name: CountSubtitleBlocklist :one
+SELECT COUNT(*) FROM subtitle_blocklist;
+
 -- name: DeleteSubtitleBlocklist :exec
 DELETE FROM subtitle_blocklist WHERE id = ?;
 
