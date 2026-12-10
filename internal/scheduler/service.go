@@ -1300,6 +1300,7 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 	res, err := imp.ImportDownload(ctx, importer.ImportRequest{
 		Title:               title,
 		SourcePath:          resolvedPath,
+		SourcePathIsLocal:   true,
 		AllowedDownloadDirs: allowedDirs,
 		MovieID:             movie.ID,
 		Protocol:            domain.ProtocolTorrent,
@@ -1892,7 +1893,11 @@ func (s *Service) scopeHistoryRecordsForClient(
 				if hasOtherGrab && !hasOwnGrab {
 					continue
 				}
-				if dcName := strings.TrimSpace(hr.Data["downloadClient"]); dcName != "" && trimmedClientName != "" && !strings.EqualFold(dcName, trimmedClientName) {
+				if dcName := strings.TrimSpace(hr.Data["downloadClient"]); dcName != "" {
+					if trimmedClientName == "" || !strings.EqualFold(dcName, trimmedClientName) {
+						continue
+					}
+				} else if !hasOwnGrab || hasOtherGrab {
 					continue
 				}
 			}
@@ -3432,6 +3437,13 @@ func buildBlocklistMetadata(
 	}
 }
 
+// Keep the WHERE expression and ordering aligned with idx_history_normalized_download_id.
+const historyRecordsByDownloadIDSQL = `
+SELECT id, movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date, series_id, episode_id
+FROM history
+WHERE UPPER(TRIM(download_id, ' ' || char(9) || char(10) || char(13))) = ?
+ORDER BY date DESC, id DESC`
+
 func (s *Service) loadHistoryRecordsByDownloadID(ctx context.Context, downloadID string) ([]historyRecord, error) {
 	trimmed := strings.TrimSpace(downloadID)
 	if trimmed == "" {
@@ -3439,10 +3451,7 @@ func (s *Service) loadHistoryRecordsByDownloadID(ctx context.Context, downloadID
 	}
 	rows, err := s.store.ReaderDB().QueryContext(
 		ctx,
-		`SELECT id, movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date, series_id, episode_id
-		 FROM history
-		 WHERE UPPER(TRIM(download_id, ' ' || char(9) || char(10) || char(13))) = ?
-		 ORDER BY date DESC, id DESC`,
+		historyRecordsByDownloadIDSQL,
 		strings.ToUpper(trimmed),
 	)
 	if err != nil {

@@ -437,7 +437,7 @@ func TestTVSidecarRetryRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
 	}
 
 	st := openTestStore(t, tmp)
-	_, seriesRow, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	_, seriesRow, episodes := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
 	dlRow := seedMockDownloadClientRow(t, st, "qbit-symlink-sub")
 	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
 		t.Fatal(err)
@@ -507,6 +507,14 @@ func TestTVSidecarRetryRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
 	}
 	if poll1.Imported != 0 || poll1.Blocked != 1 {
 		t.Fatalf("poll1 = %+v, want Imported=0 Blocked=1", poll1)
+	}
+
+	ep, err := st.ReadQueries().GetEpisode(ctx, episodes[0].ID)
+	if err != nil || !ep.EpisodeFileID.Valid {
+		t.Fatalf("episode video was not committed before retry: %+v, %v", ep, err)
+	}
+	if got, err := os.ReadFile(strings.TrimSuffix(symlinkSubDest, ".en.srt") + ".mkv"); err != nil || string(got) != "ep1-video-bytes" {
+		t.Fatalf("committed episode video = %q, %v", got, err)
 	}
 
 	// Attempt 2: retry path MUST ALSO reject the symlink subtitle leaf and keep protectedFile intact.
@@ -1061,7 +1069,7 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 // On a single-file download where the parent directory is searchable (0111) but unreadable,
 // os.ReadDir(parentDir) failure must propagate an error instead of treating the sidecar pool
 // as empty and marking completion.
-func TestTVSingleFileSidecarRetryPropagatesReadDirError(t *testing.T) {
+func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("POSIX directory permission test requires non-root Unix")
 	}
@@ -1096,7 +1104,7 @@ func TestTVSingleFileSidecarRetryPropagatesReadDirError(t *testing.T) {
 	}
 
 	// Simulate an already-committed episode file (with episode-level history, no completion marker,
-	// and no durable pending_sidecars row) so retryPendingTVSidecars hits the single-file ReadDir path.
+	// and no durable pending_sidecars row) so sidecar planning must read the single-file parent.
 	destVid := filepath.Join(seriesRow.Path, "Season 01", "Severance - S01E01 - Episode 1.mkv")
 	seedFakeVideoFile(t, destVid, "video-bytes", now.Add(-1*time.Minute))
 	efRow, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{

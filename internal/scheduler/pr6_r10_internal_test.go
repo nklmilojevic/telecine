@@ -114,8 +114,12 @@ func TestRound10ScanBindingChecksIdentitySpaceAndJSONPrecision(t *testing.T) {
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	switch runtime.GOOS {
+	case "plan9", "js", "wasip1":
+		t.Skip("platform has no scan target identity implementation")
+	}
 	if scanTargetFileIdentity(targetDir) == "" {
-		t.Skip("platform does not expose filesystem identity")
+		t.Fatal("scan target identity is empty for an existing directory")
 	}
 	cmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
 		Name:    CommandDownloadedMoviesScan,
@@ -292,7 +296,10 @@ func TestRound10IsTVDownloadImportCompleteRejectsMalformedEpisodeIDs(t *testing.
 //   - validateTVImportFreeSpace groups destinations by shared backing capacity (isSameCapacityFilesystem)
 //     even when bind mounts report distinct rename/link filesystems (isSameFilesystem == false).
 func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T) {
-	tmp := t.TempDir()
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	st := openR10TestStore(t, tmp)
 	dlDir := filepath.Join(tmp, "dl")
 	seriesDir := filepath.Join(tmp, "tv", "Severance")
@@ -325,8 +332,10 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 		t.Fatal(err)
 	}
 
-	series := domain.Series{ID: 1, Title: "Severance", Path: seriesDir, RootFolderPath: filepath.Join(tmp, "tv")}
+	series := domain.Series{ID: 1, Title: "Severance", Path: seriesDir, RootFolderPath: filepath.Join(tmp, "tv"), SeasonFolder: true}
 	naming := domain.DefaultTVNamingConfig()
+	naming.RenameEpisodes = true
+	naming.SeasonFolderFormat = "Season {season:00}"
 	tvMM := tvMediaManagementSettings{minimumFreeSpaceWhenImporting: 0}
 	ep1 := domain.Episode{ID: 101, SeriesID: 1, SeasonNumber: 1, EpisodeNumber: 1, Title: "Pilot"}
 	cands := []importer.EpisodeCandidateAssessment{
@@ -369,7 +378,12 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 		ServiceConfig{Store: st},
 		WithFreeSpaceProvider(func(string) (int64, error) { return availBytes, nil }),
 		WithSameFilesystemProvider(func(a, b string) (bool, error) { return false, nil }),
-		WithSameCapacityProvider(func(a, b string) (bool, error) { return true, nil }),
+		WithSameCapacityProvider(func(a, b string) (bool, error) {
+			if a != s1Dir || b != s2Dir {
+				t.Fatalf("capacity comparison = (%q, %q), want (%q, %q)", a, b, s1Dir, s2Dir)
+			}
+			return true, nil
+		}),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -381,6 +395,15 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 	}
 	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); !errors.Is(err, ErrInsufficientDiskSpace) {
 		t.Fatalf("expected ErrInsufficientDiskSpace when bind-mounted seasons share backing pool (8 MiB > 6 MiB), got %v", err)
+	}
+	svcBind.sameCapacityProvider = func(_, _ string) (bool, error) { return false, nil }
+	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); err != nil {
+		t.Fatalf("imports with known separate capacity should fit: %v", err)
+	}
+	unknown := errors.New("capacity identity unavailable")
+	svcBind.sameCapacityProvider = func(_, _ string) (bool, error) { return false, unknown }
+	if err := svcBind.validateTVImportFreeSpace(series, seriesDir, naming, tvMM, importer.TransferModeHardlink, domain.ProtocolTorrent, false, bindCands, nil); !errors.Is(err, ErrInsufficientDiskSpace) || !errors.Is(err, unknown) {
+		t.Fatalf("unknown capacity relationship must block import, got %v", err)
 	}
 }
 
@@ -570,41 +593,91 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 		t.Fatalf("expected ErrPathOutsideAllowedRoot for revoked pe.DownloadDir, got %v", err)
 	}
 
-	// #24a: Missing source leaf inside allowedDir with NO destination file -> returns missing source error.
 	missingSub := filepath.Join(allowedDir, "already-gone.en.srt")
 	destSub := filepath.Join(s1Dir, "Severance - S01E01.en.srt")
-	if err := svc.saveTVPendingSidecars(ctx, 1, series.ID, item.DownloadID, []tvPendingSidecarEntry{
-		{
-			SourcePath:  missingSub,
-			DestPath:    destSub,
-			VideoDest:   committedVid,
-			EpisodeIDs:  []int64{epRow.ID},
-			Mode:        string(importer.TransferModeMove),
-			MatchedRoot: tvRoot,
-			SeriesDir:   seriesDir,
-			DownloadDir: allowedDir,
-		},
-	}, now); err != nil {
-		t.Fatal(err)
+	entry := tvPendingSidecarEntry{
+		SourcePath: missingSub,
+		DestPath:   destSub,
+		VideoDest:  committedVid,
+		EpisodeIDs: []int64{epRow.ID},
+		Mode:       string(importer.TransferModeMove),
+		SeriesDir:  seriesDir,
 	}
-	err = svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now)
-	if err == nil || !strings.Contains(err.Error(), "missing before transfer") {
-		t.Fatalf("expected missing source error when dest absent, got %v", err)
+	persist := func() {
+		t.Helper()
+		if err := svc.saveTVPendingSidecars(ctx, 1, series.ID, item.DownloadID, []tvPendingSidecarEntry{entry}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retry := func() error {
+		return svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now)
+	}
+	persist()
+	if err := retry(); err == nil || !strings.Contains(err.Error(), "missing before transfer") {
+		t.Fatalf("retry with no source or destination: %v", err)
 	}
 
-	// #24b: Missing source leaf inside allowedDir WITH valid destination regular file already in place -> prunes cleanly!
-	if err := os.WriteFile(destSub, []byte("already-moved-sub"), 0o644); err != nil {
+	if err := os.WriteFile(missingSub, []byte("new subtitle"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now); err != nil {
-		t.Fatalf("expected missing source with regular dest to prune cleanly, got %v", err)
-	}
-	remaining, err := svc.loadTVPendingSidecars(ctx, 1, series.ID, item.DownloadID)
+	entry.MoveSourceSHA256, err = regularSidecarSHA256(missingSub)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(remaining) != 0 {
-		t.Fatalf("expected pending sidecars pruned after missing-source-with-dest recovery, got %+v", remaining)
+	persist()
+	if err := os.Rename(missingSub, missingSub+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(destSub, []byte("old subtitle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry(); err == nil || !strings.Contains(err.Error(), "missing before transfer") {
+		t.Fatalf("retry with unrelated destination: %v", err)
+	}
+	if pending, err := svc.loadTVPendingSidecars(ctx, 1, series.ID, item.DownloadID); err != nil || len(pending) != 1 {
+		t.Fatalf("pending move was not retained: %+v, %v", pending, err)
+	}
+	if err := os.Rename(missingSub+".saved", destSub); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry(); err != nil {
+		t.Fatalf("retry with verified moved subtitle: %v", err)
+	}
+	if pending, err := svc.loadTVPendingSidecars(ctx, 1, series.ID, item.DownloadID); err != nil || len(pending) != 0 {
+		t.Fatalf("verified move was not retired: %+v, %v", pending, err)
+	}
+
+	entry.Mode = string(importer.TransferModeCopy)
+	entry.MoveSourceSHA256 = ""
+	if err := os.WriteFile(missingSub, []byte("another subtitle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	avail := int64(0)
+	svc.freeSpaceProvider = func(string) (int64, error) { return avail, nil }
+	persist()
+	if err := retry(); !errors.Is(err, ErrInsufficientDiskSpace) {
+		t.Fatalf("retry with inadequate capacity: %v", err)
+	}
+	if got, err := os.ReadFile(destSub); err != nil || string(got) != "new subtitle" {
+		t.Fatalf("destination changed despite insufficient space: %q, %v", got, err)
+	}
+	avail = 1024
+	if err := retry(); err != nil {
+		t.Fatalf("retry with sufficient capacity: %v", err)
+	}
+	if got, err := os.ReadFile(destSub); err != nil || string(got) != "another subtitle" {
+		t.Fatalf("retried subtitle = %q, %v", got, err)
+	}
+
+	if runtime.GOOS != "windows" {
+		entry.SourcePath = filepath.Join(allowedDir, "subtitle-alias.srt")
+		if err := os.Symlink(missingSub, entry.SourcePath); err != nil {
+			t.Fatal(err)
+		}
+		persist()
+		if err := retry(); !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("pending retry must use a regular source leaf: %v", err)
+		}
 	}
 }
 
@@ -674,15 +747,16 @@ func TestRound10SidecarTransferLongNamesSymlinkDestAndRecyclePreservation(t *tes
 		if err := os.WriteFile(bakPath, []byte("precious-backup"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(outsideTarget, symDst); err == nil {
-			err = svc.transferSidecarSafely(ctx, symSrc, symDst, symRoot, importer.TransferModeCopy, "")
-			if !errors.Is(err, importer.ErrPathTraversal) {
-				t.Fatalf("expected ErrPathTraversal for symlink sidecarDest, got %v", err)
-			}
-			gotBak, berr := os.ReadFile(bakPath)
-			if berr != nil || string(gotBak) != "precious-backup" {
-				t.Fatalf("existing backupPath must NOT be discarded when sidecarDest is a symlink: got (%q, %v)", string(gotBak), berr)
-			}
+		if err := os.Symlink(outsideTarget, symDst); err != nil {
+			t.Fatalf("create subtitle symlink fixture: %v", err)
+		}
+		err = svc.transferSidecarSafely(ctx, symSrc, symDst, symRoot, importer.TransferModeCopy, "")
+		if !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("expected ErrPathTraversal for symlink sidecarDest, got %v", err)
+		}
+		gotBak, berr := os.ReadFile(bakPath)
+		if berr != nil || string(gotBak) != "precious-backup" {
+			t.Fatalf("existing backupPath must NOT be discarded when sidecarDest is a symlink: got (%q, %v)", string(gotBak), berr)
 		}
 	}
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -601,7 +602,7 @@ func TestProductionScanTargetLookupQueryPlansUseIndexes(t *testing.T) {
 		{
 			name:      "by_scan_target",
 			query:     activeScanCommandByTargetSQL,
-			args:      []any{"DownloadedMoviesScan", "/downloads/test"},
+			args:      []any{"DownloadedMoviesScan", "/downloads/test", "unix:1:2"},
 			wantIndex: "idx_command_scan_targets_name_target",
 		},
 		{
@@ -954,5 +955,68 @@ func TestPathScanRecognizesCaseAliasesOnCaseInsensitiveFS(t *testing.T) {
 	}
 	if dup.ID != first.ID {
 		t.Fatalf("expected upperDir copy to deduplicate to %d, got %d", first.ID, dup.ID)
+	}
+}
+
+func TestEnqueueScanDoesNotReuseAnOlderOccupantBinding(t *testing.T) {
+	switch runtime.GOOS {
+	case "plan9", "js", "wasip1":
+		t.Skip("platform has no scan target identity implementation")
+	}
+	ctx := context.Background()
+	tmp := t.TempDir()
+	runner := NewCommandRunner(openInternalTestStore(t), nil, nil)
+	runner.RegisterHandler(CommandDownloadedMoviesScan, func(context.Context, domain.Command) (string, error) { return "", nil })
+	source := filepath.Join(tmp, "release")
+	if err := os.Mkdir(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	enqueue := func(mode, key string) (domain.Command, error) {
+		return runner.Enqueue(ctx, EnqueueCommandRequest{
+			Name:             CommandDownloadedMoviesScan,
+			Body:             DownloadedMoviesScanBody{Path: source, ImportMode: mode},
+			DeduplicationKey: key,
+		})
+	}
+	old, err := enqueue("move", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(source, filepath.Join(tmp, "archived-release")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.bindScanCommandForExecution(ctx, old); err == nil {
+		t.Fatal("archived release still had a usable scan binding")
+	}
+	current, err := enqueue("copy", "explicit-scan-key")
+	if err != nil || current.ID == old.ID {
+		t.Fatalf("target index reused stale command: new=%d old=%d err=%v", current.ID, old.ID, err)
+	}
+	again, err := enqueue("copy", "")
+	if err != nil || again.ID != current.ID {
+		t.Fatalf("deduplication reused wrong command: got=%d want=%d err=%v", again.ID, current.ID, err)
+	}
+}
+
+func TestValidateBoundScanTargetWithoutFileIdentity(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBoundScanTarget(tmp, ""); err != nil {
+		t.Fatalf("regular bound path without ID: %v", err)
+	}
+	alias := filepath.Join(tmp, "alias")
+	if err := os.Symlink(tmp, alias); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) {
+			t.Skipf("symlink creation requires privileges: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if err := validateBoundScanTarget(alias, ""); err == nil {
+		t.Fatal("bound paths must be canonical even when no file identity is saved")
 	}
 }

@@ -2,8 +2,10 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -62,9 +64,9 @@ func TestTrimCaseFoldStemPrefixHandlesKelvinSignWithoutPanic(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotSuffix, gotOK := trimCaseFoldStemPrefix(tc.sidecarStem, tc.srcStem)
+			gotSuffix, gotOK := importer.TrimCaseFoldStemPrefix(tc.sidecarStem, tc.srcStem)
 			if gotOK != tc.wantOK || gotSuffix != tc.wantSuffix {
-				t.Fatalf("trimCaseFoldStemPrefix(%q, %q) = (%q, %v), want (%q, %v)",
+				t.Fatalf("importer.TrimCaseFoldStemPrefix(%q, %q) = (%q, %v), want (%q, %v)",
 					tc.sidecarStem, tc.srcStem, gotSuffix, gotOK, tc.wantSuffix, tc.wantOK)
 			}
 			if has := tvSidecarHasStemPrefix(tc.sidecarStem+".srt", tc.srcStem); has != tc.wantOK {
@@ -160,8 +162,9 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 			t.Fatal(err)
 		}
 		origMod := origInfo.ModTime()
-		if statSysID(origInfo) == "" {
-			t.Skip("platform does not expose filesystem identity via statSysID")
+		switch runtime.GOOS {
+		case "windows", "plan9", "js", "wasip1":
+			t.Skip("platform has no statSysID implementation")
 		}
 
 		hooks := importer.TransferHooks{
@@ -196,6 +199,24 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 		}
 		if string(gotSrc) != replacedContent {
 			t.Fatalf("sidecarSrc content = %q, want %q", string(gotSrc), replacedContent)
+		}
+	})
+
+	t.Run("preserves_source_when_destination_is_missing", func(t *testing.T) {
+		dir := t.TempDir()
+		src, dest := filepath.Join(dir, "source.srt"), filepath.Join(dir, "destination.srt")
+		if err := os.WriteFile(src, []byte("subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		identity, err := captureSidecarFileIdentity(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := removeMovedSidecarSourceIfVerified(src, dest, identity); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cleanup without destination = %v, want missing destination", err)
+		}
+		if got, err := os.ReadFile(src); err != nil || string(got) != "subtitle" {
+			t.Fatalf("source after incomplete transfer = %q, %v", got, err)
 		}
 	})
 

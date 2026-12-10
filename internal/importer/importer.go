@@ -62,6 +62,7 @@ type ImportRequest struct {
 	Host                string
 	Title               string
 	SourcePath          string
+	SourcePathIsLocal   bool // Preserve an already-resolved local scan path without remote path mapping.
 	AllowedDownloadDirs []string
 	MovieID             int64
 	Protocol            domain.Protocol
@@ -235,12 +236,15 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return &ImportResult{TrackedDownload: td}, err
 	}
 
-	mappings, err := imp.effectiveMappings(ctx)
-	if err != nil {
-		imp.failTrackedDownload(td, now, "Path mapping lookup failed", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
+	mappedSource := req.SourcePath
+	if !req.SourcePathIsLocal {
+		mappings, err := imp.effectiveMappings(ctx)
+		if err != nil {
+			imp.failTrackedDownload(td, now, "Path mapping lookup failed", err.Error())
+			return &ImportResult{TrackedDownload: td}, err
+		}
+		mappedSource = ApplyRemotePathMappings(req.Host, req.SourcePath, mappings)
 	}
-	mappedSource := ApplyRemotePathMappings(req.Host, req.SourcePath, mappings)
 
 	allowedDirs := req.AllowedDownloadDirs
 	if len(allowedDirs) == 0 {

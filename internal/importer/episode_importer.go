@@ -49,6 +49,7 @@ type EpisodeCandidateAssessment struct {
 	ExistingFiles   []domain.EpisodeFile
 	Parsed          *domain.ParsedEpisodeInfo
 	AlreadyImported bool
+	SingleVideo     bool // The scan retained exactly one video, before matching episodes.
 }
 
 // ImportEpisodeRequest describes a completed TV download (single episode, multi-episode, or season pack).
@@ -56,6 +57,7 @@ type ImportEpisodeRequest struct {
 	Series              domain.Series
 	Episodes            []domain.Episode
 	SourcePath          string
+	SourcePathIsLocal   bool // Preserve an already-resolved local scan path without remote path mapping.
 	DownloadClientID    int64
 	DownloadClientHost  string
 	DownloadID          string
@@ -163,11 +165,14 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return nil, fmt.Errorf("%w: '..' segment in source path %q", ErrPathTraversal, req.SourcePath)
 	}
 
-	mappings, err := imp.effectiveMappings(ctx)
-	if err != nil {
-		return nil, err
+	mappedSource := req.SourcePath
+	if !req.SourcePathIsLocal {
+		mappings, err := imp.effectiveMappings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		mappedSource = ApplyRemotePathMappings(req.DownloadClientHost, req.SourcePath, mappings)
 	}
-	mappedSource := ApplyRemotePathMappings(req.DownloadClientHost, req.SourcePath, mappings)
 
 	allowedDirs := req.AllowedDownloadDirs
 	if len(allowedDirs) == 0 {
@@ -426,6 +431,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				ExistingFiles:   existingFiles,
 				Parsed:          fileParsed,
 				AlreadyImported: alreadyHit,
+				SingleVideo:     isSingleVideo,
 			})
 		}
 	}

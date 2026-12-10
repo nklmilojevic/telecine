@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
@@ -1244,6 +1244,7 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 	impRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
 		Series:              *series,
 		SourcePath:          resolvedPath,
+		SourcePathIsLocal:   true,
 		SceneName:           title,
 		Mode:                mode,
 		Naming:              settings.tvNaming,
@@ -2056,14 +2057,18 @@ func (s *Service) validateTVImportFreeSpace(
 		requiredBytes int64
 	}
 	var groups []destFSGroup
-	addToGroup := func(probeTarget string, charge int64) {
+	addToGroup := func(probeTarget string, charge int64) error {
 		groupIdx := -1
 		for i := range groups {
 			if groups[i].probePath == probeTarget {
 				groupIdx = i
 				break
 			}
-			if same, err := s.isSameCapacityFilesystem(groups[i].probePath, probeTarget); err == nil && same {
+			same, err := s.isSameCapacityFilesystem(groups[i].probePath, probeTarget)
+			if err != nil {
+				return fmt.Errorf("%w: cannot compare capacity of %q and %q: %w", ErrInsufficientDiskSpace, groups[i].probePath, probeTarget, err)
+			}
+			if same {
 				groupIdx = i
 				break
 			}
@@ -2076,6 +2081,7 @@ func (s *Service) validateTVImportFreeSpace(
 		} else {
 			groups[groupIdx].requiredBytes += charge
 		}
+		return nil
 	}
 
 	pendingCount := 0
@@ -2143,7 +2149,9 @@ func (s *Service) validateTVImportFreeSpace(
 			}
 		}
 
-		addToGroup(probeTarget, charge)
+		if err := addToGroup(probeTarget, charge); err != nil {
+			return err
+		}
 	}
 
 	for _, pe := range plannedSidecars {
@@ -2170,8 +2178,10 @@ func (s *Service) validateTVImportFreeSpace(
 		case importer.TransferModeCopy:
 			chargesCopyBytes = true
 		case importer.TransferModeMove:
-			if _, lerr := os.Lstat(pe.DestPath); lerr == nil {
-				// Replacing an existing sidecar stages via copy before renaming into place.
+			_, destErr := os.Lstat(pe.DestPath)
+			_, backupErr := os.Lstat(sidecarSuffixedPath(pe.DestPath, importer.BackupFileSuffix))
+			if !errors.Is(destErr, os.ErrNotExist) || !errors.Is(backupErr, os.ErrNotExist) {
+				// Existing or restored subtitles are replaced through a staged copy.
 				chargesCopyBytes = true
 			} else if sameFS, fsErr := s.isSameFilesystem(pe.SourcePath, probeTarget); fsErr != nil || !sameFS {
 				chargesCopyBytes = true
@@ -2186,7 +2196,9 @@ func (s *Service) validateTVImportFreeSpace(
 		if chargesCopyBytes && sinfo.Size() > 0 {
 			charge = sinfo.Size()
 		}
-		addToGroup(probeTarget, charge)
+		if err := addToGroup(probeTarget, charge); err != nil {
+			return err
+		}
 	}
 
 	if pendingCount == 0 {
@@ -2654,14 +2666,16 @@ var defaultTVSubtitleExtensions = map[string]struct{}{
 }
 
 type tvPendingSidecarEntry struct {
-	SourcePath  string  `json:"sourcePath"`
-	DestPath    string  `json:"destPath"`
-	VideoDest   string  `json:"videoDest"`
-	EpisodeIDs  []int64 `json:"episodeIds"`
-	Mode        string  `json:"mode"`
-	MatchedRoot string  `json:"matchedRoot"`
-	SeriesDir   string  `json:"seriesDir"`
-	DownloadDir string  `json:"downloadDir"`
+	SourcePath          string  `json:"sourcePath"`
+	DestPath            string  `json:"destPath"`
+	VideoDest           string  `json:"videoDest"`
+	EpisodeIDs          []int64 `json:"episodeIds"`
+	Mode                string  `json:"mode"`
+	MatchedRoot         string  `json:"matchedRoot"`
+	SeriesDir           string  `json:"seriesDir"`
+	DownloadDir         string  `json:"downloadDir"`
+	MoveSourceSHA256    string  `json:"moveSourceSha256,omitempty"`
+	PriorMatchingDestID *string `json:"priorMatchingDestId,omitempty"`
 }
 
 func (s *Service) loadTVPendingSidecars(ctx context.Context, clientID, seriesID int64, downloadID string) ([]tvPendingSidecarEntry, error) {
@@ -2759,7 +2773,7 @@ func scanTVSidecarPool(
 			return nil, nil, fmt.Errorf("read sidecar directory %q: %w", parentDir, rerr)
 		}
 		for _, e := range entries {
-			if e.IsDir() || importer.HasPartialMarker(e.Name()) ||
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || importer.HasPartialMarker(e.Name()) ||
 				strings.HasSuffix(e.Name(), importer.TempFileSuffix) ||
 				strings.HasSuffix(e.Name(), importer.BackupFileSuffix) {
 				continue
@@ -2778,7 +2792,7 @@ func scanTVSidecarPool(
 			if werr != nil {
 				return werr
 			}
-			if d.IsDir() {
+			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
 			name := d.Name()
@@ -2803,24 +2817,6 @@ func scanTVSidecarPool(
 	slices.Sort(sidecarPool)
 	slices.Sort(sourceVideos)
 	return sourceVideos, sidecarPool, nil
-}
-
-func isSingleTVVideoFromCandidates(candidates []importer.EpisodeCandidateAssessment, sourceVideos []string) bool {
-	if len(candidates) != 1 {
-		return false
-	}
-	candPath := filepath.Clean(strings.TrimSpace(candidates[0].SourcePath))
-	for _, vid := range sourceVideos {
-		cleanVid := filepath.Clean(vid)
-		if candPath != "" && cleanVid == candPath {
-			continue
-		}
-		if hasTVSampleHint(cleanVid) {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func isSingleNonSampleVideoPool(sourceVideos []string, fallbackCount int) bool {
@@ -2920,7 +2916,7 @@ func (s *Service) planTVPendingSidecars(
 	}
 
 	allowedExts := tvAllowedSidecarExtensions(settings.tvMediaManagement.extraFileExtensions)
-	sourceVideos, sidecarPool, err := scanTVSidecarPool(resolvedSource, matchedDownloadDir, sourceIsDir, sourceExists, allowedExts)
+	_, sidecarPool, err := scanTVSidecarPool(resolvedSource, matchedDownloadDir, sourceIsDir, sourceExists, allowedExts)
 	if err != nil {
 		return nil, err
 	}
@@ -2928,7 +2924,6 @@ func (s *Service) planTVPendingSidecars(
 		return nil, nil
 	}
 
-	isSingleVideo := isSingleTVVideoFromCandidates(candidates, sourceVideos)
 	mode := effectiveEpisodeTransferMode(reqMode, protocol, canMoveFiles, settings.tvMediaManagement.hardlinkEnabled)
 	if mode == "" {
 		mode = importer.TransferModeCopy
@@ -2973,7 +2968,7 @@ func (s *Service) planTVPendingSidecars(
 			suffix := ""
 			matched := false
 			if srcStem != "" && sameDir {
-				if trimmed, ok := trimCaseFoldStemPrefix(sidecarStem, srcStem); ok {
+				if trimmed, ok := importer.TrimCaseFoldStemPrefix(sidecarStem, srcStem); ok {
 					matched = true
 					suffix = trimmed
 				}
@@ -2984,7 +2979,7 @@ func (s *Service) planTVPendingSidecars(
 						matched = true
 						suffix = extractTVSidecarLanguageSuffix(sidecarStem)
 					}
-				} else if isSingleVideo && sameDir && !hasTVSampleHint(sidecarSrc) {
+				} else if c.SingleVideo && sameDir && !hasTVSampleHint(sidecarSrc) {
 					matched = true
 					suffix = extractTVSidecarLanguageSuffix(sidecarStem)
 				}
@@ -2995,7 +2990,7 @@ func (s *Service) planTVPendingSidecars(
 
 			rawSidecarDest := destBase + suffix + ext
 			claimed[sidecarSrc] = true
-			planned = append(planned, tvPendingSidecarEntry{
+			entry := tvPendingSidecarEntry{
 				SourcePath:  filepath.Clean(sidecarSrc),
 				DestPath:    filepath.Clean(rawSidecarDest),
 				VideoDest:   filepath.Clean(videoDestPath),
@@ -3004,7 +2999,23 @@ func (s *Service) planTVPendingSidecars(
 				MatchedRoot: matchedRoot,
 				SeriesDir:   resolvedSeriesDir,
 				DownloadDir: matchedDownloadDir,
-			})
+			}
+			if mode == importer.TransferModeMove {
+				entry.MoveSourceSHA256, err = regularSidecarSHA256(entry.SourcePath)
+				if err != nil {
+					return nil, fmt.Errorf("record pending move source %q: %w", entry.SourcePath, err)
+				}
+				if dest, destErr := ensureContainedNonSymlinkLeaf(resolvedSeriesDir, entry.DestPath); destErr == nil {
+					if digest, digestErr := regularSidecarSHA256(dest); digest == entry.MoveSourceSHA256 || (digestErr != nil && !errors.Is(digestErr, os.ErrNotExist)) {
+						// A matching or unverified prior destination cannot prove completion without a different file ID.
+						id := scanTargetFileIdentity(dest)
+						entry.PriorMatchingDestID = &id
+					}
+				} else {
+					entry.PriorMatchingDestID = new(string)
+				}
+			}
+			planned = append(planned, entry)
 		}
 	}
 	return planned, nil
@@ -3171,10 +3182,14 @@ func (s *Service) retryPendingTVSidecars(
 				continue
 			}
 
-			sidecarSrc, _, srcErr := importer.EnsureContainedInAny(allowedDirs, pe.SourcePath)
+			if hasPathDotDotSegment(pe.SourcePath) || strings.TrimSpace(pe.SourcePath) == "" {
+				return fmt.Errorf("%w: invalid pending sidecar source %q", importer.ErrPathTraversal, pe.SourcePath)
+			}
+			srcParent, _, srcErr := importer.EnsureContainedInAny(allowedDirs, filepath.Dir(pe.SourcePath))
 			if srcErr != nil {
 				return srcErr
 			}
+			sidecarSrc := filepath.Join(srcParent, filepath.Base(pe.SourcePath))
 
 			entrySeriesDir := resolvedSeriesDir
 			entryRoot := matchedRoot
@@ -3196,9 +3211,7 @@ func (s *Service) retryPendingTVSidecars(
 			srcInfo, lstatErr := os.Lstat(sidecarSrc)
 			if lstatErr != nil {
 				if errors.Is(lstatErr, os.ErrNotExist) {
-					// If the source is already gone (e.g. crash right after rename before pruning),
-					// treat as done only if the validated destination regular file is already in place.
-					if dinfo, lerr := os.Lstat(sidecarDest); lerr == nil && dinfo.Mode()&os.ModeSymlink == 0 && dinfo.Mode().IsRegular() {
+					if pe.completedMoveAt(sidecarDest) {
 						remaining = remaining[1:]
 						if serr := s.saveTVPendingSidecars(ctx, clientID, series.ID, item.DownloadID, remaining, now); serr != nil {
 							return serr
@@ -3219,6 +3232,10 @@ func (s *Service) retryPendingTVSidecars(
 			}
 			if sidecarMode == "" {
 				sidecarMode = importer.TransferModeCopy
+			}
+			pe.SourcePath, pe.DestPath, pe.Mode = sidecarSrc, sidecarDest, string(sidecarMode)
+			if err := s.validateTVImportFreeSpace(series, entrySeriesDir, settings.tvNaming, settings.tvMediaManagement, sidecarMode, item.Protocol, item.CanMoveFiles, nil, []tvPendingSidecarEntry{pe}); err != nil {
+				return err
 			}
 			if err := s.transferSidecarSafely(ctx, sidecarSrc, sidecarDest, entryRoot, sidecarMode, settings.tvMediaManagement.recycleBinPath); err != nil {
 				return err
@@ -3311,7 +3328,7 @@ func (s *Service) retryPendingTVSidecars(
 			suffix := ""
 			matched := false
 			if srcStem != "" && sameDir {
-				if trimmed, ok := trimCaseFoldStemPrefix(sidecarStem, srcStem); ok {
+				if trimmed, ok := importer.TrimCaseFoldStemPrefix(sidecarStem, srcStem); ok {
 					matched = true
 					suffix = trimmed
 				}
@@ -3352,6 +3369,48 @@ func (s *Service) retryPendingTVSidecars(
 	}
 
 	return nil
+}
+
+func (pe tvPendingSidecarEntry) completedMoveAt(dest string) bool {
+	if pe.Mode != string(importer.TransferModeMove) || pe.MoveSourceSHA256 == "" {
+		return false
+	}
+	digest, err := regularSidecarSHA256(dest)
+	if err != nil || digest != pe.MoveSourceSHA256 {
+		return false
+	}
+	if pe.PriorMatchingDestID != nil {
+		id := scanTargetFileIdentity(dest)
+		return *pe.PriorMatchingDestID != "" && id != "" && id != *pe.PriorMatchingDestID
+	}
+	return true
+}
+
+func regularSidecarSHA256(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular sidecar", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(info, opened) {
+		return "", fmt.Errorf("%q changed before verification", path)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 type sidecarFileIdentity struct {
@@ -3512,14 +3571,6 @@ func (s *Service) transferSidecarWithHooks(
 	recycleBinPath string,
 	hooks importer.TransferHooks,
 ) error {
-	sameSidecar, err := importer.SameFile(sidecarSrc, sidecarDest)
-	if err != nil {
-		return err
-	}
-	if sameSidecar {
-		return nil
-	}
-
 	srcIdentity, err := captureSidecarFileIdentity(sidecarSrc)
 	if err != nil {
 		return err
@@ -3574,6 +3625,14 @@ func (s *Service) transferSidecarWithHooks(
 		}
 	} else if !errors.Is(berr, os.ErrNotExist) {
 		return fmt.Errorf("stat outstanding sidecar backup %q: %w", backupPath, berr)
+	}
+
+	sameSidecar, err := importer.SameFile(sidecarSrc, sidecarDest)
+	if err != nil {
+		return err
+	}
+	if sameSidecar {
+		return nil
 	}
 
 	if lerr == nil {
@@ -3734,58 +3793,10 @@ func matchSourceVideoForImportedEpisode(
 	return ""
 }
 
-// trimCaseFoldStemPrefix checks whether sidecarStem matches srcStem case-insensitively
-// (exact match or followed by '.') using rune-by-rune Unicode simple case folding, and returns
-// the remaining suffix sliced safely on UTF-8 rune boundaries (avoiding byte-length panics such
-// as Kelvin sign U+212A vs ASCII 'k').
-func trimCaseFoldStemPrefix(sidecarStem, srcStem string) (string, bool) {
-	if srcStem == "" {
-		return "", false
-	}
-	i, j := 0, 0
-	for j < len(srcStem) {
-		if i >= len(sidecarStem) {
-			return "", false
-		}
-		rSide, wSide := utf8.DecodeRuneInString(sidecarStem[i:])
-		rSrc, wSrc := utf8.DecodeRuneInString(srcStem[j:])
-		if !runesEqualFold(rSide, rSrc) {
-			return "", false
-		}
-		i += wSide
-		j += wSrc
-	}
-	if i == len(sidecarStem) {
-		return "", true
-	}
-	if sidecarStem[i] == '.' {
-		return sidecarStem[i:], true
-	}
-	return "", false
-}
-
-func runesEqualFold(a, b rune) bool {
-	if a == b {
-		return true
-	}
-	if a < b {
-		a, b = b, a
-	}
-	if a < utf8.RuneSelf {
-		return a-b == 'a'-'A' && b >= 'A' && b <= 'Z'
-	}
-	for r := unicode.SimpleFold(b); r != b; r = unicode.SimpleFold(r) {
-		if r == a {
-			return true
-		}
-	}
-	return false
-}
-
 func tvSidecarHasStemPrefix(fileName, vidStem string) bool {
 	ext := filepath.Ext(fileName)
 	base := strings.TrimSuffix(fileName, ext)
-	_, ok := trimCaseFoldStemPrefix(base, vidStem)
+	_, ok := importer.TrimCaseFoldStemPrefix(base, vidStem)
 	return ok
 }
 

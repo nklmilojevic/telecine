@@ -36,7 +36,7 @@ func windowsVolumeIdentity(targetPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	pathPtr, err := windows.UTF16PtrFromString(existing)
+	pathPtr, err := windows.UTF16PtrFromString(windowsExtendedPath(existing))
 	if err != nil {
 		return "", fmt.Errorf("encode windows path %q: %w", existing, err)
 	}
@@ -59,9 +59,6 @@ func windowsVolumeIdentity(targetPath string) (string, error) {
 			}
 		}
 		if dosPath, derr := getFinalPathNameByHandle(h, winVolumeNameDOS); derr == nil {
-			if vol := extractWindowsVolumeIdentity(dosPath); vol != "" {
-				return vol, nil
-			}
 			stripped := strings.TrimPrefix(dosPath, `\\?\`)
 			if vol, verr := windowsVolumeGUIDForMountPoint(stripped); verr == nil && vol != "" {
 				return vol, nil
@@ -114,10 +111,7 @@ func windowsVolumeGUIDForMountPoint(p string) (string, error) {
 	}
 	guidBuf := make([]uint16, 128)
 	if err := windows.GetVolumeNameForVolumeMountPoint(volMountPtr, &guidBuf[0], uint32(len(guidBuf))); err != nil {
-		if vol := extractWindowsUNCShare(volPath); vol != "" {
-			return vol, nil
-		}
 		return "", err
 	}
-	return normalizeWindowsVolumeGUID(windows.UTF16ToString(guidBuf)), nil
+	return extractWindowsVolumeIdentity(windows.UTF16ToString(guidBuf)), nil
 }

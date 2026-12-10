@@ -2377,11 +2377,11 @@ func TestTVSearchUsesGrabFreeSpaceSwitchSeparatelyFromImportSwitch(t *testing.T)
 	}
 }
 
-func TestDownloadedScansPreserveLeadingSpacePaths(t *testing.T) {
+func TestDownloadedScansPreserveExactLocalPaths(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	t.Run("DownloadedMoviesScan_leading_space_relative_dir", func(t *testing.T) {
+	t.Run("DownloadedMoviesScan_whitespace_in_relative_dir", func(t *testing.T) {
 		tmp := t.TempDir()
 		rootDir := filepath.Join(tmp, "movies")
 		dlDir := filepath.Join(tmp, "downloads")
@@ -2396,6 +2396,9 @@ func TestDownloadedScansPreserveLeadingSpacePaths(t *testing.T) {
 		_, movieRow := seedTestProfileAndMovie(t, st, rootDir, "Arrival", 2016, 329865, "tt2543164")
 
 		relDirName := " Arrival.2016.1080p.WEB-DL.x264-LEADSPACE"
+		if runtime.GOOS != "windows" {
+			relDirName += " "
+		}
 		srcFile := filepath.Join(dlDir, relDirName, "Arrival.2016.1080p.WEB-DL.x264-LEADSPACE.mkv")
 		seedFakeVideoFile(t, srcFile, "movie-leading-space-bytes", now.Add(-2*time.Minute))
 
@@ -2424,9 +2427,12 @@ func TestDownloadedScansPreserveLeadingSpacePaths(t *testing.T) {
 		if err != nil || len(files) != 1 {
 			t.Fatalf("expected 1 movie_file imported, got %d (err=%v)", len(files), err)
 		}
+		if got, err := os.ReadFile(files[0].Path); err != nil || string(got) != "movie-leading-space-bytes" {
+			t.Fatalf("imported file contents = %q, %v", got, err)
+		}
 	})
 
-	t.Run("DownloadedEpisodesScan_leading_space_relative_dir", func(t *testing.T) {
+	t.Run("DownloadedEpisodesScan_whitespace_in_relative_dir", func(t *testing.T) {
 		tmp := t.TempDir()
 		tvRoot := filepath.Join(tmp, "tv")
 		dlDir := filepath.Join(tmp, "downloads")
@@ -2441,6 +2447,9 @@ func TestDownloadedScansPreserveLeadingSpacePaths(t *testing.T) {
 		_, seriesRow, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
 
 		relDirName := " Severance.S01E01.1080p.WEB-DL.x264-LEADSPACE"
+		if runtime.GOOS != "windows" {
+			relDirName += " "
+		}
 		srcFile := filepath.Join(dlDir, relDirName, "Severance.S01E01.1080p.WEB-DL.x264-LEADSPACE.mkv")
 		seedFakeVideoFile(t, srcFile, "episode-leading-space-bytes", now.Add(-2*time.Minute))
 
@@ -2468,6 +2477,9 @@ func TestDownloadedScansPreserveLeadingSpacePaths(t *testing.T) {
 		efRows, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
 		if err != nil || len(efRows) != 1 {
 			t.Fatalf("expected 1 episode_file imported, got %d (err=%v)", len(efRows), err)
+		}
+		if got, err := os.ReadFile(efRows[0].Path); err != nil || string(got) != "episode-leading-space-bytes" {
+			t.Fatalf("imported file contents = %q, %v", got, err)
 		}
 	})
 }

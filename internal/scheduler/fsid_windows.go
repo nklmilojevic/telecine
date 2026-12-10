@@ -4,6 +4,8 @@ package scheduler
 
 import (
 	"fmt"
+	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -18,7 +20,7 @@ func scanTargetFileIdentity(targetPath string) string {
 	if targetPath == "" {
 		return ""
 	}
-	pathPtr, err := windows.UTF16PtrFromString(targetPath)
+	pathPtr, err := windows.UTF16PtrFromString(windowsExtendedPath(targetPath))
 	if err != nil {
 		return ""
 	}
@@ -51,4 +53,18 @@ func scanTargetFileIdentity(targetPath string) string {
 		return ""
 	}
 	return fmt.Sprintf("win:%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
+}
+
+func windowsExtendedPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	if strings.HasPrefix(abs, `\\?\`) || strings.HasPrefix(abs, `\\.\`) || strings.HasPrefix(abs, `\??\`) {
+		return abs
+	}
+	if strings.HasPrefix(abs, `\\`) {
+		return `\\?\UNC\` + abs[2:]
+	}
+	return `\\?\` + abs
 }

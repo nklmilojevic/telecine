@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -558,13 +559,14 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 					return fmt.Errorf("load bound scan target for command %d: %w", conv.ID, berr)
 				}
 			}
-			if conflictErr := checkScanImportModeConflict(name, conv, existingBoundPath, existingBoundID, incomingPath, incomingTargetID, incomingMode); conflictErr != nil {
-				return conflictErr
+			if existingBoundPath == "" || validateBoundScanTarget(existingBoundPath, existingBoundID) == nil {
+				if conflictErr := checkScanImportModeConflict(name, conv, existingBoundPath, existingBoundID, incomingPath, incomingTargetID, incomingMode); conflictErr != nil {
+					return conflictErr
+				}
+				out = conv
+				return nil
 			}
-			out = conv
-			return nil
-		}
-		if !errors.Is(gerr, sql.ErrNoRows) {
+		} else if !errors.Is(gerr, sql.ErrNoRows) {
 			return fmt.Errorf("check active command deduplication: %w", gerr)
 		}
 
@@ -1283,7 +1285,8 @@ SELECT c.id, c.name, c.body_json, c.priority, c.status, c.trigger_source,
        t.scan_target, t.scan_target_id
 FROM command_scan_targets t
 JOIN commands c ON c.id = t.command_id
-WHERE t.name = ? AND t.scan_target = ? AND c.status IN ('queued', 'started')
+WHERE t.name = ? AND t.scan_target = ? AND (t.scan_target_id = '' OR t.scan_target_id = ?)
+  AND c.status IN ('queued', 'started')
 ORDER BY c.id DESC
 LIMIT 1
 `
@@ -1296,7 +1299,6 @@ FROM command_scan_targets t
 JOIN commands c ON c.id = t.command_id
 WHERE t.name = ? AND t.scan_target_id = ? AND t.scan_target_id != '' AND c.status IN ('queued', 'started')
 ORDER BY c.id DESC
-LIMIT 1
 `
 
 func (r *CommandRunner) isScanTargetReady() bool {
@@ -1478,14 +1480,28 @@ func getScanTargetForCommandTx(ctx context.Context, tx *sql.Tx, commandID int64)
 
 func getActiveScanCommandByTargetTx(ctx context.Context, tx *sql.Tx, name, normalizedTarget, targetID string) (sqlc.Command, string, string, error) {
 	trimmedName := strings.TrimSpace(name)
-	row, boundTarget, boundID, err := scanActiveScanCommandRow(tx.QueryRowContext(ctx, activeScanCommandByTargetSQL, trimmedName, normalizedTarget))
+	row, boundTarget, boundID, err := scanActiveScanCommandRow(tx.QueryRowContext(ctx, activeScanCommandByTargetSQL, trimmedName, normalizedTarget, targetID))
 	if err == nil || !errors.Is(err, sql.ErrNoRows) || targetID == "" {
 		return row, boundTarget, boundID, err
 	}
-	return scanActiveScanCommandRow(tx.QueryRowContext(ctx, activeScanCommandByTargetIDSQL, trimmedName, targetID))
+	rows, err := tx.QueryContext(ctx, activeScanCommandByTargetIDSQL, trimmedName, targetID)
+	if err != nil {
+		return sqlc.Command{}, "", "", err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		row, boundTarget, boundID, err = scanActiveScanCommandRow(rows)
+		if err != nil || validateBoundScanTarget(boundTarget, boundID) == nil {
+			return row, boundTarget, boundID, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return sqlc.Command{}, "", "", err
+	}
+	return sqlc.Command{}, "", "", sql.ErrNoRows
 }
 
-func scanActiveScanCommandRow(r *sql.Row) (sqlc.Command, string, string, error) {
+func scanActiveScanCommandRow(r interface{ Scan(...any) error }) (sqlc.Command, string, string, error) {
 	var (
 		row         sqlc.Command
 		boundTarget string
@@ -1535,14 +1551,8 @@ func (r *CommandRunner) bindScanCommandForExecution(ctx context.Context, cmd dom
 	if hasScanDotDotSegment(boundTarget) {
 		return domain.Command{}, fmt.Errorf("%w: '..' segment in bound scan target %q for command %d", importer.ErrPathTraversal, boundTarget, cmd.ID)
 	}
-	if boundTargetID != "" {
-		currentID := scanTargetFileIdentity(boundTarget)
-		if currentID == "" || currentID != boundTargetID {
-			return domain.Command{}, fmt.Errorf("bound scan target %q filesystem identity changed for command %d", boundTarget, cmd.ID)
-		}
-		if resolved, rerr := filepath.EvalSymlinks(boundTarget); rerr != nil || filepath.Clean(resolved) != filepath.Clean(boundTarget) {
-			return domain.Command{}, fmt.Errorf("bound scan target %q symlink target changed for command %d", boundTarget, cmd.ID)
-		}
+	if err := validateBoundScanTarget(boundTarget, boundTargetID); err != nil {
+		return domain.Command{}, fmt.Errorf("validate bound scan target for command %d: %w", cmd.ID, err)
 	}
 	rewritten, err := rewriteScanBodyPath(cmd.BodyJSON, boundTarget)
 	if err != nil {
@@ -1625,26 +1635,42 @@ func normalizeScanTargetPath(raw string) (string, error) {
 	return filepath.Clean(absPath), nil
 }
 
-func resolvePathForScanIdentity(absPath string) (string, error) {
-	cleaned := filepath.Clean(absPath)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		return resolved, nil
+func validateBoundScanTarget(boundPath, boundID string) error {
+	resolved, err := resolvePathForScanIdentity(boundPath)
+	if err != nil {
+		return fmt.Errorf("resolve bound scan target %q: %w", boundPath, err)
 	}
-	cur := cleaned
+	if filepath.Clean(resolved) != filepath.Clean(boundPath) {
+		return fmt.Errorf("bound scan target %q symlink target changed", boundPath)
+	}
+	if boundID != "" && scanTargetFileIdentity(boundPath) != boundID {
+		return fmt.Errorf("bound scan target %q filesystem identity changed", boundPath)
+	}
+	return nil
+}
+
+func resolvePathForScanIdentity(absPath string) (string, error) {
+	cur := filepath.Clean(absPath)
 	var missing []string
 	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return cleaned, nil
-		}
-		missing = append(missing, filepath.Base(cur))
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
 			for i := len(missing) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, missing[i])
 			}
 			return resolved, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
 		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing ancestor for %q", absPath)
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
 	}
 }
 
