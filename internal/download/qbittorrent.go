@@ -25,32 +25,33 @@ var qbitContentLayouts = map[int]string{
 
 type qbitStateSpec struct {
 	status       ItemStatus
+	clientStatus string
 	canMoveFiles bool
 	canBeRemoved bool
 	message      string
 }
 
 var qbitStateMap = map[string]qbitStateSpec{
-	"queueddl":           {status: ItemStatusQueued},
-	"checkingresumedata": {status: ItemStatusQueued},
-	"downloading":        {status: ItemStatusDownloading},
-	"stalleddl":          {status: ItemStatusDownloading},
-	"metadl":             {status: ItemStatusDownloading},
-	"forceddl":           {status: ItemStatusDownloading},
-	"allocating":         {status: ItemStatusDownloading},
-	"checkingdl":         {status: ItemStatusDownloading},
-	"moving":             {status: ItemStatusDownloading},
-	"pauseddl":           {status: ItemStatusPaused},
-	"stoppeddl":          {status: ItemStatusPaused},
-	"uploading":          {status: ItemStatusCompleted},
-	"stalledup":          {status: ItemStatusCompleted},
-	"forcedup":           {status: ItemStatusCompleted},
-	"queuedup":           {status: ItemStatusCompleted},
-	"checkingup":         {status: ItemStatusCompleted},
-	"pausedup":           {status: ItemStatusCompleted, canMoveFiles: true, canBeRemoved: true},
-	"stoppedup":          {status: ItemStatusCompleted, canMoveFiles: true, canBeRemoved: true},
-	"missingfiles":       {status: ItemStatusWarning, message: "Torrent files missing"},
-	"error":              {status: ItemStatusFailed, message: "Torrent error"},
+	"queueddl":           {status: ItemStatusQueued, clientStatus: "queued"},
+	"checkingresumedata": {status: ItemStatusQueued, clientStatus: "checking"},
+	"downloading":        {status: ItemStatusDownloading, clientStatus: "downloading"},
+	"stalleddl":          {status: ItemStatusDownloading, clientStatus: "stalled"},
+	"metadl":             {status: ItemStatusDownloading, clientStatus: "metadata"},
+	"forceddl":           {status: ItemStatusDownloading, clientStatus: "downloading"},
+	"allocating":         {status: ItemStatusDownloading, clientStatus: "allocating"},
+	"checkingdl":         {status: ItemStatusDownloading, clientStatus: "checking"},
+	"moving":             {status: ItemStatusDownloading, clientStatus: "moving"},
+	"pauseddl":           {status: ItemStatusPaused, clientStatus: "paused"},
+	"stoppeddl":          {status: ItemStatusPaused, clientStatus: "paused"},
+	"uploading":          {status: ItemStatusCompleted, clientStatus: "seeding"},
+	"stalledup":          {status: ItemStatusCompleted, clientStatus: "seeding"},
+	"forcedup":           {status: ItemStatusCompleted, clientStatus: "seeding"},
+	"queuedup":           {status: ItemStatusCompleted, clientStatus: "seeding"},
+	"checkingup":         {status: ItemStatusCompleted, clientStatus: "checking"},
+	"pausedup":           {status: ItemStatusCompleted, clientStatus: "completed", canMoveFiles: true, canBeRemoved: true},
+	"stoppedup":          {status: ItemStatusCompleted, clientStatus: "completed", canMoveFiles: true, canBeRemoved: true},
+	"missingfiles":       {status: ItemStatusWarning, clientStatus: "warning", message: "Torrent files missing"},
+	"error":              {status: ItemStatusFailed, clientStatus: "failed", message: "Torrent error"},
 }
 
 type qBittorrentClient struct {
@@ -380,6 +381,11 @@ func mapQBittorrentItem(t qbitTorrentInfo) DownloadItem {
 		addedAt = &tm
 	}
 
+	clientStatus := spec.clientStatus
+	if clientStatus == "" {
+		clientStatus = string(spec.status)
+	}
+
 	return DownloadItem{
 		DownloadID:    strings.ToUpper(strings.TrimSpace(t.Hash)),
 		Title:         t.Name,
@@ -390,6 +396,7 @@ func mapQBittorrentItem(t qbitTorrentInfo) DownloadItem {
 		RemainingTime: remainingTime,
 		OutputPath:    outputPath,
 		Status:        spec.status,
+		ClientStatus:  clientStatus,
 		Message:       spec.message,
 		CanMoveFiles:  spec.canMoveFiles,
 		CanBeRemoved:  spec.canBeRemoved,

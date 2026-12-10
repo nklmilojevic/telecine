@@ -344,9 +344,23 @@ func FormatNamesForRenaming(matched []domain.CustomFormat) []string {
 	return names
 }
 
+type regexCacheKey struct {
+	pattern string
+	timeout time.Duration
+}
+
+var sharedRegexCache sync.Map // map[regexCacheKey]*regexp2.Regexp
+
 func (e *Evaluator) compileRegex(pattern string) (*regexp2.Regexp, error) {
 	if pattern == "" {
 		return nil, errors.New("regex pattern must not be empty")
+	}
+
+	key := regexCacheKey{pattern: pattern, timeout: e.matchTimeout}
+	if cached, ok := sharedRegexCache.Load(key); ok {
+		if re, typeOK := cached.(*regexp2.Regexp); typeOK {
+			return re, nil
+		}
 	}
 
 	e.mu.RLock()
@@ -362,14 +376,17 @@ func (e *Evaluator) compileRegex(pattern string) (*regexp2.Regexp, error) {
 	}
 	compiled.MatchTimeout = e.matchTimeout
 
-	e.mu.Lock()
-	if existing, exists := e.regexCache[pattern]; exists {
-		e.mu.Unlock()
-		return existing, nil
+	actual, _ := sharedRegexCache.LoadOrStore(key, compiled)
+	if stored, typeOK := actual.(*regexp2.Regexp); typeOK {
+		re = stored
+	} else {
+		re = compiled
 	}
-	e.regexCache[pattern] = compiled
+
+	e.mu.Lock()
+	e.regexCache[pattern] = re
 	e.mu.Unlock()
-	return compiled, nil
+	return re, nil
 }
 
 func (e *Evaluator) matchString(pattern, target string) (bool, error) {

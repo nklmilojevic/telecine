@@ -145,6 +145,29 @@ const (
 	UpgradeRejectUpgradesNotAllowed
 )
 
+func (r UpgradeRejectReason) String() string {
+	switch r {
+	case UpgradeRejectNone:
+		return "allowed"
+	case UpgradeRejectBetterQuality:
+		return "existing quality is higher"
+	case UpgradeRejectBetterRevision:
+		return "existing revision is equal or higher"
+	case UpgradeRejectQualityCutoff:
+		return "quality cutoff already met"
+	case UpgradeRejectCustomFormatScore:
+		return "custom format score is not an upgrade"
+	case UpgradeRejectCustomFormatCutoff:
+		return "custom format cutoff already met"
+	case UpgradeRejectMinCustomFormatScore:
+		return "custom format score below minimum upgrade threshold"
+	case UpgradeRejectUpgradesNotAllowed:
+		return "upgrades are not allowed by quality profile"
+	default:
+		return "not an upgrade"
+	}
+}
+
 // ProperDownloadType controls how PROPER and REPACK releases are handled.
 type ProperDownloadType string
 

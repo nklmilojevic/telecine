@@ -410,6 +410,8 @@ type QueueResource struct {
 	EstimatedCompletionTime             *string                                `json:"estimatedCompletionTime,omitempty"`
 	Added                               *string                                `json:"added,omitempty"`
 	Status                              string                                 `json:"status"`
+	ClientStatus                        string                                 `json:"clientStatus,omitempty"`
+	ClientStatusDetail                  string                                 `json:"clientStatusDetail,omitempty"`
 	TrackedDownloadStatus               string                                 `json:"trackedDownloadStatus"`
 	TrackedDownloadState                string                                 `json:"trackedDownloadState"`
 	StatusMessages                      []TrackedDownloadStatusMessageResource `json:"statusMessages"`

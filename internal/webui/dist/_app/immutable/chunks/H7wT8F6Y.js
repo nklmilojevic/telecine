@@ -1,1 +1,0 @@
-import"./BB2cS9Fw.js";import{s as o,r as t}from"./CL1HUXsf.js";import{I as a}from"./DfVzM4qg.js";const e={name:"circle-check",size:24,node:[["circle",{cx:"12",cy:"12",r:"10"}],["path",{d:"m16 9-5.5 5.5L8 12"}]],aliases:["check-circle-2"]};e.node;var i=new Set(["$$slots","$$events","$$legacy"]);function m(c,r){let s=t(r,i);a(c,o(()=>s,{get icon(){return e}}))}export{m as C};

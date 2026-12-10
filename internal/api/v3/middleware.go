@@ -107,11 +107,15 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		if r.URL.RawQuery != "" {
 			redactedQuery = strings.TrimPrefix(s.redactor.RedactString("?"+r.URL.RawQuery), "?")
 		}
+		status := sr.status
+		if status >= http.StatusInternalServerError && r.Context().Err() != nil {
+			status = 499
+		}
 		s.logger.Info("http request",
 			slog.String("method", r.Method),
 			slog.String("path", r.URL.Path),
 			slog.String("query", redactedQuery),
-			slog.Int("status", sr.status),
+			slog.Int("status", status),
 			slog.Duration("duration", time.Since(start)),
 		)
 	})

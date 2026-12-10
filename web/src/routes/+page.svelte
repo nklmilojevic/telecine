@@ -42,7 +42,16 @@
 		return m;
 	});
 
+	let loadInFlight = false;
+	let loadQueued = false;
+	let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+
 	async function loadLibrary(silent = false) {
+		if (loadInFlight) {
+			loadQueued = true;
+			return;
+		}
+		loadInFlight = true;
 		if (!silent) loading = true;
 		error = '';
 		try {
@@ -56,19 +65,38 @@
 			error = err instanceof ApiError ? err.message : 'Failed to load movies';
 		} finally {
 			loading = false;
+			loadInFlight = false;
+			if (loadQueued) {
+				loadQueued = false;
+				void loadLibrary(true);
+			}
 		}
+	}
+
+	function scheduleSilentReload() {
+		if (reloadTimer) clearTimeout(reloadTimer);
+		reloadTimer = setTimeout(() => {
+			reloadTimer = null;
+			void loadLibrary(true);
+		}, 350);
 	}
 
 	onMount(() => {
 		void loadLibrary();
+		return () => {
+			if (reloadTimer) {
+				clearTimeout(reloadTimer);
+				reloadTimer = null;
+			}
+		};
 	});
 
-	let lastSeenRevision = 0;
+	let lastSeenRevision = $state.snapshot(eventStore.moviesRevision);
 	$effect(() => {
 		const rev = eventStore.moviesRevision;
 		if (rev > lastSeenRevision) {
 			lastSeenRevision = rev;
-			void loadLibrary(true);
+			scheduleSilentReload();
 		}
 	});
 

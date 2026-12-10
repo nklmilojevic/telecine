@@ -100,22 +100,24 @@ type TrackedDownloadStatusMessage struct {
 
 // TrackedDownload tracks an active download from a download client through import.
 type TrackedDownload struct {
-	ID               string                         `json:"id"`
-	DownloadClientID int64                          `json:"downloadClientId"`
-	Title            string                         `json:"title"`
-	Protocol         Protocol                       `json:"protocol"`
-	Indexer          string                         `json:"indexer,omitempty"`
-	OutputPath       string                         `json:"outputPath,omitempty"`
-	Size             int64                          `json:"size"`
-	SizeLeft         int64                          `json:"sizeLeft"`
-	TimeLeft         *time.Duration                 `json:"timeLeft,omitempty"`
-	State            TrackedDownloadState           `json:"state"`
-	Status           TrackedDownloadStatus          `json:"status"`
-	StatusMessages   []TrackedDownloadStatusMessage `json:"statusMessages"`
-	MovieID          *int64                         `json:"movieId,omitempty"`
-	Quality          *QualityModel                  `json:"quality,omitempty"`
-	AddedAt          time.Time                      `json:"addedAt"`
-	UpdatedAt        time.Time                      `json:"updatedAt"`
+	ID                 string                         `json:"id"`
+	DownloadClientID   int64                          `json:"downloadClientId"`
+	Title              string                         `json:"title"`
+	Protocol           Protocol                       `json:"protocol"`
+	Indexer            string                         `json:"indexer,omitempty"`
+	OutputPath         string                         `json:"outputPath,omitempty"`
+	Size               int64                          `json:"size"`
+	SizeLeft           int64                          `json:"sizeLeft"`
+	TimeLeft           *time.Duration                 `json:"timeLeft,omitempty"`
+	ClientStatus       string                         `json:"clientStatus,omitempty"`
+	ClientStatusDetail string                         `json:"clientStatusDetail,omitempty"`
+	State              TrackedDownloadState           `json:"state"`
+	Status             TrackedDownloadStatus          `json:"status"`
+	StatusMessages     []TrackedDownloadStatusMessage `json:"statusMessages"`
+	MovieID            *int64                         `json:"movieId,omitempty"`
+	Quality            *QualityModel                  `json:"quality,omitempty"`
+	AddedAt            time.Time                      `json:"addedAt"`
+	UpdatedAt          time.Time                      `json:"updatedAt"`
 }
 
 // NewTrackedDownload constructs a TrackedDownload in the initial queued state.

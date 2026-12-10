@@ -1356,16 +1356,14 @@ func (s *Service) processPolledTVItem(
 	}
 
 	td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(entry.cfg.ID, item, tvState, dlHistory, now)
-	prevState := td.State
-	prevSize := td.Size
-	prevSizeLeft := td.SizeLeft
+	prevSnap := snapshotTrackedChange(td)
 
 	if hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
 		fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
 		td.SizeLeft = 0
 		td.TimeLeft = nil
 		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-		if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+		if prevSnap.changed(td) {
 			*tvQueueChanged = true
 		}
 		if entry.cfg.RemoveCompletedDownloads && item.CanBeRemoved {
@@ -1376,7 +1374,7 @@ func (s *Service) processPolledTVItem(
 	if hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
 		fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
 		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-		if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+		if prevSnap.changed(td) {
 			*tvQueueChanged = true
 		}
 		return
@@ -1402,7 +1400,7 @@ func (s *Service) processPolledTVItem(
 	case download.ItemStatusCompleted:
 		if !settings.mediaManagement.EnableCompletedDownloadHandling {
 			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+			if prevSnap.changed(td) {
 				*tvQueueChanged = true
 			}
 			return
@@ -1414,7 +1412,7 @@ func (s *Service) processPolledTVItem(
 			td.Warn("Unknown series", fmt.Sprintf("Could not match %q to any series in library", item.Title))
 			res.Blocked++
 			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+			if prevSnap.changed(td) {
 				*tvQueueChanged = true
 			}
 			return
@@ -1428,7 +1426,7 @@ func (s *Service) processPolledTVItem(
 			td.Warn("Series missing", fmt.Sprintf("Series ID %d no longer exists", seriesID))
 			res.Blocked++
 			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+			if prevSnap.changed(td) {
 				*tvQueueChanged = true
 			}
 			return
@@ -1450,6 +1448,7 @@ func (s *Service) processPolledTVItem(
 			CustomFormats:       tvState.formats,
 			AllowedDownloadDirs: allowedDirs,
 			Protocol:            item.Protocol,
+			CanMoveFiles:        item.CanMoveFiles,
 		})
 
 		if impErr == nil {
@@ -1462,34 +1461,23 @@ func (s *Service) processPolledTVItem(
 			if impRes != nil && !impRes.AlreadyImported {
 				s.emitTVImportEffects(ctx, series, impRes, entry.cfg.Name, item.DownloadID, now)
 			}
-		} else if isBlockedTVImportErr(impErr) {
+		} else {
+			// Completed TV download import errors must block for retry/manual inspection
+			// rather than blocklisting and deleting a valid completed download.
 			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
 				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
 			}
-			td.Warn("Import blocked", impErr.Error())
+			title := "Import blocked"
+			if !isBlockedTVImportErr(impErr) {
+				title = "Import failed"
+			}
+			td.Warn(title, impErr.Error())
 			res.Blocked++
-		} else {
-			if td.State != domain.TrackedDownloadStateFailed && !td.State.IsTerminal() {
-				_ = td.Transition(domain.TrackedDownloadStateFailed)
-			}
-			td.SetError("Import failed", impErr.Error())
-			target, ferr := s.handleFailedTVDownload(ctx, client, entry.cfg, item, &td, seriesID, epIDs, seasonNum, tvState, dlHistory, now)
-			if ferr != nil {
-				*pollErrors = append(*pollErrors, ferr)
-			} else {
-				res.Failed++
-				if target.seriesID > 0 {
-					if _, seen := seenFailedSeries[target.seriesID]; !seen {
-						seenFailedSeries[target.seriesID] = struct{}{}
-						*failedTargets = append(*failedTargets, target)
-					}
-				}
-			}
 		}
 	}
 
 	s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-	if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+	if prevSnap.changed(td) {
 		*tvQueueChanged = true
 	}
 	_ = normID

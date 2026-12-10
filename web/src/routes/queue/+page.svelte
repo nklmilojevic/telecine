@@ -148,13 +148,102 @@
 		return Math.max(0, Math.min(100, Math.round(pct)));
 	}
 
+	const clientStatusLabels: Record<string, string> = {
+		unpacking: 'Unpacking',
+		verifying: 'Verifying',
+		repairing: 'Repairing',
+		moving: 'Moving',
+		checking: 'Checking',
+		postprocessing: 'Post-processing',
+		allocating: 'Allocating',
+		stalled: 'Stalled',
+		metadata: 'Fetching metadata',
+		fetching: 'Fetching',
+		paused: 'Paused',
+		queued: 'Queued',
+		downloading: 'Downloading',
+		seeding: 'Seeding',
+		completed: 'Completed',
+		warning: 'Warning',
+		failed: 'Failed'
+	};
+
+	const trackedStateLabels: Record<string, string> = {
+		downloading: 'Downloading',
+		importPending: 'Import pending',
+		importBlocked: 'Import blocked',
+		importing: 'Importing',
+		imported: 'Imported',
+		failed: 'Failed',
+		ignored: 'Ignored'
+	};
+
+	function displayStatusLabel(item: {
+		status: string;
+		clientStatus?: string;
+		trackedDownloadState: string;
+	}): string {
+		const state = item.trackedDownloadState;
+		if (
+			state === 'importBlocked' ||
+			state === 'importing' ||
+			state === 'imported' ||
+			state === 'failed' ||
+			state === 'ignored'
+		) {
+			return trackedStateLabels[state] ?? state;
+		}
+		const cs = (item.clientStatus ?? '').toLowerCase();
+		if (cs && clientStatusLabels[cs]) {
+			return clientStatusLabels[cs];
+		}
+		if (state && trackedStateLabels[state]) {
+			return trackedStateLabels[state];
+		}
+		return item.status;
+	}
+
+	function isActivePulse(item: {
+		status: string;
+		clientStatus?: string;
+		trackedDownloadState: string;
+	}): boolean {
+		if (
+			item.trackedDownloadState === 'importBlocked' ||
+			item.trackedDownloadState === 'failed' ||
+			item.trackedDownloadState === 'imported'
+		) {
+			return false;
+		}
+		const cs = (item.clientStatus ?? '').toLowerCase();
+		if (cs === 'paused' || cs === 'stalled' || cs === 'queued' || cs === 'seeding' || cs === 'completed') {
+			return false;
+		}
+		return (
+			item.status === 'downloading' ||
+			item.trackedDownloadState === 'importing' ||
+			cs === 'unpacking' ||
+			cs === 'verifying' ||
+			cs === 'repairing' ||
+			cs === 'moving' ||
+			cs === 'checking' ||
+			cs === 'postprocessing' ||
+			cs === 'downloading'
+		);
+	}
+
 	function stateTone(
 		trackedDownloadStatus: string,
-		trackedDownloadState: string
+		trackedDownloadState: string,
+		clientStatus?: string
 	): 'emerald' | 'sky' | 'rose' | 'amber' | 'zinc' {
-		if (trackedDownloadStatus === 'error') return 'rose';
-		if (trackedDownloadStatus === 'warning') return 'amber';
+		if (trackedDownloadStatus === 'error' || trackedDownloadState === 'failed') return 'rose';
+		if (trackedDownloadStatus === 'warning' || trackedDownloadState === 'importBlocked') return 'amber';
 		if (trackedDownloadState === 'imported') return 'emerald';
+		const cs = (clientStatus ?? '').toLowerCase();
+		if (cs === 'paused' || cs === 'stalled') return 'amber';
+		if (cs === 'queued') return 'zinc';
+		if (cs === 'seeding' || cs === 'completed') return 'emerald';
 		return 'sky';
 	}
 </script>
@@ -239,11 +328,11 @@
 						<div class="min-w-0 flex-1 space-y-1.5">
 							<div class="flex flex-wrap items-center gap-2">
 								<StatusPill
-									tone={stateTone(item.trackedDownloadStatus, item.trackedDownloadState)}
+									tone={stateTone(item.trackedDownloadStatus, item.trackedDownloadState, item.clientStatus)}
 									dot
-									pulse={item.status === 'downloading'}
+									pulse={isActivePulse(item)}
 								>
-									{item.trackedDownloadState || item.status}
+									{displayStatusLabel(item)}
 								</StatusPill>
 								<span class="text-[13px] font-medium text-[#eef0f4]">
 									{entry.kind === 'movie' ? 'Movie' : 'TV'}
@@ -314,7 +403,11 @@
 										style={`width: ${pct}%`}
 									></div>
 								</div>
-								{#if item.timeleft}
+								{#if item.clientStatusDetail}
+									<p class="mt-1 text-right text-[12px] text-[#8e96a6]">
+										{item.clientStatusDetail}
+									</p>
+								{:else if item.timeleft}
 									<p class="mt-1 text-right text-[13px] text-[#61697a] tabular-nums">
 										ETA {item.timeleft}
 									</p>

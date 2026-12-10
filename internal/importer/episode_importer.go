@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
@@ -50,6 +51,7 @@ type ImportEpisodeRequest struct {
 	ExtraFileExtensions []string
 	AllowedDownloadDirs []string
 	Protocol            domain.Protocol
+	CanMoveFiles        bool
 	IndexerFlags        domain.IndexerFlag
 }
 
@@ -223,18 +225,42 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 
 		newEF := buildEpisodeFileMetadata(series, matchedEpisodes, req, resolvedSource, cand, fileParsed, sceneParsed, isSingleVideo, now)
+		var matchedCFs []domain.CustomFormat
+		if len(req.CustomFormats) > 0 {
+			releaseTitle := strings.TrimSpace(newEF.SceneName)
+			if releaseTitle == "" {
+				releaseTitle = filepath.Base(cand.Path)
+			}
+			cfInput := customformat.Input{
+				SimpleReleaseTitle: parser.SimplifyTitle(releaseTitle),
+				Filename:           filepath.Base(cand.Path),
+				ReleaseGroup:       newEF.ReleaseGroup,
+				Quality:            newEF.Quality,
+				Languages:          newEF.Languages,
+				OriginalLanguage:   series.OriginalLanguage,
+				IndexerFlags:       newEF.IndexerFlags,
+				Size:               newEF.Size,
+				Year:               series.Year,
+			}
+			if matched, cerr := customformat.Calculate(req.CustomFormats, cfInput); cerr == nil {
+				matchedCFs = matched
+			}
+		}
 		ext := filepath.Ext(cand.Path)
-		rawDestPath := organizer.BuildEpisodeFilePath(matchedEpisodes, seriesForBuild, newEF, naming, ext, req.CustomFormats)
+		rawDestPath := organizer.BuildEpisodeFilePath(matchedEpisodes, seriesForBuild, newEF, naming, ext, matchedCFs)
 		if strings.TrimSpace(rawDestPath) == "" || hasDotDotSegment(rawDestPath) {
 			return nil, fmt.Errorf("%w: invalid organized episode destination path %q", ErrPathTraversal, rawDestPath)
 		}
 
-		// Verify containment BEFORE creating directories so symlinked season folders cannot escape.
-		if _, cerr := EnsureContained(seriesDir, rawDestPath); cerr != nil {
-			return nil, cerr
-		}
+		// Verify containment against the existing root folder BEFORE creating directories
+		// so symlinked series or season folders cannot escape.
 		if _, cerr := EnsureContained(matchedRoot, rawDestPath); cerr != nil {
 			return nil, cerr
+		}
+		if _, statErr := os.Lstat(seriesDir); statErr == nil {
+			if _, cerr := EnsureContained(seriesDir, rawDestPath); cerr != nil {
+				return nil, cerr
+			}
 		}
 		if err := os.MkdirAll(filepath.Dir(rawDestPath), 0o750); err != nil {
 			return nil, fmt.Errorf("create episode destination directory: %w", err)
@@ -289,7 +315,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		)
 
 		if sameDestPathAsOld {
-			stagedTmp = destPath + TempFileSuffix
+			stagedTmp = tempPathForDest(destPath)
 			stageMode := mode
 			if stageMode == TransferModeMove {
 				stageMode = TransferModeCopy
@@ -458,8 +484,14 @@ func (imp *Importer) selectEpisodeTransferMode(req ImportEpisodeRequest) Transfe
 	if req.Mode != "" {
 		return req.Mode
 	}
+	if req.Protocol == domain.ProtocolUsenet && req.CanMoveFiles {
+		return TransferModeMove
+	}
 	if imp.cfg.HardlinkEnabled && req.Protocol != domain.ProtocolUsenet {
 		return TransferModeHardlink
+	}
+	if req.CanMoveFiles {
+		return TransferModeMove
 	}
 	return TransferModeCopy
 }

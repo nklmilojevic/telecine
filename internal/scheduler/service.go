@@ -89,10 +89,11 @@ type HousekeepingResult struct {
 
 type mediaManagementStored struct {
 	decision.MediaManagementConfig
-	HardlinkEnabled *bool  `json:"hardlinkEnabled,omitempty"`
-	UseHardlinks    *bool  `json:"useHardlinks,omitempty"`
-	RecycleBin      string `json:"recycleBin,omitempty"`
-	RecycleBinPath  string `json:"recycleBinPath,omitempty"`
+	CopyUsingHardlinks *bool  `json:"copyUsingHardlinks,omitempty"`
+	HardlinkEnabled    *bool  `json:"hardlinkEnabled,omitempty"`
+	UseHardlinks       *bool  `json:"useHardlinks,omitempty"`
+	RecycleBin         string `json:"recycleBin,omitempty"`
+	RecycleBinPath     string `json:"recycleBinPath,omitempty"`
 }
 
 // Service coordinates RSS sync, movie and TV search, release grabbing, download polling,
@@ -960,9 +961,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 
 			dlHistory := unwrapHistoryEvents(dlRecords)
 			td := s.reconcileTrackedDownload(clientCfg.ID, item, movies, dlHistory, now)
-			prevState := td.State
-			prevSize := td.Size
-			prevSizeLeft := td.SizeLeft
+			prevSnap := snapshotTrackedChange(td)
 
 			// Already terminally recorded in SQLite history: reconcile queue state and optionally clean client.
 			if hasHistoryEventType(dlHistory, domain.HistoryEventImported) {
@@ -970,7 +969,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 				td.SizeLeft = 0
 				td.TimeLeft = nil
 				s.tracked.Upsert(td)
-				if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+				if prevSnap.changed(td) {
 					queueChanged = true
 				}
 				if clientCfg.RemoveCompletedDownloads && item.CanBeRemoved {
@@ -981,7 +980,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			if hasHistoryEventType(dlHistory, domain.HistoryEventFailed) {
 				fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
 				s.tracked.Upsert(td)
-				if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+				if prevSnap.changed(td) {
 					queueChanged = true
 				}
 				continue
@@ -1006,7 +1005,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			case download.ItemStatusCompleted:
 				if !settings.mediaManagement.EnableCompletedDownloadHandling {
 					s.tracked.Upsert(td)
-					if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+					if prevSnap.changed(td) {
 						queueChanged = true
 					}
 					continue
@@ -1018,7 +1017,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					td.Warn("Unknown movie", fmt.Sprintf("Could not match %q to any movie in library", item.Title))
 					res.Blocked++
 					s.tracked.Upsert(td)
-					if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+					if prevSnap.changed(td) {
 						queueChanged = true
 					}
 					continue
@@ -1032,7 +1031,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					td.Warn("Movie missing", fmt.Sprintf("Movie ID %d no longer exists", *td.MovieID))
 					res.Blocked++
 					s.tracked.Upsert(td)
-					if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+					if prevSnap.changed(td) {
 						queueChanged = true
 					}
 					continue
@@ -1042,7 +1041,25 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 				if grabbed := latestHistoryEventOfType(dlHistory, domain.HistoryEventGrabbed); grabbed != nil && strings.TrimSpace(grabbed.SourceTitle) != "" {
 					sourceTitle = grabbed.SourceTitle
 				}
-				_, hadExistingFile := movieFiles[movie.ID]
+				existingFile, hadExistingFile := movieFiles[movie.ID]
+
+				// Downgrade protection: if this completed download was NOT explicitly grabbed by Telecine
+				// (e.g., an old seeding torrent in qBittorrent) and the movie already has a file on disk,
+				// block import unless it is an upgrade under the movie's quality profile.
+				if hadExistingFile && !hasHistoryEventType(dlHistory, domain.HistoryEventGrabbed) {
+					if reason := s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, td.Quality, settings.mediaManagement); reason != decision.UpgradeRejectNone {
+						if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
+							_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
+						}
+						td.Warn("Not an upgrade", fmt.Sprintf("Not an upgrade for existing movie file (%s)", reason))
+						res.Blocked++
+						s.tracked.Upsert(td)
+						if prevSnap.changed(td) {
+							queueChanged = true
+						}
+						continue
+					}
+				}
 
 				tdCopy := td
 				impRes, impErr := imp.ImportDownload(ctx, importer.ImportRequest{
@@ -1054,6 +1071,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					AllowedDownloadDirs: allowedDirs,
 					MovieID:             movie.ID,
 					Protocol:            item.Protocol,
+					CanMoveFiles:        item.CanMoveFiles,
 					Indexer:             td.Indexer,
 					TrackedDownload:     &tdCopy,
 				})
@@ -1091,26 +1109,23 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 						})
 						s.publishEvent(EventMovieFile, EventActionCreated, mfCopy)
 					}
-				} else if td.State == domain.TrackedDownloadStateFailed {
-					movieID, ferr := s.handleFailedDownload(ctx, client, clientCfg, item, &td, dlHistory, now)
-					if ferr != nil {
-						pollErrors = append(pollErrors, ferr)
-					} else {
-						res.Failed++
-						if movieID > 0 {
-							if _, ok := seenFailed[movieID]; !ok {
-								seenFailed[movieID] = struct{}{}
-								failedMovies = append(failedMovies, movieID)
-							}
-						}
-					}
 				} else {
+					// Completed download import failures (filesystem, naming, destination conflict, etc.)
+					// must block import for retry/inspection rather than blocklisting and deleting a valid download.
+					if td.State == domain.TrackedDownloadStateFailed {
+						td.State = domain.TrackedDownloadStateImportBlocked
+					} else if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
+						_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
+					}
+					if len(td.StatusMessages) == 0 {
+						td.Warn("Import failed", impErr.Error())
+					}
 					res.Blocked++
 				}
 			}
 
 			s.tracked.Upsert(td)
-			if trackedProgressOrStateChanged(prevState, prevSize, prevSizeLeft, td) {
+			if prevSnap.changed(td) {
 				queueChanged = true
 			}
 		}
@@ -2650,6 +2665,8 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 		out.mediaManagement = stored.MediaManagementConfig
 		if stored.HardlinkEnabled != nil {
 			out.hardlinkEnabled = *stored.HardlinkEnabled
+		} else if stored.CopyUsingHardlinks != nil {
+			out.hardlinkEnabled = *stored.CopyUsingHardlinks
 		} else if stored.UseHardlinks != nil {
 			out.hardlinkEnabled = *stored.UseHardlinks
 		}
@@ -2679,6 +2696,70 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 	}
 
 	return out, nil
+}
+
+func (s *Service) checkCompletedMovieUpgrade(
+	ctx context.Context,
+	movie domain.Movie,
+	existingFile domain.MovieFile,
+	sourceTitle string,
+	trackedQuality *domain.QualityModel,
+	mm decision.MediaManagementConfig,
+) decision.UpgradeRejectReason {
+	profiles, err := s.loadQualityProfiles(ctx)
+	if err != nil {
+		return decision.UpgradeRejectNone
+	}
+	profile, ok := profiles[movie.QualityProfileID]
+	if !ok {
+		return decision.UpgradeRejectNone
+	}
+	cfs, _ := s.loadCustomFormats(ctx)
+
+	candQuality := parser.ParseQuality(sourceTitle)
+	if candQuality.Quality.ID == 0 && trackedQuality != nil {
+		candQuality = *trackedQuality
+	}
+	if candQuality.Quality.ID == 0 {
+		return decision.UpgradeRejectNone
+	}
+	if !profileAllowsQuality(profile, candQuality.Quality.ID) {
+		return decision.UpgradeRejectBetterQuality
+	}
+
+	var existingCFs, candCFs []domain.CustomFormat
+	if len(cfs) > 0 {
+		existingInput := customformat.NewInputFromMovieFile(movie, existingFile)
+		if m, cerr := customformat.Calculate(cfs, existingInput); cerr == nil {
+			existingCFs = m
+		}
+		parsed := parser.ParseMovieTitle(sourceTitle)
+		var parsedVal domain.ParsedMovieInfo
+		if parsed != nil {
+			parsedVal = *parsed
+		}
+		parsedVal.Quality = candQuality
+		candInput := customformat.NewInputFromRelease(movie, parsedVal, domain.ReleaseInfo{Title: sourceTitle})
+		if m, cerr := customformat.Calculate(cfs, candInput); cerr == nil {
+			candCFs = m
+		}
+	}
+
+	return decision.IsUpgradable(profile, existingFile.Quality, existingCFs, candQuality, candCFs, mm.DownloadPropersAndRepacks)
+}
+
+func profileAllowsQuality(profile domain.QualityProfile, qualityID int) bool {
+	for _, item := range profile.Items {
+		if item.Quality != nil && item.Quality.ID == qualityID {
+			return item.Allowed
+		}
+		for _, sub := range item.Items {
+			if sub.Quality != nil && sub.Quality.ID == qualityID {
+				return item.Allowed
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) discoverClientOutputRoots(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig) []string {

@@ -293,6 +293,8 @@ export interface QueueResource {
 	estimatedCompletionTime?: string;
 	added?: string;
 	status: string;
+	clientStatus?: string;
+	clientStatusDetail?: string;
 	trackedDownloadStatus: string;
 	trackedDownloadState: string;
 	statusMessages: TrackedDownloadStatusMessageResource[];
@@ -1014,6 +1016,8 @@ export interface SonarrQueueResource {
 	estimatedCompletionTime?: string;
 	added?: string;
 	status: string;
+	clientStatus?: string;
+	clientStatusDetail?: string;
 	trackedDownloadStatus: string;
 	trackedDownloadState: string;
 	statusMessages?: TrackedDownloadStatusMessageResource[];

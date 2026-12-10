@@ -1,0 +1,1 @@
+import"./DV7zYJPm.js";import{s as a,r as t}from"./D68Cje6e.js";import{I as n}from"./UjVE6rpz.js";const e={name:"loader-circle",size:24,node:[["path",{d:"M21 12a9 9 0 1 1-6.219-8.56"}]],aliases:["loader-2"]};e.node;var p=new Set(["$$slots","$$events","$$legacy"]);function d(r,o){let s=t(o,p);n(r,a(()=>s,{get icon(){return e}}))}export{d as L};

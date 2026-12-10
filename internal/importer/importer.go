@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -65,6 +66,7 @@ type ImportRequest struct {
 	Protocol            domain.Protocol
 	Indexer             string
 	IndexerFlags        domain.IndexerFlag
+	CanMoveFiles        bool
 	TransferMode        TransferMode
 	TrackedDownload     *domain.TrackedDownload
 }
@@ -253,8 +255,16 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	movieForBuild.Path = movieDir
 	newMovieFile := imp.buildMovieFileMetadata(movie, req, resolvedSource, primary, now)
 
+	var matchedCFs []domain.CustomFormat
+	if len(imp.cfg.CustomFormats) > 0 {
+		cfInput := customformat.NewInputFromMovieFile(movieForBuild, newMovieFile)
+		if matched, cerr := customformat.Calculate(imp.cfg.CustomFormats, cfInput); cerr == nil {
+			matchedCFs = matched
+		}
+	}
+
 	ext := filepath.Ext(primary.Path)
-	rawDestPath := imp.builder.BuildFilePath(movieForBuild, newMovieFile, ext, imp.cfg.CustomFormats)
+	rawDestPath := imp.builder.BuildFilePath(movieForBuild, newMovieFile, ext, matchedCFs)
 	if strings.TrimSpace(rawDestPath) == "" || hasDotDotSegment(rawDestPath) {
 		err := fmt.Errorf("%w: invalid organized destination path %q", ErrPathTraversal, rawDestPath)
 		imp.blockTrackedDownload(td, now, "Invalid destination path", err.Error())
@@ -326,7 +336,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	if sameDestPathAsOld {
 		// Destination filename collides with an existing file we are upgrading.
 		// Stage to temp first so old file stays untouched until WithTx commits.
-		stagedTmp = destPath + TempFileSuffix
+		stagedTmp = tempPathForDest(destPath)
 		transferModeForStage := mode
 		if transferModeForStage == TransferModeMove {
 			transferModeForStage = TransferModeCopy
@@ -607,8 +617,14 @@ func (imp *Importer) selectTransferMode(req ImportRequest) TransferMode {
 	if req.TransferMode != "" {
 		return req.TransferMode
 	}
+	if req.Protocol == domain.ProtocolUsenet && req.CanMoveFiles {
+		return TransferModeMove
+	}
 	if imp.cfg.HardlinkEnabled && req.Protocol != domain.ProtocolUsenet {
 		return TransferModeHardlink
+	}
+	if req.CanMoveFiles {
+		return TransferModeMove
 	}
 	return TransferModeCopy
 }

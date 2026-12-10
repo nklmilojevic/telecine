@@ -322,6 +322,31 @@ func nzbgetSizeBytes(lo, hi uint32, mb float64) int64 {
 	return int64(mb * bytesPerMiB)
 }
 
+func mapNZBGetClientStatus(raw string, fallback ItemStatus) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "UNPACKING":
+		return "unpacking"
+	case "VERIFYING_SOURCES", "VERIFYING_REPAIRED", "LOADING_PARS":
+		return "verifying"
+	case "REPAIRING":
+		return "repairing"
+	case "MOVING":
+		return "moving"
+	case "EXECUTING_SCRIPT":
+		return "postprocessing"
+	case "PAUSED":
+		return "paused"
+	case "QUEUED", "PP_QUEUED":
+		return "queued"
+	case "FETCHING":
+		return "fetching"
+	case "DOWNLOADING":
+		return "downloading"
+	default:
+		return string(fallback)
+	}
+}
+
 func mapNZBGetGroup(g nzbgetGroup) DownloadItem {
 	status, ok := nzbgetQueueStatusMap[strings.ToUpper(strings.TrimSpace(g.Status))]
 	if !ok {
@@ -343,6 +368,7 @@ func mapNZBGetGroup(g nzbgetGroup) DownloadItem {
 		RemainingSize: nzbgetSizeBytes(g.RemainingSizeLo, g.RemainingSizeHi, g.RemainingSizeMB),
 		OutputPath:    strings.TrimSpace(g.DestDir),
 		Status:        status,
+		ClientStatus:  mapNZBGetClientStatus(g.Status, status),
 		AddedAt:       addedAt,
 	}
 }

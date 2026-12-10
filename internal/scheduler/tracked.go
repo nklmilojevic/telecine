@@ -401,10 +401,17 @@ func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.Downl
 	if item.TotalSize > 0 {
 		td.Size = item.TotalSize
 	}
+	if cs := strings.TrimSpace(item.ClientStatus); cs != "" {
+		td.ClientStatus = cs
+	} else if item.Status != "" {
+		td.ClientStatus = string(item.Status)
+	}
 	if item.Status == download.ItemStatusCompleted {
 		td.SizeLeft = 0
 		td.TimeLeft = nil
+		td.ClientStatusDetail = ""
 	} else {
+		td.ClientStatusDetail = strings.TrimSpace(item.ClientStatusDetail)
 		switch {
 		case item.RemainingSize > 0:
 			sizeLeft := item.RemainingSize
@@ -486,6 +493,28 @@ func fastForwardTrackedState(td *domain.TrackedDownload, target domain.TrackedDo
 	td.UpdatedAt = now.UTC()
 }
 
-func trackedProgressOrStateChanged(prevState domain.TrackedDownloadState, prevSize, prevSizeLeft int64, td domain.TrackedDownload) bool {
-	return prevState != td.State || prevSize != td.Size || prevSizeLeft != td.SizeLeft
+type trackedChangeSnapshot struct {
+	state              domain.TrackedDownloadState
+	size               int64
+	sizeLeft           int64
+	clientStatus       string
+	clientStatusDetail string
+}
+
+func snapshotTrackedChange(td domain.TrackedDownload) trackedChangeSnapshot {
+	return trackedChangeSnapshot{
+		state:              td.State,
+		size:               td.Size,
+		sizeLeft:           td.SizeLeft,
+		clientStatus:       td.ClientStatus,
+		clientStatusDetail: td.ClientStatusDetail,
+	}
+}
+
+func (prev trackedChangeSnapshot) changed(td domain.TrackedDownload) bool {
+	return prev.state != td.State ||
+		prev.size != td.Size ||
+		prev.sizeLeft != td.SizeLeft ||
+		prev.clientStatus != td.ClientStatus ||
+		prev.clientStatusDetail != td.ClientStatusDetail
 }

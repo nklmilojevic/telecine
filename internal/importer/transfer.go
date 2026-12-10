@@ -2,6 +2,8 @@ package importer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,11 +12,13 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 )
 
 const (
 	// TempFileSuffix marks in-progress atomic writes so crashed transfers can be cleaned up safely.
 	TempFileSuffix = ".telecine.tmp"
+	maxTempNameLen = 255
 )
 
 var (
@@ -99,8 +103,8 @@ func TransferFile(ctx context.Context, src, dst string, mode TransferMode, hooks
 		return TransferResult{}, fmt.Errorf("create destination directory: %w", err)
 	}
 
-	// Remove any leftover temp file at dst + TempFileSuffix from a prior crashed attempt.
-	dstTmp := dst + TempFileSuffix
+	// Remove any leftover temp file from a prior crashed attempt.
+	dstTmp := tempPathForDest(dst)
 	_ = os.Remove(dstTmp)
 
 	linkFn := hooks.linkFn()
@@ -159,7 +163,7 @@ func copyAtomic(ctx context.Context, src, dst string, renameFn func(oldpath, new
 		_ = in.Close()
 	}()
 
-	dstTmp := dst + TempFileSuffix
+	dstTmp := tempPathForDest(dst)
 	out, err := os.OpenFile(dstTmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fmt.Errorf("create temp file %q: %w", dstTmp, err)
@@ -207,6 +211,49 @@ func copyAtomic(ctx context.Context, src, dst string, renameFn func(oldpath, new
 
 func isEXDEV(err error) bool {
 	return errors.Is(err, syscall.EXDEV)
+}
+
+// tempPathForDest returns a deterministic temporary file path in the same directory as dst
+// that always ends with TempFileSuffix and never exceeds maxTempNameLen (255) bytes for its
+// basename, avoiding ENAMETOOLONG when dst itself is near the filesystem filename limit.
+func tempPathForDest(dst string) string {
+	dir := filepath.Dir(dst)
+	base := filepath.Base(dst)
+	if len(base)+len(TempFileSuffix) <= maxTempNameLen {
+		return dst + TempFileSuffix
+	}
+	sum := sha256.Sum256([]byte(base))
+	hashTag := "." + hex.EncodeToString(sum[:8])
+	budget := maxTempNameLen - len(hashTag) - len(TempFileSuffix)
+	if budget < 0 {
+		budget = 0
+	}
+	prefix := truncateUTF8Bytes(base, budget)
+	return filepath.Join(dir, prefix+hashTag+TempFileSuffix)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	if n == 0 && len(s) > 0 {
+		_, size := utf8.DecodeRuneInString(s)
+		if size <= maxBytes {
+			return s[:size]
+		}
+		return ""
+	}
+	return s[:n]
 }
 
 // CleanupStaleTempFiles walks dirs and deletes leftover *.telecine.tmp files from prior crashes.

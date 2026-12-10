@@ -294,7 +294,7 @@ func (c *transmissionClient) GetItemsForCategories(ctx context.Context, categori
 }
 
 func mapTransmissionTorrent(t transmissionTorrent, filterCat string) DownloadItem {
-	status, canMove, canRemove := mapTransmissionStatus(t)
+	status, clientStatus, canMove, canRemove := mapTransmissionStatus(t)
 
 	category := filterCat
 	if category == "" && len(t.Labels) > 0 {
@@ -333,6 +333,7 @@ func mapTransmissionTorrent(t transmissionTorrent, filterCat string) DownloadIte
 		RemainingTime: remainingTime,
 		OutputPath:    outputPath,
 		Status:        status,
+		ClientStatus:  clientStatus,
 		Message:       t.ErrorString,
 		CanMoveFiles:  canMove,
 		CanBeRemoved:  canRemove,
@@ -341,28 +342,32 @@ func mapTransmissionTorrent(t transmissionTorrent, filterCat string) DownloadIte
 	}
 }
 
-func mapTransmissionStatus(t transmissionTorrent) (ItemStatus, bool, bool) {
+func mapTransmissionStatus(t transmissionTorrent) (ItemStatus, string, bool, bool) {
 	if t.Error >= 3 {
-		return ItemStatusFailed, false, false
+		return ItemStatusFailed, "failed", false, false
 	}
 	if t.Error > 0 {
-		return ItemStatusWarning, false, false
+		return ItemStatusWarning, "warning", false, false
 	}
 
 	switch t.Status {
 	case 0: // stopped
 		if t.IsFinished || (t.LeftUntilDone == 0 && t.PercentDone >= 1) {
-			return ItemStatusCompleted, true, true
+			return ItemStatusCompleted, "completed", true, true
 		}
-		return ItemStatusPaused, false, false
-	case 1, 3: // check-wait, download-wait
-		return ItemStatusQueued, false, false
-	case 2, 4: // checking, downloading
-		return ItemStatusDownloading, false, false
+		return ItemStatusPaused, "paused", false, false
+	case 1: // check-wait
+		return ItemStatusQueued, "queued", false, false
+	case 2: // checking
+		return ItemStatusDownloading, "checking", false, false
+	case 3: // download-wait
+		return ItemStatusQueued, "queued", false, false
+	case 4: // downloading
+		return ItemStatusDownloading, "downloading", false, false
 	case 5, 6: // seed-wait, seeding
-		return ItemStatusCompleted, t.IsFinished, t.IsFinished
+		return ItemStatusCompleted, "seeding", t.IsFinished, t.IsFinished
 	default:
-		return ItemStatusQueued, false, false
+		return ItemStatusQueued, "queued", false, false
 	}
 }
 

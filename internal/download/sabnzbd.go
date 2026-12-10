@@ -344,6 +344,7 @@ type sabHistorySlot struct {
 	Bytes       flexInt64 `json:"bytes"`
 	Storage     string    `json:"storage"`
 	Status      string    `json:"status"`
+	ActionLine  string    `json:"action_line"`
 	FailMessage string    `json:"fail_message"`
 	Completed   flexInt64 `json:"completed"`
 }
@@ -366,7 +367,7 @@ func (c *sabnzbdClient) GetItemsForCategories(ctx context.Context, categories []
 		return nil, c.scrubber.wrapErr(ErrRequestFailed, "decode sabnzbd queue", err)
 	}
 
-	hBody, err := c.doRequest(ctx, http.MethodGet, c.buildQuery("history", nil), nil, "")
+	hBody, err := c.doRequest(ctx, http.MethodGet, c.buildQuery("history", url.Values{"limit": {"60"}}), nil, "")
 	if err != nil {
 		return nil, err
 	}
@@ -411,6 +412,37 @@ func (c *sabnzbdClient) GetItemsForCategories(ctx context.Context, categories []
 	return items, nil
 }
 
+func mapSABClientStatus(raw string, fallback ItemStatus) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "extracting", "unpacking":
+		return "unpacking"
+	case "verifying", "quickcheck":
+		return "verifying"
+	case "repairing":
+		return "repairing"
+	case "moving":
+		return "moving"
+	case "checking":
+		return "checking"
+	case "running":
+		return "postprocessing"
+	case "fetching", "grabbing":
+		return "fetching"
+	case "paused":
+		return "paused"
+	case "queued":
+		return "queued"
+	case "downloading":
+		return "downloading"
+	case "completed":
+		return "completed"
+	case "failed":
+		return "failed"
+	default:
+		return string(fallback)
+	}
+}
+
 func mapSABQueueSlot(slot sabQueueSlot) DownloadItem {
 	status, ok := sabQueueStatusMap[strings.ToLower(strings.TrimSpace(slot.Status))]
 	if !ok {
@@ -431,6 +463,7 @@ func mapSABQueueSlot(slot sabQueueSlot) DownloadItem {
 		RemainingSize: remBytes,
 		RemainingTime: parseDurationHHMMSS(slot.TimeLeft),
 		Status:        status,
+		ClientStatus:  mapSABClientStatus(slot.Status, status),
 	}
 }
 
@@ -459,18 +492,20 @@ func mapSABHistorySlot(slot sabHistorySlot) DownloadItem {
 	isEncrypted := strings.Contains(lowerMsg, "encrypted") || strings.Contains(lowerMsg, "password")
 
 	return DownloadItem{
-		DownloadID:   strings.TrimSpace(slot.NzoID),
-		Title:        slot.Name,
-		Category:     slot.Category,
-		Protocol:     domain.ProtocolUsenet,
-		TotalSize:    int64(slot.Bytes),
-		OutputPath:   strings.TrimSpace(slot.Storage),
-		Status:       status,
-		Message:      failMsg,
-		CanMoveFiles: canMove,
-		CanBeRemoved: canRemove,
-		IsEncrypted:  isEncrypted,
-		AddedAt:      addedAt,
+		DownloadID:         strings.TrimSpace(slot.NzoID),
+		Title:              slot.Name,
+		Category:           slot.Category,
+		Protocol:           domain.ProtocolUsenet,
+		TotalSize:          int64(slot.Bytes),
+		OutputPath:         strings.TrimSpace(slot.Storage),
+		Status:             status,
+		ClientStatus:       mapSABClientStatus(slot.Status, status),
+		ClientStatusDetail: strings.TrimSpace(slot.ActionLine),
+		Message:            failMsg,
+		CanMoveFiles:       canMove,
+		CanBeRemoved:       canRemove,
+		IsEncrypted:        isEncrypted,
+		AddedAt:            addedAt,
 	}
 }
 

@@ -38,21 +38,23 @@ const (
 
 // DownloadItem represents a single download entry returned by a download client.
 type DownloadItem struct {
-	DownloadID    string
-	Title         string
-	Category      string
-	Protocol      domain.Protocol
-	TotalSize     int64
-	RemainingSize int64
-	RemainingTime *time.Duration
-	OutputPath    string
-	Status        ItemStatus
-	Message       string
-	CanMoveFiles  bool
-	CanBeRemoved  bool
-	IsEncrypted   bool
-	SeedRatio     float64
-	AddedAt       *time.Time
+	DownloadID         string
+	Title              string
+	Category           string
+	Protocol           domain.Protocol
+	TotalSize          int64
+	RemainingSize      int64
+	RemainingTime      *time.Duration
+	OutputPath         string
+	Status             ItemStatus
+	ClientStatus       string
+	ClientStatusDetail string
+	Message            string
+	CanMoveFiles       bool
+	CanBeRemoved       bool
+	IsEncrypted        bool
+	SeedRatio          float64
+	AddedAt            *time.Time
 }
 
 // AddRequest describes a torrent or NZB submission to a download client.

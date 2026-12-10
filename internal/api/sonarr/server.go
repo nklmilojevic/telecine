@@ -57,6 +57,8 @@ type QueueEntry struct {
 	Added               *time.Time
 	State               domain.TrackedDownloadState
 	Status              domain.TrackedDownloadStatus
+	ClientStatus        string
+	ClientStatusDetail  string
 	StatusMessages      []domain.TrackedDownloadStatusMessage
 	ErrorMessage        string
 	DownloadID          string

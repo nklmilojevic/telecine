@@ -164,6 +164,8 @@ func (s *Server) handleListQueue(w http.ResponseWriter, r *http.Request) {
 			EstimatedCompletionTime:             formatTimePtrUTC(e.EstimatedCompletion),
 			Added:                               formatTimePtrUTC(e.Added),
 			Status:                              trackedStateToQueueStatus(e.State),
+			ClientStatus:                        e.ClientStatus,
+			ClientStatusDetail:                  e.ClientStatusDetail,
 			TrackedDownloadStatus:               string(e.Status),
 			TrackedDownloadState:                trackedStateToSonarr(e.State),
 			StatusMessages:                      msgs,

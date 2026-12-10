@@ -762,6 +762,8 @@ type QueueResource struct {
 	EstimatedCompletionTime             *string                                `json:"estimatedCompletionTime,omitempty"`
 	Added                               *string                                `json:"added,omitempty"`
 	Status                              string                                 `json:"status"`
+	ClientStatus                        string                                 `json:"clientStatus,omitempty"`
+	ClientStatusDetail                  string                                 `json:"clientStatusDetail,omitempty"`
 	TrackedDownloadStatus               string                                 `json:"trackedDownloadStatus"`
 	TrackedDownloadState                string                                 `json:"trackedDownloadState"`
 	StatusMessages                      []TrackedDownloadStatusMessageResource `json:"statusMessages"`
@@ -1557,6 +1559,8 @@ func trackedDownloadToQueueResource(
 		EstimatedCompletionTime:             estCompletion,
 		Added:                               formatTimePtrUTC(&td.AddedAt),
 		Status:                              trackedStateToQueueStatus(td.State),
+		ClientStatus:                        td.ClientStatus,
+		ClientStatusDetail:                  td.ClientStatusDetail,
 		TrackedDownloadStatus:               tdStatus,
 		TrackedDownloadState:                trackedStateToRadarr(td.State),
 		StatusMessages:                      msgs,
