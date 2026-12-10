@@ -29,6 +29,10 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
+func fixedAmpleFreeSpaceProvider(_ string) (int64, error) {
+	return 100 << 30, nil // 100 GiB
+}
+
 type slowCountingDownloadClient struct {
 	mockDownloadClient
 	calls       atomic.Int32
@@ -539,7 +543,7 @@ func TestDownloadedEpisodesScanIncludesDiscoveredClientRoots(t *testing.T) {
 		ReadinessAge:      5 * time.Second,
 		SampleMinDuration: 1 * time.Second,
 		Clock:             func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -626,7 +630,7 @@ func TestTVDowngradeProtectionAndIntraPollStateRefresh(t *testing.T) {
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
 		Clock:               func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -746,7 +750,7 @@ func TestTVMediaManagementSettingOverridesGlobalForTVImportsAndDecisions(t *test
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
 		Clock:               func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1485,7 +1489,7 @@ func TestTVRecycleBinExplicitEmptyOverridesGlobalWhileAbsentInheritsGlobal(t *te
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
 		Clock:               func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1666,7 +1670,7 @@ func TestTVExternalUpgradeEvaluatesActualEpisodeFilesAndRejectsMultiEpisodePackE
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
 		Clock:               func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1802,7 +1806,7 @@ func TestTVPartialPackImportErrorRefreshesStateBeforeLaterPollItem(t *testing.T)
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
 		Clock:               func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1997,7 +2001,7 @@ func TestTVDownloadBlocksOverlappingCandidatesInSameDirectory(t *testing.T) {
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
 		Clock:               func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2008,6 +2012,29 @@ func TestTVDownloadBlocksOverlappingCandidatesInSameDirectory(t *testing.T) {
 	}
 	if pollRes.Imported != 0 || pollRes.Blocked != 1 {
 		t.Fatalf("pollRes = %+v, want Imported=0 Blocked=1", pollRes)
+	}
+
+	tvQueue := svc.ListTVQueue()
+	foundOverlapMsg := false
+	for _, q := range tvQueue {
+		if q.ID != "TV-OVERLAP-1" {
+			continue
+		}
+		if q.State != domain.TrackedDownloadStateImportBlocked {
+			t.Fatalf("TV-OVERLAP-1 state = %q, want import_blocked", q.State)
+		}
+		for _, sm := range q.StatusMessages {
+			if sm.Title == "Import blocked" {
+				for _, m := range sm.Messages {
+					if strings.Contains(m, importer.ErrAmbiguousEpisodeCandidates.Error()) {
+						foundOverlapMsg = true
+					}
+				}
+			}
+		}
+	}
+	if !foundOverlapMsg {
+		t.Fatalf("expected TV-OVERLAP-1 Import blocked message containing %q, got queue=%+v", importer.ErrAmbiguousEpisodeCandidates.Error(), tvQueue)
 	}
 
 	efRows, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
@@ -2027,117 +2054,151 @@ func TestTVDownloadBlocksOverlappingCandidatesInSameDirectory(t *testing.T) {
 }
 
 func TestTVSeasonPackAnyModeRejectsDisallowedQualityReplacement(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	tvRoot := filepath.Join(tmp, "tv")
-	dlDir := filepath.Join(tmp, "downloads")
-	for _, d := range []string{tvRoot, dlDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	st := openTestStore(t, tmp)
-	qpRow, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
-	dlRow := seedMockDownloadClientRow(t, st, "qbit")
-
-	// Configure profile to allow ONLY 720p WEB-DL and 1080p WEB-DL (SDTV is disallowed).
-	itemsJSON, err := json.Marshal([]domain.QualityProfileItem{
-		{Quality: &domain.QualitySDTV, Allowed: false},
-		{Quality: &domain.QualityWEBDL720p, Allowed: true},
-		{Quality: &domain.QualityWEBDL1080p, Allowed: true},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.WriteQueries().UpdateQualityProfile(ctx, sqlc.UpdateQualityProfileParams{
-		ID:                    qpRow.ID,
-		Name:                  qpRow.Name,
-		UpgradeAllowed:        1,
-		Cutoff:                int64(domain.QualityWEBDL1080p.ID),
-		ItemsJson:             string(itemsJSON),
-		FormatItemsJson:       "[]",
-		MinFormatScore:        0,
-		CutoffFormatScore:     0,
-		MinUpgradeFormatScore: 1,
-		LanguageID:            1,
-	}); err != nil {
-		t.Fatalf("UpdateQualityProfile: %v", err)
-	}
-
-	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	nowStr := now.Format(time.RFC3339)
-	tvMM, _ := json.Marshal(map[string]any{"seasonPackUpgrade": "any"})
-	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
-		Key:       "tv_mediamanagement",
-		ValueJson: string(tvMM),
-		UpdatedAt: nowStr,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	dlClient := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
-	}
-	svc, err := scheduler.NewService(scheduler.ServiceConfig{
-		Store: st,
-		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
-			return dlClient, nil
+	cases := []struct {
+		name         string
+		sdtvAllowed  bool
+		wantImported int
+		wantBlocked  int
+	}{
+		{
+			name:         "disallowed SDTV rejects mixed pack",
+			sdtvAllowed:  false,
+			wantImported: 0,
+			wantBlocked:  1,
 		},
-		Prober:              &stubSchedulerProber{},
-		AllowedDownloadDirs: []string{dlDir},
-		RootFolders:         []string{tvRoot},
-		ReadinessAge:        5 * time.Second,
-		SampleMinDuration:   1 * time.Second,
-		Clock:               func() time.Time { return now },
-	})
-	if err != nil {
-		t.Fatal(err)
+		{
+			name:         "allowed SDTV control imports mixed pack under any mode",
+			sdtvAllowed:  true,
+			wantImported: 1,
+			wantBlocked:  0,
+		},
 	}
 
-	// Seed E01 with allowed 720p WEB-DL; E02 remains missing.
-	ep1Orig := filepath.Join(dlDir, "Severance.S01E01.720p.WEB-DL.x264-ORIG.mkv")
-	seedFakeVideoFile(t, ep1Orig, "ep1-720p-orig", now.Add(-2*time.Minute))
-	if _, err := svc.DownloadedEpisodesScan(ctx, ep1Orig, 0); err != nil {
-		t.Fatalf("seed ep1Orig: %v", err)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			tvRoot := filepath.Join(tmp, "tv")
+			dlDir := filepath.Join(tmp, "downloads")
+			for _, d := range []string{tvRoot, dlDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	// External season pack: E01 is disallowed SDTV, E02 fills the missing episode in 1080p WEB-DL.
-	packDir := filepath.Join(dlDir, "Severance.S01.1080p.WEB-DL.x264-MIXED")
-	seedFakeVideoFile(t, filepath.Join(packDir, "Severance.S01E01.SDTV.x264-BAD.mkv"), "ep1-sdtv-bad", now.Add(-2*time.Minute))
-	seedFakeVideoFile(t, filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-GOOD.mkv"), "ep2-1080p-good", now.Add(-2*time.Minute))
+			st := openTestStore(t, tmp)
+			qpRow, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+			dlRow := seedMockDownloadClientRow(t, st, "qbit")
 
-	dlClient.setItems(download.DownloadItem{
-		DownloadID: "TV-MIXED-PACK-1",
-		Title:      "Severance.S01.1080p.WEB-DL.x264-MIXED",
-		Category:   "tv",
-		Protocol:   domain.ProtocolTorrent,
-		Status:     download.ItemStatusCompleted,
-		TotalSize:  2000,
-		OutputPath: packDir,
-	})
+			// Preserve quality order (SDTV < WEBDL-720p < WEBDL-1080p) and vary only SDTV Allowed.
+			itemsJSON, err := json.Marshal([]domain.QualityProfileItem{
+				{Quality: &domain.QualitySDTV, Allowed: tc.sdtvAllowed},
+				{Quality: &domain.QualityWEBDL720p, Allowed: true},
+				{Quality: &domain.QualityWEBDL1080p, Allowed: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.WriteQueries().UpdateQualityProfile(ctx, sqlc.UpdateQualityProfileParams{
+				ID:                    qpRow.ID,
+				Name:                  qpRow.Name,
+				UpgradeAllowed:        1,
+				Cutoff:                int64(domain.QualityWEBDL1080p.ID),
+				ItemsJson:             string(itemsJSON),
+				FormatItemsJson:       "[]",
+				MinFormatScore:        0,
+				CutoffFormatScore:     0,
+				MinUpgradeFormatScore: 1,
+				LanguageID:            1,
+			}); err != nil {
+				t.Fatalf("UpdateQualityProfile: %v", err)
+			}
 
-	pollRes, err := svc.RefreshMonitoredDownloads(ctx)
-	if err != nil {
-		t.Fatalf("RefreshMonitoredDownloads: %v", err)
-	}
-	if pollRes.Imported != 0 || pollRes.Blocked != 1 {
-		t.Fatalf("pollRes = %+v, want Imported=0 Blocked=1 (missing episode must not authorize disallowed replacement)", pollRes)
-	}
+			now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+			nowStr := now.Format(time.RFC3339)
+			tvMM, _ := json.Marshal(map[string]any{"seasonPackUpgrade": "any"})
+			if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+				Key:       "tv_mediamanagement",
+				ValueJson: string(tvMM),
+				UpdatedAt: nowStr,
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-	efRows, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(efRows) != 1 || !strings.Contains(efRows[0].QualityJson, "WEBDL-720p") {
-		t.Fatalf("expected only original WEBDL-720p intact, got %+v", efRows)
-	}
-	ep2, err := st.ReadQueries().GetEpisode(ctx, epRows[1].ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ep2.EpisodeFileID.Valid {
-		t.Fatalf("expected E02 not imported when pack rejected for disallowed E01 replacement")
+			dlClient := &mockDownloadClient{
+				cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+			}
+			svc, err := scheduler.NewService(scheduler.ServiceConfig{
+				Store: st,
+				DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+					return dlClient, nil
+				},
+				Prober:              &stubSchedulerProber{},
+				AllowedDownloadDirs: []string{dlDir},
+				RootFolders:         []string{tvRoot},
+				ReadinessAge:        5 * time.Second,
+				SampleMinDuration:   1 * time.Second,
+				Clock:               func() time.Time { return now },
+			}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Seed E01 with allowed 720p WEB-DL; E02 remains missing.
+			ep1Orig := filepath.Join(dlDir, "Severance.S01E01.720p.WEB-DL.x264-ORIG.mkv")
+			seedFakeVideoFile(t, ep1Orig, "ep1-720p-orig", now.Add(-2*time.Minute))
+			if _, err := svc.DownloadedEpisodesScan(ctx, ep1Orig, 0); err != nil {
+				t.Fatalf("seed ep1Orig: %v", err)
+			}
+
+			// External season pack: E01 is SDTV (below WEBDL-720p), E02 fills the missing episode in 1080p WEB-DL.
+			packDir := filepath.Join(dlDir, "Severance.S01.1080p.WEB-DL.x264-MIXED")
+			seedFakeVideoFile(t, filepath.Join(packDir, "Severance.S01E01.SDTV.x264-BAD.mkv"), "ep1-sdtv-bad", now.Add(-2*time.Minute))
+			seedFakeVideoFile(t, filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-GOOD.mkv"), "ep2-1080p-good", now.Add(-2*time.Minute))
+
+			dlClient.setItems(download.DownloadItem{
+				DownloadID: "TV-MIXED-PACK-1",
+				Title:      "Severance.S01.1080p.WEB-DL.x264-MIXED",
+				Category:   "tv",
+				Protocol:   domain.ProtocolTorrent,
+				Status:     download.ItemStatusCompleted,
+				TotalSize:  2000,
+				OutputPath: packDir,
+			})
+
+			pollRes, err := svc.RefreshMonitoredDownloads(ctx)
+			if err != nil {
+				t.Fatalf("RefreshMonitoredDownloads: %v", err)
+			}
+			if pollRes.Imported != tc.wantImported || pollRes.Blocked != tc.wantBlocked {
+				t.Fatalf("pollRes = %+v, want Imported=%d Blocked=%d (queue=%+v)", pollRes, tc.wantImported, tc.wantBlocked, svc.ListTVQueue())
+			}
+
+			efRows, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ep2, err := st.ReadQueries().GetEpisode(ctx, epRows[1].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !tc.sdtvAllowed {
+				if len(efRows) != 1 || !strings.Contains(efRows[0].QualityJson, "WEBDL-720p") {
+					t.Fatalf("expected only original WEBDL-720p intact, got %+v", efRows)
+				}
+				if ep2.EpisodeFileID.Valid {
+					t.Fatalf("expected E02 not imported when pack rejected for disallowed E01 replacement")
+				}
+			} else {
+				if len(efRows) != 2 {
+					t.Fatalf("expected both E01 and E02 imported in allowed SDTV control, got %d files (%+v)", len(efRows), efRows)
+				}
+				if !ep2.EpisodeFileID.Valid {
+					t.Fatalf("expected E02 linked after allowed mixed-pack import")
+				}
+			}
+		})
 	}
 }
 

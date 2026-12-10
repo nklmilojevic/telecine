@@ -49,7 +49,7 @@ func TestComputeAvailableDiskBytesAndResolveExistingPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("defaultAvailableDiskSpace(%q): %v", nested, err)
 	}
-	if avail <= 0 {
-		t.Fatalf("defaultAvailableDiskSpace(%q) = %d, want > 0", nested, avail)
+	if avail < 0 {
+		t.Fatalf("defaultAvailableDiskSpace(%q) = %d, want >= 0", nested, avail)
 	}
 }

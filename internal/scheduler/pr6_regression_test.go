@@ -95,7 +95,7 @@ func TestPartialSeasonPackImportDoesNotMarkDownloadCompleteOrDeleteClientItem(t 
 			ReadinessAge:        5 * time.Second,
 			SampleMinDuration:   1 * time.Second,
 			Clock:               clock,
-		})
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
@@ -114,6 +114,28 @@ func TestPartialSeasonPackImportDoesNotMarkDownloadCompleteOrDeleteClientItem(t 
 	}
 	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("expected partial pack NOT removed from download client, removed=%v", removed)
+	}
+
+	// Verify the partial commit actually wrote E01's imported history row (and NOT E02's)
+	// before exercising live refresh and restart recovery.
+	histAfterPoll1, err := st.ReadQueries().ListHistoryByDownloadID(ctx, "TV-PACK-PARTIAL-1")
+	if err != nil {
+		t.Fatalf("ListHistoryByDownloadID after poll1: %v", err)
+	}
+	var e01Imported, e02Imported bool
+	for _, h := range histAfterPoll1 {
+		if h.EventType != string(domain.HistoryEventImported) || !h.EpisodeID.Valid {
+			continue
+		}
+		switch h.EpisodeID.Int64 {
+		case epRows[0].ID:
+			e01Imported = true
+		case epRows[1].ID:
+			e02Imported = true
+		}
+	}
+	if !e01Imported || e02Imported {
+		t.Fatalf("after partial poll1: e01Imported=%v e02Imported=%v (want true, false); history=%+v", e01Imported, e02Imported, histAfterPoll1)
 	}
 
 	// Lightweight queue refresh must NOT fast-forward the partial pack to Imported.
@@ -563,6 +585,13 @@ func TestRefreshActiveDownloadsIfStaleLeavesTerminalFailureToFullPoll(t *testing
 	if len(histBefore) != 0 {
 		t.Fatalf("expected 0 history events before full poll, got %d", len(histBefore))
 	}
+	blBefore, err := st.ReadQueries().ListBlocklistByMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blBefore) != 0 {
+		t.Fatalf("expected 0 blocklist entries before full poll, got %+v", blBefore)
+	}
 
 	// Full poll now executes terminal failure handling: Failed state + failed history + blocklist.
 	nowNano.Store(baseNow.Add(10 * time.Second).UnixNano())
@@ -589,6 +618,19 @@ func TestRefreshActiveDownloadsIfStaleLeavesTerminalFailureToFullPoll(t *testing
 	}
 	if !foundFailed {
 		t.Fatalf("expected HistoryEventFailed recorded by full poll, got %+v", histAfter)
+	}
+	blAfter, err := st.ReadQueries().ListBlocklistByMovie(ctx, movieRow.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchedBlocklist := 0
+	for _, b := range blAfter {
+		if b.SourceTitle == "Arrival.2016.1080p.WEB-DL.x264-FAIL" {
+			matchedBlocklist++
+		}
+	}
+	if matchedBlocklist != 1 {
+		t.Fatalf("expected 1 matching blocklist entry after full poll, got %d (%+v)", matchedBlocklist, blAfter)
 	}
 }
 
@@ -626,7 +668,7 @@ func TestExternalTVDownloadPreservesSameFileIdempotencyDuringUpgradeValidation(t
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
 		Clock:               func() time.Time { return now },
-	})
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -763,7 +805,7 @@ func TestExternalTVUpgradePropersDisabledAndUpgradesDisabled(t *testing.T) {
 			ReadinessAge:        5 * time.Second,
 			SampleMinDuration:   1 * time.Second,
 			Clock:               func() time.Time { return now },
-		})
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -888,7 +930,7 @@ func TestExternalTVUpgradePropersDisabledAndUpgradesDisabled(t *testing.T) {
 			ReadinessAge:        5 * time.Second,
 			SampleMinDuration:   1 * time.Second,
 			Clock:               func() time.Time { return now },
-		})
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 		if err != nil {
 			t.Fatal(err)
 		}

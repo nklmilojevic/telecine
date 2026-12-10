@@ -182,6 +182,7 @@ type Service struct {
 	onEpisodesImported      func(context.Context, []int64)
 	subtitleSearcher        func(context.Context) (string, error)
 	freeSpaceProvider       func(path string) (int64, error)
+	sameFilesystemProvider  func(srcPath, dstPath string) (bool, error)
 }
 
 // WithFreeSpaceProvider overrides how available disk space (in bytes) is measured for a path.
@@ -189,6 +190,16 @@ func WithFreeSpaceProvider(fn func(path string) (int64, error)) ServiceOption {
 	return func(s *Service) {
 		if fn != nil {
 			s.freeSpaceProvider = fn
+		}
+	}
+}
+
+// WithSameFilesystemProvider overrides how same-filesystem checks are performed when planning
+// TV import transfers (links/renames vs cross-device fallback copies).
+func WithSameFilesystemProvider(fn func(srcPath, dstPath string) (bool, error)) ServiceOption {
+	return func(s *Service) {
+		if fn != nil {
+			s.sameFilesystemProvider = fn
 		}
 	}
 }
@@ -483,50 +494,12 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	movies, _, _, err := s.loadMovies(ctx)
-	if err != nil {
-		return
-	}
-	seriesByID, seriesList, err := s.loadAllSeries(ctx)
-	if err != nil {
-		return
-	}
-	tvState := tvDecisionState{
-		series:           seriesList,
-		seriesByID:       seriesByID,
-		episodesBySeries: make(map[int64][]domain.Episode),
-		episodesByID:     make(map[int64]domain.Episode),
-	}
-	loadedSeriesEpisodes := make(map[int64]bool)
-	ensureSeriesEpisodes := func(seriesID int64) {
-		if seriesID <= 0 || loadedSeriesEpisodes[seriesID] {
-			return
-		}
-		loadedSeriesEpisodes[seriesID] = true
-		epRows, eerr := s.store.ReadQueries().ListEpisodesBySeries(ctx, seriesID)
-		if eerr != nil {
-			return
-		}
-		eps := make([]domain.Episode, 0, len(epRows))
-		for _, er := range epRows {
-			ep := episodeFromSQLC(er)
-			eps = append(eps, ep)
-			tvState.episodesByID[ep.ID] = ep
-		}
-		tvState.episodesBySeries[seriesID] = eps
-	}
 
-	historyRecords, err := s.loadHistoryRecords(ctx)
-	if err != nil {
-		return
+	type polledClientItems struct {
+		entry downloadClientEntry
+		items []download.DownloadItem
 	}
-	historyByDownload := indexHistoryRecordsByDownloadID(historyRecords)
-
-	var (
-		queueChanged   bool
-		tvQueueChanged bool
-	)
-
+	polled := make([]polledClientItems, 0, len(clients))
 	for _, entry := range clients {
 		clientCfg := entry.cfg
 		if !clientCfg.Enabled {
@@ -540,6 +513,92 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 		if gerr != nil {
 			continue
 		}
+		polled = append(polled, polledClientItems{entry: entry, items: items})
+	}
+
+	var (
+		moviesLoaded bool
+		movies       []domain.Movie
+		seriesLoaded bool
+		tvState      = tvDecisionState{
+			episodesBySeries: make(map[int64][]domain.Episode),
+			episodesByID:     make(map[int64]domain.Episode),
+		}
+		loadedSeriesEpisodes = make(map[int64]bool)
+		historyByNormID      = make(map[string][]historyRecord)
+	)
+
+	ensureMovies := func() error {
+		if moviesLoaded {
+			return nil
+		}
+		loaded, merr := s.loadMoviesForTitleMatching(ctx)
+		if merr != nil {
+			return merr
+		}
+		movies = loaded
+		moviesLoaded = true
+		return nil
+	}
+
+	ensureSeries := func() error {
+		if seriesLoaded {
+			return nil
+		}
+		byID, list, serr := s.loadSeriesForTitleMatching(ctx)
+		if serr != nil {
+			return serr
+		}
+		tvState.seriesByID = byID
+		tvState.series = list
+		seriesLoaded = true
+		return nil
+	}
+
+	ensureSeriesEpisodes := func(seriesID int64) error {
+		if seriesID <= 0 || loadedSeriesEpisodes[seriesID] {
+			return nil
+		}
+		epRows, eerr := s.store.ReadQueries().ListEpisodesBySeries(ctx, seriesID)
+		if eerr != nil {
+			return eerr
+		}
+		eps := make([]domain.Episode, 0, len(epRows))
+		for _, er := range epRows {
+			ep := episodeFromSQLC(er)
+			eps = append(eps, ep)
+			tvState.episodesByID[ep.ID] = ep
+		}
+		tvState.episodesBySeries[seriesID] = eps
+		loadedSeriesEpisodes[seriesID] = true
+		return nil
+	}
+
+	loadItemHistory := func(downloadID string) ([]historyRecord, error) {
+		norm := strings.ToUpper(strings.TrimSpace(downloadID))
+		if norm == "" {
+			return nil, nil
+		}
+		if cached, ok := historyByNormID[norm]; ok {
+			return cached, nil
+		}
+		recs, herr := s.loadHistoryRecordsByDownloadID(ctx, downloadID)
+		if herr != nil {
+			return nil, herr
+		}
+		historyByNormID[norm] = recs
+		return recs, nil
+	}
+
+	var (
+		queueChanged   bool
+		tvQueueChanged bool
+	)
+
+	for _, pc := range polled {
+		entry := pc.entry
+		clientCfg := entry.cfg
+		items := pc.items
 
 		activeIDs := make(map[string]struct{}, len(items))
 		for _, item := range items {
@@ -548,26 +607,82 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				activeIDs[normID] = struct{}{}
 			}
 			now := s.nowFn().UTC()
-			dlRecords := historyByDownload[normID]
+			dlRecords, herr := loadItemHistory(item.DownloadID)
+			if herr != nil {
+				continue
+			}
 
-			if s.resolveDownloadMediaType(clientCfg.ID, item, entry, dlRecords, movies, tvState) == domain.MediaTypeSeries {
-				baseHistory := make([]domain.HistoryEvent, 0, len(dlRecords))
-				for _, hr := range dlRecords {
-					baseHistory = append(baseHistory, hr.HistoryEvent)
+			existing, hasExisting := s.tracked.GetEntry(clientCfg.ID, item.DownloadID)
+			if hasExisting && existing.mediaType == domain.MediaTypeSeries && existing.seriesID > 0 {
+				td := existing.td
+				prevSnap := snapshotTrackedChange(td)
+				baseHistory := unwrapHistoryEvents(dlRecords)
+				complete, _ := s.isTVDownloadImportComplete(ctx, item.DownloadID, existing.seriesID, dlRecords)
+				if td.State == domain.TrackedDownloadStateImported || complete {
+					fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
+					td.SizeLeft = 0
+					td.TimeLeft = nil
+				} else if hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
+					fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
+				} else {
+					syncTrackedDownloadProgressFromItem(&td, item, now)
 				}
-				if existing, ok := s.tracked.GetEntry(clientCfg.ID, item.DownloadID); !ok || existing.mediaType != domain.MediaTypeSeries || existing.seriesID <= 0 {
-					if sid := resolveTVSeriesIDForDownload(item, tvState, dlRecords); sid > 0 {
-						ensureSeriesEpisodes(sid)
+				s.tracked.UpsertTV(td, existing.seriesID, existing.episodeIDs, existing.seasonNumber)
+				if prevSnap.changed(td) {
+					tvQueueChanged = true
+				}
+				continue
+			}
+			if hasExisting && existing.mediaType != domain.MediaTypeSeries && existing.td.MovieID != nil && *existing.td.MovieID > 0 {
+				td := existing.td
+				prevSnap := snapshotTrackedChange(td)
+				dlHistory := unwrapHistoryEvents(dlRecords)
+				if hasHistoryEventType(dlHistory, domain.HistoryEventImported) {
+					fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
+					td.SizeLeft = 0
+					td.TimeLeft = nil
+				} else if hasHistoryEventType(dlHistory, domain.HistoryEventFailed) {
+					fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
+				} else {
+					syncTrackedDownloadProgressFromItem(&td, item, now)
+				}
+				s.tracked.Upsert(td)
+				if prevSnap.changed(td) {
+					queueChanged = true
+				}
+				continue
+			}
+
+			mediaType, mtOK := resolveDownloadMediaTypeFast(existing, hasExisting, item, entry, dlRecords)
+			if !mtOK {
+				if serr := ensureSeries(); serr != nil {
+					continue
+				}
+				if len(tvState.series) > 0 && matchTitleToSeries(item.Title, tvState.series) != nil {
+					mediaType = domain.MediaTypeSeries
+				} else {
+					if merr := ensureMovies(); merr != nil {
+						continue
 					}
-				} else if hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
-					ensureSeriesEpisodes(existing.seriesID)
+					mediaType = domain.MediaTypeMovie
+				}
+			}
+
+			if mediaType == domain.MediaTypeSeries {
+				if serr := ensureSeries(); serr != nil {
+					continue
+				}
+				targetSeriesID := resolveTVSeriesIDForDownload(item, tvState, dlRecords)
+				if targetSeriesID > 0 {
+					if eerr := ensureSeriesEpisodes(targetSeriesID); eerr != nil {
+						continue
+					}
 				}
 				td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(clientCfg.ID, item, tvState, dlRecords, now)
-				if seriesID > 0 && hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
-					ensureSeriesEpisodes(seriesID)
-				}
 				prevSnap := snapshotTrackedChange(td)
-				if td.State == domain.TrackedDownloadStateImported || isTVDownloadFullyImported(item, seriesID, tvState, dlRecords) {
+				baseHistory := unwrapHistoryEvents(dlRecords)
+				complete, _ := s.isTVDownloadImportComplete(ctx, item.DownloadID, seriesID, dlRecords)
+				if td.State == domain.TrackedDownloadStateImported || complete {
 					fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
 					td.SizeLeft = 0
 					td.TimeLeft = nil
@@ -584,6 +699,18 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 			}
 
 			dlHistory := unwrapHistoryEvents(dlRecords)
+			hasHistoryMovieID := false
+			for _, ev := range dlHistory {
+				if ev.MovieID != nil && *ev.MovieID > 0 {
+					hasHistoryMovieID = true
+					break
+				}
+			}
+			if !hasHistoryMovieID {
+				if merr := ensureMovies(); merr != nil {
+					continue
+				}
+			}
 			td := s.reconcileTrackedDownload(clientCfg.ID, item, movies, dlHistory, now)
 			prevSnap := snapshotTrackedChange(td)
 			if hasHistoryEventType(dlHistory, domain.HistoryEventImported) {
@@ -616,6 +743,36 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 	if tvQueueChanged {
 		s.publishEvent(EventQueueUpdated, EventActionSync, s.ListTVQueue())
 	}
+}
+
+func resolveDownloadMediaTypeFast(
+	existing trackedEntry,
+	hasExisting bool,
+	item download.DownloadItem,
+	entry downloadClientEntry,
+	dlRecords []historyRecord,
+) (domain.MediaType, bool) {
+	if hasExisting && existing.mediaType != "" {
+		return existing.mediaType, true
+	}
+	for _, ev := range dlRecords {
+		if ev.SeriesID != nil && *ev.SeriesID > 0 {
+			return domain.MediaTypeSeries, true
+		}
+		if ev.MovieID != nil && *ev.MovieID > 0 {
+			return domain.MediaTypeMovie, true
+		}
+	}
+	cat := strings.TrimSpace(item.Category)
+	if cat != "" && !strings.EqualFold(entry.tvCategory, entry.movieCategory) {
+		if entry.tvCategory != "" && strings.EqualFold(cat, entry.tvCategory) {
+			return domain.MediaTypeSeries, true
+		}
+		if entry.movieCategory != "" && strings.EqualFold(cat, entry.movieCategory) {
+			return domain.MediaTypeMovie, true
+		}
+	}
+	return "", false
 }
 
 // TrackedDownloadByQueueID looks up a tracked download by its deterministic queue ID.
@@ -2466,6 +2623,40 @@ func (s *Service) loadMovies(ctx context.Context) ([]domain.Movie, map[int64]dom
 	return movies, movieByID, filesByMovie, nil
 }
 
+func (s *Service) loadMoviesForTitleMatching(ctx context.Context) ([]domain.Movie, error) {
+	q := s.store.ReadQueries()
+	rows, err := q.ListMovies(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list movies: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	altRows, err := q.ListAllMovieAltTitles(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list movie alt titles: %w", err)
+	}
+	altsByMovie := make(map[int64][]domain.MovieAltTitle)
+	for _, at := range altRows {
+		altsByMovie[at.MovieID] = append(altsByMovie[at.MovieID], domain.MovieAltTitle{
+			ID:         at.ID,
+			MovieID:    at.MovieID,
+			SourceType: domain.AltTitleSource(at.SourceType),
+			Title:      at.Title,
+			CleanTitle: at.CleanTitle,
+		})
+	}
+	movies := make([]domain.Movie, 0, len(rows))
+	for _, row := range rows {
+		m := movieFromSQLC(row)
+		if alts := altsByMovie[row.ID]; len(alts) > 0 {
+			m.AlternateTitles = alts
+		}
+		movies = append(movies, m)
+	}
+	return movies, nil
+}
+
 func (s *Service) loadQualityProfiles(ctx context.Context) (map[int64]domain.QualityProfile, error) {
 	rows, err := s.store.ReadQueries().ListQualityProfiles(ctx)
 	if err != nil {
@@ -2727,26 +2918,38 @@ func buildBlocklistMetadata(
 }
 
 func (s *Service) loadHistoryRecordsByDownloadID(ctx context.Context, downloadID string) ([]historyRecord, error) {
-	rows, err := s.store.ReadQueries().ListHistoryByDownloadID(ctx, downloadID)
-	if err != nil {
-		return nil, fmt.Errorf("list history for download %q: %w", downloadID, err)
+	trimmed := strings.TrimSpace(downloadID)
+	if trimmed == "" {
+		return nil, nil
 	}
-	if len(rows) == 0 {
-		upper := strings.ToUpper(strings.TrimSpace(downloadID))
-		if upper != "" && upper != downloadID {
-			rows, err = s.store.ReadQueries().ListHistoryByDownloadID(ctx, upper)
-			if err != nil {
-				return nil, fmt.Errorf("list history for download %q: %w", upper, err)
+	upper := strings.ToUpper(trimmed)
+	lower := strings.ToLower(trimmed)
+	candidates := []string{trimmed}
+	if upper != trimmed {
+		candidates = append(candidates, upper)
+	}
+	if lower != trimmed && lower != upper {
+		candidates = append(candidates, lower)
+	}
+	seenID := make(map[int64]struct{})
+	var out []historyRecord
+	q := s.store.ReadQueries()
+	for _, key := range candidates {
+		rows, err := q.ListHistoryByDownloadID(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("list history for download %q: %w", key, err)
+		}
+		for _, r := range rows {
+			if _, dup := seenID[r.ID]; dup {
+				continue
 			}
+			seenID[r.ID] = struct{}{}
+			ev, cerr := historyRecordFromSQLC(r)
+			if cerr != nil {
+				return nil, cerr
+			}
+			out = append(out, ev)
 		}
-	}
-	out := make([]historyRecord, 0, len(rows))
-	for _, r := range rows {
-		ev, cerr := historyRecordFromSQLC(r)
-		if cerr != nil {
-			return nil, cerr
-		}
-		out = append(out, ev)
 	}
 	return out, nil
 }

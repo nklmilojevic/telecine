@@ -195,6 +195,9 @@ type CommandRunner struct {
 	wg          sync.WaitGroup
 	wakeCh      chan struct{}
 
+	scanTargetMu    sync.Mutex
+	scanTargetReady bool
+
 	// Unexported test hooks for deterministic worker/claim boundary synchronization.
 	onWorkerIdle        func(workerID int)
 	onAfterClaim        func(cmdID int64)
@@ -506,10 +509,21 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 		return domain.Command{}, fmt.Errorf("encode command body: %w", err)
 	}
 
+	isScan, incomingPath, _, _, serr := parseScanCommandTarget(name, bodyJSON)
+	if serr != nil {
+		return domain.Command{}, serr
+	}
+
 	dedupKey := strings.TrimSpace(req.DeduplicationKey)
 	if dedupKey == "" {
 		dedupKey, err = BuildDeduplicationKey(name, bodyJSON)
 		if err != nil {
+			return domain.Command{}, err
+		}
+	}
+
+	if isScan && incomingPath != "" {
+		if err := r.ensureScanTargetIndex(ctx); err != nil {
 			return domain.Command{}, err
 		}
 	}
@@ -524,7 +538,7 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 		out        domain.Command
 		createdNew bool
 	)
-	err = r.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	err = r.withWriteTx(ctx, func(tx *sql.Tx, q *sqlc.Queries) error {
 		existing, gerr := q.GetActiveCommandByDedupKey(ctx, dedupKey)
 		if gerr == nil {
 			conv, cerr := commandFromSQLC(existing)
@@ -541,33 +555,24 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 			return fmt.Errorf("check active command deduplication: %w", gerr)
 		}
 
-		// For path-targeted scan commands, also check active commands by actual scan target
-		// so differing downloadClientIds or custom deduplication keys cannot enqueue
-		// duplicate or conflicting transfer modes on the same path.
-		if isScan, incomingPath, _, _, serr := parseScanCommandTarget(name, bodyJSON); serr != nil {
-			return serr
-		} else if isScan && incomingPath != "" {
-			activeRows, lerr := q.ListActiveCommands(ctx)
-			if lerr != nil {
-				return fmt.Errorf("list active commands for scan target check: %w", lerr)
-			}
-			for _, row := range activeRows {
-				if strings.TrimSpace(row.Name) != name {
-					continue
-				}
-				conv, cerr := commandFromSQLC(row)
+		// For path-targeted scan commands, also check active commands by indexed normalized scan
+		// target so differing downloadClientIds, symlink aliases, or custom deduplication keys
+		// cannot enqueue duplicate or conflicting transfer modes on the same source.
+		if isScan && incomingPath != "" {
+			existingRow, terr := getActiveScanCommandByTargetTx(ctx, tx, name, incomingPath)
+			if terr == nil {
+				conv, cerr := commandFromSQLC(existingRow)
 				if cerr != nil {
 					return cerr
-				}
-				_, existingPath, _, _, perr := parseScanCommandTarget(conv.Name, conv.BodyJSON)
-				if perr != nil || existingPath == "" || existingPath != incomingPath {
-					continue
 				}
 				if conflictErr := checkScanImportModeConflict(name, conv, bodyJSON); conflictErr != nil {
 					return conflictErr
 				}
 				out = conv
 				return nil
+			}
+			if !errors.Is(terr, sql.ErrNoRows) {
+				return fmt.Errorf("lookup active scan command by target: %w", terr)
 			}
 		}
 
@@ -585,6 +590,17 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 		})
 		if cerr != nil {
 			return fmt.Errorf("create command: %w", cerr)
+		}
+		if isScan && incomingPath != "" {
+			if _, ierr := tx.ExecContext(
+				ctx,
+				`INSERT OR REPLACE INTO command_scan_targets (command_id, name, scan_target) VALUES (?, ?, ?)`,
+				row.ID,
+				cmd.Name,
+				incomingPath,
+			); ierr != nil {
+				return fmt.Errorf("index scan command target: %w", ierr)
+			}
 		}
 		conv, cerr := commandFromSQLC(row)
 		if cerr != nil {
@@ -687,7 +703,7 @@ func (r *CommandRunner) AbortCommand(ctx context.Context, id int64) (domain.Comm
 			changed bool
 		)
 		now := r.nowFn().UTC()
-		err := r.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		err := r.withWriteTx(ctx, func(tx *sql.Tx, q *sqlc.Queries) error {
 			row, gerr := q.GetCommand(ctx, id)
 			if gerr != nil {
 				if errors.Is(gerr, sql.ErrNoRows) {
@@ -713,6 +729,11 @@ func (r *CommandRunner) AbortCommand(ctx context.Context, id int64) (domain.Comm
 			updated, uerr := updateCommandRow(ctx, q, cmd)
 			if uerr != nil {
 				return uerr
+			}
+			if r.isScanTargetReady() {
+				if derr := deleteScanTargetTx(ctx, tx, cmd.ID); derr != nil {
+					return derr
+				}
 			}
 			out = updated
 			changed = true
@@ -864,7 +885,7 @@ func BuildDeduplicationKey(name, bodyJSON string) (string, error) {
 func (r *CommandRunner) reconcileInterruptedCommands(ctx context.Context) error {
 	now := r.nowFn().UTC()
 	var updated []domain.Command
-	err := r.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	err := r.withWriteTx(ctx, func(tx *sql.Tx, q *sqlc.Queries) error {
 		rows, err := q.ListActiveCommands(ctx)
 		if err != nil {
 			return fmt.Errorf("list active commands on startup: %w", err)
@@ -883,6 +904,11 @@ func (r *CommandRunner) reconcileInterruptedCommands(ctx context.Context) error 
 			u, uerr := updateCommandRow(ctx, q, cmd)
 			if uerr != nil {
 				return uerr
+			}
+			if r.isScanTargetReady() {
+				if derr := deleteScanTargetTx(ctx, tx, cmd.ID); derr != nil {
+					return derr
+				}
 			}
 			updated = append(updated, u)
 		}
@@ -1054,10 +1080,15 @@ func (r *CommandRunner) executeClaimedCommand(runnerCtx context.Context, cmd dom
 	defer persistCancel()
 
 	var persisted domain.Command
-	err := r.store.WithTx(persistCtx, func(q *sqlc.Queries) error {
+	err := r.withWriteTx(persistCtx, func(tx *sql.Tx, q *sqlc.Queries) error {
 		updated, uerr := updateCommandRow(persistCtx, q, cmd)
 		if uerr != nil {
 			return uerr
+		}
+		if r.isScanTargetReady() {
+			if derr := deleteScanTargetTx(persistCtx, tx, cmd.ID); derr != nil {
+				return derr
+			}
 		}
 		persisted = updated
 		return nil
@@ -1212,6 +1243,191 @@ func commandFromSQLC(row sqlc.Command) (domain.Command, error) {
 	}, nil
 }
 
+func (r *CommandRunner) withWriteTx(ctx context.Context, fn func(tx *sql.Tx, q *sqlc.Queries) error) error {
+	tx, err := r.store.WriterDB().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin write tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	if err := fn(tx, sqlc.New(tx)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit write tx: %w", err)
+	}
+	return nil
+}
+
+func (r *CommandRunner) isScanTargetReady() bool {
+	r.scanTargetMu.Lock()
+	defer r.scanTargetMu.Unlock()
+	return r.scanTargetReady
+}
+
+func (r *CommandRunner) ensureScanTargetIndex(ctx context.Context) error {
+	r.scanTargetMu.Lock()
+	defer r.scanTargetMu.Unlock()
+	if r.scanTargetReady {
+		return nil
+	}
+
+	if err := r.withWriteTx(ctx, func(tx *sql.Tx, _ *sqlc.Queries) error {
+		const ddl = `
+CREATE TABLE IF NOT EXISTS command_scan_targets (
+	command_id INTEGER PRIMARY KEY REFERENCES commands(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	scan_target TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_command_scan_targets_name_target
+	ON command_scan_targets(name, scan_target);
+CREATE INDEX IF NOT EXISTS idx_commands_active_scan_name
+	ON commands(name, status)
+	WHERE status IN ('queued', 'started');
+`
+		if _, err := tx.ExecContext(ctx, ddl); err != nil {
+			return fmt.Errorf("create command_scan_targets index: %w", err)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM command_scan_targets
+WHERE command_id IN (
+	SELECT t.command_id
+	FROM command_scan_targets t
+	JOIN commands c ON c.id = t.command_id
+	WHERE c.status NOT IN ('queued', 'started')
+)`); err != nil {
+			return fmt.Errorf("prune inactive scan command targets: %w", err)
+		}
+
+		rows, err := tx.QueryContext(ctx, `
+SELECT c.id, c.name, c.body_json
+FROM commands c
+LEFT JOIN command_scan_targets t ON t.command_id = c.id
+WHERE c.status IN ('queued', 'started')
+  AND c.name IN (?, ?)
+  AND t.command_id IS NULL
+`, CommandDownloadedMoviesScan, CommandDownloadedEpisodesScan)
+		if err != nil {
+			return fmt.Errorf("list unindexed active scan commands: %w", err)
+		}
+		type backfillRow struct {
+			id       int64
+			name     string
+			bodyJSON string
+		}
+		var pending []backfillRow
+		for rows.Next() {
+			var br backfillRow
+			if err := rows.Scan(&br.id, &br.name, &br.bodyJSON); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan unindexed active scan command: %w", err)
+			}
+			pending = append(pending, br)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate unindexed active scan commands: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close unindexed active scan commands: %w", err)
+		}
+
+		for _, br := range pending {
+			isScan, normPath, _, _, perr := parseScanCommandTarget(br.name, br.bodyJSON)
+			if perr != nil || !isScan || normPath == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT OR IGNORE INTO command_scan_targets (command_id, name, scan_target) VALUES (?, ?, ?)`,
+				br.id,
+				strings.TrimSpace(br.name),
+				normPath,
+			); err != nil {
+				return fmt.Errorf("backfill scan command target for %d: %w", br.id, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	r.scanTargetReady = true
+	return nil
+}
+
+func getActiveScanCommandByTargetTx(ctx context.Context, tx *sql.Tx, name, normalizedTarget string) (sqlc.Command, error) {
+	var row sqlc.Command
+	err := tx.QueryRowContext(ctx, `
+SELECT c.id, c.name, c.body_json, c.priority, c.status, c.trigger_source,
+       c.deduplication_key, c.message, c.exception, c.queued_at, c.started_at, c.ended_at
+FROM command_scan_targets t
+JOIN commands c ON c.id = t.command_id
+WHERE t.name = ? AND t.scan_target = ? AND c.status IN ('queued', 'started')
+ORDER BY c.id DESC
+LIMIT 1
+`, strings.TrimSpace(name), normalizedTarget).Scan(
+		&row.ID,
+		&row.Name,
+		&row.BodyJson,
+		&row.Priority,
+		&row.Status,
+		&row.TriggerSource,
+		&row.DeduplicationKey,
+		&row.Message,
+		&row.Exception,
+		&row.QueuedAt,
+		&row.StartedAt,
+		&row.EndedAt,
+	)
+	return row, err
+}
+
+func deleteScanTargetTx(ctx context.Context, tx *sql.Tx, commandID int64) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM command_scan_targets WHERE command_id = ?`, commandID)
+	return err
+}
+
+func normalizeScanTargetPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		absPath = filepath.Clean(trimmed)
+	}
+	if resolved, err := resolvePathForScanIdentity(absPath); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(absPath)
+}
+
+func resolvePathForScanIdentity(absPath string) (string, error) {
+	cleaned := filepath.Clean(absPath)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return resolved, nil
+	}
+	cur := cleaned
+	var missing []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned, nil
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return resolved, nil
+		}
+	}
+}
+
 func parseScanCommandTarget(name, bodyJSON string) (isScan bool, cleanedPath string, clientID int64, mode string, err error) {
 	switch strings.TrimSpace(name) {
 	case CommandDownloadedMoviesScan:
@@ -1219,21 +1435,13 @@ func parseScanCommandTarget(name, bodyJSON string) (isScan bool, cleanedPath str
 		if err := decodeCommandBody(bodyJSON, &body); err != nil {
 			return false, "", 0, "", err
 		}
-		p := strings.TrimSpace(body.Path)
-		if p != "" {
-			p = filepath.Clean(p)
-		}
-		return true, p, body.DownloadClientID, normalizeScanImportMode(body.ImportMode), nil
+		return true, normalizeScanTargetPath(body.Path), body.DownloadClientID, normalizeScanImportMode(body.ImportMode), nil
 	case CommandDownloadedEpisodesScan:
 		var body DownloadedEpisodesScanBody
 		if err := decodeCommandBody(bodyJSON, &body); err != nil {
 			return false, "", 0, "", err
 		}
-		p := strings.TrimSpace(body.Path)
-		if p != "" {
-			p = filepath.Clean(p)
-		}
-		return true, p, body.DownloadClientID, normalizeScanImportMode(body.ImportMode), nil
+		return true, normalizeScanTargetPath(body.Path), body.DownloadClientID, normalizeScanImportMode(body.ImportMode), nil
 	default:
 		return false, "", 0, "", nil
 	}
