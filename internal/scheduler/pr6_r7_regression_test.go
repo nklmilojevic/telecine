@@ -460,8 +460,8 @@ func TestScanCommandTargetCanonicalizesSymlinksAndPreservesBodyAndMissingPaths(t
 				t.Fatalf("expected same-mode realDir scan to deduplicate to ID %d, got %d", first.ID, dup.ID)
 			}
 
-			// Missing paths still normalize cleanly and detect conflicts (passing unclean sub/../leaf).
-			missingA := filepath.Join(tmp, "downloads", "not-yet-created") + filepath.FromSlash("/sub/../leaf")
+			// Missing paths without traversal segments still normalize cleanly and detect conflicts.
+			missingA := filepath.Join(tmp, "downloads", "not-yet-created") + filepath.FromSlash("/./leaf/")
 			missingB := filepath.Join(tmp, "downloads", "not-yet-created", "leaf")
 			missCmd, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
 				Name:    cmdName,
@@ -487,6 +487,17 @@ func TestScanCommandTargetCanonicalizesSymlinksAndPreservesBodyAndMissingPaths(t
 			})
 			if !errors.Is(err, scheduler.ErrCommandConflict) {
 				t.Fatalf("expected ErrCommandConflict for missing path mode conflict, got %v", err)
+			}
+
+			// Traversal '..' segments must be rejected before binding/normalization.
+			traversalPath := filepath.Join(tmp, "downloads", "not-yet-created") + filepath.FromSlash("/sub/../leaf")
+			_, err = runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{
+				Name:    cmdName,
+				Body:    map[string]any{"path": traversalPath, "importMode": "copy"},
+				Trigger: domain.CommandTriggerManual,
+			})
+			if !errors.Is(err, importer.ErrPathTraversal) {
+				t.Fatalf("expected ErrPathTraversal for '..' scan path, got %v", err)
 			}
 		})
 	}

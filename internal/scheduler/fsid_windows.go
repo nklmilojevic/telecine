@@ -4,33 +4,50 @@ package scheduler
 
 import (
 	"fmt"
-	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+type windowsFileIDInfo struct {
+	VolumeSerialNumber uint64
+	FileID             [16]byte
+}
 
 func scanTargetFileIdentity(targetPath string) string {
 	if targetPath == "" {
 		return ""
 	}
-	pathPtr, err := syscall.UTF16PtrFromString(targetPath)
+	pathPtr, err := windows.UTF16PtrFromString(targetPath)
 	if err != nil {
 		return ""
 	}
-	h, err := syscall.CreateFile(
+	h, err := windows.CreateFile(
 		pathPtr,
 		0,
-		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
-		syscall.OPEN_EXISTING,
-		syscall.FILE_FLAG_BACKUP_SEMANTICS,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
 		0,
 	)
 	if err != nil {
 		return ""
 	}
-	defer func() { _ = syscall.CloseHandle(h) }()
+	defer func() { _ = windows.CloseHandle(h) }()
 
-	var info syscall.ByHandleFileInformation
-	if err := syscall.GetFileInformationByHandle(h, &info); err != nil {
+	var idInfo windowsFileIDInfo
+	if err := windows.GetFileInformationByHandleEx(
+		h,
+		windows.FileIdInfo,
+		(*byte)(unsafe.Pointer(&idInfo)),
+		uint32(unsafe.Sizeof(idInfo)),
+	); err == nil {
+		return fmt.Sprintf("win128:%016x:%x", idInfo.VolumeSerialNumber, idInfo.FileID)
+	}
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
 		return ""
 	}
 	return fmt.Sprintf("win:%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)

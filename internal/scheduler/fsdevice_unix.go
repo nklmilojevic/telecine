@@ -23,3 +23,7 @@ func defaultSameFilesystem(srcPath, dstPath string) (bool, error) {
 	}
 	return srcStat.Dev == dstStat.Dev, nil
 }
+
+func defaultSameStorageDevice(srcPath, dstPath string) (bool, error) {
+	return defaultSameFilesystem(srcPath, dstPath)
+}

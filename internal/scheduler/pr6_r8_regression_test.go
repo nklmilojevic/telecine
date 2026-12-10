@@ -569,6 +569,8 @@ func TestRefreshActiveDownloadsAppliesHealthyClientBeforeLaterClientTimesOut(t *
 	})
 
 	var blockSlow atomic.Bool
+	slowEntered := make(chan struct{})
+	releaseSlow := make(chan struct{})
 	slowClient := &blockingMockDownloadClient{
 		mockDownloadClient: mockDownloadClient{
 			cfg: domain.DownloadClientConfig{ID: slowRow.ID, Name: slowRow.Name, Enabled: true, Priority: 2},
@@ -576,8 +578,17 @@ func TestRefreshActiveDownloadsAppliesHealthyClientBeforeLaterClientTimesOut(t *
 	}
 	slowClient.onGetItems = func(callCtx context.Context) ([]download.DownloadItem, error) {
 		if blockSlow.Load() {
-			<-callCtx.Done()
-			return nil, callCtx.Err()
+			select {
+			case <-slowEntered:
+			default:
+				close(slowEntered)
+			}
+			select {
+			case <-releaseSlow:
+				return nil, nil
+			case <-callCtx.Done():
+				return nil, callCtx.Err()
+			}
 		}
 		return nil, nil
 	}
@@ -602,7 +613,7 @@ func TestRefreshActiveDownloadsAppliesHealthyClientBeforeLaterClientTimesOut(t *
 		t.Fatalf("seed poll: %v", err)
 	}
 
-	// Advance progress on fast client to RemainingSize=200 while slow client blocks until ctx cancellation.
+	// Advance progress on fast client to RemainingSize=200 while slow client blocks until released.
 	fastClient.setItems(download.DownloadItem{
 		DownloadID:    "FAST-DL-1",
 		Title:         "Arrival.2016.1080p.WEB-DL.x264-GRP",
@@ -615,16 +626,46 @@ func TestRefreshActiveDownloadsAppliesHealthyClientBeforeLaterClientTimesOut(t *
 	blockSlow.Store(true)
 	nowNano.Store(baseNow.Add(15 * time.Second).UnixNano())
 
-	shortCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	shortCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	svc.RefreshActiveDownloadsIfStale(shortCtx, 2*time.Second)
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		svc.RefreshActiveDownloadsIfStale(shortCtx, 2*time.Second)
+	}()
 
-	queue := svc.TrackedDownloads()
-	if len(queue) != 1 || queue[0].ID != "FAST-DL-1" {
-		t.Fatalf("unexpected queue after live refresh: %+v", queue)
+	// Wait until slowClient is confirmed blocked inside GetItems.
+	select {
+	case <-slowEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseSlow)
+		t.Fatalf("timed out waiting for slowClient.GetItems to block")
 	}
-	if queue[0].SizeLeft != 200 {
-		t.Fatalf("expected fast client progress applied immediately before slow client timed out: SizeLeft=%d, want 200", queue[0].SizeLeft)
+
+	// Observe fast-client progress strictly WHILE slowClient is still blocked.
+	deadline := time.Now().Add(2 * time.Second)
+	observed := false
+	for time.Now().Before(deadline) {
+		queue := svc.TrackedDownloads()
+		if len(queue) == 1 && queue[0].ID == "FAST-DL-1" && queue[0].SizeLeft == 200 {
+			observed = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-refreshDone:
+		t.Fatalf("RefreshActiveDownloadsIfStale returned before slowClient was unblocked")
+	default:
+	}
+	close(releaseSlow)
+	select {
+	case <-refreshDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for RefreshActiveDownloadsIfStale to finish after releasing slowClient")
+	}
+	if !observed {
+		t.Fatalf("expected fast client SizeLeft=200 to be observable while slowClient was still blocked; final queue=%+v", svc.TrackedDownloads())
 	}
 }
 
@@ -678,6 +719,7 @@ func TestTVGrabFreeSpaceProbeFailureBlocksGrabsUnlessCheckDisabled(t *testing.T)
 	}
 
 	probeErr := errors.New("simulated statfs I/O failure")
+	var probeCalls atomic.Int32
 	svc, err := scheduler.NewService(
 		scheduler.ServiceConfig{
 			Store: st,
@@ -688,6 +730,7 @@ func TestTVGrabFreeSpaceProbeFailureBlocksGrabsUnlessCheckDisabled(t *testing.T)
 			Clock:       func() time.Time { return now },
 		},
 		scheduler.WithFreeSpaceProvider(func(string) (int64, error) {
+			probeCalls.Add(1)
 			return 0, probeErr
 		}),
 	)
@@ -696,12 +739,16 @@ func TestTVGrabFreeSpaceProbeFailureBlocksGrabsUnlessCheckDisabled(t *testing.T)
 	}
 
 	// 1. Default (skipFreeSpaceCheckWhenGrabbing=false): probe failure must block grab and return error.
+	probeCalls.Store(0)
 	grabbed, err := svc.SearchSeries(ctx, seriesRow.ID, true)
 	if err == nil || !errors.Is(err, probeErr) {
 		t.Fatalf("SearchSeries with failing disk probe err = %v, want wrapped %v", err, probeErr)
 	}
 	if grabbed != 0 {
 		t.Fatalf("expected 0 grabs when disk probe fails and grab-space check is enabled, got %d", grabbed)
+	}
+	if probeCalls.Load() == 0 {
+		t.Fatalf("expected FreeSpaceProvider to be invoked when skipFreeSpaceCheckWhenGrabbing=false")
 	}
 
 	// 2. Explicit skipFreeSpaceCheckWhenGrabbing=true: probe is bypassed and grab succeeds.
@@ -715,12 +762,16 @@ func TestTVGrabFreeSpaceProbeFailureBlocksGrabsUnlessCheckDisabled(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
+	probeCalls.Store(0)
 	grabbedSkipped, err := svc.SearchSeries(ctx, seriesRow.ID, true)
 	if err != nil {
 		t.Fatalf("SearchSeries with skipFreeSpaceCheckWhenGrabbing=true: %v", err)
 	}
 	if grabbedSkipped != 1 {
 		t.Fatalf("expected 1 grab when skipFreeSpaceCheckWhenGrabbing=true, got %d", grabbedSkipped)
+	}
+	if calls := probeCalls.Load(); calls != 0 {
+		t.Fatalf("expected FreeSpaceProvider NOT to be invoked when skipFreeSpaceCheckWhenGrabbing=true, got %d calls", calls)
 	}
 }
 
@@ -856,66 +907,63 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowStr := now.Format(time.RFC3339)
 
-	// Seed invalid JSON and empty JSON completion markers for TV and Movie.
-	badMarkers := map[string]string{
-		fmt.Sprintf("tv:download_import_complete:%d:TV-CORRUPT-1", dlRow.ID):    "{not-json",
-		fmt.Sprintf("tv:download_import_complete:%d:TV-EMPTY-2", dlRow.ID):      "{}",
-		fmt.Sprintf("movie:download_import_complete:%d:MV-CORRUPT-1", dlRow.ID): "{not-json",
-		fmt.Sprintf("movie:download_import_complete:%d:MV-EMPTY-2", dlRow.ID):   "{}",
+	var getItemsCalls atomic.Int32
+	dlClient := &blockingMockDownloadClient{
+		mockDownloadClient: mockDownloadClient{
+			cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
+		},
 	}
-	for k, v := range badMarkers {
-		if _, err := st.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
-			CacheKey:    k,
-			PayloadJson: v,
-			Etag:        "",
-			FetchedAt:   nowStr,
-			ExpiresAt:   "9999-12-31T23:59:59Z",
-		}); err != nil {
-			t.Fatalf("seed marker %s: %v", k, err)
+	dlClient.onGetItems = func(ctx context.Context) ([]download.DownloadItem, error) {
+		getItemsCalls.Add(1)
+		return dlClient.mockDownloadClient.GetItems(ctx)
+	}
+	makeItems := func(status download.ItemStatus, remaining int64) []download.DownloadItem {
+		return []download.DownloadItem{
+			{
+				DownloadID:    "TV-CORRUPT-1",
+				Title:         "Severance.S01E01.1080p.WEB-DL.x264-C1",
+				Category:      "tv",
+				Protocol:      domain.ProtocolTorrent,
+				Status:        status,
+				TotalSize:     1000,
+				RemainingSize: remaining,
+				CanBeRemoved:  true,
+			},
+			{
+				DownloadID:    "TV-EMPTY-2",
+				Title:         "Severance.S01E02.1080p.WEB-DL.x264-C2",
+				Category:      "tv",
+				Protocol:      domain.ProtocolTorrent,
+				Status:        status,
+				TotalSize:     1000,
+				RemainingSize: remaining,
+				CanBeRemoved:  true,
+			},
+			{
+				DownloadID:    "MV-CORRUPT-1",
+				Title:         "Arrival.2016.1080p.WEB-DL.x264-C1",
+				Category:      "movies",
+				Protocol:      domain.ProtocolTorrent,
+				Status:        status,
+				TotalSize:     1000,
+				RemainingSize: remaining,
+				CanBeRemoved:  true,
+			},
+			{
+				DownloadID:    "MV-EMPTY-2",
+				Title:         "Arrival.2016.1080p.BluRay.x264-C2",
+				Category:      "movies",
+				Protocol:      domain.ProtocolTorrent,
+				Status:        status,
+				TotalSize:     1000,
+				RemainingSize: remaining,
+				CanBeRemoved:  true,
+			},
 		}
 	}
-
-	dlClient := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
-	}
-	dlClient.setItems(
-		download.DownloadItem{
-			DownloadID:   "TV-CORRUPT-1",
-			Title:        "Severance.S01E01.1080p.WEB-DL.x264-C1",
-			Category:     "tv",
-			Protocol:     domain.ProtocolTorrent,
-			Status:       download.ItemStatusCompleted,
-			TotalSize:    1000,
-			CanBeRemoved: true,
-		},
-		download.DownloadItem{
-			DownloadID:   "TV-EMPTY-2",
-			Title:        "Severance.S01E02.1080p.WEB-DL.x264-C2",
-			Category:     "tv",
-			Protocol:     domain.ProtocolTorrent,
-			Status:       download.ItemStatusCompleted,
-			TotalSize:    1000,
-			CanBeRemoved: true,
-		},
-		download.DownloadItem{
-			DownloadID:   "MV-CORRUPT-1",
-			Title:        "Arrival.2016.1080p.WEB-DL.x264-C1",
-			Category:     "movies",
-			Protocol:     domain.ProtocolTorrent,
-			Status:       download.ItemStatusCompleted,
-			TotalSize:    1000,
-			CanBeRemoved: true,
-		},
-		download.DownloadItem{
-			DownloadID:   "MV-EMPTY-2",
-			Title:        "Arrival.2016.1080p.BluRay.x264-C2",
-			Category:     "movies",
-			Protocol:     domain.ProtocolTorrent,
-			Status:       download.ItemStatusCompleted,
-			TotalSize:    1000,
-			CanBeRemoved: true,
-		},
-	)
+	// Seed all 4 items as active downloading first so HasActiveDownloads() is true and
+	// RefreshActiveDownloadsIfStale genuinely polls and inspects the malformed markers.
+	dlClient.setItems(makeItems(download.ItemStatusDownloading, 500)...)
 
 	var nowNano atomic.Int64
 	nowNano.Store(now.UnixNano())
@@ -934,35 +982,77 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// Full poll: must NOT mark any of the 4 items Imported or remove any of them!
+	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatalf("seed RefreshMonitoredDownloads: %v", err)
+	}
+	if len(svc.ListTVQueue()) != 2 || len(svc.TrackedDownloads()) != 2 {
+		t.Fatalf("expected 2 TV + 2 movie active downloads seeded, got tv=%d movie=%d", len(svc.ListTVQueue()), len(svc.TrackedDownloads()))
+	}
+
+	// Now insert invalid JSON and empty JSON completion markers and flip all 4 items to Completed.
+	badMarkers := map[string]string{
+		fmt.Sprintf("tv:download_import_complete:%d:TV-CORRUPT-1", dlRow.ID):    "{not-json",
+		fmt.Sprintf("tv:download_import_complete:%d:TV-EMPTY-2", dlRow.ID):      "{}",
+		fmt.Sprintf("movie:download_import_complete:%d:MV-CORRUPT-1", dlRow.ID): "{not-json",
+		fmt.Sprintf("movie:download_import_complete:%d:MV-EMPTY-2", dlRow.ID):   "{}",
+	}
+	for k, v := range badMarkers {
+		if _, err := st.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
+			CacheKey:    k,
+			PayloadJson: v,
+			Etag:        "",
+			FetchedAt:   nowStr,
+			ExpiresAt:   "9999-12-31T23:59:59Z",
+		}); err != nil {
+			t.Fatalf("seed marker %s: %v", k, err)
+		}
+	}
+	dlClient.setItems(makeItems(download.ItemStatusCompleted, 0)...)
+
+	// Live refresh: must actually poll dlClient, inspect all 4 markers, and leave all 4 items present and non-Imported.
+	pollsBeforeLive := getItemsCalls.Load()
+	nowNano.Store(now.Add(15 * time.Second).UnixNano())
+	svc.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
+	if getItemsCalls.Load() <= pollsBeforeLive {
+		t.Fatalf("expected RefreshActiveDownloadsIfStale to poll dlClient (before=%d after=%d)", pollsBeforeLive, getItemsCalls.Load())
+	}
+	tvQueue := svc.ListTVQueue()
+	movieQueue := svc.TrackedDownloads()
+	if len(tvQueue) != 2 || len(movieQueue) != 2 {
+		t.Fatalf("expected all 4 items preserved after live refresh, got tv=%d movie=%d", len(tvQueue), len(movieQueue))
+	}
+	for _, q := range tvQueue {
+		if q.State == domain.TrackedDownloadStateImported {
+			t.Fatalf("TV item %s unexpectedly marked Imported by live refresh on corrupt/empty marker", q.ID)
+		}
+	}
+	for _, q := range movieQueue {
+		if q.State == domain.TrackedDownloadStateImported {
+			t.Fatalf("Movie item %s unexpectedly marked Imported by live refresh on corrupt/empty marker", q.ID)
+		}
+	}
+
+	// Full poll: must ALSO NOT mark any of the 4 items Imported or remove any of them!
+	nowNano.Store(now.Add(30 * time.Second).UnixNano())
 	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
 		t.Fatalf("RefreshMonitoredDownloads: %v", err)
 	}
 	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("corrupt/incomplete completion markers must NEVER authorize client removal, removed=%v", removed)
 	}
-	for _, q := range svc.ListTVQueue() {
+	tvQueue = svc.ListTVQueue()
+	movieQueue = svc.TrackedDownloads()
+	if len(tvQueue) != 2 || len(movieQueue) != 2 {
+		t.Fatalf("expected all 4 items preserved after full poll, got tv=%d movie=%d", len(tvQueue), len(movieQueue))
+	}
+	for _, q := range tvQueue {
 		if q.State == domain.TrackedDownloadStateImported {
 			t.Fatalf("TV item %s unexpectedly marked Imported on corrupt/empty marker", q.ID)
 		}
 	}
-	for _, q := range svc.TrackedDownloads() {
+	for _, q := range movieQueue {
 		if q.State == domain.TrackedDownloadStateImported {
 			t.Fatalf("Movie item %s unexpectedly marked Imported on corrupt/empty marker", q.ID)
-		}
-	}
-
-	// Live refresh: must ALSO leave all 4 items non-Imported.
-	nowNano.Store(now.Add(15 * time.Second).UnixNano())
-	svc.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
-	for _, q := range svc.ListTVQueue() {
-		if q.State == domain.TrackedDownloadStateImported {
-			t.Fatalf("TV item %s unexpectedly marked Imported by live refresh on corrupt/empty marker", q.ID)
-		}
-	}
-	for _, q := range svc.TrackedDownloads() {
-		if q.State == domain.TrackedDownloadStateImported {
-			t.Fatalf("Movie item %s unexpectedly marked Imported by live refresh on corrupt/empty marker", q.ID)
 		}
 	}
 }
@@ -1065,7 +1155,7 @@ func TestTVSingleFileSidecarRetryPropagatesReadDirError(t *testing.T) {
 			return dlClient, nil
 		},
 		Prober:              &stubSchedulerProber{},
-		AllowedDownloadDirs: []string{dlDir},
+		AllowedDownloadDirs: []string{restrictedDir},
 		RootFolders:         []string{tvRoot},
 		ReadinessAge:        5 * time.Second,
 		SampleMinDuration:   1 * time.Second,
@@ -1084,6 +1174,19 @@ func TestTVSingleFileSidecarRetryPropagatesReadDirError(t *testing.T) {
 	}
 	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("download must NOT be removed when sidecar directory cannot be listed, removed=%v", removed)
+	}
+	tvQueue := svc.ListTVQueue()
+	if len(tvQueue) != 1 {
+		t.Fatalf("expected 1 blocked TV queue item, got %d", len(tvQueue))
+	}
+	var allMsgs []string
+	for _, sm := range tvQueue[0].StatusMessages {
+		allMsgs = append(allMsgs, sm.Title)
+		allMsgs = append(allMsgs, sm.Messages...)
+	}
+	joined := strings.Join(allMsgs, " | ")
+	if !strings.Contains(joined, "read sidecar directory") {
+		t.Fatalf("expected StatusMessages to report 'read sidecar directory' failure, got: %q", joined)
 	}
 }
 
@@ -1435,10 +1538,17 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 		t.Fatalf("chmod relDir 0555: %v", err)
 	}
 
-	dlClient := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
+	var getItemsCalls atomic.Int32
+	dlClient := &blockingMockDownloadClient{
+		mockDownloadClient: mockDownloadClient{
+			cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
+		},
 	}
-	dlClient.setItems(download.DownloadItem{
+	dlClient.onGetItems = func(ctx context.Context) ([]download.DownloadItem, error) {
+		getItemsCalls.Add(1)
+		return dlClient.mockDownloadClient.GetItems(ctx)
+	}
+	postCommitItem := download.DownloadItem{
 		DownloadID:   "MV-POSTCOMMIT-1",
 		Title:        "Arrival.2016.1080p.WEB-DL.x264-POSTCOMMIT",
 		Category:     "movies",
@@ -1448,13 +1558,15 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 		OutputPath:   relDir,
 		CanMoveFiles: true,
 		CanBeRemoved: true,
-	})
+	}
+	dlClient.setItems(postCommitItem)
 
 	resolvedRelDir, _ := filepath.EvalSymlinks(relDir)
 	newImp := func() *importer.Importer {
 		cfg := importer.DefaultConfig()
 		cfg.ReadinessAge = 5 * time.Second
 		cfg.SampleMinDuration = 1 * time.Second
+		cfg.Clock = func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
 		cfg.TransferHooks = importer.TransferHooks{
 			Rename: func(oldp, newp string) error {
 				dir := filepath.Dir(oldp)
@@ -1532,22 +1644,52 @@ doneDrain1:
 		t.Fatalf("expected 1 movie download notification emitted on attempt 1, got %d", hits1)
 	}
 
-	// Restart service while cleanup is STILL blocked: live refresh must NOT short-circuit to Imported!
-	nowNano.Store(baseNow.Add(15 * time.Second).UnixNano())
+	// Restart service while cleanup is STILL blocked: seed an active downloading item so
+	// HasActiveDownloads() is true and RefreshActiveDownloadsIfStale actually polls dlClient
+	// and inspects MV-POSTCOMMIT-1 without short-circuiting it to Imported.
+	activeSeed := download.DownloadItem{
+		DownloadID:    "MV-ACTIVE-KEEPALIVE",
+		Title:         "Some.Other.Movie.2026.1080p.WEB-DL-KEEPALIVE",
+		Category:      "movies",
+		Protocol:      domain.ProtocolTorrent,
+		Status:        download.ItemStatusDownloading,
+		TotalSize:     1000,
+		RemainingSize: 500,
+	}
+	dlClient.setItems(activeSeed)
+	nowNano.Store(baseNow.Add(10 * time.Second).UnixNano())
 	svcRestartPending := newSvc()
+	if _, err := svcRestartPending.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatalf("seed restarted active download: %v", err)
+	}
+
+	dlClient.setItems(postCommitItem, activeSeed)
+	pollsBeforeLive := getItemsCalls.Load()
+	nowNano.Store(baseNow.Add(25 * time.Second).UnixNano())
 	svcRestartPending.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
+	if getItemsCalls.Load() <= pollsBeforeLive {
+		t.Fatalf("expected live refresh on restarted service to poll dlClient (before=%d after=%d)", pollsBeforeLive, getItemsCalls.Load())
+	}
+	foundPostCommit := false
 	for _, q := range svcRestartPending.TrackedDownloads() {
-		if q.ID == "MV-POSTCOMMIT-1" && q.State == domain.TrackedDownloadStateImported {
-			t.Fatalf("live refresh must NOT short-circuit pending movie cleanup to Imported: %+v", q)
+		if q.ID == "MV-POSTCOMMIT-1" {
+			foundPostCommit = true
+			if q.State == domain.TrackedDownloadStateImported {
+				t.Fatalf("live refresh must NOT short-circuit pending movie cleanup to Imported: %+v", q)
+			}
 		}
+	}
+	if !foundPostCommit {
+		t.Fatalf("expected MV-POSTCOMMIT-1 to be present in restarted service TrackedDownloads after live refresh, got %+v", svcRestartPending.TrackedDownloads())
 	}
 
 	// Unblock relDir permissions and retry on restarted service: cleanup succeeds, durable completion
 	// is written, client item is removed, and NO duplicate notifications/SSE are emitted!
+	dlClient.setItems(postCommitItem)
 	if err := os.Chmod(relDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	nowNano.Store(baseNow.Add(30 * time.Second).UnixNano())
+	nowNano.Store(baseNow.Add(40 * time.Second).UnixNano())
 	poll2, err := svcRestartPending.RefreshMonitoredDownloads(ctx)
 	if err != nil {
 		t.Fatalf("poll2: %v", err)

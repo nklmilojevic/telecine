@@ -1,4 +1,4 @@
-//go:build !(linux || android || darwin || ios || freebsd || dragonfly || openbsd)
+//go:build !(linux || android || darwin || ios || freebsd || dragonfly || openbsd || windows)
 
 package scheduler
 

@@ -183,6 +183,7 @@ type Service struct {
 	subtitleSearcher        func(context.Context) (string, error)
 	freeSpaceProvider       func(path string) (int64, error)
 	sameFilesystemProvider  func(srcPath, dstPath string) (bool, error)
+	sameCapacityProvider    func(pathA, pathB string) (bool, error)
 }
 
 // WithFreeSpaceProvider overrides how available disk space (in bytes) is measured for a path.
@@ -200,6 +201,16 @@ func WithSameFilesystemProvider(fn func(srcPath, dstPath string) (bool, error)) 
 	return func(s *Service) {
 		if fn != nil {
 			s.sameFilesystemProvider = fn
+		}
+	}
+}
+
+// WithSameCapacityProvider overrides how shared free-space capacity grouping compares
+// destination paths (e.g. separate bind mounts of the same underlying storage device).
+func WithSameCapacityProvider(fn func(pathA, pathB string) (bool, error)) ServiceOption {
+	return func(s *Service) {
+		if fn != nil {
+			s.sameCapacityProvider = fn
 		}
 	}
 }
@@ -602,7 +613,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 			if herr != nil {
 				continue
 			}
-			dlRecords, serr := s.scopeHistoryRecordsForClient(ctx, clientCfg.ID, item.DownloadID, rawRecords)
+			dlRecords, serr := s.scopeHistoryRecordsForClient(ctx, clientCfg.ID, clientCfg.Name, item.DownloadID, rawRecords)
 			if serr != nil {
 				continue
 			}
@@ -1356,11 +1367,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
-	imp, err := s.buildImporter(ctx)
-	if err != nil {
-		return DownloadPollResult{}, err
-	}
-	tvImp, err := s.buildTVImporter(ctx)
+	imp, tvImp, err := s.buildPollImporters(ctx, mappings, settings)
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
@@ -1423,7 +1430,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			}
 
 			now := s.nowFn().UTC()
-			dlRecords, serr := s.scopeHistoryRecordsForClient(ctx, clientCfg.ID, item.DownloadID, historyByDownload[normID])
+			dlRecords, serr := s.scopeHistoryRecordsForClient(ctx, clientCfg.ID, clientCfg.Name, item.DownloadID, historyByDownload[normID])
 			if serr != nil {
 				pollErrors = append(pollErrors, serr)
 				continue
@@ -1608,9 +1615,11 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					s.triggerMovieImported(movie.ID)
 				}
 
+				markerFailed := false
 				if impErr == nil {
 					if merr := s.markMovieDownloadImportComplete(ctx, clientCfg.ID, movie.ID, item.DownloadID, now); merr != nil {
 						impErr = merr
+						markerFailed = true
 					}
 				}
 
@@ -1629,14 +1638,15 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 							pollErrors = append(pollErrors, perr)
 						}
 					}
-					// Completed download import failures (filesystem, naming, destination conflict, etc.)
-					// must block import for retry/inspection rather than blocklisting and deleting a valid download.
-					if td.State == domain.TrackedDownloadStateFailed {
+					// Completed download import failures (including post-commit completion-marker
+					// write failures after ImportMovie transitioned td to Imported) must block
+					// import for retry/inspection rather than showing Imported or deleting a download.
+					if td.State == domain.TrackedDownloadStateFailed || td.State == domain.TrackedDownloadStateImported {
 						td.State = domain.TrackedDownloadStateImportBlocked
 					} else if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
 						_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
 					}
-					if len(td.StatusMessages) == 0 {
+					if len(td.StatusMessages) == 0 || markerFailed {
 						td.Warn("Import failed", impErr.Error())
 					}
 					res.Blocked++
@@ -1776,6 +1786,7 @@ func (s *Service) hasOtherClientMetadataMarker(ctx context.Context, prefix strin
 func (s *Service) scopeHistoryRecordsForClient(
 	ctx context.Context,
 	clientID int64,
+	clientName string,
 	downloadID string,
 	records []historyRecord,
 ) ([]historyRecord, error) {
@@ -1783,6 +1794,7 @@ func (s *Service) scopeHistoryRecordsForClient(
 		return records, nil
 	}
 	norm := strings.ToUpper(strings.TrimSpace(downloadID))
+	trimmedClientName := strings.TrimSpace(clientName)
 
 	var (
 		hasOwnGrab               bool
@@ -1819,16 +1831,24 @@ func (s *Service) scopeHistoryRecordsForClient(
 			return nil, fmt.Errorf("check own movie pending marker %q: %w", downloadID, err)
 		}
 		if !ownComplete && !ownPending {
-			otherComplete, err := s.hasOtherClientMetadataMarker(ctx, movieDownloadCompleteCachePrefix, clientID, norm)
-			if err != nil {
-				return nil, err
-			}
-			otherPending, err := s.hasOtherClientMetadataMarker(ctx, movieDownloadPendingCachePrefix, clientID, norm)
-			if err != nil {
-				return nil, err
-			}
-			if otherComplete || otherPending || (hasOtherGrab && !hasOwnGrab) {
+			if hasOtherGrab && !hasOwnGrab {
 				dropUnattributedMovie = true
+			} else {
+				otherComplete, err := s.hasOtherClientMetadataMarker(ctx, movieDownloadCompleteCachePrefix, clientID, norm)
+				if err != nil {
+					return nil, err
+				}
+				if otherComplete {
+					dropUnattributedMovie = true
+				} else {
+					otherPending, err := s.hasOtherClientMetadataMarker(ctx, movieDownloadPendingCachePrefix, clientID, norm)
+					if err != nil {
+						return nil, err
+					}
+					if otherPending {
+						dropUnattributedMovie = true
+					}
+				}
 			}
 		}
 	}
@@ -1840,27 +1860,40 @@ func (s *Service) scopeHistoryRecordsForClient(
 			return nil, fmt.Errorf("check own tv completion marker %q: %w", downloadID, err)
 		}
 		if !ownComplete {
-			otherComplete, err := s.hasOtherClientMetadataMarker(ctx, tvDownloadCompleteCachePrefix, clientID, norm)
-			if err != nil {
-				return nil, err
-			}
-			if otherComplete || (hasOtherGrab && !hasOwnGrab) {
+			if hasOtherGrab && !hasOwnGrab {
 				dropUnattributedSeries = true
+			} else {
+				otherComplete, err := s.hasOtherClientMetadataMarker(ctx, tvDownloadCompleteCachePrefix, clientID, norm)
+				if err != nil {
+					return nil, err
+				}
+				if otherComplete {
+					dropUnattributedSeries = true
+				}
 			}
 		}
 	}
 
 	out := make([]historyRecord, 0, len(records))
 	for _, hr := range records {
-		if cid, hasCID := historyRecordClientID(hr); hasCID && cid != clientID {
+		cid, hasCID := historyRecordClientID(hr)
+		if hasCID && cid != clientID {
 			continue
 		}
-		if hr.EventType == domain.HistoryEventImported {
-			if _, hasCID := historyRecordClientID(hr); !hasCID {
+		if !hasCID {
+			switch hr.EventType {
+			case domain.HistoryEventImported:
 				if hr.SeriesID != nil && *hr.SeriesID > 0 && dropUnattributedSeries {
 					continue
 				}
 				if hr.MovieID != nil && *hr.MovieID > 0 && dropUnattributedMovie {
+					continue
+				}
+			case domain.HistoryEventFailed:
+				if hasOtherGrab && !hasOwnGrab {
+					continue
+				}
+				if dcName := strings.TrimSpace(hr.Data["downloadClient"]); dcName != "" && trimmedClientName != "" && !strings.EqualFold(dcName, trimmedClientName) {
 					continue
 				}
 			}
@@ -1983,6 +2016,40 @@ func (s *Service) isMovieDownloadImportComplete(
 		}
 	}
 
+	var matchedMovieIDs []int64
+	seenMovieID := make(map[int64]struct{})
+	hasMatchedImport := false
+	hasOwnClientImport := false
+	for _, ev := range dlRecords {
+		if ev.EventType != domain.HistoryEventImported {
+			continue
+		}
+		cid, hasCID := historyRecordClientID(ev)
+		if hasCID && cid != clientID {
+			continue
+		}
+		evMovieID := int64(0)
+		if ev.MovieID != nil {
+			evMovieID = *ev.MovieID
+		}
+		if movieID > 0 && evMovieID != movieID {
+			continue
+		}
+		hasMatchedImport = true
+		if hasCID && cid == clientID {
+			hasOwnClientImport = true
+		}
+		if evMovieID > 0 {
+			if _, dup := seenMovieID[evMovieID]; !dup {
+				seenMovieID[evMovieID] = struct{}{}
+				matchedMovieIDs = append(matchedMovieIDs, evMovieID)
+			}
+		}
+	}
+	if !hasMatchedImport {
+		return false, nil
+	}
+
 	if pendKey := movieDownloadPendingCacheKey(clientID, norm); pendKey != "" {
 		hasPending, err := s.hasMetadataCacheKey(ctx, pendKey)
 		if err != nil {
@@ -2002,48 +2069,37 @@ func (s *Service) isMovieDownloadImportComplete(
 			return false, nil
 		}
 	}
-
-	otherComplete, err := s.hasOtherClientMetadataMarker(ctx, movieDownloadCompleteCachePrefix, clientID, norm)
-	if err != nil {
-		return false, err
-	}
-	if otherComplete {
-		return false, nil
-	}
-	otherPending, err := s.hasOtherClientMetadataMarker(ctx, movieDownloadPendingCachePrefix, clientID, norm)
-	if err != nil {
-		return false, err
-	}
-	if otherPending {
-		return false, nil
+	for _, evMovieID := range matchedMovieIDs {
+		if evMovieID == movieID {
+			continue
+		}
+		hasCleanup, cerr := s.hasPendingMovieImporterCleanup(ctx, evMovieID)
+		if cerr != nil {
+			return false, cerr
+		}
+		if hasCleanup {
+			return false, nil
+		}
 	}
 
-	for _, ev := range dlRecords {
-		if ev.EventType != domain.HistoryEventImported {
-			continue
+	if !hasOwnClientImport {
+		otherComplete, err := s.hasOtherClientMetadataMarker(ctx, movieDownloadCompleteCachePrefix, clientID, norm)
+		if err != nil {
+			return false, err
 		}
-		if cid, hasCID := historyRecordClientID(ev); hasCID && cid != clientID {
-			continue
+		if otherComplete {
+			return false, nil
 		}
-		evMovieID := int64(0)
-		if ev.MovieID != nil {
-			evMovieID = *ev.MovieID
+		otherPending, err := s.hasOtherClientMetadataMarker(ctx, movieDownloadPendingCachePrefix, clientID, norm)
+		if err != nil {
+			return false, err
 		}
-		if movieID > 0 && evMovieID != movieID {
-			continue
+		if otherPending {
+			return false, nil
 		}
-		if evMovieID > 0 && evMovieID != movieID {
-			hasCleanup, cerr := s.hasPendingMovieImporterCleanup(ctx, evMovieID)
-			if cerr != nil {
-				return false, cerr
-			}
-			if hasCleanup {
-				return false, nil
-			}
-		}
-		return true, nil
 	}
-	return false, nil
+
+	return true, nil
 }
 
 func (s *Service) reconcileTrackedDownload(
@@ -2148,11 +2204,15 @@ func (s *Service) handleFailedDownload(
 	if err != nil {
 		return 0, fmt.Errorf("marshal failed languages: %w", err)
 	}
-	dataJSON, err := json.Marshal(map[string]string{
+	dataMap := map[string]string{
 		"message":        failMsg,
 		"downloadClient": clientCfg.Name,
 		"indexer":        meta.indexerName,
-	})
+	}
+	if clientCfg.ID > 0 {
+		dataMap["downloadClientId"] = strconv.FormatInt(clientCfg.ID, 10)
+	}
+	dataJSON, err := json.Marshal(dataMap)
 	if err != nil {
 		return 0, fmt.Errorf("marshal failed history data: %w", err)
 	}
@@ -2700,6 +2760,101 @@ func (s *Service) buildIndexerClient(cfg domain.IndexerConfig, proxies []domain.
 	return indexer.NewClient(cfg, indexer.WithHTTPClient(httpClient), indexer.WithClock(s.nowFn))
 }
 
+type importerInputs struct {
+	roots       []string
+	mappings    []domain.RemotePathMapping
+	settings    loadedSettings
+	qDefs       map[int]domain.QualityDefinition
+	cfs         []domain.CustomFormat
+	allowedDirs []string
+}
+
+func (s *Service) loadImporterInputs(
+	ctx context.Context,
+	mappings []domain.RemotePathMapping,
+	hasMappings bool,
+	settings loadedSettings,
+	hasSettings bool,
+) (importerInputs, error) {
+	roots, err := s.loadRootFolders(ctx)
+	if err != nil {
+		return importerInputs{}, err
+	}
+	if !hasMappings {
+		mappings, err = s.loadRemotePathMappings(ctx)
+		if err != nil {
+			return importerInputs{}, err
+		}
+	}
+	if !hasSettings {
+		settings, err = s.loadSettings(ctx)
+		if err != nil {
+			return importerInputs{}, err
+		}
+	}
+	qDefs, err := s.loadQualityDefinitions(ctx)
+	if err != nil {
+		return importerInputs{}, err
+	}
+	cfs, err := s.loadCustomFormats(ctx)
+	if err != nil {
+		return importerInputs{}, err
+	}
+	return importerInputs{
+		roots:       roots,
+		mappings:    mappings,
+		settings:    settings,
+		qDefs:       qDefs,
+		cfs:         cfs,
+		allowedDirs: s.collectAllowedDirs("", mappings, s.cachedClientOutputRoots(mappings)),
+	}, nil
+}
+
+func (s *Service) buildImporterWithInputs(inputs importerInputs, mediaType domain.MediaType) *importer.Importer {
+	builder := organizer.NewBuilder(inputs.settings.naming, organizer.Options{
+		QualityDefinitions: inputs.qDefs,
+	})
+	cfg := importer.DefaultConfig()
+	if mediaType == domain.MediaTypeSeries {
+		cfg.HardlinkEnabled = inputs.settings.tvMediaManagement.hardlinkEnabled
+		cfg.RecycleBinPath = inputs.settings.tvMediaManagement.recycleBinPath
+	} else {
+		cfg.HardlinkEnabled = inputs.settings.hardlinkEnabled
+		cfg.RecycleBinPath = inputs.settings.recycleBinPath
+	}
+	cfg.RootFolders = inputs.roots
+	cfg.AllowedDownloadDirs = inputs.allowedDirs
+	cfg.RemotePathMappings = inputs.mappings
+	cfg.NamingConfig = inputs.settings.naming
+	cfg.CustomFormats = inputs.cfs
+	cfg.Clock = s.nowFn
+	if s.readinessAge > 0 {
+		cfg.ReadinessAge = s.readinessAge
+	}
+	if s.sampleMinDuration > 0 {
+		cfg.SampleMinDuration = s.sampleMinDuration
+	}
+
+	return importer.New(s.store, s.prober, builder, cfg)
+}
+
+func (s *Service) buildPollImporters(
+	ctx context.Context,
+	mappings []domain.RemotePathMapping,
+	settings loadedSettings,
+) (*importer.Importer, *importer.Importer, error) {
+	if s.customImporter != nil {
+		return s.customImporter, s.customImporter, nil
+	}
+	inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.buildImporterWithInputs(inputs, domain.MediaTypeMovie),
+		s.buildImporterWithInputs(inputs, domain.MediaTypeSeries),
+		nil
+}
+
 func (s *Service) buildImporter(ctx context.Context) (*importer.Importer, error) {
 	return s.buildImporterForMediaType(ctx, domain.MediaTypeMovie)
 }
@@ -2712,52 +2867,11 @@ func (s *Service) buildImporterForMediaType(ctx context.Context, mediaType domai
 	if s.customImporter != nil {
 		return s.customImporter, nil
 	}
-	roots, err := s.loadRootFolders(ctx)
+	inputs, err := s.loadImporterInputs(ctx, nil, false, loadedSettings{}, false)
 	if err != nil {
 		return nil, err
 	}
-	mappings, err := s.loadRemotePathMappings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	settings, err := s.loadSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	qDefs, err := s.loadQualityDefinitions(ctx)
-	if err != nil {
-		return nil, err
-	}
-	cfs, err := s.loadCustomFormats(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	builder := organizer.NewBuilder(settings.naming, organizer.Options{
-		QualityDefinitions: qDefs,
-	})
-	cfg := importer.DefaultConfig()
-	if mediaType == domain.MediaTypeSeries {
-		cfg.HardlinkEnabled = settings.tvMediaManagement.hardlinkEnabled
-		cfg.RecycleBinPath = settings.tvMediaManagement.recycleBinPath
-	} else {
-		cfg.HardlinkEnabled = settings.hardlinkEnabled
-		cfg.RecycleBinPath = settings.recycleBinPath
-	}
-	cfg.RootFolders = roots
-	cfg.AllowedDownloadDirs = s.collectAllowedDirs("", mappings, s.cachedClientOutputRoots(mappings))
-	cfg.RemotePathMappings = mappings
-	cfg.NamingConfig = settings.naming
-	cfg.CustomFormats = cfs
-	cfg.Clock = s.nowFn
-	if s.readinessAge > 0 {
-		cfg.ReadinessAge = s.readinessAge
-	}
-	if s.sampleMinDuration > 0 {
-		cfg.SampleMinDuration = s.sampleMinDuration
-	}
-
-	return importer.New(s.store, s.prober, builder, cfg), nil
+	return s.buildImporterWithInputs(inputs, mediaType), nil
 }
 
 func (s *Service) selectDownloadClientEntry(ctx context.Context, protocol domain.Protocol, mediaTags []int64) (download.Client, downloadClientEntry, error) {
@@ -3324,34 +3438,45 @@ func (s *Service) loadHistoryRecordsByDownloadID(ctx context.Context, downloadID
 	if trimmed == "" {
 		return nil, nil
 	}
-	upper := strings.ToUpper(trimmed)
-	lower := strings.ToLower(trimmed)
-	candidates := []string{trimmed}
-	if upper != trimmed {
-		candidates = append(candidates, upper)
+	rows, err := s.store.ReaderDB().QueryContext(
+		ctx,
+		`SELECT id, movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date, series_id, episode_id
+		 FROM history
+		 WHERE UPPER(TRIM(download_id, ' ' || char(9) || char(10) || char(13))) = ?
+		 ORDER BY date DESC, id DESC`,
+		strings.ToUpper(trimmed),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list history for download %q: %w", trimmed, err)
 	}
-	if lower != trimmed && lower != upper {
-		candidates = append(candidates, lower)
-	}
-	seenID := make(map[int64]struct{})
+	defer func() { _ = rows.Close() }()
+
 	var out []historyRecord
-	q := s.store.ReadQueries()
-	for _, key := range candidates {
-		rows, err := q.ListHistoryByDownloadID(ctx, key)
-		if err != nil {
-			return nil, fmt.Errorf("list history for download %q: %w", key, err)
+	for rows.Next() {
+		var r sqlc.History
+		if serr := rows.Scan(
+			&r.ID,
+			&r.MovieID,
+			&r.SourceTitle,
+			&r.QualityJson,
+			&r.LanguagesJson,
+			&r.EventType,
+			&r.DownloadID,
+			&r.DataJson,
+			&r.Date,
+			&r.SeriesID,
+			&r.EpisodeID,
+		); serr != nil {
+			return nil, fmt.Errorf("scan history for download %q: %w", trimmed, serr)
 		}
-		for _, r := range rows {
-			if _, dup := seenID[r.ID]; dup {
-				continue
-			}
-			seenID[r.ID] = struct{}{}
-			ev, cerr := historyRecordFromSQLC(r)
-			if cerr != nil {
-				return nil, cerr
-			}
-			out = append(out, ev)
+		ev, cerr := historyRecordFromSQLC(r)
+		if cerr != nil {
+			return nil, cerr
 		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate history for download %q: %w", trimmed, err)
 	}
 	return out, nil
 }

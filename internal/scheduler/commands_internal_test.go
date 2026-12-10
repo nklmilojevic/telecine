@@ -726,10 +726,19 @@ func TestFirstPathScanEnqueueOverlappingQueuedAbortDoesNotDeadlock(t *testing.T)
 
 	// Also prove directly that holding scanTargetMu does not block isScanTargetReady().
 	runner.scanTargetMu.Lock()
-	ready := runner.isScanTargetReady()
-	runner.scanTargetMu.Unlock()
-	if !ready {
-		t.Fatalf("expected scanTargetReady to be true after path-scan enqueue")
+	readyCh := make(chan bool, 1)
+	go func() {
+		readyCh <- runner.isScanTargetReady()
+	}()
+	select {
+	case ready := <-readyCh:
+		runner.scanTargetMu.Unlock()
+		if !ready {
+			t.Fatalf("expected scanTargetReady to be true after path-scan enqueue")
+		}
+	case <-time.After(2 * time.Second):
+		runner.scanTargetMu.Unlock()
+		t.Fatalf("isScanTargetReady() blocked while scanTargetMu was held")
 	}
 }
 

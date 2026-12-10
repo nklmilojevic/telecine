@@ -38,6 +38,23 @@ func defaultSameFilesystem(srcPath, dstPath string) (bool, error) {
 	)
 }
 
+func defaultSameStorageDevice(srcPath, dstPath string) (bool, error) {
+	_, srcInfo, err := resolveExistingPath(srcPath)
+	if err != nil {
+		return false, err
+	}
+	_, dstInfo, err := resolveExistingPath(dstPath)
+	if err != nil {
+		return false, err
+	}
+	srcStat, ok1 := srcInfo.Sys().(*syscall.Stat_t)
+	dstStat, ok2 := dstInfo.Sys().(*syscall.Stat_t)
+	if !ok1 || !ok2 || srcStat == nil || dstStat == nil {
+		return false, errors.New("filesystem device metadata unavailable")
+	}
+	return sameLinuxSharedCapacity(srcStat.Dev, dstStat.Dev), nil
+}
+
 func linuxMountID(existingPath string) (uint64, bool) {
 	var stx unix.Statx_t
 	if err := unix.Statx(unix.AT_FDCWD, existingPath, 0, unix.STATX_MNT_ID, &stx); err == nil {

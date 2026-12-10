@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -551,7 +552,11 @@ func (r *CommandRunner) Enqueue(ctx context.Context, req EnqueueCommandRequest) 
 			}
 			var existingBoundPath, existingBoundID string
 			if isScan && incomingPath != "" {
-				existingBoundPath, existingBoundID, _ = getScanTargetForCommandTx(ctx, tx, conv.ID)
+				var berr error
+				existingBoundPath, existingBoundID, berr = getScanTargetForCommandTx(ctx, tx, conv.ID)
+				if berr != nil && !errors.Is(berr, sql.ErrNoRows) {
+					return fmt.Errorf("load bound scan target for command %d: %w", conv.ID, berr)
+				}
 			}
 			if conflictErr := checkScanImportModeConflict(name, conv, existingBoundPath, existingBoundID, incomingPath, incomingTargetID, incomingMode); conflictErr != nil {
 				return conflictErr
@@ -1512,21 +1517,32 @@ func (r *CommandRunner) bindScanCommandForExecution(ctx context.Context, cmd dom
 	if err := r.ensureScanTargetIndex(ctx); err != nil {
 		return domain.Command{}, err
 	}
-	var boundTarget string
+	var boundTarget, boundTargetID string
 	err := r.store.ReaderDB().QueryRowContext(
 		ctx,
-		`SELECT scan_target FROM command_scan_targets WHERE command_id = ?`,
+		`SELECT scan_target, scan_target_id FROM command_scan_targets WHERE command_id = ?`,
 		cmd.ID,
-	).Scan(&boundTarget)
+	).Scan(&boundTarget, &boundTargetID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return cmd, nil
 		}
 		return domain.Command{}, fmt.Errorf("load bound scan target for command %d: %w", cmd.ID, err)
 	}
-	boundTarget = strings.TrimSpace(boundTarget)
 	if boundTarget == "" {
 		return cmd, nil
+	}
+	if hasScanDotDotSegment(boundTarget) {
+		return domain.Command{}, fmt.Errorf("%w: '..' segment in bound scan target %q for command %d", importer.ErrPathTraversal, boundTarget, cmd.ID)
+	}
+	if boundTargetID != "" {
+		currentID := scanTargetFileIdentity(boundTarget)
+		if currentID == "" || currentID != boundTargetID {
+			return domain.Command{}, fmt.Errorf("bound scan target %q filesystem identity changed for command %d", boundTarget, cmd.ID)
+		}
+		if resolved, rerr := filepath.EvalSymlinks(boundTarget); rerr != nil || filepath.Clean(resolved) != filepath.Clean(boundTarget) {
+			return domain.Command{}, fmt.Errorf("bound scan target %q symlink target changed for command %d", boundTarget, cmd.ID)
+		}
 	}
 	rewritten, err := rewriteScanBodyPath(cmd.BodyJSON, boundTarget)
 	if err != nil {
@@ -1538,14 +1554,23 @@ func (r *CommandRunner) bindScanCommandForExecution(ctx context.Context, cmd dom
 }
 
 func rewriteScanBodyPath(bodyJSON, boundPath string) (string, error) {
-	if strings.TrimSpace(boundPath) == "" {
+	if boundPath == "" {
 		return bodyJSON, nil
 	}
-	payload := make(map[string]any)
+	payload := make(map[string]json.RawMessage)
 	if err := decodeCommandBody(bodyJSON, &payload); err != nil {
 		return "", err
 	}
-	payload["path"] = boundPath
+	for k := range payload {
+		if strings.EqualFold(k, "path") {
+			delete(payload, k)
+		}
+	}
+	encodedPath, err := json.Marshal(boundPath)
+	if err != nil {
+		return "", err
+	}
+	payload["path"] = encodedPath
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
@@ -1571,19 +1596,33 @@ func formatScanDeduplicationKey(name, cleanedPath string, clientID int64) string
 	return fmt.Sprintf("%s:%d:all", trimmedName, clientID)
 }
 
-func normalizeScanTargetPath(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
+func hasScanDotDotSegment(p string) bool {
+	parts := strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	for _, seg := range parts {
+		if seg == ".." {
+			return true
+		}
 	}
-	absPath, err := filepath.Abs(trimmed)
+	return false
+}
+
+func normalizeScanTargetPath(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	if hasScanDotDotSegment(raw) {
+		return "", fmt.Errorf("%w: '..' segment in scan path %q", importer.ErrPathTraversal, raw)
+	}
+	absPath, err := filepath.Abs(raw)
 	if err != nil {
-		absPath = filepath.Clean(trimmed)
+		absPath = filepath.Clean(raw)
 	}
 	if resolved, err := resolvePathForScanIdentity(absPath); err == nil && resolved != "" {
-		return filepath.Clean(resolved)
+		return filepath.Clean(resolved), nil
 	}
-	return filepath.Clean(absPath)
+	return filepath.Clean(absPath), nil
 }
 
 func resolvePathForScanIdentity(absPath string) (string, error) {
@@ -1616,14 +1655,20 @@ func parseScanCommandTarget(name, bodyJSON string) (isScan bool, cleanedPath str
 		if err := decodeCommandBody(bodyJSON, &body); err != nil {
 			return false, "", "", 0, "", err
 		}
-		normPath := normalizeScanTargetPath(body.Path)
+		normPath, err := normalizeScanTargetPath(body.Path)
+		if err != nil {
+			return false, "", "", 0, "", err
+		}
 		return true, normPath, scanTargetFileIdentity(normPath), body.DownloadClientID, normalizeScanImportMode(body.ImportMode), nil
 	case CommandDownloadedEpisodesScan:
 		var body DownloadedEpisodesScanBody
 		if err := decodeCommandBody(bodyJSON, &body); err != nil {
 			return false, "", "", 0, "", err
 		}
-		normPath := normalizeScanTargetPath(body.Path)
+		normPath, err := normalizeScanTargetPath(body.Path)
+		if err != nil {
+			return false, "", "", 0, "", err
+		}
 		return true, normPath, scanTargetFileIdentity(normPath), body.DownloadClientID, normalizeScanImportMode(body.ImportMode), nil
 	default:
 		return false, "", "", 0, "", nil
@@ -1666,7 +1711,7 @@ func checkScanImportModeConflict(
 	if incomingPath == "" {
 		return nil
 	}
-	prevPath := strings.TrimSpace(existingBoundPath)
+	prevPath := existingBoundPath
 	prevID := strings.TrimSpace(existingBoundID)
 	var prevMode string
 	if prevPath != "" || prevID != "" {

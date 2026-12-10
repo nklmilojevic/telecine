@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +33,20 @@ import (
 
 func fixedAmpleFreeSpaceProvider(_ string) (int64, error) {
 	return 100 << 30, nil // 100 GiB
+}
+
+func isSymlinkCapabilityError(err error) bool {
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && runtime.GOOS == "windows" {
+		// ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50), ERROR_PRIVILEGE_NOT_HELD (1314)
+		if errno == 1 || errno == 50 || errno == 1314 {
+			return true
+		}
+	}
+	return false
 }
 
 type slowCountingDownloadClient struct {
@@ -1003,7 +1018,7 @@ func TestRenameFilesAndSeriesRejectsEscapeBeforeMkdirAll(t *testing.T) {
 	seedFakeVideoFile(t, movieFile, "movie-bytes", now)
 	escapeLink := filepath.Join(movieRow.Path, "EscapeSub")
 	if err := os.Symlink(outsideDir, escapeLink); err != nil {
-		if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) || runtime.GOOS == "windows" {
+		if isSymlinkCapabilityError(err) {
 			t.Skipf("symlinks unsupported or unprivileged on this environment: %v", err)
 		}
 		t.Fatalf("Symlink movie: %v", err)

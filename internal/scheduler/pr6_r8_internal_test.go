@@ -135,6 +135,70 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 		}
 	})
 
+	t.Run("refuses_delete_when_source_replaced_same_size_and_mtime", func(t *testing.T) {
+		tmp := t.TempDir()
+		root := filepath.Join(tmp, "tv")
+		dlDir := filepath.Join(tmp, "dl")
+		for _, d := range []string{root, dlDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		src := filepath.Join(dlDir, "Show.S01E01.same.en.srt")
+		dst := filepath.Join(root, "Show", "Season 01", "Show - S01E01.same.en.srt")
+		origContent := "original-subtitle"
+		replacedContent := "REPLACED-SUBTITLE" // exact same length as origContent
+		if len(origContent) != len(replacedContent) {
+			t.Fatalf("test setup error: content lengths differ")
+		}
+		if err := os.WriteFile(src, []byte(origContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Lstat(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origMod := origInfo.ModTime()
+		if statSysID(origInfo) == "" {
+			t.Skip("platform does not expose filesystem identity via statSysID")
+		}
+
+		hooks := importer.TransferHooks{
+			Rename: func(oldp, newp string) error {
+				if oldp == src {
+					return &os.LinkError{Op: "rename", Err: syscall.EXDEV}
+				}
+				if err := os.Rename(oldp, newp); err != nil {
+					return err
+				}
+				// Atomically replace src with a new file having the EXACT same size and mtime,
+				// testing inode/file-ID detection independently of metadata changes.
+				replacement := filepath.Join(dlDir, "replacement.tmp")
+				if werr := os.WriteFile(replacement, []byte(replacedContent), 0o644); werr != nil {
+					return werr
+				}
+				if cerr := os.Chtimes(replacement, origMod, origMod); cerr != nil {
+					return cerr
+				}
+				return os.Rename(replacement, src)
+			},
+		}
+
+		err = svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", hooks)
+		if err == nil || !strings.Contains(err.Error(), "file identity changed") {
+			t.Fatalf("expected identity mismatch error for same-size/same-mtime inode replacement, got %v", err)
+		}
+
+		gotSrc, rerr := os.ReadFile(src)
+		if rerr != nil {
+			t.Fatalf("expected replaced sidecarSrc preserved, read error: %v", rerr)
+		}
+		if string(gotSrc) != replacedContent {
+			t.Fatalf("sidecarSrc content = %q, want %q", string(gotSrc), replacedContent)
+		}
+	})
+
 	t.Run("deletes_unmodified_source_after_exdev_copy", func(t *testing.T) {
 		tmp := t.TempDir()
 		root := filepath.Join(tmp, "tv")
