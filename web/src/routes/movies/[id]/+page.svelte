@@ -17,6 +17,7 @@
 		Captions
 	} from '@lucide/svelte';
 	import { api, ApiError } from '$lib/api';
+	import { createDetailRoute } from '$lib/detail-route';
 	import { eventStore } from '$lib/events.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import type {
@@ -67,82 +68,34 @@
 	let addImportExclusion = $state(false);
 	let deleting = $state(false);
 
-	let visitToken = 0;
-	let activeMovieId: number | null = null;
-	let detailInFlight = false;
-	let activeLoadVisit = 0;
-	let queuedRefreshVisit = 0;
-
-	async function loadDetail(silent: boolean, visit: number, targetId: number | null) {
-		if (targetId === null) {
-			if (visit === visitToken) {
-				movie = null;
-				history = [];
-				error = 'Invalid movie ID';
-				loading = false;
-			}
-			return;
-		}
-		detailInFlight = true;
-		activeLoadVisit = visit;
-		if (!silent) {
-			loading = true;
-			error = '';
-		}
-		const movieRequest = api.getMovie(targetId);
-		try {
-			const [m, hist, profs, roots] = await Promise.all([
-				movieRequest,
-				api.getMovieHistory(targetId),
+	const detailRoute = createDetailRoute({
+		label: 'Movie',
+		load: (id, primary) =>
+			Promise.all([
+				primary(api.getMovie(id)),
+				api.getMovieHistory(id),
 				api.listQualityProfiles(),
 				api.listRootFolders()
-			]);
-			if (visit !== visitToken) return;
-			movie = m;
-			history = hist;
-			profiles = profs;
-			rootFolders = roots;
-			error = '';
-		} catch (err) {
-			const movieError = await movieRequest.then(() => null, (reason: unknown) => reason);
-			if (visit !== visitToken) return;
-			if (movieError instanceof ApiError && movieError.status === 404) {
-				movie = null;
-				history = [];
-				error = 'Movie not found';
-			} else if (!silent || !movie) {
-				error = err instanceof ApiError ? err.message : 'Failed to load movie';
-			}
-		} finally {
-			if (visit === visitToken) {
-				if (activeLoadVisit === visit) {
-					detailInFlight = false;
-				}
-				loading = false;
-				if (queuedRefreshVisit === visit) {
-					queuedRefreshVisit = 0;
-					void loadDetail(true, visit, targetId);
-				}
-			}
+			]),
+		hasDetail: () => movie !== null,
+		apply: ([nextMovie, nextHistory, nextProfiles, nextRootFolders]) => {
+			movie = nextMovie;
+			history = nextHistory;
+			profiles = nextProfiles;
+			rootFolders = nextRootFolders;
+		},
+		clear: () => {
+			movie = null;
+			history = [];
+		},
+		setStatus: (isLoading, message) => {
+			loading = isLoading;
+			error = message;
 		}
-	}
-
-	function scheduleSilentRefresh() {
-		const visit = visitToken;
-		const targetId = activeMovieId;
-		if (targetId === null) return;
-		if (detailInFlight && activeLoadVisit === visit) {
-			queuedRefreshVisit = visit;
-			return;
-		}
-		void loadDetail(true, visit, targetId);
-	}
+	});
 
 	$effect(() => {
-		const rawId = page.params.id;
-		const visit = ++visitToken;
-		const targetId = parsePositiveSafeIntegerId(rawId);
-		activeMovieId = targetId;
+		const id = parsePositiveSafeIntegerId(page.params.id);
 		interactiveOpen = false;
 		subtitlesOpen = false;
 		editOpen = false;
@@ -152,22 +105,7 @@
 		editMoveFiles = false;
 		savingEdit = false;
 		deleting = false;
-		movie = null;
-		history = [];
-		detailInFlight = false;
-		activeLoadVisit = 0;
-		queuedRefreshVisit = 0;
-		void loadDetail(false, visit, targetId);
-
-		return () => {
-			if (visitToken === visit) {
-				visitToken += 1;
-			}
-			activeMovieId = null;
-			detailInFlight = false;
-			activeLoadVisit = 0;
-			queuedRefreshVisit = 0;
-		};
+		return detailRoute.begin(id);
 	});
 
 	let lastSeenRevision = $state.snapshot(eventStore.moviesRevision);
@@ -175,7 +113,7 @@
 		const rev = eventStore.moviesRevision;
 		if (rev > lastSeenRevision) {
 			lastSeenRevision = rev;
-			scheduleSilentRefresh();
+			detailRoute.refresh();
 		}
 	});
 
@@ -213,10 +151,10 @@
 	async function toggleMonitored() {
 		const target = movie;
 		if (!target) return;
-		const visit = visitToken;
+		const visit = detailRoute.visit;
 		try {
 			const updated = await api.updateMovie({ ...target, monitored: !target.monitored });
-			if (visit === visitToken) {
+			if (visit === detailRoute.visit) {
 				movie = updated;
 			}
 			toastStore.success(updated.monitored ? 'Movie monitored' : 'Movie unmonitored', updated.title);
@@ -229,7 +167,7 @@
 		e.preventDefault();
 		const target = movie;
 		if (!target) return;
-		const visit = visitToken;
+		const visit = detailRoute.visit;
 		savingEdit = true;
 		try {
 			const nextPath =
@@ -247,7 +185,7 @@
 				},
 				editMoveFiles
 			);
-			if (visit === visitToken) {
+			if (visit === detailRoute.visit) {
 				movie = updated;
 				editOpen = false;
 			}
@@ -255,7 +193,7 @@
 		} catch (err) {
 			toastStore.error('Failed to update movie', err instanceof ApiError ? err.message : 'Error');
 		} finally {
-			if (visit === visitToken) {
+			if (visit === detailRoute.visit) {
 				savingEdit = false;
 			}
 		}
@@ -264,19 +202,19 @@
 	async function confirmDelete() {
 		const target = movie;
 		if (!target) return;
-		const visit = visitToken;
+		const visit = detailRoute.visit;
 		deleting = true;
 		try {
 			await api.deleteMovie(target.id, deleteFiles, addImportExclusion);
 			toastStore.success('Deleted movie', target.title);
-			if (visit === visitToken) {
+			if (visit === detailRoute.visit) {
 				deleteOpen = false;
 				await goto(resolve('/'));
 			}
 		} catch (err) {
 			toastStore.error('Delete failed', err instanceof ApiError ? err.message : 'Error');
 		} finally {
-			if (visit === visitToken) {
+			if (visit === detailRoute.visit) {
 				deleting = false;
 			}
 		}
@@ -642,7 +580,7 @@
 			movieTitle={movie.title}
 			movieYear={movie.year}
 			onclose={() => (interactiveOpen = false)}
-			ongrabbed={() => scheduleSilentRefresh()}
+			ongrabbed={() => detailRoute.refresh()}
 		/>
 
 		<!-- Edit Movie Modal -->

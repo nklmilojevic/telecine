@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -118,12 +119,34 @@ async function assertNoErrors(page, fn) {
 	}
 }
 
+async function trackRenderedResponses(page) {
+	await page.addInitScript(() => {
+		const readText = Response.prototype.text;
+		Response.prototype.text = async function () {
+			const text = await readText.call(this);
+			const marker = this.headers.get('x-smoke-response');
+			if (marker) {
+				// Let the app process the body and flush DOM updates before acknowledging it.
+				requestAnimationFrame(() =>
+					document.documentElement.setAttribute(`data-smoke-${marker}`, '')
+				);
+			}
+			return text;
+		};
+	});
+}
+
+function waitForRenderedResponse(page, marker) {
+	return page.locator(`html[data-smoke-${marker}]`).waitFor({ state: 'attached', timeout: 5000 });
+}
+
 async function assertDetailRefreshAfterDeletion(
 	browser,
 	{ kind, path, primaryPath, auxiliaryPath, title, content, notFound }
 ) {
 	const page = await browser.newPage();
 	try {
+		await trackRenderedResponses(page);
 		await page.addInitScript((eventType) => {
 			const NativeEventSource = window.EventSource;
 			window.EventSource = class extends NativeEventSource {
@@ -135,7 +158,27 @@ async function assertDetailRefreshAfterDeletion(
 				}
 			};
 		}, kind);
-		await page.goto(`${BASE_URL}${path}?apikey=${encodeURIComponent(API_KEY)}`);
+		const url = `${BASE_URL}${path}?apikey=${encodeURIComponent(API_KEY)}`;
+		const primaryPattern = `**${primaryPath}`;
+		const auxiliaryPattern = `**${auxiliaryPath}?*`;
+		const auxiliaryMessage = 'Auxiliary data not found';
+		const stalledPrimary = Promise.withResolvers();
+		await page.route(primaryPattern, async (route) => {
+			await stalledPrimary.promise;
+			await route.continue();
+		});
+		await page.route(auxiliaryPattern, (route) =>
+			route.fulfill({ status: 404, json: { message: auxiliaryMessage } })
+		);
+		try {
+			await page.goto(url, { waitUntil: 'domcontentloaded' });
+			await page.getByText(auxiliaryMessage, { exact: true }).waitFor({ timeout: 5000 });
+		} finally {
+			stalledPrimary.resolve();
+			await page.unrouteAll({ behavior: 'wait' });
+		}
+
+		await page.goto(url);
 		const heading = page.getByRole('heading', { name: title });
 		const detailContent = page.getByText(content, { exact: true });
 		const edit = page.getByRole('button', { name: 'Edit', exact: true });
@@ -144,39 +187,195 @@ async function assertDetailRefreshAfterDeletion(
 		await edit.waitFor();
 		await page.locator('[data-sse-state="connected"]').waitFor();
 
-		const waitForStatus = (pathname, status) =>
-			page.waitForResponse((response) => new URL(response.url()).pathname === pathname && response.status() === status);
-		const refresh = async (pathname, status) => {
-			const response = waitForStatus(pathname, status);
+		const refresh = async (marker) => {
 			await page.evaluate(() => window.dispatchEvent(new Event('smoke:detail-revision')));
-			await (await response).finished();
+			await waitForRenderedResponse(page, marker);
 		};
-		const primaryPattern = `**${primaryPath}`;
-		const auxiliaryPattern = `**${auxiliaryPath}?*`;
-		await page.route(primaryPattern, (route) => route.fulfill({ status: 503, json: { message: 'Try again' } }));
-		await refresh(primaryPath, 503);
-		await heading.waitFor();
-		await edit.waitFor();
-		await page.unroute(primaryPattern);
-
-		await page.route(auxiliaryPattern, (route) =>
-			route.fulfill({ status: 404, json: { message: 'Auxiliary data not found' } })
+		const assertRetained = async () => {
+			assert.ok(await heading.isVisible(), 'Expected the detail heading after a failed refresh');
+			assert.ok(await detailContent.isVisible(), 'Expected detail content after a failed refresh');
+			assert.ok(await edit.isVisible(), 'Expected Edit after a failed refresh');
+		};
+		await page.route(
+			primaryPattern,
+			(route) =>
+				route.fulfill({
+					status: 503,
+					headers: { 'x-smoke-response': 'detail-retry' },
+					json: { message: 'Try again' }
+				}),
+			{ times: 1 }
 		);
-		await refresh(auxiliaryPath, 404);
-		await detailContent.waitFor();
-		await edit.waitFor();
+		await refresh('detail-retry');
+		await assertRetained();
 
-		const auxiliaryMissingOnDelete = waitForStatus(auxiliaryPath, 404);
+		await page.route(
+			auxiliaryPattern,
+			(route) =>
+				route.fulfill({
+					status: 404,
+					headers: { 'x-smoke-response': 'detail-auxiliary' },
+					json: { message: auxiliaryMessage }
+				}),
+			{ times: 1 }
+		);
+		await page.route(
+			primaryPattern,
+			async (route) => {
+				const response = await route.fetch();
+				await route.fulfill({
+					status: response.status(),
+					headers: { 'x-smoke-response': 'detail-auxiliary-primary' },
+					json: await response.json()
+				});
+			},
+			{ times: 1 }
+		);
+		await refresh('detail-auxiliary');
+		await waitForRenderedResponse(page, 'detail-auxiliary-primary');
+		await assertRetained();
+
+		const missingPrimary = Promise.withResolvers();
+		await page.route(auxiliaryPattern, (route) =>
+			route.fulfill({
+				status: 404,
+				headers: { 'x-smoke-response': 'detail-delete-auxiliary' },
+				json: { message: auxiliaryMessage }
+			})
+		);
 		await page.route(primaryPattern, async (route) => {
-			await (await auxiliaryMissingOnDelete).finished();
+			await missingPrimary.promise;
 			await route.fulfill({ status: 404, json: { message: notFound } });
 		});
-		await refresh(primaryPath, 404);
+		try {
+			await refresh('detail-delete-auxiliary');
+			await assertRetained();
+		} finally {
+			missingPrimary.resolve();
+		}
 		await page.getByText(notFound, { exact: true }).waitFor({ timeout: 5000 });
 		await heading.waitFor({ state: 'hidden' });
 		await detailContent.waitFor({ state: 'hidden' });
 		await edit.waitFor({ state: 'hidden' });
 		console.log(`Detail refresh passed for ${path}`);
+	} finally {
+		await page.close();
+	}
+}
+
+async function assertEpisodeFileActionsAfterDeletion(browser) {
+	const page = await browser.newPage();
+	const refreshGate = Promise.withResolvers();
+	try {
+		const episodePath = '/sonarr/api/v3/episode';
+		const deletePath = '/sonarr/api/v3/episodefile/90003';
+		let deleted = false;
+		await page.route(`**${deletePath}`, async (route) => {
+			assert.equal(route.request().method(), 'DELETE');
+			deleted = true;
+			await route.fulfill({ status: 204 });
+		});
+		await page.route(`**${episodePath}?*`, async (route) => {
+			const isAfterDelete = deleted;
+			if (isAfterDelete) await refreshGate.promise;
+			const response = await route.fetch();
+			const episodes = await response.json();
+			const episode = episodes.find((item) => item.title === 'Seven Thirty-Seven');
+			assert.ok(episode, 'Expected the seeded S02E01 episode');
+			episode.episodeFileId = isAfterDelete ? 0 : 90003;
+			episode.hasFile = !isAfterDelete;
+			await route.fulfill({ response, json: episodes });
+		});
+		await page.goto(`${BASE_URL}/series/1?apikey=${encodeURIComponent(API_KEY)}`);
+		const row = page.getByRole('row').filter({ hasText: 'Seven Thirty-Seven' });
+		const deleteAction = row.getByRole('button', { name: /^Delete file for / });
+		const subtitles = row.getByRole('button', { name: /^Subtitles for / });
+		await subtitles.waitFor();
+		await deleteAction.click();
+		const dialog = page.getByRole('dialog', { name: 'Delete episode file?' });
+		const refresh = page.waitForRequest(
+			(request) => new URL(request.url()).pathname === episodePath
+		);
+		await dialog.getByRole('button', { name: 'Delete file', exact: true }).click();
+		await refresh;
+		await dialog.waitFor({ state: 'hidden' });
+		await deleteAction.waitFor({ state: 'hidden' });
+		await subtitles.waitFor({ state: 'hidden' });
+		assert.ok(await row.isVisible(), 'Expected the episode to remain visible during refresh');
+	} finally {
+		refreshGate.resolve();
+		await page.unrouteAll({ behavior: 'wait' });
+		await page.close();
+	}
+}
+
+async function assertSettingsEditors(browser) {
+	const page = await browser.newPage();
+	try {
+		await page.route('**/sonarr/api/v3/customformat/schema', (route) =>
+			route.fulfill({ status: 503, json: { message: 'TV schemas unavailable' } })
+		);
+		await page.goto(`${BASE_URL}/settings?apikey=${encodeURIComponent(API_KEY)}`);
+		await page.getByRole('tab', { name: 'Custom formats', exact: true }).click();
+		const scope = page.getByRole('tablist', { name: 'Custom format media scope' });
+		const addFormat = page.getByRole('button', { name: 'Add custom format' });
+		const formatDialog = page.getByRole('dialog', { name: 'New custom format' });
+		const addCondition = formatDialog.getByRole('button', { name: 'Add condition' });
+
+		await scope.getByRole('tab', { name: /^TV Series/ }).click();
+		await addFormat.click();
+		await formatDialog
+			.getByText('TV custom format schemas failed to load: TV schemas unavailable')
+			.waitFor();
+		assert.ok(await addCondition.isDisabled(), 'Expected Add condition disabled for TV');
+		assert.deepEqual(await formatDialog.locator('select option').allTextContents(), [
+			'Schema unavailable'
+		]);
+		await formatDialog.getByRole('button', { name: 'Close dialog' }).click();
+
+		await scope.getByRole('tab', { name: /^Movies/ }).click();
+		await addFormat.click();
+		await addCondition.click({ timeout: 5000 });
+		await formatDialog.getByText('1 specification(s)', { exact: true }).waitFor();
+		await formatDialog.getByRole('button', { name: 'Close dialog' }).click();
+
+		const profilePath = '/api/v3/subtitles/profile';
+		let payload;
+		await page.route(`**${profilePath}`, async (route) => {
+			if (route.request().method() !== 'POST') return route.continue();
+			payload = route.request().postDataJSON();
+			await route.fulfill({ status: 201, json: { ...payload, id: 90004 } });
+		});
+		await page.getByRole('tab', { name: 'Subtitles', exact: true }).click();
+		await page.getByRole('button', { name: 'Add profile', exact: true }).click();
+		const profileDialog = page.getByRole('dialog', { name: 'New Subtitle Profile' });
+		const profileName = 'English variants';
+		await profileDialog.getByLabel('Profile Name').fill(profileName);
+		const addLanguage = profileDialog.getByRole('button', { name: 'Add', exact: true });
+		await addLanguage.click();
+		await addLanguage.click();
+		const forced = profileDialog.getByRole('checkbox', { name: 'Forced', exact: true });
+		assert.equal(await forced.count(), 3);
+		await forced.nth(2).check();
+
+		const cutoff = profileDialog.getByLabel('Cutoff Language (optional)');
+		assert.deepEqual(await cutoff.locator('option').allTextContents(), [
+			'None (download all languages)',
+			'English'
+		]);
+		await cutoff.selectOption('en');
+		await profileDialog.getByRole('button', { name: 'Save profile' }).click();
+		await profileDialog.waitFor({ state: 'hidden' });
+		await page.getByText(profileName, { exact: true }).waitFor();
+		assert.ok(payload, 'Expected a subtitle profile POST');
+		assert.equal(payload.cutoffCode2, 'en');
+		assert.deepEqual(
+			payload.items.map(({ code2, forced, hi }) => ({ code2, forced, hi })),
+			[
+				{ code2: 'en', forced: false, hi: false },
+				{ code2: 'en', forced: true, hi: false }
+			]
+		);
 	} finally {
 		await page.close();
 	}
@@ -213,9 +412,13 @@ async function main() {
 			await assertDetailRefreshAfterDeletion(browser, detail);
 		}
 
+		await assertEpisodeFileActionsAfterDeletion(browser);
+		await assertSettingsEditors(browser);
+
 		// 1. Desktop 1440x900 walkthrough with ?apikey= persistence
 		const desktopContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 		const page = await desktopContext.newPage();
+		await trackRenderedResponses(page);
 
 		await assertNoErrors(page, async () => {
 			await page.goto(`${BASE_URL}/?apikey=${encodeURIComponent(API_KEY)}`, {
@@ -498,6 +701,7 @@ async function main() {
 					await route.fulfill({
 						status: 200,
 						contentType: 'application/json',
+						headers: { 'x-smoke-response': 'stale-calendar' },
 						body: JSON.stringify([
 							{
 								id: 90001,
@@ -541,21 +745,12 @@ async function main() {
 					{ timeout: 5000 }
 				);
 				await nextPeriodBtn.click();
-				const firstCalendarReq = await firstCalendarReqPromise;
-				const firstStartParam = new URL(firstCalendarReq.url()).searchParams.get('start') || '';
+				await firstCalendarReqPromise;
 
 				await nextPeriodBtn.click();
 				await page.locator('main').getByText('Current Period Episode').waitFor({ timeout: 5000 });
-
-				const firstCalendarRespPromise = page.waitForResponse(
-					(res) =>
-						new URL(res.url()).pathname.endsWith('/sonarr/api/v3/calendar') &&
-						new URL(res.url()).searchParams.get('start') === firstStartParam,
-					{ timeout: 5000 }
-				);
 				releaseFirstCalendarResponse();
-				await firstCalendarRespPromise;
-				await page.waitForTimeout(150);
+				await waitForRenderedResponse(page, 'stale-calendar');
 
 				if ((await page.locator('main').getByText('Current Period Episode').count()) !== 1) {
 					throw new Error('Expected Current Period Episode to remain visible after stale calendar response resolved');
@@ -671,6 +866,7 @@ async function main() {
 					await route.fulfill({
 						status: 200,
 						contentType: 'application/json',
+						headers: { 'x-smoke-response': 'stale-movie-lookup' },
 						body: JSON.stringify([
 							{
 								id: 0,
@@ -733,13 +929,8 @@ async function main() {
 				await page.locator('main').getByText('Fresh Overlap Film').waitFor({ timeout: 5000 });
 
 				// Release the delayed earlier lookup and verify it does not clobber the newer results
-				const staleResponsePromise = page.waitForResponse(
-					(res) => res.url().includes('/api/v3/movie/lookup') && res.url().includes('StaleFilm'),
-					{ timeout: 5000 }
-				);
 				releaseStaleResponse();
-				await staleResponsePromise;
-				await page.waitForTimeout(150);
+				await waitForRenderedResponse(page, 'stale-movie-lookup');
 
 				if ((await page.locator('main').getByText('Fresh Overlap Film').count()) !== 1) {
 					throw new Error('Expected Fresh Overlap Film to remain rendered after stale lookup resolved');

@@ -388,7 +388,7 @@ test('normalizeCustomFormatDraft rejects overflowing JSON checkbox numbers (1e40
 	assert.throws(() => normalizeCustomFormatDraft(parsed, schemas), /exceptLanguage.*Infinity/);
 });
 
-test('normalizeCustomFormatDraft trims implementation and field names for schema lookup', () => {
+test('normalizeCustomFormatDraft restores the canonical implementation with or without fields', () => {
 	const schemas = [
 		{
 			id: 0,
@@ -411,19 +411,25 @@ test('normalizeCustomFormatDraft trims implementation and field names for schema
 				{
 					id: 0,
 					name: 'English',
-					implementation: '  LanguageSpecification  ',
+					implementation: '  languageSPECIFICATION  ',
 					implementationName: 'Language',
 					negate: false,
 					required: false,
 					fields: [{ name: ' exceptLanguage ', value: 'false' }]
-				}
+				},
+				{ implementation: 'languagespecification' }
 			]
 		},
 		schemas
 	);
 
+	assert.equal(normalized.specifications[0].implementation, 'LanguageSpecification');
 	assert.equal(normalized.specifications[0].fields[0].type, 'checkbox');
 	assert.equal(normalized.specifications[0].fields[0].value, false);
+	assert.deepEqual(normalized.specifications[1], {
+		implementation: 'LanguageSpecification',
+		fields: []
+	});
 });
 
 test('normalizeCustomFormatDraft copies schema isFloat precision for numeric fields', () => {
@@ -575,6 +581,21 @@ test('findContainingRootFolder picks the deepest matching root across POSIX and 
 	assert.equal(
 		findContainingRootFolder('\\\\SERVER\\TV\\anime\\Show', ['\\\\server\\tv']),
 		'\\\\server\\tv'
+	);
+});
+
+test('findContainingRootFolder and rebasePathForRoot recognize slash-spelled UNC paths', () => {
+	const target = '//SERVER/TV/anime/Show';
+	const recordedRoot = '\\\\server\\tv';
+	assert.equal(
+		findContainingRootFolder(target, [recordedRoot, '//server/tv/anime']),
+		'//server/tv/anime'
+	);
+	assert.equal(findContainingRootFolder(target, [recordedRoot]), recordedRoot);
+	assert.equal(rebasePathForRoot(target, recordedRoot, '/archive'), '/archive/anime/Show');
+	assert.equal(
+		rebasePathForRoot(target, recordedRoot, '//server/archive'),
+		'//server/archive/anime/Show'
 	);
 });
 

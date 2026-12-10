@@ -278,30 +278,32 @@ export function normalizeCustomFormatDraft(
 		throw new Error('Custom format "specifications" must be an array');
 	}
 
-	const schemaFields = new Map<string, Map<string, FieldResource>>();
+	const schemasByImplementation = new Map<
+		string,
+		{ implementation: string; fields: Map<string, FieldResource> }
+	>();
 	for (const sc of schemas) {
 		const implKey = sc.implementation.trim().toLowerCase();
 		const fieldMap = new Map<string, FieldResource>();
 		for (const f of sc.fields ?? []) {
 			fieldMap.set(f.name.trim().toLowerCase(), f);
 		}
-		schemaFields.set(implKey, fieldMap);
+		schemasByImplementation.set(implKey, { implementation: sc.implementation, fields: fieldMap });
 	}
 
 	for (const spec of cloned.specifications) {
 		if (!isRecord(spec)) {
 			throw new Error('Each specification must be an object');
 		}
-		if (spec.fields === undefined) {
-			spec.fields = [];
-			continue;
-		}
+		const implName =
+			typeof spec.implementation === 'string' ? spec.implementation.trim().toLowerCase() : '';
+		const schema = schemasByImplementation.get(implName);
+		if (schema) spec.implementation = schema.implementation;
+
+		if (spec.fields === undefined) spec.fields = [];
 		if (!Array.isArray(spec.fields)) {
 			throw new Error('Specification "fields" must be an array');
 		}
-		const implName =
-			typeof spec.implementation === 'string' ? spec.implementation.trim().toLowerCase() : '';
-		const fieldMap = schemaFields.get(implName);
 
 		for (const field of spec.fields) {
 			if (!isRecord(field)) {
@@ -310,7 +312,7 @@ export function normalizeCustomFormatDraft(
 			const fieldName = typeof field.name === 'string' ? field.name : '';
 			const trimmedFieldName = fieldName.trim();
 			const schemaField = trimmedFieldName
-				? fieldMap?.get(trimmedFieldName.toLowerCase())
+				? schema?.fields.get(trimmedFieldName.toLowerCase())
 				: undefined;
 			const effectiveType =
 				schemaField?.type ?? (typeof field.type === 'string' ? field.type : undefined);
@@ -340,8 +342,12 @@ export function normalizeCustomFormatDraft(
 	return cloned as unknown as CustomFormatResource;
 }
 
+function hasUncPrefix(p: string): boolean {
+	return p.startsWith('\\\\') || /^\/\/[^/\\]+[/\\]+[^/\\]/.test(p);
+}
+
 function isWindowsPath(p: string): boolean {
-	return /^[A-Za-z]:(?:[\\/]|$)/.test(p) || p.startsWith('\\\\');
+	return /^[A-Za-z]:(?:[\\/]|$)/.test(p) || hasUncPrefix(p);
 }
 
 function trimTrailingSeparators(p: string, windows: boolean): string {
@@ -370,7 +376,7 @@ function parsePath(p: string, windows: boolean): ParsedPath {
 				caseInsensitive: true
 			};
 		}
-		if (p.startsWith('\\\\')) {
+		if (hasUncPrefix(p)) {
 			return {
 				kind: 'unc',
 				segments: p.slice(2).split(/[\\/]+/).filter(Boolean),

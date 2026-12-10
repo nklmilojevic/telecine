@@ -1595,7 +1595,7 @@ func TestSeriesServiceUpdateEnforcesConfiguredRootContainment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateQualityProfile: %v", err)
 	}
-	created, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+	seriesParams := sqlc.CreateSeriesParams{
 		TvdbID:           91070,
 		Title:            "Valid Show",
 		CleanTitle:       "valid show",
@@ -1611,12 +1611,41 @@ func TestSeriesServiceUpdateEnforcesConfiguredRootContainment(t *testing.T) {
 		ImagesJson:       "[]",
 		RatingsJson:      "{}",
 		AddedAt:          nowStr,
-	})
+	}
+	created, err := st.WriteQueries().CreateSeries(ctx, seriesParams)
 	if err != nil {
 		t.Fatalf("CreateSeries: %v", err)
 	}
 
 	svc := library.NewSeriesService(st, nil)
+	t.Run("preserves an unmatched location for monitoring-only updates", func(t *testing.T) {
+		legacy := seriesParams
+		legacy.TvdbID++
+		legacy.Title = "Legacy Show"
+		legacy.CleanTitle = "legacy show"
+		legacy.SortTitle = "legacy show"
+		legacy.TitleSlug = "legacy-show"
+		legacy.Path = filepath.Join(outsideDir, "Legacy Show")
+		legacy.RootFolderPath = outsideDir
+		row, err := st.WriteQueries().CreateSeries(ctx, legacy)
+		if err != nil {
+			t.Fatalf("CreateSeries: %v", err)
+		}
+		existing, err := svc.Get(ctx, row.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		existing.Monitored = false
+		updated, err := svc.Update(ctx, *existing)
+		if err != nil {
+			t.Fatalf("Update monitoring: %v", err)
+		}
+		if updated.Monitored || updated.Path != legacy.Path || updated.RootFolderPath != legacy.RootFolderPath {
+			t.Fatalf("Update monitoring = (%v, %q, %q), want (false, %q, %q)",
+				updated.Monitored, updated.Path, updated.RootFolderPath, legacy.Path, legacy.RootFolderPath)
+		}
+	})
+
 	base, err := svc.Get(ctx, created.ID)
 	if err != nil {
 		t.Fatalf("Get: %v", err)

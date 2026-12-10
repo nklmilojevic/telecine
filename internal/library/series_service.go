@@ -529,7 +529,7 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 	tags := dedupeInt64s(series.Tags)
 	pathChanged := errors.New("series path changed during validation")
 	var snapshot sqlc.Series
-	var path string
+	var path, root string
 	writeUpdate := func(q *sqlc.Queries) error {
 		existingRow, err := q.GetSeries(ctx, series.ID)
 		if err != nil {
@@ -548,6 +548,7 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 
 		merged := mergeSeriesForUpdate(existing, series)
 		merged.Path = path
+		merged.RootFolderPath = root
 		if merged.QualityProfileID <= 0 {
 			return fmt.Errorf("invalid quality_profile_id %d", merged.QualityProfileID)
 		}
@@ -613,14 +614,15 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 			return nil, fmt.Errorf("load existing series %d: %w", series.ID, err)
 		}
 		path = series.Path
-		root := series.RootFolderPath
+		root = series.RootFolderPath
 		if strings.TrimSpace(path) == "" {
 			path = snapshot.Path
 		}
 		if strings.TrimSpace(root) == "" {
 			root = snapshot.RootFolderPath
 		}
-		if strings.TrimSpace(path) != "" {
+		// Catalog-only edits may retain the exact stored location, even after its root is removed.
+		if (path != snapshot.Path || root != snapshot.RootFolderPath) && strings.TrimSpace(path) != "" {
 			if strings.TrimSpace(root) != "" {
 				path, err = validatedMediaPath([]string{root}, path)
 				if err != nil {
@@ -1791,12 +1793,6 @@ func mergeSeriesForUpdate(existing, incoming domain.Series) domain.Series {
 	}
 	if incoming.SeriesType != "" {
 		out.SeriesType = incoming.SeriesType
-	}
-	if strings.TrimSpace(incoming.Path) != "" {
-		out.Path = incoming.Path
-	}
-	if strings.TrimSpace(incoming.RootFolderPath) != "" {
-		out.RootFolderPath = incoming.RootFolderPath
 	}
 	if incoming.Status != "" {
 		out.Status = incoming.Status

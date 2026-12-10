@@ -132,7 +132,7 @@ Sonarr live API imports are limited to 500 pages each for history and blocklist 
 
 ## Development
 
-Requirements: Go 1.27.4+, Node 22.12+ & pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
+Requirements: Go 1.27.4+, Node `^22.12.0 || >=24`, pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
 
 ```bash
 make build-ui       # Build SvelteKit UI into internal/webui/dist
