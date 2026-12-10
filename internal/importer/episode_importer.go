@@ -677,13 +677,13 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			if convErr != nil {
 				return result, convErr
 			}
-			appendResolvedOnce([]ImportedEpisodeFile{{
+			appendImportedFiles(ImportedEpisodeFile{
 				EpisodeFile:     efDomain,
 				Episodes:        matchedEpisodes,
 				DestinationPath: destPath,
 				TransferUsed:    mode,
 				AlreadyImported: true,
-			}})
+			})
 			continue
 		}
 

@@ -69,6 +69,8 @@ type MovieMoveHooks struct {
 	// ExpectedOldPath, when non-nil, must match the movie's current persisted path under
 	// the per-movie lock before MoveDir runs; otherwise ErrMoviePathConflict is returned.
 	ExpectedOldPath *string
+	// Edit reapplies a partial update to the current movie under the lock.
+	Edit func(domain.Movie) domain.Movie
 	// MoveDir moves the movie directory on disk to newPath before the DB transaction commits.
 	MoveDir func(newPath string) (moved bool, err error)
 	// RollbackDir reverts the filesystem move if the DB transaction fails after MoveDir succeeded.
@@ -422,20 +424,27 @@ func (s *Service) UpdateMovieWithMove(
 	}
 	defer unlock()
 
-	cleaned, err := s.validateMovieUpdate(ctx, movie)
-	if err != nil {
-		return nil, err
-	}
-
-	curRow, err := s.store.ReadQueries().GetMovie(ctx, cleaned.ID)
+	curRow, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMovieNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get movie %d before update: %w", cleaned.ID, err)
+		return nil, fmt.Errorf("get movie %d before update: %w", movie.ID, err)
 	}
 	if hooks.ExpectedOldPath != nil && filepath.Clean(curRow.Path) != filepath.Clean(*hooks.ExpectedOldPath) {
 		return nil, fmt.Errorf("%w: expected %q, found %q", ErrMoviePathConflict, *hooks.ExpectedOldPath, curRow.Path)
+	}
+	if hooks.Edit != nil {
+		current, err := s.GetMovie(ctx, movie.ID)
+		if err != nil {
+			return nil, err
+		}
+		movie = hooks.Edit(*current)
+		movie.ID = curRow.ID
+	}
+	cleaned, err := s.validateMovieUpdate(ctx, movie)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.checkMovieImportCleanupBeforePathChange(ctx, cleaned.ID, curRow.Path, cleaned.Path); err != nil {
 		return nil, err

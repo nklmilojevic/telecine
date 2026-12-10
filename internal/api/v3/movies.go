@@ -999,7 +999,10 @@ func isStrictSubpath(parent, child string) bool {
 }
 
 func (s *Server) updateMovieWithOptionalMove(ctx context.Context, oldPath string, updated domain.Movie, moveFiles bool) (*domain.Movie, bool, error) {
-	wantsMove := moveFiles && oldPath != "" && updated.Path != "" && filepath.Clean(oldPath) != filepath.Clean(updated.Path)
+	return s.updateMovieWithEdit(ctx, oldPath, updated, moveFiles, nil)
+}
+
+func (s *Server) updateMovieWithEdit(ctx context.Context, oldPath string, updated domain.Movie, moveFiles bool, edit func(domain.Movie) domain.Movie) (*domain.Movie, bool, error) {
 	var moved, diskMoved bool
 	reconcile := func(string) error {
 		if !diskMoved {
@@ -1009,11 +1012,12 @@ func (s *Server) updateMovieWithOptionalMove(ctx context.Context, oldPath string
 	}
 	saved, err := s.library.UpdateMovieWithMove(ctx, updated, library.MovieMoveHooks{
 		ExpectedOldPath: &oldPath,
+		Edit:            edit,
 		MoveDir: func(newPath string) (bool, error) {
 			if err := s.reconcilePendingMovieMoveLocked(ctx, updated.ID); err != nil {
 				return false, fmt.Errorf("%w: %w", errMovieDirMoveFailed, err)
 			}
-			if !wantsMove {
+			if !moveFiles || oldPath == "" || newPath == "" || filepath.Clean(oldPath) == filepath.Clean(newPath) {
 				return false, nil
 			}
 			resolvedOld, resolvedNew, err := s.library.ValidateStoredMovieMove(ctx, updated.ID, oldPath, newPath)
@@ -1747,24 +1751,7 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		existingPath string
 		updated      domain.Movie
 	}
-	planned := make([]plannedEditorUpdate, 0, len(req.MovieIDs))
-	seenMovieIDs := make(map[int64]struct{}, len(req.MovieIDs))
-	for _, movieID := range req.MovieIDs {
-		if _, dup := seenMovieIDs[movieID]; dup {
-			continue
-		}
-		seenMovieIDs[movieID] = struct{}{}
-		existing, err := s.library.GetMovie(ctx, movieID)
-		if err != nil {
-			if errors.Is(err, library.ErrMovieNotFound) {
-				writeError(w, http.StatusNotFound, fmt.Sprintf("Movie %d not found", movieID), s.redactor)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
-			return
-		}
-
-		updated := *existing
+	edit := func(updated domain.Movie) domain.Movie {
 		if req.Monitored != nil {
 			updated.Monitored = *req.Monitored
 		}
@@ -1786,6 +1773,28 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		if req.Tags != nil {
 			updated.Tags = applyEditorTags(updated.Tags, req.Tags, req.ApplyTags)
 		}
+
+		return updated
+	}
+
+	planned := make([]plannedEditorUpdate, 0, len(req.MovieIDs))
+	seenMovieIDs := make(map[int64]struct{}, len(req.MovieIDs))
+	for _, movieID := range req.MovieIDs {
+		if _, dup := seenMovieIDs[movieID]; dup {
+			continue
+		}
+		seenMovieIDs[movieID] = struct{}{}
+		existing, err := s.library.GetMovie(ctx, movieID)
+		if err != nil {
+			if errors.Is(err, library.ErrMovieNotFound) {
+				writeError(w, http.StatusNotFound, fmt.Sprintf("Movie %d not found", movieID), s.redactor)
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			return
+		}
+
+		updated := edit(*existing)
 
 		shouldMove := moveFiles && existing.Path != "" && updated.Path != "" && filepath.Clean(existing.Path) != filepath.Clean(updated.Path)
 		err = s.library.ValidateMovieUpdate(ctx, updated)
@@ -1810,7 +1819,7 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, item := range planned {
-		saved, moved, err := s.updateMovieWithOptionalMove(ctx, item.existingPath, item.updated, moveFiles)
+		saved, moved, err := s.updateMovieWithEdit(ctx, item.existingPath, item.updated, moveFiles, edit)
 		if err != nil {
 			if errors.Is(err, errMovieDirMoveFailed) {
 				writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
