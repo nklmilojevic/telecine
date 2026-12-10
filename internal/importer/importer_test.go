@@ -3461,3 +3461,104 @@ func TestMovieManualMovePersistsBackupOnlyCleanupAcrossRetry(t *testing.T) {
 		t.Fatalf("expected pending cleanup journal %q retired after retry, got err=%v", key, qerr)
 	}
 }
+
+func TestMoviePendingBackupPreservedWhenPromotedDestMutatedOnRetryAndRescan(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	// Step 1: Initial movie import so same-path upgrade produces a tagged recovery backup.
+	srcOld := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-MUTOLD.mkv")
+	generateTestVideo(t, srcOld, 2, oldTime)
+	imp := newTestImporter(env)
+	resOld, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:   "dl-mut-old",
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-MUTOLD",
+		SourcePath:   srcOld,
+		MovieID:      env.movie.ID,
+		Protocol:     domain.ProtocolUsenet,
+		TransferMode: importer.TransferModeCopy,
+		CanMoveFiles: true,
+	})
+	if err != nil {
+		t.Fatalf("initial import: %v", err)
+	}
+	origBytes, err := os.ReadFile(resOld.DestinationPath)
+	if err != nil {
+		t.Fatalf("read original dest: %v", err)
+	}
+
+	// Step 2: Same-path upgrade with broken RecycleBinPath so backup disposal fails and
+	// a pendingCleanupKindReplaced action with KeepIdentity is persisted.
+	srcNew := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-MUTNEW.mkv")
+	generateTestVideo(t, srcNew, 3, oldTime)
+
+	brokenRecycle := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(brokenRecycle, []byte("blocker"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	impBad := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.RecycleBinPath = brokenRecycle
+	})
+	_, errUpgrade := impBad.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:   "dl-mut-new",
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-MUTNEW",
+		SourcePath:   srcNew,
+		MovieID:      env.movie.ID,
+		Protocol:     domain.ProtocolUsenet,
+		TransferMode: importer.TransferModeCopy,
+		CanMoveFiles: true,
+	})
+	if errUpgrade == nil {
+		t.Fatalf("expected backup disposal failure with broken RecycleBinPath")
+	}
+
+	bakMatches, err := filepath.Glob(resOld.DestinationPath + ".*" + importer.BackupFileSuffix)
+	if err != nil || len(bakMatches) != 1 {
+		t.Fatalf("expected 1 leftover backup file, got %v (err=%v)", bakMatches, err)
+	}
+	bakPath := bakMatches[0]
+
+	// Step 3: Mutate the promoted destination file so it no longer matches KeepIdentity.
+	mutatedVideo := filepath.Join(t.TempDir(), "mutated.mkv")
+	generateTestVideo(t, mutatedVideo, 4, env.now)
+	mutatedBytes, err := os.ReadFile(mutatedVideo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(resOld.DestinationPath, mutatedBytes, 0o644); err != nil {
+		t.Fatalf("mutate promoted dest: %v", err)
+	}
+
+	// Step 4: RescanMovie must NOT blindly dispose the pending-tracked backup.
+	if _, err := imp.RescanMovie(ctx, env.movie.ID); err != nil {
+		t.Fatalf("RescanMovie with mutated dest and pending backup failed: %v", err)
+	}
+	if gotBak, rerr := os.ReadFile(bakPath); rerr != nil || !bytes.Equal(gotBak, origBytes) {
+		t.Fatalf("RescanMovie deleted or altered pending-tracked backup %q: err=%v len=%d want=%d", bakPath, rerr, len(gotBak), len(origBytes))
+	}
+
+	// Step 5: Retry ImportDownload with fixed RecycleBinPath must fail KeepIdentity verification
+	// and preserve the backup file and pending cleanup journal.
+	_, errRetry := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID:   "dl-mut-new",
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-MUTNEW",
+		SourcePath:   srcNew,
+		MovieID:      env.movie.ID,
+		Protocol:     domain.ProtocolUsenet,
+		TransferMode: importer.TransferModeCopy,
+		CanMoveFiles: true,
+	})
+	if errRetry == nil {
+		t.Fatalf("expected retry to refuse disposing backup when promoted destination was mutated")
+	}
+	if gotBak, rerr := os.ReadFile(bakPath); rerr != nil || !bytes.Equal(gotBak, origBytes) {
+		t.Fatalf("retry deleted or altered pending-tracked backup %q: err=%v len=%d want=%d", bakPath, rerr, len(gotBak), len(origBytes))
+	}
+	key := "importer:pending_cleanup:movie:" + itoa(int(env.movie.ID))
+	rowAfter, qerr := env.store.ReadQueries().GetSetting(ctx, key)
+	if qerr != nil || strings.TrimSpace(rowAfter.ValueJson) == "" || strings.TrimSpace(rowAfter.ValueJson) == "[]" {
+		t.Fatalf("expected pending cleanup journal %q preserved after KeepIdentity mismatch, got row=%+v err=%v", key, rowAfter, qerr)
+	}
+}

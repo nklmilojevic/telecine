@@ -73,7 +73,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 
 	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
 	// before taking the disk snapshot or altering episode_files / episode links.
-	if err := imp.reconcileSeriesRecoveryBackups(ctx, existingRows, seriesDir, matchedRoot); err != nil {
+	if err := imp.reconcileSeriesRecoveryBackups(ctx, existingRows, seriesDir, matchedRoot, pendingCleanup); err != nil {
 		return nil, err
 	}
 

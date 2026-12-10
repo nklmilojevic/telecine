@@ -351,6 +351,12 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return &ImportResult{TrackedDownload: td}, fmt.Errorf("list existing movie files: %w", err)
 	}
 
+	pendingCleanup, perr := imp.loadPendingCleanup(ctx, moviePendingCleanupKey(movie.ID))
+	if perr != nil {
+		imp.failTrackedDownload(td, now, "Pending cleanup lookup failed", perr.Error())
+		return &ImportResult{TrackedDownload: td}, perr
+	}
+
 	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
 	// before checking SameFile or staging a new upgrade.
 	backupScanner := newRecoveryBackupScanner()
@@ -366,7 +372,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
 			continue
 		}
-		if _, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot); rerr != nil {
+		if _, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot, pendingCleanup); rerr != nil {
 			imp.failTrackedDownload(td, now, "Backup reconciliation failed", rerr.Error())
 			return &ImportResult{TrackedDownload: td}, rerr
 		}
@@ -756,7 +762,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
 			continue
 		}
-		if _, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot); rerr != nil {
+		if _, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot, pendingCleanup); rerr != nil {
 			return nil, rerr
 		}
 	}
@@ -1212,7 +1218,7 @@ func (imp *Importer) reconcilePostCommitCleanupOnRetry(
 		allowedDirs = imp.cfg.AllowedDownloadDirs
 	}
 
-	return imp.reconcileMoviePendingActions(ctx, movie.ID, movieDir, matchedRoot, allowedDirs, existingFiles, pendingForDownload)
+	return imp.reconcileMoviePendingActions(ctx, movie.ID, movieDir, matchedRoot, allowedDirs, existingFiles, pendingForDownload, allPending)
 }
 
 func (imp *Importer) reconcileMoviePendingActions(
@@ -1223,6 +1229,7 @@ func (imp *Importer) reconcileMoviePendingActions(
 	allowedDirs []string,
 	existingFiles []sqlc.MovieFile,
 	actions []pendingCleanupAction,
+	allPending []pendingCleanupAction,
 ) (replaced []string, recycled []string, err error) {
 	var errs []error
 
@@ -1241,7 +1248,7 @@ func (imp *Importer) reconcileMoviePendingActions(
 			continue
 		}
 		committedCleanPaths[filepath.Clean(leafOld)] = struct{}{}
-		recycledPath, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot)
+		recycledPath, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot, allPending)
 		if rerr != nil {
 			errs = append(errs, rerr)
 			continue
@@ -1420,7 +1427,7 @@ func (imp *Importer) tryReconcileManualMovieCleanup(
 		}
 	}
 
-	replaced, recycled, cleanupErr := imp.reconcileMoviePendingActions(ctx, movie.ID, movieDir, matchedRoot, allowedDirs, existingFiles, matchedActions)
+	replaced, recycled, cleanupErr := imp.reconcileMoviePendingActions(ctx, movie.ID, movieDir, matchedRoot, allowedDirs, existingFiles, matchedActions, allPending)
 	res.ReplacedFiles = replaced
 	res.RecycledFiles = recycled
 	if cleanupErr != nil {
@@ -1458,19 +1465,21 @@ func (imp *Importer) rollbackSamePathUpgrade(destPath, backupTmp string) error {
 // reconcileInterruptedBackupWithScanner reconciles a leftover recovery backup against committed DB row
 // identity before another upgrade or rescan touches destPath, reusing a per-directory backup index.
 // It restores missing or uncommitted originals and disposes backups only when the committed DB row
-// has superseded the backed-up row ID.
+// has superseded the backed-up row ID and the backup is not tracked by a pendingCleanupKindReplaced
+// action (which requires KeepIdentity verification via verifyRetainedCopy).
 func (imp *Importer) reconcileInterruptedBackupWithScanner(
 	ctx context.Context,
 	scanner *recoveryBackupScanner,
 	destPath string,
 	committedRowID int64,
 	matchedRoot string,
+	pendingActions []pendingCleanupAction,
 ) (string, error) {
 	backups, err := scanner.find(destPath)
 	if err != nil {
 		return "", err
 	}
-	return imp.reconcileInterruptedBackupMatches(ctx, destPath, committedRowID, matchedRoot, backups)
+	return imp.reconcileInterruptedBackupMatches(ctx, destPath, committedRowID, matchedRoot, backups, pendingActions)
 }
 
 func (imp *Importer) reconcileInterruptedBackupMatches(
@@ -1479,6 +1488,7 @@ func (imp *Importer) reconcileInterruptedBackupMatches(
 	committedRowID int64,
 	matchedRoot string,
 	backups []recoveryBackup,
+	pendingActions []pendingCleanupAction,
 ) (string, error) {
 	if len(backups) == 0 {
 		return "", nil
@@ -1506,10 +1516,12 @@ func (imp *Importer) reconcileInterruptedBackupMatches(
 		return "", fmt.Errorf("recovery backup %q is not a regular file (mode %s)", cand.path, backupInfo.Mode())
 	}
 
+	trackedPending := hasPendingReplacedActionForPath(pendingActions, cand.path)
+
 	renameFn := imp.cfg.TransferHooks.renameFn()
 	destInfo, derr := os.Lstat(destPath)
 	if errors.Is(derr, os.ErrNotExist) {
-		if cand.hasRowID && cand.rowID != committedRowID {
+		if trackedPending || (cand.hasRowID && cand.rowID != committedRowID) {
 			return "", fmt.Errorf("cannot restore recovery backup %q (row %d) over missing committed destination %q (row %d)", cand.path, cand.rowID, destPath, committedRowID)
 		}
 		if err := renameFn(cand.path, destPath); err != nil {
@@ -1531,12 +1543,20 @@ func (imp *Importer) reconcileInterruptedBackupMatches(
 		return "", fmt.Errorf("cannot safely reconcile untagged recovery backup %q for %q without row identity", cand.path, destPath)
 	}
 	if cand.rowID == committedRowID {
+		if trackedPending {
+			return "", nil
+		}
 		if err := renameFn(cand.path, destPath); err != nil {
 			return "", fmt.Errorf("restore committed backup %q over uncommitted %q: %w", cand.path, destPath, err)
 		}
 		return "", nil
 	}
 	if committedRowID > cand.rowID {
+		if trackedPending {
+			// Tracked by pendingCleanupKindReplaced: defer disposal to executePendingCleanupAction
+			// so KeepIdentity is verified via verifyRetainedCopy before deleting or recycling.
+			return "", nil
+		}
 		return imp.disposeBackedUpFile(ctx, cand.path, destPath, matchedRoot)
 	}
 

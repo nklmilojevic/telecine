@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1193,69 +1194,392 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 
 	svc := library.NewSeriesService(st, nil)
 
-	// Case 1: Stored absolute Path with trailing space must delete the exact whitespace-named file
-	// and leave the trimmed sibling untouched.
-	epTrailingSpace := filepath.Join(seasonDir, "Space.Show.S01E01.mkv ")
-	epTrimmed1 := filepath.Join(seasonDir, "Space.Show.S01E01.mkv")
-	if err := os.WriteFile(epTrailingSpace, []byte("trailing-space"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(epTrimmed1, []byte("trimmed-keep-1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ef1, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
-		SeriesID:      series.ID,
-		SeasonNumber:  1,
-		RelativePath:  filepath.Join("Season 01", "Space.Show.S01E01.mkv "),
-		Path:          epTrailingSpace,
-		Size:          14,
-		DateAdded:     nowStr,
-		QualityJson:   "{}",
-		LanguagesJson: "[]",
+	// Case 1: Leading-space filename runs on all OSes (including Windows).
+	t.Run("leading space relative path", func(t *testing.T) {
+		epLeadingSpace := filepath.Join(seasonDir, " Space.Show.S01E03.mkv")
+		epTrimmedLeading := filepath.Join(seasonDir, "Space.Show.S01E03.mkv")
+		if err := os.WriteFile(epLeadingSpace, []byte("leading-space"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(epTrimmedLeading, []byte("trimmed-keep-leading"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		efLead, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+			SeriesID:      series.ID,
+			SeasonNumber:  1,
+			RelativePath:  filepath.Join("Season 01", " Space.Show.S01E03.mkv"),
+			Path:          "",
+			Size:          13,
+			DateAdded:     nowStr,
+			QualityJson:   "{}",
+			LanguagesJson: "[]",
+		})
+		if err != nil {
+			t.Fatalf("CreateEpisodeFile efLead: %v", err)
+		}
+		if err := svc.DeleteEpisodeFile(ctx, efLead.ID, true); err != nil {
+			t.Fatalf("DeleteEpisodeFile(efLead): %v", err)
+		}
+		if _, err := os.Lstat(epLeadingSpace); !os.IsNotExist(err) {
+			t.Fatalf("expected leading-space file deleted, err=%v", err)
+		}
+		if got, err := os.ReadFile(epTrimmedLeading); err != nil || string(got) != "trimmed-keep-leading" {
+			t.Fatalf("trimmed sibling (leading) altered or deleted: got=%q err=%v", string(got), err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("CreateEpisodeFile ef1: %v", err)
+
+	// Case 2: Stored absolute Path with trailing space must delete the exact whitespace-named file
+	// and leave the trimmed sibling untouched.
+	t.Run("trailing space absolute path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces in filenames")
+		}
+		epTrailingSpace := filepath.Join(seasonDir, "Space.Show.S01E01.mkv ")
+		epTrimmed1 := filepath.Join(seasonDir, "Space.Show.S01E01.mkv")
+		if err := os.WriteFile(epTrailingSpace, []byte("trailing-space"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(epTrimmed1, []byte("trimmed-keep-1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ef1, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+			SeriesID:      series.ID,
+			SeasonNumber:  1,
+			RelativePath:  filepath.Join("Season 01", "Space.Show.S01E01.mkv "),
+			Path:          epTrailingSpace,
+			Size:          14,
+			DateAdded:     nowStr,
+			QualityJson:   "{}",
+			LanguagesJson: "[]",
+		})
+		if err != nil {
+			t.Fatalf("CreateEpisodeFile ef1: %v", err)
+		}
+		if err := svc.DeleteEpisodeFile(ctx, ef1.ID, true); err != nil {
+			t.Fatalf("DeleteEpisodeFile(ef1): %v", err)
+		}
+		if _, err := os.Lstat(epTrailingSpace); !os.IsNotExist(err) {
+			t.Fatalf("expected trailing-space file deleted, err=%v", err)
+		}
+		if got, err := os.ReadFile(epTrimmed1); err != nil || string(got) != "trimmed-keep-1" {
+			t.Fatalf("trimmed sibling 1 altered or deleted: got=%q err=%v", string(got), err)
+		}
+	})
+
+	// Case 3: Relative-only row with leading/trailing spaces must delete the exact file
+	// and leave the trimmed sibling untouched.
+	t.Run("leading and trailing space relative path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces in filenames")
+		}
+		epRelSpace := filepath.Join(seasonDir, " Space.Show.S01E02.mkv ")
+		epTrimmed2 := filepath.Join(seasonDir, "Space.Show.S01E02.mkv")
+		if err := os.WriteFile(epRelSpace, []byte("rel-space"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(epTrimmed2, []byte("trimmed-keep-2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ef2, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+			SeriesID:      series.ID,
+			SeasonNumber:  1,
+			RelativePath:  filepath.Join("Season 01", " Space.Show.S01E02.mkv "),
+			Path:          "",
+			Size:          9,
+			DateAdded:     nowStr,
+			QualityJson:   "{}",
+			LanguagesJson: "[]",
+		})
+		if err != nil {
+			t.Fatalf("CreateEpisodeFile ef2: %v", err)
+		}
+		if err := svc.DeleteEpisodeFile(ctx, ef2.ID, true); err != nil {
+			t.Fatalf("DeleteEpisodeFile(ef2): %v", err)
+		}
+		if _, err := os.Lstat(epRelSpace); !os.IsNotExist(err) {
+			t.Fatalf("expected whitespace relative-path file deleted, err=%v", err)
+		}
+		if got, err := os.ReadFile(epTrimmed2); err != nil || string(got) != "trimmed-keep-2" {
+			t.Fatalf("trimmed sibling 2 altered or deleted: got=%q err=%v", string(got), err)
+		}
+	})
+}
+
+func TestDeleteEpisodeFileRefusesSymlinkedAndOutsideRootSeriesPath(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "tv")
+	outsideDir := filepath.Join(tmp, "outside")
+	outsideSeason := filepath.Join(outsideDir, "Season 01")
+	inRootRealShow := filepath.Join(rootDir, "Real Show")
+	inRootRealSeason := filepath.Join(inRootRealShow, "Season 01")
+	if err := os.MkdirAll(outsideSeason, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if err := svc.DeleteEpisodeFile(ctx, ef1.ID, true); err != nil {
-		t.Fatalf("DeleteEpisodeFile(ef1): %v", err)
-	}
-	if _, err := os.Lstat(epTrailingSpace); !os.IsNotExist(err) {
-		t.Fatalf("expected trailing-space file deleted, err=%v", err)
-	}
-	if got, err := os.ReadFile(epTrimmed1); err != nil || string(got) != "trimmed-keep-1" {
-		t.Fatalf("trimmed sibling 1 altered or deleted: got=%q err=%v", string(got), err)
+	if err := os.MkdirAll(inRootRealSeason, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
-	// Case 2: Relative-only row with leading/trailing spaces must delete the exact file
-	// and leave the trimmed sibling untouched.
-	epRelSpace := filepath.Join(seasonDir, " Space.Show.S01E02.mkv ")
-	epTrimmed2 := filepath.Join(seasonDir, "Space.Show.S01E02.mkv")
-	if err := os.WriteFile(epRelSpace, []byte("rel-space"), 0o644); err != nil {
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	svc := library.NewSeriesService(st, nil)
+
+	// Subcase 1: Series.Path lies outside configured root folder.
+	outsideFile := filepath.Join(outsideSeason, "Outside.S01E01.mkv")
+	if err := os.WriteFile(outsideFile, []byte("precious-outside"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(epTrimmed2, []byte("trimmed-keep-2"), 0o644); err != nil {
-		t.Fatal(err)
+	outsideSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91060,
+		Title:            "Outside Show",
+		CleanTitle:       "outside show",
+		SortTitle:        "outside show",
+		TitleSlug:        "outside-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             outsideDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries outside: %v", err)
 	}
-	ef2, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
-		SeriesID:      series.ID,
+	efOutside, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      outsideSeries.ID,
 		SeasonNumber:  1,
-		RelativePath:  filepath.Join("Season 01", " Space.Show.S01E02.mkv "),
-		Path:          "",
-		Size:          9,
+		RelativePath:  filepath.Join("Season 01", "Outside.S01E01.mkv"),
+		Path:          outsideFile,
+		Size:          16,
 		DateAdded:     nowStr,
 		QualityJson:   "{}",
 		LanguagesJson: "[]",
 	})
 	if err != nil {
-		t.Fatalf("CreateEpisodeFile ef2: %v", err)
+		t.Fatalf("CreateEpisodeFile outside: %v", err)
 	}
-	if err := svc.DeleteEpisodeFile(ctx, ef2.ID, true); err != nil {
-		t.Fatalf("DeleteEpisodeFile(ef2): %v", err)
+	if err := svc.DeleteEpisodeFile(ctx, efOutside.ID, true); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("DeleteEpisodeFile with outside-root series.Path error = %v, want ErrPathOutsideAllowedRoot", err)
 	}
-	if _, err := os.Lstat(epRelSpace); !os.IsNotExist(err) {
-		t.Fatalf("expected whitespace relative-path file deleted, err=%v", err)
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outside-root file was deleted: %v", err)
 	}
-	if got, err := os.ReadFile(epTrimmed2); err != nil || string(got) != "trimmed-keep-2" {
-		t.Fatalf("trimmed sibling 2 altered or deleted: got=%q err=%v", string(got), err)
+
+	// Subcase 2: Series.Path is a symlink inside root pointing to another directory inside root.
+	inRootRealFile := filepath.Join(inRootRealSeason, "Real.Show.S01E01.mkv")
+	if err := os.WriteFile(inRootRealFile, []byte("precious-in-root"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkSeriesDir := filepath.Join(rootDir, "Symlink Show")
+	if err := os.Symlink(inRootRealShow, symlinkSeriesDir); err != nil {
+		t.Fatalf("symlink series dir: %v", err)
+	}
+	symlinkSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91061,
+		Title:            "Symlink Show",
+		CleanTitle:       "symlink show",
+		SortTitle:        "symlink show",
+		TitleSlug:        "symlink-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             symlinkSeriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries symlink: %v", err)
+	}
+	efSymlink, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      symlinkSeries.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", "Real.Show.S01E01.mkv"),
+		Path:          filepath.Join(symlinkSeriesDir, "Season 01", "Real.Show.S01E01.mkv"),
+		Size:          16,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile symlink: %v", err)
+	}
+	if err := svc.DeleteEpisodeFile(ctx, efSymlink.ID, true); !errors.Is(err, importer.ErrPathTraversal) {
+		t.Fatalf("DeleteEpisodeFile with symlinked series.Path error = %v, want ErrPathTraversal", err)
+	}
+	if _, err := os.Stat(inRootRealFile); err != nil {
+		t.Fatalf("target episode file deleted through symlinked series.Path: %v", err)
+	}
+
+	// Subcase 3: Series.Path is a symlink pointing outside the configured root folder.
+	escapeLinkSeriesDir := filepath.Join(rootDir, "Escape Show")
+	if err := os.Symlink(outsideDir, escapeLinkSeriesDir); err != nil {
+		t.Fatalf("symlink escape series dir: %v", err)
+	}
+	escapeSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91062,
+		Title:            "Escape Show",
+		CleanTitle:       "escape show",
+		SortTitle:        "escape show",
+		TitleSlug:        "escape-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             escapeLinkSeriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries escape: %v", err)
+	}
+	efEscape, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      escapeSeries.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", "Outside.S01E01.mkv"),
+		Path:          filepath.Join(escapeLinkSeriesDir, "Season 01", "Outside.S01E01.mkv"),
+		Size:          16,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile escape: %v", err)
+	}
+	if err := svc.DeleteEpisodeFile(ctx, efEscape.ID, true); !errors.Is(err, importer.ErrPathTraversal) {
+		t.Fatalf("DeleteEpisodeFile with escaping symlinked series.Path error = %v, want ErrPathTraversal", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outside file deleted through escaping symlinked series.Path: %v", err)
+	}
+}
+
+func TestSeriesServiceUpdateEnforcesConfiguredRootContainment(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "tv")
+	outsideDir := filepath.Join(tmp, "outside")
+	seriesDir := filepath.Join(rootDir, "Valid Show")
+	escapeLink := filepath.Join(rootDir, "Escape Show")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatalf("symlink escape dir: %v", err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	created, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91070,
+		Title:            "Valid Show",
+		CleanTitle:       "valid show",
+		SortTitle:        "valid show",
+		TitleSlug:        "valid-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             seriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+
+	svc := library.NewSeriesService(st, nil)
+	base, err := svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	// Updating Path outside configured root folder (even with matching non-configured RootFolderPath) must fail.
+	outsideUpdate := *base
+	outsideUpdate.RootFolderPath = outsideDir
+	outsideUpdate.Path = filepath.Join(outsideDir, "Evil Show")
+	if _, err := svc.Update(ctx, outsideUpdate); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("Update outside configured root error = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+
+	// Updating Path to a symlink inside root that resolves outside configured root must fail.
+	symlinkUpdate := *base
+	symlinkUpdate.RootFolderPath = rootDir
+	symlinkUpdate.Path = filepath.Join(escapeLink, "Nested Show")
+	if _, err := svc.Update(ctx, symlinkUpdate); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("Update symlink escaping configured root error = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+
+	// Updating Path to a valid subdirectory inside configured root must succeed.
+	validUpdate := *base
+	validUpdate.Path = filepath.Join(rootDir, "Valid Show (2024)")
+	updated, err := svc.Update(ctx, validUpdate)
+	if err != nil {
+		t.Fatalf("Update within configured root failed: %v", err)
+	}
+	if updated.Path != filepath.Clean(validUpdate.Path) {
+		t.Fatalf("updated path = %q, want %q", updated.Path, filepath.Clean(validUpdate.Path))
 	}
 }

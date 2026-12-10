@@ -357,6 +357,32 @@ func isPendingDisposalForPath(actions []pendingCleanupAction, diskPath string) b
 	return false
 }
 
+// hasPendingReplacedActionForPath reports whether targetPath is tracked by any persisted
+// pendingCleanupKindReplaced action so recovery backup reconciliation defers disposal to
+// executePendingCleanupAction (which verifies KeepIdentity via verifyRetainedCopy).
+func hasPendingReplacedActionForPath(actions []pendingCleanupAction, targetPath string) bool {
+	if len(actions) == 0 {
+		return false
+	}
+	cleanedTarget := filepath.Clean(targetPath)
+	resolvedTarget, rerr := resolvePathParentKeepingLeaf(cleanedTarget)
+	for _, act := range actions {
+		if act.Kind != pendingCleanupKindReplaced {
+			continue
+		}
+		cleanedAct := filepath.Clean(act.Path)
+		if cleanedAct == cleanedTarget {
+			return true
+		}
+		if rerr == nil {
+			if resolvedAct, aerr := resolvePathParentKeepingLeaf(cleanedAct); aerr == nil && filepath.Clean(resolvedAct) == filepath.Clean(resolvedTarget) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func actionMatchesEpisodes(act pendingCleanupAction, episodeIDSet map[int64]struct{}, candidatePath string) bool {
 	if candidatePath != "" && filepath.Clean(act.Path) == filepath.Clean(candidatePath) {
 		return true

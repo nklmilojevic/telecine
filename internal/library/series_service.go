@@ -504,7 +504,7 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 		}
 		series.RootFolderPath = cleanedRoot
 		if strings.TrimSpace(series.Path) != "" {
-			if err := validateContainedLexical(cleanedRoot, series.Path); err != nil {
+			if err := validateMoviePathInRoots([]string{cleanedRoot}, series.Path); err != nil {
 				return nil, err
 			}
 			series.Path = filepath.Clean(series.Path)
@@ -518,6 +518,11 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 			return nil, fmt.Errorf("%w: series path %q must be absolute", ErrInvalidRootFolder, series.Path)
 		}
 		series.Path = cleanedPath
+	}
+
+	configuredRoots, err := knownRootFolders(ctx, s.store, "")
+	if err != nil {
+		return nil, err
 	}
 
 	tags := dedupeInt64s(series.Tags)
@@ -539,8 +544,13 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 		if merged.QualityProfileID <= 0 {
 			return fmt.Errorf("invalid quality_profile_id %d", merged.QualityProfileID)
 		}
-		if merged.RootFolderPath != "" && merged.Path != "" {
-			if err := validateContainedLexical(merged.RootFolderPath, merged.Path); err != nil {
+		if strings.TrimSpace(merged.RootFolderPath) != "" && strings.TrimSpace(merged.Path) != "" {
+			if err := validateMoviePathInRoots([]string{merged.RootFolderPath}, merged.Path); err != nil {
+				return err
+			}
+		}
+		if len(configuredRoots) > 0 && strings.TrimSpace(merged.Path) != "" {
+			if err := validateMoviePathInRoots(configuredRoots, merged.Path); err != nil {
 				return err
 			}
 		}
@@ -1246,43 +1256,74 @@ func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc
 		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
 	}
 
-	var allowedBases []string
-	if strings.TrimSpace(series.Path) != "" {
-		allowedBases = append(allowedBases, series.Path)
-	} else {
-		roots, err := knownRootFolders(ctx, s.store, series.RootFolderPath)
-		if err != nil {
+	candidateRoots, err := knownRootFolders(ctx, s.store, series.RootFolderPath)
+	if err != nil {
+		return err
+	}
+	if len(candidateRoots) == 0 {
+		return fmt.Errorf("%w: cannot delete episode file without a validated root folder", ErrInvalidRootFolder)
+	}
+
+	hasSeriesPath := strings.TrimSpace(series.Path) != ""
+	var cleanSeriesPath string
+	if hasSeriesPath {
+		if hasDotDot(series.Path) {
+			return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, series.Path)
+		}
+		cleanSeriesPath = filepath.Clean(series.Path)
+		seriesLinfo, seriesLerr := os.Lstat(cleanSeriesPath)
+		if seriesLerr != nil && !errors.Is(seriesLerr, os.ErrNotExist) {
+			return fmt.Errorf("lstat series path %q: %w", series.Path, seriesLerr)
+		}
+		if seriesLerr == nil && seriesLinfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing to delete episode file under symlinked series path %q", importer.ErrPathTraversal, series.Path)
+		}
+		if err := validateMoviePathInRoots(candidateRoots, cleanSeriesPath); err != nil {
 			return err
 		}
-		allowedBases = roots
-	}
-	if len(allowedBases) == 0 {
-		return fmt.Errorf("%w: cannot delete episode file without a validated series or root folder", ErrInvalidRootFolder)
 	}
 
 	cleanTarget := filepath.Clean(targetPath)
+	if !filepath.IsAbs(cleanTarget) {
+		return fmt.Errorf("%w: episode file path %q must be absolute", ErrInvalidRootFolder, targetPath)
+	}
 	linfo, lerr := os.Lstat(cleanTarget)
 	if errors.Is(lerr, os.ErrNotExist) {
-		for _, base := range allowedBases {
-			if validateContainedLexical(base, targetPath) == nil {
-				return nil
+		if err := validateMoviePathInRoots(candidateRoots, cleanTarget); err != nil {
+			return err
+		}
+		if hasSeriesPath {
+			if err := validateMoviePathInRoots([]string{cleanSeriesPath}, cleanTarget); err != nil {
+				return err
 			}
 		}
-		return fmt.Errorf("%w: episode file path %q is outside allowed folder", importer.ErrPathOutsideAllowedRoot, targetPath)
+		return nil
 	}
 	if lerr != nil {
 		return fmt.Errorf("lstat %q: %w", targetPath, lerr)
 	}
 
-	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(allowedBases, targetPath)
+	resolvedTarget, matchedRoot, err := importer.EnsureContainedInAny(candidateRoots, cleanTarget)
 	if err != nil {
 		return err
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, targetPath)
 	}
-	if resolvedTarget == matchedBase {
-		return fmt.Errorf("%w: refusing to delete folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
+	if resolvedTarget == matchedRoot {
+		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
+	}
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, candidateRoots); err != nil {
+		return err
+	}
+	if hasSeriesPath {
+		resolvedInSeries, matchedSeries, err := importer.EnsureContainedInAny([]string{cleanSeriesPath}, cleanTarget)
+		if err != nil {
+			return err
+		}
+		if resolvedInSeries == matchedSeries {
+			return fmt.Errorf("%w: refusing to delete series folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedInSeries)
+		}
 	}
 	return os.Remove(resolvedTarget)
 }
