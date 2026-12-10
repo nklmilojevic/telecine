@@ -183,6 +183,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return nil, err
 	}
 
+	if err := imp.reconcileSidecarPromotions(ctx, series.ID, seriesDir, matchedRoot); err != nil {
+		return nil, err
+	}
 	if _, err := CleanupStaleTempFiles(ctx, []string{seriesDir}); err != nil {
 		return nil, err
 	}
@@ -2103,7 +2106,7 @@ func (imp *Importer) transferMatchedSidecars(
 
 		var actions []pendingCleanupAction
 		var sidecarDestID fileIdentity
-		var stagedSidecar, backupSidecar string
+		var stagedSidecar string
 		if destExists {
 			stagedSidecar = tempPathForDest(sidecarDest)
 			stageMode := sidecarMode
@@ -2122,12 +2125,7 @@ func (imp *Importer) transferMatchedSidecars(
 				_ = os.Remove(stagedSidecar)
 				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("staged sidecar %q differs from source", stagedSidecar))...)
 			}
-			backupSidecar = sidecarBackupPath(sidecarDest)
-			if err := stageSidecarBackup(sidecarDest, backupSidecar, renameFn); err != nil {
-				_ = os.Remove(stagedSidecar)
-				return transferred, errors.Join(append(cleanupErrs, err)...)
-			}
-			actions = append(actions, newPendingCleanupAction(pendingCleanupKindReplaced, downloadID, downloadClientID, matchedEpIDs, backupSidecar, sidecarDest, oldSidecarID))
+			actions = append(actions, newPendingCleanupAction(pendingCleanupKindReplaced, downloadID, downloadClientID, matchedEpIDs, sidecarBackupPath(sidecarDest), sidecarDest, oldSidecarID))
 			if sidecarMode == TransferModeMove {
 				actions = append(actions, newPendingCleanupAction(pendingCleanupKindSource, downloadID, downloadClientID, matchedEpIDs, sidecarSrc, sidecarDest, preSidecarSrcID))
 			}
@@ -2153,26 +2151,36 @@ func (imp *Importer) transferMatchedSidecars(
 			actions[i].KeepIdentity = &sidecarDestID
 			actions[i].SourcePath = filepath.Clean(videoSrcPath)
 			actions[i].SourceIdentity = videoSrcID
-		}
-		err = imp.updatePendingCleanup(ctx, seriesPendingCleanupKey(seriesID), nil, actions, imp.cfg.Clock().UTC())
-		journaled := err == nil
-		if destExists && journaled {
-			if err = renameFn(stagedSidecar, sidecarDest); err != nil {
-				err = fmt.Errorf("promote staged sidecar %q -> %q: %w", stagedSidecar, sidecarDest, err)
-			}
-		}
-		if err != nil {
 			if destExists {
-				if restoreErr := renameFn(backupSidecar, sidecarDest); restoreErr != nil {
-					err = errors.Join(err, fmt.Errorf("restore sidecar backup %q -> %q: %w", backupSidecar, sidecarDest, restoreErr))
-				} else if journaled {
-					for _, action := range actions {
-						retireIDs[action.ID] = struct{}{}
-					}
-				}
-				_ = os.Remove(stagedSidecar)
+				actions[i].SidecarStagePath = sidecarStagePath(sidecarDest)
 			}
+		}
+		key := seriesPendingCleanupKey(seriesID)
+		if err := imp.updatePendingCleanup(ctx, key, nil, actions, imp.cfg.Clock().UTC()); err != nil {
 			return transferred, errors.Join(append(cleanupErrs, err)...)
+		}
+		if destExists {
+			stage := actions[0].SidecarStagePath
+			if err := imp.cfg.TransferHooks.linkFn()(stagedSidecar, stage); err != nil {
+				_, restoreErr := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, false)
+				stageErr := fmt.Errorf("preserve staged subtitle %q: check hard-link support and permissions in the library directory: %w", stagedSidecar, err)
+				return transferred, errors.Join(append(cleanupErrs, stageErr, restoreErr)...)
+			}
+			_ = os.Remove(stagedSidecar) // The durable name survives stale-temp cleanup.
+			if err := stageSidecarBackup(sidecarDest, actions[0].Path, renameFn); err != nil {
+				return transferred, errors.Join(append(cleanupErrs, err)...)
+			}
+			promoted, err := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, true)
+			if err != nil {
+				_, restoreErr := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, false)
+				return transferred, errors.Join(append(cleanupErrs, err, restoreErr)...)
+			}
+			if !promoted {
+				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("staged subtitle unavailable; preserved original subtitle %q", sidecarDest))...)
+			}
+			for i := range actions {
+				actions[i].SidecarStagePath = ""
+			}
 		}
 		for _, action := range actions {
 			retire, _, _, err := imp.executePendingCleanupAction(ctx, action, seriesDir, matchedRoot, allowedDirs, nil)

@@ -380,6 +380,12 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 	if movie.MinimumAvailability != "" && !movie.MinimumAvailability.Valid() {
 		return nil, fmt.Errorf("invalid minimum_availability %q", movie.MinimumAvailability)
 	}
+	unlock, err := importer.LockMovie(ctx, s.store, movie.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	if strings.TrimSpace(movie.RootFolderPath) != "" {
 		cleanedRoot, err := validateRootFolderPath(movie.RootFolderPath)
 		if err != nil {
@@ -414,6 +420,17 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 		}
 	}
 
+	current, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrMovieNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get movie %d before update: %w", movie.ID, err)
+	}
+	if err := s.checkMovieImportCleanupBeforePathChange(ctx, movie.ID, current.Path, movie.Path); err != nil {
+		return nil, err
+	}
+
 	tags := dedupeInt64s(movie.Tags)
 	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		params, err := toUpdateMovieParams(movie)
@@ -443,6 +460,25 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 	}
 
 	return s.GetMovie(ctx, movie.ID)
+}
+
+func (s *Service) checkMovieImportCleanupBeforePathChange(ctx context.Context, movieID int64, oldPath, newPath string) error {
+	if filepath.Clean(oldPath) == filepath.Clean(newPath) {
+		return nil
+	}
+	pending, err := importer.MovieCleanupPending(ctx, s.store, movieID)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return nil
+	}
+	oldDir, oldErr := filepath.EvalSymlinks(oldPath)
+	newDir, newErr := filepath.EvalSymlinks(newPath)
+	if oldErr == nil && newErr == nil && oldDir == newDir {
+		return nil // A spelling-only edit does not invalidate absolute journal paths.
+	}
+	return fmt.Errorf("%w: retry pending import cleanup before changing the movie path", ErrInvalidRootFolder)
 }
 
 // DeleteMovie removes a movie from the database, optionally recording an import exclusion

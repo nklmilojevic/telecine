@@ -562,3 +562,61 @@ func TestTrimCaseFoldStemPrefixUnicodeKelvin(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingSourceCleanupReclaimsOnlyEmptyHold(t *testing.T) {
+	for _, empty := range []bool{true, false} {
+		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
+			ctx := context.Background()
+			downloadDir := t.TempDir()
+			mediaDir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			src, dst := filepath.Join(downloadDir, "video.mkv"), filepath.Join(mediaDir, "video.mkv")
+			var ids []fileIdentity
+			for _, name := range []string{src, dst} {
+				if err := os.WriteFile(name, []byte("imported video"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				id, err := captureFileIdentity(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids = append(ids, id)
+			}
+			action := newPendingCleanupAction(pendingCleanupKindSource, "download", 1, nil, src, dst, ids[0])
+			action.KeepIdentity = &ids[1]
+			hold := filepath.Dir(action.sourceHoldPath(src))
+			if err := os.Mkdir(hold, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			other := filepath.Join(hold, "existing.txt")
+			if !empty {
+				if err := os.WriteFile(other, []byte("preserve"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			imp := &Importer{}
+			retired, _, _, err := imp.executePendingCleanupAction(ctx, action, mediaDir, mediaDir, []string{downloadDir}, map[string]struct{}{dst: {}})
+			if empty {
+				if err != nil || !retired {
+					t.Fatalf("empty hold did not allow cleanup: retired=%t, err=%v", retired, err)
+				}
+				for _, path := range []string{src, hold} {
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Fatalf("%q should be gone after cleanup: %v", path, err)
+					}
+				}
+			} else {
+				if err == nil || retired {
+					t.Fatalf("nonempty hold should stop cleanup: retired=%t, err=%v", retired, err)
+				}
+				for _, path := range []string{src, other} {
+					if _, err := os.Lstat(path); err != nil {
+						t.Fatalf("%q must be preserved: %v", path, err)
+					}
+				}
+			}
+		})
+	}
+}

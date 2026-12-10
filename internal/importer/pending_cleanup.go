@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
@@ -48,6 +49,7 @@ type pendingCleanupAction struct {
 	SourcePath       string             `json:"sourcePath,omitempty"`
 	SourceIdentity   *fileIdentity      `json:"sourceIdentity,omitempty"`
 	IsSidecar        bool               `json:"isSidecar,omitempty"`
+	SidecarStagePath string             `json:"sidecarStagePath,omitempty"`
 	Identity         fileIdentity       `json:"identity"`
 	rawUnknown       json.RawMessage
 }
@@ -75,6 +77,13 @@ func (action pendingCleanupAction) MarshalJSON() ([]byte, error) {
 
 func moviePendingCleanupKey(movieID int64) string {
 	return fmt.Sprintf("importer:pending_cleanup:movie:%d", movieID)
+}
+
+// MovieCleanupPending reports whether a movie has unfinished importer cleanup.
+// Callers changing its path must hold LockMovie until the update completes.
+func MovieCleanupPending(ctx context.Context, st *store.Store, movieID int64) (bool, error) {
+	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), moviePendingCleanupKey(movieID))
+	return len(actions) != 0, err
 }
 
 func seriesPendingCleanupKey(seriesID int64) string {
@@ -525,11 +534,25 @@ func (imp *Importer) removeVerifiedSource(action pendingCleanupAction, leafPath 
 	holdDir := filepath.Base(filepath.Dir(holdPath))
 	holdLeaf := filepath.Join(holdDir, leaf)
 	if !held {
-		if err := parent.Mkdir(holdDir, 0o700); err != nil {
+		if err := parent.Mkdir(holdDir, 0o700); errors.Is(err, os.ErrExist) {
+			info, err := parent.Lstat(holdDir)
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() || info.Mode().Perm() != 0o700 {
+				return fmt.Errorf("unrecognized source cleanup hold %q", holdDir)
+			}
+			// Remove only an empty hold, then make a fresh private directory.
+			if err := parent.Remove(holdDir); err != nil {
+				return err
+			}
+			if err := parent.Mkdir(holdDir, 0o700); err != nil {
+				return err
+			}
+		} else if err != nil {
 			return err
 		}
 	}
-	defer func() { _ = parent.Remove(holdDir) }() // Nonempty holds must survive for recovery.
 	info, err := parent.Lstat(holdDir)
 	if err != nil {
 		return err
@@ -549,6 +572,11 @@ func (imp *Importer) removeVerifiedSource(action pendingCleanupAction, leafPath 
 	if !os.SameFile(info, opened) {
 		return fmt.Errorf("source cleanup hold %q changed", holdDir)
 	}
+	defer func() {
+		if current, err := parent.Lstat(holdDir); err == nil && os.SameFile(opened, current) {
+			_ = parent.Remove(holdDir) // Nonempty holds must survive for recovery.
+		}
+	}()
 	if !held {
 		if err := parent.Rename(leaf, holdLeaf); err != nil {
 			return err
@@ -602,6 +630,9 @@ func (imp *Importer) executePendingCleanupAction(
 	allowedDownloadDirs []string,
 	committedCleanPaths map[string]struct{},
 ) (retire bool, replacedPath string, recycledPath string, err error) {
+	if action.SidecarStagePath != "" {
+		return false, "", "", fmt.Errorf("sidecar promotion for %q must be reconciled before cleanup", action.KeepPath)
+	}
 	removeFn := imp.cfg.TransferHooks.removeFn()
 	switch action.Kind {
 	case pendingCleanupKindSource:

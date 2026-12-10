@@ -139,8 +139,13 @@ func (t *mediaLockTable) waitForContention(ctx context.Context, key mediaLockKey
 }
 
 func (imp *Importer) lockMovie(ctx context.Context, movieID int64) (func(), error) {
+	return LockMovie(ctx, imp.store, movieID)
+}
+
+// LockMovie serializes movie path changes, imports, and rescans for the same store.
+func LockMovie(ctx context.Context, st *store.Store, movieID int64) (func(), error) {
 	return sharedMediaLocks.acquire(ctx, mediaLockKey{
-		storeScope: storeLockScope(imp.store),
+		storeScope: storeLockScope(st),
 		kind:       mediaLockKindMovie,
 		id:         movieID,
 	})

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1657,5 +1659,40 @@ func TestDeleteMovieRefusesInRootSymlinkLeaf(t *testing.T) {
 	}
 	if _, err := os.Lstat(symlinkMoviePath); err != nil {
 		t.Fatalf("symlink leaf unexpectedly removed: %v", err)
+	}
+}
+
+func TestUpdateMovieRequiresImportCleanupBeforeChangingPath(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, root, profile, _, _ := setupLibraryFixture(t)
+	movie, err := svc.AddMovie(ctx, library.AddMovieRequest{TMDBID: 603, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := fmt.Sprintf("importer:pending_cleanup:movie:%d", movie.ID)
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key: key, ValueJson: `[{"id":"pending-move-source","kind":"source"}]`, UpdatedAt: time.Now().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := *movie
+	updated.Path = filepath.Join(root, "Matrix renamed")
+	if _, err := svc.UpdateMovie(ctx, updated); !errors.Is(err, library.ErrInvalidRootFolder) || !strings.Contains(err.Error(), "retry pending import cleanup") {
+		t.Fatalf("path update should require outstanding cleanup first, got %v", err)
+	}
+	current, err := svc.GetMovie(ctx, movie.ID)
+	if err != nil || current.Path != movie.Path {
+		t.Fatalf("rejected update changed the stored movie: %+v, %v", current, err)
+	}
+	current.Monitored = !current.Monitored
+	if saved, err := svc.UpdateMovie(ctx, *current); err != nil || saved.Monitored != current.Monitored {
+		t.Fatalf("pending cleanup should not block non-path edits: %+v, %v", saved, err)
+	}
+	if err := st.WriteQueries().DeleteSetting(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := svc.UpdateMovie(ctx, updated); err != nil || saved.Path != updated.Path {
+		t.Fatalf("path update should work after cleanup: %+v, %v", saved, err)
 	}
 }
