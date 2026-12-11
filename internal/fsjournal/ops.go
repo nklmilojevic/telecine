@@ -42,13 +42,6 @@ func sameEntry(fsys FS, a, b fs.FileInfo) bool {
 	return id != "" && id == fsys.SysID(b)
 }
 
-// published reports whether info is an entry this place op created: a hard
-// link of its recorded source, or the copy whose identity was recorded
-// before it was published.
-func (o *op) published(fsys FS, info fs.FileInfo) bool {
-	return o.srcID.sameInode(fsys, info) || o.dstID.sameInode(fsys, info)
-}
-
 // applyNonDestructive performs one non-destructive op. It is resumable: an
 // op whose result is already on disk is verified and its directories synced.
 func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, error) {
