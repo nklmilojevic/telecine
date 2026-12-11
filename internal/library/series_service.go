@@ -662,6 +662,13 @@ func (s *SeriesService) Delete(ctx context.Context, id int64, deleteFiles bool) 
 	if err := s.ensureStore(); err != nil {
 		return err
 	}
+	// Hold the series lock so a TV download removal proven against these
+	// files cannot run between that proof and this deletion.
+	unlock, err := importer.LockSeries(ctx, s.store, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	existing, err := s.Get(ctx, id)
 	if err != nil {
 		return err
@@ -1003,6 +1010,18 @@ func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, del
 	q := s.store.ReadQueries()
 	efRow, err := q.GetEpisodeFile(ctx, fileID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrEpisodeFileNotFound
+		}
+		return fmt.Errorf("get episode file %d: %w", fileID, err)
+	}
+	// Same lock as TV download removal; reload the row once it is held.
+	unlock, err := importer.LockSeries(ctx, s.store, efRow.SeriesID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if efRow, err = q.GetEpisodeFile(ctx, fileID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrEpisodeFileNotFound
 		}

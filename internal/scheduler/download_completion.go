@@ -353,36 +353,44 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 }
 
 // removeCompletedItem is the only place completed downloads are removed. TV
-// removal passes prove, the live check that the import still holds; a
-// recorded completion alone never deletes client data. It returns why an
-// eligible TV download was kept.
-func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem, prove func(context.Context) error) error {
+// removal goes through removeProven, which re-proves the import and calls
+// remove while still holding the series lock; a recorded completion alone
+// never deletes client data. It returns why an eligible TV download was kept.
+func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem, removeProven func(ctx context.Context, remove func(context.Context) error) error) error {
 	if d.state != downloadComplete || d.key.clientID != cfg.ID ||
 		!strings.EqualFold(strings.TrimSpace(d.key.downloadID), strings.TrimSpace(item.DownloadID)) ||
 		!d.key.itemTimestamp.Equal(downloadItemTimestamp(cfg.Kind, item)) ||
 		!cfg.RemoveCompletedDownloads || item.Status != download.ItemStatusCompleted || !item.CanBeRemoved {
 		return nil
 	}
+	remove := func(ctx context.Context) error { return client.RemoveItem(ctx, item.DownloadID, true) }
 	if d.key.mediaType == domain.MediaTypeSeries {
-		if prove == nil {
+		if removeProven == nil {
 			return importer.ErrEpisodeDownloadUnproven
 		}
-		if err := prove(ctx); err != nil {
-			return err
-		}
+		return removeProven(ctx, remove)
 	}
-	_ = client.RemoveItem(ctx, item.DownloadID, true)
+	_ = remove(ctx)
 	return nil
 }
 
 // keepObservedImport keeps a TV item without a stable generation imported
-// while the queue keeps observing it, so it is not re-imported every poll.
-// It is display state only: it never becomes downloadComplete.
-func (d *downloadCompletionDecision) keepObservedImport(td domain.TrackedDownload) {
-	if d.key.mediaType == domain.MediaTypeSeries && d.key.itemTimestamp.IsZero() &&
-		!d.state.imported() && td.State == domain.TrackedDownloadStateImported {
-		d.state = downloadImportedWithoutProof
+// while the queue observes the same completed item, so it is not re-imported
+// every poll. td still holds the observation from the import; any change to
+// the title, folder, size or raw added time means a different payload. It is
+// display state only: it never becomes downloadComplete.
+func (d *downloadCompletionDecision) keepObservedImport(td domain.TrackedDownload, item download.DownloadItem) {
+	if d.key.mediaType != domain.MediaTypeSeries || !d.key.itemTimestamp.IsZero() || d.state.imported() ||
+		td.State != domain.TrackedDownloadStateImported || item.Status != download.ItemStatusCompleted {
+		return
 	}
+	if td.Title != item.Title || td.OutputPath != item.OutputPath || (item.TotalSize > 0 && td.Size != item.TotalSize) {
+		return
+	}
+	if item.AddedAt != nil && !item.AddedAt.IsZero() && !td.AddedAt.Equal(item.AddedAt.UTC()) {
+		return
+	}
+	d.state = downloadImportedWithoutProof
 }
 
 func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload, now time.Time) {
@@ -397,7 +405,7 @@ func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload,
 }
 
 func syncTrackedDownloadForRefresh(td *domain.TrackedDownload, item download.DownloadItem, history []domain.HistoryEvent, completion downloadCompletionDecision, now time.Time) {
-	completion.keepObservedImport(*td)
+	completion.keepObservedImport(*td, item)
 	completion.reconcileTracked(td, now)
 	if completion.state.imported() {
 		return

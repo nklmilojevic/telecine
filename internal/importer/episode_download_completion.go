@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -47,7 +46,7 @@ func (k EpisodeDownloadKey) attemptParams() (sqlc.GetEpisodeImportAttemptParams,
 
 // EpisodeDownloadCompleted reports whether this exact download was recorded
 // complete. It is import evidence for display, not permission to remove data:
-// removal must call ProveEpisodeDownloadRemovable.
+// removal must go through RemoveProvenEpisodeDownload.
 func EpisodeDownloadCompleted(ctx context.Context, st *store.Store, key EpisodeDownloadKey) (bool, error) {
 	attempt, plan, err := loadEpisodeImportAttempt(ctx, st.ReadQueries(), key)
 	if errors.Is(err, ErrEpisodeDownloadUnproven) {
@@ -87,11 +86,13 @@ func (imp *Importer) CompleteEpisodeDownload(ctx context.Context, key EpisodeDow
 	})
 }
 
-// ProveEpisodeDownloadRemovable is the live check before client data is
-// deleted. A completed record is not enough: the installed videos must still
-// verify, no cleanup may be pending, the client must still report the folder
-// that was imported, and that folder may not hold a video the import never saw.
-func (imp *Importer) ProveEpisodeDownloadRemovable(ctx context.Context, key EpisodeDownloadKey, seriesDir, source string) error {
+// RemoveProvenEpisodeDownload is the only way TV client data is deleted. Under
+// the series lock it re-proves the completed record (installed videos, links,
+// no pending cleanup), checks that the client still reports the imported
+// folder and that every video left there is one the import recorded, and only
+// then calls remove. The lock is held through remove, so library writers that
+// take it cannot invalidate the proof before the client deletes the data.
+func (imp *Importer) RemoveProvenEpisodeDownload(ctx context.Context, key EpisodeDownloadKey, seriesDir, source string, remove func(context.Context) error) error {
 	unlock, err := LockSeries(ctx, imp.store, key.SeriesID)
 	if err != nil {
 		return err
@@ -115,13 +116,14 @@ func (imp *Importer) ProveEpisodeDownloadRemovable(ctx context.Context, key Epis
 	if err != nil {
 		return err
 	}
-	for _, path := range current {
-		// Recorded videos may be gone after a move; a new one was never imported.
-		if !slices.Contains(plan.Inventory, path) {
-			return fmt.Errorf("%w: %q appeared after the import", ErrEpisodeDownloadUnproven, path)
+	for path, stat := range current {
+		// Recorded videos may be gone after a move; any other video is one
+		// the import never saw.
+		if recorded, ok := plan.Inventory[path]; !ok || recorded != stat {
+			return fmt.Errorf("%w: %q was added or replaced after the import", ErrEpisodeDownloadUnproven, path)
 		}
 	}
-	return nil
+	return remove(ctx)
 }
 
 func loadEpisodeImportAttempt(ctx context.Context, q *sqlc.Queries, key EpisodeDownloadKey) (sqlc.EpisodeImportAttempt, episodeImportPlan, error) {
@@ -146,7 +148,7 @@ func loadEpisodeImportAttempt(ctx context.Context, q *sqlc.Queries, key EpisodeD
 // coversDownload reports whether the plan was frozen from the grab for the
 // title the client still reports, with a recorded source inventory.
 func (plan episodeImportPlan) coversDownload(key EpisodeDownloadKey) bool {
-	return plan.Targets.provesWholeDownload() && len(plan.EpisodeIDs) > 0 && plan.Inventory != nil &&
+	return plan.Targets.provesWholeDownload() && len(plan.EpisodeIDs) > 0 && len(plan.Inventory) > 0 &&
 		plan.ClientTitle != "" && plan.ClientTitle == strings.TrimSpace(key.ClientTitle)
 }
 
@@ -202,9 +204,17 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 	return nil
 }
 
+// sourceVideoStat identifies a download-side video without hashing it. A
+// replacement at the same path gets a new file ID or modification time.
+type sourceVideoStat struct {
+	Size        int64  `json:"size"`
+	ModTimeUnix int64  `json:"modTimeUnix"`
+	SysID       string `json:"sysId,omitempty"`
+}
+
 // sourceVideoInventory lists every video file under root, which may itself be a file.
-func sourceVideoInventory(root string) ([]string, error) {
-	videos := []string{}
+func sourceVideoInventory(root string) (map[string]sourceVideoStat, error) {
+	videos := make(map[string]sourceVideoStat)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -212,14 +222,23 @@ func sourceVideoInventory(root string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if d.Type().IsRegular() && IsVideoFile(path) {
-			videos = append(videos, filepath.Clean(path))
+		if !d.Type().IsRegular() || !IsVideoFile(path) {
+			return nil
+		}
+		info, err := d.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		videos[filepath.Clean(path)] = sourceVideoStat{
+			Size: info.Size(), ModTimeUnix: info.ModTime().UTC().UnixNano(), SysID: statPathSysID(path, info),
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list videos in %q: %w", root, err)
 	}
-	slices.Sort(videos)
 	return videos, nil
 }

@@ -374,6 +374,25 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		assertKeptWarning(t, f.svc)
 	})
 
+	t.Run("download video replaced at its recorded path", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "replaced", &addedAt, false)
+		if res := poll(t, f, it); res.Imported != 1 {
+			t.Fatalf("first poll = %+v; want imported while seeding", res)
+		}
+		video := filepath.Join(it.OutputPath, "Severance.S01E01.1080p.WEB-DL.mkv")
+		if err := os.Remove(video); err != nil {
+			t.Fatal(err)
+		}
+		seedFakeVideoFile(t, video, "a different episode one", now.Add(-30*time.Second))
+		it.CanBeRemoved = true
+		poll(t, f, it)
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("download removed with a replaced video the import never saw: %v", removed)
+		}
+		assertKeptWarning(t, f.svc)
+	})
+
 	t.Run("video added to the download before removal", func(t *testing.T) {
 		f := setup(t)
 		it := item(f, "inventory", &addedAt, false)
@@ -401,6 +420,12 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		}
 		if queue := f.svc.ListTVQueue(); len(queue) != 1 || queue[0].State != domain.TrackedDownloadStateImported {
 			t.Fatalf("queue = %+v; want one imported item", queue)
+		}
+		// A different payload under the same ID is examined again, not carried as imported.
+		it.Title = "Severance.S01E01.REPACK.1080p.WEB-DL"
+		poll(t, f, it)
+		if marked := f.client.snapshotMarked(); len(marked) != 2 {
+			t.Fatalf("replacement under the same ID was not examined: marked = %v", marked)
 		}
 	})
 }

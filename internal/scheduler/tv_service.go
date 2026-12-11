@@ -1413,7 +1413,7 @@ func (s *Service) processPolledTVItem(
 	prevSnap := snapshotTrackedChange(td)
 
 	completionKey := completionKeyForItem(entry.cfg, item, domain.MediaTypeSeries, seriesID)
-	proveRemovable := func(ctx context.Context) error {
+	removeProven := func(ctx context.Context, remove func(context.Context) error) error {
 		series, ok := tvState.seriesByID[seriesID]
 		if !ok || imp == nil {
 			return importer.ErrEpisodeDownloadUnproven
@@ -1427,15 +1427,15 @@ func (s *Service) processPolledTVItem(
 		if err != nil {
 			return err
 		}
-		return imp.ProveEpisodeDownloadRemovable(ctx, completionKey.episodeDownload(item.Title), s.resolveTVSeriesDir(ctx, series, settings.tvNaming), source)
+		return imp.RemoveProvenEpisodeDownload(ctx, completionKey.episodeDownload(item.Title), s.resolveTVSeriesDir(ctx, series, settings.tvNaming), source, remove)
 	}
 	keepUnproven := func(td *domain.TrackedDownload, completion downloadCompletionDecision) {
-		if err := completion.removeCompletedItem(ctx, client, entry.cfg, item, proveRemovable); err != nil {
+		if err := completion.removeCompletedItem(ctx, client, entry.cfg, item, removeProven); err != nil {
 			td.Warn("Download kept in client", err.Error())
 		}
 	}
 	completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
-	completion.keepObservedImport(td)
+	completion.keepObservedImport(td, item)
 	completion.reconcileTracked(&td, now)
 	if merr != nil || completion.state.imported() {
 		if merr != nil {

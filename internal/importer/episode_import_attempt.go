@@ -18,14 +18,14 @@ import (
 
 // The importer records observations, not permission to remove client data.
 type episodeImportPlan struct {
-	SourceRoot  string             `json:"sourceRoot"`
-	Targets     episodeTargets     `json:"targets,omitempty"`
-	ClientTitle string             `json:"clientTitle,omitempty"`
-	Inventory   []string           `json:"inventory,omitempty"` // Every video under SourceRoot when planned.
-	EpisodeIDs  []int64            `json:"episodeIds"`
-	Videos      map[string][]int64 `json:"videos"`
-	Sidecars    []string           `json:"sidecars"`
-	Unmatched   []string           `json:"unmatched"`
+	SourceRoot  string                     `json:"sourceRoot"`
+	Targets     episodeTargets             `json:"targets,omitempty"`
+	ClientTitle string                     `json:"clientTitle,omitempty"`
+	Inventory   map[string]sourceVideoStat `json:"inventory,omitempty"` // Every video under SourceRoot when planned.
+	EpisodeIDs  []int64                    `json:"episodeIds"`
+	Videos      map[string][]int64         `json:"videos"`
+	Sidecars    []string                   `json:"sidecars"`
+	Unmatched   []string                   `json:"unmatched"`
 }
 
 // episodeTargets records where a plan's EpisodeIDs came from. Only the grab's

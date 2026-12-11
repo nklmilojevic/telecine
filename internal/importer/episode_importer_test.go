@@ -1313,32 +1313,83 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	assertCompleted(reused, false)
 	assertCompleted(renamed, false)
 
-	// Removal re-proves the record against the library and the download.
+	// Removal re-proves the record against the library and the download, and
+	// calls the client only when the proof holds.
 	source, _, err := importer.EnsureContainedInAny([]string{env.downloadDir}, packDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path, source); err != nil {
-		t.Fatalf("completed pack is not removable: %v", err)
+	removals := 0
+	removeWith := func(folder string) error {
+		return imp.RemoveProvenEpisodeDownload(ctx, download, env.series.Path, folder, func(context.Context) error {
+			removals++
+			return nil
+		})
 	}
-	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path, filepath.Dir(source)); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
-		t.Fatalf("a different client folder was removable: %v", err)
+	expectKept := func(folder string, want error, why string) {
+		t.Helper()
+		before := removals
+		if err := removeWith(folder); !errors.Is(err, want) || removals != before {
+			t.Fatalf("%s: err = %v, removals = %d", why, err, removals-before)
+		}
 	}
+	// The client call runs inside the series lock, so library writers that
+	// take it cannot change the proven files before the data is deleted.
+	if err := imp.RemoveProvenEpisodeDownload(ctx, download, env.series.Path, source, func(ctx context.Context) error {
+		removals++
+		probe, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if unlock, err := importer.LockSeries(probe, env.store, env.series.ID); err == nil {
+			unlock()
+			return errors.New("series lock was released before the client call")
+		}
+		return nil
+	}); err != nil || removals != 1 {
+		t.Fatalf("completed pack was not removed: err = %v, removals = %d", err, removals)
+	}
+	expectKept(filepath.Dir(source), importer.ErrEpisodeDownloadUnproven, "a different client folder")
+
 	extra := filepath.Join(packDir, "Severance.S01E04.1080p.WEB-DL.x264-GRP.mkv")
 	if err := os.WriteFile(extra, []byte("arrived after import"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path, source); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
-		t.Fatalf("a video added after the import was removable: %v", err)
-	}
+	expectKept(source, importer.ErrEpisodeDownloadUnproven, "a video added after the import")
 	if err := os.Remove(extra); err != nil {
 		t.Fatal(err)
 	}
+
+	// A different video at a recorded source path is not the one imported.
+	sourceBytes, err := os.ReadFile(ep3Src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(ep3Src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ep3Src); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ep3Src, sourceBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ep3Src, info.ModTime(), info.ModTime().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	expectKept(source, importer.ErrEpisodeDownloadUnproven, "a source video replaced at its recorded path")
+	if err := os.Chtimes(ep3Src, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := os.WriteFile(ep3File.Path, append(slices.Clone(original), 0), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path, source); !errors.Is(err, importer.ErrEpisodeVideoChanged) {
-		t.Fatalf("a replaced library video was removable: %v", err)
+	expectKept(source, importer.ErrEpisodeVideoChanged, "a replaced library video")
+	if err := os.WriteFile(ep3File.Path, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ep3File.Path, modTime, modTime); err != nil {
+		t.Fatal(err)
 	}
 }
 
