@@ -128,7 +128,7 @@ The existing logic in `transfer.go` (`copyAtomic`, `syncDir`, backup naming), `p
 
 `fsjournal` takes an `FS` interface for its syscalls. Production uses the real one; the crash harness uses a faulting one. `TransferHooks` in `transfer.go` is the existing seed for this and is replaced by it.
 
-Concurrency model stays as it is: one serving process per database (`lockServingDatabase`), per-movie and per-series in-process locks (`importer/locks.go`). The lock table moves into `fsjournal`, and opening a group acquires the lock.
+Concurrency model stays as it is: one serving process per database (`lockServingDatabase`) and per-movie and per-series in-process locks. The one lock table is `fsjournal.LockMedia`; callers take the lock and pass it, already held, to `Journal.Begin`.
 
 ### Scheduler shape after the change
 

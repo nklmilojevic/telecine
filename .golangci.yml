@@ -19,8 +19,10 @@ linters:
     - forbidigo
   settings:
     forbidigo:
+      analyze-types: true
       forbid:
         - pattern: ^fsjournal\.WaitForContention$
+          pkg: ^github\.com/nklmilojevic/telecine/internal/fsjournal$
           msg: test-only lock hook; production code must not wait for contention
     gocritic:
       disabled-checks:

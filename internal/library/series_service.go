@@ -674,6 +674,9 @@ func (s *SeriesService) Delete(ctx context.Context, id int64, deleteFiles bool) 
 	if err := s.ensureStore(); err != nil {
 		return err
 	}
+	if id <= 0 {
+		return ErrSeriesNotFound
+	}
 	// Hold the series lock so a TV download removal proven against these
 	// files cannot run between that proof and this deletion.
 	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(id))
