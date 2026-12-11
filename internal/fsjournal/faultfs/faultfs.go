@@ -240,6 +240,52 @@ type entry struct {
 	path   string
 	name   string
 	n      *node // nil when absent
+	// detached is set when parent was unlinked: nothing can be created in it.
+	detached bool
+}
+
+// pathOf returns where n is linked in the tree now.
+func (f *FS) pathOf(n *node) (string, bool) {
+	if n == f.root {
+		return "/", true
+	}
+	var walk func(prefix string, d *node) (string, bool)
+	walk = func(prefix string, d *node) (string, bool) {
+		for name, c := range d.entries {
+			p := prefix + "/" + name
+			if c == n {
+				return p, true
+			}
+			if c.dir {
+				if found, ok := walk(p, c); ok {
+					return found, true
+				}
+			}
+		}
+		return "", false
+	}
+	return walk("", f.root)
+}
+
+// within reports whether n is d or a directory below it.
+func within(n, d *node) bool {
+	if n == d {
+		return true
+	}
+	for _, c := range d.entries {
+		if c.dir && within(n, c) {
+			return true
+		}
+	}
+	return false
+}
+
+// creatable fails when e's directory was unlinked.
+func (e entry) creatable(op string) error {
+	if e.detached {
+		return pathErr(op, e.path, syscall.ENOENT)
+	}
+	return nil
 }
 
 // lookup resolves path to its entry.
@@ -300,6 +346,9 @@ func (f *FS) open(e entry) (fsjournal.File, error) {
 }
 
 func (f *FS) createExcl(e entry, perm fs.FileMode) (fsjournal.File, error) {
+	if err := e.creatable("open"); err != nil {
+		return nil, err
+	}
 	if e.n != nil {
 		return nil, pathErr("open", e.path, syscall.EEXIST)
 	}
@@ -311,6 +360,9 @@ func (f *FS) createExcl(e entry, perm fs.FileMode) (fsjournal.File, error) {
 }
 
 func (f *FS) mkdir(e entry, perm fs.FileMode) error {
+	if err := e.creatable("mkdir"); err != nil {
+		return err
+	}
 	if e.n != nil {
 		return pathErr("mkdir", e.path, syscall.EEXIST)
 	}
@@ -319,12 +371,23 @@ func (f *FS) mkdir(e entry, perm fs.FileMode) error {
 	return nil
 }
 
-func (f *FS) link(from, to entry) error {
-	if err := from.must("link"); err != nil {
+// linkable checks a link's source.
+func (e entry) linkable() error {
+	if err := e.must("link"); err != nil {
 		return err
 	}
-	if from.n.dir {
-		return pathErr("link", from.path, syscall.EPERM)
+	if e.n.dir {
+		return pathErr("link", e.path, syscall.EPERM)
+	}
+	return nil
+}
+
+func (f *FS) link(from, to entry) error {
+	if err := from.linkable(); err != nil {
+		return err
+	}
+	if err := to.creatable("link"); err != nil {
+		return err
 	}
 	if to.n != nil {
 		return pathErr("link", to.path, syscall.EEXIST)
@@ -347,14 +410,29 @@ func (f *FS) rename(from, to entry, noReplace bool) error {
 	if from.parent == nil {
 		return pathErr("rename", from.path, syscall.EBUSY)
 	}
-	if from.n.dir && strings.HasPrefix(to.path, from.path+"/") {
-		return pathErr("rename", to.path, syscall.EINVAL)
-	}
 	if to.parent == nil {
 		return pathErr("rename", to.path, syscall.EBUSY)
 	}
-	if to.n != nil && (noReplace || to.n.dir || from.n.dir) {
-		return pathErr("rename", to.path, syscall.EEXIST)
+	if from.n.dir && within(to.parent, from.n) {
+		return pathErr("rename", to.path, syscall.EINVAL)
+	}
+	if err := to.creatable("rename"); err != nil {
+		return err
+	}
+	if to.n != nil {
+		switch {
+		case noReplace:
+			return pathErr("rename", to.path, syscall.EEXIST)
+		case to.n == from.n:
+			// Two names of one inode: a rename between them changes nothing.
+			return nil
+		case to.n.dir && !from.n.dir:
+			return pathErr("rename", to.path, syscall.EISDIR)
+		case !to.n.dir && from.n.dir:
+			return pathErr("rename", to.path, syscall.ENOTDIR)
+		case to.n.dir && len(to.n.entries) > 0:
+			return pathErr("rename", to.path, syscall.ENOTEMPTY)
+		}
 	}
 	if from.n.dev != f.deviceOf(to.path) {
 		return pathErr("rename", to.path, syscall.EXDEV)
@@ -474,6 +552,9 @@ func (f *FS) Link(oldname, newname string) error {
 	if err != nil {
 		return err
 	}
+	if err := from.linkable(); err != nil {
+		return err
+	}
 	to, err := f.lookup("link", newname)
 	if err != nil {
 		return err
@@ -486,6 +567,9 @@ func (f *FS) renamePath(oldpath, newpath string, noReplace bool) error {
 	defer f.mu.Unlock()
 	if err := f.step(); err != nil {
 		return err
+	}
+	if noReplace && f.NoRenameNoReplace {
+		return errors.ErrUnsupported
 	}
 	from, err := f.lookup("rename", oldpath)
 	if err != nil {
@@ -561,14 +645,30 @@ func (f *FS) OpenDir(root, rel string) (fsjournal.Dir, error) {
 	if err := f.alive(); err != nil {
 		return nil, err
 	}
-	e, err := f.existing("open", filepath.Join(root, rel))
+	e, err := f.existing("open", root)
 	if err != nil {
 		return nil, err
 	}
-	if !e.n.dir {
-		return nil, pathErr("open", e.path, syscall.ENOTDIR)
+	n, path := e.n, e.path
+	if rel = filepath.Clean(rel); rel != "." {
+		for _, part := range strings.Split(rel, "/") {
+			if part == "" || part == ".." {
+				return nil, pathErr("open", filepath.Join(root, rel), syscall.EINVAL)
+			}
+			if !n.dir {
+				return nil, pathErr("open", path, syscall.ENOTDIR)
+			}
+			next, ok := n.entries[part]
+			if !ok {
+				return nil, pathErr("open", filepath.Join(path, part), syscall.ENOENT)
+			}
+			n, path = next, filepath.Join(path, part)
+		}
 	}
-	return &dir{fs: f, n: e.n, path: e.path, gen: f.gen}, nil
+	if !n.dir {
+		return nil, pathErr("open", path, syscall.ENOTDIR)
+	}
+	return &dir{fs: f, n: n, path: path, gen: f.gen}, nil
 }
 
 // dir is an open directory. Like a real descriptor it keeps naming the same
@@ -606,7 +706,13 @@ func (d *dir) child(op, name string) (entry, error) {
 	if name == "" || name == ".." || strings.Contains(name, "/") {
 		return entry{}, pathErr(op, filepath.Join(d.path, name), syscall.EINVAL)
 	}
-	return entry{parent: d.n, path: filepath.Join(d.path, name), name: name, n: d.n.entries[name]}, nil
+	// Devices and errors follow where the directory is now, not the name
+	// it was opened by.
+	cur, linked := d.fs.pathOf(d.n)
+	if !linked {
+		cur = d.path
+	}
+	return entry{parent: d.n, path: filepath.Join(cur, name), name: name, n: d.n.entries[name], detached: !linked}, nil
 }
 
 func (d *dir) other(op string, newDir fsjournal.Dir, name string) (entry, error) {
@@ -759,8 +865,8 @@ func (d *dir) Sync() error {
 func (d *dir) Close() error {
 	d.fs.mu.Lock()
 	defer d.fs.mu.Unlock()
-	if d.closed {
-		return pathErr("close", d.path, fs.ErrClosed)
+	if err := d.usable("close"); err != nil {
+		return err
 	}
 	d.closed = true
 	return nil
