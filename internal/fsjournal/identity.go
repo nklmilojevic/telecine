@@ -152,9 +152,17 @@ func captureIdentity(ctx context.Context, fsys pathFS, path string) (Identity, f
 	return id, info, nil
 }
 
+type sysIDer interface {
+	SysID(info fs.FileInfo) string
+}
+
+// Describes reports whether info, from an lstat on the real filesystem, is
+// the file id was captured from: the same inode, size and modification time.
+func (id Identity) Describes(info fs.FileInfo) bool { return id.statMatches(OS{}, info) }
+
 // statMatches reports whether info is the file id was captured from, by
 // inode, size and modification time, without reading it.
-func (id Identity) statMatches(fsys pathFS, info fs.FileInfo) bool {
+func (id Identity) statMatches(fsys sysIDer, info fs.FileInfo) bool {
 	return info != nil && info.Mode().IsRegular() && id.sameInode(fsys, info) &&
 		info.Size() == id.Size && info.ModTime().UTC().UnixNano() == id.ModTimeUnix
 }
@@ -224,6 +232,6 @@ func (id Identity) checkDigest(path string) error {
 }
 
 // sameInode reports whether info is the inode id was captured from.
-func (id Identity) sameInode(fsys pathFS, info fs.FileInfo) bool {
+func (id Identity) sameInode(fsys sysIDer, info fs.FileInfo) bool {
 	return info != nil && id.SysID != "" && fsys.SysID(info) == id.SysID
 }

@@ -1,0 +1,175 @@
+package fsjournal
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// LegacyOp is one removal that cleanup code from before the journal
+// recorded as committed and may not have finished.
+type LegacyOp struct {
+	// Kind is KindRetire, KindRemoveSource or KindRemove.
+	Kind Kind
+	Src  string
+	// Dst is the keeper; empty for KindRemove.
+	Dst string
+	// Hold is where that code parked the file before removing it. Empty
+	// picks the journal's own hold.
+	Hold      string
+	RecycleTo string
+	SrcID     Identity
+	DstID     Identity
+	// Refuse, when set, records the op as aborted for this reason: its file
+	// is kept and reported.
+	Refuse string
+}
+
+// Adopt records ops as one committed group of media, in the same durable
+// transaction as forget, which deletes the legacy record they came from, so
+// adopting is done exactly once. The next recovery finishes the group. roots
+// are recorded with the group as the directories it may change, in addition
+// to the journal's own; every path must be under one of them. Refused ops
+// are recorded as aborted and reported as problems.
+func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []LegacyOp, forget func(q *sqlc.Queries) error) (Report, error) {
+	if err := media.validate(); err != nil {
+		return Report{}, err
+	}
+	jr := j.including(roots)
+	var report Report
+	group := newGroupID()
+	var used []string
+	for _, lo := range ops {
+		if !lo.Kind.held() {
+			return Report{}, fmt.Errorf("cannot adopt a %s op", lo.Kind)
+		}
+		for _, p := range []string{lo.Src, lo.Dst, lo.Hold, lo.RecycleTo} {
+			if p == "" {
+				continue
+			}
+			if !filepath.IsAbs(p) {
+				return Report{}, fmt.Errorf("%s op path %q is not absolute", lo.Kind, p)
+			}
+			base, err := jr.rootOf(p)
+			if err != nil {
+				return Report{}, err
+			}
+			if !slices.Contains(used, base) {
+				used = append(used, base)
+			}
+		}
+	}
+	slices.Sort(used)
+	rawRoots, err := json.Marshal(used)
+	if err != nil {
+		return Report{}, err
+	}
+	now := j.now()
+	err = j.withTx(ctx, func(q *sqlc.Queries) error {
+		var refused []int64
+		for i, lo := range ops {
+			seq := int64(i + 1)
+			hold := lo.Hold
+			if hold == "" {
+				hold = holdPathFor(group, seq, lo.Src)
+			}
+			row, err := q.InsertFileOp(ctx, sqlc.InsertFileOpParams{
+				GroupID:     group,
+				Seq:         seq,
+				MediaType:   string(media.Type),
+				MediaID:     media.ID,
+				Kind:        string(lo.Kind),
+				Src:         filepath.Clean(lo.Src),
+				Dst:         cleanOrEmpty(lo.Dst),
+				HoldPath:    filepath.Clean(hold),
+				RecycleTo:   cleanOrEmpty(lo.RecycleTo),
+				Roots:       string(rawRoots),
+				SrcIdentity: lo.SrcID.encode(),
+				DstIdentity: lo.DstID.encode(),
+				CreatedAt:   now,
+			})
+			if err != nil {
+				return fmt.Errorf("record adopted %s op: %w", lo.Kind, err)
+			}
+			if lo.Refuse != "" {
+				refused = append(refused, row.ID)
+				report.Problems = append(report.Problems, Problem{GroupID: group, Seq: seq, Kind: lo.Kind, Path: lo.Src, Reason: lo.Refuse})
+			}
+		}
+		if len(ops) > 0 {
+			if _, err := q.CommitFileOpGroup(ctx, group); err != nil {
+				return err
+			}
+		}
+		finished := sql.NullString{String: now, Valid: true}
+		for _, id := range refused {
+			if _, err := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: id}); err != nil {
+				return err
+			}
+		}
+		if forget != nil {
+			return forget(q)
+		}
+		return nil
+	})
+	if err != nil {
+		return Report{}, err
+	}
+	return report, nil
+}
+
+func cleanOrEmpty(p string) string {
+	if p == "" {
+		return ""
+	}
+	return filepath.Clean(p)
+}
+
+// HasOpenOps reports whether media has a group that has not finished: one
+// that will be rolled back, or one whose removals are still to run.
+func HasOpenOps(ctx context.Context, q *sqlc.Queries, media Media) (bool, error) {
+	n, err := q.CountOpenFileOpsForMedia(ctx, sqlc.CountOpenFileOpsForMediaParams{MediaType: string(media.Type), MediaID: media.ID})
+	return n > 0, err
+}
+
+// ImportedSource is a file a committed group of media placed.
+type ImportedSource struct {
+	Src   string
+	Dst   string
+	SrcID Identity
+	// Removed is set when the same group removed the source after placing
+	// it, as a move does.
+	Removed bool
+}
+
+// ImportedSources lists the sources committed groups of media placed.
+func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]ImportedSource, error) {
+	rows, err := q.ListCommittedFileOpsForMedia(ctx, sqlc.ListCommittedFileOpsForMediaParams{MediaType: string(media.Type), MediaID: media.ID})
+	if err != nil {
+		return nil, err
+	}
+	removed := make(map[[2]string]bool)
+	for _, row := range rows {
+		if Kind(row.Kind) == KindRemoveSource && row.Status == string(statusDone) {
+			removed[[2]string{row.GroupID, row.Src}] = true
+		}
+	}
+	var out []ImportedSource
+	for _, row := range rows {
+		if Kind(row.Kind) != KindPlace {
+			continue
+		}
+		id, err := decodeIdentity(row.SrcIdentity)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
+		}
+		out = append(out, ImportedSource{Src: row.Src, Dst: row.Dst, SrcID: id, Removed: removed[[2]string{row.GroupID, row.Src}]})
+	}
+	return out, nil
+}
