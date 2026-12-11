@@ -1,7 +1,5 @@
-// Package fsjournal is the only place that creates, renames, links, copies or
-// removes files under a library root, a download root or the recycle bin.
-// Every change runs as a journaled group recorded in the file_ops table, so a
-// crash at any point is either rolled back or rolled forward by Recover.
+// Package fsjournal provides the filesystem primitives and the syscall
+// interface for the file operation journal.
 package fsjournal
 
 import (

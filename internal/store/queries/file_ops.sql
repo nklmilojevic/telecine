@@ -25,6 +25,10 @@ WHERE group_id = ? AND status = 'intent';
 -- name: SetFileOpDstIdentity :exec
 UPDATE file_ops SET dst_identity = ? WHERE id = ?;
 
--- name: FinishFileOp :exec
-UPDATE file_ops SET status = ?, finished_at = ?
+-- name: MarkFileOpDone :execrows
+UPDATE file_ops SET status = 'done', finished_at = ?
+WHERE id = ? AND status IN ('intent', 'applied');
+
+-- name: AbortFileOp :execrows
+UPDATE file_ops SET status = 'aborted', finished_at = ?
 WHERE id = ? AND status IN ('intent', 'applied');

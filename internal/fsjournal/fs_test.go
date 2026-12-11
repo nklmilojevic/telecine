@@ -90,9 +90,16 @@ func TestIdentityMatchesOnlyTheCapturedFile(t *testing.T) {
 		t.Fatal("a different inode matched the identity")
 	}
 
+	before := lstat(t, a)
 	writeOS(t, a, "CONTENT")
-	if ok, _ := id.MatchesFile(ctx, osfs, a, lstat(t, a)); ok {
-		t.Fatal("rewritten file still matches")
+	if err := os.Chtimes(a, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if after := lstat(t, a); !os.SameFile(before, after) || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("rewrite did not keep inode, size and mtime")
+	}
+	if ok, err := id.MatchesFile(ctx, osfs, a, lstat(t, a)); ok || err != nil {
+		t.Fatalf("same-size rewrite with the original mtime matched: %v %v", ok, err)
 	}
 	if ok, _ := id.SameContent(ctx, osfs, a, lstat(t, a)); ok {
 		t.Fatal("rewritten file has the same content")
@@ -153,7 +160,10 @@ func TestCopyAtomicPublishesWithoutReplacing(t *testing.T) {
 	if _, err := fsjournal.CopyAtomic(ctx, osfs, src, fresh, stale, nil); err == nil {
 		t.Fatal("copy of a changed source succeeded")
 	}
-	entries, _ := os.ReadDir(root)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), fsjournal.TempFileSuffix) || e.Name() == "fresh.mkv" {
 			t.Fatalf("left %q behind", e.Name())
@@ -166,17 +176,21 @@ func TestRealRenameNoReplaceRefusesExistingTarget(t *testing.T) {
 	a, b, c := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "c")
 	writeOS(t, a, "a")
 	writeOS(t, b, "b")
-	if err := (fsjournal.OS{}).RenameNoReplace(a, b); !errors.Is(err, fs.ErrExist) {
-		t.Fatalf("rename = %v, want fs.ErrExist", err)
+	err := (fsjournal.OS{}).RenameNoReplace(a, c)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("this filesystem has no no-replace rename; the link fallback covers it")
 	}
-	if readOS(t, a) != "a" || readOS(t, b) != "b" {
-		t.Fatal("refused rename changed a file")
-	}
-	if err := (fsjournal.OS{}).RenameNoReplace(a, c); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
 	if readOS(t, c) != "a" {
 		t.Fatal("rename lost content")
+	}
+	if err := (fsjournal.OS{}).RenameNoReplace(c, b); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("rename = %v, want fs.ErrExist", err)
+	}
+	if readOS(t, c) != "a" || readOS(t, b) != "b" {
+		t.Fatal("refused rename changed a file")
 	}
 }
 

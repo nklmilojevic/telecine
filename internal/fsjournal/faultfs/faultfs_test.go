@@ -61,26 +61,109 @@ func TestCrashDropsUnsyncedFileData(t *testing.T) {
 }
 
 func TestRenameIsDurableOnceEitherDirectoryIsSynced(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sync string
+		want string
+	}{
+		{"source synced", "/a", "/b/x"},
+		{"destination synced", "/b", "/b/x"},
+		{"nothing synced", "", "/a/x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := faultfs.New()
+			f.WriteFile("/a/x", []byte("x"))
+			f.WriteFile("/b/.keep", nil)
+			if err := f.RenameNoReplace("/a/x", "/b/x"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.sync != "" {
+				if err := f.SyncDir(tc.sync); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.Crash()
+			for _, p := range []string{"/a/x", "/b/x"} {
+				if has(f, p) != (p == tc.want) {
+					t.Fatalf("after crash %s exists=%v, want only %s: %v", p, has(f, p), tc.want, f.Tree())
+				}
+			}
+		})
+	}
+}
+
+func TestSyncingTheLastHopOfTwoRenamesKeepsOnlyTheFinalName(t *testing.T) {
 	f := faultfs.New()
-	f.WriteFile("/a/x", []byte("x"))
+	f.WriteFile("/a/x/file", []byte("x"))
 	f.WriteFile("/b/.keep", nil)
+	f.WriteFile("/c/.keep", nil)
 	if err := f.RenameNoReplace("/a/x", "/b/x"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.SyncDir("/b"); err != nil {
+	if err := f.RenameNoReplace("/b/x", "/c/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/c"); err != nil {
 		t.Fatal(err)
 	}
 	f.Crash()
-	if has(f, "/a/x") || !has(f, "/b/x") {
+	if has(f, "/a/x") || has(f, "/b/x") || !has(f, "/c/x/file") {
 		t.Fatalf("tree after crash = %v", f.Tree())
 	}
+}
 
-	if err := f.RenameNoReplace("/b/x", "/a/x"); err != nil {
+func TestRenameRefusesRootAndMovesIntoItsOwnSubtree(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/b/file", []byte("x"))
+	before := f.Tree()
+	if err := f.RenameNoReplace("/", "/z"); err == nil {
+		t.Fatal("renamed the root")
+	}
+	if err := f.RenameNoReplace("/a", "/a/c"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("rename into own subtree = %v", err)
+	}
+	if err := f.RenameNoReplace("/a", "/a/b/c"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("rename into own descendant = %v", err)
+	}
+	if after := f.Tree(); len(after) != len(before) || !has(f, "/a/b/file") {
+		t.Fatalf("refused renames changed the tree: %v", after)
+	}
+}
+
+func TestClosedAndPreCrashHandlesAreUnusable(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	w, err := f.CreateExcl("/d/f", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/d"); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	if err := w.Sync(); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("sync of a closed handle = %v", err)
+	}
+	if _, err := w.Stat(); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("stat of a closed handle = %v", err)
+	}
+	r, err := f.Open("/d/f")
+	if err != nil {
 		t.Fatal(err)
 	}
 	f.Crash()
-	if has(f, "/a/x") || !has(f, "/b/x") {
-		t.Fatalf("unsynced rename survived: %v", f.Tree())
+	if _, err := r.Read(make([]byte, 4)); err == nil {
+		t.Fatal("a handle opened before the crash still reads")
+	}
+	fresh, err := f.Open("/d/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := fresh.Read(make([]byte, 4)); n != 0 {
+		t.Fatalf("unsynced bytes survived: read %d", n)
 	}
 }
 

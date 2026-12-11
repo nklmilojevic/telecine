@@ -10,6 +10,24 @@ import (
 	"database/sql"
 )
 
+const abortFileOp = `-- name: AbortFileOp :execrows
+UPDATE file_ops SET status = 'aborted', finished_at = ?
+WHERE id = ? AND status IN ('intent', 'applied')
+`
+
+type AbortFileOpParams struct {
+	FinishedAt sql.NullString `json:"finished_at"`
+	ID         int64          `json:"id"`
+}
+
+func (q *Queries) AbortFileOp(ctx context.Context, arg AbortFileOpParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, abortFileOp, arg.FinishedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const commitFileOpGroup = `-- name: CommitFileOpGroup :execrows
 UPDATE file_ops SET status = 'applied'
 WHERE group_id = ? AND status = 'intent'
@@ -21,22 +39,6 @@ func (q *Queries) CommitFileOpGroup(ctx context.Context, groupID string) (int64,
 		return 0, err
 	}
 	return result.RowsAffected()
-}
-
-const finishFileOp = `-- name: FinishFileOp :exec
-UPDATE file_ops SET status = ?, finished_at = ?
-WHERE id = ? AND status IN ('intent', 'applied')
-`
-
-type FinishFileOpParams struct {
-	Status     string         `json:"status"`
-	FinishedAt sql.NullString `json:"finished_at"`
-	ID         int64          `json:"id"`
-}
-
-func (q *Queries) FinishFileOp(ctx context.Context, arg FinishFileOpParams) error {
-	_, err := q.db.ExecContext(ctx, finishFileOp, arg.Status, arg.FinishedAt, arg.ID)
-	return err
 }
 
 const insertFileOp = `-- name: InsertFileOp :one
@@ -234,6 +236,24 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 		return nil, err
 	}
 	return items, nil
+}
+
+const markFileOpDone = `-- name: MarkFileOpDone :execrows
+UPDATE file_ops SET status = 'done', finished_at = ?
+WHERE id = ? AND status IN ('intent', 'applied')
+`
+
+type MarkFileOpDoneParams struct {
+	FinishedAt sql.NullString `json:"finished_at"`
+	ID         int64          `json:"id"`
+}
+
+func (q *Queries) MarkFileOpDone(ctx context.Context, arg MarkFileOpDoneParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markFileOpDone, arg.FinishedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const setFileOpDstIdentity = `-- name: SetFileOpDstIdentity :exec
