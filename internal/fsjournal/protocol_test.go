@@ -55,25 +55,62 @@ func (f *failOnce) hit(op, path string) error {
 	return nil
 }
 
-func (f *failOnce) Remove(name string) error {
-	if err := f.hit("remove", name); err != nil {
-		return err
+func (f *failOnce) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	d, err := f.FS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
 	}
-	return f.FS.Remove(name)
+	return &failOnceDir{Dir: d, f: f}, nil
 }
 
-func (f *failOnce) RenameNoReplace(oldpath, newpath string) error {
-	if err := f.hit("rename", oldpath); err != nil {
-		return err
-	}
-	return f.FS.RenameNoReplace(oldpath, newpath)
+// failOnceDir lets failOnce fail calls made through a directory handle.
+type failOnceDir struct {
+	fsjournal.Dir
+	f *failOnce
 }
 
-func (f *failOnce) SyncDir(name string) error {
-	if err := f.hit("syncdir", name); err != nil {
+func unwrap(d fsjournal.Dir) fsjournal.Dir {
+	if w, ok := d.(*failOnceDir); ok {
+		return w.Dir
+	}
+	return d
+}
+
+func (d *failOnceDir) OpenDir(name string) (fsjournal.Dir, error) {
+	next, err := d.Dir.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return &failOnceDir{Dir: next, f: d.f}, nil
+}
+
+func (d *failOnceDir) Remove(name string) error {
+	if err := d.f.hit("remove", filepath.Join(d.Name(), name)); err != nil {
 		return err
 	}
-	return f.FS.SyncDir(name)
+	return d.Dir.Remove(name)
+}
+
+func (d *failOnceDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
+	if err := d.f.hit("rename", filepath.Join(d.Name(), oldName)); err != nil {
+		return err
+	}
+	return d.Dir.RenameNoReplace(oldName, unwrap(newDir), newName)
+}
+
+func (d *failOnceDir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Rename(oldName, unwrap(newDir), newName)
+}
+
+func (d *failOnceDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Link(oldName, unwrap(newDir), newName)
+}
+
+func (d *failOnceDir) Sync() error {
+	if err := d.f.hit("syncdir", d.Name()); err != nil {
+		return err
+	}
+	return d.Dir.Sync()
 }
 
 type faultEnv struct {
@@ -97,7 +134,7 @@ func newFaultEnv(t *testing.T) *faultEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(lock.Unlock)
-	return &faultEnv{t: t, st: st, ffs: ffs, fs: f, j: fsjournal.New(st, f), lock: lock}
+	return &faultEnv{t: t, st: st, ffs: ffs, fs: f, j: fsjournal.New(st, f, fsjournal.WithRoots("/library", "/downloads")), lock: lock}
 }
 
 func (e *faultEnv) begin() *fsjournal.Group {
@@ -336,7 +373,7 @@ func TestDeletionWhoseCleanupFailsStaysPendingUntilRecovered(t *testing.T) {
 	}
 	_, _ = g.Close(ctx)
 	e.lock.Unlock()
-	report, err := e.j.Recover(ctx, nil)
+	report, err := e.j.Recover(ctx)
 	if err != nil || len(report.Problems) != 0 {
 		t.Fatalf("recover: %v %+v", err, report.Problems)
 	}
@@ -369,7 +406,7 @@ func TestRollbackWhoseRestoreFailsStaysPendingUntilRecovered(t *testing.T) {
 		t.Fatalf("after a failed restore ops = %s", got)
 	}
 	e.lock.Unlock()
-	report, err := e.j.Recover(ctx, nil)
+	report, err := e.j.Recover(ctx)
 	if err != nil || len(report.Problems) != 0 {
 		t.Fatalf("recover: %v %+v", err, report.Problems)
 	}
@@ -461,7 +498,7 @@ func TestSweptTempFilesStayGoneAfterACrash(t *testing.T) {
 	e := newFaultEnv(t)
 	e.ffs.WriteFile("/downloads/movie.mkv"+fsjournal.TempFileSuffix, []byte("partial"))
 	e.lock.Unlock()
-	report, err := e.j.Recover(context.Background(), []string{"/downloads"})
+	report, err := e.j.Recover(context.Background())
 	if err != nil || len(report.RemovedTemp) != 1 {
 		t.Fatalf("recover: %v %+v", err, report)
 	}
@@ -530,7 +567,7 @@ func TestCopyRollbackKeepsAForeignHardLinkOfTheSource(t *testing.T) {
 				}
 			} else {
 				e.lock.Unlock()
-				if _, err := e.j.Recover(ctx, nil); err != nil {
+				if _, err := e.j.Recover(ctx); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -620,7 +657,7 @@ func TestRecoverFailsWhileAGroupStaysPendingButFinishesTheOthers(t *testing.T) {
 	_, _ = other.Close(ctx)
 	lock2.Unlock()
 
-	report, err := e.j.Recover(ctx, []string{"/downloads"})
+	report, err := e.j.Recover(ctx)
 	if !errors.Is(err, fsjournal.ErrPending) {
 		t.Fatalf("recover = %v, want ErrPending so serving does not start", err)
 	}
@@ -698,7 +735,7 @@ func TestRetriedRollbackMakesTheRemovalDurable(t *testing.T) {
 		t.Fatalf("close = %v, want ErrPending", err)
 	}
 	e.lock.Unlock()
-	if _, err := e.j.Recover(ctx, nil); err != nil {
+	if _, err := e.j.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
 	e.ffs.Crash()
@@ -749,7 +786,7 @@ func TestRetriedFallbackRenameRollbackKeepsTheRestoredName(t *testing.T) {
 		t.Fatalf("close = %v, want ErrPending", err)
 	}
 	e.lock.Unlock()
-	if _, err := e.j.Recover(ctx, nil); err != nil {
+	if _, err := e.j.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
 	e.ffs.Crash()
@@ -767,7 +804,7 @@ func TestTempSweepSkipsHoldDirectories(t *testing.T) {
 	held := "/downloads/" + fsjournal.HoldDirPrefix + "0123456789abcdef/kept" + fsjournal.TempFileSuffix
 	e.ffs.WriteFile(held, []byte("kept by the journal"))
 	e.lock.Unlock()
-	if _, err := e.j.Recover(context.Background(), []string{"/downloads"}); err != nil {
+	if _, err := e.j.Recover(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if e.content(held) != sha("kept by the journal") {
@@ -826,7 +863,7 @@ func TestResumedApplyRefusesAPlacementEditedInPlace(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
 	f := &failOnce{FS: fsjournal.OS{}}
-	j := fsjournal.New(e.st, f)
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
 	src := e.write("downloads/movie.mkv", "release")
 	dst := e.path("library/M/M.mkv")
 	g, err := j.Begin(ctx, e.lock, 0)
@@ -894,7 +931,7 @@ func TestRecoverCountsOnlyGroupsItCloses(t *testing.T) {
 	e.fs.armAlways("remove", "/library/M/M.mkv")
 	_, _ = g.Close(ctx)
 	e.lock.Unlock()
-	report, err := e.j.Recover(ctx, nil)
+	report, err := e.j.Recover(ctx)
 	if !errors.Is(err, fsjournal.ErrPending) {
 		t.Fatalf("recover = %v", err)
 	}
@@ -950,7 +987,7 @@ func TestRetriedRenameRollbackMakesTheDestinationUnlinkDurable(t *testing.T) {
 		t.Fatalf("close = %v, want ErrPending", err)
 	}
 	e.lock.Unlock()
-	if _, err := e.j.Recover(ctx, nil); err != nil {
+	if _, err := e.j.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
 	e.ffs.Crash()
@@ -1190,7 +1227,7 @@ func TestACommittedUpgradeThatLostItsKeeperKeepsTheOldFileInItsHold(t *testing.T
 	problems := report.Problems
 	if errors.Is(err, fsjournal.ErrPending) {
 		e.lock.Unlock()
-		r, err := e.j.Recover(ctx, nil)
+		r, err := e.j.Recover(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1241,7 +1278,7 @@ func TestRollbackKeepsAnUnstashedDestinationThatIsAHardLinkOfTheRenameSource(t *
 					t.Fatalf("close = %v, want ErrPending", err)
 				}
 				e.lock.Unlock()
-				if _, err := e.j.Recover(ctx, nil); err != nil {
+				if _, err := e.j.Recover(ctx); err != nil {
 					t.Fatal(err)
 				}
 			} else if _, err := g.Close(ctx); err != nil {

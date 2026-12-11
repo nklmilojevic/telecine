@@ -58,9 +58,12 @@ const (
 )
 
 // Journal runs groups of file operations against one database and filesystem.
+// It acts only on paths under its roots and never through a symbolic link
+// below a root.
 type Journal struct {
 	st    *store.Store
-	fs    FS
+	fs    pathFS
+	roots []root
 	clock func() time.Time
 }
 
@@ -72,13 +75,27 @@ func WithClock(clock func() time.Time) Option {
 	return func(j *Journal) { j.clock = clock }
 }
 
+// WithRoots sets the directories the journal may change: library roots,
+// download directories and the recycle bin. Each root's own symbolic links
+// are resolved now; below a root none is followed.
+func WithRoots(roots ...string) Option {
+	return func(j *Journal) { j.roots = append(j.roots, resolveRoots(roots)...) }
+}
+
 // New returns a Journal over st and fsys.
 func New(st *store.Store, fsys FS, opts ...Option) *Journal {
-	j := &Journal{st: st, fs: fsys, clock: time.Now}
+	j := &Journal{st: st, clock: time.Now}
 	for _, opt := range opts {
 		opt(j)
 	}
+	j.fs = &rootedFS{fs: fsys, roots: j.roots}
 	return j
+}
+
+// rootOf returns the prefix of path that names the root containing it.
+func (j *Journal) rootOf(path string) (string, error) {
+	_, base, _, err := locate(j.roots, path)
+	return base, err
 }
 
 func (j *Journal) now() string {
@@ -261,6 +278,10 @@ func (g *Group) add(o *op) {
 			return
 		}
 		*p = filepath.Clean(*p)
+		if _, err := g.j.rootOf(*p); err != nil {
+			g.err = errors.Join(g.err, fmt.Errorf("%s op: %w", o.kind, err))
+			return
+		}
 	}
 	g.ops = append(g.ops, o)
 }
@@ -441,9 +462,11 @@ func (g *Group) validate(ctx context.Context) error {
 			return fmt.Errorf("%s op needs a source and a destination", o.kind)
 		}
 		if !o.kind.destructive() {
-			if _, ok, err := exists(fsys, o.dst); err != nil {
+			_, ok, err := exists(fsys, o.dst)
+			if err != nil {
 				return err
-			} else if ok && !stashed[o.dst] {
+			}
+			if ok && !stashed[o.dst] {
 				return fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 			}
 		}
@@ -515,7 +538,7 @@ func (g *Group) validate(ctx context.Context) error {
 }
 
 // sameDir reports whether two directory paths resolve to one directory.
-func sameDir(fsys FS, a, b string) (bool, error) {
+func sameDir(fsys pathFS, a, b string) (bool, error) {
 	ai, err := fsys.Lstat(a + string(filepath.Separator))
 	if err != nil {
 		return false, err

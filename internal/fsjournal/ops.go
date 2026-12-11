@@ -37,7 +37,7 @@ func pending(err error) error {
 	return fmt.Errorf("%w: %w", ErrPending, err)
 }
 
-func sameEntry(fsys FS, a, b fs.FileInfo) bool {
+func sameEntry(fsys pathFS, a, b fs.FileInfo) bool {
 	id := fsys.SysID(a)
 	return id != "" && id == fsys.SysID(b)
 }
@@ -46,7 +46,11 @@ func sameEntry(fsys FS, a, b fs.FileInfo) bool {
 // op whose result is already on disk is verified and its directories synced.
 func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, error) {
 	fsys := j.fs
-	if err := mkdirAllSynced(fsys, filepath.Dir(o.dst)); err != nil {
+	root, err := j.rootOf(o.dst)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := mkdirAllSynced(fsys, root, filepath.Dir(o.dst)); err != nil {
 		return Identity{}, err
 	}
 	dstInfo, atDst, err := exists(fsys, o.dst)
@@ -384,18 +388,23 @@ func (j *Journal) verifyKeeper(ctx context.Context, o *op) error {
 	}
 	// The group may not have created the keeper's directories, so every
 	// entry on its path is flushed.
-	return syncPath(j.fs, filepath.Dir(o.dst))
+	root, err := j.rootOf(o.dst)
+	if err != nil {
+		return err
+	}
+	return syncPath(j.fs, root, filepath.Dir(o.dst))
 }
 
-// syncPath flushes dir and each ancestor, creating nothing. Like
-// mkdirAllSynced, it passes an ancestor the service cannot read.
-func syncPath(fsys FS, dir string) error {
+// syncPath flushes dir and each ancestor up to its root, creating nothing.
+// Like mkdirAllSynced, it passes an ancestor the service cannot read. What
+// names the root is configuration, not the journal's.
+func syncPath(fsys pathFS, root, dir string) error {
 	dir = filepath.Clean(dir)
 	for d := dir; ; d = filepath.Dir(d) {
 		if err := fsys.SyncDir(d); err != nil && (d == dir || !errors.Is(err, fs.ErrPermission)) {
 			return fmt.Errorf("flush directory %q: %w", d, err)
 		}
-		if filepath.Dir(d) == d {
+		if d == root || filepath.Dir(d) == d {
 			return nil
 		}
 	}
@@ -508,7 +517,11 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			if err := syncFile(fsys, o.src, srcInfo); err != nil {
 				return err
 			}
-			if err := syncPath(fsys, filepath.Dir(o.src)); err != nil {
+			root, err := j.rootOf(o.src)
+			if err != nil {
+				return err
+			}
+			if err := syncPath(fsys, root, filepath.Dir(o.src)); err != nil {
 				return err
 			}
 		default:
@@ -672,7 +685,7 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 
 // syncTree flushes every regular file and directory under dir, children
 // before the directory that names them. Symlinks are not followed.
-func syncTree(ctx context.Context, fsys FS, dir string) error {
+func syncTree(ctx context.Context, fsys pathFS, dir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -701,7 +714,7 @@ func syncTree(ctx context.Context, fsys FS, dir string) error {
 }
 
 // syncDirs flushes each distinct directory in order.
-func syncDirs(fsys FS, dirs ...string) error {
+func syncDirs(fsys pathFS, dirs ...string) error {
 	seen := make(map[string]struct{}, len(dirs))
 	for _, d := range dirs {
 		d = filepath.Clean(d)
@@ -722,7 +735,7 @@ func isEXDEV(err error) bool {
 
 // syncFile flushes the data of the file at path, which must still be the
 // file described by info.
-func syncFile(fsys FS, path string, info fs.FileInfo) error {
+func syncFile(fsys pathFS, path string, info fs.FileInfo) error {
 	f, err := fsys.Open(path)
 	if err != nil {
 		return err
@@ -736,7 +749,7 @@ func syncFile(fsys FS, path string, info fs.FileInfo) error {
 }
 
 // syncNearest syncs dir, or its nearest existing ancestor if dir is gone.
-func syncNearest(fsys FS, dir string) error {
+func syncNearest(fsys pathFS, dir string) error {
 	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
 		_, ok, err := exists(fsys, d)
 		if err != nil {

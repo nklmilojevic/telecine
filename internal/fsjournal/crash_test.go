@@ -285,7 +285,7 @@ func (e *env) run() error {
 	var runErr error
 	e.abortable(func(ctx context.Context) {
 		runErr = func() error {
-			j := fsjournal.New(st, e.ffs)
+			j := fsjournal.New(st, e.ffs, fsjournal.WithRoots(roots...))
 			lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(movieID))
 			if err != nil {
 				return fmt.Errorf("lock: %w", err)
@@ -325,7 +325,7 @@ func (e *env) run() error {
 func (e *env) recover() (report fsjournal.Report, err error) {
 	st := e.st
 	e.abortable(func(ctx context.Context) {
-		report, err = fsjournal.New(st, e.ffs).Recover(ctx, roots)
+		report, err = fsjournal.New(st, e.ffs, fsjournal.WithRoots(roots...)).Recover(ctx)
 	})
 	return report, err
 }
@@ -704,7 +704,7 @@ func TestRecoveryKeepsTheOldFileWhenACommittedKeeperWasReplaced(t *testing.T) {
 	e.ffs.WriteFile("/library/M/new.mkv", []byte("new"))
 	e.ffs.Crash()
 	e.lock.Unlock()
-	report, err := e.j.Recover(ctx, nil)
+	report, err := e.j.Recover(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
