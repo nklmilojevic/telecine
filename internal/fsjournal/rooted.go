@@ -47,9 +47,14 @@ func resolveRoots(paths []string) []root {
 		}
 		roots = append(roots, r)
 	}
-	// The most specific root wins, so its own symlinks are the resolved ones.
-	slices.SortStableFunc(roots, func(a, b root) int { return len(b.path) - len(a.path) })
+	sortRoots(roots)
 	return roots
+}
+
+// sortRoots puts the most specific root first, so its own symlinks are the
+// resolved ones.
+func sortRoots(roots []root) {
+	slices.SortStableFunc(roots, func(a, b root) int { return len(b.path) - len(a.path) })
 }
 
 func under(path, dir string) (string, bool) {

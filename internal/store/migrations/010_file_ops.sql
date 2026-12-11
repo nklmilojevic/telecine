@@ -19,6 +19,9 @@ CREATE TABLE file_ops (
     hold_path    TEXT    NOT NULL DEFAULT '',
     -- set on retire and remove ops that move the file to the recycle bin
     recycle_to   TEXT    NOT NULL DEFAULT '',
+    -- the configured roots the group's paths were under when it was intended,
+    -- as a JSON array; recovery stays confined to them
+    roots        TEXT    NOT NULL DEFAULT '[]',
     src_identity TEXT    NOT NULL DEFAULT '{}',
     dst_identity TEXT    NOT NULL DEFAULT '{}',
     status       TEXT    NOT NULL CHECK (status IN ('intent','applied','done','aborted')),

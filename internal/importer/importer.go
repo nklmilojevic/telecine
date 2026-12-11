@@ -136,21 +136,38 @@ type StartupRecovery struct {
 }
 
 // RecoverAtStartup is the single recovery step serving runs before the
-// scheduler starts: it finishes interrupted file journal groups and removes
-// stale temp files from the data directory and every root folder. An error
-// means the journal could not be recovered and serving must not start.
+// scheduler starts: it converts cleanup that movie imports left outside the
+// file journal, finishes interrupted journal groups, and removes stale temp
+// files from the data directory and every root folder. An error means the
+// journal could not be recovered and serving must not start.
 func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (StartupRecovery, error) {
 	var r StartupRecovery
 	roots := []string{dataDir}
-	if rootFolders, err := imp.effectiveRootFolders(ctx); err != nil {
+	rootFolders, err := imp.effectiveRootFolders(ctx)
+	if err != nil {
 		if !errors.Is(err, ErrInvalidConfiguration) {
 			r.RootsErr = err
 		}
 	} else {
 		roots = append(roots, rootFolders...)
 	}
+	bin := strings.TrimSpace(imp.cfg.RecycleBinPath)
+	if bin == "" {
+		if bin, err = recycleBinSetting(ctx, imp.store.ReadQueries()); err != nil {
+			r.RootsErr = errors.Join(r.RootsErr, err)
+		}
+	}
+	// The recycle bin is not swept: files there are the user's. Recovery
+	// reaches it through the roots each group recorded.
+	converted, err := imp.convertLegacyMovieCleanup(ctx, rootFolders, bin)
+	if err != nil {
+		r.Problems = converted.Problems
+		return r, err
+	}
 	report, err := fsjournal.Recover(ctx, imp.store, roots)
 	r.Report = report
+	r.Problems = converted.Problems
+	r.Problems = append(r.Problems, report.Problems...)
 	return r, err
 }
 
