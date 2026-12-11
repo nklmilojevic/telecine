@@ -17,6 +17,7 @@ func checkMovieCopyACL(file *os.File) error {
 	}
 	// Read the returned attribute bitmap without fetching the variable-length ACL.
 	var buf [4 + 5*4 + 8]byte // length, attribute_set_t, attrreference_t
+	//nolint:staticcheck // x/sys/unix has no fgetattrlist wrapper.
 	_, _, err := syscall.Syscall6(unix.SYS_FGETATTRLIST, file.Fd(), uintptr(unsafe.Pointer(&attr)), uintptr(unsafe.Pointer(&buf)), uintptr(len(buf)), unix.FSOPT_REPORT_FULLSIZE, 0)
 	if err != 0 {
 		return err
