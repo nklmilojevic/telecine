@@ -84,6 +84,14 @@ func (d *osDir) openat(op, name string, flags int, perm fs.FileMode) (*os.File, 
 	return os.NewFile(uintptr(fd), d.path(name)), nil
 }
 
+func (d *osDir) openFile(op, name string, flags int, perm fs.FileMode) (File, error) {
+	f, err := d.openat(op, name, flags, perm)
+	if err != nil {
+		return nil, err
+	}
+	return osFile{f}, nil
+}
+
 // Open opens a regular file without following a final symlink, never
 // blocking on a FIFO or device.
 func (d *osDir) Open(name string) (File, error) {
@@ -100,11 +108,21 @@ func (d *osDir) Open(name string) (File, error) {
 		_ = f.Close()
 		return nil, d.pathErr("open", name, fmt.Errorf("not a regular file (mode %s)", info.Mode()))
 	}
-	return f, nil
+	return osFile{f}, nil
 }
 
 func (d *osDir) CreateExcl(name string, perm fs.FileMode) (File, error) {
-	return d.openat("open", name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, perm)
+	return d.openFile("open", name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, perm)
+}
+
+type osFile struct{ *os.File }
+
+func (f osFile) SetModTime(mtime time.Time) error {
+	tv := unix.NsecToTimeval(mtime.UnixNano())
+	if err := unix.Futimes(int(f.Fd()), []unix.Timeval{tv, tv}); err != nil {
+		return &fs.PathError{Op: "futimes", Path: f.Name(), Err: err}
+	}
+	return nil
 }
 
 func (d *osDir) Mkdir(name string, perm fs.FileMode) error {

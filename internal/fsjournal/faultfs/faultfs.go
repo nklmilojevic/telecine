@@ -126,6 +126,39 @@ func (f *FS) deviceOf(path string) int {
 	return dev
 }
 
+// Clone returns an independent copy of a filesystem with nothing pending,
+// such as one just restarted by Crash, so a test can resume the same
+// durable state more than once. Hard links stay shared within the copy.
+func (f *FS) Clone() *FS {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.pending) != 0 || f.crashed {
+		panic("faultfs: Clone of a filesystem with pending changes")
+	}
+	c := &FS{nextIno: f.nextIno, ticks: f.ticks, mounts: slices.Clone(f.mounts), gen: f.gen, NoRenameNoReplace: f.NoRenameNoReplace}
+	copies := make(map[*node]*node)
+	var cp func(n *node) *node
+	cp = func(n *node) *node {
+		if m, ok := copies[n]; ok {
+			return m
+		}
+		m := &node{ino: n.ino, dev: n.dev, dir: n.dir, perm: n.perm, mtime: n.mtime, durableMtime: n.durableMtime,
+			data: slices.Clone(n.data), durableData: slices.Clone(n.durableData)}
+		copies[n] = m
+		if n.dir {
+			m.entries = make(map[string]*node, len(n.entries))
+			for name, child := range n.entries {
+				m.entries[name] = cp(child)
+			}
+		} else {
+			c.files = append(c.files, m)
+		}
+		return m
+	}
+	c.root = cp(f.root)
+	return c
+}
+
 // FailAt makes the n-th step from now crash; 0 disables. A crashed FS fails
 // every call until Crash.
 func (f *FS) FailAt(n int) {
@@ -988,6 +1021,34 @@ func (h *file) Sync() error {
 	}
 	h.n.durableData = slices.Clone(h.n.data)
 	h.n.durableMtime = h.n.mtime
+	return nil
+}
+
+func (h *file) Chmod(mode fs.FileMode) error {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if err := h.fs.step(); err != nil {
+		return err
+	}
+	if err := h.usable("chmod"); err != nil {
+		return err
+	}
+	h.n.perm = mode.Perm()
+	return nil
+}
+
+// SetModTime changes the modification time; like data, it is durable once
+// the file is synced.
+func (h *file) SetModTime(mtime time.Time) error {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if err := h.fs.step(); err != nil {
+		return err
+	}
+	if err := h.usable("futimes"); err != nil {
+		return err
+	}
+	h.n.mtime = mtime.Truncate(time.Microsecond)
 	return nil
 }
 

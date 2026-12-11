@@ -81,11 +81,15 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 }
 
 // copyAtomic copies src to a temp file next to dst, syncs it, and publishes it
-// at dst without replacing anything. The copied bytes must hash to want. It
-// never touches an entry it did not create: an occupied temp path fails the
-// copy. staged, when set, receives the identity of the synced temp file
-// before it is published; an error stops the copy.
-func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity, staged func(Identity) error) (Identity, error) {
+// at dst without replacing anything. The source must still be the file want
+// was captured from, before and after the copy, and the copied bytes must
+// hash to want's digest when it has one; the returned identity carries the
+// digest of what was copied. It never touches an entry it did not create: an
+// occupied temp path fails the copy. preserve gives the copy the source's
+// permissions and modification time. staged, when set, receives the
+// identity of the synced temp file before it is published; an error stops
+// the copy.
+func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity, preserve bool, staged func(Identity) error) (Identity, error) {
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}
@@ -94,6 +98,20 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity
 		return Identity{}, fmt.Errorf("open source %q: %w", src, err)
 	}
 	defer func() { _ = in.Close() }()
+	unchanged := func() (fs.FileInfo, error) {
+		info, err := in.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat source %q: %w", src, err)
+		}
+		if !want.statMatches(fsys, info) {
+			return nil, fmt.Errorf("source %q changed after it was recorded", src)
+		}
+		return info, nil
+	}
+	srcInfo, err := unchanged()
+	if err != nil {
+		return Identity{}, err
+	}
 
 	tmp := tempPathFor(dst)
 	out, err := fsys.CreateExcl(tmp, 0o644)
@@ -125,8 +143,20 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity
 	}
 	var probe [1]byte
 	extra, perr := r.Read(probe[:])
-	if n != want.Size || extra != 0 || (perr != nil && !errors.Is(perr, io.EOF)) || formatContentHash(h) != want.ContentHash {
+	digest := formatContentHash(h)
+	if n != want.Size || extra != 0 || (perr != nil && !errors.Is(perr, io.EOF)) || (want.ContentHash != "" && digest != want.ContentHash) {
 		return Identity{}, fmt.Errorf("source %q changed while copying", src)
+	}
+	if _, err := unchanged(); err != nil {
+		return Identity{}, err
+	}
+	if preserve {
+		if err := out.Chmod(srcInfo.Mode().Perm()); err != nil {
+			return Identity{}, fmt.Errorf("set mode of %q: %w", tmp, err)
+		}
+		if err := out.SetModTime(srcInfo.ModTime()); err != nil {
+			return Identity{}, fmt.Errorf("set modification time of %q: %w", tmp, err)
+		}
 	}
 	if err := out.Sync(); err != nil {
 		return Identity{}, fmt.Errorf("sync temp file %q: %w", tmp, err)
@@ -139,7 +169,7 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity
 		return Identity{}, fmt.Errorf("close temp file %q: %w", tmp, err)
 	}
 	id := statIdentity(fsys, info)
-	id.ContentHash = want.ContentHash
+	id.ContentHash = digest
 	if staged != nil {
 		if err := staged(id); err != nil {
 			return Identity{}, err

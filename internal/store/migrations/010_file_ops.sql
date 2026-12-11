@@ -9,13 +9,16 @@ CREATE TABLE file_ops (
     media_type   TEXT    NOT NULL,
     media_id     INTEGER NOT NULL,
     kind         TEXT    NOT NULL CHECK (kind IN
-                   ('place','retire','remove_source','rename','move_dir','remove')),
+                   ('place','retire','remove_source','rename','move_dir','remove',
+                    'make_dir','remove_dir')),
     -- How a place op creates its destination; recovery needs it to tell
     -- the op's own hard link from someone else's.
     place_mode   TEXT    NOT NULL DEFAULT '' CHECK (place_mode IN ('', 'link', 'copy')),
     src          TEXT    NOT NULL DEFAULT '',
     dst          TEXT    NOT NULL DEFAULT '',
     hold_path    TEXT    NOT NULL DEFAULT '',
+    -- set on retire and remove ops that move the file to the recycle bin
+    recycle_to   TEXT    NOT NULL DEFAULT '',
     src_identity TEXT    NOT NULL DEFAULT '{}',
     dst_identity TEXT    NOT NULL DEFAULT '{}',
     status       TEXT    NOT NULL CHECK (status IN ('intent','applied','done','aborted')),

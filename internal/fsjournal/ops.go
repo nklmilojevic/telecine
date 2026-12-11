@@ -66,12 +66,12 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			switch {
 			case o.dstID.sameInode(fsys, dstInfo):
 				return o.dstID, syncDirs(fsys, filepath.Dir(o.dst))
-			case o.mode == PlaceLink && o.srcID.sameInode(fsys, dstInfo):
+			case !o.mode.copies() && o.srcID.sameInode(fsys, dstInfo):
 				return o.srcID, syncDirs(fsys, filepath.Dir(o.dst))
 			}
 			return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 		}
-		if o.mode == PlaceLink {
+		if !o.mode.copies() {
 			err := fsys.Link(o.src, o.dst)
 			switch {
 			case err == nil:
@@ -90,7 +90,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return Identity{}, err
 			}
 		}
-		id, err := copyAtomic(ctx, fsys, o.src, o.dst, o.srcID, func(staged Identity) error {
+		id, err := copyAtomic(ctx, fsys, o.src, o.dst, o.srcID, o.mode&PreserveMeta != 0, func(staged Identity) error {
 			o.dstID = staged
 			return j.recordDstIdentity(ctx, o)
 		})
@@ -98,6 +98,29 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			return Identity{}, err
 		}
 		return id, syncDirs(fsys, filepath.Dir(o.dst))
+
+	case KindMakeDir:
+		if atDst {
+			if dstInfo.IsDir() && o.dstID.sameInode(fsys, dstInfo) {
+				return o.dstID, syncDirs(fsys, filepath.Dir(o.dst))
+			}
+			return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+		}
+		if err := fsys.Mkdir(o.dst, 0o750); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				err = fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			}
+			return Identity{}, err
+		}
+		info, err := fsys.Lstat(o.dst)
+		if err != nil {
+			return Identity{}, err
+		}
+		o.dstID = statIdentity(fsys, info)
+		if err := j.recordDstIdentity(ctx, o); err != nil {
+			return Identity{}, err
+		}
+		return o.dstID, syncDirs(fsys, filepath.Dir(o.dst))
 
 	case KindRename, KindMoveDir:
 		srcInfo, atSrc, err := exists(fsys, o.src)
@@ -316,6 +339,9 @@ func (j *Journal) cleanHold(o *op) error {
 // any other error leaves the op to be retried, and a retry finds the file in
 // the hold or already gone.
 func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
+	if o.kind == KindRemoveDir {
+		return j.removeDir(o)
+	}
 	fsys := j.fs
 	parent := filepath.Dir(o.src)
 	heldInfo, held, err := exists(fsys, o.hold)
@@ -329,6 +355,11 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 	if !held {
 		if o.stash || !atSrc {
 			// A stashed file only ever lives in the hold; otherwise it is gone.
+			if o.recycle != "" {
+				if err := j.reachedBin(o); err != nil {
+					return err
+				}
+			}
 			return j.cleanHold(o)
 		}
 		if !srcInfo.Mode().IsRegular() {
@@ -348,7 +379,7 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 		}
 	}
 
-	matched, err := o.srcID.matchesFile(ctx, fsys, o.hold, heldInfo)
+	matched, err := o.srcID.matches(ctx, fsys, o.hold, heldInfo)
 	if cerr := ctx.Err(); cerr != nil {
 		return cerr
 	}
@@ -373,7 +404,10 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 			return err
 		}
 	}
-	if err := fsys.Remove(o.hold); err != nil {
+	if err := j.dispose(ctx, o, heldInfo); err != nil {
+		if isRefusal(err) {
+			return j.restore(o, err)
+		}
 		return err
 	}
 	if err := j.removeHoldDir(o.hold); err != nil {
@@ -382,12 +416,150 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 	return syncDirs(fsys, parent)
 }
 
-// verifyKeeper proves the superseding file exists with the identity recorded
-// at commit, and that its data and directory entry are durable.
-func (j *Journal) verifyKeeper(ctx context.Context, o *op) error {
-	if o.dstID.ContentHash == "" {
-		return refuse("no recorded identity for keeper %q", o.dst)
+// dispose deletes the verified held file, or moves it to its recycle
+// target. Across filesystems the file is copied, and the held one is
+// removed only once the copy is durable.
+func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
+	fsys := j.fs
+	if o.recycle == "" {
+		return fsys.Remove(o.hold)
 	}
+	root, err := j.rootOf(o.recycle)
+	if err != nil {
+		return err
+	}
+	if err := mkdirAllSynced(fsys, root, filepath.Dir(o.recycle)); err != nil {
+		return err
+	}
+	err = renameNoReplaceOrLink(fsys, o.hold, o.recycle)
+	if isEXDEV(err) {
+		// A copy that a crash interrupted left its temp file behind.
+		if err := j.removeTemp(o.recycle); err != nil {
+			return err
+		}
+		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, o.srcID, true, nil)
+	}
+	if errors.Is(err, fs.ErrExist) || errors.Is(err, ErrDestinationExists) {
+		err = j.recycledBefore(ctx, o, held)
+	}
+	if err != nil {
+		return err
+	}
+	if err := syncDirs(fsys, filepath.Dir(o.recycle)); err != nil {
+		return err
+	}
+	_, inHold, err := exists(fsys, o.hold)
+	if err != nil {
+		return err
+	}
+	if inHold {
+		return fsys.Remove(o.hold)
+	}
+	// Renamed into the bin: the bin entry must be the held file itself.
+	info, inBin, err := exists(fsys, o.recycle)
+	if err != nil {
+		return err
+	}
+	if !inBin || !sameEntry(fsys, info, held) {
+		return refuse("held file %q is neither in its hold nor at %q", o.hold, o.recycle)
+	}
+	return nil
+}
+
+// reachedBin tells whether the file of a recycling op whose hold and source
+// are both empty made it into the bin. Its target was free when the group
+// was intended, so an entry there is the recycled file.
+func (j *Journal) reachedBin(o *op) error {
+	_, ok, err := exists(j.fs, o.recycle)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return refuse("%q is neither in its hold nor at %q", o.src, o.recycle)
+	}
+	return nil
+}
+
+// recycledBefore accepts an occupied recycle target that an earlier,
+// interrupted attempt wrote: the held file itself, or a copy of it.
+func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) error {
+	fsys := j.fs
+	info, err := fsys.Lstat(o.recycle)
+	if err != nil {
+		return err
+	}
+	if sameEntry(fsys, info, held) {
+		return nil
+	}
+	want := o.srcID
+	if want.ContentHash == "" {
+		if want.ContentHash, err = computeContentHash(ctx, fsys, o.hold, held); err != nil {
+			return err
+		}
+	}
+	same, err := want.sameContent(ctx, fsys, o.recycle, info)
+	if err != nil {
+		return err
+	}
+	if !same {
+		return refuse("recycle bin entry %q is taken by another file", o.recycle)
+	}
+	return nil
+}
+
+// removeTemp removes the journal's own temp file for path, if any.
+func (j *Journal) removeTemp(path string) error {
+	tmp := tempPathFor(path)
+	info, ok, err := exists(j.fs, tmp)
+	if err != nil || !ok || !info.Mode().IsRegular() {
+		return err
+	}
+	if err := j.fs.Remove(tmp); err != nil {
+		return err
+	}
+	return syncDirs(j.fs, filepath.Dir(tmp))
+}
+
+// removeDir removes the directory of a committed remove_dir op if it is
+// still the recorded directory and empty; otherwise it is kept.
+func (j *Journal) removeDir(o *op) error {
+	fsys := j.fs
+	parent := filepath.Dir(o.src)
+	info, ok, err := exists(fsys, o.src)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if _, ok, err := exists(fsys, parent); err != nil || !ok {
+			return err
+		}
+		return syncDirs(fsys, parent)
+	}
+	if !info.IsDir() || !o.srcID.sameInode(fsys, info) {
+		return refuse("%q is not the recorded directory", o.src)
+	}
+	entries, err := fsys.ReadDir(o.src)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return refuse("directory %q is not empty", o.src)
+	}
+	if err := fsys.Remove(o.src); err != nil {
+		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+			return refuse("directory %q is not empty", o.src)
+		}
+		return err
+	}
+	return syncDirs(fsys, parent)
+}
+
+// verifyKeeper proves the superseding file exists with the identity recorded
+// at commit, and that its data and directory entry are durable. A keeper
+// that is another name of the removed file only needs to still be that
+// inode, since removing one name cannot lose the data; any other keeper is
+// read in full and must match its recorded digest.
+func (j *Journal) verifyKeeper(ctx context.Context, o *op) error {
 	info, err := j.fs.Lstat(o.dst)
 	if errors.Is(err, fs.ErrNotExist) {
 		return refuse("keeper %q is missing", o.dst)
@@ -395,12 +567,21 @@ func (j *Journal) verifyKeeper(ctx context.Context, o *op) error {
 	if err != nil {
 		return err
 	}
-	ok, err := o.dstID.matchesFile(ctx, j.fs, o.dst, info)
-	if err != nil {
-		return refuse("verify keeper %q: %v", o.dst, err)
-	}
-	if !ok {
-		return refuse("keeper %q no longer matches the committed file", o.dst)
+	if o.dstID.SysID != "" && o.dstID.SysID == o.srcID.SysID {
+		if !info.Mode().IsRegular() || !o.dstID.sameInode(j.fs, info) {
+			return refuse("keeper %q no longer matches the committed file", o.dst)
+		}
+	} else {
+		if o.dstID.ContentHash == "" {
+			return refuse("no recorded digest for keeper %q", o.dst)
+		}
+		ok, err := o.dstID.matchesFile(ctx, j.fs, o.dst, info)
+		if err != nil {
+			return refuse("verify keeper %q: %v", o.dst, err)
+		}
+		if !ok {
+			return refuse("keeper %q no longer matches the committed file", o.dst)
+		}
 	}
 	f, err := j.fs.Open(o.dst)
 	if err != nil {
@@ -462,6 +643,10 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 	fsys := j.fs
 	switch o.kind {
 	case KindPlace:
+		// A copy that stopped before publishing left its temp file.
+		if err := j.removeTemp(o.dst); err != nil {
+			return err
+		}
 		info, ok, err := exists(fsys, o.dst)
 		if err != nil || !ok {
 			return err
@@ -471,7 +656,7 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			return nil
 		}
 		switch {
-		case o.mode == PlaceLink && o.srcID.sameInode(fsys, info):
+		case !o.mode.copies() && o.srcID.sameInode(fsys, info):
 			// The op's own link; removing it loses nothing, the source stays.
 		case o.dstID.sameInode(fsys, info):
 			ok, err := o.dstID.matchesFile(ctx, fsys, o.dst, info)
@@ -538,6 +723,28 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			return err
 		}
 		return syncDirs(fsys, filepath.Dir(o.src), filepath.Dir(o.dst))
+
+	case KindMakeDir:
+		info, ok, err := exists(fsys, o.dst)
+		if err != nil || !ok {
+			return err
+		}
+		// A crash between mkdir and recording its identity leaves an empty
+		// directory nothing else claims; removing it loses no data.
+		if !info.IsDir() || (!o.dstID.isZero() && !o.dstID.sameInode(fsys, info)) {
+			return refuse("%q is not the directory the group made", o.dst)
+		}
+		entries, err := fsys.ReadDir(o.dst)
+		if err != nil {
+			return err
+		}
+		if len(entries) != 0 {
+			return refuse("directory %q the group made is not empty", o.dst)
+		}
+		if err := fsys.Remove(o.dst); err != nil {
+			return err
+		}
+		return syncDirs(fsys, filepath.Dir(o.dst))
 	}
 	return refuse("%s cannot be undone", o.kind)
 }

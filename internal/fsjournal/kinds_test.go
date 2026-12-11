@@ -1,0 +1,315 @@
+package fsjournal_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/faultfs"
+)
+
+func TestPreserveMetaCopiesModeAndModificationTime(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	if err := os.Chmod(src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Date(2020, 5, 17, 10, 30, 0, 123456000, time.UTC)
+	if err := os.Chtimes(src, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	kept, plain := e.path("library/Movie/kept.mkv"), e.path("library/Movie/plain.mkv")
+	g := e.begin()
+	g.Place(src, kept, fsjournal.PlaceCopy|fsjournal.PreserveMeta)
+	g.Place(src, plain, fsjournal.PlaceCopy)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 || !info.ModTime().Equal(mtime) {
+		t.Fatalf("preserved copy has mode %v mtime %v, want 0600 %v", info.Mode().Perm(), info.ModTime(), mtime)
+	}
+	if info, err = os.Stat(plain); err != nil || info.Mode().Perm() != 0o644 || info.ModTime().Equal(mtime) {
+		t.Fatalf("plain copy kept the source's metadata: %v %v", info.Mode(), err)
+	}
+}
+
+// readCounter counts the bytes read from each path through the journal.
+type readCounter struct {
+	fsjournal.FS
+	mu   sync.Mutex
+	read map[string]int64
+}
+
+func (c *readCounter) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	d, err := c.FS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	return &countingDir{Dir: d, c: c}, nil
+}
+
+func (c *readCounter) bytes(path string) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.read[path]
+}
+
+type countingDir struct {
+	fsjournal.Dir
+	c *readCounter
+}
+
+func (d *countingDir) Open(name string) (fsjournal.File, error) {
+	f, err := d.Dir.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &countedFile{File: f, c: d.c, path: filepath.Join(d.Name(), name)}, nil
+}
+
+func (d *countingDir) OpenDir(name string) (fsjournal.Dir, error) {
+	next, err := d.Dir.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return &countingDir{Dir: next, c: d.c}, nil
+}
+
+func uncounted(d fsjournal.Dir) fsjournal.Dir {
+	if c, ok := d.(*countingDir); ok {
+		return c.Dir
+	}
+	return d
+}
+
+func (d *countingDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Link(oldName, uncounted(newDir), newName)
+}
+
+func (d *countingDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.RenameNoReplace(oldName, uncounted(newDir), newName)
+}
+
+func (d *countingDir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Rename(oldName, uncounted(newDir), newName)
+}
+
+type countedFile struct {
+	fsjournal.File
+	c    *readCounter
+	path string
+}
+
+func (f *countedFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	f.c.mu.Lock()
+	f.c.read[f.path] += int64(n)
+	f.c.mu.Unlock()
+	return n, err
+}
+
+func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
+	const (
+		dl  = "/downloads/movie.mkv"
+		lib = "/library/Movie/Movie.mkv"
+		old = "/library/Movie/Movie SD.mkv"
+	)
+	content := strings.Repeat("x", 4096)
+	for _, tc := range []struct {
+		name   string
+		mounts []string
+		build  func(g *fsjournal.Group)
+		// reads is the number of times each path is read in full.
+		reads map[string]int64
+	}{
+		{
+			name: "hardlink move",
+			build: func(g *fsjournal.Group) {
+				g.Place(dl, lib, fsjournal.PlaceLink)
+				g.RemoveSource(dl, lib)
+			},
+			reads: map[string]int64{dl: 0, lib: 0},
+		},
+		{
+			name:   "cross-device move",
+			mounts: []string{"/downloads"},
+			build: func(g *fsjournal.Group) {
+				g.Place(dl, lib, fsjournal.PlaceLink)
+				g.RemoveSource(dl, lib)
+			},
+			reads: map[string]int64{dl: 1, lib: 1},
+		},
+		{
+			name: "hardlink upgrade",
+			build: func(g *fsjournal.Group) {
+				g.Place(dl, lib, fsjournal.PlaceLink)
+				g.Retire(old, lib)
+			},
+			reads: map[string]int64{dl: 1, lib: 1, old: 0},
+		},
+		{
+			name: "copy upgrade",
+			build: func(g *fsjournal.Group) {
+				g.Place(dl, lib, fsjournal.PlaceCopy)
+				g.Retire(old, lib)
+			},
+			reads: map[string]int64{dl: 1, lib: 1, old: 0},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := openStore(t)
+			ffs := faultfs.New(tc.mounts...)
+			ffs.WriteFile("/library/.keep", nil)
+			ffs.WriteFile(dl, []byte(content))
+			ffs.WriteFile(old, []byte("old "+content))
+			c := &readCounter{FS: ffs, read: make(map[string]int64)}
+			lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(movieID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Unlock()
+			g, err := fsjournal.New(st, c, fsjournal.WithRoots("/library", "/downloads")).Begin(ctx, lock, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.build(g)
+			if err := g.Intend(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.Apply(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.Commit(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			report, err := g.Finish(ctx)
+			if err != nil || len(report.Problems) != 0 {
+				t.Fatalf("finish: %v %+v", err, report.Problems)
+			}
+			for path, times := range tc.reads {
+				size := int64(len(content))
+				if path == old {
+					size += 4
+				}
+				if got := c.bytes(path); got != times*size {
+					t.Errorf("%s read %d bytes, want %d full reads (%d bytes)", path, got, times, times*size)
+				}
+			}
+		})
+	}
+}
+
+func TestRecycleKeepsAnEarlierBinEntryAndTakesTheNextName(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"), e.path("downloads"), bin),
+		fsjournal.WithClock(func() time.Time { return time.Unix(0, 42) }))
+	old := e.write("library/Movie/Movie.mkv", "old")
+	earlier := e.write("recycle/Movie/Movie.mkv", "recycled earlier")
+	src := e.write("downloads/movie.mkv", "new")
+
+	g := beginWith(e, j)
+	g.Place(src, old, fsjournal.PlaceCopy)
+	g.Retire(old, old, fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g, catalogEntry{Path: old, Content: "new"})
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, old, "new")
+	assertContent(t, earlier, "recycled earlier")
+	assertContent(t, e.path("recycle/Movie/Movie.42.mkv"), "old")
+	if got := opOfKind(t, e.st, "retire").RecycleTo; got != e.path("recycle/Movie/Movie.42.mkv") {
+		t.Fatalf("recycle_to = %q", got)
+	}
+}
+
+func TestRemoveDirKeepsADirectoryThatIsNotEmpty(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	video := e.write("library/Movie/Movie.mkv", "release")
+	g := e.begin()
+	g.Remove(video)
+	g.RemoveDir(e.path("library/Movie"))
+	e.applyAndCommit(g)
+	e.write("library/Movie/new.nfo", "written meanwhile")
+	report, err := g.Finish(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !problemsAt(report, e.path("library/Movie")) {
+		t.Fatalf("problems = %+v", report.Problems)
+	}
+	assertMissing(t, video)
+	assertContent(t, e.path("library/Movie/new.nfo"), "written meanwhile")
+	if got := strings.Join(e.statuses(), " "); got != "remove:done remove_dir:aborted" {
+		t.Fatalf("ops = %s", got)
+	}
+}
+
+func TestPlaceModesKeepTheirValuesAndStoredNames(t *testing.T) {
+	if fsjournal.PlaceLink != 0 || fsjournal.PlaceCopy != 1 || fsjournal.PreserveMeta != 2 {
+		t.Fatalf("place modes are %d, %d, %d; want 0, 1, 2", fsjournal.PlaceLink, fsjournal.PlaceCopy, fsjournal.PreserveMeta)
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	modes := []fsjournal.PlaceMode{fsjournal.PlaceLink, fsjournal.PlaceCopy, fsjournal.PlaceLink | fsjournal.PreserveMeta, fsjournal.PlaceCopy | fsjournal.PreserveMeta}
+	g := e.begin()
+	for i, mode := range modes {
+		g.Place(src, e.path("library/Movie/"+strconv.Itoa(i)+".mkv"), mode)
+	}
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := e.st.ReaderDB().QueryContext(ctx, `SELECT dst, place_mode FROM file_ops WHERE kind = 'place' ORDER BY dst`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var dst, mode string
+		if err := rows.Scan(&dst, &mode); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, filepath.Base(dst)+"="+mode)
+	}
+	if want := "0.mkv=link 1.mkv=copy 2.mkv=link 3.mkv=copy"; strings.Join(got, " ") != want {
+		t.Fatalf("stored place modes = %v, want %s", got, want)
+	}
+	_, _ = g.Close(ctx)
+}
+
+func TestRecycleTakesTheNextFreeTimestampedName(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"), e.path("downloads"), bin),
+		fsjournal.WithClock(func() time.Time { return time.Unix(0, 42) }))
+	old := e.write("library/Movie/Movie.mkv", "old")
+	e.write("recycle/Movie/Movie.mkv", "earlier")
+	e.write("recycle/Movie/Movie.42.mkv", "earlier at the same instant")
+	src := e.write("downloads/movie.mkv", "new")
+	g := beginWith(e, j)
+	g.Place(src, old, fsjournal.PlaceCopy)
+	g.Retire(old, old, fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g, catalogEntry{Path: old, Content: "new"})
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, e.path("recycle/Movie/Movie.43.mkv"), "old")
+}

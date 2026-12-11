@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -141,7 +142,7 @@ func catalog(t *testing.T, st *store.Store) map[string]string {
 func fileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 	t.Helper()
 	rows, err := st.WriterDB().QueryContext(context.Background(),
-		`SELECT id, group_id, seq, kind, src, dst, hold_path, status FROM file_ops ORDER BY id`)
+		`SELECT id, group_id, seq, kind, src, dst, hold_path, recycle_to, status FROM file_ops ORDER BY id`)
 	if err != nil {
 		t.Fatalf("list file_ops: %v", err)
 	}
@@ -149,7 +150,7 @@ func fileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 	var out []sqlc.FileOp
 	for rows.Next() {
 		var r sqlc.FileOp
-		if err := rows.Scan(&r.ID, &r.GroupID, &r.Seq, &r.Kind, &r.Src, &r.Dst, &r.HoldPath, &r.Status); err != nil {
+		if err := rows.Scan(&r.ID, &r.GroupID, &r.Seq, &r.Kind, &r.Src, &r.Dst, &r.HoldPath, &r.RecycleTo, &r.Status); err != nil {
 			t.Fatal(err)
 		}
 		out = append(out, r)
@@ -158,4 +159,38 @@ func fileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// opOfKind returns the only file op of kind.
+func opOfKind(t *testing.T, st *store.Store, kind string) sqlc.FileOp {
+	t.Helper()
+	var found []sqlc.FileOp
+	for _, op := range fileOps(t, st) {
+		if op.Kind == kind {
+			found = append(found, op)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%d %s ops, want 1", len(found), kind)
+	}
+	return found[0]
+}
+
+// problemsAt reports whether report lists exactly one kept file at each path.
+func problemsAt(report fsjournal.Report, paths ...string) bool {
+	if len(report.Problems) != len(paths) {
+		return false
+	}
+	for _, p := range paths {
+		n := 0
+		for _, problem := range report.Problems {
+			if problem.Path == p && !problem.Retry {
+				n++
+			}
+		}
+		if n != 1 {
+			return false
+		}
+	}
+	return true
 }

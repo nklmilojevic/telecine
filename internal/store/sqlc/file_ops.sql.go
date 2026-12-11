@@ -44,9 +44,9 @@ func (q *Queries) CommitFileOpGroup(ctx context.Context, groupID string) (int64,
 const insertFileOp = `-- name: InsertFileOp :one
 INSERT INTO file_ops (
     group_id, seq, job_id, media_type, media_id, kind, place_mode,
-    src, dst, hold_path, src_identity, dst_identity, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
-RETURNING id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at
+    src, dst, hold_path, recycle_to, src_identity, dst_identity, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
+RETURNING id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, src_identity, dst_identity, status, created_at, finished_at
 `
 
 type InsertFileOpParams struct {
@@ -60,6 +60,7 @@ type InsertFileOpParams struct {
 	Src         string        `json:"src"`
 	Dst         string        `json:"dst"`
 	HoldPath    string        `json:"hold_path"`
+	RecycleTo   string        `json:"recycle_to"`
 	SrcIdentity string        `json:"src_identity"`
 	DstIdentity string        `json:"dst_identity"`
 	CreatedAt   string        `json:"created_at"`
@@ -77,6 +78,7 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 		arg.Src,
 		arg.Dst,
 		arg.HoldPath,
+		arg.RecycleTo,
 		arg.SrcIdentity,
 		arg.DstIdentity,
 		arg.CreatedAt,
@@ -94,6 +96,7 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 		&i.Src,
 		&i.Dst,
 		&i.HoldPath,
+		&i.RecycleTo,
 		&i.SrcIdentity,
 		&i.DstIdentity,
 		&i.Status,
@@ -104,7 +107,7 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 }
 
 const listFileOpsByGroup = `-- name: ListFileOpsByGroup :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops WHERE group_id = ? ORDER BY seq
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, src_identity, dst_identity, status, created_at, finished_at FROM file_ops WHERE group_id = ? ORDER BY seq
 `
 
 func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]FileOp, error) {
@@ -128,6 +131,7 @@ func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]Fil
 			&i.Src,
 			&i.Dst,
 			&i.HoldPath,
+			&i.RecycleTo,
 			&i.SrcIdentity,
 			&i.DstIdentity,
 			&i.Status,
@@ -148,7 +152,7 @@ func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]Fil
 }
 
 const listOpenFileOps = `-- name: ListOpenFileOps :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
 WHERE status IN ('intent', 'applied')
 ORDER BY group_id, seq
 `
@@ -174,6 +178,7 @@ func (q *Queries) ListOpenFileOps(ctx context.Context) ([]FileOp, error) {
 			&i.Src,
 			&i.Dst,
 			&i.HoldPath,
+			&i.RecycleTo,
 			&i.SrcIdentity,
 			&i.DstIdentity,
 			&i.Status,
@@ -194,7 +199,7 @@ func (q *Queries) ListOpenFileOps(ctx context.Context) ([]FileOp, error) {
 }
 
 const listOpenFileOpsForMedia = `-- name: ListOpenFileOpsForMedia :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied')
 ORDER BY group_id, seq
 `
@@ -225,6 +230,7 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 			&i.Src,
 			&i.Dst,
 			&i.HoldPath,
+			&i.RecycleTo,
 			&i.SrcIdentity,
 			&i.DstIdentity,
 			&i.Status,

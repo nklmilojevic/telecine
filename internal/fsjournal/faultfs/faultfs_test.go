@@ -483,3 +483,32 @@ func TestNothingIsCreatedInAnUnlinkedDirectory(t *testing.T) {
 		t.Fatalf("the handle no longer describes its directory: %v", err)
 	}
 }
+
+func TestCloneIsIndependentAndKeepsHardLinks(t *testing.T) {
+	f := faultfs.New("/m")
+	f.WriteFile("/m/a", []byte("a"))
+	if err := f.Link("/m/a", "/m/b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/m"); err != nil {
+		t.Fatal(err)
+	}
+	c := f.Clone()
+	if err := c.Remove("/m/a"); err != nil {
+		t.Fatal(err)
+	}
+	if !has(f, "/m/a") {
+		t.Fatal("removing in the clone changed the original")
+	}
+	ia, ib := f.Tree()["/m/a"], c.Tree()["/m/b"]
+	if ia.Ino != ib.Ino || ia.Content != ib.Content {
+		t.Fatalf("clone lost the inode or content: %+v %+v", ia, ib)
+	}
+	if err := c.Link("/m/b", "/other"); !errors.Is(err, syscall.EXDEV) {
+		t.Fatalf("clone lost its mounts: %v", err)
+	}
+	c.FailAt(1)
+	if err := c.Mkdir("/m/d", 0o755); !errors.Is(err, faultfs.ErrCrashed) || f.Crashed() {
+		t.Fatalf("clone and original share crash state: %v", err)
+	}
+}
