@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
 // Today's stores for unfinished file operations. Phase 4 moves all of them
@@ -21,11 +23,12 @@ const (
 
 type pendingCleanup struct {
 	key  string
+	id   string
 	kind string
 	path string
 	keep string
-	// keepSize is the keeper's recorded size, or -1 when none was recorded.
-	keepSize int64
+	// keepIdentity is the keeper's recorded identity, nil when none was recorded.
+	keepIdentity json.RawMessage
 }
 
 type openOperations struct {
@@ -81,21 +84,20 @@ SELECT cache_key, payload_json FROM metadata_cache WHERE cache_key LIKE 'tv:pend
 
 func decodePendingCleanup(key, raw string) ([]pendingCleanup, error) {
 	var actions []struct {
-		Kind         string `json:"kind"`
-		Path         string `json:"path"`
-		KeepPath     string `json:"keepPath"`
-		KeepIdentity *struct {
-			Size int64 `json:"size"`
-		} `json:"keepIdentity"`
+		ID           string          `json:"id"`
+		Kind         string          `json:"kind"`
+		Path         string          `json:"path"`
+		KeepPath     string          `json:"keepPath"`
+		KeepIdentity json.RawMessage `json:"keepIdentity"`
 	}
 	if err := json.Unmarshal([]byte(raw), &actions); err != nil {
 		return nil, fmt.Errorf("undecodable pending cleanup: %v", err)
 	}
 	out := make([]pendingCleanup, 0, len(actions))
 	for _, a := range actions {
-		pc := pendingCleanup{key: key, kind: a.Kind, path: a.Path, keep: a.KeepPath, keepSize: -1}
-		if a.KeepIdentity != nil {
-			pc.keepSize = a.KeepIdentity.Size
+		pc := pendingCleanup{key: key, id: a.ID, kind: a.Kind, path: a.Path, keep: a.KeepPath}
+		if len(a.KeepIdentity) > 0 && string(a.KeepIdentity) != "null" {
+			pc.keepIdentity = a.KeepIdentity
 		}
 		out = append(out, pc)
 	}
@@ -103,25 +105,34 @@ func decodePendingCleanup(key, raw string) ([]pendingCleanup, error) {
 }
 
 // checkPendingCleanupKeepers reports I2 for cleanup actions whose destructive
-// step already happened: the file they name is gone, so the file kept in its
-// place must be there with its recorded size.
-func checkPendingCleanupKeepers(actions []pendingCleanup) []Violation {
+// step already happened: the file they name is gone and not parked in its
+// source hold, so the file kept in its place must match its recorded identity.
+func checkPendingCleanupKeepers(ctx context.Context, actions []pendingCleanup) []Violation {
 	var out []Violation
 	for _, a := range actions {
 		if a.path == "" || a.keep == "" {
 			continue
 		}
-		if _, err := os.Lstat(a.path); !errors.Is(err, fs.ErrNotExist) {
+		if exists(a.path) || (a.id != "" && exists(importer.SourceHoldPath(a.id, a.path))) {
 			continue
 		}
 		subject := a.key + " " + a.path
-		info, err := os.Stat(a.keep)
+		if a.keepIdentity == nil {
+			out = append(out, Violation{I2VerifiedKeeper, subject, fmt.Sprintf("%s file removed but its keeper %q has no recorded identity", a.kind, a.keep)})
+			continue
+		}
+		ok, err := importer.MatchesRecordedIdentity(ctx, a.keep, a.keepIdentity)
 		switch {
 		case err != nil:
-			out = append(out, Violation{I2VerifiedKeeper, subject, fmt.Sprintf("%s file removed but its keeper %q is unavailable: %v", a.kind, a.keep, err)})
-		case a.keepSize >= 0 && info.Size() != a.keepSize:
-			out = append(out, Violation{I2VerifiedKeeper, subject, fmt.Sprintf("%s file removed but its keeper %q has size %d, recorded %d", a.kind, a.keep, info.Size(), a.keepSize)})
+			out = append(out, Violation{I2VerifiedKeeper, subject, fmt.Sprintf("%s file removed but its keeper %q cannot be verified: %v", a.kind, a.keep, err)})
+		case !ok:
+			out = append(out, Violation{I2VerifiedKeeper, subject, fmt.Sprintf("%s file removed but its keeper %q does not match its recorded identity", a.kind, a.keep)})
 		}
 	}
 	return out
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return !errors.Is(err, fs.ErrNotExist)
 }

@@ -14,13 +14,28 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
+
+// transientSuffixes end the names transfer.go and sidecar_promotion.go give
+// temp copies, backups and staged sidecars, including truncated long names.
+var transientSuffixes = []string{".telecine.tmp", ".telecine.bak", ".telecine.sidecar-stage"}
 
 // IsTransientName reports whether a file or directory name is one telecine
 // creates only for the duration of an operation: temp copies, backups,
-// staging and hold directories.
+// staging and hold directories. Every such name either is a dotfile starting
+// with ".telecine-" (source holds, sidecar backups, movie move staging,
+// subtitle temp files) or ends in one of the transient suffixes.
 func IsTransientName(name string) bool {
-	return strings.HasPrefix(name, ".telecine-") || strings.Contains(name, ".telecine.")
+	if strings.HasPrefix(name, ".telecine-") {
+		return true
+	}
+	for _, suffix := range transientSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // rootScan is what a walk of the managed directories found.
@@ -77,7 +92,13 @@ func configuredRoots(ctx context.Context, db *sql.DB, extra []string) ([]string,
 		if strings.TrimSpace(r) == "" {
 			continue
 		}
-		out = append(out, filepath.Clean(r))
+		r = filepath.Clean(r)
+		// A root may itself be a symlink to the library; follow it once.
+		// Symlinks below the root are never followed.
+		if resolved, err := filepath.EvalSymlinks(r); err == nil {
+			r = resolved
+		}
+		out = append(out, r)
 	}
 	slices.Sort(out)
 	return slices.Compact(out), nil
@@ -151,12 +172,29 @@ func scanRoots(ctx context.Context, db *sql.DB, extra []string) (rootScan, error
 	return scan, nil
 }
 
+// hashFile hashes a regular file. It never follows a symlink and never blocks
+// on a FIFO: it checks the entry first, opens without blocking and verifies
+// the opened file is the entry it checked.
 func hashFile(p string) (string, error) {
-	f, err := os.Open(p)
+	before, err := os.Lstat(p)
+	if err != nil {
+		return "", err
+	}
+	if !before.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", p)
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+		return "", fmt.Errorf("%q changed while opening it", p)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err

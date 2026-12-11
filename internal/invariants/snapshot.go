@@ -2,7 +2,9 @@ package invariants
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,12 +25,14 @@ type Snapshot struct {
 // snapshotQueries select the rows recovery may touch. Metadata cache entries
 // other than lifecycle markers are fetched data and are left out.
 var snapshotQueries = map[string]string{
-	"movie_files":             `SELECT * FROM movie_files ORDER BY id`,
-	"episode_files":           `SELECT * FROM episode_files ORDER BY id`,
-	"episodes":                `SELECT id, episode_file_id FROM episodes ORDER BY id`,
-	"movies":                  `SELECT id, path FROM movies ORDER BY id`,
-	"series":                  `SELECT id, path FROM series ORDER BY id`,
-	"settings":                `SELECT * FROM settings ORDER BY key`,
+	"movie_files":   `SELECT * FROM movie_files ORDER BY id`,
+	"episode_files": `SELECT * FROM episode_files ORDER BY id`,
+	"episodes":      `SELECT id, episode_file_id FROM episodes ORDER BY id`,
+	"movies":        `SELECT id, path FROM movies ORDER BY id`,
+	"series":        `SELECT id, path FROM series ORDER BY id`,
+	"settings": `SELECT * FROM settings
+WHERE key LIKE 'importer:pending_cleanup:%' OR key LIKE 'pending_movie_move:%'
+ORDER BY key`,
 	"history":                 `SELECT * FROM history ORDER BY id`,
 	"episode_import_attempts": `SELECT * FROM episode_import_attempts ORDER BY id`,
 	"episode_import_commits":  `SELECT * FROM episode_import_commits ORDER BY attempt_id, source_path`,
@@ -47,7 +51,8 @@ func TakeSnapshot(ctx context.Context, db *sql.DB, extraRoots []string) (Snapsho
 			return Snapshot{}, fmt.Errorf("snapshot %s: %w", table, err)
 		}
 		for _, r := range rows {
-			s.Rows[table+" "+r] = r
+			sum := sha256.Sum256([]byte(r))
+			s.Rows[table+" "+hex.EncodeToString(sum[:8])] = r
 		}
 	}
 	roots, err := configuredRoots(ctx, db, extraRoots)
@@ -55,8 +60,10 @@ func TakeSnapshot(ctx context.Context, db *sql.DB, extraRoots []string) (Snapsho
 		return Snapshot{}, err
 	}
 	for _, root := range roots {
-		if err := walkEntries(root, func(p string, info fs.FileInfo) {
-			s.Files[p] = describeEntry(info)
+		if err := walkEntries(root, func(p string, info fs.FileInfo) error {
+			d, err := describeEntry(p, info)
+			s.Files[p] = d
+			return err
 		}); err != nil {
 			return Snapshot{}, err
 		}
@@ -89,8 +96,9 @@ func Diff(before, after Snapshot) []Violation {
 	}
 	diffMaps("file", before.Files, after.Files)
 	diffMaps("row", before.Rows, after.Rows)
-	// Rows are keyed by their content, so a changed row shows as one removed
-	// and one added; the detail carries both.
+	// Rows are keyed by a digest of their content, so a changed row shows as
+	// one removed and one added. Only lifecycle rows are snapshotted, so the
+	// details carry no host settings or credentials.
 	sortViolations(out)
 	return out
 }
@@ -133,15 +141,26 @@ func dumpRows(ctx context.Context, db *sql.DB, q string) ([]string, error) {
 
 // describeEntry records what a repeated recovery must not change. A
 // directory's size and times follow its entries, so only its presence counts.
-func describeEntry(info fs.FileInfo) string {
+func describeEntry(p string, info fs.FileInfo) (string, error) {
 	if info.IsDir() {
-		return "directory"
+		return "directory mode=" + info.Mode().Perm().String(), nil
 	}
-	return fmt.Sprintf("%s size=%d mtime=%d", info.Mode().Type(), info.Size(), info.ModTime().UnixNano())
+	d := fmt.Sprintf("%s mode=%s size=%d mtime=%d", info.Mode().Type(), info.Mode().Perm(), info.Size(), info.ModTime().UnixNano())
+	if !info.Mode().IsRegular() {
+		return d, nil
+	}
+	sum, err := hashFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return d + " (vanished)", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return d + " sha256=" + sum, nil
 }
 
 // walkEntries calls fn for every entry below root, skipping a missing root.
-func walkEntries(root string, fn func(string, fs.FileInfo)) error {
+func walkEntries(root string, fn func(string, fs.FileInfo) error) error {
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if p == root && errors.Is(err, fs.ErrNotExist) {
@@ -159,8 +178,7 @@ func walkEntries(root string, fn func(string, fs.FileInfo)) error {
 		if err != nil {
 			return err
 		}
-		fn(p, info)
-		return nil
+		return fn(p, info)
 	})
 	if err != nil {
 		return fmt.Errorf("walk %q: %w", root, err)

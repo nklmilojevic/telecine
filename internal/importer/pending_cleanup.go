@@ -936,3 +936,33 @@ func (imp *Importer) executePendingCleanupActionWithProofs(
 		return false, "", "", fmt.Errorf("unrecognized pending cleanup kind %q for %q", action.Kind, action.Path)
 	}
 }
+
+// SourceHoldPath returns where the cleanup action with this id parks path
+// before unlinking it, so a reader can tell a held source from a deleted one.
+func SourceHoldPath(actionID, path string) string {
+	return pendingCleanupAction{ID: actionID}.sourceHoldPath(path)
+}
+
+// MatchesRecordedIdentity reports whether path is a regular, non-symlink file
+// with the identity a cleanup journal recorded as raw JSON. It only reads.
+func MatchesRecordedIdentity(ctx context.Context, path string, recorded json.RawMessage) (bool, error) {
+	var id fileIdentity
+	if err := json.Unmarshal(recorded, &id); err != nil {
+		return false, fmt.Errorf("decode recorded identity: %w", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	return id.matchesFile(ctx, path, info)
+}
+
+// RecordedIdentity captures path's identity in the form a cleanup journal
+// records it.
+func RecordedIdentity(ctx context.Context, path string) (json.RawMessage, error) {
+	id, err := captureFileIdentity(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}

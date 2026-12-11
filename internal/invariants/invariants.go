@@ -92,7 +92,7 @@ func Check(ctx context.Context, db *sql.DB, in Input) ([]Violation, error) {
 
 	var out []Violation
 	out = append(out, checkCatalog(catalog)...)
-	out = append(out, checkPendingCleanupKeepers(ops.cleanups)...)
+	out = append(out, checkPendingCleanupKeepers(ctx, ops.cleanups)...)
 	keepers, err := checkKeepers(in.Keepers, catalog, roots)
 	if err != nil {
 		return nil, err

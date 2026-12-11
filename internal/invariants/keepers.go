@@ -22,6 +22,8 @@ func checkKeepers(keepers []Keeper, catalog []catalogFile, scan rootScan) ([]Vio
 		}
 		present[sum] = struct{}{}
 	}
+	// Catalog paths that are not regular files already fail I1; hashFile
+	// rejects them without opening, so they count as absent here.
 	catalogued := make(map[string]struct{})
 	for _, f := range catalog {
 		sum, err := hashFile(f.path)
