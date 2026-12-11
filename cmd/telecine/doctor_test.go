@@ -145,3 +145,62 @@ func TestDoctorNeverCreatesADatabase(t *testing.T) {
 		t.Fatalf("doctor created a database: %v", err)
 	}
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func closedDatabase(t *testing.T) string {
+	t.Helper()
+	dataDir := t.TempDir()
+	st, err := store.Open(context.Background(), filepath.Join(dataDir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return dataDir
+}
+
+func TestDoctorFailsWhenItCannotWriteItsReport(t *testing.T) {
+	dataDir := closedDatabase(t)
+	var stderr bytes.Buffer
+	if code := run(context.Background(), []string{"doctor", "--data-dir", dataDir}, failingWriter{}, &stderr, noEnv); code != 1 || !strings.Contains(stderr.String(), "disk full") {
+		t.Fatalf("exit code = %d, stderr = %q; want 1 and the write error", code, stderr.String())
+	}
+}
+
+func TestDoctorRejectsAnExplicitConfigThatDoesNotExist(t *testing.T) {
+	dataDir := closedDatabase(t)
+	var stdout, stderr bytes.Buffer
+	missing := filepath.Join(dataDir, "nope.yaml")
+	if code := run(context.Background(), []string{"doctor", "--data-dir", dataDir, "--config", missing}, &stdout, &stderr, noEnv); code != 1 || !strings.Contains(stderr.String(), missing) {
+		t.Fatalf("exit code = %d, stderr = %q; want an error naming the missing config", code, stderr.String())
+	}
+	stderr.Reset()
+	if code := run(context.Background(), []string{"doctor", "--data-dir", dataDir, "--config", " "}, &stdout, &stderr, noEnv); code != 2 {
+		t.Fatalf("blank --config exit code = %d, want 2 (stderr %q)", code, stderr.String())
+	}
+}
+
+// A stopped server's database on a read-only mount can still be inspected
+// with --stopped, which copies the files instead of locking the source.
+func TestDoctorInspectsAStoppedDatabaseOnAReadOnlyMount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	dataDir := closedDatabase(t)
+	db := filepath.Join(dataDir, "telecine.db")
+	if err := os.Chmod(db, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dataDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dataDir, 0o700); _ = os.Chmod(db, 0o600) })
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"doctor", "--data-dir", dataDir, "--stopped"}, &stdout, &stderr, noEnv); code != 0 {
+		t.Fatalf("exit code = %d (stderr: %s)", code, stderr.String())
+	}
+}
