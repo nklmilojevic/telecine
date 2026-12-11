@@ -261,7 +261,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			AlreadyImported: true,
 			Transfer:        TransferResult{ModeUsed: imp.selectTransferMode(req), AlreadyPresent: true},
 			TrackedDownload: td,
-			Kept:            settled.Problems,
+			Kept:            refused(settled.Problems),
 		}
 		if mf, ok, err := imp.currentMovieFile(ctx, movie.ID, done.Dst); err != nil {
 			return fail("Database read failed", err)
@@ -432,7 +432,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		DestinationPath: destPath,
 		Transfer:        transfer,
 		TrackedDownload: td,
-		Kept:            append(settled.Problems, report.Problems...),
+		Kept:            refused(settled.Problems, report.Problems),
 	}
 	for _, r := range g.Removed() {
 		if r.Kind != fsjournal.KindRetire {
@@ -447,15 +447,31 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		// The import committed; its unfinished removals are retried by the
 		// next import or rescan of this movie and at startup.
 		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", finishErr.Error())
-		return res, finishErr
 	}
 	for _, p := range res.Kept {
 		td.Warn("File kept", p.String())
+	}
+	if finishErr != nil {
+		return res, finishErr
 	}
 	if err := transitionToImported(td, now); err != nil {
 		return &ImportResult{TrackedDownload: td}, err
 	}
 	return res, nil
+}
+
+// refused lists the problems for files the journal kept; a step it will
+// retry is not a kept file.
+func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
+	var out []fsjournal.Problem
+	for _, problems := range reports {
+		for _, p := range problems {
+			if !p.Retry {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
 }
 
 // importedFrom returns the committed place of this movie whose source is
