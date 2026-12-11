@@ -63,14 +63,15 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 	switch o.kind {
 	case KindPlace:
 		if atDst {
-			if !o.published(fsys, dstInfo) {
-				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			// Resume only from this op's own output: its recorded copy, or in
+			// link mode a link of its source. A copy is never a hard link.
+			switch {
+			case o.dstID.sameInode(fsys, dstInfo):
+				return o.dstID, syncDirs(fsys, filepath.Dir(o.dst))
+			case o.mode == PlaceLink && o.srcID.sameInode(fsys, dstInfo):
+				return o.srcID, syncDirs(fsys, filepath.Dir(o.dst))
 			}
-			id := o.dstID
-			if o.srcID.sameInode(fsys, dstInfo) {
-				id = o.srcID
-			}
-			return id, syncDirs(fsys, filepath.Dir(o.dst))
+			return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 		}
 		if o.mode == PlaceLink {
 			err := fsys.Link(o.src, o.dst)
@@ -382,9 +383,10 @@ func (j *Journal) restore(o *op, cause error) error {
 }
 
 // undo reverses one non-destructive op of a group that never committed. It
-// removes only what it can prove the op published. stashed is the retire op
-// that moves the file previously at o.dst aside, if any.
-func (j *Journal) undo(o, stashed *op) error {
+// removes only what it can prove the op published: a link of its source, or
+// its recorded copy still holding the recorded bytes. stashed is the retire
+// op that moves the file previously at o.dst aside, if any.
+func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 	fsys := j.fs
 	switch o.kind {
 	case KindPlace:
@@ -396,7 +398,17 @@ func (j *Journal) undo(o, stashed *op) error {
 			// The replaced file was never moved aside, so nothing was placed.
 			return nil
 		}
-		if !o.published(fsys, info) {
+		switch {
+		case o.srcID.sameInode(fsys, info):
+		case o.dstID.sameInode(fsys, info):
+			ok, err := o.dstID.matchesFile(ctx, fsys, o.dst, info)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return refuse("copy at %q changed after it was published", o.dst)
+			}
+		default:
 			return refuse("%q holds a file the journal did not write", o.dst)
 		}
 		if err := fsys.Remove(o.dst); err != nil {
@@ -516,7 +528,7 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 				stashed = other
 			}
 		}
-		if _, err := report.settle(ctx, groupID, o, o.dst, j.undo(o, stashed)); err != nil {
+		if _, err := report.settle(ctx, groupID, o, o.dst, j.undo(ctx, o, stashed)); err != nil {
 			return err
 		}
 	}

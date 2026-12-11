@@ -15,11 +15,22 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-// failOnce wraps an FS and fails the next call of an operation on a path.
+// failOnce wraps an FS and fails the next call of an operation on a path,
+// or every call when armed with armAlways.
 type failOnce struct {
 	fsjournal.FS
-	mu   sync.Mutex
-	fail map[string]bool
+	mu     sync.Mutex
+	fail   map[string]bool
+	always map[string]bool
+}
+
+func (f *failOnce) armAlways(op, path string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.always == nil {
+		f.always = make(map[string]bool)
+	}
+	f.always[op+" "+path] = true
 }
 
 func (f *failOnce) arm(op, path string) {
@@ -34,6 +45,9 @@ func (f *failOnce) arm(op, path string) {
 func (f *failOnce) hit(op, path string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.always[op+" "+path] {
+		return errors.New("injected persistent " + op + " failure on " + path)
+	}
 	if f.fail[op+" "+path] {
 		delete(f.fail, op+" "+path)
 		return errors.New("injected " + op + " failure on " + path)
@@ -461,5 +475,150 @@ func TestSweptTempFilesStayGoneAfterACrash(t *testing.T) {
 	e.ffs.Crash()
 	if _, ok := e.ffs.Tree()["/downloads/movie.mkv"+fsjournal.TempFileSuffix]; ok {
 		t.Fatal("a swept temp file came back after a crash")
+	}
+}
+
+func TestClosingAFinishedGroupLeavesTheNextGroupsReservation(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/downloads/a.mkv", []byte("a"))
+	e.ffs.WriteFile("/downloads/b.mkv", []byte("b"))
+	a := e.begin()
+	a.Place("/downloads/a.mkv", "/library/M/a.mkv", fsjournal.PlaceLink)
+	if err := a.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b := e.begin()
+	b.Place("/downloads/b.mkv", "/library/M/b.mkv", fsjournal.PlaceLink)
+	if err := b.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.j.Begin(ctx, e.lock, 0); !errors.Is(err, fsjournal.ErrGroupActive) {
+		t.Fatalf("third begin = %v, want ErrGroupActive", err)
+	}
+	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "place:done place:intent" {
+		t.Fatalf("ops = %s", got)
+	}
+}
+
+func TestCopyApplyRefusesAHardLinkOfTheSourceAtItsDestination(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/downloads/movie.mkv", []byte("release"))
+	e.ffs.WriteFile("/library/M/.keep", nil)
+	g := e.begin()
+	g.Place("/downloads/movie.mkv", "/library/M/M.mkv", fsjournal.PlaceCopy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ffs.Link("/downloads/movie.mkv", "/library/M/M.mkv"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); !errors.Is(err, fsjournal.ErrDestinationExists) {
+		t.Fatalf("apply = %v, want ErrDestinationExists", err)
+	}
+	_, _ = g.Close(ctx)
+}
+
+func TestRollbackKeepsAPublishedCopyEditedInPlace(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/M/M.mkv")
+	g := e.begin()
+	g.Place(src, dst, fsjournal.PlaceCopy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(dst, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("EDITED!"), 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	report, err := g.Close(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, dst, "EDITED!")
+	if len(report.Problems) != 1 || report.Problems[0].Retry {
+		t.Fatalf("problems = %+v, want the edited copy reported as kept", report.Problems)
+	}
+}
+
+func TestRecoverFailsWhileAGroupStaysPendingButFinishesTheOthers(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))
+	e.ffs.WriteFile("/library/M/M.mkv", []byte("old"))
+	e.ffs.WriteFile("/downloads/other.mkv", []byte("other"))
+	e.ffs.WriteFile("/downloads/stale"+fsjournal.TempFileSuffix, []byte("x"))
+
+	stuck := e.begin()
+	stuck.Place("/downloads/new.mkv", "/library/M/M.mkv", fsjournal.PlaceLink)
+	stuck.Retire("/library/M/M.mkv", "/library/M/M.mkv")
+	if err := stuck.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := stuck.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hold := fileOps(t, e.st)[1].HoldPath
+	e.fs.armAlways("rename", hold)
+	if _, err := stuck.Close(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("close = %v, want ErrPending", err)
+	}
+	e.lock.Unlock()
+
+	lock2, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Movie(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := e.j.Begin(ctx, lock2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Remove("/downloads/other.mkv")
+	if err := other.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = other.Close(ctx)
+	lock2.Unlock()
+
+	report, err := e.j.Recover(ctx, []string{"/downloads"})
+	if !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("recover = %v, want ErrPending so serving does not start", err)
+	}
+	if _, ok := e.ffs.Tree()["/downloads/other.mkv"]; ok {
+		t.Fatal("the independent committed group was not finished")
+	}
+	if len(report.RemovedTemp) != 0 {
+		t.Fatal("temp files were swept while a group was still open")
+	}
+	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "place:intent retire:intent remove:done" {
+		t.Fatalf("ops = %s", got)
 	}
 }
