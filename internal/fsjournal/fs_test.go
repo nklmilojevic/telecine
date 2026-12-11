@@ -604,3 +604,28 @@ func TestCopyRefusesAStagedTempRewrittenInPlace(t *testing.T) {
 		t.Fatalf("destination exists: %v", err)
 	}
 }
+
+func TestMkdirAllSyncedFollowsASymlinkedAncestor(t *testing.T) {
+	root := tempRoot(t)
+	real := filepath.Join(root, "real")
+	if err := os.Mkdir(real, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsjournal.MkdirAllSynced(fsjournal.OS{}, filepath.Join(root, "link", "Movie", "Extras")); err != nil {
+		t.Fatalf("mkdir under a symlinked ancestor = %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(real, "Movie", "Extras")); err != nil || !info.IsDir() {
+		t.Fatalf("directory not created in the symlink target: %v", err)
+	}
+	file := filepath.Join(root, "file")
+	writeOS(t, file, "x")
+	if err := os.Symlink(file, filepath.Join(root, "filelink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsjournal.MkdirAllSynced(fsjournal.OS{}, filepath.Join(root, "filelink", "sub")); err == nil {
+		t.Fatal("created a directory under a symlink to a file")
+	}
+}

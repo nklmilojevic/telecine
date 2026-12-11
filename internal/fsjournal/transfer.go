@@ -40,14 +40,14 @@ func mkdirAllSynced(fsys FS, dir string) error {
 		if err != nil {
 			return err
 		}
-		if ok && !info.IsDir() {
+		if ok && !isDir(fsys, d, info) {
 			return fmt.Errorf("%q is not a directory", d)
 		}
 		if !ok {
 			err := fsys.Mkdir(d, 0o750)
 			if errors.Is(err, fs.ErrExist) {
 				// Something appeared there meanwhile; it must be a directory.
-				if info, err = fsys.Lstat(d); err == nil && !info.IsDir() {
+				if info, err = fsys.Lstat(d); err == nil && !isDir(fsys, d, info) {
 					err = fmt.Errorf("%q is not a directory", d)
 				}
 			}
@@ -60,6 +60,19 @@ func mkdirAllSynced(fsys FS, dir string) error {
 		}
 	}
 	return nil
+}
+
+// isDir reports whether the existing entry at path is a directory or a
+// symlink to one, as an ancestor such as macOS's /var may be.
+func isDir(fsys FS, path string, info fs.FileInfo) bool {
+	if info.IsDir() {
+		return true
+	}
+	if info.Mode()&fs.ModeSymlink == 0 {
+		return false
+	}
+	_, err := fsys.ReadDir(path)
+	return err == nil
 }
 
 // renameNoReplaceOrLink renames a file without replacing an existing entry,
