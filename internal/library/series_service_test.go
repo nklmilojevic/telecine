@@ -9,7 +9,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1286,7 +1285,7 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 
 	svc := library.NewSeriesService(st, nil)
 
-	// Case 1: Leading-space filename runs on all OSes (including Windows).
+	// Case 1: Leading-space filename.
 	t.Run("leading space relative path", func(t *testing.T) {
 		epLeadingSpace := filepath.Join(seriesDir, " Space.Show.S01E03.mkv")
 		epTrimmedLeading := filepath.Join(seriesDir, "Space.Show.S01E03.mkv")
@@ -1323,9 +1322,6 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 	// Case 2: Stored absolute Path with trailing space must delete the exact whitespace-named file
 	// and leave the trimmed sibling untouched.
 	t.Run("trailing space absolute path", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Windows strips trailing spaces in filenames")
-		}
 		epTrailingSpace := filepath.Join(seasonDir, "Space.Show.S01E01.mkv ")
 		epTrimmed1 := filepath.Join(seasonDir, "Space.Show.S01E01.mkv")
 		if err := os.WriteFile(epTrailingSpace, []byte("trailing-space"), 0o644); err != nil {
@@ -1361,9 +1357,6 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 	// Case 3: Relative-only row with leading/trailing spaces must delete the exact file
 	// and leave the trimmed sibling untouched.
 	t.Run("leading and trailing space relative path", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Windows strips trailing spaces in filenames")
-		}
 		epRelSpace := filepath.Join(seasonDir, " Space.Show.S01E02.mkv ")
 		epTrimmed2 := filepath.Join(seasonDir, "Space.Show.S01E02.mkv")
 		if err := os.WriteFile(epRelSpace, []byte("rel-space"), 0o644); err != nil {

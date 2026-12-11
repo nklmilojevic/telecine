@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -164,7 +163,7 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 			t.Fatal(err)
 		}
 		origMod := origInfo.ModTime()
-		if sidecarSourceSysID(src, origInfo) == "" {
+		if statSysID(origInfo) == "" {
 			t.Skip("filesystem does not expose a stable file ID")
 		}
 
@@ -264,8 +263,8 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 }
 
 func TestRetryPendingTVSidecarsPropagatesLegacyDirectoryReadError(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("POSIX directory permission test requires non-root Unix")
+	if os.Geteuid() == 0 {
+		t.Skip("directory permission test requires a non-root user")
 	}
 	ctx := context.Background()
 	root, downloadDir := t.TempDir(), t.TempDir()

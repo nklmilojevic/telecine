@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -126,12 +125,8 @@ func TransferFile(ctx context.Context, src, dst string, mode TransferMode, hooks
 	return res, nil
 }
 
-// syncDir flushes a directory's entries. Windows has no directory fsync;
-// NTFS journals the rename itself.
+// syncDir flushes a directory's entries.
 func syncDir(dir string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
 	f, err := os.Open(dir)
 	if err != nil {
 		return err

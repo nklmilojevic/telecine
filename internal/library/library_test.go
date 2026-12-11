@@ -10,11 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -31,10 +29,6 @@ import (
 func requireLibrarySymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
-		const windowsPrivilegeNotHeld = syscall.Errno(1314)
-		if runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld) {
-			t.Skipf("symlink privilege unavailable: %v", err)
-		}
 		t.Fatalf("create symlink %q: %v", link, err)
 	}
 }

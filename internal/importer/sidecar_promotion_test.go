@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -67,10 +66,7 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 			}
 			defer func() { _ = st.Close() }()
 			var cfg Config
-			switch runtime.GOOS {
-			case "linux", "darwin", "windows":
-				cfg.TransferHooks.Link = func(string, string) error { return errors.ErrUnsupported }
-			}
+			cfg.TransferHooks.Link = func(string, string) error { return errors.ErrUnsupported }
 			imp := New(st, nil, nil, cfg)
 			dest := filepath.Join(seriesDir, "Show.S01E01.en.srt")
 			stage, backup := sidecarStagePath(dest), sidecarBackupPath(dest)
