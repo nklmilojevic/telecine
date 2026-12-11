@@ -40,19 +40,20 @@ type fileIdentity struct {
 }
 
 type pendingCleanupAction struct {
-	ID               string             `json:"id"`
-	DownloadID       string             `json:"downloadId,omitempty"`
-	DownloadClientID *int64             `json:"downloadClientId,omitempty"`
-	EpisodeIDs       []int64            `json:"episodeIds,omitempty"`
-	Kind             pendingCleanupKind `json:"kind"`
-	Path             string             `json:"path"`
-	KeepPath         string             `json:"keepPath,omitempty"`
-	KeepIdentity     *fileIdentity      `json:"keepIdentity,omitempty"`
-	SourcePath       string             `json:"sourcePath,omitempty"`
-	SourceIdentity   *fileIdentity      `json:"sourceIdentity,omitempty"`
-	IsSidecar        bool               `json:"isSidecar,omitempty"`
-	SidecarStagePath string             `json:"sidecarStagePath,omitempty"`
-	Identity         fileIdentity       `json:"identity"`
+	ID               string               `json:"id"`
+	DownloadID       string               `json:"downloadId,omitempty"`
+	DownloadClientID *int64               `json:"downloadClientId,omitempty"`
+	EpisodeIDs       []int64              `json:"episodeIds,omitempty"`
+	Kind             pendingCleanupKind   `json:"kind"`
+	Path             string               `json:"path"`
+	KeepPath         string               `json:"keepPath,omitempty"`
+	KeepIdentity     *fileIdentity        `json:"keepIdentity,omitempty"`
+	SourcePath       string               `json:"sourcePath,omitempty"`
+	SourceIdentity   *fileIdentity        `json:"sourceIdentity,omitempty"`
+	IsSidecar        bool                 `json:"isSidecar,omitempty"`
+	SidecarStagePath string               `json:"sidecarStagePath,omitempty"`
+	BoundVideo       *episodeVideoBinding `json:"boundVideo,omitempty"`
+	Identity         fileIdentity         `json:"identity"`
 	rawUnknown       json.RawMessage
 }
 
@@ -391,7 +392,14 @@ func (imp *Importer) updatePendingCleanup(
 	if len(retireIDs) == 0 && len(additions) == 0 {
 		return nil
 	}
-	return imp.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	withTx := imp.store.WithTx
+	for _, action := range additions {
+		if action.BoundVideo != nil || action.SidecarStagePath != "" {
+			withTx = imp.store.WithDurableTx
+			break
+		}
+	}
+	return withTx(ctx, func(q *sqlc.Queries) error {
 		existing, err := loadPendingCleanupTx(ctx, q, key)
 		if err != nil {
 			return err
@@ -768,6 +776,11 @@ func (imp *Importer) executePendingCleanupAction(
 ) (retire bool, replacedPath string, recycledPath string, err error) {
 	if action.SidecarStagePath != "" {
 		return false, "", "", fmt.Errorf("sidecar promotion for %q must be reconciled before cleanup", action.KeepPath)
+	}
+	if action.BoundVideo != nil {
+		if err := action.BoundVideo.verify(ctx, imp.store, mediaDir); err != nil {
+			return false, "", "", err
+		}
 	}
 	removeFn := imp.cfg.TransferHooks.removeFn()
 	switch action.Kind {

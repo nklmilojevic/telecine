@@ -38,6 +38,9 @@ func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, key, seriesD
 	if act.KeepIdentity == nil || act.DownloadClientID == nil || stage != sidecarStagePath(dest) || backup != sidecarBackupPath(dest) {
 		return false, fmt.Errorf("invalid subtitle promotion for %q", dest)
 	}
+	if err := act.BoundVideo.verify(ctx, imp.store, seriesDir); err != nil {
+		return false, err
+	}
 	for _, path := range []string{dest, stage, backup} {
 		for _, base := range []string{seriesDir, root} {
 			if resolved, err := resolveContainedLeaf(base, path); err != nil || resolved != path {

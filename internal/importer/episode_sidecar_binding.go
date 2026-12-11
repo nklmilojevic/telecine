@@ -48,7 +48,26 @@ func VerifyEpisodeSidecarBinding(ctx context.Context, st *store.Store, seriesID,
 	if video.Destination != intent.VideoDestination || !slices.Contains(video.Sidecars, intent) || len(video.EpisodeIDs) == 0 {
 		return ErrUnboundEpisodeSidecar
 	}
-	file, err := q.GetEpisodeFile(ctx, commit.EpisodeFileID)
+	return (&episodeVideoBinding{
+		SeriesID: seriesID, FileID: commit.EpisodeFileID, EpisodeIDs: video.EpisodeIDs,
+		Destination: video.Destination, Identity: video.Identity,
+	}).verify(ctx, st, seriesDir)
+}
+
+type episodeVideoBinding struct {
+	SeriesID    int64        `json:"seriesId"`
+	FileID      int64        `json:"fileId"`
+	EpisodeIDs  []int64      `json:"episodeIds"`
+	Destination string       `json:"destination"`
+	Identity    fileIdentity `json:"identity"`
+}
+
+func (v *episodeVideoBinding) verify(ctx context.Context, st *store.Store, seriesDir string) error {
+	if v == nil || v.SeriesID <= 0 || v.FileID <= 0 || len(v.EpisodeIDs) == 0 {
+		return ErrUnboundEpisodeSidecar
+	}
+	q := st.ReadQueries()
+	file, err := q.GetEpisodeFile(ctx, v.FileID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrUnboundEpisodeSidecar
 	}
@@ -59,10 +78,10 @@ func VerifyEpisodeSidecarBinding(ctx context.Context, st *store.Store, seriesID,
 	if err != nil {
 		return err
 	}
-	if file.SeriesID != seriesID || path != video.Destination {
+	if file.SeriesID != v.SeriesID || path != v.Destination {
 		return ErrUnboundEpisodeSidecar
 	}
-	for _, episodeID := range video.EpisodeIDs {
+	for _, episodeID := range v.EpisodeIDs {
 		ep, err := q.GetEpisode(ctx, episodeID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUnboundEpisodeSidecar
@@ -70,7 +89,7 @@ func VerifyEpisodeSidecarBinding(ctx context.Context, st *store.Store, seriesID,
 		if err != nil {
 			return err
 		}
-		if ep.SeriesID != seriesID || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != file.ID {
+		if ep.SeriesID != v.SeriesID || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != file.ID {
 			return ErrUnboundEpisodeSidecar
 		}
 	}
@@ -82,7 +101,7 @@ func VerifyEpisodeSidecarBinding(ctx context.Context, st *store.Store, seriesID,
 	if err != nil {
 		return err
 	}
-	matches, err := video.Identity.matchesFile(ctx, path, info)
+	matches, err := v.Identity.matchesFile(ctx, path, info)
 	if err != nil {
 		return err
 	}

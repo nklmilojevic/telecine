@@ -47,6 +47,8 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 		{"restore old subtitle when staging is unavailable", "stage missing", "old subtitle"},
 		{"finish journaling the already promoted subtitle", "after promotion", "new subtitle"},
 		{"leave the old subtitle if not yet backed up", "before backup", "old subtitle"},
+		{"preserve interrupted files without a video binding", "unbound", ""},
+		{"preserve interrupted files when the video changed", "video replaced", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -104,6 +106,29 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 			const clientID int64 = 42
 			const downloadID = "episode-download"
 			episodes := []int64{1}
+			now := time.Now()
+			video := filepath.Join(seriesDir, "Show.S01E01.mkv")
+			videoID := write(video, "original video")
+			for _, fixture := range []struct {
+				query string
+				args  []any
+			}{
+				{"INSERT INTO quality_profiles (id, name, cutoff, items_json, format_items_json) VALUES (1, 'TV', 1, '[]', '[]')", nil},
+				{"INSERT INTO series (id, tvdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES (1, 1, 'Show', ?, ?, 1, ?)", []any{seriesDir, root, now.Format(time.RFC3339)}},
+				{"INSERT INTO episode_files (id, series_id, season_number, path, relative_path, date_added, quality_json) VALUES (1, 1, 1, ?, ?, ?, '{}')", []any{video, filepath.Base(video), now.Format(time.RFC3339)}},
+				{"INSERT INTO episodes (id, series_id, season_number, episode_number, episode_file_id) VALUES (1, 1, 1, 1, 1)", nil},
+			} {
+				if _, err := st.WriterDB().ExecContext(ctx, fixture.query, fixture.args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			binding := &episodeVideoBinding{SeriesID: seriesID, FileID: 1, EpisodeIDs: episodes, Destination: video, Identity: videoID}
+			switch tc.interruptedAt {
+			case "video replaced":
+				write(video, "unrelated replacement video")
+			case "unbound":
+				binding = nil
+			}
 			replaced := newPendingCleanupAction(pendingCleanupKindReplaced, downloadID, clientID, episodes, backup, dest, oldID)
 			move := newPendingCleanupAction(pendingCleanupKindSource, downloadID, clientID, episodes, source, dest, sourceID)
 			actions := []pendingCleanupAction{replaced, move}
@@ -111,6 +136,7 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 				actions[i].IsSidecar = true
 				actions[i].KeepIdentity = &stageID
 				actions[i].SidecarStagePath = stage
+				actions[i].BoundVideo = binding
 			}
 			key := seriesPendingCleanupKey(seriesID)
 			if err := imp.updatePendingCleanup(ctx, key, nil, actions, time.Now()); err != nil {
@@ -118,6 +144,20 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 			}
 			if _, err := CleanupStaleTempFiles(ctx, []string{root}); err != nil {
 				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if err := imp.reconcileSidecarPromotions(ctx, seriesID, seriesDir, root); !errors.Is(err, ErrUnboundEpisodeSidecar) {
+					t.Fatalf("promotion without verified video = %v", err)
+				}
+				for path, want := range map[string]string{source: "new subtitle", stage: "new subtitle", backup: "old subtitle"} {
+					if got, err := os.ReadFile(path); err != nil || string(got) != want {
+						t.Fatalf("preserved file %q = %q, want %q: %v", path, got, want, err)
+					}
+				}
+				if pending, err := imp.loadPendingCleanup(ctx, key); err != nil || len(pending) != 2 {
+					t.Fatalf("promotion journal was not preserved: %+v, %v", pending, err)
+				}
+				return
 			}
 			for range 2 {
 				if err := imp.reconcileSidecarPromotions(ctx, seriesID, seriesDir, root); err != nil {

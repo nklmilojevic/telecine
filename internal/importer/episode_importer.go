@@ -956,7 +956,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			return result, replacedPrepErr
 		}
 
-		destID, destIDErr := captureTransferIdentity(ctx, destPath, attemptID != 0 || len(pendingActions) > 0)
+		destID, destIDErr := captureTransferIdentity(ctx, destPath, attemptID != 0 || len(pendingActions) > 0 || len(sidecarPool) > 0)
 		if destIDErr == nil && needsSourceCleanup {
 			destIDErr = verifyMoveCopyContents(preTransferSrcID, destID, destPath)
 		}
@@ -1078,7 +1078,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			retireIDs,
 			cand.Path,
 			sourceIdentity,
-			destPath,
+			episodeVideoBinding{
+				SeriesID: series.ID, FileID: createdEF.ID, EpisodeIDs: matchedEpIDs,
+				Destination: destPath, Identity: destID,
+			},
 			seriesDir,
 			matchedRoot,
 			allowedDirs,
@@ -2081,7 +2084,7 @@ func (imp *Importer) transferMatchedSidecars(
 	retireIDs map[string]struct{},
 	videoSrcPath string,
 	videoSrcID *fileIdentity,
-	videoDestPath string,
+	video episodeVideoBinding,
 	seriesDir string,
 	matchedRoot string,
 	allowedDirs []string,
@@ -2102,7 +2105,7 @@ func (imp *Importer) transferMatchedSidecars(
 
 	srcStem := strings.TrimSuffix(filepath.Base(videoSrcPath), filepath.Ext(videoSrcPath))
 	srcDir := filepath.Clean(filepath.Dir(videoSrcPath))
-	destBase := strings.TrimSuffix(videoDestPath, filepath.Ext(videoDestPath))
+	destBase := strings.TrimSuffix(video.Destination, filepath.Ext(video.Destination))
 
 	var transferred []string
 	var cleanupErrs []error
@@ -2234,6 +2237,7 @@ func (imp *Importer) transferMatchedSidecars(
 			actions[i].KeepIdentity = &sidecarDestID
 			actions[i].SourcePath = filepath.Clean(videoSrcPath)
 			actions[i].SourceIdentity = videoSrcID
+			actions[i].BoundVideo = &video
 			if destExists {
 				actions[i].SidecarStagePath = sidecarStagePath(sidecarDest)
 			}
@@ -2243,6 +2247,9 @@ func (imp *Importer) transferMatchedSidecars(
 			return transferred, errors.Join(append(cleanupErrs, err)...)
 		}
 		if destExists {
+			if err := video.verify(ctx, imp.store, seriesDir); err != nil {
+				return transferred, errors.Join(append(cleanupErrs, err)...)
+			}
 			stage := actions[0].SidecarStagePath
 			if err := moveVerifiedSidecarFileNoReplace(ctx, stagedSidecar, stage, sidecarDestID, imp.cfg.TransferHooks); err != nil {
 				_, restoreErr := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, false)
