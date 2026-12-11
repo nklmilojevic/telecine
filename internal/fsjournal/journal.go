@@ -95,10 +95,17 @@ type Problem struct {
 	Kind    Kind
 	Path    string
 	Reason  string
+	// Retry is set when the op stays open and is retried by the next
+	// recovery; otherwise the journal refused and closed it.
+	Retry bool
 }
 
 func (p Problem) String() string {
-	return fmt.Sprintf("%s op %d of group %s on %q: %s", p.Kind, p.Seq, p.GroupID, p.Path, p.Reason)
+	s := fmt.Sprintf("%s op %d of group %s on %q: %s", p.Kind, p.Seq, p.GroupID, p.Path, p.Reason)
+	if p.Retry {
+		s += " (will retry)"
+	}
+	return s
 }
 
 // Placed describes a destination written by a non-destructive op.
@@ -176,14 +183,19 @@ type Group struct {
 	report Report
 }
 
-// Begin opens a group for the media held by lock. Unfinished groups for the
-// same media are recovered first. jobID is 0 when no download job applies.
+// Begin opens a group for the media held by lock. A lock runs one group at a
+// time, until Finish or Close. Unfinished groups for the same media are
+// recovered first. jobID is 0 when no download job applies.
 func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Group, error) {
 	if err := lock.check(j.st); err != nil {
 		return nil, err
 	}
+	if err := lock.reserve(); err != nil {
+		return nil, err
+	}
 	report, err := j.recoverMedia(ctx, lock.Media())
 	if err != nil {
+		lock.unreserve()
 		return nil, fmt.Errorf("recover unfinished file operations for %s: %w", lock.Media(), err)
 	}
 	var raw [16]byte
@@ -324,6 +336,7 @@ func (g *Group) validate(ctx context.Context) error {
 		}
 	}
 	stashed := make(map[string]bool)
+	keepers := make(map[string]bool)
 	for _, o := range g.ops {
 		if o.kind == KindRetire && written[o.src] != nil {
 			if o.dst != o.src {
@@ -331,6 +344,14 @@ func (g *Group) validate(ctx context.Context) error {
 			}
 			o.stash = true
 			stashed[o.src] = true
+		} else if o.kind == KindRetire && o.src == o.dst {
+			return fmt.Errorf("retire of %q keeps itself: the group must write a replacement there", o.src)
+		}
+		if o.kind == KindRetire || o.kind == KindRemoveSource {
+			keepers[o.dst] = true
+			if w := written[o.dst]; w != nil && w.kind == KindMoveDir {
+				return fmt.Errorf("moved directory %q cannot keep a file", o.dst)
+			}
 		}
 	}
 
@@ -370,7 +391,12 @@ func (g *Group) validate(ctx context.Context) error {
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("rename source %q is not a regular file", o.src)
 			}
-			o.srcID = statIdentity(fsys, info)
+			if keepers[o.dst] {
+				// The renamed file keeps another; removal needs its digest.
+				o.srcID, err = full(o.src)
+			} else {
+				o.srcID = statIdentity(fsys, info)
+			}
 		case KindMoveDir:
 			info, lerr := fsys.Lstat(o.src)
 			if lerr != nil {
@@ -387,7 +413,8 @@ func (g *Group) validate(ctx context.Context) error {
 			return err
 		}
 		if (o.kind == KindRetire || o.kind == KindRemoveSource) && written[o.dst] == nil {
-			if _, err := full(o.dst); err != nil {
+			// An existing keeper is pinned now and must still match at Apply.
+			if o.dstID, err = full(o.dst); err != nil {
 				return fmt.Errorf("keeper %q: %w", o.dst, err)
 			}
 		}
@@ -396,7 +423,8 @@ func (g *Group) validate(ctx context.Context) error {
 }
 
 // Apply performs the non-destructive ops. Every destination is published
-// without replacing anything and its directory is synced.
+// without replacing anything and its directory is synced. After a failure
+// Apply can be called again: steps already done are verified and kept.
 func (g *Group) Apply(ctx context.Context) error {
 	if err := g.ready(stageIntended); err != nil {
 		return err
@@ -428,11 +456,17 @@ func (g *Group) Apply(ctx context.Context) error {
 			o.dstID = id
 			continue
 		}
-		id, _, err := captureIdentity(ctx, g.j.fs, o.dst)
+		info, err := g.j.fs.Lstat(o.dst)
 		if err != nil {
 			return fmt.Errorf("keeper %q: %w", o.dst, err)
 		}
-		o.dstID = id
+		ok, err := o.dstID.matchesFile(ctx, g.j.fs, o.dst, info)
+		if err != nil {
+			return fmt.Errorf("keeper %q: %w", o.dst, err)
+		}
+		if !ok {
+			return fmt.Errorf("keeper %q changed after it was recorded", o.dst)
+		}
 	}
 	g.stage = stageApplied
 	return nil
@@ -498,14 +532,22 @@ func (g *Group) Finish(ctx context.Context) (Report, error) {
 		return g.report, err
 	}
 	g.stage = stageFinished
+	g.lock.unreserve()
 	return g.report, nil
 }
 
 // Close rolls back a group that has not committed and makes it unusable. A
-// committed group that did not finish is completed by the next Begin for the
-// same media or by Recover. Close does not release the media lock.
+// committed group that did not finish, or a rollback that returns
+// ErrPending, is completed by the next Begin for the same media or by
+// Recover. Close frees the lock for another group but does not release it.
 func (g *Group) Close(ctx context.Context) (Report, error) {
-	defer func() { g.stage = stageClosed }()
+	if g.stage == stageClosed {
+		return g.report, nil
+	}
+	defer func() {
+		g.stage = stageClosed
+		g.lock.unreserve()
+	}()
 	if g.stage != stageIntended && g.stage != stageApplied {
 		return g.report, nil
 	}

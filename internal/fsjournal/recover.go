@@ -39,8 +39,9 @@ func Recover(ctx context.Context, st *store.Store, roots []string) (Report, erro
 }
 
 // Recover rolls back every group that never committed, rolls forward every
-// group that did, then deletes stale temp files under roots. Running it again
-// changes nothing.
+// group that did, then deletes stale temp files under roots. A group that
+// fails on a filesystem error stays open, is listed with Retry problems and
+// does not stop the others. Running it again changes nothing.
 func (j *Journal) Recover(ctx context.Context, roots []string) (Report, error) {
 	rows, err := j.st.ReadQueries().ListOpenFileOps(ctx)
 	if err != nil {
@@ -56,7 +57,7 @@ func (j *Journal) Recover(ctx context.Context, roots []string) (Report, error) {
 		r, err := j.recoverGroup(ctx, group)
 		lock.Unlock()
 		report.merge(r)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrPending) {
 			return report, err
 		}
 	}
@@ -122,9 +123,11 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 }
 
 // removeStaleTemps deletes every regular *.telecine.tmp file under roots. No
-// group is open once journal recovery has run, so none of them is in use.
+// group is open once journal recovery has run, so none of them is in use. A
+// root that fails does not stop the sweep of the others.
 func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]string, error) {
 	var removed []string
+	var errs []error
 	seen := make(map[string]struct{})
 	var walk func(dir string) error
 	walk = func(dir string) error {
@@ -140,14 +143,15 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 			switch {
 			case e.IsDir():
 				if err := walk(p); err != nil {
-					return err
+					errs = append(errs, err)
 				}
 			case e.Type().IsRegular() && strings.HasSuffix(e.Name(), TempFileSuffix):
 				if _, dup := seen[p]; dup {
 					continue
 				}
 				if err := j.fs.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-					return fmt.Errorf("remove stale temp file %q: %w", p, err)
+					errs = append(errs, fmt.Errorf("remove stale temp file %q: %w", p, err))
+					continue
 				}
 				seen[p] = struct{}{}
 				removed = append(removed, p)
@@ -156,21 +160,24 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 		return nil
 	}
 	for _, root := range roots {
-		root = strings.TrimSpace(root)
-		if root == "" {
+		if strings.TrimSpace(root) == "" {
 			continue
 		}
 		root = filepath.Clean(root)
 		info, ok, err := exists(j.fs, root)
 		if err != nil {
-			return removed, fmt.Errorf("stat cleanup root %q: %w", root, err)
+			errs = append(errs, fmt.Errorf("stat cleanup root %q: %w", root, err))
+			continue
 		}
 		if !ok || !info.IsDir() {
 			continue
 		}
 		if err := walk(root); err != nil {
+			errs = append(errs, err)
+		}
+		if err := ctx.Err(); err != nil {
 			return removed, err
 		}
 	}
-	return removed, nil
+	return removed, errors.Join(errs...)
 }

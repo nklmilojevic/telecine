@@ -12,85 +12,177 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
+// ErrPending means a group could not be completed. Its ops stay open and the
+// next Begin for the same media or the next Recover retries them.
+var ErrPending = errors.New("file operations left pending")
+
+// refusal is an outcome the journal will not proceed past: the file is kept,
+// the op is closed as aborted and the reason is reported. Every other
+// failure leaves the op open to be retried.
+type refusal struct{ err error }
+
+func (r *refusal) Error() string { return r.err.Error() }
+func (r *refusal) Unwrap() error { return r.err }
+
+func refuse(format string, args ...any) error {
+	return &refusal{err: fmt.Errorf(format, args...)}
+}
+
+func isRefusal(err error) bool {
+	var r *refusal
+	return errors.As(err, &r)
+}
+
+func pending(err error) error {
+	return fmt.Errorf("%w: %w", ErrPending, err)
+}
+
+func sameEntry(fsys FS, a, b fs.FileInfo) bool {
+	id := fsys.SysID(a)
+	return id != "" && id == fsys.SysID(b)
+}
+
+// published reports whether info is an entry this place op created: a hard
+// link of its recorded source, or the copy whose identity was recorded
+// before it was published.
+func (o *op) published(fsys FS, info fs.FileInfo) bool {
+	return o.srcID.sameInode(fsys, info) || o.dstID.sameInode(fsys, info)
+}
+
+// applyNonDestructive performs one non-destructive op. It is resumable: an
+// op whose result is already on disk is verified and its directories synced.
 func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, error) {
 	fsys := j.fs
 	if err := mkdirAllSynced(fsys, filepath.Dir(o.dst)); err != nil {
 		return Identity{}, err
 	}
-	var id Identity
+	dstInfo, atDst, err := exists(fsys, o.dst)
+	if err != nil {
+		return Identity{}, err
+	}
 	switch o.kind {
 	case KindPlace:
-		linked := false
+		if atDst {
+			if !o.published(fsys, dstInfo) {
+				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			}
+			id := o.dstID
+			if o.srcID.sameInode(fsys, dstInfo) {
+				id = o.srcID
+			}
+			return id, syncDirs(fsys, filepath.Dir(o.dst))
+		}
 		if o.mode == PlaceLink {
 			err := fsys.Link(o.src, o.dst)
 			switch {
 			case err == nil:
-				linked = true
+				info, err := fsys.Lstat(o.dst)
+				if err != nil {
+					return Identity{}, err
+				}
+				if statIdentity(fsys, info) != (Identity{Size: o.srcID.Size, ModTimeUnix: o.srcID.ModTimeUnix, SysID: o.srcID.SysID}) {
+					_ = fsys.Remove(o.dst)
+					return Identity{}, fmt.Errorf("source %q changed after it was recorded", o.src)
+				}
+				return o.srcID, syncDirs(fsys, filepath.Dir(o.dst))
 			case errors.Is(err, fs.ErrExist):
 				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 			case !isEXDEV(err):
 				return Identity{}, err
 			}
 		}
-		if linked {
-			info, err := fsys.Lstat(o.dst)
-			if err != nil {
-				return Identity{}, err
-			}
-			if !o.srcID.sameInode(fsys, info) || statIdentity(fsys, info) != (Identity{Size: o.srcID.Size, ModTimeUnix: o.srcID.ModTimeUnix, SysID: o.srcID.SysID}) {
-				_ = fsys.Remove(o.dst)
-				return Identity{}, fmt.Errorf("source %q changed after it was recorded", o.src)
-			}
-			id = o.srcID
-		} else {
-			var err error
-			if id, err = copyAtomic(ctx, fsys, o.src, o.dst, o.srcID); err != nil {
-				return Identity{}, err
-			}
+		id, err := copyAtomic(ctx, fsys, o.src, o.dst, o.srcID, func(staged Identity) error {
+			o.dstID = staged
+			return j.recordDstIdentity(ctx, o)
+		})
+		if err != nil {
+			return Identity{}, err
 		}
 		return id, syncDirs(fsys, filepath.Dir(o.dst))
 
 	case KindRename, KindMoveDir:
-		var err error
-		if o.kind == KindRename {
-			err = renameNoReplaceOrLink(fsys, o.src, o.dst)
-		} else {
-			err = fsys.RenameNoReplace(o.src, o.dst)
-			if isEXDEV(err) {
+		srcInfo, atSrc, err := exists(fsys, o.src)
+		if err != nil {
+			return Identity{}, err
+		}
+		if !atDst || !o.srcID.sameInode(fsys, dstInfo) {
+			if atDst {
+				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			}
+			if !atSrc || !o.srcID.sameInode(fsys, srcInfo) || srcInfo.IsDir() != (o.kind == KindMoveDir) {
+				return Identity{}, fmt.Errorf("%q changed after it was recorded", o.src)
+			}
+			if o.kind == KindRename {
+				err = renameNoReplaceOrLink(fsys, o.src, o.dst)
+			} else if err = fsys.RenameNoReplace(o.src, o.dst); isEXDEV(err) {
 				err = fmt.Errorf("directory move crosses filesystems: %w", err)
 			}
+			if errors.Is(err, fs.ErrExist) {
+				err = fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			}
+			if err != nil {
+				return Identity{}, err
+			}
+			if dstInfo, err = fsys.Lstat(o.dst); err != nil {
+				return Identity{}, err
+			}
+			if !o.srcID.sameInode(fsys, dstInfo) {
+				return Identity{}, fmt.Errorf("%q is not the renamed entry", o.dst)
+			}
+		} else if atSrc && o.kind == KindRename && o.srcID.sameInode(fsys, srcInfo) {
+			// A link-fallback rename stopped between its link and unlink.
+			if err := syncDirs(fsys, filepath.Dir(o.dst)); err != nil {
+				return Identity{}, err
+			}
+			if err := fsys.Remove(o.src); err != nil {
+				return Identity{}, err
+			}
 		}
-		if errors.Is(err, fs.ErrExist) {
-			err = fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
-		}
-		if err != nil {
-			return Identity{}, err
-		}
-		info, err := fsys.Lstat(o.dst)
-		if err != nil {
-			return Identity{}, err
-		}
-		if !o.srcID.sameInode(fsys, info) {
-			return Identity{}, fmt.Errorf("%q is not the renamed entry", o.dst)
-		}
+		id := statIdentity(fsys, dstInfo)
+		id.ContentHash = o.srcID.ContentHash
 		// The new entry must be durable before the old one may disappear.
-		return statIdentity(fsys, info), syncDirs(fsys, filepath.Dir(o.dst), filepath.Dir(o.src))
+		return id, syncDirs(fsys, filepath.Dir(o.dst), filepath.Dir(o.src))
 	}
 	return Identity{}, fmt.Errorf("%s is not a non-destructive op", o.kind)
 }
 
+// recordDstIdentity durably records the identity of a copy before it is
+// published, so rollback can tell the group's copy from any other file.
+func (j *Journal) recordDstIdentity(ctx context.Context, o *op) error {
+	return j.withTx(ctx, func(q *sqlc.Queries) error {
+		return q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: o.dstID.encode(), ID: o.id})
+	})
+}
+
 // stash moves a library file that the group replaces in place into its hold,
-// so the new file can be published without replacing anything.
+// so the new file can be published without replacing anything. It is
+// resumable.
 func (j *Journal) stash(ctx context.Context, o *op) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	fsys := j.fs
-	info, err := fsys.Lstat(o.src)
+	holdInfo, held, err := exists(fsys, o.hold)
 	if err != nil {
 		return err
 	}
-	if !o.srcID.sameInode(fsys, info) || info.Size() != o.srcID.Size {
+	srcInfo, atSrc, err := exists(fsys, o.src)
+	if err != nil {
+		return err
+	}
+	if held && o.srcID.sameInode(fsys, holdInfo) {
+		if atSrc && sameEntry(fsys, srcInfo, holdInfo) {
+			// A link-fallback rename stopped between its link and unlink.
+			if err := syncDirs(fsys, filepath.Dir(o.hold)); err != nil {
+				return err
+			}
+			if err := fsys.Remove(o.src); err != nil {
+				return err
+			}
+		}
+		return syncDirs(fsys, filepath.Dir(o.hold), filepath.Dir(o.src))
+	}
+	if !atSrc || !o.srcID.sameInode(fsys, srcInfo) || srcInfo.Size() != o.srcID.Size {
 		return fmt.Errorf("%q changed after it was recorded", o.src)
 	}
 	if err := j.makeHoldDir(o.hold); err != nil {
@@ -111,7 +203,7 @@ func (j *Journal) makeHoldDir(hold string) error {
 			return lerr
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("hold %q is not a directory", dir)
+			return refuse("hold %q is not a directory", dir)
 		}
 		return nil
 	}
@@ -138,8 +230,18 @@ func (j *Journal) removeHoldDir(hold string) error {
 	return nil
 }
 
+func (j *Journal) cleanHold(o *op) error {
+	if err := j.removeHoldDir(o.hold); err != nil {
+		return err
+	}
+	return syncDirs(j.fs, filepath.Dir(o.src))
+}
+
 // applyDestructive removes the file of a committed retire, remove_source or
-// remove op. Unless ctx ended, an error means the file was kept.
+// remove op: it moves the file into the op's hold, verifies it there and
+// verifies the keeper, then unlinks it. A refusal means the file was kept;
+// any other error leaves the op to be retried, and a retry finds the file in
+// the hold or already gone.
 func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 	fsys := j.fs
 	parent := filepath.Dir(o.src)
@@ -147,20 +249,17 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 	if err != nil {
 		return err
 	}
+	srcInfo, atSrc, err := exists(fsys, o.src)
+	if err != nil {
+		return err
+	}
 	if !held {
-		if o.stash {
-			// A stashed file only ever lives in the hold.
+		if o.stash || !atSrc {
+			// A stashed file only ever lives in the hold; otherwise it is gone.
 			return j.cleanHold(o)
 		}
-		info, atSrc, err := exists(fsys, o.src)
-		if err != nil {
-			return err
-		}
-		if !atSrc {
-			return j.cleanHold(o)
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%q is not a regular file", o.src)
+		if !srcInfo.Mode().IsRegular() {
+			return refuse("%q is not a regular file", o.src)
 		}
 		if err := j.makeHoldDir(o.hold); err != nil {
 			return err
@@ -171,110 +270,134 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 		if heldInfo, err = fsys.Lstat(o.hold); err != nil {
 			return err
 		}
+		if srcInfo, atSrc, err = exists(fsys, o.src); err != nil {
+			return err
+		}
 	}
 
 	matched, err := o.srcID.matchesFile(ctx, fsys, o.hold, heldInfo)
-	if err := ctx.Err(); err != nil {
-		return err
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
 	}
 	if err != nil || !matched {
-		return j.restore(o, errors.Join(errors.New("file changed since it was recorded"), err))
+		return j.restore(o, &refusal{err: errors.Join(errors.New("file changed since it was recorded"), err)})
 	}
 	if o.kind != KindRemove {
 		if err := j.verifyKeeper(ctx, o); err != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
-			return j.restore(o, err)
+			if isRefusal(err) {
+				return j.restore(o, err)
+			}
+			return err
+		}
+	}
+	if atSrc && !o.stash && sameEntry(fsys, srcInfo, heldInfo) {
+		// A link-fallback move into the hold stopped before its unlink; the
+		// public name is the verified file too.
+		if err := fsys.Remove(o.src); err != nil {
+			return err
 		}
 	}
 	if err := fsys.Remove(o.hold); err != nil {
-		return j.restore(o, err)
+		return err
 	}
 	if err := j.removeHoldDir(o.hold); err != nil {
 		return err
 	}
-	if err := syncDirs(fsys, parent); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (j *Journal) cleanHold(o *op) error {
-	if err := j.removeHoldDir(o.hold); err != nil {
-		return err
-	}
-	return syncDirs(j.fs, filepath.Dir(o.src))
+	return syncDirs(fsys, parent)
 }
 
 // verifyKeeper proves the superseding file exists with the identity recorded
-// at commit and that its directory entry is durable.
+// at commit, and that its data and directory entry are durable.
 func (j *Journal) verifyKeeper(ctx context.Context, o *op) error {
 	if o.dstID.ContentHash == "" {
-		return fmt.Errorf("no recorded identity for keeper %q", o.dst)
+		return refuse("no recorded identity for keeper %q", o.dst)
 	}
 	info, err := j.fs.Lstat(o.dst)
+	if errors.Is(err, fs.ErrNotExist) {
+		return refuse("keeper %q is missing", o.dst)
+	}
 	if err != nil {
-		return fmt.Errorf("keeper %q unavailable: %v", o.dst, err)
+		return err
 	}
 	ok, err := o.dstID.matchesFile(ctx, j.fs, o.dst, info)
 	if err != nil {
-		return fmt.Errorf("verify keeper %q: %v", o.dst, err)
+		return refuse("verify keeper %q: %v", o.dst, err)
 	}
 	if !ok {
-		return fmt.Errorf("keeper %q no longer matches the committed file", o.dst)
+		return refuse("keeper %q no longer matches the committed file", o.dst)
+	}
+	f, err := j.fs.Open(o.dst)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	_ = f.Close()
+	if err != nil {
+		return fmt.Errorf("flush keeper %q: %w", o.dst, err)
+	}
+	if err := verifySnapshot(j.fs, o.dst, info); err != nil {
+		return refuse("keeper %q: %v", o.dst, err)
 	}
 	return syncDirs(j.fs, filepath.Dir(o.dst))
 }
 
-// restore puts a held file back at its original path and returns cause
-// joined with anything that went wrong. If that path is taken the file stays
-// in the hold.
+// restore puts a held file back at its original path and returns cause.
+// If that path holds a different file, the held one stays where it is and
+// the result is a refusal. A failure to restore is returned for a retry.
 func (j *Journal) restore(o *op, cause error) error {
-	var errs []error
-	if cause != nil {
-		errs = append(errs, cause)
+	fsys := j.fs
+	holdInfo, held, err := exists(fsys, o.hold)
+	if err != nil {
+		return err
 	}
-	if _, taken, err := exists(j.fs, o.src); err != nil || taken {
-		errs = append(errs, fmt.Errorf("%q is occupied; kept at %q", o.src, o.hold), err)
-	} else if err := renameNoReplaceOrLink(j.fs, o.hold, o.src); err != nil {
-		errs = append(errs, fmt.Errorf("kept at %q: %w", o.hold, err))
+	if !held {
+		if err := j.cleanHold(o); err != nil {
+			return err
+		}
+		return cause
+	}
+	srcInfo, taken, err := exists(fsys, o.src)
+	if err != nil {
+		return err
+	}
+	if taken && !sameEntry(fsys, srcInfo, holdInfo) {
+		return &refusal{err: errors.Join(cause, fmt.Errorf("%q is occupied; kept at %q", o.src, o.hold))}
+	}
+	if taken {
+		// A link-fallback restore stopped before its unlink.
+		err = fsys.Remove(o.hold)
 	} else {
-		errs = append(errs, j.removeHoldDir(o.hold), syncDirs(j.fs, filepath.Dir(o.src)))
+		err = renameNoReplaceOrLink(fsys, o.hold, o.src)
 	}
-	return errors.Join(errs...)
+	if err != nil {
+		return err
+	}
+	if err := j.cleanHold(o); err != nil {
+		return err
+	}
+	return cause
 }
 
-// undo reverses one non-destructive op of a group that never committed.
-// Unless ctx ended, an error means something was left in place.
-// stashed is the retire op that moves the file previously at o.dst aside.
-func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
+// undo reverses one non-destructive op of a group that never committed. It
+// removes only what it can prove the op published. stashed is the retire op
+// that moves the file previously at o.dst aside, if any.
+func (j *Journal) undo(o, stashed *op) error {
 	fsys := j.fs
 	switch o.kind {
 	case KindPlace:
-		if err := fsys.Remove(tempPathFor(o.dst)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
 		info, ok, err := exists(fsys, o.dst)
 		if err != nil || !ok {
 			return err
 		}
-		ours := o.srcID.sameInode(fsys, info)
-		if !ours {
-			ours, err = o.srcID.sameContent(ctx, fsys, o.dst, info)
-			if cerr := ctx.Err(); cerr != nil {
-				return cerr
-			}
-			if err != nil {
-				return err
-			}
+		if stashed != nil && stashed.srcID.sameInode(fsys, info) {
+			// The replaced file was never moved aside, so nothing was placed.
+			return nil
 		}
-		if !ours {
-			if stashed != nil && stashed.srcID.sameInode(fsys, info) {
-				// The replaced file was never moved aside, so nothing was placed.
-				return nil
-			}
-			return fmt.Errorf("%q holds a file the journal did not write", o.dst)
+		if !o.published(fsys, info) {
+			return refuse("%q holds a file the journal did not write", o.dst)
 		}
 		if err := fsys.Remove(o.dst); err != nil {
 			return err
@@ -294,7 +417,7 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			if atSrc {
 				return nil
 			}
-			return fmt.Errorf("%q is missing and %q is not the renamed entry", o.src, o.dst)
+			return refuse("%q is missing and %q is not the renamed entry", o.src, o.dst)
 		}
 		if atSrc {
 			if o.kind == KindRename && o.srcID.sameInode(fsys, srcInfo) {
@@ -303,7 +426,7 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 				}
 				return syncDirs(fsys, filepath.Dir(o.dst))
 			}
-			return fmt.Errorf("%q is occupied; renamed entry kept at %q", o.src, o.dst)
+			return refuse("%q is occupied; renamed entry kept at %q", o.src, o.dst)
 		}
 		if o.kind == KindRename {
 			err = renameNoReplaceOrLink(fsys, o.dst, o.src)
@@ -315,29 +438,19 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		}
 		return syncDirs(fsys, filepath.Dir(o.src), filepath.Dir(o.dst))
 	}
-	return fmt.Errorf("%s cannot be undone", o.kind)
-}
-
-// unstash returns a held library file to its path when the group that
-// replaced it never committed.
-func (j *Journal) unstash(o *op) error {
-	_, held, err := exists(j.fs, o.hold)
-	if err != nil {
-		return err
-	}
-	if held {
-		return j.restore(o, nil)
-	}
-	return j.cleanHold(o)
+	return refuse("%s cannot be undone", o.kind)
 }
 
 func (j *Journal) finish(ctx context.Context, o *op, st status) error {
+	finished := sql.NullString{String: j.now(), Valid: true}
 	err := j.withTx(ctx, func(q *sqlc.Queries) error {
-		return q.FinishFileOp(ctx, sqlc.FinishFileOpParams{
-			Status:     string(st),
-			FinishedAt: sql.NullString{String: j.now(), Valid: true},
-			ID:         o.id,
-		})
+		var err error
+		if st == statusDone {
+			_, err = q.MarkFileOpDone(ctx, sqlc.MarkFileOpDoneParams{FinishedAt: finished, ID: o.id})
+		} else {
+			_, err = q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: o.id})
+		}
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("mark %s op %d %s: %w", o.kind, o.seq, st, err)
@@ -346,17 +459,24 @@ func (j *Journal) finish(ctx context.Context, o *op, st status) error {
 	return nil
 }
 
-// keep records err as a kept-file problem, unless ctx ended, in which case
-// the caller stops and the op stays open for the next recovery.
-func (r *Report) keep(ctx context.Context, groupID string, o *op, path string, err error) error {
+// settle classifies the outcome of one filesystem step. A refusal is
+// recorded as a problem and reported as kept; any other failure is recorded
+// for a retry and returned as ErrPending. A context error is returned as is.
+func (r *Report) settle(ctx context.Context, groupID string, o *op, path string, err error) (kept bool, _ error) {
 	if err == nil {
-		return nil
+		return false, nil
 	}
 	if cerr := ctx.Err(); cerr != nil {
-		return cerr
+		return false, cerr
 	}
-	r.Problems = append(r.Problems, Problem{GroupID: groupID, Seq: o.seq, Kind: o.kind, Path: path, Reason: err.Error()})
-	return nil
+	p := Problem{GroupID: groupID, Seq: o.seq, Kind: o.kind, Path: path, Reason: err.Error()}
+	if isRefusal(err) {
+		r.Problems = append(r.Problems, p)
+		return true, nil
+	}
+	p.Retry = true
+	r.Problems = append(r.Problems, p)
+	return false, pending(err)
 }
 
 // rollForward completes a committed group.
@@ -367,10 +487,11 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 		}
 		result := statusDone
 		if o.kind.destructive() {
-			if err := j.applyDestructive(ctx, o); err != nil {
-				if kerr := report.keep(ctx, groupID, o, o.src, err); kerr != nil {
-					return kerr
-				}
+			kept, err := report.settle(ctx, groupID, o, o.src, j.applyDestructive(ctx, o))
+			if err != nil {
+				return err
+			}
+			if kept {
 				result = statusAborted
 			}
 		}
@@ -382,7 +503,7 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 }
 
 // rollBack reverses a group that never committed. Sources are untouched by
-// construction; only what the group published is removed.
+// construction; only what the group provably published is removed.
 func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, report *Report) error {
 	for i := len(ops) - 1; i >= 0; i-- {
 		o := ops[i]
@@ -395,13 +516,13 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 				stashed = other
 			}
 		}
-		if err := report.keep(ctx, groupID, o, o.dst, j.undo(ctx, o, stashed)); err != nil {
+		if _, err := report.settle(ctx, groupID, o, o.dst, j.undo(o, stashed)); err != nil {
 			return err
 		}
 	}
 	for _, o := range ops {
 		if o.status == statusIntent && o.stash {
-			if err := report.keep(ctx, groupID, o, o.src, j.unstash(o)); err != nil {
+			if _, err := report.settle(ctx, groupID, o, o.src, j.restore(o, nil)); err != nil {
 				return err
 			}
 		}
