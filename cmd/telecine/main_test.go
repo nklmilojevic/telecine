@@ -23,6 +23,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/api/sonarr"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/prowlarrimport"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/sonarrimport"
@@ -964,5 +965,65 @@ func TestTVCommandAdapterTranslatesCommandConflict(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "importMode") {
 		t.Fatalf("conflicting EnqueueCommand err = %q, want importMode details preserved", err.Error())
+	}
+}
+
+func TestServeRefusesToStartOverAPendingJournalGroup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only directory that keeps the group pending")
+	}
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	lib := filepath.Join(t.TempDir(), "lib")
+	src := filepath.Join(t.TempDir(), "movie.mkv")
+	if err := os.WriteFile(src, []byte("release"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// An interrupted import: its intent is recorded and its link published,
+	// but the process never closed the group.
+	st, err := store.Open(ctx, filepath.Join(dataDir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := fsjournal.New(st, fsjournal.OS{}).Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, filepath.Join(lib, "movie.mkv"), fsjournal.PlaceLink)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Rollback cannot unlink the published file, so the group stays pending.
+	if err := os.Chmod(lib, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lib, 0o750) })
+
+	opts, err := parseServeOptions([]string{
+		"--data-dir", dataDir,
+		"--host", "127.0.0.1",
+		"--port", fmt.Sprintf("%d", allocateFreePort(t)),
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var logBuf syncBuffer
+	err = runServe(runCtx, opts, &logBuf, func(string) (string, bool) { return "", false })
+	if !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("runServe = %v, want fsjournal.ErrPending; logs:\n%s", err, logBuf.String())
 	}
 }
