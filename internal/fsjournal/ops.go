@@ -144,7 +144,11 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 // published, so rollback can tell the group's copy from any other file.
 func (j *Journal) recordDstIdentity(ctx context.Context, o *op) error {
 	return j.withTx(ctx, func(q *sqlc.Queries) error {
-		return q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: o.dstID.encode(), ID: o.id})
+		n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: o.dstID.encode(), ID: o.id})
+		if err == nil && n != 1 {
+			err = fmt.Errorf("stage copy for %q: %s op %d is no longer an intent", o.dst, o.kind, o.seq)
+		}
+		return err
 	})
 }
 
@@ -392,7 +396,8 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			return nil
 		}
 		switch {
-		case o.srcID.sameInode(fsys, info):
+		case o.mode == PlaceLink && o.srcID.sameInode(fsys, info):
+			// The op's own link; removing it loses nothing, the source stays.
 		case o.dstID.sameInode(fsys, info):
 			ok, err := o.dstID.matchesFile(ctx, fsys, o.dst, info)
 			if err != nil {
