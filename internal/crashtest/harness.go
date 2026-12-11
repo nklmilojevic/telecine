@@ -98,7 +98,8 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 		crasher.Release()
 		if started {
 			select {
-			case <-done:
+			case err := <-done:
+				_ = err // What a released replay does is never inspected.
 			case <-time.After(runTimeout):
 			}
 		}
