@@ -15,7 +15,7 @@ var ErrDestinationExists = errors.New("destination already exists")
 
 const copyBufferSize = 1 << 20
 
-func exists(fsys FS, path string) (fs.FileInfo, bool, error) {
+func exists(fsys pathFS, path string) (fs.FileInfo, bool, error) {
 	info, err := fsys.Lstat(path)
 	if err == nil {
 		return info, true, nil
@@ -26,12 +26,12 @@ func exists(fsys FS, path string) (fs.FileInfo, bool, error) {
 	return nil, false, err
 }
 
-// mkdirAllSynced creates dir and any missing parents and syncs the parent of
-// every directory on the path, created now or by an earlier attempt whose
-// sync failed, so the whole path survives a crash.
-func mkdirAllSynced(fsys FS, dir string) error {
+// mkdirAllSynced creates dir and any missing parents below root and syncs
+// the parent of every directory on the path, created now or by an earlier
+// attempt whose sync failed, so the whole path survives a crash.
+func mkdirAllSynced(fsys pathFS, root, dir string) error {
 	var chain []string
-	for d := filepath.Clean(dir); filepath.Dir(d) != d; d = filepath.Dir(d) {
+	for d := filepath.Clean(dir); d != root && filepath.Dir(d) != d; d = filepath.Dir(d) {
 		chain = append(chain, d)
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
@@ -59,7 +59,7 @@ func mkdirAllSynced(fsys FS, dir string) error {
 // falling back to link-then-unlink where the filesystem has no such rename.
 // The new name is synced before the old one is unlinked, so a crash between
 // the two leaves both names rather than neither.
-func renameNoReplaceOrLink(fsys FS, from, to string) error {
+func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 	err := fsys.RenameNoReplace(from, to)
 	if !errors.Is(err, errors.ErrUnsupported) {
 		return err
@@ -85,7 +85,7 @@ func renameNoReplaceOrLink(fsys FS, from, to string) error {
 // never touches an entry it did not create: an occupied temp path fails the
 // copy. staged, when set, receives the identity of the synced temp file
 // before it is published; an error stops the copy.
-func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, staged func(Identity) error) (Identity, error) {
+func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity, staged func(Identity) error) (Identity, error) {
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}

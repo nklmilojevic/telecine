@@ -234,225 +234,242 @@ func split(path string) []string {
 	return strings.Split(strings.TrimPrefix(path, "/"), "/")
 }
 
-// lookup resolves path to its parent directory, final name and node (nil
-// when absent).
-func (f *FS) lookup(op, path string) (*node, string, *node, error) {
-	if !filepath.IsAbs(path) {
-		return nil, "", nil, pathErr(op, path, syscall.EINVAL)
+// entry is one name in one directory.
+type entry struct {
+	parent *node // nil for the root
+	path   string
+	name   string
+	n      *node // nil when absent
+	// detached is set when parent was unlinked: nothing can be created in it.
+	detached bool
+}
+
+// pathOf returns where n is linked in the tree now.
+func (f *FS) pathOf(n *node) (string, bool) {
+	if n == f.root {
+		return "/", true
 	}
+	var walk func(prefix string, d *node) (string, bool)
+	walk = func(prefix string, d *node) (string, bool) {
+		for name, c := range d.entries {
+			p := prefix + "/" + name
+			if c == n {
+				return p, true
+			}
+			if c.dir {
+				if found, ok := walk(p, c); ok {
+					return found, true
+				}
+			}
+		}
+		return "", false
+	}
+	return walk("", f.root)
+}
+
+// within reports whether n is d or a directory below it.
+func within(n, d *node) bool {
+	if n == d {
+		return true
+	}
+	for _, c := range d.entries {
+		if c.dir && within(n, c) {
+			return true
+		}
+	}
+	return false
+}
+
+// creatable fails when e's directory was unlinked.
+func (e entry) creatable(op string) error {
+	if e.detached {
+		return pathErr(op, e.path, syscall.ENOENT)
+	}
+	return nil
+}
+
+// lookup resolves path to its entry.
+func (f *FS) lookup(op, path string) (entry, error) {
+	if !filepath.IsAbs(path) {
+		return entry{}, pathErr(op, path, syscall.EINVAL)
+	}
+	path = filepath.Clean(path)
 	parts := split(path)
 	if len(parts) == 0 {
-		return nil, "", f.root, nil
+		return entry{path: "/", name: "/", n: f.root}, nil
 	}
 	dir := f.root
 	for _, p := range parts[:len(parts)-1] {
 		next, ok := dir.entries[p]
 		if !ok {
-			return nil, "", nil, pathErr(op, path, syscall.ENOENT)
+			return entry{}, pathErr(op, path, syscall.ENOENT)
 		}
 		if !next.dir {
-			return nil, "", nil, pathErr(op, path, syscall.ENOTDIR)
+			return entry{}, pathErr(op, path, syscall.ENOTDIR)
 		}
 		dir = next
 	}
 	name := parts[len(parts)-1]
-	return dir, name, dir.entries[name], nil
+	return entry{parent: dir, path: path, name: name, n: dir.entries[name]}, nil
 }
 
-func (f *FS) existing(op, path string) (*node, string, *node, error) {
-	parent, name, n, err := f.lookup(op, path)
-	if err == nil && n == nil {
-		err = pathErr(op, path, syscall.ENOENT)
+func (e entry) must(op string) error {
+	if e.n == nil {
+		return pathErr(op, e.path, syscall.ENOENT)
 	}
-	return parent, name, n, err
+	return nil
 }
 
-func (f *FS) Lstat(name string) (fs.FileInfo, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.alive(); err != nil {
-		return nil, err
+func (f *FS) existing(op, path string) (entry, error) {
+	e, err := f.lookup(op, path)
+	if err == nil {
+		err = e.must(op)
 	}
-	_, _, n, err := f.existing("lstat", name)
-	if err != nil {
-		return nil, err
-	}
-	return n.info(filepath.Base(name)), nil
+	return e, err
 }
 
-func (f *FS) Open(name string) (fsjournal.File, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.alive(); err != nil {
+func (f *FS) lstat(e entry) (fs.FileInfo, error) {
+	if err := e.must("lstat"); err != nil {
 		return nil, err
 	}
-	_, _, n, err := f.existing("open", name)
-	if err != nil {
-		return nil, err
-	}
-	if n.dir {
-		return nil, pathErr("open", name, syscall.EISDIR)
-	}
-	return &file{fs: f, n: n, gen: f.gen, name: filepath.Base(name), read: true}, nil
+	return e.n.info(e.name), nil
 }
 
-func (f *FS) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.step(); err != nil {
+func (f *FS) open(e entry) (fsjournal.File, error) {
+	if err := e.must("open"); err != nil {
 		return nil, err
 	}
-	parent, base, n, err := f.lookup("open", name)
-	if err != nil {
+	if e.n.dir {
+		return nil, pathErr("open", e.path, syscall.EISDIR)
+	}
+	return &file{fs: f, n: e.n, gen: f.gen, name: e.name, read: true}, nil
+}
+
+func (f *FS) createExcl(e entry, perm fs.FileMode) (fsjournal.File, error) {
+	if err := e.creatable("open"); err != nil {
 		return nil, err
 	}
-	if n != nil {
-		return nil, pathErr("open", name, syscall.EEXIST)
+	if e.n != nil {
+		return nil, pathErr("open", e.path, syscall.EEXIST)
 	}
-	n = f.newNode(false, perm, filepath.Clean(name))
+	n := f.newNode(false, perm, e.path)
 	n.durableMtime = time.Time{}
-	parent.entries[base] = n
-	f.commit(change{dir: parent, name: base})
-	return &file{fs: f, n: n, gen: f.gen, name: base, write: true}, nil
+	e.parent.entries[e.name] = n
+	f.commit(change{dir: e.parent, name: e.name})
+	return &file{fs: f, n: n, gen: f.gen, name: e.name, write: true}, nil
 }
 
-func (f *FS) Mkdir(name string, perm fs.FileMode) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.step(); err != nil {
+func (f *FS) mkdir(e entry, perm fs.FileMode) error {
+	if err := e.creatable("mkdir"); err != nil {
 		return err
 	}
-	parent, base, n, err := f.lookup("mkdir", name)
-	if err != nil {
-		return err
+	if e.n != nil {
+		return pathErr("mkdir", e.path, syscall.EEXIST)
 	}
-	if n != nil {
-		return pathErr("mkdir", name, syscall.EEXIST)
-	}
-	parent.entries[base] = f.newNode(true, perm, filepath.Clean(name))
-	f.commit(change{dir: parent, name: base})
+	e.parent.entries[e.name] = f.newNode(true, perm, e.path)
+	f.commit(change{dir: e.parent, name: e.name})
 	return nil
 }
 
-func (f *FS) Link(oldname, newname string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.step(); err != nil {
+// linkable checks a link's source.
+func (e entry) linkable() error {
+	if err := e.must("link"); err != nil {
 		return err
 	}
-	_, _, n, err := f.existing("link", oldname)
-	if err != nil {
-		return err
+	if e.n.dir {
+		return pathErr("link", e.path, syscall.EPERM)
 	}
-	if n.dir {
-		return pathErr("link", oldname, syscall.EPERM)
-	}
-	parent, base, cur, err := f.lookup("link", newname)
-	if err != nil {
-		return err
-	}
-	if cur != nil {
-		return pathErr("link", newname, syscall.EEXIST)
-	}
-	if n.dev != f.deviceOf(filepath.Clean(newname)) {
-		return pathErr("link", newname, syscall.EXDEV)
-	}
-	parent.entries[base] = n
-	f.commit(change{dir: parent, name: base})
 	return nil
 }
 
-func (f *FS) RenameNoReplace(oldpath, newpath string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.step(); err != nil {
+func (f *FS) link(from, to entry) error {
+	if err := from.linkable(); err != nil {
 		return err
 	}
-	if f.NoRenameNoReplace {
+	if err := to.creatable("link"); err != nil {
+		return err
+	}
+	if to.n != nil {
+		return pathErr("link", to.path, syscall.EEXIST)
+	}
+	if from.n.dev != f.deviceOf(to.path) {
+		return pathErr("link", to.path, syscall.EXDEV)
+	}
+	to.parent.entries[to.name] = from.n
+	f.commit(change{dir: to.parent, name: to.name})
+	return nil
+}
+
+func (f *FS) rename(from, to entry, noReplace bool) error {
+	if noReplace && f.NoRenameNoReplace {
 		return errors.ErrUnsupported
 	}
-	oldParent, oldBase, n, err := f.existing("rename", oldpath)
-	if err != nil {
+	if err := from.must("rename"); err != nil {
 		return err
 	}
-	if oldParent == nil {
-		return pathErr("rename", oldpath, syscall.EBUSY)
+	if from.parent == nil {
+		return pathErr("rename", from.path, syscall.EBUSY)
 	}
-	if n.dir && strings.HasPrefix(filepath.Clean(newpath), filepath.Clean(oldpath)+"/") {
-		return pathErr("rename", newpath, syscall.EINVAL)
+	if to.parent == nil {
+		return pathErr("rename", to.path, syscall.EBUSY)
 	}
-	newParent, newBase, cur, err := f.lookup("rename", newpath)
-	if err != nil {
+	if from.n.dir && within(to.parent, from.n) {
+		return pathErr("rename", to.path, syscall.EINVAL)
+	}
+	if err := to.creatable("rename"); err != nil {
 		return err
 	}
-	if cur != nil {
-		return pathErr("rename", newpath, syscall.EEXIST)
+	if to.n != nil {
+		switch {
+		case noReplace:
+			return pathErr("rename", to.path, syscall.EEXIST)
+		case to.n == from.n:
+			// Two names of one inode: a rename between them changes nothing.
+			return nil
+		case to.n.dir && !from.n.dir:
+			return pathErr("rename", to.path, syscall.EISDIR)
+		case !to.n.dir && from.n.dir:
+			return pathErr("rename", to.path, syscall.ENOTDIR)
+		case to.n.dir && len(to.n.entries) > 0:
+			return pathErr("rename", to.path, syscall.ENOTEMPTY)
+		}
 	}
-	if n.dev != f.deviceOf(filepath.Clean(newpath)) {
-		return pathErr("rename", newpath, syscall.EXDEV)
+	if from.n.dev != f.deviceOf(to.path) {
+		return pathErr("rename", to.path, syscall.EXDEV)
 	}
-	delete(oldParent.entries, oldBase)
-	newParent.entries[newBase] = n
-	f.commit(change{dir: oldParent, name: oldBase, prev: n}, change{dir: newParent, name: newBase})
+	delete(from.parent.entries, from.name)
+	to.parent.entries[to.name] = from.n
+	f.commit(change{dir: from.parent, name: from.name, prev: from.n}, change{dir: to.parent, name: to.name, prev: to.n})
 	return nil
 }
 
-func (f *FS) Remove(name string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.step(); err != nil {
+func (f *FS) remove(e entry) error {
+	if err := e.must("remove"); err != nil {
 		return err
 	}
-	parent, base, n, err := f.existing("remove", name)
-	if err != nil {
-		return err
+	if e.parent == nil {
+		return pathErr("remove", e.path, syscall.EBUSY)
 	}
-	if parent == nil {
-		return pathErr("remove", name, syscall.EBUSY)
+	if e.n.dir && len(e.n.entries) > 0 {
+		return pathErr("remove", e.path, syscall.ENOTEMPTY)
 	}
-	if n.dir && len(n.entries) > 0 {
-		return pathErr("remove", name, syscall.ENOTEMPTY)
-	}
-	delete(parent.entries, base)
-	f.commit(change{dir: parent, name: base, prev: n})
+	delete(e.parent.entries, e.name)
+	f.commit(change{dir: e.parent, name: e.name, prev: e.n})
 	return nil
 }
 
-func (f *FS) ReadDir(name string) ([]fs.DirEntry, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.alive(); err != nil {
-		return nil, err
-	}
-	_, _, n, err := f.existing("readdir", name)
-	if err != nil {
-		return nil, err
-	}
-	if !n.dir {
-		return nil, pathErr("readdir", name, syscall.ENOTDIR)
-	}
+func readDir(n *node) []fs.DirEntry {
 	out := make([]fs.DirEntry, 0, len(n.entries))
 	for _, entry := range slices.Sorted(maps.Keys(n.entries)) {
 		out = append(out, fs.FileInfoToDirEntry(n.entries[entry].info(entry)))
 	}
-	return out, nil
+	return out
 }
 
-func (f *FS) SyncDir(name string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.step(); err != nil {
-		return err
-	}
-	_, _, n, err := f.existing("fsync", name)
-	if err != nil {
-		return err
-	}
-	if !n.dir {
-		return pathErr("fsync", name, syscall.ENOTDIR)
-	}
-	// A durable record makes every earlier record durable that touched a
-	// directory it touches, as a journaling filesystem commits in order.
+// syncDir makes every pending record durable that touched n. A durable
+// record makes every earlier record durable that touched a directory it
+// touches, as a journaling filesystem commits in order.
+func (f *FS) syncDir(n *node) {
 	dirs := map[*node]bool{n: true}
 	durable := make(map[*record]bool)
 	for i := len(f.pending) - 1; i >= 0; i-- {
@@ -471,6 +488,387 @@ func (f *FS) SyncDir(name string) error {
 		}
 	}
 	f.pending = slices.DeleteFunc(f.pending, func(r *record) bool { return durable[r] })
+}
+
+func (f *FS) Lstat(name string) (fs.FileInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.alive(); err != nil {
+		return nil, err
+	}
+	e, err := f.lookup("lstat", name)
+	if err != nil {
+		return nil, err
+	}
+	return f.lstat(e)
+}
+
+func (f *FS) Open(name string) (fsjournal.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.alive(); err != nil {
+		return nil, err
+	}
+	e, err := f.lookup("open", name)
+	if err != nil {
+		return nil, err
+	}
+	return f.open(e)
+}
+
+func (f *FS) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return nil, err
+	}
+	e, err := f.lookup("open", name)
+	if err != nil {
+		return nil, err
+	}
+	return f.createExcl(e, perm)
+}
+
+func (f *FS) Mkdir(name string, perm fs.FileMode) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return err
+	}
+	e, err := f.lookup("mkdir", name)
+	if err != nil {
+		return err
+	}
+	return f.mkdir(e, perm)
+}
+
+func (f *FS) Link(oldname, newname string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return err
+	}
+	from, err := f.lookup("link", oldname)
+	if err != nil {
+		return err
+	}
+	if err := from.linkable(); err != nil {
+		return err
+	}
+	to, err := f.lookup("link", newname)
+	if err != nil {
+		return err
+	}
+	return f.link(from, to)
+}
+
+func (f *FS) renamePath(oldpath, newpath string, noReplace bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return err
+	}
+	if noReplace && f.NoRenameNoReplace {
+		return errors.ErrUnsupported
+	}
+	from, err := f.lookup("rename", oldpath)
+	if err != nil {
+		return err
+	}
+	to, err := f.lookup("rename", newpath)
+	if err != nil {
+		return err
+	}
+	return f.rename(from, to, noReplace)
+}
+
+func (f *FS) RenameNoReplace(oldpath, newpath string) error {
+	return f.renamePath(oldpath, newpath, true)
+}
+
+// Rename replaces a file at newpath.
+func (f *FS) Rename(oldpath, newpath string) error {
+	return f.renamePath(oldpath, newpath, false)
+}
+
+func (f *FS) Remove(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return err
+	}
+	e, err := f.lookup("remove", name)
+	if err != nil {
+		return err
+	}
+	return f.remove(e)
+}
+
+func (f *FS) ReadDir(name string) ([]fs.DirEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.alive(); err != nil {
+		return nil, err
+	}
+	e, err := f.existing("readdir", name)
+	if err != nil {
+		return nil, err
+	}
+	if !e.n.dir {
+		return nil, pathErr("readdir", name, syscall.ENOTDIR)
+	}
+	return readDir(e.n), nil
+}
+
+func (f *FS) SyncDir(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return err
+	}
+	e, err := f.existing("fsync", name)
+	if err != nil {
+		return err
+	}
+	if !e.n.dir {
+		return pathErr("fsync", name, syscall.ENOTDIR)
+	}
+	f.syncDir(e.n)
+	return nil
+}
+
+// OpenDir opens the directory rel below root. faultfs has no symbolic
+// links, so the walk is a plain lookup.
+func (f *FS) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.alive(); err != nil {
+		return nil, err
+	}
+	e, err := f.existing("open", root)
+	if err != nil {
+		return nil, err
+	}
+	n, path := e.n, e.path
+	if rel = filepath.Clean(rel); rel != "." {
+		for _, part := range strings.Split(rel, "/") {
+			if part == "" || part == ".." {
+				return nil, pathErr("open", filepath.Join(root, rel), syscall.EINVAL)
+			}
+			if !n.dir {
+				return nil, pathErr("open", path, syscall.ENOTDIR)
+			}
+			next, ok := n.entries[part]
+			if !ok {
+				return nil, pathErr("open", filepath.Join(path, part), syscall.ENOENT)
+			}
+			n, path = next, filepath.Join(path, part)
+		}
+	}
+	if !n.dir {
+		return nil, pathErr("open", path, syscall.ENOTDIR)
+	}
+	return &dir{fs: f, n: n, path: path, gen: f.gen}, nil
+}
+
+// dir is an open directory. Like a real descriptor it keeps naming the same
+// directory when the directory is renamed, and it dies with a crash.
+type dir struct {
+	fs     *FS
+	n      *node
+	path   string
+	gen    int
+	closed bool
+}
+
+var _ fsjournal.Dir = (*dir)(nil)
+
+func (d *dir) Name() string { return d.path }
+
+func (d *dir) usable(op string) error {
+	if err := d.fs.alive(); err != nil {
+		return err
+	}
+	if d.closed || d.gen != d.fs.gen {
+		return pathErr(op, d.path, fs.ErrClosed)
+	}
+	return nil
+}
+
+// child resolves one entry of d. "." is d itself.
+func (d *dir) child(op, name string) (entry, error) {
+	if err := d.usable(op); err != nil {
+		return entry{}, err
+	}
+	if name == "." {
+		return entry{path: d.path, name: filepath.Base(d.path), n: d.n}, nil
+	}
+	if name == "" || name == ".." || strings.Contains(name, "/") {
+		return entry{}, pathErr(op, filepath.Join(d.path, name), syscall.EINVAL)
+	}
+	// Devices and errors follow where the directory is now, not the name
+	// it was opened by.
+	cur, linked := d.fs.pathOf(d.n)
+	if !linked {
+		cur = d.path
+	}
+	return entry{parent: d.n, path: filepath.Join(cur, name), name: name, n: d.n.entries[name], detached: !linked}, nil
+}
+
+func (d *dir) other(op string, newDir fsjournal.Dir, name string) (entry, error) {
+	nd, ok := newDir.(*dir)
+	if !ok || nd.fs != d.fs {
+		return entry{}, pathErr(op, newDir.Name(), syscall.EXDEV)
+	}
+	return nd.child(op, name)
+}
+
+func (d *dir) Lstat(name string) (fs.FileInfo, error) {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	e, err := d.child("lstat", name)
+	if err != nil {
+		return nil, err
+	}
+	return d.fs.lstat(e)
+}
+
+func (d *dir) Open(name string) (fsjournal.File, error) {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	e, err := d.child("open", name)
+	if err != nil {
+		return nil, err
+	}
+	return d.fs.open(e)
+}
+
+func (d *dir) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return nil, err
+	}
+	e, err := d.child("open", name)
+	if err != nil {
+		return nil, err
+	}
+	return d.fs.createExcl(e, perm)
+}
+
+func (d *dir) Mkdir(name string, perm fs.FileMode) error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return err
+	}
+	e, err := d.child("mkdir", name)
+	if err != nil {
+		return err
+	}
+	return d.fs.mkdir(e, perm)
+}
+
+func (d *dir) OpenDir(name string) (fsjournal.Dir, error) {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	e, err := d.child("open", name)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.must("open"); err != nil {
+		return nil, err
+	}
+	if !e.n.dir {
+		return nil, pathErr("open", e.path, syscall.ENOTDIR)
+	}
+	return &dir{fs: d.fs, n: e.n, path: e.path, gen: d.fs.gen}, nil
+}
+
+func (d *dir) ReadDir() ([]fs.DirEntry, error) {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.usable("readdir"); err != nil {
+		return nil, err
+	}
+	return readDir(d.n), nil
+}
+
+func (d *dir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return err
+	}
+	from, err := d.child("link", oldName)
+	if err != nil {
+		return err
+	}
+	to, err := d.other("link", newDir, newName)
+	if err != nil {
+		return err
+	}
+	return d.fs.link(from, to)
+}
+
+func (d *dir) renameAt(oldName string, newDir fsjournal.Dir, newName string, noReplace bool) error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return err
+	}
+	from, err := d.child("rename", oldName)
+	if err != nil {
+		return err
+	}
+	to, err := d.other("rename", newDir, newName)
+	if err != nil {
+		return err
+	}
+	return d.fs.rename(from, to, noReplace)
+}
+
+func (d *dir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.renameAt(oldName, newDir, newName, true)
+}
+
+func (d *dir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.renameAt(oldName, newDir, newName, false)
+}
+
+func (d *dir) Remove(name string) error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return err
+	}
+	e, err := d.child("remove", name)
+	if err != nil {
+		return err
+	}
+	return d.fs.remove(e)
+}
+
+func (d *dir) Sync() error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return err
+	}
+	if err := d.usable("fsync"); err != nil {
+		return err
+	}
+	d.fs.syncDir(d.n)
+	return nil
+}
+
+func (d *dir) Close() error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.usable("close"); err != nil {
+		return err
+	}
+	d.closed = true
 	return nil
 }
 
@@ -636,14 +1034,14 @@ func (f *FS) WriteFile(path string, data []byte) {
 func (f *FS) ReadFile(path string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, _, n, err := f.existing("open", path)
+	e, err := f.existing("open", path)
 	if err != nil {
 		return nil, err
 	}
-	if n.dir {
+	if e.n.dir {
 		return nil, pathErr("open", path, syscall.EISDIR)
 	}
-	return slices.Clone(n.data), nil
+	return slices.Clone(e.n.data), nil
 }
 
 // Entry describes one path in a Tree.

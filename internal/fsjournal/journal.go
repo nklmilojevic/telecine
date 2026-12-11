@@ -56,9 +56,12 @@ const (
 )
 
 // Journal runs groups of file operations against one database and filesystem.
+// It acts only on paths under its roots and never through a symbolic link
+// below a root.
 type Journal struct {
 	st    *store.Store
-	fs    FS
+	fs    pathFS
+	roots []root
 	clock func() time.Time
 }
 
@@ -70,13 +73,27 @@ func WithClock(clock func() time.Time) Option {
 	return func(j *Journal) { j.clock = clock }
 }
 
+// WithRoots sets the directories the journal may change: library roots,
+// download directories and the recycle bin. Each root's own symbolic links
+// are resolved now; below a root none is followed.
+func WithRoots(roots ...string) Option {
+	return func(j *Journal) { j.roots = append(j.roots, resolveRoots(roots)...) }
+}
+
 // New returns a Journal over st and fsys.
 func New(st *store.Store, fsys FS, opts ...Option) *Journal {
-	j := &Journal{st: st, fs: fsys, clock: time.Now}
+	j := &Journal{st: st, clock: time.Now}
 	for _, opt := range opts {
 		opt(j)
 	}
+	j.fs = &rootedFS{fs: fsys, roots: j.roots}
 	return j
+}
+
+// rootOf returns the prefix of path that names the root containing it.
+func (j *Journal) rootOf(path string) (string, error) {
+	_, base, _, err := locate(j.roots, path)
+	return base, err
 }
 
 func (j *Journal) now() string {
@@ -224,6 +241,38 @@ func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Gro
 	return g, nil
 }
 
+// Settle finishes the open groups of the media lock holds: groups left by a
+// crash or by a failed Close. Scanners call it before they read the media's
+// directories, so no half-applied group is mistaken for library content.
+func (j *Journal) Settle(ctx context.Context, lock *MediaLock) (Report, error) {
+	if err := lock.check(j.st); err != nil {
+		return Report{}, err
+	}
+	// Settle holds the lock's reservation like a group, so no group of
+	// this lock runs meanwhile.
+	owner := &Group{}
+	if err := lock.reserve(owner); err != nil {
+		return Report{}, err
+	}
+	defer lock.unreserve(owner)
+	return j.recoverMedia(ctx, lock.Media())
+}
+
+// CreateTemp creates a new temp file in dir for content written by the
+// caller, such as a downloaded subtitle. The caller writes, syncs and closes
+// it, then publishes it with a group's Rename. A temp file no group
+// published is deleted by the next Recover.
+func (j *Journal) CreateTemp(dir, base string) (File, string, error) {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	path := tempPathFor(filepath.Join(filepath.Clean(dir), base+"."+hex.EncodeToString(raw[:])))
+	f, err := j.fs.CreateExcl(path, 0o644)
+	if err != nil {
+		return nil, "", err
+	}
+	return f, path, nil
+}
+
 // ID returns the group id recorded in file_ops.
 func (g *Group) ID() string { return g.id }
 
@@ -241,6 +290,10 @@ func (g *Group) add(o *op) {
 			return
 		}
 		*p = filepath.Clean(*p)
+		if _, err := g.j.rootOf(*p); err != nil {
+			g.err = errors.Join(g.err, fmt.Errorf("%s op: %w", o.kind, err))
+			return
+		}
 	}
 	g.ops = append(g.ops, o)
 }
@@ -391,10 +444,20 @@ func (g *Group) validate(ctx context.Context) error {
 			return fmt.Errorf("%s op needs a source and a destination", o.kind)
 		}
 		if !o.kind.destructive() {
-			if _, ok, err := exists(fsys, o.dst); err != nil {
+			dstInfo, ok, err := exists(fsys, o.dst)
+			if err != nil {
 				return err
-			} else if ok && !stashed[o.dst] {
-				return fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			}
+			if ok && !stashed[o.dst] {
+				srcInfo, _, err := exists(fsys, o.src)
+				if err != nil {
+					return err
+				}
+				if alias, err := o.caseAlias(fsys, srcInfo, dstInfo); err != nil {
+					return err
+				} else if alias != aliasAtSrc {
+					return fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+				}
 			}
 		}
 		var err error

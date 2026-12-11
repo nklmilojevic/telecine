@@ -5,8 +5,15 @@ import (
 	"io/fs"
 )
 
+// PathFS is the path-based view the journal's steps run on.
+type PathFS = pathFS
+
+// Rooted returns the journal's view of fsys confined to roots.
+func Rooted(fsys FS, roots ...string) PathFS { return &rootedFS{fs: fsys, roots: resolveRoots(roots)} }
+
+func MkdirAllSynced(fsys PathFS, dir string) error { return mkdirAllSynced(fsys, "/", dir) }
+
 var (
-	MkdirAllSynced        = mkdirAllSynced
 	RenameNoReplaceOrLink = renameNoReplaceOrLink
 	CopyAtomic            = copyAtomic
 	CaptureIdentity       = captureIdentity
@@ -17,12 +24,12 @@ var (
 
 func (id Identity) Encode() string { return id.encode() }
 
-func (id Identity) MatchesFile(ctx context.Context, fsys FS, path string, info fs.FileInfo) (bool, error) {
+func (id Identity) MatchesFile(ctx context.Context, fsys PathFS, path string, info fs.FileInfo) (bool, error) {
 	return id.matchesFile(ctx, fsys, path, info)
 }
 
-func (id Identity) SameContent(ctx context.Context, fsys FS, path string, info fs.FileInfo) (bool, error) {
+func (id Identity) SameContent(ctx context.Context, fsys PathFS, path string, info fs.FileInfo) (bool, error) {
 	return id.sameContent(ctx, fsys, path, info)
 }
 
-func (id Identity) SameInode(fsys FS, info fs.FileInfo) bool { return id.sameInode(fsys, info) }
+func (id Identity) SameInode(fsys PathFS, info fs.FileInfo) bool { return id.sameInode(fsys, info) }

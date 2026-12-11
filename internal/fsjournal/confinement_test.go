@@ -1,0 +1,423 @@
+package fsjournal_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+)
+
+// confinedJournal is a journal over the real filesystem that may change only
+// <root>/library and <root>/downloads.
+func confinedJournal(e *realEnv) *fsjournal.Journal {
+	for _, dir := range []string{"library", "downloads", "outside"} {
+		if err := os.MkdirAll(e.path(dir), 0o750); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	return fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"), e.path("downloads")))
+}
+
+func beginWith(e *realEnv, j *fsjournal.Journal) *fsjournal.Group {
+	e.t.Helper()
+	g, err := j.Begin(context.Background(), e.lock, 0)
+	if err != nil {
+		e.t.Fatalf("begin: %v", err)
+	}
+	return g
+}
+
+// swapForSymlink moves dir aside and puts a symlink to target in its place.
+func swapForSymlink(t *testing.T, dir, target string) {
+	t.Helper()
+	if err := os.Rename(dir, dir+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func link(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(to), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func names(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+func hasProblem(report fsjournal.Report, reason string) bool {
+	return slices.ContainsFunc(report.Problems, func(p fsjournal.Problem) bool {
+		return !p.Retry && strings.Contains(p.Reason, reason)
+	})
+}
+
+func TestGroupRefusesPathsOutsideItsRoots(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	src := e.write("downloads/movie.mkv", "release")
+	for _, dst := range []string{e.path("outside/movie.mkv"), e.path("library/../outside/movie.mkv"), e.path("library2/movie.mkv")} {
+		g := beginWith(e, j)
+		g.Place(src, dst, fsjournal.PlaceCopy)
+		if err := g.Intend(context.Background()); !errors.Is(err, fsjournal.ErrOutsideRoots) {
+			t.Fatalf("intend with destination %q = %v, want ErrOutsideRoots", dst, err)
+		}
+		if _, err := g.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := names(t, e.path("outside")); len(got) != 0 {
+		t.Fatalf("wrote outside the roots: %v", got)
+	}
+	if got := e.statuses(); len(got) != 0 {
+		t.Fatalf("recorded ops for a refused group: %v", got)
+	}
+}
+
+func TestPlaceNeverWritesThroughASymlinkedDirectory(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	src := e.write("downloads/movie.mkv", "release")
+	if err := os.Symlink(e.path("outside"), e.path("library/Movie")); err != nil {
+		t.Fatal(err)
+	}
+	g := beginWith(e, j)
+	g.Place(src, e.path("library/Movie/Movie.mkv"), fsjournal.PlaceCopy)
+	if err := g.Intend(context.Background()); !errors.Is(err, fsjournal.ErrSymlinkInPath) {
+		t.Fatalf("intend = %v, want ErrSymlinkInPath", err)
+	}
+	_, _ = g.Close(context.Background())
+	if got := names(t, e.path("outside")); len(got) != 0 {
+		t.Fatalf("wrote through the symlink: %v", got)
+	}
+}
+
+func TestFinishKeepsASourceWhoseParentWasSwappedForASymlink(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	ctx := context.Background()
+	src := e.write("downloads/Release/movie.mkv", "release")
+	dst := e.path("library/Movie/Movie.mkv")
+	g := beginWith(e, j)
+	g.Place(src, dst, fsjournal.PlaceLink)
+	g.RemoveSource(src, dst)
+	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
+
+	// Another name for the same inode outside the roots, reached through a
+	// symlink where the release directory was.
+	decoy := e.path("outside/Release/movie.mkv")
+	link(t, src, decoy)
+	swapForSymlink(t, e.path("downloads/Release"), e.path("outside/Release"))
+
+	report, err := g.Finish(ctx)
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	assertContent(t, decoy, "release")
+	assertContent(t, dst, "release")
+	if !hasProblem(report, fsjournal.ErrSymlinkInPath.Error()) {
+		t.Fatalf("problems = %+v, want a refusal naming the symlink", report.Problems)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:aborted" {
+		t.Fatalf("ops = %s", got)
+	}
+	if got := names(t, e.path("outside/Release")); !slices.Equal(got, []string{"movie.mkv"}) {
+		t.Fatalf("journal wrote into the symlink target: %v", got)
+	}
+}
+
+func TestRetireKeepsALibraryFileWhoseParentWasSwappedForASymlink(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	ctx := context.Background()
+	old := e.write("library/Movie/Movie.720p.mkv", "old")
+	src := e.write("downloads/movie.mkv", "new")
+	dst := e.path("library/Other/Movie.1080p.mkv")
+	g := beginWith(e, j)
+	g.Place(src, dst, fsjournal.PlaceCopy)
+	g.Retire(old, dst)
+	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "new"})
+
+	decoy := e.path("outside/Movie/Movie.720p.mkv")
+	link(t, old, decoy)
+	swapForSymlink(t, e.path("library/Movie"), e.path("outside/Movie"))
+
+	report, err := g.Finish(ctx)
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	assertContent(t, decoy, "old")
+	if !hasProblem(report, fsjournal.ErrSymlinkInPath.Error()) {
+		t.Fatalf("problems = %+v, want a refusal naming the symlink", report.Problems)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "place:done retire:aborted" {
+		t.Fatalf("ops = %s", got)
+	}
+}
+
+func TestRollbackNeverRemovesThroughASymlinkedParent(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/Movie/movie.mkv")
+	g := beginWith(e, j)
+	g.Place(src, dst, fsjournal.PlaceLink)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The placed name now resolves to the download itself, the same inode
+	// the rollback would remove.
+	swapForSymlink(t, e.path("library/Movie"), e.path("downloads"))
+
+	report, err := g.Close(ctx)
+	if err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertContent(t, src, "release")
+	if !hasProblem(report, fsjournal.ErrSymlinkInPath.Error()) {
+		t.Fatalf("problems = %+v, want a refusal naming the symlink", report.Problems)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "place:aborted" {
+		t.Fatalf("ops = %s", got)
+	}
+}
+
+func TestRecoverKeepsFilesThatAreNoLongerUnderAConfiguredRoot(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/Movie/Movie.mkv")
+	g := beginWith(e, j)
+	g.Place(src, dst, fsjournal.PlaceLink)
+	g.RemoveSource(src, dst)
+	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
+	_, _ = g.Close(ctx)
+	e.lock.Unlock()
+
+	// The download directory is no longer configured when recovery runs.
+	report, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"))).Recover(ctx)
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	assertContent(t, src, "release")
+	if !hasProblem(report, fsjournal.ErrOutsideRoots.Error()) {
+		t.Fatalf("problems = %+v, want a refusal naming the roots", report.Problems)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:aborted" {
+		t.Fatalf("ops = %s", got)
+	}
+	again, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"))).Recover(ctx)
+	if err != nil || len(again.Problems) != 0 || again.RolledForward+again.RolledBack != 0 {
+		t.Fatalf("second recovery changed something: %v %+v", err, again)
+	}
+}
+
+func TestOpenDirRefusesASymlinkedComponent(t *testing.T) {
+	root := tempRoot(t)
+	if err := os.MkdirAll(filepath.Join(root, "real/inner"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "real"), filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	d, err := fsjournal.OS{}.OpenDir(root, "real/inner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = d.Close()
+	for _, rel := range []string{"alias", "alias/inner"} {
+		if _, err := (fsjournal.OS{}).OpenDir(root, rel); !errors.Is(err, fsjournal.ErrSymlinkInPath) {
+			t.Fatalf("open %q = %v, want ErrSymlinkInPath", rel, err)
+		}
+	}
+}
+
+func TestCaseOnlyRenamesKeepTheEntry(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	e.write("library/the matrix (1999)/the matrix (1999).mkv", "movie")
+
+	g := e.begin()
+	g.MoveDir(e.path("library/the matrix (1999)"), e.path("library/The Matrix (1999)"))
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, e.path("library")); !slices.Equal(got, []string{"The Matrix (1999)"}) {
+		t.Fatalf("library = %v", got)
+	}
+
+	g = e.begin()
+	g.Rename(e.path("library/The Matrix (1999)/the matrix (1999).mkv"), e.path("library/The Matrix (1999)/The Matrix (1999).mkv"))
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, e.path("library/The Matrix (1999)")); !slices.Equal(got, []string{"The Matrix (1999).mkv"}) {
+		t.Fatalf("movie dir = %v", got)
+	}
+	assertContent(t, e.path("library/The Matrix (1999)/The Matrix (1999).mkv"), "movie")
+}
+
+func TestRolledBackCaseOnlyRenameRestoresTheOriginalSpelling(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	e.write("library/movie (2020)/movie.mkv", "movie")
+	g := e.begin()
+	g.MoveDir(e.path("library/movie (2020)"), e.path("library/Movie (2020)"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, e.path("library")); !slices.Equal(got, []string{"Movie (2020)"}) {
+		t.Fatalf("after apply library = %v", got)
+	}
+	report, err := g.Close(ctx)
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	if got := names(t, e.path("library")); !slices.Equal(got, []string{"movie (2020)"}) {
+		t.Fatalf("after rollback library = %v", got)
+	}
+	assertContent(t, e.path("library/movie (2020)/movie.mkv"), "movie")
+}
+
+func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	dir := filepath.Dir(e.write("library/Movie/Movie.mkv", "movie"))
+	writeTemp := func(content string) string {
+		t.Helper()
+		f, tmp, err := e.j.CreateTemp(dir, "Movie.en.srt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(tmp, fsjournal.TempFileSuffix) || filepath.Dir(tmp) != dir {
+			t.Fatalf("temp path %q", tmp)
+		}
+		if _, err := f.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return tmp
+	}
+
+	dst := filepath.Join(dir, "Movie.en.srt")
+	g := e.begin()
+	g.Rename(writeTemp("first"), dst)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, dst, "first")
+
+	// Replacing it retires the old subtitle once the new one is in place.
+	g = e.begin()
+	g.Rename(writeTemp("second"), dst)
+	g.Retire(dst, dst)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, dst, "second")
+
+	// An unpublished write is swept.
+	g = e.begin()
+	tmp := writeTemp("third")
+	g.Rename(tmp, dst)
+	g.Retire(dst, dst)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, dst, "second")
+	assertContent(t, tmp, "third")
+	e.lock.Unlock()
+	if _, err := e.j.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertMissing(t, tmp)
+	if got := names(t, dir); !slices.Equal(got, []string{"Movie.en.srt", "Movie.mkv"}) {
+		t.Fatalf("movie dir = %v", got)
+	}
+
+	if _, _, err := e.j.CreateTemp(filepath.Dir(e.root), "x"); !errors.Is(err, fsjournal.ErrOutsideRoots) {
+		t.Fatalf("temp outside the roots = %v", err)
+	}
+}
+
+func TestSettleFinishesAGroupACrashLeftCommitted(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/Movie/Movie.mkv")
+	g := e.begin()
+	g.Place(src, dst, fsjournal.PlaceLink)
+	g.RemoveSource(src, dst)
+	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
+	_, _ = g.Close(ctx)
+
+	report, err := e.j.Settle(ctx, e.lock)
+	if err != nil || report.RolledForward != 1 || len(report.Problems) != 0 {
+		t.Fatalf("settle: %v %+v", err, report)
+	}
+	assertMissing(t, src)
+	assertContent(t, dst, "release")
+	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:done" {
+		t.Fatalf("ops = %s", got)
+	}
+}
+
+func TestARootReplacedByASymlinkIsNotFollowed(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	src := e.write("downloads/movie.mkv", "release")
+	// The library root is swapped for a symlink after the journal resolved it.
+	swapForSymlink(t, e.path("library"), e.path("outside"))
+	g := beginWith(e, j)
+	g.Place(src, e.path("library/Movie/Movie.mkv"), fsjournal.PlaceCopy)
+	if err := g.Intend(context.Background()); !errors.Is(err, fsjournal.ErrSymlinkInPath) {
+		t.Fatalf("intend = %v, want ErrSymlinkInPath", err)
+	}
+	_, _ = g.Close(context.Background())
+	if got := names(t, e.path("outside")); len(got) != 0 {
+		t.Fatalf("wrote through the replaced root: %v", got)
+	}
+}

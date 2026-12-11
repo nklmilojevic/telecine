@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -37,7 +38,7 @@ func pending(err error) error {
 	return fmt.Errorf("%w: %w", ErrPending, err)
 }
 
-func sameEntry(fsys FS, a, b fs.FileInfo) bool {
+func sameEntry(fsys pathFS, a, b fs.FileInfo) bool {
 	id := fsys.SysID(a)
 	return id != "" && id == fsys.SysID(b)
 }
@@ -46,7 +47,11 @@ func sameEntry(fsys FS, a, b fs.FileInfo) bool {
 // op whose result is already on disk is verified and its directories synced.
 func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, error) {
 	fsys := j.fs
-	if err := mkdirAllSynced(fsys, filepath.Dir(o.dst)); err != nil {
+	root, err := j.rootOf(o.dst)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := mkdirAllSynced(fsys, root, filepath.Dir(o.dst)); err != nil {
 		return Identity{}, err
 	}
 	dstInfo, atDst, err := exists(fsys, o.dst)
@@ -99,6 +104,27 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 		if err != nil {
 			return Identity{}, err
 		}
+		alias, err := o.caseAlias(fsys, srcInfo, dstInfo)
+		if err != nil {
+			return Identity{}, err
+		}
+		switch alias {
+		case aliasAtSrc:
+			if !o.srcID.sameInode(fsys, srcInfo) {
+				return Identity{}, fmt.Errorf("%q changed after it was recorded", o.src)
+			}
+			if err := fsys.Rename(o.src, o.dst); err != nil {
+				return Identity{}, err
+			}
+			if dstInfo, err = fsys.Lstat(o.dst); err != nil {
+				return Identity{}, err
+			}
+			fallthrough
+		case aliasAtDst:
+			id := statIdentity(fsys, dstInfo)
+			id.ContentHash = o.srcID.ContentHash
+			return id, syncDirs(fsys, filepath.Dir(o.dst))
+		}
 		if !atDst || !o.srcID.sameInode(fsys, dstInfo) {
 			if atDst {
 				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
@@ -138,6 +164,55 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 		return id, syncDirs(fsys, filepath.Dir(o.dst), filepath.Dir(o.src))
 	}
 	return Identity{}, fmt.Errorf("%s is not a non-destructive op", o.kind)
+}
+
+type caseAliasState uint8
+
+const (
+	// notAliased: src and dst are separate names, as on any case-sensitive
+	// filesystem.
+	notAliased caseAliasState = iota
+	// aliasAtSrc: one entry answers to both names and is still spelled as src.
+	aliasAtSrc
+	// aliasAtDst: one entry answers to both names and is spelled as dst.
+	aliasAtDst
+)
+
+// caseOnly reports whether the op renames an entry within its directory to a
+// name that differs only in letter case.
+func (o *op) caseOnly() bool {
+	if o.kind != KindRename && o.kind != KindMoveDir || filepath.Dir(o.src) != filepath.Dir(o.dst) {
+		return false
+	}
+	from, to := filepath.Base(o.src), filepath.Base(o.dst)
+	return from != to && strings.EqualFold(from, to)
+}
+
+// caseAlias tells whether a case-only rename runs on a case-insensitive
+// filesystem, where src and dst are one entry, and which spelling the
+// directory holds. Only the directory listing can tell the two names apart.
+func (o *op) caseAlias(fsys pathFS, srcInfo, dstInfo fs.FileInfo) (caseAliasState, error) {
+	if !o.caseOnly() || srcInfo == nil || dstInfo == nil || !sameEntry(fsys, srcInfo, dstInfo) {
+		return notAliased, nil
+	}
+	entries, err := fsys.ReadDir(filepath.Dir(o.src))
+	if err != nil {
+		return notAliased, err
+	}
+	var atSrc, atDst bool
+	for _, e := range entries {
+		atSrc = atSrc || e.Name() == filepath.Base(o.src)
+		atDst = atDst || e.Name() == filepath.Base(o.dst)
+	}
+	switch {
+	case atSrc && atDst:
+		return notAliased, nil
+	case atSrc:
+		return aliasAtSrc, nil
+	case atDst:
+		return aliasAtDst, nil
+	}
+	return notAliased, refuse("%q is spelled neither %q nor %q", o.src, filepath.Base(o.src), filepath.Base(o.dst))
 }
 
 // recordDstIdentity durably records the identity of a copy before it is
@@ -423,6 +498,22 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		if err != nil {
 			return err
 		}
+		alias, err := o.caseAlias(fsys, srcInfo, dstInfo)
+		if err != nil {
+			return err
+		}
+		switch alias {
+		case aliasAtSrc:
+			return nil
+		case aliasAtDst:
+			if !o.srcID.sameInode(fsys, dstInfo) {
+				return refuse("%q is not the renamed entry", o.dst)
+			}
+			if err := fsys.Rename(o.dst, o.src); err != nil {
+				return err
+			}
+			return syncDirs(fsys, filepath.Dir(o.src))
+		}
 		if !atDst || !o.srcID.sameInode(fsys, dstInfo) {
 			if atSrc {
 				return nil
@@ -549,7 +640,7 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 }
 
 // syncDirs flushes each distinct directory in order.
-func syncDirs(fsys FS, dirs ...string) error {
+func syncDirs(fsys pathFS, dirs ...string) error {
 	seen := make(map[string]struct{}, len(dirs))
 	for _, d := range dirs {
 		d = filepath.Clean(d)

@@ -34,7 +34,7 @@ func newRealEnv(t *testing.T) *realEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &realEnv{t: t, st: st, j: fsjournal.New(st, fsjournal.OS{}), lock: lock, root: root}
+	return &realEnv{t: t, st: st, j: fsjournal.New(st, fsjournal.OS{}, fsjournal.WithRoots(root)), lock: lock, root: root}
 }
 
 func (e *realEnv) path(rel string) string { return filepath.Join(e.root, rel) }

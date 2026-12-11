@@ -32,18 +32,20 @@ func (r *Report) merge(other Report) {
 }
 
 // Recover finishes every open group on the real filesystem and deletes stale
-// temp files under roots. Run it at startup before anything else touches
-// files.
+// temp files under roots, which are also the only directories it changes.
+// Run it at startup before anything else touches files.
 func Recover(ctx context.Context, st *store.Store, roots []string) (Report, error) {
-	return New(st, OS{}).Recover(ctx, roots)
+	return New(st, OS{}, WithRoots(roots...)).Recover(ctx)
 }
 
 // Recover rolls back every group that never committed, rolls forward every
-// group that did, then deletes stale temp files under roots. A group that
-// fails on a filesystem error stays open and is listed with Retry problems;
-// the others are still recovered, but Recover then returns ErrPending
-// without sweeping temp files. Running it again changes nothing.
-func (j *Journal) Recover(ctx context.Context, roots []string) (Report, error) {
+// group that did, then deletes stale temp files under the journal's roots. A
+// group that fails on a filesystem error stays open and is listed with Retry
+// problems; the others are still recovered, but Recover then returns
+// ErrPending without sweeping temp files. An op whose file is outside the
+// roots or behind a symbolic link is refused: the file is kept and reported.
+// Running it again changes nothing.
+func (j *Journal) Recover(ctx context.Context) (Report, error) {
 	rows, err := j.st.ReadQueries().ListOpenFileOps(ctx)
 	if err != nil {
 		return Report{}, fmt.Errorf("list open file operations: %w", err)
@@ -72,7 +74,7 @@ func (j *Journal) Recover(ctx context.Context, roots []string) (Report, error) {
 		// until every group is closed.
 		return report, errors.Join(stuck...)
 	}
-	report.RemovedTemp, report.TempCleanupErr = j.removeStaleTemps(ctx, roots)
+	report.RemovedTemp, report.TempCleanupErr = j.removeStaleTemps(ctx)
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
@@ -136,7 +138,7 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 // removeStaleTemps deletes every regular *.telecine.tmp file under roots. No
 // group is open once journal recovery has run, so none of them is in use. A
 // root that fails does not stop the sweep of the others.
-func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]string, error) {
+func (j *Journal) removeStaleTemps(ctx context.Context) ([]string, error) {
 	var removed []string
 	var errs []error
 	seen := make(map[string]struct{})
@@ -180,11 +182,8 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 		}
 		return nil
 	}
-	for _, root := range roots {
-		if strings.TrimSpace(root) == "" {
-			continue
-		}
-		root = filepath.Clean(root)
+	for _, r := range j.roots {
+		root := r.path
 		info, ok, err := exists(j.fs, root)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("stat cleanup root %q: %w", root, err))

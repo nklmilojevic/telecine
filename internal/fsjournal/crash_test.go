@@ -246,7 +246,7 @@ func (e *env) stop() {
 func (e *env) run() {
 	st := e.st
 	e.abortable(func(ctx context.Context) {
-		j := fsjournal.New(st, e.ffs)
+		j := fsjournal.New(st, e.ffs, fsjournal.WithRoots(roots...))
 		lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(movieID))
 		if err != nil {
 			return
@@ -271,7 +271,7 @@ func (e *env) run() {
 func (e *env) recover() (report fsjournal.Report, err error) {
 	st := e.st
 	e.abortable(func(ctx context.Context) {
-		report, err = fsjournal.New(st, e.ffs).Recover(ctx, roots)
+		report, err = fsjournal.New(st, e.ffs, fsjournal.WithRoots(roots...)).Recover(ctx)
 	})
 	return report, err
 }

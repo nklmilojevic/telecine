@@ -318,3 +318,168 @@ func TestWriteFileStaysDurableOverAPendingCreation(t *testing.T) {
 		t.Fatalf("fixture after crash = %q, %v", data, err)
 	}
 }
+
+func TestDirHandlesFollowTheirDirectoryAndDieWithACrash(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/x", []byte("x"))
+	f.WriteFile("/b/.keep", nil)
+	d, err := f.OpenDir("/", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RenameNoReplace("/a", "/b/a"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.OpenDir("/b", ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RenameNoReplace("x", b, "y"); err != nil {
+		t.Fatalf("rename through a handle of a moved directory: %v", err)
+	}
+	if err := b.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if !has(f, "/b/y") || has(f, "/b/a/x") {
+		t.Fatalf("tree = %v", f.Tree())
+	}
+	if _, err := d.Lstat("x"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("lstat of a moved entry = %v", err)
+	}
+	if err := d.Remove("../y"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("remove with a path = %v", err)
+	}
+	f.Crash()
+	if !has(f, "/b/y") || !has(f, "/b/a") || has(f, "/a") || has(f, "/b/a/x") {
+		t.Fatalf("tree after crash = %v", f.Tree())
+	}
+	if _, err := d.Lstat("."); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("handle from before the crash = %v", err)
+	}
+	if err := d.Close(); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("closing a handle from before the restart = %v", err)
+	}
+}
+
+func TestRenameIntoItsOwnSubtreeIsRefusedThroughAMovedHandle(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/inner/x", []byte("x"))
+	f.WriteFile("/b/.keep", nil)
+	inner, err := f.OpenDir("/", "a/inner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RenameNoReplace("/a", "/b/a"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.OpenDir("/", "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RenameNoReplace("a", inner, "loop"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("rename into its own subtree = %v", err)
+	}
+	if !has(f, "/b/a/inner/x") {
+		t.Fatalf("tree = %v", f.Tree())
+	}
+}
+
+func TestPlainRenameReplacesLikeTheOS(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/src/x", []byte("x"))
+	f.WriteFile("/d/full/y", []byte("y"))
+	if err := f.Mkdir("/d/empty", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.WriteFile("/d/a", []byte("a"))
+	if err := f.Link("/d/a", "/d/b"); err != nil {
+		t.Fatal(err)
+	}
+	d, err := f.OpenDir("/", "d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Rename("src", d, "full"); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("rename onto a full directory = %v", err)
+	}
+	if err := d.Rename("a", d, "empty"); !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("rename of a file onto a directory = %v", err)
+	}
+	if err := d.Rename("src", d, "empty"); err != nil {
+		t.Fatalf("rename onto an empty directory: %v", err)
+	}
+	if err := d.Rename("a", d, "b"); err != nil {
+		t.Fatalf("rename between two names of one file: %v", err)
+	}
+	if !has(f, "/d/empty/x") || has(f, "/d/src") || !has(f, "/d/a") || !has(f, "/d/b") {
+		t.Fatalf("tree = %v", f.Tree())
+	}
+}
+
+func TestPathCallsReportTheSameFailureAsBefore(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/file", nil)
+	if err := f.Link("/d/missing", "/d/file/x"); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("link of a missing source = %v, want ENOENT", err)
+	}
+	f.NoRenameNoReplace = true
+	f.WriteFile("/d/a", nil)
+	if err := f.RenameNoReplace("/d/a", "/nowhere/a"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("unsupported rename = %v, want ErrUnsupported", err)
+	}
+}
+
+func TestOpenDirStaysBelowItsRoot(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/root/in/.keep", nil)
+	f.WriteFile("/sibling/.keep", nil)
+	for _, rel := range []string{"../sibling", "in/../../sibling"} {
+		if _, err := f.OpenDir("/root", rel); err == nil {
+			t.Fatalf("opened %q below /root", rel)
+		}
+	}
+	if _, err := f.OpenDir("/root", "in"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDevicesFollowWhereAMovedDirectoryIsNow(t *testing.T) {
+	f := faultfs.New("/a/m")
+	f.WriteFile("/a/x", []byte("x"))
+	a, err := f.OpenDir("/", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RenameNoReplace("/a", "/b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Mkdir("m", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The new directory is /b/m, not the mount configured at /a/m, so it
+	// moves within its device.
+	if err := f.RenameNoReplace("/b/m", "/b/n"); err != nil {
+		t.Fatalf("rename within one device = %v", err)
+	}
+}
+
+func TestNothingIsCreatedInAnUnlinkedDirectory(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	if err := f.Mkdir("/d/gone", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g, err := f.OpenDir("/d", "gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Remove("/d/gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.CreateExcl("f", 0o644); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("create in an unlinked directory = %v", err)
+	}
+	if _, err := g.Lstat("."); err != nil {
+		t.Fatalf("the handle no longer describes its directory: %v", err)
+	}
+}
