@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
-	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/invariants"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -45,18 +44,13 @@ func (r release) write(w *World) error {
 	return nil
 }
 
-func (r release) item(w *World, category string) download.DownloadItem {
-	return w.CompletedItem(r.id, r.title, r.dir(w), w.Now.Add(r.addedAt), category)
-}
-
-// offer writes the release's files and makes the client report it.
-func (r release) offer(w *World, category string, movable bool) error {
+// offer writes the release's files and makes the client report it. A
+// stopped torrent may be moved and removed; a seeding one neither.
+func (r release) offer(w *World, category string, stopped bool) error {
 	if err := r.write(w); err != nil {
 		return err
 	}
-	it := r.item(w, category)
-	it.CanMoveFiles = movable
-	w.Client.SetItems(it)
+	w.Client.SetItems(w.CompletedItem(r.id, r.title, r.dir(w), w.Now.Add(r.addedAt), category, stopped))
 	return nil
 }
 
@@ -370,13 +364,13 @@ func scenarios() []Scenario {
 			Keepers: arrival1080.keepers(),
 		},
 		{
-			Name: "movie/first-import-move", Short: true,
+			Name: "movie/first-import-move", RemovesDownload: true, Short: true,
 			Seed: offerMovie(arrival1080, true), Configure: hardlinks(false), Run: runPoll,
 			Verify:  imported(arrival1080),
 			Keepers: arrival1080.keepers(),
 		},
 		{
-			Name: "movie/first-import-cross-device-move", Short: true,
+			Name: "movie/first-import-cross-device-move", RemovesDownload: true, Short: true,
 			Seed: offerMovie(arrival1080, true), Configure: crossDevice, Run: runPoll,
 			Verify:  imported(arrival1080),
 			Keepers: arrival1080.keepers(),
@@ -459,7 +453,7 @@ func scenarios() []Scenario {
 			Keepers: concat(severanceSub.keepers(), severanceSub.supersedes(severanceOldSub)),
 		},
 		{
-			Name: "tv/first-import-cross-device-move",
+			Name: "tv/first-import-cross-device-move", RemovesDownload: true,
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
 					return err
@@ -470,7 +464,7 @@ func scenarios() []Scenario {
 			Keepers: severance1080.keepers(),
 		},
 		{
-			Name: "tv/season-pack", Short: true,
+			Name: "tv/season-pack", RemovesDownload: true, Short: true,
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addSeries(ctx, w, "Andor", 389676, 3, andorPack); err != nil {
 					return err
@@ -502,7 +496,7 @@ func scenarios() []Scenario {
 			Keepers: concat(severance1080.keepers(), severance720.keepers()),
 		},
 		{
-			Name: "tv/import-with-sidecars", Short: true,
+			Name: "tv/import-with-sidecars", RemovesDownload: true, Short: true,
 			Seed: func(ctx context.Context, w *World) error {
 				if err := importExtraSubtitles(ctx, w, false); err != nil {
 					return err

@@ -169,3 +169,46 @@ func TestRestartFailsWithoutThePrimaryDatabase(t *testing.T) {
 		t.Fatalf("restart created a database: %v", err)
 	}
 }
+
+// A run that fails before its scenario starts still closes the store it opened.
+func TestRunClosesTheStoreWhenSeedOrSetupFails(t *testing.T) {
+	fail := errors.New("fixture failure")
+	for name, sc := range map[string]func(**store.Store) Scenario{
+		"seed": func(held **store.Store) Scenario {
+			return Scenario{Seed: func(_ context.Context, w *World) error { *held = w.Store; return fail }}
+		},
+		"setup": func(held **store.Store) Scenario {
+			return Scenario{Setup: func(_ context.Context, w *World, _ *scheduler.Service) error { *held = w.Store; return fail }}
+		},
+	} {
+		var held *store.Store
+		if _, _, err := Run(context.Background(), t.TempDir(), sc(&held), 0); !errors.Is(err, fail) {
+			t.Fatalf("%s: Run = %v, want the fixture failure", name, err)
+		}
+		if err := held.WriterDB().PingContext(context.Background()); err == nil {
+			t.Errorf("%s: the store is still open after Run returned", name)
+		}
+	}
+}
+
+// Like qBittorrent, the fake client offers a completed torrent for removal
+// only once it is stopped, which is also when its files may be moved; a
+// completed usenet job is always removable.
+func TestOnlyStoppedTorrentsAndCompletedUsenetJobsAreRemovable(t *testing.T) {
+	w, err := newWorld(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Store.Close() }()
+	seeding := w.CompletedItem("A", "a", "/dl/a", w.Now, "movies", false)
+	stopped := w.CompletedItem("B", "b", "/dl/b", w.Now, "movies", true)
+	if seeding.CanBeRemoved || seeding.CanMoveFiles || !stopped.CanBeRemoved || !stopped.CanMoveFiles {
+		t.Fatalf("seeding %+v, stopped %+v", seeding, stopped)
+	}
+	if err := w.UseUsenetClient(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if job := w.CompletedItem("C", "c", "/dl/c", w.Now, "movies", true); !job.CanBeRemoved {
+		t.Fatalf("completed usenet job %+v is not removable", job)
+	}
+}
