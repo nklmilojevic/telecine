@@ -241,6 +241,38 @@ func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Gro
 	return g, nil
 }
 
+// Settle finishes the open groups of the media lock holds: groups left by a
+// crash or by a failed Close. Scanners call it before they read the media's
+// directories, so no half-applied group is mistaken for library content.
+func (j *Journal) Settle(ctx context.Context, lock *MediaLock) (Report, error) {
+	if err := lock.check(j.st); err != nil {
+		return Report{}, err
+	}
+	// Settle holds the lock's reservation like a group, so no group of
+	// this lock runs meanwhile.
+	owner := &Group{}
+	if err := lock.reserve(owner); err != nil {
+		return Report{}, err
+	}
+	defer lock.unreserve(owner)
+	return j.recoverMedia(ctx, lock.Media())
+}
+
+// CreateTemp creates a new temp file in dir for content written by the
+// caller, such as a downloaded subtitle. The caller writes, syncs and closes
+// it, then publishes it with a group's Rename. A temp file no group
+// published is deleted by the next Recover.
+func (j *Journal) CreateTemp(dir, base string) (File, string, error) {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	path := tempPathFor(filepath.Join(filepath.Clean(dir), base+"."+hex.EncodeToString(raw[:])))
+	f, err := j.fs.CreateExcl(path, 0o644)
+	if err != nil {
+		return nil, "", err
+	}
+	return f, path, nil
+}
+
 // ID returns the group id recorded in file_ops.
 func (g *Group) ID() string { return g.id }
 
