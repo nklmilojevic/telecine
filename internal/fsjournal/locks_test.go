@@ -48,7 +48,7 @@ func TestLockMediaExcludesSameMediaOfSameDatabase(t *testing.T) {
 		}
 		acquired <- l
 	}()
-	if err := sharedLocks.waitForContention(ctx, lockKey{storeScope: storeScope(st), media: Movie(1)}); err != nil {
+	if err := WaitForContention(ctx, st, Movie(1)); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -161,5 +161,44 @@ func TestUnlockWaitsForAnAdmittedStep(t *testing.T) {
 	}
 	if l := <-acquired; l != nil {
 		l.Unlock()
+	}
+}
+
+func TestLockMediaScopesByResolvedDatabasePath(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	open := func(path string) *store.Store {
+		t.Helper()
+		st, err := store.Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		return st
+	}
+	normal := open(filepath.Join(dir, "telecine.db"))
+	spaced := open(filepath.Join(dir, "telecine.db "))
+	if err := os.Symlink(filepath.Join(dir, "telecine.db "), filepath.Join(dir, "alias.db")); err != nil {
+		t.Fatal(err)
+	}
+	alias := open(filepath.Join(dir, "alias.db"))
+
+	held, err := LockMedia(ctx, spaced, Movie(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Unlock()
+
+	other, err := LockMedia(ctx, normal, Movie(1))
+	if err != nil {
+		t.Fatalf("a database whose name differs only by trailing whitespace must not share the lock: %v", err)
+	}
+	other.Unlock()
+
+	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if l, err := LockMedia(short, alias, Movie(1)); err == nil {
+		l.Unlock()
+		t.Fatal("a symlink to the same database acquired a held lock")
 	}
 }

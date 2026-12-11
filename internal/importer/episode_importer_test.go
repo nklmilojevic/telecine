@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -1141,12 +1142,12 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		t.Fatalf("a partial pack was recorded complete: %v", err)
 	}
 	assertCompleted(download, false)
-	unlock, err := importer.LockSeries(ctx, env.store, env.series.ID)
+	lock, err := fsjournal.LockMedia(ctx, env.store, fsjournal.Series(env.series.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	bindingErr := importer.VerifyEpisodeSidecarBinding(ctx, env.store, env.series.ID, req.DownloadClientID, req.DownloadID, oldTime, env.series.Path, firstSidecar)
-	unlock()
+	lock.Unlock()
 	if bindingErr != nil {
 		t.Fatalf("the committed video did not bind its planned subtitle: %v", bindingErr)
 	}
@@ -1338,8 +1339,8 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		removals++
 		probe, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		defer cancel()
-		if unlock, err := importer.LockSeries(probe, env.store, env.series.ID); err == nil {
-			unlock()
+		if lock, err := fsjournal.LockMedia(probe, env.store, fsjournal.Series(env.series.ID)); err == nil {
+			lock.Unlock()
 			return errors.New("series lock was released before the client call")
 		}
 		return nil
@@ -2160,7 +2161,7 @@ func TestRescanSeriesWaitsForActiveEpisodeUpgradeAcrossInstances(t *testing.T) {
 	// Deterministically prove RescanSeries reached the per-series lock before releasing the upgrade.
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
-	if err := importer.WaitForSeriesLockContention(waitCtx, env.store, env.series.ID); err != nil {
+	if err := fsjournal.WaitForContention(waitCtx, env.store, fsjournal.Series(env.series.ID)); err != nil {
 		close(releasePromoteCh)
 		t.Fatalf("timed out waiting for RescanSeries to contend on per-series lock: %v", err)
 	}

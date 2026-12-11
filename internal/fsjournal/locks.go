@@ -40,9 +40,8 @@ func (m Media) validate() error {
 }
 
 // MediaLock is an exclusive in-process lock on one movie or series of one
-// database. Every journal group runs under one. Legacy imports, path changes
-// and rescans use the importer's separate locks until they move to the
-// journal.
+// database. Every journal group runs under one; path changes, imports and
+// rescans of the same media hold it too.
 type MediaLock struct {
 	key     lockKey
 	release func()
@@ -237,8 +236,13 @@ func (t *lockTable) acquire(ctx context.Context, key lockKey) (func(), error) {
 	}
 }
 
-// waitForContention returns once another caller is blocked on key. Tests use
-// it to order a holder and a waiter without sleeping.
+// WaitForContention returns once another caller is blocked waiting for
+// media's lock on st. It exists for tests, which use it to order a holder and
+// a waiter without sleeping; production code must not call it.
+func WaitForContention(ctx context.Context, st *store.Store, media Media) error {
+	return sharedLocks.waitForContention(ctx, lockKey{storeScope: storeScope(st), media: media})
+}
+
 func (t *lockTable) waitForContention(ctx context.Context, key lockKey) error {
 	for {
 		t.mu.Lock()
