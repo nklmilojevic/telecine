@@ -80,7 +80,8 @@ func TestLockMediaGivesUpWhenContextEnds(t *testing.T) {
 }
 
 func TestLockMediaScopesByResolvedDatabasePath(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancelTest := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelTest()
 	dir := t.TempDir()
 	open := func(path string) *store.Store {
 		t.Helper()
@@ -110,10 +111,23 @@ func TestLockMediaScopesByResolvedDatabasePath(t *testing.T) {
 	}
 	other.Unlock()
 
-	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	defer cancel()
-	if l, err := LockMedia(short, alias, Movie(1)); err == nil {
-		l.Unlock()
-		t.Fatal("a symlink to the same database acquired a held lock")
+	// The alias waits on the held lock's own entry, and gets it once freed.
+	type result struct {
+		lock *MediaLock
+		err  error
 	}
+	got := make(chan result, 1)
+	go func() {
+		l, err := LockMedia(ctx, alias, Movie(1))
+		got <- result{l, err}
+	}()
+	if err := WaitForContention(ctx, spaced, Movie(1)); err != nil {
+		t.Fatalf("a symlink to the same database did not wait on its lock: %v", err)
+	}
+	held.Unlock()
+	r := <-got
+	if r.err != nil {
+		t.Fatalf("alias did not get the released lock: %v", r.err)
+	}
+	r.lock.Unlock()
 }

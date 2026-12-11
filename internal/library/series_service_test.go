@@ -1697,3 +1697,12 @@ func TestSeriesServiceUpdateEnforcesConfiguredRootContainment(t *testing.T) {
 		t.Fatalf("updated path = %q, want %q", updated.Path, filepath.Clean(validUpdate.Path))
 	}
 }
+
+func TestDeleteSeriesWithoutAnIDReportsNotFound(t *testing.T) {
+	_, svc, _, _, _, _, _, _ := setupSeriesFixture(t)
+	for _, id := range []int64{0, -1} {
+		if err := svc.Delete(context.Background(), id, true); !errors.Is(err, library.ErrSeriesNotFound) {
+			t.Fatalf("Delete(%d) = %v, want ErrSeriesNotFound", id, err)
+		}
+	}
+}
