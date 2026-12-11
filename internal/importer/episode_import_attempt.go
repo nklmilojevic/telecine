@@ -76,17 +76,20 @@ func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpis
 		return 0, nil
 	}
 	generation := req.DownloadGeneration.UTC().Format(time.RFC3339Nano)
-	// Hash the download's videos once, for the first plan of this generation;
-	// a retry reuses the frozen plan and its inventory.
-	_, err := imp.store.ReadQueries().GetEpisodeImportAttempt(ctx, sqlc.GetEpisodeImportAttemptParams{
-		ClientID: req.DownloadClientID, DownloadID: downloadID, Generation: generation, SeriesID: req.Series.ID,
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		if plan.Inventory, err = recordSourceInventory(ctx, plan.SourceRoot); err != nil {
+	// Only a plan that can authorize removal needs the download's contents.
+	// Hash them once, for the first plan of this generation; a retry reuses
+	// the frozen plan and its inventory.
+	if plan.Targets.provesWholeDownload() && plan.ClientTitle != "" {
+		_, err := imp.store.ReadQueries().GetEpisodeImportAttempt(ctx, sqlc.GetEpisodeImportAttemptParams{
+			ClientID: req.DownloadClientID, DownloadID: downloadID, Generation: generation, SeriesID: req.Series.ID,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			if plan.Inventory, err = recordSourceInventory(ctx, plan.SourceRoot); err != nil {
+				return 0, err
+			}
+		} else if err != nil {
 			return 0, err
 		}
-	} else if err != nil {
-		return 0, err
 	}
 	payload, err := json.Marshal(plan)
 	if err != nil {
