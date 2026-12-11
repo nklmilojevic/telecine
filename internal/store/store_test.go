@@ -45,8 +45,8 @@ func TestMigrationIdempotency(t *testing.T) {
 	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 6 {
-		t.Fatalf("expected 6 applied migrations, got %d", count)
+	if count != 9 {
+		t.Fatalf("expected 9 applied migrations, got %d", count)
 	}
 
 	// Close and reopen repeatedly.
@@ -63,9 +63,9 @@ func TestMigrationIdempotency(t *testing.T) {
 			_ = reopened.Close()
 			t.Fatalf("count on reopen %d: %v", i, err)
 		}
-		if reopenedCount != 6 {
+		if reopenedCount != 9 {
 			_ = reopened.Close()
-			t.Fatalf("expected 6 migrations on reopen %d, got %d", i, reopenedCount)
+			t.Fatalf("expected 9 migrations on reopen %d, got %d", i, reopenedCount)
 		}
 		if err := reopened.Close(); err != nil {
 			t.Fatalf("close reopen %d: %v", i, err)
@@ -139,6 +139,52 @@ func TestPragmasAndForeignKeyAndReadOnlyEnforcement(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("expected foreign key violation when inserting movie_file for nonexistent movie")
+	}
+}
+
+func TestWithDurableTxRestoresNormalWriterMode(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+
+	for _, name := range []string{"commit", "rollback", "cancel"} {
+		t.Run(name, func(t *testing.T) {
+			txCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			rollbackErr := errors.New("rollback requested")
+			err := s.WithDurableTx(txCtx, func(q *sqlc.Queries) error {
+				if _, err := q.UpsertSetting(txCtx, sqlc.UpsertSettingParams{
+					Key: name, ValueJson: `true`, UpdatedAt: "2025-01-01T00:00:00Z",
+				}); err != nil {
+					t.Fatalf("write setting: %v", err)
+				}
+				switch name {
+				case "rollback":
+					return rollbackErr
+				case "cancel":
+					cancel()
+				}
+				return nil
+			})
+			_, readErr := s.ReadQueries().GetSetting(ctx, name)
+			if name == "commit" {
+				if err != nil || readErr != nil {
+					t.Fatalf("durable write not committed: write=%v read=%v", err, readErr)
+				}
+			} else if err == nil || !errors.Is(readErr, sql.ErrNoRows) {
+				t.Fatalf("durable write not rolled back: write=%v read=%v", err, readErr)
+			}
+			if name == "rollback" && !errors.Is(err, rollbackErr) {
+				t.Fatalf("rollback error = %v, want %v", err, rollbackErr)
+			}
+
+			var synchronous int
+			if err := s.WriterDB().QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
+				t.Fatalf("read writer synchronous mode: %v", err)
+			}
+			if synchronous != 1 {
+				t.Fatalf("writer synchronous = %d, want NORMAL (1)", synchronous)
+			}
+		})
 	}
 }
 

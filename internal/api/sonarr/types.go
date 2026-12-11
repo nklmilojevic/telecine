@@ -2,6 +2,7 @@ package sonarr
 
 import (
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1158,6 +1159,88 @@ func episodeToResource(
 	}
 }
 
+type seasonStatsAccumulator struct {
+	nextAiring          *time.Time
+	monitoredNextAiring *time.Time
+	prevAiring          *time.Time
+	epCount             int
+	totalEps            int
+	seriesTotalEps      int
+	epsWFile            int
+	fileCount           int
+	sizeOnDisk          int64
+	releaseGroups       map[string]struct{}
+}
+
+type seriesStatsAccumulator struct {
+	seasons          map[int]*seasonStatsAccumulator
+	totalFileCount   int
+	totalSizeOnDisk  int64
+	allReleaseGroups map[string]struct{}
+}
+
+func (a *seriesStatsAccumulator) season(seasonNumber int) *seasonStatsAccumulator {
+	if a.seasons == nil {
+		a.seasons = make(map[int]*seasonStatsAccumulator)
+	}
+	sa, ok := a.seasons[seasonNumber]
+	if !ok {
+		sa = &seasonStatsAccumulator{}
+		a.seasons[seasonNumber] = sa
+	}
+	return sa
+}
+
+func (a *seriesStatsAccumulator) addEpisode(seasonNumber int, monitored bool, airDateUTC *time.Time, hasFile bool, now time.Time) {
+	sa := a.season(seasonNumber)
+	if airDateUTC != nil && !airDateUTC.IsZero() {
+		air := airDateUTC.UTC()
+		if air.After(now) {
+			if sa.nextAiring == nil || air.Before(*sa.nextAiring) {
+				t := air
+				sa.nextAiring = &t
+			}
+			if monitored && (sa.monitoredNextAiring == nil || air.Before(*sa.monitoredNextAiring)) {
+				t := air
+				sa.monitoredNextAiring = &t
+			}
+		} else if sa.prevAiring == nil || air.After(*sa.prevAiring) {
+			t := air
+			sa.prevAiring = &t
+		}
+	}
+
+	sa.totalEps++
+	aired := airDateUTC != nil && !airDateUTC.IsZero() && !airDateUTC.After(now)
+	if (monitored && aired) || hasFile {
+		sa.epCount++
+		if hasFile {
+			sa.epsWFile++
+		}
+	}
+	if seasonNumber != 0 || monitored || hasFile {
+		sa.seriesTotalEps++
+	}
+}
+
+func (a *seriesStatsAccumulator) addFile(seasonNumber int, size int64, releaseGroup string) {
+	sa := a.season(seasonNumber)
+	sa.fileCount++
+	sa.sizeOnDisk += size
+	a.totalFileCount++
+	a.totalSizeOnDisk += size
+	if rg := strings.TrimSpace(releaseGroup); rg != "" {
+		if a.allReleaseGroups == nil {
+			a.allReleaseGroups = make(map[string]struct{})
+		}
+		a.allReleaseGroups[rg] = struct{}{}
+		if sa.releaseGroups == nil {
+			sa.releaseGroups = make(map[string]struct{})
+		}
+		sa.releaseGroups[rg] = struct{}{}
+	}
+}
+
 func seriesToResource(
 	ser domain.Series,
 	profileName string,
@@ -1168,7 +1251,24 @@ func seriesToResource(
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	var acc *seriesStatsAccumulator
+	if len(episodes) > 0 || len(files) > 0 {
+		acc = &seriesStatsAccumulator{}
+		for _, ep := range episodes {
+			acc.addEpisode(ep.SeasonNumber, ep.Monitored, ep.AirDateUTC, ep.HasFile(), now)
+		}
+		for _, f := range files {
+			acc.addFile(f.SeasonNumber, f.Size, f.ReleaseGroup)
+		}
+	}
+	return seriesToResourceFromStats(ser, profileName, acc)
+}
 
+func seriesToResourceFromStats(
+	ser domain.Series,
+	profileName string,
+	acc *seriesStatsAccumulator,
+) SeriesResource {
 	status := string(ser.Status)
 	if !ser.Status.Valid() {
 		status = string(domain.SeriesStatusContinuing)
@@ -1209,7 +1309,7 @@ func seriesToResource(
 		titleSlug = strconv.Itoa(ser.TVDBID)
 	}
 
-	seasonsRes, statsRes, nextAiring, prevAiring, lastAired := computeSeriesAndSeasonStats(ser.Seasons, episodes, files, now)
+	seasonsRes, statsRes, nextAiring, prevAiring, lastAired := computeSeriesAndSeasonStats(ser.Seasons, acc)
 
 	return SeriesResource{
 		ID:                 ser.ID,
@@ -1260,11 +1360,21 @@ func seriesToResource(
 	}
 }
 
+func sortedReleaseGroups(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(set))
+	for g := range set {
+		out = append(out, g)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func computeSeriesAndSeasonStats(
 	seasons []domain.Season,
-	episodes []domain.Episode,
-	files []domain.EpisodeFile,
-	now time.Time,
+	acc *seriesStatsAccumulator,
 ) (
 	[]SeasonResource,
 	*SeriesStatisticsResource,
@@ -1272,30 +1382,6 @@ func computeSeriesAndSeasonStats(
 	*string,
 	*string,
 ) {
-	filesByID := make(map[int64]domain.EpisodeFile, len(files))
-	filesBySeason := make(map[int][]domain.EpisodeFile)
-	allGroupsSet := make(map[string]struct{})
-	seasonGroupsSet := make(map[int]map[string]struct{})
-	var totalSizeOnDisk int64
-
-	for _, f := range files {
-		filesByID[f.ID] = f
-		filesBySeason[f.SeasonNumber] = append(filesBySeason[f.SeasonNumber], f)
-		totalSizeOnDisk += f.Size
-		if rg := strings.TrimSpace(f.ReleaseGroup); rg != "" {
-			allGroupsSet[rg] = struct{}{}
-			if seasonGroupsSet[f.SeasonNumber] == nil {
-				seasonGroupsSet[f.SeasonNumber] = make(map[string]struct{})
-			}
-			seasonGroupsSet[f.SeasonNumber][rg] = struct{}{}
-		}
-	}
-
-	epsBySeason := make(map[int][]domain.Episode)
-	for _, ep := range episodes {
-		epsBySeason[ep.SeasonNumber] = append(epsBySeason[ep.SeasonNumber], ep)
-	}
-
 	var (
 		seriesNextAiring *time.Time
 		seriesPrevAiring *time.Time
@@ -1311,77 +1397,54 @@ func computeSeriesAndSeasonStats(
 		if sec.SeasonNumber > 0 {
 			seasonCount++
 		}
-		secEps := epsBySeason[sec.SeasonNumber]
-		secFiles := filesBySeason[sec.SeasonNumber]
-		var secSize int64
-		for _, f := range secFiles {
-			secSize += f.Size
+		var sa *seasonStatsAccumulator
+		if acc != nil {
+			sa = acc.seasons[sec.SeasonNumber]
 		}
 
 		var (
-			secNext     *time.Time
-			secPrev     *time.Time
-			secEpCount  int
-			secTotalEps int
-			secEpsWFile int
+			secNext      *time.Time
+			secPrev      *time.Time
+			secFileCount int
+			secEpCount   int
+			secTotalEps  int
+			secEpsWFile  int
+			secSize      int64
+			secGroups    = []string{}
+			secPct       float64
 		)
+		if sa != nil {
+			secNext = sa.nextAiring
+			secPrev = sa.prevAiring
+			secFileCount = sa.fileCount
+			secEpCount = sa.epCount
+			secTotalEps = sa.totalEps
+			secEpsWFile = sa.epsWFile
+			secSize = sa.sizeOnDisk
+			secGroups = sortedReleaseGroups(sa.releaseGroups)
 
-		for _, ep := range secEps {
-			hasFile := ep.HasFile()
-			if ep.AirDateUTC != nil && !ep.AirDateUTC.IsZero() {
-				air := ep.AirDateUTC.UTC()
-				if air.After(now) {
-					if secNext == nil || air.Before(*secNext) {
-						t := air
-						secNext = &t
-					}
-					if ep.Monitored && (seriesNextAiring == nil || air.Before(*seriesNextAiring)) {
-						t := air
-						seriesNextAiring = &t
-					}
-				} else {
-					if secPrev == nil || air.After(*secPrev) {
-						t := air
-						secPrev = &t
-					}
-					if seriesPrevAiring == nil || air.After(*seriesPrevAiring) {
-						t := air
-						seriesPrevAiring = &t
-					}
-					if seriesLastAired == nil || air.After(*seriesLastAired) {
-						t := air
-						seriesLastAired = &t
-					}
+			if sa.monitoredNextAiring != nil && (seriesNextAiring == nil || sa.monitoredNextAiring.Before(*seriesNextAiring)) {
+				t := *sa.monitoredNextAiring
+				seriesNextAiring = &t
+			}
+			if sa.prevAiring != nil {
+				if seriesPrevAiring == nil || sa.prevAiring.After(*seriesPrevAiring) {
+					t := *sa.prevAiring
+					seriesPrevAiring = &t
+				}
+				if seriesLastAired == nil || sa.prevAiring.After(*seriesLastAired) {
+					t := *sa.prevAiring
+					seriesLastAired = &t
 				}
 			}
 
-			secTotalEps++
-			aired := ep.AirDateUTC != nil && !ep.AirDateUTC.IsZero() && !ep.AirDateUTC.After(now)
-			if (ep.Monitored && aired) || hasFile {
-				secEpCount++
-				if hasFile {
-					secEpsWFile++
-				}
-			}
-
-			if ep.SeasonNumber != 0 || ep.Monitored || hasFile {
-				seriesTotalEps++
-				if (ep.Monitored && aired) || hasFile {
-					seriesEpCount++
-					if hasFile {
-						seriesEpsWFile++
-					}
-				}
-			}
+			seriesTotalEps += sa.seriesTotalEps
+			seriesEpCount += sa.epCount
+			seriesEpsWFile += sa.epsWFile
 		}
 
-		pct := 0.0
 		if secEpCount > 0 {
-			pct = min(100.0, float64(secEpsWFile)/float64(secEpCount)*100.0)
-		}
-		secGroups := make([]string, 0, len(seasonGroupsSet[sec.SeasonNumber]))
-		for g := range seasonGroupsSet[sec.SeasonNumber] {
-			secGroups = append(secGroups, g)
+			secPct = min(100.0, float64(secEpsWFile)/float64(secEpCount)*100.0)
 		}
 
 		seasonRes = append(seasonRes, SeasonResource{
@@ -1390,12 +1453,12 @@ func computeSeriesAndSeasonStats(
 			Statistics: &SeasonStatisticsResource{
 				NextAiring:        formatTimePtrUTC(secNext),
 				PreviousAiring:    formatTimePtrUTC(secPrev),
-				EpisodeFileCount:  len(secFiles),
+				EpisodeFileCount:  secFileCount,
 				EpisodeCount:      secEpCount,
 				TotalEpisodeCount: secTotalEps,
 				SizeOnDisk:        secSize,
 				ReleaseGroups:     secGroups,
-				PercentOfEpisodes: pct,
+				PercentOfEpisodes: secPct,
 			},
 			Images: []MediaCoverResource{},
 		})
@@ -1405,14 +1468,21 @@ func computeSeriesAndSeasonStats(
 	if seriesEpCount > 0 {
 		seriesPct = min(100.0, float64(seriesEpsWFile)/float64(seriesEpCount)*100.0)
 	}
-	allGroups := make([]string, 0, len(allGroupsSet))
-	for g := range allGroupsSet {
-		allGroups = append(allGroups, g)
+
+	var (
+		totalFileCount  int
+		totalSizeOnDisk int64
+		allGroups       = []string{}
+	)
+	if acc != nil {
+		totalFileCount = acc.totalFileCount
+		totalSizeOnDisk = acc.totalSizeOnDisk
+		allGroups = sortedReleaseGroups(acc.allReleaseGroups)
 	}
 
 	stats := &SeriesStatisticsResource{
 		SeasonCount:       seasonCount,
-		EpisodeFileCount:  len(files),
+		EpisodeFileCount:  totalFileCount,
 		EpisodeCount:      seriesEpCount,
 		TotalEpisodeCount: seriesTotalEps,
 		SizeOnDisk:        totalSizeOnDisk,

@@ -100,9 +100,10 @@ type IndexerErrorDetail struct {
 
 // HubSearchResult aggregates deduplicated releases and partial per-indexer errors.
 type HubSearchResult struct {
-	Releases []domain.ReleaseInfo `json:"releases"`
-	Parsed   []ParsedRelease      `json:"parsed,omitempty"`
-	Errors   []IndexerErrorDetail `json:"errors,omitempty"`
+	Releases  []domain.ReleaseInfo `json:"releases"`
+	Parsed    []ParsedRelease      `json:"parsed,omitempty"`
+	AllParsed []ParsedRelease      `json:"-"`
+	Errors    []IndexerErrorDetail `json:"errors,omitempty"`
 }
 
 // Hub coordinates parallel multi-indexer search, backoff, proxy selection, deduplication, and stats telemetry.
@@ -171,6 +172,21 @@ func (h *Hub) defaultClientFactory(cfg domain.IndexerConfig, proxy *domain.Index
 		}
 	}
 	return client, nil
+}
+
+// TestIndexer tests an indexer with the same client and proxy selection used for search.
+func (h *Hub) TestIndexer(ctx context.Context, cfg domain.IndexerConfig, proxies []domain.IndexerProxyConfig) error {
+	client, err := h.clientFactory(cfg, ResolveProxy(cfg.Tags, proxies))
+	if err != nil {
+		return err
+	}
+	if closer, ok := client.(interface{ closeIdleConnections() }); ok {
+		defer closer.closeIdleConnections()
+	}
+	ctx, cancel := context.WithTimeout(ctx, h.perIdxTimeout)
+	defer cancel()
+	_, err = client.Test(ctx)
+	return err
 }
 
 // SearchMovies fans out a movie search across all enabled indexers.
@@ -511,14 +527,16 @@ func (h *Hub) fanOut(
 	wg.Wait()
 
 	deduped := deduplicateAndSortReleases(allParsed)
+	sortedAll := sortParsedReleases(allParsed)
 	sort.Slice(allErrors, func(i, j int) bool {
 		return allErrors[i].IndexerID < allErrors[j].IndexerID
 	})
 
 	return HubSearchResult{
-		Releases: extractReleases(deduped),
-		Parsed:   deduped,
-		Errors:   allErrors,
+		Releases:  extractReleases(deduped),
+		Parsed:    deduped,
+		AllParsed: sortedAll,
+		Errors:    allErrors,
 	}
 }
 
@@ -640,8 +658,15 @@ func deduplicateAndSortReleases(items []ParsedRelease) []ParsedRelease {
 		}
 	}
 
-	sort.SliceStable(deduped, func(i, j int) bool {
-		a, b := deduped[i].Release, deduped[j].Release
+	return sortParsedReleases(deduped)
+}
+
+func sortParsedReleases(items []ParsedRelease) []ParsedRelease {
+	if len(items) == 0 {
+		return nil
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i].Release, items[j].Release
 		sa, sb := effectiveSeeders(a.Seeders), effectiveSeeders(b.Seeders)
 		if sa != sb {
 			return sa > sb
@@ -657,8 +682,7 @@ func deduplicateAndSortReleases(items []ParsedRelease) []ParsedRelease {
 		}
 		return a.Title < b.Title
 	})
-
-	return deduped
+	return items
 }
 
 func isBetterRelease(cand, cur domain.ReleaseInfo) bool {

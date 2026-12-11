@@ -40,8 +40,8 @@ export const sonarrApi = {
 			method: 'POST',
 			body: JSON.stringify(series)
 		}),
-	updateSeries: (series: SeriesResource, moveFiles = false) =>
-		apiFetch<SeriesResource>(`/sonarr/api/v3/series/${series.id}${qs({ moveFiles })}`, {
+	updateSeries: (series: SeriesResource) =>
+		apiFetch<SeriesResource>(`/sonarr/api/v3/series/${series.id}`, {
 			method: 'PUT',
 			body: JSON.stringify(series)
 		}),
@@ -152,11 +152,22 @@ export const sonarrApi = {
 		}),
 
 	// Queue & History
-	getQueue: async (params: { page?: number; pageSize?: number } = {}) => {
+	getQueue: async (
+		params: {
+			page?: number;
+			pageSize?: number;
+			includeSeries?: boolean;
+			includeEpisode?: boolean;
+			includeUnknownSeriesItems?: boolean;
+		} = {}
+	) => {
 		const res = await apiFetch<PagingResource<SonarrQueueResource> | SonarrQueueResource[]>(
 			`/sonarr/api/v3/queue${qs({
 				page: params.page ?? 1,
-				pageSize: params.pageSize ?? 100
+				pageSize: params.pageSize ?? 100,
+				includeSeries: params.includeSeries ?? true,
+				includeEpisode: params.includeEpisode ?? true,
+				includeUnknownSeriesItems: params.includeUnknownSeriesItems ?? true
 			})}`
 		);
 		return normalizePaged(res);
@@ -173,12 +184,22 @@ export const sonarrApi = {
 			})}`,
 			{ method: 'DELETE' }
 		),
-	getHistory: async (params: { page?: number; pageSize?: number; eventType?: string } = {}) => {
+	getHistory: async (
+		params: {
+			page?: number;
+			pageSize?: number;
+			eventType?: string;
+			includeSeries?: boolean;
+			includeEpisode?: boolean;
+		} = {}
+	) => {
 		const res = await apiFetch<PagingResource<SonarrHistoryResource> | SonarrHistoryResource[]>(
 			`/sonarr/api/v3/history${qs({
 				page: params.page ?? 1,
 				pageSize: params.pageSize ?? 50,
-				eventType: params.eventType
+				eventType: params.eventType,
+				includeSeries: params.includeSeries ?? true,
+				includeEpisode: params.includeEpisode ?? true
 			})}`
 		);
 		return normalizePaged(res);

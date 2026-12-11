@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/nklmilojevic/telecine/internal/sqliteuri"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	_ "modernc.org/sqlite"
 )
@@ -142,7 +144,30 @@ func (s *Store) ReaderDB() *sql.DB {
 
 // WithTx executes fn inside a serialized write transaction and commits if fn returns nil.
 func (s *Store) WithTx(ctx context.Context, fn func(q *sqlc.Queries) error) error {
-	tx, err := s.writer.BeginTx(ctx, nil)
+	return withWriteTx(ctx, s.writer.BeginTx, fn)
+}
+
+// WithDurableTx uses synchronous=FULL so SQLite syncs the WAL on commit.
+func (s *Store) WithDurableTx(ctx context.Context, fn func(q *sqlc.Queries) error) error {
+	conn, err := s.writer.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire durable write connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	defer func() {
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), `PRAGMA synchronous = NORMAL`); err != nil {
+			// Discard the connection without reporting a successful commit as failed.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, `PRAGMA synchronous = FULL`); err != nil {
+		return fmt.Errorf("enable durable writes: %w", err)
+	}
+	return withWriteTx(ctx, conn.BeginTx, fn)
+}
+
+func withWriteTx(ctx context.Context, beginTx func(context.Context, *sql.TxOptions) (*sql.Tx, error), fn func(q *sqlc.Queries) error) error {
+	tx, err := beginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin write tx: %w", err)
 	}
@@ -212,10 +237,5 @@ func buildSQLiteDSN(absPath string, readOnly bool) string {
 		q.Set("_txlock", "immediate")
 	}
 
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: q.Encode(),
-	}
-	return u.String()
+	return sqliteuri.File(absPath, q)
 }

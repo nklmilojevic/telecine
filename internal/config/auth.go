@@ -130,42 +130,52 @@ func SignSessionToken(username, secret string, expiresAt time.Time) string {
 
 // VerifySessionToken checks token signature, expectedUsername, and expiration against now.
 func VerifySessionToken(token, expectedUsername, secret string, now time.Time) bool {
+	_, ok := VerifySessionTokenExpiry(token, expectedUsername, secret, now)
+	return ok
+}
+
+// VerifySessionTokenExpiry verifies token signature, expectedUsername, and expiration against now,
+// returning the token's signed UTC expiration timestamp when valid.
+func VerifySessionTokenExpiry(token, expectedUsername, secret string, now time.Time) (time.Time, bool) {
 	if token == "" || expectedUsername == "" || secret == "" {
-		return false
+		return time.Time{}, false
 	}
 	dot := strings.IndexByte(token, '.')
 	if dot <= 0 || dot >= len(token)-1 || strings.IndexByte(token[dot+1:], '.') != -1 {
-		return false
+		return time.Time{}, false
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(token[:dot])
 	if err != nil || len(payloadBytes) == 0 {
-		return false
+		return time.Time{}, false
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(token[dot+1:])
 	if err != nil || len(sigBytes) == 0 {
-		return false
+		return time.Time{}, false
 	}
 
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(payloadBytes)
 	expectedSig := mac.Sum(nil)
 	if !hmac.Equal(sigBytes, expectedSig) {
-		return false
+		return time.Time{}, false
 	}
 
 	sep := bytes.LastIndexByte(payloadBytes, '|')
 	if sep <= 0 || sep >= len(payloadBytes)-1 {
-		return false
+		return time.Time{}, false
 	}
 	userBytes := payloadBytes[:sep]
 	expUnix, err := strconv.ParseInt(string(payloadBytes[sep+1:]), 10, 64)
 	if err != nil {
-		return false
+		return time.Time{}, false
 	}
 	if subtle.ConstantTimeCompare(userBytes, []byte(expectedUsername)) != 1 {
-		return false
+		return time.Time{}, false
 	}
-	return expUnix > now.Unix()
+	if expUnix <= now.Unix() {
+		return time.Time{}, false
+	}
+	return time.Unix(expUnix, 0).UTC(), true
 }
 
 func decodeBase64Flexible(s string) ([]byte, error) {

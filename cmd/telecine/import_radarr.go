@@ -13,6 +13,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
+	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 	"github.com/nklmilojevic/telecine/internal/store"
 )
 
@@ -98,7 +99,7 @@ func parseImportRadarrOptions(args []string, stderr io.Writer) (importRadarrOpti
 		return importRadarrOptions{}, err
 	}
 	if fs.NArg() > 0 {
-		return importRadarrOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return importRadarrOptions{}, errors.New("unexpected positional arguments")
 	}
 
 	fs.Visit(func(f *flag.Flag) {
@@ -159,22 +160,59 @@ type telecineImportPathOpts struct {
 	dataDir            string
 	telecineDBPath     string
 	dryRun             bool
+	preserveAPIKey     bool
 	dataDirSet         bool
 	telecineDBPathSet  bool
 }
 
-func resolveImportTelecinePaths(opts importRadarrOptions, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
-	return resolveTelecineImportConfig(telecineImportPathOpts{
-		telecineConfigPath: opts.telecineConfigPath,
-		dataDir:            opts.dataDir,
-		telecineDBPath:     opts.telecineDBPath,
-		dryRun:             opts.dryRun,
-		dataDirSet:         opts.dataDirSet,
-		telecineDBPathSet:  opts.telecineDBPathSet,
-	}, lookupEnv)
+func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpts, lookupEnv func(string) (string, bool)) (config.Config, config.Config, string, func(), error) {
+	if opts.dryRun || !opts.preserveAPIKey {
+		cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, opts.dryRun)
+		return cfg, base, path, func() {}, err
+	}
+	resolved, _, _, err := resolveTelecineImportConfig(opts, lookupEnv, true)
+	if err != nil {
+		return config.Config{}, config.Config{}, "", nil, err
+	}
+	lock, err := lockServingDatabase(resolved.DBPath)
+	if err != nil {
+		return config.Config{}, config.Config{}, "", nil, fmt.Errorf("acquire serving lock before preserving API key: %w", err)
+	}
+	unlock := func() { _ = lock.Close() }
+	if err := store.CheckNoPendingAPIKeyRotationInFile(ctx, resolved.DBPath); err != nil {
+		unlock()
+		return config.Config{}, config.Config{}, "", nil, fmt.Errorf("check target API key rotation: %w", err)
+	}
+	cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, false)
+	if err == nil && cfg.DBPath != resolved.DBPath {
+		err = errors.New("database path changed during import setup; retry the import")
+	}
+	if err != nil {
+		unlock()
+		return config.Config{}, config.Config{}, "", nil, err
+	}
+	return cfg, base, path, unlock, nil
 }
 
-func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
+func explicitImportInitConfig(opts telecineImportPathOpts) (config.InitOverrides, config.Config) {
+	var init config.InitOverrides
+	base := config.Default()
+	if opts.dataDirSet {
+		if d := strings.TrimSpace(opts.dataDir); d != "" {
+			init.DataDir = d
+			base.DataDir = d
+		}
+	}
+	if opts.telecineDBPathSet {
+		if db := strings.TrimSpace(opts.telecineDBPath); db != "" {
+			init.DBPath = db
+			base.DBPath = db
+		}
+	}
+	return init, base
+}
+
+func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(string) (string, bool), readOnly bool) (config.Config, config.Config, string, error) {
 	serveOpts := serveOptions{
 		configPath: opts.telecineConfigPath,
 		configSet:  strings.TrimSpace(opts.telecineConfigPath) != "",
@@ -182,6 +220,7 @@ func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(str
 		dataDirSet: opts.dataDirSet,
 	}
 	cfgPath := resolveConfigPath(serveOpts, lookupEnv)
+	initOverrides, initBase := explicitImportInitConfig(opts)
 
 	if opts.dryRun {
 		// On dry-run, never create or mutate telecine's config file on disk.
@@ -203,18 +242,18 @@ func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(str
 			if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
 				cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
 			}
-			return cfg, cfgPath, nil
+			return cfg, initBase, cfgPath, nil
 		}
 	}
 
-	cfg, resolvedPath, err := loadAndOverrideConfig(serveOpts, lookupEnv)
+	cfg, resolvedPath, err := loadAndOverrideConfigWithInit(serveOpts, lookupEnv, initOverrides, readOnly)
 	if err != nil {
-		return config.Config{}, "", err
+		return config.Config{}, config.Config{}, "", err
 	}
 	if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
 		cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
 	}
-	return cfg, resolvedPath, nil
+	return cfg, initBase, resolvedPath, nil
 }
 
 func isZipFilePath(path string) bool {
@@ -241,21 +280,43 @@ func executeImportRadarr(
 		lookupEnv = os.LookupEnv
 	}
 
-	cfg, telecineCfgPath, err := resolveImportTelecinePaths(opts, lookupEnv)
+	cfg, initBase, telecineCfgPath, unlock, err := prepareTelecineImportConfig(ctx, telecineImportPathOpts{
+		telecineConfigPath: opts.telecineConfigPath,
+		dataDir:            opts.dataDir,
+		telecineDBPath:     opts.telecineDBPath,
+		dryRun:             opts.dryRun,
+		preserveAPIKey:     opts.preserveAPIKey,
+		dataDirSet:         opts.dataDirSet,
+		telecineDBPathSet:  opts.telecineDBPathSet,
+	}, lookupEnv)
 	if err != nil {
 		return radarrimport.Report{}, err
 	}
+	defer unlock()
 
 	dbPath := cfg.DBPath
 	if opts.dryRun {
-		if _, statErr := os.Stat(dbPath); errors.Is(statErr, os.ErrNotExist) {
-			tmpDir, mkErr := os.MkdirTemp("", "telecine-dryrun-*")
-			if mkErr != nil {
-				return radarrimport.Report{}, fmt.Errorf("create temp dry-run dir: %w", mkErr)
-			}
-			defer func() { _ = os.RemoveAll(tmpDir) }()
-			dbPath = filepath.Join(tmpDir, "telecine.db")
+		tmpDir, mkErr := os.MkdirTemp("", "telecine-dryrun-*")
+		if mkErr != nil {
+			return radarrimport.Report{}, fmt.Errorf("create temp dry-run dir: %w", mkErr)
 		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		tmpDB := filepath.Join(tmpDir, "telecine.db")
+
+		if strings.TrimSpace(dbPath) != "" {
+			_, statErr := os.Stat(dbPath)
+			switch {
+			case statErr == nil:
+				if snapErr := sqlitesnap.SnapshotConsistent(ctx, dbPath, tmpDB); snapErr != nil {
+					return radarrimport.Report{}, fmt.Errorf("snapshot target DB for dry-run: %w", snapErr)
+				}
+			case errors.Is(statErr, os.ErrNotExist):
+				// Target does not exist yet: preview against a fresh empty temp DB without touching cfg.DBPath.
+			default:
+				return radarrimport.Report{}, fmt.Errorf("inspect target DB %q: %w", dbPath, statErr)
+			}
+		}
+		dbPath = tmpDB
 	}
 
 	st, err := store.Open(ctx, dbPath)
@@ -284,7 +345,7 @@ func executeImportRadarr(
 		if report.ExtractedAPIKey == "" {
 			report.Warnings = append(report.Warnings, "--preserve-api-key was set, but no Radarr ApiKey was found in config.xml or live host config")
 		} else if !opts.dryRun {
-			if err := config.SaveAPIKey(telecineCfgPath, cfg, report.ExtractedAPIKey); err != nil {
+			if err := config.SaveAPIKey(telecineCfgPath, initBase, report.ExtractedAPIKey); err != nil {
 				return radarrimport.Report{}, fmt.Errorf("preserve api key in %q: %w", telecineCfgPath, err)
 			}
 			report.PreservedAPIKey = true

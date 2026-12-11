@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,8 @@ var (
 	ErrMovieNotFound = errors.New("movie not found in library")
 	// ErrInvalidRootFolder is returned when a root folder or destination path fails validation.
 	ErrInvalidRootFolder = errors.New("invalid root folder or movie path")
+	// ErrMoviePathConflict is returned when a movie's persisted path changed concurrently before a move.
+	ErrMoviePathConflict = errors.New("movie path changed concurrently")
 )
 
 var bareIMDbRegex = regexp.MustCompile(`(?i)^tt\d{6,10}$`)
@@ -57,6 +60,24 @@ type AddMovieRequest struct {
 type DeleteOptions struct {
 	DeleteFiles        bool `json:"deleteFiles"`
 	AddImportExclusion bool `json:"addImportExclusion"`
+	// BeforeDelete may reconcile pending filesystem work under the movie lock.
+	BeforeDelete func(context.Context, int64) error `json:"-"`
+}
+
+// MovieMoveHooks controls optional filesystem move behavior during UpdateMovieWithMove.
+type MovieMoveHooks struct {
+	// ExpectedOldPath, when non-nil, must match the movie's current persisted path under
+	// the per-movie lock before MoveDir runs; otherwise ErrMoviePathConflict is returned.
+	ExpectedOldPath *string
+	// Edit reapplies a partial update to the current movie under the lock.
+	Edit func(domain.Movie) domain.Movie
+	// MoveDir moves the movie directory on disk to newPath before the DB transaction commits.
+	MoveDir func(newPath string) (moved bool, err error)
+	// RollbackDir reverts the filesystem move if the DB transaction fails after MoveDir succeeded.
+	RollbackDir func(newPath string) error
+	// CleanupDir removes any staged source artifacts after the DB transaction commits.
+	// Cleanup is best-effort and does not roll back the committed move.
+	CleanupDir func(newPath string) error
 }
 
 // Service manages movie lookup, persistence, refresh, and deletion.
@@ -88,6 +109,12 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		enricher:  cfg.Enricher,
 		nowFn:     nowFn,
 	}, nil
+}
+
+// LockMovie acquires the per-movie mutation lock for movieID, returning an unlock
+// function or ctx.Err() if ctx is canceled while waiting.
+func (s *Service) LockMovie(ctx context.Context, movieID int64) (func(), error) {
+	return importer.LockMovie(ctx, s.store, movieID)
 }
 
 // Lookup searches metadata for term (`tmdb:<id>`, `imdb:<tt...>`, bare `tt\d+`, or free-text)
@@ -374,28 +401,70 @@ func (s *Service) ListMovies(ctx context.Context) ([]domain.Movie, error) {
 
 // UpdateMovie updates an existing movie record and its tag associations atomically.
 func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.Movie, error) {
+	return s.UpdateMovieWithMove(ctx, movie, MovieMoveHooks{})
+}
+
+// UpdateMovieWithMove serializes updates for movie.ID, validates the updated movie,
+// optionally verifies the expected persisted path and moves its directory on disk,
+// and commits the movie record, tag associations, and (when moved) movie file paths in one transaction.
+// If the database transaction fails after MoveDir succeeds, RollbackDir is invoked and any rollback
+// error is surfaced alongside the transaction error. After the transaction commits, CleanupDir (if set)
+// is invoked best-effort to remove staged source artifacts.
+func (s *Service) UpdateMovieWithMove(
+	ctx context.Context,
+	movie domain.Movie,
+	hooks MovieMoveHooks,
+) (*domain.Movie, error) {
 	if movie.ID <= 0 {
 		return nil, ErrMovieNotFound
 	}
-	if movie.MinimumAvailability != "" && !movie.MinimumAvailability.Valid() {
-		return nil, fmt.Errorf("invalid minimum_availability %q", movie.MinimumAvailability)
+	unlock, err := s.LockMovie(ctx, movie.ID)
+	if err != nil {
+		return nil, err
 	}
-	if strings.TrimSpace(movie.RootFolderPath) != "" {
-		cleanedRoot, err := validateRootFolderPath(movie.RootFolderPath)
+	defer unlock()
+
+	curRow, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrMovieNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get movie %d before update: %w", movie.ID, err)
+	}
+	if hooks.ExpectedOldPath != nil && filepath.Clean(curRow.Path) != filepath.Clean(*hooks.ExpectedOldPath) {
+		return nil, fmt.Errorf("%w: expected %q, found %q", ErrMoviePathConflict, *hooks.ExpectedOldPath, curRow.Path)
+	}
+	if hooks.Edit != nil {
+		current, err := s.GetMovie(ctx, movie.ID)
 		if err != nil {
 			return nil, err
 		}
-		movie.RootFolderPath = cleanedRoot
-		if strings.TrimSpace(movie.Path) != "" {
-			if err := validateContainedLexical(cleanedRoot, movie.Path); err != nil {
-				return nil, err
-			}
+		movie = hooks.Edit(*current)
+		movie.ID = curRow.ID
+	}
+	cleaned, err := s.validateMovieUpdate(ctx, movie)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkMovieImportCleanupBeforePathChange(ctx, cleaned.ID, curRow.Path, cleaned.Path); err != nil {
+		return nil, err
+	}
+
+	var moved bool
+	if hooks.MoveDir != nil {
+		moved, err = hooks.MoveDir(cleaned.Path)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	tags := dedupeInt64s(movie.Tags)
-	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		params, err := toUpdateMovieParams(movie)
+	tags := dedupeInt64s(cleaned.Tags)
+	withTx := s.store.WithTx
+	if moved {
+		withTx = s.store.WithDurableTx
+	}
+	if err := withTx(ctx, func(q *sqlc.Queries) error {
+		params, err := toUpdateMovieParams(cleaned)
 		if err != nil {
 			return err
 		}
@@ -403,33 +472,163 @@ func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrMovieNotFound
 			}
-			return fmt.Errorf("update movie %d: %w", movie.ID, err)
+			return fmt.Errorf("update movie %d: %w", cleaned.ID, err)
 		}
-		if err := q.ClearMovieTags(ctx, movie.ID); err != nil {
-			return fmt.Errorf("clear movie tags %d: %w", movie.ID, err)
+		if err := q.ClearMovieTags(ctx, cleaned.ID); err != nil {
+			return fmt.Errorf("clear movie tags %d: %w", cleaned.ID, err)
 		}
 		for _, tagID := range tags {
 			if err := q.AddMovieTag(ctx, sqlc.AddMovieTagParams{
-				MovieID: movie.ID,
+				MovieID: cleaned.ID,
 				TagID:   tagID,
 			}); err != nil {
 				return fmt.Errorf("add movie tag %d: %w", tagID, err)
 			}
 		}
+		if moved {
+			mfs, err := q.ListMovieFilesByMovie(ctx, cleaned.ID)
+			if err != nil {
+				return fmt.Errorf("list movie files: %w", err)
+			}
+			for _, mf := range mfs {
+				if !filepath.IsLocal(mf.RelativePath) || filepath.Clean(mf.RelativePath) == "." || hasDotDot(mf.RelativePath) {
+					return fmt.Errorf("cannot move movie file %d: invalid relative path %q", mf.ID, mf.RelativePath)
+				}
+				newFilePath := filepath.Join(cleaned.Path, mf.RelativePath)
+				if _, err := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
+					ID:               mf.ID,
+					RelativePath:     mf.RelativePath,
+					Path:             newFilePath,
+					Size:             mf.Size,
+					OriginalFilePath: mf.OriginalFilePath,
+					SceneName:        mf.SceneName,
+					ReleaseGroup:     mf.ReleaseGroup,
+					Edition:          mf.Edition,
+					QualityJson:      mf.QualityJson,
+					LanguagesJson:    mf.LanguagesJson,
+					IndexerFlags:     mf.IndexerFlags,
+					MediaInfoJson:    mf.MediaInfoJson,
+				}); err != nil {
+					return fmt.Errorf("update movie file %d path: %w", mf.ID, err)
+				}
+			}
+		}
 		return nil
 	}); err != nil {
+		if moved && hooks.RollbackDir != nil {
+			if rbErr := hooks.RollbackDir(cleaned.Path); rbErr != nil {
+				return nil, fmt.Errorf("%w (rollback filesystem move failed: %v)", err, rbErr)
+			}
+		}
 		return nil, err
 	}
 
-	return s.GetMovie(ctx, movie.ID)
+	if moved && hooks.CleanupDir != nil {
+		_ = hooks.CleanupDir(cleaned.Path)
+	}
+
+	return s.GetMovie(ctx, cleaned.ID)
+}
+
+func (s *Service) validateMovieUpdate(ctx context.Context, movie domain.Movie) (domain.Movie, error) {
+	if movie.ID <= 0 {
+		return domain.Movie{}, ErrMovieNotFound
+	}
+	if movie.MinimumAvailability != "" && !movie.MinimumAvailability.Valid() {
+		return domain.Movie{}, fmt.Errorf("invalid minimum_availability %q", movie.MinimumAvailability)
+	}
+	if strings.TrimSpace(movie.RootFolderPath) != "" {
+		cleanedRoot, err := validateRootFolderPath(movie.RootFolderPath)
+		if err != nil {
+			return domain.Movie{}, err
+		}
+		movie.RootFolderPath = cleanedRoot
+		if strings.TrimSpace(movie.Path) != "" {
+			if movie.Path, err = validatedMediaPath([]string{cleanedRoot}, movie.Path); err != nil {
+				return domain.Movie{}, err
+			}
+		}
+	} else if strings.TrimSpace(movie.Path) != "" {
+		if hasDotDot(movie.Path) {
+			return domain.Movie{}, fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
+		}
+		cleanedPath := filepath.Clean(movie.Path)
+		if !filepath.IsAbs(cleanedPath) {
+			return domain.Movie{}, fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, movie.Path)
+		}
+		movie.Path = cleanedPath
+	}
+
+	if strings.TrimSpace(movie.Path) != "" {
+		roots, err := configuredRootFolders(ctx, s.store)
+		if err != nil {
+			return domain.Movie{}, err
+		}
+		if len(roots) > 0 {
+			if movie.Path, err = validatedMediaPath(roots, movie.Path); err != nil {
+				return domain.Movie{}, err
+			}
+		}
+	}
+	return movie, nil
+}
+
+// ValidateMovieUpdate checks an editor item before any item in its batch is saved.
+func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie) error {
+	cleaned, err := s.validateMovieUpdate(ctx, movie)
+	if err != nil {
+		return err
+	}
+	current, err := s.store.ReadQueries().GetMovie(ctx, cleaned.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrMovieNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return s.checkMovieImportCleanupBeforePathChange(ctx, cleaned.ID, current.Path, cleaned.Path)
+}
+
+func (s *Service) checkMovieImportCleanupBeforePathChange(ctx context.Context, movieID int64, oldPath, newPath string) error {
+	if filepath.Clean(oldPath) == filepath.Clean(newPath) {
+		return nil
+	}
+	pending, err := importer.MovieCleanupPending(ctx, s.store, movieID)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return nil
+	}
+	oldDir, oldErr := filepath.EvalSymlinks(oldPath)
+	newDir, newErr := filepath.EvalSymlinks(newPath)
+	if oldErr == nil && newErr == nil && oldDir == newDir {
+		return nil // A spelling-only edit does not invalidate absolute journal paths.
+	}
+	return fmt.Errorf("%w: retry pending import cleanup before changing the movie path", ErrInvalidRootFolder)
 }
 
 // DeleteMovie removes a movie from the database, optionally recording an import exclusion
 // and safely deleting movie files strictly contained inside the root folder.
 func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions) error {
+	if id <= 0 {
+		return ErrMovieNotFound
+	}
+	unlock, err := s.LockMovie(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	existing, err := s.GetMovie(ctx, id)
 	if err != nil {
 		return err
+	}
+
+	if opts.BeforeDelete != nil {
+		if err := opts.BeforeDelete(ctx, id); err != nil {
+			return err
+		}
 	}
 
 	if opts.DeleteFiles && strings.TrimSpace(existing.Path) != "" {
@@ -466,13 +665,19 @@ func (s *Service) RefreshMovie(ctx context.Context, id int64) (*domain.Movie, er
 	if s.provider == nil {
 		return nil, errors.New("metadata provider is not configured")
 	}
-
-	existing, err := s.GetMovie(ctx, id)
-	if err != nil {
-		return nil, err
+	if id <= 0 {
+		return nil, ErrMovieNotFound
 	}
 
-	fresh, err := s.provider.LookupTMDB(metadata.WithForceRefresh(ctx), existing.TMDBID)
+	initialRow, err := s.store.ReadQueries().GetMovie(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrMovieNotFound
+		}
+		return nil, fmt.Errorf("get movie %d: %w", id, err)
+	}
+
+	fresh, err := s.provider.LookupTMDB(metadata.WithForceRefresh(ctx), int(initialRow.TmdbID))
 	if err != nil {
 		return nil, err
 	}
@@ -481,6 +686,19 @@ func (s *Service) RefreshMovie(ctx context.Context, id int64) (*domain.Movie, er
 	}
 	if s.enricher != nil {
 		_ = s.enricher.Enrich(ctx, fresh)
+	}
+
+	// Coordinate the read-modify-write with per-movie mutations so a concurrent move,
+	// edit, or delete cannot have its persisted path/state clobbered by a pre-lookup snapshot.
+	unlock, err := s.LockMovie(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	existing, err := s.GetMovie(ctx, id)
+	if err != nil {
+		return nil, err
 	}
 
 	now := s.nowFn().UTC()
@@ -513,10 +731,18 @@ func (s *Service) RefreshMovie(ctx context.Context, id int64) (*domain.Movie, er
 	altTitles := dedupeAltTitles(fresh.AlternateTitles)
 
 	if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		params, perr := toUpdateMovieParams(updated)
-		if perr != nil {
-			return perr
+		current, err := q.GetMovie(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMovieNotFound
 		}
+		if err != nil {
+			return fmt.Errorf("load movie %d for refresh: %w", id, err)
+		}
+		params, err := toUpdateMovieParams(updated)
+		if err != nil {
+			return err
+		}
+		params.Path, params.RootFolderPath = current.Path, current.RootFolderPath
 		if _, err := q.UpdateMovie(ctx, params); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrMovieNotFound
@@ -554,41 +780,514 @@ func (s *Service) resolveMoviePath(rootFolder, explicitPath string, movie domain
 	return joined, nil
 }
 
-func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
-	var candidateRoots []string
-	if strings.TrimSpace(movie.RootFolderPath) != "" {
-		candidateRoots = append(candidateRoots, movie.RootFolderPath)
-	}
-	roots, err := s.store.ReadQueries().ListRootFolders(ctx)
+func configuredRootFolders(ctx context.Context, st *store.Store) ([]string, error) {
+	roots, err := st.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
-		return fmt.Errorf("list root folders: %w", err)
+		return nil, fmt.Errorf("list root folders: %w", err)
 	}
+	var paths []string
 	for _, rf := range roots {
-		candidateRoots = append(candidateRoots, rf.Path)
+		if strings.TrimSpace(rf.Path) != "" {
+			paths = append(paths, rf.Path)
+		}
+	}
+	return paths, nil
+}
+
+// The stored root stays protected even when only configured roots may authorize deletion.
+func deletionRootFolders(ctx context.Context, st *store.Store, storedRoot string) (allowed, protected []string, err error) {
+	configured, err := configuredRootFolders(ctx, st)
+	if err != nil {
+		return nil, nil, err
+	}
+	protected = protectedMediaRoots(configured, storedRoot)
+	if len(configured) == 0 {
+		return protected, protected, nil
+	}
+	return configured, protected, nil
+}
+
+func protectedMediaRoots(configured []string, storedRoot string) []string {
+	if strings.TrimSpace(storedRoot) == "" || slices.Contains(configured, storedRoot) {
+		return configured
+	}
+	return append(configured, storedRoot)
+}
+
+// ValidateMovieMove resolves symlinks (including missing destination tails) on both oldPath
+// and newPath, verifying strict containment within configured root folders and ensuring neither
+// path equals or contains any configured root.
+func (s *Service) ValidateMovieMove(ctx context.Context, oldPath, newPath string) (resolvedOld, resolvedNew string, err error) {
+	return s.validateMovieMove(ctx, oldPath, newPath, "")
+}
+
+// ValidateStoredMovieMove also protects the movie's old root after it is unconfigured.
+func (s *Service) ValidateStoredMovieMove(ctx context.Context, movieID int64, oldPath, newPath string) (string, string, error) {
+	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
+	if err != nil {
+		return "", "", err
+	}
+	return s.validateMovieMove(ctx, oldPath, newPath, movie.RootFolderPath)
+}
+
+func (s *Service) validateMovieMove(ctx context.Context, oldPath, newPath, storedRoot string) (resolvedOld, resolvedNew string, err error) {
+	if hasDotDot(oldPath) {
+		return "", "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, oldPath)
+	}
+	if hasDotDot(newPath) {
+		return "", "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, newPath)
+	}
+	cleanOld := filepath.Clean(oldPath)
+	if strings.TrimSpace(oldPath) == "" || !filepath.IsAbs(cleanOld) {
+		return "", "", fmt.Errorf("%w: source movie path %q must be absolute", ErrInvalidRootFolder, oldPath)
+	}
+	cleanNew := filepath.Clean(newPath)
+	if strings.TrimSpace(newPath) == "" || !filepath.IsAbs(cleanNew) {
+		return "", "", fmt.Errorf("%w: destination movie path %q must be absolute", ErrInvalidRootFolder, newPath)
+	}
+
+	// Reject a symlink at the source leaf so os.Rename cannot relocate another directory's target
+	// while still allowing validated parent-directory aliases.
+	if linfo, lerr := os.Lstat(cleanOld); lerr == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return "", "", fmt.Errorf("%w: refusing to move symlink movie directory %q", importer.ErrPathTraversal, oldPath)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("lstat source movie directory %q: %w", oldPath, lerr)
+	}
+
+	candidateRoots, err := configuredRootFolders(ctx, s.store)
+	if err != nil {
+		return "", "", err
 	}
 	if len(candidateRoots) == 0 {
+		return "", "", fmt.Errorf("%w: cannot move movie files without a configured root folder", ErrInvalidRootFolder)
+	}
+	protectedRoots := protectedMediaRoots(candidateRoots, storedRoot)
+
+	resolvedOld, oldBase, err := importer.EnsureContainedInAny(candidateRoots, cleanOld)
+	if err != nil {
+		return "", "", fmt.Errorf("validate source movie directory: %w", err)
+	}
+	if resolvedOld == oldBase {
+		return "", "", fmt.Errorf("%w: refusing to move root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedOld)
+	}
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedOld, protectedRoots); err != nil {
+		return "", "", err
+	}
+
+	resolvedNew, newBase, err := importer.EnsureContainedInAny(candidateRoots, cleanNew)
+	if err != nil {
+		return "", "", fmt.Errorf("validate destination movie directory: %w", err)
+	}
+	if resolvedNew == newBase {
+		return "", "", fmt.Errorf("%w: destination path %q must be a strict subdirectory of root folder", importer.ErrPathOutsideAllowedRoot, resolvedNew)
+	}
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedNew, protectedRoots); err != nil {
+		return "", "", err
+	}
+
+	oldInfo, _ := os.Stat(resolvedOld)
+	for ancestor := filepath.Dir(resolvedNew); ; ancestor = filepath.Dir(ancestor) {
+		if ancestor == resolvedOld {
+			return "", "", fmt.Errorf("%w: destination %q is inside source movie directory %q", importer.ErrPathOutsideAllowedRoot, resolvedNew, resolvedOld)
+		}
+		if oldInfo != nil {
+			if info, err := os.Stat(ancestor); err == nil && os.SameFile(oldInfo, info) {
+				return "", "", fmt.Errorf("%w: destination %q is inside source movie directory %q", importer.ErrPathOutsideAllowedRoot, resolvedNew, resolvedOld)
+			}
+		}
+		if filepath.Dir(ancestor) == ancestor {
+			break
+		}
+	}
+	return resolvedOld, resolvedNew, nil
+}
+
+func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
+	allowedRoots, protectedRoots, err := deletionRootFolders(ctx, s.store, movie.RootFolderPath)
+	if err != nil {
+		return err
+	}
+	if len(allowedRoots) == 0 {
 		return fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
 	}
 
-	// If neither the movie directory nor its root exists on disk, still reject unsafe paths
+	// If the movie directory does not exist on disk, still reject unsafe paths
 	// while avoiding unnecessary I/O failures on already-removed folders.
-	if _, statErr := os.Lstat(movie.Path); errors.Is(statErr, os.ErrNotExist) {
-		for _, root := range candidateRoots {
-			if validateContainedLexical(root, movie.Path) == nil {
-				return nil
-			}
+	if strings.TrimSpace(movie.Path) == "" {
+		return validateMoviePathInRoots(allowedRoots, movie.Path)
+	}
+	if hasDotDot(movie.Path) {
+		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
+	}
+	cleanMoviePath := filepath.Clean(movie.Path)
+	linfo, lerr := os.Lstat(cleanMoviePath)
+	if errors.Is(lerr, os.ErrNotExist) {
+		if err := validateMoviePathInRoots(allowedRoots, movie.Path); err != nil {
+			return err
 		}
-		return fmt.Errorf("%w: movie path %q is outside allowed root folders", importer.ErrPathOutsideAllowedRoot, movie.Path)
+		return nil
+	}
+	if lerr != nil {
+		return fmt.Errorf("lstat %q: %w", movie.Path, lerr)
 	}
 
-	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(candidateRoots, movie.Path)
+	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(allowedRoots, movie.Path)
 	if err != nil {
 		return err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, movie.Path)
 	}
 	if resolvedTarget == matchedBase {
 		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
+	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, protectedRoots); err != nil {
+		return err
+	}
 	return os.RemoveAll(resolvedTarget)
+}
+
+func validateMoviePathInRoots(roots []string, targetPath string) error {
+	_, err := validatedMediaPath(roots, targetPath)
+	return err
+}
+
+// validatedMediaPath retains the configured root spelling for paths below it.
+// A path accepted only through its resolved target must be stored resolved.
+func validatedMediaPath(roots []string, targetPath string) (string, error) {
+	if hasDotDot(targetPath) {
+		return "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
+	}
+	if strings.TrimSpace(targetPath) == "" {
+		return "", fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, targetPath)
+	}
+	cleanTarget := filepath.Clean(targetPath)
+	if !filepath.IsAbs(cleanTarget) {
+		return "", fmt.Errorf("%w: movie path %q must be absolute", ErrInvalidRootFolder, targetPath)
+	}
+
+	var existingRoots []string
+	var lastErr error
+	for _, root := range roots {
+		info, statErr := os.Stat(root)
+		switch {
+		case statErr == nil && info.IsDir():
+			existingRoots = append(existingRoots, root)
+		case statErr == nil:
+			if validateContainedLexical(root, cleanTarget) == nil {
+				lastErr = fmt.Errorf("%w: root folder %q is not a directory", ErrInvalidRootFolder, root)
+			}
+			continue
+		case errors.Is(statErr, os.ErrNotExist):
+			// Missing root: allow lexical fallback only when root genuinely does not exist.
+		default:
+			if validateContainedLexical(root, cleanTarget) == nil || lastErr == nil {
+				lastErr = fmt.Errorf("stat root folder %q: %w", root, statErr)
+			}
+			continue
+		}
+
+		if lerr := validateContainedLexical(root, cleanTarget); lerr != nil {
+			continue
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
+			if err := ensureTargetDoesNotAffectAnyRoot(cleanTarget, roots); err != nil {
+				lastErr = err
+				continue
+			}
+			return cleanTarget, nil
+		}
+		resolvedTarget, cerr := importer.EnsureContained(root, cleanTarget)
+		if cerr != nil {
+			if errors.Is(cerr, importer.ErrPathTraversal) {
+				return "", cerr
+			}
+			lastErr = cerr
+			continue
+		}
+		realRoot, rerr := resolveRootForCompare(root)
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resolvedTarget == realRoot {
+			lastErr = fmt.Errorf("%w: %q resolves to root folder %q", importer.ErrPathOutsideAllowedRoot, targetPath, realRoot)
+			continue
+		}
+		if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, roots); err != nil {
+			lastErr = err
+			continue
+		}
+		return cleanTarget, nil
+	}
+
+	if len(existingRoots) > 0 {
+		info, err := os.Lstat(cleanTarget)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if lastErr != nil {
+				return "", lastErr
+			}
+			return "", fmt.Errorf("%w: refusing to canonicalize symlink media path %q", importer.ErrPathTraversal, targetPath)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("lstat media path %q: %w", targetPath, err)
+		}
+		resolvedTarget, matchedBase, cerr := importer.EnsureContainedInAny(existingRoots, cleanTarget)
+		if cerr == nil {
+			if resolvedTarget == matchedBase {
+				return "", fmt.Errorf("%w: %q resolves to root folder %q", importer.ErrPathOutsideAllowedRoot, targetPath, matchedBase)
+			}
+			if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, roots); err != nil {
+				return "", err
+			}
+			return resolvedTarget, nil
+		}
+		if errors.Is(cerr, importer.ErrPathTraversal) {
+			return "", cerr
+		}
+		if lastErr == nil {
+			lastErr = cerr
+		}
+	}
+
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", fmt.Errorf("%w: movie path %q is outside configured root folders", importer.ErrPathOutsideAllowedRoot, targetPath)
+}
+
+func ensureTargetDoesNotAffectAnyRoot(resolvedTarget string, roots []string) error {
+	cleanTarget := filepath.Clean(resolvedTarget)
+	targetStat, targetStatErr := os.Stat(cleanTarget)
+	targetLstat, targetLstatErr := os.Lstat(cleanTarget)
+
+	isPathWithinTarget := func(candidate string) bool {
+		cleanCand := filepath.Clean(candidate)
+		if cleanCand == cleanTarget {
+			return true
+		}
+		rel, rerr := filepath.Rel(cleanTarget, cleanCand)
+		return rerr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
+	}
+
+	sameIdentityAsTarget := func(candidate string) bool {
+		if targetStatErr == nil {
+			if ci, err := os.Stat(candidate); err == nil && os.SameFile(targetStat, ci) {
+				return true
+			}
+		}
+		if targetLstatErr == nil {
+			if ci, err := os.Lstat(candidate); err == nil && os.SameFile(targetLstat, ci) {
+				return true
+			}
+		}
+		return false
+	}
+
+	checked := make(map[string]struct{})
+	checkPathAndAncestors := func(candidatePath, rootDesc string) error {
+		cur := filepath.Clean(candidatePath)
+		for {
+			if _, ok := checked[cur]; ok {
+				return nil
+			}
+			if isPathWithinTarget(cur) || sameIdentityAsTarget(cur) {
+				return fmt.Errorf("%w: refusing to target configured root folder %q via %q", importer.ErrPathOutsideAllowedRoot, rootDesc, cleanTarget)
+			}
+			parent := filepath.Dir(cur)
+			if parent != cur {
+				if resolvedParent, ok := resolveExistingPrefix(parent); ok {
+					entryLoc := filepath.Join(resolvedParent, filepath.Base(cur))
+					if isPathWithinTarget(entryLoc) {
+						return fmt.Errorf("%w: refusing to target configured root folder %q via %q", importer.ErrPathOutsideAllowedRoot, rootDesc, cleanTarget)
+					}
+				}
+			}
+			checked[cur] = struct{}{}
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+		return nil
+	}
+
+	for _, root := range roots {
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			return fmt.Errorf("resolve root folder %q: %w", root, err)
+		}
+		resolvedRoot, err := resolveRootForCompare(root)
+		if err != nil {
+			return err
+		}
+		chainPaths, err := collectRootResolutionPaths(absRoot)
+		if err != nil {
+			return err
+		}
+		// Check the final resolved root directory, the configured root path, and every
+		// intermediate link/component traversed along the root's symlink chain (protecting
+		// multi-hop symlinks, dangling chains, and case-insensitive aliases).
+		if err := checkPathAndAncestors(resolvedRoot, resolvedRoot); err != nil {
+			return err
+		}
+		if err := checkPathAndAncestors(absRoot, root); err != nil {
+			return err
+		}
+		for _, chainPath := range chainPaths {
+			if err := checkPathAndAncestors(chainPath, root); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// collectRootResolutionPaths resolves absRoot one path component and one symlink hop at a time,
+// returning every intermediate link and directory component traversed along the chain.
+func collectRootResolutionPaths(absRoot string) ([]string, error) {
+	const maxSymlinks = 255
+	current, queue := splitPathComponents(filepath.Clean(absRoot))
+	if current == "" {
+		return nil, fmt.Errorf("root folder %q must be absolute", absRoot)
+	}
+
+	paths := make([]string, 0, len(queue)+2)
+	seen := make(map[string]struct{}, len(queue)+2)
+	record := func(p string) {
+		c := filepath.Clean(p)
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			paths = append(paths, c)
+		}
+	}
+	record(current)
+
+	linksFollowed := 0
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			current = filepath.Dir(current)
+			record(current)
+			continue
+		}
+
+		next := filepath.Join(current, comp)
+		record(next)
+
+		info, lerr := os.Lstat(next)
+		if errors.Is(lerr, os.ErrNotExist) {
+			current = next
+			for _, rem := range queue {
+				if rem == "" || rem == "." {
+					continue
+				}
+				if rem == ".." {
+					current = filepath.Dir(current)
+				} else {
+					current = filepath.Join(current, rem)
+				}
+				record(current)
+			}
+			break
+		}
+		if lerr != nil {
+			return nil, fmt.Errorf("lstat root path component %q for %q: %w", next, absRoot, lerr)
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			linksFollowed++
+			if linksFollowed > maxSymlinks {
+				return nil, fmt.Errorf("too many symlinks resolving root folder %q", absRoot)
+			}
+			linkTarget, rerr := os.Readlink(next)
+			if rerr != nil {
+				return nil, fmt.Errorf("readlink %q for root folder %q: %w", next, absRoot, rerr)
+			}
+			linkRoot, linkParts := splitPathComponents(linkTarget)
+			if filepath.IsAbs(linkTarget) {
+				current = linkRoot
+			}
+			newQueue := make([]string, 0, len(linkParts)+len(queue))
+			newQueue = append(newQueue, linkParts...)
+			newQueue = append(newQueue, queue...)
+			queue = newQueue
+			continue
+		}
+
+		current = next
+	}
+
+	return paths, nil
+}
+
+func splitPathComponents(p string) (string, []string) {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	var rootPrefix string
+	if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+		rootPrefix = vol + string(filepath.Separator)
+		for len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+			rest = rest[1:]
+		}
+	} else {
+		rootPrefix = vol
+	}
+	var parts []string
+	start := 0
+	for i := 0; i < len(rest); i++ {
+		if os.IsPathSeparator(rest[i]) {
+			if i > start {
+				parts = append(parts, rest[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(rest) {
+		parts = append(parts, rest[start:])
+	}
+	return rootPrefix, parts
+}
+
+func resolveExistingPrefix(p string) (string, bool) {
+	cur := filepath.Clean(p)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			out := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out, true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func resolveRootForCompare(root string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve root folder %q: %w", root, err)
+	}
+	if realRoot, serr := filepath.EvalSymlinks(absRoot); serr == nil {
+		return filepath.Clean(realRoot), nil
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return "", fmt.Errorf("evaluate symlinks on root folder %q: %w", root, serr)
+	}
+	return filepath.Clean(absRoot), nil
 }
 
 func validateRootFolderPath(raw string) (string, error) {

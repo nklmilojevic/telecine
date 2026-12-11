@@ -214,8 +214,16 @@ func resolveConfigPath(opts serveOptions, lookupEnv func(string) (string, bool))
 }
 
 func loadAndOverrideConfig(opts serveOptions, lookupEnv func(string) (string, bool)) (config.Config, string, error) {
+	return loadAndOverrideConfigWithInit(opts, lookupEnv, config.InitOverrides{}, false)
+}
+
+func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (string, bool), init config.InitOverrides, readOnly bool) (config.Config, string, error) {
 	configPath := resolveConfigPath(opts, lookupEnv)
-	cfg, err := config.LoadWithEnv(configPath, lookupEnv)
+	load := config.LoadWithEnvAndInit
+	if readOnly {
+		load = config.ReadWithEnv
+	}
+	cfg, err := load(configPath, lookupEnv, init)
 	if err != nil {
 		return config.Config{}, "", err
 	}
@@ -234,8 +242,10 @@ func loadAndOverrideConfig(opts serveOptions, lookupEnv func(string) (string, bo
 		cfg.Port = opts.port
 	}
 
-	if err := cfg.Validate(); err != nil {
-		return config.Config{}, "", err
+	if !readOnly {
+		if err := cfg.Validate(); err != nil {
+			return config.Config{}, "", err
+		}
 	}
 	return cfg, configPath, nil
 }
@@ -552,9 +562,24 @@ func (a *tvCommandAdapter) EnqueueCommand(ctx context.Context, name string, body
 		if errors.Is(err, scheduler.ErrUnknownCommand) {
 			return sonarr.CommandResource{}, fmt.Errorf("%w: %s", sonarr.ErrUnknownCommand, name)
 		}
+		if errors.Is(err, scheduler.ErrCommandConflict) {
+			return sonarr.CommandResource{}, sonarrConflictError{err: err}
+		}
 		return sonarr.CommandResource{}, err
 	}
 	return schedulerCommandToSonarrResource(cmd), nil
+}
+
+type sonarrConflictError struct {
+	err error
+}
+
+func (e sonarrConflictError) Error() string { return e.err.Error() }
+
+func (e sonarrConflictError) Unwrap() error { return e.err }
+
+func (e sonarrConflictError) Is(target error) bool {
+	return target == sonarr.ErrCommandConflict
 }
 
 func (a *tvCommandAdapter) ListCommands(ctx context.Context) ([]sonarr.CommandResource, error) {
@@ -812,11 +837,26 @@ func runServe(
 	logOut io.Writer,
 	lookupEnv func(string) (string, bool),
 ) error {
-	cfg, configPath, err := loadAndOverrideConfig(opts, lookupEnv)
+	resolved, _, err := loadAndOverrideConfigWithInit(opts, lookupEnv, config.InitOverrides{}, true)
 	if err != nil {
 		return err
 	}
 
+	dbPath := resolved.DBPath
+	serveLock, err := lockServingDatabase(dbPath)
+	if err != nil {
+		return fmt.Errorf("acquire serving lock: %w", err)
+	}
+	defer func() { _ = serveLock.Close() }()
+
+	// A previous server may have replaced the config just before releasing the lock.
+	cfg, configPath, err := loadAndOverrideConfig(opts, lookupEnv)
+	if err != nil {
+		return err
+	}
+	if cfg.DBPath != dbPath {
+		return errors.New("database path changed during startup; retry serving")
+	}
 	redactor := config.NewRedactor(cfg.Secrets()...)
 	logger := newLogger(logOut, cfg.LogLevel, redactor)
 
@@ -880,6 +920,7 @@ func runServe(
 
 	impCfg := importer.DefaultConfig()
 	impCfg.NamingConfig = naming
+	impCfg.MovieLocker = libSvc.LockMovie
 	imp := importer.New(st, prober, builder, impCfg)
 
 	cleanupStartupTempFiles(ctx, cfg.DataDir, imp, logger)
@@ -895,6 +936,7 @@ func runServe(
 			Timestamp: time.Now().UTC(),
 		})
 	})
+	subSvc.SetMovieLocker(libSvc.LockMovie)
 	if err := subSvc.SeedDefaults(ctx); err != nil {
 		return fmt.Errorf("seed subtitle defaults: %w", err)
 	}
@@ -984,6 +1026,7 @@ func runServe(
 			Config:           &sonarrCfg,
 			URLBase:          urlBase,
 			APIKeyFunc:       srv.CurrentAPIKey,
+			HostCredentials:  srv,
 			SessionValidator: srv.ValidateBrowserSession,
 			Store:            st,
 			Series:           seriesSvc,
@@ -1069,6 +1112,7 @@ func runServe(
 		}
 		return fmt.Errorf("start scheduler: %w", err)
 	}
+	defer svc.Stop()
 	defer sched.Stop()
 
 	errCh := make(chan error, len(bindings))
@@ -1103,6 +1147,7 @@ func runServe(
 			}
 		}
 		sched.Stop()
+		svc.Stop()
 		return firstErr
 	}
 

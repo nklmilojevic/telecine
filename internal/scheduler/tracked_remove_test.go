@@ -2,9 +2,12 @@ package scheduler_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,6 +113,42 @@ func TestRemoveTrackedDownload(t *testing.T) {
 		t.Fatalf("expected ErrTrackedDownloadNotFound, got %v", err)
 	}
 
+	otherMovie, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:           157336,
+		Title:            "Interstellar",
+		QualityProfileID: movie.QualityProfileID,
+		AddedAt:          fixedNow.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const ownRelease = "Inception.2010.1080p.BluRay.x264-OWN"
+	for _, grab := range []struct {
+		movieID    int64
+		clientID   int64
+		clientName string
+		title      string
+		date       time.Time
+	}{
+		{movie.ID, dlRow.ID, "previous-client-name", ownRelease, fixedNow},
+		{movie.ID, dlRow.ID + 1, dlRow.Name, "Inception.2010.720p.WEB-DL-OTHER", fixedNow.Add(time.Second)},
+		{otherMovie.ID, dlRow.ID, dlRow.Name, "Interstellar.2014.1080p.BluRay.x264-OTHER", fixedNow.Add(2 * time.Second)},
+	} {
+		if _, err := st.WriteQueries().CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
+			MovieID:       sql.NullInt64{Int64: grab.movieID, Valid: true},
+			SourceTitle:   grab.title,
+			QualityJson:   `{}`,
+			LanguagesJson: `[]`,
+			EventType:     string(domain.HistoryEventGrabbed),
+			DownloadID:    " \t" + strings.ToLower(dlID) + "\r\n",
+			DataJson:      fmt.Sprintf(`{"downloadClientId":%d,"downloadClient":%q}`, grab.clientID, grab.clientName),
+			Date:          grab.date.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// Remove with removeFromClient=true, blocklist=true, skipRedownload=false.
 	if err := svc.RemoveTrackedDownload(ctx, queueID, true, true, false); err != nil {
 		t.Fatalf("RemoveTrackedDownload: %v", err)
@@ -131,8 +170,8 @@ func TestRemoveTrackedDownload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListBlocklistByMovie: %v", err)
 	}
-	if len(blocklisted) != 1 || blocklisted[0].TorrentInfohash != dlID {
-		t.Fatalf("expected 1 blocklist item with infohash %q, got %+v", dlID, blocklisted)
+	if len(blocklisted) != 1 || blocklisted[0].TorrentInfohash != dlID || blocklisted[0].SourceTitle != ownRelease {
+		t.Fatalf("expected blocklist item from own client grab %q with infohash %q, got %+v", ownRelease, dlID, blocklisted)
 	}
 
 	updatedMovie, err := st.ReadQueries().GetMovie(ctx, movie.ID)

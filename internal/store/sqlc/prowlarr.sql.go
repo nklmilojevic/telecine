@@ -313,6 +313,38 @@ func (q *Queries) ListIndexerProxies(ctx context.Context) ([]IndexerProxy, error
 	return items, nil
 }
 
+const listIndexerProxyTags = `-- name: ListIndexerProxyTags :many
+SELECT id, tags_json FROM indexer_proxies ORDER BY id
+`
+
+type ListIndexerProxyTagsRow struct {
+	ID       int64  `json:"id"`
+	TagsJson string `json:"tags_json"`
+}
+
+func (q *Queries) ListIndexerProxyTags(ctx context.Context) ([]ListIndexerProxyTagsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listIndexerProxyTags)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListIndexerProxyTagsRow{}
+	for rows.Next() {
+		var i ListIndexerProxyTagsRow
+		if err := rows.Scan(&i.ID, &i.TagsJson); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listIndexerStatsByIndexer = `-- name: ListIndexerStatsByIndexer :many
 SELECT id, indexer_id, event_type, "query", categories_json, successful, elapsed_ms, result_count, error_message, date FROM indexer_stats
 WHERE indexer_id = ?

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -30,6 +31,13 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	if series.ID <= 0 {
 		return nil, fmt.Errorf("%w: invalid series id %d", ErrSeriesNotFound, series.ID)
 	}
+
+	unlock, lockErr := imp.lockSeries(ctx, series.ID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+
 	now := imp.cfg.Clock().UTC()
 
 	seriesRow, err := imp.store.ReadQueries().GetSeries(ctx, series.ID)
@@ -41,7 +49,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	}
 	mergedSeries := mergeSeriesWithDB(seriesFromSQLC(seriesRow), series)
 
-	seriesDir, _, err := imp.resolveSeriesDestinationDir(ctx, mergedSeries, domain.DefaultTVNamingConfig())
+	seriesDir, matchedRoot, err := imp.resolveSeriesDestinationDir(ctx, mergedSeries, domain.DefaultTVNamingConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -57,6 +65,17 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	episodes := make([]domain.Episode, 0, len(episodeRows))
 	for _, r := range episodeRows {
 		episodes = append(episodes, episodeFromSQLC(r))
+	}
+
+	pendingCleanup, err := imp.loadPendingCleanup(ctx, seriesPendingCleanupKey(mergedSeries.ID))
+	if err != nil {
+		return nil, err
+	}
+
+	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
+	// before taking the disk snapshot or altering episode_files / episode links.
+	if err := imp.reconcileSeriesRecoveryBackups(ctx, existingRows, seriesDir, matchedRoot, pendingCleanup); err != nil {
+		return nil, err
 	}
 
 	diskFiles := make(map[string]os.FileInfo)
@@ -75,7 +94,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 			if d.IsDir() {
 				return nil
 			}
-			if strings.HasSuffix(d.Name(), TempFileSuffix) || !IsVideoFile(resolved) {
+			if strings.HasSuffix(d.Name(), TempFileSuffix) || strings.HasSuffix(d.Name(), BackupFileSuffix) || !IsVideoFile(resolved) {
 				return nil
 			}
 			info, serr := os.Stat(resolved)
@@ -104,17 +123,17 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	existingCount := 0
 
 	for _, row := range existingRows {
-		existingPath := filepath.Clean(row.Path)
-		if existingPath == "" || existingPath == "." {
-			existingPath = filepath.Clean(filepath.Join(seriesDir, filepath.FromSlash(row.RelativePath)))
-		}
-		resolvedExisting, cerr := EnsureContained(seriesDir, existingPath)
+		existingPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
 		var info os.FileInfo
 		var onDisk bool
-		if cerr == nil {
-			info, onDisk = diskFiles[filepath.Clean(resolvedExisting)]
-			if onDisk {
-				seenDisk[filepath.Clean(resolvedExisting)] = true
+		var resolvedExisting string
+		if existingPath != "" {
+			if resolved, cerr := EnsureContained(seriesDir, existingPath); cerr == nil {
+				resolvedExisting = resolved
+				info, onDisk = diskFiles[filepath.Clean(resolvedExisting)]
+				if onDisk {
+					seenDisk[filepath.Clean(resolvedExisting)] = true
+				}
 			}
 		}
 
@@ -156,12 +175,19 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	sort.Strings(untrackedPaths)
 
 	for _, diskPath := range untrackedPaths {
+		pending, err := isPendingDisposalForPath(ctx, pendingCleanup, diskPath)
+		if err != nil {
+			return nil, fmt.Errorf("verify pending episode disposal %q: %w", diskPath, err)
+		}
+		if pending {
+			continue
+		}
 		info := diskFiles[diskPath]
 		parsed := parser.ParseEpisodePath(diskPath)
 		if parsed == nil || !hasParsedEpisodeTarget(parsed) {
 			continue
 		}
-		matched := matchEpisodes(mergedSeries, episodes, parsed)
+		matched := matchEpisodes(mergedSeries, episodes, parsed, decision.PreferCanonicalNumbering)
 		if len(matched) == 0 {
 			continue
 		}
@@ -378,8 +404,6 @@ func mergeSeriesWithDB(dbSeries, reqSeries domain.Series) domain.Series {
 	}
 	if strings.TrimSpace(reqSeries.Title) != "" {
 		out.Title = reqSeries.Title
-		out.SeasonFolder = reqSeries.SeasonFolder
-		out.UseSceneNumbering = reqSeries.UseSceneNumbering
 	}
 	if reqSeries.OriginalTitle != "" {
 		out.OriginalTitle = reqSeries.OriginalTitle

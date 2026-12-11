@@ -189,6 +189,25 @@ func TestCustomFormatSpecificationsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestQualitySourceValidRejectsSonarrRawVariants(t *testing.T) {
+	// Radarr/canonical source validation must reject Sonarr-only raw source variants.
+	for _, src := range []domain.QualitySource{domain.QualitySourceTVRaw, domain.QualitySourceBlurayRaw} {
+		if src.Valid() {
+			t.Fatalf("expected QualitySource(%q).Valid() == false", src)
+		}
+		if !src.ValidForCustomFormat() {
+			t.Fatalf("expected QualitySource(%q).ValidForCustomFormat() == true", src)
+		}
+		spec := domain.SourceSpecification{Name: "Raw", Source: src}
+		if err := spec.Validate(); err != nil {
+			t.Fatalf("expected SourceSpecification(%q).Validate() to succeed, got %v", src, err)
+		}
+	}
+	if domain.QualitySource("bogus").ValidForCustomFormat() {
+		t.Fatalf("expected unknown source ValidForCustomFormat() == false")
+	}
+}
+
 func TestProviderConfigsAndSettingsRoundTrip(t *testing.T) {
 	idxCfg := domain.IndexerConfig{
 		ID:       1,

@@ -339,7 +339,7 @@ export const api = {
 			body: JSON.stringify(cfg)
 		}),
 	getHostConfig: () => apiFetch<HostConfigResource>('/api/v3/config/host'),
-	updateHostConfig: (cfg: HostConfigResource) =>
+	updateHostConfig: (cfg: Omit<HostConfigResource, 'apiKey'> & { apiKey?: never }) =>
 		apiFetch<HostConfigResource>('/api/v3/config/host', {
 			method: 'PUT',
 			body: JSON.stringify(cfg)

@@ -225,6 +225,18 @@ SELECT * FROM episodes WHERE series_id = ? AND season_number = ? ORDER BY episod
 -- name: ListEpisodesByEpisodeFile :many
 SELECT * FROM episodes WHERE episode_file_id = ? ORDER BY season_number, episode_number, id;
 
+-- name: CountEpisodesByFile :many
+SELECT episode_file_id, COUNT(*) AS episode_count
+FROM episodes
+WHERE episode_file_id IS NOT NULL
+GROUP BY episode_file_id;
+
+-- name: CountEpisodesByFileIDs :many
+SELECT episode_file_id, COUNT(*) AS episode_count
+FROM episodes
+WHERE episode_file_id IN (sqlc.slice('file_ids'))
+GROUP BY episode_file_id;
+
 -- name: ListEpisodesByAirDateRange :many
 SELECT * FROM episodes
 WHERE air_date_utc IS NOT NULL
@@ -348,6 +360,12 @@ SELECT * FROM series_import_exclusions WHERE tvdb_id = ?;
 
 -- name: ListSeriesImportExclusions :many
 SELECT * FROM series_import_exclusions ORDER BY id;
+
+-- name: UpdateSeriesImportExclusion :one
+UPDATE series_import_exclusions
+SET tvdb_id = ?, title = ?
+WHERE id = ?
+RETURNING *;
 
 -- name: DeleteSeriesImportExclusion :exec
 DELETE FROM series_import_exclusions WHERE id = ?;

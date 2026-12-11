@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/indexer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -484,6 +486,11 @@ func indexerFromResource(req IndexerResource, existing *domain.IndexerConfig) (d
 			PropertyName: "fields.baseUrl",
 			ErrorMessage: "Base URL is required",
 		})
+	} else if u, err := url.Parse(baseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		failures = append(failures, ValidationFailure{
+			PropertyName: "fields.baseUrl",
+			ErrorMessage: "Base URL must be a valid http or https URL",
+		})
 	}
 
 	apiPath := strings.TrimSpace(fieldString(fields, "apiPath"))
@@ -522,6 +529,17 @@ func indexerFromResource(req IndexerResource, existing *domain.IndexerConfig) (d
 
 	var settings domain.IndexerSettings
 	if kind == domain.IndexerKindTorznab {
+		var st domain.TorznabSettings
+		if existing != nil && existing.Kind == kind {
+			switch ex := existing.Settings.(type) {
+			case domain.TorznabSettings:
+				st = ex
+			case *domain.TorznabSettings:
+				if ex != nil {
+					st = *ex
+				}
+			}
+		}
 		minSeeders, _ := fieldInt(fields, "minimumSeeders")
 		var ratioPtr *float64
 		if ratio, ok := fieldFloat(fields, "seedCriteria.seedRatio"); ok {
@@ -531,22 +549,31 @@ func indexerFromResource(req IndexerResource, existing *domain.IndexerConfig) (d
 		if seedTime, ok := fieldInt(fields, "seedCriteria.seedTime"); ok {
 			seedTimePtr = &seedTime
 		}
-		settings = domain.TorznabSettings{
-			BaseURL:         baseURL,
-			APIPath:         apiPath,
-			APIKey:          apiKey,
-			Categories:      cats,
-			MinimumSeeders:  minSeeders,
-			SeedRatio:       ratioPtr,
-			SeedTimeMinutes: seedTimePtr,
-		}
+		st.BaseURL = baseURL
+		st.APIPath = apiPath
+		st.APIKey = apiKey
+		st.Categories = cats
+		st.MinimumSeeders = minSeeders
+		st.SeedRatio = ratioPtr
+		st.SeedTimeMinutes = seedTimePtr
+		settings = st
 	} else {
-		settings = domain.NewznabSettings{
-			BaseURL:    baseURL,
-			APIPath:    apiPath,
-			APIKey:     apiKey,
-			Categories: cats,
+		var st domain.NewznabSettings
+		if existing != nil && existing.Kind == kind {
+			switch ex := existing.Settings.(type) {
+			case domain.NewznabSettings:
+				st = ex
+			case *domain.NewznabSettings:
+				if ex != nil {
+					st = *ex
+				}
+			}
 		}
+		st.BaseURL = baseURL
+		st.APIPath = apiPath
+		st.APIKey = apiKey
+		st.Categories = cats
+		settings = st
 	}
 
 	priority := req.Priority
@@ -803,20 +830,5 @@ func fieldIntSlice(m map[string]any, key string) []int {
 
 // matchIndexerProxy picks the first proxy matching any tag on the indexer, or a tagless proxy if present.
 func matchIndexerProxy(cfg domain.IndexerConfig, proxies []domain.IndexerProxyConfig) *domain.IndexerProxyConfig {
-	if len(proxies) == 0 {
-		return nil
-	}
-	idxTags := make(map[int64]struct{}, len(cfg.Tags))
-	for _, t := range cfg.Tags {
-		idxTags[t] = struct{}{}
-	}
-	for i := range proxies {
-		p := &proxies[i]
-		for _, pt := range p.Tags {
-			if _, ok := idxTags[pt]; ok {
-				return p
-			}
-		}
-	}
-	return nil
+	return indexer.ResolveProxy(cfg.Tags, proxies)
 }

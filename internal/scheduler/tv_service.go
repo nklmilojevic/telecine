@@ -2,16 +2,23 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
@@ -106,6 +113,15 @@ type tvDecisionState struct {
 	indexers             map[int64]domain.IndexerConfig
 	proxies              []domain.IndexerProxyConfig
 	settings             loadedSettings
+	staleSeries          map[int64]bool
+}
+
+type tvUpgradeRejectedError struct {
+	reason decision.UpgradeRejectReason
+}
+
+func (e *tvUpgradeRejectedError) Error() string {
+	return fmt.Sprintf("Not an upgrade for existing episode file (%s)", e.reason)
 }
 
 type failedTVRetryTarget struct {
@@ -346,6 +362,7 @@ func (s *Service) SearchEpisodes(ctx context.Context, episodeIDs []int64, isUser
 
 	grabbed := 0
 	alreadyGrabbed := make(map[int64]struct{})
+	var grabErrs []error
 
 	for _, epID := range episodeIDs {
 		if _, skip := alreadyGrabbed[epID]; skip {
@@ -353,11 +370,11 @@ func (s *Service) SearchEpisodes(ctx context.Context, episodeIDs []int64, isUser
 		}
 		ep, ok := tvState.episodesByID[epID]
 		if !ok {
-			return grabbed, fmt.Errorf("episode %d not found", epID)
+			return grabbed, errors.Join(append(grabErrs, fmt.Errorf("episode %d not found", epID))...)
 		}
 		series, ok := tvState.seriesByID[ep.SeriesID]
 		if !ok {
-			return grabbed, fmt.Errorf("series %d not found", ep.SeriesID)
+			return grabbed, errors.Join(append(grabErrs, fmt.Errorf("series %d not found", ep.SeriesID))...)
 		}
 
 		matchingIdx := filterAutoSearchIndexers(indexers, series.Tags, proxies)
@@ -413,16 +430,17 @@ func (s *Service) SearchEpisodes(ctx context.Context, episodeIDs []int64, isUser
 		}
 		tvCtx := s.buildTVEvalContext(tvState, criteria)
 
-		g, newlyGrabbed, _ := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, alreadyGrabbed)
-		if g > 0 {
-			grabbed += g
-			for id := range newlyGrabbed {
-				alreadyGrabbed[id] = struct{}{}
-			}
+		g, newlyGrabbed, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, alreadyGrabbed)
+		if grabErr != nil {
+			grabErrs = append(grabErrs, grabErr)
+		}
+		grabbed += g
+		for id := range newlyGrabbed {
+			alreadyGrabbed[id] = struct{}{}
 		}
 	}
 
-	return grabbed, nil
+	return grabbed, errors.Join(grabErrs...)
 }
 
 // MissingEpisodeSearch searches for monitored, aired episodes missing a file, optionally scoped to seriesID.
@@ -474,6 +492,7 @@ func (s *Service) MissingEpisodeSearch(ctx context.Context, seriesID int64, isUs
 
 	grabbed := 0
 	alreadyGrabbed := make(map[int64]struct{})
+	var grabErrs []error
 
 	for _, k := range keys {
 		eps := grouped[k]
@@ -518,16 +537,17 @@ func (s *Service) MissingEpisodeSearch(ctx context.Context, seriesID int64, isUs
 		}
 
 		tvCtx := s.buildTVEvalContext(tvState, criteria)
-		g, newlyGrabbed, _ := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, alreadyGrabbed)
-		if g > 0 {
-			grabbed += g
-			for id := range newlyGrabbed {
-				alreadyGrabbed[id] = struct{}{}
-			}
+		g, newlyGrabbed, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, alreadyGrabbed)
+		if grabErr != nil {
+			grabErrs = append(grabErrs, grabErr)
+		}
+		grabbed += g
+		for id := range newlyGrabbed {
+			alreadyGrabbed[id] = struct{}{}
 		}
 	}
 
-	return grabbed, nil
+	return grabbed, errors.Join(grabErrs...)
 }
 
 // GrabEpisodeRelease fetches the release payload from its indexer, submits it to the highest-priority
@@ -549,7 +569,11 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 
 	var payload *indexer.DownloadedPayload
 	if idxCfg, ok := idxMap[release.IndexerID]; ok {
-		idxClient, cerr := s.indexerFactory(idxCfg)
+		proxies, perr := s.loadIndexerProxies(ctx)
+		if perr != nil {
+			return TrackedTVDownload{}, perr
+		}
+		idxClient, cerr := s.buildIndexerClient(idxCfg, proxies)
 		if cerr != nil {
 			return TrackedTVDownload{}, cerr
 		}
@@ -620,11 +644,10 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 		infoHash = strings.ToUpper(downloadID)
 	}
 
-	parsed := parser.ParseEpisodeTitle(release.Title)
-	if parsed == nil {
-		if sr := parser.ParseSeasonTitle(release.Title); sr != nil {
-			parsed = sr.Episode
-		}
+	parsedResult := parseEpisodeOrSeasonTitle(release.Title)
+	var parsed *domain.ParsedEpisodeInfo
+	if parsedResult != nil {
+		parsed = parsedResult.Episode
 	}
 	quality := parser.ParseQuality(release.Title)
 	langs := release.Languages
@@ -649,11 +672,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 			for _, er := range epRows {
 				allEps = append(allEps, episodeFromSQLC(er))
 			}
-			var seasons []int
-			if parsed.SeasonNumber > 0 || parsed.Special || parsed.FullSeason {
-				seasons = []int{parsed.SeasonNumber}
-			}
-			episodes = matchParsedEpisodes(series, allEps, parsed, seasons)
+			episodes = decision.MatchParsedEpisodes(series, allEps, parsed, parsedResult.SeasonNumbers)
 		}
 	}
 
@@ -816,7 +835,7 @@ func (s *Service) RefreshSeries(ctx context.Context, seriesIDs []int64) (int, er
 
 // RescanSeries reconciles disk episode files and MediaInfo for seriesIDs, or all series when empty.
 func (s *Service) RescanSeries(ctx context.Context, seriesIDs []int64) (int, error) {
-	imp, err := s.buildImporter(ctx)
+	imp, err := s.buildTVImporter(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -886,6 +905,11 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 	if seriesID <= 0 {
 		return 0, errors.New("seriesId is required")
 	}
+	unlock, err := importer.LockSeries(ctx, s.store, seriesID)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 
 	seriesByID, _, err := s.loadAllSeries(ctx)
 	if err != nil {
@@ -1005,6 +1029,9 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, ext, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
 			continue
+		}
+		if _, derr := importer.EnsureContained(matchedRoot, rawDest); derr != nil {
+			return renamed, derr
 		}
 		if err := os.MkdirAll(filepath.Dir(rawDest), 0o750); err != nil {
 			return renamed, fmt.Errorf("create target episode dir: %w", err)
@@ -1134,8 +1161,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 
 // DownloadedEpisodesScan imports completed TV downloads for a given path or across download clients.
 func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, downloadClientID int64, importMode ...string) (int, error) {
-	trimmed := strings.TrimSpace(scanPath)
-	if trimmed == "" {
+	if strings.TrimSpace(scanPath) == "" {
 		res, err := s.pollDownloadClients(ctx, downloadClientID)
 		return res.Imported, err
 	}
@@ -1148,8 +1174,8 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 	if err != nil {
 		return 0, err
 	}
-	allowedDirs := s.collectAllowedDirs("", mappings, nil)
-	resolvedPath, _, err := importer.EnsureContainedInAny(allowedDirs, trimmed)
+	allowedDirs := s.collectAllowedDirs("", mappings, s.allDiscoveredClientRoots(ctx, mappings))
+	resolvedPath, _, err := importer.EnsureContainedInAny(allowedDirs, scanPath)
 	if err != nil {
 		return 0, err
 	}
@@ -1168,7 +1194,7 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 	if err != nil {
 		return 0, err
 	}
-	imp, err := s.buildImporter(ctx)
+	imp, err := s.buildTVImporter(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -1185,17 +1211,33 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 		}
 	}
 
+	seriesDir := s.resolveTVSeriesDir(ctx, *series, settings.tvNaming)
+
+	validateCandidates := func(candidates []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) error {
+		plannedSidecars, err := s.planTVPendingSidecars(ctx, *series, seriesDir, settings, mode, domain.ProtocolTorrent, false, candidates, sidecars)
+		if err != nil {
+			return err
+		}
+		return s.validateTVImportFreeSpace(*series, seriesDir, settings.tvMediaManagement, mode, domain.ProtocolTorrent, false, candidates, plannedSidecars)
+	}
+
 	impRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
 		Series:              *series,
 		SourcePath:          resolvedPath,
+		SourcePathIsLocal:   true,
 		SceneName:           title,
 		Mode:                mode,
 		Naming:              settings.tvNaming,
 		CustomFormats:       cfs,
+		ExtraFileExtensions: settings.tvMediaManagement.extraFileExtensions,
 		AllowedDownloadDirs: allowedDirs,
 		Protocol:            domain.ProtocolTorrent,
+		ValidateCandidates:  validateCandidates,
 	})
 	if err != nil {
+		if impRes != nil && len(impRes.ImportedFiles) > 0 {
+			s.emitTVImportEffects(ctx, *series, impRes, "", "", s.nowFn().UTC())
+		}
 		return 0, err
 	}
 
@@ -1279,7 +1321,12 @@ func (s *Service) evaluateAndGrabTVReleases(
 		}
 	}
 
-	var decisions []decision.EpisodeDecision
+	var (
+		decisions     []decision.EpisodeDecision
+		grabErrs      []error
+		seenSpaceErrs = make(map[string]struct{})
+	)
+	freeSpaceCache := make(map[string]cachedFreeSpaceResult)
 	for _, pr := range parsedReleases {
 		remote, matched := mapParsedReleaseToRemoteEpisode(pr, tvCtx, episodeFilesByID)
 		if !matched {
@@ -1287,15 +1334,27 @@ func (s *Service) evaluateAndGrabTVReleases(
 		}
 		remote.ReleaseSource = source
 		remote.MappedFromSearch = tvCtx.SearchCriteria != nil
-		decisions = append(decisions, s.episodeEngine.Evaluate(tvCtx, remote))
+		evalCtx := tvCtx
+		if !evalCtx.SkipFreeSpaceCheck && remote.Series != nil {
+			avail, ferr := s.availableSpaceForSeriesCached(*remote.Series, freeSpaceCache)
+			if ferr != nil {
+				errKey := ferr.Error()
+				if _, seen := seenSpaceErrs[errKey]; !seen {
+					seenSpaceErrs[errKey] = struct{}{}
+					grabErrs = append(grabErrs, ferr)
+				}
+				continue
+			}
+			evalCtx.FreeSpaceBytes = &avail
+		}
+		decisions = append(decisions, s.episodeEngine.Evaluate(evalCtx, remote))
 	}
 	if len(decisions) == 0 {
-		return 0, newlyGrabbed, nil
+		return 0, newlyGrabbed, errors.Join(grabErrs...)
 	}
 
 	ranked := decision.PrioritizeEpisodeDecisionsWithContext(decisions, tvCtx)
 	grabbed := 0
-	var grabErrs []error
 
 	for _, d := range ranked {
 		if !d.Approved || d.RemoteEpisode.Series == nil || len(d.RemoteEpisode.Episodes) == 0 {
@@ -1331,6 +1390,24 @@ func (s *Service) evaluateAndGrabTVReleases(
 	return grabbed, newlyGrabbed, errors.Join(grabErrs...)
 }
 
+const keptInClientTitle = "Download kept in client"
+
+// clearKeptInClient drops the previous pass's removal warning, which an
+// imported item keeps because its status is not reset when the poll skips the
+// import.
+func clearKeptInClient(td *domain.TrackedDownload) {
+	kept := td.StatusMessages[:0:0]
+	for _, msg := range td.StatusMessages {
+		if msg.Title != keptInClientTitle {
+			kept = append(kept, msg)
+		}
+	}
+	td.StatusMessages = kept
+	if len(kept) == 0 && td.Status == domain.TrackedDownloadStatusWarning {
+		td.Status = domain.TrackedDownloadStatusOk
+	}
+}
+
 func (s *Service) processPolledTVItem(
 	ctx context.Context,
 	client download.Client,
@@ -1338,7 +1415,7 @@ func (s *Service) processPolledTVItem(
 	clientHost string,
 	allowedDirs []string,
 	item download.DownloadItem,
-	tvState tvDecisionState,
+	tvState *tvDecisionState,
 	dlHistory []historyRecord,
 	settings loadedSettings,
 	imp *importer.Importer,
@@ -1349,29 +1426,47 @@ func (s *Service) processPolledTVItem(
 	tvQueueChanged *bool,
 	pollErrors *[]error,
 ) {
-	normID := strings.ToUpper(strings.TrimSpace(item.DownloadID))
-	baseHistory := make([]domain.HistoryEvent, 0, len(dlHistory))
-	for _, hr := range dlHistory {
-		baseHistory = append(baseHistory, hr.HistoryEvent)
-	}
-
-	td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(entry.cfg.ID, item, tvState, dlHistory, now)
+	baseHistory := unwrapHistoryEvents(dlHistory)
+	td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(entry.cfg.ID, item, *tvState, dlHistory, now)
 	prevSnap := snapshotTrackedChange(td)
 
-	if hasHistoryEventType(baseHistory, domain.HistoryEventImported) {
-		fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
-		td.SizeLeft = 0
-		td.TimeLeft = nil
+	completionKey := completionKeyForItem(entry.cfg, item, domain.MediaTypeSeries, seriesID)
+	removeProven := func(ctx context.Context, remove func(context.Context) error) error {
+		series, ok := tvState.seriesByID[seriesID]
+		if !ok || imp == nil {
+			return importer.ErrEpisodeDownloadUnproven
+		}
+		mappings, err := s.loadRemotePathMappings(ctx)
+		if err != nil {
+			return err
+		}
+		// The folder the client would delete now, resolved as the import resolved it.
+		source, _, err := importer.EnsureContainedInAny(allowedDirs, importer.ApplyRemotePathMappings(clientHost, item.OutputPath, mappings))
+		if err != nil {
+			return err
+		}
+		return imp.RemoveProvenEpisodeDownload(ctx, completionKey.episodeDownload(item.Title), s.resolveTVSeriesDir(ctx, series, settings.tvNaming), source, remove)
+	}
+	keepUnproven := func(td *domain.TrackedDownload, completion downloadCompletionDecision) {
+		clearKeptInClient(td)
+		if err := completion.removeCompletedItem(ctx, client, entry.cfg, item, removeProven); err != nil {
+			td.Warn(keptInClientTitle, err.Error())
+		}
+	}
+	completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
+	completion.reconcileTracked(&td, now)
+	if merr != nil || completion.state.imported() {
+		if merr != nil {
+			*pollErrors = append(*pollErrors, merr)
+		}
+		keepUnproven(&td, completion)
 		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
 		if prevSnap.changed(td) {
 			*tvQueueChanged = true
 		}
-		if entry.cfg.RemoveCompletedDownloads && item.CanBeRemoved {
-			_ = client.RemoveItem(ctx, item.DownloadID, true)
-		}
 		return
 	}
-	if hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
+	if completion.state != downloadNeedsRecovery && hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
 		fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
 		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
 		if prevSnap.changed(td) {
@@ -1380,11 +1475,15 @@ func (s *Service) processPolledTVItem(
 		return
 	}
 
-	syncTrackedDownloadFromItem(&td, item, now)
+	syncTrackedDownloadFromItemWithOptions(&td, item, now, completion.state != downloadNeedsRecovery)
 
 	switch item.Status {
 	case download.ItemStatusFailed:
-		target, ferr := s.handleFailedTVDownload(ctx, client, entry.cfg, item, &td, seriesID, epIDs, seasonNum, tvState, dlHistory, now)
+		if completion.state == downloadNeedsRecovery {
+			td.State = domain.TrackedDownloadStateImportBlocked
+			break
+		}
+		target, ferr := s.handleFailedTVDownload(ctx, client, entry.cfg, item, &td, seriesID, epIDs, seasonNum, *tvState, dlHistory, now)
 		if ferr != nil {
 			*pollErrors = append(*pollErrors, ferr)
 		} else {
@@ -1398,7 +1497,7 @@ func (s *Service) processPolledTVItem(
 		}
 
 	case download.ItemStatusCompleted:
-		if !settings.mediaManagement.EnableCompletedDownloadHandling {
+		if !settings.tvMediaManagement.enableCompletedDownloadHandling {
 			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
 			if prevSnap.changed(td) {
 				*tvQueueChanged = true
@@ -1431,47 +1530,154 @@ func (s *Service) processPolledTVItem(
 			}
 			return
 		}
+		if tvState.staleSeries[series.ID] {
+			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
+				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
+			}
+			td.Warn("Series state stale", fmt.Sprintf("Skipped import for series %d after earlier state refresh error", series.ID))
+			res.Blocked++
+			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
+			if prevSnap.changed(td) {
+				*tvQueueChanged = true
+			}
+			return
+		}
 
-		sceneName := item.Title
-		if grabbed := latestHistoryEventOfType(baseHistory, domain.HistoryEventGrabbed); grabbed != nil && strings.TrimSpace(grabbed.SourceTitle) != "" {
-			sceneName = grabbed.SourceTitle
+		grabHistory, gerr := s.currentGrabHistory(ctx, completionKey, dlHistory)
+		if gerr != nil {
+			*pollErrors = append(*pollErrors, gerr)
+			grabHistory = nil
+		}
+		sceneName := completionKey.releaseName(item.Title, grabHistory)
+
+		seriesDir := s.resolveTVSeriesDir(ctx, series, settings.tvNaming)
+
+		grabbedEpIDs := grabbedEpisodeIDsFromHistory(completionKey, grabHistory)
+		var assessed []importer.EpisodeCandidateAssessment
+		planSidecars := func(candidates []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) ([]importer.EpisodeSidecarIntent, error) {
+			assessed = candidates
+			toValidate := unapprovedGrabCandidates(candidates, grabbedEpIDs)
+			if err := s.validateCompletedTVUpgradeCandidates(series, *tvState, sceneName, settings.tvMediaManagement, toValidate); err != nil {
+				return nil, err
+			}
+			plannedSidecars, err := s.planTVPendingSidecars(ctx, series, seriesDir, settings, "", item.Protocol, item.CanMoveFiles, candidates, sidecars)
+			if err != nil {
+				return nil, err
+			}
+			if err := s.validateTVImportFreeSpace(series, seriesDir, settings.tvMediaManagement, "", item.Protocol, item.CanMoveFiles, candidates, plannedSidecars); err != nil {
+				return nil, err
+			}
+			saved, err := s.persistPlannedTVPendingSidecars(ctx, entry.cfg.ID, series.ID, item.DownloadID, plannedSidecars, now)
+			if err != nil {
+				return nil, err
+			}
+			intents := make([]importer.EpisodeSidecarIntent, 0, len(saved))
+			for _, entry := range saved {
+				intents = append(intents, entry.intent())
+			}
+			return intents, nil
 		}
 
 		impRes, impErr := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
 			Series:              series,
 			Episodes:            tvState.episodesBySeries[series.ID],
 			SourcePath:          item.OutputPath,
+			DownloadClientID:    entry.cfg.ID,
 			DownloadClientHost:  clientHost,
 			DownloadID:          item.DownloadID,
+			DownloadGeneration:  completionKey.itemTimestamp,
+			GrabbedEpisodeIDs:   slices.Collect(maps.Keys(grabbedEpIDs)),
+			ClientTitle:         item.Title,
 			SceneName:           sceneName,
 			Naming:              settings.tvNaming,
 			CustomFormats:       tvState.formats,
+			ExtraFileExtensions: settings.tvMediaManagement.extraFileExtensions,
 			AllowedDownloadDirs: allowedDirs,
 			Protocol:            item.Protocol,
 			CanMoveFiles:        item.CanMoveFiles,
+			PlanSidecars:        planSidecars,
 		})
 
+		// Clear any planned sidecars that just transferred cleanly during this attempt.
+		if perr := s.pruneCompletedTVPendingSidecars(ctx, entry.cfg.ID, series.ID, item.DownloadID, impRes, now); perr != nil && impErr == nil {
+			impErr = perr
+		}
+
 		if impErr == nil {
-			fastForwardTrackedState(&td, domain.TrackedDownloadStateImported, now)
+			impErr = validateTVDownloadImportResult(completionKey, series, seriesDir, tvState.episodesBySeries[series.ID], item, dlHistory, assessed, impRes)
+		}
+
+		// Reconcile pending subtitles before writing the completion marker or removing client data.
+		if impErr == nil {
+			if rerr := s.retryPendingTVSidecars(ctx, entry.cfg.ID, series, seriesDir, item, clientHost, allowedDirs, settings, impRes, now, completionKey.itemTimestamp); rerr != nil {
+				impErr = rerr
+			}
+		}
+
+		if impErr == nil {
+			cerr := imp.CompleteEpisodeDownload(ctx, completionKey.episodeDownload(item.Title), seriesDir)
+			switch {
+			case errors.Is(cerr, importer.ErrEpisodeDownloadUnproven):
+				// Remember the import so it is not repeated; this never authorizes removal.
+				completion, impErr = s.persistDownloadCompletion(ctx, completionKey, now)
+			case cerr != nil:
+				impErr = cerr
+			default:
+				completion, impErr = s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
+				if impErr == nil && completion.state != downloadComplete {
+					impErr = errors.New("the import record does not show this download as imported")
+				}
+			}
+		}
+
+		if impErr == nil && completion.state.imported() {
+			// Refresh in-memory tvState so subsequent completed downloads for the same episode
+			// in this poll cycle see the newly imported EpisodeFileID and EpisodeFile.
+			if impRes != nil {
+				updateTVStateAfterImport(tvState, series.ID, impRes)
+			}
+			completion.reconcileTracked(&td, now)
 			res.Imported++
 			_ = client.MarkItemAsImported(ctx, item.DownloadID)
-			if entry.cfg.RemoveCompletedDownloads && item.CanBeRemoved {
-				_ = client.RemoveItem(ctx, item.DownloadID, true)
-			}
+			keepUnproven(&td, completion)
 			if impRes != nil && !impRes.AlreadyImported {
 				s.emitTVImportEffects(ctx, series, impRes, entry.cfg.Name, item.DownloadID, now)
 			}
 		} else {
+			// A multi-file import may have committed earlier episodes before failing on a later
+			// file or sidecar. Refresh series episode/file maps from SQLite so subsequent items
+			// in the same poll cycle evaluate against committed state, and emit effects for any
+			// newly committed files so retries (which skip them via history) do not lose events.
+			var upgErr *tvUpgradeRejectedError
+			isUpgradeReject := errors.As(impErr, &upgErr)
+			if !isUpgradeReject {
+				if rerr := s.refreshSeriesTVState(ctx, tvState, series.ID); rerr != nil {
+					if impRes != nil && len(impRes.ImportedFiles) > 0 {
+						updateTVStateAfterImport(tvState, series.ID, impRes)
+					}
+					if tvState.staleSeries == nil {
+						tvState.staleSeries = make(map[int64]bool)
+					}
+					tvState.staleSeries[series.ID] = true
+				}
+				if impRes != nil && len(impRes.ImportedFiles) > 0 {
+					s.emitTVImportEffects(ctx, series, impRes, entry.cfg.Name, item.DownloadID, now)
+				}
+			}
+
 			// Completed TV download import errors must block for retry/manual inspection
 			// rather than blocklisting and deleting a valid completed download.
 			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
 				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
 			}
 			title := "Import blocked"
-			if !isBlockedTVImportErr(impErr) {
+			msg := impErr.Error()
+			if isUpgradeReject {
+				title = "Not an upgrade"
+			} else if !isBlockedTVImportErr(impErr) {
 				title = "Import failed"
 			}
-			td.Warn(title, impErr.Error())
+			td.Warn(title, msg)
 			res.Blocked++
 		}
 	}
@@ -1480,7 +1686,832 @@ func (s *Service) processPolledTVItem(
 	if prevSnap.changed(td) {
 		*tvQueueChanged = true
 	}
-	_ = normID
+}
+
+func validateTVDownloadImportResult(key downloadCompletionKey, series domain.Series, seriesDir string, episodes []domain.Episode, item download.DownloadItem, history []historyRecord, assessed []importer.EpisodeCandidateAssessment, result *importer.ImportEpisodeResult) error {
+	if result == nil {
+		return fmt.Errorf("%w: import returned no committed episode files", importer.ErrNoMatchedEpisodes)
+	}
+	for _, skipped := range result.SkippedFiles {
+		if skipped.Reason == "unmatched episode" {
+			return fmt.Errorf("%w: download contains an unmatched video %q", importer.ErrNoMatchedEpisodes, skipped.Path)
+		}
+	}
+
+	// Grab history defines the target; import history describes only the members that committed.
+	var expected []int64
+	var grabTitle string
+	priorImports := make(map[int64]struct{})
+	for _, event := range history {
+		switch {
+		case key.matchesCurrentImport(event):
+			if event.EpisodeID != nil && *event.EpisodeID > 0 {
+				priorImports[*event.EpisodeID] = struct{}{}
+			}
+		case event.EventType == domain.HistoryEventGrabbed && key.matchesHistoryMedia(event):
+			if grabTitle == "" {
+				grabTitle = strings.TrimSpace(event.SourceTitle)
+			}
+			if event.EpisodeID != nil && *event.EpisodeID > 0 {
+				expected = append(expected, *event.EpisodeID)
+			}
+			if raw := strings.TrimSpace(event.Data["episodeIds"]); raw != "" {
+				ids, err := decodeInt64Slice(raw)
+				if err != nil {
+					return fmt.Errorf("decode grabbed history episodeIds: %w", err)
+				}
+				for _, id := range ids {
+					if id > 0 {
+						expected = append(expected, id)
+					}
+				}
+			}
+		}
+	}
+	if len(expected) == 0 {
+		parsed := parser.ParseEpisodeTitleDetailed(item.Title)
+		if parsed == nil {
+			parsed = parser.ParseEpisodePathDetailed(item.OutputPath)
+		}
+		if parsed == nil && grabTitle != "" {
+			parsed = parser.ParseEpisodeTitleDetailed(grabTitle)
+		}
+		if parsed != nil {
+			for _, ep := range decision.MatchParsedEpisodes(series, episodes, parsed.Episode, parsed.SeasonNumbers) {
+				expected = append(expected, ep.ID)
+			}
+		}
+	}
+
+	sourceByEpisode := make(map[int64]string)
+	for _, candidate := range assessed {
+		for _, episode := range candidate.Episodes {
+			sourceByEpisode[episode.ID] = candidate.SourcePath
+		}
+	}
+	committed := make(map[int64]struct{})
+	for _, file := range result.ImportedFiles {
+		if file.EpisodeFile.ID <= 0 || file.EpisodeFile.SeriesID != series.ID {
+			continue
+		}
+		path := episodeFileFullPath(seriesDir, series, file.EpisodeFile)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: imported episode file %q is not present as a regular file", importer.ErrNoMatchedEpisodes, path)
+		}
+		for _, episode := range file.Episodes {
+			if file.AlreadyImported {
+				source := sourceByEpisode[episode.ID]
+				if _, owned := priorImports[episode.ID]; !owned {
+					sameFile := false
+					if source != "" {
+						sameFile, _ = importer.SameFile(source, path)
+					}
+					if !sameFile {
+						return fmt.Errorf("%w: no import proven for episode %d of this download", importer.ErrNoMatchedEpisodes, episode.ID)
+					}
+				}
+				if source == "" && len(expected) == 0 {
+					return fmt.Errorf("%w: cannot verify the full download from history without expected episodes", importer.ErrNoMatchedEpisodes)
+				}
+			}
+			committed[episode.ID] = struct{}{}
+		}
+	}
+	if len(committed) == 0 {
+		return fmt.Errorf("%w: import returned no committed episode files", importer.ErrNoMatchedEpisodes)
+	}
+	for _, id := range expected {
+		if _, ok := committed[id]; !ok {
+			return fmt.Errorf("%w: download did not import expected episode %d", importer.ErrNoMatchedEpisodes, id)
+		}
+	}
+	return nil
+}
+
+func updateTVStateAfterImport(tvState *tvDecisionState, seriesID int64, impRes *importer.ImportEpisodeResult) {
+	if tvState == nil || impRes == nil {
+		return
+	}
+	if tvState.episodeFilesByID == nil {
+		tvState.episodeFilesByID = make(map[int64]domain.EpisodeFile)
+	}
+	if tvState.episodesByFileID == nil {
+		tvState.episodesByFileID = make(map[int64][]domain.Episode)
+	}
+	if tvState.episodesByID == nil {
+		tvState.episodesByID = make(map[int64]domain.Episode)
+	}
+	if tvState.episodesBySeries == nil {
+		tvState.episodesBySeries = make(map[int64][]domain.Episode)
+	}
+	if tvState.episodeFilesBySeries == nil {
+		tvState.episodeFilesBySeries = make(map[int64][]domain.EpisodeFile)
+	}
+
+	seriesEps := tvState.episodesBySeries[seriesID]
+	seriesFiles := append([]domain.EpisodeFile(nil), tvState.episodeFilesBySeries[seriesID]...)
+	replacedIDs := make(map[int64]struct{})
+	for _, impFile := range impRes.ImportedFiles {
+		for _, rf := range impFile.ReplacedFiles {
+			replacedIDs[rf.ID] = struct{}{}
+			delete(tvState.episodeFilesByID, rf.ID)
+			delete(tvState.episodesByFileID, rf.ID)
+		}
+		if impFile.EpisodeFile.ID <= 0 {
+			continue
+		}
+		efID := impFile.EpisodeFile.ID
+		delete(replacedIDs, efID)
+		tvState.episodeFilesByID[efID] = impFile.EpisodeFile
+		linkedIDSet := make(map[int64]struct{}, len(impFile.Episodes))
+		for _, ep := range impFile.Episodes {
+			linkedIDSet[ep.ID] = struct{}{}
+			if existing, ok := tvState.episodesByID[ep.ID]; ok {
+				idCopy := efID
+				existing.EpisodeFileID = &idCopy
+				tvState.episodesByID[ep.ID] = existing
+			}
+		}
+		var updatedLinked []domain.Episode
+		for i := range seriesEps {
+			if _, ok := linkedIDSet[seriesEps[i].ID]; ok {
+				idCopy := efID
+				seriesEps[i].EpisodeFileID = &idCopy
+				updatedLinked = append(updatedLinked, seriesEps[i])
+			}
+		}
+		tvState.episodesByFileID[efID] = updatedLinked
+
+		updatedSeriesFile := false
+		for i := range seriesFiles {
+			if seriesFiles[i].ID == efID {
+				seriesFiles[i] = impFile.EpisodeFile
+				updatedSeriesFile = true
+				break
+			}
+		}
+		if !updatedSeriesFile {
+			seriesFiles = append(seriesFiles, impFile.EpisodeFile)
+		}
+	}
+	if len(replacedIDs) > 0 {
+		filtered := seriesFiles[:0]
+		for _, ef := range seriesFiles {
+			if _, removed := replacedIDs[ef.ID]; !removed {
+				filtered = append(filtered, ef)
+			}
+		}
+		seriesFiles = filtered
+	}
+	tvState.episodesBySeries[seriesID] = seriesEps
+	tvState.episodeFilesBySeries[seriesID] = seriesFiles
+}
+
+func (s *Service) refreshSeriesTVState(ctx context.Context, tvState *tvDecisionState, seriesID int64) error {
+	if tvState == nil {
+		return nil
+	}
+	q := s.store.ReadQueries()
+	epRows, err := q.ListEpisodesBySeries(ctx, seriesID)
+	if err != nil {
+		return fmt.Errorf("reload episodes for series %d: %w", seriesID, err)
+	}
+	efRows, err := q.ListEpisodeFilesBySeries(ctx, seriesID)
+	if err != nil {
+		return fmt.Errorf("reload episode files for series %d: %w", seriesID, err)
+	}
+
+	for _, oldEF := range tvState.episodeFilesBySeries[seriesID] {
+		delete(tvState.episodeFilesByID, oldEF.ID)
+		delete(tvState.episodesByFileID, oldEF.ID)
+	}
+
+	eps := make([]domain.Episode, 0, len(epRows))
+	for _, r := range epRows {
+		ep := episodeFromSQLC(r)
+		eps = append(eps, ep)
+		tvState.episodesByID[ep.ID] = ep
+		if ep.EpisodeFileID != nil && *ep.EpisodeFileID > 0 {
+			tvState.episodesByFileID[*ep.EpisodeFileID] = append(tvState.episodesByFileID[*ep.EpisodeFileID], ep)
+		}
+	}
+	tvState.episodesBySeries[seriesID] = eps
+
+	efs := make([]domain.EpisodeFile, 0, len(efRows))
+	for _, efr := range efRows {
+		ef, convErr := episodeFileFromSQLC(efr)
+		if convErr != nil {
+			return convErr
+		}
+		efs = append(efs, ef)
+		tvState.episodeFilesByID[ef.ID] = ef
+	}
+	tvState.episodeFilesBySeries[seriesID] = efs
+	return nil
+}
+
+// ErrInsufficientDiskSpace is returned when available disk space does not satisfy the configured
+// TV import free-space requirement.
+var ErrInsufficientDiskSpace = errors.New("insufficient disk space")
+
+func effectiveTVNamingCfg(cfg domain.TVNamingConfig) domain.TVNamingConfig {
+	def := domain.DefaultTVNamingConfig()
+	if cfg == (domain.TVNamingConfig{}) {
+		return def
+	}
+	if strings.TrimSpace(cfg.StandardEpisodeFormat) == "" {
+		cfg.StandardEpisodeFormat = def.StandardEpisodeFormat
+	}
+	if strings.TrimSpace(cfg.DailyEpisodeFormat) == "" {
+		cfg.DailyEpisodeFormat = def.DailyEpisodeFormat
+	}
+	if strings.TrimSpace(cfg.AnimeEpisodeFormat) == "" {
+		cfg.AnimeEpisodeFormat = def.AnimeEpisodeFormat
+	}
+	if strings.TrimSpace(cfg.SeriesFolderFormat) == "" {
+		cfg.SeriesFolderFormat = def.SeriesFolderFormat
+	}
+	if strings.TrimSpace(cfg.SeasonFolderFormat) == "" {
+		cfg.SeasonFolderFormat = def.SeasonFolderFormat
+	}
+	if strings.TrimSpace(cfg.SpecialsFolderFormat) == "" {
+		cfg.SpecialsFolderFormat = def.SpecialsFolderFormat
+	}
+	if !cfg.ColonReplacementFormat.Valid() {
+		cfg.ColonReplacementFormat = def.ColonReplacementFormat
+	}
+	if !cfg.MultiEpisodeStyle.Valid() {
+		cfg.MultiEpisodeStyle = def.MultiEpisodeStyle
+	}
+	return cfg
+}
+
+func (s *Service) resolveTVSeriesDir(ctx context.Context, series domain.Series, naming domain.TVNamingConfig) string {
+	roots, _ := s.loadRootFolders(ctx)
+	if rf := strings.TrimSpace(series.RootFolderPath); rf != "" {
+		roots = append(roots, filepath.Clean(rf))
+	}
+	candidatePath := strings.TrimSpace(series.Path)
+	if candidatePath == "" {
+		baseRoot := strings.TrimSpace(series.RootFolderPath)
+		if baseRoot == "" && len(roots) > 0 {
+			baseRoot = roots[0]
+		}
+		folder := organizer.BuildSeriesFolderName(series, effectiveTVNamingCfg(naming))
+		if baseRoot != "" && folder != "" {
+			candidatePath = filepath.Join(baseRoot, folder)
+		}
+	}
+	if candidatePath == "" {
+		return ""
+	}
+	if len(roots) > 0 {
+		if resolved, _, err := importer.EnsureContainedInAny(roots, candidatePath); err == nil {
+			return resolved
+		}
+	}
+	return filepath.Clean(candidatePath)
+}
+
+func episodeFileFullPath(seriesDir string, series domain.Series, ef domain.EpisodeFile) string {
+	if p := strings.TrimSpace(ef.Path); p != "" {
+		return p
+	}
+	baseDir := strings.TrimSpace(seriesDir)
+	if baseDir == "" {
+		baseDir = strings.TrimSpace(series.Path)
+	}
+	if baseDir != "" && strings.TrimSpace(ef.RelativePath) != "" {
+		return filepath.Join(baseDir, filepath.FromSlash(ef.RelativePath))
+	}
+	return ""
+}
+
+func pathsEqualForEpisodeDest(seriesDir string, series domain.Series, ef domain.EpisodeFile, destPath string) bool {
+	if destPath == "" {
+		return false
+	}
+	efPath := episodeFileFullPath(seriesDir, series, ef)
+	if efPath == "" {
+		return false
+	}
+	cleanedDest := filepath.Clean(destPath)
+	if filepath.Clean(efPath) == cleanedDest {
+		return true
+	}
+	baseDir := strings.TrimSpace(seriesDir)
+	if baseDir == "" {
+		baseDir = strings.TrimSpace(series.Path)
+	}
+	if baseDir != "" {
+		if resolved, err := importer.EnsureContained(baseDir, efPath); err == nil && filepath.Clean(resolved) == cleanedDest {
+			return true
+		}
+	}
+	if resolved, err := resolvePathForScanIdentity(efPath); err == nil && filepath.Clean(resolved) == cleanedDest {
+		return true
+	}
+	return false
+}
+
+func effectiveEpisodeTransferMode(
+	reqMode importer.TransferMode,
+	protocol domain.Protocol,
+	canMoveFiles bool,
+	hardlinkEnabled bool,
+) importer.TransferMode {
+	if reqMode != "" {
+		return reqMode
+	}
+	if protocol == domain.ProtocolUsenet && canMoveFiles {
+		return importer.TransferModeMove
+	}
+	if hardlinkEnabled && protocol != domain.ProtocolUsenet {
+		return importer.TransferModeHardlink
+	}
+	if canMoveFiles {
+		return importer.TransferModeMove
+	}
+	return importer.TransferModeCopy
+}
+
+func (s *Service) isSameFilesystem(srcPath, dstPath string) (bool, error) {
+	if s.sameFilesystemProvider != nil {
+		return s.sameFilesystemProvider(srcPath, dstPath)
+	}
+	return defaultSameFilesystem(srcPath, dstPath)
+}
+
+func (s *Service) isSameCapacityFilesystem(pathA, pathB string) (bool, error) {
+	if s.sameCapacityProvider != nil {
+		return s.sameCapacityProvider(pathA, pathB)
+	}
+	if s.sameFilesystemProvider != nil {
+		return s.sameFilesystemProvider(pathA, pathB)
+	}
+	return defaultSameStorageDevice(pathA, pathB)
+}
+
+func resolveExistingAncestorOrClean(targetPath string) string {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return ""
+	}
+	cur := filepath.Clean(trimmed)
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(trimmed)
+		}
+		cur = parent
+	}
+}
+
+func (s *Service) measureAvailableSpaceForPath(targetPath string) (int64, error) {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return 0, errors.New("destination path is empty")
+	}
+	key := filepath.Clean(trimmed)
+	provider := s.freeSpaceProvider
+	if provider == nil {
+		provider = defaultAvailableDiskSpace
+	}
+	avail, err := provider(key)
+	if err != nil {
+		return 0, fmt.Errorf("measure available disk space for %q: %w", key, err)
+	}
+	if avail < 0 {
+		return 0, fmt.Errorf("measure available disk space for %q: negative value %d", key, avail)
+	}
+	return avail, nil
+}
+
+func (s *Service) validateTVImportFreeSpace(
+	series domain.Series,
+	seriesDir string,
+	tvMM tvMediaManagementSettings,
+	reqMode importer.TransferMode,
+	protocol domain.Protocol,
+	canMoveFiles bool,
+	candidates []importer.EpisodeCandidateAssessment,
+	plannedSidecars []tvPendingSidecarEntry,
+) error {
+	if tvMM.skipFreeSpaceCheckWhenImporting {
+		return nil
+	}
+	const bytesPerMiB = 1 << 20
+	if tvMM.minimumFreeSpaceWhenImporting > math.MaxInt64/bytesPerMiB {
+		return fmt.Errorf("%w: TV import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, tvMM.minimumFreeSpaceWhenImporting)
+	}
+	minFreeBytes := max(tvMM.minimumFreeSpaceWhenImporting, 0) * bytesPerMiB
+	mode := effectiveEpisodeTransferMode(reqMode, protocol, canMoveFiles, tvMM.hardlinkEnabled)
+
+	var probePaths []string
+	probeBytes := make(map[string]int64)
+	addCharge := func(probePath string, charge int64) {
+		if _, ok := probeBytes[probePath]; !ok {
+			probePaths = append(probePaths, probePath)
+		}
+		probeBytes[probePath] += charge
+	}
+
+	for _, c := range candidates {
+		if c.AlreadyImported || c.DestinationNoOp || len(c.Episodes) == 0 {
+			continue
+		}
+
+		destPath := c.DestinationPath
+		if destPath == "" {
+			return errors.New("episode assessment has no destination path")
+		}
+		probeTarget := resolveExistingAncestorOrClean(destPath)
+
+		sameInode, _ := importer.SameFile(c.SourcePath, destPath)
+		sameDestPathAsOld := !sameInode && slices.ContainsFunc(c.ExistingFiles, func(ef domain.EpisodeFile) bool {
+			return pathsEqualForEpisodeDest(seriesDir, series, ef, destPath)
+		})
+
+		chargesCopyBytes := false
+		switch {
+		case mode == importer.TransferModeCopy:
+			chargesCopyBytes = true
+		case sameDestPathAsOld && mode == importer.TransferModeMove:
+			// Same-path move upgrades stage via TransferModeCopy before promoting over the old file.
+			chargesCopyBytes = true
+		default:
+			sameFS, fsErr := s.isSameFilesystem(c.SourcePath, probeTarget)
+			if fsErr != nil || !sameFS {
+				// Cross-device link/move falls back to an atomic copy on the destination filesystem.
+				chargesCopyBytes = true
+			}
+		}
+
+		var charge int64
+		if chargesCopyBytes {
+			size := c.EpisodeFile.Size
+			if size <= 0 && strings.TrimSpace(c.SourcePath) != "" {
+				if info, err := os.Stat(c.SourcePath); err == nil {
+					size = info.Size()
+				}
+			}
+			if size > 0 {
+				charge = size
+			}
+		}
+
+		addCharge(probeTarget, charge)
+	}
+
+	for _, pe := range plannedSidecars {
+		if strings.TrimSpace(pe.SourcePath) == "" || strings.TrimSpace(pe.DestPath) == "" {
+			continue
+		}
+		if same, serr := importer.SameFile(pe.SourcePath, pe.DestPath); serr == nil && same {
+			continue
+		}
+		sinfo, serr := os.Stat(pe.SourcePath)
+		if serr != nil || !sinfo.Mode().IsRegular() {
+			continue
+		}
+
+		probeTarget := resolveExistingAncestorOrClean(pe.DestPath)
+		sidecarMode := importer.TransferMode(pe.Mode)
+		if sidecarMode == "" {
+			sidecarMode = mode
+		}
+
+		chargesCopyBytes := false
+		switch sidecarMode {
+		case importer.TransferModeCopy:
+			chargesCopyBytes = true
+		case importer.TransferModeMove:
+			_, destErr := os.Lstat(pe.DestPath)
+			_, backupErr := os.Lstat(sidecarSuffixedPath(pe.DestPath, importer.BackupFileSuffix))
+			if !errors.Is(destErr, os.ErrNotExist) || !errors.Is(backupErr, os.ErrNotExist) {
+				// Existing or restored subtitles are replaced through a staged copy.
+				chargesCopyBytes = true
+			} else if sameFS, fsErr := s.isSameFilesystem(pe.SourcePath, probeTarget); fsErr != nil || !sameFS {
+				chargesCopyBytes = true
+			}
+		default:
+			if sameFS, fsErr := s.isSameFilesystem(pe.SourcePath, probeTarget); fsErr != nil || !sameFS {
+				chargesCopyBytes = true
+			}
+		}
+
+		var charge int64
+		if chargesCopyBytes && sinfo.Size() > 0 {
+			charge = sinfo.Size()
+		}
+		addCharge(probeTarget, charge)
+	}
+
+	type capacityProbe struct {
+		path  string
+		bytes int64
+	}
+	var groups []capacityProbe
+	var unknownCapacity bool
+groupPaths:
+	for _, probe := range probePaths {
+		for i := range groups {
+			same, err := s.isSameCapacityFilesystem(groups[i].path, probe)
+			if err != nil {
+				unknownCapacity = true
+				break groupPaths
+			}
+			if same {
+				groups[i].bytes += probeBytes[probe]
+				continue groupPaths
+			}
+		}
+		groups = append(groups, capacityProbe{probe, probeBytes[probe]})
+	}
+	if unknownCapacity {
+		// An unidentified volume (for example, an SMB share) may share capacity with any destination.
+		var totalBytes int64
+		for _, bytes := range probeBytes {
+			totalBytes += bytes
+		}
+		groups = groups[:0]
+		for _, probe := range probePaths {
+			groups = append(groups, capacityProbe{probe, totalBytes})
+		}
+	}
+	for _, group := range groups {
+		probe, requiredBytes := group.path, group.bytes
+		avail, err := s.measureAvailableSpaceForPath(probe)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
+		}
+		remaining := avail - requiredBytes
+		if remaining < minFreeBytes {
+			return fmt.Errorf(
+				"%w: destination %q needs %d bytes for media and %d bytes in reserve, only %d bytes available",
+				ErrInsufficientDiskSpace,
+				probe,
+				requiredBytes,
+				minFreeBytes,
+				avail,
+			)
+		}
+	}
+	return nil
+}
+
+func evaluateCompletedTVEpisodeUpgrade(
+	profile domain.QualityProfile,
+	current domain.QualityModel,
+	currentCFs []domain.CustomFormat,
+	candidate domain.QualityModel,
+	candidateCFs []domain.CustomFormat,
+	properType decision.ProperDownloadType,
+) decision.UpgradeRejectReason {
+	if !decision.IsUpgradeAllowed(profile, current, currentCFs, candidate, candidateCFs) {
+		return decision.UpgradeRejectUpgradesNotAllowed
+	}
+	if strings.EqualFold(strings.TrimSpace(string(properType)), string(decision.ProperDownloadDoNotUpgrade)) &&
+		decision.CompareProfileQuality(profile, candidate.Quality, current.Quality, false) == 0 &&
+		candidate.Revision.Compare(current.Revision) > 0 {
+		return decision.IsUpgradable(profile, current, currentCFs, candidate, candidateCFs, decision.ProperDownloadDoNotPrefer)
+	}
+	return decision.IsUpgradable(profile, current, currentCFs, candidate, candidateCFs, properType)
+}
+
+func grabbedEpisodeIDsFromHistory(key downloadCompletionKey, dlHistory []historyRecord) map[int64]struct{} {
+	ids := make(map[int64]struct{})
+	var seenLists map[string]struct{}
+	for _, ev := range dlHistory {
+		if ev.EventType != domain.HistoryEventGrabbed || !key.matchesHistoryMedia(ev) {
+			continue
+		}
+		if ev.EpisodeID != nil && *ev.EpisodeID > 0 {
+			ids[*ev.EpisodeID] = struct{}{}
+		}
+		if rawIDs := ev.Data["episodeIds"]; rawIDs != "" {
+			if seenLists == nil {
+				seenLists = make(map[string]struct{})
+			}
+			if _, seen := seenLists[rawIDs]; seen {
+				continue
+			}
+			seenLists[rawIDs] = struct{}{}
+			if decoded, err := decodeInt64Slice(rawIDs); err == nil {
+				for _, id := range decoded {
+					if id > 0 {
+						ids[id] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func unapprovedGrabCandidates(
+	candidates []importer.EpisodeCandidateAssessment,
+	grabbedEpIDs map[int64]struct{},
+) []importer.EpisodeCandidateAssessment {
+	var unapproved []importer.EpisodeCandidateAssessment
+	for _, c := range candidates {
+		if c.AlreadyImported || c.DestinationNoOp || len(c.Episodes) == 0 {
+			continue
+		}
+		if len(grabbedEpIDs) == 0 {
+			unapproved = append(unapproved, c)
+			continue
+		}
+		var unapprovedEps []domain.Episode
+		unapprovedFileIDs := make(map[int64]struct{})
+		for _, ep := range c.Episodes {
+			if _, ok := grabbedEpIDs[ep.ID]; !ok {
+				unapprovedEps = append(unapprovedEps, ep)
+				if ep.EpisodeFileID != nil && *ep.EpisodeFileID > 0 {
+					unapprovedFileIDs[*ep.EpisodeFileID] = struct{}{}
+				}
+			}
+		}
+		if len(unapprovedEps) == 0 {
+			continue
+		}
+		cp := c
+		cp.Episodes = unapprovedEps
+		if len(c.ExistingFiles) > 0 {
+			var filteredExisting []domain.EpisodeFile
+			for _, ef := range c.ExistingFiles {
+				if _, ok := unapprovedFileIDs[ef.ID]; ok {
+					filteredExisting = append(filteredExisting, ef)
+				}
+			}
+			cp.ExistingFiles = filteredExisting
+		}
+		unapproved = append(unapproved, cp)
+	}
+	return unapproved
+}
+
+func (s *Service) validateCompletedTVUpgradeCandidates(
+	series domain.Series,
+	tvState tvDecisionState,
+	sourceTitle string,
+	tvMM tvMediaManagementSettings,
+	pending []importer.EpisodeCandidateAssessment,
+) error {
+	profile, ok := tvState.profiles[series.QualityProfileID]
+	if !ok {
+		return nil
+	}
+
+	if !slices.ContainsFunc(pending, func(c importer.EpisodeCandidateAssessment) bool {
+		return len(c.ExistingFiles) > 0
+	}) {
+		return nil
+	}
+
+	parsedRes := parseEpisodeOrSeasonTitle(sourceTitle)
+	var parsed *domain.ParsedEpisodeInfo
+	if parsedRes != nil {
+		parsed = parsedRes.Episode
+	}
+	isSeasonPack := parsed != nil && parsed.FullSeason
+
+	if isSeasonPack {
+		total := 0
+		upgradedCount := 0
+		var firstReject decision.UpgradeRejectReason
+		for _, cand := range pending {
+			existingByID := make(map[int64]domain.EpisodeFile, len(cand.ExistingFiles))
+			for _, ef := range cand.ExistingFiles {
+				existingByID[ef.ID] = ef
+			}
+			candQuality := cand.EpisodeFile.Quality
+			for _, ep := range cand.Episodes {
+				total++
+				if ep.EpisodeFileID == nil || *ep.EpisodeFileID <= 0 {
+					upgradedCount++
+					continue
+				}
+				ef, exists := existingByID[*ep.EpisodeFileID]
+				if !exists {
+					ef, exists = tvState.episodeFilesByID[*ep.EpisodeFileID]
+				}
+				if !exists {
+					upgradedCount++
+					continue
+				}
+				if candQuality.Quality.ID == domain.QualityUnknown.ID || !profileAllowsQuality(profile, candQuality.Quality.ID) {
+					return &tvUpgradeRejectedError{reason: decision.UpgradeRejectBetterQuality}
+				}
+				existingCFs := calculateEpisodeFileCFs(tvState.formats, series, ef)
+				reason := evaluateCompletedTVEpisodeUpgrade(profile, ef.Quality, existingCFs, candQuality, cand.CustomFormats, tvMM.downloadPropersAndRepacks)
+				if reason == decision.UpgradeRejectUpgradesNotAllowed {
+					return &tvUpgradeRejectedError{reason: reason}
+				}
+				if reason == decision.UpgradeRejectNone {
+					upgradedCount++
+				} else if firstReject == decision.UpgradeRejectNone {
+					firstReject = reason
+				}
+			}
+		}
+
+		if total == 0 {
+			return nil
+		}
+		pct := float64(upgradedCount) / float64(total) * 100.0
+		switch tvMM.seasonPackUpgrade {
+		case decision.SeasonPackUpgradeAny:
+			if upgradedCount > 0 {
+				return nil
+			}
+		case decision.SeasonPackUpgradeThreshold:
+			if pct >= tvMM.seasonPackUpgradeThreshold {
+				return nil
+			}
+		default:
+			if upgradedCount == total {
+				return nil
+			}
+		}
+		if firstReject == decision.UpgradeRejectNone {
+			firstReject = decision.UpgradeRejectBetterQuality
+		}
+		return &tvUpgradeRejectedError{reason: firstReject}
+	}
+
+	for _, cand := range pending {
+		if len(cand.ExistingFiles) == 0 {
+			continue
+		}
+		candQuality := cand.EpisodeFile.Quality
+		if candQuality.Quality.ID == domain.QualityUnknown.ID || !profileAllowsQuality(profile, candQuality.Quality.ID) {
+			return &tvUpgradeRejectedError{reason: decision.UpgradeRejectBetterQuality}
+		}
+		for _, ef := range cand.ExistingFiles {
+			existingCFs := calculateEpisodeFileCFs(tvState.formats, series, ef)
+			if reason := evaluateCompletedTVEpisodeUpgrade(profile, ef.Quality, existingCFs, candQuality, cand.CustomFormats, tvMM.downloadPropersAndRepacks); reason != decision.UpgradeRejectNone {
+				return &tvUpgradeRejectedError{reason: reason}
+			}
+		}
+	}
+	return nil
+}
+
+func episodeFileBaseName(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
+}
+
+// episodeFileCustomFormatInput mirrors decision.newCustomFormatInputFromEpisodeFile so import-time
+// existing-file scoring matches search-time decision scoring, including OriginalFilePath fallback
+// when SceneName is absent and relative filename handling.
+func episodeFileCustomFormatInput(series domain.Series, ef domain.EpisodeFile) customformat.Input {
+	var releaseTitle string
+	switch {
+	case strings.TrimSpace(ef.SceneName) != "":
+		releaseTitle = strings.TrimSpace(ef.SceneName)
+	case strings.TrimSpace(ef.OriginalFilePath) != "":
+		releaseTitle = episodeFileBaseName(ef.OriginalFilePath)
+	case strings.TrimSpace(ef.RelativePath) != "":
+		releaseTitle = episodeFileBaseName(ef.RelativePath)
+	case strings.TrimSpace(ef.Path) != "":
+		releaseTitle = episodeFileBaseName(ef.Path)
+	}
+	filename := episodeFileBaseName(ef.RelativePath)
+	if filename == "" {
+		filename = episodeFileBaseName(ef.Path)
+	}
+	return customformat.Input{
+		SimpleReleaseTitle: parser.SimplifyTitle(releaseTitle),
+		Filename:           filename,
+		ReleaseGroup:       ef.ReleaseGroup,
+		Quality:            ef.Quality,
+		Languages:          ef.Languages,
+		OriginalLanguage:   series.OriginalLanguage,
+		IndexerFlags:       ef.IndexerFlags,
+		Size:               ef.Size,
+		Year:               series.Year,
+	}
+}
+
+func calculateEpisodeFileCFs(formats []domain.CustomFormat, series domain.Series, ef domain.EpisodeFile) []domain.CustomFormat {
+	if len(formats) == 0 {
+		return nil
+	}
+	input := episodeFileCustomFormatInput(series, ef)
+	matched, err := customformat.Calculate(formats, input)
+	if err != nil {
+		return nil
+	}
+	return matched
 }
 
 func (s *Service) emitTVImportEffects(
@@ -1495,10 +2526,13 @@ func (s *Service) emitTVImportEffects(
 		return
 	}
 	seriesCopy := series
+	emittedCount := 0
+	var importedEpIDs []int64
 	for _, impFile := range impRes.ImportedFiles {
 		if impFile.AlreadyImported {
 			continue
 		}
+		emittedCount++
 		isUpgrade := len(impFile.ReplacedFiles) > 0
 		evType := notify.EventDownload
 		if isUpgrade {
@@ -1519,20 +2553,14 @@ func (s *Service) emitTVImportEffects(
 		})
 		s.publishEvent(EventEpisodeImported, EventActionCreated, impFile)
 		s.publishEvent(EventEpisodeFile, EventActionCreated, efCopy)
-	}
-	if len(impRes.ImportedFiles) > 0 {
-		s.publishEvent(EventSeriesUpdated, EventActionUpdated, seriesCopy)
-		var importedEpIDs []int64
-		for _, impFile := range impRes.ImportedFiles {
-			if impFile.AlreadyImported {
-				continue
-			}
-			for _, ep := range impFile.Episodes {
-				if ep.ID > 0 {
-					importedEpIDs = append(importedEpIDs, ep.ID)
-				}
+		for _, ep := range impFile.Episodes {
+			if ep.ID > 0 {
+				importedEpIDs = append(importedEpIDs, ep.ID)
 			}
 		}
+	}
+	if emittedCount > 0 {
+		s.publishEvent(EventSeriesUpdated, EventActionUpdated, seriesCopy)
 		s.triggerEpisodesImported(importedEpIDs)
 	}
 }
@@ -1543,7 +2571,1346 @@ func isBlockedTVImportErr(err error) bool {
 		errors.Is(err, importer.ErrSampleOnly) ||
 		errors.Is(err, importer.ErrPathTraversal) ||
 		errors.Is(err, importer.ErrPathOutsideAllowedRoot) ||
-		errors.Is(err, importer.ErrNoMatchedEpisodes)
+		errors.Is(err, importer.ErrNoMatchedEpisodes) ||
+		errors.Is(err, importer.ErrAmbiguousEpisodeCandidates) ||
+		errors.Is(err, errTVSidecarDestinationConflict) ||
+		errors.Is(err, ErrInsufficientDiskSpace)
+}
+
+func resolveTVSeriesIDForDownload(item download.DownloadItem, tvState tvDecisionState, dlHistory []historyRecord) int64 {
+	for _, ev := range dlHistory {
+		if ev.SeriesID != nil && *ev.SeriesID > 0 {
+			return *ev.SeriesID
+		}
+	}
+	if len(tvState.series) > 0 {
+		if ser := matchTitleToSeries(item.Title, tvState.series); ser != nil {
+			return ser.ID
+		}
+	}
+	return 0
+}
+
+const tvPendingSidecarsCachePrefix = "tv:pending_sidecars:"
+
+func tvPendingSidecarsCacheKey(clientID, seriesID int64, downloadID string) string {
+	norm := strings.ToUpper(strings.TrimSpace(downloadID))
+	if clientID <= 0 || seriesID <= 0 || norm == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s%d:%d:%s", tvPendingSidecarsCachePrefix, clientID, seriesID, norm)
+}
+
+func hasAlreadyImportedEpisodeFiles(impRes *importer.ImportEpisodeResult) bool {
+	if impRes == nil {
+		return false
+	}
+	if impRes.AlreadyImported {
+		return true
+	}
+	for _, f := range impRes.ImportedFiles {
+		if f.AlreadyImported {
+			return true
+		}
+	}
+	return false
+}
+
+var errTVSidecarDestinationConflict = errors.New("multiple sidecar sources map to the same destination")
+
+var defaultTVSubtitleExtensions = map[string]struct{}{
+	".srt": {},
+	".ass": {},
+	".ssa": {},
+	".sub": {},
+	".idx": {},
+	".vtt": {},
+}
+
+type tvPendingSidecarEntry struct {
+	VideoSource         string  `json:"videoSource,omitempty"`
+	SourcePath          string  `json:"sourcePath"`
+	DestPath            string  `json:"destPath"`
+	VideoDest           string  `json:"videoDest"`
+	EpisodeIDs          []int64 `json:"episodeIds"`
+	Mode                string  `json:"mode"`
+	MatchedRoot         string  `json:"matchedRoot"`
+	SeriesDir           string  `json:"seriesDir"`
+	DownloadDir         string  `json:"downloadDir"`
+	SourceSHA256        string  `json:"sourceSha256,omitempty"`
+	MoveSourceSHA256    string  `json:"moveSourceSha256,omitempty"`
+	PriorMatchingDestID *string `json:"priorMatchingDestId,omitempty"`
+}
+
+func (s *Service) loadTVPendingSidecars(ctx context.Context, clientID, seriesID int64, downloadID string) ([]tvPendingSidecarEntry, error) {
+	key := tvPendingSidecarsCacheKey(clientID, seriesID, downloadID)
+	if key == "" {
+		return nil, nil
+	}
+	row, err := s.store.ReadQueries().GetMetadataCache(ctx, key)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read pending tv sidecars for %q: %w", downloadID, err)
+	}
+	var entries []tvPendingSidecarEntry
+	if uerr := json.Unmarshal([]byte(row.PayloadJson), &entries); uerr != nil {
+		return nil, fmt.Errorf("decode pending tv sidecars for %q: %w", downloadID, uerr)
+	}
+	return entries, nil
+}
+
+func (s *Service) saveTVPendingSidecars(ctx context.Context, clientID, seriesID int64, downloadID string, entries []tvPendingSidecarEntry, now time.Time) error {
+	key := tvPendingSidecarsCacheKey(clientID, seriesID, downloadID)
+	if key == "" {
+		return nil
+	}
+	if len(entries) == 0 {
+		if derr := s.store.WriteQueries().DeleteMetadataCache(ctx, key); derr != nil && !errors.Is(derr, sql.ErrNoRows) {
+			return fmt.Errorf("delete pending tv sidecars for %q: %w", downloadID, derr)
+		}
+		return nil
+	}
+	payload, err := json.Marshal(entries)
+	if err != nil {
+		return fmt.Errorf("marshal pending tv sidecars for %q: %w", downloadID, err)
+	}
+	if _, err := s.store.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
+		CacheKey:    key,
+		PayloadJson: string(payload),
+		Etag:        "",
+		FetchedAt:   now.UTC().Format(time.RFC3339Nano),
+		ExpiresAt:   "9999-12-31T23:59:59Z",
+	}); err != nil {
+		return fmt.Errorf("persist pending tv sidecars for %q: %w", downloadID, err)
+	}
+	return nil
+}
+
+func tvAllowedSidecarExtensions(extraExts []string) map[string]struct{} {
+	allowedExts := make(map[string]struct{}, len(defaultTVSubtitleExtensions)+len(extraExts))
+	for ext := range defaultTVSubtitleExtensions {
+		allowedExts[ext] = struct{}{}
+	}
+	for _, ext := range extraExts {
+		norm := strings.ToLower(strings.TrimSpace(ext))
+		if norm == "" {
+			continue
+		}
+		if !strings.HasPrefix(norm, ".") {
+			norm = "." + norm
+		}
+		allowedExts[norm] = struct{}{}
+	}
+	return allowedExts
+}
+
+func scanTVSidecarPool(
+	resolvedSource string,
+	matchedDownloadDir string,
+	sourceIsDir bool,
+	sourceExists bool,
+	allowedExts map[string]struct{},
+) (sourceVideos []string, sidecarPool []string, err error) {
+	seenSidecars := make(map[string]struct{})
+	addSidecar := func(p string) {
+		cleaned := filepath.Clean(p)
+		if _, ok := allowedExts[strings.ToLower(filepath.Ext(cleaned))]; !ok {
+			return
+		}
+		if _, dup := seenSidecars[cleaned]; dup {
+			return
+		}
+		seenSidecars[cleaned] = struct{}{}
+		sidecarPool = append(sidecarPool, cleaned)
+	}
+
+	if !sourceIsDir {
+		if sourceExists && importer.IsVideoFile(resolvedSource) {
+			sourceVideos = append(sourceVideos, resolvedSource)
+		}
+		parentDir := filepath.Dir(resolvedSource)
+		vidStem := strings.TrimSuffix(filepath.Base(resolvedSource), filepath.Ext(resolvedSource))
+		entries, rerr := os.ReadDir(parentDir)
+		if rerr != nil {
+			return nil, nil, fmt.Errorf("read sidecar directory %q: %w", parentDir, rerr)
+		}
+		for _, e := range entries {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || importer.HasPartialMarker(e.Name()) ||
+				strings.HasSuffix(e.Name(), importer.TempFileSuffix) ||
+				strings.HasSuffix(e.Name(), importer.BackupFileSuffix) {
+				continue
+			}
+			candidate := filepath.Join(parentDir, e.Name())
+			resolvedCand, cerr := importer.EnsureContained(matchedDownloadDir, candidate)
+			if cerr != nil {
+				continue
+			}
+			if tvSidecarHasStemPrefix(filepath.Base(resolvedCand), vidStem) {
+				addSidecar(resolvedCand)
+			}
+		}
+	} else {
+		walkErr := filepath.WalkDir(resolvedSource, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			name := d.Name()
+			if importer.HasPartialMarker(name) ||
+				strings.HasSuffix(name, importer.TempFileSuffix) ||
+				strings.HasSuffix(name, importer.BackupFileSuffix) {
+				return nil
+			}
+			if resolvedFile, cerr := importer.EnsureContained(matchedDownloadDir, p); cerr == nil {
+				if importer.IsVideoFile(resolvedFile) {
+					sourceVideos = append(sourceVideos, resolvedFile)
+				} else {
+					addSidecar(resolvedFile)
+				}
+			}
+			return nil
+		})
+		if walkErr != nil {
+			return nil, nil, walkErr
+		}
+	}
+	slices.Sort(sidecarPool)
+	slices.Sort(sourceVideos)
+	return sourceVideos, sidecarPool, nil
+}
+
+func committedEpisodeCandidateDest(seriesDir string, series domain.Series, c importer.EpisodeCandidateAssessment) string {
+	for _, ef := range c.ExistingFiles {
+		p := episodeFileFullPath(seriesDir, series, ef)
+		if p == "" {
+			continue
+		}
+		if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			return p
+		}
+	}
+	for _, ef := range c.ExistingFiles {
+		if p := episodeFileFullPath(seriesDir, series, ef); p != "" {
+			return p
+		}
+	}
+	return episodeFileFullPath(seriesDir, series, c.EpisodeFile)
+}
+
+// planTVPendingSidecars computes the exact matched source/destination sidecar pairs before
+// ImportEpisodeDownload moves or commits any episode video, so both free-space validation and
+// durable retry persistence operate on the exact planned sidecar transfers.
+func (s *Service) planTVPendingSidecars(
+	ctx context.Context,
+	series domain.Series,
+	seriesDir string,
+	settings loadedSettings,
+	reqMode importer.TransferMode,
+	protocol domain.Protocol,
+	canMoveFiles bool,
+	candidates []importer.EpisodeCandidateAssessment,
+	sidecars importer.EpisodeSidecarCandidates,
+) ([]tvPendingSidecarEntry, error) {
+	if series.ID <= 0 || len(candidates) == 0 || len(sidecars.Paths) == 0 {
+		return nil, nil
+	}
+
+	roots, err := s.loadRootFolders(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load root folders for sidecar planning: %w", err)
+	}
+	if rf := strings.TrimSpace(series.RootFolderPath); rf != "" {
+		roots = append(roots, filepath.Clean(rf))
+	}
+	resolvedSeriesDir := seriesDir
+	if resolvedSeriesDir == "" {
+		resolvedSeriesDir = s.resolveTVSeriesDir(ctx, series, settings.tvNaming)
+	}
+	resolvedSeriesDir, matchedRoot, err := importer.EnsureContainedInAny(roots, resolvedSeriesDir)
+	if err != nil {
+		return nil, err
+	}
+
+	mode := effectiveEpisodeTransferMode(reqMode, protocol, canMoveFiles, settings.tvMediaManagement.hardlinkEnabled)
+	if mode == "" {
+		mode = importer.TransferModeCopy
+	}
+
+	claimed := make(map[string]bool)
+	planned := make([]tvPendingSidecarEntry, 0, len(sidecars.Paths))
+	for _, c := range candidates {
+		if len(c.Episodes) == 0 || strings.TrimSpace(c.SourcePath) == "" {
+			continue
+		}
+		videoDestPath := c.DestinationPath
+		if videoDestPath == "" && c.AlreadyImported {
+			videoDestPath = committedEpisodeCandidateDest(resolvedSeriesDir, series, c)
+		}
+		if videoDestPath == "" {
+			continue
+		}
+		srcStem := strings.TrimSuffix(filepath.Base(c.SourcePath), filepath.Ext(c.SourcePath))
+		srcDir := filepath.Clean(filepath.Dir(c.SourcePath))
+		destBase := strings.TrimSuffix(videoDestPath, filepath.Ext(videoDestPath))
+
+		epIDs := make([]int64, 0, len(c.Episodes))
+		for _, ep := range c.Episodes {
+			if ep.ID > 0 {
+				epIDs = append(epIDs, ep.ID)
+			}
+		}
+
+		for _, sidecarSrc := range sidecars.Paths {
+			if claimed[sidecarSrc] {
+				continue
+			}
+			ext := filepath.Ext(sidecarSrc)
+			sidecarName := filepath.Base(sidecarSrc)
+			sidecarStem := strings.TrimSuffix(sidecarName, ext)
+			sameDir := filepath.Clean(filepath.Dir(sidecarSrc)) == srcDir
+
+			suffix := ""
+			matched := false
+			if srcStem != "" && sameDir {
+				if trimmed, ok := importer.TrimCaseFoldStemPrefix(sidecarStem, srcStem); ok {
+					matched = true
+					suffix = trimmed
+				}
+			}
+			if !matched {
+				if parsedSidecar := parser.ParseEpisodePath(sidecarSrc); parsedSidecar != nil && hasParsedTVEpisodeTarget(parsedSidecar) {
+					if sameTVEpisodeNumberSet(parsedSidecar, c.Episodes) {
+						matched = true
+						suffix = extractTVSidecarLanguageSuffix(sidecarStem)
+					}
+				} else if c.SingleVideo && sameDir && !importer.HasSampleName(sidecarSrc) {
+					matched = true
+					suffix = extractTVSidecarLanguageSuffix(sidecarStem)
+				}
+			}
+			if !matched {
+				continue
+			}
+
+			rawSidecarDest := destBase + suffix + ext
+			claimed[sidecarSrc] = true
+			if c.AlreadyImported || c.DestinationNoOp {
+				// No receipt will name this video, so a replay could never be
+				// bound to it. The claim still keeps the subtitle off other videos.
+				continue
+			}
+			entry := tvPendingSidecarEntry{
+				SourcePath:  filepath.Clean(sidecarSrc),
+				DestPath:    filepath.Clean(rawSidecarDest),
+				VideoDest:   filepath.Clean(videoDestPath),
+				VideoSource: filepath.Clean(c.SourcePath),
+				EpisodeIDs:  epIDs,
+				Mode:        string(mode),
+				MatchedRoot: matchedRoot,
+				SeriesDir:   resolvedSeriesDir,
+				DownloadDir: sidecars.DownloadDir,
+			}
+			planned = append(planned, entry)
+		}
+	}
+	if err := validateTVSidecarDestinations(planned); err != nil {
+		return nil, err
+	}
+	for i := range planned {
+		digest, err := regularSidecarSHA256(planned[i].SourcePath)
+		if err != nil {
+			return nil, fmt.Errorf("record pending subtitle source %q: %w", planned[i].SourcePath, err)
+		}
+		planned[i].SourceSHA256 = digest
+		if mode == importer.TransferModeMove {
+			planned[i].recordPriorDestination(resolvedSeriesDir, digest)
+		}
+	}
+	return planned, nil
+}
+
+func validateTVSidecarDestinations(entries []tvPendingSidecarEntry) error {
+	byDestination := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		// Case variants may alias even when the destination is on a mounted filesystem.
+		dest := strings.ToLower(filepath.Clean(entry.DestPath))
+		src := filepath.Clean(entry.SourcePath)
+		if previous, exists := byDestination[dest]; exists && previous != src {
+			return fmt.Errorf("%w: %q and %q both map to %q", errTVSidecarDestinationConflict, previous, src, entry.DestPath)
+		}
+		byDestination[dest] = src
+	}
+	return nil
+}
+
+// persistPlannedTVPendingSidecars merges and stores planned sidecar intent after pre-import
+// validation succeeds so retries replay the exact original matches across restarts or moves.
+func (s *Service) persistPlannedTVPendingSidecars(
+	ctx context.Context,
+	clientID, seriesID int64,
+	downloadID string,
+	planned []tvPendingSidecarEntry,
+	now time.Time,
+) ([]tvPendingSidecarEntry, error) {
+	if clientID <= 0 || seriesID <= 0 || strings.TrimSpace(downloadID) == "" || len(planned) == 0 {
+		return nil, nil
+	}
+	existing, err := s.loadTVPendingSidecars(ctx, clientID, seriesID, downloadID)
+	if err != nil {
+		return nil, err
+	}
+	merged := make([]tvPendingSidecarEntry, 0, len(existing)+len(planned))
+	seen := make(map[string]int, len(existing)+len(planned))
+	keyFor := func(pe tvPendingSidecarEntry) string {
+		return filepath.Clean(pe.SourcePath) + "\x00" + filepath.Clean(pe.DestPath)
+	}
+	addEntry := func(pe tvPendingSidecarEntry) {
+		key := keyFor(pe)
+		if i, dup := seen[key]; dup {
+			// Entries saved before intents were bound carry no digest or video
+			// source; the fresh plan replaces them. Complete intents stay fixed.
+			if old := merged[i]; old.sourceDigest() == "" || old.VideoSource == "" {
+				merged[i] = pe
+			}
+			return
+		}
+		seen[key] = len(merged)
+		merged = append(merged, pe)
+	}
+	for _, pe := range existing {
+		addEntry(pe)
+	}
+	for _, pe := range planned {
+		addEntry(pe)
+	}
+	if err := validateTVSidecarDestinations(merged); err != nil {
+		return nil, err
+	}
+	// A saved intent is immutable. Refuse before the video commit rather than
+	// binding a receipt to bytes or destinations replay would not use.
+	saved := make([]tvPendingSidecarEntry, 0, len(planned))
+	for _, proposed := range planned {
+		entry := merged[seen[keyFor(proposed)]]
+		if entry.intent() != proposed.intent() {
+			return nil, fmt.Errorf("%w: pending subtitle %q changed since it was planned; verify which file belongs beside %q", importer.ErrUnboundEpisodeSidecar, proposed.SourcePath, proposed.VideoDest)
+		}
+		saved = append(saved, entry)
+	}
+	if err := s.saveTVPendingSidecars(ctx, clientID, seriesID, downloadID, merged, now); err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
+func (s *Service) pruneCompletedTVPendingSidecars(
+	ctx context.Context,
+	clientID, seriesID int64,
+	downloadID string,
+	impRes *importer.ImportEpisodeResult,
+	now time.Time,
+) error {
+	if impRes == nil || len(impRes.ImportedFiles) == 0 {
+		return nil
+	}
+	existing, err := s.loadTVPendingSidecars(ctx, clientID, seriesID, downloadID)
+	if err != nil || len(existing) == 0 {
+		return err
+	}
+	if err := validateTVSidecarDestinations(existing); err != nil {
+		return err
+	}
+
+	completedExtras := make(map[string]struct{})
+	for _, f := range impRes.ImportedFiles {
+		if f.AlreadyImported {
+			continue
+		}
+		for _, extra := range f.ExtraFiles {
+			if clean := filepath.Clean(strings.TrimSpace(extra)); clean != "" && clean != "." {
+				completedExtras[clean] = struct{}{}
+			}
+		}
+	}
+	if len(completedExtras) == 0 {
+		return nil
+	}
+
+	remaining := make([]tvPendingSidecarEntry, 0, len(existing))
+	changed := false
+	for _, pe := range existing {
+		destClean := filepath.Clean(pe.DestPath)
+		if _, done := completedExtras[destClean]; done {
+			if pe.Mode != string(importer.TransferModeMove) {
+				changed = true
+				continue
+			}
+			// The importer's cleanup journal owns removing a moved source, so a
+			// remaining source does not mean the move is unfinished.
+			if _, lerr := os.Lstat(pe.SourcePath); errors.Is(lerr, os.ErrNotExist) || pe.completedMoveAt(pe.DestPath) {
+				changed = true
+				continue
+			}
+		}
+		remaining = append(remaining, pe)
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveTVPendingSidecars(ctx, clientID, seriesID, downloadID, remaining, now)
+}
+
+func (pe tvPendingSidecarEntry) intent() importer.EpisodeSidecarIntent {
+	return importer.EpisodeSidecarIntent{
+		VideoSource: pe.VideoSource, VideoDestination: pe.VideoDest,
+		Source: pe.SourcePath, Destination: pe.DestPath, Mode: importer.TransferMode(pe.Mode),
+		SourceDigest: pe.sourceDigest(),
+	}
+}
+
+func (s *Service) retryPendingTVSidecars(
+	ctx context.Context,
+	clientID int64,
+	series domain.Series,
+	seriesDir string,
+	item download.DownloadItem,
+	clientHost string,
+	allowedDirs []string,
+	settings loadedSettings,
+	impRes *importer.ImportEpisodeResult,
+	now, generation time.Time,
+) error {
+	unlock, err := importer.LockSeries(ctx, s.store, series.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	current, err := s.store.ReadQueries().GetSeries(ctx, series.ID)
+	if err != nil {
+		return fmt.Errorf("reload series for sidecar retry: %w", err)
+	}
+	if current.Path != series.Path || current.RootFolderPath != series.RootFolderPath {
+		return fmt.Errorf("series %d destination changed before sidecar retry", series.ID)
+	}
+
+	roots, err := s.loadRootFolders(ctx)
+	if err != nil {
+		return fmt.Errorf("load root folders for sidecar retry: %w", err)
+	}
+	if rf := strings.TrimSpace(series.RootFolderPath); rf != "" {
+		roots = append(roots, filepath.Clean(rf))
+	}
+	resolvedSeriesDir := seriesDir
+	if resolvedSeriesDir == "" {
+		resolvedSeriesDir = s.resolveTVSeriesDir(ctx, series, settings.tvNaming)
+	}
+	resolvedSeriesDir, matchedRoot, err := importer.EnsureContainedInAny(roots, resolvedSeriesDir)
+	if err != nil {
+		return err
+	}
+
+	pending, err := s.loadTVPendingSidecars(ctx, clientID, series.ID, item.DownloadID)
+	if err != nil {
+		return err
+	}
+	if len(pending) > 0 {
+		if err := validateTVSidecarDestinations(pending); err != nil {
+			return err
+		}
+		remaining := pending
+		for len(remaining) > 0 {
+			pe := remaining[0]
+			if err := importer.VerifyEpisodeSidecarBinding(ctx, s.store, series.ID, clientID, item.DownloadID, generation, resolvedSeriesDir, pe.intent()); err != nil {
+				return err
+			}
+
+			if hasPathDotDotSegment(pe.SourcePath) || strings.TrimSpace(pe.SourcePath) == "" {
+				return fmt.Errorf("%w: invalid pending sidecar source %q", importer.ErrPathTraversal, pe.SourcePath)
+			}
+			srcParent, _, srcErr := importer.EnsureContainedInAny(allowedDirs, filepath.Dir(pe.SourcePath))
+			if srcErr != nil {
+				return srcErr
+			}
+			sidecarSrc := filepath.Join(srcParent, filepath.Base(pe.SourcePath))
+
+			sidecarDest, err := ensureContainedNonSymlinkLeaf(resolvedSeriesDir, pe.DestPath)
+			if err != nil {
+				return err
+			}
+			if _, err := ensureContainedNonSymlinkLeaf(matchedRoot, sidecarDest); err != nil {
+				return err
+			}
+
+			srcInfo, lstatErr := os.Lstat(sidecarSrc)
+			if lstatErr != nil {
+				if errors.Is(lstatErr, os.ErrNotExist) {
+					if pe.completedMoveAt(sidecarDest) {
+						remaining = remaining[1:]
+						if serr := s.saveTVPendingSidecars(ctx, clientID, series.ID, item.DownloadID, remaining, now); serr != nil {
+							return serr
+						}
+						continue
+					}
+					if pe.Mode == string(importer.TransferModeMove) && pe.sourceDigest() == "" {
+						return fmt.Errorf("pending sidecar source %q missing before transfer to %q: legacy move has no source digest; restore the original subtitle from the download or a verified backup and retry", pe.SourcePath, sidecarDest)
+					}
+					return fmt.Errorf("pending sidecar source %q missing before transfer to %q", pe.SourcePath, sidecarDest)
+				}
+				return fmt.Errorf("stat pending sidecar source %q: %w", sidecarSrc, lstatErr)
+			}
+			if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.Mode().IsRegular() {
+				return fmt.Errorf("%w: refusing non-regular sidecar source %q", importer.ErrPathTraversal, sidecarSrc)
+			}
+
+			sidecarMode := importer.TransferMode(pe.Mode)
+			if sidecarMode == "" {
+				sidecarMode = effectiveEpisodeTransferMode("", item.Protocol, item.CanMoveFiles, settings.tvMediaManagement.hardlinkEnabled)
+			}
+			if sidecarMode == "" {
+				sidecarMode = importer.TransferModeCopy
+			}
+			pe.SourcePath, pe.DestPath, pe.Mode = sidecarSrc, sidecarDest, string(sidecarMode)
+			if pe.sourceDigest() == "" {
+				return fmt.Errorf("%w: pending subtitle %q has no recorded source digest", importer.ErrUnboundEpisodeSidecar, sidecarSrc)
+			}
+			if err := s.validateTVImportFreeSpace(series, resolvedSeriesDir, settings.tvMediaManagement, sidecarMode, item.Protocol, item.CanMoveFiles, nil, []tvPendingSidecarEntry{pe}); err != nil {
+				return err
+			}
+			if err := s.transferSidecarSafely(ctx, sidecarSrc, sidecarDest, matchedRoot, sidecarMode, settings.tvMediaManagement.recycleBinPath, pe.sourceDigest()); err != nil {
+				return err
+			}
+
+			remaining = remaining[1:]
+			if serr := s.saveTVPendingSidecars(ctx, clientID, series.ID, item.DownloadID, remaining, now); serr != nil {
+				return serr
+			}
+		}
+		return nil
+	}
+
+	// Legacy fallback when no durable pending sidecars were persisted prior to an interrupted attempt.
+	if impRes == nil || !hasAlreadyImportedEpisodeFiles(impRes) || len(impRes.ImportedFiles) == 0 || strings.TrimSpace(item.OutputPath) == "" {
+		return nil
+	}
+
+	mappings, err := s.loadRemotePathMappings(ctx)
+	if err != nil {
+		return fmt.Errorf("load remote path mappings for sidecar retry: %w", err)
+	}
+	mappedSource := importer.ApplyRemotePathMappings(clientHost, item.OutputPath, mappings)
+	resolvedSource, matchedDownloadDir, err := importer.EnsureContainedInAny(allowedDirs, mappedSource)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+
+	sourceInfo, statErr := os.Stat(resolvedSource)
+	sourceIsDir := false
+	sourceExists := true
+	if statErr != nil {
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		sourceExists = false
+	} else {
+		sourceIsDir = sourceInfo.IsDir()
+	}
+
+	allowedExts := tvAllowedSidecarExtensions(settings.tvMediaManagement.extraFileExtensions)
+	sourceVideos, sidecarPool, err := scanTVSidecarPool(resolvedSource, matchedDownloadDir, sourceIsDir, sourceExists, allowedExts)
+	if err != nil {
+		return err
+	}
+	if len(sidecarPool) == 0 {
+		return nil
+	}
+
+	mode := effectiveEpisodeTransferMode("", item.Protocol, item.CanMoveFiles, settings.tvMediaManagement.hardlinkEnabled)
+	sourceVideos = slices.DeleteFunc(sourceVideos, importer.HasSampleName)
+	isSingleVideo := len(sourceVideos) == 1 || (len(sourceVideos) == 0 && len(impRes.ImportedFiles) == 1)
+	claimed := make(map[string]bool)
+	var planned []tvPendingSidecarEntry
+
+	for _, impFile := range impRes.ImportedFiles {
+		if !impFile.AlreadyImported || len(impFile.Episodes) == 0 {
+			continue
+		}
+		videoDestPath := strings.TrimSpace(impFile.DestinationPath)
+		if videoDestPath == "" {
+			videoDestPath = episodeFileFullPath(resolvedSeriesDir, series, impFile.EpisodeFile)
+		}
+		if videoDestPath == "" {
+			continue
+		}
+
+		if len(sourceVideos) == 1 {
+			parsed := parser.ParseEpisodePath(sourceVideos[0])
+			if hasParsedTVEpisodeTarget(parsed) {
+				cleanTitle := parser.CleanSeriesTitle(parsed.SeriesTitle)
+				if !sameTVEpisodeNumberSet(parsed, impFile.Episodes) || (cleanTitle != "" && !decision.SeriesMatchesCleanTitle(series, cleanTitle)) {
+					return fmt.Errorf("%w: source video %q does not match the imported episodes", importer.ErrNoMatchedEpisodes, sourceVideos[0])
+				}
+			}
+		}
+		videoSrcPath := matchSourceVideoForImportedEpisode(resolvedSource, sourceIsDir, sourceVideos, impFile)
+		var srcStem, srcDir string
+		if videoSrcPath != "" {
+			srcStem = strings.TrimSuffix(filepath.Base(videoSrcPath), filepath.Ext(videoSrcPath))
+			srcDir = filepath.Clean(filepath.Dir(videoSrcPath))
+		} else if sourceIsDir {
+			srcDir = filepath.Clean(resolvedSource)
+		} else {
+			srcDir = filepath.Clean(filepath.Dir(resolvedSource))
+		}
+		destBase := strings.TrimSuffix(videoDestPath, filepath.Ext(videoDestPath))
+
+		for _, sidecarSrc := range sidecarPool {
+			if claimed[sidecarSrc] {
+				continue
+			}
+			ext := filepath.Ext(sidecarSrc)
+			sidecarName := filepath.Base(sidecarSrc)
+			sidecarStem := strings.TrimSuffix(sidecarName, ext)
+			sameDir := filepath.Clean(filepath.Dir(sidecarSrc)) == srcDir
+
+			suffix := ""
+			matched := false
+			if srcStem != "" && sameDir {
+				if trimmed, ok := importer.TrimCaseFoldStemPrefix(sidecarStem, srcStem); ok {
+					matched = true
+					suffix = trimmed
+				}
+			}
+			if !matched {
+				if parsedSidecar := parser.ParseEpisodePath(sidecarSrc); parsedSidecar != nil && hasParsedTVEpisodeTarget(parsedSidecar) {
+					if sameTVEpisodeNumberSet(parsedSidecar, impFile.Episodes) {
+						matched = true
+						suffix = extractTVSidecarLanguageSuffix(sidecarStem)
+					}
+				} else if isSingleVideo && sameDir && !importer.HasSampleName(sidecarSrc) {
+					matched = true
+					suffix = extractTVSidecarLanguageSuffix(sidecarStem)
+				}
+			}
+			if !matched {
+				continue
+			}
+
+			rawSidecarDest := destBase + suffix + ext
+			sidecarDest, err := ensureContainedNonSymlinkLeaf(resolvedSeriesDir, rawSidecarDest)
+			if err != nil {
+				return err
+			}
+			if _, err := ensureContainedNonSymlinkLeaf(matchedRoot, sidecarDest); err != nil {
+				return err
+			}
+
+			claimed[sidecarSrc] = true
+			// An identical installed copy needs no transfer and no binding; this
+			// branch never transfers, it only reports subtitles still left to install.
+			if installedSidecarMatchesSource(sidecarSrc, sidecarDest) {
+				continue
+			}
+			planned = append(planned, tvPendingSidecarEntry{SourcePath: sidecarSrc, DestPath: sidecarDest, Mode: string(mode)})
+		}
+	}
+	if err := validateTVSidecarDestinations(planned); err != nil {
+		return err
+	}
+	if len(planned) > 0 {
+		return fmt.Errorf("%w: verify which video the subtitle belongs to, then copy it beside that video with the matching filename stem", importer.ErrUnboundEpisodeSidecar)
+	}
+	return nil
+}
+
+func installedSidecarMatchesSource(source, dest string) bool {
+	want, err := regularSidecarSHA256(source)
+	if err != nil {
+		return false
+	}
+	got, err := regularSidecarSHA256(dest)
+	return err == nil && got == want
+}
+
+func (pe *tvPendingSidecarEntry) recordMoveSource(seriesDir string) error {
+	digest, err := regularSidecarSHA256(pe.SourcePath)
+	if err != nil {
+		return fmt.Errorf("record pending move source %q: %w", pe.SourcePath, err)
+	}
+	pe.MoveSourceSHA256 = digest
+	pe.recordPriorDestination(seriesDir, digest)
+	return nil
+}
+
+func (pe tvPendingSidecarEntry) sourceDigest() string {
+	if pe.SourceSHA256 != "" {
+		return pe.SourceSHA256
+	}
+	return pe.MoveSourceSHA256
+}
+
+func (pe *tvPendingSidecarEntry) recordPriorDestination(seriesDir, digest string) {
+	dest, err := ensureContainedNonSymlinkLeaf(seriesDir, pe.DestPath)
+	if err != nil {
+		pe.PriorMatchingDestID = new(string)
+	} else if prior, err := regularSidecarSHA256(dest); prior == digest || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+		// A matching or unverified prior destination cannot prove completion without a different file ID.
+		id := scanTargetFileIdentity(dest)
+		pe.PriorMatchingDestID = &id
+	}
+}
+
+func (pe tvPendingSidecarEntry) completedMoveAt(dest string) bool {
+	if pe.Mode != string(importer.TransferModeMove) || pe.sourceDigest() == "" {
+		return false
+	}
+	digest, err := regularSidecarSHA256(dest)
+	if err != nil || digest != pe.sourceDigest() {
+		return false
+	}
+	if pe.PriorMatchingDestID != nil {
+		id := scanTargetFileIdentity(dest)
+		return *pe.PriorMatchingDestID != "" && id != "" && id != *pe.PriorMatchingDestID
+	}
+	return true
+}
+
+func regularSidecarSHA256(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular sidecar", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(info, opened) {
+		return "", fmt.Errorf("%q changed before verification", path)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	after, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(opened, after) || opened.Size() != after.Size() || !opened.ModTime().Equal(after.ModTime()) {
+		return "", fmt.Errorf("%q changed during verification", path)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type sidecarFileIdentity struct {
+	size            int64
+	modTimeUnixNano int64
+	sysID           string
+}
+
+func captureSidecarFileIdentity(path string) (sidecarFileIdentity, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return sidecarFileIdentity{}, fmt.Errorf("lstat sidecar source %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return sidecarFileIdentity{}, fmt.Errorf("sidecar source %q is not a regular file", path)
+	}
+	return sidecarFileIdentity{
+		size:            info.Size(),
+		modTimeUnixNano: info.ModTime().UnixNano(),
+		sysID:           sidecarSourceSysID(path, info),
+	}, nil
+}
+
+var (
+	errSidecarSourceIdentityChanged = errors.New("file identity changed during transfer")
+	errSidecarSourceNotRegular      = errors.New("source is no longer a regular file")
+)
+
+const sidecarMaxTempNameLen = 255
+
+func sidecarSuffixedPath(dst, suffix string) string {
+	dir := filepath.Dir(dst)
+	base := filepath.Base(dst)
+	if len(base)+len(suffix) <= sidecarMaxTempNameLen {
+		return dst + suffix
+	}
+	sum := sha256.Sum256([]byte(base))
+	hashTag := "." + hex.EncodeToString(sum[:8])
+	budget := sidecarMaxTempNameLen - len(hashTag) - len(suffix)
+	if budget < 0 {
+		budget = 0
+	}
+	prefix := truncateUTF8Bytes(base, budget)
+	return filepath.Join(dir, prefix+hashTag+suffix)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	if n == 0 && len(s) > 0 {
+		_, size := utf8.DecodeRuneInString(s)
+		if size <= maxBytes {
+			return s[:size]
+		}
+		return ""
+	}
+	return s[:n]
+}
+
+func removeMovedSidecarSourceIfVerified(sidecarSrc, sidecarDest string, expected sidecarFileIdentity) error {
+	dstInfo, derr := os.Lstat(sidecarDest)
+	if derr != nil {
+		return fmt.Errorf("verify destination sidecar %q before removing source %q: %w", sidecarDest, sidecarSrc, derr)
+	}
+	if !dstInfo.Mode().IsRegular() {
+		return fmt.Errorf("verify destination sidecar %q before removing source %q: destination is not a regular file", sidecarDest, sidecarSrc)
+	}
+	srcInfo, serr := os.Lstat(sidecarSrc)
+	if serr != nil {
+		if errors.Is(serr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("verify moved sidecar source %q before removal: %w", sidecarSrc, serr)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove moved sidecar source %q: %w", sidecarSrc, errSidecarSourceNotRegular)
+	}
+	actual := sidecarFileIdentity{
+		size:            srcInfo.Size(),
+		modTimeUnixNano: srcInfo.ModTime().UnixNano(),
+		sysID:           sidecarSourceSysID(sidecarSrc, srcInfo),
+	}
+	if actual.size != expected.size || actual.modTimeUnixNano != expected.modTimeUnixNano || (expected.sysID != "" && actual.sysID != expected.sysID) {
+		return fmt.Errorf("refusing to remove moved sidecar source %q: %w", sidecarSrc, errSidecarSourceIdentityChanged)
+	}
+	if rmErr := os.Remove(sidecarSrc); rmErr != nil && !os.IsNotExist(rmErr) {
+		return fmt.Errorf("remove moved sidecar source %q: %w", sidecarSrc, rmErr)
+	}
+	return nil
+}
+
+func hasPathDotDotSegment(p string) bool {
+	parts := strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	for _, seg := range parts {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureContainedNonSymlinkLeaf validates that targetPath resides within baseDir without
+// following a symlink at the final leaf component, preventing symlink targets inside the
+// library from being removed or overwritten.
+func ensureContainedNonSymlinkLeaf(baseDir, targetPath string) (string, error) {
+	if hasPathDotDotSegment(targetPath) {
+		return "", fmt.Errorf("%w: invalid sidecar destination %q", importer.ErrPathTraversal, targetPath)
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve sidecar destination %q: %w", targetPath, err)
+	}
+	resolvedParent, err := importer.EnsureContained(baseDir, filepath.Dir(absTarget))
+	if err != nil {
+		return "", err
+	}
+	leafPath := filepath.Join(resolvedParent, filepath.Base(absTarget))
+	if linfo, lerr := os.Lstat(leafPath); lerr == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: refusing symlink destination %q", importer.ErrPathTraversal, targetPath)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return "", fmt.Errorf("lstat %q: %w", leafPath, lerr)
+	}
+	return importer.EnsureContained(baseDir, leafPath)
+}
+
+func (s *Service) transferSidecarSafely(
+	ctx context.Context,
+	sidecarSrc string,
+	sidecarDest string,
+	matchedRoot string,
+	sidecarMode importer.TransferMode,
+	recycleBinPath string,
+	expectedDigest string,
+) error {
+	return s.transferSidecarWithHooks(ctx, sidecarSrc, sidecarDest, matchedRoot, sidecarMode, recycleBinPath, expectedDigest, importer.TransferHooks{})
+}
+
+func (s *Service) transferSidecarWithHooks(
+	ctx context.Context,
+	sidecarSrc string,
+	sidecarDest string,
+	matchedRoot string,
+	sidecarMode importer.TransferMode,
+	recycleBinPath string,
+	expectedDigest string,
+	hooks importer.TransferHooks,
+) error {
+	srcIdentity, err := captureSidecarFileIdentity(sidecarSrc)
+	if err != nil {
+		return err
+	}
+
+	verifyDigest := func(path string) error {
+		if expectedDigest == "" {
+			return nil
+		}
+		digest, err := regularSidecarSHA256(path)
+		if err != nil {
+			return err
+		}
+		if digest != expectedDigest {
+			return fmt.Errorf("pending subtitle %q no longer matches its saved digest", path)
+		}
+		return nil
+	}
+	if err := verifyDigest(sidecarSrc); err != nil {
+		return err
+	}
+
+	linfo, lerr := os.Lstat(sidecarDest)
+	if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+		return fmt.Errorf("stat existing sidecar %q: %w", sidecarDest, lerr)
+	}
+	if lerr == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing symlink destination %q", importer.ErrPathTraversal, sidecarDest)
+		}
+		if !linfo.Mode().IsRegular() {
+			return fmt.Errorf("replace existing sidecar %q: destination is not a regular file", sidecarDest)
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(sidecarDest), 0o750); err != nil {
+		return fmt.Errorf("create sidecar directory for %q: %w", sidecarDest, err)
+	}
+
+	// Reconcile any outstanding backup left by an interrupted prior sidecar replacement:
+	// - If sidecarDest is missing, restore backupPath so the existing subtitle is recovered and
+	//   safely replaced/recycled rather than lost.
+	// - If sidecarDest already exists (validated above as a regular file), dispose of the leftover
+	//   backup via the recycle bin (or remove it with error checking) before creating a new backup.
+	backupPath := sidecarSuffixedPath(sidecarDest, importer.BackupFileSuffix)
+	if binfo, berr := os.Lstat(backupPath); berr == nil {
+		if binfo.Mode()&os.ModeSymlink != 0 || !binfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: refusing non-regular sidecar backup %q", importer.ErrPathTraversal, backupPath)
+		}
+		if errors.Is(lerr, os.ErrNotExist) {
+			if rerr := os.Rename(backupPath, sidecarDest); rerr != nil {
+				return fmt.Errorf("recover outstanding sidecar backup %q -> %q: %w", backupPath, sidecarDest, rerr)
+			}
+			linfo, lerr = os.Lstat(sidecarDest)
+			if lerr != nil {
+				return fmt.Errorf("stat recovered sidecar %q: %w", sidecarDest, lerr)
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+				return fmt.Errorf("replace existing sidecar %q: destination is not a regular file", sidecarDest)
+			}
+		} else {
+			if strings.TrimSpace(recycleBinPath) != "" {
+				if rerr := moveSidecarBackupToRecycleBin(ctx, backupPath, sidecarDest, matchedRoot, recycleBinPath, hooks); rerr != nil {
+					return fmt.Errorf("dispose outstanding sidecar backup %q: %w", backupPath, rerr)
+				}
+			} else if rmErr := os.Remove(backupPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove outstanding sidecar backup %q: %w", backupPath, rmErr)
+			}
+		}
+	} else if !errors.Is(berr, os.ErrNotExist) {
+		return fmt.Errorf("stat outstanding sidecar backup %q: %w", backupPath, berr)
+	}
+
+	sameSidecar, err := importer.SameFile(sidecarSrc, sidecarDest)
+	if err != nil {
+		return err
+	}
+	if sameSidecar {
+		return nil
+	}
+
+	if lerr == nil {
+		// Staged replacement: transfer to a temporary path first so any copy/cancellation failure
+		// leaves the existing subtitle intact, then swap and recycle/remove the old backup.
+		stagePath := sidecarSuffixedPath(sidecarDest, importer.TempFileSuffix)
+		if sinfo, serr := os.Lstat(stagePath); serr == nil {
+			if sinfo.Mode()&os.ModeSymlink != 0 || !sinfo.Mode().IsRegular() {
+				return fmt.Errorf("%w: refusing non-regular sidecar stage file %q", importer.ErrPathTraversal, stagePath)
+			}
+			if rmErr := os.Remove(stagePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove stale sidecar stage file %q: %w", stagePath, rmErr)
+			}
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return fmt.Errorf("stat stale sidecar stage file %q: %w", stagePath, serr)
+		}
+		stageMode := sidecarMode
+		if stageMode == importer.TransferModeMove {
+			// Stage as a copy so sidecarSrc stays intact until promotion succeeds.
+			stageMode = importer.TransferModeCopy
+		}
+		if _, terr := importer.TransferFile(ctx, sidecarSrc, stagePath, stageMode, hooks); terr != nil {
+			_ = os.Remove(stagePath)
+			return fmt.Errorf("stage replacement sidecar %q: %w", sidecarSrc, terr)
+		}
+
+		if err := verifyDigest(stagePath); err != nil {
+			_ = os.Remove(stagePath)
+			return err
+		}
+
+		if berr := os.Rename(sidecarDest, backupPath); berr != nil {
+			_ = os.Remove(stagePath)
+			return fmt.Errorf("backup existing sidecar %q: %w", sidecarDest, berr)
+		}
+		if perr := os.Rename(stagePath, sidecarDest); perr != nil {
+			_ = os.Remove(stagePath)
+			if rerr := os.Rename(backupPath, sidecarDest); rerr != nil {
+				return errors.Join(
+					fmt.Errorf("promote staged sidecar %q: %w", sidecarDest, perr),
+					fmt.Errorf("restore backup sidecar %q: %w", sidecarDest, rerr),
+				)
+			}
+			return fmt.Errorf("promote staged sidecar %q: %w", sidecarDest, perr)
+		}
+
+		if strings.TrimSpace(recycleBinPath) != "" {
+			if rerr := moveSidecarBackupToRecycleBin(ctx, backupPath, sidecarDest, matchedRoot, recycleBinPath, hooks); rerr != nil {
+				return rerr
+			}
+		} else if rmErr := os.Remove(backupPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return fmt.Errorf("remove replaced sidecar backup %q: %w", backupPath, rmErr)
+		}
+
+		if sidecarMode == importer.TransferModeMove {
+			if rmErr := removeMovedSidecarSourceIfVerified(sidecarSrc, sidecarDest, srcIdentity); rmErr != nil {
+				return rmErr
+			}
+		}
+		return nil
+	}
+
+	sidecarRes, err := importer.TransferFile(ctx, sidecarSrc, sidecarDest, sidecarMode, hooks)
+	if err != nil {
+		return fmt.Errorf("transfer sidecar %q: %w", sidecarSrc, err)
+	}
+	if sidecarMode == importer.TransferModeMove && sidecarRes.FallbackCopied {
+		if rmErr := removeMovedSidecarSourceIfVerified(sidecarSrc, sidecarDest, srcIdentity); rmErr != nil {
+			return rmErr
+		}
+	}
+	return nil
+}
+
+func moveSidecarBackupToRecycleBin(
+	ctx context.Context,
+	backupPath string,
+	logicalOrigPath string,
+	rootFolder string,
+	recycleBinDir string,
+	hooks importer.TransferHooks,
+) error {
+	backupID, idErr := captureSidecarFileIdentity(backupPath)
+	if idErr != nil {
+		return fmt.Errorf("inspect sidecar backup %q before recycle: %w", backupPath, idErr)
+	}
+	if err := os.MkdirAll(recycleBinDir, 0o750); err != nil {
+		return fmt.Errorf("create recycle bin dir %q: %w", recycleBinDir, err)
+	}
+	realRoot, err := filepath.EvalSymlinks(rootFolder)
+	if err != nil {
+		return fmt.Errorf("resolve recycle root %q: %w", rootFolder, err)
+	}
+	rel, err := filepath.Rel(filepath.Clean(realRoot), filepath.Clean(logicalOrigPath))
+	if err != nil {
+		return fmt.Errorf("compute recycle bin relative path: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: %q is outside %q", importer.ErrPathOutsideAllowedRoot, logicalOrigPath, realRoot)
+	}
+	rawRecycleDest := filepath.Join(recycleBinDir, rel)
+	recycleDest, err := importer.EnsureContained(recycleBinDir, rawRecycleDest)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(recycleDest), 0o750); err != nil {
+		return fmt.Errorf("create recycle bin subdir: %w", err)
+	}
+	if _, serr := os.Lstat(recycleDest); serr == nil {
+		ext := filepath.Ext(recycleDest)
+		stem := strings.TrimSuffix(recycleDest, ext)
+		suffix := fmt.Sprintf(".%d%s", time.Now().UTC().UnixNano(), ext)
+		recycleDest = sidecarSuffixedPath(stem, suffix)
+	}
+	transferRes, err := importer.TransferFile(ctx, backupPath, recycleDest, importer.TransferModeMove, hooks)
+	if err != nil {
+		return fmt.Errorf("move %q to recycle bin: %w", backupPath, err)
+	}
+	if transferRes.FallbackCopied {
+		if err := removeMovedSidecarSourceIfVerified(backupPath, recycleDest, backupID); err != nil {
+			if errors.Is(err, errSidecarSourceIdentityChanged) || errors.Is(err, errSidecarSourceNotRegular) {
+				// Preserve the recycled copy when the source changed during transfer so the
+				// original subtitle bytes are never discarded.
+				return fmt.Errorf("remove %q after cross-device recycle copy: %w", backupPath, err)
+			}
+			if rbErr := os.Remove(recycleDest); rbErr != nil && !os.IsNotExist(rbErr) {
+				return errors.Join(
+					fmt.Errorf("remove %q after cross-device recycle copy: %w", backupPath, err),
+					fmt.Errorf("rollback recycle copy %q: %w", recycleDest, rbErr),
+				)
+			}
+			return fmt.Errorf("remove %q after cross-device recycle copy: %w", backupPath, err)
+		}
+	}
+	return nil
+}
+
+func matchSourceVideoForImportedEpisode(
+	resolvedSource string,
+	sourceIsDir bool,
+	sourceVideos []string,
+	impFile importer.ImportedEpisodeFile,
+) string {
+	for _, vid := range sourceVideos {
+		if parsed := parser.ParseEpisodePath(vid); parsed != nil && hasParsedTVEpisodeTarget(parsed) {
+			if sameTVEpisodeNumberSet(parsed, impFile.Episodes) {
+				return vid
+			}
+		}
+	}
+	if len(sourceVideos) == 1 {
+		return sourceVideos[0]
+	}
+	if orig := strings.TrimSpace(impFile.EpisodeFile.OriginalFilePath); orig != "" {
+		if sourceIsDir {
+			return filepath.Join(resolvedSource, filepath.FromSlash(orig))
+		}
+		return filepath.Join(filepath.Dir(resolvedSource), filepath.Base(filepath.FromSlash(orig)))
+	}
+	if !sourceIsDir {
+		return resolvedSource
+	}
+	return ""
+}
+
+func tvSidecarHasStemPrefix(fileName, vidStem string) bool {
+	ext := filepath.Ext(fileName)
+	base := strings.TrimSuffix(fileName, ext)
+	_, ok := importer.TrimCaseFoldStemPrefix(base, vidStem)
+	return ok
+}
+
+func hasParsedTVEpisodeTarget(info *domain.ParsedEpisodeInfo) bool {
+	if info == nil {
+		return false
+	}
+	return len(info.EpisodeNumbers) > 0 ||
+		len(info.AbsoluteEpisodeNumbers) > 0 ||
+		strings.TrimSpace(info.AirDate) != ""
+}
+
+func sameTVEpisodeNumberSet(parsed *domain.ParsedEpisodeInfo, matched []domain.Episode) bool {
+	if parsed == nil || len(matched) == 0 {
+		return false
+	}
+	if strings.TrimSpace(parsed.AirDate) != "" {
+		return matched[0].AirDate == strings.TrimSpace(parsed.AirDate)
+	}
+	if len(parsed.EpisodeNumbers) > 0 {
+		if len(parsed.EpisodeNumbers) != len(matched) {
+			return false
+		}
+		epSet := make(map[int]struct{}, len(parsed.EpisodeNumbers))
+		for _, n := range parsed.EpisodeNumbers {
+			epSet[n] = struct{}{}
+		}
+		for _, ep := range matched {
+			if ep.SeasonNumber != parsed.SeasonNumber {
+				return false
+			}
+			if _, ok := epSet[ep.EpisodeNumber]; !ok {
+				return false
+			}
+		}
+		return true
+	}
+	if len(parsed.AbsoluteEpisodeNumbers) > 0 {
+		if len(parsed.AbsoluteEpisodeNumbers) != len(matched) {
+			return false
+		}
+		absSet := make(map[int]struct{}, len(parsed.AbsoluteEpisodeNumbers))
+		for _, n := range parsed.AbsoluteEpisodeNumbers {
+			absSet[n] = struct{}{}
+		}
+		for _, ep := range matched {
+			if ep.AbsoluteEpisodeNumber == nil {
+				return false
+			}
+			if _, ok := absSet[*ep.AbsoluteEpisodeNumber]; !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func extractTVSidecarLanguageSuffix(stem string) string {
+	parts := strings.Split(stem, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	var suffixParts []string
+	for i := len(parts) - 1; i >= 1; i-- {
+		tok := strings.ToLower(parts[i])
+		if isTVSubtitleTagToken(tok) {
+			suffixParts = append([]string{parts[i]}, suffixParts...)
+			continue
+		}
+		break
+	}
+	if len(suffixParts) == 0 {
+		return ""
+	}
+	return "." + strings.Join(suffixParts, ".")
+}
+
+func isTVSubtitleTagToken(tok string) bool {
+	switch tok {
+	case "en", "eng", "english", "es", "spa", "fr", "fre", "fra", "de", "ger", "deu",
+		"it", "ita", "ja", "jpn", "ko", "kor", "zh", "chi", "zho", "pt", "por", "ru", "rus",
+		"nl", "dut", "nld", "sv", "swe", "no", "nor", "da", "dan", "fi", "fin", "pl", "pol",
+		"forced", "sdh", "cc", "hi", "default":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Service) reconcileTrackedTVDownload(
@@ -1601,17 +3968,24 @@ func (s *Service) linkTrackedTVMetadata(
 		*epIDs = append(*epIDs, id)
 	}
 
+	hasGrabbedEpIDs := false
 	for _, ev := range dlHistory {
 		if ev.SeriesID != nil && *ev.SeriesID > 0 && *seriesID == 0 {
 			*seriesID = *ev.SeriesID
 		}
 		if ev.EpisodeID != nil && *ev.EpisodeID > 0 {
 			addEpID(*ev.EpisodeID)
+			if ev.EventType == domain.HistoryEventGrabbed {
+				hasGrabbedEpIDs = true
+			}
 		}
 		if rawIDs := ev.Data["episodeIds"]; rawIDs != "" {
 			if decoded, err := decodeInt64Slice(rawIDs); err == nil {
 				for _, id := range decoded {
 					addEpID(id)
+					if ev.EventType == domain.HistoryEventGrabbed && id > 0 {
+						hasGrabbedEpIDs = true
+					}
 				}
 			}
 		}
@@ -1629,11 +4003,11 @@ func (s *Service) linkTrackedTVMetadata(
 			*seriesID = ser.ID
 		}
 	}
-	if *seriesID > 0 && len(*epIDs) == 0 {
+	if *seriesID > 0 && !hasGrabbedEpIDs {
 		if ser, ok := tvState.seriesByID[*seriesID]; ok {
 			parsedRes := parseEpisodeOrSeasonTitle(item.Title)
 			if parsedRes != nil && parsedRes.Episode != nil {
-				matched := matchParsedEpisodes(ser, tvState.episodesBySeries[ser.ID], parsedRes.Episode, parsedRes.SeasonNumbers)
+				matched := decision.MatchParsedEpisodes(ser, tvState.episodesBySeries[ser.ID], parsedRes.Episode, parsedRes.SeasonNumbers)
 				for _, ep := range matched {
 					addEpID(ep.ID)
 				}
@@ -1712,12 +4086,16 @@ func (s *Service) handleFailedTVDownload(
 	if err != nil {
 		return failedTVRetryTarget{}, fmt.Errorf("marshal failed TV episode IDs: %w", err)
 	}
-	dataJSON, err := json.Marshal(map[string]string{
+	dataMap := map[string]string{
 		"message":        failMsg,
 		"downloadClient": clientCfg.Name,
 		"indexer":        meta.indexerName,
 		"episodeIds":     string(epIDsJSON),
-	})
+	}
+	if clientCfg.ID > 0 {
+		dataMap["downloadClientId"] = strconv.FormatInt(clientCfg.ID, 10)
+	}
+	dataJSON, err := json.Marshal(dataMap)
 	if err != nil {
 		return failedTVRetryTarget{}, fmt.Errorf("marshal failed TV history data: %w", err)
 	}
@@ -1784,7 +4162,23 @@ func (s *Service) handleFailedTVDownload(
 		return failedTVRetryTarget{}, err
 	}
 
-	if clientCfg.RemoveFailedDownloads {
+	keepForCleanup := false
+	if clientCfg.RemoveFailedDownloads && seriesID > 0 {
+		// Pending subtitles or importer cleanup may still read this download's files.
+		pendingSidecars, perr := s.loadTVPendingSidecars(ctx, clientCfg.ID, seriesID, item.DownloadID)
+		if perr != nil {
+			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, perr
+		}
+		pendingCleanup, perr := importer.SeriesCleanupPending(ctx, s.store, seriesID)
+		if perr != nil {
+			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, perr
+		}
+		keepForCleanup = len(pendingSidecars) > 0 || pendingCleanup
+		if keepForCleanup {
+			td.Warn("Download kept in client", "subtitle or import cleanup for this series is still pending")
+		}
+	}
+	if clientCfg.RemoveFailedDownloads && !keepForCleanup {
 		if rerr := client.RemoveItem(ctx, item.DownloadID, true); rerr != nil && !errors.Is(rerr, download.ErrReadOnly) {
 			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, fmt.Errorf("remove failed TV download %q from %q: %w", item.DownloadID, clientCfg.Name, rerr)
 		}
@@ -1991,7 +4385,15 @@ func (s *Service) buildTVEvalContext(st tvDecisionState, criteria *decision.Epis
 	ctx.SeriesList = st.series
 	ctx.EpisodesBySeries = st.episodesBySeries
 	ctx.EpisodesByFileID = st.episodesByFileID
-	ctx.EnableCompletedDownloadHandling = st.settings.mediaManagement.EnableCompletedDownloadHandling
+	ctx.PropersAndRepacksMode = st.settings.tvMediaManagement.downloadPropersAndRepacks
+	ctx.SeasonPackUpgrade = st.settings.tvMediaManagement.seasonPackUpgrade
+	ctx.SeasonPackUpgradeThreshold = st.settings.tvMediaManagement.seasonPackUpgradeThreshold
+	ctx.AutoUnmonitorPreviouslyDownloadedEps = st.settings.tvMediaManagement.autoUnmonitorPreviouslyDownloadedEps
+	ctx.SkipFreeSpaceCheck = st.settings.tvMediaManagement.skipFreeSpaceCheckWhenGrabbing
+	if st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting >= 0 {
+		ctx.MinimumFreeSpaceBytes = st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting * 1024 * 1024
+	}
+	ctx.EnableCompletedDownloadHandling = st.settings.tvMediaManagement.enableCompletedDownloadHandling
 	ctx.SearchCriteria = criteria
 	ctx.Now = s.nowFn().UTC()
 
@@ -2003,6 +4405,33 @@ func (s *Service) buildTVEvalContext(st tvDecisionState, criteria *decision.Epis
 		ctx.SeasonEpisodes = bySeason
 	}
 	return ctx
+}
+
+type cachedFreeSpaceResult struct {
+	avail int64
+	err   error
+}
+
+func (s *Service) availableSpaceForSeriesCached(series domain.Series, cache map[string]cachedFreeSpaceResult) (int64, error) {
+	targetPath := strings.TrimSpace(series.Path)
+	if targetPath == "" {
+		targetPath = strings.TrimSpace(series.RootFolderPath)
+	}
+	if targetPath == "" {
+		return 0, fmt.Errorf("measure available disk space for series %q: destination path is empty", series.Title)
+	}
+	key := filepath.Clean(targetPath)
+	if cache != nil {
+		if cached, ok := cache[key]; ok {
+			return cached.avail, cached.err
+		}
+	}
+	avail, err := s.measureAvailableSpaceForPath(key)
+	res := cachedFreeSpaceResult{avail: avail, err: err}
+	if cache != nil {
+		cache[key] = res
+	}
+	return res.avail, res.err
 }
 
 func (s *Service) loadAllSeries(ctx context.Context) (map[int64]domain.Series, []domain.Series, error) {
@@ -2078,6 +4507,57 @@ func (s *Service) loadAllSeries(ctx context.Context) (map[int64]domain.Series, [
 		}
 		if tags := tagsBySeries[row.ID]; len(tags) > 0 {
 			ser.Tags = tags
+		}
+		list = append(list, ser)
+		byID[ser.ID] = ser
+	}
+	return byID, list, nil
+}
+
+func (s *Service) loadSeriesForTitleMatching(ctx context.Context) (map[int64]domain.Series, []domain.Series, error) {
+	q := s.store.ReadQueries()
+	rows, err := q.ListSeries(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list series: %w", err)
+	}
+	if len(rows) == 0 {
+		return map[int64]domain.Series{}, []domain.Series{}, nil
+	}
+
+	altRows, err := q.ListAllSeriesAltTitles(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list series alt titles: %w", err)
+	}
+	altsBySeries := make(map[int64][]domain.SeriesAltTitle)
+	for _, at := range altRows {
+		var seasonNum, sceneSeasonNum *int
+		if at.SeasonNumber.Valid {
+			v := int(at.SeasonNumber.Int64)
+			seasonNum = &v
+		}
+		if at.SceneSeasonNumber.Valid {
+			v := int(at.SceneSeasonNumber.Int64)
+			sceneSeasonNum = &v
+		}
+		altsBySeries[at.SeriesID] = append(altsBySeries[at.SeriesID], domain.SeriesAltTitle{
+			ID:                at.ID,
+			SeriesID:          at.SeriesID,
+			Title:             at.Title,
+			CleanTitle:        at.CleanTitle,
+			SeasonNumber:      seasonNum,
+			SceneSeasonNumber: sceneSeasonNum,
+		})
+	}
+
+	list := make([]domain.Series, 0, len(rows))
+	byID := make(map[int64]domain.Series, len(rows))
+	for _, row := range rows {
+		ser, cerr := seriesFromSQLC(row)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
+		if alts := altsBySeries[row.ID]; len(alts) > 0 {
+			ser.AlternateTitles = alts
 		}
 		list = append(list, ser)
 		byID[ser.ID] = ser
@@ -2294,13 +4774,7 @@ func matchReleaseToLibrarySeries(parsed *parser.EpisodeParseResult, release doma
 
 	if matchedSeries == nil && parsed != nil && parsed.Episode != nil {
 		cleanParsed := parser.CleanSeriesTitle(parsed.Episode.SeriesTitle)
-		var matches []domain.Series
-		for i := range candidates {
-			s := candidates[i]
-			if seriesMatchesCleanTitle(s, cleanParsed) {
-				matches = append(matches, s)
-			}
-		}
+		matches := decision.MatchSeriesCandidatesByCleanTitle(candidates, cleanParsed)
 		if len(matches) == 1 {
 			s := matches[0]
 			matchedSeries = &s
@@ -2315,7 +4789,7 @@ func matchReleaseToLibrarySeries(parsed *parser.EpisodeParseResult, release doma
 	}
 
 	remote.Series = matchedSeries
-	remote.Episodes = matchParsedEpisodes(*matchedSeries, ctx.EpisodesBySeries[matchedSeries.ID], parsed.Episode, parsed.SeasonNumbers)
+	remote.Episodes = decision.MatchParsedEpisodes(*matchedSeries, ctx.EpisodesBySeries[matchedSeries.ID], parsed.Episode, parsed.SeasonNumbers)
 	return remote, nil
 }
 
@@ -2342,7 +4816,7 @@ func mapParsedReleaseToRemoteEpisode(pr indexer.ParsedRelease, ctx decision.Epis
 		remote.ParsedEpisodeInfo = parsed.Episode
 		remote.SeasonNumbers = parsed.SeasonNumbers
 		remote.Series = matchedSeries
-		remote.Episodes = matchParsedEpisodes(*matchedSeries, ctx.EpisodesBySeries[matchedSeries.ID], parsed.Episode, parsed.SeasonNumbers)
+		remote.Episodes = decision.MatchParsedEpisodes(*matchedSeries, ctx.EpisodesBySeries[matchedSeries.ID], parsed.Episode, parsed.SeasonNumbers)
 	} else {
 		var err error
 		remote, err = matchReleaseToLibrarySeries(parsed, pr.Release, ctx)
@@ -2375,31 +4849,7 @@ func mapParsedReleaseToRemoteEpisode(pr indexer.ParsedRelease, ctx decision.Epis
 	return remote, true
 }
 
-func seriesMatchesCleanTitle(s domain.Series, cleanParsed string) bool {
-	if cleanParsed == "" {
-		return false
-	}
-	if parser.CleanSeriesTitle(s.Title) == cleanParsed {
-		return true
-	}
-	if s.CleanTitle != "" && s.CleanTitle == cleanParsed {
-		return true
-	}
-	if s.OriginalTitle != "" && parser.CleanSeriesTitle(s.OriginalTitle) == cleanParsed {
-		return true
-	}
-	for _, at := range s.AlternateTitles {
-		if at.CleanTitle != "" && at.CleanTitle == cleanParsed {
-			return true
-		}
-		if at.Title != "" && parser.CleanSeriesTitle(at.Title) == cleanParsed {
-			return true
-		}
-	}
-	return false
-}
-
-func matchTitleToSeries(title string, seriesList []domain.Series) *domain.Series {
+func matchTitleToSeriesCandidates(title string, seriesList []domain.Series) []domain.Series {
 	if strings.TrimSpace(title) == "" || len(seriesList) == 0 {
 		return nil
 	}
@@ -2408,80 +4858,16 @@ func matchTitleToSeries(title string, seriesList []domain.Series) *domain.Series
 		return nil
 	}
 	cleanParsed := parser.CleanSeriesTitle(parsed.Episode.SeriesTitle)
-	for i := range seriesList {
-		if seriesMatchesCleanTitle(seriesList[i], cleanParsed) {
-			s := seriesList[i]
-			return &s
-		}
-	}
-	return nil
+	return decision.MatchSeriesCandidatesByCleanTitle(seriesList, cleanParsed)
 }
 
-func matchParsedEpisodes(series domain.Series, episodes []domain.Episode, parsed *domain.ParsedEpisodeInfo, seasonNumbers []int) []domain.Episode {
-	if parsed == nil || len(episodes) == 0 {
+func matchTitleToSeries(title string, seriesList []domain.Series) *domain.Series {
+	matches := matchTitleToSeriesCandidates(title, seriesList)
+	if len(matches) != 1 {
 		return nil
 	}
-
-	var matched []domain.Episode
-	seen := make(map[int64]struct{})
-	add := func(ep domain.Episode) {
-		if _, ok := seen[ep.ID]; ok {
-			return
-		}
-		seen[ep.ID] = struct{}{}
-		matched = append(matched, ep)
-	}
-
-	if parsed.FullSeason {
-		for _, ep := range episodes {
-			if slices.Contains(seasonNumbers, ep.SeasonNumber) || ep.SeasonNumber == parsed.SeasonNumber {
-				add(ep)
-			}
-		}
-		return matched
-	}
-
-	if (series.SeriesType == domain.SeriesTypeDaily || parsed.IsDaily) && strings.TrimSpace(parsed.AirDate) != "" {
-		targetDate := strings.TrimSpace(parsed.AirDate)
-		for _, ep := range episodes {
-			if strings.TrimSpace(ep.AirDate) == targetDate {
-				add(ep)
-			}
-		}
-		if len(matched) > 0 {
-			return matched
-		}
-	}
-
-	if (series.SeriesType == domain.SeriesTypeAnime || (parsed.IsAbsoluteNumbering && len(parsed.EpisodeNumbers) == 0)) && len(parsed.AbsoluteEpisodeNumbers) > 0 {
-		for _, ep := range episodes {
-			if ep.AbsoluteEpisodeNumber != nil && slices.Contains(parsed.AbsoluteEpisodeNumbers, *ep.AbsoluteEpisodeNumber) {
-				add(ep)
-				continue
-			}
-			if series.UseSceneNumbering && ep.SceneAbsoluteEpisodeNumber != nil && slices.Contains(parsed.AbsoluteEpisodeNumbers, *ep.SceneAbsoluteEpisodeNumber) {
-				add(ep)
-			}
-		}
-		if len(matched) > 0 {
-			return matched
-		}
-	}
-
-	if len(parsed.EpisodeNumbers) > 0 {
-		for _, ep := range episodes {
-			if ep.SeasonNumber == parsed.SeasonNumber && slices.Contains(parsed.EpisodeNumbers, ep.EpisodeNumber) {
-				add(ep)
-				continue
-			}
-			if series.UseSceneNumbering && ep.SceneSeasonNumber != nil && ep.SceneEpisodeNumber != nil &&
-				*ep.SceneSeasonNumber == parsed.SeasonNumber && slices.Contains(parsed.EpisodeNumbers, *ep.SceneEpisodeNumber) {
-				add(ep)
-			}
-		}
-	}
-
-	return matched
+	cp := matches[0]
+	return &cp
 }
 
 func seriesFromSQLC(row sqlc.Series) (domain.Series, error) {

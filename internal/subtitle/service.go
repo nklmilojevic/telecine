@@ -61,6 +61,10 @@ func pageOffset(page, pageSize int) (int64, bool) {
 // EventPublisher optionally broadcasts real-time SSE notifications when subtitles change.
 type EventPublisher func(eventType string, payload any)
 
+// MovieLocker acquires a per-movie lock (such as library.Service.LockMovie) so sidecar
+// writes and deletes serialize with concurrent movie directory relocations.
+type MovieLocker func(ctx context.Context, movieID int64) (func(), error)
+
 // Service orchestrates subtitle profiles, providers, scanning, searching, downloading, and history.
 type cachedProvider struct {
 	settingsJSON string
@@ -79,6 +83,7 @@ type Service struct {
 	publish    EventPublisher
 
 	mu          sync.Mutex
+	movieLocker MovieLocker
 	cacheEpoch  uint64
 	providers   map[ProviderKind]cachedProvider
 	wantedEpoch uint64
@@ -101,6 +106,34 @@ func NewService(st *store.Store, httpClient *http.Client, logger *slog.Logger, p
 		providers:   make(map[ProviderKind]cachedProvider),
 		wantedCache: make(map[string]cachedWanted),
 	}
+}
+
+// SetMovieLocker configures an optional per-movie lock callback so subtitle sidecar
+// mutations serialize with concurrent movie directory relocations.
+func (s *Service) SetMovieLocker(locker MovieLocker) {
+	s.mu.Lock()
+	s.movieLocker = locker
+	s.mu.Unlock()
+}
+
+// MovieLocker returns the currently configured per-movie lock callback, if any.
+func (s *Service) MovieLocker() MovieLocker {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.movieLocker
+}
+
+func (s *Service) lockMovie(ctx context.Context, movieID int64) (func(), error) {
+	if movieID <= 0 {
+		return func() {}, nil
+	}
+	s.mu.Lock()
+	locker := s.movieLocker
+	s.mu.Unlock()
+	if locker == nil {
+		return func() {}, nil
+	}
+	return locker(ctx, movieID)
 }
 
 // ResetProviderCache clears cached provider clients and wanted snapshots so newly migrated
@@ -742,7 +775,7 @@ func (s *Service) ListWanted(ctx context.Context, mediaTypeFilter string) ([]Wan
 
 // SearchMovie queries enabled movie-capable providers for subtitle candidates for movieID.
 func (s *Service) SearchMovie(ctx context.Context, movieID int64, langFilter string) ([]Candidate, error) {
-	target, profile, err := s.buildMovieTarget(ctx, movieID)
+	target, profile, _, err := s.buildMovieTarget(ctx, movieID)
 	if err != nil {
 		return nil, err
 	}
@@ -762,7 +795,7 @@ func (s *Service) SearchEpisode(ctx context.Context, episodeID int64, langFilter
 
 // DownloadForMovie downloads cand, post-processes it, writes the sidecar next to the movie file, and logs history.
 func (s *Service) DownloadForMovie(ctx context.Context, movieID int64, cand Candidate) (DiskSubtitle, error) {
-	target, profile, err := s.buildMovieTarget(ctx, movieID)
+	target, profile, _, err := s.buildMovieTarget(ctx, movieID)
 	if err != nil {
 		return DiskSubtitle{}, err
 	}
@@ -780,7 +813,7 @@ func (s *Service) DownloadForEpisode(ctx context.Context, episodeID int64, cand 
 
 // AutoSearchMovie searches and downloads the best candidate meeting MinScoreMovie for each missing language.
 func (s *Service) AutoSearchMovie(ctx context.Context, movieID int64) (AutoSearchResult, error) {
-	target, profile, err := s.buildMovieTarget(ctx, movieID)
+	target, profile, _, err := s.buildMovieTarget(ctx, movieID)
 	if err != nil {
 		return AutoSearchResult{}, err
 	}
@@ -840,13 +873,20 @@ func (s *Service) ScanWantedAndDownload(ctx context.Context) (ScanWantedSummary,
 
 // DeleteMovieSubtitle safely removes an adjacent sidecar subtitle file and records history.
 func (s *Service) DeleteMovieSubtitle(ctx context.Context, movieID int64, subPath string) error {
-	target, _, err := s.buildMovieTarget(ctx, movieID)
+	unlock, err := s.lockMovie(ctx, movieID)
 	if err != nil {
 		return err
 	}
-	if err := DeleteSidecarSafely(target.VideoPath, subPath); err != nil {
+	target, _, _, err := s.buildMovieTarget(ctx, movieID)
+	if err != nil {
+		unlock()
 		return err
 	}
+	if err := DeleteSidecarSafely(target.VideoPath, subPath); err != nil {
+		unlock()
+		return err
+	}
+	unlock()
 	lang, forced, hi := parseSidecarSuffixFromPath(target.VideoPath, subPath)
 	_, _ = s.store.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
 		MediaType:    string(domain.MediaTypeMovie),
@@ -1122,6 +1162,15 @@ func (s *Service) searchTarget(ctx context.Context, target SearchTarget, profile
 	return filtered, nil
 }
 
+func shouldOmitSingleLanguageSuffix(cfg Settings, profile Profile, candLang string) bool {
+	if !cfg.SingleLanguageNoSuffix || len(profile.Items) != 1 {
+		return false
+	}
+	candCode, okCand := NormalizeLanguageCode(candLang)
+	itemCode, okItem := NormalizeLanguageCode(profile.Items[0].Code2)
+	return okCand && okItem && candCode == itemCode
+}
+
 func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, profile Profile, cand Candidate, action string) (DiskSubtitle, error) {
 	if strings.TrimSpace(target.VideoPath) == "" {
 		return DiskSubtitle{}, ErrNoMediaFile
@@ -1141,7 +1190,7 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 		return DiskSubtitle{}, err
 	}
 
-	singleNoSuffix := cfg.SingleLanguageNoSuffix && len(profile.Items) == 1
+	singleNoSuffix := shouldOmitSingleLanguageSuffix(cfg, profile, cand.Language)
 	destPath, err := BuildSidecarPath(target.VideoPath, cand.Language, cand.Forced, cand.HI, singleNoSuffix)
 	if err != nil {
 		return DiskSubtitle{}, err
@@ -1151,6 +1200,24 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 	}
 	if err := ensureRegularOrMissingDestination(destPath); err != nil {
 		return DiskSubtitle{}, err
+	}
+
+	isMovie := target.MediaType == domain.MediaTypeMovie && target.MovieID > 0
+	// The size seen before the provider download; -1 when the file is absent
+	// because a movie move has staged it away. The authoritative check runs
+	// under the movie lock, after any move finishes.
+	videoSize := int64(-1)
+	if isMovie {
+		info, err := os.Stat(target.VideoPath)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			return DiskSubtitle{}, fmt.Errorf("stat movie video: %w", err)
+		case !info.Mode().IsRegular():
+			return DiskSubtitle{}, ErrNoMediaFile
+		default:
+			videoSize = info.Size()
+		}
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1164,8 +1231,57 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 	}
 
 	processed := PostProcess(raw, cfg)
-	if err := WriteSidecarAtomic(destPath, processed); err != nil {
-		return DiskSubtitle{}, err
+	if isMovie {
+		writeErr := func() error {
+			unlock, lerr := s.lockMovie(ctx, target.MovieID)
+			if lerr != nil {
+				return lerr
+			}
+			defer unlock()
+
+			latestTarget, latestProfile, latestSettings, berr := s.buildMovieTarget(ctx, target.MovieID)
+			if berr != nil {
+				return berr
+			}
+			info, err := os.Stat(latestTarget.VideoPath)
+			if errors.Is(err, os.ErrNotExist) {
+				return ErrNoMediaFile
+			}
+			if err != nil {
+				return fmt.Errorf("stat refreshed video: %w", err)
+			}
+			if !info.Mode().IsRegular() {
+				return ErrNoMediaFile
+			}
+			wantSize := videoSize
+			if wantSize < 0 {
+				wantSize = target.FileSize
+			}
+			if info.Size() != wantSize || (target.MovieFileID > 0 && (latestTarget.MovieFileID != target.MovieFileID || latestTarget.FileSize != target.FileSize)) {
+				return fmt.Errorf("%w: movie file changed during download", ErrStaleMediaFile)
+			}
+			target = latestTarget
+			singleNoSuffix = shouldOmitSingleLanguageSuffix(latestSettings, latestProfile, cand.Language)
+			latestDest, perr := BuildSidecarPath(target.VideoPath, cand.Language, cand.Forced, cand.HI, singleNoSuffix)
+			if perr != nil {
+				return perr
+			}
+			if oerr := validateSidecarOwnership(target.VideoPath, latestDest); oerr != nil {
+				return oerr
+			}
+			if derr := ensureRegularOrMissingDestination(latestDest); derr != nil {
+				return derr
+			}
+			destPath = latestDest
+			return WriteSidecarAtomic(destPath, processed)
+		}()
+		if writeErr != nil {
+			return DiskSubtitle{}, writeErr
+		}
+	} else {
+		if err := WriteSidecarAtomic(destPath, processed); err != nil {
+			return DiskSubtitle{}, err
+		}
 	}
 
 	code2, _ := NormalizeLanguageCode(cand.Language)
@@ -1291,30 +1407,30 @@ func (s *Service) autoSearchTarget(ctx context.Context, target SearchTarget, pro
 	return res, nil
 }
 
-func (s *Service) buildMovieTarget(ctx context.Context, movieID int64) (SearchTarget, Profile, error) {
+func (s *Service) buildMovieTarget(ctx context.Context, movieID int64) (SearchTarget, Profile, Settings, error) {
 	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return SearchTarget{}, Profile{}, ErrNotFound
+		return SearchTarget{}, Profile{}, Settings{}, ErrNotFound
 	}
 	if err != nil {
-		return SearchTarget{}, Profile{}, fmt.Errorf("load movie %d: %w", movieID, err)
+		return SearchTarget{}, Profile{}, Settings{}, fmt.Errorf("load movie %d: %w", movieID, err)
 	}
 	mf, err := s.store.ReadQueries().GetMovieFileByMovieID(ctx, movieID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return SearchTarget{}, Profile{}, ErrNoMediaFile
+		return SearchTarget{}, Profile{}, Settings{}, ErrNoMediaFile
 	}
 	if err != nil {
-		return SearchTarget{}, Profile{}, fmt.Errorf("load movie file for %d: %w", movieID, err)
+		return SearchTarget{}, Profile{}, Settings{}, fmt.Errorf("load movie file for %d: %w", movieID, err)
 	}
 	cfg, err := s.GetSettings(ctx)
 	if err != nil {
-		return SearchTarget{}, Profile{}, err
+		return SearchTarget{}, Profile{}, Settings{}, err
 	}
 	profile, _ := s.resolveEffectiveProfile(ctx, movie.SubtitleProfileID, cfg.DefaultMovieProfileID)
 
 	videoPath := resolveMediaFilePath(movie.Path, mf.Path, mf.RelativePath)
 	if videoPath == "" {
-		return SearchTarget{}, Profile{}, ErrNoMediaFile
+		return SearchTarget{}, Profile{}, Settings{}, ErrNoMediaFile
 	}
 	qm := parseQualityJSON(mf.QualityJson)
 	mi := parseMediaInfoJSON(mf.MediaInfoJson)
@@ -1322,6 +1438,7 @@ func (s *Service) buildMovieTarget(ctx context.Context, movieID int64) (SearchTa
 	target := SearchTarget{
 		MediaType:    domain.MediaTypeMovie,
 		MovieID:      movie.ID,
+		MovieFileID:  mf.ID,
 		Title:        movie.Title,
 		Year:         int(movie.Year),
 		IMDbID:       movie.ImdbID,
@@ -1342,7 +1459,7 @@ func (s *Service) buildMovieTarget(ctx context.Context, movieID int64) (SearchTa
 			target.Resolution = mi.Resolution
 		}
 	}
-	return target, profile, nil
+	return target, profile, cfg, nil
 }
 
 func (s *Service) buildEpisodeTarget(ctx context.Context, episodeID int64) (SearchTarget, Profile, error) {

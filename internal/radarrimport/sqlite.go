@@ -17,6 +17,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/sqliteuri"
 	_ "modernc.org/sqlite"
 )
 
@@ -165,12 +166,7 @@ func openReadOnlyRadarrDB(dbPath string) (*sql.DB, error) {
 	q := url.Values{}
 	q.Set("mode", "ro")
 	q.Set("immutable", "1")
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
-		RawQuery: q.Encode(),
-	}
-	db, err := sql.Open("sqlite", u.String())
+	db, err := sql.Open("sqlite", sqliteuri.File(absPath, q))
 	if err != nil {
 		return nil, fmt.Errorf("open radarr.db read-only: %w", err)
 	}

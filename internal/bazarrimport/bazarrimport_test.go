@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
@@ -214,12 +216,13 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	// Pre-configure custom baseUrl overrides and an existing OpenSubtitles API key to verify preservation!
+	// Preserve endpoint overrides, but import fresh OpenSubtitles credentials only at the standard endpoint.
 	subSvc := subtitle.NewService(st, nil, nil, nil)
 	osInit, _ := json.Marshal(subtitle.OpenSubtitlesSettings{
-		BaseURL: "https://custom-os.example/api/v1",
-		APIKey:  "existing-os-key",
-		UseHash: true,
+		BaseURL:  "https://API.OPENSUBTITLES.COM:443/api/v1/",
+		APIKey:   "existing-os-key",
+		Username: "alice",
+		UseHash:  true,
 	})
 	gdInit, _ := json.Marshal(subtitle.GestdownSettings{BaseURL: "https://custom-gd.example"})
 	tvInit, _ := json.Marshal(subtitle.TVSubtitlesSettings{BaseURL: "https://custom-tv.example"})
@@ -326,8 +329,10 @@ func TestImportFromBackupZipAndIdempotency(t *testing.T) {
 	for _, p := range provs {
 		switch p.Kind {
 		case string(subtitle.ProviderKindOpenSubtitles):
-			if !strings.Contains(p.SettingsJson, "https://custom-os.example/api/v1") || !strings.Contains(p.SettingsJson, "existing-os-key") {
-				t.Fatalf("opensubtitles baseUrl/apiKey not preserved: %s", p.SettingsJson)
+			var settings subtitle.OpenSubtitlesSettings
+			if err := json.Unmarshal([]byte(p.SettingsJson), &settings); err != nil || settings.BaseURL != "https://API.OPENSUBTITLES.COM:443/api/v1/" ||
+				settings.APIKey != "existing-os-key" || settings.Password != "secret-password" {
+				t.Fatalf("OpenSubtitles settings were not reconciled at the standard endpoint, err=%v", err)
 			}
 		case string(subtitle.ProviderKindGestdown):
 			if !strings.Contains(p.SettingsJson, "https://custom-gd.example") {
@@ -813,6 +818,36 @@ func TestDryRunExistingWALTargetSnapshotAndDuplicateBlocklist(t *testing.T) {
 	if afterMovie.SubtitleProfileID.Valid {
 		t.Fatalf("dry-run mutated live target DB movie subtitle profile: %+v", afterMovie.SubtitleProfileID)
 	}
+
+	// Now close liveStore cleanly so the DB retains its WAL header with no -wal/-shm sidecars,
+	// and verify dry-run preview still sees the seeded movie without creating sidecars.
+	if err := liveStore.Close(); err != nil {
+		t.Fatalf("close live store: %v", err)
+	}
+	if _, err := os.Stat(targetDB + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("expected no -wal sidecar after clean close, got err=%v", err)
+	}
+	if _, err := os.Stat(targetDB + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("expected no -shm sidecar after clean close, got err=%v", err)
+	}
+
+	repClosed, err := Import(ctx, Options{
+		FromDB:   bazarrDB,
+		TargetDB: targetDB,
+		DryRun:   true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run against cleanly closed WAL target DB failed: %v", err)
+	}
+	if repClosed.Counts.MovieAssignments.Updated != 1 {
+		t.Fatalf("expected closed WAL snapshot to see seeded movie (updated=1), got %+v", repClosed.Counts.MovieAssignments)
+	}
+	if _, err := os.Stat(targetDB + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("dry-run created unexpected -wal sidecar on closed WAL target")
+	}
+	if _, err := os.Stat(targetDB + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("dry-run created unexpected -shm sidecar on closed WAL target")
+	}
 }
 
 func TestRound3CorrectnessAndBounds(t *testing.T) {
@@ -1216,6 +1251,244 @@ func TestRound4EdgeCases(t *testing.T) {
 		histRows, _ := st.ReadQueries().ListSubtitleHistory(ctx, sqlc.ListSubtitleHistoryParams{Limit: 10, Offset: 0})
 		if len(histRows) != 1 || histRows[0].CreatedAt != "2026-01-15T17:00:00Z" {
 			t.Fatalf("expected 12:00 America/New_York converted to 2026-01-15T17:00:00Z, got %+v", histRows)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestImportReturnsRedactedPartialReport(t *testing.T) {
+	ctx := context.Background()
+	backup := buildTestBazarrBackupZip(t, t.TempDir())
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if _, err := st.WriterDB().ExecContext(ctx, `DROP TABLE subtitle_providers`); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Import(ctx, Options{
+		BackupZip:   backup,
+		TargetStore: st,
+		Redactor:    config.NewRedactor(filepath.Base(backup)),
+	})
+	if err == nil || !strings.Contains(err.Error(), "list existing subtitle providers") {
+		t.Fatalf("expected import to fail after importing profiles, got %v", err)
+	}
+	if rep.Counts.LanguageProfiles.Created != 1 || rep.Source != "zip:[REDACTED]" {
+		t.Fatalf("expected scrubbed report for the imported profile, got source=%q counts=%+v", rep.Source, rep.Counts.LanguageProfiles)
+	}
+	if profiles, err := st.ReadQueries().ListSubtitleProfiles(ctx); err != nil || len(profiles) != 1 {
+		t.Fatalf("expected one persisted profile, count=%d err=%v", len(profiles), err)
+	}
+}
+
+func TestImportRedactsErrorsAndWarnings(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("redacts embedded URL userinfo and API key from transport errors", func(t *testing.T) {
+		const apiKey = "bazarr-live-secret-key-xyz"
+		const configuredSecret = "telecine-configured-secret"
+		redactor := config.NewRedactor(configuredSecret)
+
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("dial failed for %s with key %s, password %s, and config %s", req.URL.String(), apiKey, "bazpass", configuredSecret)
+			}),
+		}
+
+		_, err := Import(ctx, Options{
+			FromURL:    "http://bazuser:bazpass@127.0.0.1:6767",
+			FromAPIKey: apiKey,
+			TargetDB:   filepath.Join(t.TempDir(), "telecine.db"),
+			DryRun:     true,
+			HTTPClient: client,
+			Redactor:   redactor,
+		})
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		for _, secret := range []string{"bazuser", "bazpass", apiKey, configuredSecret} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("secret %q leaked in returned error: %v", secret, err)
+			}
+		}
+		for _, secret := range []string{apiKey, "bazpass", "bazuser:bazpass"} {
+			if redactor.RedactString(secret) != secret {
+				t.Fatal("request credential mutated the shared redactor")
+			}
+		}
+		if redactor.RedactString(configuredSecret) == configuredSecret {
+			t.Fatal("shared redactor lost its configured secret")
+		}
+	})
+
+	t.Run("preserves ErrInvalidInput while redacting secret values", func(t *testing.T) {
+		const apiKey = "invalid-input-secret-key-999"
+		redactor := config.NewRedactor()
+
+		_, err := Import(ctx, Options{
+			FromURL:        "http://127.0.0.1:6767",
+			FromAPIKey:     apiKey,
+			SourceTimezone: "Invalid/" + apiKey + "/http://u:p@host",
+			TargetDB:       filepath.Join(t.TempDir(), "telecine.db"),
+			DryRun:         true,
+			Redactor:       redactor,
+		})
+		if err == nil {
+			t.Fatal("expected ErrInvalidInput error")
+		}
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected errors.Is(err, ErrInvalidInput) == true, got %v", err)
+		}
+		for _, secret := range []string{apiKey, "u:p@"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("secret %q leaked in ErrInvalidInput error: %v", secret, err)
+			}
+		}
+	})
+
+	t.Run("redacts embedded URL userinfo including apostrophes and API key from report warnings", func(t *testing.T) {
+		const apiKey = "bazarr-warning-secret-key-777"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/system/settings":
+				_, _ = w.Write([]byte(`{"general":{"minimum_score":70}}`))
+			case "/api/system/languages/profiles":
+				_, _ = fmt.Fprintf(w, `[
+					{"profileId":1,"name":"bad-http://warnuser:warnpass@internal.local/api-%s","cutoff":null,"items":[]},
+					{"profileId":2,"name":"apos-http://aposuser:pa'ssword@internal.local/hook","cutoff":null,"items":[]}
+				]`, apiKey)
+			case "/api/movies", "/api/series":
+				_, _ = w.Write([]byte(`{"data":[],"total":0}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		rep, err := Import(ctx, Options{
+			FromURL:    srv.URL,
+			FromAPIKey: apiKey,
+			TargetDB:   filepath.Join(t.TempDir(), "telecine.db"),
+			DryRun:     true,
+			HTTPClient: srv.Client(),
+			Redactor:   config.NewRedactor(),
+		})
+		if err != nil {
+			t.Fatalf("live import failed: %v", err)
+		}
+		if len(rep.Warnings) < 2 {
+			t.Fatalf("expected warnings for skipped empty profiles, got %v", rep.Warnings)
+		}
+		joined := strings.Join(rep.Warnings, "\n")
+		for _, secret := range []string{"warnuser", "warnpass", "aposuser", "pa'ssword", apiKey} {
+			if strings.Contains(joined, secret) {
+				t.Fatalf("secret %q leaked in report.Warnings: %v", secret, rep.Warnings)
+			}
+		}
+		if !strings.Contains(joined, "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] placeholder in warnings, got %v", rep.Warnings)
+		}
+	})
+
+	t.Run("preserves cancellation and os.ErrNotExist identities during error redaction", func(t *testing.T) {
+		const apiKey = "bazarr-cancel-secret-key-42"
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("request to %s failed with key %s: %w", req.URL.String(), apiKey, req.Context().Err())
+			}),
+		}
+
+		_, err := Import(cancelCtx, Options{
+			FromURL:    "http://canceluser:cancelpass@127.0.0.1:6767",
+			FromAPIKey: apiKey,
+			TargetDB:   filepath.Join(t.TempDir(), "telecine.db"),
+			DryRun:     true,
+			HTTPClient: client,
+			Redactor:   config.NewRedactor(),
+		})
+		if err == nil {
+			t.Fatal("expected cancellation error")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected errors.Is(err, context.Canceled) == true, got %v", err)
+		}
+		for _, secret := range []string{"canceluser", "cancelpass", apiKey} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("secret %q leaked in canceled error: %v", secret, err)
+			}
+		}
+
+		const filenameSecret = "private-config-name"
+		missingYAML := filepath.Join(t.TempDir(), filenameSecret+".yaml")
+		_, notExistErr := Import(ctx, Options{
+			ConfigYAML: missingYAML,
+			TargetDB:   filepath.Join(t.TempDir(), "telecine.db"),
+			DryRun:     true,
+			Redactor:   config.NewRedactor(filenameSecret),
+		})
+		if !errors.Is(notExistErr, os.ErrNotExist) {
+			t.Fatalf("expected errors.Is(err, os.ErrNotExist) == true, got %v", notExistErr)
+		}
+		if strings.Contains(notExistErr.Error(), filenameSecret) {
+			t.Fatalf("missing config error exposed the private filename: %v", notExistErr)
+		}
+	})
+
+	t.Run("redacts skipped provider credentials in marshaled report JSON", func(t *testing.T) {
+		const apiKey = "Bazarr-Provider-Secret-Key-888"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/system/settings":
+				_, _ = fmt.Fprintf(w, `{"general":{"enabled_providers":["https://provuser:prov'pass@last-half@sub.example/api?keep=ref@site","custom-provider-%s"]}}`, apiKey)
+			case "/api/system/languages/profiles":
+				_, _ = w.Write([]byte(`[]`))
+			case "/api/movies", "/api/series":
+				_, _ = w.Write([]byte(`{"data":[],"total":0}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		rep, err := Import(ctx, Options{
+			FromURL:    srv.URL,
+			FromAPIKey: apiKey,
+			TargetDB:   filepath.Join(t.TempDir(), "telecine.db"),
+			DryRun:     true,
+			HTTPClient: srv.Client(),
+			Redactor:   config.NewRedactor(),
+		})
+		if err != nil {
+			t.Fatalf("live import failed: %v", err)
+		}
+		if len(rep.SkippedProviders) != 2 {
+			t.Fatalf("expected 2 skipped providers, got %+v", rep.SkippedProviders)
+		}
+		rawJSON, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatalf("marshal report JSON: %v", err)
+		}
+		jsonStr := string(rawJSON)
+		for _, secret := range []string{"provuser", "prov'pass", "last-half", apiKey, strings.ToLower(apiKey)} {
+			if strings.Contains(jsonStr, secret) {
+				t.Fatalf("secret %q leaked in marshaled report JSON: %s", secret, jsonStr)
+			}
+		}
+		if !strings.Contains(jsonStr, "[REDACTED]@sub.example/api?keep=ref@site") {
+			t.Fatalf("expected redacted userinfo and unchanged URL path and query in report")
 		}
 	})
 }

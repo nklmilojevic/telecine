@@ -468,8 +468,18 @@ func (s *Server) handleGrabRelease(w http.ResponseWriter, r *http.Request) {
 
 	rel, ok := s.lookupCachedRelease(req.IndexerID, req.GUID)
 	if !ok {
-		if strings.TrimSpace(req.DownloadURL) == "" && strings.TrimSpace(req.MagnetURL) == "" {
+		dlURL := strings.TrimSpace(req.DownloadURL)
+		magnetURL := strings.TrimSpace(req.MagnetURL)
+		if dlURL == "" && magnetURL == "" {
 			writeError(w, http.StatusNotFound, "Release not found in cache", s.redactor)
+			return
+		}
+		if dlURL != "" && !isMagnetURL(dlURL) && !validateHTTPURL(dlURL) {
+			writeError(w, http.StatusBadRequest, "downloadUrl must be a valid http, https, or magnet URL", s.redactor)
+			return
+		}
+		if magnetURL != "" && !isMagnetURL(magnetURL) {
+			writeError(w, http.StatusBadRequest, "magnetUrl must use the magnet: scheme", s.redactor)
 			return
 		}
 		rel = releaseInfoFromResource(req)
@@ -597,6 +607,10 @@ func (s *Server) handleListIndexerFlags(w http.ResponseWriter, _ *http.Request) 
 
 // --- Shared provider, library, and release helpers ---
 
+func isMagnetURL(raw string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "magnet:")
+}
+
 func validatePushRelease(req ReleaseResource) []ValidationFailure {
 	var failures []ValidationFailure
 	if strings.TrimSpace(req.Title) == "" {
@@ -608,18 +622,25 @@ func validatePushRelease(req ReleaseResource) []ValidationFailure {
 	}
 	dlURL := strings.TrimSpace(req.DownloadURL)
 	magURL := strings.TrimSpace(req.MagnetURL)
+	// Download URLs often carry indexer API keys or passkeys; never echo them.
 	if dlURL == "" && magURL == "" {
 		failures = append(failures, ValidationFailure{
-			PropertyName:   "downloadUrl",
-			ErrorMessage:   "DownloadUrl or MagnetUrl is required",
-			AttemptedValue: req.DownloadURL,
+			PropertyName: "downloadUrl",
+			ErrorMessage: "DownloadUrl or MagnetUrl is required",
 		})
-	} else if dlURL != "" && !strings.HasPrefix(strings.ToLower(dlURL), "magnet:") && !validateHTTPURL(dlURL) {
-		failures = append(failures, ValidationFailure{
-			PropertyName:   "downloadUrl",
-			ErrorMessage:   "DownloadUrl must be a valid HTTP/HTTPS or magnet URL",
-			AttemptedValue: req.DownloadURL,
-		})
+	} else {
+		if dlURL != "" && !isMagnetURL(dlURL) && !validateHTTPURL(dlURL) {
+			failures = append(failures, ValidationFailure{
+				PropertyName: "downloadUrl",
+				ErrorMessage: "DownloadUrl must be a valid HTTP/HTTPS or magnet URL",
+			})
+		}
+		if magURL != "" && !isMagnetURL(magURL) {
+			failures = append(failures, ValidationFailure{
+				PropertyName: "magnetUrl",
+				ErrorMessage: "MagnetUrl must use the magnet: scheme",
+			})
+		}
 	}
 
 	proto := domain.Protocol(strings.ToLower(strings.TrimSpace(req.Protocol)))

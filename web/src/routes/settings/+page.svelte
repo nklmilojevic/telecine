@@ -102,6 +102,8 @@
 	let customFormats = $state<CustomFormatResource[]>([]);
 	let tvCustomFormats = $state<CustomFormatResource[]>([]);
 	let cfSchemas = $state<CustomFormatSpecificationSchema[]>([]);
+	let tvCfSchemas = $state<CustomFormatSpecificationSchema[]>([]);
+	let tvCfSchemaError = $state('');
 	let cfScope = $state<'movie' | 'series'>('movie');
 
 	let indexers = $state<IndexerResource[]>([]);
@@ -251,6 +253,7 @@
 				tvQpRes,
 				tvQpsRes,
 				tvCfRes,
+				tvCfSchRes,
 				proxiesRes,
 				statsRes,
 				tagsRes,
@@ -261,6 +264,7 @@
 				sonarrApi.listQualityProfiles(),
 				sonarrApi.getQualityProfileSchema(),
 				sonarrApi.listCustomFormats(),
+				sonarrApi.getCustomFormatSchema(),
 				prowlarrApi.listIndexerProxies(),
 				prowlarrApi.getIndexerStats(),
 				api.listTags(),
@@ -271,6 +275,16 @@
 			if (tvQpRes.status === 'fulfilled') tvProfiles = tvQpRes.value;
 			if (tvQpsRes.status === 'fulfilled') tvProfileSchema = tvQpsRes.value;
 			if (tvCfRes.status === 'fulfilled') tvCustomFormats = tvCfRes.value;
+			if (tvCfSchRes.status === 'fulfilled') {
+				tvCfSchemas = tvCfSchRes.value;
+				tvCfSchemaError = '';
+			} else {
+				tvCfSchemas = [];
+				tvCfSchemaError =
+					tvCfSchRes.reason instanceof Error
+						? `TV custom format schemas failed to load: ${tvCfSchRes.reason.message}`
+						: 'TV custom format schemas failed to load.';
+			}
 			if (proxiesRes.status === 'fulfilled') indexerProxies = proxiesRes.value;
 			if (statsRes.status === 'fulfilled') indexerStats = statsRes.value.indexers;
 			if (tagsRes.status === 'fulfilled') tags = tagsRes.value;
@@ -688,7 +702,9 @@
 		if (!hostCfg) return;
 		savingHost = true;
 		try {
-			hostCfg = await api.updateHostConfig(hostCfg);
+			const { apiKey: _apiKey, ...payload } = hostCfg;
+			void _apiKey;
+			hostCfg = await api.updateHostConfig(payload);
 			toastStore.success('Saved General / Host config');
 		} catch (err) {
 			toastStore.error('Save failed', err instanceof ApiError ? err.message : 'Error');
@@ -1084,6 +1100,12 @@
 					<span>Add custom format</span>
 				</button>
 			</div>
+
+			{#if cfScope === 'series' && tvCfSchemaError}
+				<div class="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-[13px] text-rose-300">
+					{tvCfSchemaError} Adding visual conditions is disabled until the TV schema is available.
+				</div>
+			{/if}
 
 			{#if visibleCustomFormats.length === 0}
 				<div class="rounded-2xl border border-dashed border-[#252936] bg-[#13151b]/60 py-14 text-center text-sm text-[#8e96a6]">
@@ -2004,7 +2026,8 @@
 
 <CustomFormatModal
 	open={cfModalOpen}
-	schemas={cfSchemas}
+	schemas={cfScope === 'series' ? tvCfSchemas : cfSchemas}
+	schemaError={cfScope === 'series' ? tvCfSchemaError : ''}
 	editing={cfEditing}
 	onclose={() => (cfModalOpen = false)}
 	onsave={saveCustomFormat}

@@ -3,6 +3,7 @@ package sonarrimport
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -236,11 +237,19 @@ func redactString(r *config.Redactor, s string) string {
 	return r.RedactString(s)
 }
 
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string        { return e.msg }
+func (e *redactedError) Is(target error) bool { return errors.Is(e.cause, target) }
+
 func redactErr(r *config.Redactor, err error) error {
 	if r == nil || err == nil {
 		return err
 	}
-	return r.RedactError(err)
+	return &redactedError{msg: r.RedactString(err.Error()), cause: err}
 }
 
 func cleanPath(p string) string {
@@ -858,23 +867,12 @@ func toFloat(v any) (float64, error) {
 	}
 }
 
-func sonarrQualitySourceFromID(id int) (domain.QualitySource, bool) {
+func radarrFallbackQualitySourceFromID(id int) (domain.QualitySource, bool) {
+	// Importer-only fallbacks for Radarr numeric enum IDs that may appear in mixed backups.
 	switch id {
-	case 0:
-		return domain.QualitySourceUnknown, true
-	case 1, 2: // Television, TelevisionRaw
-		return domain.QualitySourceTV, true
-	case 3: // Web
-		return domain.QualitySourceWEBDL, true
-	case 4: // WebRip
+	case 8:
 		return domain.QualitySourceWEBRip, true
-	case 5: // DVD
-		return domain.QualitySourceDVD, true
-	case 6, 7: // Bluray, BlurayRaw
-		return domain.QualitySourceBluray, true
-	case 8: // Radarr fallback WEBRip
-		return domain.QualitySourceWEBRip, true
-	case 9: // Radarr fallback Bluray
+	case 9:
 		return domain.QualitySourceBluray, true
 	default:
 		return "", false
@@ -909,30 +907,27 @@ func convertCustomFormatSpec(specType, name string, negate, required bool, pm pr
 		}, nil
 	case domain.CustomFormatSpecSource:
 		src := domain.QualitySourceUnknown
+		useSonarrSemantics := true
 		if v, ok := pm.get("value"); ok && v != nil {
 			if n, err := toInt(v); err == nil {
-				if mapped, valid := sonarrQualitySourceFromID(n); valid {
+				if mapped, valid := domain.QualitySourceFromSonarrID(n); valid {
 					src = mapped
+				} else if mapped, valid := radarrFallbackQualitySourceFromID(n); valid {
+					src = mapped
+					useSonarrSemantics = false
 				} else {
 					return nil, fmt.Errorf("unknown quality source id %d", n)
 				}
 			} else if s, ok := v.(string); ok {
-				low := strings.ToLower(strings.TrimSpace(s))
-				switch low {
-				case "television", "televisionraw":
-					src = domain.QualitySourceTV
-				case "web":
-					src = domain.QualitySourceWEBDL
-				case "blurayraw":
-					src = domain.QualitySourceBluray
-				default:
-					cand := domain.QualitySource(low)
-					if !cand.Valid() {
-						return nil, fmt.Errorf("unknown quality source %q", s)
-					}
-					src = cand
+				mapped, valid := domain.QualitySourceFromSonarrName(s)
+				if !valid {
+					return nil, fmt.Errorf("unknown quality source %q", s)
 				}
+				src = mapped
 			}
+		}
+		if useSonarrSemantics {
+			return domain.NewSonarrSourceSpecification(name, negate, required, src), nil
 		}
 		return domain.SourceSpecification{
 			Name:     name,
@@ -1319,11 +1314,19 @@ func convertNotification(
 			if arr, ok := hRaw.([]any); ok {
 				for _, elem := range arr {
 					if m, ok := elem.(map[string]any); ok {
-						k := strings.TrimSpace(fmt.Sprint(m["key"]))
-						val := fmt.Sprint(m["value"])
-						if k != "" {
-							headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
+						rawKey, ok := m["key"]
+						if !ok || rawKey == nil {
+							continue
 						}
+						k := strings.TrimSpace(fmt.Sprint(rawKey))
+						if k == "" {
+							continue
+						}
+						val := ""
+						if rawVal, ok := m["value"]; ok && rawVal != nil {
+							val = fmt.Sprint(rawVal)
+						}
+						headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
 					}
 				}
 			}

@@ -9,18 +9,97 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/migrationcred"
+	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
-	_ "modernc.org/sqlite"
 )
+
+var urlUserinfoPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#\s"<>]+)@`)
+
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string        { return e.msg }
+func (e *redactedError) Is(target error) bool { return errors.Is(e.cause, target) }
+
+func prepareRedactor(opts Options) *config.Redactor {
+	r := opts.Redactor.Clone()
+	if key := strings.TrimSpace(opts.FromAPIKey); key != "" {
+		r.AddSecrets(key)
+	}
+	if rawURL := strings.TrimSpace(opts.FromURL); rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil && u.User != nil {
+			if pass, ok := u.User.Password(); ok && pass != "" {
+				r.AddSecrets(pass, u.User.String())
+			}
+		}
+	}
+	return r
+}
+
+func scrubString(r *config.Redactor, s string) string {
+	if s == "" {
+		return ""
+	}
+	out := urlUserinfoPattern.ReplaceAllString(s, "${1}[REDACTED]@")
+	if r != nil {
+		out = r.RedactString(out)
+	}
+	return out
+}
+
+func redactError(r *config.Redactor, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &redactedError{
+		msg:   scrubString(r, err.Error()),
+		cause: err,
+	}
+}
+
+func scrubReport(rep *Report, r *config.Redactor) {
+	if rep == nil {
+		return
+	}
+	rep.Source = scrubString(r, rep.Source)
+	for i := range rep.SkippedProviders {
+		rep.SkippedProviders[i].Name = scrubString(r, rep.SkippedProviders[i].Name)
+		rep.SkippedProviders[i].Implementation = scrubString(r, rep.SkippedProviders[i].Implementation)
+		rep.SkippedProviders[i].ConfigContract = scrubString(r, rep.SkippedProviders[i].ConfigContract)
+		rep.SkippedProviders[i].Reason = scrubString(r, rep.SkippedProviders[i].Reason)
+	}
+	for i := range rep.MaskedSecretFields {
+		rep.MaskedSecretFields[i].Name = scrubString(r, rep.MaskedSecretFields[i].Name)
+		rep.MaskedSecretFields[i].Implementation = scrubString(r, rep.MaskedSecretFields[i].Implementation)
+	}
+	for i, w := range rep.Warnings {
+		rep.Warnings[i] = scrubString(r, w)
+	}
+}
 
 // Import migrates Bazarr language profiles, providers, global subtitle settings,
 // movie/series profile assignments, blocklist, and history into Telecine.
 func Import(ctx context.Context, opts Options) (Report, error) {
+	redactor := prepareRedactor(opts)
+	rep, err := importUnredacted(ctx, opts)
+	scrubReport(&rep, redactor)
+	if err != nil {
+		return rep, redactError(redactor, err)
+	}
+	return rep, nil
+}
+
+func importUnredacted(ctx context.Context, opts Options) (Report, error) {
 	// Reject identical source and target DB before opening any writer or running migrations.
 	if opts.TargetStore == nil && strings.TrimSpace(opts.FromDB) != "" && strings.TrimSpace(opts.TargetDB) != "" {
 		same, err := isSameSQLiteFile(opts.FromDB, opts.TargetDB)
@@ -98,7 +177,7 @@ func openDryRunTargetStore(ctx context.Context, targetDBPath string) (*store.Sto
 	_, statErr := os.Stat(targetDBPath)
 	switch {
 	case statErr == nil:
-		if err := snapshotSQLiteConsistent(ctx, targetDBPath, tmpDB); err != nil {
+		if err := sqlitesnap.SnapshotConsistent(ctx, targetDBPath, tmpDB); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return nil, nil, fmt.Errorf("snapshot target DB for dry-run: %w", err)
 		}
@@ -119,34 +198,6 @@ func openDryRunTargetStore(ctx context.Context, targetDBPath string) (*store.Sto
 		_ = os.RemoveAll(tmpDir)
 	}
 	return st, cleanup, nil
-}
-
-// snapshotSQLiteConsistent captures a single consistent SQLite snapshot (including committed WAL pages)
-// using SQLite's VACUUM INTO from a read-only source handle (mode=ro without query_only, since SQLite
-// blocks VACUUM INTO when PRAGMA query_only=ON is active).
-func snapshotSQLiteConsistent(ctx context.Context, srcPath, dstPath string) error {
-	absSrc, err := filepath.Abs(srcPath)
-	if err != nil {
-		return err
-	}
-	q := url.Values{}
-	q.Set("mode", "ro")
-	q.Add("_pragma", "busy_timeout(5000)")
-	u := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absSrc),
-		RawQuery: q.Encode(),
-	}
-	srcDB, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return err
-	}
-	defer func() { _ = srcDB.Close() }()
-
-	if _, err := srcDB.ExecContext(ctx, `VACUUM INTO ?`, dstPath); err != nil {
-		return err
-	}
-	return nil
 }
 
 func extractSnapshot(ctx context.Context, opts Options) (*Snapshot, error) {
@@ -335,8 +386,7 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 		}
 	}
 
-	// 2. Subtitle Providers (overlay only Bazarr-mapped fields onto existing settings so
-	// Telecine-specific baseUrl overrides and previously saved API keys are preserved)
+	// 2. Subtitle Providers
 	existingProviders, err := st.ReadQueries().ListSubtitleProviders(ctx)
 	if err != nil {
 		return report, fmt.Errorf("list existing subtitle providers: %w", err)
@@ -362,7 +412,12 @@ func applySnapshot(ctx context.Context, st *store.Store, snap *Snapshot, dryRun 
 			}
 		}
 
-		settingsToSave, osEffectiveAPIKey := overlayProviderSettings(bp.Kind, prev.SettingsJson, exists, bp.OpenSubtitlesPatch)
+		settingsToSave, osEffectiveAPIKey, allowed := overlayProviderSettings(bp.Kind, prev.SettingsJson, exists, bp.OpenSubtitlesPatch)
+		if !allowed {
+			report.Counts.Providers.Skipped++
+			report.Warnings = append(report.Warnings, "Skipped OpenSubtitles.com provider: credentials cannot be bound to the resulting endpoint and account.")
+			continue
+		}
 
 		if bp.Kind == subtitle.ProviderKindOpenSubtitles && nextEnabled && strings.TrimSpace(osEffectiveAPIKey) == "" {
 			report.MaskedSecretFields = append(report.MaskedSecretFields, MaskedCredentialProvider{
@@ -821,22 +876,17 @@ func appendUnmatchedRefTag(desc, ref string) string {
 	}
 }
 
-func overlayProviderSettings(kind subtitle.ProviderKind, prevJSON string, exists bool, osPatch *OpenSubtitlesPatch) (json.RawMessage, string) {
+func overlayProviderSettings(kind subtitle.ProviderKind, prevJSON string, exists bool, osPatch *OpenSubtitlesPatch) (json.RawMessage, string, bool) {
 	switch kind {
 	case subtitle.ProviderKindOpenSubtitles:
-		merged := subtitle.OpenSubtitlesSettings{UseHash: true}
-		if exists && strings.TrimSpace(prevJSON) != "" {
-			_ = json.Unmarshal([]byte(prevJSON), &merged)
-		}
+		stored := subtitle.OpenSubtitlesSettings{UseHash: true}
+		unreadable := exists && json.Unmarshal([]byte(prevJSON), &stored) != nil
+		merged := stored
+		merged.APIKey, merged.Password = "", ""
 		if osPatch != nil {
-			if osPatch.APIKey != "" {
-				merged.APIKey = osPatch.APIKey
-			}
+			merged.APIKey, merged.Password = osPatch.APIKey, osPatch.Password
 			if osPatch.Username != "" {
 				merged.Username = osPatch.Username
-			}
-			if osPatch.Password != "" {
-				merged.Password = osPatch.Password
 			}
 			if osPatch.UseHash != nil {
 				merged.UseHash = *osPatch.UseHash
@@ -848,27 +898,31 @@ func overlayProviderSettings(kind subtitle.ProviderKind, prevJSON string, exists
 				merged.IncludeMachineTranslated = *osPatch.IncludeMachineTranslated
 			}
 		}
+		merged, allowed := migrationcred.MergeOpenSubtitlesSecrets(merged, stored, unreadable)
+		if !allowed {
+			return nil, "", false
+		}
 		out, _ := json.Marshal(merged)
-		return out, merged.APIKey
+		return out, merged.APIKey, true
 	case subtitle.ProviderKindGestdown:
 		var merged subtitle.GestdownSettings
 		if exists && strings.TrimSpace(prevJSON) != "" {
 			_ = json.Unmarshal([]byte(prevJSON), &merged)
 		}
 		out, _ := json.Marshal(merged)
-		return out, ""
+		return out, "", true
 	case subtitle.ProviderKindTVSubtitles:
 		var merged subtitle.TVSubtitlesSettings
 		if exists && strings.TrimSpace(prevJSON) != "" {
 			_ = json.Unmarshal([]byte(prevJSON), &merged)
 		}
 		out, _ := json.Marshal(merged)
-		return out, ""
+		return out, "", true
 	default:
 		if exists && strings.TrimSpace(prevJSON) != "" {
-			return json.RawMessage(prevJSON), ""
+			return json.RawMessage(prevJSON), "", true
 		}
-		return json.RawMessage(`{}`), ""
+		return json.RawMessage(`{}`), "", true
 	}
 }
 

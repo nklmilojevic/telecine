@@ -6,6 +6,7 @@
 
 	interface Props {
 		hasCredentials?: boolean;
+		authMethod?: string;
 		errorMessage?: string;
 		submitting?: boolean;
 		onlogin: (payload: { username: string; password: string; rememberMe: boolean }) => void;
@@ -15,6 +16,7 @@
 
 	let {
 		hasCredentials = true,
+		authMethod = 'forms',
 		errorMessage = '',
 		submitting = false,
 		onlogin,
@@ -22,8 +24,11 @@
 		onapikey
 	}: Props = $props();
 
-	let modeOverride = $state<GateMode | null>(null);
-	const activeMode = $derived<GateMode>(modeOverride ?? (hasCredentials ? 'login' : 'setup'));
+	let useApiKey = $state(false);
+	const formsEnabled = $derived(authMethod.trim().toLowerCase() === 'forms');
+	const activeMode = $derived<GateMode>(
+		useApiKey || !formsEnabled ? 'apikey' : hasCredentials ? 'login' : 'setup'
+	);
 
 	let username = $state('');
 	let password = $state('');
@@ -34,8 +39,8 @@
 
 	const visibleError = $derived(localError || errorMessage);
 
-	function switchMode(next: GateMode) {
-		modeOverride = next;
+	function setUseApiKey(next: boolean) {
+		useApiKey = next;
 		localError = '';
 	}
 
@@ -192,7 +197,7 @@
 			<div class="mt-5 border-t border-[#252936] pt-4 text-center">
 				<button
 					type="button"
-					onclick={() => switchMode('apikey')}
+					onclick={() => setUseApiKey(true)}
 					class="text-[13px] font-medium text-[#8e96a6] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:text-[#f5b82e]"
 				>
 					Or connect with API key
@@ -275,7 +280,7 @@
 			<div class="mt-5 border-t border-[#252936] pt-4 text-center">
 				<button
 					type="button"
-					onclick={() => switchMode('apikey')}
+					onclick={() => setUseApiKey(true)}
 					class="text-[13px] font-medium text-[#8e96a6] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:text-[#f5b82e]"
 				>
 					Sign in with API key
@@ -332,15 +337,17 @@
 				</p>
 			</div>
 
-			<div class="mt-5 border-t border-[#252936] pt-4 text-center">
-				<button
-					type="button"
-					onclick={() => switchMode(hasCredentials ? 'login' : 'setup')}
-					class="text-[13px] font-medium text-[#8e96a6] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:text-[#f5b82e]"
-				>
-					{hasCredentials ? 'Sign in with username and password' : 'Create an account instead'}
-				</button>
-			</div>
+			{#if formsEnabled}
+				<div class="mt-5 border-t border-[#252936] pt-4 text-center">
+					<button
+						type="button"
+						onclick={() => setUseApiKey(false)}
+						class="text-[13px] font-medium text-[#8e96a6] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:text-[#f5b82e]"
+					>
+						{hasCredentials ? 'Sign in with username and password' : 'Create an account instead'}
+					</button>
+				</div>
+			{/if}
 		{/if}
 	</div>
 </div>

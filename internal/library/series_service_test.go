@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +29,7 @@ type stubTVProvider struct {
 	byTVDB      map[int]*metadata.TVSeriesDetails
 	byIMDB      map[string]*metadata.TVSeriesDetails
 	forceChecks atomic.Int32
+	onRefresh   func()
 }
 
 func (p *stubTVProvider) SearchSeries(_ context.Context, query string) ([]domain.Series, error) {
@@ -41,6 +44,9 @@ func (p *stubTVProvider) SearchSeries(_ context.Context, query string) ([]domain
 func (p *stubTVProvider) LookupTVDB(ctx context.Context, tvdbID int) (*metadata.TVSeriesDetails, error) {
 	if metadata.ForceRefresh(ctx) {
 		p.forceChecks.Add(1)
+		if p.onRefresh != nil {
+			p.onRefresh()
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -570,6 +576,94 @@ func TestSeriesRefreshPreservesMonitoredAndEpisodeFiles(t *testing.T) {
 	}
 }
 
+func TestSeriesRefreshKeepsPathEditedDuringMetadataLookup(t *testing.T) {
+	ctx := context.Background()
+	_, svc, provider, root, profile, _, _, _ := setupSeriesFixture(t)
+	series, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := *series
+	updated.Path = filepath.Join(root, "Severance renamed")
+	provider.onRefresh = func() {
+		if _, err := svc.Update(ctx, updated); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if refreshed, err := svc.Refresh(ctx, series.ID); err != nil || refreshed.Path != updated.Path {
+		t.Fatalf("refresh should keep the edited path: %+v, %v", refreshed, err)
+	}
+}
+
+func TestSeriesUpdateRequiresPendingImportCleanupBeforeChangingPath(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, root, profile, _, _, now := setupSeriesFixture(t)
+	series, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := fmt.Sprintf("importer:pending_cleanup:series:%d", series.ID)
+	saveJournal := func(journal string) {
+		t.Helper()
+		if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+			Key: key, ValueJson: journal, UpdatedAt: now.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updated := *series
+	updated.Path = filepath.Join(root, "Severance renamed")
+	for _, journal := range []string{
+		`[{"id":"pending-promotion","kind":"replaced","isSidecar":true,"sidecarStagePath":"staged.srt"}]`,
+		`[{"id":"pending-source-cleanup","kind":"source"}]`,
+		`[{"id":"pending-replaced-cleanup","kind":"replaced","isSidecar":true}]`,
+	} {
+		saveJournal(journal)
+		if _, err := svc.Update(ctx, updated); !errors.Is(err, library.ErrInvalidRootFolder) {
+			t.Fatalf("path update should require completion of %s, got %v", journal, err)
+		}
+	}
+	current, err := svc.Get(ctx, series.ID)
+	if err != nil || current.Path != series.Path {
+		t.Fatalf("rejected update changed the stored path: %+v, %v", current, err)
+	}
+	current.Monitored = !current.Monitored
+	if saved, err := svc.Update(ctx, *current); err != nil || saved.Monitored != current.Monitored {
+		t.Fatalf("pending cleanup should not block non-path edits: %+v, %v", saved, err)
+	}
+
+	saveJournal(`[]`)
+	if saved, err := svc.Update(ctx, updated); err != nil || saved.Path != updated.Path {
+		t.Fatalf("path update should work after cleanup: %+v, %v", saved, err)
+	}
+}
+
+func TestSeriesUpdateRejectsAnotherSeriesDirectory(t *testing.T) {
+	ctx := context.Background()
+	_, svc, _, root, profile, _, _, _ := setupSeriesFixture(t)
+	severance, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 81189, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"the same directory":    other.Path,
+		"a directory inside it": filepath.Join(other.Path, "Severance"),
+	} {
+		moved := *severance
+		moved.Path = path
+		if _, err := svc.Update(ctx, moved); !errors.Is(err, library.ErrSeriesPathInUse) {
+			t.Fatalf("moving into %s (%q) = %v, want ErrSeriesPathInUse", name, path, err)
+		}
+	}
+	if current, err := svc.Get(ctx, severance.ID); err != nil || current.Path != severance.Path {
+		t.Fatalf("rejected move changed the stored path: %+v, %v", current, err)
+	}
+}
+
 func TestSeriesCalendarMissingStatsAndToggles(t *testing.T) {
 	ctx := context.Background()
 	st, svc, _, rootDir, profileID, tag1ID, tag2ID, fixedNow := setupSeriesFixture(t)
@@ -817,5 +911,796 @@ func TestSeriesDeleteSafetyAndCascades(t *testing.T) {
 	}
 	if _, err := os.Stat(rootDir); err != nil {
 		t.Fatalf("expected rootDir intact after refused Delete, err=%v", err)
+	}
+}
+
+func TestRestrictiveMonitorOptionsNotUndoneByLookupSeasons(t *testing.T) {
+	ctx := context.Background()
+	_, svc, provider, rootDir, profileID, _, _, fixedNow := setupSeriesFixture(t)
+
+	past1 := fixedNow.Add(-40 * 24 * time.Hour)
+	past2 := fixedNow.Add(-10 * 24 * time.Hour)
+	future1 := fixedNow.Add(10 * 24 * time.Hour)
+
+	lookupSeasons := []domain.Season{
+		{SeasonNumber: 0, Monitored: false},
+		{SeasonNumber: 1, Monitored: true},
+		{SeasonNumber: 2, Monitored: true},
+	}
+
+	cases := []struct {
+		name                string
+		tvdbID              int
+		option              string
+		seasonsOverride     []domain.Season
+		wantSeasonMonitored map[int]bool
+		wantMonitoredPairs  map[[2]int]bool
+	}{
+		{
+			name:            "none",
+			tvdbID:          910001,
+			option:          "none",
+			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: false,
+			},
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
+			},
+		},
+		{
+			name:            "future",
+			tvdbID:          910002,
+			option:          "future",
+			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: true,
+			},
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: true,
+			},
+		},
+		{
+			name:            "firstSeason",
+			tvdbID:          910003,
+			option:          "firstSeason",
+			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: true, 2: false,
+			},
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: true, {1, 2}: true, {2, 1}: false, {2, 2}: false,
+			},
+		},
+		{
+			name:            "latestSeason",
+			tvdbID:          910004,
+			option:          "latestSeason",
+			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: true,
+			},
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: true, {2, 2}: true,
+			},
+		},
+		{
+			name:            "pilot",
+			tvdbID:          910005,
+			option:          "pilot",
+			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: true, 2: false,
+			},
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: true, {1, 2}: false, {2, 1}: false, {2, 2}: false,
+			},
+		},
+		{
+			name:            "existing",
+			tvdbID:          910006,
+			option:          "existing",
+			seasonsOverride: lookupSeasons,
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: false,
+			},
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
+			},
+		},
+		{
+			name:   "firstSeason_honors_explicit_false_exclusion",
+			tvdbID: 910007,
+			option: "firstSeason",
+			seasonsOverride: []domain.Season{
+				{SeasonNumber: 1, Monitored: false},
+				{SeasonNumber: 2, Monitored: true},
+			},
+			wantSeasonMonitored: map[int]bool{
+				0: false, 1: false, 2: false,
+			},
+			wantMonitoredPairs: map[[2]int]bool{
+				{0, 1}: false, {1, 1}: false, {1, 2}: false, {2, 1}: false, {2, 2}: false,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider.byTVDB[tc.tvdbID] = &metadata.TVSeriesDetails{
+				Series: domain.Series{
+					TVDBID: tc.tvdbID,
+					Title:  fmt.Sprintf("Monitor Test %s", tc.name),
+					Year:   2025,
+					Status: domain.SeriesStatusContinuing,
+					Seasons: []domain.Season{
+						{SeasonNumber: 0},
+						{SeasonNumber: 1},
+						{SeasonNumber: 2},
+					},
+				},
+				Episodes: []domain.Episode{
+					{TVDBID: tc.tvdbID*10 + 1, SeasonNumber: 0, EpisodeNumber: 1, Title: "Special", AirDate: past1.Format("2006-01-02"), AirDateUTC: &past1},
+					{TVDBID: tc.tvdbID*10 + 2, SeasonNumber: 1, EpisodeNumber: 1, Title: "Pilot", AirDate: past1.Format("2006-01-02"), AirDateUTC: &past1},
+					{TVDBID: tc.tvdbID*10 + 3, SeasonNumber: 1, EpisodeNumber: 2, Title: "S1E2", AirDate: past2.Format("2006-01-02"), AirDateUTC: &past2},
+					{TVDBID: tc.tvdbID*10 + 4, SeasonNumber: 2, EpisodeNumber: 1, Title: "S2E1", AirDate: past2.Format("2006-01-02"), AirDateUTC: &past2},
+					{TVDBID: tc.tvdbID*10 + 5, SeasonNumber: 2, EpisodeNumber: 2, Title: "S2E2 Future", AirDate: future1.Format("2006-01-02"), AirDateUTC: &future1},
+				},
+			}
+
+			added, err := svc.Add(ctx, library.AddSeriesRequest{
+				TVDBID:           tc.tvdbID,
+				QualityProfileID: profileID,
+				RootFolderPath:   rootDir,
+				Monitored:        true,
+				MonitorOption:    tc.option,
+				Seasons:          tc.seasonsOverride,
+			})
+			if err != nil {
+				t.Fatalf("Add(%s): %v", tc.name, err)
+			}
+
+			persisted, err := svc.Get(ctx, added.ID)
+			if err != nil {
+				t.Fatalf("Get(%d): %v", added.ID, err)
+			}
+			gotSeasonMonitored := make(map[int]bool, len(persisted.Seasons))
+			for _, season := range persisted.Seasons {
+				if _, dup := gotSeasonMonitored[season.SeasonNumber]; dup {
+					t.Fatalf("mode %s duplicate season %d", tc.name, season.SeasonNumber)
+				}
+				gotSeasonMonitored[season.SeasonNumber] = season.Monitored
+			}
+			if !maps.Equal(gotSeasonMonitored, tc.wantSeasonMonitored) {
+				t.Fatalf("mode %s persisted season monitored map = %v, want %v", tc.name, gotSeasonMonitored, tc.wantSeasonMonitored)
+			}
+
+			eps, err := svc.ListEpisodes(ctx, added.ID, nil)
+			if err != nil {
+				t.Fatalf("ListEpisodes: %v", err)
+			}
+			gotMonitoredPairs := make(map[[2]int]bool, len(eps))
+			for _, ep := range eps {
+				key := [2]int{ep.SeasonNumber, ep.EpisodeNumber}
+				if _, dup := gotMonitoredPairs[key]; dup {
+					t.Fatalf("mode %s duplicate episode %v", tc.name, key)
+				}
+				gotMonitoredPairs[key] = ep.Monitored
+			}
+			if !maps.Equal(gotMonitoredPairs, tc.wantMonitoredPairs) {
+				t.Fatalf("mode %s persisted monitored map = %v, want %v", tc.name, gotMonitoredPairs, tc.wantMonitoredPairs)
+			}
+		})
+	}
+}
+
+func TestDeleteSeriesAndEpisodeFileRefuseInRootSymlinkLeaves(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "tv")
+	siblingSeriesDir := filepath.Join(rootDir, "Sibling Show")
+	if err := os.MkdirAll(siblingSeriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	siblingSentinel := filepath.Join(siblingSeriesDir, "keep.mkv")
+	if err := os.WriteFile(siblingSentinel, []byte("keep-series"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+
+	svc := library.NewSeriesService(st, nil)
+
+	// Subtest 1: DeleteSeries refuses an in-root symlink leaf pointing at a sibling series directory.
+	symlinkSeriesDir := filepath.Join(rootDir, "Linked Show")
+	if err := os.Symlink(siblingSeriesDir, symlinkSeriesDir); err != nil {
+		t.Fatalf("Symlink series: %v", err)
+	}
+	linkedSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91001,
+		Title:            "Linked Show",
+		CleanTitle:       "linked show",
+		SortTitle:        "linked show",
+		TitleSlug:        "linked-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             symlinkSeriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries linked: %v", err)
+	}
+	if err := svc.Delete(ctx, linkedSeries.ID, true); !errors.Is(err, importer.ErrPathTraversal) {
+		t.Fatalf("Delete on in-root symlink series dir error = %v, want ErrPathTraversal", err)
+	}
+	if _, err := os.Stat(siblingSentinel); err != nil {
+		t.Fatalf("sibling series sentinel deleted through symlink: %v", err)
+	}
+
+	// Subtest 2: DeleteEpisodeFile refuses a symlink leaf pointing at another file inside the series dir.
+	realSeriesDir := filepath.Join(rootDir, "Real Show")
+	seasonDir := filepath.Join(realSeriesDir, "Season 01")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realEpPath := filepath.Join(seasonDir, "Real.Show.S01E01.mkv")
+	if err := os.WriteFile(realEpPath, []byte("real-episode"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkEpPath := filepath.Join(seasonDir, "Real.Show.S01E02.mkv")
+	if err := os.Symlink(realEpPath, linkEpPath); err != nil {
+		t.Fatalf("Symlink episode file: %v", err)
+	}
+
+	realSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91002,
+		Title:            "Real Show",
+		CleanTitle:       "real show",
+		SortTitle:        "real show",
+		TitleSlug:        "real-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             realSeriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries real: %v", err)
+	}
+	efRow, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      realSeries.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", "Real.Show.S01E02.mkv"),
+		Path:          linkEpPath,
+		Size:          12,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile: %v", err)
+	}
+
+	if err := svc.DeleteEpisodeFile(ctx, efRow.ID, true); !errors.Is(err, importer.ErrPathTraversal) {
+		t.Fatalf("DeleteEpisodeFile on symlink leaf error = %v, want ErrPathTraversal", err)
+	}
+	if _, err := os.Stat(realEpPath); err != nil {
+		t.Fatalf("target episode file deleted via symlink: %v", err)
+	}
+	if _, err := os.Lstat(linkEpPath); err != nil {
+		t.Fatalf("symlink episode file unexpectedly removed: %v", err)
+	}
+}
+
+func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "tv")
+	seriesDir := filepath.Join(rootDir, "Space Show")
+	seasonDir := filepath.Join(seriesDir, "Season 01")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	series, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91050,
+		Title:            "Space Show",
+		CleanTitle:       "space show",
+		SortTitle:        "space show",
+		TitleSlug:        "space-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             seriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+
+	svc := library.NewSeriesService(st, nil)
+
+	// Case 1: Leading-space filename runs on all OSes (including Windows).
+	t.Run("leading space relative path", func(t *testing.T) {
+		epLeadingSpace := filepath.Join(seriesDir, " Space.Show.S01E03.mkv")
+		epTrimmedLeading := filepath.Join(seriesDir, "Space.Show.S01E03.mkv")
+		if err := os.WriteFile(epLeadingSpace, []byte("leading-space"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(epTrimmedLeading, []byte("trimmed-keep-leading"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		efLead, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+			SeriesID:      series.ID,
+			SeasonNumber:  1,
+			RelativePath:  " Space.Show.S01E03.mkv",
+			Path:          "",
+			Size:          13,
+			DateAdded:     nowStr,
+			QualityJson:   "{}",
+			LanguagesJson: "[]",
+		})
+		if err != nil {
+			t.Fatalf("CreateEpisodeFile efLead: %v", err)
+		}
+		if err := svc.DeleteEpisodeFile(ctx, efLead.ID, true); err != nil {
+			t.Fatalf("DeleteEpisodeFile(efLead): %v", err)
+		}
+		if _, err := os.Lstat(epLeadingSpace); !os.IsNotExist(err) {
+			t.Fatalf("expected leading-space file deleted, err=%v", err)
+		}
+		if got, err := os.ReadFile(epTrimmedLeading); err != nil || string(got) != "trimmed-keep-leading" {
+			t.Fatalf("trimmed sibling (leading) altered or deleted: got=%q err=%v", string(got), err)
+		}
+	})
+
+	// Case 2: Stored absolute Path with trailing space must delete the exact whitespace-named file
+	// and leave the trimmed sibling untouched.
+	t.Run("trailing space absolute path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces in filenames")
+		}
+		epTrailingSpace := filepath.Join(seasonDir, "Space.Show.S01E01.mkv ")
+		epTrimmed1 := filepath.Join(seasonDir, "Space.Show.S01E01.mkv")
+		if err := os.WriteFile(epTrailingSpace, []byte("trailing-space"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(epTrimmed1, []byte("trimmed-keep-1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ef1, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+			SeriesID:      series.ID,
+			SeasonNumber:  1,
+			RelativePath:  filepath.Join("Season 01", "Space.Show.S01E01.mkv "),
+			Path:          epTrailingSpace,
+			Size:          14,
+			DateAdded:     nowStr,
+			QualityJson:   "{}",
+			LanguagesJson: "[]",
+		})
+		if err != nil {
+			t.Fatalf("CreateEpisodeFile ef1: %v", err)
+		}
+		if err := svc.DeleteEpisodeFile(ctx, ef1.ID, true); err != nil {
+			t.Fatalf("DeleteEpisodeFile(ef1): %v", err)
+		}
+		if _, err := os.Lstat(epTrailingSpace); !os.IsNotExist(err) {
+			t.Fatalf("expected trailing-space file deleted, err=%v", err)
+		}
+		if got, err := os.ReadFile(epTrimmed1); err != nil || string(got) != "trimmed-keep-1" {
+			t.Fatalf("trimmed sibling 1 altered or deleted: got=%q err=%v", string(got), err)
+		}
+	})
+
+	// Case 3: Relative-only row with leading/trailing spaces must delete the exact file
+	// and leave the trimmed sibling untouched.
+	t.Run("leading and trailing space relative path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces in filenames")
+		}
+		epRelSpace := filepath.Join(seasonDir, " Space.Show.S01E02.mkv ")
+		epTrimmed2 := filepath.Join(seasonDir, "Space.Show.S01E02.mkv")
+		if err := os.WriteFile(epRelSpace, []byte("rel-space"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(epTrimmed2, []byte("trimmed-keep-2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ef2, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+			SeriesID:      series.ID,
+			SeasonNumber:  1,
+			RelativePath:  filepath.Join("Season 01", " Space.Show.S01E02.mkv "),
+			Path:          "",
+			Size:          9,
+			DateAdded:     nowStr,
+			QualityJson:   "{}",
+			LanguagesJson: "[]",
+		})
+		if err != nil {
+			t.Fatalf("CreateEpisodeFile ef2: %v", err)
+		}
+		if err := svc.DeleteEpisodeFile(ctx, ef2.ID, true); err != nil {
+			t.Fatalf("DeleteEpisodeFile(ef2): %v", err)
+		}
+		if _, err := os.Lstat(epRelSpace); !os.IsNotExist(err) {
+			t.Fatalf("expected whitespace relative-path file deleted, err=%v", err)
+		}
+		if got, err := os.ReadFile(epTrimmed2); err != nil || string(got) != "trimmed-keep-2" {
+			t.Fatalf("trimmed sibling 2 altered or deleted: got=%q err=%v", string(got), err)
+		}
+	})
+}
+
+func TestDeleteEpisodeFileRefusesSymlinkedAndOutsideRootSeriesPath(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "tv")
+	outsideDir := filepath.Join(tmp, "outside")
+	outsideSeason := filepath.Join(outsideDir, "Season 01")
+	inRootRealShow := filepath.Join(rootDir, "Real Show")
+	inRootRealSeason := filepath.Join(inRootRealShow, "Season 01")
+	if err := os.MkdirAll(outsideSeason, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(inRootRealSeason, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	svc := library.NewSeriesService(st, nil)
+
+	// Subcase 1: Series.Path lies outside configured root folder.
+	outsideFile := filepath.Join(outsideSeason, "Outside.S01E01.mkv")
+	if err := os.WriteFile(outsideFile, []byte("precious-outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91060,
+		Title:            "Outside Show",
+		CleanTitle:       "outside show",
+		SortTitle:        "outside show",
+		TitleSlug:        "outside-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             outsideDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries outside: %v", err)
+	}
+	efOutside, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      outsideSeries.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", "Outside.S01E01.mkv"),
+		Path:          outsideFile,
+		Size:          16,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile outside: %v", err)
+	}
+	if err := svc.DeleteEpisodeFile(ctx, efOutside.ID, true); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("DeleteEpisodeFile with outside-root series.Path error = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outside-root file was deleted: %v", err)
+	}
+
+	// Subcase 2: Series.Path is a symlink inside root pointing to another directory inside root.
+	inRootRealFile := filepath.Join(inRootRealSeason, "Real.Show.S01E01.mkv")
+	if err := os.WriteFile(inRootRealFile, []byte("precious-in-root"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkSeriesDir := filepath.Join(rootDir, "Symlink Show")
+	if err := os.Symlink(inRootRealShow, symlinkSeriesDir); err != nil {
+		t.Fatalf("symlink series dir: %v", err)
+	}
+	symlinkSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91061,
+		Title:            "Symlink Show",
+		CleanTitle:       "symlink show",
+		SortTitle:        "symlink show",
+		TitleSlug:        "symlink-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             symlinkSeriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries symlink: %v", err)
+	}
+	efSymlink, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      symlinkSeries.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", "Real.Show.S01E01.mkv"),
+		Path:          filepath.Join(symlinkSeriesDir, "Season 01", "Real.Show.S01E01.mkv"),
+		Size:          16,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile symlink: %v", err)
+	}
+	if err := svc.DeleteEpisodeFile(ctx, efSymlink.ID, true); !errors.Is(err, importer.ErrPathTraversal) {
+		t.Fatalf("DeleteEpisodeFile with symlinked series.Path error = %v, want ErrPathTraversal", err)
+	}
+	if _, err := os.Stat(inRootRealFile); err != nil {
+		t.Fatalf("target episode file deleted through symlinked series.Path: %v", err)
+	}
+
+	// Subcase 3: Series.Path is a symlink pointing outside the configured root folder.
+	escapeLinkSeriesDir := filepath.Join(rootDir, "Escape Show")
+	if err := os.Symlink(outsideDir, escapeLinkSeriesDir); err != nil {
+		t.Fatalf("symlink escape series dir: %v", err)
+	}
+	escapeSeries, err := st.WriteQueries().CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID:           91062,
+		Title:            "Escape Show",
+		CleanTitle:       "escape show",
+		SortTitle:        "escape show",
+		TitleSlug:        "escape-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             escapeLinkSeriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	})
+	if err != nil {
+		t.Fatalf("CreateSeries escape: %v", err)
+	}
+	efEscape, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      escapeSeries.ID,
+		SeasonNumber:  1,
+		RelativePath:  filepath.Join("Season 01", "Outside.S01E01.mkv"),
+		Path:          filepath.Join(escapeLinkSeriesDir, "Season 01", "Outside.S01E01.mkv"),
+		Size:          16,
+		DateAdded:     nowStr,
+		QualityJson:   "{}",
+		LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile escape: %v", err)
+	}
+	if err := svc.DeleteEpisodeFile(ctx, efEscape.ID, true); !errors.Is(err, importer.ErrPathTraversal) {
+		t.Fatalf("DeleteEpisodeFile with escaping symlinked series.Path error = %v, want ErrPathTraversal", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outside file deleted through escaping symlinked series.Path: %v", err)
+	}
+}
+
+func TestSeriesServiceUpdateEnforcesConfiguredRootContainment(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "tv")
+	outsideDir := filepath.Join(tmp, "outside")
+	seriesDir := filepath.Join(rootDir, "Valid Show")
+	escapeLink := filepath.Join(rootDir, "Escape Show")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatalf("symlink escape dir: %v", err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := st.WriteQueries().CreateRootFolder(ctx, sqlc.CreateRootFolderParams{
+		Path:       rootDir,
+		Accessible: 1,
+		CreatedAt:  nowStr,
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("CreateRootFolder: %v", err)
+	}
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{
+		Name:           "HD-1080p",
+		UpgradeAllowed: 1,
+		Cutoff:         7,
+		ItemsJson:      "[]",
+		LanguageID:     1,
+	})
+	if err != nil {
+		t.Fatalf("CreateQualityProfile: %v", err)
+	}
+	seriesParams := sqlc.CreateSeriesParams{
+		TvdbID:           91070,
+		Title:            "Valid Show",
+		CleanTitle:       "valid show",
+		SortTitle:        "valid show",
+		TitleSlug:        "valid-show",
+		Status:           "continuing",
+		SeriesType:       "standard",
+		Path:             seriesDir,
+		RootFolderPath:   rootDir,
+		QualityProfileID: qp.ID,
+		Monitored:        1,
+		GenresJson:       "[]",
+		ImagesJson:       "[]",
+		RatingsJson:      "{}",
+		AddedAt:          nowStr,
+	}
+	created, err := st.WriteQueries().CreateSeries(ctx, seriesParams)
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+
+	svc := library.NewSeriesService(st, nil)
+	t.Run("preserves an unmatched location for monitoring-only updates", func(t *testing.T) {
+		legacy := seriesParams
+		legacy.TvdbID++
+		legacy.Title = "Legacy Show"
+		legacy.CleanTitle = "legacy show"
+		legacy.SortTitle = "legacy show"
+		legacy.TitleSlug = "legacy-show"
+		legacy.Path = filepath.Join(outsideDir, "Legacy Show")
+		legacy.RootFolderPath = outsideDir
+		row, err := st.WriteQueries().CreateSeries(ctx, legacy)
+		if err != nil {
+			t.Fatalf("CreateSeries: %v", err)
+		}
+		existing, err := svc.Get(ctx, row.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		existing.Monitored = false
+		updated, err := svc.Update(ctx, *existing)
+		if err != nil {
+			t.Fatalf("Update monitoring: %v", err)
+		}
+		if updated.Monitored || updated.Path != legacy.Path || updated.RootFolderPath != legacy.RootFolderPath {
+			t.Fatalf("Update monitoring = (%v, %q, %q), want (false, %q, %q)",
+				updated.Monitored, updated.Path, updated.RootFolderPath, legacy.Path, legacy.RootFolderPath)
+		}
+	})
+
+	base, err := svc.Get(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	// Updating Path outside configured root folder (even with matching non-configured RootFolderPath) must fail.
+	outsideUpdate := *base
+	outsideUpdate.RootFolderPath = outsideDir
+	outsideUpdate.Path = filepath.Join(outsideDir, "Evil Show")
+	if _, err := svc.Update(ctx, outsideUpdate); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("Update outside configured root error = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+
+	// Updating Path to a symlink inside root that resolves outside configured root must fail.
+	symlinkUpdate := *base
+	symlinkUpdate.RootFolderPath = rootDir
+	symlinkUpdate.Path = filepath.Join(escapeLink, "Nested Show")
+	if _, err := svc.Update(ctx, symlinkUpdate); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("Update symlink escaping configured root error = %v, want ErrPathOutsideAllowedRoot", err)
+	}
+
+	// Updating Path to a valid subdirectory inside configured root must succeed.
+	validUpdate := *base
+	validUpdate.Path = filepath.Join(rootDir, "Valid Show (2024)")
+	updated, err := svc.Update(ctx, validUpdate)
+	if err != nil {
+		t.Fatalf("Update within configured root failed: %v", err)
+	}
+	if updated.Path != filepath.Clean(validUpdate.Path) {
+		t.Fatalf("updated path = %q, want %q", updated.Path, filepath.Clean(validUpdate.Path))
 	}
 }

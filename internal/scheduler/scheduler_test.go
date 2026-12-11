@@ -1204,11 +1204,17 @@ func TestTrackedProgressPropagationAndDebouncedRefresh(t *testing.T) {
 
 type stubSchedulerProber struct{}
 
-func (*stubSchedulerProber) Probe(_ context.Context, _ string) (*domain.MediaInfo, error) {
+func (*stubSchedulerProber) Probe(_ context.Context, path string) (*domain.MediaInfo, error) {
+	runtimeSec := 6300
+	base := strings.ToLower(filepath.Base(path))
+	parent := strings.ToLower(filepath.Base(filepath.Dir(path)))
+	if strings.Contains(base, "sample") || parent == "sample" {
+		runtimeSec = 30
+	}
 	return &domain.MediaInfo{
 		VideoFormat:    "x265",
 		Resolution:     "3840x2160",
-		RuntimeSeconds: 6300,
+		RuntimeSeconds: runtimeSec,
 	}, nil
 }
 

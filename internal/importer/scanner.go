@@ -25,6 +25,8 @@ const (
 var (
 	// ErrDownloadNotReady indicates the download still contains partial markers or recently modified files.
 	ErrDownloadNotReady = errors.New("download is not ready for import")
+	// ErrSourceNotFound indicates the requested source path itself does not exist on disk.
+	ErrSourceNotFound = errors.New("source path not found")
 	// ErrNoVideoFiles indicates no recognized video files were found in the source path.
 	ErrNoVideoFiles = errors.New("no video files found")
 	// ErrSampleOnly indicates only sample video files were found.
@@ -145,6 +147,9 @@ func scanDownloadMedia(
 ) (DownloadScanResult, error) {
 	info, err := os.Stat(resolvedSource)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DownloadScanResult{}, fmt.Errorf("%w: stat source %q: %w", ErrSourceNotFound, resolvedSource, err)
+		}
 		return DownloadScanResult{}, fmt.Errorf("stat source %q: %w", resolvedSource, err)
 	}
 
@@ -195,6 +200,9 @@ func scanDownloadMedia(
 
 			name := d.Name()
 			if d.IsDir() {
+				if isSourceHoldDir(name) {
+					return filepath.SkipDir
+				}
 				if isUnpackingDirName(name) {
 					return fmt.Errorf("%w: unpacking directory %q", ErrDownloadNotReady, entryPath)
 				}
@@ -205,7 +213,7 @@ func scanDownloadMedia(
 				return fmt.Errorf("%w: partial marker %q", ErrDownloadNotReady, entryPath)
 			}
 
-			if strings.HasSuffix(name, TempFileSuffix) {
+			if strings.HasSuffix(name, TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
 				return nil
 			}
 
@@ -253,7 +261,7 @@ func scanDownloadMedia(
 			mi = probed
 			isSample = IsSample(cand.path, mi, runtimeMinutes, sampleMinDuration)
 		} else {
-			isSample = hasSampleNameHeuristic(cand.path)
+			isSample = HasSampleName(cand.path)
 		}
 		if isSample {
 			skippedSamples = append(skippedSamples, SkippedImportFile{
@@ -344,7 +352,7 @@ func IsSample(filePath string, mi *domain.MediaInfo, movieRuntimeMinutes int, sa
 	// runtime-tiered minimums while still enforcing the 120s floor for sample-named files.
 	if threshold == DefaultSampleMinDuration {
 		minSec := 0
-		if hasSampleNameHeuristic(filePath) {
+		if HasSampleName(filePath) {
 			minSec = int(DefaultSampleMinDuration.Seconds())
 		}
 		if movieRuntimeMinutes > 0 {
@@ -361,7 +369,8 @@ func IsSample(filePath string, mi *domain.MediaInfo, movieRuntimeMinutes int, sa
 	return time.Duration(mi.RuntimeSeconds)*time.Second < threshold
 }
 
-func hasSampleNameHeuristic(filePath string) bool {
+// HasSampleName reports whether the file stem or its parent has a sample token.
+func HasSampleName(filePath string) bool {
 	base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
 	parent := filepath.Base(filepath.Dir(filePath))
 	return containsSampleToken(base) || containsSampleToken(parent)

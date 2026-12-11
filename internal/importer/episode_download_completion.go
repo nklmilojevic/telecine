@@ -1,0 +1,259 @@
+package importer
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+var (
+	// ErrEpisodeDownloadUnproven means no import record proves the whole
+	// download imported. Such downloads are never removed automatically.
+	ErrEpisodeDownloadUnproven = errors.New("no import record proves the whole download imported")
+	// ErrEpisodeVideoChanged means an imported video no longer matches its receipt.
+	ErrEpisodeVideoChanged = errors.New("imported video no longer matches its import record")
+)
+
+// EpisodeDownloadKey identifies one client generation of a TV download.
+type EpisodeDownloadKey struct {
+	ClientID    int64
+	DownloadID  string
+	Generation  time.Time // Zero when the client gave no stable generation.
+	SeriesID    int64
+	ClientTitle string // The title the client currently reports.
+}
+
+func (k EpisodeDownloadKey) attemptParams() (sqlc.GetEpisodeImportAttemptParams, bool) {
+	downloadID := strings.ToUpper(strings.TrimSpace(k.DownloadID))
+	if k.ClientID <= 0 || downloadID == "" || k.Generation.IsZero() || k.SeriesID <= 0 {
+		return sqlc.GetEpisodeImportAttemptParams{}, false
+	}
+	return sqlc.GetEpisodeImportAttemptParams{
+		ClientID: k.ClientID, DownloadID: downloadID,
+		Generation: k.Generation.UTC().Format(time.RFC3339Nano), SeriesID: k.SeriesID,
+	}, true
+}
+
+// EpisodeDownloadCompleted reports whether this exact download was recorded
+// complete. It is import evidence for display, not permission to remove data:
+// removal must go through RemoveProvenEpisodeDownload.
+func EpisodeDownloadCompleted(ctx context.Context, st *store.Store, key EpisodeDownloadKey) (bool, error) {
+	attempt, plan, err := loadEpisodeImportAttempt(ctx, st.ReadQueries(), key)
+	if errors.Is(err, ErrEpisodeDownloadUnproven) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return attempt.CompletedAt.Valid && plan.coversDownload(key), nil
+}
+
+// CompleteEpisodeDownload records completion once every episode the grab
+// targeted has a commit receipt whose file and links still verify, and no
+// cleanup for this download is pending.
+func (imp *Importer) CompleteEpisodeDownload(ctx context.Context, key EpisodeDownloadKey, seriesDir string) error {
+	unlock, err := LockSeries(ctx, imp.store, key.SeriesID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	attempt, plan, err := loadEpisodeImportAttempt(ctx, imp.store.ReadQueries(), key)
+	if err != nil {
+		return err
+	}
+	if err := imp.proveEpisodeImport(ctx, attempt, plan, key, seriesDir); err != nil {
+		return err
+	}
+	if attempt.CompletedAt.Valid {
+		return nil
+	}
+	return imp.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
+		return q.CompleteEpisodeImportAttempt(ctx, sqlc.CompleteEpisodeImportAttemptParams{
+			CompletedAt: sql.NullString{String: imp.cfg.Clock().UTC().Format(time.RFC3339Nano), Valid: true},
+			ID:          attempt.ID,
+		})
+	})
+}
+
+// RemoveProvenEpisodeDownload is the only way TV client data is deleted. Under
+// the series lock it re-proves the completed record (installed videos, links,
+// no pending cleanup), checks that the client still reports the imported
+// folder and that every video left there is one the import recorded, and only
+// then calls remove. The lock is held through remove, so library writers that
+// take it cannot invalidate the proof before the client deletes the data.
+func (imp *Importer) RemoveProvenEpisodeDownload(ctx context.Context, key EpisodeDownloadKey, seriesDir, source string, remove func(context.Context) error) error {
+	unlock, err := LockSeries(ctx, imp.store, key.SeriesID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	attempt, plan, err := loadEpisodeImportAttempt(ctx, imp.store.ReadQueries(), key)
+	if err != nil {
+		return err
+	}
+	if !attempt.CompletedAt.Valid {
+		return ErrEpisodeDownloadUnproven
+	}
+	if err := imp.proveEpisodeImport(ctx, attempt, plan, key, seriesDir); err != nil {
+		return err
+	}
+	if filepath.Clean(source) != plan.SourceRoot {
+		return fmt.Errorf("%w: the client now reports %q, not the imported %q", ErrEpisodeDownloadUnproven, source, plan.SourceRoot)
+	}
+	current, err := sourceVideoInventory(plan.SourceRoot)
+	if err != nil {
+		return err
+	}
+	for path, info := range current {
+		// Recorded videos may be gone after a move; any other video, or
+		// different bytes at a recorded path, is not what the import saw.
+		recorded, ok := plan.Inventory[path]
+		if !ok {
+			return fmt.Errorf("%w: %q was added after the import", ErrEpisodeDownloadUnproven, path)
+		}
+		same, err := recorded.matchesFile(ctx, path, info)
+		if err != nil {
+			return fmt.Errorf("verify download video %q: %w", path, err)
+		}
+		if !same {
+			return fmt.Errorf("%w: %q changed after the import", ErrEpisodeDownloadUnproven, path)
+		}
+	}
+	return remove(ctx)
+}
+
+func loadEpisodeImportAttempt(ctx context.Context, q *sqlc.Queries, key EpisodeDownloadKey) (sqlc.EpisodeImportAttempt, episodeImportPlan, error) {
+	params, ok := key.attemptParams()
+	if !ok {
+		return sqlc.EpisodeImportAttempt{}, episodeImportPlan{}, ErrEpisodeDownloadUnproven
+	}
+	attempt, err := q.GetEpisodeImportAttempt(ctx, params)
+	if errors.Is(err, sql.ErrNoRows) {
+		return attempt, episodeImportPlan{}, ErrEpisodeDownloadUnproven
+	}
+	if err != nil {
+		return attempt, episodeImportPlan{}, fmt.Errorf("read episode import attempt %q: %w", params.DownloadID, err)
+	}
+	var plan episodeImportPlan
+	if err := json.Unmarshal([]byte(attempt.PlanJson), &plan); err != nil {
+		return attempt, plan, fmt.Errorf("decode episode import plan %d: %w", attempt.ID, err)
+	}
+	return attempt, plan, nil
+}
+
+// coversDownload reports whether the plan was frozen from the grab for the
+// title the client still reports, with a recorded source inventory.
+func (plan episodeImportPlan) coversDownload(key EpisodeDownloadKey) bool {
+	return plan.Targets.provesWholeDownload() && len(plan.EpisodeIDs) > 0 && len(plan.Inventory) > 0 &&
+		plan.ClientTitle != "" && plan.ClientTitle == strings.TrimSpace(key.ClientTitle)
+}
+
+func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.EpisodeImportAttempt, plan episodeImportPlan, key EpisodeDownloadKey, seriesDir string) error {
+	if !plan.coversDownload(key) {
+		return ErrEpisodeDownloadUnproven
+	}
+	q := imp.store.ReadQueries()
+	receipts, err := q.ListEpisodeImportCommits(ctx, attempt.ID)
+	if err != nil {
+		return fmt.Errorf("list episode import receipts for attempt %d: %w", attempt.ID, err)
+	}
+	proofs := make(videoProofs)
+	imported := make(map[int64]struct{}, len(plan.EpisodeIDs))
+	for _, receipt := range receipts {
+		var video committedEpisodeVideo
+		if err := json.Unmarshal([]byte(receipt.VideoJson), &video); err != nil {
+			return fmt.Errorf("decode episode import receipt for %q: %w", receipt.SourcePath, err)
+		}
+		binding := &episodeVideoBinding{
+			SeriesID: key.SeriesID, FileID: receipt.EpisodeFileID, EpisodeIDs: video.EpisodeIDs,
+			Destination: video.Destination, Identity: video.Identity,
+		}
+		if err := proofs.verify(ctx, imp.store, seriesDir, binding); err != nil {
+			if errors.Is(err, ErrUnboundEpisodeSidecar) {
+				return fmt.Errorf("%w: %q imported from %q: %s", ErrEpisodeVideoChanged, video.Destination, receipt.SourcePath,
+					strings.TrimPrefix(err.Error(), ErrUnboundEpisodeSidecar.Error()+": "))
+			}
+			return fmt.Errorf("verify video imported from %q: %w", receipt.SourcePath, err)
+		}
+		for _, id := range video.EpisodeIDs {
+			imported[id] = struct{}{}
+		}
+	}
+	for _, id := range plan.EpisodeIDs {
+		if _, ok := imported[id]; !ok {
+			// Earlier generations or legacy imports may hold the file, but
+			// they are not this attempt's proof.
+			return fmt.Errorf("%w: grabbed episode %d has no import receipt", ErrEpisodeDownloadUnproven, id)
+		}
+	}
+	actions, err := loadPendingCleanupTx(ctx, q, seriesPendingCleanupKey(key.SeriesID))
+	if err != nil {
+		return err
+	}
+	for _, action := range actions {
+		// Without a client ID an action may still belong to this download.
+		sameClient := action.DownloadClientID == nil || *action.DownloadClientID == key.ClientID
+		if sameClient && strings.EqualFold(strings.TrimSpace(action.DownloadID), strings.TrimSpace(key.DownloadID)) {
+			return fmt.Errorf("cleanup for %q is still pending", action.Path)
+		}
+	}
+	return nil
+}
+
+// sourceVideoInventory lists every video file under root, which may itself be a file.
+func sourceVideoInventory(root string) (map[string]os.FileInfo, error) {
+	videos := make(map[string]os.FileInfo)
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() || !IsVideoFile(path) {
+			return nil
+		}
+		info, err := d.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		videos[filepath.Clean(path)] = info
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list videos in %q: %w", root, err)
+	}
+	return videos, nil
+}
+
+// recordSourceInventory identifies every video under root by content.
+func recordSourceInventory(ctx context.Context, root string) (map[string]fileIdentity, error) {
+	videos, err := sourceVideoInventory(root)
+	if err != nil {
+		return nil, err
+	}
+	inventory := make(map[string]fileIdentity, len(videos))
+	for path, info := range videos {
+		id, err := captureFileIdentityFromSnapshot(ctx, path, info)
+		if err != nil {
+			return nil, err
+		}
+		inventory[path] = id
+	}
+	return inventory, nil
+}

@@ -1087,3 +1087,81 @@ func TestProxyHTTPClient_ClonesDefaultTransportTimeouts(t *testing.T) {
 		t.Fatal("SOCKS5 proxy transport must set DialContext")
 	}
 }
+
+func TestHubFanOutDeduplicatesBeforeSortingRawReleases(t *testing.T) {
+	feedXML := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Dune.2021.1080p.BluRay.x264-LOW</title>
+      <guid>guid-1</guid>
+      <link>https://example.com/1.torrent</link>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/1.torrent" length="1000" type="application/x-bittorrent" />
+      <torznab:attr name="infohash" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />
+      <torznab:attr name="seeders" value="5" />
+    </item>
+    <item>
+      <title>Dune.2021.1080p.BluRay.x264-HIGH</title>
+      <guid>guid-2</guid>
+      <link>https://example.com/2.torrent</link>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/2.torrent" length="1000" type="application/x-bittorrent" />
+      <torznab:attr name="infohash" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />
+      <torznab:attr name="seeders" value="50" />
+    </item>
+    <item>
+      <title>Dune.2021.1080p.BluRay.x264-THIRD</title>
+      <guid>guid-1</guid>
+      <link>https://example.com/3.torrent</link>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/3.torrent" length="1000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="10" />
+    </item>
+  </channel>
+</rss>`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(feedXML))
+	}))
+	defer srv.Close()
+
+	hub := indexer.NewHub(
+		indexer.WithHubConcurrency(1),
+		indexer.WithHubTimeout(3*time.Second),
+	)
+	configs := []domain.IndexerConfig{
+		{
+			ID:       1,
+			Name:     "OverlapIndexer",
+			Kind:     domain.IndexerKindTorznab,
+			Enabled:  true,
+			Priority: 25,
+			Settings: domain.TorznabSettings{
+				BaseURL:    srv.URL,
+				APIKey:     "test-key",
+				Categories: []int{2000},
+			},
+		},
+	}
+
+	res := hub.SearchMovies(context.Background(), configs, nil, indexer.MovieQuery{Title: "Dune", Year: 2021})
+	if len(res.Errors) != 0 {
+		t.Fatalf("unexpected search errors: %+v", res.Errors)
+	}
+	if len(res.Parsed) != 1 {
+		t.Fatalf("expected 1 deduplicated release (preserving input-order key bridging), got %d: %+v", len(res.Parsed), res.Parsed)
+	}
+	if res.Parsed[0].Release.GUID != "guid-2" {
+		t.Fatalf("expected higher-seeder winner guid-2, got %q", res.Parsed[0].Release.GUID)
+	}
+	if len(res.AllParsed) != 3 {
+		t.Fatalf("expected 3 raw sorted releases in AllParsed, got %d", len(res.AllParsed))
+	}
+	if res.AllParsed[0].Release.Seeders == nil || *res.AllParsed[0].Release.Seeders != 50 ||
+		res.AllParsed[1].Release.Seeders == nil || *res.AllParsed[1].Release.Seeders != 10 ||
+		res.AllParsed[2].Release.Seeders == nil || *res.AllParsed[2].Release.Seeders != 5 {
+		t.Fatalf("expected AllParsed sorted by seeders [50, 10, 5], got %+v", res.AllParsed)
+	}
+}

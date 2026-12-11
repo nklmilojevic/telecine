@@ -185,7 +185,21 @@ func (e *Evaluator) EvaluateSpec(spec domain.CustomFormatSpec, input Input) (boo
 		if src == "" {
 			src = domain.QualitySourceUnknown
 		}
-		return applyNegate(src == s.Source, s.Negate), nil
+		mod := input.Quality.Quality.Modifier
+		var ok bool
+		switch s.Source {
+		case domain.QualitySourceTVRaw:
+			ok = src == domain.QualitySourceTV && mod == domain.QualityModifierRawHD
+		case domain.QualitySourceBlurayRaw:
+			ok = src == domain.QualitySourceBluray && (mod == domain.QualityModifierRemux || mod == domain.QualityModifierBRDisk)
+		case domain.QualitySourceTV:
+			ok = src == domain.QualitySourceTV && (!s.DistinguishRaw || mod != domain.QualityModifierRawHD)
+		case domain.QualitySourceBluray:
+			ok = src == domain.QualitySourceBluray && (!s.DistinguishRaw || (mod != domain.QualityModifierRemux && mod != domain.QualityModifierBRDisk))
+		default:
+			ok = src == s.Source
+		}
+		return applyNegate(ok, s.Negate), nil
 
 	case domain.ResolutionSpecification:
 		return applyNegate(input.Quality.Quality.Resolution == s.Resolution, s.Negate), nil

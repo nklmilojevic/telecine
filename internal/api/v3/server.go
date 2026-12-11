@@ -2,7 +2,9 @@ package v3
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,10 +33,11 @@ import (
 )
 
 const (
-	defaultRadarrVersion   = "5.20.0.9600"
-	defaultKeepalivePeriod = 15 * time.Second
-	defaultReleaseCacheTTL = 30 * time.Minute
-	defaultReleaseCacheMax = 2048
+	defaultRadarrVersion        = "5.20.0.9600"
+	defaultKeepalivePeriod      = 15 * time.Second
+	defaultReleaseCacheTTL      = 30 * time.Minute
+	defaultReleaseCacheMax      = 2048
+	settingKeySupersededAPIKeys = "superseded_api_key_fingerprints"
 )
 
 // ServerConfig configures the Radarr v3 compatible HTTP API server.
@@ -70,8 +73,11 @@ type ServerConfig struct {
 type Server struct {
 	cfg                   *config.Config
 	configPath            string
+	syncConfigDir         func(string) error
 	apiKeyMu              sync.RWMutex
 	apiKey                string
+	sessionGeneration     string
+	supersededAPIKeys     map[string]struct{}
 	authMu                sync.RWMutex
 	authWriteMu           sync.Mutex
 	authMethod            string
@@ -159,6 +165,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if subSvc == nil {
 		subSvc = subtitle.NewService(cfg.Store, nil, logger, nil)
 	}
+	if cfg.Library != nil {
+		subSvc.SetMovieLocker(cfg.Library.LockMovie)
+	}
 
 	idxFactory := cfg.IndexerFactory
 	if idxFactory == nil {
@@ -189,10 +198,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	s := &Server{
 		cfg:                   cfg.Config,
 		configPath:            strings.TrimSpace(cfg.ConfigPath),
+		syncConfigDir:         config.SyncConfigDirectory,
 		apiKey:                cfg.Config.APIKey,
 		authMethod:            authMethod,
 		authUsername:          strings.TrimSpace(cfg.Config.AuthUsername),
 		authPasswordHash:      strings.TrimSpace(cfg.Config.AuthPasswordHash),
+		sessionValidator:      cfg.SessionValidator,
 		loginLimiter:          newLoginRateLimiter(nowFn),
 		store:                 cfg.Store,
 		library:               cfg.Library,
@@ -218,13 +229,20 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		mux:                   http.NewServeMux(),
 		releaseCache:          newReleaseCache(defaultReleaseCacheTTL, defaultReleaseCacheMax, nowFn),
 	}
-	if cfg.SessionValidator != nil {
-		s.sessionValidator = cfg.SessionValidator
-	} else {
-		s.sessionValidator = s.ValidateBrowserSession
-	}
 	if s.authPasswordHash != "" && s.redactor != nil {
 		s.redactor.AddSecrets(s.authPasswordHash)
+	}
+	if err := s.recoverAPIKeyRotation(context.Background()); err != nil {
+		return nil, fmt.Errorf("recover API key rotation: %w", err)
+	}
+	if err := s.loadSessionGeneration(context.Background()); err != nil {
+		return nil, fmt.Errorf("load browser session generation: %w", err)
+	}
+	if err := s.loadSupersededAPIKeys(context.Background()); err != nil {
+		return nil, fmt.Errorf("load superseded api key fingerprints: %w", err)
+	}
+	if s.store != nil {
+		s.reconcilePendingMovieMoves(context.Background())
 	}
 
 	s.registerRoutes()
@@ -248,17 +266,104 @@ func (s *Server) currentAPIKey() string {
 	return s.apiKey
 }
 
-func (s *Server) setAPIKey(newKey string) {
-	trimmed := strings.TrimSpace(newKey)
+func apiKeyFingerprint(key string) string {
+	trimmed := strings.TrimSpace(key)
 	if trimmed == "" {
-		return
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) loadSupersededAPIKeys(ctx context.Context) error {
+	if s.store == nil {
+		return nil
+	}
+	row, err := s.store.ReadQueries().GetSetting(ctx, settingKeySupersededAPIKeys)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var fps []string
+	if err := json.Unmarshal([]byte(row.ValueJson), &fps); err != nil {
+		return fmt.Errorf("decode %s setting: %w", settingKeySupersededAPIKeys, err)
+	}
+	loaded := make(map[string]struct{}, len(fps))
+	for _, fp := range fps {
+		clean := strings.TrimSpace(fp)
+		if clean != "" {
+			loaded[clean] = struct{}{}
+		}
+	}
+	if currentFP := apiKeyFingerprint(s.apiKey); currentFP != "" {
+		delete(loaded, currentFP)
 	}
 	s.apiKeyMu.Lock()
-	s.apiKey = trimmed
+	s.supersededAPIKeys = loaded
 	s.apiKeyMu.Unlock()
-	if s.redactor != nil {
-		s.redactor.AddSecrets(trimmed)
+	return nil
+}
+
+func (s *Server) nextSupersededAPIKeyFingerprints(prevKey, nextKey string) []string {
+	prevFP := apiKeyFingerprint(prevKey)
+	nextFP := apiKeyFingerprint(nextKey)
+
+	s.apiKeyMu.RLock()
+	merged := make(map[string]struct{}, len(s.supersededAPIKeys)+1)
+	for fp := range s.supersededAPIKeys {
+		merged[fp] = struct{}{}
 	}
+	s.apiKeyMu.RUnlock()
+
+	if prevFP != "" && prevFP != nextFP {
+		merged[prevFP] = struct{}{}
+	}
+	if nextFP != "" {
+		delete(merged, nextFP)
+	}
+
+	out := make([]string, 0, len(merged))
+	for fp := range merged {
+		out = append(out, fp)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *Server) setAPIKey(newKey, sessionGeneration string) {
+	nextFP := apiKeyFingerprint(newKey)
+	s.apiKeyMu.Lock()
+	if prevFP := apiKeyFingerprint(s.apiKey); prevFP != "" && prevFP != nextFP {
+		if s.supersededAPIKeys == nil {
+			s.supersededAPIKeys = make(map[string]struct{})
+		}
+		s.supersededAPIKeys[prevFP] = struct{}{}
+	}
+	if nextFP != "" {
+		delete(s.supersededAPIKeys, nextFP)
+	}
+	s.apiKey = newKey
+	s.sessionGeneration = sessionGeneration
+	s.apiKeyMu.Unlock()
+
+	s.authMu.Lock()
+	if s.cfg != nil {
+		s.cfg.APIKey = newKey
+	}
+	s.authMu.Unlock()
+}
+
+func (s *Server) isSupersededAPIKey(candidate string) bool {
+	fp := apiKeyFingerprint(candidate)
+	if fp == "" {
+		return false
+	}
+	s.apiKeyMu.RLock()
+	defer s.apiKeyMu.RUnlock()
+	_, found := s.supersededAPIKeys[fp]
+	return found
 }
 
 // ServeHTTP delegates HTTP requests through the server's middleware stack.

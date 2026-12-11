@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -18,6 +17,7 @@
 		Captions
 	} from '@lucide/svelte';
 	import { api, ApiError } from '$lib/api';
+	import { createDetailRoute } from '$lib/detail-route';
 	import { eventStore } from '$lib/events.svelte';
 	import { toastStore } from '$lib/toast.svelte';
 	import type {
@@ -33,15 +33,14 @@
 		formatRuntime,
 		getMovieStatusBadge,
 		movieFanartUrl,
-		moviePosterUrl
+		moviePosterUrl,
+		parsePositiveSafeIntegerId
 	} from '$lib/utils';
 	import FilmPoster from '$lib/components/FilmPoster.svelte';
 	import StatusPill from '$lib/components/StatusPill.svelte';
 	import ModalDialog from '$lib/components/ModalDialog.svelte';
 	import InteractiveSearchModal from '$lib/components/InteractiveSearchModal.svelte';
 	import SubtitleModal from '$lib/components/SubtitleModal.svelte';
-
-	const movieId = $derived(Number(page.params.id));
 
 	let subtitlesOpen = $state(false);
 
@@ -69,42 +68,52 @@
 	let addImportExclusion = $state(false);
 	let deleting = $state(false);
 
-	async function loadDetail(silent = false) {
-		if (!movieId || Number.isNaN(movieId)) {
-			error = 'Invalid movie ID';
-			loading = false;
-			return;
-		}
-		if (!silent) loading = true;
-		error = '';
-		try {
-			const [m, hist, profs, roots] = await Promise.all([
-				api.getMovie(movieId),
-				api.getMovieHistory(movieId),
+	const detailRoute = createDetailRoute({
+		label: 'Movie',
+		load: (id, primary) =>
+			Promise.all([
+				primary(api.getMovie(id)),
+				api.getMovieHistory(id),
 				api.listQualityProfiles(),
 				api.listRootFolders()
-			]);
-			movie = m;
-			history = hist;
-			profiles = profs;
-			rootFolders = roots;
-		} catch (err) {
-			error = err instanceof ApiError ? err.message : 'Failed to load movie';
-		} finally {
-			loading = false;
+			]),
+		hasDetail: () => movie !== null,
+		apply: ([nextMovie, nextHistory, nextProfiles, nextRootFolders]) => {
+			movie = nextMovie;
+			history = nextHistory;
+			profiles = nextProfiles;
+			rootFolders = nextRootFolders;
+		},
+		clear: () => {
+			movie = null;
+			history = [];
+		},
+		setStatus: (isLoading, message) => {
+			loading = isLoading;
+			error = message;
 		}
-	}
-
-	onMount(() => {
-		void loadDetail();
 	});
 
-	let lastSeenRevision = 0;
+	$effect(() => {
+		const id = parsePositiveSafeIntegerId(page.params.id);
+		interactiveOpen = false;
+		subtitlesOpen = false;
+		editOpen = false;
+		deleteOpen = false;
+		deleteFiles = false;
+		addImportExclusion = false;
+		editMoveFiles = false;
+		savingEdit = false;
+		deleting = false;
+		return detailRoute.begin(id);
+	});
+
+	let lastSeenRevision = $state.snapshot(eventStore.moviesRevision);
 	$effect(() => {
 		const rev = eventStore.moviesRevision;
 		if (rev > lastSeenRevision) {
 			lastSeenRevision = rev;
-			void loadDetail(true);
+			detailRoute.refresh();
 		}
 	});
 
@@ -118,25 +127,36 @@
 		editOpen = true;
 	}
 
+	function openDeleteModal() {
+		deleteFiles = false;
+		addImportExclusion = false;
+		deleteOpen = true;
+	}
+
 	async function triggerCommand(name: string, label: string) {
-		if (!movie) return;
+		const target = movie;
+		if (!target) return;
 		try {
 			await api.postCommand({
 				name,
-				movieId: movie.id,
-				movieIds: [movie.id]
+				movieId: target.id,
+				movieIds: [target.id]
 			});
-			toastStore.info(`${label} queued`, movie.title);
+			toastStore.info(`${label} queued`, target.title);
 		} catch (err) {
 			toastStore.error(`${label} failed`, err instanceof ApiError ? err.message : 'Command error');
 		}
 	}
 
 	async function toggleMonitored() {
-		if (!movie) return;
+		const target = movie;
+		if (!target) return;
+		const visit = detailRoute.visit;
 		try {
-			const updated = await api.updateMovie({ ...movie, monitored: !movie.monitored });
-			movie = updated;
+			const updated = await api.updateMovie({ ...target, monitored: !target.monitored });
+			if (visit === detailRoute.visit) {
+				movie = updated;
+			}
 			toastStore.success(updated.monitored ? 'Movie monitored' : 'Movie unmonitored', updated.title);
 		} catch (err) {
 			toastStore.error('Update failed', err instanceof ApiError ? err.message : 'Error');
@@ -145,16 +165,18 @@
 
 	async function saveEdit(e: SubmitEvent) {
 		e.preventDefault();
-		if (!movie) return;
+		const target = movie;
+		if (!target) return;
+		const visit = detailRoute.visit;
 		savingEdit = true;
 		try {
 			const nextPath =
-				editRootFolder && movie.folderName
-					? `${editRootFolder.replace(/\/+$/, '')}/${movie.folderName}`
-					: movie.path;
+				editRootFolder && target.folderName
+					? `${editRootFolder.replace(/\/+$/, '')}/${target.folderName}`
+					: target.path;
 			const updated = await api.updateMovie(
 				{
-					...movie,
+					...target,
 					monitored: editMonitored,
 					qualityProfileId: editProfileId,
 					minimumAvailability: editMinAvailability,
@@ -163,28 +185,38 @@
 				},
 				editMoveFiles
 			);
-			movie = updated;
-			editOpen = false;
+			if (visit === detailRoute.visit) {
+				movie = updated;
+				editOpen = false;
+			}
 			toastStore.success('Saved movie settings', updated.title);
 		} catch (err) {
 			toastStore.error('Failed to update movie', err instanceof ApiError ? err.message : 'Error');
 		} finally {
-			savingEdit = false;
+			if (visit === detailRoute.visit) {
+				savingEdit = false;
+			}
 		}
 	}
 
 	async function confirmDelete() {
-		if (!movie) return;
+		const target = movie;
+		if (!target) return;
+		const visit = detailRoute.visit;
 		deleting = true;
 		try {
-			await api.deleteMovie(movie.id, deleteFiles, addImportExclusion);
-			toastStore.success('Deleted movie', movie.title);
-			deleteOpen = false;
-			await goto(resolve('/'));
+			await api.deleteMovie(target.id, deleteFiles, addImportExclusion);
+			toastStore.success('Deleted movie', target.title);
+			if (visit === detailRoute.visit) {
+				deleteOpen = false;
+				await goto(resolve('/'));
+			}
 		} catch (err) {
 			toastStore.error('Delete failed', err instanceof ApiError ? err.message : 'Error');
 		} finally {
-			deleting = false;
+			if (visit === detailRoute.visit) {
+				deleting = false;
+			}
 		}
 	}
 
@@ -409,7 +441,7 @@
 
 						<button
 							type="button"
-							onclick={() => (deleteOpen = true)}
+							onclick={openDeleteModal}
 							class="inline-flex items-center gap-1.5 px-2 py-2 text-[13px] font-medium text-rose-400 transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:text-rose-300 sm:ml-auto"
 						>
 							<Trash2 size={14} />
@@ -548,7 +580,7 @@
 			movieTitle={movie.title}
 			movieYear={movie.year}
 			onclose={() => (interactiveOpen = false)}
-			ongrabbed={() => void loadDetail(true)}
+			ongrabbed={() => detailRoute.refresh()}
 		/>
 
 		<!-- Edit Movie Modal -->

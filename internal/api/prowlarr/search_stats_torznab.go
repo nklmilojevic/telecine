@@ -2,7 +2,9 @@ package prowlarr
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,11 +168,11 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res := s.hub.SearchGeneral(r.Context(), indexers, proxies, searchQuery)
-	s.cache.put(res.Parsed)
+	kept := s.cache.put(res.Parsed)
 
 	now := s.now()
-	out := make([]SearchResultResource, 0, len(res.Parsed))
-	for _, entry := range res.Parsed {
+	out := make([]SearchResultResource, 0, len(kept))
+	for _, entry := range kept {
 		out = append(out, parsedReleaseToSearchResource(entry, now))
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -201,7 +203,8 @@ func (s *Server) handleGrabSearchResult(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if cached, ok := s.cache.get(req.IndexerID, req.GUID); ok {
+	cached, hasCached := s.cache.get(req.IndexerID, req.GUID)
+	if hasCached {
 		if req.Title == "" {
 			req.Title = cached.release.Title
 		}
@@ -231,7 +234,12 @@ func (s *Server) handleGrabSearchResult(w http.ResponseWriter, r *http.Request) 
 	}
 
 	start := s.now()
-	err := s.grabRelease(r.Context(), req)
+	var err error
+	if s.grabRelease != nil {
+		err = s.grabRelease(r.Context(), req)
+	} else {
+		err = s.defaultGrabReleaseWithCached(r.Context(), req, cached, hasCached)
+	}
 	elapsed := s.now().Sub(start)
 
 	errMsg := ""
@@ -251,7 +259,7 @@ func (s *Server) handleGrabSearchResult(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) defaultGrabRelease(ctx context.Context, req SearchGrabRequest) error {
+func (s *Server) defaultGrabReleaseWithCached(ctx context.Context, req SearchGrabRequest, cached cachedSearchEntry, hasCached bool) error {
 	if s.downloadClientFactory == nil {
 		return fmt.Errorf("no download client factory configured")
 	}
@@ -303,15 +311,143 @@ func (s *Server) defaultGrabRelease(ctx context.Context, req SearchGrabRequest) 
 	}
 
 	mediaType := domain.MediaType(strings.ToLower(strings.TrimSpace(req.MediaType)))
-	if _, err := client.Add(ctx, download.AddRequest{
+	addReq := download.AddRequest{
 		Title:       req.Title,
 		DownloadURL: dlURL,
 		MediaType:   mediaType,
 		InfoHash:    req.InfoHash,
-	}); err != nil {
+	}
+
+	if matched[0].Kind == domain.DownloadClientKindBlackhole {
+		if strings.HasPrefix(strings.ToLower(dlURL), "magnet:") {
+			if targetProto != domain.ProtocolTorrent {
+				return fmt.Errorf("magnet download is not valid for %s blackhole client", targetProto)
+			}
+			addReq.Filename = blackholeMagnetFilename(req.IndexerID, req.GUID, req.Title, matched[0])
+		} else {
+			if !hasCached || strings.TrimSpace(cached.release.DownloadURL) == "" {
+				return fmt.Errorf("blackhole grab requires a cached indexer release downloadUrl")
+			}
+			trustedURL := strings.TrimSpace(cached.release.DownloadURL)
+			if strings.HasPrefix(strings.ToLower(trustedURL), "magnet:") {
+				if targetProto != domain.ProtocolTorrent {
+					return fmt.Errorf("cached magnet download is not valid for %s blackhole client", targetProto)
+				}
+				addReq.DownloadURL = trustedURL
+				addReq.Filename = blackholeMagnetFilename(req.IndexerID, req.GUID, req.Title, matched[0])
+			} else {
+				idxCfg, err := s.getIndexer(ctx, req.IndexerID)
+				if err != nil {
+					return fmt.Errorf("load indexer %d for blackhole grab: %w", req.IndexerID, err)
+				}
+				proxies, err := s.loadProxies(ctx)
+				if err != nil {
+					return fmt.Errorf("list indexer proxies: %w", err)
+				}
+				idxClient, err := s.indexerClientFactory(idxCfg, indexer.ResolveProxy(idxCfg.Tags, proxies))
+				if err != nil {
+					return fmt.Errorf("init indexer %q for blackhole grab: %w", idxCfg.Name, err)
+				}
+				payload, err := idxClient.FetchDownload(ctx, trustedURL)
+				if err != nil {
+					return fmt.Errorf("fetch release payload from %q: %w", idxCfg.Name, err)
+				}
+				if payload == nil || (len(payload.Data) == 0 && strings.TrimSpace(payload.MagnetURL) == "") {
+					return fmt.Errorf("indexer %q returned empty release payload", idxCfg.Name)
+				}
+				payloadProto := payload.Protocol
+				if payloadProto == "" && strings.TrimSpace(payload.MagnetURL) != "" {
+					payloadProto = domain.ProtocolTorrent
+				}
+				if payloadProto != targetProto {
+					return fmt.Errorf("indexer %q returned %s payload for %s blackhole client", idxCfg.Name, payloadProto, targetProto)
+				}
+				if len(payload.Data) > 0 {
+					addReq.Data = payload.Data
+					addReq.Filename = blackholeReleaseFilename(req.IndexerID, req.GUID, req.Title, targetProto)
+					addReq.DownloadURL = trustedURL
+				} else if magnetURL := strings.TrimSpace(payload.MagnetURL); magnetURL != "" {
+					if targetProto != domain.ProtocolTorrent {
+						return fmt.Errorf("indexer %q redirected to magnet for %s blackhole client", idxCfg.Name, targetProto)
+					}
+					addReq.DownloadURL = magnetURL
+					addReq.Filename = blackholeMagnetFilename(req.IndexerID, req.GUID, req.Title, matched[0])
+				}
+			}
+		}
+	}
+
+	if _, err := client.Add(ctx, addReq); err != nil {
 		return fmt.Errorf("submit grab to %q: %w", matched[0].Name, err)
 	}
 	return nil
+}
+
+const maxBlackholeStemLen = 120
+
+func blackholeReleaseFilename(indexerID int64, guid, title string, proto domain.Protocol) string {
+	ext := ".torrent"
+	if proto == domain.ProtocolUsenet {
+		ext = ".nzb"
+	}
+	return blackholeReleaseFilenameWithExt(indexerID, guid, title, ext)
+}
+
+func blackholeMagnetFilename(indexerID int64, guid, title string, cfg domain.DownloadClientConfig) string {
+	return blackholeReleaseFilenameWithExt(indexerID, guid, title, blackholeMagnetExtension(cfg))
+}
+
+func blackholeMagnetExtension(cfg domain.DownloadClientConfig) string {
+	var ext string
+	switch s := cfg.Settings.(type) {
+	case domain.BlackholeSettings:
+		ext = strings.TrimSpace(s.MagnetFileExtension)
+	case *domain.BlackholeSettings:
+		if s != nil {
+			ext = strings.TrimSpace(s.MagnetFileExtension)
+		}
+	}
+	if ext == "" {
+		return ".magnet"
+	}
+	if !strings.HasPrefix(ext, ".") {
+		return "." + ext
+	}
+	return ext
+}
+
+func blackholeReleaseFilenameWithExt(indexerID int64, guid, title, ext string) string {
+	sum := sha256.Sum256([]byte(guid))
+	digest := hex.EncodeToString(sum[:8])
+	stem := sanitizeBlackholeStem(title)
+	if stem == "" {
+		stem = "release"
+	}
+	return fmt.Sprintf("%s-idx%d-%s%s", stem, indexerID, digest, ext)
+}
+
+func sanitizeBlackholeStem(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxBlackholeStemLen))
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= maxBlackholeStemLen {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), "._-")
+	for strings.Contains(out, "..") {
+		out = strings.ReplaceAll(out, "..", "_")
+	}
+	return out
 }
 
 func (s *Server) handleIndexerStats(w http.ResponseWriter, r *http.Request) {
@@ -544,7 +680,6 @@ func (s *Server) handleTorznabProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res := s.hub.SearchGeneral(r.Context(), selected, proxies, sq)
-	s.cache.put(res.Parsed)
 
 	xmlBytes, err := indexer.RenderTorznabXMLWithAttrs(res.Parsed, feedTitle)
 	if err != nil {
@@ -571,7 +706,7 @@ func (s *Server) buildTorznabCaps(ctx context.Context, indexers []domain.Indexer
 		if !cfg.Enabled {
 			continue
 		}
-		if client, err := s.indexerClientFactory(cfg, matchIndexerProxy(cfg, proxies)); err == nil {
+		if client, err := s.indexerClientFactory(cfg, indexer.ResolveProxy(cfg.Tags, proxies)); err == nil {
 			if caps, cerr := client.Test(ctx); cerr == nil && caps != nil {
 				for _, c := range caps.Categories {
 					catSeen[c.ID] = c
@@ -766,6 +901,18 @@ func downloadClientProtocol(cfg domain.DownloadClientConfig) domain.Protocol {
 	switch cfg.Kind {
 	case domain.DownloadClientKindSABnzbd, domain.DownloadClientKindNZBGet:
 		return domain.ProtocolUsenet
+	case domain.DownloadClientKindBlackhole:
+		switch st := cfg.Settings.(type) {
+		case domain.BlackholeSettings:
+			if st.Protocol.Valid() {
+				return st.Protocol
+			}
+		case *domain.BlackholeSettings:
+			if st != nil && st.Protocol.Valid() {
+				return st.Protocol
+			}
+		}
+		return domain.ProtocolTorrent
 	default:
 		return domain.ProtocolTorrent
 	}

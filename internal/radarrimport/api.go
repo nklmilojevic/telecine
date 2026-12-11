@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationcred"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 )
 
@@ -45,7 +46,7 @@ func ReadLiveAPI(ctx context.Context, baseURL, apiKey string, includeHistory boo
 	}
 	u, err := url.Parse(trimmedURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return Snapshot{}, fmt.Errorf("invalid radarr URL %q", baseURL)
+		return Snapshot{}, fmt.Errorf("invalid radarr URL")
 	}
 	trimmedKey := strings.TrimSpace(apiKey)
 	if trimmedKey == "" {
@@ -53,13 +54,13 @@ func ReadLiveAPI(ctx context.Context, baseURL, apiKey string, includeHistory boo
 	}
 
 	c := &apiClient{
-		baseURL:    trimmedURL,
-		apiKey:     trimmedKey,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		baseURL: trimmedURL,
+		apiKey:  trimmedKey,
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.httpClient = migrationcred.SameOriginClient(c.httpClient, u)
 
 	snap := Snapshot{
 		Source:       "live_api",
@@ -125,26 +126,26 @@ func (c *apiClient) getJSON(ctx context.Context, path string, dst any) error {
 	reqURL := c.baseURL + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return fmt.Errorf("build request %s: %w", path, err)
+		return fmt.Errorf("build request %s: %w", path, migrationcred.SafeRequestError(err))
 	}
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("GET %s: %w", path, err)
+		return fmt.Errorf("GET %s: %w", path, migrationcred.SafeRequestError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("GET %s returned HTTP %d", path, resp.StatusCode)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
-		return fmt.Errorf("read response %s: %w", path, err)
+		return fmt.Errorf("read response %s: %w", path, migrationcred.SafeRequestError(err))
 	}
 	if int64(len(body)) > maxAPIResponseBytes {
 		return fmt.Errorf("response from %s exceeds %d bytes", path, maxAPIResponseBytes)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("GET %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("decode %s JSON: %w", path, err)

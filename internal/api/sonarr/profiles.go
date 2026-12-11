@@ -131,6 +131,10 @@ func (s *Server) handleGetCustomFormat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	if !strings.EqualFold(row.MediaType, string(domain.MediaTypeSeries)) {
+		writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
+		return
+	}
 	cf, err := customFormatFromSQLC(row)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -147,7 +151,7 @@ func (s *Server) handleCreateCustomFormat(w http.ResponseWriter, r *http.Request
 	}
 	res.ID = 0
 
-	cf, failures := s.validateAndBuildCustomFormat(r.Context(), res)
+	cf, failures := s.validateAndBuildCustomFormat(r.Context(), res, nil)
 	if len(failures) > 0 {
 		writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
 		return
@@ -215,7 +219,8 @@ func (s *Server) handleUpdateCustomFormat(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if _, err := s.store.ReadQueries().GetCustomFormat(r.Context(), id); err != nil {
+	existingRow, err := s.store.ReadQueries().GetCustomFormat(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
 			return
@@ -223,8 +228,17 @@ func (s *Server) handleUpdateCustomFormat(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	if !strings.EqualFold(existingRow.MediaType, string(domain.MediaTypeSeries)) {
+		writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
+		return
+	}
 
-	cf, failures := s.validateAndBuildCustomFormat(r.Context(), res)
+	existing, err := customFormatFromSQLC(existingRow)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	cf, failures := s.validateAndBuildCustomFormat(r.Context(), res, existing.Specifications)
 	if len(failures) > 0 {
 		writeValidationErrors(w, http.StatusBadRequest, failures, s.redactor)
 		return
@@ -273,12 +287,17 @@ func (s *Server) handleDeleteCustomFormat(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 		return
 	}
-	if _, err := s.store.ReadQueries().GetCustomFormat(r.Context(), id); err != nil {
+	existingRow, err := s.store.ReadQueries().GetCustomFormat(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if !strings.EqualFold(existingRow.MediaType, string(domain.MediaTypeSeries)) {
+		writeError(w, http.StatusNotFound, "Custom format not found", s.redactor)
 		return
 	}
 
@@ -315,6 +334,9 @@ func (s *Server) handleBulkUpdateCustomFormats(w http.ResponseWriter, r *http.Re
 			row, err := q.GetCustomFormat(r.Context(), id)
 			if err != nil {
 				return err
+			}
+			if !strings.EqualFold(row.MediaType, string(domain.MediaTypeSeries)) {
+				return sql.ErrNoRows
 			}
 			inc := row.IncludeCustomFormatWhenRenaming
 			if req.IncludeCustomFormatWhenRenaming != nil {
@@ -356,12 +378,27 @@ func (s *Server) handleBulkDeleteCustomFormats(w http.ResponseWriter, r *http.Re
 	}
 	if len(req.IDs) > 0 {
 		if err := s.store.WithTx(r.Context(), func(q *sqlc.Queries) error {
+			deletedIDs := make([]int64, 0, len(req.IDs))
 			for _, id := range req.IDs {
+				row, err := q.GetCustomFormat(r.Context(), id)
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						continue
+					}
+					return err
+				}
+				if !strings.EqualFold(row.MediaType, string(domain.MediaTypeSeries)) {
+					continue
+				}
 				if err := q.DeleteCustomFormat(r.Context(), id); err != nil {
 					return err
 				}
+				deletedIDs = append(deletedIDs, id)
 			}
-			return syncProfilesCustomFormatDeleted(r.Context(), q, req.IDs)
+			if len(deletedIDs) == 0 {
+				return nil
+			}
+			return syncProfilesCustomFormatDeleted(r.Context(), q, deletedIDs)
 		}); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
@@ -374,7 +411,7 @@ func (s *Server) handleCustomFormatSchema(w http.ResponseWriter, _ *http.Request
 	writeJSON(w, http.StatusOK, customFormatSchemaResources())
 }
 
-func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFormatResource) (domain.CustomFormat, []ValidationFailure) {
+func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFormatResource, existingSpecs []domain.CustomFormatSpecification) (domain.CustomFormat, []ValidationFailure) {
 	var failures []ValidationFailure
 	name := strings.TrimSpace(res.Name)
 	if name == "" {
@@ -404,6 +441,14 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 		})
 	}
 
+	// A stored condition may hold a movie-only source (imported from telecine
+	// data). Editing the format may keep it on that condition but not add it.
+	retained := make(map[retainedSource]bool)
+	for _, spec := range existingSpecs {
+		if source, ok := spec.Spec.(domain.SourceSpecification); ok {
+			retained[retainedSource{source.Name, source.Source}] = true
+		}
+	}
 	specs := make([]domain.CustomFormatSpecification, 0, len(res.Specifications))
 	for i, schema := range res.Specifications {
 		if strings.TrimSpace(schema.Name) == "" {
@@ -413,7 +458,7 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 			})
 			continue
 		}
-		spec, err := customFormatSpecFromSchema(schema)
+		spec, err := customFormatSpecFromSchema(schema, retained)
 		if err != nil {
 			var pve *ProviderValidationError
 			if errors.As(err, &pve) {
@@ -432,6 +477,7 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 	if len(failures) > 0 {
 		return domain.CustomFormat{}, failures
 	}
+	preserveSourceMatching(specs, existingSpecs)
 
 	inc := false
 	if res.IncludeCustomFormatWhenRenaming != nil {
@@ -444,6 +490,38 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 		IncludeCustomFormatWhenRenaming: inc,
 		Specifications:                  specs,
 	}, nil
+}
+
+type retainedSource struct {
+	condition string
+	source    domain.QualitySource
+}
+
+func preserveSourceMatching(specs, existing []domain.CustomFormatSpecification) {
+	if len(existing) == 0 {
+		return
+	}
+	type sourceCondition struct {
+		name   string
+		source domain.QualitySource
+	}
+	stored := make(map[sourceCondition][]bool)
+	for _, spec := range existing {
+		if source, ok := spec.Spec.(domain.SourceSpecification); ok {
+			key := sourceCondition{source.Name, source.Source}
+			stored[key] = append(stored[key], source.DistinguishRaw)
+		}
+	}
+	for i, spec := range specs {
+		if source, ok := spec.Spec.(domain.SourceSpecification); ok {
+			key := sourceCondition{source.Name, source.Source}
+			if matches := stored[key]; len(matches) > 0 {
+				source.DistinguishRaw = matches[0]
+				specs[i].Spec = source
+				stored[key] = matches[1:]
+			}
+		}
+	}
 }
 
 func syncProfilesCustomFormatAdded(ctx context.Context, q *sqlc.Queries, cfID int64) error {
@@ -588,6 +666,10 @@ func (s *Server) handleGetQualityProfile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}
+	if !strings.EqualFold(row.MediaType, string(domain.MediaTypeSeries)) {
+		writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
+		return
+	}
 	qp, err := qualityProfileFromSQLC(row)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -680,12 +762,17 @@ func (s *Server) handleUpdateQualityProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if _, err := s.store.ReadQueries().GetQualityProfile(r.Context(), id); err != nil {
+	existingRow, err := s.store.ReadQueries().GetQualityProfile(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if !strings.EqualFold(existingRow.MediaType, string(domain.MediaTypeSeries)) {
+		writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
 		return
 	}
 
@@ -749,12 +836,17 @@ func (s *Server) handleDeleteQualityProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	q := s.store.ReadQueries()
-	if _, err := q.GetQualityProfile(r.Context(), id); err != nil {
+	existingRow, err := q.GetQualityProfile(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if !strings.EqualFold(existingRow.MediaType, string(domain.MediaTypeSeries)) {
+		writeError(w, http.StatusNotFound, "Quality profile not found", s.redactor)
 		return
 	}
 

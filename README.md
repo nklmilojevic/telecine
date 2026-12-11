@@ -86,6 +86,32 @@ Telecine reads `config.yaml` (or `.toml`) from `--data-dir` (default `./data`, `
 | Torznab Proxy | `/prowlarr/all/api`, `/prowlarr/{id}/api` | — |
 | Health Probe | `/ping` | `:8989/ping` |
 
+### Rotate an API key
+
+Authenticate with the current key and send the replacement to the Radarr-compatible
+host endpoint. Omit `apiKey` when editing other host settings, and save changes to
+host passwords or client secrets in a separate request before rotating.
+
+In a private directory, create `current-key.header` and `replacement-key.json` with
+permissions `0600` before entering either key. Use a trusted editor (without backup
+files) to put `X-Api-Key: <current key>` on a single line in the header file and
+`{"apiKey":"<replacement key>"}` in the JSON file. Run curl from that directory:
+
+```bash
+curl --silent --show-error --output /dev/null --write-out '%{http_code}\n' \
+  --request PUT 'http://localhost:8080/api/v3/config/host?rotateApiKey=true' \
+  --header @current-key.header \
+  --header 'Content-Type: application/json' \
+  --data-binary @replacement-key.json
+```
+
+A `202` response means rotation succeeded. Remove both credential files afterward.
+
+To deliberately restore a previously superseded key, use `allowSupersededApiKey=true`
+instead. If `TELECINE_API_KEY` manages the key, change the environment variable and
+restart Telecine instead. Live rotation is unavailable on Windows and requires a
+filesystem that supports durable config directory sync.
+
 ## Migrating from Radarr, Sonarr, Prowlarr, or Bazarr
 
 Upload backup `.zip` archives (or connect to a live instance) directly in the web UI at `/migration`, or run the CLI:
@@ -100,17 +126,28 @@ printf '%s\n' "$BAZARR_API_KEY" | telecine import-bazarr --url http://bazarr:676
 
 Re-running any import is idempotent and skips unsupported providers with an explicit summary. For Bazarr, live API imports migrate settings, providers, language profiles, and movie/series profile assignments; supply a backup `.zip` (or `--from-db bazarr.db`) to also migrate subtitle history and blocklist.
 
+For `import-radarr --dry-run` against an existing Telecine database, allow enough space in the system temporary directory for a private database copy, including WAL data. On Unix, set `TMPDIR` to use another volume.
+
+Sonarr live API imports are limited to 500 pages each for history and blocklist (200 entries per page). If either exceeds that limit, import a Sonarr backup ZIP or offline `sonarr.db` with `--from-db` instead.
+
 ## Development
 
-Requirements: Go 1.27.4+, Node 22+ & pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
+Requirements: Go 1.27.4+, Node `^22.12.0 || >=24`, pnpm 12, `ffprobe` (for MediaInfo/importer tests), `golangci-lint`, `sqlc`.
 
 ```bash
-make build-ui      # Build SvelteKit UI into internal/webui/dist
-make build         # Build static bin/telecine
-make test          # Run full race-enabled Go test suite
-make lint          # Run golangci-lint
-make test-ui-smoke # Run headless Chrome UI smoke tests
-docker buildx bake # Build local multi-stage container image
+make build-ui       # Build SvelteKit UI into internal/webui/dist
+make build          # Build static bin/telecine
+make test           # Run full race-enabled Go test suite
+make lint           # Run golangci-lint
+pnpm --dir web test # Run frontend unit tests
+make test-ui-smoke  # Run headless Chrome UI smoke tests
+docker buildx bake  # Build local multi-stage container image
+```
+
+To run the Vite dev server against a local Go backend, `pnpm --dir web dev` proxies `/api`, `/sonarr`, `/prowlarr`, and `/ping` to `http://127.0.0.1:8080` by default. Set `TELECINE_DEV_BACKEND` in your shell or `web/.env.local` to point the dev proxy at a backend on another host or port:
+
+```bash
+TELECINE_DEV_BACKEND=http://127.0.0.1:7878 pnpm --dir web dev
 ```
 
 ## License

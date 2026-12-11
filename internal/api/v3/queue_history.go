@@ -1029,10 +1029,23 @@ func (s *Server) handleGetManualImport(w http.ResponseWriter, r *http.Request) {
 		forcedMovieID = id
 	}
 
+	ctx := r.Context()
 	if folder == "" && downloadID != "" && s.service != nil {
 		for _, td := range s.service.TrackedDownloads() {
 			if strings.EqualFold(strings.TrimSpace(td.ID), downloadID) {
-				folder = strings.TrimSpace(td.OutputPath)
+				rawOutput := strings.TrimSpace(td.OutputPath)
+				if rawOutput != "" {
+					if hasPathTraversalSegment(rawOutput) {
+						writeError(w, http.StatusBadRequest, "invalid folder path", s.redactor)
+						return
+					}
+					mapped, merr := s.applyDownloadRemotePathMappings(ctx, td.DownloadClientID, rawOutput)
+					if merr != nil {
+						writeError(w, http.StatusInternalServerError, merr.Error(), s.redactor)
+						return
+					}
+					folder = mapped
+				}
 				if forcedMovieID == 0 && td.MovieID != nil && *td.MovieID > 0 {
 					forcedMovieID = *td.MovieID
 				}
@@ -1050,7 +1063,6 @@ func (s *Server) handleGetManualImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
 	snap, err := s.loadLibrarySnapshot(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -1214,10 +1226,13 @@ func (s *Server) scanManualImportFiles(ctx context.Context, baseDir, target stri
 		importer.DefaultSampleMinDuration,
 		s.nowFn().UTC(),
 	)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
 	if err == nil {
 		return cands, nil
 	}
-	if errors.Is(err, importer.ErrPathTraversal) || errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+	if errors.Is(err, importer.ErrPathTraversal) || errors.Is(err, importer.ErrPathOutsideAllowedRoot) || errors.Is(err, importer.ErrDownloadNotReady) {
 		return nil, err
 	}
 	if errors.Is(err, importer.ErrNoVideoFiles) || errors.Is(err, importer.ErrSampleOnly) {
@@ -1226,6 +1241,16 @@ func (s *Server) scanManualImportFiles(ctx context.Context, baseDir, target stri
 
 	// Fallback when ffprobe is unavailable or test files are synthetic stubs:
 	// scan directory entries directly and check video file extensions.
+	return scanManualImportFilesFallback(ctx, baseDir, target)
+}
+
+func scanManualImportFilesFallback(ctx context.Context, baseDir, target string) ([]importer.VideoCandidate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, cerr := importer.EnsureContained(baseDir, target); cerr != nil {
+		return nil, cerr
+	}
 	info, statErr := os.Stat(target)
 	if statErr != nil {
 		return nil, statErr
@@ -1239,8 +1264,14 @@ func (s *Server) scanManualImportFiles(ctx context.Context, baseDir, target stri
 
 	var fallback []importer.VideoCandidate
 	if err := filepath.WalkDir(target, func(entryPath string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
+		}
+		if _, cerr := importer.EnsureContained(baseDir, entryPath); cerr != nil {
+			return cerr
 		}
 		if d.IsDir() || importer.HasPartialMarker(d.Name()) || !importer.IsVideoFile(entryPath) {
 			return nil
@@ -1257,6 +1288,59 @@ func (s *Server) scanManualImportFiles(ctx context.Context, baseDir, target stri
 		return nil, err
 	}
 	return fallback, nil
+}
+
+func (s *Server) applyDownloadRemotePathMappings(ctx context.Context, clientID int64, remotePath string) (string, error) {
+	if s.store == nil || clientID <= 0 || strings.TrimSpace(remotePath) == "" {
+		return remotePath, nil
+	}
+	clientRow, err := s.store.ReadQueries().GetDownloadClient(ctx, clientID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return remotePath, nil
+		}
+		return "", fmt.Errorf("lookup download client %d: %w", clientID, err)
+	}
+	settings, err := domain.UnmarshalDownloadClientSettings(domain.DownloadClientKind(clientRow.Kind), []byte(clientRow.SettingsJson))
+	if err != nil {
+		return "", fmt.Errorf("decode download client %d settings: %w", clientID, err)
+	}
+	host := clientRow.Name
+	switch st := settings.(type) {
+	case domain.QBittorrentSettings:
+		if strings.TrimSpace(st.Host) != "" {
+			host = st.Host
+		}
+	case domain.TransmissionSettings:
+		if strings.TrimSpace(st.Host) != "" {
+			host = st.Host
+		}
+	case domain.SABnzbdSettings:
+		if strings.TrimSpace(st.Host) != "" {
+			host = st.Host
+		}
+	case domain.NZBGetSettings:
+		if strings.TrimSpace(st.Host) != "" {
+			host = st.Host
+		}
+	}
+	rows, err := s.store.ReadQueries().ListRemotePathMappings(ctx)
+	if err != nil {
+		return "", fmt.Errorf("list remote path mappings: %w", err)
+	}
+	if len(rows) == 0 {
+		return remotePath, nil
+	}
+	mappings := make([]domain.RemotePathMapping, 0, len(rows))
+	for _, row := range rows {
+		mappings = append(mappings, domain.RemotePathMapping{
+			ID:         row.ID,
+			Host:       row.Host,
+			RemotePath: row.RemotePath,
+			LocalPath:  row.LocalPath,
+		})
+	}
+	return importer.ApplyRemotePathMappings(host, remotePath, mappings), nil
 }
 
 func (s *Server) handlePostManualImport(w http.ResponseWriter, r *http.Request) {
@@ -1313,6 +1397,9 @@ func (s *Server) handlePostManualImport(w http.ResponseWriter, r *http.Request) 
 					cfg.RecycleBinPath = strings.TrimSpace(mm.RecycleBin)
 				}
 			}
+		}
+		if s.library != nil {
+			cfg.MovieLocker = s.library.LockMovie
 		}
 		imp = importer.New(s.store, s.prober, builder, cfg)
 	}

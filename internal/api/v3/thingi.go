@@ -92,7 +92,7 @@ func (fi fieldIndex) secret(existingVal string, names ...string) string {
 		return existingVal
 	}
 	s := strings.TrimSpace(fmt.Sprint(v))
-	if s == maskedSecret && existingVal != "" {
+	if s == maskedSecret {
 		return existingVal
 	}
 	return fmt.Sprint(v)
@@ -1838,11 +1838,19 @@ func parseWebhookFields(fi fieldIndex, existing *domain.NotificationConfig) (dom
 		if arr, ok := v.([]any); ok {
 			for _, elem := range arr {
 				if m, ok := elem.(map[string]any); ok {
-					k := strings.TrimSpace(fmt.Sprint(m["key"]))
-					val := fmt.Sprint(m["value"])
-					if k != "" {
-						headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
+					rawKey, keyOK := m["key"]
+					if !keyOK || rawKey == nil {
+						continue
 					}
+					k := strings.TrimSpace(fmt.Sprint(rawKey))
+					if k == "" {
+						continue
+					}
+					val := ""
+					if rawVal, valOK := m["value"]; valOK && rawVal != nil {
+						val = fmt.Sprint(rawVal)
+					}
+					headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
 				}
 			}
 		}

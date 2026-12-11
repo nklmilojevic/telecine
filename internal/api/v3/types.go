@@ -1063,9 +1063,14 @@ func mediaInfoToResource(mi *domain.MediaInfo, sceneName string) *MediaInfoResou
 		videoCodec = mi.VideoFormat
 	}
 
+	var audioBitrate int64
+	if primaryAudio != nil {
+		audioBitrate = primaryAudio.Bitrate
+	}
+
 	return &MediaInfoResource{
 		ID:                    0,
-		AudioBitrate:          0,
+		AudioBitrate:          audioBitrate,
 		AudioChannels:         audioChannels,
 		AudioCodec:            audioCodec,
 		AudioLanguages:        joinNonEmpty(mi.AudioLanguages, " / "),

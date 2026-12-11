@@ -1,13 +1,16 @@
 package prowlarr
 
 import (
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/nklmilojevic/telecine/internal/config"
 )
 
 func (s *Server) buildHandler() http.Handler {
@@ -83,14 +86,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		expected := s.currentAPIKey()
-		if expected == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		provided := extractAPIKey(r)
-		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+		if !config.VerifyAPIKey(extractAPIKey(r), s.currentAPIKey()) {
 			writeError(w, http.StatusUnauthorized, "Unauthorized", s.redactor)
 			return
 		}
@@ -139,12 +135,128 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r)
 
 		duration := time.Since(start)
+		query := sanitizeQueryForLog(r.URL.RawQuery, s.redactor)
 		s.logger.Info("http request",
 			"method", r.Method,
 			"path", r.URL.Path,
-			"query", s.redactor.RedactString(r.URL.RawQuery),
+			"query", query,
 			"status", sw.status,
 			"duration_ms", duration.Milliseconds(),
 		)
 	})
+}
+
+func sanitizeQueryForLog(rawQuery string, redactor *config.Redactor) string {
+	const maxLogQueryBytes = 4096
+	if len(rawQuery) > maxLogQueryBytes {
+		return "[OMITTED: query too long]"
+	}
+	if rawQuery == "" {
+		return ""
+	}
+	if _, err := url.ParseQuery(rawQuery); err != nil {
+		return "[REDACTED]"
+	}
+
+	origPairs := strings.Split(rawQuery, "&")
+	var redactedPairs []string
+	rawChanged := false
+	if redactor != nil {
+		// Detect redactions crossing query delimiters before applying parameter masking.
+		if redactedRaw := redactor.RedactStringWithoutQueryParams(rawQuery); redactedRaw != rawQuery {
+			rawChanged = true
+			redactedPairs = strings.Split(redactedRaw, "&")
+			if len(redactedPairs) != len(origPairs) {
+				return "[REDACTED]"
+			}
+		}
+	}
+
+	type cleanParam struct {
+		val       string
+		sensitive bool
+	}
+	byKey := make(map[string][]cleanParam, len(origPairs))
+	for i, seg := range origPairs {
+		if seg == "" {
+			if rawChanged && redactedPairs[i] != "" {
+				return "[REDACTED]"
+			}
+			continue
+		}
+		origRawK, origRawV, origHasEq := strings.Cut(seg, "=")
+		origK, err := url.QueryUnescape(origRawK)
+		if err != nil {
+			return "[REDACTED]"
+		}
+		origV, err := url.QueryUnescape(origRawV)
+		if err != nil {
+			return "[REDACTED]"
+		}
+
+		valK := origK
+		valV := origV
+		if rawChanged {
+			redRawK, redRawV, redHasEq := strings.Cut(redactedPairs[i], "=")
+			if redHasEq != origHasEq || redRawK != redactor.RedactStringWithoutQueryParams(origRawK) ||
+				redRawV != redactor.RedactStringWithoutQueryParams(origRawV) {
+				return "[REDACTED]"
+			}
+			rk, kerr := url.QueryUnescape(redRawK)
+			if kerr != nil {
+				return "[REDACTED]"
+			}
+			rv, verr := url.QueryUnescape(redRawV)
+			if verr != nil {
+				return "[REDACTED]"
+			}
+			valK = rk
+			valV = rv
+		}
+
+		sensitive := config.IsSensitiveKey(origK) || config.IsSensitiveKey(valK)
+		cleanKey := valK
+		if redactor != nil {
+			cleanKey = redactor.RedactString(cleanKey)
+		}
+		cleanVal := "[REDACTED]"
+		if !sensitive {
+			cleanVal = valV
+			if redactor != nil {
+				cleanVal = redactor.RedactString(cleanVal)
+			}
+		}
+		byKey[cleanKey] = append(byKey[cleanKey], cleanParam{
+			val:       cleanVal,
+			sensitive: sensitive,
+		})
+	}
+
+	keys := make([]string, 0, len(byKey))
+	for k := range byKey {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var b strings.Builder
+	for _, k := range keys {
+		escapedKey := url.QueryEscape(k)
+		for _, p := range byKey[k] {
+			if b.Len() > 0 {
+				b.WriteByte('&')
+			}
+			b.WriteString(escapedKey)
+			b.WriteByte('=')
+			if p.sensitive {
+				b.WriteString("[REDACTED]")
+			} else {
+				b.WriteString(url.QueryEscape(p.val))
+			}
+		}
+	}
+	out := b.String()
+	if redactor != nil {
+		out = redactor.RedactString(out)
+	}
+	return out
 }

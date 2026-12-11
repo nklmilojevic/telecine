@@ -38,6 +38,8 @@ var (
 	ErrCommandNotFound = errors.New("command not found")
 	// ErrUnknownCommand is returned when a command name is unrecognized.
 	ErrUnknownCommand = errors.New("unknown command")
+	// ErrCommandConflict is returned when an active command on the same target uses conflicting options.
+	ErrCommandConflict = errors.New("conflicting active command")
 	// ErrQueueItemNotFound is returned when a queue item ID does not exist.
 	ErrQueueItemNotFound = errors.New("queue item not found")
 )
@@ -83,6 +85,12 @@ type TVCommandExecutor interface {
 // ReleaseGrabber handles grabbing a TV release to a download client.
 type ReleaseGrabber func(ctx context.Context, series domain.Series, episodes []domain.Episode, release domain.ReleaseInfo) error
 
+// HostCredentials selects the shared live key and serializes authorized host writes.
+type HostCredentials interface {
+	AuthorizedAPIKey(*http.Request) (string, bool)
+	WithAuthorizedAPIKeyWrite(*http.Request, func(string)) bool
+}
+
 // ServerConfig configures the Sonarr v3 compatible HTTP API server.
 type ServerConfig struct {
 	Config          *config.Config
@@ -108,6 +116,7 @@ type ServerConfig struct {
 	DownloadClientFactory func(domain.DownloadClientConfig) (download.Client, error)
 	NotifierFactory       func(domain.NotificationConfig) (notify.Notifier, error)
 	SessionValidator      func(*http.Request) bool
+	HostCredentials       HostCredentials
 }
 
 // Server serves the Sonarr /api/v3 HTTP contract.
@@ -117,6 +126,7 @@ type Server struct {
 	apiKeyMu              sync.RWMutex
 	apiKey                string
 	apiKeyFunc            func() string
+	hostCredentials       HostCredentials
 	sessionValidator      func(*http.Request) bool
 	store                 *store.Store
 	series                *library.SeriesService
@@ -133,6 +143,7 @@ type Server struct {
 	startTime             time.Time
 	nowFn                 func() time.Time
 	indexerFactory        func(domain.IndexerConfig) (indexer.Client, error)
+	customIndexerFactory  bool
 	downloadClientFactory func(domain.DownloadClientConfig) (download.Client, error)
 	notifierFactory       func(domain.NotificationConfig) (notify.Notifier, error)
 
@@ -172,6 +183,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if urlBase == "" {
 		urlBase = strings.TrimSpace(appCfg.URLBase)
 	}
+	urlBase = config.NormalizeURLBase(urlBase)
 
 	apiKey := strings.TrimSpace(cfg.APIKey)
 	if apiKey == "" {
@@ -197,6 +209,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		prober = mediainfo.NewFFProbe(mediainfo.WithBinary(appCfg.FFprobePath))
 	}
 
+	customIdxFactory := cfg.IndexerFactory != nil
 	idxFactory := cfg.IndexerFactory
 	if idxFactory == nil {
 		idxFactory = func(c domain.IndexerConfig) (indexer.Client, error) {
@@ -233,6 +246,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		urlBase:               urlBase,
 		apiKey:                apiKey,
 		apiKeyFunc:            cfg.APIKeyFunc,
+		hostCredentials:       cfg.HostCredentials,
 		sessionValidator:      cfg.SessionValidator,
 		store:                 cfg.Store,
 		series:                seriesSvc,
@@ -249,6 +263,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		startTime:             startTime,
 		nowFn:                 nowFn,
 		indexerFactory:        idxFactory,
+		customIndexerFactory:  customIdxFactory,
 		downloadClientFactory: dlFactory,
 		notifierFactory:       notifyFactory,
 		mux:                   http.NewServeMux(),
@@ -262,6 +277,20 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	s.registerRoutes()
 	s.handler = s.buildHandler()
 	return s, nil
+}
+
+func (s *Server) newIndexerHub() *indexer.Hub {
+	opts := []indexer.HubOption{
+		indexer.WithHubStats(s.stats),
+		indexer.WithHubClock(s.nowFn),
+		indexer.WithHubRedactor(s.redactor),
+	}
+	if s.customIndexerFactory {
+		opts = append(opts, indexer.WithHubClientFactory(func(cfg domain.IndexerConfig, _ *domain.IndexerProxyConfig) (indexer.Client, error) {
+			return s.indexerFactory(cfg)
+		}))
+	}
+	return indexer.NewHub(opts...)
 }
 
 // Handler returns the root HTTP handler including auth, logging, recovery, and URLBase middleware.

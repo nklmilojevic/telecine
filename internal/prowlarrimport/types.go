@@ -13,6 +13,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationcred"
 	"github.com/nklmilojevic/telecine/internal/store"
 )
 
@@ -163,6 +164,8 @@ type Snapshot struct {
 	SkippedProviders   []SkippedProvider
 	MaskedSecretFields []MaskedCredentialProvider
 	Warnings           []string
+
+	rejectedProxySelectors []rejectedProxySelector
 }
 
 type indexerProxySettingsPayload struct {
@@ -830,11 +833,19 @@ func convertNotification(
 			if arr, ok := hRaw.([]any); ok {
 				for _, elem := range arr {
 					if m, ok := elem.(map[string]any); ok {
-						k := strings.TrimSpace(fmt.Sprint(m["key"]))
-						val := fmt.Sprint(m["value"])
-						if k != "" {
-							headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
+						rawKey, ok := m["key"]
+						if !ok || rawKey == nil {
+							continue
 						}
+						k := strings.TrimSpace(fmt.Sprint(rawKey))
+						if k == "" {
+							continue
+						}
+						val := ""
+						if rawVal, ok := m["value"]; ok && rawVal != nil {
+							val = fmt.Sprint(rawVal)
+						}
+						headers = append(headers, domain.WebhookHeader{Key: k, Value: val})
 					}
 				}
 			}
@@ -968,10 +979,13 @@ func normalizeBaseURL(raw string) string {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return strings.ToLower(trimmed)
+		return trimmed
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
+	u.Host = migrationcred.CanonicalURLHost(u.Scheme, u.Host)
+	if u.Host == "" {
+		return trimmed
+	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	return strings.TrimRight(u.String(), "/")
 }

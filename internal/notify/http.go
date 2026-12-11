@@ -52,7 +52,9 @@ func isSensitiveHeaderKey(key string) bool {
 	}
 }
 
-func buildBaseURL(host string, port int, useSSL bool, urlBase string) (string, error) {
+// BuildBaseURL constructs the normalized HTTP(S) base URL used by media-server
+// notifiers (Plex, Jellyfin) while retaining any valid escaped path from host.
+func BuildBaseURL(host string, port int, useSSL bool, urlBase string) (string, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return "", errors.New("host is required")
@@ -90,16 +92,24 @@ func buildBaseURL(host string, port int, useSSL bool, urlBase string) (string, e
 	}
 
 	cleanBase := strings.Trim(strings.TrimSpace(urlBase), "/")
-	existingPath := strings.Trim(parsed.Path, "/")
-	switch {
-	case existingPath != "" && cleanBase != "":
-		parsed.Path = "/" + existingPath + "/" + cleanBase
-	case cleanBase != "":
-		parsed.Path = "/" + cleanBase
-	case existingPath != "":
-		parsed.Path = "/" + existingPath
-	default:
+	existingRaw := strings.Trim(parsed.EscapedPath(), "/")
+	var joinedRaw string
+	if existingRaw != "" {
+		joinedRaw = "/" + existingRaw
+	}
+	if cleanBase != "" {
+		joinedRaw += (&url.URL{Path: "/" + cleanBase}).EscapedPath()
+	}
+	if joinedRaw == "" {
 		parsed.Path = ""
+		parsed.RawPath = ""
+	} else {
+		unescaped, err := url.PathUnescape(joinedRaw)
+		if err != nil {
+			return "", fmt.Errorf("invalid path encoding: %w", err)
+		}
+		parsed.Path = unescaped
+		parsed.RawPath = joinedRaw
 	}
 	parsed.RawQuery = ""
 	parsed.Fragment = ""

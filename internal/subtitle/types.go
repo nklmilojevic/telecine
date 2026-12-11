@@ -37,6 +37,7 @@ var (
 	ErrDownloadLimitReached  = errors.New("subtitle provider daily download limit reached")
 	ErrNotFound              = errors.New("subtitle resource not found")
 	ErrNoMediaFile           = errors.New("media item has no imported video file on disk")
+	ErrStaleMediaFile        = errors.New("media file changed while subtitle download was in progress")
 	ErrInvalidSubtitlePath   = errors.New("subtitle path is invalid or outside video directory")
 	ErrInvalidDownloadURL    = errors.New("subtitle download URL is invalid or outside configured provider origin")
 )
@@ -127,6 +128,7 @@ type ProviderConfig struct {
 type SearchTarget struct {
 	MediaType     domain.MediaType
 	MovieID       int64
+	MovieFileID   int64
 	SeriesID      int64
 	EpisodeID     int64
 	Title         string
