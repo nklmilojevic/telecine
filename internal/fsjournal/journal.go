@@ -1,0 +1,534 @@
+package fsjournal
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// Kind is the kind of one journaled filesystem step.
+type Kind string
+
+const (
+	// KindPlace creates dst from src by hard link or copy. src is untouched.
+	KindPlace Kind = "place"
+	// KindRename renames a file within the filesystem, without replacing.
+	KindRename Kind = "rename"
+	// KindMoveDir renames a directory within the filesystem, without replacing.
+	KindMoveDir Kind = "move_dir"
+	// KindRetire deletes a superseded library file once its keeper is verified.
+	KindRetire Kind = "retire"
+	// KindRemoveSource deletes a download source once its keeper is verified.
+	KindRemoveSource Kind = "remove_source"
+	// KindRemove deletes a file that nothing supersedes.
+	KindRemove Kind = "remove"
+)
+
+func (k Kind) destructive() bool {
+	return k == KindRetire || k == KindRemoveSource || k == KindRemove
+}
+
+type status string
+
+const (
+	statusIntent  status = "intent"
+	statusApplied status = "applied"
+	statusDone    status = "done"
+	statusAborted status = "aborted"
+)
+
+// PlaceMode selects how a place op creates its destination.
+type PlaceMode uint8
+
+const (
+	// PlaceLink hard-links, falling back to a copy across filesystems.
+	PlaceLink PlaceMode = iota
+	// PlaceCopy always copies.
+	PlaceCopy
+)
+
+// Journal runs groups of file operations against one database and filesystem.
+type Journal struct {
+	st    *store.Store
+	fs    FS
+	clock func() time.Time
+}
+
+// Option configures a Journal.
+type Option func(*Journal)
+
+// WithClock sets the clock used for timestamps.
+func WithClock(clock func() time.Time) Option {
+	return func(j *Journal) { j.clock = clock }
+}
+
+// New returns a Journal over st and fsys.
+func New(st *store.Store, fsys FS, opts ...Option) *Journal {
+	j := &Journal{st: st, fs: fsys, clock: time.Now}
+	for _, opt := range opts {
+		opt(j)
+	}
+	return j
+}
+
+func (j *Journal) now() string {
+	return j.clock().UTC().Format(time.RFC3339Nano)
+}
+
+func (j *Journal) withTx(ctx context.Context, fn func(q *sqlc.Queries) error) error {
+	return j.st.WithDurableTx(ctx, fn)
+}
+
+// Problem is a file the journal kept because it could not prove removing or
+// restoring it was safe. Callers surface it as a health message.
+type Problem struct {
+	GroupID string
+	Seq     int64
+	Kind    Kind
+	Path    string
+	Reason  string
+}
+
+func (p Problem) String() string {
+	return fmt.Sprintf("%s op %d of group %s on %q: %s", p.Kind, p.Seq, p.GroupID, p.Path, p.Reason)
+}
+
+// Placed describes a destination written by a non-destructive op.
+type Placed struct {
+	Kind     Kind
+	Src      string
+	Dst      string
+	Identity Identity
+}
+
+type stage uint8
+
+const (
+	stageBuilding stage = iota
+	stageIntended
+	stageApplied
+	stageCommitted
+	stageFinished
+	stageClosed
+)
+
+// op is one row of file_ops plus the in-memory place mode.
+type op struct {
+	id     int64
+	seq    int64
+	kind   Kind
+	src    string
+	dst    string
+	hold   string
+	srcID  Identity
+	dstID  Identity
+	status status
+	mode   PlaceMode
+	// stash is set on a retire whose src is a destination of the same group;
+	// the old file moves to hold before anything is placed at that path.
+	stash bool
+}
+
+func opFromRow(row sqlc.FileOp) (*op, error) {
+	srcID, err := decodeIdentity(row.SrcIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("op %d: %w", row.ID, err)
+	}
+	dstID, err := decodeIdentity(row.DstIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("op %d: %w", row.ID, err)
+	}
+	o := &op{
+		id:     row.ID,
+		seq:    row.Seq,
+		kind:   Kind(row.Kind),
+		src:    row.Src,
+		dst:    row.Dst,
+		hold:   row.HoldPath,
+		srcID:  srcID,
+		dstID:  dstID,
+		status: status(row.Status),
+	}
+	o.stash = o.kind == KindRetire && o.src == o.dst
+	return o, nil
+}
+
+// Group is one journaled change: an import, move, rename or delete. Build it
+// with Place, Rename, MoveDir, Retire, RemoveSource and Remove, then call
+// Intend, Apply, Commit and Finish in order. Close rolls back a group that
+// did not commit.
+type Group struct {
+	j      *Journal
+	lock   *MediaLock
+	id     string
+	jobID  sql.NullInt64
+	ops    []*op
+	stage  stage
+	err    error
+	report Report
+}
+
+// Begin opens a group for the media held by lock. Unfinished groups for the
+// same media are recovered first. jobID is 0 when no download job applies.
+func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Group, error) {
+	if err := lock.check(j.st); err != nil {
+		return nil, err
+	}
+	report, err := j.recoverMedia(ctx, lock.Media())
+	if err != nil {
+		return nil, fmt.Errorf("recover unfinished file operations for %s: %w", lock.Media(), err)
+	}
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	g := &Group{j: j, lock: lock, id: hex.EncodeToString(raw[:]), report: report}
+	if jobID > 0 {
+		g.jobID = sql.NullInt64{Int64: jobID, Valid: true}
+	}
+	return g, nil
+}
+
+// ID returns the group id recorded in file_ops.
+func (g *Group) ID() string { return g.id }
+
+func (g *Group) add(o *op) {
+	if g.stage != stageBuilding {
+		g.err = errors.Join(g.err, fmt.Errorf("cannot add %s op after Intend", o.kind))
+		return
+	}
+	for _, p := range []*string{&o.src, &o.dst} {
+		if *p == "" {
+			continue
+		}
+		if !filepath.IsAbs(*p) {
+			g.err = errors.Join(g.err, fmt.Errorf("%s op path %q is not absolute", o.kind, *p))
+			return
+		}
+		*p = filepath.Clean(*p)
+	}
+	g.ops = append(g.ops, o)
+}
+
+// Place creates dst from src. src stays where it is; pair Place with
+// RemoveSource to move.
+func (g *Group) Place(src, dst string, mode PlaceMode) {
+	g.add(&op{kind: KindPlace, src: src, dst: dst, mode: mode})
+}
+
+// Rename renames the file at src to dst.
+func (g *Group) Rename(src, dst string) {
+	g.add(&op{kind: KindRename, src: src, dst: dst})
+}
+
+// MoveDir renames the directory at src to dst. Both must be on the same
+// filesystem; a cross-device move is a set of Place and RemoveSource ops.
+func (g *Group) MoveDir(src, dst string) {
+	g.add(&op{kind: KindMoveDir, src: src, dst: dst})
+}
+
+// Retire deletes the library file at path after the commit, once keeper is
+// verified. keeper may equal path when the group places a new file there.
+func (g *Group) Retire(path, keeper string) {
+	g.add(&op{kind: KindRetire, src: path, dst: keeper})
+}
+
+// RemoveSource deletes the download file src after the commit, once keeper is
+// verified.
+func (g *Group) RemoveSource(src, keeper string) {
+	g.add(&op{kind: KindRemoveSource, src: src, dst: keeper})
+}
+
+// Remove deletes the file at path after the commit.
+func (g *Group) Remove(path string) {
+	g.add(&op{kind: KindRemove, src: path})
+}
+
+// Intend validates the ops, pins the identity of every file they touch and
+// records them durably with status intent. Nothing on disk changes.
+func (g *Group) Intend(ctx context.Context) error {
+	if err := g.ready(stageBuilding); err != nil {
+		return err
+	}
+	if g.err != nil {
+		return g.err
+	}
+	if len(g.ops) == 0 {
+		return errors.New("group has no operations")
+	}
+	ordered := make([]*op, 0, len(g.ops))
+	for _, destructive := range []bool{false, true} {
+		for _, o := range g.ops {
+			if o.kind.destructive() == destructive {
+				ordered = append(ordered, o)
+			}
+		}
+	}
+	g.ops = ordered
+	if err := g.validate(ctx); err != nil {
+		return err
+	}
+
+	media := g.lock.Media()
+	now := g.j.now()
+	err := g.j.withTx(ctx, func(q *sqlc.Queries) error {
+		for i, o := range g.ops {
+			o.seq = int64(i + 1)
+			if o.kind.destructive() {
+				o.hold = holdPathFor(g.id, o.seq, o.src)
+			}
+			row, err := q.InsertFileOp(ctx, sqlc.InsertFileOpParams{
+				GroupID:     g.id,
+				Seq:         o.seq,
+				JobID:       g.jobID,
+				MediaType:   string(media.Type),
+				MediaID:     media.ID,
+				Kind:        string(o.kind),
+				Src:         o.src,
+				Dst:         o.dst,
+				HoldPath:    o.hold,
+				SrcIdentity: o.srcID.encode(),
+				DstIdentity: o.dstID.encode(),
+				CreatedAt:   now,
+			})
+			if err != nil {
+				return fmt.Errorf("record %s op: %w", o.kind, err)
+			}
+			o.id = row.ID
+			o.status = statusIntent
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	g.stage = stageIntended
+	return nil
+}
+
+func (g *Group) validate(ctx context.Context) error {
+	fsys := g.j.fs
+	written := make(map[string]*op)
+	for _, o := range g.ops {
+		if !o.kind.destructive() {
+			if _, dup := written[o.dst]; dup {
+				return fmt.Errorf("two operations write %q", o.dst)
+			}
+			written[o.dst] = o
+		}
+	}
+	stashed := make(map[string]bool)
+	for _, o := range g.ops {
+		if o.kind == KindRetire && written[o.src] != nil {
+			if o.dst != o.src {
+				return fmt.Errorf("retire of %q must keep the file the group writes there", o.src)
+			}
+			o.stash = true
+			stashed[o.src] = true
+		}
+	}
+
+	captured := make(map[string]Identity)
+	full := func(path string) (Identity, error) {
+		if id, ok := captured[path]; ok {
+			return id, nil
+		}
+		id, _, err := captureIdentity(ctx, fsys, path)
+		if err != nil {
+			return Identity{}, err
+		}
+		captured[path] = id
+		return id, nil
+	}
+
+	for _, o := range g.ops {
+		if o.src == "" || (o.kind != KindRemove && o.dst == "") {
+			return fmt.Errorf("%s op needs a source and a destination", o.kind)
+		}
+		if !o.kind.destructive() {
+			if _, ok, err := exists(fsys, o.dst); err != nil {
+				return err
+			} else if ok && !stashed[o.dst] {
+				return fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			}
+		}
+		var err error
+		switch o.kind {
+		case KindPlace, KindRetire, KindRemoveSource, KindRemove:
+			o.srcID, err = full(o.src)
+		case KindRename:
+			info, lerr := fsys.Lstat(o.src)
+			if lerr != nil {
+				return lerr
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("rename source %q is not a regular file", o.src)
+			}
+			o.srcID = statIdentity(fsys, info)
+		case KindMoveDir:
+			info, lerr := fsys.Lstat(o.src)
+			if lerr != nil {
+				return lerr
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("move source %q is not a directory", o.src)
+			}
+			o.srcID = statIdentity(fsys, info)
+		default:
+			return fmt.Errorf("unknown op kind %q", o.kind)
+		}
+		if err != nil {
+			return err
+		}
+		if (o.kind == KindRetire || o.kind == KindRemoveSource) && written[o.dst] == nil {
+			if _, err := full(o.dst); err != nil {
+				return fmt.Errorf("keeper %q: %w", o.dst, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Apply performs the non-destructive ops. Every destination is published
+// without replacing anything and its directory is synced.
+func (g *Group) Apply(ctx context.Context) error {
+	if err := g.ready(stageIntended); err != nil {
+		return err
+	}
+	for _, o := range g.ops {
+		if o.stash {
+			if err := g.j.stash(ctx, o); err != nil {
+				return err
+			}
+		}
+	}
+	placed := make(map[string]Identity)
+	for _, o := range g.ops {
+		if o.kind.destructive() {
+			continue
+		}
+		id, err := g.j.applyNonDestructive(ctx, o)
+		if err != nil {
+			return fmt.Errorf("%s %q -> %q: %w", o.kind, o.src, o.dst, err)
+		}
+		o.dstID = id
+		placed[o.dst] = id
+	}
+	for _, o := range g.ops {
+		if o.kind != KindRetire && o.kind != KindRemoveSource {
+			continue
+		}
+		if id, ok := placed[o.dst]; ok {
+			o.dstID = id
+			continue
+		}
+		id, _, err := captureIdentity(ctx, g.j.fs, o.dst)
+		if err != nil {
+			return fmt.Errorf("keeper %q: %w", o.dst, err)
+		}
+		o.dstID = id
+	}
+	g.stage = stageApplied
+	return nil
+}
+
+// Placed lists the destinations the group wrote, valid after Apply.
+func (g *Group) Placed() []Placed {
+	var out []Placed
+	for _, o := range g.ops {
+		if !o.kind.destructive() && g.stage >= stageApplied {
+			out = append(out, Placed{Kind: o.kind, Src: o.src, Dst: o.dst, Identity: o.dstID})
+		}
+	}
+	return out
+}
+
+// Commit is the single commit point. One durable transaction marks every op
+// applied and runs fn, which writes catalog rows and job transitions with q.
+// If fn fails nothing is committed and Close rolls the group back.
+func (g *Group) Commit(ctx context.Context, fn func(q *sqlc.Queries) error) error {
+	if err := g.ready(stageApplied); err != nil {
+		return err
+	}
+	err := g.j.withTx(ctx, func(q *sqlc.Queries) error {
+		for _, o := range g.ops {
+			if o.dstID.isZero() {
+				continue
+			}
+			if err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: o.dstID.encode(), ID: o.id}); err != nil {
+				return err
+			}
+		}
+		n, err := q.CommitFileOpGroup(ctx, g.id)
+		if err != nil {
+			return err
+		}
+		if n != int64(len(g.ops)) {
+			return fmt.Errorf("commit group %s: %d of %d ops were pending", g.id, n, len(g.ops))
+		}
+		if fn != nil {
+			return fn(q)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, o := range g.ops {
+		o.status = statusApplied
+	}
+	g.stage = stageCommitted
+	return nil
+}
+
+// Finish performs the destructive ops, each only after its keeper is
+// verified, and closes out the group. Files that cannot be proven safe to
+// remove are kept and reported.
+func (g *Group) Finish(ctx context.Context) (Report, error) {
+	if err := g.ready(stageCommitted); err != nil {
+		return g.report, err
+	}
+	if err := g.j.rollForward(ctx, g.id, g.ops, &g.report); err != nil {
+		return g.report, err
+	}
+	g.stage = stageFinished
+	return g.report, nil
+}
+
+// Close rolls back a group that has not committed and makes it unusable. A
+// committed group that did not finish is completed by the next Begin for the
+// same media or by Recover. Close does not release the media lock.
+func (g *Group) Close(ctx context.Context) (Report, error) {
+	defer func() { g.stage = stageClosed }()
+	if g.stage != stageIntended && g.stage != stageApplied {
+		return g.report, nil
+	}
+	if err := g.lock.check(g.j.st); err != nil {
+		return g.report, err
+	}
+	// A commit that reported an error may still have landed; the database
+	// decides whether this group rolls back or forward.
+	rows, err := g.j.st.ReadQueries().ListFileOpsByGroup(ctx, g.id)
+	if err != nil {
+		return g.report, fmt.Errorf("read group %s: %w", g.id, err)
+	}
+	if len(rows) == 0 {
+		return g.report, nil
+	}
+	report, err := g.j.recoverGroup(ctx, rows)
+	g.report.merge(report)
+	return g.report, err
+}
+
+func (g *Group) ready(want stage) error {
+	if g.stage != want {
+		return fmt.Errorf("group %s is not ready for this step", g.id)
+	}
+	return g.lock.check(g.j.st)
+}
