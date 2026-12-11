@@ -77,3 +77,35 @@ jobs:
         uses: golangci/golangci-lint-action@v7
         with:
           version: latest
+
+  go-macos:
+    name: Go build, test & lint (macOS)
+    needs: [web]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built web UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: webui-dist
+          path: internal/webui/dist
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install ffprobe
+        run: brew install ffmpeg
+
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -o bin/telecine ./cmd/telecine
+
+      - name: Test with race detector
+        run: go test -count=1 -race ./...
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest

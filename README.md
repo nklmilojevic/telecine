@@ -24,6 +24,16 @@ Single-binary Go media manager unifying movie management (Radarr `/api/v3`), TV 
 - **One-step migration:**
   - Idempotent offline backup `.zip` / SQLite DB and live API importers for Radarr, Sonarr, Prowlarr, and Bazarr — via CLI (`telecine import-radarr`, `import-sonarr`, `import-prowlarr`, `import-bazarr`) or drag-and-drop upload in `/migration`.
 
+## Supported platforms
+
+| OS | Architectures | Status |
+|---|---|---|
+| Linux | amd64, arm64 | Supported (release binaries and container images) |
+| macOS | amd64, arm64 | Supported (release binaries) |
+| Windows, BSDs, others | | Not supported; the build fails at compile time |
+
+CI builds and tests every change on Linux and macOS.
+
 ## Quick Start
 
 ### Docker
@@ -109,8 +119,8 @@ A `202` response means rotation succeeded. Remove both credential files afterwar
 
 To deliberately restore a previously superseded key, use `allowSupersededApiKey=true`
 instead. If `TELECINE_API_KEY` manages the key, change the environment variable and
-restart Telecine instead. Live rotation is unavailable on Windows and requires a
-filesystem that supports durable config directory sync.
+restart Telecine instead. Live rotation requires a filesystem that supports
+durable config directory sync.
 
 ## Migrating from Radarr, Sonarr, Prowlarr, or Bazarr
 
