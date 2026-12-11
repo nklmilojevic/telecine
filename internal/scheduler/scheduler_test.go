@@ -800,7 +800,7 @@ func TestCommandRunnerDeduplicationAbortRenameHousekeepingAndScheduler(t *testin
 		t.Fatalf("CreateMovieFile: %v", err)
 	}
 
-	// Seed expired metadata cache + stale temp file + old completed command for Housekeeping.
+	// Seed expired metadata cache + temp file + old completed command for Housekeeping.
 	now := time.Now().UTC()
 	if _, err := st.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
 		CacheKey:    "expired-key",
@@ -957,8 +957,10 @@ func TestCommandRunnerDeduplicationAbortRenameHousekeepingAndScheduler(t *testin
 		t.Fatalf("Housekeeping status=%s exception=%s", hkFinal.Status, hkFinal.Exception)
 	}
 
-	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
-		t.Fatalf("expected stale tmp %q to be deleted", staleTmp)
+	// A temp file may belong to an import in flight; only startup recovery,
+	// when none can be, removes it.
+	if _, err := os.Stat(staleTmp); err != nil {
+		t.Fatalf("housekeeping touched temp file %q: %v", staleTmp, err)
 	}
 	if _, err := st.ReadQueries().GetMetadataCache(ctx, "expired-key"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expected expired-key deleted, err=%v", err)

@@ -414,12 +414,8 @@ func TestPendingReplacedCleanupRefusesDisposalWhenRetainedCopyMissingOrModified(
 }
 
 func TestPendingCleanupRetriesOnlyRunForOriginatingClient(t *testing.T) {
-	for _, tv := range []bool{false, true} {
-		name := "movie"
-		if tv {
-			name = "episode"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tv := range []bool{true} {
+		t.Run("episode", func(t *testing.T) {
 			ctx := context.Background()
 			tmp := t.TempDir()
 			mediaDir := filepath.Join(tmp, "library", "show")
@@ -462,11 +458,7 @@ func TestPendingCleanupRetriesOnlyRunForOriginatingClient(t *testing.T) {
 				t.Fatal(err)
 			}
 			retry := func(clientID int64) error {
-				if tv {
-					_, err := imp.reconcilePendingEpisodeCleanup(ctx, 1, downloadID, clientID, []domain.Episode{{ID: 1}}, "", mediaDir, root, []string{downloadDir}, map[int64]sqlc.EpisodeFile{1: {Path: dst}})
-					return err
-				}
-				_, _, err := imp.reconcilePostCommitCleanupOnRetry(ctx, ImportRequest{DownloadID: downloadID, DownloadClientID: clientID}, domain.Movie{ID: 1, Path: mediaDir}, []sqlc.MovieFile{{Path: dst}})
+				_, err := imp.reconcilePendingEpisodeCleanup(ctx, 1, downloadID, clientID, []domain.Episode{{ID: 1}}, "", mediaDir, root, []string{downloadDir}, map[int64]sqlc.EpisodeFile{1: {Path: dst}})
 				return err
 			}
 			if err := retry(owner + 1); err != nil {

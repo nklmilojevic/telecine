@@ -13,12 +13,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -1737,24 +1737,15 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 		cfg.ReadinessAge = 5 * time.Second
 		cfg.SampleMinDuration = 1 * time.Second
 		cfg.Clock = func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
-		cfg.TransferHooks = importer.TransferHooks{
-			Rename: func(oldp, newp string) error {
-				dir := filepath.Dir(oldp)
-				if dir == filepath.Clean(relDir) || dir == filepath.Clean(resolvedRelDir) {
-					return &os.LinkError{Op: "rename", Err: syscall.EXDEV}
+		cfg.FS = hookfs.CrossDevice(resolvedRelDir, func(op, from, _ string) error {
+			if op == "remove" && filepath.Base(from) == filepath.Base(srcVid) {
+				cleanupAttempts++
+				if cleanupBlocked {
+					return &os.PathError{Op: "remove", Path: from, Err: os.ErrPermission}
 				}
-				return os.Rename(oldp, newp)
-			},
-			Remove: func(path string) error {
-				if filepath.Base(path) == filepath.Base(srcVid) {
-					cleanupAttempts++
-					if cleanupBlocked {
-						return &os.PathError{Op: "remove", Path: path, Err: os.ErrPermission}
-					}
-				}
-				return os.Remove(path)
-			},
-		}
+			}
+			return nil
+		})
 		return importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
 	}
 

@@ -794,6 +794,26 @@ func (g *Group) Placed() []Placed {
 	return out
 }
 
+// Removed is a file a finished group removed: deleted, or moved to
+// RecycledTo.
+type Removed struct {
+	Kind       Kind
+	Path       string
+	RecycledTo string
+}
+
+// Removed lists the files the group's removals took away, after Finish.
+// Files kept because removing them was not proven safe are not listed.
+func (g *Group) Removed() []Removed {
+	var out []Removed
+	for _, o := range g.ops {
+		if o.kind.held() && o.status == statusDone {
+			out = append(out, Removed{Kind: o.kind, Path: o.src, RecycledTo: o.recycle})
+		}
+	}
+	return out
+}
+
 // Commit is the single commit point. One durable transaction marks every op
 // applied and runs fn, which writes catalog rows and job transitions with q.
 // If fn fails nothing is committed and Close rolls the group back.
