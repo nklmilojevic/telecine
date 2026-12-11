@@ -1,0 +1,25 @@
+-- One row per filesystem step of a journaled group (an import, move, rename
+-- or delete). internal/fsjournal is the only writer. job_id gains its
+-- reference to download_jobs when that table exists.
+CREATE TABLE file_ops (
+    id           INTEGER PRIMARY KEY,
+    group_id     TEXT    NOT NULL,
+    seq          INTEGER NOT NULL,
+    job_id       INTEGER,
+    media_type   TEXT    NOT NULL,
+    media_id     INTEGER NOT NULL,
+    kind         TEXT    NOT NULL CHECK (kind IN
+                   ('place','retire','remove_source','rename','move_dir','remove')),
+    src          TEXT    NOT NULL DEFAULT '',
+    dst          TEXT    NOT NULL DEFAULT '',
+    hold_path    TEXT    NOT NULL DEFAULT '',
+    src_identity TEXT    NOT NULL DEFAULT '{}',
+    dst_identity TEXT    NOT NULL DEFAULT '{}',
+    status       TEXT    NOT NULL CHECK (status IN ('intent','applied','done','aborted')),
+    created_at   TEXT    NOT NULL,
+    finished_at  TEXT,
+    UNIQUE (group_id, seq)
+);
+
+CREATE INDEX idx_file_ops_open ON file_ops(media_type, media_id, group_id)
+    WHERE status IN ('intent', 'applied');
