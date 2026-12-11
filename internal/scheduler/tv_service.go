@@ -2916,10 +2916,10 @@ func (s *Service) persistPlannedTVPendingSidecars(
 	addEntry := func(pe tvPendingSidecarEntry) {
 		key := keyFor(pe)
 		if i, dup := seen[key]; dup {
-			old := &merged[i]
-			if old.Mode == string(importer.TransferModeMove) && old.MoveSourceSHA256 == "" && pe.MoveSourceSHA256 != "" {
-				old.MoveSourceSHA256 = pe.MoveSourceSHA256
-				old.PriorMatchingDestID = pe.PriorMatchingDestID
+			// Entries saved before intents were bound carry no digest or video
+			// source; the fresh plan replaces them. Complete intents stay fixed.
+			if old := merged[i]; old.sourceDigest() == "" || old.VideoSource == "" {
+				merged[i] = pe
 			}
 			return
 		}
@@ -2935,18 +2935,20 @@ func (s *Service) persistPlannedTVPendingSidecars(
 	if err := validateTVSidecarDestinations(merged); err != nil {
 		return nil, err
 	}
+	// A saved intent is immutable. Refuse before the video commit rather than
+	// binding a receipt to bytes or destinations replay would not use.
+	saved := make([]tvPendingSidecarEntry, 0, len(planned))
+	for _, proposed := range planned {
+		entry := merged[seen[keyFor(proposed)]]
+		if entry.intent() != proposed.intent() {
+			return nil, fmt.Errorf("%w: pending subtitle %q changed since it was planned; verify which file belongs beside %q", importer.ErrUnboundEpisodeSidecar, proposed.SourcePath, proposed.VideoDest)
+		}
+		saved = append(saved, entry)
+	}
 	if err := s.saveTVPendingSidecars(ctx, clientID, seriesID, downloadID, merged, now); err != nil {
 		return nil, err
 	}
-	// Bind only intents that were actually persisted, never adopt a stale
-	// entry that won a merge against a different observation.
-	active := make([]tvPendingSidecarEntry, 0, len(planned))
-	for _, proposed := range planned {
-		if saved := merged[seen[keyFor(proposed)]]; saved.intent() == proposed.intent() {
-			active = append(active, saved)
-		}
-	}
-	return active, nil
+	return saved, nil
 }
 
 func (s *Service) pruneCompletedTVPendingSidecars(

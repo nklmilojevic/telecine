@@ -774,11 +774,23 @@ func (imp *Importer) executePendingCleanupAction(
 	allowedDownloadDirs []string,
 	committedCleanPaths map[string]struct{},
 ) (retire bool, replacedPath string, recycledPath string, err error) {
+	return imp.executePendingCleanupActionWithProofs(ctx, nil, action, mediaDir, matchedRoot, allowedDownloadDirs, committedCleanPaths)
+}
+
+func (imp *Importer) executePendingCleanupActionWithProofs(
+	ctx context.Context,
+	proofs videoProofs,
+	action pendingCleanupAction,
+	mediaDir string,
+	matchedRoot string,
+	allowedDownloadDirs []string,
+	committedCleanPaths map[string]struct{},
+) (retire bool, replacedPath string, recycledPath string, err error) {
 	if action.SidecarStagePath != "" {
 		return false, "", "", fmt.Errorf("sidecar promotion for %q must be reconciled before cleanup", action.KeepPath)
 	}
 	if action.BoundVideo != nil {
-		if err := action.BoundVideo.verify(ctx, imp.store, mediaDir); err != nil {
+		if err := proofs.verify(ctx, imp.store, mediaDir, action.BoundVideo); err != nil {
 			return false, "", "", err
 		}
 	}
@@ -852,7 +864,7 @@ func (imp *Importer) executePendingCleanupAction(
 			return false, "", "", fmt.Errorf("remove moved source file %q: %w", leafPath, err)
 		}
 		if restored {
-			return imp.executePendingCleanupAction(ctx, action, mediaDir, matchedRoot, allowedDownloadDirs, committedCleanPaths)
+			return imp.executePendingCleanupActionWithProofs(ctx, proofs, action, mediaDir, matchedRoot, allowedDownloadDirs, committedCleanPaths)
 		}
 		return true, "", "", nil
 

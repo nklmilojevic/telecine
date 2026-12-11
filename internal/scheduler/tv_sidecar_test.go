@@ -172,6 +172,36 @@ func TestPersistPlannedTVPendingSidecarsBackfillsLegacyMove(t *testing.T) {
 	}
 }
 
+func TestPersistPlannedTVPendingSidecarsRejectsChangedBoundIntent(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	svc, err := NewService(ServiceConfig{Store: openInternalTestStore(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	saved := tvPendingSidecarEntry{
+		VideoSource:  filepath.Join(tmp, "download.mkv"),
+		VideoDest:    filepath.Join(tmp, "library.mkv"),
+		SourcePath:   filepath.Join(tmp, "download.srt"),
+		DestPath:     filepath.Join(tmp, "library.srt"),
+		Mode:         string(importer.TransferModeCopy),
+		SourceSHA256: "saved-digest",
+	}
+	if err := svc.saveTVPendingSidecars(ctx, 1, 2, "download", []tvPendingSidecarEntry{saved}, now); err != nil {
+		t.Fatal(err)
+	}
+	changed := saved
+	changed.SourceSHA256 = "new-digest"
+	if _, err := svc.persistPlannedTVPendingSidecars(ctx, 1, 2, "download", []tvPendingSidecarEntry{changed}, now); !errors.Is(err, importer.ErrUnboundEpisodeSidecar) {
+		t.Fatalf("changed pending intent was accepted before video commit: %v", err)
+	}
+	pending, err := svc.loadTVPendingSidecars(ctx, 1, 2, "download")
+	if err != nil || len(pending) != 1 || pending[0].intent() != saved.intent() {
+		t.Fatalf("saved pending intent changed: %+v, %v", pending, err)
+	}
+}
+
 func TestPendingSidecarCompletedMoveRejectsIdenticalPreexistingDestination(t *testing.T) {
 	dir := t.TempDir()
 	entry := tvPendingSidecarEntry{

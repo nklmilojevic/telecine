@@ -196,7 +196,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return nil, err
 	}
 
-	if err := imp.reconcileSidecarPromotions(ctx, series.ID, seriesDir, matchedRoot); err != nil {
+	proofs := make(videoProofs)
+	blockedSidecars, err := imp.reconcileSidecarPromotions(ctx, series.ID, seriesDir, matchedRoot, req.DownloadID, req.DownloadClientID, proofs)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := CleanupStaleTempFiles(ctx, []string{seriesDir}); err != nil {
@@ -1078,6 +1080,8 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			retireIDs,
 			cand.Path,
 			sourceIdentity,
+			proofs,
+			blockedSidecars,
 			episodeVideoBinding{
 				SeriesID: series.ID, FileID: createdEF.ID, EpisodeIDs: matchedEpIDs,
 				Destination: destPath, Identity: destID,
@@ -1903,8 +1907,9 @@ func (imp *Importer) executeEpisodePendingActionsWithCommitted(
 	retireIDs := make(map[string]struct{}, len(actions))
 	var cleanedSourcePaths []string
 	var errs []error
+	proofs := make(videoProofs)
 	for _, act := range actions {
-		retire, _, _, aerr := imp.executePendingCleanupAction(ctx, act, seriesDir, matchedRoot, allowedDirs, committedCleanPaths)
+		retire, _, _, aerr := imp.executePendingCleanupActionWithProofs(ctx, proofs, act, seriesDir, matchedRoot, allowedDirs, committedCleanPaths)
 		if aerr != nil {
 			errs = append(errs, aerr)
 		}
@@ -2084,6 +2089,8 @@ func (imp *Importer) transferMatchedSidecars(
 	retireIDs map[string]struct{},
 	videoSrcPath string,
 	videoSrcID *fileIdentity,
+	proofs videoProofs,
+	blockedSidecars map[string]error,
 	video episodeVideoBinding,
 	seriesDir string,
 	matchedRoot string,
@@ -2156,6 +2163,11 @@ func (imp *Importer) transferMatchedSidecars(
 		}
 		if _, err := ensureContainedNonSymlinkLeaf(matchedRoot, sidecarDest); err != nil {
 			return transferred, errors.Join(append(cleanupErrs, err)...)
+		}
+
+		if err := blockedSidecarPath(blockedSidecars, sidecarDest); err != nil {
+			cleanupErrs = append(cleanupErrs, err)
+			continue
 		}
 
 		// Reconcile any leftover backup from a prior interrupted subtitle replacement
@@ -2247,21 +2259,21 @@ func (imp *Importer) transferMatchedSidecars(
 			return transferred, errors.Join(append(cleanupErrs, err)...)
 		}
 		if destExists {
-			if err := video.verify(ctx, imp.store, seriesDir); err != nil {
+			if err := proofs.verify(ctx, imp.store, seriesDir, &video); err != nil {
 				return transferred, errors.Join(append(cleanupErrs, err)...)
 			}
 			stage := actions[0].SidecarStagePath
 			if err := moveVerifiedSidecarFileNoReplace(ctx, stagedSidecar, stage, sidecarDestID, imp.cfg.TransferHooks); err != nil {
-				_, restoreErr := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, false)
+				_, restoreErr := imp.reconcileSidecarPromotion(ctx, proofs, key, seriesDir, matchedRoot, actions[0], actions, false)
 				stageErr := fmt.Errorf("preserve staged subtitle %q: %w", stagedSidecar, err)
 				return transferred, errors.Join(append(cleanupErrs, stageErr, restoreErr)...)
 			}
 			if err := stageSidecarBackup(ctx, sidecarDest, actions[0].Path, oldSidecarID, imp.cfg.TransferHooks); err != nil {
 				return transferred, errors.Join(append(cleanupErrs, err)...)
 			}
-			promoted, err := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, true)
+			promoted, err := imp.reconcileSidecarPromotion(ctx, proofs, key, seriesDir, matchedRoot, actions[0], actions, true)
 			if err != nil {
-				_, restoreErr := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, actions[0], actions, false)
+				_, restoreErr := imp.reconcileSidecarPromotion(ctx, proofs, key, seriesDir, matchedRoot, actions[0], actions, false)
 				return transferred, errors.Join(append(cleanupErrs, err, restoreErr)...)
 			}
 			if !promoted {
@@ -2272,7 +2284,7 @@ func (imp *Importer) transferMatchedSidecars(
 			}
 		}
 		for _, action := range actions {
-			retire, _, _, err := imp.executePendingCleanupAction(ctx, action, seriesDir, matchedRoot, allowedDirs, nil)
+			retire, _, _, err := imp.executePendingCleanupActionWithProofs(ctx, proofs, action, seriesDir, matchedRoot, allowedDirs, nil)
 			if err != nil {
 				cleanupErrs = append(cleanupErrs, err)
 			}
@@ -2286,6 +2298,15 @@ func (imp *Importer) transferMatchedSidecars(
 	}
 
 	return transferred, errors.Join(cleanupErrs...)
+}
+
+func blockedSidecarPath(blocked map[string]error, dest string) error {
+	for _, path := range []string{dest, sidecarStagePath(dest), sidecarBackupPath(dest)} {
+		if err := blocked[filepath.Clean(path)]; err != nil {
+			return fmt.Errorf("subtitle %q is held by an unresolved replacement: %w", dest, err)
+		}
+	}
+	return nil
 }
 
 func stageSidecarBackup(ctx context.Context, dest, backup string, identity fileIdentity, hooks TransferHooks) error {

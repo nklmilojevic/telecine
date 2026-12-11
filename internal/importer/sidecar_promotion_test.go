@@ -146,8 +146,15 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.want == "" {
-				if err := imp.reconcileSidecarPromotions(ctx, seriesID, seriesDir, root); !errors.Is(err, ErrUnboundEpisodeSidecar) {
-					t.Fatalf("promotion without verified video = %v", err)
+				blocked, err := imp.reconcileSidecarPromotions(ctx, seriesID, seriesDir, root, "another-download", clientID, nil)
+				if err != nil {
+					t.Fatalf("unrelated import was blocked by another download's promotion: %v", err)
+				}
+				if err := blockedSidecarPath(blocked, dest); !errors.Is(err, ErrUnboundEpisodeSidecar) {
+					t.Fatalf("unverified promotion did not hold its subtitle path: %v", err)
+				}
+				if _, err := imp.reconcileSidecarPromotions(ctx, seriesID, seriesDir, root, downloadID, clientID, nil); !errors.Is(err, ErrUnboundEpisodeSidecar) {
+					t.Fatalf("owning import ignored its unverified promotion: %v", err)
 				}
 				for path, want := range map[string]string{source: "new subtitle", stage: "new subtitle", backup: "old subtitle"} {
 					if got, err := os.ReadFile(path); err != nil || string(got) != want {
@@ -160,7 +167,7 @@ func TestEpisodeSidecarPromotionRecoveryAfterRestart(t *testing.T) {
 				return
 			}
 			for range 2 {
-				if err := imp.reconcileSidecarPromotions(ctx, seriesID, seriesDir, root); err != nil {
+				if _, err := imp.reconcileSidecarPromotions(ctx, seriesID, seriesDir, root, downloadID, clientID, make(videoProofs)); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := imp.reconcilePendingEpisodeCleanup(ctx, seriesID, downloadID, clientID, []domain.Episode{{ID: 1}}, "", seriesDir, root, []string{downloads}, nil); err != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -52,6 +53,27 @@ func VerifyEpisodeSidecarBinding(ctx context.Context, st *store.Store, seriesID,
 		SeriesID: seriesID, FileID: commit.EpisodeFileID, EpisodeIDs: video.EpisodeIDs,
 		Destination: video.Destination, Identity: video.Identity,
 	}).verify(ctx, st, seriesDir)
+}
+
+// videoProofs remembers bindings verified during one series-locked operation,
+// so several sidecar journal steps do not rehash the same video.
+type videoProofs map[string]struct{}
+
+func (p videoProofs) verify(ctx context.Context, st *store.Store, seriesDir string, v *episodeVideoBinding) error {
+	if v == nil {
+		return ErrUnboundEpisodeSidecar
+	}
+	key := fmt.Sprintf("%s\x00%d\x00%d\x00%v\x00%s\x00%+v", filepath.Clean(seriesDir), v.SeriesID, v.FileID, v.EpisodeIDs, v.Destination, v.Identity)
+	if _, ok := p[key]; ok {
+		return nil
+	}
+	if err := v.verify(ctx, st, seriesDir); err != nil {
+		return err
+	}
+	if p != nil {
+		p[key] = struct{}{}
+	}
+	return nil
 }
 
 type episodeVideoBinding struct {

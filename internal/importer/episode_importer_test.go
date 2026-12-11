@@ -4261,8 +4261,10 @@ func TestEpisodePendingVideoAndSidecarBackupsPreservedWhenPromotedDestMutated(t 
 		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT2",
 		Naming:     testTVNamingConfig(),
 	})
-	if !errors.Is(errRetry, os.ErrNotExist) || !strings.Contains(errRetry.Error(), subDest) {
-		t.Fatalf("expected retry to report the missing retained subtitle %q; got %v", subDest, errRetry)
+	// The promoted video was replaced in step 3, so the subtitle action can no
+	// longer prove its video and must stop before inspecting the subtitle.
+	if !errors.Is(errRetry, importer.ErrUnboundEpisodeSidecar) || !strings.Contains(errRetry.Error(), destPath) {
+		t.Fatalf("expected retry to refuse subtitle cleanup for replaced video %q; got %v", destPath, errRetry)
 	}
 	if got, err := os.ReadFile(subBakPath); err != nil || string(got) != "sub-v1-orig" {
 		t.Fatalf("retry did not preserve subtitle backup: data=%q err=%v", got, err)

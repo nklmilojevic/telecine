@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 func (act pendingCleanupAction) isSidecarPromotion() bool {
@@ -15,30 +16,49 @@ func sidecarStagePath(dest string) string {
 	return suffixedPathForDest(dest, ".telecine.sidecar-stage")
 }
 
-func (imp *Importer) reconcileSidecarPromotions(ctx context.Context, seriesID int64, seriesDir, matchedRoot string) error {
+// reconcileSidecarPromotions resolves interrupted subtitle promotions that can
+// be proven against their installed video. An unresolved promotion only blocks
+// its own subtitle paths and its owning download; other imports may continue.
+func (imp *Importer) reconcileSidecarPromotions(
+	ctx context.Context,
+	seriesID int64,
+	seriesDir, matchedRoot string,
+	downloadID string,
+	downloadClientID int64,
+	proofs videoProofs,
+) (map[string]error, error) {
 	key := seriesPendingCleanupKey(seriesID)
 	actions, err := imp.loadPendingCleanup(ctx, key)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	blocked := make(map[string]error)
+	var owned []error
 	for _, act := range actions {
-		if act.isSidecarPromotion() {
-			if _, err := imp.reconcileSidecarPromotion(ctx, key, seriesDir, matchedRoot, act, actions, true); err != nil {
-				return fmt.Errorf("reconcile subtitle replacement for %q: %w", act.KeepPath, err)
+		if !act.isSidecarPromotion() {
+			continue
+		}
+		if _, err := imp.reconcileSidecarPromotion(ctx, proofs, key, seriesDir, matchedRoot, act, actions, true); err != nil {
+			err = fmt.Errorf("reconcile subtitle replacement for %q: %w", act.KeepPath, err)
+			for _, path := range []string{act.KeepPath, act.SidecarStagePath, act.Path} {
+				blocked[filepath.Clean(path)] = err
+			}
+			if act.matchesDownload(downloadID, downloadClientID) {
+				owned = append(owned, err)
 			}
 		}
 	}
-	return nil
+	return blocked, errors.Join(owned...)
 }
 
 // A recorded stage path means the promotion is unresolved. The verified destination
 // distinguishes a completed promotion from a rollback if either journal update was interrupted.
-func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, key, seriesDir, root string, act pendingCleanupAction, actions []pendingCleanupAction, promote bool) (bool, error) {
+func (imp *Importer) reconcileSidecarPromotion(ctx context.Context, proofs videoProofs, key, seriesDir, root string, act pendingCleanupAction, actions []pendingCleanupAction, promote bool) (bool, error) {
 	dest, stage, backup := act.KeepPath, act.SidecarStagePath, act.Path
 	if act.KeepIdentity == nil || act.DownloadClientID == nil || stage != sidecarStagePath(dest) || backup != sidecarBackupPath(dest) {
 		return false, fmt.Errorf("invalid subtitle promotion for %q", dest)
 	}
-	if err := act.BoundVideo.verify(ctx, imp.store, seriesDir); err != nil {
+	if err := proofs.verify(ctx, imp.store, seriesDir, act.BoundVideo); err != nil {
 		return false, err
 	}
 	for _, path := range []string{dest, stage, backup} {
