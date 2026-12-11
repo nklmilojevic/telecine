@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"golang.org/x/sys/unix"
 )
 
 func lockServingDatabase(dbPath string) (*os.File, error) {
@@ -34,7 +36,7 @@ func lockServingDatabase(dbPath string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := tryServeLock(lock); err != nil {
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = lock.Close()
 		return nil, fmt.Errorf("lock database for serving (another server may be running): %w", err)
 	}

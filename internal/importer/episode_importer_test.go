@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -3671,9 +3670,6 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 
 	testReplacement := func(t *testing.T, mode importer.TransferMode, failPromotion bool) {
 		t.Helper()
-		if !failPromotion && runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
-			t.Skip("this platform falls back to hard links for exclusive promotion")
-		}
 		ctx := context.Background()
 		env := setupTVTestEnv(t)
 		oldTime := env.now.Add(-1 * time.Minute)

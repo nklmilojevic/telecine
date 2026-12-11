@@ -13,12 +13,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -39,13 +37,6 @@ func fixedAmpleFreeSpaceProvider(_ string) (int64, error) {
 func isSymlinkCapabilityError(err error) bool {
 	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) {
 		return true
-	}
-	var errno syscall.Errno
-	if errors.As(err, &errno) && runtime.GOOS == "windows" {
-		// ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50), ERROR_PRIVILEGE_NOT_HELD (1314)
-		if errno == 1 || errno == 50 || errno == 1314 {
-			return true
-		}
 	}
 	return false
 }
@@ -2436,10 +2427,7 @@ func TestDownloadedScansPreserveExactLocalPaths(t *testing.T) {
 		st := openTestStore(t, tmp)
 		_, movieRow := seedTestProfileAndMovie(t, st, rootDir, "Arrival", 2016, 329865, "tt2543164")
 
-		relDirName := " Arrival.2016.1080p.WEB-DL.x264-LEADSPACE"
-		if runtime.GOOS != "windows" {
-			relDirName += " "
-		}
+		relDirName := " Arrival.2016.1080p.WEB-DL.x264-LEADSPACE "
 		srcFile := filepath.Join(dlDir, relDirName, "Arrival.2016.1080p.WEB-DL.x264-LEADSPACE.mkv")
 		seedFakeVideoFile(t, srcFile, "movie-leading-space-bytes", now.Add(-2*time.Minute))
 
@@ -2487,10 +2475,7 @@ func TestDownloadedScansPreserveExactLocalPaths(t *testing.T) {
 		st := openTestStore(t, tmp)
 		_, seriesRow, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
 
-		relDirName := " Severance.S01E01.1080p.WEB-DL.x264-LEADSPACE"
-		if runtime.GOOS != "windows" {
-			relDirName += " "
-		}
+		relDirName := " Severance.S01E01.1080p.WEB-DL.x264-LEADSPACE "
 		srcFile := filepath.Join(dlDir, relDirName, "Severance.S01E01.1080p.WEB-DL.x264-LEADSPACE.mkv")
 		seedFakeVideoFile(t, srcFile, "episode-leading-space-bytes", now.Add(-2*time.Minute))
 

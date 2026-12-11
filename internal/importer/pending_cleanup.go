@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -196,7 +195,7 @@ func captureTransferIdentity(ctx context.Context, path string, neededForCleanup 
 }
 
 func captureFileIdentityFromSnapshot(ctx context.Context, path string, info os.FileInfo) (fileIdentity, error) {
-	sysID := statPathSysID(path, info)
+	sysID := statSysID(info)
 	contentHash, err := computeFileContentHash(ctx, path, info)
 	if err != nil {
 		return fileIdentity{}, fmt.Errorf("compute identity digest for %q: %w", path, err)
@@ -219,7 +218,7 @@ func (id fileIdentity) matchesFile(ctx context.Context, path string, info os.Fil
 		return false, nil
 	}
 	if id.SysID != "" {
-		curSysID := statPathSysID(path, info)
+		curSysID := statSysID(info)
 		if curSysID == "" {
 			return false, fmt.Errorf("unable to verify platform file identity for %q", path)
 		}
@@ -610,8 +609,7 @@ func removeVerifiedSource(ctx context.Context, action pendingCleanupAction, leaf
 			if err != nil {
 				return err
 			}
-			// Windows mode bits do not describe directory ACLs.
-			if info.Mode().Type() != os.ModeDir || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o700) {
+			if info.Mode().Type() != os.ModeDir || info.Mode().Perm() != 0o700 {
 				return fmt.Errorf("unrecognized source cleanup hold %q", holdDir)
 			}
 			// Remove only an empty hold, then make a fresh private directory.

@@ -33,6 +33,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/metadata"
 	"github.com/nklmilojevic/telecine/internal/organizer"
+	_ "github.com/nklmilojevic/telecine/internal/platform"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"

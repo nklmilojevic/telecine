@@ -1,5 +1,3 @@
-//go:build unix
-
 package scheduler
 
 import (
@@ -16,8 +14,4 @@ func statSysID(info os.FileInfo) string {
 		return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
 	}
 	return ""
-}
-
-func sidecarSourceSysID(_ string, info os.FileInfo) string {
-	return statSysID(info)
 }

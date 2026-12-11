@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -527,7 +526,7 @@ func TestTVSidecarRetryRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
 	}
 	symlinkSubDest := filepath.Join(seasonDir, "Severance - S01E01 - Episode 1.en.srt")
 	if err := os.Symlink(protectedFile, symlinkSubDest); err != nil {
-		if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) || runtime.GOOS == "windows" {
+		if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) {
 			t.Skipf("symlinks unsupported or unprivileged: %v", err)
 		}
 		t.Fatalf("Symlink: %v", err)
@@ -1163,8 +1162,8 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 // os.ReadDir(parentDir) failure must propagate an error instead of treating the sidecar pool
 // as empty and marking completion.
 func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("POSIX directory permission test requires non-root Unix")
+	if os.Geteuid() == 0 {
+		t.Skip("directory permission test requires a non-root user")
 	}
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -1298,8 +1297,8 @@ func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 // must preserve the existing subtitle intact, and a successful retry must stage-replace it
 // while moving the previous subtitle into the configured TV recycle bin.
 func TestTVLegacySidecarRetryPreservesBothCopiesWithoutBinding(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("POSIX file permission test requires non-root Unix")
+	if os.Geteuid() == 0 {
+		t.Skip("file permission test requires a non-root user")
 	}
 	ctx := context.Background()
 	tmp := t.TempDir()

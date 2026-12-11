@@ -1,5 +1,3 @@
-//go:build darwin || freebsd || dragonfly
-
 package v3
 
 import (

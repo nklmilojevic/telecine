@@ -1,5 +1,3 @@
-//go:build linux || darwin
-
 package v3
 
 import (

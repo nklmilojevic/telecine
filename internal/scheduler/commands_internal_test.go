@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -745,7 +744,7 @@ func TestPathScanBindsResolvedTargetAcrossSymlinkRetarget(t *testing.T) {
 		}
 	}
 	if err := os.Symlink(dirA, alias); err != nil {
-		if symlinkPrivilegeNotHeld(err) || errors.Is(err, errors.ErrUnsupported) {
+		if errors.Is(err, errors.ErrUnsupported) {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
 		t.Fatalf("create scan alias: %v", err)
@@ -957,10 +956,6 @@ func TestPathScanRecognizesCaseAliasesOnCaseInsensitiveFS(t *testing.T) {
 }
 
 func TestEnqueueScanDoesNotReuseAnOlderOccupantBinding(t *testing.T) {
-	switch runtime.GOOS {
-	case "plan9", "js", "wasip1":
-		t.Skip("platform has no scan target identity implementation")
-	}
 	ctx := context.Background()
 	tmp := t.TempDir()
 	runner := NewCommandRunner(openInternalTestStore(t), nil, nil)
@@ -1103,9 +1098,6 @@ func TestValidateBoundScanTargetWithoutFileIdentity(t *testing.T) {
 	}
 	alias := filepath.Join(tmp, "alias")
 	if err := os.Symlink(tmp, alias); err != nil {
-		if symlinkPrivilegeNotHeld(err) {
-			t.Skipf("symlink creation requires privileges: %v", err)
-		}
 		t.Fatal(err)
 	}
 	if err := validateBoundScanTarget(alias, ""); err == nil {

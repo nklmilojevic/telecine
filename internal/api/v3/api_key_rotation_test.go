@@ -150,7 +150,7 @@ func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func requireConfigDirectorySync(t *testing.T, configPath string) {
 	t.Helper()
-	if err := config.SyncConfigDirectory(configPath); errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL) {
+	if err := config.SyncConfigDirectory(configPath); errors.Is(err, syscall.EINVAL) {
 		t.Skipf("config directory sync unsupported: %v", err)
 	} else if err != nil {
 		t.Fatal(err)

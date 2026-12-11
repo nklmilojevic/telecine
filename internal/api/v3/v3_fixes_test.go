@@ -14,7 +14,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -384,7 +383,7 @@ func TestCopyDirPreservingModesKeepsSource(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(copySrc, "sub"), 0o750); err != nil {
 		t.Fatalf("mkdir copySrc: %v", err)
 	}
-	requireMovieMoveCopy(t, copySrc)
+	requireMovieMoveMountChecker(t, copySrc)
 	if err := os.WriteFile(filepath.Join(copySrc, "sub", "a.mkv"), []byte("video"), 0o640); err != nil {
 		t.Fatalf("write copySrc file: %v", err)
 	}
@@ -401,25 +400,12 @@ func TestCopyDirPreservingModesKeepsSource(t *testing.T) {
 
 func requireMovieMoveMountChecker(t *testing.T, root string) {
 	t.Helper()
-	if !wantMovieMoveMountChecker {
-		t.Skip("platform does not support mount boundary verification")
-	}
 	info, err := os.Lstat(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := newMountBoundaryChecker(root, info, false); err != nil {
 		t.Fatalf("initialize mount boundary checker: %v", err)
-	}
-}
-
-func requireMovieMoveCopy(t *testing.T, root string) {
-	t.Helper()
-	requireMovieMoveMountChecker(t, root)
-	switch runtime.GOOS {
-	case "linux", "android", "darwin", "ios":
-	default:
-		t.Skip("platform does not support checking copied movie access controls")
 	}
 }
 
@@ -884,7 +870,7 @@ func TestCopyDirAndRemoveExclusiveDestinationAndNoSymlinks(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
-	requireMovieMoveCopy(t, tmp)
+	requireMovieMoveMountChecker(t, tmp)
 
 	// 1) Existing destination must NOT be merged into or removed when reservation fails.
 	src1 := filepath.Join(tmp, "src1")
@@ -1810,7 +1796,7 @@ func TestCrossDeviceMoveStagesAtomicallyAndSurvivesCleanupFailure(t *testing.T) 
 	})
 
 	h := newAPITestHarness(t)
-	requireMovieMoveCopy(t, h.rootDir)
+	requireMovieMoveMountChecker(t, h.rootDir)
 	ctx := context.Background()
 
 	newRoot := filepath.Join(h.tempDir, "movies-exdev")
@@ -2315,7 +2301,7 @@ func TestStageSourceDirBoundsLongBasename(t *testing.T) {
 	t.Cleanup(func() { renameMovieDirFn = origRename })
 
 	tmp := t.TempDir()
-	requireMovieMoveCopy(t, tmp)
+	requireMovieMoveMountChecker(t, tmp)
 	srcRoot := filepath.Join(tmp, "src-root")
 	dstRoot := filepath.Join(tmp, "dst-root")
 	for _, d := range []string{srcRoot, dstRoot} {
@@ -3247,7 +3233,7 @@ func TestCrossDeviceCopyCancelsWithContext(t *testing.T) {
 
 	t.Run("mid-walk cancellation after destination created and first file copied", func(t *testing.T) {
 		tmp := t.TempDir()
-		requireMovieMoveCopy(t, tmp)
+		requireMovieMoveMountChecker(t, tmp)
 		srcRoot := filepath.Join(tmp, "src-root")
 		dstRoot := filepath.Join(tmp, "dst-root")
 		src := filepath.Join(srcRoot, "mid-cancel")
@@ -3333,7 +3319,7 @@ func TestCrossDeviceMoveReportsCopiedDestCleanupFailure(t *testing.T) {
 
 	t.Run("copy failure cleans up dstDir (never srcDir), wraps cleanup error, and restores staged source", func(t *testing.T) {
 		tmp := t.TempDir()
-		requireMovieMoveCopy(t, tmp)
+		requireMovieMoveMountChecker(t, tmp)
 		srcRoot := filepath.Join(tmp, "src-root")
 		dstRoot := filepath.Join(tmp, "dst-root")
 		srcDir := filepath.Join(srcRoot, "Cleanup Err (2024)")
@@ -3447,7 +3433,7 @@ func TestCrossDeviceMoveStagesBeforeCopyAndCoordinatesSubtitleSidecarWrite(t *te
 
 	ctx := context.Background()
 	h := newAPITestHarness(t)
-	requireMovieMoveCopy(t, h.rootDir)
+	requireMovieMoveMountChecker(t, h.rootDir)
 
 	destRoot := filepath.Join(h.tempDir, "movies-dest-exdev")
 	if err := os.MkdirAll(destRoot, 0o750); err != nil {
@@ -3727,7 +3713,7 @@ func TestCrossDeviceMoveStagesBeforeCopyAndCoordinatesSubtitleSidecarWrite(t *te
 
 func TestMovieFileDeletionWaitsForCrossDeviceMove(t *testing.T) {
 	h := newAPITestHarness(t)
-	requireMovieMoveCopy(t, h.rootDir)
+	requireMovieMoveMountChecker(t, h.rootDir)
 	ctx := t.Context()
 	if _, err := h.stRootFolder(t); err != nil {
 		t.Fatal(err)
@@ -3843,7 +3829,7 @@ func TestMovieFileDeletionWaitsForCrossDeviceMove(t *testing.T) {
 
 func TestCrossDeviceMovePreservesFileModTimeAndCleansUpOnChtimesError(t *testing.T) {
 	// Not parallel: overrides package-level renameMovieDirFn and chtimesFileFn hooks.
-	requireMovieMoveCopy(t, t.TempDir())
+	requireMovieMoveMountChecker(t, t.TempDir())
 	origRename := renameMovieDirFn
 	origChtimes := chtimesFileFn
 	t.Cleanup(func() {
@@ -3967,7 +3953,7 @@ func TestCrossDeviceMoveInterruptedStagingRecovery(t *testing.T) {
 
 	ctx := context.Background()
 	h := newAPITestHarness(t)
-	requireMovieMoveCopy(t, h.rootDir)
+	requireMovieMoveMountChecker(t, h.rootDir)
 
 	destRoot := filepath.Join(h.tempDir, "movies-dest-recovery")
 	if err := os.MkdirAll(destRoot, 0o750); err != nil {
@@ -4985,7 +4971,7 @@ func TestCrossDeviceMoveRetainsCleanupStateWhenPartialDestRemovalFails(t *testin
 	})
 
 	h := newAPITestHarness(t)
-	requireMovieMoveCopy(t, h.rootDir)
+	requireMovieMoveMountChecker(t, h.rootDir)
 	ctx := context.Background()
 
 	destRoot := filepath.Join(h.tempDir, "movies-cleanup-state")
@@ -5192,7 +5178,7 @@ func TestCrossDeviceMoveDurabilitySyncBarriersRollbackOnError(t *testing.T) {
 	})
 
 	h := newAPITestHarness(t)
-	requireMovieMoveCopy(t, h.rootDir)
+	requireMovieMoveMountChecker(t, h.rootDir)
 	ctx := context.Background()
 
 	destRoot := filepath.Join(h.tempDir, "movies-durability")

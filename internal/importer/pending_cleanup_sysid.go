@@ -1,5 +1,3 @@
-//go:build unix
-
 package importer
 
 import (
@@ -8,7 +6,7 @@ import (
 	"syscall"
 )
 
-func statPathSysID(_ string, info os.FileInfo) string {
+func statSysID(info os.FileInfo) string {
 	if info == nil {
 		return ""
 	}

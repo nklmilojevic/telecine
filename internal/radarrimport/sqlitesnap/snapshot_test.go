@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -574,8 +573,8 @@ func TestOpenLiveReadOnlyAttributesMissingSidecarToOneOpen(t *testing.T) {
 }
 
 func TestOpenLiveReadOnlyDoesNotClassifyUnreadableWALAsMissing(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("requires POSIX file permissions and an unprivileged user")
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged user")
 	}
 	src := filepath.Join(t.TempDir(), "live.db")
 	writer := seedWALTestDB(t, src, []string{"committed"})
@@ -661,8 +660,8 @@ func TestProbeNotExclusivelyLockedWALScenarios(t *testing.T) {
 	})
 
 	t.Run("readonly_dir_closed_wal", func(t *testing.T) {
-		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-			t.Skip("skipping POSIX chmod read-only dir test on Windows or as root")
+		if os.Geteuid() == 0 {
+			t.Skip("skipping read-only dir test as root")
 		}
 		roDir := filepath.Join(t.TempDir(), "rodir")
 		if err := os.Mkdir(roDir, 0o700); err != nil {

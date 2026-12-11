@@ -1,5 +1,3 @@
-//go:build unix
-
 package v3
 
 import (
@@ -34,7 +32,7 @@ func TestCrossDeviceCopyPreservesExactPermissionsUnderRestrictiveUmask(t *testin
 	t.Cleanup(func() { syscall.Umask(oldUmask) })
 
 	tmp := t.TempDir()
-	requireMovieMoveCopy(t, tmp)
+	requireMovieMoveMountChecker(t, tmp)
 	src := filepath.Join(tmp, "src-perms")
 	dst := filepath.Join(tmp, "dst-perms")
 	subDir := filepath.Join(src, "ro-sub")
@@ -97,7 +95,7 @@ func TestCrossDeviceCopyPreservesSharedDirectoryModeBits(t *testing.T) {
 	t.Cleanup(func() { syscall.Umask(oldUmask) })
 
 	tmp := t.TempDir()
-	requireMovieMoveCopy(t, tmp)
+	requireMovieMoveMountChecker(t, tmp)
 	src := filepath.Join(tmp, "src-shared")
 	dst := filepath.Join(tmp, "dst-shared")
 	stickySub := filepath.Join(src, "sticky-sub")
@@ -161,7 +159,7 @@ func TestCrossDeviceCopyPreservesSharedDirectoryModeBits(t *testing.T) {
 func TestCrossDeviceCopyPreservesZeroDirectoryPermissions(t *testing.T) {
 	// Not parallel: may override dirModePermFn when the process lacks DAC bypass.
 	tmp := t.TempDir()
-	requireMovieMoveCopy(t, tmp)
+	requireMovieMoveMountChecker(t, tmp)
 	src := filepath.Join(tmp, "src-zero")
 	dst := filepath.Join(tmp, "dst-zero")
 	subDir := filepath.Join(src, "zero-sub")
@@ -346,7 +344,7 @@ func TestNestedMountPointBlockedDuringCopyAndCleanup(t *testing.T) {
 			assertNestedIntact("moveDirOnDisk")
 
 			t.Run("copy", func(t *testing.T) {
-				requireMovieMoveCopy(t, src)
+				requireMovieMoveMountChecker(t, src)
 				sawNested = false
 				if err := copyDirPreservingModes(context.Background(), src, dst); err == nil || !sawNested {
 					t.Fatalf("copy must reach and reject nested mount, reached=%v err=%v", sawNested, err)

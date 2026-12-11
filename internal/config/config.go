@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -227,9 +226,6 @@ func saveAPIKey(path string, baseCfg Config, expectedKey *string, newAPIKey stri
 
 // SyncConfigDirectory makes a rename of path durable before a caller commits related state.
 func SyncConfigDirectory(path string) error {
-	if runtime.GOOS == "windows" {
-		return fmt.Errorf("config directory sync on Windows: %w", errors.ErrUnsupported)
-	}
 	dir, err := os.Open(filepath.Dir(strings.TrimSpace(path)))
 	if err != nil {
 		return err

@@ -14,7 +14,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1558,9 +1557,6 @@ func TestRunRejectsSameSourceAndTargetDB(t *testing.T) {
 func createTestSymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
-		if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "privilege")) {
-			t.Skipf("skipping symlink test on Windows without symlink privilege: %v", err)
-		}
 		t.Fatalf("create symlink %q -> %q: %v", link, target, err)
 	}
 }

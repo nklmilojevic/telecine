@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -79,36 +78,34 @@ func TestRound10ScanBindingChecksIdentitySpaceAndJSONPrecision(t *testing.T) {
 	}
 
 	// #3: Trailing-space pathname preserved end-to-end through Enqueue -> bindScanCommandForExecution
-	if runtime.GOOS != "windows" {
-		spaceDir := filepath.Join(tmp, "release-dir ")
-		if err := os.MkdirAll(spaceDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		realSpaceDir, err := filepath.EvalSymlinks(spaceDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
-			Name:    CommandDownloadedMoviesScan,
-			Body:    map[string]any{"path": spaceDir, "importMode": "copy"},
-			Trigger: domain.CommandTriggerManual,
-		})
-		if err != nil {
-			t.Fatalf("enqueue trailing-space scan: %v", err)
-		}
-		bound, err := runner.bindScanCommandForExecution(ctx, cmd)
-		if err != nil {
-			t.Fatalf("bindScanCommandForExecution trailing-space: %v", err)
-		}
-		var body struct {
-			Path string `json:"path"`
-		}
-		if err := json.Unmarshal([]byte(bound.BodyJSON), &body); err != nil {
-			t.Fatalf("unmarshal bound body: %v", err)
-		}
-		if body.Path != realSpaceDir {
-			t.Fatalf("bound path = %q, want exact trailing-space path %q", body.Path, realSpaceDir)
-		}
+	spaceDir := filepath.Join(tmp, "release-dir ")
+	if err := os.MkdirAll(spaceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realSpaceDir, err := filepath.EvalSymlinks(spaceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spaceCmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:    CommandDownloadedMoviesScan,
+		Body:    map[string]any{"path": spaceDir, "importMode": "copy"},
+		Trigger: domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("enqueue trailing-space scan: %v", err)
+	}
+	spaceBound, err := runner.bindScanCommandForExecution(ctx, spaceCmd)
+	if err != nil {
+		t.Fatalf("bindScanCommandForExecution trailing-space: %v", err)
+	}
+	var body struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(spaceBound.BodyJSON), &body); err != nil {
+		t.Fatalf("unmarshal bound body: %v", err)
+	}
+	if body.Path != realSpaceDir {
+		t.Fatalf("bound path = %q, want exact trailing-space path %q", body.Path, realSpaceDir)
 	}
 
 	// #2: Replacing the bound directory with a different directory (new inode) at the same path
@@ -116,10 +113,6 @@ func TestRound10ScanBindingChecksIdentitySpaceAndJSONPrecision(t *testing.T) {
 	targetDir := filepath.Join(tmp, "swap-target")
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		t.Fatal(err)
-	}
-	switch runtime.GOOS {
-	case "plan9", "js", "wasip1":
-		t.Skip("platform has no scan target identity implementation")
 	}
 	if scanTargetFileIdentity(targetDir) == "" {
 		t.Fatal("scan target identity is empty for an existing directory")
@@ -837,7 +830,7 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 	t.Run("pending source must be a regular file", func(t *testing.T) {
 		entry.SourcePath = filepath.Join(allowedDir, "subtitle-alias.srt")
 		if err := os.Symlink(missingSub, entry.SourcePath); err != nil {
-			if symlinkPrivilegeNotHeld(err) || errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) {
+			if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
 			t.Fatal(err)
@@ -916,9 +909,6 @@ func TestRound10SidecarTransferLongNamesSymlinkDestAndRecyclePreservation(t *tes
 			t.Fatal(err)
 		}
 		if err := os.Symlink(outsideTarget, symDst); err != nil {
-			if symlinkPrivilegeNotHeld(err) {
-				t.Skipf("symlink creation requires privileges: %v", err)
-			}
 			t.Fatalf("create subtitle symlink fixture: %v", err)
 		}
 		if err := svc.transferSidecarSafely(ctx, symSrc, symDst, symRoot, importer.TransferModeCopy, "", ""); !errors.Is(err, importer.ErrPathTraversal) {

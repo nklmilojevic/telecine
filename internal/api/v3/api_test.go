@@ -14,11 +14,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -1948,9 +1946,7 @@ func requireTestSymlink(t *testing.T, target, link string) {
 	if err == nil {
 		return
 	}
-	const windowsPrivilegeNotHeld = syscall.Errno(1314)
-	if errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) ||
-		(runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld)) {
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	t.Fatalf("create symlink %q: %v", link, err)
