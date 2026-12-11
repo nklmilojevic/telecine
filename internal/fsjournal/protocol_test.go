@@ -449,3 +449,17 @@ func statusesOf(ops []sqlc.FileOp) []string {
 	}
 	return out
 }
+
+func TestSweptTempFilesStayGoneAfterACrash(t *testing.T) {
+	e := newFaultEnv(t)
+	e.ffs.WriteFile("/downloads/movie.mkv"+fsjournal.TempFileSuffix, []byte("partial"))
+	e.lock.Unlock()
+	report, err := e.j.Recover(context.Background(), []string{"/downloads"})
+	if err != nil || len(report.RemovedTemp) != 1 {
+		t.Fatalf("recover: %v %+v", err, report)
+	}
+	e.ffs.Crash()
+	if _, ok := e.ffs.Tree()["/downloads/movie.mkv"+fsjournal.TempFileSuffix]; ok {
+		t.Fatal("a swept temp file came back after a crash")
+	}
+}
