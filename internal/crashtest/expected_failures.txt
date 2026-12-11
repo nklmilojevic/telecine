@@ -1,0 +1,21 @@
+# Invariant violations the crash harness finds on today's code: one line per
+# scenario, class of abort point and violated invariant. This is the backlog for
+# Phases 3–5 of STABILITY_PLAN.md and may only shrink. Regenerate with
+#   go test ./internal/crashtest -run TestEveryAbortPointKeepsTheInvariants -update
+movie/download-id-reuse completed I2
+movie/first-import-cross-device-move commit I4
+movie/first-import-cross-device-move remove I4
+movie/rename commit I1
+movie/upgrade commit I4
+movie/upgrade remove I4
+movie/upgrade-to-recycle-bin commit I4
+movie/upgrade-to-recycle-bin rename I4
+tv/first-import-cross-device-move commit I4
+tv/first-import-cross-device-move remove I4
+tv/import-with-sidecars commit I4
+tv/import-with-sidecars rename I4
+tv/rename commit I1
+tv/upgrade commit I4
+tv/upgrade remove I4
+tv/upgrade-to-recycle-bin commit I4
+tv/upgrade-to-recycle-bin rename I4

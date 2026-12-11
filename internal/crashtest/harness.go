@@ -1,0 +1,275 @@
+package crashtest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/invariants"
+	"github.com/nklmilojevic/telecine/internal/mediainfo"
+	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+	"github.com/nklmilojevic/telecine/internal/store"
+)
+
+// World is one scenario's temp library, download directory, database and
+// download client.
+type World struct {
+	Dir        string
+	Movies     string
+	TV         string
+	Downloads  string
+	RecycleBin string
+	Store      *store.Store
+	Client     *FakeClient
+	Now        time.Time
+}
+
+// Scenario is one lifecycle operation run against a fresh World.
+type Scenario struct {
+	Name string
+	// Skip, when set, says why the scenario cannot run yet.
+	Skip string
+	// Short scenarios also run under -short.
+	Short bool
+	// Seed creates database rows and files. It runs before anything else.
+	Seed func(ctx context.Context, w *World) error
+	// Configure adjusts the importer the scheduler uses.
+	Configure func(w *World, cfg *importer.Config)
+	// Setup runs with the service before abort points are counted.
+	Setup func(ctx context.Context, w *World, svc *scheduler.Service) error
+	// Run is the operation under test; every abort point it reaches is enumerated.
+	Run func(ctx context.Context, w *World, svc *scheduler.Service) error
+	// Keepers are contents that must survive every abort point.
+	Keepers []invariants.Keeper
+}
+
+// Outcome is the state found after stopping a scenario at one abort point,
+// restarting and running startup recovery.
+type Outcome struct {
+	AbortAt int
+	// Step is where the process stopped, nil when the scenario completed.
+	Step       *Step
+	RunErr     error
+	Violations []invariants.Violation
+}
+
+// Class groups outcomes for the expected-failures list: the kind of the
+// step the process stopped at, or "completed".
+func (o Outcome) Class() string {
+	if o.Step == nil {
+		return "completed"
+	}
+	return string(o.Step.Kind)
+}
+
+const runTimeout = 60 * time.Second
+
+// Run plays sc against a fresh world in dir, stopping at the abortAt-th
+// abort point (zero: never), then restarts and checks the invariants. It
+// returns the outcome and every abort point the run reached.
+func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []Step, error) {
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return Outcome{}, nil, err
+	}
+	w, err := newWorld(ctx, dir)
+	if err != nil {
+		return Outcome{}, nil, err
+	}
+	if sc.Seed != nil {
+		if err := sc.Seed(ctx, w); err != nil {
+			return Outcome{}, nil, fmt.Errorf("seed: %w", err)
+		}
+	}
+	crasher := NewCrasher(dir, abortAt)
+	svc, err := w.service(sc, crasher)
+	if err != nil {
+		return Outcome{}, nil, err
+	}
+	if sc.Setup != nil {
+		if err := sc.Setup(ctx, w, svc); err != nil {
+			return Outcome{}, nil, fmt.Errorf("setup: %w", err)
+		}
+	}
+	w.Store.SetCommitHook(crasher.CommitHook)
+	var removalViolations []invariants.Violation
+	var removalErr error
+	w.Client.beforeRemove = func(r invariants.ClientRemoval) {
+		crasher.Step(StepClientRemove, r.DownloadID)
+		vs, err := invariants.CheckRemovals(ctx, w.Store.ReaderDB(), []invariants.ClientRemoval{r})
+		removalViolations = append(removalViolations, vs...)
+		removalErr = errors.Join(removalErr, err)
+	}
+	crasher.Arm()
+
+	out := Outcome{AbortAt: abortAt}
+	done := make(chan error, 1)
+	go func() { done <- sc.Run(ctx, w, svc) }()
+	select {
+	case out.RunErr = <-done:
+	case <-crasher.Crashed():
+		steps := crasher.Steps()
+		out.Step = &steps[len(steps)-1]
+	case <-time.After(runTimeout):
+		return Outcome{}, nil, fmt.Errorf("scenario neither finished nor reached abort point %d within %s", abortAt, runTimeout)
+	}
+	steps := crasher.Steps()
+	if abortAt > 0 && out.Step == nil {
+		return Outcome{}, nil, fmt.Errorf("abort point %d not reached: the run had %d steps, so the scenario is not deterministic", abortAt, len(steps))
+	}
+
+	restarted, err := w.restart(ctx)
+	if err != nil {
+		return Outcome{}, nil, err
+	}
+	defer func() { _ = restarted.Close() }()
+	if out.Step == nil {
+		_ = w.Store.Close()
+	}
+	if removalErr != nil {
+		return Outcome{}, nil, removalErr
+	}
+	out.Violations, err = w.recoverAndCheck(ctx, restarted, sc.Keepers)
+	out.Violations = append(out.Violations, removalViolations...)
+	return out, steps, err
+}
+
+func newWorld(ctx context.Context, dir string) (*World, error) {
+	w := &World{
+		Dir:        dir,
+		Movies:     filepath.Join(dir, "movies"),
+		TV:         filepath.Join(dir, "tv"),
+		Downloads:  filepath.Join(dir, "downloads"),
+		RecycleBin: filepath.Join(dir, "recycle"),
+		Now:        time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+	}
+	for _, d := range []string{w.Movies, w.TV, w.Downloads, w.RecycleBin} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			return nil, err
+		}
+	}
+	st, err := store.Open(ctx, filepath.Join(dir, "crashed", "telecine.db"))
+	if err != nil {
+		return nil, err
+	}
+	w.Store = st
+	clientID, err := seedLibrary(ctx, w)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	w.Client = NewFakeClient(clientID, "fake")
+	return w, nil
+}
+
+type stubProber struct{}
+
+func (stubProber) Probe(context.Context, string) (*domain.MediaInfo, error) {
+	return &domain.MediaInfo{VideoFormat: "x265", Resolution: "1920x1080", RuntimeSeconds: 6300}, nil
+}
+
+var _ mediainfo.Prober = stubProber{}
+
+func (w *World) clock() time.Time { return w.Now }
+
+func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, error) {
+	cfg := importer.DefaultConfig()
+	cfg.RootFolders = []string{w.Movies, w.TV}
+	cfg.AllowedDownloadDirs = []string{w.Downloads}
+	cfg.ReadinessAge = time.Second
+	cfg.SampleMinDuration = time.Second
+	cfg.Clock = w.clock
+	if sc.Configure != nil {
+		sc.Configure(w, &cfg)
+	}
+	cfg.TransferHooks = crasher.TransferHooks(cfg.TransferHooks)
+	imp := importer.New(w.Store, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
+	return scheduler.NewService(scheduler.ServiceConfig{
+		Store:                 w.Store,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.Client, nil },
+		Prober:                stubProber{},
+		Importer:              imp,
+		AllowedDownloadDirs:   []string{w.Downloads},
+		RootFolders:           []string{w.Movies, w.TV},
+		ReadinessAge:          time.Second,
+		SampleMinDuration:     time.Second,
+		Clock:                 w.clock,
+	}, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return 1 << 40, nil }))
+}
+
+// restart copies the database files as the crashed process left them and
+// opens a new store on the copy, which runs migrations as serving does. The
+// crashed store stays open: its goroutine still holds it.
+func (w *World) restart(ctx context.Context) (*store.Store, error) {
+	dst := filepath.Join(w.Dir, "restarted")
+	if err := os.MkdirAll(dst, 0o750); err != nil {
+		return nil, err
+	}
+	src := w.Store.Path()
+	for _, suffix := range []string{"", "-wal"} {
+		if err := copyFile(src+suffix, filepath.Join(dst, filepath.Base(src)+suffix)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("copy database: %w", err)
+		}
+	}
+	return store.Open(ctx, filepath.Join(dst, filepath.Base(src)))
+}
+
+// startup runs the recovery serving performs before the scheduler starts
+// (cmd/telecine cleanupStartupTempFiles).
+func startup(ctx context.Context, st *store.Store) error {
+	if _, err := importer.CleanupStaleTempFiles(ctx, []string{filepath.Dir(st.Path())}); err != nil {
+		return err
+	}
+	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), importer.DefaultConfig())
+	_, err := imp.CleanupStartupTempFiles(ctx)
+	return err
+}
+
+func (w *World) recoverAndCheck(ctx context.Context, st *store.Store, keepers []invariants.Keeper) ([]invariants.Violation, error) {
+	roots := []string{w.Downloads, w.RecycleBin}
+	if err := startup(ctx, st); err != nil {
+		return nil, fmt.Errorf("startup: %w", err)
+	}
+	first, err := invariants.TakeSnapshot(ctx, st.ReaderDB(), roots)
+	if err != nil {
+		return nil, err
+	}
+	if err := startup(ctx, st); err != nil {
+		return nil, fmt.Errorf("second startup: %w", err)
+	}
+	second, err := invariants.TakeSnapshot(ctx, st.ReaderDB(), roots)
+	if err != nil {
+		return nil, err
+	}
+	vs, err := invariants.Check(ctx, st.ReaderDB(), invariants.Input{Roots: roots, Keepers: keepers})
+	if err != nil {
+		return nil, err
+	}
+	return append(vs, invariants.Diff(first, second)...), nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}

@@ -1,0 +1,432 @@
+package crashtest
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/invariants"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// release is one download: its client id, title, generation and the content
+// of its video files.
+type release struct {
+	id      string
+	title   string
+	addedAt time.Duration // relative to World.Now
+	videos  map[string]string
+	extras  map[string]string
+}
+
+func (r release) dir(w *World) string { return filepath.Join(w.Downloads, r.title) }
+
+func (r release) write(w *World) error {
+	for name, content := range r.videos {
+		if err := w.WriteFile(filepath.Join(r.dir(w), name), content); err != nil {
+			return err
+		}
+	}
+	for name, content := range r.extras {
+		if err := w.WriteFile(filepath.Join(r.dir(w), name), content); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r release) item(w *World, category string) download.DownloadItem {
+	return w.CompletedItem(r.id, r.title, r.dir(w), w.Now.Add(r.addedAt), category)
+}
+
+// offer writes the release's files and makes the client report it.
+func (r release) offer(w *World, category string, movable bool) error {
+	if err := r.write(w); err != nil {
+		return err
+	}
+	it := r.item(w, category)
+	it.CanMoveFiles = movable
+	w.Client.SetItems(it)
+	return nil
+}
+
+func (r release) keepers() []invariants.Keeper {
+	var out []invariants.Keeper
+	for name, content := range r.videos {
+		out = append(out, invariants.Keeper{Name: r.title + "/" + name, SHA256: ContentSum(content)})
+	}
+	return out
+}
+
+// supersedes marks every video of old as replaceable by the matching video of r.
+func (r release) supersedes(old release) []invariants.Keeper {
+	var out []invariants.Keeper
+	for name, content := range old.videos {
+		next := ""
+		for newName, newContent := range r.videos {
+			if episodeTag(newName) == episodeTag(name) {
+				next = ContentSum(newContent)
+			}
+		}
+		out = append(out, invariants.Keeper{Name: old.title + "/" + name, SHA256: ContentSum(content), SupersededBy: next})
+	}
+	return out
+}
+
+func episodeTag(name string) string {
+	if i := strings.Index(name, ".S01E"); i >= 0 {
+		return name[i+1 : i+7]
+	}
+	return "movie"
+}
+
+func movieRelease(id, title string, addedAt time.Duration) release {
+	return release{id: id, title: title, addedAt: addedAt, videos: map[string]string{title + ".mkv": "video of " + title}}
+}
+
+func episodeRelease(id, title string, addedAt time.Duration, episodes ...int) release {
+	r := release{id: id, title: title, addedAt: addedAt, videos: map[string]string{}}
+	for _, ep := range episodes {
+		name := strings.Replace(title, ".S01.", fmt.Sprintf(".S01E%02d.", ep), 1)
+		r.videos[name+".mkv"] = "video of " + name
+	}
+	return r
+}
+
+var (
+	arrival720      = movieRelease("ARRIVAL720", "Arrival.2016.720p.WEB-DL.x264-OLD", -3*time.Hour)
+	arrival1080     = movieRelease("ARRIVAL1080", "Arrival.2016.1080p.WEB-DL.x264-GRP", -time.Hour)
+	arrivalReused   = movieRelease("ARRIVAL1080", "Arrival.2016.1080p.BluRay.x264-NEW", -30*time.Minute)
+	severance720    = episodeRelease("SEV720", "Severance.S01.720p.WEB-DL.x264-OLD", -3*time.Hour, 1)
+	severance1080   = episodeRelease("SEV1080", "Severance.S01.1080p.WEB-DL.x264-GRP", -time.Hour, 1)
+	severanceReused = episodeRelease("SEV1080", "Severance.S01.1080p.BluRay.x264-NEW", -30*time.Minute, 1)
+	andorPack       = episodeRelease("ANDORPACK", "Andor.S01.1080p.WEB-DL.x264-PACK", -time.Hour, 1, 2, 3)
+)
+
+func addArrival(ctx context.Context, w *World) (sqlc.Movie, error) {
+	return w.AddMovie(ctx, "Arrival", 2016, 329865)
+}
+
+func addSeries(ctx context.Context, w *World, title string, tvdbID, episodes int, grabs ...release) (sqlc.Series, error) {
+	series, eps, err := w.AddSeries(ctx, title, tvdbID, episodes)
+	if err != nil {
+		return series, err
+	}
+	for _, r := range grabs {
+		var ids []int64
+		for name := range r.videos {
+			for _, ep := range eps {
+				if episodeTag(name) == fmt.Sprintf("S01E%02d", ep.EpisodeNumber) {
+					ids = append(ids, ep.ID)
+				}
+			}
+		}
+		if err := w.RecordTVGrab(ctx, series.ID, r.id, r.title, ids...); err != nil {
+			return series, err
+		}
+	}
+	return series, nil
+}
+
+func poll(ctx context.Context, svc *scheduler.Service) error {
+	res, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		return err
+	}
+	if res.Failed > 0 {
+		return fmt.Errorf("poll failed: %+v", res)
+	}
+	return nil
+}
+
+// pollImports polls and requires the offered download to import.
+func pollImports(ctx context.Context, svc *scheduler.Service) error {
+	res, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		return err
+	}
+	if res.Imported != 1 {
+		return fmt.Errorf("poll = %+v, want one import", res)
+	}
+	return nil
+}
+
+func runPoll(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) }
+
+func hardlinks(on bool) func(*World, *importer.Config) {
+	return func(_ *World, cfg *importer.Config) { cfg.HardlinkEnabled = on }
+}
+
+func recycleBin(w *World, cfg *importer.Config) { cfg.RecycleBinPath = w.RecycleBin }
+
+// crossDevice makes every link and rename out of the download directory fail
+// with EXDEV, as when downloads and the library are separate file systems.
+func crossDevice(w *World, cfg *importer.Config) {
+	cfg.HardlinkEnabled = false
+	exdev := func(op, src, dst string) error {
+		if strings.HasPrefix(src, w.Downloads+string(filepath.Separator)) {
+			return &os.LinkError{Op: op, Old: src, New: dst, Err: syscall.EXDEV}
+		}
+		return nil
+	}
+	cfg.TransferHooks.Link = func(src, dst string) error {
+		if err := exdev("link", src, dst); err != nil {
+			return err
+		}
+		return os.Link(src, dst)
+	}
+	cfg.TransferHooks.Rename = func(src, dst string) error {
+		if err := exdev("rename", src, dst); err != nil {
+			return err
+		}
+		return os.Rename(src, dst)
+	}
+}
+
+// offerMovie seeds Arrival and offers r.
+func offerMovie(r release, movable bool) func(context.Context, *World) error {
+	return func(ctx context.Context, w *World) error {
+		if _, err := addArrival(ctx, w); err != nil {
+			return err
+		}
+		return r.offer(w, "movies", movable)
+	}
+}
+
+// importFirst imports old without counting abort points, then offers next.
+func importFirst(old, next release, category string) func(context.Context, *World, *scheduler.Service) error {
+	return func(ctx context.Context, w *World, svc *scheduler.Service) error {
+		movable := w.Client.Protocol() == domain.ProtocolUsenet
+		if err := old.offer(w, category, movable); err != nil {
+			return err
+		}
+		if err := pollImports(ctx, svc); err != nil {
+			return fmt.Errorf("import %s: %w", old.title, err)
+		}
+		return next.offer(w, category, movable)
+	}
+}
+
+// misnameMovieFile imports r and then renames its library file by hand, so
+// that RenameFiles has work to do.
+func misnameMovieFile(ctx context.Context, w *World, svc *scheduler.Service) error {
+	if err := arrival1080.offer(w, "movies", false); err != nil {
+		return err
+	}
+	if err := pollImports(ctx, svc); err != nil {
+		return err
+	}
+	return misname(ctx, w, "movie_files")
+}
+
+func misname(ctx context.Context, w *World, table string) error {
+	var id int64
+	var path string
+	if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT id, path FROM `+table+` ORDER BY id LIMIT 1`).Scan(&id, &path); err != nil {
+		return err
+	}
+	odd := filepath.Join(filepath.Dir(path), "misnamed.mkv")
+	if err := os.Rename(path, odd); err != nil {
+		return err
+	}
+	_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE `+table+` SET path = ?, relative_path = ? WHERE id = ?`,
+		odd, filepath.Join(filepath.Base(filepath.Dir(odd)), "misnamed.mkv"), id)
+	return err
+}
+
+func importExtraSubtitles(ctx context.Context, w *World) error {
+	_, err := w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key: "tv_mediamanagement", ValueJson: `{"importExtraFiles":true,"extraFileExtensions":"srt"}`, UpdatedAt: w.Now.Format(time.RFC3339),
+	})
+	return err
+}
+
+func withSubtitle(r release) release {
+	r.extras = map[string]string{}
+	for name := range r.videos {
+		r.extras[strings.TrimSuffix(name, ".mkv")+".en.srt"] = "subtitle of " + name
+	}
+	return r
+}
+
+func concat(groups ...[]invariants.Keeper) []invariants.Keeper {
+	var out []invariants.Keeper
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
+}
+
+const noAPISeam = "reachable only through the api/v3 and api/sonarr HTTP handlers, which mutate files with raw os calls; becomes a scenario when Phase 4 moves that logic into internal/library behind fsjournal"
+
+func scenarios() []Scenario {
+	severanceSub := withSubtitle(severance1080)
+	return []Scenario{
+		{
+			Name: "movie/first-import-hardlink", Short: true,
+			Seed: offerMovie(arrival1080, false), Configure: hardlinks(true), Run: runPoll,
+			Keepers: arrival1080.keepers(),
+		},
+		{
+			Name: "movie/first-import-copy",
+			Seed: offerMovie(arrival1080, false), Configure: hardlinks(false), Run: runPoll,
+			Keepers: arrival1080.keepers(),
+		},
+		{
+			Name: "movie/first-import-move", Short: true,
+			Seed: offerMovie(arrival1080, true), Configure: hardlinks(false), Run: runPoll,
+			Keepers: arrival1080.keepers(),
+		},
+		{
+			Name: "movie/first-import-cross-device-move", Short: true,
+			Seed: offerMovie(arrival1080, true), Configure: crossDevice, Run: runPoll,
+			Keepers: arrival1080.keepers(),
+		},
+		{
+			Name:      "movie/upgrade",
+			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
+			Configure: hardlinks(true), Setup: importFirst(arrival720, arrival1080, "movies"), Run: runPoll,
+			Keepers: concat(arrival1080.keepers(), arrival1080.supersedes(arrival720)),
+		},
+		{
+			Name: "movie/upgrade-to-recycle-bin", Short: true,
+			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
+			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
+			Setup:     importFirst(arrival720, arrival1080, "movies"), Run: runPoll,
+			Keepers: concat(arrival1080.keepers(), arrival720.keepers()),
+		},
+		{
+			Name: "movie/download-id-reuse",
+			Seed: func(ctx context.Context, w *World) error {
+				if err := w.UseUsenetClient(ctx); err != nil {
+					return err
+				}
+				_, err := addArrival(ctx, w)
+				return err
+			},
+			Configure: hardlinks(true), Setup: importFirst(arrival1080, arrivalReused, "movies"), Run: runPoll,
+			Keepers: concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
+		},
+		{
+			Name:      "movie/rename",
+			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
+			Configure: hardlinks(true), Setup: misnameMovieFile,
+			Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+				_, err := svc.RenameMovies(ctx, []int64{1})
+				return err
+			},
+			Keepers: arrival1080.keepers(),
+		},
+		{Name: "movie/import-with-sidecars", Skip: "movie imports have no extra-file handling; only TV imports sidecars"},
+		{Name: "movie/root-folder-move", Skip: noAPISeam},
+		{Name: "movie/delete-with-recycle-bin", Skip: noAPISeam},
+
+		{
+			Name: "tv/first-import-hardlink", Short: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", false)
+			},
+			Configure: hardlinks(true), Run: runPoll, Keepers: severance1080.keepers(),
+		},
+		{
+			Name: "tv/first-import-cross-device-move",
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", true)
+			},
+			Configure: crossDevice, Run: runPoll, Keepers: severance1080.keepers(),
+		},
+		{
+			Name: "tv/season-pack", Short: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Andor", 389676, 3, andorPack); err != nil {
+					return err
+				}
+				return andorPack.offer(w, "tv", true)
+			},
+			Configure: hardlinks(false), Run: runPoll, Keepers: andorPack.keepers(),
+		},
+		{
+			Name: "tv/upgrade",
+			Seed: func(ctx context.Context, w *World) error {
+				_, err := addSeries(ctx, w, "Severance", 371980, 2, severance720, severance1080)
+				return err
+			},
+			Configure: hardlinks(true), Setup: importFirst(severance720, severance1080, "tv"), Run: runPoll,
+			Keepers: concat(severance1080.keepers(), severance1080.supersedes(severance720)),
+		},
+		{
+			Name: "tv/upgrade-to-recycle-bin",
+			Seed: func(ctx context.Context, w *World) error {
+				_, err := addSeries(ctx, w, "Severance", 371980, 2, severance720, severance1080)
+				return err
+			},
+			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
+			Setup:     importFirst(severance720, severance1080, "tv"), Run: runPoll,
+			Keepers: concat(severance1080.keepers(), severance720.keepers()),
+		},
+		{
+			Name: "tv/import-with-sidecars", Short: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if err := importExtraSubtitles(ctx, w); err != nil {
+					return err
+				}
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severanceSub); err != nil {
+					return err
+				}
+				return severanceSub.offer(w, "tv", true)
+			},
+			Configure: hardlinks(false), Run: runPoll,
+			Keepers: concat(severanceSub.keepers(), []invariants.Keeper{{Name: "subtitle", SHA256: ContentSum(severanceSub.extras["Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"])}}),
+		},
+		{
+			Name: "tv/download-id-reuse",
+			Seed: func(ctx context.Context, w *World) error {
+				if err := w.UseUsenetClient(ctx); err != nil {
+					return err
+				}
+				_, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080, severanceReused)
+				return err
+			},
+			Configure: hardlinks(true), Setup: importFirst(severance1080, severanceReused, "tv"), Run: runPoll,
+			Keepers: concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
+		},
+		{
+			Name: "tv/rename",
+			Seed: func(ctx context.Context, w *World) error {
+				_, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080)
+				return err
+			},
+			Configure: hardlinks(true),
+			Setup: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				if err := severance1080.offer(w, "tv", false); err != nil {
+					return err
+				}
+				if err := pollImports(ctx, svc); err != nil {
+					return err
+				}
+				return misname(ctx, w, "episode_files")
+			},
+			Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+				_, err := svc.RenameSeries(ctx, []int64{1}, nil)
+				return err
+			},
+			Keepers: severance1080.keepers(),
+		},
+		{Name: "tv/root-folder-move", Skip: noAPISeam},
+		{Name: "tv/delete-with-recycle-bin", Skip: noAPISeam},
+	}
+}
