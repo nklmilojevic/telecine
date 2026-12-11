@@ -95,6 +95,10 @@ func (d *failOnceDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newN
 	if err := d.f.hit("rename", filepath.Join(d.Name(), oldName)); err != nil {
 		return err
 	}
+	if d.f.hit("lose", filepath.Join(d.Name(), oldName)) != nil {
+		// A rename that reports success but leaves the file nowhere.
+		return d.Dir.Remove(oldName)
+	}
 	return d.Dir.RenameNoReplace(oldName, unwrap(newDir), newName)
 }
 
@@ -669,5 +673,35 @@ func TestRecoverFailsWhileAGroupStaysPendingButFinishesTheOthers(t *testing.T) {
 	}
 	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "place:intent retire:intent remove:done" {
 		t.Fatalf("ops = %s", got)
+	}
+}
+
+func TestRecyclingIsDoneOnlyWhenTheFileReachedTheBin(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))
+	e.ffs.WriteFile("/library/M/old.mkv", []byte("old"))
+	g := e.begin()
+	g.Place("/downloads/new.mkv", "/library/M/new.mkv", fsjournal.PlaceCopy)
+	g.Retire("/library/M/old.mkv", "/library/M/new.mkv", fsjournal.RecycleTo("/library/.recycle"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.fs.arm("lose", opOfKind(t, e.st, "retire").HoldPath)
+	report, err := g.Finish(ctx)
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if !problemsAt(report, "/library/M/old.mkv") {
+		t.Fatalf("problems = %+v, want the lost file reported", report.Problems)
+	}
+	if got := opOfKind(t, e.st, "retire").Status; got != "aborted" {
+		t.Fatalf("retire op %s, want aborted: the file never reached the bin", got)
 	}
 }

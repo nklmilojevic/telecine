@@ -63,11 +63,12 @@ type PlaceMode uint8
 const (
 	// PlaceLink hard-links, falling back to a copy across filesystems.
 	PlaceLink PlaceMode = 0
-	// PlaceCopy always copies.
-	PlaceCopy PlaceMode = 1 << iota
+	// PlaceCopy always copies. It keeps the value it had before modes
+	// became flags.
+	PlaceCopy PlaceMode = 1
 	// PreserveMeta gives a copy the source's permissions and modification
 	// time. A link shares them anyway.
-	PreserveMeta
+	PreserveMeta PlaceMode = 2
 )
 
 func (m PlaceMode) copies() bool { return m&PlaceCopy != 0 }

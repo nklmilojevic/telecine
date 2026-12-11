@@ -355,6 +355,11 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 	if !held {
 		if o.stash || !atSrc {
 			// A stashed file only ever lives in the hold; otherwise it is gone.
+			if o.recycle != "" {
+				if err := j.reachedBin(o); err != nil {
+					return err
+				}
+			}
 			return j.cleanHold(o)
 		}
 		if !srcInfo.Mode().IsRegular() {
@@ -443,10 +448,36 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if err := syncDirs(fsys, filepath.Dir(o.recycle)); err != nil {
 		return err
 	}
-	if _, ok, err := exists(fsys, o.hold); err != nil || !ok {
+	_, inHold, err := exists(fsys, o.hold)
+	if err != nil {
 		return err
 	}
-	return fsys.Remove(o.hold)
+	if inHold {
+		return fsys.Remove(o.hold)
+	}
+	// Renamed into the bin: the bin entry must be the held file itself.
+	info, inBin, err := exists(fsys, o.recycle)
+	if err != nil {
+		return err
+	}
+	if !inBin || !sameEntry(fsys, info, held) {
+		return refuse("held file %q is neither in its hold nor at %q", o.hold, o.recycle)
+	}
+	return nil
+}
+
+// reachedBin tells whether the file of a recycling op whose hold and source
+// are both empty made it into the bin. Its target was free when the group
+// was intended, so an entry there is the recycled file.
+func (j *Journal) reachedBin(o *op) error {
+	_, ok, err := exists(j.fs, o.recycle)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return refuse("%q is neither in its hold nor at %q", o.src, o.recycle)
+	}
+	return nil
 }
 
 // recycledBefore accepts an occupied recycle target that an earlier,
