@@ -65,12 +65,16 @@ func movieRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloa
 		return false, fmt.Errorf("read movie completion for %s: %w", downloadID, err)
 	}
 	var marker struct {
+		ClientID      int64  `json:"clientId"`
 		MovieID       int64  `json:"movieId"`
+		DownloadID    string `json:"downloadId"`
 		ItemTimestamp string `json:"itemTimestamp"`
 	}
-	// An undecodable marker proves nothing.
+	// An undecodable marker, or one whose payload names another client or
+	// download than its key (the scheduler rejects those too), proves nothing.
 	decoded := json.Unmarshal([]byte(raw), &marker) == nil
-	if !decoded || marker.MovieID <= 0 || !sameGeneration(marker.ItemTimestamp, gen) {
+	if !decoded || marker.MovieID <= 0 || marker.ClientID != clientID ||
+		!strings.EqualFold(strings.TrimSpace(marker.DownloadID), downloadID) || !sameGeneration(marker.ItemTimestamp, gen) {
 		return false, nil
 	}
 	files, err := liveCatalogFiles(ctx, db, "movie_files", `SELECT id FROM movie_files WHERE movie_id = ?`, marker.MovieID)
@@ -83,7 +87,8 @@ func movieRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloa
 
 // episodeRemovalProven: a completed import attempt for this generation in
 // which every planned video has a commit whose episode file is catalogued,
-// linked to an episode and on disk, with no cleanup pending for the download.
+// on disk and linked to every episode the plan recorded for that video, with
+// no cleanup pending for the download.
 func episodeRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID string, gen time.Time) (bool, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, generation, plan_json, series_id FROM episode_import_attempts
 WHERE client_id = ? AND download_id = ? AND completed_at IS NOT NULL`, clientID, downloadID)
@@ -151,15 +156,23 @@ func attemptFullyCommitted(ctx context.Context, db *sql.DB, attemptID int64, pla
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return false, err
 	}
-	for src := range plan.Videos {
+	for src, episodeIDs := range plan.Videos {
 		fileID, ok := committed[filepath.Clean(src)]
-		if !ok {
+		if !ok || len(episodeIDs) == 0 {
 			return false, nil
 		}
-		live, err := liveCatalogFiles(ctx, db, "episode_files", `SELECT f.id FROM episode_files f
-WHERE f.id = ? AND EXISTS (SELECT 1 FROM episodes e WHERE e.episode_file_id = f.id)`, fileID)
+		live, err := liveCatalogFiles(ctx, db, "episode_files", `SELECT id FROM episode_files WHERE id = ?`, fileID)
 		if err != nil || live == 0 {
 			return false, err
+		}
+		for _, episodeID := range episodeIDs {
+			var linked bool
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episodes WHERE id = ? AND episode_file_id = ?)`, episodeID, fileID).Scan(&linked); err != nil {
+				return false, fmt.Errorf("check episode %d link: %w", episodeID, err)
+			}
+			if !linked {
+				return false, nil
+			}
 		}
 	}
 	return true, nil

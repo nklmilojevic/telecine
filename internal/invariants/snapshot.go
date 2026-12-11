@@ -16,11 +16,17 @@ import (
 
 // Snapshot is the lifecycle-relevant state of the database and the managed
 // roots at one moment. Two snapshots around a recovery run show whether that
-// run changed anything (I5).
+// run changed anything (I5). Rows are identified by table and key and hold
+// only a digest of their values, so no row value (a credential in a history
+// payload, say) ever reaches a diagnostic.
 type Snapshot struct {
 	Files map[string]string
 	Rows  map[string]string
 }
+
+// snapshotKeyColumns is how many leading columns identify a row; one unless
+// listed.
+var snapshotKeyColumns = map[string]int{"episode_import_commits": 2}
 
 // snapshotQueries select the rows recovery may touch. Metadata cache entries
 // other than lifecycle markers are fetched data and are left out.
@@ -46,20 +52,19 @@ ORDER BY cache_key`,
 func TakeSnapshot(ctx context.Context, db *sql.DB, extraRoots []string) (Snapshot, error) {
 	s := Snapshot{Files: make(map[string]string), Rows: make(map[string]string)}
 	for table, q := range snapshotQueries {
-		rows, err := dumpRows(ctx, db, q)
-		if err != nil {
+		keyColumns := max(snapshotKeyColumns[table], 1)
+		if err := dumpRows(ctx, db, q, keyColumns, func(key, values string) {
+			sum := sha256.Sum256([]byte(values))
+			s.Rows[table+" "+key] = "sha256=" + hex.EncodeToString(sum[:8])
+		}); err != nil {
 			return Snapshot{}, fmt.Errorf("snapshot %s: %w", table, err)
-		}
-		for _, r := range rows {
-			sum := sha256.Sum256([]byte(r))
-			s.Rows[table+" "+hex.EncodeToString(sum[:8])] = r
 		}
 	}
 	roots, err := configuredRoots(ctx, db, extraRoots)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	for _, root := range roots {
+	for _, root := range roots.paths {
 		if err := walkEntries(root, func(p string, info fs.FileInfo) error {
 			d, err := describeEntry(p, info)
 			s.Files[p] = d
@@ -96,24 +101,22 @@ func Diff(before, after Snapshot) []Violation {
 	}
 	diffMaps("file", before.Files, after.Files)
 	diffMaps("row", before.Rows, after.Rows)
-	// Rows are keyed by a digest of their content, so a changed row shows as
-	// one removed and one added. Only lifecycle rows are snapshotted, so the
-	// details carry no host settings or credentials.
 	sortViolations(out)
 	return out
 }
 
-func dumpRows(ctx context.Context, db *sql.DB, q string) ([]string, error) {
+// dumpRows calls fn for every row of q with its first keyColumns values as
+// the key and all of its values rendered as one string.
+func dumpRows(ctx context.Context, db *sql.DB, q string, keyColumns int, fn func(key, values string)) error {
 	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = rows.Close() }()
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var out []string
 	for rows.Next() {
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -121,22 +124,19 @@ func dumpRows(ctx context.Context, db *sql.DB, q string) ([]string, error) {
 			ptrs[i] = &vals[i]
 		}
 		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
+			return err
 		}
-		var b strings.Builder
+		rendered := make([]string, len(cols))
 		for i, c := range cols {
-			if i > 0 {
-				b.WriteString(" ")
-			}
 			v := vals[i]
 			if bs, ok := v.([]byte); ok {
 				v = string(bs)
 			}
-			fmt.Fprintf(&b, "%s=%v", c, v)
+			rendered[i] = fmt.Sprintf("%s=%v", c, v)
 		}
-		out = append(out, b.String())
+		fn(strings.Join(rendered[:min(keyColumns, len(rendered))], " "), strings.Join(rendered, " "))
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // describeEntry records what a repeated recovery must not change. A

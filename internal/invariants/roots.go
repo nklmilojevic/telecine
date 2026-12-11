@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -21,17 +22,29 @@ import (
 // temp copies, backups and staged sidecars, including truncated long names.
 var transientSuffixes = []string{".telecine.tmp", ".telecine.bak", ".telecine.sidecar-stage"}
 
+// transientPatterns are the generated dotfile names: source holds
+// (pending_cleanup.go), movie move staging (api/v3 movies.go) and subtitle
+// temp files (subtitle/scanner.go).
+var transientPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^\.telecine-(source|moving|dest)-[0-9a-f]{16}$`),
+	regexp.MustCompile(`^\.telecine-sub-[0-9]+\.tmp$`),
+}
+
+// sidecarBackupDir holds long-name sidecar backups (episode_importer.go). The
+// importer keeps the directory; only what is inside it is left over.
+const sidecarBackupDir = ".telecine-sidecar-backups"
+
 // IsTransientName reports whether a file or directory name is one telecine
 // creates only for the duration of an operation: temp copies, backups,
-// staging and hold directories. Every such name either is a dotfile starting
-// with ".telecine-" (source holds, sidecar backups, movie move staging,
-// subtitle temp files) or ends in one of the transient suffixes.
+// staged sidecars, source holds, move staging and subtitle temp files.
 func IsTransientName(name string) bool {
-	if strings.HasPrefix(name, ".telecine-") {
-		return true
-	}
 	for _, suffix := range transientSuffixes {
 		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	for _, re := range transientPatterns {
+		if re.MatchString(name) {
 			return true
 		}
 	}
@@ -41,6 +54,7 @@ func IsTransientName(name string) bool {
 // rootScan is what a walk of the managed directories found.
 type rootScan struct {
 	roots     []string
+	missing   []string // registered root folders that do not exist
 	files     []string // every regular file, including those inside transient directories
 	transient []string // outermost transient entries
 }
@@ -55,53 +69,105 @@ func (r rootScan) insideTransient(p string) bool {
 }
 
 func (r rootScan) leftovers() []Violation {
-	out := make([]Violation, 0, len(r.transient))
+	out := make([]Violation, 0, len(r.transient)+len(r.missing))
 	for _, p := range r.transient {
 		out = append(out, Violation{I4RecoveryComplete, p, "transient file left under a managed root"})
+	}
+	for _, p := range r.missing {
+		out = append(out, Violation{I4RecoveryComplete, p, "registered root folder is missing, so it was not inspected"})
 	}
 	return out
 }
 
-// configuredRoots returns the extra roots plus every root folder and recycle
-// bin recorded in the database, cleaned and deduplicated.
-func configuredRoots(ctx context.Context, db *sql.DB, extra []string) ([]string, error) {
-	roots := slices.Clone(extra)
-	rows, err := db.QueryContext(ctx, `SELECT path FROM root_folders`)
+// managedRoots are the directories to inspect. Registered root folders must
+// exist; the others (extra roots, recycle bins, download directories) may not
+// have been created yet.
+type managedRoots struct {
+	paths      []string
+	registered map[string]bool
+}
+
+// configuredRoots returns the extra roots plus every root folder, recycle bin
+// and local download directory recorded in the database, cleaned, resolved
+// and deduplicated.
+func configuredRoots(ctx context.Context, db *sql.DB, extra []string) (managedRoots, error) {
+	folders, err := queryStrings(ctx, db, `SELECT path FROM root_folders`)
 	if err != nil {
-		return nil, fmt.Errorf("list root folders: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, fmt.Errorf("scan root folder: %w", err)
-		}
-		roots = append(roots, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		return managedRoots{}, fmt.Errorf("list root folders: %w", err)
 	}
 	bins, err := recycleBins(ctx, db)
 	if err != nil {
-		return nil, err
+		return managedRoots{}, err
 	}
-	roots = append(roots, bins...)
-
-	out := roots[:0]
-	for _, r := range roots {
-		if strings.TrimSpace(r) == "" {
-			continue
-		}
+	downloads, err := downloadRoots(ctx, db)
+	if err != nil {
+		return managedRoots{}, err
+	}
+	normalize := func(r string) string {
 		r = filepath.Clean(r)
 		// A root may itself be a symlink to the library; follow it once.
 		// Symlinks below the root are never followed.
 		if resolved, err := filepath.EvalSymlinks(r); err == nil {
 			r = resolved
 		}
-		out = append(out, r)
+		return r
 	}
-	slices.Sort(out)
-	return slices.Compact(out), nil
+	out := managedRoots{registered: make(map[string]bool)}
+	for _, r := range folders {
+		if strings.TrimSpace(r) != "" {
+			out.registered[normalize(r)] = true
+		}
+	}
+	for _, r := range slices.Concat(extra, folders, bins, downloads) {
+		if strings.TrimSpace(r) != "" {
+			out.paths = append(out.paths, normalize(r))
+		}
+	}
+	slices.Sort(out.paths)
+	out.paths = slices.Compact(out.paths)
+	return out, nil
+}
+
+// downloadRoots are the local download directories the scheduler uses that
+// are known without asking a client: remote path mappings' local paths and
+// the directories of Transmission and blackhole clients.
+func downloadRoots(ctx context.Context, db *sql.DB) ([]string, error) {
+	out, err := queryStrings(ctx, db, `SELECT local_path FROM remote_path_mappings`)
+	if err != nil {
+		return nil, fmt.Errorf("list remote path mappings: %w", err)
+	}
+	settings, err := queryStrings(ctx, db, `SELECT settings_json FROM download_clients`)
+	if err != nil {
+		return nil, fmt.Errorf("list download clients: %w", err)
+	}
+	for _, raw := range settings {
+		var s struct {
+			Directory   string `json:"directory"`
+			WatchFolder string `json:"watchFolder"`
+		}
+		if json.Unmarshal([]byte(raw), &s) != nil {
+			continue
+		}
+		out = append(out, s.Directory, s.WatchFolder)
+	}
+	return out, nil
+}
+
+func queryStrings(ctx context.Context, db *sql.DB, q string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }
 
 func recycleBins(ctx context.Context, db *sql.DB) ([]string, error) {
@@ -137,12 +203,15 @@ func scanRoots(ctx context.Context, db *sql.DB, extra []string) (rootScan, error
 	if err != nil {
 		return rootScan{}, err
 	}
-	scan := rootScan{roots: roots}
+	scan := rootScan{roots: roots.paths}
 	seen := make(map[string]struct{})
-	for _, root := range roots {
+	for _, root := range roots.paths {
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				if p == root && errors.Is(err, fs.ErrNotExist) {
+					if roots.registered[root] {
+						scan.missing = append(scan.missing, root)
+					}
 					return fs.SkipDir
 				}
 				return err
@@ -157,7 +226,8 @@ func scanRoots(ctx context.Context, db *sql.DB, extra []string) (rootScan, error
 				return nil
 			}
 			seen[p] = struct{}{}
-			if p != root && IsTransientName(d.Name()) && !scan.insideTransient(p) {
+			transient := IsTransientName(d.Name()) || filepath.Base(filepath.Dir(p)) == sidecarBackupDir
+			if p != root && transient && !scan.insideTransient(p) {
 				scan.transient = append(scan.transient, p)
 			}
 			if d.Type().IsRegular() {
