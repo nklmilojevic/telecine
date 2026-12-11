@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -63,6 +64,9 @@ type File interface {
 	io.Reader
 	io.Writer
 	Stat() (fs.FileInfo, error)
+	Chmod(mode fs.FileMode) error
+	// SetModTime sets the modification time, to the microsecond.
+	SetModTime(mtime time.Time) error
 	Sync() error
 	Close() error
 }

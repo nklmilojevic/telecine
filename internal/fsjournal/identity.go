@@ -152,6 +152,22 @@ func captureIdentity(ctx context.Context, fsys pathFS, path string) (Identity, f
 	return id, info, nil
 }
 
+// statMatches reports whether info is the file id was captured from, by
+// inode, size and modification time, without reading it.
+func (id Identity) statMatches(fsys pathFS, info fs.FileInfo) bool {
+	return info != nil && info.Mode().IsRegular() && id.sameInode(fsys, info) &&
+		info.Size() == id.Size && info.ModTime().UTC().UnixNano() == id.ModTimeUnix
+}
+
+// matches checks a file against id at the level id was captured at: by
+// stat, plus the content digest when id carries one.
+func (id Identity) matches(ctx context.Context, fsys pathFS, path string, info fs.FileInfo) (bool, error) {
+	if id.ContentHash != "" {
+		return id.matchesFile(ctx, fsys, path, info)
+	}
+	return id.statMatches(fsys, info), nil
+}
+
 // matchesFile requires a full digest. An identity without one cannot
 // authorize removal of a file that merely matches its recorded metadata.
 func (id Identity) matchesFile(ctx context.Context, fsys pathFS, path string, info fs.FileInfo) (bool, error) {

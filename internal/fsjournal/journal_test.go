@@ -34,6 +34,11 @@ func newRealEnv(t *testing.T) *realEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, dir := range []string{"library", "downloads"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return &realEnv{t: t, st: st, j: fsjournal.New(st, fsjournal.OS{}, fsjournal.WithRoots(root)), lock: lock, root: root}
 }
 
@@ -148,7 +153,7 @@ func TestMoveImportHardlinksThenRemovesSource(t *testing.T) {
 	assertContent(t, dst, "release")
 	assertMissing(t, src)
 	assertNoJournalLeftovers(t, e.root)
-	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:done" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done remove_source:done" {
 		t.Fatalf("ops = %s", got)
 	}
 	if cat := catalog(t, e.st); cat[dst] != sha("release") {
@@ -213,13 +218,13 @@ func TestApplyLeavesForeignFileThatAppearsAfterIntend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if len(report.Problems) != 1 {
-		t.Fatalf("problems = %v, want the foreign file reported", report.Problems)
+	if !problemsAt(report, dst, filepath.Dir(dst)) {
+		t.Fatalf("problems = %v, want the foreign file and the directory holding it reported", report.Problems)
 	}
 	assertContent(t, dst, "appeared meanwhile")
 	assertContent(t, src, "release")
 	assertNoJournalLeftovers(t, e.root)
-	if got := strings.Join(e.statuses(), " "); got != "place:aborted" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:aborted place:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
 }
@@ -292,7 +297,7 @@ func TestRemoveSourceKeepsSourceThatChangedAfterCommit(t *testing.T) {
 	assertContent(t, src, "RELEASE")
 	assertContent(t, dst, "release")
 	assertNoJournalLeftovers(t, e.root)
-	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:aborted" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done remove_source:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
 }
@@ -344,7 +349,7 @@ func TestBeginFinishesCommittedGroupOfSameMedia(t *testing.T) {
 	defer func() { _, _ = next.Close(ctx) }()
 	assertMissing(t, src)
 	assertContent(t, dst, "release")
-	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:done" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done remove_source:done" {
 		t.Fatalf("ops = %s", got)
 	}
 }

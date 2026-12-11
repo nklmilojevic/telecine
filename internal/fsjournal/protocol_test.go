@@ -331,7 +331,7 @@ func TestRollbackKeepsAByteIdenticalForeignFileAtTheDestination(t *testing.T) {
 	if e.content("/library/M/M.mkv") != sha("release") {
 		t.Fatal("rollback deleted a file it never published")
 	}
-	if len(report.Problems) != 1 {
+	if !problemsAt(report, "/library/M/M.mkv", "/library/M") {
 		t.Fatalf("problems = %+v", report.Problems)
 	}
 }
@@ -371,10 +371,10 @@ func TestDeletionWhoseCleanupFailsStaysPendingUntilRecovered(t *testing.T) {
 	if err := g.Commit(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	hold := fileOps(t, e.st)[1].HoldPath
+	hold := opOfKind(t, e.st, "remove_source").HoldPath
 	e.fs.arm("remove", filepath.Dir(hold))
 	_, _ = g.Finish(ctx)
-	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "place:done remove_source:applied" {
+	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "make_dir:done place:done remove_source:applied" {
 		t.Fatalf("after a failed cleanup ops = %s", got)
 	}
 	_, _ = g.Close(ctx)
@@ -383,7 +383,7 @@ func TestDeletionWhoseCleanupFailsStaysPendingUntilRecovered(t *testing.T) {
 	if err != nil || len(report.Problems) != 0 {
 		t.Fatalf("recover: %v %+v", err, report.Problems)
 	}
-	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "place:done remove_source:done" {
+	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "make_dir:done place:done remove_source:done" {
 		t.Fatalf("after recovery ops = %s", got)
 	}
 	if _, ok := e.ffs.Tree()[filepath.Dir(hold)]; ok {
@@ -405,7 +405,7 @@ func TestRollbackWhoseRestoreFailsStaysPendingUntilRecovered(t *testing.T) {
 	if err := g.Apply(ctx); err != nil {
 		t.Fatal(err)
 	}
-	hold := fileOps(t, e.st)[1].HoldPath
+	hold := opOfKind(t, e.st, "retire").HoldPath
 	e.fs.arm("rename", hold)
 	_, _ = g.Close(ctx)
 	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "place:intent retire:intent" {
@@ -545,7 +545,7 @@ func TestClosingAFinishedGroupLeavesTheNextGroupsReservation(t *testing.T) {
 	if _, err := e.j.Begin(ctx, e.lock, 0); !errors.Is(err, fsjournal.ErrGroupActive) {
 		t.Fatalf("third begin = %v, want ErrGroupActive", err)
 	}
-	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "place:done place:intent" {
+	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "make_dir:done place:done place:intent" {
 		t.Fatalf("ops = %s", got)
 	}
 }
@@ -607,8 +607,8 @@ func TestRollbackKeepsAPublishedCopyEditedInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertContent(t, dst, "EDITED!")
-	if len(report.Problems) != 1 || report.Problems[0].Retry {
-		t.Fatalf("problems = %+v, want the edited copy reported as kept", report.Problems)
+	if !problemsAt(report, dst, filepath.Dir(dst)) {
+		t.Fatalf("problems = %+v, want the edited copy and the directory holding it reported as kept", report.Problems)
 	}
 }
 

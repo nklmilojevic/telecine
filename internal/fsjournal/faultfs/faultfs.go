@@ -991,6 +991,34 @@ func (h *file) Sync() error {
 	return nil
 }
 
+func (h *file) Chmod(mode fs.FileMode) error {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if err := h.fs.step(); err != nil {
+		return err
+	}
+	if err := h.usable("chmod"); err != nil {
+		return err
+	}
+	h.n.perm = mode.Perm()
+	return nil
+}
+
+// SetModTime changes the modification time; like data, it is durable once
+// the file is synced.
+func (h *file) SetModTime(mtime time.Time) error {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if err := h.fs.step(); err != nil {
+		return err
+	}
+	if err := h.usable("futimes"); err != nil {
+		return err
+	}
+	h.n.mtime = mtime.Truncate(time.Microsecond)
+	return nil
+}
+
 func (h *file) Close() error {
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()

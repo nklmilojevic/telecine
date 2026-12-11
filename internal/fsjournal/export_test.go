@@ -15,11 +15,11 @@ func MkdirAllSynced(fsys PathFS, dir string) error { return mkdirAllSynced(fsys,
 
 var (
 	RenameNoReplaceOrLink = renameNoReplaceOrLink
-	CopyAtomic            = copyAtomic
-	CaptureIdentity       = captureIdentity
-	TempPathFor           = tempPathFor
-	HoldPathFor           = holdPathFor
-	DecodeIdentity        = decodeIdentity
+
+	CaptureIdentity = captureIdentity
+	TempPathFor     = tempPathFor
+	HoldPathFor     = holdPathFor
+	DecodeIdentity  = decodeIdentity
 )
 
 func (id Identity) Encode() string { return id.encode() }
@@ -33,3 +33,7 @@ func (id Identity) SameContent(ctx context.Context, fsys PathFS, path string, in
 }
 
 func (id Identity) SameInode(fsys PathFS, info fs.FileInfo) bool { return id.sameInode(fsys, info) }
+
+func CopyAtomic(ctx context.Context, fsys PathFS, src, dst string, want Identity, staged func(Identity) error) (Identity, error) {
+	return copyAtomic(ctx, fsys, src, dst, want, false, staged)
+}
