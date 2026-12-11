@@ -99,13 +99,14 @@ type EpisodeFile struct {
 }
 
 type EpisodeImportAttempt struct {
-	ID         int64  `json:"id"`
-	ClientID   int64  `json:"client_id"`
-	DownloadID string `json:"download_id"`
-	Generation string `json:"generation"`
-	SeriesID   int64  `json:"series_id"`
-	PlanJson   string `json:"plan_json"`
-	CreatedAt  string `json:"created_at"`
+	ID          int64          `json:"id"`
+	ClientID    int64          `json:"client_id"`
+	DownloadID  string         `json:"download_id"`
+	Generation  string         `json:"generation"`
+	SeriesID    int64          `json:"series_id"`
+	PlanJson    string         `json:"plan_json"`
+	CreatedAt   string         `json:"created_at"`
+	CompletedAt sql.NullString `json:"completed_at"`
 }
 
 type EpisodeImportCommit struct {

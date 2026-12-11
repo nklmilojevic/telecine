@@ -521,6 +521,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	if !req.DownloadGeneration.IsZero() && len(prepared) > 0 {
 		plan := episodeImportPlan{
 			SourceRoot: resolvedSource,
+			Release:    strings.TrimSpace(req.SceneName),
 			Videos:     make(map[string][]int64, len(prepared)),
 			Sidecars:   slices.Clone(sidecarPool),
 		}
@@ -533,10 +534,15 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				plan.EpisodeIDs = append(plan.EpisodeIDs, id)
 			}
 		}
+		plan.Targets = episodeTargetsGrabbed
 		if len(plan.EpisodeIDs) == 0 {
 			plan.EpisodeIDs = episodeIDsForImport(expectedEpisodesForDownload(series, episodes, matchReq))
+			plan.Targets = episodeTargetsRelease
 		}
 		inferTargets := len(plan.EpisodeIDs) == 0
+		if inferTargets {
+			plan.Targets = episodeTargetsInferred
+		}
 		for _, item := range prepared {
 			ids := episodeIDsForImport(item.matchedEpisodes)
 			plan.Videos[filepath.Clean(item.cand.Path)] = ids

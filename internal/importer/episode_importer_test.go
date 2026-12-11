@@ -1043,6 +1043,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		Mode:               importer.TransferModeCopy,
 		DownloadClientID:   1,
 		DownloadGeneration: oldTime,
+		GrabbedEpisodeIDs:  []int64{env.episodes[0].ID, env.episodes[1].ID, env.episodes[2].ID},
 		SceneName:          "Severance.S01.1080p.WEB-DL-GRP",
 		Naming:             testTVNamingConfig(),
 	}
@@ -1129,6 +1130,17 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		}
 	}
 	assertReceipts(2)
+	download := importer.EpisodeDownloadKey{ClientID: req.DownloadClientID, DownloadID: req.DownloadID, Generation: oldTime, SeriesID: env.series.ID, Release: req.SceneName}
+	assertCompleted := func(key importer.EpisodeDownloadKey, want bool) {
+		t.Helper()
+		if got, err := importer.EpisodeDownloadCompleted(ctx, env.store, key); err != nil || got != want {
+			t.Fatalf("download %+v completed = %v, want %v: %v", key, got, want, err)
+		}
+	}
+	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); err == nil || !strings.Contains(err.Error(), "has no import receipt") {
+		t.Fatalf("a partial pack was recorded complete: %v", err)
+	}
+	assertCompleted(download, false)
 	unlock, err := importer.LockSeries(ctx, env.store, env.series.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -1237,6 +1249,68 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	if !resFullRetry.AlreadyImported {
 		t.Fatalf("expected AlreadyImported=true once all episodes are imported")
 	}
+
+	// Only this generation's receipts prove completion; a reused download ID
+	// or a client without a stable generation has no proof.
+	reused := download
+	reused.Generation = oldTime.Add(time.Hour)
+	ambiguous := download
+	ambiguous.Generation = time.Time{}
+	renamed := download
+	renamed.Release = "Severance.S01E01.1080p.WEB-DL-GRP"
+	for _, key := range []importer.EpisodeDownloadKey{reused, ambiguous, renamed} {
+		if err := imp.CompleteEpisodeDownload(ctx, key, env.series.Path); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
+			t.Fatalf("download %+v without its own attempt = %v", key, err)
+		}
+		assertCompleted(key, false)
+	}
+
+	// The proof re-checks installed files, so a replaced video blocks completion.
+	ep3File, err := env.store.ReadQueries().GetEpisodeFile(ctx, ep3Row.EpisodeFileID.Int64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(ep3File.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ep3File.Path, append(slices.Clone(original), 0), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); !errors.Is(err, importer.ErrUnboundEpisodeSidecar) {
+		t.Fatalf("completion accepted a replaced video: %v", err)
+	}
+	assertCompleted(download, false)
+	if err := os.WriteFile(ep3File.Path, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modTime := time.Unix(0, 0)
+	if rows, err := env.store.ReadQueries().ListEpisodeImportCommits(ctx, attempt.ID); err == nil {
+		for _, row := range rows {
+			if row.EpisodeFileID != ep3File.ID {
+				continue
+			}
+			var receipt struct {
+				Identity struct {
+					ModTimeUnix int64 `json:"modTimeUnix"`
+				} `json:"identity"`
+			}
+			if err := json.Unmarshal([]byte(row.VideoJson), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			modTime = time.Unix(0, receipt.Identity.ModTimeUnix)
+		}
+	}
+	if err := os.Chtimes(ep3File.Path, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); err != nil {
+		t.Fatalf("complete pack was not recorded: %v", err)
+	}
+	assertCompleted(download, true)
+	assertCompleted(reused, false)
+	assertCompleted(renamed, false)
 }
 
 func TestMergeSeriesPreservesDBSeasonFolderAndUseSceneNumbering(t *testing.T) {

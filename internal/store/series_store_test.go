@@ -81,9 +81,9 @@ func TestUpgradeFromV1PreservesMovieDataAndIsIdempotent(t *testing.T) {
 		_ = s.Close()
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if migCount != 8 {
+	if migCount != 9 {
 		_ = s.Close()
-		t.Fatalf("expected 8 migrations after upgrade, got %d", migCount)
+		t.Fatalf("expected 9 migrations after upgrade, got %d", migCount)
 	}
 
 	rf, err := s.ReadQueries().GetRootFolderByPath(ctx, "/movies")

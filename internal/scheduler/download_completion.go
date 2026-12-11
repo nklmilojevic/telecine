@@ -70,7 +70,14 @@ const (
 	downloadIncomplete downloadCompletionState = iota
 	downloadComplete
 	downloadNeedsRecovery
+	// downloadImportedWithoutProof is a TV import known only from legacy
+	// markers or history. It is shown as imported but never removed.
+	downloadImportedWithoutProof
 )
+
+func (s downloadCompletionState) imported() bool {
+	return s == downloadComplete || s == downloadImportedWithoutProof
+}
 
 type downloadCompletionDecision struct {
 	key   downloadCompletionKey
@@ -80,6 +87,23 @@ type downloadCompletionDecision struct {
 func (k downloadCompletionKey) valid() bool {
 	return k.clientID > 0 && strings.TrimSpace(k.downloadID) != "" && k.mediaID > 0 &&
 		(k.mediaType == domain.MediaTypeMovie || k.mediaType == domain.MediaTypeSeries)
+}
+
+func (k downloadCompletionKey) episodeDownload(release string) importer.EpisodeDownloadKey {
+	return importer.EpisodeDownloadKey{ClientID: k.clientID, DownloadID: k.downloadID, Generation: k.itemTimestamp, SeriesID: k.mediaID, Release: release}
+}
+
+// releaseName is the grabbed release title when history has one, else the client's title.
+func (k downloadCompletionKey) releaseName(title string, history []historyRecord) string {
+	for _, hr := range history {
+		if hr.EventType == domain.HistoryEventGrabbed && k.matchesHistoryMedia(hr) {
+			if strings.TrimSpace(hr.SourceTitle) != "" {
+				return hr.SourceTitle
+			}
+			break
+		}
+	}
+	return title
 }
 
 func (k downloadCompletionKey) matchesImport(hr historyRecord) bool {
@@ -161,6 +185,13 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		if err != nil || len(pending) > 0 {
 			return downloadNeedsRecovery, err
 		}
+		completed, err := importer.EpisodeDownloadCompleted(ctx, s.store, key.episodeDownload(key.releaseName(title, history)))
+		if err != nil {
+			return downloadNeedsRecovery, err
+		}
+		if completed {
+			return downloadComplete, nil
+		}
 	}
 
 	if !markerMatches {
@@ -221,6 +252,10 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 	if err != nil {
 		return downloadNeedsRecovery, fmt.Errorf("verify completion marker %s %d: %w", kind, key.mediaID, err)
 	}
+	if key.mediaType == domain.MediaTypeSeries {
+		// TV markers and history record an import, not which files it committed.
+		return downloadImportedWithoutProof, nil
+	}
 	return downloadComplete, nil
 }
 
@@ -253,6 +288,7 @@ func legacyTVImportMatchesRelease(title, sourceTitle string) bool {
 }
 
 // persistDownloadCompletion is called only after the whole import and cleanup have succeeded.
+// For TV it records an import that no attempt can prove; that marker never authorizes removal.
 func (s *Service) persistDownloadCompletion(ctx context.Context, key downloadCompletionKey, now time.Time) (downloadCompletionDecision, error) {
 	decision := downloadCompletionDecision{key: key, state: downloadNeedsRecovery}
 	if !key.valid() {
@@ -271,10 +307,13 @@ func (s *Service) persistDownloadCompletion(ctx context.Context, key downloadCom
 		if err != nil {
 			return decision, err
 		}
-	} else if err := writeDownloadCompletionMarker(ctx, s.store.WriteQueries(), tvDownloadCompleteCachePrefix, key, now); err != nil {
+		decision.state = downloadComplete
+		return decision, nil
+	}
+	if err := writeDownloadCompletionMarker(ctx, s.store.WriteQueries(), tvDownloadCompleteCachePrefix, key, now); err != nil {
 		return decision, err
 	}
-	decision.state = downloadComplete
+	decision.state = downloadImportedWithoutProof
 	return decision, nil
 }
 
@@ -323,7 +362,7 @@ func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, cli
 }
 
 func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload, now time.Time) {
-	if d.state == downloadComplete {
+	if d.state.imported() {
 		fastForwardTrackedState(td, domain.TrackedDownloadStateImported, now)
 		td.SizeLeft = 0
 		td.TimeLeft = nil
@@ -335,7 +374,7 @@ func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload,
 
 func syncTrackedDownloadForRefresh(td *domain.TrackedDownload, item download.DownloadItem, history []domain.HistoryEvent, completion downloadCompletionDecision, now time.Time) {
 	completion.reconcileTracked(td, now)
-	if completion.state == downloadComplete {
+	if completion.state.imported() {
 		return
 	}
 	if completion.state != downloadNeedsRecovery && hasHistoryEventType(history, domain.HistoryEventFailed) {

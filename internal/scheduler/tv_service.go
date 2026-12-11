@@ -1415,7 +1415,7 @@ func (s *Service) processPolledTVItem(
 	completionKey := completionKeyForItem(entry.cfg, item, domain.MediaTypeSeries, seriesID)
 	completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
 	completion.reconcileTracked(&td, now)
-	if merr != nil || completion.state == downloadComplete {
+	if merr != nil || completion.state.imported() {
 		if merr != nil {
 			*pollErrors = append(*pollErrors, merr)
 		}
@@ -1503,15 +1503,7 @@ func (s *Service) processPolledTVItem(
 			return
 		}
 
-		sceneName := item.Title
-		for _, hr := range dlHistory {
-			if hr.EventType == domain.HistoryEventGrabbed && completionKey.matchesHistoryMedia(hr) {
-				if strings.TrimSpace(hr.SourceTitle) != "" {
-					sceneName = hr.SourceTitle
-				}
-				break
-			}
-		}
+		sceneName := completionKey.releaseName(item.Title, dlHistory)
 
 		seriesDir := s.resolveTVSeriesDir(ctx, series, settings.tvNaming)
 
@@ -1577,10 +1569,22 @@ func (s *Service) processPolledTVItem(
 		}
 
 		if impErr == nil {
-			completion, impErr = s.persistDownloadCompletion(ctx, completionKey, now)
+			cerr := imp.CompleteEpisodeDownload(ctx, completionKey.episodeDownload(sceneName), seriesDir)
+			switch {
+			case errors.Is(cerr, importer.ErrEpisodeDownloadUnproven):
+				// Remember the import so it is not repeated; this never authorizes removal.
+				completion, impErr = s.persistDownloadCompletion(ctx, completionKey, now)
+			case cerr != nil:
+				impErr = cerr
+			default:
+				completion, impErr = s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
+				if impErr == nil && completion.state != downloadComplete {
+					impErr = errors.New("the import record does not show this download as imported")
+				}
+			}
 		}
 
-		if completion.state == downloadComplete {
+		if impErr == nil && completion.state.imported() {
 			// Refresh in-memory tvState so subsequent completed downloads for the same episode
 			// in this poll cycle see the newly imported EpisodeFileID and EpisodeFile.
 			if impRes != nil {

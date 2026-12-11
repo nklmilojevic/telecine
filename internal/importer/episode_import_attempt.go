@@ -19,10 +19,26 @@ import (
 // The importer records observations, not permission to remove client data.
 type episodeImportPlan struct {
 	SourceRoot string             `json:"sourceRoot"`
+	Targets    episodeTargets     `json:"targets,omitempty"`
+	Release    string             `json:"release,omitempty"`
 	EpisodeIDs []int64            `json:"episodeIds"`
 	Videos     map[string][]int64 `json:"videos"`
 	Sidecars   []string           `json:"sidecars"`
 	Unmatched  []string           `json:"unmatched"`
+}
+
+// episodeTargets records where a plan's EpisodeIDs came from. Only targets
+// known before inspecting the files can prove that a whole download imported.
+type episodeTargets string
+
+const (
+	episodeTargetsGrabbed  episodeTargets = "grabbed"
+	episodeTargetsRelease  episodeTargets = "release"
+	episodeTargetsInferred episodeTargets = "inferred"
+)
+
+func (t episodeTargets) provesWholeDownload() bool {
+	return t == episodeTargetsGrabbed || t == episodeTargetsRelease
 }
 
 // EpisodeSidecarIntent describes a transfer proposed before the video commits.

@@ -7,13 +7,29 @@ package sqlc
 
 import (
 	"context"
+	"database/sql"
 )
+
+const completeEpisodeImportAttempt = `-- name: CompleteEpisodeImportAttempt :exec
+UPDATE episode_import_attempts SET completed_at = ?
+WHERE id = ? AND completed_at IS NULL
+`
+
+type CompleteEpisodeImportAttemptParams struct {
+	CompletedAt sql.NullString `json:"completed_at"`
+	ID          int64          `json:"id"`
+}
+
+func (q *Queries) CompleteEpisodeImportAttempt(ctx context.Context, arg CompleteEpisodeImportAttemptParams) error {
+	_, err := q.db.ExecContext(ctx, completeEpisodeImportAttempt, arg.CompletedAt, arg.ID)
+	return err
+}
 
 const createEpisodeImportAttempt = `-- name: CreateEpisodeImportAttempt :one
 INSERT INTO episode_import_attempts (client_id, download_id, generation, series_id, plan_json, created_at)
 VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT (client_id, download_id, generation, series_id) DO NOTHING
-RETURNING id, client_id, download_id, generation, series_id, plan_json, created_at
+RETURNING id, client_id, download_id, generation, series_id, plan_json, created_at, completed_at
 `
 
 type CreateEpisodeImportAttemptParams struct {
@@ -43,6 +59,7 @@ func (q *Queries) CreateEpisodeImportAttempt(ctx context.Context, arg CreateEpis
 		&i.SeriesID,
 		&i.PlanJson,
 		&i.CreatedAt,
+		&i.CompletedAt,
 	)
 	return i, err
 }
@@ -70,7 +87,7 @@ func (q *Queries) CreateEpisodeImportCommit(ctx context.Context, arg CreateEpiso
 }
 
 const getEpisodeImportAttempt = `-- name: GetEpisodeImportAttempt :one
-SELECT id, client_id, download_id, generation, series_id, plan_json, created_at FROM episode_import_attempts
+SELECT id, client_id, download_id, generation, series_id, plan_json, created_at, completed_at FROM episode_import_attempts
 WHERE client_id = ? AND download_id = ? AND generation = ? AND series_id = ?
 `
 
@@ -97,6 +114,7 @@ func (q *Queries) GetEpisodeImportAttempt(ctx context.Context, arg GetEpisodeImp
 		&i.SeriesID,
 		&i.PlanJson,
 		&i.CreatedAt,
+		&i.CompletedAt,
 	)
 	return i, err
 }

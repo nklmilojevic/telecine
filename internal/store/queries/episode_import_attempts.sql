@@ -17,3 +17,7 @@ SELECT * FROM episode_import_commits WHERE attempt_id = ? AND source_path = ?;
 
 -- name: ListEpisodeImportCommits :many
 SELECT * FROM episode_import_commits WHERE attempt_id = ? ORDER BY source_path;
+
+-- name: CompleteEpisodeImportAttempt :exec
+UPDATE episode_import_attempts SET completed_at = ?
+WHERE id = ? AND completed_at IS NULL;

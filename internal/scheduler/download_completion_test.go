@@ -69,8 +69,10 @@ func TestCompletedPackRequiresProofEvenWhenCachedAsImported(t *testing.T) {
 	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Imported != 1 || poll.Blocked != 0 {
 		t.Fatalf("pack retry = %+v, %v; want imported without blocks", poll, err)
 	}
-	if removed, marked := client.snapshotRemoved(), client.snapshotMarked(); len(removed) != 1 || removed[0] != item.DownloadID || len(marked) != 2 {
-		t.Fatalf("successful retry: removed = %v, marked = %v", removed, marked)
+	// The pack title replaced the release the attempt's targets were frozen from,
+	// so the import finishes but no record proves the whole download: keep it.
+	if removed, marked := client.snapshotRemoved(), client.snapshotMarked(); len(removed) != 0 || len(marked) != 2 {
+		t.Fatalf("changed release inventory: removed = %v, marked = %v", removed, marked)
 	}
 	for _, ep := range episodes {
 		got, err := st.ReadQueries().GetEpisode(ctx, ep.ID)
@@ -200,4 +202,73 @@ func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Only the importer's completed attempt for this client generation removes a
+// TV download. A client without a stable generation keeps the download, and so
+// does a reused download ID whose new generation has not imported.
+func TestTVDownloadRemovalRequiresCompletedImportAttempt(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openTestStore(t, tmp)
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	clientRow := seedMockDownloadClientRow(t, st, "qbit")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, clientRow.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	poll := func(t *testing.T, item download.DownloadItem) (*mockDownloadClient, scheduler.DownloadPollResult) {
+		t.Helper()
+		client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: clientRow.ID, Name: clientRow.Name, Enabled: true}}
+		client.setItems(item)
+		svc, err := scheduler.NewService(scheduler.ServiceConfig{
+			Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+			RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
+			ReadinessAge: 5 * time.Second, Clock: func() time.Time { return now },
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := svc.RefreshMonitoredDownloads(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client, res
+	}
+	item := func(id, title string, addedAt *time.Time) download.DownloadItem {
+		dir := filepath.Join(dlDir, title)
+		seedFakeVideoFile(t, filepath.Join(dir, title+".mkv"), title, now.Add(-time.Minute))
+		return download.DownloadItem{
+			DownloadID: id, Title: title, OutputPath: dir, Category: "tv", Protocol: domain.ProtocolTorrent,
+			Status: download.ItemStatusCompleted, AddedAt: addedAt, CanBeRemoved: true,
+		}
+	}
+
+	t.Run("no stable generation keeps the download", func(t *testing.T) {
+		client, res := poll(t, item("ambiguous", "Severance.S01E01.1080p.WEB-DL", nil))
+		if res.Imported != 1 || len(client.snapshotRemoved()) != 0 {
+			t.Fatalf("poll = %+v, removed = %v; want imported and kept", res, client.snapshotRemoved())
+		}
+	})
+
+	addedAt := now.Add(-time.Hour)
+	proven := item("proven", "Severance.S01E02.1080p.WEB-DL", &addedAt)
+	t.Run("completed attempt removes its own generation", func(t *testing.T) {
+		client, res := poll(t, proven)
+		if removed := client.snapshotRemoved(); res.Imported != 1 || len(removed) != 1 || removed[0] != proven.DownloadID {
+			t.Fatalf("poll = %+v, removed = %v; want the proven download removed", res, removed)
+		}
+	})
+
+	t.Run("reused download ID needs its own attempt", func(t *testing.T) {
+		later := addedAt.Add(30 * time.Minute)
+		reused := proven
+		reused.AddedAt = &later
+		client, _ := poll(t, reused)
+		if removed := client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("a new generation was removed on the old attempt's proof: %v", removed)
+		}
+	})
 }
