@@ -118,9 +118,14 @@ func seriesPendingCleanupKey(seriesID int64) string {
 	return fmt.Sprintf("importer:pending_cleanup:series:%d", seriesID)
 }
 
-// SeriesCleanupPending reports whether a series has unfinished importer cleanup.
+// SeriesCleanupPending reports whether a series has an unfinished file
+// journal group or unfinished subtitle cleanup.
 // Callers changing its path must hold the fsjournal media lock until the update completes.
 func SeriesCleanupPending(ctx context.Context, st *store.Store, seriesID int64) (bool, error) {
+	open, err := fsjournal.HasOpenOps(ctx, st.ReadQueries(), fsjournal.Series(seriesID))
+	if err != nil || open {
+		return open, err
+	}
 	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), seriesPendingCleanupKey(seriesID))
 	return len(actions) != 0, err
 }

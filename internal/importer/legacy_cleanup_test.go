@@ -23,6 +23,7 @@ type legacyEnv struct {
 	st      *store.Store
 	dir     string
 	movies  string
+	tv      string
 	dl      string
 	bin     string
 	dataDir string
@@ -35,9 +36,9 @@ func newLegacyEnv(t *testing.T) *legacyEnv {
 		t.Fatal(err)
 	}
 	e := &legacyEnv{t: t, ctx: context.Background(), dir: dir,
-		movies: filepath.Join(dir, "movies"), dl: filepath.Join(dir, "downloads"),
+		movies: filepath.Join(dir, "movies"), tv: filepath.Join(dir, "tv"), dl: filepath.Join(dir, "downloads"),
 		bin: filepath.Join(dir, "recycle"), dataDir: filepath.Join(dir, "data")}
-	for _, d := range []string{e.movies, e.dl, e.bin, e.dataDir} {
+	for _, d := range []string{e.movies, e.tv, e.dl, e.bin, e.dataDir} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +87,7 @@ func (e *legacyEnv) save(key string, actions ...pendingCleanupAction) {
 
 func (e *legacyEnv) startup(bin string) StartupRecovery {
 	e.t.Helper()
-	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}, RecycleBinPath: bin})
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}, RecycleBinPath: bin})
 	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
 	if err != nil {
 		e.t.Fatalf("startup: %v", err)
@@ -125,6 +126,38 @@ func (e *legacyEnv) catalog(path string) {
 	}); err != nil {
 		e.t.Fatal(err)
 	}
+}
+
+// catalogEpisode records path as a file of series 1, in tv/Severance,
+// creating the series first.
+func (e *legacyEnv) catalogEpisode(path string) int64 {
+	e.t.Helper()
+	q := e.st.WriteQueries()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	seriesDir := filepath.Join(e.tv, "Severance")
+	if _, err := q.GetSeries(e.ctx, 1); errors.Is(err, sql.ErrNoRows) {
+		qp, err := q.CreateQualityProfile(e.ctx, sqlc.CreateQualityProfileParams{Name: "TV", ItemsJson: "[]"})
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if _, err := q.CreateSeries(e.ctx, sqlc.CreateSeriesParams{
+			TvdbID: 371980, Title: "Severance", SortTitle: "severance", CleanTitle: "severance", TitleSlug: "severance",
+			Status: "continuing", SeriesType: "standard", SeasonFolder: 1, Path: seriesDir, RootFolderPath: e.tv,
+			QualityProfileID: qp.ID, GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
+		}); err != nil {
+			e.t.Fatal(err)
+		}
+	} else if err != nil {
+		e.t.Fatal(err)
+	}
+	rel, _ := filepath.Rel(seriesDir, path)
+	f, err := q.CreateEpisodeFile(e.ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID: 1, SeasonNumber: 1, RelativePath: rel, Path: path, DateAdded: now, QualityJson: "{}", LanguagesJson: "[]",
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return f.ID
 }
 
 func exists(t *testing.T, p string) bool {
@@ -305,7 +338,7 @@ func TestStartupKeepsLegacyCleanupWhileTheRecycleSettingIsUnreadable(t *testing.
 	}
 	key := moviePendingCleanupKey(1)
 	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
-	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}})
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
 	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
 	if err != nil {
 		t.Fatalf("startup: %v", err)
@@ -596,7 +629,7 @@ func TestAnAdoptedSourceRemovalRecoveryRefusedKeepsTheCleanupPending(t *testing.
 	// Startup stops once the cleanup is adopted, and the library file is
 	// gone when it runs again.
 	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}, RecycleBinPath: e.bin})
-	if _, err := imp.convertLegacyMovieCleanup(e.ctx, []string{e.movies}, nil, e.bin, true); err != nil {
+	if _, err := imp.convertLegacyCleanup(e.ctx, []string{e.movies}, nil, e.bin, true); err != nil {
 		t.Fatal(err)
 	}
 	if !e.keyGone(key) {
@@ -759,7 +792,7 @@ func TestARescanKeepsALegacyBackupRecoveryKeptAfterAdoption(t *testing.T) {
 	// Startup stops once the cleanup is adopted, and the keeper is replaced
 	// before it runs again.
 	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}})
-	if _, err := imp.convertLegacyMovieCleanup(e.ctx, []string{e.movies}, nil, "", true); err != nil {
+	if _, err := imp.convertLegacyCleanup(e.ctx, []string{e.movies}, nil, "", true); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(keeper); err != nil {
@@ -856,4 +889,105 @@ func TestStartupLeavesAnEmptyHoldNoLegacyRecycleCopyNames(t *testing.T) {
 	key := moviePendingCleanupKey(1)
 	e.save(key, a)
 	e.finished(e.startup(e.bin), key, []string{old}, keeper, stray)
+}
+
+func TestStartupLeavesLegacySeriesCleanupUntouchedWhenTheRootFoldersCannotBeListed(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
+	old := e.write("tv/Severance/Season 1/Severance - S01E01 SD.mkv", "old episode")
+	e.catalogEpisode(keeper)
+	key := seriesPendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `ALTER TABLE root_folders RENAME TO root_folders_unreadable`); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := RecoverAtStartup(e.ctx, New(e.st, nil, nil, Config{RecycleBinPath: e.bin}), e.dataDir)
+	e.keptUnchanged(r, key, old, keeper)
+	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("pending = %v, %v; want the series' downloads kept from removal", pending, err)
+	}
+}
+
+func TestStartupFinishesLegacySeriesVideoCleanupAndKeepsSubtitleCleanup(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
+	e.catalogEpisode(keeper)
+	moved := e.write("downloads/S/episode.mkv", "new episode")
+	old := e.write("tv/Severance/Season 1/Severance - S01E01 SD.mkv", "old episode")
+	subtitle := e.write("tv/Severance/Season 1/Severance - S01E01.en.srt", "new subtitle")
+	subtitleSource := e.write("downloads/S/episode.en.srt", "new subtitle")
+	sub := e.action(pendingCleanupKindSource, subtitleSource, subtitle)
+	sub.IsSidecar = true
+	key := seriesPendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindSource, moved, keeper), e.action(pendingCleanupKindReplaced, old, keeper), sub)
+
+	r := e.startup("")
+	if len(r.Problems) != 0 {
+		t.Fatalf("problems = %+v", r.Problems)
+	}
+	if exists(t, moved) || exists(t, old) {
+		t.Fatal("converted video cleanup left a file it was to remove")
+	}
+	if !exists(t, keeper) || !exists(t, subtitle) || !exists(t, subtitleSource) {
+		t.Fatal("startup removed a file it was to keep or one only subtitle cleanup may remove")
+	}
+	left, err := loadPendingCleanupTx(e.ctx, e.st.ReadQueries(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 1 || left[0].ID != sub.ID {
+		t.Fatalf("pending cleanup left = %+v, want only the subtitle entry", left)
+	}
+	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("subtitle cleanup not reported pending: %v %v", pending, err)
+	}
+	if again := e.startup(""); len(again.Problems) != 0 || again.RolledBack+again.RolledForward != 0 {
+		t.Fatalf("second startup did work: %+v", again)
+	}
+}
+
+func TestStartupDropsASeriesCleanupListOnceItsVideosAreConverted(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
+	e.catalogEpisode(keeper)
+	old := e.write("tv/Severance/Season 1/Severance - S01E01 SD.mkv", "old episode")
+	key := seriesPendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+
+	if r := e.startup(e.bin); len(r.Problems) != 0 {
+		t.Fatalf("problems = %+v", r.Problems)
+	}
+	if !e.keyGone(key) {
+		t.Fatal("converted cleanup left its key")
+	}
+	if exists(t, old) || !exists(t, filepath.Join(e.bin, "Severance", "Season 1", "Severance - S01E01 SD.mkv")) {
+		t.Fatal("replaced episode was not moved to the recycle bin")
+	}
+	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || pending {
+		t.Fatalf("cleanup still pending after startup: %v %v", pending, err)
+	}
+}
+
+// Series lists follow the movie rules: a list with an entry startup cannot
+// prove is kept whole, and so is every list while the roots are unreadable.
+func TestStartupKeepsASeriesCleanupListItCannotProve(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
+	e.catalogEpisode(keeper)
+	old := e.write("tv/Severance/Season 1/Severance - S01E01 SD.mkv", "old episode")
+	other := e.write("tv/Severance/Season 1/Severance - S01E02.mkv", "not catalogued")
+	stray := e.write("tv/Severance/Season 1/Severance - S01E02 SD.mkv", "old two")
+	key := seriesPendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper), e.action(pendingCleanupKindReplaced, stray, other))
+
+	r := e.startup("")
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || !strings.Contains(r.Problems[0].Reason, "not a catalogued file") {
+		t.Fatalf("problems = %+v, want the list kept", r.Problems)
+	}
+	if e.keyGone(key) || !exists(t, old) || !exists(t, stray) {
+		t.Fatal("startup changed a list it could not prove")
+	}
+	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("a kept series list is not pending: %v %v", pending, err)
+	}
 }
