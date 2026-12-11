@@ -404,3 +404,20 @@ func TestSettleFinishesAGroupACrashLeftCommitted(t *testing.T) {
 		t.Fatalf("ops = %s", got)
 	}
 }
+
+func TestARootReplacedByASymlinkIsNotFollowed(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	src := e.write("downloads/movie.mkv", "release")
+	// The library root is swapped for a symlink after the journal resolved it.
+	swapForSymlink(t, e.path("library"), e.path("outside"))
+	g := beginWith(e, j)
+	g.Place(src, e.path("library/Movie/Movie.mkv"), fsjournal.PlaceCopy)
+	if err := g.Intend(context.Background()); !errors.Is(err, fsjournal.ErrSymlinkInPath) {
+		t.Fatalf("intend = %v, want ErrSymlinkInPath", err)
+	}
+	_, _ = g.Close(context.Background())
+	if got := names(t, e.path("outside")); len(got) != 0 {
+		t.Fatalf("wrote through the replaced root: %v", got)
+	}
+}

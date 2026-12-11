@@ -13,10 +13,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// OpenDir opens root, then each component of rel with O_NOFOLLOW.
+// OpenDir opens root, then each component of rel, all with O_NOFOLLOW: a
+// root replaced by a symlink after it was resolved is refused too.
 func (OS) OpenDir(root, rel string) (Dir, error) {
-	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if info, lerr := os.Lstat(root); lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
+			err = ErrSymlinkInPath
+		}
 		return nil, &fs.PathError{Op: "open", Path: root, Err: err}
 	}
 	d := &osDir{f: os.NewFile(uintptr(fd), root)}

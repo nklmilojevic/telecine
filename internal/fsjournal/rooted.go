@@ -107,6 +107,9 @@ func (r *rootedFS) parent(path string) (Dir, string, error) {
 	}
 	if rel == "." {
 		d, err := r.fs.OpenDir(base, ".")
+		if errors.Is(err, ErrSymlinkInPath) {
+			return nil, "", &refusal{err: err}
+		}
 		return d, ".", err
 	}
 	d, err := r.fs.OpenDir(base, filepath.Dir(rel))
