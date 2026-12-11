@@ -204,7 +204,7 @@ func (i *statInfo) Sys() any           { return &i.st }
 func (i *statInfo) ModTime() time.Time { return time.Unix(i.st.Mtim.Unix()) }
 
 func (i *statInfo) Mode() fs.FileMode {
-	raw := uint32(i.st.Mode)
+	raw := modeBits(&i.st)
 	mode := fs.FileMode(raw & 0o777)
 	switch raw & unix.S_IFMT {
 	case unix.S_IFBLK:
