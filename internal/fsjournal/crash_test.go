@@ -345,13 +345,14 @@ func (e *env) recover() (report fsjournal.Report, err error) {
 // and its store closed, faultfs drops unsynced state, and the copy opens.
 func (e *env) restart() {
 	e.t.Helper()
-	src := e.st.Path()
-	dst := filepath.Join(e.t.TempDir(), filepath.Base(src))
-	for _, suffix := range []string{"", "-wal"} {
-		if _, err := os.Stat(src + suffix); err == nil {
-			copyFile(e.t, src+suffix, dst+suffix)
-		}
+	if !e.ffs.Crashed() {
+		// Nothing is parked mid-transaction, so the database already holds
+		// exactly what was committed: only the filesystem loses state.
+		e.stop()
+		e.ffs.Crash()
+		return
 	}
+	dst := copyDatabase(e.t, e.st.Path(), e.t.TempDir())
 	e.stop()
 	_ = e.st.Close()
 	e.ffs.Crash()
@@ -570,6 +571,39 @@ func (e *env) checkIdempotent(when string) {
 
 // abortAt runs the scenario crashing at step n, restarts, checks I2 on what
 // survived and returns whether the group had committed.
+// saved is the durable state an abort left behind.
+type saved struct {
+	ffs    *faultfs.FS
+	db     string
+	dirIno uint64
+}
+
+func copyDatabase(t *testing.T, src, dir string) string {
+	t.Helper()
+	dst := filepath.Join(dir, filepath.Base(src))
+	for _, suffix := range []string{"", "-wal"} {
+		if _, err := os.Stat(src + suffix); err == nil {
+			copyFile(t, src+suffix, dst+suffix)
+		}
+	}
+	return dst
+}
+
+// save records e's state after a restart, so recovery can be replayed from
+// it any number of times without replaying the run that led to it.
+func (e *env) save() saved {
+	e.t.Helper()
+	return saved{ffs: e.ffs.Clone(), db: copyDatabase(e.t, e.st.Path(), e.t.TempDir()), dirIno: e.dirIno}
+}
+
+// resume starts from a saved state as a freshly restarted process would.
+func resume(t *testing.T, sc scenario, s saved) *env {
+	t.Helper()
+	e := &env{t: t, sc: sc, ffs: s.ffs.Clone(), st: reopen(t, copyDatabase(t, s.db, t.TempDir())), dirIno: s.dirIno}
+	t.Cleanup(e.stop)
+	return e
+}
+
 func abortAt(t *testing.T, sc scenario, n, steps int) (*env, bool) {
 	t.Helper()
 	e := newEnv(t, sc)
@@ -630,8 +664,10 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 			// recovery; the recovery after a recovery crash runs to the end.
 			for n := 1; n <= steps+1; n++ {
 				t.Run("abort_"+strconv.Itoa(n), func(t *testing.T) {
+					t.Parallel()
 					when := "abort at step " + strconv.Itoa(n)
 					e, committed := abortAt(t, sc, n, steps)
+					post := e.save()
 					report, err := e.recover()
 					if err != nil || e.ffs.Crashed() {
 						t.Fatalf("%s: recovery: %v", when, err)
@@ -644,8 +680,9 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 
 					for m := 1; m <= recoverySteps; m++ {
 						t.Run("recovery_abort_"+strconv.Itoa(m), func(t *testing.T) {
+							t.Parallel()
 							when := when + ", recovery abort at step " + strconv.Itoa(m)
-							e, _ := abortAt(t, sc, n, steps)
+							e := resume(t, sc, post)
 							e.ffs.FailAt(m)
 							if _, _ = e.recover(); !e.ffs.Crashed() {
 								t.Fatalf("%s: recovery did not reach the step", when)
