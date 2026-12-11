@@ -24,6 +24,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/indexer"
 	"github.com/nklmilojevic/telecine/internal/library"
@@ -905,11 +906,11 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 	if seriesID <= 0 {
 		return 0, errors.New("seriesId is required")
 	}
-	unlock, err := importer.LockSeries(ctx, s.store, seriesID)
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(seriesID))
 	if err != nil {
 		return 0, err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	seriesByID, _, err := s.loadAllSeries(ctx)
 	if err != nil {
@@ -3083,11 +3084,11 @@ func (s *Service) retryPendingTVSidecars(
 	impRes *importer.ImportEpisodeResult,
 	now, generation time.Time,
 ) error {
-	unlock, err := importer.LockSeries(ctx, s.store, series.ID)
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(series.ID))
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	current, err := s.store.ReadQueries().GetSeries(ctx, series.ID)
 	if err != nil {

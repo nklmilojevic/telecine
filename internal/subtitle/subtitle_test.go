@@ -26,6 +26,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -621,7 +622,7 @@ func TestServiceEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	lockErr := errors.New("movie lock unavailable")
-	svc.SetMovieLocker(func(_ context.Context, movieID int64) (func(), error) {
+	svc.SetMovieLocker(func(_ context.Context, movieID int64) (*fsjournal.MediaLock, error) {
 		if movieID != movie.ID {
 			t.Fatalf("movie lock ID = %d, want %d", movieID, movie.ID)
 		}

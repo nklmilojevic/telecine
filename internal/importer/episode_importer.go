@@ -19,6 +19,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -127,11 +128,11 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return nil, fmt.Errorf("%w: invalid series id %d", ErrSeriesNotFound, req.Series.ID)
 	}
 
-	unlock, lockErr := imp.lockSeries(ctx, req.Series.ID)
+	lock, lockErr := fsjournal.LockMedia(ctx, imp.store, fsjournal.Series(req.Series.ID))
 	if lockErr != nil {
 		return nil, lockErr
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	now := imp.cfg.Clock().UTC()
 	naming := effectiveTVNaming(req.Naming)

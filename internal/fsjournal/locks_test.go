@@ -2,6 +2,7 @@ package fsjournal
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func TestLockMediaExcludesSameMediaOfSameDatabase(t *testing.T) {
 		}
 		acquired <- l
 	}()
-	if err := sharedLocks.waitForContention(ctx, lockKey{storeScope: storeScope(st), media: Movie(1)}); err != nil {
+	if err := WaitForContention(ctx, st, Movie(1)); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -76,4 +77,57 @@ func TestLockMediaGivesUpWhenContextEnds(t *testing.T) {
 	if _, err := LockMedia(ctx, st, Media{Type: MediaMovie}); err == nil {
 		t.Fatal("locked an invalid media")
 	}
+}
+
+func TestLockMediaScopesByResolvedDatabasePath(t *testing.T) {
+	ctx, cancelTest := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelTest()
+	dir := t.TempDir()
+	open := func(path string) *store.Store {
+		t.Helper()
+		st, err := store.Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		return st
+	}
+	normal := open(filepath.Join(dir, "telecine.db"))
+	spaced := open(filepath.Join(dir, "telecine.db "))
+	if err := os.Symlink(filepath.Join(dir, "telecine.db "), filepath.Join(dir, "alias.db")); err != nil {
+		t.Fatal(err)
+	}
+	alias := open(filepath.Join(dir, "alias.db"))
+
+	held, err := LockMedia(ctx, spaced, Movie(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Unlock()
+
+	other, err := LockMedia(ctx, normal, Movie(1))
+	if err != nil {
+		t.Fatalf("a database whose name differs only by trailing whitespace must not share the lock: %v", err)
+	}
+	other.Unlock()
+
+	// The alias waits on the held lock's own entry, and gets it once freed.
+	type result struct {
+		lock *MediaLock
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		l, err := LockMedia(ctx, alias, Movie(1))
+		got <- result{l, err}
+	}()
+	if err := WaitForContention(ctx, spaced, Movie(1)); err != nil {
+		t.Fatalf("a symlink to the same database did not wait on its lock: %v", err)
+	}
+	held.Unlock()
+	r := <-got
+	if r.err != nil {
+		t.Fatalf("alias did not get the released lock: %v", r.err)
+	}
+	r.lock.Unlock()
 }

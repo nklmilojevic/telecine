@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -62,11 +63,11 @@ func EpisodeDownloadCompleted(ctx context.Context, st *store.Store, key EpisodeD
 // targeted has a commit receipt whose file and links still verify, and no
 // cleanup for this download is pending.
 func (imp *Importer) CompleteEpisodeDownload(ctx context.Context, key EpisodeDownloadKey, seriesDir string) error {
-	unlock, err := LockSeries(ctx, imp.store, key.SeriesID)
+	lock, err := fsjournal.LockMedia(ctx, imp.store, fsjournal.Series(key.SeriesID))
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	attempt, plan, err := loadEpisodeImportAttempt(ctx, imp.store.ReadQueries(), key)
 	if err != nil {
@@ -93,11 +94,11 @@ func (imp *Importer) CompleteEpisodeDownload(ctx context.Context, key EpisodeDow
 // then calls remove. The lock is held through remove, so library writers that
 // take it cannot invalidate the proof before the client deletes the data.
 func (imp *Importer) RemoveProvenEpisodeDownload(ctx context.Context, key EpisodeDownloadKey, seriesDir, source string, remove func(context.Context) error) error {
-	unlock, err := LockSeries(ctx, imp.store, key.SeriesID)
+	lock, err := fsjournal.LockMedia(ctx, imp.store, fsjournal.Series(key.SeriesID))
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	attempt, plan, err := loadEpisodeImportAttempt(ctx, imp.store.ReadQueries(), key)
 	if err != nil {
