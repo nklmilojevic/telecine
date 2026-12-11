@@ -441,6 +441,14 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 		})
 	}
 
+	// A stored condition may hold a movie-only source (imported from telecine
+	// data). Editing the format may keep it on that condition but not add it.
+	retained := make(map[retainedSource]bool)
+	for _, spec := range existingSpecs {
+		if source, ok := spec.Spec.(domain.SourceSpecification); ok {
+			retained[retainedSource{source.Name, source.Source}] = true
+		}
+	}
 	specs := make([]domain.CustomFormatSpecification, 0, len(res.Specifications))
 	for i, schema := range res.Specifications {
 		if strings.TrimSpace(schema.Name) == "" {
@@ -450,7 +458,7 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 			})
 			continue
 		}
-		spec, err := customFormatSpecFromSchema(schema)
+		spec, err := customFormatSpecFromSchema(schema, retained)
 		if err != nil {
 			var pve *ProviderValidationError
 			if errors.As(err, &pve) {
@@ -482,6 +490,11 @@ func (s *Server) validateAndBuildCustomFormat(ctx context.Context, res CustomFor
 		IncludeCustomFormatWhenRenaming: inc,
 		Specifications:                  specs,
 	}, nil
+}
+
+type retainedSource struct {
+	condition string
+	source    domain.QualitySource
 }
 
 func preserveSourceMatching(specs, existing []domain.CustomFormatSpecification) {

@@ -1835,7 +1835,7 @@ func customFormatSpecToSchema(spec domain.CustomFormatSpec) CustomFormatSpecific
 	}
 }
 
-func customFormatSpecFromSchema(schema CustomFormatSpecificationSchema) (domain.CustomFormatSpec, error) {
+func customFormatSpecFromSchema(schema CustomFormatSpecificationSchema, retained map[retainedSource]bool) (domain.CustomFormatSpec, error) {
 	fi := indexFields(schema.Fields)
 	impl := strings.TrimSpace(schema.Implementation)
 
@@ -1876,7 +1876,9 @@ func customFormatSpecFromSchema(schema CustomFormatSpecificationSchema) (domain.
 		}
 		spec = domain.IndexerFlagSpecification{Name: schema.Name, Negate: schema.Negate, Required: schema.Required, Flag: domain.IndexerFlag(flagInt)}
 	case domain.CustomFormatSpecSource:
-		src, err := parseSourceField(fi)
+		src, err := parseSourceField(fi, func(src domain.QualitySource) bool {
+			return retained[retainedSource{schema.Name, src}]
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -1923,7 +1925,7 @@ func customFormatSpecFromSchema(schema CustomFormatSpecificationSchema) (domain.
 	return spec, nil
 }
 
-func parseSourceField(fi fieldIndex) (domain.QualitySource, error) {
+func parseSourceField(fi fieldIndex, keepsStored func(domain.QualitySource) bool) (domain.QualitySource, error) {
 	v, ok := fi.get("value")
 	if !ok || v == nil {
 		return domain.QualitySourceUnknown, nil
@@ -1936,11 +1938,10 @@ func parseSourceField(fi fieldIndex) (domain.QualitySource, error) {
 			}
 			return "", newValidationErr("value", fmt.Sprintf("invalid quality source %d", id), v)
 		}
-		// The API accepts only sources Sonarr defines. Imports of stored
-		// telecine data may also carry movie-only names; that path does not
-		// come through here.
+		// The API accepts only sources Sonarr defines, except a movie-only
+		// source an imported condition already stores and the edit keeps.
 		if src, valid := domain.QualitySourceFromSonarrName(trimmed); valid {
-			if _, sonarr := src.SonarrID(); sonarr {
+			if _, sonarr := src.SonarrID(); sonarr || keepsStored(src) {
 				return src, nil
 			}
 		}
