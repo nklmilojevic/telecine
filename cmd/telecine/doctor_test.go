@@ -256,3 +256,26 @@ func TestDoctorStoppedReadsTheWALBesideASymlinkedDatabase(t *testing.T) {
 		t.Fatalf("exit code = %d, stdout = %s, stderr = %s; want the movie file committed only in the WAL", code, stdout.String(), stderr.String())
 	}
 }
+
+// An explicit --root is scanned exactly as given, even when its name ends in
+// whitespace; only paths read from the database are trimmed.
+func TestDoctorScansTheExactRootItWasGiven(t *testing.T) {
+	dataDir := closedDatabase(t)
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(parent, "downloads ")
+	leftover := filepath.Join(root, "Arrival.mkv.telecine.tmp")
+	if err := os.Mkdir(root, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(leftover, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"doctor", "--data-dir", dataDir, "--root", root}, &stdout, &stderr, noEnv)
+	if code != 1 || !strings.Contains(stdout.String(), "I4 "+leftover+":") {
+		t.Fatalf("exit code = %d, stdout = %q; want the leftover in the exact root reported", code, stdout.String())
+	}
+}

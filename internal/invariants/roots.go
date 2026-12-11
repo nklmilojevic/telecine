@@ -103,9 +103,11 @@ func configuredRoots(ctx context.Context, db *sql.DB, extra []string) (managedRo
 	if err != nil {
 		return managedRoots{}, err
 	}
+	// Roots are taken as given: an explicit root or a registered root folder
+	// may legitimately end in whitespace. Download directories are trimmed
+	// where they are read, as the scheduler trims them.
 	normalize := func(r string) string {
-		// Paths are stored as typed; the scheduler trims them before use.
-		r = filepath.Clean(strings.TrimSpace(r))
+		r = filepath.Clean(r)
 		// A root may itself be a symlink to the library; follow it once.
 		// Symlinks below the root are never followed.
 		if resolved, err := filepath.EvalSymlinks(r); err == nil {
@@ -115,12 +117,12 @@ func configuredRoots(ctx context.Context, db *sql.DB, extra []string) (managedRo
 	}
 	out := managedRoots{registered: make(map[string]bool)}
 	for _, r := range folders {
-		if strings.TrimSpace(r) != "" {
+		if r != "" {
 			out.registered[normalize(r)] = true
 		}
 	}
 	for _, r := range slices.Concat(extra, folders, bins, downloads) {
-		if strings.TrimSpace(r) != "" {
+		if r != "" {
 			out.paths = append(out.paths, normalize(r))
 		}
 	}
@@ -133,9 +135,15 @@ func configuredRoots(ctx context.Context, db *sql.DB, extra []string) (managedRo
 // are known without asking a client: remote path mappings' local paths and
 // the directories of Transmission and blackhole clients.
 func downloadRoots(ctx context.Context, db *sql.DB) ([]string, error) {
-	out, err := queryStrings(ctx, db, `SELECT local_path FROM remote_path_mappings`)
+	mappings, err := queryStrings(ctx, db, `SELECT local_path FROM remote_path_mappings`)
 	if err != nil {
 		return nil, fmt.Errorf("list remote path mappings: %w", err)
+	}
+	// The scheduler trims these before use (collectAllowedDirs), so a
+	// directory saved with surrounding whitespace is the trimmed one.
+	var out []string
+	for _, p := range mappings {
+		out = append(out, strings.TrimSpace(p))
 	}
 	settings, err := queryStrings(ctx, db, `SELECT settings_json FROM download_clients`)
 	if err != nil {
@@ -149,7 +157,7 @@ func downloadRoots(ctx context.Context, db *sql.DB) ([]string, error) {
 		if json.Unmarshal([]byte(raw), &s) != nil {
 			continue
 		}
-		out = append(out, s.Directory, s.WatchFolder)
+		out = append(out, strings.TrimSpace(s.Directory), strings.TrimSpace(s.WatchFolder))
 	}
 	return out, nil
 }
