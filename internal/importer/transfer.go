@@ -297,17 +297,6 @@ func backupPrefixForDest(dst string) (dir, prefix string) {
 	return dir, truncateUTF8Bytes(base, budget) + hashTag
 }
 
-// backupPathForDestRow returns a deterministic recovery backup path in the same directory as dst
-// tagged with the superseded DB row ID so recovery proves commit state by row identity rather than
-// file length, while still ending in BackupFileSuffix.
-func backupPathForDestRow(dst string, rowID int64) string {
-	if rowID <= 0 {
-		return backupPathForDest(dst)
-	}
-	dir, prefix := backupPrefixForDest(dst)
-	return filepath.Join(dir, fmt.Sprintf("%s%s%d%s", prefix, backupRowTagPrefix, rowID, BackupFileSuffix))
-}
-
 type recoveryBackup struct {
 	path     string
 	rowID    int64
@@ -410,31 +399,6 @@ func (idx *dirRecoveryBackupIndex) match(dst string) []recoveryBackup {
 		found = append(found, legacy.backup)
 	}
 	return found
-}
-
-type recoveryBackupScanner struct {
-	byDir map[string]*dirRecoveryBackupIndex
-}
-
-func newRecoveryBackupScanner() *recoveryBackupScanner {
-	return &recoveryBackupScanner{
-		byDir: make(map[string]*dirRecoveryBackupIndex),
-	}
-}
-
-func (s *recoveryBackupScanner) find(dst string) ([]recoveryBackup, error) {
-	dir, _ := backupPrefixForDest(dst)
-	cleanedDir := filepath.Clean(dir)
-	idx, ok := s.byDir[cleanedDir]
-	if !ok {
-		var err error
-		idx, err = indexDirRecoveryBackups(cleanedDir)
-		if err != nil {
-			return nil, err
-		}
-		s.byDir[cleanedDir] = idx
-	}
-	return idx.match(dst), nil
 }
 
 func findRecoveryBackups(dst string) ([]recoveryBackup, error) {

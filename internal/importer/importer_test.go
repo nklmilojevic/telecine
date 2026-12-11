@@ -62,56 +62,6 @@ func generateTestVideo(t *testing.T, outPath string, durationSec int, mtime time
 	}
 }
 
-func generateEqualLengthDistinctVideos(t *testing.T, outA, outB string, durationSec int, mtime time.Time) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(outA), 0o750); err != nil {
-		t.Fatalf("mkdir %q: %v", filepath.Dir(outA), err)
-	}
-	if err := os.MkdirAll(filepath.Dir(outB), 0o750); err != nil {
-		t.Fatalf("mkdir %q: %v", filepath.Dir(outB), err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	const tagA = "telecine-fixture-AAAA"
-	const tagB = "telecine-fixture-BBBB"
-	cmd := exec.CommandContext(ctx, "ffmpeg",
-		"-y",
-		"-f", "lavfi", "-i", "testsrc=duration="+itoa(durationSec)+":size=640x360:rate=24",
-		"-f", "lavfi", "-i", "sine=frequency=440:duration="+itoa(durationSec),
-		"-c:v", "libx264", "-pix_fmt", "yuv420p",
-		"-c:a", "aac", "-ac", "2",
-		"-metadata", "title="+tagA,
-		"-metadata:s:a:0", "language=eng",
-		"-f", "matroska",
-		outA,
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("ffmpeg generate %q failed: %v\n%s", outA, err, string(out))
-	}
-	dataA, err := os.ReadFile(outA)
-	if err != nil {
-		t.Fatalf("read %q: %v", outA, err)
-	}
-	if !bytes.Contains(dataA, []byte(tagA)) {
-		t.Fatalf("expected title metadata marker %q in %q", tagA, outA)
-	}
-	dataB := bytes.ReplaceAll(dataA, []byte(tagA), []byte(tagB))
-	if len(dataA) != len(dataB) || bytes.Equal(dataA, dataB) {
-		t.Fatalf("expected distinct equal-length video bytes: lenA=%d lenB=%d equal=%v", len(dataA), len(dataB), bytes.Equal(dataA, dataB))
-	}
-	if err := os.WriteFile(outB, dataB, 0o644); err != nil {
-		t.Fatalf("write %q: %v", outB, err)
-	}
-	if !mtime.IsZero() {
-		for _, p := range []string{outA, outB} {
-			if err := os.Chtimes(p, mtime, mtime); err != nil {
-				t.Fatalf("chtimes %q: %v", p, err)
-			}
-		}
-	}
-}
-
 func itoa(n int) string {
 	if n == 0 {
 		return "0"
