@@ -128,7 +128,20 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 		ops = append(ops, o)
 	}
 	if committed {
-		err := j.rollForward(ctx, groupID, ops, &report)
+		// A place op that already finished is not open any more, but it
+		// still proves what the keeper of its remove_source holds.
+		all, err := j.st.ReadQueries().ListFileOpsByGroup(ctx, groupID)
+		if err != nil {
+			return report, fmt.Errorf("list file operations of group %s: %w", groupID, err)
+		}
+		for _, row := range all {
+			for _, o := range ops {
+				if Kind(row.Kind) == KindPlace && o.kind == KindRemoveSource && o.src == row.Src && o.dst == row.Dst {
+					o.placedFromSrc = true
+				}
+			}
+		}
+		err = j.rollForward(ctx, groupID, ops, &report)
 		if err == nil {
 			report.RolledForward++
 		}

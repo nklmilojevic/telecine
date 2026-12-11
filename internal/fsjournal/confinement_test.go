@@ -138,7 +138,7 @@ func TestFinishKeepsASourceWhoseParentWasSwappedForASymlink(t *testing.T) {
 	if !hasProblem(report, fsjournal.ErrSymlinkInPath.Error()) {
 		t.Fatalf("problems = %+v, want a refusal naming the symlink", report.Problems)
 	}
-	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:aborted" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done remove_source:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
 	if got := names(t, e.path("outside/Release")); !slices.Equal(got, []string{"movie.mkv"}) {
@@ -170,7 +170,7 @@ func TestRetireKeepsALibraryFileWhoseParentWasSwappedForASymlink(t *testing.T) {
 	if !hasProblem(report, fsjournal.ErrSymlinkInPath.Error()) {
 		t.Fatalf("problems = %+v, want a refusal naming the symlink", report.Problems)
 	}
-	if got := strings.Join(e.statuses(), " "); got != "place:done retire:aborted" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done retire:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
 }
@@ -201,7 +201,7 @@ func TestRollbackNeverRemovesThroughASymlinkedParent(t *testing.T) {
 	if !hasProblem(report, fsjournal.ErrSymlinkInPath.Error()) {
 		t.Fatalf("problems = %+v, want a refusal naming the symlink", report.Problems)
 	}
-	if got := strings.Join(e.statuses(), " "); got != "place:aborted" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:aborted place:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
 }
@@ -228,7 +228,7 @@ func TestRecoverKeepsFilesThatAreNoLongerUnderAConfiguredRoot(t *testing.T) {
 	if !hasProblem(report, fsjournal.ErrOutsideRoots.Error()) {
 		t.Fatalf("problems = %+v, want a refusal naming the roots", report.Problems)
 	}
-	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:aborted" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done remove_source:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
 	again, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"))).Recover(ctx)
@@ -400,7 +400,7 @@ func TestSettleFinishesAGroupACrashLeftCommitted(t *testing.T) {
 	}
 	assertMissing(t, src)
 	assertContent(t, dst, "release")
-	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:done" {
+	if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done remove_source:done" {
 		t.Fatalf("ops = %s", got)
 	}
 }

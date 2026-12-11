@@ -1,8 +1,8 @@
 -- name: InsertFileOp :one
 INSERT INTO file_ops (
     group_id, seq, job_id, media_type, media_id, kind, place_mode,
-    src, dst, hold_path, src_identity, dst_identity, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
+    src, dst, hold_path, recycle_to, src_identity, dst_identity, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
 RETURNING *;
 
 -- name: ListOpenFileOps :many

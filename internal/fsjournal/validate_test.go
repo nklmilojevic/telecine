@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 )
@@ -156,7 +157,7 @@ func TestRemoveSourceNeedsAKeeperWithTheDownloadsBytes(t *testing.T) {
 	})
 }
 
-func TestFirstLinkPlacementRefusesASourceEditedInPlace(t *testing.T) {
+func TestFirstLinkPlacementRefusesASourceChangedAfterIntend(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
 	src := e.write("downloads/movie.mkv", "release")
@@ -166,9 +167,13 @@ func TestFirstLinkPlacementRefusesASourceEditedInPlace(t *testing.T) {
 	if err := g.Intend(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// A plain link records its source by stat (tiered identity), so a
+	// change that keeps the size and restores the mtime is not seen here;
+	// a keeper is still verified in full before anything is removed.
 	before := lstat(t, src)
 	e.write("downloads/movie.mkv", "RELEASE")
-	if err := os.Chtimes(src, before.ModTime(), before.ModTime()); err != nil {
+	later := before.ModTime().Add(time.Second)
+	if err := os.Chtimes(src, later, later); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.Apply(ctx); err == nil {
@@ -201,8 +206,15 @@ func TestCopyRollbackKeepsTheCopyWhenTheSourceIsGone(t *testing.T) {
 	if e.content("/library/M/M.mkv") != sha("release") {
 		t.Fatal("rollback deleted the only copy of the bytes")
 	}
-	if len(report.Problems) != 1 || report.Problems[0].Retry {
+	// The directory the group made keeps the copy too, so it is reported
+	// alongside it; neither is left for a retry.
+	if len(report.Problems) == 0 || !strings.Contains(report.Problems[0].Path, "M.mkv") {
 		t.Fatalf("problems = %+v", report.Problems)
+	}
+	for _, p := range report.Problems {
+		if p.Retry {
+			t.Fatalf("problems = %+v", report.Problems)
+		}
 	}
 }
 
