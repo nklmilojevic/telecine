@@ -38,6 +38,9 @@ type scenario struct {
 	gone map[string]string
 	// linked names two paths that must share an inode once finished.
 	linked [2]string
+	// movedDir names a directory and where the group moves it; the same
+	// directory inode must end up at exactly one of the two.
+	movedDir [2]string
 }
 
 func scenarios() []scenario {
@@ -122,7 +125,8 @@ func scenarios() []scenario {
 			build: func(g *fsjournal.Group) {
 				g.MoveDir("/library/Movie (2020)", "/library2/Movie (2020)")
 			},
-			after: []catalogEntry{{"/library2/Movie (2020)/Movie (2020).mkv", "release"}},
+			after:    []catalogEntry{{"/library2/Movie (2020)/Movie (2020).mkv", "release"}},
+			movedDir: [2]string{"/library/Movie (2020)", "/library2/Movie (2020)"},
 			final: map[string]string{
 				"/library2/Movie (2020)/Movie (2020).mkv":    "release",
 				"/library2/Movie (2020)/Movie (2020).en.srt": "subs",
@@ -170,6 +174,8 @@ type env struct {
 	ffs *faultfs.FS
 	st  *store.Store
 	cur *attempt
+	// dirIno is the inode of sc.movedDir[0] before the group ran.
+	dirIno uint64
 }
 
 func newEnv(t *testing.T, sc scenario) *env {
@@ -190,12 +196,15 @@ func newEnv(t *testing.T, sc scenario) *env {
 		t.Fatalf("seed catalog: %v", err)
 	}
 	e := &env{t: t, sc: sc, ffs: ffs, st: st}
+	if sc.movedDir[0] != "" {
+		e.dirIno = ffs.Tree()[sc.movedDir[0]].Ino
+	}
 	t.Cleanup(e.stop)
 	return e
 }
 
-// abortable runs fn with every filesystem call and every transaction commit
-// counted as a faultfs step. A commit at or after the crash step parks its
+// abortable runs fn with each faultfs mutation or sync, and each journal
+// transaction commit, counted as a step. A commit at or after the crash step parks its
 // goroutine until restart, so nothing after the crash reaches the database.
 // The caller checks ffs.Crashed to learn whether the run stopped.
 func (e *env) abortable(fn func(ctx context.Context)) {
@@ -379,6 +388,9 @@ func (e *env) checkRecovered(when string, report fsjournal.Report, committed boo
 	if len(report.Problems) != 0 {
 		e.t.Fatalf("%s: recovery kept files: %v", when, report.Problems)
 	}
+	if report.TempCleanupErr != nil {
+		e.t.Fatalf("%s: recovery temp-file sweep: %v", when, report.TempCleanupErr)
+	}
 	for _, op := range fileOps(e.t, e.st) {
 		if op.Status == "intent" || op.Status == "applied" {
 			e.t.Fatalf("%s: I4: op %d (%s) still %s", when, op.Seq, op.Kind, op.Status)
@@ -404,6 +416,29 @@ func (e *env) checkRecovered(when string, report fsjournal.Report, committed boo
 	}
 	if got := files(tree); !maps.Equal(cat, wantCat) || !maps.Equal(got, wantFiles) {
 		e.t.Fatalf("%s: committed=%v but recovery left\ncatalog %v\nfiles %v\nwant %v", when, committed, cat, got, wantFiles)
+	}
+	e.checkShape(when, tree, committed)
+}
+
+// checkShape asserts what paths and digests cannot show: a hard-linked
+// result shares one inode, and a moved directory is the same directory at
+// exactly one of its two paths.
+func (e *env) checkShape(when string, tree map[string]faultfs.Entry, committed bool) {
+	e.t.Helper()
+	if a, b := e.sc.linked[0], e.sc.linked[1]; a != "" && committed && (tree[a].Ino == 0 || tree[a].Ino != tree[b].Ino) {
+		e.t.Fatalf("%s: %q and %q are not one hard-linked file", when, a, b)
+	}
+	if from, to := e.sc.movedDir[0], e.sc.movedDir[1]; from != "" {
+		at, gone := from, to
+		if committed {
+			at, gone = to, from
+		}
+		if entry := tree[at]; !entry.Dir || entry.Ino != e.dirIno {
+			e.t.Fatalf("%s: %q is not the original directory (%+v)", when, at, entry)
+		}
+		if _, ok := tree[gone]; ok {
+			e.t.Fatalf("%s: %q still exists", when, gone)
+		}
 	}
 }
 
@@ -434,16 +469,25 @@ func (e *env) recoverFully(when string) fsjournal.Report {
 	return report
 }
 
-// checkIdempotent asserts I5: a second recovery changes nothing.
+// checkIdempotent asserts I5: a second recovery changes nothing, neither
+// in what the running process sees nor in what survives a restart.
 func (e *env) checkIdempotent(when string) {
 	e.t.Helper()
 	before := e.snapshot()
-	report := e.recoverFully(when + ", second recovery")
-	if report.RolledBack+report.RolledForward+len(report.Problems)+len(report.RemovedTemp) != 0 {
+	e.ffs.FailAt(0)
+	report, err := e.recover()
+	if err != nil || e.ffs.Crashed() {
+		e.t.Fatalf("%s: second recovery: %v", when, err)
+	}
+	if report.RolledBack+report.RolledForward+len(report.Problems)+len(report.RemovedTemp) != 0 || report.TempCleanupErr != nil {
 		e.t.Fatalf("%s: I5: second recovery did work: %+v", when, report)
 	}
-	if after := e.snapshot(); !reflect.DeepEqual(before, after) {
-		e.t.Fatalf("%s: I5: second recovery changed state", when)
+	if live := e.snapshot(); !reflect.DeepEqual(before, live) {
+		e.t.Fatalf("%s: I5: second recovery changed the live state", when)
+	}
+	e.restart()
+	if durable := e.snapshot(); !reflect.DeepEqual(before, durable) {
+		e.t.Fatalf("%s: I5: second recovery changed the durable state", when)
 	}
 }
 
@@ -474,6 +518,15 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 			}
 			steps := clean.ffs.Steps()
 			clean.restart()
+			ops := fileOps(t, clean.st)
+			if len(ops) == 0 {
+				t.Fatal("fault-free run recorded no operations")
+			}
+			for _, op := range ops {
+				if op.Status != "done" {
+					t.Fatalf("fault-free run left %s op %d %s", op.Kind, op.Seq, op.Status)
+				}
+			}
 			tree := clean.ffs.Tree()
 			got := files(tree)
 			if got[staleTemp] == "" {
@@ -486,37 +539,40 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 			if !maps.Equal(catalog(t, clean.st), catalogOf(sc.after)) {
 				t.Fatalf("fault-free run catalog = %v", catalog(t, clean.st))
 			}
-			if a, b := sc.linked[0], sc.linked[1]; a != "" && (tree[a].Ino == 0 || tree[a].Ino != tree[b].Ino) {
-				t.Fatalf("%q and %q are not one hard-linked file", a, b)
-			}
+			clean.checkShape("fault-free run", tree, true)
 
 			// steps+1 crashes after the last step: only unsynced state is lost.
+			// Each operation abort is paired with every step of its first
+			// recovery; the recovery after a recovery crash runs to the end.
 			for n := 1; n <= steps+1; n++ {
-				when := "abort at step " + strconv.Itoa(n)
-				e, committed := abortAt(t, sc, n, steps)
-				report, err := e.recover()
-				if err != nil || e.ffs.Crashed() {
-					t.Fatalf("%s: recovery: %v", when, err)
-				}
-				recoverySteps := e.ffs.Steps()
-				e.restart()
-				e.checkNoLoss(when+" after recovery", committed)
-				e.checkRecovered(when, report, committed)
-				e.checkIdempotent(when)
-
-				// Recovery itself crashes at each of its steps, each time from
-				// the same post-abort state.
-				for m := 1; m <= recoverySteps; m++ {
-					when := when + ", recovery abort at step " + strconv.Itoa(m)
-					e, _ := abortAt(t, sc, n, steps)
-					e.ffs.FailAt(m)
-					if _, _ = e.recover(); !e.ffs.Crashed() {
-						t.Fatalf("%s: recovery did not reach the step", when)
+				t.Run("abort_"+strconv.Itoa(n), func(t *testing.T) {
+					when := "abort at step " + strconv.Itoa(n)
+					e, committed := abortAt(t, sc, n, steps)
+					report, err := e.recover()
+					if err != nil || e.ffs.Crashed() {
+						t.Fatalf("%s: recovery: %v", when, err)
 					}
+					recoverySteps := e.ffs.Steps()
 					e.restart()
-					e.checkNoLoss(when, committed)
-					e.checkRecovered(when, e.recoverFully(when), committed)
-				}
+					e.checkNoLoss(when+" after recovery", committed)
+					e.checkRecovered(when, report, committed)
+					e.checkIdempotent(when)
+
+					for m := 1; m <= recoverySteps; m++ {
+						t.Run("recovery_abort_"+strconv.Itoa(m), func(t *testing.T) {
+							when := when + ", recovery abort at step " + strconv.Itoa(m)
+							e, _ := abortAt(t, sc, n, steps)
+							e.ffs.FailAt(m)
+							if _, _ = e.recover(); !e.ffs.Crashed() {
+								t.Fatalf("%s: recovery did not reach the step", when)
+							}
+							e.restart()
+							e.checkNoLoss(when, committed)
+							e.checkRecovered(when, e.recoverFully(when), committed)
+							e.checkIdempotent(when)
+						})
+					}
+				})
 			}
 		})
 	}
