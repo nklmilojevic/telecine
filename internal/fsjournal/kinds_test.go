@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -257,4 +258,58 @@ func TestRemoveDirKeepsADirectoryThatIsNotEmpty(t *testing.T) {
 	if got := strings.Join(e.statuses(), " "); got != "remove:done remove_dir:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
+}
+
+func TestPlaceModesKeepTheirValuesAndStoredNames(t *testing.T) {
+	if fsjournal.PlaceLink != 0 || fsjournal.PlaceCopy != 1 || fsjournal.PreserveMeta != 2 {
+		t.Fatalf("place modes are %d, %d, %d; want 0, 1, 2", fsjournal.PlaceLink, fsjournal.PlaceCopy, fsjournal.PreserveMeta)
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	modes := []fsjournal.PlaceMode{fsjournal.PlaceLink, fsjournal.PlaceCopy, fsjournal.PlaceLink | fsjournal.PreserveMeta, fsjournal.PlaceCopy | fsjournal.PreserveMeta}
+	g := e.begin()
+	for i, mode := range modes {
+		g.Place(src, e.path("library/Movie/"+strconv.Itoa(i)+".mkv"), mode)
+	}
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := e.st.ReaderDB().QueryContext(ctx, `SELECT dst, place_mode FROM file_ops WHERE kind = 'place' ORDER BY dst`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var dst, mode string
+		if err := rows.Scan(&dst, &mode); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, filepath.Base(dst)+"="+mode)
+	}
+	if want := "0.mkv=link 1.mkv=copy 2.mkv=link 3.mkv=copy"; strings.Join(got, " ") != want {
+		t.Fatalf("stored place modes = %v, want %s", got, want)
+	}
+	_, _ = g.Close(ctx)
+}
+
+func TestRecycleTakesTheNextFreeTimestampedName(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"), e.path("downloads"), bin),
+		fsjournal.WithClock(func() time.Time { return time.Unix(0, 42) }))
+	old := e.write("library/Movie/Movie.mkv", "old")
+	e.write("recycle/Movie/Movie.mkv", "earlier")
+	e.write("recycle/Movie/Movie.42.mkv", "earlier at the same instant")
+	src := e.write("downloads/movie.mkv", "new")
+	g := beginWith(e, j)
+	g.Place(src, old, fsjournal.PlaceCopy)
+	g.Retire(old, old, fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g, catalogEntry{Path: old, Content: "new"})
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, e.path("recycle/Movie/Movie.43.mkv"), "old")
 }
