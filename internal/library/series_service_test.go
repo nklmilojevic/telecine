@@ -638,6 +638,32 @@ func TestSeriesUpdateRequiresPendingImportCleanupBeforeChangingPath(t *testing.T
 	}
 }
 
+func TestSeriesUpdateRejectsAnotherSeriesDirectory(t *testing.T) {
+	ctx := context.Background()
+	_, svc, _, root, profile, _, _, _ := setupSeriesFixture(t)
+	severance, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 81189, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"the same directory":    other.Path,
+		"a directory inside it": filepath.Join(other.Path, "Severance"),
+	} {
+		moved := *severance
+		moved.Path = path
+		if _, err := svc.Update(ctx, moved); !errors.Is(err, library.ErrSeriesPathInUse) {
+			t.Fatalf("moving into %s (%q) = %v, want ErrSeriesPathInUse", name, path, err)
+		}
+	}
+	if current, err := svc.Get(ctx, severance.ID); err != nil || current.Path != severance.Path {
+		t.Fatalf("rejected move changed the stored path: %+v, %v", current, err)
+	}
+}
+
 func TestSeriesCalendarMissingStatsAndToggles(t *testing.T) {
 	ctx := context.Background()
 	st, svc, _, rootDir, profileID, tag1ID, tag2ID, fixedNow := setupSeriesFixture(t)

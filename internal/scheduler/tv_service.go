@@ -1543,11 +1543,16 @@ func (s *Service) processPolledTVItem(
 			return
 		}
 
-		sceneName := completionKey.releaseName(item.Title, dlHistory)
+		grabHistory, gerr := s.currentGrabHistory(ctx, completionKey, dlHistory)
+		if gerr != nil {
+			*pollErrors = append(*pollErrors, gerr)
+			grabHistory = nil
+		}
+		sceneName := completionKey.releaseName(item.Title, grabHistory)
 
 		seriesDir := s.resolveTVSeriesDir(ctx, series, settings.tvNaming)
 
-		grabbedEpIDs := grabbedEpisodeIDsFromHistory(completionKey, dlHistory)
+		grabbedEpIDs := grabbedEpisodeIDsFromHistory(completionKey, grabHistory)
 		var assessed []importer.EpisodeCandidateAssessment
 		planSidecars := func(candidates []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) ([]importer.EpisodeSidecarIntent, error) {
 			assessed = candidates
@@ -4157,7 +4162,23 @@ func (s *Service) handleFailedTVDownload(
 		return failedTVRetryTarget{}, err
 	}
 
-	if clientCfg.RemoveFailedDownloads {
+	keepForCleanup := false
+	if clientCfg.RemoveFailedDownloads && seriesID > 0 {
+		// Pending subtitles or importer cleanup may still read this download's files.
+		pendingSidecars, perr := s.loadTVPendingSidecars(ctx, clientCfg.ID, seriesID, item.DownloadID)
+		if perr != nil {
+			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, perr
+		}
+		pendingCleanup, perr := importer.SeriesCleanupPending(ctx, s.store, seriesID)
+		if perr != nil {
+			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, perr
+		}
+		keepForCleanup = len(pendingSidecars) > 0 || pendingCleanup
+		if keepForCleanup {
+			td.Warn("Download kept in client", "subtitle or import cleanup for this series is still pending")
+		}
+	}
+	if clientCfg.RemoveFailedDownloads && !keepForCleanup {
 		if rerr := client.RemoveItem(ctx, item.DownloadID, true); rerr != nil && !errors.Is(rerr, download.ErrReadOnly) {
 			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, fmt.Errorf("remove failed TV download %q from %q: %w", item.DownloadID, clientCfg.Name, rerr)
 		}

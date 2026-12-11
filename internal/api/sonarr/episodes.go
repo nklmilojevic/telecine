@@ -605,6 +605,10 @@ func (s *Server) handleDeleteEpisodeFile(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusNotFound, "Episode file not found", s.redactor)
 			return
 		}
+		if errors.Is(err, library.ErrEpisodeFileBusy) {
+			writeError(w, http.StatusConflict, err.Error(), s.redactor)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
 	}

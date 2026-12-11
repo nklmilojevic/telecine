@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/nklmilojevic/telecine/internal/store"
 )
 
 func (act pendingCleanupAction) isSidecarPromotion() bool {
@@ -204,4 +206,20 @@ func removeSidecarPromotionFile(path string, info os.FileInfo, dest string, dest
 		return err
 	}
 	return os.Remove(path)
+}
+
+// EpisodeFileHasPendingPromotion reports whether an unfinished subtitle
+// promotion is bound to fileID. Its recovery proves the binding against that
+// video, so the file must not be deleted until the promotion resolves.
+func EpisodeFileHasPendingPromotion(ctx context.Context, st *store.Store, seriesID, fileID int64) (bool, error) {
+	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), seriesPendingCleanupKey(seriesID))
+	if err != nil {
+		return false, err
+	}
+	for _, act := range actions {
+		if act.isSidecarPromotion() && (act.BoundVideo == nil || act.BoundVideo.FileID == fileID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

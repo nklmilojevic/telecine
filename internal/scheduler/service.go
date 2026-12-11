@@ -1971,11 +1971,25 @@ func (s *Service) handleFailedDownload(
 	}
 
 	if clientCfg.RemoveFailedDownloads {
+		// An earlier import may still need this download's files to finish
+		// its cleanup; deleting them now would lose the only copy.
+		if pending, perr := s.failedMovieCleanupPending(ctx, clientCfg.ID, item.DownloadID, movieID); perr != nil || pending {
+			td.Warn("Download kept in client", "an earlier import of this download has cleanup still pending")
+			return movieID, perr
+		}
 		if rerr := client.RemoveItem(ctx, item.DownloadID, true); rerr != nil && !errors.Is(rerr, download.ErrReadOnly) {
 			return movieID, fmt.Errorf("remove failed download %q from %q: %w", item.DownloadID, clientCfg.Name, rerr)
 		}
 	}
 	return movieID, nil
+}
+
+func (s *Service) failedMovieCleanupPending(ctx context.Context, clientID int64, downloadID string, movieID int64) (bool, error) {
+	marked, err := s.hasMetadataCacheKey(ctx, downloadCompletionCacheKey(movieDownloadPendingCachePrefix, clientID, downloadID))
+	if err != nil || marked || movieID <= 0 {
+		return marked, err
+	}
+	return importer.MovieCleanupPending(ctx, s.store, movieID)
 }
 
 // RefreshMovies refreshes TMDB/provider metadata for the given movie IDs, or all movies when empty.
@@ -3509,6 +3523,9 @@ func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 		hardlinkEnabled:                 true,
 		minimumFreeSpaceWhenImporting:   100,
 		enableCompletedDownloadHandling: out.mediaManagement.EnableCompletedDownloadHandling,
+		// Before TV had its own setting, TV imports used the shared recycle
+		// bin. Keep using it until the TV setting is saved explicitly.
+		recycleBinPath: out.recycleBinPath,
 	}
 
 	if row, err := q.GetSetting(ctx, "tv_mediamanagement"); err == nil && strings.TrimSpace(row.ValueJson) != "" {

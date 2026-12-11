@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -106,7 +107,40 @@ func SameFile(src, dst string) (bool, error) {
 // When mode is TransferModeMove and os.Rename fails with EXDEV, TransferFile copies src
 // atomically to dst and intentionally leaves src on disk with FallbackCopied=true. The caller
 // finishes the cross-device move by removing src only after verification and commit succeed.
+//
+// A placed file's directory entry is flushed before TransferFile returns, so a
+// commit receipt written afterwards never names a file a crash could lose.
 func TransferFile(ctx context.Context, src, dst string, mode TransferMode, hooks TransferHooks) (TransferResult, error) {
+	res, err := placeFile(ctx, src, dst, mode, hooks)
+	if err != nil || res.AlreadyPresent {
+		return res, err
+	}
+	if err := syncDir(filepath.Dir(dst)); err != nil {
+		return res, fmt.Errorf("flush directory of %q: %w", dst, err)
+	}
+	if res.ModeUsed == TransferModeMove && filepath.Dir(src) != filepath.Dir(dst) {
+		if err := syncDir(filepath.Dir(src)); err != nil {
+			return res, fmt.Errorf("flush directory of %q: %w", src, err)
+		}
+	}
+	return res, nil
+}
+
+// syncDir flushes a directory's entries. Windows has no directory fsync;
+// NTFS journals the rename itself.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Sync()
+}
+
+func placeFile(ctx context.Context, src, dst string, mode TransferMode, hooks TransferHooks) (TransferResult, error) {
 	if err := ctx.Err(); err != nil {
 		return TransferResult{}, err
 	}

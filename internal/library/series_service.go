@@ -32,6 +32,12 @@ var (
 	ErrEpisodeNotFound = errors.New("episode not found in library")
 	// ErrEpisodeFileNotFound is returned when a requested episode file does not exist in the library.
 	ErrEpisodeFileNotFound = errors.New("episode file not found in library")
+	// ErrEpisodeFileBusy is returned when an unfinished subtitle replacement
+	// still depends on an episode file.
+	ErrEpisodeFileBusy = errors.New("a subtitle replacement for this episode file is unfinished; retry the import before deleting it")
+	// ErrSeriesPathInUse is returned when a series would move into, onto, or
+	// around another series' directory.
+	ErrSeriesPathInUse = errors.New("series path overlaps another series")
 )
 
 // SeriesServiceOption configures a SeriesService.
@@ -546,6 +552,11 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 			return err
 		}
 
+		if filepath.Clean(path) != filepath.Clean(existingRow.Path) {
+			if err := ensureSeriesPathUnused(ctx, q, series.ID, path); err != nil {
+				return err
+			}
+		}
 		merged := mergeSeriesForUpdate(existing, series)
 		merged.Path = path
 		merged.RootFolderPath = root
@@ -1026,6 +1037,12 @@ func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, del
 			return ErrEpisodeFileNotFound
 		}
 		return fmt.Errorf("get episode file %d: %w", fileID, err)
+	}
+
+	if pending, err := importer.EpisodeFileHasPendingPromotion(ctx, s.store, efRow.SeriesID, fileID); err != nil {
+		return err
+	} else if pending {
+		return ErrEpisodeFileBusy
 	}
 
 	serRow, err := q.GetSeries(ctx, efRow.SeriesID)
@@ -2287,4 +2304,31 @@ func episodeFileFromSQLC(row sqlc.EpisodeFile) (domain.EpisodeFile, error) {
 		IndexerFlags:     domain.IndexerFlag(row.IndexerFlags),
 		MediaInfo:        mi,
 	}, nil
+}
+
+// ensureSeriesPathUnused rejects a series path that equals, contains, or lies
+// inside another series' directory, so a move or rename cannot merge two
+// series' files. Comparison ignores case to stay safe on case-insensitive
+// filesystems.
+func ensureSeriesPathUnused(ctx context.Context, q *sqlc.Queries, seriesID int64, path string) error {
+	rows, err := q.ListSeries(ctx)
+	if err != nil {
+		return fmt.Errorf("list series for path check: %w", err)
+	}
+	for _, other := range rows {
+		if other.ID == seriesID || strings.TrimSpace(other.Path) == "" {
+			continue
+		}
+		if pathsOverlap(path, other.Path) {
+			return fmt.Errorf("%w: %q and %q (%s)", ErrSeriesPathInUse, path, other.Path, other.Title)
+		}
+	}
+	return nil
+}
+
+func pathsOverlap(a, b string) bool {
+	a = strings.ToLower(filepath.Clean(a))
+	b = strings.ToLower(filepath.Clean(b))
+	sep := string(filepath.Separator)
+	return a == b || strings.HasPrefix(a, strings.TrimSuffix(b, sep)+sep) || strings.HasPrefix(b, strings.TrimSuffix(a, sep)+sep)
 }

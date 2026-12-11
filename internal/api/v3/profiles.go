@@ -1355,7 +1355,7 @@ func validateQualityDefinitionResource(existing sqlc.QualityDefinition, res Qual
 	if res.PreferredSize != nil {
 		lower := max(minLim, effectiveMin)
 		upper := maxLim
-		if res.MaxSize != nil {
+		if res.MaxSize != nil && *res.MaxSize != 0 {
 			upper = *res.MaxSize
 		}
 		if *res.PreferredSize < lower || *res.PreferredSize > upper {
@@ -1366,7 +1366,8 @@ func validateQualityDefinitionResource(existing sqlc.QualityDefinition, res Qual
 			})
 		}
 	}
-	if res.MaxSize != nil {
+	// Zero is the stored "unlimited" maximum, as in Radarr.
+	if res.MaxSize != nil && *res.MaxSize != 0 {
 		lower := max(minLim, effectiveMin)
 		if res.PreferredSize != nil && *res.PreferredSize > lower {
 			lower = *res.PreferredSize

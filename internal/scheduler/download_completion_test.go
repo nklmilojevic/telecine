@@ -224,6 +224,26 @@ func assertKeptWarning(t *testing.T, svc *scheduler.Service) {
 	t.Fatalf("queue does not say why the download was kept: %+v", svc.ListTVQueue())
 }
 
+// readdingClient reports the original item until its import is recorded
+// complete, then a re-added item under the same ID, as a client would after
+// the user re-adds the torrent between the poll and the removal.
+type readdingClient struct {
+	*mockDownloadClient
+	st       *store.Store
+	replaced download.DownloadItem
+}
+
+func (c *readdingClient) GetItems(ctx context.Context) ([]download.DownloadItem, error) {
+	var completed int
+	if err := c.st.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM episode_import_attempts WHERE completed_at IS NOT NULL`).Scan(&completed); err != nil {
+		return nil, err
+	}
+	if completed > 0 {
+		return []download.DownloadItem{c.replaced}, nil
+	}
+	return c.mockDownloadClient.GetItems(ctx)
+}
+
 // seedTVGrab records the grab that fixes which episodes a download must import.
 func seedTVGrab(t *testing.T, st *store.Store, seriesID, clientID int64, downloadID, title string, episodeIDs ...int64) {
 	t.Helper()
@@ -302,6 +322,30 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		it := item(f, "proven", &addedAt, true)
 		if res := poll(t, f, it); res.Imported != 1 || !slices.Equal(f.client.snapshotRemoved(), []string{"proven"}) {
 			t.Fatalf("poll = %+v, removed = %v; want the proven download removed", res, f.client.snapshotRemoved())
+		}
+	})
+
+	t.Run("item re-added in the client before removal", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "readded", &addedAt, true)
+		later := addedAt.Add(time.Minute)
+		replaced := it
+		replaced.AddedAt = &later
+		readding := &readdingClient{mockDownloadClient: f.client, st: f.st, replaced: replaced}
+		svc, err := scheduler.NewService(scheduler.ServiceConfig{
+			Store: f.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return readding, nil },
+			RootFolders: []string{filepath.Join(filepath.Dir(f.dlDir), "tv")}, AllowedDownloadDirs: []string{f.dlDir}, Prober: &stubSchedulerProber{},
+			ReadinessAge: 5 * time.Second, Clock: func() time.Time { return now },
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.client.setItems(it)
+		if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 {
+			t.Fatalf("poll = %+v, %v; want imported", res, err)
+		}
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("a re-added item was removed on the old item's proof: %v", removed)
 		}
 	})
 

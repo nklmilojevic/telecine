@@ -622,25 +622,23 @@ func validatePushRelease(req ReleaseResource) []ValidationFailure {
 	}
 	dlURL := strings.TrimSpace(req.DownloadURL)
 	magURL := strings.TrimSpace(req.MagnetURL)
+	// Download URLs often carry indexer API keys or passkeys; never echo them.
 	if dlURL == "" && magURL == "" {
 		failures = append(failures, ValidationFailure{
-			PropertyName:   "downloadUrl",
-			ErrorMessage:   "DownloadUrl or MagnetUrl is required",
-			AttemptedValue: req.DownloadURL,
+			PropertyName: "downloadUrl",
+			ErrorMessage: "DownloadUrl or MagnetUrl is required",
 		})
 	} else {
 		if dlURL != "" && !isMagnetURL(dlURL) && !validateHTTPURL(dlURL) {
 			failures = append(failures, ValidationFailure{
-				PropertyName:   "downloadUrl",
-				ErrorMessage:   "DownloadUrl must be a valid HTTP/HTTPS or magnet URL",
-				AttemptedValue: req.DownloadURL,
+				PropertyName: "downloadUrl",
+				ErrorMessage: "DownloadUrl must be a valid HTTP/HTTPS or magnet URL",
 			})
 		}
 		if magURL != "" && !isMagnetURL(magURL) {
 			failures = append(failures, ValidationFailure{
-				PropertyName:   "magnetUrl",
-				ErrorMessage:   "MagnetUrl must use the magnet: scheme",
-				AttemptedValue: req.MagnetURL,
+				PropertyName: "magnetUrl",
+				ErrorMessage: "MagnetUrl must use the magnet: scheme",
 			})
 		}
 	}

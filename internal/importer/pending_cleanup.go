@@ -686,6 +686,11 @@ func removeVerifiedSource(ctx context.Context, action pendingCleanupAction, leaf
 	if err := verifyFileSnapshot(destPath, destInfo); err != nil {
 		return restore(fmt.Errorf("recheck retained copy %q: %w", destPath, err))
 	}
+	// The retained copy's directory entry must survive a crash before the
+	// source, the only other copy, is deleted.
+	if err := syncDir(filepath.Dir(destPath)); err != nil {
+		return restore(fmt.Errorf("flush retained copy %q: %w", destPath, err))
+	}
 	if hooks.Remove != nil {
 		err = hooks.Remove(holdPath)
 	} else {

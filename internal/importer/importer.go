@@ -1161,7 +1161,13 @@ func (imp *Importer) commitImportTx(
 		return domain.MovieFile{}, fmt.Errorf("marshal history data: %w", err)
 	}
 
-	err = imp.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	// The journaled cleanup actions authorize disposing of the old file and
+	// the moved source, so they must survive a crash before either happens.
+	withTx := imp.store.WithTx
+	if len(pendingActions) > 0 {
+		withTx = imp.store.WithDurableTx
+	}
+	err = withTx(ctx, func(q *sqlc.Queries) error {
 		row, cerr := q.CreateMovieFile(ctx, createParams)
 		if cerr != nil {
 			return fmt.Errorf("insert movie_files row: %w", cerr)

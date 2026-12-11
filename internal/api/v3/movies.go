@@ -844,6 +844,11 @@ func (s *Server) reconcilePendingMovieMoveRecord(ctx context.Context, key string
 				slog.Int64("movie_id", rec.MovieID), slog.String("dest_staging_path", destStagingPath))
 		}
 		if stagingExists {
+			// The staged source is the only other copy. Retire it only when every
+			// file it holds is present at the destination with the same size.
+			if err := destinationHoldsStagedFiles(stagingPath, destPath); err != nil {
+				return fmt.Errorf("keep staged source %q: %w", stagingPath, err)
+			}
 			// A recovered journal value does not prove the WAL was synced. Change the row on every attempt.
 			rec.SourceCleanupAttempt++
 			if err := s.savePendingMovieMoveAtKey(ctx, key, rec); err != nil {
@@ -2381,6 +2386,11 @@ func (s *Server) deleteMovieFileAndDisk(ctx context.Context, id int64) error {
 	}
 	defer unlock()
 
+	// Finish or roll back an interrupted move first; until then the stored
+	// path may name the staged copy rather than the only remaining one.
+	if err := s.reconcilePendingMovieMoveLocked(ctx, row.MovieID); err != nil {
+		return fmt.Errorf("recover pending move before deleting movie file %d: %w", id, err)
+	}
 	// A move may have updated the file path while deletion waited for the movie lock.
 	row, err = q.GetMovieFile(ctx, id)
 	if err != nil {
@@ -3419,4 +3429,33 @@ func hasDotDotSegment(p string) bool {
 		}
 	}
 	return false
+}
+
+// destinationHoldsStagedFiles reports an error unless every regular file under
+// staged exists under dest at the same relative path with the same size.
+func destinationHoldsStagedFiles(staged, dest string) error {
+	return filepath.WalkDir(staged, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(staged, path)
+		if err != nil {
+			return err
+		}
+		src, err := d.Info()
+		if err != nil {
+			return err
+		}
+		copied, err := os.Lstat(filepath.Join(dest, rel))
+		if err != nil {
+			return fmt.Errorf("destination is missing %q: %w", rel, err)
+		}
+		if !copied.Mode().IsRegular() || copied.Size() != src.Size() {
+			return fmt.Errorf("destination copy of %q does not match the staged source", rel)
+		}
+		return nil
+	})
 }

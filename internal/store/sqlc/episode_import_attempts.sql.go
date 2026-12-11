@@ -140,6 +140,45 @@ func (q *Queries) GetEpisodeImportCommit(ctx context.Context, arg GetEpisodeImpo
 	return i, err
 }
 
+const listEpisodeImportAttemptsForDownload = `-- name: ListEpisodeImportAttemptsForDownload :many
+SELECT generation, created_at FROM episode_import_attempts
+WHERE client_id = ? AND download_id = ? AND series_id = ?
+`
+
+type ListEpisodeImportAttemptsForDownloadParams struct {
+	ClientID   int64  `json:"client_id"`
+	DownloadID string `json:"download_id"`
+	SeriesID   int64  `json:"series_id"`
+}
+
+type ListEpisodeImportAttemptsForDownloadRow struct {
+	Generation string `json:"generation"`
+	CreatedAt  string `json:"created_at"`
+}
+
+func (q *Queries) ListEpisodeImportAttemptsForDownload(ctx context.Context, arg ListEpisodeImportAttemptsForDownloadParams) ([]ListEpisodeImportAttemptsForDownloadRow, error) {
+	rows, err := q.db.QueryContext(ctx, listEpisodeImportAttemptsForDownload, arg.ClientID, arg.DownloadID, arg.SeriesID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEpisodeImportAttemptsForDownloadRow{}
+	for rows.Next() {
+		var i ListEpisodeImportAttemptsForDownloadRow
+		if err := rows.Scan(&i.Generation, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEpisodeImportCommits = `-- name: ListEpisodeImportCommits :many
 SELECT attempt_id, source_path, episode_file_id, video_json FROM episode_import_commits WHERE attempt_id = ? ORDER BY source_path
 `

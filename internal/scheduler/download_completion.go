@@ -93,6 +93,47 @@ func (k downloadCompletionKey) episodeDownload(clientTitle string) importer.Epis
 	return importer.EpisodeDownloadKey{ClientID: k.clientID, DownloadID: k.downloadID, Generation: k.itemTimestamp, SeriesID: k.mediaID, ClientTitle: clientTitle}
 }
 
+// currentGrabHistory drops grabs that belong to an earlier client generation
+// of a reused download ID. An earlier generation's import attempt is created
+// after its own grab, so any grab older than that attempt is not approval for
+// the item the client reports now.
+func (s *Service) currentGrabHistory(ctx context.Context, key downloadCompletionKey, history []historyRecord) ([]historyRecord, error) {
+	if key.mediaType != domain.MediaTypeSeries || key.itemTimestamp.IsZero() {
+		return history, nil
+	}
+	rows, err := s.store.ReadQueries().ListEpisodeImportAttemptsForDownload(ctx, sqlc.ListEpisodeImportAttemptsForDownloadParams{
+		ClientID: key.clientID, DownloadID: strings.ToUpper(strings.TrimSpace(key.downloadID)), SeriesID: key.mediaID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list import attempts for %q: %w", key.downloadID, err)
+	}
+	current := key.itemTimestamp.UTC().Format(time.RFC3339Nano)
+	var staleBefore time.Time
+	for _, row := range rows {
+		if row.Generation == current {
+			continue
+		}
+		created, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+		if err != nil {
+			return nil, fmt.Errorf("decode import attempt time for %q: %w", key.downloadID, err)
+		}
+		if created.After(staleBefore) {
+			staleBefore = created
+		}
+	}
+	if staleBefore.IsZero() {
+		return history, nil
+	}
+	out := make([]historyRecord, 0, len(history))
+	for _, hr := range history {
+		if hr.EventType == domain.HistoryEventGrabbed && !hr.Date.After(staleBefore) {
+			continue
+		}
+		out = append(out, hr)
+	}
+	return out, nil
+}
+
 // releaseName is the grabbed release title when history has one, else the client's title.
 func (k downloadCompletionKey) releaseName(title string, history []historyRecord) string {
 	for _, hr := range history {
@@ -352,6 +393,25 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 	return nil
 }
 
+func sameLiveItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) error {
+	items, err := client.GetItems(ctx)
+	if err != nil {
+		return fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
+	}
+	for _, live := range items {
+		if !strings.EqualFold(strings.TrimSpace(live.DownloadID), strings.TrimSpace(proven.DownloadID)) {
+			continue
+		}
+		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||
+			!downloadItemTimestamp(cfg.Kind, live).Equal(downloadItemTimestamp(cfg.Kind, proven)) ||
+			live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
+			return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+}
+
 // removeCompletedItem is the only place completed downloads are removed. TV
 // removal goes through removeProven, which re-proves the import and calls
 // remove while still holding the series lock; a recorded completion alone
@@ -365,6 +425,14 @@ func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, cli
 	}
 	remove := func(ctx context.Context) error { return client.RemoveItem(ctx, item.DownloadID, true) }
 	if d.key.mediaType == domain.MediaTypeSeries {
+		// The client deletes by ID. Ask it again, inside the proof, that the ID
+		// still names the item that was proven; a re-added item reuses the ID.
+		remove = func(ctx context.Context) error {
+			if err := sameLiveItem(ctx, client, cfg, item); err != nil {
+				return err
+			}
+			return client.RemoveItem(ctx, item.DownloadID, true)
+		}
 		if removeProven == nil {
 			return importer.ErrEpisodeDownloadUnproven
 		}
