@@ -1917,3 +1917,99 @@ func TestMovieUpgradeRemovesSubtitlesOnlyOfAReplacedFileWithAnotherName(t *testi
 		})
 	}
 }
+
+func TestRecycledUpgradeReportsTheReplacedLibraryPath(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	for _, samePath := range []bool{false, true} {
+		env := setupTestEnv(t)
+		oldTime := env.now.Add(-time.Minute)
+		bin := filepath.Join(t.TempDir(), "recycle")
+		imp := newTestImporter(env, func(cfg *importer.Config) { cfg.RecycleBinPath = bin })
+		first := filepath.Join(env.downloadDir, "A", "Arrival.2016.720p.WEB-DL.x264-OLD.mkv")
+		generateTestVideo(t, first, 2, oldTime)
+		resOld, err := imp.ImportDownload(ctx, importer.ImportRequest{
+			DownloadID: "dl-old", Title: "Arrival.2016.720p.WEB-DL.x264-OLD",
+			SourcePath: filepath.Dir(first), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		title := "Arrival.2016.1080p.WEB-DL.x264-NEW"
+		if samePath {
+			title = "Arrival.2016.720p.WEB-DL.x264-NEW"
+		}
+		next := filepath.Join(env.downloadDir, "B", title+".mkv")
+		generateTestVideo(t, next, 3, oldTime)
+		res, err := imp.ImportDownload(ctx, importer.ImportRequest{
+			DownloadID: "dl-new", Title: title,
+			SourcePath: filepath.Dir(next), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (res.DestinationPath == resOld.DestinationPath) != samePath {
+			t.Fatalf("test setup: %q then %q", resOld.DestinationPath, res.DestinationPath)
+		}
+		if len(res.ReplacedFiles) != 1 || res.ReplacedFiles[0] != resOld.DestinationPath {
+			t.Fatalf("same path %v: ReplacedFiles = %v, want the old library path %q", samePath, res.ReplacedFiles, resOld.DestinationPath)
+		}
+		if len(res.RecycledFiles) != 1 || !strings.HasPrefix(res.RecycledFiles[0], bin+string(filepath.Separator)) {
+			t.Fatalf("same path %v: RecycledFiles = %v, want one entry in %q", samePath, res.RecycledFiles, bin)
+		}
+	}
+}
+
+func TestKeptFilesAreReportedEvenWhenAnotherRemovalIsRetried(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	oldTime := env.now.Add(-time.Minute)
+	plain := newTestImporter(env, func(cfg *importer.Config) { cfg.RecycleBinPath = "" })
+	first := filepath.Join(env.downloadDir, "A", "Arrival.2016.720p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, first, 2, oldTime)
+	resOld, err := plain.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-old", Title: "Arrival.2016.720p.WEB-DL.x264-OLD",
+		SourcePath: filepath.Dir(first), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := strings.TrimSuffix(resOld.DestinationPath, filepath.Ext(resOld.DestinationPath)) + ".en.srt"
+	if err := os.WriteFile(sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nhi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("injected subtitle removal failure")
+	imp := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.RecycleBinPath = ""
+		cfg.FS = hookfs.New(func(op, from, _ string) error {
+			switch {
+			case op == "rename" && filepath.Base(from) == filepath.Base(resOld.DestinationPath):
+				// The old video changes just before it is held: it is kept.
+				return os.WriteFile(from, []byte("edited meanwhile"), 0o644)
+			case op == "remove" && filepath.Base(from) == filepath.Base(sub):
+				return failed
+			}
+			return nil
+		})
+	})
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, next, 3, oldTime)
+	res, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-new", Title: "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		SourcePath: filepath.Dir(next), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if !errors.Is(err, failed) {
+		t.Fatalf("import = %v, want the retried removal's error", err)
+	}
+	if len(res.Kept) != 1 {
+		t.Fatalf("kept = %+v, want the edited old video", res.Kept)
+	}
+	warned := false
+	for _, m := range res.TrackedDownload.StatusMessages {
+		warned = warned || m.Title == "File kept"
+	}
+	if !warned {
+		t.Fatalf("status messages %+v do not report the kept file", res.TrackedDownload.StatusMessages)
+	}
+}
