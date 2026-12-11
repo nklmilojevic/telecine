@@ -3,6 +3,7 @@ package faultfs_test
 import (
 	"errors"
 	"io/fs"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -216,5 +217,104 @@ func TestFailAtCrashesAtTheChosenStepAndAfter(t *testing.T) {
 	entries, err := f.ReadDir("/d")
 	if err != nil || len(entries) != 1 || entries[0].Name() != ".keep" {
 		t.Fatalf("readdir = %v %v", entries, err)
+	}
+}
+
+func TestARootMountCoversEveryPath(t *testing.T) {
+	f := faultfs.New("/")
+	f.WriteFile("/a/x", []byte("x"))
+	root, _ := f.Lstat("/")
+	file, _ := f.Lstat("/a/x")
+	dev := func(id string) string { return strings.SplitN(id, ":", 2)[0] }
+	if dev(f.SysID(root)) != dev(f.SysID(file)) {
+		t.Fatalf("/ is device %s but /a/x is device %s", f.SysID(root), f.SysID(file))
+	}
+}
+
+func TestOpenHandlesReadTheInodesCurrentData(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	w, err := f.CreateExcl("/d/f", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("ab")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.Open("/d/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("cd")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 8)
+	n, _ := r.Read(got)
+	if string(got[:n]) != "abcd" {
+		t.Fatalf("read %q through a handle opened before the append", got[:n])
+	}
+}
+
+func TestRenamingADirectoryOntoItselfReportsExist(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/x", []byte("x"))
+	if err := f.RenameNoReplace("/a", "/a"); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("rename onto itself = %v", err)
+	}
+}
+
+func TestADurableRemovalKeepsTheMovesThatEmptiedTheDirectory(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/x", []byte("x"))
+	f.WriteFile("/b/.keep", nil)
+	if err := f.RenameNoReplace("/a/x", "/b/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Remove("/a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	if !has(f, "/b/x") {
+		t.Fatalf("file lost: %v", f.Tree())
+	}
+}
+
+func TestCloseRefusesCrashedAndPreRestartHandles(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/f", []byte("x"))
+	a, err := f.Open("/d/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.Open("/d/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.FailAt(1)
+	_ = f.Step()
+	if err := a.Close(); err == nil {
+		t.Fatal("closed a handle on a crashed FS")
+	}
+	f.Crash()
+	if err := b.Close(); err == nil {
+		t.Fatal("closed a handle from before the restart")
+	}
+}
+
+func TestWriteFileStaysDurableOverAPendingCreation(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	w, err := f.CreateExcl("/d/f", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	f.WriteFile("/d/f", []byte("fixture"))
+	f.Crash()
+	if data, err := f.ReadFile("/d/f"); err != nil || string(data) != "fixture" {
+		t.Fatalf("fixture after crash = %q, %v", data, err)
 	}
 }

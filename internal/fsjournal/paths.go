@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	// TempFileSuffix marks in-progress copies. Recover deletes every such
-	// file under the roots it is given.
+	// TempFileSuffix marks in-progress copies by name only; the suffix does
+	// not prove the journal made a file. Startup recovery still sweeps every
+	// such file under the configured roots, as the importer's cleanup did.
 	TempFileSuffix = ".telecine.tmp"
 	// HoldDirPrefix names the private directories a file is moved into
 	// before it is verified and removed. Scanners must skip them.
@@ -42,7 +43,8 @@ func holdPathFor(groupID string, seq int64, path string) string {
 	return filepath.Join(filepath.Dir(path), HoldDirPrefix+hex.EncodeToString(sum[:holdDigestBytes]), filepath.Base(path))
 }
 
-// IsHoldDir reports whether name is a hold directory created by the journal.
+// IsHoldDir reports whether name matches the journal's hold-directory naming
+// convention. A match does not establish that the journal owns it.
 func IsHoldDir(name string) bool {
 	digest, ok := strings.CutPrefix(name, HoldDirPrefix)
 	if !ok || len(digest) != hex.EncodedLen(holdDigestBytes) || digest != strings.ToLower(digest) {

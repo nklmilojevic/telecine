@@ -5,7 +5,6 @@
 package faultfs
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -50,6 +49,20 @@ type change struct {
 // either makes the whole rename durable, as a journaling filesystem does.
 type record struct {
 	changes []change
+}
+
+// touched lists the directories a record depends on: those whose entries it
+// changed and any directory it unlinked, since removing a directory depends
+// on whatever emptied it.
+func (r *record) touched() []*node {
+	var out []*node
+	for _, c := range r.changes {
+		out = append(out, c.dir)
+		if c.prev != nil && c.prev.dir {
+			out = append(out, c.prev)
+		}
+	}
+	return out
 }
 
 // FS is the faulting in-memory filesystem. The zero value is not usable;
@@ -106,7 +119,7 @@ func (f *FS) tick() time.Time {
 func (f *FS) deviceOf(path string) int {
 	dev, best := 0, -1
 	for i, m := range f.mounts {
-		if (path == m || strings.HasPrefix(path, m+"/")) && len(m) > best {
+		if (m == "/" || path == m || strings.HasPrefix(path, m+"/")) && len(m) > best {
 			dev, best = i+1, len(m)
 		}
 	}
@@ -280,7 +293,7 @@ func (f *FS) Open(name string) (fsjournal.File, error) {
 	if n.dir {
 		return nil, pathErr("open", name, syscall.EISDIR)
 	}
-	return &file{fs: f, n: n, gen: f.gen, name: filepath.Base(name), r: bytes.NewReader(slices.Clone(n.data))}, nil
+	return &file{fs: f, n: n, gen: f.gen, name: filepath.Base(name), read: true}, nil
 }
 
 func (f *FS) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
@@ -365,7 +378,7 @@ func (f *FS) RenameNoReplace(oldpath, newpath string) error {
 	if oldParent == nil {
 		return pathErr("rename", oldpath, syscall.EBUSY)
 	}
-	if n.dir && strings.HasPrefix(filepath.Clean(newpath)+"/", filepath.Clean(oldpath)+"/") {
+	if n.dir && strings.HasPrefix(filepath.Clean(newpath), filepath.Clean(oldpath)+"/") {
 		return pathErr("rename", newpath, syscall.EINVAL)
 	}
 	newParent, newBase, cur, err := f.lookup("rename", newpath)
@@ -444,15 +457,16 @@ func (f *FS) SyncDir(name string) error {
 	durable := make(map[*record]bool)
 	for i := len(f.pending) - 1; i >= 0; i-- {
 		r := f.pending[i]
-		for _, c := range r.changes {
-			if dirs[c.dir] {
+		touched := r.touched()
+		for _, d := range touched {
+			if dirs[d] {
 				durable[r] = true
 				break
 			}
 		}
 		if durable[r] {
-			for _, c := range r.changes {
-				dirs[c.dir] = true
+			for _, d := range touched {
+				dirs[d] = true
 			}
 		}
 	}
@@ -504,7 +518,8 @@ type file struct {
 	n      *node
 	gen    int
 	name   string
-	r      *bytes.Reader
+	read   bool
+	off    int
 	write  bool
 	closed bool
 }
@@ -527,10 +542,15 @@ func (h *file) Read(p []byte) (int, error) {
 	if err := h.usable("read"); err != nil {
 		return 0, err
 	}
-	if h.r == nil {
+	if !h.read {
 		return 0, pathErr("read", h.name, syscall.EBADF)
 	}
-	return h.r.Read(p)
+	if h.off >= len(h.n.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, h.n.data[h.off:])
+	h.off += n
+	return n, nil
 }
 
 func (h *file) Write(p []byte) (int, error) {
@@ -576,8 +596,8 @@ func (h *file) Sync() error {
 func (h *file) Close() error {
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()
-	if h.closed {
-		return pathErr("close", h.name, fs.ErrClosed)
+	if err := h.usable("close"); err != nil {
+		return err
 	}
 	h.closed = true
 	return nil
@@ -604,7 +624,12 @@ func (f *FS) WriteFile(path string, data []byte) {
 	n := f.newNode(false, 0o644, path)
 	n.data = slices.Clone(data)
 	n.durableData = slices.Clone(data)
-	dir.entries[parts[len(parts)-1]] = n
+	name := parts[len(parts)-1]
+	dir.entries[name] = n
+	// A fixture write is durable: no pending change may undo this entry.
+	for _, r := range f.pending {
+		r.changes = slices.DeleteFunc(r.changes, func(c change) bool { return c.dir == dir && c.name == name })
+	}
 }
 
 // ReadFile returns the contents of path.
