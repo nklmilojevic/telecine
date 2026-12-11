@@ -77,6 +77,7 @@ func TestTVMovePackRecoversEarlierEpisodeSidecarWhenRetryImportsOnlySecondEpisod
 	st := openTestStore(t, tmp)
 	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
 	dlRow := seedMockDownloadClientRow(t, st, "nzbget-move")
+	seedTVGrab(t, st, seriesRow.ID, dlRow.ID, "TV-MOVE-PACK-1", "Severance.S01.1080p.WEB-DL.x264-MOVEPACK", epRows[0].ID, epRows[1].ID)
 	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
 		t.Fatalf("enable remove_completed_downloads: %v", err)
 	}
@@ -382,8 +383,9 @@ func TestTVSidecarRetryWithSampleVideoAndUnnumberedSubtitleAcrossRestart(t *test
 	}
 
 	st := openTestStore(t, tmp)
-	_, seriesRow, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
 	dlRow := seedMockDownloadClientRow(t, st, "qbit-sample")
+	seedTVGrab(t, st, seriesRow.ID, dlRow.ID, "TV-SAMPLE-SUB-1", "Severance.S01E01.1080p.WEB-DL.x264-GRP", epRows[0].ID)
 	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
 		t.Fatal(err)
 	}

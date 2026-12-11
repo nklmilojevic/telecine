@@ -163,6 +163,7 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 	st := openTestStore(t, tmp)
 	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
 	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+	seedTVGrab(t, st, seriesRow.ID, dlRow.ID, "TV-SUB-FAIL-1", "Severance.S01E01.1080p.WEB-DL.x264-SUBFAIL", epRows[0].ID)
 	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
 		t.Fatalf("enable remove_completed_downloads: %v", err)
 	}

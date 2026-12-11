@@ -40,8 +40,6 @@ func TestCompletedPackRequiresProofEvenWhenCachedAsImported(t *testing.T) {
 		Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, AddedAt: &addedAt,
 	}
 	client.setItems(item)
-	// The grab fixes the targets, so the title change below must still be caught.
-	seedTVGrab(t, st, episodes[0].SeriesID, clientRow.ID, item.DownloadID, episodeTitle, episodes[0].ID)
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
 		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
 		RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
@@ -304,6 +302,20 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		poll(t, f, it)
 		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
 			t.Fatalf("a new generation was removed on the old attempt's proof: %v", removed)
+		}
+	})
+
+	t.Run("changed client title needs its own proof", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "renamed", &addedAt, false)
+		if res := poll(t, f, it); res.Imported != 1 {
+			t.Fatalf("first poll = %+v; want imported while seeding", res)
+		}
+		// Same ID, generation and grab; the client now reports a different release.
+		it.Title, it.CanBeRemoved = "Severance.S01.1080p.WEB-DL", true
+		poll(t, f, it)
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("download removed after its client title changed: %v", removed)
 		}
 	})
 

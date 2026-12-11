@@ -36,6 +36,7 @@ func TestPartialSeasonPackImportDoesNotMarkDownloadCompleteOrDeleteClientItem(t 
 	st := openTestStore(t, tmp)
 	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
 	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+	seedTVGrab(t, st, seriesRow.ID, dlRow.ID, "TV-PACK-PARTIAL-1", "Severance.S01.1080p.BluRay-PACK", epRows[0].ID, epRows[1].ID)
 	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
 		t.Fatalf("enable remove_completed_downloads: %v", err)
 	}
