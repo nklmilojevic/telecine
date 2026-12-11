@@ -536,9 +536,6 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 		}
 		plan.Targets = episodeTargetsGrabbed
-		if plan.Inventory, err = sourceVideoInventory(resolvedSource); err != nil {
-			return result, err
-		}
 		if len(plan.EpisodeIDs) == 0 {
 			plan.EpisodeIDs = episodeIDsForImport(expectedEpisodesForDownload(series, episodes, matchReq))
 			plan.Targets = episodeTargetsRelease

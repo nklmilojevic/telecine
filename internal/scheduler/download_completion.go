@@ -374,25 +374,6 @@ func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, cli
 	return nil
 }
 
-// keepObservedImport keeps a TV item without a stable generation imported
-// while the queue observes the same completed item, so it is not re-imported
-// every poll. td still holds the observation from the import; any change to
-// the title, folder, size or raw added time means a different payload. It is
-// display state only: it never becomes downloadComplete.
-func (d *downloadCompletionDecision) keepObservedImport(td domain.TrackedDownload, item download.DownloadItem) {
-	if d.key.mediaType != domain.MediaTypeSeries || !d.key.itemTimestamp.IsZero() || d.state.imported() ||
-		td.State != domain.TrackedDownloadStateImported || item.Status != download.ItemStatusCompleted {
-		return
-	}
-	if td.Title != item.Title || td.OutputPath != item.OutputPath || (item.TotalSize > 0 && td.Size != item.TotalSize) {
-		return
-	}
-	if item.AddedAt != nil && !item.AddedAt.IsZero() && !td.AddedAt.Equal(item.AddedAt.UTC()) {
-		return
-	}
-	d.state = downloadImportedWithoutProof
-}
-
 func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload, now time.Time) {
 	if d.state.imported() {
 		fastForwardTrackedState(td, domain.TrackedDownloadStateImported, now)
@@ -405,7 +386,6 @@ func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload,
 }
 
 func syncTrackedDownloadForRefresh(td *domain.TrackedDownload, item download.DownloadItem, history []domain.HistoryEvent, completion downloadCompletionDecision, now time.Time) {
-	completion.keepObservedImport(*td, item)
 	completion.reconcileTracked(td, now)
 	if completion.state.imported() {
 		return

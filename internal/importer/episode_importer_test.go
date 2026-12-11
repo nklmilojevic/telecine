@@ -1358,7 +1358,8 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A different video at a recorded source path is not the one imported.
+	// Different bytes at a recorded source path are not the video imported,
+	// even with the same size, file and modification time.
 	sourceBytes, err := os.ReadFile(ep3Src)
 	if err != nil {
 		t.Fatal(err)
@@ -1367,19 +1368,20 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(ep3Src); err != nil {
-		t.Fatal(err)
+	tampered := slices.Clone(sourceBytes)
+	tampered[len(tampered)-1] ^= 0xff
+	rewrite := func(data []byte) {
+		t.Helper()
+		if err := os.WriteFile(ep3Src, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(ep3Src, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(ep3Src, sourceBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(ep3Src, info.ModTime(), info.ModTime().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	expectKept(source, importer.ErrEpisodeDownloadUnproven, "a source video replaced at its recorded path")
-	if err := os.Chtimes(ep3Src, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
+	rewrite(tampered)
+	expectKept(source, importer.ErrEpisodeDownloadUnproven, "a source video rewritten in place")
+	rewrite(sourceBytes)
 
 	if err := os.WriteFile(ep3File.Path, append(slices.Clone(original), 0), 0o644); err != nil {
 		t.Fatal(err)

@@ -18,14 +18,14 @@ import (
 
 // The importer records observations, not permission to remove client data.
 type episodeImportPlan struct {
-	SourceRoot  string                     `json:"sourceRoot"`
-	Targets     episodeTargets             `json:"targets,omitempty"`
-	ClientTitle string                     `json:"clientTitle,omitempty"`
-	Inventory   map[string]sourceVideoStat `json:"inventory,omitempty"` // Every video under SourceRoot when planned.
-	EpisodeIDs  []int64                    `json:"episodeIds"`
-	Videos      map[string][]int64         `json:"videos"`
-	Sidecars    []string                   `json:"sidecars"`
-	Unmatched   []string                   `json:"unmatched"`
+	SourceRoot  string                  `json:"sourceRoot"`
+	Targets     episodeTargets          `json:"targets,omitempty"`
+	ClientTitle string                  `json:"clientTitle,omitempty"`
+	Inventory   map[string]fileIdentity `json:"inventory,omitempty"` // Every video under SourceRoot, with its content, when first planned.
+	EpisodeIDs  []int64                 `json:"episodeIds"`
+	Videos      map[string][]int64      `json:"videos"`
+	Sidecars    []string                `json:"sidecars"`
+	Unmatched   []string                `json:"unmatched"`
 }
 
 // episodeTargets records where a plan's EpisodeIDs came from. Only the grab's
@@ -75,11 +75,23 @@ func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpis
 	if req.DownloadGeneration.IsZero() || req.DownloadClientID <= 0 || downloadID == "" || len(plan.Videos) == 0 {
 		return 0, nil
 	}
+	generation := req.DownloadGeneration.UTC().Format(time.RFC3339Nano)
+	// Hash the download's videos once, for the first plan of this generation;
+	// a retry reuses the frozen plan and its inventory.
+	_, err := imp.store.ReadQueries().GetEpisodeImportAttempt(ctx, sqlc.GetEpisodeImportAttemptParams{
+		ClientID: req.DownloadClientID, DownloadID: downloadID, Generation: generation, SeriesID: req.Series.ID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		if plan.Inventory, err = recordSourceInventory(ctx, plan.SourceRoot); err != nil {
+			return 0, err
+		}
+	} else if err != nil {
+		return 0, err
+	}
 	payload, err := json.Marshal(plan)
 	if err != nil {
 		return 0, fmt.Errorf("encode episode import plan: %w", err)
 	}
-	generation := req.DownloadGeneration.UTC().Format(time.RFC3339Nano)
 	var attemptID int64
 	err = imp.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
 		row, err := q.CreateEpisodeImportAttempt(ctx, sqlc.CreateEpisodeImportAttemptParams{

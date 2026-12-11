@@ -354,6 +354,16 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 			t.Fatalf("download removed after its library video was deleted: %v", removed)
 		}
 		assertKeptWarning(t, f.svc)
+		// Once removal is no longer attempted, the old reason is cleared.
+		it.CanBeRemoved = false
+		poll(t, f, it)
+		for _, q := range f.svc.ListTVQueue() {
+			for _, msg := range q.StatusMessages {
+				if msg.Title == "Download kept in client" {
+					t.Fatalf("stale removal warning stayed on the queue: %+v", q)
+				}
+			}
+		}
 	})
 
 	t.Run("client moved the download before removal", func(t *testing.T) {
@@ -407,25 +417,21 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		}
 	})
 
-	t.Run("no stable generation stays imported and kept", func(t *testing.T) {
+	t.Run("no stable generation is never removed", func(t *testing.T) {
 		f := setup(t)
 		it := item(f, "ambiguous", nil, true)
+		// Without a generation nothing can tell our own move from a new payload
+		// under the same ID, so every poll re-checks the import; it is idempotent.
 		for i := range 2 {
 			if res := poll(t, f, it); res.Blocked != 0 {
 				t.Fatalf("poll %d = %+v; want no blocks", i, res)
 			}
 		}
-		if removed, marked := f.client.snapshotRemoved(), f.client.snapshotMarked(); len(removed) != 0 || len(marked) != 1 {
-			t.Fatalf("removed = %v, marked = %v; want kept and marked once", removed, marked)
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("download without a stable generation was removed: %v", removed)
 		}
 		if queue := f.svc.ListTVQueue(); len(queue) != 1 || queue[0].State != domain.TrackedDownloadStateImported {
 			t.Fatalf("queue = %+v; want one imported item", queue)
-		}
-		// A different payload under the same ID is examined again, not carried as imported.
-		it.Title = "Severance.S01E01.REPACK.1080p.WEB-DL"
-		poll(t, f, it)
-		if marked := f.client.snapshotMarked(); len(marked) != 2 {
-			t.Fatalf("replacement under the same ID was not examined: marked = %v", marked)
 		}
 	})
 }

@@ -1390,6 +1390,24 @@ func (s *Service) evaluateAndGrabTVReleases(
 	return grabbed, newlyGrabbed, errors.Join(grabErrs...)
 }
 
+const keptInClientTitle = "Download kept in client"
+
+// clearKeptInClient drops the previous pass's removal warning, which an
+// imported item keeps because its status is not reset when the poll skips the
+// import.
+func clearKeptInClient(td *domain.TrackedDownload) {
+	kept := td.StatusMessages[:0:0]
+	for _, msg := range td.StatusMessages {
+		if msg.Title != keptInClientTitle {
+			kept = append(kept, msg)
+		}
+	}
+	td.StatusMessages = kept
+	if len(kept) == 0 && td.Status == domain.TrackedDownloadStatusWarning {
+		td.Status = domain.TrackedDownloadStatusOk
+	}
+}
+
 func (s *Service) processPolledTVItem(
 	ctx context.Context,
 	client download.Client,
@@ -1430,12 +1448,12 @@ func (s *Service) processPolledTVItem(
 		return imp.RemoveProvenEpisodeDownload(ctx, completionKey.episodeDownload(item.Title), s.resolveTVSeriesDir(ctx, series, settings.tvNaming), source, remove)
 	}
 	keepUnproven := func(td *domain.TrackedDownload, completion downloadCompletionDecision) {
+		clearKeptInClient(td)
 		if err := completion.removeCompletedItem(ctx, client, entry.cfg, item, removeProven); err != nil {
-			td.Warn("Download kept in client", err.Error())
+			td.Warn(keptInClientTitle, err.Error())
 		}
 	}
 	completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
-	completion.keepObservedImport(td, item)
 	completion.reconcileTracked(&td, now)
 	if merr != nil || completion.state.imported() {
 		if merr != nil {

@@ -116,11 +116,19 @@ func (imp *Importer) RemoveProvenEpisodeDownload(ctx context.Context, key Episod
 	if err != nil {
 		return err
 	}
-	for path, stat := range current {
-		// Recorded videos may be gone after a move; any other video is one
-		// the import never saw.
-		if recorded, ok := plan.Inventory[path]; !ok || recorded != stat {
-			return fmt.Errorf("%w: %q was added or replaced after the import", ErrEpisodeDownloadUnproven, path)
+	for path, info := range current {
+		// Recorded videos may be gone after a move; any other video, or
+		// different bytes at a recorded path, is not what the import saw.
+		recorded, ok := plan.Inventory[path]
+		if !ok {
+			return fmt.Errorf("%w: %q was added after the import", ErrEpisodeDownloadUnproven, path)
+		}
+		same, err := recorded.matchesFile(ctx, path, info)
+		if err != nil {
+			return fmt.Errorf("verify download video %q: %w", path, err)
+		}
+		if !same {
+			return fmt.Errorf("%w: %q changed after the import", ErrEpisodeDownloadUnproven, path)
 		}
 	}
 	return remove(ctx)
@@ -204,17 +212,9 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 	return nil
 }
 
-// sourceVideoStat identifies a download-side video without hashing it. A
-// replacement at the same path gets a new file ID or modification time.
-type sourceVideoStat struct {
-	Size        int64  `json:"size"`
-	ModTimeUnix int64  `json:"modTimeUnix"`
-	SysID       string `json:"sysId,omitempty"`
-}
-
 // sourceVideoInventory lists every video file under root, which may itself be a file.
-func sourceVideoInventory(root string) (map[string]sourceVideoStat, error) {
-	videos := make(map[string]sourceVideoStat)
+func sourceVideoInventory(root string) (map[string]os.FileInfo, error) {
+	videos := make(map[string]os.FileInfo)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -232,13 +232,28 @@ func sourceVideoInventory(root string) (map[string]sourceVideoStat, error) {
 		if err != nil {
 			return err
 		}
-		videos[filepath.Clean(path)] = sourceVideoStat{
-			Size: info.Size(), ModTimeUnix: info.ModTime().UTC().UnixNano(), SysID: statPathSysID(path, info),
-		}
+		videos[filepath.Clean(path)] = info
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list videos in %q: %w", root, err)
 	}
 	return videos, nil
+}
+
+// recordSourceInventory identifies every video under root by content.
+func recordSourceInventory(ctx context.Context, root string) (map[string]fileIdentity, error) {
+	videos, err := sourceVideoInventory(root)
+	if err != nil {
+		return nil, err
+	}
+	inventory := make(map[string]fileIdentity, len(videos))
+	for path, info := range videos {
+		id, err := captureFileIdentityFromSnapshot(ctx, path, info)
+		if err != nil {
+			return nil, err
+		}
+		inventory[path] = id
+	}
+	return inventory, nil
 }

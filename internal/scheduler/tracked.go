@@ -556,6 +556,21 @@ type trackedChangeSnapshot struct {
 	sizeLeft           int64
 	clientStatus       string
 	clientStatusDetail string
+	status             domain.TrackedDownloadStatus
+	messages           string
+}
+
+func statusMessagesKey(msgs []domain.TrackedDownloadStatusMessage) string {
+	var b strings.Builder
+	for _, m := range msgs {
+		b.WriteString(m.Title)
+		for _, line := range m.Messages {
+			b.WriteByte(0)
+			b.WriteString(line)
+		}
+		b.WriteByte(1)
+	}
+	return b.String()
 }
 
 func snapshotTrackedChange(td domain.TrackedDownload) trackedChangeSnapshot {
@@ -565,6 +580,8 @@ func snapshotTrackedChange(td domain.TrackedDownload) trackedChangeSnapshot {
 		sizeLeft:           td.SizeLeft,
 		clientStatus:       td.ClientStatus,
 		clientStatusDetail: td.ClientStatusDetail,
+		status:             td.Status,
+		messages:           statusMessagesKey(td.StatusMessages),
 	}
 }
 
@@ -573,5 +590,7 @@ func (prev trackedChangeSnapshot) changed(td domain.TrackedDownload) bool {
 		prev.size != td.Size ||
 		prev.sizeLeft != td.SizeLeft ||
 		prev.clientStatus != td.ClientStatus ||
-		prev.clientStatusDetail != td.ClientStatusDetail
+		prev.clientStatusDetail != td.ClientStatusDetail ||
+		prev.status != td.Status ||
+		prev.messages != statusMessagesKey(td.StatusMessages)
 }
