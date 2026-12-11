@@ -225,6 +225,9 @@ func TestClientRemovalNeedsAProvenImportOfTheSameGeneration(t *testing.T) {
 	attempt := l.insert(`INSERT INTO episode_import_attempts (client_id, download_id, generation, series_id, plan_json, created_at, completed_at) VALUES (7, 'PACK', ?, ?, ?, '', '')`,
 		gen.Format(time.RFC3339Nano), l.series, fmt.Sprintf(`{"videos":{%q:[1]}}`, src))
 	l.insert(`INSERT INTO episode_import_commits (attempt_id, source_path, episode_file_id, video_json) VALUES (?, ?, ?, '{}')`, attempt, src, epFile)
+	replaced := l.insert(`INSERT INTO episode_import_attempts (client_id, download_id, generation, series_id, plan_json, created_at, completed_at) VALUES (7, 'REPLACED', ?, ?, ?, '', '')`,
+		gen.Format(time.RFC3339Nano), l.series, `{"videos":{"/downloads/old/a.mkv":[1]}}`)
+	l.insert(`INSERT INTO episode_import_commits (attempt_id, source_path, episode_file_id, video_json) VALUES (?, '/downloads/old/a.mkv', 999, '{}')`, replaced)
 	l.insert(`INSERT INTO episode_import_attempts (client_id, download_id, generation, series_id, plan_json, created_at, completed_at) VALUES (7, 'PARTIAL', ?, ?, ?, '', '')`,
 		gen.Format(time.RFC3339Nano), l.series, `{"videos":{"/downloads/partial/a.mkv":[1],"/downloads/partial/b.mkv":[2]}}`)
 
@@ -233,6 +236,7 @@ func TestClientRemovalNeedsAProvenImportOfTheSameGeneration(t *testing.T) {
 		{ClientID: 7, DownloadID: "MOVIE", Generation: gen.Add(time.Hour)},
 		{ClientID: 8, DownloadID: "MOVIE", Generation: gen},
 		{ClientID: 7, DownloadID: "PACK", Generation: gen},
+		{ClientID: 7, DownloadID: "REPLACED", Generation: gen},
 		{ClientID: 7, DownloadID: "PARTIAL", Generation: gen},
 		{ClientID: 7, DownloadID: "UNKNOWN"},
 	}})

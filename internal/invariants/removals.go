@@ -13,9 +13,11 @@ import (
 
 const movieCompletePrefix = "movie:download_import_complete:"
 
-// checkRemovals reports I3 for removals with no proof of a complete import of
+// CheckRemovals reports I3 for removals with no proof of a complete import of
 // the same client generation, and I6 for removals of an unknown generation.
-func checkRemovals(ctx context.Context, db *sql.DB, removals []ClientRemoval) ([]Violation, error) {
+// A proof can be overwritten later (a reused download id replaces the movie
+// completion marker), so the most precise use is at the moment of removal.
+func CheckRemovals(ctx context.Context, db *sql.DB, removals []ClientRemoval) ([]Violation, error) {
 	var out []Violation
 	for _, r := range removals {
 		id := strings.ToUpper(strings.TrimSpace(r.DownloadID))
@@ -47,7 +49,8 @@ func sameGeneration(recorded string, gen time.Time) bool {
 	return err == nil && t.Equal(gen)
 }
 
-// movieRemovalProven: a completion marker for this generation and a catalogued file for its movie.
+// movieRemovalProven: a completion marker for this generation. Later changes
+// to the movie's files do not retract a proof that held at removal time.
 func movieRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID string, gen time.Time) (bool, error) {
 	var raw string
 	err := db.QueryRowContext(ctx, `SELECT payload_json FROM metadata_cache WHERE cache_key = ?`,
@@ -64,18 +67,12 @@ func movieRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloa
 	}
 	// An undecodable marker proves nothing.
 	decoded := json.Unmarshal([]byte(raw), &marker) == nil
-	if !decoded || !sameGeneration(marker.ItemTimestamp, gen) {
-		return false, nil
-	}
-	var files int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM movie_files WHERE movie_id = ?`, marker.MovieID).Scan(&files); err != nil {
-		return false, fmt.Errorf("count movie files for %d: %w", marker.MovieID, err)
-	}
-	return files > 0, nil
+	return decoded && marker.MovieID > 0 && sameGeneration(marker.ItemTimestamp, gen), nil
 }
 
 // episodeRemovalProven: a completed import attempt for this generation in
-// which every planned video has a commit whose episode file still exists.
+// which every planned video has a commit. An upgrade may later replace the
+// committed episode file; that does not retract the proof.
 func episodeRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID string, gen time.Time) (bool, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, generation, plan_json FROM episode_import_attempts
 WHERE client_id = ? AND download_id = ? AND completed_at IS NOT NULL`, clientID, downloadID)
@@ -117,8 +114,7 @@ func attemptFullyCommitted(ctx context.Context, db *sql.DB, attemptID int64, pla
 	if json.Unmarshal([]byte(planJSON), &plan) != nil || len(plan.Videos) == 0 {
 		return false, nil
 	}
-	rows, err := db.QueryContext(ctx, `SELECT c.source_path FROM episode_import_commits c
-JOIN episode_files f ON f.id = c.episode_file_id WHERE c.attempt_id = ?`, attemptID)
+	rows, err := db.QueryContext(ctx, `SELECT source_path FROM episode_import_commits WHERE attempt_id = ?`, attemptID)
 	if err != nil {
 		return false, fmt.Errorf("list import commits for attempt %d: %w", attemptID, err)
 	}

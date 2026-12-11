@@ -98,7 +98,7 @@ func Check(ctx context.Context, db *sql.DB, in Input) ([]Violation, error) {
 		return nil, err
 	}
 	out = append(out, keepers...)
-	removals, err := checkRemovals(ctx, db, in.Removals)
+	removals, err := CheckRemovals(ctx, db, in.Removals)
 	if err != nil {
 		return nil, err
 	}
