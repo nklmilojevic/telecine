@@ -223,3 +223,9 @@ func EpisodeFileHasPendingPromotion(ctx context.Context, st *store.Store, series
 	}
 	return false, nil
 }
+
+// RenameNoReplace is the platform exclusive rename TransferHooks.RenameNoReplace
+// defaults to. It returns errors.ErrUnsupported where the file system has none.
+func RenameNoReplace(oldpath, newpath string) error {
+	return renameSidecarNoReplace(oldpath, newpath)
+}

@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -23,7 +25,10 @@ import (
 // World is one scenario's temp library, download directory, database and
 // download client.
 type World struct {
-	Dir        string
+	Dir string
+	// DataDir is the application data directory. The database lives here
+	// until the crash; recovery runs against this directory after it.
+	DataDir    string
 	Movies     string
 	TV         string
 	Downloads  string
@@ -50,7 +55,14 @@ type Scenario struct {
 	Run func(ctx context.Context, w *World, svc *scheduler.Service) error
 	// Keepers are contents that must survive every abort point.
 	Keepers []invariants.Keeper
+	// Verify checks scenario-specific outcomes on the restarted store, such as
+	// "the download was imported" after a run that completed (crashedAt nil).
+	// Each returned problem is reported as a Postcondition violation.
+	Verify func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) []string
 }
+
+// Postcondition marks a failed Scenario.Verify check.
+const Postcondition invariants.Invariant = "postcondition"
 
 // Outcome is the state found after stopping a scenario at one abort point,
 // restarting and running startup recovery.
@@ -62,20 +74,12 @@ type Outcome struct {
 	Violations []invariants.Violation
 }
 
-// Class groups outcomes for the expected-failures list: the kind of the
-// step the process stopped at, or "completed".
-func (o Outcome) Class() string {
-	if o.Step == nil {
-		return "completed"
-	}
-	return string(o.Step.Kind)
-}
-
 const runTimeout = 60 * time.Second
 
 // Run plays sc against a fresh world in dir, stopping at the abortAt-th
 // abort point (zero: never), then restarts and checks the invariants. It
-// returns the outcome and every abort point the run reached.
+// returns the outcome and every abort point the run reached. Paths under dir
+// in violations are made relative to it.
 func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []Step, error) {
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -85,12 +89,27 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 	if err != nil {
 		return Outcome{}, nil, err
 	}
+	crasher := NewCrasher(dir, abortAt)
+	// Joining the scenario before closing its store is what makes a replay
+	// release everything it holds.
+	done := make(chan error, 1)
+	started := false
+	defer func() {
+		crasher.Release()
+		if started {
+			select {
+			case <-done:
+			case <-time.After(runTimeout):
+			}
+		}
+		_ = w.Store.Close()
+	}()
+
 	if sc.Seed != nil {
 		if err := sc.Seed(ctx, w); err != nil {
 			return Outcome{}, nil, fmt.Errorf("seed: %w", err)
 		}
 	}
-	crasher := NewCrasher(dir, abortAt)
 	svc, err := w.service(sc, crasher)
 	if err != nil {
 		return Outcome{}, nil, err
@@ -101,21 +120,25 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 		}
 	}
 	w.Store.SetCommitHook(crasher.CommitHook)
+	var mu sync.Mutex
 	var removalViolations []invariants.Violation
 	var removalErr error
 	w.Client.beforeRemove = func(r invariants.ClientRemoval) {
 		crasher.Step(StepClientRemove, r.DownloadID)
 		vs, err := invariants.CheckRemovals(ctx, w.Store.ReaderDB(), []invariants.ClientRemoval{r})
+		mu.Lock()
+		defer mu.Unlock()
 		removalViolations = append(removalViolations, vs...)
 		removalErr = errors.Join(removalErr, err)
 	}
 	crasher.Arm()
 
 	out := Outcome{AbortAt: abortAt}
-	done := make(chan error, 1)
+	started = true
 	go func() { done <- sc.Run(ctx, w, svc) }()
 	select {
 	case out.RunErr = <-done:
+		started = false
 	case <-crasher.Crashed():
 		steps := crasher.Steps()
 		out.Step = &steps[len(steps)-1]
@@ -126,38 +149,58 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 	if abortAt > 0 && out.Step == nil {
 		return Outcome{}, nil, fmt.Errorf("abort point %d not reached: the run had %d steps, so the scenario is not deterministic", abortAt, len(steps))
 	}
+	if out.Step == nil {
+		if err := w.Store.Close(); err != nil {
+			return Outcome{}, nil, err
+		}
+	}
 
 	restarted, err := w.restart(ctx)
 	if err != nil {
 		return Outcome{}, nil, err
 	}
 	defer func() { _ = restarted.Close() }()
-	if out.Step == nil {
-		_ = w.Store.Close()
+	mu.Lock()
+	removed, rerr := append([]invariants.Violation(nil), removalViolations...), removalErr
+	mu.Unlock()
+	if rerr != nil {
+		return Outcome{}, nil, rerr
 	}
-	if removalErr != nil {
-		return Outcome{}, nil, removalErr
+	vs, err := w.recoverAndCheck(ctx, restarted, sc.Keepers)
+	if err != nil {
+		return Outcome{}, nil, err
 	}
-	out.Violations, err = w.recoverAndCheck(ctx, restarted, sc.Keepers)
-	out.Violations = append(out.Violations, removalViolations...)
-	return out, steps, err
+	vs = append(vs, removed...)
+	if sc.Verify != nil {
+		for _, problem := range sc.Verify(ctx, w, restarted, out.Step) {
+			vs = append(vs, invariants.Violation{Invariant: Postcondition, Subject: sc.Name, Detail: problem})
+		}
+	}
+	prefix := dir + string(filepath.Separator)
+	for i := range vs {
+		vs[i].Subject = strings.ReplaceAll(vs[i].Subject, prefix, "")
+		vs[i].Detail = strings.ReplaceAll(vs[i].Detail, prefix, "")
+	}
+	out.Violations = vs
+	return out, steps, nil
 }
 
 func newWorld(ctx context.Context, dir string) (*World, error) {
 	w := &World{
 		Dir:        dir,
+		DataDir:    filepath.Join(dir, "data"),
 		Movies:     filepath.Join(dir, "movies"),
 		TV:         filepath.Join(dir, "tv"),
 		Downloads:  filepath.Join(dir, "downloads"),
 		RecycleBin: filepath.Join(dir, "recycle"),
 		Now:        time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
 	}
-	for _, d := range []string{w.Movies, w.TV, w.Downloads, w.RecycleBin} {
+	for _, d := range []string{w.DataDir, w.Movies, w.TV, w.Downloads, w.RecycleBin} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			return nil, err
 		}
 	}
-	st, err := store.Open(ctx, filepath.Join(dir, "crashed", "telecine.db"))
+	st, err := store.Open(ctx, filepath.Join(w.DataDir, "telecine.db"))
 	if err != nil {
 		return nil, err
 	}
@@ -208,46 +251,53 @@ func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, erro
 
 // restart copies the database files as the crashed process left them and
 // opens a new store on the copy, which runs migrations as serving does. The
-// crashed store stays open: its goroutine still holds it.
+// crashed store cannot be reopened in place: its stopped goroutine still
+// holds it until the replay is released.
 func (w *World) restart(ctx context.Context) (*store.Store, error) {
-	dst := filepath.Join(w.Dir, "restarted")
-	if err := os.MkdirAll(dst, 0o750); err != nil {
+	return reopenCopy(ctx, w.Store.Path(), filepath.Join(w.Dir, "restarted"))
+}
+
+func reopenCopy(ctx context.Context, src, dstDir string) (*store.Store, error) {
+	if err := os.MkdirAll(dstDir, 0o750); err != nil {
 		return nil, err
 	}
-	src := w.Store.Path()
-	for _, suffix := range []string{"", "-wal"} {
-		if err := copyFile(src+suffix, filepath.Join(dst, filepath.Base(src)+suffix)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("copy database: %w", err)
-		}
+	dst := filepath.Join(dstDir, filepath.Base(src))
+	if err := copyFile(src, dst); err != nil {
+		return nil, fmt.Errorf("copy database: %w", err)
 	}
-	return store.Open(ctx, filepath.Join(dst, filepath.Base(src)))
+	if err := copyFile(src+"-wal", dst+"-wal"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("copy database WAL: %w", err)
+	}
+	return store.Open(ctx, dst)
 }
 
 // startup runs serving's startup recovery with the importer serving builds
-// (cmd/telecine runServe) on the restarted store.
-func startup(ctx context.Context, st *store.Store) error {
+// (cmd/telecine runServe) against the world's data directory.
+func (w *World) startup(ctx context.Context, st *store.Store) error {
 	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), importer.DefaultConfig())
-	r := importer.RecoverAtStartup(ctx, imp, filepath.Dir(st.Path()))
+	r := importer.RecoverAtStartup(ctx, imp, w.DataDir)
 	return errors.Join(r.DataDirErr, r.RootsErr)
 }
 
+// recoverAndCheck checks the invariants after the first startup, then runs
+// startup again and reports whatever that second run changed as I5.
 func (w *World) recoverAndCheck(ctx context.Context, st *store.Store, keepers []invariants.Keeper) ([]invariants.Violation, error) {
-	roots := []string{w.Downloads, w.RecycleBin}
-	if err := startup(ctx, st); err != nil {
+	roots := []string{w.DataDir, w.Downloads, w.RecycleBin}
+	if err := w.startup(ctx, st); err != nil {
 		return nil, fmt.Errorf("startup: %w", err)
+	}
+	vs, err := invariants.Check(ctx, st.ReaderDB(), invariants.Input{Roots: roots, Keepers: keepers})
+	if err != nil {
+		return nil, err
 	}
 	first, err := invariants.TakeSnapshot(ctx, st.ReaderDB(), roots)
 	if err != nil {
 		return nil, err
 	}
-	if err := startup(ctx, st); err != nil {
+	if err := w.startup(ctx, st); err != nil {
 		return nil, fmt.Errorf("second startup: %w", err)
 	}
 	second, err := invariants.TakeSnapshot(ctx, st.ReaderDB(), roots)
-	if err != nil {
-		return nil, err
-	}
-	vs, err := invariants.Check(ctx, st.ReaderDB(), invariants.Input{Roots: roots, Keepers: keepers})
 	if err != nil {
 		return nil, err
 	}

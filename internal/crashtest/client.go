@@ -66,30 +66,40 @@ func (c *FakeClient) GetItems(context.Context) ([]download.DownloadItem, error) 
 
 func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData bool) error {
 	c.mu.Lock()
-	var removed []download.DownloadItem
-	kept := c.items[:0]
+	var matched []download.DownloadItem
 	for _, it := range c.items {
 		if strings.EqualFold(it.DownloadID, downloadID) {
-			removed = append(removed, it)
-		} else {
+			matched = append(matched, it)
+		}
+	}
+	c.mu.Unlock()
+
+	// The hook may stop the process here: nothing about the item has changed.
+	for _, it := range matched {
+		if c.beforeRemove != nil {
+			var gen time.Time
+			if it.AddedAt != nil {
+				gen = it.AddedAt.UTC()
+			}
+			c.beforeRemove(invariants.ClientRemoval{ClientID: c.cfg.ID, DownloadID: it.DownloadID, Generation: gen})
+		}
+	}
+
+	c.mu.Lock()
+	kept := c.items[:0]
+	for _, it := range c.items {
+		if !strings.EqualFold(it.DownloadID, downloadID) {
 			kept = append(kept, it)
 		}
 	}
 	c.items = kept
 	c.mu.Unlock()
-
-	for _, it := range removed {
-		var gen time.Time
-		if it.AddedAt != nil {
-			gen = it.AddedAt.UTC()
-		}
-		r := invariants.ClientRemoval{ClientID: c.cfg.ID, DownloadID: it.DownloadID, Generation: gen}
-		if c.beforeRemove != nil {
-			c.beforeRemove(r)
-		}
-		if deleteData && it.OutputPath != "" {
-			if err := os.RemoveAll(it.OutputPath); err != nil {
-				return err
+	if deleteData {
+		for _, it := range matched {
+			if it.OutputPath != "" {
+				if err := os.RemoveAll(it.OutputPath); err != nil {
+					return err
+				}
 			}
 		}
 	}

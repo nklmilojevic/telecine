@@ -7,30 +7,63 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/invariants"
 )
 
 const expectedFailuresFile = "expected_failures.txt"
 
 var update = flag.Bool("update", false, "rewrite "+expectedFailuresFile+" from this run")
 
-// failure is one line of the expected-failures list: a scenario, the class of
-// abort point it stopped at, and the invariant found violated afterwards.
+// failure is one line of the expected-failures list: a scenario, the abort
+// site it stopped at, the invariant found violated afterwards and what the
+// violation was about.
 type failure struct {
-	scenario, class, invariant string
+	scenario, site, invariant, subject string
 }
 
-func (f failure) String() string { return f.scenario + " " + f.class + " " + f.invariant }
+func (f failure) String() string {
+	return strings.Join([]string{f.scenario, f.site, f.invariant, f.subject}, "\t")
+}
+
+// siteOf names the abort point at index k (1-based) of steps by its kind and
+// detail, numbering repeated visits to the same site. A run that completed
+// has site "completed".
+func siteOf(steps []Step, k int) string {
+	if k == 0 {
+		return "completed"
+	}
+	s := steps[k-1]
+	visit := 0
+	for _, prior := range steps[:k] {
+		if prior == s {
+			visit++
+		}
+	}
+	return fmt.Sprintf("%s %s #%d", s.Kind, s.Detail, visit)
+}
+
+var rowDigest = regexp.MustCompile(`^(\w+) [0-9a-f]{16}$`)
+
+// normalizeSubject removes what differs between runs: the digest in source
+// hold names (it covers the file's inode) and snapshot row digests.
+func normalizeSubject(s string) string {
+	s = sourceHoldDigest.ReplaceAllString(s, ".telecine-source-*")
+	return rowDigest.ReplaceAllString(s, "$1 *")
+}
 
 // TestEveryAbortPointKeepsTheInvariants stops each scenario at every abort
 // point it reaches, restarts, and checks the invariants. Violations on today's
-// code are listed in expected_failures.txt. The test fails when a scenario
-// violates an invariant not on the list, and when a listed violation no
-// longer happens, so the list can only shrink.
+// code are listed in expected_failures.txt, each scoped to its abort site and
+// subject. The test fails when a scenario violates an invariant at a site not
+// on the list, and when a listed violation no longer happens, so the list can
+// only shrink.
 func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 	observed := make(map[failure]string)
 	ran := make(map[string]bool)
@@ -44,23 +77,22 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 			}
 			ran[sc.Name] = true
 			for _, o := range enumerate(t, sc) {
-				where := "completed run"
-				if o.Step != nil {
-					where = fmt.Sprintf("abort point %d (%s %s)", o.AbortAt, o.Step.Kind, o.Step.Detail)
-				}
-				for _, v := range o.Violations {
-					t.Logf("%s: %s", where, v)
-					f := failure{sc.Name, o.Class(), string(v.Invariant)}
+				for _, v := range o.violations {
+					t.Logf("%s: %s", o.site, v)
+					f := failure{sc.Name, o.site, string(v.Invariant), normalizeSubject(v.Subject)}
 					if _, seen := observed[f]; !seen {
-						observed[f] = fmt.Sprintf("%s: %s", where, v)
+						observed[f] = v.String()
 					}
 				}
 			}
 		})
 	}
 
-	expected := readExpectedFailures(t)
 	if *update {
+		if t.Failed() {
+			t.Fatalf("not rewriting %s: a scenario did not run to the end", expectedFailuresFile)
+		}
+		expected := readExpectedFailures(t)
 		keep := slices.Collect(maps.Keys(observed))
 		for f := range expected {
 			if !ran[f.scenario] {
@@ -70,21 +102,7 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 		writeExpectedFailures(t, keep)
 		return
 	}
-	var unexpected, fixed []string
-	for f, example := range observed {
-		if !expected[f] {
-			unexpected = append(unexpected, f.String()+"\n    e.g. "+example)
-		}
-	}
-	for f := range expected {
-		if ran[f.scenario] {
-			if _, still := observed[f]; !still {
-				fixed = append(fixed, f.String())
-			}
-		}
-	}
-	slices.Sort(unexpected)
-	slices.Sort(fixed)
+	unexpected, fixed := compareWithBaseline(observed, readExpectedFailures(t), ran)
 	if len(unexpected) > 0 {
 		t.Errorf("invariant violations not in %s:\n%s", expectedFailuresFile, strings.Join(unexpected, "\n"))
 	}
@@ -93,8 +111,47 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 	}
 }
 
-// enumerate runs sc once to count its abort points, then once per abort point.
-func enumerate(t *testing.T, sc Scenario) []Outcome {
+// compareWithBaseline returns observed failures missing from the baseline and
+// baseline entries of scenarios that ran but no longer fail.
+func compareWithBaseline(observed map[failure]string, expected map[failure]bool, ran map[string]bool) (unexpected, fixed []string) {
+	for f, example := range observed {
+		if !expected[f] {
+			unexpected = append(unexpected, f.String()+"\n    e.g. "+example)
+		}
+	}
+	for f := range expected {
+		if _, still := observed[f]; ran[f.scenario] && !still {
+			fixed = append(fixed, f.String())
+		}
+	}
+	slices.Sort(unexpected)
+	slices.Sort(fixed)
+	return unexpected, fixed
+}
+
+func TestAViolationAtANewSiteIsUnexpectedEvenIfTheSameKindIsListed(t *testing.T) {
+	listed := failure{"movie/upgrade", "commit importer.(*Importer).updatePendingCleanup #1", "I4", "importer:pending_cleanup:movie:1"}
+	moved := listed
+	moved.site = "commit scheduler.(*Service).persistDownloadCompletion #1"
+	unexpected, fixed := compareWithBaseline(
+		map[failure]string{moved: "example"},
+		map[failure]bool{listed: true},
+		map[string]bool{"movie/upgrade": true},
+	)
+	if len(unexpected) != 1 || !strings.HasPrefix(unexpected[0], moved.String()) || len(fixed) != 1 || fixed[0] != listed.String() {
+		t.Fatalf("unexpected = %v, fixed = %v; want the new site unexpected and the listed one fixed", unexpected, fixed)
+	}
+}
+
+type observedOutcome struct {
+	site       string
+	violations []invariants.Violation
+}
+
+// enumerate runs sc once to count its abort points, then once per abort
+// point, requiring every replay to reach the same sites in the same order as
+// the dry run.
+func enumerate(t *testing.T, sc Scenario) []observedOutcome {
 	t.Helper()
 	ctx := context.Background()
 	dry, steps, err := Run(ctx, t.TempDir(), sc, 0)
@@ -110,18 +167,21 @@ func enumerate(t *testing.T, sc Scenario) []Outcome {
 	for i, s := range steps {
 		t.Logf("abort point %d: %s %s", i+1, s.Kind, s.Detail)
 	}
-	outcomes := []Outcome{dry}
+	outcomes := []observedOutcome{{site: siteOf(steps, 0), violations: dry.Violations}}
 	var mu sync.Mutex
 	t.Run("abort", func(t *testing.T) {
 		for k := 1; k <= len(steps); k++ {
 			t.Run(strconv.Itoa(k), func(t *testing.T) {
 				t.Parallel()
-				o, _, err := Run(ctx, t.TempDir(), sc, k)
+				o, replay, err := Run(ctx, t.TempDir(), sc, k)
 				if err != nil {
 					t.Fatal(err)
 				}
+				if !slices.Equal(replay, steps[:k]) {
+					t.Fatalf("replay reached %v, want the dry run's first %d steps %v", replay, k, steps[:k])
+				}
 				mu.Lock()
-				outcomes = append(outcomes, o)
+				outcomes = append(outcomes, observedOutcome{site: siteOf(steps, k), violations: o.Violations})
 				mu.Unlock()
 			})
 		}
@@ -142,15 +202,15 @@ func readExpectedFailures(t *testing.T) map[failure]bool {
 	out := make(map[failure]bool)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := sc.Text()
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) != 3 {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 4 {
 			t.Fatalf("%s: malformed line %q", expectedFailuresFile, line)
 		}
-		out[failure{fields[0], fields[1], fields[2]}] = true
+		out[failure{fields[0], fields[1], fields[2], fields[3]}] = true
 	}
 	if err := sc.Err(); err != nil {
 		t.Fatal(err)
@@ -165,8 +225,9 @@ func writeExpectedFailures(t *testing.T, fs []failure) {
 		lines = append(lines, f.String())
 	}
 	slices.Sort(lines)
-	header := `# Invariant violations the crash harness finds on today's code: one line per
-# scenario, class of abort point and violated invariant. This is the backlog for
+	header := `# Invariant violations the crash harness finds on today's code. One line per
+# scenario, abort site (step kind, detail and visit number, or "completed"),
+# violated invariant and subject, separated by tabs. This is the backlog for
 # Phases 3–5 of STABILITY_PLAN.md and may only shrink. Regenerate with
 #   go test ./internal/crashtest -run TestEveryAbortPointKeepsTheInvariants -update
 `
