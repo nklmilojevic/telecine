@@ -1,0 +1,323 @@
+package crashtest
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"maps"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/invariants"
+)
+
+const expectedFailuresFile = "expected_failures.txt"
+
+var update = flag.Bool("update", false, "rewrite "+expectedFailuresFile+" from this run")
+
+// failure is one line of the expected-failures list: a scenario, the abort
+// site it stopped at, the invariant found violated afterwards and what the
+// violation was about.
+type failure struct {
+	scenario, site, invariant, subject string
+}
+
+func (f failure) String() string {
+	return strings.Join([]string{f.scenario, f.site, f.invariant, f.subject}, "\t")
+}
+
+// siteOf names the abort point at index k (1-based) of steps by its kind and
+// detail, numbering repeated visits to the same site. A run that completed
+// has site "completed".
+func siteOf(steps []Step, k int) string {
+	if k == 0 {
+		return "completed"
+	}
+	s := steps[k-1]
+	visit := 0
+	for _, prior := range steps[:k] {
+		if prior == s {
+			visit++
+		}
+	}
+	return fmt.Sprintf("%s %s #%d", s.Kind, s.Detail, visit)
+}
+
+var rowDigest = regexp.MustCompile(`^(\w+) [0-9a-f]{16}$`)
+
+// normalizeSubject removes what differs between runs: the digest in source
+// hold names (it covers the file's inode) and snapshot row digests.
+func normalizeSubject(s string) string {
+	s = sourceHoldDigest.ReplaceAllString(s, ".telecine-source-*")
+	return rowDigest.ReplaceAllString(s, "$1 *")
+}
+
+// TestEveryAbortPointKeepsTheInvariants stops each scenario at every abort
+// point it reaches, restarts, and checks the invariants. Violations on today's
+// code are listed in expected_failures.txt, each scoped to its abort site and
+// subject. The test fails when a scenario violates an invariant at a site not
+// on the list, and when a listed violation no longer happens, so the list can
+// only shrink.
+func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
+	observed := make(map[failure]string)
+	// ran holds scenarios replayed at every abort point; partial those a
+	// -run filter or a failure cut short.
+	ran := make(map[string]bool)
+	partial := make(map[string]bool)
+	declared := make(map[string]bool)
+	for _, sc := range scenarios() {
+		declared[sc.Name] = true
+	}
+	for _, sc := range scenarios() {
+		t.Run(sc.Name, func(t *testing.T) {
+			if sc.Skip != "" {
+				t.Skip(sc.Skip)
+			}
+			if testing.Short() && !sc.Short {
+				t.Skip("runs without -short")
+			}
+			outcomes, complete := enumerate(t, sc)
+			ran[sc.Name] = complete
+			partial[sc.Name] = !complete
+			for _, o := range outcomes {
+				for _, v := range o.violations {
+					t.Logf("%s: %s", o.site, v)
+					f := failure{sc.Name, o.site, string(v.Invariant), normalizeSubject(v.Subject)}
+					if _, seen := observed[f]; !seen {
+						observed[f] = v.String()
+					}
+				}
+			}
+		})
+	}
+
+	if *update {
+		if t.Failed() {
+			t.Fatalf("not rewriting %s: a scenario did not run to the end", expectedFailuresFile)
+		}
+		for name, cut := range partial {
+			if cut {
+				t.Fatalf("not rewriting %s: %s was not replayed at every abort point", expectedFailuresFile, name)
+			}
+		}
+		next, err := updatedBaseline(observed, readExpectedFailures(t), ran, declared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeExpectedFailures(t, next)
+		return
+	}
+	unexpected, fixed := compareWithBaseline(observed, readExpectedFailures(t), ran, declared)
+	if len(unexpected) > 0 {
+		t.Errorf("invariant violations not in %s:\n%s", expectedFailuresFile, strings.Join(unexpected, "\n"))
+	}
+	if len(fixed) > 0 {
+		t.Errorf("listed in %s but no longer happening; delete these lines:\n%s", expectedFailuresFile, strings.Join(fixed, "\n"))
+	}
+}
+
+// compareWithBaseline returns observed failures missing from the baseline,
+// and baseline entries that no longer hold: those of scenarios that ran but
+// no longer fail there, and those of scenarios that no longer exist.
+func compareWithBaseline(observed map[failure]string, expected map[failure]bool, ran, declared map[string]bool) (unexpected, fixed []string) {
+	for f, example := range observed {
+		if !expected[f] {
+			unexpected = append(unexpected, f.String()+"\n    e.g. "+example)
+		}
+	}
+	for f := range expected {
+		_, still := observed[f]
+		if !declared[f.scenario] || (ran[f.scenario] && !still) {
+			fixed = append(fixed, f.String())
+		}
+	}
+	slices.Sort(unexpected)
+	slices.Sort(fixed)
+	return unexpected, fixed
+}
+
+// updatedBaseline is what -update writes. With no baseline file yet it
+// bootstraps from what this run observed. An existing baseline may only
+// shrink: a violation it does not list is refused, never written.
+func updatedBaseline(observed map[failure]string, expected map[failure]bool, ran, declared map[string]bool) ([]failure, error) {
+	if expected != nil {
+		if unexpected, _ := compareWithBaseline(observed, expected, ran, declared); len(unexpected) > 0 {
+			return nil, fmt.Errorf("refusing to add violations to %s; fix them instead:\n%s", expectedFailuresFile, strings.Join(unexpected, "\n"))
+		}
+	}
+	return regeneratedBaseline(observed, expected, ran, declared), nil
+}
+
+func TestUpdatingTheBaselineRefusesNewViolationsButBootstrapsAMissingOne(t *testing.T) {
+	listed := failure{"movie/upgrade", "completed", "I4", "a"}
+	added := failure{"movie/upgrade", "completed", "I4", "b"}
+	names := map[string]bool{"movie/upgrade": true}
+	if _, err := updatedBaseline(map[failure]string{listed: "", added: ""}, map[failure]bool{listed: true}, names, names); err == nil {
+		t.Fatal("update accepted a violation the baseline does not list")
+	}
+	if _, err := updatedBaseline(map[failure]string{listed: ""}, map[failure]bool{}, names, names); err == nil {
+		t.Fatal("update accepted a violation into an existing empty baseline")
+	}
+	next, err := updatedBaseline(map[failure]string{added: ""}, nil, names, names)
+	if err != nil || !slices.Equal(next, []failure{added}) {
+		t.Fatalf("bootstrap = %v, %v; want the observed violation", next, err)
+	}
+	if next, err := updatedBaseline(nil, map[failure]bool{listed: true}, names, names); err != nil || len(next) != 0 {
+		t.Fatalf("shrinking = %v, %v; want the fixed entry dropped", next, err)
+	}
+}
+
+func TestOneListedPostconditionDoesNotMaskAnother(t *testing.T) {
+	listed := failure{"tv/download-id-reuse", "completed", string(Postcondition), "imported a.mkv"}
+	other := failure{"tv/download-id-reuse", "completed", string(Postcondition), "removed SEV"}
+	names := map[string]bool{"tv/download-id-reuse": true}
+	unexpected, _ := compareWithBaseline(map[failure]string{listed: "", other: ""}, map[failure]bool{listed: true}, names, names)
+	if len(unexpected) != 1 || !strings.HasPrefix(unexpected[0], other.String()) {
+		t.Fatalf("unexpected = %v, want only the unlisted postcondition", unexpected)
+	}
+}
+
+// regeneratedBaseline is the new list for -update: what this run observed,
+// plus the old entries of declared scenarios this run filtered out.
+func regeneratedBaseline(observed map[failure]string, expected map[failure]bool, ran, declared map[string]bool) []failure {
+	keep := slices.Collect(maps.Keys(observed))
+	for f := range expected {
+		if declared[f.scenario] && !ran[f.scenario] {
+			keep = append(keep, f)
+		}
+	}
+	return keep
+}
+
+func TestBaselineEntriesOfUndeclaredScenariosAreReportedAndDropped(t *testing.T) {
+	gone := failure{"movie/renamed-away", "completed", "I4", "x"}
+	filtered := failure{"tv/filtered", "completed", "I4", "y"}
+	declared := map[string]bool{"tv/filtered": true}
+	_, fixed := compareWithBaseline(nil, map[failure]bool{gone: true, filtered: true}, map[string]bool{}, declared)
+	if !slices.Equal(fixed, []string{gone.String()}) {
+		t.Fatalf("fixed = %v, want only the entry of the undeclared scenario", fixed)
+	}
+	kept := regeneratedBaseline(nil, map[failure]bool{gone: true, filtered: true}, map[string]bool{}, declared)
+	if !slices.Equal(kept, []failure{filtered}) {
+		t.Fatalf("regenerated = %v, want only the filtered but declared scenario kept", kept)
+	}
+}
+
+func TestAViolationAtANewSiteIsUnexpectedEvenIfTheSameKindIsListed(t *testing.T) {
+	listed := failure{"movie/upgrade", "commit importer.(*Importer).updatePendingCleanup #1", "I4", "importer:pending_cleanup:movie:1"}
+	moved := listed
+	moved.site = "commit scheduler.(*Service).persistDownloadCompletion #1"
+	unexpected, fixed := compareWithBaseline(
+		map[failure]string{moved: "example"},
+		map[failure]bool{listed: true},
+		map[string]bool{"movie/upgrade": true},
+		map[string]bool{"movie/upgrade": true},
+	)
+	if len(unexpected) != 1 || !strings.HasPrefix(unexpected[0], moved.String()) || len(fixed) != 1 || fixed[0] != listed.String() {
+		t.Fatalf("unexpected = %v, fixed = %v; want the new site unexpected and the listed one fixed", unexpected, fixed)
+	}
+}
+
+type observedOutcome struct {
+	site       string
+	violations []invariants.Violation
+}
+
+// enumerate runs sc once to count its abort points, then once per abort
+// point, requiring every replay to reach the same sites in the same order as
+// the dry run.
+func enumerate(t *testing.T, sc Scenario) (outcomes []observedOutcome, complete bool) {
+	t.Helper()
+	ctx := context.Background()
+	dry, steps, err := Run(ctx, t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if dry.RunErr != nil {
+		t.Fatalf("scenario fails without a crash: %v", dry.RunErr)
+	}
+	if len(steps) == 0 {
+		t.Fatal("scenario reached no abort point")
+	}
+	for i, s := range steps {
+		t.Logf("abort point %d: %s %s", i+1, s.Kind, s.Detail)
+	}
+	if sc.RemovesDownload && dry.ClientRemovals == 0 {
+		t.Fatal("scenario is meant to remove its download from the client but its dry run never finished a removal")
+	}
+	outcomes = []observedOutcome{{site: siteOf(steps, 0), violations: dry.Violations}}
+	var mu sync.Mutex
+	replayed := 0
+	t.Run("abort", func(t *testing.T) {
+		for k := 1; k <= len(steps); k++ {
+			t.Run(strconv.Itoa(k), func(t *testing.T) {
+				t.Parallel()
+				o, replay, err := Run(ctx, t.TempDir(), sc, k)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(replay, steps[:k]) {
+					t.Fatalf("replay reached %v, want the dry run's first %d steps %v", replay, k, steps[:k])
+				}
+				mu.Lock()
+				outcomes = append(outcomes, observedOutcome{site: siteOf(steps, k), violations: o.Violations})
+				replayed++
+				mu.Unlock()
+			})
+		}
+	})
+	return outcomes, replayed == len(steps)
+}
+
+func readExpectedFailures(t *testing.T) map[failure]bool {
+	t.Helper()
+	f, err := os.Open(expectedFailuresFile)
+	if os.IsNotExist(err) && *update {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	out := make(map[failure]bool)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 4 {
+			t.Fatalf("%s: malformed line %q", expectedFailuresFile, line)
+		}
+		out[failure{fields[0], fields[1], fields[2], fields[3]}] = true
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func writeExpectedFailures(t *testing.T, fs []failure) {
+	t.Helper()
+	lines := make([]string, 0, len(fs))
+	for _, f := range fs {
+		lines = append(lines, f.String())
+	}
+	slices.Sort(lines)
+	header := `# Invariant violations the crash harness finds on today's code. One line per
+# scenario, abort site (step kind, detail and visit number, or "completed"),
+# violated invariant and subject, separated by tabs. This is the backlog for
+# Phases 3–5 of STABILITY_PLAN.md and may only shrink. Regenerate with
+#   go test ./internal/crashtest -run TestEveryAbortPointKeepsTheInvariants -update
+`
+	if err := os.WriteFile(expectedFailuresFile, []byte(header+strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1,0 +1,40 @@
+# Invariant violations the crash harness finds on today's code. One line per
+# scenario, abort site (step kind, detail and visit number, or "completed"),
+# violated invariant and subject, separated by tabs. This is the backlog for
+# Phases 3–5 of STABILITY_PLAN.md and may only shrink. Regenerate with
+#   go test ./internal/crashtest -run TestEveryAbortPointKeepsTheInvariants -update
+movie/download-id-reuse	completed	I2	Arrival.2016.1080p.BluRay.x264-NEW/Arrival.2016.1080p.BluRay.x264-NEW.mkv
+movie/download-id-reuse	completed	postcondition	imported Arrival.2016.1080p.BluRay.x264-NEW.mkv
+movie/first-import-cross-device-move	commit importer.(*Importer).updatePendingCleanup #1	I4	importer:pending_cleanup:movie:1
+movie/first-import-cross-device-move	remove downloads/Arrival.2016.1080p.WEB-DL.x264-GRP/.telecine-source-*/Arrival.2016.1080p.WEB-DL.x264-GRP.mkv #1	I4	downloads/Arrival.2016.1080p.WEB-DL.x264-GRP/.telecine-source-*
+movie/first-import-cross-device-move	remove downloads/Arrival.2016.1080p.WEB-DL.x264-GRP/.telecine-source-*/Arrival.2016.1080p.WEB-DL.x264-GRP.mkv #1	I4	importer:pending_cleanup:movie:1
+movie/rename	commit scheduler.(*Service).RenameFiles #1	I1	movie_files/1 movies/Arrival (2016)/misnamed.mkv
+movie/upgrade	commit importer.(*Importer).updatePendingCleanup #1	I4	importer:pending_cleanup:movie:1
+movie/upgrade	remove movies/Arrival (2016)/Arrival.2016.720p.WEB-DL.x264-OLD.mkv #1	I4	importer:pending_cleanup:movie:1
+movie/upgrade-to-recycle-bin	commit importer.(*Importer).updatePendingCleanup #1	I4	importer:pending_cleanup:movie:1
+movie/upgrade-to-recycle-bin	rename movies/Arrival (2016)/Arrival.2016.720p.WEB-DL.x264-OLD.mkv -> recycle/Arrival (2016)/Arrival.2016.720p.WEB-DL.x264-OLD.mkv #1	I4	importer:pending_cleanup:movie:1
+tv/download-id-reuse	completed	postcondition	imported Severance.S01E01.1080p.BluRay.x264-NEW.mkv
+tv/first-import-cross-device-move	commit importer.(*Importer).updatePendingCleanup #1	I4	importer:pending_cleanup:series:1
+tv/first-import-cross-device-move	remove downloads/Severance.S01.1080p.WEB-DL.x264-GRP/.telecine-source-*/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv #1	I4	downloads/Severance.S01.1080p.WEB-DL.x264-GRP/.telecine-source-*
+tv/first-import-cross-device-move	remove downloads/Severance.S01.1080p.WEB-DL.x264-GRP/.telecine-source-*/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv #1	I4	importer:pending_cleanup:series:1
+tv/import-with-sidecars	commit importer.(*Importer).commitEpisodeImportTx #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/import-with-sidecars	commit importer.(*Importer).recordEpisodeImportPlan #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/import-with-sidecars	rename downloads/Severance.S01.1080p.WEB-DL.x264-GRP/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/import-with-sidecars	rename downloads/Severance.S01.1080p.WEB-DL.x264-GRP/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/rename	commit scheduler.(*Service).renameSeriesFiles #1	I1	episode_files/1 tv/Severance/Season 1/misnamed.mkv
+tv/upgrade	commit importer.(*Importer).updatePendingCleanup #1	I4	importer:pending_cleanup:series:1
+tv/upgrade	remove tv/Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv #1	I4	importer:pending_cleanup:series:1
+tv/upgrade-to-recycle-bin	commit importer.(*Importer).updatePendingCleanup #1	I4	importer:pending_cleanup:series:1
+tv/upgrade-to-recycle-bin	rename tv/Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv -> recycle/Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv #1	I4	importer:pending_cleanup:series:1
+tv/upgrade-with-sidecars	commit importer.(*Importer).commitEpisodeImportTx #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/upgrade-with-sidecars	commit importer.(*Importer).recordEpisodeImportPlan #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/upgrade-with-sidecars	commit importer.(*Importer).updatePendingCleanup #1	I4	importer:pending_cleanup:series:1
+tv/upgrade-with-sidecars	commit importer.(*Importer).updatePendingCleanup #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/upgrade-with-sidecars	link downloads/Severance.S01.1080p.WEB-DL.x264-GRP/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt.telecine.tmp #1	I4	importer:pending_cleanup:series:1
+tv/upgrade-with-sidecars	link downloads/Severance.S01.1080p.WEB-DL.x264-GRP/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt.telecine.tmp #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/upgrade-with-sidecars	link downloads/Severance.S01.1080p.WEB-DL.x264-GRP/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv.telecine.tmp #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/upgrade-with-sidecars	remove tv/Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv #1	I4	importer:pending_cleanup:series:1
+tv/upgrade-with-sidecars	remove tv/Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/upgrade-with-sidecars	rename tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt.telecine.tmp -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt #1	I4	importer:pending_cleanup:series:1
+tv/upgrade-with-sidecars	rename tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt.telecine.tmp -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/upgrade-with-sidecars	rename tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv.telecine.tmp -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv #1	I4	tv:pending_sidecars:1:1:SEV1080
