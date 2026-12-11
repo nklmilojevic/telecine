@@ -70,10 +70,8 @@ func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpis
 			if original.SourceRoot != plan.SourceRoot {
 				return fmt.Errorf("episode import attempt %d changed source root", row.ID)
 			}
-			for path, ids := range plan.Videos {
-				if !slices.Equal(original.Videos[path], ids) {
-					return fmt.Errorf("episode import attempt %d changed its video plan for %q", row.ID, path)
-				}
+			if err := original.checkRetry(plan.Videos); err != nil {
+				return fmt.Errorf("episode import attempt %d: %w", row.ID, err)
 			}
 		} else if err != nil {
 			return err
@@ -85,6 +83,32 @@ func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpis
 		return 0, fmt.Errorf("record episode import plan: %w", err)
 	}
 	return attemptID, nil
+}
+
+func (plan episodeImportPlan) checkRetry(videos map[string][]int64) error {
+	assigned := make(map[int64]string)
+	for path, ids := range plan.Videos {
+		for _, id := range ids {
+			assigned[id] = path
+		}
+	}
+	for path, ids := range videos {
+		if original, matched := plan.Videos[path]; matched && slices.Equal(original, ids) {
+			continue
+		}
+		if !slices.Contains(plan.Unmatched, path) {
+			return fmt.Errorf("unexpected video or target change for %q", path)
+		}
+		// An originally visible video can resolve an unassigned target. It
+		// cannot expand the frozen target set or displace a planned member.
+		for _, id := range ids {
+			if !slices.Contains(plan.EpisodeIDs, id) || assigned[id] != "" {
+				return fmt.Errorf("video %q now targets an unplanned or assigned episode %d", path, id)
+			}
+			assigned[id] = path
+		}
+	}
+	return nil
 }
 
 func recordEpisodeImportCommit(ctx context.Context, q *sqlc.Queries, attemptID, fileID int64, source string, video committedEpisodeVideo) error {

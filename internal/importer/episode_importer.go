@@ -72,6 +72,7 @@ type ImportEpisodeRequest struct {
 	DownloadClientHost  string
 	DownloadID          string
 	DownloadGeneration  time.Time // Zero when the adapter cannot identify a stable generation.
+	GrabbedEpisodeIDs   []int64   // Recorded intent; not evidence that an episode was imported.
 	SceneName           string
 	ReleaseGroup        string
 	Mode                TransferMode
@@ -516,11 +517,21 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		// episode supplied for matching as part of the pack.
 		matchReq := req
 		matchReq.Episodes = nil
-		plan.EpisodeIDs = episodeIDsForImport(expectedEpisodesForDownload(series, episodes, matchReq))
+		for _, id := range req.GrabbedEpisodeIDs {
+			if _, ok := dbEpisodesByID[id]; ok {
+				plan.EpisodeIDs = append(plan.EpisodeIDs, id)
+			}
+		}
+		if len(plan.EpisodeIDs) == 0 {
+			plan.EpisodeIDs = episodeIDsForImport(expectedEpisodesForDownload(series, episodes, matchReq))
+		}
+		inferTargets := len(plan.EpisodeIDs) == 0
 		for _, item := range prepared {
 			ids := episodeIDsForImport(item.matchedEpisodes)
 			plan.Videos[filepath.Clean(item.cand.Path)] = ids
-			plan.EpisodeIDs = append(plan.EpisodeIDs, ids...)
+			if inferTargets {
+				plan.EpisodeIDs = append(plan.EpisodeIDs, ids...)
+			}
 		}
 		slices.Sort(plan.EpisodeIDs)
 		plan.EpisodeIDs = slices.Compact(plan.EpisodeIDs)

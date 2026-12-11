@@ -3,9 +3,11 @@ package importer_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1038,6 +1040,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		Episodes:           env.episodes,
 		SourcePath:         packDir,
 		DownloadID:         "tv-pack-partial-1",
+		Mode:               importer.TransferModeCopy,
 		DownloadClientID:   1,
 		DownloadGeneration: oldTime,
 		SceneName:          "Severance.S01.1080p.WEB-DL-GRP",
@@ -1087,19 +1090,31 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 			if err := json.Unmarshal([]byte(row.VideoJson), &receipt); err != nil {
 				t.Fatal(err)
 			}
-			if len(receipt.EpisodeIDs) != 1 || !slices.Equal(receipt.EpisodeIDs, plan.Videos[row.SourcePath]) || !strings.HasPrefix(receipt.Identity.ContentHash, "full:") {
-				t.Fatalf("receipt missing membership or installed identity: %+v", receipt)
+			if len(receipt.EpisodeIDs) != 1 || !slices.Equal(receipt.EpisodeIDs, plan.Videos[row.SourcePath]) {
+				t.Fatalf("receipt missing membership: %+v", receipt)
+			}
+			video, err := os.ReadFile(receipt.Destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := sha256.New()
+			_, _ = fmt.Fprintf(h, "size:%d\x00", len(video))
+			_, _ = h.Write(video)
+			if got, want := receipt.Identity.ContentHash, fmt.Sprintf("full:%x", h.Sum(nil)); got != want {
+				t.Fatalf("installed digest = %q, want %q", got, want)
 			}
 			ep, err := env.store.ReadQueries().GetEpisode(ctx, receipt.EpisodeIDs[0])
 			if err != nil || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != row.EpisodeFileID {
 				t.Fatalf("receipt does not name the installed file for episode %d: %+v %v", receipt.EpisodeIDs[0], ep.EpisodeFileID, err)
 			}
-			if _, err := os.Stat(receipt.Destination); err != nil {
-				t.Fatal(err)
-			}
 		}
 	}
 	assertReceipts(2)
+	for _, src := range []string{ep1Src, ep2Src} {
+		if err := os.Remove(src); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// Drop trigger and retry the same DownloadID: ep1-2 must be skipped as already imported, ep3 must import.
 	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_ep3_receipt;`); err != nil {

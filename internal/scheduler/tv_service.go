@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -1540,6 +1541,7 @@ func (s *Service) processPolledTVItem(
 			DownloadClientHost:  clientHost,
 			DownloadID:          item.DownloadID,
 			DownloadGeneration:  completionKey.itemTimestamp,
+			GrabbedEpisodeIDs:   slices.Collect(maps.Keys(grabbedEpIDs)),
 			SceneName:           sceneName,
 			Naming:              settings.tvNaming,
 			CustomFormats:       tvState.formats,

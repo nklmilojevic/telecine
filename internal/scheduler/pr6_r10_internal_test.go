@@ -368,7 +368,7 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 		t.Fatalf("expected free-space check to pass with 6 MiB available for 5 MiB sidecar, got %v", err)
 	}
 	oversizedReserve := tvMediaManagementSettings{minimumFreeSpaceWhenImporting: 1 << 43}
-	if err := svc.validateTVImportFreeSpace(series, seriesDir, naming, oversizedReserve, importer.TransferModeMove, domain.ProtocolUsenet, true, cands, plannedSidecars); !errors.Is(err, ErrInsufficientDiskSpace) {
+	if err := svc.validateTVImportFreeSpace(series, seriesDir, oversizedReserve, importer.TransferModeMove, domain.ProtocolUsenet, true, cands, plannedSidecars); !errors.Is(err, ErrInsufficientDiskSpace) {
 		t.Fatalf("reserve outside the byte range should refuse import: %v", err)
 	}
 
