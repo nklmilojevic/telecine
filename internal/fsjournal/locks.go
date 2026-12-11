@@ -47,10 +47,16 @@ type MediaLock struct {
 	release func()
 	mu      sync.Mutex
 	held    bool
+	// busy is set while a group opened with this lock is unfinished.
+	busy bool
 }
 
 // ErrLockReleased is returned when a group is used after its lock was released.
 var ErrLockReleased = errors.New("media lock released")
+
+// ErrGroupActive is returned by Begin while another group opened with the
+// same lock is unfinished.
+var ErrGroupActive = errors.New("another group holds this media lock")
 
 // LockMedia blocks until media is free for st, or ctx ends.
 func LockMedia(ctx context.Context, st *store.Store, media Media) (*MediaLock, error) {
@@ -76,6 +82,22 @@ func (l *MediaLock) Unlock() {
 		l.held = false
 		l.release()
 	}
+}
+
+func (l *MediaLock) reserve() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.busy {
+		return ErrGroupActive
+	}
+	l.busy = true
+	return nil
+}
+
+func (l *MediaLock) unreserve() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.busy = false
 }
 
 func (l *MediaLock) check(st *store.Store) error {
