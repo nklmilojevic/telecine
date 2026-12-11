@@ -2,6 +2,7 @@ package fsjournal_test
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -66,6 +67,22 @@ func scenarios() []scenario {
 			gone:  map[string]string{"old release": lib},
 		}
 	}
+	retireElsewhere := func(name string, noReplace bool) scenario {
+		return scenario{
+			name:              name,
+			noRenameNoReplace: noReplace,
+			files:             map[string]string{dl: "better release", oldLib: "old release"},
+			before:            []catalogEntry{{oldLib, "old release"}},
+			build: func(g *fsjournal.Group) {
+				g.Place(dl, lib, fsjournal.PlaceCopy)
+				g.Retire(oldLib, lib)
+				g.RemoveSource(dl, lib)
+			},
+			after: []catalogEntry{{lib, "better release"}},
+			final: map[string]string{lib: "better release"},
+			gone:  map[string]string{"old release": lib},
+		}
+	}
 	rename := func(name string, noReplace bool) scenario {
 		return scenario{
 			name:              name,
@@ -101,19 +118,8 @@ func scenarios() []scenario {
 			final:  map[string]string{dl: "new release", lib: "new release"},
 			linked: [2]string{dl, lib},
 		},
-		{
-			name:   "retire_upgraded_file_at_another_path",
-			files:  map[string]string{dl: "better release", oldLib: "old release"},
-			before: []catalogEntry{{oldLib, "old release"}},
-			build: func(g *fsjournal.Group) {
-				g.Place(dl, lib, fsjournal.PlaceCopy)
-				g.Retire(oldLib, lib)
-				g.RemoveSource(dl, lib)
-			},
-			after: []catalogEntry{{lib, "better release"}},
-			final: map[string]string{lib: "better release"},
-			gone:  map[string]string{"old release": lib},
-		},
+		retireElsewhere("retire_upgraded_file_at_another_path", false),
+		retireElsewhere("retire_and_remove_source_without_noreplace_rename", true),
 		sameDirUpgrade("retire_upgraded_file_at_the_same_path", fsjournal.PlaceLink, false),
 		sameDirUpgrade("retire_at_the_same_path_by_copy_without_noreplace_rename", fsjournal.PlaceCopy, true),
 		rename("rename_into_new_directory", false),
@@ -243,29 +249,48 @@ func (e *env) stop() {
 	e.cur = nil
 }
 
-func (e *env) run() {
+// run performs the scenario's group. Its error names the failed stage; it
+// is only meaningful when the run did not crash.
+func (e *env) run() error {
 	st := e.st
+	var runErr error
 	e.abortable(func(ctx context.Context) {
-		j := fsjournal.New(st, e.ffs)
-		lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(movieID))
-		if err != nil {
-			return
-		}
-		defer lock.Unlock()
-		g, err := j.Begin(ctx, lock, 0)
-		if err != nil {
-			return
-		}
-		defer func() { _, _ = g.Close(ctx) }()
-		e.sc.build(g)
-		if g.Intend(ctx) != nil || g.Apply(ctx) != nil {
-			return
-		}
-		if g.Commit(ctx, func(q *sqlc.Queries) error { return setCatalog(ctx, q, e.sc.after) }) != nil {
-			return
-		}
-		_, _ = g.Finish(ctx)
+		runErr = func() error {
+			j := fsjournal.New(st, e.ffs)
+			lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(movieID))
+			if err != nil {
+				return fmt.Errorf("lock: %w", err)
+			}
+			defer lock.Unlock()
+			g, err := j.Begin(ctx, lock, 0)
+			if err != nil {
+				return fmt.Errorf("begin: %w", err)
+			}
+			defer func() { _, _ = g.Close(ctx) }()
+			e.sc.build(g)
+			if err := g.Intend(ctx); err != nil {
+				return fmt.Errorf("intend: %w", err)
+			}
+			if err := g.Apply(ctx); err != nil {
+				return fmt.Errorf("apply: %w", err)
+			}
+			if err := g.Commit(ctx, func(q *sqlc.Queries) error { return setCatalog(ctx, q, e.sc.after) }); err != nil {
+				return fmt.Errorf("commit: %w", err)
+			}
+			report, err := g.Finish(ctx)
+			if err != nil {
+				return fmt.Errorf("finish: %w", err)
+			}
+			if len(report.Problems) != 0 {
+				return fmt.Errorf("finish kept files: %v", report.Problems)
+			}
+			return nil
+		}()
 	})
+	if e.ffs.Crashed() {
+		return nil
+	}
+	return runErr
 }
 
 func (e *env) recover() (report fsjournal.Report, err error) {
@@ -283,10 +308,11 @@ func (e *env) restart() {
 	e.t.Helper()
 	src := e.st.Path()
 	dst := filepath.Join(e.t.TempDir(), filepath.Base(src))
-	for _, suffix := range []string{"", "-wal"} {
-		if _, err := os.Stat(src + suffix); err == nil {
-			copyFile(e.t, src+suffix, dst+suffix)
-		}
+	copyFile(e.t, src, dst)
+	if _, err := os.Stat(src + "-wal"); err == nil {
+		copyFile(e.t, src+"-wal", dst+"-wal")
+	} else if !os.IsNotExist(err) {
+		e.t.Fatalf("snapshot %q: %v", src+"-wal", err)
 	}
 	e.stop()
 	_ = e.st.Close()
@@ -317,7 +343,7 @@ func files(tree map[string]faultfs.Entry) map[string]string {
 func allFileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 	t.Helper()
 	rows, err := st.ReaderDB().QueryContext(context.Background(), `
-		SELECT id, group_id, seq, job_id, media_type, media_id, kind, src, dst, hold_path,
+		SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path,
 		       src_identity, dst_identity, status, created_at, finished_at
 		FROM file_ops ORDER BY id`)
 	if err != nil {
@@ -327,7 +353,7 @@ func allFileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 	var out []sqlc.FileOp
 	for rows.Next() {
 		var r sqlc.FileOp
-		if err := rows.Scan(&r.ID, &r.GroupID, &r.Seq, &r.JobID, &r.MediaType, &r.MediaID, &r.Kind, &r.Src, &r.Dst,
+		if err := rows.Scan(&r.ID, &r.GroupID, &r.Seq, &r.JobID, &r.MediaType, &r.MediaID, &r.Kind, &r.PlaceMode, &r.Src, &r.Dst,
 			&r.HoldPath, &r.SrcIdentity, &r.DstIdentity, &r.Status, &r.CreatedAt, &r.FinishedAt); err != nil {
 			t.Fatal(err)
 		}
@@ -345,7 +371,24 @@ func allFileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 // path or in its hold was deleted only after commit with its keeper in place.
 func (e *env) checkNoLoss(when string, committed bool) {
 	e.t.Helper()
-	tree := e.ffs.Tree()
+	e.checkNoLossIn(when, e.ffs.Tree(), fileOps(e.t, e.st), committed)
+}
+
+// checkNoLossLive runs the I2 check on the state the crashed process left,
+// before unsynced changes are dropped, reading rows through the reader pool
+// because a parked transaction may still hold the writer.
+func (e *env) checkNoLossLive(when string) {
+	e.t.Helper()
+	ops := allFileOps(e.t, e.st)
+	committed := false
+	for _, op := range ops {
+		committed = committed || op.Status == "applied" || op.Status == "done"
+	}
+	e.checkNoLossIn(when, e.ffs.Tree(), ops, committed)
+}
+
+func (e *env) checkNoLossIn(when string, tree map[string]faultfs.Entry, ops []sqlc.FileOp, committed bool) {
+	e.t.Helper()
 	have := make(map[string]bool)
 	for _, entry := range tree {
 		have[entry.Content] = true
@@ -363,7 +406,7 @@ func (e *env) checkNoLoss(when string, committed bool) {
 			e.t.Fatalf("%s: I2: content %q deleted but keeper %q holds %q", when, c, keeper, tree[keeper].Content)
 		}
 	}
-	for _, op := range fileOps(e.t, e.st) {
+	for _, op := range ops {
 		if op.Kind != "retire" && op.Kind != "remove_source" && op.Kind != "remove" {
 			continue
 		}
@@ -497,10 +540,13 @@ func abortAt(t *testing.T, sc scenario, n, steps int) (*env, bool) {
 	t.Helper()
 	e := newEnv(t, sc)
 	e.ffs.FailAt(n)
-	e.run()
+	if err := e.run(); err != nil {
+		t.Fatalf("abort at step %d/%d: run without a crash: %v", n, steps, err)
+	}
 	if crashed := e.ffs.Crashed(); crashed != (n <= steps) {
 		t.Fatalf("abort at step %d/%d: crashed=%v", n, steps, crashed)
 	}
+	e.checkNoLossLive("abort at step " + strconv.Itoa(n) + " before restart")
 	e.restart()
 	committed := e.committed()
 	e.checkNoLoss("abort at step "+strconv.Itoa(n)+" before recovery", committed)
@@ -512,7 +558,9 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 			clean := newEnv(t, sc)
-			clean.run()
+			if err := clean.run(); err != nil {
+				t.Fatalf("fault-free run: %v", err)
+			}
 			if clean.ffs.Crashed() {
 				t.Fatal("fault-free run crashed")
 			}
