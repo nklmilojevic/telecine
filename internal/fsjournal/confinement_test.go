@@ -308,3 +308,99 @@ func TestRolledBackCaseOnlyRenameRestoresTheOriginalSpelling(t *testing.T) {
 	}
 	assertContent(t, e.path("library/movie (2020)/movie.mkv"), "movie")
 }
+
+func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	dir := filepath.Dir(e.write("library/Movie/Movie.mkv", "movie"))
+	writeTemp := func(content string) string {
+		t.Helper()
+		f, tmp, err := e.j.CreateTemp(dir, "Movie.en.srt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(tmp, fsjournal.TempFileSuffix) || filepath.Dir(tmp) != dir {
+			t.Fatalf("temp path %q", tmp)
+		}
+		if _, err := f.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return tmp
+	}
+
+	dst := filepath.Join(dir, "Movie.en.srt")
+	g := e.begin()
+	g.Rename(writeTemp("first"), dst)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, dst, "first")
+
+	// Replacing it retires the old subtitle once the new one is in place.
+	g = e.begin()
+	g.Rename(writeTemp("second"), dst)
+	g.Retire(dst, dst)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, dst, "second")
+
+	// An unpublished write is swept.
+	g = e.begin()
+	tmp := writeTemp("third")
+	g.Rename(tmp, dst)
+	g.Retire(dst, dst)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, dst, "second")
+	assertContent(t, tmp, "third")
+	e.lock.Unlock()
+	if _, err := e.j.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertMissing(t, tmp)
+	if got := names(t, dir); !slices.Equal(got, []string{"Movie.en.srt", "Movie.mkv"}) {
+		t.Fatalf("movie dir = %v", got)
+	}
+
+	if _, _, err := e.j.CreateTemp(filepath.Dir(e.root), "x"); !errors.Is(err, fsjournal.ErrOutsideRoots) {
+		t.Fatalf("temp outside the roots = %v", err)
+	}
+}
+
+func TestSettleFinishesAGroupACrashLeftCommitted(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/Movie/Movie.mkv")
+	g := e.begin()
+	g.Place(src, dst, fsjournal.PlaceLink)
+	g.RemoveSource(src, dst)
+	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
+	_, _ = g.Close(ctx)
+
+	report, err := e.j.Settle(ctx, e.lock)
+	if err != nil || report.RolledForward != 1 || len(report.Problems) != 0 {
+		t.Fatalf("settle: %v %+v", err, report)
+	}
+	assertMissing(t, src)
+	assertContent(t, dst, "release")
+	if got := strings.Join(e.statuses(), " "); got != "place:done remove_source:done" {
+		t.Fatalf("ops = %s", got)
+	}
+}
