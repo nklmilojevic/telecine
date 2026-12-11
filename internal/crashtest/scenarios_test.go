@@ -16,6 +16,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/invariants"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -210,6 +211,7 @@ func crossDevice(w *World, cfg *importer.Config) {
 		}
 		return os.Rename(src, dst)
 	}
+	cfg.FS = hookfs.CrossDevice(w.Downloads, nil)
 }
 
 // offerMovie seeds Arrival and offers r.

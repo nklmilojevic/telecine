@@ -82,9 +82,8 @@ type DownloadPollResult struct {
 
 // HousekeepingResult summarizes cleanup actions performed by Housekeeping.
 type HousekeepingResult struct {
-	ExpiredCacheDeleted int64    `json:"expiredCacheDeleted"`
-	OldCommandsPruned   int64    `json:"oldCommandsPruned"`
-	TempFilesRemoved    []string `json:"tempFilesRemoved,omitempty"`
+	ExpiredCacheDeleted int64 `json:"expiredCacheDeleted"`
+	OldCommandsPruned   int64 `json:"oldCommandsPruned"`
 }
 
 type mediaManagementStored struct {
@@ -2311,8 +2310,9 @@ func (s *Service) RenameMovies(ctx context.Context, movieIDs []int64) (int, erro
 	return total, nil
 }
 
-// Housekeeping purges expired metadata cache entries, prunes old terminal commands,
-// and cleans up leftover *.telecine.tmp files across configured root folders.
+// Housekeeping purges expired metadata cache entries and prunes old terminal
+// commands. Leftover temp files are swept only by startup recovery, when no
+// file journal group can be using them.
 func (s *Service) Housekeeping(ctx context.Context) (HousekeepingResult, error) {
 	now := s.nowFn().UTC()
 	var res HousekeepingResult
@@ -2332,19 +2332,6 @@ func (s *Service) Housekeeping(ctx context.Context) (HousekeepingResult, error) 
 		return res, fmt.Errorf("prune old commands: %w", err)
 	}
 	res.OldCommandsPruned = prunedCmds
-
-	roots, err := s.loadRootFolders(ctx)
-	if err != nil {
-		return res, err
-	}
-	if len(roots) > 0 {
-		removed, cerr := importer.CleanupStaleTempFiles(ctx, roots)
-		if cerr != nil {
-			return res, fmt.Errorf("cleanup stale temp files: %w", cerr)
-		}
-		res.TempFilesRemoved = removed
-	}
-
 	return res, nil
 }
 

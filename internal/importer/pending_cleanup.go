@@ -85,7 +85,7 @@ func moviePendingCleanupKey(movieID int64) string {
 
 // MovieCleanupPending reports whether a movie has an unfinished file journal
 // group, a download file whose removal recovery refused that is still there,
-// or cleanup from before the journal that is not converted yet.
+// or cleanup from before the journal that could not be converted.
 // Callers changing its path must hold the fsjournal media lock until the update completes.
 func MovieCleanupPending(ctx context.Context, st *store.Store, movieID int64) (bool, error) {
 	open, err := fsjournal.HasOpenOps(ctx, st.ReadQueries(), fsjournal.Movie(movieID))

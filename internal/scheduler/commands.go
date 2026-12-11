@@ -330,10 +330,9 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 			return "", err
 		}
 		return fmt.Sprintf(
-			"Housekeeping removed %d cache entries, %d old commands, %d temp files",
+			"Housekeeping removed %d cache entries and %d old commands",
 			res.ExpiredCacheDeleted,
 			res.OldCommandsPruned,
-			len(res.TempFilesRemoved),
 		), nil
 	})
 	r.RegisterHandler(CommandSeriesSearch, func(ctx context.Context, cmd domain.Command) (string, error) {
