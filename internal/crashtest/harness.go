@@ -45,7 +45,8 @@ type Scenario struct {
 	Skip string
 	// Short scenarios also run under -short.
 	Short bool
-	// RemovesDownload scenarios must reach a client removal in their dry run.
+	// RemovesDownload scenarios must complete a client removal, item and
+	// payload, in their dry run.
 	RemovesDownload bool
 	// Seed creates database rows and files. It runs before anything else.
 	Seed func(ctx context.Context, w *World) error
@@ -59,8 +60,15 @@ type Scenario struct {
 	Keepers []invariants.Keeper
 	// Verify checks scenario-specific outcomes on the restarted store, such as
 	// "the download was imported" after a run that completed (crashedAt nil).
-	// Each returned problem is reported as a Postcondition violation.
-	Verify func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) []string
+	// Each problem is reported as a Postcondition violation about its
+	// subject; an error means the check itself could not run.
+	Verify func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error)
+}
+
+// Problem is one failed postcondition: what it is about (stable across runs,
+// it is part of the baseline key) and what was wrong.
+type Problem struct {
+	Subject, Detail string
 }
 
 // Postcondition marks a failed Scenario.Verify check.
@@ -71,9 +79,12 @@ const Postcondition invariants.Invariant = "postcondition"
 type Outcome struct {
 	AbortAt int
 	// Step is where the process stopped, nil when the scenario completed.
-	Step       *Step
-	RunErr     error
-	Violations []invariants.Violation
+	Step   *Step
+	RunErr error
+	// ClientRemovals counts removals the client finished, item and payload,
+	// while the scenario ran.
+	ClientRemovals int
+	Violations     []invariants.Violation
 }
 
 const runTimeout = 60 * time.Second
@@ -82,7 +93,7 @@ const runTimeout = 60 * time.Second
 // abort point (zero: never), then restarts and checks the invariants. It
 // returns the outcome and every abort point the run reached. Paths under dir
 // in violations are made relative to it.
-func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []Step, error) {
+func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, _ []Step, runErr error) {
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return Outcome{}, nil, err
@@ -93,17 +104,23 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 	}
 	crasher := NewCrasher(dir, abortAt)
 	// Joining the scenario before closing its store is what makes a replay
-	// release everything it holds.
+	// release everything it holds. After inspection the worker's context is
+	// cancelled so it stops early; a worker that still does not exit is a
+	// harness error, and its store is closed only once it does.
+	workerCtx, stopWorker := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	started := false
 	defer func() {
+		stopWorker()
 		crasher.Release()
 		if started {
 			select {
 			case err := <-done:
 				_ = err // What a released replay does is never inspected.
 			case <-time.After(runTimeout):
-				return // Never close a store under a worker that is still running.
+				runErr = errors.Join(runErr, fmt.Errorf("released scenario did not exit within %s", runTimeout))
+				go func() { <-done; _ = w.Store.Close() }()
+				return
 			}
 		}
 		_ = w.Store.Close()
@@ -135,11 +152,17 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 		removalViolations = append(removalViolations, vs...)
 		removalErr = errors.Join(removalErr, err)
 	}
+	removals := 0
+	w.Client.afterRemove = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		removals++
+	}
 	crasher.Arm()
 
 	out := Outcome{AbortAt: abortAt}
 	started = true
-	go func() { done <- sc.Run(ctx, w, svc) }()
+	go func() { done <- sc.Run(workerCtx, w, svc) }()
 	select {
 	case out.RunErr = <-done:
 		started = false
@@ -166,6 +189,7 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 	defer func() { _ = restarted.Close() }()
 	mu.Lock()
 	removed, rerr := append([]invariants.Violation(nil), removalViolations...), removalErr
+	out.ClientRemovals = removals
 	mu.Unlock()
 	if rerr != nil {
 		return Outcome{}, nil, rerr
@@ -176,8 +200,12 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 	}
 	vs = append(vs, removed...)
 	if sc.Verify != nil {
-		for _, problem := range sc.Verify(ctx, w, restarted, out.Step) {
-			vs = append(vs, invariants.Violation{Invariant: Postcondition, Subject: sc.Name, Detail: problem})
+		problems, err := sc.Verify(ctx, w, restarted, out.Step)
+		if err != nil {
+			return Outcome{}, nil, fmt.Errorf("verify: %w", err)
+		}
+		for _, p := range problems {
+			vs = append(vs, invariants.Violation{Invariant: Postcondition, Subject: p.Subject, Detail: p.Detail})
 		}
 	}
 	prefix := dir + string(filepath.Separator)

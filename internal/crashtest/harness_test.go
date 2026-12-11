@@ -62,25 +62,25 @@ func TestCrashStopsTheProcessAtTheAbortPointWithoutRunningDeferredCleanup(t *tes
 			return commit(ctx, w, 3)
 		},
 		Keepers: []invariants.Keeper{{Name: "kept", SHA256: ContentSum(content)}},
-		Verify: func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) []string {
-			var problems []string
+		Verify: func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+			var problems []Problem
 			if _, err := os.Stat(filepath.Join(w.DataDir, "stale.telecine.tmp")); !errors.Is(err, fs.ErrNotExist) {
-				problems = append(problems, "startup left the data directory's temp file")
+				problems = append(problems, Problem{"data dir", "startup left the data directory's temp file"})
 			}
 			var committed []string
 			rows, err := st.ReaderDB().QueryContext(ctx, `SELECT key FROM settings WHERE key LIKE 'self-test:%' ORDER BY key`)
 			if err != nil {
-				return append(problems, err.Error())
+				return nil, err
 			}
 			defer func() { _ = rows.Close() }()
 			for rows.Next() {
 				var k string
 				if err := rows.Scan(&k); err != nil {
-					return append(problems, err.Error())
+					return nil, err
 				}
 				committed = append(committed, k)
 			}
-			return append(problems, fmt.Sprintf("committed %v", committed))
+			return append(problems, Problem{"committed rows", fmt.Sprintf("committed %v", committed)}), rows.Err()
 		},
 	}
 
@@ -133,15 +133,17 @@ func TestAbortAtAClientRemovalLeavesTheItemAndItsFiles(t *testing.T) {
 		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
 			return w.Client.RemoveItem(ctx, r.id, true)
 		},
-		Verify: func(ctx context.Context, w *World, _ *store.Store, crashedAt *Step) []string {
+		Verify: func(ctx context.Context, w *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
 			items, err := w.Client.GetItems(ctx)
 			if err != nil {
-				return []string{err.Error()}
+				return nil, err
 			}
 			_, statErr := os.Stat(r.dir(w))
-			return []string{fmt.Sprintf("items=%d payload=%v", len(items), statErr == nil)}
+			return []Problem{{"client state", fmt.Sprintf("items=%d payload=%v", len(items), statErr == nil)}}, nil
 		},
 	}
+	// Nothing proves this download imported: the finished removal must be
+	// reported as I3, the one stopped before it must not.
 	for abortAt, want := range map[int]string{1: "items=1 payload=true", 0: "items=0 payload=false"} {
 		out, _, err := Run(context.Background(), t.TempDir(), sc, abortAt)
 		if err != nil {
@@ -155,6 +157,12 @@ func TestAbortAtAClientRemovalLeavesTheItemAndItsFiles(t *testing.T) {
 		}
 		if !slices.Equal(post, []string{want}) {
 			t.Errorf("abort at %d: %v, want %q", abortAt, post, want)
+		}
+		if got, wantI3 := slices.Contains(invariantsOf(out.Violations), invariants.I3RemovalProof), abortAt == 0; got != wantI3 {
+			t.Errorf("abort at %d: I3 reported = %v, want %v (%v)", abortAt, got, wantI3, out.Violations)
+		}
+		if wantRemovals := map[int]int{0: 1, 1: 0}[abortAt]; out.ClientRemovals != wantRemovals {
+			t.Errorf("abort at %d: %d finished removals, want %d", abortAt, out.ClientRemovals, wantRemovals)
 		}
 	}
 }
@@ -208,7 +216,21 @@ func TestOnlyStoppedTorrentsAndCompletedUsenetJobsAreRemovable(t *testing.T) {
 	if err := w.UseUsenetClient(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if job := w.CompletedItem("C", "c", "/dl/c", w.Now, "movies", true); !job.CanBeRemoved {
+	if job := w.CompletedItem("C", "c", "/dl/c", w.Now, "movies", false); !job.CanBeRemoved {
 		t.Fatalf("completed usenet job %+v is not removable", job)
+	}
+}
+
+func TestStepDetailsAreRelativeToTheWorldIncludingDotDotNames(t *testing.T) {
+	c := NewCrasher("/world", 0)
+	for in, want := range map[string]string{
+		"/world/..extras/a.mkv": "..extras/a.mkv",
+		"/world/movies/a.mkv":   "movies/a.mkv",
+		"/elsewhere/a.mkv":      "/elsewhere/a.mkv",
+		"/world":                ".",
+	} {
+		if got := c.rel(in); got != want {
+			t.Errorf("rel(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

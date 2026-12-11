@@ -2,15 +2,18 @@ package crashtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/invariants"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -252,27 +255,69 @@ func importExtraSubtitles(ctx context.Context, w *World, hardlink bool) error {
 // imported is a postcondition for runs that complete: every content must be
 // the content of a catalogued file that is on disk, and every extra content
 // must be somewhere under the library roots.
-func imported(r release) func(context.Context, *World, *store.Store, *Step) []string {
-	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) []string {
+type verifyFunc = func(context.Context, *World, *store.Store, *Step) ([]Problem, error)
+
+// imported is a postcondition for runs that complete: every video must be
+// the content of a catalogued file that is on disk, and every extra must be
+// somewhere under the library roots. Each file is its own subject.
+func imported(r release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
 		if crashedAt != nil {
-			return nil
+			return nil, nil
 		}
 		catalogued, err := catalogContents(ctx, st)
 		if err != nil {
-			return []string{err.Error()}
+			return nil, err
 		}
-		var problems []string
+		var problems []Problem
 		for name, content := range r.videos {
 			if !catalogued[ContentSum(content)] {
-				problems = append(problems, name+" is not catalogued in the library")
+				problems = append(problems, Problem{"imported " + name, "not catalogued in the library"})
 			}
 		}
 		for name, content := range r.extras {
 			if !contentUnder(ContentSum(content), w.Movies, w.TV) {
-				problems = append(problems, name+" is not in the library")
+				problems = append(problems, Problem{"imported " + name, "not in the library"})
 			}
 		}
-		return problems
+		return problems, nil
+	}
+}
+
+// removedFromClient is a postcondition for runs that complete: the client no
+// longer lists r and r's files were deleted with it.
+func removedFromClient(r release) verifyFunc {
+	return func(ctx context.Context, w *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
+		if crashedAt != nil {
+			return nil, nil
+		}
+		items, err := w.Client.GetItems(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var problems []Problem
+		if slices.ContainsFunc(items, func(it download.DownloadItem) bool { return strings.EqualFold(it.DownloadID, r.id) }) {
+			problems = append(problems, Problem{"removed " + r.id, "still listed by the client"})
+		}
+		if _, err := os.Stat(r.dir(w)); !errors.Is(err, fs.ErrNotExist) {
+			problems = append(problems, Problem{"removed " + r.id, "its files were not deleted"})
+		}
+		return problems, nil
+	}
+}
+
+// all combines postconditions.
+func all(checks ...verifyFunc) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		var out []Problem
+		for _, check := range checks {
+			problems, err := check(ctx, w, st, crashedAt)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, problems...)
+		}
+		return out, nil
 	}
 }
 
@@ -312,18 +357,18 @@ func contentUnder(sum string, roots ...string) bool {
 
 // renamed is the postcondition of the rename scenarios: after a completed
 // run no catalogued file keeps the hand-made name.
-func renamed(ctx context.Context, _ *World, st *store.Store, crashedAt *Step) []string {
+func renamed(ctx context.Context, _ *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
 	if crashedAt != nil {
-		return nil
+		return nil, nil
 	}
 	var n int
 	if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT path FROM movie_files UNION ALL SELECT path FROM episode_files) WHERE path LIKE '%misnamed.mkv'`).Scan(&n); err != nil {
-		return []string{err.Error()}
+		return nil, err
 	}
 	if n > 0 {
-		return []string{"the misnamed file was not renamed"}
+		return []Problem{{"renamed misnamed.mkv", "the file kept its hand-made name"}}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func withSubtitle(r release) release {
@@ -366,13 +411,13 @@ func scenarios() []Scenario {
 		{
 			Name: "movie/first-import-move", RemovesDownload: true, Short: true,
 			Seed: offerMovie(arrival1080, true), Configure: hardlinks(false), Run: runPoll,
-			Verify:  imported(arrival1080),
+			Verify:  all(imported(arrival1080), removedFromClient(arrival1080)),
 			Keepers: arrival1080.keepers(),
 		},
 		{
 			Name: "movie/first-import-cross-device-move", RemovesDownload: true, Short: true,
 			Seed: offerMovie(arrival1080, true), Configure: crossDevice, Run: runPoll,
-			Verify:  imported(arrival1080),
+			Verify:  all(imported(arrival1080), removedFromClient(arrival1080)),
 			Keepers: arrival1080.keepers(),
 		},
 		{
@@ -460,7 +505,7 @@ func scenarios() []Scenario {
 				}
 				return severance1080.offer(w, "tv", true)
 			},
-			Configure: crossDevice, Run: runPoll, Verify: imported(severance1080),
+			Configure: crossDevice, Run: runPoll, Verify: all(imported(severance1080), removedFromClient(severance1080)),
 			Keepers: severance1080.keepers(),
 		},
 		{
@@ -471,7 +516,7 @@ func scenarios() []Scenario {
 				}
 				return andorPack.offer(w, "tv", true)
 			},
-			Configure: hardlinks(false), Run: runPoll, Verify: imported(andorPack),
+			Configure: hardlinks(false), Run: runPoll, Verify: all(imported(andorPack), removedFromClient(andorPack)),
 			Keepers: andorPack.keepers(),
 		},
 		{
@@ -507,7 +552,7 @@ func scenarios() []Scenario {
 				return severanceSub.offer(w, "tv", true)
 			},
 			Configure: hardlinks(false), Run: runPoll,
-			Verify:  imported(severanceSub),
+			Verify:  all(imported(severanceSub), removedFromClient(severanceSub)),
 			Keepers: concat(severanceSub.keepers(), []invariants.Keeper{{Name: "subtitle", SHA256: ContentSum(severanceSub.extras["Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"])}}),
 		},
 		{

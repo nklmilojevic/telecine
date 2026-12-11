@@ -66,7 +66,10 @@ func normalizeSubject(s string) string {
 // only shrink.
 func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 	observed := make(map[failure]string)
+	// ran holds scenarios replayed at every abort point; partial those a
+	// -run filter or a failure cut short.
 	ran := make(map[string]bool)
+	partial := make(map[string]bool)
 	declared := make(map[string]bool)
 	for _, sc := range scenarios() {
 		declared[sc.Name] = true
@@ -79,8 +82,10 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 			if testing.Short() && !sc.Short {
 				t.Skip("runs without -short")
 			}
-			ran[sc.Name] = true
-			for _, o := range enumerate(t, sc) {
+			outcomes, complete := enumerate(t, sc)
+			ran[sc.Name] = complete
+			partial[sc.Name] = !complete
+			for _, o := range outcomes {
 				for _, v := range o.violations {
 					t.Logf("%s: %s", o.site, v)
 					f := failure{sc.Name, o.site, string(v.Invariant), normalizeSubject(v.Subject)}
@@ -96,7 +101,16 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 		if t.Failed() {
 			t.Fatalf("not rewriting %s: a scenario did not run to the end", expectedFailuresFile)
 		}
-		writeExpectedFailures(t, regeneratedBaseline(observed, readExpectedFailures(t), ran, declared))
+		for name, cut := range partial {
+			if cut {
+				t.Fatalf("not rewriting %s: %s was not replayed at every abort point", expectedFailuresFile, name)
+			}
+		}
+		next, err := updatedBaseline(observed, readExpectedFailures(t), ran, declared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeExpectedFailures(t, next)
 		return
 	}
 	unexpected, fixed := compareWithBaseline(observed, readExpectedFailures(t), ran, declared)
@@ -126,6 +140,47 @@ func compareWithBaseline(observed map[failure]string, expected map[failure]bool,
 	slices.Sort(unexpected)
 	slices.Sort(fixed)
 	return unexpected, fixed
+}
+
+// updatedBaseline is what -update writes. With no baseline file yet it
+// bootstraps from what this run observed. An existing baseline may only
+// shrink: a violation it does not list is refused, never written.
+func updatedBaseline(observed map[failure]string, expected map[failure]bool, ran, declared map[string]bool) ([]failure, error) {
+	if expected != nil {
+		if unexpected, _ := compareWithBaseline(observed, expected, ran, declared); len(unexpected) > 0 {
+			return nil, fmt.Errorf("refusing to add violations to %s; fix them instead:\n%s", expectedFailuresFile, strings.Join(unexpected, "\n"))
+		}
+	}
+	return regeneratedBaseline(observed, expected, ran, declared), nil
+}
+
+func TestUpdatingTheBaselineRefusesNewViolationsButBootstrapsAMissingOne(t *testing.T) {
+	listed := failure{"movie/upgrade", "completed", "I4", "a"}
+	added := failure{"movie/upgrade", "completed", "I4", "b"}
+	names := map[string]bool{"movie/upgrade": true}
+	if _, err := updatedBaseline(map[failure]string{listed: "", added: ""}, map[failure]bool{listed: true}, names, names); err == nil {
+		t.Fatal("update accepted a violation the baseline does not list")
+	}
+	if _, err := updatedBaseline(map[failure]string{listed: ""}, map[failure]bool{}, names, names); err == nil {
+		t.Fatal("update accepted a violation into an existing empty baseline")
+	}
+	next, err := updatedBaseline(map[failure]string{added: ""}, nil, names, names)
+	if err != nil || !slices.Equal(next, []failure{added}) {
+		t.Fatalf("bootstrap = %v, %v; want the observed violation", next, err)
+	}
+	if next, err := updatedBaseline(nil, map[failure]bool{listed: true}, names, names); err != nil || len(next) != 0 {
+		t.Fatalf("shrinking = %v, %v; want the fixed entry dropped", next, err)
+	}
+}
+
+func TestOneListedPostconditionDoesNotMaskAnother(t *testing.T) {
+	listed := failure{"tv/download-id-reuse", "completed", string(Postcondition), "imported a.mkv"}
+	other := failure{"tv/download-id-reuse", "completed", string(Postcondition), "removed SEV"}
+	names := map[string]bool{"tv/download-id-reuse": true}
+	unexpected, _ := compareWithBaseline(map[failure]string{listed: "", other: ""}, map[failure]bool{listed: true}, names, names)
+	if len(unexpected) != 1 || !strings.HasPrefix(unexpected[0], other.String()) {
+		t.Fatalf("unexpected = %v, want only the unlisted postcondition", unexpected)
+	}
 }
 
 // regeneratedBaseline is the new list for -update: what this run observed,
@@ -177,7 +232,7 @@ type observedOutcome struct {
 // enumerate runs sc once to count its abort points, then once per abort
 // point, requiring every replay to reach the same sites in the same order as
 // the dry run.
-func enumerate(t *testing.T, sc Scenario) []observedOutcome {
+func enumerate(t *testing.T, sc Scenario) (outcomes []observedOutcome, complete bool) {
 	t.Helper()
 	ctx := context.Background()
 	dry, steps, err := Run(ctx, t.TempDir(), sc, 0)
@@ -193,11 +248,12 @@ func enumerate(t *testing.T, sc Scenario) []observedOutcome {
 	for i, s := range steps {
 		t.Logf("abort point %d: %s %s", i+1, s.Kind, s.Detail)
 	}
-	if sc.RemovesDownload && !slices.ContainsFunc(steps, func(s Step) bool { return s.Kind == StepClientRemove }) {
-		t.Fatal("scenario is meant to remove its download from the client but its dry run never did")
+	if sc.RemovesDownload && dry.ClientRemovals == 0 {
+		t.Fatal("scenario is meant to remove its download from the client but its dry run never finished a removal")
 	}
-	outcomes := []observedOutcome{{site: siteOf(steps, 0), violations: dry.Violations}}
+	outcomes = []observedOutcome{{site: siteOf(steps, 0), violations: dry.Violations}}
 	var mu sync.Mutex
+	replayed := 0
 	t.Run("abort", func(t *testing.T) {
 		for k := 1; k <= len(steps); k++ {
 			t.Run(strconv.Itoa(k), func(t *testing.T) {
@@ -211,11 +267,12 @@ func enumerate(t *testing.T, sc Scenario) []observedOutcome {
 				}
 				mu.Lock()
 				outcomes = append(outcomes, observedOutcome{site: siteOf(steps, k), violations: o.Violations})
+				replayed++
 				mu.Unlock()
 			})
 		}
 	})
-	return outcomes
+	return outcomes, replayed == len(steps)
 }
 
 func readExpectedFailures(t *testing.T) map[failure]bool {

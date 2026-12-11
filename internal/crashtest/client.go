@@ -21,6 +21,8 @@ type FakeClient struct {
 	// beforeRemove runs before an item is removed; the harness uses it as an
 	// abort point and to check the removal's proof at that moment.
 	beforeRemove func(invariants.ClientRemoval)
+	// afterRemove runs once an item and any requested payload are gone.
+	afterRemove func()
 
 	mu    sync.Mutex
 	items []download.DownloadItem
@@ -101,6 +103,11 @@ func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData
 					return err
 				}
 			}
+		}
+	}
+	if c.afterRemove != nil {
+		for range matched {
+			c.afterRemove()
 		}
 	}
 	return nil

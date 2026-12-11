@@ -119,7 +119,7 @@ var sourceHoldDigest = regexp.MustCompile(`\.telecine-source-[0-9a-f]{16}`)
 // rel shows p relative to the world and without per-run digests, so the
 // same abort site has the same detail in every run.
 func (c *Crasher) rel(p string) string {
-	if r, err := filepath.Rel(c.base, p); err == nil && !strings.HasPrefix(r, "..") {
+	if r, err := filepath.Rel(c.base, p); err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 		p = r
 	}
 	return sourceHoldDigest.ReplaceAllString(p, ".telecine-source-*")
