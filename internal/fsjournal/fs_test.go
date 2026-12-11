@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/fsjournal/faultfs"
@@ -357,8 +359,7 @@ func TestCopyRefusesAPublishedEntryThatIsNotItsCopy(t *testing.T) {
 		if err := ffs.Remove(newpath); err != nil {
 			return err
 		}
-		ffs.WriteFile(newpath, []byte("swapped"))
-		return nil
+		return writeVia(ffs, newpath, "swapped")
 	}}
 	want, _, err := fsjournal.CaptureIdentity(ctx, ffs, "/d/src")
 	if err != nil {
@@ -402,5 +403,90 @@ func TestCopyStopsReadingAtTheRecordedSize(t *testing.T) {
 	}
 	if _, ok := ffs.Tree()["/d/dst"]; ok {
 		t.Fatal("published a grown source")
+	}
+}
+
+// writeVia creates path through ordinary FS calls, so faultfs tracks it as
+// any other pending change.
+func writeVia(fsys fsjournal.FS, path, content string) error {
+	f, err := fsys.CreateExcl(path, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write([]byte(content)); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func TestOpenRefusesFIFOsAndSymlinksWithoutBlocking(t *testing.T) {
+	root := tempRoot(t)
+	fifo := filepath.Join(root, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	target := filepath.Join(root, "target")
+	writeOS(t, target, "x")
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{fifo, link} {
+		done := make(chan error, 1)
+		go func() {
+			f, err := (fsjournal.OS{}).Open(p)
+			if err == nil {
+				_ = f.Close()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("opened %q as a journal input", p)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("opening %q blocked", p)
+		}
+	}
+}
+
+func TestCopyLeavesATempReplacedWhileStagingAlone(t *testing.T) {
+	ctx := context.Background()
+	ffs := faultfs.New()
+	ffs.WriteFile("/d/src", []byte("release"))
+	want, _, err := fsjournal.CaptureIdentity(ctx, ffs, "/d/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := fsjournal.TempPathFor("/d/dst")
+	swap := func(fail bool) func(fsjournal.Identity) error {
+		return func(fsjournal.Identity) error {
+			if err := ffs.Remove(tmp); err != nil {
+				return err
+			}
+			if err := writeVia(ffs, tmp, "someone else"); err != nil {
+				return err
+			}
+			if fail {
+				return errors.New("staging failed")
+			}
+			return nil
+		}
+	}
+	if _, err := fsjournal.CopyAtomic(ctx, ffs, "/d/src", "/d/dst", want, swap(true)); err == nil {
+		t.Fatal("copy succeeded although staging failed")
+	}
+	if data, err := ffs.ReadFile(tmp); err != nil || string(data) != "someone else" {
+		t.Fatalf("cleanup removed a temp entry it no longer owned: %q %v", data, err)
+	}
+	if err := ffs.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsjournal.CopyAtomic(ctx, ffs, "/d/src", "/d/dst", want, swap(false)); err == nil {
+		t.Fatal("copy published a temp entry replaced while staging")
+	}
+	if _, ok := ffs.Tree()["/d/dst"]; ok {
+		t.Fatal("a replaced temp entry was moved to the destination")
 	}
 }

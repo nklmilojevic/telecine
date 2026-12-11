@@ -43,10 +43,10 @@ func (q *Queries) CommitFileOpGroup(ctx context.Context, groupID string) (int64,
 
 const insertFileOp = `-- name: InsertFileOp :one
 INSERT INTO file_ops (
-    group_id, seq, job_id, media_type, media_id, kind,
+    group_id, seq, job_id, media_type, media_id, kind, place_mode,
     src, dst, hold_path, src_identity, dst_identity, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
-RETURNING id, group_id, seq, job_id, media_type, media_id, kind, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
+RETURNING id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at
 `
 
 type InsertFileOpParams struct {
@@ -56,6 +56,7 @@ type InsertFileOpParams struct {
 	MediaType   string        `json:"media_type"`
 	MediaID     int64         `json:"media_id"`
 	Kind        string        `json:"kind"`
+	PlaceMode   string        `json:"place_mode"`
 	Src         string        `json:"src"`
 	Dst         string        `json:"dst"`
 	HoldPath    string        `json:"hold_path"`
@@ -72,6 +73,7 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 		arg.MediaType,
 		arg.MediaID,
 		arg.Kind,
+		arg.PlaceMode,
 		arg.Src,
 		arg.Dst,
 		arg.HoldPath,
@@ -88,6 +90,7 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 		&i.MediaType,
 		&i.MediaID,
 		&i.Kind,
+		&i.PlaceMode,
 		&i.Src,
 		&i.Dst,
 		&i.HoldPath,
@@ -101,7 +104,7 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 }
 
 const listFileOpsByGroup = `-- name: ListFileOpsByGroup :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops WHERE group_id = ? ORDER BY seq
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops WHERE group_id = ? ORDER BY seq
 `
 
 func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]FileOp, error) {
@@ -121,6 +124,7 @@ func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]Fil
 			&i.MediaType,
 			&i.MediaID,
 			&i.Kind,
+			&i.PlaceMode,
 			&i.Src,
 			&i.Dst,
 			&i.HoldPath,
@@ -144,7 +148,7 @@ func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]Fil
 }
 
 const listOpenFileOps = `-- name: ListOpenFileOps :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
 WHERE status IN ('intent', 'applied')
 ORDER BY group_id, seq
 `
@@ -166,6 +170,7 @@ func (q *Queries) ListOpenFileOps(ctx context.Context) ([]FileOp, error) {
 			&i.MediaType,
 			&i.MediaID,
 			&i.Kind,
+			&i.PlaceMode,
 			&i.Src,
 			&i.Dst,
 			&i.HoldPath,
@@ -189,7 +194,7 @@ func (q *Queries) ListOpenFileOps(ctx context.Context) ([]FileOp, error) {
 }
 
 const listOpenFileOpsForMedia = `-- name: ListOpenFileOpsForMedia :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied')
 ORDER BY group_id, seq
 `
@@ -216,6 +221,7 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 			&i.MediaType,
 			&i.MediaID,
 			&i.Kind,
+			&i.PlaceMode,
 			&i.Src,
 			&i.Dst,
 			&i.HoldPath,
@@ -240,7 +246,7 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 
 const markFileOpDone = `-- name: MarkFileOpDone :execrows
 UPDATE file_ops SET status = 'done', finished_at = ?
-WHERE id = ? AND status IN ('intent', 'applied')
+WHERE id = ? AND status = 'applied'
 `
 
 type MarkFileOpDoneParams struct {
@@ -256,8 +262,8 @@ func (q *Queries) MarkFileOpDone(ctx context.Context, arg MarkFileOpDoneParams) 
 	return result.RowsAffected()
 }
 
-const setFileOpDstIdentity = `-- name: SetFileOpDstIdentity :exec
-UPDATE file_ops SET dst_identity = ? WHERE id = ?
+const setFileOpDstIdentity = `-- name: SetFileOpDstIdentity :execrows
+UPDATE file_ops SET dst_identity = ? WHERE id = ? AND status = 'intent'
 `
 
 type SetFileOpDstIdentityParams struct {
@@ -265,7 +271,10 @@ type SetFileOpDstIdentityParams struct {
 	ID          int64  `json:"id"`
 }
 
-func (q *Queries) SetFileOpDstIdentity(ctx context.Context, arg SetFileOpDstIdentityParams) error {
-	_, err := q.db.ExecContext(ctx, setFileOpDstIdentity, arg.DstIdentity, arg.ID)
-	return err
+func (q *Queries) SetFileOpDstIdentity(ctx context.Context, arg SetFileOpDstIdentityParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setFileOpDstIdentity, arg.DstIdentity, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

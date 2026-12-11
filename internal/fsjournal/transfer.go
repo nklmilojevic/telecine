@@ -100,10 +100,19 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 	if err != nil {
 		return Identity{}, fmt.Errorf("create temp file %q: %w", tmp, err)
 	}
+	created, err := out.Stat()
+	if err != nil {
+		_ = out.Close()
+		return Identity{}, fmt.Errorf("stat temp file %q: %w", tmp, err)
+	}
 	published := false
 	defer func() {
-		if !published {
-			_ = out.Close()
+		if published {
+			return
+		}
+		_ = out.Close()
+		// Remove the temp only while it is still the entry this call made.
+		if cur, err := fsys.Lstat(tmp); err == nil && fsys.SysID(cur) != "" && fsys.SysID(cur) == fsys.SysID(created) {
 			_ = fsys.Remove(tmp)
 		}
 	}()
@@ -135,6 +144,9 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 		if err := staged(id); err != nil {
 			return Identity{}, err
 		}
+	}
+	if err := verifySnapshot(fsys, tmp, info); err != nil {
+		return Identity{}, fmt.Errorf("staged copy %q: %w", tmp, err)
 	}
 	if err := renameNoReplaceOrLink(fsys, tmp, dst); err != nil {
 		if errors.Is(err, fs.ErrExist) {

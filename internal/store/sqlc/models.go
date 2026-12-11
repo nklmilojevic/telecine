@@ -124,6 +124,7 @@ type FileOp struct {
 	MediaType   string         `json:"media_type"`
 	MediaID     int64          `json:"media_id"`
 	Kind        string         `json:"kind"`
+	PlaceMode   string         `json:"place_mode"`
 	Src         string         `json:"src"`
 	Dst         string         `json:"dst"`
 	HoldPath    string         `json:"hold_path"`

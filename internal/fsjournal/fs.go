@@ -15,6 +15,9 @@ import (
 // crash tests use a faulting implementation that loses unsynced state.
 type FS interface {
 	Lstat(name string) (fs.FileInfo, error)
+	// Open opens a regular file for reading. It does not follow a final
+	// symlink, never blocks on a FIFO or device, and fails on anything that
+	// is not a regular file.
 	Open(name string) (File, error)
 	// CreateExcl creates a new file for writing and fails if name exists.
 	CreateExcl(name string, perm fs.FileMode) (File, error)
@@ -47,7 +50,22 @@ var _ FS = OS{}
 
 func (OS) Lstat(name string) (fs.FileInfo, error) { return os.Lstat(name) }
 
-func (OS) Open(name string) (File, error) { return os.Open(name) }
+func (OS) Open(name string) (File, error) {
+	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fmt.Errorf("not a regular file (mode %s)", info.Mode())}
+	}
+	return f, nil
+}
 
 func (OS) CreateExcl(name string, perm fs.FileMode) (File, error) {
 	return os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
