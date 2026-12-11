@@ -223,15 +223,12 @@ func (w *World) restart(ctx context.Context) (*store.Store, error) {
 	return store.Open(ctx, filepath.Join(dst, filepath.Base(src)))
 }
 
-// startup runs the recovery serving performs before the scheduler starts
-// (cmd/telecine cleanupStartupTempFiles).
+// startup runs serving's startup recovery with the importer serving builds
+// (cmd/telecine runServe) on the restarted store.
 func startup(ctx context.Context, st *store.Store) error {
-	if _, err := importer.CleanupStaleTempFiles(ctx, []string{filepath.Dir(st.Path())}); err != nil {
-		return err
-	}
 	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), importer.DefaultConfig())
-	_, err := imp.CleanupStartupTempFiles(ctx)
-	return err
+	r := importer.RecoverAtStartup(ctx, imp, filepath.Dir(st.Path()))
+	return errors.Join(r.DataDirErr, r.RootsErr)
 }
 
 func (w *World) recoverAndCheck(ctx context.Context, st *store.Store, keepers []invariants.Keeper) ([]invariants.Violation, error) {

@@ -127,6 +127,24 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	}
 }
 
+// StartupRecovery reports what RecoverAtStartup removed and what it could not do.
+type StartupRecovery struct {
+	DataDirRemoved []string
+	DataDirErr     error
+	RootsRemoved   []string
+	RootsErr       error
+}
+
+// RecoverAtStartup is the single recovery step serving runs before the
+// scheduler starts. Today it removes stale temp files from the data directory
+// and from every root folder; errors are reported, not fatal.
+func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) StartupRecovery {
+	var r StartupRecovery
+	r.DataDirRemoved, r.DataDirErr = CleanupStaleTempFiles(ctx, []string{dataDir})
+	r.RootsRemoved, r.RootsErr = imp.CleanupStartupTempFiles(ctx)
+	return r
+}
+
 // CleanupStartupTempFiles removes leftover *.telecine.tmp files from all configured root folders.
 func (imp *Importer) CleanupStartupTempFiles(ctx context.Context) ([]string, error) {
 	roots, err := imp.effectiveRootFolders(ctx)

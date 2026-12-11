@@ -470,21 +470,20 @@ func cleanupStartupTempFiles(
 	imp *importer.Importer,
 	logger *slog.Logger,
 ) {
-	if removed, err := importer.CleanupStaleTempFiles(ctx, []string{dataDir}); err != nil {
-		logger.Warn("failed to clean stale temp files in data directory", slog.Any("error", err))
-	} else if len(removed) > 0 {
-		logger.Info("cleaned stale temp files in data directory", slog.Int("count", len(removed)))
+	r := importer.RecoverAtStartup(ctx, imp, dataDir)
+	if r.DataDirErr != nil {
+		logger.Warn("failed to clean stale temp files in data directory", slog.Any("error", r.DataDirErr))
+	} else if len(r.DataDirRemoved) > 0 {
+		logger.Info("cleaned stale temp files in data directory", slog.Int("count", len(r.DataDirRemoved)))
 	}
-
-	removed, err := imp.CleanupStartupTempFiles(ctx)
-	if err != nil {
-		if !errors.Is(err, importer.ErrInvalidConfiguration) {
-			logger.Warn("failed to clean stale temp files in root folders", slog.Any("error", err))
+	if r.RootsErr != nil {
+		if !errors.Is(r.RootsErr, importer.ErrInvalidConfiguration) {
+			logger.Warn("failed to clean stale temp files in root folders", slog.Any("error", r.RootsErr))
 		}
 		return
 	}
-	if len(removed) > 0 {
-		logger.Info("cleaned stale temp files in root folders", slog.Int("count", len(removed)))
+	if len(r.RootsRemoved) > 0 {
+		logger.Info("cleaned stale temp files in root folders", slog.Int("count", len(r.RootsRemoved)))
 	}
 }
 
