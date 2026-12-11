@@ -90,7 +90,7 @@ func (v *episodeVideoBinding) verify(ctx context.Context, st *store.Store, serie
 			return err
 		}
 		if ep.SeriesID != v.SeriesID || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != file.ID {
-			return ErrUnboundEpisodeSidecar
+			return fmt.Errorf("%w: episode link changed for %d", ErrUnboundEpisodeSidecar, episodeID)
 		}
 	}
 	path, err = ensureContainedNonSymlinkLeaf(seriesDir, path)

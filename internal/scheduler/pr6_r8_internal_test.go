@@ -124,7 +124,7 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 			},
 		}
 
-		err := svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", hooks)
+		err := svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", "", hooks)
 		if err == nil || !strings.Contains(err.Error(), "file identity changed") {
 			t.Fatalf("expected identity mismatch error, got %v", err)
 		}
@@ -189,7 +189,7 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 			},
 		}
 
-		err = svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", hooks)
+		err = svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", "", hooks)
 		if err == nil || !strings.Contains(err.Error(), "file identity changed") {
 			t.Fatalf("expected identity mismatch error for same-size/same-mtime inode replacement, got %v", err)
 		}
@@ -247,7 +247,7 @@ func TestTransferSidecarWithHooksVerifiesSourceIdentityBeforeMoveDelete(t *testi
 			},
 		}
 
-		if err := svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", hooks); err != nil {
+		if err := svc.transferSidecarWithHooks(ctx, src, dst, root, importer.TransferModeMove, "", "", hooks); err != nil {
 			t.Fatalf("transferSidecarWithHooks unmodified EXDEV: %v", err)
 		}
 		if _, err := os.Stat(src); !os.IsNotExist(err) {

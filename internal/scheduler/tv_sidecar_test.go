@@ -76,7 +76,7 @@ func TestTransferSidecarReconcilesBackupBeforeSameFileNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.transferSidecarSafely(context.Background(), src, dest, tmp, importer.TransferModeHardlink, ""); err != nil {
+	if err := svc.transferSidecarSafely(context.Background(), src, dest, tmp, importer.TransferModeHardlink, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
@@ -162,7 +162,7 @@ func TestPersistPlannedTVPendingSidecarsBackfillsLegacyMove(t *testing.T) {
 	if err := entry.recordMoveSource(tmp); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.persistPlannedTVPendingSidecars(ctx, 1, 2, "download", []tvPendingSidecarEntry{entry}, now); err != nil {
+	if _, err := svc.persistPlannedTVPendingSidecars(ctx, 1, 2, "download", []tvPendingSidecarEntry{entry}, now); err != nil {
 		t.Fatal(err)
 	}
 	pending, err := svc.loadTVPendingSidecars(ctx, 1, 2, "download")

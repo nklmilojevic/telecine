@@ -648,22 +648,24 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 		}
 	}
 
-	t.Run("pending retry requires the linked video", func(t *testing.T) {
-		video := filepath.Join(s1Dir, "other-video.mkv")
-		src := filepath.Join(allowedDir, "other-video.en.srt")
-		for _, path := range []string{video, src} {
-			if err := os.WriteFile(path, []byte("fixture"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		dest := strings.TrimSuffix(video, ".mkv") + ".en.srt"
-		entry := tvPendingSidecarEntry{SourcePath: src, DestPath: dest, VideoDest: video, EpisodeIDs: []int64{epRow.ID}, Mode: string(importer.TransferModeCopy)}
-		if err := svc.saveTVPendingSidecars(ctx, 1, series.ID, item.DownloadID, []tvPendingSidecarEntry{entry}, now); err != nil {
+	t.Run("pending retry requires all recorded episode links", func(t *testing.T) {
+		src := filepath.Join(allowedDir, "unlinked-video.en.srt")
+		if err := os.WriteFile(src, []byte("subtitle"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		dest := strings.TrimSuffix(committedVid, ".mkv") + ".en.srt"
+		persistBound(t, tvPendingSidecarEntry{SourcePath: src, DestPath: dest, VideoDest: committedVid, Mode: string(importer.TransferModeCopy)})
+		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE episodes SET episode_file_id = NULL WHERE id = ?`, epRow.ID); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := st.WriterDB().ExecContext(ctx, `UPDATE episodes SET episode_file_id = ? WHERE id = ?`, efRow.ID, epRow.ID); err != nil {
+				t.Error(err)
+			}
+		})
 		err := svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now, now)
-		if !errors.Is(err, importer.ErrUnboundEpisodeSidecar) {
-			t.Fatalf("expected retry to reject a video unlinked to its episodes, got %v", err)
+		if !errors.Is(err, importer.ErrUnboundEpisodeSidecar) || !strings.Contains(err.Error(), "episode link changed") {
+			t.Fatalf("expected retry to reject a changed episode link, got %v", err)
 		}
 		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("pending subtitle installed beside unlinked video: %v", err)
@@ -751,39 +753,20 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 		t.Fatalf("retry with no legacy source: %v", err)
 	}
 
-	t.Run("restore legacy source", func(t *testing.T) {
+	t.Run("restored legacy bytes do not establish source identity", func(t *testing.T) {
 		if err := os.WriteFile(destSub, []byte("library subtitle"), 0o644); err != nil {
 			t.Fatal(err)
-		}
-		if err := retry(); err == nil || !strings.Contains(err.Error(), "restore the original subtitle") {
-			t.Fatalf("library subtitle alone must not retire a legacy move: %v", err)
 		}
 		if err := os.WriteFile(missingSub, []byte("restored subtitle"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		svc.freeSpaceProvider = func(string) (int64, error) { return 0, nil }
-		t.Cleanup(func() { svc.freeSpaceProvider = nil })
-		if err := retry(); !errors.Is(err, ErrInsufficientDiskSpace) {
-			t.Fatalf("retry with insufficient free space: %v", err)
+		if err := retry(); !errors.Is(err, importer.ErrUnboundEpisodeSidecar) {
+			t.Fatalf("restoring unrecorded subtitle bytes authorized replay: %v", err)
 		}
-		pending, err := svc.loadTVPendingSidecars(ctx, 1, series.ID, item.DownloadID)
-		if err != nil || len(pending) != 1 || pending[0].MoveSourceSHA256 == "" {
-			t.Fatalf("restored source digest was not saved: %+v, %v", pending, err)
-		}
-		if got, err := os.ReadFile(destSub); err != nil || string(got) != "library subtitle" {
-			t.Fatalf("library subtitle = %q, %v", got, err)
-		}
-		svc.freeSpaceProvider = func(string) (int64, error) { return 1024, nil }
-		entry.MoveSourceSHA256, err = regularSidecarSHA256(missingSub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		persist()
-		if err := retry(); err != nil {
-			t.Fatalf("retry with restored subtitle: %v", err)
-		}
-		if got, err := os.ReadFile(destSub); err != nil || string(got) != "restored subtitle" {
-			t.Fatalf("restored library subtitle = %q, %v", got, err)
+		for path, want := range map[string]string{destSub: "library subtitle", missingSub: "restored subtitle"} {
+			if got, err := os.ReadFile(path); err != nil || string(got) != want {
+				t.Fatalf("subtitle at %q = %q, want %q: %v", path, got, want, err)
+			}
 		}
 	})
 
@@ -822,6 +805,10 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 	if err := os.WriteFile(missingSub, []byte("another subtitle"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	entry.SourceSHA256, err = regularSidecarSHA256(missingSub)
+	if err != nil {
+		t.Fatal(err)
+	}
 	avail := int64(0)
 	svc.freeSpaceProvider = func(string) (int64, error) { return avail, nil }
 	persist()
@@ -832,8 +819,20 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 		t.Fatalf("destination changed despite insufficient space: %q, %v", got, err)
 	}
 	avail = 1024
+	if err := os.WriteFile(missingSub, []byte("changed source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry(); err == nil || !strings.Contains(err.Error(), "no longer matches its saved digest") {
+		t.Fatalf("copy replay accepted changed source bytes: %v", err)
+	}
+	if got, err := os.ReadFile(destSub); err != nil || string(got) != "new subtitle" {
+		t.Fatalf("destination changed despite invalid source: %q, %v", got, err)
+	}
+	if err := os.WriteFile(missingSub, []byte("another subtitle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := retry(); err != nil {
-		t.Fatalf("retry with sufficient capacity: %v", err)
+		t.Fatalf("retry with original recorded bytes and sufficient capacity: %v", err)
 	}
 	if got, err := os.ReadFile(destSub); err != nil || string(got) != "another subtitle" {
 		t.Fatalf("retried subtitle = %q, %v", got, err)
@@ -890,7 +889,7 @@ func TestRound10SidecarTransferLongNamesSymlinkDestAndRecyclePreservation(t *tes
 	if err := os.WriteFile(longSrc, []byte("new-long-sub"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.transferSidecarSafely(ctx, longSrc, longDst, rootLong, importer.TransferModeCopy, ""); err != nil {
+	if err := svc.transferSidecarSafely(ctx, longSrc, longDst, rootLong, importer.TransferModeCopy, "", ""); err != nil {
 		t.Fatalf("expected long-basename sidecar replacement to succeed, got %v", err)
 	}
 	gotLong, err := os.ReadFile(longDst)
@@ -926,7 +925,7 @@ func TestRound10SidecarTransferLongNamesSymlinkDestAndRecyclePreservation(t *tes
 			}
 			t.Fatalf("create subtitle symlink fixture: %v", err)
 		}
-		if err := svc.transferSidecarSafely(ctx, symSrc, symDst, symRoot, importer.TransferModeCopy, ""); !errors.Is(err, importer.ErrPathTraversal) {
+		if err := svc.transferSidecarSafely(ctx, symSrc, symDst, symRoot, importer.TransferModeCopy, "", ""); !errors.Is(err, importer.ErrPathTraversal) {
 			t.Fatalf("expected ErrPathTraversal for symlink sidecarDest, got %v", err)
 		}
 		gotBak, berr := os.ReadFile(bakPath)

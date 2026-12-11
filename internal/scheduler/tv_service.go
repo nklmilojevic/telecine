@@ -1530,11 +1530,12 @@ func (s *Service) processPolledTVItem(
 			if err := s.validateTVImportFreeSpace(series, seriesDir, settings.tvMediaManagement, "", item.Protocol, item.CanMoveFiles, candidates, plannedSidecars); err != nil {
 				return nil, err
 			}
-			if err := s.persistPlannedTVPendingSidecars(ctx, entry.cfg.ID, series.ID, item.DownloadID, plannedSidecars, now); err != nil {
+			saved, err := s.persistPlannedTVPendingSidecars(ctx, entry.cfg.ID, series.ID, item.DownloadID, plannedSidecars, now)
+			if err != nil {
 				return nil, err
 			}
-			intents := make([]importer.EpisodeSidecarIntent, 0, len(plannedSidecars))
-			for _, entry := range plannedSidecars {
+			intents := make([]importer.EpisodeSidecarIntent, 0, len(saved))
+			for _, entry := range saved {
 				intents = append(intents, entry.intent())
 			}
 			return intents, nil
@@ -2586,6 +2587,7 @@ type tvPendingSidecarEntry struct {
 	MatchedRoot         string  `json:"matchedRoot"`
 	SeriesDir           string  `json:"seriesDir"`
 	DownloadDir         string  `json:"downloadDir"`
+	SourceSHA256        string  `json:"sourceSha256,omitempty"`
 	MoveSourceSHA256    string  `json:"moveSourceSha256,omitempty"`
 	PriorMatchingDestID *string `json:"priorMatchingDestId,omitempty"`
 }
@@ -2863,11 +2865,14 @@ func (s *Service) planTVPendingSidecars(
 	if err := validateTVSidecarDestinations(planned); err != nil {
 		return nil, err
 	}
-	if mode == importer.TransferModeMove {
-		for i := range planned {
-			if err := planned[i].recordMoveSource(resolvedSeriesDir); err != nil {
-				return nil, err
-			}
+	for i := range planned {
+		digest, err := regularSidecarSHA256(planned[i].SourcePath)
+		if err != nil {
+			return nil, fmt.Errorf("record pending subtitle source %q: %w", planned[i].SourcePath, err)
+		}
+		planned[i].SourceSHA256 = digest
+		if mode == importer.TransferModeMove {
+			planned[i].recordPriorDestination(resolvedSeriesDir, digest)
 		}
 	}
 	return planned, nil
@@ -2895,18 +2900,21 @@ func (s *Service) persistPlannedTVPendingSidecars(
 	downloadID string,
 	planned []tvPendingSidecarEntry,
 	now time.Time,
-) error {
+) ([]tvPendingSidecarEntry, error) {
 	if clientID <= 0 || seriesID <= 0 || strings.TrimSpace(downloadID) == "" || len(planned) == 0 {
-		return nil
+		return nil, nil
 	}
 	existing, err := s.loadTVPendingSidecars(ctx, clientID, seriesID, downloadID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	merged := make([]tvPendingSidecarEntry, 0, len(existing)+len(planned))
 	seen := make(map[string]int, len(existing)+len(planned))
+	keyFor := func(pe tvPendingSidecarEntry) string {
+		return filepath.Clean(pe.SourcePath) + "\x00" + filepath.Clean(pe.DestPath)
+	}
 	addEntry := func(pe tvPendingSidecarEntry) {
-		key := filepath.Clean(pe.SourcePath) + "\x00" + filepath.Clean(pe.DestPath)
+		key := keyFor(pe)
 		if i, dup := seen[key]; dup {
 			old := &merged[i]
 			if old.Mode == string(importer.TransferModeMove) && old.MoveSourceSHA256 == "" && pe.MoveSourceSHA256 != "" {
@@ -2925,9 +2933,20 @@ func (s *Service) persistPlannedTVPendingSidecars(
 		addEntry(pe)
 	}
 	if err := validateTVSidecarDestinations(merged); err != nil {
-		return err
+		return nil, err
 	}
-	return s.saveTVPendingSidecars(ctx, clientID, seriesID, downloadID, merged, now)
+	if err := s.saveTVPendingSidecars(ctx, clientID, seriesID, downloadID, merged, now); err != nil {
+		return nil, err
+	}
+	// Bind only intents that were actually persisted, never adopt a stale
+	// entry that won a merge against a different observation.
+	active := make([]tvPendingSidecarEntry, 0, len(planned))
+	for _, proposed := range planned {
+		if saved := merged[seen[keyFor(proposed)]]; saved.intent() == proposed.intent() {
+			active = append(active, saved)
+		}
+	}
+	return active, nil
 }
 
 func (s *Service) pruneCompletedTVPendingSidecars(
@@ -2989,7 +3008,7 @@ func (pe tvPendingSidecarEntry) intent() importer.EpisodeSidecarIntent {
 	return importer.EpisodeSidecarIntent{
 		VideoSource: pe.VideoSource, VideoDestination: pe.VideoDest,
 		Source: pe.SourcePath, Destination: pe.DestPath, Mode: importer.TransferMode(pe.Mode),
-		SourceDigest: pe.MoveSourceSHA256,
+		SourceDigest: pe.sourceDigest(),
 	}
 }
 
@@ -3077,7 +3096,7 @@ func (s *Service) retryPendingTVSidecars(
 						}
 						continue
 					}
-					if pe.Mode == string(importer.TransferModeMove) && pe.MoveSourceSHA256 == "" {
+					if pe.Mode == string(importer.TransferModeMove) && pe.sourceDigest() == "" {
 						return fmt.Errorf("pending sidecar source %q missing before transfer to %q: legacy move has no source digest; restore the original subtitle from the download or a verified backup and retry", pe.SourcePath, sidecarDest)
 					}
 					return fmt.Errorf("pending sidecar source %q missing before transfer to %q", pe.SourcePath, sidecarDest)
@@ -3096,29 +3115,13 @@ func (s *Service) retryPendingTVSidecars(
 				sidecarMode = importer.TransferModeCopy
 			}
 			pe.SourcePath, pe.DestPath, pe.Mode = sidecarSrc, sidecarDest, string(sidecarMode)
-			if sidecarMode == importer.TransferModeMove {
-				if pe.MoveSourceSHA256 == "" {
-					if err := pe.recordMoveSource(resolvedSeriesDir); err != nil {
-						return err
-					}
-					remaining[0] = pe
-					if err := s.saveTVPendingSidecars(ctx, clientID, series.ID, item.DownloadID, remaining, now); err != nil {
-						return err
-					}
-				} else {
-					digest, err := regularSidecarSHA256(sidecarSrc)
-					if err != nil {
-						return fmt.Errorf("verify pending move source %q: %w", sidecarSrc, err)
-					}
-					if digest != pe.MoveSourceSHA256 {
-						return fmt.Errorf("pending move source %q no longer matches its saved digest", sidecarSrc)
-					}
-				}
+			if pe.sourceDigest() == "" {
+				return fmt.Errorf("%w: pending subtitle %q has no recorded source digest", importer.ErrUnboundEpisodeSidecar, sidecarSrc)
 			}
 			if err := s.validateTVImportFreeSpace(series, resolvedSeriesDir, settings.tvMediaManagement, sidecarMode, item.Protocol, item.CanMoveFiles, nil, []tvPendingSidecarEntry{pe}); err != nil {
 				return err
 			}
-			if err := s.transferSidecarSafely(ctx, sidecarSrc, sidecarDest, matchedRoot, sidecarMode, settings.tvMediaManagement.recycleBinPath); err != nil {
+			if err := s.transferSidecarSafely(ctx, sidecarSrc, sidecarDest, matchedRoot, sidecarMode, settings.tvMediaManagement.recycleBinPath, pe.sourceDigest()); err != nil {
 				return err
 			}
 
@@ -3257,7 +3260,7 @@ func (s *Service) retryPendingTVSidecars(
 		return err
 	}
 	if len(planned) > 0 {
-		return fmt.Errorf("%w: restore subtitles with Manual Import after verifying the installed video", importer.ErrUnboundEpisodeSidecar)
+		return fmt.Errorf("%w: verify which video the subtitle belongs to, then copy it beside that video with the matching filename stem", importer.ErrUnboundEpisodeSidecar)
 	}
 	return nil
 }
@@ -3268,6 +3271,18 @@ func (pe *tvPendingSidecarEntry) recordMoveSource(seriesDir string) error {
 		return fmt.Errorf("record pending move source %q: %w", pe.SourcePath, err)
 	}
 	pe.MoveSourceSHA256 = digest
+	pe.recordPriorDestination(seriesDir, digest)
+	return nil
+}
+
+func (pe tvPendingSidecarEntry) sourceDigest() string {
+	if pe.SourceSHA256 != "" {
+		return pe.SourceSHA256
+	}
+	return pe.MoveSourceSHA256
+}
+
+func (pe *tvPendingSidecarEntry) recordPriorDestination(seriesDir, digest string) {
 	dest, err := ensureContainedNonSymlinkLeaf(seriesDir, pe.DestPath)
 	if err != nil {
 		pe.PriorMatchingDestID = new(string)
@@ -3276,15 +3291,14 @@ func (pe *tvPendingSidecarEntry) recordMoveSource(seriesDir string) error {
 		id := scanTargetFileIdentity(dest)
 		pe.PriorMatchingDestID = &id
 	}
-	return nil
 }
 
 func (pe tvPendingSidecarEntry) completedMoveAt(dest string) bool {
-	if pe.Mode != string(importer.TransferModeMove) || pe.MoveSourceSHA256 == "" {
+	if pe.Mode != string(importer.TransferModeMove) || pe.sourceDigest() == "" {
 		return false
 	}
 	digest, err := regularSidecarSHA256(dest)
-	if err != nil || digest != pe.MoveSourceSHA256 {
+	if err != nil || digest != pe.sourceDigest() {
 		return false
 	}
 	if pe.PriorMatchingDestID != nil {
@@ -3317,6 +3331,13 @@ func regularSidecarSHA256(path string) (string, error) {
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
+	}
+	after, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(opened, after) || opened.Size() != after.Size() || !opened.ModTime().Equal(after.ModTime()) {
+		return "", fmt.Errorf("%q changed during verification", path)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -3466,8 +3487,9 @@ func (s *Service) transferSidecarSafely(
 	matchedRoot string,
 	sidecarMode importer.TransferMode,
 	recycleBinPath string,
+	expectedDigest string,
 ) error {
-	return s.transferSidecarWithHooks(ctx, sidecarSrc, sidecarDest, matchedRoot, sidecarMode, recycleBinPath, importer.TransferHooks{})
+	return s.transferSidecarWithHooks(ctx, sidecarSrc, sidecarDest, matchedRoot, sidecarMode, recycleBinPath, expectedDigest, importer.TransferHooks{})
 }
 
 func (s *Service) transferSidecarWithHooks(
@@ -3477,10 +3499,28 @@ func (s *Service) transferSidecarWithHooks(
 	matchedRoot string,
 	sidecarMode importer.TransferMode,
 	recycleBinPath string,
+	expectedDigest string,
 	hooks importer.TransferHooks,
 ) error {
 	srcIdentity, err := captureSidecarFileIdentity(sidecarSrc)
 	if err != nil {
+		return err
+	}
+
+	verifyDigest := func(path string) error {
+		if expectedDigest == "" {
+			return nil
+		}
+		digest, err := regularSidecarSHA256(path)
+		if err != nil {
+			return err
+		}
+		if digest != expectedDigest {
+			return fmt.Errorf("pending subtitle %q no longer matches its saved digest", path)
+		}
+		return nil
+	}
+	if err := verifyDigest(sidecarSrc); err != nil {
 		return err
 	}
 
@@ -3565,6 +3605,11 @@ func (s *Service) transferSidecarWithHooks(
 		if _, terr := importer.TransferFile(ctx, sidecarSrc, stagePath, stageMode, hooks); terr != nil {
 			_ = os.Remove(stagePath)
 			return fmt.Errorf("stage replacement sidecar %q: %w", sidecarSrc, terr)
+		}
+
+		if err := verifyDigest(stagePath); err != nil {
+			_ = os.Remove(stagePath)
+			return err
 		}
 
 		if berr := os.Rename(sidecarDest, backupPath); berr != nil {
