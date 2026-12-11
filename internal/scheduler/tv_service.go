@@ -3261,8 +3261,13 @@ func (s *Service) retryPendingTVSidecars(
 				return err
 			}
 
-			planned = append(planned, tvPendingSidecarEntry{SourcePath: sidecarSrc, DestPath: sidecarDest, Mode: string(mode)})
 			claimed[sidecarSrc] = true
+			// An identical installed copy needs no transfer and no binding; this
+			// branch never transfers, it only reports subtitles still left to install.
+			if installedSidecarMatchesSource(sidecarSrc, sidecarDest) {
+				continue
+			}
+			planned = append(planned, tvPendingSidecarEntry{SourcePath: sidecarSrc, DestPath: sidecarDest, Mode: string(mode)})
 		}
 	}
 	if err := validateTVSidecarDestinations(planned); err != nil {
@@ -3272,6 +3277,15 @@ func (s *Service) retryPendingTVSidecars(
 		return fmt.Errorf("%w: verify which video the subtitle belongs to, then copy it beside that video with the matching filename stem", importer.ErrUnboundEpisodeSidecar)
 	}
 	return nil
+}
+
+func installedSidecarMatchesSource(source, dest string) bool {
+	want, err := regularSidecarSHA256(source)
+	if err != nil {
+		return false
+	}
+	got, err := regularSidecarSHA256(dest)
+	return err == nil && got == want
 }
 
 func (pe *tvPendingSidecarEntry) recordMoveSource(seriesDir string) error {

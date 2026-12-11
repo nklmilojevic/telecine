@@ -1388,6 +1388,18 @@ func TestTVLegacySidecarRetryPreservesBothCopiesWithoutBinding(t *testing.T) {
 	if got, err := os.ReadFile(subPath); err != nil || string(got) != newSubPayload {
 		t.Fatalf("source subtitle was not preserved: %q, %v", got, err)
 	}
+
+	// Once an identical copy is installed (for example by an earlier attempt or
+	// Manual Import), nothing is left to transfer and the download completes.
+	if err := os.WriteFile(destSub, []byte(newSubPayload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pollDone, err := svc.RefreshMonitoredDownloads(ctx); err != nil || pollDone.Imported != 1 || pollDone.Blocked != 0 {
+		t.Fatalf("retry with the subtitle already installed = %+v, %v; want imported", pollDone, err)
+	}
+	if got, err := os.ReadFile(subPath); err != nil || string(got) != newSubPayload {
+		t.Fatalf("source subtitle changed without a transfer: %q, %v", got, err)
+	}
 }
 
 // Local P0 #1 (Part A):
