@@ -4390,7 +4390,8 @@ func TestReconcileCommittedMoveVerifiesIdentityAndLeavesVacatedDestStaging(t *te
 	if err := os.MkdirAll(destDir, 0o750); err != nil {
 		t.Fatalf("mkdir destDir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(destDir, "movie.mkv"), []byte("committed-copy"), 0o640); err != nil {
+	// A committed copy holds the same bytes as the staged source it came from.
+	if err := os.WriteFile(filepath.Join(destDir, "movie.mkv"), []byte("staged-source-backup"), 0o640); err != nil {
 		t.Fatalf("write dest movie: %v", err)
 	}
 	origDestDev, origDestIno, hasID, err := dirIdentity(destDir)

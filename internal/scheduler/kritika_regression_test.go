@@ -1491,7 +1491,10 @@ func TestMalformedIndexerProxyFailsClosedForMovieAndTVOperations(t *testing.T) {
 }
 
 // The Sonarr recycle-bin default is empty, independent of the Radarr configuration.
-func TestTVRecycleBinDefaultAndExplicitEmptyIgnoreMovieRecycleBin(t *testing.T) {
+// Before TV had its own recycle bin setting, TV imports used the shared one.
+// An install that never saved the TV setting keeps recycling there after the
+// upgrade; an explicitly saved empty TV setting disables recycling.
+func TestTVRecycleBinInheritsSharedUntilExplicitlyCleared(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot := filepath.Join(tmp, "tv")
@@ -1557,8 +1560,8 @@ func TestTVRecycleBinDefaultAndExplicitEmptyIgnoreMovieRecycleBin(t *testing.T) 
 	if err != nil || !ep1After.EpisodeFileID.Valid || ep1After.EpisodeFileID == ep1Before.EpisodeFileID {
 		t.Fatalf("expected E01 linked to a new file: before=%+v after=%+v err=%v", ep1Before.EpisodeFileID, ep1After.EpisodeFileID, err)
 	}
-	if got := countFilesRecursive(t, globalRecycle); got != 0 {
-		t.Fatalf("absent tv recycleBin should not inherit movie recycle bin: got %d recycled files, want 0", got)
+	if got := countFilesRecursive(t, globalRecycle); got != 1 {
+		t.Fatalf("absent tv recycleBin should keep the shared recycle bin: got %d recycled files, want 1", got)
 	}
 
 	// 2. Explicit empty recycleBin "" in tv_mediamanagement disables recycling.
@@ -1611,8 +1614,8 @@ func TestTVRecycleBinDefaultAndExplicitEmptyIgnoreMovieRecycleBin(t *testing.T) 
 	if _, statErr := os.Stat(ef2After.Path); statErr != nil {
 		t.Fatalf("expected upgraded E02 file %q present on disk: %v", ef2After.Path, statErr)
 	}
-	if got := countFilesRecursive(t, globalRecycle); got != 0 {
-		t.Fatalf("explicit empty tv recycleBin should disable recycling: globalRecycle count = %d, want 0", got)
+	if got := countFilesRecursive(t, globalRecycle); got != 1 {
+		t.Fatalf("explicit empty tv recycleBin should disable recycling: globalRecycle count = %d, want only the earlier 1", got)
 	}
 }
 
