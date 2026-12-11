@@ -101,26 +101,6 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	return s, nil
 }
 
-// OpenReadOnly opens a read-only pool on an existing database without creating or migrating it.
-func OpenReadOnly(ctx context.Context, dbPath string) (*sql.DB, error) {
-	absPath, err := filepath.Abs(dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("resolve db path: %w", err)
-	}
-	if _, err := os.Stat(absPath); err != nil {
-		return nil, fmt.Errorf("open database %q: %w", absPath, err)
-	}
-	db, err := sql.Open("sqlite", buildSQLiteDSN(absPath, true))
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite reader: %w", err)
-	}
-	if err := db.PingContext(ctx); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("ping sqlite reader: %w", err)
-	}
-	return db, nil
-}
-
 // Close closes both the reader and writer pools.
 func (s *Store) Close() error {
 	var errs []error

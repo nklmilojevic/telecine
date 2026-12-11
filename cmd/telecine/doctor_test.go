@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,15 +29,19 @@ func TestDoctorReportsViolationsAndExitsNonZero(t *testing.T) {
 	if err := seedDefaults(ctx, st); err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{
-		`INSERT INTO movies (tmdb_id, title, quality_profile_id, added_at, path) VALUES (1, 'Arrival', (SELECT MIN(id) FROM quality_profiles), '', '/library/Arrival')`,
-		`INSERT INTO movie_files (movie_id, relative_path, path, size, date_added, quality_json) VALUES (1, 'Arrival.mkv', '/library/Arrival/Arrival.mkv', 5, '', '{}')`,
-	} {
-		if _, err := st.WriterDB().ExecContext(ctx, q); err != nil {
-			t.Fatal(err)
-		}
+	movieDir := filepath.Join(t.TempDir(), "Arrival")
+	missing := filepath.Join(movieDir, "Arrival.mkv")
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO movies (tmdb_id, title, quality_profile_id, added_at, path) VALUES (1, 'Arrival', (SELECT MIN(id) FROM quality_profiles), '', ?)`, movieDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO movie_files (movie_id, relative_path, path, size, date_added, quality_json) VALUES (1, 'Arrival.mkv', ?, 5, '', '{}')`, missing); err != nil {
+		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	downloads, err = filepath.EvalSymlinks(downloads)
+	if err != nil {
 		t.Fatal(err)
 	}
 	leftover := filepath.Join(downloads, "Arrival.mkv.telecine.tmp")
@@ -50,7 +55,7 @@ func TestDoctorReportsViolationsAndExitsNonZero(t *testing.T) {
 		t.Fatalf("exit code = %d, want 1 (stderr: %s)", code, stderr.String())
 	}
 	out := stdout.String()
-	for _, want := range []string{"I1 movie_files/1 /library/Arrival/Arrival.mkv: file does not exist", "I4 " + leftover, "2 violation(s)"} {
+	for _, want := range []string{"I1 movie_files/1 " + missing + ": file does not exist", "I4 " + leftover, "2 violation(s)"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("doctor output missing %q:\n%s", want, out)
 		}
@@ -79,6 +84,54 @@ func TestDoctorOnACleanDatabaseExitsZero(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := run(ctx, []string{"doctor", "--data-dir", dataDir}, &stdout, &stderr, noEnv); code != 0 {
 		t.Fatalf("exit code = %d, want 0 (stdout: %s, stderr: %s)", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestDoctorRejectsAMissingRoot(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	missing := filepath.Join(dataDir, "no-such-downloads")
+	if code := run(ctx, []string{"doctor", "--data-dir", dataDir, "--root", missing}, &stdout, &stderr, noEnv); code != 1 || !strings.Contains(stderr.String(), missing) {
+		t.Fatalf("exit code = %d, stderr = %q; want an error naming the missing root", code, stderr.String())
+	}
+}
+
+func TestDoctorCreatesNoFilesBesideAnOfflineDatabase(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	list := func() []string {
+		entries, err := os.ReadDir(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+	before := list()
+	var stdout, stderr bytes.Buffer
+	if code := run(ctx, []string{"doctor", "--data-dir", dataDir}, &stdout, &stderr, noEnv); code != 0 {
+		t.Fatalf("exit code = %d (stderr: %s)", code, stderr.String())
+	}
+	if after := list(); !slices.Equal(before, after) {
+		t.Fatalf("doctor changed the data directory: %v -> %v", before, after)
 	}
 }
 
