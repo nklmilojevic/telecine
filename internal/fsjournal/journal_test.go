@@ -103,7 +103,7 @@ func assertMissing(t *testing.T, path string) {
 
 func assertNoJournalLeftovers(t *testing.T, root string) {
 	t.Helper()
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -111,7 +111,9 @@ func assertNoJournalLeftovers(t *testing.T, root string) {
 			t.Fatalf("journal leftover %q", p)
 		}
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("inspect journal leftovers under %q: %v", root, err)
+	}
 }
 
 func TestMoveImportHardlinksThenRemovesSource(t *testing.T) {
@@ -124,6 +126,17 @@ func TestMoveImportHardlinksThenRemovesSource(t *testing.T) {
 	g.Place(src, dst, fsjournal.PlaceLink)
 	g.RemoveSource(src, dst)
 	e.applyAndCommit(g, catalogEntry{dst, "release"})
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstInfo, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatal("PlaceLink did not hard-link the file")
+	}
 	if placed := g.Placed(); len(placed) != 1 || placed[0].Dst != dst || placed[0].Identity.Size != int64(len("release")) {
 		t.Fatalf("placed = %+v", placed)
 	}

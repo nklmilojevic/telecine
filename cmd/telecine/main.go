@@ -468,7 +468,11 @@ func newMetadataProvider(
 func recoverAtStartup(ctx context.Context, dataDir string, imp *importer.Importer, logger *slog.Logger) error {
 	r, err := importer.RecoverAtStartup(ctx, imp, dataDir)
 	for _, p := range r.Problems {
-		logger.Warn("kept a file during file journal recovery", slog.String("path", p.Path), slog.String("reason", p.Reason))
+		msg := "kept a file during file journal recovery"
+		if p.Retry {
+			msg = "file journal recovery will retry an operation"
+		}
+		logger.Warn(msg, slog.String("path", p.Path), slog.String("reason", p.Reason))
 	}
 	if err != nil {
 		return fmt.Errorf("startup recovery: %w", err)
