@@ -1203,19 +1203,21 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 	}
 
 	isMovie := target.MediaType == domain.MediaTypeMovie && target.MovieID > 0
-	var videoSize int64
+	// The size seen before the provider download; -1 when the file is absent
+	// because a movie move has staged it away. The authoritative check runs
+	// under the movie lock, after any move finishes.
+	videoSize := int64(-1)
 	if isMovie {
 		info, err := os.Stat(target.VideoPath)
-		if errors.Is(err, os.ErrNotExist) {
-			return DiskSubtitle{}, ErrNoMediaFile
-		}
-		if err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
 			return DiskSubtitle{}, fmt.Errorf("stat movie video: %w", err)
-		}
-		if !info.Mode().IsRegular() {
+		case !info.Mode().IsRegular():
 			return DiskSubtitle{}, ErrNoMediaFile
+		default:
+			videoSize = info.Size()
 		}
-		videoSize = info.Size()
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1251,7 +1253,11 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 			if !info.Mode().IsRegular() {
 				return ErrNoMediaFile
 			}
-			if info.Size() != videoSize || (target.MovieFileID > 0 && (latestTarget.MovieFileID != target.MovieFileID || latestTarget.FileSize != target.FileSize)) {
+			wantSize := videoSize
+			if wantSize < 0 {
+				wantSize = target.FileSize
+			}
+			if info.Size() != wantSize || (target.MovieFileID > 0 && (latestTarget.MovieFileID != target.MovieFileID || latestTarget.FileSize != target.FileSize)) {
 				return fmt.Errorf("%w: movie file changed during download", ErrStaleMediaFile)
 			}
 			target = latestTarget

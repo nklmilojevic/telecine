@@ -1936,8 +1936,13 @@ func parseSourceField(fi fieldIndex) (domain.QualitySource, error) {
 			}
 			return "", newValidationErr("value", fmt.Sprintf("invalid quality source %d", id), v)
 		}
+		// The API accepts only sources Sonarr defines. Imports of stored
+		// telecine data may also carry movie-only names; that path does not
+		// come through here.
 		if src, valid := domain.QualitySourceFromSonarrName(trimmed); valid {
-			return src, nil
+			if _, sonarr := src.SonarrID(); sonarr {
+				return src, nil
+			}
 		}
 		return "", newValidationErr("value", fmt.Sprintf("invalid quality source %q", s), v)
 	}
