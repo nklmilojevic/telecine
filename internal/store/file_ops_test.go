@@ -37,8 +37,20 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 	if err != nil || n != 2 {
 		t.Fatalf("commit group b = %d, %v", n, err)
 	}
-	if n, _ := q.CommitFileOpGroup(ctx, "b"); n != 0 {
-		t.Fatalf("second commit of group b changed %d rows", n)
+	if n, err := q.CommitFileOpGroup(ctx, "b"); err != nil || n != 0 {
+		t.Fatalf("second commit of group b = %d, %v; want zero updates", n, err)
+	}
+	if n, err := q.MarkFileOpDone(ctx, sqlc.MarkFileOpDoneParams{FinishedAt: sql.NullString{String: "x", Valid: true}, ID: a1.ID}); err != nil || n != 0 {
+		t.Fatalf("marking an uncommitted intent done = %d, %v; want zero updates", n, err)
+	}
+	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: "{}", ID: a1.ID}); err != nil || n != 1 {
+		t.Fatalf("recording an intent's identity = %d, %v; want one update", n, err)
+	}
+	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: "{}", ID: 9999}); err != nil || n != 0 {
+		t.Fatalf("recording a missing op's identity = %d, %v; want zero updates", n, err)
+	}
+	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: "{}", ID: b1.ID}); err != nil || n != 0 {
+		t.Fatalf("recording an applied op's identity = %d, %v; want zero updates", n, err)
 	}
 
 	open, err := q.ListOpenFileOps(ctx)
@@ -63,8 +75,8 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 	if n, err := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: a1.ID}); err != nil || n != 1 {
 		t.Fatalf("abort = %d, %v", n, err)
 	}
-	if n, _ := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: b1.ID}); n != 0 {
-		t.Fatal("aborted a finished op")
+	if n, err := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: b1.ID}); err != nil || n != 0 {
+		t.Fatalf("abort of finished op = %d, %v; want zero updates", n, err)
 	}
 	open, err = q.ListOpenFileOps(ctx)
 	if err != nil {
