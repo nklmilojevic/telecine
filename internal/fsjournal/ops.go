@@ -37,7 +37,7 @@ func pending(err error) error {
 	return fmt.Errorf("%w: %w", ErrPending, err)
 }
 
-func sameEntry(fsys FS, a, b fs.FileInfo) bool {
+func sameEntry(fsys pathFS, a, b fs.FileInfo) bool {
 	id := fsys.SysID(a)
 	return id != "" && id == fsys.SysID(b)
 }
@@ -46,7 +46,11 @@ func sameEntry(fsys FS, a, b fs.FileInfo) bool {
 // op whose result is already on disk is verified and its directories synced.
 func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, error) {
 	fsys := j.fs
-	if err := mkdirAllSynced(fsys, filepath.Dir(o.dst)); err != nil {
+	root, err := j.rootOf(o.dst)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := mkdirAllSynced(fsys, root, filepath.Dir(o.dst)); err != nil {
 		return Identity{}, err
 	}
 	dstInfo, atDst, err := exists(fsys, o.dst)
@@ -549,7 +553,7 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 }
 
 // syncDirs flushes each distinct directory in order.
-func syncDirs(fsys FS, dirs ...string) error {
+func syncDirs(fsys pathFS, dirs ...string) error {
 	seen := make(map[string]struct{}, len(dirs))
 	for _, d := range dirs {
 		d = filepath.Clean(d)

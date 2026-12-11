@@ -6,8 +6,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func renameNoReplace(from, dest string) error {
-	err := unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, dest, unix.RENAME_NOREPLACE)
+func renameatNoReplace(fromfd int, from string, tofd int, to string) error {
+	err := unix.Renameat2(fromfd, from, tofd, to, unix.RENAME_NOREPLACE)
 	if err == unix.ENOSYS || err == unix.EOPNOTSUPP || err == unix.EINVAL {
 		return errors.ErrUnsupported
 	}

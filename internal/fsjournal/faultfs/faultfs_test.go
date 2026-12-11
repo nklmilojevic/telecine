@@ -318,3 +318,39 @@ func TestWriteFileStaysDurableOverAPendingCreation(t *testing.T) {
 		t.Fatalf("fixture after crash = %q, %v", data, err)
 	}
 }
+
+func TestDirHandlesFollowTheirDirectoryAndDieWithACrash(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/x", []byte("x"))
+	f.WriteFile("/b/.keep", nil)
+	d, err := f.OpenDir("/", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RenameNoReplace("/a", "/b/a"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.OpenDir("/b", ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RenameNoReplace("x", b, "y"); err != nil {
+		t.Fatalf("rename through a handle of a moved directory: %v", err)
+	}
+	if err := b.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if !has(f, "/b/y") || has(f, "/b/a/x") {
+		t.Fatalf("tree = %v", f.Tree())
+	}
+	if _, err := d.Lstat("x"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("lstat of a moved entry = %v", err)
+	}
+	if err := d.Remove("../y"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("remove with a path = %v", err)
+	}
+	f.Crash()
+	if _, err := d.Lstat("."); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("handle from before the crash = %v", err)
+	}
+}

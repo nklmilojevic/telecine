@@ -67,12 +67,12 @@ func formatContentHash(h hash.Hash) string {
 	return fullHashPrefix + hex.EncodeToString(h.Sum(nil))
 }
 
-func sameStat(fsys FS, a, b fs.FileInfo) bool {
+func sameStat(fsys pathFS, a, b fs.FileInfo) bool {
 	id := fsys.SysID(a)
 	return id != "" && id == fsys.SysID(b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
-func computeContentHash(ctx context.Context, fsys FS, path string, linfo fs.FileInfo) (string, error) {
+func computeContentHash(ctx context.Context, fsys pathFS, path string, linfo fs.FileInfo) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -111,7 +111,7 @@ func computeContentHash(ctx context.Context, fsys FS, path string, linfo fs.File
 	return formatContentHash(h), ctx.Err()
 }
 
-func verifySnapshot(fsys FS, path string, before fs.FileInfo) error {
+func verifySnapshot(fsys pathFS, path string, before fs.FileInfo) error {
 	after, err := fsys.Lstat(path)
 	if err != nil {
 		return err
@@ -123,7 +123,7 @@ func verifySnapshot(fsys FS, path string, before fs.FileInfo) error {
 }
 
 // statIdentity pins a file or directory without reading its contents.
-func statIdentity(fsys FS, info fs.FileInfo) Identity {
+func statIdentity(fsys pathFS, info fs.FileInfo) Identity {
 	return Identity{
 		Size:        info.Size(),
 		ModTimeUnix: info.ModTime().UTC().UnixNano(),
@@ -132,7 +132,7 @@ func statIdentity(fsys FS, info fs.FileInfo) Identity {
 }
 
 // captureIdentity pins a regular file including a full content digest.
-func captureIdentity(ctx context.Context, fsys FS, path string) (Identity, fs.FileInfo, error) {
+func captureIdentity(ctx context.Context, fsys pathFS, path string) (Identity, fs.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return Identity{}, nil, err
 	}
@@ -154,7 +154,7 @@ func captureIdentity(ctx context.Context, fsys FS, path string) (Identity, fs.Fi
 
 // matchesFile requires a full digest. An identity without one cannot
 // authorize removal of a file that merely matches its recorded metadata.
-func (id Identity) matchesFile(ctx context.Context, fsys FS, path string, info fs.FileInfo) (bool, error) {
+func (id Identity) matchesFile(ctx context.Context, fsys pathFS, path string, info fs.FileInfo) (bool, error) {
 	if info == nil || !info.Mode().IsRegular() {
 		return false, nil
 	}
@@ -182,7 +182,7 @@ func (id Identity) matchesFile(ctx context.Context, fsys FS, path string, info f
 
 // sameContent reports whether the file at path holds the content id was
 // captured from, regardless of which inode holds it.
-func (id Identity) sameContent(ctx context.Context, fsys FS, path string, info fs.FileInfo) (bool, error) {
+func (id Identity) sameContent(ctx context.Context, fsys pathFS, path string, info fs.FileInfo) (bool, error) {
 	if info == nil || !info.Mode().IsRegular() || info.Size() != id.Size {
 		return false, nil
 	}
@@ -208,6 +208,6 @@ func (id Identity) checkDigest(path string) error {
 }
 
 // sameInode reports whether info is the inode id was captured from.
-func (id Identity) sameInode(fsys FS, info fs.FileInfo) bool {
+func (id Identity) sameInode(fsys pathFS, info fs.FileInfo) bool {
 	return info != nil && id.SysID != "" && fsys.SysID(info) == id.SysID
 }
