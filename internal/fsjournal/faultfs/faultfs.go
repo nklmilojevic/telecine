@@ -52,15 +52,6 @@ type record struct {
 	changes []change
 }
 
-func (r *record) touches(dir *node) bool {
-	for _, c := range r.changes {
-		if c.dir == dir {
-			return true
-		}
-	}
-	return false
-}
-
 // FS is the faulting in-memory filesystem. The zero value is not usable;
 // call New.
 type FS struct {
@@ -75,6 +66,8 @@ type FS struct {
 	steps   int
 	failAt  int
 	crashed bool
+	// gen counts restarts; handles from an earlier generation are dead.
+	gen int
 
 	// NoRenameNoReplace makes RenameNoReplace report errors.ErrUnsupported.
 	NoRenameNoReplace bool
@@ -190,6 +183,7 @@ func (f *FS) Crash() {
 		n.mtime = n.durableMtime
 	}
 	f.crashed, f.failAt, f.steps = false, 0, 0
+	f.gen++
 	f.checkDirsLinkedOnce()
 }
 
@@ -286,7 +280,7 @@ func (f *FS) Open(name string) (fsjournal.File, error) {
 	if n.dir {
 		return nil, pathErr("open", name, syscall.EISDIR)
 	}
-	return &file{fs: f, n: n, name: filepath.Base(name), r: bytes.NewReader(slices.Clone(n.data))}, nil
+	return &file{fs: f, n: n, gen: f.gen, name: filepath.Base(name), r: bytes.NewReader(slices.Clone(n.data))}, nil
 }
 
 func (f *FS) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
@@ -306,7 +300,7 @@ func (f *FS) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
 	n.durableMtime = time.Time{}
 	parent.entries[base] = n
 	f.commit(change{dir: parent, name: base})
-	return &file{fs: f, n: n, name: base, write: true}, nil
+	return &file{fs: f, n: n, gen: f.gen, name: base, write: true}, nil
 }
 
 func (f *FS) Mkdir(name string, perm fs.FileMode) error {
@@ -367,6 +361,12 @@ func (f *FS) RenameNoReplace(oldpath, newpath string) error {
 	oldParent, oldBase, n, err := f.existing("rename", oldpath)
 	if err != nil {
 		return err
+	}
+	if oldParent == nil {
+		return pathErr("rename", oldpath, syscall.EBUSY)
+	}
+	if n.dir && strings.HasPrefix(filepath.Clean(newpath)+"/", filepath.Clean(oldpath)+"/") {
+		return pathErr("rename", newpath, syscall.EINVAL)
 	}
 	newParent, newBase, cur, err := f.lookup("rename", newpath)
 	if err != nil {
@@ -438,7 +438,25 @@ func (f *FS) SyncDir(name string) error {
 	if !n.dir {
 		return pathErr("fsync", name, syscall.ENOTDIR)
 	}
-	f.pending = slices.DeleteFunc(f.pending, func(r *record) bool { return r.touches(n) })
+	// A durable record makes every earlier record durable that touched a
+	// directory it touches, as a journaling filesystem commits in order.
+	dirs := map[*node]bool{n: true}
+	durable := make(map[*record]bool)
+	for i := len(f.pending) - 1; i >= 0; i-- {
+		r := f.pending[i]
+		for _, c := range r.changes {
+			if dirs[c.dir] {
+				durable[r] = true
+				break
+			}
+		}
+		if durable[r] {
+			for _, c := range r.changes {
+				dirs[c.dir] = true
+			}
+		}
+	}
+	f.pending = slices.DeleteFunc(f.pending, func(r *record) bool { return durable[r] })
 	return nil
 }
 
@@ -484,16 +502,29 @@ func (n *node) info(name string) fs.FileInfo {
 type file struct {
 	fs     *FS
 	n      *node
+	gen    int
 	name   string
 	r      *bytes.Reader
 	write  bool
 	closed bool
 }
 
+// usable reports why the handle cannot be used: the FS crashed, the handle
+// was closed, or it was opened before the last restart.
+func (h *file) usable(op string) error {
+	if err := h.fs.alive(); err != nil {
+		return err
+	}
+	if h.closed || h.gen != h.fs.gen {
+		return pathErr(op, h.name, fs.ErrClosed)
+	}
+	return nil
+}
+
 func (h *file) Read(p []byte) (int, error) {
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()
-	if err := h.fs.alive(); err != nil {
+	if err := h.usable("read"); err != nil {
 		return 0, err
 	}
 	if h.r == nil {
@@ -508,7 +539,10 @@ func (h *file) Write(p []byte) (int, error) {
 	if err := h.fs.step(); err != nil {
 		return 0, err
 	}
-	if !h.write || h.closed {
+	if err := h.usable("write"); err != nil {
+		return 0, err
+	}
+	if !h.write {
 		return 0, pathErr("write", h.name, syscall.EBADF)
 	}
 	h.n.data = append(h.n.data, p...)
@@ -519,7 +553,7 @@ func (h *file) Write(p []byte) (int, error) {
 func (h *file) Stat() (fs.FileInfo, error) {
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()
-	if err := h.fs.alive(); err != nil {
+	if err := h.usable("stat"); err != nil {
 		return nil, err
 	}
 	return h.n.info(h.name), nil
@@ -531,12 +565,20 @@ func (h *file) Sync() error {
 	if err := h.fs.step(); err != nil {
 		return err
 	}
+	if err := h.usable("sync"); err != nil {
+		return err
+	}
 	h.n.durableData = slices.Clone(h.n.data)
 	h.n.durableMtime = h.n.mtime
 	return nil
 }
 
 func (h *file) Close() error {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if h.closed {
+		return pathErr("close", h.name, fs.ErrClosed)
+	}
 	h.closed = true
 	return nil
 }
