@@ -119,7 +119,11 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 				_ = err // What a released replay does is never inspected.
 			case <-time.After(runTimeout):
 				runErr = errors.Join(runErr, fmt.Errorf("released scenario did not exit within %s", runTimeout))
-				go func() { <-done; _ = w.Store.Close() }()
+				go func() {
+					err := <-done
+					_ = err // A late replay's result is never inspected either.
+					_ = w.Store.Close()
+				}()
 				return
 			}
 		}
