@@ -311,8 +311,8 @@ func reopenCopy(ctx context.Context, src, dstDir string) (*store.Store, error) {
 // (cmd/telecine runServe) against the world's data directory.
 func (w *World) startup(ctx context.Context, st *store.Store) error {
 	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), importer.DefaultConfig())
-	r := importer.RecoverAtStartup(ctx, imp, w.DataDir)
-	return errors.Join(r.DataDirErr, r.RootsErr)
+	r, err := importer.RecoverAtStartup(ctx, imp, w.DataDir)
+	return errors.Join(err, r.RootsErr, r.TempCleanupErr)
 }
 
 // recoverAndCheck checks the invariants after the first startup, then runs

@@ -15,6 +15,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
@@ -127,22 +128,31 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	}
 }
 
-// StartupRecovery reports what RecoverAtStartup removed and what it could not do.
+// StartupRecovery reports what RecoverAtStartup did.
 type StartupRecovery struct {
-	DataDirRemoved []string
-	DataDirErr     error
-	RootsRemoved   []string
-	RootsErr       error
+	fsjournal.Report
+	// RootsErr is set when the root folders could not be listed, so temp
+	// files in them were not swept.
+	RootsErr error
 }
 
 // RecoverAtStartup is the single recovery step serving runs before the
-// scheduler starts. Today it removes stale temp files from the data directory
-// and from every root folder; errors are reported, not fatal.
-func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) StartupRecovery {
+// scheduler starts: it finishes interrupted file journal groups and removes
+// stale temp files from the data directory and every root folder. An error
+// means the journal could not be recovered and serving must not start.
+func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (StartupRecovery, error) {
 	var r StartupRecovery
-	r.DataDirRemoved, r.DataDirErr = CleanupStaleTempFiles(ctx, []string{dataDir})
-	r.RootsRemoved, r.RootsErr = imp.CleanupStartupTempFiles(ctx)
-	return r
+	roots := []string{dataDir}
+	if rootFolders, err := imp.effectiveRootFolders(ctx); err != nil {
+		if !errors.Is(err, ErrInvalidConfiguration) {
+			r.RootsErr = err
+		}
+	} else {
+		roots = append(roots, rootFolders...)
+	}
+	report, err := fsjournal.Recover(ctx, imp.store, roots)
+	r.Report = report
+	return r, err
 }
 
 // CleanupStartupTempFiles removes leftover *.telecine.tmp files from all configured root folders.
