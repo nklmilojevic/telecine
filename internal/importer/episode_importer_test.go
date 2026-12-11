@@ -1093,7 +1093,11 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 			if len(receipt.EpisodeIDs) != 1 || !slices.Equal(receipt.EpisodeIDs, plan.Videos[row.SourcePath]) {
 				t.Fatalf("receipt missing membership: %+v", receipt)
 			}
-			video, err := os.ReadFile(receipt.Destination)
+			file, err := env.store.ReadQueries().GetEpisodeFile(ctx, row.EpisodeFileID)
+			if err != nil || file.Path != receipt.Destination {
+				t.Fatalf("file path = %q, want receipt destination %q: %v", file.Path, receipt.Destination, err)
+			}
+			video, err := os.ReadFile(file.Path)
 			if err != nil {
 				t.Fatal(err)
 			}

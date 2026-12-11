@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -70,7 +71,19 @@ func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpis
 			if original.SourceRoot != plan.SourceRoot {
 				return fmt.Errorf("episode import attempt %d changed source root", row.ID)
 			}
-			if err := original.checkRetry(plan.Videos); err != nil {
+			rows, err := q.ListEpisodeImportCommits(ctx, row.ID)
+			if err != nil {
+				return err
+			}
+			committed := make(map[string][]int64, len(rows))
+			for _, receipt := range rows {
+				var video committedEpisodeVideo
+				if err := json.Unmarshal([]byte(receipt.VideoJson), &video); err != nil {
+					return fmt.Errorf("decode episode import receipt for %q: %w", receipt.SourcePath, err)
+				}
+				committed[receipt.SourcePath] = video.EpisodeIDs
+			}
+			if err := original.checkRetry(committed, plan.Videos); err != nil {
 				return fmt.Errorf("episode import attempt %d: %w", row.ID, err)
 			}
 		} else if err != nil {
@@ -85,25 +98,28 @@ func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpis
 	return attemptID, nil
 }
 
-func (plan episodeImportPlan) checkRetry(videos map[string][]int64) error {
+func (plan episodeImportPlan) checkRetry(committed, videos map[string][]int64) error {
+	known := maps.Clone(plan.Videos)
+	if known == nil {
+		known = make(map[string][]int64)
+	}
+	maps.Copy(known, committed)
+
 	assigned := make(map[int64]string)
-	for path, ids := range plan.Videos {
+	for path, ids := range known {
 		for _, id := range ids {
 			assigned[id] = path
 		}
 	}
 	for path, ids := range videos {
-		if original, matched := plan.Videos[path]; matched && slices.Equal(original, ids) {
-			continue
+		if prior, matched := known[path]; matched && !slices.Equal(prior, ids) {
+			return fmt.Errorf("video %q no longer matches its recorded episodes", path)
 		}
-		if !slices.Contains(plan.Unmatched, path) {
-			return fmt.Errorf("unexpected video or target change for %q", path)
-		}
-		// An originally visible video can resolve an unassigned target. It
-		// cannot expand the frozen target set or displace a planned member.
+		// A newly visible or newly matched source may produce a receipt. It
+		// does not rewrite the original intent or prove whole-pack completion.
 		for _, id := range ids {
-			if !slices.Contains(plan.EpisodeIDs, id) || assigned[id] != "" {
-				return fmt.Errorf("video %q now targets an unplanned or assigned episode %d", path, id)
+			if owner := assigned[id]; owner != "" && owner != path {
+				return fmt.Errorf("video %q and %q both target episode %d", owner, path, id)
 			}
 			assigned[id] = path
 		}

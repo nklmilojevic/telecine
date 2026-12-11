@@ -518,7 +518,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		matchReq := req
 		matchReq.Episodes = nil
 		for _, id := range req.GrabbedEpisodeIDs {
-			if _, ok := dbEpisodesByID[id]; ok {
+			if id > 0 {
 				plan.EpisodeIDs = append(plan.EpisodeIDs, id)
 			}
 		}
