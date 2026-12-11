@@ -124,6 +124,8 @@ type env struct {
 	st  *store.Store
 	// parked is true when a goroutine stopped inside a transaction of st.
 	parked bool
+	// release lets parked goroutines run on once the test is over.
+	release chan struct{}
 }
 
 func newEnv(t *testing.T, sc scenario) *env {
@@ -141,18 +143,21 @@ func newEnv(t *testing.T, sc scenario) *env {
 	}); err != nil {
 		t.Fatalf("seed catalog: %v", err)
 	}
-	return &env{t: t, sc: sc, ffs: ffs, st: st}
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	return &env{t: t, sc: sc, ffs: ffs, st: st, release: release}
 }
 
 // abortable runs fn with every filesystem call and every transaction commit
 // counted as a faultfs step. A commit at or after the crash step parks its
-// goroutine for good, so nothing after the crash reaches the database.
+// goroutine until the test ends, so nothing after the crash reaches the
+// database the test goes on to use.
 func (e *env) abortable(fn func() (fsjournal.Report, error)) (fsjournal.Report, error) {
 	parked := make(chan struct{}, 1)
 	e.st.SetCommitHook(func() {
 		if e.ffs.Step() != nil {
 			parked <- struct{}{}
-			select {}
+			<-e.release
 		}
 	})
 	type result struct {
