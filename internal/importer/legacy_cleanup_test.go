@@ -185,3 +185,16 @@ func TestStartupKeepsLegacySourcesItCannotProveAndListsItCannotRead(t *testing.T
 		t.Fatalf("second startup problems = %+v", again.Problems)
 	}
 }
+
+func TestStartupSweepsTheLibraryButNotTheRecycleBin(t *testing.T) {
+	e := newLegacyEnv(t)
+	stale := e.write("movies/Arrival (2016)/Arrival (2016).mkv"+".telecine.tmp", "partial")
+	kept := e.write("recycle/Arrival (2016)/old.mkv.telecine.tmp", "a user's recycled file")
+	e.startup(e.bin)
+	if exists(t, stale) {
+		t.Fatal("a stale library temp file survived startup")
+	}
+	if !exists(t, kept) {
+		t.Fatal("startup swept a file in the recycle bin")
+	}
+}
