@@ -1413,7 +1413,15 @@ func (s *Service) processPolledTVItem(
 	prevSnap := snapshotTrackedChange(td)
 
 	completionKey := completionKeyForItem(entry.cfg, item, domain.MediaTypeSeries, seriesID)
+	proveRemovable := func(ctx context.Context) error {
+		series, ok := tvState.seriesByID[seriesID]
+		if !ok || imp == nil {
+			return importer.ErrEpisodeDownloadUnproven
+		}
+		return imp.ProveEpisodeDownloadRemovable(ctx, completionKey.episodeDownload(item.Title), s.resolveTVSeriesDir(ctx, series, settings.tvNaming))
+	}
 	completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
+	completion.keepObservedImport(td)
 	completion.reconcileTracked(&td, now)
 	if merr != nil || completion.state.imported() {
 		if merr != nil {
@@ -1423,7 +1431,7 @@ func (s *Service) processPolledTVItem(
 		if prevSnap.changed(td) {
 			*tvQueueChanged = true
 		}
-		completion.removeCompletedItem(ctx, client, entry.cfg, item)
+		completion.removeCompletedItem(ctx, client, entry.cfg, item, proveRemovable)
 		return
 	}
 	if completion.state != downloadNeedsRecovery && hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
@@ -1542,6 +1550,7 @@ func (s *Service) processPolledTVItem(
 			DownloadID:          item.DownloadID,
 			DownloadGeneration:  completionKey.itemTimestamp,
 			GrabbedEpisodeIDs:   slices.Collect(maps.Keys(grabbedEpIDs)),
+			ClientTitle:         item.Title,
 			SceneName:           sceneName,
 			Naming:              settings.tvNaming,
 			CustomFormats:       tvState.formats,
@@ -1569,7 +1578,7 @@ func (s *Service) processPolledTVItem(
 		}
 
 		if impErr == nil {
-			cerr := imp.CompleteEpisodeDownload(ctx, completionKey.episodeDownload(sceneName), seriesDir)
+			cerr := imp.CompleteEpisodeDownload(ctx, completionKey.episodeDownload(item.Title), seriesDir)
 			switch {
 			case errors.Is(cerr, importer.ErrEpisodeDownloadUnproven):
 				// Remember the import so it is not repeated; this never authorizes removal.
@@ -1593,7 +1602,7 @@ func (s *Service) processPolledTVItem(
 			completion.reconcileTracked(&td, now)
 			res.Imported++
 			_ = client.MarkItemAsImported(ctx, item.DownloadID)
-			completion.removeCompletedItem(ctx, client, entry.cfg, item)
+			completion.removeCompletedItem(ctx, client, entry.cfg, item, proveRemovable)
 			if impRes != nil && !impRes.AlreadyImported {
 				s.emitTVImportEffects(ctx, series, impRes, entry.cfg.Name, item.DownloadID, now)
 			}

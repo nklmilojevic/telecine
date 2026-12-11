@@ -3,15 +3,18 @@ package scheduler_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
+	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -37,6 +40,8 @@ func TestCompletedPackRequiresProofEvenWhenCachedAsImported(t *testing.T) {
 		Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, AddedAt: &addedAt,
 	}
 	client.setItems(item)
+	// The grab fixes the targets, so the title change below must still be caught.
+	seedTVGrab(t, st, episodes[0].SeriesID, clientRow.ID, item.DownloadID, episodeTitle, episodes[0].ID)
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
 		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
 		RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
@@ -199,6 +204,9 @@ func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
 				if len(removed) != 0 || poll.Blocked != 0 {
 					t.Fatalf("legacy completion: removed = %v, poll = %+v; want imported and retained", removed, poll)
 				}
+				if queue := svc.ListTVQueue(); len(queue) != 1 || queue[0].State != domain.TrackedDownloadStateImported {
+					t.Fatalf("legacy completion queue = %+v; want one imported item", queue)
+				}
 			} else if len(removed) != 0 || poll.Blocked != 1 {
 				t.Fatalf("mismatched legacy history: removed = %v, poll = %+v; want blocked and retained", removed, poll)
 			}
@@ -206,25 +214,49 @@ func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
 	}
 }
 
-// Only the importer's completed attempt for this client generation removes a
-// TV download. A client without a stable generation keeps the download, and so
-// does a reused download ID whose new generation has not imported.
-func TestTVDownloadRemovalRequiresCompletedImportAttempt(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	st := openTestStore(t, tmp)
-	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
-	seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
-	clientRow := seedMockDownloadClientRow(t, st, "qbit")
-	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, clientRow.ID); err != nil {
+// seedTVGrab records the grab that fixes which episodes a download must import.
+func seedTVGrab(t *testing.T, st *store.Store, seriesID, clientID int64, downloadID, title string, episodeIDs ...int64) {
+	t.Helper()
+	ids, err := json.Marshal(episodeIDs)
+	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	if _, err := st.WriteQueries().CreateSeriesHistory(context.Background(), sqlc.CreateSeriesHistoryParams{
+		SeriesID: sql.NullInt64{Int64: seriesID, Valid: true}, SourceTitle: title,
+		EventType: string(domain.HistoryEventGrabbed), DownloadID: downloadID,
+		DataJson: fmt.Sprintf(`{"downloadClientId":%d,"episodeIds":%s}`, clientID, ids),
+		Date:     time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
-	poll := func(t *testing.T, item download.DownloadItem) (*mockDownloadClient, scheduler.DownloadPollResult) {
+// Only a live proof against the completed import attempt for this client
+// generation removes a TV download.
+func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	addedAt := now.Add(-time.Hour)
+
+	type fixture struct {
+		st       *store.Store
+		series   int64
+		episodes []int64
+		client   *mockDownloadClient
+		svc      *scheduler.Service
+		dlDir    string
+	}
+	setup := func(t *testing.T) fixture {
 		t.Helper()
+		tmp := t.TempDir()
+		st := openTestStore(t, tmp)
+		tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+		_, series, episodes := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+		clientRow := seedMockDownloadClientRow(t, st, "qbit")
+		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, clientRow.ID); err != nil {
+			t.Fatal(err)
+		}
 		client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: clientRow.ID, Name: clientRow.Name, Enabled: true}}
-		client.setItems(item)
 		svc, err := scheduler.NewService(scheduler.ServiceConfig{
 			Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
 			RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
@@ -233,44 +265,99 @@ func TestTVDownloadRemovalRequiresCompletedImportAttempt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, err := svc.RefreshMonitoredDownloads(ctx)
+		return fixture{st, series.ID, []int64{episodes[0].ID, episodes[1].ID}, client, svc, dlDir}
+	}
+	item := func(f fixture, id string, added *time.Time, removable bool) download.DownloadItem {
+		const title = "Severance.S01E01.1080p.WEB-DL"
+		dir := filepath.Join(f.dlDir, id)
+		seedFakeVideoFile(t, filepath.Join(dir, title+".mkv"), "episode one", now.Add(-time.Minute))
+		seedTVGrab(t, f.st, f.series, f.client.cfg.ID, id, title, f.episodes[0])
+		return download.DownloadItem{
+			DownloadID: id, Title: title, OutputPath: dir, Category: "tv", Protocol: domain.ProtocolTorrent,
+			Status: download.ItemStatusCompleted, AddedAt: added, CanBeRemoved: removable,
+		}
+	}
+	poll := func(t *testing.T, f fixture, items ...download.DownloadItem) scheduler.DownloadPollResult {
+		t.Helper()
+		f.client.setItems(items...)
+		res, err := f.svc.RefreshMonitoredDownloads(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return client, res
-	}
-	item := func(id, title string, addedAt *time.Time) download.DownloadItem {
-		dir := filepath.Join(dlDir, title)
-		seedFakeVideoFile(t, filepath.Join(dir, title+".mkv"), title, now.Add(-time.Minute))
-		return download.DownloadItem{
-			DownloadID: id, Title: title, OutputPath: dir, Category: "tv", Protocol: domain.ProtocolTorrent,
-			Status: download.ItemStatusCompleted, AddedAt: addedAt, CanBeRemoved: true,
-		}
+		return res
 	}
 
-	t.Run("no stable generation keeps the download", func(t *testing.T) {
-		client, res := poll(t, item("ambiguous", "Severance.S01E01.1080p.WEB-DL", nil))
-		if res.Imported != 1 || len(client.snapshotRemoved()) != 0 {
-			t.Fatalf("poll = %+v, removed = %v; want imported and kept", res, client.snapshotRemoved())
-		}
-	})
-
-	addedAt := now.Add(-time.Hour)
-	proven := item("proven", "Severance.S01E02.1080p.WEB-DL", &addedAt)
-	t.Run("completed attempt removes its own generation", func(t *testing.T) {
-		client, res := poll(t, proven)
-		if removed := client.snapshotRemoved(); res.Imported != 1 || len(removed) != 1 || removed[0] != proven.DownloadID {
-			t.Fatalf("poll = %+v, removed = %v; want the proven download removed", res, removed)
+	t.Run("proven generation is removed", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "proven", &addedAt, true)
+		if res := poll(t, f, it); res.Imported != 1 || !slices.Equal(f.client.snapshotRemoved(), []string{"proven"}) {
+			t.Fatalf("poll = %+v, removed = %v; want the proven download removed", res, f.client.snapshotRemoved())
 		}
 	})
 
 	t.Run("reused download ID needs its own attempt", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "reused", &addedAt, false)
+		poll(t, f, it)
 		later := addedAt.Add(30 * time.Minute)
-		reused := proven
-		reused.AddedAt = &later
-		client, _ := poll(t, reused)
-		if removed := client.snapshotRemoved(); len(removed) != 0 {
+		it.AddedAt, it.CanBeRemoved = &later, true
+		poll(t, f, it)
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
 			t.Fatalf("a new generation was removed on the old attempt's proof: %v", removed)
+		}
+	})
+
+	t.Run("library video deleted before removal", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "seeding", &addedAt, false)
+		if res := poll(t, f, it); res.Imported != 1 {
+			t.Fatalf("first poll = %+v; want imported while seeding", res)
+		}
+		ep, err := f.st.ReadQueries().GetEpisode(ctx, f.episodes[0])
+		if err != nil || !ep.EpisodeFileID.Valid {
+			t.Fatalf("episode not imported: %v", err)
+		}
+		file, err := f.st.ReadQueries().GetEpisodeFile(ctx, ep.EpisodeFileID.Int64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(file.Path); err != nil {
+			t.Fatal(err)
+		}
+		it.CanBeRemoved = true
+		poll(t, f, it)
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("download removed after its library video was deleted: %v", removed)
+		}
+	})
+
+	t.Run("video added to the download before removal", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "inventory", &addedAt, false)
+		if res := poll(t, f, it); res.Imported != 1 {
+			t.Fatalf("first poll = %+v; want imported while seeding", res)
+		}
+		seedFakeVideoFile(t, filepath.Join(it.OutputPath, "Severance.S01E02.1080p.WEB-DL.mkv"), "episode two", now.Add(-time.Minute))
+		it.CanBeRemoved = true
+		poll(t, f, it)
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("download removed with a video the import never saw: %v", removed)
+		}
+	})
+
+	t.Run("no stable generation stays imported and kept", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "ambiguous", nil, true)
+		for i := range 2 {
+			if res := poll(t, f, it); res.Blocked != 0 {
+				t.Fatalf("poll %d = %+v; want no blocks", i, res)
+			}
+		}
+		if removed, marked := f.client.snapshotRemoved(), f.client.snapshotMarked(); len(removed) != 0 || len(marked) != 1 {
+			t.Fatalf("removed = %v, marked = %v; want kept and marked once", removed, marked)
+		}
+		if queue := f.svc.ListTVQueue(); len(queue) != 1 || queue[0].State != domain.TrackedDownloadStateImported {
+			t.Fatalf("queue = %+v; want one imported item", queue)
 		}
 	})
 }

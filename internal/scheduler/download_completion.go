@@ -89,8 +89,8 @@ func (k downloadCompletionKey) valid() bool {
 		(k.mediaType == domain.MediaTypeMovie || k.mediaType == domain.MediaTypeSeries)
 }
 
-func (k downloadCompletionKey) episodeDownload(release string) importer.EpisodeDownloadKey {
-	return importer.EpisodeDownloadKey{ClientID: k.clientID, DownloadID: k.downloadID, Generation: k.itemTimestamp, SeriesID: k.mediaID, Release: release}
+func (k downloadCompletionKey) episodeDownload(clientTitle string) importer.EpisodeDownloadKey {
+	return importer.EpisodeDownloadKey{ClientID: k.clientID, DownloadID: k.downloadID, Generation: k.itemTimestamp, SeriesID: k.mediaID, ClientTitle: clientTitle}
 }
 
 // releaseName is the grabbed release title when history has one, else the client's title.
@@ -185,7 +185,7 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		if err != nil || len(pending) > 0 {
 			return downloadNeedsRecovery, err
 		}
-		completed, err := importer.EpisodeDownloadCompleted(ctx, s.store, key.episodeDownload(key.releaseName(title, history)))
+		completed, err := importer.EpisodeDownloadCompleted(ctx, s.store, key.episodeDownload(title))
 		if err != nil {
 			return downloadNeedsRecovery, err
 		}
@@ -352,12 +352,29 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 	return nil
 }
 
-func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem) {
-	if d.state == downloadComplete && d.key.clientID == cfg.ID &&
-		strings.EqualFold(strings.TrimSpace(d.key.downloadID), strings.TrimSpace(item.DownloadID)) &&
-		d.key.itemTimestamp.Equal(downloadItemTimestamp(cfg.Kind, item)) &&
-		cfg.RemoveCompletedDownloads && item.Status == download.ItemStatusCompleted && item.CanBeRemoved {
-		_ = client.RemoveItem(ctx, item.DownloadID, true)
+// removeCompletedItem is the only place completed downloads are removed. TV
+// removal passes prove, the live check that the import still holds; a
+// recorded completion alone never deletes client data.
+func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem, prove func(context.Context) error) {
+	if d.state != downloadComplete || d.key.clientID != cfg.ID ||
+		!strings.EqualFold(strings.TrimSpace(d.key.downloadID), strings.TrimSpace(item.DownloadID)) ||
+		!d.key.itemTimestamp.Equal(downloadItemTimestamp(cfg.Kind, item)) ||
+		!cfg.RemoveCompletedDownloads || item.Status != download.ItemStatusCompleted || !item.CanBeRemoved {
+		return
+	}
+	if d.key.mediaType == domain.MediaTypeSeries && (prove == nil || prove(ctx) != nil) {
+		return
+	}
+	_ = client.RemoveItem(ctx, item.DownloadID, true)
+}
+
+// keepObservedImport keeps a TV item without a stable generation imported
+// while the queue keeps observing it, so it is not re-imported every poll.
+// It is display state only: it never becomes downloadComplete.
+func (d *downloadCompletionDecision) keepObservedImport(td domain.TrackedDownload) {
+	if d.key.mediaType == domain.MediaTypeSeries && d.key.itemTimestamp.IsZero() &&
+		!d.state.imported() && td.State == domain.TrackedDownloadStateImported {
+		d.state = downloadImportedWithoutProof
 	}
 }
 
@@ -373,6 +390,7 @@ func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload,
 }
 
 func syncTrackedDownloadForRefresh(td *domain.TrackedDownload, item download.DownloadItem, history []domain.HistoryEvent, completion downloadCompletionDecision, now time.Time) {
+	completion.keepObservedImport(*td)
 	completion.reconcileTracked(td, now)
 	if completion.state.imported() {
 		return

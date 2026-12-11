@@ -243,6 +243,8 @@ func TestTVCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *tes
 	}
 	// Each client reports its own generation; removal needs that generation's import record.
 	added1, added2 := now.Add(-2*time.Hour), now.Add(-time.Hour)
+	seedTVGrab(t, st, epRows[0].SeriesID, clientRow1.ID, "42", "Severance.S01E01.1080p.WEB-DL.x264-NZB1", epRows[0].ID)
+	seedTVGrab(t, st, epRows[1].SeriesID, clientRow2.ID, "42", "Severance.S01E02.1080p.WEB-DL.x264-NZB2", epRows[1].ID)
 	dl1.setItems(download.DownloadItem{
 		DownloadID:   "42",
 		AddedAt:      &added1,
@@ -310,6 +312,57 @@ func TestTVCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *tes
 	}
 	if removed2 := dl2.snapshotRemoved(); len(removed2) != 1 || removed2[0] != "42" {
 		t.Fatalf("expected client 2 item removed only after E02 import, removed=%v", removed2)
+	}
+}
+
+// Two clients may report the same download ID, generation and title. One
+// client's completed import record must not remove the other's download.
+func TestTVRemovalProofIsScopedToTheClient(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openTestStore(t, tmp)
+	_, series, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	rows := []sqlc.DownloadClient{seedMockDownloadClientRow(t, st, "qbit-1"), seedMockDownloadClientRow(t, st, "qbit-2")}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	addedAt := now.Add(-time.Hour)
+	const title = "Severance.S01E01.1080p.WEB-DL"
+	clients := make(map[int64]*mockDownloadClient, len(rows))
+	for i, row := range rows {
+		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, row.ID); err != nil {
+			t.Fatal(err)
+		}
+		seedTVGrab(t, st, series.ID, row.ID, "77", title, epRows[0].ID)
+		dir := filepath.Join(dlDir, row.Name)
+		if i == 0 {
+			seedFakeVideoFile(t, filepath.Join(dir, title+".mkv"), "episode one", now.Add(-time.Minute))
+		} else if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		clients[row.ID] = &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Name: row.Name, Enabled: true, Priority: i + 1, RemoveCompletedDownloads: true}}
+		clients[row.ID].setItems(download.DownloadItem{
+			DownloadID: "77", Title: title, OutputPath: dir, Category: "tv", Protocol: domain.ProtocolTorrent,
+			Status: download.ItemStatusCompleted, AddedAt: &addedAt, CanBeRemoved: true,
+		})
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(cfg domain.DownloadClientConfig) (download.Client, error) { return clients[cfg.ID], nil },
+		RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
+		ReadinessAge: 5 * time.Second, Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed := clients[rows[0].ID].snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("first client's proven download removed = %v, want it removed", removed)
+	}
+	if removed := clients[rows[1].ID].snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("second client's unproven download was removed: %v", removed)
 	}
 }
 

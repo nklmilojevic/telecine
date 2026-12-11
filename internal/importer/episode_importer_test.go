@@ -1045,6 +1045,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		DownloadGeneration: oldTime,
 		GrabbedEpisodeIDs:  []int64{env.episodes[0].ID, env.episodes[1].ID, env.episodes[2].ID},
 		SceneName:          "Severance.S01.1080p.WEB-DL-GRP",
+		ClientTitle:        "Severance.S01.1080p.WEB-DL-GRP",
 		Naming:             testTVNamingConfig(),
 	}
 	var firstSidecar importer.EpisodeSidecarIntent
@@ -1130,7 +1131,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		}
 	}
 	assertReceipts(2)
-	download := importer.EpisodeDownloadKey{ClientID: req.DownloadClientID, DownloadID: req.DownloadID, Generation: oldTime, SeriesID: env.series.ID, Release: req.SceneName}
+	download := importer.EpisodeDownloadKey{ClientID: req.DownloadClientID, DownloadID: req.DownloadID, Generation: oldTime, SeriesID: env.series.ID, ClientTitle: req.ClientTitle}
 	assertCompleted := func(key importer.EpisodeDownloadKey, want bool) {
 		t.Helper()
 		if got, err := importer.EpisodeDownloadCompleted(ctx, env.store, key); err != nil || got != want {
@@ -1257,7 +1258,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	ambiguous := download
 	ambiguous.Generation = time.Time{}
 	renamed := download
-	renamed.Release = "Severance.S01E01.1080p.WEB-DL-GRP"
+	renamed.ClientTitle = "Severance.S01E01.1080p.WEB-DL-GRP"
 	for _, key := range []importer.EpisodeDownloadKey{reused, ambiguous, renamed} {
 		if err := imp.CompleteEpisodeDownload(ctx, key, env.series.Path); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
 			t.Fatalf("download %+v without its own attempt = %v", key, err)
@@ -1277,7 +1278,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	if err := os.WriteFile(ep3File.Path, append(slices.Clone(original), 0), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); !errors.Is(err, importer.ErrUnboundEpisodeSidecar) {
+	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); !errors.Is(err, importer.ErrEpisodeVideoChanged) {
 		t.Fatalf("completion accepted a replaced video: %v", err)
 	}
 	assertCompleted(download, false)
@@ -1311,6 +1312,27 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	assertCompleted(download, true)
 	assertCompleted(reused, false)
 	assertCompleted(renamed, false)
+
+	// Removal re-proves the record against the library and the download.
+	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path); err != nil {
+		t.Fatalf("completed pack is not removable: %v", err)
+	}
+	extra := filepath.Join(packDir, "Severance.S01E04.1080p.WEB-DL.x264-GRP.mkv")
+	if err := os.WriteFile(extra, []byte("arrived after import"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
+		t.Fatalf("a video added after the import was removable: %v", err)
+	}
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ep3File.Path, append(slices.Clone(original), 0), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path); !errors.Is(err, importer.ErrEpisodeVideoChanged) {
+		t.Fatalf("a replaced library video was removable: %v", err)
+	}
 }
 
 func TestMergeSeriesPreservesDBSeasonFolderAndUseSceneNumbering(t *testing.T) {

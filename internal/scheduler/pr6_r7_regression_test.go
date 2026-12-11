@@ -55,6 +55,7 @@ func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t
 				item.Protocol, item.CanMoveFiles = domain.ProtocolUsenet, true
 				seedFakeVideoFile(t, filepath.Join(item.OutputPath, episodeTitle+".mkv"), "episode one", now.Add(-time.Minute))
 				restoreEpisode = filepath.Join(item.OutputPath, "Severance.S01E02.1080p.WEB-DL.mkv")
+				seedTVGrab(t, st, series.ID, client.ID, item.DownloadID, item.Title, episodes[0].ID, episodes[1].ID)
 			case "history episode array only", "history episode list string only":
 				ids := fmt.Sprintf(`[%d]`, episodes[0].ID)
 				if scenario == "history episode list string only" {

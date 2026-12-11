@@ -73,6 +73,7 @@ type ImportEpisodeRequest struct {
 	DownloadID          string
 	DownloadGeneration  time.Time // Zero when the adapter cannot identify a stable generation.
 	GrabbedEpisodeIDs   []int64   // Recorded intent; not evidence that an episode was imported.
+	ClientTitle         string    // The title the client reports; a changed title is a different download.
 	SceneName           string
 	ReleaseGroup        string
 	Mode                TransferMode
@@ -520,10 +521,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	var attemptID int64
 	if !req.DownloadGeneration.IsZero() && len(prepared) > 0 {
 		plan := episodeImportPlan{
-			SourceRoot: resolvedSource,
-			Release:    strings.TrimSpace(req.SceneName),
-			Videos:     make(map[string][]int64, len(prepared)),
-			Sidecars:   slices.Clone(sidecarPool),
+			SourceRoot:  resolvedSource,
+			ClientTitle: strings.TrimSpace(req.ClientTitle),
+			Videos:      make(map[string][]int64, len(prepared)),
+			Sidecars:    slices.Clone(sidecarPool),
 		}
 		// Use explicit release targets when available, but don't treat every
 		// episode supplied for matching as part of the pack.
@@ -535,6 +536,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 		}
 		plan.Targets = episodeTargetsGrabbed
+		if plan.Inventory, err = sourceVideoInventory(resolvedSource); err != nil {
+			return result, err
+		}
 		if len(plan.EpisodeIDs) == 0 {
 			plan.EpisodeIDs = episodeIDsForImport(expectedEpisodesForDownload(series, episodes, matchReq))
 			plan.Targets = episodeTargetsRelease
