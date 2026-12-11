@@ -165,7 +165,23 @@ func opFromRow(row sqlc.FileOp) (*op, error) {
 		status: status(row.Status),
 	}
 	o.stash = o.kind == KindRetire && o.src == o.dst
+	if row.PlaceMode == "copy" {
+		o.mode = PlaceCopy
+	}
 	return o, nil
+}
+
+// placeMode is the place_mode column for o: how a place op creates its
+// destination, so recovery can tell its own hard link from anyone else's.
+func (o *op) placeMode() string {
+	switch {
+	case o.kind != KindPlace:
+		return ""
+	case o.mode == PlaceCopy:
+		return "copy"
+	default:
+		return "link"
+	}
 }
 
 // Group is one journaled change: an import, move, rename or delete. Build it
@@ -303,6 +319,7 @@ func (g *Group) Intend(ctx context.Context) error {
 				MediaType:   string(media.Type),
 				MediaID:     media.ID,
 				Kind:        string(o.kind),
+				PlaceMode:   o.placeMode(),
 				Src:         o.src,
 				Dst:         o.dst,
 				HoldPath:    o.hold,
@@ -496,8 +513,12 @@ func (g *Group) Commit(ctx context.Context, fn func(q *sqlc.Queries) error) erro
 			if o.dstID.isZero() {
 				continue
 			}
-			if err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: o.dstID.encode(), ID: o.id}); err != nil {
+			n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: o.dstID.encode(), ID: o.id})
+			if err != nil {
 				return err
+			}
+			if n != 1 {
+				return fmt.Errorf("record identity of %s op %d: op is no longer an intent", o.kind, o.seq)
 			}
 		}
 		n, err := q.CommitFileOpGroup(ctx, g.id)

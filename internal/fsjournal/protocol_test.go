@@ -529,7 +529,19 @@ func TestCopyApplyRefusesAHardLinkOfTheSourceAtItsDestination(t *testing.T) {
 	if err := g.Apply(ctx); !errors.Is(err, fsjournal.ErrDestinationExists) {
 		t.Fatalf("apply = %v, want ErrDestinationExists", err)
 	}
-	_, _ = g.Close(ctx)
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if e.content("/library/M/M.mkv") != sha("release") {
+		t.Fatal("rollback of a copy deleted a hard link it never made")
+	}
+	e.lock.Unlock()
+	if _, err := e.j.Recover(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if e.content("/library/M/M.mkv") != sha("release") {
+		t.Fatal("recovery of a copy deleted a hard link it never made")
+	}
 }
 
 func TestRollbackKeepsAPublishedCopyEditedInPlace(t *testing.T) {
