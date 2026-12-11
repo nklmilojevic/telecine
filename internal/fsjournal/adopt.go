@@ -46,6 +46,10 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 	group := newGroupID()
 	var used []string
 	for _, lo := range ops {
+		if lo.Refuse != "" {
+			// A refused op is never acted on.
+			continue
+		}
 		if !lo.Kind.held() {
 			return Report{}, fmt.Errorf("cannot adopt a %s op", lo.Kind)
 		}

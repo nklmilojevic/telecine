@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
@@ -81,9 +82,14 @@ func moviePendingCleanupKey(movieID int64) string {
 	return fmt.Sprintf("importer:pending_cleanup:movie:%d", movieID)
 }
 
-// MovieCleanupPending reports whether a movie has unfinished importer cleanup.
+// MovieCleanupPending reports whether a movie has an unfinished file journal
+// group, or cleanup from before the journal that is not converted yet.
 // Callers changing its path must hold the fsjournal media lock until the update completes.
 func MovieCleanupPending(ctx context.Context, st *store.Store, movieID int64) (bool, error) {
+	open, err := fsjournal.HasOpenOps(ctx, st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil || open {
+		return open, err
+	}
 	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), moviePendingCleanupKey(movieID))
 	return len(actions) != 0, err
 }
