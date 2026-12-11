@@ -114,6 +114,13 @@ func groupRows(rows []sqlc.FileOp) [][]sqlc.FileOp {
 
 func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report, error) {
 	var report Report
+	recorded, err := decodeRoots(rows)
+	if err != nil {
+		return report, err
+	}
+	if j, err = j.including(recorded); err != nil {
+		return report, err
+	}
 	groupID := rows[0].GroupID
 	ops := make([]*op, 0, len(rows))
 	committed := true
@@ -151,7 +158,7 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 		}
 		return report, err
 	}
-	err := j.rollBack(ctx, groupID, ops, &report)
+	err = j.rollBack(ctx, groupID, ops, &report)
 	if err == nil {
 		report.RolledBack++
 	}

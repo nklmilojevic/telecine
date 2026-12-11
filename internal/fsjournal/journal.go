@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -89,6 +90,7 @@ func RecycleTo(bin string) OpOption {
 // below a root.
 type Journal struct {
 	st    *store.Store
+	raw   FS
 	fs    pathFS
 	roots []root
 	// rootErr names configured roots the journal refused to use.
@@ -121,8 +123,70 @@ func New(st *store.Store, fsys FS, opts ...Option) *Journal {
 	for _, opt := range opts {
 		opt(j)
 	}
+	j.raw = fsys
 	j.fs = &rootedFS{fs: fsys, roots: j.roots}
 	return j
+}
+
+// including returns the journal confined to its roots and paths as well.
+// Recovery uses it with the roots a group recorded when it was intended. A
+// path that cannot be a root is an error naming it, never skipped.
+func (j *Journal) including(paths []string) (*Journal, error) {
+	var extra []string
+	for _, p := range paths {
+		if !slices.ContainsFunc(j.roots, func(r root) bool { return r.path == filepath.Clean(p) }) {
+			extra = append(extra, p)
+		}
+	}
+	if len(extra) == 0 {
+		return j, nil
+	}
+	resolved, err := resolveRoots(extra)
+	if err != nil {
+		return nil, err
+	}
+	cp := *j
+	cp.roots = append(slices.Clone(j.roots), resolved...)
+	sortRoots(cp.roots)
+	cp.fs = &rootedFS{fs: j.raw, roots: cp.roots}
+	return &cp, nil
+}
+
+// groupRoots returns the roots the paths of ops are under, as given.
+func (j *Journal) groupRoots(ops []*op) (string, error) {
+	var used []string
+	for _, o := range ops {
+		for _, p := range []string{o.src, o.dst, o.recycle} {
+			if p == "" {
+				continue
+			}
+			base, err := j.rootOf(p)
+			if err != nil {
+				return "", err
+			}
+			if !slices.Contains(used, base) {
+				used = append(used, base)
+			}
+		}
+	}
+	slices.Sort(used)
+	raw, err := json.Marshal(used)
+	return string(raw), err
+}
+
+func decodeRoots(rows []sqlc.FileOp) ([]string, error) {
+	var out []string
+	for _, row := range rows {
+		var roots []string
+		if strings.TrimSpace(row.Roots) == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(row.Roots), &roots); err != nil {
+			return nil, fmt.Errorf("op %d: decode roots: %w", row.ID, err)
+		}
+		out = append(out, roots...)
+	}
+	return out, nil
 }
 
 // rootOf returns the prefix of path that names the root containing it.
@@ -290,9 +354,7 @@ func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Gro
 		return nil, err
 	}
 	defer unpin()
-	var raw [16]byte
-	_, _ = rand.Read(raw[:])
-	g := &Group{j: j, lock: lock, id: hex.EncodeToString(raw[:])}
+	g := &Group{j: j, lock: lock, id: newGroupID()}
 	if err := lock.reserve(g); err != nil {
 		return nil, err
 	}
@@ -340,6 +402,12 @@ func (j *Journal) CreateTemp(dir, base string) (File, string, error) {
 		return nil, "", err
 	}
 	return f, path, nil
+}
+
+func newGroupID() string {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	return hex.EncodeToString(raw[:])
 }
 
 // ID returns the group id recorded in file_ops.
@@ -461,6 +529,10 @@ func (g *Group) Intend(ctx context.Context) error {
 
 	media := g.lock.Media()
 	now := g.j.now()
+	roots, err := g.j.groupRoots(g.ops)
+	if err != nil {
+		return err
+	}
 	err = g.j.withTx(ctx, func(q *sqlc.Queries) error {
 		for i, o := range g.ops {
 			o.seq = int64(i + 1)
@@ -479,6 +551,7 @@ func (g *Group) Intend(ctx context.Context) error {
 				Dst:         o.dst,
 				HoldPath:    o.hold,
 				RecycleTo:   o.recycle,
+				Roots:       roots,
 				SrcIdentity: o.srcID.encode(),
 				DstIdentity: o.dstID.encode(),
 				CreatedAt:   now,

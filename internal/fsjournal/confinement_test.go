@@ -206,34 +206,46 @@ func TestRollbackNeverRemovesThroughASymlinkedParent(t *testing.T) {
 	}
 }
 
-func TestRecoverKeepsFilesThatAreNoLongerUnderAConfiguredRoot(t *testing.T) {
-	e := newRealEnv(t)
-	j := confinedJournal(e)
-	ctx := context.Background()
-	src := e.write("downloads/movie.mkv", "release")
-	dst := e.path("library/Movie/Movie.mkv")
-	g := beginWith(e, j)
-	g.Place(src, dst, fsjournal.PlaceLink)
-	g.RemoveSource(src, dst)
-	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
-	_, _ = g.Close(ctx)
-	e.lock.Unlock()
+func TestRecoverStaysWithinTheRootsAGroupRecordedAtIntend(t *testing.T) {
+	for _, swapped := range []bool{false, true} {
+		e := newRealEnv(t)
+		j := confinedJournal(e)
+		ctx := context.Background()
+		src := e.write("downloads/Release/movie.mkv", "release")
+		dst := e.path("library/Movie/Movie.mkv")
+		g := beginWith(e, j)
+		g.Place(src, dst, fsjournal.PlaceLink)
+		g.RemoveSource(src, dst)
+		e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
+		_, _ = g.Close(ctx)
+		e.lock.Unlock()
+		decoy := e.path("outside/Release/movie.mkv")
+		if swapped {
+			link(t, src, decoy)
+			swapForSymlink(t, e.path("downloads/Release"), e.path("outside/Release"))
+		}
 
-	// The download directory is no longer configured when recovery runs.
-	report, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"))).Recover(ctx)
-	if err != nil {
-		t.Fatalf("recover: %v", err)
-	}
-	assertContent(t, src, "release")
-	if !hasProblem(report, fsjournal.ErrOutsideRoots.Error()) {
-		t.Fatalf("problems = %+v, want a refusal naming the roots", report.Problems)
-	}
-	if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done remove_source:aborted" {
-		t.Fatalf("ops = %s", got)
-	}
-	again, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"))).Recover(ctx)
-	if err != nil || len(again.Problems) != 0 || again.RolledForward+again.RolledBack != 0 {
-		t.Fatalf("second recovery changed something: %v %+v", err, again)
+		// The download directory is no longer configured when recovery runs;
+		// the group recorded it when it was intended.
+		report, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"))).Recover(ctx)
+		if err != nil {
+			t.Fatalf("recover: %v", err)
+		}
+		assertContent(t, dst, "release")
+		if !swapped {
+			assertMissing(t, src)
+			if len(report.Problems) != 0 {
+				t.Fatalf("problems = %+v", report.Problems)
+			}
+			continue
+		}
+		assertContent(t, decoy, "release")
+		if !hasProblem(report, fsjournal.ErrSymlinkInPath.Error()) {
+			t.Fatalf("problems = %+v, want a refusal naming the symlink", report.Problems)
+		}
+		if got := strings.Join(e.statuses(), " "); got != "make_dir:done place:done remove_source:aborted" {
+			t.Fatalf("ops = %s", got)
+		}
 	}
 }
 

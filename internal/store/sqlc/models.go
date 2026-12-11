@@ -130,6 +130,7 @@ type FileOp struct {
 	HoldPath        string         `json:"hold_path"`
 	RecycleTo       string         `json:"recycle_to"`
 	RecycleIdentity string         `json:"recycle_identity"`
+	Roots           string         `json:"roots"`
 	SrcIdentity     string         `json:"src_identity"`
 	DstIdentity     string         `json:"dst_identity"`
 	Status          string         `json:"status"`
