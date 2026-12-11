@@ -167,11 +167,16 @@ func (w *World) UseUsenetClient(ctx context.Context) error {
 	return nil
 }
 
-// CompletedItem describes a finished download whose files are in dir.
-func (w *World) CompletedItem(id, title, dir string, addedAt time.Time, category string) download.DownloadItem {
+// CompletedItem describes a finished download whose files are in dir. As in
+// the qBittorrent client, a torrent that is still seeding may be neither
+// moved nor removed; once stopped it may be both. Usenet jobs are done when
+// complete.
+func (w *World) CompletedItem(id, title, dir string, addedAt time.Time, category string, stopped bool) download.DownloadItem {
+	usenet := w.Client.Protocol() == domain.ProtocolUsenet
 	return download.DownloadItem{
 		DownloadID: id, Title: title, Category: category, Protocol: w.Client.Protocol(),
-		Status: download.ItemStatusCompleted, OutputPath: dir, AddedAt: &addedAt, CanBeRemoved: true, TotalSize: 1000,
+		Status: download.ItemStatusCompleted, OutputPath: dir, AddedAt: &addedAt,
+		CanMoveFiles: stopped || usenet, CanBeRemoved: stopped || usenet, TotalSize: 1000,
 	}
 }
 

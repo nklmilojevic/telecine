@@ -45,6 +45,8 @@ type Scenario struct {
 	Skip string
 	// Short scenarios also run under -short.
 	Short bool
+	// RemovesDownload scenarios must reach a client removal in their dry run.
+	RemovesDownload bool
 	// Seed creates database rows and files. It runs before anything else.
 	Seed func(ctx context.Context, w *World) error
 	// Configure adjusts the importer the scheduler uses.
@@ -101,6 +103,7 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []
 			case err := <-done:
 				_ = err // What a released replay does is never inspected.
 			case <-time.After(runTimeout):
+				return // Never close a store under a worker that is still running.
 			}
 		}
 		_ = w.Store.Close()

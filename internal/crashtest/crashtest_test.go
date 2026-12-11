@@ -67,6 +67,10 @@ func normalizeSubject(s string) string {
 func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 	observed := make(map[failure]string)
 	ran := make(map[string]bool)
+	declared := make(map[string]bool)
+	for _, sc := range scenarios() {
+		declared[sc.Name] = true
+	}
 	for _, sc := range scenarios() {
 		t.Run(sc.Name, func(t *testing.T) {
 			if sc.Skip != "" {
@@ -92,17 +96,10 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 		if t.Failed() {
 			t.Fatalf("not rewriting %s: a scenario did not run to the end", expectedFailuresFile)
 		}
-		expected := readExpectedFailures(t)
-		keep := slices.Collect(maps.Keys(observed))
-		for f := range expected {
-			if !ran[f.scenario] {
-				keep = append(keep, f)
-			}
-		}
-		writeExpectedFailures(t, keep)
+		writeExpectedFailures(t, regeneratedBaseline(observed, readExpectedFailures(t), ran, declared))
 		return
 	}
-	unexpected, fixed := compareWithBaseline(observed, readExpectedFailures(t), ran)
+	unexpected, fixed := compareWithBaseline(observed, readExpectedFailures(t), ran, declared)
 	if len(unexpected) > 0 {
 		t.Errorf("invariant violations not in %s:\n%s", expectedFailuresFile, strings.Join(unexpected, "\n"))
 	}
@@ -111,22 +108,50 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 	}
 }
 
-// compareWithBaseline returns observed failures missing from the baseline and
-// baseline entries of scenarios that ran but no longer fail.
-func compareWithBaseline(observed map[failure]string, expected map[failure]bool, ran map[string]bool) (unexpected, fixed []string) {
+// compareWithBaseline returns observed failures missing from the baseline,
+// and baseline entries that no longer hold: those of scenarios that ran but
+// no longer fail there, and those of scenarios that no longer exist.
+func compareWithBaseline(observed map[failure]string, expected map[failure]bool, ran, declared map[string]bool) (unexpected, fixed []string) {
 	for f, example := range observed {
 		if !expected[f] {
 			unexpected = append(unexpected, f.String()+"\n    e.g. "+example)
 		}
 	}
 	for f := range expected {
-		if _, still := observed[f]; ran[f.scenario] && !still {
+		_, still := observed[f]
+		if !declared[f.scenario] || (ran[f.scenario] && !still) {
 			fixed = append(fixed, f.String())
 		}
 	}
 	slices.Sort(unexpected)
 	slices.Sort(fixed)
 	return unexpected, fixed
+}
+
+// regeneratedBaseline is the new list for -update: what this run observed,
+// plus the old entries of declared scenarios this run filtered out.
+func regeneratedBaseline(observed map[failure]string, expected map[failure]bool, ran, declared map[string]bool) []failure {
+	keep := slices.Collect(maps.Keys(observed))
+	for f := range expected {
+		if declared[f.scenario] && !ran[f.scenario] {
+			keep = append(keep, f)
+		}
+	}
+	return keep
+}
+
+func TestBaselineEntriesOfUndeclaredScenariosAreReportedAndDropped(t *testing.T) {
+	gone := failure{"movie/renamed-away", "completed", "I4", "x"}
+	filtered := failure{"tv/filtered", "completed", "I4", "y"}
+	declared := map[string]bool{"tv/filtered": true}
+	_, fixed := compareWithBaseline(nil, map[failure]bool{gone: true, filtered: true}, map[string]bool{}, declared)
+	if !slices.Equal(fixed, []string{gone.String()}) {
+		t.Fatalf("fixed = %v, want only the entry of the undeclared scenario", fixed)
+	}
+	kept := regeneratedBaseline(nil, map[failure]bool{gone: true, filtered: true}, map[string]bool{}, declared)
+	if !slices.Equal(kept, []failure{filtered}) {
+		t.Fatalf("regenerated = %v, want only the filtered but declared scenario kept", kept)
+	}
 }
 
 func TestAViolationAtANewSiteIsUnexpectedEvenIfTheSameKindIsListed(t *testing.T) {
@@ -136,6 +161,7 @@ func TestAViolationAtANewSiteIsUnexpectedEvenIfTheSameKindIsListed(t *testing.T)
 	unexpected, fixed := compareWithBaseline(
 		map[failure]string{moved: "example"},
 		map[failure]bool{listed: true},
+		map[string]bool{"movie/upgrade": true},
 		map[string]bool{"movie/upgrade": true},
 	)
 	if len(unexpected) != 1 || !strings.HasPrefix(unexpected[0], moved.String()) || len(fixed) != 1 || fixed[0] != listed.String() {
@@ -166,6 +192,9 @@ func enumerate(t *testing.T, sc Scenario) []observedOutcome {
 	}
 	for i, s := range steps {
 		t.Logf("abort point %d: %s %s", i+1, s.Kind, s.Detail)
+	}
+	if sc.RemovesDownload && !slices.ContainsFunc(steps, func(s Step) bool { return s.Kind == StepClientRemove }) {
+		t.Fatal("scenario is meant to remove its download from the client but its dry run never did")
 	}
 	outcomes := []observedOutcome{{site: siteOf(steps, 0), violations: dry.Violations}}
 	var mu sync.Mutex
