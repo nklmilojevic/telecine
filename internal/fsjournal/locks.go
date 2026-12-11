@@ -47,8 +47,8 @@ type MediaLock struct {
 	release func()
 	mu      sync.Mutex
 	held    bool
-	// busy is set while a group opened with this lock is unfinished.
-	busy bool
+	// owner is the unfinished group opened with this lock, if any.
+	owner *Group
 }
 
 // ErrLockReleased is returned when a group is used after its lock was released.
@@ -84,20 +84,23 @@ func (l *MediaLock) Unlock() {
 	}
 }
 
-func (l *MediaLock) reserve() error {
+func (l *MediaLock) reserve(g *Group) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.busy {
+	if l.owner != nil {
 		return ErrGroupActive
 	}
-	l.busy = true
+	l.owner = g
 	return nil
 }
 
-func (l *MediaLock) unreserve() {
+// unreserve frees the lock for another group if g still holds it.
+func (l *MediaLock) unreserve(g *Group) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.busy = false
+	if l.owner == g {
+		l.owner = nil
+	}
 }
 
 func (l *MediaLock) check(st *store.Store) error {

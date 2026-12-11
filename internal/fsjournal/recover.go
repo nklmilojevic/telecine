@@ -40,14 +40,16 @@ func Recover(ctx context.Context, st *store.Store, roots []string) (Report, erro
 
 // Recover rolls back every group that never committed, rolls forward every
 // group that did, then deletes stale temp files under roots. A group that
-// fails on a filesystem error stays open, is listed with Retry problems and
-// does not stop the others. Running it again changes nothing.
+// fails on a filesystem error stays open and is listed with Retry problems;
+// the others are still recovered, but Recover then returns ErrPending
+// without sweeping temp files. Running it again changes nothing.
 func (j *Journal) Recover(ctx context.Context, roots []string) (Report, error) {
 	rows, err := j.st.ReadQueries().ListOpenFileOps(ctx)
 	if err != nil {
 		return Report{}, fmt.Errorf("list open file operations: %w", err)
 	}
 	var report Report
+	var stuck []error
 	for _, group := range groupRows(rows) {
 		media := Media{Type: MediaType(group[0].MediaType), ID: group[0].MediaID}
 		lock, err := LockMedia(ctx, j.st, media)
@@ -57,9 +59,18 @@ func (j *Journal) Recover(ctx context.Context, roots []string) (Report, error) {
 		r, err := j.recoverGroup(ctx, group)
 		lock.Unlock()
 		report.merge(r)
-		if err != nil && !errors.Is(err, ErrPending) {
+		if errors.Is(err, ErrPending) {
+			stuck = append(stuck, fmt.Errorf("group %s of %s: %w", group[0].GroupID, media, err))
+			continue
+		}
+		if err != nil {
 			return report, err
 		}
+	}
+	if len(stuck) > 0 {
+		// Serving must not start over an unfinished group; temp files stay
+		// until every group is closed.
+		return report, errors.Join(stuck...)
 	}
 	report.RemovedTemp, report.TempCleanupErr = j.removeStaleTemps(ctx, roots)
 	if err := ctx.Err(); err != nil {

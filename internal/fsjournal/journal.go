@@ -190,17 +190,18 @@ func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Gro
 	if err := lock.check(j.st); err != nil {
 		return nil, err
 	}
-	if err := lock.reserve(); err != nil {
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	g := &Group{j: j, lock: lock, id: hex.EncodeToString(raw[:])}
+	if err := lock.reserve(g); err != nil {
 		return nil, err
 	}
 	report, err := j.recoverMedia(ctx, lock.Media())
 	if err != nil {
-		lock.unreserve()
+		lock.unreserve(g)
 		return nil, fmt.Errorf("recover unfinished file operations for %s: %w", lock.Media(), err)
 	}
-	var raw [16]byte
-	_, _ = rand.Read(raw[:])
-	g := &Group{j: j, lock: lock, id: hex.EncodeToString(raw[:]), report: report}
+	g.report = report
 	if jobID > 0 {
 		g.jobID = sql.NullInt64{Int64: jobID, Valid: true}
 	}
@@ -532,7 +533,7 @@ func (g *Group) Finish(ctx context.Context) (Report, error) {
 		return g.report, err
 	}
 	g.stage = stageFinished
-	g.lock.unreserve()
+	g.lock.unreserve(g)
 	return g.report, nil
 }
 
@@ -546,7 +547,7 @@ func (g *Group) Close(ctx context.Context) (Report, error) {
 	}
 	defer func() {
 		g.stage = stageClosed
-		g.lock.unreserve()
+		g.lock.unreserve(g)
 	}()
 	if g.stage != stageIntended && g.stage != stageApplied {
 		return g.report, nil
