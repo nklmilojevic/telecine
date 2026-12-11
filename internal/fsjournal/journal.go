@@ -412,12 +412,20 @@ func (g *Group) validate(ctx context.Context) error {
 			return fmt.Errorf("%s op needs a source and a destination", o.kind)
 		}
 		if !o.kind.destructive() {
-			_, ok, err := exists(fsys, o.dst)
+			dstInfo, ok, err := exists(fsys, o.dst)
 			if err != nil {
 				return err
 			}
 			if ok && !stashed[o.dst] {
-				return fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+				srcInfo, _, err := exists(fsys, o.src)
+				if err != nil {
+					return err
+				}
+				if alias, err := o.caseAlias(fsys, srcInfo, dstInfo); err != nil {
+					return err
+				} else if alias != aliasAtSrc {
+					return fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+				}
 			}
 		}
 		var err error
