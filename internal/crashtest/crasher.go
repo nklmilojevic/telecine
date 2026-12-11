@@ -6,6 +6,7 @@ package crashtest
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -39,18 +40,19 @@ type Crasher struct {
 	base    string
 	abortAt int
 
-	mu      sync.Mutex
-	armed   bool
-	dead    bool
-	steps   []Step
-	crashed chan struct{}
-	never   chan struct{}
+	mu       sync.Mutex
+	armed    bool
+	dead     bool
+	released bool
+	steps    []Step
+	crashed  chan struct{}
+	release  chan struct{}
 }
 
 // NewCrasher returns a crasher that stops at the abortAt-th step after Arm;
 // zero never stops. Paths in step details are shown relative to base.
 func NewCrasher(base string, abortAt int) *Crasher {
-	return &Crasher{base: base, abortAt: abortAt, crashed: make(chan struct{}), never: make(chan struct{})}
+	return &Crasher{base: base, abortAt: abortAt, crashed: make(chan struct{}), release: make(chan struct{})}
 }
 
 // Arm starts counting. Steps before it belong to scenario setup.
@@ -71,12 +73,17 @@ func (c *Crasher) Steps() []Step {
 }
 
 // Step records an abort point. At the chosen one, and at every point any
-// goroutine reaches afterwards, the caller never returns.
+// goroutine reaches afterwards, the caller blocks until Release: the process
+// is dead and its state can be inspected.
 func (c *Crasher) Step(kind StepKind, detail string) {
 	c.mu.Lock()
 	if c.dead {
+		released := c.released
 		c.mu.Unlock()
-		<-c.never
+		if !released {
+			<-c.release
+		}
+		return
 	}
 	if !c.armed {
 		c.mu.Unlock()
@@ -87,22 +94,41 @@ func (c *Crasher) Step(kind StepKind, detail string) {
 		c.dead = true
 		close(c.crashed)
 		c.mu.Unlock()
-		<-c.never
+		<-c.release
+		return
 	}
 	c.mu.Unlock()
 }
 
+// Release lets stopped goroutines run on once their crash state has been
+// inspected, so a replay can be joined and its store closed. What they do
+// afterwards is never inspected.
+func (c *Crasher) Release() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.released {
+		c.released = true
+		close(c.release)
+	}
+}
+
+// sourceHoldDigest is the per-run part of a source hold's name: it covers
+// the held file's inode.
+var sourceHoldDigest = regexp.MustCompile(`\.telecine-source-[0-9a-f]{16}`)
+
+// rel shows p relative to the world and without per-run digests, so the
+// same abort site has the same detail in every run.
 func (c *Crasher) rel(p string) string {
 	if r, err := filepath.Rel(c.base, p); err == nil && !strings.HasPrefix(r, "..") {
-		return r
+		p = r
 	}
-	return p
+	return sourceHoldDigest.ReplaceAllString(p, ".telecine-source-*")
 }
 
 // TransferHooks wraps inner so that every link, rename and remove is an
 // abort point before it happens. Nil inner hooks fall back to the os calls.
 func (c *Crasher) TransferHooks(inner importer.TransferHooks) importer.TransferHooks {
-	link, rename, remove := inner.Link, inner.Rename, inner.Remove
+	link, rename, remove, renameNoReplace := inner.Link, inner.Rename, inner.Remove, inner.RenameNoReplace
 	if link == nil {
 		link = os.Link
 	}
@@ -111,6 +137,9 @@ func (c *Crasher) TransferHooks(inner importer.TransferHooks) importer.TransferH
 	}
 	if remove == nil {
 		remove = os.Remove
+	}
+	if renameNoReplace == nil {
+		renameNoReplace = importer.RenameNoReplace
 	}
 	return importer.TransferHooks{
 		Link: func(oldname, newname string) error {
@@ -125,7 +154,10 @@ func (c *Crasher) TransferHooks(inner importer.TransferHooks) importer.TransferH
 			c.Step(StepRemove, c.rel(name))
 			return remove(name)
 		},
-		RenameNoReplace: inner.RenameNoReplace,
+		RenameNoReplace: func(oldpath, newpath string) error {
+			c.Step(StepRename, c.rel(oldpath)+" -> "+c.rel(newpath)+" (no replace)")
+			return renameNoReplace(oldpath, newpath)
+		},
 	}
 }
 

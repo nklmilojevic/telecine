@@ -3,6 +3,7 @@ package crashtest
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/invariants"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
+	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -242,11 +244,92 @@ func misname(ctx context.Context, w *World, table string) error {
 	return err
 }
 
-func importExtraSubtitles(ctx context.Context, w *World) error {
+// importExtraSubtitles turns on TV sidecar import, with the same hardlink
+// setting the scenario gives its importer so planning and transfer agree.
+func importExtraSubtitles(ctx context.Context, w *World, hardlink bool) error {
 	_, err := w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
-		Key: "tv_mediamanagement", ValueJson: `{"importExtraFiles":true,"extraFileExtensions":"srt"}`, UpdatedAt: w.Now.Format(time.RFC3339),
+		Key:       "tv_mediamanagement",
+		ValueJson: fmt.Sprintf(`{"importExtraFiles":true,"extraFileExtensions":"srt","copyUsingHardlinks":%t}`, hardlink),
+		UpdatedAt: w.Now.Format(time.RFC3339),
 	})
 	return err
+}
+
+// imported is a postcondition for runs that complete: every content must be
+// the content of a catalogued file that is on disk, and every extra content
+// must be somewhere under the library roots.
+func imported(r release) func(context.Context, *World, *store.Store, *Step) []string {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) []string {
+		if crashedAt != nil {
+			return nil
+		}
+		catalogued, err := catalogContents(ctx, st)
+		if err != nil {
+			return []string{err.Error()}
+		}
+		var problems []string
+		for name, content := range r.videos {
+			if !catalogued[ContentSum(content)] {
+				problems = append(problems, name+" is not catalogued in the library")
+			}
+		}
+		for name, content := range r.extras {
+			if !contentUnder(ContentSum(content), w.Movies, w.TV) {
+				problems = append(problems, name+" is not in the library")
+			}
+		}
+		return problems
+	}
+}
+
+func catalogContents(ctx context.Context, st *store.Store) (map[string]bool, error) {
+	rows, err := st.ReaderDB().QueryContext(ctx, `SELECT path FROM movie_files UNION ALL SELECT path FROM episode_files`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]bool{}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			out[ContentSum(string(b))] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+func contentUnder(sum string, roots ...string) bool {
+	found := false
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				if b, rerr := os.ReadFile(p); rerr == nil && ContentSum(string(b)) == sum {
+					found = true
+				}
+			}
+			return nil
+		})
+	}
+	return found
+}
+
+// renamed is the postcondition of the rename scenarios: after a completed
+// run no catalogued file keeps the hand-made name.
+func renamed(ctx context.Context, _ *World, st *store.Store, crashedAt *Step) []string {
+	if crashedAt != nil {
+		return nil
+	}
+	var n int
+	if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT path FROM movie_files UNION ALL SELECT path FROM episode_files) WHERE path LIKE '%misnamed.mkv'`).Scan(&n); err != nil {
+		return []string{err.Error()}
+	}
+	if n > 0 {
+		return []string{"the misnamed file was not renamed"}
+	}
+	return nil
 }
 
 func withSubtitle(r release) release {
@@ -269,31 +352,40 @@ const noAPISeam = "reachable only through the api/v3 and api/sonarr HTTP handler
 
 func scenarios() []Scenario {
 	severanceSub := withSubtitle(severance1080)
+	// The old release's subtitle has the new one's library name, so the
+	// upgrade replaces an occupied subtitle destination.
+	severanceOldSub := withSubtitle(severance720)
+	severanceOldSub.extras = map[string]string{"Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt": "old subtitle"}
 	return []Scenario{
 		{
 			Name: "movie/first-import-hardlink", Short: true,
 			Seed: offerMovie(arrival1080, false), Configure: hardlinks(true), Run: runPoll,
+			Verify:  imported(arrival1080),
 			Keepers: arrival1080.keepers(),
 		},
 		{
 			Name: "movie/first-import-copy",
 			Seed: offerMovie(arrival1080, false), Configure: hardlinks(false), Run: runPoll,
+			Verify:  imported(arrival1080),
 			Keepers: arrival1080.keepers(),
 		},
 		{
 			Name: "movie/first-import-move", Short: true,
 			Seed: offerMovie(arrival1080, true), Configure: hardlinks(false), Run: runPoll,
+			Verify:  imported(arrival1080),
 			Keepers: arrival1080.keepers(),
 		},
 		{
 			Name: "movie/first-import-cross-device-move", Short: true,
 			Seed: offerMovie(arrival1080, true), Configure: crossDevice, Run: runPoll,
+			Verify:  imported(arrival1080),
 			Keepers: arrival1080.keepers(),
 		},
 		{
 			Name:      "movie/upgrade",
 			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
 			Configure: hardlinks(true), Setup: importFirst(arrival720, arrival1080, "movies"), Run: runPoll,
+			Verify:  imported(arrival1080),
 			Keepers: concat(arrival1080.keepers(), arrival1080.supersedes(arrival720)),
 		},
 		{
@@ -301,6 +393,7 @@ func scenarios() []Scenario {
 			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
 			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
 			Setup:     importFirst(arrival720, arrival1080, "movies"), Run: runPoll,
+			Verify:  imported(arrival1080),
 			Keepers: concat(arrival1080.keepers(), arrival720.keepers()),
 		},
 		{
@@ -313,6 +406,7 @@ func scenarios() []Scenario {
 				return err
 			},
 			Configure: hardlinks(true), Setup: importFirst(arrival1080, arrivalReused, "movies"), Run: runPoll,
+			Verify:  imported(arrivalReused),
 			Keepers: concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
 		},
 		{
@@ -323,6 +417,7 @@ func scenarios() []Scenario {
 				_, err := svc.RenameMovies(ctx, []int64{1})
 				return err
 			},
+			Verify:  renamed,
 			Keepers: arrival1080.keepers(),
 		},
 		{Name: "movie/import-with-sidecars", Skip: "movie imports have no extra-file handling; only TV imports sidecars"},
@@ -337,7 +432,31 @@ func scenarios() []Scenario {
 				}
 				return severance1080.offer(w, "tv", false)
 			},
-			Configure: hardlinks(true), Run: runPoll, Keepers: severance1080.keepers(),
+			Configure: hardlinks(true), Run: runPoll, Verify: imported(severance1080),
+			Keepers: severance1080.keepers(),
+		},
+		{
+			Name: "tv/first-import-copy",
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", false)
+			},
+			Configure: hardlinks(false), Run: runPoll, Verify: imported(severance1080), Keepers: severance1080.keepers(),
+		},
+		{
+			Name: "tv/upgrade-with-sidecars",
+			Seed: func(ctx context.Context, w *World) error {
+				if err := importExtraSubtitles(ctx, w, true); err != nil {
+					return err
+				}
+				_, err := addSeries(ctx, w, "Severance", 371980, 2, severanceOldSub, severanceSub)
+				return err
+			},
+			Configure: hardlinks(true), Setup: importFirst(severanceOldSub, severanceSub, "tv"), Run: runPoll,
+			Verify:  imported(severanceSub),
+			Keepers: concat(severanceSub.keepers(), severanceSub.supersedes(severanceOldSub)),
 		},
 		{
 			Name: "tv/first-import-cross-device-move",
@@ -347,7 +466,8 @@ func scenarios() []Scenario {
 				}
 				return severance1080.offer(w, "tv", true)
 			},
-			Configure: crossDevice, Run: runPoll, Keepers: severance1080.keepers(),
+			Configure: crossDevice, Run: runPoll, Verify: imported(severance1080),
+			Keepers: severance1080.keepers(),
 		},
 		{
 			Name: "tv/season-pack", Short: true,
@@ -357,7 +477,8 @@ func scenarios() []Scenario {
 				}
 				return andorPack.offer(w, "tv", true)
 			},
-			Configure: hardlinks(false), Run: runPoll, Keepers: andorPack.keepers(),
+			Configure: hardlinks(false), Run: runPoll, Verify: imported(andorPack),
+			Keepers: andorPack.keepers(),
 		},
 		{
 			Name: "tv/upgrade",
@@ -366,6 +487,7 @@ func scenarios() []Scenario {
 				return err
 			},
 			Configure: hardlinks(true), Setup: importFirst(severance720, severance1080, "tv"), Run: runPoll,
+			Verify:  imported(severance1080),
 			Keepers: concat(severance1080.keepers(), severance1080.supersedes(severance720)),
 		},
 		{
@@ -376,12 +498,13 @@ func scenarios() []Scenario {
 			},
 			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
 			Setup:     importFirst(severance720, severance1080, "tv"), Run: runPoll,
+			Verify:  imported(severance1080),
 			Keepers: concat(severance1080.keepers(), severance720.keepers()),
 		},
 		{
 			Name: "tv/import-with-sidecars", Short: true,
 			Seed: func(ctx context.Context, w *World) error {
-				if err := importExtraSubtitles(ctx, w); err != nil {
+				if err := importExtraSubtitles(ctx, w, false); err != nil {
 					return err
 				}
 				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severanceSub); err != nil {
@@ -390,6 +513,7 @@ func scenarios() []Scenario {
 				return severanceSub.offer(w, "tv", true)
 			},
 			Configure: hardlinks(false), Run: runPoll,
+			Verify:  imported(severanceSub),
 			Keepers: concat(severanceSub.keepers(), []invariants.Keeper{{Name: "subtitle", SHA256: ContentSum(severanceSub.extras["Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"])}}),
 		},
 		{
@@ -402,6 +526,7 @@ func scenarios() []Scenario {
 				return err
 			},
 			Configure: hardlinks(true), Setup: importFirst(severance1080, severanceReused, "tv"), Run: runPoll,
+			Verify:  imported(severanceReused),
 			Keepers: concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
 		},
 		{
@@ -424,6 +549,7 @@ func scenarios() []Scenario {
 				_, err := svc.RenameSeries(ctx, []int64{1}, nil)
 				return err
 			},
+			Verify:  renamed,
 			Keepers: severance1080.keepers(),
 		},
 		{Name: "tv/root-folder-move", Skip: noAPISeam},
