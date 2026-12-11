@@ -129,7 +129,9 @@ func attemptFullyCommitted(ctx context.Context, db *sql.DB, attemptID int64, pla
 	var plan struct {
 		Videos map[string][]int64 `json:"videos"`
 	}
-	if json.Unmarshal([]byte(planJSON), &plan) != nil || len(plan.Videos) == 0 {
+	// An undecodable plan proves nothing.
+	decoded := json.Unmarshal([]byte(planJSON), &plan) == nil
+	if !decoded || len(plan.Videos) == 0 {
 		return false, nil
 	}
 	rows, err := db.QueryContext(ctx, `SELECT source_path, episode_file_id FROM episode_import_commits WHERE attempt_id = ?`, attemptID)
@@ -209,7 +211,8 @@ func cleanupPendingFor(ctx context.Context, db *sql.DB, key, downloadID string) 
 	var actions []struct {
 		DownloadID string `json:"downloadId"`
 	}
-	if json.Unmarshal([]byte(raw), &actions) != nil {
+	// Undecodable cleanup state counts as pending: it may name the download.
+	if decoded := json.Unmarshal([]byte(raw), &actions) == nil; !decoded {
 		return true, nil
 	}
 	for _, a := range actions {
