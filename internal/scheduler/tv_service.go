@@ -1517,20 +1517,27 @@ func (s *Service) processPolledTVItem(
 
 		grabbedEpIDs := grabbedEpisodeIDsFromHistory(completionKey, dlHistory)
 		var assessed []importer.EpisodeCandidateAssessment
-		validateCandidates := func(candidates []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) error {
+		planSidecars := func(candidates []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) ([]importer.EpisodeSidecarIntent, error) {
 			assessed = candidates
 			toValidate := unapprovedGrabCandidates(candidates, grabbedEpIDs)
 			if err := s.validateCompletedTVUpgradeCandidates(series, *tvState, sceneName, settings.tvMediaManagement, toValidate); err != nil {
-				return err
+				return nil, err
 			}
 			plannedSidecars, err := s.planTVPendingSidecars(ctx, series, seriesDir, settings, "", item.Protocol, item.CanMoveFiles, candidates, sidecars)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if err := s.validateTVImportFreeSpace(series, seriesDir, settings.tvMediaManagement, "", item.Protocol, item.CanMoveFiles, candidates, plannedSidecars); err != nil {
-				return err
+				return nil, err
 			}
-			return s.persistPlannedTVPendingSidecars(ctx, entry.cfg.ID, series.ID, item.DownloadID, plannedSidecars, now)
+			if err := s.persistPlannedTVPendingSidecars(ctx, entry.cfg.ID, series.ID, item.DownloadID, plannedSidecars, now); err != nil {
+				return nil, err
+			}
+			intents := make([]importer.EpisodeSidecarIntent, 0, len(plannedSidecars))
+			for _, entry := range plannedSidecars {
+				intents = append(intents, entry.intent())
+			}
+			return intents, nil
 		}
 
 		impRes, impErr := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
@@ -1549,7 +1556,7 @@ func (s *Service) processPolledTVItem(
 			AllowedDownloadDirs: allowedDirs,
 			Protocol:            item.Protocol,
 			CanMoveFiles:        item.CanMoveFiles,
-			ValidateCandidates:  validateCandidates,
+			PlanSidecars:        planSidecars,
 		})
 
 		// Clear any planned sidecars that just transferred cleanly during this attempt.
@@ -1563,7 +1570,7 @@ func (s *Service) processPolledTVItem(
 
 		// Reconcile pending subtitles before writing the completion marker or removing client data.
 		if impErr == nil {
-			if rerr := s.retryPendingTVSidecars(ctx, entry.cfg.ID, series, seriesDir, item, clientHost, allowedDirs, settings, impRes, now); rerr != nil {
+			if rerr := s.retryPendingTVSidecars(ctx, entry.cfg.ID, series, seriesDir, item, clientHost, allowedDirs, settings, impRes, now, completionKey.itemTimestamp); rerr != nil {
 				impErr = rerr
 			}
 		}
@@ -2570,6 +2577,7 @@ var defaultTVSubtitleExtensions = map[string]struct{}{
 }
 
 type tvPendingSidecarEntry struct {
+	VideoSource         string  `json:"videoSource,omitempty"`
 	SourcePath          string  `json:"sourcePath"`
 	DestPath            string  `json:"destPath"`
 	VideoDest           string  `json:"videoDest"`
@@ -2842,6 +2850,7 @@ func (s *Service) planTVPendingSidecars(
 				SourcePath:  filepath.Clean(sidecarSrc),
 				DestPath:    filepath.Clean(rawSidecarDest),
 				VideoDest:   filepath.Clean(videoDestPath),
+				VideoSource: filepath.Clean(c.SourcePath),
 				EpisodeIDs:  epIDs,
 				Mode:        string(mode),
 				MatchedRoot: matchedRoot,
@@ -2976,42 +2985,12 @@ func (s *Service) pruneCompletedTVPendingSidecars(
 	return s.saveTVPendingSidecars(ctx, clientID, seriesID, downloadID, remaining, now)
 }
 
-func (s *Service) verifyTVPendingSidecarVideo(ctx context.Context, series domain.Series, seriesDir string, entry tvPendingSidecarEntry) error {
-	video, err := ensureContainedNonSymlinkLeaf(seriesDir, entry.VideoDest)
-	if err != nil {
-		return err
+func (pe tvPendingSidecarEntry) intent() importer.EpisodeSidecarIntent {
+	return importer.EpisodeSidecarIntent{
+		VideoSource: pe.VideoSource, VideoDestination: pe.VideoDest,
+		Source: pe.SourcePath, Destination: pe.DestPath, Mode: importer.TransferMode(pe.Mode),
+		SourceDigest: pe.MoveSourceSHA256,
 	}
-	if info, err := os.Lstat(video); err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("pending sidecar video %q is not present as a regular file", video)
-	}
-	q := s.store.ReadQueries()
-	for _, id := range entry.EpisodeIDs {
-		episode, err := q.GetEpisode(ctx, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if episode.SeriesID != series.ID || !episode.EpisodeFileID.Valid {
-			continue
-		}
-		file, err := q.GetEpisodeFile(ctx, episode.EpisodeFileID.Int64)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if file.SeriesID != series.ID {
-			continue
-		}
-		path := episodeFileFullPath(seriesDir, series, domain.EpisodeFile{Path: file.Path, RelativePath: file.RelativePath})
-		if bound, err := ensureContainedNonSymlinkLeaf(seriesDir, path); err == nil && bound == video {
-			return nil
-		}
-	}
-	return fmt.Errorf("pending sidecar video %q is not linked to any of its episodes", video)
 }
 
 func (s *Service) retryPendingTVSidecars(
@@ -3024,7 +3003,7 @@ func (s *Service) retryPendingTVSidecars(
 	allowedDirs []string,
 	settings loadedSettings,
 	impRes *importer.ImportEpisodeResult,
-	now time.Time,
+	now, generation time.Time,
 ) error {
 	unlock, err := importer.LockSeries(ctx, s.store, series.ID)
 	if err != nil {
@@ -3067,7 +3046,7 @@ func (s *Service) retryPendingTVSidecars(
 		remaining := pending
 		for len(remaining) > 0 {
 			pe := remaining[0]
-			if err := s.verifyTVPendingSidecarVideo(ctx, series, resolvedSeriesDir, pe); err != nil {
+			if err := importer.VerifyEpisodeSidecarBinding(ctx, s.store, series.ID, clientID, item.DownloadID, generation, resolvedSeriesDir, pe.intent()); err != nil {
 				return err
 			}
 
@@ -3277,13 +3256,8 @@ func (s *Service) retryPendingTVSidecars(
 	if err := validateTVSidecarDestinations(planned); err != nil {
 		return err
 	}
-	if err := s.validateTVImportFreeSpace(series, resolvedSeriesDir, settings.tvMediaManagement, mode, item.Protocol, item.CanMoveFiles, nil, planned); err != nil {
-		return err
-	}
-	for _, pe := range planned {
-		if err := s.transferSidecarSafely(ctx, pe.SourcePath, pe.DestPath, matchedRoot, mode, settings.tvMediaManagement.recycleBinPath); err != nil {
-			return err
-		}
+	if len(planned) > 0 {
+		return fmt.Errorf("%w: restore subtitles with Manual Import after verifying the installed video", importer.ErrUnboundEpisodeSidecar)
 	}
 	return nil
 }

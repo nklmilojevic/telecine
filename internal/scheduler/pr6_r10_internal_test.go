@@ -2,9 +2,11 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -589,7 +591,7 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 	series := domain.Series{ID: seriesRow.ID, Title: "Severance", Path: seriesDir, RootFolderPath: tvRoot}
 	item := download.DownloadItem{DownloadID: "DL-R10-SIDECAR", Protocol: domain.ProtocolTorrent}
 
-	t.Run("legacy retry enforces the reserve", func(t *testing.T) {
+	t.Run("legacy file paths cannot authorize replay", func(t *testing.T) {
 		release := filepath.Join(allowedDir, "release")
 		if err := os.Mkdir(release, 0o750); err != nil {
 			t.Fatal(err)
@@ -604,31 +606,47 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 			AlreadyImported: true, DestinationPath: committedVid,
 			Episodes: []domain.Episode{{ID: epRow.ID, SeasonNumber: 1, EpisodeNumber: 1}},
 		}}}
-		settings := loadedSettings{tvMediaManagement: tvMediaManagementSettings{minimumFreeSpaceWhenImporting: 1}}
-		avail := int64(1 << 20)
-		svc.freeSpaceProvider = func(string) (int64, error) { return avail, nil }
-		t.Cleanup(func() { svc.freeSpaceProvider = nil })
-		retry := func() error {
-			return svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, legacyItem, "", []string{allowedDir}, settings, result, now)
+		if err := svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, legacyItem, "", []string{allowedDir}, loadedSettings{}, result, now, time.Time{}); !errors.Is(err, importer.ErrUnboundEpisodeSidecar) {
+			t.Fatalf("legacy retry = %v, want unbound error", err)
 		}
-		dest := strings.TrimSuffix(committedVid, ".mkv") + ".en.srt"
-		if err := retry(); !errors.Is(err, ErrInsufficientDiskSpace) {
-			t.Fatalf("legacy retry with inadequate capacity: %v", err)
-		}
-		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("legacy subtitle installed before detecting disk shortage: %v", err)
-		}
-		avail += 1024
-		if err := retry(); err != nil {
-			t.Fatalf("legacy retry with enough space: %v", err)
-		}
-		if got, err := os.ReadFile(dest); err != nil || string(got) != "subtitle" {
-			t.Fatalf("library subtitle = %q, %v", got, err)
-		}
-		if err := os.Remove(dest); err != nil {
-			t.Fatal(err)
+		if _, err := os.Lstat(src); err != nil {
+			t.Fatalf("legacy subtitle was not preserved: %v", err)
 		}
 	})
+
+	attempt, err := st.WriteQueries().CreateEpisodeImportAttempt(ctx, sqlc.CreateEpisodeImportAttemptParams{
+		ClientID: 1, DownloadID: item.DownloadID, SeriesID: series.ID,
+		Generation: now.Format(time.RFC3339Nano), PlanJson: "{}", CreatedAt: nowStr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	persistBound := func(t *testing.T, entry tvPendingSidecarEntry) {
+		t.Helper()
+		entry.VideoSource = "imported-source.mkv"
+		video, err := os.ReadFile(committedVid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(committedVid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256(append([]byte(fmt.Sprintf("size:%d\x00", len(video))), video...))
+		payload, err := json.Marshal(map[string]any{
+			"episodeIds": []int64{epRow.ID}, "destination": committedVid, "sidecars": []importer.EpisodeSidecarIntent{entry.intent()},
+			"identity": map[string]any{"size": info.Size(), "modTimeUnix": info.ModTime().UnixNano(), "contentHash": fmt.Sprintf("full:%x", digest)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO episode_import_commits (attempt_id, source_path, episode_file_id, video_json) VALUES (?, ?, ?, ?) ON CONFLICT(attempt_id, source_path) DO UPDATE SET video_json = excluded.video_json`, attempt.ID, entry.VideoSource, efRow.ID, string(payload)); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.saveTVPendingSidecars(ctx, 1, series.ID, item.DownloadID, []tvPendingSidecarEntry{entry}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	t.Run("pending retry requires the linked video", func(t *testing.T) {
 		video := filepath.Join(s1Dir, "other-video.mkv")
@@ -643,12 +661,51 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 		if err := svc.saveTVPendingSidecars(ctx, 1, series.ID, item.DownloadID, []tvPendingSidecarEntry{entry}, now); err != nil {
 			t.Fatal(err)
 		}
-		err := svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now)
-		if err == nil || !strings.Contains(err.Error(), "not linked to any of its episodes") {
+		err := svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now, now)
+		if !errors.Is(err, importer.ErrUnboundEpisodeSidecar) {
 			t.Fatalf("expected retry to reject a video unlinked to its episodes, got %v", err)
 		}
 		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("pending subtitle installed beside unlinked video: %v", err)
+		}
+	})
+
+	t.Run("pending subtitle stays put when video is replaced at same path", func(t *testing.T) {
+		src := filepath.Join(allowedDir, "replacement-check.srt")
+		dest := filepath.Join(s1Dir, "replacement-check.srt")
+		if err := os.WriteFile(src, []byte("subtitle"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		persistBound(t, tvPendingSidecarEntry{SourcePath: src, DestPath: dest, VideoDest: committedVid, Mode: string(importer.TransferModeCopy)})
+		original, err := os.ReadFile(committedVid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(committedVid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacement := append([]byte(nil), original...)
+		replacement[0] ^= 1
+		if err := os.WriteFile(committedVid, replacement, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(committedVid, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.WriteFile(committedVid, original, 0o644); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now, now); !errors.Is(err, importer.ErrUnboundEpisodeSidecar) {
+			t.Fatalf("retry after video replacement = %v", err)
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Fatalf("pending source not preserved: %v", err)
+		}
+		if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("subtitle was installed beside another video: %v", err)
 		}
 	})
 
@@ -657,21 +714,17 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 	if err := os.WriteFile(revokedSub, []byte("sub"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.saveTVPendingSidecars(ctx, 1, series.ID, item.DownloadID, []tvPendingSidecarEntry{
-		{
-			SourcePath:  revokedSub,
-			DestPath:    filepath.Join(s1Dir, "Severance - S01E01.en.srt"),
-			VideoDest:   committedVid,
-			EpisodeIDs:  []int64{epRow.ID},
-			Mode:        string(importer.TransferModeCopy),
-			MatchedRoot: tvRoot,
-			SeriesDir:   seriesDir,
-			DownloadDir: revokedDir,
-		},
-	}, now); err != nil {
-		t.Fatal(err)
-	}
-	err = svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now)
+	persistBound(t, tvPendingSidecarEntry{
+		SourcePath:  revokedSub,
+		DestPath:    filepath.Join(s1Dir, "Severance - S01E01.en.srt"),
+		VideoDest:   committedVid,
+		EpisodeIDs:  []int64{epRow.ID},
+		Mode:        string(importer.TransferModeCopy),
+		MatchedRoot: tvRoot,
+		SeriesDir:   seriesDir,
+		DownloadDir: revokedDir,
+	})
+	err = svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now, now)
 	if !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
 		t.Fatalf("expected ErrPathOutsideAllowedRoot for revoked pe.DownloadDir, got %v", err)
 	}
@@ -688,12 +741,10 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 	}
 	persist := func() {
 		t.Helper()
-		if err := svc.saveTVPendingSidecars(ctx, 1, series.ID, item.DownloadID, []tvPendingSidecarEntry{entry}, now); err != nil {
-			t.Fatal(err)
-		}
+		persistBound(t, entry)
 	}
 	retry := func() error {
-		return svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now)
+		return svc.retryPendingTVSidecars(ctx, 1, series, seriesDir, item, "", []string{allowedDir}, loadedSettings{}, nil, now, now)
 	}
 	persist()
 	if err := retry(); err == nil || !strings.Contains(err.Error(), "restore the original subtitle") {
@@ -723,6 +774,11 @@ func TestRound10RetryPendingTVSidecarsRevokedDirAndMissingSource(t *testing.T) {
 			t.Fatalf("library subtitle = %q, %v", got, err)
 		}
 		svc.freeSpaceProvider = func(string) (int64, error) { return 1024, nil }
+		entry.MoveSourceSHA256, err = regularSidecarSHA256(missingSub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		persist()
 		if err := retry(); err != nil {
 			t.Fatalf("retry with restored subtitle: %v", err)
 		}

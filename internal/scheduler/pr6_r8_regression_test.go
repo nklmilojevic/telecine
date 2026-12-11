@@ -1166,7 +1166,7 @@ func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 		LanguagesJson: `[{"id":1,"name":"English"}]`,
 		Date:          nowStr,
 		EventType:     string(domain.HistoryEventImported),
-		DataJson:      `{"episodeIds":[` + fmt.Sprintf("%d", epRows[0].ID) + `]}`,
+		DataJson:      fmt.Sprintf(`{"episodeIds":[%d],"downloadClientId":%d}`, epRows[0].ID, dlRow.ID),
 		DownloadID:    "TV-READDIR-1",
 	}); err != nil {
 		t.Fatal(err)
@@ -1180,8 +1180,10 @@ func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 	dlClient := &mockDownloadClient{
 		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
 	}
+	addedAt := now.Add(-time.Hour)
 	dlClient.setItems(download.DownloadItem{
 		DownloadID:   "TV-READDIR-1",
+		AddedAt:      &addedAt,
 		Title:        "Severance.S01E01.1080p.WEB-DL.x264-RDIR",
 		Category:     "tv",
 		Protocol:     domain.ProtocolTorrent,
@@ -1236,7 +1238,7 @@ func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 // When an existing regular subtitle already sits at the retry destination, a failed retry
 // must preserve the existing subtitle intact, and a successful retry must stage-replace it
 // while moving the previous subtitle into the configured TV recycle bin.
-func TestTVSidecarRetryPreservesExistingSubtitleOnFailureAndUsesRecycleBin(t *testing.T) {
+func TestTVLegacySidecarRetryPreservesBothCopiesWithoutBinding(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("POSIX file permission test requires non-root Unix")
 	}
@@ -1369,7 +1371,7 @@ func TestTVSidecarRetryPreservesExistingSubtitleOnFailureAndUsesRecycleBin(t *te
 		t.Fatalf("existing subtitle must remain intact on failed retry: got=%q err=%v", string(gotOld), err)
 	}
 
-	// 2. Restore read permission on incoming subtitle and retry: NEW replaces OLD and OLD lands in TV recycle bin!
+	// Restoring readability does not establish which video this subtitle is for.
 	if err := os.Chmod(subPath, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1377,19 +1379,14 @@ func TestTVSidecarRetryPreservesExistingSubtitleOnFailureAndUsesRecycleBin(t *te
 	if err != nil {
 		t.Fatalf("pollOK: %v", err)
 	}
-	if pollOK.Imported != 1 || pollOK.Blocked != 0 {
-		t.Fatalf("pollOK = %+v, want Imported=1 Blocked=0", pollOK)
+	if pollOK.Imported != 0 || pollOK.Blocked != 1 {
+		t.Fatalf("legacy retry = %+v, want Imported=0 Blocked=1", pollOK)
 	}
-	gotNew, err := os.ReadFile(destSub)
-	if err != nil || string(gotNew) != newSubPayload {
-		t.Fatalf("expected new subtitle at %q, got=%q err=%v", destSub, string(gotNew), err)
+	if got, err := os.ReadFile(destSub); err != nil || string(got) != oldSubPayload {
+		t.Fatalf("installed subtitle was not preserved: %q, %v", got, err)
 	}
-
-	// Verify old subtitle was moved into recycleBin preserving relative path under tvRoot.
-	recycledSub := filepath.Join(recycleBin, "Severance", "Season 01", "Severance - S01E01 - Episode 1.en.srt")
-	gotRecycled, err := os.ReadFile(recycledSub)
-	if err != nil || string(gotRecycled) != oldSubPayload {
-		t.Fatalf("expected old subtitle recycled to %q, got=%q err=%v", recycledSub, string(gotRecycled), err)
+	if got, err := os.ReadFile(subPath); err != nil || string(got) != newSubPayload {
+		t.Fatalf("source subtitle was not preserved: %q, %v", got, err)
 	}
 }
 

@@ -293,7 +293,7 @@ func TestRetryPendingTVSidecarsPropagatesLegacyDirectoryReadError(t *testing.T) 
 			Episodes:        []domain.Episode{{ID: 1, SeriesID: series.ID, SeasonNumber: 1, EpisodeNumber: 1}},
 		}},
 	}
-	err = svc.retryPendingTVSidecars(ctx, 1, series, series.Path, item, "", []string{downloadDir}, loadedSettings{}, impRes, time.Now())
+	err = svc.retryPendingTVSidecars(ctx, 1, series, series.Path, item, "", []string{downloadDir}, loadedSettings{}, impRes, time.Now(), time.Time{})
 	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "read sidecar directory") {
 		t.Fatalf("legacy subtitle retry = %v; want read sidecar directory permission error", err)
 	}

@@ -12,5 +12,8 @@ WHERE client_id = ? AND download_id = ? AND generation = ? AND series_id = ?;
 INSERT INTO episode_import_commits (attempt_id, source_path, episode_file_id, video_json)
 VALUES (?, ?, ?, ?);
 
+-- name: GetEpisodeImportCommit :one
+SELECT * FROM episode_import_commits WHERE attempt_id = ? AND source_path = ?;
+
 -- name: ListEpisodeImportCommits :many
 SELECT * FROM episode_import_commits WHERE attempt_id = ? ORDER BY source_path;

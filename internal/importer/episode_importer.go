@@ -85,6 +85,7 @@ type ImportEpisodeRequest struct {
 	CanMoveFiles        bool
 	IndexerFlags        domain.IndexerFlag
 	ValidateCandidates  func(candidates []EpisodeCandidateAssessment, sidecars EpisodeSidecarCandidates) error
+	PlanSidecars        func(candidates []EpisodeCandidateAssessment, sidecars EpisodeSidecarCandidates) ([]EpisodeSidecarIntent, error)
 }
 
 // ImportedEpisodeFile describes a single video file imported into a series library folder.
@@ -467,7 +468,8 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 	}
 
-	if req.ValidateCandidates != nil && len(prepared) > 0 {
+	var sidecarIntents []EpisodeSidecarIntent
+	if (req.ValidateCandidates != nil || req.PlanSidecars != nil) && len(prepared) > 0 {
 		assessments := make([]EpisodeCandidateAssessment, 0, len(prepared))
 		for i := range prepared {
 			item := &prepared[i]
@@ -499,10 +501,17 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				SingleVideo:     isSingleVideo,
 			})
 		}
-		if err := req.ValidateCandidates(assessments, EpisodeSidecarCandidates{
-			Paths: slices.Clone(sidecarPool), DownloadDir: matchedDownloadDir,
-		}); err != nil {
-			return result, err
+		sidecars := EpisodeSidecarCandidates{Paths: slices.Clone(sidecarPool), DownloadDir: matchedDownloadDir}
+		if req.ValidateCandidates != nil {
+			if err := req.ValidateCandidates(assessments, sidecars); err != nil {
+				return result, err
+			}
+		}
+		if req.PlanSidecars != nil {
+			sidecarIntents, err = req.PlanSidecars(assessments, sidecars)
+			if err != nil {
+				return result, err
+			}
 		}
 	}
 
@@ -975,6 +984,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			pendingActions,
 			attemptID,
 			destID,
+			sidecarIntents,
 			now,
 		)
 		if err != nil {
@@ -1371,6 +1381,7 @@ func (imp *Importer) commitEpisodeImportTx(
 	pendingActions []pendingCleanupAction,
 	attemptID int64,
 	destID fileIdentity,
+	sidecarIntents []EpisodeSidecarIntent,
 	now time.Time,
 ) (domain.EpisodeFile, error) {
 	createParams, err := createEpisodeFileParams(newFile)
@@ -1460,6 +1471,11 @@ func (imp *Importer) commitEpisodeImportTx(
 		if attemptID != 0 {
 			video := committedEpisodeVideo{
 				EpisodeIDs: episodeIDsForImport(matchedEpisodes), Destination: destPath, Identity: destID,
+			}
+			for _, intent := range sidecarIntents {
+				if intent.VideoSource == sourceFilePath && intent.VideoDestination == destPath {
+					video.Sidecars = append(video.Sidecars, intent)
+				}
 			}
 			for _, action := range pendingActions {
 				video.CleanupIDs = append(video.CleanupIDs, action.ID)

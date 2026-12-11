@@ -25,11 +25,22 @@ type episodeImportPlan struct {
 	Unmatched  []string           `json:"unmatched"`
 }
 
+// EpisodeSidecarIntent describes a transfer proposed before the video commits.
+type EpisodeSidecarIntent struct {
+	VideoSource      string       `json:"videoSource"`
+	VideoDestination string       `json:"videoDestination"`
+	Source           string       `json:"source"`
+	Destination      string       `json:"destination"`
+	Mode             TransferMode `json:"mode"`
+	SourceDigest     string       `json:"sourceDigest,omitempty"`
+}
+
 type committedEpisodeVideo struct {
-	EpisodeIDs  []int64      `json:"episodeIds"`
-	Destination string       `json:"destination"`
-	Identity    fileIdentity `json:"identity"`
-	CleanupIDs  []string     `json:"cleanupIds"`
+	EpisodeIDs  []int64                `json:"episodeIds"`
+	Destination string                 `json:"destination"`
+	Identity    fileIdentity           `json:"identity"`
+	CleanupIDs  []string               `json:"cleanupIds"`
+	Sidecars    []EpisodeSidecarIntent `json:"sidecars,omitempty"`
 }
 
 func episodeIDsForImport(episodes []domain.Episode) []int64 {

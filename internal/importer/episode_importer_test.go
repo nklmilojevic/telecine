@@ -1046,6 +1046,21 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		SceneName:          "Severance.S01.1080p.WEB-DL-GRP",
 		Naming:             testTVNamingConfig(),
 	}
+	var firstSidecar importer.EpisodeSidecarIntent
+	req.PlanSidecars = func(candidates []importer.EpisodeCandidateAssessment, _ importer.EpisodeSidecarCandidates) ([]importer.EpisodeSidecarIntent, error) {
+		for _, candidate := range candidates {
+			if candidate.AlreadyImported || len(candidate.Episodes) != 1 || candidate.Episodes[0].ID != env.episodes[0].ID {
+				continue
+			}
+			dest := candidate.DestinationPath
+			firstSidecar = importer.EpisodeSidecarIntent{
+				VideoSource: candidate.SourcePath, VideoDestination: dest,
+				Source: candidate.SourcePath + ".en.srt", Destination: dest + ".en.srt", Mode: importer.TransferModeCopy,
+			}
+			return []importer.EpisodeSidecarIntent{firstSidecar}, nil
+		}
+		return nil, nil
+	}
 	_, err := imp.ImportEpisodeDownload(ctx, req)
 	if err == nil {
 		t.Fatalf("expected partial season-pack import to fail on ep3")
@@ -1114,6 +1129,15 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		}
 	}
 	assertReceipts(2)
+	unlock, err := importer.LockSeries(ctx, env.store, env.series.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindingErr := importer.VerifyEpisodeSidecarBinding(ctx, env.store, env.series.ID, req.DownloadClientID, req.DownloadID, oldTime, env.series.Path, firstSidecar)
+	unlock()
+	if bindingErr != nil {
+		t.Fatalf("the committed video did not bind its planned subtitle: %v", bindingErr)
+	}
 	for _, src := range []string{ep1Src, ep2Src} {
 		if err := os.Remove(src); err != nil {
 			t.Fatal(err)

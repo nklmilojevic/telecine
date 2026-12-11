@@ -53,7 +53,7 @@ func TestRetryPendingTVSidecarsPropagatesLegacyDirectoryReadFailure(t *testing.T
 	}
 	item := download.DownloadItem{DownloadID: "finished", OutputPath: filepath.Join(downloads, "missing-dir", "Show.S01E01.mkv")}
 	impRes := &importer.ImportEpisodeResult{AlreadyImported: true, ImportedFiles: []importer.ImportedEpisodeFile{{AlreadyImported: true}}}
-	err = svc.retryPendingTVSidecars(ctx, 1, series, series.Path, item, "", []string{downloads}, loadedSettings{}, impRes, time.Now())
+	err = svc.retryPendingTVSidecars(ctx, 1, series, series.Path, item, "", []string{downloads}, loadedSettings{}, impRes, time.Now(), time.Time{})
 	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "read sidecar directory") {
 		t.Fatalf("retry with missing subtitle directory: %v", err)
 	}

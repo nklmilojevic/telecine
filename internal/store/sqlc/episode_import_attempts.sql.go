@@ -101,6 +101,27 @@ func (q *Queries) GetEpisodeImportAttempt(ctx context.Context, arg GetEpisodeImp
 	return i, err
 }
 
+const getEpisodeImportCommit = `-- name: GetEpisodeImportCommit :one
+SELECT attempt_id, source_path, episode_file_id, video_json FROM episode_import_commits WHERE attempt_id = ? AND source_path = ?
+`
+
+type GetEpisodeImportCommitParams struct {
+	AttemptID  int64  `json:"attempt_id"`
+	SourcePath string `json:"source_path"`
+}
+
+func (q *Queries) GetEpisodeImportCommit(ctx context.Context, arg GetEpisodeImportCommitParams) (EpisodeImportCommit, error) {
+	row := q.db.QueryRowContext(ctx, getEpisodeImportCommit, arg.AttemptID, arg.SourcePath)
+	var i EpisodeImportCommit
+	err := row.Scan(
+		&i.AttemptID,
+		&i.SourcePath,
+		&i.EpisodeFileID,
+		&i.VideoJson,
+	)
+	return i, err
+}
+
 const listEpisodeImportCommits = `-- name: ListEpisodeImportCommits :many
 SELECT attempt_id, source_path, episode_file_id, video_json FROM episode_import_commits WHERE attempt_id = ? ORDER BY source_path
 `
