@@ -44,7 +44,14 @@ func mkdirAllSynced(fsys FS, dir string) error {
 			return fmt.Errorf("%q is not a directory", d)
 		}
 		if !ok {
-			if err := fsys.Mkdir(d, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+			err := fsys.Mkdir(d, 0o750)
+			if errors.Is(err, fs.ErrExist) {
+				// Something appeared there meanwhile; it must be a directory.
+				if info, err = fsys.Lstat(d); err == nil && !info.IsDir() {
+					err = fmt.Errorf("%q is not a directory", d)
+				}
+			}
+			if err != nil {
 				return fmt.Errorf("create directory %q: %w", d, err)
 			}
 		}
@@ -80,8 +87,10 @@ func renameNoReplaceOrLink(fsys FS, from, to string) error {
 	return fsys.Remove(from)
 }
 
-// copyAtomic copies src to a temp file next to dst, syncs it, and publishes it
-// at dst without replacing anything. The copied bytes must hash to want. It
+// copyAtomic copies src to a temp file next to dst, syncs its data, and
+// publishes it at dst without replacing anything. It does not make dst's
+// directory entry durable: the caller syncs filepath.Dir(dst) before
+// committing. The copied bytes must hash to want. It
 // never touches an entry it did not create: an occupied temp path fails the
 // copy. staged, when set, receives the identity of the synced temp file
 // before it is published; an error stops the copy.
@@ -125,7 +134,10 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 	}
 	var probe [1]byte
 	extra, perr := r.Read(probe[:])
-	if n != want.Size || extra != 0 || (perr != nil && !errors.Is(perr, io.EOF)) || formatContentHash(h) != want.ContentHash {
+	if perr != nil && !errors.Is(perr, io.EOF) {
+		return Identity{}, fmt.Errorf("read source %q: %w", src, perr)
+	}
+	if n != want.Size || extra != 0 || formatContentHash(h) != want.ContentHash {
 		return Identity{}, fmt.Errorf("source %q changed while copying", src)
 	}
 	if err := out.Sync(); err != nil {
@@ -147,6 +159,17 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 	}
 	if err := verifySnapshot(fsys, tmp, info); err != nil {
 		return Identity{}, fmt.Errorf("staged copy %q: %w", tmp, err)
+	}
+	if staged != nil {
+		// The callback ran outside this function's control; the bytes about
+		// to be published must still be the ones copied.
+		digest, err := computeContentHash(ctx, fsys, tmp, info)
+		if err != nil {
+			return Identity{}, fmt.Errorf("staged copy %q: %w", tmp, err)
+		}
+		if digest != want.ContentHash {
+			return Identity{}, fmt.Errorf("staged copy %q changed before publication", tmp)
+		}
 	}
 	if err := renameNoReplaceOrLink(fsys, tmp, dst); err != nil {
 		if errors.Is(err, fs.ErrExist) {

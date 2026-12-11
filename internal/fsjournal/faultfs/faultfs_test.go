@@ -156,8 +156,8 @@ func TestClosedAndPreCrashHandlesAreUnusable(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Crash()
-	if _, err := r.Read(make([]byte, 4)); err == nil {
-		t.Fatal("a handle opened before the crash still reads")
+	if _, err := r.Read(make([]byte, 4)); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("read through a pre-crash handle = %v, want fs.ErrClosed", err)
 	}
 	fresh, err := f.Open("/d/f")
 	if err != nil {
@@ -277,7 +277,7 @@ func TestADurableRemovalKeepsTheMovesThatEmptiedTheDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Crash()
-	if !has(f, "/b/x") {
+	if has(f, "/a") || !has(f, "/b/x") {
 		t.Fatalf("file lost: %v", f.Tree())
 	}
 }
@@ -316,5 +316,35 @@ func TestWriteFileStaysDurableOverAPendingCreation(t *testing.T) {
 	f.Crash()
 	if data, err := f.ReadFile("/d/f"); err != nil || string(data) != "fixture" {
 		t.Fatalf("fixture after crash = %q, %v", data, err)
+	}
+}
+
+func TestSyncingAMovedDirectoryDoesNotPersistItsMove(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/sub/x", []byte("x"))
+	f.WriteFile("/b/.keep", nil)
+	if err := f.RenameNoReplace("/a/sub", "/b/sub"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/b/sub"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	if has(f, "/b/sub") || !has(f, "/a/sub/x") {
+		t.Fatalf("a move survived without syncing either parent: %v", f.Tree())
+	}
+}
+
+func TestAMountStaysOneDeviceWhenItsAncestorMoves(t *testing.T) {
+	f := faultfs.New("/a/mount")
+	f.WriteFile("/a/mount/x", []byte("x"))
+	if err := f.RenameNoReplace("/a", "/b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Link("/b/mount/x", "/b/mount/y"); err != nil {
+		t.Fatalf("link inside a moved mount = %v", err)
+	}
+	if err := f.Link("/b/mount/x", "/b/z"); !errors.Is(err, syscall.EXDEV) {
+		t.Fatalf("link out of a moved mount = %v, want EXDEV", err)
 	}
 }

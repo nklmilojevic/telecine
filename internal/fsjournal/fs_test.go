@@ -271,6 +271,14 @@ type hookFS struct {
 	syncDir         func(name string) error
 	renameNoReplace func(oldpath, newpath string) error
 	open            func(name string) (fsjournal.File, error)
+	mkdir           func(name string, perm fs.FileMode) error
+}
+
+func (h *hookFS) Mkdir(name string, perm fs.FileMode) error {
+	if h.mkdir != nil {
+		return h.mkdir(name, perm)
+	}
+	return h.FS.Mkdir(name, perm)
 }
 
 func (h *hookFS) SyncDir(name string) error {
@@ -390,12 +398,21 @@ func (c countingFile) Read(p []byte) (int, error) {
 func TestCopyStopsReadingAtTheRecordedSize(t *testing.T) {
 	ctx := context.Background()
 	ffs := faultfs.New()
-	ffs.WriteFile("/d/src", []byte("release"))
+	ffs.WriteFile("/d/.keep", nil)
+	w, err := ffs.CreateExcl("/d/src", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("release")); err != nil {
+		t.Fatal(err)
+	}
 	want, _, err := fsjournal.CaptureIdentity(ctx, ffs, "/d/src")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ffs.WriteFile("/d/src", []byte("release"+strings.Repeat("x", 3<<20)))
+	if _, err := w.Write([]byte(strings.Repeat("x", 3<<20))); err != nil {
+		t.Fatal(err)
+	}
 	var read int64
 	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
 		f, err := ffs.Open(name)
@@ -494,5 +511,96 @@ func TestCopyLeavesATempReplacedWhileStagingAlone(t *testing.T) {
 	}
 	if _, ok := ffs.Tree()["/d/dst"]; ok {
 		t.Fatal("a replaced temp entry was moved to the destination")
+	}
+}
+
+func TestOSSyncDirRefusesAFile(t *testing.T) {
+	root := tempRoot(t)
+	file := filepath.Join(root, "f")
+	writeOS(t, file, "x")
+	if err := (fsjournal.OS{}).SyncDir(file); err == nil {
+		t.Fatal("SyncDir accepted a regular file")
+	}
+	if err := (fsjournal.OS{}).SyncDir(root); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMkdirAllSyncedRefusesAFileCreatedInItsPlace(t *testing.T) {
+	ffs := faultfs.New()
+	ffs.WriteFile("/lib/.keep", nil)
+	h := &hookFS{FS: ffs, mkdir: func(name string, perm fs.FileMode) error {
+		if err := writeVia(ffs, name, "not a directory"); err != nil {
+			return err
+		}
+		return ffs.Mkdir(name, perm)
+	}}
+	if err := fsjournal.MkdirAllSynced(h, "/lib/Movie"); err == nil {
+		t.Fatal("reported a directory that is a file")
+	}
+}
+
+type failingProbe struct {
+	fsjournal.File
+	left int64
+	err  error
+}
+
+func (f *failingProbe) Read(p []byte) (int, error) {
+	if f.left == 0 {
+		return 0, f.err
+	}
+	if int64(len(p)) > f.left {
+		p = p[:f.left]
+	}
+	n, err := f.File.Read(p)
+	f.left -= int64(n)
+	return n, err
+}
+
+func TestCopyReportsAFailedTrailingReadAsSuch(t *testing.T) {
+	ctx := context.Background()
+	ffs := faultfs.New()
+	ffs.WriteFile("/d/src", []byte("release"))
+	want, _, err := fsjournal.CaptureIdentity(ctx, ffs, "/d/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("injected read failure")
+	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
+		f, err := ffs.Open(name)
+		return &failingProbe{File: f, left: want.Size, err: boom}, err
+	}}
+	_, err = fsjournal.CopyAtomic(ctx, h, "/d/src", "/d/dst", want, nil)
+	if !errors.Is(err, boom) {
+		t.Fatalf("copy = %v, want the read failure", err)
+	}
+}
+
+func TestCopyRefusesAStagedTempRewrittenInPlace(t *testing.T) {
+	ctx := context.Background()
+	root := tempRoot(t)
+	src, dst := filepath.Join(root, "src"), filepath.Join(root, "dst")
+	writeOS(t, src, "release")
+	want, _, err := fsjournal.CaptureIdentity(ctx, fsjournal.OS{}, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := fsjournal.TempPathFor(dst)
+	rewrite := func(fsjournal.Identity) error {
+		before, err := os.Lstat(tmp)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(tmp, []byte("RELEASE"), 0o644); err != nil {
+			return err
+		}
+		return os.Chtimes(tmp, before.ModTime(), before.ModTime())
+	}
+	if _, err := fsjournal.CopyAtomic(ctx, fsjournal.OS{}, src, dst, want, rewrite); err == nil {
+		t.Fatal("published a staged temp whose bytes were rewritten")
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("destination exists: %v", err)
 	}
 }

@@ -51,13 +51,21 @@ type record struct {
 	changes []change
 }
 
-// touched lists the directories a record depends on: those whose entries it
-// changed and any directory it unlinked, since removing a directory depends
-// on whatever emptied it.
-func (r *record) touched() []*node {
-	var out []*node
+// changed lists the directories whose entries a record changed; only a sync
+// of one of them can make the record durable.
+func (r *record) changed() []*node {
+	out := make([]*node, 0, len(r.changes))
 	for _, c := range r.changes {
 		out = append(out, c.dir)
+	}
+	return out
+}
+
+// unlinkedDirs lists directories a record unlinked. Once such a record is
+// durable, so must be whatever emptied those directories.
+func (r *record) unlinkedDirs() []*node {
+	var out []*node
+	for _, c := range r.changes {
 		if c.prev != nil && c.prev.dir {
 			out = append(out, c.prev)
 		}
@@ -95,13 +103,23 @@ func New(mounts ...string) *FS {
 	for _, m := range mounts {
 		f.mounts = append(f.mounts, filepath.Clean(m))
 	}
-	f.root = f.newNode(true, 0o755, "/")
+	f.root = f.newNode(true, 0o755, "/", nil)
 	return f
 }
 
-func (f *FS) newNode(dir bool, perm fs.FileMode, path string) *node {
+// newNode creates a node at path under parent. It is on its parent's device
+// unless path is a configured mount, so a mount keeps its device wherever
+// its ancestors move.
+func (f *FS) newNode(dir bool, perm fs.FileMode, path string, parent *node) *node {
 	f.nextIno++
-	n := &node{ino: f.nextIno, dev: f.deviceOf(path), dir: dir, perm: perm, mtime: f.tick()}
+	dev := f.mountAt(path)
+	if dev < 0 {
+		dev = 0
+		if parent != nil {
+			dev = parent.dev
+		}
+	}
+	n := &node{ino: f.nextIno, dev: dev, dir: dir, perm: perm, mtime: f.tick()}
 	n.durableMtime = n.mtime
 	if dir {
 		n.entries = make(map[string]*node)
@@ -116,14 +134,15 @@ func (f *FS) tick() time.Time {
 	return time.Unix(1_700_000_000, f.ticks)
 }
 
-func (f *FS) deviceOf(path string) int {
-	dev, best := 0, -1
+// mountAt returns the device of the mount configured exactly at path, or -1.
+// A mount at / makes the root its own device.
+func (f *FS) mountAt(path string) int {
 	for i, m := range f.mounts {
-		if (m == "/" || path == m || strings.HasPrefix(path, m+"/")) && len(m) > best {
-			dev, best = i+1, len(m)
+		if m == path {
+			return i + 1
 		}
 	}
-	return dev
+	return -1
 }
 
 // FailAt makes the n-th step from now crash; 0 disables. A crashed FS fails
@@ -309,7 +328,7 @@ func (f *FS) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
 	if n != nil {
 		return nil, pathErr("open", name, syscall.EEXIST)
 	}
-	n = f.newNode(false, perm, filepath.Clean(name))
+	n = f.newNode(false, perm, filepath.Clean(name), parent)
 	n.durableMtime = time.Time{}
 	parent.entries[base] = n
 	f.commit(change{dir: parent, name: base})
@@ -329,7 +348,7 @@ func (f *FS) Mkdir(name string, perm fs.FileMode) error {
 	if n != nil {
 		return pathErr("mkdir", name, syscall.EEXIST)
 	}
-	parent.entries[base] = f.newNode(true, perm, filepath.Clean(name))
+	parent.entries[base] = f.newNode(true, perm, filepath.Clean(name), parent)
 	f.commit(change{dir: parent, name: base})
 	return nil
 }
@@ -354,7 +373,7 @@ func (f *FS) Link(oldname, newname string) error {
 	if cur != nil {
 		return pathErr("link", newname, syscall.EEXIST)
 	}
-	if n.dev != f.deviceOf(filepath.Clean(newname)) {
+	if n.dev != parent.dev {
 		return pathErr("link", newname, syscall.EXDEV)
 	}
 	parent.entries[base] = n
@@ -388,7 +407,7 @@ func (f *FS) RenameNoReplace(oldpath, newpath string) error {
 	if cur != nil {
 		return pathErr("rename", newpath, syscall.EEXIST)
 	}
-	if n.dev != f.deviceOf(filepath.Clean(newpath)) {
+	if n.dev != newParent.dev {
 		return pathErr("rename", newpath, syscall.EXDEV)
 	}
 	delete(oldParent.entries, oldBase)
@@ -457,15 +476,14 @@ func (f *FS) SyncDir(name string) error {
 	durable := make(map[*record]bool)
 	for i := len(f.pending) - 1; i >= 0; i-- {
 		r := f.pending[i]
-		touched := r.touched()
-		for _, d := range touched {
+		for _, d := range r.changed() {
 			if dirs[d] {
 				durable[r] = true
 				break
 			}
 		}
 		if durable[r] {
-			for _, d := range touched {
+			for _, d := range append(r.changed(), r.unlinkedDirs()...) {
 				dirs[d] = true
 			}
 		}
@@ -616,12 +634,12 @@ func (f *FS) WriteFile(path string, data []byte) {
 	for i, p := range parts[:len(parts)-1] {
 		next, ok := dir.entries[p]
 		if !ok {
-			next = f.newNode(true, 0o755, "/"+strings.Join(parts[:i+1], "/"))
+			next = f.newNode(true, 0o755, "/"+strings.Join(parts[:i+1], "/"), dir)
 			dir.entries[p] = next
 		}
 		dir = next
 	}
-	n := f.newNode(false, 0o644, path)
+	n := f.newNode(false, 0o644, path, dir)
 	n.data = slices.Clone(data)
 	n.durableData = slices.Clone(data)
 	name := parts[len(parts)-1]

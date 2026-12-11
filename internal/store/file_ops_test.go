@@ -29,7 +29,7 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 		return row
 	}
 	insert("b", 2, "movie", 1)
-	a1 := insert("a", 1, "series", 7)
+	a1 := insert("a", 1, "series", 1)
 	b1 := insert("b", 1, "movie", 1)
 	insert("c", 1, "movie", 2)
 
@@ -43,8 +43,11 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 	if n, err := q.MarkFileOpDone(ctx, sqlc.MarkFileOpDoneParams{FinishedAt: sql.NullString{String: "x", Valid: true}, ID: a1.ID}); err != nil || n != 0 {
 		t.Fatalf("marking an uncommitted intent done = %d, %v; want zero updates", n, err)
 	}
-	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: "{}", ID: a1.ID}); err != nil || n != 1 {
+	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: `{"size":42}`, ID: a1.ID}); err != nil || n != 1 {
 		t.Fatalf("recording an intent's identity = %d, %v; want one update", n, err)
+	}
+	if rows, err := q.ListFileOpsByGroup(ctx, "a"); err != nil || len(rows) != 1 || rows[0].DstIdentity != `{"size":42}` {
+		t.Fatalf("recorded identity = %+v, %v", rows, err)
 	}
 	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: "{}", ID: 9999}); err != nil || n != 0 {
 		t.Fatalf("recording a missing op's identity = %d, %v; want zero updates", n, err)
@@ -84,6 +87,20 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 	}
 	if got := opKeys(open); got != "b2:applied c1:intent" {
 		t.Fatalf("open ops after finishing = %s", got)
+	}
+	movie1, err = q.ListOpenFileOpsForMedia(ctx, sqlc.ListOpenFileOpsForMediaParams{MediaType: "movie", MediaID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opKeys(movie1); got != "b2:applied" {
+		t.Fatalf("open ops for movie 1 after finishing = %s", got)
+	}
+	aborted, err := q.ListFileOpsByGroup(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aborted) != 1 || aborted[0].Status != "aborted" || aborted[0].FinishedAt != finished {
+		t.Fatalf("aborted op = %+v", aborted)
 	}
 	group, err := q.ListFileOpsByGroup(ctx, "b")
 	if err != nil {
