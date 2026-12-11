@@ -256,3 +256,55 @@ func TestOpenDirRefusesASymlinkedComponent(t *testing.T) {
 		}
 	}
 }
+
+func TestCaseOnlyRenamesKeepTheEntry(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	e.write("library/the matrix (1999)/the matrix (1999).mkv", "movie")
+
+	g := e.begin()
+	g.MoveDir(e.path("library/the matrix (1999)"), e.path("library/The Matrix (1999)"))
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, e.path("library")); !slices.Equal(got, []string{"The Matrix (1999)"}) {
+		t.Fatalf("library = %v", got)
+	}
+
+	g = e.begin()
+	g.Rename(e.path("library/The Matrix (1999)/the matrix (1999).mkv"), e.path("library/The Matrix (1999)/The Matrix (1999).mkv"))
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, e.path("library/The Matrix (1999)")); !slices.Equal(got, []string{"The Matrix (1999).mkv"}) {
+		t.Fatalf("movie dir = %v", got)
+	}
+	assertContent(t, e.path("library/The Matrix (1999)/The Matrix (1999).mkv"), "movie")
+}
+
+func TestRolledBackCaseOnlyRenameRestoresTheOriginalSpelling(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	e.write("library/movie (2020)/movie.mkv", "movie")
+	g := e.begin()
+	g.MoveDir(e.path("library/movie (2020)"), e.path("library/Movie (2020)"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, e.path("library")); !slices.Equal(got, []string{"Movie (2020)"}) {
+		t.Fatalf("after apply library = %v", got)
+	}
+	report, err := g.Close(ctx)
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	if got := names(t, e.path("library")); !slices.Equal(got, []string{"movie (2020)"}) {
+		t.Fatalf("after rollback library = %v", got)
+	}
+	assertContent(t, e.path("library/movie (2020)/movie.mkv"), "movie")
+}
