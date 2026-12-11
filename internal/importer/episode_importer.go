@@ -71,6 +71,7 @@ type ImportEpisodeRequest struct {
 	DownloadClientID    int64
 	DownloadClientHost  string
 	DownloadID          string
+	DownloadGeneration  time.Time // Zero when the adapter cannot identify a stable generation.
 	SceneName           string
 	ReleaseGroup        string
 	Mode                TransferMode
@@ -504,6 +505,38 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 	}
 
+	var attemptID int64
+	if !req.DownloadGeneration.IsZero() && len(prepared) > 0 {
+		plan := episodeImportPlan{
+			SourceRoot: resolvedSource,
+			Videos:     make(map[string][]int64, len(prepared)),
+			Sidecars:   slices.Clone(sidecarPool),
+		}
+		// Use explicit release targets when available, but don't treat every
+		// episode supplied for matching as part of the pack.
+		matchReq := req
+		matchReq.Episodes = nil
+		plan.EpisodeIDs = episodeIDsForImport(expectedEpisodesForDownload(series, episodes, matchReq))
+		for _, item := range prepared {
+			ids := episodeIDsForImport(item.matchedEpisodes)
+			plan.Videos[filepath.Clean(item.cand.Path)] = ids
+			plan.EpisodeIDs = append(plan.EpisodeIDs, ids...)
+		}
+		slices.Sort(plan.EpisodeIDs)
+		plan.EpisodeIDs = slices.Compact(plan.EpisodeIDs)
+		slices.Sort(plan.Sidecars)
+		for _, skipped := range result.SkippedFiles {
+			if skipped.Reason == "unmatched episode" {
+				plan.Unmatched = append(plan.Unmatched, filepath.Clean(skipped.Path))
+			}
+		}
+		slices.Sort(plan.Unmatched)
+		attemptID, err = imp.recordEpisodeImportPlan(ctx, req, plan, now)
+		if err != nil {
+			return result, err
+		}
+	}
+
 	reportedFileIndex := make(map[int64]int)
 	appendImportedFiles := func(files ...ImportedEpisodeFile) {
 		for _, f := range files {
@@ -903,7 +936,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			return result, replacedPrepErr
 		}
 
-		destID, destIDErr := captureTransferIdentity(ctx, destPath, len(pendingActions) > 0)
+		destID, destIDErr := captureTransferIdentity(ctx, destPath, attemptID != 0 || len(pendingActions) > 0)
 		if destIDErr == nil && needsSourceCleanup {
 			destIDErr = verifyMoveCopyContents(preTransferSrcID, destID, destPath)
 		}
@@ -929,6 +962,8 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			cand.Path,
 			destPath,
 			pendingActions,
+			attemptID,
+			destID,
 			now,
 		)
 		if err != nil {
@@ -1323,6 +1358,8 @@ func (imp *Importer) commitEpisodeImportTx(
 	sourceFilePath string,
 	destPath string,
 	pendingActions []pendingCleanupAction,
+	attemptID int64,
+	destID fileIdentity,
 	now time.Time,
 ) (domain.EpisodeFile, error) {
 	createParams, err := createEpisodeFileParams(newFile)
@@ -1351,7 +1388,11 @@ func (imp *Importer) commitEpisodeImportTx(
 	}
 
 	var committed domain.EpisodeFile
-	err = imp.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	withTx := imp.store.WithTx
+	if attemptID != 0 {
+		withTx = imp.store.WithDurableTx
+	}
+	err = withTx(ctx, func(q *sqlc.Queries) error {
 		var efRow sqlc.EpisodeFile
 		if existingAtSameInodeID > 0 {
 			row, gerr := q.GetEpisodeFile(ctx, existingAtSameInodeID)
@@ -1403,6 +1444,18 @@ func (imp *Importer) commitEpisodeImportTx(
 
 		if err := appendPendingCleanupTx(ctx, q, seriesPendingCleanupKey(series.ID), pendingActions, now); err != nil {
 			return err
+		}
+
+		if attemptID != 0 {
+			video := committedEpisodeVideo{
+				EpisodeIDs: episodeIDsForImport(matchedEpisodes), Destination: destPath, Identity: destID,
+			}
+			for _, action := range pendingActions {
+				video.CleanupIDs = append(video.CleanupIDs, action.ID)
+			}
+			if err := recordEpisodeImportCommit(ctx, q, attemptID, efRow.ID, sourceFilePath, video); err != nil {
+				return err
+			}
 		}
 
 		ef, convErr := episodeFileFromSQLC(efRow)

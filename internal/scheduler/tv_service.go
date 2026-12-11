@@ -1539,6 +1539,7 @@ func (s *Service) processPolledTVItem(
 			DownloadClientID:    entry.cfg.ID,
 			DownloadClientHost:  clientHost,
 			DownloadID:          item.DownloadID,
+			DownloadGeneration:  completionKey.itemTimestamp,
 			SceneName:           sceneName,
 			Naming:              settings.tvNaming,
 			CustomFormats:       tvState.formats,
@@ -3209,7 +3210,7 @@ func (s *Service) retryPendingTVSidecars(
 			parsed := parser.ParseEpisodePath(sourceVideos[0])
 			if hasParsedTVEpisodeTarget(parsed) {
 				cleanTitle := parser.CleanSeriesTitle(parsed.SeriesTitle)
-				if !sameTVEpisodeNumberSet(parsed, impFile.Episodes) || (cleanTitle != "" && !seriesMatchesCleanTitle(series, cleanTitle)) {
+				if !sameTVEpisodeNumberSet(parsed, impFile.Episodes) || (cleanTitle != "" && !decision.SeriesMatchesCleanTitle(series, cleanTitle)) {
 					return fmt.Errorf("%w: source video %q does not match the imported episodes", importer.ErrNoMatchedEpisodes, sourceVideos[0])
 				}
 			}

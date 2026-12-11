@@ -1019,11 +1019,12 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	generateTestVideo(t, ep2Src, 3, oldTime)
 	generateTestVideo(t, ep3Src, 3, oldTime)
 
-	// Abort commit specifically on episode 3 so episodes 1-2 succeed and episode 3 fails.
+	// Fail the import receipt after the episode link and history inserts.
+	// All three writes must roll back together for episode 3.
 	ep3ID := env.episodes[2].ID
 	if _, err := env.store.WriterDB().ExecContext(ctx, `
-		CREATE TRIGGER fail_ep3_history BEFORE INSERT ON history
-		WHEN NEW.episode_id = `+itoa(int(ep3ID))+`
+		CREATE TRIGGER fail_ep3_receipt BEFORE INSERT ON episode_import_commits
+		WHEN NEW.source_path LIKE '%S01E03.%'
 		BEGIN
 			SELECT RAISE(ABORT, 'simulated ep3 commit failure');
 		END;
@@ -1032,14 +1033,17 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	}
 
 	imp := newTVTestImporter(env)
-	_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: packDir,
-		DownloadID: "tv-pack-partial-1",
-		SceneName:  "Severance.S01.1080p.WEB-DL-GRP",
-		Naming:     testTVNamingConfig(),
-	})
+	req := importer.ImportEpisodeRequest{
+		Series:             env.series,
+		Episodes:           env.episodes,
+		SourcePath:         packDir,
+		DownloadID:         "tv-pack-partial-1",
+		DownloadClientID:   1,
+		DownloadGeneration: oldTime,
+		SceneName:          "Severance.S01.1080p.WEB-DL-GRP",
+		Naming:             testTVNamingConfig(),
+	}
+	_, err := imp.ImportEpisodeDownload(ctx, req)
 	if err == nil {
 		t.Fatalf("expected partial season-pack import to fail on ep3")
 	}
@@ -1052,19 +1056,57 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		t.Fatalf("expected 2 episode files committed before ep3 failure, got %d", len(efAfterPartial))
 	}
 
+	key := sqlc.GetEpisodeImportAttemptParams{
+		ClientID: req.DownloadClientID, DownloadID: "TV-PACK-PARTIAL-1",
+		Generation: oldTime.UTC().Format(time.RFC3339Nano), SeriesID: env.series.ID,
+	}
+	attempt, err := env.store.ReadQueries().GetEpisodeImportAttempt(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan struct {
+		Videos map[string][]int64 `json:"videos"`
+	}
+	if err := json.Unmarshal([]byte(attempt.PlanJson), &plan); err != nil || len(plan.Videos) != 3 {
+		t.Fatalf("expected one frozen three-video plan, got %+v: %v", plan, err)
+	}
+	assertReceipts := func(want int) {
+		t.Helper()
+		rows, err := env.store.ReadQueries().ListEpisodeImportCommits(ctx, attempt.ID)
+		if err != nil || len(rows) != want {
+			t.Fatalf("attempt receipts = %d, want %d: %v", len(rows), want, err)
+		}
+		for _, row := range rows {
+			var receipt struct {
+				EpisodeIDs  []int64 `json:"episodeIds"`
+				Destination string  `json:"destination"`
+				Identity    struct {
+					ContentHash string `json:"contentHash"`
+				} `json:"identity"`
+			}
+			if err := json.Unmarshal([]byte(row.VideoJson), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			if len(receipt.EpisodeIDs) != 1 || !slices.Equal(receipt.EpisodeIDs, plan.Videos[row.SourcePath]) || !strings.HasPrefix(receipt.Identity.ContentHash, "full:") {
+				t.Fatalf("receipt missing membership or installed identity: %+v", receipt)
+			}
+			ep, err := env.store.ReadQueries().GetEpisode(ctx, receipt.EpisodeIDs[0])
+			if err != nil || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != row.EpisodeFileID {
+				t.Fatalf("receipt does not name the installed file for episode %d: %+v %v", receipt.EpisodeIDs[0], ep.EpisodeFileID, err)
+			}
+			if _, err := os.Stat(receipt.Destination); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	assertReceipts(2)
+
 	// Drop trigger and retry the same DownloadID: ep1-2 must be skipped as already imported, ep3 must import.
-	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_ep3_history;`); err != nil {
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_ep3_receipt;`); err != nil {
 		t.Fatalf("drop trigger: %v", err)
 	}
 
-	resRetry, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: packDir,
-		DownloadID: "tv-pack-partial-1",
-		SceneName:  "Severance.S01.1080p.WEB-DL-GRP",
-		Naming:     testTVNamingConfig(),
-	})
+	resRetry, err := imp.ImportEpisodeDownload(ctx, req)
 	if err != nil {
 		t.Fatalf("retry ImportEpisodeDownload failed: %v", err)
 	}
@@ -1141,16 +1183,13 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	}
 
 	// A subsequent retry when all 3 episodes are imported must return AlreadyImported=true.
-	resFullRetry, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: packDir,
-		DownloadID: "tv-pack-partial-1",
-		SceneName:  "Severance.S01.1080p.WEB-DL-GRP",
-		Naming:     testTVNamingConfig(),
-	})
+	resFullRetry, err := imp.ImportEpisodeDownload(ctx, req)
 	if err != nil {
 		t.Fatalf("third retry failed: %v", err)
+	}
+	assertReceipts(3)
+	if after, err := env.store.ReadQueries().GetEpisodeImportAttempt(ctx, key); err != nil || after.ID != attempt.ID || after.PlanJson != attempt.PlanJson {
+		t.Fatalf("retry replaced its import plan: %+v %v", after, err)
 	}
 	if !resFullRetry.AlreadyImported {
 		t.Fatalf("expected AlreadyImported=true once all episodes are imported")
