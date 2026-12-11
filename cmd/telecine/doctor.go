@@ -201,8 +201,13 @@ func runDoctorCmd(
 }
 
 // copyStoppedDatabase copies a database that nothing writes, with its WAL if
-// one is left, without opening the source for writing or locking it.
+// one is left, without opening the source for writing or locking it. A
+// symlinked database is resolved first: its WAL lives beside the real file.
 func copyStoppedDatabase(ctx context.Context, src, dst string) error {
+	src, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return err
+	}
 	for _, suffix := range []string{"", "-wal"} {
 		in, err := os.Open(src + suffix)
 		if suffix != "" && errors.Is(err, fs.ErrNotExist) {

@@ -204,3 +204,55 @@ func TestDoctorInspectsAStoppedDatabaseOnAReadOnlyMount(t *testing.T) {
 		t.Fatalf("exit code = %d (stderr: %s)", code, stderr.String())
 	}
 }
+
+// With --stopped and the database reached through a symlink, the WAL beside
+// the real file is read: a catalog change only in that WAL is reported.
+func TestDoctorStoppedReadsTheWALBesideASymlinkedDatabase(t *testing.T) {
+	ctx := context.Background()
+	live := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(live, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := seedDefaults(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriterDB().ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "Arrival", "Arrival.mkv")
+	for _, q := range []string{
+		`INSERT INTO movies (tmdb_id, title, quality_profile_id, added_at, path) VALUES (1, 'Arrival', (SELECT MIN(id) FROM quality_profiles), '', ?)`,
+		`INSERT INTO movie_files (movie_id, relative_path, path, size, date_added, quality_json) VALUES (1, 'Arrival.mkv', ?, 5, '', '{}')`,
+	} {
+		arg := filepath.Dir(missing)
+		if strings.Contains(q, "movie_files") {
+			arg = missing
+		}
+		if _, err := st.WriterDB().ExecContext(ctx, q, arg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Freeze the files as an unclean shutdown leaves them: committed frames
+	// in the WAL, not yet in the main file.
+	stationary := t.TempDir()
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(filepath.Join(live, "telecine.db") + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stationary, "telecine.db")+suffix, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dataDir := t.TempDir()
+	if err := os.Symlink(filepath.Join(stationary, "telecine.db"), filepath.Join(dataDir, "telecine.db")); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run(ctx, []string{"doctor", "--data-dir", dataDir, "--stopped"}, &stdout, &stderr, noEnv)
+	if code != 1 || !strings.Contains(stdout.String(), "I1 movie_files/1 "+missing) {
+		t.Fatalf("exit code = %d, stdout = %s, stderr = %s; want the movie file committed only in the WAL", code, stdout.String(), stderr.String())
+	}
+}

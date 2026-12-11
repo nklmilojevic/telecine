@@ -104,7 +104,8 @@ func configuredRoots(ctx context.Context, db *sql.DB, extra []string) (managedRo
 		return managedRoots{}, err
 	}
 	normalize := func(r string) string {
-		r = filepath.Clean(r)
+		// Paths are stored as typed; the scheduler trims them before use.
+		r = filepath.Clean(strings.TrimSpace(r))
 		// A root may itself be a symlink to the library; follow it once.
 		// Symlinks below the root are never followed.
 		if resolved, err := filepath.EvalSymlinks(r); err == nil {
@@ -206,12 +207,17 @@ func scanRoots(ctx context.Context, db *sql.DB, extra []string) (rootScan, error
 	scan := rootScan{roots: roots.paths}
 	seen := make(map[string]struct{})
 	for _, root := range roots.paths {
+		// A registered root that does not resolve to a directory, including a
+		// symlink whose target vanished, was not inspected.
+		if roots.registered[root] {
+			if info, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+				scan.missing = append(scan.missing, root)
+				continue
+			}
+		}
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				if p == root && errors.Is(err, fs.ErrNotExist) {
-					if roots.registered[root] {
-						scan.missing = append(scan.missing, root)
-					}
 					return fs.SkipDir
 				}
 				return err

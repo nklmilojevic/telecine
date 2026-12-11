@@ -470,15 +470,18 @@ func TestDownloadRootsConfiguredInTheDatabaseAreScanned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.insert(`INSERT INTO remote_path_mappings (host, remote_path, local_path) VALUES ('nas', '/remote', ?)`, mapped)
-	l.insert(`INSERT INTO download_clients (kind, name, settings_json) VALUES ('transmission', 'tr', ?)`, fmt.Sprintf(`{"host":"tr","directory":%q}`, transmission))
+	// Stored paths keep the whitespace a user typed; the scheduler trims it.
+	l.insert(`INSERT INTO remote_path_mappings (host, remote_path, local_path) VALUES ('nas', '/remote', ?)`, " "+mapped+" ")
+	l.insert(`INSERT INTO download_clients (kind, name, settings_json) VALUES ('transmission', 'tr', ?)`, fmt.Sprintf(`{"host":"tr","directory":%q}`, " "+transmission+"\t"))
 	for _, dir := range []string{mapped, transmission} {
 		if err := os.MkdirAll(filepath.Join(dir, ".telecine-source-0123456789abcdef"), 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
 	vs := l.check(invariants.Input{})
-	if len(vs) != 2 {
+	if len(vs) != 2 ||
+		!slices.ContainsFunc(vs, func(v invariants.Violation) bool { return strings.HasPrefix(v.Subject, mapped+"/") }) ||
+		!slices.ContainsFunc(vs, func(v invariants.Violation) bool { return strings.HasPrefix(v.Subject, transmission+"/") }) {
 		t.Fatalf("violations = %v, want the orphaned hold in each configured download root", vs)
 	}
 }
@@ -491,6 +494,26 @@ func TestAMissingRegisteredRootFolderIsReported(t *testing.T) {
 	vs := l.check(invariants.Input{})
 	if len(vs) != 1 || vs[0].Invariant != invariants.I4RecoveryComplete || vs[0].Subject != gone {
 		t.Fatalf("violations = %v, want only the missing registered root reported", vs)
+	}
+}
+
+func TestARegisteredRootSymlinkWhoseTargetVanishedIsReported(t *testing.T) {
+	l := newLibrary(t)
+	target := filepath.Join(filepath.Dir(l.root), "nas-mount")
+	if err := os.Mkdir(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(filepath.Dir(l.root), "linked-library")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	l.insert(`INSERT INTO root_folders (path, accessible, created_at, updated_at) VALUES (?, 1, '', '')`, link)
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	vs := l.check(invariants.Input{})
+	if len(vs) != 1 || vs[0].Invariant != invariants.I4RecoveryComplete || vs[0].Subject != link {
+		t.Fatalf("violations = %v, want the dangling registered root reported", vs)
 	}
 }
 
