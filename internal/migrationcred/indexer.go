@@ -26,7 +26,7 @@ func MergeIndexerAPIKey(incoming domain.IndexerSettings, storedJSON *string, mas
 			binding.stored.endpoint = normalizeIndexerEndpoint(previousBase, previousPath)
 			storedTags, err := DecodeRouteTags(storedTagsJSON)
 			if err != nil {
-				return key, "indexer proxy", nil
+				return key, "indexer proxy", nil //nolint:nilerr // unreadable stored routes block key reuse as a conflict, not a request failure
 			}
 			proxies, err := loadProxies()
 			if err != nil {

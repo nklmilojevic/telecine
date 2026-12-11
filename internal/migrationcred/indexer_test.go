@@ -30,7 +30,8 @@ func TestMergeIndexerAPIKeyRequiresVerifiableProxyRoute(t *testing.T) {
 			if tc.allowed {
 				want = key
 			}
-			if err != nil || (conflict == "") != tc.allowed || merged.(domain.TorznabSettings).APIKey != want {
+			got, ok := merged.(domain.TorznabSettings)
+			if err != nil || !ok || (conflict == "") != tc.allowed || got.APIKey != want {
 				t.Fatalf("retention result: conflict=%q, err=%v; want allowed=%t", conflict, err, tc.allowed)
 			}
 		})
