@@ -88,8 +88,14 @@ func TestIdentityMatchesOnlyTheCapturedFile(t *testing.T) {
 	if ok, err := id.SameContent(ctx, osfs, cp, lstat(t, cp)); err != nil || !ok {
 		t.Fatalf("copy with equal bytes: %v %v", ok, err)
 	}
-	if ok, _ := id.MatchesFile(ctx, osfs, cp, lstat(t, cp)); ok {
-		t.Fatal("a different inode matched the identity")
+	if err := os.Chtimes(cp, lstat(t, a).ModTime(), lstat(t, a).ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if ci, ai := lstat(t, cp), lstat(t, a); ci.Size() != ai.Size() || !ci.ModTime().Equal(ai.ModTime()) {
+		t.Fatal("copy does not share size and mtime with the original")
+	}
+	if ok, err := id.MatchesFile(ctx, osfs, cp, lstat(t, cp)); ok || err != nil {
+		t.Fatalf("a different inode with equal bytes, size and mtime matched: %v %v", ok, err)
 	}
 
 	before := lstat(t, a)
@@ -330,7 +336,7 @@ func TestMkdirRetrySyncsDirectoriesAFailedAttemptCreated(t *testing.T) {
 	ffs.WriteFile("/lib/.keep", nil)
 	failed := false
 	h := &hookFS{FS: ffs, syncDir: func(name string) error {
-		if !failed {
+		if name == "/lib" && !failed {
 			failed = true
 			return errors.New("injected sync failure")
 		}
