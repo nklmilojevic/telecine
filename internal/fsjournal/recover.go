@@ -138,6 +138,15 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 		if err != nil {
 			return err
 		}
+		swept := false
+		defer func() {
+			// A removal must survive a crash, or recovery is not complete.
+			if swept {
+				if err := syncDirs(j.fs, dir); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}()
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
 			switch {
@@ -154,6 +163,7 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 					continue
 				}
 				seen[p] = struct{}{}
+				swept = true
 				removed = append(removed, p)
 			}
 		}
