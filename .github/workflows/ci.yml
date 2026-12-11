@@ -99,7 +99,7 @@ jobs:
       - name: Install ffprobe
         run: brew install ffmpeg
 
-      - name: Build static binary
+      - name: Build binary without cgo
         run: CGO_ENABLED=0 go build -o bin/telecine ./cmd/telecine
 
       - name: Test with race detector
