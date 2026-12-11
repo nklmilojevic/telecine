@@ -16,9 +16,18 @@ const movieID = 1
 
 var (
 	templateOnce sync.Once
+	templateDir  string
 	templateDB   string
 	templateErr  error
 )
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if templateDir != "" {
+		_ = os.RemoveAll(templateDir)
+	}
+	os.Exit(code)
+}
 
 // openStore returns a migrated store with one movie, copied from a template
 // so each abort point starts from a fresh database quickly.
@@ -30,6 +39,7 @@ func openStore(t *testing.T) *store.Store {
 			templateErr = err
 			return
 		}
+		templateDir = dir
 		templateDB = filepath.Join(dir, "template.db")
 		ctx := context.Background()
 		st, err := store.Open(ctx, templateDB)
