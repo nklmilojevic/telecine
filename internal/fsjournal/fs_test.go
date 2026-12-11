@@ -130,7 +130,7 @@ func TestCopyAtomicPublishesWithoutReplacing(t *testing.T) {
 	}
 
 	dst := filepath.Join(root, "dst.mkv")
-	got, err := fsjournal.CopyAtomic(ctx, osfs, src, dst, want)
+	got, err := fsjournal.CopyAtomic(ctx, osfs, src, dst, want, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestCopyAtomicPublishesWithoutReplacing(t *testing.T) {
 
 	taken := filepath.Join(root, "taken.mkv")
 	writeOS(t, taken, "someone else")
-	if _, err := fsjournal.CopyAtomic(ctx, osfs, src, taken, want); !errors.Is(err, fsjournal.ErrDestinationExists) {
+	if _, err := fsjournal.CopyAtomic(ctx, osfs, src, taken, want, nil); !errors.Is(err, fsjournal.ErrDestinationExists) {
 		t.Fatalf("copy onto existing file = %v", err)
 	}
 	if readOS(t, taken) != "someone else" {
@@ -150,7 +150,7 @@ func TestCopyAtomicPublishesWithoutReplacing(t *testing.T) {
 	stale := want
 	stale.ContentHash = "full:" + strings.Repeat("0", 64)
 	fresh := filepath.Join(root, "fresh.mkv")
-	if _, err := fsjournal.CopyAtomic(ctx, osfs, src, fresh, stale); err == nil {
+	if _, err := fsjournal.CopyAtomic(ctx, osfs, src, fresh, stale, nil); err == nil {
 		t.Fatal("copy of a changed source succeeded")
 	}
 	entries, _ := os.ReadDir(root)
@@ -240,5 +240,153 @@ func TestJournalNamesStayWithinTheNameLimit(t *testing.T) {
 		if fsjournal.IsHoldDir(name) {
 			t.Fatalf("%q recognized as a hold", name)
 		}
+	}
+}
+
+// hookFS wraps an FS so a test can intercept single calls.
+type hookFS struct {
+	fsjournal.FS
+	syncDir         func(name string) error
+	renameNoReplace func(oldpath, newpath string) error
+	open            func(name string) (fsjournal.File, error)
+}
+
+func (h *hookFS) SyncDir(name string) error {
+	if h.syncDir != nil {
+		return h.syncDir(name)
+	}
+	return h.FS.SyncDir(name)
+}
+
+func (h *hookFS) RenameNoReplace(oldpath, newpath string) error {
+	if h.renameNoReplace != nil {
+		return h.renameNoReplace(oldpath, newpath)
+	}
+	return h.FS.RenameNoReplace(oldpath, newpath)
+}
+
+func (h *hookFS) Open(name string) (fsjournal.File, error) {
+	if h.open != nil {
+		return h.open(name)
+	}
+	return h.FS.Open(name)
+}
+
+func TestFallbackRenameKeepsTheFileWhenOnlyTheSourceDirectoryIsSynced(t *testing.T) {
+	ffs := faultfs.New()
+	ffs.NoRenameNoReplace = true
+	ffs.WriteFile("/a/x", []byte("x"))
+	ffs.WriteFile("/b/.keep", nil)
+	if err := fsjournal.RenameNoReplaceOrLink(ffs, "/a/x", "/b/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ffs.SyncDir("/a"); err != nil {
+		t.Fatal(err)
+	}
+	ffs.Crash()
+	tree := ffs.Tree()
+	if tree["/a/x"].Content != sha("x") && tree["/b/x"].Content != sha("x") {
+		t.Fatalf("file lost after a crash in the link fallback: %v", tree)
+	}
+}
+
+func TestCopyLeavesAnUnownedEntryAtItsTempPathAlone(t *testing.T) {
+	ctx := context.Background()
+	root := tempRoot(t)
+	src, dst := filepath.Join(root, "src.mkv"), filepath.Join(root, "dst.mkv")
+	writeOS(t, src, "release")
+	tmp := fsjournal.TempPathFor(dst)
+	writeOS(t, tmp, "not ours")
+	want, _, err := fsjournal.CaptureIdentity(ctx, fsjournal.OS{}, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsjournal.CopyAtomic(ctx, fsjournal.OS{}, src, dst, want, nil); err == nil {
+		t.Fatal("copy over an occupied temp path succeeded")
+	}
+	if readOS(t, tmp) != "not ours" {
+		t.Fatal("copy replaced an entry it did not create")
+	}
+}
+
+func TestMkdirRetrySyncsDirectoriesAFailedAttemptCreated(t *testing.T) {
+	ffs := faultfs.New()
+	ffs.WriteFile("/lib/.keep", nil)
+	failed := false
+	h := &hookFS{FS: ffs, syncDir: func(name string) error {
+		if !failed {
+			failed = true
+			return errors.New("injected sync failure")
+		}
+		return ffs.SyncDir(name)
+	}}
+	if err := fsjournal.MkdirAllSynced(h, "/lib/Movie/Extras"); err == nil {
+		t.Fatal("first attempt hid the sync failure")
+	}
+	if err := fsjournal.MkdirAllSynced(h, "/lib/Movie/Extras"); err != nil {
+		t.Fatal(err)
+	}
+	ffs.Crash()
+	if !ffs.Tree()["/lib/Movie/Extras"].Dir {
+		t.Fatalf("retried directories lost: %v", ffs.Tree())
+	}
+}
+
+func TestCopyRefusesAPublishedEntryThatIsNotItsCopy(t *testing.T) {
+	ctx := context.Background()
+	ffs := faultfs.New()
+	ffs.WriteFile("/d/src", []byte("release"))
+	h := &hookFS{FS: ffs, renameNoReplace: func(oldpath, newpath string) error {
+		if err := ffs.RenameNoReplace(oldpath, newpath); err != nil {
+			return err
+		}
+		if err := ffs.Remove(newpath); err != nil {
+			return err
+		}
+		ffs.WriteFile(newpath, []byte("swapped"))
+		return nil
+	}}
+	want, _, err := fsjournal.CaptureIdentity(ctx, ffs, "/d/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsjournal.CopyAtomic(ctx, h, "/d/src", "/d/dst", want, nil); err == nil {
+		t.Fatal("copy reported success for a destination it did not write")
+	}
+}
+
+type countingFile struct {
+	fsjournal.File
+	read *int64
+}
+
+func (c countingFile) Read(p []byte) (int, error) {
+	n, err := c.File.Read(p)
+	*c.read += int64(n)
+	return n, err
+}
+
+func TestCopyStopsReadingAtTheRecordedSize(t *testing.T) {
+	ctx := context.Background()
+	ffs := faultfs.New()
+	ffs.WriteFile("/d/src", []byte("release"))
+	want, _, err := fsjournal.CaptureIdentity(ctx, ffs, "/d/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ffs.WriteFile("/d/src", []byte("release"+strings.Repeat("x", 3<<20)))
+	var read int64
+	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
+		f, err := ffs.Open(name)
+		return countingFile{File: f, read: &read}, err
+	}}
+	if _, err := fsjournal.CopyAtomic(ctx, h, "/d/src", "/d/dst", want, nil); err == nil {
+		t.Fatal("copied a source that grew")
+	}
+	if read > want.Size+1 {
+		t.Fatalf("read %d bytes of a source recorded at %d", read, want.Size)
+	}
+	if _, ok := ffs.Tree()["/d/dst"]; ok {
+		t.Fatal("published a grown source")
 	}
 }
