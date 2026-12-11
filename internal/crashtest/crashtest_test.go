@@ -126,6 +126,33 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 	}
 }
 
+// key is what a violation is about, regardless of the abort site that
+// reached it.
+type key struct {
+	scenario, invariant, subject string
+}
+
+func (f failure) key() key { return key{f.scenario, f.invariant, f.subject} }
+
+// newKeys returns the observed failures whose (scenario, invariant, subject)
+// the baseline never lists at any site. Only these grow the backlog; a known
+// violation reached at a renamed abort site is the same violation, and
+// -update may record it.
+func newKeys(observed map[failure]string, expected map[failure]bool) []string {
+	known := make(map[key]bool, len(expected))
+	for f := range expected {
+		known[f.key()] = true
+	}
+	var out []string
+	for f, example := range observed {
+		if !known[f.key()] {
+			out = append(out, f.String()+"\n    e.g. "+example)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // compareWithBaseline returns observed failures missing from the baseline,
 // and baseline entries that no longer hold: those of scenarios that ran but
 // no longer fail there, and those of scenarios that no longer exist.
@@ -150,9 +177,11 @@ func compareWithBaseline(observed map[failure]string, expected map[failure]bool,
 // bootstraps from what this run observed. An existing baseline may only
 // shrink: a violation it does not list is refused, never written.
 func updatedBaseline(observed map[failure]string, expected map[failure]bool, ran, declared map[string]bool) ([]failure, error) {
+	// The list may only lose what it is about; a listed violation reached
+	// at a renamed abort site is the same violation.
 	if expected != nil {
-		if unexpected, _ := compareWithBaseline(observed, expected, ran, declared); len(unexpected) > 0 {
-			return nil, fmt.Errorf("refusing to add violations to %s; fix them instead:\n%s", expectedFailuresFile, strings.Join(unexpected, "\n"))
+		if added := newKeys(observed, expected); len(added) > 0 {
+			return nil, fmt.Errorf("refusing to add violations of a (scenario, invariant, subject) to %s; fix them instead:\n%s", expectedFailuresFile, strings.Join(added, "\n"))
 		}
 	}
 	return regeneratedBaseline(observed, expected, ran, declared), nil
@@ -238,6 +267,29 @@ func TestBaselineEntriesOfUndeclaredScenariosAreReportedAndDropped(t *testing.T)
 	kept := regeneratedBaseline(nil, map[failure]bool{gone: true, filtered: true}, map[string]bool{}, declared)
 	if !slices.Equal(kept, []failure{filtered}) {
 		t.Fatalf("regenerated = %v, want only the filtered but declared scenario kept", kept)
+	}
+}
+
+func TestOnlyAViolationOfAnUnlistedKeyGrowsTheBaseline(t *testing.T) {
+	listed := failure{"tv/upgrade", "remove a #1", "I4", "importer:pending_cleanup:series:1"}
+	renamed := listed
+	renamed.site = "remove b #1"
+	if added := newKeys(map[failure]string{renamed: "example"}, map[failure]bool{listed: true}); len(added) != 0 {
+		t.Fatalf("a listed violation at a renamed site counted as new: %v", added)
+	}
+	names := map[string]bool{listed.scenario: true}
+	if next, err := updatedBaseline(map[failure]string{renamed: ""}, map[failure]bool{listed: true}, names, names); err != nil || !slices.Equal(next, []failure{renamed}) {
+		t.Fatalf("update with a renamed site = %v, %v; want the new site recorded", next, err)
+	}
+	for _, grown := range []failure{
+		{listed.scenario, listed.site, "I2", listed.subject},
+		{listed.scenario, listed.site, listed.invariant, "importer:pending_cleanup:series:2"},
+		{"tv/season-pack", listed.site, listed.invariant, listed.subject},
+	} {
+		added := newKeys(map[failure]string{renamed: "example", grown: "example"}, map[failure]bool{listed: true})
+		if len(added) != 1 || !strings.HasPrefix(added[0], grown.String()) {
+			t.Fatalf("new key %v reported as %v, want only it", grown, added)
+		}
 	}
 }
 
