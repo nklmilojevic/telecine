@@ -2848,6 +2848,11 @@ func (s *Service) planTVPendingSidecars(
 
 			rawSidecarDest := destBase + suffix + ext
 			claimed[sidecarSrc] = true
+			if c.AlreadyImported || c.DestinationNoOp {
+				// No receipt will name this video, so a replay could never be
+				// bound to it. The claim still keeps the subtitle off other videos.
+				continue
+			}
 			entry := tvPendingSidecarEntry{
 				SourcePath:  filepath.Clean(sidecarSrc),
 				DestPath:    filepath.Clean(rawSidecarDest),
@@ -2993,7 +2998,9 @@ func (s *Service) pruneCompletedTVPendingSidecars(
 				changed = true
 				continue
 			}
-			if _, lerr := os.Lstat(pe.SourcePath); errors.Is(lerr, os.ErrNotExist) {
+			// The importer's cleanup journal owns removing a moved source, so a
+			// remaining source does not mean the move is unfinished.
+			if _, lerr := os.Lstat(pe.SourcePath); errors.Is(lerr, os.ErrNotExist) || pe.completedMoveAt(pe.DestPath) {
 				changed = true
 				continue
 			}

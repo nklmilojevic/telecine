@@ -429,10 +429,10 @@ func TestRound10ValidateTVImportFreeSpaceSidecarsAndSharedCapacity(t *testing.T)
 	}
 }
 
-// Round-10 P1 (#22):
-// When an episode candidate has AlreadyImported == true and naming config changed since commit,
-// planTVPendingSidecars must anchor the subtitle destination to the committed ExistingFiles video path.
-func TestRound10PlanTVPendingSidecarsUsesCommittedVideoPathOnAlreadyImported(t *testing.T) {
+// An already-imported candidate gets no commit receipt, so a pending subtitle
+// for it could never be bound to a video. Planning claims the subtitle without
+// recording a replay intent; Manual Import is the recovery path.
+func TestPlanTVPendingSidecarsRecordsNoIntentForAlreadyImportedVideo(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	st := openR10TestStore(t, tmp)
@@ -492,12 +492,8 @@ func TestRound10PlanTVPendingSidecarsUsesCommittedVideoPathOnAlreadyImported(t *
 	if err != nil {
 		t.Fatalf("planTVPendingSidecars: %v", err)
 	}
-	if len(planned) != 1 {
-		t.Fatalf("expected 1 planned sidecar, got %d", len(planned))
-	}
-	wantDest := strings.TrimSuffix(realCommittedVid, ".mkv") + ".en.srt"
-	if filepath.Clean(planned[0].DestPath) != filepath.Clean(wantDest) {
-		t.Fatalf("planned sidecar dest = %q, want committed video neighbor %q", planned[0].DestPath, wantDest)
+	if len(planned) != 0 {
+		t.Fatalf("already-imported video planned unbindable subtitles: %+v", planned)
 	}
 }
 

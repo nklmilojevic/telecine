@@ -224,3 +224,40 @@ func TestPendingSidecarCompletedMoveRejectsIdenticalPreexistingDestination(t *te
 		t.Fatal("a preexisting destination with identical contents is not a completed move")
 	}
 }
+
+// A moved subtitle whose source is still linked to the installed file is done:
+// the importer's cleanup journal removes the source, and replaying the move
+// would keep completion blocked forever.
+func TestPruneCompletedTVPendingSidecarsRetiresVerifiedMoveWithRemainingSource(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	svc, err := NewService(ServiceConfig{Store: openInternalTestStore(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := tvPendingSidecarEntry{
+		VideoSource: filepath.Join(tmp, "download.mkv"), VideoDest: filepath.Join(tmp, "library.mkv"),
+		SourcePath: filepath.Join(tmp, "download.en.srt"), DestPath: filepath.Join(tmp, "library.en.srt"),
+		Mode: string(importer.TransferModeMove),
+	}
+	if err := os.WriteFile(entry.SourcePath, []byte("subtitle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := entry.recordMoveSource(tmp); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := svc.saveTVPendingSidecars(ctx, 1, 2, "download", []tvPendingSidecarEntry{entry}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(entry.SourcePath, entry.DestPath); err != nil {
+		t.Skipf("hardlinks unavailable: %v", err)
+	}
+	impRes := &importer.ImportEpisodeResult{ImportedFiles: []importer.ImportedEpisodeFile{{ExtraFiles: []string{entry.DestPath}}}}
+	if err := svc.pruneCompletedTVPendingSidecars(ctx, 1, 2, "download", impRes, now); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := svc.loadTVPendingSidecars(ctx, 1, 2, "download"); err != nil || len(pending) != 0 {
+		t.Fatalf("verified move stayed pending: %+v, %v", pending, err)
+	}
+}
