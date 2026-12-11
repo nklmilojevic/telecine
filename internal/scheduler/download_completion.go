@@ -354,18 +354,25 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 
 // removeCompletedItem is the only place completed downloads are removed. TV
 // removal passes prove, the live check that the import still holds; a
-// recorded completion alone never deletes client data.
-func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem, prove func(context.Context) error) {
+// recorded completion alone never deletes client data. It returns why an
+// eligible TV download was kept.
+func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem, prove func(context.Context) error) error {
 	if d.state != downloadComplete || d.key.clientID != cfg.ID ||
 		!strings.EqualFold(strings.TrimSpace(d.key.downloadID), strings.TrimSpace(item.DownloadID)) ||
 		!d.key.itemTimestamp.Equal(downloadItemTimestamp(cfg.Kind, item)) ||
 		!cfg.RemoveCompletedDownloads || item.Status != download.ItemStatusCompleted || !item.CanBeRemoved {
-		return
+		return nil
 	}
-	if d.key.mediaType == domain.MediaTypeSeries && (prove == nil || prove(ctx) != nil) {
-		return
+	if d.key.mediaType == domain.MediaTypeSeries {
+		if prove == nil {
+			return importer.ErrEpisodeDownloadUnproven
+		}
+		if err := prove(ctx); err != nil {
+			return err
+		}
 	}
 	_ = client.RemoveItem(ctx, item.DownloadID, true)
+	return nil
 }
 
 // keepObservedImport keeps a TV item without a stable generation imported

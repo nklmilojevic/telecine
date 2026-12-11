@@ -1314,14 +1314,21 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	assertCompleted(renamed, false)
 
 	// Removal re-proves the record against the library and the download.
-	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path); err != nil {
+	source, _, err := importer.EnsureContainedInAny([]string{env.downloadDir}, packDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path, source); err != nil {
 		t.Fatalf("completed pack is not removable: %v", err)
+	}
+	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path, filepath.Dir(source)); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
+		t.Fatalf("a different client folder was removable: %v", err)
 	}
 	extra := filepath.Join(packDir, "Severance.S01E04.1080p.WEB-DL.x264-GRP.mkv")
 	if err := os.WriteFile(extra, []byte("arrived after import"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
+	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path, source); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
 		t.Fatalf("a video added after the import was removable: %v", err)
 	}
 	if err := os.Remove(extra); err != nil {
@@ -1330,7 +1337,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	if err := os.WriteFile(ep3File.Path, append(slices.Clone(original), 0), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path); !errors.Is(err, importer.ErrEpisodeVideoChanged) {
+	if err := imp.ProveEpisodeDownloadRemovable(ctx, download, env.series.Path, source); !errors.Is(err, importer.ErrEpisodeVideoChanged) {
 		t.Fatalf("a replaced library video was removable: %v", err)
 	}
 }

@@ -1418,7 +1418,21 @@ func (s *Service) processPolledTVItem(
 		if !ok || imp == nil {
 			return importer.ErrEpisodeDownloadUnproven
 		}
-		return imp.ProveEpisodeDownloadRemovable(ctx, completionKey.episodeDownload(item.Title), s.resolveTVSeriesDir(ctx, series, settings.tvNaming))
+		mappings, err := s.loadRemotePathMappings(ctx)
+		if err != nil {
+			return err
+		}
+		// The folder the client would delete now, resolved as the import resolved it.
+		source, _, err := importer.EnsureContainedInAny(allowedDirs, importer.ApplyRemotePathMappings(clientHost, item.OutputPath, mappings))
+		if err != nil {
+			return err
+		}
+		return imp.ProveEpisodeDownloadRemovable(ctx, completionKey.episodeDownload(item.Title), s.resolveTVSeriesDir(ctx, series, settings.tvNaming), source)
+	}
+	keepUnproven := func(td *domain.TrackedDownload, completion downloadCompletionDecision) {
+		if err := completion.removeCompletedItem(ctx, client, entry.cfg, item, proveRemovable); err != nil {
+			td.Warn("Download kept in client", err.Error())
+		}
 	}
 	completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
 	completion.keepObservedImport(td)
@@ -1427,11 +1441,11 @@ func (s *Service) processPolledTVItem(
 		if merr != nil {
 			*pollErrors = append(*pollErrors, merr)
 		}
+		keepUnproven(&td, completion)
 		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
 		if prevSnap.changed(td) {
 			*tvQueueChanged = true
 		}
-		completion.removeCompletedItem(ctx, client, entry.cfg, item, proveRemovable)
 		return
 	}
 	if completion.state != downloadNeedsRecovery && hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
@@ -1602,7 +1616,7 @@ func (s *Service) processPolledTVItem(
 			completion.reconcileTracked(&td, now)
 			res.Imported++
 			_ = client.MarkItemAsImported(ctx, item.DownloadID)
-			completion.removeCompletedItem(ctx, client, entry.cfg, item, proveRemovable)
+			keepUnproven(&td, completion)
 			if impRes != nil && !impRes.AlreadyImported {
 				s.emitTVImportEffects(ctx, series, impRes, entry.cfg.Name, item.DownloadID, now)
 			}

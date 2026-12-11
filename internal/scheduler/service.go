@@ -1457,7 +1457,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 				if prevSnap.changed(td) {
 					queueChanged = true
 				}
-				completion.removeCompletedItem(ctx, client, clientCfg, item, nil)
+				_ = completion.removeCompletedItem(ctx, client, clientCfg, item, nil)
 				continue
 			}
 			if completion.state != downloadNeedsRecovery && hasHistoryEventType(dlHistory, domain.HistoryEventFailed) {
@@ -1609,7 +1609,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					completion.reconcileTracked(&td, now)
 					res.Imported++
 					_ = client.MarkItemAsImported(ctx, item.DownloadID)
-					completion.removeCompletedItem(ctx, client, clientCfg, item, nil)
+					_ = completion.removeCompletedItem(ctx, client, clientCfg, item, nil)
 				} else {
 					if provenImport {
 						if perr := s.markMovieDownloadImportPending(ctx, completionKey, now); perr != nil {

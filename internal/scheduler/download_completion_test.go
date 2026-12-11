@@ -212,6 +212,18 @@ func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
 	}
 }
 
+func assertKeptWarning(t *testing.T, svc *scheduler.Service) {
+	t.Helper()
+	for _, q := range svc.ListTVQueue() {
+		for _, msg := range q.StatusMessages {
+			if msg.Title == "Download kept in client" && len(msg.Messages) > 0 {
+				return
+			}
+		}
+	}
+	t.Fatalf("queue does not say why the download was kept: %+v", svc.ListTVQueue())
+}
+
 // seedTVGrab records the grab that fixes which episodes a download must import.
 func seedTVGrab(t *testing.T, st *store.Store, seriesID, clientID int64, downloadID, title string, episodeIDs ...int64) {
 	t.Helper()
@@ -341,6 +353,25 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
 			t.Fatalf("download removed after its library video was deleted: %v", removed)
 		}
+		assertKeptWarning(t, f.svc)
+	})
+
+	t.Run("client moved the download before removal", func(t *testing.T) {
+		f := setup(t)
+		it := item(f, "relocated", &addedAt, false)
+		if res := poll(t, f, it); res.Imported != 1 {
+			t.Fatalf("first poll = %+v; want imported while seeding", res)
+		}
+		moved := filepath.Join(f.dlDir, "relocated-elsewhere")
+		if err := os.Rename(it.OutputPath, moved); err != nil {
+			t.Fatal(err)
+		}
+		it.OutputPath, it.CanBeRemoved = moved, true
+		poll(t, f, it)
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("download removed from a folder the import never checked: %v", removed)
+		}
+		assertKeptWarning(t, f.svc)
 	})
 
 	t.Run("video added to the download before removal", func(t *testing.T) {

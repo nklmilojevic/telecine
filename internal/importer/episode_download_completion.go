@@ -89,9 +89,9 @@ func (imp *Importer) CompleteEpisodeDownload(ctx context.Context, key EpisodeDow
 
 // ProveEpisodeDownloadRemovable is the live check before client data is
 // deleted. A completed record is not enough: the installed videos must still
-// verify, no cleanup may be pending, and the download may not hold a video
-// the import never saw.
-func (imp *Importer) ProveEpisodeDownloadRemovable(ctx context.Context, key EpisodeDownloadKey, seriesDir string) error {
+// verify, no cleanup may be pending, the client must still report the folder
+// that was imported, and that folder may not hold a video the import never saw.
+func (imp *Importer) ProveEpisodeDownloadRemovable(ctx context.Context, key EpisodeDownloadKey, seriesDir, source string) error {
 	unlock, err := LockSeries(ctx, imp.store, key.SeriesID)
 	if err != nil {
 		return err
@@ -107,6 +107,9 @@ func (imp *Importer) ProveEpisodeDownloadRemovable(ctx context.Context, key Epis
 	}
 	if err := imp.proveEpisodeImport(ctx, attempt, plan, key, seriesDir); err != nil {
 		return err
+	}
+	if filepath.Clean(source) != plan.SourceRoot {
+		return fmt.Errorf("%w: the client now reports %q, not the imported %q", ErrEpisodeDownloadUnproven, source, plan.SourceRoot)
 	}
 	current, err := sourceVideoInventory(plan.SourceRoot)
 	if err != nil {
