@@ -4,6 +4,7 @@
 package crashtest
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
@@ -21,6 +23,10 @@ const (
 	StepLink   StepKind = "link"
 	StepRename StepKind = "rename"
 	StepRemove StepKind = "remove"
+	// StepMkdir and StepCreate are a directory or a file about to be created
+	// through the file journal.
+	StepMkdir  StepKind = "mkdir"
+	StepCreate StepKind = "create"
 	// StepCommit is a database transaction about to commit.
 	StepCommit StepKind = "commit"
 	// StepClientRemove is a download about to be removed from its client.
@@ -159,6 +165,75 @@ func (c *Crasher) TransferHooks(inner importer.TransferHooks) importer.TransferH
 			return renameNoReplace(oldpath, newpath)
 		},
 	}
+}
+
+// FS wraps inner so that every change the file journal makes to the
+// namespace is an abort point before it happens.
+func (c *Crasher) FS(inner fsjournal.FS) fsjournal.FS { return crashFS{FS: inner, c: c} }
+
+type crashFS struct {
+	fsjournal.FS
+	c *Crasher
+}
+
+func (f crashFS) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	d, err := f.FS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	return crashDir{Dir: d, c: f.c}, nil
+}
+
+type crashDir struct {
+	fsjournal.Dir
+	c *Crasher
+}
+
+func (d crashDir) path(name string) string { return d.c.rel(filepath.Join(d.Name(), name)) }
+
+func innerDir(dir fsjournal.Dir) fsjournal.Dir {
+	if c, ok := dir.(crashDir); ok {
+		return c.Dir
+	}
+	return dir
+}
+
+func (d crashDir) OpenDir(name string) (fsjournal.Dir, error) {
+	next, err := d.Dir.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return crashDir{Dir: next, c: d.c}, nil
+}
+
+func (d crashDir) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
+	d.c.Step(StepCreate, d.path(name))
+	return d.Dir.CreateExcl(name, perm)
+}
+
+func (d crashDir) Mkdir(name string, perm fs.FileMode) error {
+	d.c.Step(StepMkdir, d.path(name))
+	return d.Dir.Mkdir(name, perm)
+}
+
+func (d crashDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	d.c.Step(StepLink, d.path(oldName)+" -> "+crashDir{Dir: newDir, c: d.c}.path(newName))
+	return d.Dir.Link(oldName, innerDir(newDir), newName)
+}
+
+func (d crashDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
+	d.c.Step(StepRename, d.path(oldName)+" -> "+crashDir{Dir: newDir, c: d.c}.path(newName)+" (no replace)")
+	return d.Dir.RenameNoReplace(oldName, innerDir(newDir), newName)
+}
+
+func (d crashDir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	d.c.Step(StepRename, d.path(oldName)+" -> "+crashDir{Dir: newDir, c: d.c}.path(newName))
+	return d.Dir.Rename(oldName, innerDir(newDir), newName)
+}
+
+func (d crashDir) Remove(name string) error {
+	d.c.Step(StepRemove, d.path(name))
+	return d.Dir.Remove(name)
 }
 
 // CommitHook is installed with store.SetCommitHook. The step detail names

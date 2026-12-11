@@ -21,6 +21,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
 var (
@@ -42,7 +43,11 @@ type Config struct {
 	NamingConfig        organizer.NamingConfig
 	CustomFormats       []domain.CustomFormat
 	Clock               func() time.Time
-	TransferHooks       TransferHooks
+	// FS is the filesystem movie imports run on through the file journal;
+	// nil is the real one.
+	FS fsjournal.FS
+	// TransferHooks intercept the file calls of TV imports.
+	TransferHooks TransferHooks
 }
 
 // DefaultConfig returns production defaults for Importer.
@@ -83,6 +88,9 @@ type ImportResult struct {
 	AlreadyImported bool
 	Transfer        TransferResult
 	TrackedDownload *domain.TrackedDownload
+	// Kept lists files the journal kept because removing or restoring them
+	// was not proven safe.
+	Kept []fsjournal.Problem
 }
 
 // RescanResult captures changes applied by RescanMovie.
@@ -136,10 +144,10 @@ type StartupRecovery struct {
 }
 
 // RecoverAtStartup is the single recovery step serving runs before the
-// scheduler starts: it converts cleanup that movie imports left outside the
-// file journal, finishes interrupted journal groups, and removes stale temp
-// files from the data directory and every root folder. An error means the
-// journal could not be recovered and serving must not start.
+// scheduler starts: it converts cleanup that movie imports left before they
+// ran on the file journal, finishes interrupted journal groups, and removes
+// stale temp files from the data directory and every root folder. An error
+// means the journal could not be recovered and serving must not start.
 func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (StartupRecovery, error) {
 	var r StartupRecovery
 	roots := []string{dataDir}
@@ -171,16 +179,11 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	return r, err
 }
 
-// CleanupStartupTempFiles removes leftover *.telecine.tmp files from all configured root folders.
-func (imp *Importer) CleanupStartupTempFiles(ctx context.Context) ([]string, error) {
-	roots, err := imp.effectiveRootFolders(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return CleanupStaleTempFiles(ctx, roots)
-}
-
-// ImportDownload validates, probes, transfers, and commits a completed download for a movie.
+// ImportDownload validates, probes and imports a completed download for a
+// movie as one file journal group: the new file is placed, the files it
+// replaces are retired (into the recycle bin when one is set), and a moved
+// source is removed, each removal only after the catalog commit and only
+// once the new file is verified.
 func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*ImportResult, error) {
 	now := imp.cfg.Clock().UTC()
 	td := ensureTrackedDownload(req, now)
@@ -188,122 +191,91 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	if imp.store == nil || imp.prober == nil {
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
 	}
-
-	if req.MovieID > 0 {
-		lock, lockErr := fsjournal.LockMedia(ctx, imp.store, fsjournal.Movie(req.MovieID))
-		if lockErr != nil {
-			imp.failTrackedDownload(td, now, "Import canceled", lockErr.Error())
-			return &ImportResult{TrackedDownload: td}, lockErr
-		}
-		defer lock.Unlock()
+	fail := func(title string, err error) (*ImportResult, error) {
+		imp.failTrackedDownload(td, now, title, err.Error())
+		return &ImportResult{TrackedDownload: td}, err
 	}
+	block := func(title string, err error) (*ImportResult, error) {
+		imp.blockTrackedDownload(td, now, title, err.Error())
+		return &ImportResult{TrackedDownload: td}, err
+	}
+	if req.MovieID <= 0 {
+		return fail("Movie not found", fmt.Errorf("%w: %d", ErrMovieNotFound, req.MovieID))
+	}
+
+	lock, err := fsjournal.LockMedia(ctx, imp.store, fsjournal.Movie(req.MovieID))
+	if err != nil {
+		return fail("Import canceled", err)
+	}
+	defer lock.Unlock()
 
 	movieRow, err := imp.store.ReadQueries().GetMovie(ctx, req.MovieID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			imp.failTrackedDownload(td, now, "Movie not found", fmt.Sprintf("movie %d not found", req.MovieID))
-			return &ImportResult{TrackedDownload: td}, fmt.Errorf("%w: %d", ErrMovieNotFound, req.MovieID)
+			return fail("Movie not found", fmt.Errorf("%w: %d", ErrMovieNotFound, req.MovieID))
 		}
-		imp.failTrackedDownload(td, now, "Database read failed", err.Error())
-		return &ImportResult{TrackedDownload: td}, fmt.Errorf("get movie %d: %w", req.MovieID, err)
+		return fail("Database read failed", fmt.Errorf("get movie %d: %w", req.MovieID, err))
 	}
 	movie := movieFromSQLC(movieRow)
 
-	// Check DownloadID idempotency before modifying disk or state, while retrying any
-	// unfinished post-commit cleanup (recovery backups, replaced files, moved source) so
-	// post-commit cleanup failures remain actionable across retries.
-	if strings.TrimSpace(req.DownloadID) != "" {
-		existingFiles, ferr := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movie.ID)
-		if ferr != nil {
-			imp.failTrackedDownload(td, now, "Database read failed", ferr.Error())
-			return &ImportResult{TrackedDownload: td}, fmt.Errorf("list movie files: %w", ferr)
-		}
-		historyRows, herr := imp.store.ReadQueries().ListHistoryByDownloadID(ctx, req.DownloadID)
-		if herr != nil {
-			imp.failTrackedDownload(td, now, "Database read failed", herr.Error())
-			return &ImportResult{TrackedDownload: td}, fmt.Errorf("list history by download id: %w", herr)
-		}
-		hasOtherClient := historyHasOtherClientOwnership(historyRows, req.DownloadClientID)
-		var matchedHistory *sqlc.History
-		for i := range historyRows {
-			h := &historyRows[i]
-			if h.EventType == string(domain.HistoryEventImported) && h.MovieID.Valid && h.MovieID.Int64 == movie.ID &&
-				historyRowMatchesClient(h.DataJson, req.DownloadClientID, hasOtherClient) {
-				matchedHistory = h
-				break
-			}
-		}
-		if matchedHistory != nil {
-			res := &ImportResult{
-				AlreadyImported: true,
-				TrackedDownload: td,
-			}
-			if len(existingFiles) > 0 {
-				mf, convErr := movieFileFromSQLC(existingFiles[len(existingFiles)-1])
-				if convErr == nil {
-					res.MovieFile = mf
-					res.DestinationPath = mf.Path
-				}
-			}
-			replaced, recycled, cleanupErr := imp.reconcilePostCommitCleanupOnRetry(ctx, req, movie, existingFiles)
-			res.ReplacedFiles = replaced
-			res.RecycledFiles = recycled
-			if cleanupErr != nil {
-				imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", cleanupErr.Error())
-				return res, cleanupErr
-			}
-			if err := transitionToImported(td, now); err != nil {
-				return &ImportResult{TrackedDownload: td}, err
-			}
-			return res, nil
-		}
-	}
-
-	if err := transitionToImporting(td, now); err != nil {
-		return &ImportResult{TrackedDownload: td}, err
-	}
-
 	roots, err := imp.effectiveRootFolders(ctx)
 	if err != nil {
-		imp.failTrackedDownload(td, now, "Root folder lookup failed", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
+		return fail("Root folder lookup failed", err)
 	}
-
 	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(movie, roots)
 	if err != nil {
-		imp.blockTrackedDownload(td, now, "Invalid destination root", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
+		return block("Invalid destination root", err)
 	}
-
 	if hasDotDotSegment(req.SourcePath) {
-		err := fmt.Errorf("%w: '..' segment in source path %q", ErrPathTraversal, req.SourcePath)
-		imp.blockTrackedDownload(td, now, "Path traversal rejected", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
+		return block("Path traversal rejected", fmt.Errorf("%w: '..' segment in source path %q", ErrPathTraversal, req.SourcePath))
 	}
-
 	mappedSource := req.SourcePath
 	if !req.SourcePathIsLocal {
 		mappings, err := imp.effectiveMappings(ctx)
 		if err != nil {
-			imp.failTrackedDownload(td, now, "Path mapping lookup failed", err.Error())
-			return &ImportResult{TrackedDownload: td}, err
+			return fail("Path mapping lookup failed", err)
 		}
 		mappedSource = ApplyRemotePathMappings(req.Host, req.SourcePath, mappings)
 	}
-
 	allowedDirs := req.AllowedDownloadDirs
 	if len(allowedDirs) == 0 {
 		allowedDirs = imp.cfg.AllowedDownloadDirs
 	}
 	resolvedSource, matchedDownloadDir, err := EnsureContainedInAny(allowedDirs, mappedSource)
 	if err != nil {
-		imp.blockTrackedDownload(td, now, "Source path outside allowed download directories", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
+		return block("Source path outside allowed download directories", err)
 	}
 
-	// Clean leftover temp files in destination movie directory before attempting import.
-	if _, err := CleanupStaleTempFiles(ctx, []string{movieDir}); err != nil {
-		imp.failTrackedDownload(td, now, "Cleanup stale temp files failed", err.Error())
+	j := imp.journal(roots, allowedDirs, []string{matchedDownloadDir})
+	settled, err := j.Settle(ctx, lock)
+	if err != nil {
+		return block("Unfinished file operations", err)
+	}
+
+	// A download is already imported when a committed group placed its
+	// source as it is now, or placed and then removed it.
+	if done, err := imp.importedFrom(ctx, movie.ID, resolvedSource); err != nil {
+		return fail("Database read failed", err)
+	} else if done != nil {
+		res := &ImportResult{
+			AlreadyImported: true,
+			Transfer:        TransferResult{ModeUsed: imp.selectTransferMode(req), AlreadyPresent: true},
+			TrackedDownload: td,
+			Kept:            settled.Problems,
+		}
+		if mf, ok, err := imp.currentMovieFile(ctx, movie.ID, done.Dst); err != nil {
+			return fail("Database read failed", err)
+		} else if ok {
+			res.MovieFile = mf
+			res.DestinationPath = mf.Path
+		}
+		if err := transitionToImported(td, now); err != nil {
+			return &ImportResult{TrackedDownload: td}, err
+		}
+		return res, nil
+	}
+
+	if err := transitionToImporting(td, now); err != nil {
 		return &ImportResult{TrackedDownload: td}, err
 	}
 
@@ -318,25 +290,12 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		now,
 	)
 	if err != nil {
-		if strings.TrimSpace(req.DownloadID) == "" && (errors.Is(err, ErrSourceNotFound) || errors.Is(err, ErrNoVideoFiles) || errors.Is(err, ErrSampleOnly)) {
-			if manualRes, manualErr, handled := imp.tryReconcileManualMovieCleanup(ctx, req, movie, movieDir, matchedRoot, allowedDirs, resolvedSource, "", td, now); handled {
-				return manualRes, manualErr
-			}
-		}
 		if errors.Is(err, ErrDownloadNotReady) || errors.Is(err, ErrNoVideoFiles) || errors.Is(err, ErrSampleOnly) || errors.Is(err, ErrPathTraversal) || errors.Is(err, ErrPathOutsideAllowedRoot) {
-			imp.blockTrackedDownload(td, now, "Import blocked", err.Error())
-		} else {
-			imp.failTrackedDownload(td, now, "Scan download failed", err.Error())
+			return block("Import blocked", err)
 		}
-		return &ImportResult{TrackedDownload: td}, err
+		return fail("Scan download failed", err)
 	}
 	primary := candidates[0]
-
-	if strings.TrimSpace(req.DownloadID) == "" {
-		if manualRes, manualErr, handled := imp.tryReconcileManualMovieCleanup(ctx, req, movie, movieDir, matchedRoot, allowedDirs, resolvedSource, primary.Path, td, now); handled {
-			return manualRes, manualErr
-		}
-	}
 
 	movieForBuild := movie
 	movieForBuild.Path = movieDir
@@ -350,419 +309,213 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		}
 	}
 
-	ext := filepath.Ext(primary.Path)
-	rawDestPath := imp.builder.BuildFilePath(movieForBuild, newMovieFile, ext, matchedCFs)
+	rawDestPath := imp.builder.BuildFilePath(movieForBuild, newMovieFile, filepath.Ext(primary.Path), matchedCFs)
 	if strings.TrimSpace(rawDestPath) == "" || hasDotDotSegment(rawDestPath) {
-		err := fmt.Errorf("%w: invalid organized destination path %q", ErrPathTraversal, rawDestPath)
-		imp.blockTrackedDownload(td, now, "Invalid destination path", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
+		return block("Invalid destination path", fmt.Errorf("%w: invalid organized destination path %q", ErrPathTraversal, rawDestPath))
 	}
-
-	// Validate parent containment and reject a symlink at the destination leaf before creating
-	// directories or following the leaf symlink during recovery or promotion.
-	if _, cerr := ensureContainedNonSymlinkLeaf(matchedRoot, rawDestPath); cerr != nil {
-		imp.blockTrackedDownload(td, now, "Destination path escapes root folder", cerr.Error())
-		return &ImportResult{TrackedDownload: td}, cerr
-	}
-	if _, statErr := os.Lstat(movieDir); statErr == nil {
-		if _, cerr := ensureContainedNonSymlinkLeaf(movieDir, rawDestPath); cerr != nil {
-			imp.blockTrackedDownload(td, now, "Destination path escapes movie folder", cerr.Error())
-			return &ImportResult{TrackedDownload: td}, cerr
-		}
-	}
-
-	if err := os.MkdirAll(filepath.Dir(rawDestPath), 0o750); err != nil {
-		imp.failTrackedDownload(td, now, "Create destination directory failed", err.Error())
-		return &ImportResult{TrackedDownload: td}, fmt.Errorf("create destination directory: %w", err)
-	}
-
 	destPath, err := ensureContainedNonSymlinkLeaf(matchedRoot, rawDestPath)
 	if err != nil {
-		imp.blockTrackedDownload(td, now, "Destination path escapes root folder", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
+		return block("Destination path escapes root folder", err)
 	}
-	if _, cerr := ensureContainedNonSymlinkLeaf(movieDir, rawDestPath); cerr != nil {
-		imp.blockTrackedDownload(td, now, "Destination path escapes movie folder", cerr.Error())
-		return &ImportResult{TrackedDownload: td}, cerr
+	if _, err := os.Lstat(movieDir); err == nil {
+		if _, err := ensureContainedNonSymlinkLeaf(movieDir, destPath); err != nil {
+			return block("Destination path escapes movie folder", err)
+		}
 	}
-
 	relPath, err := filepath.Rel(movieDir, destPath)
 	if err != nil {
-		imp.failTrackedDownload(td, now, "Compute relative path failed", err.Error())
-		return &ImportResult{TrackedDownload: td}, fmt.Errorf("relative path: %w", err)
+		return fail("Compute relative path failed", fmt.Errorf("relative path: %w", err))
 	}
 	newMovieFile.Path = destPath
 	newMovieFile.RelativePath = filepath.ToSlash(relPath)
 
 	existingRows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movie.ID)
 	if err != nil {
-		imp.failTrackedDownload(td, now, "Database read failed", err.Error())
-		return &ImportResult{TrackedDownload: td}, fmt.Errorf("list existing movie files: %w", err)
+		return fail("Database read failed", fmt.Errorf("list existing movie files: %w", err))
 	}
 
-	pendingCleanup, perr := imp.loadPendingCleanup(ctx, moviePendingCleanupKey(movie.ID))
-	if perr != nil {
-		imp.failTrackedDownload(td, now, "Pending cleanup lookup failed", perr.Error())
-		return &ImportResult{TrackedDownload: td}, perr
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		return block("Unfinished file operations", err)
 	}
-
-	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
-	// before checking SameFile or staging a new upgrade.
-	backupScanner := newRecoveryBackupScanner()
-	for _, row := range existingRows {
-		rowPath := storedRowPath(row.Path, row.RelativePath, movieDir)
-		if rowPath == "" {
-			continue
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = g.Close(context.WithoutCancel(ctx))
 		}
-		leafOld, cerr := resolveContainedLeaf(movieDir, rowPath)
-		if cerr != nil {
-			continue
-		}
-		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
-			continue
-		}
-		if _, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot, pendingCleanup); rerr != nil {
-			imp.failTrackedDownload(td, now, "Backup reconciliation failed", rerr.Error())
-			return &ImportResult{TrackedDownload: td}, rerr
-		}
-	}
-
-	// Same-inode idempotency: if dest already shares inode + size with source and DB already has it, converge cleanly.
-	sameInode, sameErr := SameFile(primary.Path, destPath)
-	if sameErr != nil {
-		imp.failTrackedDownload(td, now, "File stat failed", sameErr.Error())
-		return &ImportResult{TrackedDownload: td}, sameErr
-	}
-	if sameInode {
-		for _, row := range existingRows {
-			if filepath.Clean(row.Path) == filepath.Clean(destPath) {
-				mf, convErr := movieFileFromSQLC(row)
-				if convErr != nil {
-					return &ImportResult{TrackedDownload: td}, convErr
-				}
-				if err := transitionToImported(td, now); err != nil {
-					return &ImportResult{TrackedDownload: td}, err
-				}
-				return &ImportResult{
-					MovieFile:       mf,
-					DestinationPath: destPath,
-					AlreadyImported: true,
-					Transfer:        TransferResult{ModeUsed: imp.selectTransferMode(req), AlreadyPresent: true},
-					TrackedDownload: td,
-				}, nil
-			}
-		}
-	}
-
-	if len(existingRows) > 0 && len(pendingCleanup) > 0 {
-		err := fmt.Errorf("retry pending import cleanup before replacing the retained movie %d", movie.ID)
-		imp.blockTrackedDownload(td, now, "Pending import cleanup", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
-	}
+	}()
 
 	mode := imp.selectTransferMode(req)
-	replacedRow, hasSameDest := findMovieRowAtPath(existingRows, movieDir, destPath)
-	sameDestPathAsOld := hasSameDest && !sameInode
-
-	needsSourceIdentity := mode == TransferModeMove || len(existingRows) > 0
-	preTransferSrcID, srcIDErr := captureTransferIdentity(ctx, primary.Path, needsSourceIdentity)
-	if srcIDErr != nil {
-		imp.failTrackedDownload(td, now, "Inspect source file failed", srcIDErr.Error())
-		return &ImportResult{TrackedDownload: td}, fmt.Errorf("inspect source file %q: %w", primary.Path, srcIDErr)
+	placeMode := fsjournal.PlaceLink
+	if mode == TransferModeCopy {
+		placeMode = fsjournal.PlaceCopy
 	}
-
-	var (
-		transferRes  TransferResult
-		stagedTmp    string
-		backupTmp    string
-		placedNew    bool
-		verifiedInfo *domain.MediaInfo
-	)
-
-	renameFn := imp.cfg.TransferHooks.renameFn()
-	if sameDestPathAsOld {
-		// Destination filename collides with an existing file we are upgrading.
-		// Stage to temp, verify, back up old destPath, and promote stagedTmp into place
-		// before committing the DB transaction so disk and DB cannot diverge if disposal fails.
-		stagedTmp = tempPathForDest(destPath)
-		transferModeForStage := mode
-		if transferModeForStage == TransferModeMove {
-			transferModeForStage = TransferModeCopy
+	g.Place(primary.Path, destPath, placeMode)
+	var recycle []fsjournal.OpOption
+	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && len(existingRows) > 0 {
+		// The bin is a configured root; the journal never creates a root.
+		if err := os.MkdirAll(bin, 0o750); err != nil {
+			return fail("Recycle bin unavailable", fmt.Errorf("create recycle bin: %w", err))
 		}
-		transferRes, err = TransferFile(ctx, primary.Path, stagedTmp, transferModeForStage, imp.cfg.TransferHooks)
+		recycle = append(recycle, fsjournal.RecycleTo(bin))
+	}
+	kept := map[string]struct{}{destPath: {}}
+	for _, row := range existingRows {
+		oldPath, err := storedRowPathChecked(row.Path, row.RelativePath, movieDir)
 		if err != nil {
-			imp.failTrackedDownload(td, now, "File transfer failed", err.Error())
-			return &ImportResult{TrackedDownload: td}, err
-		}
-		verifiedInfo, err = imp.prober.Probe(ctx, stagedTmp)
-		if err != nil {
-			_ = os.Remove(stagedTmp)
-			imp.failTrackedDownload(td, now, "Post-transfer verification failed", err.Error())
-			return &ImportResult{TrackedDownload: td}, fmt.Errorf("verify placed file: %w", err)
-		}
-
-		destInfo, statErr := os.Lstat(destPath)
-		if statErr == nil {
-			if destInfo.Mode()&os.ModeSymlink != 0 {
-				_ = os.Remove(stagedTmp)
-				err := fmt.Errorf("%w: refusing to back up symlink destination %q", ErrPathTraversal, destPath)
-				imp.failTrackedDownload(td, now, "Backup replaced file failed", err.Error())
-				return &ImportResult{TrackedDownload: td}, err
-			}
-			if !destInfo.Mode().IsRegular() {
-				_ = os.Remove(stagedTmp)
-				err := fmt.Errorf("refusing to back up non-regular destination %q (mode %s)", destPath, destInfo.Mode())
-				imp.failTrackedDownload(td, now, "Backup replaced file failed", err.Error())
-				return &ImportResult{TrackedDownload: td}, err
-			}
-			existingBackups, berr := findRecoveryBackups(destPath)
-			if berr != nil {
-				_ = os.Remove(stagedTmp)
-				imp.failTrackedDownload(td, now, "Backup replaced file failed", berr.Error())
-				return &ImportResult{TrackedDownload: td}, berr
-			}
-			if len(existingBackups) > 0 {
-				_ = os.Remove(stagedTmp)
-				err := fmt.Errorf("refusing to overwrite existing recovery backup %q for %q", existingBackups[0].path, destPath)
-				imp.failTrackedDownload(td, now, "Backup replaced file failed", err.Error())
-				return &ImportResult{TrackedDownload: td}, err
-			}
-			candBackup := backupPathForDestRow(destPath, replacedRow.ID)
-			if err := renameFn(destPath, candBackup); err != nil {
-				_ = os.Remove(stagedTmp)
-				imp.failTrackedDownload(td, now, "Backup replaced file failed", err.Error())
-				return &ImportResult{TrackedDownload: td}, fmt.Errorf("backup replaced file: %w", err)
-			}
-			backupTmp = candBackup
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			_ = os.Remove(stagedTmp)
-			imp.failTrackedDownload(td, now, "Backup replaced file failed", statErr.Error())
-			return &ImportResult{TrackedDownload: td}, fmt.Errorf("lstat destination %q: %w", destPath, statErr)
-		}
-		if err := renameFn(stagedTmp, destPath); err != nil {
-			promoteErr := fmt.Errorf("promote staged upgrade file %q -> %q: %w", stagedTmp, destPath, err)
-			if backupTmp != "" {
-				if restoreErr := renameFn(backupTmp, destPath); restoreErr != nil {
-					promoteErr = errors.Join(promoteErr, fmt.Errorf("restore backup %q to %q: %w", backupTmp, destPath, restoreErr))
-				}
-			}
-			_ = os.Remove(stagedTmp)
-			imp.failTrackedDownload(td, now, "Promote staged upgrade failed", promoteErr.Error())
-			return &ImportResult{TrackedDownload: td}, promoteErr
-		}
-	} else {
-		transferRes, err = TransferFile(ctx, primary.Path, destPath, mode, imp.cfg.TransferHooks)
-		if err != nil {
-			imp.failTrackedDownload(td, now, "File transfer failed", err.Error())
-			return &ImportResult{TrackedDownload: td}, err
-		}
-		placedNew = !transferRes.AlreadyPresent
-
-		verifiedInfo, err = imp.prober.Probe(ctx, destPath)
-		if err != nil {
-			if placedNew {
-				imp.rollbackPlacedFile(destPath, primary.Path, transferRes)
-			}
-			imp.failTrackedDownload(td, now, "Post-transfer verification failed", err.Error())
-			return &ImportResult{TrackedDownload: td}, fmt.Errorf("verify placed file: %w", err)
-		}
-	}
-	newMovieFile.MediaInfo = verifiedInfo
-
-	needsSourceCleanup := mode == TransferModeMove && (sameDestPathAsOld || transferRes.FallbackCopied)
-	var pendingActions []pendingCleanupAction
-	var replacedActions []pendingCleanupAction
-	var replacedPrepErr error
-	var sourceAction pendingCleanupAction
-	hasSourceAction := false
-	var backupAction pendingCleanupAction
-	hasBackupAction := false
-	var sourceIdentity *fileIdentity
-	if needsSourceIdentity {
-		sourceIdentity = &preTransferSrcID
-	}
-	var destID fileIdentity
-	if needsSourceCleanup {
-		sourceAction = newPendingCleanupAction(pendingCleanupKindSource, req.DownloadID, req.DownloadClientID, nil, primary.Path, destPath, preTransferSrcID)
-		sourceAction.KeepIdentity = &destID
-		sourceAction.SourcePath = filepath.Clean(primary.Path)
-		sourceAction.SourceIdentity = sourceIdentity
-		pendingActions = append(pendingActions, sourceAction)
-		hasSourceAction = true
-	}
-	if backupTmp != "" {
-		bakID, berr := captureFileIdentity(ctx, backupTmp)
-		if berr != nil {
-			if !errors.Is(berr, os.ErrNotExist) {
-				replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("inspect backup file %q: %w", backupTmp, berr))
-			}
-		} else {
-			backupAction = newPendingCleanupAction(pendingCleanupKindReplaced, req.DownloadID, req.DownloadClientID, nil, backupTmp, destPath, bakID)
-			backupAction.KeepIdentity = &destID
-			backupAction.SourcePath = filepath.Clean(primary.Path)
-			backupAction.SourceIdentity = sourceIdentity
-			pendingActions = append(pendingActions, backupAction)
-			hasBackupAction = true
-		}
-	}
-	destClean := filepath.Clean(destPath)
-	for _, oldRow := range existingRows {
-		oldPath, perr := storedRowPathChecked(oldRow.Path, oldRow.RelativePath, movieDir)
-		if perr != nil {
-			replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("refusing to remove old file outside movie folder: %w", perr))
-			continue
+			return block("Prepare replaced file cleanup blocked", fmt.Errorf("refusing to remove old file outside movie folder: %w", err))
 		}
 		if oldPath == "" {
 			continue
 		}
-		leafOld, cerr := ensureContainedNonSymlinkLeaf(movieDir, oldPath)
-		if cerr != nil {
-			replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("refusing to remove old file outside movie folder: %w", cerr))
-			continue
+		leafOld, err := ensureContainedNonSymlinkLeaf(movieDir, oldPath)
+		if err == nil {
+			_, err = ensureContainedNonSymlinkLeaf(matchedRoot, leafOld)
 		}
-		if _, cerr := ensureContainedNonSymlinkLeaf(matchedRoot, leafOld); cerr != nil {
-			replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("refusing to remove old file outside root folder: %w", cerr))
-			continue
+		if err != nil {
+			return block("Prepare replaced file cleanup blocked", fmt.Errorf("refusing to remove old file outside movie folder: %w", err))
 		}
-		if filepath.Clean(leafOld) == destClean {
-			continue
-		}
-		oldID, oerr := captureFileIdentity(ctx, leafOld)
-		if errors.Is(oerr, os.ErrNotExist) {
-			continue
-		}
-		if oerr != nil {
-			replacedPrepErr = errors.Join(replacedPrepErr, fmt.Errorf("inspect replaced file %q: %w", leafOld, oerr))
-			continue
-		}
-		act := newPendingCleanupAction(pendingCleanupKindReplaced, req.DownloadID, req.DownloadClientID, nil, leafOld, destPath, oldID)
-		act.KeepIdentity = &destID
-		act.SourcePath = filepath.Clean(primary.Path)
-		act.SourceIdentity = sourceIdentity
-		pendingActions = append(pendingActions, act)
-		replacedActions = append(replacedActions, act)
-	}
-	if replacedPrepErr != nil {
-		if sameDestPathAsOld {
-			if restoreErr := imp.rollbackSamePathUpgrade(destPath, backupTmp); restoreErr != nil {
-				replacedPrepErr = errors.Join(replacedPrepErr, restoreErr)
+		if leafOld != destPath {
+			if _, err := os.Lstat(leafOld); errors.Is(err, fs.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return fail("Prepare replaced file cleanup failed", fmt.Errorf("inspect replaced file %q: %w", leafOld, err))
 			}
-		} else if placedNew {
-			imp.rollbackPlacedFile(destPath, primary.Path, transferRes)
 		}
-		if errors.Is(replacedPrepErr, ErrPathTraversal) || errors.Is(replacedPrepErr, ErrPathOutsideAllowedRoot) {
-			imp.blockTrackedDownload(td, now, "Prepare replaced file cleanup blocked", replacedPrepErr.Error())
-		} else {
-			imp.failTrackedDownload(td, now, "Prepare replaced file cleanup failed", replacedPrepErr.Error())
+		g.Retire(leafOld, destPath, recycle...)
+		if len(recycle) == 0 && !hasCommittedSameDirStem(leafOld, kept, destPath) {
+			for _, sub := range subtitle.ScanVideoSubtitles(leafOld, nil, subtitle.Settings{}) {
+				if !sub.Embedded && sub.Path != "" {
+					g.Remove(sub.Path)
+				}
+			}
 		}
-		return &ImportResult{TrackedDownload: td}, replacedPrepErr
+	}
+	if mode == TransferModeMove {
+		g.RemoveSource(primary.Path, destPath)
 	}
 
-	destID, destIDErr := captureTransferIdentity(ctx, destPath, len(pendingActions) > 0)
-	if destIDErr == nil && needsSourceCleanup {
-		destIDErr = verifyMoveCopyContents(preTransferSrcID, destID, destPath)
+	if err := g.Intend(ctx); err != nil {
+		return fail("File transfer failed", err)
 	}
-	if destIDErr != nil {
-		if sameDestPathAsOld {
-			if restoreErr := imp.rollbackSamePathUpgrade(destPath, backupTmp); restoreErr != nil {
-				destIDErr = errors.Join(destIDErr, restoreErr)
-			}
-		} else if placedNew {
-			imp.rollbackPlacedFile(destPath, primary.Path, transferRes)
-		}
-		imp.failTrackedDownload(td, now, "Inspect destination file failed", destIDErr.Error())
-		return &ImportResult{TrackedDownload: td}, fmt.Errorf("inspect destination file %q: %w", destPath, destIDErr)
+	if err := g.Apply(ctx); err != nil {
+		return fail("File transfer failed", err)
 	}
-
-	createdFile, err := imp.commitImportTx(ctx, movie, newMovieFile, existingRows, req, primary.Path, destPath, pendingActions, now)
+	verifiedInfo, err := imp.prober.Probe(ctx, destPath)
 	if err != nil {
-		if sameDestPathAsOld {
-			if restoreErr := imp.rollbackSamePathUpgrade(destPath, backupTmp); restoreErr != nil {
-				err = errors.Join(err, restoreErr)
+		return fail("Post-transfer verification failed", fmt.Errorf("verify placed file: %w", err))
+	}
+	newMovieFile.MediaInfo = verifiedInfo
+	transfer := TransferResult{ModeUsed: mode}
+	for _, p := range g.Placed() {
+		if p.Kind == fsjournal.KindPlace && p.Identity.SysID != "" {
+			if info, err := os.Lstat(primary.Path); err == nil && !p.Identity.Describes(info) {
+				transfer.FallbackCopied = placeMode == fsjournal.PlaceLink
+				transfer.ModeUsed = TransferModeCopy
 			}
-		} else if placedNew {
-			imp.rollbackPlacedFile(destPath, primary.Path, transferRes)
-		}
-		imp.failTrackedDownload(td, now, "Database commit failed", err.Error())
-		return &ImportResult{TrackedDownload: td}, err
-	}
-
-	retireIDs := make(map[string]struct{}, len(pendingActions))
-	committedClean := map[string]struct{}{destClean: {}}
-	var sourceCleanupErr error
-	if hasSourceAction {
-		retire, _, _, aerr := imp.executePendingCleanupAction(ctx, sourceAction, movieDir, matchedRoot, allowedDirs, committedClean)
-		if aerr != nil {
-			sourceCleanupErr = aerr
-		}
-		if retire {
-			retireIDs[sourceAction.ID] = struct{}{}
 		}
 	}
 
-	var replacedFiles []string
-	var recycledFiles []string
-	var rerr error
-	for _, act := range replacedActions {
-		retire, removedPath, recycledPath, aerr := imp.executePendingCleanupAction(ctx, act, movieDir, matchedRoot, allowedDirs, committedClean)
-		if aerr != nil {
-			rerr = errors.Join(rerr, aerr)
+	var created domain.MovieFile
+	commit, err := imp.movieImportCommit(ctx, movie, newMovieFile, existingRows, req, primary.Path, destPath, now, &created)
+	if err != nil {
+		return fail("Database commit failed", err)
+	}
+	if err := g.Commit(ctx, commit); err != nil {
+		return fail("Database commit failed", err)
+	}
+	committed = true
+
+	report, finishErr := g.Finish(ctx)
+	res := &ImportResult{
+		MovieFile:       created,
+		DestinationPath: destPath,
+		Transfer:        transfer,
+		TrackedDownload: td,
+		Kept:            append(settled.Problems, report.Problems...),
+	}
+	for _, r := range g.Removed() {
+		if r.Kind != fsjournal.KindRetire {
+			continue
 		}
-		if removedPath != "" {
-			replacedFiles = append(replacedFiles, removedPath)
-		}
-		if recycledPath != "" {
-			recycledFiles = append(recycledFiles, recycledPath)
-		}
-		if retire {
-			retireIDs[act.ID] = struct{}{}
+		res.ReplacedFiles = append(res.ReplacedFiles, r.Path)
+		if r.RecycledTo != "" {
+			res.RecycledFiles = append(res.RecycledFiles, r.RecycledTo)
 		}
 	}
-
-	var backupErr error
-	if hasBackupAction {
-		retire, removedPath, recycledPath, berr := imp.executePendingCleanupAction(ctx, backupAction, movieDir, matchedRoot, allowedDirs, committedClean)
-		backupErr = berr
-		if retire {
-			retireIDs[backupAction.ID] = struct{}{}
-		}
-		if recycledPath != "" {
-			recycledFiles = append(recycledFiles, recycledPath)
-		}
-		if removedPath != "" {
-			replacedFiles = append(replacedFiles, destPath)
-		}
+	if finishErr != nil {
+		// The import committed; its unfinished removals are retried by the
+		// next import or rescan of this movie and at startup.
+		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", finishErr.Error())
+		return res, finishErr
 	}
-
-	retireErr := imp.updatePendingCleanup(ctx, moviePendingCleanupKey(movie.ID), retireIDs, nil, now)
-
-	if cleanupErr := errors.Join(rerr, backupErr, sourceCleanupErr, retireErr); cleanupErr != nil {
-		// DB transaction already committed and destPath already holds the promoted file;
-		// block the tracked download with an actionable error without deleting destPath so
-		// retries re-attempt pending cleanup until it succeeds.
-		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", cleanupErr.Error())
-		return &ImportResult{
-			MovieFile:       createdFile,
-			DestinationPath: destPath,
-			ReplacedFiles:   replacedFiles,
-			RecycledFiles:   recycledFiles,
-			Transfer:        transferRes,
-			TrackedDownload: td,
-		}, cleanupErr
+	for _, p := range res.Kept {
+		td.Warn("File kept", p.String())
 	}
-
 	if err := transitionToImported(td, now); err != nil {
 		return &ImportResult{TrackedDownload: td}, err
 	}
+	return res, nil
+}
 
-	return &ImportResult{
-		MovieFile:       createdFile,
-		DestinationPath: destPath,
-		ReplacedFiles:   replacedFiles,
-		RecycledFiles:   recycledFiles,
-		Transfer:        transferRes,
-		TrackedDownload: td,
-	}, nil
+// importedFrom returns the committed place of this movie whose source is
+// source or a file below it and is still the file that was placed, or was
+// removed by the same import.
+func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source string) (*fsjournal.ImportedSource, error) {
+	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil {
+		return nil, fmt.Errorf("list committed imports: %w", err)
+	}
+	source = filepath.Clean(source)
+	for i := len(placed) - 1; i >= 0; i-- {
+		p := placed[i]
+		if p.Src != source && !isWithinDir(source, p.Src) {
+			continue
+		}
+		info, err := os.Lstat(p.Src)
+		switch {
+		case err == nil && p.SrcID.Describes(info):
+			return &p, nil
+		case errors.Is(err, fs.ErrNotExist) && p.Removed:
+			return &p, nil
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			return nil, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
+		}
+	}
+	return nil, nil
+}
+
+// currentMovieFile returns the movie's file at path, or else its newest file.
+func (imp *Importer) currentMovieFile(ctx context.Context, movieID int64, path string) (domain.MovieFile, bool, error) {
+	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil || len(rows) == 0 {
+		return domain.MovieFile{}, false, err
+	}
+	row := rows[len(rows)-1]
+	for _, r := range rows {
+		if filepath.Clean(r.Path) == filepath.Clean(path) {
+			row = r
+		}
+	}
+	mf, err := movieFileFromSQLC(row)
+	return mf, err == nil, err
+}
+
+// journal returns a file journal over the importer's filesystem that may
+// change files under roots and the recycle bin.
+func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
+	fsys := imp.cfg.FS
+	if fsys == nil {
+		fsys = fsjournal.OS{}
+	}
+	var all []string
+	for _, r := range roots {
+		all = append(all, r...)
+	}
+	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" {
+		all = append(all, bin)
+	}
+	return fsjournal.New(imp.store, fsys, fsjournal.WithRoots(all...), fsjournal.WithClock(imp.cfg.Clock))
 }
 
 // RescanMovie reconciles a movie's directory on disk with SQLite movie_files,
@@ -771,13 +524,14 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if imp.store == nil || imp.prober == nil {
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
 	}
-	if movieID > 0 {
-		lock, lockErr := fsjournal.LockMedia(ctx, imp.store, fsjournal.Movie(movieID))
-		if lockErr != nil {
-			return nil, lockErr
-		}
-		defer lock.Unlock()
+	if movieID <= 0 {
+		return nil, fmt.Errorf("%w: %d", ErrMovieNotFound, movieID)
 	}
+	lock, err := fsjournal.LockMedia(ctx, imp.store, fsjournal.Movie(movieID))
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Unlock()
 	now := imp.cfg.Clock().UTC()
 
 	movieRow, err := imp.store.ReadQueries().GetMovie(ctx, movieID)
@@ -793,7 +547,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if err != nil {
 		return nil, err
 	}
-	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(movie, roots)
+	movieDir, _, err := imp.resolveMovieDestinationDir(movie, roots)
 	if err != nil {
 		return nil, err
 	}
@@ -803,29 +557,10 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 		return nil, fmt.Errorf("list movie files: %w", err)
 	}
 
-	pendingCleanup, err := imp.loadPendingCleanup(ctx, moviePendingCleanupKey(movieID))
-	if err != nil {
+	// Finish any interrupted import first, so no half-applied group is
+	// mistaken for library content.
+	if _, err := imp.journal(roots).Settle(ctx, lock); err != nil {
 		return nil, err
-	}
-
-	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
-	// before taking the disk snapshot or mutating committed DB metadata.
-	backupScanner := newRecoveryBackupScanner()
-	for _, row := range existingRows {
-		rowPath := storedRowPath(row.Path, row.RelativePath, movieDir)
-		if rowPath == "" {
-			continue
-		}
-		leafOld, cerr := resolveContainedLeaf(movieDir, rowPath)
-		if cerr != nil {
-			continue
-		}
-		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
-			continue
-		}
-		if _, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot, pendingCleanup); rerr != nil {
-			return nil, rerr
-		}
 	}
 
 	diskFiles := make(map[string]os.FileInfo)
@@ -842,9 +577,12 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 				return cerr
 			}
 			if d.IsDir() {
+				if fsjournal.IsHoldDir(d.Name()) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
-			if strings.HasSuffix(d.Name(), TempFileSuffix) || strings.HasSuffix(d.Name(), BackupFileSuffix) || !IsVideoFile(resolved) {
+			if strings.HasSuffix(d.Name(), fsjournal.TempFileSuffix) || !IsVideoFile(resolved) {
 				return nil
 			}
 			info, serr := os.Stat(resolved)
@@ -911,13 +649,6 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 
 	for diskPath, info := range diskFiles {
 		if seenDisk[diskPath] {
-			continue
-		}
-		pending, err := isPendingDisposalForPath(ctx, pendingCleanup, diskPath)
-		if err != nil {
-			return nil, fmt.Errorf("verify pending movie disposal %q: %w", diskPath, err)
-		}
-		if pending {
 			continue
 		}
 		mi, perr := imp.prober.Probe(ctx, diskPath)
@@ -1169,7 +900,10 @@ func parseMetadataForFile(movieID int64, diskPath, relPath string, size int64, m
 	}
 }
 
-func (imp *Importer) commitImportTx(
+// movieImportCommit returns the catalog writes of an import, which the
+// journal runs in its commit transaction: the new movie_files row replaces
+// every existing one, and an imported history event is recorded.
+func (imp *Importer) movieImportCommit(
 	ctx context.Context,
 	movie domain.Movie,
 	newFile domain.MovieFile,
@@ -1177,18 +911,13 @@ func (imp *Importer) commitImportTx(
 	req ImportRequest,
 	sourceFilePath string,
 	destPath string,
-	pendingActions []pendingCleanupAction,
 	now time.Time,
-) (domain.MovieFile, error) {
-	var created domain.MovieFile
-
+	created *domain.MovieFile,
+) (func(q *sqlc.Queries) error, error) {
 	createParams, err := createMovieFileParams(newFile)
 	if err != nil {
-		return domain.MovieFile{}, err
+		return nil, err
 	}
-
-	qualJSON := createParams.QualityJson
-	langsJSON := createParams.LanguagesJson
 	sourceTitle := strings.TrimSpace(req.Title)
 	if sourceTitle == "" {
 		sourceTitle = newFile.SceneName
@@ -1202,324 +931,37 @@ func (imp *Importer) commitImportTx(
 	}
 	dataBytes, err := json.Marshal(dataMap)
 	if err != nil {
-		return domain.MovieFile{}, fmt.Errorf("marshal history data: %w", err)
+		return nil, fmt.Errorf("marshal history data: %w", err)
 	}
-
-	// The journaled cleanup actions authorize disposing of the old file and
-	// the moved source, so they must survive a crash before either happens.
-	withTx := imp.store.WithTx
-	if len(pendingActions) > 0 {
-		withTx = imp.store.WithDurableTx
-	}
-	err = withTx(ctx, func(q *sqlc.Queries) error {
-		row, cerr := q.CreateMovieFile(ctx, createParams)
-		if cerr != nil {
-			return fmt.Errorf("insert movie_files row: %w", cerr)
+	return func(q *sqlc.Queries) error {
+		row, err := q.CreateMovieFile(ctx, createParams)
+		if err != nil {
+			return fmt.Errorf("insert movie_files row: %w", err)
 		}
 		for _, oldRow := range existingRows {
-			if derr := q.DeleteMovieFile(ctx, oldRow.ID); derr != nil {
-				return fmt.Errorf("delete superseded movie_files row %d: %w", oldRow.ID, derr)
+			if err := q.DeleteMovieFile(ctx, oldRow.ID); err != nil {
+				return fmt.Errorf("delete superseded movie_files row %d: %w", oldRow.ID, err)
 			}
 		}
-		_, herr := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
+		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
 			MovieID:       sql.NullInt64{Int64: movie.ID, Valid: true},
 			SourceTitle:   sourceTitle,
-			QualityJson:   qualJSON,
-			LanguagesJson: langsJSON,
+			QualityJson:   createParams.QualityJson,
+			LanguagesJson: createParams.LanguagesJson,
 			EventType:     string(domain.HistoryEventImported),
 			DownloadID:    req.DownloadID,
 			DataJson:      string(dataBytes),
 			Date:          now.UTC().Format(time.RFC3339Nano),
-		})
-		if herr != nil {
-			return fmt.Errorf("insert imported history event: %w", herr)
+		}); err != nil {
+			return fmt.Errorf("insert imported history event: %w", err)
 		}
-		if err := appendPendingCleanupTx(ctx, q, moviePendingCleanupKey(movie.ID), pendingActions, now); err != nil {
+		mf, err := movieFileFromSQLC(row)
+		if err != nil {
 			return err
 		}
-
-		mf, convErr := movieFileFromSQLC(row)
-		if convErr != nil {
-			return convErr
-		}
-		created = mf
+		*created = mf
 		return nil
-	})
-	if err != nil {
-		return domain.MovieFile{}, err
-	}
-	return created, nil
-}
-
-func (imp *Importer) reconcilePostCommitCleanupOnRetry(
-	ctx context.Context,
-	req ImportRequest,
-	movie domain.Movie,
-	existingFiles []sqlc.MovieFile,
-) (replaced []string, recycled []string, err error) {
-	allPending, perr := imp.loadPendingCleanup(ctx, moviePendingCleanupKey(movie.ID))
-	if perr != nil {
-		return nil, nil, perr
-	}
-	var pendingForDownload []pendingCleanupAction
-	for _, act := range allPending {
-		if act.matchesDownload(req.DownloadID, req.DownloadClientID) {
-			pendingForDownload = append(pendingForDownload, act)
-		}
-	}
-
-	roots, rootErr := imp.effectiveRootFolders(ctx)
-	var movieDir, matchedRoot string
-	var dirErr error
-	if rootErr == nil {
-		movieDir, matchedRoot, dirErr = imp.resolveMovieDestinationDir(movie, roots)
-	} else {
-		dirErr = rootErr
-	}
-
-	if dirErr != nil {
-		if len(existingFiles) > 0 || len(pendingForDownload) > 0 {
-			return nil, nil, dirErr
-		}
-		return nil, nil, nil
-	}
-
-	allowedDirs := req.AllowedDownloadDirs
-	if len(allowedDirs) == 0 {
-		allowedDirs = imp.cfg.AllowedDownloadDirs
-	}
-
-	return imp.reconcileMoviePendingActions(ctx, movie.ID, movieDir, matchedRoot, allowedDirs, existingFiles, pendingForDownload, allPending)
-}
-
-func (imp *Importer) reconcileMoviePendingActions(
-	ctx context.Context,
-	movieID int64,
-	movieDir string,
-	matchedRoot string,
-	allowedDirs []string,
-	existingFiles []sqlc.MovieFile,
-	actions []pendingCleanupAction,
-	allPending []pendingCleanupAction,
-) (replaced []string, recycled []string, err error) {
-	var errs []error
-
-	committedCleanPaths := make(map[string]struct{}, len(existingFiles))
-	backupScanner := newRecoveryBackupScanner()
-	for _, row := range existingFiles {
-		rowPath := storedRowPath(row.Path, row.RelativePath, movieDir)
-		if rowPath == "" {
-			continue
-		}
-		leafOld, cerr := resolveContainedLeaf(movieDir, rowPath)
-		if cerr != nil {
-			continue
-		}
-		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
-			continue
-		}
-		committedCleanPaths[filepath.Clean(leafOld)] = struct{}{}
-		recycledPath, rerr := imp.reconcileInterruptedBackupWithScanner(ctx, backupScanner, leafOld, row.ID, matchedRoot, allPending)
-		if rerr != nil {
-			errs = append(errs, rerr)
-			continue
-		}
-		if recycledPath != "" {
-			recycled = append(recycled, recycledPath)
-			replaced = append(replaced, leafOld)
-		}
-	}
-
-	retireIDs := make(map[string]struct{}, len(actions))
-	for _, act := range actions {
-		retire, repPath, recPath, aerr := imp.executePendingCleanupAction(
-			ctx,
-			act,
-			movieDir,
-			matchedRoot,
-			allowedDirs,
-			committedCleanPaths,
-		)
-		if aerr != nil {
-			errs = append(errs, aerr)
-			continue
-		}
-		if retire {
-			retireIDs[act.ID] = struct{}{}
-		}
-		if repPath != "" {
-			replaced = append(replaced, repPath)
-		}
-		if recPath != "" {
-			recycled = append(recycled, recPath)
-		}
-	}
-
-	if uerr := imp.updatePendingCleanup(ctx, moviePendingCleanupKey(movieID), retireIDs, nil, imp.cfg.Clock().UTC()); uerr != nil {
-		errs = append(errs, uerr)
-	}
-
-	return replaced, recycled, errors.Join(errs...)
-}
-
-func (imp *Importer) tryReconcileManualMovieCleanup(
-	ctx context.Context,
-	req ImportRequest,
-	movie domain.Movie,
-	movieDir string,
-	matchedRoot string,
-	allowedDirs []string,
-	resolvedSource string,
-	candidatePath string,
-	td *domain.TrackedDownload,
-	now time.Time,
-) (*ImportResult, error, bool) {
-	allPending, perr := imp.loadPendingCleanup(ctx, moviePendingCleanupKey(movie.ID))
-	if perr != nil {
-		imp.failTrackedDownload(td, now, "Pending cleanup lookup failed", perr.Error())
-		return &ImportResult{TrackedDownload: td}, perr, true
-	}
-	var manualPending []pendingCleanupAction
-	for _, act := range allPending {
-		if act.matchesDownload(req.DownloadID, req.DownloadClientID) {
-			manualPending = append(manualPending, act)
-		}
-	}
-	if len(manualPending) == 0 {
-		return nil, nil, false
-	}
-
-	existingFiles, ferr := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movie.ID)
-	if ferr != nil {
-		imp.failTrackedDownload(td, now, "Database read failed", ferr.Error())
-		return &ImportResult{TrackedDownload: td}, fmt.Errorf("list movie files: %w", ferr), true
-	}
-	committedCleanPaths := make(map[string]struct{}, len(existingFiles))
-	committedByClean := make(map[string]sqlc.MovieFile, len(existingFiles))
-	for _, row := range existingFiles {
-		rowPath := storedRowPath(row.Path, row.RelativePath, movieDir)
-		if rowPath == "" {
-			continue
-		}
-		leafOld, cerr := resolveContainedLeaf(movieDir, rowPath)
-		if cerr != nil {
-			continue
-		}
-		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
-			continue
-		}
-		cleanLeaf := filepath.Clean(leafOld)
-		committedCleanPaths[cleanLeaf] = struct{}{}
-		committedByClean[cleanLeaf] = row
-	}
-	var matchedActions []pendingCleanupAction
-	var retainedErr error
-	if candidatePath != "" {
-		candClean := filepath.Clean(candidatePath)
-		candInfo, lerr := os.Lstat(candClean)
-		if lerr != nil {
-			if !errors.Is(lerr, os.ErrNotExist) {
-				return nil, fmt.Errorf("inspect manual candidate %q: %w", candClean, lerr), true
-			}
-		} else {
-			retireIDs := make(map[string]struct{})
-			for _, act := range manualPending {
-				if strings.TrimSpace(act.SourcePath) == "" || filepath.Clean(act.SourcePath) != candClean {
-					continue
-				}
-				if act.SourceIdentity == nil {
-					continue
-				}
-				srcMatched, merr := act.SourceIdentity.matchesFile(ctx, candClean, candInfo)
-				if err := ctx.Err(); err != nil {
-					return &ImportResult{TrackedDownload: td}, err, true
-				}
-				if merr != nil || !srcMatched {
-					if merr == nil && act.Kind == pendingCleanupKindSource {
-						retire, _, _, err := imp.executePendingCleanupAction(ctx, act, movieDir, matchedRoot, allowedDirs, committedCleanPaths)
-						if err != nil {
-							imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", err.Error())
-							return &ImportResult{TrackedDownload: td}, err, true
-						}
-						if retire {
-							retireIDs[act.ID] = struct{}{}
-						}
-					}
-					continue
-				}
-				if strings.TrimSpace(act.KeepPath) == "" || !isCommittedLibraryPath(act.KeepPath, committedCleanPaths) {
-					continue
-				}
-				matchedActions = append(matchedActions, act)
-			}
-			if err := imp.updatePendingCleanup(ctx, moviePendingCleanupKey(movie.ID), retireIDs, nil, now); err != nil {
-				return &ImportResult{TrackedDownload: td}, err, true
-			}
-		}
-	} else {
-		srcClean := filepath.Clean(resolvedSource)
-		for _, act := range manualPending {
-			if act.Kind != pendingCleanupKindReplaced && act.Kind != pendingCleanupKindSource {
-				continue
-			}
-			if strings.TrimSpace(act.SourcePath) == "" {
-				continue
-			}
-			actSrcClean := filepath.Clean(act.SourcePath)
-			if actSrcClean != srcClean && !isWithinDir(srcClean, actSrcClean) {
-				continue
-			}
-			if act.Kind == pendingCleanupKindSource {
-				if _, err := os.Lstat(actSrcClean); !errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-			}
-			matchedActions = append(matchedActions, act)
-			if _, _, err := verifyRetainedCopy(ctx, act, "reconcile manual movie cleanup for", act.Path, movieDir, matchedRoot, committedCleanPaths); err != nil {
-				retainedErr = err
-				break
-			}
-		}
-	}
-
-	if len(matchedActions) == 0 {
-		return nil, nil, false
-	}
-
-	res := &ImportResult{
-		AlreadyImported: true,
-		TrackedDownload: td,
-	}
-	if keepLeaf, err := resolveContainedLeaf(movieDir, matchedActions[0].KeepPath); err == nil {
-		if row, ok := committedByClean[filepath.Clean(keepLeaf)]; ok {
-			if mf, convErr := movieFileFromSQLC(row); convErr == nil {
-				res.MovieFile = mf
-				res.DestinationPath = mf.Path
-			}
-		}
-	}
-	if res.MovieFile.ID == 0 && len(existingFiles) > 0 {
-		if mf, convErr := movieFileFromSQLC(existingFiles[len(existingFiles)-1]); convErr == nil {
-			res.MovieFile = mf
-			res.DestinationPath = mf.Path
-		}
-	}
-
-	if retainedErr != nil {
-		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", retainedErr.Error())
-		return res, retainedErr, true
-	}
-	replaced, recycled, cleanupErr := imp.reconcileMoviePendingActions(ctx, movie.ID, movieDir, matchedRoot, allowedDirs, existingFiles, matchedActions, allPending)
-	res.ReplacedFiles = replaced
-	res.RecycledFiles = recycled
-	if cleanupErr != nil {
-		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", cleanupErr.Error())
-		return res, cleanupErr, true
-	}
-	if err := transitionToImported(td, now); err != nil {
-		return &ImportResult{TrackedDownload: td}, err, true
-	}
-	return res, nil, true
+	}, nil
 }
 
 func (imp *Importer) rollbackPlacedFile(destPath, srcPath string, res TransferResult) {
@@ -1855,23 +1297,6 @@ func storedRowPath(storedPath, relativePath, baseDir string) string {
 		return ""
 	}
 	return p
-}
-
-func findMovieRowAtPath(rows []sqlc.MovieFile, movieDir, targetPath string) (sqlc.MovieFile, bool) {
-	cleaned := filepath.Clean(targetPath)
-	for _, r := range rows {
-		rowPath := storedRowPath(r.Path, r.RelativePath, movieDir)
-		if rowPath == "" {
-			continue
-		}
-		if filepath.Clean(rowPath) == cleaned {
-			return r, true
-		}
-		if resolved, err := resolvePathParentKeepingLeaf(rowPath); err == nil && filepath.Clean(resolved) == cleaned {
-			return r, true
-		}
-	}
-	return sqlc.MovieFile{}, false
 }
 
 func ensureTrackedDownload(req ImportRequest, now time.Time) *domain.TrackedDownload {

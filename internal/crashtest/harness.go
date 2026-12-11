@@ -14,6 +14,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/invariants"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
@@ -271,6 +272,10 @@ func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, erro
 		sc.Configure(w, &cfg)
 	}
 	cfg.TransferHooks = crasher.TransferHooks(cfg.TransferHooks)
+	if cfg.FS == nil {
+		cfg.FS = fsjournal.OS{}
+	}
+	cfg.FS = crasher.FS(cfg.FS)
 	imp := importer.New(w.Store, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
 	return scheduler.NewService(scheduler.ServiceConfig{
 		Store:                 w.Store,
