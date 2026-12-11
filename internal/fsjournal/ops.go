@@ -58,13 +58,26 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 		if atDst {
 			// Resume only from this op's own output: its recorded copy, or in
 			// link mode a link of its source. A copy is never a hard link.
+			var id Identity
 			switch {
 			case o.dstID.sameInode(fsys, dstInfo):
-				return o.dstID, syncDirs(fsys, filepath.Dir(o.dst))
+				id = o.dstID
 			case o.mode == PlaceLink && o.srcID.sameInode(fsys, dstInfo):
-				return o.srcID, syncDirs(fsys, filepath.Dir(o.dst))
+				id = o.srcID
+			default:
+				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 			}
-			return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			ok, err := id.matchesFile(ctx, fsys, o.dst, dstInfo)
+			if err != nil {
+				return Identity{}, err
+			}
+			if !ok {
+				return Identity{}, fmt.Errorf("%q changed after it was placed", o.dst)
+			}
+			if err := syncFile(fsys, o.dst, dstInfo); err != nil {
+				return Identity{}, err
+			}
+			return id, syncDirs(fsys, filepath.Dir(o.dst))
 		}
 		if o.mode == PlaceLink {
 			err := fsys.Link(o.src, o.dst)
@@ -77,6 +90,10 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				if statIdentity(fsys, info) != (Identity{Size: o.srcID.Size, ModTimeUnix: o.srcID.ModTimeUnix, SysID: o.srcID.SysID}) {
 					_ = fsys.Remove(o.dst)
 					return Identity{}, fmt.Errorf("source %q changed after it was recorded", o.src)
+				}
+				// A link shares the source's data, which may never have been synced.
+				if err := syncFile(fsys, o.dst, info); err != nil {
+					return Identity{}, err
 				}
 				return o.srcID, syncDirs(fsys, filepath.Dir(o.dst))
 			case errors.Is(err, fs.ErrExist):
@@ -232,7 +249,7 @@ func (j *Journal) cleanHold(o *op) error {
 	if err := j.removeHoldDir(o.hold); err != nil {
 		return err
 	}
-	return syncDirs(j.fs, filepath.Dir(o.src))
+	return syncNearest(j.fs, filepath.Dir(o.src))
 }
 
 // applyDestructive removes the file of a committed retire, remove_source or
@@ -388,8 +405,12 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 	switch o.kind {
 	case KindPlace:
 		info, ok, err := exists(fsys, o.dst)
-		if err != nil || !ok {
+		if err != nil {
 			return err
+		}
+		if !ok {
+			// A retry after an unlink whose sync failed: make it durable.
+			return syncNearest(fsys, filepath.Dir(o.dst))
 		}
 		if stashed != nil && stashed.srcID.sameInode(fsys, info) {
 			// The replaced file was never moved aside, so nothing was placed.
@@ -397,7 +418,15 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		}
 		switch {
 		case o.mode == PlaceLink && o.srcID.sameInode(fsys, info):
-			// The op's own link; removing it loses nothing, the source stays.
+			// The op's own link; removing it loses nothing while the source
+			// still names the same file.
+			srcInfo, atSrc, err := exists(fsys, o.src)
+			if err != nil {
+				return err
+			}
+			if !atSrc || !sameEntry(fsys, srcInfo, info) {
+				return refuse("%q is the last name of its file; source %q is gone", o.dst, o.src)
+			}
 		case o.dstID.sameInode(fsys, info):
 			ok, err := o.dstID.matchesFile(ctx, fsys, o.dst, info)
 			if err != nil {
@@ -425,12 +454,16 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		}
 		if !atDst || !o.srcID.sameInode(fsys, dstInfo) {
 			if atSrc {
-				return nil
+				return syncNearest(fsys, filepath.Dir(o.src))
 			}
 			return refuse("%q is missing and %q is not the renamed entry", o.src, o.dst)
 		}
 		if atSrc {
 			if o.kind == KindRename && o.srcID.sameInode(fsys, srcInfo) {
+				// The restored name must be durable before the other goes.
+				if err := syncDirs(fsys, filepath.Dir(o.src)); err != nil {
+					return err
+				}
 				if err := fsys.Remove(o.dst); err != nil {
 					return err
 				}
@@ -566,4 +599,35 @@ func syncDirs(fsys FS, dirs ...string) error {
 
 func isEXDEV(err error) bool {
 	return errors.Is(err, syscall.EXDEV)
+}
+
+// syncFile flushes the data of the file at path, which must still be the
+// file described by info.
+func syncFile(fsys FS, path string, info fs.FileInfo) error {
+	f, err := fsys.Open(path)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	_ = f.Close()
+	if err != nil {
+		return fmt.Errorf("flush %q: %w", path, err)
+	}
+	return verifySnapshot(fsys, path, info)
+}
+
+// syncNearest syncs dir, or its nearest existing ancestor if dir is gone.
+func syncNearest(fsys FS, dir string) error {
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		_, ok, err := exists(fsys, d)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return syncDirs(fsys, d)
+		}
+		if filepath.Dir(d) == d {
+			return nil
+		}
+	}
 }

@@ -33,7 +33,7 @@ func TestLockMediaExcludesSameMediaOfSameDatabase(t *testing.T) {
 	}
 	series.Unlock()
 
-	acquired := make(chan *MediaLock)
+	acquired := make(chan *MediaLock, 1)
 	go func() {
 		l, err := LockMedia(ctx, st, Movie(1))
 		if err != nil {

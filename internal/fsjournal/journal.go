@@ -372,6 +372,12 @@ func (g *Group) validate(ctx context.Context) error {
 			}
 		}
 	}
+	for _, d := range g.ops {
+		// A stashed retire deletes the old file from its hold, not the keeper.
+		if d.kind.destructive() && !d.stash && keepers[d.src] {
+			return fmt.Errorf("%q keeps another file and cannot be deleted by the same group", d.src)
+		}
+	}
 
 	captured := make(map[string]Identity)
 	full := func(path string) (Identity, error) {
@@ -593,6 +599,9 @@ func (g *Group) Close(ctx context.Context) (Report, error) {
 func (g *Group) ready(want stage) error {
 	if g.stage != want {
 		return fmt.Errorf("group %s is not ready for this step", g.id)
+	}
+	if (want == stageIntended || want == stageApplied) && g.err != nil {
+		return g.err
 	}
 	return g.lock.check(g.j.st)
 }

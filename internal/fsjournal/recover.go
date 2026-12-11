@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -126,11 +127,17 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 		ops = append(ops, o)
 	}
 	if committed {
-		report.RolledForward++
-		return report, j.rollForward(ctx, groupID, ops, &report)
+		err := j.rollForward(ctx, groupID, ops, &report)
+		if err == nil {
+			report.RolledForward++
+		}
+		return report, err
 	}
-	report.RolledBack++
-	return report, j.rollBack(ctx, groupID, ops, &report)
+	err := j.rollBack(ctx, groupID, ops, &report)
+	if err == nil {
+		report.RolledBack++
+	}
+	return report, err
 }
 
 // removeStaleTemps deletes every regular *.telecine.tmp file under roots. No
@@ -161,6 +168,8 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
 			switch {
+			case e.IsDir() && IsHoldDir(e.Name()):
+				// A hold's contents belong to the journal, whatever their names.
 			case e.IsDir():
 				if err := walk(p); err != nil {
 					errs = append(errs, err)
@@ -182,6 +191,12 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 	}
 	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		if slices.Contains(strings.Split(filepath.ToSlash(root), "/"), "..") {
+			// Cleaning would resolve ".." lexically, not through symlinks,
+			// and sweep a directory that was not configured.
+			errs = append(errs, fmt.Errorf("cleanup root %q contains \"..\"; not swept", root))
 			continue
 		}
 		root = filepath.Clean(root)

@@ -40,8 +40,9 @@ func (m Media) validate() error {
 }
 
 // MediaLock is an exclusive in-process lock on one movie or series of one
-// database. Every journal group runs under one; path changes, imports and
-// rescans of the same media hold it too.
+// database. Every journal group runs under one. Legacy imports, path changes
+// and rescans use the importer's separate locks until they move to the
+// journal.
 type MediaLock struct {
 	key     lockKey
 	release func()
