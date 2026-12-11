@@ -216,8 +216,13 @@ func (t *lockTable) acquire(ctx context.Context, key lockKey) (func(), error) {
 	}
 }
 
-// waitForContention returns once another caller is blocked on key. Tests use
-// it to order a holder and a waiter without sleeping.
+// WaitForContention returns once another caller is blocked waiting for
+// media's lock on st. It exists for tests, which use it to order a holder and
+// a waiter without sleeping; production code must not call it.
+func WaitForContention(ctx context.Context, st *store.Store, media Media) error {
+	return sharedLocks.waitForContention(ctx, lockKey{storeScope: storeScope(st), media: media})
+}
+
 func (t *lockTable) waitForContention(ctx context.Context, key lockKey) error {
 	for {
 		t.mu.Lock()

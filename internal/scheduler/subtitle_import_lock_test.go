@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
@@ -200,25 +201,23 @@ func TestSchedulerMovieImportSerializesWithSubtitleSidecarWrite(t *testing.T) {
 		t.Fatalf("UpdateProvider: %v", err)
 	}
 
-	// Part 1: Pause inside downloadForTarget's final critical section (holding libSvc.LockMovie
-	// right before release, after target revalidation and sidecar write) and prove that the
-	// scheduler-built importer blocks on the same per-movie lock instead of racing replacement.
+	// Part 1: Pause while downloadForTarget holds libSvc.LockMovie for its final critical section
+	// and prove that the scheduler-built importer blocks on the same per-movie lock instead of
+	// racing replacement.
 	subInCritical := make(chan struct{})
 	releaseSubCritical := make(chan struct{})
 	var releaseSubOnce sync.Once
 	releaseSub := func() { releaseSubOnce.Do(func() { close(releaseSubCritical) }) }
 	t.Cleanup(releaseSub)
 
-	subSvc.SetMovieLocker(func(lockCtx context.Context, movieID int64) (func(), error) {
-		unlock, lerr := libSvc.LockMovie(lockCtx, movieID)
+	subSvc.SetMovieLocker(func(lockCtx context.Context, movieID int64) (*fsjournal.MediaLock, error) {
+		lock, lerr := libSvc.LockMovie(lockCtx, movieID)
 		if lerr != nil {
 			return nil, lerr
 		}
-		return func() {
-			close(subInCritical)
-			<-releaseSubCritical
-			unlock()
-		}, nil
+		close(subInCritical)
+		<-releaseSubCritical
+		return lock, nil
 	})
 
 	type subRes struct {

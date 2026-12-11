@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/metadata"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -111,10 +112,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}, nil
 }
 
-// LockMovie acquires the per-movie mutation lock for movieID, returning an unlock
-// function or ctx.Err() if ctx is canceled while waiting.
-func (s *Service) LockMovie(ctx context.Context, movieID int64) (func(), error) {
-	return importer.LockMovie(ctx, s.store, movieID)
+// LockMovie acquires the per-movie mutation lock for movieID, returning the held
+// lock or ctx.Err() if ctx is canceled while waiting.
+func (s *Service) LockMovie(ctx context.Context, movieID int64) (*fsjournal.MediaLock, error) {
+	return fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(movieID))
 }
 
 // Lookup searches metadata for term (`tmdb:<id>`, `imdb:<tt...>`, bare `tt\d+`, or free-text)
@@ -418,11 +419,11 @@ func (s *Service) UpdateMovieWithMove(
 	if movie.ID <= 0 {
 		return nil, ErrMovieNotFound
 	}
-	unlock, err := s.LockMovie(ctx, movie.ID)
+	lock, err := s.LockMovie(ctx, movie.ID)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	curRow, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -614,11 +615,11 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 	if id <= 0 {
 		return ErrMovieNotFound
 	}
-	unlock, err := s.LockMovie(ctx, id)
+	lock, err := s.LockMovie(ctx, id)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	existing, err := s.GetMovie(ctx, id)
 	if err != nil {
@@ -690,11 +691,11 @@ func (s *Service) RefreshMovie(ctx context.Context, id int64) (*domain.Movie, er
 
 	// Coordinate the read-modify-write with per-movie mutations so a concurrent move,
 	// edit, or delete cannot have its persisted path/state clobbered by a pre-lookup snapshot.
-	unlock, err := s.LockMovie(ctx, id)
+	lock, err := s.LockMovie(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	existing, err := s.GetMovie(ctx, id)
 	if err != nil {

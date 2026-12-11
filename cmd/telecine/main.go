@@ -930,7 +930,6 @@ func runServe(
 
 	impCfg := importer.DefaultConfig()
 	impCfg.NamingConfig = naming
-	impCfg.MovieLocker = libSvc.LockMovie
 	imp := importer.New(st, prober, builder, impCfg)
 
 	if err := recoverAtStartup(ctx, cfg.DataDir, imp, logger); err != nil {

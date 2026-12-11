@@ -16,12 +16,23 @@ linters:
     - copyloopvar
     - bodyclose
     - nilerr
+    - forbidigo
   settings:
+    forbidigo:
+      forbid:
+        - pattern: ^fsjournal\.WaitForContention$
+          msg: test-only lock hook; production code must not wait for contention
     gocritic:
       disabled-checks:
         - ifElseChain
     errcheck:
       check-type-assertions: true
+
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - forbidigo
 
 formatters:
   enable:
