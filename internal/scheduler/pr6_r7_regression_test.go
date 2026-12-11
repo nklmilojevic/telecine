@@ -118,8 +118,9 @@ func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t
 				if result.Imported != 1 || result.Blocked != 0 || len(marked) != 1 || len(removed) != 1 {
 					t.Fatalf("poll after remaining episode arrived = %+v, marked = %v, removed = %v", result, marked, removed)
 				}
-				if _, err := st.ReadQueries().GetMetadataCache(ctx, marker); err != nil {
-					t.Fatalf("completed pack marker: %v", err)
+				var completed int
+				if err := st.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM episode_import_attempts WHERE download_id = ? AND completed_at IS NOT NULL`, strings.ToUpper(item.DownloadID)).Scan(&completed); err != nil || completed != 1 {
+					t.Fatalf("completed pack attempts = %d: %v", completed, err)
 				}
 				wantNames := []string{episodeTitle + ".mkv", filepath.Base(restoreEpisode)}
 				wantContents := []string{"episode one", "episode two"}

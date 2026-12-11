@@ -241,8 +241,11 @@ func TestTVCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *tes
 	dl2 := &mockDownloadClient{
 		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
 	}
+	// Each client reports its own generation; removal needs that generation's import record.
+	added1, added2 := now.Add(-2*time.Hour), now.Add(-time.Hour)
 	dl1.setItems(download.DownloadItem{
 		DownloadID:   "42",
+		AddedAt:      &added1,
 		Title:        "Severance.S01E01.1080p.WEB-DL.x264-NZB1",
 		Category:     "tv",
 		Protocol:     domain.ProtocolUsenet,
@@ -283,6 +286,7 @@ func TestTVCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *tes
 	// Now client 2 finishes E02 under the SAME numeric ID "42".
 	dl2.setItems(download.DownloadItem{
 		DownloadID:   "42",
+		AddedAt:      &added2,
 		Title:        "Severance.S01E02.1080p.WEB-DL.x264-NZB2",
 		Category:     "tv",
 		Protocol:     domain.ProtocolUsenet,

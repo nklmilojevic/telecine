@@ -151,8 +151,10 @@ func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
 	const packTitle = "Severance.S01.1080p.WEB-DL"
 	for _, tc := range []struct {
 		name, currentTitle, importedTitle string
-		wantRemoval                       bool
+		wantImported                      bool
 	}{
+		// Legacy history can show a download as imported, but it never
+		// authorizes removal; only a completed import attempt does.
 		{"whole pack history", packTitle, packTitle, true},
 		{"single episode history", packTitle, "Severance.S01E01.1080p.WEB-DL", false},
 		{"no parseable current title", "", packTitle, false},
@@ -193,9 +195,9 @@ func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
 				t.Fatalf("poll = %+v, %v; want one checked download", poll, err)
 			}
 			removed := client.snapshotRemoved()
-			if tc.wantRemoval {
-				if len(removed) != 1 || removed[0] != item.DownloadID {
-					t.Fatalf("legacy completion should remove %s; removed = %v", item.DownloadID, removed)
+			if tc.wantImported {
+				if len(removed) != 0 || poll.Blocked != 0 {
+					t.Fatalf("legacy completion: removed = %v, poll = %+v; want imported and retained", removed, poll)
 				}
 			} else if len(removed) != 0 || poll.Blocked != 1 {
 				t.Fatalf("mismatched legacy history: removed = %v, poll = %+v; want blocked and retained", removed, poll)
