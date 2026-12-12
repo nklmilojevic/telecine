@@ -48,10 +48,7 @@ func resolveRoots(paths []string) []root {
 			// and name a directory that was not configured.
 			continue
 		}
-		r := root{path: clean, real: clean}
-		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-			r.real = resolved
-		}
+		r := root{path: clean, real: resolveNearest(clean)}
 		roots = append(roots, r)
 	}
 	// The most specific root wins, so its own symlinks are the resolved ones.
@@ -81,6 +78,22 @@ func resolveParentSteps(path string) (string, bool) {
 		}
 	}
 	return cur, true
+}
+
+// resolveNearest resolves the symlinks of path, or of its nearest existing
+// ancestor when path does not exist yet, so a root created later is still
+// reached without following a symlink.
+func resolveNearest(path string) string {
+	rest := ""
+	for p := path; ; p = filepath.Dir(p) {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		if filepath.Dir(p) == p {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+	}
 }
 
 func under(path, dir string) (string, bool) {

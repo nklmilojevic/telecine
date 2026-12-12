@@ -445,3 +445,29 @@ func TestAnAncestorOfARootReplacedByASymlinkIsNotFollowed(t *testing.T) {
 		t.Fatalf("wrote through the replaced ancestor: %v", got)
 	}
 }
+
+func TestARootCreatedAfterTheJournalUnderASymlinkedAncestorIsUsable(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	if err := os.MkdirAll(e.path("real"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(e.path("real"), e.path("link")); err != nil {
+		t.Fatal(err)
+	}
+	src := e.write("downloads/movie.mkv", "release")
+	bin := e.path("link/recycle")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(bin, e.path("downloads")))
+	if err := os.Mkdir(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	g := beginWith(e, j)
+	g.Place(src, filepath.Join(bin, "Movie", "movie.mkv"), fsjournal.PlaceCopy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatalf("intend under a root made after the journal: %v", err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = g.Close(ctx)
+}
