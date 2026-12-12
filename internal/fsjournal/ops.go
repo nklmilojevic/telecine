@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -395,7 +396,7 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 		if o.stash || !atSrc {
 			// A stashed file only ever lives in the hold; otherwise it is gone.
 			if o.recycle != "" {
-				if err := j.reachedBin(o); err != nil {
+				if err := j.reachedBin(ctx, o); err != nil {
 					return err
 				}
 			}
@@ -506,17 +507,50 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 }
 
 // reachedBin tells whether the file of a recycling op whose hold and source
-// are both empty made it into the bin. Its target was free when the group
-// was intended, so an entry there is the recycled file.
-func (j *Journal) reachedBin(o *op) error {
-	_, ok, err := exists(j.fs, o.recycle)
+// are both empty made it into the bin, and makes its bin entry durable. A
+// rename into the bin keeps the recorded inode, size and modification time;
+// a copy across filesystems keeps the size and modification time, and the
+// content when the op recorded a digest. Anything else at the target is not
+// the recycled file.
+func (j *Journal) reachedBin(ctx context.Context, o *op) error {
+	fsys := j.fs
+	info, ok, err := exists(fsys, o.recycle)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return refuse("%q is neither in its hold nor at %q", o.src, o.recycle)
 	}
-	return nil
+	binDir, err := fsys.Lstat(filepath.Dir(o.recycle))
+	if err != nil {
+		return err
+	}
+	var same bool
+	if dev := deviceOf(o.srcID.SysID); dev != "" && dev == deviceOf(fsys.SysID(binDir)) {
+		same = o.srcID.statMatches(fsys, info)
+	} else {
+		// The copy's modification time is set with microsecond precision.
+		mtime := time.Unix(0, o.srcID.ModTimeUnix).Truncate(time.Microsecond)
+		same = info.Mode().IsRegular() && info.Size() == o.srcID.Size && info.ModTime().Equal(mtime)
+		if same && o.srcID.ContentHash != "" {
+			if same, err = o.srcID.sameContent(ctx, fsys, o.recycle, info); err != nil {
+				return err
+			}
+		}
+	}
+	if !same {
+		return refuse("recycle bin entry %q is not the file recycled from %q", o.recycle, o.src)
+	}
+	return syncDirs(fsys, filepath.Dir(o.recycle))
+}
+
+// deviceOf returns the device part of a "device:inode" identity, or "".
+func deviceOf(sysID string) string {
+	dev, _, ok := strings.Cut(sysID, ":")
+	if !ok {
+		return ""
+	}
+	return dev
 }
 
 // recycledBefore accepts an occupied recycle target that an earlier,

@@ -127,10 +127,10 @@ type faultEnv struct {
 	lock *fsjournal.MediaLock
 }
 
-func newFaultEnv(t *testing.T) *faultEnv {
+func newFaultEnv(t *testing.T, mounts ...string) *faultEnv {
 	t.Helper()
 	st := openStore(t)
-	ffs := faultfs.New()
+	ffs := faultfs.New(mounts...)
 	ffs.WriteFile("/library/.keep", nil)
 	ffs.WriteFile("/downloads/.keep", nil)
 	f := &failOnce{FS: ffs}
@@ -1368,5 +1368,88 @@ func TestRecyclingIsDoneOnlyWhenTheFileReachedTheBin(t *testing.T) {
 	}
 	if got := opOfKind(t, e.st, "retire").Status; got != "aborted" {
 		t.Fatalf("retire op %s, want aborted: the file never reached the bin", got)
+	}
+}
+
+// recycleOld commits a group that replaces /library/M/old.mkv and recycles
+// it into /library/.recycle, and returns the retire op's bin entry.
+func recycleOld(t *testing.T, e *faultEnv) (*fsjournal.Group, string) {
+	t.Helper()
+	ctx := context.Background()
+	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))
+	e.ffs.WriteFile("/library/M/old.mkv", []byte("old"))
+	e.ffs.WriteFile("/library/.recycle/.keep", nil)
+	g := e.begin()
+	g.Place("/downloads/new.mkv", "/library/M/new.mkv", fsjournal.PlaceCopy)
+	g.Retire("/library/M/old.mkv", "/library/M/new.mkv", fsjournal.RecycleTo("/library/.recycle"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	return g, opOfKind(t, e.st, "retire").RecycleTo
+}
+
+func TestARetriedRecyclingRefusesABinEntryThatReplacedTheFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mounts []string
+	}{
+		{name: "renamed into the bin"},
+		{name: "copied into the bin", mounts: []string{"/library/.recycle"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newFaultEnv(t, tc.mounts...)
+			ctx := context.Background()
+			g, bin := recycleOld(t, e)
+			// The file reaches the bin, but the step stops before it is done.
+			e.fs.arm("remove", filepath.Dir(opOfKind(t, e.st, "retire").HoldPath))
+			if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
+				t.Fatalf("finish = %v, want ErrPending", err)
+			}
+			if e.content(bin) != sha("old") {
+				t.Fatalf("bin entry %q does not hold the recycled file", bin)
+			}
+			// Something else takes the bin entry before the retry.
+			if err := e.ffs.Remove(bin); err != nil {
+				t.Fatal(err)
+			}
+			e.ffs.WriteFile(bin, []byte("olD"))
+			e.lock.Unlock()
+			report, err := e.j.Recover(ctx)
+			if err != nil {
+				t.Fatalf("recover: %v", err)
+			}
+			if len(report.Problems) == 0 {
+				t.Fatal("the retry accepted a bin entry that is not the recycled file")
+			}
+			if got := opOfKind(t, e.st, "retire").Status; got != "aborted" {
+				t.Fatalf("retire op %s, want aborted", got)
+			}
+			if e.content(bin) != sha("olD") {
+				t.Fatal("the retry changed the foreign bin entry")
+			}
+		})
+	}
+}
+
+func TestARetriedRecyclingStaysPendingUntilTheBinIsSynced(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	g, bin := recycleOld(t, e)
+	e.fs.armAlways("syncdir", filepath.Dir(bin))
+	if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("finish = %v, want ErrPending", err)
+	}
+	e.lock.Unlock()
+	if _, err := e.j.Recover(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("recover = %v, want ErrPending while the bin cannot be synced", err)
+	}
+	if got := opOfKind(t, e.st, "retire").Status; got != "applied" {
+		t.Fatalf("retire op %s, want applied until its bin entry is durable", got)
 	}
 }
