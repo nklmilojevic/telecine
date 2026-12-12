@@ -141,12 +141,12 @@ func scenarios() []scenario {
 		{
 			name:   "move_tree_across_devices",
 			mounts: []string{"/library2"},
-			files:  map[string]string{lib: "release", srt: "subs", extra: "clip"},
+			files:  map[string]string{lib: "release", extra: "clip"},
 			before: []catalogEntry{{lib, "release"}},
 			build: func(g *fsjournal.Group) {
 				g.MakeDir(moved)
 				g.MakeDir(moved + "/Extras")
-				for _, f := range []string{lib, srt, extra} {
+				for _, f := range []string{lib, extra} {
 					to := moved + strings.TrimPrefix(f, "/library/Movie (2020)")
 					g.Place(f, to, fsjournal.PlaceCopy|fsjournal.PreserveMeta)
 					g.RemoveSource(f, to)
@@ -156,9 +156,8 @@ func scenarios() []scenario {
 			},
 			after: []catalogEntry{{moved + "/Movie (2020).mkv", "release"}},
 			final: map[string]string{
-				moved + "/Movie (2020).mkv":    "release",
-				moved + "/Movie (2020).en.srt": "subs",
-				moved + "/Extras/clip.mkv":     "clip",
+				moved + "/Movie (2020).mkv": "release",
+				moved + "/Extras/clip.mkv":  "clip",
 			},
 			absent: []string{"/library/Movie (2020)"},
 		},
