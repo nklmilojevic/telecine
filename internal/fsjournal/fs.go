@@ -19,9 +19,10 @@ var ErrSymlinkInPath = errors.New("path crosses a symbolic link")
 // FS is the set of filesystem calls the journal makes. Production uses OS;
 // crash tests use a faulting implementation that loses unsynced state.
 type FS interface {
-	// OpenDir opens the directory rel below root, walking rel one component
-	// at a time without following symbolic links. A symlinked component
-	// fails with ErrSymlinkInPath. rel "." opens root itself.
+	// OpenDir opens the directory rel below the absolute root, walking root
+	// and rel one component at a time without following symbolic links. A
+	// symlinked component, of root or of rel, fails with ErrSymlinkInPath.
+	// rel "." opens root itself.
 	OpenDir(root, rel string) (Dir, error)
 	// SysID returns a stable "device:inode" identity for info, or "" if unknown.
 	SysID(info fs.FileInfo) string

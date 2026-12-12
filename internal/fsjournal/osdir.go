@@ -13,26 +13,32 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// OpenDir opens root, then each component of rel, all with O_NOFOLLOW: a
-// root replaced by a symlink after it was resolved is refused too.
+// OpenDir opens "/", then each component of root and of rel, all with
+// O_NOFOLLOW: a root, or any of its ancestors, replaced by a symlink after
+// it was resolved is refused too.
 func (OS) OpenDir(root, rel string) (Dir, error) {
-	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	root, rel = filepath.Clean(root), filepath.Clean(rel)
+	if !filepath.IsAbs(root) {
+		return nil, &fs.PathError{Op: "open", Path: root, Err: unix.EINVAL}
+	}
+	var parts []string
+	for _, p := range []string{strings.TrimPrefix(root, "/"), rel} {
+		if p == "." || p == "" {
+			continue
+		}
+		for _, part := range strings.Split(p, "/") {
+			if part == ".." || part == "" {
+				return nil, &fs.PathError{Op: "open", Path: filepath.Join(root, rel), Err: unix.EINVAL}
+			}
+			parts = append(parts, part)
+		}
+	}
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		if info, lerr := os.Lstat(root); lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
-			err = ErrSymlinkInPath
-		}
-		return nil, &fs.PathError{Op: "open", Path: root, Err: err}
+		return nil, &fs.PathError{Op: "open", Path: "/", Err: err}
 	}
-	d := &osDir{f: os.NewFile(uintptr(fd), root)}
-	rel = filepath.Clean(rel)
-	if rel == "." {
-		return d, nil
-	}
-	for _, part := range strings.Split(rel, "/") {
-		if part == ".." || part == "" {
-			_ = d.Close()
-			return nil, &fs.PathError{Op: "open", Path: filepath.Join(root, rel), Err: unix.EINVAL}
-		}
+	d := &osDir{f: os.NewFile(uintptr(fd), "/")}
+	for _, part := range parts {
 		next, err := d.openDir(part)
 		_ = d.Close()
 		if err != nil {

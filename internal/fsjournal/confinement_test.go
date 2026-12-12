@@ -421,3 +421,27 @@ func TestARootReplacedByASymlinkIsNotFollowed(t *testing.T) {
 		t.Fatalf("wrote through the replaced root: %v", got)
 	}
 }
+
+func TestAnAncestorOfARootReplacedByASymlinkIsNotFollowed(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	for _, dir := range []string{"media/library", "downloads", "elsewhere/library"} {
+		if err := os.MkdirAll(e.path(dir), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("media/library"), e.path("downloads")))
+	src := e.write("downloads/movie.mkv", "release")
+	// An ancestor of the library root is swapped for a symlink after the
+	// journal resolved the root.
+	swapForSymlink(t, e.path("media"), e.path("elsewhere"))
+	g := beginWith(e, j)
+	g.Place(src, e.path("media/library/Movie/Movie.mkv"), fsjournal.PlaceCopy)
+	if err := g.Intend(ctx); !errors.Is(err, fsjournal.ErrSymlinkInPath) {
+		t.Fatalf("intend = %v, want ErrSymlinkInPath", err)
+	}
+	_, _ = g.Close(ctx)
+	if got := names(t, e.path("elsewhere/library")); len(got) != 0 {
+		t.Fatalf("wrote through the replaced ancestor: %v", got)
+	}
+}
