@@ -207,5 +207,5 @@ func (j *Journal) removeStaleTemps(ctx context.Context) ([]string, error) {
 			return removed, err
 		}
 	}
-	return removed, errors.Join(errs...)
+	return removed, errors.Join(append([]error{j.rootErr}, errs...)...)
 }

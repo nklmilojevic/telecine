@@ -9,7 +9,10 @@ import (
 type PathFS = pathFS
 
 // Rooted returns the journal's view of fsys confined to roots.
-func Rooted(fsys FS, roots ...string) PathFS { return &rootedFS{fs: fsys, roots: resolveRoots(roots)} }
+func Rooted(fsys FS, roots ...string) PathFS {
+	resolved, _ := resolveRoots(roots)
+	return &rootedFS{fs: fsys, roots: resolved}
+}
 
 func MkdirAllSynced(fsys PathFS, dir string) error { return mkdirAllSynced(fsys, "/", dir) }
 

@@ -2,6 +2,7 @@ package fsjournal
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -36,16 +37,25 @@ type root struct {
 	real string
 }
 
-func resolveRoots(paths []string) []root {
+// resolveRoots resolves the usable roots among paths. A root that is
+// relative or contains ".." is never used, and is returned in the error so
+// the user is told.
+func resolveRoots(paths []string) ([]root, error) {
 	var roots []root
+	var errs []error
 	for _, p := range paths {
-		if strings.TrimSpace(p) == "" || !filepath.IsAbs(p) {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if !filepath.IsAbs(p) {
+			errs = append(errs, fmt.Errorf("root %q is not an absolute path; not used", p))
 			continue
 		}
 		clean, ok := resolveParentSteps(p)
 		if !ok {
 			// Cleaning would resolve ".." lexically, not through symlinks,
 			// and name a directory that was not configured.
+			errs = append(errs, fmt.Errorf("root %q contains \"..\"; not used", p))
 			continue
 		}
 		r := root{path: clean, real: resolveNearest(clean)}
@@ -53,7 +63,7 @@ func resolveRoots(paths []string) []root {
 	}
 	// The most specific root wins, so its own symlinks are the resolved ones.
 	slices.SortStableFunc(roots, func(a, b root) int { return len(b.path) - len(a.path) })
-	return roots
+	return roots, errors.Join(errs...)
 }
 
 // resolveParentSteps cleans path, resolving each ".." the way the kernel

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1288,5 +1289,22 @@ func TestRollbackKeepsAnUnstashedDestinationThatIsAHardLinkOfTheRenameSource(t *
 				t.Fatalf("rollback dropped a name: %v", e.ffs.Tree())
 			}
 		})
+	}
+}
+
+func TestRecoverReportsARootItCannotUse(t *testing.T) {
+	e := newRealEnv(t)
+	e.write("real/sub/.keep", "")
+	if err := os.Symlink(e.path("real/sub"), e.path("link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{e.path("link") + "/..", "relative/library"} {
+		report, err := fsjournal.Recover(context.Background(), e.st, []string{root})
+		if err != nil {
+			t.Fatalf("recover with root %q: %v", root, err)
+		}
+		if report.TempCleanupErr == nil || !strings.Contains(report.TempCleanupErr.Error(), strconv.Quote(root)) {
+			t.Fatalf("root %q was not reported: %v", root, report.TempCleanupErr)
+		}
 	}
 }

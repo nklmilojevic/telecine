@@ -64,7 +64,9 @@ type Journal struct {
 	st    *store.Store
 	fs    pathFS
 	roots []root
-	clock func() time.Time
+	// rootErr names configured roots the journal refused to use.
+	rootErr error
+	clock   func() time.Time
 }
 
 // Option configures a Journal.
@@ -79,7 +81,11 @@ func WithClock(clock func() time.Time) Option {
 // download directories and the recycle bin. Each root's own symbolic links
 // are resolved now; below a root none is followed.
 func WithRoots(roots ...string) Option {
-	return func(j *Journal) { j.roots = append(j.roots, resolveRoots(roots)...) }
+	return func(j *Journal) {
+		resolved, err := resolveRoots(roots)
+		j.roots = append(j.roots, resolved...)
+		j.rootErr = errors.Join(j.rootErr, err)
+	}
 }
 
 // New returns a Journal over st and fsys.
