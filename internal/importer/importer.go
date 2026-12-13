@@ -397,6 +397,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		recycle = append(recycle, fsjournal.RecycleTo(bin))
 	}
 	kept := map[string]struct{}{destPath: {}}
+	// orphans are the subtitles of each replaced video. They are removed
+	// only once that video's retirement has finished.
+	orphans := make(map[string][]string)
 	for _, row := range existingRows {
 		oldPath, err := storedRowPathChecked(row.Path, row.RelativePath, movieDir)
 		if err != nil {
@@ -420,11 +423,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			return fail("Prepare replaced file cleanup failed", fmt.Errorf("inspect replaced file %q: %w", leafOld, err))
 		}
 		g.Retire(leafOld, destPath, recycle...)
-		if len(recycle) == 0 && !hasCommittedSameDirStem(leafOld, kept, destPath) {
-			for _, sub := range subtitle.ScanVideoSubtitles(leafOld, nil, subtitle.Settings{}) {
-				if !sub.Embedded && sub.Path != "" {
-					g.Remove(sub.Path)
-				}
+		if leafOld != destPath && len(recycle) == 0 && !hasCommittedSameDirStem(leafOld, kept, destPath) {
+			if subs := orphanedSubtitles(leafOld, destPath); len(subs) > 0 {
+				orphans[leafOld] = subs
 			}
 		}
 	}
@@ -464,6 +465,21 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	committed = true
 
 	report, finishErr := g.Finish(ctx)
+	if finishErr == nil {
+		var retired []string
+		for _, r := range g.Removed() {
+			if r.Kind == fsjournal.KindRetire {
+				retired = append(retired, r.Path)
+			}
+		}
+		// The import is done; a subtitle that could not be removed is only
+		// reported. A crash before this point leaves the subtitles behind.
+		subReport, err := imp.removeOrphanedSubtitles(ctx, j, lock, orphans, retired)
+		report.Problems = append(report.Problems, subReport.Problems...)
+		if err != nil {
+			report.Problems = append(report.Problems, fsjournal.Problem{Kind: fsjournal.KindRemove, Path: movieDir, Reason: "subtitles of the replaced file were kept: " + err.Error()})
+		}
+	}
 	res := &ImportResult{
 		MovieFile:       created,
 		DestinationPath: destPath,
@@ -495,6 +511,79 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return &ImportResult{TrackedDownload: td}, err
 	}
 	return res, nil
+}
+
+// orphanedSubtitles lists the subtitle files of the replaced video that
+// the replacement at dest will not own. Only regular files are listed; a
+// symlinked subtitle is left alone.
+func orphanedSubtitles(replaced, dest string) []string {
+	destStem := strings.TrimSuffix(filepath.Base(dest), filepath.Ext(dest))
+	oldStem := strings.TrimSuffix(filepath.Base(replaced), filepath.Ext(replaced))
+	var out []string
+	for _, sub := range subtitle.ScanVideoSubtitles(replaced, nil, subtitle.Settings{}) {
+		if sub.Embedded || sub.Path == "" {
+			continue
+		}
+		if info, err := os.Lstat(sub.Path); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		// The replacement does not exist yet, so the scan cannot see that a
+		// longer name of it owns this subtitle.
+		subStem := strings.TrimSuffix(filepath.Base(sub.Path), filepath.Ext(sub.Path))
+		if filepath.Dir(sub.Path) == filepath.Dir(dest) && len(destStem) > len(oldStem) && ownsSidecar(destStem, subStem) {
+			continue
+		}
+		out = append(out, sub.Path)
+	}
+	return out
+}
+
+// ownsSidecar reports whether a sidecar named subStem belongs to a video
+// named videoStem: the same name, or that name followed by a dot.
+func ownsSidecar(videoStem, subStem string) bool {
+	v, s := strings.ToLower(videoStem), strings.ToLower(subStem)
+	return s == v || strings.HasPrefix(s, v+".")
+}
+
+// removeOrphanedSubtitles removes, in a group of its own, the subtitles of
+// each replaced video whose retirement finished. Subtitles of a video the
+// journal kept stay with it.
+func (imp *Importer) removeOrphanedSubtitles(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, orphans map[string][]string, retired []string) (fsjournal.Report, error) {
+	var subs []string
+	for _, video := range retired {
+		for _, sub := range orphans[video] {
+			if info, err := os.Lstat(sub); err == nil && info.Mode().IsRegular() {
+				subs = append(subs, sub)
+			}
+		}
+	}
+	if len(subs) == 0 {
+		return fsjournal.Report{}, nil
+	}
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		return fsjournal.Report{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = g.Close(context.WithoutCancel(ctx))
+		}
+	}()
+	for _, sub := range subs {
+		g.Remove(sub)
+	}
+	if err := g.Intend(ctx); err != nil {
+		return fsjournal.Report{}, err
+	}
+	if err := g.Apply(ctx); err != nil {
+		return fsjournal.Report{}, err
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		return fsjournal.Report{}, err
+	}
+	committed = true
+	return g.Finish(ctx)
 }
 
 // refused lists the problems for files the journal kept; a step it will

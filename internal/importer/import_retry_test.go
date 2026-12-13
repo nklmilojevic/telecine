@@ -405,3 +405,130 @@ func TestARecycleBinCreatedForAnUpgradeIsDurable(t *testing.T) {
 		}
 	}
 }
+
+// upgradeWithSubtitles imports old then next without a recycle bin, with the
+// given extra files written beside the first library file before the
+// upgrade, and returns both results.
+func upgradeWithSubtitles(t *testing.T, env *testEnv, oldFormat, newFormat, oldTitle, newTitle string, beside func(dest string), opts ...func(*importer.Config)) (*importer.ImportResult, *importer.ImportResult, error) {
+	t.Helper()
+	cfgFor := func(format string) func(*importer.Config) {
+		return func(cfg *importer.Config) {
+			cfg.RecycleBinPath = ""
+			if format != "" {
+				cfg.NamingConfig.StandardMovieFormat = format
+			}
+		}
+	}
+	old := filepath.Join(env.downloadDir, "A", oldTitle+".mkv")
+	generateTestVideo(t, old, 2, env.now.Add(-time.Minute))
+	first := importOnce(t, newTestImporter(env, cfgFor(oldFormat)), env, "dl-old", filepath.Dir(old), importer.TransferModeCopy)
+	beside(first.DestinationPath)
+	next := filepath.Join(env.downloadDir, "B", newTitle+".mkv")
+	generateTestVideo(t, next, 3, env.now.Add(-time.Minute))
+	res, err := newTestImporter(env, append([]func(*importer.Config){cfgFor(newFormat)}, opts...)...).ImportDownload(context.Background(), importer.ImportRequest{
+		DownloadID: "dl-new", Title: newTitle, SourcePath: filepath.Dir(next), MovieID: env.movie.ID,
+		Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeCopy,
+	})
+	return first, res, err
+}
+
+func writeSub(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("1\n00:00:01,000 --> 00:00:02,000\nhi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const byGroup = "{Movie Title} ({Release Year}) {Release Group}"
+
+func stem(p string) string { return strings.TrimSuffix(p, filepath.Ext(p)) }
+
+func TestAnExactPathUpgradeKeepsTheSubtitles(t *testing.T) {
+	env := setupTestEnv(t)
+	var sub string
+	_, res, err := upgradeWithSubtitles(t, env, "", "", "Arrival.2016.1080p.WEB-DL.x264-OLD", "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		func(dest string) { sub = stem(dest) + ".en.srt"; writeSub(t, sub) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stem(res.DestinationPath)+".en.srt" != sub {
+		t.Fatalf("not an exact-path upgrade: %q", res.DestinationPath)
+	}
+	if _, err := os.Lstat(sub); err != nil {
+		t.Fatalf("the replacement's subtitle was deleted: %v", err)
+	}
+}
+
+func TestAnUpgradeKeepsSubtitlesOfItsLongerNamedReplacement(t *testing.T) {
+	env := setupTestEnv(t)
+	var ownSub, newSub string
+	_, res, err := upgradeWithSubtitles(t, env, "{Movie Title} ({Release Year})", "{Movie Title} ({Release Year}).Extended",
+		"Arrival.2016.720p.WEB-DL.x264-OLD", "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		func(dest string) {
+			ownSub = stem(dest) + ".en.srt"
+			newSub = stem(dest) + ".Extended.en.srt"
+			writeSub(t, ownSub)
+			writeSub(t, newSub)
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stem(res.DestinationPath)+".en.srt" != newSub {
+		t.Fatalf("replacement at %q", res.DestinationPath)
+	}
+	if _, err := os.Lstat(newSub); err != nil {
+		t.Fatalf("the replacement's own subtitle was deleted: %v", err)
+	}
+	if _, err := os.Lstat(ownSub); !os.IsNotExist(err) {
+		t.Fatalf("the replaced video's subtitle survived: %v", err)
+	}
+}
+
+func TestAnUpgradeLeavesASymlinkedSubtitleAlone(t *testing.T) {
+	env := setupTestEnv(t)
+	target := filepath.Join(env.downloadDir, "elsewhere.srt")
+	writeSub(t, target)
+	var link string
+	_, _, err := upgradeWithSubtitles(t, env, byGroup, byGroup, "Arrival.2016.720p.WEB-DL.x264-OLD", "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		func(dest string) {
+			link = stem(dest) + ".en.srt"
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+		})
+	if err != nil {
+		t.Fatalf("a symlinked subtitle blocked the upgrade: %v", err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlinked subtitle: %v", err)
+	}
+}
+
+func TestAnUpgradeKeepsSubtitlesWhenRetiringTheirVideoIsRefused(t *testing.T) {
+	env := setupTestEnv(t)
+	var oldDest, sub string
+	_, res, err := upgradeWithSubtitles(t, env, byGroup, byGroup, "Arrival.2016.720p.WEB-DL.x264-OLD", "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		func(dest string) { oldDest = dest; sub = stem(dest) + ".en.srt"; writeSub(t, sub) },
+		func(cfg *importer.Config) {
+			cfg.FS = hookfs.New(func(op, from, to string) error {
+				if op == "rename" && from == oldDest && fsjournal.IsHoldDir(filepath.Base(filepath.Dir(to))) {
+					// The old video changes after it was recorded.
+					later := env.now.Add(time.Hour)
+					return os.Chtimes(from, later, later)
+				}
+				return nil
+			})
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Kept) == 0 {
+		t.Fatal("the refused retirement was not reported")
+	}
+	if _, err := os.Lstat(oldDest); err != nil {
+		t.Fatalf("the refused video: %v", err)
+	}
+	if _, err := os.Lstat(sub); err != nil {
+		t.Fatalf("the subtitle of a video that was kept was deleted: %v", err)
+	}
+}

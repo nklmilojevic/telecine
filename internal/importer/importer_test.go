@@ -1975,11 +1975,8 @@ func TestKeptFilesAreReportedEvenWhenAnotherRemovalIsRetried(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sub := strings.TrimSuffix(resOld.DestinationPath, filepath.Ext(resOld.DestinationPath)) + ".en.srt"
-	if err := os.WriteFile(sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nhi\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	failed := errors.New("injected subtitle removal failure")
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	failed := errors.New("injected source removal failure")
 	imp := newTestImporter(env, func(cfg *importer.Config) {
 		cfg.RecycleBinPath = ""
 		cfg.FS = hookfs.New(func(op, from, _ string) error {
@@ -1987,17 +1984,17 @@ func TestKeptFilesAreReportedEvenWhenAnotherRemovalIsRetried(t *testing.T) {
 			case op == "rename" && filepath.Base(from) == filepath.Base(resOld.DestinationPath):
 				// The old video changes just before it is held: it is kept.
 				return os.WriteFile(from, []byte("edited meanwhile"), 0o644)
-			case op == "remove" && filepath.Base(from) == filepath.Base(sub):
+			case op == "remove" && filepath.Base(from) == filepath.Base(next):
+				// The moved source's removal fails and is left for a retry.
 				return failed
 			}
 			return nil
 		})
 	})
-	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
 	generateTestVideo(t, next, 3, oldTime)
 	res, err := imp.ImportDownload(ctx, importer.ImportRequest{
 		DownloadID: "dl-new", Title: "Arrival.2016.1080p.WEB-DL.x264-NEW",
-		SourcePath: filepath.Dir(next), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+		SourcePath: filepath.Dir(next), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove,
 	})
 	if !errors.Is(err, failed) {
 		t.Fatalf("import = %v, want the retried removal's error", err)
