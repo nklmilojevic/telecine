@@ -937,6 +937,12 @@ func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
 	return fsjournal.New(imp.store, fsys, fsjournal.WithRoots(all...), fsjournal.WithClock(imp.cfg.Clock))
 }
 
+// Journal returns a file journal over the importer's filesystem that may
+// change files under roots, for library changes made outside an import.
+func (imp *Importer) Journal(roots ...string) *fsjournal.Journal {
+	return imp.journal(roots)
+}
+
 // RescanMovie reconciles a movie's directory on disk with SQLite movie_files,
 // discovering new video files, lazily probing missing MediaInfo, and removing vanished DB entries.
 func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanResult, error) {

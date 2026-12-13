@@ -968,6 +968,11 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 	if err != nil {
 		return 0, fmt.Errorf("list episodes for series %d: %w", seriesID, err)
 	}
+	imp, err := s.buildTVImporter(ctx)
+	if err != nil {
+		return 0, err
+	}
+	j := imp.Journal(matchedRoot)
 	epsByFileID := make(map[int64][]domain.Episode)
 	for _, er := range epRows {
 		ep := episodeFromSQLC(er)
@@ -1034,26 +1039,12 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		if strings.TrimSpace(rawDest) == "" {
 			continue
 		}
-		if _, derr := importer.EnsureContained(matchedRoot, rawDest); derr != nil {
-			return renamed, derr
-		}
-		if err := os.MkdirAll(filepath.Dir(rawDest), 0o750); err != nil {
-			return renamed, fmt.Errorf("create target episode dir: %w", err)
-		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
 			return renamed, derr
 		}
-
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
-		}
-		if _, serr := os.Lstat(resolvedDest); serr == nil {
-			return renamed, fmt.Errorf("%w: %q", importer.ErrDestinationExists, resolvedDest)
-		}
-
-		if err := os.Rename(resolvedCurrent, resolvedDest); err != nil {
-			return renamed, fmt.Errorf("rename %q -> %q: %w", resolvedCurrent, resolvedDest, err)
 		}
 
 		rel, err := filepath.Rel(resolvedSeriesDir, resolvedDest)
@@ -1065,7 +1056,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		ef.RelativePath = filepath.ToSlash(rel)
 
 		now := s.nowFn().UTC()
-		err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		err = renameWithSubtitles(ctx, j, lock, resolvedCurrent, resolvedDest, func(q *sqlc.Queries) error {
 			qualJSON, merr := json.Marshal(ef.Quality)
 			if merr != nil {
 				return merr
@@ -1137,7 +1128,6 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 			return nil
 		})
 		if err != nil {
-			_ = os.Rename(resolvedDest, resolvedCurrent)
 			return renamed, err
 		}
 

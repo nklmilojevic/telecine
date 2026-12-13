@@ -1,0 +1,269 @@
+package scheduler_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+type renameFixture struct {
+	svc     *scheduler.Service
+	st      *store.Store
+	movieID int64
+	fileID  int64
+	dir     string
+}
+
+// newMovieRenameFixture catalogues the movie Arrival (2016) with one file
+// named name, and names movie files "{Movie Title} ({Release Year})".
+func newMovieRenameFixture(t *testing.T, name string) renameFixture {
+	t.Helper()
+	ctx := context.Background()
+	tmp := resolvedTempDir(t)
+	root := filepath.Join(tmp, "movies")
+	st := openTestStore(t, tmp)
+	_, movie := seedTestProfileAndMovie(t, st, root, "Arrival", 2016, 329865, "tt2543164")
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	path := filepath.Join(movie.Path, name)
+	seedFakeVideoFile(t, path, "movie-bytes", now)
+	row, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID:       movie.ID,
+		RelativePath:  name,
+		Path:          path,
+		Size:          11,
+		DateAdded:     now.Format(time.RFC3339),
+		QualityJson:   `{"quality":{"id":3,"name":"WEBDL-1080p"}}`,
+		LanguagesJson: `[{"id":1,"name":"English"}]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	naming, _ := json.Marshal(organizer.NamingConfig{
+		RenameMovies:        true,
+		StandardMovieFormat: "{Movie Title} ({Release Year})",
+		MovieFolderFormat:   "{Movie Title} ({Release Year})",
+	})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "naming", ValueJson: string(naming)}); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{Store: st, RootFolders: []string{root}, Clock: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return renameFixture{svc: svc, st: st, movieID: movie.ID, fileID: row.ID, dir: movie.Path}
+}
+
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func (f renameFixture) cataloguedPath(t *testing.T) string {
+	t.Helper()
+	row, err := f.st.ReadQueries().GetMovieFileByMovieID(context.Background(), f.movieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return row.Path
+}
+
+func TestRenameFilesRenamesTheSubtitlesAVideoOwns(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.srt"), "english")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.de.forced.srt"), "german forced")
+
+	n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil)
+	if err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v; want 1 file renamed", n, err)
+	}
+	want := []string{"Arrival (2016).de.forced.srt", "Arrival (2016).en.srt", "Arrival (2016).mkv"}
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
+		t.Fatalf("movie dir = %v, want %v", got, want)
+	}
+	if got := readFile(t, filepath.Join(f.dir, "Arrival (2016).en.srt")); got != "english" {
+		t.Fatalf("renamed subtitle holds %q", got)
+	}
+	if got := f.cataloguedPath(t); got != filepath.Join(f.dir, "Arrival (2016).mkv") {
+		t.Fatalf("catalogued path = %q", got)
+	}
+}
+
+func TestRenameFilesChangesOnlyTheCaseOfAName(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival (2016).mkv")
+	writeFile(t, filepath.Join(f.dir, "arrival (2016).en.srt"), "english")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v; want 1 file renamed", n, err)
+	}
+	want := []string{"Arrival (2016).en.srt", "Arrival (2016).mkv"}
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
+		t.Fatalf("movie dir = %v, want %v", got, want)
+	}
+	if got := readFile(t, filepath.Join(f.dir, "Arrival (2016).mkv")); got != "movie-bytes" {
+		t.Fatalf("renamed video holds %q", got)
+	}
+	if got := f.cataloguedPath(t); got != filepath.Join(f.dir, "Arrival (2016).mkv") {
+		t.Fatalf("catalogued path = %q", got)
+	}
+}
+
+func TestRenameFilesKeepsAFileAlreadyAtTheNewName(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	taken := filepath.Join(f.dir, "Arrival (2016).mkv")
+	writeFile(t, taken, "someone else's file")
+
+	if _, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil {
+		t.Fatal("RenameFiles replaced a file at the new name without an error")
+	}
+	if got := readFile(t, taken); got != "someone else's file" {
+		t.Fatalf("file at the new name holds %q", got)
+	}
+	old := filepath.Join(f.dir, "arrival.2016.web.mkv")
+	if got := readFile(t, old); got != "movie-bytes" {
+		t.Fatalf("video holds %q", got)
+	}
+	if got := f.cataloguedPath(t); got != old {
+		t.Fatalf("catalogued path = %q, want the unchanged %q", got, old)
+	}
+}
+
+func TestRenameFilesWaitsForTheMovieLock(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	lock, err := fsjournal.LockMedia(ctx, f.st, fsjournal.Movie(f.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.svc.RenameFiles(ctx, f.movieID, nil)
+		done <- err
+	}()
+	waitCtx, stopWaiting := context.WithCancel(ctx)
+	defer stopWaiting()
+	contended := make(chan error, 1)
+	go func() { contended <- fsjournal.WaitForContention(waitCtx, f.st, fsjournal.Movie(f.movieID)) }()
+	select {
+	case err := <-contended:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case err := <-done:
+		t.Fatalf("RenameFiles returned (%v) while another holder had the movie's lock", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, "arrival.2016.web.mkv")); err != nil {
+		t.Fatalf("the video was renamed while another holder had the movie's lock: %v", err)
+	}
+	lock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("RenameFiles after the lock was released: %v", err)
+	}
+	if got := f.cataloguedPath(t); got != filepath.Join(f.dir, "Arrival (2016).mkv") {
+		t.Fatalf("catalogued path = %q", got)
+	}
+}
+
+func TestRenameSeriesRenamesAnEpisodeAndItsSubtitleByCase(t *testing.T) {
+	ctx := context.Background()
+	tmp := resolvedTempDir(t)
+	root := filepath.Join(tmp, "tv")
+	st := openTestStore(t, tmp)
+	_, series, eps := seedTestSeriesAndEpisodes(t, st, root, "Severance", 371980, 1, 1)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	dir := filepath.Join(series.Path, "Season 1")
+	path := filepath.Join(dir, "severance - s01e01.mkv")
+	seedFakeVideoFile(t, path, "episode-bytes", now)
+	writeFile(t, filepath.Join(dir, "severance - s01e01.en.srt"), "english")
+	ef, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      series.ID,
+		SeasonNumber:  1,
+		RelativePath:  "Season 1/severance - s01e01.mkv",
+		Path:          path,
+		Size:          13,
+		DateAdded:     now.Format(time.RFC3339),
+		QualityJson:   `{"quality":{"id":3,"name":"WEBDL-1080p"}}`,
+		LanguagesJson: `[{"id":1,"name":"English"}]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WriteQueries().SetEpisodeFileID(ctx, sqlc.SetEpisodeFileIDParams{
+		EpisodeFileID: sql.NullInt64{Int64: ef.ID, Valid: true},
+		ID:            eps[0].ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	naming, _ := json.Marshal(domain.TVNamingConfig{
+		RenameEpisodes:        true,
+		StandardEpisodeFormat: "{Series Title} - S{season:00}E{episode:00}",
+		SeasonFolderFormat:    "Season {season}",
+		SeriesFolderFormat:    "{Series Title}",
+	})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "tv_naming", ValueJson: string(naming)}); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{Store: st, RootFolders: []string{root}, Clock: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := svc.RenameSeries(ctx, []int64{series.ID}, nil); err != nil || n != 1 {
+		t.Fatalf("RenameSeries = %d, %v; want 1 file renamed", n, err)
+	}
+	want := []string{"Severance - S01E01.en.srt", "Severance - S01E01.mkv"}
+	if got := dirNames(t, dir); !slices.Equal(got, want) {
+		t.Fatalf("season dir = %v, want %v", got, want)
+	}
+	row, err := st.ReadQueries().GetEpisodeFile(ctx, ef.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Path != filepath.Join(dir, "Severance - S01E01.mkv") {
+		t.Fatalf("catalogued path = %q", row.Path)
+	}
+}

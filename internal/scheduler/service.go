@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,6 +17,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/indexer"
 	"github.com/nklmilojevic/telecine/internal/library"
@@ -2075,6 +2075,11 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 	if !ok {
 		return 0, fmt.Errorf("movie %d not found", movieID)
 	}
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(movieID))
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Unlock()
 
 	roots, err := s.loadRootFolders(ctx)
 	if err != nil {
@@ -2116,6 +2121,11 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 	if err != nil {
 		return 0, fmt.Errorf("list movie files for movie %d: %w", movieID, err)
 	}
+	imp, err := s.buildImporter(ctx)
+	if err != nil {
+		return 0, err
+	}
+	j := imp.Journal(matchedRoot)
 
 	wanted := make(map[int64]struct{}, len(fileIDs))
 	for _, id := range fileIDs {
@@ -2172,26 +2182,12 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		if strings.TrimSpace(rawDest) == "" {
 			continue
 		}
-		if _, derr := importer.EnsureContained(matchedRoot, rawDest); derr != nil {
-			return renamed, derr
-		}
-		if err := os.MkdirAll(filepath.Dir(rawDest), 0o750); err != nil {
-			return renamed, fmt.Errorf("create target dir: %w", err)
-		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
 			return renamed, derr
 		}
-
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
-		}
-		if _, serr := os.Lstat(resolvedDest); serr == nil {
-			return renamed, fmt.Errorf("%w: %q", importer.ErrDestinationExists, resolvedDest)
-		}
-
-		if err := os.Rename(resolvedCurrent, resolvedDest); err != nil {
-			return renamed, fmt.Errorf("rename %q -> %q: %w", resolvedCurrent, resolvedDest, err)
 		}
 
 		rel, err := filepath.Rel(resolvedMovieDir, resolvedDest)
@@ -2203,7 +2199,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		mf.RelativePath = filepath.ToSlash(rel)
 
 		now := s.nowFn().UTC()
-		err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		err = renameWithSubtitles(ctx, j, lock, resolvedCurrent, resolvedDest, func(q *sqlc.Queries) error {
 			qualJSON, merr := json.Marshal(mf.Quality)
 			if merr != nil {
 				return merr
@@ -2270,7 +2266,6 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 			return herr
 		})
 		if err != nil {
-			_ = os.Rename(resolvedDest, resolvedCurrent)
 			return renamed, err
 		}
 
