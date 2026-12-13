@@ -11,14 +11,16 @@ tv/import-with-sidecars	commit fsjournal.(*Journal).withTx #3	I4	tv:pending_side
 tv/import-with-sidecars	commit fsjournal.(*Journal).withTx #4	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	commit fsjournal.(*Journal).withTx #5	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	commit fsjournal.(*Journal).withTx #6	I4	tv:pending_sidecars:1:1:SEV1080
+tv/import-with-sidecars	commit fsjournal.(*Journal).withTx #7	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	commit importer.(*Importer).recordEpisodeImportPlan #1	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	link downloads/Severance.S01.1080p.WEB-DL.x264-GRP/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv #1	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	mkdir downloads/Severance.S01.1080p.WEB-DL.x264-GRP/.telecine-source-* #1	I4	tv:pending_sidecars:1:1:SEV1080
-tv/import-with-sidecars	mkdir tv/Severance/Season 1 #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/import-with-sidecars	mkdir tv/Severance/Season 1.1.telecine.tmp #1	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	remove downloads/Severance.S01.1080p.WEB-DL.x264-GRP/.telecine-source-* #1	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	remove downloads/Severance.S01.1080p.WEB-DL.x264-GRP/.telecine-source-*/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv #1	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	rename downloads/Severance.S01.1080p.WEB-DL.x264-GRP/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt -> tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt #1	I4	tv:pending_sidecars:1:1:SEV1080
 tv/import-with-sidecars	rename downloads/Severance.S01.1080p.WEB-DL.x264-GRP/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv -> downloads/Severance.S01.1080p.WEB-DL.x264-GRP/.telecine-source-*/Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv (no replace) #1	I4	tv:pending_sidecars:1:1:SEV1080
+tv/import-with-sidecars	rename tv/Severance/Season 1.1.telecine.tmp -> tv/Severance/Season 1 (no replace) #1	I4	tv:pending_sidecars:1:1:SEV1080
 tv/rename	commit scheduler.(*Service).renameSeriesFiles #1	I1	episode_files/1 tv/Severance/Season 1/misnamed.mkv
 tv/upgrade-with-sidecars	commit fsjournal.(*Journal).withTx #1	I4	tv:pending_sidecars:1:1:SEV1080
 tv/upgrade-with-sidecars	commit fsjournal.(*Journal).withTx #2	I4	tv:pending_sidecars:1:1:SEV1080
