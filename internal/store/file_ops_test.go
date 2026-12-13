@@ -1,0 +1,145 @@
+package store_test
+
+import (
+	"context"
+	"database/sql"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	q := s.WriteQueries()
+	insert := func(group string, seq int64, mediaType string, mediaID int64) sqlc.FileOp {
+		t.Helper()
+		row, err := q.InsertFileOp(ctx, sqlc.InsertFileOpParams{
+			GroupID: group, Seq: seq, MediaType: mediaType, MediaID: mediaID,
+			Kind: "place", Src: "/s", Dst: "/d", SrcIdentity: "{}", DstIdentity: "{}",
+			CreatedAt: "2026-01-01T00:00:00Z",
+		})
+		if err != nil {
+			t.Fatalf("insert %s/%d: %v", group, seq, err)
+		}
+		if row.Status != "intent" || row.FinishedAt.Valid {
+			t.Fatalf("new op = %+v, want an open intent", row)
+		}
+		return row
+	}
+	b2 := insert("b", 2, "movie", 1)
+	a1 := insert("a", 1, "series", 1)
+	b1 := insert("b", 1, "movie", 1)
+	insert("c", 1, "movie", 2)
+	if _, err := q.InsertFileOp(ctx, sqlc.InsertFileOpParams{
+		GroupID: "b", Seq: 1, MediaType: "movie", MediaID: 1,
+		Kind: "place", Src: "/s", Dst: "/d", SrcIdentity: "{}", DstIdentity: "{}",
+		CreatedAt: "2026-01-01T00:00:00Z",
+	}); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("a repeated seq within group b = %v, want a uniqueness violation", err)
+	}
+
+	n, err := q.CommitFileOpGroup(ctx, "b")
+	if err != nil || n != 2 {
+		t.Fatalf("commit group b = %d, %v", n, err)
+	}
+	if n, err := q.CommitFileOpGroup(ctx, "b"); err != nil || n != 0 {
+		t.Fatalf("second commit of group b = %d, %v; want zero updates", n, err)
+	}
+	if n, err := q.MarkFileOpDone(ctx, sqlc.MarkFileOpDoneParams{FinishedAt: sql.NullString{String: "x", Valid: true}, ID: a1.ID}); err != nil || n != 0 {
+		t.Fatalf("marking an uncommitted intent done = %d, %v; want zero updates", n, err)
+	}
+	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: `{"size":42}`, ID: a1.ID}); err != nil || n != 1 {
+		t.Fatalf("recording an intent's identity = %d, %v; want one update", n, err)
+	}
+	if rows, err := q.ListFileOpsByGroup(ctx, "a"); err != nil || len(rows) != 1 || rows[0].DstIdentity != `{"size":42}` {
+		t.Fatalf("recorded identity = %+v, %v", rows, err)
+	}
+	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: "{}", ID: 9999}); err != nil || n != 0 {
+		t.Fatalf("recording a missing op's identity = %d, %v; want zero updates", n, err)
+	}
+	if n, err := q.SetFileOpDstIdentity(ctx, sqlc.SetFileOpDstIdentityParams{DstIdentity: "{}", ID: b1.ID}); err != nil || n != 0 {
+		t.Fatalf("recording an applied op's identity = %d, %v; want zero updates", n, err)
+	}
+
+	open, err := q.ListOpenFileOps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opKeys(open); got != "a1:intent b1:applied b2:applied c1:intent" {
+		t.Fatalf("open ops = %s", got)
+	}
+	movie1, err := q.ListOpenFileOpsForMedia(ctx, sqlc.ListOpenFileOpsForMediaParams{MediaType: "movie", MediaID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opKeys(movie1); got != "b1:applied b2:applied" {
+		t.Fatalf("open ops for movie 1 = %s", got)
+	}
+
+	finished := sql.NullString{String: "2026-01-02T00:00:00Z", Valid: true}
+	if n, err := q.MarkFileOpDone(ctx, sqlc.MarkFileOpDoneParams{FinishedAt: finished, ID: b1.ID}); err != nil || n != 1 {
+		t.Fatalf("mark done = %d, %v", n, err)
+	}
+	if n, err := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: a1.ID}); err != nil || n != 1 {
+		t.Fatalf("abort = %d, %v", n, err)
+	}
+	if n, err := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: b1.ID}); err != nil || n != 0 {
+		t.Fatalf("abort of finished op = %d, %v; want zero updates", n, err)
+	}
+	open, err = q.ListOpenFileOps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opKeys(open); got != "b2:applied c1:intent" {
+		t.Fatalf("open ops after finishing = %s", got)
+	}
+	movie1, err = q.ListOpenFileOpsForMedia(ctx, sqlc.ListOpenFileOpsForMediaParams{MediaType: "movie", MediaID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opKeys(movie1); got != "b2:applied" {
+		t.Fatalf("open ops for movie 1 after finishing = %s", got)
+	}
+	aborted, err := q.ListFileOpsByGroup(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aborted) != 1 || aborted[0].Status != "aborted" || aborted[0].FinishedAt != finished {
+		t.Fatalf("aborted op = %+v", aborted)
+	}
+	group, err := q.ListFileOpsByGroup(ctx, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opKeys(group); got != "b1:done b2:applied" || !group[0].FinishedAt.Valid {
+		t.Fatalf("group b = %s", got)
+	}
+
+	if n, err := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: b2.ID}); err != nil || n != 1 {
+		t.Fatalf("abort of applied op = %d, %v; want one update", n, err)
+	}
+	group, err = q.ListFileOpsByGroup(ctx, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opKeys(group); got != "b1:done b2:aborted" || group[1].FinishedAt != finished {
+		t.Fatalf("group b after aborting its applied op = %+v", group)
+	}
+	if open, err := q.ListOpenFileOps(ctx); err != nil || opKeys(open) != "c1:intent" {
+		t.Fatalf("open ops after aborting an applied op = %s, %v", opKeys(open), err)
+	}
+}
+
+func opKeys(rows []sqlc.FileOp) string {
+	out := ""
+	for i, r := range rows {
+		if i > 0 {
+			out += " "
+		}
+		out += r.GroupID + strconv.FormatInt(r.Seq, 10) + ":" + r.Status
+	}
+	return out
+}
