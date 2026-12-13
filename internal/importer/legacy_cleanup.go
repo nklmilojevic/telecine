@@ -557,16 +557,21 @@ func LegacySubtitleTransfersPending(ctx context.Context, st *store.Store, client
 	want := strings.ToUpper(strings.TrimSpace(downloadID))
 	for _, row := range rows {
 		// The key is prefix + client + ":" + series + ":" + download ID.
+		// A key that cannot be read may belong to any download.
 		parts := strings.SplitN(strings.TrimPrefix(row.CacheKey, legacyPendingSidecarsPrefix), ":", 3)
-		if len(parts) != 3 {
+		if len(parts) != 3 || parts[0] != strconv.FormatInt(clientID, 10) && !isDecimal(parts[0]) {
 			return true, nil
 		}
-		client, err := strconv.ParseInt(parts[0], 10, 64)
-		if err != nil || (client == clientID && strings.ToUpper(strings.TrimSpace(parts[2])) == want) {
+		if parts[0] == strconv.FormatInt(clientID, 10) && strings.ToUpper(strings.TrimSpace(parts[2])) == want {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func isDecimal(s string) bool {
+	_, err := strconv.ParseUint(s, 10, 64)
+	return err == nil
 }
 
 // plainSHA256 is the hex SHA-256 of a regular file's content, or "".
