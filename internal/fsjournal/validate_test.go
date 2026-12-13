@@ -248,13 +248,8 @@ func TestCopyRollbackKeepsTheCopyWhenTheSourceIsGone(t *testing.T) {
 	}
 	// The directory the group made keeps the copy too, so it is reported
 	// alongside it; neither is left for a retry.
-	if len(report.Problems) == 0 || !strings.Contains(report.Problems[0].Path, "M.mkv") {
+	if !problemsAt(report, "/library/M/M.mkv", "/library/M") {
 		t.Fatalf("problems = %+v", report.Problems)
-	}
-	for _, p := range report.Problems {
-		if p.Retry {
-			t.Fatalf("problems = %+v", report.Problems)
-		}
 	}
 }
 
