@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,15 +19,30 @@ import (
 )
 
 // ErrMovieMoveFailed wraps a failure to move a movie's folder on disk. The
-// folder and the catalog are left as they were.
+// folder and the catalog are left as they were, unless the error also
+// reports a rollback that did not finish, which recovery completes.
 var ErrMovieMoveFailed = errors.New("move movie directory")
+
+// errRollbackUnresolved marks a failed group whose rollback did not finish:
+// its files are as recovery will find them, not as they were.
+var errRollbackUnresolved = errors.New("rolling back the file operations did not finish")
+
+// catalogError is the error a group's commit callback returned; the group
+// rolled its files back.
+type catalogError struct{ err error }
+
+func (e catalogError) Error() string { return e.err.Error() }
+func (e catalogError) Unwrap() error { return e.err }
 
 // moveMovie moves the movie folder at oldPath to newPath as one journal
 // group and runs commit in its commit transaction, so the folder and the
 // catalog change together. A move within one filesystem renames the folder.
 // Across filesystems it copies every file, keeping modes and modification
 // times, and removes the source only after the commit. It reports false when
-// there is nothing on disk to move, leaving the commit to the caller.
+// there is nothing on disk to move, leaving the commit to the caller. An
+// error from commit is returned as it is once the files are back; a move
+// whose commit landed is reported as done even if removing its source has
+// to wait for recovery.
 func (s *Service) moveMovie(ctx context.Context, lock *fsjournal.MediaLock, movieID int64, oldPath, newPath string, commit func(q *sqlc.Queries) error) (bool, error) {
 	if strings.TrimSpace(oldPath) == "" || strings.TrimSpace(newPath) == "" || filepath.Clean(oldPath) == filepath.Clean(newPath) {
 		return false, nil
@@ -64,55 +80,114 @@ func (s *Service) moveMovie(ctx context.Context, lock *fsjournal.MediaLock, movi
 		return true, s.store.WithDurableTx(ctx, commit)
 	}
 
-	roots, err := configuredRootFolders(ctx, s.store)
+	j, err := s.movieJournal(ctx)
 	if err != nil {
 		return false, err
 	}
-	j := fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(s.nowFn))
-	err = runMoveGroup(ctx, j, lock, commit, func(g *fsjournal.Group) (func() error, error) {
+	committed, err := runGroup(ctx, j, lock, commit, func(g *fsjournal.Group) (func() error, error) {
 		g.MoveDir(from, to)
 		return nil, nil
 	})
-	if errors.Is(err, syscall.EXDEV) {
-		err = runMoveGroup(ctx, j, lock, commit, func(g *fsjournal.Group) (func() error, error) {
+	if !committed && errors.Is(err, syscall.EXDEV) && !errors.Is(err, errRollbackUnresolved) {
+		committed, err = runGroup(ctx, j, lock, commit, func(g *fsjournal.Group) (func() error, error) {
 			return planTreeCopy(ctx, g, from, to)
 		})
 	}
-	if err != nil {
+	var catalogErr catalogError
+	switch {
+	case committed:
+		if err != nil {
+			slog.WarnContext(ctx, "moved the movie folder; removing what is left of the old one waits for the movie's next change or startup",
+				slog.Int64("movie_id", movieID), slog.String("from", from), slog.String("to", to), slog.Any("error", err))
+		}
+		return true, nil
+	case errors.As(err, &catalogErr) && !errors.Is(err, errRollbackUnresolved):
+		return false, catalogErr.err
+	default:
 		return false, fmt.Errorf("%w: %w", ErrMovieMoveFailed, err)
 	}
-	return true, nil
 }
 
-// runMoveGroup builds one group with plan, applies it, runs the check plan
-// returns before the commit, and finishes it. A failure before the commit
-// rolls the group back.
-func runMoveGroup(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Group) (func() error, error)) error {
+// movieJournal returns the journal movie folder changes run on, over the
+// root folders.
+func (s *Service) movieJournal(ctx context.Context) (*fsjournal.Journal, error) {
+	roots, err := configuredRootFolders(ctx, s.store)
+	if err != nil {
+		return nil, err
+	}
+	return fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(s.nowFn)), nil
+}
+
+// SettleMovie finishes or undoes the open journal groups of the movie lock
+// holds, such as a move whose source removal was interrupted, so nothing
+// half done is read as the movie's state.
+func (s *Service) SettleMovie(ctx context.Context, lock *fsjournal.MediaLock) error {
+	j, err := s.movieJournal(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := j.Settle(ctx, lock); err != nil {
+		return fmt.Errorf("finish earlier file operations of %s: %w", lock.Media(), err)
+	}
+	return nil
+}
+
+// runGroup builds one group with plan, applies it, runs the check plan
+// returns before the commit, commits it and finishes it. A failure before
+// the commit rolls the group back; an error from commit comes back as a
+// catalogError, and one the rollback met is joined as
+// errRollbackUnresolved. Once the commit lands it reports committed, with
+// any error or refusal finishing met, which recovery takes up.
+func runGroup(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Group) (func() error, error)) (committed bool, err error) {
 	g, err := j.Begin(ctx, lock, 0)
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer func() { _, _ = g.Close(context.WithoutCancel(ctx)) }()
+	defer func() {
+		if committed {
+			return
+		}
+		report, cerr := g.Close(context.WithoutCancel(ctx))
+		if rerr := errors.Join(cerr, problemsError(report.Problems)); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("%w: %w", errRollbackUnresolved, rerr))
+		}
+	}()
 	check, err := plan(g)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := g.Intend(ctx); err != nil {
-		return err
+		return false, err
 	}
 	if err := g.Apply(ctx); err != nil {
-		return err
+		return false, err
 	}
 	if check != nil {
 		if err := check(); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if err := g.Commit(ctx, commit); err != nil {
-		return err
+	var commitErr error
+	if err := g.Commit(ctx, func(q *sqlc.Queries) error {
+		commitErr = commit(q)
+		return commitErr
+	}); err != nil {
+		if commitErr != nil {
+			return false, catalogError{err}
+		}
+		return false, err
 	}
-	_, err = g.Finish(ctx)
-	return err
+	report, err := g.Finish(context.WithoutCancel(ctx))
+	return true, errors.Join(err, problemsError(report.Problems))
+}
+
+// problemsError joins the problems a group reported, nil for none.
+func problemsError(problems []fsjournal.Problem) error {
+	var errs []error
+	for _, p := range problems {
+		errs = append(errs, errors.New(p.String()))
+	}
+	return errors.Join(errs...)
 }
 
 // planTreeCopy adds the ops that copy the tree at from to to and remove the

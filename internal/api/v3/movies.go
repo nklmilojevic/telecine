@@ -1261,6 +1261,12 @@ func (s *Server) deleteMovieFileAndDisk(ctx context.Context, id int64) error {
 		return err
 	}
 	defer lock.Unlock()
+	if s.library != nil {
+		// A move whose source removal was interrupted needs its destination.
+		if err := s.library.SettleMovie(ctx, lock); err != nil {
+			return err
+		}
+	}
 
 	// A move may have updated the file path while deletion waited for the movie lock.
 	row, err = q.GetMovieFile(ctx, id)

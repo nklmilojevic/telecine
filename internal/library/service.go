@@ -427,6 +427,9 @@ func (s *Service) UpdateMovieWithMove(
 		return nil, err
 	}
 	defer lock.Unlock()
+	if err := s.SettleMovie(ctx, lock); err != nil {
+		return nil, err
+	}
 
 	curRow, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -577,6 +580,14 @@ func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie) e
 	if err != nil {
 		return err
 	}
+	lock, err := s.LockMovie(ctx, cleaned.ID)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	if err := s.SettleMovie(ctx, lock); err != nil {
+		return err
+	}
 	current, err := s.store.ReadQueries().GetMovie(ctx, cleaned.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMovieNotFound
@@ -617,6 +628,11 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 		return err
 	}
 	defer lock.Unlock()
+	// An interrupted move must finish before the folder is deleted: its
+	// source removal needs the destination it copied to.
+	if err := s.SettleMovie(ctx, lock); err != nil {
+		return err
+	}
 
 	existing, err := s.GetMovie(ctx, id)
 	if err != nil {

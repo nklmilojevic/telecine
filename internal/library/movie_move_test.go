@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -368,5 +369,157 @@ func TestUpdateMovieWithMoveRenamesAFolderHoldingAFileTheServiceCannotRead(t *te
 	}
 	if info, err := os.Lstat(filepath.Join(dest, "notes.txt")); err != nil || info.Mode().Perm() != 0 {
 		t.Fatalf("unreadable file after move: %v, %v", info, err)
+	}
+}
+
+// failingFS fails the operations fail selects with errBlocked while it is
+// armed, after the cross-device rule for the second root folder.
+type failingFS struct {
+	armed atomic.Bool
+	fail  func(op, from, to string) bool
+}
+
+var errBlocked = errors.New("blocked by the test")
+
+func (f *failingFS) fs(rootB string) fsjournal.FS {
+	return hookfs.CrossDevice(rootB, func(op, from, to string) error {
+		if f.armed.Load() && f.fail(op, from, to) {
+			return errBlocked
+		}
+		return nil
+	})
+}
+
+func (e *moveEnv) refuseCatalogWrites(table string) {
+	e.t.Helper()
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `CREATE TRIGGER refuse_`+table+` BEFORE UPDATE ON `+table+`
+		BEGIN SELECT RAISE(ABORT, 'refused by the test'); END`); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestUpdateMovieWithMoveReturnsAnUnknownQualityProfileAsACatalogError(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	cur, err := e.svc.GetMovie(e.ctx, e.movieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, next := cur.Path, *cur
+	next.RootFolderPath, next.Path, next.QualityProfileID = e.rootB, filepath.Join(e.rootB, "Arrival (2016)"), 9999
+	_, err = e.svc.UpdateMovieWithMove(e.ctx, next, library.MovieUpdateOptions{ExpectedOldPath: &old, MoveFiles: true})
+	if err == nil || errors.Is(err, library.ErrMovieMoveFailed) {
+		t.Fatalf("UpdateMovieWithMove = %v; want the catalog's error, not a failed move", err)
+	}
+	e.assertUnmoved(next.Path)
+}
+
+func TestUpdateMovieWithMoveUndoesACrossDeviceCopyWhoseCatalogWriteFails(t *testing.T) {
+	e := newMoveEnv(t, crossDevice)
+	e.refuseCatalogWrites("movie_files")
+	dest := filepath.Join(e.rootB, "Arrival (2016)")
+	if _, err := e.move(dest); err == nil || !strings.Contains(err.Error(), "refused by the test") || errors.Is(err, library.ErrMovieMoveFailed) {
+		t.Fatalf("move = %v; want the catalog's error", err)
+	}
+	e.assertUnmoved(dest)
+}
+
+func TestUpdateMovieWithMoveReportsARollbackItCouldNotFinish(t *testing.T) {
+	f := &failingFS{}
+	e := newMoveEnv(t, f.fs)
+	dest := filepath.Join(e.rootA, "Arrival")
+	f.fail = func(op, from, _ string) bool { return op == "rename" && from == dest }
+	e.refuseCatalogWrites("movie_files")
+	f.armed.Store(true)
+	cur, err := e.svc.GetMovie(e.ctx, e.movieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, next := cur.Path, *cur
+	next.Path = dest
+	_, err = e.svc.UpdateMovieWithMove(e.ctx, next, library.MovieUpdateOptions{ExpectedOldPath: &old, MoveFiles: true})
+	if !errors.Is(err, errBlocked) || !strings.Contains(err.Error(), "refused by the test") {
+		t.Fatalf("UpdateMovieWithMove = %v; want both the catalog error and the failed rollback", err)
+	}
+}
+
+// committedMoveWithoutCleanup moves the movie across filesystems while
+// removing its source fails, and returns the destination.
+func committedMoveWithoutCleanup(t *testing.T) (*moveEnv, string) {
+	t.Helper()
+	f := &failingFS{}
+	e := newMoveEnv(t, f.fs)
+	f.fail = func(op, from, _ string) bool {
+		return op == "remove" && strings.HasPrefix(from, e.src+string(filepath.Separator))
+	}
+	f.armed.Store(true)
+	dest := filepath.Join(e.rootB, "Arrival (2016)")
+	m, err := e.move(dest)
+	if err != nil {
+		t.Fatalf("move = %v; want the committed move reported as done", err)
+	}
+	if m.Path != dest || e.cataloguedFile() != filepath.Join(dest, "Arrival (2016).mkv") {
+		t.Fatalf("movie = %q, file = %q", m.Path, e.cataloguedFile())
+	}
+	if _, err := os.Lstat(e.src); err != nil {
+		t.Fatalf("source after a failed cleanup: %v", err)
+	}
+	f.armed.Store(false)
+	return e, dest
+}
+
+func TestUpdateMovieWithMoveReportsACommittedMoveWhoseCleanupFailedAsDone(t *testing.T) {
+	committedMoveWithoutCleanup(t)
+}
+
+func TestUpdateMovieWithMoveFinishesAnEarlierMovesCleanupFirst(t *testing.T) {
+	e, dest := committedMoveWithoutCleanup(t)
+	again := filepath.Join(e.rootB, "Arrival")
+	cur, err := e.svc.GetMovie(e.ctx, e.movieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := *cur
+	next.Path = again
+	if _, err := e.svc.UpdateMovieWithMove(e.ctx, next, library.MovieUpdateOptions{ExpectedOldPath: &dest, MoveFiles: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(e.src); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the earlier move's source survived: %v", err)
+	}
+	assertContent(t, filepath.Join(again, "Arrival (2016).mkv"), "video")
+}
+
+func TestDeleteMovieFinishesAnEarlierMovesCleanupFirst(t *testing.T) {
+	e, dest := committedMoveWithoutCleanup(t)
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{e.src, dest} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s survived deleting the movie with its files: %v", p, err)
+		}
+	}
+}
+
+func TestUpdateMovieWithMoveRefusesAStaleEditThatMovesNothing(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	cur, err := e.svc.GetMovie(e.ctx, e.movieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, next := filepath.Join(e.rootB, "Arrival (2016)"), *cur
+	next.Title = "Arrival (Edited)"
+	if _, err := e.svc.UpdateMovieWithMove(e.ctx, next, library.MovieUpdateOptions{ExpectedOldPath: &stale}); !errors.Is(err, library.ErrMoviePathConflict) {
+		t.Fatalf("UpdateMovieWithMove = %v, want ErrMoviePathConflict", err)
+	}
+	if m, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil || m.Title != "Arrival" || m.Path != e.src {
+		t.Fatalf("movie after a refused stale edit = %+v, %v", m, err)
+	}
+}
+
+func assertContent(t *testing.T, path, want string) {
+	t.Helper()
+	if b, err := os.ReadFile(path); err != nil || string(b) != want {
+		t.Fatalf("%s = %q, %v; want %q", path, b, err, want)
 	}
 }
