@@ -112,8 +112,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}, nil
 }
 
-// LockMovie acquires the per-movie mutation lock for movieID, returning the held
-// lock or ctx.Err() if ctx is canceled while waiting.
+// LockMovie acquires the per-movie mutation lock for a positive movieID.
+// The caller must call Unlock on the returned lock. LockMovie returns an error
+// for a nonpositive movieID or if ctx ends before the lock is acquired.
 func (s *Service) LockMovie(ctx context.Context, movieID int64) (*fsjournal.MediaLock, error) {
 	return fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(movieID))
 }
