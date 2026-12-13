@@ -488,10 +488,21 @@ func transferred(r release, hardlink bool) verifyFunc {
 
 // recycled is a postcondition for upgrades with a recycle bin: after a
 // completed run the replaced file's content is at rel under the bin.
-func recycled(rel, content string) verifyFunc {
+// recycled checks that the replaced file at rel below the library reached
+// the recycle bin. With library set it checks every replay too: after
+// recovery the file is either still in the library or in the bin, never
+// gone.
+func recycled(rel, content string, library func(*World) string) verifyFunc {
 	return func(_ context.Context, w *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
 		if crashedAt != nil {
-			return nil, nil
+			if library == nil {
+				return nil, nil
+			}
+			if _, err := os.Lstat(filepath.Join(library(w), rel)); err == nil {
+				return nil, nil
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
 		}
 		b, err := os.ReadFile(filepath.Join(w.RecycleBin, rel))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -569,7 +580,7 @@ func scenarios() []Scenario {
 			},
 			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
 			Setup:     importFirst(arrival720, arrival1080, "movies"), Run: runPoll,
-			Verify:  all(imported(arrival1080), recycled("Arrival (2016)/Arrival.2016.720p.WEB-DL.x264-OLD.mkv", arrival720.videos["Arrival.2016.720p.WEB-DL.x264-OLD.mkv"])),
+			Verify:  all(imported(arrival1080), recycled("Arrival (2016)/Arrival.2016.720p.WEB-DL.x264-OLD.mkv", arrival720.videos["Arrival.2016.720p.WEB-DL.x264-OLD.mkv"], func(w *World) string { return w.Movies })),
 			Keepers: concat(arrival1080.keepers(), arrival720.keepers()),
 		},
 		{
@@ -684,7 +695,7 @@ func scenarios() []Scenario {
 			},
 			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
 			Setup:     importFirst(severance720, severance1080, "tv"), Run: runPoll,
-			Verify:  all(imported(severance1080), recycled("Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv", severance720.videos["Severance.S01E01.720p.WEB-DL.x264-OLD.mkv"])),
+			Verify:  all(imported(severance1080), recycled("Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv", severance720.videos["Severance.S01E01.720p.WEB-DL.x264-OLD.mkv"], nil)),
 			Keepers: concat(severance1080.keepers(), severance720.keepers()),
 		},
 		{
