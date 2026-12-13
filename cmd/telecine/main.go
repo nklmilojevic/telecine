@@ -116,6 +116,9 @@ func run(
 	case "import-bazarr":
 		return runImportBazarrCmd(ctx, args[1:], stdout, stderr, lookupEnv)
 
+	case "doctor":
+		return runDoctorCmd(ctx, args[1:], stdout, stderr, lookupEnv)
+
 	case "version":
 		if len(args) > 1 {
 			_, _ = fmt.Fprintf(stderr, "telecine version: unexpected arguments: %s\n", strings.Join(args[1:], " "))
@@ -144,6 +147,7 @@ Commands:
   import-sonarr    Migrate configuration and series library data from Sonarr
   import-prowlarr  Migrate indexers, proxies, and clients from Prowlarr
   import-bazarr    Migrate subtitle profiles, providers, and history from Bazarr
+  doctor           Check library files and pending operations for lifecycle invariant violations (read-only)
   version          Print version, commit, build date, and Go runtime version
 
 Run "telecine serve --help" for serve flags.
