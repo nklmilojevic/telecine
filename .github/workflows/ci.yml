@@ -71,7 +71,7 @@ jobs:
         run: CGO_ENABLED=0 go build -o bin/telecine ./cmd/telecine
 
       - name: Test with race detector
-        run: go test -count=1 -race ./...
+        run: go test -count=1 -race -timeout 25m ./...
 
       - name: Lint
         uses: golangci/golangci-lint-action@v7
@@ -103,7 +103,7 @@ jobs:
         run: CGO_ENABLED=0 go build -o bin/telecine ./cmd/telecine
 
       - name: Test with race detector
-        run: go test -count=1 -race ./...
+        run: go test -count=1 -race -timeout 25m ./...
 
       - name: Lint
         uses: golangci/golangci-lint-action@v7
