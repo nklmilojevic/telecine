@@ -1164,3 +1164,53 @@ func TestMoveDirMakesTheMovedFilesDurableBeforeCommit(t *testing.T) {
 		t.Fatalf("committed move lost the moved files: %v", e.ffs.Tree())
 	}
 }
+
+func TestACommittedUpgradeThatLostItsKeeperKeepsTheOldFileInItsHold(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))
+	e.ffs.WriteFile("/library/M/M.mkv", []byte("old"))
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Place("/downloads/new.mkv", "/library/M/M.mkv", fsjournal.PlaceLink)
+		g.Retire("/library/M/M.mkv", "/library/M/M.mkv")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	hold := fileOps(t, e.st)[1].HoldPath
+	if err := e.ffs.Remove("/library/M/M.mkv"); err != nil {
+		t.Fatal(err)
+	}
+	e.fs.arm("syncdir", "/library/M")
+	report, err := g.Finish(ctx)
+	problems := report.Problems
+	if errors.Is(err, fsjournal.ErrPending) {
+		e.lock.Unlock()
+		r, err := e.j.Recover(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		problems = append(problems, r.Problems...)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	var refused bool
+	for _, p := range problems {
+		refused = refused || (p.Kind == fsjournal.KindRetire && !p.Retry)
+	}
+	if !refused {
+		t.Fatalf("problems = %+v, want the lost keeper reported", problems)
+	}
+	if e.content("/library/M/M.mkv") == sha("old") {
+		t.Fatal("the old file was restored to the path the catalog gave its replacement")
+	}
+	if e.content(hold) != sha("old") {
+		t.Fatalf("old file not kept in its hold: %v", e.ffs.Tree())
+	}
+	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "place:done retire:aborted" {
+		t.Fatalf("ops = %s", got)
+	}
+}

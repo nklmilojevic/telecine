@@ -318,7 +318,7 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 		return cerr
 	}
 	if err != nil || !matched {
-		return j.restore(o, &refusal{err: errors.Join(errors.New("file changed since it was recorded"), err)})
+		return j.keep(o, &refusal{err: errors.Join(errors.New("file changed since it was recorded"), err)})
 	}
 	if o.kind != KindRemove {
 		if err := j.verifyKeeper(ctx, o); err != nil {
@@ -326,7 +326,7 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 				return cerr
 			}
 			if isRefusal(err) {
-				return j.restore(o, err)
+				return j.keep(o, err)
 			}
 			return err
 		}
@@ -399,6 +399,16 @@ func syncPath(fsys FS, dir string) error {
 			return nil
 		}
 	}
+}
+
+// keep preserves a committed op's file after a refusal. A stashed file
+// stays in its hold: its path belongs to the replacement the catalog now
+// names. Any other file goes back to its path.
+func (j *Journal) keep(o *op, cause error) error {
+	if o.stash {
+		return &refusal{err: errors.Join(cause, fmt.Errorf("kept at %q", o.hold))}
+	}
+	return j.restore(o, cause)
 }
 
 // restore puts a held file back at its original path and returns cause.
