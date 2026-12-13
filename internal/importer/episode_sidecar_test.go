@@ -211,3 +211,32 @@ func TestUnnamedSubtitleBesideAnUnmatchedVideoStaysInTheDownload(t *testing.T) {
 		t.Fatalf("unnamed subtitle in the download = %q, %v", got, err)
 	}
 }
+
+// A subtitle a released version moved aside before installing its
+// replacement is reported by a rescan, and left where it is.
+func TestRescanReportsASubtitleBackupWhoseSubtitleIsMissing(t *testing.T) {
+	f := newSidecarFixture(t, "Severance.S01E01.1080p.WEB-DL.x264-BAK")
+	imp := newTVTestImporter(f.env)
+	res, err := imp.ImportEpisodeDownload(context.Background(), f.request(importer.TransferModeCopy))
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("import = %+v, %v", res, err)
+	}
+	sub := res.ImportedFiles[0].ExtraFiles[0]
+	backup := sub + importer.BackupFileSuffix
+	if err := os.Rename(sub, backup); err != nil {
+		t.Fatal(err)
+	}
+	rescan, err := imp.RescanSeries(context.Background(), f.env.series)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rescan.Kept) != 1 || filepath.Base(rescan.Kept[0].Path) != filepath.Base(backup) || !strings.Contains(rescan.Kept[0].Reason, filepath.Base(sub)) {
+		t.Fatalf("kept = %+v, want the subtitle backup", rescan.Kept)
+	}
+	if got, err := os.ReadFile(backup); err != nil || string(got) != "english" {
+		t.Fatalf("backup after rescan = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(sub); !os.IsNotExist(err) {
+		t.Fatalf("rescan restored the subtitle: %v", err)
+	}
+}
