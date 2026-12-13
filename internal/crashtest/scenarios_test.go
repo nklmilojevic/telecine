@@ -751,7 +751,7 @@ func scenarios() []Scenario {
 			Verify: movedTo4K(arrival1080), Keepers: arrival1080.keepers(),
 		},
 		{
-			Name: "movie/root-folder-move-cross-device", RequiredSteps: []string{"mkdir movies-4k/Arrival (2016)$", "remove movies/Arrival (2016)$"},
+			Name: "movie/root-folder-move-cross-device", RequiredSteps: []string{"mkdir movies-4k/Arrival (2016).", "rename movies-4k/Arrival (2016).", "remove movies/Arrival (2016)$"},
 			Seed: seedSecondMovieRoot, Setup: importArrival, Run: moveArrivalTo4K,
 			Configure: func(w *World, cfg *importer.Config) {
 				cfg.HardlinkEnabled = true
