@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -159,8 +160,13 @@ func catalogOf(entries []catalogEntry) map[string]string {
 	return out
 }
 
+// digests maps each file to its digest, adding the marker file every root
+// is seeded with.
 func digests(files map[string]string) map[string]string {
-	out := make(map[string]string, len(files))
+	out := make(map[string]string, len(files)+len(roots))
+	for _, r := range roots {
+		out[r+"/.keep"] = sha("")
+	}
 	for p, c := range files {
 		out[p] = sha(c)
 	}
@@ -182,6 +188,9 @@ type env struct {
 	cur *attempt
 	// dirIno is the inode of sc.movedDir[0] before the group ran.
 	dirIno uint64
+	// opIDs are the file_ops rows that survived the crash; recovery must
+	// close every one of them and drop none.
+	opIDs []int64
 }
 
 func newEnv(t *testing.T, sc scenario) *env {
@@ -200,6 +209,25 @@ func newEnv(t *testing.T, sc scenario) *env {
 		return setCatalog(context.Background(), q, sc.before)
 	}); err != nil {
 		t.Fatalf("seed catalog: %v", err)
+	}
+	// Copying committed WAL bytes keeps what a running OS still sees, so
+	// the restart cannot show a journal write that was not durable. These
+	// triggers reject any such write instead.
+	if _, err := st.WriterDB().ExecContext(context.Background(), `
+		CREATE TRIGGER require_durable_file_op_insert
+		BEFORE INSERT ON file_ops
+		WHEN (SELECT synchronous FROM pragma_synchronous) <> 2
+		BEGIN
+			SELECT RAISE(ABORT, 'file_ops write requires synchronous=FULL');
+		END;
+		CREATE TRIGGER require_durable_file_op_update
+		BEFORE UPDATE ON file_ops
+		WHEN (SELECT synchronous FROM pragma_synchronous) <> 2
+		BEGIN
+			SELECT RAISE(ABORT, 'file_ops write requires synchronous=FULL');
+		END;
+	`); err != nil {
+		t.Fatalf("install file_ops durability checks: %v", err)
 	}
 	e := &env{t: t, sc: sc, ffs: ffs, st: st}
 	if sc.movedDir[0] != "" {
@@ -332,7 +360,7 @@ func (e *env) committed() bool {
 func files(tree map[string]faultfs.Entry) map[string]string {
 	out := make(map[string]string)
 	for p, e := range tree {
-		if !e.Dir && filepath.Base(p) != ".keep" {
+		if !e.Dir {
 			out[p] = e.Content
 		}
 	}
@@ -439,10 +467,15 @@ func (e *env) checkRecovered(when string, report fsjournal.Report, committed boo
 	if committed {
 		wantStatus = "done"
 	}
+	var ids []int64
 	for _, op := range fileOps(e.t, e.st) {
+		ids = append(ids, op.ID)
 		if op.Status != wantStatus {
 			e.t.Fatalf("%s: I4: op %d (%s) is %s, want %s", when, op.Seq, op.Kind, op.Status, wantStatus)
 		}
+	}
+	if !slices.Equal(ids, e.opIDs) {
+		e.t.Fatalf("%s: I4: recovery left ops %v, want every recorded op %v", when, ids, e.opIDs)
 	}
 	tree := e.ffs.Tree()
 	for p := range tree {
@@ -560,6 +593,9 @@ func abortAt(t *testing.T, sc scenario, n, steps int) (*env, bool) {
 	}
 	e.checkNoLossLive("abort at step " + strconv.Itoa(n) + " before restart")
 	e.restart()
+	for _, op := range allFileOps(t, e.st) {
+		e.opIDs = append(e.opIDs, op.ID)
+	}
 	committed := e.committed()
 	e.checkNoLoss("abort at step "+strconv.Itoa(n)+" before recovery", committed)
 	return e, committed
