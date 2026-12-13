@@ -769,7 +769,8 @@ func (imp *Importer) fsys() fsjournal.FS {
 // mkdirAllSynced creates dir and its missing ancestors, syncing the parent
 // of each one it creates and of dir itself, so the whole path survives a
 // crash. Ancestors that exist are walked without following a symlink once
-// the nearest existing one is resolved.
+// the nearest existing one is resolved; an existing dir may itself be a
+// symlink, which is resolved once.
 func mkdirAllSynced(fsys fsjournal.FS, dir string) error {
 	dir = filepath.Clean(dir)
 	if !filepath.IsAbs(dir) {
@@ -790,11 +791,16 @@ func mkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		existing = filepath.Dir(existing)
 	}
 	if len(missing) == 0 {
-		if dir == "/" {
+		// The configured directory exists; it may itself be a symlink, as
+		// a root may. Make the entry naming its target durable.
+		if dir, err := filepath.EvalSymlinks(dir); err != nil {
+			return err
+		} else if dir == "/" {
 			return nil
+		} else {
+			missing = []string{filepath.Base(dir)}
+			existing = filepath.Dir(dir)
 		}
-		missing = []string{filepath.Base(dir)}
-		existing = filepath.Dir(dir)
 	}
 	resolved, err := filepath.EvalSymlinks(existing)
 	if err != nil {

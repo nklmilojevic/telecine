@@ -694,3 +694,35 @@ func TestARetryOfAMovedFeatureWithItsSampleLeftBehindIsAlreadyImported(t *testin
 		t.Fatalf("the sample: %v", err)
 	}
 }
+
+func TestAnUpgradeRecyclesIntoABinThatIsASymlink(t *testing.T) {
+	env := setupTestEnv(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "real-bin")
+	if err := os.Mkdir(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(base, "bin")
+	if err := os.Symlink(target, bin); err != nil {
+		t.Fatal(err)
+	}
+	imp := newTestImporter(env, func(cfg *importer.Config) { cfg.RecycleBinPath = bin })
+	old := filepath.Join(env.downloadDir, "A", "Arrival.2016.720p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, old, 2, env.now.Add(-time.Minute))
+	importOnce(t, imp, env, "dl-old", filepath.Dir(old), importer.TransferModeCopy)
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, next, 3, env.now.Add(-time.Minute))
+	res := importOnce(t, imp, env, "dl-new", filepath.Dir(next), importer.TransferModeCopy)
+	if len(res.RecycledFiles) != 1 {
+		t.Fatalf("recycled = %v", res.RecycledFiles)
+	}
+	if !bytes.Equal(readFile(t, res.RecycledFiles[0]), readFile(t, old)) {
+		t.Fatal("the recycled file is not the old release")
+	}
+	if info, err := os.Lstat(bin); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the bin symlink was replaced: %v", err)
+	}
+}
