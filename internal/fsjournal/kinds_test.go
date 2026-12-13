@@ -665,3 +665,35 @@ func TestACopyKeepingItsSourceMetadataIsPrivateUntilItHasIt(t *testing.T) {
 		}
 	}
 }
+
+func TestACopyKeepsItsSourcesModificationTimeAsPreciselyAsThePlatformSetsIt(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/a.mkv", "bytes")
+	mtime := time.Unix(1_700_000_000, 123_456_789)
+	if err := os.Chtimes(src, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(src); err != nil || !info.ModTime().Equal(mtime) {
+		t.Skip("the filesystem does not keep nanosecond times")
+	}
+	dst := e.path("library/a.mkv")
+	g := e.begin()
+	g.Place(src, dst, fsjournal.PlaceCopy|fsjournal.PreserveMeta)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// macOS sets times on an open file only to the microsecond.
+	var precision time.Duration
+	if runtime.GOOS == "darwin" {
+		precision = time.Microsecond
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := info.ModTime().Sub(mtime).Abs(); d > precision {
+		t.Fatalf("copy's modification time = %s, want %s", info.ModTime().Format(time.RFC3339Nano), mtime.Format(time.RFC3339Nano))
+	}
+}
