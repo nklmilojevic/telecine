@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -75,6 +76,12 @@ func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
 		return s.store.WithDurableTx(ctx, forget)
 	} else if err != nil {
 		return fmt.Errorf("delete movie file %q: %w", row.Path, err)
+	}
+	if bin != "" {
+		// The journal never creates a root; make the bin durable first.
+		if err := importer.MkdirAllSynced(s.fs, bin); err != nil {
+			return fmt.Errorf("create recycle bin: %w", err)
+		}
 	}
 	committed, err := runGroup(ctx, j, lock, forget, func(g *fsjournal.Group) (func() error, error) {
 		g.Remove(row.Path, opts...)

@@ -41,12 +41,9 @@ func TestDeleteMovieFileForgetsAndDeletesTheFile(t *testing.T) {
 	}
 }
 
-func TestDeleteMovieFileMovesTheFileIntoTheRecycleBin(t *testing.T) {
+func TestDeleteMovieFileMovesTheFileIntoARecycleBinItCreates(t *testing.T) {
 	e := newMoveEnv(t, nil)
 	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
-	if err := os.MkdirAll(bin, 0o750); err != nil {
-		t.Fatal(err)
-	}
 	e.storeRecycleBin(bin)
 	video := e.cataloguedFile()
 	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
