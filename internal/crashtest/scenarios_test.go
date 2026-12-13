@@ -360,34 +360,6 @@ func removedFromClient(r release) verifyFunc {
 	}
 }
 
-// keptInClient is a postcondition for runs that complete: the client still
-// lists r and its files are intact.
-func keptInClient(r release) verifyFunc {
-	return func(ctx context.Context, w *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
-		if crashedAt != nil {
-			return nil, nil
-		}
-		items, err := w.Client.GetItems(ctx)
-		if err != nil {
-			return nil, err
-		}
-		var problems []Problem
-		if !slices.ContainsFunc(items, func(it download.DownloadItem) bool { return strings.EqualFold(it.DownloadID, r.id) }) {
-			problems = append(problems, Problem{"kept " + r.id, "no longer listed by the client"})
-		}
-		for name, content := range r.videos {
-			b, err := os.ReadFile(filepath.Join(r.dir(w), name))
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return nil, err
-			}
-			if string(b) != content {
-				problems = append(problems, Problem{"kept " + r.id + "/" + name, "file is gone or changed"})
-			}
-		}
-		return problems, nil
-	}
-}
-
 // all combines postconditions.
 func all(checks ...verifyFunc) verifyFunc {
 	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
@@ -599,13 +571,21 @@ func scenarios() []Scenario {
 				_, err := addArrival(ctx, w)
 				return err
 			},
-			// The reused job completes after the first import. Nothing proves it
-			// imported, so the scheduler leaves it alone: no abort point, and
-			// the client must still hold it with its files.
+			// The reused job completes after the first import with new content.
+			// No committed placement took that content, so it is imported: the
+			// new release is placed, the old file is retired in favour of it, and
+			// only then is the job removed from the client. The new content must
+			// survive every abort point, so a removal before the commit fails.
+			RemovesDownload: true,
+			RequiredSteps: []string{
+				"link downloads/" + arrivalReused.title,
+				// The old file is held for retirement only after the commit.
+				"x264-GRP.mkv -> movies/Arrival (2016)/.telecine-source-",
+				"client-remove " + arrivalReused.id,
+			},
 			Configure: hardlinks(true), Setup: importFirst(arrival1080, arrivalReused, "movies"), Run: runPoll,
-			NoAbortPoints: true,
-			Verify:        keptInClient(arrivalReused),
-			Keepers:       arrivalReused.keepers(),
+			Verify:  all(imported(arrivalReused), removedFromClient(arrivalReused)),
+			Keepers: concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
 		},
 		{
 			Name:      "movie/rename",
