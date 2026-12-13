@@ -63,6 +63,10 @@ func EpisodeDownloadCompleted(ctx context.Context, st *store.Store, key EpisodeD
 // targeted has a commit receipt whose file and links still verify, and no
 // cleanup for this download is pending.
 func (imp *Importer) CompleteEpisodeDownload(ctx context.Context, key EpisodeDownloadKey, seriesDir string) error {
+	if key.SeriesID <= 0 {
+		// No series, so no import record can prove it.
+		return ErrEpisodeDownloadUnproven
+	}
 	lock, err := fsjournal.LockMedia(ctx, imp.store, fsjournal.Series(key.SeriesID))
 	if err != nil {
 		return err
@@ -94,6 +98,10 @@ func (imp *Importer) CompleteEpisodeDownload(ctx context.Context, key EpisodeDow
 // then calls remove. The lock is held through remove, so library writers that
 // take it cannot invalidate the proof before the client deletes the data.
 func (imp *Importer) RemoveProvenEpisodeDownload(ctx context.Context, key EpisodeDownloadKey, seriesDir, source string, remove func(context.Context) error) error {
+	if key.SeriesID <= 0 {
+		// No series, so no import record can prove it.
+		return ErrEpisodeDownloadUnproven
+	}
 	lock, err := fsjournal.LockMedia(ctx, imp.store, fsjournal.Series(key.SeriesID))
 	if err != nil {
 		return err
