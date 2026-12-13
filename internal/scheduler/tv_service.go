@@ -2155,6 +2155,13 @@ func (s *Service) validateTVImportFreeSpace(
 			}
 			probeTarget := resolveExistingAncestorOrClean(sc.Destination)
 			chargesCopyBytes := sc.Mode == importer.TransferModeCopy
+			if !chargesCopyBytes && sc.Mode == importer.TransferModeMove {
+				// A link that fails, as at the source's link limit, falls
+				// back to a copy; budget for it when a subtitle is replaced,
+				// as for a video moved over its old file.
+				dinfo, derr := os.Lstat(sc.Destination)
+				chargesCopyBytes = derr == nil && dinfo.Mode().IsRegular()
+			}
 			if !chargesCopyBytes {
 				// A link or move across filesystems copies.
 				sameFS, fsErr := s.isSameFilesystem(sc.Source, probeTarget)
