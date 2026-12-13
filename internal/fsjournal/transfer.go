@@ -137,7 +137,13 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 		return Identity{}, err
 	}
 
-	out, err := fsys.CreateExcl(tmp, 0o644)
+	// A copy that takes its source's mode is owner-only until it has it, so
+	// no one the source denied can read the bytes while they are written.
+	perm := fs.FileMode(0o644)
+	if preserve {
+		perm = 0o600
+	}
+	out, err := fsys.CreateExcl(tmp, perm)
 	if err != nil {
 		return Identity{}, fmt.Errorf("create temp file %q: %w", tmp, err)
 	}

@@ -586,3 +586,82 @@ func TestMakeDirGivesItsModeUnderAUmaskThatHidesTheDirectoryFromItsOwner(t *test
 		t.Fatal(err)
 	}
 }
+
+// createModes records the mode each file is created with below a root.
+type createModes struct {
+	fsjournal.FS
+	mu    *sync.Mutex
+	modes map[string]os.FileMode
+}
+
+type createModesDir struct {
+	fsjournal.Dir
+	c createModes
+}
+
+func (c createModes) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	d, err := c.FS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	return createModesDir{Dir: d, c: c}, nil
+}
+
+func (d createModesDir) OpenDir(name string) (fsjournal.Dir, error) {
+	sub, err := d.Dir.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return createModesDir{Dir: sub, c: d.c}, nil
+}
+
+func (d createModesDir) CreateExcl(name string, perm os.FileMode) (fsjournal.File, error) {
+	d.c.mu.Lock()
+	d.c.modes[filepath.Join(d.Name(), name)] = perm
+	d.c.mu.Unlock()
+	return d.Dir.CreateExcl(name, perm)
+}
+
+func bareDir(d fsjournal.Dir) fsjournal.Dir {
+	if c, ok := d.(createModesDir); ok {
+		return c.Dir
+	}
+	return d
+}
+
+func (d createModesDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Link(oldName, bareDir(newDir), newName)
+}
+
+func (d createModesDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.RenameNoReplace(oldName, bareDir(newDir), newName)
+}
+
+func (d createModesDir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Rename(oldName, bareDir(newDir), newName)
+}
+
+func TestACopyKeepingItsSourceMetadataIsPrivateUntilItHasIt(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/secret.mkv", "private bytes")
+	if err := os.Chmod(src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := createModes{FS: fsjournal.OS{}, mu: &sync.Mutex{}, modes: map[string]os.FileMode{}}
+	e.j = fsjournal.New(e.st, c, fsjournal.WithRoots(e.root))
+	g := e.begin()
+	g.Place(src, e.path("library/secret.mkv"), fsjournal.PlaceCopy|fsjournal.PreserveMeta)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.modes) == 0 {
+		t.Fatal("no file was created")
+	}
+	for path, mode := range c.modes {
+		if mode&0o077 != 0 {
+			t.Errorf("%s was created with mode %s before it had its source's", path, mode)
+		}
+	}
+}
