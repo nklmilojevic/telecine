@@ -252,6 +252,12 @@ func misnameMovieFile(ctx context.Context, w *World, svc *scheduler.Service) err
 	return misname(ctx, w, "movie_files")
 }
 
+// misnamedSubtitle is the content of the subtitle misname leaves beside the
+// misnamed video.
+const misnamedSubtitle = "subtitle of the misnamed video"
+
+var misnamedSubtitleKeeper = invariants.Keeper{Name: "misnamed.en.srt", SHA256: ContentSum(misnamedSubtitle)}
+
 func misname(ctx context.Context, w *World, table string) error {
 	var id int64
 	var path, rel string
@@ -260,6 +266,9 @@ func misname(ctx context.Context, w *World, table string) error {
 	}
 	odd := filepath.Join(filepath.Dir(path), "misnamed.mkv")
 	if err := os.Rename(path, odd); err != nil {
+		return err
+	}
+	if err := w.WriteFile(filepath.Join(filepath.Dir(path), "misnamed.en.srt"), misnamedSubtitle); err != nil {
 		return err
 	}
 	_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE `+table+` SET path = ?, relative_path = ? WHERE id = ?`,
@@ -431,7 +440,7 @@ func catalogContents(ctx context.Context, st *store.Store) (map[string]string, e
 
 // renamed is the postcondition of the rename scenarios: after a completed
 // run the file is still catalogued in table, no longer under the hand-made
-// name, and holds r's content.
+// name, and holds r's content, and its subtitle was renamed with it.
 func renamed(r release, table string) verifyFunc {
 	return func(ctx context.Context, _ *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
 		if crashedAt != nil {
@@ -455,6 +464,13 @@ func renamed(r release, table string) verifyFunc {
 		}
 		if !slices.Contains(slices.Collect(maps.Values(r.videos)), string(b)) {
 			problems = append(problems, Problem{"renamed " + table, "the catalogued file does not hold the imported content"})
+		}
+		sub, err := os.ReadFile(strings.TrimSuffix(path, filepath.Ext(path)) + ".en.srt")
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		if string(sub) != misnamedSubtitle {
+			problems = append(problems, Problem{"renamed " + table, "the subtitle is not beside the renamed file"})
 		}
 		return problems, nil
 	}
@@ -622,7 +638,7 @@ func scenarios() []Scenario {
 			Keepers: concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
 		},
 		{
-			Name:      "movie/rename",
+			Name: "movie/rename", RequiredSteps: []string{"misnamed.en.srt -> "},
 			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
 			Configure: hardlinks(true), Setup: misnameMovieFile,
 			Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
@@ -630,7 +646,7 @@ func scenarios() []Scenario {
 				return err
 			},
 			Verify:  renamed(arrival1080, "movie_files"),
-			Keepers: arrival1080.keepers(),
+			Keepers: append(arrival1080.keepers(), misnamedSubtitleKeeper),
 		},
 		{Name: "movie/import-with-sidecars", Skip: "movie imports have no extra-file handling; only TV imports sidecars"},
 		{Name: "movie/root-folder-move", Skip: noAPISeam},
@@ -770,7 +786,7 @@ func scenarios() []Scenario {
 			Keepers: concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
 		},
 		{
-			Name: "tv/rename",
+			Name: "tv/rename", RequiredSteps: []string{"misnamed.en.srt -> "},
 			Seed: func(ctx context.Context, w *World) error {
 				_, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080)
 				return err
@@ -790,7 +806,7 @@ func scenarios() []Scenario {
 				return err
 			},
 			Verify:  renamed(severance1080, "episode_files"),
-			Keepers: severance1080.keepers(),
+			Keepers: append(severance1080.keepers(), misnamedSubtitleKeeper),
 		},
 		{Name: "tv/root-folder-move", Skip: noAPISeam},
 		{Name: "tv/delete-with-recycle-bin", Skip: noAPISeam},
