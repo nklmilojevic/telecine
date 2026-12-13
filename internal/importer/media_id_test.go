@@ -32,7 +32,7 @@ func TestEpisodeCompletionAndRemovalWithoutASeriesAreUnproven(t *testing.T) {
 	for _, id := range []int64{0, -1} {
 		env := setupTestEnv(t)
 		imp := newTestImporter(env)
-		key := importer.EpisodeDownloadKey{ClientID: 1, DownloadID: "DL", SeriesID: id}
+		key := importer.EpisodeDownloadKey{ClientID: 1, DownloadID: "DL", Generation: env.now, SeriesID: id}
 		if err := imp.CompleteEpisodeDownload(context.Background(), key, env.rootDir); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
 			t.Fatalf("completion for series %d = %v, want ErrEpisodeDownloadUnproven", id, err)
 		}
