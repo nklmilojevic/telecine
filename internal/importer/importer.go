@@ -100,6 +100,9 @@ type RescanResult struct {
 	Added   []domain.MovieFile
 	Updated []domain.MovieFile
 	Removed []int64
+	// Kept lists catalog rows the rescan left alone because a pre-journal
+	// backup of their file exists; the user decides what to do with it.
+	Kept []fsjournal.Problem
 }
 
 // Importer drives tracked downloads through validation, probing, crash-safe file transfer,
@@ -262,6 +265,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	settled, err := j.Settle(ctx, lock)
 	if err != nil {
 		return block("Unfinished file operations", err)
+	}
+	if err := imp.checkLegacyCleanupConverted(ctx, movie.ID); err != nil {
+		return block("Unconverted legacy cleanup", err)
 	}
 
 	// A download is already imported when a committed group placed the
@@ -661,6 +667,9 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if _, err := imp.journal(roots).Settle(ctx, lock); err != nil {
 		return nil, err
 	}
+	if err := imp.checkLegacyCleanupConverted(ctx, movieID); err != nil {
+		return nil, err
+	}
 
 	diskFiles := make(map[string]os.FileInfo)
 	if _, statErr := os.Stat(movieDir); statErr == nil {
@@ -702,9 +711,29 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	var toDelete []int64
 	var toUpdate []domain.MovieFile
 	var toCreate []domain.MovieFile
+	var kept []fsjournal.Problem
 
 	for _, row := range existingRows {
 		existingPath := storedRowPath(row.Path, row.RelativePath, movieDir)
+		// A pre-journal backup beside the row's path means an old import
+		// stopped half way: the row's file may be the backup, and the file
+		// at the name an uncommitted replacement. Neither is touched, nor is
+		// the row; the user is told (I6).
+		if existingPath != "" {
+			backups, berr := findRecoveryBackups(existingPath)
+			if berr != nil {
+				return nil, fmt.Errorf("look for legacy backups of %q: %w", existingPath, berr)
+			}
+			if len(backups) > 0 {
+				if _, onDisk := diskFiles[filepath.Clean(existingPath)]; onDisk {
+					seenDisk[filepath.Clean(existingPath)] = true
+				}
+				for _, b := range backups {
+					kept = append(kept, fsjournal.Problem{Path: b.path, Reason: fmt.Sprintf("pre-journal backup of %q (movie file %d); left for the user", existingPath, row.ID)})
+				}
+				continue
+			}
+		}
 		var info os.FileInfo
 		var onDisk bool
 		var resolvedExisting string
@@ -765,6 +794,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	result := &RescanResult{
 		MovieID: movieID,
 		Removed: append([]int64(nil), toDelete...),
+		Kept:    kept,
 	}
 
 	if len(toDelete) == 0 && len(toUpdate) == 0 && len(toCreate) == 0 {

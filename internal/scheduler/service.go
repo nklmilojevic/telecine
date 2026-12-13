@@ -2038,17 +2038,26 @@ func (s *Service) RescanMovies(ctx context.Context, movieIDs []int64) (int, erro
 	}
 
 	rescanned := 0
+	var skipped []error
 	for _, id := range movieIDs {
 		res, rerr := imp.RescanMovie(ctx, id)
+		if errors.Is(rerr, importer.ErrLegacyCleanupPending) {
+			// Left for the user and reported; the others are still rescanned.
+			skipped = append(skipped, fmt.Errorf("movie %d: %w", id, rerr))
+			continue
+		}
 		if rerr != nil {
 			return rescanned, rerr
 		}
 		rescanned++
+		for _, p := range res.Kept {
+			skipped = append(skipped, fmt.Errorf("movie %d: kept %s", id, p))
+		}
 		if len(res.Added) > 0 || len(res.Updated) > 0 || len(res.Removed) > 0 {
 			s.publishEvent(EventMovieFile, EventActionSync, res)
 		}
 	}
-	return rescanned, nil
+	return rescanned, errors.Join(skipped...)
 }
 
 // RenameFiles renames the specified movie file IDs (or all files of movieID when fileIDs is empty)

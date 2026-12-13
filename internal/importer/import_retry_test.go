@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,3 +161,96 @@ func TestASymlinkBelowARootBlocksTheImport(t *testing.T) {
 		}
 	})
 }
+
+// legacyBackup parks the movie's library file as the pre-journal importer
+// did, tagged with its catalog row, and returns the backup's path.
+func legacyBackup(t *testing.T, env *testEnv, res *importer.ImportResult) string {
+	t.Helper()
+	bak := res.DestinationPath + ".id" + strconv.FormatInt(res.MovieFile.ID, 10) + importer.BackupFileSuffix
+	if err := os.Rename(res.DestinationPath, bak); err != nil {
+		t.Fatal(err)
+	}
+	return bak
+}
+
+func TestRescanKeepsARowWhoseFileIsOnlyALegacyBackup(t *testing.T) {
+	env := setupTestEnv(t)
+	imp := newTestImporter(env)
+	src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+	first := importOnce(t, imp, env, "dl-1", filepath.Dir(src), importer.TransferModeCopy)
+	bak := legacyBackup(t, env, first)
+	want := readFile(t, bak)
+
+	res, err := imp.RescanMovie(context.Background(), env.movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Removed) != 0 {
+		t.Fatalf("rescan removed rows %v whose file is a legacy backup", res.Removed)
+	}
+	if len(res.Kept) == 0 || !strings.Contains(res.Kept[0].String(), bak) {
+		t.Fatalf("kept = %+v, want the backup reported", res.Kept)
+	}
+	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(context.Background(), env.movie.ID)
+	if err != nil || len(rows) != 1 || rows[0].ID != first.MovieFile.ID {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	if !bytes.Equal(readFile(t, bak), want) {
+		t.Fatal("the backup changed")
+	}
+	if _, err := os.Lstat(first.DestinationPath); !os.IsNotExist(err) {
+		t.Fatalf("rescan restored the backup without proof: %v", err)
+	}
+}
+
+func TestRescanDoesNotTakeAFileBesideALegacyBackupAsTheRow(t *testing.T) {
+	env := setupTestEnv(t)
+	imp := newTestImporter(env)
+	src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+	first := importOnce(t, imp, env, "dl-1", filepath.Dir(src), importer.TransferModeCopy)
+	legacyBackup(t, env, first)
+	// An uncommitted replacement the old importer published at the name.
+	generateTestVideo(t, first.DestinationPath, 3, env.now.Add(-time.Minute))
+
+	res, err := imp.RescanMovie(context.Background(), env.movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Updated) != 0 || len(res.Removed) != 0 || len(res.Kept) == 0 {
+		t.Fatalf("rescan = %+v, want the row left alone and reported", res)
+	}
+	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(context.Background(), env.movie.ID)
+	if err != nil || len(rows) != 1 || rows[0].Size != first.MovieFile.Size {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+}
+
+func TestAnImportWaitsForLegacyCleanupStartupCouldNotConvert(t *testing.T) {
+	env := setupTestEnv(t)
+	if _, err := env.store.WriterDB().Exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, '{not json', '')`,
+		"importer:pending_cleanup:movie:"+strconv.FormatInt(env.movie.ID, 10)); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+	res, err := newTestImporter(env).ImportDownload(context.Background(), importer.ImportRequest{
+		DownloadID: "dl-1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP",
+		SourcePath: filepath.Dir(src), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove,
+	})
+	if !errors.Is(err, importer.ErrLegacyCleanupPending) {
+		t.Fatalf("import = %v, want ErrLegacyCleanupPending", err)
+	}
+	if res == nil || res.TrackedDownload == nil || len(res.TrackedDownload.StatusMessages) == 0 {
+		t.Fatal("the reason was not surfaced on the tracked download")
+	}
+	if _, err := os.Lstat(src); err != nil {
+		t.Fatalf("source: %v", err)
+	}
+	if _, err := imp(env).RescanMovie(context.Background(), env.movie.ID); !errors.Is(err, importer.ErrLegacyCleanupPending) {
+		t.Fatalf("rescan = %v, want ErrLegacyCleanupPending", err)
+	}
+}
+
+func imp(env *testEnv) *importer.Importer { return newTestImporter(env) }

@@ -550,3 +550,22 @@ func recycleBinSetting(ctx context.Context, q *sqlc.Queries) (string, error) {
 	}
 	return strings.TrimSpace(mm.RecycleBin), nil
 }
+
+// ErrLegacyCleanupPending means a movie still has cleanup the pre-journal
+// importer recorded and startup could not convert. Its files are not
+// changed until the user resolves it.
+var ErrLegacyCleanupPending = errors.New("unconverted pre-journal cleanup is pending")
+
+// checkLegacyCleanupConverted fails while the movie still has a legacy
+// cleanup record: one startup kept because it could not read or convert it.
+func (imp *Importer) checkLegacyCleanupConverted(ctx context.Context, movieID int64) error {
+	key := legacyMovieCleanupPrefix + strconv.FormatInt(movieID, 10)
+	_, err := imp.store.ReadQueries().GetSetting(ctx, key)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("read %s: %w", key, err)
+	}
+	return fmt.Errorf("%w: %s; see the startup report", ErrLegacyCleanupPending, key)
+}
