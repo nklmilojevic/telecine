@@ -177,6 +177,11 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 		sidecars, err = imp.convertLegacyPendingSidecars(ctx)
 		converted.Problems = append(converted.Problems, sidecars.Problems...)
 	}
+	if err == nil {
+		var moves fsjournal.Report
+		moves, err = imp.convertLegacyMovieMoves(ctx, rootFolders)
+		converted.Problems = append(converted.Problems, moves.Problems...)
+	}
 	if err != nil {
 		r.Problems = converted.Problems
 		return r, err
