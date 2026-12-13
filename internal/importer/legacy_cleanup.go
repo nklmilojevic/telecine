@@ -2,10 +2,13 @@ package importer
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -24,9 +27,8 @@ const (
 
 // convertLegacyCleanup turns each pending-cleanup list an import left before
 // imports ran on the file journal into one committed journal group, removing
-// the converted entries in the same transaction, so recovery finishes them.
-// A series list keeps its subtitle entries, which subtitle imports still
-// execute. A list is converted only when every entry is proven as recovery
+// the list in the same transaction, so recovery finishes it. A list is
+// converted only when every entry is proven as recovery
 // will check it: the keeper is a catalogued file of the media that still
 // holds the recorded bytes, and each file to remove still holds its own. A
 // list with any entry startup cannot prove, or cannot read, is left in place
@@ -99,25 +101,14 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 			keep("pending cleanup of unknown kind " + kinds)
 			continue
 		}
-		var videos, sidecars []pendingCleanupAction
-		for _, a := range actions {
-			if media.Type == fsjournal.MediaSeries && a.subtitleCleanup() {
-				sidecars = append(sidecars, a)
-			} else {
-				videos = append(videos, a)
-			}
-		}
-		if len(videos) == 0 {
-			continue
-		}
-		ops, opRoots, why := plan.ops(ctx, media, videos)
+		ops, opRoots, why := plan.ops(ctx, media, actions)
 		if why != "" {
 			keep("pending cleanup kept: " + why)
 			continue
 		}
 		key := row.Key
 		r, err := j.Adopt(ctx, media, opRoots, ops, func(q *sqlc.Queries) error {
-			return savePendingCleanupTx(ctx, q, key, sidecars, imp.cfg.Clock())
+			return q.DeleteSetting(ctx, key)
 		})
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", key, err)
@@ -173,8 +164,7 @@ func legacyCleanupMedia(key string) (fsjournal.Media, bool) {
 	return fsjournal.Media{}, false
 }
 
-// subtitleCleanup reports whether a series entry belongs to a subtitle
-// transfer, which is not converted yet.
+// subtitleCleanup reports whether an entry belongs to a subtitle transfer.
 func (action pendingCleanupAction) subtitleCleanup() bool {
 	return action.IsSidecar || action.SidecarStagePath != "" || action.BoundVideo != nil
 }
@@ -284,8 +274,11 @@ func (p legacyPlan) library(ctx context.Context, media fsjournal.Media) (legacyL
 	return lib, ""
 }
 
-// ops maps the video entries of a pending-cleanup list to journal removals,
-// or returns why the list cannot be converted. A moved source is parked
+// ops maps a pending-cleanup list to journal removals, or returns why the
+// list cannot be converted. A subtitle's keeper is not catalogued; it must
+// be in the media's folder and hold the recorded bytes. An interrupted
+// subtitle replacement is converted only once its new subtitle is proven
+// installed. A moved source is parked
 // where the old code parked it, so a file it already held is found; the
 // directory holding it is recorded as its root, since the download
 // directories of that time are not known at startup. An entry whose file is
@@ -303,11 +296,16 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			op.Kind = fsjournal.KindRemoveSource
 		}
 		switch {
-		case a.subtitleCleanup():
-			return nil, nil, fmt.Sprintf("subtitle cleanup of %q is not a video cleanup", a.Path)
+		case a.subtitleCleanup() && media.Type != fsjournal.MediaSeries:
+			return nil, nil, "a sidecar cleanup is not a movie cleanup"
+		case a.SidecarStagePath != "" && !promotionCompleted(ctx, a):
+			return nil, nil, fmt.Sprintf("interrupted subtitle replacement of %q was not proven complete; the previous subtitle is kept at %q and the new one at %q; move the one that belongs to %q",
+				a.KeepPath, a.Path, a.SidecarStagePath, a.KeepPath)
 		case strings.TrimSpace(a.KeepPath) == "" || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "":
 			return nil, nil, fmt.Sprintf("no recorded keeper for %q", a.Path)
-		case !lib.catalogued(op.Dst):
+		case a.subtitleCleanup() && rootOf(lib.dirs, op.Dst) == "":
+			return nil, nil, fmt.Sprintf("subtitle %q is outside the folder of %s", a.KeepPath, media)
+		case !a.subtitleCleanup() && !lib.catalogued(op.Dst):
 			return nil, nil, fmt.Sprintf("keeper %q is not a catalogued file of %s", a.KeepPath, media)
 		case rootOf(p.roots, op.Dst) == "":
 			return nil, nil, fmt.Sprintf("keeper %q is outside the root folders", a.KeepPath)
@@ -359,7 +357,8 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				return nil, nil, why
 			}
 			logical := op.Src
-			if strings.HasSuffix(op.Src, BackupFileSuffix) {
+			if strings.HasSuffix(op.Src, BackupFileSuffix) || a.IsSidecar {
+				// A backup is recycled under the name it replaced.
 				logical = op.Dst
 			}
 			if !found {
@@ -394,8 +393,110 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			op.RecycleTo = target
 		}
 		ops = append(ops, op)
+		if a.Kind == pendingCleanupKindReplaced && a.SidecarStagePath != "" {
+			if stage, ok := stagedPromotionCopy(ctx, a); ok {
+				ops = append(ops, stage)
+			}
+		}
 	}
 	return ops, roots, ""
+}
+
+// promotionCompleted reports whether an interrupted subtitle replacement
+// installed its new subtitle: the destination holds the recorded new content.
+func promotionCompleted(ctx context.Context, a pendingCleanupAction) bool {
+	if a.KeepIdentity == nil || strings.TrimSpace(a.KeepPath) == "" {
+		return false
+	}
+	info, err := os.Lstat(a.KeepPath)
+	if err != nil {
+		return false
+	}
+	ok, err := a.KeepIdentity.matchesFile(ctx, a.KeepPath, info)
+	return err == nil && ok
+}
+
+// stagedPromotionCopy retires the staged copy a completed subtitle
+// replacement may have left, when it holds the installed content.
+func stagedPromotionCopy(ctx context.Context, a pendingCleanupAction) (fsjournal.LegacyOp, bool) {
+	stage := filepath.Clean(a.SidecarStagePath)
+	id, err := captureFileIdentity(ctx, stage)
+	if err != nil || id.ContentHash != a.KeepIdentity.ContentHash {
+		return fsjournal.LegacyOp{}, false
+	}
+	return fsjournal.LegacyOp{
+		Kind: fsjournal.KindRetire, Src: stage, Dst: filepath.Clean(a.KeepPath),
+		SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(*a.KeepIdentity),
+	}, true
+}
+
+const legacyPendingSidecarsPrefix = "tv:pending_sidecars:"
+
+// legacyPendingSidecar is the part of a subtitle transfer the scheduler
+// planned before subtitles joined their video's journal group.
+type legacyPendingSidecar struct {
+	SourcePath       string `json:"sourcePath"`
+	DestPath         string `json:"destPath"`
+	SourceSHA256     string `json:"sourceSha256"`
+	MoveSourceSHA256 string `json:"moveSourceSha256"`
+}
+
+// convertLegacyPendingSidecars drops the subtitle transfers the scheduler
+// planned before subtitles joined their video's journal group. Nothing was
+// committed for them, so nothing is undone: a subtitle already installed
+// needs nothing, and one that is not is reported and left where it is.
+func (imp *Importer) convertLegacyPendingSidecars(ctx context.Context) (fsjournal.Report, error) {
+	var report fsjournal.Report
+	rows, err := imp.store.ReadQueries().ListMetadataCacheByPrefix(ctx, legacyPendingSidecarsPrefix)
+	if err != nil {
+		return report, fmt.Errorf("list pending subtitle transfers: %w", err)
+	}
+	for _, row := range rows {
+		var entries []legacyPendingSidecar
+		if err := json.Unmarshal([]byte(row.PayloadJson), &entries); err != nil {
+			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.CacheKey, Reason: fmt.Sprintf("unreadable pending subtitle transfers: %v", err)})
+			continue
+		}
+		for _, e := range entries {
+			digest := e.SourceSHA256
+			if digest == "" {
+				digest = e.MoveSourceSHA256
+			}
+			if digest != "" && plainSHA256(e.DestPath) == digest {
+				continue
+			}
+			reason := fmt.Sprintf("subtitle %q was not installed; copy it beside its video if it belongs there", e.SourcePath)
+			if _, err := os.Lstat(e.SourcePath); errors.Is(err, fs.ErrNotExist) {
+				reason = fmt.Sprintf("subtitle %q was not installed and is no longer in the download", e.SourcePath)
+			}
+			report.Problems = append(report.Problems, fsjournal.Problem{Path: e.DestPath, Reason: reason})
+		}
+		key := row.CacheKey
+		if err := imp.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
+			return q.DeleteMetadataCache(ctx, key)
+		}); err != nil {
+			return report, fmt.Errorf("drop %s: %w", key, err)
+		}
+	}
+	return report, nil
+}
+
+// plainSHA256 is the hex SHA-256 of a regular file's content, or "".
+func plainSHA256(path string) string {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // holdsDigest returns why the regular file at path does not hold digest.
@@ -631,10 +732,14 @@ func recycleBinSetting(ctx context.Context, q *sqlc.Queries) (string, error) {
 // are not changed until the user resolves it.
 var ErrLegacyCleanupPending = errors.New("unconverted pre-journal cleanup is pending")
 
-// checkLegacyCleanupConverted fails while the movie still has a legacy
+// checkLegacyCleanupConverted fails while the media still has a legacy
 // cleanup record: one startup kept because it could not read or convert it.
-func (imp *Importer) checkLegacyCleanupConverted(ctx context.Context, movieID int64) error {
-	key := legacyMovieCleanupPrefix + strconv.FormatInt(movieID, 10)
+func (imp *Importer) checkLegacyCleanupConverted(ctx context.Context, media fsjournal.Media) error {
+	prefix := legacyMovieCleanupPrefix
+	if media.Type == fsjournal.MediaSeries {
+		prefix = legacySeriesCleanupPrefix
+	}
+	key := prefix + strconv.FormatInt(media.ID, 10)
 	_, err := imp.store.ReadQueries().GetSetting(ctx, key)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

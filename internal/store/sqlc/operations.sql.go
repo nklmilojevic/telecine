@@ -746,6 +746,39 @@ func (q *Queries) ListHistoryByMovie(ctx context.Context, movieID sql.NullInt64)
 	return items, nil
 }
 
+const listMetadataCacheByPrefix = `-- name: ListMetadataCacheByPrefix :many
+SELECT cache_key, payload_json, etag, fetched_at, expires_at FROM metadata_cache WHERE substr(cache_key, 1, length(?1)) = ?1 ORDER BY cache_key
+`
+
+func (q *Queries) ListMetadataCacheByPrefix(ctx context.Context, prefix interface{}) ([]MetadataCache, error) {
+	rows, err := q.db.QueryContext(ctx, listMetadataCacheByPrefix, prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MetadataCache{}
+	for rows.Next() {
+		var i MetadataCache
+		if err := rows.Scan(
+			&i.CacheKey,
+			&i.PayloadJson,
+			&i.Etag,
+			&i.FetchedAt,
+			&i.ExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pruneCompletedCommands = `-- name: PruneCompletedCommands :execrows
 DELETE FROM commands
 WHERE status IN ('completed', 'failed', 'aborted')

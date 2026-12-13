@@ -179,6 +179,11 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	// The recycle bin is not swept: files there are the user's. Recovery
 	// reaches it through the roots each group recorded.
 	converted, err := imp.convertLegacyCleanup(ctx, rootFolders, rootsErr, bin, binKnown)
+	if err == nil {
+		var sidecars fsjournal.Report
+		sidecars, err = imp.convertLegacyPendingSidecars(ctx)
+		converted.Problems = append(converted.Problems, sidecars.Problems...)
+	}
 	if err != nil {
 		r.Problems = converted.Problems
 		return r, err
@@ -268,7 +273,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	if err != nil {
 		return block("Unfinished file operations", err)
 	}
-	if err := imp.checkLegacyCleanupConverted(ctx, movie.ID); err != nil {
+	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movie.ID)); err != nil {
 		return block("Unconverted legacy cleanup", err)
 	}
 
@@ -983,7 +988,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if _, err := imp.journal(roots).Settle(ctx, lock); err != nil {
 		return nil, err
 	}
-	if err := imp.checkLegacyCleanupConverted(ctx, movieID); err != nil {
+	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movieID)); err != nil {
 		return nil, err
 	}
 
