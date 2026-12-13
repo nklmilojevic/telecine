@@ -94,6 +94,13 @@ func (d *failOnceDir) Remove(name string) error {
 	return d.Dir.Remove(name)
 }
 
+func (d *failOnceDir) RemoveDir(name string) error {
+	if err := d.f.hit("remove", filepath.Join(d.Name(), name)); err != nil {
+		return err
+	}
+	return d.Dir.RemoveDir(name)
+}
+
 // crossDevice reports whether renames and links of path are armed to fail
 // with EXDEV, as across mounts of one device.
 func (f *failOnce) crossDevice(path string) bool {

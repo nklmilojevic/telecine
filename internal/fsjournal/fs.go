@@ -56,6 +56,8 @@ type Dir interface {
 	Rename(oldName string, newDir Dir, newName string) error
 	// Remove removes a file or an empty directory.
 	Remove(name string) error
+	// RemoveDir removes an empty directory; it never removes anything else.
+	RemoveDir(name string) error
 	Sync() error
 	Close() error
 }

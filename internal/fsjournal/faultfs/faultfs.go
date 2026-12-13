@@ -660,6 +660,26 @@ func (f *FS) Remove(name string) error {
 	return f.remove(e)
 }
 
+// RemoveDir removes the empty directory name; it never removes a file.
+func (f *FS) RemoveDir(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return err
+	}
+	e, err := f.lookup("rmdir", name)
+	if err != nil {
+		return err
+	}
+	if err := e.must("rmdir"); err != nil {
+		return err
+	}
+	if !e.n.dir {
+		return pathErr("rmdir", e.path, syscall.ENOTDIR)
+	}
+	return f.remove(e)
+}
+
 func (f *FS) ReadDir(name string) ([]fs.DirEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -901,6 +921,25 @@ func (d *dir) Remove(name string) error {
 	e, err := d.child("remove", name)
 	if err != nil {
 		return err
+	}
+	return d.fs.remove(e)
+}
+
+func (d *dir) RemoveDir(name string) error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return err
+	}
+	e, err := d.child("rmdir", name)
+	if err != nil {
+		return err
+	}
+	if err := e.must("rmdir"); err != nil {
+		return err
+	}
+	if !e.n.dir {
+		return pathErr("rmdir", e.path, syscall.ENOTDIR)
 	}
 	return d.fs.remove(e)
 }

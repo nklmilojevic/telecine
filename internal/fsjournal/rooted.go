@@ -25,6 +25,7 @@ type pathFS interface {
 	RenameNoReplace(oldpath, newpath string) error
 	Rename(oldpath, newpath string) error
 	Remove(name string) error
+	RemoveDir(name string) error
 	ReadDir(name string) ([]fs.DirEntry, error)
 	SyncDir(name string) error
 	SysID(info fs.FileInfo) string
@@ -247,6 +248,10 @@ func (r *rootedFS) Rename(oldpath, newpath string) error {
 
 func (r *rootedFS) Remove(name string) error {
 	return r.at(name, func(d Dir, n string) error { return d.Remove(n) })
+}
+
+func (r *rootedFS) RemoveDir(name string) error {
+	return r.at(name, func(d Dir, n string) error { return d.RemoveDir(n) })
 }
 
 func (r *rootedFS) ReadDir(name string) ([]fs.DirEntry, error) {

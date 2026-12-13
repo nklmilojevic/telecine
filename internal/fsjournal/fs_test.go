@@ -799,3 +799,33 @@ func TestMkdirAllSyncedPassesAnUnreadableExistingAncestor(t *testing.T) {
 		t.Fatalf("directory not created: %v", err)
 	}
 }
+
+func TestRemoveDirNeverRemovesAFile(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "now-a-file")
+	writeOS(t, file, "data")
+	empty := filepath.Join(root, "empty")
+	if err := os.Mkdir(empty, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, fsys := range []fsjournal.PathFS{fsjournal.Rooted(fsjournal.OS{}, root), func() fsjournal.PathFS {
+		f := faultfs.New()
+		f.WriteFile(file, []byte("data"))
+		f.WriteFile(empty+"/.keep", nil)
+		_ = f.Remove(empty + "/.keep")
+		return f
+	}()} {
+		if err := fsys.RemoveDir(file); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("%T: RemoveDir of a file = %v, want ENOTDIR", fsys, err)
+		}
+		if _, err := fsys.Lstat(file); err != nil {
+			t.Fatalf("%T: the file: %v", fsys, err)
+		}
+		if err := fsys.RemoveDir(empty); err != nil {
+			t.Fatalf("%T: RemoveDir of an empty directory: %v", fsys, err)
+		}
+	}
+}

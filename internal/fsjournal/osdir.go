@@ -231,6 +231,13 @@ func (d *osDir) Remove(name string) error {
 	return d.pathErr("remove", name, err)
 }
 
+func (d *osDir) RemoveDir(name string) error {
+	if err := unix.Unlinkat(d.fd(), name, unix.AT_REMOVEDIR); err != nil {
+		return d.pathErr("rmdir", name, err)
+	}
+	return nil
+}
+
 func (d *osDir) Sync() error { return d.f.Sync() }
 
 func (d *osDir) Close() error { return d.f.Close() }

@@ -359,7 +359,7 @@ func (j *Journal) removeHoldDir(hold string) error {
 	if err != nil || len(entries) != 0 {
 		return err
 	}
-	if err := j.fs.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := j.fs.RemoveDir(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -656,9 +656,12 @@ func (j *Journal) removeDir(o *op) error {
 	if len(entries) != 0 {
 		return refuse("directory %q is not empty", o.src)
 	}
-	if err := fsys.Remove(o.src); err != nil {
+	if err := fsys.RemoveDir(o.src); err != nil {
 		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 			return refuse("directory %q is not empty", o.src)
+		}
+		if errors.Is(err, syscall.ENOTDIR) {
+			return refuse("%q is no longer a directory", o.src)
 		}
 		return err
 	}
@@ -959,7 +962,13 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		if len(entries) != 0 {
 			return refuse("directory %q the group made is not empty", o.dst)
 		}
-		if err := fsys.Remove(o.dst); err != nil {
+		if err := fsys.RemoveDir(o.dst); err != nil {
+			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+				return refuse("directory %q the group made is not empty", o.dst)
+			}
+			if errors.Is(err, syscall.ENOTDIR) {
+				return refuse("%q is no longer a directory", o.dst)
+			}
 			return err
 		}
 		return syncDirs(fsys, filepath.Dir(o.dst))
