@@ -133,8 +133,7 @@ func (d *osDir) CreateExcl(name string, perm fs.FileMode) (File, error) {
 type osFile struct{ *os.File }
 
 func (f osFile) SetModTime(mtime time.Time) error {
-	tv := unix.NsecToTimeval(mtime.UnixNano())
-	if err := unix.Futimes(int(f.Fd()), []unix.Timeval{tv, tv}); err != nil {
+	if err := setModTime(int(f.Fd()), mtime); err != nil {
 		return &fs.PathError{Op: "futimes", Path: f.Name(), Err: err}
 	}
 	return nil

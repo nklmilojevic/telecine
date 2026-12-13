@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +22,7 @@ func TestPreserveMetaCopiesModeAndModificationTime(t *testing.T) {
 	if err := os.Chmod(src, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mtime := time.Date(2020, 5, 17, 10, 30, 0, 123456000, time.UTC)
+	mtime := time.Date(2020, 5, 17, 10, 30, 0, 123456789, time.UTC)
 	if err := os.Chtimes(src, mtime, mtime); err != nil {
 		t.Fatal(err)
 	}
@@ -37,11 +38,21 @@ func TestPreserveMetaCopiesModeAndModificationTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 || !info.ModTime().Equal(mtime) {
-		t.Fatalf("preserved copy has mode %v mtime %v, want 0600 %v", info.Mode().Perm(), info.ModTime(), mtime)
+	// Linux keeps the nanoseconds; macOS sets times to the microsecond,
+	// rounding up.
+	want := mtime
+	if runtime.GOOS == "darwin" {
+		want = time.Unix(0, (mtime.UnixNano()+999)/1000*1000).UTC()
 	}
-	if info, err = os.Stat(plain); err != nil || info.Mode().Perm() != 0o644 || info.ModTime().Equal(mtime) {
-		t.Fatalf("plain copy kept the source's metadata: %v %v", info.Mode(), err)
+	if info.Mode().Perm() != 0o600 || !info.ModTime().Equal(want) {
+		t.Fatalf("preserved copy has mode %v mtime %v, want 0600 %v", info.Mode().Perm(), info.ModTime(), want)
+	}
+	info, err = os.Stat(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 || info.ModTime().Equal(mtime) || info.ModTime().Equal(want) {
+		t.Fatalf("plain copy kept the source's metadata: mode %v, mtime %v", info.Mode().Perm(), info.ModTime())
 	}
 }
 

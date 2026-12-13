@@ -66,7 +66,8 @@ type File interface {
 	io.Writer
 	Stat() (fs.FileInfo, error)
 	Chmod(mode fs.FileMode) error
-	// SetModTime sets the modification time, to the microsecond.
+	// SetModTime sets the modification time: to the nanosecond on Linux, to
+	// the microsecond on macOS.
 	SetModTime(mtime time.Time) error
 	Sync() error
 	Close() error
