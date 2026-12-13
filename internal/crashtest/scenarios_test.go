@@ -682,6 +682,24 @@ func scenarios() []Scenario {
 			Keepers: concat(severanceSub.keepers(), []invariants.Keeper{{Name: "subtitle", SHA256: ContentSum(severanceSub.extras["Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"])}}),
 		},
 		{
+			// The subtitle is copied across file systems and its source is
+			// removed only after the commit, like its video's.
+			Name: "tv/import-with-sidecars-cross-device", RemovesDownload: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if err := importExtraSubtitles(ctx, w, false); err != nil {
+					return err
+				}
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severanceSub); err != nil {
+					return err
+				}
+				return severanceSub.offer(w, "tv", true)
+			},
+			RequiredSteps: []string{"create tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"},
+			Configure:     crossDevice, Run: runPoll,
+			Verify:  all(imported(severanceSub), removedFromClient(severanceSub)),
+			Keepers: concat(severanceSub.keepers(), []invariants.Keeper{{Name: "subtitle", SHA256: ContentSum(severanceSub.extras["Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"])}}),
+		},
+		{
 			Name: "tv/download-id-reuse",
 			Seed: func(ctx context.Context, w *World) error {
 				if err := w.UseUsenetClient(ctx); err != nil {
