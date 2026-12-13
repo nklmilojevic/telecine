@@ -102,11 +102,26 @@ func (f *failOnce) crossDevice(path string) bool {
 	return f.always["exdev "+path]
 }
 
+// crossDeviceInto reports whether a rename or link from fromDir into dir
+// is armed to fail with EXDEV: dir is below an armed directory and fromDir
+// is not, as if that directory were another mount.
+func (f *failOnce) crossDeviceInto(fromDir, dir string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	below := func(p, d string) bool { return p == d || strings.HasPrefix(p, d+"/") }
+	for key := range f.always {
+		if into, ok := strings.CutPrefix(key, "exdev-into "); ok && below(dir, into) && !below(fromDir, into) {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *failOnceDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
 	if err := d.f.hit("rename", filepath.Join(d.Name(), oldName)); err != nil {
 		return err
 	}
-	if d.f.crossDevice(filepath.Join(d.Name(), oldName)) {
+	if d.f.crossDevice(filepath.Join(d.Name(), oldName)) || d.f.crossDeviceInto(d.Name(), newDir.Name()) {
 		return &os.LinkError{Op: "rename", Old: oldName, New: newName, Err: syscall.EXDEV}
 	}
 	if d.f.hit("lose", filepath.Join(d.Name(), oldName)) != nil {
@@ -121,7 +136,7 @@ func (d *failOnceDir) Rename(oldName string, newDir fsjournal.Dir, newName strin
 }
 
 func (d *failOnceDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
-	if d.f.crossDevice(filepath.Join(d.Name(), oldName)) {
+	if d.f.crossDevice(filepath.Join(d.Name(), oldName)) || d.f.crossDeviceInto(d.Name(), newDir.Name()) {
 		return &os.LinkError{Op: "link", Old: oldName, New: newName, Err: syscall.EXDEV}
 	}
 	return d.Dir.Link(oldName, unwrap(newDir), newName)
@@ -1657,5 +1672,48 @@ func TestARetriedRecycleKeepsTheIdentityOfItsPublishedCopy(t *testing.T) {
 	}
 	if e.content(bin) != sha("old") {
 		t.Fatal("the recycled copy changed")
+	}
+}
+
+func TestARecycleCopyRecoveryCouldNotReadIsRefusedAndTheFileRestored(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	f := &failOnce{FS: fsjournal.OS{}}
+	bin := e.path("recycle")
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	src := e.write("downloads/new.mkv", "new")
+	old := e.write("library/M/old.mkv", "old")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, e.path("library/M/new.mkv"), fsjournal.PlaceCopy)
+	g.Retire(old, e.path("library/M/new.mkv"), fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g)
+	hold := opOfKind(t, e.st, "retire").HoldPath
+	f.armAlways("exdev-into", bin)
+	// Once open for copying, the held file's mode leaves its owner, the
+	// service, unable to read it: a copy with that mode could not be
+	// verified by a later recovery.
+	f.arm("revoke", hold)
+	t.Cleanup(func() { _ = os.Chmod(old, 0o644); _ = os.Chmod(hold, 0o644) })
+	report, err := g.Finish(ctx)
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if !problemsAt(report, old) || opOfKind(t, e.st, "retire").Status != "aborted" {
+		t.Fatalf("problems %+v, op %s: want the recycle refused", report.Problems, opOfKind(t, e.st, "retire").Status)
+	}
+	if _, err := os.Lstat(old); err != nil {
+		t.Fatalf("the refused file was not restored: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(bin, "library", "M")); len(entries) != 0 {
+		t.Fatalf("an unreadable copy was published in the bin: %v", entries)
 	}
 }

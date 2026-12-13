@@ -487,6 +487,14 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 			return err
 		}
 		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, o.srcID, true, func(staged Identity) error {
+			// A retry verifies the copy by reading it; one the service
+			// cannot read with its final mode would keep the op open forever.
+			tmp := tempPathFor(o.recycle)
+			f, err := fsys.Open(tmp)
+			if err != nil {
+				return refuse("recycle copy %q could not be read back: %v", tmp, err)
+			}
+			_ = f.Close()
 			o.recycleID = staged
 			return j.recordRecycleIdentity(ctx, o)
 		})
