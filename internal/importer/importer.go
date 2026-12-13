@@ -143,9 +143,11 @@ type StartupRecovery struct {
 func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (StartupRecovery, error) {
 	var r StartupRecovery
 	roots := []string{dataDir}
-	rootFolders, err := imp.effectiveRootFolders(ctx)
-	if err != nil {
-		if !errors.Is(err, ErrInvalidConfiguration) {
+	rootFolders, rootsErr := imp.effectiveRootFolders(ctx)
+	if err := rootsErr; err != nil {
+		if errors.Is(err, ErrInvalidConfiguration) {
+			rootsErr = nil
+		} else {
 			r.RootsErr = err
 		}
 	} else {
@@ -154,6 +156,7 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	bin := strings.TrimSpace(imp.cfg.RecycleBinPath)
 	binKnown := true
 	if bin == "" {
+		var err error
 		if bin, err = recycleBinSetting(ctx, imp.store.ReadQueries()); err != nil {
 			r.RootsErr = errors.Join(r.RootsErr, err)
 			binKnown = false
@@ -161,7 +164,7 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	}
 	// The recycle bin is not swept: files there are the user's. Recovery
 	// reaches it through the roots each group recorded.
-	converted, err := imp.convertLegacyMovieCleanup(ctx, rootFolders, bin, binKnown)
+	converted, err := imp.convertLegacyMovieCleanup(ctx, rootFolders, rootsErr, bin, binKnown)
 	if err != nil {
 		r.Problems = converted.Problems
 		return r, err

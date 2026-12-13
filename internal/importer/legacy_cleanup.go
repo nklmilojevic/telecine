@@ -27,10 +27,11 @@ const legacyMovieCleanupPrefix = "importer:pending_cleanup:movie:"
 // the recorded bytes, and each file to remove still holds its own. A list
 // with any entry startup cannot prove, or cannot read, is left in place and
 // reported; it keeps the download from being removed by its client and the
-// movie's files from being changed until the user resolves it. binKnown is
+// movie's files from being changed until the user resolves it. So is every
+// list when the root folders could not be listed (rootsErr). binKnown is
 // false when the recycle setting could not be read, so no replaced file is
 // disposed of.
-func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders []string, bin string, binKnown bool) (fsjournal.Report, error) {
+func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders []string, rootsErr error, bin string, binKnown bool) (fsjournal.Report, error) {
 	var report fsjournal.Report
 	rows, err := imp.store.ReadQueries().ListSettings(ctx)
 	if err != nil {
@@ -38,6 +39,13 @@ func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders 
 	}
 	rows = slices.DeleteFunc(rows, func(r sqlc.Setting) bool { return !strings.HasPrefix(r.Key, legacyMovieCleanupPrefix) })
 	if len(rows) == 0 {
+		return report, nil
+	}
+	if rootsErr != nil {
+		// Without the root folders nothing about an entry is provable.
+		for _, row := range rows {
+			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.Key, Reason: fmt.Sprintf("pending cleanup kept: %v", rootsErr)})
+		}
 		return report, nil
 	}
 	var binErr error

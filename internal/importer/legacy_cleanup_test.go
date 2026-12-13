@@ -421,3 +421,25 @@ func TestStartupRecyclesBesideABinEntryWithALongName(t *testing.T) {
 		t.Fatalf("bin entries = %v, %v; want the occupied entry and the recycled file", entries, err)
 	}
 }
+
+func TestStartupLeavesLegacyCleanupUntouchedWhenTheRootFoldersCannotBeListed(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	moved := e.write("downloads/A/movie.mkv", "new release")
+	e.catalog(keeper)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper), e.action(pendingCleanupKindSource, moved, keeper))
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `ALTER TABLE root_folders RENAME TO root_folders_unreadable`); err != nil {
+		t.Fatal(err)
+	}
+	imp := New(e.st, nil, nil, Config{RecycleBinPath: e.bin})
+	r, _ := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	e.keptUnchanged(r, key, old, moved, keeper)
+	if !strings.Contains(r.Problems[0].Reason, "list root folders") {
+		t.Fatalf("problems = %+v, want the root folder error named", r.Problems)
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("pending = %v, %v; want the movie's downloads kept from removal", pending, err)
+	}
+}
