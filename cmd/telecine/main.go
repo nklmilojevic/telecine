@@ -464,27 +464,33 @@ func newMetadataProvider(
 	return metadata.NewCachedProvider(upstream, st), nil
 }
 
-func cleanupStartupTempFiles(
-	ctx context.Context,
-	dataDir string,
-	imp *importer.Importer,
-	logger *slog.Logger,
-) {
-	r := importer.RecoverAtStartup(ctx, imp, dataDir)
-	if r.DataDirErr != nil {
-		logger.Warn("failed to clean stale temp files in data directory", slog.Any("error", r.DataDirErr))
-	} else if len(r.DataDirRemoved) > 0 {
-		logger.Info("cleaned stale temp files in data directory", slog.Int("count", len(r.DataDirRemoved)))
+// recoverAtStartup runs serving's startup recovery and logs what it did.
+func recoverAtStartup(ctx context.Context, dataDir string, imp *importer.Importer, logger *slog.Logger) error {
+	r, err := importer.RecoverAtStartup(ctx, imp, dataDir)
+	for _, p := range r.Problems {
+		msg := "kept a file during file journal recovery"
+		if p.Retry {
+			msg = "file journal recovery will retry an operation"
+		}
+		logger.Warn(msg, slog.String("path", p.Path), slog.String("reason", p.Reason))
+	}
+	if err != nil {
+		return fmt.Errorf("startup recovery: %w", err)
+	}
+	if r.RolledBack+r.RolledForward > 0 {
+		logger.Info("recovered interrupted file operations",
+			slog.Int("rolled_back", r.RolledBack), slog.Int("rolled_forward", r.RolledForward))
 	}
 	if r.RootsErr != nil {
-		if !errors.Is(r.RootsErr, importer.ErrInvalidConfiguration) {
-			logger.Warn("failed to clean stale temp files in root folders", slog.Any("error", r.RootsErr))
-		}
-		return
+		logger.Warn("failed to list root folders for startup recovery", slog.Any("error", r.RootsErr))
 	}
-	if len(r.RootsRemoved) > 0 {
-		logger.Info("cleaned stale temp files in root folders", slog.Int("count", len(r.RootsRemoved)))
+	if r.TempCleanupErr != nil {
+		logger.Warn("failed to clean stale temp files", slog.Any("error", r.TempCleanupErr))
 	}
+	if len(r.RemovedTemp) > 0 {
+		logger.Info("cleaned stale temp files", slog.Int("count", len(r.RemovedTemp)))
+	}
+	return nil
 }
 
 func loadTVNamingConfig(ctx context.Context, st *store.Store) (domain.TVNamingConfig, error) {
@@ -927,7 +933,9 @@ func runServe(
 	impCfg.MovieLocker = libSvc.LockMovie
 	imp := importer.New(st, prober, builder, impCfg)
 
-	cleanupStartupTempFiles(ctx, cfg.DataDir, imp, logger)
+	if err := recoverAtStartup(ctx, cfg.DataDir, imp, logger); err != nil {
+		return err
+	}
 
 	bus := scheduler.NewEventBus()
 	defer bus.Close()
