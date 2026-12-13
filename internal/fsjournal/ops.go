@@ -1195,7 +1195,9 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 }
 
 // syncTree flushes every regular file and directory under dir, children
-// before the directory that names them. Symlinks are not followed.
+// before the directory that names them. Symlinks are not followed. A file
+// the service cannot open is skipped: it cannot hold data the service
+// wrote and has yet to flush, and moving it needs no access to it.
 func syncTree(ctx context.Context, fsys pathFS, dir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1216,7 +1218,7 @@ func syncTree(ctx context.Context, fsys pathFS, dir string) error {
 			if err != nil {
 				return err
 			}
-			if err := syncFile(fsys, p, info); err != nil {
+			if err := syncFile(fsys, p, info); err != nil && !errors.Is(err, fs.ErrPermission) {
 				return err
 			}
 		}

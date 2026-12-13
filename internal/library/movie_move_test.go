@@ -351,3 +351,22 @@ func TestUpdateMovieWithMoveRefusesACopyItCouldNotRemoveFromTheSourceParent(t *t
 	}
 	e.assertUnmoved(dest)
 }
+
+func TestUpdateMovieWithMoveRenamesAFolderHoldingAFileTheServiceCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	e := newMoveEnv(t, nil)
+	e.write("notes.txt", "private", 0o000)
+	dest := filepath.Join(e.rootB, "Arrival (2016)")
+
+	if _, err := e.move(dest); err != nil {
+		t.Fatal(err)
+	}
+	if e.cataloguedFile() != filepath.Join(dest, "Arrival (2016).mkv") {
+		t.Fatalf("catalogued file = %q", e.cataloguedFile())
+	}
+	if info, err := os.Lstat(filepath.Join(dest, "notes.txt")); err != nil || info.Mode().Perm() != 0 {
+		t.Fatalf("unreadable file after move: %v, %v", info, err)
+	}
+}
