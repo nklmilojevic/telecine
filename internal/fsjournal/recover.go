@@ -134,11 +134,15 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 		if err != nil {
 			return report, fmt.Errorf("list file operations of group %s: %w", groupID, err)
 		}
+		placed := make(map[[2]string]bool)
 		for _, row := range all {
-			for _, o := range ops {
-				if Kind(row.Kind) == KindPlace && o.kind == KindRemoveSource && o.src == row.Src && o.dst == row.Dst {
-					o.placedFromSrc = true
-				}
+			if Kind(row.Kind) == KindPlace {
+				placed[[2]string{row.Src, row.Dst}] = true
+			}
+		}
+		for _, o := range ops {
+			if o.kind == KindRemoveSource && placed[[2]string{o.src, o.dst}] {
+				o.placedFromSrc = true
 			}
 		}
 		err = j.rollForward(ctx, groupID, ops, &report)
