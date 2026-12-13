@@ -372,6 +372,21 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	if err != nil {
 		return fail("Database read failed", fmt.Errorf("list existing movie files: %w", err))
 	}
+	// A pre-journal backup beside a row's path may be that row's only copy;
+	// replacing the row would lose what ties the backup to it (I6).
+	for _, row := range existingRows {
+		p := storedRowPath(row.Path, row.RelativePath, movieDir)
+		if p == "" {
+			continue
+		}
+		backups, err := findRecoveryBackups(p)
+		if err != nil {
+			return fail("Legacy backup check failed", fmt.Errorf("look for legacy backups of %q: %w", p, err))
+		}
+		if len(backups) > 0 {
+			return block("Pre-journal backup pending", fmt.Errorf("%w: %q is a pre-journal backup of movie file %d (%q); resolve it before importing", ErrLegacyCleanupPending, backups[0].path, row.ID, p))
+		}
+	}
 
 	g, err := j.Begin(ctx, lock, 0)
 	if err != nil {

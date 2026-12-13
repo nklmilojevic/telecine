@@ -623,3 +623,32 @@ func TestARetryOfADownloadUpgradedAfterARenameIsAlreadyImported(t *testing.T) {
 		t.Fatal("the upgrade's library file changed")
 	}
 }
+
+func TestAnImportStopsAtALegacyBackupOfAFileItWouldReplace(t *testing.T) {
+	env := setupTestEnv(t)
+	imp := newTestImporter(env)
+	src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+	first := importOnce(t, imp, env, "dl-1", filepath.Dir(src), importer.TransferModeCopy)
+	bak := legacyBackup(t, env, first)
+	want := readFile(t, bak)
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, next, 3, env.now.Add(-time.Minute))
+	res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+		DownloadID: "dl-2", Title: "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		SourcePath: filepath.Dir(next), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeCopy,
+	})
+	if !errors.Is(err, importer.ErrLegacyCleanupPending) || !strings.Contains(err.Error(), bak) {
+		t.Fatalf("import = %v, want ErrLegacyCleanupPending naming %q", err, bak)
+	}
+	if res == nil || res.TrackedDownload == nil || len(res.TrackedDownload.StatusMessages) == 0 {
+		t.Fatal("the backup was not reported on the tracked download")
+	}
+	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(context.Background(), env.movie.ID)
+	if err != nil || len(rows) != 1 || rows[0].ID != first.MovieFile.ID {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	if !bytes.Equal(readFile(t, bak), want) {
+		t.Fatal("the backup changed")
+	}
+}
