@@ -21,8 +21,9 @@ import (
 )
 
 // A subtitle transfer planned before subtitles joined their video's journal
-// group, and never installed, keeps a failed download in its client.
-func TestFailedTVDownloadWithUninstalledLegacySubtitleStaysInClient(t *testing.T) {
+// group, and never installed, keeps a failed download in its client until
+// the subtitle is installed, without a restart.
+func TestFailedTVDownloadWithUninstalledLegacySubtitleStaysInClientUntilItIsInstalled(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
@@ -42,8 +43,9 @@ func TestFailedTVDownloadWithUninstalledLegacySubtitleStaysInClient(t *testing.T
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte("english"))
+	dest := filepath.Join(tvRoot, "Severance", "Season 01", "Severance - S01E01.en.srt")
 	payload, err := json.Marshal([]map[string]string{{
-		"sourcePath": source, "destPath": filepath.Join(tvRoot, "Severance", "Season 01", "Severance - S01E01.en.srt"),
+		"sourcePath": source, "destPath": dest,
 		"sourceSha256": hex.EncodeToString(sum[:]),
 	}})
 	if err != nil {
@@ -89,6 +91,19 @@ func TestFailedTVDownloadWithUninstalledLegacySubtitleStaysInClient(t *testing.T
 	}
 	if _, err := os.Stat(source); err != nil {
 		t.Fatalf("legacy subtitle source: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest, []byte("english"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatalf("poll after install: %v", err)
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("failed download removed after its legacy subtitle was installed: %v, want once", removed)
 	}
 }
 

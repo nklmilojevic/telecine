@@ -493,30 +493,44 @@ func (imp *Importer) convertLegacyPendingSidecars(ctx context.Context) (fsjourna
 		return report, fmt.Errorf("list pending subtitle transfers: %w", err)
 	}
 	for _, row := range rows {
-		var entries []legacyPendingSidecar
-		if err := json.Unmarshal([]byte(row.PayloadJson), &entries); err != nil {
-			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.CacheKey, Reason: fmt.Sprintf("unreadable pending subtitle transfers: %v; the download stays in its client", err)})
+		problems, settled := settleLegacyPendingSidecars(row)
+		report.Problems = append(report.Problems, problems...)
+		if !settled {
 			continue
 		}
-		unresolved := false
-		for _, e := range entries {
-			p, keep := e.settle()
-			if p.Reason != "" {
-				report.Problems = append(report.Problems, p)
-			}
-			unresolved = unresolved || keep
-		}
-		if unresolved {
-			continue
-		}
-		key := row.CacheKey
-		if err := imp.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
-			return q.DeleteMetadataCache(ctx, key)
-		}); err != nil {
-			return report, fmt.Errorf("drop %s: %w", key, err)
+		if err := dropLegacyPendingSidecars(ctx, imp.store, row.CacheKey); err != nil {
+			return report, err
 		}
 	}
 	return report, nil
+}
+
+// settleLegacyPendingSidecars reports what is left of one planned transfer
+// list, and whether every subtitle in it is settled.
+func settleLegacyPendingSidecars(row sqlc.MetadataCache) ([]fsjournal.Problem, bool) {
+	var entries []legacyPendingSidecar
+	if err := json.Unmarshal([]byte(row.PayloadJson), &entries); err != nil {
+		return []fsjournal.Problem{{Path: row.CacheKey, Reason: fmt.Sprintf("unreadable pending subtitle transfers: %v; the download stays in its client", err)}}, false
+	}
+	var problems []fsjournal.Problem
+	settled := true
+	for _, e := range entries {
+		p, keep := e.settle()
+		if p.Reason != "" {
+			problems = append(problems, p)
+		}
+		settled = settled && !keep
+	}
+	return problems, settled
+}
+
+func dropLegacyPendingSidecars(ctx context.Context, st *store.Store, key string) error {
+	if err := st.WithDurableTx(ctx, func(q *sqlc.Queries) error {
+		return q.DeleteMetadataCache(ctx, key)
+	}); err != nil {
+		return fmt.Errorf("drop %s: %w", key, err)
+	}
+	return nil
 }
 
 // settle reports what is left of one planned subtitle transfer, and whether
@@ -547,8 +561,9 @@ func (e legacyPendingSidecar) settle() (fsjournal.Problem, bool) {
 
 // LegacySubtitleTransfersPending reports whether startup kept a subtitle
 // transfer the scheduler planned for this client download before subtitles
-// joined their video's journal group. The download is not removed from its
-// client while one is kept.
+// joined their video's journal group, and that is still unsettled. The
+// download is not removed from its client while one is. A list whose
+// subtitles have since been settled is dropped.
 func LegacySubtitleTransfersPending(ctx context.Context, st *store.Store, clientID int64, downloadID string) (bool, error) {
 	rows, err := listLegacyPendingSidecars(ctx, st.ReadQueries())
 	if err != nil {
@@ -562,8 +577,14 @@ func LegacySubtitleTransfersPending(ctx context.Context, st *store.Store, client
 		if len(parts) != 3 || parts[0] != strconv.FormatInt(clientID, 10) && !isDecimal(parts[0]) {
 			return true, nil
 		}
-		if parts[0] == strconv.FormatInt(clientID, 10) && strings.ToUpper(strings.TrimSpace(parts[2])) == want {
+		if parts[0] != strconv.FormatInt(clientID, 10) || strings.ToUpper(strings.TrimSpace(parts[2])) != want {
+			continue
+		}
+		if _, settled := settleLegacyPendingSidecars(row); !settled {
 			return true, nil
+		}
+		if err := dropLegacyPendingSidecars(ctx, st, row.CacheKey); err != nil {
+			return true, err
 		}
 	}
 	return false, nil
