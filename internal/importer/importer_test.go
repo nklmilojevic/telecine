@@ -410,12 +410,12 @@ func TestEXDEVFallbackAtomicCopyAndStaleTempCleanup(t *testing.T) {
 		}
 	})
 
-	removedStartup, err := imp.CleanupStartupTempFiles(ctx)
-	if err != nil {
-		t.Fatalf("CleanupStartupTempFiles failed: %v", err)
+	startup, err := importer.RecoverAtStartup(ctx, imp, t.TempDir())
+	if err != nil || startup.RootsErr != nil || startup.TempCleanupErr != nil {
+		t.Fatalf("RecoverAtStartup = %+v, %v", startup, err)
 	}
-	if len(removedStartup) != 2 {
-		t.Fatalf("expected 2 stale temp files removed on startup, got %v", removedStartup)
+	if len(startup.RemovedTemp) != 2 {
+		t.Fatalf("expected the 2 stale temp files in the root folder removed on startup, got %v", startup.RemovedTemp)
 	}
 
 	// Re-create a stale temp file right in movie dir to verify pre-import cleanup too.

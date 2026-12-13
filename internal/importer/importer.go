@@ -155,15 +155,6 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	return r, err
 }
 
-// CleanupStartupTempFiles removes leftover *.telecine.tmp files from all configured root folders.
-func (imp *Importer) CleanupStartupTempFiles(ctx context.Context) ([]string, error) {
-	roots, err := imp.effectiveRootFolders(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return CleanupStaleTempFiles(ctx, roots)
-}
-
 // ImportDownload validates, probes, transfers, and commits a completed download for a movie.
 func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*ImportResult, error) {
 	now := imp.cfg.Clock().UTC()
