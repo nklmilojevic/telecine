@@ -452,7 +452,7 @@ func (e *env) checkNoLossIn(when string, tree map[string]faultfs.Entry, ops []sq
 	}
 }
 
-// checkRecovered asserts I1 and I4 on the durable state after recovery, and
+// checkRecovered asserts I1 and I4 on the current state after recovery, and
 // that the outcome is exactly the old or the new layout, chosen by whether
 // the group had committed before recovery ran.
 func (e *env) checkRecovered(when string, report fsjournal.Report, committed bool) {
@@ -545,17 +545,26 @@ func (e *env) snapshot() snapshot {
 	return snapshot{tree: e.ffs.Tree(), ops: allFileOps(e.t, e.st), catalog: rows}
 }
 
-// recoverFully runs a recovery that must not crash, then restarts so only
-// what it made durable is checked.
-func (e *env) recoverFully(when string) fsjournal.Report {
+// checkRecoveredAcrossRestart checks a finished recovery's result as the
+// running process sees it, then restarts and checks what it made durable.
+func (e *env) checkRecoveredAcrossRestart(when string, report fsjournal.Report, committed bool) {
+	e.t.Helper()
+	e.checkRecovered(when+" before restart", report, committed)
+	e.restart()
+	e.checkNoLoss(when+" after recovery", committed)
+	e.checkRecovered(when, report, committed)
+}
+
+// recoverFully runs a recovery that must not crash and checks its result
+// live and after a restart.
+func (e *env) recoverFully(when string, committed bool) {
 	e.t.Helper()
 	e.ffs.FailAt(0)
 	report, err := e.recover()
 	if err != nil || e.ffs.Crashed() {
 		e.t.Fatalf("%s: recovery: %v", when, err)
 	}
-	e.restart()
-	return report
+	e.checkRecoveredAcrossRestart(when, report, committed)
 }
 
 // checkIdempotent asserts I5: a second recovery changes nothing, neither
@@ -650,9 +659,7 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 						t.Fatalf("%s: recovery: %v", when, err)
 					}
 					recoverySteps := e.ffs.Steps()
-					e.restart()
-					e.checkNoLoss(when+" after recovery", committed)
-					e.checkRecovered(when, report, committed)
+					e.checkRecoveredAcrossRestart(when, report, committed)
 					e.checkIdempotent(when)
 
 					for m := 1; m <= recoverySteps; m++ {
@@ -666,7 +673,7 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 							e.checkNoLossLive(when + " before restart")
 							e.restart()
 							e.checkNoLoss(when, committed)
-							e.checkRecovered(when, e.recoverFully(when), committed)
+							e.recoverFully(when, committed)
 							e.checkIdempotent(when)
 						})
 					}
