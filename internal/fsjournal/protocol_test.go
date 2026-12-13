@@ -1625,3 +1625,37 @@ func TestAPreservingCopyOfASourceItsOwnerCannotReadIsVerified(t *testing.T) {
 		t.Fatalf("copy mode = %v, %v; want the source's 0244", info, err)
 	}
 }
+
+func TestARetriedRecycleKeepsTheIdentityOfItsPublishedCopy(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	g, bin := recycleOld(t, e)
+	hold := opOfKind(t, e.st, "retire").HoldPath
+	// Every rename out of the hold fails with EXDEV, even onto an occupied
+	// target, as Linux checks mounts first.
+	e.fs.armAlways("exdev", hold)
+	// The copy is published, but the hold is not removed.
+	e.fs.arm("remove", hold)
+	if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("finish = %v, want ErrPending", err)
+	}
+	if e.content(bin) != sha("old") {
+		t.Fatalf("bin entry %q does not hold the copy", bin)
+	}
+	// The retry removes the hold, then its directory cleanup fails.
+	e.fs.arm("remove", filepath.Dir(hold))
+	e.lock.Unlock()
+	if _, err := e.j.Recover(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("recover = %v, want ErrPending", err)
+	}
+	report, err := e.j.Recover(ctx)
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("final recover: %v %+v", err, report.Problems)
+	}
+	if got := opOfKind(t, e.st, "retire").Status; got != "done" {
+		t.Fatalf("retire op %s, want done: its first copy is intact in the bin", got)
+	}
+	if e.content(bin) != sha("old") {
+		t.Fatal("the recycled copy changed")
+	}
+}

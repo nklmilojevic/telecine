@@ -470,7 +470,17 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if err := mkdirAllSynced(fsys, root, filepath.Dir(o.recycle)); err != nil {
 		return err
 	}
-	err = renameNoReplaceOrLink(fsys, o.hold, o.recycle)
+	// An earlier attempt may have published the file already; a rename onto
+	// it can still fail with EXDEV first, so look before staging a new copy.
+	_, published, err := exists(fsys, o.recycle)
+	if err != nil {
+		return err
+	}
+	if published {
+		err = fs.ErrExist
+	} else {
+		err = renameNoReplaceOrLink(fsys, o.hold, o.recycle)
+	}
 	if isEXDEV(err) {
 		// A copy that a crash interrupted left its temp file behind.
 		if err := j.removeTemp(o.recycle); err != nil {
@@ -547,8 +557,9 @@ func (j *Journal) recordRecycleIdentity(ctx context.Context, o *op) error {
 	})
 }
 
-// recycledBefore accepts an occupied recycle target that an earlier,
-// interrupted attempt wrote: the held file itself, or a copy of it.
+// recycledBefore accepts an occupied recycle target only as this op's own
+// earlier result: the held file itself, or the copy it recorded before
+// publishing it. The recorded identity is left as it is.
 func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) error {
 	fsys := j.fs
 	info, err := fsys.Lstat(o.recycle)
@@ -558,20 +569,16 @@ func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) e
 	if sameEntry(fsys, info, held) {
 		return nil
 	}
-	want := o.srcID
-	if want.ContentHash == "" {
-		if want.ContentHash, err = computeContentHash(ctx, fsys, o.hold, held); err != nil {
+	if !o.recycleID.isZero() {
+		same, err := o.recycleID.matches(ctx, fsys, o.recycle, info)
+		if err != nil {
 			return err
 		}
+		if same {
+			return nil
+		}
 	}
-	same, err := want.sameContent(ctx, fsys, o.recycle, info)
-	if err != nil {
-		return err
-	}
-	if !same {
-		return refuse("recycle bin entry %q is taken by another file", o.recycle)
-	}
-	return nil
+	return refuse("recycle bin entry %q is taken by another file", o.recycle)
 }
 
 // removeTemp removes the journal's own temp file for path, if any.
