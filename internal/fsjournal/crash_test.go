@@ -445,7 +445,7 @@ func allFileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 	t.Helper()
 	rows, err := st.ReaderDB().QueryContext(context.Background(), `
 		SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path,
-		       recycle_to, src_identity, dst_identity, status, created_at, finished_at
+		       recycle_to, recycle_identity, src_identity, dst_identity, status, created_at, finished_at
 		FROM file_ops ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
@@ -455,7 +455,7 @@ func allFileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 	for rows.Next() {
 		var r sqlc.FileOp
 		if err := rows.Scan(&r.ID, &r.GroupID, &r.Seq, &r.JobID, &r.MediaType, &r.MediaID, &r.Kind, &r.PlaceMode, &r.Src, &r.Dst,
-			&r.HoldPath, &r.RecycleTo, &r.SrcIdentity, &r.DstIdentity, &r.Status, &r.CreatedAt, &r.FinishedAt); err != nil {
+			&r.HoldPath, &r.RecycleTo, &r.RecycleIdentity, &r.SrcIdentity, &r.DstIdentity, &r.Status, &r.CreatedAt, &r.FinishedAt); err != nil {
 			t.Fatal(err)
 		}
 		out = append(out, r)
