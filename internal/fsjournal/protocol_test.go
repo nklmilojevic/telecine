@@ -904,3 +904,60 @@ func TestRecoverCountsOnlyGroupsItCloses(t *testing.T) {
 		t.Fatalf("counted a group that stayed open: %+v", report)
 	}
 }
+
+func TestRollbackKeepsALinkWhoseSourceNameIsNotDurable(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	w, err := e.ffs.CreateExcl("/downloads/movie.mkv", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("release")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Place("/downloads/movie.mkv", "/library/M/M.mkv", fsjournal.PlaceLink)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.Crash()
+	tree := e.ffs.Tree()
+	if tree["/downloads/movie.mkv"].Content != sha("release") && tree["/library/M/M.mkv"].Content != sha("release") {
+		t.Fatalf("file lost after rolling back its link: %v", tree)
+	}
+}
+
+func TestRetriedRenameRollbackMakesTheDestinationUnlinkDurable(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.NoRenameNoReplace = true
+	e.ffs.WriteFile("/library/A/x.mkv", []byte("x"))
+	e.ffs.WriteFile("/library/B/.keep", nil)
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Rename("/library/A/x.mkv", "/library/B/x.mkv")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.fs.arm("syncdir", "/library/B")
+	if _, err := g.Close(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("close = %v, want ErrPending", err)
+	}
+	e.lock.Unlock()
+	if _, err := e.j.Recover(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.Crash()
+	tree := e.ffs.Tree()
+	if _, ok := tree["/library/B/x.mkv"]; ok || tree["/library/A/x.mkv"].Content != sha("x") {
+		t.Fatalf("after a retried rename rollback and a crash: %v", tree)
+	}
+}

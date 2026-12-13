@@ -427,6 +427,11 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			if !atSrc || !sameEntry(fsys, srcInfo, info) {
 				return refuse("%q is the last name of its file; source %q is gone", o.dst, o.src)
 			}
+			// The source name must survive a crash before its only other
+			// name goes.
+			if err := syncDirs(fsys, filepath.Dir(o.src)); err != nil {
+				return err
+			}
 		case o.dstID.sameInode(fsys, info):
 			ok, err := o.dstID.matchesFile(ctx, fsys, o.dst, info)
 			if err != nil {
@@ -454,7 +459,12 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		}
 		if !atDst || !o.srcID.sameInode(fsys, dstInfo) {
 			if atSrc {
-				return syncNearest(fsys, filepath.Dir(o.src))
+				// A retry after a restore whose syncs failed: make both the
+				// restored name and the destination unlink durable.
+				if err := syncNearest(fsys, filepath.Dir(o.src)); err != nil {
+					return err
+				}
+				return syncNearest(fsys, filepath.Dir(o.dst))
 			}
 			return refuse("%q is missing and %q is not the renamed entry", o.src, o.dst)
 		}
