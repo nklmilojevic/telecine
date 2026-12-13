@@ -3773,7 +3773,8 @@ func TestEpisodeSubtitlesCommitOrRollBackWithTheirVideo(t *testing.T) {
 	src := filepath.Join(dl, "Severance.S01E01.1080p.WEB-DL.x264-ATOMIC.mkv")
 	sub := filepath.Join(dl, "Severance.S01E01.1080p.WEB-DL.x264-ATOMIC.en.srt")
 	generateTestVideo(t, src, 2, oldTime)
-	if err := os.WriteFile(sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nhello\n"), 0o644); err != nil {
+	const subtitleText = "1\n00:00:01,000 --> 00:00:02,000\nhello\n"
+	if err := os.WriteFile(sub, []byte(subtitleText), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(sub, oldTime, oldTime); err != nil {
@@ -3817,6 +3818,9 @@ func TestEpisodeSubtitlesCommitOrRollBackWithTheirVideo(t *testing.T) {
 	res, err := imp.ImportEpisodeDownload(ctx, req)
 	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
 		t.Fatalf("retry = %+v, %v; want the video and its subtitle", res, err)
+	}
+	if got, err := os.ReadFile(res.ImportedFiles[0].ExtraFiles[0]); err != nil || string(got) != subtitleText {
+		t.Fatalf("installed subtitle = %q, %v", got, err)
 	}
 	for _, p := range []string{src, sub} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {

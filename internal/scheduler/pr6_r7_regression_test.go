@@ -269,6 +269,12 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 			t.Fatalf("the video committed without its subtitle; hist=%+v", hist1)
 		}
 	}
+	if files, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID); err != nil || len(files) != 0 {
+		t.Fatalf("episode file catalogued without its subtitle: %+v, %v", files, err)
+	}
+	if ep, err := st.ReadQueries().GetEpisode(ctx, epRows[0].ID); err != nil || ep.EpisodeFileID.Valid {
+		t.Fatalf("episode linked without its subtitle: %+v, %v", ep, err)
+	}
 
 	// Live refresh must NOT declare the download Imported.
 	nowNano.Store(baseNow.Add(10 * time.Second).UnixNano())

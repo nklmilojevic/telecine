@@ -758,12 +758,15 @@ func TestArrBehavior_MaxLength255ByteFilenameAtomicTransfer(t *testing.T) {
 		if err := g.Commit(ctx, nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := g.Finish(ctx); err != nil {
-			t.Fatal(err)
+		if report, err := g.Finish(ctx); err != nil || len(report.Problems) != 0 {
+			t.Fatalf("%s on 255-byte filename: %v %+v", mode, err, report.Problems)
 		}
 		lock.Unlock()
 		if _, err := os.Stat(dst); err != nil {
 			t.Fatalf("expected 255-byte file at %q: %v", dst, err)
+		}
+		if _, err := os.Lstat(src); (mode == "move") != os.IsNotExist(err) {
+			t.Fatalf("%s left source %q: %v", mode, src, err)
 		}
 	}
 }

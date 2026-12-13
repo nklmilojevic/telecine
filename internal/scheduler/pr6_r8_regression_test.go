@@ -600,6 +600,21 @@ func TestTVSidecarImportRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) 
 	if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("expected symlink leaf untouched, lstat info=%v err=%v", linfo, err)
 	}
+
+	// Without the symlink the same download imports: it was the refusal.
+	if err := os.Remove(symlinkSubDest); err != nil {
+		t.Fatal(err)
+	}
+	poll3, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil || poll3.Imported != 1 {
+		t.Fatalf("poll3 = %+v, %v; want the episode imported once the symlink is gone", poll3, err)
+	}
+	if got, err := os.ReadFile(symlinkSubDest); err != nil || string(got) != "attacker-subtitle-payload" {
+		t.Fatalf("installed subtitle = %q, %v", got, err)
+	}
+	if ep, err := st.ReadQueries().GetEpisode(ctx, episodes[0].ID); err != nil || !ep.EpisodeFileID.Valid {
+		t.Fatalf("episode not linked after the retry: %+v, %v", ep, err)
+	}
 }
 
 // PR #6 Round-8 P1 (4877015549):
