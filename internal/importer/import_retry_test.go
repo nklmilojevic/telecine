@@ -525,6 +525,13 @@ func TestAnUpgradeKeepsSubtitlesWhenRetiringTheirVideoIsRefused(t *testing.T) {
 	if len(res.Kept) == 0 {
 		t.Fatal("the refused retirement was not reported")
 	}
+	warned := false
+	for _, m := range res.TrackedDownload.StatusMessages {
+		warned = warned || m.Title == "File kept"
+	}
+	if !warned || res.TrackedDownload.State != domain.TrackedDownloadStateImported {
+		t.Fatalf("state %s, messages %+v: the kept file is not shown on the imported download", res.TrackedDownload.State, res.TrackedDownload.StatusMessages)
+	}
 	if _, err := os.Lstat(oldDest); err != nil {
 		t.Fatalf("the refused video: %v", err)
 	}

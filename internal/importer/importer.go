@@ -287,6 +287,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		if err := transitionToImported(td, now); err != nil {
 			return &ImportResult{TrackedDownload: td}, err
 		}
+		warnKept(td, res.Kept)
 		return res, nil
 	}
 
@@ -319,6 +320,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		if err := transitionToImported(td, now); err != nil {
 			return &ImportResult{TrackedDownload: td}, err
 		}
+		warnKept(td, refused(settled.Problems))
 		return &ImportResult{
 			AlreadyImported: true,
 			Transfer:        TransferResult{ModeUsed: imp.selectTransferMode(req), AlreadyPresent: true},
@@ -501,16 +503,23 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		// next import or rescan of this movie and at startup.
 		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", finishErr.Error())
 	}
-	for _, p := range res.Kept {
-		td.Warn("File kept", p.String())
-	}
 	if finishErr != nil {
+		warnKept(td, res.Kept)
 		return res, finishErr
 	}
 	if err := transitionToImported(td, now); err != nil {
 		return &ImportResult{TrackedDownload: td}, err
 	}
+	// The transition clears status messages, so kept files are reported
+	// after it.
+	warnKept(td, res.Kept)
 	return res, nil
+}
+
+func warnKept(td *domain.TrackedDownload, kept []fsjournal.Problem) {
+	for _, p := range kept {
+		td.Warn("File kept", p.String())
+	}
 }
 
 // orphanedSubtitles lists the subtitle files of the replaced video that
