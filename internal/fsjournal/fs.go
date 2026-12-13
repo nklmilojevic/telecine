@@ -16,8 +16,8 @@ import (
 type FS interface {
 	Lstat(name string) (fs.FileInfo, error)
 	// Open opens a regular file for reading. It does not follow a final
-	// symlink, never blocks on a FIFO or device, and fails on anything that
-	// is not a regular file.
+	// symlink, requests a nonblocking open, and fails on anything that is
+	// not a regular file.
 	Open(name string) (File, error)
 	// CreateExcl creates a new file for writing and fails if name exists.
 	CreateExcl(name string, perm fs.FileMode) (File, error)

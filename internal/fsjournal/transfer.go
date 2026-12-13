@@ -56,6 +56,11 @@ func mkdirAllSynced(fsys FS, dir string) error {
 			}
 		}
 		if err := fsys.SyncDir(filepath.Dir(d)); err != nil {
+			// An existing ancestor the service cannot read, such as a 0711
+			// /srv, holds no entry this service created.
+			if ok && errors.Is(err, fs.ErrPermission) {
+				continue
+			}
 			return fmt.Errorf("flush directory %q: %w", filepath.Dir(d), err)
 		}
 	}
@@ -71,8 +76,9 @@ func isDir(fsys FS, path string, info fs.FileInfo) bool {
 	if info.Mode()&fs.ModeSymlink == 0 {
 		return false
 	}
-	_, err := fsys.ReadDir(path)
-	return err == nil
+	// A trailing separator makes Lstat follow the final symlink.
+	target, err := fsys.Lstat(path + string(filepath.Separator))
+	return err == nil && target.IsDir()
 }
 
 // renameNoReplaceOrLink renames a file without replacing an existing entry,
@@ -183,6 +189,9 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 		if digest != want.ContentHash {
 			return Identity{}, fmt.Errorf("staged copy %q changed before publication", tmp)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Identity{}, err
 	}
 	if err := renameNoReplaceOrLink(fsys, tmp, dst); err != nil {
 		if errors.Is(err, fs.ErrExist) {

@@ -28,7 +28,7 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 		}
 		return row
 	}
-	insert("b", 2, "movie", 1)
+	b2 := insert("b", 2, "movie", 1)
 	a1 := insert("a", 1, "series", 1)
 	b1 := insert("b", 1, "movie", 1)
 	insert("c", 1, "movie", 2)
@@ -108,6 +108,20 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 	}
 	if got := opKeys(group); got != "b1:done b2:applied" || !group[0].FinishedAt.Valid {
 		t.Fatalf("group b = %s", got)
+	}
+
+	if n, err := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: b2.ID}); err != nil || n != 1 {
+		t.Fatalf("abort of applied op = %d, %v; want one update", n, err)
+	}
+	group, err = q.ListFileOpsByGroup(ctx, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := opKeys(group); got != "b1:done b2:aborted" || group[1].FinishedAt != finished {
+		t.Fatalf("group b after aborting its applied op = %+v", group)
+	}
+	if open, err := q.ListOpenFileOps(ctx); err != nil || opKeys(open) != "c1:intent" {
+		t.Fatalf("open ops after aborting an applied op = %s, %v", opKeys(open), err)
 	}
 }
 

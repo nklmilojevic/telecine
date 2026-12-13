@@ -109,8 +109,8 @@ func TestIdentityMatchesOnlyTheCapturedFile(t *testing.T) {
 	if ok, err := id.MatchesFile(ctx, osfs, a, lstat(t, a)); ok || err != nil {
 		t.Fatalf("same-size rewrite with the original mtime matched: %v %v", ok, err)
 	}
-	if ok, _ := id.SameContent(ctx, osfs, a, lstat(t, a)); ok {
-		t.Fatal("rewritten file has the same content")
+	if ok, err := id.SameContent(ctx, osfs, a, lstat(t, a)); ok || err != nil {
+		t.Fatalf("rewritten file content match = %v, %v; want false, nil", ok, err)
 	}
 
 	decoded, err := fsjournal.DecodeIdentity(id.Encode())
@@ -272,6 +272,14 @@ type hookFS struct {
 	renameNoReplace func(oldpath, newpath string) error
 	open            func(name string) (fsjournal.File, error)
 	mkdir           func(name string, perm fs.FileMode) error
+	createExcl      func(name string, perm fs.FileMode) (fsjournal.File, error)
+}
+
+func (h *hookFS) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
+	if h.createExcl != nil {
+		return h.createExcl(name, perm)
+	}
+	return h.FS.CreateExcl(name, perm)
 }
 
 func (h *hookFS) Mkdir(name string, perm fs.FileMode) error {
@@ -627,5 +635,123 @@ func TestMkdirAllSyncedFollowsASymlinkedAncestor(t *testing.T) {
 	}
 	if err := fsjournal.MkdirAllSynced(fsjournal.OS{}, filepath.Join(root, "filelink", "sub")); err == nil {
 		t.Fatal("created a directory under a symlink to a file")
+	}
+}
+
+type trailingErrFile struct {
+	fsjournal.File
+	size, read int64
+	err        error
+}
+
+func (f *trailingErrFile) Read(p []byte) (int, error) {
+	if f.read >= f.size {
+		return 0, f.err
+	}
+	n, err := f.File.Read(p)
+	f.read += int64(n)
+	return n, err
+}
+
+func TestIdentityReportsAReadErrorAfterTheLastByte(t *testing.T) {
+	ctx := context.Background()
+	ffs := faultfs.New()
+	ffs.WriteFile("/d/f", []byte("release"))
+	eio := errors.New("input/output error")
+	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
+		f, err := ffs.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		return &trailingErrFile{File: f, size: int64(len("release")), err: eio}, nil
+	}}
+	if _, _, err := fsjournal.CaptureIdentity(ctx, h, "/d/f"); !errors.Is(err, eio) {
+		t.Fatalf("identity read error = %v, want the I/O error", err)
+	}
+}
+
+type syncHookFile struct {
+	fsjournal.File
+	onSync func()
+}
+
+func (f syncHookFile) Sync() error {
+	f.onSync()
+	return f.File.Sync()
+}
+
+func TestCopyIsNotPublishedAfterCancellationDuringItsSync(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ffs := faultfs.New()
+	ffs.WriteFile("/d/src", []byte("release"))
+	want, _, err := fsjournal.CaptureIdentity(ctx, ffs, "/d/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &hookFS{FS: ffs, createExcl: func(name string, perm fs.FileMode) (fsjournal.File, error) {
+		f, err := ffs.CreateExcl(name, perm)
+		if err != nil {
+			return nil, err
+		}
+		return syncHookFile{File: f, onSync: cancel}, nil
+	}}
+	if _, err := fsjournal.CopyAtomic(ctx, h, "/d/src", "/d/dst", want, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("copy cancelled during its sync = %v", err)
+	}
+	if got := ffs.Tree(); len(got) != 2 {
+		t.Fatalf("cancelled copy left %v", got)
+	}
+}
+
+func TestPublishedCopySurvivesACrashOnceItsDirectoryIsSynced(t *testing.T) {
+	ctx := context.Background()
+	ffs := faultfs.New()
+	ffs.WriteFile("/d/src", []byte("release"))
+	ffs.WriteFile("/lib/.keep", nil)
+	want, _, err := fsjournal.CaptureIdentity(ctx, ffs, "/d/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fsjournal.CopyAtomic(ctx, ffs, "/d/src", "/lib/dst", want, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ffs.SyncDir("/lib"); err != nil {
+		t.Fatal(err)
+	}
+	ffs.Crash()
+	data, err := ffs.ReadFile("/lib/dst")
+	if err != nil || string(data) != "release" {
+		t.Fatalf("copy after crash = %q, %v", data, err)
+	}
+	info, err := ffs.Lstat("/lib/dst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := got.MatchesFile(ctx, ffs, "/lib/dst", info); !ok || err != nil {
+		t.Fatalf("returned identity does not match the surviving copy: %v, %v", ok, err)
+	}
+}
+
+func TestMkdirAllSyncedPassesAnUnreadableExistingAncestor(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+	root := tempRoot(t)
+	srv := filepath.Join(root, "srv")
+	lib := filepath.Join(srv, "library")
+	if err := os.MkdirAll(lib, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(srv, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(srv, 0o750) })
+	if err := fsjournal.MkdirAllSynced(fsjournal.OS{}, filepath.Join(lib, "Movie", "Extras")); err != nil {
+		t.Fatalf("mkdir below an unreadable ancestor = %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(lib, "Movie", "Extras")); err != nil || !info.IsDir() {
+		t.Fatalf("directory not created: %v", err)
 	}
 }

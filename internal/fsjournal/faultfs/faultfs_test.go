@@ -39,6 +39,9 @@ func TestCrashDropsEntriesOfUnsyncedDirectories(t *testing.T) {
 	if !has(f, "/a/kept") || has(f, "/b/lost") {
 		t.Fatalf("tree after crash = %v", f.Tree())
 	}
+	if data, err := f.ReadFile("/a/kept"); err != nil || string(data) != "x" {
+		t.Fatalf("synced bytes after crash = %q, %v", data, err)
+	}
 }
 
 func TestCrashDropsUnsyncedFileData(t *testing.T) {

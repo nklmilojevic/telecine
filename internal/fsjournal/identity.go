@@ -95,7 +95,11 @@ func computeContentHash(ctx context.Context, fsys FS, path string, linfo fs.File
 		return "", err
 	}
 	var trailing [1]byte
-	if n, rerr := f.Read(trailing[:]); n != 0 || (rerr != nil && !errors.Is(rerr, io.EOF)) {
+	n, rerr := f.Read(trailing[:])
+	if rerr != nil && !errors.Is(rerr, io.EOF) {
+		return "", fmt.Errorf("read trailing byte of %q: %w", path, rerr)
+	}
+	if n != 0 {
 		return "", fmt.Errorf("file %q changed while reading full identity", path)
 	}
 	after, err := f.Stat()
