@@ -897,10 +897,10 @@ func (s *Service) RenameSeries(ctx context.Context, seriesIDs []int64, fileIDs [
 	total := 0
 	for _, id := range seriesIDs {
 		n, err := s.renameSeriesFiles(ctx, id, fileIDs)
+		total += n
 		if err != nil {
 			return total, err
 		}
-		total += n
 	}
 	return total, nil
 }

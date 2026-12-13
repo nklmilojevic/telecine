@@ -217,7 +217,19 @@ func TestRenameFilesWaitsForTheMovieLock(t *testing.T) {
 	}
 }
 
-func TestRenameSeriesRenamesAnEpisodeAndItsSubtitleByCase(t *testing.T) {
+type seriesRenameFixture struct {
+	svc      *scheduler.Service
+	st       *store.Store
+	seriesID int64
+	fileID   int64
+	dir      string
+}
+
+// newSeriesRenameFixture catalogues Severance S01E01 as
+// "severance - s01e01.mkv" with an English subtitle, and names episodes
+// "{Series Title} - S{season:00}E{episode:00}".
+func newSeriesRenameFixture(t *testing.T) seriesRenameFixture {
+	t.Helper()
 	ctx := context.Background()
 	tmp := resolvedTempDir(t)
 	root := filepath.Join(tmp, "tv")
@@ -260,21 +272,54 @@ func TestRenameSeriesRenamesAnEpisodeAndItsSubtitleByCase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return seriesRenameFixture{svc: svc, st: st, seriesID: series.ID, fileID: ef.ID, dir: dir}
+}
 
-	if n, err := svc.RenameSeries(ctx, []int64{series.ID}, nil); err != nil || n != 1 {
+func TestRenameSeriesRenamesAnEpisodeAndItsSubtitleByCase(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	if n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err != nil || n != 1 {
 		t.Fatalf("RenameSeries = %d, %v; want 1 file renamed", n, err)
 	}
 	want := []string{"Severance - S01E01.en.srt", "Severance - S01E01.mkv"}
-	if got := dirNames(t, dir); !slices.Equal(got, want) {
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
 		t.Fatalf("season dir = %v, want %v", got, want)
 	}
-	row, err := st.ReadQueries().GetEpisodeFile(ctx, ef.ID)
+	row, err := f.st.ReadQueries().GetEpisodeFile(ctx, f.fileID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.Path != filepath.Join(dir, "Severance - S01E01.mkv") {
+	if row.Path != filepath.Join(f.dir, "Severance - S01E01.mkv") {
 		t.Fatalf("catalogued path = %q", row.Path)
 	}
+}
+
+// refuseFinishingFileOps makes every journal group fail to finish after
+// its commit.
+func refuseFinishingFileOps(t *testing.T, st *store.Store) {
+	t.Helper()
+	if _, err := st.WriterDB().ExecContext(context.Background(), `CREATE TRIGGER refuse_done BEFORE UPDATE OF status ON file_ops
+		WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBatchRenamesCountACommittedRenameWhoseJournalCannotFinish(t *testing.T) {
+	ctx := context.Background()
+	t.Run("movies", func(t *testing.T) {
+		f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+		refuseFinishingFileOps(t, f.st)
+		if n, err := f.svc.RenameMovies(ctx, []int64{f.movieID}); err == nil || n != 1 {
+			t.Fatalf("RenameMovies = %d, %v; want the committed rename counted and the error reported", n, err)
+		}
+	})
+	t.Run("series", func(t *testing.T) {
+		f := newSeriesRenameFixture(t)
+		refuseFinishingFileOps(t, f.st)
+		if n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err == nil || n != 1 {
+			t.Fatalf("RenameSeries = %d, %v; want the committed rename counted and the error reported", n, err)
+		}
+	})
 }
 
 func TestRenameFilesKeepsTheOldNamesWhenOnlyASubtitleNameIsTaken(t *testing.T) {
@@ -305,10 +350,7 @@ func TestRenameFilesKeepsTheOldNamesWhenOnlyASubtitleNameIsTaken(t *testing.T) {
 func TestRenameFilesCountsACommittedRenameWhoseJournalCannotFinish(t *testing.T) {
 	ctx := context.Background()
 	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
-	if _, err := f.st.WriterDB().ExecContext(ctx, `CREATE TRIGGER refuse_done BEFORE UPDATE OF status ON file_ops
-		WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
-		t.Fatal(err)
-	}
+	refuseFinishingFileOps(t, f.st)
 	n, err := f.svc.RenameFiles(ctx, f.movieID, nil)
 	if err == nil || n != 1 {
 		t.Fatalf("RenameFiles = %d, %v; want the committed rename counted and the error reported", n, err)

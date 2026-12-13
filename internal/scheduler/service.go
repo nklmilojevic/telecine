@@ -2319,10 +2319,10 @@ func (s *Service) RenameMovies(ctx context.Context, movieIDs []int64) (int, erro
 	total := 0
 	for _, id := range movieIDs {
 		n, err := s.RenameFiles(ctx, id, nil)
+		total += n
 		if err != nil {
 			return total, err
 		}
-		total += n
 	}
 	return total, nil
 }
