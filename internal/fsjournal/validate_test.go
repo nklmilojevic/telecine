@@ -60,6 +60,36 @@ func TestIntendRejectsAPlacementInsideADirectoryTheGroupMoves(t *testing.T) {
 	}
 }
 
+func TestAGroupPlacesIntoADirectoryItMovedEarlier(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))
+	e.ffs.WriteFile("/downloads/extra.srt", []byte("srt"))
+	e.ffs.WriteFile("/library/A/a.mkv", []byte("a"))
+	e.ffs.WriteFile("/library/A/Subs/.keep", nil)
+	g := e.begin()
+	g.MoveDir("/library/A", "/library/B")
+	g.Place("/downloads/new.mkv", "/library/B/new.mkv", fsjournal.PlaceLink)
+	g.Place("/downloads/extra.srt", "/library/B/Subs/extra.srt", fsjournal.PlaceLink)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatalf("intend: %v", err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"/library/B/a.mkv": "a", "/library/B/new.mkv": "new", "/library/B/Subs/extra.srt": "srt"} {
+		if e.content(path) != sha(want) {
+			t.Fatalf("%s does not hold %q: %v", path, want, e.ffs.Tree())
+		}
+	}
+}
+
 func TestIntendRejectsAMoveDestinationInsideADirectoryTheGroupMoves(t *testing.T) {
 	e := newFaultEnv(t)
 	e.ffs.WriteFile("/library/C/c.mkv", []byte("c"))

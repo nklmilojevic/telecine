@@ -500,6 +500,19 @@ func (g *Group) addParentDirs() error {
 			made[o.dst] = true
 		}
 	}
+	// moved maps the destination of each directory move seen so far to its
+	// source: what is below the destination then is what is below the
+	// source now.
+	moved := make(map[string]string)
+	now := func(d string) string {
+		at, best := d, ""
+		for dst, src := range moved {
+			if rest, ok := under(d, dst); ok && len(dst) > len(best) {
+				at, best = filepath.Join(src, rest), dst
+			}
+		}
+		return at
+	}
 	out := make([]*op, 0, len(g.ops))
 	for _, o := range g.ops {
 		if !o.kind.destructive() {
@@ -509,7 +522,7 @@ func (g *Group) addParentDirs() error {
 			}
 			var missing []string
 			for d := filepath.Dir(o.dst); d != root && !made[d] && filepath.Dir(d) != d; d = filepath.Dir(d) {
-				info, ok, err := exists(g.j.fs, d)
+				info, ok, err := exists(g.j.fs, now(d))
 				if err != nil {
 					return err
 				}
@@ -528,6 +541,9 @@ func (g *Group) addParentDirs() error {
 				made[missing[i]] = true
 				out = append(out, &op{kind: KindMakeDir, dst: missing[i]})
 			}
+		}
+		if o.kind == KindMoveDir {
+			moved[o.dst] = o.src
 		}
 		out = append(out, o)
 	}
