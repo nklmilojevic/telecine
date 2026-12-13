@@ -438,14 +438,12 @@ func catalogContents(ctx context.Context, st *store.Store) (map[string]string, e
 	return out, rows.Err()
 }
 
-// renamed is the postcondition of the rename scenarios: after a completed
-// run the file is still catalogued in table, no longer under the hand-made
-// name, and holds r's content, and its subtitle was renamed with it.
+// renamed is the postcondition of the rename scenarios: after recovery
+// from any crash, and after a completed run, the file is still catalogued
+// in table, holds r's content and has its subtitle beside it under the same
+// stem; after a completed run it is no longer under the hand-made name.
 func renamed(r release, table string) verifyFunc {
 	return func(ctx context.Context, _ *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
-		if crashedAt != nil {
-			return nil, nil
-		}
 		var path string
 		err := st.ReaderDB().QueryRowContext(ctx, `SELECT path FROM `+table+` ORDER BY id LIMIT 1`).Scan(&path)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -455,7 +453,7 @@ func renamed(r release, table string) verifyFunc {
 			return nil, err
 		}
 		var problems []Problem
-		if filepath.Base(path) == "misnamed.mkv" {
+		if crashedAt == nil && filepath.Base(path) == "misnamed.mkv" {
 			problems = append(problems, Problem{"renamed " + table, "the file kept its hand-made name"})
 		}
 		b, err := os.ReadFile(path)
