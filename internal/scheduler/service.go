@@ -2047,7 +2047,7 @@ func (s *Service) RescanMovies(ctx context.Context, movieIDs []int64) (int, erro
 			continue
 		}
 		if rerr != nil {
-			return rescanned, rerr
+			return rescanned, errors.Join(append(skipped, rerr)...)
 		}
 		rescanned++
 		for _, p := range res.Kept {
