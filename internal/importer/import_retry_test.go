@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -650,5 +651,46 @@ func TestAnImportStopsAtALegacyBackupOfAFileItWouldReplace(t *testing.T) {
 	}
 	if !bytes.Equal(readFile(t, bak), want) {
 		t.Fatal("the backup changed")
+	}
+}
+
+// generateLargeShortVideo writes a one-second video at a high bitrate, a
+// sample that is larger than a short feature.
+func generateLargeShortVideo(t *testing.T, outPath string, mtime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=1920x1080:rate=24",
+		"-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", "-f", "matroska", outPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg %q: %v\n%s", outPath, err, out)
+	}
+	if err := os.Chtimes(outPath, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestARetryOfAMovedFeatureWithItsSampleLeftBehindIsAlreadyImported(t *testing.T) {
+	env := setupTestEnv(t)
+	imp := newTestImporter(env)
+	dir := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+	feature := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	sample := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv")
+	generateTestVideo(t, feature, 3, env.now.Add(-time.Minute))
+	generateLargeShortVideo(t, sample, env.now.Add(-time.Minute))
+	if a, b := statSize(t, sample), statSize(t, feature); a <= b {
+		t.Fatalf("sample (%d bytes) must be larger than the feature (%d bytes)", a, b)
+	}
+	first := importOnce(t, imp, env, "dl-1", dir, importer.TransferModeMove)
+	if _, err := os.Lstat(feature); !os.IsNotExist(err) {
+		t.Fatalf("the moved feature is still there: %v", err)
+	}
+	res := importOnce(t, imp, env, "dl-1", dir, importer.TransferModeMove)
+	if !res.AlreadyImported || res.MovieFile.ID != first.MovieFile.ID {
+		t.Fatalf("retry: already=%v file=%d, want the imported file %d", res.AlreadyImported, res.MovieFile.ID, first.MovieFile.ID)
+	}
+	if _, err := os.Lstat(sample); err != nil {
+		t.Fatalf("the sample: %v", err)
 	}
 }

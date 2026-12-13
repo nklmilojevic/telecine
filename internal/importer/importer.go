@@ -275,7 +275,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	// A download is already imported when a committed group placed the
 	// video it holds now, or placed and then removed it, and that file or a
 	// verified successor is still in the catalog.
-	if done, mf, err := imp.importedFrom(ctx, movie.ID, resolvedSource); err != nil {
+	if done, mf, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, now); err != nil {
 		return fail("Database read failed", err)
 	} else if done != nil {
 		res := &ImportResult{
@@ -634,7 +634,8 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // counts. The placed file must still be in the catalog, at its own path or
 // renamed, or have been replaced by a committed successor that is; otherwise
 // the download is imported again.
-func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source string) (*fsjournal.ImportedSource, domain.MovieFile, error) {
+func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
+	movieID := movie.ID
 	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
 	if err != nil {
 		return nil, domain.MovieFile{}, fmt.Errorf("list committed imports: %w", err)
@@ -643,8 +644,8 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 		return nil, domain.MovieFile{}, nil
 	}
 	source = filepath.Clean(source)
-	primary, primaryInfo, err := currentPrimaryVideo(source)
-	if err != nil {
+	primary, primaryInfo, settled, err := imp.currentPrimaryVideo(ctx, movie, downloadDir, source, now)
+	if err != nil || !settled {
 		return nil, domain.MovieFile{}, err
 	}
 	var done *fsjournal.ImportedSource
@@ -738,51 +739,24 @@ func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path st
 }
 
 // currentPrimaryVideo returns the video an import of source would take
-// first: source itself, or the largest video below it, ignoring the
-// journal's holds and temp files. It returns "" when there is none.
-func currentPrimaryVideo(source string) (string, fs.FileInfo, error) {
-	info, err := os.Lstat(source)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil, nil
+// first, chosen as the import chooses it, or "" when source holds no
+// importable video: none at all, or only rejected samples. settled is
+// false while a video is still being written; no receipt answers then.
+func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, settled bool, err error) {
+	candidates, err := ScanDownloadCandidates(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
+	switch {
+	case errors.Is(err, ErrNoVideoFiles), errors.Is(err, ErrSampleOnly), errors.Is(err, ErrSourceNotFound):
+		return "", nil, true, nil
+	case errors.Is(err, ErrDownloadNotReady):
+		return "", nil, false, nil
+	case err != nil:
+		return "", nil, false, fmt.Errorf("scan download %q: %w", source, err)
 	}
+	info, err = os.Lstat(candidates[0].Path)
 	if err != nil {
-		return "", nil, fmt.Errorf("inspect download %q: %w", source, err)
+		return "", nil, false, fmt.Errorf("inspect download file %q: %w", candidates[0].Path, err)
 	}
-	if !info.IsDir() {
-		if !IsVideoFile(source) {
-			return "", nil, nil
-		}
-		return source, info, nil
-	}
-	var best string
-	var bestInfo fs.FileInfo
-	err = filepath.WalkDir(source, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if p != source && (fsjournal.IsHoldDir(name) || isSourceHoldDir(name)) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.HasSuffix(name, TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) || !IsVideoFile(p) {
-			return nil
-		}
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return err
-		}
-		if bestInfo == nil || fi.Size() > bestInfo.Size() || (fi.Size() == bestInfo.Size() && p < best) {
-			best, bestInfo = p, fi
-		}
-		return nil
-	})
-	if err != nil {
-		return "", nil, fmt.Errorf("list download %q: %w", source, err)
-	}
-	return best, bestInfo, nil
+	return candidates[0].Path, info, true, nil
 }
 
 func (imp *Importer) fsys() fsjournal.FS {
