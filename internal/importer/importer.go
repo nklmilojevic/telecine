@@ -152,14 +152,16 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 		roots = append(roots, rootFolders...)
 	}
 	bin := strings.TrimSpace(imp.cfg.RecycleBinPath)
+	binKnown := true
 	if bin == "" {
 		if bin, err = recycleBinSetting(ctx, imp.store.ReadQueries()); err != nil {
 			r.RootsErr = errors.Join(r.RootsErr, err)
+			binKnown = false
 		}
 	}
 	// The recycle bin is not swept: files there are the user's. Recovery
 	// reaches it through the roots each group recorded.
-	converted, err := imp.convertLegacyMovieCleanup(ctx, rootFolders, bin)
+	converted, err := imp.convertLegacyMovieCleanup(ctx, rootFolders, bin, binKnown)
 	if err != nil {
 		r.Problems = converted.Problems
 		return r, err
