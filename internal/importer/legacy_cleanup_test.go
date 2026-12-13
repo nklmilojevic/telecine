@@ -1136,9 +1136,12 @@ func TestStartupRecyclesLegacySeriesCleanupIntoTheTVBin(t *testing.T) {
 		{name: "tv bin, old field", tvSetting: `{"recycleBin":"%s/tv-recycle"}`, want: "tv-recycle"},
 		{name: "explicitly no tv bin", tvSetting: `{"recycleBinPath":""}`},
 		{name: "shared bin", tvSetting: `{}`, want: "recycle"},
+		// The old code accepted a bin relative to the working directory.
+		{name: "relative tv bin", tvSetting: `{"recycleBinPath":"tv-recycle"}`, want: "tv-recycle"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newLegacyEnv(t)
+			t.Chdir(e.dir)
 			e.setting("mediamanagement", fmt.Sprintf(`{"recycleBinPath":%q}`, e.bin))
 			if strings.Contains(tc.tvSetting, "%s") {
 				tc.tvSetting = fmt.Sprintf(tc.tvSetting, e.dir)
