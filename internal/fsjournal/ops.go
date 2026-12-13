@@ -796,6 +796,10 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			}
 		case o.dstID.sameInode(fsys, info):
 			ok, err := o.dstID.matchesFile(ctx, fsys, o.dst, info)
+			if errors.Is(err, fs.ErrPermission) {
+				// No retry can read it either; nothing proves it may go.
+				return refuse("copy at %q cannot be read to verify it: %v", o.dst, err)
+			}
 			if err != nil {
 				return err
 			}

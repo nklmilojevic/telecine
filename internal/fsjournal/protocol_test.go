@@ -1643,6 +1643,46 @@ func TestAPreservingCopyOfASourceItsOwnerCannotReadIsVerified(t *testing.T) {
 	}
 }
 
+func TestRollingBackAPreservingCopyItsOwnerCannotReadKeepsAndReportsIt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	f := &failOnce{FS: fsjournal.OS{}}
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/M/M.mkv")
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, dst, fsjournal.PlaceCopy|fsjournal.PreserveMeta)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.arm("revoke", src)
+	t.Cleanup(func() { _ = os.Chmod(src, 0o644); _ = os.Chmod(dst, 0o644) })
+	if err := g.Apply(ctx); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	// The process stops before Commit; rollback cannot read the copy to
+	// prove it holds the source's bytes.
+	report, err := g.Close(ctx)
+	if err != nil {
+		t.Fatalf("close = %v; a copy that cannot be read must not keep the group pending", err)
+	}
+	if !problemsAt(report, dst, filepath.Dir(dst)) {
+		t.Fatalf("problems = %+v, want the kept copy and its directory", report.Problems)
+	}
+	if _, err := os.Lstat(dst); err != nil {
+		t.Fatalf("the copy: %v", err)
+	}
+	if ops := fileOps(t, e.st); ops[len(ops)-1].Status != "aborted" {
+		t.Fatalf("ops = %+v, want the group closed", ops)
+	}
+}
+
 func TestARecycleCopyThatCannotBeReopenedForNowIsRetried(t *testing.T) {
 	e := newFaultEnv(t)
 	ctx := context.Background()
