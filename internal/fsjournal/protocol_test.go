@@ -1100,3 +1100,40 @@ func TestBeginReportsARefusalFromARecoveryThatStaysPending(t *testing.T) {
 		t.Fatalf("the refused retire lost olda.mkv: %v", e.ffs.Tree())
 	}
 }
+
+func TestApplyRefusesARenamedKeeperEditedInPlace(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	old := e.write("library/M/old.mkv", "old")
+	src := e.write("downloads/new.mkv", "release")
+	keeper := e.path("library/M/new.mkv")
+	g := e.begin()
+	g.Rename(src, keeper)
+	g.Retire(old, keeper)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Same inode, size and mtime; only the bytes differ.
+	before, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(src, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("RELEASE"), 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if err := os.Chtimes(src, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("apply accepted a renamed keeper whose bytes changed after Intend")
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, old, "old")
+}

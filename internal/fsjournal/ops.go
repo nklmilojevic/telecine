@@ -153,6 +153,16 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return Identity{}, err
 			}
 		}
+		if o.kind == KindRename && o.srcID.ContentHash != "" {
+			// A renamed keeper must still hold the bytes pinned at Intend.
+			ok, err := o.srcID.matchesFile(ctx, fsys, o.dst, dstInfo)
+			if err != nil {
+				return Identity{}, err
+			}
+			if !ok {
+				return Identity{}, fmt.Errorf("%q changed after it was recorded", o.src)
+			}
+		}
 		if o.kind == KindRename {
 			// Rename flushes names, not the file's data.
 			if err := syncFile(fsys, o.dst, dstInfo); err != nil {
