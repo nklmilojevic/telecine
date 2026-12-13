@@ -953,7 +953,7 @@ func TestStartupKeepsASeriesListWithAnInterruptedSubtitleReplacement(t *testing.
 	}
 }
 
-func TestStartupDropsPlannedSubtitleTransfersAndReportsUninstalledOnes(t *testing.T) {
+func TestStartupKeepsPlannedSubtitleTransfersUntilTheirSubtitlesAreSettled(t *testing.T) {
 	e := newLegacyEnv(t)
 	season := "tv/Severance/Season 1/"
 	doneSource := e.write("downloads/S/episode.en.srt", "english")
@@ -977,21 +977,75 @@ func TestStartupDropsPlannedSubtitleTransfersAndReportsUninstalledOnes(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
-
-	r := e.startup("")
-	if len(r.Problems) != 1 || r.Problems[0].Path != missing {
-		t.Fatalf("problems = %+v, want only the uninstalled subtitle", r.Problems)
+	pending := func(clientID int64, downloadID string) bool {
+		t.Helper()
+		p, err := LegacySubtitleTransfersPending(e.ctx, e.st, clientID, downloadID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
-	if _, err := e.st.ReadQueries().GetMetadataCache(e.ctx, key); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("planned transfers kept: %v", err)
+
+	for range 2 {
+		r := e.startup("")
+		if len(r.Problems) != 1 || r.Problems[0].Path != missing || !strings.Contains(r.Problems[0].Reason, missingSource) {
+			t.Fatalf("problems = %+v, want only the uninstalled subtitle", r.Problems)
+		}
+		if !pending(1, "sev") || pending(2, "SEV") || pending(1, "OTHER") {
+			t.Fatal("the uninstalled subtitle must keep exactly its own download")
+		}
 	}
 	for _, stays := range []string{doneSource, done, missingSource} {
 		if !exists(t, stays) {
 			t.Fatalf("startup removed %q", stays)
 		}
 	}
+
+	// Removed from the download by the user: nothing is left to keep.
+	if err := os.Remove(missingSource); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.startup(""); len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "no longer in the download") {
+		t.Fatalf("problems = %+v, want the subtitle reported gone", r.Problems)
+	}
+	if _, err := e.st.ReadQueries().GetMetadataCache(e.ctx, key); !errors.Is(err, sql.ErrNoRows) || pending(1, "SEV") {
+		t.Fatalf("settled transfers kept: %v", err)
+	}
 	if again := e.startup(""); len(again.Problems) != 0 {
 		t.Fatalf("second startup problems = %+v", again.Problems)
+	}
+}
+
+func TestStartupReportsTheBackupOfAnInterruptedScheduledSubtitleReplacement(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	source := e.write("downloads/S/episode.en.srt", "new english")
+	dest := filepath.Join(e.dir, season+"Severance - S01E01.en.srt")
+	backup := e.write(season+"Severance - S01E01.en.srt"+BackupFileSuffix, "old english")
+	payload, err := json.Marshal([]map[string]string{{"sourcePath": source, "destPath": dest, "moveSourceSha256": "abc"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "tv:pending_sidecars:1:1:SEV"
+	if _, err := e.st.WriteQueries().UpsertMetadataCache(e.ctx, sqlc.UpsertMetadataCacheParams{
+		CacheKey: key, PayloadJson: string(payload), FetchedAt: time.Now().Format(time.RFC3339), ExpiresAt: "9999-12-31T23:59:59Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Gone from the download, the plan is still kept for the backup.
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+
+	r := e.startup("")
+	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, backup) {
+		t.Fatalf("problems = %+v, want the backup named", r.Problems)
+	}
+	if _, err := e.st.ReadQueries().GetMetadataCache(e.ctx, key); err != nil {
+		t.Fatalf("plan with a stranded backup dropped: %v", err)
+	}
+	if !exists(t, backup) || exists(t, dest) {
+		t.Fatal("startup touched the stranded backup")
 	}
 }
 

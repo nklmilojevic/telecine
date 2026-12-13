@@ -746,12 +746,17 @@ func (q *Queries) ListHistoryByMovie(ctx context.Context, movieID sql.NullInt64)
 	return items, nil
 }
 
-const listMetadataCacheByPrefix = `-- name: ListMetadataCacheByPrefix :many
-SELECT cache_key, payload_json, etag, fetched_at, expires_at FROM metadata_cache WHERE substr(cache_key, 1, length(?1)) = ?1 ORDER BY cache_key
+const listMetadataCacheByKeyRange = `-- name: ListMetadataCacheByKeyRange :many
+SELECT cache_key, payload_json, etag, fetched_at, expires_at FROM metadata_cache WHERE cache_key >= ?1 AND cache_key < ?2 ORDER BY cache_key
 `
 
-func (q *Queries) ListMetadataCacheByPrefix(ctx context.Context, prefix interface{}) ([]MetadataCache, error) {
-	rows, err := q.db.QueryContext(ctx, listMetadataCacheByPrefix, prefix)
+type ListMetadataCacheByKeyRangeParams struct {
+	StartKey string `json:"start_key"`
+	EndKey   string `json:"end_key"`
+}
+
+func (q *Queries) ListMetadataCacheByKeyRange(ctx context.Context, arg ListMetadataCacheByKeyRangeParams) ([]MetadataCache, error) {
+	rows, err := q.db.QueryContext(ctx, listMetadataCacheByKeyRange, arg.StartKey, arg.EndKey)
 	if err != nil {
 		return nil, err
 	}

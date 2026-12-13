@@ -209,6 +209,11 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 			return fmt.Errorf("%w: grabbed episode %d has no import receipt", ErrEpisodeDownloadUnproven, id)
 		}
 	}
+	if pending, err := LegacySubtitleTransfersPending(ctx, imp.store, key.ClientID, key.DownloadID); err != nil {
+		return err
+	} else if pending {
+		return errors.New("a subtitle transfer planned before the file journal is unresolved; see the startup report")
+	}
 	actions, err := loadPendingCleanupTx(ctx, q, seriesPendingCleanupKey(key.SeriesID))
 	if err != nil {
 		return err

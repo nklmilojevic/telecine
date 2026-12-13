@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -440,7 +441,16 @@ func stagedPromotionCopy(ctx context.Context, a pendingCleanupAction) (fsjournal
 	}, true
 }
 
-const legacyPendingSidecarsPrefix = "tv:pending_sidecars:"
+// The scheduler keyed each planned transfer list by client, series and
+// download below this prefix; the end key is the prefix's successor.
+const (
+	legacyPendingSidecarsPrefix = "tv:pending_sidecars:"
+	legacyPendingSidecarsEnd    = "tv:pending_sidecars;"
+)
+
+func listLegacyPendingSidecars(ctx context.Context, q *sqlc.Queries) ([]sqlc.MetadataCache, error) {
+	return q.ListMetadataCacheByKeyRange(ctx, sqlc.ListMetadataCacheByKeyRangeParams{StartKey: legacyPendingSidecarsPrefix, EndKey: legacyPendingSidecarsEnd})
+}
 
 // legacyPendingSidecar is the part of a subtitle transfer the scheduler
 // planned before subtitles joined their video's journal group.
@@ -451,35 +461,36 @@ type legacyPendingSidecar struct {
 	MoveSourceSHA256 string `json:"moveSourceSha256"`
 }
 
-// convertLegacyPendingSidecars drops the subtitle transfers the scheduler
+// convertLegacyPendingSidecars settles the subtitle transfers the scheduler
 // planned before subtitles joined their video's journal group. Nothing was
-// committed for them, so nothing is undone: a subtitle already installed
-// needs nothing, and one that is not is reported and left where it is.
+// committed for them, so nothing is undone. A list whose subtitles are all
+// installed, or gone from the download, is dropped. A list with a subtitle
+// still waiting in the download, or with the backup an interrupted
+// replacement left where the subtitle was, is kept and reported: it keeps
+// its download in the client until the user installs the subtitle or
+// removes it from the download.
 func (imp *Importer) convertLegacyPendingSidecars(ctx context.Context) (fsjournal.Report, error) {
 	var report fsjournal.Report
-	rows, err := imp.store.ReadQueries().ListMetadataCacheByPrefix(ctx, legacyPendingSidecarsPrefix)
+	rows, err := listLegacyPendingSidecars(ctx, imp.store.ReadQueries())
 	if err != nil {
 		return report, fmt.Errorf("list pending subtitle transfers: %w", err)
 	}
 	for _, row := range rows {
 		var entries []legacyPendingSidecar
 		if err := json.Unmarshal([]byte(row.PayloadJson), &entries); err != nil {
-			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.CacheKey, Reason: fmt.Sprintf("unreadable pending subtitle transfers: %v", err)})
+			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.CacheKey, Reason: fmt.Sprintf("unreadable pending subtitle transfers: %v; the download stays in its client", err)})
 			continue
 		}
+		unresolved := false
 		for _, e := range entries {
-			digest := e.SourceSHA256
-			if digest == "" {
-				digest = e.MoveSourceSHA256
+			p, keep := e.settle()
+			if p.Reason != "" {
+				report.Problems = append(report.Problems, p)
 			}
-			if digest != "" && plainSHA256(e.DestPath) == digest {
-				continue
-			}
-			reason := fmt.Sprintf("subtitle %q was not installed; copy it beside its video if it belongs there", e.SourcePath)
-			if _, err := os.Lstat(e.SourcePath); errors.Is(err, fs.ErrNotExist) {
-				reason = fmt.Sprintf("subtitle %q was not installed and is no longer in the download", e.SourcePath)
-			}
-			report.Problems = append(report.Problems, fsjournal.Problem{Path: e.DestPath, Reason: reason})
+			unresolved = unresolved || keep
+		}
+		if unresolved {
+			continue
 		}
 		key := row.CacheKey
 		if err := imp.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
@@ -489,6 +500,56 @@ func (imp *Importer) convertLegacyPendingSidecars(ctx context.Context) (fsjourna
 		}
 	}
 	return report, nil
+}
+
+// settle reports what is left of one planned subtitle transfer, and whether
+// its download must stay in the client for it.
+func (e legacyPendingSidecar) settle() (fsjournal.Problem, bool) {
+	digest := e.SourceSHA256
+	if digest == "" {
+		digest = e.MoveSourceSHA256
+	}
+	if digest != "" && plainSHA256(e.DestPath) == digest {
+		return fsjournal.Problem{}, false
+	}
+	// The scheduler moved an existing subtitle here before installing its
+	// replacement.
+	backup := suffixedPathForDest(filepath.Clean(e.DestPath), BackupFileSuffix)
+	_, destErr := os.Lstat(e.DestPath)
+	if _, err := os.Lstat(backup); err == nil && errors.Is(destErr, fs.ErrNotExist) {
+		return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
+			"an interrupted subtitle replacement left the previous subtitle at %q; rename it to %q or install %q there; the download stays in its client until then",
+			backup, e.DestPath, e.SourcePath)}, true
+	}
+	if _, err := os.Lstat(e.SourcePath); errors.Is(err, fs.ErrNotExist) {
+		return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf("subtitle %q was not installed and is no longer in the download", e.SourcePath)}, false
+	}
+	return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
+		"subtitle %q was not installed; copy it beside its video if it belongs there, or remove it from the download; the download stays in its client until then", e.SourcePath)}, true
+}
+
+// LegacySubtitleTransfersPending reports whether startup kept a subtitle
+// transfer the scheduler planned for this client download before subtitles
+// joined their video's journal group. The download is not removed from its
+// client while one is kept.
+func LegacySubtitleTransfersPending(ctx context.Context, st *store.Store, clientID int64, downloadID string) (bool, error) {
+	rows, err := listLegacyPendingSidecars(ctx, st.ReadQueries())
+	if err != nil {
+		return false, fmt.Errorf("list pending subtitle transfers: %w", err)
+	}
+	want := strings.ToUpper(strings.TrimSpace(downloadID))
+	for _, row := range rows {
+		// The key is prefix + client + ":" + series + ":" + download ID.
+		parts := strings.SplitN(strings.TrimPrefix(row.CacheKey, legacyPendingSidecarsPrefix), ":", 3)
+		if len(parts) != 3 {
+			return true, nil
+		}
+		client, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || (client == clientID && strings.ToUpper(strings.TrimSpace(parts[2])) == want) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // plainSHA256 is the hex SHA-256 of a regular file's content, or "".

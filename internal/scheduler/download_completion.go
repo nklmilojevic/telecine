@@ -222,6 +222,10 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 			return downloadNeedsRecovery, nil
 		}
 	} else {
+		pending, err := importer.LegacySubtitleTransfersPending(ctx, s.store, key.clientID, key.downloadID)
+		if err != nil || pending {
+			return downloadNeedsRecovery, err
+		}
 		completed, err := importer.EpisodeDownloadCompleted(ctx, s.store, key.episodeDownload(title))
 		if err != nil {
 			return downloadNeedsRecovery, err
