@@ -165,18 +165,13 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	} else {
 		roots = append(roots, rootFolders...)
 	}
-	bin := strings.TrimSpace(imp.cfg.RecycleBinPath)
-	binKnown := true
-	if bin == "" {
-		var err error
-		if bin, err = recycleBinSetting(ctx, imp.store.ReadQueries()); err != nil {
-			r.RootsErr = errors.Join(r.RootsErr, err)
-			binKnown = false
-		}
+	bins, binErr := imp.recycleBins(ctx)
+	if binErr != nil {
+		r.RootsErr = errors.Join(r.RootsErr, binErr)
 	}
 	// The recycle bin is not swept: files there are the user's. Recovery
 	// reaches it through the roots each group recorded.
-	converted, err := imp.convertLegacyCleanup(ctx, rootFolders, rootsErr, bin, binKnown)
+	converted, err := imp.convertLegacyCleanup(ctx, rootFolders, rootsErr, bins, binErr == nil)
 	if err == nil {
 		var sidecars fsjournal.Report
 		sidecars, err = imp.convertLegacyPendingSidecars(ctx)

@@ -38,7 +38,7 @@ const (
 // every list when the root folders could not be listed (rootsErr). binKnown
 // is false when the recycle setting could not be read, so no replaced file
 // is disposed of.
-func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []string, rootsErr error, bin string, binKnown bool) (fsjournal.Report, error) {
+func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []string, rootsErr error, bins recycleBins, binKnown bool) (fsjournal.Report, error) {
 	var report fsjournal.Report
 	rows, err := imp.store.ReadQueries().ListSettings(ctx)
 	if err != nil {
@@ -55,19 +55,25 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 		}
 		return report, nil
 	}
-	var binErr error
-	if bin != "" {
+	roots := append([]string(nil), rootFolders...)
+	binErrs := make(map[string]error)
+	for _, bin := range []*string{&bins.movie, &bins.series} {
+		if *bin == "" {
+			continue
+		}
 		// The old code accepted a bin relative to the working directory and
 		// created it on first use.
-		abs, err := filepath.Abs(bin)
-		if err == nil {
-			bin, err = abs, createDirSynced(abs)
+		abs, err := filepath.Abs(*bin)
+		if err != nil {
+			binErrs[*bin] = err
+			continue
 		}
-		binErr = err
-	}
-	roots := append([]string(nil), rootFolders...)
-	if bin != "" {
-		roots = append(roots, bin)
+		*bin = abs
+		if _, done := binErrs[abs]; done {
+			continue
+		}
+		binErrs[abs] = createDirSynced(abs)
+		roots = append(roots, abs)
 	}
 	j := fsjournal.New(imp.store, fsjournal.OS{}, fsjournal.WithRoots(roots...), fsjournal.WithClock(imp.cfg.Clock))
 	// A bin entry an open group will recycle into is taken before replay
@@ -83,7 +89,7 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 			reserved[physicalPath(op.RecycleTo)] = true
 		}
 	}
-	plan := legacyPlan{imp: imp, roots: withResolved(rootFolders), bin: bin, binKnown: binKnown, binErr: binErr, reserved: reserved}
+	plan := legacyPlan{imp: imp, roots: withResolved(rootFolders), bins: bins, binKnown: binKnown, binErrs: binErrs, reserved: reserved}
 	for _, row := range rows {
 		keep := func(reason string) {
 			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.Key, Reason: reason})
@@ -229,9 +235,9 @@ func samePath(a, b string) bool {
 type legacyPlan struct {
 	imp      *Importer
 	roots    []string
-	bin      string
+	bins     recycleBins
 	binKnown bool
-	binErr   error
+	binErrs  map[string]error
 	// reserved holds the bin entries open groups will recycle into, by
 	// physical path.
 	reserved map[string]bool
@@ -239,6 +245,7 @@ type legacyPlan struct {
 
 // legacyLibrary is what startup knows of a media item's place in the library.
 type legacyLibrary struct {
+	dir   string
 	dirs  []string
 	files []string
 }
@@ -265,6 +272,7 @@ func (p legacyPlan) library(ctx context.Context, media fsjournal.Media) (legacyL
 		for _, f := range files {
 			lib.files = append(lib.files, storedRowPath(f.Path, f.RelativePath, series.Path))
 		}
+		lib.dir = series.Path
 		lib.dirs = withResolved([]string{series.Path})
 		return lib, ""
 	}
@@ -281,6 +289,7 @@ func (p legacyPlan) library(ctx context.Context, media fsjournal.Media) (legacyL
 	for _, f := range files {
 		lib.files = append(lib.files, f.Path)
 	}
+	lib.dir = movie.Path
 	lib.dirs = withResolved([]string{movie.Path})
 	return lib, ""
 }
@@ -299,12 +308,18 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 	if why != "" {
 		return nil, nil, why
 	}
+	bin := p.bins.of(media)
+	proofs := make(videoProofs)
 	var ops []fsjournal.LegacyOp
 	var roots []string
 	for _, a := range actions {
 		op := fsjournal.LegacyOp{Src: filepath.Clean(a.Path), Dst: filepath.Clean(a.KeepPath), SrcID: fsjournal.Identity(a.Identity), Kind: fsjournal.KindRetire}
 		if a.Kind == pendingCleanupKindSource {
 			op.Kind = fsjournal.KindRemoveSource
+		}
+		var bindErr error
+		if a.BoundVideo != nil && media.Type == fsjournal.MediaSeries {
+			bindErr = p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs)
 		}
 		switch {
 		case a.subtitleCleanup() && media.Type != fsjournal.MediaSeries:
@@ -314,6 +329,8 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				a.KeepPath, a.Path, a.SidecarStagePath, a.KeepPath)
 		case strings.TrimSpace(a.KeepPath) == "" || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "":
 			return nil, nil, fmt.Sprintf("no recorded keeper for %q", a.Path)
+		case bindErr != nil:
+			return nil, nil, fmt.Sprintf("the episode video %q the cleanup of %q was recorded for no longer verifies: %v", a.BoundVideo.Destination, a.Path, bindErr)
 		case a.subtitleCleanup() && rootOf(lib.dirs, op.Dst) == "":
 			return nil, nil, fmt.Sprintf("subtitle %q is outside the folder of %s", a.KeepPath, media)
 		case !a.subtitleCleanup() && !lib.catalogued(op.Dst):
@@ -360,8 +377,8 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				return nil, nil, fmt.Sprintf("replaced file %q is still catalogued", a.Path)
 			case !p.binKnown:
 				return nil, nil, "the recycle bin setting could not be read"
-			case p.bin != "" && p.binErr != nil:
-				return nil, nil, fmt.Sprintf("recycle bin %q: %v", p.bin, p.binErr)
+			case bin != "" && p.binErrs[bin] != nil:
+				return nil, nil, fmt.Sprintf("recycle bin %q: %v", bin, p.binErrs[bin])
 			}
 			found, why := foundHolding(ctx, a.Identity.ContentHash, op.Src)
 			if why != "" {
@@ -375,7 +392,7 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			if !found {
 				// A cross-device recycle of the old code may have stopped
 				// with its copy in the bin and the original parked.
-				legacy, why := p.legacyRecycleHold(ctx, a, op.Src, logical)
+				legacy, why := p.legacyRecycleHold(ctx, a, op.Src, logical, bin)
 				if why != "" {
 					return nil, nil, why
 				}
@@ -385,13 +402,13 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				op.Hold, op.RecycleTo, op.RecycleID = legacy.hold, legacy.copy, legacy.copyID
 				break
 			}
-			if p.bin == "" {
+			if bin == "" {
 				break
 			}
 			// The journal follows no symlink below the bin, so the target is
 			// named as it resolves; it must still be in the bin.
-			target := physicalPath(legacyRecycleBase(root, logical, p.bin))
-			if realBin := physicalPath(p.bin); target != realBin && !isWithinDir(realBin, target) {
+			target := physicalPath(legacyRecycleBase(root, logical, bin))
+			if realBin := physicalPath(bin); target != realBin && !isWithinDir(realBin, target) {
 				return nil, nil, fmt.Sprintf("recycle target for %q resolves to %q, outside the bin %q", a.Path, target, realBin)
 			}
 			target, err := p.imp.freeRecycleTarget(target, func(path string) bool {
@@ -653,7 +670,7 @@ type legacyRecycle struct {
 // the copy is looked for wherever the old code could have named it, under
 // any root folder holding the file and with the bin as configured or as it
 // resolved. A parked original whose copy is not proven is kept.
-func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupAction, src, logical string) (*legacyRecycle, string) {
+func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupAction, src, logical, bin string) (*legacyRecycle, string) {
 	dir, base := filepath.Dir(src), filepath.Base(src)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -686,7 +703,7 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 	if len(held) == 0 && len(emptied) == 0 {
 		return nil, ""
 	}
-	copies, why := p.legacyRecycleCopies(logical)
+	copies, why := p.legacyRecycleCopies(logical, bin)
 	if why != "" {
 		return nil, why
 	}
@@ -726,8 +743,8 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 // legacyRecycleCopies lists the bin entries the old code could have copied
 // the file at logical to, each named as it resolves: the mirrored path, or
 // beside it with a timestamp.
-func (p legacyPlan) legacyRecycleCopies(logical string) ([]string, string) {
-	if p.bin == "" {
+func (p legacyPlan) legacyRecycleCopies(logical, bin string) ([]string, string) {
+	if bin == "" {
 		return nil, ""
 	}
 	var out []string
@@ -736,8 +753,8 @@ func (p legacyPlan) legacyRecycleCopies(logical string) ([]string, string) {
 			if r = filepath.Clean(r); !isWithinDir(r, l) {
 				continue
 			}
-			for _, bin := range uniquePaths(p.bin, physicalPath(p.bin)) {
-				target := legacyRecycleBase(r, l, bin)
+			for _, b := range uniquePaths(bin, physicalPath(bin)) {
+				target := legacyRecycleBase(r, l, b)
 				ext := filepath.Ext(target)
 				stem := filepath.Base(strings.TrimSuffix(target, ext))
 				entries, err := os.ReadDir(filepath.Dir(target))
@@ -770,6 +787,62 @@ func uniquePaths(paths ...string) []string {
 		}
 	}
 	return out
+}
+
+// boundVideoChanged fails when the episode video a legacy subtitle cleanup
+// was recorded for is no longer installed and linked as recorded: the
+// cleanup's permission came from that video.
+func (p legacyPlan) boundVideoChanged(ctx context.Context, media fsjournal.Media, lib legacyLibrary, v *episodeVideoBinding, proofs videoProofs) error {
+	if v.SeriesID != media.ID {
+		return errVideoUnbound
+	}
+	return proofs.verify(ctx, p.imp.store, filepath.Clean(lib.dir), v)
+}
+
+// recycleBins are the recycle bins imports of each media type use.
+type recycleBins struct{ movie, series string }
+
+func (b recycleBins) of(media fsjournal.Media) string {
+	if media.Type == fsjournal.MediaSeries {
+		return b.series
+	}
+	return b.movie
+}
+
+// recycleBins resolves the bins as serving does: movies use the configured
+// bin or the media management setting; series use the TV media management
+// setting when it names one, even as empty, and the movie bin otherwise.
+func (imp *Importer) recycleBins(ctx context.Context) (recycleBins, error) {
+	q := imp.store.ReadQueries()
+	var bins recycleBins
+	bins.movie = strings.TrimSpace(imp.cfg.RecycleBinPath)
+	if bins.movie == "" {
+		var err error
+		if bins.movie, err = recycleBinSetting(ctx, q); err != nil {
+			return bins, err
+		}
+	}
+	bins.series = bins.movie
+	row, err := q.GetSetting(ctx, "tv_mediamanagement")
+	if errors.Is(err, sql.ErrNoRows) || err == nil && strings.TrimSpace(row.ValueJson) == "" {
+		return bins, nil
+	} else if err != nil {
+		return bins, err
+	}
+	var tv struct {
+		RecycleBin     *string `json:"recycleBin"`
+		RecycleBinPath *string `json:"recycleBinPath"`
+	}
+	if err := json.Unmarshal([]byte(row.ValueJson), &tv); err != nil {
+		return bins, fmt.Errorf("unmarshal tv_mediamanagement setting: %w", err)
+	}
+	switch {
+	case tv.RecycleBinPath != nil:
+		bins.series = strings.TrimSpace(*tv.RecycleBinPath)
+	case tv.RecycleBin != nil:
+		bins.series = strings.TrimSpace(*tv.RecycleBin)
+	}
+	return bins, nil
 }
 
 // recycleBinSetting returns the recycle bin configured in the media
