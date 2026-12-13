@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 
@@ -238,4 +239,18 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 		out = append(out, src)
 	}
 	return out, nil
+}
+
+// HoldsContent reports whether the regular file at path, described by
+// info, holds the content id recorded, by reading it in full. An identity
+// without a digest holds nothing provable.
+func (id Identity) HoldsContent(ctx context.Context, path string, info fs.FileInfo) (bool, error) {
+	if id.ContentHash == "" {
+		return false, nil
+	}
+	roots, err := resolveRoots([]string{filepath.Dir(path)})
+	if err != nil {
+		return false, err
+	}
+	return id.sameContent(ctx, &rootedFS{fs: OS{}, roots: roots}, path, info)
 }

@@ -637,7 +637,13 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 		p := placed[i]
 		if primary != "" {
 			if p.Src == primary && p.SrcID.Describes(primaryInfo) {
-				done = &p
+				ok, err := stillPlacedContent(ctx, p, primary, primaryInfo)
+				if err != nil {
+					return nil, domain.MovieFile{}, err
+				}
+				if ok {
+					done = &p
+				}
 			}
 			continue
 		}
@@ -698,6 +704,22 @@ func (imp *Importer) catalogedHardLinkOf(ctx context.Context, movieID int64, pat
 		return mf, err == nil, err
 	}
 	return domain.MovieFile{}, false, nil
+}
+
+// stillPlacedContent reports whether the download file at path still holds
+// what the placement p took. A hard link is the library file itself, so its
+// metadata is enough; a copy must hash to the digest recorded when it was
+// copied, since a client may rewrite a file in place and restore its size
+// and mtime. A copy without a recorded digest proves nothing.
+func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path string, info fs.FileInfo) (bool, error) {
+	if p.DstID.SysID != "" && p.DstID.SysID == p.SrcID.SysID {
+		return true, nil
+	}
+	ok, err := p.DstID.HoldsContent(ctx, path, info)
+	if err != nil {
+		return false, fmt.Errorf("verify download %q against its import: %w", path, err)
+	}
+	return ok, nil
 }
 
 // currentPrimaryVideo returns the video an import of source would take

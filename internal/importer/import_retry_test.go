@@ -561,3 +561,40 @@ func TestAnUpgradeKeepsSubtitlesOfAReplacementLongerOnlyOnceCaseFolded(t *testin
 		t.Fatalf("the replacement's own subtitle was deleted: %v", err)
 	}
 }
+
+func TestADownloadRewrittenInPlaceIsNotTakenAsImported(t *testing.T) {
+	env := setupTestEnv(t)
+	imp := newTestImporter(env)
+	src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+	importOnce(t, imp, env, "dl-1", filepath.Dir(src), importer.TransferModeCopy)
+
+	// The client rewrites the file in place: same inode, length and mtime,
+	// different bytes.
+	info, err := os.Stat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := readFile(t, src)
+	data[len(data)/2] ^= 0xff
+	f, err := os.OpenFile(src, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(data, 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if err := os.Chtimes(src, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+		DownloadID: "dl-2", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP",
+		SourcePath: filepath.Dir(src), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeCopy,
+	})
+	if res != nil && res.AlreadyImported {
+		t.Fatal("a download rewritten in place was taken as already imported")
+	}
+	_ = err
+}
