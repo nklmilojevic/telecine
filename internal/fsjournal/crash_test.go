@@ -434,9 +434,14 @@ func (e *env) checkRecovered(when string, report fsjournal.Report, committed boo
 	if report.TempCleanupErr != nil {
 		e.t.Fatalf("%s: recovery temp-file sweep: %v", when, report.TempCleanupErr)
 	}
+	// No fixture refuses, so every op ends done or every op ends aborted.
+	wantStatus := "aborted"
+	if committed {
+		wantStatus = "done"
+	}
 	for _, op := range fileOps(e.t, e.st) {
-		if op.Status == "intent" || op.Status == "applied" {
-			e.t.Fatalf("%s: I4: op %d (%s) still %s", when, op.Seq, op.Kind, op.Status)
+		if op.Status != wantStatus {
+			e.t.Fatalf("%s: I4: op %d (%s) is %s, want %s", when, op.Seq, op.Kind, op.Status, wantStatus)
 		}
 	}
 	tree := e.ffs.Tree()
@@ -448,6 +453,13 @@ func (e *env) checkRecovered(when string, report fsjournal.Report, committed boo
 		}
 	}
 	cat := catalog(e.t, e.st)
+	rows, err := e.st.ReadQueries().ListMovieFilesByMovie(context.Background(), movieID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if len(rows) != len(cat) {
+		e.t.Fatalf("%s: I1: %d catalog rows for %d paths", when, len(rows), len(cat))
+	}
 	for p, digest := range cat {
 		if entry, ok := tree[p]; !ok || entry.Dir || entry.Content != digest {
 			e.t.Fatalf("%s: I1: catalog row %q does not match disk (%+v)", when, p, entry)
@@ -614,6 +626,7 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 							if _, _ = e.recover(); !e.ffs.Crashed() {
 								t.Fatalf("%s: recovery did not reach the step", when)
 							}
+							e.checkNoLossLive(when + " before restart")
 							e.restart()
 							e.checkNoLoss(when, committed)
 							e.checkRecovered(when, e.recoverFully(when), committed)
@@ -623,5 +636,41 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestRecoveryKeepsTheOldFileWhenACommittedKeeperWasReplaced(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/M/old.mkv", []byte("old"))
+	e.ffs.WriteFile("/library/M/new.mkv", []byte("new"))
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Retire("/library/M/old.mkv", "/library/M/new.mkv")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Same bytes on another inode: not the keeper the group committed.
+	if err := e.ffs.Remove("/library/M/new.mkv"); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.WriteFile("/library/M/new.mkv", []byte("new"))
+	e.ffs.Crash()
+	e.lock.Unlock()
+	report, err := e.j.Recover(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Problems) != 1 || report.Problems[0].Retry || report.Problems[0].Kind != fsjournal.KindRetire {
+		t.Fatalf("problems = %+v", report.Problems)
+	}
+	if e.content("/library/M/old.mkv") != sha("old") || e.content("/library/M/new.mkv") != sha("new") {
+		t.Fatalf("tree after recovery = %v", e.ffs.Tree())
+	}
+	if got := statusesOf(fileOps(t, e.st)); strings.Join(got, " ") != "retire:aborted" {
+		t.Fatalf("ops = %v", got)
 	}
 }
