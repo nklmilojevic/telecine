@@ -260,8 +260,8 @@ func misnameMovieFile(ctx context.Context, w *World, svc *scheduler.Service) err
 
 func misname(ctx context.Context, w *World, table string) error {
 	var id int64
-	var path string
-	if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT id, path FROM `+table+` ORDER BY id LIMIT 1`).Scan(&id, &path); err != nil {
+	var path, rel string
+	if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT id, path, relative_path FROM `+table+` ORDER BY id LIMIT 1`).Scan(&id, &path, &rel); err != nil {
 		return err
 	}
 	odd := filepath.Join(filepath.Dir(path), "misnamed.mkv")
@@ -269,7 +269,7 @@ func misname(ctx context.Context, w *World, table string) error {
 		return err
 	}
 	_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE `+table+` SET path = ?, relative_path = ? WHERE id = ?`,
-		odd, filepath.Join(filepath.Base(filepath.Dir(odd)), "misnamed.mkv"), id)
+		odd, filepath.ToSlash(filepath.Join(filepath.Dir(filepath.FromSlash(rel)), "misnamed.mkv")), id)
 	return err
 }
 
@@ -284,14 +284,12 @@ func importExtraSubtitles(ctx context.Context, w *World, hardlink bool) error {
 	return err
 }
 
-// imported is a postcondition for runs that complete: every content must be
-// the content of a catalogued file that is on disk, and every extra content
-// must be somewhere under the library roots.
 type verifyFunc = func(context.Context, *World, *store.Store, *Step) ([]Problem, error)
 
 // imported is a postcondition for runs that complete: every video must be
-// the content of a catalogued file that is on disk, and every extra must be
-// somewhere under the library roots. Each file is its own subject.
+// the content of a catalogued file that is on disk, and every extra must sit
+// beside its video, named after the catalogued file. Each file is its own
+// subject.
 func imported(r release) verifyFunc {
 	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
 		if crashedAt != nil {
@@ -303,13 +301,24 @@ func imported(r release) verifyFunc {
 		}
 		var problems []Problem
 		for name, content := range r.videos {
-			if !catalogued[ContentSum(content)] {
+			if _, ok := catalogued[ContentSum(content)]; !ok {
 				problems = append(problems, Problem{"imported " + name, "not catalogued in the library"})
 			}
 		}
 		for name, content := range r.extras {
-			if !contentUnder(ContentSum(content), w.Movies, w.TV) {
-				problems = append(problems, Problem{"imported " + name, "not in the library"})
+			dest := ""
+			for video, videoContent := range r.videos {
+				stem := strings.TrimSuffix(video, filepath.Ext(video))
+				if p, ok := catalogued[ContentSum(videoContent)]; ok && strings.HasPrefix(name, stem) {
+					dest = strings.TrimSuffix(p, filepath.Ext(p)) + strings.TrimPrefix(name, stem)
+				}
+			}
+			b, err := os.ReadFile(dest)
+			if dest != "" && err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			if dest == "" || string(b) != content {
+				problems = append(problems, Problem{"imported " + name, "not beside its imported video"})
 			}
 		}
 		return problems, nil
@@ -381,42 +390,26 @@ func all(checks ...verifyFunc) verifyFunc {
 	}
 }
 
-func catalogContents(ctx context.Context, st *store.Store) (map[string]bool, error) {
+// catalogContents maps the content of each catalogued file on disk to its path.
+func catalogContents(ctx context.Context, st *store.Store) (map[string]string, error) {
 	rows, err := st.ReaderDB().QueryContext(ctx, `SELECT path FROM movie_files UNION ALL SELECT path FROM episode_files`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	out := map[string]bool{}
+	out := map[string]string{}
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
 			return nil, err
 		}
 		if b, err := os.ReadFile(p); err == nil {
-			out[ContentSum(string(b))] = true
+			out[ContentSum(string(b))] = p
 		}
 	}
 	return out, rows.Err()
 }
 
-func contentUnder(sum string, roots ...string) bool {
-	found := false
-	for _, root := range roots {
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err == nil && d.Type().IsRegular() {
-				if b, rerr := os.ReadFile(p); rerr == nil && ContentSum(string(b)) == sum {
-					found = true
-				}
-			}
-			return nil
-		})
-	}
-	return found
-}
-
-// renamed is the postcondition of the rename scenarios: after a completed
-// run no catalogued file keeps the hand-made name.
 // renamed is the postcondition of the rename scenarios: after a completed
 // run the file is still catalogued in table, no longer under the hand-made
 // name, and holds r's content.
@@ -443,6 +436,40 @@ func renamed(r release, table string) verifyFunc {
 		}
 		if !slices.Contains(slices.Collect(maps.Values(r.videos)), string(b)) {
 			problems = append(problems, Problem{"renamed " + table, "the catalogued file does not hold the imported content"})
+		}
+		return problems, nil
+	}
+}
+
+// transferred is a postcondition for first imports that leave the download
+// seeding: each catalogued video is the download's file itself when
+// hardlinking, and a separate copy otherwise.
+func transferred(r release, hardlink bool) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		if crashedAt != nil {
+			return nil, nil
+		}
+		catalogued, err := catalogContents(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		var problems []Problem
+		for name, content := range r.videos {
+			dest, ok := catalogued[ContentSum(content)]
+			if !ok {
+				continue
+			}
+			src, err := os.Stat(filepath.Join(r.dir(w), name))
+			if err != nil {
+				return nil, err
+			}
+			dst, err := os.Stat(dest)
+			if err != nil {
+				return nil, err
+			}
+			if os.SameFile(src, dst) != hardlink {
+				problems = append(problems, Problem{"transferred " + name, fmt.Sprintf("same file as the download = %v, want %v", !hardlink, hardlink)})
+			}
 		}
 		return problems, nil
 	}
@@ -493,13 +520,13 @@ func scenarios() []Scenario {
 		{
 			Name: "movie/first-import-hardlink", RequiredSteps: []string{"link "}, Short: true,
 			Seed: offerMovie(arrival1080, false), Configure: hardlinks(true), Run: runPoll,
-			Verify:  imported(arrival1080),
+			Verify:  all(imported(arrival1080), transferred(arrival1080, true)),
 			Keepers: arrival1080.keepers(),
 		},
 		{
 			Name: "movie/first-import-copy",
 			Seed: offerMovie(arrival1080, false), Configure: hardlinks(false), Run: runPoll,
-			Verify:  imported(arrival1080),
+			Verify:  all(imported(arrival1080), transferred(arrival1080, false)),
 			Keepers: arrival1080.keepers(),
 		},
 		{
@@ -569,7 +596,7 @@ func scenarios() []Scenario {
 				}
 				return severance1080.offer(w, "tv", false)
 			},
-			Configure: hardlinks(true), Run: runPoll, Verify: imported(severance1080),
+			Configure: hardlinks(true), Run: runPoll, Verify: all(imported(severance1080), transferred(severance1080, true)),
 			Keepers: severance1080.keepers(),
 		},
 		{
@@ -580,7 +607,7 @@ func scenarios() []Scenario {
 				}
 				return severance1080.offer(w, "tv", false)
 			},
-			Configure: hardlinks(false), Run: runPoll, Verify: imported(severance1080), Keepers: severance1080.keepers(),
+			Configure: hardlinks(false), Run: runPoll, Verify: all(imported(severance1080), transferred(severance1080, false)), Keepers: severance1080.keepers(),
 		},
 		{
 			Name: "tv/upgrade-with-sidecars",

@@ -33,9 +33,11 @@ type Step struct {
 	Detail string
 }
 
-// Crasher counts abort points and stops the process at a chosen one. A
-// stopped goroutine is parked for good rather than unwound, so no deferred
-// cleanup runs: that is what a killed process does.
+// Crasher counts abort points and stops the process at a chosen one. The
+// stopped goroutine is parked rather than unwound, so no deferred cleanup runs
+// while the harness inspects the crash state: that is what a killed process
+// does. Release then lets it continue, so the harness can join it during
+// teardown; replays stay isolated until that teardown has finished.
 type Crasher struct {
 	base    string
 	abortAt int

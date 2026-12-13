@@ -177,6 +177,26 @@ func TestAbortAtAClientRemovalLeavesTheItemAndItsFiles(t *testing.T) {
 	}
 }
 
+// Removing only the client entry leaves the payload, so it is not a finished
+// removal of the download.
+func TestRemovingOnlyTheClientEntryIsNotADownloadRemoval(t *testing.T) {
+	r := movieRelease("ITEM", "Arrival.2016.1080p.WEB-DL.x264-GRP", -time.Hour)
+	sc := Scenario{
+		Name: "harness/client-remove-entry",
+		Seed: func(_ context.Context, w *World) error { return r.offer(w, "movies", false) },
+		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+			return w.Client.RemoveItem(ctx, r.id, false)
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 0 {
+		t.Errorf("%d finished removals, want 0", out.ClientRemovals)
+	}
+}
+
 func TestRestartFailsWithoutThePrimaryDatabase(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "restarted")
