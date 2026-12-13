@@ -1,0 +1,92 @@
+package scheduler_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+)
+
+// A subtitle matched to an episode but too long to share the unrenamed
+// video's name stays in the download, and the download stays in its client
+// until the user takes the subtitle out of it.
+func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openTestStore(t, tmp)
+	_, series, episodes := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	client := seedMockDownloadClientRow(t, st, "qbit")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, client.ID); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "Severance.S01E01.1080p.WEB-DL.x264-"
+	title := prefix + strings.Repeat("L", 250-len(prefix))
+	seedTVGrab(t, st, series.ID, client.ID, "TV-LONG", title, episodes[0].ID)
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	relDir := filepath.Join(dlDir, "Severance.S01E01")
+	video, subtitle := filepath.Join(relDir, title+".mkv"), filepath.Join(relDir, "Severance.S01E01.en.srt")
+	seedFakeVideoFile(t, video, "episode", now.Add(-time.Minute))
+	seedFakeVideoFile(t, subtitle, "english", now.Add(-time.Minute))
+	cfg := importer.DefaultConfig()
+	cfg.ReadinessAge, cfg.SampleMinDuration = 5*time.Second, time.Second
+	cfg.Clock = func() time.Time { return now }
+
+	addedAt := now.Add(-time.Hour)
+	dlClient := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: client.ID, Name: client.Name, Enabled: true, RemoveCompletedDownloads: true}}
+	dlClient.setItems(download.DownloadItem{
+		DownloadID: "TV-LONG", Title: title, OutputPath: relDir, Category: "tv", Protocol: domain.ProtocolUsenet,
+		Status: download.ItemStatusCompleted, CanMoveFiles: true, CanBeRemoved: true, AddedAt: &addedAt,
+	})
+	poll := func() {
+		t.Helper()
+		svc, err := scheduler.NewService(scheduler.ServiceConfig{
+			Store:                 st,
+			DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return dlClient, nil },
+			Prober:                &stubSchedulerProber{},
+			Importer:              importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg),
+			AllowedDownloadDirs:   []string{dlDir},
+			RootFolders:           []string{tvRoot},
+			ReadinessAge:          5 * time.Second,
+			SampleMinDuration:     time.Second,
+			Clock:                 func() time.Time { return now },
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+			t.Logf("poll: %v", err)
+		}
+	}
+
+	for range 2 {
+		poll()
+		installed, err := filepath.Glob(filepath.Join(tvRoot, "Severance", "*", title+".mkv"))
+		if err != nil || len(installed) != 1 {
+			t.Fatalf("installed videos = %v, %v; want the episode under its own name", installed, err)
+		}
+		if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("download removed while its matched subtitle is not installed: %v", removed)
+		}
+		if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
+			t.Fatalf("subtitle in the download = %q, %v", got, err)
+		}
+	}
+
+	if err := os.Remove(subtitle); err != nil {
+		t.Fatal(err)
+	}
+	poll()
+	if removed := dlClient.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("removals once the subtitle is out of the download = %v, want one", removed)
+	}
+}

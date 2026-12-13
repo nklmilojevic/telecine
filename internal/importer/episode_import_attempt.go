@@ -26,6 +26,9 @@ type episodeImportPlan struct {
 	Videos      map[string][]int64      `json:"videos"`
 	Sidecars    []string                `json:"sidecars"`
 	Unmatched   []string                `json:"unmatched"`
+	// Unplaced are sidecars matched to an episode that the import could not
+	// install; the download is not fully imported while one is in it.
+	Unplaced []string `json:"unplaced,omitempty"`
 }
 
 // episodeTargets records where a plan's EpisodeIDs came from. Only the grab's

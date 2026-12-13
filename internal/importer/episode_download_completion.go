@@ -217,6 +217,13 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 	if err := keptInDownload(ctx, q, key.SeriesID, plan.SourceRoot); err != nil {
 		return err
 	}
+	for _, path := range plan.Unplaced {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("%q matched an episode but could not be installed beside it; move it out of the download to release the download", path)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
 	if pending, err := LegacySubtitleTransfersPending(ctx, imp.store, key.ClientID, key.DownloadID); err != nil {
 		return err
 	} else if pending {

@@ -445,6 +445,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	for i, item := range prepared {
 		sidecarVideos[i] = sidecarVideo{source: item.cand.Path, episodes: item.matchedEpisodes}
 	}
+	var unplaced []string
 	sidecarMatches, claimedSidecars := matchEpisodeSidecars(sidecarVideos, sidecarPool, extraExts, isSingleVideo)
 	for i := range prepared {
 		item := &prepared[i]
@@ -454,6 +455,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				return result, err
 			}
 			for _, m := range unfit {
+				unplaced = append(unplaced, filepath.Clean(m.source))
 				result.SkippedFiles = append(result.SkippedFiles, SkippedImportFile{
 					Path:   m.source,
 					Reason: fmt.Sprintf("%q cannot be named after %q within %d bytes", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes),
@@ -540,6 +542,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 		}
 		slices.Sort(plan.Unmatched)
+		plan.Unplaced = slices.Sorted(slices.Values(unplaced))
 		attemptID, err = imp.recordEpisodeImportPlan(ctx, req, plan, now)
 		if err != nil {
 			return result, err
