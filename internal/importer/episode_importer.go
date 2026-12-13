@@ -83,7 +83,8 @@ type ImportEpisodeRequest struct {
 	Protocol            domain.Protocol
 	CanMoveFiles        bool
 	IndexerFlags        domain.IndexerFlag
-	// ValidateCandidates may refuse the planned import before anything changes.
+	// ValidateCandidates may refuse the new transfers and catalog writes;
+	// operations an earlier attempt left are settled before it runs.
 	ValidateCandidates func(candidates []EpisodeCandidateAssessment) error
 }
 
