@@ -681,52 +681,6 @@ func (s *Server) deletePendingMovieMove(ctx context.Context, movieID int64) erro
 	return s.store.WriteQueries().DeleteSetting(ctx, pendingMovieMoveSettingKey(movieID))
 }
 
-func (s *Server) reconcilePendingMovieMoves(ctx context.Context) {
-	if s.store == nil {
-		return
-	}
-	rows, err := s.store.ReadQueries().ListSettings(ctx)
-	if err != nil {
-		if s.logger != nil {
-			s.logger.Warn("failed to list settings while reconciling pending movie moves", slog.Any("err", err))
-		}
-		return
-	}
-	for _, row := range rows {
-		if !strings.HasPrefix(row.Key, pendingMovieMoveSettingPrefix) {
-			continue
-		}
-		var rec pendingMovieMoveRecord
-		if err := json.Unmarshal([]byte(row.ValueJson), &rec); err != nil {
-			if s.logger != nil {
-				s.logger.Warn("failed to decode pending movie move journal", slog.String("key", row.Key), slog.Any("err", err))
-			}
-			continue
-		}
-		var lock *fsjournal.MediaLock
-		if s.library != nil && rec.MovieID > 0 {
-			var lerr error
-			lock, lerr = s.library.LockMovie(ctx, rec.MovieID)
-			if lerr != nil {
-				if s.logger != nil {
-					s.logger.Warn("failed to lock movie during pending move reconciliation", slog.Int64("movie_id", rec.MovieID), slog.Any("err", lerr))
-				}
-				continue
-			}
-		}
-		rerr := s.reconcilePendingMovieMoveRecord(ctx, row.Key, rec)
-		if lock != nil {
-			lock.Unlock()
-		}
-		if rerr != nil && s.logger != nil {
-			s.logger.Warn("failed to reconcile pending movie move",
-				slog.Int64("movie_id", rec.MovieID),
-				slog.String("staging_path", rec.StagingPath),
-				slog.Any("err", rerr))
-		}
-	}
-}
-
 func (s *Server) reconcilePendingMovieMoveLocked(ctx context.Context, movieID int64) error {
 	if s.store == nil || movieID <= 0 {
 		return nil
