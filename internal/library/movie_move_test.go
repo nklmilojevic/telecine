@@ -309,30 +309,55 @@ func TestUpdateMovieWithMoveRefusesTreesACopyCannotReproduce(t *testing.T) {
 func TestUpdateMovieWithMoveHoldsTheMovieLockAcrossTheMove(t *testing.T) {
 	var gate renameGate
 	e := newMoveEnv(t, func(string) fsjournal.FS { return gate.fs() })
+	ctx, cancel := context.WithTimeout(e.ctx, 30*time.Second)
+	defer cancel()
 	entered, release := gate.arm()
+	var once sync.Once
+	open := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(open)
 	done := make(chan error, 1)
 	go func() {
 		_, err := e.move(filepath.Join(e.rootB, "Arrival (2016)"))
 		done <- err
 	}()
-	<-entered
-	locked := make(chan struct{})
-	go func() {
-		if lock, err := e.svc.LockMovie(e.ctx, e.movieID); err == nil {
-			lock.Unlock()
-		}
-		close(locked)
-	}()
-	if err := fsjournal.WaitForContention(e.ctx, e.st, fsjournal.Movie(e.movieID)); err != nil {
-		t.Fatal(err)
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("the move finished without renaming the folder: %v", err)
+	case <-ctx.Done():
+		t.Fatal("the move never renamed the folder")
 	}
-	close(release)
+	// The next lock holder must see the move committed, not the renamed
+	// folder with the old catalog.
+	seen := make(chan string, 1)
+	go func() {
+		lock, err := e.svc.LockMovie(ctx, e.movieID)
+		if err != nil {
+			seen <- err.Error()
+			return
+		}
+		defer lock.Unlock()
+		row, err := e.st.ReadQueries().GetMovieFile(ctx, e.fileID)
+		if err != nil {
+			seen <- err.Error()
+			return
+		}
+		seen <- row.Path
+	}()
+	if err := fsjournal.WaitForContention(ctx, e.st, fsjournal.Movie(e.movieID)); err != nil {
+		t.Fatalf("no one waited for the movie lock during the move: %v", err)
+	}
+	open()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	<-locked
-	if e.cataloguedFile() != filepath.Join(e.rootB, "Arrival (2016)", "Arrival (2016).mkv") {
-		t.Fatalf("file = %q", e.cataloguedFile())
+	select {
+	case got := <-seen:
+		if want := filepath.Join(e.rootB, "Arrival (2016)", "Arrival (2016).mkv"); got != want {
+			t.Fatalf("the next lock holder saw the file at %q, want %q", got, want)
+		}
+	case <-ctx.Done():
+		t.Fatal("the lock was never handed on")
 	}
 }
 
