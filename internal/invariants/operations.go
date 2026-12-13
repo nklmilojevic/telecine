@@ -29,6 +29,8 @@ type pendingCleanup struct {
 	keep string
 	// keepIdentity is the keeper's recorded identity, nil when none was recorded.
 	keepIdentity json.RawMessage
+	// identity is the recorded identity of the file the action removes.
+	identity json.RawMessage
 }
 
 type openOperations struct {
@@ -89,6 +91,7 @@ func decodePendingCleanup(key, raw string) ([]pendingCleanup, error) {
 		Path         string          `json:"path"`
 		KeepPath     string          `json:"keepPath"`
 		KeepIdentity json.RawMessage `json:"keepIdentity"`
+		Identity     json.RawMessage `json:"identity"`
 	}
 	if err := json.Unmarshal([]byte(raw), &actions); err != nil {
 		return nil, fmt.Errorf("undecodable pending cleanup: %v", err)
@@ -98,6 +101,9 @@ func decodePendingCleanup(key, raw string) ([]pendingCleanup, error) {
 		pc := pendingCleanup{key: key, id: a.ID, kind: a.Kind, path: a.Path, keep: a.KeepPath}
 		if len(a.KeepIdentity) > 0 && string(a.KeepIdentity) != "null" {
 			pc.keepIdentity = a.KeepIdentity
+		}
+		if len(a.Identity) > 0 && string(a.Identity) != "null" {
+			pc.identity = a.Identity
 		}
 		out = append(out, pc)
 	}
@@ -115,6 +121,13 @@ func checkPendingCleanupKeepers(ctx context.Context, actions []pendingCleanup) [
 		}
 		if exists(a.path) || (a.id != "" && exists(importer.SourceHoldPath(a.id, a.path))) {
 			continue
+		}
+		// A replace journals its backup before moving the old file there; until
+		// it does, the old file is still at the keeper path and nothing is gone.
+		if a.identity != nil {
+			if still, err := importer.MatchesRecordedIdentity(ctx, a.keep, a.identity); err == nil && still {
+				continue
+			}
 		}
 		subject := a.key + " " + a.path
 		if a.keepIdentity == nil {
