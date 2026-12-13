@@ -36,6 +36,9 @@ type node struct {
 	mtime        time.Time
 	durableData  []byte
 	durableMtime time.Time
+	// durablePerm is the mode a crash restores: like mtime, a file's mode
+	// is durable once the file is synced.
+	durablePerm fs.FileMode
 }
 
 // change records the previous target of one directory entry.
@@ -121,6 +124,7 @@ func (f *FS) newNode(dir bool, perm fs.FileMode, path string, parent *node) *nod
 	}
 	n := &node{ino: f.nextIno, dev: dev, dir: dir, perm: perm, mtime: f.tick()}
 	n.durableMtime = n.mtime
+	n.durablePerm = perm
 	if dir {
 		n.entries = make(map[string]*node)
 	} else {
@@ -161,7 +165,7 @@ func (f *FS) Clone() *FS {
 		if m, ok := copies[n]; ok {
 			return m
 		}
-		m := &node{ino: n.ino, dev: n.dev, dir: n.dir, perm: n.perm, mtime: n.mtime, durableMtime: n.durableMtime,
+		m := &node{ino: n.ino, dev: n.dev, dir: n.dir, perm: n.perm, mtime: n.mtime, durableMtime: n.durableMtime, durablePerm: n.durablePerm,
 			data: slices.Clone(n.data), durableData: slices.Clone(n.durableData)}
 		copies[n] = m
 		if n.dir {
@@ -246,6 +250,7 @@ func (f *FS) Crash() {
 	for _, n := range f.files {
 		n.data = slices.Clone(n.durableData)
 		n.mtime = n.durableMtime
+		n.perm = n.durablePerm
 	}
 	f.crashed, f.failAt, f.steps = false, 0, 0
 	f.gen++
@@ -1058,6 +1063,7 @@ func (h *file) Sync() error {
 	}
 	h.n.durableData = slices.Clone(h.n.data)
 	h.n.durableMtime = h.n.mtime
+	h.n.durablePerm = h.n.perm
 	return nil
 }
 

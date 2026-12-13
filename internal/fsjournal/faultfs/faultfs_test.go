@@ -64,6 +64,37 @@ func TestCrashDropsUnsyncedFileData(t *testing.T) {
 	}
 }
 
+func TestAModeChangeIsDurableOnlyOnceTheFileIsSynced(t *testing.T) {
+	for _, synced := range []bool{false, true} {
+		f := faultfs.New()
+		f.WriteFile("/d/f", []byte("data"))
+		h, err := f.Open("/d/f")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Chmod(0o600); err != nil {
+			t.Fatal(err)
+		}
+		if synced {
+			if err := h.Sync(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.Crash()
+		info, err := f.Lstat("/d/f")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fs.FileMode(0o644)
+		if synced {
+			want = 0o600
+		}
+		if info.Mode().Perm() != want {
+			t.Fatalf("synced=%v: mode after crash = %v, want %v", synced, info.Mode().Perm(), want)
+		}
+	}
+}
+
 func TestRenameIsDurableOnceEitherDirectoryIsSynced(t *testing.T) {
 	for _, tc := range []struct {
 		name string
