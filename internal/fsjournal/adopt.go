@@ -16,7 +16,7 @@ import (
 // LegacyOp is one removal that cleanup code from before the journal
 // recorded as committed and may not have finished.
 type LegacyOp struct {
-	// Kind is KindRetire, KindRemoveSource or KindRemove.
+	// Kind is KindRetire, KindRemoveSource, KindRemove or KindRemoveDir.
 	Kind Kind
 	Src  string
 	// Dst is the keeper; empty for KindRemove.
@@ -57,7 +57,7 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 			// A refused op is never acted on.
 			continue
 		}
-		if !lo.Kind.held() {
+		if !lo.Kind.held() && lo.Kind != KindRemoveDir {
 			return Report{}, fmt.Errorf("cannot adopt a %s op", lo.Kind)
 		}
 		for _, p := range []string{lo.Src, lo.Dst, lo.Hold, lo.RecycleTo} {
@@ -87,7 +87,7 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 		for i, lo := range ops {
 			seq := int64(i + 1)
 			hold := lo.Hold
-			if hold == "" {
+			if hold == "" && lo.Kind.held() {
 				hold = holdPathFor(group, seq, lo.Src)
 			}
 			row, err := q.InsertFileOp(ctx, sqlc.InsertFileOpParams{
@@ -98,7 +98,7 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 				Kind:        string(lo.Kind),
 				Src:         filepath.Clean(lo.Src),
 				Dst:         cleanOrEmpty(lo.Dst),
-				HoldPath:    filepath.Clean(hold),
+				HoldPath:    cleanOrEmpty(hold),
 				RecycleTo:   cleanOrEmpty(lo.RecycleTo),
 				Roots:       rawRoots,
 				SrcIdentity: lo.SrcID.encode(),

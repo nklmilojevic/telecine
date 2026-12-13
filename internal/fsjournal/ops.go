@@ -177,6 +177,11 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			}
 			return Identity{}, err
 		}
+		if o.dirMode != nil {
+			if err := fsys.ChmodDir(o.dst, *o.dirMode); err != nil {
+				return Identity{}, err
+			}
+		}
 		if info, err = fsys.Lstat(o.dst); err != nil {
 			return Identity{}, err
 		}

@@ -598,6 +598,27 @@ func (f *FS) Mkdir(name string, perm fs.FileMode) error {
 	return f.mkdir(e, perm)
 }
 
+// ChmodDir sets the mode of the directory at name.
+func (f *FS) ChmodDir(name string, mode fs.FileMode) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return err
+	}
+	e, err := f.lookup("chmod", name)
+	if err != nil {
+		return err
+	}
+	if err := e.must("chmod"); err != nil {
+		return err
+	}
+	if !e.n.dir {
+		return pathErr("chmod", e.path, syscall.ENOTDIR)
+	}
+	e.n.perm = mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	return nil
+}
+
 func (f *FS) Link(oldname, newname string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -942,6 +963,19 @@ func (d *dir) RemoveDir(name string) error {
 		return pathErr("rmdir", e.path, syscall.ENOTDIR)
 	}
 	return d.fs.remove(e)
+}
+
+func (d *dir) Chmod(mode fs.FileMode) error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return err
+	}
+	if err := d.usable("chmod"); err != nil {
+		return err
+	}
+	d.n.perm = mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	return nil
 }
 
 func (d *dir) Sync() error {

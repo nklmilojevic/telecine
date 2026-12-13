@@ -86,6 +86,13 @@ func RecycleTo(bin string) OpOption {
 	return func(o *op) { o.bin, o.recycles = bin, true }
 }
 
+// DirMode makes a MakeDir give its directory mode, with its setuid, setgid
+// and sticky bits, whatever the umask. The mode must let the owner write
+// and search the directory, so the group can fill and undo it.
+func DirMode(mode fs.FileMode) OpOption {
+	return func(o *op) { o.dirMode = &mode }
+}
+
 // Journal runs groups of file operations against one database and filesystem.
 // It acts only on paths under its roots and never through a symbolic link
 // below a root.
@@ -313,6 +320,8 @@ type op struct {
 	dstID  Identity
 	status status
 	mode   PlaceMode
+	// dirMode, when set, is the mode a make_dir op gives its directory.
+	dirMode *fs.FileMode
 	// recycle is where a retire or remove moves its file instead of
 	// deleting it; bin is the recycle bin it was chosen in.
 	recycle string
@@ -564,8 +573,8 @@ func (g *Group) Remove(path string, opts ...OpOption) {
 
 // MakeDir creates the directory at path. Its parent must exist or be made
 // by the group.
-func (g *Group) MakeDir(path string) {
-	g.add(&op{kind: KindMakeDir, dst: path})
+func (g *Group) MakeDir(path string, opts ...OpOption) {
+	g.add(withOptions(&op{kind: KindMakeDir, dst: path}, opts))
 }
 
 // RemoveDir removes the directory at path after the commit, if it is empty
@@ -848,6 +857,9 @@ func (g *Group) validate(ctx context.Context) error {
 		case o.kind == KindMakeDir:
 			if o.src != "" || o.dst == "" {
 				return fmt.Errorf("%s op needs only a destination", o.kind)
+			}
+			if o.dirMode != nil && o.dirMode.Perm()&0o300 != 0o300 {
+				return fmt.Errorf("directory %q cannot get mode %s: the owner must write and search it", o.dst, *o.dirMode)
 			}
 		case o.kind == KindRemove || o.kind == KindRemoveDir:
 			if o.src == "" || o.dst != "" {

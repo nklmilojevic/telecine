@@ -441,3 +441,75 @@ func TestRecycleFitsATimestampedNameWhoseExtensionFillsTheLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestMakeDirGivesItsDirectoryTheRequestedModeWhateverTheUmask(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	shared := e.path("library/Shared")
+	g := e.begin()
+	// The default umask clears group write; the requested mode keeps it.
+	g.MakeDir(shared, fsjournal.DirMode(0o775|os.ModeSetgid))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := info.Mode()&(os.ModePerm|os.ModeSetgid), 0o775|os.ModeSetgid; got != want {
+		t.Fatalf("mode = %s, want %s", got, want)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertMissing(t, shared)
+}
+
+func TestMakeDirRefusesAModeTheOwnerCannotWriteAndSearch(t *testing.T) {
+	e := newRealEnv(t)
+	g := e.begin()
+	defer func() { _, _ = g.Close(context.Background()) }()
+	g.MakeDir(e.path("library/ReadOnly"), fsjournal.DirMode(0o555))
+	if err := g.Intend(context.Background()); err == nil || !strings.Contains(err.Error(), "owner must write and search") {
+		t.Fatalf("intend = %v, want a refused mode", err)
+	}
+	assertMissing(t, e.path("library/ReadOnly"))
+}
+
+func TestAdoptedDirectoryRemovalsRemoveOnlyEmptyDirectories(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	empty, full := e.path("library/.telecine-moving-a"), e.path("library/.telecine-moving-b")
+	for _, d := range []string{empty, full} {
+		if err := os.Mkdir(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := e.write("library/.telecine-moving-b/left.mkv", "left")
+	idOf := func(dir string) fsjournal.Identity {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fsjournal.Identity{SysID: fsjournal.OS{}.SysID(info), Size: info.Size(), ModTimeUnix: info.ModTime().UnixNano()}
+	}
+	if _, err := e.j.Adopt(ctx, fsjournal.Movie(movieID), nil, []fsjournal.LegacyOp{
+		{Kind: fsjournal.KindRemoveDir, Src: empty, SrcID: idOf(empty)},
+		{Kind: fsjournal.KindRemoveDir, Src: full, SrcID: idOf(full)},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.lock.Unlock()
+	r, err := e.j.Recover(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != full {
+		t.Fatalf("problems = %+v, want the full directory kept", r.Problems)
+	}
+	assertMissing(t, empty)
+	assertContent(t, left, "left")
+}

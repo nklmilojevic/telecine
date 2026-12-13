@@ -148,6 +148,23 @@ func (d *osDir) Mkdir(name string, perm fs.FileMode) error {
 	return nil
 }
 
+func (d *osDir) Chmod(mode fs.FileMode) error {
+	m := uint32(mode.Perm())
+	if mode&fs.ModeSetuid != 0 {
+		m |= unix.S_ISUID
+	}
+	if mode&fs.ModeSetgid != 0 {
+		m |= unix.S_ISGID
+	}
+	if mode&fs.ModeSticky != 0 {
+		m |= unix.S_ISVTX
+	}
+	if err := unix.Fchmod(d.fd(), m); err != nil {
+		return d.pathErr("chmod", ".", err)
+	}
+	return nil
+}
+
 func (d *osDir) OpenDir(name string) (Dir, error) {
 	next, err := d.openDir(name)
 	if err != nil {

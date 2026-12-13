@@ -21,6 +21,7 @@ type pathFS interface {
 	Open(name string) (File, error)
 	CreateExcl(name string, perm fs.FileMode) (File, error)
 	Mkdir(name string, perm fs.FileMode) error
+	ChmodDir(name string, mode fs.FileMode) error
 	Link(oldname, newname string) error
 	RenameNoReplace(oldpath, newpath string) error
 	Rename(oldpath, newpath string) error
@@ -231,6 +232,17 @@ func (r *rootedFS) CreateExcl(name string, perm fs.FileMode) (f File, err error)
 
 func (r *rootedFS) Mkdir(name string, perm fs.FileMode) error {
 	return r.at(name, func(d Dir, n string) error { return d.Mkdir(n, perm) })
+}
+
+func (r *rootedFS) ChmodDir(name string, mode fs.FileMode) error {
+	return r.at(name, func(d Dir, n string) error {
+		sub, err := d.OpenDir(n)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = sub.Close() }()
+		return sub.Chmod(mode)
+	})
 }
 
 func (r *rootedFS) Link(oldname, newname string) error {
