@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
@@ -118,13 +119,15 @@ func TestRemoveSourceNeedsAKeeperWithTheDownloadsBytes(t *testing.T) {
 	t.Run("existing keeper", func(t *testing.T) {
 		e := newRealEnv(t)
 		src := e.write("downloads/movie.mkv", "release")
-		keeper := e.write("library/M/M.mkv", "unrelated")
+		// Same size, different bytes: only the digest tells them apart.
+		keeper := e.write("library/M/M.mkv", "RELEASE")
 		g := e.begin()
 		g.RemoveSource(src, keeper)
-		if err := g.Intend(ctx); err == nil {
-			if err := g.Apply(ctx); err == nil {
-				t.Fatal("accepted a keeper that does not hold the download's bytes")
-			}
+		if err := g.Intend(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Apply(ctx); err == nil || !strings.Contains(err.Error(), "does not hold the bytes") {
+			t.Fatalf("apply = %v, want the keeper refused for its bytes", err)
 		}
 		if _, err := g.Close(ctx); err != nil {
 			t.Fatal(err)
@@ -134,15 +137,16 @@ func TestRemoveSourceNeedsAKeeperWithTheDownloadsBytes(t *testing.T) {
 	t.Run("placed keeper", func(t *testing.T) {
 		e := newRealEnv(t)
 		src := e.write("downloads/movie.mkv", "release")
-		other := e.write("downloads/other.mkv", "other")
+		other := e.write("downloads/other.mkv", "RELEASE")
 		keeper := e.path("library/M/M.mkv")
 		g := e.begin()
 		g.Place(other, keeper, fsjournal.PlaceCopy)
 		g.RemoveSource(src, keeper)
-		if err := g.Intend(ctx); err == nil {
-			if err := g.Apply(ctx); err == nil {
-				t.Fatal("accepted a placed keeper that does not hold the download's bytes")
-			}
+		if err := g.Intend(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Apply(ctx); err == nil || !strings.Contains(err.Error(), "does not hold the bytes") {
+			t.Fatalf("apply = %v, want the placed keeper refused for its bytes", err)
 		}
 		if _, err := g.Close(ctx); err != nil {
 			t.Fatal(err)
