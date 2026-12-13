@@ -87,7 +87,11 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				if err != nil {
 					return Identity{}, err
 				}
-				if statIdentity(fsys, info) != (Identity{Size: o.srcID.Size, ModTimeUnix: o.srcID.ModTimeUnix, SysID: o.srcID.SysID}) {
+				ok, err := o.srcID.matchesFile(ctx, fsys, o.dst, info)
+				if err != nil {
+					return Identity{}, err
+				}
+				if !ok {
 					_ = fsys.Remove(o.dst)
 					return Identity{}, fmt.Errorf("source %q changed after it was recorded", o.src)
 				}
@@ -146,6 +150,12 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return Identity{}, err
 			}
 			if err := fsys.Remove(o.src); err != nil {
+				return Identity{}, err
+			}
+		}
+		if o.kind == KindRename {
+			// Rename flushes names, not the file's data.
+			if err := syncFile(fsys, o.dst, dstInfo); err != nil {
 				return Identity{}, err
 			}
 		}
@@ -330,6 +340,9 @@ func (j *Journal) verifyKeeper(ctx context.Context, o *op) error {
 	if o.dstID.ContentHash == "" {
 		return refuse("no recorded identity for keeper %q", o.dst)
 	}
+	if o.kind == KindRemoveSource && !o.keepsSourceBytes() {
+		return refuse("keeper %q does not hold the bytes of %q", o.dst, o.src)
+	}
 	info, err := j.fs.Lstat(o.dst)
 	if errors.Is(err, fs.ErrNotExist) {
 		return refuse("keeper %q is missing", o.dst)
@@ -356,7 +369,23 @@ func (j *Journal) verifyKeeper(ctx context.Context, o *op) error {
 	if err := verifySnapshot(j.fs, o.dst, info); err != nil {
 		return refuse("keeper %q: %v", o.dst, err)
 	}
-	return syncDirs(j.fs, filepath.Dir(o.dst))
+	// The group may not have created the keeper's directories, so every
+	// entry on its path is flushed.
+	return syncPath(j.fs, filepath.Dir(o.dst))
+}
+
+// syncPath flushes dir and each ancestor, creating nothing. Like
+// mkdirAllSynced, it passes an ancestor the service cannot read.
+func syncPath(fsys FS, dir string) error {
+	dir = filepath.Clean(dir)
+	for d := dir; ; d = filepath.Dir(d) {
+		if err := fsys.SyncDir(d); err != nil && (d == dir || !errors.Is(err, fs.ErrPermission)) {
+			return fmt.Errorf("flush directory %q: %w", d, err)
+		}
+		if filepath.Dir(d) == d {
+			return nil
+		}
+	}
 }
 
 // restore puts a held file back at its original path and returns cause.
@@ -439,6 +468,25 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			}
 			if !ok {
 				return refuse("copy at %q changed after it was published", o.dst)
+			}
+			// The copy may now be the only one of these bytes.
+			srcInfo, atSrc, err := exists(fsys, o.src)
+			if err != nil {
+				return err
+			}
+			if !atSrc {
+				return refuse("source %q is gone; keeping its copy at %q", o.src, o.dst)
+			}
+			if ok, err = o.srcID.matchesFile(ctx, fsys, o.src, srcInfo); err != nil {
+				return err
+			} else if !ok {
+				return refuse("source %q changed; keeping its copy at %q", o.src, o.dst)
+			}
+			if err := syncFile(fsys, o.src, srcInfo); err != nil {
+				return err
+			}
+			if err := syncDirs(fsys, filepath.Dir(o.src)); err != nil {
+				return err
 			}
 		default:
 			return refuse("%q holds a file the journal did not write", o.dst)

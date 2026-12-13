@@ -241,24 +241,15 @@ func TestRenameLeavesASourceReplacedAfterIntend(t *testing.T) {
 func TestRemoveSourceWaitsForTheKeepersDataToBeDurable(t *testing.T) {
 	e := newFaultEnv(t)
 	ctx := context.Background()
-	w, err := e.ffs.CreateExcl("/downloads/movie.mkv", 0o644)
+	e.ffs.WriteFile("/downloads/movie.mkv", []byte("release"))
+	e.ffs.WriteFile("/library/M/.keep", nil)
+	// An existing keeper on its own inode, whose name is durable but whose
+	// bytes are not: only destructive cleanup can flush them.
+	unsyncedFile(t, e.ffs, "/library/M/M.mkv", "release")
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.RemoveSource("/downloads/movie.mkv", "/library/M/M.mkv")
+	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte("release")); err != nil {
-		t.Fatal(err)
-	}
-	_ = w.Close()
-	if err := e.ffs.SyncDir("/downloads"); err != nil {
-		t.Fatal(err)
-	}
-	g := e.begin()
-	g.Place("/downloads/movie.mkv", "/library/M/M.mkv", fsjournal.PlaceLink)
-	g.RemoveSource("/downloads/movie.mkv", "/library/M/M.mkv")
-	if err := g.Intend(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.Apply(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.Commit(ctx, nil); err != nil {
@@ -268,6 +259,9 @@ func TestRemoveSourceWaitsForTheKeepersDataToBeDurable(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.ffs.Crash()
+	if _, ok := e.ffs.Tree()["/downloads/movie.mkv"]; ok {
+		t.Fatal("source survived a finished removal")
+	}
 	data, err := e.ffs.ReadFile("/library/M/M.mkv")
 	if err != nil || string(data) != "release" {
 		t.Fatalf("keeper after crash = %q, %v; source already deleted", data, err)
@@ -760,8 +754,11 @@ func TestRetriedFallbackRenameRollbackKeepsTheRestoredName(t *testing.T) {
 	}
 	e.ffs.Crash()
 	tree := e.ffs.Tree()
-	if tree["/library/A/x.mkv"].Content != sha("x") && tree["/library/B/x.mkv"].Content != sha("x") {
-		t.Fatalf("file lost after a retried fallback rollback: %v", tree)
+	if tree["/library/A/x.mkv"].Content != sha("x") {
+		t.Fatalf("source not restored after a retried fallback rollback: %v", tree)
+	}
+	if _, ok := tree["/library/B/x.mkv"]; ok {
+		t.Fatalf("destination survived a retried fallback rollback: %v", tree)
 	}
 }
 
@@ -959,5 +956,71 @@ func TestRetriedRenameRollbackMakesTheDestinationUnlinkDurable(t *testing.T) {
 	tree := e.ffs.Tree()
 	if _, ok := tree["/library/B/x.mkv"]; ok || tree["/library/A/x.mkv"].Content != sha("x") {
 		t.Fatalf("after a retried rename rollback and a crash: %v", tree)
+	}
+}
+
+func TestRenameOnlyGroupMakesTheFilesDataDurableBeforeCommit(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/A/.keep", nil)
+	e.ffs.WriteFile("/library/B/.keep", nil)
+	unsyncedFile(t, e.ffs, "/library/A/x.mkv", "x")
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Rename("/library/A/x.mkv", "/library/B/x.mkv")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.Crash()
+	if data, err := e.ffs.ReadFile("/library/B/x.mkv"); err != nil || string(data) != "x" {
+		t.Fatalf("committed rename after crash = %q, %v", data, err)
+	}
+}
+
+func TestRetireMakesAnExistingKeepersDirectoryPathDurable(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/Old/old.mkv", []byte("old"))
+	for _, d := range []string{"/library/New", "/library/New/Sub"} {
+		if err := e.ffs.Mkdir(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := e.ffs.CreateExcl("/library/New/Sub/keeper.mkv", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	if err := e.ffs.SyncDir("/library/New/Sub"); err != nil {
+		t.Fatal(err)
+	}
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Retire("/library/Old/old.mkv", "/library/New/Sub/keeper.mkv")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.Crash()
+	tree := e.ffs.Tree()
+	if tree["/library/New/Sub/keeper.mkv"].Content != sha("new") && tree["/library/Old/old.mkv"].Content != sha("old") {
+		t.Fatalf("both the keeper and the retired file are gone: %v", tree)
 	}
 }

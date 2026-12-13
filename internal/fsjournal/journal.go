@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -203,9 +205,11 @@ type Group struct {
 // time, until Finish or Close. Unfinished groups for the same media are
 // recovered first. jobID is 0 when no download job applies.
 func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Group, error) {
-	if err := lock.check(j.st); err != nil {
+	unpin, err := lock.pin(j.st)
+	if err != nil {
 		return nil, err
 	}
+	defer unpin()
 	var raw [16]byte
 	_, _ = rand.Read(raw[:])
 	g := &Group{j: j, lock: lock, id: hex.EncodeToString(raw[:])}
@@ -238,6 +242,11 @@ func (g *Group) add(o *op) {
 		}
 		if !filepath.IsAbs(*p) {
 			g.err = errors.Join(g.err, fmt.Errorf("%s op path %q is not absolute", o.kind, *p))
+			return
+		}
+		if slices.Contains(strings.Split(filepath.ToSlash(*p), "/"), "..") {
+			// Cleaning resolves ".." lexically, not through symlinks.
+			g.err = errors.Join(g.err, fmt.Errorf("%s op path %q contains \"..\"", o.kind, *p))
 			return
 		}
 		*p = filepath.Clean(*p)
@@ -282,9 +291,11 @@ func (g *Group) Remove(path string) {
 // Intend validates the ops, pins the identity of every file they touch and
 // records them durably with status intent. Nothing on disk changes.
 func (g *Group) Intend(ctx context.Context) error {
-	if err := g.ready(stageBuilding); err != nil {
+	unpin, err := g.ready(stageBuilding)
+	if err != nil {
 		return err
 	}
+	defer unpin()
 	if g.err != nil {
 		return g.err
 	}
@@ -306,7 +317,7 @@ func (g *Group) Intend(ctx context.Context) error {
 
 	media := g.lock.Media()
 	now := g.j.now()
-	err := g.j.withTx(ctx, func(q *sqlc.Queries) error {
+	err = g.j.withTx(ctx, func(q *sqlc.Queries) error {
 		for i, o := range g.ops {
 			o.seq = int64(i + 1)
 			if o.kind.destructive() {
@@ -346,11 +357,27 @@ func (g *Group) validate(ctx context.Context) error {
 	fsys := g.j.fs
 	written := make(map[string]*op)
 	for _, o := range g.ops {
+		if o.kind == KindPlace && o.mode != PlaceLink && o.mode != PlaceCopy {
+			return fmt.Errorf("unknown place mode %d for %q", o.mode, o.dst)
+		}
+		if (o.kind == KindPlace || o.kind == KindRename) && strings.HasSuffix(o.dst, TempFileSuffix) {
+			return fmt.Errorf("%q ends in %q, which startup removes as a stale temp", o.dst, TempFileSuffix)
+		}
 		if !o.kind.destructive() {
 			if _, dup := written[o.dst]; dup {
 				return fmt.Errorf("two operations write %q", o.dst)
 			}
 			written[o.dst] = o
+		}
+	}
+	for _, m := range g.ops {
+		if m.kind != KindMoveDir {
+			continue
+		}
+		for _, o := range g.ops {
+			if (o.kind == KindPlace || o.kind == KindRename) && strings.HasPrefix(o.dst, m.src+string(filepath.Separator)) {
+				return fmt.Errorf("%q is inside %q, which the same group moves", o.dst, m.src)
+			}
 		}
 	}
 	stashed := make(map[string]bool)
@@ -443,16 +470,55 @@ func (g *Group) validate(ctx context.Context) error {
 			}
 		}
 	}
+	// Different strings can name one entry, through a symlinked directory or
+	// a case-insensitive filesystem. A file deleted by the group must not be
+	// an existing keeper's entry; two names of one inode in one directory are
+	// refused as ambiguous.
+	for _, d := range g.ops {
+		if !d.kind.destructive() || d.stash {
+			continue
+		}
+		for _, k := range g.ops {
+			if (k.kind != KindRetire && k.kind != KindRemoveSource) || written[k.dst] != nil {
+				continue
+			}
+			if k.dstID.SysID == "" || k.dstID.SysID != d.srcID.SysID {
+				continue
+			}
+			same, err := sameDir(fsys, filepath.Dir(d.src), filepath.Dir(k.dst))
+			if err != nil {
+				return err
+			}
+			if same {
+				return fmt.Errorf("%q may be the same entry as keeper %q", d.src, k.dst)
+			}
+		}
+	}
 	return nil
+}
+
+// sameDir reports whether two directory paths resolve to one directory.
+func sameDir(fsys FS, a, b string) (bool, error) {
+	ai, err := fsys.Lstat(a + string(filepath.Separator))
+	if err != nil {
+		return false, err
+	}
+	bi, err := fsys.Lstat(b + string(filepath.Separator))
+	if err != nil {
+		return false, err
+	}
+	return sameEntry(fsys, ai, bi), nil
 }
 
 // Apply performs the non-destructive ops. Every destination is published
 // without replacing anything and its directory is synced. After a failure
 // Apply can be called again: steps already done are verified and kept.
 func (g *Group) Apply(ctx context.Context) error {
-	if err := g.ready(stageIntended); err != nil {
+	unpin, err := g.ready(stageIntended)
+	if err != nil {
 		return err
 	}
+	defer unpin()
 	for _, o := range g.ops {
 		if o.stash {
 			if err := g.j.stash(ctx, o); err != nil {
@@ -478,18 +544,21 @@ func (g *Group) Apply(ctx context.Context) error {
 		}
 		if id, ok := placed[o.dst]; ok {
 			o.dstID = id
-			continue
+		} else {
+			info, err := g.j.fs.Lstat(o.dst)
+			if err != nil {
+				return fmt.Errorf("keeper %q: %w", o.dst, err)
+			}
+			ok, err := o.dstID.matchesFile(ctx, g.j.fs, o.dst, info)
+			if err != nil {
+				return fmt.Errorf("keeper %q: %w", o.dst, err)
+			}
+			if !ok {
+				return fmt.Errorf("keeper %q changed after it was recorded", o.dst)
+			}
 		}
-		info, err := g.j.fs.Lstat(o.dst)
-		if err != nil {
-			return fmt.Errorf("keeper %q: %w", o.dst, err)
-		}
-		ok, err := o.dstID.matchesFile(ctx, g.j.fs, o.dst, info)
-		if err != nil {
-			return fmt.Errorf("keeper %q: %w", o.dst, err)
-		}
-		if !ok {
-			return fmt.Errorf("keeper %q changed after it was recorded", o.dst)
+		if o.kind == KindRemoveSource && !o.keepsSourceBytes() {
+			return fmt.Errorf("keeper %q does not hold the bytes of %q", o.dst, o.src)
 		}
 	}
 	g.stage = stageApplied
@@ -500,7 +569,7 @@ func (g *Group) Apply(ctx context.Context) error {
 func (g *Group) Placed() []Placed {
 	var out []Placed
 	for _, o := range g.ops {
-		if !o.kind.destructive() && g.stage >= stageApplied {
+		if !o.kind.destructive() && g.stage >= stageApplied && g.stage <= stageFinished {
 			out = append(out, Placed{Kind: o.kind, Src: o.src, Dst: o.dst, Identity: o.dstID})
 		}
 	}
@@ -511,10 +580,12 @@ func (g *Group) Placed() []Placed {
 // applied and runs fn, which writes catalog rows and job transitions with q.
 // If fn fails nothing is committed and Close rolls the group back.
 func (g *Group) Commit(ctx context.Context, fn func(q *sqlc.Queries) error) error {
-	if err := g.ready(stageApplied); err != nil {
+	unpin, err := g.ready(stageApplied)
+	if err != nil {
 		return err
 	}
-	err := g.j.withTx(ctx, func(q *sqlc.Queries) error {
+	defer unpin()
+	err = g.j.withTx(ctx, func(q *sqlc.Queries) error {
 		for _, o := range g.ops {
 			if o.dstID.isZero() {
 				continue
@@ -553,9 +624,11 @@ func (g *Group) Commit(ctx context.Context, fn func(q *sqlc.Queries) error) erro
 // verified, and closes out the group. Files that cannot be proven safe to
 // remove are kept and reported.
 func (g *Group) Finish(ctx context.Context) (Report, error) {
-	if err := g.ready(stageCommitted); err != nil {
+	unpin, err := g.ready(stageCommitted)
+	if err != nil {
 		return g.report, err
 	}
+	defer unpin()
 	if err := g.j.rollForward(ctx, g.id, g.ops, &g.report); err != nil {
 		return g.report, err
 	}
@@ -579,9 +652,11 @@ func (g *Group) Close(ctx context.Context) (Report, error) {
 	if g.stage != stageIntended && g.stage != stageApplied {
 		return g.report, nil
 	}
-	if err := g.lock.check(g.j.st); err != nil {
+	unpin, err := g.lock.pin(g.j.st)
+	if err != nil {
 		return g.report, err
 	}
+	defer unpin()
 	// A commit that reported an error may still have landed; the database
 	// decides whether this group rolls back or forward.
 	rows, err := g.j.st.ReadQueries().ListFileOpsByGroup(ctx, g.id)
@@ -596,12 +671,19 @@ func (g *Group) Close(ctx context.Context) (Report, error) {
 	return g.report, err
 }
 
-func (g *Group) ready(want stage) error {
+// ready admits one step; the caller runs unpin when the step returns.
+func (g *Group) ready(want stage) (unpin func(), _ error) {
 	if g.stage != want {
-		return fmt.Errorf("group %s is not ready for this step", g.id)
+		return nil, fmt.Errorf("group %s is not ready for this step", g.id)
 	}
 	if (want == stageIntended || want == stageApplied) && g.err != nil {
-		return g.err
+		return nil, g.err
 	}
-	return g.lock.check(g.j.st)
+	return g.lock.pin(g.j.st)
+}
+
+// keepsSourceBytes reports whether a remove_source keeper holds exactly the
+// bytes of the download it lets the journal delete.
+func (o *op) keepsSourceBytes() bool {
+	return o.dstID.ContentHash != "" && o.dstID.ContentHash == o.srcID.ContentHash
 }

@@ -48,6 +48,9 @@ type MediaLock struct {
 	release func()
 	mu      sync.Mutex
 	held    bool
+	// active counts admitted journal steps; Unlock defers the release of
+	// the shared lock until the last one returns.
+	active int
 	// owner is the unfinished group opened with this lock, if any.
 	owner *Group
 }
@@ -75,13 +78,17 @@ func LockMedia(ctx context.Context, st *store.Store, media Media) (*MediaLock, e
 // Media returns the locked media.
 func (l *MediaLock) Media() Media { return l.key.media }
 
-// Unlock releases the lock. It is safe to call more than once.
+// Unlock releases the lock. It is safe to call more than once. Steps not
+// yet started fail at once; the lock passes to another holder only after
+// steps already running return.
 func (l *MediaLock) Unlock() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.held {
 		l.held = false
-		l.release()
+		if l.active == 0 {
+			l.release()
+		}
 	}
 }
 
@@ -104,16 +111,29 @@ func (l *MediaLock) unreserve(g *Group) {
 	}
 }
 
-func (l *MediaLock) check(st *store.Store) error {
+// pin admits one journal step on st while the lock is held. The returned
+// unpin ends the step.
+func (l *MediaLock) pin(st *store.Store) (unpin func(), _ error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.held {
-		return ErrLockReleased
+		return nil, ErrLockReleased
 	}
 	if l.key.storeScope != storeScope(st) {
-		return fmt.Errorf("media lock for %s belongs to another database", l.key.media)
+		return nil, fmt.Errorf("media lock for %s belongs to another database", l.key.media)
 	}
-	return nil
+	l.active++
+	var once sync.Once
+	return func() { once.Do(l.unpin) }, nil
+}
+
+func (l *MediaLock) unpin() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.active--
+	if l.active == 0 && !l.held {
+		l.release()
+	}
 }
 
 type lockKey struct {

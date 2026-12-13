@@ -193,13 +193,14 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
-		if slices.Contains(strings.Split(filepath.ToSlash(root), "/"), "..") {
-			// Cleaning would resolve ".." lexically, not through symlinks,
-			// and sweep a directory that was not configured.
-			errs = append(errs, fmt.Errorf("cleanup root %q contains \"..\"; not swept", root))
+		root, err := resolveParentSteps(j.fs, root)
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		root = filepath.Clean(root)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("cleanup root %q: %w; not swept", root, err))
+			continue
+		}
 		info, ok, err := exists(j.fs, root)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("stat cleanup root %q: %w", root, err))
@@ -216,4 +217,34 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 		}
 	}
 	return removed, errors.Join(errs...)
+}
+
+// resolveParentSteps cleans path, resolving each ".." the way the kernel
+// would: the parent of a real directory is its lexical parent, but a ".."
+// after a symlink is refused rather than cleaned to the wrong directory.
+func resolveParentSteps(fsys FS, path string) (string, error) {
+	if !slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
+		return filepath.Clean(path), nil
+	}
+	if !filepath.IsAbs(path) {
+		return path, errors.New("relative path contains \"..\"")
+	}
+	cur := string(filepath.Separator)
+	for _, c := range strings.Split(filepath.ToSlash(path), "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			info, err := fsys.Lstat(cur)
+			if err != nil {
+				return path, err
+			}
+			if !info.IsDir() {
+				return path, fmt.Errorf("\"..\" follows %q, which is not a directory", cur)
+			}
+			cur = filepath.Dir(cur)
+		default:
+			cur = filepath.Join(cur, c)
+		}
+	}
+	return cur, nil
 }

@@ -2,6 +2,7 @@ package fsjournal
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -33,9 +34,15 @@ func TestLockMediaExcludesSameMediaOfSameDatabase(t *testing.T) {
 	}
 	series.Unlock()
 
+	// A second handle on the same database must contend for the same lock.
+	st2, err := store.Open(ctx, st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
 	acquired := make(chan *MediaLock, 1)
 	go func() {
-		l, err := LockMedia(ctx, st, Movie(1))
+		l, err := LockMedia(ctx, st2, Movie(1))
 		if err != nil {
 			t.Error(err)
 		}
@@ -75,5 +82,84 @@ func TestLockMediaGivesUpWhenContextEnds(t *testing.T) {
 	}
 	if _, err := LockMedia(ctx, st, Media{Type: MediaMovie}); err == nil {
 		t.Fatal("locked an invalid media")
+	}
+}
+
+type blockingLinkFS struct {
+	OS
+	entered, release chan struct{}
+}
+
+func (b blockingLinkFS) Link(oldname, newname string) error {
+	close(b.entered)
+	<-b.release
+	return b.OS.Link(oldname, newname)
+}
+
+func TestUnlockWaitsForAnAdmittedStep(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	src := filepath.Join(dir, "movie.mkv")
+	if err := os.WriteFile(src, []byte("release"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fsys := blockingLinkFS{entered: make(chan struct{}), release: make(chan struct{})}
+	j := New(st, fsys)
+	lock, err := LockMedia(ctx, st, Movie(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, filepath.Join(dir, "lib", "movie.mkv"), PlaceLink)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	applied := make(chan error, 1)
+	go func() { applied <- g.Apply(ctx) }()
+	<-fsys.entered
+	lock.Unlock()
+
+	acquired := make(chan *MediaLock, 1)
+	go func() {
+		l, err := LockMedia(ctx, st, Movie(1))
+		if err != nil {
+			t.Error(err)
+		}
+		acquired <- l
+	}()
+	contended := make(chan error, 1)
+	go func() {
+		contended <- sharedLocks.waitForContention(ctx, lockKey{storeScope: storeScope(st), media: Movie(1)})
+	}()
+	select {
+	case l := <-acquired:
+		close(fsys.release)
+		if err := <-applied; err != nil {
+			t.Error(err)
+		}
+		if l != nil {
+			l.Unlock()
+		}
+		t.Fatal("a new holder took the lock while an admitted Apply was still running")
+	case err := <-contended:
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(fsys.release)
+	if err := <-applied; err != nil {
+		t.Fatalf("apply = %v", err)
+	}
+	if l := <-acquired; l != nil {
+		l.Unlock()
 	}
 }
