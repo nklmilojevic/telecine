@@ -8,7 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/fsjournal/faultfs"
@@ -92,9 +94,20 @@ func (d *failOnceDir) Remove(name string) error {
 	return d.Dir.Remove(name)
 }
 
+// crossDevice reports whether renames and links of path are armed to fail
+// with EXDEV, as across mounts of one device.
+func (f *failOnce) crossDevice(path string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.always["exdev "+path]
+}
+
 func (d *failOnceDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
 	if err := d.f.hit("rename", filepath.Join(d.Name(), oldName)); err != nil {
 		return err
+	}
+	if d.f.crossDevice(filepath.Join(d.Name(), oldName)) {
+		return &os.LinkError{Op: "rename", Old: oldName, New: newName, Err: syscall.EXDEV}
 	}
 	if d.f.hit("lose", filepath.Join(d.Name(), oldName)) != nil {
 		// A rename that reports success but leaves the file nowhere.
@@ -108,6 +121,9 @@ func (d *failOnceDir) Rename(oldName string, newDir fsjournal.Dir, newName strin
 }
 
 func (d *failOnceDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	if d.f.crossDevice(filepath.Join(d.Name(), oldName)) {
+		return &os.LinkError{Op: "link", Old: oldName, New: newName, Err: syscall.EXDEV}
+	}
 	return d.Dir.Link(oldName, unwrap(newDir), newName)
 }
 
@@ -1451,5 +1467,116 @@ func TestARetriedRecyclingStaysPendingUntilTheBinIsSynced(t *testing.T) {
 	}
 	if got := opOfKind(t, e.st, "retire").Status; got != "applied" {
 		t.Fatalf("retire op %s, want applied until its bin entry is durable", got)
+	}
+}
+
+// recycleCopiedOnOneDevice commits a retire whose recycle rename fails
+// with EXDEV although bin and source share a device, as across two bind
+// mounts, and stops it after the copy reached the bin and the hold is gone.
+func recycleCopiedOnOneDevice(t *testing.T, e *faultEnv) string {
+	t.Helper()
+	g, bin := recycleOld(t, e)
+	hold := opOfKind(t, e.st, "retire").HoldPath
+	e.fs.armAlways("exdev", hold)
+	e.fs.arm("remove", filepath.Dir(hold))
+	if _, err := g.Finish(context.Background()); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("finish = %v, want ErrPending", err)
+	}
+	if e.content(bin) != sha("old") {
+		t.Fatalf("bin entry %q does not hold the recycled copy", bin)
+	}
+	return bin
+}
+
+func TestARetriedRecyclingAcceptsItsCopyAcrossMountsOfOneDevice(t *testing.T) {
+	e := newFaultEnv(t)
+	bin := recycleCopiedOnOneDevice(t, e)
+	e.lock.Unlock()
+	report, err := e.j.Recover(context.Background())
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("recover: %v %+v", err, report.Problems)
+	}
+	if got := opOfKind(t, e.st, "retire").Status; got != "done" {
+		t.Fatalf("retire op %s, want done: its copy is in the bin", got)
+	}
+	if e.content(bin) != sha("old") {
+		t.Fatal("the recycled copy changed")
+	}
+}
+
+func TestARetriedRecyclingRefusesAReplacementWithTheCopysSizeAndTime(t *testing.T) {
+	e := newFaultEnv(t, "/library/.recycle")
+	ctx := context.Background()
+	g, bin := recycleOld(t, e)
+	e.fs.arm("remove", filepath.Dir(opOfKind(t, e.st, "retire").HoldPath))
+	if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("finish = %v, want ErrPending", err)
+	}
+	copied, err := e.ffs.Lstat(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ffs.Remove(bin); err != nil {
+		t.Fatal(err)
+	}
+	w, err := e.ffs.CreateExcl(bin, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("OLD")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetModTime(copied.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	e.lock.Unlock()
+	report, err := e.j.Recover(ctx)
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if len(report.Problems) == 0 || opOfKind(t, e.st, "retire").Status != "aborted" {
+		t.Fatalf("the retry accepted a replacement with the copy's size and time: %+v", report.Problems)
+	}
+}
+
+func TestARetriedRecyclingAcceptsACopyOfANonMicrosecondMtime(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	f := &failOnce{FS: fsjournal.OS{}}
+	bin := e.path("recycle")
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	src := e.write("downloads/new.mkv", "new")
+	old := e.write("library/M/old.mkv", "old")
+	odd := time.Unix(1_700_000_000, 123_456_789)
+	if err := os.Chtimes(old, odd, odd); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, e.path("library/M/new.mkv"), fsjournal.PlaceCopy)
+	g.Retire(old, e.path("library/M/new.mkv"), fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g)
+	hold := opOfKind(t, e.st, "retire").HoldPath
+	f.armAlways("exdev", hold)
+	f.arm("remove", filepath.Dir(hold))
+	if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("finish = %v, want ErrPending", err)
+	}
+	e.lock.Unlock()
+	report, err := j.Recover(ctx)
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("recover: %v %+v", err, report.Problems)
+	}
+	if got := opOfKind(t, e.st, "retire").Status; got != "done" {
+		t.Fatalf("retire op %s, want done", got)
 	}
 }

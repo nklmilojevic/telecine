@@ -25,6 +25,9 @@ WHERE group_id = ? AND status = 'intent';
 -- name: SetFileOpDstIdentity :execrows
 UPDATE file_ops SET dst_identity = ? WHERE id = ? AND status = 'intent';
 
+-- name: SetFileOpRecycleIdentity :execrows
+UPDATE file_ops SET recycle_identity = ? WHERE id = ? AND status = 'applied';
+
 -- name: MarkFileOpDone :execrows
 UPDATE file_ops SET status = 'done', finished_at = ?
 WHERE id = ? AND status = 'applied';

@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -477,7 +476,10 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 		if err := j.removeTemp(o.recycle); err != nil {
 			return err
 		}
-		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, o.srcID, true, nil)
+		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, o.srcID, true, func(staged Identity) error {
+			o.recycleID = staged
+			return j.recordRecycleIdentity(ctx, o)
+		})
 	}
 	if errors.Is(err, fs.ErrExist) || errors.Is(err, ErrDestinationExists) {
 		err = j.recycledBefore(ctx, o, held)
@@ -509,9 +511,9 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 // reachedBin tells whether the file of a recycling op whose hold and source
 // are both empty made it into the bin, and makes its bin entry durable. A
 // rename into the bin keeps the recorded inode, size and modification time;
-// a copy across filesystems keeps the size and modification time, and the
-// content when the op recorded a digest. Anything else at the target is not
-// the recycled file.
+// a copy across filesystems must be the copy recorded before it was
+// published, content included. Anything else at the target is not the
+// recycled file.
 func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 	fsys := j.fs
 	info, ok, err := exists(fsys, o.recycle)
@@ -521,21 +523,10 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 	if !ok {
 		return refuse("%q is neither in its hold nor at %q", o.src, o.recycle)
 	}
-	binDir, err := fsys.Lstat(filepath.Dir(o.recycle))
-	if err != nil {
-		return err
-	}
-	var same bool
-	if dev := deviceOf(o.srcID.SysID); dev != "" && dev == deviceOf(fsys.SysID(binDir)) {
-		same = o.srcID.statMatches(fsys, info)
-	} else {
-		// The copy's modification time is set with microsecond precision.
-		mtime := time.Unix(0, o.srcID.ModTimeUnix).Truncate(time.Microsecond)
-		same = info.Mode().IsRegular() && info.Size() == o.srcID.Size && info.ModTime().Equal(mtime)
-		if same && o.srcID.ContentHash != "" {
-			if same, err = o.srcID.sameContent(ctx, fsys, o.recycle, info); err != nil {
-				return err
-			}
+	same := o.srcID.statMatches(fsys, info)
+	if !same && !o.recycleID.isZero() {
+		if same, err = o.recycleID.matches(ctx, fsys, o.recycle, info); err != nil {
+			return err
 		}
 	}
 	if !same {
@@ -544,13 +535,16 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 	return syncDirs(fsys, filepath.Dir(o.recycle))
 }
 
-// deviceOf returns the device part of a "device:inode" identity, or "".
-func deviceOf(sysID string) string {
-	dev, _, ok := strings.Cut(sysID, ":")
-	if !ok {
-		return ""
-	}
-	return dev
+// recordRecycleIdentity durably records the copy a recycle is about to
+// publish in the bin.
+func (j *Journal) recordRecycleIdentity(ctx context.Context, o *op) error {
+	return j.withTx(ctx, func(q *sqlc.Queries) error {
+		n, err := q.SetFileOpRecycleIdentity(ctx, sqlc.SetFileOpRecycleIdentityParams{RecycleIdentity: o.recycleID.encode(), ID: o.id})
+		if err == nil && n != 1 {
+			err = fmt.Errorf("stage recycle copy at %q: %s op %d is not committed", o.recycle, o.kind, o.seq)
+		}
+		return err
+	})
 }
 
 // recycledBefore accepts an occupied recycle target that an earlier,

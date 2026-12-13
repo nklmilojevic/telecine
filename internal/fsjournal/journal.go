@@ -194,7 +194,10 @@ type op struct {
 	// recycle is where a retire or remove moves its file instead of
 	// deleting it; bin is the recycle bin it was chosen in.
 	recycle string
-	bin     string
+	// recycleID is the copy a recycle across filesystems published at
+	// recycle, recorded before publication; zero for a rename.
+	recycleID Identity
+	bin       string
 	// stash is set on a retire whose src is a destination of the same group;
 	// the old file moves to hold before anything is placed at that path.
 	stash bool
@@ -212,17 +215,22 @@ func opFromRow(row sqlc.FileOp) (*op, error) {
 	if err != nil {
 		return nil, fmt.Errorf("op %d: %w", row.ID, err)
 	}
+	recycleID, err := decodeIdentity(row.RecycleIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("op %d: %w", row.ID, err)
+	}
 	o := &op{
-		id:      row.ID,
-		seq:     row.Seq,
-		kind:    Kind(row.Kind),
-		src:     row.Src,
-		dst:     row.Dst,
-		hold:    row.HoldPath,
-		srcID:   srcID,
-		recycle: row.RecycleTo,
-		dstID:   dstID,
-		status:  status(row.Status),
+		recycleID: recycleID,
+		id:        row.ID,
+		seq:       row.Seq,
+		kind:      Kind(row.Kind),
+		src:       row.Src,
+		dst:       row.Dst,
+		hold:      row.HoldPath,
+		srcID:     srcID,
+		recycle:   row.RecycleTo,
+		dstID:     dstID,
+		status:    status(row.Status),
 	}
 	o.stash = o.kind == KindRetire && o.src == o.dst
 	if row.PlaceMode == "copy" {
