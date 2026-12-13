@@ -506,6 +506,41 @@ func TestStartupRecyclesBesideABinEntryAnOpenGroupRecyclesInto(t *testing.T) {
 	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
 }
 
+func TestStartupRecyclesBesideABinEntryAnOpenGroupRecyclesIntoThroughASymlink(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	// A group an earlier run recorded, and never applied, recycles another
+	// root's file of the same relative path into the same bin entry.
+	other := filepath.Join(e.dir, "other")
+	otherKeeper := e.write("other/Arrival (2016)/Arrival (2016).mkv", "other new")
+	e.write("other/Arrival (2016)/Arrival (2016) SD.mkv", "other old")
+	// That run named the bin through a symlink; this one names it directly.
+	link := filepath.Join(e.dir, "bin-link")
+	if err := os.Symlink(e.bin, link); err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(other, link))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Retire(filepath.Join(other, "Arrival (2016)", "Arrival (2016) SD.mkv"), otherKeeper, fsjournal.RecycleTo(link))
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
+}
+
 func TestStartupRecyclesBesideABinEntryWithALongName(t *testing.T) {
 	e := newLegacyEnv(t)
 	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")

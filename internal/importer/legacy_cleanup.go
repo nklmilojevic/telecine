@@ -73,7 +73,7 @@ func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders 
 	reserved := make(map[string]bool)
 	for _, op := range open {
 		if op.RecycleTo != "" {
-			reserved[op.RecycleTo] = true
+			reserved[physicalPath(op.RecycleTo)] = true
 		}
 	}
 	plan := legacyPlan{imp: imp, roots: withResolved(rootFolders), bin: bin, binKnown: binKnown, binErr: binErr, reserved: reserved}
@@ -109,7 +109,7 @@ func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders 
 		}
 		for _, op := range ops {
 			if op.RecycleTo != "" {
-				reserved[op.RecycleTo] = true
+				reserved[physicalPath(op.RecycleTo)] = true
 			}
 		}
 		report.Problems = append(report.Problems, r.Problems...)
@@ -163,6 +163,21 @@ func withResolved(dirs []string) []string {
 	return out
 }
 
+// physicalPath resolves the symlinks of path's nearest existing ancestor,
+// so two spellings of one bin entry compare equal before it exists.
+func physicalPath(path string) string {
+	rest := ""
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		if filepath.Dir(p) == p {
+			return filepath.Clean(path)
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+	}
+}
+
 func samePath(a, b string) bool {
 	if filepath.Clean(a) == filepath.Clean(b) {
 		return true
@@ -178,7 +193,8 @@ type legacyPlan struct {
 	bin      string
 	binKnown bool
 	binErr   error
-	// reserved holds the bin entries open groups will recycle into.
+	// reserved holds the bin entries open groups will recycle into, by
+	// physical path.
 	reserved map[string]bool
 }
 
@@ -286,7 +302,8 @@ func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendi
 				break
 			}
 			target, err := p.imp.freeRecycleTarget(target, func(path string) bool {
-				return p.reserved[path] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo == path })
+				path = physicalPath(path)
+				return p.reserved[path] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo != "" && physicalPath(o.RecycleTo) == path })
 			})
 			if err != nil {
 				return nil, nil, err.Error()
