@@ -576,3 +576,31 @@ func TestCloneIsIndependentAndKeepsHardLinks(t *testing.T) {
 		t.Fatalf("clone and original share crash state: %v", err)
 	}
 }
+
+func TestCrashUndoesADirectoryModeChangeUntilTheDirectoryIsSynced(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/synced/.keep", nil)
+	f.WriteFile("/unsynced/.keep", nil)
+	before, err := f.Lstat("/unsynced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"/synced", "/unsynced"} {
+		if err := f.ChmodDir(d, 0o770|fs.ModeSetgid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.SyncDir("/synced"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	for d, want := range map[string]fs.FileMode{"/synced": 0o770 | fs.ModeSetgid, "/unsynced": before.Mode() &^ fs.ModeDir} {
+		info, err := f.Lstat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode() &^ fs.ModeDir; got != want {
+			t.Errorf("%s mode after crash = %s, want %s", d, got, want)
+		}
+	}
+}

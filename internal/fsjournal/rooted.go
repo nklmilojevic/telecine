@@ -234,14 +234,19 @@ func (r *rootedFS) Mkdir(name string, perm fs.FileMode) error {
 	return r.at(name, func(d Dir, n string) error { return d.Mkdir(n, perm) })
 }
 
+// ChmodDir sets the mode of the directory at name and syncs it, so the mode
+// is durable with the group's later syncs.
 func (r *rootedFS) ChmodDir(name string, mode fs.FileMode) error {
 	return r.at(name, func(d Dir, n string) error {
+		if err := d.ChmodDir(n, mode); err != nil {
+			return err
+		}
 		sub, err := d.OpenDir(n)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = sub.Close() }()
-		return sub.Chmod(mode)
+		return sub.Sync()
 	})
 }
 

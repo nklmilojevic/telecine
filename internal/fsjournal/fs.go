@@ -58,9 +58,10 @@ type Dir interface {
 	Remove(name string) error
 	// RemoveDir removes an empty directory; it never removes anything else.
 	RemoveDir(name string) error
-	// Chmod sets the directory's own permission, setuid, setgid and
-	// sticky bits.
-	Chmod(mode fs.FileMode) error
+	// ChmodDir sets the permission, setuid, setgid and sticky bits of the
+	// directory entry name without opening it, so it needs no access to
+	// the directory itself.
+	ChmodDir(name string, mode fs.FileMode) error
 	Sync() error
 	Close() error
 }

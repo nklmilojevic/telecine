@@ -858,8 +858,8 @@ func (g *Group) validate(ctx context.Context) error {
 			if o.src != "" || o.dst == "" {
 				return fmt.Errorf("%s op needs only a destination", o.kind)
 			}
-			if o.dirMode != nil && o.dirMode.Perm()&0o300 != 0o300 {
-				return fmt.Errorf("directory %q cannot get mode %s: the owner must write and search it", o.dst, *o.dirMode)
+			if o.dirMode != nil && o.dirMode.Perm()&0o700 != 0o700 {
+				return fmt.Errorf("directory %q cannot get mode %s: the owner must read, write and search it", o.dst, *o.dirMode)
 			}
 		case o.kind == KindRemove || o.kind == KindRemoveDir:
 			if o.src == "" || o.dst != "" {

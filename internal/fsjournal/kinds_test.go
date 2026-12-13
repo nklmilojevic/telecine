@@ -4,11 +4,13 @@ import (
 	"context"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -468,15 +470,17 @@ func TestMakeDirGivesItsDirectoryTheRequestedModeWhateverTheUmask(t *testing.T) 
 	assertMissing(t, shared)
 }
 
-func TestMakeDirRefusesAModeTheOwnerCannotWriteAndSearch(t *testing.T) {
-	e := newRealEnv(t)
-	g := e.begin()
-	defer func() { _, _ = g.Close(context.Background()) }()
-	g.MakeDir(e.path("library/ReadOnly"), fsjournal.DirMode(0o555))
-	if err := g.Intend(context.Background()); err == nil || !strings.Contains(err.Error(), "owner must write and search") {
-		t.Fatalf("intend = %v, want a refused mode", err)
+func TestMakeDirRefusesAModeTheOwnerCannotReadWriteAndSearch(t *testing.T) {
+	for _, mode := range []os.FileMode{0o555, 0o300} {
+		e := newRealEnv(t)
+		g := e.begin()
+		g.MakeDir(e.path("library/Restricted"), fsjournal.DirMode(mode))
+		if err := g.Intend(context.Background()); err == nil || !strings.Contains(err.Error(), "owner must read, write and search") {
+			t.Fatalf("intend with mode %s = %v, want a refused mode", mode, err)
+		}
+		_, _ = g.Close(context.Background())
+		assertMissing(t, e.path("library/Restricted"))
 	}
-	assertMissing(t, e.path("library/ReadOnly"))
 }
 
 func TestAdoptedDirectoryRemovalsRemoveOnlyEmptyDirectories(t *testing.T) {
@@ -512,4 +516,73 @@ func TestAdoptedDirectoryRemovalsRemoveOnlyEmptyDirectories(t *testing.T) {
 	}
 	assertMissing(t, empty)
 	assertContent(t, left, "left")
+}
+
+func TestMakeDirModeSurvivesACrashOnceApplied(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	ffs := faultfs.New()
+	ffs.WriteFile("/library/.keep", nil)
+	lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	g, err := fsjournal.New(st, ffs, fsjournal.WithRoots("/library")).Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.MakeDir("/library/Shared", fsjournal.DirMode(0o770|os.ModeSetgid))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ffs.Crash()
+	info, err := ffs.Lstat("/library/Shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := info.Mode()&(os.ModePerm|os.ModeSetgid), 0o770|os.ModeSetgid; got != want {
+		t.Fatalf("mode after crash = %s, want %s", got, want)
+	}
+}
+
+func TestMakeDirGivesItsModeUnderAUmaskThatHidesTheDirectoryFromItsOwner(t *testing.T) {
+	const child = "FSJOURNAL_UMASK_CHILD"
+	if os.Getenv(child) != "1" {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads any directory")
+		}
+		// The umask is process-wide, so the test runs in a process of its own.
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	shared := e.path("library/Shared")
+	syscall.Umask(0o477)
+	g := e.begin()
+	g.MakeDir(shared, fsjournal.DirMode(0o750))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o750 {
+		t.Fatalf("mode = %s, want 0750", got)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
