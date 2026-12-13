@@ -304,3 +304,25 @@ func TestAMoveCopiesWhenTheFilesystemCannotHardLink(t *testing.T) {
 		}
 	})
 }
+
+func TestARetryOfAPreJournalHardLinkImportIsAlreadyImported(t *testing.T) {
+	env := setupTestEnv(t)
+	imp := newTestImporter(env)
+	src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+	first := importOnce(t, imp, env, "dl-1", filepath.Dir(src), importer.TransferModeHardlink)
+	// An import made before the journal left no file_ops receipt.
+	if _, err := env.store.WriterDB().Exec(`DELETE FROM file_ops`); err != nil {
+		t.Fatal(err)
+	}
+	res := importOnce(t, imp, env, "dl-1", filepath.Dir(src), importer.TransferModeHardlink)
+	if !res.AlreadyImported || res.MovieFile.ID != first.MovieFile.ID {
+		t.Fatalf("retry: already=%v file=%d, want the existing file %d", res.AlreadyImported, res.MovieFile.ID, first.MovieFile.ID)
+	}
+	if entries, _ := os.ReadDir(env.recycleDir); len(entries) != 0 {
+		t.Fatalf("the retry recycled a hard link of its own source: %v", entries)
+	}
+	if !sameTestFile(t, src, first.DestinationPath) {
+		t.Fatal("the library file is no longer the download's hard link")
+	}
+}

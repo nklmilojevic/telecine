@@ -311,6 +311,23 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return fail("Scan download failed", err)
 	}
 	primary := candidates[0]
+	// An import made before the journal left no receipt; its hard link in
+	// the catalog still proves it.
+	if mf, ok, err := imp.catalogedHardLinkOf(ctx, movie.ID, primary.Path); err != nil {
+		return fail("Database read failed", err)
+	} else if ok {
+		if err := transitionToImported(td, now); err != nil {
+			return &ImportResult{TrackedDownload: td}, err
+		}
+		return &ImportResult{
+			AlreadyImported: true,
+			Transfer:        TransferResult{ModeUsed: imp.selectTransferMode(req), AlreadyPresent: true},
+			TrackedDownload: td,
+			Kept:            refused(settled.Problems),
+			MovieFile:       mf,
+			DestinationPath: mf.Path,
+		}, nil
+	}
 
 	movieForBuild := movie
 	movieForBuild.Path = movieDir
@@ -556,6 +573,28 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 		return done, mf, nil
 	}
 	return nil, domain.MovieFile{}, nil
+}
+
+// catalogedHardLinkOf returns the movie's catalog entry whose file is the
+// same inode as the download file at path.
+func (imp *Importer) catalogedHardLinkOf(ctx context.Context, movieID int64, path string) (domain.MovieFile, bool, error) {
+	srcInfo, err := os.Lstat(path)
+	if err != nil {
+		return domain.MovieFile{}, false, fmt.Errorf("inspect download file %q: %w", path, err)
+	}
+	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return domain.MovieFile{}, false, err
+	}
+	for _, row := range rows {
+		info, err := os.Lstat(row.Path)
+		if err != nil || !info.Mode().IsRegular() || !os.SameFile(srcInfo, info) {
+			continue
+		}
+		mf, err := movieFileFromSQLC(row)
+		return mf, err == nil, err
+	}
+	return domain.MovieFile{}, false, nil
 }
 
 // currentPrimaryVideo returns the video an import of source would take
