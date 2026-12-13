@@ -386,8 +386,14 @@ func (g *Group) validate(ctx context.Context) error {
 			continue
 		}
 		for _, o := range g.ops {
-			if (o.kind == KindPlace || o.kind == KindRename) && strings.HasPrefix(o.dst, m.src+string(filepath.Separator)) {
-				return fmt.Errorf("%q is inside %q, which the same group moves", o.dst, m.src)
+			// The move would relocate a destination after it is written, or a
+			// file before the group deletes it.
+			path := o.dst
+			if o.kind.destructive() {
+				path = o.src
+			}
+			if o != m && strings.HasPrefix(path, m.src+string(filepath.Separator)) {
+				return fmt.Errorf("%q is inside %q, which the same group moves", path, m.src)
 			}
 		}
 	}

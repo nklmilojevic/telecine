@@ -42,6 +42,35 @@ func TestIntendRejectsAPlacementInsideADirectoryTheGroupMoves(t *testing.T) {
 	}
 }
 
+func TestIntendRejectsAMoveDestinationInsideADirectoryTheGroupMoves(t *testing.T) {
+	e := newFaultEnv(t)
+	e.ffs.WriteFile("/library/C/c.mkv", []byte("c"))
+	e.ffs.WriteFile("/library/A/a.mkv", []byte("a"))
+	g := e.begin()
+	g.MoveDir("/library/C", "/library/A/C")
+	g.MoveDir("/library/A", "/library/B")
+	if err := g.Intend(context.Background()); err == nil {
+		t.Fatal("accepted a directory move into a directory the group moves")
+	}
+	if ops := fileOps(t, e.st); len(ops) != 0 {
+		t.Fatalf("recorded %d ops", len(ops))
+	}
+}
+
+func TestIntendRejectsDeletingAFileInsideADirectoryTheGroupMoves(t *testing.T) {
+	e := newFaultEnv(t)
+	e.ffs.WriteFile("/library/A/old.mkv", []byte("old"))
+	g := e.begin()
+	g.MoveDir("/library/A", "/library/B")
+	g.Remove("/library/A/old.mkv")
+	if err := g.Intend(context.Background()); err == nil {
+		t.Fatal("accepted deleting a file that the group's directory move relocates")
+	}
+	if ops := fileOps(t, e.st); len(ops) != 0 {
+		t.Fatalf("recorded %d ops", len(ops))
+	}
+}
+
 func TestIntendRejectsDeletingAKeeperThroughAnAlias(t *testing.T) {
 	e := newRealEnv(t)
 	old := e.write("library/M/old.mkv", "old")
