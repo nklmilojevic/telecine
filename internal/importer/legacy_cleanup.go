@@ -63,7 +63,20 @@ func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders 
 		roots = append(roots, bin)
 	}
 	j := fsjournal.New(imp.store, fsjournal.OS{}, fsjournal.WithRoots(roots...), fsjournal.WithClock(imp.cfg.Clock))
-	plan := legacyPlan{imp: imp, roots: withResolved(rootFolders), bin: bin, binKnown: binKnown, binErr: binErr}
+	// A bin entry an open group will recycle into is taken before replay
+	// puts the file there, whether that group is from this startup or one
+	// before it.
+	open, err := imp.store.ReadQueries().ListOpenFileOps(ctx)
+	if err != nil {
+		return report, fmt.Errorf("list open file ops: %w", err)
+	}
+	reserved := make(map[string]bool)
+	for _, op := range open {
+		if op.RecycleTo != "" {
+			reserved[op.RecycleTo] = true
+		}
+	}
+	plan := legacyPlan{imp: imp, roots: withResolved(rootFolders), bin: bin, binKnown: binKnown, binErr: binErr, reserved: reserved}
 	for _, row := range rows {
 		keep := func(reason string) {
 			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.Key, Reason: reason})
@@ -93,6 +106,11 @@ func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders 
 		})
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", key, err)
+		}
+		for _, op := range ops {
+			if op.RecycleTo != "" {
+				reserved[op.RecycleTo] = true
+			}
 		}
 		report.Problems = append(report.Problems, r.Problems...)
 	}
@@ -160,6 +178,8 @@ type legacyPlan struct {
 	bin      string
 	binKnown bool
 	binErr   error
+	// reserved holds the bin entries open groups will recycle into.
+	reserved map[string]bool
 }
 
 // movieOps maps a movie's pending cleanup to journal removals, or returns
@@ -265,7 +285,9 @@ func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendi
 				op.Hold, op.RecycleTo, op.RecycleID = legacy.hold, legacy.copy, legacy.copyID
 				break
 			}
-			target, err := p.imp.freeRecycleTarget(target)
+			target, err := p.imp.freeRecycleTarget(target, func(path string) bool {
+				return p.reserved[path] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo == path })
+			})
 			if err != nil {
 				return nil, nil, err.Error()
 			}
@@ -331,15 +353,16 @@ func legacyRecycleBase(root, logical, bin string) string {
 
 // freeRecycleTarget returns target, or when it is taken, target with a
 // timestamp before its extension that fits the name limit, as the old code
-// did. A taken entry is never reused: nothing proves it is this file.
-func (imp *Importer) freeRecycleTarget(target string) (string, error) {
+// did. An entry is taken when it exists or reserved says so. A taken entry
+// is never reused: nothing proves it is this file.
+func (imp *Importer) freeRecycleTarget(target string, reserved func(string) bool) (string, error) {
 	ext := filepath.Ext(target)
 	stamp := imp.cfg.Clock().UTC().UnixNano()
 	candidate := target
 	for i := int64(0); ; i++ {
-		if _, err := os.Lstat(candidate); errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(candidate); errors.Is(err, fs.ErrNotExist) && !reserved(candidate) {
 			return candidate, nil
-		} else if err != nil {
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("inspect recycle bin entry %q: %w", candidate, err)
 		}
 		candidate = suffixedPathForDest(strings.TrimSuffix(target, ext), fmt.Sprintf(".%d%s", stamp+i, ext))

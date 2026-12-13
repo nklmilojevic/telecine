@@ -6,10 +6,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -416,6 +418,91 @@ func TestStartupRecyclesBesideABinEntryWithTheSameBytes(t *testing.T) {
 	key := moviePendingCleanupKey(1)
 	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
 	e.finished(e.startup(e.bin), key, []string{old}, keeper, same)
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
+}
+
+func TestStartupRecyclesLegacyFilesFromTwoRootsWithTheSameBinPathUnderDistinctNames(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	movies4k := filepath.Join(e.dir, "movies4k")
+	keeper4k := e.write("movies4k/Arrival (2016)/Arrival (2016).mkv", "new 4k release")
+	old4k := e.write("movies4k/Arrival (2016)/Arrival (2016) SD.mkv", "old 4k release")
+	q := e.st.WriteQueries()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	m, err := q.CreateMovie(e.ctx, sqlc.CreateMovieParams{
+		TmdbID: 1, Title: "Arrival", Year: 2016, Status: "released", MinimumAvailability: "released",
+		Path: filepath.Dir(keeper4k), RootFolderPath: movies4k, QualityProfileID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.CreateMovieFile(e.ctx, sqlc.CreateMovieFileParams{
+		MovieID: m.ID, RelativePath: filepath.Base(keeper4k), Path: keeper4k, DateAdded: now, QualityJson: "{}", LanguagesJson: "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.save(moviePendingCleanupKey(1), e.action(pendingCleanupKindReplaced, old, keeper))
+	e.save(moviePendingCleanupKey(m.ID), e.action(pendingCleanupKindReplaced, old4k, keeper4k))
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, movies4k}, RecycleBinPath: e.bin})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil || len(r.Problems) != 0 {
+		t.Fatalf("startup = %v, problems %+v", err, r.Problems)
+	}
+	for _, key := range []string{moviePendingCleanupKey(1), moviePendingCleanupKey(m.ID)} {
+		if !e.keyGone(key) {
+			t.Fatalf("converted cleanup left %s", key)
+		}
+	}
+	var got []string
+	for _, p := range []string{old, old4k} {
+		if exists(t, p) {
+			t.Fatalf("%q is still there", p)
+		}
+	}
+	matches, _ := filepath.Glob(filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD*.mkv"))
+	for _, p := range matches {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, string(b))
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"old 4k release", "old release"}) {
+		t.Fatalf("recycled = %q, want both replaced files", got)
+	}
+}
+
+func TestStartupRecyclesBesideABinEntryAnOpenGroupRecyclesInto(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	// A group an earlier run recorded, and never applied, recycles another
+	// root's file of the same relative path into the same bin entry.
+	other := filepath.Join(e.dir, "other")
+	otherKeeper := e.write("other/Arrival (2016)/Arrival (2016).mkv", "other new")
+	e.write("other/Arrival (2016)/Arrival (2016) SD.mkv", "other old")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(other, e.bin))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Retire(filepath.Join(other, "Arrival (2016)", "Arrival (2016) SD.mkv"), otherKeeper, fsjournal.RecycleTo(e.bin))
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper)
 	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
 }
 
