@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -32,6 +33,13 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 	a1 := insert("a", 1, "series", 1)
 	b1 := insert("b", 1, "movie", 1)
 	insert("c", 1, "movie", 2)
+	if _, err := q.InsertFileOp(ctx, sqlc.InsertFileOpParams{
+		GroupID: "b", Seq: 1, MediaType: "movie", MediaID: 1,
+		Kind: "place", Src: "/s", Dst: "/d", SrcIdentity: "{}", DstIdentity: "{}",
+		CreatedAt: "2026-01-01T00:00:00Z",
+	}); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("a repeated seq within group b = %v, want a uniqueness violation", err)
+	}
 
 	n, err := q.CommitFileOpGroup(ctx, "b")
 	if err != nil || n != 2 {
