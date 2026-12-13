@@ -784,11 +784,12 @@ func TestRecoverDoesNotSweepTheLexicalParentOfASymlinkedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := e.path("link") + "/.."
-	_, _ = fsjournal.Recover(context.Background(), e.st, []string{root})
-	if _, err := os.Stat(inBase); err != nil {
-		t.Fatalf("swept the lexical parent of %q: %v", root, err)
+	report, err := fsjournal.Recover(context.Background(), e.st, []string{root})
+	if err != nil || report.TempCleanupErr == nil {
+		t.Fatalf("recover = %v, temp cleanup error %v; want the root refused and reported", err, report.TempCleanupErr)
 	}
-	_ = inReal
+	assertContent(t, inBase, "x")
+	assertContent(t, inReal, "x")
 }
 
 func TestAddingAnOpAfterIntendStopsTheGroup(t *testing.T) {
