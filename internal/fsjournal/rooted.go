@@ -68,7 +68,8 @@ func resolveRoots(paths []string) ([]root, error) {
 
 // resolveParentSteps cleans path, resolving each ".." the way the kernel
 // would: the parent of a real directory is its lexical parent, but a ".."
-// after a symlink, or after something missing, cannot be resolved.
+// after a symlink, after something missing, or out of a directory the
+// service cannot search, cannot be resolved.
 func resolveParentSteps(path string) (string, bool) {
 	if !slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
 		return filepath.Clean(path), true
@@ -80,6 +81,10 @@ func resolveParentSteps(path string) (string, bool) {
 		case "..":
 			info, err := os.Lstat(cur)
 			if err != nil || !info.IsDir() {
+				return path, false
+			}
+			// The kernel must be able to search cur to step out of it.
+			if _, err := os.Stat(cur + string(filepath.Separator) + ".."); err != nil {
 				return path, false
 			}
 			cur = filepath.Dir(cur)

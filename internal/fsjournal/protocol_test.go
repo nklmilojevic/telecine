@@ -1308,3 +1308,24 @@ func TestRecoverReportsARootItCannotUse(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverReportsARootReachedThroughADirectoryItCannotSearch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root searches every directory")
+	}
+	e := newRealEnv(t)
+	e.write("locked/sub/.keep", "")
+	e.write("data/.keep", "")
+	if err := os.Chmod(e.path("locked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.path("locked"), 0o700) })
+	root := e.path("locked") + "/../data"
+	report, err := fsjournal.Recover(context.Background(), e.st, []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TempCleanupErr == nil || !strings.Contains(report.TempCleanupErr.Error(), strconv.Quote(root)) {
+		t.Fatalf("root %q was not reported: %v", root, report.TempCleanupErr)
+	}
+}
