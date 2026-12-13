@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -96,7 +97,10 @@ func TestStartupRemovesTheStagedSourceOfACommittedLegacyCrossDeviceMove(t *testi
 	e.write("tv/Arrival (2016)/extras/trailer.mkv", "trailer")
 	e.write("tv/Arrival (2016)/notes.txt", "changed at the destination")
 	e.addMovie(dest)
-	e.saveMove(legacyMovieMove{MovieID: 1, Mode: "cross_device", OriginalPath: orig, StagingPath: staging, DestPath: dest})
+	rec := legacyMovieMove{MovieID: 1, Mode: "cross_device", OriginalPath: orig, StagingPath: staging, DestPath: dest, HasSourceIdentity: true, HasDestIdentity: true}
+	rec.SourceDev, rec.SourceIno = e.dirID(staging)
+	rec.DestDev, rec.DestIno = e.dirID(dest)
+	e.saveMove(rec)
 
 	r := e.startup("")
 	if len(r.Problems) != 2 {
@@ -151,4 +155,224 @@ func TestStartupKeepsALegacyMoveRecordItCannotRead(t *testing.T) {
 	if e.keyGone(legacyMoveKey) {
 		t.Fatal("an unreadable record was dropped")
 	}
+}
+
+// crossDeviceMove records an uncommitted cross-device move of Arrival from
+// movies to tv, staged beside both folders, with every identity recorded.
+func (e *legacyEnv) crossDeviceMove(committed bool) (orig, staging, destStaging, dest string) {
+	e.t.Helper()
+	orig = filepath.Join(e.movies, "Arrival (2016)")
+	staging = filepath.Join(e.movies, ".telecine-moving-1")
+	dest = filepath.Join(e.tv, "Arrival (2016)")
+	destStaging = filepath.Join(e.tv, ".telecine-dest-1")
+	e.write("movies/.telecine-moving-1/Arrival.mkv", "video")
+	rec := legacyMovieMove{MovieID: 1, Mode: "cross_device", OriginalPath: orig, StagingPath: staging, DestStagingPath: destStaging, DestPath: dest}
+	rec.SourceDev, rec.SourceIno = e.dirID(staging)
+	rec.HasSourceIdentity = true
+	if committed {
+		e.write("tv/Arrival (2016)/Arrival.mkv", "video")
+		rec.DestDev, rec.DestIno = e.dirID(dest)
+		rec.DestStageDev, rec.DestStageIno = rec.DestDev, rec.DestIno
+		rec.HasDestIdentity, rec.HasDestStageIdentity = true, true
+		e.addMovie(dest)
+	} else {
+		e.write("tv/.telecine-dest-1/Arrival.mkv", "video")
+		rec.DestStageDev, rec.DestStageIno = e.dirID(destStaging)
+		rec.HasDestStageIdentity = true
+		e.addMovie(orig)
+	}
+	e.saveMove(rec)
+	return orig, staging, destStaging, dest
+}
+
+func TestStartupReplaysAnInterruptedRestoreBeforeReadingItsLegacyMove(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig, staging, destStaging, _ := e.crossDeviceMove(false)
+	// An earlier startup renamed the staged folder back and stopped before
+	// its group committed.
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.movies, e.tv)).Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.MoveDir(staging, orig)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+
+	if r := e.startup(""); len(r.Problems) != 0 {
+		t.Fatalf("problems = %+v", r.Problems)
+	}
+	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
+	if exists(t, staging) || exists(t, destStaging) || !e.keyGone(legacyMoveKey) {
+		t.Fatalf("staging left = %v, destination staging left = %v, record gone = %v", exists(t, staging), exists(t, destStaging), e.keyGone(legacyMoveKey))
+	}
+}
+
+func TestStartupUndoesALegacyDirectMoveUnderASymlinkedRoot(t *testing.T) {
+	e := newLegacyEnv(t)
+	real := filepath.Join(e.dir, "movies-real")
+	if err := os.Rename(e.movies, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, e.movies); err != nil {
+		t.Fatal(err)
+	}
+	orig, dest := filepath.Join(real, "Arrival (2016)"), filepath.Join(real, "Arrival")
+	e.write("movies-real/Arrival/Arrival.mkv", "video")
+	e.addMovie(filepath.Join(e.movies, "Arrival (2016)"))
+	dev, ino := e.dirID(dest)
+	e.saveMove(legacyMovieMove{MovieID: 1, Mode: "direct_rename", OriginalPath: orig, DestPath: dest, DestDev: dev, DestIno: ino, HasDestIdentity: true})
+
+	if r := e.startup(""); len(r.Problems) != 0 {
+		t.Fatalf("problems = %+v", r.Problems)
+	}
+	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
+	if exists(t, dest) || !e.keyGone(legacyMoveKey) {
+		t.Fatalf("dest left = %v, record gone = %v", exists(t, dest), e.keyGone(legacyMoveKey))
+	}
+}
+
+func TestStartupReportsACommittedLegacyDirectMoveWhoseFolderIsNotTheRecordedOne(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig, dest := filepath.Join(e.movies, "Arrival (2016)"), filepath.Join(e.movies, "Arrival")
+	e.write("movies/Arrival/Arrival.mkv", "video")
+	e.addMovie(dest)
+	e.saveMove(legacyMovieMove{MovieID: 1, Mode: "direct_rename", OriginalPath: orig, DestPath: dest, DestDev: 1, DestIno: 1, HasDestIdentity: true})
+
+	if r := e.startup(""); len(r.Problems) != 1 {
+		t.Fatalf("problems = %+v; want the unverified folder reported", r.Problems)
+	}
+	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
+}
+
+func TestStartupRestoresTheSpellingOfACaseOnlyLegacyDirectMove(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig, dest := filepath.Join(e.movies, "Arrival (2016)"), filepath.Join(e.movies, "ARRIVAL (2016)")
+	e.write("movies/ARRIVAL (2016)/Arrival.mkv", "video")
+	if !exists(t, orig) {
+		t.Skip("needs a case-insensitive filesystem")
+	}
+	e.addMovie(orig)
+	dev, ino := e.dirID(dest)
+	e.saveMove(legacyMovieMove{MovieID: 1, Mode: "direct_rename", OriginalPath: orig, DestPath: dest, DestDev: dev, DestIno: ino, HasDestIdentity: true})
+
+	if r := e.startup(""); len(r.Problems) != 0 {
+		t.Fatalf("problems = %+v", r.Problems)
+	}
+	entries, err := os.ReadDir(e.movies)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "Arrival (2016)" || !e.keyGone(legacyMoveKey) {
+		t.Fatalf("movies = %v, %v; record gone = %v", entries, err, e.keyGone(legacyMoveKey))
+	}
+}
+
+func TestStartupReportsAnOccupiedOriginalBlockingALegacyDirectUndo(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig, dest := filepath.Join(e.movies, "Arrival (2016)"), filepath.Join(e.movies, "Arrival")
+	e.write("movies/Arrival/Arrival.mkv", "video")
+	e.write("movies/Arrival (2016)/other.mkv", "other")
+	e.addMovie(orig)
+	dev, ino := e.dirID(dest)
+	e.saveMove(legacyMovieMove{MovieID: 1, Mode: "direct_rename", OriginalPath: orig, DestPath: dest, DestDev: dev, DestIno: ino, HasDestIdentity: true})
+
+	if r := e.startup(""); len(r.Problems) != 1 {
+		t.Fatalf("problems = %+v; want the stranded folder reported", r.Problems)
+	}
+	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
+	assertFile(t, filepath.Join(orig, "other.mkv"), "other")
+}
+
+func TestStartupKeepsTheStagedSourceWhenACommittedDestinationIsNotTheRecordedOne(t *testing.T) {
+	e := newLegacyEnv(t)
+	_, staging, _, dest := e.crossDeviceMove(true)
+	if err := os.RemoveAll(dest); err != nil {
+		t.Fatal(err)
+	}
+	e.write("tv/Arrival (2016)/Arrival.mkv", "video")
+
+	if r := e.startup(""); len(r.Problems) == 0 {
+		t.Fatal("a replaced destination was trusted without a problem")
+	}
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
+}
+
+func TestStartupKeepsAStagedFolderThatIsNotTheRecordedOne(t *testing.T) {
+	e := newLegacyEnv(t)
+	_, staging, _, _ := e.crossDeviceMove(true)
+	if err := os.RemoveAll(staging); err != nil {
+		t.Fatal(err)
+	}
+	e.write("movies/.telecine-moving-1/Arrival.mkv", "video")
+
+	if r := e.startup(""); len(r.Problems) == 0 {
+		t.Fatal("a reused staging name was cleaned up without a problem")
+	}
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
+}
+
+func TestStartupKeepsCopiesWhenTheRestoredFolderIsNotTheRecordedOne(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig, staging, destStaging, _ := e.crossDeviceMove(false)
+	if err := os.RemoveAll(staging); err != nil {
+		t.Fatal(err)
+	}
+	e.write("movies/Arrival (2016)/Arrival.mkv", "video")
+
+	if r := e.startup(""); len(r.Problems) == 0 {
+		t.Fatal("copies were removed in favour of an unrecorded folder without a problem")
+	}
+	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
+	assertFile(t, filepath.Join(destStaging, "Arrival.mkv"), "video")
+}
+
+func TestStartupReportsLegacyCopiesItCannotVerify(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig := filepath.Join(e.movies, "Arrival (2016)")
+	staging := filepath.Join(e.movies, ".telecine-moving-1")
+	destStaging := filepath.Join(e.tv, ".telecine-dest-1")
+	dest := filepath.Join(e.tv, "Arrival (2016)")
+	e.write("movies/.telecine-moving-1/Arrival.mkv", "video")
+	e.write("tv/.telecine-dest-1/Arrival.mkv", "video")
+	e.write("tv/Arrival (2016)/Arrival.mkv", "video")
+	e.addMovie(orig)
+	rec := legacyMovieMove{MovieID: 1, Mode: "cross_device", OriginalPath: orig, StagingPath: staging, DestStagingPath: destStaging, DestPath: dest,
+		DestDev: 1, DestIno: 1, HasDestIdentity: true}
+	rec.SourceDev, rec.SourceIno = e.dirID(staging)
+	rec.HasSourceIdentity = true
+	e.saveMove(rec)
+
+	if r := e.startup(""); len(r.Problems) != 2 {
+		t.Fatalf("problems = %+v; want the unrecorded staging copy and the mismatched destination reported", r.Problems)
+	}
+	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
+	assertFile(t, filepath.Join(destStaging, "Arrival.mkv"), "video")
+	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
+}
+
+func TestStartupKeepsAStagedTreeItCannotRemoveFrom(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	e := newLegacyEnv(t)
+	_, staging, _, _ := e.crossDeviceMove(true)
+	e.write("movies/.telecine-moving-1/extras/trailer.mkv", "trailer")
+	e.write("tv/Arrival (2016)/extras/trailer.mkv", "trailer")
+	extras := filepath.Join(staging, "extras")
+	if err := os.Chmod(extras, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(extras, 0o755) })
+
+	if r := e.startup(""); len(r.Problems) == 0 {
+		t.Fatal("cleanup of a read-only tree was adopted without a problem")
+	}
+	e.startup("")
+	assertFile(t, filepath.Join(extras, "trailer.mkv"), "trailer")
 }
