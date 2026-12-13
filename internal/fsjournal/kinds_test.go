@@ -125,6 +125,11 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 		dl  = "/downloads/movie.mkv"
 		lib = "/library/Movie/Movie.mkv"
 		old = "/library/Movie/Movie SD.mkv"
+		// tmp is where a copy is staged. A copy reads its source while
+		// copying and its staged temp once more after recording it, so a
+		// change made while it was recorded is not published; the keeper is
+		// read at Finish when it is not the removed file's inode.
+		tmp = lib + fsjournal.TempFileSuffix
 	)
 	content := strings.Repeat("x", 4096)
 	for _, tc := range []struct {
@@ -140,7 +145,7 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 				g.Place(dl, lib, fsjournal.PlaceLink)
 				g.RemoveSource(dl, lib)
 			},
-			reads: map[string]int64{dl: 0, lib: 0},
+			reads: map[string]int64{dl: 0, lib: 0, tmp: 0},
 		},
 		{
 			name:   "cross-device move",
@@ -149,7 +154,7 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 				g.Place(dl, lib, fsjournal.PlaceLink)
 				g.RemoveSource(dl, lib)
 			},
-			reads: map[string]int64{dl: 1, lib: 1},
+			reads: map[string]int64{dl: 1, lib: 1, tmp: 1},
 		},
 		{
 			name: "hardlink upgrade",
@@ -157,7 +162,7 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 				g.Place(dl, lib, fsjournal.PlaceLink)
 				g.Retire(old, lib)
 			},
-			reads: map[string]int64{dl: 1, lib: 1, old: 0},
+			reads: map[string]int64{dl: 1, lib: 1, old: 0, tmp: 0},
 		},
 		{
 			name: "copy upgrade",
@@ -165,7 +170,7 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 				g.Place(dl, lib, fsjournal.PlaceCopy)
 				g.Retire(old, lib)
 			},
-			reads: map[string]int64{dl: 1, lib: 1, old: 0},
+			reads: map[string]int64{dl: 1, lib: 1, old: 0, tmp: 1},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
