@@ -13,7 +13,9 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -87,5 +89,78 @@ func TestFailedTVDownloadWithUninstalledLegacySubtitleStaysInClient(t *testing.T
 	}
 	if _, err := os.Stat(source); err != nil {
 		t.Fatalf("legacy subtitle source: %v", err)
+	}
+}
+
+// A subtitle replaced in the download while the journal moves it is kept
+// there, and the download that holds it stays in the client, on that poll
+// and every later one.
+func TestTVMoveKeepsADownloadWhoseReplacedSubtitleTheJournalRefusedToRemove(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openTestStore(t, tmp)
+	_, series, episodes := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	client := seedMockDownloadClientRow(t, st, "qbit")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, client.ID); err != nil {
+		t.Fatal(err)
+	}
+	const title = "Severance.S01E01.1080p.WEB-DL"
+	seedTVGrab(t, st, series.ID, client.ID, "TV-REFUSED", title, episodes[0].ID)
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	relDir := filepath.Join(dlDir, title)
+	seedFakeVideoFile(t, filepath.Join(relDir, title+".mkv"), "episode", now.Add(-time.Minute))
+	seedFakeVideoFile(t, filepath.Join(relDir, title+".en.srt"), "english", now.Add(-time.Minute))
+	resolved, err := filepath.EvalSymlinks(relDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subSrc := filepath.Join(resolved, title+".en.srt")
+	replaced := false
+	cfg := importer.DefaultConfig()
+	cfg.ReadinessAge, cfg.SampleMinDuration = 5*time.Second, time.Second
+	cfg.Clock = func() time.Time { return now }
+	cfg.FS = hookfs.CrossDevice(resolved, func(op, from, _ string) error {
+		if op == "rename" && from == subSrc && !replaced {
+			replaced = true
+			return os.WriteFile(subSrc, []byte("someone else's subtitle"), 0o644)
+		}
+		return nil
+	})
+
+	addedAt := now.Add(-time.Hour)
+	dlClient := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: client.ID, Name: client.Name, Enabled: true, RemoveCompletedDownloads: true}}
+	dlClient.setItems(download.DownloadItem{
+		DownloadID: "TV-REFUSED", Title: title, OutputPath: relDir, Category: "tv", Protocol: domain.ProtocolUsenet,
+		Status: download.ItemStatusCompleted, CanMoveFiles: true, CanBeRemoved: true, AddedAt: &addedAt,
+	})
+	for poll := range 2 {
+		svc, err := scheduler.NewService(scheduler.ServiceConfig{
+			Store:                 st,
+			DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return dlClient, nil },
+			Prober:                &stubSchedulerProber{},
+			Importer:              importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg),
+			AllowedDownloadDirs:   []string{dlDir},
+			RootFolders:           []string{tvRoot},
+			ReadinessAge:          5 * time.Second,
+			SampleMinDuration:     time.Second,
+			Clock:                 func() time.Time { return now },
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+			t.Logf("poll %d: %v", poll, err)
+		}
+		if !replaced {
+			t.Fatal("the subtitle was never moved")
+		}
+		if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("poll %d removed the download holding the kept subtitle: %v", poll, removed)
+		}
+		if got, err := os.ReadFile(subSrc); err != nil || string(got) != "someone else's subtitle" {
+			t.Fatalf("poll %d: kept subtitle = %q, %v", poll, got, err)
+		}
 	}
 }

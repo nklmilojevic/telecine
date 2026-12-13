@@ -209,6 +209,14 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 			return fmt.Errorf("%w: grabbed episode %d has no import receipt", ErrEpisodeDownloadUnproven, id)
 		}
 	}
+	if open, err := fsjournal.HasOpenOps(ctx, q, fsjournal.Series(key.SeriesID)); err != nil {
+		return fmt.Errorf("check unfinished file operations: %w", err)
+	} else if open {
+		return errors.New("file operations of this series are unfinished")
+	}
+	if err := keptInDownload(ctx, q, key.SeriesID, plan.SourceRoot); err != nil {
+		return err
+	}
 	if pending, err := LegacySubtitleTransfersPending(ctx, imp.store, key.ClientID, key.DownloadID); err != nil {
 		return err
 	} else if pending {
@@ -223,6 +231,30 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 		sameClient := action.DownloadClientID == nil || *action.DownloadClientID == key.ClientID
 		if sameClient && strings.EqualFold(strings.TrimSpace(action.DownloadID), strings.TrimSpace(key.DownloadID)) {
 			return fmt.Errorf("cleanup for %q is still pending", action.Path)
+		}
+	}
+	return nil
+}
+
+// keptInDownload fails while root still holds a file whose removal the
+// journal refused for the series: the file there is not what the import
+// placed, so deleting the download would lose it.
+func keptInDownload(ctx context.Context, q *sqlc.Queries, seriesID int64, root string) error {
+	refused, err := fsjournal.RefusedSourceRemovals(ctx, q, fsjournal.Series(seriesID))
+	if err != nil {
+		return fmt.Errorf("list refused source removals: %w", err)
+	}
+	root = filepath.Clean(root)
+	for _, r := range refused {
+		for _, p := range []string{r.Src, r.Hold} {
+			if p == "" || (p != root && !isWithinDir(root, p)) {
+				continue
+			}
+			if _, err := os.Lstat(p); err == nil {
+				return fmt.Errorf("%q was kept in the download because it was not proven to be the imported file", p)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
 		}
 	}
 	return nil

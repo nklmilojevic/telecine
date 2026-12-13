@@ -1374,6 +1374,40 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	if err := os.Chtimes(ep3File.Path, modTime, modTime); err != nil {
 		t.Fatal(err)
 	}
+
+	// An unfinished group of the series may still need the download's files.
+	j := fsjournal.New(env.store, fsjournal.OS{}, fsjournal.WithRoots(env.series.Path))
+	lock, err := fsjournal.LockMedia(ctx, env.store, fsjournal.Series(env.series.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.MakeDir(filepath.Join(env.series.Path, "Extras"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	before := removals
+	if err := removeWith(source); err == nil || removals != before {
+		t.Fatalf("removal with an unfinished group: err = %v, removals = %d", err, removals-before)
+	}
+	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); err == nil {
+		t.Fatal("completion accepted with an unfinished group")
+	}
+	lock, err = fsjournal.LockMedia(ctx, env.store, fsjournal.Series(env.series.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.Settle(ctx, lock); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := removeWith(source); err != nil || removals != before+1 {
+		t.Fatalf("removal after the group settled: err = %v, removals = %d", err, removals-before)
+	}
 }
 
 func TestMergeSeriesPreservesDBSeasonFolderAndUseSceneNumbering(t *testing.T) {
