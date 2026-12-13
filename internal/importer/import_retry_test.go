@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -672,19 +671,32 @@ func generateLargeShortVideo(t *testing.T, outPath string, mtime time.Time) {
 	}
 }
 
-func TestAMoveTakesTheDownloadsRejectedSamplesWithItsFeature(t *testing.T) {
-	for _, failRemoval := range []bool{false, true} {
-		t.Run(fmt.Sprintf("source removal fails after commit=%v", failRemoval), func(t *testing.T) {
+// The sample filter only decides what is not imported; it proves nothing
+// is disposable. A move leaves a rejected video where it is, and a retry,
+// even from a client that reports no job generation, recognises the moved
+// import while that video is still the one the move left.
+func TestAMoveLeavesARejectedVideoAndItsRetryRecognisesTheImport(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failRemoval bool
+		replaced    bool
+	}{
+		{name: "the move finished"},
+		{name: "removing the source failed after commit", failRemoval: true},
+		{name: "the left video was replaced", replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			env := setupTestEnv(t)
 			dir := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
 			feature := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
-			sample := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv")
+			bonus := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.Featurette.mkv")
 			generateTestVideo(t, feature, 3, env.now.Add(-time.Minute))
-			generateLargeShortVideo(t, sample, env.now.Add(-time.Minute))
+			generateLargeShortVideo(t, bonus, env.now.Add(-time.Minute))
+			bonusBytes := readFile(t, bonus)
 			failed := false
 			first := newTestImporter(env, func(cfg *importer.Config) {
 				cfg.FS = hookfs.New(func(op, from, to string) error {
-					if failRemoval && !failed && op == "rename" && filepath.Base(from) == filepath.Base(feature) && fsjournal.IsHoldDir(filepath.Base(filepath.Dir(to))) {
+					if tc.failRemoval && !failed && op == "rename" && filepath.Base(from) == filepath.Base(feature) && fsjournal.IsHoldDir(filepath.Base(filepath.Dir(to))) {
 						failed = true
 						return syscall.EIO
 					}
@@ -696,19 +708,33 @@ func TestAMoveTakesTheDownloadsRejectedSamplesWithItsFeature(t *testing.T) {
 				Protocol: domain.ProtocolUsenet, TransferMode: importer.TransferModeMove,
 			}
 			res, err := first.ImportDownload(context.Background(), req)
-			if failRemoval != (err != nil) || res == nil || res.MovieFile.ID == 0 {
+			if tc.failRemoval != (err != nil) || res == nil || res.MovieFile.ID == 0 {
 				t.Fatalf("import = %+v, %v", res, err)
 			}
-			// A client that reports no job generation, such as a blackhole,
-			// retries with nothing but the directory.
+			if !bytes.Equal(readFile(t, bonus), bonusBytes) {
+				t.Fatal("the move changed the rejected video")
+			}
+			if tc.replaced {
+				if err := os.Remove(bonus); err != nil {
+					t.Fatal(err)
+				}
+				generateLargeShortVideo(t, bonus, env.now.Add(-time.Minute))
+			}
 			retry, err := newTestImporter(env).ImportDownload(context.Background(), req)
+			if tc.replaced {
+				if (retry != nil && retry.AlreadyImported) || !errors.Is(err, importer.ErrSampleOnly) {
+					t.Fatalf("retry = %+v, %v; want blocked as sample only", retry, err)
+				}
+				return
+			}
 			if err != nil || retry == nil || !retry.AlreadyImported || retry.MovieFile.ID != res.MovieFile.ID {
 				t.Fatalf("retry = %+v, %v; want the imported file", retry, err)
 			}
-			for _, p := range []string{feature, sample} {
-				if _, err := os.Lstat(p); !os.IsNotExist(err) {
-					t.Fatalf("%q is still in the download: %v", p, err)
-				}
+			if _, err := os.Lstat(feature); !os.IsNotExist(err) {
+				t.Fatalf("the moved feature is still in the download: %v", err)
+			}
+			if !bytes.Equal(readFile(t, bonus), bonusBytes) {
+				t.Fatal("the retry changed the rejected video")
 			}
 		})
 	}

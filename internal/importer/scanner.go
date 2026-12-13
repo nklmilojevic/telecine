@@ -123,7 +123,8 @@ func ScanDownloadCandidates(
 	return scanRes.Videos, err
 }
 
-// scanDownload is ScanDownloadCandidates with the samples it rejected.
+// scanDownload is ScanDownloadCandidates with the samples it rejected,
+// which it also returns with ErrSampleOnly.
 func scanDownload(
 	ctx context.Context,
 	prober mediainfo.Prober,
@@ -136,7 +137,8 @@ func scanDownload(
 ) (DownloadScanResult, error) {
 	scanRes, err := scanDownloadMedia(ctx, prober, allowedBaseDir, resolvedSource, movieRuntimeMinutes, readinessAge, sampleMinDuration, now)
 	if err != nil {
-		return DownloadScanResult{}, err
+		// A scan that found only samples still names them.
+		return scanRes, err
 	}
 	sort.SliceStable(scanRes.Videos, func(i, j int) bool {
 		if scanRes.Videos[i].Size != scanRes.Videos[j].Size {

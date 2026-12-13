@@ -45,6 +45,12 @@ ORDER BY group_id, seq;
 SELECT COUNT(*) FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied');
 
+-- name: InsertFileOpLeftover :exec
+INSERT INTO file_op_leftovers (group_id, path, identity) VALUES (?, ?, ?);
+
+-- name: ListFileOpLeftovers :many
+SELECT * FROM file_op_leftovers WHERE group_id = ? ORDER BY path;
+
 -- name: ListRefusedSourceRemovalsForMedia :many
 -- Source removals recovery refused in groups that committed or were adopted;
 -- a group that rolled back aborted its placements too.

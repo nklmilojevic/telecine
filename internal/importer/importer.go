@@ -451,14 +451,12 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	}
 	if mode == TransferModeMove {
 		g.RemoveSource(primary.Path, destPath)
-		// The samples the scan rejected go with the feature, as Radarr
-		// removes them after a move. The download is then left with no
-		// video of this job, so a retry finds the move's receipt, and a
-		// video that appears later belongs to another job.
+		// The videos the scan rejected stay: rejecting a video proves
+		// nothing about whether it may go. The group records them as it
+		// leaves them, so a retry can tell what is left of this job from a
+		// video that arrived since.
 		for _, s := range scan.SkippedSamples {
-			if isWithinDir(resolvedSource, s.Path) {
-				g.Remove(s.Path)
-			}
+			g.Leave(s.Path)
 		}
 	}
 
@@ -640,10 +638,11 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // importedFrom returns the committed placement the download at source
 // already went through, and the catalog entry that still holds its file. The
 // download's current primary video must be the file that placement took, as
-// it is now; with no video left, a placement whose group removed the source
-// counts, but not with only rejected samples left. The placed file must still be in the catalog, at its own path or
-// renamed, or have been replaced by a committed successor that is; otherwise
-// the download is imported again.
+// it is now. With no video left, a placement whose group removed the source
+// counts; with only rejected videos left, it counts only when they are files
+// that group left, unchanged. The placed file must still be in the catalog,
+// at its own path or renamed, or have been replaced by a committed successor
+// that is; otherwise the download is imported again.
 func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
 	movieID := movie.ID
 	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
@@ -654,7 +653,7 @@ func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downl
 		return nil, domain.MovieFile{}, nil
 	}
 	source = filepath.Clean(source)
-	primary, primaryInfo, settled, err := imp.currentPrimaryVideo(ctx, movie, downloadDir, source, now)
+	primary, primaryInfo, left, settled, err := imp.currentPrimaryVideo(ctx, movie, downloadDir, source, now)
 	if err != nil || !settled {
 		return nil, domain.MovieFile{}, err
 	}
@@ -674,6 +673,12 @@ func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downl
 			continue
 		}
 		if !p.Removed || (p.Src != source && !isWithinDir(source, p.Src)) {
+			continue
+		}
+		if ok, err := leftByGroup(ctx, p, left); err != nil || !ok {
+			if err != nil {
+				return nil, domain.MovieFile{}, err
+			}
 			continue
 		}
 		switch _, err := os.Lstat(p.Src); {
@@ -750,24 +755,56 @@ func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path st
 
 // currentPrimaryVideo returns the video an import of source would take
 // first, chosen as the import chooses it, or "" when source holds no video
-// at all. settled is false while a video is still being written, and when
-// only rejected samples are left: a move takes its own samples, so those are
-// another job's and no receipt answers for them.
-func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, settled bool, err error) {
-	candidates, err := ScanDownloadCandidates(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
+// at all. With only rejected videos left, left names them. settled is false
+// while a video is still being written.
+func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, left []string, settled bool, err error) {
+	scan, err := scanDownload(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
 	switch {
 	case errors.Is(err, ErrNoVideoFiles), errors.Is(err, ErrSourceNotFound):
-		return "", nil, true, nil
-	case errors.Is(err, ErrDownloadNotReady), errors.Is(err, ErrSampleOnly):
-		return "", nil, false, nil
+		return "", nil, nil, true, nil
+	case errors.Is(err, ErrSampleOnly):
+		for _, s := range scan.SkippedSamples {
+			left = append(left, s.Path)
+		}
+		return "", nil, left, true, nil
+	case errors.Is(err, ErrDownloadNotReady):
+		return "", nil, nil, false, nil
 	case err != nil:
-		return "", nil, false, fmt.Errorf("scan download %q: %w", source, err)
+		return "", nil, nil, false, fmt.Errorf("scan download %q: %w", source, err)
 	}
-	info, err = os.Lstat(candidates[0].Path)
+	primary := scan.Videos[0].Path
+	info, err = os.Lstat(primary)
 	if err != nil {
-		return "", nil, false, fmt.Errorf("inspect download file %q: %w", candidates[0].Path, err)
+		return "", nil, nil, false, fmt.Errorf("inspect download file %q: %w", primary, err)
 	}
-	return candidates[0].Path, info, true, nil
+	return primary, info, nil, true, nil
+}
+
+// leftByGroup reports whether every path in left is a file the group of p
+// recorded as left, still as it was then: the same file, holding the same
+// bytes. A video that arrived since, or was rewritten, belongs to no receipt.
+func leftByGroup(ctx context.Context, p fsjournal.ImportedSource, left []string) (bool, error) {
+	for _, path := range left {
+		i := slices.IndexFunc(p.Left, func(l fsjournal.LeftFile) bool { return l.Path == filepath.Clean(path) })
+		if i < 0 {
+			return false, nil
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return false, fmt.Errorf("inspect left file %q: %w", path, err)
+		}
+		if !p.Left[i].ID.Describes(info) {
+			return false, nil
+		}
+		ok, err := p.Left[i].ID.HoldsContent(ctx, path, info)
+		if err != nil {
+			return false, fmt.Errorf("verify left file %q: %w", path, err)
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (imp *Importer) fsys() fsjournal.FS {

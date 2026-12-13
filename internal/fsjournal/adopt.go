@@ -193,6 +193,14 @@ type ImportedSource struct {
 	// placed file in favour of, oldest first: an upgrade's new file, then
 	// the file that replaced that one, and so on.
 	Successors []Identity
+	// Left are the files the group recorded as left where they were.
+	Left []LeftFile
+}
+
+// LeftFile is a file a group left where it was, as it was at Intend.
+type LeftFile struct {
+	Path string
+	ID   Identity
 }
 
 // ImportedSources lists the sources committed groups of media placed, oldest
@@ -223,6 +231,17 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
 		}
 		src := ImportedSource{Src: row.Src, Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: removed[[2]string{row.GroupID, row.Src}]}
+		left, err := q.ListFileOpLeftovers(ctx, row.GroupID)
+		if err != nil {
+			return nil, fmt.Errorf("list files group %s left: %w", row.GroupID, err)
+		}
+		for _, l := range left {
+			id, err := decodeIdentity(l.Identity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("file %q group %s left", l.Path, row.GroupID), err)
+			}
+			src.Left = append(src.Left, LeftFile{Path: l.Path, ID: id})
+		}
 		// Follow the placed file through every later retire that finished,
 		// by identity: a rename in between keeps the inode, size and mtime
 		// but not the path, and another file may have taken the path since.

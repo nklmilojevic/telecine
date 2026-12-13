@@ -138,11 +138,13 @@ func TestAReusedUsenetJobHoldingOnlyARejectedVideoIsNeverRemovedFromItsClient(t 
 	if _, err := os.Lstat(reused); err != nil {
 		t.Fatalf("the second job's video: %v", err)
 	}
-	// The retry did run: the moved job's own files are gone.
-	for _, name := range []string{"Arrival.2016.1080p.WEB-DL.x264-GRP.mkv", "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv"} {
-		if _, err := os.Lstat(filepath.Join(j.dir, name)); !os.IsNotExist(err) {
-			t.Fatalf("%s is still in the download: %v", name, err)
-		}
+	// The retry did run: the moved feature is gone, and the sample the move
+	// left is still there.
+	if _, err := os.Lstat(filepath.Join(j.dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")); !os.IsNotExist(err) {
+		t.Fatalf("the moved feature is still in the download: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(j.dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv")); err != nil {
+		t.Fatalf("the sample the move left: %v", err)
 	}
 }
 
