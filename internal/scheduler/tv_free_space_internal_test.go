@@ -10,10 +10,10 @@ import (
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
-// A move that replaces a subtitle copies it when the source cannot take
-// another link, so the free-space check charges its bytes even on one
-// filesystem.
-func TestTVFreeSpaceChargesASubtitleMoveThatReplacesOneOnTheSameFilesystem(t *testing.T) {
+// A subtitle linked or moved into the library is copied when its source
+// cannot take another link, so the free-space check charges its bytes even
+// on one filesystem, whether or not it replaces a subtitle.
+func TestTVFreeSpaceChargesASubtitleLinkedOrMovedOnTheSameFilesystem(t *testing.T) {
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -47,20 +47,28 @@ func TestTVFreeSpaceChargesASubtitleMoveThatReplacesOneOnTheSameFilesystem(t *te
 		EpisodeFile: domain.EpisodeFile{Size: 1024},
 		Sidecars:    []importer.EpisodeSidecarIntent{{Source: subSrc, Destination: subDest, Mode: importer.TransferModeMove}},
 	}}
-	check := func() error {
-		return svc.validateTVImportFreeSpace(series, series.Path, tvMediaManagementSettings{}, importer.TransferModeMove, domain.ProtocolUsenet, true, cands)
-	}
-	if err := check(); err != nil {
-		t.Fatalf("a new subtitle moved on one filesystem needs no space: %v", err)
-	}
-	if err := os.WriteFile(subDest, []byte("old subtitle"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := check(); !errors.Is(err, ErrInsufficientDiskSpace) {
-		t.Fatalf("replacing subtitle with too little space for its copy: %v", err)
-	}
-	available = 6 << 20
-	if err := check(); err != nil {
-		t.Fatalf("replacing subtitle with room for its copy: %v", err)
+	for _, mode := range []importer.TransferMode{importer.TransferModeMove, importer.TransferModeHardlink} {
+		cands[0].Sidecars[0].Mode = mode
+		check := func() error {
+			return svc.validateTVImportFreeSpace(series, series.Path, tvMediaManagementSettings{}, mode, domain.ProtocolUsenet, mode == importer.TransferModeMove, cands)
+		}
+		for _, replaces := range []bool{false, true} {
+			if err := os.Remove(subDest); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if replaces {
+				if err := os.WriteFile(subDest, []byte("old subtitle"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			available = 4 << 20
+			if err := check(); !errors.Is(err, ErrInsufficientDiskSpace) {
+				t.Fatalf("%s, replacing=%v, too little space for the subtitle's copy: %v", mode, replaces, err)
+			}
+			available = 6 << 20
+			if err := check(); err != nil {
+				t.Fatalf("%s, replacing=%v, room for the subtitle's copy: %v", mode, replaces, err)
+			}
+		}
 	}
 }
