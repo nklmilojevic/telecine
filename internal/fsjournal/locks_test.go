@@ -112,6 +112,13 @@ func (d blockingLinkDir) Link(oldName string, newDir Dir, newName string) error 
 	return d.Dir.Link(oldName, newDir, newName)
 }
 
+func (d blockingLinkDir) RenameNoReplace(oldName string, newDir Dir, newName string) error {
+	if w, ok := newDir.(blockingLinkDir); ok {
+		newDir = w.Dir
+	}
+	return d.Dir.RenameNoReplace(oldName, newDir, newName)
+}
+
 func TestUnlockWaitsForAnAdmittedStep(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

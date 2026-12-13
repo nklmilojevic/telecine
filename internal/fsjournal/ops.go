@@ -126,14 +126,52 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			}
 			return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 		}
-		if err := fsys.Mkdir(o.dst, 0o750); err != nil {
+		// The directory is made under a name of this op's own and recorded
+		// before it is published, so a rollback only ever removes a
+		// directory it can prove the group made.
+		stage := opTempPath(o.dst, o.id)
+		info, staged, err := exists(fsys, stage)
+		if err != nil {
+			return Identity{}, err
+		}
+		if !staged {
+			if err := fsys.Mkdir(stage, 0o750); err != nil {
+				return Identity{}, err
+			}
+			if info, err = fsys.Lstat(stage); err != nil {
+				return Identity{}, err
+			}
+		} else if !info.IsDir() || (!o.dstID.isZero() && !o.dstID.sameInode(fsys, info)) {
+			return Identity{}, refuse("%q is not the directory this op staged", stage)
+		}
+		if o.dstID.isZero() {
+			o.dstID = statIdentity(fsys, info)
+			if err := j.recordDstIdentity(ctx, o); err != nil {
+				return Identity{}, err
+			}
+		}
+		err = fsys.RenameNoReplace(stage, o.dst)
+		if errors.Is(err, errors.ErrUnsupported) {
+			// A directory has no link to publish it by. Here it is made at
+			// its path and recorded after: a crash in between leaves an
+			// empty directory behind, never removes one.
+			if err := fsys.RemoveDir(stage); err != nil {
+				return Identity{}, err
+			}
+			if err = fsys.Mkdir(o.dst, 0o750); err == nil {
+				if info, err = fsys.Lstat(o.dst); err == nil {
+					o.dstID = statIdentity(fsys, info)
+					err = j.recordDstIdentity(ctx, o)
+				}
+			}
+		}
+		if err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				err = fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 			}
 			return Identity{}, err
 		}
-		info, err := fsys.Lstat(o.dst)
-		if err != nil {
+		if info, err = fsys.Lstat(o.dst); err != nil {
 			return Identity{}, err
 		}
 		o.dstID = statIdentity(fsys, info)
@@ -942,18 +980,34 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		return syncDirs(fsys, filepath.Dir(o.src), filepath.Dir(o.dst))
 
 	case KindMakeDir:
+		// The op's staging name is its own: an empty directory there, made
+		// before its identity was recorded or never published, goes.
+		stage := opTempPath(o.dst, o.id)
+		if info, staged, err := exists(fsys, stage); err != nil {
+			return err
+		} else if staged {
+			if !info.IsDir() || (!o.dstID.isZero() && !o.dstID.sameInode(fsys, info)) {
+				return refuse("%q is not the directory this op staged", stage)
+			}
+			if err := fsys.RemoveDir(stage); err != nil {
+				if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+					return refuse("directory %q the group staged is not empty", stage)
+				}
+				return err
+			}
+			if err := syncDirs(fsys, filepath.Dir(stage)); err != nil {
+				return err
+			}
+		}
 		info, ok, err := exists(fsys, o.dst)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			// A retry after a removal whose sync failed: make it durable.
+		if !ok || o.dstID.isZero() || !info.IsDir() || !o.dstID.sameInode(fsys, info) {
+			// Nothing the group made is there: a directory is only
+			// published once its identity is recorded. A retry after a
+			// removal whose sync failed makes the removal durable.
 			return syncNearest(fsys, filepath.Dir(o.dst))
-		}
-		// A crash between mkdir and recording its identity leaves an empty
-		// directory nothing else claims; removing it loses no data.
-		if !info.IsDir() || (!o.dstID.isZero() && !o.dstID.sameInode(fsys, info)) {
-			return refuse("%q is not the directory the group made", o.dst)
 		}
 		entries, err := fsys.ReadDir(o.dst)
 		if err != nil {

@@ -218,8 +218,10 @@ func TestApplyLeavesForeignFileThatAppearsAfterIntend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if !problemsAt(report, dst, filepath.Dir(dst)) {
-		t.Fatalf("problems = %v, want the foreign file and the directory holding it reported", report.Problems)
+	// The directory appeared with the foreign file; the group never made
+	// it, so it is not the group's to keep or remove.
+	if !problemsAt(report, dst) {
+		t.Fatalf("problems = %v, want the foreign file reported", report.Problems)
 	}
 	assertContent(t, dst, "appeared meanwhile")
 	assertContent(t, src, "release")
@@ -227,6 +229,31 @@ func TestApplyLeavesForeignFileThatAppearsAfterIntend(t *testing.T) {
 	if got := strings.Join(e.statuses(), " "); got != "make_dir:aborted place:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
+}
+
+func TestRollbackLeavesAnEmptyDirectoryThatAppearedAfterIntend(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	g := e.begin()
+	g.Place(src, e.path("library/Movie/Movie.mkv"), fsjournal.PlaceCopy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Another group makes the directory first, empty.
+	if err := os.Mkdir(e.path("library/Movie"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); !errors.Is(err, fsjournal.ErrDestinationExists) {
+		t.Fatalf("apply = %v, want ErrDestinationExists", err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if info, err := os.Lstat(e.path("library/Movie")); err != nil || !info.IsDir() {
+		t.Fatalf("rollback removed a directory the group never made: %v", err)
+	}
+	assertNoJournalLeftovers(t, e.root)
 }
 
 func TestFailedCommitRollsBackPlacedFiles(t *testing.T) {

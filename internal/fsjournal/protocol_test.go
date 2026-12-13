@@ -386,7 +386,9 @@ func TestRollbackKeepsAByteIdenticalForeignFileAtTheDestination(t *testing.T) {
 	if e.content("/library/M/M.mkv") != sha("release") {
 		t.Fatal("rollback deleted a file it never published")
 	}
-	if !problemsAt(report, "/library/M/M.mkv", "/library/M") {
+	// The directory appeared with the foreign file; the group never made
+	// it, so it is not the group's to keep or remove.
+	if !problemsAt(report, "/library/M/M.mkv") {
 		t.Fatalf("problems = %+v", report.Problems)
 	}
 }
