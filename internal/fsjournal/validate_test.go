@@ -29,6 +29,22 @@ func TestIntendRejectsAParentStepInAPath(t *testing.T) {
 	assertContent(t, pinned, "library")
 }
 
+func TestIntendRejectsAParentStepInARecycleBin(t *testing.T) {
+	e := newRealEnv(t)
+	e.write("other/sub/.keep", "")
+	old := e.write("library/old.mkv", "old")
+	if err := os.Symlink(e.path("other/sub"), e.path("library/link")); err != nil {
+		t.Fatal(err)
+	}
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(e.path("library/link")+"/../bin"))
+	if err := g.Intend(context.Background()); err == nil {
+		t.Fatal("accepted a recycle bin whose \"..\" follows a symlink")
+	}
+	_, _ = g.Close(context.Background())
+	assertContent(t, old, "old")
+}
+
 func TestIntendRejectsAPlacementInsideADirectoryTheGroupMoves(t *testing.T) {
 	e := newFaultEnv(t)
 	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))

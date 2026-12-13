@@ -81,7 +81,7 @@ type OpOption func(*op)
 // relative to its root, instead of deleting it. bin must be under one of
 // the journal's roots.
 func RecycleTo(bin string) OpOption {
-	return func(o *op) { o.bin = filepath.Clean(bin) }
+	return func(o *op) { o.bin = bin }
 }
 
 // Journal runs groups of file operations against one database and filesystem.
