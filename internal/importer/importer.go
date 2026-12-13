@@ -78,6 +78,12 @@ type ImportRequest struct {
 	CanMoveFiles        bool
 	TransferMode        TransferMode
 	TrackedDownload     *domain.TrackedDownload
+	// JobImportPending is set by the scheduler when it recorded a committed
+	// import of this exact client job, by client, download ID and item
+	// timestamp, whose completion is still pending. Only then does a
+	// directory left with only rejected samples let that import's receipt
+	// finish the job.
+	JobImportPending bool
 }
 
 // ImportResult captures the outcome of ImportDownload.
@@ -275,7 +281,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	// A download is already imported when a committed group placed the
 	// video it holds now, or placed and then removed it, and that file or a
 	// verified successor is still in the catalog.
-	if done, mf, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, now); err != nil {
+	if done, mf, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, req.JobImportPending, now); err != nil {
 		return fail("Database read failed", err)
 	} else if done != nil {
 		res := &ImportResult{
@@ -634,7 +640,7 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // counts, but not with only rejected samples left. The placed file must still be in the catalog, at its own path or
 // renamed, or have been replaced by a committed successor that is; otherwise
 // the download is imported again.
-func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
+func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, jobImportPending bool, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
 	movieID := movie.ID
 	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
 	if err != nil {
@@ -644,7 +650,7 @@ func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downl
 		return nil, domain.MovieFile{}, nil
 	}
 	source = filepath.Clean(source)
-	primary, primaryInfo, settled, err := imp.currentPrimaryVideo(ctx, movie, downloadDir, source, now)
+	primary, primaryInfo, settled, err := imp.currentPrimaryVideo(ctx, movie, downloadDir, source, jobImportPending, now)
 	if err != nil || !settled {
 		return nil, domain.MovieFile{}, err
 	}
@@ -742,11 +748,13 @@ func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path st
 // first, chosen as the import chooses it, or "" when source holds no video
 // at all. settled is false while a video is still being written, and when
 // only rejected samples are left: those prove nothing about which client job
-// the directory now holds, so no receipt answers then.
-func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, settled bool, err error) {
+// the directory now holds, so no receipt answers then, unless the scheduler
+// recorded a pending import of this exact job (jobImportPending).
+func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, jobImportPending bool, now time.Time) (path string, info fs.FileInfo, settled bool, err error) {
 	candidates, err := ScanDownloadCandidates(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
 	switch {
-	case errors.Is(err, ErrNoVideoFiles), errors.Is(err, ErrSourceNotFound):
+	case errors.Is(err, ErrNoVideoFiles), errors.Is(err, ErrSourceNotFound),
+		errors.Is(err, ErrSampleOnly) && jobImportPending:
 		return "", nil, true, nil
 	case errors.Is(err, ErrDownloadNotReady), errors.Is(err, ErrSampleOnly):
 		return "", nil, false, nil

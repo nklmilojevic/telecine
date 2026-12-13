@@ -675,9 +675,13 @@ func generateLargeShortVideo(t *testing.T, outPath string, mtime time.Time) {
 // about which client job it belongs to, so a moved import's receipt never
 // completes a job from it: the job is blocked and its files stay.
 func TestADirectoryWithOnlyRejectedSamplesIsNeverTakenAsImported(t *testing.T) {
-	for _, tc := range []struct{ name, id, left string }{
-		{"the moved job's sample left behind", "dl-1", "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv"},
-		{"another job reusing the directory", "dl-2", "Arrival.2016.2160p.WEB-DL.x265-NEW.mkv"},
+	for _, tc := range []struct {
+		name, id, left string
+		sameJob        bool
+	}{
+		{"the moved job's sample left behind", "dl-1", "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv", false},
+		{"another job reusing the directory", "dl-2", "Arrival.2016.2160p.WEB-DL.x265-NEW.mkv", false},
+		{"the same client job, its import recorded as pending", "dl-1", "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := setupTestEnv(t)
@@ -695,7 +699,16 @@ func TestADirectoryWithOnlyRejectedSamplesIsNeverTakenAsImported(t *testing.T) {
 			res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
 				DownloadID: tc.id, Title: td.Title, SourcePath: dir, MovieID: env.movie.ID,
 				Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove, TrackedDownload: &td,
+				JobImportPending: tc.sameJob,
 			})
+			if tc.sameJob {
+				// The scheduler recorded this exact client job's import, so
+				// the moved feature's receipt finishes it.
+				if err != nil || res == nil || !res.AlreadyImported || res.MovieFile.ID != first.MovieFile.ID {
+					t.Fatalf("retry of the same job = %+v, %v; want the imported file", res, err)
+				}
+				return
+			}
 			if res != nil && res.AlreadyImported {
 				t.Fatal("a directory with only rejected samples completed the job")
 			}
