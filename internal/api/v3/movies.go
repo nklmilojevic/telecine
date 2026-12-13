@@ -2314,6 +2314,3 @@ func hasDotDotSegment(p string) bool {
 	}
 	return false
 }
-
-// destinationHoldsStagedFiles reports an error unless every regular file under
-// staged exists under dest at the same relative path with the same size.
