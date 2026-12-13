@@ -491,8 +491,11 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 			// cannot read with its final mode would keep the op open forever.
 			tmp := tempPathFor(o.recycle)
 			f, err := fsys.Open(tmp)
-			if err != nil {
+			if errors.Is(err, fs.ErrPermission) {
 				return refuse("recycle copy %q could not be read back: %v", tmp, err)
+			}
+			if err != nil {
+				return fmt.Errorf("read back recycle copy %q: %w", tmp, err)
 			}
 			_ = f.Close()
 			o.recycleID = staged

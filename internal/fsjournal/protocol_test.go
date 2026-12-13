@@ -142,8 +142,15 @@ func (d *failOnceDir) Link(oldName string, newDir fsjournal.Dir, newName string)
 	return d.Dir.Link(oldName, unwrap(newDir), newName)
 }
 
+// Open fails with EMFILE when armed with "emfile"; "emfile-after-open" lets
+// one open through and fails the next.
 func (d *failOnceDir) Open(name string) (fsjournal.File, error) {
 	path := filepath.Join(d.Name(), name)
+	if d.f.hit("emfile-after-open", path) != nil {
+		d.f.arm("emfile", path)
+	} else if d.f.hit("emfile", path) != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
+	}
 	f, err := d.Dir.Open(name)
 	if err == nil && d.f.hit("revoke", path) != nil {
 		// The file's owner loses read access once it is open, as with a
@@ -1638,6 +1645,31 @@ func TestAPreservingCopyOfASourceItsOwnerCannotReadIsVerified(t *testing.T) {
 	info, err := os.Lstat(dst)
 	if err != nil || info.Mode().Perm() != 0o244 {
 		t.Fatalf("copy mode = %v, %v; want the source's 0244", info, err)
+	}
+}
+
+func TestARecycleCopyThatCannotBeReopenedForNowIsRetried(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	g, bin := recycleOld(t, e)
+	// The bin is on another mount, so the old file is copied there.
+	e.fs.armAlways("exdev-into", "/library/.recycle")
+	// The staged copy is read once to hash it; the check that the service
+	// can read it with its final mode then runs out of descriptors.
+	e.fs.arm("emfile-after-open", bin+fsjournal.TempFileSuffix)
+	if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("finish = %v, want ErrPending", err)
+	}
+	e.lock.Unlock()
+	report, err := e.j.Recover(ctx)
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("recover: %v %+v", err, report.Problems)
+	}
+	if e.content(bin) != sha("old") {
+		t.Fatalf("bin entry %q does not hold the old file", bin)
+	}
+	if _, ok := e.ffs.Tree()["/library/M/old.mkv"]; ok {
+		t.Fatal("the retired file was put back")
 	}
 }
 
