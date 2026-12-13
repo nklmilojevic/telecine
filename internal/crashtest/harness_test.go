@@ -138,13 +138,23 @@ func TestAbortAtAClientRemovalLeavesTheItemAndItsFiles(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			_, statErr := os.Stat(r.dir(w))
-			return []Problem{{"client state", fmt.Sprintf("items=%d payload=%v", len(items), statErr == nil)}}, nil
+			// The payload is the seeded video's bytes, not just its directory.
+			payload := "absent"
+			b, err := os.ReadFile(filepath.Join(r.dir(w), r.title+".mkv"))
+			switch {
+			case err == nil && string(b) == r.videos[r.title+".mkv"]:
+				payload = "intact"
+			case err == nil:
+				payload = "changed"
+			case !errors.Is(err, fs.ErrNotExist):
+				return nil, err
+			}
+			return []Problem{{"client state", fmt.Sprintf("items=%d payload=%s", len(items), payload)}}, nil
 		},
 	}
 	// Nothing proves this download imported: the finished removal must be
 	// reported as I3, the one stopped before it must not.
-	for abortAt, want := range map[int]string{1: "items=1 payload=true", 0: "items=0 payload=false"} {
+	for abortAt, want := range map[int]string{1: "items=1 payload=intact", 0: "items=0 payload=absent"} {
 		out, _, err := Run(context.Background(), t.TempDir(), sc, abortAt)
 		if err != nil {
 			t.Fatal(err)

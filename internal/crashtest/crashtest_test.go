@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,13 +48,10 @@ func siteOf(steps []Step, k int) string {
 	return fmt.Sprintf("%s %s #%d", s.Kind, s.Detail, visit)
 }
 
-var rowDigest = regexp.MustCompile(`^(\w+) [0-9a-f]{16}$`)
-
-// normalizeSubject removes what differs between runs: the digest in source
-// hold names (it covers the file's inode) and snapshot row digests.
+// normalizeSubject removes the per-run digest in source hold names (it
+// covers the file's inode).
 func normalizeSubject(s string) string {
-	s = sourceHoldDigest.ReplaceAllString(s, ".telecine-source-*")
-	return rowDigest.ReplaceAllString(s, "$1 *")
+	return sourceHoldDigest.ReplaceAllString(s, ".telecine-source-*")
 }
 
 // TestEveryAbortPointKeepsTheInvariants stops each scenario at every abort
@@ -66,6 +62,9 @@ func normalizeSubject(s string) string {
 // only shrink.
 func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 	observed := make(map[failure]string)
+	// runnable are the scenarios a full run covers; bootstrapping a missing
+	// baseline needs every one of them replayed.
+	runnable := make(map[string]bool)
 	// ran holds scenarios replayed at every abort point; partial those a
 	// -run filter or a failure cut short.
 	ran := make(map[string]bool)
@@ -73,6 +72,7 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 	declared := make(map[string]bool)
 	for _, sc := range scenarios() {
 		declared[sc.Name] = true
+		runnable[sc.Name] = sc.Skip == ""
 	}
 	for _, sc := range scenarios() {
 		t.Run(sc.Name, func(t *testing.T) {
@@ -106,7 +106,11 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 				t.Fatalf("not rewriting %s: %s was not replayed at every abort point", expectedFailuresFile, name)
 			}
 		}
-		next, err := updatedBaseline(observed, readExpectedFailures(t), ran, declared)
+		expected := readExpectedFailures(t)
+		if err := canBootstrap(expected, runnable, ran); err != nil {
+			t.Fatal(err)
+		}
+		next, err := updatedBaseline(observed, expected, ran, declared)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,6 +156,34 @@ func updatedBaseline(observed map[failure]string, expected map[failure]bool, ran
 		}
 	}
 	return regeneratedBaseline(observed, expected, ran, declared), nil
+}
+
+// canBootstrap allows writing a missing baseline only from a run that
+// replayed every runnable scenario completely; a filtered or -short run would
+// leave violations out and the next full run could never add them.
+func canBootstrap(expected map[failure]bool, runnable, ran map[string]bool) error {
+	if expected != nil {
+		return nil
+	}
+	for name, ok := range runnable {
+		if ok && !ran[name] {
+			return fmt.Errorf("not creating %s: %s was not replayed; bootstrap from a full run", expectedFailuresFile, name)
+		}
+	}
+	return nil
+}
+
+func TestBootstrappingTheBaselineNeedsEveryScenario(t *testing.T) {
+	runnable := map[string]bool{"a": true, "b": true, "skipped": false}
+	if err := canBootstrap(nil, runnable, map[string]bool{"a": true}); err == nil {
+		t.Fatal("bootstrapped from a run that skipped a runnable scenario")
+	}
+	if err := canBootstrap(nil, runnable, map[string]bool{"a": true, "b": true}); err != nil {
+		t.Fatalf("full run refused: %v", err)
+	}
+	if err := canBootstrap(map[failure]bool{}, runnable, map[string]bool{}); err != nil {
+		t.Fatalf("an existing baseline must not need a full run: %v", err)
+	}
 }
 
 func TestUpdatingTheBaselineRefusesNewViolationsButBootstrapsAMissingOne(t *testing.T) {
@@ -242,8 +274,19 @@ func enumerate(t *testing.T, sc Scenario) (outcomes []observedOutcome, complete 
 	if dry.RunErr != nil {
 		t.Fatalf("scenario fails without a crash: %v", dry.RunErr)
 	}
+	if sc.NoAbortPoints {
+		if len(steps) != 0 {
+			t.Fatalf("scenario is meant to change nothing but reached %v", steps)
+		}
+		return []observedOutcome{{site: siteOf(steps, 0), violations: dry.Violations}}, true
+	}
 	if len(steps) == 0 {
 		t.Fatal("scenario reached no abort point")
+	}
+	for _, want := range sc.RequiredSteps {
+		if !slices.ContainsFunc(steps, func(s Step) bool { return strings.Contains(string(s.Kind)+" "+s.Detail, want) }) {
+			t.Fatalf("dry run never reached a step matching %q: %v", want, steps)
+		}
 	}
 	for i, s := range steps {
 		t.Logf("abort point %d: %s %s", i+1, s.Kind, s.Detail)

@@ -129,8 +129,9 @@ func (w *World) AddSeries(ctx context.Context, title string, tvdbID, episodes in
 	return series, eps, nil
 }
 
-// RecordTVGrab records the grab that fixes which episodes a download must import.
-func (w *World) RecordTVGrab(ctx context.Context, seriesID int64, downloadID, title string, episodeIDs ...int64) error {
+// RecordTVGrab records, at date, the grab that fixes which episodes a
+// download must import.
+func (w *World) RecordTVGrab(ctx context.Context, date time.Time, seriesID int64, downloadID, title string, episodeIDs ...int64) error {
 	ids, err := json.Marshal(episodeIDs)
 	if err != nil {
 		return err
@@ -139,7 +140,7 @@ func (w *World) RecordTVGrab(ctx context.Context, seriesID int64, downloadID, ti
 		SeriesID: sql.NullInt64{Int64: seriesID, Valid: true}, SourceTitle: title,
 		EventType: string(domain.HistoryEventGrabbed), DownloadID: downloadID,
 		DataJson: fmt.Sprintf(`{"downloadClientId":%d,"episodeIds":%s}`, w.Client.Config().ID, ids),
-		Date:     w.Now.Add(-2 * time.Hour).Format(time.RFC3339),
+		Date:     date.UTC().Format(time.RFC3339),
 	})
 	return err
 }

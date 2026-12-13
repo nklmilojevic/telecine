@@ -48,6 +48,12 @@ type Scenario struct {
 	// RemovesDownload scenarios must complete a client removal, item and
 	// payload, in their dry run.
 	RemovesDownload bool
+	// RequiredSteps must each be a substring of some "kind detail" the dry run
+	// reaches, so a scenario cannot silently take another code path.
+	RequiredSteps []string
+	// NoAbortPoints scenarios are expected to change nothing: their dry run
+	// must reach no abort point, and is still checked.
+	NoAbortPoints bool
 	// Seed creates database rows and files. It runs before anything else.
 	Seed func(ctx context.Context, w *World) error
 	// Configure adjusts the importer the scheduler uses.
