@@ -53,7 +53,8 @@ type Scenario struct {
 	// payload, in their dry run.
 	RemovesDownload bool
 	// RequiredSteps must each be a substring of some "kind detail" the dry run
-	// reaches, so a scenario cannot silently take another code path.
+	// reaches, so a scenario cannot silently take another code path. One
+	// ending in "$" must be a whole "kind detail".
 	RequiredSteps []string
 	// NoAbortPoints scenarios are expected to change nothing: their dry run
 	// must reach no abort point, and is still checked.

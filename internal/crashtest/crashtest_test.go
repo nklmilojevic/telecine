@@ -336,7 +336,7 @@ func enumerate(t *testing.T, sc Scenario) (outcomes []observedOutcome, complete 
 		t.Fatal("scenario reached no abort point")
 	}
 	for _, want := range sc.RequiredSteps {
-		if !slices.ContainsFunc(steps, func(s Step) bool { return strings.Contains(string(s.Kind)+" "+s.Detail, want) }) {
+		if !slices.ContainsFunc(steps, func(s Step) bool { return stepMatches(s, want) }) {
 			t.Fatalf("dry run never reached a step matching %q: %v", want, steps)
 		}
 	}
@@ -415,4 +415,14 @@ func writeExpectedFailures(t *testing.T, fs []failure) {
 	if err := os.WriteFile(expectedFailuresFile, []byte(header+strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// stepMatches reports whether the step's "kind detail" contains want, or
+// is want without its "$" when it ends in one.
+func stepMatches(s Step, want string) bool {
+	got := string(s.Kind) + " " + s.Detail
+	if exact, ok := strings.CutSuffix(want, "$"); ok {
+		return got == exact
+	}
+	return strings.Contains(got, want)
 }

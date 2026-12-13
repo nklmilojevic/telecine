@@ -241,8 +241,6 @@ func importFirstThen(old, next release, category string, between func(context.Co
 	}
 }
 
-// misnameMovieFile imports r and then renames its library file by hand, so
-// that RenameFiles has work to do.
 // seedSecondMovieRoot adds a second movie root folder, movies-4k, and
 // catalogues Arrival.
 func seedSecondMovieRoot(ctx context.Context, w *World) error {
@@ -260,11 +258,23 @@ func seedSecondMovieRoot(ctx context.Context, w *World) error {
 	return err
 }
 
+// arrivalNotes is a file in a subfolder of Arrival's folder that the catalog
+// does not know, which a folder move must carry along.
+const arrivalNotes = "extras/notes.txt"
+
+// importArrival imports Arrival and adds arrivalNotes to its folder.
 func importArrival(ctx context.Context, w *World, svc *scheduler.Service) error {
 	if err := arrival1080.offer(w, "movies", false); err != nil {
 		return err
 	}
-	return pollImports(ctx, svc)
+	if err := pollImports(ctx, svc); err != nil {
+		return err
+	}
+	notes := filepath.Join(w.Movies, "Arrival (2016)", arrivalNotes)
+	if err := os.MkdirAll(filepath.Dir(notes), 0o750); err != nil {
+		return err
+	}
+	return os.WriteFile(notes, []byte("notes"), 0o640)
 }
 
 // moveArrivalTo4K moves Arrival's folder to the movies-4k root folder, as
@@ -285,22 +295,29 @@ func moveArrivalTo4K(ctx context.Context, w *World, _ *scheduler.Service) error 
 	return err
 }
 
-// movedTo4K is the postcondition of the root-folder moves: after a
-// completed run the movie and its files are catalogued below movies-4k,
-// each file there holds r's content, and the old folder is gone.
+// movedTo4K is the postcondition of the root-folder moves. After every
+// recovery the move either happened or did not: the movie, its root folder
+// and its files are catalogued below movies-4k, with the folder's untracked
+// notes there and the old folder gone, or everything is still below movies
+// and nothing is in movies-4k. A completed run must have moved.
 func movedTo4K(r release) verifyFunc {
 	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
-		if crashedAt != nil {
-			return nil, nil
-		}
-		root := filepath.Join(w.Dir, "movies-4k")
-		var moviePath string
-		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT path FROM movies WHERE id = 1`).Scan(&moviePath); err != nil {
+		oldRoot, newRoot := w.Movies, filepath.Join(w.Dir, "movies-4k")
+		var moviePath, rootFolder string
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT path, root_folder_path FROM movies WHERE id = 1`).Scan(&moviePath, &rootFolder); err != nil {
 			return nil, err
 		}
+		moved := filepath.Dir(moviePath) == newRoot
+		if crashedAt == nil && !moved {
+			return []Problem{{"moved movie", "a completed move left the movie below the old root folder"}}, nil
+		}
+		root, other := oldRoot, newRoot
+		if moved {
+			root, other = newRoot, oldRoot
+		}
 		var problems []Problem
-		if filepath.Dir(moviePath) != root {
-			problems = append(problems, Problem{"moved movie", "the movie is not catalogued below the new root folder"})
+		if filepath.Clean(rootFolder) != root || moviePath != filepath.Join(root, "Arrival (2016)") {
+			problems = append(problems, Problem{"moved movie", fmt.Sprintf("catalogued at %q in root folder %q, want below %q", moviePath, rootFolder, root)})
 		}
 		contents, err := catalogContents(ctx, st)
 		if err != nil {
@@ -308,16 +325,21 @@ func movedTo4K(r release) verifyFunc {
 		}
 		for name, content := range r.videos {
 			if p, ok := contents[ContentSum(content)]; !ok || !strings.HasPrefix(p, root+string(filepath.Separator)) {
-				problems = append(problems, Problem{"moved " + name, "not catalogued below the new root folder"})
+				problems = append(problems, Problem{"moved " + name, fmt.Sprintf("not catalogued below %q", root)})
 			}
 		}
-		if _, err := os.Lstat(filepath.Join(w.Movies, "Arrival (2016)")); !errors.Is(err, fs.ErrNotExist) {
-			problems = append(problems, Problem{"moved movie", "the old folder is still there"})
+		if b, err := os.ReadFile(filepath.Join(root, "Arrival (2016)", arrivalNotes)); err != nil || string(b) != "notes" {
+			problems = append(problems, Problem{"moved " + arrivalNotes, fmt.Sprintf("not in the movie's folder below %q: %v", root, err)})
+		}
+		if _, err := os.Lstat(filepath.Join(other, "Arrival (2016)")); !errors.Is(err, fs.ErrNotExist) {
+			problems = append(problems, Problem{"moved movie", fmt.Sprintf("a movie folder is left below %q", other)})
 		}
 		return problems, nil
 	}
 }
 
+// misnameMovieFile imports r and then renames its library file by hand, so
+// that RenameFiles has work to do.
 func misnameMovieFile(ctx context.Context, w *World, svc *scheduler.Service) error {
 	if err := arrival1080.offer(w, "movies", false); err != nil {
 		return err
@@ -729,7 +751,7 @@ func scenarios() []Scenario {
 			Verify: movedTo4K(arrival1080), Keepers: arrival1080.keepers(),
 		},
 		{
-			Name: "movie/root-folder-move-cross-device", RequiredSteps: []string{"create movies-4k/Arrival (2016)/", "remove movies/Arrival (2016)"},
+			Name: "movie/root-folder-move-cross-device", RequiredSteps: []string{"mkdir movies-4k/Arrival (2016)$", "remove movies/Arrival (2016)$"},
 			Seed: seedSecondMovieRoot, Setup: importArrival, Run: moveArrivalTo4K,
 			Configure: func(w *World, cfg *importer.Config) {
 				cfg.HardlinkEnabled = true
