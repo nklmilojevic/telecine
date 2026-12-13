@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
@@ -176,6 +177,31 @@ func sidecarSuffix(videoStem, subNameNoExt string) (string, bool) {
 		return "", false
 	}
 	return rest, true
+}
+
+// SidecarSuffix returns what follows videoStem in a subtitle's name without
+// its extension, as written, when the scanner would match the two: the
+// stems compare case-insensitively and the rest is empty or starts with a
+// dot.
+func SidecarSuffix(videoStem, subNameNoExt string) (string, bool) {
+	lowerStem := strings.ToLower(videoStem)
+	for i := range len(subNameNoExt) + 1 {
+		if i < len(subNameNoExt) && !utf8.RuneStart(subNameNoExt[i]) {
+			continue
+		}
+		if strings.ToLower(subNameNoExt[:i]) != lowerStem {
+			continue
+		}
+		if rest := subNameNoExt[i:]; rest == "" || rest[0] == '.' {
+			return rest, true
+		}
+	}
+	return "", false
+}
+
+// IsVideoFile reports whether name has a video extension or videoExt.
+func IsVideoFile(name, videoExt string) bool {
+	return isSiblingVideoFile(name, strings.ToLower(videoExt))
 }
 
 func ownedSidecarSuffix(videoStem, subNameNoExt string, siblingVideoStems []string) (string, bool) {

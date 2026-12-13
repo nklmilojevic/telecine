@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +32,13 @@ type renameFixture struct {
 // named name, and names movie files "{Movie Title} ({Release Year})".
 func newMovieRenameFixture(t *testing.T, name string) renameFixture {
 	t.Helper()
+	return newMovieRenameFixtureWithFormat(t, name, "{Movie Title} ({Release Year})")
+}
+
+// newMovieRenameFixtureWithFormat is newMovieRenameFixture with format as
+// the movie file name format.
+func newMovieRenameFixtureWithFormat(t *testing.T, name, format string) renameFixture {
+	t.Helper()
 	ctx := context.Background()
 	tmp := resolvedTempDir(t)
 	root := filepath.Join(tmp, "movies")
@@ -52,7 +61,7 @@ func newMovieRenameFixture(t *testing.T, name string) renameFixture {
 	}
 	naming, _ := json.Marshal(organizer.NamingConfig{
 		RenameMovies:        true,
-		StandardMovieFormat: "{Movie Title} ({Release Year})",
+		StandardMovieFormat: format,
 		MovieFolderFormat:   "{Movie Title} ({Release Year})",
 	})
 	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "naming", ValueJson: string(naming)}); err != nil {
@@ -265,5 +274,169 @@ func TestRenameSeriesRenamesAnEpisodeAndItsSubtitleByCase(t *testing.T) {
 	}
 	if row.Path != filepath.Join(dir, "Severance - S01E01.mkv") {
 		t.Fatalf("catalogued path = %q", row.Path)
+	}
+}
+
+func TestRenameFilesKeepsTheOldNamesWhenOnlyASubtitleNameIsTaken(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	sub := filepath.Join(f.dir, "arrival.2016.web.en.srt")
+	writeFile(t, sub, "english")
+	taken := filepath.Join(f.dir, "Arrival (2016).en.srt")
+	writeFile(t, taken, "someone else's subtitle")
+
+	if _, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil {
+		t.Fatal("RenameFiles replaced a subtitle at the new name without an error")
+	}
+	if got := readFile(t, taken); got != "someone else's subtitle" {
+		t.Fatalf("subtitle at the new name holds %q", got)
+	}
+	if got := readFile(t, sub); got != "english" {
+		t.Fatalf("subtitle holds %q", got)
+	}
+	old := filepath.Join(f.dir, "arrival.2016.web.mkv")
+	if got := f.cataloguedPath(t); got != old || readFile(t, old) != "movie-bytes" {
+		t.Fatalf("catalogued path = %q, want the unchanged %q", got, old)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, "Arrival (2016).mkv")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the video was renamed: %v", err)
+	}
+}
+
+func TestRenameFilesCountsACommittedRenameWhoseJournalCannotFinish(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	if _, err := f.st.WriterDB().ExecContext(ctx, `CREATE TRIGGER refuse_done BEFORE UPDATE OF status ON file_ops
+		WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	n, err := f.svc.RenameFiles(ctx, f.movieID, nil)
+	if err == nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v; want the committed rename counted and the error reported", n, err)
+	}
+	renamed := filepath.Join(f.dir, "Arrival (2016).mkv")
+	if got := f.cataloguedPath(t); got != renamed {
+		t.Fatalf("catalogued path = %q", got)
+	}
+	if _, err := f.st.WriterDB().ExecContext(ctx, `DROP TRIGGER refuse_done`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.RenameFiles(ctx, f.movieID, nil); err != nil || n != 0 {
+		t.Fatalf("retry = %d, %v; want nothing left to rename", n, err)
+	}
+	var open int
+	if err := f.st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM file_ops WHERE status IN ('intent','applied')`).Scan(&open); err != nil || open != 0 {
+		t.Fatalf("open file ops after the retry = %d, %v", open, err)
+	}
+}
+
+func TestRenameFilesKeepsAVobSubIndexWithItsSubtitle(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.sub"), "subtitle")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.idx"), "index")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v", n, err)
+	}
+	want := []string{"Arrival (2016).en.idx", "Arrival (2016).en.sub", "Arrival (2016).mkv"}
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
+		t.Fatalf("movie dir = %v, want %v", got, want)
+	}
+}
+
+func TestRenameFilesLeavesSubtitlesASameStemVideoShares(t *testing.T) {
+	f := newMovieRenameFixture(t, "cut.mkv")
+	writeFile(t, filepath.Join(f.dir, "cut.mp4"), "other cut")
+	writeFile(t, filepath.Join(f.dir, "cut.en.srt"), "english")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v", n, err)
+	}
+	want := []string{"Arrival (2016).mkv", "cut.en.srt", "cut.mp4"}
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
+		t.Fatalf("movie dir = %v, want %v", got, want)
+	}
+}
+
+func TestRenameFilesMatchesSubtitleStemsAsTheScannerDoes(t *testing.T) {
+	f := newMovieRenameFixture(t, "İstanbul.mkv")
+	writeFile(t, filepath.Join(f.dir, "istanbul.tr.hi.srt"), "turkish")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v", n, err)
+	}
+	want := []string{"Arrival (2016).mkv", "Arrival (2016).tr.hi.srt"}
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
+		t.Fatalf("movie dir = %v, want %v", got, want)
+	}
+}
+
+func TestRenameFilesLeavesRoomForTheLongestSubtitleSuffix(t *testing.T) {
+	f := newMovieRenameFixtureWithFormat(t, "arrival.mkv", "{Movie Title} "+strings.Repeat("x", 300))
+	writeFile(t, filepath.Join(f.dir, "arrival.en.forced.srt"), "forced")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v", n, err)
+	}
+	names := dirNames(t, f.dir)
+	if len(names) != 2 {
+		t.Fatalf("movie dir = %v", names)
+	}
+	sub, video := names[0], names[1]
+	if strings.HasSuffix(sub, ".mkv") {
+		sub, video = video, sub
+	}
+	if len(sub) > 255 || strings.TrimSuffix(sub, ".en.forced.srt") != strings.TrimSuffix(video, ".mkv") {
+		t.Fatalf("subtitle %q (%d bytes) does not follow video %q", sub, len(sub), video)
+	}
+}
+
+func TestRenameFilesRefusesASubtitleNameALongerStemVideoWouldClaim(t *testing.T) {
+	f := newMovieRenameFixture(t, "old.mkv")
+	writeFile(t, filepath.Join(f.dir, "old.en.srt"), "english")
+	writeFile(t, filepath.Join(f.dir, "Arrival (2016).en.mkv"), "another video")
+
+	if _, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil {
+		t.Fatal("RenameFiles gave the subtitle a name another video owns")
+	}
+	want := []string{"Arrival (2016).en.mkv", "old.en.srt", "old.mkv"}
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
+		t.Fatalf("movie dir = %v, want %v", got, want)
+	}
+}
+
+func TestRenameFilesWaitingOnAMoveRenamesInTheMovedFolder(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	lock, err := fsjournal.LockMedia(ctx, f.st, fsjournal.Movie(f.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.svc.RenameFiles(ctx, f.movieID, nil)
+		done <- err
+	}()
+	if err := fsjournal.WaitForContention(ctx, f.st, fsjournal.Movie(f.movieID)); err != nil {
+		t.Fatal(err)
+	}
+	moved := f.dir + " moved"
+	if err := os.Rename(f.dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.WriterDB().ExecContext(ctx, `UPDATE movies SET path = ? WHERE id = ?`, moved, f.movieID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.WriterDB().ExecContext(ctx, `UPDATE movie_files SET path = ? WHERE id = ?`, filepath.Join(moved, "arrival.2016.web.mkv"), f.fileID); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := f.cataloguedPath(t); got != filepath.Join(moved, "Arrival (2016).mkv") {
+		t.Fatalf("catalogued path = %q", got)
+	}
+	if _, err := os.Stat(f.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the rename recreated the old folder: %v", err)
 	}
 }

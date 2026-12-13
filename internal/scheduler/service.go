@@ -2067,6 +2067,11 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		return 0, errors.New("movieId is required")
 	}
 
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(movieID))
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Unlock()
 	_, movieByID, _, err := s.loadMovies(ctx)
 	if err != nil {
 		return 0, err
@@ -2075,11 +2080,6 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 	if !ok {
 		return 0, fmt.Errorf("movie %d not found", movieID)
 	}
-	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(movieID))
-	if err != nil {
-		return 0, err
-	}
-	defer lock.Unlock()
 
 	roots, err := s.loadRootFolders(ctx)
 	if err != nil {
@@ -2117,15 +2117,20 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		return 0, err
 	}
 
-	fileRows, err := s.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
-	if err != nil {
-		return 0, fmt.Errorf("list movie files for movie %d: %w", movieID, err)
-	}
 	imp, err := s.buildImporter(ctx)
 	if err != nil {
 		return 0, err
 	}
 	j := imp.Journal(matchedRoot)
+	// A rename whose group did not finish is completed first, so its files
+	// are read where it left them.
+	if _, err := j.Settle(ctx, lock); err != nil {
+		return 0, err
+	}
+	fileRows, err := s.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return 0, fmt.Errorf("list movie files for movie %d: %w", movieID, err)
+	}
 
 	wanted := make(map[int64]struct{}, len(fileIDs))
 	for _, id := range fileIDs {
@@ -2134,6 +2139,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 
 	cfEval := customformat.NewEvaluator()
 	renamed := 0
+	var failure error
 	var renamedFiles []domain.MovieFile
 
 	for _, row := range fileRows {
@@ -2178,10 +2184,13 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		movieForBuild := movie
 		movieForBuild.Path = resolvedMovieDir
 		ext := filepath.Ext(resolvedCurrent)
-		rawDest := builder.BuildFilePath(movieForBuild, mf, ext, matchedCFs)
+		subs := ownedSubtitles(resolvedCurrent)
+		budget := nameBudget(ext, subs)
+		rawDest := builder.BuildFilePath(movieForBuild, mf, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
 			continue
 		}
+		rawDest = strings.TrimSuffix(rawDest, budget) + ext
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
 			return renamed, derr
@@ -2199,7 +2208,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		mf.RelativePath = filepath.ToSlash(rel)
 
 		now := s.nowFn().UTC()
-		err = renameWithSubtitles(ctx, j, lock, resolvedCurrent, resolvedDest, func(q *sqlc.Queries) error {
+		committed, err := renameWithSubtitles(ctx, j, lock, resolvedCurrent, resolvedDest, subs, func(q *sqlc.Queries) error {
 			qualJSON, merr := json.Marshal(mf.Quality)
 			if merr != nil {
 				return merr
@@ -2265,14 +2274,18 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 			})
 			return herr
 		})
-		if err != nil {
-			return renamed, err
+		if committed {
+			renamed++
+			renamedFiles = append(renamedFiles, mf)
+			s.publishEvent(EventMovieFile, EventActionUpdated, mf)
 		}
-
-		renamed++
-		renamedFiles = append(renamedFiles, mf)
-		s.publishEvent(EventMovieFile, EventActionUpdated, mf)
+		if err != nil {
+			failure = err
+			break
+		}
 	}
+	// Notifiers may be slow; nothing below changes files.
+	lock.Unlock()
 
 	if renamed > 0 {
 		mCopy := movie
@@ -2287,7 +2300,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		})
 	}
 
-	return renamed, nil
+	return renamed, failure
 }
 
 // RenameMovies renames all files for the specified movie IDs, or all movies when empty.

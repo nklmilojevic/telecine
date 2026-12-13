@@ -960,6 +960,16 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		return 0, err
 	}
 
+	imp, err := s.buildTVImporter(ctx)
+	if err != nil {
+		return 0, err
+	}
+	j := imp.Journal(matchedRoot)
+	// A rename whose group did not finish is completed first, so its files
+	// are read where it left them.
+	if _, err := j.Settle(ctx, lock); err != nil {
+		return 0, err
+	}
 	fileRows, err := s.store.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesID)
 	if err != nil {
 		return 0, fmt.Errorf("list episode files for series %d: %w", seriesID, err)
@@ -968,11 +978,6 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 	if err != nil {
 		return 0, fmt.Errorf("list episodes for series %d: %w", seriesID, err)
 	}
-	imp, err := s.buildTVImporter(ctx)
-	if err != nil {
-		return 0, err
-	}
-	j := imp.Journal(matchedRoot)
 	epsByFileID := make(map[int64][]domain.Episode)
 	for _, er := range epRows {
 		ep := episodeFromSQLC(er)
@@ -988,6 +993,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 
 	cfEval := customformat.NewEvaluator()
 	renamed := 0
+	var failure error
 	var renamedFiles []domain.EpisodeFile
 
 	for _, row := range fileRows {
@@ -1035,10 +1041,13 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		seriesForBuild := series
 		seriesForBuild.Path = resolvedSeriesDir
 		ext := filepath.Ext(resolvedCurrent)
-		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, ext, matchedCFs)
+		subs := ownedSubtitles(resolvedCurrent)
+		budget := nameBudget(ext, subs)
+		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
 			continue
 		}
+		rawDest = strings.TrimSuffix(rawDest, budget) + ext
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
 			return renamed, derr
@@ -1056,7 +1065,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		ef.RelativePath = filepath.ToSlash(rel)
 
 		now := s.nowFn().UTC()
-		err = renameWithSubtitles(ctx, j, lock, resolvedCurrent, resolvedDest, func(q *sqlc.Queries) error {
+		committed, err := renameWithSubtitles(ctx, j, lock, resolvedCurrent, resolvedDest, subs, func(q *sqlc.Queries) error {
 			qualJSON, merr := json.Marshal(ef.Quality)
 			if merr != nil {
 				return merr
@@ -1127,14 +1136,18 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 			}
 			return nil
 		})
-		if err != nil {
-			return renamed, err
+		if committed {
+			renamed++
+			renamedFiles = append(renamedFiles, ef)
+			s.publishEvent(EventEpisodeFile, EventActionUpdated, ef)
 		}
-
-		renamed++
-		renamedFiles = append(renamedFiles, ef)
-		s.publishEvent(EventEpisodeFile, EventActionUpdated, ef)
+		if err != nil {
+			failure = err
+			break
+		}
 	}
+	// Notifiers may be slow; nothing below changes files.
+	lock.Unlock()
 
 	if renamed > 0 {
 		sCopy := series
@@ -1150,7 +1163,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		})
 	}
 
-	return renamed, nil
+	return renamed, failure
 }
 
 // DownloadedEpisodesScan imports completed TV downloads for a given path or across download clients.
