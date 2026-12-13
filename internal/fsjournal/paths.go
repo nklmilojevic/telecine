@@ -48,8 +48,13 @@ func stampedPath(path, ext string, stamp int64) string {
 	}
 	sum := sha256.Sum256([]byte(base))
 	hashTag := "." + hex.EncodeToString(sum[:8])
-	budget := max(maxNameLen-len(hashTag)-len(tail), 0)
-	return filepath.Join(dir, truncateUTF8Bytes(stem, budget)+hashTag+tail)
+	stampTag := "." + strconv.FormatInt(stamp, 10)
+	// The hash and timestamp come first; the extension gets what is left,
+	// then the stem.
+	room := max(maxNameLen-len(hashTag)-len(stampTag), 0)
+	ext = truncateUTF8Bytes(ext, room)
+	stem = truncateUTF8Bytes(stem, room-len(ext))
+	return filepath.Join(dir, stem+hashTag+stampTag+ext)
 }
 
 // holdPathFor returns the private hold location for the file at path, unique
