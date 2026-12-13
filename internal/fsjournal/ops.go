@@ -168,6 +168,9 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			if err := syncFile(fsys, o.dst, dstInfo); err != nil {
 				return Identity{}, err
 			}
+		} else if err := syncTree(ctx, fsys, o.dst); err != nil {
+			// Nor does a directory move flush what the directory holds.
+			return Identity{}, err
 		}
 		id := statIdentity(fsys, dstInfo)
 		id.ContentHash = o.srcID.ContentHash
@@ -647,6 +650,36 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 		}
 	}
 	return nil
+}
+
+// syncTree flushes every regular file and directory under dir, children
+// before the directory that names them. Symlinks are not followed.
+func syncTree(ctx context.Context, fsys FS, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entries, err := fsys.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		switch {
+		case e.IsDir():
+			if err := syncTree(ctx, fsys, p); err != nil {
+				return err
+			}
+		case e.Type().IsRegular():
+			info, err := fsys.Lstat(p)
+			if err != nil {
+				return err
+			}
+			if err := syncFile(fsys, p, info); err != nil {
+				return err
+			}
+		}
+	}
+	return syncDirs(fsys, dir)
 }
 
 // syncDirs flushes each distinct directory in order.

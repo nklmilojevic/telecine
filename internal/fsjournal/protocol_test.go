@@ -1137,3 +1137,30 @@ func TestApplyRefusesARenamedKeeperEditedInPlace(t *testing.T) {
 	}
 	assertContent(t, old, "old")
 }
+
+func TestMoveDirMakesTheMovedFilesDurableBeforeCommit(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/A/.keep", nil)
+	unsyncedFile(t, e.ffs, "/library/A/new.mkv", "new")
+	if err := e.ffs.Mkdir("/library/A/Sub", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	unsyncedFile(t, e.ffs, "/library/A/Sub/extra.mkv", "extra")
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.MoveDir("/library/A", "/library/B")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.Crash()
+	if e.content("/library/B/new.mkv") != sha("new") || e.content("/library/B/Sub/extra.mkv") != sha("extra") {
+		t.Fatalf("committed move lost the moved files: %v", e.ffs.Tree())
+	}
+}
