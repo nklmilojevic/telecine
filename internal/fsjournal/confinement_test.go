@@ -471,3 +471,29 @@ func TestARootCreatedAfterTheJournalUnderASymlinkedAncestorIsUsable(t *testing.T
 	}
 	_, _ = g.Close(ctx)
 }
+
+func TestARootUnderASearchOnlyAncestorIsUsable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	lib := e.path("locked/library")
+	if err := os.MkdirAll(lib, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	src := e.write("downloads/movie.mkv", "release")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(lib, e.path("downloads")))
+	// The ancestor may be searched but not read.
+	if err := os.Chmod(e.path("locked"), 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.path("locked"), 0o750) })
+	g := beginWith(e, j)
+	g.Place(src, filepath.Join(lib, "Movie", "Movie.mkv"), fsjournal.PlaceCopy)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, filepath.Join(lib, "Movie", "Movie.mkv"), "release")
+}

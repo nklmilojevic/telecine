@@ -33,13 +33,22 @@ func (OS) OpenDir(root, rel string) (Dir, error) {
 			parts = append(parts, part)
 		}
 	}
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	// Every directory on the way is opened for search only, so an ancestor
+	// the service may pass through but not list does not stop the walk; the
+	// directory returned is opened for reading.
+	access := func(last bool) int {
+		if last {
+			return unix.O_RDONLY
+		}
+		return searchDir
+	}
+	fd, err := unix.Open("/", access(len(parts) == 0)|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &fs.PathError{Op: "open", Path: "/", Err: err}
 	}
 	d := &osDir{f: os.NewFile(uintptr(fd), "/")}
-	for _, part := range parts {
-		next, err := d.openDir(part)
+	for i, part := range parts {
+		next, err := d.openDirAs(part, access(i == len(parts)-1))
 		_ = d.Close()
 		if err != nil {
 			return nil, err
@@ -129,7 +138,13 @@ func (d *osDir) OpenDir(name string) (Dir, error) {
 }
 
 func (d *osDir) openDir(name string) (*osDir, error) {
-	f, err := d.openat("open", name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	return d.openDirAs(name, unix.O_RDONLY)
+}
+
+// openDirAs opens the directory name with the access mode given, never
+// through a symlink.
+func (d *osDir) openDirAs(name string, access int) (*osDir, error) {
+	f, err := d.openat("open", name, access|unix.O_DIRECTORY, 0)
 	if err == nil {
 		return &osDir{f: f}, nil
 	}
