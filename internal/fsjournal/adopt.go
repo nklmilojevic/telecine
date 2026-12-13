@@ -1,6 +1,7 @@
 package fsjournal
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -182,17 +183,25 @@ type ImportedSource struct {
 	Src   string
 	Dst   string
 	SrcID Identity
+	// DstID is the placed file as the group committed it.
+	DstID Identity
 	// Removed is set when the same group removed the source after placing
 	// it, as a move does.
 	Removed bool
+	// Successors are the keepers that later committed groups retired the
+	// placed file in favour of, oldest first: an upgrade's new file, then
+	// the file that replaced that one, and so on.
+	Successors []Identity
 }
 
-// ImportedSources lists the sources committed groups of media placed.
+// ImportedSources lists the sources committed groups of media placed, oldest
+// first.
 func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]ImportedSource, error) {
 	rows, err := q.ListCommittedFileOpsForMedia(ctx, sqlc.ListCommittedFileOpsForMediaParams{MediaType: string(media.Type), MediaID: media.ID})
 	if err != nil {
 		return nil, err
 	}
+	slices.SortFunc(rows, func(a, b sqlc.FileOp) int { return cmp.Compare(a.ID, b.ID) })
 	removed := make(map[[2]string]bool)
 	for _, row := range rows {
 		if Kind(row.Kind) == KindRemoveSource && row.Status == string(statusDone) {
@@ -200,15 +209,33 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 		}
 	}
 	var out []ImportedSource
-	for _, row := range rows {
+	for i, row := range rows {
 		if Kind(row.Kind) != KindPlace {
 			continue
 		}
-		id, err := decodeIdentity(row.SrcIdentity)
+		srcID, err := decodeIdentity(row.SrcIdentity)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
 		}
-		out = append(out, ImportedSource{Src: row.Src, Dst: row.Dst, SrcID: id, Removed: removed[[2]string{row.GroupID, row.Src}]})
+		dstID, err := decodeIdentity(row.DstIdentity)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
+		}
+		src := ImportedSource{Src: row.Src, Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: removed[[2]string{row.GroupID, row.Src}]}
+		// Follow the placed path through every later retire that finished.
+		cur, group := row.Dst, row.GroupID
+		for _, later := range rows[i+1:] {
+			if Kind(later.Kind) != KindRetire || later.Status != string(statusDone) || later.Src != cur || later.GroupID == group {
+				continue
+			}
+			keeper, err := decodeIdentity(later.DstIdentity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("op %d", later.ID), err)
+			}
+			src.Successors = append(src.Successors, keeper)
+			cur, group = later.Dst, later.GroupID
+		}
+		out = append(out, src)
 	}
 	return out, nil
 }

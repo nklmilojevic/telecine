@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -257,9 +258,10 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return block("Unfinished file operations", err)
 	}
 
-	// A download is already imported when a committed group placed its
-	// source as it is now, or placed and then removed it.
-	if done, err := imp.importedFrom(ctx, movie.ID, resolvedSource); err != nil {
+	// A download is already imported when a committed group placed the
+	// video it holds now, or placed and then removed it, and that file or a
+	// verified successor is still in the catalog.
+	if done, mf, err := imp.importedFrom(ctx, movie.ID, resolvedSource); err != nil {
 		return fail("Database read failed", err)
 	} else if done != nil {
 		res := &ImportResult{
@@ -267,12 +269,8 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			Transfer:        TransferResult{ModeUsed: imp.selectTransferMode(req), AlreadyPresent: true},
 			TrackedDownload: td,
 			Kept:            refused(settled.Problems),
-		}
-		if mf, ok, err := imp.currentMovieFile(ctx, movie.ID, done.Dst); err != nil {
-			return fail("Database read failed", err)
-		} else if ok {
-			res.MovieFile = mf
-			res.DestinationPath = mf.Path
+			MovieFile:       mf,
+			DestinationPath: mf.Path,
 		}
 		if err := transitionToImported(td, now); err != nil {
 			return &ImportResult{TrackedDownload: td}, err
@@ -380,12 +378,12 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		if err != nil {
 			return block("Prepare replaced file cleanup blocked", fmt.Errorf("refusing to remove old file outside movie folder: %w", err))
 		}
-		if leafOld != destPath {
-			if _, err := os.Lstat(leafOld); errors.Is(err, fs.ErrNotExist) {
-				continue
-			} else if err != nil {
-				return fail("Prepare replaced file cleanup failed", fmt.Errorf("inspect replaced file %q: %w", leafOld, err))
-			}
+		// A file already gone needs no retirement; its stale row is still
+		// replaced at commit.
+		if _, err := os.Lstat(leafOld); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fail("Prepare replaced file cleanup failed", fmt.Errorf("inspect replaced file %q: %w", leafOld, err))
 		}
 		g.Retire(leafOld, destPath, recycle...)
 		if len(recycle) == 0 && !hasCommittedSameDirStem(leafOld, kept, destPath) {
@@ -479,47 +477,118 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 	return out
 }
 
-// importedFrom returns the committed place of this movie whose source is
-// source or a file below it and is still the file that was placed, or was
-// removed by the same import.
-func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source string) (*fsjournal.ImportedSource, error) {
+// importedFrom returns the committed placement the download at source
+// already went through, and the catalog entry that still holds its file. The
+// download's current primary video must be the file that placement took, as
+// it is now; with no video left, a placement whose group removed the source
+// counts. The placed file must still be in the catalog, at its own path or
+// renamed, or have been replaced by a committed successor that is; otherwise
+// the download is imported again.
+func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source string) (*fsjournal.ImportedSource, domain.MovieFile, error) {
 	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
 	if err != nil {
-		return nil, fmt.Errorf("list committed imports: %w", err)
+		return nil, domain.MovieFile{}, fmt.Errorf("list committed imports: %w", err)
+	}
+	if len(placed) == 0 {
+		return nil, domain.MovieFile{}, nil
 	}
 	source = filepath.Clean(source)
-	for i := len(placed) - 1; i >= 0; i-- {
+	primary, primaryInfo, err := currentPrimaryVideo(source)
+	if err != nil {
+		return nil, domain.MovieFile{}, err
+	}
+	var done *fsjournal.ImportedSource
+	for i := len(placed) - 1; i >= 0 && done == nil; i-- {
 		p := placed[i]
-		if p.Src != source && !isWithinDir(source, p.Src) {
+		if primary != "" {
+			if p.Src == primary && p.SrcID.Describes(primaryInfo) {
+				done = &p
+			}
 			continue
 		}
-		info, err := os.Lstat(p.Src)
-		switch {
-		case err == nil && p.SrcID.Describes(info):
-			return &p, nil
-		case errors.Is(err, fs.ErrNotExist) && p.Removed:
-			return &p, nil
-		case err != nil && !errors.Is(err, fs.ErrNotExist):
-			return nil, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
+		if !p.Removed || (p.Src != source && !isWithinDir(source, p.Src)) {
+			continue
+		}
+		switch _, err := os.Lstat(p.Src); {
+		case errors.Is(err, fs.ErrNotExist):
+			done = &p
+		case err != nil:
+			return nil, domain.MovieFile{}, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
 		}
 	}
-	return nil, nil
+	if done == nil {
+		return nil, domain.MovieFile{}, nil
+	}
+	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return nil, domain.MovieFile{}, err
+	}
+	for _, row := range rows {
+		info, err := os.Lstat(row.Path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, domain.MovieFile{}, fmt.Errorf("inspect library file %q: %w", row.Path, err)
+		}
+		if !done.DstID.Describes(info) && !slices.ContainsFunc(done.Successors, func(id fsjournal.Identity) bool { return id.Describes(info) }) {
+			continue
+		}
+		mf, err := movieFileFromSQLC(row)
+		if err != nil {
+			return nil, domain.MovieFile{}, err
+		}
+		return done, mf, nil
+	}
+	return nil, domain.MovieFile{}, nil
 }
 
-// currentMovieFile returns the movie's file at path, or else its newest file.
-func (imp *Importer) currentMovieFile(ctx context.Context, movieID int64, path string) (domain.MovieFile, bool, error) {
-	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
-	if err != nil || len(rows) == 0 {
-		return domain.MovieFile{}, false, err
+// currentPrimaryVideo returns the video an import of source would take
+// first: source itself, or the largest video below it, ignoring the
+// journal's holds and temp files. It returns "" when there is none.
+func currentPrimaryVideo(source string) (string, fs.FileInfo, error) {
+	info, err := os.Lstat(source)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil, nil
 	}
-	row := rows[len(rows)-1]
-	for _, r := range rows {
-		if filepath.Clean(r.Path) == filepath.Clean(path) {
-			row = r
+	if err != nil {
+		return "", nil, fmt.Errorf("inspect download %q: %w", source, err)
+	}
+	if !info.IsDir() {
+		if !IsVideoFile(source) {
+			return "", nil, nil
 		}
+		return source, info, nil
 	}
-	mf, err := movieFileFromSQLC(row)
-	return mf, err == nil, err
+	var best string
+	var bestInfo fs.FileInfo
+	err = filepath.WalkDir(source, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if p != source && (fsjournal.IsHoldDir(name) || isSourceHoldDir(name)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(name, TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) || !IsVideoFile(p) {
+			return nil
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if bestInfo == nil || fi.Size() > bestInfo.Size() || (fi.Size() == bestInfo.Size() && p < best) {
+			best, bestInfo = p, fi
+		}
+		return nil
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("list download %q: %w", source, err)
+	}
+	return best, bestInfo, nil
 }
 
 // journal returns a file journal over the importer's filesystem that may
