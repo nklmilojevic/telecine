@@ -110,7 +110,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return Identity{}, err
 			}
 		}
-		id, err := copyAtomic(ctx, fsys, o.src, o.dst, o.srcID, o.mode&PreserveMeta != 0, func(staged Identity) error {
+		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, o.mode&PreserveMeta != 0, func(staged Identity) error {
 			o.dstID = staged
 			return j.recordDstIdentity(ctx, o)
 		})
@@ -499,13 +499,13 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	}
 	if isEXDEV(err) {
 		// A copy that a crash interrupted left its temp file behind.
-		if err := j.removeTemp(o.recycle); err != nil {
+		if err := j.removeTemp(o, o.recycle); err != nil {
 			return err
 		}
-		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, o.srcID, true, func(staged Identity) error {
+		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, opTempPath(o.recycle, o.id), o.srcID, true, func(staged Identity) error {
 			// A retry verifies the copy by reading it; one the service
 			// cannot read with its final mode would keep the op open forever.
-			tmp := tempPathFor(o.recycle)
+			tmp := opTempPath(o.recycle, o.id)
 			f, err := fsys.Open(tmp)
 			if errors.Is(err, fs.ErrPermission) {
 				return refuse("recycle copy %q could not be read back: %v", tmp, err)
@@ -618,9 +618,9 @@ func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) e
 	return refuse("recycle bin entry %q is taken by another file", o.recycle)
 }
 
-// removeTemp removes the journal's own temp file for path, if any.
-func (j *Journal) removeTemp(path string) error {
-	tmp := tempPathFor(path)
+// removeTemp removes the temp file op o staged for path, if any.
+func (j *Journal) removeTemp(o *op, path string) error {
+	tmp := opTempPath(path, o.id)
 	info, ok, err := exists(j.fs, tmp)
 	if err != nil || !ok || !info.Mode().IsRegular() {
 		return err
@@ -789,7 +789,7 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 	switch o.kind {
 	case KindPlace:
 		// A copy that stopped before publishing left its temp file.
-		if err := j.removeTemp(o.dst); err != nil {
+		if err := j.removeTemp(o, o.dst); err != nil {
 			return err
 		}
 		info, ok, err := exists(fsys, o.dst)

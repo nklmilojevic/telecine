@@ -1726,6 +1726,41 @@ func TestFinishKeepsAMovedSourceRewrittenAfterItWasCopied(t *testing.T) {
 	assertContent(t, dst, "release")
 }
 
+func TestRollingBackACopyLeavesAnotherOpsStagedCopyAlone(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/M/M.mkv")
+	e.write("library/M/.keep", "")
+	first := e.begin()
+	first.Place(src, dst, fsjournal.PlaceCopy)
+	if err := first.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The first group, for this movie, is staging its copy.
+	staging := fsjournal.OpTempPath(dst, opOfKind(t, e.st, "place").ID)
+	writeOS(t, staging, "partial")
+	// A group for another movie copies to the same path, then rolls back.
+	lock, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Movie(movieID+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	second, err := e.j.Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Place(src, dst, fsjournal.PlaceCopy)
+	if err := second.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, staging, "partial")
+	_, _ = first.Close(ctx)
+}
+
 func TestRollingBackAPreservingCopyItsOwnerCannotReadKeepsAndReportsIt(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads any file")
@@ -1774,7 +1809,7 @@ func TestARecycleCopyThatCannotBeReopenedForNowIsRetried(t *testing.T) {
 	e.fs.armAlways("exdev-into", "/library/.recycle")
 	// The check that the service can open the staged copy with its final
 	// mode runs out of descriptors.
-	e.fs.arm("emfile", bin+fsjournal.TempFileSuffix)
+	e.fs.arm("emfile", fsjournal.OpTempPath(bin, opOfKind(t, e.st, "retire").ID))
 	if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
 		t.Fatalf("finish = %v, want ErrPending", err)
 	}

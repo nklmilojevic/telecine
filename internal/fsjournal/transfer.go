@@ -92,7 +92,7 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 	return fsys.Remove(from)
 }
 
-// copyAtomic copies src to a temp file next to dst, syncs its data, and
+// copyAtomic copies src to the temp file tmp next to dst, syncs its data, and
 // publishes it at dst without replacing anything. It does not make dst's
 // directory entry durable: the caller syncs filepath.Dir(dst) before
 // committing. The source must still be the file want
@@ -103,7 +103,7 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 // permissions and modification time. staged, when set, receives the
 // identity of the synced temp file before it is published; an error stops
 // the copy.
-func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity, preserve bool, staged func(Identity) error) (Identity, error) {
+func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, preserve bool, staged func(Identity) error) (Identity, error) {
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}
@@ -127,7 +127,6 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity
 		return Identity{}, err
 	}
 
-	tmp := tempPathFor(dst)
 	out, err := fsys.CreateExcl(tmp, 0o644)
 	if err != nil {
 		return Identity{}, fmt.Errorf("create temp file %q: %w", tmp, err)

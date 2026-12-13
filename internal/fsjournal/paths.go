@@ -36,6 +36,12 @@ func tempPathFor(dst string) string {
 	return filepath.Join(dir, truncateUTF8Bytes(base, budget)+hashTag+TempFileSuffix)
 }
 
+// opTempPath is where the op with row id stages a copy for dst: next to
+// dst, named for the op, so no other op's cleanup reaches it.
+func opTempPath(dst string, id int64) string {
+	return tempPathFor(dst + "." + strconv.FormatInt(id, 10))
+}
+
 // stampedPath returns path with a timestamp before its extension ext. A
 // name that would exceed 255 bytes keeps the timestamp, the extension and a
 // hash of the full name, and shortens the rest.

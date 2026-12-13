@@ -155,11 +155,12 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 		dl  = "/downloads/movie.mkv"
 		lib = "/library/Movie/Movie.mkv"
 		old = "/library/Movie/Movie SD.mkv"
-		// tmp is where a copy is staged. A copy reads its source while
-		// copying and its staged temp once more after recording it, so a
-		// change made while it was recorded is not published; the keeper is
-		// read at Finish when it is not the removed file's inode.
-		tmp = lib + fsjournal.TempFileSuffix
+		// tmp stands for where the place op stages a copy. A copy reads its
+		// source while copying and its staged temp once more after
+		// recording it, so a change made while it was recorded is not
+		// published; the keeper is read at Finish when it is not the
+		// removed file's inode.
+		tmp = "staged temp"
 	)
 	content := strings.Repeat("x", 4096)
 	for _, tc := range []struct {
@@ -238,6 +239,9 @@ func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {
 				size := int64(len(content))
 				if path == old {
 					size += 4
+				}
+				if path == tmp {
+					path = fsjournal.OpTempPath(lib, opOfKind(t, st, "place").ID)
 				}
 				if got := c.bytes(path); got != times*size {
 					t.Errorf("%s read %d bytes, want %d full reads (%d bytes)", path, got, times, times*size)
