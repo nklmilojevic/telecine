@@ -6,13 +6,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
@@ -324,5 +327,81 @@ func TestARetryOfAPreJournalHardLinkImportIsAlreadyImported(t *testing.T) {
 	}
 	if !sameTestFile(t, src, first.DestinationPath) {
 		t.Fatal("the library file is no longer the download's hard link")
+	}
+}
+
+// syncSpy records the directories synced through it.
+type syncSpy struct {
+	fsjournal.FS
+	mu     sync.Mutex
+	synced []string
+}
+
+type syncSpyDir struct {
+	fsjournal.Dir
+	s *syncSpy
+}
+
+func (s *syncSpy) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	d, err := s.FS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	return syncSpyDir{Dir: d, s: s}, nil
+}
+
+func (d syncSpyDir) OpenDir(name string) (fsjournal.Dir, error) {
+	n, err := d.Dir.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return syncSpyDir{Dir: n, s: d.s}, nil
+}
+
+func (d syncSpyDir) unwrap(o fsjournal.Dir) fsjournal.Dir {
+	if w, ok := o.(syncSpyDir); ok {
+		return w.Dir
+	}
+	return o
+}
+
+func (d syncSpyDir) Link(o string, nd fsjournal.Dir, n string) error {
+	return d.Dir.Link(o, d.unwrap(nd), n)
+}
+
+func (d syncSpyDir) RenameNoReplace(o string, nd fsjournal.Dir, n string) error {
+	return d.Dir.RenameNoReplace(o, d.unwrap(nd), n)
+}
+
+func (d syncSpyDir) Rename(o string, nd fsjournal.Dir, n string) error {
+	return d.Dir.Rename(o, d.unwrap(nd), n)
+}
+
+func (d syncSpyDir) Sync() error {
+	d.s.mu.Lock()
+	d.s.synced = append(d.s.synced, d.Name())
+	d.s.mu.Unlock()
+	return d.Dir.Sync()
+}
+
+func TestARecycleBinCreatedForAnUpgradeIsDurable(t *testing.T) {
+	env := setupTestEnv(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(base, "new", "recycle")
+	spy := &syncSpy{FS: fsjournal.OS{}}
+	imp := newTestImporter(env, func(cfg *importer.Config) { cfg.RecycleBinPath = bin; cfg.FS = spy })
+	old := filepath.Join(env.downloadDir, "A", "Arrival.2016.720p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, old, 2, env.now.Add(-time.Minute))
+	importOnce(t, imp, env, "dl-old", filepath.Dir(old), importer.TransferModeCopy)
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, next, 3, env.now.Add(-time.Minute))
+	importOnce(t, imp, env, "dl-new", filepath.Dir(next), importer.TransferModeCopy)
+	for _, dir := range []string{base, filepath.Join(base, "new")} {
+		if !slices.Contains(spy.synced, dir) {
+			t.Errorf("%q, which names a directory created for the bin, was never synced", dir)
+		}
 	}
 }

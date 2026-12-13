@@ -388,8 +388,10 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	g.Place(primary.Path, destPath, placeMode)
 	var recycle []fsjournal.OpOption
 	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && len(existingRows) > 0 {
-		// The bin is a configured root; the journal never creates a root.
-		if err := os.MkdirAll(bin, 0o750); err != nil {
+		// The bin is a configured root; the journal never creates a root,
+		// so the bin and the entries that name it are made durable here,
+		// before a committed group can depend on them.
+		if err := mkdirAllSynced(imp.fsys(), bin); err != nil {
 			return fail("Recycle bin unavailable", fmt.Errorf("create recycle bin: %w", err))
 		}
 		recycle = append(recycle, fsjournal.RecycleTo(bin))
@@ -645,13 +647,73 @@ func currentPrimaryVideo(source string) (string, fs.FileInfo, error) {
 	return best, bestInfo, nil
 }
 
+func (imp *Importer) fsys() fsjournal.FS {
+	if imp.cfg.FS == nil {
+		return fsjournal.OS{}
+	}
+	return imp.cfg.FS
+}
+
+// mkdirAllSynced creates dir and its missing ancestors, syncing the parent
+// of each one it creates and of dir itself, so the whole path survives a
+// crash. Ancestors that exist are walked without following a symlink once
+// the nearest existing one is resolved.
+func mkdirAllSynced(fsys fsjournal.FS, dir string) error {
+	dir = filepath.Clean(dir)
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("%q is not an absolute path", dir)
+	}
+	var missing []string
+	existing := dir
+	for {
+		if _, err := os.Lstat(existing); err == nil {
+			break
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if filepath.Dir(existing) == existing {
+			return fmt.Errorf("no existing ancestor of %q", dir)
+		}
+		missing = append([]string{filepath.Base(existing)}, missing...)
+		existing = filepath.Dir(existing)
+	}
+	if len(missing) == 0 {
+		if dir == "/" {
+			return nil
+		}
+		missing = []string{filepath.Base(dir)}
+		existing = filepath.Dir(dir)
+	}
+	resolved, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		return err
+	}
+	d, err := fsys.OpenDir(resolved, ".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	for _, name := range missing {
+		if err := d.Mkdir(name, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		if err := d.Sync(); err != nil {
+			return fmt.Errorf("sync %q: %w", d.Name(), err)
+		}
+		next, err := d.OpenDir(name)
+		if err != nil {
+			return err
+		}
+		_ = d.Close()
+		d = next
+	}
+	return nil
+}
+
 // journal returns a file journal over the importer's filesystem that may
 // change files under roots and the recycle bin.
 func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
-	fsys := imp.cfg.FS
-	if fsys == nil {
-		fsys = fsjournal.OS{}
-	}
+	fsys := imp.fsys()
 	var all []string
 	for _, r := range roots {
 		all = append(all, r...)
