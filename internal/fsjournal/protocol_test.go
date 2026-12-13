@@ -1024,3 +1024,29 @@ func TestRetireMakesAnExistingKeepersDirectoryPathDurable(t *testing.T) {
 		t.Fatalf("both the keeper and the retired file are gone: %v", tree)
 	}
 }
+
+func TestCopyRollbackMakesTheSourcesDirectoryPathDurable(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/M/.keep", nil)
+	for _, d := range []string{"/downloads/New", "/downloads/New/Sub"} {
+		if err := e.ffs.Mkdir(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unsyncedFile(t, e.ffs, "/downloads/New/Sub/movie.mkv", "release")
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Place("/downloads/New/Sub/movie.mkv", "/library/M/M.mkv", fsjournal.PlaceCopy)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.Crash()
+	tree := e.ffs.Tree()
+	if tree["/downloads/New/Sub/movie.mkv"].Content != sha("release") && tree["/library/M/M.mkv"].Content != sha("release") {
+		t.Fatalf("rollback lost both the source and its copy: %v", tree)
+	}
+}

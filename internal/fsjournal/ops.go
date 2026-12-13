@@ -485,7 +485,7 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			if err := syncFile(fsys, o.src, srcInfo); err != nil {
 				return err
 			}
-			if err := syncDirs(fsys, filepath.Dir(o.src)); err != nil {
+			if err := syncPath(fsys, filepath.Dir(o.src)); err != nil {
 				return err
 			}
 		default:
