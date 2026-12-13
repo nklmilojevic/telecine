@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
@@ -254,3 +256,51 @@ func TestAnImportWaitsForLegacyCleanupStartupCouldNotConvert(t *testing.T) {
 }
 
 func imp(env *testEnv) *importer.Importer { return newTestImporter(env) }
+
+func TestAMoveCopiesWhenTheFilesystemCannotHardLink(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.ENOTSUP, syscall.EMLINK} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			env := setupTestEnv(t)
+			imp := newTestImporter(env, func(cfg *importer.Config) {
+				cfg.FS = hookfs.New(func(op, from, to string) error {
+					if op == "link" {
+						return &os.LinkError{Op: op, Old: from, New: to, Err: errno}
+					}
+					return nil
+				})
+			})
+			src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+			generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+			want := readFile(t, src)
+			res := importOnce(t, imp, env, "dl-1", filepath.Dir(src), importer.TransferModeMove)
+			if !bytes.Equal(readFile(t, res.DestinationPath), want) {
+				t.Fatal("the library copy does not hold the download")
+			}
+			if _, err := os.Lstat(src); !os.IsNotExist(err) {
+				t.Fatalf("the moved source is still there: %v", err)
+			}
+		})
+	}
+	t.Run("other link errors still fail", func(t *testing.T) {
+		env := setupTestEnv(t)
+		imp := newTestImporter(env, func(cfg *importer.Config) {
+			cfg.FS = hookfs.New(func(op, from, to string) error {
+				if op == "link" {
+					return &os.LinkError{Op: op, Old: from, New: to, Err: syscall.EIO}
+				}
+				return nil
+			})
+		})
+		src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+		generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+		if _, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+			DownloadID: "dl-1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP",
+			SourcePath: filepath.Dir(src), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove,
+		}); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("import = %v, want the I/O error", err)
+		}
+		if _, err := os.Lstat(src); err != nil {
+			t.Fatalf("source: %v", err)
+		}
+	})
+}

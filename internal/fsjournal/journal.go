@@ -63,7 +63,8 @@ const (
 type PlaceMode uint8
 
 const (
-	// PlaceLink hard-links, falling back to a copy across filesystems.
+	// PlaceLink hard-links, falling back to a copy across filesystems or
+	// where the filesystem cannot hard-link the file.
 	PlaceLink PlaceMode = 0
 	// PlaceCopy always copies. It keeps the value it had before modes
 	// became flags.
