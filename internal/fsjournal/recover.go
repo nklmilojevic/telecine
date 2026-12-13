@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -221,13 +222,29 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 
 // resolveParentSteps cleans path, resolving each ".." the way the kernel
 // would: the parent of a real directory is its lexical parent, but a ".."
-// after a symlink is refused rather than cleaned to the wrong directory.
+// after a symlink is refused rather than cleaned to the wrong directory. A
+// relative path is resolved from the working directory. A trailing "/" or
+// "/." is kept, so a root named that way still traverses a final symlink.
 func resolveParentSteps(fsys FS, path string) (string, error) {
+	slashed := filepath.ToSlash(path)
+	follow := strings.HasSuffix(slashed, "/") || strings.HasSuffix(slashed, "/.")
+	cur, err := resolveSteps(fsys, path)
+	if err != nil || !follow || cur == string(filepath.Separator) {
+		return cur, err
+	}
+	return cur + string(filepath.Separator), nil
+}
+
+func resolveSteps(fsys FS, path string) (string, error) {
 	if !slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
 		return filepath.Clean(path), nil
 	}
 	if !filepath.IsAbs(path) {
-		return path, errors.New("relative path contains \"..\"")
+		wd, err := os.Getwd()
+		if err != nil {
+			return path, err
+		}
+		path = wd + string(filepath.Separator) + path
 	}
 	cur := string(filepath.Separator)
 	for _, c := range strings.Split(filepath.ToSlash(path), "/") {

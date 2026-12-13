@@ -251,3 +251,32 @@ func TestRecoverSweepsARootWithAnOrdinaryParentStep(t *testing.T) {
 	}
 	assertMissing(t, stale)
 }
+
+func TestRecoverSweepsARelativeRootWithAnOrdinaryParentStep(t *testing.T) {
+	e := newRealEnv(t)
+	e.write("instance/.keep", "")
+	stale := e.write("data/a"+fsjournal.TempFileSuffix, "x")
+	t.Chdir(e.root)
+	report, err := fsjournal.Recover(context.Background(), e.st, []string{"instance/../data"})
+	if err != nil || report.TempCleanupErr != nil {
+		t.Fatalf("recover = %v, temp cleanup error %v", err, report.TempCleanupErr)
+	}
+	assertMissing(t, stale)
+}
+
+func TestRecoverSweepsASymlinkedRootNamedWithATrailingSeparator(t *testing.T) {
+	for _, suffix := range []string{"/", "/."} {
+		t.Run(suffix, func(t *testing.T) {
+			e := newRealEnv(t)
+			stale := e.write("real/a"+fsjournal.TempFileSuffix, "x")
+			if err := os.Symlink(e.path("real"), e.path("link")); err != nil {
+				t.Fatal(err)
+			}
+			report, err := fsjournal.Recover(context.Background(), e.st, []string{e.path("link") + suffix})
+			if err != nil || report.TempCleanupErr != nil {
+				t.Fatalf("recover = %v, temp cleanup error %v", err, report.TempCleanupErr)
+			}
+			assertMissing(t, stale)
+		})
+	}
+}
