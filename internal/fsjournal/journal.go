@@ -680,9 +680,9 @@ func (g *Group) validate(ctx context.Context) error {
 				o.srcID, err = stat(o.src, false)
 			}
 		case KindRemoveSource:
-			// A keeper the group does not place must be proven to hold the
-			// download's bytes, so the download is read in full.
-			if written[o.dst] == nil {
+			// A keeper the group does not place from this download must be
+			// proven to hold its bytes, so the download is read in full.
+			if w := written[o.dst]; w == nil || w.src != o.src {
 				o.srcID, err = full(o.src)
 			} else {
 				o.srcID, err = stat(o.src, false)

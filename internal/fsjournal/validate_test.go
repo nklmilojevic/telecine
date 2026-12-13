@@ -155,6 +155,30 @@ func TestRemoveSourceNeedsAKeeperWithTheDownloadsBytes(t *testing.T) {
 		assertContent(t, src, "release")
 		assertMissing(t, keeper)
 	})
+	t.Run("identical keeper placed from another file", func(t *testing.T) {
+		e := newRealEnv(t)
+		src := e.write("downloads/movie.mkv", "release")
+		other := e.write("downloads/copy/movie.mkv", "release")
+		keeper := e.path("library/M/M.mkv")
+		g := e.begin()
+		g.Place(other, keeper, fsjournal.PlaceCopy)
+		g.RemoveSource(src, keeper)
+		if err := g.Intend(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Apply(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Commit(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Finish(ctx); err != nil {
+			t.Fatal(err)
+		}
+		assertMissing(t, src)
+		assertContent(t, other, "release")
+		assertContent(t, keeper, "release")
+	})
 }
 
 func TestFirstLinkPlacementRefusesASourceChangedAfterIntend(t *testing.T) {
