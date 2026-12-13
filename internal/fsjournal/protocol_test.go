@@ -1298,7 +1298,7 @@ func TestRecoverReportsARootItCannotUse(t *testing.T) {
 	if err := os.Symlink(e.path("real/sub"), e.path("link")); err != nil {
 		t.Fatal(err)
 	}
-	for _, root := range []string{e.path("link") + "/..", "relative/library"} {
+	for _, root := range []string{e.path("link") + "/.."} {
 		report, err := fsjournal.Recover(context.Background(), e.st, []string{root})
 		if err != nil {
 			t.Fatalf("recover with root %q: %v", root, err)

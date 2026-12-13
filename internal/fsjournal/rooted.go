@@ -37,9 +37,10 @@ type root struct {
 	real string
 }
 
-// resolveRoots resolves the usable roots among paths. A root that is
-// relative or contains ".." is never used, and is returned in the error so
-// the user is told.
+// resolveRoots resolves the usable roots among paths. A relative root is
+// resolved from the working directory, as the kernel would. A root whose
+// ".." cannot be resolved is never used, and is returned in the error so the
+// user is told.
 func resolveRoots(paths []string) ([]root, error) {
 	var roots []root
 	var errs []error
@@ -47,11 +48,16 @@ func resolveRoots(paths []string) ([]root, error) {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
+		abs := p
 		if !filepath.IsAbs(p) {
-			errs = append(errs, fmt.Errorf("root %q is not an absolute path; not used", p))
-			continue
+			wd, err := os.Getwd()
+			if err != nil {
+				errs = append(errs, fmt.Errorf("root %q: %w; not used", p, err))
+				continue
+			}
+			abs = wd + string(filepath.Separator) + p
 		}
-		clean, ok := resolveParentSteps(p)
+		clean, ok := resolveParentSteps(abs)
 		if !ok {
 			// Cleaning would resolve ".." lexically, not through symlinks,
 			// and name a directory that was not configured.
