@@ -1,14 +1,17 @@
 package library_test
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -108,5 +111,46 @@ func TestDeleteMovieFileReportsAnUnknownFile(t *testing.T) {
 	e := newMoveEnv(t, nil)
 	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID+1); !errors.Is(err, library.ErrMovieFileNotFound) {
 		t.Fatalf("DeleteMovieFile(unknown) = %v, want ErrMovieFileNotFound", err)
+	}
+}
+
+func TestDeleteMovieFileWaitingOnAMoveDeletesTheMovedFile(t *testing.T) {
+	var gate renameGate
+	e := newMoveEnv(t, func(string) fsjournal.FS { return gate.fs() })
+	ctx, cancel := context.WithTimeout(e.ctx, 30*time.Second)
+	defer cancel()
+	dest := filepath.Join(e.rootB, "Arrival (2016)")
+	entered, release := gate.arm()
+	var once sync.Once
+	open := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(open)
+	moved := make(chan error, 1)
+	go func() {
+		_, err := e.move(dest)
+		moved <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-moved:
+		t.Fatalf("the move finished without renaming the folder: %v", err)
+	case <-ctx.Done():
+		t.Fatal("the move never renamed the folder")
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- e.svc.DeleteMovieFile(ctx, e.fileID) }()
+	if err := fsjournal.WaitForContention(ctx, e.st, fsjournal.Movie(e.movieID)); err != nil {
+		t.Fatalf("the delete did not wait for the move: %v", err)
+	}
+	open()
+	for _, done := range []chan error{moved, deleted} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.assertForgotten()
+	for _, p := range []string{filepath.Join(dest, "Arrival (2016).mkv"), e.src} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s after deleting the moved file: %v", p, err)
+		}
 	}
 }
