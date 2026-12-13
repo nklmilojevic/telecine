@@ -169,6 +169,16 @@ func (action pendingCleanupAction) subtitleCleanup() bool {
 	return action.IsSidecar || action.SidecarStagePath != "" || action.BoundVideo != nil
 }
 
+// syncDir flushes a directory's entries.
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Sync()
+}
+
 func unknownKinds(actions []pendingCleanupAction) string {
 	var kinds []string
 	for _, a := range actions {

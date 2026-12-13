@@ -62,7 +62,7 @@ func (b *blockingMockDownloadClient) GetItems(ctx context.Context) ([]download.D
 // while E02's video remains in the download, attempt 2 scans only E02 (so every file in impRes is
 // newly imported and hasAlreadyImportedEpisodeFiles is false). The scheduler must STILL reconcile
 // E01's durable pending sidecar before persisting completion and removing client data.
-func TestTVMovePackRecoversEarlierEpisodeSidecarWhenRetryImportsOnlySecondEpisode(t *testing.T) {
+func TestTVMovePackRetryInstallsEveryEpisodeWithItsSubtitle(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot := filepath.Join(tmp, "tv")
@@ -100,8 +100,8 @@ func TestTVMovePackRecoversEarlierEpisodeSidecarWhenRetryImportsOnlySecondEpisod
 		t.Fatal(err)
 	}
 
-	// Block E01's subtitle destination with a directory so E01 video moves & commits, E01 sidecar fails,
-	// and E02 remains untouched in packDir for attempt 2.
+	// Block E01's subtitle destination with a directory so E01's subtitle, and with it E01,
+	// cannot be installed, and E02 remains untouched in packDir for attempt 2.
 	seasonDir := filepath.Join(seriesRow.Path, "Season 01")
 	ep1SubDest := filepath.Join(seasonDir, "Severance - S01E01 - Episode 1.en.srt")
 	ep2SubDest := filepath.Join(seasonDir, "Severance - S01E02 - Episode 2.en.srt")
@@ -151,7 +151,7 @@ func TestTVMovePackRecoversEarlierEpisodeSidecarWhenRetryImportsOnlySecondEpisod
 		return svc
 	}
 
-	// Attempt 1: E01 video moves & commits; E01 sidecar fails -> blocked, client NOT removed, E02 still in packDir.
+	// Attempt 1: E01's subtitle fails, so E01 does not commit -> blocked, client NOT removed, both videos still in packDir.
 	svc1 := newSvc()
 	poll1, err := svc1.RefreshMonitoredDownloads(ctx)
 	if err != nil {
@@ -163,8 +163,8 @@ func TestTVMovePackRecoversEarlierEpisodeSidecarWhenRetryImportsOnlySecondEpisod
 	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("client item must NOT be removed after E01 sidecar failure, removed=%v", removed)
 	}
-	if _, err := os.Stat(ep1Vid); !os.IsNotExist(err) {
-		t.Fatalf("expected E01 source video already moved out of packDir, stat err=%v", err)
+	if _, err := os.Stat(ep1Vid); err != nil {
+		t.Fatalf("expected E01 source video kept in packDir with its uninstalled subtitle, stat err=%v", err)
 	}
 	if _, err := os.Stat(ep2Vid); err != nil {
 		t.Fatalf("expected E02 source video still in packDir for retry, stat err=%v", err)
@@ -487,7 +487,7 @@ func TestTVSidecarRetryWithSampleVideoAndUnnumberedSubtitleAcrossRestart(t *test
 // When the organized subtitle path is a symlink pointing to another regular file inside the
 // series directory (e.g. an episode video), sidecar retry must reject the symlink leaf and
 // leave the target episode bytes completely intact.
-func TestTVSidecarRetryRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
+func TestTVSidecarImportRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot := filepath.Join(tmp, "tv")
@@ -564,7 +564,7 @@ func TestTVSidecarRetryRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Attempt 1: initial importer commits video, rejects symlink subtitle leaf.
+	// Attempt 1: the symlink subtitle leaf is rejected, and with it its video.
 	poll1, err := svc.RefreshMonitoredDownloads(ctx)
 	if err != nil {
 		t.Fatalf("poll1: %v", err)
@@ -574,14 +574,11 @@ func TestTVSidecarRetryRejectsSymlinkLeafPointingInsideSeriesDir(t *testing.T) {
 	}
 
 	ep, err := st.ReadQueries().GetEpisode(ctx, episodes[0].ID)
-	if err != nil || !ep.EpisodeFileID.Valid {
-		t.Fatalf("episode video was not committed before retry: %+v, %v", ep, err)
-	}
-	if got, err := os.ReadFile(strings.TrimSuffix(symlinkSubDest, ".en.srt") + ".mkv"); err != nil || string(got) != "ep1-video-bytes" {
-		t.Fatalf("committed episode video = %q, %v", got, err)
+	if err != nil || ep.EpisodeFileID.Valid {
+		t.Fatalf("episode video committed without its subtitle: %+v, %v", ep, err)
 	}
 
-	// Attempt 2: retry path MUST ALSO reject the symlink subtitle leaf and keep protectedFile intact.
+	// Attempt 2: the retry MUST ALSO reject the symlink subtitle leaf and keep protectedFile intact.
 	poll2, err := svc.RefreshMonitoredDownloads(ctx)
 	if err != nil {
 		t.Fatalf("poll2: %v", err)

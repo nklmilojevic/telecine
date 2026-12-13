@@ -57,12 +57,8 @@ type EpisodeCandidateAssessment struct {
 	AlreadyImported bool
 	DestinationNoOp bool // The destination already links every matched episode and shares the source inode.
 	SingleVideo     bool // The scan retained exactly one video, before matching episodes.
-}
-
-// EpisodeSidecarCandidates is the resolved pool shared by preflight and transfer.
-type EpisodeSidecarCandidates struct {
-	Paths       []string
-	DownloadDir string
+	// Sidecars are the extra files installed beside the video with it.
+	Sidecars []EpisodeSidecarIntent
 }
 
 // ImportEpisodeRequest describes a completed TV download (single episode, multi-episode, or season pack).
@@ -88,8 +84,8 @@ type ImportEpisodeRequest struct {
 	Protocol            domain.Protocol
 	CanMoveFiles        bool
 	IndexerFlags        domain.IndexerFlag
-	ValidateCandidates  func(candidates []EpisodeCandidateAssessment, sidecars EpisodeSidecarCandidates) error
-	PlanSidecars        func(candidates []EpisodeCandidateAssessment, sidecars EpisodeSidecarCandidates) ([]EpisodeSidecarIntent, error)
+	// ValidateCandidates may refuse the planned import before anything changes.
+	ValidateCandidates func(candidates []EpisodeCandidateAssessment) error
 }
 
 // ImportedEpisodeFile describes a single video file imported into a series library folder.
@@ -153,6 +149,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return nil, fmt.Errorf("get series %d: %w", req.Series.ID, err)
 	}
 	series := mergeSeriesWithDB(seriesFromSQLC(seriesRow), req.Series)
+	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Series(series.ID)); err != nil {
+		return nil, err
+	}
 
 	// Collect already-imported episode IDs for this DownloadID so partial season-pack
 	// retries skip already-imported episodes without falsely skipping remaining ones.
@@ -210,15 +209,6 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	settled, err := j.Settle(ctx, lock)
 	if err != nil {
 		return nil, fmt.Errorf("finish unfinished file operations: %w", err)
-	}
-
-	proofs := make(videoProofs)
-	blockedSidecars, err := imp.reconcileSidecarPromotions(ctx, series.ID, seriesDir, matchedRoot, req.DownloadID, req.DownloadClientID, proofs)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := CleanupStaleTempFiles(ctx, []string{seriesDir}); err != nil {
-		return nil, err
 	}
 
 	dbEpRows, eerr := imp.store.ReadQueries().ListEpisodesBySeries(ctx, series.ID)
@@ -299,31 +289,18 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				if resolveErr != nil {
 					return &ImportEpisodeResult{SkippedFiles: skippedSamples, Kept: settled.Problems}, resolveErr
 				}
-				_, cleanupErr := imp.reconcilePendingEpisodeCleanup(ctx, series.ID, req.DownloadID, req.DownloadClientID, importedEps, "", seriesDir, matchedRoot, allowedDirs, existingByID)
 				return &ImportEpisodeResult{
 					ImportedFiles:   resolvedFiles,
 					SkippedFiles:    skippedSamples,
 					AlreadyImported: true,
 					Kept:            settled.Problems,
-				}, cleanupErr
+				}, nil
 			}
 		}
 		return &ImportEpisodeResult{SkippedFiles: skippedSamples}, err
 	}
 
-	allPending, perr := imp.loadPendingCleanup(ctx, seriesPendingCleanupKey(series.ID))
-	if perr != nil {
-		return nil, perr
-	}
-
-	// Restore subtitles an interrupted replacement left in a backup before
-	// staging a new one.
-	if rerr := imp.reconcileSeriesSidecarBackups(ctx, existingRows, seriesDir, matchedRoot, allPending); rerr != nil {
-		return nil, rerr
-	}
-
 	sidecarPool, extraExts := collectSidecarPool(resolvedSource, matchedDownloadDir, scanRes.NonVideoFiles, req.ExtraFileExtensions)
-	claimedSidecars := make(map[string]bool)
 
 	result := &ImportEpisodeResult{
 		SkippedFiles: append([]SkippedImportFile(nil), scanRes.SkippedSamples...),
@@ -440,25 +417,34 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 	}
 
-	var sidecarIntents []EpisodeSidecarIntent
-	if (req.ValidateCandidates != nil || req.PlanSidecars != nil) && len(prepared) > 0 {
-		assessments := make([]EpisodeCandidateAssessment, 0, len(prepared))
-		for i := range prepared {
-			item := &prepared[i]
-			existingFiles, err := existingFilesForEpisodes(item.matchedEpisodes, dbEpisodesByID, existingByID)
+	sidecarVideos := make([]sidecarVideo, 0, len(prepared))
+	for i := range prepared {
+		item := &prepared[i]
+		if !item.alreadyImported {
+			if item.destinationPath, err = destinationPath(*item); err != nil {
+				return result, err
+			}
+			existing, _, err := matchingEpisodeDestination(item.cand.Path, item.destinationPath, item.matchedEpisodes, existingByID)
 			if err != nil {
 				return result, err
 			}
-			if !item.alreadyImported {
-				item.destinationPath, err = destinationPath(*item)
-				if err != nil {
-					return result, err
-				}
-				existing, _, err := matchingEpisodeDestination(item.cand.Path, item.destinationPath, item.matchedEpisodes, existingByID)
-				if err != nil {
-					return result, err
-				}
-				item.destinationNoOp = existing.ID > 0
+			item.destinationNoOp = existing.ID > 0
+		}
+		sidecarVideos = append(sidecarVideos, sidecarVideo{
+			source: item.cand.Path, dest: item.destinationPath, episodes: item.matchedEpisodes,
+			skip: item.alreadyImported || item.destinationNoOp,
+		})
+	}
+	sidecarPlan, claimedSidecars, err := planEpisodeSidecars(sidecarVideos, sidecarPool, extraExts, isSingleVideo, seriesDir, matchedRoot, mode)
+	if err != nil {
+		return result, err
+	}
+	if req.ValidateCandidates != nil && len(prepared) > 0 {
+		assessments := make([]EpisodeCandidateAssessment, 0, len(prepared))
+		for i, item := range prepared {
+			existingFiles, err := existingFilesForEpisodes(item.matchedEpisodes, dbEpisodesByID, existingByID)
+			if err != nil {
+				return result, err
 			}
 			assessments = append(assessments, EpisodeCandidateAssessment{
 				SourcePath:      item.cand.Path,
@@ -471,19 +457,11 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				AlreadyImported: item.alreadyImported,
 				DestinationNoOp: item.destinationNoOp,
 				SingleVideo:     isSingleVideo,
+				Sidecars:        slices.Clone(sidecarPlan[i]),
 			})
 		}
-		sidecars := EpisodeSidecarCandidates{Paths: slices.Clone(sidecarPool), DownloadDir: matchedDownloadDir}
-		if req.ValidateCandidates != nil {
-			if err := req.ValidateCandidates(assessments, sidecars); err != nil {
-				return result, err
-			}
-		}
-		if req.PlanSidecars != nil {
-			sidecarIntents, err = req.PlanSidecars(assessments, sidecars)
-			if err != nil {
-				return result, err
-			}
+		if err := req.ValidateCandidates(assessments); err != nil {
+			return result, err
 		}
 	}
 
@@ -561,7 +539,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	}
 
 	// Report committed members of this download whose source videos already moved and are
-	// absent from the retry scan, finishing their subtitle cleanup, before processing remaining candidates.
+	// absent from the retry scan before processing remaining candidates.
 	var absentImported []domain.Episode
 	if len(importedEpisodeIDs) > 0 {
 		presentAlreadyIDs := make(map[int64]struct{})
@@ -584,19 +562,15 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	}
 	if len(absentImported) > 0 {
 		sortMatchedEpisodes(absentImported)
-		cleanedPaths, cleanupErr := imp.reconcilePendingEpisodeCleanup(ctx, series.ID, req.DownloadID, req.DownloadClientID, absentImported, "", seriesDir, matchedRoot, allowedDirs, existingByID)
-		for _, cp := range cleanedPaths {
-			claimedSidecars[filepath.Clean(cp)] = true
-		}
-		resolvedFiles, resolveErr := resolveExistingEpisodeFiles(absentImported, dbEpisodesByID, existingByID, mode)
+		resolvedFiles, err := resolveExistingEpisodeFiles(absentImported, dbEpisodesByID, existingByID, mode)
 		appendImportedFiles(resolvedFiles...)
 		historySkippedCount++
-		if err := errors.Join(cleanupErr, resolveErr); err != nil {
+		if err != nil {
 			return result, err
 		}
 	}
 
-	for _, item := range prepared {
+	for i, item := range prepared {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
@@ -605,14 +579,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		newEF := item.newEF
 
 		if item.alreadyImported {
-			cleanedPaths, cleanupErr := imp.reconcilePendingEpisodeCleanup(ctx, series.ID, req.DownloadID, req.DownloadClientID, matchedEpisodes, cand.Path, seriesDir, matchedRoot, allowedDirs, existingByID)
-			for _, cp := range cleanedPaths {
-				claimedSidecars[filepath.Clean(cp)] = true
-			}
-			resolvedFiles, resolveErr := resolveExistingEpisodeFiles(matchedEpisodes, dbEpisodesByID, existingByID, mode)
+			resolvedFiles, err := resolveExistingEpisodeFiles(matchedEpisodes, dbEpisodesByID, existingByID, mode)
 			appendImportedFiles(resolvedFiles...)
 			historySkippedCount++
-			if err := errors.Join(cleanupErr, resolveErr); err != nil {
+			if err != nil {
 				return result, err
 			}
 			continue
@@ -626,16 +596,13 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 		}
 
-		plannedPath := item.destinationPath
-		if plannedPath == "" {
-			plannedPath, err = destinationPath(item)
-		} else {
-			plannedPath, err = resolveEpisodeDestination(matchedRoot, seriesDir, plannedPath)
-		}
+		destPath, err := resolveEpisodeDestination(matchedRoot, seriesDir, item.destinationPath)
 		if err != nil {
 			return result, err
 		}
-		destPath := plannedPath
+		if destPath != item.destinationPath {
+			return result, fmt.Errorf("episode destination changed during validation: %q", item.destinationPath)
+		}
 		relPath, err := filepath.Rel(seriesDir, destPath)
 		if err != nil {
 			return result, fmt.Errorf("compute relative episode path: %w", err)
@@ -673,24 +640,6 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		if err != nil {
 			return result, err
 		}
-		if len(supersededRows) > 0 {
-			pending, err := imp.loadPendingCleanup(ctx, seriesPendingCleanupKey(series.ID))
-			if err != nil {
-				return result, err
-			}
-			if len(pending) > 0 {
-				replacedFiles := make(map[int64]sqlc.EpisodeFile, len(supersededRows))
-				for _, row := range supersededRows {
-					replacedFiles[row.ID] = row
-				}
-				replacing := buildCommittedEpisodeCleanPaths(seriesDir, matchedRoot, replacedFiles)
-				for _, action := range pending {
-					if isCommittedLibraryPath(action.KeepPath, replacing) || actionMatchesEpisodes(action, matchedIDSet, "") {
-						return result, fmt.Errorf("retry pending import cleanup before replacing the retained episode file %q", action.KeepPath)
-					}
-				}
-			}
-		}
 		// A pre-journal backup beside a replaced file may be its only copy;
 		// replacing the row would lose what ties the backup to it (I6).
 		for _, row := range supersededRows {
@@ -727,12 +676,13 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			seriesDir:   seriesDir,
 			root:        matchedRoot,
 			kept:        buildCommittedEpisodeCleanPaths(seriesDir, matchedRoot, keptPaths),
-			needDigest:  attemptID != 0 || len(sidecarPool) > 0,
+			needDigest:  attemptID != 0,
 			probeResult: cand.MediaInfo,
+			sidecars:    sidecarPlan[i],
 		}
 		placed, finishErr, err := imp.importEpisodeVideo(ctx, j, lock, video, func(destID fileIdentity, mi *domain.MediaInfo) (func(q *sqlc.Queries) error, *domain.EpisodeFile, error) {
 			newEF.MediaInfo = mi
-			return imp.episodeImportCommit(ctx, series, newEF, matchedEpisodes, supersededRows, existingAtSameInodeID, req, cand.Path, destPath, attemptID, destID, sidecarIntents, now)
+			return imp.episodeImportCommit(ctx, series, newEF, matchedEpisodes, supersededRows, existingAtSameInodeID, req, cand.Path, destPath, attemptID, destID, now)
 		})
 		result.Kept = append(result.Kept, placed.kept...)
 		if err != nil {
@@ -771,36 +721,6 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 		}
 
-		// Transfer matched subtitles/sidecars before returning any post-commit cleanup error so
-		// pending subtitles are not skipped when the committed episode is marked already-imported on retry.
-		retireIDs := make(map[string]struct{})
-		transferredExtras, sidecarErr := imp.transferMatchedSidecars(
-			ctx,
-			series.ID,
-			retireIDs,
-			cand.Path,
-			proofs,
-			blockedSidecars,
-			episodeVideoBinding{
-				SeriesID: series.ID, FileID: createdEF.ID, EpisodeIDs: episodeIDsForImport(matchedEpisodes),
-				Destination: destPath, Identity: placed.identity,
-			},
-			seriesDir,
-			matchedRoot,
-			allowedDirs,
-			req.DownloadID,
-			req.DownloadClientID,
-			episodeIDsForImport(matchedEpisodes),
-			matchedEpisodes,
-			sidecarPool,
-			extraExts,
-			claimedSidecars,
-			mode,
-			isSingleVideo,
-			allPending,
-		)
-		retireErr := imp.updatePendingCleanup(ctx, seriesPendingCleanupKey(series.ID), retireIDs, nil, now)
-
 		appendImportedFiles(ImportedEpisodeFile{
 			EpisodeFile:     createdEF,
 			Episodes:        matchedEpisodes,
@@ -808,11 +728,11 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			TransferUsed:    placed.used,
 			ReplacedFiles:   replacedDomain,
 			RecycledFiles:   placed.recycled,
-			ExtraFiles:      transferredExtras,
+			ExtraFiles:      placed.extras,
 		})
 
-		if postCommitErr := errors.Join(finishErr, sidecarErr, retireErr); postCommitErr != nil {
-			return result, postCommitErr
+		if finishErr != nil {
+			return result, finishErr
 		}
 	}
 
@@ -1091,7 +1011,6 @@ func (imp *Importer) episodeImportCommit(
 	destPath string,
 	attemptID int64,
 	destID fileIdentity,
-	sidecarIntents []EpisodeSidecarIntent,
 	now time.Time,
 ) (func(q *sqlc.Queries) error, *domain.EpisodeFile, error) {
 	createParams, err := createEpisodeFileParams(newFile)
@@ -1174,11 +1093,6 @@ func (imp *Importer) episodeImportCommit(
 			video := committedEpisodeVideo{
 				EpisodeIDs: episodeIDsForImport(matchedEpisodes), Destination: destPath, Identity: destID,
 			}
-			for _, intent := range sidecarIntents {
-				if intent.VideoSource == sourceFilePath && intent.VideoDestination == destPath {
-					video.Sidecars = append(video.Sidecars, intent)
-				}
-			}
 			if err := recordEpisodeImportCommit(ctx, q, attemptID, efRow.ID, sourceFilePath, video); err != nil {
 				return err
 			}
@@ -1210,6 +1124,8 @@ type episodeVideo struct {
 	// receipts and subtitle bindings verify.
 	needDigest  bool
 	probeResult *domain.MediaInfo
+	// sidecars are installed beside the video in its group.
+	sidecars []EpisodeSidecarIntent
 }
 
 // placedEpisodeVideo is what a committed episode video group did.
@@ -1218,6 +1134,7 @@ type placedEpisodeVideo struct {
 	identity fileIdentity
 	used     TransferMode
 	recycled []string
+	extras   []string
 	kept     []fsjournal.Problem
 }
 
@@ -1250,21 +1167,26 @@ func (imp *Importer) importEpisodeVideo(
 	}()
 
 	ops := 0
+	placeMode := fsjournal.PlaceLink
+	if v.mode == TransferModeCopy {
+		placeMode = fsjournal.PlaceCopy
+	}
 	if !v.sameInode {
-		placeMode := fsjournal.PlaceLink
-		if v.mode == TransferModeCopy {
-			placeMode = fsjournal.PlaceCopy
-		}
 		g.Place(v.source, v.dest, placeMode)
 		ops++
 	}
 	var recycle []fsjournal.OpOption
-	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && len(v.superseded) > 0 {
-		// The bin is a configured root; the journal never creates a root.
-		if err := os.MkdirAll(bin, 0o750); err != nil {
-			return out, nil, fmt.Errorf("create recycle bin: %w", err)
+	retire := func(path, keeper string) error {
+		if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && recycle == nil {
+			// The bin is a configured root; the journal never creates a root.
+			if err := os.MkdirAll(bin, 0o750); err != nil {
+				return fmt.Errorf("create recycle bin: %w", err)
+			}
+			recycle = append(recycle, fsjournal.RecycleTo(bin))
 		}
-		recycle = append(recycle, fsjournal.RecycleTo(bin))
+		g.Retire(path, keeper, recycle...)
+		ops++
+		return nil
 	}
 	for _, row := range v.superseded {
 		oldPath, err := storedRowPathChecked(row.Path, row.RelativePath, v.seriesDir)
@@ -1284,8 +1206,9 @@ func (imp *Importer) importEpisodeVideo(
 		} else if err != nil {
 			return out, nil, fmt.Errorf("inspect replaced episode file %q: %w", oldPath, err)
 		}
-		g.Retire(oldPath, v.dest, recycle...)
-		ops++
+		if err := retire(oldPath, v.dest); err != nil {
+			return out, nil, err
+		}
 		if oldPath != v.dest && len(recycle) == 0 && !hasCommittedSameDirStem(oldPath, v.kept, v.dest) {
 			for _, sub := range subtitle.ScanVideoSubtitles(oldPath, nil, subtitle.Settings{}) {
 				if !sub.Embedded && sub.Path != "" {
@@ -1298,6 +1221,27 @@ func (imp *Importer) importEpisodeVideo(
 	if v.mode == TransferModeMove {
 		g.RemoveSource(v.source, v.dest)
 		ops++
+	}
+	for _, sc := range v.sidecars {
+		same, err := SameFile(sc.Source, sc.Destination)
+		if err != nil {
+			return out, nil, err
+		}
+		if !same {
+			if _, err := os.Lstat(sc.Destination); err == nil {
+				if err := retire(sc.Destination, sc.Destination); err != nil {
+					return out, nil, err
+				}
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return out, nil, fmt.Errorf("inspect sidecar destination %q: %w", sc.Destination, err)
+			}
+			g.Place(sc.Source, sc.Destination, placeMode)
+		}
+		if v.mode == TransferModeMove {
+			g.RemoveSource(sc.Source, sc.Destination)
+		}
+		ops++
+		out.extras = append(out.extras, sc.Destination)
 	}
 
 	if ops > 0 {
@@ -1405,215 +1349,6 @@ func (c *committedImports) movedEpisodes(files map[int64]sqlc.EpisodeFile, episo
 	return episodesFromIDSet(ids, episodes)
 }
 
-const longSidecarBackupDir = ".telecine-sidecar-backups"
-
-func sidecarBackupPath(dest string) string {
-	if len(filepath.Base(dest))+len(BackupFileSuffix) <= maxTempNameLen {
-		return dest + BackupFileSuffix
-	}
-	return filepath.Join(filepath.Dir(dest), longSidecarBackupDir, filepath.Base(dest))
-}
-
-func readLongSidecarBackups(dir string) ([]os.DirEntry, error) {
-	info, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("sidecar backup path %q is not a directory", dir)
-	}
-	return os.ReadDir(dir)
-}
-
-// reconcileSeriesSidecarBackups restores or disposes of the subtitle backups
-// an interrupted subtitle replacement left beside the series' videos.
-func (imp *Importer) reconcileSeriesSidecarBackups(
-	ctx context.Context,
-	existingRows []sqlc.EpisodeFile,
-	seriesDir string,
-	matchedRoot string,
-	pendingActions []pendingCleanupAction,
-) error {
-	stemsByDir := make(map[string][]string)
-	for _, row := range existingRows {
-		rowPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
-		if rowPath == "" {
-			continue
-		}
-		leafOld, cerr := resolveContainedLeaf(seriesDir, rowPath)
-		if cerr != nil {
-			continue
-		}
-		if _, cerr := resolveContainedLeaf(matchedRoot, leafOld); cerr != nil {
-			continue
-		}
-		dir := filepath.Clean(filepath.Dir(leafOld))
-		stem := strings.TrimSuffix(filepath.Base(leafOld), filepath.Ext(leafOld))
-		if stem != "" {
-			stemsByDir[dir] = append(stemsByDir[dir], stem)
-		}
-	}
-
-	dirs := make([]string, 0, len(stemsByDir))
-	for dir := range stemsByDir {
-		dirs = append(dirs, dir)
-	}
-	sort.Strings(dirs)
-	for _, dir := range dirs {
-		entries, rerr := os.ReadDir(dir)
-		if rerr != nil {
-			if errors.Is(rerr, os.ErrNotExist) {
-				continue
-			}
-			return fmt.Errorf("read directory %q for sidecar backups: %w", dir, rerr)
-		}
-		stems := stemsByDir[dir]
-		reconcile := func(backupPath, origName string) error {
-			if origName == "" || IsVideoFile(origName) {
-				return nil
-			}
-			for _, stem := range stems {
-				if !hasStemPrefix(origName, stem) {
-					continue
-				}
-				backup, err := resolveContainedLeaf(seriesDir, backupPath)
-				if err != nil {
-					return err
-				}
-				if _, err := resolveContainedLeaf(matchedRoot, backup); err != nil {
-					return err
-				}
-				original, err := resolveContainedLeaf(seriesDir, filepath.Join(dir, origName))
-				if err != nil {
-					return err
-				}
-				if _, err := resolveContainedLeaf(matchedRoot, original); err != nil {
-					return err
-				}
-				return imp.reconcileInterruptedSidecarBackupPath(ctx, backup, original, matchedRoot, pendingActions)
-			}
-			return nil
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			var origName string
-			switch {
-			case strings.HasSuffix(name, BackupFileSuffix):
-				origName = strings.TrimSuffix(name, BackupFileSuffix)
-				if tagPos := strings.LastIndex(origName, backupRowTagPrefix); tagPos > 0 {
-					if _, ok := parsePositiveRowID(origName[tagPos+len(backupRowTagPrefix):]); ok {
-						continue
-					}
-				}
-			default:
-				continue
-			}
-			// Old truncated names end in a digest rather than the sidecar extension.
-			// Only a retry that knows the original name can reconcile those backups.
-			if ext := filepath.Ext(origName); len(ext) == 17 {
-				if _, err := strconv.ParseUint(ext[1:], 16, 64); err == nil {
-					continue
-				}
-			}
-			if err := reconcile(filepath.Join(dir, name), origName); err != nil {
-				return err
-			}
-		}
-		longDir := filepath.Join(dir, longSidecarBackupDir)
-		longEntries, err := readLongSidecarBackups(longDir)
-		if err != nil {
-			return err
-		}
-		for _, entry := range longEntries {
-			backupPath := filepath.Join(longDir, entry.Name())
-			if backupPath == sidecarBackupPath(filepath.Join(dir, entry.Name())) {
-				if err := reconcile(backupPath, entry.Name()); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func (imp *Importer) reconcileInterruptedSidecarBackup(
-	ctx context.Context,
-	sidecarDest string,
-	matchedRoot string,
-	pendingActions []pendingCleanupAction,
-) error {
-	backupPath := sidecarBackupPath(sidecarDest)
-	paths := []string{backupPath}
-	if legacy := backupPathForDest(sidecarDest); legacy != backupPath {
-		if info, err := os.Lstat(filepath.Dir(backupPath)); err == nil && !info.IsDir() {
-			return fmt.Errorf("sidecar backup path %q is not a directory", filepath.Dir(backupPath))
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		paths = append(paths, legacy)
-	}
-	for _, backupPath := range paths {
-		if err := imp.reconcileInterruptedSidecarBackupPath(ctx, backupPath, sidecarDest, matchedRoot, pendingActions); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (imp *Importer) reconcileInterruptedSidecarBackupPath(
-	ctx context.Context,
-	backupPath string,
-	sidecarDest string,
-	matchedRoot string,
-	pendingActions []pendingCleanupAction,
-) error {
-	binfo, berr := os.Lstat(backupPath)
-	if errors.Is(berr, os.ErrNotExist) {
-		return nil
-	}
-	if berr != nil {
-		return fmt.Errorf("lstat sidecar backup %q: %w", backupPath, berr)
-	}
-	if binfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: refusing symlink sidecar backup %q", ErrPathTraversal, backupPath)
-	}
-	if !binfo.Mode().IsRegular() {
-		return fmt.Errorf("sidecar backup %q is not a regular file (mode %s)", backupPath, binfo.Mode())
-	}
-
-	if hasPendingReplacedActionForPath(pendingActions, backupPath) {
-		// Tracked by pendingCleanupKindReplaced: defer disposal to executePendingCleanupAction
-		// so KeepIdentity is verified via verifyRetainedCopy before deleting or recycling.
-		return nil
-	}
-
-	renameFn := imp.cfg.TransferHooks.renameFn()
-	destInfo, derr := os.Lstat(sidecarDest)
-	if errors.Is(derr, os.ErrNotExist) {
-		if err := renameFn(backupPath, sidecarDest); err != nil {
-			return fmt.Errorf("restore interrupted sidecar backup %q -> %q: %w", backupPath, sidecarDest, err)
-		}
-		return nil
-	}
-	if derr != nil {
-		return fmt.Errorf("lstat sidecar destination %q during backup reconciliation: %w", sidecarDest, derr)
-	}
-	if destInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: refusing symlink sidecar destination %q during backup reconciliation", ErrPathTraversal, sidecarDest)
-	}
-	if !destInfo.Mode().IsRegular() {
-		return fmt.Errorf("sidecar destination %q is not a regular file during backup reconciliation (mode %s)", sidecarDest, destInfo.Mode())
-	}
-
-	if _, rerr := imp.disposeBackedUpFile(ctx, backupPath, sidecarDest, matchedRoot); rerr != nil {
-		return rerr
-	}
-	return nil
-}
-
 func buildCommittedEpisodeCleanPaths(seriesDir, matchedRoot string, existingByID map[int64]sqlc.EpisodeFile) map[string]struct{} {
 	committedCleanPaths := make(map[string]struct{}, len(existingByID))
 	for _, row := range existingByID {
@@ -1631,96 +1366,6 @@ func buildCommittedEpisodeCleanPaths(seriesDir, matchedRoot string, existingByID
 		committedCleanPaths[filepath.Clean(leafPath)] = struct{}{}
 	}
 	return committedCleanPaths
-}
-
-func (imp *Importer) executeEpisodePendingActions(
-	ctx context.Context,
-	seriesID int64,
-	seriesDir string,
-	matchedRoot string,
-	allowedDirs []string,
-	existingByID map[int64]sqlc.EpisodeFile,
-	actions []pendingCleanupAction,
-) ([]string, error) {
-	if len(actions) == 0 {
-		return nil, nil
-	}
-	committedCleanPaths := buildCommittedEpisodeCleanPaths(seriesDir, matchedRoot, existingByID)
-	return imp.executeEpisodePendingActionsWithCommitted(ctx, seriesID, seriesDir, matchedRoot, allowedDirs, committedCleanPaths, actions)
-}
-
-func (imp *Importer) executeEpisodePendingActionsWithCommitted(
-	ctx context.Context,
-	seriesID int64,
-	seriesDir string,
-	matchedRoot string,
-	allowedDirs []string,
-	committedCleanPaths map[string]struct{},
-	actions []pendingCleanupAction,
-) ([]string, error) {
-	if len(actions) == 0 {
-		return nil, nil
-	}
-	retireIDs := make(map[string]struct{}, len(actions))
-	var cleanedSourcePaths []string
-	var errs []error
-	proofs := make(videoProofs)
-	for _, act := range actions {
-		retire, _, _, aerr := imp.executePendingCleanupActionWithProofs(ctx, proofs, act, seriesDir, matchedRoot, allowedDirs, committedCleanPaths)
-		if aerr != nil {
-			errs = append(errs, aerr)
-		}
-		if retire {
-			retireIDs[act.ID] = struct{}{}
-			if act.Kind == pendingCleanupKindSource && aerr == nil {
-				cleanedSourcePaths = append(cleanedSourcePaths, act.Path)
-			}
-		}
-	}
-	if len(retireIDs) > 0 {
-		if uerr := imp.updatePendingCleanup(ctx, seriesPendingCleanupKey(seriesID), retireIDs, nil, imp.cfg.Clock().UTC()); uerr != nil {
-			errs = append(errs, uerr)
-		}
-	}
-	return cleanedSourcePaths, errors.Join(errs...)
-}
-
-func (imp *Importer) reconcilePendingEpisodeCleanup(
-	ctx context.Context,
-	seriesID int64,
-	downloadID string,
-	downloadClientID int64,
-	matchedEpisodes []domain.Episode,
-	candidatePath string,
-	seriesDir string,
-	matchedRoot string,
-	allowedDirs []string,
-	existingByID map[int64]sqlc.EpisodeFile,
-) ([]string, error) {
-	pendingActions, err := imp.loadPendingCleanup(ctx, seriesPendingCleanupKey(seriesID))
-	if err != nil {
-		return nil, err
-	}
-	if len(pendingActions) == 0 {
-		return nil, nil
-	}
-
-	epIDSet := make(map[int64]struct{}, len(matchedEpisodes))
-	for _, ep := range matchedEpisodes {
-		epIDSet[ep.ID] = struct{}{}
-	}
-
-	var toRun []pendingCleanupAction
-	for _, act := range pendingActions {
-		if !act.matchesDownload(downloadID, downloadClientID) {
-			continue
-		}
-		if !actionMatchesEpisodes(act, epIDSet, candidatePath) {
-			continue
-		}
-		toRun = append(toRun, act)
-	}
-	return imp.executeEpisodePendingActions(ctx, seriesID, seriesDir, matchedRoot, allowedDirs, existingByID, toRun)
 }
 
 func collectSidecarPool(
@@ -1838,247 +1483,6 @@ func hasStemPrefix(fileName, vidStem string) bool {
 	base := strings.TrimSuffix(fileName, ext)
 	_, ok := TrimCaseFoldStemPrefix(base, vidStem)
 	return ok
-}
-
-func (imp *Importer) transferMatchedSidecars(
-	ctx context.Context,
-	seriesID int64,
-	retireIDs map[string]struct{},
-	videoSrcPath string,
-	proofs videoProofs,
-	blockedSidecars map[string]error,
-	video episodeVideoBinding,
-	seriesDir string,
-	matchedRoot string,
-	allowedDirs []string,
-	downloadID string,
-	downloadClientID int64,
-	matchedEpIDs []int64,
-	matchedEpisodes []domain.Episode,
-	sidecarPool []string,
-	allowedExts map[string]struct{},
-	claimed map[string]bool,
-	videoMode TransferMode,
-	isSingleVideo bool,
-	pendingActions []pendingCleanupAction,
-) ([]string, error) {
-	if len(sidecarPool) == 0 {
-		return nil, nil
-	}
-
-	srcStem := strings.TrimSuffix(filepath.Base(videoSrcPath), filepath.Ext(videoSrcPath))
-	srcDir := filepath.Clean(filepath.Dir(videoSrcPath))
-	destBase := strings.TrimSuffix(video.Destination, filepath.Ext(video.Destination))
-
-	var transferred []string
-	var cleanupErrs []error
-	for _, sidecarSrc := range sidecarPool {
-		if claimed[sidecarSrc] {
-			continue
-		}
-		ext := filepath.Ext(sidecarSrc)
-		if _, ok := allowedExts[strings.ToLower(ext)]; !ok {
-			continue
-		}
-
-		sidecarName := filepath.Base(sidecarSrc)
-		sidecarStem := strings.TrimSuffix(sidecarName, ext)
-		sameDir := filepath.Clean(filepath.Dir(sidecarSrc)) == srcDir
-
-		suffix := ""
-		matched := false
-		if sameDir {
-			if trimmedSuffix, ok := TrimCaseFoldStemPrefix(sidecarStem, srcStem); ok {
-				matched = true
-				suffix = trimmedSuffix
-			}
-		}
-		if !matched {
-			if parsedSidecar := parser.ParseEpisodePath(sidecarSrc); parsedSidecar != nil && hasParsedEpisodeTarget(parsedSidecar) {
-				if sameEpisodeNumberSet(parsedSidecar, matchedEpisodes) {
-					matched = true
-					suffix = extractLanguageTagSuffix(sidecarStem)
-				}
-			} else if isSingleVideo && sameDir && !HasSampleName(sidecarSrc) {
-				matched = true
-				suffix = extractLanguageTagSuffix(sidecarStem)
-			}
-		}
-
-		if !matched {
-			continue
-		}
-
-		rawSidecarDest := destBase + suffix + ext
-		if hasDotDotSegment(rawSidecarDest) {
-			return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("%w: invalid sidecar destination %q", ErrPathTraversal, rawSidecarDest))...)
-		}
-		sidecarDest, err := ensureContainedNonSymlinkLeaf(seriesDir, rawSidecarDest)
-		if err != nil {
-			return transferred, errors.Join(append(cleanupErrs, err)...)
-		}
-		if _, err := ensureContainedNonSymlinkLeaf(matchedRoot, sidecarDest); err != nil {
-			return transferred, errors.Join(append(cleanupErrs, err)...)
-		}
-
-		if err := blockedSidecarPath(blockedSidecars, sidecarDest); err != nil {
-			cleanupErrs = append(cleanupErrs, err)
-			continue
-		}
-
-		// Reconcile any leftover backup from a prior interrupted subtitle replacement
-		// before inspecting sidecarDest or staging a new replacement.
-		if rerr := imp.reconcileInterruptedSidecarBackup(ctx, sidecarDest, matchedRoot, pendingActions); rerr != nil {
-			return transferred, errors.Join(append(cleanupErrs, rerr)...)
-		}
-
-		sameSidecar, err := SameFile(sidecarSrc, sidecarDest)
-		if err != nil {
-			return transferred, errors.Join(append(cleanupErrs, err)...)
-		}
-		if sameSidecar {
-			claimed[sidecarSrc] = true
-			transferred = append(transferred, sidecarDest)
-			continue
-		}
-
-		preSidecarSrcID, srcIDErr := captureFileIdentity(ctx, sidecarSrc)
-		if srcIDErr != nil {
-			return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("inspect sidecar source %q: %w", sidecarSrc, srcIDErr))...)
-		}
-
-		oldSidecarID, lerr := captureFileIdentity(ctx, sidecarDest)
-		destExists := lerr == nil
-		if !destExists && !errors.Is(lerr, os.ErrNotExist) {
-			return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("inspect sidecar destination %q: %w", sidecarDest, lerr))...)
-		}
-
-		sidecarMode := videoMode
-		if sidecarMode == "" {
-			sidecarMode = TransferModeCopy
-		}
-
-		var actions []pendingCleanupAction
-		var sidecarDestID fileIdentity
-		var stagedSidecar string
-		if destExists {
-			stagedSidecar = tempPathForDest(sidecarDest)
-			stageMode := sidecarMode
-			if stageMode == TransferModeMove {
-				stageMode = TransferModeCopy
-			}
-			if _, err := TransferFile(ctx, sidecarSrc, stagedSidecar, stageMode, imp.cfg.TransferHooks); err != nil {
-				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("stage sidecar %q: %w", sidecarSrc, err))...)
-			}
-			sidecarDestID, err = captureFileIdentity(ctx, stagedSidecar)
-			if err != nil {
-				_ = os.Remove(stagedSidecar)
-				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("inspect staged sidecar %q: %w", stagedSidecar, err))...)
-			}
-			if sidecarDestID.ContentHash != preSidecarSrcID.ContentHash {
-				_ = os.Remove(stagedSidecar)
-				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("staged sidecar %q differs from source", stagedSidecar))...)
-			}
-			actions = append(actions, newPendingCleanupAction(pendingCleanupKindReplaced, downloadID, downloadClientID, matchedEpIDs, sidecarBackupPath(sidecarDest), sidecarDest, oldSidecarID))
-			if sidecarMode == TransferModeMove {
-				actions = append(actions, newPendingCleanupAction(pendingCleanupKindSource, downloadID, downloadClientID, matchedEpIDs, sidecarSrc, sidecarDest, preSidecarSrcID))
-			}
-		} else {
-			res, err := TransferFile(ctx, sidecarSrc, sidecarDest, sidecarMode, imp.cfg.TransferHooks)
-			if err != nil {
-				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("transfer sidecar %q: %w", sidecarSrc, err))...)
-			}
-			if sidecarMode == TransferModeMove && res.FallbackCopied {
-				sidecarDestID, err = captureFileIdentity(ctx, sidecarDest)
-				if err != nil {
-					cleanupErrs = append(cleanupErrs, fmt.Errorf("inspect transferred sidecar destination %q: %w", sidecarDest, err))
-				} else if sidecarDestID.ContentHash != preSidecarSrcID.ContentHash {
-					cleanupErrs = append(cleanupErrs, fmt.Errorf("transferred sidecar %q differs from source", sidecarDest))
-				} else {
-					actions = append(actions, newPendingCleanupAction(pendingCleanupKindSource, downloadID, downloadClientID, matchedEpIDs, sidecarSrc, sidecarDest, preSidecarSrcID))
-				}
-			}
-		}
-
-		for i := range actions {
-			actions[i].IsSidecar = true
-			actions[i].KeepIdentity = &sidecarDestID
-			actions[i].SourcePath = filepath.Clean(videoSrcPath)
-			actions[i].BoundVideo = &video
-			if destExists {
-				actions[i].SidecarStagePath = sidecarStagePath(sidecarDest)
-			}
-		}
-		key := seriesPendingCleanupKey(seriesID)
-		if err := imp.updatePendingCleanup(ctx, key, nil, actions, imp.cfg.Clock().UTC()); err != nil {
-			return transferred, errors.Join(append(cleanupErrs, err)...)
-		}
-		if destExists {
-			if err := proofs.verify(ctx, imp.store, seriesDir, &video); err != nil {
-				return transferred, errors.Join(append(cleanupErrs, err)...)
-			}
-			stage := actions[0].SidecarStagePath
-			if err := moveVerifiedSidecarFileNoReplace(ctx, stagedSidecar, stage, sidecarDestID, imp.cfg.TransferHooks); err != nil {
-				_, restoreErr := imp.reconcileSidecarPromotion(ctx, proofs, key, seriesDir, matchedRoot, actions[0], actions, false)
-				stageErr := fmt.Errorf("preserve staged subtitle %q: %w", stagedSidecar, err)
-				return transferred, errors.Join(append(cleanupErrs, stageErr, restoreErr)...)
-			}
-			if err := stageSidecarBackup(ctx, sidecarDest, actions[0].Path, oldSidecarID, imp.cfg.TransferHooks); err != nil {
-				return transferred, errors.Join(append(cleanupErrs, err)...)
-			}
-			promoted, err := imp.reconcileSidecarPromotion(ctx, proofs, key, seriesDir, matchedRoot, actions[0], actions, true)
-			if err != nil {
-				_, restoreErr := imp.reconcileSidecarPromotion(ctx, proofs, key, seriesDir, matchedRoot, actions[0], actions, false)
-				return transferred, errors.Join(append(cleanupErrs, err, restoreErr)...)
-			}
-			if !promoted {
-				return transferred, errors.Join(append(cleanupErrs, fmt.Errorf("staged subtitle unavailable; preserved original subtitle %q", sidecarDest))...)
-			}
-			for i := range actions {
-				actions[i].SidecarStagePath = ""
-			}
-		}
-		for _, action := range actions {
-			retire, _, _, err := imp.executePendingCleanupActionWithProofs(ctx, proofs, action, seriesDir, matchedRoot, allowedDirs, nil)
-			if err != nil {
-				cleanupErrs = append(cleanupErrs, err)
-			}
-			if retire {
-				retireIDs[action.ID] = struct{}{}
-			}
-		}
-
-		claimed[sidecarSrc] = true
-		transferred = append(transferred, sidecarDest)
-	}
-
-	return transferred, errors.Join(cleanupErrs...)
-}
-
-func blockedSidecarPath(blocked map[string]error, dest string) error {
-	for _, path := range []string{dest, sidecarStagePath(dest), sidecarBackupPath(dest)} {
-		if err := blocked[filepath.Clean(path)]; err != nil {
-			return fmt.Errorf("subtitle %q is held by an unresolved replacement: %w", dest, err)
-		}
-	}
-	return nil
-}
-
-func stageSidecarBackup(ctx context.Context, dest, backup string, identity fileIdentity, hooks TransferHooks) error {
-	if dir := filepath.Dir(backup); dir != filepath.Dir(dest) {
-		if err := os.Mkdir(dir, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("create sidecar backup directory %q: %w", dir, err)
-		}
-		if info, err := os.Lstat(dir); err != nil {
-			return err
-		} else if !info.IsDir() {
-			return fmt.Errorf("sidecar backup path %q is not a directory", dir)
-		}
-	}
-	if err := moveVerifiedSidecarFileNoReplace(ctx, dest, backup, identity, hooks); err != nil {
-		return fmt.Errorf("backup existing sidecar %q: %w", dest, err)
-	}
-	return nil
 }
 
 func sameEpisodeNumberSet(parsed *domain.ParsedEpisodeInfo, matched []domain.Episode) bool {

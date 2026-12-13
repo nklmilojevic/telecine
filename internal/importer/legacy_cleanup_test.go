@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1038,4 +1039,27 @@ func TestStartupKeepsASeriesCleanupListItCannotProve(t *testing.T) {
 	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
 		t.Fatalf("a kept series list is not pending: %v %v", pending, err)
 	}
+}
+
+// savePendingCleanupTx writes a cleanup list the way imports did before
+// they ran on the file journal.
+func savePendingCleanupTx(ctx context.Context, q *sqlc.Queries, key string, actions []pendingCleanupAction, now time.Time) error {
+	if len(actions) == 0 {
+		if err := q.DeleteSetting(ctx, key); err != nil {
+			return fmt.Errorf("delete pending cleanup %q: %w", key, err)
+		}
+		return nil
+	}
+	raw, err := json.Marshal(actions)
+	if err != nil {
+		return fmt.Errorf("marshal pending cleanup %q: %w", key, err)
+	}
+	if _, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       key,
+		ValueJson: string(raw),
+		UpdatedAt: now.UTC().Format(time.RFC3339Nano),
+	}); err != nil {
+		return fmt.Errorf("save pending cleanup %q: %w", key, err)
+	}
+	return nil
 }

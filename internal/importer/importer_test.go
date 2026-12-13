@@ -1503,21 +1503,11 @@ func TestMovieRetryRequiresDownloadRootContainmentForSourceCleanup(t *testing.T)
 
 	srcFile := filepath.Join(roDir, "Arrival.2016.1080p.WEB-DL.x264-CONTAIN.mkv")
 	generateTestVideo(t, srcFile, 2, oldTime)
-	resolvedSrc := mustEvalPath(t, srcFile)
 	if err := os.Chmod(roDir, 0o555); err != nil {
 		t.Fatal(err)
 	}
 
-	impWithRoot := newTestImporter(env, func(cfg *importer.Config) {
-		cfg.TransferHooks = importer.TransferHooks{
-			Rename: func(oldpath, newpath string) error {
-				if filepath.Clean(oldpath) == filepath.Clean(resolvedSrc) {
-					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-				}
-				return os.Rename(oldpath, newpath)
-			},
-		}
-	})
+	impWithRoot := newTestImporter(env)
 
 	req := importer.ImportRequest{
 		DownloadID:   "dl-contain-retry",

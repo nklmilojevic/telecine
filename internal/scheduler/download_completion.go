@@ -222,10 +222,6 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 			return downloadNeedsRecovery, nil
 		}
 	} else {
-		pending, err := s.loadTVPendingSidecars(ctx, key.clientID, key.mediaID, key.downloadID)
-		if err != nil || len(pending) > 0 {
-			return downloadNeedsRecovery, err
-		}
 		completed, err := importer.EpisodeDownloadCompleted(ctx, s.store, key.episodeDownload(title))
 		if err != nil {
 			return downloadNeedsRecovery, err

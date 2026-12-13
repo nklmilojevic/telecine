@@ -49,6 +49,9 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 		return nil, fmt.Errorf("get series %d: %w", series.ID, err)
 	}
 	mergedSeries := mergeSeriesWithDB(seriesFromSQLC(seriesRow), series)
+	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Series(mergedSeries.ID)); err != nil {
+		return nil, err
+	}
 
 	seriesDir, matchedRoot, err := imp.resolveSeriesDestinationDir(ctx, mergedSeries, domain.DefaultTVNamingConfig())
 	if err != nil {
@@ -71,13 +74,6 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	// Finish any interrupted import first, so no half-applied group is
 	// mistaken for library content.
 	if _, err := imp.journal([]string{matchedRoot}).Settle(ctx, lock); err != nil {
-		return nil, err
-	}
-	pendingCleanup, err := imp.loadPendingCleanup(ctx, seriesPendingCleanupKey(mergedSeries.ID))
-	if err != nil {
-		return nil, err
-	}
-	if err := imp.reconcileSeriesSidecarBackups(ctx, existingRows, seriesDir, matchedRoot, pendingCleanup); err != nil {
 		return nil, err
 	}
 

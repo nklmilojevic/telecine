@@ -23,6 +23,8 @@ var (
 	ErrEpisodeDownloadUnproven = errors.New("no import record proves the whole download imported")
 	// ErrEpisodeVideoChanged means an imported video no longer matches its receipt.
 	ErrEpisodeVideoChanged = errors.New("imported video no longer matches its import record")
+
+	errVideoUnbound = errors.New("import record does not name an installed video")
 )
 
 // EpisodeDownloadKey identifies one client generation of a TV download.
@@ -190,9 +192,9 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 			Destination: video.Destination, Identity: video.Identity,
 		}
 		if err := proofs.verify(ctx, imp.store, seriesDir, binding); err != nil {
-			if errors.Is(err, ErrUnboundEpisodeSidecar) {
+			if errors.Is(err, errVideoUnbound) {
 				return fmt.Errorf("%w: %q imported from %q: %s", ErrEpisodeVideoChanged, video.Destination, receipt.SourcePath,
-					strings.TrimPrefix(err.Error(), ErrUnboundEpisodeSidecar.Error()+": "))
+					strings.TrimPrefix(err.Error(), errVideoUnbound.Error()+": "))
 			}
 			return fmt.Errorf("verify video imported from %q: %w", receipt.SourcePath, err)
 		}
@@ -265,4 +267,82 @@ func recordSourceInventory(ctx context.Context, root string) (map[string]fileIde
 		inventory[path] = id
 	}
 	return inventory, nil
+}
+
+// videoProofs remembers bindings verified during one series-locked operation,
+// so a proof does not rehash the same video twice.
+type videoProofs map[string]struct{}
+
+func (p videoProofs) verify(ctx context.Context, st *store.Store, seriesDir string, v *episodeVideoBinding) error {
+	if v == nil {
+		return errVideoUnbound
+	}
+	key := fmt.Sprintf("%s\x00%d\x00%d\x00%v\x00%s\x00%+v", filepath.Clean(seriesDir), v.SeriesID, v.FileID, v.EpisodeIDs, v.Destination, v.Identity)
+	if _, ok := p[key]; ok {
+		return nil
+	}
+	if err := v.verify(ctx, st, seriesDir); err != nil {
+		return err
+	}
+	if p != nil {
+		p[key] = struct{}{}
+	}
+	return nil
+}
+
+type episodeVideoBinding struct {
+	SeriesID    int64        `json:"seriesId"`
+	FileID      int64        `json:"fileId"`
+	EpisodeIDs  []int64      `json:"episodeIds"`
+	Destination string       `json:"destination"`
+	Identity    fileIdentity `json:"identity"`
+}
+
+func (v *episodeVideoBinding) verify(ctx context.Context, st *store.Store, seriesDir string) error {
+	if v == nil || v.SeriesID <= 0 || v.FileID <= 0 || len(v.EpisodeIDs) == 0 {
+		return errVideoUnbound
+	}
+	q := st.ReadQueries()
+	file, err := q.GetEpisodeFile(ctx, v.FileID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errVideoUnbound
+	}
+	if err != nil {
+		return err
+	}
+	path, err := storedRowPathChecked(file.Path, file.RelativePath, seriesDir)
+	if err != nil {
+		return err
+	}
+	if file.SeriesID != v.SeriesID || path != v.Destination {
+		return errVideoUnbound
+	}
+	for _, episodeID := range v.EpisodeIDs {
+		ep, err := q.GetEpisode(ctx, episodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errVideoUnbound
+		}
+		if err != nil {
+			return err
+		}
+		if ep.SeriesID != v.SeriesID || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != file.ID {
+			return fmt.Errorf("%w: episode link changed for %d", errVideoUnbound, episodeID)
+		}
+	}
+	path, err = ensureContainedNonSymlinkLeaf(seriesDir, path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	matches, err := v.Identity.matchesFile(ctx, path, info)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("%w: installed video %q changed", errVideoUnbound, path)
+	}
+	return nil
 }

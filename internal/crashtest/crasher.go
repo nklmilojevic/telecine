@@ -5,7 +5,6 @@ package crashtest
 
 import (
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -13,7 +12,6 @@ import (
 	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
-	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
 // StepKind is the class of an abort point.
@@ -131,42 +129,6 @@ func (c *Crasher) rel(p string) string {
 		p = r
 	}
 	return sourceHoldDigest.ReplaceAllString(p, ".telecine-source-*")
-}
-
-// TransferHooks wraps inner so that every link, rename and remove is an
-// abort point before it happens. Nil inner hooks fall back to the os calls.
-func (c *Crasher) TransferHooks(inner importer.TransferHooks) importer.TransferHooks {
-	link, rename, remove, renameNoReplace := inner.Link, inner.Rename, inner.Remove, inner.RenameNoReplace
-	if link == nil {
-		link = os.Link
-	}
-	if rename == nil {
-		rename = os.Rename
-	}
-	if remove == nil {
-		remove = os.Remove
-	}
-	if renameNoReplace == nil {
-		renameNoReplace = importer.RenameNoReplace
-	}
-	return importer.TransferHooks{
-		Link: func(oldname, newname string) error {
-			c.Step(StepLink, c.rel(oldname)+" -> "+c.rel(newname))
-			return link(oldname, newname)
-		},
-		Rename: func(oldpath, newpath string) error {
-			c.Step(StepRename, c.rel(oldpath)+" -> "+c.rel(newpath))
-			return rename(oldpath, newpath)
-		},
-		Remove: func(name string) error {
-			c.Step(StepRemove, c.rel(name))
-			return remove(name)
-		},
-		RenameNoReplace: func(oldpath, newpath string) error {
-			c.Step(StepRename, c.rel(oldpath)+" -> "+c.rel(newpath)+" (no replace)")
-			return renameNoReplace(oldpath, newpath)
-		},
-	}
 }
 
 // FS wraps inner so that every change the file journal makes to the

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -193,24 +192,6 @@ func storeRecycleBin(ctx context.Context, w *World) error {
 // with EXDEV, as when downloads and the library are separate file systems.
 func crossDevice(w *World, cfg *importer.Config) {
 	cfg.HardlinkEnabled = false
-	exdev := func(op, src, dst string) error {
-		if strings.HasPrefix(src, w.Downloads+string(filepath.Separator)) {
-			return &os.LinkError{Op: op, Old: src, New: dst, Err: syscall.EXDEV}
-		}
-		return nil
-	}
-	cfg.TransferHooks.Link = func(src, dst string) error {
-		if err := exdev("link", src, dst); err != nil {
-			return err
-		}
-		return os.Link(src, dst)
-	}
-	cfg.TransferHooks.Rename = func(src, dst string) error {
-		if err := exdev("rename", src, dst); err != nil {
-			return err
-		}
-		return os.Rename(src, dst)
-	}
 	cfg.FS = hookfs.CrossDevice(w.Downloads, nil)
 }
 
