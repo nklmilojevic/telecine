@@ -539,6 +539,14 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			}
 			return refuse("%q is missing and %q is not the renamed entry", o.src, o.dst)
 		}
+		if stashed != nil && stashed.srcID.sameInode(fsys, dstInfo) {
+			// The destination is the stashed original, which can share the
+			// source's inode. Unless it is in its hold, it was never moved
+			// aside or is already back, and nothing was renamed over it.
+			if _, held, err := exists(fsys, stashed.hold); err != nil || !held {
+				return err
+			}
+		}
 		if atSrc {
 			if o.kind == KindRename && o.srcID.sameInode(fsys, srcInfo) {
 				// The restored name must be durable before the other goes.

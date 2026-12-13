@@ -1214,3 +1214,41 @@ func TestACommittedUpgradeThatLostItsKeeperKeepsTheOldFileInItsHold(t *testing.T
 		t.Fatalf("ops = %s", got)
 	}
 }
+
+func TestRollbackKeepsAnUnstashedDestinationThatIsAHardLinkOfTheRenameSource(t *testing.T) {
+	for _, applied := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unapplied", true: "retried_after_restore"}[applied], func(t *testing.T) {
+			e := newFaultEnv(t)
+			ctx := context.Background()
+			e.ffs.WriteFile("/library/M/M.mkv", []byte("old"))
+			if err := e.ffs.Link("/library/M/M.mkv", "/downloads/new.mkv"); err != nil {
+				t.Fatal(err)
+			}
+			g := e.begin()
+			g.Rename("/downloads/new.mkv", "/library/M/M.mkv")
+			g.Retire("/library/M/M.mkv", "/library/M/M.mkv")
+			if err := g.Intend(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if applied {
+				if err := g.Apply(ctx); err != nil {
+					t.Fatal(err)
+				}
+				// The stash is restored, then its hold cleanup fails.
+				e.fs.arm("syncdir", "/library/M")
+				if _, err := g.Close(ctx); !errors.Is(err, fsjournal.ErrPending) {
+					t.Fatalf("close = %v, want ErrPending", err)
+				}
+				e.lock.Unlock()
+				if _, err := e.j.Recover(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := g.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if e.content("/library/M/M.mkv") != sha("old") || e.content("/downloads/new.mkv") != sha("old") {
+				t.Fatalf("rollback dropped a name: %v", e.ffs.Tree())
+			}
+		})
+	}
+}
