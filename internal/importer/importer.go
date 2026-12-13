@@ -631,7 +631,7 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // already went through, and the catalog entry that still holds its file. The
 // download's current primary video must be the file that placement took, as
 // it is now; with no video left, a placement whose group removed the source
-// counts. The placed file must still be in the catalog, at its own path or
+// counts, but not with only rejected samples left. The placed file must still be in the catalog, at its own path or
 // renamed, or have been replaced by a committed successor that is; otherwise
 // the download is imported again.
 func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
@@ -739,15 +739,16 @@ func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path st
 }
 
 // currentPrimaryVideo returns the video an import of source would take
-// first, chosen as the import chooses it, or "" when source holds no
-// importable video: none at all, or only rejected samples. settled is
-// false while a video is still being written; no receipt answers then.
+// first, chosen as the import chooses it, or "" when source holds no video
+// at all. settled is false while a video is still being written, and when
+// only rejected samples are left: those prove nothing about which client job
+// the directory now holds, so no receipt answers then.
 func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, settled bool, err error) {
 	candidates, err := ScanDownloadCandidates(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
 	switch {
-	case errors.Is(err, ErrNoVideoFiles), errors.Is(err, ErrSampleOnly), errors.Is(err, ErrSourceNotFound):
+	case errors.Is(err, ErrNoVideoFiles), errors.Is(err, ErrSourceNotFound):
 		return "", nil, true, nil
-	case errors.Is(err, ErrDownloadNotReady):
+	case errors.Is(err, ErrDownloadNotReady), errors.Is(err, ErrSampleOnly):
 		return "", nil, false, nil
 	case err != nil:
 		return "", nil, false, fmt.Errorf("scan download %q: %w", source, err)

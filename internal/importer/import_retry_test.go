@@ -671,27 +671,44 @@ func generateLargeShortVideo(t *testing.T, outPath string, mtime time.Time) {
 	}
 }
 
-func TestARetryOfAMovedFeatureWithItsSampleLeftBehindIsAlreadyImported(t *testing.T) {
-	env := setupTestEnv(t)
-	imp := newTestImporter(env)
-	dir := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
-	feature := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
-	sample := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv")
-	generateTestVideo(t, feature, 3, env.now.Add(-time.Minute))
-	generateLargeShortVideo(t, sample, env.now.Add(-time.Minute))
-	if a, b := statSize(t, sample), statSize(t, feature); a <= b {
-		t.Fatalf("sample (%d bytes) must be larger than the feature (%d bytes)", a, b)
-	}
-	first := importOnce(t, imp, env, "dl-1", dir, importer.TransferModeMove)
-	if _, err := os.Lstat(feature); !os.IsNotExist(err) {
-		t.Fatalf("the moved feature is still there: %v", err)
-	}
-	res := importOnce(t, imp, env, "dl-1", dir, importer.TransferModeMove)
-	if !res.AlreadyImported || res.MovieFile.ID != first.MovieFile.ID {
-		t.Fatalf("retry: already=%v file=%d, want the imported file %d", res.AlreadyImported, res.MovieFile.ID, first.MovieFile.ID)
-	}
-	if _, err := os.Lstat(sample); err != nil {
-		t.Fatalf("the sample: %v", err)
+// A directory holding only videos the sample filter rejects proves nothing
+// about which client job it belongs to, so a moved import's receipt never
+// completes a job from it: the job is blocked and its files stay.
+func TestADirectoryWithOnlyRejectedSamplesIsNeverTakenAsImported(t *testing.T) {
+	for _, tc := range []struct{ name, id, left string }{
+		{"the moved job's sample left behind", "dl-1", "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv"},
+		{"another job reusing the directory", "dl-2", "Arrival.2016.2160p.WEB-DL.x265-NEW.mkv"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := setupTestEnv(t)
+			imp := newTestImporter(env)
+			dir := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+			feature := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+			generateTestVideo(t, feature, 3, env.now.Add(-time.Minute))
+			first := importOnce(t, imp, env, "dl-1", dir, importer.TransferModeMove)
+			if _, err := os.Lstat(feature); !os.IsNotExist(err) {
+				t.Fatalf("the moved feature is still there: %v", err)
+			}
+			left := filepath.Join(dir, tc.left)
+			generateLargeShortVideo(t, left, env.now.Add(-time.Minute))
+			td := domain.NewTrackedDownload(tc.id, 1, "Arrival.2016.1080p.WEB-DL.x264-GRP", domain.ProtocolTorrent, env.now)
+			res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+				DownloadID: tc.id, Title: td.Title, SourcePath: dir, MovieID: env.movie.ID,
+				Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove, TrackedDownload: &td,
+			})
+			if res != nil && res.AlreadyImported {
+				t.Fatal("a directory with only rejected samples completed the job")
+			}
+			if !errors.Is(err, importer.ErrSampleOnly) || td.State != domain.TrackedDownloadStateImportBlocked {
+				t.Fatalf("import = %v, state %q; want blocked as sample only", err, td.State)
+			}
+			if _, err := os.Lstat(left); err != nil {
+				t.Fatalf("the rejected video: %v", err)
+			}
+			if _, err := os.Lstat(first.DestinationPath); err != nil {
+				t.Fatalf("the imported file: %v", err)
+			}
+		})
 	}
 }
 
