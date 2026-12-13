@@ -91,8 +91,12 @@ func computeContentHash(ctx context.Context, fsys FS, path string, linfo fs.File
 	}
 	size := finfo.Size()
 	h := newContentHash(size)
-	if _, err := io.CopyN(h, cancellableReader{ctx: ctx, r: f}, size); err != nil {
+	nread, err := io.Copy(h, io.LimitReader(cancellableReader{ctx: ctx, r: f}, size))
+	if err != nil {
 		return "", err
+	}
+	if nread != size {
+		return "", io.ErrUnexpectedEOF
 	}
 	var trailing [1]byte
 	n, rerr := f.Read(trailing[:])

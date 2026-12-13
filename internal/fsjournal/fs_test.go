@@ -595,6 +595,7 @@ func TestCopyRefusesAStagedTempRewrittenInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmp := fsjournal.TempPathFor(dst)
+	rewritten := false
 	rewrite := func(fsjournal.Identity) error {
 		before, err := os.Lstat(tmp)
 		if err != nil {
@@ -603,10 +604,17 @@ func TestCopyRefusesAStagedTempRewrittenInPlace(t *testing.T) {
 		if err := os.WriteFile(tmp, []byte("RELEASE"), 0o644); err != nil {
 			return err
 		}
-		return os.Chtimes(tmp, before.ModTime(), before.ModTime())
+		if err := os.Chtimes(tmp, before.ModTime(), before.ModTime()); err != nil {
+			return err
+		}
+		rewritten = true
+		return nil
 	}
 	if _, err := fsjournal.CopyAtomic(ctx, fsjournal.OS{}, src, dst, want, rewrite); err == nil {
 		t.Fatal("published a staged temp whose bytes were rewritten")
+	}
+	if !rewritten {
+		t.Fatal("the staged temp was never rewritten, so the rejection proves nothing")
 	}
 	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("destination exists: %v", err)
@@ -664,6 +672,39 @@ func TestIdentityReportsAReadErrorAfterTheLastByte(t *testing.T) {
 			return nil, err
 		}
 		return &trailingErrFile{File: f, size: int64(len("release")), err: eio}, nil
+	}}
+	if _, _, err := fsjournal.CaptureIdentity(ctx, h, "/d/f"); !errors.Is(err, eio) {
+		t.Fatalf("identity read error = %v, want the I/O error", err)
+	}
+}
+
+// lastBytesErrFile returns its final bytes together with err, then EOF.
+type lastBytesErrFile struct {
+	fsjournal.File
+	size, read int64
+	err        error
+}
+
+func (f *lastBytesErrFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	f.read += int64(n)
+	if n > 0 && f.read >= f.size {
+		return n, f.err
+	}
+	return n, err
+}
+
+func TestIdentityReportsAReadErrorReturnedWithTheLastBytes(t *testing.T) {
+	ctx := context.Background()
+	ffs := faultfs.New()
+	ffs.WriteFile("/d/f", []byte("release"))
+	eio := errors.New("input/output error")
+	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
+		f, err := ffs.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		return &lastBytesErrFile{File: f, size: int64(len("release")), err: eio}, nil
 	}}
 	if _, _, err := fsjournal.CaptureIdentity(ctx, h, "/d/f"); !errors.Is(err, eio) {
 		t.Fatalf("identity read error = %v, want the I/O error", err)
