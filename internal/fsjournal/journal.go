@@ -152,7 +152,54 @@ func (j *Journal) including(paths []string) (*Journal, error) {
 	return &cp, nil
 }
 
-// groupRoots returns the roots the paths of ops are under, as given.
+// recordedRoot is a root as a group recorded it: the prefix its paths use
+// and the directory that prefix resolved to then.
+type recordedRoot struct {
+	Path string `json:"path"`
+	Real string `json:"real"`
+}
+
+// includingRecorded is including for roots a group recorded. Each must
+// still resolve to the directory it resolved to when it was recorded;
+// replaying in the directory it names now would change other files.
+func (j *Journal) includingRecorded(recorded []recordedRoot) (*Journal, error) {
+	paths := make([]string, 0, len(recorded))
+	for _, r := range recorded {
+		paths = append(paths, r.Path)
+	}
+	jr, err := j.including(paths)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range recorded {
+		i := slices.IndexFunc(jr.roots, func(c root) bool { return c.path == filepath.Clean(r.Path) })
+		if i < 0 || jr.roots[i].real != r.Real {
+			now := ""
+			if i >= 0 {
+				now = jr.roots[i].real
+			}
+			return nil, fmt.Errorf("root %q resolved to %q when the group was recorded and now resolves to %q; not replayed", r.Path, r.Real, now)
+		}
+	}
+	return jr, nil
+}
+
+// encodeRoots records the roots named by used with what they resolve to.
+func (j *Journal) encodeRoots(used []string) (string, error) {
+	slices.Sort(used)
+	recs := make([]recordedRoot, 0, len(used))
+	for _, base := range used {
+		i := slices.IndexFunc(j.roots, func(c root) bool { return c.path == base || c.real == base })
+		if i < 0 {
+			return "", fmt.Errorf("%q is not a root", base)
+		}
+		recs = append(recs, recordedRoot{Path: base, Real: j.roots[i].real})
+	}
+	raw, err := json.Marshal(recs)
+	return string(raw), err
+}
+
+// groupRoots returns the roots the paths of ops are under, as recorded.
 func (j *Journal) groupRoots(ops []*op) (string, error) {
 	var used []string
 	for _, o := range ops {
@@ -169,15 +216,13 @@ func (j *Journal) groupRoots(ops []*op) (string, error) {
 			}
 		}
 	}
-	slices.Sort(used)
-	raw, err := json.Marshal(used)
-	return string(raw), err
+	return j.encodeRoots(used)
 }
 
-func decodeRoots(rows []sqlc.FileOp) ([]string, error) {
-	var out []string
+func decodeRoots(rows []sqlc.FileOp) ([]recordedRoot, error) {
+	var out []recordedRoot
 	for _, row := range rows {
-		var roots []string
+		var roots []recordedRoot
 		if strings.TrimSpace(row.Roots) == "" {
 			continue
 		}

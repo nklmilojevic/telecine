@@ -3,7 +3,6 @@ package fsjournal
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -72,8 +71,7 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 			}
 		}
 	}
-	slices.Sort(used)
-	rawRoots, err := json.Marshal(used)
+	rawRoots, err := jr.encodeRoots(used)
 	if err != nil {
 		return Report{}, err
 	}
@@ -96,7 +94,7 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 				Dst:         cleanOrEmpty(lo.Dst),
 				HoldPath:    filepath.Clean(hold),
 				RecycleTo:   cleanOrEmpty(lo.RecycleTo),
-				Roots:       string(rawRoots),
+				Roots:       rawRoots,
 				SrcIdentity: lo.SrcID.encode(),
 				DstIdentity: lo.DstID.encode(),
 				CreatedAt:   now,

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -508,4 +509,37 @@ func TestARootUnderASearchOnlyAncestorIsUsable(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertContent(t, filepath.Join(lib, "Movie", "Movie.mkv"), "release")
+}
+
+func TestRecoveryRefusesARecordedRootThatNowResolvesElsewhere(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	e.write("real/M/old.mkv", "old")
+	e.write("real/M/new.mkv", "new")
+	twin := e.write("other/M/old.mkv", "old")
+	e.write("other/M/new.mkv", "new")
+	link := e.path("link")
+	if err := os.Symlink(e.path("real"), link); err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(link))
+	g := beginWith(e, j)
+	g.Retire(filepath.Join(link, "M/old.mkv"), filepath.Join(link, "M/new.mkv"))
+	e.applyAndCommit(g)
+	// The process stops before the retirement is finished, and the root's
+	// symlink is then pointed at another directory.
+	e.lock.Unlock()
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(e.path("other"), link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsjournal.Recover(ctx, e.st, []string{link}); err == nil || !strings.Contains(err.Error(), strconv.Quote(link)) {
+		t.Fatalf("recover = %v, want the moved root %q named", err, link)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "retire:applied" {
+		t.Fatalf("ops = %s, want the retirement still pending", got)
+	}
+	assertContent(t, twin, "old")
 }

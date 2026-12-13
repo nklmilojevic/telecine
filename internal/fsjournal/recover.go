@@ -118,7 +118,7 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 	if err != nil {
 		return report, err
 	}
-	if j, err = j.including(recorded); err != nil {
+	if j, err = j.includingRecorded(recorded); err != nil {
 		return report, err
 	}
 	groupID := rows[0].GroupID
