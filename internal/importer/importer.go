@@ -232,6 +232,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	if err != nil {
 		return block("Invalid destination root", err)
 	}
+	if err := ensureNoSymlinkBelowRoot(roots, imp.movieFolderPath(movie, roots)); err != nil {
+		return block("Invalid destination root", err)
+	}
 	if hasDotDotSegment(req.SourcePath) {
 		return block("Path traversal rejected", fmt.Errorf("%w: '..' segment in source path %q", ErrPathTraversal, req.SourcePath))
 	}
@@ -249,6 +252,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	}
 	resolvedSource, matchedDownloadDir, err := EnsureContainedInAny(allowedDirs, mappedSource)
 	if err != nil {
+		return block("Source path outside allowed download directories", err)
+	}
+	if err := ensureNoSymlinkBelowRoot(allowedDirs, mappedSource); err != nil {
 		return block("Source path outside allowed download directories", err)
 	}
 
@@ -318,6 +324,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	}
 	destPath, err := ensureContainedNonSymlinkLeaf(matchedRoot, rawDestPath)
 	if err != nil {
+		return block("Destination path escapes root folder", err)
+	}
+	if err := ensureNoSymlinkBelowRoot([]string{matchedRoot}, rawDestPath); err != nil {
 		return block("Destination path escapes root folder", err)
 	}
 	if _, err := os.Lstat(movieDir); err == nil {
@@ -872,18 +881,27 @@ func (imp *Importer) effectiveMappings(ctx context.Context) ([]domain.RemotePath
 	return out, nil
 }
 
+// movieFolderPath returns the movie's folder as configured, before any
+// symlink is resolved; "" when none can be built.
+func (imp *Importer) movieFolderPath(movie domain.Movie, roots []string) string {
+	if p := strings.TrimSpace(movie.Path); p != "" {
+		return p
+	}
+	baseRoot := strings.TrimSpace(movie.RootFolderPath)
+	if baseRoot == "" && len(roots) > 0 {
+		baseRoot = roots[0]
+	}
+	folder := imp.builder.BuildFolderName(movie)
+	if folder == "" {
+		return ""
+	}
+	return filepath.Join(baseRoot, folder)
+}
+
 func (imp *Importer) resolveMovieDestinationDir(movie domain.Movie, roots []string) (movieDir string, matchedRoot string, err error) {
-	candidatePath := strings.TrimSpace(movie.Path)
+	candidatePath := imp.movieFolderPath(movie, roots)
 	if candidatePath == "" {
-		baseRoot := strings.TrimSpace(movie.RootFolderPath)
-		if baseRoot == "" && len(roots) > 0 {
-			baseRoot = roots[0]
-		}
-		folder := imp.builder.BuildFolderName(movie)
-		if folder == "" {
-			return "", "", fmt.Errorf("%w: cannot build movie folder for movie %d", ErrInvalidConfiguration, movie.ID)
-		}
-		candidatePath = filepath.Join(baseRoot, folder)
+		return "", "", fmt.Errorf("%w: cannot build movie folder for movie %d", ErrInvalidConfiguration, movie.ID)
 	}
 
 	if hasDotDotSegment(candidatePath) {

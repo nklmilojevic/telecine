@@ -3,6 +3,7 @@ package importer_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -112,4 +113,49 @@ func TestAReusedDownloadDirectoryWithANewVideoIsImported(t *testing.T) {
 	if !bytes.Equal(readFile(t, res.DestinationPath), want) {
 		t.Fatal("the new video was not imported")
 	}
+}
+
+func TestASymlinkBelowARootBlocksTheImport(t *testing.T) {
+	t.Run("movie folder", func(t *testing.T) {
+		env := setupTestEnv(t)
+		movieDir := filepath.Join(env.rootDir, "Arrival (2016)")
+		real := filepath.Join(env.rootDir, "elsewhere")
+		if err := os.Rename(movieDir, real); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(real, movieDir); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+		generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+		_, err := newTestImporter(env).ImportDownload(context.Background(), importer.ImportRequest{
+			DownloadID: "dl-1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP",
+			SourcePath: filepath.Dir(src), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeCopy,
+		})
+		if !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("import = %v, want ErrPathTraversal", err)
+		}
+		if entries, _ := os.ReadDir(real); len(entries) != 0 {
+			t.Fatalf("wrote through the symlinked movie folder: %v", entries)
+		}
+	})
+	t.Run("download path", func(t *testing.T) {
+		env := setupTestEnv(t)
+		src := filepath.Join(env.downloadDir, "real", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+		generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+		link := filepath.Join(env.downloadDir, "link")
+		if err := os.Symlink(filepath.Dir(src), link); err != nil {
+			t.Fatal(err)
+		}
+		_, err := newTestImporter(env).ImportDownload(context.Background(), importer.ImportRequest{
+			DownloadID: "dl-1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP",
+			SourcePath: link, MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove,
+		})
+		if !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("import = %v, want ErrPathTraversal", err)
+		}
+		if _, err := os.Lstat(src); err != nil {
+			t.Fatalf("source behind the symlink: %v", err)
+		}
+	})
 }
