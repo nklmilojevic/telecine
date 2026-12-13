@@ -495,3 +495,23 @@ func TestRenameFilesRefusesANameWhoseSubtitlesLeaveNoRoomForItsStem(t *testing.T
 		t.Fatalf("movie dir = %v, want %v", got, want)
 	}
 }
+
+func TestRenameFilesMovesAVobSubIndexWithOnlyOneSubtitle(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.sub"), "lower")
+	if _, err := os.Lstat(filepath.Join(f.dir, "arrival.2016.web.EN.sub")); err == nil {
+		t.Skip("needs a case-sensitive filesystem")
+	}
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.EN.sub"), "upper")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.idx"), "index")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v", n, err)
+	}
+	if got := readFile(t, filepath.Join(f.dir, "Arrival (2016).en.idx")); got != "index" {
+		t.Fatalf("index = %q", got)
+	}
+	if got := readFile(t, filepath.Join(f.dir, "Arrival (2016).en.sub")); got != "lower" {
+		t.Fatalf("subtitle beside the index = %q", got)
+	}
+}

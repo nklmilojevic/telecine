@@ -36,6 +36,7 @@ func ownedSubtitles(video string) []ownedSubtitle {
 		}
 	}
 	var out []ownedSubtitle
+	var vobsubs []ownedSubtitle
 	for _, sub := range subtitle.ScanVideoSubtitles(video, nil, subtitle.Settings{}) {
 		if sub.Embedded || sub.Path == "" || !isRegular(sub.Path) {
 			continue
@@ -46,16 +47,56 @@ func ownedSubtitles(video string) []ownedSubtitle {
 		if !ok {
 			continue
 		}
-		out = append(out, ownedSubtitle{path: sub.Path, tail: suffix + subExt})
-		if !strings.EqualFold(subExt, ".sub") {
-			continue
-		}
-		for _, e := range entries {
-			if idx := e.Name(); strings.EqualFold(idx, strings.TrimSuffix(name, subExt)+".idx") && e.Type().IsRegular() {
-				out = append(out, ownedSubtitle{path: filepath.Join(dir, idx), tail: suffix + filepath.Ext(idx)})
-			}
+		s := ownedSubtitle{path: sub.Path, tail: suffix + subExt}
+		out = append(out, s)
+		if strings.EqualFold(subExt, ".sub") {
+			vobsubs = append(vobsubs, s)
 		}
 	}
+	return append(out, vobSubIndexes(dir, entries, vobsubs)...)
+}
+
+// vobSubIndexes pairs each VobSub .sub with the .idx index beside it, each
+// index with at most one .sub: first those whose names differ only in the
+// extension's case, then an index and a .sub whose stems match ignoring
+// case when neither matches another unpaired one.
+func vobSubIndexes(dir string, entries []os.DirEntry, subs []ownedSubtitle) []ownedSubtitle {
+	stemOf := func(name string) string { return strings.TrimSuffix(name, filepath.Ext(name)) }
+	var idxs, subNames []string
+	for _, e := range entries {
+		if strings.EqualFold(filepath.Ext(e.Name()), ".idx") && e.Type().IsRegular() {
+			idxs = append(idxs, e.Name())
+		}
+	}
+	for _, sub := range subs {
+		subNames = append(subNames, filepath.Base(sub.path))
+	}
+	paired := make(map[string]bool)
+	unpaired := func(names []string, match func(string) bool) []string {
+		var out []string
+		for _, n := range names {
+			if !paired[n] && match(n) {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	var out []ownedSubtitle
+	pairEach := func(match func(sub, idx string) bool) {
+		for i, sub := range subs {
+			if paired[subNames[i]] {
+				continue
+			}
+			idx := unpaired(idxs, func(idx string) bool { return match(subNames[i], idx) })
+			if len(idx) != 1 || len(unpaired(subNames, func(other string) bool { return match(other, idx[0]) })) != 1 {
+				continue
+			}
+			paired[subNames[i]], paired[idx[0]] = true, true
+			out = append(out, ownedSubtitle{path: filepath.Join(dir, idx[0]), tail: stemOf(sub.tail) + filepath.Ext(idx[0])})
+		}
+	}
+	pairEach(func(sub, idx string) bool { return stemOf(sub) == stemOf(idx) })
+	pairEach(func(sub, idx string) bool { return strings.EqualFold(stemOf(sub), stemOf(idx)) })
 	return out
 }
 
