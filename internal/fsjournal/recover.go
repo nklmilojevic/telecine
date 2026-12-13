@@ -18,8 +18,8 @@ import (
 type Report struct {
 	RolledBack    int
 	RolledForward int
-	// Problems lists files kept because removing or restoring them could
-	// not be proven safe.
+	// Problems lists safety refusals, which keep their files, and failures
+	// that leave an operation open for retry (Retry is set).
 	Problems []Problem
 	// RemovedTemp lists stale temp files Recover deleted.
 	RemovedTemp []string
