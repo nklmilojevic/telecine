@@ -295,6 +295,44 @@ func moveArrivalTo4K(ctx context.Context, w *World, _ *scheduler.Service) error 
 	return err
 }
 
+// deleteArrivalFile deletes Arrival's catalogued file, as the movie file
+// endpoint does.
+func deleteArrivalFile(ctx context.Context, w *World, _ *scheduler.Service) error {
+	lib, err := library.NewService(library.ServiceConfig{Store: w.Store, FS: w.FS, Now: w.clock})
+	if err != nil {
+		return err
+	}
+	var id int64
+	if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT id FROM movie_files WHERE movie_id = 1`).Scan(&id); err != nil {
+		return err
+	}
+	return lib.DeleteMovieFile(ctx, id)
+}
+
+// deletedFile is the postcondition of the movie file deletes: after a
+// completed run the movie has no file row and its folder no video.
+func deletedFile(r release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		if crashedAt != nil {
+			return nil, nil
+		}
+		var problems []Problem
+		var n int
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM movie_files WHERE movie_id = 1`).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n != 0 {
+			problems = append(problems, Problem{"movie_files", fmt.Sprintf("%d rows left after the delete", n)})
+		}
+		for name := range r.videos {
+			if _, err := os.Lstat(filepath.Join(w.Movies, "Arrival (2016)", name)); !errors.Is(err, fs.ErrNotExist) {
+				problems = append(problems, Problem{name, fmt.Sprintf("still in the library after the delete: %v", err)})
+			}
+		}
+		return problems, nil
+	}
+}
+
 // movedTo4K is the postcondition of the root-folder moves. After every
 // recovery the move either happened or did not: the movie, its root folder
 // and its files are catalogued below movies-4k, with the folder's untracked
@@ -758,6 +796,24 @@ func scenarios() []Scenario {
 				cfg.FS = hookfs.CrossDevice(filepath.Join(w.Dir, "movies-4k"), nil)
 			},
 			Verify: movedTo4K(arrival1080), Keepers: arrival1080.keepers(),
+		},
+		{
+			Name: "movie/delete-file", RequiredSteps: []string{"remove movies/Arrival (2016)/"},
+			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
+			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
+			Verify: deletedFile(arrival1080),
+		},
+		{
+			Name: "movie/delete-file-to-recycle-bin", RequiredSteps: []string{"recycle/Arrival (2016)/"},
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addArrival(ctx, w); err != nil {
+					return err
+				}
+				return storeRecycleBin(ctx, w)
+			},
+			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
+			Verify:  all(deletedFile(arrival1080), recycled("Arrival (2016)/"+arrival1080.title+".mkv", arrival1080.videos[arrival1080.title+".mkv"], func(w *World) string { return w.Movies })),
+			Keepers: arrival1080.keepers(),
 		},
 		{Name: "movie/delete-with-recycle-bin", Skip: noAPISeam},
 

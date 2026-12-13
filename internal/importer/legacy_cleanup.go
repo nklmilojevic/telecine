@@ -961,7 +961,7 @@ func (imp *Importer) recycleBins(ctx context.Context) recycleBins {
 	var bins recycleBins
 	bins.movie = strings.TrimSpace(imp.cfg.RecycleBinPath)
 	if bins.movie == "" {
-		bins.movie, bins.movieErr = recycleBinSetting(ctx, q)
+		bins.movie, bins.movieErr = MovieRecycleBin(ctx, q)
 	}
 	bins.series, bins.seriesErr = bins.movie, bins.movieErr
 	row, err := q.GetSetting(ctx, "tv_mediamanagement")
@@ -988,9 +988,9 @@ func (imp *Importer) recycleBins(ctx context.Context) recycleBins {
 	return bins
 }
 
-// recycleBinSetting returns the recycle bin configured in the media
+// MovieRecycleBin returns the recycle bin configured in the media
 // management settings, which serving uses for movie imports.
-func recycleBinSetting(ctx context.Context, q *sqlc.Queries) (string, error) {
+func MovieRecycleBin(ctx context.Context, q *sqlc.Queries) (string, error) {
 	row, err := q.GetSetting(ctx, "mediamanagement")
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil

@@ -22,7 +22,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
-	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/metadata"
@@ -1215,8 +1214,12 @@ func (s *Server) handleDeleteMovieFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 		return
 	}
-	if err := s.deleteMovieFileAndDisk(r.Context(), id); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	if s.library == nil {
+		writeError(w, http.StatusInternalServerError, "library service is not configured", s.redactor)
+		return
+	}
+	if err := s.library.DeleteMovieFile(r.Context(), id); err != nil {
+		if errors.Is(err, library.ErrMovieFileNotFound) {
 			writeError(w, http.StatusNotFound, "Movie file not found", s.redactor)
 			return
 		}
@@ -1239,78 +1242,19 @@ func (s *Server) handleBulkDeleteMovieFiles(w http.ResponseWriter, r *http.Reque
 		}}, s.redactor)
 		return
 	}
+	if s.library == nil {
+		writeError(w, http.StatusInternalServerError, "library service is not configured", s.redactor)
+		return
+	}
 
 	ctx := r.Context()
 	for _, id := range req.MovieFileIDs {
-		if err := s.deleteMovieFileAndDisk(ctx, id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err := s.library.DeleteMovieFile(ctx, id); err != nil && !errors.Is(err, library.ErrMovieFileNotFound) {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})
-}
-
-func (s *Server) deleteMovieFileAndDisk(ctx context.Context, id int64) error {
-	q := s.store.ReadQueries()
-	row, err := q.GetMovieFile(ctx, id)
-	if err != nil {
-		return err
-	}
-	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(row.MovieID))
-	if err != nil {
-		return err
-	}
-	defer lock.Unlock()
-	if s.library != nil {
-		// A move whose source removal was interrupted needs its destination.
-		if err := s.library.SettleMovie(ctx, lock); err != nil {
-			return err
-		}
-	}
-
-	// A move may have updated the file path while deletion waited for the movie lock.
-	row, err = q.GetMovieFile(ctx, id)
-	if err != nil {
-		return err
-	}
-	movie, err := q.GetMovie(ctx, row.MovieID)
-	if err != nil {
-		return fmt.Errorf("load movie %d: %w", row.MovieID, err)
-	}
-	if err := library.RefuseUnverifiedMovieFolder(ctx, q, movie.ID, movie.Path, row.Path); err != nil {
-		return err
-	}
-	if strings.TrimSpace(row.Path) != "" {
-		if _, statErr := os.Lstat(row.Path); statErr == nil {
-			var allowed []string
-			if m, merr := s.store.ReadQueries().GetMovie(ctx, row.MovieID); merr == nil {
-				if strings.TrimSpace(m.RootFolderPath) != "" {
-					allowed = append(allowed, m.RootFolderPath)
-				}
-				if strings.TrimSpace(m.Path) != "" {
-					allowed = append(allowed, m.Path)
-				}
-			}
-			if roots, rerr := s.store.ReadQueries().ListRootFolders(ctx); rerr == nil {
-				for _, rf := range roots {
-					allowed = append(allowed, rf.Path)
-				}
-			}
-			if len(allowed) > 0 {
-				if resolved, _, cerr := importer.EnsureContainedInAny(allowed, row.Path); cerr == nil {
-					if rerr := os.Remove(resolved); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-						return fmt.Errorf("remove movie file %q: %w", resolved, rerr)
-					}
-				} else {
-					return cerr
-				}
-			}
-		}
-	}
-	if err := s.store.WriteQueries().DeleteMovieFile(ctx, row.ID); err != nil {
-		return fmt.Errorf("delete movie file row %d: %w", row.ID, err)
-	}
-	return nil
 }
 
 func (s *Server) persistMovieFileUpdate(ctx context.Context, q *sqlc.Queries, mf domain.MovieFile) (sqlc.MovieFile, error) {

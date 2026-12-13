@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/mounts"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -80,7 +81,7 @@ func (s *Service) moveMovie(ctx context.Context, lock *fsjournal.MediaLock, movi
 		return true, s.store.WithDurableTx(ctx, commit)
 	}
 
-	j, err := s.movieJournal(ctx)
+	j, _, err := s.movieJournal(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -108,14 +109,21 @@ func (s *Service) moveMovie(ctx context.Context, lock *fsjournal.MediaLock, movi
 	}
 }
 
-// movieJournal returns the journal movie folder changes run on, over the
-// root folders.
-func (s *Service) movieJournal(ctx context.Context) (*fsjournal.Journal, error) {
+// movieJournal returns the journal movie changes run on, over the root
+// folders and the movie recycle bin, and that bin; "" when none is set.
+func (s *Service) movieJournal(ctx context.Context) (*fsjournal.Journal, string, error) {
 	roots, err := configuredRootFolders(ctx, s.store)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(s.nowFn)), nil
+	bin, err := importer.MovieRecycleBin(ctx, s.store.ReadQueries())
+	if err != nil {
+		return nil, "", err
+	}
+	if bin != "" {
+		roots = append(roots, bin)
+	}
+	return fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(s.nowFn)), bin, nil
 }
 
 // SettleMovie finishes or undoes the open journal groups of the movie lock
@@ -124,7 +132,7 @@ func (s *Service) movieJournal(ctx context.Context) (*fsjournal.Journal, error) 
 // file it could not finish or undo, such as a moved folder whose old place
 // another directory took: the catalog may then name the wrong files.
 func (s *Service) SettleMovie(ctx context.Context, lock *fsjournal.MediaLock) error {
-	j, err := s.movieJournal(ctx)
+	j, _, err := s.movieJournal(ctx)
 	if err != nil {
 		return err
 	}
