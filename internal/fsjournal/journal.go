@@ -201,6 +201,17 @@ type Group struct {
 	report Report
 }
 
+// RecoveryError is returned by Begin when recovering the media's unfinished
+// groups failed. Report holds what that recovery did, including refusals
+// whose ops are already closed and so are not reported again.
+type RecoveryError struct {
+	Report Report
+	Err    error
+}
+
+func (e *RecoveryError) Error() string { return e.Err.Error() }
+func (e *RecoveryError) Unwrap() error { return e.Err }
+
 // Begin opens a group for the media held by lock. A lock runs one group at a
 // time, until Finish or Close. Unfinished groups for the same media are
 // recovered first. jobID is 0 when no download job applies.
@@ -219,7 +230,7 @@ func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Gro
 	report, err := j.recoverMedia(ctx, lock.Media())
 	if err != nil {
 		lock.unreserve(g)
-		return nil, fmt.Errorf("recover unfinished file operations for %s: %w", lock.Media(), err)
+		return nil, &RecoveryError{Report: report, Err: fmt.Errorf("recover unfinished file operations for %s: %w", lock.Media(), err)}
 	}
 	g.report = report
 	if jobID > 0 {

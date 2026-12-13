@@ -1050,3 +1050,53 @@ func TestCopyRollbackMakesTheSourcesDirectoryPathDurable(t *testing.T) {
 		t.Fatalf("rollback lost both the source and its copy: %v", tree)
 	}
 }
+
+func TestBeginReportsARefusalFromARecoveryThatStaysPending(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	for _, f := range []string{"olda", "a", "oldb", "b"} {
+		e.ffs.WriteFile("/library/M/"+f+".mkv", []byte(f))
+	}
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Retire("/library/M/olda.mkv", "/library/M/a.mkv")
+		g.Retire("/library/M/oldb.mkv", "/library/M/b.mkv")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The first keeper is replaced, so its retire is refused; the second
+	// retire cannot unlink its hold, so the group stays pending.
+	if err := e.ffs.Remove("/library/M/a.mkv"); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.WriteFile("/library/M/a.mkv", []byte("a"))
+	e.fs.armAlways("remove", fileOps(t, e.st)[1].HoldPath)
+	e.lock.Unlock()
+
+	lock2, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Movie(movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock2.Unlock()
+	_, err = e.j.Begin(ctx, lock2, 0)
+	if !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("begin = %v, want ErrPending", err)
+	}
+	var rerr *fsjournal.RecoveryError
+	if !errors.As(err, &rerr) {
+		t.Fatalf("begin error %T carries no recovery report", err)
+	}
+	var refused bool
+	for _, p := range rerr.Report.Problems {
+		refused = refused || (p.Seq == 1 && !p.Retry && p.Kind == fsjournal.KindRetire)
+	}
+	if !refused {
+		t.Fatalf("report problems = %+v, want the refused retire of olda.mkv", rerr.Report.Problems)
+	}
+	if e.content("/library/M/olda.mkv") != sha("olda") {
+		t.Fatalf("the refused retire lost olda.mkv: %v", e.ffs.Tree())
+	}
+}
