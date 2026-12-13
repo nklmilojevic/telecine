@@ -3,6 +3,9 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -142,4 +145,49 @@ func opKeys(rows []sqlc.FileOp) string {
 		out += r.GroupID + strconv.FormatInt(r.Seq, 10) + ":" + r.Status
 	}
 	return out
+}
+
+// Completion proofs look up a media's refused source removals on every poll;
+// on a long journal history that lookup must seek, not scan file_ops.
+func TestRefusedSourceRemovalLookupSeeksAnIndex(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("queries", "file_ops.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, block, ok := strings.Cut(string(src), "-- name: ListRefusedSourceRemovalsForMedia :many\n")
+	if !ok {
+		t.Fatal("query ListRefusedSourceRemovalsForMedia not found")
+	}
+	block, _, _ = strings.Cut(block, "\n-- name:")
+	var query []string
+	for line := range strings.SplitSeq(block, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
+			query = append(query, line)
+		}
+	}
+	sqlText := regexp.MustCompile(`sqlc\.arg\(\w+\)`).ReplaceAllString(strings.Join(query, "\n"), "?")
+
+	s, _ := openTestStore(t)
+	rows, err := s.WriterDB().QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+sqlText, "series", 1)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var plan []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range plan {
+		if strings.HasPrefix(line, "SCAN") || strings.Contains(line, "TEMP B-TREE") {
+			t.Fatalf("refused removal lookup scans a table:\n%s", strings.Join(plan, "\n"))
+		}
+	}
 }
