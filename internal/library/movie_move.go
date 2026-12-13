@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/mounts"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -122,11 +123,11 @@ func planTreeCopy(ctx context.Context, g *fsjournal.Group, from, to string) (fun
 	if err != nil {
 		return nil, err
 	}
-	checker, err := newMountBoundaryChecker(from, info)
+	checker, err := mounts.NewChecker(from, info)
 	if err != nil {
 		return nil, fmt.Errorf("verify mount boundary for root %q: %w", from, err)
 	}
-	if err := validateCrossDeviceSource(ctx, from, checker.sameMount); err != nil {
+	if err := validateCrossDeviceSource(ctx, from, checker.SameMount); err != nil {
 		return nil, err
 	}
 	var dirs []string
