@@ -32,7 +32,8 @@ linters:
 
   exclusions:
     rules:
-      - path: _test\.go
+      - path: _test\.go$
+        text: test-only lock hook; production code must not wait for contention
         linters:
           - forbidigo
 
