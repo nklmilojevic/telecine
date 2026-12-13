@@ -119,20 +119,32 @@ func ScanDownloadCandidates(
 	sampleMinDuration time.Duration,
 	now time.Time,
 ) ([]VideoCandidate, error) {
+	scanRes, err := scanDownload(ctx, prober, allowedBaseDir, resolvedSource, movieRuntimeMinutes, readinessAge, sampleMinDuration, now)
+	return scanRes.Videos, err
+}
+
+// scanDownload is ScanDownloadCandidates with the samples it rejected.
+func scanDownload(
+	ctx context.Context,
+	prober mediainfo.Prober,
+	allowedBaseDir string,
+	resolvedSource string,
+	movieRuntimeMinutes int,
+	readinessAge time.Duration,
+	sampleMinDuration time.Duration,
+	now time.Time,
+) (DownloadScanResult, error) {
 	scanRes, err := scanDownloadMedia(ctx, prober, allowedBaseDir, resolvedSource, movieRuntimeMinutes, readinessAge, sampleMinDuration, now)
 	if err != nil {
-		return nil, err
+		return DownloadScanResult{}, err
 	}
-
-	accepted := scanRes.Videos
-	sort.SliceStable(accepted, func(i, j int) bool {
-		if accepted[i].Size != accepted[j].Size {
-			return accepted[i].Size > accepted[j].Size
+	sort.SliceStable(scanRes.Videos, func(i, j int) bool {
+		if scanRes.Videos[i].Size != scanRes.Videos[j].Size {
+			return scanRes.Videos[i].Size > scanRes.Videos[j].Size
 		}
-		return accepted[i].Path < accepted[j].Path
+		return scanRes.Videos[i].Path < scanRes.Videos[j].Path
 	})
-
-	return accepted, nil
+	return scanRes, nil
 }
 
 func scanDownloadMedia(

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -671,17 +672,55 @@ func generateLargeShortVideo(t *testing.T, outPath string, mtime time.Time) {
 	}
 }
 
+func TestAMoveTakesTheDownloadsRejectedSamplesWithItsFeature(t *testing.T) {
+	for _, failRemoval := range []bool{false, true} {
+		t.Run(fmt.Sprintf("source removal fails after commit=%v", failRemoval), func(t *testing.T) {
+			env := setupTestEnv(t)
+			dir := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+			feature := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+			sample := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv")
+			generateTestVideo(t, feature, 3, env.now.Add(-time.Minute))
+			generateLargeShortVideo(t, sample, env.now.Add(-time.Minute))
+			failed := false
+			first := newTestImporter(env, func(cfg *importer.Config) {
+				cfg.FS = hookfs.New(func(op, from, to string) error {
+					if failRemoval && !failed && op == "rename" && filepath.Base(from) == filepath.Base(feature) && fsjournal.IsHoldDir(filepath.Base(filepath.Dir(to))) {
+						failed = true
+						return syscall.EIO
+					}
+					return nil
+				})
+			})
+			req := importer.ImportRequest{
+				DownloadID: "dl-1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP", SourcePath: dir, MovieID: env.movie.ID,
+				Protocol: domain.ProtocolUsenet, TransferMode: importer.TransferModeMove,
+			}
+			res, err := first.ImportDownload(context.Background(), req)
+			if failRemoval != (err != nil) || res == nil || res.MovieFile.ID == 0 {
+				t.Fatalf("import = %+v, %v", res, err)
+			}
+			// A client that reports no job generation, such as a blackhole,
+			// retries with nothing but the directory.
+			retry, err := newTestImporter(env).ImportDownload(context.Background(), req)
+			if err != nil || retry == nil || !retry.AlreadyImported || retry.MovieFile.ID != res.MovieFile.ID {
+				t.Fatalf("retry = %+v, %v; want the imported file", retry, err)
+			}
+			for _, p := range []string{feature, sample} {
+				if _, err := os.Lstat(p); !os.IsNotExist(err) {
+					t.Fatalf("%q is still in the download: %v", p, err)
+				}
+			}
+		})
+	}
+}
+
 // A directory holding only videos the sample filter rejects proves nothing
 // about which client job it belongs to, so a moved import's receipt never
 // completes a job from it: the job is blocked and its files stay.
 func TestADirectoryWithOnlyRejectedSamplesIsNeverTakenAsImported(t *testing.T) {
-	for _, tc := range []struct {
-		name, id, left string
-		sameJob        bool
-	}{
-		{"the moved job's sample left behind", "dl-1", "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv", false},
-		{"another job reusing the directory", "dl-2", "Arrival.2016.2160p.WEB-DL.x265-NEW.mkv", false},
-		{"the same client job, its import recorded as pending", "dl-1", "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv", true},
+	for _, tc := range []struct{ name, id, left string }{
+		{"a sample that appeared after the move", "dl-1", "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv"},
+		{"another job reusing the directory", "dl-2", "Arrival.2016.2160p.WEB-DL.x265-NEW.mkv"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := setupTestEnv(t)
@@ -699,16 +738,7 @@ func TestADirectoryWithOnlyRejectedSamplesIsNeverTakenAsImported(t *testing.T) {
 			res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
 				DownloadID: tc.id, Title: td.Title, SourcePath: dir, MovieID: env.movie.ID,
 				Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove, TrackedDownload: &td,
-				JobImportPending: tc.sameJob,
 			})
-			if tc.sameJob {
-				// The scheduler recorded this exact client job's import, so
-				// the moved feature's receipt finishes it.
-				if err != nil || res == nil || !res.AlreadyImported || res.MovieFile.ID != first.MovieFile.ID {
-					t.Fatalf("retry of the same job = %+v, %v; want the imported file", res, err)
-				}
-				return
-			}
 			if res != nil && res.AlreadyImported {
 				t.Fatal("a directory with only rejected samples completed the job")
 			}

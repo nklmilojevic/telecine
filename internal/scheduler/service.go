@@ -1560,7 +1560,6 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 					CanMoveFiles:        item.CanMoveFiles,
 					Indexer:             td.Indexer,
 					TrackedDownload:     &tdCopy,
-					JobImportPending:    s.movieJobImportPending(ctx, completionKey),
 				})
 				if impRes != nil && impRes.TrackedDownload != nil {
 					td = *impRes.TrackedDownload

@@ -365,27 +365,6 @@ func (s *Service) markMovieDownloadImportPending(ctx context.Context, key downlo
 	return writeDownloadCompletionMarker(ctx, s.store.WriteQueries(), movieDownloadPendingCachePrefix, key, now)
 }
 
-// movieJobImportPending reports whether the pending import marker of key's
-// download was written for this exact client job: the same client, download
-// ID, movie and item timestamp. A reused download ID has another timestamp.
-func (s *Service) movieJobImportPending(ctx context.Context, key downloadCompletionKey) bool {
-	if !key.valid() || key.mediaType != domain.MediaTypeMovie || key.itemTimestamp.IsZero() {
-		return false
-	}
-	row, err := s.store.ReadQueries().GetMetadataCache(ctx, downloadCompletionCacheKey(movieDownloadPendingCachePrefix, key.clientID, key.downloadID))
-	if err != nil {
-		return false
-	}
-	var marker downloadCompletionMarker
-	if err := json.Unmarshal([]byte(row.PayloadJson), &marker); err != nil {
-		return false
-	}
-	recorded, err := time.Parse(time.RFC3339Nano, marker.ItemTimestamp)
-	return err == nil && marker.ClientID == key.clientID && marker.MovieID == key.mediaID &&
-		strings.EqualFold(strings.TrimSpace(marker.DownloadID), strings.TrimSpace(key.downloadID)) &&
-		recorded.Equal(key.itemTimestamp)
-}
-
 func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix string, key downloadCompletionKey, now time.Time) error {
 	timestamp := now.UTC().Format(time.RFC3339Nano)
 	marker := downloadCompletionMarker{

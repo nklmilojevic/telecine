@@ -104,34 +104,3 @@ BEGIN SELECT RAISE(ABORT, 'injected pending deletion failure'); END`); err != ni
 	}
 	assertMarkerState(true)
 }
-
-func TestAPendingMovieImportBindsOnlyTheSameClientJob(t *testing.T) {
-	ctx := context.Background()
-	st := openInternalTestStore(t)
-	svc, err := NewService(ServiceConfig{Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	key := downloadCompletionKey{clientID: 1, downloadID: "download", mediaType: domain.MediaTypeMovie, mediaID: 2, itemTimestamp: now.Add(-time.Minute)}
-	if err := svc.markMovieDownloadImportPending(ctx, key, now); err != nil {
-		t.Fatal(err)
-	}
-	reused := key
-	reused.itemTimestamp = now
-	otherMovie := key
-	otherMovie.mediaID = 3
-	for name, tc := range map[string]struct {
-		key  downloadCompletionKey
-		want bool
-	}{
-		"same job":           {key, true},
-		"reused download id": {reused, false},
-		"another movie":      {otherMovie, false},
-		"no item timestamp":  {downloadCompletionKey{clientID: 1, downloadID: "download", mediaType: domain.MediaTypeMovie, mediaID: 2}, false},
-	} {
-		if got := svc.movieJobImportPending(ctx, tc.key); got != tc.want {
-			t.Errorf("%s: pending = %v, want %v", name, got, tc.want)
-		}
-	}
-}
