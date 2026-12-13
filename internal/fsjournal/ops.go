@@ -436,6 +436,22 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 			return err
 		}
 	}
+	if o.kind == KindRemoveSource && o.srcID.ContentHash == "" && (o.dstID.SysID == "" || o.dstID.SysID != o.srcID.SysID) {
+		// The source was pinned by stat only and its keeper is a copy: a
+		// rewrite in place that restored size and mtime would pass. The
+		// held bytes must be the ones copied before the only other copy of
+		// newer bytes is unlinked.
+		ok, err := o.dstID.sameContent(ctx, fsys, o.hold, heldInfo)
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return j.keep(o, refuse("%q no longer holds the bytes copied to %q", o.src, o.dst))
+		}
+	}
 	if atSrc && !o.stash && sameEntry(fsys, srcInfo, heldInfo) {
 		// A link-fallback move into the hold stopped before its unlink; the
 		// public name is the verified file too.

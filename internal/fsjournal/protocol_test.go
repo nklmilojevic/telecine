@@ -1680,6 +1680,52 @@ func TestAPreservingCopyOfASourceItsOwnerCannotReadIsVerified(t *testing.T) {
 	}
 }
 
+func TestFinishKeepsAMovedSourceRewrittenAfterItWasCopied(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	f := &failOnce{FS: fsjournal.OS{}}
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/M/M.mkv")
+	// The library is on another filesystem, so the move copies.
+	f.armAlways("exdev-into", e.path("library"))
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, dst, fsjournal.PlaceLink)
+	g.RemoveSource(src, dst)
+	e.applyAndCommit(g)
+	// The source is rewritten in place with new bytes of the same size,
+	// and its mtime is put back.
+	before, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := os.OpenFile(src, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("RELEASE")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(src, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	report, err := g.Finish(ctx)
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if !problemsAt(report, src) {
+		t.Fatalf("problems = %+v, want the rewritten source kept", report.Problems)
+	}
+	assertContent(t, src, "RELEASE")
+	assertContent(t, dst, "release")
+}
+
 func TestRollingBackAPreservingCopyItsOwnerCannotReadKeepsAndReportsIt(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads any file")
