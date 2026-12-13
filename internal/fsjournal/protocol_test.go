@@ -1438,6 +1438,43 @@ func recycleOld(t *testing.T, e *faultEnv) (*fsjournal.Group, string) {
 	return g, opOfKind(t, e.st, "retire").RecycleTo
 }
 
+func TestASameDeviceRecycleMakesTheFilesDataDurable(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/.recycle/.keep", nil)
+	e.ffs.WriteFile("/library/M/.keep", nil)
+	// The file's name is durable, but its latest bytes are not.
+	h, err := e.ffs.CreateExcl("/library/M/old.mkv", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Write([]byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ffs.SyncDir("/library/M"); err != nil {
+		t.Fatal(err)
+	}
+	g := e.begin()
+	g.Remove("/library/M/old.mkv", fsjournal.RecycleTo("/library/.recycle"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bin := opOfKind(t, e.st, "remove").RecycleTo
+	e.ffs.Crash()
+	if e.content(bin) != sha("old") {
+		t.Fatalf("after a crash the recycled file does not hold its bytes: %v", e.ffs.Tree())
+	}
+}
+
 func TestARetriedRecyclingRefusesABinEntryThatReplacedTheFile(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

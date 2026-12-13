@@ -508,6 +508,16 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
+	// A rename moves the name, not the data: the bytes of a file renamed
+	// into the bin must be durable before the op can finish. A copy synced
+	// its own.
+	if info, inBin, err := exists(fsys, o.recycle); err != nil {
+		return err
+	} else if inBin && sameEntry(fsys, info, held) {
+		if err := syncFile(fsys, o.recycle, info); err != nil {
+			return err
+		}
+	}
 	if err := syncDirs(fsys, filepath.Dir(o.recycle)); err != nil {
 		return err
 	}
