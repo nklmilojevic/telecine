@@ -23,6 +23,9 @@ type LegacyOp struct {
 	// picks the journal's own hold.
 	Hold      string
 	RecycleTo string
+	// RecycleID, when set, is the copy that code already left at RecycleTo,
+	// which recovery accepts as the recycled file.
+	RecycleID Identity
 	SrcID     Identity
 	DstID     Identity
 	// Refuse, when set, records the op as aborted for this reason: its file
@@ -78,6 +81,7 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 	now := j.now()
 	err = j.withTx(ctx, func(q *sqlc.Queries) error {
 		var refused []int64
+		var copies []sqlc.SetFileOpRecycleIdentityParams
 		for i, lo := range ops {
 			seq := int64(i + 1)
 			hold := lo.Hold
@@ -102,6 +106,9 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 			if err != nil {
 				return fmt.Errorf("record adopted %s op: %w", lo.Kind, err)
 			}
+			if !lo.RecycleID.isZero() && lo.Refuse == "" {
+				copies = append(copies, sqlc.SetFileOpRecycleIdentityParams{RecycleIdentity: lo.RecycleID.encode(), ID: row.ID})
+			}
 			if lo.Refuse != "" {
 				refused = append(refused, row.ID)
 				report.Problems = append(report.Problems, Problem{GroupID: group, Seq: seq, Kind: lo.Kind, Path: lo.Src, Reason: lo.Refuse})
@@ -110,6 +117,11 @@ func (j *Journal) Adopt(ctx context.Context, media Media, roots []string, ops []
 		if len(ops) > 0 {
 			if _, err := q.CommitFileOpGroup(ctx, group); err != nil {
 				return err
+			}
+		}
+		for _, c := range copies {
+			if n, err := q.SetFileOpRecycleIdentity(ctx, c); err != nil || n != 1 {
+				return errors.Join(fmt.Errorf("record adopted recycle copy of op %d", c.ID), err)
 			}
 		}
 		finished := sql.NullString{String: now, Valid: true}
