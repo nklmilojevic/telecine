@@ -240,3 +240,37 @@ func TestRescanReportsASubtitleBackupWhoseSubtitleIsMissing(t *testing.T) {
 		t.Fatalf("rescan restored the subtitle: %v", err)
 	}
 }
+
+// With renaming off, a release whose name fits with the video's extension
+// but not with a subtitle's longer one is still imported under its own name;
+// the subtitle, which cannot share that name, stays in the download and is
+// reported.
+func TestUnrenamedLongReleaseImportsAndKeepsASubtitleItsNameCannotHold(t *testing.T) {
+	requireFFmpeg(t)
+	env := setupTVTestEnv(t)
+	stem := "Severance.S01E01.1080p.WEB-DL.x264-" + strings.Repeat("L", 250-len("Severance.S01E01.1080p.WEB-DL.x264-"))
+	f := &sidecarFixture{t: t, env: env, dl: filepath.Join(env.downloadDir, "long"), name: stem}
+	generateTestVideo(t, f.video(), 2, env.now.Add(-time.Minute))
+	subtitle := filepath.Join(f.dl, "Severance.S01E01.en.srt")
+	f.write(subtitle, "english")
+	req := f.request(importer.TransferModeCopy)
+	req.SceneName = ""
+	req.Naming.RenameEpisodes = false
+
+	res, err := newTVTestImporter(env).ImportEpisodeDownload(context.Background(), req)
+	if err != nil || len(res.ImportedFiles) != 1 {
+		t.Fatalf("import = %+v, %v; want the video", res, err)
+	}
+	if got := filepath.Base(res.ImportedFiles[0].DestinationPath); got != stem+".mkv" {
+		t.Fatalf("video installed as %q, want its own name", got)
+	}
+	if extras := res.ImportedFiles[0].ExtraFiles; len(extras) != 0 {
+		t.Fatalf("subtitle installed as %q", extras)
+	}
+	if len(res.SkippedFiles) != 1 || filepath.Base(res.SkippedFiles[0].Path) != filepath.Base(subtitle) {
+		t.Fatalf("skipped = %+v, want the subtitle reported", res.SkippedFiles)
+	}
+	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
+		t.Fatalf("subtitle in the download = %q, %v", got, err)
+	}
+}

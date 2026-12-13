@@ -323,15 +323,33 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		destinationNoOp bool
 	}
 	// sidecars reserve room for the longest sidecar name that follows the
-	// video's name.
-	destinationPath := func(item preparedEpisodeCandidate, sidecars []sidecarMatch) (string, error) {
+	// video's name. A name that fits only with the video's own extension, as
+	// an unrenamed long release's, is kept; it returns the sidecars it holds
+	// and those it cannot, which stay in the download.
+	destinationPath := func(item preparedEpisodeCandidate, sidecars []sidecarMatch) (string, []sidecarMatch, []sidecarMatch, error) {
 		ext := filepath.Ext(item.cand.Path)
 		budget := nameBudget(ext, sidecars)
 		rawPath := organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, budget, item.matchedCFs)
+		var unfit []sidecarMatch
+		if rawPath == "" && budget != ext {
+			budget = ext
+			rawPath = organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, ext, item.matchedCFs)
+			stem := strings.TrimSuffix(filepath.Base(rawPath), ext)
+			fit := make([]sidecarMatch, 0, len(sidecars))
+			for _, m := range sidecars {
+				if len(stem)+len(m.tail) <= organizer.MaxFileNameBytes {
+					fit = append(fit, m)
+				} else {
+					unfit = append(unfit, m)
+				}
+			}
+			sidecars = fit
+		}
 		if rawPath != "" {
 			rawPath = strings.TrimSuffix(rawPath, budget) + ext
 		}
-		return resolveEpisodeDestination(matchedRoot, seriesDir, rawPath)
+		dest, err := resolveEpisodeDestination(matchedRoot, seriesDir, rawPath)
+		return dest, sidecars, unfit, err
 	}
 
 	prepared := make([]preparedEpisodeCandidate, 0, len(scanRes.Videos))
@@ -431,8 +449,15 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	for i := range prepared {
 		item := &prepared[i]
 		if !item.alreadyImported {
-			if item.destinationPath, err = destinationPath(*item, sidecarMatches[i]); err != nil {
+			var unfit []sidecarMatch
+			if item.destinationPath, sidecarMatches[i], unfit, err = destinationPath(*item, sidecarMatches[i]); err != nil {
 				return result, err
+			}
+			for _, m := range unfit {
+				result.SkippedFiles = append(result.SkippedFiles, SkippedImportFile{
+					Path:   m.source,
+					Reason: fmt.Sprintf("%q cannot be named after %q within %d bytes", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes),
+				})
 			}
 			existing, _, err := matchingEpisodeDestination(item.cand.Path, item.destinationPath, item.matchedEpisodes, existingByID)
 			if err != nil {
