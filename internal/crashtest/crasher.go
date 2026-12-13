@@ -238,6 +238,11 @@ func (d crashDir) Remove(name string) error {
 	return d.Dir.Remove(name)
 }
 
+func (d crashDir) RemoveDir(name string) error {
+	d.c.Step(StepRemove, d.path(name))
+	return d.Dir.RemoveDir(name)
+}
+
 // CommitHook is installed with store.SetCommitHook. The step detail names
 // the function that opened the transaction.
 func (c *Crasher) CommitHook() {

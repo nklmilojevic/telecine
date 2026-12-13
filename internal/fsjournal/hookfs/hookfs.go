@@ -124,3 +124,10 @@ func (d hookDir) Remove(name string) error {
 	}
 	return d.Dir.Remove(name)
 }
+
+func (d hookDir) RemoveDir(name string) error {
+	if err := d.call("remove", name, nil, ""); err != nil {
+		return err
+	}
+	return d.Dir.RemoveDir(name)
+}
