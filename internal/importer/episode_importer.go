@@ -24,7 +24,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
-	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
 var (
@@ -322,9 +321,15 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		destinationPath string
 		destinationNoOp bool
 	}
-	destinationPath := func(item preparedEpisodeCandidate) (string, error) {
+	// sidecars reserve room for the longest sidecar name that follows the
+	// video's name.
+	destinationPath := func(item preparedEpisodeCandidate, sidecars []sidecarMatch) (string, error) {
 		ext := filepath.Ext(item.cand.Path)
-		rawPath := organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, ext, item.matchedCFs)
+		budget := nameBudget(ext, sidecars)
+		rawPath := organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, budget, item.matchedCFs)
+		if rawPath != "" {
+			rawPath = strings.TrimSuffix(rawPath, budget) + ext
+		}
 		return resolveEpisodeDestination(matchedRoot, seriesDir, rawPath)
 	}
 
@@ -417,11 +422,15 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 	}
 
-	sidecarVideos := make([]sidecarVideo, 0, len(prepared))
+	sidecarVideos := make([]sidecarVideo, len(prepared))
+	for i, item := range prepared {
+		sidecarVideos[i] = sidecarVideo{source: item.cand.Path, episodes: item.matchedEpisodes}
+	}
+	sidecarMatches, claimedSidecars := matchEpisodeSidecars(sidecarVideos, sidecarPool, extraExts, isSingleVideo)
 	for i := range prepared {
 		item := &prepared[i]
 		if !item.alreadyImported {
-			if item.destinationPath, err = destinationPath(*item); err != nil {
+			if item.destinationPath, err = destinationPath(*item, sidecarMatches[i]); err != nil {
 				return result, err
 			}
 			existing, _, err := matchingEpisodeDestination(item.cand.Path, item.destinationPath, item.matchedEpisodes, existingByID)
@@ -430,12 +439,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 			item.destinationNoOp = existing.ID > 0
 		}
-		sidecarVideos = append(sidecarVideos, sidecarVideo{
-			source: item.cand.Path, dest: item.destinationPath, episodes: item.matchedEpisodes,
-			skip: item.alreadyImported || item.destinationNoOp,
-		})
+		sidecarVideos[i].dest = item.destinationPath
+		sidecarVideos[i].skip = item.alreadyImported || item.destinationNoOp
 	}
-	sidecarPlan, claimedSidecars, err := planEpisodeSidecars(sidecarVideos, sidecarPool, extraExts, isSingleVideo, seriesDir, matchedRoot, mode)
+	sidecarPlan, err := placeEpisodeSidecars(sidecarVideos, sidecarMatches, seriesDir, matchedRoot, mode)
 	if err != nil {
 		return result, err
 	}
@@ -1210,9 +1217,10 @@ func (imp *Importer) importEpisodeVideo(
 			return out, nil, err
 		}
 		if oldPath != v.dest && len(recycle) == 0 && !hasCommittedSameDirStem(oldPath, v.kept, v.dest) {
-			for _, sub := range subtitle.ScanVideoSubtitles(oldPath, nil, subtitle.Settings{}) {
-				if !sub.Embedded && sub.Path != "" {
-					g.Remove(sub.Path)
+			for _, sub := range orphanedSubtitles(oldPath, v.dest) {
+				// A subtitle the download replaces is retired below.
+				if !slices.ContainsFunc(v.sidecars, func(sc EpisodeSidecarIntent) bool { return strings.EqualFold(sc.Destination, sub) }) {
+					g.Remove(sub)
 					ops++
 				}
 			}
@@ -1223,25 +1231,28 @@ func (imp *Importer) importEpisodeVideo(
 		ops++
 	}
 	for _, sc := range v.sidecars {
+		out.extras = append(out.extras, sc.Destination)
 		same, err := SameFile(sc.Source, sc.Destination)
 		if err != nil {
 			return out, nil, err
 		}
-		if !same {
-			if _, err := os.Lstat(sc.Destination); err == nil {
-				if err := retire(sc.Destination, sc.Destination); err != nil {
-					return out, nil, err
-				}
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				return out, nil, fmt.Errorf("inspect sidecar destination %q: %w", sc.Destination, err)
-			}
-			g.Place(sc.Source, sc.Destination, placeMode)
+		if same {
+			// Already installed: the download keeps its name for it.
+			continue
 		}
+		if _, err := os.Lstat(sc.Destination); err == nil {
+			if err := retire(sc.Destination, sc.Destination); err != nil {
+				return out, nil, err
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return out, nil, fmt.Errorf("inspect sidecar destination %q: %w", sc.Destination, err)
+		}
+		g.Place(sc.Source, sc.Destination, placeMode)
+		ops++
 		if v.mode == TransferModeMove {
 			g.RemoveSource(sc.Source, sc.Destination)
+			ops++
 		}
-		ops++
-		out.extras = append(out.extras, sc.Destination)
 	}
 
 	if ops > 0 {
@@ -1252,7 +1263,7 @@ func (imp *Importer) importEpisodeVideo(
 			return out, nil, err
 		}
 		for _, p := range g.Placed() {
-			if p.Kind == fsjournal.KindPlace && p.Identity.SysID != "" {
+			if p.Kind == fsjournal.KindPlace && p.Src == v.source && p.Dst == v.dest && p.Identity.SysID != "" {
 				if info, err := os.Lstat(v.source); err == nil && !p.Identity.Describes(info) {
 					out.used = TransferModeCopy
 				}

@@ -1,0 +1,213 @@
+package importer_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/importer"
+)
+
+var errPlanned = errors.New("planned")
+
+type sidecarFixture struct {
+	t    *testing.T
+	env  *tvTestEnv
+	dl   string
+	name string
+}
+
+// newSidecarFixture puts one episode video and its English subtitle in a
+// download of their own.
+func newSidecarFixture(t *testing.T, name string) *sidecarFixture {
+	t.Helper()
+	requireFFmpeg(t)
+	return sidecarFixtureIn(t, setupTVTestEnv(t), name)
+}
+
+func sidecarFixtureIn(t *testing.T, env *tvTestEnv, name string) *sidecarFixture {
+	t.Helper()
+	f := &sidecarFixture{t: t, env: env, dl: filepath.Join(env.downloadDir, name), name: name}
+	generateTestVideo(t, f.video(), 2, env.now.Add(-time.Minute))
+	f.write(f.subtitle(), "english")
+	return f
+}
+
+func (f *sidecarFixture) video() string    { return filepath.Join(f.dl, f.name+".mkv") }
+func (f *sidecarFixture) subtitle() string { return filepath.Join(f.dl, f.name+".en.srt") }
+
+func (f *sidecarFixture) write(path, content string) {
+	f.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+	old := f.env.now.Add(-time.Minute)
+	if err := os.Chtimes(path, old, old); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *sidecarFixture) request(mode importer.TransferMode) importer.ImportEpisodeRequest {
+	return importer.ImportEpisodeRequest{
+		Series: f.env.series, Episodes: f.env.episodes, SourcePath: f.dl, DownloadID: f.name, SceneName: f.name,
+		Mode: mode, CanMoveFiles: mode == importer.TransferModeMove, Naming: testTVNamingConfig(),
+	}
+}
+
+// plan returns where the import would install the video and its subtitle,
+// without changing anything.
+func (f *sidecarFixture) plan(imp *importer.Importer, req importer.ImportEpisodeRequest) (video, subtitle string) {
+	f.t.Helper()
+	req.ValidateCandidates = func(c []importer.EpisodeCandidateAssessment) error {
+		if len(c) == 1 && len(c[0].Sidecars) == 1 {
+			video, subtitle = c[0].DestinationPath, c[0].Sidecars[0].Destination
+		}
+		return errPlanned
+	}
+	if _, err := imp.ImportEpisodeDownload(context.Background(), req); !errors.Is(err, errPlanned) || subtitle == "" {
+		f.t.Fatalf("plan: %v", err)
+	}
+	return video, subtitle
+}
+
+func link(t *testing.T, src, dst string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(src, dst); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEpisodeNameLeavesRoomForItsSubtitle(t *testing.T) {
+	f := newSidecarFixture(t, "Severance.S01E01.1080p.WEB-DL.x264-LONG")
+	f.env.episodes[0].Title = strings.Repeat("Long Title ", 40)
+	res, err := newTVTestImporter(f.env).ImportEpisodeDownload(context.Background(), f.request(importer.TransferModeHardlink))
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("import = %+v, %v; want the video and its subtitle", res, err)
+	}
+	video, sub := res.ImportedFiles[0].DestinationPath, res.ImportedFiles[0].ExtraFiles[0]
+	if len(filepath.Base(sub)) > 255 || sub != strings.TrimSuffix(video, ".mkv")+".en.srt" {
+		t.Fatalf("subtitle %q does not share the video's name %q within 255 bytes", filepath.Base(sub), filepath.Base(video))
+	}
+	if got, err := os.ReadFile(sub); err != nil || string(got) != "english" {
+		t.Fatalf("installed subtitle = %q, %v", got, err)
+	}
+}
+
+func TestEpisodeImportReportsTheVideoTransferNotItsSubtitles(t *testing.T) {
+	f := newSidecarFixture(t, "Severance.S01E01.1080p.WEB-DL.x264-MODE")
+	res, err := newTVTestImporter(f.env).ImportEpisodeDownload(context.Background(), f.request(importer.TransferModeHardlink))
+	if err != nil || len(res.ImportedFiles) != 1 {
+		t.Fatalf("import = %+v, %v", res, err)
+	}
+	if used := res.ImportedFiles[0].TransferUsed; used != importer.TransferModeHardlink {
+		t.Fatalf("transfer used = %q, want hardlink", used)
+	}
+}
+
+func TestMoveLeavesASubtitleAlreadyLinkedIntoTheLibrary(t *testing.T) {
+	f := newSidecarFixture(t, "Severance.S01E01.1080p.WEB-DL.x264-ALIAS")
+	imp := newTVTestImporter(f.env)
+	req := f.request(importer.TransferModeMove)
+	_, sub := f.plan(imp, req)
+	link(t, f.subtitle(), sub)
+
+	res, err := imp.ImportEpisodeDownload(context.Background(), req)
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 || res.ImportedFiles[0].ExtraFiles[0] != sub {
+		t.Fatalf("import = %+v, %v; want the linked subtitle reported", res, err)
+	}
+	if same, err := importer.SameFile(f.subtitle(), sub); err != nil || !same {
+		t.Fatalf("the already linked subtitle was transferred: same=%v err=%v", same, err)
+	}
+}
+
+func TestEpisodeAndSubtitleAlreadyLinkedIntoTheLibraryAreCatalogued(t *testing.T) {
+	f := newSidecarFixture(t, "Severance.S01E01.1080p.WEB-DL.x264-LINKED")
+	imp := newTVTestImporter(f.env)
+	req := f.request(importer.TransferModeHardlink)
+	video, sub := f.plan(imp, req)
+	link(t, f.video(), video)
+	link(t, f.subtitle(), sub)
+
+	res, err := imp.ImportEpisodeDownload(context.Background(), req)
+	if err != nil || len(res.ImportedFiles) != 1 || res.ImportedFiles[0].DestinationPath != video {
+		t.Fatalf("import = %+v, %v; want the linked video catalogued", res, err)
+	}
+	rows, err := f.env.store.ReadQueries().ListEpisodeFilesBySeries(context.Background(), f.env.series.ID)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("catalogued files = %d, %v", len(rows), err)
+	}
+}
+
+// An upgrade to a longer name keeps a subtitle already named for it unless
+// the download brings its own, which then replaces it.
+func TestEpisodeUpgradeToALongerNameReplacesTheSubtitleAlreadyNamedForIt(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	imp := newTVTestImporter(env, func(c *importer.Config) { c.RecycleBinPath = "" })
+	short := testTVNamingConfig()
+	short.StandardEpisodeFormat = "{Series Title} - S{season:00}E{episode:00}"
+	first := filepath.Join(env.downloadDir, "first", "Severance.S01E01.720p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, first, 2, env.now.Add(-time.Minute))
+	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series: env.series, Episodes: env.episodes, SourcePath: filepath.Dir(first), DownloadID: "first",
+		SceneName: "Severance.S01E01.720p.WEB-DL.x264-OLD", Mode: importer.TransferModeCopy, Naming: short,
+	})
+	if err != nil || len(res.ImportedFiles) != 1 {
+		t.Fatalf("first import = %+v, %v", res, err)
+	}
+	oldVideo := res.ImportedFiles[0].DestinationPath
+
+	f := sidecarFixtureIn(t, env, "Severance.S01E01.1080p.WEB-DL.x264-EXT")
+	f.write(f.subtitle(), "new english")
+	req := f.request(importer.TransferModeCopy)
+	req.Naming = short
+	req.Naming.StandardEpisodeFormat = "{Series Title} - S{season:00}E{episode:00}.Extended"
+	_, sub := f.plan(imp, req)
+	if !strings.HasPrefix(filepath.Base(sub), strings.TrimSuffix(filepath.Base(oldVideo), ".mkv")+".") {
+		t.Fatalf("fixture: %q is not named after %q", sub, oldVideo)
+	}
+	f.write(sub, "old english")
+
+	res, err = imp.ImportEpisodeDownload(ctx, req)
+	if err != nil || len(res.ImportedFiles) != 1 {
+		t.Fatalf("upgrade = %+v, %v", res, err)
+	}
+	if got, err := os.ReadFile(sub); err != nil || string(got) != "new english" {
+		t.Fatalf("subtitle after upgrade = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(oldVideo); !os.IsNotExist(err) {
+		t.Fatalf("replaced video kept: %v", err)
+	}
+}
+
+// With a second video that matches no episode, an unnamed subtitle cannot
+// be told to belong to the episode, so it stays in the download.
+func TestUnnamedSubtitleBesideAnUnmatchedVideoStaysInTheDownload(t *testing.T) {
+	requireFFmpeg(t)
+	env := setupTVTestEnv(t)
+	f := &sidecarFixture{t: t, env: env, dl: filepath.Join(env.downloadDir, "pair"), name: "Severance.S01E01.1080p.WEB-DL.x264-PAIR"}
+	generateTestVideo(t, f.video(), 2, env.now.Add(-time.Minute))
+	generateTestVideo(t, filepath.Join(f.dl, "Behind.The.Scenes.1080p.mkv"), 3, env.now.Add(-time.Minute))
+	unnamed := filepath.Join(f.dl, "english.srt")
+	f.write(unnamed, "english")
+	req := f.request(importer.TransferModeHardlink)
+	req.SceneName = ""
+	res, err := newTVTestImporter(env).ImportEpisodeDownload(context.Background(), req)
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 0 {
+		t.Fatalf("import = %+v, %v; want only the episode, without the subtitle", res, err)
+	}
+	if got, err := os.ReadFile(unnamed); err != nil || string(got) != "english" {
+		t.Fatalf("unnamed subtitle in the download = %q, %v", got, err)
+	}
+}

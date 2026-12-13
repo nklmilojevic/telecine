@@ -31,28 +31,24 @@ type sidecarVideo struct {
 	skip bool
 }
 
-// planEpisodeSidecars gives each extra file in pool to the first video it
+// sidecarMatch is an extra file claimed by a video, and the end of its name,
+// such as ".en.srt", that follows the video's name at its destination.
+type sidecarMatch struct {
+	source, tail string
+}
+
+// matchEpisodeSidecars gives each extra file in pool to the first video it
 // belongs to: one in the same directory whose name it starts with, one
-// whose episodes its name gives, or the only video beside it. It returns the
-// transfers for each video, in videos' order, and every file it claimed.
-func planEpisodeSidecars(
-	videos []sidecarVideo,
-	pool []string,
-	allowedExts map[string]struct{},
-	singleVideo bool,
-	seriesDir, root string,
-	mode TransferMode,
-) ([][]EpisodeSidecarIntent, map[string]bool, error) {
-	if mode == "" {
-		mode = TransferModeCopy
-	}
-	planned := make([][]EpisodeSidecarIntent, len(videos))
+// whose episodes its name gives, or the only video beside it. It returns
+// the matches of each video, in videos' order, and every file it claimed.
+// Destinations are not needed: a video's name is rendered knowing how long
+// its sidecars' names get.
+func matchEpisodeSidecars(videos []sidecarVideo, pool []string, allowedExts map[string]struct{}, singleVideo bool) ([][]sidecarMatch, map[string]bool) {
+	matches := make([][]sidecarMatch, len(videos))
 	claimed := make(map[string]bool)
-	byDestination := make(map[string]string)
 	for i, v := range videos {
 		srcStem := strings.TrimSuffix(filepath.Base(v.source), filepath.Ext(v.source))
 		srcDir := filepath.Clean(filepath.Dir(v.source))
-		destBase := strings.TrimSuffix(v.dest, filepath.Ext(v.dest))
 		for _, sidecarSrc := range pool {
 			ext := filepath.Ext(sidecarSrc)
 			if _, ok := allowedExts[strings.ToLower(ext)]; claimed[sidecarSrc] || !ok {
@@ -63,24 +59,55 @@ func planEpisodeSidecars(
 				continue
 			}
 			claimed[sidecarSrc] = true
-			if v.skip {
-				continue
-			}
+			matches[i] = append(matches[i], sidecarMatch{source: sidecarSrc, tail: suffix + ext})
+		}
+	}
+	return matches, claimed
+}
+
+// nameBudget is the extension a video's name is rendered with so that every
+// sidecar named after it fits the same limits: ext itself, or, when a
+// sidecar's tail is longer, a placeholder of that length.
+func nameBudget(ext string, matches []sidecarMatch) string {
+	n := len(ext)
+	for _, m := range matches {
+		n = max(n, len(m.tail))
+	}
+	if n == len(ext) {
+		return ext
+	}
+	return "." + strings.Repeat("_", n-1)
+}
+
+// placeEpisodeSidecars returns the transfers that install each video's
+// matched sidecars beside its destination, in videos' order.
+func placeEpisodeSidecars(videos []sidecarVideo, matches [][]sidecarMatch, seriesDir, root string, mode TransferMode) ([][]EpisodeSidecarIntent, error) {
+	if mode == "" {
+		mode = TransferModeCopy
+	}
+	planned := make([][]EpisodeSidecarIntent, len(videos))
+	byDestination := make(map[string]string)
+	for i, v := range videos {
+		if v.skip {
+			continue
+		}
+		destBase := strings.TrimSuffix(v.dest, filepath.Ext(v.dest))
+		for _, m := range matches[i] {
 			// Contained like the video: the series folder may not exist yet.
-			dest, err := resolveEpisodeDestination(root, seriesDir, destBase+suffix+ext)
+			dest, err := resolveEpisodeDestination(root, seriesDir, destBase+m.tail)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			// Case variants may alias even on a case-sensitive mount.
 			folded := strings.ToLower(dest)
 			if prior, taken := byDestination[folded]; taken {
-				return nil, nil, fmt.Errorf("%w: %q and %q both map to %q", ErrSidecarDestinationConflict, prior, sidecarSrc, dest)
+				return nil, fmt.Errorf("%w: %q and %q both map to %q", ErrSidecarDestinationConflict, prior, m.source, dest)
 			}
-			byDestination[folded] = sidecarSrc
-			planned[i] = append(planned[i], EpisodeSidecarIntent{Source: sidecarSrc, Destination: dest, Mode: mode})
+			byDestination[folded] = m.source
+			planned[i] = append(planned[i], EpisodeSidecarIntent{Source: m.source, Destination: dest, Mode: mode})
 		}
 	}
-	return planned, claimed, nil
+	return planned, nil
 }
 
 // sidecarSuffix reports whether sidecarSrc belongs to the video named
