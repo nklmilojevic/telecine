@@ -2320,8 +2320,8 @@ func (s *Service) RenameMovies(ctx context.Context, movieIDs []int64) (int, erro
 }
 
 // Housekeeping purges expired metadata cache entries and prunes old terminal
-// commands. Leftover temp files are swept only by startup recovery, when no
-// file journal group can be using them.
+// commands. The root-wide temp-file sweep runs at startup instead of during
+// Housekeeping, so it does not race with an active import.
 func (s *Service) Housekeeping(ctx context.Context) (HousekeepingResult, error) {
 	now := s.nowFn().UTC()
 	var res HousekeepingResult

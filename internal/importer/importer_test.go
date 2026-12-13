@@ -1198,8 +1198,8 @@ func TestMovieSamePathUpgradeRefusesDirectoryAtDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), importer.BackupFileSuffix) {
-			t.Fatalf("unexpected recovery backup created for directory destination: %q", entry.Name())
+		if fsjournal.IsHoldDir(entry.Name()) || strings.HasSuffix(entry.Name(), importer.BackupFileSuffix) {
+			t.Fatalf("unexpected journal hold or backup created for directory destination: %q", entry.Name())
 		}
 	}
 }
@@ -1318,8 +1318,8 @@ func TestMovieImportRejectsSymlinkAtIndexedDestination(t *testing.T) {
 			t.Fatal(derr)
 		}
 		for _, entry := range entries {
-			if strings.HasSuffix(entry.Name(), importer.BackupFileSuffix) {
-				t.Fatalf("unexpected backup file %q created in %q", entry.Name(), dir)
+			if fsjournal.IsHoldDir(entry.Name()) || strings.HasSuffix(entry.Name(), importer.BackupFileSuffix) {
+				t.Fatalf("unexpected journal hold or backup %q created in %q", entry.Name(), dir)
 			}
 		}
 	}
@@ -1513,6 +1513,14 @@ func TestMovieRetryDoesNotInferSourceDeletionForLegacyHistoryRow(t *testing.T) {
 	); err != nil {
 		t.Fatalf("update legacy history row: %v", err)
 	}
+	// Only the legacy history row is left: no journal receipt.
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DELETE FROM file_ops`); err != nil {
+		t.Fatal(err)
+	}
+	wantBytes, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	res2, err := imp.ImportDownload(ctx, importer.ImportRequest{
 		DownloadID:   "dl-legacy-copy",
@@ -1526,11 +1534,14 @@ func TestMovieRetryDoesNotInferSourceDeletionForLegacyHistoryRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy retry failed: %v", err)
 	}
-	if !res2.AlreadyImported {
-		t.Fatalf("expected AlreadyImported=true")
+	// History proves nothing: the retry imports the source again, and its
+	// bytes survive in the library whatever the move does to the source.
+	if res2.AlreadyImported {
+		t.Fatal("legacy history was taken as proof of an import")
 	}
-	if _, err := os.Lstat(srcPath); err != nil {
-		t.Fatalf("legacy copied source %q must not be deleted on Move retry: %v", srcPath, err)
+	got, err := os.ReadFile(res2.DestinationPath)
+	if err != nil || !bytes.Equal(got, wantBytes) {
+		t.Fatalf("the source's bytes are not in the library: %v", err)
 	}
 }
 
@@ -1655,11 +1666,14 @@ func TestMovieRetryDoesNotReplayCompletedCleanupOnReusedPaths(t *testing.T) {
 		if err := os.WriteFile(srcFile, newContent, 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.Chtimes(srcFile, env.now, env.now); err != nil {
+			t.Fatal(err)
+		}
 
 		// It is a new download, not the imported one: it is judged on its
 		// own (here too fresh to import) and never removed as the old source.
 		resRetry, err := imp.ImportDownload(ctx, req)
-		if err == nil || resRetry.AlreadyImported {
+		if !errors.Is(err, importer.ErrDownloadNotReady) || resRetry.AlreadyImported {
 			t.Fatalf("a new file at the reused path was taken for the imported one: %+v %v", resRetry, err)
 		}
 		got, rerr := os.ReadFile(srcFile)
@@ -1911,7 +1925,7 @@ func TestMovieUpgradeRemovesSubtitlesOnlyOfAReplacedFileWithAnotherName(t *testi
 			if sameStem != tc.keepSubs {
 				t.Fatalf("test setup: new file %q, old %q", resB.DestinationPath, resA.DestinationPath)
 			}
-			if _, err := os.Lstat(sub); (err == nil) != tc.keepSubs {
+			if _, err := os.Lstat(sub); (tc.keepSubs && err != nil) || (!tc.keepSubs && !os.IsNotExist(err)) {
 				t.Fatalf("subtitle %q exists=%v, want %v; kept %+v", sub, err == nil, tc.keepSubs, resB.Kept)
 			}
 		})
@@ -2008,5 +2022,55 @@ func TestKeptFilesAreReportedEvenWhenAnotherRemovalIsRetried(t *testing.T) {
 	}
 	if !warned {
 		t.Fatalf("status messages %+v do not report the kept file", res.TrackedDownload.StatusMessages)
+	}
+}
+
+func TestMovieImportMoveRetryAfterTheLibraryCopyVanishedKeepsTheSource(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	srcFile := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-RO.mkv")
+	generateTestVideo(t, srcFile, 2, env.now.Add(-time.Minute))
+	want, err := os.ReadFile(srcFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlinkErr := errors.New("injected movie source unlink failure")
+	req := importer.ImportRequest{
+		Title: "Arrival.2016.1080p.WEB-DL.x264-RO", SourcePath: srcFile, MovieID: env.movie.ID,
+		Protocol: domain.ProtocolUsenet, CanMoveFiles: true, TransferMode: importer.TransferModeMove,
+	}
+	res, err := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), func(op, from, _ string) error {
+			if op == "remove" && filepath.Base(from) == filepath.Base(srcFile) {
+				return unlinkErr
+			}
+			return nil
+		})
+	}).ImportDownload(ctx, req)
+	if !errors.Is(err, unlinkErr) {
+		t.Fatalf("import = %v, want the injected unlink failure", err)
+	}
+	// The committed library copy disappears before the retry.
+	if err := os.Remove(res.DestinationPath); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := newTestImporter(env).ImportDownload(ctx, req)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if retry.AlreadyImported {
+		t.Fatal("the retry took a vanished library copy as imported")
+	}
+	missingKeeper := false
+	for _, p := range retry.Kept {
+		missingKeeper = missingKeeper || strings.Contains(p.String(), res.DestinationPath)
+	}
+	if !missingKeeper {
+		t.Fatalf("kept = %+v, want the refusal naming the missing keeper %q", retry.Kept, res.DestinationPath)
+	}
+	got, err := os.ReadFile(retry.DestinationPath)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("the download's bytes did not survive into the library: %v", err)
 	}
 }

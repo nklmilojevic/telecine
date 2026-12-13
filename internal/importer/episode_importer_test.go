@@ -4839,3 +4839,47 @@ func TestRescanSeriesPrefersCanonicalOverCollidingSceneEpisode(t *testing.T) {
 		t.Fatalf("fallback episode file relative path = %q, want %q", fallbackEF.RelativePath, wantFallbackRel)
 	}
 }
+
+func TestEpisodeMoveRejectsACopyThatDiffersFromItsSource(t *testing.T) {
+	env := setupTVTestEnv(t)
+	name := "Severance.S01E01.1080p.WEB-DL.x264-COPY.mkv"
+	source := filepath.Join(env.downloadDir, name)
+	if err := os.WriteFile(source, []byte("source video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := env.now.Add(-time.Hour)
+	if err := os.Chtimes(source, old, old); err != nil {
+		t.Fatal(err)
+	}
+	cfg := importer.DefaultConfig()
+	cfg.AllowedDownloadDirs = []string{env.downloadDir}
+	cfg.Clock = func() time.Time { return env.now }
+	cfg.TransferHooks.Rename = func(from, to string) error {
+		if filepath.Base(from) == name {
+			return syscall.EXDEV
+		}
+		if strings.HasSuffix(from, importer.TempFileSuffix) {
+			// The copy is corrupted before it is published.
+			if err := os.WriteFile(from, []byte("copied video"), 0o644); err != nil {
+				return err
+			}
+		}
+		return os.Rename(from, to)
+	}
+	prober := funcProber(func(context.Context, string) (*domain.MediaInfo, error) {
+		return &domain.MediaInfo{RuntimeSeconds: 3600}, nil
+	})
+	_, err := importer.New(env.store, prober, nil, cfg).ImportEpisodeDownload(t.Context(), importer.ImportEpisodeRequest{
+		Series: env.series, Episodes: env.episodes, SourcePath: source, Naming: testTVNamingConfig(),
+		Mode: importer.TransferModeMove, CanMoveFiles: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "differs from the move source") {
+		t.Fatalf("import should report a mismatched copy, got %v", err)
+	}
+	if got, err := os.ReadFile(source); err != nil || string(got) != "source video" {
+		t.Fatalf("source was not preserved: %q, %v", got, err)
+	}
+	if rows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(t.Context(), env.series.ID); err != nil || len(rows) != 0 {
+		t.Fatalf("mismatched copy must not be committed: rows=%+v, err=%v", rows, err)
+	}
+}

@@ -149,8 +149,10 @@ type StartupRecovery struct {
 
 // RecoverAtStartup is the single recovery step serving runs before the
 // scheduler starts: it converts cleanup that movie imports left before they
-// ran on the file journal, finishes interrupted journal groups, and removes
-// stale temp files from the data directory and every root folder. An error
+// ran on the file journal, finishes interrupted journal groups (including
+// their recycle operations, through the roots each group recorded), and
+// removes stale temp files from the data directory and every root folder.
+// The recycle bin is not swept: files there are the user's. An error
 // means the journal could not be recovered and serving must not start.
 func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (StartupRecovery, error) {
 	var r StartupRecovery

@@ -1702,6 +1702,7 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 	seedFakeVideoFile(t, srcVid, "arrival-postcommit-bytes", baseNow.Add(-2*time.Minute))
 	cleanupBlocked := true
 	var cleanupAttempts int
+	var heldSource string
 
 	var getItemsCalls atomic.Int32
 	dlClient := &blockingMockDownloadClient{
@@ -1740,6 +1741,9 @@ func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers
 		cfg.FS = hookfs.CrossDevice(resolvedRelDir, func(op, from, _ string) error {
 			if op == "remove" && filepath.Base(from) == filepath.Base(srcVid) {
 				cleanupAttempts++
+				if from != srcVid {
+					heldSource = from
+				}
 				if cleanupBlocked {
 					return &os.PathError{Op: "remove", Path: from, Err: os.ErrPermission}
 				}
@@ -1864,6 +1868,13 @@ doneDrain1:
 	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("full poll after restart removed a download with pending cleanup: %v", removed)
 	}
+	// The blocked unlink ran on the source parked in its journal hold.
+	if heldSource == "" {
+		t.Fatal("the blocked removal never ran on a held source")
+	}
+	if _, err := os.Lstat(heldSource); err != nil {
+		t.Fatalf("held source %q after the blocked poll: %v", heldSource, err)
+	}
 
 	dlClient.setItems(postCommitItem)
 	cleanupBlocked = false
@@ -1877,6 +1888,9 @@ doneDrain1:
 	}
 	if _, err := os.Stat(srcVid); !os.IsNotExist(err) {
 		t.Fatalf("expected source video removed on cleanup retry, stat err=%v", err)
+	}
+	if _, err := os.Lstat(heldSource); !os.IsNotExist(err) {
+		t.Fatalf("the held source %q survived the cleanup retry: %v", heldSource, err)
 	}
 	if removed := dlClient.snapshotRemoved(); len(removed) != 1 || removed[0] != "MV-POSTCOMMIT-1" {
 		t.Fatalf("expected client item removed after cleanup recovery, removed=%v", removed)
