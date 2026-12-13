@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/mounts"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -119,13 +121,19 @@ func runMoveGroup(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.Med
 // files and directories, deepest last. The returned check refuses copies
 // that lost an ACL, extended attributes or ownership.
 func planTreeCopy(ctx context.Context, g *fsjournal.Group, from, to string) (func() error, error) {
-	info, err := os.Lstat(from)
+	parent := filepath.Dir(from)
+	parentInfo, err := os.Lstat(parent)
 	if err != nil {
 		return nil, err
 	}
-	checker, err := mounts.NewChecker(from, info)
+	// The folder itself must be on its parent's mount too: a mount point
+	// cannot be removed once its files are.
+	checker, err := mounts.NewChecker(parent, parentInfo)
 	if err != nil {
-		return nil, fmt.Errorf("verify mount boundary for root %q: %w", from, err)
+		return nil, fmt.Errorf("verify mount boundary for %q: %w", parent, err)
+	}
+	if err := removableFrom(parent, parentInfo, from); err != nil {
+		return nil, err
 	}
 	if err := validateCrossDeviceSource(ctx, from, checker.SameMount); err != nil {
 		return nil, err
@@ -171,8 +179,35 @@ func planTreeCopy(ctx context.Context, g *fsjournal.Group, from, to string) (fun
 	}, nil
 }
 
+// removableFrom refuses a source folder the service could not remove from
+// parent once its files were copied: a parent it cannot write and search,
+// or a sticky parent where it owns neither the parent nor the folder.
+func removableFrom(parent string, parentInfo fs.FileInfo, folder string) error {
+	if unix.Access(parent, unix.W_OK|unix.X_OK) != nil {
+		return fmt.Errorf("refusing to copy %q: its parent %q does not let the service remove it", folder, parent)
+	}
+	euid := os.Geteuid()
+	if parentInfo.Mode()&fs.ModeSticky == 0 || euid == 0 {
+		return nil
+	}
+	info, err := os.Lstat(folder)
+	if err != nil {
+		return err
+	}
+	owner := func(fi fs.FileInfo) int {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			return int(st.Uid)
+		}
+		return -1
+	}
+	if owner(parentInfo) != euid && owner(info) != euid {
+		return fmt.Errorf("refusing to copy %q: the sticky directory %q only lets its owner or the folder's remove it", folder, parent)
+	}
+	return nil
+}
+
 // validateCrossDeviceSource refuses a tree a copy cannot reproduce: a
-// symlink, a special file, a nested mount, or a directory its owner cannot
+// symlink, a special file, a mount, or a directory its owner cannot
 // read, write and search, which the copy could not fill and the source
 // removal could not empty.
 func validateCrossDeviceSource(ctx context.Context, root string, sameMount func(string, fs.FileInfo) (bool, error)) error {
@@ -191,14 +226,12 @@ func validateCrossDeviceSource(ctx context.Context, root string, sameMount func(
 		if err != nil {
 			return err
 		}
-		if rel != "." {
-			same, err := sameMount(path, info)
-			if err != nil {
-				return fmt.Errorf("verify mount boundary for %q: %w", rel, err)
-			}
-			if !same {
-				return fmt.Errorf("refusing to traverse nested mount point %q", rel)
-			}
+		same, err := sameMount(path, info)
+		if err != nil {
+			return fmt.Errorf("verify mount boundary for %q: %w", rel, err)
+		}
+		if !same {
+			return fmt.Errorf("refusing to copy %q: it is a mount point or below one", path)
 		}
 		mode := info.Mode()
 		switch {

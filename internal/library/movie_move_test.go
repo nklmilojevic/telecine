@@ -334,3 +334,20 @@ func TestUpdateMovieWithMoveHoldsTheMovieLockAcrossTheMove(t *testing.T) {
 		t.Fatalf("file = %q", e.cataloguedFile())
 	}
 }
+
+func TestUpdateMovieWithMoveRefusesACopyItCouldNotRemoveFromTheSourceParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	e := newMoveEnv(t, crossDevice)
+	if err := os.Chmod(e.rootA, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.rootA, 0o750) })
+	dest := filepath.Join(e.rootB, "Arrival (2016)")
+
+	if _, err := e.move(dest); err == nil {
+		t.Fatal("copied a movie folder whose parent forbids removing it")
+	}
+	e.assertUnmoved(dest)
+}
