@@ -177,6 +177,17 @@ func hardlinks(on bool) func(*World, *importer.Config) {
 
 func recycleBin(w *World, cfg *importer.Config) { cfg.RecycleBinPath = w.RecycleBin }
 
+// storeRecycleBin saves the world's recycle bin in the media management
+// setting, where serving reads it both for imports and at startup.
+func storeRecycleBin(ctx context.Context, w *World) error {
+	_, err := w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "mediamanagement",
+		ValueJson: fmt.Sprintf(`{"recycleBinPath":%q}`, w.RecycleBin),
+		UpdatedAt: w.Now.Format(time.RFC3339),
+	})
+	return err
+}
+
 // crossDevice makes every link and rename out of the download directory fail
 // with EXDEV, as when downloads and the library are separate file systems.
 func crossDevice(w *World, cfg *importer.Config) {
@@ -550,7 +561,12 @@ func scenarios() []Scenario {
 		},
 		{
 			Name: "movie/upgrade-to-recycle-bin", Short: true,
-			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addArrival(ctx, w); err != nil {
+					return err
+				}
+				return storeRecycleBin(ctx, w)
+			},
 			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
 			Setup:     importFirst(arrival720, arrival1080, "movies"), Run: runPoll,
 			Verify:  all(imported(arrival1080), recycled("Arrival (2016)/Arrival.2016.720p.WEB-DL.x264-OLD.mkv", arrival720.videos["Arrival.2016.720p.WEB-DL.x264-OLD.mkv"])),
