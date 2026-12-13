@@ -1649,9 +1649,9 @@ func TestARecycleCopyThatCannotBeReopenedForNowIsRetried(t *testing.T) {
 	g, bin := recycleOld(t, e)
 	// The bin is on another mount, so the old file is copied there.
 	e.fs.armAlways("exdev-into", "/library/.recycle")
-	// The staged copy is read once to hash it; the check that the service
-	// can read it with its final mode then runs out of descriptors.
-	e.fs.arm("emfile-after-open", bin+fsjournal.TempFileSuffix)
+	// The check that the service can open the staged copy with its final
+	// mode runs out of descriptors.
+	e.fs.arm("emfile", bin+fsjournal.TempFileSuffix)
 	if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
 		t.Fatalf("finish = %v, want ErrPending", err)
 	}

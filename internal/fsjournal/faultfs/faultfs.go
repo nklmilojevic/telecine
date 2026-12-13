@@ -408,7 +408,7 @@ func (f *FS) createExcl(e entry, perm fs.FileMode) (fsjournal.File, error) {
 	n.durableMtime = time.Time{}
 	e.parent.entries[e.name] = n
 	f.commit(change{dir: e.parent, name: e.name})
-	return &file{fs: f, n: n, gen: f.gen, name: e.name, write: true}, nil
+	return &file{fs: f, n: n, gen: f.gen, name: e.name, read: true, write: true}, nil
 }
 
 func (f *FS) mkdir(e entry, perm fs.FileMode) error {
@@ -999,6 +999,25 @@ func (h *file) Read(p []byte) (int, error) {
 	}
 	n := copy(p, h.n.data[h.off:])
 	h.off += n
+	return n, nil
+}
+
+func (h *file) ReadAt(p []byte, off int64) (int, error) {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if err := h.usable("read"); err != nil {
+		return 0, err
+	}
+	if !h.read {
+		return 0, pathErr("read", h.name, syscall.EBADF)
+	}
+	if off >= int64(len(h.n.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, h.n.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
 	return n, nil
 }
 

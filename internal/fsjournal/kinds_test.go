@@ -2,6 +2,7 @@ package fsjournal_test
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -90,6 +91,14 @@ func (d *countingDir) Open(name string) (fsjournal.File, error) {
 	return &countedFile{File: f, c: d.c, path: filepath.Join(d.Name(), name)}, nil
 }
 
+func (d *countingDir) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, error) {
+	f, err := d.Dir.CreateExcl(name, perm)
+	if err != nil {
+		return nil, err
+	}
+	return &countedFile{File: f, c: d.c, path: filepath.Join(d.Name(), name)}, nil
+}
+
 func (d *countingDir) OpenDir(name string) (fsjournal.Dir, error) {
 	next, err := d.Dir.OpenDir(name)
 	if err != nil {
@@ -125,10 +134,20 @@ type countedFile struct {
 
 func (f *countedFile) Read(p []byte) (int, error) {
 	n, err := f.File.Read(p)
+	f.count(n)
+	return n, err
+}
+
+func (f *countedFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	f.count(n)
+	return n, err
+}
+
+func (f *countedFile) count(n int) {
 	f.c.mu.Lock()
 	f.c.read[f.path] += int64(n)
 	f.c.mu.Unlock()
-	return n, err
 }
 
 func TestIdentityReadsOnlyKeepersOfAnotherFile(t *testing.T) {

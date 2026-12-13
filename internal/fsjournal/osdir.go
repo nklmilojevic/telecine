@@ -127,7 +127,9 @@ func (d *osDir) Open(name string) (File, error) {
 }
 
 func (d *osDir) CreateExcl(name string, perm fs.FileMode) (File, error) {
-	return d.openFile("open", name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, perm)
+	// Readable too, so the creator can verify what it wrote through the
+	// same descriptor, whatever mode the file is given later.
+	return d.openFile("open", name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, perm)
 }
 
 type osFile struct{ *os.File }

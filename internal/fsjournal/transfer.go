@@ -137,27 +137,14 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity
 		_ = out.Close()
 		return Identity{}, fmt.Errorf("stat temp file %q: %w", tmp, err)
 	}
-	// A read handle on the temp, taken while it still has the mode it was
-	// created with: preserving the source's mode may leave the service
-	// unable to open its own copy by name.
-	var check File
-	if staged != nil {
-		if check, err = fsys.Open(tmp); err != nil {
-			_ = out.Close()
-			return Identity{}, fmt.Errorf("open temp file %q: %w", tmp, err)
-		}
-		defer func() { _ = check.Close() }()
-		if info, err := check.Stat(); err != nil || !sameEntry(fsys, info, created) {
-			_ = out.Close()
-			return Identity{}, errors.Join(fmt.Errorf("temp file %q changed while it was opened", tmp), err)
-		}
-	}
-	published := false
+	closed, published := false, false
 	defer func() {
+		if !closed {
+			_ = out.Close()
+		}
 		if published {
 			return
 		}
-		_ = out.Close()
 		// Remove the temp only while it is still the entry this call made.
 		if cur, err := fsys.Lstat(tmp); err == nil && fsys.SysID(cur) != "" && fsys.SysID(cur) == fsys.SysID(created) {
 			_ = fsys.Remove(tmp)
@@ -197,9 +184,6 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity
 	if err != nil {
 		return Identity{}, fmt.Errorf("stat temp file %q: %w", tmp, err)
 	}
-	if err := out.Close(); err != nil {
-		return Identity{}, fmt.Errorf("close temp file %q: %w", tmp, err)
-	}
 	id := statIdentity(fsys, info)
 	id.ContentHash = digest
 	if staged != nil {
@@ -212,9 +196,11 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity
 	}
 	if staged != nil {
 		// The callback ran outside this function's control; the bytes about
-		// to be published must still be the ones copied.
+		// to be published must still be the ones copied. They are read
+		// through the descriptor that wrote them: the mode the copy was
+		// given may not let the service open it by name.
 		h := newContentHash(info.Size())
-		if _, err := io.CopyBuffer(h, cancellableReader{ctx: ctx, r: check}, make([]byte, copyBufferSize)); err != nil {
+		if _, err := io.CopyBuffer(h, cancellableReader{ctx: ctx, r: io.NewSectionReader(out, 0, info.Size())}, make([]byte, copyBufferSize)); err != nil {
 			return Identity{}, fmt.Errorf("staged copy %q: %w", tmp, err)
 		}
 		if err := verifySnapshot(fsys, tmp, info); err != nil {
@@ -224,6 +210,10 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst string, want Identity
 		if again != digest {
 			return Identity{}, fmt.Errorf("staged copy %q changed before publication", tmp)
 		}
+	}
+	closed = true
+	if err := out.Close(); err != nil {
+		return Identity{}, fmt.Errorf("close temp file %q: %w", tmp, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err

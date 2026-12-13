@@ -63,6 +63,7 @@ type Dir interface {
 // File is an open file handle.
 type File interface {
 	io.Reader
+	io.ReaderAt
 	io.Writer
 	Stat() (fs.FileInfo, error)
 	Chmod(mode fs.FileMode) error
