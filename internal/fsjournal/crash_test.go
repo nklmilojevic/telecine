@@ -2,6 +2,7 @@ package fsjournal_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -708,5 +709,39 @@ func TestRecoveryKeepsTheOldFileWhenACommittedKeeperWasReplaced(t *testing.T) {
 	}
 	if got := statusesOf(fileOps(t, e.st)); strings.Join(got, " ") != "retire:aborted" {
 		t.Fatalf("ops = %v", got)
+	}
+}
+
+func TestRecoveryKeepsTheOldFileWhenFlushingTheKeeperFails(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/Old/old.mkv", []byte("old"))
+	e.ffs.WriteFile("/library/New/keeper.mkv", []byte("new"))
+	g, err := e.runGroup(func(g *fsjournal.Group) {
+		g.Retire("/library/Old/old.mkv", "/library/New/keeper.mkv")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	hold := fileOps(t, e.st)[0].HoldPath
+	e.ffs.Crash()
+	e.fs.arm("syncdir", "/library/New")
+	e.lock.Unlock()
+	report, err := e.j.Recover(ctx, nil)
+	if !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("recover = %v, want ErrPending", err)
+	}
+	if len(report.Problems) != 1 || !report.Problems[0].Retry || report.Problems[0].Kind != fsjournal.KindRetire {
+		t.Fatalf("problems = %+v", report.Problems)
+	}
+	// Checked live: an unlink before the keeper flush would be undone by a crash.
+	if tree := e.ffs.Tree(); tree["/library/Old/old.mkv"].Content != sha("old") && tree[hold].Content != sha("old") {
+		t.Fatalf("the retired file is gone although its keeper is not durable: %v", tree)
+	}
+	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); got != "retire:applied" {
+		t.Fatalf("ops = %s", got)
 	}
 }
