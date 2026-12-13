@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/metadata"
@@ -1704,5 +1705,49 @@ func TestDeleteSeriesWithoutAnIDReportsNotFound(t *testing.T) {
 		if err := svc.Delete(context.Background(), id, true); !errors.Is(err, library.ErrSeriesNotFound) {
 			t.Fatalf("Delete(%d) = %v, want ErrSeriesNotFound", id, err)
 		}
+	}
+}
+
+func TestSeriesDeleteWaitsForAJournalGroupOfTheSameSeries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, svc, _, rootDir, profileID, _, _, _ := setupSeriesFixture(t)
+	added, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID: 371980, QualityProfileID: profileID, RootFolderPath: rootDir,
+		Monitored: true, SeasonFolder: true, MonitorOption: "all",
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Series(added.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	g, err := fsjournal.New(st, fsjournal.OS{}).Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = g.Close(context.Background()) }()
+
+	done := make(chan error, 1)
+	go func() { done <- svc.Delete(ctx, added.ID, false) }()
+	if err := fsjournal.WaitForContention(ctx, st, fsjournal.Series(added.ID)); err != nil {
+		t.Fatalf("Delete did not wait on the journal's lock: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Delete ran while a journal group held the series: %v", err)
+	default:
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("Delete after release: %v", err)
+	}
+	if _, err := st.ReadQueries().GetSeries(ctx, added.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("series still there after Delete: %v", err)
 	}
 }
