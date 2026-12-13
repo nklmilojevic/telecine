@@ -127,6 +127,17 @@ func (d *failOnceDir) Link(oldName string, newDir fsjournal.Dir, newName string)
 	return d.Dir.Link(oldName, unwrap(newDir), newName)
 }
 
+func (d *failOnceDir) Open(name string) (fsjournal.File, error) {
+	path := filepath.Join(d.Name(), name)
+	f, err := d.Dir.Open(name)
+	if err == nil && d.f.hit("revoke", path) != nil {
+		// The file's owner loses read access once it is open, as with a
+		// source only the service's group may read.
+		err = os.Chmod(path, 0o244)
+	}
+	return f, err
+}
+
 func (d *failOnceDir) Sync() error {
 	if err := d.f.hit("syncdir", d.Name()); err != nil {
 		return err
@@ -1578,5 +1589,39 @@ func TestARetriedRecyclingAcceptsACopyOfANonMicrosecondMtime(t *testing.T) {
 	}
 	if got := opOfKind(t, e.st, "retire").Status; got != "done" {
 		t.Fatalf("retire op %s, want done", got)
+	}
+}
+
+func TestAPreservingCopyOfASourceItsOwnerCannotReadIsVerified(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	f := &failOnce{FS: fsjournal.OS{}}
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/M/M.mkv")
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, dst, fsjournal.PlaceCopy|fsjournal.PreserveMeta)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The copy gets the source's group-readable mode, which its owner, the
+	// service, cannot read through.
+	f.arm("revoke", src)
+	t.Cleanup(func() { _ = os.Chmod(src, 0o644) })
+	if err := g.Apply(ctx); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(dst)
+	if err != nil || info.Mode().Perm() != 0o244 {
+		t.Fatalf("copy mode = %v, %v; want the source's 0244", info, err)
 	}
 }
