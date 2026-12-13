@@ -482,3 +482,16 @@ func TestRenameFilesWaitingOnAMoveRenamesInTheMovedFolder(t *testing.T) {
 		t.Fatalf("the rename recreated the old folder: %v", err)
 	}
 }
+
+func TestRenameFilesRefusesANameWhoseSubtitlesLeaveNoRoomForItsStem(t *testing.T) {
+	f := newMovieRenameFixtureWithFormat(t, "a.mkv", "É{Movie Title}")
+	sub := "a." + strings.Repeat("x", 249) + ".srt"
+	writeFile(t, filepath.Join(f.dir, sub), "subtitle")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil || n != 0 {
+		t.Fatalf("RenameFiles = %d, %v; want the rename refused", n, err)
+	}
+	if got, want := dirNames(t, f.dir), []string{"a.mkv", sub}; !slices.Equal(got, want) {
+		t.Fatalf("movie dir = %v, want %v", got, want)
+	}
+}

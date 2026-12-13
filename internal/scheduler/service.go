@@ -2190,7 +2190,10 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		if strings.TrimSpace(rawDest) == "" {
 			continue
 		}
-		rawDest = strings.TrimSuffix(rawDest, budget) + ext
+		rawDest, derr := withExtension(rawDest, budget, ext)
+		if derr != nil {
+			return renamed, derr
+		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
 			return renamed, derr

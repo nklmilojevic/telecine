@@ -78,6 +78,16 @@ func nameBudget(ext string, subs []ownedSubtitle) string {
 	return "." + strings.Repeat("_", n-1)
 }
 
+// withExtension replaces the extension budget a path was rendered with by
+// ext. It refuses a path whose file name the budget left without a stem.
+func withExtension(rendered, budget, ext string) (string, error) {
+	path := strings.TrimSuffix(rendered, budget)
+	if path == "" || strings.HasSuffix(path, string(filepath.Separator)) {
+		return "", fmt.Errorf("the naming format leaves no room for a file name in %q beside its subtitles", filepath.Dir(rendered))
+	}
+	return path + ext, nil
+}
+
 // renameWithSubtitles renames the library video at from to to, and each of
 // subs to the new stem with its tail, as one journal group. commit writes
 // the catalog in the group's commit transaction, so a crash before it

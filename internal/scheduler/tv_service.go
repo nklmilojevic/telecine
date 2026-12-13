@@ -1047,7 +1047,10 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		if strings.TrimSpace(rawDest) == "" {
 			continue
 		}
-		rawDest = strings.TrimSuffix(rawDest, budget) + ext
+		rawDest, derr := withExtension(rawDest, budget, ext)
+		if derr != nil {
+			return renamed, derr
+		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
 			return renamed, derr
