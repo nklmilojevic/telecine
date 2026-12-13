@@ -759,7 +759,7 @@ func (g *Group) recycleTarget(o *op, taken map[string]bool) (string, error) {
 	for i := 0; ; i++ {
 		target := base
 		if i > 0 {
-			target = fmt.Sprintf("%s.%d%s", strings.TrimSuffix(base, ext), stamp+int64(i-1), ext)
+			target = stampedPath(base, ext, stamp+int64(i-1))
 		}
 		if taken[target] {
 			continue

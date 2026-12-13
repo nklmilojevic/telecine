@@ -36,6 +36,22 @@ func tempPathFor(dst string) string {
 	return filepath.Join(dir, truncateUTF8Bytes(base, budget)+hashTag+TempFileSuffix)
 }
 
+// stampedPath returns path with a timestamp before its extension ext. A
+// name that would exceed 255 bytes keeps the timestamp, the extension and a
+// hash of the full name, and shortens the rest.
+func stampedPath(path, ext string, stamp int64) string {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	stem := strings.TrimSuffix(base, ext)
+	tail := "." + strconv.FormatInt(stamp, 10) + ext
+	if len(stem)+len(tail) <= maxNameLen {
+		return filepath.Join(dir, stem+tail)
+	}
+	sum := sha256.Sum256([]byte(base))
+	hashTag := "." + hex.EncodeToString(sum[:8])
+	budget := max(maxNameLen-len(hashTag)-len(tail), 0)
+	return filepath.Join(dir, truncateUTF8Bytes(stem, budget)+hashTag+tail)
+}
+
 // holdPathFor returns the private hold location for the file at path, unique
 // to one op of one group.
 func holdPathFor(groupID string, seq int64, path string) string {

@@ -313,3 +313,35 @@ func TestRecycleTakesTheNextFreeTimestampedName(t *testing.T) {
 	}
 	assertContent(t, e.path("recycle/Movie/Movie.43.mkv"), "old")
 }
+
+func TestRecycleFitsATimestampedNameWithinTheNameLimit(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"), e.path("downloads"), bin),
+		fsjournal.WithClock(func() time.Time { return time.Unix(0, 42) }))
+	name := strings.Repeat("é", 125) + ".mkv" // 254 bytes
+	old := e.write("library/Movie/"+name, "old")
+	e.write("recycle/Movie/"+name, "earlier")
+	src := e.write("downloads/movie.mkv", "new")
+	g := beginWith(e, j)
+	g.Place(src, old, fsjournal.PlaceCopy)
+	g.Retire(old, old, fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g, catalogEntry{Path: old, Content: "new"})
+	report, err := g.Finish(ctx)
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("finish: %v %+v", err, report.Problems)
+	}
+	entries, err := os.ReadDir(e.path("recycle/Movie"))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("bin = %v, %v", entries, err)
+	}
+	for _, entry := range entries {
+		if n := entry.Name(); n != name {
+			if len(n) > 255 || !strings.HasSuffix(n, ".mkv") || !strings.Contains(n, ".42") {
+				t.Fatalf("recycled name %q (%d bytes)", n, len(n))
+			}
+			assertContent(t, filepath.Join(e.path("recycle/Movie"), n), "old")
+		}
+	}
+}
