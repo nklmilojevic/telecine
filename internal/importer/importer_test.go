@@ -422,21 +422,12 @@ func TestEXDEVFallbackAtomicCopyAndStaleTempCleanup(t *testing.T) {
 		t.Fatalf("expected the 2 stale temp files in the root folder removed on startup, got %v", startup.RemovedTemp)
 	}
 
-	// A temp file at the copy's own temp path is the import's own: a failed
-	// attempt rolls back and removes it, and the retry succeeds.
-	if err := os.WriteFile(staleDestTmp, []byte("retry-crash"), 0o600); err != nil {
-		t.Fatalf("write retry stale tmp: %v", err)
+	// A temp file beside the destination that no op of this import staged
+	// is not the import's to remove; the copy stages under its own op's
+	// name, and the next startup sweeps the stray one.
+	if err := os.WriteFile(staleDestTmp, []byte("someone else's"), 0o600); err != nil {
+		t.Fatalf("write stray tmp: %v", err)
 	}
-	if _, err := imp.ImportDownload(ctx, importer.ImportRequest{
-		DownloadID: "dl-exdev-1",
-		Title:      "Arrival.2016.1080p.WEB-DL.x264-GRP",
-		SourcePath: srcFile,
-		MovieID:    env.movie.ID,
-		Protocol:   domain.ProtocolTorrent,
-	}); err == nil {
-		t.Fatal("copied over an occupied temp path")
-	}
-
 	res, err := imp.ImportDownload(ctx, importer.ImportRequest{
 		DownloadID: "dl-exdev-1",
 		Title:      "Arrival.2016.1080p.WEB-DL.x264-GRP",
@@ -453,8 +444,8 @@ func TestEXDEVFallbackAtomicCopyAndStaleTempCleanup(t *testing.T) {
 	if sameTestFile(t, srcFile, res.DestinationPath) {
 		t.Fatalf("expected distinct inodes after EXDEV copy fallback")
 	}
-	if _, err := os.Stat(staleDestTmp); !os.IsNotExist(err) {
-		t.Fatalf("expected stale temp file %q to be removed", staleDestTmp)
+	if b, err := os.ReadFile(staleDestTmp); err != nil || string(b) != "someone else's" {
+		t.Fatalf("stray temp file %q = %q, %v; want it untouched", staleDestTmp, b, err)
 	}
 }
 
