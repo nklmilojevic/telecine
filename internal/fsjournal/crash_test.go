@@ -737,7 +737,7 @@ func TestRecoveryKeepsTheOldFileWhenFlushingTheKeeperFails(t *testing.T) {
 	e.ffs.Crash()
 	e.fs.arm("syncdir", "/library/New")
 	e.lock.Unlock()
-	report, err := e.j.Recover(ctx, nil)
+	report, err := e.j.Recover(ctx)
 	if !errors.Is(err, fsjournal.ErrPending) {
 		t.Fatalf("recover = %v, want ErrPending", err)
 	}
