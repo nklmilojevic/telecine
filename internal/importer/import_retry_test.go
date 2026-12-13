@@ -598,3 +598,28 @@ func TestADownloadRewrittenInPlaceIsNotTakenAsImported(t *testing.T) {
 	}
 	_ = err
 }
+
+func TestARetryOfADownloadUpgradedAfterARenameIsAlreadyImported(t *testing.T) {
+	env := setupTestEnv(t)
+	imp := newTestImporter(env)
+	old := filepath.Join(env.downloadDir, "A", "Arrival.2016.720p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, old, 2, env.now.Add(-time.Minute))
+	first := importOnce(t, imp, env, "dl-old", filepath.Dir(old), importer.TransferModeCopy)
+	renamed := filepath.Join(filepath.Dir(first.DestinationPath), "renamed.mkv")
+	if err := os.Rename(first.DestinationPath, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.WriterDB().Exec(`UPDATE movie_files SET path = ?, relative_path = 'renamed.mkv'`, renamed); err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, next, 3, env.now.Add(-time.Minute))
+	upgrade := importOnce(t, imp, env, "dl-new", filepath.Dir(next), importer.TransferModeCopy)
+	res := importOnce(t, imp, env, "dl-old", filepath.Dir(old), importer.TransferModeCopy)
+	if !res.AlreadyImported {
+		t.Fatal("the original download replaced the upgrade that superseded its renamed file")
+	}
+	if !bytes.Equal(readFile(t, upgrade.DestinationPath), readFile(t, next)) {
+		t.Fatal("the upgrade's library file changed")
+	}
+}

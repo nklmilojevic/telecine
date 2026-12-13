@@ -223,10 +223,19 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
 		}
 		src := ImportedSource{Src: row.Src, Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: removed[[2]string{row.GroupID, row.Src}]}
-		// Follow the placed path through every later retire that finished.
-		cur, group := row.Dst, row.GroupID
+		// Follow the placed file through every later retire that finished,
+		// by identity: a rename in between keeps the inode, size and mtime
+		// but not the path, and another file may have taken the path since.
+		cur, group := dstID, row.GroupID
 		for _, later := range rows[i+1:] {
-			if Kind(later.Kind) != KindRetire || later.Status != string(statusDone) || later.Src != cur || later.GroupID == group {
+			if Kind(later.Kind) != KindRetire || later.Status != string(statusDone) || later.GroupID == group {
+				continue
+			}
+			retired, err := decodeIdentity(later.SrcIdentity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("op %d", later.ID), err)
+			}
+			if !retired.sameStatAs(cur) {
 				continue
 			}
 			keeper, err := decodeIdentity(later.DstIdentity)
@@ -234,7 +243,7 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 				return nil, errors.Join(fmt.Errorf("op %d", later.ID), err)
 			}
 			src.Successors = append(src.Successors, keeper)
-			cur, group = later.Dst, later.GroupID
+			cur, group = keeper, later.GroupID
 		}
 		out = append(out, src)
 	}
@@ -253,4 +262,10 @@ func (id Identity) HoldsContent(ctx context.Context, path string, info fs.FileIn
 		return false, err
 	}
 	return id.sameContent(ctx, &rootedFS{fs: OS{}, roots: roots}, path, info)
+}
+
+// sameStatAs reports whether id and other pin the same inode with the same
+// size and mtime, ignoring digests.
+func (id Identity) sameStatAs(other Identity) bool {
+	return id.SysID != "" && id.SysID == other.SysID && id.Size == other.Size && id.ModTimeUnix == other.ModTimeUnix
 }
