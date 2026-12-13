@@ -539,3 +539,25 @@ func TestAnUpgradeKeepsSubtitlesWhenRetiringTheirVideoIsRefused(t *testing.T) {
 		t.Fatalf("the subtitle of a video that was kept was deleted: %v", err)
 	}
 }
+
+func TestAnUpgradeKeepsSubtitlesOfAReplacementLongerOnlyOnceCaseFolded(t *testing.T) {
+	env := setupTestEnv(t)
+	// The Kelvin sign is three bytes but folds to the one-byte "k", so
+	// "K.a" is the longer name to the subtitle scanner.
+	var newSub string
+	_, res, err := upgradeWithSubtitles(t, env, "\u212a", "K.a",
+		"Arrival.2016.720p.WEB-DL.x264-OLD", "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		func(dest string) {
+			newSub = filepath.Join(filepath.Dir(dest), "K.a.en.srt")
+			writeSub(t, newSub)
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(res.DestinationPath) != "K.a.mkv" {
+		t.Fatalf("replacement at %q", res.DestinationPath)
+	}
+	if _, err := os.Lstat(newSub); err != nil {
+		t.Fatalf("the replacement's own subtitle was deleted: %v", err)
+	}
+}

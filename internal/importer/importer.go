@@ -541,7 +541,8 @@ func orphanedSubtitles(replaced, dest string) []string {
 		// The replacement does not exist yet, so the scan cannot see that a
 		// longer name of it owns this subtitle.
 		subStem := strings.TrimSuffix(filepath.Base(sub.Path), filepath.Ext(sub.Path))
-		if filepath.Dir(sub.Path) == filepath.Dir(dest) && len(destStem) > len(oldStem) && ownsSidecar(destStem, subStem) {
+		// Lengths are compared case-folded, as the scanner compares stems.
+		if filepath.Dir(sub.Path) == filepath.Dir(dest) && len(strings.ToLower(destStem)) > len(strings.ToLower(oldStem)) && ownsSidecar(destStem, subStem) {
 			continue
 		}
 		out = append(out, sub.Path)
