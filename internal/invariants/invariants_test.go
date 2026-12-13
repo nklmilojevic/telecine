@@ -561,3 +561,25 @@ func TestSnapshotDiagnosticsNeverCarryRowValues(t *testing.T) {
 		t.Fatalf("diff = %v, want two added rows identified without their values", vs)
 	}
 }
+
+// A replace journals its backup before creating it. Until the old file moves,
+// it is still at the keeper path: nothing was deleted.
+func TestAReplaceJournaledBeforeItsBackupExistsIsNotADeletion(t *testing.T) {
+	l := newLibrary(t)
+	dest := l.write("Andor/Season 01/E01.en.srt", "old subtitle")
+	oldID := l.identity(dest)
+	newSub := filepath.Join(l.root, "staged-new.srt")
+	l.write("staged-new.srt", "new subtitle")
+	newID := l.identity(newSub)
+	l.setting("importer:pending_cleanup:series:1", fmt.Sprintf(
+		`[{"id":"r","kind":"replaced","path":%q,"keepPath":%q,"keepIdentity":%s,"identity":%s}]`,
+		dest+".telecine.bak", dest, newID, oldID))
+	requireViolations(t, l, l.check(invariants.Input{}), "I4 importer:pending_cleanup:series:1")
+
+	// Once the old file is gone and the keeper is not the new file either,
+	// the replace did lose data.
+	l.write("Andor/Season 01/E01.en.srt", "something else")
+	requireViolations(t, l, l.check(invariants.Input{}),
+		"I2 importer:pending_cleanup:series:1 Andor/Season 01/E01.en.srt.telecine.bak",
+		"I4 importer:pending_cleanup:series:1")
+}
