@@ -2024,7 +2024,7 @@ func TestMoveFilesContainment(t *testing.T) {
 		if _, err := h.store.WriterDB().ExecContext(ctx, `UPDATE movies SET path = ? WHERE id = ?`, outsideOld, movie.ID); err != nil {
 			t.Fatalf("set movie path to outsideOld: %v", err)
 		}
-		_, _, moveErr := h.srv.updateMovieWithOptionalMove(ctx, outsideOld, domain.Movie{
+		_, moveErr := h.srv.updateMovieWithOptionalMove(ctx, outsideOld, domain.Movie{
 			ID:               movie.ID,
 			TMDBID:           movie.TMDBID,
 			Title:            movie.Title,

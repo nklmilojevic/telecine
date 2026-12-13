@@ -37,6 +37,9 @@ type World struct {
 	Store      *store.Store
 	Client     *FakeClient
 	Now        time.Time
+	// FS is the filesystem the run's services change files through, with
+	// the crasher's abort points.
+	FS fsjournal.FS
 }
 
 // Scenario is one lifecycle operation run against a fresh World.
@@ -281,6 +284,7 @@ func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, erro
 		cfg.FS = fsjournal.OS{}
 	}
 	cfg.FS = crasher.FS(cfg.FS)
+	w.FS = cfg.FS
 	imp := importer.New(w.Store, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
 	return scheduler.NewService(scheduler.ServiceConfig{
 		Store:                 w.Store,

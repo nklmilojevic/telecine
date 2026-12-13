@@ -18,6 +18,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/invariants"
+	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -242,6 +243,81 @@ func importFirstThen(old, next release, category string, between func(context.Co
 
 // misnameMovieFile imports r and then renames its library file by hand, so
 // that RenameFiles has work to do.
+// seedSecondMovieRoot adds a second movie root folder, movies-4k, and
+// catalogues Arrival.
+func seedSecondMovieRoot(ctx context.Context, w *World) error {
+	root := filepath.Join(w.Dir, "movies-4k")
+	if err := os.MkdirAll(root, 0o750); err != nil {
+		return err
+	}
+	now := w.Now.Format(time.RFC3339Nano)
+	if _, err := w.Store.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path: root, Accessible: 1, MediaType: string(domain.MediaTypeMovie), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		return err
+	}
+	_, err := addArrival(ctx, w)
+	return err
+}
+
+func importArrival(ctx context.Context, w *World, svc *scheduler.Service) error {
+	if err := arrival1080.offer(w, "movies", false); err != nil {
+		return err
+	}
+	return pollImports(ctx, svc)
+}
+
+// moveArrivalTo4K moves Arrival's folder to the movies-4k root folder, as
+// the movie editor does with moveFiles.
+func moveArrivalTo4K(ctx context.Context, w *World, _ *scheduler.Service) error {
+	lib, err := library.NewService(library.ServiceConfig{Store: w.Store, FS: w.FS, Now: w.clock})
+	if err != nil {
+		return err
+	}
+	cur, err := lib.GetMovie(ctx, 1)
+	if err != nil {
+		return err
+	}
+	old, next := cur.Path, *cur
+	next.RootFolderPath = filepath.Join(w.Dir, "movies-4k")
+	next.Path = filepath.Join(next.RootFolderPath, filepath.Base(old))
+	_, err = lib.UpdateMovieWithMove(ctx, next, library.MovieUpdateOptions{ExpectedOldPath: &old, MoveFiles: true})
+	return err
+}
+
+// movedTo4K is the postcondition of the root-folder moves: after a
+// completed run the movie and its files are catalogued below movies-4k,
+// each file there holds r's content, and the old folder is gone.
+func movedTo4K(r release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		if crashedAt != nil {
+			return nil, nil
+		}
+		root := filepath.Join(w.Dir, "movies-4k")
+		var moviePath string
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT path FROM movies WHERE id = 1`).Scan(&moviePath); err != nil {
+			return nil, err
+		}
+		var problems []Problem
+		if filepath.Dir(moviePath) != root {
+			problems = append(problems, Problem{"moved movie", "the movie is not catalogued below the new root folder"})
+		}
+		contents, err := catalogContents(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		for name, content := range r.videos {
+			if p, ok := contents[ContentSum(content)]; !ok || !strings.HasPrefix(p, root+string(filepath.Separator)) {
+				problems = append(problems, Problem{"moved " + name, "not catalogued below the new root folder"})
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(w.Movies, "Arrival (2016)")); !errors.Is(err, fs.ErrNotExist) {
+			problems = append(problems, Problem{"moved movie", "the old folder is still there"})
+		}
+		return problems, nil
+	}
+}
+
 func misnameMovieFile(ctx context.Context, w *World, svc *scheduler.Service) error {
 	if err := arrival1080.offer(w, "movies", false); err != nil {
 		return err
@@ -647,7 +723,20 @@ func scenarios() []Scenario {
 			Keepers: append(arrival1080.keepers(), misnamedSubtitleKeeper),
 		},
 		{Name: "movie/import-with-sidecars", Skip: "movie imports have no extra-file handling; only TV imports sidecars"},
-		{Name: "movie/root-folder-move", Skip: noAPISeam},
+		{
+			Name: "movie/root-folder-move", RequiredSteps: []string{"rename movies/Arrival (2016) -> movies-4k/Arrival (2016)"},
+			Seed: seedSecondMovieRoot, Configure: hardlinks(true), Setup: importArrival, Run: moveArrivalTo4K,
+			Verify: movedTo4K(arrival1080), Keepers: arrival1080.keepers(),
+		},
+		{
+			Name: "movie/root-folder-move-cross-device", RequiredSteps: []string{"create movies-4k/Arrival (2016)/", "remove movies/Arrival (2016)"},
+			Seed: seedSecondMovieRoot, Setup: importArrival, Run: moveArrivalTo4K,
+			Configure: func(w *World, cfg *importer.Config) {
+				cfg.HardlinkEnabled = true
+				cfg.FS = hookfs.CrossDevice(filepath.Join(w.Dir, "movies-4k"), nil)
+			},
+			Verify: movedTo4K(arrival1080), Keepers: arrival1080.keepers(),
+		},
 		{Name: "movie/delete-with-recycle-bin", Skip: noAPISeam},
 
 		{
@@ -806,7 +895,7 @@ func scenarios() []Scenario {
 			Verify:  renamed(severance1080, "episode_files"),
 			Keepers: append(severance1080.keepers(), misnamedSubtitleKeeper),
 		},
-		{Name: "tv/root-folder-move", Skip: noAPISeam},
+		{Name: "tv/root-folder-move", Skip: "the Sonarr API only changes a series' stored path; it never moves files on disk"},
 		{Name: "tv/delete-with-recycle-bin", Skip: noAPISeam},
 	}
 }
