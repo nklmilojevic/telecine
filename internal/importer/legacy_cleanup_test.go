@@ -372,6 +372,19 @@ func TestStartupCreatesAMissingRecycleBinForLegacyCleanup(t *testing.T) {
 	recycledAs(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016) SD.mkv"), "old release")
 }
 
+func TestStartupRecyclesIntoARelativeRecycleBin(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	// The old code accepted a bin relative to the working directory.
+	t.Chdir(e.dir)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup("relative-bin"), key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(e.dir, "relative-bin", "Arrival (2016)", "Arrival (2016) SD.mkv"), "old release")
+}
+
 func TestStartupFinishesALegacyCrossDeviceRecycleFromItsHold(t *testing.T) {
 	e := newLegacyEnv(t)
 	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")

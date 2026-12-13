@@ -50,8 +50,13 @@ func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders 
 	}
 	var binErr error
 	if bin != "" {
-		// The old code created the bin on first use.
-		binErr = createDirSynced(bin)
+		// The old code accepted a bin relative to the working directory and
+		// created it on first use.
+		abs, err := filepath.Abs(bin)
+		if err == nil {
+			bin, err = abs, createDirSynced(abs)
+		}
+		binErr = err
 	}
 	roots := append([]string(nil), rootFolders...)
 	if bin != "" {
