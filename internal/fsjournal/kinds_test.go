@@ -319,6 +319,32 @@ func TestRecycleTakesTheNextFreeTimestampedName(t *testing.T) {
 	assertContent(t, e.path("recycle/Movie/Movie.43.mkv"), "old")
 }
 
+func TestRecycleNeverNamesABinEntryLikeAStaleTemp(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"), bin),
+		fsjournal.WithClock(func() time.Time { return time.Unix(0, 42) }))
+	old := e.write("library/Movie/extra"+fsjournal.TempFileSuffix, "user file")
+	if err := os.Mkdir(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	g := beginWith(e, j)
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsjournal.Recover(ctx, e.st, []string{e.path("library"), bin}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(e.path("recycle/Movie"))
+	if err != nil || len(entries) != 1 || strings.HasSuffix(entries[0].Name(), fsjournal.TempFileSuffix) {
+		t.Fatalf("bin entries = %v, %v; want one entry not named as a temp", entries, err)
+	}
+	assertContent(t, e.path("recycle/Movie/"+entries[0].Name()), "user file")
+}
+
 func TestRecycleFitsATimestampedNameWithinTheNameLimit(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()

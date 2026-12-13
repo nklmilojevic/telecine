@@ -751,8 +751,8 @@ func sameDir(fsys pathFS, a, b string) (bool, error) {
 }
 
 // recycleTarget returns the free path in the op's recycle bin that mirrors
-// the file's path below its root. A taken name gets a timestamp before its
-// extension.
+// the file's path below its root. A taken name, or one with the temp suffix,
+// gets a timestamp before its extension.
 func (g *Group) recycleTarget(o *op, taken map[string]bool) (string, error) {
 	_, _, rel, err := locate(g.j.roots, o.src)
 	if err != nil {
@@ -769,7 +769,8 @@ func (g *Group) recycleTarget(o *op, taken map[string]bool) (string, error) {
 		if i > 0 {
 			target = stampedPath(base, ext, stamp+int64(i-1))
 		}
-		if taken[target] {
+		// Recovery sweeps a name with the temp suffix as stale.
+		if taken[target] || strings.HasSuffix(target, TempFileSuffix) {
 			continue
 		}
 		_, ok, err := exists(g.j.fs, target)
