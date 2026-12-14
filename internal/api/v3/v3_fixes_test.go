@@ -24,6 +24,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
@@ -3542,7 +3543,7 @@ func TestCrossDeviceMoveStagesBeforeCopyAndCoordinatesSubtitleSidecarWrite(t *te
 	}
 	lockAttempted := make(chan struct{})
 	var lockAttemptedOnce sync.Once
-	h.srv.subtitles.SetMovieLocker(func(lockCtx context.Context, movieID int64) (func(), error) {
+	h.srv.subtitles.SetMovieLocker(func(lockCtx context.Context, movieID int64) (*fsjournal.MediaLock, error) {
 		lockAttemptedOnce.Do(func() { close(lockAttempted) })
 		return configuredLocker(lockCtx, movieID)
 	})
@@ -3649,10 +3650,10 @@ func TestCrossDeviceMoveStagesBeforeCopyAndCoordinatesSubtitleSidecarWrite(t *te
 	}
 
 	probeCtx, cancelProbe := context.WithTimeout(reqCtx, 50*time.Millisecond)
-	unlock, lockErr := configuredLocker(probeCtx, movieRow.ID)
+	lock, lockErr := configuredLocker(probeCtx, movieRow.ID)
 	cancelProbe()
-	if unlock != nil {
-		unlock()
+	if lock != nil {
+		lock.Unlock()
 	}
 	if !errors.Is(lockErr, context.DeadlineExceeded) {
 		t.Fatalf("configured subtitle locker did not block behind the move: %v", lockErr)

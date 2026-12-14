@@ -26,6 +26,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/metadata"
@@ -702,10 +703,10 @@ func (s *Server) reconcilePendingMovieMoves(ctx context.Context) {
 			}
 			continue
 		}
-		var unlock func()
+		var lock *fsjournal.MediaLock
 		if s.library != nil && rec.MovieID > 0 {
 			var lerr error
-			unlock, lerr = s.library.LockMovie(ctx, rec.MovieID)
+			lock, lerr = s.library.LockMovie(ctx, rec.MovieID)
 			if lerr != nil {
 				if s.logger != nil {
 					s.logger.Warn("failed to lock movie during pending move reconciliation", slog.Int64("movie_id", rec.MovieID), slog.Any("err", lerr))
@@ -714,8 +715,8 @@ func (s *Server) reconcilePendingMovieMoves(ctx context.Context) {
 			}
 		}
 		rerr := s.reconcilePendingMovieMoveRecord(ctx, row.Key, rec)
-		if unlock != nil {
-			unlock()
+		if lock != nil {
+			lock.Unlock()
 		}
 		if rerr != nil && s.logger != nil {
 			s.logger.Warn("failed to reconcile pending movie move",
@@ -2380,11 +2381,11 @@ func (s *Server) deleteMovieFileAndDisk(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	unlock, err := importer.LockMovie(ctx, s.store, row.MovieID)
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(row.MovieID))
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	// Finish or roll back an interrupted move first; until then the stored
 	// path may name the staged copy rather than the only remaining one.

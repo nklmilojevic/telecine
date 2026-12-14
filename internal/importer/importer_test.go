@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -1607,7 +1608,7 @@ func TestRescanMovieWaitsForActiveSamePathUpgradeAcrossInstances(t *testing.T) {
 	// Deterministically wait until RescanMovie is queued on the shared per-movie lock.
 	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWait()
-	if err := importer.WaitForMovieLockContention(waitCtx, env.store, env.movie.ID); err != nil {
+	if err := fsjournal.WaitForContention(waitCtx, env.store, fsjournal.Movie(env.movie.ID)); err != nil {
 		close(releasePromoteCh)
 		t.Fatalf("timed out waiting for RescanMovie to contend on per-movie lock: %v", err)
 	}
@@ -2162,47 +2163,6 @@ func TestMovieBackupRecoveryPreservesStoredFilenameWhitespace(t *testing.T) {
 			t.Fatalf("expected backup %q restored away, err=%v", backupPath, err)
 		}
 	})
-}
-
-func TestStoreLockScopePreservesDatabaseFilenameWhitespace(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-
-	dbNormal := filepath.Join(dir, "telecine.db")
-	dbTrailingSpace := filepath.Join(dir, "telecine.db ")
-	dbSymlink := filepath.Join(dir, "alias.db")
-
-	stNormal, err := store.Open(ctx, dbNormal)
-	if err != nil {
-		t.Fatalf("open normal db: %v", err)
-	}
-	t.Cleanup(func() { _ = stNormal.Close() })
-
-	stSpace, err := store.Open(ctx, dbTrailingSpace)
-	if err != nil {
-		t.Fatalf("open trailing-space db: %v", err)
-	}
-	t.Cleanup(func() { _ = stSpace.Close() })
-
-	if err := os.Symlink(dbTrailingSpace, dbSymlink); err != nil {
-		t.Fatalf("symlink db: %v", err)
-	}
-	stAlias, err := store.Open(ctx, dbSymlink)
-	if err != nil {
-		t.Fatalf("open symlink db: %v", err)
-	}
-	t.Cleanup(func() { _ = stAlias.Close() })
-
-	scopeNormal := importer.StoreLockScopeForTest(stNormal)
-	scopeSpace := importer.StoreLockScopeForTest(stSpace)
-	scopeAlias := importer.StoreLockScopeForTest(stAlias)
-
-	if scopeNormal == scopeSpace {
-		t.Fatalf("expected distinct lock scopes for %q and %q, both got %q", dbNormal, dbTrailingSpace, scopeNormal)
-	}
-	if scopeSpace != scopeAlias {
-		t.Fatalf("expected symlink to trailing-space DB to share lock scope: space=%q alias=%q", scopeSpace, scopeAlias)
-	}
 }
 
 func TestImportDownloadRetryCopyPreservesSourceOnMoveRetry(t *testing.T) {

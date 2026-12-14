@@ -42,7 +42,6 @@ type Config struct {
 	NamingConfig        organizer.NamingConfig
 	CustomFormats       []domain.CustomFormat
 	Clock               func() time.Time
-	MovieLocker         func(ctx context.Context, movieID int64) (func(), error)
 	TransferHooks       TransferHooks
 }
 
@@ -164,14 +163,16 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
 	}
 
-	if req.MovieID > 0 {
-		unlock, lockErr := imp.lockMovie(ctx, req.MovieID)
-		if lockErr != nil {
-			imp.failTrackedDownload(td, now, "Import canceled", lockErr.Error())
-			return &ImportResult{TrackedDownload: td}, lockErr
-		}
-		defer unlock()
+	if req.MovieID <= 0 {
+		imp.failTrackedDownload(td, now, "Movie not found", fmt.Sprintf("movie %d not found", req.MovieID))
+		return &ImportResult{TrackedDownload: td}, fmt.Errorf("%w: %d", ErrMovieNotFound, req.MovieID)
 	}
+	lock, lockErr := fsjournal.LockMedia(ctx, imp.store, fsjournal.Movie(req.MovieID))
+	if lockErr != nil {
+		imp.failTrackedDownload(td, now, "Import canceled", lockErr.Error())
+		return &ImportResult{TrackedDownload: td}, lockErr
+	}
+	defer lock.Unlock()
 
 	movieRow, err := imp.store.ReadQueries().GetMovie(ctx, req.MovieID)
 	if err != nil {
@@ -746,13 +747,14 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if imp.store == nil || imp.prober == nil {
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
 	}
-	if movieID > 0 {
-		unlock, lockErr := imp.lockMovie(ctx, movieID)
-		if lockErr != nil {
-			return nil, lockErr
-		}
-		defer unlock()
+	if movieID <= 0 {
+		return nil, fmt.Errorf("%w: %d", ErrMovieNotFound, movieID)
 	}
+	lock, lockErr := fsjournal.LockMedia(ctx, imp.store, fsjournal.Movie(movieID))
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer lock.Unlock()
 	now := imp.cfg.Clock().UTC()
 
 	movieRow, err := imp.store.ReadQueries().GetMovie(ctx, movieID)

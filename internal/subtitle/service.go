@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -63,7 +64,7 @@ type EventPublisher func(eventType string, payload any)
 
 // MovieLocker acquires a per-movie lock (such as library.Service.LockMovie) so sidecar
 // writes and deletes serialize with concurrent movie directory relocations.
-type MovieLocker func(ctx context.Context, movieID int64) (func(), error)
+type MovieLocker func(ctx context.Context, movieID int64) (*fsjournal.MediaLock, error)
 
 // Service orchestrates subtitle profiles, providers, scanning, searching, downloading, and history.
 type cachedProvider struct {
@@ -133,7 +134,11 @@ func (s *Service) lockMovie(ctx context.Context, movieID int64) (func(), error) 
 	if locker == nil {
 		return func() {}, nil
 	}
-	return locker(ctx, movieID)
+	lock, err := locker(ctx, movieID)
+	if err != nil {
+		return nil, err
+	}
+	return lock.Unlock, nil
 }
 
 // ResetProviderCache clears cached provider clients and wanted snapshots so newly migrated

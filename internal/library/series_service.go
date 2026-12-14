@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/metadata"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -521,11 +522,11 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 		series.Path = cleanedPath
 	}
 
-	unlock, err := importer.LockSeries(ctx, s.store, series.ID)
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(series.ID))
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	configuredRoots, err := configuredRootFolders(ctx, s.store)
 	if err != nil {
@@ -673,13 +674,16 @@ func (s *SeriesService) Delete(ctx context.Context, id int64, deleteFiles bool) 
 	if err := s.ensureStore(); err != nil {
 		return err
 	}
+	if id <= 0 {
+		return ErrSeriesNotFound
+	}
 	// Hold the series lock so a TV download removal proven against these
 	// files cannot run between that proof and this deletion.
-	unlock, err := importer.LockSeries(ctx, s.store, id)
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(id))
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Unlock()
 	existing, err := s.Get(ctx, id)
 	if err != nil {
 		return err
@@ -1027,11 +1031,11 @@ func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, del
 		return fmt.Errorf("get episode file %d: %w", fileID, err)
 	}
 	// Same lock as TV download removal; reload the row once it is held.
-	unlock, err := importer.LockSeries(ctx, s.store, efRow.SeriesID)
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(efRow.SeriesID))
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Unlock()
 	if efRow, err = q.GetEpisodeFile(ctx, fileID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrEpisodeFileNotFound

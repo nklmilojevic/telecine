@@ -82,7 +82,7 @@ func moviePendingCleanupKey(movieID int64) string {
 }
 
 // MovieCleanupPending reports whether a movie has unfinished importer cleanup.
-// Callers changing its path must hold LockMovie until the update completes.
+// Callers changing its path must hold the fsjournal media lock until the update completes.
 func MovieCleanupPending(ctx context.Context, st *store.Store, movieID int64) (bool, error) {
 	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), moviePendingCleanupKey(movieID))
 	return len(actions) != 0, err
@@ -93,7 +93,7 @@ func seriesPendingCleanupKey(seriesID int64) string {
 }
 
 // SeriesCleanupPending reports whether a series has unfinished importer cleanup.
-// Callers changing its path must hold LockSeries until the update completes.
+// Callers changing its path must hold the fsjournal media lock until the update completes.
 func SeriesCleanupPending(ctx context.Context, st *store.Store, seriesID int64) (bool, error) {
 	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), seriesPendingCleanupKey(seriesID))
 	return len(actions) != 0, err

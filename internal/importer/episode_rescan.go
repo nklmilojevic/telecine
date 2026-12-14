@@ -15,6 +15,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
@@ -32,11 +33,11 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 		return nil, fmt.Errorf("%w: invalid series id %d", ErrSeriesNotFound, series.ID)
 	}
 
-	unlock, lockErr := imp.lockSeries(ctx, series.ID)
+	lock, lockErr := fsjournal.LockMedia(ctx, imp.store, fsjournal.Series(series.ID))
 	if lockErr != nil {
 		return nil, lockErr
 	}
-	defer unlock()
+	defer lock.Unlock()
 
 	now := imp.cfg.Clock().UTC()
 

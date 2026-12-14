@@ -1398,9 +1398,6 @@ func (s *Server) handlePostManualImport(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 		}
-		if s.library != nil {
-			cfg.MovieLocker = s.library.LockMovie
-		}
 		imp = importer.New(s.store, s.prober, builder, cfg)
 	}
 

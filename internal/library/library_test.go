@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
@@ -2299,5 +2300,49 @@ func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
 	}
 	if refreshed.Path != dirB || refreshed.Title != "Lock Cancel Refreshed" {
 		t.Fatalf("unexpected refreshed movie after move: %+v", refreshed)
+	}
+}
+
+func TestLibraryMutationWaitsForAJournalGroupOfTheSameMovie(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, svc, _, rootDir, profileID, _, _ := setupLibraryFixture(t)
+	added, err := svc.AddMovie(ctx, library.AddMovieRequest{
+		TMDBID: 603, QualityProfileID: profileID, RootFolderPath: rootDir,
+		MinimumAvailability: domain.MovieStatusReleased, Monitored: true,
+	})
+	if err != nil {
+		t.Fatalf("AddMovie: %v", err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(added.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	g, err := fsjournal.New(st, fsjournal.OS{}).Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = g.Close(context.Background()) }()
+
+	done := make(chan error, 1)
+	go func() { done <- svc.DeleteMovie(ctx, added.ID, library.DeleteOptions{}) }()
+	if err := fsjournal.WaitForContention(ctx, st, fsjournal.Movie(added.ID)); err != nil {
+		t.Fatalf("DeleteMovie did not wait on the journal's lock: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("DeleteMovie ran while a journal group held the movie: %v", err)
+	default:
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("DeleteMovie after release: %v", err)
+	}
+	if _, err := st.ReadQueries().GetMovie(ctx, added.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("movie still there after DeleteMovie: %v", err)
 	}
 }
