@@ -114,7 +114,17 @@ func groupRows(rows []sqlc.FileOp) [][]sqlc.FileOp {
 
 func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report, error) {
 	var report Report
+	recorded, err := decodeRoots(rows)
+	if err != nil {
+		return report, err
+	}
 	groupID := rows[0].GroupID
+	if j, err = j.includingRecorded(recorded); err != nil {
+		// The group stays open for a later recovery; others still replay.
+		first := rows[0]
+		report.Problems = append(report.Problems, Problem{GroupID: groupID, Seq: first.Seq, Kind: Kind(first.Kind), Path: first.Src, Reason: err.Error(), Retry: true})
+		return report, pending(err)
+	}
 	ops := make([]*op, 0, len(rows))
 	committed := true
 	for _, row := range rows {
@@ -151,7 +161,7 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 		}
 		return report, err
 	}
-	err := j.rollBack(ctx, groupID, ops, &report)
+	err = j.rollBack(ctx, groupID, ops, &report)
 	if err == nil {
 		report.RolledBack++
 	}

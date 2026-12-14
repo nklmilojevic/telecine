@@ -177,6 +177,17 @@ func hardlinks(on bool) func(*World, *importer.Config) {
 
 func recycleBin(w *World, cfg *importer.Config) { cfg.RecycleBinPath = w.RecycleBin }
 
+// storeRecycleBin saves the world's recycle bin in the media management
+// setting, where serving reads it both for imports and at startup.
+func storeRecycleBin(ctx context.Context, w *World) error {
+	_, err := w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "mediamanagement",
+		ValueJson: fmt.Sprintf(`{"recycleBinPath":%q}`, w.RecycleBin),
+		UpdatedAt: w.Now.Format(time.RFC3339),
+	})
+	return err
+}
+
 // crossDevice makes every link and rename out of the download directory fail
 // with EXDEV, as when downloads and the library are separate file systems.
 func crossDevice(w *World, cfg *importer.Config) {
@@ -477,10 +488,26 @@ func transferred(r release, hardlink bool) verifyFunc {
 
 // recycled is a postcondition for upgrades with a recycle bin: after a
 // completed run the replaced file's content is at rel under the bin.
-func recycled(rel, content string) verifyFunc {
-	return func(_ context.Context, w *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
+// recycled checks that the replaced file at rel below the library reached
+// the recycle bin. With library set it checks every replay too: while the
+// reopened catalog still holds the replaced file, as before the upgrade
+// committed, it is at rel with its bytes; once it does not, it is in the bin.
+func recycled(rel, content string, library func(*World) string) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
 		if crashedAt != nil {
-			return nil, nil
+			if library == nil {
+				return nil, nil
+			}
+			catalogued, err := catalogContents(ctx, st)
+			if err != nil {
+				return nil, err
+			}
+			if at, ok := catalogued[ContentSum(content)]; ok {
+				if at != filepath.Join(library(w), rel) {
+					return []Problem{{"recycled " + rel, fmt.Sprintf("the replaced file is catalogued at %q", at)}}, nil
+				}
+				return nil, nil
+			}
 		}
 		b, err := os.ReadFile(filepath.Join(w.RecycleBin, rel))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -550,10 +577,15 @@ func scenarios() []Scenario {
 		},
 		{
 			Name: "movie/upgrade-to-recycle-bin", Short: true,
-			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addArrival(ctx, w); err != nil {
+					return err
+				}
+				return storeRecycleBin(ctx, w)
+			},
 			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
 			Setup:     importFirst(arrival720, arrival1080, "movies"), Run: runPoll,
-			Verify:  all(imported(arrival1080), recycled("Arrival (2016)/Arrival.2016.720p.WEB-DL.x264-OLD.mkv", arrival720.videos["Arrival.2016.720p.WEB-DL.x264-OLD.mkv"])),
+			Verify:  all(imported(arrival1080), recycled("Arrival (2016)/Arrival.2016.720p.WEB-DL.x264-OLD.mkv", arrival720.videos["Arrival.2016.720p.WEB-DL.x264-OLD.mkv"], func(w *World) string { return w.Movies })),
 			Keepers: concat(arrival1080.keepers(), arrival720.keepers()),
 		},
 		{
@@ -668,7 +700,7 @@ func scenarios() []Scenario {
 			},
 			Configure: func(w *World, cfg *importer.Config) { cfg.HardlinkEnabled = true; recycleBin(w, cfg) },
 			Setup:     importFirst(severance720, severance1080, "tv"), Run: runPoll,
-			Verify:  all(imported(severance1080), recycled("Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv", severance720.videos["Severance.S01E01.720p.WEB-DL.x264-OLD.mkv"])),
+			Verify:  all(imported(severance1080), recycled("Severance/Season 1/Severance.S01E01.720p.WEB-DL.x264-OLD.mkv", severance720.videos["Severance.S01E01.720p.WEB-DL.x264-OLD.mkv"], nil)),
 			Keepers: concat(severance1080.keepers(), severance720.keepers()),
 		},
 		{

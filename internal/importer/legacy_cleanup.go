@@ -1,0 +1,552 @@
+package importer
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+const legacyMovieCleanupPrefix = "importer:pending_cleanup:movie:"
+
+// convertLegacyMovieCleanup turns each pending-cleanup list a movie import
+// left before imports ran on the file journal into one committed journal
+// group, deleting the list in the same transaction, so recovery finishes
+// it. A list is converted only when every entry is proven as recovery will
+// check it: the keeper is a catalogued file of the movie that still holds
+// the recorded bytes, and each file to remove still holds its own. A list
+// with any entry startup cannot prove, or cannot read, is left in place and
+// reported; it keeps the download from being removed by its client and the
+// movie's files from being changed until the user resolves it. So is every
+// list when the root folders could not be listed (rootsErr). binKnown is
+// false when the recycle setting could not be read, so no replaced file is
+// disposed of.
+func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders []string, rootsErr error, bin string, binKnown bool) (fsjournal.Report, error) {
+	var report fsjournal.Report
+	rows, err := imp.store.ReadQueries().ListSettings(ctx)
+	if err != nil {
+		return report, fmt.Errorf("list settings: %w", err)
+	}
+	rows = slices.DeleteFunc(rows, func(r sqlc.Setting) bool { return !strings.HasPrefix(r.Key, legacyMovieCleanupPrefix) })
+	if len(rows) == 0 {
+		return report, nil
+	}
+	if rootsErr != nil {
+		// Without the root folders nothing about an entry is provable.
+		for _, row := range rows {
+			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.Key, Reason: fmt.Sprintf("pending cleanup kept: %v", rootsErr)})
+		}
+		return report, nil
+	}
+	var binErr error
+	if bin != "" {
+		// The old code accepted a bin relative to the working directory and
+		// created it on first use.
+		abs, err := filepath.Abs(bin)
+		if err == nil {
+			bin, err = abs, createDirSynced(abs)
+		}
+		binErr = err
+	}
+	roots := append([]string(nil), rootFolders...)
+	if bin != "" {
+		roots = append(roots, bin)
+	}
+	j := fsjournal.New(imp.store, fsjournal.OS{}, fsjournal.WithRoots(roots...), fsjournal.WithClock(imp.cfg.Clock))
+	// A bin entry an open group will recycle into is taken before replay
+	// puts the file there, whether that group is from this startup or one
+	// before it.
+	open, err := imp.store.ReadQueries().ListOpenFileOps(ctx)
+	if err != nil {
+		return report, fmt.Errorf("list open file ops: %w", err)
+	}
+	reserved := make(map[string]bool)
+	for _, op := range open {
+		if op.RecycleTo != "" {
+			reserved[physicalPath(op.RecycleTo)] = true
+		}
+	}
+	plan := legacyPlan{imp: imp, roots: withResolved(rootFolders), bin: bin, binKnown: binKnown, binErr: binErr, reserved: reserved}
+	for _, row := range rows {
+		keep := func(reason string) {
+			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.Key, Reason: reason})
+		}
+		movieID, err := strconv.ParseInt(strings.TrimPrefix(row.Key, legacyMovieCleanupPrefix), 10, 64)
+		if err != nil || movieID <= 0 {
+			keep("pending cleanup for an unknown movie id")
+			continue
+		}
+		var actions []pendingCleanupAction
+		if err := json.Unmarshal([]byte(row.ValueJson), &actions); err != nil {
+			keep(fmt.Sprintf("unreadable pending cleanup: %v", err))
+			continue
+		}
+		if kinds := unknownKinds(actions); kinds != "" {
+			keep("pending cleanup of unknown kind " + kinds)
+			continue
+		}
+		ops, opRoots, why := plan.movieOps(ctx, movieID, actions)
+		if why != "" {
+			keep("pending cleanup kept: " + why)
+			continue
+		}
+		key := row.Key
+		r, err := j.Adopt(ctx, fsjournal.Movie(movieID), opRoots, ops, func(q *sqlc.Queries) error {
+			return q.DeleteSetting(ctx, key)
+		})
+		if err != nil {
+			return report, fmt.Errorf("convert %s: %w", key, err)
+		}
+		for _, op := range ops {
+			if op.RecycleTo != "" {
+				reserved[physicalPath(op.RecycleTo)] = true
+			}
+		}
+		report.Problems = append(report.Problems, r.Problems...)
+	}
+	return report, nil
+}
+
+// createDirSynced creates dir and its missing ancestors, syncing the parent
+// of each one it creates.
+func createDirSynced(dir string) error {
+	dir = filepath.Clean(dir)
+	var missing []string
+	for p := dir; ; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); err == nil {
+			break
+		} else if !errors.Is(err, fs.ErrNotExist) || filepath.Dir(p) == p {
+			return err
+		}
+		missing = append(missing, p)
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		if err := syncDir(filepath.Dir(missing[i])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func unknownKinds(actions []pendingCleanupAction) string {
+	var kinds []string
+	for _, a := range actions {
+		if a.rawUnknown != nil {
+			kinds = append(kinds, strconv.Quote(string(a.Kind)))
+		}
+	}
+	return strings.Join(kinds, ", ")
+}
+
+// withResolved returns dirs and, after them, each one's resolved path: the
+// old importer recorded paths below a symlinked root resolved.
+func withResolved(dirs []string) []string {
+	out := slices.Clone(dirs)
+	for _, d := range dirs {
+		if r, err := filepath.EvalSymlinks(d); err == nil && r != filepath.Clean(d) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// physicalPath resolves the symlinks of path's nearest existing ancestor,
+// so two spellings of one bin entry compare equal before it exists.
+func physicalPath(path string) string {
+	rest := ""
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		if filepath.Dir(p) == p {
+			return filepath.Clean(path)
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+	}
+}
+
+func samePath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
+}
+
+type legacyPlan struct {
+	imp      *Importer
+	roots    []string
+	bin      string
+	binKnown bool
+	binErr   error
+	// reserved holds the bin entries open groups will recycle into, by
+	// physical path.
+	reserved map[string]bool
+}
+
+// movieOps maps a movie's pending cleanup to journal removals, or returns
+// why the list cannot be converted. A moved source is parked where the old
+// code parked it, so a file it already held is found; the directory holding
+// it is recorded as its root, since the download directories of that time
+// are not known at startup. An entry whose file is already gone needs no
+// op.
+func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendingCleanupAction) ([]fsjournal.LegacyOp, []string, string) {
+	q := p.imp.store.ReadQueries()
+	movie, err := q.GetMovie(ctx, movieID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, fmt.Sprintf("movie %d is not in the library", movieID)
+	} else if err != nil {
+		return nil, nil, fmt.Sprintf("read movie %d: %v", movieID, err)
+	}
+	files, err := q.ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return nil, nil, fmt.Sprintf("read files of movie %d: %v", movieID, err)
+	}
+	catalogued := func(path string) bool {
+		return slices.ContainsFunc(files, func(f sqlc.MovieFile) bool { return samePath(f.Path, path) })
+	}
+	movieDirs := withResolved([]string{movie.Path})
+	var ops []fsjournal.LegacyOp
+	var roots []string
+	for _, a := range actions {
+		op := fsjournal.LegacyOp{Src: filepath.Clean(a.Path), Dst: filepath.Clean(a.KeepPath), SrcID: fsjournal.Identity(a.Identity), Kind: fsjournal.KindRetire}
+		if a.Kind == pendingCleanupKindSource {
+			op.Kind = fsjournal.KindRemoveSource
+		}
+		switch {
+		case a.IsSidecar || a.SidecarStagePath != "" || a.BoundVideo != nil:
+			return nil, nil, "a sidecar cleanup is not a movie cleanup"
+		case strings.TrimSpace(a.KeepPath) == "" || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "":
+			return nil, nil, fmt.Sprintf("no recorded keeper for %q", a.Path)
+		case !catalogued(op.Dst):
+			return nil, nil, fmt.Sprintf("keeper %q is not a catalogued file of movie %d", a.KeepPath, movieID)
+		case rootOf(p.roots, op.Dst) == "":
+			return nil, nil, fmt.Sprintf("keeper %q is outside the root folders", a.KeepPath)
+		case a.Identity.ContentHash == "":
+			return nil, nil, fmt.Sprintf("%q has no recorded content digest", a.Path)
+		}
+		op.DstID = fsjournal.Identity(*a.KeepIdentity)
+		if why := holdsDigest(ctx, op.Dst, a.KeepIdentity.ContentHash); why != "" {
+			return nil, nil, "keeper " + why
+		}
+		switch a.Kind {
+		case pendingCleanupKindSource:
+			// Only a copy whose content was proven equal to the source may
+			// stand in for it.
+			if a.Identity.ContentHash != a.KeepIdentity.ContentHash {
+				return nil, nil, fmt.Sprintf("moved source %q was not proven to match its copy %q", a.Path, a.KeepPath)
+			}
+			op.Hold = a.sourceHoldPath(op.Src)
+			found, why := foundHolding(ctx, a.Identity.ContentHash, op.Src, op.Hold)
+			if why != "" {
+				return nil, nil, why
+			}
+			if !found {
+				// The old code may have unlinked the held source and stopped
+				// before removing its hold; replay removes the empty hold.
+				if info, err := os.Lstat(filepath.Dir(op.Hold)); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+					continue
+				} else if err != nil {
+					return nil, nil, fmt.Sprintf("inspect hold %q: %v", filepath.Dir(op.Hold), err)
+				}
+			}
+			roots = append(roots, filepath.Dir(op.Src))
+		case pendingCleanupKindReplaced:
+			root := rootOf(p.roots, op.Src)
+			switch {
+			case root == "":
+				return nil, nil, fmt.Sprintf("replaced file %q is outside the root folders", a.Path)
+			case rootOf(movieDirs, op.Src) == "":
+				return nil, nil, fmt.Sprintf("replaced file %q is outside the folder of movie %d", a.Path, movieID)
+			case catalogued(op.Src):
+				return nil, nil, fmt.Sprintf("replaced file %q is still catalogued", a.Path)
+			case !p.binKnown:
+				return nil, nil, "the recycle bin setting could not be read"
+			case p.bin != "" && p.binErr != nil:
+				return nil, nil, fmt.Sprintf("recycle bin %q: %v", p.bin, p.binErr)
+			}
+			found, why := foundHolding(ctx, a.Identity.ContentHash, op.Src)
+			if why != "" {
+				return nil, nil, why
+			}
+			logical := op.Src
+			if strings.HasSuffix(op.Src, BackupFileSuffix) {
+				logical = op.Dst
+			}
+			if !found {
+				// A cross-device recycle of the old code may have stopped
+				// with its copy in the bin and the original parked.
+				legacy, why := p.legacyRecycleHold(ctx, a, op.Src, logical)
+				if why != "" {
+					return nil, nil, why
+				}
+				if legacy == nil {
+					continue
+				}
+				op.Hold, op.RecycleTo, op.RecycleID = legacy.hold, legacy.copy, legacy.copyID
+				break
+			}
+			if p.bin == "" {
+				break
+			}
+			// The journal follows no symlink below the bin, so the target is
+			// named as it resolves; it must still be in the bin.
+			target := physicalPath(legacyRecycleBase(root, logical, p.bin))
+			if realBin := physicalPath(p.bin); target != realBin && !isWithinDir(realBin, target) {
+				return nil, nil, fmt.Sprintf("recycle target for %q resolves to %q, outside the bin %q", a.Path, target, realBin)
+			}
+			target, err := p.imp.freeRecycleTarget(target, func(path string) bool {
+				path = physicalPath(path)
+				return p.reserved[path] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo != "" && physicalPath(o.RecycleTo) == path })
+			})
+			if err != nil {
+				return nil, nil, err.Error()
+			}
+			op.RecycleTo = target
+		}
+		ops = append(ops, op)
+	}
+	return ops, roots, ""
+}
+
+// holdsDigest returns why the regular file at path does not hold digest.
+func holdsDigest(ctx context.Context, path, digest string) string {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Sprintf("%q: %v", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Sprintf("%q is not a regular file", path)
+	}
+	got, err := computeFileContentHash(ctx, path, info)
+	if err != nil {
+		return fmt.Sprintf("%q: %v", path, err)
+	}
+	if got != digest {
+		return fmt.Sprintf("%q changed since the cleanup was recorded", path)
+	}
+	return ""
+}
+
+// foundHolding reports whether any of paths exists, and returns why when the
+// first that does not hold digest.
+func foundHolding(ctx context.Context, digest string, paths ...string) (bool, string) {
+	for _, path := range paths {
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return false, fmt.Sprintf("inspect %q: %v", path, err)
+		}
+		return true, holdsDigest(ctx, path, digest)
+	}
+	return false, ""
+}
+
+func rootOf(roots []string, path string) string {
+	best := ""
+	for _, r := range roots {
+		r = filepath.Clean(r)
+		if (path == r || isWithinDir(r, path)) && len(r) > len(best) {
+			best = r
+		}
+	}
+	return best
+}
+
+// legacyRecycleBase mirrors logical below root inside bin.
+func legacyRecycleBase(root, logical, bin string) string {
+	rel, err := filepath.Rel(root, logical)
+	if err != nil {
+		return filepath.Join(bin, filepath.Base(logical))
+	}
+	return filepath.Join(bin, rel)
+}
+
+// freeRecycleTarget returns target, or when it is taken, target with a
+// timestamp before its extension that fits the name limit, as the old code
+// did. An entry is taken when it exists or reserved says so. A taken entry
+// is never reused: nothing proves it is this file.
+func (imp *Importer) freeRecycleTarget(target string, reserved func(string) bool) (string, error) {
+	ext := filepath.Ext(target)
+	stamp := imp.cfg.Clock().UTC().UnixNano()
+	candidate := target
+	for i := int64(0); ; i++ {
+		if _, err := os.Lstat(candidate); errors.Is(err, fs.ErrNotExist) && !reserved(candidate) {
+			return candidate, nil
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("inspect recycle bin entry %q: %w", candidate, err)
+		}
+		candidate = suffixedPathForDest(strings.TrimSuffix(target, ext), fmt.Sprintf(".%d%s", stamp+i, ext))
+	}
+}
+
+type legacyRecycle struct {
+	hold, copy string
+	copyID     fsjournal.Identity
+}
+
+// legacyRecycleHold finds the original a cross-device recycle of the old
+// code parked for the replaced file a recorded at src, and the copy it left
+// in the bin. The old code parked the original beside src, in the hold of a
+// source action for that copy, so the hold's name proves which copy it was:
+// the copy is looked for wherever the old code could have named it, under
+// any root folder holding the file and with the bin as configured or as it
+// resolved. A parked original whose copy is not proven is kept.
+func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupAction, src, logical string) (*legacyRecycle, string) {
+	dir, base := filepath.Dir(src), filepath.Base(src)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ""
+	} else if err != nil {
+		return nil, fmt.Sprintf("read %q: %v", dir, err)
+	}
+	// held are the holds with an original parked in them; emptied are those
+	// the old code unlinked its original from and stopped before removing.
+	var held, emptied []string
+	for _, e := range entries {
+		if !e.IsDir() || !isSourceHoldDir(e.Name()) {
+			continue
+		}
+		holdDir := filepath.Join(dir, e.Name())
+		if _, err := os.Lstat(filepath.Join(holdDir, base)); err == nil {
+			held = append(held, e.Name())
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Sprintf("inspect hold %q: %v", holdDir, err)
+		}
+		inside, err := os.ReadDir(holdDir)
+		if err != nil {
+			return nil, fmt.Sprintf("read hold %q: %v", holdDir, err)
+		}
+		if len(inside) == 0 {
+			emptied = append(emptied, e.Name())
+		}
+	}
+	if len(held) == 0 && len(emptied) == 0 {
+		return nil, ""
+	}
+	copies, why := p.legacyRecycleCopies(logical)
+	if why != "" {
+		return nil, why
+	}
+	for _, copied := range copies {
+		for _, spelling := range uniquePaths(src, physicalPath(src)) {
+			name := filepath.Base(filepath.Dir(newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, spelling, copied, a.Identity).sourceHoldPath(spelling)))
+			parked := slices.Contains(held, name)
+			if !parked && !slices.Contains(emptied, name) {
+				continue
+			}
+			hold := filepath.Join(dir, name, base)
+			if !parked {
+				// Only a copy that proves the original reached the bin
+				// owns an empty hold; replay checks it and removes the hold.
+				if why := holdsDigest(ctx, copied, a.Identity.ContentHash); why != "" {
+					continue
+				}
+			} else if why := holdsDigest(ctx, hold, a.Identity.ContentHash); why != "" {
+				return nil, "parked original " + why
+			}
+			if why := holdsDigest(ctx, copied, a.Identity.ContentHash); why != "" {
+				return nil, "recycle copy " + why
+			}
+			id, err := captureFileIdentity(ctx, copied)
+			if err != nil {
+				return nil, fmt.Sprintf("inspect recycle copy %q: %v", copied, err)
+			}
+			return &legacyRecycle{hold: hold, copy: copied, copyID: fsjournal.Identity(id)}, ""
+		}
+	}
+	if len(held) == 0 {
+		return nil, ""
+	}
+	return nil, fmt.Sprintf("an original of %q is parked in %q and no recycle copy of it is proven", src, filepath.Join(dir, held[0]))
+}
+
+// legacyRecycleCopies lists the bin entries the old code could have copied
+// the file at logical to, each named as it resolves: the mirrored path, or
+// beside it with a timestamp.
+func (p legacyPlan) legacyRecycleCopies(logical string) ([]string, string) {
+	if p.bin == "" {
+		return nil, ""
+	}
+	var out []string
+	for _, l := range uniquePaths(logical, physicalPath(logical)) {
+		for _, r := range p.roots {
+			if r = filepath.Clean(r); !isWithinDir(r, l) {
+				continue
+			}
+			for _, bin := range uniquePaths(p.bin, physicalPath(p.bin)) {
+				target := legacyRecycleBase(r, l, bin)
+				ext := filepath.Ext(target)
+				stem := filepath.Base(strings.TrimSuffix(target, ext))
+				entries, err := os.ReadDir(filepath.Dir(target))
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				} else if err != nil {
+					return nil, fmt.Sprintf("read recycle bin %q: %v", filepath.Dir(target), err)
+				}
+				resolved := physicalPath(filepath.Dir(target))
+				for _, e := range entries {
+					name := e.Name()
+					if name != filepath.Base(target) && (!strings.HasPrefix(name, stem+".") || !strings.HasSuffix(name, ext)) {
+						continue
+					}
+					if c := filepath.Join(resolved, name); !slices.Contains(out, c) {
+						out = append(out, c)
+					}
+				}
+			}
+		}
+	}
+	return out, ""
+}
+
+func uniquePaths(paths ...string) []string {
+	var out []string
+	for _, p := range paths {
+		if p = filepath.Clean(p); !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// recycleBinSetting returns the recycle bin configured in the media
+// management settings, which serving uses for movie imports.
+func recycleBinSetting(ctx context.Context, q *sqlc.Queries) (string, error) {
+	row, err := q.GetSetting(ctx, "mediamanagement")
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var mm struct {
+		RecycleBin     string `json:"recycleBin"`
+		RecycleBinPath string `json:"recycleBinPath"`
+	}
+	if strings.TrimSpace(row.ValueJson) == "" {
+		return "", nil
+	}
+	if err := json.Unmarshal([]byte(row.ValueJson), &mm); err != nil {
+		return "", fmt.Errorf("unmarshal mediamanagement setting: %w", err)
+	}
+	if p := strings.TrimSpace(mm.RecycleBinPath); p != "" {
+		return p, nil
+	}
+	return strings.TrimSpace(mm.RecycleBin), nil
+}

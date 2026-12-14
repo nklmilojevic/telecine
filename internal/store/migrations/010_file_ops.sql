@@ -22,6 +22,11 @@ CREATE TABLE file_ops (
     -- the copy a recycle across filesystems published at recycle_to,
     -- recorded before it was published, so a retry can verify it
     recycle_identity TEXT NOT NULL DEFAULT '{}',
+    -- the configured roots the group's paths were under when it was intended,
+    -- as a JSON array of {path, real}: each prefix and the directory it
+    -- resolved to then; recovery stays confined to them and refuses a root
+    -- that now resolves elsewhere
+    roots        TEXT    NOT NULL DEFAULT '[]',
     src_identity TEXT    NOT NULL DEFAULT '{}',
     dst_identity TEXT    NOT NULL DEFAULT '{}',
     status       TEXT    NOT NULL CHECK (status IN ('intent','applied','done','aborted')),

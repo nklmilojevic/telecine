@@ -136,21 +136,43 @@ type StartupRecovery struct {
 }
 
 // RecoverAtStartup is the single recovery step serving runs before the
-// scheduler starts: it finishes interrupted file journal groups and removes
-// stale temp files from the data directory and every root folder. An error
-// means the journal could not be recovered and serving must not start.
+// scheduler starts: it converts cleanup that movie imports left outside the
+// file journal, finishes interrupted journal groups, and removes stale temp
+// files from the data directory and every root folder. An error means the
+// journal could not be recovered and serving must not start.
 func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (StartupRecovery, error) {
 	var r StartupRecovery
 	roots := []string{dataDir}
-	if rootFolders, err := imp.effectiveRootFolders(ctx); err != nil {
-		if !errors.Is(err, ErrInvalidConfiguration) {
+	rootFolders, rootsErr := imp.effectiveRootFolders(ctx)
+	if err := rootsErr; err != nil {
+		if errors.Is(err, ErrInvalidConfiguration) {
+			rootsErr = nil
+		} else {
 			r.RootsErr = err
 		}
 	} else {
 		roots = append(roots, rootFolders...)
 	}
+	bin := strings.TrimSpace(imp.cfg.RecycleBinPath)
+	binKnown := true
+	if bin == "" {
+		var err error
+		if bin, err = recycleBinSetting(ctx, imp.store.ReadQueries()); err != nil {
+			r.RootsErr = errors.Join(r.RootsErr, err)
+			binKnown = false
+		}
+	}
+	// The recycle bin is not swept: files there are the user's. Recovery
+	// reaches it through the roots each group recorded.
+	converted, err := imp.convertLegacyMovieCleanup(ctx, rootFolders, rootsErr, bin, binKnown)
+	if err != nil {
+		r.Problems = converted.Problems
+		return r, err
+	}
 	report, err := fsjournal.Recover(ctx, imp.store, roots)
 	r.Report = report
+	r.Problems = converted.Problems
+	r.Problems = append(r.Problems, report.Problems...)
 	return r, err
 }
 
@@ -1576,6 +1598,15 @@ func (imp *Importer) reconcileInterruptedBackupMatches(
 	}
 
 	trackedPending := hasPendingReplacedActionForPath(pendingActions, cand.path)
+	if !trackedPending {
+		// A backup the journal refused to retire is kept for the user; its
+		// row ID proves nothing about whether it may go.
+		kept, err := imp.store.ReadQueries().CountRefusedRemovalsOfPath(ctx, filepath.Clean(cand.path))
+		if err != nil {
+			return "", fmt.Errorf("look up journal refusals of recovery backup %q: %w", cand.path, err)
+		}
+		trackedPending = kept > 0
+	}
 
 	renameFn := imp.cfg.TransferHooks.renameFn()
 	destInfo, derr := os.Lstat(destPath)

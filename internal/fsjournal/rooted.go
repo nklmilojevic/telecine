@@ -68,8 +68,7 @@ func resolveRoots(paths []string) ([]root, error) {
 		r := root{path: clean, real: resolveNearest(clean)}
 		roots = append(roots, r)
 	}
-	// The most specific root wins, so its own symlinks are the resolved ones.
-	slices.SortStableFunc(roots, func(a, b root) int { return len(b.path) - len(a.path) })
+	sortRoots(roots)
 	return roots, errors.Join(errs...)
 }
 
@@ -116,6 +115,12 @@ func resolveNearest(path string) string {
 		}
 		rest = filepath.Join(filepath.Base(p), rest)
 	}
+}
+
+// sortRoots puts the most specific root first, so its own symlinks are the
+// resolved ones.
+func sortRoots(roots []root) {
+	slices.SortStableFunc(roots, func(a, b root) int { return len(b.path) - len(a.path) })
 }
 
 func under(path, dir string) (string, bool) {

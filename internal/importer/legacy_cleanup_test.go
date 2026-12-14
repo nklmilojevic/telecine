@@ -1,0 +1,826 @@
+package importer
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+type legacyEnv struct {
+	t       *testing.T
+	ctx     context.Context
+	st      *store.Store
+	dir     string
+	movies  string
+	dl      string
+	bin     string
+	dataDir string
+}
+
+func newLegacyEnv(t *testing.T) *legacyEnv {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &legacyEnv{t: t, ctx: context.Background(), dir: dir,
+		movies: filepath.Join(dir, "movies"), dl: filepath.Join(dir, "downloads"),
+		bin: filepath.Join(dir, "recycle"), dataDir: filepath.Join(dir, "data")}
+	for _, d := range []string{e.movies, e.dl, e.bin, e.dataDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.st, err = store.Open(e.ctx, filepath.Join(e.dataDir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.st.Close() })
+	return e
+}
+
+func (e *legacyEnv) write(rel, content string) string {
+	e.t.Helper()
+	p := filepath.Join(e.dir, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		e.t.Fatal(err)
+	}
+	return p
+}
+
+func (e *legacyEnv) identity(path string) *fileIdentity {
+	e.t.Helper()
+	id, err := captureFileIdentity(e.ctx, path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return &id
+}
+
+func (e *legacyEnv) action(kind pendingCleanupKind, path, keep string) pendingCleanupAction {
+	a := newPendingCleanupAction(kind, "dl", 1, nil, path, keep, *e.identity(path))
+	a.KeepIdentity = e.identity(keep)
+	return a
+}
+
+func (e *legacyEnv) save(key string, actions ...pendingCleanupAction) {
+	e.t.Helper()
+	if err := savePendingCleanupTx(e.ctx, e.st.WriteQueries(), key, actions, time.Now()); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *legacyEnv) startup(bin string) StartupRecovery {
+	e.t.Helper()
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}, RecycleBinPath: bin})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		e.t.Fatalf("startup: %v", err)
+	}
+	return r
+}
+
+func (e *legacyEnv) keyGone(key string) bool {
+	_, err := e.st.ReadQueries().GetSetting(e.ctx, key)
+	return errors.Is(err, sql.ErrNoRows)
+}
+
+// catalog records path as a file of movie 1, creating the movie first.
+func (e *legacyEnv) catalog(path string) {
+	e.t.Helper()
+	q := e.st.WriteQueries()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := q.GetMovie(e.ctx, 1); errors.Is(err, sql.ErrNoRows) {
+		qp, err := q.CreateQualityProfile(e.ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]"})
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if _, err := q.CreateMovie(e.ctx, sqlc.CreateMovieParams{
+			TmdbID: 329865, Title: "Arrival", Year: 2016, Status: "released", MinimumAvailability: "released",
+			Path: filepath.Join(e.movies, "Arrival (2016)"), RootFolderPath: e.movies, QualityProfileID: qp.ID,
+			GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
+		}); err != nil {
+			e.t.Fatal(err)
+		}
+	} else if err != nil {
+		e.t.Fatal(err)
+	}
+	rel, _ := filepath.Rel(filepath.Join(e.movies, "Arrival (2016)"), path)
+	if _, err := q.CreateMovieFile(e.ctx, sqlc.CreateMovieFileParams{
+		MovieID: 1, RelativePath: rel, Path: path, DateAdded: now, QualityJson: "{}", LanguagesJson: "[]",
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func exists(t *testing.T, p string) bool {
+	t.Helper()
+	_, err := os.Lstat(p)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+func TestStartupFinishesLegacyMovieCleanupOnTheJournal(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	moved := e.write("downloads/A/movie.mkv", "new release")
+	held := e.write("downloads/B/movie.mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	occupied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "something else")
+	e.catalog(keeper)
+
+	heldAction := e.action(pendingCleanupKindSource, held, keeper)
+	parked := heldAction.sourceHoldPath(held)
+	if err := os.MkdirAll(filepath.Dir(parked), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(held, parked); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindSource, moved, keeper), heldAction, e.action(pendingCleanupKindReplaced, old, keeper))
+
+	r := e.startup(e.bin)
+	if len(r.Problems) != 0 {
+		t.Fatalf("problems = %+v", r.Problems)
+	}
+	if !e.keyGone(key) {
+		t.Fatal("converted cleanup left its key")
+	}
+	if exists(t, moved) || exists(t, parked) || exists(t, filepath.Dir(parked)) || exists(t, old) {
+		t.Fatal("converted cleanup left a file it was to remove")
+	}
+	if !exists(t, keeper) || !exists(t, occupied) {
+		t.Fatal("converted cleanup removed a file it was to keep")
+	}
+	matches, _ := filepath.Glob(filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"))
+	if len(matches) != 1 {
+		t.Fatalf("replaced file not recycled beside the occupied bin entry: %v", matches)
+	}
+	if b, err := os.ReadFile(matches[0]); err != nil || string(b) != "old release" {
+		t.Fatalf("recycled %q = %q, %v", matches[0], b, err)
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 1); err != nil || pending {
+		t.Fatalf("cleanup still pending after startup: %v %v", pending, err)
+	}
+
+	again := e.startup(e.bin)
+	if len(again.Problems) != 0 || again.RolledBack+again.RolledForward != 0 {
+		t.Fatalf("second startup did work: %+v", again)
+	}
+}
+
+func TestStartupKeepsLegacySourcesItCannotProveAndListsItCannotRead(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "copy")
+	source := e.write("downloads/A/movie.mkv", "different content")
+	e.catalog(keeper)
+	unproven := e.action(pendingCleanupKindSource, source, keeper)
+	e.save(moviePendingCleanupKey(1), unproven)
+	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{
+		Key: moviePendingCleanupKey(2), ValueJson: `{"not":"a list"}`, UpdatedAt: time.Now().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := e.startup("")
+	if len(r.Problems) != 2 {
+		t.Fatalf("problems = %+v, want the unproven source and the unreadable list", r.Problems)
+	}
+	if !exists(t, source) || !exists(t, keeper) {
+		t.Fatal("startup removed a file it could not prove safe to remove")
+	}
+	// The record of an entry startup could not prove stays: it keeps the
+	// download from being removed by its client and the movie's files from
+	// being changed until the user resolves it.
+	if e.keyGone(moviePendingCleanupKey(1)) {
+		t.Fatal("the list of an unproven entry was dropped")
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("a movie with an unproven entry is not pending: %v %v", pending, err)
+	}
+	if e.keyGone(moviePendingCleanupKey(2)) {
+		t.Fatal("an unreadable list was dropped")
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 2); err == nil && !pending {
+		t.Fatal("a movie with an unreadable list is not reported as pending")
+	}
+	if again := e.startup(""); len(again.Problems) != 2 {
+		t.Fatalf("second startup problems = %+v", again.Problems)
+	}
+}
+
+func TestStartupSweepsTheLibraryButNotTheRecycleBin(t *testing.T) {
+	e := newLegacyEnv(t)
+	stale := e.write("movies/Arrival (2016)/Arrival (2016).mkv"+".telecine.tmp", "partial")
+	kept := e.write("recycle/Arrival (2016)/old.mkv.telecine.tmp", "a user's recycled file")
+	e.startup(e.bin)
+	if exists(t, stale) {
+		t.Fatal("a stale library temp file survived startup")
+	}
+	if !exists(t, kept) {
+		t.Fatal("startup swept a file in the recycle bin")
+	}
+}
+
+// keptUnchanged checks that startup kept key and reported it, and that
+// every path is still there.
+func (e *legacyEnv) keptUnchanged(r StartupRecovery, key string, paths ...string) {
+	e.t.Helper()
+	if e.keyGone(key) {
+		e.t.Fatal("startup dropped a legacy record it could not prove")
+	}
+	if len(r.Problems) == 0 {
+		e.t.Fatal("startup did not report the record it kept")
+	}
+	for _, p := range paths {
+		if !exists(e.t, p) {
+			e.t.Fatalf("startup removed %q", p)
+		}
+	}
+}
+
+func TestStartupKeepsALegacyBackupWhoseKeeperChanged(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	backup := e.write("movies/Arrival (2016)/Arrival (2016).mkv"+BackupFileSuffix, "old release")
+	e.catalog(keeper)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, backup, keeper))
+	if err := os.WriteFile(keeper, []byte("rewritten"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.keptUnchanged(e.startup(""), key, backup, keeper)
+}
+
+func TestStartupKeepsALegacyRetirementWithoutASourceDigest(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	a.Identity.ContentHash = ""
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.keptUnchanged(e.startup(""), key, old, keeper)
+}
+
+func TestStartupKeepsLegacyCleanupWhoseKeeperIsNotCatalogued(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	other := e.write("movies/Arrival (2016)/Other.mkv", "other")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	moved := e.write("downloads/A/movie.mkv", "new release")
+	e.catalog(other)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper), e.action(pendingCleanupKindSource, moved, keeper))
+	e.keptUnchanged(e.startup(""), key, old, moved, keeper)
+}
+
+func TestStartupKeepsLegacyCleanupWhileTheRecycleSettingIsUnreadable(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{
+		Key: "mediamanagement", ValueJson: `{"recycleBin": 7}`, UpdatedAt: time.Now().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v", err)
+	}
+	e.keptUnchanged(r, key, old, keeper)
+}
+
+// finished checks that startup converted key without problems, removed
+// gone and kept each of kept.
+func (e *legacyEnv) finished(r StartupRecovery, key string, gone []string, kept ...string) {
+	e.t.Helper()
+	if len(r.Problems) != 0 {
+		e.t.Fatalf("problems = %+v", r.Problems)
+	}
+	if !e.keyGone(key) {
+		e.t.Fatal("converted cleanup left its key")
+	}
+	for _, p := range gone {
+		if exists(e.t, p) {
+			e.t.Fatalf("%q is still there", p)
+		}
+	}
+	for _, p := range kept {
+		if !exists(e.t, p) {
+			e.t.Fatalf("%q was removed", p)
+		}
+	}
+}
+
+func recycledAs(t *testing.T, pattern, content string) {
+	t.Helper()
+	matches, _ := filepath.Glob(pattern)
+	if len(matches) != 1 {
+		t.Fatalf("recycled entries %q = %v, want one", pattern, matches)
+	}
+	if b, err := os.ReadFile(matches[0]); err != nil || string(b) != content {
+		t.Fatalf("recycled %q = %q, %v", matches[0], b, err)
+	}
+}
+
+func TestStartupMatchesLegacyPathsUnderASymlinkedLibraryRoot(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	link := filepath.Join(e.dir, "library")
+	if err := os.Symlink(e.movies, link); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{link}, RecycleBinPath: e.bin})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.finished(r, key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.mkv"), "old release")
+}
+
+func TestStartupCreatesAMissingRecycleBinForLegacyCleanup(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	bin := filepath.Join(e.dir, "new-bin")
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(bin), key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016) SD.mkv"), "old release")
+}
+
+func TestStartupRecyclesIntoARelativeRecycleBin(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	// The old code accepted a bin relative to the working directory.
+	t.Chdir(e.dir)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup("relative-bin"), key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(e.dir, "relative-bin", "Arrival (2016)", "Arrival (2016) SD.mkv"), "old release")
+}
+
+func TestStartupFinishesALegacyCrossDeviceRecycleFromItsHold(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	// The old code copied the file into the bin, then parked the original
+	// in the hold of a source action for that copy and stopped.
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, old, copied, a.Identity).sourceHoldPath(old)
+	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(old, hold); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, []string{hold, filepath.Dir(hold), old}, keeper, copied)
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD*.mkv"), "old release")
+}
+
+func TestStartupRecyclesBesideABinEntryWithTheSameBytes(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	same := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper, same)
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
+}
+
+func TestStartupRecyclesLegacyFilesFromTwoRootsWithTheSameBinPathUnderDistinctNames(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	movies4k := filepath.Join(e.dir, "movies4k")
+	keeper4k := e.write("movies4k/Arrival (2016)/Arrival (2016).mkv", "new 4k release")
+	old4k := e.write("movies4k/Arrival (2016)/Arrival (2016) SD.mkv", "old 4k release")
+	q := e.st.WriteQueries()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	m, err := q.CreateMovie(e.ctx, sqlc.CreateMovieParams{
+		TmdbID: 1, Title: "Arrival", Year: 2016, Status: "released", MinimumAvailability: "released",
+		Path: filepath.Dir(keeper4k), RootFolderPath: movies4k, QualityProfileID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.CreateMovieFile(e.ctx, sqlc.CreateMovieFileParams{
+		MovieID: m.ID, RelativePath: filepath.Base(keeper4k), Path: keeper4k, DateAdded: now, QualityJson: "{}", LanguagesJson: "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.save(moviePendingCleanupKey(1), e.action(pendingCleanupKindReplaced, old, keeper))
+	e.save(moviePendingCleanupKey(m.ID), e.action(pendingCleanupKindReplaced, old4k, keeper4k))
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, movies4k}, RecycleBinPath: e.bin})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil || len(r.Problems) != 0 {
+		t.Fatalf("startup = %v, problems %+v", err, r.Problems)
+	}
+	for _, key := range []string{moviePendingCleanupKey(1), moviePendingCleanupKey(m.ID)} {
+		if !e.keyGone(key) {
+			t.Fatalf("converted cleanup left %s", key)
+		}
+	}
+	var got []string
+	for _, p := range []string{old, old4k} {
+		if exists(t, p) {
+			t.Fatalf("%q is still there", p)
+		}
+	}
+	matches, _ := filepath.Glob(filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD*.mkv"))
+	for _, p := range matches {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, string(b))
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"old 4k release", "old release"}) {
+		t.Fatalf("recycled = %q, want both replaced files", got)
+	}
+}
+
+func TestStartupRecyclesBesideABinEntryAnOpenGroupRecyclesInto(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	// A group an earlier run recorded, and never applied, recycles another
+	// root's file of the same relative path into the same bin entry.
+	other := filepath.Join(e.dir, "other")
+	otherKeeper := e.write("other/Arrival (2016)/Arrival (2016).mkv", "other new")
+	e.write("other/Arrival (2016)/Arrival (2016) SD.mkv", "other old")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(other, e.bin))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Retire(filepath.Join(other, "Arrival (2016)", "Arrival (2016) SD.mkv"), otherKeeper, fsjournal.RecycleTo(e.bin))
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
+}
+
+func TestStartupRecyclesBesideABinEntryAnOpenGroupRecyclesIntoThroughASymlink(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	// A group an earlier run recorded, and never applied, recycles another
+	// root's file of the same relative path into the same bin entry.
+	other := filepath.Join(e.dir, "other")
+	otherKeeper := e.write("other/Arrival (2016)/Arrival (2016).mkv", "other new")
+	e.write("other/Arrival (2016)/Arrival (2016) SD.mkv", "other old")
+	// That run named the bin through a symlink; this one names it directly.
+	link := filepath.Join(e.dir, "bin-link")
+	if err := os.Symlink(e.bin, link); err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(other, link))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Retire(filepath.Join(other, "Arrival (2016)", "Arrival (2016) SD.mkv"), otherKeeper, fsjournal.RecycleTo(link))
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
+}
+
+func TestStartupRecyclesBesideABinEntryWithALongName(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	name := strings.Repeat("a", 251) + ".mkv"
+	old := e.write("movies/Arrival (2016)/"+name, "old release")
+	e.write("recycle/Arrival (2016)/"+name, "something else")
+	e.catalog(keeper)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper)
+	entries, err := os.ReadDir(filepath.Join(e.bin, "Arrival (2016)"))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("bin entries = %v, %v; want the occupied entry and the recycled file", entries, err)
+	}
+}
+
+func TestStartupLeavesLegacyCleanupUntouchedWhenTheRootFoldersCannotBeListed(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	moved := e.write("downloads/A/movie.mkv", "new release")
+	e.catalog(keeper)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper), e.action(pendingCleanupKindSource, moved, keeper))
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `ALTER TABLE root_folders RENAME TO root_folders_unreadable`); err != nil {
+		t.Fatal(err)
+	}
+	imp := New(e.st, nil, nil, Config{RecycleBinPath: e.bin})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v", err)
+	}
+	e.keptUnchanged(r, key, old, moved, keeper)
+	if !strings.Contains(r.Problems[0].Reason, "list root folders") {
+		t.Fatalf("problems = %+v, want the root folder error named", r.Problems)
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("pending = %v, %v; want the movie's downloads kept from removal", pending, err)
+	}
+}
+
+func TestAnAdoptedSourceRemovalRecoveryRefusedKeepsTheCleanupPending(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	moved := e.write("downloads/A/movie.mkv", "new release")
+	e.catalog(keeper)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindSource, moved, keeper))
+	// Startup stops once the cleanup is adopted, and the library file is
+	// gone when it runs again.
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}, RecycleBinPath: e.bin})
+	if _, err := imp.convertLegacyMovieCleanup(e.ctx, []string{e.movies}, nil, e.bin, true); err != nil {
+		t.Fatal(err)
+	}
+	if !e.keyGone(key) {
+		t.Fatal("adoption left the key")
+	}
+	if err := os.Remove(keeper); err != nil {
+		t.Fatal(err)
+	}
+	r := e.startup(e.bin)
+	if len(r.Problems) == 0 {
+		t.Fatal("recovery removed a source whose keeper is gone")
+	}
+	if !exists(t, moved) {
+		t.Fatal("the only copy left the download")
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("cleanup pending = %v, %v; want the kept source to block the download's removal", pending, err)
+	}
+	if err := os.Remove(moved); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 1); err != nil || pending {
+		t.Fatalf("cleanup pending = %v, %v once the kept source is gone", pending, err)
+	}
+}
+
+func TestStartupRemovesTheEmptyHoldAnInterruptedLegacyUnlinkLeft(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	moved := e.write("downloads/A/movie.mkv", "new release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindSource, moved, keeper)
+	// The old code unlinked the held source and stopped before removing
+	// its hold.
+	hold := a.sourceHoldPath(moved)
+	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(moved); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, []string{filepath.Dir(hold), moved}, keeper)
+}
+
+// parkLegacyRecycle makes the state a cross-device recycle of the old code
+// left when it stopped: old copied to copied, then parked in the hold it
+// derived from src and that copy. It returns the hold.
+func (e *legacyEnv) parkLegacyRecycle(a pendingCleanupAction, src, old, copied string) string {
+	e.t.Helper()
+	hold := newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, src, copied, a.Identity).sourceHoldPath(src)
+	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.Rename(old, hold); err != nil {
+		e.t.Fatal(err)
+	}
+	return hold
+}
+
+func TestStartupFindsALegacyRecycleCopyUnderTheFirstMatchingRoot(t *testing.T) {
+	e := newLegacyEnv(t)
+	lib := filepath.Join(e.dir, "lib")
+	e.movies = filepath.Join(lib, "movies")
+	keeper := e.write("lib/movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("lib/movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	// The old code took the first root folder that held the file, lib, and
+	// mirrored the file below it.
+	copied := e.write("recycle/movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{lib, e.movies}, RecycleBinPath: e.bin})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v", err)
+	}
+	e.finished(r, key, []string{hold, filepath.Dir(hold), old}, keeper, copied)
+}
+
+func TestStartupKeepsALegacyRecycleWhoseOriginalIsParkedOnceTheBinIsDisabled(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.keptUnchanged(e.startup(""), key, hold, copied, keeper)
+}
+
+func TestStartupKeepsALegacyRecycleWhoseOriginalIsParkedOnceTheBinMoved(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.keptUnchanged(e.startup(filepath.Join(e.dir, "new-bin")), key, hold, copied, keeper)
+}
+
+func TestStartupFindsALegacyRecycleCopyThroughASymlinkedBin(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	link := filepath.Join(e.dir, "bin-link")
+	if err := os.Symlink(e.bin, link); err != nil {
+		t.Fatal(err)
+	}
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	// The old code named the copy as the bin resolved.
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(link), key, []string{hold, filepath.Dir(hold), old}, keeper, copied)
+}
+
+func TestStartupRecyclesThroughASymlinkedDirectoryInsideTheBin(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	if err := os.MkdirAll(filepath.Join(e.bin, "elsewhere"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(e.bin, "elsewhere"), filepath.Join(e.bin, "Arrival (2016)")); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(e.bin, "elsewhere", "Arrival (2016) SD.mkv"), "old release")
+}
+
+// A same-path upgrade's backup that recovery kept because its keeper changed
+// after adoption is not an untracked leftover: a rescan must not dispose of
+// it on row IDs alone.
+func TestARescanKeepsALegacyBackupRecoveryKeptAfterAdoption(t *testing.T) {
+	e := newLegacyEnv(t)
+	other := e.write("movies/Arrival (2016)/Arrival (2016) Extra.mkv", "extra")
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	e.catalog(other)
+	e.catalog(keeper)
+	backup := backupPathForDestRow(keeper, 1)
+	if err := os.WriteFile(backup, []byte("old release"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, backup, keeper))
+	// Startup stops once the cleanup is adopted, and the keeper is replaced
+	// before it runs again.
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}})
+	if _, err := imp.convertLegacyMovieCleanup(e.ctx, []string{e.movies}, nil, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(keeper); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keeper, []byte("a different file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.startup(""); len(r.Problems) == 0 {
+		t.Fatal("recovery retired a backup whose keeper changed")
+	}
+	if !exists(t, backup) {
+		t.Fatal("recovery did not keep the backup")
+	}
+	rescan := New(e.st, stubProber{}, nil, Config{RootFolders: []string{e.movies}})
+	if _, err := rescan.RescanMovie(e.ctx, 1); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	if !exists(t, backup) {
+		t.Fatal("the rescan disposed of the backup recovery kept")
+	}
+}
+
+type stubProber struct{}
+
+func (stubProber) Probe(context.Context, string) (*domain.MediaInfo, error) {
+	return &domain.MediaInfo{}, nil
+}
+
+func TestStartupRemovesTheEmptyHoldAnInterruptedLegacyRecycleLeft(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	// The old code copied the file into the bin, parked the original,
+	// unlinked it and stopped before removing its hold.
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, []string{filepath.Dir(hold), old}, keeper, copied)
+}
+
+func TestStartupLeavesAnEmptyHoldNoLegacyRecycleCopyNames(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	stray := filepath.Join(filepath.Dir(old), ".telecine-source-0123456789abcdef")
+	if err := os.Mkdir(stray, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, []string{old}, keeper, stray)
+}

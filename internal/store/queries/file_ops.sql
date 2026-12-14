@@ -1,8 +1,8 @@
 -- name: InsertFileOp :one
 INSERT INTO file_ops (
     group_id, seq, job_id, media_type, media_id, kind, place_mode,
-    src, dst, hold_path, recycle_to, src_identity, dst_identity, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
+    src, dst, hold_path, recycle_to, roots, src_identity, dst_identity, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
 RETURNING *;
 
 -- name: ListOpenFileOps :many
@@ -35,3 +35,29 @@ WHERE id = ? AND status = 'applied';
 -- name: AbortFileOp :execrows
 UPDATE file_ops SET status = 'aborted', finished_at = ?
 WHERE id = ? AND status IN ('intent', 'applied');
+
+-- name: ListCommittedFileOpsForMedia :many
+SELECT * FROM file_ops
+WHERE media_type = ? AND media_id = ? AND status IN ('applied', 'done')
+ORDER BY group_id, seq;
+
+-- name: CountOpenFileOpsForMedia :one
+SELECT COUNT(*) FROM file_ops
+WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied');
+
+-- name: ListRefusedSourceRemovalsForMedia :many
+-- Source removals recovery refused in groups that committed or were adopted;
+-- a group that rolled back aborted its placements too.
+SELECT * FROM file_ops f
+WHERE f.media_type = sqlc.arg(media_type) AND f.media_id = sqlc.arg(media_id)
+  AND f.kind = 'remove_source' AND f.status = 'aborted'
+  AND NOT EXISTS (
+    SELECT 1 FROM file_ops p
+    WHERE p.group_id = f.group_id AND p.kind = 'place' AND p.status = 'aborted'
+  )
+ORDER BY f.id;
+
+-- name: CountRefusedRemovalsOfPath :one
+-- Retirements and removals of the file at src that the journal did not do.
+SELECT COUNT(*) FROM file_ops
+WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
