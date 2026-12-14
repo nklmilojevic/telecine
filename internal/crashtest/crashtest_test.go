@@ -48,10 +48,10 @@ func siteOf(steps []Step, k int) string {
 	return fmt.Sprintf("%s %s #%d", s.Kind, s.Detail, visit)
 }
 
-// normalizeSubject removes the per-run digest in source hold names (it
-// covers the file's inode).
+// normalizeSubject removes the per-run digests in journal names: a
+// source hold's covers the file's inode, a temp file's is random.
 func normalizeSubject(s string) string {
-	return sourceHoldDigest.ReplaceAllString(s, ".telecine-source-*")
+	return withoutDigests(s)
 }
 
 // TestEveryAbortPointKeepsTheInvariants stops each scenario at every abort
