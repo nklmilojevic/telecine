@@ -40,13 +40,13 @@ const (
 	TransferModeMove     TransferMode = "move"
 )
 
-// TransferResult summarizes the outcome of a TransferFile operation.
+// TransferResult is how the file journal placed an imported movie file.
 type TransferResult struct {
 	ModeUsed       TransferMode
 	AlreadyPresent bool
-	// FallbackCopied is true when a hardlink or move fell back to an atomic copy across devices (EXDEV).
-	// For TransferModeMove, TransferFile intentionally leaves src intact so callers can remove src only
-	// after post-transfer verification and database commit succeed.
+	// FallbackCopied is true when the file was copied because the intended
+	// link-based placement was unavailable, as across filesystems or at the
+	// source's link limit. A move's source is removed only after the commit.
 	FallbackCopied bool
 }
 
