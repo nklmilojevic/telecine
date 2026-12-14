@@ -309,24 +309,36 @@ func deleteArrivalFile(ctx context.Context, w *World, _ *scheduler.Service) erro
 	return lib.DeleteMovieFile(ctx, id)
 }
 
-// deletedFile is the postcondition of the movie file deletes: after a
-// completed run the movie has no file row and its folder no video.
-func deletedFile(r release) verifyFunc {
+// deletedFile is the postcondition of the movie file deletes. After every
+// recovery the delete either happened or did not: the movie keeps its file
+// row and its folder the video, or the row is gone and so is the video,
+// which is in the recycle bin when recycle is set. A completed run must
+// have deleted.
+func deletedFile(r release, recycle bool) verifyFunc {
 	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
-		if crashedAt != nil {
-			return nil, nil
-		}
-		var problems []Problem
 		var n int
 		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM movie_files WHERE movie_id = 1`).Scan(&n); err != nil {
 			return nil, err
 		}
-		if n != 0 {
-			problems = append(problems, Problem{"movie_files", fmt.Sprintf("%d rows left after the delete", n)})
+		deleted := n == 0
+		if crashedAt == nil && !deleted {
+			return []Problem{{"movie_files", fmt.Sprintf("%d rows left after the delete", n)}}, nil
 		}
-		for name := range r.videos {
-			if _, err := os.Lstat(filepath.Join(w.Movies, "Arrival (2016)", name)); !errors.Is(err, fs.ErrNotExist) {
+		var problems []Problem
+		for name, content := range r.videos {
+			rel := filepath.Join("Arrival (2016)", name)
+			b, err := os.ReadFile(filepath.Join(w.Movies, rel))
+			switch {
+			case !deleted && string(b) != content:
+				problems = append(problems, Problem{name, fmt.Sprintf("catalogued but not in the library: %v", err)})
+			case deleted && !errors.Is(err, fs.ErrNotExist):
 				problems = append(problems, Problem{name, fmt.Sprintf("still in the library after the delete: %v", err)})
+			}
+			if !deleted || !recycle {
+				continue
+			}
+			if b, err := os.ReadFile(filepath.Join(w.RecycleBin, rel)); string(b) != content {
+				problems = append(problems, Problem{name, fmt.Sprintf("deleted but not in the recycle bin: %v", err)})
 			}
 		}
 		return problems, nil
@@ -801,7 +813,7 @@ func scenarios() []Scenario {
 			Name: "movie/delete-file", RequiredSteps: []string{"remove movies/Arrival (2016)/"},
 			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
 			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
-			Verify: deletedFile(arrival1080),
+			Verify: deletedFile(arrival1080, false),
 		},
 		{
 			Name: "movie/delete-file-to-recycle-bin", RequiredSteps: []string{"recycle/Arrival (2016)/"},
@@ -812,7 +824,7 @@ func scenarios() []Scenario {
 				return storeRecycleBin(ctx, w)
 			},
 			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
-			Verify:  all(deletedFile(arrival1080), recycled("Arrival (2016)/"+arrival1080.title+".mkv", arrival1080.videos[arrival1080.title+".mkv"], func(w *World) string { return w.Movies })),
+			Verify:  deletedFile(arrival1080, true),
 			Keepers: arrival1080.keepers(),
 		},
 		{Name: "movie/delete-with-recycle-bin", Skip: noAPISeam},
