@@ -617,8 +617,11 @@ func (s *Service) checkMovieImportCleanupBeforePathChange(ctx context.Context, m
 	return fmt.Errorf("%w: retry pending import cleanup before changing the movie path", ErrInvalidRootFolder)
 }
 
-// DeleteMovie removes a movie from the database, optionally recording an import exclusion
-// and safely deleting movie files strictly contained inside the root folder.
+// DeleteMovie removes a movie from the database, optionally recording an
+// import exclusion. With DeleteFiles it also deletes the movie's folder,
+// strictly contained inside a root folder, or moves it into the recycle bin
+// when one is configured: the catalog commit comes first, then the folder
+// goes through the file journal.
 func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions) error {
 	if id <= 0 {
 		return ErrMovieNotFound
@@ -639,16 +642,7 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 		return err
 	}
 
-	if opts.DeleteFiles && strings.TrimSpace(existing.Path) != "" {
-		if err := RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), existing.ID, existing.Path); err != nil {
-			return err
-		}
-		if err := s.deleteMovieDirSafely(ctx, *existing); err != nil {
-			return err
-		}
-	}
-
-	return s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	commit := func(q *sqlc.Queries) error {
 		if opts.AddImportExclusion {
 			if _, err := q.GetImportExclusionByTMDBID(ctx, int64(existing.TMDBID)); errors.Is(err, sql.ErrNoRows) {
 				if _, err := q.CreateImportExclusion(ctx, sqlc.CreateImportExclusionParams{
@@ -667,7 +661,29 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 			return fmt.Errorf("delete movie %d: %w", id, err)
 		}
 		return nil
-	})
+	}
+	if !opts.DeleteFiles || strings.TrimSpace(existing.Path) == "" {
+		return s.store.WithTx(ctx, commit)
+	}
+	if err := RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), existing.ID, existing.Path); err != nil {
+		return err
+	}
+	target, err := s.movieDirToDelete(ctx, *existing)
+	if err != nil {
+		return err
+	}
+	if target == "" {
+		return s.store.WithDurableTx(ctx, commit)
+	}
+	roots, err := configuredRootFolders(ctx, s.store)
+	if err != nil {
+		return err
+	}
+	bin, err := recycleBin(importer.MovieRecycleBin(ctx, s.store.ReadQueries()))
+	if err != nil {
+		return err
+	}
+	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: target, commit: commit}.run(ctx)
 }
 
 // RefuseUnverifiedMovieFolder refuses to delete or move the files of
@@ -994,49 +1010,51 @@ func (s *Service) validateMovieMove(ctx context.Context, oldPath, newPath, store
 	return resolvedOld, resolvedNew, nil
 }
 
-func (s *Service) deleteMovieDirSafely(ctx context.Context, movie domain.Movie) error {
+// movieDirToDelete validates the folder of movie for deletion and returns
+// its resolved path, or "" when there is no folder to delete.
+func (s *Service) movieDirToDelete(ctx context.Context, movie domain.Movie) (string, error) {
 	allowedRoots, protectedRoots, err := deletionRootFolders(ctx, s.store, movie.RootFolderPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(allowedRoots) == 0 {
-		return fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
+		return "", fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
 	}
 
 	// If the movie directory does not exist on disk, still reject unsafe paths
 	// while avoiding unnecessary I/O failures on already-removed folders.
 	if strings.TrimSpace(movie.Path) == "" {
-		return validateMoviePathInRoots(allowedRoots, movie.Path)
+		return "", validateMoviePathInRoots(allowedRoots, movie.Path)
 	}
 	if hasDotDot(movie.Path) {
-		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
+		return "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, movie.Path)
 	}
 	cleanMoviePath := filepath.Clean(movie.Path)
 	linfo, lerr := os.Lstat(cleanMoviePath)
 	if errors.Is(lerr, os.ErrNotExist) {
 		if err := validateMoviePathInRoots(allowedRoots, movie.Path); err != nil {
-			return err
+			return "", err
 		}
-		return nil
+		return "", nil
 	}
 	if lerr != nil {
-		return fmt.Errorf("lstat %q: %w", movie.Path, lerr)
+		return "", fmt.Errorf("lstat %q: %w", movie.Path, lerr)
 	}
 
 	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(allowedRoots, movie.Path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, movie.Path)
+		return "", fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, movie.Path)
 	}
 	if resolvedTarget == matchedBase {
-		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
+		return "", fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
 	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, protectedRoots); err != nil {
-		return err
+		return "", err
 	}
-	return os.RemoveAll(resolvedTarget)
+	return resolvedTarget, nil
 }
 
 func validateMoviePathInRoots(roots []string, targetPath string) error {

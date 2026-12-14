@@ -5,13 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io/fs"
-	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 
-	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -66,57 +61,15 @@ func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
 	if strings.TrimSpace(row.Path) == "" {
 		return s.store.WithDurableTx(ctx, forget)
 	}
-	if _, err := os.Lstat(row.Path); errors.Is(err, fs.ErrNotExist) {
-		return s.store.WithDurableTx(ctx, forget)
-	} else if err != nil {
-		return fmt.Errorf("delete movie file %q: %w", row.Path, err)
-	}
 	roots, err := s.movieFileRoots(ctx, row.MovieID)
 	if err != nil {
 		return err
 	}
-	// The recycle bin is a journal root too, but never one a file is
-	// deleted from.
-	if _, _, err := importer.EnsureContainedInAny(roots, row.Path); err != nil {
-		return fmt.Errorf("delete movie file %q: %w", row.Path, err)
-	}
-	if reason, err := importer.Unremovable(row.Path); err != nil {
-		return fmt.Errorf("delete movie file %q: %w", row.Path, err)
-	} else if reason != "" {
-		return fmt.Errorf("refusing to delete movie file %q: %s", row.Path, reason)
-	}
-	bin, err := movieRecycleBin(ctx, q)
+	bin, err := recycleBin(importer.MovieRecycleBin(ctx, q))
 	if err != nil {
 		return err
 	}
-	var opts []fsjournal.OpOption
-	if bin != "" {
-		// The journal never creates a root; make the bin durable first.
-		if err := importer.MkdirAllSynced(s.fs, bin); err != nil {
-			return fmt.Errorf("create recycle bin: %w", err)
-		}
-		opts = append(opts, fsjournal.RecycleTo(bin))
-		roots = append(roots, bin)
-	}
-	committed, err := runGroup(ctx, s.journal(roots...), lock, forget, func(g *fsjournal.Group) (func() error, error) {
-		g.Remove(row.Path, opts...)
-		return nil, nil
-	})
-	var catalogErr catalogError
-	switch {
-	case committed && errors.Is(err, errKept):
-		return fmt.Errorf("forgot movie file %d but kept %q: %w", row.ID, row.Path, err)
-	case committed:
-		if err != nil {
-			slog.WarnContext(ctx, "forgot the movie file; removing it waits for the movie's next change or startup",
-				slog.Int64("movie_file_id", row.ID), slog.String("path", row.Path), slog.Any("error", err))
-		}
-		return nil
-	case errors.As(err, &catalogErr) && !errors.Is(err, errRollbackUnresolved):
-		return catalogErr.err
-	default:
-		return err
-	}
+	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: row.Path, commit: forget}.run(ctx)
 }
 
 // movieFileRoots returns the directories a file of the movie may be
@@ -135,20 +88,4 @@ func (s *Service) movieFileRoots(ctx context.Context, movieID int64) ([]string, 
 		roots = append(roots, movie.RootFolderPath)
 	}
 	return roots, nil
-}
-
-// movieRecycleBin returns the movie recycle bin, "" when none is set. A
-// relative bin is below the working directory, as imports have always
-// taken it; it is joined without cleaning, so a parent step in it is
-// still refused rather than resolved lexically.
-func movieRecycleBin(ctx context.Context, q *sqlc.Queries) (string, error) {
-	bin, err := importer.MovieRecycleBin(ctx, q)
-	if err != nil || bin == "" || filepath.IsAbs(bin) {
-		return bin, err
-	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("resolve recycle bin %q: %w", bin, err)
-	}
-	return wd + string(filepath.Separator) + bin, nil
 }

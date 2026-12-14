@@ -60,6 +60,16 @@ func WithSeriesClock(now func() time.Time) SeriesServiceOption {
 	}
 }
 
+// WithSeriesFS sets the file system the series deletes go through; the
+// operating system's by default.
+func WithSeriesFS(fsys fsjournal.FS) SeriesServiceOption {
+	return func(s *SeriesService) {
+		if fsys != nil {
+			s.fs = fsys
+		}
+	}
+}
+
 // AddSeriesRequest describes parameters for adding a TV series to the library.
 type AddSeriesRequest struct {
 	TVDBID                       int               `json:"tvdbId"`
@@ -113,6 +123,7 @@ type SeriesService struct {
 	tvMeta       metadata.TVProvider
 	namingConfig domain.TVNamingConfig
 	nowFn        func() time.Time
+	fs           fsjournal.FS
 }
 
 // NewSeriesService constructs a SeriesService backed by st and tvMeta.
@@ -122,6 +133,7 @@ func NewSeriesService(st *store.Store, tvMeta metadata.TVProvider, opts ...Serie
 		tvMeta:       tvMeta,
 		namingConfig: domain.DefaultTVNamingConfig(),
 		nowFn:        func() time.Time { return time.Now().UTC() },
+		fs:           fsjournal.OS{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -669,7 +681,9 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 }
 
 // Delete removes a series from the database (cascading seasons, episodes, episode files,
-// alt titles, and tags) and optionally deletes series.Path if safely contained in a root folder.
+// alt titles, and tags). With deleteFiles it also deletes series.Path, if safely contained
+// in a root folder, or moves it into the recycle bin when one is configured: the catalog
+// commit comes first, then the folder goes through the file journal.
 func (s *SeriesService) Delete(ctx context.Context, id int64, deleteFiles bool) error {
 	if err := s.ensureStore(); err != nil {
 		return err
@@ -684,21 +698,63 @@ func (s *SeriesService) Delete(ctx context.Context, id int64, deleteFiles bool) 
 		return err
 	}
 	defer lock.Unlock()
+	if err := s.settleSeries(ctx, lock); err != nil {
+		return err
+	}
 	existing, err := s.Get(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if deleteFiles && strings.TrimSpace(existing.Path) != "" {
-		if err := s.deleteSeriesDirSafely(ctx, *existing); err != nil {
-			return err
+	commit := func(q *sqlc.Queries) error {
+		if err := q.DeleteSeries(ctx, id); err != nil {
+			return fmt.Errorf("delete series %d: %w", id, err)
 		}
+		return nil
 	}
+	if !deleteFiles || strings.TrimSpace(existing.Path) == "" {
+		return s.store.WithTx(ctx, commit)
+	}
+	target, err := s.seriesDirToDelete(ctx, *existing)
+	if err != nil {
+		return err
+	}
+	if target == "" {
+		return s.store.WithDurableTx(ctx, commit)
+	}
+	return s.deletion(ctx, lock, target, commit)
+}
 
-	if err := s.store.WriteQueries().DeleteSeries(ctx, id); err != nil {
-		return fmt.Errorf("delete series %d: %w", id, err)
+// settleSeries finishes or undoes the open journal groups of the series
+// lock holds, so nothing half done is read as the series' state. It fails
+// when the journal kept a file it could not finish or undo.
+func (s *SeriesService) settleSeries(ctx context.Context, lock *fsjournal.MediaLock) error {
+	roots, err := configuredRootFolders(ctx, s.store)
+	if err != nil {
+		return err
+	}
+	j := fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(s.nowFn))
+	report, err := j.Settle(ctx, lock)
+	if err = errors.Join(err, problemsError(report.Problems)); err != nil {
+		return fmt.Errorf("finish earlier file operations of %s: %w", lock.Media(), err)
 	}
 	return nil
+}
+
+// deletion commits commit and deletes target below the root folders,
+// moving it into the series recycle bin when one is set.
+func (s *SeriesService) deletion(ctx context.Context, lock *fsjournal.MediaLock, target string, commit func(q *sqlc.Queries) error) error {
+	roots, err := configuredRootFolders(ctx, s.store)
+	if err != nil {
+		return err
+	}
+	q := s.store.ReadQueries()
+	movieBin, movieErr := importer.MovieRecycleBin(ctx, q)
+	bin, err := recycleBin(importer.SeriesRecycleBin(ctx, q, movieBin, movieErr))
+	if err != nil {
+		return err
+	}
+	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: target, commit: commit}.run(ctx)
 }
 
 // Refresh force-refreshes metadata and episodes from TVProvider while preserving
@@ -1012,8 +1068,9 @@ func (s *SeriesService) ListEpisodeFiles(ctx context.Context, seriesID int64) ([
 	return out, nil
 }
 
-// DeleteEpisodeFile clears episode_file_id on linked episodes, removes the episode_files row,
-// and optionally deletes the file safely from disk.
+// DeleteEpisodeFile clears episode_file_id on linked episodes and removes the episode_files
+// row. With deleteFromDisk it then deletes the file, or moves it into the recycle bin when one
+// is configured, through the file journal.
 func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, deleteFromDisk bool) error {
 	if err := s.ensureStore(); err != nil {
 		return err
@@ -1036,6 +1093,10 @@ func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, del
 		return err
 	}
 	defer lock.Unlock()
+	// An interrupted import or rename may still own this file.
+	if err := s.settleSeries(ctx, lock); err != nil {
+		return err
+	}
 	if efRow, err = q.GetEpisodeFile(ctx, fileID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrEpisodeFileNotFound
@@ -1056,13 +1117,7 @@ func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, del
 		return fmt.Errorf("get series %d for episode file %d: %w", efRow.SeriesID, fileID, err)
 	}
 
-	if deleteFromDisk {
-		if err := s.deleteEpisodeFileSafely(ctx, serRow, efRow); err != nil {
-			return err
-		}
-	}
-
-	return s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	commit := func(q *sqlc.Queries) error {
 		if err := q.ClearEpisodeFileID(ctx, sql.NullInt64{Int64: fileID, Valid: true}); err != nil {
 			return fmt.Errorf("clear episode_file_id %d: %w", fileID, err)
 		}
@@ -1070,7 +1125,18 @@ func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, del
 			return fmt.Errorf("delete episode file %d: %w", fileID, err)
 		}
 		return nil
-	})
+	}
+	if !deleteFromDisk {
+		return s.store.WithTx(ctx, commit)
+	}
+	target, err := s.episodeFileToDelete(ctx, serRow, efRow)
+	if err != nil {
+		return err
+	}
+	if target == "" {
+		return s.store.WithDurableTx(ctx, commit)
+	}
+	return s.deletion(ctx, lock, target, commit)
 }
 
 // Calendar returns episodes airing in [start, end] joined with their parent series summary.
@@ -1413,135 +1479,139 @@ func (s *SeriesService) hydrateSeries(ctx context.Context, row sqlc.Series) (*do
 	return &ser, nil
 }
 
-func (s *SeriesService) deleteSeriesDirSafely(ctx context.Context, series domain.Series) error {
+// seriesDirToDelete validates the folder of series for deletion and
+// returns its resolved path, or "" when there is no folder to delete.
+func (s *SeriesService) seriesDirToDelete(ctx context.Context, series domain.Series) (string, error) {
 	allowedRoots, protectedRoots, err := deletionRootFolders(ctx, s.store, series.RootFolderPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(allowedRoots) == 0 {
-		return fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
+		return "", fmt.Errorf("%w: cannot delete files without a validated root folder", ErrInvalidRootFolder)
 	}
 
 	if strings.TrimSpace(series.Path) == "" {
-		return validateMoviePathInRoots(allowedRoots, series.Path)
+		return "", validateMoviePathInRoots(allowedRoots, series.Path)
 	}
 	if hasDotDot(series.Path) {
-		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, series.Path)
+		return "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, series.Path)
 	}
 	cleanSeriesPath := filepath.Clean(series.Path)
 	linfo, lerr := os.Lstat(cleanSeriesPath)
 	if errors.Is(lerr, os.ErrNotExist) {
 		if err := validateMoviePathInRoots(allowedRoots, series.Path); err != nil {
-			return err
+			return "", err
 		}
-		return nil
+		return "", nil
 	}
 	if lerr != nil {
-		return fmt.Errorf("lstat %q: %w", series.Path, lerr)
+		return "", fmt.Errorf("lstat %q: %w", series.Path, lerr)
 	}
 
 	resolvedTarget, matchedBase, err := importer.EnsureContainedInAny(allowedRoots, series.Path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, series.Path)
+		return "", fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, series.Path)
 	}
 	if resolvedTarget == matchedBase {
-		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
+		return "", fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
 	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, protectedRoots); err != nil {
-		return err
+		return "", err
 	}
-	return os.RemoveAll(resolvedTarget)
+	return resolvedTarget, nil
 }
 
-func (s *SeriesService) deleteEpisodeFileSafely(ctx context.Context, series sqlc.Series, ef sqlc.EpisodeFile) error {
+// episodeFileToDelete validates the file of ef for deletion and returns
+// its resolved path, or "" when there is no file to delete.
+func (s *SeriesService) episodeFileToDelete(ctx context.Context, series sqlc.Series, ef sqlc.EpisodeFile) (string, error) {
 	targetPath := ef.Path
 	if (targetPath == "" || filepath.Clean(targetPath) == ".") && ef.RelativePath != "" && filepath.Clean(ef.RelativePath) != "." && series.Path != "" {
 		rel := filepath.FromSlash(ef.RelativePath)
 		if hasDotDot(ef.RelativePath) || filepath.IsAbs(rel) {
-			return fmt.Errorf("%w: unsafe episode relative path %q", importer.ErrPathTraversal, ef.RelativePath)
+			return "", fmt.Errorf("%w: unsafe episode relative path %q", importer.ErrPathTraversal, ef.RelativePath)
 		}
 		targetPath = filepath.Join(series.Path, rel)
 	}
 	if targetPath == "" || filepath.Clean(targetPath) == "." {
-		return nil
+		return "", nil
 	}
 	if hasDotDot(targetPath) {
-		return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
+		return "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, targetPath)
 	}
 
 	allowedRoots, protectedRoots, err := deletionRootFolders(ctx, s.store, series.RootFolderPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(allowedRoots) == 0 {
-		return fmt.Errorf("%w: cannot delete episode file without a validated root folder", ErrInvalidRootFolder)
+		return "", fmt.Errorf("%w: cannot delete episode file without a validated root folder", ErrInvalidRootFolder)
 	}
 
 	hasSeriesPath := strings.TrimSpace(series.Path) != ""
 	var cleanSeriesPath string
 	if hasSeriesPath {
 		if hasDotDot(series.Path) {
-			return fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, series.Path)
+			return "", fmt.Errorf("%w: '..' segment in %q", importer.ErrPathTraversal, series.Path)
 		}
 		cleanSeriesPath = filepath.Clean(series.Path)
 		seriesLinfo, seriesLerr := os.Lstat(cleanSeriesPath)
 		if seriesLerr != nil && !errors.Is(seriesLerr, os.ErrNotExist) {
-			return fmt.Errorf("lstat series path %q: %w", series.Path, seriesLerr)
+			return "", fmt.Errorf("lstat series path %q: %w", series.Path, seriesLerr)
 		}
 		if seriesLerr == nil && seriesLinfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: refusing to delete episode file under symlinked series path %q", importer.ErrPathTraversal, series.Path)
+			return "", fmt.Errorf("%w: refusing to delete episode file under symlinked series path %q", importer.ErrPathTraversal, series.Path)
 		}
 		if err := validateMoviePathInRoots(allowedRoots, cleanSeriesPath); err != nil {
-			return err
+			return "", err
 		}
 	}
 
 	cleanTarget := filepath.Clean(targetPath)
 	if !filepath.IsAbs(cleanTarget) {
-		return fmt.Errorf("%w: episode file path %q must be absolute", ErrInvalidRootFolder, targetPath)
+		return "", fmt.Errorf("%w: episode file path %q must be absolute", ErrInvalidRootFolder, targetPath)
 	}
 	linfo, lerr := os.Lstat(cleanTarget)
 	if errors.Is(lerr, os.ErrNotExist) {
 		if err := validateMoviePathInRoots(allowedRoots, cleanTarget); err != nil {
-			return err
+			return "", err
 		}
 		if hasSeriesPath {
 			if err := validateMoviePathInRoots([]string{cleanSeriesPath}, cleanTarget); err != nil {
-				return err
+				return "", err
 			}
 		}
-		return nil
+		return "", nil
 	}
 	if lerr != nil {
-		return fmt.Errorf("lstat %q: %w", targetPath, lerr)
+		return "", fmt.Errorf("lstat %q: %w", targetPath, lerr)
 	}
 
 	resolvedTarget, matchedRoot, err := importer.EnsureContainedInAny(allowedRoots, cleanTarget)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, targetPath)
+		return "", fmt.Errorf("%w: refusing to delete symlink %q", importer.ErrPathTraversal, targetPath)
 	}
 	if resolvedTarget == matchedRoot {
-		return fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
+		return "", fmt.Errorf("%w: refusing to delete root folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedTarget)
 	}
 	if err := ensureTargetDoesNotAffectAnyRoot(resolvedTarget, protectedRoots); err != nil {
-		return err
+		return "", err
 	}
 	if hasSeriesPath {
 		resolvedInSeries, matchedSeries, err := importer.EnsureContainedInAny([]string{cleanSeriesPath}, cleanTarget)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if resolvedInSeries == matchedSeries {
-			return fmt.Errorf("%w: refusing to delete series folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedInSeries)
+			return "", fmt.Errorf("%w: refusing to delete series folder itself (%q)", importer.ErrPathOutsideAllowedRoot, resolvedInSeries)
 		}
 	}
-	return os.Remove(resolvedTarget)
+	return resolvedTarget, nil
 }
 
 func validateAddSeriesPathInputs(rawRoot, explicitPath string) error {
