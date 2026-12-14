@@ -81,7 +81,7 @@ type OpOption func(*op)
 // relative to its root, instead of deleting it. bin must be under one of
 // the journal's roots.
 func RecycleTo(bin string) OpOption {
-	return func(o *op) { o.bin = bin }
+	return func(o *op) { o.bin, o.recycles = bin, true }
 }
 
 // Journal runs groups of file operations against one database and filesystem.
@@ -198,6 +198,9 @@ type op struct {
 	// recycle, recorded before publication; zero for a rename.
 	recycleID Identity
 	bin       string
+	// recycles is set by RecycleTo, so an empty bin is refused rather
+	// than read as no bin.
+	recycles bool
 	// stash is set on a retire whose src is a destination of the same group;
 	// the old file moves to hold before anything is placed at that path.
 	stash bool
@@ -345,6 +348,10 @@ func (g *Group) ID() string { return g.id }
 func (g *Group) add(o *op) {
 	if g.stage != stageBuilding {
 		g.err = errors.Join(g.err, fmt.Errorf("cannot add %s op after Intend", o.kind))
+		return
+	}
+	if o.recycles && o.bin == "" {
+		g.err = errors.Join(g.err, fmt.Errorf("%s op recycle bin path is empty", o.kind))
 		return
 	}
 	for _, p := range []*string{&o.src, &o.dst, &o.bin} {

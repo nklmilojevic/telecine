@@ -361,3 +361,15 @@ func TestRecoverSweepsASymlinkedRootNamedWithATrailingSeparator(t *testing.T) {
 		})
 	}
 }
+
+func TestIntendRejectsAnEmptyRecycleBin(t *testing.T) {
+	e := newRealEnv(t)
+	old := e.write("library/old.mkv", "old")
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(""))
+	if err := g.Intend(context.Background()); err == nil {
+		t.Fatal("accepted a recycle bin with no path")
+	}
+	_, _ = g.Close(context.Background())
+	assertContent(t, old, "old")
+}
