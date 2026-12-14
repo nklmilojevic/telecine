@@ -232,3 +232,31 @@ func TestASubtitleNewBesideAnAlreadyImportedVideoKeepsTheDownload(t *testing.T) 
 		t.Fatalf("subtitle in the download = %q, %v", got, err)
 	}
 }
+
+// A subtitle a copy import installed that is replaced in the download before
+// the import is recorded complete keeps the download: the library holds only
+// the old one.
+func TestASubtitleReplacedInTheDownloadAfterItsCopyKeepsTheDownload(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	dir := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP")
+	generateTestVideo(t, filepath.Join(dir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv"), 2, env.now.Add(-time.Minute))
+	subtitle := filepath.Join(dir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt")
+	writeAged(t, env, subtitle, "english")
+	imp := newTVTestImporter(env)
+
+	first := grabbedRequest(env, dir, "COPY", 0, importer.TransferModeCopy)
+	if res, err := imp.ImportEpisodeDownload(ctx, first); err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("import = %+v, %v; want the episode and its subtitle", res, err)
+	}
+	writeAged(t, env, subtitle, "a better english")
+
+	retry := grabbedRequest(env, dir, "COPY", 0, importer.TransferModeCopy)
+	if _, err := imp.ImportEpisodeDownload(ctx, retry); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(retry), env.series.Path); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
+		t.Fatalf("completion = %v; want the replaced subtitle to keep the download", err)
+	}
+}
