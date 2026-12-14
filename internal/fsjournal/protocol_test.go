@@ -1947,3 +1947,54 @@ func TestFinishKeepsAMovedSourceItCannotReadAfterItWasCopied(t *testing.T) {
 	assertContent(t, src, "release")
 	assertContent(t, dst, "release")
 }
+
+func TestClosingLeavesADirectoryAtAMakeDirsStagingNameItNeverMade(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	if err := os.MkdirAll(e.path("library"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	dst := e.path("library/M")
+	g := e.begin()
+	g.MakeDir(dst)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stage := fsjournal.OpTempPath(dst, opOfKind(t, e.st, "make_dir").ID)
+	if err := os.Mkdir(stage, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(stage); err != nil || !info.IsDir() {
+		t.Fatalf("directory at the staging name: %v", err)
+	}
+	assertMissing(t, dst)
+}
+
+func TestApplyDoesNotAdoptADirectoryAtAMakeDirsStagingNameItNeverMade(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	if err := os.MkdirAll(e.path("library"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	dst := e.path("library/M")
+	g := e.begin()
+	g.MakeDir(dst)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stage := fsjournal.OpTempPath(dst, opOfKind(t, e.st, "make_dir").ID)
+	if err := os.Mkdir(stage, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("applied by publishing a directory the op did not make")
+	}
+	_, _ = g.Close(ctx)
+	if info, err := os.Stat(stage); err != nil || !info.IsDir() {
+		t.Fatalf("directory at the staging name: %v", err)
+	}
+	assertMissing(t, dst)
+}

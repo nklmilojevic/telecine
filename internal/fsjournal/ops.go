@@ -136,6 +136,10 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 		if err != nil {
 			return Identity{}, err
 		}
+		if staged && (!info.IsDir() || o.dstID.isZero() || !o.dstID.sameInode(fsys, info)) {
+			// Only a recorded identity proves this op made what is there.
+			return Identity{}, refuse("%q is not the directory this op staged", stage)
+		}
 		if !staged {
 			if err := fsys.Mkdir(stage, 0o750); err != nil {
 				return Identity{}, err
@@ -143,12 +147,12 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			if info, err = fsys.Lstat(stage); err != nil {
 				return Identity{}, err
 			}
-		} else if !info.IsDir() || (!o.dstID.isZero() && !o.dstID.sameInode(fsys, info)) {
-			return Identity{}, refuse("%q is not the directory this op staged", stage)
-		}
-		if o.dstID.isZero() {
 			o.dstID = statIdentity(fsys, info)
 			if err := j.recordDstIdentity(ctx, o); err != nil {
+				o.dstID = Identity{}
+				if now, lerr := fsys.Lstat(stage); lerr == nil && sameEntry(fsys, info, now) {
+					_ = fsys.RemoveDir(stage)
+				}
 				return Identity{}, err
 			}
 		}
@@ -986,13 +990,14 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		return syncDirs(fsys, filepath.Dir(o.src), filepath.Dir(o.dst))
 
 	case KindMakeDir:
-		// The op's staging name is its own: an empty directory there, made
-		// before its identity was recorded or never published, goes.
+		// An empty directory at the op's staging name goes only if it is
+		// the one the op recorded; one made before its identity was
+		// recorded is left behind.
 		stage := opTempPath(o.dst, o.id)
 		if info, staged, err := exists(fsys, stage); err != nil {
 			return err
 		} else if staged {
-			if !info.IsDir() || (!o.dstID.isZero() && !o.dstID.sameInode(fsys, info)) {
+			if !info.IsDir() || o.dstID.isZero() || !o.dstID.sameInode(fsys, info) {
 				return refuse("%q is not the directory this op staged", stage)
 			}
 			if err := fsys.RemoveDir(stage); err != nil {
