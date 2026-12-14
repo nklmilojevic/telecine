@@ -493,3 +493,36 @@ func TestStartupPointsTheMovieAtItsStagedFolderWhenAnOccupiedOriginalBlocksALega
 		t.Fatal("the record was not converted")
 	}
 }
+
+func TestStartupKeepsAStagedFolderHoldingAnotherMountOffTheMovieWhenItsOriginalIsTaken(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig, staging, _, _ := e.crossDeviceMove(false)
+	e.write("movies/Arrival (2016)/someone-else.txt", "someone else's")
+	e.write("movies/.telecine-moving-1/volume/inner.txt", "on another mount")
+	volume := filepath.Join(staging, "volume")
+	saved := sameMountAs
+	sameMountAs = func(string, fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
+		return func(path string, _ fs.FileInfo) (bool, error) {
+			rel, err := filepath.Rel(volume, path)
+			return err != nil || !filepath.IsLocal(rel), nil
+		}, nil
+	}
+	t.Cleanup(func() { sameMountAs = saved })
+
+	if r := e.startup(""); len(r.Problems) == 0 {
+		t.Fatal("a staged folder holding another mount was adopted without a problem")
+	}
+	movie, err := e.st.ReadQueries().GetMovie(e.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if movie.Path != orig {
+		t.Fatalf("movie at %q; want it left at %q while its staged folder holds another mount", movie.Path, orig)
+	}
+	if e.keyGone(legacyMoveKey) {
+		t.Fatal("the record was dropped, so nothing keeps refusing deletes of the movie")
+	}
+	assertFile(t, filepath.Join(volume, "inner.txt"), "on another mount")
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
+	assertFile(t, filepath.Join(orig, "someone-else.txt"), "someone else's")
+}

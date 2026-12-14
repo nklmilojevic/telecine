@@ -216,7 +216,15 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 	switch {
 	case present(staging) && present(orig) && source(staging) && !source(orig):
 		// The folder cannot go back, so the catalog follows it: left
-		// naming orig, a later delete would take the folder there.
+		// naming orig, a later delete would take the folder there. A tree
+		// a delete could not safely remove keeps the record instead, and
+		// with it the API's refusal to delete the movie.
+		if reason, err := unremovable(staging); err != nil {
+			return fsjournal.Report{}, err
+		} else if reason != "" {
+			return fsjournal.Report{Problems: []fsjournal.Problem{{Path: staging, Retry: true,
+				Reason: fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken, and it cannot become the movie's folder: %s", staging, orig, reason)}}}, nil
+		}
 		ops := []fsjournal.LegacyOp{keep(orig, fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken; the movie now points there", staging, orig))}
 		for _, p := range []string{rec.DestStagingPath, dest} {
 			if p != "" && present(p) && (p != dest || rec.HasDestIdentity) {
