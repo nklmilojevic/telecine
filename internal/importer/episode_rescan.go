@@ -75,7 +75,8 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 
 	// Finish any interrupted import first, so no half-applied group is
 	// mistaken for library content.
-	if _, err := imp.journal([]string{matchedRoot}).Settle(ctx, lock); err != nil {
+	settled, err := imp.journal([]string{matchedRoot}).Settle(ctx, lock)
+	if err != nil {
 		return nil, err
 	}
 
@@ -125,7 +126,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	var toUpdate []domain.EpisodeFile
 	var toCreate []pendingCreate
 	existingCount := 0
-	var kept []fsjournal.Problem
+	kept := slices.Clone(settled.Problems)
 
 	for _, row := range existingRows {
 		existingPath := storedRowPath(row.Path, row.RelativePath, seriesDir)

@@ -5,10 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
@@ -272,5 +276,46 @@ func TestUnrenamedLongReleaseImportsAndKeepsASubtitleItsNameCannotHold(t *testin
 	}
 	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
 		t.Fatalf("subtitle in the download = %q, %v", got, err)
+	}
+}
+
+// A rescan finishes an interrupted import first; a subtitle source removal
+// it then refuses, because the installed subtitle is gone, is in the
+// rescan's report, and the source stays in the download.
+func TestRescanReportsASubtitleSourceRemovalItRefusesToFinish(t *testing.T) {
+	f := newSidecarFixture(t, "Severance.S01E01.1080p.WEB-DL.x264-RETRY")
+	source := mustEvalPath(t, f.subtitle())
+	failed := false
+	imp := newTVTestImporter(f.env, func(c *importer.Config) {
+		c.FS = hookfs.New(func(op, from, _ string) error {
+			if from == source && !failed && (op == "rename" || op == "remove") {
+				failed = true
+				return syscall.EIO
+			}
+			return nil
+		})
+	})
+	res, err := imp.ImportEpisodeDownload(context.Background(), f.request(importer.TransferModeMove))
+	if !failed {
+		t.Fatalf("the subtitle source removal was never attempted: %+v, %v", res, err)
+	}
+	installed := filepath.Join(mustEvalPath(t, f.env.series.Path), "Season 01")
+	subs, gerr := filepath.Glob(filepath.Join(installed, "*.en.srt"))
+	if gerr != nil || len(subs) != 1 {
+		t.Fatalf("installed subtitles = %v, %v", subs, gerr)
+	}
+	if err := os.Remove(subs[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	rescan, err := newTVTestImporter(f.env).RescanSeries(context.Background(), f.env.series)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(rescan.Kept, func(p fsjournal.Problem) bool { return p.Path == source }) {
+		t.Fatalf("kept = %+v, want the refused subtitle source", rescan.Kept)
+	}
+	if got, err := os.ReadFile(source); err != nil || string(got) != "english" {
+		t.Fatalf("subtitle source = %q, %v", got, err)
 	}
 }
