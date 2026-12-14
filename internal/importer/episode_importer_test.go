@@ -3543,7 +3543,7 @@ func TestEpisodeMoveRejectsACopyThatDiffersFromItsSource(t *testing.T) {
 	cfg.AllowedDownloadDirs = []string{env.downloadDir}
 	cfg.Clock = func() time.Time { return env.now }
 	cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), func(op, from, _ string) error {
-		if info, err := os.Lstat(from); err == nil && info.Mode().IsRegular() && op == "rename" && strings.HasSuffix(from, importer.TempFileSuffix) {
+		if info, err := os.Lstat(from); err == nil && info.Mode().IsRegular() && op == "rename" && strings.HasSuffix(from, fsjournal.TempFileSuffix) {
 			// The copy is corrupted before it is published; a directory
 			// published the same way is left alone.
 			return os.WriteFile(from, []byte("copied video"), 0o644)

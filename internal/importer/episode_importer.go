@@ -1468,7 +1468,7 @@ func collectSidecarPool(
 		vidStem := strings.TrimSuffix(filepath.Base(resolvedSource), filepath.Ext(resolvedSource))
 		if entries, rerr := os.ReadDir(parentDir); rerr == nil {
 			for _, e := range entries {
-				if e.IsDir() || HasPartialMarker(e.Name()) || strings.HasSuffix(e.Name(), TempFileSuffix) || strings.HasSuffix(e.Name(), BackupFileSuffix) {
+				if e.IsDir() || HasPartialMarker(e.Name()) || strings.HasSuffix(e.Name(), fsjournal.TempFileSuffix) || strings.HasSuffix(e.Name(), BackupFileSuffix) {
 					continue
 				}
 				candidate := filepath.Join(parentDir, e.Name())
