@@ -289,19 +289,30 @@ func TestStartupRestoresTheSpellingOfACaseOnlyLegacyDirectMove(t *testing.T) {
 	}
 }
 
-func TestStartupReportsAnOccupiedOriginalBlockingALegacyDirectUndo(t *testing.T) {
+func TestStartupPointsTheMovieAtItsMovedFolderWhenAnOccupiedOriginalBlocksALegacyDirectUndo(t *testing.T) {
 	e := newLegacyEnv(t)
 	orig, dest := filepath.Join(e.movies, "Arrival (2016)"), filepath.Join(e.movies, "Arrival")
 	e.write("movies/Arrival/Arrival.mkv", "video")
 	e.write("movies/Arrival (2016)/other.mkv", "other")
-	e.addMovie(orig)
+	e.catalog(filepath.Join(orig, "Arrival.mkv"))
 	dev, ino := e.dirID(dest)
 	e.saveMove(legacyMovieMove{MovieID: 1, Mode: "direct_rename", OriginalPath: orig, DestPath: dest, DestDev: dev, DestIno: ino, HasDestIdentity: true})
 
 	if r := e.startup(""); len(r.Problems) != 1 {
-		t.Fatalf("problems = %+v; want the stranded folder reported", r.Problems)
+		t.Fatalf("problems = %+v; want the occupied original reported", r.Problems)
 	}
-	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
+	movie, err := e.st.ReadQueries().GetMovie(e.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := e.st.ReadQueries().ListMovieFilesByMovie(e.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if movie.Path != dest || movie.RootFolderPath != e.movies || len(files) != 1 || files[0].Path != filepath.Join(dest, "Arrival.mkv") {
+		t.Fatalf("movie at %q in %q, files = %+v; want the movie and its file in %q", movie.Path, movie.RootFolderPath, files, dest)
+	}
+	assertFile(t, files[0].Path, "video")
 	assertFile(t, filepath.Join(orig, "other.mkv"), "other")
 }
 

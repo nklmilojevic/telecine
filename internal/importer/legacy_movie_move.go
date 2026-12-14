@@ -166,7 +166,16 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		case moved(dest) && !present(orig):
 			return fsjournal.Report{}, moveDirBack(ctx, j, lock, dest, orig, forget)
 		case moved(dest):
-			return adopt(keep(dest, fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken", dest, orig)))
+			// The folder cannot go back, so the catalog follows it: left
+			// naming orig, a later delete would take the folder there.
+			return j.Adopt(ctx, fsjournal.Movie(rec.MovieID), nil,
+				[]fsjournal.LegacyOp{keep(orig, fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken; the movie now points there", dest, orig))},
+				func(q *sqlc.Queries) error {
+					if err := pointMovieAt(ctx, q, rec.MovieID, dest); err != nil {
+						return err
+					}
+					return forget(q)
+				})
 		case moved(orig):
 			return adopt()
 		default:
@@ -245,6 +254,45 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		}
 	}
 	return adopt(ops...)
+}
+
+// pointMovieAt moves movie id and its files' rows to the folder dir, as
+// committing a move does.
+func pointMovieAt(ctx context.Context, q *sqlc.Queries, id int64, dir string) error {
+	m, err := q.GetMovie(ctx, id)
+	if err != nil {
+		return fmt.Errorf("load movie %d: %w", id, err)
+	}
+	if _, err := q.UpdateMovie(ctx, sqlc.UpdateMovieParams{
+		ImdbID: m.ImdbID, Title: m.Title, OriginalTitle: m.OriginalTitle, SortTitle: m.SortTitle, CleanTitle: m.CleanTitle,
+		Year: m.Year, SecondaryYear: m.SecondaryYear, Overview: m.Overview, Runtime: m.Runtime, Status: m.Status,
+		MinimumAvailability: m.MinimumAvailability, Monitored: m.Monitored, Path: dir, RootFolderPath: filepath.Dir(dir),
+		QualityProfileID: m.QualityProfileID, CollectionTmdbID: m.CollectionTmdbID, CollectionTitle: m.CollectionTitle,
+		OriginalLanguageID: m.OriginalLanguageID, GenresJson: m.GenresJson, Certification: m.Certification, Studio: m.Studio,
+		Website: m.Website, YoutubeTrailerID: m.YoutubeTrailerID, Popularity: m.Popularity, RatingsJson: m.RatingsJson,
+		ImagesJson: m.ImagesJson, InCinemas: m.InCinemas, PhysicalRelease: m.PhysicalRelease, DigitalRelease: m.DigitalRelease,
+		LastInfoSync: m.LastInfoSync, LastSearchTime: m.LastSearchTime, ID: m.ID,
+	}); err != nil {
+		return fmt.Errorf("point movie %d at %q: %w", id, dir, err)
+	}
+	files, err := q.ListMovieFilesByMovie(ctx, id)
+	if err != nil {
+		return fmt.Errorf("list movie %d files: %w", id, err)
+	}
+	for _, f := range files {
+		if !filepath.IsLocal(f.RelativePath) {
+			return fmt.Errorf("cannot move movie file %d: invalid relative path %q", f.ID, f.RelativePath)
+		}
+		if _, err := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
+			RelativePath: f.RelativePath, Path: filepath.Join(dir, f.RelativePath), Size: f.Size,
+			OriginalFilePath: f.OriginalFilePath, SceneName: f.SceneName, ReleaseGroup: f.ReleaseGroup, Edition: f.Edition,
+			QualityJson: f.QualityJson, LanguagesJson: f.LanguagesJson, IndexerFlags: f.IndexerFlags,
+			MediaInfoJson: f.MediaInfoJson, ID: f.ID,
+		}); err != nil {
+			return fmt.Errorf("move movie file %d to %q: %w", f.ID, dir, err)
+		}
+	}
+	return nil
 }
 
 func (imp *Importer) moviePath(ctx context.Context, movieID int64) (string, bool, error) {
