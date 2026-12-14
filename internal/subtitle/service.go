@@ -62,10 +62,6 @@ func pageOffset(page, pageSize int) (int64, bool) {
 // EventPublisher optionally broadcasts real-time SSE notifications when subtitles change.
 type EventPublisher func(eventType string, payload any)
 
-// MovieLocker acquires a per-movie lock (such as library.Service.LockMovie) so sidecar
-// writes and deletes serialize with concurrent movie directory relocations.
-type MovieLocker func(ctx context.Context, movieID int64) (*fsjournal.MediaLock, error)
-
 // Service orchestrates subtitle profiles, providers, scanning, searching, downloading, and history.
 type cachedProvider struct {
 	settingsJSON string
@@ -82,9 +78,9 @@ type Service struct {
 	httpClient *http.Client
 	logger     *slog.Logger
 	publish    EventPublisher
+	fs         fsjournal.FS
 
 	mu          sync.Mutex
-	movieLocker MovieLocker
 	cacheEpoch  uint64
 	providers   map[ProviderKind]cachedProvider
 	wantedEpoch uint64
@@ -92,53 +88,26 @@ type Service struct {
 }
 
 // NewService constructs a subtitle Service backed by st.
-func NewService(st *store.Store, httpClient *http.Client, logger *slog.Logger, publish EventPublisher) *Service {
+func NewService(st *store.Store, httpClient *http.Client, logger *slog.Logger, publish EventPublisher, opts ...Option) *Service {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Service{
+	s := &Service{
 		store:       st,
 		httpClient:  httpClient,
 		logger:      logger,
 		publish:     publish,
+		fs:          fsjournal.OS{},
 		providers:   make(map[ProviderKind]cachedProvider),
 		wantedCache: make(map[string]cachedWanted),
 	}
-}
-
-// SetMovieLocker configures an optional per-movie lock callback so subtitle sidecar
-// mutations serialize with concurrent movie directory relocations.
-func (s *Service) SetMovieLocker(locker MovieLocker) {
-	s.mu.Lock()
-	s.movieLocker = locker
-	s.mu.Unlock()
-}
-
-// MovieLocker returns the currently configured per-movie lock callback, if any.
-func (s *Service) MovieLocker() MovieLocker {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.movieLocker
-}
-
-func (s *Service) lockMovie(ctx context.Context, movieID int64) (func(), error) {
-	if movieID <= 0 {
-		return func() {}, nil
+	for _, opt := range opts {
+		opt(s)
 	}
-	s.mu.Lock()
-	locker := s.movieLocker
-	s.mu.Unlock()
-	if locker == nil {
-		return func() {}, nil
-	}
-	lock, err := locker(ctx, movieID)
-	if err != nil {
-		return nil, err
-	}
-	return lock.Unlock, nil
+	return s
 }
 
 // ResetProviderCache clears cached provider clients and wanted snapshots so newly migrated
@@ -878,33 +847,36 @@ func (s *Service) ScanWantedAndDownload(ctx context.Context) (ScanWantedSummary,
 
 // DeleteMovieSubtitle safely removes an adjacent sidecar subtitle file and records history.
 func (s *Service) DeleteMovieSubtitle(ctx context.Context, movieID int64, subPath string) error {
-	unlock, err := s.lockMovie(ctx, movieID)
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(movieID))
 	if err != nil {
 		return err
 	}
+	defer lock.Unlock()
 	target, _, _, err := s.buildMovieTarget(ctx, movieID)
 	if err != nil {
-		unlock()
 		return err
 	}
-	if err := DeleteSidecarSafely(target.VideoPath, subPath); err != nil {
-		unlock()
+	if err := checkSidecarDeletion(target.VideoPath, subPath); err != nil {
 		return err
 	}
-	unlock()
 	lang, forced, hi := parseSidecarSuffixFromPath(target.VideoPath, subPath)
-	_, _ = s.store.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
-		MediaType:    string(domain.MediaTypeMovie),
-		MovieID:      sql.NullInt64{Int64: movieID, Valid: true},
-		Action:       "deleted",
-		Provider:     "manual",
-		Language:     lang,
-		Forced:       boolToInt(forced),
-		Hi:           boolToInt(hi),
-		SubtitlePath: subPath,
-		Description:  fmt.Sprintf("Deleted %s subtitle for %s", LanguageDisplayName(lang), target.Title),
-		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
-	})
+	if err := s.removeSidecar(ctx, lock, subPath, func(q *sqlc.Queries) error {
+		_, err := q.CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
+			MediaType:    string(domain.MediaTypeMovie),
+			MovieID:      sql.NullInt64{Int64: movieID, Valid: true},
+			Action:       "deleted",
+			Provider:     "manual",
+			Language:     lang,
+			Forced:       boolToInt(forced),
+			Hi:           boolToInt(hi),
+			SubtitlePath: subPath,
+			Description:  fmt.Sprintf("Deleted %s subtitle for %s", LanguageDisplayName(lang), target.Title),
+			CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		})
+		return err
+	}); err != nil {
+		return err
+	}
 	s.InvalidateWantedCache()
 	s.emit("subtitleDeleted", map[string]any{"mediaType": "movie", "movieId": movieID, "path": subPath})
 	return nil
@@ -916,23 +888,33 @@ func (s *Service) DeleteEpisodeSubtitle(ctx context.Context, episodeID int64, su
 	if err != nil {
 		return err
 	}
-	if err := DeleteSidecarSafely(target.VideoPath, subPath); err != nil {
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	if err := checkSidecarDeletion(target.VideoPath, subPath); err != nil {
 		return err
 	}
 	lang, forced, hi := parseSidecarSuffixFromPath(target.VideoPath, subPath)
-	_, _ = s.store.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
-		MediaType:    string(domain.MediaTypeSeries),
-		SeriesID:     sql.NullInt64{Int64: target.SeriesID, Valid: true},
-		EpisodeID:    sql.NullInt64{Int64: episodeID, Valid: true},
-		Action:       "deleted",
-		Provider:     "manual",
-		Language:     lang,
-		Forced:       boolToInt(forced),
-		Hi:           boolToInt(hi),
-		SubtitlePath: subPath,
-		Description:  fmt.Sprintf("Deleted %s subtitle for %s S%02dE%02d", LanguageDisplayName(lang), target.SeriesTitle, target.SeasonNumber, target.EpisodeNumber),
-		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
-	})
+	if err := s.removeSidecar(ctx, lock, subPath, func(q *sqlc.Queries) error {
+		_, err := q.CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
+			MediaType:    string(domain.MediaTypeSeries),
+			SeriesID:     sql.NullInt64{Int64: target.SeriesID, Valid: true},
+			EpisodeID:    sql.NullInt64{Int64: episodeID, Valid: true},
+			Action:       "deleted",
+			Provider:     "manual",
+			Language:     lang,
+			Forced:       boolToInt(forced),
+			Hi:           boolToInt(hi),
+			SubtitlePath: subPath,
+			Description:  fmt.Sprintf("Deleted %s subtitle for %s S%02dE%02d", LanguageDisplayName(lang), target.SeriesTitle, target.SeasonNumber, target.EpisodeNumber),
+			CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		})
+		return err
+	}); err != nil {
+		return err
+	}
 	s.InvalidateWantedCache()
 	s.emit("subtitleDeleted", map[string]any{"mediaType": "series", "episodeId": episodeID, "path": subPath})
 	return nil
@@ -1060,19 +1042,6 @@ func (s *Service) ListHistory(ctx context.Context, page, pageSize int) ([]Histor
 		out = append(out, decodeHistoryRow(r))
 	}
 	return out, total, nil
-}
-
-// CleanupOrphanSidecars removes adjacent sidecar subtitle files for a removed/upgraded video file.
-func CleanupOrphanSidecars(videoPath string) {
-	if strings.TrimSpace(videoPath) == "" {
-		return
-	}
-	subs := ScanVideoSubtitles(videoPath, nil, Settings{UseEmbeddedSubtitles: false})
-	for _, sub := range subs {
-		if !sub.Embedded && sub.Path != "" {
-			_ = DeleteSidecarSafely(videoPath, sub.Path)
-		}
-	}
 }
 
 // --- Internal helpers ---
@@ -1236,13 +1205,44 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 	}
 
 	processed := PostProcess(raw, cfg)
+	code2, _ := NormalizeLanguageCode(cand.Language)
+	// The history row is the catalog change of a download; it commits with
+	// the subtitle, naming the target and destination the write settled on.
+	record := func(q *sqlc.Queries) error {
+		var movieID, seriesID, episodeID sql.NullInt64
+		var desc string
+		if target.MediaType == domain.MediaTypeMovie {
+			movieID = sql.NullInt64{Int64: target.MovieID, Valid: true}
+			desc = fmt.Sprintf("Downloaded %s subtitle for %s from %s", LanguageDisplayName(code2), target.Title, kind)
+		} else {
+			seriesID = sql.NullInt64{Int64: target.SeriesID, Valid: true}
+			episodeID = sql.NullInt64{Int64: target.EpisodeID, Valid: true}
+			desc = fmt.Sprintf("Downloaded %s subtitle for %s S%02dE%02d from %s", LanguageDisplayName(code2), target.SeriesTitle, target.SeasonNumber, target.EpisodeNumber, kind)
+		}
+		_, err := q.CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
+			MediaType:    string(target.MediaType),
+			MovieID:      movieID,
+			SeriesID:     seriesID,
+			EpisodeID:    episodeID,
+			Action:       action,
+			Provider:     string(kind),
+			Language:     code2,
+			Forced:       boolToInt(cand.Forced),
+			Hi:           boolToInt(cand.HI),
+			Score:        float64(cand.Score),
+			SubtitlePath: destPath,
+			Description:  desc,
+			CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		})
+		return err
+	}
 	if isMovie {
 		writeErr := func() error {
-			unlock, lerr := s.lockMovie(ctx, target.MovieID)
+			lock, lerr := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(target.MovieID))
 			if lerr != nil {
 				return lerr
 			}
-			defer unlock()
+			defer lock.Unlock()
 
 			latestTarget, latestProfile, latestSettings, berr := s.buildMovieTarget(ctx, target.MovieID)
 			if berr != nil {
@@ -1278,44 +1278,22 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 				return derr
 			}
 			destPath = latestDest
-			return WriteSidecarAtomic(destPath, processed)
+			return s.writeSidecar(ctx, lock, destPath, processed, record)
 		}()
 		if writeErr != nil {
 			return DiskSubtitle{}, writeErr
 		}
 	} else {
-		if err := WriteSidecarAtomic(destPath, processed); err != nil {
+		lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
+		if err != nil {
+			return DiskSubtitle{}, err
+		}
+		err = s.writeSidecar(ctx, lock, destPath, processed, record)
+		lock.Unlock()
+		if err != nil {
 			return DiskSubtitle{}, err
 		}
 	}
-
-	code2, _ := NormalizeLanguageCode(cand.Language)
-	var movieID, seriesID, episodeID sql.NullInt64
-	var desc string
-	if target.MediaType == domain.MediaTypeMovie {
-		movieID = sql.NullInt64{Int64: target.MovieID, Valid: true}
-		desc = fmt.Sprintf("Downloaded %s subtitle for %s from %s", LanguageDisplayName(code2), target.Title, kind)
-	} else {
-		seriesID = sql.NullInt64{Int64: target.SeriesID, Valid: true}
-		episodeID = sql.NullInt64{Int64: target.EpisodeID, Valid: true}
-		desc = fmt.Sprintf("Downloaded %s subtitle for %s S%02dE%02d from %s", LanguageDisplayName(code2), target.SeriesTitle, target.SeasonNumber, target.EpisodeNumber, kind)
-	}
-
-	_, _ = s.store.WriteQueries().CreateSubtitleHistory(ctx, sqlc.CreateSubtitleHistoryParams{
-		MediaType:    string(target.MediaType),
-		MovieID:      movieID,
-		SeriesID:     seriesID,
-		EpisodeID:    episodeID,
-		Action:       action,
-		Provider:     string(kind),
-		Language:     code2,
-		Forced:       boolToInt(cand.Forced),
-		Hi:           boolToInt(cand.HI),
-		Score:        float64(cand.Score),
-		SubtitlePath: destPath,
-		Description:  desc,
-		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
-	})
 
 	sub := DiskSubtitle{
 		Language:     code2,

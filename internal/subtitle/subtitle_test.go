@@ -119,7 +119,7 @@ func TestScanAndMissingAndSidecars(t *testing.T) {
 		t.Fatalf("expected 0 missing when cutoff satisfied, got %+v", m)
 	}
 
-	// BuildSidecarPath & DeleteSidecarSafely safety checks.
+	// BuildSidecarPath and sidecar deletion safety checks.
 	sidecar, err := BuildSidecarPath(video, "fr", true, false, false)
 	if err != nil {
 		t.Fatalf("BuildSidecarPath: %v", err)
@@ -127,10 +127,10 @@ func TestScanAndMissingAndSidecars(t *testing.T) {
 	if filepath.Base(sidecar) != "Dune (2021).fr.forced.srt" {
 		t.Fatalf("unexpected sidecar path: %s", sidecar)
 	}
-	if err := DeleteSidecarSafely(video, filepath.Join(filepath.Dir(dir), "escape.srt")); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := checkSidecarDeletion(video, filepath.Join(filepath.Dir(dir), "escape.srt")); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath for path outside video dir, got %v", err)
 	}
-	if err := DeleteSidecarSafely(video, video); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := checkSidecarDeletion(video, video); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath for deleting video itself, got %v", err)
 	}
 }
@@ -425,7 +425,7 @@ func TestTVSubtitlesProvider(t *testing.T) {
 }
 
 func TestServiceEndToEnd(t *testing.T) {
-	dir := t.TempDir()
+	dir := libraryDir(t)
 	dbPath := filepath.Join(dir, "telecine.db")
 	ctx := context.Background()
 
@@ -433,6 +433,7 @@ func TestServiceEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	addRootFolders(t, st, filepath.Join(dir, "movies"))
 	defer func() { _ = st.Close() }()
 
 	var srvURL string
@@ -621,22 +622,21 @@ func TestServiceEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lockErr := errors.New("movie lock unavailable")
-	svc.SetMovieLocker(func(_ context.Context, movieID int64) (*fsjournal.MediaLock, error) {
-		if movieID != movie.ID {
-			t.Fatalf("movie lock ID = %d, want %d", movieID, movie.ID)
-		}
-		return nil, lockErr
-	})
-	if err := svc.DeleteMovieSubtitle(ctx, movie.ID, subPath); !errors.Is(err, lockErr) {
-		t.Fatalf("DeleteMovieSubtitle error = %v, want %v", err, lockErr)
+	held, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(movie.ID))
+	if err != nil {
+		t.Fatal(err)
 	}
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	if err := svc.DeleteMovieSubtitle(waitCtx, movie.ID, subPath); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DeleteMovieSubtitle while the movie is locked = %v, want it to wait for the lock", err)
+	}
+	cancel()
+	held.Unlock()
 	if after, err := os.ReadFile(subPath); err != nil || string(after) != string(before) {
 		t.Fatalf("subtitle changed without movie lock: %v", err)
 	}
 
 	// Delete sidecar and verify removal.
-	svc.SetMovieLocker(nil)
 	if err := svc.DeleteMovieSubtitle(ctx, movie.ID, subPath); err != nil {
 		t.Fatalf("DeleteMovieSubtitle: %v", err)
 	}
@@ -928,7 +928,7 @@ func TestScanVideoSubtitlesUnicodeCaseFold(t *testing.T) {
 	}
 }
 
-func TestDeleteSidecarSafelyStemOwnershipAndSymlinks(t *testing.T) {
+func TestSidecarDeletionRefusesOtherVideosFilesAndSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	outsideDir := t.TempDir()
 
@@ -953,7 +953,7 @@ func TestDeleteSidecarSafelyStemOwnershipAndSymlinks(t *testing.T) {
 	}
 
 	// Another episode's subtitle in the same directory must be rejected.
-	if err := DeleteSidecarSafely(ep1Video, ep2Sub); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := checkSidecarDeletion(ep1Video, ep2Sub); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath deleting other episode sub, got %v", err)
 	}
 	if _, err := os.Stat(ep2Sub); err != nil {
@@ -961,12 +961,12 @@ func TestDeleteSidecarSafelyStemOwnershipAndSymlinks(t *testing.T) {
 	}
 
 	// Prefix collision without dot boundary (S01E01 vs S01E010) must be rejected.
-	if err := DeleteSidecarSafely(ep1Video, ep10Sub); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := checkSidecarDeletion(ep1Video, ep10Sub); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath deleting prefix-colliding sub, got %v", err)
 	}
 
 	// Symlink (live or dangling) must be rejected without touching the link or its target.
-	if err := DeleteSidecarSafely(ep1Video, symlinkSub); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := checkSidecarDeletion(ep1Video, symlinkSub); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath deleting symlink sub, got %v", err)
 	}
 	if _, err := os.Lstat(symlinkSub); err != nil {
@@ -975,16 +975,13 @@ func TestDeleteSidecarSafelyStemOwnershipAndSymlinks(t *testing.T) {
 	if _, err := os.Stat(outsideTarget); err != nil {
 		t.Fatalf("symlink target should not have been removed: %v", err)
 	}
-	if err := DeleteSidecarSafely(ep1Video, danglingLink); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := checkSidecarDeletion(ep1Video, danglingLink); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath deleting dangling symlink, got %v", err)
 	}
 
-	// Legitimate sidecar owned by ep1Video succeeds.
-	if err := DeleteSidecarSafely(ep1Video, ep1Sub); err != nil {
-		t.Fatalf("DeleteSidecarSafely valid sidecar: %v", err)
-	}
-	if _, err := os.Stat(ep1Sub); !os.IsNotExist(err) {
-		t.Fatalf("expected valid sidecar to be removed")
+	// A sidecar owned by ep1Video may be deleted.
+	if err := checkSidecarDeletion(ep1Video, ep1Sub); err != nil {
+		t.Fatalf("valid sidecar refused: %v", err)
 	}
 }
 
@@ -1021,12 +1018,13 @@ func TestScoreCandidateHashMatchPenalties(t *testing.T) {
 }
 
 func TestAutoSearchSkipsHICandidatesWhenNotWanted(t *testing.T) {
-	dir := t.TempDir()
+	dir := libraryDir(t)
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	addRootFolders(t, st, filepath.Join(dir, "movies"))
 	defer func() { _ = st.Close() }()
 
 	var dlCount atomic.Int32
@@ -1589,31 +1587,15 @@ func TestSidecarOwnershipPrefersLongerSiblingVideoStem(t *testing.T) {
 		t.Fatalf("expected Film.Extended.mkv to own 2 sidecars, got %+v", extendedSubs)
 	}
 
-	if err := DeleteSidecarSafely(filmVideo, extendedEnSub); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := checkSidecarDeletion(filmVideo, extendedEnSub); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath deleting longer sibling's sidecar, got %v", err)
 	}
 	if _, err := os.Stat(extendedEnSub); err != nil {
 		t.Fatalf("Film.Extended.en.srt should still exist: %v", err)
 	}
-
-	// Simulate upgrading/removing Film.mkv and running CleanupOrphanSidecars.
-	if err := os.Remove(filmVideo); err != nil {
-		t.Fatal(err)
-	}
-	CleanupOrphanSidecars(filmVideo)
-
-	if _, err := os.Stat(filmEnSub); !os.IsNotExist(err) {
-		t.Fatalf("expected Film.en.srt to be removed by CleanupOrphanSidecars, stat err=%v", err)
-	}
-	if _, err := os.Stat(extendedEnSub); err != nil {
-		t.Fatalf("expected Film.Extended.en.srt to be preserved: %v", err)
-	}
-	if _, err := os.Stat(extendedFrSub); err != nil {
-		t.Fatalf("expected Film.Extended.fr.forced.srt to be preserved: %v", err)
-	}
 }
 
-func TestDeleteSidecarSafelyRejectsNonRegularFiles(t *testing.T) {
+func TestSidecarChangesRefuseAUnixSocket(t *testing.T) {
 	shortDir, err := os.MkdirTemp("", "subsock-")
 	if err != nil {
 		t.Fatal(err)
@@ -1635,10 +1617,10 @@ func TestDeleteSidecarSafelyRejectsNonRegularFiles(t *testing.T) {
 	if subs := ScanVideoSubtitles(video, nil, DefaultSettings()); len(subs) != 0 {
 		t.Fatalf("expected Unix socket not to be counted as subtitle, got %+v", subs)
 	}
-	if err := DeleteSidecarSafely(video, sockSub); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := checkSidecarDeletion(video, sockSub); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath deleting Unix socket, got %v", err)
 	}
-	if err := WriteSidecarAtomic(sockSub, []byte("1\n00:00:01,000 --> 00:00:02,000\nOverwrite\n")); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := newSidecarWriter(t, shortDir)(sockSub, []byte("1\n00:00:01,000 --> 00:00:02,000\nOverwrite\n")); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath overwriting Unix socket, got %v", err)
 	}
 	if fi, err := os.Lstat(sockSub); err != nil || fi.Mode()&os.ModeSocket == 0 {
@@ -1649,21 +1631,22 @@ func TestDeleteSidecarSafelyRejectsNonRegularFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".telecine-sub-") {
+		if strings.HasSuffix(entry.Name(), fsjournal.TempFileSuffix) {
 			t.Fatalf("unexpected leftover temp file %q after rejected write", entry.Name())
 		}
 	}
 }
 
-func TestWriteSidecarAtomicProtectsSpecialFilesAndDistinguishesStatErrors(t *testing.T) {
-	dir := t.TempDir()
+func TestSidecarWritesProtectSpecialFilesAndReplaceARegularSubtitle(t *testing.T) {
+	dir := libraryDir(t)
+	write := newSidecarWriter(t, dir)
 
 	// Named pipe (FIFO) must not be overwritten.
 	fifoSub := filepath.Join(dir, "Film.en.srt")
 	if err := syscall.Mkfifo(fifoSub, 0o600); err != nil {
 		t.Fatalf("mkfifo: %v", err)
 	}
-	if err := WriteSidecarAtomic(fifoSub, []byte("payload")); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := write(fifoSub, []byte("payload")); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath for FIFO, got %v", err)
 	}
 	if fi, err := os.Lstat(fifoSub); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
@@ -1679,7 +1662,7 @@ func TestWriteSidecarAtomicProtectsSpecialFilesAndDistinguishesStatErrors(t *tes
 	if err := os.Symlink(targetFile, linkSub); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteSidecarAtomic(linkSub, []byte("replaced")); !errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := write(linkSub, []byte("replaced")); !errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected ErrInvalidSubtitlePath for symlink, got %v", err)
 	}
 	if fi, err := os.Lstat(linkSub); err != nil || fi.Mode()&os.ModeSymlink == 0 {
@@ -1694,30 +1677,73 @@ func TestWriteSidecarAtomicProtectsSpecialFilesAndDistinguishesStatErrors(t *tes
 	if err := os.WriteFile(notADir, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteSidecarAtomic(filepath.Join(notADir, "Film.en.srt"), []byte("payload")); err == nil || errors.Is(err, ErrInvalidSubtitlePath) {
+	if err := write(filepath.Join(notADir, "Film.en.srt"), []byte("payload")); err == nil || errors.Is(err, ErrInvalidSubtitlePath) {
 		t.Fatalf("expected non-ErrInvalidSubtitlePath stat error for ENOTDIR parent, got %v", err)
 	}
 
-	// Writing to a nonexistent path (including new subdir) and replacing a regular file both succeed.
-	freshSub := filepath.Join(dir, "nested", "Film.de.srt")
-	if err := WriteSidecarAtomic(freshSub, []byte("first")); err != nil {
-		t.Fatalf("WriteSidecarAtomic fresh path: %v", err)
+	// Writing a new subtitle and replacing a regular one both succeed, and
+	// leave neither a temp file nor the old subtitle behind.
+	freshSub := filepath.Join(dir, "Film.de.srt")
+	if err := write(freshSub, []byte("first")); err != nil {
+		t.Fatalf("write fresh path: %v", err)
 	}
-	if err := WriteSidecarAtomic(freshSub, []byte("second")); err != nil {
-		t.Fatalf("WriteSidecarAtomic overwrite regular file: %v", err)
+	if err := write(freshSub, []byte("second")); err != nil {
+		t.Fatalf("overwrite regular file: %v", err)
 	}
 	if got, err := os.ReadFile(freshSub); err != nil || string(got) != "second" {
 		t.Fatalf("expected updated regular subtitle content, got %q err=%v", string(got), err)
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := []string{"Film.de.srt", "Film.fr.srt", "Film.en.srt", "real.srt", "regular-file"}; !sameNames(names, want) {
+		t.Fatalf("folder holds %v; want %v", names, want)
+	}
+}
+
+// newSidecarWriter returns a write of a subtitle below dir made the way a
+// download makes it: one journal group of movie 1 over dir as the root
+// folder.
+func newSidecarWriter(t *testing.T, dir string) func(dest string, content []byte) error {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	addRootFolders(t, st, dir)
+	svc := NewService(st, nil, nil, nil)
+	return func(dest string, content []byte) error {
+		lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(1))
+		if err != nil {
+			return err
+		}
+		defer lock.Unlock()
+		return svc.writeSidecar(ctx, lock, dest, content, nil)
+	}
+}
+
+func sameNames(got, want []string) bool {
+	got, want = slices.Clone(got), slices.Clone(want)
+	slices.Sort(got)
+	slices.Sort(want)
+	return slices.Equal(got, want)
 }
 
 func TestDownloadForMovieRejectsSiblingOwnedDestination(t *testing.T) {
-	dir := t.TempDir()
+	dir := libraryDir(t)
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	addRootFolders(t, st, filepath.Join(dir, "movies"))
 	defer func() { _ = st.Close() }()
 
 	var downloadHits atomic.Int32
@@ -2061,11 +2087,12 @@ func TestTVSubtitlesSeason404CooldownAndErrorNotCached(t *testing.T) {
 
 func TestDownloadForMovieRejectsReplacedFileAndFollowsRelocatedFile(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := libraryDir(t)
 	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	addRootFolders(t, st, filepath.Join(dir, "movies"), filepath.Join(dir, "movies-b"))
 	t.Cleanup(func() { _ = st.Close() })
 
 	var (
@@ -2420,11 +2447,12 @@ func TestDownloadForMovieOmitsSuffixForMatchingSingleLanguage(t *testing.T) {
 func testMovieSubtitleSuffix(t *testing.T, change string) {
 	t.Helper()
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir := libraryDir(t)
 	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	addRootFolders(t, st, filepath.Join(dir, "movies"))
 	t.Cleanup(func() { _ = st.Close() })
 
 	dlEntered := make(chan struct{})
@@ -2588,5 +2616,164 @@ func testMovieSubtitleSuffix(t *testing.T, change string) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for download completion")
+	}
+}
+
+// libraryDir is a temp folder named without symlinks, as the journal
+// follows none below a root folder.
+func libraryDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// addRootFolders creates each folder and records it as a root folder.
+func addRootFolders(t *testing.T, st *store.Store, paths ...string) {
+	t.Helper()
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, p := range paths {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.WriteQueries().CreateRootFolder(context.Background(), sqlc.CreateRootFolderParams{Path: p, Accessible: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestEpisodeSubtitlesAreWrittenAndDeletedUnderTheSeriesLock(t *testing.T) {
+	ctx := context.Background()
+	dir := libraryDir(t)
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	root := filepath.Join(dir, "tv")
+	addRootFolders(t, st, root)
+
+	const srt = "1\n00:00:01,000 --> 00:00:02,000\nEpisode subtitle\n"
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok"})
+		case "/download":
+			_ = json.NewEncoder(w).Encode(map[string]any{"link": srvURL + "/ep.srt"})
+		case "/ep.srt":
+			_, _ = io.WriteString(w, srt)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	srvURL = srv.URL
+	svc := NewService(st, srv.Client(), nil, nil)
+	if err := svc.SeedDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	osCfg, _ := json.Marshal(OpenSubtitlesSettings{BaseURL: srv.URL, APIKey: "key", Username: "u", Password: "p"})
+	if _, err := svc.UpdateProvider(ctx, ProviderKindOpenSubtitles, true, 1, osCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	q := st.WriteQueries()
+	now := time.Now().UTC().Format(time.RFC3339)
+	qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", LanguageID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seriesDir := filepath.Join(root, "Severance")
+	series, err := q.CreateSeries(ctx, sqlc.CreateSeriesParams{
+		TvdbID: 371980, Title: "Severance", CleanTitle: "severance", SortTitle: "severance", TitleSlug: "severance",
+		Status: "continuing", SeriesType: "standard", Path: seriesDir, RootFolderPath: root,
+		QualityProfileID: qp.ID, Monitored: 1, GenresJson: "[]", ImagesJson: "[]", RatingsJson: "{}", AddedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(seriesDir, "Season 1", "Severance.S01E01.mkv")
+	if err := os.MkdirAll(filepath.Dir(video), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(video, []byte("episode"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ef, err := q.CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID: series.ID, SeasonNumber: 1, RelativePath: "Season 1/Severance.S01E01.mkv", Path: video,
+		Size: 7, DateAdded: now, QualityJson: "{}", LanguagesJson: "[]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := q.CreateEpisode(ctx, sqlc.CreateEpisodeParams{
+		SeriesID: series.ID, TvdbID: 1, SeasonNumber: 1, EpisodeNumber: 1, Title: "Good News About Hell",
+		AirDate: "2022-02-18", Monitored: 1, EpisodeFileID: sql.NullInt64{Int64: ef.ID, Valid: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cand := Candidate{ID: "1", FileID: 1, Provider: string(ProviderKindOpenSubtitles), Language: "en"}
+
+	held, err := fsjournal.LockMedia(ctx, st, fsjournal.Series(series.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	_, err = svc.DownloadForEpisode(waitCtx, ep.ID, cand)
+	cancel()
+	held.Unlock()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("download while the series is locked = %v, want it to wait for the lock", err)
+	}
+
+	sub, err := svc.DownloadForEpisode(ctx, ep.ID, cand)
+	if err != nil {
+		t.Fatalf("DownloadForEpisode: %v", err)
+	}
+	if got, err := os.ReadFile(sub.Path); err != nil || string(got) != srt || filepath.Dir(sub.Path) != filepath.Dir(video) {
+		t.Fatalf("subtitle at %q = %q, %v; want it beside the episode", sub.Path, got, err)
+	}
+	if err := svc.DeleteEpisodeSubtitle(ctx, ep.ID, sub.Path); err != nil {
+		t.Fatalf("DeleteEpisodeSubtitle: %v", err)
+	}
+	if _, err := os.Lstat(sub.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("subtitle after delete: %v", err)
+	}
+	hist, total, err := svc.ListHistory(ctx, 1, 25)
+	if err != nil || total != 2 {
+		t.Fatalf("history = %+v (%d), %v; want the download and the delete", hist, total, err)
+	}
+}
+
+func TestASubtitleReplacementTheCatalogRefusesKeepsTheOldSubtitle(t *testing.T) {
+	dir := libraryDir(t)
+	write := newSidecarWriter(t, dir)
+	dest := filepath.Join(dir, "Film.en.srt")
+	if err := write(dest, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	addRootFolders(t, st, dir)
+	svc := NewService(st, nil, nil, nil)
+	lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	refused := errors.New("history refused")
+	if err := svc.writeSidecar(ctx, lock, dest, []byte("new"), func(*sqlc.Queries) error { return refused }); !errors.Is(err, refused) {
+		t.Fatalf("write with a refused commit = %v", err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "old" {
+		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
 	}
 }

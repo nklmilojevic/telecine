@@ -165,9 +165,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if subSvc == nil {
 		subSvc = subtitle.NewService(cfg.Store, nil, logger, nil)
 	}
-	if cfg.Library != nil {
-		subSvc.SetMovieLocker(cfg.Library.LockMovie)
-	}
 
 	idxFactory := cfg.IndexerFactory
 	if idxFactory == nil {

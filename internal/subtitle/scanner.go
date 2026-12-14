@@ -446,54 +446,10 @@ func validateSidecarOwnership(videoPath, subPath string) error {
 	return nil
 }
 
-// WriteSidecarAtomic writes subtitle bytes atomically adjacent to videoPath.
-func WriteSidecarAtomic(destPath string, content []byte) error {
-	if strings.TrimSpace(destPath) == "" {
-		return ErrInvalidSubtitlePath
-	}
-	if err := ensureRegularOrMissingDestination(destPath); err != nil {
-		return err
-	}
-	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("ensure subtitle dir: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, ".telecine-sub-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp subtitle file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp subtitle file: %w", err)
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp subtitle file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp subtitle file: %w", err)
-	}
-	if err := ensureRegularOrMissingDestination(destPath); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		return fmt.Errorf("rename subtitle into place: %w", err)
-	}
-	cleanup = false
-	return nil
-}
-
-// DeleteSidecarSafely deletes subPath only if it is an adjacent, non-symlink sidecar file
-// belonging to videoPath inside videoPath's resolved directory.
-func DeleteSidecarSafely(videoPath, subPath string) error {
+// checkSidecarDeletion returns nil only when subPath is an adjacent,
+// non-symlink sidecar file belonging to videoPath inside videoPath's
+// resolved directory, which a delete may remove.
+func checkSidecarDeletion(videoPath, subPath string) error {
 	if err := validateSidecarOwnership(videoPath, subPath); err != nil {
 		return err
 	}
@@ -526,13 +482,6 @@ func DeleteSidecarSafely(videoPath, subPath string) error {
 	resolvedSub, err := filepath.EvalSymlinks(cleanSub)
 	if err != nil || filepath.Clean(filepath.Dir(resolvedSub)) != filepath.Clean(resolvedVideoDir) {
 		return ErrInvalidSubtitlePath
-	}
-
-	if err := os.Remove(cleanSub); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ErrNotFound
-		}
-		return fmt.Errorf("remove subtitle %q: %w", cleanSub, err)
 	}
 	return nil
 }
