@@ -1382,3 +1382,43 @@ func TestStartupFinishesAHeldLegacyMoveWhoseSourceNameWasReused(t *testing.T) {
 		t.Fatalf("file at the reused name = %q, %v", got, err)
 	}
 }
+
+// A stage publication that stopped after renaming the new subtitle into place
+// but before its journal commit is settled before startup reads the files, so
+// the rename's rollback cannot undo an installation the cleanup counted on.
+func TestStartupSettlesAnInterruptedStagePublicationBeforeConvertingItsCleanup(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	current := filepath.Join(e.dir, season+"Severance - S01E01.de.srt")
+	aside := e.write(season+"Severance - S01E01.de.srt"+BackupFileSuffix, "alt")
+	staged := e.write(season+"Severance - S01E01.de.srt.telecine.sidecar-stage", "neu")
+	a := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, aside, current, *e.identity(aside))
+	a.KeepIdentity = e.identity(staged)
+	a.IsSidecar, a.SidecarStagePath, a.BoundVideo = true, staged, bound
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Media{Type: fsjournal.MediaSeries, ID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.tv)).Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Rename(staged, current)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+
+	e.finished(e.startup(""), key, []string{aside, staged}, video)
+	if got, err := os.ReadFile(current); err != nil || string(got) != "neu" {
+		t.Fatalf("subtitle = %q, %v; want the staged one installed", got, err)
+	}
+}

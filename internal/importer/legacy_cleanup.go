@@ -107,7 +107,9 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 			keep("pending cleanup of unknown kind " + kinds)
 			continue
 		}
-		if why, err := plan.publishVerifiedStages(ctx, j, media, actions); err != nil {
+		settled, why, err := plan.publishVerifiedStages(ctx, j, media, actions)
+		report.Problems = append(report.Problems, settled.Problems...)
+		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", row.Key, err)
 		} else if why != "" {
 			keep("pending cleanup kept: " + why)
@@ -441,10 +443,21 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 // new one: when the video the replacement was recorded for still verifies,
 // the backup and the stage hold the recorded old and new content, and
 // nothing is at the subtitle's path, the stage is renamed there in a file
-// journal group. Anything else is left for ops to keep and report.
-func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Journal, media fsjournal.Media, actions []pendingCleanupAction) (string, error) {
-	if media.Type != fsjournal.MediaSeries {
-		return "", nil
+// journal group. Anything else is left for ops to keep and report. The
+// series' unfinished groups are settled first, so a publication that stopped
+// before its commit is rolled back before its files are read.
+func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Journal, media fsjournal.Media, actions []pendingCleanupAction) (fsjournal.Report, string, error) {
+	if media.Type != fsjournal.MediaSeries || !slices.ContainsFunc(actions, func(a pendingCleanupAction) bool { return a.SidecarStagePath != "" }) {
+		return fsjournal.Report{}, "", nil
+	}
+	lock, err := fsjournal.LockMedia(ctx, p.imp.store, media)
+	if err != nil {
+		return fsjournal.Report{}, "", err
+	}
+	defer lock.Unlock()
+	settled, err := j.Settle(ctx, lock)
+	if err != nil {
+		return settled, fmt.Sprintf("settle unfinished file operations of %s: %v", media, err), nil
 	}
 	var lib *legacyLibrary
 	proofs := make(videoProofs)
@@ -456,7 +469,7 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 		if lib == nil {
 			l, why := p.library(ctx, media)
 			if why != "" {
-				return why, nil
+				return settled, why, nil
 			}
 			lib = &l
 		}
@@ -467,19 +480,14 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 			p.boundVideoChanged(ctx, media, *lib, a.BoundVideo, proofs) != nil {
 			continue
 		}
-		if err := publishStage(ctx, p.imp.store, j, media, stage, dest); err != nil {
-			return fmt.Sprintf("publish the verified new subtitle %q at %q: %v", stage, dest, err), nil
+		if err := publishStage(ctx, j, lock, stage, dest); err != nil {
+			return settled, fmt.Sprintf("publish the verified new subtitle %q at %q: %v", stage, dest, err), nil
 		}
 	}
-	return "", nil
+	return settled, "", nil
 }
 
-func publishStage(ctx context.Context, st *store.Store, j *fsjournal.Journal, media fsjournal.Media, stage, dest string) (err error) {
-	lock, err := fsjournal.LockMedia(ctx, st, media)
-	if err != nil {
-		return err
-	}
-	defer lock.Unlock()
+func publishStage(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, stage, dest string) (err error) {
 	g, err := j.Begin(ctx, lock, 0)
 	if err != nil {
 		return err
