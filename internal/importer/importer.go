@@ -1598,6 +1598,15 @@ func (imp *Importer) reconcileInterruptedBackupMatches(
 	}
 
 	trackedPending := hasPendingReplacedActionForPath(pendingActions, cand.path)
+	if !trackedPending {
+		// A backup the journal refused to retire is kept for the user; its
+		// row ID proves nothing about whether it may go.
+		kept, err := imp.store.ReadQueries().CountRefusedRemovalsOfPath(ctx, filepath.Clean(cand.path))
+		if err != nil {
+			return "", fmt.Errorf("look up journal refusals of recovery backup %q: %w", cand.path, err)
+		}
+		trackedPending = kept > 0
+	}
 
 	renameFn := imp.cfg.TransferHooks.renameFn()
 	destInfo, derr := os.Lstat(destPath)

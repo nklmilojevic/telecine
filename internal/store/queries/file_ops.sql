@@ -56,3 +56,8 @@ WHERE f.media_type = sqlc.arg(media_type) AND f.media_id = sqlc.arg(media_id)
     WHERE p.group_id = f.group_id AND p.kind = 'place' AND p.status = 'aborted'
   )
 ORDER BY f.id;
+
+-- name: CountRefusedRemovalsOfPath :one
+-- Retirements and removals of the file at src that the journal did not do.
+SELECT COUNT(*) FROM file_ops
+WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';

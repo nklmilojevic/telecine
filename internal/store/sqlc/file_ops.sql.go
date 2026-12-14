@@ -58,6 +58,19 @@ func (q *Queries) CountOpenFileOpsForMedia(ctx context.Context, arg CountOpenFil
 	return count, err
 }
 
+const countRefusedRemovalsOfPath = `-- name: CountRefusedRemovalsOfPath :one
+SELECT COUNT(*) FROM file_ops
+WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted'
+`
+
+// Retirements and removals of the file at src that the journal did not do.
+func (q *Queries) CountRefusedRemovalsOfPath(ctx context.Context, src string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRefusedRemovalsOfPath, src)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const insertFileOp = `-- name: InsertFileOp :one
 INSERT INTO file_ops (
     group_id, seq, job_id, media_type, media_id, kind, place_mode,

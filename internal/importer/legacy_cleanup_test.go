@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"os"
 	"path/filepath"
 	"slices"
@@ -738,4 +739,52 @@ func TestStartupRecyclesThroughASymlinkedDirectoryInsideTheBin(t *testing.T) {
 	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
 	e.finished(e.startup(e.bin), key, []string{old}, keeper)
 	recycledAs(t, filepath.Join(e.bin, "elsewhere", "Arrival (2016) SD.mkv"), "old release")
+}
+
+// A same-path upgrade's backup that recovery kept because its keeper changed
+// after adoption is not an untracked leftover: a rescan must not dispose of
+// it on row IDs alone.
+func TestARescanKeepsALegacyBackupRecoveryKeptAfterAdoption(t *testing.T) {
+	e := newLegacyEnv(t)
+	other := e.write("movies/Arrival (2016)/Arrival (2016) Extra.mkv", "extra")
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	e.catalog(other)
+	e.catalog(keeper)
+	backup := backupPathForDestRow(keeper, 1)
+	if err := os.WriteFile(backup, []byte("old release"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, backup, keeper))
+	// Startup stops once the cleanup is adopted, and the keeper is replaced
+	// before it runs again.
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}})
+	if _, err := imp.convertLegacyMovieCleanup(e.ctx, []string{e.movies}, nil, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(keeper); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keeper, []byte("a different file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.startup(""); len(r.Problems) == 0 {
+		t.Fatal("recovery retired a backup whose keeper changed")
+	}
+	if !exists(t, backup) {
+		t.Fatal("recovery did not keep the backup")
+	}
+	rescan := New(e.st, stubProber{}, nil, Config{RootFolders: []string{e.movies}})
+	if _, err := rescan.RescanMovie(e.ctx, 1); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	if !exists(t, backup) {
+		t.Fatal("the rescan disposed of the backup recovery kept")
+	}
+}
+
+type stubProber struct{}
+
+func (stubProber) Probe(context.Context, string) (*domain.MediaInfo, error) {
+	return &domain.MediaInfo{}, nil
 }
