@@ -47,6 +47,20 @@ func (e *legacyEnv) saveMove(rec legacyMovieMove) {
 	}
 }
 
+// setAside moves the folder at path out of the library. Unlike deleting
+// it, this keeps its inode in use, so a folder written at path afterwards
+// is a different directory even on filesystems that reuse inode numbers.
+func (e *legacyEnv) setAside(path string) {
+	e.t.Helper()
+	aside, err := os.MkdirTemp(e.dir, "set-aside-")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.Rename(path, filepath.Join(aside, filepath.Base(path))); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 func (e *legacyEnv) dirID(path string) (uint64, uint64) {
 	e.t.Helper()
 	info, err := os.Lstat(path)
@@ -294,9 +308,7 @@ func TestStartupReportsAnOccupiedOriginalBlockingALegacyDirectUndo(t *testing.T)
 func TestStartupKeepsTheStagedSourceWhenACommittedDestinationIsNotTheRecordedOne(t *testing.T) {
 	e := newLegacyEnv(t)
 	_, staging, _, dest := e.crossDeviceMove(true)
-	if err := os.RemoveAll(dest); err != nil {
-		t.Fatal(err)
-	}
+	e.setAside(dest)
 	e.write("tv/Arrival (2016)/Arrival.mkv", "video")
 
 	if r := e.startup(""); len(r.Problems) == 0 {
@@ -308,9 +320,7 @@ func TestStartupKeepsTheStagedSourceWhenACommittedDestinationIsNotTheRecordedOne
 func TestStartupKeepsAStagedFolderThatIsNotTheRecordedOne(t *testing.T) {
 	e := newLegacyEnv(t)
 	_, staging, _, _ := e.crossDeviceMove(true)
-	if err := os.RemoveAll(staging); err != nil {
-		t.Fatal(err)
-	}
+	e.setAside(staging)
 	e.write("movies/.telecine-moving-1/Arrival.mkv", "video")
 
 	if r := e.startup(""); len(r.Problems) == 0 {
@@ -322,9 +332,7 @@ func TestStartupKeepsAStagedFolderThatIsNotTheRecordedOne(t *testing.T) {
 func TestStartupKeepsCopiesWhenTheRestoredFolderIsNotTheRecordedOne(t *testing.T) {
 	e := newLegacyEnv(t)
 	orig, staging, destStaging, _ := e.crossDeviceMove(false)
-	if err := os.RemoveAll(staging); err != nil {
-		t.Fatal(err)
-	}
+	e.setAside(staging)
 	e.write("movies/Arrival (2016)/Arrival.mkv", "video")
 
 	if r := e.startup(""); len(r.Problems) == 0 {
