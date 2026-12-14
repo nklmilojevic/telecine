@@ -543,3 +543,53 @@ func TestRecoveryRefusesARecordedRootThatNowResolvesElsewhere(t *testing.T) {
 	}
 	assertContent(t, twin, "old")
 }
+
+func TestRecoveryReplaysOtherGroupsWhenOnesRecordedRootResolvesElsewhere(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	e.write("real/M/old.mkv", "old")
+	e.write("real/M/new.mkv", "new")
+	e.write("other/M/old.mkv", "old")
+	e.write("other/M/new.mkv", "new")
+	otherOld := e.write("library/N/old.mkv", "old")
+	e.write("library/N/new.mkv", "new")
+	link := e.path("link")
+	if err := os.Symlink(e.path("real"), link); err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(link, e.path("library")))
+	g := beginWith(e, j)
+	g.Retire(filepath.Join(link, "M/old.mkv"), filepath.Join(link, "M/new.mkv"))
+	e.applyAndCommit(g)
+	other, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Movie(movieID+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := j.Begin(ctx, other, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2.Retire(otherOld, e.path("library/N/new.mkv"))
+	e.applyAndCommit(g2)
+	// The process stops before either retirement is finished, and the first
+	// group's root is then pointed at another directory.
+	e.lock.Unlock()
+	other.Unlock()
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(e.path("other"), link); err != nil {
+		t.Fatal(err)
+	}
+	report, err := fsjournal.Recover(ctx, e.st, []string{link, e.path("library")})
+	if !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("recover = %v, want the moved root's group pending", err)
+	}
+	if len(report.Problems) != 1 || !report.Problems[0].Retry || !strings.Contains(report.Problems[0].Reason, strconv.Quote(link)) {
+		t.Fatalf("problems = %+v, want one retry naming %q", report.Problems, link)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "retire:applied retire:done" && got != "retire:done retire:applied" {
+		t.Fatalf("ops = %s, want only the moved root's retirement pending", got)
+	}
+	assertMissing(t, otherOld)
+}
