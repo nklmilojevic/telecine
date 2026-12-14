@@ -7,13 +7,34 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+// ErrSymlinkInPath means a directory on the way to a path is a symbolic
+// link. The journal never acts through one.
+var ErrSymlinkInPath = errors.New("path crosses a symbolic link")
 
 // FS is the set of filesystem calls the journal makes. Production uses OS;
 // crash tests use a faulting implementation that loses unsynced state.
 type FS interface {
+	// OpenDir opens the directory rel below the absolute root, walking root
+	// and rel one component at a time without following symbolic links. A
+	// symlinked component, of root or of rel, fails with ErrSymlinkInPath.
+	// rel "." opens root itself.
+	OpenDir(root, rel string) (Dir, error)
+	// SysID returns a stable "device:inode" identity for info, or "" if unknown.
+	SysID(info fs.FileInfo) string
+}
+
+// Dir is an open directory. Every name is a single entry of it, and no call
+// follows a symbolic link in that entry.
+type Dir interface {
+	// Name returns the path the directory was opened at.
+	Name() string
+	// Lstat describes the entry; "." describes the directory itself.
 	Lstat(name string) (fs.FileInfo, error)
 	// Open opens a regular file for reading. It does not follow a final
 	// symlink, requests a nonblocking open, and fails on anything that is
@@ -22,23 +43,35 @@ type FS interface {
 	// CreateExcl creates a new file for writing and fails if name exists.
 	CreateExcl(name string, perm fs.FileMode) (File, error)
 	Mkdir(name string, perm fs.FileMode) error
-	// Link fails if newname exists.
-	Link(oldname, newname string) error
-	// RenameNoReplace fails with fs.ErrExist if newpath exists. It returns
-	// errors.ErrUnsupported when the filesystem cannot rename without replacing.
-	RenameNoReplace(oldpath, newpath string) error
+	OpenDir(name string) (Dir, error)
+	ReadDir() ([]fs.DirEntry, error)
+	// Link fails if newName exists in newDir.
+	Link(oldName string, newDir Dir, newName string) error
+	// RenameNoReplace fails with fs.ErrExist if newName exists in newDir. It
+	// returns errors.ErrUnsupported when the filesystem cannot rename
+	// without replacing.
+	RenameNoReplace(oldName string, newDir Dir, newName string) error
+	// Rename replaces newName. The journal uses it only for a case-only
+	// rename, where both names are the same entry.
+	Rename(oldName string, newDir Dir, newName string) error
+	// Remove removes a file or an empty directory.
 	Remove(name string) error
-	ReadDir(name string) ([]fs.DirEntry, error)
-	SyncDir(name string) error
-	// SysID returns a stable "device:inode" identity for info, or "" if unknown.
-	SysID(info fs.FileInfo) string
+	// RemoveDir removes an empty directory; it never removes anything else.
+	RemoveDir(name string) error
+	Sync() error
+	Close() error
 }
 
 // File is an open file handle.
 type File interface {
 	io.Reader
+	io.ReaderAt
 	io.Writer
 	Stat() (fs.FileInfo, error)
+	Chmod(mode fs.FileMode) error
+	// SetModTime sets the modification time: to the nanosecond on Linux, to
+	// the microsecond on macOS.
+	SetModTime(mtime time.Time) error
 	Sync() error
 	Close() error
 }
@@ -48,60 +81,19 @@ type OS struct{}
 
 var _ FS = OS{}
 
-func (OS) Lstat(name string) (fs.FileInfo, error) { return os.Lstat(name) }
-
-func (OS) Open(name string) (File, error) {
-	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, &fs.PathError{Op: "open", Path: name, Err: fmt.Errorf("not a regular file (mode %s)", info.Mode())}
-	}
-	return f, nil
-}
-
-func (OS) CreateExcl(name string, perm fs.FileMode) (File, error) {
-	return os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
-}
-
-func (OS) Mkdir(name string, perm fs.FileMode) error { return os.Mkdir(name, perm) }
-
-func (OS) Link(oldname, newname string) error { return os.Link(oldname, newname) }
-
-func (OS) RenameNoReplace(oldpath, newpath string) error {
-	err := renameNoReplace(oldpath, newpath)
-	if err == nil || errors.Is(err, errors.ErrUnsupported) {
-		return err
-	}
-	return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}
-}
-
-func (OS) Remove(name string) error { return os.Remove(name) }
-
-func (OS) ReadDir(name string) ([]fs.DirEntry, error) { return os.ReadDir(name) }
-
-func (OS) SyncDir(name string) error {
-	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY, 0)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	return f.Sync()
-}
-
 func (OS) SysID(info fs.FileInfo) string {
 	if info == nil {
 		return ""
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-		return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	switch st := info.Sys().(type) {
+	case *syscall.Stat_t:
+		if st != nil {
+			return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+		}
+	case *unix.Stat_t:
+		if st != nil {
+			return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+		}
 	}
 	return ""
 }

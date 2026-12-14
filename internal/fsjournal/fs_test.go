@@ -61,8 +61,8 @@ func lstat(t *testing.T, path string) fs.FileInfo {
 
 func TestIdentityMatchesOnlyTheCapturedFile(t *testing.T) {
 	ctx := context.Background()
-	osfs := fsjournal.OS{}
 	root := tempRoot(t)
+	osfs := fsjournal.Rooted(fsjournal.OS{}, root)
 	a := filepath.Join(root, "a.mkv")
 	writeOS(t, a, "content")
 	id, _, err := fsjournal.CaptureIdentity(ctx, osfs, a)
@@ -135,8 +135,8 @@ func TestIdentityMatchesOnlyTheCapturedFile(t *testing.T) {
 
 func TestCopyAtomicPublishesWithoutReplacing(t *testing.T) {
 	ctx := context.Background()
-	osfs := fsjournal.OS{}
 	root := tempRoot(t)
+	osfs := fsjournal.Rooted(fsjournal.OS{}, root)
 	src := filepath.Join(root, "src.mkv")
 	writeOS(t, src, "release")
 	want, _, err := fsjournal.CaptureIdentity(ctx, osfs, src)
@@ -184,7 +184,7 @@ func TestRealRenameNoReplaceRefusesExistingTarget(t *testing.T) {
 	a, b, c := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "c")
 	writeOS(t, a, "a")
 	writeOS(t, b, "b")
-	err := (fsjournal.OS{}).RenameNoReplace(a, c)
+	err := fsjournal.Rooted(fsjournal.OS{}, root).RenameNoReplace(a, c)
 	if errors.Is(err, errors.ErrUnsupported) {
 		t.Skip("this filesystem has no no-replace rename; the link fallback covers it")
 	}
@@ -194,7 +194,7 @@ func TestRealRenameNoReplaceRefusesExistingTarget(t *testing.T) {
 	if readOS(t, c) != "a" {
 		t.Fatal("rename lost content")
 	}
-	if err := (fsjournal.OS{}).RenameNoReplace(c, b); !errors.Is(err, fs.ErrExist) {
+	if err := fsjournal.Rooted(fsjournal.OS{}, root).RenameNoReplace(c, b); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("rename = %v, want fs.ErrExist", err)
 	}
 	if readOS(t, c) != "a" || readOS(t, b) != "b" {
@@ -267,7 +267,7 @@ func TestJournalNamesStayWithinTheNameLimit(t *testing.T) {
 
 // hookFS wraps an FS so a test can intercept single calls.
 type hookFS struct {
-	fsjournal.FS
+	fsjournal.PathFS
 	syncDir         func(name string) error
 	renameNoReplace func(oldpath, newpath string) error
 	open            func(name string) (fsjournal.File, error)
@@ -279,35 +279,35 @@ func (h *hookFS) CreateExcl(name string, perm fs.FileMode) (fsjournal.File, erro
 	if h.createExcl != nil {
 		return h.createExcl(name, perm)
 	}
-	return h.FS.CreateExcl(name, perm)
+	return h.PathFS.CreateExcl(name, perm)
 }
 
 func (h *hookFS) Mkdir(name string, perm fs.FileMode) error {
 	if h.mkdir != nil {
 		return h.mkdir(name, perm)
 	}
-	return h.FS.Mkdir(name, perm)
+	return h.PathFS.Mkdir(name, perm)
 }
 
 func (h *hookFS) SyncDir(name string) error {
 	if h.syncDir != nil {
 		return h.syncDir(name)
 	}
-	return h.FS.SyncDir(name)
+	return h.PathFS.SyncDir(name)
 }
 
 func (h *hookFS) RenameNoReplace(oldpath, newpath string) error {
 	if h.renameNoReplace != nil {
 		return h.renameNoReplace(oldpath, newpath)
 	}
-	return h.FS.RenameNoReplace(oldpath, newpath)
+	return h.PathFS.RenameNoReplace(oldpath, newpath)
 }
 
 func (h *hookFS) Open(name string) (fsjournal.File, error) {
 	if h.open != nil {
 		return h.open(name)
 	}
-	return h.FS.Open(name)
+	return h.PathFS.Open(name)
 }
 
 func TestFallbackRenameKeepsTheFileWhenOnlyTheSourceDirectoryIsSynced(t *testing.T) {
@@ -335,11 +335,11 @@ func TestCopyLeavesAnUnownedEntryAtItsTempPathAlone(t *testing.T) {
 	writeOS(t, src, "release")
 	tmp := fsjournal.TempPathFor(dst)
 	writeOS(t, tmp, "not ours")
-	want, _, err := fsjournal.CaptureIdentity(ctx, fsjournal.OS{}, src)
+	want, _, err := fsjournal.CaptureIdentity(ctx, fsjournal.Rooted(fsjournal.OS{}, root), src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fsjournal.CopyAtomic(ctx, fsjournal.OS{}, src, dst, want, nil); err == nil {
+	if _, err := fsjournal.CopyAtomic(ctx, fsjournal.Rooted(fsjournal.OS{}, root), src, dst, want, nil); err == nil {
 		t.Fatal("copy over an occupied temp path succeeded")
 	}
 	if readOS(t, tmp) != "not ours" {
@@ -351,7 +351,7 @@ func TestMkdirRetrySyncsDirectoriesAFailedAttemptCreated(t *testing.T) {
 	ffs := faultfs.New()
 	ffs.WriteFile("/lib/.keep", nil)
 	failed := false
-	h := &hookFS{FS: ffs, syncDir: func(name string) error {
+	h := &hookFS{PathFS: ffs, syncDir: func(name string) error {
 		if name == "/lib" && !failed {
 			failed = true
 			return errors.New("injected sync failure")
@@ -374,7 +374,7 @@ func TestCopyRefusesAPublishedEntryThatIsNotItsCopy(t *testing.T) {
 	ctx := context.Background()
 	ffs := faultfs.New()
 	ffs.WriteFile("/d/src", []byte("release"))
-	h := &hookFS{FS: ffs, renameNoReplace: func(oldpath, newpath string) error {
+	h := &hookFS{PathFS: ffs, renameNoReplace: func(oldpath, newpath string) error {
 		if err := ffs.RenameNoReplace(oldpath, newpath); err != nil {
 			return err
 		}
@@ -422,7 +422,7 @@ func TestCopyStopsReadingAtTheRecordedSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	var read int64
-	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
+	h := &hookFS{PathFS: ffs, open: func(name string) (fsjournal.File, error) {
 		f, err := ffs.Open(name)
 		return countingFile{File: f, read: &read}, err
 	}}
@@ -439,7 +439,7 @@ func TestCopyStopsReadingAtTheRecordedSize(t *testing.T) {
 
 // writeVia creates path through ordinary FS calls, so faultfs tracks it as
 // any other pending change.
-func writeVia(fsys fsjournal.FS, path, content string) error {
+func writeVia(fsys fsjournal.PathFS, path, content string) error {
 	f, err := fsys.CreateExcl(path, 0o644)
 	if err != nil {
 		return err
@@ -465,7 +465,7 @@ func TestOpenRefusesFIFOsAndSymlinksWithoutBlocking(t *testing.T) {
 	for _, p := range []string{fifo, link} {
 		done := make(chan error, 1)
 		go func() {
-			f, err := (fsjournal.OS{}).Open(p)
+			f, err := fsjournal.Rooted(fsjournal.OS{}, root).Open(p)
 			if err == nil {
 				_ = f.Close()
 			}
@@ -526,10 +526,11 @@ func TestOSSyncDirRefusesAFile(t *testing.T) {
 	root := tempRoot(t)
 	file := filepath.Join(root, "f")
 	writeOS(t, file, "x")
-	if err := (fsjournal.OS{}).SyncDir(file); err == nil {
+	osfs := fsjournal.Rooted(fsjournal.OS{}, root)
+	if err := osfs.SyncDir(file); err == nil {
 		t.Fatal("SyncDir accepted a regular file")
 	}
-	if err := (fsjournal.OS{}).SyncDir(root); err != nil {
+	if err := osfs.SyncDir(root); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -537,7 +538,7 @@ func TestOSSyncDirRefusesAFile(t *testing.T) {
 func TestMkdirAllSyncedRefusesAFileCreatedInItsPlace(t *testing.T) {
 	ffs := faultfs.New()
 	ffs.WriteFile("/lib/.keep", nil)
-	h := &hookFS{FS: ffs, mkdir: func(name string, perm fs.FileMode) error {
+	h := &hookFS{PathFS: ffs, mkdir: func(name string, perm fs.FileMode) error {
 		if err := writeVia(ffs, name, "not a directory"); err != nil {
 			return err
 		}
@@ -575,7 +576,7 @@ func TestCopyReportsAFailedTrailingReadAsSuch(t *testing.T) {
 		t.Fatal(err)
 	}
 	boom := errors.New("injected read failure")
-	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
+	h := &hookFS{PathFS: ffs, open: func(name string) (fsjournal.File, error) {
 		f, err := ffs.Open(name)
 		return &failingProbe{File: f, left: want.Size, err: boom}, err
 	}}
@@ -590,7 +591,8 @@ func TestCopyRefusesAStagedTempRewrittenInPlace(t *testing.T) {
 	root := tempRoot(t)
 	src, dst := filepath.Join(root, "src"), filepath.Join(root, "dst")
 	writeOS(t, src, "release")
-	want, _, err := fsjournal.CaptureIdentity(ctx, fsjournal.OS{}, src)
+	osfs := fsjournal.Rooted(fsjournal.OS{}, root)
+	want, _, err := fsjournal.CaptureIdentity(ctx, osfs, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,7 +612,7 @@ func TestCopyRefusesAStagedTempRewrittenInPlace(t *testing.T) {
 		rewritten = true
 		return nil
 	}
-	if _, err := fsjournal.CopyAtomic(ctx, fsjournal.OS{}, src, dst, want, rewrite); err == nil {
+	if _, err := fsjournal.CopyAtomic(ctx, osfs, src, dst, want, rewrite); err == nil {
 		t.Fatal("published a staged temp whose bytes were rewritten")
 	}
 	if !rewritten {
@@ -621,27 +623,28 @@ func TestCopyRefusesAStagedTempRewrittenInPlace(t *testing.T) {
 	}
 }
 
-func TestMkdirAllSyncedFollowsASymlinkedAncestor(t *testing.T) {
-	root := tempRoot(t)
-	real := filepath.Join(root, "real")
+func TestMkdirAllSyncedFollowsASymlinkedAncestorOfItsRoot(t *testing.T) {
+	base := tempRoot(t)
+	real := filepath.Join(base, "real")
 	if err := os.Mkdir(real, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(real, filepath.Join(root, "link")); err != nil {
+	if err := os.Symlink(real, filepath.Join(base, "link")); err != nil {
 		t.Fatal(err)
 	}
-	if err := fsjournal.MkdirAllSynced(fsjournal.OS{}, filepath.Join(root, "link", "Movie", "Extras")); err != nil {
-		t.Fatalf("mkdir under a symlinked ancestor = %v", err)
+	root := filepath.Join(base, "link")
+	if err := fsjournal.MkdirAllSyncedBelow(fsjournal.Rooted(fsjournal.OS{}, root), root, filepath.Join(root, "Movie", "Extras")); err != nil {
+		t.Fatalf("mkdir under a symlinked root = %v", err)
 	}
 	if info, err := os.Stat(filepath.Join(real, "Movie", "Extras")); err != nil || !info.IsDir() {
 		t.Fatalf("directory not created in the symlink target: %v", err)
 	}
-	file := filepath.Join(root, "file")
+	file := filepath.Join(real, "file")
 	writeOS(t, file, "x")
-	if err := os.Symlink(file, filepath.Join(root, "filelink")); err != nil {
+	if err := os.Symlink(file, filepath.Join(real, "filelink")); err != nil {
 		t.Fatal(err)
 	}
-	if err := fsjournal.MkdirAllSynced(fsjournal.OS{}, filepath.Join(root, "filelink", "sub")); err == nil {
+	if err := fsjournal.MkdirAllSyncedBelow(fsjournal.Rooted(fsjournal.OS{}, root), root, filepath.Join(root, "filelink", "sub")); err == nil {
 		t.Fatal("created a directory under a symlink to a file")
 	}
 }
@@ -666,7 +669,7 @@ func TestIdentityReportsAReadErrorAfterTheLastByte(t *testing.T) {
 	ffs := faultfs.New()
 	ffs.WriteFile("/d/f", []byte("release"))
 	eio := errors.New("input/output error")
-	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
+	h := &hookFS{PathFS: ffs, open: func(name string) (fsjournal.File, error) {
 		f, err := ffs.Open(name)
 		if err != nil {
 			return nil, err
@@ -699,7 +702,7 @@ func TestIdentityReportsAReadErrorReturnedWithTheLastBytes(t *testing.T) {
 	ffs := faultfs.New()
 	ffs.WriteFile("/d/f", []byte("release"))
 	eio := errors.New("input/output error")
-	h := &hookFS{FS: ffs, open: func(name string) (fsjournal.File, error) {
+	h := &hookFS{PathFS: ffs, open: func(name string) (fsjournal.File, error) {
 		f, err := ffs.Open(name)
 		if err != nil {
 			return nil, err
@@ -730,7 +733,7 @@ func TestCopyIsNotPublishedAfterCancellationDuringItsSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &hookFS{FS: ffs, createExcl: func(name string, perm fs.FileMode) (fsjournal.File, error) {
+	h := &hookFS{PathFS: ffs, createExcl: func(name string, perm fs.FileMode) (fsjournal.File, error) {
 		f, err := ffs.CreateExcl(name, perm)
 		if err != nil {
 			return nil, err
@@ -789,10 +792,40 @@ func TestMkdirAllSyncedPassesAnUnreadableExistingAncestor(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(srv, 0o750) })
-	if err := fsjournal.MkdirAllSynced(fsjournal.OS{}, filepath.Join(lib, "Movie", "Extras")); err != nil {
+	if err := fsjournal.MkdirAllSyncedBelow(fsjournal.Rooted(fsjournal.OS{}, lib), lib, filepath.Join(lib, "Movie", "Extras")); err != nil {
 		t.Fatalf("mkdir below an unreadable ancestor = %v", err)
 	}
 	if info, err := os.Stat(filepath.Join(lib, "Movie", "Extras")); err != nil || !info.IsDir() {
 		t.Fatalf("directory not created: %v", err)
+	}
+}
+
+func TestRemoveDirNeverRemovesAFile(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "now-a-file")
+	writeOS(t, file, "data")
+	empty := filepath.Join(root, "empty")
+	if err := os.Mkdir(empty, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, fsys := range []fsjournal.PathFS{fsjournal.Rooted(fsjournal.OS{}, root), func() fsjournal.PathFS {
+		f := faultfs.New()
+		f.WriteFile(file, []byte("data"))
+		f.WriteFile(empty+"/.keep", nil)
+		_ = f.Remove(empty + "/.keep")
+		return f
+	}()} {
+		if err := fsys.RemoveDir(file); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("%T: RemoveDir of a file = %v, want ENOTDIR", fsys, err)
+		}
+		if _, err := fsys.Lstat(file); err != nil {
+			t.Fatalf("%T: the file: %v", fsys, err)
+		}
+		if err := fsys.RemoveDir(empty); err != nil {
+			t.Fatalf("%T: RemoveDir of an empty directory: %v", fsys, err)
+		}
 	}
 }

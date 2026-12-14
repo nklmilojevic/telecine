@@ -19,7 +19,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-var roots = []string{"/library", "/library2", "/downloads"}
+var roots = []string{"/library", "/library2", "/downloads", "/recycle"}
 
 // staleTemp is an unowned temp file every scenario starts with, so the
 // recovery sweep always has something to remove and to crash on.
@@ -44,6 +44,11 @@ type scenario struct {
 	// movedDir names a directory and where the group moves it; the same
 	// directory inode must end up at exactly one of the two.
 	movedDir [2]string
+	// absent lists paths that must not exist once finished.
+	absent []string
+	// oldDirs and newDirs are the directories before the group and after a
+	// fault-free run; recovery must leave exactly one of them.
+	oldDirs, newDirs map[string]bool
 }
 
 func scenarios() []scenario {
@@ -98,7 +103,64 @@ func scenarios() []scenario {
 			final: map[string]string{renamed: "release"},
 		}
 	}
+	const (
+		extra    = "/library/Movie (2020)/Extras/clip.mkv"
+		moved    = "/library2/Movie (2020)"
+		recycled = "/recycle/Movie (2020)"
+	)
+	recycleUpgrade := func(name string, mounts []string, retired string) scenario {
+		return scenario{
+			name:   name,
+			mounts: mounts,
+			files:  map[string]string{dl: "better release", retired: "old release"},
+			before: []catalogEntry{{retired, "old release"}},
+			build: func(g *fsjournal.Group) {
+				g.Place(dl, lib, fsjournal.PlaceLink)
+				g.Retire(retired, lib, fsjournal.RecycleTo("/recycle"))
+			},
+			after: []catalogEntry{{lib, "better release"}},
+			final: map[string]string{
+				dl: "better release", lib: "better release",
+				recycled + "/" + filepath.Base(retired): "old release",
+			},
+		}
+	}
 	return []scenario{
+		recycleUpgrade("retire_into_recycle_bin", nil, oldLib),
+		recycleUpgrade("retire_at_the_same_path_into_recycle_bin_across_devices", []string{"/recycle"}, lib),
+		{
+			name:   "remove_into_recycle_bin_across_devices",
+			mounts: []string{"/recycle"},
+			files:  map[string]string{lib: "release", "/library/Movie (2020)/keep.nfo": "nfo"},
+			before: []catalogEntry{{lib, "release"}},
+			build: func(g *fsjournal.Group) {
+				g.Remove(lib, fsjournal.RecycleTo("/recycle"))
+			},
+			final: map[string]string{"/library/Movie (2020)/keep.nfo": "nfo", recycled + "/Movie (2020).mkv": "release"},
+		},
+		{
+			name:   "move_tree_across_devices",
+			mounts: []string{"/library2"},
+			files:  map[string]string{lib: "release", extra: "clip"},
+			before: []catalogEntry{{lib, "release"}},
+			build: func(g *fsjournal.Group) {
+				g.MakeDir(moved)
+				g.MakeDir(moved + "/Extras")
+				for _, f := range []string{lib, extra} {
+					to := moved + strings.TrimPrefix(f, "/library/Movie (2020)")
+					g.Place(f, to, fsjournal.PlaceCopy|fsjournal.PreserveMeta)
+					g.RemoveSource(f, to)
+				}
+				g.RemoveDir("/library/Movie (2020)/Extras")
+				g.RemoveDir("/library/Movie (2020)")
+			},
+			after: []catalogEntry{{moved + "/Movie (2020).mkv", "release"}},
+			final: map[string]string{
+				moved + "/Movie (2020).mkv": "release",
+				moved + "/Extras/clip.mkv":  "clip",
+			},
+			absent: []string{"/library/Movie (2020)"},
+		},
 		{
 			name:   "place_copy_across_devices_then_remove_source",
 			mounts: []string{"/downloads"},
@@ -285,7 +347,7 @@ func (e *env) run() error {
 	var runErr error
 	e.abortable(func(ctx context.Context) {
 		runErr = func() error {
-			j := fsjournal.New(st, e.ffs)
+			j := fsjournal.New(st, e.ffs, fsjournal.WithRoots(roots...))
 			lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(movieID))
 			if err != nil {
 				return fmt.Errorf("lock: %w", err)
@@ -325,7 +387,7 @@ func (e *env) run() error {
 func (e *env) recover() (report fsjournal.Report, err error) {
 	st := e.st
 	e.abortable(func(ctx context.Context) {
-		report, err = fsjournal.New(st, e.ffs).Recover(ctx, roots)
+		report, err = fsjournal.New(st, e.ffs, fsjournal.WithRoots(roots...)).Recover(ctx)
 	})
 	return report, err
 }
@@ -335,14 +397,14 @@ func (e *env) recover() (report fsjournal.Report, err error) {
 // and its store closed, faultfs drops unsynced state, and the copy opens.
 func (e *env) restart() {
 	e.t.Helper()
-	src := e.st.Path()
-	dst := filepath.Join(e.t.TempDir(), filepath.Base(src))
-	copyFile(e.t, src, dst)
-	if _, err := os.Stat(src + "-wal"); err == nil {
-		copyFile(e.t, src+"-wal", dst+"-wal")
-	} else if !os.IsNotExist(err) {
-		e.t.Fatalf("snapshot %q: %v", src+"-wal", err)
+	if !e.ffs.Crashed() {
+		// Nothing is parked mid-transaction, so the database already holds
+		// exactly what was committed: only the filesystem loses state.
+		e.stop()
+		e.ffs.Crash()
+		return
 	}
+	dst := copyDatabase(e.t, e.st.Path(), e.t.TempDir())
 	e.stop()
 	_ = e.st.Close()
 	e.ffs.Crash()
@@ -356,6 +418,16 @@ func (e *env) committed() bool {
 		}
 	}
 	return false
+}
+
+func dirs(tree map[string]faultfs.Entry) map[string]bool {
+	out := make(map[string]bool)
+	for p, e := range tree {
+		if e.Dir {
+			out[p] = true
+		}
+	}
+	return out
 }
 
 func files(tree map[string]faultfs.Entry) map[string]string {
@@ -373,7 +445,7 @@ func allFileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 	t.Helper()
 	rows, err := st.ReaderDB().QueryContext(context.Background(), `
 		SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path,
-		       src_identity, dst_identity, status, created_at, finished_at
+		       recycle_to, recycle_identity, src_identity, dst_identity, status, created_at, finished_at
 		FROM file_ops ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
@@ -383,7 +455,7 @@ func allFileOps(t *testing.T, st *store.Store) []sqlc.FileOp {
 	for rows.Next() {
 		var r sqlc.FileOp
 		if err := rows.Scan(&r.ID, &r.GroupID, &r.Seq, &r.JobID, &r.MediaType, &r.MediaID, &r.Kind, &r.PlaceMode, &r.Src, &r.Dst,
-			&r.HoldPath, &r.SrcIdentity, &r.DstIdentity, &r.Status, &r.CreatedAt, &r.FinishedAt); err != nil {
+			&r.HoldPath, &r.RecycleTo, &r.RecycleIdentity, &r.SrcIdentity, &r.DstIdentity, &r.Status, &r.CreatedAt, &r.FinishedAt); err != nil {
 			t.Fatal(err)
 		}
 		out = append(out, r)
@@ -422,7 +494,7 @@ func (e *env) checkNoLossIn(when string, tree map[string]faultfs.Entry, ops []sq
 	for _, entry := range tree {
 		have[entry.Content] = true
 	}
-	want := catalogOf(e.sc.after)
+	want := digests(e.sc.final)
 	for _, c := range e.sc.files {
 		if have[sha(c)] {
 			continue
@@ -499,12 +571,15 @@ func (e *env) checkRecovered(when string, report fsjournal.Report, committed boo
 			e.t.Fatalf("%s: I1: catalog row %q does not match disk (%+v)", when, p, entry)
 		}
 	}
-	wantCat, wantFiles := catalogOf(e.sc.before), digests(e.sc.files)
+	wantCat, wantFiles, wantDirs := catalogOf(e.sc.before), digests(e.sc.files), e.sc.oldDirs
 	if committed {
-		wantCat, wantFiles = catalogOf(e.sc.after), digests(e.sc.final)
+		wantCat, wantFiles, wantDirs = catalogOf(e.sc.after), digests(e.sc.final), e.sc.newDirs
 	}
 	if got := files(tree); !maps.Equal(cat, wantCat) || !maps.Equal(got, wantFiles) {
 		e.t.Fatalf("%s: committed=%v but recovery left\ncatalog %v\nfiles %v\nwant %v", when, committed, cat, got, wantFiles)
+	}
+	if got := dirs(tree); !maps.Equal(got, wantDirs) {
+		e.t.Fatalf("%s: committed=%v but recovery left directories\n%v\nwant %v", when, committed, slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(wantDirs)))
 	}
 	e.checkShape(when, tree, committed)
 }
@@ -591,6 +666,42 @@ func (e *env) checkIdempotent(when string) {
 
 // abortAt runs the scenario crashing at step n, restarts, checks I2 on what
 // survived and returns whether the group had committed.
+// saved is the durable state an abort left behind.
+type saved struct {
+	ffs    *faultfs.FS
+	db     string
+	dirIno uint64
+	opIDs  []int64
+}
+
+func copyDatabase(t *testing.T, src, dir string) string {
+	t.Helper()
+	dst := filepath.Join(dir, filepath.Base(src))
+	for _, suffix := range []string{"", "-wal"} {
+		if _, err := os.Stat(src + suffix); err == nil {
+			copyFile(t, src+suffix, dst+suffix)
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("snapshot %q: %v", src+suffix, err)
+		}
+	}
+	return dst
+}
+
+// save records e's state after a restart, so recovery can be replayed from
+// it any number of times without replaying the run that led to it.
+func (e *env) save() saved {
+	e.t.Helper()
+	return saved{ffs: e.ffs.Clone(), db: copyDatabase(e.t, e.st.Path(), e.t.TempDir()), dirIno: e.dirIno, opIDs: slices.Clone(e.opIDs)}
+}
+
+// resume starts from a saved state as a freshly restarted process would.
+func resume(t *testing.T, sc scenario, s saved) *env {
+	t.Helper()
+	e := &env{t: t, sc: sc, ffs: s.ffs.Clone(), st: reopen(t, copyDatabase(t, s.db, t.TempDir())), dirIno: s.dirIno, opIDs: slices.Clone(s.opIDs)}
+	t.Cleanup(e.stop)
+	return e
+}
+
 func abortAt(t *testing.T, sc scenario, n, steps int) (*env, bool) {
 	t.Helper()
 	e := newEnv(t, sc)
@@ -616,6 +727,7 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 			clean := newEnv(t, sc)
+			sc.oldDirs = dirs(clean.ffs.Tree())
 			if err := clean.run(); err != nil {
 				t.Fatalf("fault-free run: %v", err)
 			}
@@ -646,14 +758,22 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 				t.Fatalf("fault-free run catalog = %v", catalog(t, clean.st))
 			}
 			clean.checkShape("fault-free run", tree, true)
+			for _, p := range sc.absent {
+				if _, ok := tree[p]; ok {
+					t.Fatalf("fault-free run left %q", p)
+				}
+			}
+			sc.newDirs = dirs(tree)
 
 			// steps+1 crashes after the last step: only unsynced state is lost.
 			// Each operation abort is paired with every step of its first
 			// recovery; the recovery after a recovery crash runs to the end.
 			for n := 1; n <= steps+1; n++ {
 				t.Run("abort_"+strconv.Itoa(n), func(t *testing.T) {
+					t.Parallel()
 					when := "abort at step " + strconv.Itoa(n)
 					e, committed := abortAt(t, sc, n, steps)
+					post := e.save()
 					report, err := e.recover()
 					if err != nil || e.ffs.Crashed() {
 						t.Fatalf("%s: recovery: %v", when, err)
@@ -664,8 +784,9 @@ func TestEveryAbortPointRecoversToOldOrNewState(t *testing.T) {
 
 					for m := 1; m <= recoverySteps; m++ {
 						t.Run("recovery_abort_"+strconv.Itoa(m), func(t *testing.T) {
+							t.Parallel()
 							when := when + ", recovery abort at step " + strconv.Itoa(m)
-							e, _ := abortAt(t, sc, n, steps)
+							e := resume(t, sc, post)
 							e.ffs.FailAt(m)
 							if _, _ = e.recover(); !e.ffs.Crashed() {
 								t.Fatalf("%s: recovery did not reach the step", when)
@@ -704,7 +825,7 @@ func TestRecoveryKeepsTheOldFileWhenACommittedKeeperWasReplaced(t *testing.T) {
 	e.ffs.WriteFile("/library/M/new.mkv", []byte("new"))
 	e.ffs.Crash()
 	e.lock.Unlock()
-	report, err := e.j.Recover(ctx, nil)
+	report, err := e.j.Recover(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -737,7 +858,7 @@ func TestRecoveryKeepsTheOldFileWhenFlushingTheKeeperFails(t *testing.T) {
 	e.ffs.Crash()
 	e.fs.arm("syncdir", "/library/New")
 	e.lock.Unlock()
-	report, err := e.j.Recover(ctx, nil)
+	report, err := e.j.Recover(ctx)
 	if !errors.Is(err, fsjournal.ErrPending) {
 		t.Fatalf("recover = %v, want ErrPending", err)
 	}

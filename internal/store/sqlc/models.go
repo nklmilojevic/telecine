@@ -117,22 +117,24 @@ type EpisodeImportCommit struct {
 }
 
 type FileOp struct {
-	ID          int64          `json:"id"`
-	GroupID     string         `json:"group_id"`
-	Seq         int64          `json:"seq"`
-	JobID       sql.NullInt64  `json:"job_id"`
-	MediaType   string         `json:"media_type"`
-	MediaID     int64          `json:"media_id"`
-	Kind        string         `json:"kind"`
-	PlaceMode   string         `json:"place_mode"`
-	Src         string         `json:"src"`
-	Dst         string         `json:"dst"`
-	HoldPath    string         `json:"hold_path"`
-	SrcIdentity string         `json:"src_identity"`
-	DstIdentity string         `json:"dst_identity"`
-	Status      string         `json:"status"`
-	CreatedAt   string         `json:"created_at"`
-	FinishedAt  sql.NullString `json:"finished_at"`
+	ID              int64          `json:"id"`
+	GroupID         string         `json:"group_id"`
+	Seq             int64          `json:"seq"`
+	JobID           sql.NullInt64  `json:"job_id"`
+	MediaType       string         `json:"media_type"`
+	MediaID         int64          `json:"media_id"`
+	Kind            string         `json:"kind"`
+	PlaceMode       string         `json:"place_mode"`
+	Src             string         `json:"src"`
+	Dst             string         `json:"dst"`
+	HoldPath        string         `json:"hold_path"`
+	RecycleTo       string         `json:"recycle_to"`
+	RecycleIdentity string         `json:"recycle_identity"`
+	SrcIdentity     string         `json:"src_identity"`
+	DstIdentity     string         `json:"dst_identity"`
+	Status          string         `json:"status"`
+	CreatedAt       string         `json:"created_at"`
+	FinishedAt      sql.NullString `json:"finished_at"`
 }
 
 type History struct {

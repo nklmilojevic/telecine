@@ -5,24 +5,41 @@ import (
 	"io/fs"
 )
 
+// PathFS is the path-based view the journal's steps run on.
+type PathFS = pathFS
+
+// Rooted returns the journal's view of fsys confined to roots.
+func Rooted(fsys FS, roots ...string) PathFS {
+	resolved, _ := resolveRoots(roots)
+	return &rootedFS{fs: fsys, roots: resolved}
+}
+
+func MkdirAllSynced(fsys PathFS, dir string) error { return mkdirAllSynced(fsys, "/", dir) }
+
+func MkdirAllSyncedBelow(fsys PathFS, root, dir string) error { return mkdirAllSynced(fsys, root, dir) }
+
 var (
-	MkdirAllSynced        = mkdirAllSynced
 	RenameNoReplaceOrLink = renameNoReplaceOrLink
-	CopyAtomic            = copyAtomic
-	CaptureIdentity       = captureIdentity
-	TempPathFor           = tempPathFor
-	HoldPathFor           = holdPathFor
-	DecodeIdentity        = decodeIdentity
+
+	CaptureIdentity = captureIdentity
+	TempPathFor     = tempPathFor
+	OpTempPath      = opTempPath
+	HoldPathFor     = holdPathFor
+	DecodeIdentity  = decodeIdentity
 )
 
 func (id Identity) Encode() string { return id.encode() }
 
-func (id Identity) MatchesFile(ctx context.Context, fsys FS, path string, info fs.FileInfo) (bool, error) {
+func (id Identity) MatchesFile(ctx context.Context, fsys PathFS, path string, info fs.FileInfo) (bool, error) {
 	return id.matchesFile(ctx, fsys, path, info)
 }
 
-func (id Identity) SameContent(ctx context.Context, fsys FS, path string, info fs.FileInfo) (bool, error) {
+func (id Identity) SameContent(ctx context.Context, fsys PathFS, path string, info fs.FileInfo) (bool, error) {
 	return id.sameContent(ctx, fsys, path, info)
 }
 
-func (id Identity) SameInode(fsys FS, info fs.FileInfo) bool { return id.sameInode(fsys, info) }
+func (id Identity) SameInode(fsys PathFS, info fs.FileInfo) bool { return id.sameInode(fsys, info) }
+
+func CopyAtomic(ctx context.Context, fsys PathFS, src, dst string, want Identity, staged func(Identity) error) (Identity, error) {
+	return copyAtomic(ctx, fsys, src, dst, tempPathFor(dst), want, false, staged)
+}

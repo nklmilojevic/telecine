@@ -15,7 +15,7 @@ var ErrDestinationExists = errors.New("destination already exists")
 
 const copyBufferSize = 1 << 20
 
-func exists(fsys FS, path string) (fs.FileInfo, bool, error) {
+func exists(fsys pathFS, path string) (fs.FileInfo, bool, error) {
 	info, err := fsys.Lstat(path)
 	if err == nil {
 		return info, true, nil
@@ -26,12 +26,18 @@ func exists(fsys FS, path string) (fs.FileInfo, bool, error) {
 	return nil, false, err
 }
 
-// mkdirAllSynced creates dir and any missing parents and syncs the parent of
-// every directory on the path, created now or by an earlier attempt whose
-// sync failed, so the whole path survives a crash.
-func mkdirAllSynced(fsys FS, dir string) error {
+// mkdirAllSynced creates dir and any missing parents below root and syncs
+// the parent of every directory on the path, created now or by an earlier
+// attempt whose sync failed, so the whole path survives a crash.
+func mkdirAllSynced(fsys pathFS, root, dir string) error {
+	return dirsSynced(fsys, root, dir, true)
+}
+
+// dirsSynced syncs the path to dir as mkdirAllSynced does. Unless create is
+// set, a missing directory on it is an error rather than made.
+func dirsSynced(fsys pathFS, root, dir string, create bool) error {
 	var chain []string
-	for d := filepath.Clean(dir); filepath.Dir(d) != d; d = filepath.Dir(d) {
+	for d := filepath.Clean(dir); d != root && filepath.Dir(d) != d; d = filepath.Dir(d) {
 		chain = append(chain, d)
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
@@ -40,14 +46,17 @@ func mkdirAllSynced(fsys FS, dir string) error {
 		if err != nil {
 			return err
 		}
-		if ok && !isDir(fsys, d, info) {
+		if ok && !info.IsDir() {
 			return fmt.Errorf("%q is not a directory", d)
+		}
+		if !ok && !create {
+			return fmt.Errorf("directory %q: %w", d, fs.ErrNotExist)
 		}
 		if !ok {
 			err := fsys.Mkdir(d, 0o750)
 			if errors.Is(err, fs.ErrExist) {
 				// Something appeared there meanwhile; it must be a directory.
-				if info, err = fsys.Lstat(d); err == nil && !isDir(fsys, d, info) {
+				if info, err = fsys.Lstat(d); err == nil && !info.IsDir() {
 					err = fmt.Errorf("%q is not a directory", d)
 				}
 			}
@@ -67,25 +76,11 @@ func mkdirAllSynced(fsys FS, dir string) error {
 	return nil
 }
 
-// isDir reports whether the existing entry at path is a directory or a
-// symlink to one, as an ancestor such as macOS's /var may be.
-func isDir(fsys FS, path string, info fs.FileInfo) bool {
-	if info.IsDir() {
-		return true
-	}
-	if info.Mode()&fs.ModeSymlink == 0 {
-		return false
-	}
-	// A trailing separator makes Lstat follow the final symlink.
-	target, err := fsys.Lstat(path + string(filepath.Separator))
-	return err == nil && target.IsDir()
-}
-
 // renameNoReplaceOrLink renames a file without replacing an existing entry,
 // falling back to link-then-unlink where the filesystem has no such rename.
 // The new name is synced before the old one is unlinked, so a crash between
 // the two leaves both names rather than neither.
-func renameNoReplaceOrLink(fsys FS, from, to string) error {
+func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 	err := fsys.RenameNoReplace(from, to)
 	if !errors.Is(err, errors.ErrUnsupported) {
 		return err
@@ -106,14 +101,18 @@ func renameNoReplaceOrLink(fsys FS, from, to string) error {
 	return fsys.Remove(from)
 }
 
-// copyAtomic copies src to a temp file next to dst, syncs its data, and
+// copyAtomic copies src to the temp file tmp next to dst, syncs its data, and
 // publishes it at dst without replacing anything. It does not make dst's
 // directory entry durable: the caller syncs filepath.Dir(dst) before
-// committing. The copied bytes must hash to want. It
-// never touches an entry it did not create: an occupied temp path fails the
-// copy. staged, when set, receives the identity of the synced temp file
-// before it is published; an error stops the copy.
-func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, staged func(Identity) error) (Identity, error) {
+// committing. The source must still be the file want
+// was captured from, before and after the copy, and the copied bytes must
+// hash to want's digest when it has one; the returned identity carries the
+// digest of what was copied. It never touches an entry it did not create: an
+// occupied temp path fails the copy. preserve gives the copy the source's
+// permissions and modification time. staged, when set, receives the
+// identity of the synced temp file before it is published; an error stops
+// the copy.
+func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, preserve bool, staged func(Identity) error) (Identity, error) {
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}
@@ -122,8 +121,21 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 		return Identity{}, fmt.Errorf("open source %q: %w", src, err)
 	}
 	defer func() { _ = in.Close() }()
+	unchanged := func() (fs.FileInfo, error) {
+		info, err := in.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat source %q: %w", src, err)
+		}
+		if !want.statMatches(fsys, info) {
+			return nil, fmt.Errorf("source %q changed after it was recorded", src)
+		}
+		return info, nil
+	}
+	srcInfo, err := unchanged()
+	if err != nil {
+		return Identity{}, err
+	}
 
-	tmp := tempPathFor(dst)
 	out, err := fsys.CreateExcl(tmp, 0o644)
 	if err != nil {
 		return Identity{}, fmt.Errorf("create temp file %q: %w", tmp, err)
@@ -133,12 +145,14 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 		_ = out.Close()
 		return Identity{}, fmt.Errorf("stat temp file %q: %w", tmp, err)
 	}
-	published := false
+	closed, published := false, false
 	defer func() {
+		if !closed {
+			_ = out.Close()
+		}
 		if published {
 			return
 		}
-		_ = out.Close()
 		// Remove the temp only while it is still the entry this call made.
 		if cur, err := fsys.Lstat(tmp); err == nil && fsys.SysID(cur) != "" && fsys.SysID(cur) == fsys.SysID(created) {
 			_ = fsys.Remove(tmp)
@@ -156,8 +170,20 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 	if perr != nil && !errors.Is(perr, io.EOF) {
 		return Identity{}, fmt.Errorf("read source %q: %w", src, perr)
 	}
-	if n != want.Size || extra != 0 || formatContentHash(h) != want.ContentHash {
+	digest := formatContentHash(h)
+	if n != want.Size || extra != 0 || (want.ContentHash != "" && digest != want.ContentHash) {
 		return Identity{}, fmt.Errorf("source %q changed while copying", src)
+	}
+	if _, err := unchanged(); err != nil {
+		return Identity{}, err
+	}
+	if preserve {
+		if err := out.Chmod(srcInfo.Mode().Perm()); err != nil {
+			return Identity{}, fmt.Errorf("set mode of %q: %w", tmp, err)
+		}
+		if err := out.SetModTime(srcInfo.ModTime()); err != nil {
+			return Identity{}, fmt.Errorf("set modification time of %q: %w", tmp, err)
+		}
 	}
 	if err := out.Sync(); err != nil {
 		return Identity{}, fmt.Errorf("sync temp file %q: %w", tmp, err)
@@ -166,11 +192,8 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 	if err != nil {
 		return Identity{}, fmt.Errorf("stat temp file %q: %w", tmp, err)
 	}
-	if err := out.Close(); err != nil {
-		return Identity{}, fmt.Errorf("close temp file %q: %w", tmp, err)
-	}
 	id := statIdentity(fsys, info)
-	id.ContentHash = want.ContentHash
+	id.ContentHash = digest
 	if staged != nil {
 		if err := staged(id); err != nil {
 			return Identity{}, err
@@ -181,14 +204,24 @@ func copyAtomic(ctx context.Context, fsys FS, src, dst string, want Identity, st
 	}
 	if staged != nil {
 		// The callback ran outside this function's control; the bytes about
-		// to be published must still be the ones copied.
-		digest, err := computeContentHash(ctx, fsys, tmp, info)
-		if err != nil {
+		// to be published must still be the ones copied. They are read
+		// through the descriptor that wrote them: the mode the copy was
+		// given may not let the service open it by name.
+		h := newContentHash(info.Size())
+		if _, err := io.CopyBuffer(h, cancellableReader{ctx: ctx, r: io.NewSectionReader(out, 0, info.Size())}, make([]byte, copyBufferSize)); err != nil {
 			return Identity{}, fmt.Errorf("staged copy %q: %w", tmp, err)
 		}
-		if digest != want.ContentHash {
+		if err := verifySnapshot(fsys, tmp, info); err != nil {
+			return Identity{}, fmt.Errorf("staged copy %q: %w", tmp, err)
+		}
+		again := formatContentHash(h)
+		if again != digest {
 			return Identity{}, fmt.Errorf("staged copy %q changed before publication", tmp)
 		}
+	}
+	closed = true
+	if err := out.Close(); err != nil {
+		return Identity{}, fmt.Errorf("close temp file %q: %w", tmp, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err

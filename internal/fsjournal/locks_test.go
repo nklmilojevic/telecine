@@ -90,16 +90,42 @@ type blockingLinkFS struct {
 	entered, release chan struct{}
 }
 
-func (b blockingLinkFS) Link(oldname, newname string) error {
-	close(b.entered)
-	<-b.release
-	return b.OS.Link(oldname, newname)
+func (b blockingLinkFS) OpenDir(root, rel string) (Dir, error) {
+	d, err := b.OS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	return blockingLinkDir{Dir: d, b: b}, nil
+}
+
+type blockingLinkDir struct {
+	Dir
+	b blockingLinkFS
+}
+
+func (d blockingLinkDir) Link(oldName string, newDir Dir, newName string) error {
+	close(d.b.entered)
+	<-d.b.release
+	if w, ok := newDir.(blockingLinkDir); ok {
+		newDir = w.Dir
+	}
+	return d.Dir.Link(oldName, newDir, newName)
+}
+
+func (d blockingLinkDir) RenameNoReplace(oldName string, newDir Dir, newName string) error {
+	if w, ok := newDir.(blockingLinkDir); ok {
+		newDir = w.Dir
+	}
+	return d.Dir.RenameNoReplace(oldName, newDir, newName)
 }
 
 func TestUnlockWaitsForAnAdmittedStep(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +136,7 @@ func TestUnlockWaitsForAnAdmittedStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	fsys := blockingLinkFS{entered: make(chan struct{}), release: make(chan struct{})}
-	j := New(st, fsys)
+	j := New(st, fsys, WithRoots(dir))
 	lock, err := LockMedia(ctx, st, Movie(1))
 	if err != nil {
 		t.Fatal(err)

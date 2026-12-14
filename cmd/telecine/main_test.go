@@ -973,9 +973,14 @@ func TestServeRefusesToStartOverAPendingJournalGroup(t *testing.T) {
 		t.Skip("root ignores the read-only directory that keeps the group pending")
 	}
 	ctx := context.Background()
-	dataDir := t.TempDir()
-	lib := filepath.Join(t.TempDir(), "lib")
-	src := filepath.Join(t.TempDir(), "movie.mkv")
+	dataDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Startup recovery may change only its roots, the data directory
+	// among them, so the interrupted import lives there.
+	lib := filepath.Join(dataDir, "lib")
+	src := filepath.Join(dataDir, "movie.mkv")
 	if err := os.WriteFile(src, []byte("release"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -990,7 +995,7 @@ func TestServeRefusesToStartOverAPendingJournalGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, err := fsjournal.New(st, fsjournal.OS{}).Begin(ctx, lock, 0)
+	g, err := fsjournal.New(st, fsjournal.OS{}, fsjournal.WithRoots(dataDir)).Begin(ctx, lock, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

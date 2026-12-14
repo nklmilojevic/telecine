@@ -14,13 +14,14 @@ func TestCopyPublishesByLinkWhereNoReplaceRenameIsUnsupported(t *testing.T) {
 	st := openStore(t)
 	ffs := faultfs.New("/downloads")
 	ffs.NoRenameNoReplace = true
+	ffs.WriteFile("/library/.keep", nil)
 	ffs.WriteFile("/downloads/movie.mkv", []byte("release"))
 	lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(movieID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer lock.Unlock()
-	j := fsjournal.New(st, ffs, fsjournal.WithClock(func() time.Time { return time.Unix(0, 0) }))
+	j := fsjournal.New(st, ffs, fsjournal.WithRoots("/library", "/downloads"), fsjournal.WithClock(func() time.Time { return time.Unix(0, 0) }))
 	g, err := j.Begin(ctx, lock, 7)
 	if err != nil {
 		t.Fatal(err)

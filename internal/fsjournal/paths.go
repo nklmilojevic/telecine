@@ -36,6 +36,33 @@ func tempPathFor(dst string) string {
 	return filepath.Join(dir, truncateUTF8Bytes(base, budget)+hashTag+TempFileSuffix)
 }
 
+// opTempPath is where the op with row id stages a copy for dst: next to
+// dst, named for the op, so no other op's cleanup reaches it.
+func opTempPath(dst string, id int64) string {
+	return tempPathFor(dst + "." + strconv.FormatInt(id, 10))
+}
+
+// stampedPath returns path with a timestamp before its extension ext. A
+// name that would exceed 255 bytes keeps the timestamp, the extension and a
+// hash of the full name, and shortens the rest.
+func stampedPath(path, ext string, stamp int64) string {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	stem := strings.TrimSuffix(base, ext)
+	tail := "." + strconv.FormatInt(stamp, 10) + ext
+	if len(stem)+len(tail) <= maxNameLen {
+		return filepath.Join(dir, stem+tail)
+	}
+	sum := sha256.Sum256([]byte(base))
+	hashTag := "." + hex.EncodeToString(sum[:8])
+	stampTag := "." + strconv.FormatInt(stamp, 10)
+	// The hash and timestamp come first; the extension gets what is left,
+	// then the stem.
+	room := max(maxNameLen-len(hashTag)-len(stampTag), 0)
+	ext = truncateUTF8Bytes(ext, room)
+	stem = truncateUTF8Bytes(stem, room-len(ext))
+	return filepath.Join(dir, stem+hashTag+stampTag+ext)
+}
+
 // holdPathFor returns the private hold location for the file at path, unique
 // to one op of one group.
 func holdPathFor(groupID string, seq int64, path string) string {

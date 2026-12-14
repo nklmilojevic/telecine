@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -32,9 +33,19 @@ const (
 	KindRemoveSource Kind = "remove_source"
 	// KindRemove deletes a file that nothing supersedes.
 	KindRemove Kind = "remove"
+	// KindMakeDir creates a directory. Place, Rename and MoveDir add one for
+	// each missing parent of their destination, so a rollback removes it.
+	KindMakeDir Kind = "make_dir"
+	// KindRemoveDir removes a directory once it is empty.
+	KindRemoveDir Kind = "remove_dir"
 )
 
 func (k Kind) destructive() bool {
+	return k == KindRetire || k == KindRemoveSource || k == KindRemove || k == KindRemoveDir
+}
+
+// held reports whether the kind moves its file into a hold before removing it.
+func (k Kind) held() bool {
 	return k == KindRetire || k == KindRemoveSource || k == KindRemove
 }
 
@@ -52,16 +63,37 @@ type PlaceMode uint8
 
 const (
 	// PlaceLink hard-links, falling back to a copy across filesystems.
-	PlaceLink PlaceMode = iota
-	// PlaceCopy always copies.
-	PlaceCopy
+	PlaceLink PlaceMode = 0
+	// PlaceCopy always copies. It keeps the value it had before modes
+	// became flags.
+	PlaceCopy PlaceMode = 1
+	// PreserveMeta gives a copy the source's permissions and modification
+	// time. A link shares them anyway.
+	PreserveMeta PlaceMode = 2
 )
 
+func (m PlaceMode) copies() bool { return m&PlaceCopy != 0 }
+
+// OpOption configures one op.
+type OpOption func(*op)
+
+// RecycleTo makes a Retire or Remove move the file into bin, at its path
+// relative to its root, instead of deleting it. bin must be under one of
+// the journal's roots.
+func RecycleTo(bin string) OpOption {
+	return func(o *op) { o.bin, o.recycles = bin, true }
+}
+
 // Journal runs groups of file operations against one database and filesystem.
+// It acts only on paths under its roots and never through a symbolic link
+// below a root.
 type Journal struct {
 	st    *store.Store
-	fs    FS
-	clock func() time.Time
+	fs    pathFS
+	roots []root
+	// rootErr names configured roots the journal refused to use.
+	rootErr error
+	clock   func() time.Time
 }
 
 // Option configures a Journal.
@@ -72,13 +104,31 @@ func WithClock(clock func() time.Time) Option {
 	return func(j *Journal) { j.clock = clock }
 }
 
+// WithRoots sets the directories the journal may change: library roots,
+// download directories and the recycle bin. Each root's own symbolic links
+// are resolved now; below a root none is followed.
+func WithRoots(roots ...string) Option {
+	return func(j *Journal) {
+		resolved, err := resolveRoots(roots)
+		j.roots = append(j.roots, resolved...)
+		j.rootErr = errors.Join(j.rootErr, err)
+	}
+}
+
 // New returns a Journal over st and fsys.
 func New(st *store.Store, fsys FS, opts ...Option) *Journal {
-	j := &Journal{st: st, fs: fsys, clock: time.Now}
+	j := &Journal{st: st, clock: time.Now}
 	for _, opt := range opts {
 		opt(j)
 	}
+	j.fs = &rootedFS{fs: fsys, roots: j.roots}
 	return j
+}
+
+// rootOf returns the prefix of path that names the root containing it.
+func (j *Journal) rootOf(path string) (string, error) {
+	_, base, _, err := locate(j.roots, path)
+	return base, err
 }
 
 func (j *Journal) now() string {
@@ -141,9 +191,22 @@ type op struct {
 	dstID  Identity
 	status status
 	mode   PlaceMode
+	// recycle is where a retire or remove moves its file instead of
+	// deleting it; bin is the recycle bin it was chosen in.
+	recycle string
+	// recycleID is the copy a recycle across filesystems published at
+	// recycle, recorded before publication; zero for a rename.
+	recycleID Identity
+	bin       string
+	// recycles is set by RecycleTo, so an empty bin is refused rather
+	// than read as no bin.
+	recycles bool
 	// stash is set on a retire whose src is a destination of the same group;
 	// the old file moves to hold before anything is placed at that path.
 	stash bool
+	// placedFromSrc is set on a remove_source whose keeper the same group
+	// placed from its source, so the keeper's digest is of the source's bytes.
+	placedFromSrc bool
 }
 
 func opFromRow(row sqlc.FileOp) (*op, error) {
@@ -155,16 +218,22 @@ func opFromRow(row sqlc.FileOp) (*op, error) {
 	if err != nil {
 		return nil, fmt.Errorf("op %d: %w", row.ID, err)
 	}
+	recycleID, err := decodeIdentity(row.RecycleIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("op %d: %w", row.ID, err)
+	}
 	o := &op{
-		id:     row.ID,
-		seq:    row.Seq,
-		kind:   Kind(row.Kind),
-		src:    row.Src,
-		dst:    row.Dst,
-		hold:   row.HoldPath,
-		srcID:  srcID,
-		dstID:  dstID,
-		status: status(row.Status),
+		recycleID: recycleID,
+		id:        row.ID,
+		seq:       row.Seq,
+		kind:      Kind(row.Kind),
+		src:       row.Src,
+		dst:       row.Dst,
+		hold:      row.HoldPath,
+		srcID:     srcID,
+		recycle:   row.RecycleTo,
+		dstID:     dstID,
+		status:    status(row.Status),
 	}
 	o.stash = o.kind == KindRetire && o.src == o.dst
 	if row.PlaceMode == "copy" {
@@ -179,7 +248,7 @@ func (o *op) placeMode() string {
 	switch {
 	case o.kind != KindPlace:
 		return ""
-	case o.mode == PlaceCopy:
+	case o.mode.copies():
 		return "copy"
 	default:
 		return "link"
@@ -239,6 +308,40 @@ func (j *Journal) Begin(ctx context.Context, lock *MediaLock, jobID int64) (*Gro
 	return g, nil
 }
 
+// Settle finishes the open groups of the media lock holds: groups left by a
+// crash or by a failed Close. Scanners call it before they read the media's
+// directories, so no half-applied group is mistaken for library content.
+func (j *Journal) Settle(ctx context.Context, lock *MediaLock) (Report, error) {
+	unpin, err := lock.pin(j.st)
+	if err != nil {
+		return Report{}, err
+	}
+	defer unpin()
+	// Settle holds the lock's reservation like a group, so no group of
+	// this lock runs meanwhile.
+	owner := &Group{}
+	if err := lock.reserve(owner); err != nil {
+		return Report{}, err
+	}
+	defer lock.unreserve(owner)
+	return j.recoverMedia(ctx, lock.Media())
+}
+
+// CreateTemp creates a new temp file in dir for content written by the
+// caller, such as a downloaded subtitle. The caller writes, syncs and closes
+// it, then publishes it with a group's Rename. A temp file no group
+// published is deleted by the next Recover.
+func (j *Journal) CreateTemp(dir, base string) (File, string, error) {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	path := tempPathFor(filepath.Join(filepath.Clean(dir), base+"."+hex.EncodeToString(raw[:])))
+	f, err := j.fs.CreateExcl(path, 0o644)
+	if err != nil {
+		return nil, "", err
+	}
+	return f, path, nil
+}
+
 // ID returns the group id recorded in file_ops.
 func (g *Group) ID() string { return g.id }
 
@@ -247,7 +350,11 @@ func (g *Group) add(o *op) {
 		g.err = errors.Join(g.err, fmt.Errorf("cannot add %s op after Intend", o.kind))
 		return
 	}
-	for _, p := range []*string{&o.src, &o.dst} {
+	if o.recycles && o.bin == "" {
+		g.err = errors.Join(g.err, fmt.Errorf("%s op recycle bin path is empty", o.kind))
+		return
+	}
+	for _, p := range []*string{&o.src, &o.dst, &o.bin} {
 		if *p == "" {
 			continue
 		}
@@ -261,6 +368,10 @@ func (g *Group) add(o *op) {
 			return
 		}
 		*p = filepath.Clean(*p)
+		if _, err := g.j.rootOf(*p); err != nil {
+			g.err = errors.Join(g.err, fmt.Errorf("%s op: %w", o.kind, err))
+			return
+		}
 	}
 	g.ops = append(g.ops, o)
 }
@@ -284,8 +395,8 @@ func (g *Group) MoveDir(src, dst string) {
 
 // Retire deletes the library file at path after the commit, once keeper is
 // verified. keeper may equal path when the group places a new file there.
-func (g *Group) Retire(path, keeper string) {
-	g.add(&op{kind: KindRetire, src: path, dst: keeper})
+func (g *Group) Retire(path, keeper string, opts ...OpOption) {
+	g.add(withOptions(&op{kind: KindRetire, src: path, dst: keeper}, opts))
 }
 
 // RemoveSource deletes the download file src after the commit, once keeper is
@@ -295,8 +406,27 @@ func (g *Group) RemoveSource(src, keeper string) {
 }
 
 // Remove deletes the file at path after the commit.
-func (g *Group) Remove(path string) {
-	g.add(&op{kind: KindRemove, src: path})
+func (g *Group) Remove(path string, opts ...OpOption) {
+	g.add(withOptions(&op{kind: KindRemove, src: path}, opts))
+}
+
+// MakeDir creates the directory at path. Its parent must exist or be made
+// by the group.
+func (g *Group) MakeDir(path string) {
+	g.add(&op{kind: KindMakeDir, dst: path})
+}
+
+// RemoveDir removes the directory at path after the commit, if it is empty
+// then. List the removals of nested directories deepest first.
+func (g *Group) RemoveDir(path string) {
+	g.add(&op{kind: KindRemoveDir, src: path})
+}
+
+func withOptions(o *op, opts []OpOption) *op {
+	for _, opt := range opts {
+		opt(o)
+	}
+	return o
 }
 
 // Intend validates the ops, pins the identity of every file they touch and
@@ -322,6 +452,9 @@ func (g *Group) Intend(ctx context.Context) error {
 		}
 	}
 	g.ops = ordered
+	if err := g.addParentDirs(); err != nil {
+		return err
+	}
 	if err := g.validate(ctx); err != nil {
 		return err
 	}
@@ -331,7 +464,7 @@ func (g *Group) Intend(ctx context.Context) error {
 	err = g.j.withTx(ctx, func(q *sqlc.Queries) error {
 		for i, o := range g.ops {
 			o.seq = int64(i + 1)
-			if o.kind.destructive() {
+			if o.kind.held() {
 				o.hold = holdPathFor(g.id, o.seq, o.src)
 			}
 			row, err := q.InsertFileOp(ctx, sqlc.InsertFileOpParams{
@@ -345,6 +478,7 @@ func (g *Group) Intend(ctx context.Context) error {
 				Src:         o.src,
 				Dst:         o.dst,
 				HoldPath:    o.hold,
+				RecycleTo:   o.recycle,
 				SrcIdentity: o.srcID.encode(),
 				DstIdentity: o.dstID.encode(),
 				CreatedAt:   now,
@@ -354,6 +488,16 @@ func (g *Group) Intend(ctx context.Context) error {
 			}
 			o.id = row.ID
 			o.status = statusIntent
+			if o.kind == KindMakeDir {
+				// The staging name is free before the row is durable, so
+				// whatever is there later appeared after Intend.
+				stage := opTempPath(o.dst, o.id)
+				if _, taken, err := exists(g.j.fs, stage); err != nil {
+					return err
+				} else if taken {
+					return fmt.Errorf("%w: staging name %q", ErrDestinationExists, stage)
+				}
+			}
 		}
 		return nil
 	})
@@ -364,11 +508,71 @@ func (g *Group) Intend(ctx context.Context) error {
 	return nil
 }
 
+// addParentDirs adds a make_dir op before the first op that needs each
+// missing parent of a destination, so rollback removes what the group made.
+func (g *Group) addParentDirs() error {
+	made := make(map[string]bool)
+	for _, o := range g.ops {
+		if o.kind == KindMakeDir {
+			made[o.dst] = true
+		}
+	}
+	// moved maps the destination of each directory move seen so far to its
+	// source: what is below the destination then is what is below the
+	// source now.
+	moved := make(map[string]string)
+	now := func(d string) string {
+		at, best := d, ""
+		for dst, src := range moved {
+			if rest, ok := under(d, dst); ok && len(dst) > len(best) {
+				at, best = filepath.Join(src, rest), dst
+			}
+		}
+		return at
+	}
+	out := make([]*op, 0, len(g.ops))
+	for _, o := range g.ops {
+		if !o.kind.destructive() {
+			root, err := g.j.rootOf(o.dst)
+			if err != nil {
+				return err
+			}
+			var missing []string
+			for d := filepath.Dir(o.dst); d != root && !made[d] && filepath.Dir(d) != d; d = filepath.Dir(d) {
+				info, ok, err := exists(g.j.fs, now(d))
+				if err != nil {
+					return err
+				}
+				if ok {
+					if info.Mode()&fs.ModeSymlink != 0 {
+						return refuse("%q: %w", d, ErrSymlinkInPath)
+					}
+					if !info.IsDir() {
+						return fmt.Errorf("%q is not a directory", d)
+					}
+					break
+				}
+				missing = append(missing, d)
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				made[missing[i]] = true
+				out = append(out, &op{kind: KindMakeDir, dst: missing[i]})
+			}
+		}
+		if o.kind == KindMoveDir {
+			moved[o.dst] = o.src
+		}
+		out = append(out, o)
+	}
+	g.ops = out
+	return nil
+}
+
 func (g *Group) validate(ctx context.Context) error {
 	fsys := g.j.fs
 	written := make(map[string]*op)
 	for _, o := range g.ops {
-		if o.kind == KindPlace && o.mode != PlaceLink && o.mode != PlaceCopy {
+		if base := o.mode &^ PreserveMeta; o.kind == KindPlace && base != PlaceLink && base != PlaceCopy {
 			return fmt.Errorf("unknown place mode %d for %q", o.mode, o.dst)
 		}
 		if (o.kind == KindPlace || o.kind == KindRename) && strings.HasSuffix(o.dst, TempFileSuffix) {
@@ -398,6 +602,9 @@ func (g *Group) validate(ctx context.Context) error {
 		}
 	}
 	stashed := make(map[string]bool)
+	// digests lists files the group writes that keep a file other than
+	// their own source, so verifying them before a removal needs a digest.
+	digests := make(map[string]bool)
 	keepers := make(map[string]bool)
 	for _, o := range g.ops {
 		if o.kind == KindRetire && written[o.src] != nil {
@@ -409,10 +616,17 @@ func (g *Group) validate(ctx context.Context) error {
 		} else if o.kind == KindRetire && o.src == o.dst {
 			return fmt.Errorf("retire of %q keeps itself: the group must write a replacement there", o.src)
 		}
+		if o.bin != "" && o.kind != KindRetire && o.kind != KindRemove {
+			return fmt.Errorf("%s of %q cannot recycle", o.kind, o.src)
+		}
 		if o.kind == KindRetire || o.kind == KindRemoveSource {
 			keepers[o.dst] = true
-			if w := written[o.dst]; w != nil && w.kind == KindMoveDir {
-				return fmt.Errorf("moved directory %q cannot keep a file", o.dst)
+			w := written[o.dst]
+			if w != nil && (w.kind == KindMoveDir || w.kind == KindMakeDir) {
+				return fmt.Errorf("directory %q cannot keep a file", o.dst)
+			}
+			if w != nil && w.src != o.src {
+				digests[o.dst] = true
 			}
 		}
 	}
@@ -435,45 +649,82 @@ func (g *Group) validate(ctx context.Context) error {
 		captured[path] = id
 		return id, nil
 	}
+	stat := func(path string, dir bool) (Identity, error) {
+		info, err := fsys.Lstat(path)
+		if err != nil {
+			return Identity{}, err
+		}
+		if dir && !info.IsDir() {
+			return Identity{}, fmt.Errorf("%q is not a directory", path)
+		}
+		if !dir && !info.Mode().IsRegular() {
+			return Identity{}, fmt.Errorf("%q is not a regular file (mode %s)", path, info.Mode())
+		}
+		return statIdentity(fsys, info), nil
+	}
 
+	recycled := make(map[string]bool)
 	for _, o := range g.ops {
-		if o.src == "" || (o.kind != KindRemove && o.dst == "") {
+		switch {
+		case o.kind == KindMakeDir:
+			if o.src != "" || o.dst == "" {
+				return fmt.Errorf("%s op needs only a destination", o.kind)
+			}
+		case o.kind == KindRemove || o.kind == KindRemoveDir:
+			if o.src == "" || o.dst != "" {
+				return fmt.Errorf("%s op needs only a source", o.kind)
+			}
+		case o.src == "" || o.dst == "":
 			return fmt.Errorf("%s op needs a source and a destination", o.kind)
 		}
 		if !o.kind.destructive() {
-			if _, ok, err := exists(fsys, o.dst); err != nil {
+			dstInfo, ok, err := exists(fsys, o.dst)
+			if err != nil {
 				return err
-			} else if ok && !stashed[o.dst] {
-				return fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			}
+			if ok && !stashed[o.dst] {
+				var srcInfo fs.FileInfo
+				if o.src != "" {
+					if srcInfo, _, err = exists(fsys, o.src); err != nil {
+						return err
+					}
+				}
+				if alias, err := o.caseAlias(fsys, srcInfo, dstInfo); err != nil {
+					return err
+				} else if alias != aliasAtSrc {
+					return fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+				}
 			}
 		}
 		var err error
 		switch o.kind {
-		case KindPlace, KindRetire, KindRemoveSource, KindRemove:
-			o.srcID, err = full(o.src)
-		case KindRename:
-			info, lerr := fsys.Lstat(o.src)
-			if lerr != nil {
-				return lerr
-			}
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("rename source %q is not a regular file", o.src)
-			}
-			if keepers[o.dst] {
-				// The renamed file keeps another; removal needs its digest.
+		case KindPlace:
+			// A link that keeps another file needs the digest to verify it;
+			// a copy computes one while copying.
+			if digests[o.dst] && !o.mode.copies() {
 				o.srcID, err = full(o.src)
 			} else {
-				o.srcID = statIdentity(fsys, info)
+				o.srcID, err = stat(o.src, false)
 			}
-		case KindMoveDir:
-			info, lerr := fsys.Lstat(o.src)
-			if lerr != nil {
-				return lerr
+		case KindRename:
+			if digests[o.dst] {
+				o.srcID, err = full(o.src)
+			} else {
+				o.srcID, err = stat(o.src, false)
 			}
-			if !info.IsDir() {
-				return fmt.Errorf("move source %q is not a directory", o.src)
+		case KindRemoveSource:
+			// A keeper the group does not place from this download must be
+			// proven to hold its bytes, so the download is read in full.
+			if w := written[o.dst]; w == nil || w.src != o.src {
+				o.srcID, err = full(o.src)
+			} else {
+				o.srcID, err = stat(o.src, false)
 			}
-			o.srcID = statIdentity(fsys, info)
+		case KindRetire, KindRemove:
+			o.srcID, err = stat(o.src, false)
+		case KindMoveDir, KindRemoveDir:
+			o.srcID, err = stat(o.src, true)
+		case KindMakeDir:
 		default:
 			return fmt.Errorf("unknown op kind %q", o.kind)
 		}
@@ -481,9 +732,14 @@ func (g *Group) validate(ctx context.Context) error {
 			return err
 		}
 		if (o.kind == KindRetire || o.kind == KindRemoveSource) && written[o.dst] == nil {
-			// An existing keeper is pinned now and must still match at Apply.
+			// An existing keeper is pinned now and verified before removal.
 			if o.dstID, err = full(o.dst); err != nil {
 				return fmt.Errorf("keeper %q: %w", o.dst, err)
+			}
+		}
+		if o.bin != "" {
+			if o.recycle, err = g.recycleTarget(o, recycled); err != nil {
+				return err
 			}
 		}
 	}
@@ -515,7 +771,7 @@ func (g *Group) validate(ctx context.Context) error {
 }
 
 // sameDir reports whether two directory paths resolve to one directory.
-func sameDir(fsys FS, a, b string) (bool, error) {
+func sameDir(fsys pathFS, a, b string) (bool, error) {
 	ai, err := fsys.Lstat(a + string(filepath.Separator))
 	if err != nil {
 		return false, err
@@ -527,6 +783,40 @@ func sameDir(fsys FS, a, b string) (bool, error) {
 	return sameEntry(fsys, ai, bi), nil
 }
 
+// recycleTarget returns the free path in the op's recycle bin that mirrors
+// the file's path below its root. A taken name, or one with the temp suffix,
+// gets a timestamp before its extension.
+func (g *Group) recycleTarget(o *op, taken map[string]bool) (string, error) {
+	_, _, rel, err := locate(g.j.roots, o.src)
+	if err != nil {
+		return "", err
+	}
+	base := filepath.Join(o.bin, rel)
+	if _, err := g.j.rootOf(base); err != nil {
+		return "", err
+	}
+	ext := filepath.Ext(base)
+	stamp := g.j.clock().UTC().UnixNano()
+	for i := 0; ; i++ {
+		target := base
+		if i > 0 {
+			target = stampedPath(base, ext, stamp+int64(i-1))
+		}
+		// Recovery sweeps a name with the temp suffix as stale.
+		if taken[target] || strings.HasSuffix(target, TempFileSuffix) {
+			continue
+		}
+		_, ok, err := exists(g.j.fs, target)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			taken[target] = true
+			return target, nil
+		}
+	}
+}
+
 // Apply performs the non-destructive ops. Every destination is published
 // without replacing anything and its directory is synced. After a failure
 // Apply can be called again: steps already done are verified and kept.
@@ -536,6 +826,7 @@ func (g *Group) Apply(ctx context.Context) error {
 		return err
 	}
 	defer unpin()
+	markPlacedKeepers(g.ops)
 	for _, o := range g.ops {
 		if o.stash {
 			if err := g.j.stash(ctx, o); err != nil {
@@ -566,11 +857,7 @@ func (g *Group) Apply(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("keeper %q: %w", o.dst, err)
 			}
-			ok, err := o.dstID.matchesFile(ctx, g.j.fs, o.dst, info)
-			if err != nil {
-				return fmt.Errorf("keeper %q: %w", o.dst, err)
-			}
-			if !ok {
+			if !o.dstID.statMatches(g.j.fs, info) {
 				return fmt.Errorf("keeper %q changed after it was recorded", o.dst)
 			}
 		}
@@ -586,7 +873,7 @@ func (g *Group) Apply(ctx context.Context) error {
 func (g *Group) Placed() []Placed {
 	var out []Placed
 	for _, o := range g.ops {
-		if !o.kind.destructive() && g.stage >= stageApplied && g.stage <= stageFinished {
+		if !o.kind.destructive() && o.kind != KindMakeDir && g.stage >= stageApplied && g.stage <= stageFinished {
 			out = append(out, Placed{Kind: o.kind, Src: o.src, Dst: o.dst, Identity: o.dstID})
 		}
 	}
@@ -701,6 +988,31 @@ func (g *Group) ready(want stage) (unpin func(), _ error) {
 
 // keepsSourceBytes reports whether a remove_source keeper holds exactly the
 // bytes of the download it lets the journal delete.
+// A keeper that is the source's own inode holds its bytes by definition;
+// one the group copied from the source carries the digest of what was
+// copied, the source checked unchanged throughout; any other must carry the
+// source's recorded digest.
 func (o *op) keepsSourceBytes() bool {
-	return o.dstID.ContentHash != "" && o.dstID.ContentHash == o.srcID.ContentHash
+	if o.dstID.SysID != "" && o.dstID.SysID == o.srcID.SysID {
+		return true
+	}
+	if o.dstID.ContentHash == "" {
+		return false
+	}
+	return o.placedFromSrc || o.dstID.ContentHash == o.srcID.ContentHash
+}
+
+// markPlacedKeepers flags each remove_source whose keeper the same group
+// placed from its source.
+func markPlacedKeepers(ops []*op) {
+	for _, o := range ops {
+		if o.kind != KindRemoveSource {
+			continue
+		}
+		for _, p := range ops {
+			if p.kind == KindPlace && p.src == o.src && p.dst == o.dst {
+				o.placedFromSrc = true
+			}
+		}
+	}
 }

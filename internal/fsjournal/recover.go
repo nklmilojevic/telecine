@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -18,8 +16,8 @@ import (
 type Report struct {
 	RolledBack    int
 	RolledForward int
-	// Problems lists safety refusals, which keep their files, and failures
-	// that leave an operation open for retry (Retry is set).
+	// Problems lists files kept because removing or restoring them could
+	// not be proven safe.
 	Problems []Problem
 	// RemovedTemp lists stale temp files Recover deleted.
 	RemovedTemp []string
@@ -34,18 +32,20 @@ func (r *Report) merge(other Report) {
 }
 
 // Recover finishes every open group on the real filesystem and deletes stale
-// temp files under roots. Run it at startup before anything else touches
-// files.
+// temp files under roots, which are also the only directories it changes.
+// Run it at startup before anything else touches files.
 func Recover(ctx context.Context, st *store.Store, roots []string) (Report, error) {
-	return New(st, OS{}).Recover(ctx, roots)
+	return New(st, OS{}, WithRoots(roots...)).Recover(ctx)
 }
 
 // Recover rolls back every group that never committed, rolls forward every
-// group that did, then deletes stale temp files under roots. A group that
-// fails on a filesystem error stays open and is listed with Retry problems;
-// the others are still recovered, but Recover then returns ErrPending
-// without sweeping temp files. Running it again changes nothing.
-func (j *Journal) Recover(ctx context.Context, roots []string) (Report, error) {
+// group that did, then deletes stale temp files under the journal's roots. A
+// group that fails on a filesystem error stays open and is listed with Retry
+// problems; the others are still recovered, but Recover then returns
+// ErrPending without sweeping temp files. An op whose file is outside the
+// roots or behind a symbolic link is refused: the file is kept and reported.
+// Running it again changes nothing.
+func (j *Journal) Recover(ctx context.Context) (Report, error) {
 	rows, err := j.st.ReadQueries().ListOpenFileOps(ctx)
 	if err != nil {
 		return Report{}, fmt.Errorf("list open file operations: %w", err)
@@ -74,7 +74,7 @@ func (j *Journal) Recover(ctx context.Context, roots []string) (Report, error) {
 		// until every group is closed.
 		return report, errors.Join(stuck...)
 	}
-	report.RemovedTemp, report.TempCleanupErr = j.removeStaleTemps(ctx, roots)
+	report.RemovedTemp, report.TempCleanupErr = j.removeStaleTemps(ctx)
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
@@ -128,7 +128,24 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 		ops = append(ops, o)
 	}
 	if committed {
-		err := j.rollForward(ctx, groupID, ops, &report)
+		// A place op that already finished is not open any more, but it
+		// still proves what the keeper of its remove_source holds.
+		all, err := j.st.ReadQueries().ListFileOpsByGroup(ctx, groupID)
+		if err != nil {
+			return report, fmt.Errorf("list file operations of group %s: %w", groupID, err)
+		}
+		placed := make(map[[2]string]bool)
+		for _, row := range all {
+			if Kind(row.Kind) == KindPlace {
+				placed[[2]string{row.Src, row.Dst}] = true
+			}
+		}
+		for _, o := range ops {
+			if o.kind == KindRemoveSource && placed[[2]string{o.src, o.dst}] {
+				o.placedFromSrc = true
+			}
+		}
+		err = j.rollForward(ctx, groupID, ops, &report)
 		if err == nil {
 			report.RolledForward++
 		}
@@ -144,7 +161,7 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 // removeStaleTemps deletes every regular *.telecine.tmp file under roots. No
 // group is open once journal recovery has run, so none of them is in use. A
 // root that fails does not stop the sweep of the others.
-func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]string, error) {
+func (j *Journal) removeStaleTemps(ctx context.Context) ([]string, error) {
 	var removed []string
 	var errs []error
 	seen := make(map[string]struct{})
@@ -190,18 +207,8 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 		}
 		return nil
 	}
-	for _, root := range roots {
-		if strings.TrimSpace(root) == "" {
-			continue
-		}
-		root, err := resolveParentSteps(j.fs, root)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("cleanup root %q: %w; not swept", root, err))
-			continue
-		}
+	for _, r := range j.roots {
+		root := r.path
 		info, ok, err := exists(j.fs, root)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("stat cleanup root %q: %w", root, err))
@@ -217,51 +224,5 @@ func (j *Journal) removeStaleTemps(ctx context.Context, roots []string) ([]strin
 			return removed, err
 		}
 	}
-	return removed, errors.Join(errs...)
-}
-
-// resolveParentSteps cleans path, resolving each ".." the way the kernel
-// would: the parent of a real directory is its lexical parent, but a ".."
-// after a symlink is refused rather than cleaned to the wrong directory. A
-// relative path is resolved from the working directory. A trailing "/" or
-// "/." is kept, so a root named that way still traverses a final symlink.
-func resolveParentSteps(fsys FS, path string) (string, error) {
-	slashed := filepath.ToSlash(path)
-	follow := strings.HasSuffix(slashed, "/") || strings.HasSuffix(slashed, "/.")
-	cur, err := resolveSteps(fsys, path)
-	if err != nil || !follow || cur == string(filepath.Separator) {
-		return cur, err
-	}
-	return cur + string(filepath.Separator), nil
-}
-
-func resolveSteps(fsys FS, path string) (string, error) {
-	if !slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
-		return filepath.Clean(path), nil
-	}
-	if !filepath.IsAbs(path) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return path, err
-		}
-		path = wd + string(filepath.Separator) + path
-	}
-	cur := string(filepath.Separator)
-	for _, c := range strings.Split(filepath.ToSlash(path), "/") {
-		switch c {
-		case "", ".":
-		case "..":
-			info, err := fsys.Lstat(cur)
-			if err != nil {
-				return path, err
-			}
-			if !info.IsDir() {
-				return path, fmt.Errorf("\"..\" follows %q, which is not a directory", cur)
-			}
-			cur = filepath.Dir(cur)
-		default:
-			cur = filepath.Join(cur, c)
-		}
-	}
-	return cur, nil
+	return removed, errors.Join(append([]error{j.rootErr}, errs...)...)
 }

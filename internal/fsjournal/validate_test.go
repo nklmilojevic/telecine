@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 )
@@ -28,6 +29,22 @@ func TestIntendRejectsAParentStepInAPath(t *testing.T) {
 	assertContent(t, pinned, "library")
 }
 
+func TestIntendRejectsAParentStepInARecycleBin(t *testing.T) {
+	e := newRealEnv(t)
+	e.write("other/sub/.keep", "")
+	old := e.write("library/old.mkv", "old")
+	if err := os.Symlink(e.path("other/sub"), e.path("library/link")); err != nil {
+		t.Fatal(err)
+	}
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(e.path("library/link")+"/../bin"))
+	if err := g.Intend(context.Background()); err == nil {
+		t.Fatal("accepted a recycle bin whose \"..\" follows a symlink")
+	}
+	_, _ = g.Close(context.Background())
+	assertContent(t, old, "old")
+}
+
 func TestIntendRejectsAPlacementInsideADirectoryTheGroupMoves(t *testing.T) {
 	e := newFaultEnv(t)
 	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))
@@ -40,6 +57,36 @@ func TestIntendRejectsAPlacementInsideADirectoryTheGroupMoves(t *testing.T) {
 	}
 	if ops := fileOps(t, e.st); len(ops) != 0 {
 		t.Fatalf("recorded %d ops", len(ops))
+	}
+}
+
+func TestAGroupPlacesIntoADirectoryItMovedEarlier(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))
+	e.ffs.WriteFile("/downloads/extra.srt", []byte("srt"))
+	e.ffs.WriteFile("/library/A/a.mkv", []byte("a"))
+	e.ffs.WriteFile("/library/A/Subs/.keep", nil)
+	g := e.begin()
+	g.MoveDir("/library/A", "/library/B")
+	g.Place("/downloads/new.mkv", "/library/B/new.mkv", fsjournal.PlaceLink)
+	g.Place("/downloads/extra.srt", "/library/B/Subs/extra.srt", fsjournal.PlaceLink)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatalf("intend: %v", err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"/library/B/a.mkv": "a", "/library/B/new.mkv": "new", "/library/B/Subs/extra.srt": "srt"} {
+		if e.content(path) != sha(want) {
+			t.Fatalf("%s does not hold %q: %v", path, want, e.ffs.Tree())
+		}
 	}
 }
 
@@ -154,9 +201,33 @@ func TestRemoveSourceNeedsAKeeperWithTheDownloadsBytes(t *testing.T) {
 		assertContent(t, src, "release")
 		assertMissing(t, keeper)
 	})
+	t.Run("identical keeper placed from another file", func(t *testing.T) {
+		e := newRealEnv(t)
+		src := e.write("downloads/movie.mkv", "release")
+		other := e.write("downloads/copy/movie.mkv", "release")
+		keeper := e.path("library/M/M.mkv")
+		g := e.begin()
+		g.Place(other, keeper, fsjournal.PlaceCopy)
+		g.RemoveSource(src, keeper)
+		if err := g.Intend(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Apply(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Commit(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Finish(ctx); err != nil {
+			t.Fatal(err)
+		}
+		assertMissing(t, src)
+		assertContent(t, other, "release")
+		assertContent(t, keeper, "release")
+	})
 }
 
-func TestFirstLinkPlacementRefusesASourceEditedInPlace(t *testing.T) {
+func TestFirstLinkPlacementRefusesASourceChangedAfterIntend(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
 	src := e.write("downloads/movie.mkv", "release")
@@ -166,9 +237,13 @@ func TestFirstLinkPlacementRefusesASourceEditedInPlace(t *testing.T) {
 	if err := g.Intend(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// A plain link records its source by stat (tiered identity), so a
+	// change that keeps the size and restores the mtime is not seen here;
+	// a keeper is still verified in full before anything is removed.
 	before := lstat(t, src)
 	e.write("downloads/movie.mkv", "RELEASE")
-	if err := os.Chtimes(src, before.ModTime(), before.ModTime()); err != nil {
+	later := before.ModTime().Add(time.Second)
+	if err := os.Chtimes(src, later, later); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.Apply(ctx); err == nil {
@@ -201,7 +276,9 @@ func TestCopyRollbackKeepsTheCopyWhenTheSourceIsGone(t *testing.T) {
 	if e.content("/library/M/M.mkv") != sha("release") {
 		t.Fatal("rollback deleted the only copy of the bytes")
 	}
-	if len(report.Problems) != 1 || report.Problems[0].Retry {
+	// The directory the group made keeps the copy too, so it is reported
+	// alongside it; neither is left for a retry.
+	if !problemsAt(report, "/library/M/M.mkv", "/library/M") {
 		t.Fatalf("problems = %+v", report.Problems)
 	}
 }
@@ -283,4 +360,41 @@ func TestRecoverSweepsASymlinkedRootNamedWithATrailingSeparator(t *testing.T) {
 			assertMissing(t, stale)
 		})
 	}
+}
+
+func TestIntendRejectsAnEmptyRecycleBin(t *testing.T) {
+	e := newRealEnv(t)
+	old := e.write("library/old.mkv", "old")
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(""))
+	if err := g.Intend(context.Background()); err == nil {
+		t.Fatal("accepted a recycle bin with no path")
+	}
+	_, _ = g.Close(context.Background())
+	assertContent(t, old, "old")
+}
+
+func TestApplyDoesNotRecreateAParentThatVanishedAfterIntend(t *testing.T) {
+	e := newRealEnv(t)
+	src := e.write("downloads/new.mkv", "new")
+	if err := os.MkdirAll(e.path("library/A"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	g := e.begin()
+	g.Place(src, e.path("library/A/new.mkv"), fsjournal.PlaceLink)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(e.path("library/A")); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("applied into a parent the group never recorded making")
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertMissing(t, e.path("library/A"))
+	assertContent(t, src, "new")
 }
