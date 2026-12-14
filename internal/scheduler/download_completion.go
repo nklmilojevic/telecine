@@ -222,8 +222,8 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 			return downloadNeedsRecovery, nil
 		}
 	} else {
-		pending, err := s.loadTVPendingSidecars(ctx, key.clientID, key.mediaID, key.downloadID)
-		if err != nil || len(pending) > 0 {
+		pending, err := importer.LegacySubtitleTransfersPending(ctx, s.store, key.clientID, key.downloadID)
+		if err != nil || pending {
 			return downloadNeedsRecovery, err
 		}
 		completed, err := importer.EpisodeDownloadCompleted(ctx, s.store, key.episodeDownload(title))
@@ -232,6 +232,14 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		}
 		if completed {
 			return downloadComplete, nil
+		}
+		// An unfinished import still needs the download's files, unless a
+		// marker for this exact download already records it imported.
+		if !markerMatches {
+			started, err := importer.EpisodeDownloadImportStarted(ctx, s.store, key.episodeDownload(title))
+			if err != nil || started {
+				return downloadNeedsRecovery, err
+			}
 		}
 	}
 

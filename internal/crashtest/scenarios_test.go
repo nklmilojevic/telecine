@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -193,24 +192,6 @@ func storeRecycleBin(ctx context.Context, w *World) error {
 // with EXDEV, as when downloads and the library are separate file systems.
 func crossDevice(w *World, cfg *importer.Config) {
 	cfg.HardlinkEnabled = false
-	exdev := func(op, src, dst string) error {
-		if strings.HasPrefix(src, w.Downloads+string(filepath.Separator)) {
-			return &os.LinkError{Op: op, Old: src, New: dst, Err: syscall.EXDEV}
-		}
-		return nil
-	}
-	cfg.TransferHooks.Link = func(src, dst string) error {
-		if err := exdev("link", src, dst); err != nil {
-			return err
-		}
-		return os.Link(src, dst)
-	}
-	cfg.TransferHooks.Rename = func(src, dst string) error {
-		if err := exdev("rename", src, dst); err != nil {
-			return err
-		}
-		return os.Rename(src, dst)
-	}
 	cfg.FS = hookfs.CrossDevice(w.Downloads, nil)
 }
 
@@ -332,6 +313,59 @@ func imported(r release) verifyFunc {
 			}
 			if dest == "" || string(b) != content {
 				problems = append(problems, Problem{"imported " + name, "not beside its imported video"})
+			}
+		}
+		return problems, nil
+	}
+}
+
+// subtitlesWithVideo is a postcondition for crashed runs, checked after
+// recovery: an extra of r whose video is catalogued sits beside it, and one
+// whose video is not catalogued is nowhere in the TV library. A video and its
+// subtitle commit or roll back together.
+func subtitlesWithVideo(r release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		if crashedAt == nil {
+			return nil, nil
+		}
+		catalogued, err := catalogContents(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		var problems []Problem
+		for name, content := range r.extras {
+			dest, videoCatalogued := "", false
+			for video, videoContent := range r.videos {
+				stem := strings.TrimSuffix(video, filepath.Ext(video))
+				if p, ok := catalogued[ContentSum(videoContent)]; ok && strings.HasPrefix(name, stem) {
+					dest, videoCatalogued = strings.TrimSuffix(p, filepath.Ext(p))+strings.TrimPrefix(name, stem), true
+				}
+			}
+			if videoCatalogued {
+				b, err := os.ReadFile(dest)
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return nil, err
+				}
+				if string(b) != content {
+					problems = append(problems, Problem{"recovered " + name, "its video is catalogued but it is not beside it"})
+				}
+				continue
+			}
+			err := filepath.WalkDir(w.TV, func(path string, d fs.DirEntry, err error) error {
+				if err != nil || !d.Type().IsRegular() {
+					return err
+				}
+				b, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				if string(b) == content {
+					problems = append(problems, Problem{"recovered " + name, fmt.Sprintf("published at %q without its video", path)})
+				}
+				return nil
+			})
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
 			}
 		}
 		return problems, nil
@@ -639,7 +673,7 @@ func scenarios() []Scenario {
 				return w.WriteFile(filepath.Join(w.TV, "Severance", "Season 1", "Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"), "old subtitle at the new destination")
 			}),
 			RequiredSteps: []string{"(no replace)"},
-			Verify:        imported(severanceSub),
+			Verify:        all(imported(severanceSub), subtitlesWithVideo(severanceSub)),
 			Keepers:       concat(severanceSub.keepers(), severanceSub.supersedes(severanceOldSub)),
 		},
 		{
@@ -697,7 +731,25 @@ func scenarios() []Scenario {
 				return severanceSub.offer(w, "tv", true)
 			},
 			Configure: hardlinks(false), Run: runPoll,
-			Verify:  all(imported(severanceSub), removedFromClient(severanceSub)),
+			Verify:  all(imported(severanceSub), subtitlesWithVideo(severanceSub), removedFromClient(severanceSub)),
+			Keepers: concat(severanceSub.keepers(), []invariants.Keeper{{Name: "subtitle", SHA256: ContentSum(severanceSub.extras["Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"])}}),
+		},
+		{
+			// The subtitle is copied across file systems and its source is
+			// removed only after the commit, like its video's.
+			Name: "tv/import-with-sidecars-cross-device", RemovesDownload: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if err := importExtraSubtitles(ctx, w, false); err != nil {
+					return err
+				}
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severanceSub); err != nil {
+					return err
+				}
+				return severanceSub.offer(w, "tv", true)
+			},
+			RequiredSteps: []string{"create tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"},
+			Configure:     crossDevice, Run: runPoll,
+			Verify:  all(imported(severanceSub), subtitlesWithVideo(severanceSub), removedFromClient(severanceSub)),
 			Keepers: concat(severanceSub.keepers(), []invariants.Keeper{{Name: "subtitle", SHA256: ContentSum(severanceSub.extras["Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"])}}),
 		},
 		{

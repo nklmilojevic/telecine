@@ -1751,3 +1751,47 @@ func TestSeriesDeleteWaitsForAJournalGroupOfTheSameSeries(t *testing.T) {
 		t.Fatalf("series still there after Delete: %v", err)
 	}
 }
+
+// An episode file a kept legacy subtitle replacement was recorded for stays
+// in the library: startup proves that replacement against it.
+func TestDeleteEpisodeFileRefusesAVideoAKeptSubtitleReplacementIsBoundTo(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, root, profile, _, _, now := setupSeriesFixture(t)
+	series, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(series.Path, "Season 1", "Severance - S01E01.mkv")
+	if err := os.MkdirAll(filepath.Dir(video), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(video, []byte("episode"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ef, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID: series.ID, SeasonNumber: 1, RelativePath: "Season 1/Severance - S01E01.mkv", Path: video,
+		Size: 7, DateAdded: now.Format(time.RFC3339), QualityJson: `{}`, LanguagesJson: `[]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       fmt.Sprintf("importer:pending_cleanup:series:%d", series.ID),
+		ValueJson: fmt.Sprintf(`[{"id":"promotion","kind":"replaced","isSidecar":true,"sidecarStagePath":"staged.srt","boundVideo":{"seriesId":%d,"fileId":%d}}]`, series.ID, ef.ID),
+		UpdatedAt: now.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, fromDisk := range []bool{false, true} {
+		if err := svc.DeleteEpisodeFile(ctx, ef.ID, fromDisk); !errors.Is(err, library.ErrEpisodeFileBusy) {
+			t.Fatalf("delete (from disk %v) = %v, want the file kept for its subtitle replacement", fromDisk, err)
+		}
+	}
+	if _, err := os.Stat(video); err != nil {
+		t.Fatalf("video: %v", err)
+	}
+	if _, err := st.ReadQueries().GetEpisodeFile(ctx, ef.ID); err != nil {
+		t.Fatalf("episode file row: %v", err)
+	}
+}

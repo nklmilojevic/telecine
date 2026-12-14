@@ -11,7 +11,8 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
 
-const defaultMaxFilePathBytes = 4096
+// MaxFilePathBytes is the full path byte limit a built file path is kept within.
+const MaxFilePathBytes = 4096
 
 var (
 	sonarrTitleRegex = mustCompile(
@@ -82,7 +83,7 @@ func NewTVBuilder(config domain.TVNamingConfig, opts ...TVOptions) *TVBuilder {
 		config:           config,
 		qualityDefs:      defs,
 		maxFileNameBytes: MaxFileNameBytes,
-		maxFilePathBytes: defaultMaxFilePathBytes,
+		maxFilePathBytes: MaxFilePathBytes,
 	}
 
 	if len(opts) > 0 {

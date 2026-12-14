@@ -479,3 +479,55 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		}
 	})
 }
+
+// A completed TV download imported without a grab whose completion is known
+// only from its marker is marked imported once; later polls, also after a
+// restart, honour the marker without importing it again or removing it.
+func TestTVDownloadImportedWithoutProofIsNotReimportedOnLaterPolls(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openTestStore(t, tmp)
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+	clientRow := seedMockDownloadClientRow(t, st, "qbit")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, clientRow.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	addedAt := now.Add(-time.Hour)
+	packDir := filepath.Join(dlDir, "Severance.S01.1080p.WEB-DL")
+	seedFakeVideoFile(t, filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.mkv"), "episode one", now.Add(-time.Minute))
+	seedFakeVideoFile(t, filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.mkv"), "episode two", now.Add(-time.Minute))
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: clientRow.ID, Name: clientRow.Name, Enabled: true, RemoveCompletedDownloads: true}}
+	client.setItems(download.DownloadItem{
+		DownloadID: "42", Title: "Severance.S01E01.1080p.WEB-DL", OutputPath: packDir, Category: "tv",
+		Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, AddedAt: &addedAt, CanBeRemoved: true,
+	})
+	poll := func() scheduler.DownloadPollResult {
+		t.Helper()
+		svc, err := scheduler.NewService(scheduler.ServiceConfig{
+			Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+			RootFolders: []string{tvRoot}, AllowedDownloadDirs: []string{dlDir}, Prober: &stubSchedulerProber{},
+			ReadinessAge: 5 * time.Second, Clock: func() time.Time { return now },
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := svc.RefreshMonitoredDownloads(ctx)
+		if err != nil {
+			t.Fatalf("poll: %v", err)
+		}
+		return res
+	}
+	if res := poll(); res.Imported != 1 {
+		t.Fatalf("first poll = %+v; want the release imported", res)
+	}
+	for i := range 2 {
+		if res := poll(); res.Imported != 0 {
+			t.Fatalf("poll %d after the import = %+v; want nothing imported again", i+2, res)
+		}
+	}
+	if removed, marked := client.snapshotRemoved(), client.snapshotMarked(); len(removed) != 0 || len(marked) != 1 {
+		t.Fatalf("removed = %v, marked = %v; want the download kept and marked imported once", removed, marked)
+	}
+}

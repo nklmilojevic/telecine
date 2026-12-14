@@ -26,6 +26,9 @@ type episodeImportPlan struct {
 	Videos      map[string][]int64      `json:"videos"`
 	Sidecars    []string                `json:"sidecars"`
 	Unmatched   []string                `json:"unmatched"`
+	// Unplaced are sidecars matched to an episode that the import could not
+	// install; the download is not fully imported while one is in it.
+	Unplaced []string `json:"unplaced,omitempty"`
 }
 
 // episodeTargets records where a plan's EpisodeIDs came from. Only the grab's
@@ -43,21 +46,10 @@ func (t episodeTargets) provesWholeDownload() bool {
 	return t == episodeTargetsGrabbed
 }
 
-// EpisodeSidecarIntent describes a transfer proposed before the video commits.
-type EpisodeSidecarIntent struct {
-	VideoSource      string       `json:"videoSource"`
-	VideoDestination string       `json:"videoDestination"`
-	Source           string       `json:"source"`
-	Destination      string       `json:"destination"`
-	Mode             TransferMode `json:"mode"`
-	SourceDigest     string       `json:"sourceDigest,omitempty"`
-}
-
 type committedEpisodeVideo struct {
-	EpisodeIDs  []int64                `json:"episodeIds"`
-	Destination string                 `json:"destination"`
-	Identity    fileIdentity           `json:"identity"`
-	Sidecars    []EpisodeSidecarIntent `json:"sidecars,omitempty"`
+	EpisodeIDs  []int64      `json:"episodeIds"`
+	Destination string       `json:"destination"`
+	Identity    fileIdentity `json:"identity"`
 }
 
 func episodeIDsForImport(episodes []domain.Episode) []int64 {
@@ -128,6 +120,18 @@ func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpis
 			}
 			if err := original.checkRetry(committed, plan.Videos); err != nil {
 				return fmt.Errorf("episode import attempt %d: %w", row.ID, err)
+			}
+			// A subtitle a retry cannot install keeps the download as one
+			// the first attempt could not install does.
+			if unplaced := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(original.Unplaced), plan.Unplaced...)))); !slices.Equal(unplaced, original.Unplaced) {
+				original.Unplaced = unplaced
+				payload, err := json.Marshal(original)
+				if err != nil {
+					return fmt.Errorf("encode episode import plan %d: %w", row.ID, err)
+				}
+				if err := q.UpdateEpisodeImportAttemptPlan(ctx, sqlc.UpdateEpisodeImportAttemptPlanParams{PlanJson: string(payload), ID: row.ID}); err != nil {
+					return fmt.Errorf("record episode import plan %d: %w", row.ID, err)
+				}
 			}
 		} else if err != nil {
 			return err

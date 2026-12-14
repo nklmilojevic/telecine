@@ -29,7 +29,7 @@ func TestValidateTVImportFreeSpaceUsesImporterDestination(t *testing.T) {
 		return 9, nil
 	}}
 	validate := func(c importer.EpisodeCandidateAssessment) error {
-		return svc.validateTVImportFreeSpace(series, seriesDir, tvMediaManagementSettings{}, importer.TransferModeCopy, domain.ProtocolTorrent, false, []importer.EpisodeCandidateAssessment{c}, nil)
+		return svc.validateTVImportFreeSpace(series, seriesDir, tvMediaManagementSettings{}, importer.TransferModeCopy, domain.ProtocolTorrent, false, []importer.EpisodeCandidateAssessment{c})
 	}
 	if err := validate(assessment); !errors.Is(err, ErrInsufficientDiskSpace) || len(probed) != 1 || probed[0] != seasonDir {
 		t.Fatalf("probed %v, error %v; want insufficient space at %q", probed, err, seasonDir)

@@ -116,6 +116,9 @@ ON CONFLICT(cache_key) DO UPDATE SET
     expires_at = excluded.expires_at
 RETURNING *;
 
+-- name: ListMetadataCacheByKeyRange :many
+SELECT * FROM metadata_cache WHERE cache_key >= sqlc.arg(start_key) AND cache_key < sqlc.arg(end_key) ORDER BY cache_key;
+
 -- name: DeleteMetadataCache :exec
 DELETE FROM metadata_cache WHERE cache_key = ?;
 

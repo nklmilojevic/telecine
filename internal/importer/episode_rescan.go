@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -49,6 +51,9 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 		return nil, fmt.Errorf("get series %d: %w", series.ID, err)
 	}
 	mergedSeries := mergeSeriesWithDB(seriesFromSQLC(seriesRow), series)
+	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Series(mergedSeries.ID)); err != nil {
+		return nil, err
+	}
 
 	seriesDir, matchedRoot, err := imp.resolveSeriesDestinationDir(ctx, mergedSeries, domain.DefaultTVNamingConfig())
 	if err != nil {
@@ -70,14 +75,8 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 
 	// Finish any interrupted import first, so no half-applied group is
 	// mistaken for library content.
-	if _, err := imp.journal([]string{matchedRoot}).Settle(ctx, lock); err != nil {
-		return nil, err
-	}
-	pendingCleanup, err := imp.loadPendingCleanup(ctx, seriesPendingCleanupKey(mergedSeries.ID))
+	settled, err := imp.journal([]string{matchedRoot}).Settle(ctx, lock)
 	if err != nil {
-		return nil, err
-	}
-	if err := imp.reconcileSeriesSidecarBackups(ctx, existingRows, seriesDir, matchedRoot, pendingCleanup); err != nil {
 		return nil, err
 	}
 
@@ -127,7 +126,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	var toUpdate []domain.EpisodeFile
 	var toCreate []pendingCreate
 	existingCount := 0
-	var kept []fsjournal.Problem
+	kept := slices.Clone(settled.Problems)
 
 	for _, row := range existingRows {
 		existingPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
@@ -188,6 +187,12 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 			toUpdate = append(toUpdate, ef)
 		}
 	}
+
+	subtitleBackups, err := missingFileBackups(existingRows, seriesDir, kept)
+	if err != nil {
+		return nil, err
+	}
+	kept = append(kept, subtitleBackups...)
 
 	untrackedPaths := make([]string, 0, len(diskFiles))
 	for diskPath := range diskFiles {
@@ -638,4 +643,60 @@ func episodeFileFromSQLC(row sqlc.EpisodeFile) (domain.EpisodeFile, error) {
 		IndexerFlags:     domain.IndexerFlag(row.IndexerFlags),
 		MediaInfo:        mi,
 	}, nil
+}
+
+// missingFileBackups lists the pre-journal backups, such as a subtitle's,
+// beside the series' catalogued videos whose original file is missing: an
+// old replacement stopped after moving it aside. Neither is touched; the
+// user is told (I6).
+func missingFileBackups(rows []sqlc.EpisodeFile, seriesDir string, reported []fsjournal.Problem) ([]fsjournal.Problem, error) {
+	seen := make(map[string]bool, len(reported))
+	for _, p := range reported {
+		seen[filepath.Base(p.Path)] = true
+	}
+	dirs := make(map[string]bool)
+	for _, row := range rows {
+		if p := storedRowPath(row.Path, row.RelativePath, seriesDir); p != "" {
+			if dir, err := EnsureContained(seriesDir, filepath.Dir(p)); err == nil {
+				dirs[dir] = true
+			}
+		}
+	}
+	var kept []fsjournal.Problem
+	for _, dir := range slices.Sorted(maps.Keys(dirs)) {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("look for legacy backups in %q: %w", dir, err)
+		}
+		for _, e := range entries {
+			name, ok := strings.CutSuffix(e.Name(), BackupFileSuffix)
+			if !ok || !e.Type().IsRegular() || IsVideoFile(untaggedBackupName(name)) {
+				continue
+			}
+			original := filepath.Join(dir, name)
+			if seen[e.Name()] {
+				continue
+			}
+			if _, err := os.Lstat(original); !errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			kept = append(kept, fsjournal.Problem{Path: filepath.Join(dir, e.Name()),
+				Reason: fmt.Sprintf("pre-journal backup of the missing %q; rename it back if it belongs there", original)})
+		}
+	}
+	return kept, nil
+}
+
+// untaggedBackupName drops the catalog row tag a released version put after
+// a video's name in its backup's name.
+func untaggedBackupName(name string) string {
+	if i := strings.LastIndex(name, backupRowTagPrefix); i > 0 {
+		if _, ok := parsePositiveRowID(name[i+len(backupRowTagPrefix):]); ok {
+			return name[:i]
+		}
+	}
+	return name
 }

@@ -277,7 +277,6 @@ func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, erro
 	if sc.Configure != nil {
 		sc.Configure(w, &cfg)
 	}
-	cfg.TransferHooks = crasher.TransferHooks(cfg.TransferHooks)
 	if cfg.FS == nil {
 		cfg.FS = fsjournal.OS{}
 	}

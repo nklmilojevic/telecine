@@ -23,6 +23,8 @@ var (
 	ErrEpisodeDownloadUnproven = errors.New("no import record proves the whole download imported")
 	// ErrEpisodeVideoChanged means an imported video no longer matches its receipt.
 	ErrEpisodeVideoChanged = errors.New("imported video no longer matches its import record")
+
+	errVideoUnbound = errors.New("import record does not name an installed video")
 )
 
 // EpisodeDownloadKey identifies one client generation of a TV download.
@@ -57,6 +59,26 @@ func EpisodeDownloadCompleted(ctx context.Context, st *store.Store, key EpisodeD
 		return false, err
 	}
 	return attempt.CompletedAt.Valid && plan.coversDownload(key), nil
+}
+
+// EpisodeDownloadImportStarted reports whether an import from this exact
+// download began, recording its plan. Until the import is recorded complete,
+// the download holds files a retry needs.
+func EpisodeDownloadImportStarted(ctx context.Context, st *store.Store, key EpisodeDownloadKey) (bool, error) {
+	_, _, err := loadEpisodeImportAttempt(ctx, st.ReadQueries(), key)
+	if errors.Is(err, ErrEpisodeDownloadUnproven) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// EpisodeDownloadImportAttempted reports whether an import of the client's
+// download was ever planned, in any generation: its files may be all that
+// is left of what that import read.
+func EpisodeDownloadImportAttempted(ctx context.Context, st *store.Store, clientID int64, downloadID string) (bool, error) {
+	return st.ReadQueries().HasEpisodeImportAttemptForDownloadID(ctx, sqlc.HasEpisodeImportAttemptForDownloadIDParams{
+		ClientID: clientID, DownloadID: strings.ToUpper(strings.TrimSpace(downloadID)),
+	})
 }
 
 // CompleteEpisodeDownload records completion once every episode the grab
@@ -179,6 +201,7 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 		return fmt.Errorf("list episode import receipts for attempt %d: %w", attempt.ID, err)
 	}
 	proofs := make(videoProofs)
+	var installed []string
 	imported := make(map[int64]struct{}, len(plan.EpisodeIDs))
 	for _, receipt := range receipts {
 		var video committedEpisodeVideo
@@ -190,12 +213,13 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 			Destination: video.Destination, Identity: video.Identity,
 		}
 		if err := proofs.verify(ctx, imp.store, seriesDir, binding); err != nil {
-			if errors.Is(err, ErrUnboundEpisodeSidecar) {
+			if errors.Is(err, errVideoUnbound) {
 				return fmt.Errorf("%w: %q imported from %q: %s", ErrEpisodeVideoChanged, video.Destination, receipt.SourcePath,
-					strings.TrimPrefix(err.Error(), ErrUnboundEpisodeSidecar.Error()+": "))
+					strings.TrimPrefix(err.Error(), errVideoUnbound.Error()+": "))
 			}
 			return fmt.Errorf("verify video imported from %q: %w", receipt.SourcePath, err)
 		}
+		installed = append(installed, video.Destination)
 		for _, id := range video.EpisodeIDs {
 			imported[id] = struct{}{}
 		}
@@ -206,6 +230,26 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 			// they are not this attempt's proof.
 			return fmt.Errorf("%w: grabbed episode %d has no import receipt", ErrEpisodeDownloadUnproven, id)
 		}
+	}
+	if open, err := fsjournal.HasOpenOps(ctx, q, fsjournal.Series(key.SeriesID)); err != nil {
+		return fmt.Errorf("check unfinished file operations: %w", err)
+	} else if open {
+		return errors.New("file operations of this series are unfinished")
+	}
+	if err := keptInDownload(ctx, q, key.SeriesID, plan.SourceRoot, installed); err != nil {
+		return err
+	}
+	for _, path := range plan.Unplaced {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("%q matched an episode but could not be installed beside it; move it out of the download to release the download", path)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	if pending, err := LegacySubtitleTransfersPending(ctx, imp.store, key.ClientID, key.DownloadID); err != nil {
+		return err
+	} else if pending {
+		return errors.New("a subtitle transfer planned before the file journal is unresolved; see the startup report")
 	}
 	actions, err := loadPendingCleanupTx(ctx, q, seriesPendingCleanupKey(key.SeriesID))
 	if err != nil {
@@ -219,6 +263,71 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 		}
 	}
 	return nil
+}
+
+// keptInDownload fails while root still holds a file whose removal the
+// journal refused for the series: the file there is not what the import
+// placed, so deleting the download would lose it. A hold always counts. A
+// file at a refused source no longer counts once it is proven to be what an
+// import took: the source of a committed placement that still holds the
+// placed content, or a hard link of an installed video the attempt's
+// receipts verified. A group that rolled back refused nothing, and a later
+// download may reuse the path; either way such a file is accounted for.
+func keptInDownload(ctx context.Context, q *sqlc.Queries, seriesID int64, root string, installed []string) error {
+	refused, err := fsjournal.RefusedSourceRemovals(ctx, q, fsjournal.Series(seriesID))
+	if err != nil {
+		return fmt.Errorf("list refused source removals: %w", err)
+	}
+	root = filepath.Clean(root)
+	var placed []fsjournal.ImportedSource
+	for _, r := range refused {
+		for _, p := range []string{r.Src, r.Hold} {
+			if p == "" || (p != root && !isWithinDir(root, p)) {
+				continue
+			}
+			info, err := os.Lstat(p)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			if p == r.Src {
+				if placed == nil {
+					if placed, err = fsjournal.ImportedSources(ctx, q, fsjournal.Series(seriesID)); err != nil {
+						return fmt.Errorf("list committed imports: %w", err)
+					}
+				}
+				imported, err := takenByImport(ctx, p, info, placed, installed)
+				if err != nil {
+					return err
+				}
+				if imported {
+					continue
+				}
+			}
+			return fmt.Errorf("%q was kept in the download because it was not proven to be the imported file", p)
+		}
+	}
+	return nil
+}
+
+// takenByImport reports whether the download file at path is proven to be
+// what an import took.
+func takenByImport(ctx context.Context, path string, info fs.FileInfo, placed []fsjournal.ImportedSource, installed []string) (bool, error) {
+	for _, dest := range installed {
+		if dinfo, err := os.Lstat(dest); err == nil && dinfo.Mode().IsRegular() && os.SameFile(info, dinfo) {
+			return true, nil
+		}
+	}
+	for _, p := range placed {
+		if p.Src != path || !p.SrcID.Describes(info) {
+			continue
+		}
+		if ok, err := stillPlacedContent(ctx, p, path, info); err != nil || ok {
+			return ok, err
+		}
+	}
+	return false, nil
 }
 
 // sourceVideoInventory lists every video file under root, which may itself be a file.
@@ -265,4 +374,82 @@ func recordSourceInventory(ctx context.Context, root string) (map[string]fileIde
 		inventory[path] = id
 	}
 	return inventory, nil
+}
+
+// videoProofs remembers bindings verified during one series-locked operation,
+// so a proof does not rehash the same video twice.
+type videoProofs map[string]struct{}
+
+func (p videoProofs) verify(ctx context.Context, st *store.Store, seriesDir string, v *episodeVideoBinding) error {
+	if v == nil {
+		return errVideoUnbound
+	}
+	key := fmt.Sprintf("%s\x00%d\x00%d\x00%v\x00%s\x00%+v", filepath.Clean(seriesDir), v.SeriesID, v.FileID, v.EpisodeIDs, v.Destination, v.Identity)
+	if _, ok := p[key]; ok {
+		return nil
+	}
+	if err := v.verify(ctx, st, seriesDir); err != nil {
+		return err
+	}
+	if p != nil {
+		p[key] = struct{}{}
+	}
+	return nil
+}
+
+type episodeVideoBinding struct {
+	SeriesID    int64        `json:"seriesId"`
+	FileID      int64        `json:"fileId"`
+	EpisodeIDs  []int64      `json:"episodeIds"`
+	Destination string       `json:"destination"`
+	Identity    fileIdentity `json:"identity"`
+}
+
+func (v *episodeVideoBinding) verify(ctx context.Context, st *store.Store, seriesDir string) error {
+	if v == nil || v.SeriesID <= 0 || v.FileID <= 0 || len(v.EpisodeIDs) == 0 {
+		return errVideoUnbound
+	}
+	q := st.ReadQueries()
+	file, err := q.GetEpisodeFile(ctx, v.FileID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errVideoUnbound
+	}
+	if err != nil {
+		return err
+	}
+	path, err := storedRowPathChecked(file.Path, file.RelativePath, seriesDir)
+	if err != nil {
+		return err
+	}
+	if file.SeriesID != v.SeriesID || path != v.Destination {
+		return errVideoUnbound
+	}
+	for _, episodeID := range v.EpisodeIDs {
+		ep, err := q.GetEpisode(ctx, episodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errVideoUnbound
+		}
+		if err != nil {
+			return err
+		}
+		if ep.SeriesID != v.SeriesID || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != file.ID {
+			return fmt.Errorf("%w: episode link changed for %d", errVideoUnbound, episodeID)
+		}
+	}
+	path, err = ensureContainedNonSymlinkLeaf(seriesDir, path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	matches, err := v.Identity.matchesFile(ctx, path, info)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("%w: installed video %q changed", errVideoUnbound, path)
+	}
+	return nil
 }

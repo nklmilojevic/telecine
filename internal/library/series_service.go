@@ -33,9 +33,9 @@ var (
 	ErrEpisodeNotFound = errors.New("episode not found in library")
 	// ErrEpisodeFileNotFound is returned when a requested episode file does not exist in the library.
 	ErrEpisodeFileNotFound = errors.New("episode file not found in library")
-	// ErrEpisodeFileBusy is returned when an unfinished subtitle replacement
-	// still depends on an episode file.
-	ErrEpisodeFileBusy = errors.New("a subtitle replacement for this episode file is unfinished; retry the import before deleting it")
+	// ErrEpisodeFileBusy is returned when a subtitle replacement kept at
+	// startup is recorded for an episode file.
+	ErrEpisodeFileBusy = errors.New("a subtitle replacement kept at startup is recorded for this episode file; resolve it as the startup report says before deleting the file")
 	// ErrSeriesPathInUse is returned when a series would move into, onto, or
 	// around another series' directory.
 	ErrSeriesPathInUse = errors.New("series path overlaps another series")
@@ -1042,10 +1042,9 @@ func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, del
 		}
 		return fmt.Errorf("get episode file %d: %w", fileID, err)
 	}
-
-	if pending, err := importer.EpisodeFileHasPendingPromotion(ctx, s.store, efRow.SeriesID, fileID); err != nil {
+	if bound, err := importer.EpisodeFileBoundToKeptCleanup(ctx, s.store, efRow.SeriesID, fileID); err != nil {
 		return err
-	} else if pending {
+	} else if bound {
 		return ErrEpisodeFileBusy
 	}
 

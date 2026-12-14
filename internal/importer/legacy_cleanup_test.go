@@ -2,11 +2,16 @@ package importer
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -433,7 +438,17 @@ func TestStartupFinishesALegacyCrossDeviceRecycleFromItsHold(t *testing.T) {
 	// The old code copied the file into the bin, then parked the original
 	// in the hold of a source action for that copy and stopped.
 	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
-	hold := newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, old, copied, a.Identity).sourceHoldPath(old)
+	// Where v0.3.0 parked it, computed here as v0.3.0 did, independently of
+	// the helpers startup uses: the source action's id is the first 8 bytes
+	// of a SHA-256 over its fields, and the hold directory is named after
+	// the first 8 bytes of a SHA-256 of that id.
+	id := a.Identity
+	actionSum := sha256.Sum256([]byte(strings.Join([]string{
+		"source", "", "0", old, copied, id.SysID, id.ContentHash,
+		strconv.FormatInt(id.Size, 10), strconv.FormatInt(id.ModTimeUnix, 10),
+	}, "\x00")))
+	holdSum := sha256.Sum256([]byte(hex.EncodeToString(actionSum[:8])))
+	hold := filepath.Join(filepath.Dir(old), ".telecine-source-"+hex.EncodeToString(holdSum[:8]), filepath.Base(old))
 	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -629,7 +644,7 @@ func TestAnAdoptedSourceRemovalRecoveryRefusedKeepsTheCleanupPending(t *testing.
 	// Startup stops once the cleanup is adopted, and the library file is
 	// gone when it runs again.
 	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}, RecycleBinPath: e.bin})
-	if _, err := imp.convertLegacyCleanup(e.ctx, []string{e.movies}, nil, e.bin, true); err != nil {
+	if _, err := imp.convertLegacyCleanup(e.ctx, []string{e.movies}, nil, recycleBins{movie: e.bin, series: e.bin}); err != nil {
 		t.Fatal(err)
 	}
 	if !e.keyGone(key) {
@@ -866,41 +881,182 @@ func TestStartupLeavesLegacySeriesCleanupUntouchedWhenTheRootFoldersCannotBeList
 	}
 }
 
-func TestStartupFinishesLegacySeriesVideoCleanupAndKeepsSubtitleCleanup(t *testing.T) {
+func TestStartupFinishesLegacySeriesCleanupIncludingSubtitles(t *testing.T) {
 	e := newLegacyEnv(t)
-	keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
+	season := "tv/Severance/Season 1/"
+	keeper := e.write(season+"Severance - S01E01.mkv", "new episode")
 	e.catalogEpisode(keeper)
 	moved := e.write("downloads/S/episode.mkv", "new episode")
-	old := e.write("tv/Severance/Season 1/Severance - S01E01 SD.mkv", "old episode")
-	subtitle := e.write("tv/Severance/Season 1/Severance - S01E01.en.srt", "new subtitle")
+	old := e.write(season+"Severance - S01E01 SD.mkv", "old episode")
+	subtitle := e.write(season+"Severance - S01E01.en.srt", "new subtitle")
 	subtitleSource := e.write("downloads/S/episode.en.srt", "new subtitle")
 	sub := e.action(pendingCleanupKindSource, subtitleSource, subtitle)
 	sub.IsSidecar = true
+
+	// A completed replacement: the new subtitle is installed, the old one
+	// sits in its backup and a staged copy is left over.
+	installed := e.write(season+"Severance - S01E01.fr.srt", "nouveau")
+	backup := e.write(season+"Severance - S01E01.fr.srt"+BackupFileSuffix, "ancien")
+	stage := e.write(season+"Severance - S01E01.fr.srt.telecine.sidecar-stage", "nouveau")
+	promoted := e.action(pendingCleanupKindReplaced, backup, installed)
+	promoted.IsSidecar, promoted.SidecarStagePath = true, stage
+
 	key := seriesPendingCleanupKey(1)
-	e.save(key, e.action(pendingCleanupKindSource, moved, keeper), e.action(pendingCleanupKindReplaced, old, keeper), sub)
+	e.save(key, e.action(pendingCleanupKindSource, moved, keeper), e.action(pendingCleanupKindReplaced, old, keeper), sub, promoted)
 
 	r := e.startup("")
 	if len(r.Problems) != 0 {
 		t.Fatalf("problems = %+v", r.Problems)
 	}
-	if exists(t, moved) || exists(t, old) {
-		t.Fatal("converted video cleanup left a file it was to remove")
+	if !e.keyGone(key) {
+		t.Fatal("converted cleanup left its key")
 	}
-	if !exists(t, keeper) || !exists(t, subtitle) || !exists(t, subtitleSource) {
-		t.Fatal("startup removed a file it was to keep or one only subtitle cleanup may remove")
+	for _, gone := range []string{moved, old, subtitleSource, backup, stage} {
+		if exists(t, gone) {
+			t.Fatalf("converted cleanup left %q", gone)
+		}
 	}
-	left, err := loadPendingCleanupTx(e.ctx, e.st.ReadQueries(), key)
-	if err != nil {
-		t.Fatal(err)
+	for _, stays := range []string{keeper, subtitle, installed} {
+		if !exists(t, stays) {
+			t.Fatalf("startup removed %q", stays)
+		}
 	}
-	if len(left) != 1 || left[0].ID != sub.ID {
-		t.Fatalf("pending cleanup left = %+v, want only the subtitle entry", left)
-	}
-	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
-		t.Fatalf("subtitle cleanup not reported pending: %v %v", pending, err)
+	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || pending {
+		t.Fatalf("cleanup still pending after startup: %v %v", pending, err)
 	}
 	if again := e.startup(""); len(again.Problems) != 0 || again.RolledBack+again.RolledForward != 0 {
 		t.Fatalf("second startup did work: %+v", again)
+	}
+}
+
+// A subtitle replacement that stopped before its new subtitle was proven
+// installed, with the destination still holding the old one or missing,
+// keeps its whole list, which names both copies for the user.
+func TestStartupKeepsASeriesListWithAnInterruptedSubtitleReplacement(t *testing.T) {
+	for _, destination := range []string{"old subtitle", "missing"} {
+		t.Run(destination, func(t *testing.T) {
+			e := newLegacyEnv(t)
+			season := "tv/Severance/Season 1/"
+			keeper := e.write(season+"Severance - S01E01.mkv", "new episode")
+			e.catalogEpisode(keeper)
+			old := e.write(season+"Severance - S01E01 SD.mkv", "old episode")
+			current := filepath.Join(e.dir, season+"Severance - S01E01.de.srt")
+			aside := e.write(season+"Severance - S01E01.de.srt"+BackupFileSuffix, "alt")
+			staged := e.write(season+"Severance - S01E01.de.srt.telecine.sidecar-stage", "neu")
+			if destination != "missing" {
+				e.write(season+"Severance - S01E01.de.srt", "alt")
+			}
+			unproven := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, aside, current, *e.identity(aside))
+			unproven.KeepIdentity = e.identity(staged)
+			unproven.IsSidecar, unproven.SidecarStagePath = true, staged
+			key := seriesPendingCleanupKey(1)
+			e.save(key, e.action(pendingCleanupKindReplaced, old, keeper), unproven)
+
+			r := e.startup("")
+			if len(r.Problems) != 1 || r.Problems[0].Path != key || !strings.Contains(r.Problems[0].Reason, aside) || !strings.Contains(r.Problems[0].Reason, staged) {
+				t.Fatalf("problems = %+v, want the list kept naming both subtitles", r.Problems)
+			}
+			e.keptUnchanged(r, key, old, aside, staged, keeper)
+			if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+				t.Fatalf("a kept series list is not pending: %v %v", pending, err)
+			}
+		})
+	}
+}
+
+func TestStartupKeepsPlannedSubtitleTransfersUntilTheirSubtitlesAreSettled(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	doneSource := e.write("downloads/S/episode.en.srt", "english")
+	done := e.write(season+"Severance - S01E01.en.srt", "english")
+	missingSource := e.write("downloads/S/episode.fr.srt", "french")
+	missing := filepath.Join(e.dir, season+"Severance - S01E01.fr.srt")
+	sum := func(content string) string {
+		h := sha256.Sum256([]byte(content))
+		return hex.EncodeToString(h[:])
+	}
+	payload, err := json.Marshal([]map[string]string{
+		{"sourcePath": doneSource, "destPath": done, "sourceSha256": sum("english")},
+		{"sourcePath": missingSource, "destPath": missing, "sourceSha256": sum("french")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "tv:pending_sidecars:1:1:SEV"
+	if _, err := e.st.WriteQueries().UpsertMetadataCache(e.ctx, sqlc.UpsertMetadataCacheParams{
+		CacheKey: key, PayloadJson: string(payload), FetchedAt: time.Now().Format(time.RFC3339), ExpiresAt: "9999-12-31T23:59:59Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pending := func(clientID int64, downloadID string) bool {
+		t.Helper()
+		p, err := LegacySubtitleTransfersPending(e.ctx, e.st, clientID, downloadID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	for range 2 {
+		r := e.startup("")
+		if len(r.Problems) != 1 || r.Problems[0].Path != missing || !strings.Contains(r.Problems[0].Reason, missingSource) {
+			t.Fatalf("problems = %+v, want only the uninstalled subtitle", r.Problems)
+		}
+		if !pending(1, "sev") || pending(2, "SEV") || pending(1, "OTHER") {
+			t.Fatal("the uninstalled subtitle must keep exactly its own download")
+		}
+	}
+	for _, stays := range []string{doneSource, done, missingSource} {
+		if !exists(t, stays) {
+			t.Fatalf("startup removed %q", stays)
+		}
+	}
+
+	// Removed from the download by the user: nothing is left to keep.
+	if err := os.Remove(missingSource); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.startup(""); len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "no longer in the download") {
+		t.Fatalf("problems = %+v, want the subtitle reported gone", r.Problems)
+	}
+	if _, err := e.st.ReadQueries().GetMetadataCache(e.ctx, key); !errors.Is(err, sql.ErrNoRows) || pending(1, "SEV") {
+		t.Fatalf("settled transfers kept: %v", err)
+	}
+	if again := e.startup(""); len(again.Problems) != 0 {
+		t.Fatalf("second startup problems = %+v", again.Problems)
+	}
+}
+
+func TestStartupReportsTheBackupOfAnInterruptedScheduledSubtitleReplacement(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	source := e.write("downloads/S/episode.en.srt", "new english")
+	dest := filepath.Join(e.dir, season+"Severance - S01E01.en.srt")
+	backup := e.write(season+"Severance - S01E01.en.srt"+BackupFileSuffix, "old english")
+	payload, err := json.Marshal([]map[string]string{{"sourcePath": source, "destPath": dest, "moveSourceSha256": "abc"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "tv:pending_sidecars:1:1:SEV"
+	if _, err := e.st.WriteQueries().UpsertMetadataCache(e.ctx, sqlc.UpsertMetadataCacheParams{
+		CacheKey: key, PayloadJson: string(payload), FetchedAt: time.Now().Format(time.RFC3339), ExpiresAt: "9999-12-31T23:59:59Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Gone from the download, the plan is still kept for the backup.
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+
+	r := e.startup("")
+	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, backup) {
+		t.Fatalf("problems = %+v, want the backup named", r.Problems)
+	}
+	if _, err := e.st.ReadQueries().GetMetadataCache(e.ctx, key); err != nil {
+		t.Fatalf("plan with a stranded backup dropped: %v", err)
+	}
+	if !exists(t, backup) || exists(t, dest) {
+		t.Fatal("startup touched the stranded backup")
 	}
 }
 
@@ -947,5 +1103,322 @@ func TestStartupKeepsASeriesCleanupListItCannotProve(t *testing.T) {
 	}
 	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
 		t.Fatalf("a kept series list is not pending: %v %v", pending, err)
+	}
+}
+
+// savePendingCleanupTx writes a cleanup list the way imports did before
+// they ran on the file journal.
+func savePendingCleanupTx(ctx context.Context, q *sqlc.Queries, key string, actions []pendingCleanupAction, now time.Time) error {
+	if len(actions) == 0 {
+		if err := q.DeleteSetting(ctx, key); err != nil {
+			return fmt.Errorf("delete pending cleanup %q: %w", key, err)
+		}
+		return nil
+	}
+	raw, err := json.Marshal(actions)
+	if err != nil {
+		return fmt.Errorf("marshal pending cleanup %q: %w", key, err)
+	}
+	if _, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       key,
+		ValueJson: string(raw),
+		UpdatedAt: now.UTC().Format(time.RFC3339Nano),
+	}); err != nil {
+		return fmt.Errorf("save pending cleanup %q: %w", key, err)
+	}
+	return nil
+}
+
+func (e *legacyEnv) setting(key, value string) {
+	e.t.Helper()
+	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{Key: key, ValueJson: value, UpdatedAt: time.Now().Format(time.RFC3339)}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// Series cleanup goes where serving sends replaced TV files: the TV bin when
+// the TV settings name one, even an empty one, and the shared bin otherwise.
+func TestStartupRecyclesLegacySeriesCleanupIntoTheTVBin(t *testing.T) {
+	for _, tc := range []struct {
+		name, tvSetting string
+		want            string // directory below e.dir the old episode ends in, or "" when deleted
+	}{
+		{name: "tv bin", tvSetting: `{"recycleBinPath":"%s/tv-recycle"}`, want: "tv-recycle"},
+		{name: "tv bin, old field", tvSetting: `{"recycleBin":"%s/tv-recycle"}`, want: "tv-recycle"},
+		{name: "explicitly no tv bin", tvSetting: `{"recycleBinPath":""}`},
+		{name: "shared bin", tvSetting: `{}`, want: "recycle"},
+		// The old code accepted a bin relative to the working directory.
+		{name: "relative tv bin", tvSetting: `{"recycleBinPath":"tv-recycle"}`, want: "tv-recycle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLegacyEnv(t)
+			t.Chdir(e.dir)
+			e.setting("mediamanagement", fmt.Sprintf(`{"recycleBinPath":%q}`, e.bin))
+			if strings.Contains(tc.tvSetting, "%s") {
+				tc.tvSetting = fmt.Sprintf(tc.tvSetting, e.dir)
+			}
+			e.setting("tv_mediamanagement", tc.tvSetting)
+			keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
+			e.catalogEpisode(keeper)
+			old := e.write("tv/Severance/Season 1/Severance - S01E01 SD.mkv", "old episode")
+			e.save(seriesPendingCleanupKey(1), e.action(pendingCleanupKindReplaced, old, keeper))
+
+			if r := e.startup(""); len(r.Problems) != 0 {
+				t.Fatalf("problems = %+v", r.Problems)
+			}
+			if exists(t, old) {
+				t.Fatal("the replaced episode was kept")
+			}
+			for _, bin := range []string{"recycle", "tv-recycle"} {
+				recycled := exists(t, filepath.Join(e.dir, bin, "Severance", "Season 1", "Severance - S01E01 SD.mkv"))
+				if recycled != (bin == tc.want) {
+					t.Fatalf("recycled into %s = %v, want the episode in %q", bin, recycled, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// seedBoundEpisode catalogues video as series 1's first episode and returns
+// the binding a pre-journal import recorded for it.
+func (e *legacyEnv) seedBoundEpisode(video string) *episodeVideoBinding {
+	e.t.Helper()
+	fileID := e.catalogEpisode(video)
+	q := e.st.WriteQueries()
+	ep, err := q.CreateEpisode(e.ctx, sqlc.CreateEpisodeParams{SeriesID: 1, TvdbID: 1, SeasonNumber: 1, EpisodeNumber: 1, Title: "Good News About Hell"})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := q.SetEpisodeFileID(e.ctx, sqlc.SetEpisodeFileIDParams{EpisodeFileID: sql.NullInt64{Int64: fileID, Valid: true}, ID: ep.ID}); err != nil {
+		e.t.Fatal(err)
+	}
+	return &episodeVideoBinding{SeriesID: 1, FileID: fileID, EpisodeIDs: []int64{ep.ID}, Destination: video, Identity: *e.identity(video)}
+}
+
+// A subtitle cleanup recorded for an episode video acts only while that
+// video is still installed as recorded; otherwise its list is kept.
+func TestStartupKeepsLegacySubtitleCleanupWhoseVideoChanged(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("video changed %v", changed), func(t *testing.T) {
+			e := newLegacyEnv(t)
+			video := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "episode")
+			bound := e.seedBoundEpisode(video)
+			subtitle := e.write("tv/Severance/Season 1/Severance - S01E01.en.srt", "new subtitle")
+			backup := e.write("tv/Severance/Season 1/Severance - S01E01.en.srt"+BackupFileSuffix, "old subtitle")
+			a := e.action(pendingCleanupKindReplaced, backup, subtitle)
+			a.IsSidecar, a.BoundVideo = true, bound
+			e.save(seriesPendingCleanupKey(1), a)
+			if changed {
+				e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "another episode")
+			}
+
+			r := e.startup("")
+			if exists(t, backup) != changed {
+				t.Fatalf("old subtitle kept = %v with the video changed = %v", exists(t, backup), changed)
+			}
+			if changed && (len(r.Problems) != 1 || r.Problems[0].Path != seriesPendingCleanupKey(1) || !strings.Contains(r.Problems[0].Reason, "no longer verifies")) {
+				t.Fatalf("problems = %+v, want the list kept for the changed video", r.Problems)
+			}
+			if !changed && len(r.Problems) != 0 {
+				t.Fatalf("problems = %+v", r.Problems)
+			}
+			if !exists(t, subtitle) {
+				t.Fatal("startup removed the installed subtitle")
+			}
+		})
+	}
+}
+
+// A planned subtitle transfer is settled only by what can be checked: the
+// recorded bytes installed and no different subtitle left in the download,
+// or the subtitle verifiably gone from a download folder that is there.
+func TestStartupKeepsAPlannedSubtitleTransferItCannotVerify(t *testing.T) {
+	sum := func(content string) string {
+		h := sha256.Sum256([]byte(content))
+		return hex.EncodeToString(h[:])
+	}
+	for _, tc := range []struct {
+		name    string
+		arrange func(e *legacyEnv, source, dest string)
+		resolve func(e *legacyEnv, source, dest string)
+		reason  string
+	}{
+		{
+			name: "subtitle in the download changed after the recorded one was installed",
+			arrange: func(e *legacyEnv, source, dest string) {
+				e.write(strings.TrimPrefix(dest, e.dir+"/"), "english")
+				e.write(strings.TrimPrefix(source, e.dir+"/"), "another english")
+			},
+			resolve: func(e *legacyEnv, source, _ string) {
+				e.write(strings.TrimPrefix(source, e.dir+"/"), "english")
+			},
+			reason: "differs",
+		},
+		{
+			name: "download folder unavailable",
+			arrange: func(e *legacyEnv, source, _ string) {
+				if err := os.RemoveAll(filepath.Dir(source)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			resolve: func(e *legacyEnv, source, _ string) {
+				if err := os.MkdirAll(filepath.Dir(source), 0o750); err != nil {
+					t.Fatal(err)
+				}
+			},
+			reason: "not available",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLegacyEnv(t)
+			source := e.write("downloads/S/episode.en.srt", "english")
+			dest := filepath.Join(e.dir, "tv/Severance/Season 1/Severance - S01E01.en.srt")
+			tc.arrange(e, source, dest)
+			payload, err := json.Marshal([]map[string]string{{"sourcePath": source, "destPath": dest, "sourceSha256": sum("english")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := "tv:pending_sidecars:1:1:SEV"
+			if _, err := e.st.WriteQueries().UpsertMetadataCache(e.ctx, sqlc.UpsertMetadataCacheParams{
+				CacheKey: key, PayloadJson: string(payload), FetchedAt: time.Now().Format(time.RFC3339), ExpiresAt: "9999-12-31T23:59:59Z",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			pending := func() bool {
+				t.Helper()
+				p, err := LegacySubtitleTransfersPending(e.ctx, e.st, 1, "SEV")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+
+			r := e.startup("")
+			if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, tc.reason) {
+				t.Fatalf("problems = %+v, want the transfer reported as %q", r.Problems, tc.reason)
+			}
+			if !pending() {
+				t.Fatal("the download was released while its subtitle transfer is unverified")
+			}
+
+			tc.resolve(e, source, dest)
+			if pending() {
+				t.Fatal("the download is still kept once its subtitle transfer is settled")
+			}
+		})
+	}
+}
+
+// An unreadable TV recycle bin setting keeps the series cleanup it decides,
+// not a movie cleanup whose bin is known.
+func TestStartupConvertsMovieCleanupDespiteAnUnreadableTVRecycleSetting(t *testing.T) {
+	e := newLegacyEnv(t)
+	e.setting("tv_mediamanagement", "{not json")
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	movieKey := moviePendingCleanupKey(1)
+	e.save(movieKey, e.action(pendingCleanupKindReplaced, old, keeper))
+	episode := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
+	e.catalogEpisode(episode)
+	oldEpisode := e.write("tv/Severance/Season 1/Severance - S01E01 SD.mkv", "old episode")
+	seriesKey := seriesPendingCleanupKey(1)
+	e.save(seriesKey, e.action(pendingCleanupKindReplaced, oldEpisode, episode))
+
+	r := e.startup(e.bin)
+	if !e.keyGone(movieKey) || exists(t, old) {
+		t.Fatalf("movie cleanup was not converted: problems = %+v", r.Problems)
+	}
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.mkv"), "old release")
+	e.keptUnchanged(r, seriesKey, oldEpisode)
+}
+
+// A replacement that stopped after moving the old subtitle aside but before
+// installing its verified stage is finished: the stage is published where
+// nothing is, then the list converts, when the video it was recorded for
+// still verifies.
+func TestStartupPublishesTheVerifiedStageOfAnInterruptedSubtitleReplacement(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	current := filepath.Join(e.dir, season+"Severance - S01E01.de.srt")
+	aside := e.write(season+"Severance - S01E01.de.srt"+BackupFileSuffix, "alt")
+	staged := e.write(season+"Severance - S01E01.de.srt.telecine.sidecar-stage", "neu")
+	a := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, aside, current, *e.identity(aside))
+	a.KeepIdentity = e.identity(staged)
+	a.IsSidecar, a.SidecarStagePath, a.BoundVideo = true, staged, bound
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+
+	e.finished(e.startup(""), key, []string{aside, staged}, video)
+	if got, err := os.ReadFile(current); err != nil || string(got) != "neu" {
+		t.Fatalf("subtitle = %q, %v; want the staged one installed", got, err)
+	}
+}
+
+// A move that stopped after parking its source is finished from the hold
+// even when the download wrote a different file at the source's name since;
+// that file is left alone.
+func TestStartupFinishesAHeldLegacyMoveWhoseSourceNameWasReused(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "episode")
+	e.catalogEpisode(keeper)
+	source := e.write("downloads/S/episode.mkv", "episode")
+	a := e.action(pendingCleanupKindSource, source, keeper)
+	hold := a.sourceHoldPath(source)
+	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(source, hold); err != nil {
+		t.Fatal(err)
+	}
+	e.write("downloads/S/episode.mkv", "a later download")
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+
+	e.finished(e.startup(""), key, []string{hold}, keeper)
+	if got, err := os.ReadFile(source); err != nil || string(got) != "a later download" {
+		t.Fatalf("file at the reused name = %q, %v", got, err)
+	}
+}
+
+// A stage publication that stopped after renaming the new subtitle into place
+// but before its journal commit is settled before startup reads the files, so
+// the rename's rollback cannot undo an installation the cleanup counted on.
+func TestStartupSettlesAnInterruptedStagePublicationBeforeConvertingItsCleanup(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	current := filepath.Join(e.dir, season+"Severance - S01E01.de.srt")
+	aside := e.write(season+"Severance - S01E01.de.srt"+BackupFileSuffix, "alt")
+	staged := e.write(season+"Severance - S01E01.de.srt.telecine.sidecar-stage", "neu")
+	a := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, aside, current, *e.identity(aside))
+	a.KeepIdentity = e.identity(staged)
+	a.IsSidecar, a.SidecarStagePath, a.BoundVideo = true, staged, bound
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Media{Type: fsjournal.MediaSeries, ID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.tv)).Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Rename(staged, current)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+
+	e.finished(e.startup(""), key, []string{aside, staged}, video)
+	if got, err := os.ReadFile(current); err != nil || string(got) != "neu" {
+		t.Fatalf("subtitle = %q, %v; want the staged one installed", got, err)
 	}
 }

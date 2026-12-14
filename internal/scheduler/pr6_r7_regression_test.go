@@ -149,7 +149,7 @@ func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t
 // the download imported or call RemoveItem(..., true). Once the obstacle is cleared, retry
 // transfers the unfinished sidecar, persists the download-level completion marker, marks
 // Imported, and removes the client item.
-func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetries(t *testing.T) {
+func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot := filepath.Join(tmp, "tv")
@@ -164,7 +164,7 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
 	dlRow := seedMockDownloadClientRow(t, st, "qbit")
 	seedTVGrab(t, st, seriesRow.ID, dlRow.ID, "TV-SUB-FAIL-1", "Severance.S01E01.1080p.WEB-DL.x264-SUBFAIL", epRows[0].ID)
-	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1, remove_failed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
 		t.Fatalf("enable remove_completed_downloads: %v", err)
 	}
 
@@ -194,7 +194,7 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 	seedFakeVideoFile(t, subSrc, subPayload, baseNow.Add(-2*time.Minute))
 
 	// Pre-create a non-empty directory at the exact organized destination subtitle path so
-	// the video file commits and writes HistoryEventImported, while subtitle transfer fails.
+	// the subtitle cannot be installed; the video commits only with it.
 	expectedSeasonDir := filepath.Join(tvRoot, "Severance", "Season 01")
 	expectedSubDest := filepath.Join(expectedSeasonDir, "Severance - S01E01 - Episode 1.en.srt")
 	if err := os.MkdirAll(filepath.Join(expectedSubDest, "nested-blocker"), 0o755); err != nil {
@@ -208,6 +208,7 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 			Enabled:                  true,
 			Priority:                 1,
 			RemoveCompletedDownloads: true,
+			RemoveFailedDownloads:    true,
 		},
 	}
 	addedAt := baseNow.Add(-time.Hour)
@@ -244,7 +245,7 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 		return svc
 	}
 
-	// Poll 1: Video commits (writing HistoryEventImported for E01) while .en.srt fails.
+	// Poll 1: .en.srt cannot be installed, so its video does not commit either.
 	svc := newSvc()
 	poll1, err := svc.RefreshMonitoredDownloads(ctx)
 	if err != nil {
@@ -260,22 +261,23 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 		t.Fatalf("source subtitle %q must still exist after failed transfer: %v", subSrc, err)
 	}
 
-	// Verify E01 really has HistoryEventImported (every expected episode is covered by history!).
 	hist1, err := st.ReadQueries().ListHistoryByDownloadID(ctx, "TV-SUB-FAIL-1")
 	if err != nil {
 		t.Fatalf("ListHistoryByDownloadID: %v", err)
 	}
-	foundEp1Hist := false
 	for _, h := range hist1 {
-		if h.EventType == string(domain.HistoryEventImported) && h.EpisodeID.Valid && h.EpisodeID.Int64 == epRows[0].ID {
-			foundEp1Hist = true
+		if h.EventType == string(domain.HistoryEventImported) {
+			t.Fatalf("the video committed without its subtitle; hist=%+v", hist1)
 		}
 	}
-	if !foundEp1Hist {
-		t.Fatalf("expected E01 imported history row to exist after video commit; hist=%+v", hist1)
+	if files, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID); err != nil || len(files) != 0 {
+		t.Fatalf("episode file catalogued without its subtitle: %+v, %v", files, err)
+	}
+	if ep, err := st.ReadQueries().GetEpisode(ctx, epRows[0].ID); err != nil || ep.EpisodeFileID.Valid {
+		t.Fatalf("episode linked without its subtitle: %+v, %v", ep, err)
 	}
 
-	// Live refresh must NOT declare the download Imported based on episode history alone.
+	// Live refresh must NOT declare the download Imported.
 	nowNano.Store(baseNow.Add(10 * time.Second).UnixNano())
 	svc.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
 	if q := svc.ListTVQueue(); len(q) != 1 || q[0].State != domain.TrackedDownloadStateImportBlocked {
@@ -299,7 +301,10 @@ func TestTVSidecarFailureAfterEpisodeCommitRetainsClientDataAcrossRestartAndRetr
 	failed.Status = download.ItemStatusFailed
 	dlClient.setItems(failed)
 	if poll, err := svcRestarted.RefreshMonitoredDownloads(ctx); err != nil || poll.Failed != 0 {
-		t.Fatalf("failed client status during import recovery = %+v, %v; want no failure handling", poll, err)
+		t.Fatalf("failed client status during an unfinished import = %+v, %v; want no failure handling", poll, err)
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("failed client status removed the download of an unfinished import: %v", removed)
 	}
 	dlClient.setItems(item)
 	nowNano.Store(baseNow.Add(25 * time.Second).UnixNano())
