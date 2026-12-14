@@ -980,6 +980,10 @@ func (s *Server) updateMovieWithEdit(ctx context.Context, oldPath string, update
 			if !moveFiles || oldPath == "" || newPath == "" || filepath.Clean(oldPath) == filepath.Clean(newPath) {
 				return false, nil
 			}
+			// A folder recovery could not verify is not the movie's to move.
+			if err := library.RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), updated.ID, oldPath, newPath); err != nil {
+				return false, err
+			}
 			resolvedOld, resolvedNew, err := s.library.ValidateStoredMovieMove(ctx, updated.ID, oldPath, newPath)
 			if err != nil {
 				return false, err
@@ -2355,7 +2359,7 @@ func (s *Server) deleteMovieFileAndDisk(ctx context.Context, id int64) error {
 	if err != nil {
 		return fmt.Errorf("load movie %d: %w", row.MovieID, err)
 	}
-	if err := library.RefuseUnverifiedMovieFolder(ctx, q, movie.ID, movie.Path); err != nil {
+	if err := library.RefuseUnverifiedMovieFolder(ctx, q, movie.ID, movie.Path, row.Path); err != nil {
 		return err
 	}
 	if strings.TrimSpace(row.Path) != "" {
