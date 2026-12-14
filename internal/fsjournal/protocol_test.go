@@ -1911,3 +1911,39 @@ func TestARecycleCopyRecoveryCouldNotReadIsRefusedAndTheFileRestored(t *testing.
 		t.Fatalf("an unreadable copy was published in the bin: %v", entries)
 	}
 }
+
+func TestFinishKeepsAMovedSourceItCannotReadAfterItWasCopied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	f := &failOnce{FS: fsjournal.OS{}}
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	src := e.write("downloads/movie.mkv", "release")
+	dst := e.path("library/M/M.mkv")
+	// The library is on another filesystem, so the move copies.
+	f.armAlways("exdev-into", e.path("library"))
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, dst, fsjournal.PlaceLink)
+	g.RemoveSource(src, dst)
+	e.applyAndCommit(g)
+	if err := os.Chmod(src, 0); err != nil {
+		t.Fatal(err)
+	}
+	report, err := g.Finish(ctx)
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if !problemsAt(report, src) {
+		t.Fatalf("problems = %+v, want the unreadable source kept", report.Problems)
+	}
+	if err := os.Chmod(src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, src, "release")
+	assertContent(t, dst, "release")
+}

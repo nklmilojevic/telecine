@@ -485,6 +485,10 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
+		if errors.Is(err, fs.ErrPermission) {
+			// Unreadable until someone repairs it: it cannot be proven safe.
+			return j.keep(o, refuse("%q cannot be read to check it against %q: %v", o.src, o.dst, err))
+		}
 		if err != nil {
 			return err
 		}
