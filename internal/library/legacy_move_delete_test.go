@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -196,4 +197,40 @@ func TestDeletingAMovieRefusesWhileALegacyMoveIsPending(t *testing.T) {
 	l.saveMove(map[string]any{"movieId": 1, "mode": "direct_rename", "originalPath": orig, "destPath": dest})
 
 	l.refusesToDelete(video, "video")
+}
+
+// A delete of the movie's folder the journal rolled back kept that folder
+// because the delete never happened, not because it could not verify it: a
+// later delete still runs.
+func TestDeletingAMovieRunsAfterAnEarlierDeleteRolledBack(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	folder := filepath.Join(l.movies, "Arrival (2016)")
+	video := filepath.Join(folder, "Arrival.mkv")
+	l.write(video, "video")
+	l.addMovie(folder)
+	lock, err := fsjournal.LockMedia(l.ctx, l.st, fsjournal.Movie(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(l.st, fsjournal.OS{}, fsjournal.WithRoots(l.movies))
+	g, err := j.Begin(l.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(video)
+	g.RemoveDir(folder)
+	if err := g.Intend(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+
+	if err := l.svc.DeleteMovie(l.ctx, 1, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("delete after a rolled-back delete: %v", err)
+	}
+	if _, err := os.Lstat(folder); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the movie's folder is still there: %v", err)
+	}
 }

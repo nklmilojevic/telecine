@@ -387,8 +387,13 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 }
 
 const listRefusedDirRemovalsForMedia = `-- name: ListRefusedDirRemovalsForMedia :many
-SELECT src FROM file_ops
-WHERE media_type = ? AND media_id = ? AND kind = 'remove_dir' AND status = 'aborted'
+SELECT f.src FROM file_ops f
+WHERE f.media_type = ?1 AND f.media_id = ?2
+  AND f.kind = 'remove_dir' AND f.status = 'aborted'
+  AND NOT EXISTS (
+    SELECT 1 FROM file_ops o
+    WHERE o.group_id = f.group_id AND o.kind <> 'remove_dir' AND o.status = 'aborted'
+  )
 `
 
 type ListRefusedDirRemovalsForMediaParams struct {
@@ -397,7 +402,7 @@ type ListRefusedDirRemovalsForMediaParams struct {
 }
 
 // Folders the journal kept rather than removed, which recovery could not
-// verify.
+// verify; a group that rolled back aborted its other removals too.
 func (q *Queries) ListRefusedDirRemovalsForMedia(ctx context.Context, arg ListRefusedDirRemovalsForMediaParams) ([]string, error) {
 	rows, err := q.db.QueryContext(ctx, listRefusedDirRemovalsForMedia, arg.MediaType, arg.MediaID)
 	if err != nil {

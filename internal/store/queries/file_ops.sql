@@ -70,6 +70,11 @@ WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
 
 -- name: ListRefusedDirRemovalsForMedia :many
 -- Folders the journal kept rather than removed, which recovery could not
--- verify.
-SELECT src FROM file_ops
-WHERE media_type = ? AND media_id = ? AND kind = 'remove_dir' AND status = 'aborted';
+-- verify; a group that rolled back aborted its other removals too.
+SELECT f.src FROM file_ops f
+WHERE f.media_type = sqlc.arg(media_type) AND f.media_id = sqlc.arg(media_id)
+  AND f.kind = 'remove_dir' AND f.status = 'aborted'
+  AND NOT EXISTS (
+    SELECT 1 FROM file_ops o
+    WHERE o.group_id = f.group_id AND o.kind <> 'remove_dir' AND o.status = 'aborted'
+  );
