@@ -95,7 +95,10 @@ func (l *legacyMoveLibrary) dirIDThenSetAside(path string) (uint64, uint64) {
 	if err != nil {
 		l.t.Fatal(err)
 	}
-	st := info.Sys().(*syscall.Stat_t)
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		l.t.Fatal("no device and inode")
+	}
 	aside, err := os.MkdirTemp(l.dir, "set-aside-")
 	if err != nil {
 		l.t.Fatal(err)
