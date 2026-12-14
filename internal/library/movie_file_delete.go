@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
@@ -22,7 +23,8 @@ var ErrMovieFileNotFound = errors.New("movie file not found in library")
 // it into the movie recycle bin when one is configured. The catalog row is
 // deleted first, in the journal group's commit, so a crash never leaves a
 // catalogued file missing; the file goes once that commit lands. A row
-// whose file is already gone is only forgotten.
+// whose file is already gone is only forgotten. The file must be below a
+// root folder, the movie's own included, and one the service can remove.
 func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
 	q := s.store.ReadQueries()
 	row, err := q.GetMovieFile(ctx, id)
@@ -38,14 +40,6 @@ func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
 	}
 	defer lock.Unlock()
 
-	j, bin, err := s.movieJournal(ctx)
-	if err != nil {
-		return err
-	}
-	var opts []fsjournal.OpOption
-	if bin != "" {
-		opts = append(opts, fsjournal.RecycleTo(bin))
-	}
 	// An interrupted move's source removal needs the file this removes.
 	if err := s.SettleMovie(ctx, lock); err != nil {
 		return err
@@ -77,18 +71,41 @@ func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
 	} else if err != nil {
 		return fmt.Errorf("delete movie file %q: %w", row.Path, err)
 	}
+	roots, err := s.movieFileRoots(ctx, row.MovieID)
+	if err != nil {
+		return err
+	}
+	// The recycle bin is a journal root too, but never one a file is
+	// deleted from.
+	if _, _, err := importer.EnsureContainedInAny(roots, row.Path); err != nil {
+		return fmt.Errorf("delete movie file %q: %w", row.Path, err)
+	}
+	if reason, err := importer.Unremovable(row.Path); err != nil {
+		return fmt.Errorf("delete movie file %q: %w", row.Path, err)
+	} else if reason != "" {
+		return fmt.Errorf("refusing to delete movie file %q: %s", row.Path, reason)
+	}
+	bin, err := movieRecycleBin(ctx, q)
+	if err != nil {
+		return err
+	}
+	var opts []fsjournal.OpOption
 	if bin != "" {
 		// The journal never creates a root; make the bin durable first.
 		if err := importer.MkdirAllSynced(s.fs, bin); err != nil {
 			return fmt.Errorf("create recycle bin: %w", err)
 		}
+		opts = append(opts, fsjournal.RecycleTo(bin))
+		roots = append(roots, bin)
 	}
-	committed, err := runGroup(ctx, j, lock, forget, func(g *fsjournal.Group) (func() error, error) {
+	committed, err := runGroup(ctx, s.journal(roots...), lock, forget, func(g *fsjournal.Group) (func() error, error) {
 		g.Remove(row.Path, opts...)
 		return nil, nil
 	})
 	var catalogErr catalogError
 	switch {
+	case committed && errors.Is(err, errKept):
+		return fmt.Errorf("forgot movie file %d but kept %q: %w", row.ID, row.Path, err)
 	case committed:
 		if err != nil {
 			slog.WarnContext(ctx, "forgot the movie file; removing it waits for the movie's next change or startup",
@@ -100,4 +117,38 @@ func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
 	default:
 		return err
 	}
+}
+
+// movieFileRoots returns the directories a file of the movie may be
+// deleted from: the root folders, and the movie's own root folder, which
+// stays valid after it is unregistered.
+func (s *Service) movieFileRoots(ctx context.Context, movieID int64) ([]string, error) {
+	roots, err := configuredRootFolders(ctx, s.store)
+	if err != nil {
+		return nil, err
+	}
+	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
+	if err != nil {
+		return nil, fmt.Errorf("get movie %d: %w", movieID, err)
+	}
+	if strings.TrimSpace(movie.RootFolderPath) != "" {
+		roots = append(roots, movie.RootFolderPath)
+	}
+	return roots, nil
+}
+
+// movieRecycleBin returns the movie recycle bin, "" when none is set. A
+// relative bin is below the working directory, as imports have always
+// taken it; it is joined without cleaning, so a parent step in it is
+// still refused rather than resolved lexically.
+func movieRecycleBin(ctx context.Context, q *sqlc.Queries) (string, error) {
+	bin, err := importer.MovieRecycleBin(ctx, q)
+	if err != nil || bin == "" || filepath.IsAbs(bin) {
+		return bin, err
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolve recycle bin %q: %w", bin, err)
+	}
+	return wd + string(filepath.Separator) + bin, nil
 }

@@ -872,6 +872,11 @@ func (imp *Importer) fsys() fsjournal.FS {
 // the nearest existing one is resolved; an existing dir may itself be a
 // symlink, which is resolved once.
 func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
+	if hasDotDotSegment(dir) {
+		// Cleaning it away would create directories below the lexical
+		// parent, not below the parent of a symlink before it.
+		return fmt.Errorf("%q has a parent step", dir)
+	}
 	dir = filepath.Clean(dir)
 	if !filepath.IsAbs(dir) {
 		return fmt.Errorf("%q is not an absolute path", dir)
