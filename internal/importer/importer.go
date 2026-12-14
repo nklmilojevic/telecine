@@ -452,11 +452,13 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	if mode == TransferModeMove {
 		g.RemoveSource(primary.Path, destPath)
 		// The videos the scan rejected stay: rejecting a video proves
-		// nothing about whether it may go. The group records them as it
-		// leaves them, so a retry can tell what is left of this job from a
-		// video that arrived since.
-		for _, s := range scan.SkippedSamples {
-			g.Leave(s.Path)
+		// nothing about whether it may go. The group records them, and the
+		// job's other files, as it leaves them, so a retry can tell what is
+		// left of this job from a file that arrived since.
+		for _, path := range leftFiles(scan) {
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				g.Leave(path)
+			}
 		}
 	}
 
@@ -638,11 +640,11 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // importedFrom returns the committed placement the download at source
 // already went through, and the catalog entry that still holds its file. The
 // download's current primary video must be the file that placement took, as
-// it is now. With no video left, a placement whose group removed the source
-// counts; with only rejected videos left, it counts only when they are files
-// that group left, unchanged. The placed file must still be in the catalog,
-// at its own path or renamed, or have been replaced by a committed successor
-// that is; otherwise the download is imported again.
+// it is now. With no video taken, a placement whose group removed the
+// source counts only when every file still there is one that group left,
+// unchanged: the client may delete the download whole. The placed file must
+// still be in the catalog, at its own path or renamed, or have been replaced
+// by a committed successor that is; otherwise the download is imported again.
 func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
 	movieID := movie.ID
 	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
@@ -755,18 +757,15 @@ func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path st
 
 // currentPrimaryVideo returns the video an import of source would take
 // first, chosen as the import chooses it, or "" when source holds no video
-// at all. With only rejected videos left, left names them. settled is false
+// at all. With no video taken, left names every file there. settled is false
 // while a video is still being written.
 func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, left []string, settled bool, err error) {
 	scan, err := scanDownload(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
 	switch {
-	case errors.Is(err, ErrNoVideoFiles), errors.Is(err, ErrSourceNotFound):
+	case errors.Is(err, ErrSourceNotFound):
 		return "", nil, nil, true, nil
-	case errors.Is(err, ErrSampleOnly):
-		for _, s := range scan.SkippedSamples {
-			left = append(left, s.Path)
-		}
-		return "", nil, left, true, nil
+	case errors.Is(err, ErrNoVideoFiles), errors.Is(err, ErrSampleOnly):
+		return "", nil, leftFiles(scan), true, nil
 	case errors.Is(err, ErrDownloadNotReady):
 		return "", nil, nil, false, nil
 	case err != nil:
@@ -778,6 +777,16 @@ func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie
 		return "", nil, nil, false, fmt.Errorf("inspect download file %q: %w", primary, err)
 	}
 	return primary, info, nil, true, nil
+}
+
+// leftFiles lists what an import of scan takes nothing from: the videos
+// it rejected and the files it does not take for videos.
+func leftFiles(scan DownloadScanResult) []string {
+	left := slices.Clone(scan.NonVideoFiles)
+	for _, s := range scan.SkippedSamples {
+		left = append(left, s.Path)
+	}
+	return left
 }
 
 // leftByGroup reports whether every path in left is a file the group of p

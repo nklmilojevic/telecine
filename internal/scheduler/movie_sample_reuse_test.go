@@ -53,6 +53,7 @@ func moveWithFailedCleanup(t *testing.T, kind domain.DownloadClientKind) *movedJ
 	feature := filepath.Join(j.dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
 	seedFakeVideoFile(t, feature, "feature", j.now.Add(-2*time.Minute))
 	seedFakeVideoFile(t, filepath.Join(j.dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.sample.mkv"), "the job's sample", j.now.Add(-2*time.Minute))
+	seedFakeVideoFile(t, filepath.Join(j.dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.nfo"), "the job's notes", j.now.Add(-2*time.Minute))
 	completed := j.now.Add(-time.Minute).Truncate(time.Second)
 	// The service grabbed the release.
 	if _, err := j.st.WriteQueries().CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
@@ -149,12 +150,29 @@ func TestAReusedUsenetJobHoldingOnlyARejectedVideoIsNeverRemovedFromItsClient(t 
 }
 
 // A blackhole reports no job generation; once the moved job's cleanup
-// succeeds, its retry still completes it.
+// succeeds, its retry still completes it, with the files the move left.
 func TestAMovedBlackholeJobCompletesOnceItsCleanupSucceeds(t *testing.T) {
 	j := moveWithFailedCleanup(t, domain.DownloadClientKindBlackhole)
 	j.removalFails = false
 	j.retry()
 	if removed := j.client.snapshotRemoved(); len(removed) != 1 || removed[0] != "NZB-1" {
 		t.Fatalf("removed = %v, want the completed job", removed)
+	}
+}
+
+// A file the scan does not take as a video, arriving in a moved blackhole
+// job's directory beside the sample the move left, is not part of that
+// import: the retry keeps the directory, which the client deletes whole.
+func TestAMovedBlackholeJobKeepsAFileThatArrivedBesideWhatTheMoveLeft(t *testing.T) {
+	j := moveWithFailedCleanup(t, domain.DownloadClientKindBlackhole)
+	arrived := filepath.Join(j.dir, "Arrival.2016.2160p.NEW.mxf")
+	seedFakeVideoFile(t, arrived, "a video the scan does not recognise", j.now.Add(-time.Minute))
+	j.removalFails = false
+	j.retry()
+	if removed := j.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v from the client with a file no import accounts for", removed)
+	}
+	if _, err := os.Lstat(arrived); err != nil {
+		t.Fatalf("the arrived file: %v", err)
 	}
 }
