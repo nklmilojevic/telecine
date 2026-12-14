@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -168,9 +169,15 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 	return report, err
 }
 
-// removeStaleTemps deletes every regular *.telecine.tmp file under roots. No
-// group is open once journal recovery has run, so none of them is in use. A
-// root that fails does not stop the sweep of the others.
+// preJournalSubtitleTemp is the name the subtitle writer gave its temp files
+// before it ran on the journal.
+var preJournalSubtitleTemp = regexp.MustCompile(`^\.telecine-sub-[0-9]+\.tmp$`)
+
+// removeStaleTemps deletes every regular *.telecine.tmp file under roots,
+// and every .telecine-sub-<digits>.tmp the subtitle writer left before it
+// ran on the journal; that writer only ever renamed such a file into place.
+// No group is open once journal recovery has run, so none of them is in
+// use. A root that fails does not stop the sweep of the others.
 func (j *Journal) removeStaleTemps(ctx context.Context) ([]string, error) {
 	var removed []string
 	var errs []error
@@ -202,7 +209,7 @@ func (j *Journal) removeStaleTemps(ctx context.Context) ([]string, error) {
 				if err := walk(p); err != nil {
 					errs = append(errs, err)
 				}
-			case e.Type().IsRegular() && strings.HasSuffix(e.Name(), TempFileSuffix):
+			case e.Type().IsRegular() && (strings.HasSuffix(e.Name(), TempFileSuffix) || preJournalSubtitleTemp.MatchString(e.Name())):
 				if _, dup := seen[p]; dup {
 					continue
 				}
