@@ -26,7 +26,7 @@ func ownedSubtitles(video string) ([]ownedSubtitle, error) {
 	stem := strings.TrimSuffix(filepath.Base(video), ext)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("list the subtitles beside %q: %w", video, err)
 	}
 	for _, e := range entries {
 		name := e.Name()
