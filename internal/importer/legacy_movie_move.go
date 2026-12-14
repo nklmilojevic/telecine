@@ -386,7 +386,7 @@ func unremovable(root string) (string, error) {
 		return fmt.Sprintf("cannot remove %q from %q without write access to it", root, parent), nil
 	}
 	dirs := map[string]fs.FileInfo{parent: info}
-	euid := os.Geteuid()
+	caller := currentStickyCaller()
 	var reason string
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -403,7 +403,7 @@ func unremovable(root string) (string, error) {
 			reason = fmt.Sprintf("%q is on another mount than %q", path, parent)
 			return filepath.SkipAll
 		}
-		if dir := filepath.Dir(path); !stickyAllowsRemoval(dirs[dir], info, euid) {
+		if dir := filepath.Dir(path); !caller.mayRemove(dirs[dir], info) {
 			reason = fmt.Sprintf("the sticky directory %q does not let the service remove %q", dir, path)
 			return filepath.SkipAll
 		}
@@ -429,11 +429,19 @@ var sameMountAs = func(root string, info fs.FileInfo) (func(string, fs.FileInfo)
 	return c.SameMount, nil
 }
 
-// stickyAllowsRemoval reports whether the process with effective user euid
-// may rename or remove entry from dir: always, unless dir is sticky, where
-// only root and the owners of dir and of entry may.
-func stickyAllowsRemoval(dir, entry fs.FileInfo, euid int) bool {
-	if dir.Mode()&fs.ModeSticky == 0 || euid == 0 {
+// stickyCaller is the process asking to remove an entry of a directory
+// that may be sticky: its effective user, and whether the kernel lets it
+// override the sticky bit.
+type stickyCaller struct {
+	euid      int
+	overrides bool
+}
+
+// mayRemove reports whether c may rename or remove entry from dir: always,
+// unless dir is sticky, where only a process that overrides the sticky bit
+// and the owners of dir and of entry may.
+func (c stickyCaller) mayRemove(dir, entry fs.FileInfo) bool {
+	if dir.Mode()&fs.ModeSticky == 0 || c.overrides {
 		return true
 	}
 	owner := func(fi fs.FileInfo) int {
@@ -442,7 +450,7 @@ func stickyAllowsRemoval(dir, entry fs.FileInfo, euid int) bool {
 		}
 		return -1
 	}
-	return owner(dir) == euid || owner(entry) == euid
+	return owner(dir) == c.euid || owner(entry) == c.euid
 }
 
 // writable reports whether the service may add and remove entries in the

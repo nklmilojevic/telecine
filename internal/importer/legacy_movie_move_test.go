@@ -411,16 +411,17 @@ func TestARemovalFromAStickyDirectoryNeedsTheDirectoryOrTheEntry(t *testing.T) {
 	for _, c := range []struct {
 		name      string
 		dir, file fs.FileInfo
-		euid      int
+		caller    stickyCaller
 		want      bool
 	}{
-		{"a shared sticky directory and another account's file", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, other), service, false},
-		{"the service's own file", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, service), service, true},
-		{"the service's own sticky directory", owned(fs.ModeDir|fs.ModeSticky|0o777, service), owned(0o644, other), service, true},
-		{"a directory without the sticky bit", owned(fs.ModeDir|0o777, other), owned(0o644, other), service, true},
-		{"root", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, other), 0, true},
+		{"a shared sticky directory and another account's file", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, other), stickyCaller{euid: service}, false},
+		{"the service's own file", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, service), stickyCaller{euid: service}, true},
+		{"the service's own sticky directory", owned(fs.ModeDir|fs.ModeSticky|0o777, service), owned(0o644, other), stickyCaller{euid: service}, true},
+		{"a directory without the sticky bit", owned(fs.ModeDir|0o777, other), owned(0o644, other), stickyCaller{euid: service}, true},
+		{"a process allowed to override the sticky bit", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, other), stickyCaller{euid: service, overrides: true}, true},
+		{"root without leave to override the sticky bit", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, other), stickyCaller{euid: 0}, false},
 	} {
-		if got := stickyAllowsRemoval(c.dir, c.file, c.euid); got != c.want {
+		if got := c.caller.mayRemove(c.dir, c.file); got != c.want {
 			t.Errorf("%s: removal allowed = %v, want %v", c.name, got, c.want)
 		}
 	}
