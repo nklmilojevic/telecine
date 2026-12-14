@@ -2,6 +2,8 @@ package importer
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -376,3 +378,62 @@ func TestStartupKeepsAStagedTreeItCannotRemoveFrom(t *testing.T) {
 	e.startup("")
 	assertFile(t, filepath.Join(extras, "trailer.mkv"), "trailer")
 }
+
+func TestStartupKeepsAStagedTreeWhoseMountsItCannotVerify(t *testing.T) {
+	for name, check := range map[string]func(string, fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error){
+		"checker": func(string, fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
+			return nil, errors.New("no mount identity on this kernel")
+		},
+		"entry": func(string, fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
+			return func(string, fs.FileInfo) (bool, error) { return false, errors.New("no mount identity on this kernel") }, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			saved := sameMountAs
+			sameMountAs = check
+			t.Cleanup(func() { sameMountAs = saved })
+			e := newLegacyEnv(t)
+			_, staging, _, _ := e.crossDeviceMove(true)
+
+			if r := e.startup(""); len(r.Problems) == 0 {
+				t.Fatal("cleanup of a tree with unverified mounts was adopted without a problem")
+			}
+			assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
+		})
+	}
+}
+
+func TestARemovalFromAStickyDirectoryNeedsTheDirectoryOrTheEntry(t *testing.T) {
+	const service, other = 1000, 2000
+	owned := func(mode fs.FileMode, uid uint32) fs.FileInfo {
+		return fakeInfo{mode: mode, st: &syscall.Stat_t{Uid: uid}}
+	}
+	for _, c := range []struct {
+		name      string
+		dir, file fs.FileInfo
+		euid      int
+		want      bool
+	}{
+		{"a shared sticky directory and another account's file", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, other), service, false},
+		{"the service's own file", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, service), service, true},
+		{"the service's own sticky directory", owned(fs.ModeDir|fs.ModeSticky|0o777, service), owned(0o644, other), service, true},
+		{"a directory without the sticky bit", owned(fs.ModeDir|0o777, other), owned(0o644, other), service, true},
+		{"root", owned(fs.ModeDir|fs.ModeSticky|0o777, other), owned(0o644, other), 0, true},
+	} {
+		if got := stickyAllowsRemoval(c.dir, c.file, c.euid); got != c.want {
+			t.Errorf("%s: removal allowed = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+type fakeInfo struct {
+	mode fs.FileMode
+	st   *syscall.Stat_t
+}
+
+func (i fakeInfo) Name() string       { return "entry" }
+func (i fakeInfo) Size() int64        { return 0 }
+func (i fakeInfo) Mode() fs.FileMode  { return i.mode }
+func (i fakeInfo) ModTime() time.Time { return time.Time{} }
+func (i fakeInfo) IsDir() bool        { return i.mode.IsDir() }
+func (i fakeInfo) Sys() any           { return i.st }

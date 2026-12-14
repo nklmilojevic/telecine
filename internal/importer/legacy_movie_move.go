@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -367,21 +368,25 @@ func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string
 
 // unremovable returns why the journal could not remove the tree at root:
 // an entry on another mount than root's parent, which a removal would
-// reach into, or a directory, root's parent included, the service cannot
-// write and search, where it could not hold a file before removing it.
+// reach into, or one whose mount it cannot tell; a directory, root's parent
+// included, the service cannot write and search, where it could not hold a
+// file before removing it; or an entry of a sticky directory the service
+// may not rename.
 func unremovable(root string) (string, error) {
 	parent := filepath.Dir(root)
 	info, err := os.Lstat(parent)
 	if err != nil {
 		return "", err
 	}
-	checker, err := mounts.NewChecker(parent, info)
+	sameMount, err := sameMountAs(parent, info)
 	if err != nil {
-		return "", err
+		return fmt.Sprintf("cannot tell which mount %q is on: %v", parent, err), nil
 	}
 	if !writable(parent) {
 		return fmt.Sprintf("cannot remove %q from %q without write access to it", root, parent), nil
 	}
+	dirs := map[string]fs.FileInfo{parent: info}
+	euid := os.Geteuid()
 	var reason string
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -391,19 +396,53 @@ func unremovable(root string) (string, error) {
 		if err != nil {
 			return err
 		}
-		if same, err := checker.SameMount(path, info); err != nil {
-			return err
+		if same, err := sameMount(path, info); err != nil {
+			reason = fmt.Sprintf("cannot tell whether %q is on the mount of %q: %v", path, parent, err)
+			return filepath.SkipAll
 		} else if !same {
 			reason = fmt.Sprintf("%q is on another mount than %q", path, parent)
 			return filepath.SkipAll
 		}
-		if d.IsDir() && !writable(path) {
-			reason = fmt.Sprintf("cannot remove files from %q without write access to it", path)
+		if dir := filepath.Dir(path); !stickyAllowsRemoval(dirs[dir], info, euid) {
+			reason = fmt.Sprintf("the sticky directory %q does not let the service remove %q", dir, path)
 			return filepath.SkipAll
+		}
+		if d.IsDir() {
+			if !writable(path) {
+				reason = fmt.Sprintf("cannot remove files from %q without write access to it", path)
+				return filepath.SkipAll
+			}
+			dirs[path] = info
 		}
 		return nil
 	})
 	return reason, err
+}
+
+// sameMountAs returns a check of whether an entry is on the mount of the
+// directory root; tests replace it to stand in for a kernel that cannot tell.
+var sameMountAs = func(root string, info fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
+	c, err := mounts.NewChecker(root, info)
+	if err != nil {
+		return nil, err
+	}
+	return c.SameMount, nil
+}
+
+// stickyAllowsRemoval reports whether the process with effective user euid
+// may rename or remove entry from dir: always, unless dir is sticky, where
+// only root and the owners of dir and of entry may.
+func stickyAllowsRemoval(dir, entry fs.FileInfo, euid int) bool {
+	if dir.Mode()&fs.ModeSticky == 0 || euid == 0 {
+		return true
+	}
+	owner := func(fi fs.FileInfo) int {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			return int(st.Uid)
+		}
+		return -1
+	}
+	return owner(dir) == euid || owner(entry) == euid
 }
 
 // writable reports whether the service may add and remove entries in the
