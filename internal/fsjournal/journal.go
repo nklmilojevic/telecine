@@ -512,7 +512,8 @@ func (g *Group) cleanPath(what string, p *string) bool {
 
 // Leave records the file at path as left where it is: the group never
 // touches it, and its identity at Intend is kept with the group's ops, so a
-// later caller can tell it from a file that arrived since.
+// later caller can tell it from a file that arrived since. A file Intend
+// cannot read, or finds gone, is not recorded.
 func (g *Group) Leave(path string) {
 	if g.stage != stageBuilding {
 		g.err = errors.Join(g.err, errors.New("cannot leave a file after Intend"))
@@ -615,6 +616,12 @@ func (g *Group) Intend(ctx context.Context) error {
 			return fmt.Errorf("%q is left by the group and cannot be changed by it", path)
 		}
 		id, _, err := captureIdentity(ctx, g.j.fs, path)
+		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+			// A file the group cannot read, or that is gone, is not pinned:
+			// it never passes for one the group left.
+			delete(g.left, path)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("left file: %w", err)
 		}

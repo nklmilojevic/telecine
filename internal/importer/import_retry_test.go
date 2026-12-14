@@ -812,3 +812,45 @@ func TestAnUpgradeRecyclesIntoABinThatIsASymlink(t *testing.T) {
 		t.Fatalf("the bin symlink was replaced: %v", err)
 	}
 }
+
+func TestAMoveImportsPastAnUnreadableSidecarAndItsRetryKeepsTheDownload(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	env := setupTestEnv(t)
+	dir := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+	feature := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, feature, 3, env.now.Add(-time.Minute))
+	nfo := filepath.Join(dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.nfo")
+	if err := os.WriteFile(nfo, []byte("notes"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(nfo, 0o644) })
+	failed := false
+	first := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.FS = hookfs.New(func(op, from, to string) error {
+			if !failed && op == "rename" && filepath.Base(from) == filepath.Base(feature) && fsjournal.IsHoldDir(filepath.Base(filepath.Dir(to))) {
+				failed = true
+				return syscall.EIO
+			}
+			return nil
+		})
+	})
+	req := importer.ImportRequest{
+		DownloadID: "dl-1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP", SourcePath: dir, MovieID: env.movie.ID,
+		Protocol: domain.ProtocolUsenet, TransferMode: importer.TransferModeMove,
+	}
+	// Removing the moved feature fails after commit, so a retry follows.
+	if res, err := first.ImportDownload(context.Background(), req); err == nil || res == nil || res.MovieFile.ID == 0 {
+		t.Fatalf("import = %+v, %v; want the movie imported with its cleanup pending", res, err)
+	}
+	// The sidecar it could not read is not proven to be the job's, so the
+	// retry does not take the download for an import the client may delete.
+	retry, err := newTestImporter(env).ImportDownload(context.Background(), req)
+	if retry != nil && retry.AlreadyImported {
+		t.Fatalf("retry = %+v, %v; want the download kept", retry, err)
+	}
+	if _, err := os.Lstat(nfo); err != nil {
+		t.Fatalf("the unreadable sidecar: %v", err)
+	}
+}
