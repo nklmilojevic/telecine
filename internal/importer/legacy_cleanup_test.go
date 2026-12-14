@@ -615,3 +615,23 @@ func TestAnAdoptedSourceRemovalRecoveryRefusedKeepsTheCleanupPending(t *testing.
 		t.Fatalf("cleanup pending = %v, %v once the kept source is gone", pending, err)
 	}
 }
+
+func TestStartupRemovesTheEmptyHoldAnInterruptedLegacyUnlinkLeft(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	moved := e.write("downloads/A/movie.mkv", "new release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindSource, moved, keeper)
+	// The old code unlinked the held source and stopped before removing
+	// its hold.
+	hold := a.sourceHoldPath(moved)
+	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(moved); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, []string{filepath.Dir(hold), moved}, keeper)
+}

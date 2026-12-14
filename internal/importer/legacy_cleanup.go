@@ -256,7 +256,13 @@ func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendi
 				return nil, nil, why
 			}
 			if !found {
-				continue
+				// The old code may have unlinked the held source and stopped
+				// before removing its hold; replay removes the empty hold.
+				if info, err := os.Lstat(filepath.Dir(op.Hold)); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+					continue
+				} else if err != nil {
+					return nil, nil, fmt.Sprintf("inspect hold %q: %v", filepath.Dir(op.Hold), err)
+				}
 			}
 			roots = append(roots, filepath.Dir(op.Src))
 		case pendingCleanupKindReplaced:
