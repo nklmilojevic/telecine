@@ -118,3 +118,39 @@ func TestFailedUsenetTVDownloadWithARolledBackImportStaysInClient(t *testing.T) 
 	}
 	f.failLater()
 }
+
+// A torrent whose client gives no time it was added names no generation for
+// an import to record, so a failure keeps its data.
+func TestFailedTorrentTVDownloadWithoutAnAddedTimeStaysInClient(t *testing.T) {
+	f := newFailedImportFixture(t, domain.DownloadClientKindQBittorrent, domain.ProtocolTorrent)
+	f.item.AddedAt = nil
+	if err := os.MkdirAll(filepath.Dir(f.dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere.srt"), f.dest); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.poll(); res.Imported != 0 {
+		t.Fatalf("poll = %+v; want the import blocked by the symlink", res)
+	}
+	f.failLater()
+}
+
+// A torrent added again under the same hash is a new download: an import
+// attempt of the earlier one does not keep it when it fails.
+func TestFailedTorrentReaddedAfterAnEarlierImportIsRemoved(t *testing.T) {
+	f := newFailedImportFixture(t, domain.DownloadClientKindQBittorrent, domain.ProtocolTorrent)
+	if err := os.MkdirAll(filepath.Join(f.dest, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.poll(); res.Imported != 0 {
+		t.Fatalf("poll = %+v; want the import rolled back by the blocked subtitle", res)
+	}
+	readded := f.now.Add(-time.Minute)
+	f.item.AddedAt = &readded
+	f.item.Status = download.ItemStatusFailed
+	f.poll()
+	if removed := f.client.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("removals = %v; want the re-added download that never imported removed", removed)
+	}
+}

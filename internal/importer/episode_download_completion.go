@@ -73,11 +73,17 @@ func EpisodeDownloadImportStarted(ctx context.Context, st *store.Store, key Epis
 }
 
 // EpisodeDownloadImportAttempted reports whether an import of the client's
-// download was ever planned, in any generation: its files may be all that
-// is left of what that import read.
-func EpisodeDownloadImportAttempted(ctx context.Context, st *store.Store, clientID int64, downloadID string) (bool, error) {
-	return st.ReadQueries().HasEpisodeImportAttemptForDownloadID(ctx, sqlc.HasEpisodeImportAttemptForDownloadIDParams{
-		ClientID: clientID, DownloadID: strings.ToUpper(strings.TrimSpace(downloadID)),
+// download was planned in generation, or in any generation when generation
+// is zero: its files may be all that is left of what that import read.
+func EpisodeDownloadImportAttempted(ctx context.Context, st *store.Store, clientID int64, downloadID string, generation time.Time) (bool, error) {
+	downloadID = strings.ToUpper(strings.TrimSpace(downloadID))
+	if generation.IsZero() {
+		return st.ReadQueries().HasEpisodeImportAttemptForDownloadID(ctx, sqlc.HasEpisodeImportAttemptForDownloadIDParams{
+			ClientID: clientID, DownloadID: downloadID,
+		})
+	}
+	return st.ReadQueries().HasEpisodeImportAttemptForGeneration(ctx, sqlc.HasEpisodeImportAttemptForGenerationParams{
+		ClientID: clientID, DownloadID: downloadID, Generation: generation.UTC().Format(time.RFC3339Nano),
 	})
 }
 

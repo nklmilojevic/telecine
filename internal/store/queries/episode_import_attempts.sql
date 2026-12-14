@@ -31,3 +31,6 @@ UPDATE episode_import_attempts SET plan_json = ? WHERE id = ?;
 
 -- name: HasEpisodeImportAttemptForDownloadID :one
 SELECT EXISTS (SELECT 1 FROM episode_import_attempts WHERE client_id = ? AND download_id = ?);
+
+-- name: HasEpisodeImportAttemptForGeneration :one
+SELECT EXISTS (SELECT 1 FROM episode_import_attempts WHERE client_id = ? AND download_id = ? AND generation = ?);
