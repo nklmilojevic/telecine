@@ -356,7 +356,9 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				return nil, nil, fmt.Sprintf("moved source %q was not proven to match its copy %q", a.Path, a.KeepPath)
 			}
 			op.Hold = a.sourceHoldPath(op.Src)
-			found, why := foundHolding(ctx, a.Identity.ContentHash, op.Src, op.Hold)
+			// The hold first: the download may have written another file
+			// at the source's name since, which replay leaves alone.
+			found, why := foundHolding(ctx, a.Identity.ContentHash, op.Hold, op.Src)
 			if why != "" {
 				return nil, nil, why
 			}

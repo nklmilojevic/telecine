@@ -1345,3 +1345,29 @@ func TestStartupPublishesTheVerifiedStageOfAnInterruptedSubtitleReplacement(t *t
 		t.Fatalf("subtitle = %q, %v; want the staged one installed", got, err)
 	}
 }
+
+// A move that stopped after parking its source is finished from the hold
+// even when the download wrote a different file at the source's name since;
+// that file is left alone.
+func TestStartupFinishesAHeldLegacyMoveWhoseSourceNameWasReused(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "episode")
+	e.catalogEpisode(keeper)
+	source := e.write("downloads/S/episode.mkv", "episode")
+	a := e.action(pendingCleanupKindSource, source, keeper)
+	hold := a.sourceHoldPath(source)
+	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(source, hold); err != nil {
+		t.Fatal(err)
+	}
+	e.write("downloads/S/episode.mkv", "a later download")
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+
+	e.finished(e.startup(""), key, []string{hold}, keeper)
+	if got, err := os.ReadFile(source); err != nil || string(got) != "a later download" {
+		t.Fatalf("file at the reused name = %q, %v", got, err)
+	}
+}
