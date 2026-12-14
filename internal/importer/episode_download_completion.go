@@ -192,6 +192,7 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 		return fmt.Errorf("list episode import receipts for attempt %d: %w", attempt.ID, err)
 	}
 	proofs := make(videoProofs)
+	var installed []string
 	imported := make(map[int64]struct{}, len(plan.EpisodeIDs))
 	for _, receipt := range receipts {
 		var video committedEpisodeVideo
@@ -209,6 +210,7 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 			}
 			return fmt.Errorf("verify video imported from %q: %w", receipt.SourcePath, err)
 		}
+		installed = append(installed, video.Destination)
 		for _, id := range video.EpisodeIDs {
 			imported[id] = struct{}{}
 		}
@@ -225,7 +227,7 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 	} else if open {
 		return errors.New("file operations of this series are unfinished")
 	}
-	if err := keptInDownload(ctx, q, key.SeriesID, plan.SourceRoot); err != nil {
+	if err := keptInDownload(ctx, q, key.SeriesID, plan.SourceRoot, installed); err != nil {
 		return err
 	}
 	for _, path := range plan.Unplaced {
@@ -256,26 +258,67 @@ func (imp *Importer) proveEpisodeImport(ctx context.Context, attempt sqlc.Episod
 
 // keptInDownload fails while root still holds a file whose removal the
 // journal refused for the series: the file there is not what the import
-// placed, so deleting the download would lose it.
-func keptInDownload(ctx context.Context, q *sqlc.Queries, seriesID int64, root string) error {
+// placed, so deleting the download would lose it. A hold always counts. A
+// file at a refused source no longer counts once it is proven to be what an
+// import took: the source of a committed placement that still holds the
+// placed content, or a hard link of an installed video the attempt's
+// receipts verified. A group that rolled back refused nothing, and a later
+// download may reuse the path; either way such a file is accounted for.
+func keptInDownload(ctx context.Context, q *sqlc.Queries, seriesID int64, root string, installed []string) error {
 	refused, err := fsjournal.RefusedSourceRemovals(ctx, q, fsjournal.Series(seriesID))
 	if err != nil {
 		return fmt.Errorf("list refused source removals: %w", err)
 	}
 	root = filepath.Clean(root)
+	var placed []fsjournal.ImportedSource
 	for _, r := range refused {
 		for _, p := range []string{r.Src, r.Hold} {
 			if p == "" || (p != root && !isWithinDir(root, p)) {
 				continue
 			}
-			if _, err := os.Lstat(p); err == nil {
-				return fmt.Errorf("%q was kept in the download because it was not proven to be the imported file", p)
-			} else if !errors.Is(err, fs.ErrNotExist) {
+			info, err := os.Lstat(p)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			} else if err != nil {
 				return err
 			}
+			if p == r.Src {
+				if placed == nil {
+					if placed, err = fsjournal.ImportedSources(ctx, q, fsjournal.Series(seriesID)); err != nil {
+						return fmt.Errorf("list committed imports: %w", err)
+					}
+				}
+				imported, err := takenByImport(ctx, p, info, placed, installed)
+				if err != nil {
+					return err
+				}
+				if imported {
+					continue
+				}
+			}
+			return fmt.Errorf("%q was kept in the download because it was not proven to be the imported file", p)
 		}
 	}
 	return nil
+}
+
+// takenByImport reports whether the download file at path is proven to be
+// what an import took.
+func takenByImport(ctx context.Context, path string, info fs.FileInfo, placed []fsjournal.ImportedSource, installed []string) (bool, error) {
+	for _, dest := range installed {
+		if dinfo, err := os.Lstat(dest); err == nil && dinfo.Mode().IsRegular() && os.SameFile(info, dinfo) {
+			return true, nil
+		}
+	}
+	for _, p := range placed {
+		if p.Src != path || !p.SrcID.Describes(info) {
+			continue
+		}
+		if ok, err := stillPlacedContent(ctx, p, path, info); err != nil || ok {
+			return ok, err
+		}
+	}
+	return false, nil
 }
 
 // sourceVideoInventory lists every video file under root, which may itself be a file.
