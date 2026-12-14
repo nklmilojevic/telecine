@@ -283,26 +283,14 @@ func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendi
 			if why != "" {
 				return nil, nil, why
 			}
-			if p.bin == "" {
-				if !found {
-					continue
-				}
-				break
-			}
 			logical := op.Src
 			if strings.HasSuffix(op.Src, BackupFileSuffix) {
 				logical = op.Dst
 			}
-			// The journal follows no symlink below the bin, so the target is
-			// named as it resolves; it must still be in the bin.
-			target := physicalPath(legacyRecycleBase(root, logical, p.bin))
-			if realBin := physicalPath(p.bin); target != realBin && !isWithinDir(realBin, target) {
-				return nil, nil, fmt.Sprintf("recycle target for %q resolves to %q, outside the bin %q", a.Path, target, realBin)
-			}
 			if !found {
 				// A cross-device recycle of the old code may have stopped
 				// with its copy in the bin and the original parked.
-				legacy, why := legacyRecycleHold(ctx, a, op.Src, target)
+				legacy, why := p.legacyRecycleHold(ctx, a, op.Src, logical)
 				if why != "" {
 					return nil, nil, why
 				}
@@ -311,6 +299,15 @@ func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendi
 				}
 				op.Hold, op.RecycleTo, op.RecycleID = legacy.hold, legacy.copy, legacy.copyID
 				break
+			}
+			if p.bin == "" {
+				break
+			}
+			// The journal follows no symlink below the bin, so the target is
+			// named as it resolves; it must still be in the bin.
+			target := physicalPath(legacyRecycleBase(root, logical, p.bin))
+			if realBin := physicalPath(p.bin); target != realBin && !isWithinDir(realBin, target) {
+				return nil, nil, fmt.Sprintf("recycle target for %q resolves to %q, outside the bin %q", a.Path, target, realBin)
 			}
 			target, err := p.imp.freeRecycleTarget(target, func(path string) bool {
 				path = physicalPath(path)
@@ -402,42 +399,109 @@ type legacyRecycle struct {
 	copyID     fsjournal.Identity
 }
 
-// legacyRecycleHold finds the copy and parked original a cross-device
-// recycle of the old code left for the replaced file a recorded: a bin
-// entry at target, or beside it with a timestamp, holding a's bytes, and the
-// hold the old code derived from that copy, holding them too.
-func legacyRecycleHold(ctx context.Context, a pendingCleanupAction, src, target string) (*legacyRecycle, string) {
-	ext := filepath.Ext(target)
-	stem := filepath.Base(strings.TrimSuffix(target, ext))
-	entries, err := os.ReadDir(filepath.Dir(target))
+// legacyRecycleHold finds the original a cross-device recycle of the old
+// code parked for the replaced file a recorded at src, and the copy it left
+// in the bin. The old code parked the original beside src, in the hold of a
+// source action for that copy, so the hold's name proves which copy it was:
+// the copy is looked for wherever the old code could have named it, under
+// any root folder holding the file and with the bin as configured or as it
+// resolved. A parked original whose copy is not proven is kept.
+func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupAction, src, logical string) (*legacyRecycle, string) {
+	dir, base := filepath.Dir(src), filepath.Base(src)
+	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ""
 	} else if err != nil {
-		return nil, fmt.Sprintf("read recycle bin %q: %v", filepath.Dir(target), err)
+		return nil, fmt.Sprintf("read %q: %v", dir, err)
 	}
+	var held []string
 	for _, e := range entries {
-		name := e.Name()
-		if name != filepath.Base(target) && (!strings.HasPrefix(name, stem+".") || !strings.HasSuffix(name, ext)) {
+		if !e.IsDir() || !isSourceHoldDir(e.Name()) {
 			continue
 		}
-		copied := filepath.Join(filepath.Dir(target), name)
-		hold := newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, src, copied, a.Identity).sourceHoldPath(src)
-		if _, err := os.Lstat(hold); err != nil {
-			continue
+		if _, err := os.Lstat(filepath.Join(dir, e.Name(), base)); err == nil {
+			held = append(held, e.Name())
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Sprintf("inspect hold %q: %v", filepath.Join(dir, e.Name()), err)
 		}
-		if why := holdsDigest(ctx, hold, a.Identity.ContentHash); why != "" {
-			return nil, "parked original " + why
-		}
-		if why := holdsDigest(ctx, copied, a.Identity.ContentHash); why != "" {
-			return nil, "recycle copy " + why
-		}
-		id, err := captureFileIdentity(ctx, copied)
-		if err != nil {
-			return nil, fmt.Sprintf("inspect recycle copy %q: %v", copied, err)
-		}
-		return &legacyRecycle{hold: hold, copy: copied, copyID: fsjournal.Identity(id)}, ""
 	}
-	return nil, ""
+	if len(held) == 0 {
+		return nil, ""
+	}
+	copies, why := p.legacyRecycleCopies(logical)
+	if why != "" {
+		return nil, why
+	}
+	for _, copied := range copies {
+		for _, spelling := range uniquePaths(src, physicalPath(src)) {
+			name := filepath.Base(filepath.Dir(newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, spelling, copied, a.Identity).sourceHoldPath(spelling)))
+			if !slices.Contains(held, name) {
+				continue
+			}
+			hold := filepath.Join(dir, name, base)
+			if why := holdsDigest(ctx, hold, a.Identity.ContentHash); why != "" {
+				return nil, "parked original " + why
+			}
+			if why := holdsDigest(ctx, copied, a.Identity.ContentHash); why != "" {
+				return nil, "recycle copy " + why
+			}
+			id, err := captureFileIdentity(ctx, copied)
+			if err != nil {
+				return nil, fmt.Sprintf("inspect recycle copy %q: %v", copied, err)
+			}
+			return &legacyRecycle{hold: hold, copy: copied, copyID: fsjournal.Identity(id)}, ""
+		}
+	}
+	return nil, fmt.Sprintf("an original of %q is parked in %q and no recycle copy of it is proven", src, filepath.Join(dir, held[0]))
+}
+
+// legacyRecycleCopies lists the bin entries the old code could have copied
+// the file at logical to, each named as it resolves: the mirrored path, or
+// beside it with a timestamp.
+func (p legacyPlan) legacyRecycleCopies(logical string) ([]string, string) {
+	if p.bin == "" {
+		return nil, ""
+	}
+	var out []string
+	for _, l := range uniquePaths(logical, physicalPath(logical)) {
+		for _, r := range p.roots {
+			if r = filepath.Clean(r); !isWithinDir(r, l) {
+				continue
+			}
+			for _, bin := range uniquePaths(p.bin, physicalPath(p.bin)) {
+				target := legacyRecycleBase(r, l, bin)
+				ext := filepath.Ext(target)
+				stem := filepath.Base(strings.TrimSuffix(target, ext))
+				entries, err := os.ReadDir(filepath.Dir(target))
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				} else if err != nil {
+					return nil, fmt.Sprintf("read recycle bin %q: %v", filepath.Dir(target), err)
+				}
+				resolved := physicalPath(filepath.Dir(target))
+				for _, e := range entries {
+					name := e.Name()
+					if name != filepath.Base(target) && (!strings.HasPrefix(name, stem+".") || !strings.HasSuffix(name, ext)) {
+						continue
+					}
+					if c := filepath.Join(resolved, name); !slices.Contains(out, c) {
+						out = append(out, c)
+					}
+				}
+			}
+		}
+	}
+	return out, ""
+}
+
+func uniquePaths(paths ...string) []string {
+	var out []string
+	for _, p := range paths {
+		if p = filepath.Clean(p); !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // recycleBinSetting returns the recycle bin configured in the media

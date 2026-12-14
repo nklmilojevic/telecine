@@ -636,6 +636,87 @@ func TestStartupRemovesTheEmptyHoldAnInterruptedLegacyUnlinkLeft(t *testing.T) {
 	e.finished(e.startup(e.bin), key, []string{filepath.Dir(hold), moved}, keeper)
 }
 
+// parkLegacyRecycle makes the state a cross-device recycle of the old code
+// left when it stopped: old copied to copied, then parked in the hold it
+// derived from src and that copy. It returns the hold.
+func (e *legacyEnv) parkLegacyRecycle(a pendingCleanupAction, src, old, copied string) string {
+	e.t.Helper()
+	hold := newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, src, copied, a.Identity).sourceHoldPath(src)
+	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.Rename(old, hold); err != nil {
+		e.t.Fatal(err)
+	}
+	return hold
+}
+
+func TestStartupFindsALegacyRecycleCopyUnderTheFirstMatchingRoot(t *testing.T) {
+	e := newLegacyEnv(t)
+	lib := filepath.Join(e.dir, "lib")
+	e.movies = filepath.Join(lib, "movies")
+	keeper := e.write("lib/movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("lib/movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	// The old code took the first root folder that held the file, lib, and
+	// mirrored the file below it.
+	copied := e.write("recycle/movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{lib, e.movies}, RecycleBinPath: e.bin})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v", err)
+	}
+	e.finished(r, key, []string{hold, filepath.Dir(hold), old}, keeper, copied)
+}
+
+func TestStartupKeepsALegacyRecycleWhoseOriginalIsParkedOnceTheBinIsDisabled(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.keptUnchanged(e.startup(""), key, hold, copied, keeper)
+}
+
+func TestStartupKeepsALegacyRecycleWhoseOriginalIsParkedOnceTheBinMoved(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.keptUnchanged(e.startup(filepath.Join(e.dir, "new-bin")), key, hold, copied, keeper)
+}
+
+func TestStartupFindsALegacyRecycleCopyThroughASymlinkedBin(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	link := filepath.Join(e.dir, "bin-link")
+	if err := os.Symlink(e.bin, link); err != nil {
+		t.Fatal(err)
+	}
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	// The old code named the copy as the bin resolved.
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(link), key, []string{hold, filepath.Dir(hold), old}, keeper, copied)
+}
+
 func TestStartupRecyclesThroughASymlinkedDirectoryInsideTheBin(t *testing.T) {
 	e := newLegacyEnv(t)
 	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
