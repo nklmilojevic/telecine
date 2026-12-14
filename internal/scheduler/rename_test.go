@@ -614,15 +614,17 @@ func strandRenameUnderAReplacement(t *testing.T, st *store.Store, media fsjourna
 	writeFile(t, old, "replacement")
 }
 
-func TestRenamesStopWhenAnEarlierRenamesUndoIsRefused(t *testing.T) {
+func TestRenamesStayStoppedWhileAnEarlierRenamesUndoIsRefused(t *testing.T) {
 	ctx := context.Background()
 	t.Run("movies", func(t *testing.T) {
 		f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
 		old, aside := filepath.Join(f.dir, "arrival.2016.web.mkv"), filepath.Join(f.dir, "aside.mkv")
 		strandRenameUnderAReplacement(t, f.st, fsjournal.Movie(f.movieID), filepath.Dir(f.dir), old, aside)
 
-		if _, err := f.svc.RenameFiles(ctx, f.movieID, nil); err == nil {
-			t.Fatal("RenameFiles planned from a catalog naming a replacement of the file")
+		for range 2 {
+			if _, err := f.svc.RenameFiles(ctx, f.movieID, nil); err == nil {
+				t.Fatal("RenameFiles planned from a catalog naming a replacement of the file")
+			}
 		}
 		if readFile(t, old) != "replacement" || readFile(t, aside) != "movie-bytes" {
 			t.Fatalf("old name holds %q, aside holds %q", readFile(t, old), readFile(t, aside))
@@ -636,8 +638,10 @@ func TestRenamesStopWhenAnEarlierRenamesUndoIsRefused(t *testing.T) {
 		old, aside := filepath.Join(f.dir, "severance - s01e01.mkv"), filepath.Join(f.dir, "aside.mkv")
 		strandRenameUnderAReplacement(t, f.st, fsjournal.Series(f.seriesID), filepath.Dir(filepath.Dir(f.dir)), old, aside)
 
-		if _, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err == nil {
-			t.Fatal("RenameSeries planned from a catalog naming a replacement of the file")
+		for range 2 {
+			if _, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err == nil {
+				t.Fatal("RenameSeries planned from a catalog naming a replacement of the file")
+			}
 		}
 		if readFile(t, old) != "replacement" || readFile(t, aside) != "episode-bytes" {
 			t.Fatalf("old name holds %q, aside holds %q", readFile(t, old), readFile(t, aside))

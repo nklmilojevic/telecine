@@ -977,7 +977,9 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 				}
 				return syncDirs(fsys, filepath.Dir(o.dst))
 			}
-			return refuse("%q is occupied; renamed entry kept at %q", o.src, o.dst)
+			// The op stays open: closing it would leave the catalog naming
+			// whatever took the original name.
+			return fmt.Errorf("%q is occupied; renamed entry kept at %q until it is free", o.src, o.dst)
 		}
 		if o.kind == KindRename {
 			err = renameNoReplaceOrLink(fsys, o.dst, o.src)
