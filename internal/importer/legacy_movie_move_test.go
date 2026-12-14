@@ -470,3 +470,26 @@ func (i fakeInfo) Mode() fs.FileMode  { return i.mode }
 func (i fakeInfo) ModTime() time.Time { return time.Time{} }
 func (i fakeInfo) IsDir() bool        { return i.mode.IsDir() }
 func (i fakeInfo) Sys() any           { return i.st }
+
+func TestStartupPointsTheMovieAtItsStagedFolderWhenAnOccupiedOriginalBlocksALegacyCrossDeviceUndo(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig, staging, destStaging, _ := e.crossDeviceMove(false)
+	e.write("movies/Arrival (2016)/someone-else.txt", "someone else's")
+
+	if r := e.startup(""); len(r.Problems) != 2 {
+		t.Fatalf("problems = %+v; want the occupied original and the kept copy reported", r.Problems)
+	}
+	movie, err := e.st.ReadQueries().GetMovie(e.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if movie.Path != staging || movie.RootFolderPath != e.movies {
+		t.Fatalf("movie at %q in %q; want it at its staged folder %q", movie.Path, movie.RootFolderPath, staging)
+	}
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
+	assertFile(t, filepath.Join(destStaging, "Arrival.mkv"), "video")
+	assertFile(t, filepath.Join(orig, "someone-else.txt"), "someone else's")
+	if !e.keyGone(legacyMoveKey) {
+		t.Fatal("the record was not converted")
+	}
+}

@@ -55,8 +55,7 @@ type legacyMovieMove struct {
 // holds their content. Every folder is checked against its recorded device
 // and inode first; one that is not the recorded one is kept and reported,
 // and so is a tree on another mount or one the service cannot remove from.
-// A record it cannot read is left in place and reported, and so is a move
-// whose staged folder cannot go back because its original name is taken.
+// A record it cannot read is left in place and reported.
 func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []string) (fsjournal.Report, error) {
 	var report fsjournal.Report
 	rows, err := imp.store.ReadQueries().ListSettings(ctx)
@@ -215,11 +214,21 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		return adopt(ops...)
 	}
 	switch {
-	case present(staging) && present(orig) && !source(orig):
-		// The record stays, so the movie's file changes are refused until
-		// the folder can go back: the catalog names orig, which is not it.
-		return fsjournal.Report{Problems: []fsjournal.Problem{{Path: orig, Retry: true,
-			Reason: fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken", staging, orig)}}}, nil
+	case present(staging) && present(orig) && source(staging) && !source(orig):
+		// The folder cannot go back, so the catalog follows it: left
+		// naming orig, a later delete would take the folder there.
+		ops := []fsjournal.LegacyOp{keep(orig, fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken; the movie now points there", staging, orig))}
+		for _, p := range []string{rec.DestStagingPath, dest} {
+			if p != "" && present(p) && (p != dest || rec.HasDestIdentity) {
+				ops = append(ops, keep(p, fmt.Sprintf("copy of an interrupted move whose folder stays staged at %q", staging)))
+			}
+		}
+		return j.Adopt(ctx, fsjournal.Movie(rec.MovieID), nil, ops, func(q *sqlc.Queries) error {
+			if err := pointMovieAt(ctx, q, rec.MovieID, staging); err != nil {
+				return err
+			}
+			return forget(q)
+		})
 	case present(staging) && present(orig):
 		return adopt(keep(staging, fmt.Sprintf("interrupted move left both %q and its staged copy %q", orig, staging)))
 	case present(staging):
