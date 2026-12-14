@@ -107,14 +107,35 @@ func TestEpisodeNameLeavesRoomForItsSubtitle(t *testing.T) {
 	}
 }
 
+// The subtitle is copied because it cannot be linked; the video is linked,
+// and that is the transfer the import reports.
 func TestEpisodeImportReportsTheVideoTransferNotItsSubtitles(t *testing.T) {
 	f := newSidecarFixture(t, "Severance.S01E01.1080p.WEB-DL.x264-MODE")
-	res, err := newTVTestImporter(f.env).ImportEpisodeDownload(context.Background(), f.request(importer.TransferModeHardlink))
-	if err != nil || len(res.ImportedFiles) != 1 {
-		t.Fatalf("import = %+v, %v", res, err)
+	subtitle := mustEvalPath(t, f.subtitle())
+	imp := newTVTestImporter(f.env, func(c *importer.Config) {
+		c.FS = hookfs.New(func(op, from, _ string) error {
+			if op == "link" && from == subtitle {
+				return syscall.EXDEV
+			}
+			return nil
+		})
+	})
+	res, err := imp.ImportEpisodeDownload(context.Background(), f.request(importer.TransferModeHardlink))
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("import = %+v, %v; want the video and its subtitle", res, err)
 	}
 	if used := res.ImportedFiles[0].TransferUsed; used != importer.TransferModeHardlink {
 		t.Fatalf("transfer used = %q, want hardlink", used)
+	}
+	if same, err := importer.SameFile(f.video(), res.ImportedFiles[0].DestinationPath); err != nil || !same {
+		t.Fatalf("video was not linked: same=%v err=%v", same, err)
+	}
+	installed := res.ImportedFiles[0].ExtraFiles[0]
+	if same, err := importer.SameFile(f.subtitle(), installed); err != nil || same {
+		t.Fatalf("subtitle was not copied: same=%v err=%v", same, err)
+	}
+	if got, err := os.ReadFile(installed); err != nil || string(got) != "english" {
+		t.Fatalf("installed subtitle = %q, %v", got, err)
 	}
 }
 
