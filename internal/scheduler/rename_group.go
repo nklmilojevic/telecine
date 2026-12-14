@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io/fs"
@@ -20,19 +21,20 @@ type ownedSubtitle struct{ path, tail string }
 // ownedSubtitles lists the regular subtitle files the scanner assigns to
 // the video at video, each with a VobSub .sub's .idx indexes beside it. A
 // video that shares its stem with another video in its folder owns none:
-// they stay with that video.
-func ownedSubtitles(video string) ([]ownedSubtitle, error) {
+// they stay with that video. conflict is why renaming the video would split
+// a VobSub from an index, which only a rename that moves the video meets.
+func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, err error) {
 	dir, ext := filepath.Dir(video), filepath.Ext(video)
 	stem := strings.TrimSuffix(filepath.Base(video), ext)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("list the subtitles beside %q: %w", video, err)
+		return nil, nil, fmt.Errorf("list the subtitles beside %q: %w", video, err)
 	}
 	for _, e := range entries {
 		name := e.Name()
 		if name != filepath.Base(video) && e.Type().IsRegular() && subtitle.IsVideoFile(name, ext) &&
 			strings.EqualFold(strings.TrimSuffix(name, filepath.Ext(name)), stem) {
-			return nil, nil
+			return nil, nil, nil
 		}
 	}
 	var out []ownedSubtitle
@@ -53,19 +55,17 @@ func ownedSubtitles(video string) ([]ownedSubtitle, error) {
 			vobsubs = append(vobsubs, s)
 		}
 	}
-	idxs, err := vobSubIndexes(dir, entries, vobsubs)
-	if err != nil {
-		return nil, err
-	}
-	return append(out, idxs...), nil
+	idxs, conflict := vobSubIndexes(dir, entries, vobsubs)
+	return append(out, idxs...), conflict, nil
 }
 
 // vobSubIndexes gives each .idx index beside a VobSub .sub to that .sub:
 // to the one whose stem it has, or else to the one whose stem it has
 // ignoring case. An index the planner cannot give to exactly one .sub, or
-// whose new name another index of the same .sub would take, refuses the
-// rename, so no .sub is moved without one of its indexes.
-func vobSubIndexes(dir string, entries []os.DirEntry, subs []ownedSubtitle) ([]ownedSubtitle, error) {
+// whose new name another index of the same .sub would take, is left out and
+// returned as the conflict that refuses moving the video, so no .sub is
+// moved without one of its indexes.
+func vobSubIndexes(dir string, entries []os.DirEntry, subs []ownedSubtitle) (out []ownedSubtitle, conflict error) {
 	stemOf := func(name string) string { return strings.TrimSuffix(name, filepath.Ext(name)) }
 	owners := func(idx string, match func(a, b string) bool) []ownedSubtitle {
 		var out []ownedSubtitle
@@ -76,7 +76,6 @@ func vobSubIndexes(dir string, entries []os.DirEntry, subs []ownedSubtitle) ([]o
 		}
 		return out
 	}
-	var out []ownedSubtitle
 	taken := make(map[string]string)
 	for _, e := range entries {
 		idx := e.Name()
@@ -92,16 +91,18 @@ func vobSubIndexes(dir string, entries []os.DirEntry, subs []ownedSubtitle) ([]o
 			continue
 		case 1:
 		default:
-			return nil, fmt.Errorf("the VobSub index %q belongs to more than one subtitle", filepath.Join(dir, idx))
+			conflict = cmp.Or(conflict, fmt.Errorf("the VobSub index %q belongs to more than one subtitle", filepath.Join(dir, idx)))
+			continue
 		}
 		tail := stemOf(owner[0].tail) + filepath.Ext(idx)
 		if other, ok := taken[tail]; ok {
-			return nil, fmt.Errorf("the VobSub indexes %q and %q would both be renamed to the same name", filepath.Join(dir, other), filepath.Join(dir, idx))
+			conflict = cmp.Or(conflict, fmt.Errorf("the VobSub indexes %q and %q would both be renamed to the same name", filepath.Join(dir, other), filepath.Join(dir, idx)))
+			continue
 		}
 		taken[tail] = idx
 		out = append(out, ownedSubtitle{path: filepath.Join(dir, idx), tail: tail})
 	}
-	return out, nil
+	return out, conflict
 }
 
 func isRegular(path string) bool {

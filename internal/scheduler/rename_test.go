@@ -557,3 +557,35 @@ func TestRenameFilesRefusesAVobSubWhoseIndexesWouldShareANewName(t *testing.T) {
 		}
 	}
 }
+
+func TestRenameFilesLeavesACorrectlyNamedVideoWhoseVobSubIndexesWouldShareANewName(t *testing.T) {
+	f := newMovieRenameFixture(t, "Arrival (2016).mkv")
+	writeFile(t, filepath.Join(f.dir, "Arrival (2016).EN.idx"), "upper")
+	if _, err := os.Lstat(filepath.Join(f.dir, "Arrival (2016).En.idx")); err == nil {
+		t.Skip("needs a case-sensitive filesystem")
+	}
+	writeFile(t, filepath.Join(f.dir, "Arrival (2016).En.idx"), "title")
+	writeFile(t, filepath.Join(f.dir, "Arrival (2016).en.sub"), "subtitle")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 0 {
+		t.Fatalf("RenameFiles = %d, %v; want nothing renamed and no error", n, err)
+	}
+}
+
+func TestRenameSeriesLeavesACorrectlyNamedEpisodeWhoseVobSubIndexesWouldShareANewName(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	if _, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(f.dir, "Severance - S01E01.EN.idx"), "upper")
+	if _, err := os.Lstat(filepath.Join(f.dir, "Severance - S01E01.En.idx")); err == nil {
+		t.Skip("needs a case-sensitive filesystem")
+	}
+	writeFile(t, filepath.Join(f.dir, "Severance - S01E01.En.idx"), "title")
+	writeFile(t, filepath.Join(f.dir, "Severance - S01E01.en.sub"), "subtitle")
+
+	if n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err != nil || n != 0 {
+		t.Fatalf("RenameSeries = %d, %v; want nothing renamed and no error", n, err)
+	}
+}

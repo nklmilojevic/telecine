@@ -1041,7 +1041,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		seriesForBuild := series
 		seriesForBuild.Path = resolvedSeriesDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs, serr := ownedSubtitles(resolvedCurrent)
+		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
 			return renamed, serr
 		}
@@ -1060,6 +1060,9 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		}
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
+		}
+		if conflict != nil {
+			return renamed, conflict
 		}
 
 		rel, err := filepath.Rel(resolvedSeriesDir, resolvedDest)

@@ -2184,7 +2184,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		movieForBuild := movie
 		movieForBuild.Path = resolvedMovieDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs, serr := ownedSubtitles(resolvedCurrent)
+		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
 			return renamed, serr
 		}
@@ -2203,6 +2203,9 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		}
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
+		}
+		if conflict != nil {
+			return renamed, conflict
 		}
 
 		rel, err := filepath.Rel(resolvedMovieDir, resolvedDest)
