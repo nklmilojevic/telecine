@@ -223,16 +223,25 @@ func (j *Journal) groupRoots(ops []*op) (string, error) {
 }
 
 func decodeRoots(rows []sqlc.FileOp) ([]recordedRoot, error) {
+	// Every row of a group records the same roots; each distinct record is
+	// decoded once. Two resolutions recorded for one path are both kept, so
+	// replay checks each.
 	var out []recordedRoot
+	seen := make(map[string]bool)
 	for _, row := range rows {
-		var roots []recordedRoot
-		if strings.TrimSpace(row.Roots) == "" {
+		if strings.TrimSpace(row.Roots) == "" || seen[row.Roots] {
 			continue
 		}
+		seen[row.Roots] = true
+		var roots []recordedRoot
 		if err := json.Unmarshal([]byte(row.Roots), &roots); err != nil {
 			return nil, fmt.Errorf("op %d: decode roots: %w", row.ID, err)
 		}
-		out = append(out, roots...)
+		for _, r := range roots {
+			if !slices.Contains(out, r) {
+				out = append(out, r)
+			}
+		}
 	}
 	return out, nil
 }
