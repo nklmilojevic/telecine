@@ -633,7 +633,7 @@ func TestAnAdoptedSourceRemovalRecoveryRefusedKeepsTheCleanupPending(t *testing.
 	// Startup stops once the cleanup is adopted, and the library file is
 	// gone when it runs again.
 	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}, RecycleBinPath: e.bin})
-	if _, err := imp.convertLegacyCleanup(e.ctx, []string{e.movies}, nil, recycleBins{movie: e.bin, series: e.bin}, true); err != nil {
+	if _, err := imp.convertLegacyCleanup(e.ctx, []string{e.movies}, nil, recycleBins{movie: e.bin, series: e.bin}); err != nil {
 		t.Fatal(err)
 	}
 	if !e.keyGone(key) {
@@ -1296,4 +1296,28 @@ func TestStartupKeepsAPlannedSubtitleTransferItCannotVerify(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An unreadable TV recycle bin setting keeps the series cleanup it decides,
+// not a movie cleanup whose bin is known.
+func TestStartupConvertsMovieCleanupDespiteAnUnreadableTVRecycleSetting(t *testing.T) {
+	e := newLegacyEnv(t)
+	e.setting("tv_mediamanagement", "{not json")
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	movieKey := moviePendingCleanupKey(1)
+	e.save(movieKey, e.action(pendingCleanupKindReplaced, old, keeper))
+	episode := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
+	e.catalogEpisode(episode)
+	oldEpisode := e.write("tv/Severance/Season 1/Severance - S01E01 SD.mkv", "old episode")
+	seriesKey := seriesPendingCleanupKey(1)
+	e.save(seriesKey, e.action(pendingCleanupKindReplaced, oldEpisode, episode))
+
+	r := e.startup(e.bin)
+	if !e.keyGone(movieKey) || exists(t, old) {
+		t.Fatalf("movie cleanup was not converted: problems = %+v", r.Problems)
+	}
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.mkv"), "old release")
+	e.keptUnchanged(r, seriesKey, oldEpisode)
 }
