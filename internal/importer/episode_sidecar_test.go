@@ -271,8 +271,8 @@ func TestUnrenamedLongReleaseImportsAndKeepsASubtitleItsNameCannotHold(t *testin
 	if extras := res.ImportedFiles[0].ExtraFiles; len(extras) != 0 {
 		t.Fatalf("subtitle installed as %q", extras)
 	}
-	if len(res.SkippedFiles) != 1 || filepath.Base(res.SkippedFiles[0].Path) != filepath.Base(subtitle) {
-		t.Fatalf("skipped = %+v, want the subtitle reported", res.SkippedFiles)
+	if len(res.Unplaced) != 1 || filepath.Base(res.Unplaced[0].Path) != filepath.Base(subtitle) || len(res.SkippedFiles) != 0 {
+		t.Fatalf("unplaced = %+v, skipped = %+v; want the subtitle reported as unplaced", res.Unplaced, res.SkippedFiles)
 	}
 	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
 		t.Fatalf("subtitle in the download = %q, %v", got, err)

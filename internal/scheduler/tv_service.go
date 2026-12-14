@@ -1245,7 +1245,11 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 		s.emitTVImportEffects(ctx, *series, impRes, "", "", s.nowFn().UTC())
 	}
 
-	return len(impRes.ImportedFiles), nil
+	var unplaced []error
+	for _, u := range impRes.Unplaced {
+		unplaced = append(unplaced, fmt.Errorf("subtitle %q stays in the download: %s", u.Path, u.Reason))
+	}
+	return len(impRes.ImportedFiles), errors.Join(unplaced...)
 }
 
 func (s *Service) rssSyncTV(

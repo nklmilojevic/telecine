@@ -108,6 +108,9 @@ type ImportEpisodeResult struct {
 	// Kept lists files the journal kept because removing or restoring them
 	// was not proven safe.
 	Kept []fsjournal.Problem
+	// Unplaced lists the subtitles matched to an imported video that could
+	// not be installed beside it; they stay in the download.
+	Unplaced []SkippedImportFile
 }
 
 // RescanSeriesResult summarizes changes reconciled by RescanSeries.
@@ -447,7 +450,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 			for _, m := range unfit {
 				unplaced = append(unplaced, filepath.Clean(m.source))
-				result.SkippedFiles = append(result.SkippedFiles, SkippedImportFile{
+				result.Unplaced = append(result.Unplaced, SkippedImportFile{
 					Path:   m.source,
 					Reason: fmt.Sprintf("%q cannot be named after %q within %d bytes", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes),
 				})

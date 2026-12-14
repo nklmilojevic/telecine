@@ -101,3 +101,35 @@ func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *test
 		t.Fatalf("removals once the subtitle is out of the download = %v, want one", removed)
 	}
 }
+
+// An explicit scan that imports an unrenamed long release says which
+// matched subtitle it left in the download, after importing the video.
+func TestDownloadedEpisodesScanReportsAMatchedSubtitleItLeft(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openTestStore(t, tmp)
+	_, series, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const prefix = "Severance.S01E01.1080p.WEB-DL.x264-"
+	title := prefix + strings.Repeat("L", 250-len(prefix))
+	dir := filepath.Join(dlDir, title)
+	subtitle := filepath.Join(dir, "Severance.S01E01.en.srt")
+	seedFakeVideoFile(t, filepath.Join(dir, title+".mkv"), "episode", now.Add(-time.Minute))
+	seedFakeVideoFile(t, subtitle, "english", now.Add(-time.Minute))
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, Prober: &stubSchedulerProber{}, AllowedDownloadDirs: []string{dlDir}, RootFolders: []string{tvRoot},
+		ReadinessAge: 5 * time.Second, SampleMinDuration: time.Second, Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := svc.DownloadedEpisodesScan(ctx, dir, 0, "copy")
+	if n != 1 || err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
+		t.Fatalf("scan = %d, %v; want the video imported and the subtitle reported", n, err)
+	}
+	if files, ferr := st.ReadQueries().ListEpisodeFilesBySeries(ctx, series.ID); ferr != nil || len(files) != 1 {
+		t.Fatalf("catalogued files = %d, %v", len(files), ferr)
+	}
+}
