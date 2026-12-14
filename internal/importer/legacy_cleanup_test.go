@@ -788,3 +788,39 @@ type stubProber struct{}
 func (stubProber) Probe(context.Context, string) (*domain.MediaInfo, error) {
 	return &domain.MediaInfo{}, nil
 }
+
+func TestStartupRemovesTheEmptyHoldAnInterruptedLegacyRecycleLeft(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	// The old code copied the file into the bin, parked the original,
+	// unlinked it and stopped before removing its hold.
+	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	hold := e.parkLegacyRecycle(a, old, old, copied)
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, []string{filepath.Dir(hold), old}, keeper, copied)
+}
+
+func TestStartupLeavesAnEmptyHoldNoLegacyRecycleCopyNames(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	stray := filepath.Join(filepath.Dir(old), ".telecine-source-0123456789abcdef")
+	if err := os.Mkdir(stray, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, []string{old}, keeper, stray)
+}

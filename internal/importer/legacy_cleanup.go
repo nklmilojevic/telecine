@@ -414,18 +414,29 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 	} else if err != nil {
 		return nil, fmt.Sprintf("read %q: %v", dir, err)
 	}
-	var held []string
+	// held are the holds with an original parked in them; emptied are those
+	// the old code unlinked its original from and stopped before removing.
+	var held, emptied []string
 	for _, e := range entries {
 		if !e.IsDir() || !isSourceHoldDir(e.Name()) {
 			continue
 		}
-		if _, err := os.Lstat(filepath.Join(dir, e.Name(), base)); err == nil {
+		holdDir := filepath.Join(dir, e.Name())
+		if _, err := os.Lstat(filepath.Join(holdDir, base)); err == nil {
 			held = append(held, e.Name())
+			continue
 		} else if !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Sprintf("inspect hold %q: %v", filepath.Join(dir, e.Name()), err)
+			return nil, fmt.Sprintf("inspect hold %q: %v", holdDir, err)
+		}
+		inside, err := os.ReadDir(holdDir)
+		if err != nil {
+			return nil, fmt.Sprintf("read hold %q: %v", holdDir, err)
+		}
+		if len(inside) == 0 {
+			emptied = append(emptied, e.Name())
 		}
 	}
-	if len(held) == 0 {
+	if len(held) == 0 && len(emptied) == 0 {
 		return nil, ""
 	}
 	copies, why := p.legacyRecycleCopies(logical)
@@ -435,11 +446,18 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 	for _, copied := range copies {
 		for _, spelling := range uniquePaths(src, physicalPath(src)) {
 			name := filepath.Base(filepath.Dir(newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, spelling, copied, a.Identity).sourceHoldPath(spelling)))
-			if !slices.Contains(held, name) {
+			parked := slices.Contains(held, name)
+			if !parked && !slices.Contains(emptied, name) {
 				continue
 			}
 			hold := filepath.Join(dir, name, base)
-			if why := holdsDigest(ctx, hold, a.Identity.ContentHash); why != "" {
+			if !parked {
+				// Only a copy that proves the original reached the bin
+				// owns an empty hold; replay checks it and removes the hold.
+				if why := holdsDigest(ctx, copied, a.Identity.ContentHash); why != "" {
+					continue
+				}
+			} else if why := holdsDigest(ctx, hold, a.Identity.ContentHash); why != "" {
 				return nil, "parked original " + why
 			}
 			if why := holdsDigest(ctx, copied, a.Identity.ContentHash); why != "" {
@@ -451,6 +469,9 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 			}
 			return &legacyRecycle{hold: hold, copy: copied, copyID: fsjournal.Identity(id)}, ""
 		}
+	}
+	if len(held) == 0 {
+		return nil, ""
 	}
 	return nil, fmt.Sprintf("an original of %q is parked in %q and no recycle copy of it is proven", src, filepath.Join(dir, held[0]))
 }
