@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -503,8 +504,7 @@ func TestStartupKeepsAStagedFolderHoldingAnotherMountOffTheMovieWhenItsOriginalI
 	saved := sameMountAs
 	sameMountAs = func(string, fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
 		return func(path string, _ fs.FileInfo) (bool, error) {
-			rel, err := filepath.Rel(volume, path)
-			return err != nil || !filepath.IsLocal(rel), nil
+			return path != volume && !strings.HasPrefix(path, volume+string(filepath.Separator)), nil
 		}, nil
 	}
 	t.Cleanup(func() { sameMountAs = saved })
