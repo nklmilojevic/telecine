@@ -1041,8 +1041,8 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 				return nil, fmt.Errorf("look for legacy backups of %q: %w", existingPath, berr)
 			}
 			if len(backups) > 0 {
-				if _, onDisk := diskFiles[filepath.Clean(existingPath)]; onDisk {
-					seenDisk[filepath.Clean(existingPath)] = true
+				if resolved, err := EnsureContained(movieDir, existingPath); err == nil {
+					seenDisk[filepath.Clean(resolved)] = true
 				}
 				for _, b := range backups {
 					kept = append(kept, fsjournal.Problem{Path: b.path, Reason: fmt.Sprintf("pre-journal backup of %q (movie file %d); left for the user", existingPath, row.ID)})

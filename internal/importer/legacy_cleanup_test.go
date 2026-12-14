@@ -783,6 +783,39 @@ func TestARescanKeepsALegacyBackupRecoveryKeptAfterAdoption(t *testing.T) {
 	}
 }
 
+// A rescan through a symlinked root, of a row whose file has a pre-journal
+// backup beside it, leaves the file at the row's name alone: it may be an
+// uncommitted replacement, so it is not cataloged as a new file.
+func TestARescanThroughARootAliasDoesNotCatalogTheFileBesideALegacyBackup(t *testing.T) {
+	e := newLegacyEnv(t)
+	replacement := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "uncommitted replacement")
+	alias := filepath.Join(e.dir, "alias")
+	if err := os.Symlink(e.movies, alias); err != nil {
+		t.Fatal(err)
+	}
+	e.movies = alias
+	row := filepath.Join(alias, "Arrival (2016)", filepath.Base(replacement))
+	e.catalog(row)
+	backup := backupPathForDestRow(replacement, 1)
+	if err := os.WriteFile(backup, []byte("old release"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rescan := New(e.st, stubProber{}, nil, Config{RootFolders: []string{alias}})
+	if _, err := rescan.RescanMovie(e.ctx, 1); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	rows, err := e.st.ReadQueries().ListMovieFilesByMovie(e.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ID != 1 {
+		t.Fatalf("movie files = %+v; want only the row the backup belongs to", rows)
+	}
+	if !exists(t, backup) || !exists(t, replacement) {
+		t.Fatal("the rescan touched the backup or the file at the row's name")
+	}
+}
+
 type stubProber struct{}
 
 func (stubProber) Probe(context.Context, string) (*domain.MediaInfo, error) {
