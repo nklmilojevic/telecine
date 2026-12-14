@@ -683,7 +683,7 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 	if err != nil {
 		return err
 	}
-	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: target, commit: commit}.run(ctx)
+	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: target, folder: true, commit: commit}.run(ctx)
 }
 
 // RefuseUnverifiedMovieFolder refuses to delete or move the files of

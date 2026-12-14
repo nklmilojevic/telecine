@@ -16,8 +16,9 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-// deletion is a catalog change and the file or folder it deletes from
-// disk: target, below one of roots, moved into bin when one is set.
+// deletion is a catalog change and the file, or the folder when folder is
+// set, it deletes from disk: target, below one of roots, moved into bin
+// when one is set.
 type deletion struct {
 	st     *store.Store
 	fs     fsjournal.FS
@@ -26,6 +27,7 @@ type deletion struct {
 	roots  []string
 	bin    string
 	target string
+	folder bool
 	commit func(q *sqlc.Queries) error
 }
 
@@ -44,6 +46,12 @@ func (d deletion) run(ctx context.Context) error {
 		return d.st.WithDurableTx(ctx, d.commit)
 	} else if err != nil {
 		return fmt.Errorf("delete %q: %w", d.target, err)
+	}
+	switch {
+	case d.folder && !info.IsDir():
+		return fmt.Errorf("refusing to delete %q: it is not a folder", d.target)
+	case !d.folder && !info.Mode().IsRegular():
+		return fmt.Errorf("refusing to delete %q: it is not a regular file", d.target)
 	}
 	if _, _, err := importer.EnsureContainedInAny(d.roots, d.target); err != nil {
 		return fmt.Errorf("delete %q: %w", d.target, err)
@@ -65,7 +73,7 @@ func (d deletion) run(ctx context.Context) error {
 	}
 	j := fsjournal.New(d.st, d.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(d.clock))
 	committed, err := runGroup(ctx, j, d.lock, d.commit, func(g *fsjournal.Group) (func() error, error) {
-		if !info.IsDir() {
+		if !d.folder {
 			g.Remove(d.target, opts...)
 			return nil, nil
 		}

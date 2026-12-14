@@ -243,3 +243,19 @@ func TestDeleteMovieKeepsTheMovieWhenItCannotRemoveItsFolder(t *testing.T) {
 	assertContent(t, e.cataloguedFile(), "video")
 	assertContent(t, notes, "notes")
 }
+
+func TestDeleteEpisodeFileRefusesADirectoryInTheFilesPlace(t *testing.T) {
+	e := newTVEnv(t)
+	if err := os.Remove(e.episode); err != nil {
+		t.Fatal(err)
+	}
+	other := e.write("Season 1/Severance.S01E01.mkv/other.mkv", "other")
+
+	if err := e.svc.DeleteEpisodeFile(e.ctx, e.fileID, true); err == nil {
+		t.Fatal("DeleteEpisodeFile deleted a directory standing in for the episode file")
+	}
+	if _, err := e.st.ReadQueries().GetEpisodeFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("episode file row after a refused delete: %v", err)
+	}
+	assertContent(t, other, "other")
+}
