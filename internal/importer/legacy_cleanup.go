@@ -963,29 +963,34 @@ func (imp *Importer) recycleBins(ctx context.Context) recycleBins {
 	if bins.movie == "" {
 		bins.movie, bins.movieErr = MovieRecycleBin(ctx, q)
 	}
-	bins.series, bins.seriesErr = bins.movie, bins.movieErr
+	bins.series, bins.seriesErr = SeriesRecycleBin(ctx, q, bins.movie, bins.movieErr)
+	return bins
+}
+
+// SeriesRecycleBin returns the recycle bin serving recycles series files
+// into: the TV media management setting's when it names one, even as
+// empty, and otherwise movieBin, with movieErr, the error resolving it met.
+func SeriesRecycleBin(ctx context.Context, q *sqlc.Queries, movieBin string, movieErr error) (string, error) {
 	row, err := q.GetSetting(ctx, "tv_mediamanagement")
 	if errors.Is(err, sql.ErrNoRows) || err == nil && strings.TrimSpace(row.ValueJson) == "" {
-		return bins
+		return movieBin, movieErr
 	} else if err != nil {
-		bins.seriesErr = err
-		return bins
+		return "", err
 	}
 	var tv struct {
 		RecycleBin     *string `json:"recycleBin"`
 		RecycleBinPath *string `json:"recycleBinPath"`
 	}
 	if err := json.Unmarshal([]byte(row.ValueJson), &tv); err != nil {
-		bins.seriesErr = fmt.Errorf("unmarshal tv_mediamanagement setting: %w", err)
-		return bins
+		return "", fmt.Errorf("unmarshal tv_mediamanagement setting: %w", err)
 	}
 	switch {
 	case tv.RecycleBinPath != nil:
-		bins.series, bins.seriesErr = strings.TrimSpace(*tv.RecycleBinPath), nil
+		return strings.TrimSpace(*tv.RecycleBinPath), nil
 	case tv.RecycleBin != nil:
-		bins.series, bins.seriesErr = strings.TrimSpace(*tv.RecycleBin), nil
+		return strings.TrimSpace(*tv.RecycleBin), nil
 	}
-	return bins
+	return movieBin, movieErr
 }
 
 // MovieRecycleBin returns the recycle bin configured in the media
