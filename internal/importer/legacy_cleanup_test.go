@@ -1217,3 +1217,83 @@ func TestStartupKeepsLegacySubtitleCleanupWhoseVideoChanged(t *testing.T) {
 		})
 	}
 }
+
+// A planned subtitle transfer is settled only by what can be checked: the
+// recorded bytes installed and no different subtitle left in the download,
+// or the subtitle verifiably gone from a download folder that is there.
+func TestStartupKeepsAPlannedSubtitleTransferItCannotVerify(t *testing.T) {
+	sum := func(content string) string {
+		h := sha256.Sum256([]byte(content))
+		return hex.EncodeToString(h[:])
+	}
+	for _, tc := range []struct {
+		name   string
+		arrange func(e *legacyEnv, source, dest string)
+		resolve func(e *legacyEnv, source, dest string)
+		reason  string
+	}{
+		{
+			name: "subtitle in the download changed after the recorded one was installed",
+			arrange: func(e *legacyEnv, source, dest string) {
+				e.write(strings.TrimPrefix(dest, e.dir+"/"), "english")
+				e.write(strings.TrimPrefix(source, e.dir+"/"), "another english")
+			},
+			resolve: func(e *legacyEnv, source, _ string) {
+				e.write(strings.TrimPrefix(source, e.dir+"/"), "english")
+			},
+			reason: "differs",
+		},
+		{
+			name: "download folder unavailable",
+			arrange: func(e *legacyEnv, source, _ string) {
+				if err := os.RemoveAll(filepath.Dir(source)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			resolve: func(e *legacyEnv, source, _ string) {
+				if err := os.MkdirAll(filepath.Dir(source), 0o750); err != nil {
+					t.Fatal(err)
+				}
+			},
+			reason: "not available",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLegacyEnv(t)
+			source := e.write("downloads/S/episode.en.srt", "english")
+			dest := filepath.Join(e.dir, "tv/Severance/Season 1/Severance - S01E01.en.srt")
+			tc.arrange(e, source, dest)
+			payload, err := json.Marshal([]map[string]string{{"sourcePath": source, "destPath": dest, "sourceSha256": sum("english")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := "tv:pending_sidecars:1:1:SEV"
+			if _, err := e.st.WriteQueries().UpsertMetadataCache(e.ctx, sqlc.UpsertMetadataCacheParams{
+				CacheKey: key, PayloadJson: string(payload), FetchedAt: time.Now().Format(time.RFC3339), ExpiresAt: "9999-12-31T23:59:59Z",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			pending := func() bool {
+				t.Helper()
+				p, err := LegacySubtitleTransfersPending(e.ctx, e.st, 1, "SEV")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+
+			r := e.startup("")
+			if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, tc.reason) {
+				t.Fatalf("problems = %+v, want the transfer reported as %q", r.Problems, tc.reason)
+			}
+			if !pending() {
+				t.Fatal("the download was released while its subtitle transfer is unverified")
+			}
+
+			tc.resolve(e, source, dest)
+			if pending() {
+				t.Fatal("the download is still kept once its subtitle transfer is settled")
+			}
+		})
+	}
+}

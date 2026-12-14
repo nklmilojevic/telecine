@@ -481,11 +481,10 @@ type legacyPendingSidecar struct {
 // convertLegacyPendingSidecars settles the subtitle transfers the scheduler
 // planned before subtitles joined their video's journal group. Nothing was
 // committed for them, so nothing is undone. A list whose subtitles are all
-// installed, or gone from the download, is dropped. A list with a subtitle
-// still waiting in the download, or with the backup an interrupted
-// replacement left where the subtitle was, is kept and reported: it keeps
-// its download in the client until the user installs the subtitle or
-// removes it from the download.
+// installed with no different subtitle left in the download, or verifiably
+// gone from the download, is dropped. Any other list is kept and reported:
+// it keeps its download in the client until the user installs the subtitle
+// or removes it from the download.
 func (imp *Importer) convertLegacyPendingSidecars(ctx context.Context) (fsjournal.Report, error) {
 	var report fsjournal.Report
 	rows, err := listLegacyPendingSidecars(ctx, imp.store.ReadQueries())
@@ -540,8 +539,19 @@ func (e legacyPendingSidecar) settle() (fsjournal.Problem, bool) {
 	if digest == "" {
 		digest = e.MoveSourceSHA256
 	}
+	_, srcErr := os.Lstat(e.SourcePath)
+	sourceGone := errors.Is(srcErr, fs.ErrNotExist)
+	if srcErr != nil && !sourceGone {
+		return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
+			"cannot inspect subtitle %q: %v; the download stays in its client until it can", e.SourcePath, srcErr)}, true
+	}
 	if digest != "" && plainSHA256(e.DestPath) == digest {
-		return fsjournal.Problem{}, false
+		if sourceGone || plainSHA256(e.SourcePath) == digest {
+			return fsjournal.Problem{}, false
+		}
+		return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
+			"subtitle %q in the download differs from the one installed at %q; copy it beside its video if it belongs there, or remove it from the download; the download stays in its client until then",
+			e.SourcePath, e.DestPath)}, true
 	}
 	// The scheduler moved an existing subtitle here before installing its
 	// replacement.
@@ -552,7 +562,13 @@ func (e legacyPendingSidecar) settle() (fsjournal.Problem, bool) {
 			"an interrupted subtitle replacement left the previous subtitle at %q; rename it to %q or install %q there; the download stays in its client until then",
 			backup, e.DestPath, e.SourcePath)}, true
 	}
-	if _, err := os.Lstat(e.SourcePath); errors.Is(err, fs.ErrNotExist) {
+	if sourceGone {
+		// A download folder that is not there may be on a volume that is not
+		// mounted yet: the subtitle is not known to be gone.
+		if _, err := os.Stat(filepath.Dir(e.SourcePath)); err != nil {
+			return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
+				"the download folder of subtitle %q is not available (%v); it is checked again while its download is polled", e.SourcePath, err)}, true
+		}
 		return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf("subtitle %q was not installed and is no longer in the download", e.SourcePath)}, false
 	}
 	return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
