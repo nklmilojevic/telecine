@@ -140,6 +140,22 @@ func (q *Queries) GetEpisodeImportCommit(ctx context.Context, arg GetEpisodeImpo
 	return i, err
 }
 
+const hasEpisodeImportAttemptForDownloadID = `-- name: HasEpisodeImportAttemptForDownloadID :one
+SELECT EXISTS (SELECT 1 FROM episode_import_attempts WHERE client_id = ? AND download_id = ?)
+`
+
+type HasEpisodeImportAttemptForDownloadIDParams struct {
+	ClientID   int64  `json:"client_id"`
+	DownloadID string `json:"download_id"`
+}
+
+func (q *Queries) HasEpisodeImportAttemptForDownloadID(ctx context.Context, arg HasEpisodeImportAttemptForDownloadIDParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasEpisodeImportAttemptForDownloadID, arg.ClientID, arg.DownloadID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listEpisodeImportAttemptsForDownload = `-- name: ListEpisodeImportAttemptsForDownload :many
 SELECT generation, created_at FROM episode_import_attempts
 WHERE client_id = ? AND download_id = ? AND series_id = ?

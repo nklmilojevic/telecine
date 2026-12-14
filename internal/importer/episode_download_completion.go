@@ -72,6 +72,15 @@ func EpisodeDownloadImportStarted(ctx context.Context, st *store.Store, key Epis
 	return err == nil, err
 }
 
+// EpisodeDownloadImportAttempted reports whether an import of the client's
+// download was ever planned, in any generation: its files may be all that
+// is left of what that import read.
+func EpisodeDownloadImportAttempted(ctx context.Context, st *store.Store, clientID int64, downloadID string) (bool, error) {
+	return st.ReadQueries().HasEpisodeImportAttemptForDownloadID(ctx, sqlc.HasEpisodeImportAttemptForDownloadIDParams{
+		ClientID: clientID, DownloadID: strings.ToUpper(strings.TrimSpace(downloadID)),
+	})
+}
+
 // CompleteEpisodeDownload records completion once every episode the grab
 // targeted has a commit receipt whose file and links still verify, and no
 // cleanup for this download is pending.

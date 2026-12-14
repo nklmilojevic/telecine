@@ -3285,7 +3285,19 @@ func (s *Service) handleFailedTVDownload(
 	}
 
 	keepForCleanup := false
-	if clientCfg.RemoveFailedDownloads && seriesID > 0 {
+	if clientCfg.RemoveFailedDownloads {
+		// A failed Usenet item names no generation, so any import of this
+		// download keeps it.
+		attempted, aerr := importer.EpisodeDownloadImportAttempted(ctx, s.store, clientCfg.ID, item.DownloadID)
+		if aerr != nil {
+			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, aerr
+		}
+		if attempted {
+			keepForCleanup = true
+			td.Warn("Download kept in client", "an import of this download was started; remove it once its files are no longer needed")
+		}
+	}
+	if clientCfg.RemoveFailedDownloads && seriesID > 0 && !keepForCleanup {
 		// Unfinished import cleanup may still read this download's files.
 		pendingCleanup, perr := importer.SeriesCleanupPending(ctx, s.store, seriesID)
 		if perr != nil {

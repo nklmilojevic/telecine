@@ -435,6 +435,57 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 	}
 
+	// The attempt is recorded before anything that can stop the import, so
+	// the download is kept for it however the import ends.
+	var attemptID int64
+	var plan episodeImportPlan
+	if !req.DownloadGeneration.IsZero() && len(prepared) > 0 {
+		plan = episodeImportPlan{
+			SourceRoot:  resolvedSource,
+			ClientTitle: strings.TrimSpace(req.ClientTitle),
+			Videos:      make(map[string][]int64, len(prepared)),
+			Sidecars:    slices.Clone(sidecarPool),
+		}
+		// Use explicit release targets when available, but don't treat every
+		// episode supplied for matching as part of the pack.
+		matchReq := req
+		matchReq.Episodes = nil
+		for _, id := range req.GrabbedEpisodeIDs {
+			if id > 0 {
+				plan.EpisodeIDs = append(plan.EpisodeIDs, id)
+			}
+		}
+		plan.Targets = episodeTargetsGrabbed
+		if len(plan.EpisodeIDs) == 0 {
+			plan.EpisodeIDs = episodeIDsForImport(expectedEpisodesForDownload(series, episodes, matchReq))
+			plan.Targets = episodeTargetsRelease
+		}
+		inferTargets := len(plan.EpisodeIDs) == 0
+		if inferTargets {
+			plan.Targets = episodeTargetsInferred
+		}
+		for _, item := range prepared {
+			ids := episodeIDsForImport(item.matchedEpisodes)
+			plan.Videos[filepath.Clean(item.cand.Path)] = ids
+			if inferTargets {
+				plan.EpisodeIDs = append(plan.EpisodeIDs, ids...)
+			}
+		}
+		slices.Sort(plan.EpisodeIDs)
+		plan.EpisodeIDs = slices.Compact(plan.EpisodeIDs)
+		slices.Sort(plan.Sidecars)
+		for _, skipped := range result.SkippedFiles {
+			if skipped.Reason == "unmatched episode" {
+				plan.Unmatched = append(plan.Unmatched, filepath.Clean(skipped.Path))
+			}
+		}
+		slices.Sort(plan.Unmatched)
+		attemptID, err = imp.recordEpisodeImportPlan(ctx, req, plan, now)
+		if err != nil {
+			return result, err
+		}
+	}
+
 	sidecarVideos := make([]sidecarVideo, len(prepared))
 	for i, item := range prepared {
 		sidecarVideos[i] = sidecarVideo{source: item.cand.Path, episodes: item.matchedEpisodes}
@@ -476,6 +527,12 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		sidecarVideos[i].dest = item.destinationPath
 		sidecarVideos[i].skip = item.alreadyImported || item.destinationNoOp
 	}
+	if attemptID != 0 && len(unplaced) > 0 {
+		plan.Unplaced = slices.Sorted(slices.Values(unplaced))
+		if _, err := imp.recordEpisodeImportPlan(ctx, req, plan, now); err != nil {
+			return result, err
+		}
+	}
 	sidecarPlan, err := placeEpisodeSidecars(sidecarVideos, sidecarMatches, seriesDir, matchedRoot, mode)
 	if err != nil {
 		return result, err
@@ -502,55 +559,6 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			})
 		}
 		if err := req.ValidateCandidates(assessments); err != nil {
-			return result, err
-		}
-	}
-
-	var attemptID int64
-	if !req.DownloadGeneration.IsZero() && len(prepared) > 0 {
-		plan := episodeImportPlan{
-			SourceRoot:  resolvedSource,
-			ClientTitle: strings.TrimSpace(req.ClientTitle),
-			Videos:      make(map[string][]int64, len(prepared)),
-			Sidecars:    slices.Clone(sidecarPool),
-		}
-		// Use explicit release targets when available, but don't treat every
-		// episode supplied for matching as part of the pack.
-		matchReq := req
-		matchReq.Episodes = nil
-		for _, id := range req.GrabbedEpisodeIDs {
-			if id > 0 {
-				plan.EpisodeIDs = append(plan.EpisodeIDs, id)
-			}
-		}
-		plan.Targets = episodeTargetsGrabbed
-		if len(plan.EpisodeIDs) == 0 {
-			plan.EpisodeIDs = episodeIDsForImport(expectedEpisodesForDownload(series, episodes, matchReq))
-			plan.Targets = episodeTargetsRelease
-		}
-		inferTargets := len(plan.EpisodeIDs) == 0
-		if inferTargets {
-			plan.Targets = episodeTargetsInferred
-		}
-		for _, item := range prepared {
-			ids := episodeIDsForImport(item.matchedEpisodes)
-			plan.Videos[filepath.Clean(item.cand.Path)] = ids
-			if inferTargets {
-				plan.EpisodeIDs = append(plan.EpisodeIDs, ids...)
-			}
-		}
-		slices.Sort(plan.EpisodeIDs)
-		plan.EpisodeIDs = slices.Compact(plan.EpisodeIDs)
-		slices.Sort(plan.Sidecars)
-		for _, skipped := range result.SkippedFiles {
-			if skipped.Reason == "unmatched episode" {
-				plan.Unmatched = append(plan.Unmatched, filepath.Clean(skipped.Path))
-			}
-		}
-		slices.Sort(plan.Unmatched)
-		plan.Unplaced = slices.Sorted(slices.Values(unplaced))
-		attemptID, err = imp.recordEpisodeImportPlan(ctx, req, plan, now)
-		if err != nil {
 			return result, err
 		}
 	}
