@@ -109,7 +109,8 @@ func TestFailedTVDownloadWithUninstalledLegacySubtitleStaysInClientUntilItIsInst
 
 // A subtitle replaced in the download while the journal moves it is kept
 // there, and the download that holds it stays in the client, on that poll
-// and every later one.
+// and every later one, by the journal's refusal alone, until the kept
+// subtitle is taken out.
 func TestTVMoveKeepsADownloadWhoseReplacedSubtitleTheJournalRefusedToRemove(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -150,7 +151,8 @@ func TestTVMoveKeepsADownloadWhoseReplacedSubtitleTheJournalRefusedToRemove(t *t
 		DownloadID: "TV-REFUSED", Title: title, OutputPath: relDir, Category: "tv", Protocol: domain.ProtocolUsenet,
 		Status: download.ItemStatusCompleted, CanMoveFiles: true, CanBeRemoved: true, AddedAt: &addedAt,
 	})
-	for poll := range 2 {
+	newService := func() *scheduler.Service {
+		t.Helper()
 		svc, err := scheduler.NewService(scheduler.ServiceConfig{
 			Store:                 st,
 			DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return dlClient, nil },
@@ -165,7 +167,21 @@ func TestTVMoveKeepsADownloadWhoseReplacedSubtitleTheJournalRefusedToRemove(t *t
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+		return svc
+	}
+	for poll := range 2 {
+		if poll == 1 {
+			// The installed subtitle now matches the kept one, so only the
+			// journal's refusal can keep the download.
+			installed, err := filepath.Glob(filepath.Join(tvRoot, "Severance", "*", "*.en.srt"))
+			if err != nil || len(installed) != 1 {
+				t.Fatalf("installed subtitles = %v, %v", installed, err)
+			}
+			if err := os.WriteFile(installed[0], []byte("someone else's subtitle"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := newService().RefreshMonitoredDownloads(ctx); err != nil {
 			t.Logf("poll %d: %v", poll, err)
 		}
 		if !replaced {
@@ -177,5 +193,15 @@ func TestTVMoveKeepsADownloadWhoseReplacedSubtitleTheJournalRefusedToRemove(t *t
 		if got, err := os.ReadFile(subSrc); err != nil || string(got) != "someone else's subtitle" {
 			t.Fatalf("poll %d: kept subtitle = %q, %v", poll, got, err)
 		}
+	}
+
+	if err := os.Rename(subSrc, filepath.Join(tmp, "kept.en.srt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newService().RefreshMonitoredDownloads(ctx); err != nil {
+		t.Logf("poll after the kept subtitle was taken out: %v", err)
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("removals once the kept subtitle is out = %v, want one", removed)
 	}
 }
