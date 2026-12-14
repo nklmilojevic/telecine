@@ -1587,16 +1587,16 @@ func (s *Service) processPolledTVItem(
 			impErr = validateTVDownloadImportResult(completionKey, series, seriesDir, tvState.episodesBySeries[series.ID], item, dlHistory, assessed, impRes)
 		}
 
-		// A subtitle left behind by an import from before subtitles joined
-		// their video's group keeps the download until someone installs it.
-		if impErr == nil {
-			impErr = s.checkUninstalledTVSidecars(ctx, series, seriesDir, item, clientHost, allowedDirs, settings, impRes)
-		}
-
 		if impErr == nil {
 			cerr := imp.CompleteEpisodeDownload(ctx, completionKey.episodeDownload(item.Title), seriesDir)
 			switch {
 			case errors.Is(cerr, importer.ErrEpisodeDownloadUnproven):
+				// A subtitle left behind by an import from before subtitles
+				// joined their video's group keeps the download until
+				// someone installs it; a journal-proven download has none.
+				if impErr = s.checkUninstalledTVSidecars(ctx, series, seriesDir, item, clientHost, allowedDirs, settings, impRes); impErr != nil {
+					break
+				}
 				// Remember the import so it is not repeated; this never authorizes removal.
 				completion, impErr = s.persistDownloadCompletion(ctx, completionKey, now)
 			case cerr != nil:

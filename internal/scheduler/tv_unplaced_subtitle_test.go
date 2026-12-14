@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +48,7 @@ func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *test
 		DownloadID: "TV-LONG", Title: title, OutputPath: relDir, Category: "tv", Protocol: domain.ProtocolUsenet,
 		Status: download.ItemStatusCompleted, CanMoveFiles: true, CanBeRemoved: true, AddedAt: &addedAt,
 	})
-	poll := func() {
+	poll := func() *scheduler.Service {
 		t.Helper()
 		svc, err := scheduler.NewService(scheduler.ServiceConfig{
 			Store:                 st,
@@ -66,10 +67,20 @@ func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *test
 		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
 			t.Logf("poll: %v", err)
 		}
+		return svc
 	}
 
 	for range 2 {
-		poll()
+		svc := poll()
+		var messages []string
+		for _, td := range svc.ListTVQueue() {
+			for _, m := range td.StatusMessages {
+				messages = append(messages, m.Messages...)
+			}
+		}
+		if !slices.ContainsFunc(messages, func(m string) bool { return strings.Contains(m, filepath.Base(subtitle)) && strings.Contains(m, "move it out of the download") }) {
+			t.Fatalf("queue messages = %q; want the subtitle left in the download named", messages)
+		}
 		installed, err := filepath.Glob(filepath.Join(tvRoot, "Severance", "*", title+".mkv"))
 		if err != nil || len(installed) != 1 {
 			t.Fatalf("installed videos = %v, %v; want the episode under its own name", installed, err)
