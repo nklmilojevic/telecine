@@ -51,7 +51,9 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 	if err != nil {
 		return Identity{}, err
 	}
-	if err := mkdirAllSynced(fsys, root, filepath.Dir(o.dst)); err != nil {
+	// Every parent the group makes has a make_dir op before this one; a
+	// parent missing now was removed by someone else and is not recreated.
+	if err := dirsSynced(fsys, root, filepath.Dir(o.dst), false); err != nil {
 		return Identity{}, err
 	}
 	dstInfo, atDst, err := exists(fsys, o.dst)

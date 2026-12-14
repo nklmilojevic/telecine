@@ -373,3 +373,28 @@ func TestIntendRejectsAnEmptyRecycleBin(t *testing.T) {
 	_, _ = g.Close(context.Background())
 	assertContent(t, old, "old")
 }
+
+func TestApplyDoesNotRecreateAParentThatVanishedAfterIntend(t *testing.T) {
+	e := newRealEnv(t)
+	src := e.write("downloads/new.mkv", "new")
+	if err := os.MkdirAll(e.path("library/A"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	g := e.begin()
+	g.Place(src, e.path("library/A/new.mkv"), fsjournal.PlaceLink)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(e.path("library/A")); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("applied into a parent the group never recorded making")
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertMissing(t, e.path("library/A"))
+	assertContent(t, src, "new")
+}
