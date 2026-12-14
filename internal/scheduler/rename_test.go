@@ -515,3 +515,45 @@ func TestRenameFilesMovesAVobSubIndexWithOnlyOneSubtitle(t *testing.T) {
 		t.Fatalf("subtitle beside the index = %q", got)
 	}
 }
+
+func TestRenameFilesMovesEveryVobSubIndexOfItsSubtitle(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.idx"), "lower")
+	if _, err := os.Lstat(filepath.Join(f.dir, "arrival.2016.web.en.IDX")); err == nil {
+		t.Skip("needs a case-sensitive filesystem")
+	}
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.IDX"), "upper")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.sub"), "subtitle")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v", n, err)
+	}
+	for name, want := range map[string]string{
+		"Arrival (2016).en.sub": "subtitle",
+		"Arrival (2016).en.idx": "lower",
+		"Arrival (2016).en.IDX": "upper",
+	} {
+		if got := readFile(t, filepath.Join(f.dir, name)); got != want {
+			t.Fatalf("%s = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestRenameFilesRefusesAVobSubWhoseIndexesWouldShareANewName(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.EN.idx"), "upper")
+	if _, err := os.Lstat(filepath.Join(f.dir, "arrival.2016.web.En.idx")); err == nil {
+		t.Skip("needs a case-sensitive filesystem")
+	}
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.En.idx"), "title")
+	writeFile(t, filepath.Join(f.dir, "arrival.2016.web.en.sub"), "subtitle")
+
+	if _, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil {
+		t.Fatal("RenameFiles split a VobSub from one of its indexes without an error")
+	}
+	for _, name := range []string{"arrival.2016.web.mkv", "arrival.2016.web.en.sub", "arrival.2016.web.EN.idx", "arrival.2016.web.En.idx"} {
+		if _, err := os.Lstat(filepath.Join(f.dir, name)); err != nil {
+			t.Fatalf("%s moved: %v", name, err)
+		}
+	}
+}

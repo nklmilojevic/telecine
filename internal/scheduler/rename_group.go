@@ -18,21 +18,21 @@ import (
 type ownedSubtitle struct{ path, tail string }
 
 // ownedSubtitles lists the regular subtitle files the scanner assigns to
-// the video at video, each with a VobSub .sub's .idx index beside it. A
+// the video at video, each with a VobSub .sub's .idx indexes beside it. A
 // video that shares its stem with another video in its folder owns none:
 // they stay with that video.
-func ownedSubtitles(video string) []ownedSubtitle {
+func ownedSubtitles(video string) ([]ownedSubtitle, error) {
 	dir, ext := filepath.Dir(video), filepath.Ext(video)
 	stem := strings.TrimSuffix(filepath.Base(video), ext)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	for _, e := range entries {
 		name := e.Name()
 		if name != filepath.Base(video) && e.Type().IsRegular() && subtitle.IsVideoFile(name, ext) &&
 			strings.EqualFold(strings.TrimSuffix(name, filepath.Ext(name)), stem) {
-			return nil
+			return nil, nil
 		}
 	}
 	var out []ownedSubtitle
@@ -53,51 +53,55 @@ func ownedSubtitles(video string) []ownedSubtitle {
 			vobsubs = append(vobsubs, s)
 		}
 	}
-	return append(out, vobSubIndexes(dir, entries, vobsubs)...)
+	idxs, err := vobSubIndexes(dir, entries, vobsubs)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, idxs...), nil
 }
 
-// vobSubIndexes pairs each VobSub .sub with the .idx index beside it, each
-// index with at most one .sub: first those whose names differ only in the
-// extension's case, then an index and a .sub whose stems match ignoring
-// case when neither matches another unpaired one.
-func vobSubIndexes(dir string, entries []os.DirEntry, subs []ownedSubtitle) []ownedSubtitle {
+// vobSubIndexes gives each .idx index beside a VobSub .sub to that .sub:
+// to the one whose stem it has, or else to the one whose stem it has
+// ignoring case. An index the planner cannot give to exactly one .sub, or
+// whose new name another index of the same .sub would take, refuses the
+// rename, so no .sub is moved without one of its indexes.
+func vobSubIndexes(dir string, entries []os.DirEntry, subs []ownedSubtitle) ([]ownedSubtitle, error) {
 	stemOf := func(name string) string { return strings.TrimSuffix(name, filepath.Ext(name)) }
-	var idxs, subNames []string
-	for _, e := range entries {
-		if strings.EqualFold(filepath.Ext(e.Name()), ".idx") && e.Type().IsRegular() {
-			idxs = append(idxs, e.Name())
-		}
-	}
-	for _, sub := range subs {
-		subNames = append(subNames, filepath.Base(sub.path))
-	}
-	paired := make(map[string]bool)
-	unpaired := func(names []string, match func(string) bool) []string {
-		var out []string
-		for _, n := range names {
-			if !paired[n] && match(n) {
-				out = append(out, n)
+	owners := func(idx string, match func(a, b string) bool) []ownedSubtitle {
+		var out []ownedSubtitle
+		for _, sub := range subs {
+			if match(stemOf(filepath.Base(sub.path)), stemOf(idx)) {
+				out = append(out, sub)
 			}
 		}
 		return out
 	}
 	var out []ownedSubtitle
-	pairEach := func(match func(sub, idx string) bool) {
-		for i, sub := range subs {
-			if paired[subNames[i]] {
-				continue
-			}
-			idx := unpaired(idxs, func(idx string) bool { return match(subNames[i], idx) })
-			if len(idx) != 1 || len(unpaired(subNames, func(other string) bool { return match(other, idx[0]) })) != 1 {
-				continue
-			}
-			paired[subNames[i]], paired[idx[0]] = true, true
-			out = append(out, ownedSubtitle{path: filepath.Join(dir, idx[0]), tail: stemOf(sub.tail) + filepath.Ext(idx[0])})
+	taken := make(map[string]string)
+	for _, e := range entries {
+		idx := e.Name()
+		if !strings.EqualFold(filepath.Ext(idx), ".idx") || !e.Type().IsRegular() {
+			continue
 		}
+		owner := owners(idx, func(a, b string) bool { return a == b })
+		if len(owner) == 0 {
+			owner = owners(idx, strings.EqualFold)
+		}
+		switch len(owner) {
+		case 0:
+			continue
+		case 1:
+		default:
+			return nil, fmt.Errorf("the VobSub index %q belongs to more than one subtitle", filepath.Join(dir, idx))
+		}
+		tail := stemOf(owner[0].tail) + filepath.Ext(idx)
+		if other, ok := taken[tail]; ok {
+			return nil, fmt.Errorf("the VobSub indexes %q and %q would both be renamed to the same name", filepath.Join(dir, other), filepath.Join(dir, idx))
+		}
+		taken[tail] = idx
+		out = append(out, ownedSubtitle{path: filepath.Join(dir, idx), tail: tail})
 	}
-	pairEach(func(sub, idx string) bool { return stemOf(sub) == stemOf(idx) })
-	pairEach(func(sub, idx string) bool { return strings.EqualFold(stemOf(sub), stemOf(idx)) })
-	return out
+	return out, nil
 }
 
 func isRegular(path string) bool {

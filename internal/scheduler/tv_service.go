@@ -1041,7 +1041,10 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		seriesForBuild := series
 		seriesForBuild.Path = resolvedSeriesDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs := ownedSubtitles(resolvedCurrent)
+		subs, serr := ownedSubtitles(resolvedCurrent)
+		if serr != nil {
+			return renamed, serr
+		}
 		budget := nameBudget(ext, subs)
 		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {

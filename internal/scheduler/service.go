@@ -2184,7 +2184,10 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		movieForBuild := movie
 		movieForBuild.Path = resolvedMovieDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs := ownedSubtitles(resolvedCurrent)
+		subs, serr := ownedSubtitles(resolvedCurrent)
+		if serr != nil {
+			return renamed, serr
+		}
 		budget := nameBudget(ext, subs)
 		rawDest := builder.BuildFilePath(movieForBuild, mf, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
