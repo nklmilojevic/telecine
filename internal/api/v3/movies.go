@@ -2351,6 +2351,13 @@ func (s *Server) deleteMovieFileAndDisk(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
+	movie, err := q.GetMovie(ctx, row.MovieID)
+	if err != nil {
+		return fmt.Errorf("load movie %d: %w", row.MovieID, err)
+	}
+	if err := library.RefuseUnverifiedMovieFolder(ctx, q, movie.ID, movie.Path); err != nil {
+		return err
+	}
 	if strings.TrimSpace(row.Path) != "" {
 		if _, statErr := os.Lstat(row.Path); statErr == nil {
 			var allowed []string
