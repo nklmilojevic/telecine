@@ -3286,16 +3286,15 @@ func (s *Service) handleFailedTVDownload(
 
 	keepForCleanup := false
 	if clientCfg.RemoveFailedDownloads {
-		// A torrent's import attempt is recorded under the time it was
-		// added, which it still reports when it fails; one that reports no
-		// such time may have had an import nothing recorded. A failed Usenet
-		// item names no generation, so any import of this download keeps it.
-		generation := downloadItemTimestamp(clientCfg.Kind, item)
+		// Any import of this download keeps it, in any generation: a failed
+		// Usenet item names none, and a torrent added again over the same
+		// files gets a new one. A torrent that reports no added time may have
+		// had an import nothing recorded.
 		torrent := clientCfg.Kind == domain.DownloadClientKindQBittorrent || clientCfg.Kind == domain.DownloadClientKindTransmission
-		attempted := torrent && generation.IsZero()
+		attempted := torrent && downloadItemTimestamp(clientCfg.Kind, item).IsZero()
 		if !attempted {
 			var aerr error
-			if attempted, aerr = importer.EpisodeDownloadImportAttempted(ctx, s.store, clientCfg.ID, item.DownloadID, generation); aerr != nil {
+			if attempted, aerr = importer.EpisodeDownloadImportAttempted(ctx, s.store, clientCfg.ID, item.DownloadID); aerr != nil {
 				return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, aerr
 			}
 		}

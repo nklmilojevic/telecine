@@ -136,9 +136,9 @@ func TestFailedTorrentTVDownloadWithoutAnAddedTimeStaysInClient(t *testing.T) {
 	f.failLater()
 }
 
-// A torrent added again under the same hash is a new download: an import
-// attempt of the earlier one does not keep it when it fails.
-func TestFailedTorrentReaddedAfterAnEarlierImportIsRemoved(t *testing.T) {
+// A torrent added again under the same hash may share the files of an
+// earlier import of it that never finished, so a failure keeps it.
+func TestFailedTorrentReaddedAfterAnUnfinishedImportStaysInClient(t *testing.T) {
 	f := newFailedImportFixture(t, domain.DownloadClientKindQBittorrent, domain.ProtocolTorrent)
 	if err := os.MkdirAll(filepath.Join(f.dest, "blocker"), 0o755); err != nil {
 		t.Fatal(err)
@@ -148,9 +148,5 @@ func TestFailedTorrentReaddedAfterAnEarlierImportIsRemoved(t *testing.T) {
 	}
 	readded := f.now.Add(-time.Minute)
 	f.item.AddedAt = &readded
-	f.item.Status = download.ItemStatusFailed
-	f.poll()
-	if removed := f.client.snapshotRemoved(); len(removed) != 1 {
-		t.Fatalf("removals = %v; want the re-added download that never imported removed", removed)
-	}
+	f.failLater()
 }
