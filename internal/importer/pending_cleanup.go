@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -83,12 +84,31 @@ func moviePendingCleanupKey(movieID int64) string {
 }
 
 // MovieCleanupPending reports whether a movie has an unfinished file journal
-// group, or cleanup from before the journal that is not converted yet.
+// group, a download file whose removal recovery refused that is still there,
+// or cleanup from before the journal that is not converted yet.
 // Callers changing its path must hold the fsjournal media lock until the update completes.
 func MovieCleanupPending(ctx context.Context, st *store.Store, movieID int64) (bool, error) {
 	open, err := fsjournal.HasOpenOps(ctx, st.ReadQueries(), fsjournal.Movie(movieID))
 	if err != nil || open {
 		return open, err
+	}
+	refused, err := fsjournal.RefusedSourceRemovals(ctx, st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil {
+		return false, fmt.Errorf("list refused source removals: %w", err)
+	}
+	for _, r := range refused {
+		for _, p := range []string{r.Src, r.Hold} {
+			if p == "" {
+				continue
+			}
+			// The kept file is not proven to be in the library: it may be
+			// the only copy, and the download must not go with it.
+			if _, err := os.Lstat(p); err == nil {
+				return true, nil
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return false, err
+			}
+		}
 	}
 	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), moviePendingCleanupKey(movieID))
 	return len(actions) != 0, err

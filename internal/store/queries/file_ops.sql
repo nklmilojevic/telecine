@@ -44,3 +44,15 @@ ORDER BY group_id, seq;
 -- name: CountOpenFileOpsForMedia :one
 SELECT COUNT(*) FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied');
+
+-- name: ListRefusedSourceRemovalsForMedia :many
+-- Source removals recovery refused in groups that committed or were adopted;
+-- a group that rolled back aborted its placements too.
+SELECT * FROM file_ops f
+WHERE f.media_type = sqlc.arg(media_type) AND f.media_id = sqlc.arg(media_id)
+  AND f.kind = 'remove_source' AND f.status = 'aborted'
+  AND NOT EXISTS (
+    SELECT 1 FROM file_ops p
+    WHERE p.group_id = f.group_id AND p.kind = 'place' AND p.status = 'aborted'
+  )
+ORDER BY f.id;

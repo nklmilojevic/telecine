@@ -578,3 +578,40 @@ func TestStartupLeavesLegacyCleanupUntouchedWhenTheRootFoldersCannotBeListed(t *
 		t.Fatalf("pending = %v, %v; want the movie's downloads kept from removal", pending, err)
 	}
 }
+
+func TestAnAdoptedSourceRemovalRecoveryRefusedKeepsTheCleanupPending(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	moved := e.write("downloads/A/movie.mkv", "new release")
+	e.catalog(keeper)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindSource, moved, keeper))
+	// Startup stops once the cleanup is adopted, and the library file is
+	// gone when it runs again.
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}, RecycleBinPath: e.bin})
+	if _, err := imp.convertLegacyMovieCleanup(e.ctx, []string{e.movies}, nil, e.bin, true); err != nil {
+		t.Fatal(err)
+	}
+	if !e.keyGone(key) {
+		t.Fatal("adoption left the key")
+	}
+	if err := os.Remove(keeper); err != nil {
+		t.Fatal(err)
+	}
+	r := e.startup(e.bin)
+	if len(r.Problems) == 0 {
+		t.Fatal("recovery removed a source whose keeper is gone")
+	}
+	if !exists(t, moved) {
+		t.Fatal("the only copy left the download")
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("cleanup pending = %v, %v; want the kept source to block the download's removal", pending, err)
+	}
+	if err := os.Remove(moved); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := MovieCleanupPending(e.ctx, e.st, 1); err != nil || pending {
+		t.Fatalf("cleanup pending = %v, %v once the kept source is gone", pending, err)
+	}
+}

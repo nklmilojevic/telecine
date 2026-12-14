@@ -331,6 +331,67 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 	return items, nil
 }
 
+const listRefusedSourceRemovalsForMedia = `-- name: ListRefusedSourceRemovalsForMedia :many
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops f
+WHERE f.media_type = ?1 AND f.media_id = ?2
+  AND f.kind = 'remove_source' AND f.status = 'aborted'
+  AND NOT EXISTS (
+    SELECT 1 FROM file_ops p
+    WHERE p.group_id = f.group_id AND p.kind = 'place' AND p.status = 'aborted'
+  )
+ORDER BY f.id
+`
+
+type ListRefusedSourceRemovalsForMediaParams struct {
+	MediaType string `json:"media_type"`
+	MediaID   int64  `json:"media_id"`
+}
+
+// Source removals recovery refused in groups that committed or were adopted;
+// a group that rolled back aborted its placements too.
+func (q *Queries) ListRefusedSourceRemovalsForMedia(ctx context.Context, arg ListRefusedSourceRemovalsForMediaParams) ([]FileOp, error) {
+	rows, err := q.db.QueryContext(ctx, listRefusedSourceRemovalsForMedia, arg.MediaType, arg.MediaID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileOp{}
+	for rows.Next() {
+		var i FileOp
+		if err := rows.Scan(
+			&i.ID,
+			&i.GroupID,
+			&i.Seq,
+			&i.JobID,
+			&i.MediaType,
+			&i.MediaID,
+			&i.Kind,
+			&i.PlaceMode,
+			&i.Src,
+			&i.Dst,
+			&i.HoldPath,
+			&i.RecycleTo,
+			&i.RecycleIdentity,
+			&i.Roots,
+			&i.SrcIdentity,
+			&i.DstIdentity,
+			&i.Status,
+			&i.CreatedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markFileOpDone = `-- name: MarkFileOpDone :execrows
 UPDATE file_ops SET status = 'done', finished_at = ?
 WHERE id = ? AND status = 'applied'

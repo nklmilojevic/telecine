@@ -155,6 +155,28 @@ func HasOpenOps(ctx context.Context, q *sqlc.Queries, media Media) (bool, error)
 	return n > 0, err
 }
 
+// RefusedRemoval is a source a committed or adopted group of media was to
+// remove, which recovery kept because the file there was not proven to be
+// the one the group placed.
+type RefusedRemoval struct {
+	Src  string
+	Hold string
+}
+
+// RefusedSourceRemovals lists the source removals of media that recovery
+// refused, oldest first.
+func RefusedSourceRemovals(ctx context.Context, q *sqlc.Queries, media Media) ([]RefusedRemoval, error) {
+	rows, err := q.ListRefusedSourceRemovalsForMedia(ctx, sqlc.ListRefusedSourceRemovalsForMediaParams{MediaType: string(media.Type), MediaID: media.ID})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RefusedRemoval, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, RefusedRemoval{Src: row.Src, Hold: row.HoldPath})
+	}
+	return out, nil
+}
+
 // ImportedSource is a file a committed group of media placed.
 type ImportedSource struct {
 	Src   string
