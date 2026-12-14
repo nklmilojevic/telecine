@@ -2863,6 +2863,13 @@ func TestImportEpisodeReplacesSidecarsWithTheirVideoAndRejectsNonRegularDest(t *
 			t.Fatal(err)
 		}
 
+		videoDest := res1.ImportedFiles[0].DestinationPath
+		origVideo, err := os.ReadFile(videoDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origFileID := res1.ImportedFiles[0].EpisodeFile.ID
+
 		promotionErr := errors.New("simulated sidecar install failure")
 		upgradeImporter := newTVTestImporter(env, func(cfg *importer.Config) {
 			if failPromotion {
@@ -2893,6 +2900,17 @@ func TestImportEpisodeReplacesSidecarsWithTheirVideoAndRejectsNonRegularDest(t *
 				t.Fatalf("expected injected promotion failure, got %v", err)
 			}
 			want = string(origSub)
+			// The video rolls back with its subtitle.
+			if got, err := os.ReadFile(videoDest); err != nil || !bytes.Equal(got, origVideo) {
+				t.Fatalf("library video changed by the failed upgrade: %v", err)
+			}
+			ep, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[0].ID)
+			if err != nil || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != origFileID {
+				t.Fatalf("episode links file %+v after the failed upgrade, want %d: %v", ep.EpisodeFileID, origFileID, err)
+			}
+			if row, err := env.store.ReadQueries().GetEpisodeFile(ctx, origFileID); err != nil || row.Path != videoDest {
+				t.Fatalf("original episode file row = %+v, %v", row, err)
+			}
 		} else if err != nil {
 			t.Fatalf("replace subtitle: %v", err)
 		}
