@@ -55,7 +55,8 @@ type legacyMovieMove struct {
 // holds their content. Every folder is checked against its recorded device
 // and inode first; one that is not the recorded one is kept and reported,
 // and so is a tree on another mount or one the service cannot remove from.
-// A record it cannot read is left in place and reported.
+// A record it cannot read is left in place and reported, and so is a move
+// whose staged folder cannot go back because its original name is taken.
 func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []string) (fsjournal.Report, error) {
 	var report fsjournal.Report
 	rows, err := imp.store.ReadQueries().ListSettings(ctx)
@@ -214,6 +215,11 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		return adopt(ops...)
 	}
 	switch {
+	case present(staging) && present(orig) && !source(orig):
+		// The record stays, so the movie's file changes are refused until
+		// the folder can go back: the catalog names orig, which is not it.
+		return fsjournal.Report{Problems: []fsjournal.Problem{{Path: orig, Retry: true,
+			Reason: fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken", staging, orig)}}}, nil
 	case present(staging) && present(orig):
 		return adopt(keep(staging, fmt.Sprintf("interrupted move left both %q and its staged copy %q", orig, staging)))
 	case present(staging):
