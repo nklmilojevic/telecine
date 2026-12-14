@@ -229,6 +229,9 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		return adopt(keep(orig, fmt.Sprintf("interrupted move of %q left neither the folder nor its staged copy", orig)))
 	}
 	var ops []fsjournal.LegacyOp
+	if !source(orig) {
+		ops = append(ops, keep(orig, fmt.Sprintf("%q is not the folder the interrupted move started from", orig)))
+	}
 	for _, c := range []struct {
 		path     string
 		dev, ino uint64

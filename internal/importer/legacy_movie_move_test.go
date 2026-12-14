@@ -353,6 +353,19 @@ func TestStartupKeepsCopiesWhenTheRestoredFolderIsNotTheRecordedOne(t *testing.T
 	assertFile(t, filepath.Join(destStaging, "Arrival.mkv"), "video")
 }
 
+func TestStartupReportsARestoredFolderThatIsNotTheRecordedOneWhenNoCopiesRemain(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig, staging, destStaging, _ := e.crossDeviceMove(false)
+	e.setAside(staging)
+	e.setAside(destStaging)
+	e.write("movies/Arrival (2016)/other.mkv", "other")
+
+	if r := e.startup(""); len(r.Problems) == 0 {
+		t.Fatal("an unrecorded folder at the original path was accepted without a problem")
+	}
+	assertFile(t, filepath.Join(orig, "other.mkv"), "other")
+}
+
 func TestStartupReportsLegacyCopiesItCannotVerify(t *testing.T) {
 	e := newLegacyEnv(t)
 	orig := filepath.Join(e.movies, "Arrival (2016)")
