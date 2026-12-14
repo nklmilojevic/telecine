@@ -2059,3 +2059,33 @@ func TestApplyDoesNotAdoptADirectoryAtAMakeDirsStagingNameItNeverMade(t *testing
 	assertMissing(t, stage)
 	assertMissing(t, dst)
 }
+
+// A file already at the name a recycle copy across filesystems stages
+// under is not the op's own: the retire keeps it and the old file.
+func TestARecycleCopyKeepsAFileAlreadyAtItsStagingName(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	g, bin := recycleOld(t, e)
+	e.fs.armAlways("exdev-into", "/library/.recycle")
+	tmp := fsjournal.OpTempPath(bin, opOfKind(t, e.st, "retire").ID)
+	if err := e.ffs.Mkdir(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w, err := e.ffs.CreateExcl(tmp, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("someone else's")); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if e.content(tmp) != sha("someone else's") {
+		t.Fatalf("the file at the staging name %q was removed or changed", tmp)
+	}
+	if e.content(bin) != sha("old") && e.content("/library/M/old.mkv") != sha("old") {
+		t.Fatal("the old file is neither in the bin nor back in place")
+	}
+}

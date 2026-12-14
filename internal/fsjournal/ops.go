@@ -112,7 +112,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return Identity{}, err
 			}
 		}
-		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, o.mode&PreserveMeta != 0, func(staged Identity) error {
+		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, o.mode&PreserveMeta != 0, nil, func(staged Identity) error {
 			o.dstID = staged
 			return j.recordDstIdentity(ctx, o)
 		})
@@ -552,10 +552,15 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	}
 	if isEXDEV(err) {
 		// A copy that a crash interrupted left its temp file behind.
-		if err := j.removeTemp(o, o.recycle); err != nil {
+		if err := j.removeRecycleTemp(o); err != nil {
 			return err
 		}
-		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, opTempPath(o.recycle, o.id), o.srcID, true, func(staged Identity) error {
+		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, opTempPath(o.recycle, o.id), o.srcID, true, func(sysID string) error {
+			// Recorded before any byte is written, so a retry can tell the
+			// temp file this op made from one it did not.
+			o.recycleID = Identity{SysID: sysID}
+			return j.recordRecycleIdentity(ctx, o)
+		}, func(staged Identity) error {
 			// A retry verifies the copy by reading it; one the service
 			// cannot read with its final mode would keep the op open forever.
 			tmp := opTempPath(o.recycle, o.id)
@@ -677,6 +682,24 @@ func (j *Journal) removeTemp(o *op, path string) error {
 	info, ok, err := exists(j.fs, tmp)
 	if err != nil || !ok || !info.Mode().IsRegular() {
 		return err
+	}
+	if err := j.fs.Remove(tmp); err != nil {
+		return err
+	}
+	return syncDirs(j.fs, filepath.Dir(tmp))
+}
+
+// removeRecycleTemp removes the temp file an interrupted recycle copy of
+// op o left, once its recorded identity proves the op made it. The bin is
+// not swept, so anything else at that name is kept and the op refused.
+func (j *Journal) removeRecycleTemp(o *op) error {
+	tmp := opTempPath(o.recycle, o.id)
+	info, ok, err := exists(j.fs, tmp)
+	if err != nil || !ok {
+		return err
+	}
+	if !info.Mode().IsRegular() || !o.recycleID.sameInode(j.fs, info) {
+		return refuse("recycle staging name %q holds a file this op did not create", tmp)
 	}
 	if err := j.fs.Remove(tmp); err != nil {
 		return err

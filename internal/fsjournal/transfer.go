@@ -110,9 +110,10 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 // digest of what was copied. It never touches an entry it did not create: an
 // occupied temp path fails the copy. preserve gives the copy the source's
 // permissions and modification time. staged, when set, receives the
-// identity of the synced temp file before it is published; an error stops
-// the copy.
-func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, preserve bool, staged func(Identity) error) (Identity, error) {
+// identity of the synced temp file before it is published, and made, when
+// set, the device and inode of the temp file as soon as it exists,
+// before anything is written to it; an error from either stops the copy.
+func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, preserve bool, made func(sysID string) error, staged func(Identity) error) (Identity, error) {
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}
@@ -158,6 +159,11 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 			_ = fsys.Remove(tmp)
 		}
 	}()
+	if made != nil {
+		if err := made(fsys.SysID(created)); err != nil {
+			return Identity{}, err
+		}
+	}
 
 	r := cancellableReader{ctx: ctx, r: in}
 	h := newContentHash(want.Size)
