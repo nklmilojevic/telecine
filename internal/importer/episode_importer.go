@@ -460,6 +460,18 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				return result, err
 			}
 			item.destinationNoOp = existing.ID > 0
+		} else {
+			// A retry does not place an imported video's subtitles: one not
+			// already beside it stays in the download and keeps it.
+			for _, m := range sidecarMatches[i] {
+				if !sidecarBesideCatalogued(m, item.matchedEpisodes, dbEpisodesByID, existingByID) {
+					unplaced = append(unplaced, filepath.Clean(m.source))
+					result.Unplaced = append(result.Unplaced, SkippedImportFile{
+						Path:   m.source,
+						Reason: fmt.Sprintf("%q matched an episode imported by an earlier attempt and is not installed beside it", filepath.Base(m.source)),
+					})
+				}
+			}
 		}
 		sidecarVideos[i].dest = item.destinationPath
 		sidecarVideos[i].skip = item.alreadyImported || item.destinationNoOp
@@ -1620,6 +1632,29 @@ func matchingEpisodeDestination(src, dest string, episodes []domain.Episode, byI
 		return row, true, nil
 	}
 	return sqlc.EpisodeFile{}, true, nil
+}
+
+// sidecarBesideCatalogued reports whether the subtitle m is installed, with
+// its content, beside the catalogued file of one of episodes.
+func sidecarBesideCatalogued(m sidecarMatch, episodes []domain.Episode, dbEpisodes map[int64]domain.Episode, files map[int64]sqlc.EpisodeFile) bool {
+	for _, ep := range episodes {
+		dbEp, ok := dbEpisodes[ep.ID]
+		if !ok || dbEp.EpisodeFileID == nil {
+			continue
+		}
+		row, ok := files[*dbEp.EpisodeFileID]
+		if !ok {
+			continue
+		}
+		dest := strings.TrimSuffix(row.Path, filepath.Ext(row.Path)) + m.tail
+		if same, err := SameFile(m.source, dest); err == nil && same {
+			return true
+		}
+		if sum := plainSHA256(m.source); sum != "" && sum == plainSHA256(dest) {
+			return true
+		}
+	}
+	return false
 }
 
 func findEpisodeFileByPath(byID map[int64]sqlc.EpisodeFile, targetPath string) (sqlc.EpisodeFile, bool) {

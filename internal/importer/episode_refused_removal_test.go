@@ -189,3 +189,46 @@ func TestASubtitleARetryCouldNotInstallKeepsTheDownload(t *testing.T) {
 		t.Fatalf("subtitle in the download = %q, %v", got, err)
 	}
 }
+
+// A subtitle that appears beside an already imported video of a pack before
+// a retry imports the rest is not installed by the retry, so it keeps the
+// download.
+func TestASubtitleNewBesideAnAlreadyImportedVideoKeepsTheDownload(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	dir := filepath.Join(env.downloadDir, "Severance.S01.1080p.WEB-DL.x264-GRP")
+	generateTestVideo(t, filepath.Join(dir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv"), 2, env.now.Add(-time.Minute))
+	generateTestVideo(t, filepath.Join(dir, "Severance.S01E02.1080p.WEB-DL.x264-GRP.mkv"), 2, env.now.Add(-time.Minute))
+	imp := newTVTestImporter(env)
+	request := func() importer.ImportEpisodeRequest {
+		req := grabbedRequest(env, dir, "PACK", 0, importer.TransferModeHardlink)
+		req.GrabbedEpisodeIDs = []int64{env.episodes[0].ID, env.episodes[1].ID}
+		return req
+	}
+
+	if _, err := env.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_receipt BEFORE INSERT ON episode_import_commits WHEN NEW.source_path LIKE '%S01E02%'
+		BEGIN SELECT RAISE(ABORT, 'simulated receipt failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := imp.ImportEpisodeDownload(ctx, request()); err == nil || !strings.Contains(err.Error(), "simulated receipt failure") || len(res.ImportedFiles) != 1 {
+		t.Fatalf("first attempt = %+v, %v; want E01 committed and E02 rolled back at its receipt", res, err)
+	}
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_receipt`); err != nil {
+		t.Fatal(err)
+	}
+	subtitle := filepath.Join(dir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt")
+	writeAged(t, env, subtitle, "english")
+
+	retry := request()
+	if _, err := imp.ImportEpisodeDownload(ctx, retry); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(retry), env.series.Path); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
+		t.Fatalf("completion = %v; want the subtitle left beside the imported video to keep the download", err)
+	}
+	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
+		t.Fatalf("subtitle in the download = %q, %v", got, err)
+	}
+}
