@@ -56,7 +56,7 @@ func (d deletion) run(ctx context.Context) error {
 	if _, _, err := importer.EnsureContainedInAny(d.roots, d.target); err != nil {
 		return fmt.Errorf("delete %q: %w", d.target, err)
 	}
-	if reason, err := importer.Unremovable(d.target); err != nil {
+	if reason, err := fsjournal.Unremovable(d.target, fsjournal.SameMount); err != nil {
 		return fmt.Errorf("delete %q: %w", d.target, err)
 	} else if reason != "" {
 		return fmt.Errorf("refusing to delete %q: %s", d.target, reason)

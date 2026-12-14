@@ -62,6 +62,13 @@ func (s *Service) writeSidecar(ctx context.Context, lock *fsjournal.MediaLock, d
 
 // removeSidecar deletes the subtitle at path once commit lands.
 func (s *Service) removeSidecar(ctx context.Context, lock *fsjournal.MediaLock, path string, commit func(q *sqlc.Queries) error) error {
+	// The removal runs after the commit; one the journal could not do would
+	// leave the delete recorded and the subtitle in place.
+	if reason, err := fsjournal.Unremovable(path, fsjournal.SameMount); err != nil {
+		return fmt.Errorf("delete subtitle %q: %w", path, err)
+	} else if reason != "" {
+		return fmt.Errorf("refusing to delete subtitle %q: %s", path, reason)
+	}
 	return s.runSidecarGroup(ctx, lock, commit, func(_ *fsjournal.Journal, g *fsjournal.Group) error {
 		g.Remove(path)
 		return nil

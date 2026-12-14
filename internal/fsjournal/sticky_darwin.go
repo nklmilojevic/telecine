@@ -1,4 +1,4 @@
-package importer
+package fsjournal
 
 import "os"
 
