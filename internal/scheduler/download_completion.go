@@ -233,10 +233,13 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		if completed {
 			return downloadComplete, nil
 		}
-		// An unfinished import still needs the download's files.
-		started, err := importer.EpisodeDownloadImportStarted(ctx, s.store, key.episodeDownload(title))
-		if err != nil || started {
-			return downloadNeedsRecovery, err
+		// An unfinished import still needs the download's files, unless a
+		// marker for this exact download already records it imported.
+		if !markerMatches {
+			started, err := importer.EpisodeDownloadImportStarted(ctx, s.store, key.episodeDownload(title))
+			if err != nil || started {
+				return downloadNeedsRecovery, err
+			}
 		}
 	}
 
