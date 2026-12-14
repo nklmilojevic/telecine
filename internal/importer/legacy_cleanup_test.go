@@ -305,7 +305,10 @@ func TestStartupKeepsLegacyCleanupWhileTheRecycleSettingIsUnreadable(t *testing.
 	key := moviePendingCleanupKey(1)
 	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
 	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies}})
-	r, _ := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v", err)
+	}
 	e.keptUnchanged(r, key, old, keeper)
 }
 
@@ -569,7 +572,10 @@ func TestStartupLeavesLegacyCleanupUntouchedWhenTheRootFoldersCannotBeListed(t *
 		t.Fatal(err)
 	}
 	imp := New(e.st, nil, nil, Config{RecycleBinPath: e.bin})
-	r, _ := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v", err)
+	}
 	e.keptUnchanged(r, key, old, moved, keeper)
 	if !strings.Contains(r.Problems[0].Reason, "list root folders") {
 		t.Fatalf("problems = %+v, want the root folder error named", r.Problems)
