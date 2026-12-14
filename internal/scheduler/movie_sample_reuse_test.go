@@ -176,3 +176,19 @@ func TestAMovedBlackholeJobKeepsAFileThatArrivedBesideWhatTheMoveLeft(t *testing
 		t.Fatalf("the arrived file: %v", err)
 	}
 }
+
+// A backup-named file the scan passes over, arriving in a moved blackhole
+// job's directory, is no more part of that import than any other.
+func TestAMovedBlackholeJobKeepsABackupNamedFileThatArrivedSince(t *testing.T) {
+	j := moveWithFailedCleanup(t, domain.DownloadClientKindBlackhole)
+	arrived := filepath.Join(j.dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv"+importer.BackupFileSuffix)
+	seedFakeVideoFile(t, arrived, "a file named as a backup", j.now.Add(-time.Minute))
+	j.removalFails = false
+	j.retry()
+	if removed := j.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v from the client with a file no import accounts for", removed)
+	}
+	if _, err := os.Lstat(arrived); err != nil {
+		t.Fatalf("the arrived file: %v", err)
+	}
+}

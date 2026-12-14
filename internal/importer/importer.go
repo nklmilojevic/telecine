@@ -780,9 +780,10 @@ func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie
 }
 
 // leftFiles lists what an import of scan takes nothing from: the videos
-// it rejected and the files it does not take for videos.
+// it rejected, the files it does not take for videos and those it passed
+// over.
 func leftFiles(scan DownloadScanResult) []string {
-	left := slices.Clone(scan.NonVideoFiles)
+	left := slices.Concat(scan.NonVideoFiles, scan.PassedOver)
 	for _, s := range scan.SkippedSamples {
 		left = append(left, s.Path)
 	}

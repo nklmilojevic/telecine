@@ -105,6 +105,8 @@ type DownloadScanResult struct {
 	Videos         []VideoCandidate
 	NonVideoFiles  []string
 	SkippedSamples []SkippedImportFile
+	// PassedOver lists the temp and backup files the scan does not look at.
+	PassedOver []string
 }
 
 // ScanDownloadCandidates discovers video files in sourcePath, verifies containment in allowedBaseDir,
@@ -174,7 +176,7 @@ func scanDownloadMedia(
 	}
 
 	var candidates []rawCandidate
-	var nonVideos []string
+	var nonVideos, passedOver []string
 
 	if !info.IsDir() {
 		if HasPartialMarker(filepath.Base(resolvedSource)) {
@@ -228,6 +230,7 @@ func scanDownloadMedia(
 			}
 
 			if strings.HasSuffix(name, TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
+				passedOver = append(passedOver, filepath.Clean(resolvedEntry))
 				return nil
 			}
 
@@ -256,7 +259,7 @@ func scanDownloadMedia(
 	}
 
 	if len(candidates) == 0 {
-		return DownloadScanResult{NonVideoFiles: nonVideos}, ErrNoVideoFiles
+		return DownloadScanResult{NonVideoFiles: nonVideos, PassedOver: passedOver}, ErrNoVideoFiles
 	}
 
 	var accepted []VideoCandidate
@@ -302,15 +305,17 @@ func scanDownloadMedia(
 			return DownloadScanResult{
 				NonVideoFiles:  nonVideos,
 				SkippedSamples: skippedSamples,
+				PassedOver:     passedOver,
 			}, ErrSampleOnly
 		}
-		return DownloadScanResult{NonVideoFiles: nonVideos}, ErrNoVideoFiles
+		return DownloadScanResult{NonVideoFiles: nonVideos, PassedOver: passedOver}, ErrNoVideoFiles
 	}
 
 	return DownloadScanResult{
 		Videos:         accepted,
 		NonVideoFiles:  nonVideos,
 		SkippedSamples: skippedSamples,
+		PassedOver:     passedOver,
 	}, nil
 }
 
