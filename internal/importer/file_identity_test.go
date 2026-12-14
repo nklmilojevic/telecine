@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 )
 
 func TestFileIdentityNonUnixContentHashRejectsEqualSizeEqualMtimeReplacement(t *testing.T) {
@@ -161,7 +163,7 @@ func TestCancellableHashReaderStopsBetweenReads(t *testing.T) {
 
 func TestScanDownloadCandidatesSkipsOnlyGeneratedSourceHoldDirectories(t *testing.T) {
 	dir := t.TempDir()
-	public := filepath.Join(dir, sourceHoldDirPrefix+"download", "episode.mkv")
+	public := filepath.Join(dir, fsjournal.HoldDirPrefix+"download", "episode.mkv")
 	action := pendingCleanupAction{ID: "pending episode move"}
 	for _, path := range []string{public, action.sourceHoldPath(filepath.Join(dir, "held.mkv"))} {
 		if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 )
 
@@ -216,7 +217,7 @@ func scanDownloadMedia(
 
 			name := d.Name()
 			if d.IsDir() {
-				if isSourceHoldDir(name) {
+				if fsjournal.IsHoldDir(name) {
 					return filepath.SkipDir
 				}
 				if isUnpackingDirName(name) {

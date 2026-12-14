@@ -808,7 +808,7 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 	// the old code unlinked its original from and stopped before removing.
 	var held, emptied []string
 	for _, e := range entries {
-		if !e.IsDir() || !isSourceHoldDir(e.Name()) {
+		if !e.IsDir() || !fsjournal.IsHoldDir(e.Name()) {
 			continue
 		}
 		holdDir := filepath.Join(dir, e.Name())

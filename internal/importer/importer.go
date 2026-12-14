@@ -1740,3 +1740,34 @@ func movieFileFromSQLC(row sqlc.MovieFile) (domain.MovieFile, error) {
 		MediaInfo:        mi,
 	}, nil
 }
+
+func hasCommittedSameDirStem(removedPath string, committedCleanPaths map[string]struct{}, keepPath string) bool {
+	removedClean := filepath.Clean(removedPath)
+	removedDir := filepath.Clean(filepath.Dir(removedClean))
+	removedStem := strings.TrimSuffix(filepath.Base(removedClean), filepath.Ext(removedClean))
+
+	checkCandidate := func(candidate string) bool {
+		if strings.TrimSpace(candidate) == "" {
+			return false
+		}
+		candClean := filepath.Clean(candidate)
+		if candClean == removedClean {
+			return false
+		}
+		if filepath.Clean(filepath.Dir(candClean)) != removedDir {
+			return false
+		}
+		candStem := strings.TrimSuffix(filepath.Base(candClean), filepath.Ext(candClean))
+		return strings.EqualFold(removedStem, candStem)
+	}
+
+	if checkCandidate(keepPath) {
+		return true
+	}
+	for committedPath := range committedCleanPaths {
+		if checkCandidate(committedPath) {
+			return true
+		}
+	}
+	return false
+}
