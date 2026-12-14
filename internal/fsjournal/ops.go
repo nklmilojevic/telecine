@@ -990,14 +990,15 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 		return syncDirs(fsys, filepath.Dir(o.src), filepath.Dir(o.dst))
 
 	case KindMakeDir:
-		// An empty directory at the op's staging name goes only if it is
-		// the one the op recorded; one made before its identity was
-		// recorded is left behind.
+		// Intend proved the op's staging name free, so a directory there
+		// appeared since: made by the op before its identity was recorded,
+		// or by someone else. It goes only by rmdir, so one that holds
+		// anything is kept; a recorded one must be the op's own.
 		stage := opTempPath(o.dst, o.id)
 		if info, staged, err := exists(fsys, stage); err != nil {
 			return err
 		} else if staged {
-			if !info.IsDir() || o.dstID.isZero() || !o.dstID.sameInode(fsys, info) {
+			if !info.IsDir() || (!o.dstID.isZero() && !o.dstID.sameInode(fsys, info)) {
 				return refuse("%q is not the directory this op staged", stage)
 			}
 			if err := fsys.RemoveDir(stage); err != nil {

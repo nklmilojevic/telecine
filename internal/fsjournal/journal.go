@@ -488,6 +488,16 @@ func (g *Group) Intend(ctx context.Context) error {
 			}
 			o.id = row.ID
 			o.status = statusIntent
+			if o.kind == KindMakeDir {
+				// The staging name is free before the row is durable, so
+				// whatever is there later appeared after Intend.
+				stage := opTempPath(o.dst, o.id)
+				if _, taken, err := exists(g.j.fs, stage); err != nil {
+					return err
+				} else if taken {
+					return fmt.Errorf("%w: staging name %q", ErrDestinationExists, stage)
+				}
+			}
 		}
 		return nil
 	})

@@ -1948,24 +1948,84 @@ func TestFinishKeepsAMovedSourceItCannotReadAfterItWasCopied(t *testing.T) {
 	assertContent(t, dst, "release")
 }
 
-func TestClosingLeavesADirectoryAtAMakeDirsStagingNameItNeverMade(t *testing.T) {
+// intendMakeDirThenStage records a make_dir of library/M, then puts a
+// directory at its staging name as a crash after the op's Mkdir and before
+// the record of its identity leaves it, and returns the staging name.
+func intendMakeDirThenStage(t *testing.T, e *realEnv) (dst, stage string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := os.MkdirAll(e.path("library"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	dst = e.path("library/M")
+	g := e.begin()
+	g.MakeDir(dst)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stage = fsjournal.OpTempPath(dst, opOfKind(t, e.st, "make_dir").ID)
+	if err := os.Mkdir(stage, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.lock.Unlock()
+	return dst, stage
+}
+
+func TestRecoveryRemovesAnEmptyStagingDirectoryAbsentAtIntend(t *testing.T) {
+	e := newRealEnv(t)
+	dst, stage := intendMakeDirThenStage(t, e)
+	report, err := e.j.Recover(context.Background())
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if len(report.Problems) != 0 {
+		t.Fatalf("problems = %+v", report.Problems)
+	}
+	assertMissing(t, stage)
+	assertMissing(t, dst)
+}
+
+func TestRecoveryKeepsANonEmptyStagingDirectoryAbsentAtIntend(t *testing.T) {
+	e := newRealEnv(t)
+	dst, stage := intendMakeDirThenStage(t, e)
+	inside := filepath.Join(stage, "someone.mkv")
+	if err := os.WriteFile(inside, []byte("someone"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := e.j.Recover(context.Background())
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if !problemsAt(report, dst) {
+		t.Fatalf("problems = %+v, want the staging directory kept", report.Problems)
+	}
+	assertContent(t, inside, "someone")
+	assertMissing(t, dst)
+}
+
+func TestIntendRefusesAMakeDirWhoseStagingNameIsTaken(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
 	if err := os.MkdirAll(e.path("library"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	dst := e.path("library/M")
-	g := e.begin()
-	g.MakeDir(dst)
-	if err := g.Intend(ctx); err != nil {
+	var next int64
+	if err := e.st.ReaderDB().QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) + 1 FROM file_ops`).Scan(&next); err != nil {
 		t.Fatal(err)
 	}
-	stage := fsjournal.OpTempPath(dst, opOfKind(t, e.st, "make_dir").ID)
+	stage := fsjournal.OpTempPath(dst, next)
 	if err := os.Mkdir(stage, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.Close(ctx); err != nil {
-		t.Fatal(err)
+	g := e.begin()
+	g.MakeDir(dst)
+	if err := g.Intend(ctx); err == nil {
+		t.Fatal("recorded a make_dir whose staging name was already taken")
+	}
+	_, _ = g.Close(ctx)
+	if ops := fileOps(t, e.st); len(ops) != 0 {
+		t.Fatalf("recorded %d ops", len(ops))
 	}
 	if info, err := os.Stat(stage); err != nil || !info.IsDir() {
 		t.Fatalf("directory at the staging name: %v", err)
@@ -1992,9 +2052,10 @@ func TestApplyDoesNotAdoptADirectoryAtAMakeDirsStagingNameItNeverMade(t *testing
 	if err := g.Apply(ctx); err == nil {
 		t.Fatal("applied by publishing a directory the op did not make")
 	}
-	_, _ = g.Close(ctx)
-	if info, err := os.Stat(stage); err != nil || !info.IsDir() {
-		t.Fatalf("directory at the staging name: %v", err)
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
 	}
+	// It was not there at Intend and holds nothing: rolling back removes it.
+	assertMissing(t, stage)
 	assertMissing(t, dst)
 }
