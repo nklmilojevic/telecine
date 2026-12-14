@@ -121,6 +121,18 @@ func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpis
 			if err := original.checkRetry(committed, plan.Videos); err != nil {
 				return fmt.Errorf("episode import attempt %d: %w", row.ID, err)
 			}
+			// A subtitle a retry cannot install keeps the download as one
+			// the first attempt could not install does.
+			if unplaced := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(original.Unplaced), plan.Unplaced...)))); !slices.Equal(unplaced, original.Unplaced) {
+				original.Unplaced = unplaced
+				payload, err := json.Marshal(original)
+				if err != nil {
+					return fmt.Errorf("encode episode import plan %d: %w", row.ID, err)
+				}
+				if err := q.UpdateEpisodeImportAttemptPlan(ctx, sqlc.UpdateEpisodeImportAttemptPlanParams{PlanJson: string(payload), ID: row.ID}); err != nil {
+					return fmt.Errorf("record episode import plan %d: %w", row.ID, err)
+				}
+			}
 		} else if err != nil {
 			return err
 		}

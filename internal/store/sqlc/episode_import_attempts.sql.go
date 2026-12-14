@@ -210,3 +210,17 @@ func (q *Queries) ListEpisodeImportCommits(ctx context.Context, attemptID int64)
 	}
 	return items, nil
 }
+
+const updateEpisodeImportAttemptPlan = `-- name: UpdateEpisodeImportAttemptPlan :exec
+UPDATE episode_import_attempts SET plan_json = ? WHERE id = ?
+`
+
+type UpdateEpisodeImportAttemptPlanParams struct {
+	PlanJson string `json:"plan_json"`
+	ID       int64  `json:"id"`
+}
+
+func (q *Queries) UpdateEpisodeImportAttemptPlan(ctx context.Context, arg UpdateEpisodeImportAttemptPlanParams) error {
+	_, err := q.db.ExecContext(ctx, updateEpisodeImportAttemptPlan, arg.PlanJson, arg.ID)
+	return err
+}

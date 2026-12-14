@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,5 +137,55 @@ func writeAged(t *testing.T, env *tvTestEnv, path, content string) {
 	old := env.now.Add(-time.Minute)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A matched subtitle that a retry of the download's import could not install
+// keeps the download, even when the attempt that first planned the import
+// found no subtitle.
+func TestASubtitleARetryCouldNotInstallKeepsTheDownload(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	stem := "Severance.S01E01.1080p.WEB-DL.x264-" + strings.Repeat("L", 250-len("Severance.S01E01.1080p.WEB-DL.x264-"))
+	dir := filepath.Join(env.downloadDir, "Severance.S01E01")
+	generateTestVideo(t, filepath.Join(dir, stem+".mkv"), 2, env.now.Add(-time.Minute))
+	imp := newTVTestImporter(env)
+	request := func() importer.ImportEpisodeRequest {
+		req := grabbedRequest(env, dir, "LONG", 0, importer.TransferModeCopy)
+		req.SceneName, req.Naming.RenameEpisodes = "", false
+		return req
+	}
+
+	if _, err := env.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_receipt BEFORE INSERT ON episode_import_commits
+		BEGIN SELECT RAISE(ABORT, 'simulated receipt failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := imp.ImportEpisodeDownload(ctx, request()); err == nil || !strings.Contains(err.Error(), "simulated receipt failure") {
+		t.Fatalf("first attempt = %v; want it rolled back at its receipt", err)
+	}
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_receipt`); err != nil {
+		t.Fatal(err)
+	}
+	subtitle := filepath.Join(dir, "Severance.S01E01.en.srt")
+	writeAged(t, env, subtitle, "english")
+
+	retry := request()
+	res, err := imp.ImportEpisodeDownload(ctx, retry)
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.Unplaced) != 1 {
+		t.Fatalf("retry = %+v, %v; want the video imported and the subtitle unplaced", res, err)
+	}
+	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(retry), env.series.Path); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
+		t.Fatalf("completion = %v; want the subtitle left in the download to keep it", err)
+	}
+	if err := imp.RemoveProvenEpisodeDownload(ctx, downloadKey(retry), env.series.Path, dir, func(context.Context) error {
+		t.Fatal("removal ran with the subtitle still in the download")
+		return nil
+	}); err == nil {
+		t.Fatal("removal proof accepted the download with the subtitle in it")
+	}
+	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
+		t.Fatalf("subtitle in the download = %q, %v", got, err)
 	}
 }
