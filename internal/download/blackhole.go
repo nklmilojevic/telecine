@@ -246,7 +246,7 @@ func writeFileAtomic(dst string, data []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmp)
+			_ = os.Remove(tmp) //nolint:forbidigo // its own temp file in the watch folder
 		}
 	}()
 
@@ -261,7 +261,7 @@ func writeFileAtomic(dst string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
+	if err := os.Rename(tmp, dst); err != nil { //nolint:forbidigo // publishes its own temp file in the watch folder
 		return err
 	}
 	cleanup = false
@@ -465,7 +465,7 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 			if !isDirectChild(resolvedWatch, target) {
 				return c.scrubber.wrap(ErrInvalidConfig, "target path escapes blackhole watch folder")
 			}
-			if err := os.RemoveAll(target); err != nil {
+			if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own, not the library
 				return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
 			}
 			return nil
@@ -490,7 +490,7 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 			if !isDirectChild(catDir, target) {
 				return c.scrubber.wrap(ErrInvalidConfig, "target path escapes blackhole watch folder")
 			}
-			if err := os.RemoveAll(target); err != nil {
+			if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own, not the library
 				return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
 			}
 			return nil
