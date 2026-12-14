@@ -635,3 +635,20 @@ func TestStartupRemovesTheEmptyHoldAnInterruptedLegacyUnlinkLeft(t *testing.T) {
 	e.save(key, a)
 	e.finished(e.startup(e.bin), key, []string{filepath.Dir(hold), moved}, keeper)
 }
+
+func TestStartupRecyclesThroughASymlinkedDirectoryInsideTheBin(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	if err := os.MkdirAll(filepath.Join(e.bin, "elsewhere"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(e.bin, "elsewhere"), filepath.Join(e.bin, "Arrival (2016)")); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper)
+	recycledAs(t, filepath.Join(e.bin, "elsewhere", "Arrival (2016) SD.mkv"), "old release")
+}

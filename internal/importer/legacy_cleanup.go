@@ -293,7 +293,12 @@ func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendi
 			if strings.HasSuffix(op.Src, BackupFileSuffix) {
 				logical = op.Dst
 			}
-			target := legacyRecycleBase(root, logical, p.bin)
+			// The journal follows no symlink below the bin, so the target is
+			// named as it resolves; it must still be in the bin.
+			target := physicalPath(legacyRecycleBase(root, logical, p.bin))
+			if realBin := physicalPath(p.bin); target != realBin && !isWithinDir(realBin, target) {
+				return nil, nil, fmt.Sprintf("recycle target for %q resolves to %q, outside the bin %q", a.Path, target, realBin)
+			}
 			if !found {
 				// A cross-device recycle of the old code may have stopped
 				// with its copy in the bin and the original parked.
