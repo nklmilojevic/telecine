@@ -275,7 +275,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	// A download is already imported when a committed group placed the
 	// video it holds now, or placed and then removed it, and that file or a
 	// verified successor is still in the catalog.
-	if done, mf, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, now); err != nil {
+	if done, mf, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, now); errors.Is(err, errUnaccountedBeside) {
+		return block("Import blocked", err)
+	} else if err != nil {
 		return fail("Database read failed", err)
 	} else if done != nil {
 		res := &ImportResult{
@@ -451,14 +453,14 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	}
 	if mode == TransferModeMove {
 		g.RemoveSource(primary.Path, destPath)
-		// The videos the scan rejected stay: rejecting a video proves
-		// nothing about whether it may go. The group records them, and the
-		// job's other files, as it leaves them, so a retry can tell what is
-		// left of this job from a file that arrived since.
-		for _, path := range leftFiles(scan) {
-			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
-				g.Leave(path)
-			}
+	}
+	// The videos the import does not take stay: rejecting a video proves
+	// nothing about whether it may go. The group records them, and the
+	// job's other files, as it leaves them, so a retry can tell what is left
+	// of this job from a file that arrived since.
+	for _, path := range besidePrimary(scan) {
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			g.Leave(path)
 		}
 	}
 
@@ -655,11 +657,17 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // importedFrom returns the committed placement the download at source
 // already went through, and the catalog entry that still holds its file. The
 // download's current primary video must be the file that placement took, as
-// it is now. With no video taken, a placement whose group removed the
+// it is now; when every other file there is not one that placement's
+// group left, unchanged, the download holds files no import accounts for
+// and importedFrom fails with errUnaccountedBeside. With no video taken, a placement whose group removed the
 // source counts only when every file still there is one that group left,
 // unchanged: the client may delete the download whole. The placed file must
 // still be in the catalog, at its own path or renamed, or have been replaced
 // by a committed successor that is; otherwise the download is imported again.
+// errUnaccountedBeside reports a download whose video was imported but
+// that holds files beside it the import did not leave.
+var errUnaccountedBeside = errors.New("download holds files beside an imported video that its import did not leave")
+
 func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
 	movieID := movie.ID
 	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
@@ -683,9 +691,15 @@ func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downl
 				if err != nil {
 					return nil, domain.MovieFile{}, err
 				}
-				if ok {
-					done = &p
+				if !ok {
+					continue
 				}
+				if ok, err := leftByGroup(ctx, p, left); err != nil {
+					return nil, domain.MovieFile{}, err
+				} else if !ok {
+					return nil, domain.MovieFile{}, fmt.Errorf("%w: %q", errUnaccountedBeside, primary)
+				}
+				done = &p
 			}
 			continue
 		}
@@ -772,8 +786,8 @@ func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path st
 
 // currentPrimaryVideo returns the video an import of source would take
 // first, chosen as the import chooses it, or "" when source holds no video
-// at all. With no video taken, left names every file there. settled is false
-// while a video is still being written.
+// at all. left names every other file there. settled is false while a video
+// is still being written.
 func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, left []string, settled bool, err error) {
 	scan, err := scanDownload(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
 	switch {
@@ -791,7 +805,17 @@ func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie
 	if err != nil {
 		return "", nil, nil, false, fmt.Errorf("inspect download file %q: %w", primary, err)
 	}
-	return primary, info, nil, true, nil
+	return primary, info, besidePrimary(scan), true, nil
+}
+
+// besidePrimary lists what an import of scan leaves beside the video it
+// takes: the other videos it accepted and every file leftFiles names.
+func besidePrimary(scan DownloadScanResult) []string {
+	var others []string
+	for _, v := range scan.Videos[min(1, len(scan.Videos)):] {
+		others = append(others, v.Path)
+	}
+	return append(others, leftFiles(scan)...)
 }
 
 // leftFiles lists what an import of scan takes nothing from: the videos
