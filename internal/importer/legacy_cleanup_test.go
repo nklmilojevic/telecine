@@ -1227,7 +1227,7 @@ func TestStartupKeepsAPlannedSubtitleTransferItCannotVerify(t *testing.T) {
 		return hex.EncodeToString(h[:])
 	}
 	for _, tc := range []struct {
-		name   string
+		name    string
 		arrange func(e *legacyEnv, source, dest string)
 		resolve func(e *legacyEnv, source, dest string)
 		reason  string
