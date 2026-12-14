@@ -167,7 +167,15 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			return fsjournal.Report{}, moveDirBack(ctx, j, lock, dest, orig, forget)
 		case moved(dest):
 			// The folder cannot go back, so the catalog follows it: left
-			// naming orig, a later delete would take the folder there.
+			// naming orig, a later delete would take the folder there. A tree
+			// a delete could not safely remove keeps the record instead, and
+			// with it the refusal to delete the movie.
+			if reason, err := unremovable(dest); err != nil {
+				return fsjournal.Report{}, err
+			} else if reason != "" {
+				return fsjournal.Report{Problems: []fsjournal.Problem{{Path: dest, Retry: true,
+					Reason: fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken, and it cannot become the movie's folder: %s", dest, orig, reason)}}}, nil
+			}
 			return j.Adopt(ctx, fsjournal.Movie(rec.MovieID), nil,
 				[]fsjournal.LegacyOp{keep(orig, fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken; the movie now points there", dest, orig))},
 				func(q *sqlc.Queries) error {
