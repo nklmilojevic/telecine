@@ -495,6 +495,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 
 	report, finishErr := g.Finish(ctx)
 	if finishErr == nil {
+		finishErr = sourceKept(report.Problems)
+	}
+	if finishErr == nil {
 		var retired []string
 		for _, r := range g.Removed() {
 			if r.Kind == fsjournal.KindRetire {
@@ -541,6 +544,18 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	// after it.
 	warnKept(td, res.Kept)
 	return res, nil
+}
+
+// sourceKept returns an error when the journal kept a source it was to
+// remove: the file there is not the one imported, so the download is not
+// done and the client must not delete it.
+func sourceKept(problems []fsjournal.Problem) error {
+	for _, p := range problems {
+		if p.Kind == fsjournal.KindRemoveSource && !p.Retry {
+			return fmt.Errorf("download kept: %s", p)
+		}
+	}
+	return nil
 }
 
 func warnKept(td *domain.TrackedDownload, kept []fsjournal.Problem) {

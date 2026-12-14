@@ -854,3 +854,50 @@ func TestAMoveImportsPastAnUnreadableSidecarAndItsRetryKeepsTheDownload(t *testi
 		t.Fatalf("the unreadable sidecar: %v", err)
 	}
 }
+
+// A cross-device move whose download the client rewrites after the copy
+// commits is not done: the journal keeps the rewritten source, and the
+// import must not report success the client could delete it on.
+func TestAMoveWhoseSourceChangedAfterCommitIsNotReportedImported(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	srcFile := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-RW.mkv")
+	generateTestVideo(t, srcFile, 2, env.now.Add(-time.Minute))
+	orig, err := os.ReadFile(srcFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := bytes.Clone(orig)
+	rewritten[len(rewritten)-1] ^= 0xff
+	dl := mustEvalPath(t, env.downloadDir)
+	rewrote := false
+	imp := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.HardlinkEnabled = false
+		cfg.FS = hookfs.CrossDevice(dl, func(op, from, to string) error {
+			// The client repairs the file just as the journal parks it.
+			if op == "rename" && !rewrote && filepath.Base(from) == filepath.Base(srcFile) && hookfs.Under(to, dl) {
+				rewrote = true
+				return os.WriteFile(srcFile, rewritten, 0o644)
+			}
+			return nil
+		})
+	})
+	td := domain.NewTrackedDownload("dl-rewritten", 1, "Arrival.2016.1080p.WEB-DL.x264-RW", domain.ProtocolUsenet, env.now)
+	res, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		TrackedDownload: &td, DownloadID: "dl-rewritten", Title: "Arrival.2016.1080p.WEB-DL.x264-RW", SourcePath: srcFile,
+		MovieID: env.movie.ID, Protocol: domain.ProtocolUsenet, CanMoveFiles: true, TransferMode: importer.TransferModeMove,
+	})
+	if err == nil {
+		t.Fatal("the import reported success with its download's source kept")
+	}
+	if res == nil || res.TrackedDownload == nil || res.TrackedDownload.State == domain.TrackedDownloadStateImported {
+		t.Fatalf("result %+v: the tracked download must not be imported", res)
+	}
+	if got, rerr := os.ReadFile(srcFile); rerr != nil || !bytes.Equal(got, rewritten) {
+		t.Fatalf("the rewritten download was not kept: %v", rerr)
+	}
+	if got, rerr := os.ReadFile(res.DestinationPath); rerr != nil || !bytes.Equal(got, orig) {
+		t.Fatalf("the committed library copy: %v", rerr)
+	}
+}
