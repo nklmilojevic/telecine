@@ -386,6 +386,41 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 	return items, nil
 }
 
+const listRefusedDirRemovalsForMedia = `-- name: ListRefusedDirRemovalsForMedia :many
+SELECT src FROM file_ops
+WHERE media_type = ? AND media_id = ? AND kind = 'remove_dir' AND status = 'aborted'
+`
+
+type ListRefusedDirRemovalsForMediaParams struct {
+	MediaType string `json:"media_type"`
+	MediaID   int64  `json:"media_id"`
+}
+
+// Folders the journal kept rather than removed, which recovery could not
+// verify.
+func (q *Queries) ListRefusedDirRemovalsForMedia(ctx context.Context, arg ListRefusedDirRemovalsForMediaParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listRefusedDirRemovalsForMedia, arg.MediaType, arg.MediaID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var src string
+		if err := rows.Scan(&src); err != nil {
+			return nil, err
+		}
+		items = append(items, src)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRefusedSourceRemovalsForMedia = `-- name: ListRefusedSourceRemovalsForMedia :many
 SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops f
 WHERE f.media_type = ?1 AND f.media_id = ?2

@@ -634,6 +634,9 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 	}
 
 	if opts.DeleteFiles && strings.TrimSpace(existing.Path) != "" {
+		if err := s.refuseUnverifiedMovieFolder(ctx, *existing); err != nil {
+			return err
+		}
 		if err := s.deleteMovieDirSafely(ctx, *existing); err != nil {
 			return err
 		}
@@ -659,6 +662,41 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 		}
 		return nil
 	})
+}
+
+// refuseUnverifiedMovieFolder refuses to delete movie's folder while a move
+// the API left before the journal is still recorded, or while the folder
+// the catalog names, or one inside or around it, is one recovery of such a
+// move kept because it could not verify it (I6).
+func (s *Service) refuseUnverifiedMovieFolder(ctx context.Context, movie domain.Movie) error {
+	q := s.store.ReadQueries()
+	if _, err := q.GetSetting(ctx, fmt.Sprintf("pending_movie_move:%d", movie.ID)); err == nil {
+		return fmt.Errorf("%w: an interrupted move of movie %d is not yet recovered", ErrInvalidRootFolder, movie.ID)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("load pending movie move: %w", err)
+	}
+	kept, err := q.ListRefusedDirRemovalsForMedia(ctx, sqlc.ListRefusedDirRemovalsForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: movie.ID})
+	if err != nil {
+		return fmt.Errorf("list folders recovery kept: %w", err)
+	}
+	paths := []string{filepath.Clean(movie.Path)}
+	if resolved, err := filepath.EvalSymlinks(movie.Path); err == nil {
+		paths = append(paths, resolved)
+	}
+	for _, k := range kept {
+		for _, p := range paths {
+			if k == p || isWithin(k, p) || isWithin(p, k) {
+				return fmt.Errorf("%w: recovery could not verify %q, so it kept it", ErrInvalidRootFolder, k)
+			}
+		}
+	}
+	return nil
+}
+
+// isWithin reports whether path is strictly inside dir.
+func isWithin(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != "." && filepath.IsLocal(rel)
 }
 
 // RefreshMovie forces a metadata refresh from the provider, applies optional rating enrichment,

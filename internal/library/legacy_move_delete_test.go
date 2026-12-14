@@ -1,0 +1,199 @@
+package library_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/library"
+	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// legacyMoveLibrary is a library with two root folders, movies and other,
+// and movie 1 cataloged at a path the test chooses.
+type legacyMoveLibrary struct {
+	t                  *testing.T
+	ctx                context.Context
+	st                 *store.Store
+	svc                *library.Service
+	dir, movies, other string
+}
+
+func newLegacyMoveLibrary(t *testing.T) *legacyMoveLibrary {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &legacyMoveLibrary{t: t, ctx: context.Background(), dir: dir,
+		movies: filepath.Join(dir, "movies"), other: filepath.Join(dir, "other")}
+	for _, d := range []string{l.movies, l.other, filepath.Join(dir, "data")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.st, err = store.Open(l.ctx, filepath.Join(dir, "data", "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.st.Close() })
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, root := range []string{l.movies, l.other} {
+		if _, err := l.st.WriteQueries().CreateRootFolder(l.ctx, sqlc.CreateRootFolderParams{Path: root, Accessible: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.svc, err = library.NewService(library.ServiceConfig{Store: l.st, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func (l *legacyMoveLibrary) addMovie(path string) {
+	l.t.Helper()
+	qp, err := l.st.WriteQueries().CreateQualityProfile(l.ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", LanguageID: 1})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	if _, err := l.st.WriteQueries().CreateMovie(l.ctx, sqlc.CreateMovieParams{
+		TmdbID: 329865, Title: "Arrival", Year: 2016,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: path, RootFolderPath: filepath.Dir(path), QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+func (l *legacyMoveLibrary) write(path, content string) {
+	l.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		l.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// dirID returns the device and inode of the folder at path, then sets the
+// folder aside, keeping its inode in use, so a folder written at path
+// afterwards is a different one.
+func (l *legacyMoveLibrary) dirIDThenSetAside(path string) (uint64, uint64) {
+	l.t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	aside, err := os.MkdirTemp(l.dir, "set-aside-")
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	if err := os.Rename(path, filepath.Join(aside, filepath.Base(path))); err != nil {
+		l.t.Fatal(err)
+	}
+	return uint64(st.Dev), uint64(st.Ino) //nolint:unconvert // Dev/Ino widths differ across darwin and linux
+}
+
+// saveMove records rec as the move the API left pending for movie 1.
+func (l *legacyMoveLibrary) saveMove(rec map[string]any) {
+	l.t.Helper()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	if _, err := l.st.WriteQueries().UpsertSetting(l.ctx, sqlc.UpsertSettingParams{Key: "pending_movie_move:1", ValueJson: string(raw)}); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+func (l *legacyMoveLibrary) startup() importer.StartupRecovery {
+	l.t.Helper()
+	imp := importer.New(l.st, nil, nil, importer.Config{RootFolders: []string{l.movies, l.other}})
+	r, err := importer.RecoverAtStartup(l.ctx, imp, filepath.Join(l.dir, "data"))
+	if err != nil {
+		l.t.Fatalf("startup: %v", err)
+	}
+	return r
+}
+
+// refusesToDelete checks that deleting movie 1 with its files fails and
+// leaves the file at survivor as it was.
+func (l *legacyMoveLibrary) refusesToDelete(survivor, content string) {
+	l.t.Helper()
+	if err := l.svc.DeleteMovie(l.ctx, 1, library.DeleteOptions{DeleteFiles: true}); err == nil {
+		l.t.Fatal("deleted a movie whose folder no recovery verified")
+	} else if !errors.Is(err, library.ErrInvalidRootFolder) {
+		l.t.Fatalf("delete: %v; want it refused as an invalid movie path", err)
+	}
+	if b, err := os.ReadFile(survivor); err != nil || string(b) != content {
+		l.t.Fatalf("%s = %q, %v; want %q", survivor, b, err, content)
+	}
+	if _, err := l.svc.GetMovie(l.ctx, 1); err != nil {
+		l.t.Fatalf("the refused delete still removed the movie: %v", err)
+	}
+}
+
+// A committed direct move whose destination has since been replaced with an
+// unrelated folder: the catalog names that folder, so deleting the movie
+// with its files must not take it.
+func TestDeletingAMovieRefusesTheReplacedFolderALegacyDirectMoveCommittedTo(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig, dest := filepath.Join(l.movies, "Arrival (2016)"), filepath.Join(l.movies, "Arrival")
+	l.write(filepath.Join(dest, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(dest)
+	unrelated := filepath.Join(dest, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(dest)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "direct_rename", "originalPath": orig, "destPath": dest,
+		"destDev": dev, "destIno": ino, "hasDestIdentity": true})
+
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted a replaced destination without a problem")
+	}
+	l.refusesToDelete(unrelated, "someone else's")
+}
+
+// An uncommitted cross-device move whose staged source is lost, with an
+// unrelated folder now at the original path the catalog names.
+func TestDeletingAMovieRefusesTheUnrelatedFolderAtALostLegacyMovesOriginal(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig := filepath.Join(l.movies, "Arrival (2016)")
+	staging := filepath.Join(l.movies, ".telecine-moving-1")
+	dest := filepath.Join(l.other, "Arrival (2016)")
+	l.write(filepath.Join(staging, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(staging)
+	unrelated := filepath.Join(orig, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(orig)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "cross_device", "originalPath": orig, "stagingPath": staging, "destPath": dest,
+		"sourceDev": dev, "sourceIno": ino, "hasSourceIdentity": true})
+
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted an unrelated folder at the original without a problem")
+	}
+	l.refusesToDelete(unrelated, "someone else's")
+}
+
+// A move the API left pending, which startup has not settled, keeps the
+// movie's folder from being deleted.
+func TestDeletingAMovieRefusesWhileALegacyMoveIsPending(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig, dest := filepath.Join(l.movies, "Arrival (2016)"), filepath.Join(l.movies, "Arrival")
+	video := filepath.Join(orig, "Arrival.mkv")
+	l.write(video, "video")
+	l.addMovie(orig)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "direct_rename", "originalPath": orig, "destPath": dest})
+
+	l.refusesToDelete(video, "video")
+}

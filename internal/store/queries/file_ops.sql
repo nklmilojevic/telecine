@@ -67,3 +67,9 @@ ORDER BY f.id;
 -- Retirements and removals of the file at src that the journal did not do.
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
+
+-- name: ListRefusedDirRemovalsForMedia :many
+-- Folders the journal kept rather than removed, which recovery could not
+-- verify.
+SELECT src FROM file_ops
+WHERE media_type = ? AND media_id = ? AND kind = 'remove_dir' AND status = 'aborted';
