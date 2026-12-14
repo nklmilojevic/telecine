@@ -3,6 +3,4 @@
 # violated invariant and subject, separated by tabs. This is the backlog for
 # Phases 3–5 of STABILITY_PLAN.md and may only shrink. Regenerate with
 #   go test ./internal/crashtest -run TestEveryAbortPointKeepsTheInvariants -update
-movie/rename	commit scheduler.(*Service).RenameFiles #1	I1	movie_files/1 movies/Arrival (2016)/misnamed.mkv
 tv/download-id-reuse	completed	postcondition	imported Severance.S01E01.1080p.BluRay.x264-NEW.mkv
-tv/rename	commit scheduler.(*Service).renameSeriesFiles #1	I1	episode_files/1 tv/Severance/Season 1/misnamed.mkv

@@ -897,10 +897,10 @@ func (s *Service) RenameSeries(ctx context.Context, seriesIDs []int64, fileIDs [
 	total := 0
 	for _, id := range seriesIDs {
 		n, err := s.renameSeriesFiles(ctx, id, fileIDs)
+		total += n
 		if err != nil {
 			return total, err
 		}
-		total += n
 	}
 	return total, nil
 }
@@ -960,6 +960,16 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		return 0, err
 	}
 
+	imp, err := s.buildTVImporter(ctx)
+	if err != nil {
+		return 0, err
+	}
+	j := imp.Journal(matchedRoot)
+	// A rename whose group did not finish is completed first, so its files
+	// are read where it left them.
+	if err := settleRenames(ctx, j, lock); err != nil {
+		return 0, err
+	}
 	fileRows, err := s.store.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesID)
 	if err != nil {
 		return 0, fmt.Errorf("list episode files for series %d: %w", seriesID, err)
@@ -983,6 +993,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 
 	cfEval := customformat.NewEvaluator()
 	renamed := 0
+	var failure error
 	var renamedFiles []domain.EpisodeFile
 
 	for _, row := range fileRows {
@@ -1030,30 +1041,28 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		seriesForBuild := series
 		seriesForBuild.Path = resolvedSeriesDir
 		ext := filepath.Ext(resolvedCurrent)
-		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, ext, matchedCFs)
+		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
+		if serr != nil {
+			return renamed, serr
+		}
+		budget := nameBudget(ext, subs)
+		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
 			continue
 		}
-		if _, derr := importer.EnsureContained(matchedRoot, rawDest); derr != nil {
+		rawDest, derr := withExtension(rawDest, budget, ext)
+		if derr != nil {
 			return renamed, derr
-		}
-		if err := os.MkdirAll(filepath.Dir(rawDest), 0o750); err != nil {
-			return renamed, fmt.Errorf("create target episode dir: %w", err)
 		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
 			return renamed, derr
 		}
-
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
-		if _, serr := os.Lstat(resolvedDest); serr == nil {
-			return renamed, fmt.Errorf("%w: %q", importer.ErrDestinationExists, resolvedDest)
-		}
-
-		if err := os.Rename(resolvedCurrent, resolvedDest); err != nil {
-			return renamed, fmt.Errorf("rename %q -> %q: %w", resolvedCurrent, resolvedDest, err)
+		if conflict != nil {
+			return renamed, conflict
 		}
 
 		rel, err := filepath.Rel(resolvedSeriesDir, resolvedDest)
@@ -1065,7 +1074,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		ef.RelativePath = filepath.ToSlash(rel)
 
 		now := s.nowFn().UTC()
-		err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		committed, err := renameWithSubtitles(ctx, j, lock, resolvedCurrent, resolvedDest, subs, func(q *sqlc.Queries) error {
 			qualJSON, merr := json.Marshal(ef.Quality)
 			if merr != nil {
 				return merr
@@ -1136,15 +1145,18 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 			}
 			return nil
 		})
-		if err != nil {
-			_ = os.Rename(resolvedDest, resolvedCurrent)
-			return renamed, err
+		if committed {
+			renamed++
+			renamedFiles = append(renamedFiles, ef)
+			s.publishEvent(EventEpisodeFile, EventActionUpdated, ef)
 		}
-
-		renamed++
-		renamedFiles = append(renamedFiles, ef)
-		s.publishEvent(EventEpisodeFile, EventActionUpdated, ef)
+		if err != nil {
+			failure = err
+			break
+		}
 	}
+	// Notifiers may be slow; nothing below changes files.
+	lock.Unlock()
 
 	if renamed > 0 {
 		sCopy := series
@@ -1160,7 +1172,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		})
 	}
 
-	return renamed, nil
+	return renamed, failure
 }
 
 // DownloadedEpisodesScan imports completed TV downloads for a given path or across download clients.
