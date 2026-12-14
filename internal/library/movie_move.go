@@ -120,13 +120,16 @@ func (s *Service) movieJournal(ctx context.Context) (*fsjournal.Journal, error) 
 
 // SettleMovie finishes or undoes the open journal groups of the movie lock
 // holds, such as a move whose source removal was interrupted, so nothing
-// half done is read as the movie's state.
+// half done is read as the movie's state. It fails when the journal kept a
+// file it could not finish or undo, such as a moved folder whose old place
+// another directory took: the catalog may then name the wrong files.
 func (s *Service) SettleMovie(ctx context.Context, lock *fsjournal.MediaLock) error {
 	j, err := s.movieJournal(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := j.Settle(ctx, lock); err != nil {
+	report, err := j.Settle(ctx, lock)
+	if err = errors.Join(err, problemsError(report.Problems)); err != nil {
 		return fmt.Errorf("finish earlier file operations of %s: %w", lock.Media(), err)
 	}
 	return nil

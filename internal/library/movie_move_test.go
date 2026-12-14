@@ -467,6 +467,26 @@ func TestUpdateMovieWithMoveReportsARollbackItCouldNotFinish(t *testing.T) {
 	}
 }
 
+func TestDeleteMovieStopsWhenAnEarlierMovesRollbackIsRefused(t *testing.T) {
+	f := &failingFS{}
+	e := newMoveEnv(t, f.fs)
+	dest := filepath.Join(e.rootA, "Arrival")
+	f.fail = func(op, from, _ string) bool { return op == "rename" && from == dest }
+	e.refuseCatalogWrites("movie_files")
+	f.armed.Store(true)
+	if _, err := e.move(dest); !errors.Is(err, errBlocked) {
+		t.Fatalf("move = %v; want its rollback left unfinished", err)
+	}
+	f.armed.Store(false)
+	other := e.write("other.txt", "someone else's", 0o640)
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil {
+		t.Fatal("DeleteMovie went ahead although the earlier move's folder could not be put back")
+	}
+	assertContent(t, other, "someone else's")
+	assertContent(t, filepath.Join(dest, "Arrival (2016).mkv"), "video")
+}
+
 // committedMoveWithoutCleanup moves the movie across filesystems while
 // removing its source fails, and returns the destination.
 func committedMoveWithoutCleanup(t *testing.T) (*moveEnv, string) {
