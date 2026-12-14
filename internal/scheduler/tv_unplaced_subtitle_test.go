@@ -78,7 +78,9 @@ func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *test
 				messages = append(messages, m.Messages...)
 			}
 		}
-		if !slices.ContainsFunc(messages, func(m string) bool { return strings.Contains(m, filepath.Base(subtitle)) && strings.Contains(m, "move it out of the download") }) {
+		if !slices.ContainsFunc(messages, func(m string) bool {
+			return strings.Contains(m, filepath.Base(subtitle)) && strings.Contains(m, "move it out of the download")
+		}) {
 			t.Fatalf("queue messages = %q; want the subtitle left in the download named", messages)
 		}
 		installed, err := filepath.Glob(filepath.Join(tvRoot, "Severance", "*", title+".mkv"))
@@ -91,6 +93,36 @@ func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *test
 		if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
 			t.Fatalf("subtitle in the download = %q, %v", got, err)
 		}
+	}
+
+	setRemoval := func(on bool) {
+		t.Helper()
+		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = ? WHERE id = ?`, on, client.ID); err != nil {
+			t.Fatal(err)
+		}
+		dlClient.cfg.RemoveCompletedDownloads = on
+	}
+	key := importer.EpisodeDownloadKey{ClientID: client.ID, DownloadID: "TV-LONG", Generation: addedAt, SeriesID: series.ID, ClientTitle: title}
+	aside := filepath.Join(tmp, "aside.en.srt")
+
+	// Taken out, the import is recorded complete while removal is off.
+	setRemoval(false)
+	if err := os.Rename(subtitle, aside); err != nil {
+		t.Fatal(err)
+	}
+	poll()
+	if done, err := importer.EpisodeDownloadCompleted(ctx, st, key); err != nil || !done {
+		t.Fatalf("completion once the subtitle is out = %v, %v", done, err)
+	}
+
+	// Put back, the removal-time proof still keeps the download.
+	if err := os.Rename(aside, subtitle); err != nil {
+		t.Fatal(err)
+	}
+	setRemoval(true)
+	poll()
+	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("a completed download was removed with its unplaced subtitle back in it: %v", removed)
 	}
 
 	if err := os.Remove(subtitle); err != nil {
