@@ -1321,3 +1321,27 @@ func TestStartupConvertsMovieCleanupDespiteAnUnreadableTVRecycleSetting(t *testi
 	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.mkv"), "old release")
 	e.keptUnchanged(r, seriesKey, oldEpisode)
 }
+
+// A replacement that stopped after moving the old subtitle aside but before
+// installing its verified stage is finished: the stage is published where
+// nothing is, then the list converts, when the video it was recorded for
+// still verifies.
+func TestStartupPublishesTheVerifiedStageOfAnInterruptedSubtitleReplacement(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	current := filepath.Join(e.dir, season+"Severance - S01E01.de.srt")
+	aside := e.write(season+"Severance - S01E01.de.srt"+BackupFileSuffix, "alt")
+	staged := e.write(season+"Severance - S01E01.de.srt.telecine.sidecar-stage", "neu")
+	a := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, aside, current, *e.identity(aside))
+	a.KeepIdentity = e.identity(staged)
+	a.IsSidecar, a.SidecarStagePath, a.BoundVideo = true, staged, bound
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+
+	e.finished(e.startup(""), key, []string{aside, staged}, video)
+	if got, err := os.ReadFile(current); err != nil || string(got) != "neu" {
+		t.Fatalf("subtitle = %q, %v; want the staged one installed", got, err)
+	}
+}

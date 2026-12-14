@@ -107,6 +107,12 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 			keep("pending cleanup of unknown kind " + kinds)
 			continue
 		}
+		if why, err := plan.publishVerifiedStages(ctx, j, media, actions); err != nil {
+			return report, fmt.Errorf("convert %s: %w", row.Key, err)
+		} else if why != "" {
+			keep("pending cleanup kept: " + why)
+			continue
+		}
 		ops, opRoots, why := plan.ops(ctx, media, actions)
 		if why != "" {
 			keep("pending cleanup kept: " + why)
@@ -426,6 +432,76 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 		}
 	}
 	return ops, roots, ""
+}
+
+// publishVerifiedStages finishes the subtitle replacements of a series list
+// that stopped after moving the old subtitle aside but before installing the
+// new one: when the video the replacement was recorded for still verifies,
+// the backup and the stage hold the recorded old and new content, and
+// nothing is at the subtitle's path, the stage is renamed there in a file
+// journal group. Anything else is left for ops to keep and report.
+func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Journal, media fsjournal.Media, actions []pendingCleanupAction) (string, error) {
+	if media.Type != fsjournal.MediaSeries {
+		return "", nil
+	}
+	var lib *legacyLibrary
+	proofs := make(videoProofs)
+	for _, a := range actions {
+		if a.SidecarStagePath == "" || a.BoundVideo == nil || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "" ||
+			a.Identity.ContentHash == "" || promotionCompleted(ctx, a) {
+			continue
+		}
+		if lib == nil {
+			l, why := p.library(ctx, media)
+			if why != "" {
+				return why, nil
+			}
+			lib = &l
+		}
+		stage, dest := filepath.Clean(a.SidecarStagePath), filepath.Clean(a.KeepPath)
+		if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) ||
+			rootOf(lib.dirs, stage) == "" || rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" ||
+			holdsDigest(ctx, stage, a.KeepIdentity.ContentHash) != "" || holdsDigest(ctx, a.Path, a.Identity.ContentHash) != "" ||
+			p.boundVideoChanged(ctx, media, *lib, a.BoundVideo, proofs) != nil {
+			continue
+		}
+		if err := publishStage(ctx, p.imp.store, j, media, stage, dest); err != nil {
+			return fmt.Sprintf("publish the verified new subtitle %q at %q: %v", stage, dest, err), nil
+		}
+	}
+	return "", nil
+}
+
+func publishStage(ctx context.Context, st *store.Store, j *fsjournal.Journal, media fsjournal.Media, stage, dest string) (err error) {
+	lock, err := fsjournal.LockMedia(ctx, st, media)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, closeErr := g.Close(context.WithoutCancel(ctx))
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	g.Rename(stage, dest)
+	if err := g.Intend(ctx); err != nil {
+		return err
+	}
+	if err := g.Apply(ctx); err != nil {
+		return err
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		return err
+	}
+	committed = true
+	_, err = g.Finish(ctx)
+	return err
 }
 
 // promotionCompleted reports whether an interrupted subtitle replacement
@@ -839,7 +915,6 @@ func (p legacyPlan) boundVideoChanged(ctx context.Context, media fsjournal.Media
 	return proofs.verify(ctx, p.imp.store, filepath.Clean(lib.dir), v)
 }
 
-// recycleBins are the recycle bins imports of each media type use.
 // recycleBins are the bins serving recycles replaced files into, with the
 // error that kept each from being resolved.
 type recycleBins struct {
