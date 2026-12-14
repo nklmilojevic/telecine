@@ -852,6 +852,7 @@ func (s *Service) RescanSeries(ctx context.Context, seriesIDs []int64) (int, err
 	}
 
 	rescanned := 0
+	var kept []error
 	for _, id := range seriesIDs {
 		row, gerr := s.store.ReadQueries().GetSeries(ctx, id)
 		if gerr != nil {
@@ -866,15 +867,18 @@ func (s *Service) RescanSeries(ctx context.Context, seriesIDs []int64) (int, err
 		}
 		res, rerr := imp.RescanSeries(ctx, ser)
 		if rerr != nil {
-			return rescanned, rerr
+			return rescanned, errors.Join(append(kept, rerr)...)
 		}
 		rescanned++
+		for _, p := range res.Kept {
+			kept = append(kept, fmt.Errorf("series %d: kept %s", id, p))
+		}
 		if res.Added > 0 || res.Removed > 0 || res.Updated > 0 {
 			s.publishEvent(EventEpisodeFile, EventActionSync, res)
 			s.publishEvent(EventSeriesUpdated, EventActionSync, res)
 		}
 	}
-	return rescanned, nil
+	return rescanned, errors.Join(kept...)
 }
 
 // RenameSeries renames episode files for seriesIDs (or all series when empty), optionally restricted to fileIDs.
