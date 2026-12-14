@@ -132,16 +132,42 @@ func (rec legacyMovieMove) invalid(rootFolders []string) string {
 
 func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, key string, rec legacyMovieMove) (fsjournal.Report, error) {
 	forget := func(q *sqlc.Queries) error { return q.DeleteSetting(ctx, key) }
-	adopt := func(ops ...fsjournal.LegacyOp) (fsjournal.Report, error) {
-		return j.Adopt(ctx, fsjournal.Movie(rec.MovieID), nil, ops, forget)
-	}
-	keep := func(path, reason string) fsjournal.LegacyOp {
-		return fsjournal.LegacyOp{Kind: fsjournal.KindRemoveDir, Src: path, Refuse: reason}
-	}
 	orig, dest := rec.OriginalPath, rec.DestPath
 	moviePath, found, err := imp.moviePath(ctx, rec.MovieID)
 	if err != nil {
 		return fsjournal.Report{}, err
+	}
+	// settle adopts ops with commit, after which the movie's catalog row
+	// names catalog. Any refusal among them is recorded as a kept folder
+	// naming catalog as its keeper, the record that refuses to delete the
+	// movie's files until its path changes (I6); one that refused only
+	// files keeps catalog itself.
+	settle := func(catalog string, ops []fsjournal.LegacyOp, commit func(q *sqlc.Queries) error) (fsjournal.Report, error) {
+		refused, recorded := false, false
+		for i := range ops {
+			if ops[i].Refuse == "" {
+				continue
+			}
+			refused = true
+			if ops[i].Kind == fsjournal.KindRemoveDir && catalog != "" {
+				ops[i].Dst, recorded = catalog, true
+			}
+		}
+		if refused && !recorded && catalog != "" {
+			ops = append(ops, fsjournal.LegacyOp{Kind: fsjournal.KindRemoveDir, Src: catalog, Dst: catalog,
+				Refuse: fmt.Sprintf("recovery of an interrupted move of movie %d kept files it could not verify", rec.MovieID)})
+		}
+		return j.Adopt(ctx, fsjournal.Movie(rec.MovieID), nil, ops, commit)
+	}
+	catalog := ""
+	if found && strings.TrimSpace(moviePath) != "" {
+		catalog = filepath.Clean(moviePath)
+	}
+	adopt := func(ops ...fsjournal.LegacyOp) (fsjournal.Report, error) {
+		return settle(catalog, ops, forget)
+	}
+	keep := func(path, reason string) fsjournal.LegacyOp {
+		return fsjournal.LegacyOp{Kind: fsjournal.KindRemoveDir, Src: path, Refuse: reason}
 	}
 	committed := found && movedTo(moviePath, dest, rec.RequestedDestPath)
 
@@ -176,7 +202,7 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 				return fsjournal.Report{Problems: []fsjournal.Problem{{Path: dest, Retry: true,
 					Reason: fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken, and it cannot become the movie's folder: %s", dest, orig, reason)}}}, nil
 			}
-			return j.Adopt(ctx, fsjournal.Movie(rec.MovieID), nil,
+			return settle(dest,
 				[]fsjournal.LegacyOp{keep(orig, fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken; the movie now points there", dest, orig))},
 				func(q *sqlc.Queries) error {
 					if err := pointMovieAt(ctx, q, rec.MovieID, dest); err != nil {
@@ -239,14 +265,18 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 				ops = append(ops, keep(p, fmt.Sprintf("copy of an interrupted move whose folder stays staged at %q", staging)))
 			}
 		}
-		return j.Adopt(ctx, fsjournal.Movie(rec.MovieID), nil, ops, func(q *sqlc.Queries) error {
+		return settle(staging, ops, func(q *sqlc.Queries) error {
 			if err := pointMovieAt(ctx, q, rec.MovieID, staging); err != nil {
 				return err
 			}
 			return forget(q)
 		})
 	case present(staging) && present(orig):
-		return adopt(keep(staging, fmt.Sprintf("interrupted move left both %q and its staged copy %q", orig, staging)))
+		ops := []fsjournal.LegacyOp{keep(staging, fmt.Sprintf("interrupted move left both %q and its staged copy %q", orig, staging))}
+		if !source(orig) {
+			ops = append(ops, keep(orig, fmt.Sprintf("%q is not the folder the interrupted move started from", orig)))
+		}
+		return adopt(ops...)
 	case present(staging):
 		if !source(staging) {
 			return adopt(keep(staging, fmt.Sprintf("staged folder %q is not the recorded one", staging)))

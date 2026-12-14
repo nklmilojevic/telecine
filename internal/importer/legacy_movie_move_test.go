@@ -120,8 +120,8 @@ func TestStartupRemovesTheStagedSourceOfACommittedLegacyCrossDeviceMove(t *testi
 	e.saveMove(rec)
 
 	r := e.startup("")
-	if len(r.Problems) != 2 {
-		t.Fatalf("problems = %+v; want the unmatched file and its directory kept", r.Problems)
+	if len(r.Problems) != 3 {
+		t.Fatalf("problems = %+v; want the unmatched file and its directory kept, and the movie's folder with them", r.Problems)
 	}
 	if exists(t, filepath.Join(staging, "Arrival.mkv")) || exists(t, filepath.Join(staging, "extras")) {
 		t.Fatal("a staged file whose content is at the destination was kept")

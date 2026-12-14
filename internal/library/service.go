@@ -634,7 +634,7 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 	}
 
 	if opts.DeleteFiles && strings.TrimSpace(existing.Path) != "" {
-		if err := s.refuseUnverifiedMovieFolder(ctx, *existing); err != nil {
+		if err := RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), existing.ID, existing.Path); err != nil {
 			return err
 		}
 		if err := s.deleteMovieDirSafely(ctx, *existing); err != nil {
@@ -664,39 +664,25 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 	})
 }
 
-// refuseUnverifiedMovieFolder refuses to delete movie's folder while a move
-// the API left before the journal is still recorded, or while the folder
-// the catalog names, or one inside or around it, is one recovery of such a
-// move kept because it could not verify it (I6).
-func (s *Service) refuseUnverifiedMovieFolder(ctx context.Context, movie domain.Movie) error {
-	q := s.store.ReadQueries()
-	if _, err := q.GetSetting(ctx, fmt.Sprintf("pending_movie_move:%d", movie.ID)); err == nil {
-		return fmt.Errorf("%w: an interrupted move of movie %d is not yet recovered", ErrInvalidRootFolder, movie.ID)
+// RefuseUnverifiedMovieFolder refuses to delete the files of movie id,
+// whose catalog row names path, while a move the API left before the
+// journal is still recorded, or while recovery of such a move kept a folder
+// it could not verify when the catalog named path (I6). It clears once the
+// movie's path changes.
+func RefuseUnverifiedMovieFolder(ctx context.Context, q *sqlc.Queries, id int64, path string) error {
+	if _, err := q.GetSetting(ctx, fmt.Sprintf("pending_movie_move:%d", id)); err == nil {
+		return fmt.Errorf("%w: an interrupted move of movie %d is not yet recovered", ErrInvalidRootFolder, id)
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("load pending movie move: %w", err)
 	}
-	kept, err := q.ListRefusedDirRemovalsForMedia(ctx, sqlc.ListRefusedDirRemovalsForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: movie.ID})
+	keepers, err := q.ListRefusedDirRemovalKeepersForMedia(ctx, sqlc.ListRefusedDirRemovalKeepersForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: id})
 	if err != nil {
 		return fmt.Errorf("list folders recovery kept: %w", err)
 	}
-	paths := []string{filepath.Clean(movie.Path)}
-	if resolved, err := filepath.EvalSymlinks(movie.Path); err == nil {
-		paths = append(paths, resolved)
-	}
-	for _, k := range kept {
-		for _, p := range paths {
-			if k == p || isWithin(k, p) || isWithin(p, k) {
-				return fmt.Errorf("%w: recovery could not verify %q, so it kept it", ErrInvalidRootFolder, k)
-			}
-		}
+	if slices.Contains(keepers, filepath.Clean(path)) {
+		return fmt.Errorf("%w: recovery of an interrupted move of movie %d kept folders it could not verify; change the movie's path once they are resolved", ErrInvalidRootFolder, id)
 	}
 	return nil
-}
-
-// isWithin reports whether path is strictly inside dir.
-func isWithin(path, dir string) bool {
-	rel, err := filepath.Rel(dir, path)
-	return err == nil && rel != "." && filepath.IsLocal(rel)
 }
 
 // RefreshMovie forces a metadata refresh from the provider, applies optional rating enrichment,

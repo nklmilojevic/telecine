@@ -386,36 +386,33 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 	return items, nil
 }
 
-const listRefusedDirRemovalsForMedia = `-- name: ListRefusedDirRemovalsForMedia :many
-SELECT f.src FROM file_ops f
-WHERE f.media_type = ?1 AND f.media_id = ?2
-  AND f.kind = 'remove_dir' AND f.status = 'aborted'
-  AND NOT EXISTS (
-    SELECT 1 FROM file_ops o
-    WHERE o.group_id = f.group_id AND o.kind <> 'remove_dir' AND o.status = 'aborted'
-  )
+const listRefusedDirRemovalKeepersForMedia = `-- name: ListRefusedDirRemovalKeepersForMedia :many
+SELECT DISTINCT dst FROM file_ops
+WHERE media_type = ? AND media_id = ?
+  AND kind = 'remove_dir' AND status = 'aborted' AND dst <> ''
 `
 
-type ListRefusedDirRemovalsForMediaParams struct {
+type ListRefusedDirRemovalKeepersForMediaParams struct {
 	MediaType string `json:"media_type"`
 	MediaID   int64  `json:"media_id"`
 }
 
-// Folders the journal kept rather than removed, which recovery could not
-// verify; a group that rolled back aborted its other removals too.
-func (q *Queries) ListRefusedDirRemovalsForMedia(ctx context.Context, arg ListRefusedDirRemovalsForMediaParams) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listRefusedDirRemovalsForMedia, arg.MediaType, arg.MediaID)
+// The catalog folders that the folders recovery kept rather than removed
+// name as their keepers: the folder the media's catalog row named when it
+// was kept. The journal's own folder removals name none.
+func (q *Queries) ListRefusedDirRemovalKeepersForMedia(ctx context.Context, arg ListRefusedDirRemovalKeepersForMediaParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listRefusedDirRemovalKeepersForMedia, arg.MediaType, arg.MediaID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := []string{}
 	for rows.Next() {
-		var src string
-		if err := rows.Scan(&src); err != nil {
+		var dst string
+		if err := rows.Scan(&dst); err != nil {
 			return nil, err
 		}
-		items = append(items, src)
+		items = append(items, dst)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

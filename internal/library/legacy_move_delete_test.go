@@ -237,3 +237,62 @@ func TestDeletingAMovieRunsAfterAnEarlierDeleteRolledBack(t *testing.T) {
 		t.Fatalf("the movie's folder is still there: %v", err)
 	}
 }
+
+// An uncommitted cross-device move where neither the original nor the
+// staged folder is the recorded one: the catalog still names the original,
+// so deleting the movie with its files must not take the folder there.
+func TestDeletingAMovieRefusesTheOriginalWhenALegacyMoveVerifiesNeitherFolder(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig := filepath.Join(l.movies, "Arrival (2016)")
+	staging := filepath.Join(l.movies, ".telecine-moving-1")
+	dest := filepath.Join(l.other, "Arrival (2016)")
+	l.write(filepath.Join(staging, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(staging)
+	l.write(filepath.Join(staging, "someone-else.mkv"), "someone else's staged")
+	unrelated := filepath.Join(orig, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(orig)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "cross_device", "originalPath": orig, "stagingPath": staging, "destPath": dest,
+		"sourceDev": dev, "sourceIno": ino, "hasSourceIdentity": true})
+
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted two unverified folders without a problem")
+	}
+	l.refusesToDelete(unrelated, "someone else's")
+}
+
+// The refusal follows the folder the catalog named when recovery kept it:
+// once the movie's path changes, deleting it with its files runs again.
+func TestDeletingAMovieRunsOnceItsPathMovesOffAFolderRecoveryKept(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig, dest := filepath.Join(l.movies, "Arrival (2016)"), filepath.Join(l.movies, "Arrival")
+	l.write(filepath.Join(dest, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(dest)
+	unrelated := filepath.Join(dest, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(dest)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "direct_rename", "originalPath": orig, "destPath": dest,
+		"destDev": dev, "destIno": ino, "hasDestIdentity": true})
+	l.startup()
+	l.refusesToDelete(unrelated, "someone else's")
+
+	moved := filepath.Join(l.other, "Arrival (2016)")
+	l.write(filepath.Join(moved, "Arrival.mkv"), "video")
+	m, err := l.svc.GetMovie(l.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Path, m.RootFolderPath = moved, l.other
+	if _, err := l.svc.UpdateMovie(l.ctx, *m); err != nil {
+		t.Fatalf("change the movie's path: %v", err)
+	}
+	if err := l.svc.DeleteMovie(l.ctx, 1, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("delete after the path changed: %v", err)
+	}
+	if _, err := os.Lstat(moved); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the movie's new folder is still there: %v", err)
+	}
+	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "someone else's" {
+		t.Fatalf("%s = %q, %v; want it left as it was", unrelated, b, err)
+	}
+}

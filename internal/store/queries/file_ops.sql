@@ -68,13 +68,10 @@ ORDER BY f.id;
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
 
--- name: ListRefusedDirRemovalsForMedia :many
--- Folders the journal kept rather than removed, which recovery could not
--- verify; a group that rolled back aborted its other removals too.
-SELECT f.src FROM file_ops f
-WHERE f.media_type = sqlc.arg(media_type) AND f.media_id = sqlc.arg(media_id)
-  AND f.kind = 'remove_dir' AND f.status = 'aborted'
-  AND NOT EXISTS (
-    SELECT 1 FROM file_ops o
-    WHERE o.group_id = f.group_id AND o.kind <> 'remove_dir' AND o.status = 'aborted'
-  );
+-- name: ListRefusedDirRemovalKeepersForMedia :many
+-- The catalog folders that the folders recovery kept rather than removed
+-- name as their keepers: the folder the media's catalog row named when it
+-- was kept. The journal's own folder removals name none.
+SELECT DISTINCT dst FROM file_ops
+WHERE media_type = ? AND media_id = ?
+  AND kind = 'remove_dir' AND status = 'aborted' AND dst <> '';
