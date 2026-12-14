@@ -673,7 +673,7 @@ func missingFileBackups(rows []sqlc.EpisodeFile, seriesDir string, reported []fs
 		}
 		for _, e := range entries {
 			name, ok := strings.CutSuffix(e.Name(), BackupFileSuffix)
-			if !ok || !e.Type().IsRegular() || IsVideoFile(name) {
+			if !ok || !e.Type().IsRegular() || IsVideoFile(untaggedBackupName(name)) {
 				continue
 			}
 			original := filepath.Join(dir, name)
@@ -688,4 +688,15 @@ func missingFileBackups(rows []sqlc.EpisodeFile, seriesDir string, reported []fs
 		}
 	}
 	return kept, nil
+}
+
+// untaggedBackupName drops the catalog row tag a released version put after
+// a video's name in its backup's name.
+func untaggedBackupName(name string) string {
+	if i := strings.LastIndex(name, backupRowTagPrefix); i > 0 {
+		if _, ok := parsePositiveRowID(name[i+len(backupRowTagPrefix):]); ok {
+			return name[:i]
+		}
+	}
+	return name
 }

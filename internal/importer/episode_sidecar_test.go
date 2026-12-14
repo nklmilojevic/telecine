@@ -319,3 +319,30 @@ func TestRescanReportsASubtitleSourceRemovalItRefusesToFinish(t *testing.T) {
 		t.Fatalf("subtitle source = %q, %v", got, err)
 	}
 }
+
+// The backup of a video a released version tagged with its catalog row is
+// not a subtitle backup: a rescan does not advise renaming it to its tagged
+// name.
+func TestRescanDoesNotTakeARowTaggedVideoBackupForASubtitle(t *testing.T) {
+	f := newSidecarFixture(t, "Severance.S01E01.1080p.WEB-DL.x264-TAG")
+	imp := newTVTestImporter(f.env)
+	res, err := imp.ImportEpisodeDownload(context.Background(), f.request(importer.TransferModeCopy))
+	if err != nil || len(res.ImportedFiles) != 1 {
+		t.Fatalf("import = %+v, %v", res, err)
+	}
+	video := res.ImportedFiles[0].DestinationPath
+	tagged := filepath.Join(filepath.Dir(video), "Severance - S01E01 - Older.mkv.id42"+importer.BackupFileSuffix)
+	f.write(tagged, "older video")
+	rescan, err := imp.RescanSeries(context.Background(), f.env.series)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range rescan.Kept {
+		if filepath.Base(p.Path) == filepath.Base(tagged) {
+			t.Fatalf("kept = %+v; the tagged video backup was taken for a subtitle", p)
+		}
+	}
+	if got, err := os.ReadFile(tagged); err != nil || string(got) != "older video" {
+		t.Fatalf("tagged backup = %q, %v", got, err)
+	}
+}
