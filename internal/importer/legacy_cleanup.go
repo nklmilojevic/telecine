@@ -17,27 +17,31 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-const legacyMovieCleanupPrefix = "importer:pending_cleanup:movie:"
+const (
+	legacyMovieCleanupPrefix  = "importer:pending_cleanup:movie:"
+	legacySeriesCleanupPrefix = "importer:pending_cleanup:series:"
+)
 
-// convertLegacyMovieCleanup turns each pending-cleanup list a movie import
-// left before imports ran on the file journal into one committed journal
-// group, deleting the list in the same transaction, so recovery finishes
-// it. A list is converted only when every entry is proven as recovery will
-// check it: the keeper is a catalogued file of the movie that still holds
-// the recorded bytes, and each file to remove still holds its own. A list
-// with any entry startup cannot prove, or cannot read, is left in place and
-// reported; it keeps the download from being removed by its client and the
-// movie's files from being changed until the user resolves it. So is every
-// list when the root folders could not be listed (rootsErr). binKnown is
-// false when the recycle setting could not be read, so no replaced file is
-// disposed of.
-func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders []string, rootsErr error, bin string, binKnown bool) (fsjournal.Report, error) {
+// convertLegacyCleanup turns each pending-cleanup list an import left before
+// imports ran on the file journal into one committed journal group, removing
+// the converted entries in the same transaction, so recovery finishes them.
+// A series list keeps its subtitle entries, which subtitle imports still
+// execute. A list is converted only when every entry is proven as recovery
+// will check it: the keeper is a catalogued file of the media that still
+// holds the recorded bytes, and each file to remove still holds its own. A
+// list with any entry startup cannot prove, or cannot read, is left in place
+// and reported; it keeps the download from being removed by its client and
+// the media's files from being changed until the user resolves it. So is
+// every list when the root folders could not be listed (rootsErr). binKnown
+// is false when the recycle setting could not be read, so no replaced file
+// is disposed of.
+func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []string, rootsErr error, bin string, binKnown bool) (fsjournal.Report, error) {
 	var report fsjournal.Report
 	rows, err := imp.store.ReadQueries().ListSettings(ctx)
 	if err != nil {
 		return report, fmt.Errorf("list settings: %w", err)
 	}
-	rows = slices.DeleteFunc(rows, func(r sqlc.Setting) bool { return !strings.HasPrefix(r.Key, legacyMovieCleanupPrefix) })
+	rows = slices.DeleteFunc(rows, func(r sqlc.Setting) bool { _, ok := legacyCleanupMedia(r.Key); return !ok })
 	if len(rows) == 0 {
 		return report, nil
 	}
@@ -81,9 +85,9 @@ func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders 
 		keep := func(reason string) {
 			report.Problems = append(report.Problems, fsjournal.Problem{Path: row.Key, Reason: reason})
 		}
-		movieID, err := strconv.ParseInt(strings.TrimPrefix(row.Key, legacyMovieCleanupPrefix), 10, 64)
-		if err != nil || movieID <= 0 {
-			keep("pending cleanup for an unknown movie id")
+		media, _ := legacyCleanupMedia(row.Key)
+		if media.ID <= 0 {
+			keep("pending cleanup for an unknown " + string(media.Type) + " id")
 			continue
 		}
 		var actions []pendingCleanupAction
@@ -95,14 +99,25 @@ func (imp *Importer) convertLegacyMovieCleanup(ctx context.Context, rootFolders 
 			keep("pending cleanup of unknown kind " + kinds)
 			continue
 		}
-		ops, opRoots, why := plan.movieOps(ctx, movieID, actions)
+		var videos, sidecars []pendingCleanupAction
+		for _, a := range actions {
+			if media.Type == fsjournal.MediaSeries && a.subtitleCleanup() {
+				sidecars = append(sidecars, a)
+			} else {
+				videos = append(videos, a)
+			}
+		}
+		if len(videos) == 0 {
+			continue
+		}
+		ops, opRoots, why := plan.ops(ctx, media, videos)
 		if why != "" {
 			keep("pending cleanup kept: " + why)
 			continue
 		}
 		key := row.Key
-		r, err := j.Adopt(ctx, fsjournal.Movie(movieID), opRoots, ops, func(q *sqlc.Queries) error {
-			return q.DeleteSetting(ctx, key)
+		r, err := j.Adopt(ctx, media, opRoots, ops, func(q *sqlc.Queries) error {
+			return savePendingCleanupTx(ctx, q, key, sidecars, imp.cfg.Clock())
 		})
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", key, err)
@@ -139,6 +154,29 @@ func createDirSynced(dir string) error {
 		}
 	}
 	return nil
+}
+
+// legacyCleanupMedia returns the media a pending-cleanup key belongs to.
+func legacyCleanupMedia(key string) (fsjournal.Media, bool) {
+	for prefix, media := range map[string]func(int64) fsjournal.Media{
+		legacyMovieCleanupPrefix:  fsjournal.Movie,
+		legacySeriesCleanupPrefix: fsjournal.Series,
+	} {
+		if rest, ok := strings.CutPrefix(key, prefix); ok {
+			id, err := strconv.ParseInt(rest, 10, 64)
+			if err != nil {
+				id = 0
+			}
+			return media(id), true
+		}
+	}
+	return fsjournal.Media{}, false
+}
+
+// subtitleCleanup reports whether a series entry belongs to a subtitle
+// transfer, which is not converted yet.
+func (action pendingCleanupAction) subtitleCleanup() bool {
+	return action.IsSidecar || action.SidecarStagePath != "" || action.BoundVideo != nil
 }
 
 func unknownKinds(actions []pendingCleanupAction) string {
@@ -198,28 +236,65 @@ type legacyPlan struct {
 	reserved map[string]bool
 }
 
-// movieOps maps a movie's pending cleanup to journal removals, or returns
-// why the list cannot be converted. A moved source is parked where the old
-// code parked it, so a file it already held is found; the directory holding
-// it is recorded as its root, since the download directories of that time
-// are not known at startup. An entry whose file is already gone needs no
-// op.
-func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendingCleanupAction) ([]fsjournal.LegacyOp, []string, string) {
+// legacyLibrary is what startup knows of a media item's place in the library.
+type legacyLibrary struct {
+	dirs  []string
+	files []string
+}
+
+func (l legacyLibrary) catalogued(path string) bool {
+	return slices.ContainsFunc(l.files, func(f string) bool { return samePath(f, path) })
+}
+
+// library reads the folder and catalogued files of media, or why it cannot.
+func (p legacyPlan) library(ctx context.Context, media fsjournal.Media) (legacyLibrary, string) {
 	q := p.imp.store.ReadQueries()
-	movie, err := q.GetMovie(ctx, movieID)
+	var lib legacyLibrary
+	if media.Type == fsjournal.MediaSeries {
+		series, err := q.GetSeries(ctx, media.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return lib, fmt.Sprintf("%s is not in the library", media)
+		} else if err != nil {
+			return lib, fmt.Sprintf("read %s: %v", media, err)
+		}
+		files, err := q.ListEpisodeFilesBySeries(ctx, media.ID)
+		if err != nil {
+			return lib, fmt.Sprintf("read files of %s: %v", media, err)
+		}
+		for _, f := range files {
+			lib.files = append(lib.files, storedRowPath(f.Path, f.RelativePath, series.Path))
+		}
+		lib.dirs = withResolved([]string{series.Path})
+		return lib, ""
+	}
+	movie, err := q.GetMovie(ctx, media.ID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, fmt.Sprintf("movie %d is not in the library", movieID)
+		return lib, fmt.Sprintf("%s is not in the library", media)
 	} else if err != nil {
-		return nil, nil, fmt.Sprintf("read movie %d: %v", movieID, err)
+		return lib, fmt.Sprintf("read %s: %v", media, err)
 	}
-	files, err := q.ListMovieFilesByMovie(ctx, movieID)
+	files, err := q.ListMovieFilesByMovie(ctx, media.ID)
 	if err != nil {
-		return nil, nil, fmt.Sprintf("read files of movie %d: %v", movieID, err)
+		return lib, fmt.Sprintf("read files of %s: %v", media, err)
 	}
-	catalogued := func(path string) bool {
-		return slices.ContainsFunc(files, func(f sqlc.MovieFile) bool { return samePath(f.Path, path) })
+	for _, f := range files {
+		lib.files = append(lib.files, f.Path)
 	}
-	movieDirs := withResolved([]string{movie.Path})
+	lib.dirs = withResolved([]string{movie.Path})
+	return lib, ""
+}
+
+// ops maps the video entries of a pending-cleanup list to journal removals,
+// or returns why the list cannot be converted. A moved source is parked
+// where the old code parked it, so a file it already held is found; the
+// directory holding it is recorded as its root, since the download
+// directories of that time are not known at startup. An entry whose file is
+// already gone needs no op.
+func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pendingCleanupAction) ([]fsjournal.LegacyOp, []string, string) {
+	lib, why := p.library(ctx, media)
+	if why != "" {
+		return nil, nil, why
+	}
 	var ops []fsjournal.LegacyOp
 	var roots []string
 	for _, a := range actions {
@@ -228,12 +303,12 @@ func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendi
 			op.Kind = fsjournal.KindRemoveSource
 		}
 		switch {
-		case a.IsSidecar || a.SidecarStagePath != "" || a.BoundVideo != nil:
-			return nil, nil, "a sidecar cleanup is not a movie cleanup"
+		case a.subtitleCleanup():
+			return nil, nil, fmt.Sprintf("subtitle cleanup of %q is not a video cleanup", a.Path)
 		case strings.TrimSpace(a.KeepPath) == "" || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "":
 			return nil, nil, fmt.Sprintf("no recorded keeper for %q", a.Path)
-		case !catalogued(op.Dst):
-			return nil, nil, fmt.Sprintf("keeper %q is not a catalogued file of movie %d", a.KeepPath, movieID)
+		case !lib.catalogued(op.Dst):
+			return nil, nil, fmt.Sprintf("keeper %q is not a catalogued file of %s", a.KeepPath, media)
 		case rootOf(p.roots, op.Dst) == "":
 			return nil, nil, fmt.Sprintf("keeper %q is outside the root folders", a.KeepPath)
 		case a.Identity.ContentHash == "":
@@ -270,9 +345,9 @@ func (p legacyPlan) movieOps(ctx context.Context, movieID int64, actions []pendi
 			switch {
 			case root == "":
 				return nil, nil, fmt.Sprintf("replaced file %q is outside the root folders", a.Path)
-			case rootOf(movieDirs, op.Src) == "":
-				return nil, nil, fmt.Sprintf("replaced file %q is outside the folder of movie %d", a.Path, movieID)
-			case catalogued(op.Src):
+			case rootOf(lib.dirs, op.Src) == "":
+				return nil, nil, fmt.Sprintf("replaced file %q is outside the folder of %s", a.Path, media)
+			case lib.catalogued(op.Src):
 				return nil, nil, fmt.Sprintf("replaced file %q is still catalogued", a.Path)
 			case !p.binKnown:
 				return nil, nil, "the recycle bin setting could not be read"
@@ -549,4 +624,23 @@ func recycleBinSetting(ctx context.Context, q *sqlc.Queries) (string, error) {
 		return p, nil
 	}
 	return strings.TrimSpace(mm.RecycleBin), nil
+}
+
+// ErrLegacyCleanupPending means a movie or series still has cleanup the
+// pre-journal importer recorded and startup could not convert. Its files
+// are not changed until the user resolves it.
+var ErrLegacyCleanupPending = errors.New("unconverted pre-journal cleanup is pending")
+
+// checkLegacyCleanupConverted fails while the movie still has a legacy
+// cleanup record: one startup kept because it could not read or convert it.
+func (imp *Importer) checkLegacyCleanupConverted(ctx context.Context, movieID int64) error {
+	key := legacyMovieCleanupPrefix + strconv.FormatInt(movieID, 10)
+	_, err := imp.store.ReadQueries().GetSetting(ctx, key)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("read %s: %w", key, err)
+	}
+	return fmt.Errorf("%w: %s; see the startup report", ErrLegacyCleanupPending, key)
 }

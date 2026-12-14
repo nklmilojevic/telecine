@@ -85,7 +85,7 @@ func moviePendingCleanupKey(movieID int64) string {
 
 // MovieCleanupPending reports whether a movie has an unfinished file journal
 // group, a download file whose removal recovery refused that is still there,
-// or cleanup from before the journal that is not converted yet.
+// or cleanup from before the journal that could not be converted.
 // Callers changing its path must hold the fsjournal media lock until the update completes.
 func MovieCleanupPending(ctx context.Context, st *store.Store, movieID int64) (bool, error) {
 	open, err := fsjournal.HasOpenOps(ctx, st.ReadQueries(), fsjournal.Movie(movieID))
@@ -118,9 +118,14 @@ func seriesPendingCleanupKey(seriesID int64) string {
 	return fmt.Sprintf("importer:pending_cleanup:series:%d", seriesID)
 }
 
-// SeriesCleanupPending reports whether a series has unfinished importer cleanup.
+// SeriesCleanupPending reports whether a series has an unfinished file
+// journal group or unfinished subtitle cleanup.
 // Callers changing its path must hold the fsjournal media lock until the update completes.
 func SeriesCleanupPending(ctx context.Context, st *store.Store, seriesID int64) (bool, error) {
+	open, err := fsjournal.HasOpenOps(ctx, st.ReadQueries(), fsjournal.Series(seriesID))
+	if err != nil || open {
+		return open, err
+	}
 	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), seriesPendingCleanupKey(seriesID))
 	return len(actions) != 0, err
 }
@@ -359,18 +364,6 @@ func savePendingCleanupTx(ctx context.Context, q *sqlc.Queries, key string, acti
 	return nil
 }
 
-func appendPendingCleanupTx(ctx context.Context, q *sqlc.Queries, key string, additions []pendingCleanupAction, now time.Time) error {
-	if len(additions) == 0 {
-		return nil
-	}
-	existing, err := loadPendingCleanupTx(ctx, q, key)
-	if err != nil {
-		return err
-	}
-	merged := mergePendingCleanupActions(existing, nil, additions)
-	return savePendingCleanupTx(ctx, q, key, merged, now)
-}
-
 func mergePendingCleanupActions(existing []pendingCleanupAction, retireIDs map[string]struct{}, additions []pendingCleanupAction) []pendingCleanupAction {
 	out := make([]pendingCleanupAction, 0, len(existing)+len(additions))
 	indexByID := make(map[string]int, len(existing)+len(additions))
@@ -432,33 +425,6 @@ func (imp *Importer) updatePendingCleanup(
 		merged := mergePendingCleanupActions(existing, retireIDs, additions)
 		return savePendingCleanupTx(ctx, q, key, merged, now)
 	})
-}
-
-func isPendingDisposalForPath(ctx context.Context, actions []pendingCleanupAction, diskPath string) (bool, error) {
-	cleanedDisk := filepath.Clean(diskPath)
-	for _, act := range actions {
-		if act.Kind != pendingCleanupKindReplaced {
-			continue
-		}
-		pathMatches := filepath.Clean(act.Path) == cleanedDisk
-		if !pathMatches {
-			if resolved, err := resolvePathParentKeepingLeaf(act.Path); err == nil && filepath.Clean(resolved) == cleanedDisk {
-				pathMatches = true
-			}
-		}
-		if !pathMatches {
-			continue
-		}
-		linfo, err := os.Lstat(cleanedDisk)
-		if err != nil {
-			return false, err
-		}
-		matched, err := act.Identity.matchesFile(ctx, cleanedDisk, linfo)
-		if err != nil || matched {
-			return matched, err
-		}
-	}
-	return false, nil
 }
 
 // hasPendingReplacedActionForPath reports whether targetPath is tracked by any persisted
@@ -793,17 +759,6 @@ func cleanupPathIsRetained(path string, info os.FileInfo, keepPath string, commi
 		}
 	}
 	return false, nil
-}
-
-func (imp *Importer) executePendingCleanupAction(
-	ctx context.Context,
-	action pendingCleanupAction,
-	mediaDir string,
-	matchedRoot string,
-	allowedDownloadDirs []string,
-	committedCleanPaths map[string]struct{},
-) (retire bool, replacedPath string, recycledPath string, err error) {
-	return imp.executePendingCleanupActionWithProofs(ctx, nil, action, mediaDir, matchedRoot, allowedDownloadDirs, committedCleanPaths)
 }
 
 func (imp *Importer) executePendingCleanupActionWithProofs(

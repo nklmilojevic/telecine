@@ -108,7 +108,7 @@ func TestFileIdentityNonUnixContentHashRejectsEqualSizeEqualMtimeReplacement(t *
 	act.KeepIdentity = &destID
 	committed := map[string]struct{}{filepath.Clean(destPath): {}}
 
-	retire, _, _, execErr := imp.executePendingCleanupAction(context.Background(), act, movieDir, libDir, []string{srcDir}, committed)
+	retire, _, _, execErr := imp.executePendingCleanupActionWithProofs(context.Background(), nil, act, movieDir, libDir, []string{srcDir}, committed)
 	if execErr == nil || retire {
 		t.Fatalf("expected weak-identity pending source deletion to fail closed (retire=false, err!=nil), got retire=%v err=%v", retire, execErr)
 	}
@@ -297,7 +297,7 @@ func TestFileIdentityCapturesEntireLargeFileAndRejectsLegacySampledJournal(t *te
 	act := newPendingCleanupAction(pendingCleanupKindSource, "dl-sampled", 0, nil, srcPath, destPath, legacy)
 	act.KeepIdentity = &destID
 	committed := map[string]struct{}{filepath.Clean(destPath): {}}
-	retire, _, _, execErr := imp.executePendingCleanupAction(context.Background(), act, movieDir, libDir, []string{srcDir}, committed)
+	retire, _, _, execErr := imp.executePendingCleanupActionWithProofs(context.Background(), nil, act, movieDir, libDir, []string{srcDir}, committed)
 	if execErr == nil || retire {
 		t.Fatalf("expected sampled-only pending cleanup to fail closed (retire=false, err!=nil), got retire=%v err=%v", retire, execErr)
 	}
@@ -305,11 +305,6 @@ func TestFileIdentityCapturesEntireLargeFileAndRejectsLegacySampledJournal(t *te
 		t.Fatalf("expected srcPath to survive sampled-only rejection: %v", serr)
 	}
 
-	if pending, err := isPendingDisposalForPath(t.Context(), []pendingCleanupAction{
-		newPendingCleanupAction(pendingCleanupKindReplaced, "dl-sampled", 0, nil, srcPath, destPath, legacy),
-	}, srcPath); err == nil || pending {
-		t.Fatalf("rescan should report unverifiable pending disposal, got pending=%v err=%v", pending, err)
-	}
 }
 
 func TestPendingSourceCleanupRequiresMatchingCopyContents(t *testing.T) {
@@ -335,7 +330,7 @@ func TestPendingSourceCleanupRequiresMatchingCopyContents(t *testing.T) {
 	action := newPendingCleanupAction(pendingCleanupKindSource, "download", 1, nil, src, dst, srcID)
 	action.KeepIdentity = &dstID
 	imp := &Importer{}
-	retired, _, _, err := imp.executePendingCleanupAction(ctx, action, media, media, []string{downloads}, map[string]struct{}{dst: {}})
+	retired, _, _, err := imp.executePendingCleanupActionWithProofs(ctx, nil, action, media, media, []string{downloads}, map[string]struct{}{dst: {}})
 	if retired || err == nil || !strings.Contains(err.Error(), "differs from the move source") {
 		t.Fatalf("expected mismatched copy to keep source cleanup pending, retired=%t, err=%v", retired, err)
 	}
@@ -392,7 +387,7 @@ func TestPendingReplacedCleanupRefusesDisposalWhenRetainedCopyMissingOrModified(
 	if err := os.WriteFile(keepPath, []byte("corrupted-replacement"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	retire, _, _, err := imp.executePendingCleanupAction(context.Background(), act, movieDir, libDir, nil, committed)
+	retire, _, _, err := imp.executePendingCleanupActionWithProofs(context.Background(), nil, act, movieDir, libDir, nil, committed)
 	if err == nil || retire {
 		t.Fatalf("expected replaced cleanup refused when retained copy modified (retire=false, err!=nil), got retire=%v err=%v", retire, err)
 	}
@@ -404,7 +399,7 @@ func TestPendingReplacedCleanupRefusesDisposalWhenRetainedCopyMissingOrModified(
 	if err := os.Remove(keepPath); err != nil {
 		t.Fatal(err)
 	}
-	retire, _, _, err = imp.executePendingCleanupAction(context.Background(), act, movieDir, libDir, nil, committed)
+	retire, _, _, err = imp.executePendingCleanupActionWithProofs(context.Background(), nil, act, movieDir, libDir, nil, committed)
 	if err == nil || retire {
 		t.Fatalf("expected replaced cleanup refused when retained copy missing (retire=false, err!=nil), got retire=%v err=%v", retire, err)
 	}
@@ -414,100 +409,76 @@ func TestPendingReplacedCleanupRefusesDisposalWhenRetainedCopyMissingOrModified(
 }
 
 func TestPendingCleanupRetriesOnlyRunForOriginatingClient(t *testing.T) {
-	for _, tv := range []bool{false, true} {
-		name := "movie"
-		if tv {
-			name = "episode"
+	ctx := context.Background()
+	tmp := t.TempDir()
+	mediaDir := filepath.Join(tmp, "library", "show")
+	downloadDir := filepath.Join(tmp, "downloads")
+	for _, dir := range []string{mediaDir, downloadDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			tmp := t.TempDir()
-			mediaDir := filepath.Join(tmp, "library", "show")
-			downloadDir := filepath.Join(tmp, "downloads")
-			for _, dir := range []string{mediaDir, downloadDir} {
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
-			st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = st.Close() }()
-			root := filepath.Dir(mediaDir)
-			imp := New(st, nil, nil, Config{RootFolders: []string{root}, AllowedDownloadDirs: []string{downloadDir}})
-			src, dst := filepath.Join(downloadDir, "video.mkv"), filepath.Join(mediaDir, "video.mkv")
-			for _, path := range []string{src, dst} {
-				if err := os.WriteFile(path, []byte("transferred video"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			srcID, err := captureFileIdentity(t.Context(), src)
-			if err != nil {
-				t.Fatal(err)
-			}
-			destID, err := captureFileIdentity(t.Context(), dst)
-			if err != nil {
-				t.Fatal(err)
-			}
-			const downloadID = "shared-download-id"
-			const owner = 10
-			action := newPendingCleanupAction(pendingCleanupKindSource, downloadID, owner, []int64{1}, src, dst, srcID)
-			action.KeepIdentity = &destID
-			key := moviePendingCleanupKey(1)
-			if tv {
-				key = seriesPendingCleanupKey(1)
-			}
-			if err := imp.updatePendingCleanup(ctx, key, nil, []pendingCleanupAction{action}, time.Now()); err != nil {
-				t.Fatal(err)
-			}
-			retry := func(clientID int64) error {
-				if tv {
-					_, err := imp.reconcilePendingEpisodeCleanup(ctx, 1, downloadID, clientID, []domain.Episode{{ID: 1}}, "", mediaDir, root, []string{downloadDir}, map[int64]sqlc.EpisodeFile{1: {Path: dst}})
-					return err
-				}
-				_, _, err := imp.reconcilePostCommitCleanupOnRetry(ctx, ImportRequest{DownloadID: downloadID, DownloadClientID: clientID}, domain.Movie{ID: 1, Path: mediaDir}, []sqlc.MovieFile{{Path: dst}})
-				return err
-			}
-			if err := retry(owner + 1); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(src); err != nil {
-				t.Fatalf("non-owning retry affected source: %v", err)
-			}
-			if tv {
-				// Resume a move interrupted after it set the source aside for unlinking.
-				held := action.sourceHoldPath(src)
-				if err := os.Mkdir(filepath.Dir(held), 0o700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Rename(src, held); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(src, []byte("new download"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				if err := retry(owner); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := os.Lstat(held); !os.IsNotExist(err) {
-					t.Fatalf("confirmed held source still exists after retry: %v", err)
-				}
-				if contents, err := os.ReadFile(src); err != nil || string(contents) != "new download" {
-					t.Fatalf("owning retry changed the new download: %q, %v", contents, err)
-				}
-			} else {
-				if err := retry(owner); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := os.Stat(src); !os.IsNotExist(err) {
-					t.Fatalf("owning retry did not remove source: %v", err)
-				}
-			}
-			if actions, err := imp.loadPendingCleanup(ctx, key); err != nil || len(actions) != 0 {
-				t.Fatalf("owning retry did not retire cleanup: %+v, %v", actions, err)
-			}
-		})
+	}
+	st, err := store.Open(ctx, filepath.Join(tmp, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	root := filepath.Dir(mediaDir)
+	imp := New(st, nil, nil, Config{RootFolders: []string{root}, AllowedDownloadDirs: []string{downloadDir}})
+	src, dst := filepath.Join(downloadDir, "video.mkv"), filepath.Join(mediaDir, "video.mkv")
+	for _, path := range []string{src, dst} {
+		if err := os.WriteFile(path, []byte("transferred video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srcID, err := captureFileIdentity(t.Context(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destID, err := captureFileIdentity(t.Context(), dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const downloadID = "shared-download-id"
+	const owner = 10
+	action := newPendingCleanupAction(pendingCleanupKindSource, downloadID, owner, []int64{1}, src, dst, srcID)
+	action.KeepIdentity = &destID
+	key := seriesPendingCleanupKey(1)
+	if err := imp.updatePendingCleanup(ctx, key, nil, []pendingCleanupAction{action}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	retry := func(clientID int64) error {
+		_, err := imp.reconcilePendingEpisodeCleanup(ctx, 1, downloadID, clientID, []domain.Episode{{ID: 1}}, "", mediaDir, root, []string{downloadDir}, map[int64]sqlc.EpisodeFile{1: {Path: dst}})
+		return err
+	}
+	if err := retry(owner + 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("non-owning retry affected source: %v", err)
+	}
+	// Resume a move interrupted after it set the source aside for unlinking.
+	held := action.sourceHoldPath(src)
+	if err := os.Mkdir(filepath.Dir(held), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(src, held); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("new download"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry(owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(held); !os.IsNotExist(err) {
+		t.Fatalf("confirmed held source still exists after retry: %v", err)
+	}
+	if contents, err := os.ReadFile(src); err != nil || string(contents) != "new download" {
+		t.Fatalf("owning retry changed the new download: %q, %v", contents, err)
+	}
+	if actions, err := imp.loadPendingCleanup(ctx, key); err != nil || len(actions) != 0 {
+		t.Fatalf("owning retry did not retire cleanup: %+v, %v", actions, err)
 	}
 }
 
@@ -541,7 +512,7 @@ func TestPendingSourceCleanupFinishesInterruptedRestoration(t *testing.T) {
 		t.Fatal(err)
 	}
 	imp := &Importer{}
-	retired, _, _, err := imp.executePendingCleanupAction(ctx, action, dir, dir, []string{dir}, map[string]struct{}{dst: {}})
+	retired, _, _, err := imp.executePendingCleanupActionWithProofs(ctx, nil, action, dir, dir, []string{dir}, map[string]struct{}{dst: {}})
 	if err != nil || !retired {
 		t.Fatalf("resumed cleanup retired=%t, err=%v", retired, err)
 	}
@@ -575,7 +546,7 @@ func TestPendingReplacedCleanupRemovesDistinctHardLink(t *testing.T) {
 	action := newPendingCleanupAction(pendingCleanupKindReplaced, "download", 1, nil, prior, keep, id)
 	action.KeepIdentity = &id
 	imp := &Importer{}
-	retired, _, _, err := imp.executePendingCleanupAction(ctx, action, dir, dir, nil, map[string]struct{}{keep: {}})
+	retired, _, _, err := imp.executePendingCleanupActionWithProofs(ctx, nil, action, dir, dir, nil, map[string]struct{}{keep: {}})
 	if err != nil || !retired {
 		t.Fatalf("cleanup retired=%t, err=%v", retired, err)
 	}
@@ -594,7 +565,7 @@ func TestPendingCleanupKeepsUnknownJournalAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	imp := &Importer{}
-	retire, _, _, err := imp.executePendingCleanupAction(context.Background(), existing[1], "", "", nil, nil)
+	retire, _, _, err := imp.executePendingCleanupActionWithProofs(context.Background(), nil, existing[1], "", "", nil, nil)
 	if err == nil || retire {
 		t.Fatalf("unknown cleanup action should remain pending: retire=%v err=%v", retire, err)
 	}
@@ -618,7 +589,7 @@ func TestEpisodeRecoveryLeavesUnjournaledReplaceBakFilesAlone(t *testing.T) {
 	imp := &Importer{}
 	rows := []sqlc.EpisodeFile{{Path: filepath.Join(dir, "Show.S01E01.mkv"), ID: 1}}
 	for _, recoverBackup := range []func() error{
-		func() error { return imp.reconcileSeriesRecoveryBackups(ctx, rows, dir, dir, nil) },
+		func() error { return imp.reconcileSeriesSidecarBackups(ctx, rows, dir, dir, nil) },
 		func() error { return imp.reconcileInterruptedSidecarBackup(ctx, dest, dir, nil) },
 	} {
 		if err := recoverBackup(); err != nil {
@@ -668,7 +639,7 @@ func TestRescanRestoresLongSidecarBackupWithOriginalName(t *testing.T) {
 	}
 	imp := &Importer{}
 	rows := []sqlc.EpisodeFile{{Path: filepath.Join(dir, "Show.S01E01.mkv"), ID: 1}}
-	if err := imp.reconcileSeriesRecoveryBackups(ctx, rows, dir, dir, nil); err != nil {
+	if err := imp.reconcileSeriesSidecarBackups(ctx, rows, dir, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(dest); err != nil || string(got) != "original subtitle" {
@@ -776,7 +747,7 @@ func TestPendingSourceCleanupReclaimsOnlyEmptyHold(t *testing.T) {
 				}
 			}
 			imp := &Importer{}
-			retired, _, _, err := imp.executePendingCleanupAction(ctx, action, mediaDir, mediaDir, []string{downloadDir}, map[string]struct{}{dst: {}})
+			retired, _, _, err := imp.executePendingCleanupActionWithProofs(ctx, nil, action, mediaDir, mediaDir, []string{downloadDir}, map[string]struct{}{dst: {}})
 			if empty {
 				if err != nil || !retired {
 					t.Fatalf("empty hold did not allow cleanup: retired=%t, err=%v", retired, err)

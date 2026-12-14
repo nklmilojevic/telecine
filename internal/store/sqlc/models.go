@@ -138,6 +138,12 @@ type FileOp struct {
 	FinishedAt      sql.NullString `json:"finished_at"`
 }
 
+type FileOpLeftover struct {
+	GroupID  string `json:"group_id"`
+	Path     string `json:"path"`
+	Identity string `json:"identity"`
+}
+
 type History struct {
 	ID            int64         `json:"id"`
 	MovieID       sql.NullInt64 `json:"movie_id"`

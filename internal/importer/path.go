@@ -331,3 +331,49 @@ func isWithinDir(baseDir, targetPath string) bool {
 	}
 	return true
 }
+
+// ensureNoSymlinkBelowRoot checks that path names a place below one of
+// roots, as configured or with the root's own symlinks resolved, without a
+// symbolic link in any component below that root. A root may itself be a
+// symlink; nothing below it may, because the file journal never follows one
+// there and a path resolved through it would name a different directory.
+func ensureNoSymlinkBelowRoot(roots []string, path string) error {
+	path = filepath.Clean(path)
+	for _, r := range roots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		bases := []string{filepath.Clean(r)}
+		if resolved, err := filepath.EvalSymlinks(r); err == nil {
+			bases = append(bases, resolved)
+		}
+		for _, base := range bases {
+			if path != base && !isWithinDir(base, path) {
+				continue
+			}
+			rel, err := filepath.Rel(base, path)
+			if err != nil {
+				return err
+			}
+			cur := base
+			for _, part := range strings.Split(rel, string(filepath.Separator)) {
+				if part == "." {
+					break
+				}
+				cur = filepath.Join(cur, part)
+				info, err := os.Lstat(cur)
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("lstat %q: %w", cur, err)
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("%w: %q is a symlink below root %q", ErrPathTraversal, cur, r)
+				}
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %q is not below a configured root as given", ErrPathOutsideAllowedRoot, path)
+}

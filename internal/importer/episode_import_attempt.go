@@ -57,7 +57,6 @@ type committedEpisodeVideo struct {
 	EpisodeIDs  []int64                `json:"episodeIds"`
 	Destination string                 `json:"destination"`
 	Identity    fileIdentity           `json:"identity"`
-	CleanupIDs  []string               `json:"cleanupIds"`
 	Sidecars    []EpisodeSidecarIntent `json:"sidecars,omitempty"`
 }
 

@@ -140,6 +140,21 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 	return i, err
 }
 
+const insertFileOpLeftover = `-- name: InsertFileOpLeftover :exec
+INSERT INTO file_op_leftovers (group_id, path, identity) VALUES (?, ?, ?)
+`
+
+type InsertFileOpLeftoverParams struct {
+	GroupID  string `json:"group_id"`
+	Path     string `json:"path"`
+	Identity string `json:"identity"`
+}
+
+func (q *Queries) InsertFileOpLeftover(ctx context.Context, arg InsertFileOpLeftoverParams) error {
+	_, err := q.db.ExecContext(ctx, insertFileOpLeftover, arg.GroupID, arg.Path, arg.Identity)
+	return err
+}
+
 const listCommittedFileOpsForMedia = `-- name: ListCommittedFileOpsForMedia :many
 SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('applied', 'done')
@@ -181,6 +196,33 @@ func (q *Queries) ListCommittedFileOpsForMedia(ctx context.Context, arg ListComm
 			&i.CreatedAt,
 			&i.FinishedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFileOpLeftovers = `-- name: ListFileOpLeftovers :many
+SELECT group_id, path, identity FROM file_op_leftovers WHERE group_id = ? ORDER BY path
+`
+
+func (q *Queries) ListFileOpLeftovers(ctx context.Context, groupID string) ([]FileOpLeftover, error) {
+	rows, err := q.db.QueryContext(ctx, listFileOpLeftovers, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileOpLeftover{}
+	for rows.Next() {
+		var i FileOpLeftover
+		if err := rows.Scan(&i.GroupID, &i.Path, &i.Identity); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

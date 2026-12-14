@@ -68,14 +68,16 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 		episodes = append(episodes, episodeFromSQLC(r))
 	}
 
+	// Finish any interrupted import first, so no half-applied group is
+	// mistaken for library content.
+	if _, err := imp.journal([]string{matchedRoot}).Settle(ctx, lock); err != nil {
+		return nil, err
+	}
 	pendingCleanup, err := imp.loadPendingCleanup(ctx, seriesPendingCleanupKey(mergedSeries.ID))
 	if err != nil {
 		return nil, err
 	}
-
-	// Reconcile any recovery backups left by a prior interrupted same-path upgrade
-	// before taking the disk snapshot or altering episode_files / episode links.
-	if err := imp.reconcileSeriesRecoveryBackups(ctx, existingRows, seriesDir, matchedRoot, pendingCleanup); err != nil {
+	if err := imp.reconcileSeriesSidecarBackups(ctx, existingRows, seriesDir, matchedRoot, pendingCleanup); err != nil {
 		return nil, err
 	}
 
@@ -93,6 +95,9 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 				return cerr
 			}
 			if d.IsDir() {
+				if fsjournal.IsHoldDir(d.Name()) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if strings.HasSuffix(d.Name(), TempFileSuffix) || strings.HasSuffix(d.Name(), BackupFileSuffix) || !IsVideoFile(resolved) {
@@ -122,9 +127,26 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	var toUpdate []domain.EpisodeFile
 	var toCreate []pendingCreate
 	existingCount := 0
+	var kept []fsjournal.Problem
 
 	for _, row := range existingRows {
 		existingPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
+		// A pre-journal backup beside the row's path means an old import
+		// stopped half way: the row's file may be the backup. Neither it
+		// nor the row is touched; the user is told (I6).
+		if existingPath != "" {
+			backups, berr := findRecoveryBackups(existingPath)
+			if berr != nil {
+				return nil, fmt.Errorf("look for legacy backups of %q: %w", existingPath, berr)
+			}
+			if len(backups) > 0 {
+				seenDisk[filepath.Clean(existingPath)] = true
+				for _, b := range backups {
+					kept = append(kept, fsjournal.Problem{Path: b.path, Reason: fmt.Sprintf("pre-journal backup of %q (episode file %d); left for the user", existingPath, row.ID)})
+				}
+				continue
+			}
+		}
 		var info os.FileInfo
 		var onDisk bool
 		var resolvedExisting string
@@ -176,13 +198,6 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	sort.Strings(untrackedPaths)
 
 	for _, diskPath := range untrackedPaths {
-		pending, err := isPendingDisposalForPath(ctx, pendingCleanup, diskPath)
-		if err != nil {
-			return nil, fmt.Errorf("verify pending episode disposal %q: %w", diskPath, err)
-		}
-		if pending {
-			continue
-		}
 		info := diskFiles[diskPath]
 		parsed := parser.ParseEpisodePath(diskPath)
 		if parsed == nil || !hasParsedEpisodeTarget(parsed) {
@@ -219,6 +234,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 		Removed:  len(toDelete),
 		Existing: existingCount,
 		Updated:  len(toUpdate),
+		Kept:     kept,
 	}
 
 	if len(toDelete) == 0 && len(toUpdate) == 0 && len(toCreate) == 0 {

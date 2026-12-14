@@ -63,7 +63,8 @@ const (
 type PlaceMode uint8
 
 const (
-	// PlaceLink hard-links, falling back to a copy across filesystems.
+	// PlaceLink hard-links, falling back to a copy across filesystems or
+	// where the filesystem cannot hard-link the file.
 	PlaceLink PlaceMode = 0
 	// PlaceCopy always copies. It keeps the value it had before modes
 	// became flags.
@@ -381,11 +382,13 @@ func (o *op) placeMode() string {
 // Intend, Apply, Commit and Finish in order. Close rolls back a group that
 // did not commit.
 type Group struct {
-	j      *Journal
-	lock   *MediaLock
-	id     string
-	jobID  sql.NullInt64
-	ops    []*op
+	j     *Journal
+	lock  *MediaLock
+	id    string
+	jobID sql.NullInt64
+	ops   []*op
+	// left are the files the group leaves where they are, pinned at Intend.
+	left   map[string]*Identity
 	stage  stage
 	err    error
 	report Report
@@ -480,25 +483,49 @@ func (g *Group) add(o *op) {
 		return
 	}
 	for _, p := range []*string{&o.src, &o.dst, &o.bin} {
-		if *p == "" {
-			continue
-		}
-		if !filepath.IsAbs(*p) {
-			g.err = errors.Join(g.err, fmt.Errorf("%s op path %q is not absolute", o.kind, *p))
-			return
-		}
-		if slices.Contains(strings.Split(filepath.ToSlash(*p), "/"), "..") {
-			// Cleaning resolves ".." lexically, not through symlinks.
-			g.err = errors.Join(g.err, fmt.Errorf("%s op path %q contains \"..\"", o.kind, *p))
-			return
-		}
-		*p = filepath.Clean(*p)
-		if _, err := g.j.rootOf(*p); err != nil {
-			g.err = errors.Join(g.err, fmt.Errorf("%s op: %w", o.kind, err))
+		if *p != "" && !g.cleanPath(string(o.kind)+" op", p) {
 			return
 		}
 	}
 	g.ops = append(g.ops, o)
+}
+
+// cleanPath cleans the absolute path *p under the journal's roots, or
+// records why it cannot be used.
+func (g *Group) cleanPath(what string, p *string) bool {
+	if !filepath.IsAbs(*p) {
+		g.err = errors.Join(g.err, fmt.Errorf("%s path %q is not absolute", what, *p))
+		return false
+	}
+	if slices.Contains(strings.Split(filepath.ToSlash(*p), "/"), "..") {
+		// Cleaning resolves ".." lexically, not through symlinks.
+		g.err = errors.Join(g.err, fmt.Errorf("%s path %q contains \"..\"", what, *p))
+		return false
+	}
+	*p = filepath.Clean(*p)
+	if _, err := g.j.rootOf(*p); err != nil {
+		g.err = errors.Join(g.err, fmt.Errorf("%s: %w", what, err))
+		return false
+	}
+	return true
+}
+
+// Leave records the file at path as left where it is: the group never
+// touches it, and its identity at Intend is kept with the group's ops, so a
+// later caller can tell it from a file that arrived since. A file Intend
+// cannot read, or finds gone, is not recorded.
+func (g *Group) Leave(path string) {
+	if g.stage != stageBuilding {
+		g.err = errors.Join(g.err, errors.New("cannot leave a file after Intend"))
+		return
+	}
+	if !g.cleanPath("left file", &path) {
+		return
+	}
+	if g.left == nil {
+		g.left = make(map[string]*Identity)
+	}
+	g.left[path] = nil
 }
 
 // Place creates dst from src. src stays where it is; pair Place with
@@ -584,6 +611,23 @@ func (g *Group) Intend(ctx context.Context) error {
 		return err
 	}
 
+	for path := range g.left {
+		if slices.ContainsFunc(g.ops, func(o *op) bool { return o.src == path || o.dst == path }) {
+			return fmt.Errorf("%q is left by the group and cannot be changed by it", path)
+		}
+		id, _, err := captureIdentity(ctx, g.j.fs, path)
+		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+			// A file the group cannot read, or that is gone, is not pinned:
+			// it never passes for one the group left.
+			delete(g.left, path)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("left file: %w", err)
+		}
+		g.left[path] = &id
+	}
+
 	media := g.lock.Media()
 	now := g.j.now()
 	roots, err := g.j.groupRoots(g.ops)
@@ -627,6 +671,11 @@ func (g *Group) Intend(ctx context.Context) error {
 				} else if taken {
 					return fmt.Errorf("%w: staging name %q", ErrDestinationExists, stage)
 				}
+			}
+		}
+		for path, id := range g.left {
+			if err := q.InsertFileOpLeftover(ctx, sqlc.InsertFileOpLeftoverParams{GroupID: g.id, Path: path, Identity: id.encode()}); err != nil {
+				return fmt.Errorf("record left file %q: %w", path, err)
 			}
 		}
 		return nil
@@ -1005,6 +1054,26 @@ func (g *Group) Placed() []Placed {
 	for _, o := range g.ops {
 		if !o.kind.destructive() && o.kind != KindMakeDir && g.stage >= stageApplied && g.stage <= stageFinished {
 			out = append(out, Placed{Kind: o.kind, Src: o.src, Dst: o.dst, Identity: o.dstID})
+		}
+	}
+	return out
+}
+
+// Removed is a file a finished group removed: deleted, or moved to
+// RecycledTo.
+type Removed struct {
+	Kind       Kind
+	Path       string
+	RecycledTo string
+}
+
+// Removed lists the files the group's removals took away, after Finish.
+// Files kept because removing them was not proven safe are not listed.
+func (g *Group) Removed() []Removed {
+	var out []Removed
+	for _, o := range g.ops {
+		if o.kind.held() && o.status == statusDone {
+			out = append(out, Removed{Kind: o.kind, Path: o.src, RecycledTo: o.recycle})
 		}
 	}
 	return out

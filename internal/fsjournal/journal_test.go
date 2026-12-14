@@ -416,3 +416,44 @@ func TestRecoverWithEmptyJournalOnlyRemovesTempFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestAGroupRecordsTheFilesItLeavesAsTheyWereAtIntend(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/R/movie.mkv", "release")
+	extra := e.write("downloads/R/extra.mkv", "extra")
+	g := e.begin()
+	g.Place(src, e.path("library/M/movie.mkv"), fsjournal.PlaceLink)
+	g.RemoveSource(src, e.path("library/M/movie.mkv"))
+	g.Leave(extra)
+	e.applyAndCommit(g)
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, extra, "extra")
+	placed, err := fsjournal.ImportedSources(ctx, e.st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil || len(placed) != 1 || len(placed[0].Left) != 1 {
+		t.Fatalf("imported sources = %+v, %v; want the placement with its left file", placed, err)
+	}
+	info, err := os.Lstat(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := placed[0].Left[0]
+	if ok, err := left.ID.HoldsContent(ctx, extra, info); left.Path != extra || !left.ID.Describes(info) || err != nil || !ok {
+		t.Fatalf("left file = %+v (holds content %v, %v), want %q as it is", left, ok, err, extra)
+	}
+}
+
+func TestAGroupCannotLeaveAFileItChanges(t *testing.T) {
+	e := newRealEnv(t)
+	old := e.write("library/M/old.mkv", "old")
+	keeper := e.write("library/M/new.mkv", "new")
+	g := e.begin()
+	g.Retire(old, keeper)
+	g.Leave(old)
+	if err := g.Intend(context.Background()); err == nil {
+		t.Fatal("intend accepted a group that leaves a file it retires")
+	}
+	assertContent(t, old, "old")
+}

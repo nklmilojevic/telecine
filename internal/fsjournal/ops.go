@@ -108,7 +108,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return o.srcID, syncDirs(fsys, filepath.Dir(o.dst))
 			case errors.Is(err, fs.ErrExist):
 				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
-			case !isEXDEV(err):
+			case !isEXDEV(err) && !linkUnsupported(err):
 				return Identity{}, err
 			}
 		}
@@ -1188,6 +1188,13 @@ func syncDirs(fsys pathFS, dirs ...string) error {
 
 func isEXDEV(err error) bool {
 	return errors.Is(err, syscall.EXDEV)
+}
+
+// linkUnsupported reports a hard link the filesystem cannot make at all:
+// it has no hard links (EPERM, ENOTSUP) or the file has the most it allows
+// (EMLINK). A place in link mode copies instead, as it does across devices.
+func linkUnsupported(err error) bool {
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EMLINK)
 }
 
 // syncFile flushes the data of the file at path, which must still be the

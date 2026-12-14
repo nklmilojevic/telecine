@@ -82,9 +82,8 @@ type DownloadPollResult struct {
 
 // HousekeepingResult summarizes cleanup actions performed by Housekeeping.
 type HousekeepingResult struct {
-	ExpiredCacheDeleted int64    `json:"expiredCacheDeleted"`
-	OldCommandsPruned   int64    `json:"oldCommandsPruned"`
-	TempFilesRemoved    []string `json:"tempFilesRemoved,omitempty"`
+	ExpiredCacheDeleted int64 `json:"expiredCacheDeleted"`
+	OldCommandsPruned   int64 `json:"oldCommandsPruned"`
 }
 
 type mediaManagementStored struct {
@@ -2039,17 +2038,26 @@ func (s *Service) RescanMovies(ctx context.Context, movieIDs []int64) (int, erro
 	}
 
 	rescanned := 0
+	var skipped []error
 	for _, id := range movieIDs {
 		res, rerr := imp.RescanMovie(ctx, id)
+		if errors.Is(rerr, importer.ErrLegacyCleanupPending) {
+			// Left for the user and reported; the others are still rescanned.
+			skipped = append(skipped, fmt.Errorf("movie %d: %w", id, rerr))
+			continue
+		}
 		if rerr != nil {
-			return rescanned, rerr
+			return rescanned, errors.Join(append(skipped, rerr)...)
 		}
 		rescanned++
+		for _, p := range res.Kept {
+			skipped = append(skipped, fmt.Errorf("movie %d: kept %s", id, p))
+		}
 		if len(res.Added) > 0 || len(res.Updated) > 0 || len(res.Removed) > 0 {
 			s.publishEvent(EventMovieFile, EventActionSync, res)
 		}
 	}
-	return rescanned, nil
+	return rescanned, errors.Join(skipped...)
 }
 
 // RenameFiles renames the specified movie file IDs (or all files of movieID when fileIDs is empty)
@@ -2311,8 +2319,9 @@ func (s *Service) RenameMovies(ctx context.Context, movieIDs []int64) (int, erro
 	return total, nil
 }
 
-// Housekeeping purges expired metadata cache entries, prunes old terminal commands,
-// and cleans up leftover *.telecine.tmp files across configured root folders.
+// Housekeeping purges expired metadata cache entries and prunes old terminal
+// commands. The root-wide temp-file sweep runs at startup instead of during
+// Housekeeping, so it does not race with an active import.
 func (s *Service) Housekeeping(ctx context.Context) (HousekeepingResult, error) {
 	now := s.nowFn().UTC()
 	var res HousekeepingResult
@@ -2332,19 +2341,6 @@ func (s *Service) Housekeeping(ctx context.Context) (HousekeepingResult, error) 
 		return res, fmt.Errorf("prune old commands: %w", err)
 	}
 	res.OldCommandsPruned = prunedCmds
-
-	roots, err := s.loadRootFolders(ctx)
-	if err != nil {
-		return res, err
-	}
-	if len(roots) > 0 {
-		removed, cerr := importer.CleanupStaleTempFiles(ctx, roots)
-		if cerr != nil {
-			return res, fmt.Errorf("cleanup stale temp files: %w", cerr)
-		}
-		res.TempFilesRemoved = removed
-	}
-
 	return res, nil
 }
 
