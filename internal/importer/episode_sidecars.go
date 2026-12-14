@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 )
 
@@ -77,6 +78,21 @@ func nameBudget(ext string, matches []sidecarMatch) string {
 		return ext
 	}
 	return "." + strings.Repeat("_", n-1)
+}
+
+// fitSidecars splits the sidecars of the video at path, which ends in ext,
+// into those whose names after the video's fit the organizer's name and
+// path limits, and those that do not.
+func fitSidecars(path, ext string, sidecars []sidecarMatch) (fit, unfit []sidecarMatch) {
+	stem := strings.TrimSuffix(path, ext)
+	for _, m := range sidecars {
+		if len(filepath.Base(stem))+len(m.tail) <= organizer.MaxFileNameBytes && len(stem)+len(m.tail) <= organizer.MaxFilePathBytes {
+			fit = append(fit, m)
+		} else {
+			unfit = append(unfit, m)
+		}
+	}
+	return fit, unfit
 }
 
 // placeEpisodeSidecars returns the transfers that install each video's

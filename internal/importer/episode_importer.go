@@ -334,16 +334,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		if rawPath == "" && budget != ext {
 			budget = ext
 			rawPath = organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, ext, item.matchedCFs)
-			stem := strings.TrimSuffix(filepath.Base(rawPath), ext)
-			fit := make([]sidecarMatch, 0, len(sidecars))
-			for _, m := range sidecars {
-				if len(stem)+len(m.tail) <= organizer.MaxFileNameBytes {
-					fit = append(fit, m)
-				} else {
-					unfit = append(unfit, m)
-				}
-			}
-			sidecars = fit
+			sidecars, unfit = fitSidecars(rawPath, ext, sidecars)
 		}
 		if rawPath != "" {
 			rawPath = strings.TrimSuffix(rawPath, budget) + ext
