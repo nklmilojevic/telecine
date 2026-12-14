@@ -86,10 +86,8 @@ func (l *legacyMoveLibrary) write(path, content string) {
 	}
 }
 
-// dirID returns the device and inode of the folder at path, then sets the
-// folder aside, keeping its inode in use, so a folder written at path
-// afterwards is a different one.
-func (l *legacyMoveLibrary) dirIDThenSetAside(path string) (uint64, uint64) {
+// dirID returns the device and inode of the folder at path.
+func (l *legacyMoveLibrary) dirID(path string) (uint64, uint64) {
 	l.t.Helper()
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -99,6 +97,15 @@ func (l *legacyMoveLibrary) dirIDThenSetAside(path string) (uint64, uint64) {
 	if !ok {
 		l.t.Fatal("no device and inode")
 	}
+	return uint64(st.Dev), uint64(st.Ino) //nolint:unconvert // Dev/Ino widths differ across darwin and linux
+}
+
+// dirIDThenSetAside returns the device and inode of the folder at path, then
+// sets the folder aside, keeping its inode in use, so a folder written at
+// path afterwards is a different one.
+func (l *legacyMoveLibrary) dirIDThenSetAside(path string) (uint64, uint64) {
+	l.t.Helper()
+	dev, ino := l.dirID(path)
 	aside, err := os.MkdirTemp(l.dir, "set-aside-")
 	if err != nil {
 		l.t.Fatal(err)
@@ -106,7 +113,7 @@ func (l *legacyMoveLibrary) dirIDThenSetAside(path string) (uint64, uint64) {
 	if err := os.Rename(path, filepath.Join(aside, filepath.Base(path))); err != nil {
 		l.t.Fatal(err)
 	}
-	return uint64(st.Dev), uint64(st.Ino) //nolint:unconvert // Dev/Ino widths differ across darwin and linux
+	return dev, ino
 }
 
 // saveMove records rec as the move the API left pending for movie 1.
@@ -295,4 +302,36 @@ func TestDeletingAMovieRunsOnceItsPathMovesOffAFolderRecoveryKept(t *testing.T) 
 	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "someone else's" {
 		t.Fatalf("%s = %q, %v; want it left as it was", unrelated, b, err)
 	}
+}
+
+// A committed cross-device move whose destination verifies, while its
+// staging name holds an unrelated folder: recovery keeps that folder, and
+// pointing the movie at it by a path edit does not let a delete take it.
+func TestDeletingAMovieRefusesAFolderRecoveryKeptAfterAPathEditPointsAtIt(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig := filepath.Join(l.movies, "Arrival (2016)")
+	staging := filepath.Join(l.movies, ".telecine-moving-1")
+	dest := filepath.Join(l.other, "Arrival (2016)")
+	l.write(filepath.Join(dest, "Arrival.mkv"), "video")
+	destDev, destIno := l.dirID(dest)
+	l.write(filepath.Join(staging, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(staging)
+	unrelated := filepath.Join(staging, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(dest)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "cross_device", "originalPath": orig, "stagingPath": staging, "destPath": dest,
+		"sourceDev": dev, "sourceIno": ino, "hasSourceIdentity": true, "destDev": destDev, "destIno": destIno, "hasDestIdentity": true})
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted an unrelated staged folder without a problem")
+	}
+
+	m, err := l.svc.GetMovie(l.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Path, m.RootFolderPath = staging, l.movies
+	if _, err := l.svc.UpdateMovie(l.ctx, *m); err != nil {
+		t.Fatalf("point the movie at the kept folder: %v", err)
+	}
+	l.refusesToDelete(unrelated, "someone else's")
 }
