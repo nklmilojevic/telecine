@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -437,7 +438,17 @@ func TestStartupFinishesALegacyCrossDeviceRecycleFromItsHold(t *testing.T) {
 	// The old code copied the file into the bin, then parked the original
 	// in the hold of a source action for that copy and stopped.
 	copied := e.write("recycle/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
-	hold := newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, old, copied, a.Identity).sourceHoldPath(old)
+	// Where v0.3.0 parked it, computed here as v0.3.0 did, independently of
+	// the helpers startup uses: the source action's id is the first 8 bytes
+	// of a SHA-256 over its fields, and the hold directory is named after
+	// the first 8 bytes of a SHA-256 of that id.
+	id := a.Identity
+	actionSum := sha256.Sum256([]byte(strings.Join([]string{
+		"source", "", "0", old, copied, id.SysID, id.ContentHash,
+		strconv.FormatInt(id.Size, 10), strconv.FormatInt(id.ModTimeUnix, 10),
+	}, "\x00")))
+	holdSum := sha256.Sum256([]byte(hex.EncodeToString(actionSum[:8])))
+	hold := filepath.Join(filepath.Dir(old), ".telecine-source-"+hex.EncodeToString(holdSum[:8]), filepath.Base(old))
 	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
 		t.Fatal(err)
 	}
