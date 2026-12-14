@@ -95,8 +95,12 @@ func TestAdoptRefusesARootItCannotUseAndNamesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := e.path("link") + "/../Release"
+	// Cleaning the spelling lexically names a configured root.
+	if err := os.Mkdir(e.path("Release"), 0o750); err != nil {
+		t.Fatal(err)
+	}
 	forgotten := false
-	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library")))
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"), e.path("Release")))
 	_, err := j.Adopt(ctx, fsjournal.Movie(movieID), []string{root}, []fsjournal.LegacyOp{
 		{Kind: fsjournal.KindRemove, Src: held},
 	}, func(*sqlc.Queries) error { forgotten = true; return nil })

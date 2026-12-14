@@ -132,21 +132,24 @@ func New(st *store.Store, fsys FS, opts ...Option) *Journal {
 // Recovery uses it with the roots a group recorded when it was intended. A
 // path that cannot be a root is an error naming it, never skipped.
 func (j *Journal) including(paths []string) (*Journal, error) {
-	var extra []string
-	for _, p := range paths {
-		if !slices.ContainsFunc(j.roots, func(r root) bool { return r.path == filepath.Clean(p) }) {
-			extra = append(extra, p)
+	// Each is validated before it is compared: a spelling the journal
+	// refuses must not pass for a configured root it cleans to.
+	resolved, err := resolveRoots(paths)
+	if err != nil {
+		return nil, err
+	}
+	var extra []root
+	for _, r := range resolved {
+		same := func(c root) bool { return c.path == r.path }
+		if !slices.ContainsFunc(j.roots, same) && !slices.ContainsFunc(extra, same) {
+			extra = append(extra, r)
 		}
 	}
 	if len(extra) == 0 {
 		return j, nil
 	}
-	resolved, err := resolveRoots(extra)
-	if err != nil {
-		return nil, err
-	}
 	cp := *j
-	cp.roots = append(slices.Clone(j.roots), resolved...)
+	cp.roots = append(slices.Clone(j.roots), extra...)
 	sortRoots(cp.roots)
 	cp.fs = &rootedFS{fs: j.raw, roots: cp.roots}
 	return &cp, nil
