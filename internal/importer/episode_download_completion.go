@@ -61,6 +61,17 @@ func EpisodeDownloadCompleted(ctx context.Context, st *store.Store, key EpisodeD
 	return attempt.CompletedAt.Valid && plan.coversDownload(key), nil
 }
 
+// EpisodeDownloadImportStarted reports whether an import from this exact
+// download began, recording its plan. Until the import is recorded complete,
+// the download holds files a retry needs.
+func EpisodeDownloadImportStarted(ctx context.Context, st *store.Store, key EpisodeDownloadKey) (bool, error) {
+	_, _, err := loadEpisodeImportAttempt(ctx, st.ReadQueries(), key)
+	if errors.Is(err, ErrEpisodeDownloadUnproven) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // CompleteEpisodeDownload records completion once every episode the grab
 // targeted has a commit receipt whose file and links still verify, and no
 // cleanup for this download is pending.

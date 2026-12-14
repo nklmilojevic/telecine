@@ -164,7 +164,7 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
 	dlRow := seedMockDownloadClientRow(t, st, "qbit")
 	seedTVGrab(t, st, seriesRow.ID, dlRow.ID, "TV-SUB-FAIL-1", "Severance.S01E01.1080p.WEB-DL.x264-SUBFAIL", epRows[0].ID)
-	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1, remove_failed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
 		t.Fatalf("enable remove_completed_downloads: %v", err)
 	}
 
@@ -208,6 +208,7 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 			Enabled:                  true,
 			Priority:                 1,
 			RemoveCompletedDownloads: true,
+			RemoveFailedDownloads:    true,
 		},
 	}
 	addedAt := baseNow.Add(-time.Hour)
@@ -296,6 +297,16 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("client item must NOT be removed after restart before sidecar transfers: removed=%v", removed)
 	}
+	failed := item
+	failed.Status = download.ItemStatusFailed
+	dlClient.setItems(failed)
+	if poll, err := svcRestarted.RefreshMonitoredDownloads(ctx); err != nil || poll.Failed != 0 {
+		t.Fatalf("failed client status during an unfinished import = %+v, %v; want no failure handling", poll, err)
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("failed client status removed the download of an unfinished import: %v", removed)
+	}
+	dlClient.setItems(item)
 	nowNano.Store(baseNow.Add(25 * time.Second).UnixNano())
 	svcRestarted.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
 	if q := svcRestarted.ListTVQueue(); len(q) != 1 || q[0].State != domain.TrackedDownloadStateImportBlocked {
