@@ -2124,7 +2124,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 	j := imp.Journal(matchedRoot)
 	// A rename whose group did not finish is completed first, so its files
 	// are read where it left them.
-	if _, err := j.Settle(ctx, lock); err != nil {
+	if err := settleRenames(ctx, j, lock); err != nil {
 		return 0, err
 	}
 	fileRows, err := s.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)

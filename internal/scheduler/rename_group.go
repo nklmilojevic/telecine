@@ -196,3 +196,21 @@ func claimedSubtitle(dir, name, stem, from, to string) (string, bool) {
 	}
 	return "", false
 }
+
+// settleRenames finishes or undoes the earlier file operations of the media
+// lock holds. It fails when the journal kept a file it could not finish or
+// undo, because the catalog then does not say where that file is.
+func settleRenames(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock) error {
+	report, err := j.Settle(ctx, lock)
+	if err != nil {
+		return err
+	}
+	if len(report.Problems) == 0 {
+		return nil
+	}
+	kept := make([]string, len(report.Problems))
+	for i, p := range report.Problems {
+		kept[i] = p.String()
+	}
+	return fmt.Errorf("finish earlier file operations of %s: %s", lock.Media(), strings.Join(kept, "; "))
+}

@@ -589,3 +589,61 @@ func TestRenameSeriesLeavesACorrectlyNamedEpisodeWhoseVobSubIndexesWouldShareANe
 		t.Fatalf("RenameSeries = %d, %v; want nothing renamed and no error", n, err)
 	}
 }
+
+// strandRenameUnderAReplacement leaves an uncommitted journal rename of old
+// to aside, then puts a different file at old, so undoing it is refused.
+func strandRenameUnderAReplacement(t *testing.T, st *store.Store, media fsjournal.Media, root, old, aside string) {
+	t.Helper()
+	ctx := context.Background()
+	lock, err := fsjournal.LockMedia(ctx, st, media)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	g, err := fsjournal.New(st, fsjournal.OS{}, fsjournal.WithRoots(root)).Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Rename(old, aside)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, old, "replacement")
+}
+
+func TestRenamesStopWhenAnEarlierRenamesUndoIsRefused(t *testing.T) {
+	ctx := context.Background()
+	t.Run("movies", func(t *testing.T) {
+		f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+		old, aside := filepath.Join(f.dir, "arrival.2016.web.mkv"), filepath.Join(f.dir, "aside.mkv")
+		strandRenameUnderAReplacement(t, f.st, fsjournal.Movie(f.movieID), filepath.Dir(f.dir), old, aside)
+
+		if _, err := f.svc.RenameFiles(ctx, f.movieID, nil); err == nil {
+			t.Fatal("RenameFiles planned from a catalog naming a replacement of the file")
+		}
+		if readFile(t, old) != "replacement" || readFile(t, aside) != "movie-bytes" {
+			t.Fatalf("old name holds %q, aside holds %q", readFile(t, old), readFile(t, aside))
+		}
+		if _, err := os.Lstat(filepath.Join(f.dir, "Arrival (2016).mkv")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the replacement was renamed: %v", err)
+		}
+	})
+	t.Run("series", func(t *testing.T) {
+		f := newSeriesRenameFixture(t)
+		old, aside := filepath.Join(f.dir, "severance - s01e01.mkv"), filepath.Join(f.dir, "aside.mkv")
+		strandRenameUnderAReplacement(t, f.st, fsjournal.Series(f.seriesID), filepath.Dir(filepath.Dir(f.dir)), old, aside)
+
+		if _, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err == nil {
+			t.Fatal("RenameSeries planned from a catalog naming a replacement of the file")
+		}
+		if readFile(t, old) != "replacement" || readFile(t, aside) != "episode-bytes" {
+			t.Fatalf("old name holds %q, aside holds %q", readFile(t, old), readFile(t, aside))
+		}
+		if names := dirNames(t, f.dir); slices.Contains(names, "Severance - S01E01.mkv") {
+			t.Fatalf("the replacement was renamed: %v", names)
+		}
+	})
+}
