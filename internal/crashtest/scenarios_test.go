@@ -489,19 +489,24 @@ func transferred(r release, hardlink bool) verifyFunc {
 // recycled is a postcondition for upgrades with a recycle bin: after a
 // completed run the replaced file's content is at rel under the bin.
 // recycled checks that the replaced file at rel below the library reached
-// the recycle bin. With library set it checks every replay too: after
-// recovery the file is either still in the library or in the bin, never
-// gone.
+// the recycle bin. With library set it checks every replay too: while the
+// reopened catalog still holds the replaced file, as before the upgrade
+// committed, it is at rel with its bytes; once it does not, it is in the bin.
 func recycled(rel, content string, library func(*World) string) verifyFunc {
-	return func(_ context.Context, w *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
 		if crashedAt != nil {
 			if library == nil {
 				return nil, nil
 			}
-			if _, err := os.Lstat(filepath.Join(library(w), rel)); err == nil {
-				return nil, nil
-			} else if !errors.Is(err, fs.ErrNotExist) {
+			catalogued, err := catalogContents(ctx, st)
+			if err != nil {
 				return nil, err
+			}
+			if at, ok := catalogued[ContentSum(content)]; ok {
+				if at != filepath.Join(library(w), rel) {
+					return []Problem{{"recycled " + rel, fmt.Sprintf("the replaced file is catalogued at %q", at)}}, nil
+				}
+				return nil, nil
 			}
 		}
 		b, err := os.ReadFile(filepath.Join(w.RecycleBin, rel))
