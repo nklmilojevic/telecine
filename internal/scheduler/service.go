@@ -2710,30 +2710,44 @@ func parseSeasonPackUpgradeType(raw string) decision.SeasonPackUpgradeType {
 	}
 }
 
+// replacementRefused is why a download Telecine did not grab may not
+// replace a movie's file; its job is blocked with this title and message.
+type replacementRefused struct{ title, msg string }
+
+func (r replacementRefused) Error() string { return r.msg }
+
+// checkCompletedMovieUpgrade refuses a download that would replace
+// existingFile unless it is shown to be an upgrade. candQuality is the
+// quality the importer resolved for the video it would place: the release
+// title's, else the video file name's; the tracked quality stands in when
+// neither names one. A movie whose profile is missing is not judged.
 func (s *Service) checkCompletedMovieUpgrade(
 	ctx context.Context,
 	movie domain.Movie,
 	existingFile domain.MovieFile,
 	sourceTitle string,
+	candQuality domain.QualityModel,
 	trackedQuality *domain.QualityModel,
 	mm decision.MediaManagementConfig,
-) (decision.UpgradeRejectReason, error) {
+) error {
 	profiles, err := s.loadQualityProfiles(ctx)
 	if err != nil {
-		return decision.UpgradeRejectNone, err
+		return replacementRefused{"Import blocked", err.Error()}
 	}
 	profile, ok := profiles[movie.QualityProfileID]
 	if !ok {
-		return decision.UpgradeRejectNone, nil
+		return nil
 	}
 	cfs, _ := s.loadCustomFormats(ctx)
 
-	candQuality := parser.ParseQuality(sourceTitle)
-	if candQuality.Quality.ID == 0 && trackedQuality != nil {
+	if candQuality.Quality.ID == domain.QualityUnknown.ID && trackedQuality != nil {
 		candQuality = *trackedQuality
 	}
-	if candQuality.Quality.ID == domain.QualityUnknown.ID || !profileAllowsQuality(profile, candQuality.Quality.ID) {
-		return decision.UpgradeRejectBetterQuality, nil
+	if candQuality.Quality.ID == domain.QualityUnknown.ID {
+		return replacementRefused{"Unknown quality", fmt.Sprintf("Not imported over the existing movie file: %s", decision.UpgradeRejectUnknownQuality)}
+	}
+	if !profileAllowsQuality(profile, candQuality.Quality.ID) {
+		return notAnUpgrade(decision.UpgradeRejectBetterQuality)
 	}
 
 	var existingCFs, candCFs []domain.CustomFormat
@@ -2754,7 +2768,14 @@ func (s *Service) checkCompletedMovieUpgrade(
 		}
 	}
 
-	return decision.IsUpgradable(profile, existingFile.Quality, existingCFs, candQuality, candCFs, mm.DownloadPropersAndRepacks), nil
+	if reason := decision.IsUpgradable(profile, existingFile.Quality, existingCFs, candQuality, candCFs, mm.DownloadPropersAndRepacks); reason != decision.UpgradeRejectNone {
+		return notAnUpgrade(reason)
+	}
+	return nil
+}
+
+func notAnUpgrade(reason decision.UpgradeRejectReason) replacementRefused {
+	return replacementRefused{"Not an upgrade", fmt.Sprintf("Not an upgrade for existing movie file (%s)", reason)}
 }
 
 func profileAllowsQuality(profile domain.QualityProfile, qualityID int) bool {

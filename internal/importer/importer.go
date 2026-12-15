@@ -80,6 +80,12 @@ type ImportRequest struct {
 	// JobID is the download job the import is for, 0 for none. Its file
 	// operations name it, and its commit moves it to imported.
 	JobID int64
+	// CheckReplacement, when set, decides whether the download may be
+	// placed as the movie's file, given the file the import would catalog.
+	// It runs only for a new placement, after the download was not found
+	// already imported and before any file changes; its error blocks the
+	// import and is returned as is.
+	CheckReplacement func(ctx context.Context, candidate domain.MovieFile) error
 }
 
 // ImportResult captures the outcome of ImportDownload.
@@ -346,6 +352,11 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	movieForBuild := movie
 	movieForBuild.Path = movieDir
 	newMovieFile := imp.buildMovieFileMetadata(movie, req, resolvedSource, primary, now)
+	if req.CheckReplacement != nil {
+		if err := req.CheckReplacement(ctx, newMovieFile); err != nil {
+			return block("Import blocked", err)
+		}
+	}
 
 	var matchedCFs []domain.CustomFormat
 	if len(imp.cfg.CustomFormats) > 0 {

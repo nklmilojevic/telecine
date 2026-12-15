@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
@@ -480,16 +479,12 @@ func (s *Service) importMovieJob(ctx context.Context, p moviePoll, job sqlc.Down
 	}
 	existingFile, hadExistingFile := p.movieFiles[movie.ID]
 	// A download Telecine did not grab (an old torrent still seeding, say)
-	// replaces a movie's file only as an upgrade.
+	// replaces a movie's file only as an upgrade. The importer asks once it
+	// knows the download is not already imported and which video it holds.
+	var checkReplacement func(context.Context, domain.MovieFile) error
 	if hadExistingFile && job.Origin != string(domain.DownloadJobOriginGrab) {
-		reason, err := s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, jobQuality(job), p.settings.mediaManagement)
-		if err != nil {
-			p.res.Blocked++
-			return s.blockJob(ctx, job, "Import blocked", err.Error(), now)
-		}
-		if reason != decision.UpgradeRejectNone {
-			p.res.Blocked++
-			return s.blockJob(ctx, job, "Not an upgrade", fmt.Sprintf("Not an upgrade for existing movie file (%s)", reason), now)
+		checkReplacement = func(ctx context.Context, candidate domain.MovieFile) error {
+			return s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), p.settings.mediaManagement)
 		}
 	}
 	started, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportStarted, download.Generation(p.cfg.Kind, item), now)
@@ -502,6 +497,7 @@ func (s *Service) importMovieJob(ctx context.Context, p moviePoll, job sqlc.Down
 		DownloadID: item.DownloadID, DownloadClientID: p.cfg.ID, Host: p.clientHost, Title: sourceTitle,
 		SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: movie.ID, Protocol: item.Protocol,
 		CanMoveFiles: item.CanMoveFiles, Indexer: job.Indexer, TrackedDownload: &td, JobID: job.ID,
+		CheckReplacement: checkReplacement,
 	})
 	if job, err = s.store.ReadQueries().GetDownloadJob(ctx, job.ID); err != nil {
 		return job, err
@@ -537,6 +533,10 @@ func (s *Service) importMovieJob(ctx context.Context, p moviePoll, job sqlc.Down
 		impErr = errors.New("no committed import proven for this movie download")
 	}
 	p.res.Blocked++
+	var refused replacementRefused
+	if errors.As(impErr, &refused) {
+		return s.blockJob(ctx, job, refused.title, refused.msg, now)
+	}
 	return s.blockJob(ctx, job, "Import failed", impErr.Error(), now)
 }
 
