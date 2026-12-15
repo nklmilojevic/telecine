@@ -829,6 +829,14 @@ func (s *Service) removeFailedMovieDownload(ctx context.Context, p moviePoll, jo
 // removeFailedAuthorised removes the item of a failed download whose
 // cleanup is authorised, once the cleanup still stands.
 func (s *Service) removeFailedAuthorised(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+	if job.MovieID.Valid {
+		// An import of the movie starting now would read the files.
+		lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(job.MovieID.Int64))
+		if err != nil {
+			return err
+		}
+		defer lock.Unlock()
+	}
 	if err := s.failedRemovalStands(ctx, p, job); err != nil {
 		_, err := s.setMovieJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
 		return err
@@ -845,14 +853,17 @@ func (s *Service) failedRemovalStands(ctx context.Context, p moviePoll, job sqlc
 	if job.Generation == "" {
 		return errors.New("the client named no generation for this download")
 	}
-	if job.MovieID.Valid {
-		pending, err := importer.MovieCleanupPending(ctx, s.store, job.MovieID.Int64)
-		if err != nil {
-			return err
-		}
-		if pending {
-			return errors.New("file operations of this movie are unfinished")
-		}
+	if !job.MovieID.Valid {
+		// A manual import may have read its files into any movie, and
+		// nothing says which: its cleanup cannot be checked.
+		return errors.New("the download names no movie, so whether an import still needs its files cannot be checked")
+	}
+	pending, err := importer.MovieCleanupPending(ctx, s.store, job.MovieID.Int64)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return errors.New("file operations of this movie are unfinished")
 	}
 	live, found, err := liveItemOf(ctx, p.client, p.cfg, job)
 	if err != nil {

@@ -366,3 +366,23 @@ func TestAUserRemovalOnSABnzbdMatchesTheExactID(t *testing.T) {
 		t.Fatalf("removed %v: another item whose ID differs only in case", removed)
 	}
 }
+
+// A failed download no movie was matched to may hold files a manual
+// import of some movie still needs: nothing tells which, so it is kept.
+func TestAFailedDownloadOfNoMovieIsKept(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+	ctx := context.Background()
+	if _, err := f.st.WriterDB().ExecContext(ctx, `INSERT INTO download_jobs
+		(client_id, download_id, client_download_id, generation, origin, media_type, state, added_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 'external', 'movie', 'downloading', 't', 't', 't')`,
+		f.cfgID, guardID, guardID, firstAdded.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	item := guardItem(firstAdded, download.ItemStatusFailed)
+	item.Title = "Unparseable.Release"
+	f.client.setItems(item)
+	_, _ = f.svc.RefreshMonitoredDownloads(ctx)
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: a failed download of no movie", removed)
+	}
+}
