@@ -45,6 +45,32 @@ func decodeIdentity(raw string) (Identity, error) {
 	return id, nil
 }
 
+// recycleCopy is the copy a recycle across filesystems stages: its
+// identity and the name it is staged under.
+type recycleCopy struct {
+	Identity
+	Staging string `json:"staging,omitempty"`
+}
+
+func (c recycleCopy) encode() string {
+	if c.Staging == "" {
+		return c.Identity.encode()
+	}
+	raw, _ := json.Marshal(c)
+	return string(raw)
+}
+
+func decodeRecycleCopy(raw string) (Identity, string, error) {
+	var c recycleCopy
+	if strings.TrimSpace(raw) == "" {
+		return Identity{}, "", nil
+	}
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		return Identity{}, "", fmt.Errorf("decode identity: %w", err)
+	}
+	return c.Identity, c.Staging, nil
+}
+
 type cancellableReader struct {
 	ctx context.Context
 	r   io.Reader

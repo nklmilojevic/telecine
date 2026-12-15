@@ -328,7 +328,10 @@ type op struct {
 	// recycleID is the copy a recycle across filesystems published at
 	// recycle, recorded before publication; zero for a rename.
 	recycleID Identity
-	bin       string
+	// recycleTmp is the staging name recycleID was recorded at; "" means
+	// the op's default one.
+	recycleTmp string
+	bin        string
 	// recycles is set by RecycleTo, so an empty bin is refused rather
 	// than read as no bin.
 	recycles bool
@@ -349,22 +352,23 @@ func opFromRow(row sqlc.FileOp) (*op, error) {
 	if err != nil {
 		return nil, fmt.Errorf("op %d: %w", row.ID, err)
 	}
-	recycleID, err := decodeIdentity(row.RecycleIdentity)
+	recycleID, recycleTmp, err := decodeRecycleCopy(row.RecycleIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("op %d: %w", row.ID, err)
 	}
 	o := &op{
-		recycleID: recycleID,
-		id:        row.ID,
-		seq:       row.Seq,
-		kind:      Kind(row.Kind),
-		src:       row.Src,
-		dst:       row.Dst,
-		hold:      row.HoldPath,
-		srcID:     srcID,
-		recycle:   row.RecycleTo,
-		dstID:     dstID,
-		status:    status(row.Status),
+		recycleID:  recycleID,
+		recycleTmp: recycleTmp,
+		id:         row.ID,
+		seq:        row.Seq,
+		kind:       Kind(row.Kind),
+		src:        row.Src,
+		dst:        row.Dst,
+		hold:       row.HoldPath,
+		srcID:      srcID,
+		recycle:    row.RecycleTo,
+		dstID:      dstID,
+		status:     status(row.Status),
 	}
 	o.stash = o.kind == KindRetire && o.src == o.dst
 	if row.PlaceMode == "copy" {
