@@ -203,14 +203,8 @@ func (a *tvAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.
 		if impRes != nil {
 			updateTVStateAfterImport(a.state, series.ID, impRes)
 		}
-		if importErr != nil {
-			return job, importOutcome{committedErr: importErr}, nil
-		}
-		if impErr != nil {
-			return job, importOutcome{keepErr: impErr}, nil
-		}
-		out := importOutcome{}
-		if impRes != nil && !impRes.AlreadyImported {
+		out := committedTVImport(importErr, impErr)
+		if out.committedErr == nil && out.keepErr == nil && impRes != nil && !impRes.AlreadyImported {
 			out.announce = func() { a.s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now) }
 		}
 		return job, out, nil
@@ -244,6 +238,16 @@ func (a *tvAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.
 		title = "Import failed"
 	}
 	return job, importOutcome{err: impErr, title: title}, nil
+}
+
+// committedTVImport is what an import that committed the job left: an
+// error from the import means its cleanup did not finish; a refusal after
+// it, that the download holds what the import did not take.
+func committedTVImport(importErr, refusal error) importOutcome {
+	if importErr != nil {
+		return importOutcome{committedErr: importErr}
+	}
+	return importOutcome{keepErr: refusal}
 }
 
 // unmatchedVideoInDownload refuses an import that left a video it could not
