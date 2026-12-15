@@ -568,7 +568,12 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 					queueChanged = queueChanged || changed
 				}
 			}
-			if job, ok := s.jobOf(ctx, clientCfg, item); ok {
+			job, ok, err := s.jobOf(ctx, clientCfg, item)
+			if err != nil {
+				jobsUncertain = true
+				continue
+			}
+			if ok {
 				track(adapterFor(domain.MediaType(job.MediaType), movieA, tvA), job)
 				continue
 			}
@@ -1230,7 +1235,13 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		for _, item := range items {
 			res.Polled++
 			now := s.nowFn().UTC()
-			if job, ok := s.jobOf(ctx, clientCfg, item); ok {
+			job, ok, err := s.jobOf(ctx, clientCfg, item)
+			if err != nil {
+				jobsUncertain = true
+				pollErrors = append(pollErrors, err)
+				continue
+			}
+			if ok {
 				pollItem(domain.MediaType(job.MediaType), job, item, now)
 				continue
 			}

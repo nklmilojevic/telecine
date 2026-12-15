@@ -183,13 +183,17 @@ func (s *Service) hasLiveWork(ctx context.Context) bool {
 	})
 }
 
-// jobOf returns the job of a listed item, if one exists.
-func (s *Service) jobOf(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem) (sqlc.DownloadJob, bool) {
+// jobOf returns the job of a listed item, if one exists. An error means
+// the lookup failed, not that nothing tracks the item.
+func (s *Service) jobOf(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem) (sqlc.DownloadJob, bool, error) {
 	job, err := jobs.Find(ctx, s.store.ReadQueries(), cfg.ID, item.DownloadID, download.Generation(cfg.Kind, item))
-	if err != nil {
-		return sqlc.DownloadJob{}, false
+	if errors.Is(err, sql.ErrNoRows) {
+		return sqlc.DownloadJob{}, false, nil
 	}
-	return job, true
+	if err != nil {
+		return sqlc.DownloadJob{}, false, fmt.Errorf("find the job of download %s: %w", item.DownloadID, err)
+	}
+	return job, true, nil
 }
 
 // trackItem matches an item the client lists to its job, creating one with
