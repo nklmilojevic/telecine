@@ -18,26 +18,29 @@ import (
 // of a pair coming back. The adapters' methods are exempt; every other
 // such name must be listed below, with why it is not a lifecycle half.
 var (
-	shapeMedia = regexp.MustCompile(`Movie|TV|Series|Episode`)
-	shapeVerb  = regexp.MustCompile(`(?i)poll|track|import|finish|fail|remove|prove`)
+	shapeMedia = regexp.MustCompile(`^(?:movie|tv|series|episode)(?:[A-Z0-9_]|$)|Movie|TV|Series|Episode`)
+	shapeVerb  = regexp.MustCompile(`(?i)poll|track|import|complet|finish|fail|remove|prove`)
 )
 
 var shapeAllowed = map[string]string{
-	"RemoveTVQueueItem":                  "public API wrapper of removeQueueItem",
-	"WithOnMovieImported":                "service option: a hook after a movie import",
-	"WithOnEpisodesImported":             "service option: a hook after an episode import",
-	"triggerMovieImported":               "runs the movie import hook",
-	"triggerEpisodesImported":            "runs the episode import hook",
-	"buildTVImporter":                    "builds the TV importer",
-	"proveMovieImport":                   "the movie adapter's settle proof",
-	"emitTVImportEffects":                "the TV adapter's import effects",
-	"updateTVStateAfterImport":           "the TV adapter's decision state after an import",
-	"committedTVImport":                  "the TV adapter's import outcome",
-	"isBlockedTVImportErr":               "the TV adapter's block title",
-	"hasAlreadyImportedEpisodeFiles":     "the TV adapter's sidecar check",
-	"retryFailedTVTargets":               "the TV adapter's retry searches",
-	"validateTVImportFreeSpace":          "a TV-only import check",
-	"matchSourceVideoForImportedEpisode": "a TV-only sidecar check",
+	"RemoveTVQueueItem":                    "public API wrapper of removeQueueItem",
+	"WithOnMovieImported":                  "service option: a hook after a movie import",
+	"WithOnEpisodesImported":               "service option: a hook after an episode import",
+	"triggerMovieImported":                 "runs the movie import hook",
+	"triggerEpisodesImported":              "runs the episode import hook",
+	"buildTVImporter":                      "builds the TV importer",
+	"proveMovieImport":                     "the movie adapter's settle proof",
+	"emitTVImportEffects":                  "the TV adapter's import effects",
+	"updateTVStateAfterImport":             "the TV adapter's decision state after an import",
+	"committedTVImport":                    "the TV adapter's import outcome",
+	"isBlockedTVImportErr":                 "the TV adapter's block title",
+	"hasAlreadyImportedEpisodeFiles":       "the TV adapter's sidecar check",
+	"retryFailedTVTargets":                 "the TV adapter's retry searches",
+	"validateTVImportFreeSpace":            "a TV-only import check",
+	"matchSourceVideoForImportedEpisode":   "a TV-only sidecar check",
+	"checkCompletedMovieUpgrade":           "whether a movie file may be replaced, not the completion step",
+	"evaluateCompletedTVEpisodeUpgrade":    "whether an episode file may be replaced, not the completion step",
+	"validateCompletedTVUpgradeCandidates": "whether episode files may be replaced, not the completion step",
 }
 
 func TestSchedulerHasOneLifecycle(t *testing.T) {
@@ -84,10 +87,10 @@ func adapterMethod(fd *ast.FuncDecl) bool {
 	if fd.Recv == nil || len(fd.Recv.List) == 0 {
 		return false
 	}
-	star, ok := fd.Recv.List[0].Type.(*ast.StarExpr)
-	if !ok {
-		return false
+	recv := fd.Recv.List[0].Type
+	if star, ok := recv.(*ast.StarExpr); ok {
+		recv = star.X
 	}
-	id, ok := star.X.(*ast.Ident)
+	id, ok := recv.(*ast.Ident)
 	return ok && (id.Name == "movieAdapter" || id.Name == "tvAdapter")
 }
