@@ -24,7 +24,7 @@ func CheckRemovals(ctx context.Context, db *sql.DB, removals []ClientRemoval) ([
 	for _, r := range removals {
 		id := strings.ToUpper(strings.TrimSpace(r.DownloadID))
 		subject := fmt.Sprintf("client %d download %s", r.ClientID, id)
-		if r.Generation.IsZero() {
+		if r.Generation == "" {
 			out = append(out, Violation{I6AmbiguityKeeps, subject, "removed from the client although its generation is unknown"})
 			continue
 		}
@@ -40,21 +40,24 @@ func CheckRemovals(ctx context.Context, db *sql.DB, removals []ClientRemoval) ([
 			return nil, err
 		}
 		if !tv {
-			out = append(out, Violation{I3RemovalProof, subject, "removed from the client without a complete import of generation " + r.Generation.UTC().Format(time.RFC3339Nano)})
+			out = append(out, Violation{I3RemovalProof, subject, "removed from the client without a complete import of generation " + r.Generation})
 		}
 	}
 	sortViolations(out)
 	return out, nil
 }
 
-func sameGeneration(recorded string, gen time.Time) bool {
-	t, err := time.Parse(time.RFC3339Nano, recorded)
-	return err == nil && t.Equal(gen)
+// sameGeneration compares generations as the times they name, so a record
+// written with another RFC 3339 precision still matches.
+func sameGeneration(recorded, gen string) bool {
+	a, errA := time.Parse(time.RFC3339Nano, recorded)
+	b, errB := time.Parse(time.RFC3339Nano, gen)
+	return errA == nil && errB == nil && a.Equal(b)
 }
 
 // movieRemovalProven: a completion marker for this generation, a catalogued
 // file for its movie that is on disk, and no cleanup pending for the download.
-func movieRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID string, gen time.Time) (bool, error) {
+func movieRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID, gen string) (bool, error) {
 	var raw string
 	err := db.QueryRowContext(ctx, `SELECT payload_json FROM metadata_cache WHERE cache_key = ?`,
 		fmt.Sprintf("%s%d:%s", movieCompletePrefix, clientID, downloadID)).Scan(&raw)
@@ -89,7 +92,7 @@ func movieRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloa
 // which every planned video has a commit whose episode file is catalogued,
 // on disk and linked to every episode the plan recorded for that video, with
 // no cleanup pending for the download.
-func episodeRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID string, gen time.Time) (bool, error) {
+func episodeRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID, gen string) (bool, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, generation, plan_json, series_id FROM episode_import_attempts
 WHERE client_id = ? AND download_id = ? AND completed_at IS NOT NULL`, clientID, downloadID)
 	if err != nil {

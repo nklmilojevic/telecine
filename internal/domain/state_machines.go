@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -312,5 +313,275 @@ func (c *Command) Abort(now time.Time, reason string) error {
 	ts := now.UTC()
 	c.EndedAt = &ts
 	c.Message = reason
+	return nil
+}
+
+// DownloadJobState is the lifecycle state of one client item behind a
+// download ID: the row in download_jobs. TrackedDownloadState is derived
+// from it for the API.
+type DownloadJobState string
+
+const (
+	DownloadJobGrabbed           DownloadJobState = "grabbed"
+	DownloadJobDownloading       DownloadJobState = "downloading"
+	DownloadJobCompleted         DownloadJobState = "completed"
+	DownloadJobImporting         DownloadJobState = "importing"
+	DownloadJobImportBlocked     DownloadJobState = "import_blocked"
+	DownloadJobImported          DownloadJobState = "imported"
+	DownloadJobRemovalAuthorised DownloadJobState = "removal_authorised"
+	DownloadJobRemoved           DownloadJobState = "removed"
+	DownloadJobFailed            DownloadJobState = "failed"
+	DownloadJobIgnored           DownloadJobState = "ignored"
+	// DownloadJobGone is a job whose item the client no longer lists.
+	DownloadJobGone DownloadJobState = "gone"
+)
+
+// AllDownloadJobStates lists every DownloadJobState.
+func AllDownloadJobStates() []DownloadJobState {
+	return []DownloadJobState{
+		DownloadJobGrabbed, DownloadJobDownloading, DownloadJobCompleted, DownloadJobImporting,
+		DownloadJobImportBlocked, DownloadJobImported, DownloadJobRemovalAuthorised, DownloadJobRemoved,
+		DownloadJobFailed, DownloadJobIgnored, DownloadJobGone,
+	}
+}
+
+// Terminal reports whether no event moves a job out of s.
+func (s DownloadJobState) Terminal() bool {
+	return s == DownloadJobRemoved || s == DownloadJobIgnored || s == DownloadJobGone
+}
+
+// Wire is the TrackedDownloadState the queue shows for s, and whether the
+// queue shows a job in s at all.
+func (s DownloadJobState) Wire() (TrackedDownloadState, bool) {
+	switch s {
+	case DownloadJobGrabbed:
+		return TrackedDownloadStateQueued, true
+	case DownloadJobDownloading:
+		return TrackedDownloadStateDownloading, true
+	case DownloadJobCompleted:
+		return TrackedDownloadStateImportPending, true
+	case DownloadJobImporting:
+		return TrackedDownloadStateImporting, true
+	case DownloadJobImportBlocked:
+		return TrackedDownloadStateImportBlocked, true
+	case DownloadJobImported, DownloadJobRemovalAuthorised:
+		return TrackedDownloadStateImported, true
+	case DownloadJobFailed:
+		return TrackedDownloadStateFailed, true
+	case DownloadJobIgnored:
+		return TrackedDownloadStateIgnored, true
+	default:
+		return "", false
+	}
+}
+
+// DownloadJobEvent is what moves a download job from one state to another.
+type DownloadJobEvent string
+
+const (
+	// DownloadJobListed: the client lists the item, queued or downloading.
+	DownloadJobListed DownloadJobEvent = "listed"
+	// DownloadJobClientCompleted: the client reports the item complete.
+	DownloadJobClientCompleted DownloadJobEvent = "client_completed"
+	// DownloadJobImportStarted: an import recorded its plan.
+	DownloadJobImportStarted DownloadJobEvent = "import_started"
+	// DownloadJobImportCommitted: the commit that left every planned source
+	// with a committed file. It runs in that file journal commit.
+	DownloadJobImportCommitted DownloadJobEvent = "import_committed"
+	// DownloadJobImportFailed: an import could not start or finish.
+	DownloadJobImportFailed DownloadJobEvent = "import_failed"
+	// DownloadJobClientResumed: the client went back to downloading.
+	DownloadJobClientResumed DownloadJobEvent = "client_resumed"
+	// DownloadJobAuthorise: the import is proven for the item the client
+	// reports now, and the client may remove it.
+	DownloadJobAuthorise DownloadJobEvent = "authorise"
+	// DownloadJobClientRemoved: the client removed the item.
+	DownloadJobClientRemoved DownloadJobEvent = "client_removed"
+	// DownloadJobProofLost: re-proving an authorised import failed.
+	DownloadJobProofLost DownloadJobEvent = "proof_lost"
+	// DownloadJobClientFailed: the client reports the download failed.
+	DownloadJobClientFailed DownloadJobEvent = "client_failed"
+	// DownloadJobFailedCleanup: a failed download nothing imported from may
+	// be removed.
+	DownloadJobFailedCleanup DownloadJobEvent = "failed_cleanup"
+	// DownloadJobUserRemove: the user asked to remove the item from its client.
+	DownloadJobUserRemove DownloadJobEvent = "user_remove"
+	// DownloadJobIgnore: the user removed the job from the queue only.
+	DownloadJobIgnore DownloadJobEvent = "ignore"
+	// DownloadJobVanish: the client no longer lists the job's item.
+	DownloadJobVanish DownloadJobEvent = "vanish"
+)
+
+// AllDownloadJobEvents lists every DownloadJobEvent.
+func AllDownloadJobEvents() []DownloadJobEvent {
+	return []DownloadJobEvent{
+		DownloadJobListed, DownloadJobClientCompleted, DownloadJobImportStarted, DownloadJobImportCommitted,
+		DownloadJobImportFailed, DownloadJobClientResumed, DownloadJobAuthorise, DownloadJobClientRemoved,
+		DownloadJobProofLost, DownloadJobClientFailed, DownloadJobFailedCleanup, DownloadJobUserRemove,
+		DownloadJobIgnore, DownloadJobVanish,
+	}
+}
+
+// DownloadJobRemoval is who authorised removing a job's item from its client.
+type DownloadJobRemoval string
+
+const (
+	// DownloadJobRemovalImport: a proven import of the current generation.
+	DownloadJobRemovalImport DownloadJobRemoval = "import"
+	// DownloadJobRemovalUser: the user asked.
+	DownloadJobRemovalUser DownloadJobRemoval = "user"
+	// DownloadJobRemovalFailed: a failed download nothing was imported from.
+	DownloadJobRemovalFailed DownloadJobRemoval = "failed"
+)
+
+// DownloadJobOrigin is how a job came to exist.
+type DownloadJobOrigin string
+
+const (
+	DownloadJobOriginGrab     DownloadJobOrigin = "grab"
+	DownloadJobOriginExternal DownloadJobOrigin = "external"
+	DownloadJobOriginManual   DownloadJobOrigin = "manual"
+)
+
+// ErrGenerationChanged is returned when an event observed an item of
+// another generation than the one the job is bound to: the client reuses
+// the download ID for something else.
+var ErrGenerationChanged = errors.New("the client reports another generation of this download")
+
+// DownloadJobFacts are the parts of a download job its transitions decide on.
+// Generation "" is unknown.
+type DownloadJobFacts struct {
+	State      DownloadJobState
+	Generation string
+	Removal    DownloadJobRemoval
+}
+
+var (
+	beforeImport = []DownloadJobState{
+		DownloadJobGrabbed, DownloadJobDownloading, DownloadJobCompleted, DownloadJobImporting, DownloadJobImportBlocked,
+	}
+	// removable are the states the user may remove or ignore a job in.
+	removable = append(slices.Clone(beforeImport), DownloadJobImported, DownloadJobFailed)
+)
+
+// downloadJobTransitions is the machine: for each event, the state it moves
+// each state it is legal in to. Guards on the generation and the removal
+// authority are in Next.
+var downloadJobTransitions = map[DownloadJobEvent]map[DownloadJobState]DownloadJobState{
+	DownloadJobListed:          {DownloadJobGrabbed: DownloadJobDownloading},
+	DownloadJobClientCompleted: {DownloadJobGrabbed: DownloadJobCompleted, DownloadJobDownloading: DownloadJobCompleted},
+	DownloadJobImportStarted:   {DownloadJobCompleted: DownloadJobImporting, DownloadJobImportBlocked: DownloadJobImporting},
+	DownloadJobImportCommitted: {DownloadJobImporting: DownloadJobImported},
+	DownloadJobImportFailed:    {DownloadJobCompleted: DownloadJobImportBlocked, DownloadJobImporting: DownloadJobImportBlocked},
+	DownloadJobClientResumed:   {DownloadJobImportBlocked: DownloadJobDownloading},
+	DownloadJobAuthorise:       {DownloadJobImported: DownloadJobRemovalAuthorised},
+	DownloadJobClientRemoved:   {DownloadJobRemovalAuthorised: DownloadJobRemoved},
+	DownloadJobProofLost:       {DownloadJobRemovalAuthorised: DownloadJobImported},
+	DownloadJobClientFailed: {
+		DownloadJobGrabbed: DownloadJobFailed, DownloadJobDownloading: DownloadJobFailed,
+		DownloadJobCompleted: DownloadJobFailed, DownloadJobImportBlocked: DownloadJobFailed,
+	},
+	DownloadJobFailedCleanup: {DownloadJobFailed: DownloadJobRemovalAuthorised},
+	DownloadJobUserRemove:    allTo(removable, DownloadJobRemovalAuthorised),
+	DownloadJobIgnore:        allTo(removable, DownloadJobIgnored),
+	DownloadJobVanish: func() map[DownloadJobState]DownloadJobState {
+		m := allTo(removable, DownloadJobGone)
+		// The item went while its removal was authorised: the removal
+		// happened before a crash.
+		m[DownloadJobRemovalAuthorised] = DownloadJobRemoved
+		return m
+	}(),
+}
+
+func allTo(from []DownloadJobState, to DownloadJobState) map[DownloadJobState]DownloadJobState {
+	m := make(map[DownloadJobState]DownloadJobState, len(from))
+	for _, s := range from {
+		m[s] = to
+	}
+	return m
+}
+
+// Next applies ev to the job, as the client reported the item with the
+// observed generation ("" when it reports none). It is the only definition
+// of the download job lifecycle: internal/jobs persists what it returns.
+//
+// The generation is bound by listed and client_completed while the job's
+// is unknown, and by client_failed from grabbed or downloading, and never
+// changed. An event for an item of another
+// generation is ErrGenerationChanged, except vanish and ignore, which are
+// about the job whatever the client lists now. Removal on the import's
+// authority is legal only from imported, for a known generation the client
+// reports now (I3, I6); a failed download's cleanup needs a known
+// generation too.
+func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJobFacts, error) {
+	to, ok := downloadJobTransitions[ev][j.State]
+	if !ok {
+		return j, fmt.Errorf("%w: download job %s on %s", ErrInvalidStateTransition, j.State, ev)
+	}
+	next := DownloadJobFacts{State: to, Generation: j.Generation, Removal: j.Removal}
+	switch ev {
+	case DownloadJobVanish, DownloadJobIgnore:
+	default:
+		if j.Generation != "" && observed != "" && observed != j.Generation {
+			return j, fmt.Errorf("%w: bound to %s, the client reports %s", ErrGenerationChanged, j.Generation, observed)
+		}
+	}
+	switch ev {
+	case DownloadJobListed, DownloadJobClientCompleted:
+		if j.Generation == "" {
+			next.Generation = observed
+		}
+	case DownloadJobClientFailed:
+		// A grab that failed before a poll saw it downloading has its
+		// generation only now. On the import path it was bound when the
+		// item completed, or is unknown for good.
+		if j.Generation == "" && (j.State == DownloadJobGrabbed || j.State == DownloadJobDownloading) {
+			next.Generation = observed
+		}
+	case DownloadJobAuthorise, DownloadJobFailedCleanup:
+		if j.Generation == "" {
+			return j, fmt.Errorf("%w: download job of unknown generation on %s", ErrInvalidStateTransition, ev)
+		}
+		if observed != j.Generation {
+			return j, fmt.Errorf("%w: bound to %s, the client reports %q", ErrGenerationChanged, j.Generation, observed)
+		}
+		next.Removal = DownloadJobRemovalImport
+		if ev == DownloadJobFailedCleanup {
+			next.Removal = DownloadJobRemovalFailed
+		}
+	case DownloadJobClientRemoved:
+		// The removal of a bound job's item is recorded only for that
+		// generation; a report of none is not a match.
+		if j.Generation != "" && observed != j.Generation {
+			return j, fmt.Errorf("%w: bound to %s, the client removed %q", ErrGenerationChanged, j.Generation, observed)
+		}
+	case DownloadJobUserRemove:
+		next.Removal = DownloadJobRemovalUser
+	case DownloadJobProofLost:
+		if j.Removal != DownloadJobRemovalImport {
+			return j, fmt.Errorf("%w: a %s removal is not proof that can be lost", ErrInvalidStateTransition, j.Removal)
+		}
+		next.Removal = ""
+	}
+	return next, nil
+}
+
+// ValidDownloadJobStart reports whether a job of origin may start in state
+// with generation. A grab starts before the client names its item; an
+// external job is the client's item as first seen; a manual import of a
+// client item nothing tracked has no known generation.
+func ValidDownloadJobStart(origin DownloadJobOrigin, state DownloadJobState, generation string) error {
+	ok := false
+	switch origin {
+	case DownloadJobOriginGrab:
+		ok = state == DownloadJobGrabbed && generation == ""
+	case DownloadJobOriginExternal:
+		ok = state == DownloadJobDownloading || state == DownloadJobCompleted || state == DownloadJobFailed
+	case DownloadJobOriginManual:
+		ok = state == DownloadJobCompleted && generation == ""
+	}
+	if !ok {
+		return fmt.Errorf("%w: a %q download job cannot start in %s with generation %q", ErrInvalidStateTransition, origin, state, generation)
+	}
 	return nil
 }

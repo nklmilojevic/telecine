@@ -1,0 +1,37 @@
+-- name: CreateDownloadJob :one
+INSERT INTO download_jobs (
+    client_id, download_id, generation, origin, media_type, movie_id, series_id,
+    episode_ids, season_number, release_title, protocol, indexer, quality_json,
+    size, output_path, grab_json, state, added_at, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING *;
+
+-- name: GetDownloadJob :one
+SELECT * FROM download_jobs WHERE id = ?;
+
+-- name: ListLiveDownloadJobs :many
+SELECT * FROM download_jobs
+WHERE state NOT IN ('removed', 'ignored', 'gone')
+ORDER BY added_at, id;
+
+-- name: TransitionDownloadJob :execrows
+-- The only statement that changes a job's state. It writes what
+-- domain.DownloadJobFacts.Next decided, if the job is still as it was read.
+UPDATE download_jobs
+SET state = sqlc.arg(to_state), generation = sqlc.arg(to_generation), removal = sqlc.arg(to_removal),
+    updated_at = sqlc.arg(updated_at),
+    imported_at = COALESCE(imported_at, sqlc.narg(imported_at)),
+    removed_at = COALESCE(sqlc.narg(removed_at), removed_at)
+WHERE id = sqlc.arg(id) AND state = sqlc.arg(from_state)
+  AND generation = sqlc.arg(from_generation) AND removal = sqlc.arg(from_removal);
+
+-- name: DownloadHasFileOps :one
+-- Whether any generation of a client download had a file operation: an
+-- import read its files.
+SELECT EXISTS (
+    SELECT 1 FROM file_ops f JOIN download_jobs j ON j.id = f.job_id
+    WHERE j.client_id = ? AND j.download_id = ?
+);
+
+-- name: DownloadJobHasFileOps :one
+SELECT EXISTS (SELECT 1 FROM file_ops WHERE job_id = ?);

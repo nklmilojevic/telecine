@@ -37,31 +37,26 @@ func downloadCompletionCacheKey(prefix string, clientID int64, downloadID string
 }
 
 type downloadCompletionKey struct {
-	clientID      int64
-	downloadID    string
-	mediaType     domain.MediaType
-	mediaID       int64
-	itemTimestamp time.Time
+	clientID   int64
+	downloadID string
+	mediaType  domain.MediaType
+	mediaID    int64
+	// generation is download.Generation of the item; "" when unknown.
+	generation string
 }
 
 func completionKeyForItem(cfg domain.DownloadClientConfig, item download.DownloadItem, mediaType domain.MediaType, mediaID int64) downloadCompletionKey {
-	return downloadCompletionKey{cfg.ID, item.DownloadID, mediaType, mediaID, downloadItemTimestamp(cfg.Kind, item)}
+	return downloadCompletionKey{cfg.ID, item.DownloadID, mediaType, mediaID, download.Generation(cfg.Kind, item)}
 }
 
-func downloadItemTimestamp(kind domain.DownloadClientKind, item download.DownloadItem) time.Time {
-	if item.AddedAt == nil || item.AddedAt.IsZero() {
-		return time.Time{}
+// generationTime is the time a known generation names: every client kind
+// with a generation names its item by when it was added or completed.
+func generationTime(generation string) (time.Time, bool) {
+	if generation == "" {
+		return time.Time{}, false
 	}
-	switch kind {
-	case domain.DownloadClientKindQBittorrent, domain.DownloadClientKindTransmission:
-		return item.AddedAt.UTC()
-	case domain.DownloadClientKindSABnzbd, domain.DownloadClientKindNZBGet:
-		// These clients expose a terminal history timestamp, not a queue creation time.
-		if item.Status == download.ItemStatusCompleted {
-			return item.AddedAt.UTC()
-		}
-	}
-	return time.Time{}
+	t, err := time.Parse(time.RFC3339Nano, generation)
+	return t, err == nil
 }
 
 type downloadCompletionState uint8
@@ -90,7 +85,7 @@ func (k downloadCompletionKey) valid() bool {
 }
 
 func (k downloadCompletionKey) episodeDownload(clientTitle string) importer.EpisodeDownloadKey {
-	return importer.EpisodeDownloadKey{ClientID: k.clientID, DownloadID: k.downloadID, Generation: k.itemTimestamp, SeriesID: k.mediaID, ClientTitle: clientTitle}
+	return importer.EpisodeDownloadKey{ClientID: k.clientID, DownloadID: k.downloadID, Generation: k.generation, SeriesID: k.mediaID, ClientTitle: clientTitle}
 }
 
 // currentGrabHistory drops grabs that belong to an earlier client generation
@@ -98,7 +93,7 @@ func (k downloadCompletionKey) episodeDownload(clientTitle string) importer.Epis
 // after its own grab, so any grab older than that attempt is not approval for
 // the item the client reports now.
 func (s *Service) currentGrabHistory(ctx context.Context, key downloadCompletionKey, history []historyRecord) ([]historyRecord, error) {
-	if key.mediaType != domain.MediaTypeSeries || key.itemTimestamp.IsZero() {
+	if key.mediaType != domain.MediaTypeSeries || key.generation == "" {
 		return history, nil
 	}
 	rows, err := s.store.ReadQueries().ListEpisodeImportAttemptsForDownload(ctx, sqlc.ListEpisodeImportAttemptsForDownloadParams{
@@ -107,7 +102,7 @@ func (s *Service) currentGrabHistory(ctx context.Context, key downloadCompletion
 	if err != nil {
 		return nil, fmt.Errorf("list import attempts for %q: %w", key.downloadID, err)
 	}
-	current := key.itemTimestamp.UTC().Format(time.RFC3339Nano)
+	current := key.generation
 	var staleBefore time.Time
 	for _, row := range rows {
 		if row.Generation == current {
@@ -157,7 +152,8 @@ func (k downloadCompletionKey) matchesImport(hr historyRecord) bool {
 
 func (k downloadCompletionKey) matchesCurrentImport(hr historyRecord) bool {
 	cid, owned := historyRecordClientID(hr)
-	return owned && cid == k.clientID && !k.itemTimestamp.IsZero() && hr.Date.After(k.itemTimestamp) && k.matchesImport(hr)
+	generated, known := generationTime(k.generation)
+	return owned && cid == k.clientID && known && hr.Date.After(generated) && k.matchesImport(hr)
 }
 
 func (k downloadCompletionKey) matchesHistoryMedia(hr historyRecord) bool {
@@ -202,12 +198,12 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		if marker.ClientID != key.clientID || !strings.EqualFold(strings.TrimSpace(marker.DownloadID), strings.TrimSpace(key.downloadID)) {
 			return downloadNeedsRecovery, fmt.Errorf("mismatched %s download completion marker %q", kind, key.downloadID)
 		}
-		if mediaID == key.mediaID && marker.ItemTimestamp != "" && !key.itemTimestamp.IsZero() {
+		if generated, known := generationTime(key.generation); mediaID == key.mediaID && marker.ItemTimestamp != "" && known {
 			recorded, err := time.Parse(time.RFC3339Nano, marker.ItemTimestamp)
 			if err != nil {
 				return downloadNeedsRecovery, fmt.Errorf("decode %s download completion marker %q item timestamp: %w", kind, key.downloadID, err)
 			}
-			markerMatches = recorded.Equal(key.itemTimestamp)
+			markerMatches = recorded.Equal(generated)
 		}
 	case !noMarker:
 		return downloadNeedsRecovery, fmt.Errorf("read %s download completion marker %q: %w", kind, key.downloadID, err)
@@ -378,9 +374,7 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 	marker := downloadCompletionMarker{
 		ClientID: key.clientID, DownloadID: strings.ToUpper(strings.TrimSpace(key.downloadID)), CompletedAt: timestamp,
 	}
-	if !key.itemTimestamp.IsZero() {
-		marker.ItemTimestamp = key.itemTimestamp.Format(time.RFC3339Nano)
-	}
+	marker.ItemTimestamp = key.generation
 	if key.mediaType == domain.MediaTypeMovie {
 		marker.MovieID = key.mediaID
 	} else {
@@ -411,7 +405,7 @@ func sameLiveItem(ctx context.Context, client download.Client, cfg domain.Downlo
 			continue
 		}
 		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||
-			!downloadItemTimestamp(cfg.Kind, live).Equal(downloadItemTimestamp(cfg.Kind, proven)) ||
+			download.Generation(cfg.Kind, live) != download.Generation(cfg.Kind, proven) ||
 			live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
 			return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
 		}
@@ -427,7 +421,7 @@ func sameLiveItem(ctx context.Context, client download.Client, cfg domain.Downlo
 func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem, removeProven func(ctx context.Context, remove func(context.Context) error) error) error {
 	if d.state != downloadComplete || d.key.clientID != cfg.ID ||
 		!strings.EqualFold(strings.TrimSpace(d.key.downloadID), strings.TrimSpace(item.DownloadID)) ||
-		!d.key.itemTimestamp.Equal(downloadItemTimestamp(cfg.Kind, item)) ||
+		d.key.generation != download.Generation(cfg.Kind, item) ||
 		!cfg.RemoveCompletedDownloads || item.Status != download.ItemStatusCompleted || !item.CanBeRemoved {
 		return nil
 	}

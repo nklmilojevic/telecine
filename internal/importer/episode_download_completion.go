@@ -31,19 +31,19 @@ var (
 type EpisodeDownloadKey struct {
 	ClientID    int64
 	DownloadID  string
-	Generation  time.Time // Zero when the client gave no stable generation.
+	Generation  string // download.Generation; "" when the client gave none.
 	SeriesID    int64
 	ClientTitle string // The title the client currently reports.
 }
 
 func (k EpisodeDownloadKey) attemptParams() (sqlc.GetEpisodeImportAttemptParams, bool) {
 	downloadID := strings.ToUpper(strings.TrimSpace(k.DownloadID))
-	if k.ClientID <= 0 || downloadID == "" || k.Generation.IsZero() || k.SeriesID <= 0 {
+	if k.ClientID <= 0 || downloadID == "" || k.Generation == "" || k.SeriesID <= 0 {
 		return sqlc.GetEpisodeImportAttemptParams{}, false
 	}
 	return sqlc.GetEpisodeImportAttemptParams{
 		ClientID: k.ClientID, DownloadID: downloadID,
-		Generation: k.Generation.UTC().Format(time.RFC3339Nano), SeriesID: k.SeriesID,
+		Generation: k.Generation, SeriesID: k.SeriesID,
 	}, true
 }
 

@@ -40,6 +40,7 @@ var snapshotQueries = map[string]string{
 WHERE key LIKE 'importer:pending_cleanup:%' OR key LIKE 'pending_movie_move:%'
 ORDER BY key`,
 	"history":                 `SELECT * FROM history ORDER BY id`,
+	"download_jobs":           `SELECT * FROM download_jobs ORDER BY id`,
 	"episode_import_attempts": `SELECT * FROM episode_import_attempts ORDER BY id`,
 	"episode_import_commits":  `SELECT * FROM episode_import_commits ORDER BY attempt_id, source_path`,
 	"metadata_cache": `SELECT cache_key, payload_json FROM metadata_cache

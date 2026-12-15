@@ -1044,7 +1044,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		DownloadID:         "tv-pack-partial-1",
 		Mode:               importer.TransferModeCopy,
 		DownloadClientID:   1,
-		DownloadGeneration: oldTime,
+		DownloadGeneration: oldTime.UTC().Format(time.RFC3339Nano),
 		GrabbedEpisodeIDs:  []int64{env.episodes[0].ID, env.episodes[1].ID, env.episodes[2].ID},
 		SceneName:          "Severance.S01.1080p.WEB-DL-GRP",
 		ClientTitle:        "Severance.S01.1080p.WEB-DL-GRP",
@@ -1121,7 +1121,7 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	if left, err := filepath.Glob(filepath.Join(mustEvalPath(t, env.series.Path), "Season 01", "*S01E03*")); err != nil || len(left) != 0 {
 		t.Fatalf("the failed episode's placed file was not rolled back: %v %v", left, err)
 	}
-	download := importer.EpisodeDownloadKey{ClientID: req.DownloadClientID, DownloadID: req.DownloadID, Generation: oldTime, SeriesID: env.series.ID, ClientTitle: req.ClientTitle}
+	download := importer.EpisodeDownloadKey{ClientID: req.DownloadClientID, DownloadID: req.DownloadID, Generation: req.DownloadGeneration, SeriesID: env.series.ID, ClientTitle: req.ClientTitle}
 	assertCompleted := func(key importer.EpisodeDownloadKey, want bool) {
 		t.Helper()
 		if got, err := importer.EpisodeDownloadCompleted(ctx, env.store, key); err != nil || got != want {
@@ -1235,9 +1235,9 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	// Only this generation's receipts prove completion; a reused download ID
 	// or a client without a stable generation has no proof.
 	reused := download
-	reused.Generation = oldTime.Add(time.Hour)
+	reused.Generation = oldTime.Add(time.Hour).UTC().Format(time.RFC3339Nano)
 	ambiguous := download
-	ambiguous.Generation = time.Time{}
+	ambiguous.Generation = ""
 	renamed := download
 	renamed.ClientTitle = "Severance.S01E01.1080p.WEB-DL-GRP"
 	for _, key := range []importer.EpisodeDownloadKey{reused, ambiguous, renamed} {

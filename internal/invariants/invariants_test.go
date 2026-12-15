@@ -314,12 +314,13 @@ func TestARootThatIsADirectorySymlinkIsScanned(t *testing.T) {
 
 func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 	l := newLibrary(t)
-	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	genTime := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	gen := genTime.Format(time.RFC3339Nano)
 	movie := l.write("Arrival (2016)/Arrival.mkv", "movie")
 	l.movieFile(movie, 5)
 	marker := func(key string, clientID int64, downloadID string) {
 		l.insert(`INSERT INTO metadata_cache (cache_key, payload_json, fetched_at, expires_at) VALUES (?, ?, '', '')`, key,
-			fmt.Sprintf(`{"clientId":%d,"movieId":%d,"downloadId":%q,"itemTimestamp":%q}`, clientID, l.movieID, downloadID, gen.Format(time.RFC3339)))
+			fmt.Sprintf(`{"clientId":%d,"movieId":%d,"downloadId":%q,"itemTimestamp":%q}`, clientID, l.movieID, downloadID, genTime.Format(time.RFC3339)))
 	}
 	marker("movie:download_import_complete:7:MOVIE", 7, "movie")
 	marker("movie:download_import_complete:7:FORGED", 8, "FORGED")
@@ -343,7 +344,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := l.insert(`INSERT INTO episode_import_attempts (client_id, download_id, generation, series_id, plan_json, created_at, completed_at) VALUES (7, ?, ?, ?, ?, '', '')`,
-			downloadID, gen.Format(time.RFC3339Nano), l.series, string(raw))
+			downloadID, gen, l.series, string(raw))
 		for src, fileID := range commits {
 			l.insert(`INSERT INTO episode_import_commits (attempt_id, source_path, episode_file_id, video_json) VALUES (?, ?, ?, '{}')`, id, src, fileID)
 		}
@@ -374,7 +375,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 	}
 	requireViolations(t, l, check(
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "movie", Generation: gen},
-		invariants.ClientRemoval{ClientID: 7, DownloadID: "MOVIE", Generation: gen.Add(time.Hour)},
+		invariants.ClientRemoval{ClientID: 7, DownloadID: "MOVIE", Generation: genTime.Add(time.Hour).Format(time.RFC3339Nano)},
 		invariants.ClientRemoval{ClientID: 8, DownloadID: "MOVIE", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "PACK", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "GONE", Generation: gen},
@@ -440,6 +441,28 @@ func TestSnapshotDiffReportsAnyChangeAsNonIdempotentRecovery(t *testing.T) {
 	}
 	if len(got) != 3 || got[0] != "I5 Arrival (2016)/Arrival.mkv" || got[1] != "I5 Arrival (2016)/same-size.mkv" || !strings.HasPrefix(got[2], "I5 settings ") {
 		t.Fatalf("diff = %v, want the removed file, the same-size rewrite and the new setting", got)
+	}
+}
+
+// A recovery that changes a download job is not idempotent either: job
+// state is lifecycle state, like the catalog.
+func TestSnapshotsCoverDownloadJobs(t *testing.T) {
+	l := newLibrary(t)
+	ctx := context.Background()
+	id := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, state, added_at, created_at, updated_at)
+		VALUES (7, 'MOVIE', 'g', 'grab', 'movie', 'importing', '', '', '')`)
+	before, err := invariants.TakeSnapshot(ctx, l.st.ReaderDB(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.insert(`UPDATE download_jobs SET state = 'import_blocked' WHERE id = ?`, id)
+	after, err := invariants.TakeSnapshot(ctx, l.st.ReaderDB(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vs := invariants.Diff(before, after)
+	if len(vs) != 1 || vs[0].Invariant != invariants.I5RecoveryIdempotent || !strings.HasPrefix(vs[0].Subject, "download_jobs ") {
+		t.Fatalf("diff = %v, want the changed download job", vs)
 	}
 }
 
