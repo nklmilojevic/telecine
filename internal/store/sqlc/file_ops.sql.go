@@ -209,6 +209,55 @@ func (q *Queries) ListCommittedFileOpsForMedia(ctx context.Context, arg ListComm
 	return items, nil
 }
 
+const listCommittedPlacesForJob = `-- name: ListCommittedPlacesForJob :many
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')
+ORDER BY id
+`
+
+func (q *Queries) ListCommittedPlacesForJob(ctx context.Context, jobID sql.NullInt64) ([]FileOp, error) {
+	rows, err := q.db.QueryContext(ctx, listCommittedPlacesForJob, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileOp{}
+	for rows.Next() {
+		var i FileOp
+		if err := rows.Scan(
+			&i.ID,
+			&i.GroupID,
+			&i.Seq,
+			&i.JobID,
+			&i.MediaType,
+			&i.MediaID,
+			&i.Kind,
+			&i.PlaceMode,
+			&i.Src,
+			&i.Dst,
+			&i.HoldPath,
+			&i.RecycleTo,
+			&i.RecycleIdentity,
+			&i.Roots,
+			&i.SrcIdentity,
+			&i.DstIdentity,
+			&i.Status,
+			&i.CreatedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listFileOpLeftovers = `-- name: ListFileOpLeftovers :many
 SELECT group_id, path, identity FROM file_op_leftovers WHERE group_id = ? ORDER BY path
 `

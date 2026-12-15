@@ -102,17 +102,18 @@ func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *test
 		}
 		dlClient.cfg.RemoveCompletedDownloads = on
 	}
-	key := importer.EpisodeDownloadKey{ClientID: client.ID, DownloadID: "TV-LONG", Generation: addedAt.UTC().Format(time.RFC3339Nano), SeriesID: series.ID, ClientTitle: title}
 	aside := filepath.Join(tmp, "aside.en.srt")
 
-	// Taken out, the import is recorded complete while removal is off.
+	// The episode is in the library, so its job is imported whatever the
+	// subtitle does; only the removal waits for it.
 	setRemoval(false)
 	if err := os.Rename(subtitle, aside); err != nil {
 		t.Fatal(err)
 	}
 	poll()
-	if done, err := importer.EpisodeDownloadCompleted(ctx, st, key); err != nil || !done {
-		t.Fatalf("completion once the subtitle is out = %v, %v", done, err)
+	var state string
+	if err := st.ReaderDB().QueryRowContext(ctx, `SELECT state FROM download_jobs WHERE download_id = 'TV-LONG'`).Scan(&state); err != nil || state != "imported" {
+		t.Fatalf("job once the subtitle is out = %q, %v; want imported", state, err)
 	}
 
 	// Put back, the removal-time proof still keeps the download.

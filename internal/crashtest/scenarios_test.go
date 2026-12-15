@@ -1185,6 +1185,96 @@ func scenarios() []Scenario {
 			Keepers: concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
 		},
 		{
+			// The client reuses a TV job's id for new content while Telecine
+			// is down. After the restart the new content is imported as a job
+			// of its own; a removal is only ever of a generation proven.
+			Name: "tv/download-id-reuse-while-down", RemovesDownload: true, Resume: true,
+			RequiredSteps: []string{"client-remove " + severance1080.id},
+			Seed: func(ctx context.Context, w *World) error {
+				if err := w.UseUsenetClient(ctx); err != nil {
+					return err
+				}
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			WhileDown: func(_ context.Context, w *World) error {
+				w.Now = w.Now.Add(generationGap)
+				return severanceReused.offer(w, "tv", true)
+			},
+			Verify:  imported(severanceReused),
+			Keepers: concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
+		},
+		{
+			// As movie/download-id-reuse-after-authorise, for an episode: the
+			// client replaces the item Telecine authorised removing.
+			Name: "tv/download-id-reuse-after-authorise", RemovesDownload: true, Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if err := w.UseUsenetClient(ctx); err != nil {
+					return err
+				}
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				if err := severanceReused.write(w); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			WhileDown: swapWhenAuthorised(severance1080, severanceReused, "tv"),
+			Verify:    importedOrSwapped(severance1080, severanceReused),
+			Keepers:   concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
+		},
+		{
+			// A client that names no generation: the episode is imported and
+			// the download kept, whatever the poll does after a restart (I6).
+			Name: "tv/unknown-generation-kept", Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				w.Client.HideGeneration(true)
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			Verify:  all(imported(severance1080), keptInClient(severance1080)),
+			Keepers: severance1080.keepers(),
+		},
+		{
+			// A season pack whose third video matches no episode Telecine
+			// knows: the two it can take are imported, one group each, and the
+			// download with the third stays in the client at every abort point.
+			Name: "tv/season-pack-partial-kept", Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Andor", 389676, 2, andorPack); err != nil {
+					return err
+				}
+				return andorPack.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+				_, err := svc.RefreshMonitoredDownloads(ctx)
+				return err
+			},
+			Verify:  all(importedEpisodes(andorPack, "S01E01", "S01E02"), keptInClient(andorPack)),
+			Keepers: andorPack.keepers(),
+		},
+		{
+			// After a restart, the TV queue is what it was before it, without
+			// the live progress only the client can report.
+			Name: "tv/restart-mid-download",
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return offerDownloading(w, severance1080, "tv")
+			},
+			Run:    pollAndSnapshotQueue,
+			Verify: sameQueueAfterRestart,
+		},
+		{
 			Name: "tv/rename", RequiredSteps: []string{"misnamed.en.srt -> "},
 			Seed: func(ctx context.Context, w *World) error {
 				_, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080)

@@ -334,7 +334,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 
 	// episode catalogs a file for content and links it to the given episode
 	// numbers; it returns the file id and the episode ids.
-	episode := func(rel, content string, numbers ...int) (int64, []int64) {
+	episode := func(rel, content string, numbers ...int) (int64, []int64, string) {
 		p := l.write(rel, content)
 		fileID := l.episodeFile(p, int64(len(content)))
 		var ids []int64
@@ -342,34 +342,46 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 			ids = append(ids, l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, ?, 1, ?, '', '', ?)`,
 				l.series, n, n, fileID))
 		}
-		return fileID, ids
+		return fileID, ids, p
 	}
-	attempt := func(downloadID string, plan map[string][]int64, commits map[string]int64) {
-		raw, err := json.Marshal(map[string]any{"videos": plan})
+	// tvJob records an episode download job authorised for removal on its
+	// import: its plan, the videos it placed (source to library path) and
+	// the ones it recorded by receipt (source to episode file).
+	tvJob := func(downloadID string, plan map[string][]int64, placed map[string]string, receipts map[string]int64) {
+		var targets []int64
+		for _, eps := range plan {
+			targets = append(targets, eps...)
+		}
+		byReceipt := make(map[string]any, len(receipts))
+		for src, fileID := range receipts {
+			byReceipt[src] = map[string]any{"episodeFileId": fileID, "episodeIds": plan[src]}
+		}
+		raw, err := json.Marshal(map[string]any{"episodeIds": targets, "videos": plan, "receipts": byReceipt})
 		if err != nil {
 			t.Fatal(err)
 		}
-		id := l.insert(`INSERT INTO episode_import_attempts (client_id, download_id, generation, series_id, plan_json, created_at, completed_at) VALUES (7, ?, ?, ?, ?, '', '')`,
-			downloadID, gen, l.series, string(raw))
-		for src, fileID := range commits {
-			l.insert(`INSERT INTO episode_import_commits (attempt_id, source_path, episode_file_id, video_json) VALUES (?, ?, ?, '{}')`, id, src, fileID)
+		id := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+			VALUES (7, ?, ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, downloadID, gen, l.series, string(raw))
+		for src, dst := range placed {
+			l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, status, created_at)
+				VALUES (?, 1, ?, 'series', ?, 'place', ?, ?, 'applied', '')`, "g-"+downloadID, id, l.series, src, dst)
 		}
 	}
-	packFile, packEps := episode("Andor/Season 01/E01.mkv", "episode", 1)
-	attempt("PACK", map[string][]int64{"/dl/pack/e1.mkv": packEps}, map[string]int64{"/dl/pack/e1.mkv": packFile})
-	goneFile, goneEps := episode("Andor/Season 01/E02.mkv", "episode two", 2)
+	_, packEps, packPath := episode("Andor/Season 01/E01.mkv", "episode", 1)
+	tvJob("PACK", map[string][]int64{"/dl/pack/e1.mkv": packEps}, map[string]string{"/dl/pack/e1.mkv": packPath}, nil)
+	goneFile, goneEps, _ := episode("Andor/Season 01/E02.mkv", "episode two", 2)
 	if err := os.Remove(filepath.Join(l.root, "Andor/Season 01/E02.mkv")); err != nil {
 		t.Fatal(err)
 	}
-	attempt("GONE", map[string][]int64{"/dl/gone/e2.mkv": goneEps}, map[string]int64{"/dl/gone/e2.mkv": goneFile})
-	attempt("PARTIAL", map[string][]int64{"/dl/partial/a.mkv": packEps, "/dl/partial/b.mkv": goneEps}, nil)
-	cleaningFile, cleaningEps := episode("Andor/Season 01/E03.mkv", "episode three", 3)
-	attempt("CLEANING", map[string][]int64{"/dl/cleaning/e3.mkv": cleaningEps}, map[string]int64{"/dl/cleaning/e3.mkv": cleaningFile})
+	tvJob("GONE", map[string][]int64{"/dl/gone/e2.mkv": goneEps}, nil, map[string]int64{"/dl/gone/e2.mkv": goneFile})
+	tvJob("PARTIAL", map[string][]int64{"/dl/partial/a.mkv": packEps, "/dl/partial/b.mkv": goneEps}, nil, nil)
+	cleaningFile, cleaningEps, _ := episode("Andor/Season 01/E03.mkv", "episode three", 3)
+	tvJob("CLEANING", map[string][]int64{"/dl/cleaning/e3.mkv": cleaningEps}, nil, map[string]int64{"/dl/cleaning/e3.mkv": cleaningFile})
 	l.setting(fmt.Sprintf("importer:pending_cleanup:series:%d", l.series), `[{"id":"x","kind":"source","downloadId":"cleaning","path":"/dl/cleaning/e3.mkv"}]`)
 	// A double episode whose file is linked to only one of its two episodes.
-	halfFile, halfEps := episode("Andor/Season 01/E04E05.mkv", "double episode", 4)
-	_, otherEps := episode("Andor/Season 01/E05.mkv", "episode five", 5)
-	attempt("HALF", map[string][]int64{"/dl/half/e4e5.mkv": append(halfEps, otherEps...)}, map[string]int64{"/dl/half/e4e5.mkv": halfFile})
+	halfFile, halfEps, _ := episode("Andor/Season 01/E04E05.mkv", "double episode", 4)
+	_, otherEps, _ := episode("Andor/Season 01/E05.mkv", "episode five", 5)
+	tvJob("HALF", map[string][]int64{"/dl/half/e4e5.mkv": append(halfEps, otherEps...)}, nil, map[string]int64{"/dl/half/e4e5.mkv": halfFile})
 
 	check := func(removals ...invariants.ClientRemoval) []invariants.Violation {
 		t.Helper()

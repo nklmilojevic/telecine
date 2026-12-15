@@ -160,9 +160,11 @@ func apply(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, ev domain
 }
 
 // checkFiles refuses the events that would let a download's files go,
-// or treat them as still downloading, once an import has read them.
+// or treat them as still downloading, once an import has read them: it
+// recorded its plan, which it does before anything can stop it, or had a
+// file operation.
 func checkFiles(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, ev domain.DownloadJobEvent) error {
-	var read bool
+	var read sql.NullBool
 	var err error
 	switch ev {
 	case domain.DownloadJobFailedCleanup:
@@ -177,7 +179,7 @@ func checkFiles(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, ev d
 	if err != nil {
 		return fmt.Errorf("download job %d: check file operations: %w", job.ID, err)
 	}
-	if read {
+	if read.Bool {
 		return fmt.Errorf("download job %d on %s: %w", job.ID, ev, ErrImportedFrom)
 	}
 	return nil
@@ -210,6 +212,9 @@ func Find(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID, gene
 type Details struct {
 	ClientDownloadID string
 	MovieID          int64 // 0 when unknown
+	SeriesID         int64 // 0 when unknown
+	EpisodeIDs       []int64
+	SeasonNumber     *int
 	Title            string
 	Protocol         domain.Protocol
 	Indexer          string
@@ -223,11 +228,19 @@ type Details struct {
 // DetailsOf reads a job's details. Undecodable messages read as none.
 func DetailsOf(j sqlc.DownloadJob) Details {
 	d := Details{
-		ClientDownloadID: j.ClientDownloadID, MovieID: j.MovieID.Int64, Title: j.ReleaseTitle,
+		ClientDownloadID: j.ClientDownloadID, MovieID: j.MovieID.Int64, SeriesID: j.SeriesID.Int64, Title: j.ReleaseTitle,
 		Protocol: domain.Protocol(j.Protocol), Indexer: j.Indexer, QualityJSON: j.QualityJson,
 		Size: j.Size, OutputPath: j.OutputPath,
 	}
 	_ = json.Unmarshal([]byte(j.StatusMessages), &d.Messages)
+	_ = json.Unmarshal([]byte(j.EpisodeIds), &d.EpisodeIDs)
+	if len(d.EpisodeIDs) == 0 {
+		d.EpisodeIDs = nil
+	}
+	if j.SeasonNumber.Valid {
+		n := int(j.SeasonNumber.Int64)
+		d.SeasonNumber = &n
+	}
 	if d.ClientDownloadID == "" {
 		d.ClientDownloadID = j.DownloadID
 	}
@@ -245,8 +258,17 @@ func SetDetails(ctx context.Context, q *sqlc.Queries, id int64, d Details, now t
 	if err != nil {
 		return sqlc.DownloadJob{}, fmt.Errorf("encode download job messages: %w", err)
 	}
+	episodes := d.EpisodeIDs
+	if episodes == nil {
+		episodes = []int64{}
+	}
+	episodeJSON, err := json.Marshal(episodes)
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("encode episode ids: %w", err)
+	}
 	n, err := q.SetDownloadJobDetails(ctx, sqlc.SetDownloadJobDetailsParams{
-		ClientDownloadID: strings.TrimSpace(d.ClientDownloadID), MovieID: optionalID(d.MovieID), ReleaseTitle: d.Title,
+		ClientDownloadID: strings.TrimSpace(d.ClientDownloadID), MovieID: optionalID(d.MovieID),
+		SeriesID: optionalID(d.SeriesID), EpisodeIds: string(episodeJSON), SeasonNumber: optionalInt(d.SeasonNumber), ReleaseTitle: d.Title,
 		Protocol: string(d.Protocol), Indexer: d.Indexer, QualityJson: d.QualityJSON, Size: d.Size,
 		OutputPath: d.OutputPath, StatusMessages: string(raw), UpdatedAt: now.UTC().Format(time.RFC3339Nano), ID: id,
 	})
@@ -257,6 +279,19 @@ func SetDetails(ctx context.Context, q *sqlc.Queries, id int64, d Details, now t
 		return sqlc.DownloadJob{}, fmt.Errorf("set download job %d details: %w", id, sql.ErrNoRows)
 	}
 	return q.GetDownloadJob(ctx, id)
+}
+
+// SetPlan writes the import plan a job froze. It cannot change the job's
+// state, generation or removal.
+func SetPlan(ctx context.Context, q *sqlc.Queries, id int64, planJSON string, now time.Time) error {
+	n, err := q.SetDownloadJobPlan(ctx, sqlc.SetDownloadJobPlanParams{PlanJson: planJSON, UpdatedAt: now.UTC().Format(time.RFC3339Nano), ID: id})
+	if err != nil {
+		return fmt.Errorf("set download job %d plan: %w", id, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("set download job %d plan: %w", id, sql.ErrNoRows)
+	}
+	return nil
 }
 
 // CountKeptUnknownGeneration counts imported downloads Telecine never

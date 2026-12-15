@@ -13,6 +13,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -52,36 +53,33 @@ func TestCompletedPackRequiresProofEvenWhenCachedAsImported(t *testing.T) {
 		t.Fatalf("single-episode poll = %+v, %v; removed = %v", poll, err, client.snapshotRemoved())
 	}
 
-	// Make only the episode commit durable, leaving Imported cached in this scheduler.
-	if err := st.WriteQueries().DeleteMetadataCache(ctx, fmt.Sprintf("tv:download_import_complete:%d:%s", clientRow.ID, item.DownloadID)); err != nil {
-		t.Fatal(err)
-	}
+	// The client now reports the same item under a pack's title. Its job is
+	// imported, and nothing proves the pack the client describes, so the
+	// download stays, and the queue says why.
 	item.Title, item.CanBeRemoved = filepath.Base(packDir), true
 	client.setItems(item)
-	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Imported != 0 || poll.Blocked != 1 {
-		t.Fatalf("partial pack poll = %+v, %v; want blocked and not imported", poll, err)
+	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Imported != 0 {
+		t.Fatalf("renamed item poll = %+v, %v; want nothing imported again", poll, err)
 	}
 	if removed, marked := client.snapshotRemoved(), client.snapshotMarked(); len(removed) != 0 || len(marked) != 1 {
-		t.Fatalf("partial pack changed the client: removed = %v, marked = %v", removed, marked)
+		t.Fatalf("renamed item changed the client: removed = %v, marked = %v", removed, marked)
 	}
-	if queue := svc.ListTVQueue(); len(queue) != 1 || queue[0].State != domain.TrackedDownloadStateImportBlocked {
-		t.Fatalf("partial pack queue = %+v; want one blocked item", queue)
+	if queue := svc.ListTVQueue(); len(queue) != 1 || queue[0].State != domain.TrackedDownloadStateImported {
+		t.Fatalf("renamed item queue = %+v; want one imported item", queue)
 	}
+	assertKeptWarning(t, svc)
 
+	// A file that arrives in an imported download is not imported by its
+	// job, and the download stays: an import is not repeated.
 	seedFakeVideoFile(t, filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.mkv"), "episode two", now.Add(-time.Minute))
-	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Imported != 1 || poll.Blocked != 0 {
-		t.Fatalf("pack retry = %+v, %v; want imported without blocks", poll, err)
+	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Imported != 0 {
+		t.Fatalf("poll after a file arrived = %+v, %v; want nothing imported again", poll, err)
 	}
-	// The pack title replaced the release the attempt's targets were frozen from,
-	// so the import finishes but no record proves the whole download: keep it.
-	if removed, marked := client.snapshotRemoved(), client.snapshotMarked(); len(removed) != 0 || len(marked) != 2 {
-		t.Fatalf("changed release inventory: removed = %v, marked = %v", removed, marked)
+	if removed := client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("download removed with a file its import never saw: %v", removed)
 	}
-	for _, ep := range episodes {
-		got, err := st.ReadQueries().GetEpisode(ctx, ep.ID)
-		if err != nil || !got.EpisodeFileID.Valid {
-			t.Fatalf("episode %d has no committed file: %v", ep.ID, err)
-		}
+	if got, err := st.ReadQueries().GetEpisode(ctx, episodes[1].ID); err != nil || got.EpisodeFileID.Valid {
+		t.Fatalf("episode 2 = %+v, %v; want it left for a manual import", got.EpisodeFileID, err)
 	}
 }
 
@@ -150,68 +148,6 @@ func TestMovieRetryCannotPromoteAnotherClientsLegacyImport(t *testing.T) {
 	}
 }
 
-func TestLegacyTVHistoryMustDescribeTheWholeRelease(t *testing.T) {
-	const packTitle = "Severance.S01.1080p.WEB-DL"
-	for _, tc := range []struct {
-		name, currentTitle, importedTitle string
-		wantImported                      bool
-	}{
-		// Legacy history can show a download as imported, but it never
-		// authorizes removal; only a completed import attempt does.
-		{"whole pack history", packTitle, packTitle, true},
-		{"single episode history", packTitle, "Severance.S01E01.1080p.WEB-DL", false},
-		{"no parseable current title", "", packTitle, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			tmp := t.TempDir()
-			st := openTestStore(t, tmp)
-			tvRoot := filepath.Join(tmp, "tv")
-			_, series, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
-			clientRow := seedMockDownloadClientRow(t, st, "qbit")
-			if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, clientRow.ID); err != nil {
-				t.Fatal(err)
-			}
-			addedAt := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
-			item := download.DownloadItem{
-				DownloadID: "42", Title: tc.currentTitle, Category: "tv", Protocol: domain.ProtocolTorrent,
-				Status: download.ItemStatusCompleted, CanBeRemoved: true, AddedAt: &addedAt,
-			}
-			if _, err := st.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-				SeriesID: sql.NullInt64{Int64: series.ID, Valid: true}, SourceTitle: tc.importedTitle,
-				EventType: string(domain.HistoryEventImported), DownloadID: item.DownloadID,
-				DataJson: fmt.Sprintf(`{"downloadClientId":%d}`, clientRow.ID), Date: addedAt.Add(time.Minute).Format(time.RFC3339),
-			}); err != nil {
-				t.Fatal(err)
-			}
-			client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: clientRow.ID, Name: clientRow.Name, Enabled: true}}
-			client.setItems(item)
-			svc, err := scheduler.NewService(scheduler.ServiceConfig{
-				Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
-				RootFolders: []string{tvRoot},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			poll, err := svc.RefreshMonitoredDownloads(ctx)
-			if err != nil || poll.Polled != 1 {
-				t.Fatalf("poll = %+v, %v; want one checked download", poll, err)
-			}
-			removed := client.snapshotRemoved()
-			if tc.wantImported {
-				if len(removed) != 0 || poll.Blocked != 0 {
-					t.Fatalf("legacy completion: removed = %v, poll = %+v; want imported and retained", removed, poll)
-				}
-				if queue := svc.ListTVQueue(); len(queue) != 1 || queue[0].State != domain.TrackedDownloadStateImported {
-					t.Fatalf("legacy completion queue = %+v; want one imported item", queue)
-				}
-			} else if len(removed) != 0 || poll.Blocked != 1 {
-				t.Fatalf("mismatched legacy history: removed = %v, poll = %+v; want blocked and retained", removed, poll)
-			}
-		})
-	}
-}
-
 func assertKeptWarning(t *testing.T, svc *scheduler.Service) {
 	t.Helper()
 	for _, q := range svc.ListTVQueue() {
@@ -224,9 +160,9 @@ func assertKeptWarning(t *testing.T, svc *scheduler.Service) {
 	t.Fatalf("queue does not say why the download was kept: %+v", svc.ListTVQueue())
 }
 
-// readdingClient reports the original item until its import is recorded
-// complete, then a re-added item under the same ID, as a client would after
-// the user re-adds the torrent between the poll and the removal.
+// readdingClient reports the original item until its job is imported, then
+// a re-added item under the same ID, as a client would after the user
+// re-adds the torrent between the import and the removal.
 type readdingClient struct {
 	*mockDownloadClient
 	st       *store.Store
@@ -235,7 +171,7 @@ type readdingClient struct {
 
 func (c *readdingClient) GetItems(ctx context.Context) ([]download.DownloadItem, error) {
 	var completed int
-	if err := c.st.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM episode_import_attempts WHERE completed_at IS NOT NULL`).Scan(&completed); err != nil {
+	if err := c.st.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM download_jobs WHERE state IN ('imported', 'removal_authorised')`).Scan(&completed); err != nil {
 		return nil, err
 	}
 	if completed > 0 {
@@ -244,19 +180,28 @@ func (c *readdingClient) GetItems(ctx context.Context) ([]download.DownloadItem,
 	return c.mockDownloadClient.GetItems(ctx)
 }
 
-// seedTVGrab records the grab that fixes which episodes a download must import.
+// seedTVGrab records the grab that fixes which episodes a download must
+// import: its download job, as a grab creates it, and its history row.
 func seedTVGrab(t *testing.T, st *store.Store, seriesID, clientID int64, downloadID, title string, episodeIDs ...int64) {
 	t.Helper()
 	ids, err := json.Marshal(episodeIDs)
 	if err != nil {
 		t.Fatal(err)
 	}
+	grabbedAt := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 	if _, err := st.WriteQueries().CreateSeriesHistory(context.Background(), sqlc.CreateSeriesHistoryParams{
 		SeriesID: sql.NullInt64{Int64: seriesID, Valid: true}, SourceTitle: title,
 		EventType: string(domain.HistoryEventGrabbed), DownloadID: downloadID,
 		DataJson: fmt.Sprintf(`{"downloadClientId":%d,"episodeIds":%s}`, clientID, ids),
-		Date:     time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC).Format(time.RFC3339),
+		Date:     grabbedAt.Format(time.RFC3339),
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jobs.Create(context.Background(), st.WriteQueries(), jobs.New{
+		ClientID: clientID, DownloadID: downloadID, Origin: domain.DownloadJobOriginGrab, MediaType: domain.MediaTypeSeries,
+		SeriesID: seriesID, EpisodeIDs: episodeIDs, ReleaseTitle: title, GrabJSON: fmt.Sprintf(`{"title":%q}`, title),
+		State: domain.DownloadJobGrabbed, AddedAt: grabbedAt,
+	}, grabbedAt); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -159,3 +159,30 @@ func sameQueueAfterRestart(ctx context.Context, w *World, st *store.Store, crash
 	}
 	return nil, nil
 }
+
+// importedOrSwapped is reusedOnlyIfSwapped for TV: the client reused the id
+// for content nothing grabbed, which is imported but cannot be proven a
+// whole grabbed download, so it stays; without the reuse the grabbed
+// download is imported and removed.
+func importedOrSwapped(old, next release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		if _, err := os.Stat(filepath.Join(w.Dir, swappedMarker)); err == nil {
+			return imported(next)(ctx, w, st, crashedAt)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return all(imported(old), removedFromClient(old))(ctx, w, st, crashedAt)
+	}
+}
+
+// importedEpisodes is imported for some of r's videos: those whose names
+// carry one of the episode tags.
+func importedEpisodes(r release, tags ...string) verifyFunc {
+	part := release{id: r.id, title: r.title, addedAt: r.addedAt, videos: map[string]string{}}
+	for name, content := range r.videos {
+		if slices.Contains(tags, episodeTag(name)) {
+			part.videos[name] = content
+		}
+	}
+	return imported(part)
+}

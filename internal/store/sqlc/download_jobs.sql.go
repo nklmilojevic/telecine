@@ -118,7 +118,10 @@ func (q *Queries) CreateDownloadJob(ctx context.Context, arg CreateDownloadJobPa
 const downloadHasFileOps = `-- name: DownloadHasFileOps :one
 SELECT EXISTS (
     SELECT 1 FROM file_ops f JOIN download_jobs j ON j.id = f.job_id
-    WHERE j.client_id = ? AND j.download_id = ?
+    WHERE j.client_id = ?1 AND j.download_id = ?2
+) OR EXISTS (
+    SELECT 1 FROM download_jobs
+    WHERE client_id = ?1 AND download_id = ?2 AND plan_json <> '{}'
 )
 `
 
@@ -127,13 +130,14 @@ type DownloadHasFileOpsParams struct {
 	DownloadID string `json:"download_id"`
 }
 
-// Whether any generation of a client download had a file operation: an
-// import read its files.
-func (q *Queries) DownloadHasFileOps(ctx context.Context, arg DownloadHasFileOpsParams) (bool, error) {
+// Whether an import read the files of any generation of a client download:
+// one recorded its plan, which it does before anything can stop it, or had
+// a file operation.
+func (q *Queries) DownloadHasFileOps(ctx context.Context, arg DownloadHasFileOpsParams) (sql.NullBool, error) {
 	row := q.db.QueryRowContext(ctx, downloadHasFileOps, arg.ClientID, arg.DownloadID)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
+	var column_1 sql.NullBool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const downloadHasJobOfAnotherClient = `-- name: DownloadHasJobOfAnotherClient :one
@@ -153,14 +157,17 @@ func (q *Queries) DownloadHasJobOfAnotherClient(ctx context.Context, arg Downloa
 }
 
 const downloadJobHasFileOps = `-- name: DownloadJobHasFileOps :one
-SELECT EXISTS (SELECT 1 FROM file_ops WHERE job_id = ?)
+SELECT EXISTS (SELECT 1 FROM file_ops WHERE job_id = ?1)
+    OR EXISTS (SELECT 1 FROM download_jobs WHERE id = ?1 AND plan_json <> '{}')
 `
 
-func (q *Queries) DownloadJobHasFileOps(ctx context.Context, jobID sql.NullInt64) (bool, error) {
+// Whether an import read a job's files: it recorded its plan or had a file
+// operation.
+func (q *Queries) DownloadJobHasFileOps(ctx context.Context, jobID sql.NullInt64) (sql.NullBool, error) {
 	row := q.db.QueryRowContext(ctx, downloadJobHasFileOps, jobID)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
+	var column_1 sql.NullBool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const getDownloadJob = `-- name: GetDownloadJob :one
@@ -401,7 +408,8 @@ func (q *Queries) ListLiveDownloadJobs(ctx context.Context) ([]DownloadJob, erro
 
 const setDownloadJobDetails = `-- name: SetDownloadJobDetails :execrows
 UPDATE download_jobs
-SET client_download_id = ?, movie_id = ?, release_title = ?, protocol = ?, indexer = ?,
+SET client_download_id = ?, movie_id = ?, series_id = ?, episode_ids = ?, season_number = ?,
+    release_title = ?, protocol = ?, indexer = ?,
     quality_json = ?, size = ?, output_path = ?, status_messages = ?, updated_at = ?
 WHERE id = ?
 `
@@ -409,6 +417,9 @@ WHERE id = ?
 type SetDownloadJobDetailsParams struct {
 	ClientDownloadID string        `json:"client_download_id"`
 	MovieID          sql.NullInt64 `json:"movie_id"`
+	SeriesID         sql.NullInt64 `json:"series_id"`
+	EpisodeIds       string        `json:"episode_ids"`
+	SeasonNumber     sql.NullInt64 `json:"season_number"`
 	ReleaseTitle     string        `json:"release_title"`
 	Protocol         string        `json:"protocol"`
 	Indexer          string        `json:"indexer"`
@@ -426,6 +437,9 @@ func (q *Queries) SetDownloadJobDetails(ctx context.Context, arg SetDownloadJobD
 	result, err := q.db.ExecContext(ctx, setDownloadJobDetails,
 		arg.ClientDownloadID,
 		arg.MovieID,
+		arg.SeriesID,
+		arg.EpisodeIds,
+		arg.SeasonNumber,
 		arg.ReleaseTitle,
 		arg.Protocol,
 		arg.Indexer,
@@ -436,6 +450,25 @@ func (q *Queries) SetDownloadJobDetails(ctx context.Context, arg SetDownloadJobD
 		arg.UpdatedAt,
 		arg.ID,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setDownloadJobPlan = `-- name: SetDownloadJobPlan :execrows
+UPDATE download_jobs SET plan_json = ?, updated_at = ? WHERE id = ?
+`
+
+type SetDownloadJobPlanParams struct {
+	PlanJson  string `json:"plan_json"`
+	UpdatedAt string `json:"updated_at"`
+	ID        int64  `json:"id"`
+}
+
+// The import plan a job froze: sources, targets and their inventory.
+func (q *Queries) SetDownloadJobPlan(ctx context.Context, arg SetDownloadJobPlanParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setDownloadJobPlan, arg.PlanJson, arg.UpdatedAt, arg.ID)
 	if err != nil {
 		return 0, err
 	}

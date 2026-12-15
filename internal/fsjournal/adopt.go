@@ -289,3 +289,32 @@ func (id Identity) HoldsContent(ctx context.Context, path string, info fs.FileIn
 func (id Identity) sameStatAs(other Identity) bool {
 	return id.SysID != "" && id.SysID == other.SysID && id.Size == other.Size && id.ModTimeUnix == other.ModTimeUnix
 }
+
+// JobPlace is a placement a committed group of a download job made.
+type JobPlace struct {
+	Src, Dst     string
+	SrcID, DstID Identity
+}
+
+// JobPlaces lists the placements committed groups of download job jobID
+// made, oldest first: what the job imported. Called inside a group's commit,
+// it includes that group.
+func JobPlaces(ctx context.Context, q *sqlc.Queries, jobID int64) ([]JobPlace, error) {
+	rows, err := q.ListCommittedPlacesForJob(ctx, sql.NullInt64{Int64: jobID, Valid: true})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]JobPlace, 0, len(rows))
+	for _, row := range rows {
+		srcID, err := decodeIdentity(row.SrcIdentity)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
+		}
+		dstID, err := decodeIdentity(row.DstIdentity)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
+		}
+		out = append(out, JobPlace{Src: row.Src, Dst: row.Dst, SrcID: srcID, DstID: dstID})
+	}
+	return out, nil
+}

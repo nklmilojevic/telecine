@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -253,40 +252,6 @@ func TestRound10ScopeHistoryRecordsIsolatesFailedEventsAcrossClients(t *testing.
 	}
 	if !foundFailed[2] || !foundFailed[3] {
 		t.Fatalf("expected client 1 to retain failures attributed by name and by ID, got %+v", scopedForClient1)
-	}
-}
-
-// Round-10 P1 (#20):
-// Malformed episodeIds JSON in legacy HistoryEventImported rows must return an error rather than
-// being treated as a whole-download completion.
-func TestRound10IsTVDownloadImportCompleteRejectsMalformedEpisodeIDs(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	st := openR10TestStore(t, tmp)
-	svc, err := NewService(ServiceConfig{Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	series := createTVSidecarTestSeries(t, st, filepath.Join(tmp, "tv", "Show"))
-	const downloadID = "TV-BAD-EPIDS"
-	if _, err := st.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-		SeriesID:    sql.NullInt64{Int64: series.ID, Valid: true},
-		SourceTitle: "Show.S01E01",
-		EventType:   string(domain.HistoryEventImported),
-		DownloadID:  downloadID,
-		DataJson:    `{"episodeIds":[1,{}]}`,
-		Date:        "2026-12-10T12:00:00Z",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	records, err := svc.loadHistoryRecordsByDownloadID(ctx, downloadID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	completion, err := svc.decideDownloadCompletion(ctx, downloadCompletionKey{clientID: 1, downloadID: downloadID, mediaType: domain.MediaTypeSeries, mediaID: series.ID}, "Show.S01E01", records)
-	if completion.state != downloadNeedsRecovery || err == nil || !strings.Contains(err.Error(), "decode legacy history episodeIds") {
-		t.Fatalf("expected episodeIds decode error, got state=%v err=%v", completion.state, err)
 	}
 }
 
