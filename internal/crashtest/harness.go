@@ -69,7 +69,8 @@ type Scenario struct {
 	Run func(ctx context.Context, w *World, svc *scheduler.Service) error
 	// WhileDown changes the world while the process is down: after the run
 	// stopped at its abort point, or completed, and before the restart. It
-	// models what the download client does meanwhile.
+	// models what the download client does meanwhile, and may read the
+	// store as the process left it.
 	WhileDown func(ctx context.Context, w *World) error
 	// Resume scenarios start serving again after the restart and recovery:
 	// a new service on the restarted store runs Run once more, without
@@ -201,15 +202,16 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 	if abortAt > 0 && out.Step == nil {
 		return Outcome{}, nil, fmt.Errorf("abort point %d not reached: the run had %d steps, so the scenario is not deterministic", abortAt, len(steps))
 	}
-	if out.Step == nil {
-		if err := w.Store.Close(); err != nil {
-			return Outcome{}, nil, err
-		}
-	}
-
+	// WhileDown may read the store as the process left it, so it runs
+	// before a finished run's store is closed.
 	if sc.WhileDown != nil {
 		if err := sc.WhileDown(ctx, w); err != nil {
 			return Outcome{}, nil, fmt.Errorf("while down: %w", err)
+		}
+	}
+	if out.Step == nil {
+		if err := w.Store.Close(); err != nil {
+			return Outcome{}, nil, err
 		}
 	}
 

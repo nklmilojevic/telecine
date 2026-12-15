@@ -854,6 +854,112 @@ func scenarios() []Scenario {
 			Keepers: concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
 		},
 		{
+			// Serving resumes after every abort point and the poll runs again.
+			// The download must end imported and removed, and every removal,
+			// before or after the restart, must have its proof: the job's
+			// import commits with its catalog row, so no crash leaves an import
+			// whose removal rests on anything else.
+			Name: "movie/client-removal-resume", RemovesDownload: true, Resume: true,
+			RequiredSteps: []string{"client-remove " + arrival1080.id},
+			Seed:          offerMovie(arrival1080, true), Configure: hardlinks(true), Run: runPoll,
+			Verify:  all(imported(arrival1080), removedFromClient(arrival1080)),
+			Keepers: arrival1080.keepers(),
+		},
+		{
+			// A client that names no generation for its item (a blackhole, or
+			// one without timestamps): the download is imported and kept in
+			// the client, whatever the poll does after a restart (I6).
+			Name: "movie/unknown-generation-kept", Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				w.Client.HideGeneration(true)
+				return offerMovie(arrival1080, true)(ctx, w)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			Verify:  all(imported(arrival1080), keptInClient(arrival1080)),
+			Keepers: arrival1080.keepers(),
+		},
+		{
+			// The client reuses the job id for new content after Telecine
+			// authorised removing the first and before it removed it. After the
+			// restart only the new content's own proof may remove it.
+			Name: "movie/download-id-reuse-after-authorise", RemovesDownload: true, Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if err := w.UseUsenetClient(ctx); err != nil {
+					return err
+				}
+				if err := arrivalReused.write(w); err != nil {
+					return err
+				}
+				return offerMovie(arrival1080, true)(ctx, w)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			WhileDown: swapWhenAuthorised(arrival1080, arrivalReused, "movies"),
+			Verify:    reusedOnlyIfSwapped(arrival1080, arrivalReused),
+			Keepers:   concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
+		},
+		{
+			// A torrent imported earlier is added again and fails. Its files
+			// may be all that is left of what the import read, so the failed
+			// download is not removed, even with failed-download removal on.
+			Name: "movie/failed-after-import-kept",
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addArrival(ctx, w); err != nil {
+					return err
+				}
+				_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_failed_downloads = 1 WHERE id = ?`, w.Client.cfg.ID)
+				return err
+			},
+			Configure: hardlinks(true),
+			Setup: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				if err := arrival1080.offer(w, "movies", false); err != nil {
+					return err
+				}
+				if err := pollImports(ctx, svc); err != nil {
+					return err
+				}
+				w.Now = w.Now.Add(generationGap)
+				item := w.CompletedItem(arrival1080.id, arrival1080.title, arrival1080.dir(w), w.Now.Add(-time.Minute), "movies", true)
+				item.Status = download.ItemStatusFailed
+				w.Client.SetItems(item)
+				return nil
+			},
+			Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+				_, err := svc.RefreshMonitoredDownloads(ctx)
+				return err
+			},
+			Verify:  keptInClient(arrival1080),
+			Keepers: arrival1080.keepers(),
+		},
+		{
+			// The user removes a download from the queue and its client.
+			// Their request is the removal's authority.
+			Name: "movie/queue-remove-from-client", RemovesDownload: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addArrival(ctx, w); err != nil {
+					return err
+				}
+				return offerDownloading(w, arrival1080, "movies")
+			},
+			Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+			Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				return svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)
+			},
+			Verify: removedFromClient(arrival1080),
+		},
+		{
+			// After a restart, the queue is what it was before it, without the
+			// live progress only the client can report.
+			Name: "movie/restart-mid-download",
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addArrival(ctx, w); err != nil {
+					return err
+				}
+				return offerDownloading(w, arrival1080, "movies")
+			},
+			Run:    pollAndSnapshotQueue,
+			Verify: sameQueueAfterRestart,
+		},
+		{
 			// The client reuses the job id for new content while Telecine is
 			// down. After the restart the new content is imported, and a
 			// removal is only ever of the generation that was proven.

@@ -17,6 +17,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
@@ -76,6 +77,9 @@ type ImportRequest struct {
 	CanMoveFiles        bool
 	TransferMode        TransferMode
 	TrackedDownload     *domain.TrackedDownload
+	// JobID is the download job the import is for, 0 for none. Its file
+	// operations name it, and its commit moves it to imported.
+	JobID int64
 }
 
 // ImportResult captures the outcome of ImportDownload.
@@ -394,7 +398,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		}
 	}
 
-	g, err := j.Begin(ctx, lock, 0)
+	g, err := j.Begin(ctx, lock, req.JobID)
 	if err != nil {
 		return block("Unfinished file operations", err)
 	}
@@ -492,6 +496,19 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	commit, err := imp.movieImportCommit(ctx, movie, newMovieFile, existingRows, req, primary.Path, destPath, now, &created)
 	if err != nil {
 		return fail("Database commit failed", err)
+	}
+	if req.JobID > 0 {
+		// The job is imported in the commit that catalogues its file, so no
+		// crash leaves an import whose download's removal rests on anything
+		// but the job.
+		catalogue := commit
+		commit = func(q *sqlc.Queries) error {
+			if err := catalogue(q); err != nil {
+				return err
+			}
+			_, err := jobs.Transition(ctx, q, req.JobID, domain.DownloadJobImportCommitted, "", now)
+			return err
+		}
 	}
 	if err := g.Commit(ctx, commit); err != nil {
 		return fail("Database commit failed", err)
@@ -951,6 +968,67 @@ func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
 // change files under roots, for library changes made outside an import.
 func (imp *Importer) Journal(roots ...string) *fsjournal.Journal {
 	return imp.journal(roots)
+}
+
+// ErrDownloadNotProven means a download is not proven to be what a
+// committed import of its movie took, so it may not be removed.
+var ErrDownloadNotProven = errors.New("the download is not proven imported")
+
+// ProveMovieDownload proves, for a caller holding the movie's lock, that the
+// download at req.SourcePath is what a committed import of req.MovieID took,
+// as ImportDownload would find it already imported: the placed video, or
+// the moved one gone, with nothing beside it that the import's group did
+// not leave there, and its library file still catalogued. It first finishes
+// the movie's unfinished file journal groups, as an import does.
+func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.MediaLock, req ImportRequest) error {
+	if lock.Media() != fsjournal.Movie(req.MovieID) {
+		return fmt.Errorf("prove movie %d download under the lock of %s", req.MovieID, lock.Media())
+	}
+	movieRow, err := imp.store.ReadQueries().GetMovie(ctx, req.MovieID)
+	if err != nil {
+		return fmt.Errorf("get movie %d: %w", req.MovieID, err)
+	}
+	movie := movieFromSQLC(movieRow)
+	roots, err := imp.effectiveRootFolders(ctx)
+	if err != nil {
+		return err
+	}
+	if hasDotDotSegment(req.SourcePath) {
+		return fmt.Errorf("%w: '..' segment in source path %q", ErrPathTraversal, req.SourcePath)
+	}
+	mappedSource := req.SourcePath
+	if !req.SourcePathIsLocal {
+		mappings, err := imp.effectiveMappings(ctx)
+		if err != nil {
+			return err
+		}
+		mappedSource = ApplyRemotePathMappings(req.Host, req.SourcePath, mappings)
+	}
+	allowedDirs := req.AllowedDownloadDirs
+	if len(allowedDirs) == 0 {
+		allowedDirs = imp.cfg.AllowedDownloadDirs
+	}
+	resolvedSource, matchedDownloadDir, err := EnsureContainedInAny(allowedDirs, mappedSource)
+	if err != nil {
+		return err
+	}
+	if err := ensureNoSymlinkBelowRoot(allowedDirs, mappedSource); err != nil {
+		return err
+	}
+	if _, err := imp.journal(roots, allowedDirs, []string{matchedDownloadDir}).Settle(ctx, lock); err != nil {
+		return err
+	}
+	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movie.ID)); err != nil {
+		return err
+	}
+	done, _, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, imp.cfg.Clock().UTC())
+	if err != nil {
+		return err
+	}
+	if done == nil {
+		return ErrDownloadNotProven
+	}
+	return nil
 }
 
 // RescanMovie reconciles a movie's directory on disk with SQLite movie_files,

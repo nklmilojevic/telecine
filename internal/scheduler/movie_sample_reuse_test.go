@@ -149,14 +149,30 @@ func TestAReusedUsenetJobHoldingOnlyARejectedVideoIsNeverRemovedFromItsClient(t 
 	}
 }
 
-// A blackhole reports no job generation; once the moved job's cleanup
-// succeeds, its retry still completes it, with the files the move left.
-func TestAMovedBlackholeJobCompletesOnceItsCleanupSucceeds(t *testing.T) {
-	j := moveWithFailedCleanup(t, domain.DownloadClientKindBlackhole)
+// Once a moved job's cleanup succeeds, its retry completes it, with the
+// files the move left, and removes it from its client.
+func TestAMovedJobCompletesOnceItsCleanupSucceeds(t *testing.T) {
+	j := moveWithFailedCleanup(t, domain.DownloadClientKindNZBGet)
 	j.removalFails = false
 	j.retry()
 	if removed := j.client.snapshotRemoved(); len(removed) != 1 || removed[0] != "NZB-1" {
 		t.Fatalf("removed = %v, want the completed job", removed)
+	}
+}
+
+// A blackhole reports no job generation. Once the moved job's cleanup
+// succeeds its import is done, but Telecine cannot tell the folder from a
+// later one with the same name, so the folder stays (I6).
+func TestAMovedBlackholeJobIsImportedAndKeptOnceItsCleanupSucceeds(t *testing.T) {
+	j := moveWithFailedCleanup(t, domain.DownloadClientKindBlackhole)
+	j.removalFails = false
+	j.retry()
+	if removed := j.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v; a download of unknown generation is never removed", removed)
+	}
+	var state string
+	if err := j.st.ReaderDB().QueryRow(`SELECT state FROM download_jobs WHERE download_id = 'NZB-1'`).Scan(&state); err != nil || state != "imported" {
+		t.Fatalf("job state %q, %v; want imported", state, err)
 	}
 }
 

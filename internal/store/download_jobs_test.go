@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -186,4 +187,116 @@ func dumpFileOps(ctx context.Context, t *testing.T, db *sql.DB) string {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// openAt builds a database with every migration before stop applied, as an
+// install at that version has it, and returns it raw.
+func openAt(ctx context.Context, t *testing.T, dbPath, stop string) *sql.DB {
+	t.Helper()
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".sql") || e.Name() >= stop {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join("migrations", e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(ctx, string(body)); err != nil {
+			t.Fatalf("apply %s: %v", e.Name(), err)
+		}
+		if _, err := raw.ExecContext(ctx, `INSERT INTO schema_migrations VALUES (?, ?)`, e.Name(), jobsNow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return raw
+}
+
+// Migration 015 turns what the movie stores knew into download jobs of
+// unknown generation, which are never removed from the client: a completion
+// marker an imported job, a pending one an import to finish, and an import
+// only history knows of an imported job of the client the row names. A
+// record it cannot read converts to nothing and stays.
+func TestMigration015ConvertsTheMovieStoresToJobsOfUnknownGeneration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	raw := openAt(ctx, t, dbPath, "015")
+	if _, err := raw.ExecContext(ctx, `
+		INSERT INTO quality_profiles (id, name, upgrade_allowed, cutoff, items_json) VALUES (1, 'HD', 1, 7, '[]');
+		INSERT INTO movies (id, tmdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES
+			(10, 1, 'Arrival', '/m/Arrival', '/m', 1, 't'), (11, 2, 'Dune', '/m/Dune', '/m', 1, 't');
+		INSERT INTO download_clients (id, kind, name) VALUES (1, 'qbittorrent', 'qbit'), (2, 'sabnzbd', 'sab');
+		INSERT INTO metadata_cache (cache_key, payload_json, fetched_at, expires_at) VALUES
+			('movie:download_import_complete:1:ABC', '{"clientId":1,"movieId":10,"downloadId":"abc","itemTimestamp":"2026-12-10T11:00:00Z","completedAt":"2026-12-10T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_pending:1:ABC', '{"clientId":1,"movieId":10,"downloadId":"abc"}', 'f', '9999'),
+			('movie:download_import_pending:1:PEND', '{"clientId":1,"movieId":11,"downloadId":"Pend"}', 'f', '9999'),
+			('movie:download_import_complete:1:BAD', '{not json', 'f', '9999'),
+			('movie:download_import_complete:1:EMPTY', '{}', 'f', '9999');
+		INSERT INTO history (movie_id, source_title, quality_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Old', '{}', 'imported', 'abc', '{"downloadClientId":"1"}', '2026-12-01T00:00:00Z'),
+			(10, 'Arrival.Hist', '{}', 'imported', ' SABnzbd_nzo_x ', '{"downloadClientId":"2"}', '2026-12-02T00:00:00Z'),
+			(11, 'Dune.Hist', '{}', 'imported', 'SABnzbd_nzo_x', '{"downloadClient":"sab"}', '2026-12-03T00:00:00Z'),
+			(11, 'Dune.Orphan', '{}', 'imported', 'nobody', '{"downloadClient":"gone"}', '2026-12-04T00:00:00Z'),
+			(11, 'Dune.Grab', '{}', 'grabbed', 'grab-only', '{"downloadClientId":"1"}', '2026-12-05T00:00:00Z');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	rows, err := s.ReaderDB().QueryContext(ctx, `SELECT client_id, download_id, client_download_id, generation, movie_id, state, removal
+		FROM download_jobs ORDER BY client_id, download_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var client, movie int64
+		var id, clientSpelling, gen, state, removal string
+		if err := rows.Scan(&client, &id, &clientSpelling, &gen, &movie, &state, &removal); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%d %s %q gen=%q movie=%d %s removal=%q", client, id, clientSpelling, gen, movie, state, removal))
+	}
+	want := []string{
+		`1 ABC "abc" gen="" movie=10 imported removal=""`,
+		`1 PEND "Pend" gen="" movie=11 import_blocked removal=""`,
+		`2 SABNZBD_NZO_X "SABnzbd_nzo_x" gen="" movie=11 imported removal=""`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("jobs after 015:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	var left []string
+	keys, err := s.ReaderDB().QueryContext(ctx, `SELECT cache_key FROM metadata_cache WHERE cache_key LIKE 'movie:download_%' ORDER BY cache_key`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = keys.Close() }()
+	for keys.Next() {
+		var k string
+		if err := keys.Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, k)
+	}
+	if want := []string{"movie:download_import_complete:1:BAD", "movie:download_import_complete:1:EMPTY"}; !slices.Equal(left, want) {
+		t.Fatalf("movie markers left %v, want only the unreadable %v", left, want)
+	}
 }

@@ -483,7 +483,13 @@ var downloadJobTransitions = map[DownloadJobEvent]map[DownloadJobState]DownloadJ
 	},
 	DownloadJobFailedCleanup: {DownloadJobFailed: DownloadJobRemovalAuthorised},
 	DownloadJobUserRemove:    allTo(removable, DownloadJobRemovalAuthorised),
-	DownloadJobIgnore:        allTo(removable, DownloadJobIgnored),
+	DownloadJobIgnore: func() map[DownloadJobState]DownloadJobState {
+		m := allTo(removable, DownloadJobIgnored)
+		// Only a user's removal of unknown generation that did not happen:
+		// it is never replayed (Next).
+		m[DownloadJobRemovalAuthorised] = DownloadJobIgnored
+		return m
+	}(),
 	DownloadJobVanish: func() map[DownloadJobState]DownloadJobState {
 		m := allTo(removable, DownloadJobGone)
 		// The item went while its removal was authorised: the removal
@@ -505,9 +511,9 @@ func allTo(from []DownloadJobState, to DownloadJobState) map[DownloadJobState]Do
 // observed generation ("" when it reports none). It is the only definition
 // of the download job lifecycle: internal/jobs persists what it returns.
 //
-// The generation is bound by listed and client_completed while the job's
-// is unknown, and by client_failed from grabbed or downloading, and never
-// changed. An event for an item of another
+// The generation is bound by listed, client_completed and user_remove
+// while the job's is unknown, and by client_failed from grabbed or
+// downloading, and never changed. An event for an item of another
 // generation is ErrGenerationChanged, except vanish and ignore, which are
 // about the job whatever the client lists now. Removal on the import's
 // authority is legal only from imported, for a known generation the client
@@ -530,6 +536,14 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 	case DownloadJobListed, DownloadJobClientCompleted:
 		if j.Generation == "" {
 			next.Generation = observed
+		}
+	case DownloadJobClientResumed:
+		// A job blocked without a generation finished downloading without
+		// one: its client reports none, or it is an import recorded before
+		// generations were. Resuming it would let the next completion bind
+		// whatever the client lists then (I6).
+		if j.Generation == "" {
+			return j, fmt.Errorf("%w: download job of unknown generation on %s", ErrInvalidStateTransition, ev)
 		}
 	case DownloadJobClientFailed:
 		// A grab that failed before a poll saw it downloading has its
@@ -556,7 +570,23 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 			return j, fmt.Errorf("%w: bound to %s, the client removed %q", ErrGenerationChanged, j.Generation, observed)
 		}
 	case DownloadJobUserRemove:
+		// The removal is for the item the user's request saw: its
+		// generation, when the client names one, is recorded with it.
+		if j.Generation == "" {
+			next.Generation = observed
+		}
 		next.Removal = DownloadJobRemovalUser
+	case DownloadJobIgnore:
+		if j.State == DownloadJobRemovalAuthorised {
+			// A user's removal of an item that cannot be told from a later
+			// one under its ID, which did not happen, is dropped rather
+			// than replayed: the user asks again. Any other authorised
+			// removal is carried out or proven gone.
+			if j.Removal != DownloadJobRemovalUser || j.Generation != "" {
+				return j, fmt.Errorf("%w: download job %s with a %q removal on %s", ErrInvalidStateTransition, j.State, j.Removal, ev)
+			}
+			next.Removal = ""
+		}
 	case DownloadJobProofLost:
 		if j.Removal != DownloadJobRemovalImport {
 			return j, fmt.Errorf("%w: a %s removal is not proof that can be lost", ErrInvalidStateTransition, j.Removal)

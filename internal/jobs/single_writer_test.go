@@ -14,11 +14,18 @@ import (
 var writesJobs = regexp.MustCompile(`(?is)\b(update|insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+download_jobs\b`)
 
 // jobQueryCall matches Go code running a query that writes download_jobs.
-var jobQueryCall = regexp.MustCompile(`\.(TransitionDownloadJob|CreateDownloadJob)\(`)
+var jobQueryCall = regexp.MustCompile(`\.(TransitionDownloadJob|CreateDownloadJob|SetDownloadJobDetails)\(`)
 
 // writingQueries are the only named queries allowed to write download_jobs:
-// creation in a starting state, and the compare-and-set of a transition.
-var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob"}
+// creation in a starting state, the compare-and-set of a transition, and
+// the details a job shows, which must not touch its lifecycle.
+var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "SetDownloadJobDetails"}
+
+// lifecycleQueries may write the lifecycle columns; the others may not.
+var lifecycleQueries = []string{"CreateDownloadJob", "TransitionDownloadJob"}
+
+// setsLifecycle matches an assignment to a lifecycle column.
+var setsLifecycle = regexp.MustCompile(`(?i)\b(state|generation|removal)\s*=`)
 
 // sqlViolations lists the named queries in a sqlc query file that write
 // download_jobs without being one of writingQueries.
@@ -26,7 +33,18 @@ func sqlViolations(src string) []string {
 	var out []string
 	for _, stmt := range strings.Split(src, "-- name: ")[1:] {
 		name, _, _ := strings.Cut(stmt, " ")
-		if writesJobs.MatchString(stmt) && !slices.Contains(writingQueries, name) {
+		if !writesJobs.MatchString(stmt) {
+			continue
+		}
+		if !slices.Contains(writingQueries, name) {
+			out = append(out, name)
+			continue
+		}
+		set := stmt
+		if _, after, ok := strings.Cut(strings.ToUpper(stmt), "SET "); ok {
+			set, _, _ = strings.Cut(after, "WHERE")
+		}
+		if !slices.Contains(lifecycleQueries, name) && setsLifecycle.MatchString(set) {
 			out = append(out, name)
 		}
 	}
@@ -103,9 +121,10 @@ func TestTheSingleWriterCheckCatchesOtherWriters(t *testing.T) {
 	sql := "-- name: CreateDownloadJob :one\nINSERT INTO download_jobs (x) VALUES (?);\n\n" +
 		"-- name: ForceImported :exec\nUPDATE download_jobs SET state = 'imported' WHERE id = ?;\n\n" +
 		"-- name: Purge :exec\ndelete  from\n download_jobs;\n\n" +
+		"-- name: SetDownloadJobDetails :exec\nUPDATE download_jobs SET release_title = ?, state = ? WHERE id = ?;\n\n" +
 		"-- name: ListLiveDownloadJobs :many\nSELECT * FROM download_jobs;\n"
-	if got := sqlViolations(sql); !slices.Equal(got, []string{"ForceImported", "Purge"}) {
-		t.Errorf("sql violations %v, want ForceImported and Purge", got)
+	if got := sqlViolations(sql); !slices.Equal(got, []string{"ForceImported", "Purge", "SetDownloadJobDetails"}) {
+		t.Errorf("sql violations %v, want ForceImported, Purge and the details update that sets state", got)
 	}
 	for _, src := range []string{
 		"db.ExecContext(ctx, `UPDATE download_jobs SET state = ?`, s)",

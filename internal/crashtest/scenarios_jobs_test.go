@@ -1,0 +1,161 @@
+package crashtest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+	"github.com/nklmilojevic/telecine/internal/store"
+)
+
+// offerDownloading writes r's files and makes the client report it still
+// downloading, part way through.
+func offerDownloading(w *World, r release, category string) error {
+	if err := r.write(w); err != nil {
+		return err
+	}
+	added := w.Now.Add(r.addedAt)
+	left := 30 * time.Minute
+	w.Client.SetItems(download.DownloadItem{
+		DownloadID: r.id, Title: r.title, Category: category, Protocol: w.Client.Protocol(),
+		Status: download.ItemStatusDownloading, OutputPath: r.dir(w), AddedAt: &added,
+		TotalSize: 1000, RemainingSize: 600, RemainingTime: &left, ClientStatus: "downloading",
+	})
+	return nil
+}
+
+// keptInClient is the postcondition of a download that must stay: the
+// client still lists it and its files are all there.
+func keptInClient(r release) verifyFunc {
+	return func(ctx context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
+		items, err := w.Client.GetItems(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var problems []Problem
+		if !slices.ContainsFunc(items, func(it download.DownloadItem) bool { return strings.EqualFold(it.DownloadID, r.id) }) {
+			problems = append(problems, Problem{"kept " + r.id, "no longer listed by the client"})
+		}
+		for name, content := range r.videos {
+			if b, err := os.ReadFile(filepath.Join(r.dir(w), name)); err != nil || string(b) != content {
+				problems = append(problems, Problem{"kept " + name, fmt.Sprintf("not in the download: %v", err)})
+			}
+		}
+		return problems, nil
+	}
+}
+
+// swappedMarker records, in the world's directory, that the client reused
+// the download's id while Telecine was down. Replays of one scenario run in
+// parallel, each in its own world, so the world is where it is kept.
+const swappedMarker = "client-reused-id"
+
+// swapWhenAuthorised reuses old's id for next while Telecine is down, but
+// only if the crash came after old's removal was authorised and before it
+// finished: the client replaced the item Telecine was about to remove.
+func swapWhenAuthorised(old, next release, category string) func(context.Context, *World) error {
+	return func(ctx context.Context, w *World) error {
+		var authorised bool
+		if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM download_jobs
+			WHERE download_id = ? AND state = 'removal_authorised')`, strings.ToUpper(old.id)).Scan(&authorised); err != nil {
+			return err
+		}
+		if !authorised {
+			return nil
+		}
+		items, err := w.Client.GetItems(ctx)
+		if err != nil || !slices.ContainsFunc(items, func(it download.DownloadItem) bool { return strings.EqualFold(it.DownloadID, old.id) }) {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(w.Dir, swappedMarker), nil, 0o600); err != nil {
+			return err
+		}
+		w.Now = w.Now.Add(generationGap)
+		return next.offer(w, category, true)
+	}
+}
+
+// reusedOnlyIfSwapped is the postcondition of swapWhenAuthorised's scenario:
+// whichever release the client ended up with is imported and removed.
+func reusedOnlyIfSwapped(old, next release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		r := old
+		if _, err := os.Stat(filepath.Join(w.Dir, swappedMarker)); err == nil {
+			r = next
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return all(imported(r), removedFromClient(r))(ctx, w, st, crashedAt)
+	}
+}
+
+const queueBeforeFile = "queue-before.json"
+
+// pollAndSnapshotQueue polls and keeps the queue serving shows then.
+func pollAndSnapshotQueue(ctx context.Context, w *World, svc *scheduler.Service) error {
+	if err := poll(ctx, svc); err != nil {
+		return err
+	}
+	snap, err := w.QueueSnapshot(ctx, w.Store, svc)
+	if err != nil {
+		return err
+	}
+	if len(snap.Movies)+len(snap.TV) == 0 {
+		return errors.New("the queue is empty after the poll")
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(w.Dir, queueBeforeFile), b, 0o600)
+}
+
+// sameQueueAfterRestart: after a run that completed, a service on the
+// restarted store, whose client cannot be reached, shows the same queue as
+// before the restart.
+func sameQueueAfterRestart(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+	if crashedAt != nil {
+		return nil, nil
+	}
+	b, err := os.ReadFile(filepath.Join(w.Dir, queueBeforeFile))
+	if err != nil {
+		return nil, err
+	}
+	var before QueueSnapshot
+	if err := json.Unmarshal(b, &before); err != nil {
+		return nil, err
+	}
+	w.Client.SetUnreachable(true)
+	defer w.Client.SetUnreachable(false)
+	svc, err := w.serviceOn(st, Scenario{}, NewCrasher(w.Dir, 0))
+	if err != nil {
+		return nil, err
+	}
+	defer svc.Stop()
+	after, err := w.QueueSnapshot(ctx, st, svc)
+	if err != nil {
+		return nil, err
+	}
+	// Compare as JSON values, as the API returns them.
+	if b, err = json.Marshal(after); err != nil {
+		return nil, err
+	}
+	var afterJSON QueueSnapshot
+	if err := json.Unmarshal(b, &afterJSON); err != nil {
+		return nil, err
+	}
+	if !reflect.DeepEqual(before, afterJSON) {
+		return []Problem{{"queue after restart", fmt.Sprintf("before %v, after %v", before, afterJSON)}}, nil
+	}
+	return nil, nil
+}

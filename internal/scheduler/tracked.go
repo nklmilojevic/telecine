@@ -290,16 +290,11 @@ func (s *trackedDownloadStore) PruneClientMissing(clientID int64, activeDownload
 	return movieChanged, tvChanged
 }
 
-func (s *trackedDownloadStore) ToQueuedReleases(movies map[int64]domain.Movie) []decision.QueuedRelease {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	out := make([]decision.QueuedRelease, 0, len(s.items))
-	for _, e := range s.items {
-		if e.mediaType == domain.MediaTypeSeries {
-			continue
-		}
-		td := e.td
+// queuedMovieReleases are the movie queue's downloads still on their way,
+// as the decision engine sees releases already in the queue.
+func queuedMovieReleases(queue []domain.TrackedDownload, movies map[int64]domain.Movie) []decision.QueuedRelease {
+	out := make([]decision.QueuedRelease, 0, len(queue))
+	for _, td := range queue {
 		if td.State == domain.TrackedDownloadStateImported ||
 			td.State == domain.TrackedDownloadStateFailed ||
 			td.State == domain.TrackedDownloadStateIgnored {
@@ -406,10 +401,6 @@ func (s *trackedDownloadStore) ToQueuedEpisodeReleases(seriesByID map[int64]doma
 		})
 	}
 	return out
-}
-
-func syncTrackedDownloadFromItem(td *domain.TrackedDownload, item download.DownloadItem, now time.Time) {
-	syncTrackedDownloadFromItemWithOptions(td, item, now, true)
 }
 
 func syncTrackedDownloadFromItemWithOptions(td *domain.TrackedDownload, item download.DownloadItem, now time.Time, allowTerminalFailure bool) {

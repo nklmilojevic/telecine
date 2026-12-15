@@ -319,3 +319,39 @@ func TestARecordedRemovalOfABoundJobNeedsItsGeneration(t *testing.T) {
 		t.Fatalf("user removal of an unbound job with none reported = %+v, %v", next, err)
 	}
 }
+
+// A job blocked without a generation finished downloading without one: a
+// client that reports none, or an import recorded before generations were.
+// The client resuming it does not reopen it, or the next completion would
+// bind whatever the client lists then and make it removable (I6).
+func TestAJobBlockedWithoutAGenerationDoesNotResume(t *testing.T) {
+	if _, err := (domain.DownloadJobFacts{State: importBlocked}).Next(domain.DownloadJobClientResumed, gen); !errors.Is(err, domain.ErrInvalidStateTransition) {
+		t.Fatalf("an unbound blocked job resumed: %v, want ErrInvalidStateTransition", err)
+	}
+	if next, err := facts(importBlocked).Next(domain.DownloadJobClientResumed, gen); err != nil || next.State != downloading {
+		t.Fatalf("a bound blocked job on resume = %+v, %v; want downloading", next, err)
+	}
+}
+
+// The user's removal is for the item the user saw: it binds the generation
+// the client reports for it. One the client named none for is never
+// replayed: it can only be dropped, to ignored.
+func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
+	next, err := domain.DownloadJobFacts{State: downloading}.Next(domain.DownloadJobUserRemove, gen)
+	if err != nil || next.Generation != gen || next.Removal != domain.DownloadJobRemovalUser {
+		t.Fatalf("user removal of an unbound job = %+v, %v; want it bound to %s", next, err, gen)
+	}
+	unknown := domain.DownloadJobFacts{State: removalAuthorised, Removal: domain.DownloadJobRemovalUser}
+	if next, err := unknown.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" {
+		t.Fatalf("dropping a user removal of unknown generation = %+v, %v; want ignored", next, err)
+	}
+	for _, j := range []domain.DownloadJobFacts{
+		{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser},
+		{State: removalAuthorised, Removal: domain.DownloadJobRemovalFailed},
+		facts(removalAuthorised),
+	} {
+		if _, err := j.Next(domain.DownloadJobIgnore, ""); !errors.Is(err, domain.ErrInvalidStateTransition) {
+			t.Errorf("ignore on %+v: %v, want ErrInvalidStateTransition", j, err)
+		}
+	}
+}

@@ -13,15 +13,12 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
-	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-const (
-	movieDownloadCompleteCachePrefix = "movie:download_import_complete:"
-	movieDownloadPendingCachePrefix  = "movie:download_import_pending:"
-	tvDownloadCompleteCachePrefix    = "tv:download_import_complete:"
-)
+// tvDownloadCompleteCachePrefix keys the TV completion markers, until TV
+// downloads move to download jobs. Movie downloads are download jobs.
+const tvDownloadCompleteCachePrefix = "tv:download_import_complete:"
 
 type downloadCompletionMarker struct {
 	ClientID      int64  `json:"clientId"`
@@ -175,10 +172,11 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		return downloadIncomplete, nil
 	}
 
-	kind, prefix := "movie", movieDownloadCompleteCachePrefix
-	if key.mediaType == domain.MediaTypeSeries {
-		kind, prefix = "tv", tvDownloadCompleteCachePrefix
+	if key.mediaType != domain.MediaTypeSeries {
+		// Movie downloads are download jobs.
+		return downloadIncomplete, nil
 	}
+	kind, prefix := "tv", tvDownloadCompleteCachePrefix
 	row, err := s.store.ReadQueries().GetMetadataCache(ctx, downloadCompletionCacheKey(prefix, key.clientID, key.downloadID))
 	var markerMatches bool
 	noMarker := errors.Is(err, sql.ErrNoRows)
@@ -209,15 +207,7 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 		return downloadNeedsRecovery, fmt.Errorf("read %s download completion marker %q: %w", kind, key.downloadID, err)
 	}
 
-	if key.mediaType == domain.MediaTypeMovie {
-		pending, err := s.hasMetadataCacheKey(ctx, downloadCompletionCacheKey(movieDownloadPendingCachePrefix, key.clientID, key.downloadID))
-		if err != nil {
-			return downloadNeedsRecovery, fmt.Errorf("read movie download pending marker %q: %w", key.downloadID, err)
-		}
-		if pending {
-			return downloadNeedsRecovery, nil
-		}
-	} else {
+	{
 		pending, err := importer.LegacySubtitleTransfersPending(ctx, s.store, key.clientID, key.downloadID)
 		if err != nil || pending {
 			return downloadNeedsRecovery, err
@@ -245,22 +235,18 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 			if !key.matchesImport(hr) {
 				continue
 			}
-			if key.mediaType == domain.MediaTypeSeries {
-				if hr.EpisodeID != nil && *hr.EpisodeID > 0 {
-					episodeImport = true
-					continue
+			if hr.EpisodeID != nil && *hr.EpisodeID > 0 {
+				episodeImport = true
+				continue
+			}
+			if raw := strings.TrimSpace(hr.Data["episodeIds"]); raw != "" {
+				if _, err := decodeInt64Slice(raw); err != nil {
+					return downloadNeedsRecovery, fmt.Errorf("decode legacy history episodeIds for %q: %w", key.downloadID, err)
 				}
-				if raw := strings.TrimSpace(hr.Data["episodeIds"]); raw != "" {
-					if _, err := decodeInt64Slice(raw); err != nil {
-						return downloadNeedsRecovery, fmt.Errorf("decode legacy history episodeIds for %q: %w", key.downloadID, err)
-					}
-					episodeImport = true
-					continue
-				}
-				if !legacyTVImportMatchesRelease(title, hr.SourceTitle) {
-					continue
-				}
-			} else if !movieImportMatchesRelease(title, hr.SourceTitle) {
+				episodeImport = true
+				continue
+			}
+			if !legacyTVImportMatchesRelease(title, hr.SourceTitle) {
 				continue
 			}
 			// An existing unbound or mismatched marker cannot be overridden by legacy proof.
@@ -275,45 +261,21 @@ func (s *Service) readDownloadCompletion(ctx context.Context, key downloadComple
 			return downloadIncomplete, nil
 		}
 
-		var pending bool
-		if key.mediaType == domain.MediaTypeMovie {
-			pending, err = importer.MovieCleanupPending(ctx, s.store, key.mediaID)
-		} else {
-			pending, err = importer.SeriesCleanupPending(ctx, s.store, key.mediaID)
-		}
+		pending, err := importer.SeriesCleanupPending(ctx, s.store, key.mediaID)
 		if err != nil || pending {
 			return downloadNeedsRecovery, err
 		}
 	}
 
-	if key.mediaType == domain.MediaTypeMovie {
-		_, err = s.store.ReadQueries().GetMovie(ctx, key.mediaID)
-	} else {
-		_, err = s.store.ReadQueries().GetSeries(ctx, key.mediaID)
-	}
+	_, err = s.store.ReadQueries().GetSeries(ctx, key.mediaID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return downloadIncomplete, nil
 	}
 	if err != nil {
 		return downloadNeedsRecovery, fmt.Errorf("verify completion marker %s %d: %w", kind, key.mediaID, err)
 	}
-	if key.mediaType == domain.MediaTypeSeries {
-		// TV markers and history record an import, not which files it committed.
-		return downloadImportedWithoutProof, nil
-	}
-	return downloadComplete, nil
-}
-
-func movieImportMatchesRelease(title, sourceTitle string) bool {
-	if strings.TrimSpace(title) != "" && strings.EqualFold(strings.TrimSpace(title), strings.TrimSpace(sourceTitle)) {
-		return true
-	}
-	current, recorded := parser.ParseMovieTitle(title), parser.ParseMovieTitle(sourceTitle)
-	if current == nil || recorded == nil {
-		return false
-	}
-	return (current.Year == 0 || recorded.Year == 0 || current.Year == recorded.Year) &&
-		parser.NormalizeTitle(current.PrimaryMovieTitle()) == parser.NormalizeTitle(recorded.PrimaryMovieTitle())
+	// TV markers and history record an import, not which files it committed.
+	return downloadImportedWithoutProof, nil
 }
 
 func legacyTVImportMatchesRelease(title, sourceTitle string) bool {
@@ -339,34 +301,14 @@ func (s *Service) persistDownloadCompletion(ctx context.Context, key downloadCom
 	if !key.valid() {
 		return decision, errors.New("cannot persist completion without a client, download and media target")
 	}
-	if key.mediaType == domain.MediaTypeMovie {
-		err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-			if err := writeDownloadCompletionMarker(ctx, q, movieDownloadCompleteCachePrefix, key, now); err != nil {
-				return err
-			}
-			if err := q.DeleteMetadataCache(ctx, downloadCompletionCacheKey(movieDownloadPendingCachePrefix, key.clientID, key.downloadID)); err != nil {
-				return fmt.Errorf("clear movie download pending marker for %q: %w", key.downloadID, err)
-			}
-			return nil
-		})
-		if err != nil {
-			return decision, err
-		}
-		decision.state = downloadComplete
-		return decision, nil
+	if key.mediaType != domain.MediaTypeSeries {
+		return decision, errors.New("movie downloads are download jobs")
 	}
 	if err := writeDownloadCompletionMarker(ctx, s.store.WriteQueries(), tvDownloadCompleteCachePrefix, key, now); err != nil {
 		return decision, err
 	}
 	decision.state = downloadImportedWithoutProof
 	return decision, nil
-}
-
-func (s *Service) markMovieDownloadImportPending(ctx context.Context, key downloadCompletionKey, now time.Time) error {
-	if !key.valid() {
-		return errors.New("cannot persist pending completion without a client, download and media target")
-	}
-	return writeDownloadCompletionMarker(ctx, s.store.WriteQueries(), movieDownloadPendingCachePrefix, key, now)
 }
 
 func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix string, key downloadCompletionKey, now time.Time) error {
@@ -395,13 +337,22 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 	return nil
 }
 
+// sameListedID reports whether two listed IDs name one item: exactly for
+// SABnzbd, whose IDs are case-sensitive, regardless of case for the others.
+func sameListedID(kind domain.DownloadClientKind, a, b string) bool {
+	if kind == domain.DownloadClientKindSABnzbd {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
 func sameLiveItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) error {
 	items, err := client.GetItems(ctx)
 	if err != nil {
 		return fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
 	}
 	for _, live := range items {
-		if !strings.EqualFold(strings.TrimSpace(live.DownloadID), strings.TrimSpace(proven.DownloadID)) {
+		if !sameListedID(cfg.Kind, live.DownloadID, proven.DownloadID) {
 			continue
 		}
 		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||
@@ -414,8 +365,9 @@ func sameLiveItem(ctx context.Context, client download.Client, cfg domain.Downlo
 	return fmt.Errorf("%w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
 }
 
-// removeCompletedItem is the only place completed downloads are removed. TV
-// removal goes through removeProven, which re-proves the import and calls
+// removeCompletedItem is the only place completed TV downloads are removed
+// (movie downloads are download jobs: finishImportedMovie). It goes
+// through removeProven, which re-proves the import and calls
 // remove while still holding the series lock; a recorded completion alone
 // never deletes client data. It returns why an eligible TV download was kept.
 func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, item download.DownloadItem, removeProven func(ctx context.Context, remove func(context.Context) error) error) error {
@@ -425,23 +377,18 @@ func (d downloadCompletionDecision) removeCompletedItem(ctx context.Context, cli
 		!cfg.RemoveCompletedDownloads || item.Status != download.ItemStatusCompleted || !item.CanBeRemoved {
 		return nil
 	}
-	remove := func(ctx context.Context) error { return client.RemoveItem(ctx, item.DownloadID, true) }
-	if d.key.mediaType == domain.MediaTypeSeries {
-		// The client deletes by ID. Ask it again, inside the proof, that the ID
-		// still names the item that was proven; a re-added item reuses the ID.
-		remove = func(ctx context.Context) error {
-			if err := sameLiveItem(ctx, client, cfg, item); err != nil {
-				return err
-			}
-			return client.RemoveItem(ctx, item.DownloadID, true)
+	// The client deletes by ID. Ask it again, inside the proof, that the ID
+	// still names the item that was proven; a re-added item reuses the ID.
+	remove := func(ctx context.Context) error {
+		if err := sameLiveItem(ctx, client, cfg, item); err != nil {
+			return err
 		}
-		if removeProven == nil {
-			return importer.ErrEpisodeDownloadUnproven
-		}
-		return removeProven(ctx, remove)
+		return client.RemoveItem(ctx, item.DownloadID, true)
 	}
-	_ = remove(ctx)
-	return nil
+	if removeProven == nil {
+		return importer.ErrEpisodeDownloadUnproven
+	}
+	return removeProven(ctx, remove)
 }
 
 func (d downloadCompletionDecision) reconcileTracked(td *domain.TrackedDownload, now time.Time) {
