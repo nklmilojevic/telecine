@@ -143,7 +143,7 @@
         "indexer": "Golden",
         "message": "tracker error",
         "movie_id": 1,
-        "protocol": "",
+        "protocol": "torrent",
         "quality_json": {
           "quality": {
             "id": 3,

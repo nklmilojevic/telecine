@@ -887,7 +887,7 @@ func (s *Service) recordMovieFailure(ctx context.Context, cfg domain.DownloadCli
 		if job.MovieID.Valid {
 			if _, err := q.CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
 				MovieID: job.MovieID.Int64, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
-				LanguagesJson: string(langJSON), Protocol: string(item.Protocol), Indexer: meta.indexerName,
+				LanguagesJson: string(langJSON), Protocol: string(jobs.DetailsOf(job).Protocol), Indexer: meta.indexerName,
 				TorrentInfohash: meta.infoHash, Message: failMsg, PublishedDate: meta.pubDateNull,
 				Date: now.Format(time.RFC3339Nano),
 			}); err != nil {
