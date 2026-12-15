@@ -124,6 +124,25 @@ type failedTVRetryTarget struct {
 	seasonNumber *int
 }
 
+// failedTVRetryKey is what one retry searches for: two failed downloads
+// with the same key in one poll retry once.
+type failedTVRetryKey struct {
+	seriesID   int64
+	season     int
+	hasSeason  bool
+	episodeIDs string
+}
+
+func (t failedTVRetryTarget) key() failedTVRetryKey {
+	ids := slices.Clone(t.episodeIDs)
+	slices.Sort(ids)
+	k := failedTVRetryKey{seriesID: t.seriesID, episodeIDs: fmt.Sprint(ids)}
+	if t.seasonNumber != nil {
+		k.season, k.hasSeason = *t.seasonNumber, true
+	}
+	return k
+}
+
 // ListTVQueue returns the TV queue: the live series download jobs, with the
 // progress their clients last reported.
 func (s *Service) ListTVQueue() []TrackedTVDownload {
