@@ -309,6 +309,78 @@ func deleteArrivalFile(ctx context.Context, w *World, _ *scheduler.Service) erro
 	return lib.DeleteMovieFile(ctx, id)
 }
 
+// deleteArrival deletes Arrival and its folder, as the movie delete with
+// deleteFiles does.
+func deleteArrival(ctx context.Context, w *World, _ *scheduler.Service) error {
+	lib, err := library.NewService(library.ServiceConfig{Store: w.Store, FS: w.FS, Now: w.clock})
+	if err != nil {
+		return err
+	}
+	return lib.DeleteMovie(ctx, 1, library.DeleteOptions{DeleteFiles: true})
+}
+
+// deleteSeverance deletes Severance and its folder, as the series delete
+// with deleteFiles does.
+func deleteSeverance(ctx context.Context, w *World, _ *scheduler.Service) error {
+	var id int64
+	if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT id FROM series WHERE title = 'Severance'`).Scan(&id); err != nil {
+		return err
+	}
+	lib := library.NewSeriesService(w.Store, nil, library.WithSeriesClock(w.clock), library.WithSeriesFS(w.FS))
+	return lib.Delete(ctx, id, true)
+}
+
+func arrivalFolderFiles() map[string]string {
+	files := map[string]string{arrivalNotes: "notes"}
+	for name, content := range arrival1080.videos {
+		files[name] = content
+	}
+	return files
+}
+
+func severanceFolderFiles() map[string]string {
+	files := map[string]string{}
+	for name, content := range severance1080.videos {
+		files[filepath.Join("Season 1", name)] = content
+	}
+	return files
+}
+
+// deletedFolder is the postcondition of the folder deletes with a recycle
+// bin. After every recovery the delete either happened or did not: the
+// table still holds the one row with every file of folder below root, or
+// the row is gone, the folder too, and every file is in the recycle bin at
+// its path below root. A completed run must have deleted.
+func deletedFolder(table string, root func(*World) string, folder string, files map[string]string) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		var n int
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
+			return nil, err
+		}
+		var problems []Problem
+		if n > 0 {
+			if crashedAt == nil {
+				return []Problem{{table, "the row is still catalogued after the delete"}}, nil
+			}
+			for rel, want := range files {
+				if b, err := os.ReadFile(filepath.Join(root(w), folder, rel)); err != nil || string(b) != want {
+					problems = append(problems, Problem{rel, fmt.Sprintf("left the library while the row is still catalogued: %v", err)})
+				}
+			}
+			return problems, nil
+		}
+		if _, err := os.Lstat(filepath.Join(root(w), folder)); !errors.Is(err, fs.ErrNotExist) {
+			problems = append(problems, Problem{folder, fmt.Sprintf("still in the library after the row was deleted: %v", err)})
+		}
+		for rel, want := range files {
+			if b, err := os.ReadFile(filepath.Join(w.RecycleBin, folder, rel)); err != nil || string(b) != want {
+				problems = append(problems, Problem{rel, fmt.Sprintf("not in the recycle bin after the row was deleted: %v", err)})
+			}
+		}
+		return problems, nil
+	}
+}
+
 // deletedFile is the postcondition of the movie file deletes. After every
 // recovery the delete either happened or did not: the movie keeps its file
 // row and its folder the video, or the row is gone and so is the video,
@@ -706,8 +778,6 @@ func concat(groups ...[]invariants.Keeper) []invariants.Keeper {
 	return out
 }
 
-const noAPISeam = "reachable only through the api/v3 and api/sonarr HTTP handlers, which mutate files with raw os calls; becomes a scenario when Phase 4 moves that logic into internal/library behind fsjournal"
-
 func scenarios() []Scenario {
 	severanceSub := withSubtitle(severance1080)
 	// The old release's subtitle has the new one's library name, so the
@@ -827,7 +897,18 @@ func scenarios() []Scenario {
 			Verify:  deletedFile(arrival1080, true),
 			Keepers: arrival1080.keepers(),
 		},
-		{Name: "movie/delete-with-recycle-bin", Skip: noAPISeam},
+		{
+			Name: "movie/delete-with-recycle-bin", RequiredSteps: []string{"recycle/Arrival (2016)/"},
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addArrival(ctx, w); err != nil {
+					return err
+				}
+				return storeRecycleBin(ctx, w)
+			},
+			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrival,
+			Verify:  deletedFolder("movies", func(w *World) string { return w.Movies }, "Arrival (2016)", arrivalFolderFiles()),
+			Keepers: arrival1080.keepers(),
+		},
 
 		{
 			Name: "tv/first-import-hardlink", RequiredSteps: []string{"link "}, Short: true,
@@ -986,6 +1067,24 @@ func scenarios() []Scenario {
 			Keepers: append(severance1080.keepers(), misnamedSubtitleKeeper),
 		},
 		{Name: "tv/root-folder-move", Skip: "the Sonarr API only changes a series' stored path; it never moves files on disk"},
-		{Name: "tv/delete-with-recycle-bin", Skip: noAPISeam},
+		{
+			Name: "tv/delete-with-recycle-bin", RequiredSteps: []string{"recycle/Severance/"},
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return storeRecycleBin(ctx, w)
+			},
+			Configure: hardlinks(true),
+			Setup: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				if err := severance1080.offer(w, "tv", false); err != nil {
+					return err
+				}
+				return pollImports(ctx, svc)
+			},
+			Run:     deleteSeverance,
+			Verify:  deletedFolder("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles()),
+			Keepers: severance1080.keepers(),
+		},
 	}
 }
