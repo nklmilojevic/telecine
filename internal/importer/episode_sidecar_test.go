@@ -184,7 +184,7 @@ func TestEpisodeUpgradeToALongerNameReplacesTheSubtitleAlreadyNamedForIt(t *test
 	short.StandardEpisodeFormat = "{Series Title} - S{season:00}E{episode:00}"
 	first := filepath.Join(env.downloadDir, "first", "Severance.S01E01.720p.WEB-DL.x264-OLD.mkv")
 	generateTestVideo(t, first, 2, env.now.Add(-time.Minute))
-	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series: env.series, Episodes: env.episodes, SourcePath: filepath.Dir(first), DownloadID: "first",
 		SceneName: "Severance.S01E01.720p.WEB-DL.x264-OLD", Mode: importer.TransferModeCopy, Naming: short,
 	})
@@ -204,7 +204,7 @@ func TestEpisodeUpgradeToALongerNameReplacesTheSubtitleAlreadyNamedForIt(t *test
 	}
 	f.write(sub, "old english")
 
-	res, err = imp.ImportEpisodeDownload(ctx, req)
+	res, err = importEpisode(t, env.store, imp, ctx, req)
 	if err != nil || len(res.ImportedFiles) != 1 {
 		t.Fatalf("upgrade = %+v, %v", res, err)
 	}

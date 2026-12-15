@@ -1510,55 +1510,6 @@ func (imp *Importer) movieImportCommit(
 	}, nil
 }
 
-func historyRowClientID(dataJSON string) (int64, bool) {
-	if strings.TrimSpace(dataJSON) == "" {
-		return 0, false
-	}
-	var m map[string]any
-	if err := json.Unmarshal([]byte(dataJSON), &m); err != nil {
-		return 0, false
-	}
-	raw, ok := m["downloadClientId"]
-	if !ok || raw == nil {
-		return 0, false
-	}
-	switch v := raw.(type) {
-	case string:
-		id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil || id <= 0 {
-			return 0, false
-		}
-		return id, true
-	case float64:
-		if v > 0 && v == float64(int64(v)) {
-			return int64(v), true
-		}
-	}
-	return 0, false
-}
-
-func historyHasOtherClientOwnership(rows []sqlc.History, clientID int64) bool {
-	if clientID <= 0 {
-		return false
-	}
-	for _, h := range rows {
-		if rowCID, ok := historyRowClientID(h.DataJson); ok && rowCID != clientID {
-			return true
-		}
-	}
-	return false
-}
-
-func historyRowMatchesClient(dataJSON string, clientID int64, hasOtherClientOwnership bool) bool {
-	if clientID <= 0 {
-		return true
-	}
-	if rowCID, ok := historyRowClientID(dataJSON); ok {
-		return rowCID == clientID
-	}
-	return !hasOtherClientOwnership
-}
-
 // storedRowPathChecked resolves a DB media file row's stored path verbatim (without trimming
 // whitespace from valid filenames), rejecting ".." traversal or absolute relativePath values
 // before joining against baseDir.

@@ -81,3 +81,8 @@ WHERE f.status = 'aborted' AND EXISTS (
     AND k.kind = 'remove_dir' AND k.status = 'aborted' AND k.dst <> ''
 )
 ORDER BY f.id;
+
+-- name: ListCommittedPlacesForJob :many
+SELECT * FROM file_ops
+WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')
+ORDER BY id;

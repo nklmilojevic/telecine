@@ -24,10 +24,6 @@ type Snapshot struct {
 	Rows  map[string]string
 }
 
-// snapshotKeyColumns is how many leading columns identify a row; one unless
-// listed.
-var snapshotKeyColumns = map[string]int{"episode_import_commits": 2}
-
 // snapshotQueries select the rows recovery may touch. Metadata cache entries
 // other than lifecycle markers are fetched data and are left out.
 var snapshotQueries = map[string]string{
@@ -39,10 +35,8 @@ var snapshotQueries = map[string]string{
 	"settings": `SELECT * FROM settings
 WHERE key LIKE 'importer:pending_cleanup:%' OR key LIKE 'pending_movie_move:%'
 ORDER BY key`,
-	"history":                 `SELECT * FROM history ORDER BY id`,
-	"download_jobs":           `SELECT * FROM download_jobs ORDER BY id`,
-	"episode_import_attempts": `SELECT * FROM episode_import_attempts ORDER BY id`,
-	"episode_import_commits":  `SELECT * FROM episode_import_commits ORDER BY attempt_id, source_path`,
+	"history":       `SELECT * FROM history ORDER BY id`,
+	"download_jobs": `SELECT * FROM download_jobs ORDER BY id`,
 	"metadata_cache": `SELECT cache_key, payload_json FROM metadata_cache
 WHERE cache_key LIKE 'movie:download_%' OR cache_key LIKE 'tv:download_%' OR cache_key LIKE 'tv:pending_%'
 ORDER BY cache_key`,
@@ -53,8 +47,7 @@ ORDER BY cache_key`,
 func TakeSnapshot(ctx context.Context, db *sql.DB, extraRoots []string) (Snapshot, error) {
 	s := Snapshot{Files: make(map[string]string), Rows: make(map[string]string)}
 	for table, q := range snapshotQueries {
-		keyColumns := max(snapshotKeyColumns[table], 1)
-		if err := dumpRows(ctx, db, q, keyColumns, func(key, values string) {
+		if err := dumpRows(ctx, db, q, func(key, values string) {
 			sum := sha256.Sum256([]byte(values))
 			s.Rows[table+" "+key] = "sha256=" + hex.EncodeToString(sum[:8])
 		}); err != nil {
@@ -106,9 +99,9 @@ func Diff(before, after Snapshot) []Violation {
 	return out
 }
 
-// dumpRows calls fn for every row of q with its first keyColumns values as
-// the key and all of its values rendered as one string.
-func dumpRows(ctx context.Context, db *sql.DB, q string, keyColumns int, fn func(key, values string)) error {
+// dumpRows calls fn for every row of q with its first value as the key and
+// all of its values rendered as one string.
+func dumpRows(ctx context.Context, db *sql.DB, q string, fn func(key, values string)) error {
 	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return err
@@ -135,7 +128,7 @@ func dumpRows(ctx context.Context, db *sql.DB, q string, keyColumns int, fn func
 			}
 			rendered[i] = fmt.Sprintf("%s=%v", c, v)
 		}
-		fn(strings.Join(rendered[:min(keyColumns, len(rendered))], " "), strings.Join(rendered, " "))
+		fn(rendered[0], strings.Join(rendered, " "))
 	}
 	return rows.Err()
 }

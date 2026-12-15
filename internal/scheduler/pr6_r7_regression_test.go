@@ -120,8 +120,8 @@ func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t
 					t.Fatalf("poll after remaining episode arrived = %+v, marked = %v, removed = %v", result, marked, removed)
 				}
 				var completed int
-				if err := st.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM episode_import_attempts WHERE download_id = ? AND completed_at IS NOT NULL`, strings.ToUpper(item.DownloadID)).Scan(&completed); err != nil || completed != 1 {
-					t.Fatalf("completed pack attempts = %d: %v", completed, err)
+				if err := st.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM download_jobs WHERE download_id = ? AND state IN ('imported', 'removal_authorised', 'removed')`, strings.ToUpper(item.DownloadID)).Scan(&completed); err != nil || completed != 1 {
+					t.Fatalf("imported pack jobs = %d: %v", completed, err)
 				}
 				wantNames := []string{episodeTitle + ".mkv", filepath.Base(restoreEpisode)}
 				wantContents := []string{"episode one", "episode two"}
@@ -342,7 +342,8 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 		t.Fatalf("expected 1 episode file in library, got %d (err=%v)", len(efRows), err)
 	}
 
-	// Verify durable completion marker survives another restart on full poll...
+	// The client listing the removed item again, after a restart, neither
+	// imports it again nor brings it back to the queue: its job was removed.
 	svcAfterComplete := newSvc()
 	completedItem := download.DownloadItem{
 		DownloadID:   "TV-SUB-FAIL-1",
@@ -371,22 +372,15 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 		t.Fatalf("RefreshMonitoredDownloads after complete: %v", err)
 	}
 	if poll3.Imported != 0 || poll3.Blocked != 0 {
-		t.Fatalf("poll3 = %+v, want Imported=0 Blocked=0 (durable completion marker skips re-import)", poll3)
+		t.Fatalf("poll3 = %+v, want Imported=0 Blocked=0 (the removed job is not imported again)", poll3)
 	}
-	foundAfterFullPoll := false
 	for _, q := range svcAfterComplete.ListTVQueue() {
 		if q.ID == "TV-SUB-FAIL-1" {
-			if q.State != domain.TrackedDownloadStateImported {
-				t.Fatalf("expected full poll to recognize durable completion marker as Imported, got %+v", q)
-			}
-			foundAfterFullPoll = true
+			t.Fatalf("the removed download came back to the queue after a full poll: %+v", q)
 		}
 	}
-	if !foundAfterFullPoll {
-		t.Fatalf("expected TV-SUB-FAIL-1 in TV queue after full poll, got %+v", svcAfterComplete.ListTVQueue())
-	}
 
-	// ...and independently on live refresh using a fresh service that never saw TV-SUB-FAIL-1 in a full poll.
+	// ...and on live refresh by a fresh service.
 	svcLive := newSvc()
 	dlClient.setItems(activeItem)
 	nowNano.Store(baseNow.Add(50 * time.Second).UnixNano())
@@ -396,17 +390,10 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 	dlClient.setItems(completedItem, activeItem)
 	nowNano.Store(baseNow.Add(55 * time.Second).UnixNano())
 	svcLive.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
-	foundCompletedLive := false
 	for _, q := range svcLive.ListTVQueue() {
 		if q.ID == "TV-SUB-FAIL-1" {
-			if q.State != domain.TrackedDownloadStateImported {
-				t.Fatalf("expected live refresh to recognize durable completion marker as Imported without preceding full poll, got %+v", q)
-			}
-			foundCompletedLive = true
+			t.Fatalf("the removed download came back to the queue on live refresh: %+v", q)
 		}
-	}
-	if !foundCompletedLive {
-		t.Fatalf("expected TV-SUB-FAIL-1 discovered by live refresh in TV queue, got %+v", svcLive.ListTVQueue())
 	}
 
 	replacementAt := baseNow.Add(50 * time.Second)

@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/decision"
@@ -26,97 +25,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
-
-// Movie downloads live in download_jobs (internal/jobs): the job is the only
-// record of where a movie download is, and the queue is read from it. What
-// only the client knows about the item now, its progress, is an overlay in
-// memory: shown, never decided on, and lost on a restart.
-
-// liveProgress is what the client last reported about a job's item.
-type liveProgress struct {
-	sizeLeft           int64
-	timeLeft           *time.Duration
-	clientStatus       string
-	clientStatusDetail string
-	// warnings are the client's own, such as a stalled torrent.
-	warnings []domain.TrackedDownloadStatusMessage
-}
-
-// progressOverlay holds liveProgress by job id, and how many listings in a
-// row have missed each job's item.
-type progressOverlay struct {
-	mu      sync.RWMutex
-	byJob   map[int64]liveProgress
-	missing map[int64]int
-}
-
-func newProgressOverlay() *progressOverlay {
-	return &progressOverlay{byJob: make(map[int64]liveProgress), missing: make(map[int64]int)}
-}
-
-// missed counts a listing of its client that did not show the job's item,
-// and returns how many in a row have.
-func (o *progressOverlay) missed(jobID int64) int {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.missing[jobID]++
-	return o.missing[jobID]
-}
-
-func (o *progressOverlay) set(jobID int64, p liveProgress) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.byJob[jobID] = p
-	delete(o.missing, jobID)
-}
-
-func (o *progressOverlay) get(jobID int64) (liveProgress, bool) {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	p, ok := o.byJob[jobID]
-	return p, ok
-}
-
-func (o *progressOverlay) drop(jobID int64) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	delete(o.byJob, jobID)
-	delete(o.missing, jobID)
-}
-
-func progressOf(item download.DownloadItem, size int64) liveProgress {
-	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus)}
-	if p.clientStatus == "" {
-		p.clientStatus = string(item.Status)
-	}
-	if item.Status == download.ItemStatusCompleted {
-		return p
-	}
-	p.clientStatusDetail = strings.TrimSpace(item.ClientStatusDetail)
-	switch {
-	case item.RemainingSize > 0:
-		p.sizeLeft = item.RemainingSize
-		if size > 0 && p.sizeLeft > size {
-			p.sizeLeft = size
-		}
-	case item.Status == download.ItemStatusQueued && size > 0 && item.RemainingSize == 0:
-		p.sizeLeft = size
-	case item.RemainingSize >= 0:
-		p.sizeLeft = item.RemainingSize
-	}
-	if item.RemainingTime != nil && *item.RemainingTime >= 0 {
-		tl := *item.RemainingTime
-		p.timeLeft = &tl
-	}
-	if item.Status == download.ItemStatusWarning {
-		msg := strings.TrimSpace(item.Message)
-		if msg == "" {
-			msg = "The download client reports a problem with this download"
-		}
-		p.warnings = []domain.TrackedDownloadStatusMessage{{Title: "Download client warning", Messages: []string{msg}}}
-	}
-	return p
-}
 
 // grabInfo is what a grab knew about the release, kept in a job's grab_json
 // for the import's source title and the blocklist.
@@ -204,9 +112,9 @@ func trackedFromJob(job sqlc.DownloadJob, p liveProgress, live bool) domain.Trac
 	return td
 }
 
-// movieQueue is the movie queue: every live movie job of a configured
-// client, oldest first.
-func (s *Service) movieQueue(ctx context.Context) []domain.TrackedDownload {
+// liveJobs are the live jobs of mediaType of configured clients, oldest
+// first, as the queue shows them.
+func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) []sqlc.DownloadJob {
 	all, err := jobs.Live(ctx, s.store.ReadQueries())
 	if err != nil {
 		return nil
@@ -219,51 +127,54 @@ func (s *Service) movieQueue(ctx context.Context) []domain.TrackedDownload {
 	for _, c := range clients {
 		known[c.ID] = true
 	}
-	out := make([]domain.TrackedDownload, 0, len(all))
+	out := make([]sqlc.DownloadJob, 0, len(all))
 	for _, job := range all {
-		if job.MediaType != string(domain.MediaTypeMovie) || !known[job.ClientID] {
-			continue
+		if job.MediaType == string(mediaType) && known[job.ClientID] {
+			out = append(out, job)
 		}
-		p, live := s.progress.get(job.ID)
-		out = append(out, trackedFromJob(job, p, live))
 	}
-	slices.SortFunc(out, func(a, b domain.TrackedDownload) int {
-		if c := a.AddedAt.Compare(b.AddedAt); c != 0 {
+	slices.SortFunc(out, func(a, b sqlc.DownloadJob) int {
+		if c := jobTime(a.AddedAt).Compare(jobTime(b.AddedAt)); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.DownloadClientID, b.DownloadClientID); c != 0 {
+		if c := cmp.Compare(a.ClientID, b.ClientID); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.ID, b.ID)
+		return cmp.Compare(jobs.DetailsOf(a).ClientDownloadID, jobs.DetailsOf(b).ClientDownloadID)
 	})
 	return out
 }
 
-// movieJobForQueueID finds the live movie job behind a queue id.
-func (s *Service) movieJobForQueueID(ctx context.Context, queueID int64) (sqlc.DownloadJob, bool) {
-	all, err := jobs.Live(ctx, s.store.ReadQueries())
-	if err != nil {
-		return sqlc.DownloadJob{}, false
+// movieQueue is the movie queue: every live movie job of a configured
+// client, oldest first.
+func (s *Service) movieQueue(ctx context.Context) []domain.TrackedDownload {
+	live := s.liveJobs(ctx, domain.MediaTypeMovie)
+	out := make([]domain.TrackedDownload, 0, len(live))
+	for _, job := range live {
+		p, seen := s.progress.get(job.ID)
+		out = append(out, trackedFromJob(job, p, seen))
 	}
-	for _, job := range all {
-		if job.MediaType == string(domain.MediaTypeMovie) && QueueItemID(job.ClientID, job.DownloadID) == queueID {
+	return out
+}
+
+// jobForQueueID finds the live job of mediaType behind a queue id.
+func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType, queueID int64) (sqlc.DownloadJob, bool) {
+	for _, job := range s.liveJobs(ctx, mediaType) {
+		if QueueItemID(job.ClientID, job.DownloadID) == queueID {
 			return job, true
 		}
 	}
 	return sqlc.DownloadJob{}, false
 }
 
-// hasLiveMovieWork reports whether a movie download is still on its way:
+// hasLiveWork reports whether a download is still on its way:
 // grabbed, downloading or waiting for its import.
-func (s *Service) hasLiveMovieWork(ctx context.Context) bool {
+func (s *Service) hasLiveWork(ctx context.Context) bool {
 	all, err := jobs.Live(ctx, s.store.ReadQueries())
 	if err != nil {
 		return false
 	}
 	return slices.ContainsFunc(all, func(job sqlc.DownloadJob) bool {
-		if job.MediaType != string(domain.MediaTypeMovie) {
-			return false
-		}
 		switch domain.DownloadJobState(job.State) {
 		case domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted,
 			domain.DownloadJobImporting, domain.DownloadJobImportBlocked:
@@ -273,26 +184,44 @@ func (s *Service) hasLiveMovieWork(ctx context.Context) bool {
 	})
 }
 
-// movieJobOf returns the movie job of a listed item, if one exists.
-func (s *Service) movieJobOf(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem) (sqlc.DownloadJob, bool) {
+// jobOf returns the job of a listed item, if one exists.
+func (s *Service) jobOf(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem) (sqlc.DownloadJob, bool) {
 	job, err := jobs.Find(ctx, s.store.ReadQueries(), cfg.ID, item.DownloadID, download.Generation(cfg.Kind, item))
-	if err != nil || job.MediaType != string(domain.MediaTypeMovie) {
+	if err != nil {
 		return sqlc.DownloadJob{}, false
 	}
 	return job, true
 }
 
 // trackMovieItem matches a movie item the client lists to its job, creating
-// an external job for an item nothing tracks, and moves the job along as
-// the client reports the item: listed, completed, or downloading again.
-// Failure and import are the full poll's. It records the item's details
-// and live progress, and reports whether the queue entry changed.
+// an external job for an item nothing tracks; see trackItem.
 func (s *Service) trackMovieItem(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, movies []domain.Movie, now time.Time) (sqlc.DownloadJob, bool, error) {
+	return s.trackItem(ctx, cfg, item, now,
+		func(gen string) (sqlc.DownloadJob, error) {
+			return s.createExternalMovieJob(ctx, cfg, item, gen, movies, now)
+		},
+		func(d *jobs.Details) {
+			if d.MovieID == 0 {
+				if m := matchTitleToMovie(item.Title, movies); m != nil {
+					d.MovieID = m.ID
+				}
+			}
+		})
+}
+
+// trackItem matches an item the client lists to its job, creating one with
+// create for an item nothing tracks, and moves the job along as the client
+// reports the item: listed, completed, or downloading again. Failure and
+// import are the full poll's. It records the item's details, with target
+// filling in what the job does not know yet, and its live progress, and
+// reports whether the queue entry changed.
+func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, now time.Time,
+	create func(gen string) (sqlc.DownloadJob, error), target func(*jobs.Details)) (sqlc.DownloadJob, bool, error) {
 	gen := download.Generation(cfg.Kind, item)
 	job, err := jobs.Find(ctx, s.store.ReadQueries(), cfg.ID, item.DownloadID, gen)
 	created := false
 	if errors.Is(err, sql.ErrNoRows) {
-		job, err = s.createExternalMovieJob(ctx, cfg, item, gen, movies, now)
+		job, err = create(gen)
 		created = true
 	}
 	if err != nil {
@@ -328,7 +257,7 @@ func (s *Service) trackMovieItem(ctx context.Context, cfg domain.DownloadClientC
 		case err == nil:
 			job = next
 			if ev == domain.DownloadJobClientResumed {
-				if job, err = s.setMovieJobMessages(ctx, job, nil, now); err != nil {
+				if job, err = s.setJobMessages(ctx, job, nil, now); err != nil {
 					return job, false, err
 				}
 			}
@@ -353,11 +282,7 @@ func (s *Service) trackMovieItem(ctx context.Context, cfg domain.DownloadClientC
 	if item.TotalSize > 0 {
 		next.Size = item.TotalSize
 	}
-	if next.MovieID == 0 {
-		if m := matchTitleToMovie(item.Title, movies); m != nil {
-			next.MovieID = m.ID
-		}
-	}
+	target(&next)
 	if next.QualityJSON == "" {
 		next.QualityJSON = qualityJSON(parser.ParseQuality(next.Title))
 	}
@@ -365,7 +290,7 @@ func (s *Service) trackMovieItem(ctx context.Context, cfg domain.DownloadClientC
 		next.Protocol = item.Protocol
 	}
 	if !reflect.DeepEqual(d, next) {
-		if job, err = s.setMovieJobDetails(ctx, job.ID, next, now); err != nil {
+		if job, err = s.setJobDetails(ctx, job.ID, next, now); err != nil {
 			return job, false, err
 		}
 	}
@@ -380,16 +305,22 @@ func (s *Service) trackMovieItem(ctx context.Context, cfg domain.DownloadClientC
 // createExternalMovieJob tracks a movie item nothing grabbed, as the client
 // first shows it.
 func (s *Service) createExternalMovieJob(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, gen string, movies []domain.Movie, now time.Time) (sqlc.DownloadJob, error) {
+	var d jobs.Details
+	if m := matchTitleToMovie(item.Title, movies); m != nil {
+		d.MovieID = m.ID
+	}
+	return s.createExternalJob(ctx, cfg, item, gen, domain.MediaTypeMovie, d, now)
+}
+
+// createExternalJob tracks an item nothing grabbed, as the client first
+// shows it, with the target its title names.
+func (s *Service) createExternalJob(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, gen string, mediaType domain.MediaType, target jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
 	state := domain.DownloadJobDownloading
 	switch item.Status {
 	case download.ItemStatusCompleted:
 		state = domain.DownloadJobCompleted
 	case download.ItemStatusFailed:
 		state = domain.DownloadJobFailed
-	}
-	var movieID int64
-	if m := matchTitleToMovie(item.Title, movies); m != nil {
-		movieID = m.ID
 	}
 	added := now
 	if item.AddedAt != nil && !item.AddedAt.IsZero() {
@@ -400,7 +331,8 @@ func (s *Service) createExternalMovieJob(ctx context.Context, cfg domain.Downloa
 		var err error
 		job, err = jobs.Create(ctx, q, jobs.New{
 			ClientID: cfg.ID, DownloadID: item.DownloadID, ClientDownloadID: item.DownloadID, Generation: gen,
-			Origin: domain.DownloadJobOriginExternal, MediaType: domain.MediaTypeMovie, MovieID: movieID,
+			Origin: domain.DownloadJobOriginExternal, MediaType: mediaType, MovieID: target.MovieID,
+			SeriesID: target.SeriesID, EpisodeIDs: target.EpisodeIDs, SeasonNumber: target.SeasonNumber,
 			ReleaseTitle: item.Title, Protocol: item.Protocol, QualityJSON: qualityJSON(parser.ParseQuality(item.Title)),
 			Size: item.TotalSize, OutputPath: item.OutputPath, State: state, AddedAt: added,
 		}, now)
@@ -409,16 +341,16 @@ func (s *Service) createExternalMovieJob(ctx context.Context, cfg domain.Downloa
 	return job, err
 }
 
-func (s *Service) setMovieJobMessages(ctx context.Context, job sqlc.DownloadJob, messages []domain.TrackedDownloadStatusMessage, now time.Time) (sqlc.DownloadJob, error) {
+func (s *Service) setJobMessages(ctx context.Context, job sqlc.DownloadJob, messages []domain.TrackedDownloadStatusMessage, now time.Time) (sqlc.DownloadJob, error) {
 	d := jobs.DetailsOf(job)
 	if len(d.Messages) == 0 && len(messages) == 0 || reflect.DeepEqual(d.Messages, messages) {
 		return job, nil
 	}
 	d.Messages = messages
-	return s.setMovieJobDetails(ctx, job.ID, d, now)
+	return s.setJobDetails(ctx, job.ID, d, now)
 }
 
-func (s *Service) setMovieJobDetails(ctx context.Context, id int64, d jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
+func (s *Service) setJobDetails(ctx context.Context, id int64, d jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
 	var job sqlc.DownloadJob
 	err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		var err error
@@ -432,8 +364,8 @@ func message(title string, messages ...string) []domain.TrackedDownloadStatusMes
 	return []domain.TrackedDownloadStatusMessage{{Title: title, Messages: messages}}
 }
 
-// blockMovieJob records why a job cannot import now; the next poll retries.
-func (s *Service) blockMovieJob(ctx context.Context, job sqlc.DownloadJob, title, msg string, now time.Time) (sqlc.DownloadJob, error) {
+// blockJob records why a job cannot import now; the next poll retries.
+func (s *Service) blockJob(ctx context.Context, job sqlc.DownloadJob, title, msg string, now time.Time) (sqlc.DownloadJob, error) {
 	switch domain.DownloadJobState(job.State) {
 	case domain.DownloadJobCompleted, domain.DownloadJobImporting:
 		next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportFailed, "", now)
@@ -442,7 +374,7 @@ func (s *Service) blockMovieJob(ctx context.Context, job sqlc.DownloadJob, title
 		}
 		job = next
 	}
-	return s.setMovieJobMessages(ctx, job, message(title, msg), now)
+	return s.setJobMessages(ctx, job, message(title, msg), now)
 }
 
 // vanishMissesBeforeGone is how many listings in a row must miss an item
@@ -451,10 +383,10 @@ func (s *Service) blockMovieJob(ctx context.Context, job sqlc.DownloadJob, title
 // history, say) is not enough.
 const vanishMissesBeforeGone = 2
 
-// vanishMovieJobs ends every live movie job of a client whose item the
+// vanishJobs ends every live job of a client whose item the
 // client no longer lists: removed at once if its removal was authorised,
 // gone once listings have missed it vanishMissesBeforeGone times in a row.
-func (s *Service) vanishMovieJobs(ctx context.Context, clientID int64, seen map[int64]bool, now time.Time) (bool, error) {
+func (s *Service) vanishJobs(ctx context.Context, clientID int64, seen map[int64]bool, now time.Time) (bool, error) {
 	all, err := jobs.Live(ctx, s.store.ReadQueries())
 	if err != nil {
 		return false, err
@@ -462,7 +394,7 @@ func (s *Service) vanishMovieJobs(ctx context.Context, clientID int64, seen map[
 	changed := false
 	var errs []error
 	for _, job := range all {
-		if job.ClientID != clientID || job.MediaType != string(domain.MediaTypeMovie) || seen[job.ID] {
+		if job.ClientID != clientID || seen[job.ID] {
 			continue
 		}
 		if domain.DownloadJobState(job.State) != domain.DownloadJobRemovalAuthorised && s.progress.missed(job.ID) < vanishMissesBeforeGone {
@@ -499,7 +431,7 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalFailed) {
 		// A failed download's cleanup was cut short: it is retried for the
 		// item it was authorised for.
-		return s.removeFailedAuthorised(ctx, p, job, item, now)
+		return s.removeFailedAuthorised(ctx, p.client, p.cfg, job, item, now)
 	}
 	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalUser) {
 		// The user's removal was cut short: it is still asked for, and
@@ -520,7 +452,7 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 			}
 		}
 		if domain.DownloadJobState(job.State) == domain.DownloadJobFailed && p.cfg.RemoveFailedDownloads {
-			return s.removeFailedMovieDownload(ctx, p, job, item, now)
+			return s.removeFailedDownload(ctx, p.client, p.cfg, job, item, now)
 		}
 		return nil
 	case download.ItemStatusCompleted:
@@ -551,12 +483,12 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 func (s *Service) importMovieJob(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
 	if !job.MovieID.Valid {
 		p.res.Blocked++
-		return s.blockMovieJob(ctx, job, "Unknown movie", fmt.Sprintf("Could not match %q to any movie in library", item.Title), now)
+		return s.blockJob(ctx, job, "Unknown movie", fmt.Sprintf("Could not match %q to any movie in library", item.Title), now)
 	}
 	movie, exists := p.movieByID[job.MovieID.Int64]
 	if !exists {
 		p.res.Blocked++
-		return s.blockMovieJob(ctx, job, "Movie missing", fmt.Sprintf("Movie ID %d no longer exists", job.MovieID.Int64), now)
+		return s.blockJob(ctx, job, "Movie missing", fmt.Sprintf("Movie ID %d no longer exists", job.MovieID.Int64), now)
 	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
 		// An import this process did not finish: the journal recovered
@@ -577,7 +509,7 @@ func (s *Service) importMovieJob(ctx context.Context, p moviePoll, job sqlc.Down
 	if hadExistingFile && job.Origin != string(domain.DownloadJobOriginGrab) {
 		if reason := s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, jobQuality(job), p.settings.mediaManagement); reason != decision.UpgradeRejectNone {
 			p.res.Blocked++
-			return s.blockMovieJob(ctx, job, "Not an upgrade", fmt.Sprintf("Not an upgrade for existing movie file (%s)", reason), now)
+			return s.blockJob(ctx, job, "Not an upgrade", fmt.Sprintf("Not an upgrade for existing movie file (%s)", reason), now)
 		}
 	}
 	started, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportStarted, download.Generation(p.cfg.Kind, item), now)
@@ -615,17 +547,17 @@ func (s *Service) importMovieJob(ctx context.Context, p moviePoll, job sqlc.Down
 			// The import committed; its cleanup did not finish. Finishing
 			// the job retries it and counts the download blocked until it
 			// is done; until then nothing proves the download may go.
-			return s.setMovieJobMessages(ctx, job, message(importCleanupUnfinished, impErr.Error()), now)
+			return s.setJobMessages(ctx, job, message(importCleanupUnfinished, impErr.Error()), now)
 		}
 		p.res.Imported++
 		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
-		return s.setMovieJobMessages(ctx, job, kept, now)
+		return s.setJobMessages(ctx, job, kept, now)
 	}
 	if impErr == nil {
 		impErr = errors.New("no committed import proven for this movie download")
 	}
 	p.res.Blocked++
-	return s.blockMovieJob(ctx, job, "Import failed", impErr.Error(), now)
+	return s.blockJob(ctx, job, "Import failed", impErr.Error(), now)
 }
 
 func (s *Service) announceMovieImport(ctx context.Context, p moviePoll, movie domain.Movie, mf domain.MovieFile, upgrade bool, item download.DownloadItem, now time.Time) {
@@ -649,6 +581,21 @@ func (s *Service) announceMovieImport(ctx context.Context, p moviePoll, movie do
 // keptUnknownGeneration is the message of a download Telecine never
 // removes because its client names no generation for it.
 const keptUnknownGeneration = "The download client gives no way to tell this download from a later one with the same ID, so Telecine never removes it. Remove it in the client once it is no longer needed."
+
+// noRemoval says why an imported job's download stays when no removal is
+// attempted: its client names no generation for it, with completed-download
+// removal on. A reason from an earlier attempt to remove it no longer holds.
+func (s *Service) noRemoval(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, now time.Time) error {
+	var want []domain.TrackedDownloadStatusMessage
+	if job.Generation == "" && cfg.RemoveCompletedDownloads && domain.DownloadJobState(job.State) == domain.DownloadJobImported {
+		want = message(keptInClientTitle, keptUnknownGeneration)
+	}
+	if len(want) == 0 && !hasMessage(job, keptInClientTitle) {
+		return nil
+	}
+	_, err := s.setJobMessages(ctx, job, want, now)
+	return err
+}
 
 // importCleanupUnfinished titles the message of an imported job whose
 // import committed but whose file cleanup has not finished.
@@ -674,11 +621,7 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 	cleanup := hasMessage(job, importCleanupUnfinished)
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
 	if !cleanup && !remove {
-		if job.Generation == "" && p.cfg.RemoveCompletedDownloads && domain.DownloadJobState(job.State) == domain.DownloadJobImported && len(jobs.DetailsOf(job).Messages) == 0 {
-			_, err := s.setMovieJobMessages(ctx, job, message("Download kept in client", keptUnknownGeneration), now)
-			return err
-		}
-		return nil
+		return s.noRemoval(ctx, p.cfg, job, now)
 	}
 	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(job.MovieID.Int64))
 	if err != nil {
@@ -701,12 +644,12 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 	if cleanup {
 		if proof != nil {
 			p.res.Blocked++
-			_, err := s.setMovieJobMessages(ctx, job, message(importCleanupUnfinished, proof.Error()), now)
+			_, err := s.setJobMessages(ctx, job, message(importCleanupUnfinished, proof.Error()), now)
 			return err
 		}
 		p.res.Imported++
 		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
-		if job, err = s.setMovieJobMessages(ctx, job, nil, now); err != nil {
+		if job, err = s.setJobMessages(ctx, job, nil, now); err != nil {
 			return err
 		}
 	}
@@ -722,7 +665,7 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 				return err
 			}
 		}
-		_, err := s.setMovieJobMessages(ctx, job, message(keptInClientTitle, proof.Error()), now)
+		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, proof.Error()), now)
 		return err
 	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
@@ -797,82 +740,99 @@ func (s *Service) failMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 	if err != nil {
 		return job, err
 	}
-	return s.setMovieJobMessages(ctx, next, message("Download failed", failMsg), now)
+	return s.setJobMessages(ctx, next, message("Download failed", failMsg), now)
 }
 
-// removeFailedMovieDownload removes a failed download nothing was imported
+// removeFailedDownload removes a failed download nothing was imported
 // from. One an import read, in any generation, is kept: its files may be
 // all that is left of what the import did not finish.
-func (s *Service) removeFailedMovieDownload(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
-	gen := download.Generation(p.cfg.Kind, item)
+func (s *Service) removeFailedDownload(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+	gen := download.Generation(cfg.Kind, item)
 	if job.Generation != "" {
-		if err := s.failedRemovalStands(ctx, p, job); err != nil {
-			_, err := s.setMovieJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
+		if err := s.failedRemovalStands(ctx, client, cfg, job); err != nil {
+			_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
 			return err
 		}
 	}
 	next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobFailedCleanup, gen, now)
 	switch {
 	case errors.Is(err, jobs.ErrImportedFrom):
-		_, err := s.setMovieJobMessages(ctx, job, message(keptInClientTitle, "an import of this download was started; remove it once its files are no longer needed"), now)
+		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, "an import of this download was started; remove it once its files are no longer needed"), now)
 		return err
 	case errors.Is(err, domain.ErrInvalidStateTransition):
 		// Its generation is unknown: kept (I6).
-		_, err := s.setMovieJobMessages(ctx, job, message(keptInClientTitle, keptUnknownGeneration), now)
+		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, keptUnknownGeneration), now)
 		return err
 	case err != nil:
 		return err
 	}
-	return s.removeFailedAuthorised(ctx, p, next, item, now)
+	return s.removeFailedAuthorised(ctx, client, cfg, next, item, now)
 }
 
 // removeFailedAuthorised removes the item of a failed download whose
 // cleanup is authorised, once the cleanup still stands.
-func (s *Service) removeFailedAuthorised(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
-	if job.MovieID.Valid {
-		// An import of the movie starting now would read the files.
-		lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(job.MovieID.Int64))
+func (s *Service) removeFailedAuthorised(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+	if media, ok := jobMedia(job); ok {
+		// An import of the media starting now would read the files.
+		lock, err := fsjournal.LockMedia(ctx, s.store, media)
 		if err != nil {
 			return err
 		}
 		defer lock.Unlock()
 	}
-	if err := s.failedRemovalStands(ctx, p, job); err != nil {
-		_, err := s.setMovieJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
+	if err := s.failedRemovalStands(ctx, client, cfg, job); err != nil {
+		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
 		return err
 	}
-	return s.removeAuthorised(ctx, p.client, job, item, job.Generation, now)
+	return s.removeAuthorised(ctx, client, job, item, job.Generation, now)
+}
+
+// jobMedia is the movie or series a job's download is for, if one is known.
+func jobMedia(job sqlc.DownloadJob) (fsjournal.Media, bool) {
+	switch {
+	case job.MovieID.Valid:
+		return fsjournal.Movie(job.MovieID.Int64), true
+	case job.SeriesID.Valid:
+		return fsjournal.Series(job.SeriesID.Int64), true
+	}
+	return fsjournal.Media{}, false
 }
 
 // failedRemovalStands checks, just before a failed download's cleanup is
 // authorised or carried out, what the client would delete. A cleanup of
-// the movie recorded before file operations named their job may still
-// need the download's files. The client deletes by ID, so the ID must
-// still name the failed item of the job's generation.
-func (s *Service) failedRemovalStands(ctx context.Context, p moviePoll, job sqlc.DownloadJob) error {
+// the movie or series recorded before file operations named their job may
+// still need the download's files. The client deletes by ID, so the ID
+// must still name the failed item of the job's generation.
+func (s *Service) failedRemovalStands(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob) error {
 	if job.Generation == "" {
 		return errors.New("the client named no generation for this download")
 	}
-	if !job.MovieID.Valid {
-		// A manual import may have read its files into any movie, and
-		// nothing says which: its cleanup cannot be checked.
-		return errors.New("the download names no movie, so whether an import still needs its files cannot be checked")
+	var pending bool
+	var err error
+	switch {
+	case job.MovieID.Valid:
+		pending, err = importer.MovieCleanupPending(ctx, s.store, job.MovieID.Int64)
+	case job.SeriesID.Valid:
+		pending, err = importer.SeriesCleanupPending(ctx, s.store, job.SeriesID.Int64)
+	default:
+		// A manual import may have read its files into any movie or
+		// series, and nothing says which: its cleanup cannot be checked.
+		return errors.New("the download names no movie or series, so whether an import still needs its files cannot be checked")
 	}
-	pending, err := importer.MovieCleanupPending(ctx, s.store, job.MovieID.Int64)
 	if err != nil {
 		return err
 	}
 	if pending {
-		return errors.New("file operations of this movie are unfinished")
+		return errors.New("file operations of this download's media are unfinished")
 	}
-	live, found, err := liveItemOf(ctx, p.client, p.cfg, job)
+	live, found, err := liveItemOf(ctx, client, cfg, job)
 	if err != nil {
 		return err
 	}
 	if !found {
 		return fmt.Errorf("%q is no longer listed by the client", jobs.DetailsOf(job).ClientDownloadID)
 	}
-	if live.Status != download.ItemStatusFailed || download.Generation(p.cfg.Kind, live) != job.Generation {
+	if live.Status != download.ItemStatusFailed || download.Generation(cfg.Kind, live) != job.Generation {
 		return fmt.Errorf("%q changed in the client before removal", strings.TrimSpace(live.DownloadID))
 	}
 	return nil
@@ -1035,4 +995,61 @@ func (s *Service) clientFor(ctx context.Context, clientID int64) (download.Clien
 		return nil, entry.cfg, fmt.Errorf("build download client %q: %w", entry.cfg.Name, err)
 	}
 	return client, entry.cfg, nil
+}
+
+// sameListedID reports whether two listed IDs name one item: exactly for
+// SABnzbd, whose IDs are case-sensitive, regardless of case for the others.
+func sameListedID(kind domain.DownloadClientKind, a, b string) bool {
+	if kind == domain.DownloadClientKindSABnzbd {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+// sameLiveItem lists the client again and checks it still reports the item
+// that was proven, unchanged: a re-added item reuses the ID.
+func sameLiveItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) error {
+	items, err := client.GetItems(ctx)
+	if err != nil {
+		return fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
+	}
+	for _, live := range items {
+		if !sameListedID(cfg.Kind, live.DownloadID, proven.DownloadID) {
+			continue
+		}
+		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||
+			download.Generation(cfg.Kind, live) != download.Generation(cfg.Kind, proven) ||
+			live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
+			return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+}
+
+// grabJob records a grab as its job, in the grab's transaction. A grab the
+// client names like a job still waiting for its item is that job: the
+// client added nothing new. A client that names no download creates none.
+func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID string, mediaType domain.MediaType, target jobs.Details,
+	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, now time.Time) (sqlc.DownloadJob, error) {
+	if strings.TrimSpace(downloadID) == "" {
+		return sqlc.DownloadJob{}, nil
+	}
+	if open, err := jobs.Find(ctx, q, clientID, downloadID, ""); err == nil && open.Generation == "" &&
+		slices.Contains([]domain.DownloadJobState{domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted,
+			domain.DownloadJobImporting, domain.DownloadJobImportBlocked}, domain.DownloadJobState(open.State)) {
+		return open, nil
+	}
+	grabJSON, err := json.Marshal(grab)
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("marshal grab: %w", err)
+	}
+	return jobs.Create(ctx, q, jobs.New{
+		ClientID: clientID, DownloadID: downloadID, ClientDownloadID: downloadID,
+		Origin: domain.DownloadJobOriginGrab, MediaType: mediaType, MovieID: target.MovieID,
+		SeriesID: target.SeriesID, EpisodeIDs: target.EpisodeIDs, SeasonNumber: target.SeasonNumber,
+		ReleaseTitle: release.Title, Protocol: release.Protocol, Indexer: release.Indexer,
+		QualityJSON: qualityJSON(quality), Size: release.Size, GrabJSON: string(grabJSON),
+		State: domain.DownloadJobGrabbed, AddedAt: now,
+	}, now)
 }

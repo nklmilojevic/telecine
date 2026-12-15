@@ -62,14 +62,17 @@ type EpisodeCandidateAssessment struct {
 
 // ImportEpisodeRequest describes a completed TV download (single episode, multi-episode, or season pack).
 type ImportEpisodeRequest struct {
-	Series              domain.Series
-	Episodes            []domain.Episode
-	SourcePath          string
-	SourcePathIsLocal   bool // Preserve an already-resolved local scan path without remote path mapping.
-	DownloadClientID    int64
-	DownloadClientHost  string
-	DownloadID          string
-	DownloadGeneration  string  // download.Generation; "" when the adapter cannot identify a stable one.
+	Series             domain.Series
+	Episodes           []domain.Episode
+	SourcePath         string
+	SourcePathIsLocal  bool // Preserve an already-resolved local scan path without remote path mapping.
+	DownloadClientID   int64
+	DownloadClientHost string
+	DownloadID         string
+	DownloadGeneration string // download.Generation; "" when the adapter cannot identify a stable one.
+	// JobID is the download job the import is for, 0 for none. Its plan,
+	// the placements its groups commit and its move to imported are on it.
+	JobID               int64
 	GrabbedEpisodeIDs   []int64 // Recorded intent; not evidence that an episode was imported.
 	ClientTitle         string  // The title the client reports; a changed title is a different download.
 	SceneName           string
@@ -156,28 +159,24 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return nil, err
 	}
 
-	// Collect already-imported episode IDs for this DownloadID so partial season-pack
-	// retries skip already-imported episodes without falsely skipping remaining ones.
+	// The episodes this download job imported in an earlier attempt, so a
+	// partial season pack's retry skips them without skipping the rest. Only
+	// this job's own imports count: an earlier generation of the same
+	// download ID is another job.
 	importedEpisodeIDs := make(map[int64]struct{})
-	hasLegacyDownloadImport := false
-	if strings.TrimSpace(req.DownloadID) != "" {
-		historyRows, herr := imp.store.ReadQueries().ListHistoryByDownloadID(ctx, req.DownloadID)
-		if herr != nil {
-			return nil, fmt.Errorf("list history by download id: %w", herr)
+	if req.JobID > 0 {
+		prior, err := loadEpisodeJob(ctx, imp.store.ReadQueries(), req.JobID)
+		if err != nil {
+			return nil, err
 		}
-		hasOtherClient := historyHasOtherClientOwnership(historyRows, req.DownloadClientID)
-		for _, h := range historyRows {
-			if h.EventType == string(domain.HistoryEventImported) && h.SeriesID.Valid && h.SeriesID.Int64 == series.ID &&
-				historyRowMatchesClient(h.DataJson, req.DownloadClientID, hasOtherClient) {
-				if h.EpisodeID.Valid && h.EpisodeID.Int64 > 0 {
-					importedEpisodeIDs[h.EpisodeID.Int64] = struct{}{}
-				} else {
-					hasLegacyDownloadImport = true
-				}
+		standing, err := prior.standingImports(ctx, imp.store.ReadQueries())
+		if err != nil {
+			return nil, err
+		}
+		for _, imported := range standing {
+			for _, id := range imported.episodes {
+				importedEpisodeIDs[id] = struct{}{}
 			}
-		}
-		if hasLegacyDownloadImport && len(importedEpisodeIDs) == 0 {
-			return &ImportEpisodeResult{AlreadyImported: true}, nil
 		}
 	}
 
@@ -435,11 +434,11 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 	}
 
-	// The attempt is recorded before anything that can stop the import, so
+	// The plan is recorded before anything that can stop the import, so
 	// the download is kept for it however the import ends.
-	var attemptID int64
+	planned := false
 	var plan episodeImportPlan
-	if req.DownloadGeneration != "" && len(prepared) > 0 {
+	if req.JobID > 0 && len(prepared) > 0 {
 		plan = episodeImportPlan{
 			SourceRoot:  resolvedSource,
 			ClientTitle: strings.TrimSpace(req.ClientTitle),
@@ -480,10 +479,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 		}
 		slices.Sort(plan.Unmatched)
-		attemptID, err = imp.recordEpisodeImportPlan(ctx, req, plan, now)
-		if err != nil {
+		if err := imp.recordEpisodePlan(ctx, req.JobID, plan, now); err != nil {
 			return result, err
 		}
+		planned = true
 	}
 
 	sidecarVideos := make([]sidecarVideo, len(prepared))
@@ -527,9 +526,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		sidecarVideos[i].dest = item.destinationPath
 		sidecarVideos[i].skip = item.alreadyImported || item.destinationNoOp
 	}
-	if attemptID != 0 && len(unplaced) > 0 {
+	if planned && len(unplaced) > 0 {
 		plan.Unplaced = slices.Sorted(slices.Values(unplaced))
-		if _, err := imp.recordEpisodeImportPlan(ctx, req, plan, now); err != nil {
+		if err := imp.recordEpisodePlan(ctx, req.JobID, plan, now); err != nil {
 			return result, err
 		}
 	}
@@ -672,6 +671,11 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			if convErr != nil {
 				return result, convErr
 			}
+			if planned {
+				if err := imp.recordEpisodePresent(ctx, req.JobID, map[string]int64{cand.Path: existingEF.ID}, now); err != nil {
+					return result, err
+				}
+			}
 			appendImportedFiles(ImportedEpisodeFile{
 				EpisodeFile:     efDomain,
 				Episodes:        matchedEpisodes,
@@ -726,13 +730,18 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			seriesDir:   seriesDir,
 			root:        matchedRoot,
 			kept:        buildCommittedEpisodeCleanPaths(seriesDir, matchedRoot, keptPaths),
-			needDigest:  attemptID != 0,
+			needDigest:  planned,
+			jobID:       req.JobID,
 			probeResult: cand.MediaInfo,
 			sidecars:    sidecarPlan[i],
 		}
 		placed, finishErr, err := imp.importEpisodeVideo(ctx, j, lock, video, func(destID fileIdentity, mi *domain.MediaInfo) (func(q *sqlc.Queries) error, *domain.EpisodeFile, error) {
 			newEF.MediaInfo = mi
-			return imp.episodeImportCommit(ctx, series, newEF, matchedEpisodes, supersededRows, existingAtSameInodeID, req, cand.Path, destPath, attemptID, destID, now)
+			var linked *fileIdentity
+			if sameInode {
+				linked = &destID
+			}
+			return imp.episodeImportCommit(ctx, series, newEF, matchedEpisodes, supersededRows, existingAtSameInodeID, req, cand.Path, destPath, linked, now)
 		})
 		result.Kept = append(result.Kept, placed.kept...)
 		if err != nil {
@@ -1059,8 +1068,9 @@ func (imp *Importer) episodeImportCommit(
 	req ImportEpisodeRequest,
 	sourceFilePath string,
 	destPath string,
-	attemptID int64,
-	destID fileIdentity,
+	// linked is the identity of the destination when the library already
+	// held it as a hard link of the source, so the group placed nothing.
+	linked *fileIdentity,
 	now time.Time,
 ) (func(q *sqlc.Queries) error, *domain.EpisodeFile, error) {
 	createParams, err := createEpisodeFileParams(newFile)
@@ -1139,11 +1149,16 @@ func (imp *Importer) episodeImportCommit(
 			}
 		}
 
-		if attemptID != 0 {
-			video := committedEpisodeVideo{
-				EpisodeIDs: episodeIDsForImport(matchedEpisodes), Destination: destPath, Identity: destID,
+		// The group's placement is the job's record of this video; the job
+		// is imported in the commit that completes its plan.
+		if req.JobID > 0 {
+			if linked != nil {
+				receipt := episodeReceipt{EpisodeFileID: efRow.ID, EpisodeIDs: episodeIDsForImport(matchedEpisodes), Destination: destPath, Identity: *linked}
+				if err := recordReceipt(ctx, q, req.JobID, sourceFilePath, receipt, now); err != nil {
+					return err
+				}
 			}
-			if err := recordEpisodeImportCommit(ctx, q, attemptID, efRow.ID, sourceFilePath, video); err != nil {
+			if err := importedWhenComplete(ctx, q, req.JobID, now); err != nil {
 				return err
 			}
 		}
@@ -1170,9 +1185,11 @@ type episodeVideo struct {
 	// kept are the library files that stay after the import; a retired
 	// video's subtitles that share a name with one of them are kept too.
 	kept map[string]struct{}
-	// needDigest asks for the placed file's content digest, which import
-	// receipts and subtitle bindings verify.
-	needDigest  bool
+	// needDigest asks for the placed file's content digest, which subtitle
+	// bindings verify.
+	needDigest bool
+	// jobID is the download job the group is for, 0 for none.
+	jobID       int64
 	probeResult *domain.MediaInfo
 	// sidecars are installed beside the video in its group.
 	sidecars []EpisodeSidecarIntent
@@ -1203,7 +1220,7 @@ func (imp *Importer) importEpisodeVideo(
 	commit func(destID fileIdentity, mi *domain.MediaInfo) (func(q *sqlc.Queries) error, *domain.EpisodeFile, error),
 ) (out placedEpisodeVideo, finishErr, err error) {
 	out.used = v.mode
-	g, err := j.Begin(ctx, lock, 0)
+	g, err := j.Begin(ctx, lock, v.jobID)
 	if err != nil {
 		return out, nil, err
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -130,19 +131,33 @@ func (w *World) AddSeries(ctx context.Context, title string, tvdbID, episodes in
 }
 
 // RecordTVGrab records, at date, the grab that fixes which episodes a
-// download must import.
+// download targets: its download job, as a grab creates it, and the
+// grabbed history row, which nothing reads to decide anything.
 func (w *World) RecordTVGrab(ctx context.Context, date time.Time, seriesID int64, downloadID, title string, episodeIDs ...int64) error {
 	ids, err := json.Marshal(episodeIDs)
 	if err != nil {
 		return err
 	}
-	_, err = w.Store.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-		SeriesID: sql.NullInt64{Int64: seriesID, Valid: true}, SourceTitle: title,
-		EventType: string(domain.HistoryEventGrabbed), DownloadID: downloadID,
-		DataJson: fmt.Sprintf(`{"downloadClientId":%d,"episodeIds":%s}`, w.Client.Config().ID, ids),
-		Date:     date.UTC().Format(time.RFC3339),
+	return w.Store.WithTx(ctx, func(q *sqlc.Queries) error {
+		if _, err := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+			SeriesID: sql.NullInt64{Int64: seriesID, Valid: true}, SourceTitle: title,
+			EventType: string(domain.HistoryEventGrabbed), DownloadID: downloadID,
+			DataJson: fmt.Sprintf(`{"downloadClientId":%d,"episodeIds":%s}`, w.Client.Config().ID, ids),
+			Date:     date.UTC().Format(time.RFC3339),
+		}); err != nil {
+			return err
+		}
+		grab, err := json.Marshal(map[string]string{"title": title})
+		if err != nil {
+			return err
+		}
+		_, err = jobs.Create(ctx, q, jobs.New{
+			ClientID: w.Client.Config().ID, DownloadID: downloadID, Origin: domain.DownloadJobOriginGrab,
+			MediaType: domain.MediaTypeSeries, SeriesID: seriesID, EpisodeIDs: episodeIDs, ReleaseTitle: title,
+			Protocol: w.Client.Protocol(), GrabJSON: string(grab), State: domain.DownloadJobGrabbed, AddedAt: date,
+		}, date)
+		return err
 	})
-	return err
 }
 
 // WriteFile creates a file with content, old enough to count as finished.

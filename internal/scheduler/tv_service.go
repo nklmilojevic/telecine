@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -26,6 +25,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/indexer"
+	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/metadata"
 	"github.com/nklmilojevic/telecine/internal/notify"
@@ -84,12 +84,6 @@ func WithStatsRecorder(stats indexer.StatsRecorder) ServiceOption {
 	}
 }
 
-type historyRecord struct {
-	domain.HistoryEvent
-	SeriesID  *int64
-	EpisodeID *int64
-}
-
 type downloadClientEntry struct {
 	cfg           domain.DownloadClientConfig
 	movieCategory string
@@ -130,74 +124,41 @@ type failedTVRetryTarget struct {
 	seasonNumber *int
 }
 
-// ListTVQueue returns a thread-safe snapshot of active TV tracked downloads.
+// ListTVQueue returns the TV queue: the live series download jobs, with the
+// progress their clients last reported.
 func (s *Service) ListTVQueue() []TrackedTVDownload {
-	return s.tracked.SnapshotTV()
+	return s.tvQueue(s.bgCtx)
 }
 
-// RemoveTVQueueItem removes a TV tracked download from the queue, optionally recording a
+// RemoveTVQueueItem removes a TV download from the queue, optionally recording a
 // series_blocklist entry, deleting it from the download client, and triggering a replacement search.
+// Without removal from the client the job is ignored: it leaves the queue and stays in the client.
 func (s *Service) RemoveTVQueueItem(ctx context.Context, queueID int64, removeFromClient, blocklist, skipRedownload bool) error {
-	tvTD, ok := s.tracked.FindTVByQueueID(queueID)
+	job, ok := s.jobForQueueID(ctx, domain.MediaTypeSeries, queueID)
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
 	}
-
+	p, live := s.progress.get(job.ID)
+	tvTD := tvQueueEntry(job, p, live)
 	now := s.nowFn().UTC()
 	if blocklist && tvTD.SeriesID > 0 {
-		dlHistory, herr := s.loadHistoryRecordsByDownloadID(ctx, tvTD.ID)
-		if herr != nil {
-			return herr
+		cfg := domain.DownloadClientConfig{ID: job.ClientID}
+		if row, err := s.store.ReadQueries().GetDownloadClient(ctx, job.ClientID); err == nil {
+			cfg.Name = row.Name
 		}
-		baseHistory := make([]domain.HistoryEvent, 0, len(dlHistory))
-		for _, hr := range dlHistory {
-			baseHistory = append(baseHistory, hr.HistoryEvent)
-		}
-		meta := buildBlocklistMetadata(tvTD.ID, tvTD.Title, tvTD.Protocol, tvTD.Indexer, tvTD.Quality, baseHistory)
-		qualJSON, qerr := json.Marshal(meta.quality)
-		if qerr != nil {
-			return fmt.Errorf("marshal series blocklist quality: %w", qerr)
-		}
-		langJSON, lerr := json.Marshal(meta.languages)
-		if lerr != nil {
-			return fmt.Errorf("marshal series blocklist languages: %w", lerr)
-		}
-		epIDs := tvTD.EpisodeIDs
-		if epIDs == nil {
-			epIDs = []int64{}
-		}
-		epIDsJSON, eerr := json.Marshal(epIDs)
-		if eerr != nil {
-			return fmt.Errorf("marshal series blocklist episode IDs: %w", eerr)
-		}
-		if _, berr := s.store.WriteQueries().CreateSeriesBlocklist(ctx, sqlc.CreateSeriesBlocklistParams{
-			SeriesID:        tvTD.SeriesID,
-			EpisodeIdsJson:  string(epIDsJSON),
-			SourceTitle:     meta.sourceTitle,
-			QualityJson:     string(qualJSON),
-			LanguagesJson:   string(langJSON),
-			Protocol:        string(tvTD.Protocol),
-			Indexer:         meta.indexerName,
-			IndexerFlags:    0,
-			TorrentInfohash: meta.infoHash,
-			Message:         "Manually blocklisted from queue",
-			PublishedDate:   meta.pubDateNull,
-			Date:            now.Format(time.RFC3339Nano),
-		}); berr != nil {
-			return fmt.Errorf("record series blocklist item: %w", berr)
+		if err := s.recordTVFailure(ctx, cfg, job, download.DownloadItem{DownloadID: tvTD.ID}, "", "Manually blocklisted from queue", now); err != nil {
+			return fmt.Errorf("record series blocklist item: %w", err)
 		}
 	}
-
 	if removeFromClient {
-		if err := s.removeItemFromClient(ctx, tvTD.DownloadClientID, tvTD.ID); err != nil {
+		if err := s.removeForUser(ctx, job, now); err != nil {
 			return err
 		}
+	} else if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {
+		return err
 	}
-
-	removed, existed := s.tracked.RemoveEntry(tvTD.DownloadClientID, tvTD.ID)
-	if existed {
-		s.publishEvent(EventQueueUpdated, EventActionDeleted, removed.toTVDownload())
-	}
+	s.progress.drop(job.ID)
+	s.publishEvent(EventQueueUpdated, EventActionDeleted, tvTD)
 
 	if !skipRedownload && blocklist && tvTD.SeriesID > 0 {
 		switch {
@@ -728,7 +689,19 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 		return TrackedTVDownload{}, fmt.Errorf("marshal grabbed TV history data: %w", err)
 	}
 
+	grab := grabInfo{
+		Title: release.Title, GUID: release.GUID, InfoHash: strings.ToUpper(infoHash),
+		PublishedDate: dataMap["publishedDate"], Languages: langs,
+	}
+	// The grab is a job from here on, recorded with its history rows.
+	var job sqlc.DownloadJob
 	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		var err error
+		job, err = grabJob(ctx, q, entry.cfg.ID, downloadID, domain.MediaTypeSeries,
+			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, grab, now)
+		if err != nil {
+			return err
+		}
 		if len(episodes) > 0 {
 			for _, ep := range episodes {
 				if _, herr := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
@@ -773,14 +746,14 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 		return TrackedTVDownload{}, err
 	}
 
-	td := domain.NewTrackedDownload(downloadID, entry.cfg.ID, release.Title, release.Protocol, now)
-	td.Indexer = release.Indexer
-	td.Size = release.Size
-	if release.Size > 0 {
-		td.SizeLeft = release.Size
+	tvTD := TrackedTVDownload{
+		TrackedDownload: domain.NewTrackedDownload(downloadID, entry.cfg.ID, release.Title, release.Protocol, now),
+		QueueID:         QueueItemID(entry.cfg.ID, downloadID), MediaType: domain.MediaTypeSeries,
+		SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum,
 	}
-	td.Quality = &quality
-	tvTD := s.tracked.UpsertTV(td, series.ID, epIDs, seasonNum)
+	if job.ID > 0 {
+		tvTD = tvQueueEntry(job, liveProgress{}, false)
+	}
 
 	s.publishEvent(EventEpisodeGrabbed, EventActionCreated, tvTD)
 	s.publishEvent(EventQueueUpdated, EventActionUpdated, s.ListTVQueue())
@@ -1408,382 +1381,6 @@ func (s *Service) evaluateAndGrabTVReleases(
 
 const keptInClientTitle = "Download kept in client"
 
-// clearKeptInClient drops the previous pass's removal warning, which an
-// imported item keeps because its status is not reset when the poll skips the
-// import.
-func clearKeptInClient(td *domain.TrackedDownload) {
-	kept := td.StatusMessages[:0:0]
-	for _, msg := range td.StatusMessages {
-		if msg.Title != keptInClientTitle {
-			kept = append(kept, msg)
-		}
-	}
-	td.StatusMessages = kept
-	if len(kept) == 0 && td.Status == domain.TrackedDownloadStatusWarning {
-		td.Status = domain.TrackedDownloadStatusOk
-	}
-}
-
-func (s *Service) processPolledTVItem(
-	ctx context.Context,
-	client download.Client,
-	entry downloadClientEntry,
-	clientHost string,
-	allowedDirs []string,
-	item download.DownloadItem,
-	tvState *tvDecisionState,
-	dlHistory []historyRecord,
-	settings loadedSettings,
-	imp *importer.Importer,
-	now time.Time,
-	res *DownloadPollResult,
-	failedTargets *[]failedTVRetryTarget,
-	seenFailedSeries map[int64]struct{},
-	tvQueueChanged *bool,
-	pollErrors *[]error,
-) {
-	baseHistory := unwrapHistoryEvents(dlHistory)
-	td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(entry.cfg.ID, item, *tvState, dlHistory, now)
-	prevSnap := snapshotTrackedChange(td)
-
-	completionKey := completionKeyForItem(entry.cfg, item, domain.MediaTypeSeries, seriesID)
-	removeProven := func(ctx context.Context, remove func(context.Context) error) error {
-		series, ok := tvState.seriesByID[seriesID]
-		if !ok || imp == nil {
-			return importer.ErrEpisodeDownloadUnproven
-		}
-		mappings, err := s.loadRemotePathMappings(ctx)
-		if err != nil {
-			return err
-		}
-		// The folder the client would delete now, resolved as the import resolved it.
-		source, _, err := importer.EnsureContainedInAny(allowedDirs, importer.ApplyRemotePathMappings(clientHost, item.OutputPath, mappings))
-		if err != nil {
-			return err
-		}
-		return imp.RemoveProvenEpisodeDownload(ctx, completionKey.episodeDownload(item.Title), s.resolveTVSeriesDir(ctx, series, settings.tvNaming), source, remove)
-	}
-	keepUnproven := func(td *domain.TrackedDownload, completion downloadCompletionDecision) {
-		clearKeptInClient(td)
-		if err := completion.removeCompletedItem(ctx, client, entry.cfg, item, removeProven); err != nil {
-			td.Warn(keptInClientTitle, err.Error())
-		}
-	}
-	completion, merr := s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
-	completion.reconcileTracked(&td, now)
-	if merr != nil || completion.state.imported() {
-		if merr != nil {
-			*pollErrors = append(*pollErrors, merr)
-		}
-		keepUnproven(&td, completion)
-		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-		if prevSnap.changed(td) {
-			*tvQueueChanged = true
-		}
-		return
-	}
-	if completion.state != downloadNeedsRecovery && hasHistoryEventType(baseHistory, domain.HistoryEventFailed) {
-		fastForwardTrackedState(&td, domain.TrackedDownloadStateFailed, now)
-		s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-		if prevSnap.changed(td) {
-			*tvQueueChanged = true
-		}
-		return
-	}
-
-	syncTrackedDownloadFromItemWithOptions(&td, item, now, completion.state != downloadNeedsRecovery)
-
-	switch item.Status {
-	case download.ItemStatusFailed:
-		if completion.state == downloadNeedsRecovery {
-			td.State = domain.TrackedDownloadStateImportBlocked
-			break
-		}
-		target, ferr := s.handleFailedTVDownload(ctx, client, entry.cfg, item, &td, seriesID, epIDs, seasonNum, *tvState, dlHistory, now)
-		if ferr != nil {
-			*pollErrors = append(*pollErrors, ferr)
-		} else {
-			res.Failed++
-			if target.seriesID > 0 {
-				if _, seen := seenFailedSeries[target.seriesID]; !seen {
-					seenFailedSeries[target.seriesID] = struct{}{}
-					*failedTargets = append(*failedTargets, target)
-				}
-			}
-		}
-
-	case download.ItemStatusCompleted:
-		if !settings.tvMediaManagement.enableCompletedDownloadHandling {
-			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if prevSnap.changed(td) {
-				*tvQueueChanged = true
-			}
-			return
-		}
-		if seriesID <= 0 {
-			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
-				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
-			}
-			td.Warn("Unknown series", fmt.Sprintf("Could not match %q to any series in library", item.Title))
-			res.Blocked++
-			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if prevSnap.changed(td) {
-				*tvQueueChanged = true
-			}
-			return
-		}
-
-		series, exists := tvState.seriesByID[seriesID]
-		if !exists {
-			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
-				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
-			}
-			td.Warn("Series missing", fmt.Sprintf("Series ID %d no longer exists", seriesID))
-			res.Blocked++
-			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if prevSnap.changed(td) {
-				*tvQueueChanged = true
-			}
-			return
-		}
-		if tvState.staleSeries[series.ID] {
-			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
-				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
-			}
-			td.Warn("Series state stale", fmt.Sprintf("Skipped import for series %d after earlier state refresh error", series.ID))
-			res.Blocked++
-			s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-			if prevSnap.changed(td) {
-				*tvQueueChanged = true
-			}
-			return
-		}
-
-		grabHistory, gerr := s.currentGrabHistory(ctx, completionKey, dlHistory)
-		if gerr != nil {
-			*pollErrors = append(*pollErrors, gerr)
-			grabHistory = nil
-		}
-		sceneName := completionKey.releaseName(item.Title, grabHistory)
-
-		seriesDir := s.resolveTVSeriesDir(ctx, series, settings.tvNaming)
-
-		grabbedEpIDs := grabbedEpisodeIDsFromHistory(completionKey, grabHistory)
-		var assessed []importer.EpisodeCandidateAssessment
-		validateCandidates := func(candidates []importer.EpisodeCandidateAssessment) error {
-			assessed = candidates
-			toValidate := unapprovedGrabCandidates(candidates, grabbedEpIDs)
-			if err := s.validateCompletedTVUpgradeCandidates(series, *tvState, sceneName, settings.tvMediaManagement, toValidate); err != nil {
-				return err
-			}
-			return s.validateTVImportFreeSpace(series, seriesDir, settings.tvMediaManagement, "", item.Protocol, item.CanMoveFiles, candidates)
-		}
-
-		impRes, impErr := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:              series,
-			Episodes:            tvState.episodesBySeries[series.ID],
-			SourcePath:          item.OutputPath,
-			DownloadClientID:    entry.cfg.ID,
-			DownloadClientHost:  clientHost,
-			DownloadID:          item.DownloadID,
-			DownloadGeneration:  completionKey.generation,
-			GrabbedEpisodeIDs:   slices.Collect(maps.Keys(grabbedEpIDs)),
-			ClientTitle:         item.Title,
-			SceneName:           sceneName,
-			Naming:              settings.tvNaming,
-			CustomFormats:       tvState.formats,
-			ExtraFileExtensions: settings.tvMediaManagement.extraFileExtensions,
-			AllowedDownloadDirs: allowedDirs,
-			Protocol:            item.Protocol,
-			CanMoveFiles:        item.CanMoveFiles,
-			ValidateCandidates:  validateCandidates,
-		})
-
-		if impErr == nil {
-			impErr = validateTVDownloadImportResult(completionKey, series, seriesDir, tvState.episodesBySeries[series.ID], item, dlHistory, assessed, impRes)
-		}
-
-		if impErr == nil {
-			cerr := imp.CompleteEpisodeDownload(ctx, completionKey.episodeDownload(item.Title), seriesDir)
-			switch {
-			case errors.Is(cerr, importer.ErrEpisodeDownloadUnproven):
-				// A subtitle left behind by an import from before subtitles
-				// joined their video's group keeps the download until
-				// someone installs it; a journal-proven download has none.
-				if impErr = s.checkUninstalledTVSidecars(ctx, series, seriesDir, item, clientHost, allowedDirs, settings, impRes); impErr != nil {
-					break
-				}
-				// Remember the import so it is not repeated; this never authorizes removal.
-				completion, impErr = s.persistDownloadCompletion(ctx, completionKey, now)
-			case cerr != nil:
-				impErr = cerr
-			default:
-				completion, impErr = s.decideDownloadCompletion(ctx, completionKey, item.Title, dlHistory)
-				if impErr == nil && completion.state != downloadComplete {
-					impErr = errors.New("the import record does not show this download as imported")
-				}
-			}
-		}
-
-		if impErr == nil && completion.state.imported() {
-			// Refresh in-memory tvState so subsequent completed downloads for the same episode
-			// in this poll cycle see the newly imported EpisodeFileID and EpisodeFile.
-			if impRes != nil {
-				updateTVStateAfterImport(tvState, series.ID, impRes)
-			}
-			completion.reconcileTracked(&td, now)
-			res.Imported++
-			_ = client.MarkItemAsImported(ctx, item.DownloadID)
-			keepUnproven(&td, completion)
-			if impRes != nil && !impRes.AlreadyImported {
-				s.emitTVImportEffects(ctx, series, impRes, entry.cfg.Name, item.DownloadID, now)
-			}
-		} else {
-			// A multi-file import may have committed earlier episodes before failing on a later
-			// file or sidecar. Refresh series episode/file maps from SQLite so subsequent items
-			// in the same poll cycle evaluate against committed state, and emit effects for any
-			// newly committed files so retries (which skip them via history) do not lose events.
-			var upgErr *tvUpgradeRejectedError
-			isUpgradeReject := errors.As(impErr, &upgErr)
-			if !isUpgradeReject {
-				if rerr := s.refreshSeriesTVState(ctx, tvState, series.ID); rerr != nil {
-					if impRes != nil && len(impRes.ImportedFiles) > 0 {
-						updateTVStateAfterImport(tvState, series.ID, impRes)
-					}
-					if tvState.staleSeries == nil {
-						tvState.staleSeries = make(map[int64]bool)
-					}
-					tvState.staleSeries[series.ID] = true
-				}
-				if impRes != nil && len(impRes.ImportedFiles) > 0 {
-					s.emitTVImportEffects(ctx, series, impRes, entry.cfg.Name, item.DownloadID, now)
-				}
-			}
-
-			// Completed TV download import errors must block for retry/manual inspection
-			// rather than blocklisting and deleting a valid completed download.
-			if td.State != domain.TrackedDownloadStateImportBlocked && !td.State.IsTerminal() {
-				_ = td.Transition(domain.TrackedDownloadStateImportBlocked)
-			}
-			title := "Import blocked"
-			msg := impErr.Error()
-			if isUpgradeReject {
-				title = "Not an upgrade"
-			} else if !isBlockedTVImportErr(impErr) {
-				title = "Import failed"
-			}
-			td.Warn(title, msg)
-			res.Blocked++
-		}
-	}
-
-	s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-	if prevSnap.changed(td) {
-		*tvQueueChanged = true
-	}
-}
-
-func validateTVDownloadImportResult(key downloadCompletionKey, series domain.Series, seriesDir string, episodes []domain.Episode, item download.DownloadItem, history []historyRecord, assessed []importer.EpisodeCandidateAssessment, result *importer.ImportEpisodeResult) error {
-	if result == nil {
-		return fmt.Errorf("%w: import returned no committed episode files", importer.ErrNoMatchedEpisodes)
-	}
-	for _, skipped := range result.SkippedFiles {
-		if skipped.Reason == "unmatched episode" {
-			return fmt.Errorf("%w: download contains an unmatched video %q", importer.ErrNoMatchedEpisodes, skipped.Path)
-		}
-	}
-
-	// Grab history defines the target; import history describes only the members that committed.
-	var expected []int64
-	var grabTitle string
-	priorImports := make(map[int64]struct{})
-	for _, event := range history {
-		switch {
-		case key.matchesCurrentImport(event):
-			if event.EpisodeID != nil && *event.EpisodeID > 0 {
-				priorImports[*event.EpisodeID] = struct{}{}
-			}
-		case event.EventType == domain.HistoryEventGrabbed && key.matchesHistoryMedia(event):
-			if grabTitle == "" {
-				grabTitle = strings.TrimSpace(event.SourceTitle)
-			}
-			if event.EpisodeID != nil && *event.EpisodeID > 0 {
-				expected = append(expected, *event.EpisodeID)
-			}
-			if raw := strings.TrimSpace(event.Data["episodeIds"]); raw != "" {
-				ids, err := decodeInt64Slice(raw)
-				if err != nil {
-					return fmt.Errorf("decode grabbed history episodeIds: %w", err)
-				}
-				for _, id := range ids {
-					if id > 0 {
-						expected = append(expected, id)
-					}
-				}
-			}
-		}
-	}
-	if len(expected) == 0 {
-		parsed := parser.ParseEpisodeTitleDetailed(item.Title)
-		if parsed == nil {
-			parsed = parser.ParseEpisodePathDetailed(item.OutputPath)
-		}
-		if parsed == nil && grabTitle != "" {
-			parsed = parser.ParseEpisodeTitleDetailed(grabTitle)
-		}
-		if parsed != nil {
-			for _, ep := range decision.MatchParsedEpisodes(series, episodes, parsed.Episode, parsed.SeasonNumbers) {
-				expected = append(expected, ep.ID)
-			}
-		}
-	}
-
-	sourceByEpisode := make(map[int64]string)
-	for _, candidate := range assessed {
-		for _, episode := range candidate.Episodes {
-			sourceByEpisode[episode.ID] = candidate.SourcePath
-		}
-	}
-	committed := make(map[int64]struct{})
-	for _, file := range result.ImportedFiles {
-		if file.EpisodeFile.ID <= 0 || file.EpisodeFile.SeriesID != series.ID {
-			continue
-		}
-		path := episodeFileFullPath(seriesDir, series, file.EpisodeFile)
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: imported episode file %q is not present as a regular file", importer.ErrNoMatchedEpisodes, path)
-		}
-		for _, episode := range file.Episodes {
-			if file.AlreadyImported {
-				source := sourceByEpisode[episode.ID]
-				if _, owned := priorImports[episode.ID]; !owned {
-					sameFile := false
-					if source != "" {
-						sameFile, _ = importer.SameFile(source, path)
-					}
-					if !sameFile {
-						return fmt.Errorf("%w: no import proven for episode %d of this download", importer.ErrNoMatchedEpisodes, episode.ID)
-					}
-				}
-				if source == "" && len(expected) == 0 {
-					return fmt.Errorf("%w: cannot verify the full download from history without expected episodes", importer.ErrNoMatchedEpisodes)
-				}
-			}
-			committed[episode.ID] = struct{}{}
-		}
-	}
-	if len(committed) == 0 {
-		return fmt.Errorf("%w: import returned no committed episode files", importer.ErrNoMatchedEpisodes)
-	}
-	for _, id := range expected {
-		if _, ok := committed[id]; !ok {
-			return fmt.Errorf("%w: download did not import expected episode %d", importer.ErrNoMatchedEpisodes, id)
-		}
-	}
-	return nil
-}
-
 func updateTVStateAfterImport(tvState *tvDecisionState, seriesID int64, impRes *importer.ImportEpisodeResult) {
 	if tvState == nil || impRes == nil {
 		return
@@ -2251,36 +1848,6 @@ func evaluateCompletedTVEpisodeUpgrade(
 	return decision.IsUpgradable(profile, current, currentCFs, candidate, candidateCFs, properType)
 }
 
-func grabbedEpisodeIDsFromHistory(key downloadCompletionKey, dlHistory []historyRecord) map[int64]struct{} {
-	ids := make(map[int64]struct{})
-	var seenLists map[string]struct{}
-	for _, ev := range dlHistory {
-		if ev.EventType != domain.HistoryEventGrabbed || !key.matchesHistoryMedia(ev) {
-			continue
-		}
-		if ev.EpisodeID != nil && *ev.EpisodeID > 0 {
-			ids[*ev.EpisodeID] = struct{}{}
-		}
-		if rawIDs := ev.Data["episodeIds"]; rawIDs != "" {
-			if seenLists == nil {
-				seenLists = make(map[string]struct{})
-			}
-			if _, seen := seenLists[rawIDs]; seen {
-				continue
-			}
-			seenLists[rawIDs] = struct{}{}
-			if decoded, err := decodeInt64Slice(rawIDs); err == nil {
-				for _, id := range decoded {
-					if id > 0 {
-						ids[id] = struct{}{}
-					}
-				}
-			}
-		}
-	}
-	return ids
-}
-
 func unapprovedGrabCandidates(
 	candidates []importer.EpisodeCandidateAssessment,
 	grabbedEpIDs map[int64]struct{},
@@ -2543,20 +2110,6 @@ func isBlockedTVImportErr(err error) bool {
 		errors.Is(err, importer.ErrAmbiguousEpisodeCandidates) ||
 		errors.Is(err, importer.ErrSidecarDestinationConflict) ||
 		errors.Is(err, ErrInsufficientDiskSpace)
-}
-
-func resolveTVSeriesIDForDownload(item download.DownloadItem, tvState tvDecisionState, dlHistory []historyRecord) int64 {
-	for _, ev := range dlHistory {
-		if ev.SeriesID != nil && *ev.SeriesID > 0 {
-			return *ev.SeriesID
-		}
-	}
-	if len(tvState.series) > 0 {
-		if ser := matchTitleToSeries(item.Title, tvState.series); ser != nil {
-			return ser.ID
-		}
-	}
-	return 0
 }
 
 func hasAlreadyImportedEpisodeFiles(impRes *importer.ImportEpisodeResult) bool {
@@ -3047,322 +2600,6 @@ func isTVSubtitleTagToken(tok string) bool {
 	}
 }
 
-func (s *Service) reconcileTrackedTVDownload(
-	clientID int64,
-	item download.DownloadItem,
-	tvState tvDecisionState,
-	dlHistory []historyRecord,
-	now time.Time,
-) (domain.TrackedDownload, int64, []int64, *int) {
-	if existing, ok := s.tracked.GetEntry(clientID, item.DownloadID); ok && existing.mediaType == domain.MediaTypeSeries {
-		seriesID := existing.seriesID
-		epIDs := existing.episodeIDs
-		seasonNum := existing.seasonNumber
-		if seriesID <= 0 {
-			s.linkTrackedTVMetadata(&existing.td, &seriesID, &epIDs, &seasonNum, item, tvState, dlHistory)
-		}
-		return existing.td, seriesID, epIDs, seasonNum
-	}
-
-	addedAt := now
-	if item.AddedAt != nil && !item.AddedAt.IsZero() {
-		addedAt = item.AddedAt.UTC()
-	}
-	td := domain.NewTrackedDownload(item.DownloadID, clientID, item.Title, item.Protocol, addedAt)
-	td.OutputPath = item.OutputPath
-	td.Size = item.TotalSize
-
-	var (
-		seriesID  int64
-		epIDs     []int64
-		seasonNum *int
-	)
-	s.linkTrackedTVMetadata(&td, &seriesID, &epIDs, &seasonNum, item, tvState, dlHistory)
-	return td, seriesID, epIDs, seasonNum
-}
-
-func (s *Service) linkTrackedTVMetadata(
-	td *domain.TrackedDownload,
-	seriesID *int64,
-	epIDs *[]int64,
-	seasonNum **int,
-	item download.DownloadItem,
-	tvState tvDecisionState,
-	dlHistory []historyRecord,
-) {
-	seenEp := make(map[int64]struct{})
-	addEpID := func(id int64) {
-		if id <= 0 {
-			return
-		}
-		if _, ok := seenEp[id]; ok {
-			return
-		}
-		seenEp[id] = struct{}{}
-		*epIDs = append(*epIDs, id)
-	}
-
-	hasGrabbedEpIDs := false
-	for _, ev := range dlHistory {
-		if ev.SeriesID != nil && *ev.SeriesID > 0 && *seriesID == 0 {
-			*seriesID = *ev.SeriesID
-		}
-		if ev.EpisodeID != nil && *ev.EpisodeID > 0 {
-			addEpID(*ev.EpisodeID)
-			if ev.EventType == domain.HistoryEventGrabbed {
-				hasGrabbedEpIDs = true
-			}
-		}
-		if rawIDs := ev.Data["episodeIds"]; rawIDs != "" {
-			if decoded, err := decodeInt64Slice(rawIDs); err == nil {
-				for _, id := range decoded {
-					addEpID(id)
-					if ev.EventType == domain.HistoryEventGrabbed && id > 0 {
-						hasGrabbedEpIDs = true
-					}
-				}
-			}
-		}
-		if (td.Quality == nil || td.Quality.Quality.ID == 0) && ev.Quality.Quality.ID != 0 {
-			q := ev.Quality
-			td.Quality = &q
-		}
-		if td.Indexer == "" && ev.Data["indexer"] != "" {
-			td.Indexer = ev.Data["indexer"]
-		}
-	}
-
-	if *seriesID == 0 && len(tvState.series) > 0 {
-		if ser := matchTitleToSeries(item.Title, tvState.series); ser != nil {
-			*seriesID = ser.ID
-		}
-	}
-	if *seriesID > 0 && !hasGrabbedEpIDs {
-		if ser, ok := tvState.seriesByID[*seriesID]; ok {
-			parsedRes := parseEpisodeOrSeasonTitle(item.Title)
-			if parsedRes != nil && parsedRes.Episode != nil {
-				matched := decision.MatchParsedEpisodes(ser, tvState.episodesBySeries[ser.ID], parsedRes.Episode, parsedRes.SeasonNumbers)
-				for _, ep := range matched {
-					addEpID(ep.ID)
-				}
-			}
-		}
-	}
-	if *seasonNum == nil {
-		for _, id := range *epIDs {
-			if ep, ok := tvState.episodesByID[id]; ok {
-				sn := ep.SeasonNumber
-				*seasonNum = &sn
-				break
-			}
-		}
-	}
-	if td.Quality == nil {
-		q := parser.ParseQuality(item.Title)
-		if q.Quality.ID != 0 {
-			td.Quality = &q
-		}
-	}
-}
-
-func (s *Service) handleFailedTVDownload(
-	ctx context.Context,
-	client download.Client,
-	clientCfg domain.DownloadClientConfig,
-	item download.DownloadItem,
-	td *domain.TrackedDownload,
-	seriesID int64,
-	epIDs []int64,
-	seasonNum *int,
-	tvState tvDecisionState,
-	dlHistory []historyRecord,
-	now time.Time,
-) (failedTVRetryTarget, error) {
-	if td.State != domain.TrackedDownloadStateFailed && !td.State.IsTerminal() {
-		_ = td.Transition(domain.TrackedDownloadStateFailed)
-	}
-	failMsg := strings.TrimSpace(item.Message)
-	if failMsg == "" && len(td.StatusMessages) > 0 {
-		last := td.StatusMessages[len(td.StatusMessages)-1]
-		if len(last.Messages) > 0 {
-			failMsg = strings.Join(last.Messages, "; ")
-		}
-	}
-	if failMsg == "" {
-		failMsg = "Download failed"
-	}
-
-	baseHistory := make([]domain.HistoryEvent, 0, len(dlHistory))
-	for _, hr := range dlHistory {
-		baseHistory = append(baseHistory, hr.HistoryEvent)
-		if seriesID == 0 && hr.SeriesID != nil && *hr.SeriesID > 0 {
-			seriesID = *hr.SeriesID
-		}
-		if hr.EpisodeID != nil && *hr.EpisodeID > 0 && !slices.Contains(epIDs, *hr.EpisodeID) {
-			epIDs = append(epIDs, *hr.EpisodeID)
-		}
-	}
-
-	meta := buildBlocklistMetadata(item.DownloadID, item.Title, item.Protocol, td.Indexer, td.Quality, baseHistory)
-	qualJSON, err := json.Marshal(meta.quality)
-	if err != nil {
-		return failedTVRetryTarget{}, fmt.Errorf("marshal failed TV quality: %w", err)
-	}
-	langJSON, err := json.Marshal(meta.languages)
-	if err != nil {
-		return failedTVRetryTarget{}, fmt.Errorf("marshal failed TV languages: %w", err)
-	}
-	epIDSlice := epIDs
-	if epIDSlice == nil {
-		epIDSlice = []int64{}
-	}
-	epIDsJSON, err := json.Marshal(epIDSlice)
-	if err != nil {
-		return failedTVRetryTarget{}, fmt.Errorf("marshal failed TV episode IDs: %w", err)
-	}
-	dataMap := map[string]string{
-		"message":        failMsg,
-		"downloadClient": clientCfg.Name,
-		"indexer":        meta.indexerName,
-		"episodeIds":     string(epIDsJSON),
-	}
-	if clientCfg.ID > 0 {
-		dataMap["downloadClientId"] = strconv.FormatInt(clientCfg.ID, 10)
-	}
-	dataJSON, err := json.Marshal(dataMap)
-	if err != nil {
-		return failedTVRetryTarget{}, fmt.Errorf("marshal failed TV history data: %w", err)
-	}
-
-	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		if seriesID > 0 {
-			if _, berr := q.CreateSeriesBlocklist(ctx, sqlc.CreateSeriesBlocklistParams{
-				SeriesID:        seriesID,
-				EpisodeIdsJson:  string(epIDsJSON),
-				SourceTitle:     meta.sourceTitle,
-				QualityJson:     string(qualJSON),
-				LanguagesJson:   string(langJSON),
-				Protocol:        string(item.Protocol),
-				Indexer:         meta.indexerName,
-				IndexerFlags:    0,
-				TorrentInfohash: meta.infoHash,
-				Message:         failMsg,
-				PublishedDate:   meta.pubDateNull,
-				Date:            now.Format(time.RFC3339Nano),
-			}); berr != nil {
-				return fmt.Errorf("insert series_blocklist item: %w", berr)
-			}
-		}
-
-		var seriesNull sql.NullInt64
-		if seriesID > 0 {
-			seriesNull = sql.NullInt64{Int64: seriesID, Valid: true}
-		}
-		if len(epIDSlice) > 0 {
-			for _, epID := range epIDSlice {
-				if _, herr := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-					SeriesID:      seriesNull,
-					EpisodeID:     sql.NullInt64{Int64: epID, Valid: true},
-					SourceTitle:   meta.sourceTitle,
-					QualityJson:   string(qualJSON),
-					LanguagesJson: string(langJSON),
-					EventType:     string(domain.HistoryEventFailed),
-					DownloadID:    item.DownloadID,
-					DataJson:      string(dataJSON),
-					Date:          now.Format(time.RFC3339Nano),
-				}); herr != nil {
-					return fmt.Errorf("insert failed series history event: %w", herr)
-				}
-			}
-			return nil
-		}
-
-		if _, herr := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-			SeriesID:      seriesNull,
-			EpisodeID:     sql.NullInt64{},
-			SourceTitle:   meta.sourceTitle,
-			QualityJson:   string(qualJSON),
-			LanguagesJson: string(langJSON),
-			EventType:     string(domain.HistoryEventFailed),
-			DownloadID:    item.DownloadID,
-			DataJson:      string(dataJSON),
-			Date:          now.Format(time.RFC3339Nano),
-		}); herr != nil {
-			return fmt.Errorf("insert failed series history event: %w", herr)
-		}
-		return nil
-	})
-	if err != nil {
-		return failedTVRetryTarget{}, err
-	}
-
-	keepForCleanup := false
-	if clientCfg.RemoveFailedDownloads {
-		// Any import of this download keeps it, in any generation: a failed
-		// Usenet item names none, and a torrent added again over the same
-		// files gets a new one. A torrent that reports no added time may have
-		// had an import nothing recorded.
-		torrent := clientCfg.Kind == domain.DownloadClientKindQBittorrent || clientCfg.Kind == domain.DownloadClientKindTransmission
-		attempted := torrent && download.Generation(clientCfg.Kind, item) == ""
-		if !attempted {
-			var aerr error
-			if attempted, aerr = importer.EpisodeDownloadImportAttempted(ctx, s.store, clientCfg.ID, item.DownloadID); aerr != nil {
-				return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, aerr
-			}
-		}
-		if attempted {
-			keepForCleanup = true
-			td.Warn("Download kept in client", "an import of this download was started; remove it once its files are no longer needed")
-		}
-	}
-	if clientCfg.RemoveFailedDownloads && seriesID > 0 && !keepForCleanup {
-		// Unfinished import cleanup may still read this download's files.
-		pendingCleanup, perr := importer.SeriesCleanupPending(ctx, s.store, seriesID)
-		if perr != nil {
-			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, perr
-		}
-		keepForCleanup = pendingCleanup
-		if keepForCleanup {
-			td.Warn("Download kept in client", "import cleanup for this series is still pending")
-		}
-	}
-	if clientCfg.RemoveFailedDownloads && !keepForCleanup {
-		if rerr := client.RemoveItem(ctx, item.DownloadID, true); rerr != nil && !errors.Is(rerr, download.ErrReadOnly) {
-			return failedTVRetryTarget{seriesID: seriesID, episodeIDs: epIDs, seasonNumber: seasonNum}, fmt.Errorf("remove failed TV download %q from %q: %w", item.DownloadID, clientCfg.Name, rerr)
-		}
-	}
-
-	if seriesID > 0 {
-		if ser, ok := tvState.seriesByID[seriesID]; ok {
-			eps := make([]domain.Episode, 0, len(epIDs))
-			for _, id := range epIDs {
-				if ep, eok := tvState.episodesByID[id]; eok {
-					eps = append(eps, ep)
-				}
-			}
-			serCopy := ser
-			s.dispatchNotification(ctx, notify.Event{
-				Type:           notify.EventManualInteractionRequired,
-				InstanceName:   s.instanceName,
-				ApplicationURL: s.applicationURL,
-				Series:         &serCopy,
-				Episodes:       eps,
-				DownloadClient: clientCfg.Name,
-				DownloadID:     item.DownloadID,
-				HealthMessage:  failMsg,
-				HealthLevel:    "error",
-				Timestamp:      now,
-			})
-		}
-	}
-
-	return failedTVRetryTarget{
-		seriesID:     seriesID,
-		episodeIDs:   append([]int64(nil), epIDs...),
-		seasonNumber: seasonNum,
-	}, nil
-}
-
 func (s *Service) retryFailedTVTargets(ctx context.Context, targets []failedTVRetryTarget) (int, []error) {
 	retried := 0
 	var errs []error
@@ -3456,7 +2693,7 @@ func (s *Service) loadTVDecisionState(ctx context.Context, idxMap map[int64]doma
 	if err != nil {
 		return tvDecisionState{}, err
 	}
-	histRecords, err := s.loadHistoryRecords(ctx)
+	histRecords, err := s.loadHistoryRecords(ctx) //nolint:forbidigo // the decision engine weighs past grabs and failures (design decision 10)
 	if err != nil {
 		return tvDecisionState{}, err
 	}
@@ -3529,7 +2766,7 @@ func (s *Service) buildTVEvalContext(st tvDecisionState, criteria *decision.Epis
 	ctx.BlockedIndexers = blocked
 	ctx.Blocklist = st.blocklist
 	ctx.History = st.history
-	ctx.Queue = s.tracked.ToQueuedEpisodeReleases(st.seriesByID, st.episodesByID)
+	ctx.Queue = queuedEpisodeReleases(s.ListTVQueue(), st.seriesByID, st.episodesByID)
 	ctx.SeriesList = st.series
 	ctx.EpisodesBySeries = st.episodesBySeries
 	ctx.EpisodesByFileID = st.episodesByFileID

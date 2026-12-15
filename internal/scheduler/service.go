@@ -167,7 +167,6 @@ type Service struct {
 	instanceName            string
 	applicationURL          string
 	nowFn                   func() time.Time
-	tracked                 *trackedDownloadStore
 	progress                *progressOverlay
 	pollGate                chan struct{}
 	livePollMu              sync.Mutex
@@ -403,7 +402,6 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) (*Service, error) {
 		instanceName:            cfg.InstanceName,
 		applicationURL:          cfg.ApplicationURL,
 		nowFn:                   nowFn,
-		tracked:                 newTrackedDownloadStore(),
 		progress:                newProgressOverlay(),
 		pollGate:                make(chan struct{}, 1),
 		clientRoots:             make(map[int64]cachedClientRoots),
@@ -468,7 +466,7 @@ func (s *Service) TrackedDownloads() []domain.TrackedDownload {
 // HasActiveDownloads reports whether any movie or TV download is still on
 // its way to the library.
 func (s *Service) HasActiveDownloads() bool {
-	return s.tracked.HasActive() || s.hasLiveMovieWork(s.bgCtx)
+	return s.hasLiveWork(s.bgCtx)
 }
 
 // RefreshActiveDownloadsIfStale polls download clients for live progress/status updates
@@ -523,7 +521,6 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 			episodesByID:     make(map[int64]domain.Episode),
 		}
 		loadedSeriesEpisodes = make(map[int64]bool)
-		historyByNormID      = make(map[string][]historyRecord)
 	)
 
 	ensureMovies := func() error {
@@ -572,22 +569,6 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 		return nil
 	}
 
-	loadItemHistory := func(downloadID string) ([]historyRecord, error) {
-		norm := strings.ToUpper(strings.TrimSpace(downloadID))
-		if norm == "" {
-			return nil, nil
-		}
-		if cached, ok := historyByNormID[norm]; ok {
-			return cached, nil
-		}
-		recs, herr := s.loadHistoryRecordsByDownloadID(ctx, downloadID)
-		if herr != nil {
-			return nil, herr
-		}
-		historyByNormID[norm] = recs
-		return recs, nil
-	}
-
 	var (
 		queueChanged   bool
 		tvQueueChanged bool
@@ -623,104 +604,67 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 			continue
 		}
 
-		activeIDs := make(map[string]struct{}, len(items))
-		seenMovieJobs := make(map[int64]bool, len(items))
-		movieJobsUncertain := false
+		seenJobs := make(map[int64]bool, len(items))
+		jobsUncertain := false
 		for _, item := range items {
-			normID := strings.ToUpper(strings.TrimSpace(item.DownloadID))
-			if normID != "" {
-				activeIDs[normID] = struct{}{}
-			}
 			now := s.nowFn().UTC()
-			if _, ok := s.movieJobOf(ctx, clientCfg, item); ok {
-				job, changed, err := s.trackMovieItem(ctx, clientCfg, item, nil, now)
-				if err != nil {
-					movieJobsUncertain = true
-					continue
-				}
-				seenMovieJobs[job.ID] = true
-				queueChanged = queueChanged || changed
-				continue
-			}
-			rawRecords, herr := loadItemHistory(item.DownloadID)
-			if herr != nil {
-				continue
-			}
-			dlRecords, serr := s.scopeHistoryRecordsForClient(ctx, clientCfg.ID, clientCfg.Name, item.DownloadID, rawRecords)
-			if serr != nil {
-				continue
-			}
-
-			existing, hasExisting := s.tracked.GetEntry(clientCfg.ID, item.DownloadID)
-			if hasExisting && existing.mediaType == domain.MediaTypeSeries && existing.seriesID > 0 {
-				td := existing.td
-				prevSnap := snapshotTrackedChange(td)
-				baseHistory := unwrapHistoryEvents(dlRecords)
-				completion, _ := s.decideDownloadCompletion(ctx, completionKeyForItem(clientCfg, item, domain.MediaTypeSeries, existing.seriesID), item.Title, dlRecords)
-				syncTrackedDownloadForRefresh(&td, item, baseHistory, completion, now)
-				s.tracked.UpsertTV(td, existing.seriesID, existing.episodeIDs, existing.seasonNumber)
-				if prevSnap.changed(td) {
-					tvQueueChanged = true
-				}
-				continue
-			}
-			mediaType, mtOK := resolveDownloadMediaTypeFast(existing, hasExisting, item, entry, dlRecords)
-			if !mtOK {
-				if serr := ensureSeries(); serr != nil {
-					continue
-				}
-				if len(tvState.series) > 0 && matchTitleToSeries(item.Title, tvState.series) != nil {
-					mediaType = domain.MediaTypeSeries
+			// track follows one item: its job, created if nothing tracks it.
+			track := func(mediaType domain.MediaType, known sqlc.DownloadJob) {
+				var job sqlc.DownloadJob
+				var changed bool
+				var err error
+				if mediaType == domain.MediaTypeSeries {
+					if serr := ensureSeries(); serr != nil {
+						jobsUncertain = true
+						return
+					}
+					// The series' episodes name the job's target; an item
+					// whose episodes cannot be read now waits for them.
+					seriesID := jobs.DetailsOf(known).SeriesID
+					if seriesID == 0 {
+						if ser := matchTitleToSeries(item.Title, tvState.series); ser != nil {
+							seriesID = ser.ID
+						}
+					}
+					if seriesID > 0 {
+						if eerr := ensureSeriesEpisodes(seriesID); eerr != nil {
+							jobsUncertain = true
+							return
+						}
+					}
+					job, changed, err = s.trackTVItem(ctx, clientCfg, item, &tvState, now)
 				} else {
 					if merr := ensureMovies(); merr != nil {
-						continue
+						jobsUncertain = true
+						return
 					}
-					mediaType = domain.MediaTypeMovie
+					job, changed, err = s.trackMovieItem(ctx, clientCfg, item, movies, now)
+				}
+				if err != nil {
+					jobsUncertain = true
+					return
+				}
+				seenJobs[job.ID] = true
+				if mediaType == domain.MediaTypeSeries {
+					tvQueueChanged = tvQueueChanged || changed
+				} else {
+					queueChanged = queueChanged || changed
 				}
 			}
-
-			if mediaType == domain.MediaTypeSeries {
-				if serr := ensureSeries(); serr != nil {
-					continue
-				}
-				targetSeriesID := resolveTVSeriesIDForDownload(item, tvState, dlRecords)
-				if targetSeriesID > 0 {
-					if eerr := ensureSeriesEpisodes(targetSeriesID); eerr != nil {
-						continue
-					}
-				}
-				td, seriesID, epIDs, seasonNum := s.reconcileTrackedTVDownload(clientCfg.ID, item, tvState, dlRecords, now)
-				prevSnap := snapshotTrackedChange(td)
-				baseHistory := unwrapHistoryEvents(dlRecords)
-				completion, _ := s.decideDownloadCompletion(ctx, completionKeyForItem(clientCfg, item, domain.MediaTypeSeries, seriesID), item.Title, dlRecords)
-				syncTrackedDownloadForRefresh(&td, item, baseHistory, completion, now)
-				s.tracked.UpsertTV(td, seriesID, epIDs, seasonNum)
-				if prevSnap.changed(td) {
-					tvQueueChanged = true
-				}
+			if job, ok := s.jobOf(ctx, clientCfg, item); ok {
+				track(domain.MediaType(job.MediaType), job)
 				continue
 			}
-
-			if merr := ensureMovies(); merr != nil {
-				movieJobsUncertain = true
+			if serr := ensureSeries(); serr != nil {
 				continue
 			}
-			job, changed, err := s.trackMovieItem(ctx, clientCfg, item, movies, now)
-			if err != nil {
-				movieJobsUncertain = true
-				continue
-			}
-			seenMovieJobs[job.ID] = true
-			queueChanged = queueChanged || changed
+			track(untrackedMediaType(item, entry, tvState.series), sqlc.DownloadJob{})
 		}
 
-		if !movieJobsUncertain {
-			if vanished, _ := s.vanishMovieJobs(ctx, clientCfg.ID, seenMovieJobs, s.nowFn().UTC()); vanished {
-				queueChanged = true
+		if !jobsUncertain {
+			if vanished, _ := s.vanishJobs(ctx, clientCfg.ID, seenJobs, s.nowFn().UTC()); vanished {
+				queueChanged, tvQueueChanged = true, true
 			}
-		}
-		if _, tvPruned := s.tracked.PruneClientMissing(clientCfg.ID, activeIDs); tvPruned {
-			tvQueueChanged = true
 		}
 	}
 
@@ -732,39 +676,9 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 	}
 }
 
-func resolveDownloadMediaTypeFast(
-	existing trackedEntry,
-	hasExisting bool,
-	item download.DownloadItem,
-	entry downloadClientEntry,
-	dlRecords []historyRecord,
-) (domain.MediaType, bool) {
-	if hasExisting && existing.mediaType != "" {
-		return existing.mediaType, true
-	}
-	for _, ev := range dlRecords {
-		if ev.SeriesID != nil && *ev.SeriesID > 0 {
-			return domain.MediaTypeSeries, true
-		}
-		if ev.MovieID != nil && *ev.MovieID > 0 {
-			return domain.MediaTypeMovie, true
-		}
-	}
-	cat := strings.TrimSpace(item.Category)
-	if cat != "" && !strings.EqualFold(entry.tvCategory, entry.movieCategory) {
-		if entry.tvCategory != "" && strings.EqualFold(cat, entry.tvCategory) {
-			return domain.MediaTypeSeries, true
-		}
-		if entry.movieCategory != "" && strings.EqualFold(cat, entry.movieCategory) {
-			return domain.MediaTypeMovie, true
-		}
-	}
-	return "", false
-}
-
 // TrackedDownloadByQueueID looks up a tracked download by its deterministic queue ID.
 func (s *Service) TrackedDownloadByQueueID(queueID int64) (domain.TrackedDownload, bool) {
-	job, ok := s.movieJobForQueueID(s.bgCtx, queueID)
+	job, ok := s.jobForQueueID(s.bgCtx, domain.MediaTypeMovie, queueID)
 	if !ok {
 		return domain.TrackedDownload{}, false
 	}
@@ -776,7 +690,7 @@ func (s *Service) TrackedDownloadByQueueID(queueID int64) (domain.TrackedDownloa
 // entry, deleting it from the download client, and triggering a replacement movie search. Without
 // removal from the client the job is ignored: it leaves the queue and stays in the client.
 func (s *Service) RemoveTrackedDownload(ctx context.Context, queueID int64, removeFromClient, blocklist, skipRedownload bool) error {
-	job, ok := s.movieJobForQueueID(ctx, queueID)
+	job, ok := s.jobForQueueID(ctx, domain.MediaTypeMovie, queueID)
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
 	}
@@ -1168,12 +1082,9 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		return domain.TrackedDownload{}, fmt.Errorf("marshal grabbed history data: %w", err)
 	}
 
-	grabJSON, err := json.Marshal(grabInfo{
+	grab := grabInfo{
 		Title: release.Title, GUID: release.GUID, InfoHash: strings.ToUpper(infoHash),
 		PublishedDate: dataMap["publishedDate"], Languages: langs,
-	})
-	if err != nil {
-		return domain.TrackedDownload{}, fmt.Errorf("marshal grab: %w", err)
 	}
 	// The grab is a job from here on, recorded with its history row.
 	var job sqlc.DownloadJob
@@ -1190,25 +1101,8 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		}); err != nil {
 			return fmt.Errorf("record grabbed history event: %w", err)
 		}
-		if strings.TrimSpace(downloadID) == "" {
-			return nil
-		}
-		// A grab the client names like a job still waiting for its item is
-		// that job: the client added nothing new.
-		if open, err := jobs.Find(ctx, q, clientCfg.ID, downloadID, ""); err == nil && open.Generation == "" &&
-			slices.Contains([]domain.DownloadJobState{domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted,
-				domain.DownloadJobImporting, domain.DownloadJobImportBlocked}, domain.DownloadJobState(open.State)) {
-			job = open
-			return nil
-		}
 		var err error
-		job, err = jobs.Create(ctx, q, jobs.New{
-			ClientID: clientCfg.ID, DownloadID: downloadID, ClientDownloadID: downloadID,
-			Origin: domain.DownloadJobOriginGrab, MediaType: domain.MediaTypeMovie, MovieID: movie.ID,
-			ReleaseTitle: release.Title, Protocol: release.Protocol, Indexer: release.Indexer,
-			QualityJSON: qualityJSON(quality), Size: release.Size, GrabJSON: string(grabJSON),
-			State: domain.DownloadJobGrabbed, AddedAt: now,
-		}, now)
+		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, grab, now)
 		return err
 	})
 	if err != nil {
@@ -1410,9 +1304,8 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			}
 		}
 		allowedDirs := s.collectAllowedDirs(clientHost, mappings, localRoots)
-		activeIDs := make(map[string]struct{}, len(items))
-		seenMovieJobs := make(map[int64]bool, len(items))
-		movieJobsUncertain := false
+		seenJobs := make(map[int64]bool, len(items))
+		jobsUncertain := false
 		mp := moviePoll{
 			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
 			imp: imp, movieByID: movieByID, movieFiles: movieFiles, res: &res,
@@ -1423,80 +1316,66 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 				}
 			},
 		}
-		// pollMovieItem tracks a movie item and does what its job needs.
-		pollMovieItem := func(item download.DownloadItem, now time.Time) {
-			job, changed, err := s.trackMovieItem(ctx, clientCfg, item, movies, now)
+		tp := tvPoll{
+			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
+			imp: tvImp, tvState: &tvState, res: &res,
+			failed: func(target failedTVRetryTarget) {
+				if _, seen := seenFailedSeries[target.seriesID]; !seen {
+					seenFailedSeries[target.seriesID] = struct{}{}
+					failedTVTargets = append(failedTVTargets, target)
+				}
+			},
+		}
+		// pollItem tracks an item and does what its job needs.
+		pollItem := func(mediaType domain.MediaType, item download.DownloadItem, now time.Time) {
+			var job sqlc.DownloadJob
+			var changed bool
+			var err error
+			if mediaType == domain.MediaTypeSeries {
+				job, changed, err = s.trackTVItem(ctx, clientCfg, item, &tvState, now)
+			} else {
+				job, changed, err = s.trackMovieItem(ctx, clientCfg, item, movies, now)
+			}
 			if err != nil {
-				movieJobsUncertain = true
+				jobsUncertain = true
 				pollErrors = append(pollErrors, err)
 				return
 			}
-			seenMovieJobs[job.ID] = true
-			queueChanged = queueChanged || changed
-			if err := s.pollMovieJob(ctx, mp, job, item, now); err != nil {
+			seenJobs[job.ID] = true
+			if mediaType == domain.MediaTypeSeries {
+				err = s.pollTVJob(ctx, tp, job, item, now)
+			} else {
+				err = s.pollMovieJob(ctx, mp, job, item, now)
+			}
+			if err != nil {
 				pollErrors = append(pollErrors, err)
 			}
 			if after, err := s.store.ReadQueries().GetDownloadJob(ctx, job.ID); err == nil && !reflect.DeepEqual(after, job) {
-				queueChanged = true
+				changed = true
+			}
+			if mediaType == domain.MediaTypeSeries {
+				tvQueueChanged = tvQueueChanged || changed
+			} else {
+				queueChanged = queueChanged || changed
 			}
 		}
 
 		for _, item := range items {
 			res.Polled++
-			normID := strings.ToUpper(strings.TrimSpace(item.DownloadID))
-			if normID != "" {
-				activeIDs[normID] = struct{}{}
-			}
-
 			now := s.nowFn().UTC()
-			if _, ok := s.movieJobOf(ctx, clientCfg, item); ok {
-				pollMovieItem(item, now)
+			if job, ok := s.jobOf(ctx, clientCfg, item); ok {
+				pollItem(domain.MediaType(job.MediaType), item, now)
 				continue
 			}
-			records, herr := s.loadHistoryRecordsByDownloadID(ctx, item.DownloadID)
-			if herr != nil {
-				pollErrors = append(pollErrors, herr)
-				continue
-			}
-			dlRecords, serr := s.scopeHistoryRecordsForClient(ctx, clientCfg.ID, clientCfg.Name, item.DownloadID, records)
-			if serr != nil {
-				pollErrors = append(pollErrors, serr)
-				continue
-			}
-			if s.resolveDownloadMediaType(clientCfg.ID, item, entry, dlRecords, movies, tvState) == domain.MediaTypeSeries {
-				s.processPolledTVItem(
-					ctx,
-					client,
-					entry,
-					clientHost,
-					allowedDirs,
-					item,
-					&tvState,
-					dlRecords,
-					settings,
-					tvImp,
-					now,
-					&res,
-					&failedTVTargets,
-					seenFailedSeries,
-					&tvQueueChanged,
-					&pollErrors,
-				)
-				continue
-			}
-
-			pollMovieItem(item, now)
+			pollItem(untrackedMediaType(item, entry, tvState.series), item, now)
 		}
 
-		if !movieJobsUncertain {
-			if vanished, verr := s.vanishMovieJobs(ctx, clientCfg.ID, seenMovieJobs, s.nowFn().UTC()); verr != nil {
+		if !jobsUncertain {
+			if vanished, verr := s.vanishJobs(ctx, clientCfg.ID, seenJobs, s.nowFn().UTC()); verr != nil {
 				pollErrors = append(pollErrors, verr)
 			} else if vanished {
-				queueChanged = true
+				queueChanged, tvQueueChanged = true, true
 			}
-		}
-		if _, tvPruned := s.tracked.PruneClientMissing(clientCfg.ID, activeIDs); tvPruned {
-			tvQueueChanged = true
 		}
 	}
 
@@ -1525,135 +1404,6 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	}
 
 	return res, errors.Join(append(pollErrors, ctx.Err())...)
-}
-
-func historyRecordClientID(hr historyRecord) (int64, bool) {
-	raw := strings.TrimSpace(hr.Data["downloadClientId"])
-	if raw == "" {
-		return 0, false
-	}
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-	return id, true
-}
-
-func (s *Service) hasOtherClientMetadataMarker(ctx context.Context, prefix string, clientID int64, normDownloadID string) (bool, error) {
-	if prefix == "" || clientID <= 0 || normDownloadID == "" {
-		return false, nil
-	}
-	ownKey := fmt.Sprintf("%s%d:%s", prefix, clientID, normDownloadID)
-	restStart := len(prefix) + 1
-	var exists int
-	err := s.store.ReaderDB().QueryRowContext(
-		ctx,
-		`SELECT EXISTS(
-			SELECT 1 FROM metadata_cache
-			WHERE cache_key >= ? AND cache_key < ?
-			  AND cache_key != ?
-			  AND instr(substr(cache_key, ?), ':') > 0
-			  AND substr(substr(cache_key, ?), instr(substr(cache_key, ?), ':') + 1) = ?
-		)`,
-		prefix,
-		prefix+"\xff",
-		ownKey,
-		restStart,
-		restStart,
-		restStart,
-		normDownloadID,
-	).Scan(&exists)
-	if err != nil {
-		return false, fmt.Errorf("check other client metadata marker %q: %w", prefix, err)
-	}
-	return exists != 0, nil
-}
-
-// scopeHistoryRecordsForClient removes history rows that belong to a different download client
-// when multiple clients reuse client-local numeric IDs (such as NZBGet NZBIDs).
-func (s *Service) scopeHistoryRecordsForClient(
-	ctx context.Context,
-	clientID int64,
-	clientName string,
-	downloadID string,
-	records []historyRecord,
-) ([]historyRecord, error) {
-	if len(records) == 0 || clientID <= 0 {
-		return records, nil
-	}
-	norm := strings.ToUpper(strings.TrimSpace(downloadID))
-	trimmedClientName := strings.TrimSpace(clientName)
-
-	var hasOwnGrab, hasOtherGrab, hasOtherOwner, hasUnattributedImport bool
-	for _, hr := range records {
-		cid, hasCID := historyRecordClientID(hr)
-		if hasCID && cid != clientID {
-			hasOtherOwner = true
-		}
-		if !hasCID && (hr.EventType == domain.HistoryEventGrabbed || hr.EventType == domain.HistoryEventImported) {
-			if name := strings.TrimSpace(hr.Data["downloadClient"]); name != "" && !strings.EqualFold(name, trimmedClientName) {
-				hasOtherOwner = true
-			}
-		}
-		if hr.EventType == domain.HistoryEventGrabbed && hasCID {
-			if cid == clientID {
-				hasOwnGrab = true
-			} else {
-				hasOtherGrab = true
-			}
-		}
-		if hr.EventType == domain.HistoryEventImported && !hasCID {
-			hasUnattributedImport = true
-		}
-	}
-
-	dropUnattributedImports := hasOtherOwner
-	if hasUnattributedImport && !dropUnattributedImports && norm != "" {
-		// Another client's import record of this ID owns the unattributed
-		// import: a download job, or a TV marker until TV has jobs.
-		otherJob, err := s.store.ReadQueries().DownloadHasJobOfAnotherClient(ctx, sqlc.DownloadHasJobOfAnotherClientParams{DownloadID: norm, ClientID: clientID})
-		if err != nil {
-			return nil, fmt.Errorf("check other client download jobs %q: %w", norm, err)
-		}
-		otherMarker, err := s.hasOtherClientMetadataMarker(ctx, tvDownloadCompleteCachePrefix, clientID, norm)
-		if err != nil {
-			return nil, err
-		}
-		dropUnattributedImports = otherJob || otherMarker
-	}
-
-	out := make([]historyRecord, 0, len(records))
-	for _, hr := range records {
-		cid, hasCID := historyRecordClientID(hr)
-		if hasCID && cid != clientID {
-			continue
-		}
-		if !hasCID {
-			switch hr.EventType {
-			case domain.HistoryEventGrabbed:
-				if name := strings.TrimSpace(hr.Data["downloadClient"]); name != "" && !strings.EqualFold(name, trimmedClientName) {
-					continue
-				}
-			case domain.HistoryEventImported:
-				if dropUnattributedImports || strings.TrimSpace(hr.Data["downloadClientId"]) != "" {
-					continue
-				}
-			case domain.HistoryEventFailed:
-				if hasOtherGrab && !hasOwnGrab {
-					continue
-				}
-				if dcName := strings.TrimSpace(hr.Data["downloadClient"]); dcName != "" {
-					if trimmedClientName == "" || !strings.EqualFold(dcName, trimmedClientName) {
-						continue
-					}
-				} else if !hasOwnGrab || hasOtherGrab {
-					continue
-				}
-			}
-		}
-		out = append(out, hr)
-	}
-	return out, nil
 }
 
 // RefreshMovies refreshes TMDB/provider metadata for the given movie IDs, or all movies when empty.
@@ -2067,7 +1817,7 @@ func (s *Service) loadDecisionState(ctx context.Context, idxMap map[int64]domain
 	if err != nil {
 		return decisionState{}, err
 	}
-	history, err := s.loadHistory(ctx)
+	history, err := s.loadHistory(ctx) //nolint:forbidigo // the decision engine weighs past grabs and failures (design decision 10)
 	if err != nil {
 		return decisionState{}, err
 	}
@@ -2324,30 +2074,6 @@ func (s *Service) buildDownloadClient(entry downloadClientEntry) (download.Clien
 	return s.downloadClientFactory(entry.cfg)
 }
 
-func (s *Service) removeItemFromClient(ctx context.Context, clientID int64, downloadID string) error {
-	row, cerr := s.store.ReadQueries().GetDownloadClient(ctx, clientID)
-	if cerr != nil {
-		if errors.Is(cerr, sql.ErrNoRows) {
-			return nil
-		}
-		return fmt.Errorf("load download client %d: %w", clientID, cerr)
-	}
-	entry, uerr := downloadClientEntryFromSQLC(row)
-	if uerr != nil {
-		return uerr
-	}
-	client, ferr := s.buildDownloadClient(entry)
-	if ferr != nil {
-		return fmt.Errorf("build download client %q: %w", entry.cfg.Name, ferr)
-	}
-	if rerr := client.RemoveItem(ctx, downloadID, true); rerr != nil &&
-		!errors.Is(rerr, download.ErrNotFound) &&
-		!errors.Is(rerr, download.ErrReadOnly) {
-		return fmt.Errorf("remove download %q from %q: %w", downloadID, entry.cfg.Name, rerr)
-	}
-	return nil
-}
-
 func (s *Service) listClientItems(ctx context.Context, client download.Client, entry downloadClientEntry) ([]download.DownloadItem, error) {
 	cats := collectClientCategories(client, entry)
 	if _, ok := client.(download.CategoryLister); ok && len(cats) > 0 {
@@ -2398,25 +2124,10 @@ func collectClientCategories(client download.Client, entry downloadClientEntry) 
 	return out
 }
 
-func (s *Service) resolveDownloadMediaType(
-	clientID int64,
-	item download.DownloadItem,
-	entry downloadClientEntry,
-	dlRecords []historyRecord,
-	movies []domain.Movie,
-	tvState tvDecisionState,
-) domain.MediaType {
-	if existing, ok := s.tracked.GetEntry(clientID, item.DownloadID); ok && existing.mediaType != "" {
-		return existing.mediaType
-	}
-	for _, ev := range dlRecords {
-		if ev.SeriesID != nil && *ev.SeriesID > 0 {
-			return domain.MediaTypeSeries
-		}
-		if ev.MovieID != nil && *ev.MovieID > 0 {
-			return domain.MediaTypeMovie
-		}
-	}
+// untrackedMediaType places an item no job tracks: by the client's
+// category when it tells movies from TV, else by whether its title names a
+// series in the library.
+func untrackedMediaType(item download.DownloadItem, entry downloadClientEntry, series []domain.Series) domain.MediaType {
 	cat := strings.TrimSpace(item.Category)
 	if cat != "" && !strings.EqualFold(entry.tvCategory, entry.movieCategory) {
 		if entry.tvCategory != "" && strings.EqualFold(cat, entry.tvCategory) {
@@ -2426,11 +2137,8 @@ func (s *Service) resolveDownloadMediaType(
 			return domain.MediaTypeMovie
 		}
 	}
-	if len(tvState.series) > 0 && len(matchTitleToSeriesCandidates(item.Title, tvState.series)) > 0 {
+	if len(series) > 0 && len(matchTitleToSeriesCandidates(item.Title, series)) > 0 {
 		return domain.MediaTypeSeries
-	}
-	if len(movies) > 0 && matchTitleToMovie(item.Title, movies) != nil {
-		return domain.MediaTypeMovie
 	}
 	return domain.MediaTypeMovie
 }
@@ -2837,58 +2545,6 @@ func buildBlocklistMetadata(
 	}
 }
 
-// Keep the WHERE expression and ordering aligned with idx_history_normalized_download_id.
-const historyRecordsByDownloadIDSQL = `
-SELECT id, movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date, series_id, episode_id
-FROM history
-WHERE UPPER(TRIM(download_id, ' ' || char(9) || char(10) || char(13))) = ?
-ORDER BY date DESC, id DESC`
-
-func (s *Service) loadHistoryRecordsByDownloadID(ctx context.Context, downloadID string) ([]historyRecord, error) {
-	trimmed := strings.TrimSpace(downloadID)
-	if trimmed == "" {
-		return nil, nil
-	}
-	rows, err := s.store.ReaderDB().QueryContext(
-		ctx,
-		historyRecordsByDownloadIDSQL,
-		strings.ToUpper(trimmed),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("list history for download %q: %w", trimmed, err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []historyRecord
-	for rows.Next() {
-		var r sqlc.History
-		if serr := rows.Scan(
-			&r.ID,
-			&r.MovieID,
-			&r.SourceTitle,
-			&r.QualityJson,
-			&r.LanguagesJson,
-			&r.EventType,
-			&r.DownloadID,
-			&r.DataJson,
-			&r.Date,
-			&r.SeriesID,
-			&r.EpisodeID,
-		); serr != nil {
-			return nil, fmt.Errorf("scan history for download %q: %w", trimmed, serr)
-		}
-		ev, cerr := historyRecordFromSQLC(r)
-		if cerr != nil {
-			return nil, cerr
-		}
-		out = append(out, ev)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate history for download %q: %w", trimmed, err)
-	}
-	return out, nil
-}
-
 func (s *Service) loadNotifications(ctx context.Context) ([]domain.NotificationConfig, error) {
 	rows, err := s.store.ReadQueries().ListNotifications(ctx)
 	if err != nil {
@@ -2923,112 +2579,6 @@ func (s *Service) loadNotifications(ctx context.Context) ([]domain.NotificationC
 		})
 	}
 	return out, nil
-}
-
-func (s *Service) loadHistoryRecords(ctx context.Context) ([]historyRecord, error) {
-	const maxHistoryLoad = 10000
-	rows, err := s.store.ReadQueries().ListHistory(ctx, sqlc.ListHistoryParams{
-		Limit:  maxHistoryLoad,
-		Offset: 0,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list history: %w", err)
-	}
-	out := make([]historyRecord, 0, len(rows))
-	for _, r := range rows {
-		ev, cerr := historyRecordFromSQLC(r)
-		if cerr != nil {
-			return nil, cerr
-		}
-		out = append(out, ev)
-	}
-	return out, nil
-}
-
-func (s *Service) loadHistory(ctx context.Context) ([]domain.HistoryEvent, error) {
-	recs, err := s.loadHistoryRecords(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return unwrapHistoryEvents(recs), nil
-}
-
-func unwrapHistoryEvents(recs []historyRecord) []domain.HistoryEvent {
-	out := make([]domain.HistoryEvent, len(recs))
-	for i := range recs {
-		out[i] = recs[i].HistoryEvent
-	}
-	return out
-}
-
-func historyRecordFromSQLC(r sqlc.History) (historyRecord, error) {
-	var mid, sid, eid *int64
-	if r.MovieID.Valid {
-		v := r.MovieID.Int64
-		mid = &v
-	}
-	if r.SeriesID.Valid {
-		v := r.SeriesID.Int64
-		sid = &v
-	}
-	if r.EpisodeID.Valid {
-		v := r.EpisodeID.Int64
-		eid = &v
-	}
-	var quality domain.QualityModel
-	if strings.TrimSpace(r.QualityJson) != "" {
-		if err := json.Unmarshal([]byte(r.QualityJson), &quality); err != nil {
-			return historyRecord{}, fmt.Errorf("unmarshal history %d quality: %w", r.ID, err)
-		}
-	}
-	var langs []domain.Language
-	if strings.TrimSpace(r.LanguagesJson) != "" {
-		if err := json.Unmarshal([]byte(r.LanguagesJson), &langs); err != nil {
-			return historyRecord{}, fmt.Errorf("unmarshal history %d languages: %w", r.ID, err)
-		}
-	}
-	var data map[string]string
-	if strings.TrimSpace(r.DataJson) != "" {
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(r.DataJson), &fields); err != nil {
-			return historyRecord{}, fmt.Errorf("unmarshal history %d data: %w", r.ID, err)
-		}
-		data = make(map[string]string, len(fields))
-		for key, raw := range fields {
-			var value string
-			if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &value) == nil {
-				data[key] = value
-				continue
-			}
-			switch key {
-			case "episodeIds":
-				data[key] = string(raw)
-			case "downloadClientId":
-				var id int64
-				if json.Unmarshal(raw, &id) == nil && id > 0 {
-					data[key] = strconv.FormatInt(id, 10)
-				} else {
-					data[key] = string(raw)
-				}
-			}
-		}
-	}
-	dt, _ := parseTimestamp(r.Date)
-	return historyRecord{
-		HistoryEvent: domain.HistoryEvent{
-			ID:          r.ID,
-			MovieID:     mid,
-			SourceTitle: r.SourceTitle,
-			Quality:     quality,
-			Languages:   langs,
-			EventType:   domain.HistoryEventType(r.EventType),
-			DownloadID:  r.DownloadID,
-			Data:        data,
-			Date:        dt,
-		},
-		SeriesID:  sid,
-		EpisodeID: eid,
-	}, nil
 }
 
 func (s *Service) loadBlocklist(ctx context.Context) ([]domain.BlocklistItem, error) {
@@ -3656,15 +3206,6 @@ func downloadClientLocalRoots(cfg domain.DownloadClientConfig) []string {
 		}
 	}
 	return nil
-}
-
-func hasHistoryEventType(events []domain.HistoryEvent, eventType domain.HistoryEventType) bool {
-	for _, ev := range events {
-		if ev.EventType == eventType {
-			return true
-		}
-	}
-	return false
 }
 
 func latestHistoryEventOfType(events []domain.HistoryEvent, eventType domain.HistoryEventType) *domain.HistoryEvent {

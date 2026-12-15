@@ -111,6 +111,8 @@ var (
 	severance1080   = episodeRelease("SEV1080", "Severance.S01.1080p.WEB-DL.x264-GRP", -time.Hour, 1)
 	severanceReused = episodeRelease("SEV1080", "Severance.S01.1080p.BluRay.x264-NEW", -30*time.Minute, 1)
 	andorPack       = episodeRelease("ANDORPACK", "Andor.S01.1080p.WEB-DL.x264-PACK", -time.Hour, 1, 2, 3)
+	// severanceExtra holds E02 beside the E01 its grab is for.
+	severanceExtra = episodeRelease("SEVEXTRA", "Severance.S01.1080p.WEB-DL.x264-EXTRA", -time.Hour, 1, 2)
 )
 
 func addArrival(ctx context.Context, w *World) (sqlc.Movie, error) {
@@ -1183,6 +1185,129 @@ func scenarios() []Scenario {
 			}),
 			Verify:  imported(severanceReused),
 			Keepers: concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
+		},
+		{
+			// The client reuses a TV job's id for new content while Telecine
+			// is down. After the restart the new content is imported as a job
+			// of its own; a removal is only ever of a generation proven.
+			Name: "tv/download-id-reuse-while-down", RemovesDownload: true, Resume: true,
+			RequiredSteps: []string{"client-remove " + severance1080.id},
+			Seed: func(ctx context.Context, w *World) error {
+				if err := w.UseUsenetClient(ctx); err != nil {
+					return err
+				}
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			WhileDown: func(_ context.Context, w *World) error {
+				w.Now = w.Now.Add(generationGap)
+				return severanceReused.offer(w, "tv", true)
+			},
+			Verify:  imported(severanceReused),
+			Keepers: concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
+		},
+		{
+			// As movie/download-id-reuse-after-authorise, for an episode: the
+			// client replaces the item Telecine authorised removing.
+			Name: "tv/download-id-reuse-after-authorise", RemovesDownload: true, Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if err := w.UseUsenetClient(ctx); err != nil {
+					return err
+				}
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				if err := severanceReused.write(w); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			WhileDown: swapWhenAuthorised(severance1080, severanceReused, "tv"),
+			Verify:    importedOrSwapped(severance1080, severanceReused),
+			Keepers:   concat(severanceReused.keepers(), severanceReused.supersedes(severance1080)),
+		},
+		{
+			// A client that names no generation: the episode is imported and
+			// the download kept, whatever the poll does after a restart (I6).
+			Name: "tv/unknown-generation-kept", Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				w.Client.HideGeneration(true)
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			Verify:  all(imported(severance1080), keptInClient(severance1080)),
+			Keepers: severance1080.keepers(),
+		},
+		{
+			// A season pack whose third video matches no episode Telecine
+			// knows: the two it can take are imported, one group each, and the
+			// download with the third stays in the client at every abort point.
+			Name: "tv/season-pack-partial-kept", Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Andor", 389676, 2, andorPack); err != nil {
+					return err
+				}
+				return andorPack.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+				_, err := svc.RefreshMonitoredDownloads(ctx)
+				return err
+			},
+			Verify:  all(importedEpisodes(andorPack, "S01E01", "S01E02"), keptInClient(andorPack)),
+			Keepers: andorPack.keepers(),
+		},
+		{
+			// A grab of E01 whose download also holds a matched E02: E01's
+			// commit does not complete the job, and the download is removed
+			// only once E02 is imported too. At every abort point between,
+			// E02 is in the library or still in the download.
+			Name: "tv/extra-episode-kept", Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				series, err := addSeries(ctx, w, "Severance", 371980, 2)
+				if err != nil {
+					return err
+				}
+				eps, err := w.Store.ReadQueries().ListEpisodesBySeries(ctx, series.ID)
+				if err != nil {
+					return err
+				}
+				var e01 int64
+				for _, ep := range eps {
+					if ep.EpisodeNumber == 1 {
+						e01 = ep.ID
+					}
+				}
+				if err := w.RecordTVGrab(ctx, w.Now.Add(-2*time.Hour), series.ID, severanceExtra.id, severanceExtra.title, e01); err != nil {
+					return err
+				}
+				return severanceExtra.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+				_, err := svc.RefreshMonitoredDownloads(ctx)
+				return err
+			},
+			Verify:  importedEpisodes(severanceExtra, "S01E01", "S01E02"),
+			Keepers: severanceExtra.keepers(),
+		},
+		{
+			// After a restart, the TV queue is what it was before it, without
+			// the live progress only the client can report.
+			Name: "tv/restart-mid-download",
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return offerDownloading(w, severance1080, "tv")
+			},
+			Run:    pollAndSnapshotQueue,
+			Verify: sameQueueAfterRestart,
 		},
 		{
 			Name: "tv/rename", RequiredSteps: []string{"misnamed.en.srt -> "},

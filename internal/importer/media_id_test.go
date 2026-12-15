@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
@@ -29,21 +29,18 @@ func TestImportsAndRescansOfANonPositiveMovieIDAreMovieNotFound(t *testing.T) {
 	}
 }
 
-func TestEpisodeCompletionAndRemovalWithoutASeriesAreUnproven(t *testing.T) {
+func TestEpisodeRemovalWithoutASeriesIsUnproven(t *testing.T) {
 	for _, id := range []int64{0, -1} {
 		env := setupTestEnv(t)
 		imp := newTestImporter(env)
-		key := importer.EpisodeDownloadKey{ClientID: 1, DownloadID: "DL", Generation: env.now.UTC().Format(time.RFC3339Nano), SeriesID: id}
-		if err := imp.CompleteEpisodeDownload(context.Background(), key, env.rootDir); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
-			t.Fatalf("completion for series %d = %v, want ErrEpisodeDownloadUnproven", id, err)
+		lock, err := fsjournal.LockMedia(context.Background(), env.store, fsjournal.Series(1))
+		if err != nil {
+			t.Fatal(err)
 		}
-		removed := false
-		err := imp.RemoveProvenEpisodeDownload(context.Background(), key, env.rootDir, env.downloadDir, func(context.Context) error {
-			removed = true
-			return nil
-		})
-		if !errors.Is(err, importer.ErrEpisodeDownloadUnproven) || removed {
-			t.Fatalf("removal for series %d = %v (removed=%v), want ErrEpisodeDownloadUnproven and no removal", id, err, removed)
+		err = imp.ProveEpisodeDownload(context.Background(), lock, importer.EpisodeRemoval{JobID: 1, SeriesID: id, SeriesDir: env.rootDir, Source: env.downloadDir})
+		lock.Unlock()
+		if !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
+			t.Fatalf("removal proof for series %d = %v, want ErrEpisodeDownloadUnproven", id, err)
 		}
 	}
 }

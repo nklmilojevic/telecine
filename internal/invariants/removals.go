@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -37,13 +38,7 @@ func CheckRemovals(ctx context.Context, db *sql.DB, removals []ClientRemoval) ([
 			out = append(out, Violation{I6AmbiguityKeeps, subject, "removed from the client although its generation is unknown"})
 			continue
 		}
-		tv, err := episodeRemovalProven(ctx, db, r.ClientID, id, r.Generation)
-		if err != nil {
-			return nil, err
-		}
-		if !tv {
-			out = append(out, Violation{I3RemovalProof, subject, "removed from the client without a complete import of generation " + r.Generation})
-		}
+		out = append(out, Violation{I3RemovalProof, subject, "removed from the client without a complete import of generation " + r.Generation})
 	}
 	sortViolations(out)
 	return out, nil
@@ -63,19 +58,20 @@ func sameGeneration(recorded, gen string) bool {
 // authorisation needs it too, and a catalogued movie file on disk with no
 // cleanup pending for the download.
 func jobRemovalAuthorised(ctx context.Context, db *sql.DB, clientID int64, downloadID, gen string) (bool, error) {
-	rows, err := db.QueryContext(ctx, `SELECT generation, removal, media_type, coalesce(movie_id, 0) FROM download_jobs
-WHERE client_id = ? AND download_id = ? AND state = 'removal_authorised'`, clientID, downloadID)
+	rows, err := db.QueryContext(ctx, `SELECT id, generation, removal, media_type, coalesce(movie_id, 0), coalesce(series_id, 0), plan_json
+FROM download_jobs WHERE client_id = ? AND download_id = ? AND state = 'removal_authorised'`, clientID, downloadID)
 	if err != nil {
 		return false, fmt.Errorf("list authorised removals for %s: %w", downloadID, err)
 	}
 	type authorised struct {
-		generation, removal, mediaType string
-		movieID                        int64
+		id                                   int64
+		generation, removal, mediaType, plan string
+		movieID, seriesID                    int64
 	}
 	var found []authorised
 	for rows.Next() {
 		var a authorised
-		if err := rows.Scan(&a.generation, &a.removal, &a.mediaType, &a.movieID); err != nil {
+		if err := rows.Scan(&a.id, &a.generation, &a.removal, &a.mediaType, &a.movieID, &a.seriesID, &a.plan); err != nil {
 			_ = rows.Close()
 			return false, fmt.Errorf("scan authorised removal: %w", err)
 		}
@@ -99,99 +95,113 @@ WHERE client_id = ? AND download_id = ? AND state = 'removal_authorised'`, clien
 			}
 			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:movie:%d", a.movieID), downloadID)
 			return !pending, err
-		}
-	}
-	return false, nil
-}
-
-// episodeRemovalProven: a completed import attempt for this generation in
-// which every planned video has a commit whose episode file is catalogued,
-// on disk and linked to every episode the plan recorded for that video, with
-// no cleanup pending for the download.
-func episodeRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID, gen string) (bool, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id, generation, plan_json, series_id FROM episode_import_attempts
-WHERE client_id = ? AND download_id = ? AND completed_at IS NOT NULL`, clientID, downloadID)
-	if err != nil {
-		return false, fmt.Errorf("list import attempts for %s: %w", downloadID, err)
-	}
-	type attempt struct {
-		id, series int64
-		plan       string
-	}
-	var candidates []attempt
-	for rows.Next() {
-		var a attempt
-		var g string
-		if err := rows.Scan(&a.id, &g, &a.plan, &a.series); err != nil {
-			_ = rows.Close()
-			return false, fmt.Errorf("scan import attempt: %w", err)
-		}
-		if sameGeneration(g, gen) {
-			candidates = append(candidates, a)
-		}
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return false, err
-	}
-	for _, a := range candidates {
-		ok, err := attemptFullyCommitted(ctx, db, a.id, a.plan)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			continue
-		}
-		pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:series:%d", a.series), downloadID)
-		if err != nil || !pending {
+		case a.removal == "import" && a.mediaType == "series" && a.seriesID > 0:
+			ok, err := episodeJobFullyImported(ctx, db, a.id, a.plan)
+			if err != nil || !ok {
+				return false, err
+			}
+			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:series:%d", a.seriesID), downloadID)
 			return !pending, err
 		}
 	}
 	return false, nil
 }
 
-func attemptFullyCommitted(ctx context.Context, db *sql.DB, attemptID int64, planJSON string) (bool, error) {
+// episodeJobFullyImported: every episode the job's plan targets has a video
+// the job placed (or an import recorded before jobs) whose episode file is
+// catalogued, on disk and linked to every episode the plan names for it,
+// and so does every video the plan meant to import, unless it matched no
+// episode: a removal deletes those videos too.
+func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJSON string) (bool, error) {
 	var plan struct {
-		Videos map[string][]int64 `json:"videos"`
+		EpisodeIDs []int64            `json:"episodeIds"`
+		Videos     map[string][]int64 `json:"videos"`
+		Receipts   map[string]struct {
+			EpisodeFileID int64   `json:"episodeFileId"`
+			EpisodeIDs    []int64 `json:"episodeIds"`
+		} `json:"receipts"`
+		Present   map[string]int64 `json:"present"`
+		Unmatched []string         `json:"unmatched"`
 	}
-	// An undecodable plan proves nothing.
-	decoded := json.Unmarshal([]byte(planJSON), &plan) == nil
-	if !decoded || len(plan.Videos) == 0 {
+	if err := json.Unmarshal([]byte(planJSON), &plan); err != nil {
+		return false, nil //nolint:nilerr // an undecodable plan is not proof, not a checker failure
+	}
+	if len(plan.EpisodeIDs) == 0 {
 		return false, nil
 	}
-	rows, err := db.QueryContext(ctx, `SELECT source_path, episode_file_id FROM episode_import_commits WHERE attempt_id = ?`, attemptID)
+	catalog, err := loadCatalog(ctx, db)
 	if err != nil {
-		return false, fmt.Errorf("list import commits for attempt %d: %w", attemptID, err)
+		return false, err
 	}
-	committed := make(map[string]int64)
-	for rows.Next() {
-		var src string
-		var fileID int64
-		if err := rows.Scan(&src, &fileID); err != nil {
-			_ = rows.Close()
-			return false, fmt.Errorf("scan import commit: %w", err)
+	fileAt := make(map[string]int64)
+	for _, f := range catalog {
+		if f.table == "episode_files" && len(checkCatalog([]catalogFile{f})) == 0 {
+			fileAt[f.path] = f.id
 		}
-		committed[filepath.Clean(src)] = fileID
+	}
+	type video struct {
+		src      string
+		fileID   int64
+		episodes []int64
+	}
+	var videos []video
+	for src, r := range plan.Receipts {
+		videos = append(videos, video{filepath.Clean(src), r.EpisodeFileID, r.EpisodeIDs})
+	}
+	for src, fileID := range plan.Present {
+		videos = append(videos, video{filepath.Clean(src), fileID, plan.Videos[filepath.Clean(src)]})
+	}
+	rows, err := db.QueryContext(ctx, `SELECT src, dst FROM file_ops WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')`, jobID)
+	if err != nil {
+		return false, fmt.Errorf("list placements of job %d: %w", jobID, err)
+	}
+	for rows.Next() {
+		var src, dst string
+		if err := rows.Scan(&src, &dst); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		if eps, ok := plan.Videos[filepath.Clean(src)]; ok {
+			videos = append(videos, video{filepath.Clean(src), fileAt[filepath.Clean(dst)], eps})
+		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return false, err
 	}
-	for src, episodeIDs := range plan.Videos {
-		fileID, ok := committed[filepath.Clean(src)]
-		if !ok || len(episodeIDs) == 0 {
-			return false, nil
+	live := make(map[int64]bool, len(fileAt))
+	for _, id := range fileAt {
+		live[id] = true
+	}
+	covered := make(map[int64]bool)
+	stands := make(map[string]bool)
+	for _, v := range videos {
+		if !live[v.fileID] || len(v.episodes) == 0 {
+			continue
 		}
-		live, err := liveCatalogFiles(ctx, db, "episode_files", `SELECT id FROM episode_files WHERE id = ?`, fileID)
-		if err != nil || live == 0 {
-			return false, err
-		}
-		for _, episodeID := range episodeIDs {
-			var linked bool
-			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episodes WHERE id = ? AND episode_file_id = ?)`, episodeID, fileID).Scan(&linked); err != nil {
+		linked := true
+		for _, episodeID := range v.episodes {
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episodes WHERE id = ? AND episode_file_id = ?)`, episodeID, v.fileID).Scan(&linked); err != nil {
 				return false, fmt.Errorf("check episode %d link: %w", episodeID, err)
 			}
 			if !linked {
-				return false, nil
+				break
 			}
+		}
+		if linked {
+			stands[v.src] = true
+			for _, id := range v.episodes {
+				covered[id] = true
+			}
+		}
+	}
+	for _, id := range plan.EpisodeIDs {
+		if !covered[id] {
+			return false, nil
+		}
+	}
+	for src := range plan.Videos {
+		if !stands[filepath.Clean(src)] && !slices.Contains(plan.Unmatched, filepath.Clean(src)) {
+			return false, nil
 		}
 	}
 	return true, nil

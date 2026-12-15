@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/store"
-	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 func openR10TestStore(t *testing.T, dir string) *store.Store {
@@ -134,159 +132,6 @@ func TestRound10ScanBindingChecksIdentitySpaceAndJSONPrecision(t *testing.T) {
 	}
 	if _, err := runner.bindScanCommandForExecution(ctx, cmd); err == nil || !strings.Contains(err.Error(), "filesystem identity changed") {
 		t.Fatalf("expected filesystem identity changed error after directory swap, got %v", err)
-	}
-}
-
-// Round-10 P1 (#15):
-// loadHistoryRecordsByDownloadID must return mixed-case and whitespace-padded rows in a single
-// query ordered newest-first (date DESC, id DESC).
-func TestRound10LoadHistoryRecordsByDownloadIDMixedCaseAndOrdered(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	st := openR10TestStore(t, tmp)
-	svc, err := NewService(ServiceConfig{Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	entries := []struct {
-		dlID string
-		date string
-	}{
-		{dlID: "abcdef", date: "2026-12-10T10:00:00Z"},
-		{dlID: "  AbCdEf\t", date: "2026-12-10T12:00:00Z"},
-		{dlID: "ABCDEF", date: "2026-12-10T11:00:00Z"},
-		{dlID: "aBcDeF", date: "2026-12-10T12:00:00Z"},
-		{dlID: "OTHER-ID", date: "2026-12-10T13:00:00Z"},
-	}
-	var ids []int64
-	for _, e := range entries {
-		row, err := st.WriteQueries().CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
-			SourceTitle:   "Movie.2026.1080p",
-			QualityJson:   `{"quality":{"id":3,"name":"WEBDL-1080p"}}`,
-			LanguagesJson: `[{"id":1,"name":"English"}]`,
-			Date:          e.date,
-			EventType:     string(domain.HistoryEventGrabbed),
-			DataJson:      `{}`,
-			DownloadID:    e.dlID,
-		})
-		if err != nil {
-			t.Fatalf("CreateHistoryEvent(%q): %v", e.dlID, err)
-		}
-		ids = append(ids, row.ID)
-	}
-
-	got, err := svc.loadHistoryRecordsByDownloadID(ctx, "  aBcDeF ")
-	if err != nil {
-		t.Fatalf("loadHistoryRecordsByDownloadID: %v", err)
-	}
-	if len(got) != 4 {
-		t.Fatalf("expected 4 matching history rows across mixed cases/whitespace, got %d", len(got))
-	}
-	// Expected order: date DESC, id DESC -> ids[3] (12:00, higher id), ids[1] (12:00, lower id), ids[2] (11:00), ids[0] (10:00).
-	wantOrder := []int64{ids[3], ids[1], ids[2], ids[0]}
-	for i, wantID := range wantOrder {
-		if got[i].ID != wantID {
-			t.Fatalf("row[%d].ID = %d, want %d (full order: [%d,%d,%d,%d])", i, got[i].ID, wantID, got[0].ID, got[1].ID, got[2].ID, got[3].ID)
-		}
-	}
-}
-
-// Round-10 P1 (#14):
-// Failed history rows are attributed to their downloadClientId, and legacy unattributed failed
-// rows from another client are not leaked to a second client reusing the same download ID.
-func TestRound10ScopeHistoryRecordsIsolatesFailedEventsAcrossClients(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	st := openR10TestStore(t, tmp)
-	svc, err := NewService(ServiceConfig{Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	records := []historyRecord{
-		{
-			HistoryEvent: domain.HistoryEvent{
-				ID:         1,
-				EventType:  domain.HistoryEventGrabbed,
-				DownloadID: "SHARED-HASH",
-				Data:       map[string]string{"downloadClientId": "1", "downloadClient": "qbit-a"},
-			},
-		},
-		{
-			HistoryEvent: domain.HistoryEvent{
-				ID:         2,
-				EventType:  domain.HistoryEventFailed,
-				DownloadID: "SHARED-HASH",
-				Data:       map[string]string{"downloadClient": "qbit-a", "message": "corrupt"},
-			},
-		},
-		{
-			HistoryEvent: domain.HistoryEvent{
-				ID:         3,
-				EventType:  domain.HistoryEventFailed,
-				DownloadID: "SHARED-HASH",
-				Data:       map[string]string{"downloadClientId": "1", "downloadClient": "old-client-name"},
-			},
-		},
-	}
-
-	scopedForClient2, err := svc.scopeHistoryRecordsForClient(ctx, 2, "qbit-b", "SHARED-HASH", records)
-	if err != nil {
-		t.Fatalf("scopeHistoryRecordsForClient: %v", err)
-	}
-	for _, r := range scopedForClient2 {
-		if r.EventType == domain.HistoryEventFailed {
-			t.Fatalf("client 2 must not inherit client 1's failed history event: %+v", r)
-		}
-	}
-
-	scopedForClient1, err := svc.scopeHistoryRecordsForClient(ctx, 1, "qbit-a", "SHARED-HASH", records)
-	if err != nil {
-		t.Fatalf("scopeHistoryRecordsForClient client 1: %v", err)
-	}
-	foundFailed := make(map[int64]bool)
-	for _, r := range scopedForClient1 {
-		if r.EventType == domain.HistoryEventFailed {
-			foundFailed[r.ID] = true
-		}
-	}
-	if !foundFailed[2] || !foundFailed[3] {
-		t.Fatalf("expected client 1 to retain failures attributed by name and by ID, got %+v", scopedForClient1)
-	}
-}
-
-// Round-10 P1 (#20):
-// Malformed episodeIds JSON in legacy HistoryEventImported rows must return an error rather than
-// being treated as a whole-download completion.
-func TestRound10IsTVDownloadImportCompleteRejectsMalformedEpisodeIDs(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	st := openR10TestStore(t, tmp)
-	svc, err := NewService(ServiceConfig{Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	series := createTVSidecarTestSeries(t, st, filepath.Join(tmp, "tv", "Show"))
-	const downloadID = "TV-BAD-EPIDS"
-	if _, err := st.WriteQueries().CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-		SeriesID:    sql.NullInt64{Int64: series.ID, Valid: true},
-		SourceTitle: "Show.S01E01",
-		EventType:   string(domain.HistoryEventImported),
-		DownloadID:  downloadID,
-		DataJson:    `{"episodeIds":[1,{}]}`,
-		Date:        "2026-12-10T12:00:00Z",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	records, err := svc.loadHistoryRecordsByDownloadID(ctx, downloadID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	completion, err := svc.decideDownloadCompletion(ctx, downloadCompletionKey{clientID: 1, downloadID: downloadID, mediaType: domain.MediaTypeSeries, mediaID: series.ID}, "Show.S01E01", records)
-	if completion.state != downloadNeedsRecovery || err == nil || !strings.Contains(err.Error(), "decode legacy history episodeIds") {
-		t.Fatalf("expected episodeIds decode error, got state=%v err=%v", completion.state, err)
 	}
 }
 

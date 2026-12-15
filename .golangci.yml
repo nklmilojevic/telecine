@@ -26,6 +26,8 @@ linters:
           msg: test-only lock hook; production code must not wait for contention
         - pattern: ^os\.(Rename|Remove|RemoveAll|Link|Symlink)$
           msg: change library files through internal/fsjournal
+        - pattern: ^(sqlc\.Queries\.ListHistory.*|scheduler\.Service\.loadHistory.*)$
+          msg: history is not a download's authority; only loadDecisionState and loadTVDecisionState read it
     gocritic:
       disabled-checks:
         - ifElseChain
@@ -42,6 +44,16 @@ linters:
       # only their own temp files or test fixtures.
       - path: (_test\.go$|^internal/fsjournal/|^internal/(radarrimport|sonarrimport|bazarrimport|prowlarrimport|config)/|^internal/api/v3/migration\.go$|^internal/crashtest/|^qa/)
         text: change library files through internal/fsjournal
+        linters:
+          - forbidigo
+      # The history ban is the scheduler's (Phase 5): the API and the
+      # importer show and write history.
+      - path-except: ^internal/scheduler/
+        text: history is not a download's authority
+        linters:
+          - forbidigo
+      - path: (_test\.go$|^internal/scheduler/decision_history\.go$)
+        text: history is not a download's authority
         linters:
           - forbidigo
 

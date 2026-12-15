@@ -987,7 +987,7 @@ func TestTVImportFreeSpaceChecksPerDestinationFilesystem(t *testing.T) {
 // PR #6 Round-8 P1 (4877015593) & Local P0 #1:
 // Corrupt JSON or incomplete JSON ({}) in TV or Movie durable completion markers must NOT be
 // treated as completed in either full poll or live refresh, and must never authorize client removal.
-func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T) {
+func TestCorruptOrIncompleteCompletionMarkersAreIgnored(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot := filepath.Join(tmp, "tv")
@@ -1092,10 +1092,10 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 		t.Fatalf("expected 2 TV + 2 movie active downloads seeded, got tv=%d movie=%d", len(svc.ListTVQueue()), len(svc.TrackedDownloads()))
 	}
 
-	// Now insert invalid JSON and empty JSON TV completion markers and flip
-	// all 4 items to Completed. Movie downloads are download jobs: a movie
-	// marker written now means nothing, and the movie items, with no files,
-	// must not import or go either.
+	// Now insert invalid JSON and empty JSON completion markers and flip all
+	// 4 items to Completed. Downloads are download jobs: a marker written
+	// now means nothing, and the items, with no files, must not import or
+	// go.
 	badMarkers := map[string]string{
 		fmt.Sprintf("tv:download_import_complete:%d:TV-CORRUPT-1", dlRow.ID):    "{not-json",
 		fmt.Sprintf("tv:download_import_complete:%d:TV-EMPTY-2", dlRow.ID):      "{}",
@@ -1141,10 +1141,8 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 	// Full poll: must ALSO NOT mark any of the 4 items Imported or remove any of them!
 	nowNano.Store(now.Add(30 * time.Second).UnixNano())
 	fullPoll, err := svc.RefreshMonitoredDownloads(ctx)
-	for _, detail := range []string{"decode tv download completion marker", "incomplete tv download completion marker"} {
-		if err == nil || !strings.Contains(err.Error(), detail) {
-			t.Fatalf("full poll = %+v, %v; want reconciliation error containing %q", fullPoll, err, detail)
-		}
+	if err != nil {
+		t.Fatalf("full poll = %+v, %v; markers are not read", fullPoll, err)
 	}
 	if fullPoll.Polled != 4 {
 		t.Fatalf("full poll = %+v; want all four items checked despite reconciliation errors", fullPoll)
@@ -1298,9 +1296,11 @@ func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 		allMsgs = append(allMsgs, sm.Title)
 		allMsgs = append(allMsgs, sm.Messages...)
 	}
+	// Nothing in history counts as an import any more, so the import reads
+	// the download itself and reports the folder it cannot list.
 	joined := strings.Join(allMsgs, " | ")
-	if !strings.Contains(joined, "read sidecar directory") {
-		t.Fatalf("expected StatusMessages to report 'read sidecar directory' failure, got: %q", joined)
+	if !strings.Contains(joined, "permission denied") {
+		t.Fatalf("expected StatusMessages to report the unreadable folder, got: %q", joined)
 	}
 }
 
@@ -1308,7 +1308,7 @@ func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 // When an existing regular subtitle already sits at the retry destination, a failed retry
 // must preserve the existing subtitle intact, and a successful retry must stage-replace it
 // while moving the previous subtitle into the configured TV recycle bin.
-func TestTVLegacySidecarRetryPreservesBothCopiesWithoutBinding(t *testing.T) {
+func TestTVSubtitleRetryRecyclesTheSubtitleItReplaces(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("file permission test requires a non-root user")
 	}
@@ -1441,34 +1441,25 @@ func TestTVLegacySidecarRetryPreservesBothCopiesWithoutBinding(t *testing.T) {
 		t.Fatalf("existing subtitle must remain intact on failed retry: got=%q err=%v", string(gotOld), err)
 	}
 
-	// Restoring readability does not establish which video this subtitle is for.
+	// Readable again, the download imports as any other: nothing records an
+	// earlier import of it, so its video and subtitle are installed, and the
+	// ones they replace go to the recycle bin intact.
 	if err := os.Chmod(subPath, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	pollOK, err := svc.RefreshMonitoredDownloads(ctx)
-	if err != nil {
-		t.Fatalf("pollOK: %v", err)
+	if err != nil || pollOK.Imported != 1 || pollOK.Blocked != 0 {
+		t.Fatalf("retry = %+v, %v; want imported", pollOK, err)
 	}
-	if pollOK.Imported != 0 || pollOK.Blocked != 1 {
-		t.Fatalf("legacy retry = %+v, want Imported=0 Blocked=1", pollOK)
+	if got, err := os.ReadFile(destSub); err != nil || string(got) != newSubPayload {
+		t.Fatalf("installed subtitle = %q, %v; want the download's", got, err)
 	}
-	if got, err := os.ReadFile(destSub); err != nil || string(got) != oldSubPayload {
-		t.Fatalf("installed subtitle was not preserved: %q, %v", got, err)
-	}
-	if got, err := os.ReadFile(subPath); err != nil || string(got) != newSubPayload {
-		t.Fatalf("source subtitle was not preserved: %q, %v", got, err)
-	}
-
-	// Once an identical copy is installed (for example by an earlier attempt or
-	// Manual Import), nothing is left to transfer and the download completes.
-	if err := os.WriteFile(destSub, []byte(newSubPayload), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if pollDone, err := svc.RefreshMonitoredDownloads(ctx); err != nil || pollDone.Imported != 1 || pollDone.Blocked != 0 {
-		t.Fatalf("retry with the subtitle already installed = %+v, %v; want imported", pollDone, err)
+	recycledSub := filepath.Join(recycleBin, "Severance", "Season 01", filepath.Base(destSub))
+	if got, err := os.ReadFile(recycledSub); err != nil || string(got) != oldSubPayload {
+		t.Fatalf("replaced subtitle in the recycle bin = %q, %v; want it intact", got, err)
 	}
 	if got, err := os.ReadFile(subPath); err != nil || string(got) != newSubPayload {
-		t.Fatalf("source subtitle changed without a transfer: %q, %v", got, err)
+		t.Fatalf("source subtitle was not preserved by the copy: %q, %v", got, err)
 	}
 }
 

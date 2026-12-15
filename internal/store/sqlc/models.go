@@ -128,24 +128,6 @@ type EpisodeFile struct {
 	MediaInfoJson    sql.NullString `json:"media_info_json"`
 }
 
-type EpisodeImportAttempt struct {
-	ID          int64          `json:"id"`
-	ClientID    int64          `json:"client_id"`
-	DownloadID  string         `json:"download_id"`
-	Generation  string         `json:"generation"`
-	SeriesID    int64          `json:"series_id"`
-	PlanJson    string         `json:"plan_json"`
-	CreatedAt   string         `json:"created_at"`
-	CompletedAt sql.NullString `json:"completed_at"`
-}
-
-type EpisodeImportCommit struct {
-	AttemptID     int64  `json:"attempt_id"`
-	SourcePath    string `json:"source_path"`
-	EpisodeFileID int64  `json:"episode_file_id"`
-	VideoJson     string `json:"video_json"`
-}
-
 type FileOp struct {
 	ID              int64          `json:"id"`
 	GroupID         string         `json:"group_id"`

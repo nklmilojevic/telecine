@@ -29,8 +29,19 @@ var liveQueueFields = []string{"sizeleft", "sizeLeft", "timeleft", "timeLeft", "
 
 const snapshotAPIKey = "crashtest-queue-snapshot"
 
-// QueueSnapshot reads the queue that svc, serving st, shows now.
+// QueueSnapshot reads the queue that svc, serving st, shows now, without
+// the fields the client's progress fills.
 func (w *World) QueueSnapshot(ctx context.Context, st *store.Store, svc *scheduler.Service) (QueueSnapshot, error) {
+	return w.queueSnapshot(ctx, st, svc, liveQueueFields)
+}
+
+// LiveQueueSnapshot is QueueSnapshot with the progress fields, all but the
+// time of the last update.
+func (w *World) LiveQueueSnapshot(ctx context.Context, st *store.Store, svc *scheduler.Service) (QueueSnapshot, error) {
+	return w.queueSnapshot(ctx, st, svc, []string{"updatedAt"})
+}
+
+func (w *World) queueSnapshot(ctx context.Context, st *store.Store, svc *scheduler.Service, drop []string) (QueueSnapshot, error) {
 	cfg := config.Default()
 	cfg.APIKey = snapshotAPIKey
 	srv, err := v3.NewServer(v3.ServerConfig{Config: &cfg, Store: st, Service: svc, Now: w.clock})
@@ -58,14 +69,13 @@ func (w *World) QueueSnapshot(ctx context.Context, st *store.Store, svc *schedul
 	if err := json.Unmarshal(tv, &tvRecords); err != nil {
 		return QueueSnapshot{}, err
 	}
-	return QueueSnapshot{Movies: withoutLiveFields(page.Records, "id"), TV: withoutLiveFields(tvRecords, "queueId")}, nil
+	return QueueSnapshot{Movies: without(page.Records, drop, "id"), TV: without(tvRecords, drop, "queueId")}, nil
 }
 
-// withoutLiveFields drops the live fields of each record and orders the
-// records by idKey.
-func withoutLiveFields(records []map[string]any, idKey string) []map[string]any {
+// without drops the fields of each record and orders the records by idKey.
+func without(records []map[string]any, fields []string, idKey string) []map[string]any {
 	for _, r := range records {
-		for _, k := range liveQueueFields {
+		for _, k := range fields {
 			delete(r, k)
 		}
 	}

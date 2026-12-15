@@ -23,13 +23,6 @@ func grabbedRequest(env *tvTestEnv, dir, downloadID string, episode int, mode im
 	}
 }
 
-func downloadKey(req importer.ImportEpisodeRequest) importer.EpisodeDownloadKey {
-	return importer.EpisodeDownloadKey{
-		ClientID: req.DownloadClientID, DownloadID: req.DownloadID, Generation: req.DownloadGeneration,
-		SeriesID: req.Series.ID, ClientTitle: req.ClientTitle,
-	}
-}
-
 // A subtitle the journal refused to remove from a download keeps that
 // download, but not a later download that reuses the folder once the user
 // has taken the kept subtitle out: the subtitle there now is the one the
@@ -55,11 +48,11 @@ func TestARefusedSubtitleRemovalDoesNotHoldALaterDownloadOfTheSamePath(t *testin
 			return nil
 		})
 	})
-	moved := grabbedRequest(env, dir, "MOVED", 0, importer.TransferModeMove)
+	moved := withJob(t, env.store, grabbedRequest(env, dir, "MOVED", 0, importer.TransferModeMove))
 	if _, err := imp.ImportEpisodeDownload(ctx, moved); err != nil || !replaced {
 		t.Fatalf("move = %v, replaced = %v", err, replaced)
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(moved), env.series.Path); err == nil {
+	if err := finishAndProve(t, imp, env.store, moved, env.series.Path, mustEvalPath(t, dir)); err == nil {
 		t.Fatal("the download holding the refused subtitle was proven imported")
 	}
 
@@ -71,11 +64,12 @@ func TestARefusedSubtitleRemovalDoesNotHoldALaterDownloadOfTheSamePath(t *testin
 	writeAged(t, env, subtitle, "english again")
 	copied := grabbedRequest(env, dir, "COPIED", 1, importer.TransferModeCopy)
 	copied.DownloadGeneration = env.now.Add(-30 * time.Minute).UTC().Format(time.RFC3339Nano)
+	copied = withJob(t, env.store, copied)
 	res, err := newTVTestImporter(env).ImportEpisodeDownload(ctx, copied)
 	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
 		t.Fatalf("later import = %+v, %v; want the episode and its subtitle", res, err)
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(copied), env.series.Path); err != nil {
+	if err := finishAndProve(t, imp, env.store, copied, env.series.Path, mustEvalPath(t, dir)); err != nil {
 		t.Fatalf("the later download is held by the earlier refusal: %v", err)
 	}
 }
@@ -93,7 +87,7 @@ func TestARolledBackMoveDoesNotHoldTheDownloadALaterImportCompletes(t *testing.T
 
 	// The library already holds a hard link of the video, so the move only
 	// removes its source.
-	planned := grabbedRequest(env, dir, "LINKED", 0, importer.TransferModeMove)
+	planned := withJob(t, env.store, grabbedRequest(env, dir, "LINKED", 0, importer.TransferModeMove))
 	var dest string
 	planned.ValidateCandidates = func(c []importer.EpisodeCandidateAssessment) error {
 		dest = c[0].DestinationPath
@@ -104,24 +98,18 @@ func TestARolledBackMoveDoesNotHoldTheDownloadALaterImportCompletes(t *testing.T
 	}
 	link(t, video, dest)
 
-	if _, err := env.store.WriterDB().ExecContext(ctx, `
-		CREATE TRIGGER fail_receipt BEFORE INSERT ON episode_import_commits
-		BEGIN SELECT RAISE(ABORT, 'simulated receipt failure'); END;`); err != nil {
-		t.Fatal(err)
-	}
-	move := grabbedRequest(env, dir, "LINKED", 0, importer.TransferModeMove)
+	restore := failJobCommit(t, env.store)
+	move := withJob(t, env.store, grabbedRequest(env, dir, "LINKED", 0, importer.TransferModeMove))
 	if _, err := imp.ImportEpisodeDownload(ctx, move); err == nil {
-		t.Fatal("the move committed despite the receipt failure")
+		t.Fatal("the move committed despite the commit failure")
 	}
-	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_receipt`); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 
-	retry := grabbedRequest(env, dir, "LINKED", 0, importer.TransferModeHardlink)
+	retry := withJob(t, env.store, grabbedRequest(env, dir, "LINKED", 0, importer.TransferModeHardlink))
 	if res, err := imp.ImportEpisodeDownload(ctx, retry); err != nil || len(res.ImportedFiles) != 1 {
 		t.Fatalf("retry = %+v, %v", res, err)
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(retry), env.series.Path); err != nil {
+	if err := finishAndProve(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err != nil {
 		t.Fatalf("the rolled-back move holds the download: %v", err)
 	}
 }
@@ -154,20 +142,14 @@ func TestASubtitleARetryCouldNotInstallKeepsTheDownload(t *testing.T) {
 	request := func() importer.ImportEpisodeRequest {
 		req := grabbedRequest(env, dir, "LONG", 0, importer.TransferModeCopy)
 		req.SceneName, req.Naming.RenameEpisodes = "", false
-		return req
+		return withJob(t, env.store, req)
 	}
 
-	if _, err := env.store.WriterDB().ExecContext(ctx, `
-		CREATE TRIGGER fail_receipt BEFORE INSERT ON episode_import_commits
-		BEGIN SELECT RAISE(ABORT, 'simulated receipt failure'); END;`); err != nil {
-		t.Fatal(err)
+	restore := failJobCommit(t, env.store)
+	if _, err := imp.ImportEpisodeDownload(ctx, request()); err == nil || !strings.Contains(err.Error(), "simulated commit failure") {
+		t.Fatalf("first attempt = %v; want it rolled back at its commit", err)
 	}
-	if _, err := imp.ImportEpisodeDownload(ctx, request()); err == nil || !strings.Contains(err.Error(), "simulated receipt failure") {
-		t.Fatalf("first attempt = %v; want it rolled back at its receipt", err)
-	}
-	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_receipt`); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	subtitle := filepath.Join(dir, "Severance.S01E01.en.srt")
 	writeAged(t, env, subtitle, "english")
 
@@ -176,14 +158,8 @@ func TestASubtitleARetryCouldNotInstallKeepsTheDownload(t *testing.T) {
 	if err != nil || len(res.ImportedFiles) != 1 || len(res.Unplaced) != 1 {
 		t.Fatalf("retry = %+v, %v; want the video imported and the subtitle unplaced", res, err)
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(retry), env.series.Path); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
-		t.Fatalf("completion = %v; want the subtitle left in the download to keep it", err)
-	}
-	if err := imp.RemoveProvenEpisodeDownload(ctx, downloadKey(retry), env.series.Path, dir, func(context.Context) error {
-		t.Fatal("removal ran with the subtitle still in the download")
-		return nil
-	}); err == nil {
-		t.Fatal("removal proof accepted the download with the subtitle in it")
+	if err := finishAndProve(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
+		t.Fatalf("removal proof = %v; want the subtitle left in the download to keep it", err)
 	}
 	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
 		t.Fatalf("subtitle in the download = %q, %v", got, err)
@@ -204,20 +180,15 @@ func TestASubtitleNewBesideAnAlreadyImportedVideoKeepsTheDownload(t *testing.T) 
 	request := func() importer.ImportEpisodeRequest {
 		req := grabbedRequest(env, dir, "PACK", 0, importer.TransferModeHardlink)
 		req.GrabbedEpisodeIDs = []int64{env.episodes[0].ID, env.episodes[1].ID}
-		return req
+		return withJob(t, env.store, req)
 	}
 
-	if _, err := env.store.WriterDB().ExecContext(ctx, `
-		CREATE TRIGGER fail_receipt BEFORE INSERT ON episode_import_commits WHEN NEW.source_path LIKE '%S01E02%'
-		BEGIN SELECT RAISE(ABORT, 'simulated receipt failure'); END;`); err != nil {
-		t.Fatal(err)
+	// E02's group is the one that completes the plan, so its commit fails.
+	restore := failJobCommit(t, env.store)
+	if res, err := imp.ImportEpisodeDownload(ctx, request()); err == nil || !strings.Contains(err.Error(), "simulated commit failure") || len(res.ImportedFiles) != 1 {
+		t.Fatalf("first attempt = %+v, %v; want E01 committed and E02 rolled back at its commit", res, err)
 	}
-	if res, err := imp.ImportEpisodeDownload(ctx, request()); err == nil || !strings.Contains(err.Error(), "simulated receipt failure") || len(res.ImportedFiles) != 1 {
-		t.Fatalf("first attempt = %+v, %v; want E01 committed and E02 rolled back at its receipt", res, err)
-	}
-	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_receipt`); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	subtitle := filepath.Join(dir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt")
 	writeAged(t, env, subtitle, "english")
 
@@ -225,8 +196,8 @@ func TestASubtitleNewBesideAnAlreadyImportedVideoKeepsTheDownload(t *testing.T) 
 	if _, err := imp.ImportEpisodeDownload(ctx, retry); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(retry), env.series.Path); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
-		t.Fatalf("completion = %v; want the subtitle left beside the imported video to keep the download", err)
+	if err := finishAndProve(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
+		t.Fatalf("removal proof = %v; want the subtitle left beside the imported video to keep the download", err)
 	}
 	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
 		t.Fatalf("subtitle in the download = %q, %v", got, err)
@@ -246,17 +217,17 @@ func TestASubtitleReplacedInTheDownloadAfterItsCopyKeepsTheDownload(t *testing.T
 	writeAged(t, env, subtitle, "english")
 	imp := newTVTestImporter(env)
 
-	first := grabbedRequest(env, dir, "COPY", 0, importer.TransferModeCopy)
+	first := withJob(t, env.store, grabbedRequest(env, dir, "COPY", 0, importer.TransferModeCopy))
 	if res, err := imp.ImportEpisodeDownload(ctx, first); err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
 		t.Fatalf("import = %+v, %v; want the episode and its subtitle", res, err)
 	}
 	writeAged(t, env, subtitle, "a better english")
 
-	retry := grabbedRequest(env, dir, "COPY", 0, importer.TransferModeCopy)
+	retry := withJob(t, env.store, grabbedRequest(env, dir, "COPY", 0, importer.TransferModeCopy))
 	if _, err := imp.ImportEpisodeDownload(ctx, retry); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, downloadKey(retry), env.series.Path); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
-		t.Fatalf("completion = %v; want the replaced subtitle to keep the download", err)
+	if err := finishAndProve(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
+		t.Fatalf("removal proof = %v; want the replaced subtitle to keep the download", err)
 	}
 }
