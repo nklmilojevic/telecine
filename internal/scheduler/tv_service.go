@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -500,95 +499,11 @@ func (s *Service) MissingEpisodeSearch(ctx context.Context, seriesID int64, isUs
 // matching download client with its resolved TV category, records grab stats and grabbed history,
 // tracks it in the TV queue, and dispatches EventGrab notifications + SSE events.
 func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, episodes []domain.Episode, release domain.ReleaseInfo) (TrackedTVDownload, error) {
-	fetchURL := strings.TrimSpace(release.DownloadURL)
-	if fetchURL == "" {
-		fetchURL = strings.TrimSpace(release.MagnetURL)
-	}
-	if fetchURL == "" {
-		return TrackedTVDownload{}, fmt.Errorf("release %q has no downloadUrl or magnetUrl", release.Title)
-	}
-
-	_, idxMap, err := s.loadIndexers(ctx)
+	g, err := s.submitGrab(ctx, domain.MediaTypeSeries, series.Tags, &release)
 	if err != nil {
 		return TrackedTVDownload{}, err
 	}
-
-	var payload *indexer.DownloadedPayload
-	if idxCfg, ok := idxMap[release.IndexerID]; ok {
-		proxies, perr := s.loadIndexerProxies(ctx)
-		if perr != nil {
-			return TrackedTVDownload{}, perr
-		}
-		idxClient, cerr := s.buildIndexerClient(idxCfg, proxies)
-		if cerr != nil {
-			return TrackedTVDownload{}, cerr
-		}
-		start := s.nowFn().UTC()
-		payload, err = idxClient.FetchDownload(ctx, fetchURL)
-		elapsed := s.nowFn().UTC().Sub(start)
-		if err != nil {
-			s.recordIndexerFailure(idxCfg.ID, err)
-			s.recordIndexerGrab(ctx, idxCfg.ID, release.Title, false, elapsed, err.Error())
-			return TrackedTVDownload{}, fmt.Errorf("fetch release %q from indexer %q: %w", release.Title, idxCfg.Name, err)
-		}
-		s.backoff.RecordSuccess(idxCfg.ID)
-		s.recordIndexerGrab(ctx, idxCfg.ID, release.Title, true, elapsed, "")
-	} else {
-		payload = &indexer.DownloadedPayload{
-			Protocol:  release.Protocol,
-			MagnetURL: release.MagnetURL,
-		}
-	}
-
-	if release.Protocol == "" || release.Protocol == domain.ProtocolUnknown {
-		release.Protocol = payload.Protocol
-	}
-
-	client, entry, err := s.selectDownloadClientEntry(ctx, release.Protocol, series.Tags)
-	if err != nil {
-		return TrackedTVDownload{}, err
-	}
-
-	tvCategory := strings.TrimSpace(download.CategoryForMedia(client, domain.MediaTypeSeries))
-	if entry.tvCategory != "" && (tvCategory == "" || (entry.movieCategory != "" && strings.EqualFold(tvCategory, entry.movieCategory) && !strings.EqualFold(entry.tvCategory, entry.movieCategory))) {
-		tvCategory = entry.tvCategory
-	}
-
-	infoHash := extractReleaseInfoHash(release, payload)
-	filename := strings.TrimSpace(payload.Filename)
-	if filename == "" {
-		ext := ".torrent"
-		if release.Protocol == domain.ProtocolUsenet {
-			ext = ".nzb"
-		}
-		filename = organizer.CleanFileNameWithConfig(release.Title, organizer.DefaultNamingConfig()) + ext
-	}
-
-	addURL := fetchURL
-	if payload.MagnetURL != "" {
-		addURL = payload.MagnetURL
-	}
-
-	downloadID, err := client.Add(ctx, download.AddRequest{
-		Title:       release.Title,
-		DownloadURL: addURL,
-		Filename:    filename,
-		Data:        payload.Data,
-		Category:    tvCategory,
-		MediaType:   domain.MediaTypeSeries,
-		InfoHash:    infoHash,
-	})
-	if err != nil {
-		return TrackedTVDownload{}, fmt.Errorf("submit TV release %q to download client %q: %w", release.Title, entry.cfg.Name, err)
-	}
-
-	downloadID = strings.TrimSpace(downloadID)
-	if downloadID == "" && infoHash != "" {
-		downloadID = strings.ToUpper(infoHash)
-	}
-	if infoHash == "" && release.Protocol == domain.ProtocolTorrent && isHexHash(downloadID) {
-		infoHash = strings.ToUpper(downloadID)
-	}
+	downloadID := g.downloadID
 
 	parsedResult := parseEpisodeOrSeasonTitle(release.Title)
 	var parsed *domain.ParsedEpisodeInfo
@@ -638,52 +553,26 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 		seasonNum = &sn
 	}
 
-	now := s.nowFn().UTC()
-	qualJSON, err := json.Marshal(quality)
-	if err != nil {
-		return TrackedTVDownload{}, fmt.Errorf("marshal grabbed TV quality: %w", err)
-	}
-	langJSON, err := json.Marshal(langs)
-	if err != nil {
-		return TrackedTVDownload{}, fmt.Errorf("marshal grabbed TV languages: %w", err)
-	}
-
-	dataMap := map[string]string{
-		"indexer":          release.Indexer,
-		"downloadClient":   entry.cfg.Name,
-		"downloadClientId": strconv.FormatInt(entry.cfg.ID, 10),
-		"guid":             release.GUID,
-		"protocol":         string(release.Protocol),
-	}
-	if infoHash != "" {
-		dataMap["torrentInfoHash"] = strings.ToUpper(infoHash)
-	}
-	if !release.PublishDate.IsZero() {
-		dataMap["publishedDate"] = release.PublishDate.UTC().Format(time.RFC3339)
-	}
+	extra := make(map[string]string)
 	if len(epIDs) > 0 {
 		if epBytes, merr := json.Marshal(epIDs); merr == nil {
-			dataMap["episodeIds"] = string(epBytes)
+			extra["episodeIds"] = string(epBytes)
 		}
 	}
-	if tvCategory != "" {
-		dataMap["category"] = tvCategory
+	if g.category != "" {
+		extra["category"] = g.category
 	}
-	dataJSON, err := json.Marshal(dataMap)
+	r, err := s.recordOf(domain.MediaTypeSeries, g, release, quality, langs, extra)
 	if err != nil {
-		return TrackedTVDownload{}, fmt.Errorf("marshal grabbed TV history data: %w", err)
+		return TrackedTVDownload{}, err
 	}
-
-	grab := grabInfo{
-		Title: release.Title, GUID: release.GUID, InfoHash: strings.ToUpper(infoHash),
-		PublishedDate: dataMap["publishedDate"], Languages: langs,
-	}
+	now := r.now
 	// The grab is a job from here on, recorded with its history rows.
 	var job sqlc.DownloadJob
 	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		var err error
-		job, err = grabJob(ctx, q, entry.cfg.ID, downloadID, domain.MediaTypeSeries,
-			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, grab, now)
+		job, err = grabJob(ctx, q, g.cfg.ID, downloadID, domain.MediaTypeSeries,
+			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, now)
 		if err != nil {
 			return err
 		}
@@ -693,11 +582,11 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 					SeriesID:      sql.NullInt64{Int64: series.ID, Valid: true},
 					EpisodeID:     sql.NullInt64{Int64: ep.ID, Valid: true},
 					SourceTitle:   release.Title,
-					QualityJson:   string(qualJSON),
-					LanguagesJson: string(langJSON),
+					QualityJson:   r.qualJSON,
+					LanguagesJson: r.langJSON,
 					EventType:     string(domain.HistoryEventGrabbed),
 					DownloadID:    downloadID,
-					DataJson:      string(dataJSON),
+					DataJson:      r.dataJSON,
 					Date:          now.Format(time.RFC3339Nano),
 				}); herr != nil {
 					return fmt.Errorf("record grabbed series history: %w", herr)
@@ -716,11 +605,11 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 			SeriesID:      sql.NullInt64{Int64: series.ID, Valid: true},
 			EpisodeID:     sql.NullInt64{},
 			SourceTitle:   release.Title,
-			QualityJson:   string(qualJSON),
-			LanguagesJson: string(langJSON),
+			QualityJson:   r.qualJSON,
+			LanguagesJson: r.langJSON,
 			EventType:     string(domain.HistoryEventGrabbed),
 			DownloadID:    downloadID,
-			DataJson:      string(dataJSON),
+			DataJson:      r.dataJSON,
 			Date:          now.Format(time.RFC3339Nano),
 		}); herr != nil {
 			return fmt.Errorf("record grabbed series history: %w", herr)
@@ -732,8 +621,8 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	}
 
 	tvTD := TrackedTVDownload{
-		TrackedDownload: domain.NewTrackedDownload(downloadID, entry.cfg.ID, release.Title, release.Protocol, now),
-		QueueID:         QueueItemID(entry.cfg.ID, downloadID), MediaType: domain.MediaTypeSeries,
+		TrackedDownload: domain.NewTrackedDownload(downloadID, g.cfg.ID, release.Title, release.Protocol, now),
+		QueueID:         QueueItemID(g.cfg.ID, downloadID), MediaType: domain.MediaTypeSeries,
 		SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum,
 	}
 	if job.ID > 0 {
@@ -751,7 +640,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 		Series:         &seriesCopy,
 		Episodes:       episodes,
 		Release:        &release,
-		DownloadClient: entry.cfg.Name,
+		DownloadClient: g.cfg.Name,
 		DownloadID:     downloadID,
 		Timestamp:      now,
 	})

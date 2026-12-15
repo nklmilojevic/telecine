@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -828,92 +827,11 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 // matching download client, records a grabbed history event, tracks it in the queue,
 // and dispatches EventGrab notifications.
 func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release domain.ReleaseInfo) (domain.TrackedDownload, error) {
-	fetchURL := strings.TrimSpace(release.DownloadURL)
-	if fetchURL == "" {
-		fetchURL = strings.TrimSpace(release.MagnetURL)
-	}
-	if fetchURL == "" {
-		return domain.TrackedDownload{}, fmt.Errorf("release %q has no downloadUrl or magnetUrl", release.Title)
-	}
-
-	_, idxMap, err := s.loadIndexers(ctx)
+	g, err := s.submitGrab(ctx, domain.MediaTypeMovie, movie.Tags, &release)
 	if err != nil {
 		return domain.TrackedDownload{}, err
 	}
-
-	var payload *indexer.DownloadedPayload
-	if idxCfg, ok := idxMap[release.IndexerID]; ok {
-		proxies, perr := s.loadIndexerProxies(ctx)
-		if perr != nil {
-			return domain.TrackedDownload{}, perr
-		}
-		idxClient, cerr := s.buildIndexerClient(idxCfg, proxies)
-		if cerr != nil {
-			return domain.TrackedDownload{}, cerr
-		}
-		payload, err = idxClient.FetchDownload(ctx, fetchURL)
-		if err != nil {
-			s.recordIndexerFailure(idxCfg.ID, err)
-			return domain.TrackedDownload{}, fmt.Errorf("fetch release %q from indexer %q: %w", release.Title, idxCfg.Name, err)
-		}
-		s.backoff.RecordSuccess(idxCfg.ID)
-	} else {
-		// Fallback for synthetic/pushed releases without an indexer ID in DB.
-		payload = &indexer.DownloadedPayload{
-			Protocol:  release.Protocol,
-			MagnetURL: release.MagnetURL,
-		}
-	}
-
-	if release.Protocol == "" || release.Protocol == domain.ProtocolUnknown {
-		release.Protocol = payload.Protocol
-	}
-
-	client, entry, err := s.selectDownloadClientEntry(ctx, release.Protocol, movie.Tags)
-	if err != nil {
-		return domain.TrackedDownload{}, err
-	}
-	clientCfg := entry.cfg
-	movieCategory := strings.TrimSpace(download.CategoryForMedia(client, domain.MediaTypeMovie))
-	if entry.movieCategory != "" && (movieCategory == "" || (entry.tvCategory != "" && strings.EqualFold(movieCategory, entry.tvCategory) && !strings.EqualFold(entry.movieCategory, entry.tvCategory))) {
-		movieCategory = entry.movieCategory
-	}
-
-	infoHash := extractReleaseInfoHash(release, payload)
-	filename := strings.TrimSpace(payload.Filename)
-	if filename == "" {
-		ext := ".torrent"
-		if release.Protocol == domain.ProtocolUsenet {
-			ext = ".nzb"
-		}
-		filename = organizer.CleanFileNameWithConfig(release.Title, organizer.DefaultNamingConfig()) + ext
-	}
-
-	addURL := fetchURL
-	if payload.MagnetURL != "" {
-		addURL = payload.MagnetURL
-	}
-
-	downloadID, err := client.Add(ctx, download.AddRequest{
-		Title:       release.Title,
-		DownloadURL: addURL,
-		Filename:    filename,
-		Data:        payload.Data,
-		Category:    movieCategory,
-		MediaType:   domain.MediaTypeMovie,
-		InfoHash:    infoHash,
-	})
-	if err != nil {
-		return domain.TrackedDownload{}, fmt.Errorf("submit release %q to download client %q: %w", release.Title, clientCfg.Name, err)
-	}
-
-	downloadID = strings.TrimSpace(downloadID)
-	if downloadID == "" && infoHash != "" {
-		downloadID = strings.ToUpper(infoHash)
-	}
-	if infoHash == "" && release.Protocol == domain.ProtocolTorrent && isHexHash(downloadID) {
-		infoHash = strings.ToUpper(downloadID)
-	}
+	clientCfg, downloadID := g.cfg, g.downloadID
 
 	parsed := parser.ParseMovieTitle(release.Title)
 	quality := parser.ParseQuality(release.Title)
@@ -930,55 +848,28 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		langs = []domain.Language{domain.LanguageUnknown}
 	}
 
-	now := s.nowFn().UTC()
-	qualJSON, err := json.Marshal(quality)
+	r, err := s.recordOf(domain.MediaTypeMovie, g, release, quality, langs, nil)
 	if err != nil {
-		return domain.TrackedDownload{}, fmt.Errorf("marshal grabbed quality: %w", err)
+		return domain.TrackedDownload{}, err
 	}
-	langJSON, err := json.Marshal(langs)
-	if err != nil {
-		return domain.TrackedDownload{}, fmt.Errorf("marshal grabbed languages: %w", err)
-	}
-
-	dataMap := map[string]string{
-		"indexer":          release.Indexer,
-		"downloadClient":   clientCfg.Name,
-		"downloadClientId": strconv.FormatInt(clientCfg.ID, 10),
-		"guid":             release.GUID,
-		"protocol":         string(release.Protocol),
-	}
-	if infoHash != "" {
-		dataMap["torrentInfoHash"] = strings.ToUpper(infoHash)
-	}
-	if !release.PublishDate.IsZero() {
-		dataMap["publishedDate"] = release.PublishDate.UTC().Format(time.RFC3339)
-	}
-	dataJSON, err := json.Marshal(dataMap)
-	if err != nil {
-		return domain.TrackedDownload{}, fmt.Errorf("marshal grabbed history data: %w", err)
-	}
-
-	grab := grabInfo{
-		Title: release.Title, GUID: release.GUID, InfoHash: strings.ToUpper(infoHash),
-		PublishedDate: dataMap["publishedDate"], Languages: langs,
-	}
+	now := r.now
 	// The grab is a job from here on, recorded with its history row.
 	var job sqlc.DownloadJob
 	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
 			MovieID:       sql.NullInt64{Int64: movie.ID, Valid: true},
 			SourceTitle:   release.Title,
-			QualityJson:   string(qualJSON),
-			LanguagesJson: string(langJSON),
+			QualityJson:   r.qualJSON,
+			LanguagesJson: r.langJSON,
 			EventType:     string(domain.HistoryEventGrabbed),
 			DownloadID:    downloadID,
-			DataJson:      string(dataJSON),
+			DataJson:      r.dataJSON,
 			Date:          now.Format(time.RFC3339Nano),
 		}); err != nil {
 			return fmt.Errorf("record grabbed history event: %w", err)
 		}
 		var err error
-		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, grab, now)
+		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, now)
 		return err
 	})
 	if err != nil {
