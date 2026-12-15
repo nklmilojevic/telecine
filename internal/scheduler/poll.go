@@ -36,8 +36,6 @@ type DownloadPollResult struct {
 	Retried  int `json:"retried"`
 }
 
-// Service coordinates RSS sync, movie and TV search, release grabbing, download polling,
-// file importing, failed download handling, renaming, and housekeeping.
 type cachedClientRoots struct {
 	signature string
 	host      string

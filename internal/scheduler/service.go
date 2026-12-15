@@ -51,6 +51,8 @@ type ServiceConfig struct {
 	Clock                 func() time.Time
 }
 
+// Service coordinates RSS sync, movie and TV search, release grabbing, download polling,
+// file importing, failed download handling, renaming, and housekeeping.
 type Service struct {
 	store                   *store.Store
 	library                 *library.Service
