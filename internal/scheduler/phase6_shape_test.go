@@ -1,0 +1,93 @@
+package scheduler_test
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The Phase 6 gate (STABILITY_PLAN.md, Phase 6): a download's lifecycle has
+// one implementation, and only what differs between a movie and a series is
+// the media adapter's. A function named for one media and a lifecycle step
+// (pollMovieJob, importTVJob, finishImportedMovie, failTVJob, ...) is a half
+// of a pair coming back. The adapters' methods are exempt; every other
+// such name must be listed below, with why it is not a lifecycle half.
+var (
+	shapeMedia = regexp.MustCompile(`Movie|TV|Series|Episode`)
+	shapeVerb  = regexp.MustCompile(`(?i)poll|track|import|finish|fail|remove|prove`)
+)
+
+var shapeAllowed = map[string]string{
+	"RemoveTVQueueItem":                  "public API wrapper of removeQueueItem",
+	"WithOnMovieImported":                "service option: a hook after a movie import",
+	"WithOnEpisodesImported":             "service option: a hook after an episode import",
+	"triggerMovieImported":               "runs the movie import hook",
+	"triggerEpisodesImported":            "runs the episode import hook",
+	"buildTVImporter":                    "builds the TV importer",
+	"proveMovieImport":                   "the movie adapter's settle proof",
+	"emitTVImportEffects":                "the TV adapter's import effects",
+	"updateTVStateAfterImport":           "the TV adapter's decision state after an import",
+	"committedTVImport":                  "the TV adapter's import outcome",
+	"isBlockedTVImportErr":               "the TV adapter's block title",
+	"hasAlreadyImportedEpisodeFiles":     "the TV adapter's sidecar check",
+	"retryFailedTVTargets":               "the TV adapter's retry searches",
+	"validateTVImportFreeSpace":          "a TV-only import check",
+	"matchSourceVideoForImportedEpisode": "a TV-only sidecar check",
+}
+
+func TestSchedulerHasOneLifecycle(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	seen := make(map[string]bool)
+	var halves []string
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || !shapeMedia.MatchString(fd.Name.Name) || !shapeVerb.MatchString(fd.Name.Name) || adapterMethod(fd) {
+				continue
+			}
+			if _, ok := shapeAllowed[fd.Name.Name]; ok {
+				seen[fd.Name.Name] = true
+				continue
+			}
+			halves = append(halves, fset.Position(fd.Pos()).String()+": "+fd.Name.Name)
+		}
+	}
+	if len(halves) > 0 {
+		slices.Sort(halves)
+		t.Errorf("functions named for one media and a lifecycle step; move the difference into movieAdapter/tvAdapter and share the step, or list the name in shapeAllowed with why it is not a lifecycle half:\n\t%s",
+			strings.Join(halves, "\n\t"))
+	}
+	for name := range shapeAllowed {
+		if !seen[name] {
+			t.Errorf("shapeAllowed lists %s, which no longer exists; remove it", name)
+		}
+	}
+}
+
+func adapterMethod(fd *ast.FuncDecl) bool {
+	if fd.Recv == nil || len(fd.Recv.List) == 0 {
+		return false
+	}
+	star, ok := fd.Recv.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	id, ok := star.X.(*ast.Ident)
+	return ok && (id.Name == "movieAdapter" || id.Name == "tvAdapter")
+}
