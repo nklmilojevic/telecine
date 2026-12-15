@@ -334,6 +334,9 @@ func (s *Service) trackMovieItem(ctx context.Context, cfg domain.DownloadClientC
 			}
 		case ev == domain.DownloadJobClientResumed && errors.Is(err, jobs.ErrImportedFrom):
 			// An import read its files: it stays blocked for that import.
+		case ev == domain.DownloadJobClientResumed && errors.Is(err, domain.ErrInvalidStateTransition):
+			// Its generation is unknown for good: it stays blocked, and is
+			// never removed on an import's proof (I6).
 		default:
 			return job, false, err
 		}

@@ -319,3 +319,16 @@ func TestARecordedRemovalOfABoundJobNeedsItsGeneration(t *testing.T) {
 		t.Fatalf("user removal of an unbound job with none reported = %+v, %v", next, err)
 	}
 }
+
+// A job blocked without a generation finished downloading without one: a
+// client that reports none, or an import recorded before generations were.
+// The client resuming it does not reopen it, or the next completion would
+// bind whatever the client lists then and make it removable (I6).
+func TestAJobBlockedWithoutAGenerationDoesNotResume(t *testing.T) {
+	if _, err := (domain.DownloadJobFacts{State: importBlocked}).Next(domain.DownloadJobClientResumed, gen); !errors.Is(err, domain.ErrInvalidStateTransition) {
+		t.Fatalf("an unbound blocked job resumed: %v, want ErrInvalidStateTransition", err)
+	}
+	if next, err := facts(importBlocked).Next(domain.DownloadJobClientResumed, gen); err != nil || next.State != downloading {
+		t.Fatalf("a bound blocked job on resume = %+v, %v; want downloading", next, err)
+	}
+}

@@ -208,3 +208,30 @@ func TestAFailedDownloadIsKeptWhileItsMoviesLegacyCleanupIsPending(t *testing.T)
 		}
 	})
 }
+
+// A job converted from a pending import before the upgrade has no
+// generation. The client resuming the download does not reopen it to bind
+// one, so its download is never removed on an import's proof (I6).
+func TestAConvertedPendingImportNeverBindsAGeneration(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+	ctx := context.Background()
+	if _, err := f.st.WriterDB().ExecContext(ctx, `INSERT INTO download_jobs
+		(client_id, download_id, origin, media_type, movie_id, state, added_at, created_at, updated_at)
+		VALUES (?, ?, 'grab', 'movie', ?, 'import_blocked', 't', 't', 't')`, f.cfgID, guardID, f.movie.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusDownloading))
+	if _, err := f.svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatalf("poll of the resumed download: %v", err)
+	}
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusCompleted))
+	_, _ = f.svc.RefreshMonitoredDownloads(ctx)
+	for _, got := range f.jobStates(t) {
+		if !strings.Contains(got, `gen=""`) {
+			t.Fatalf("jobs %v: the converted job took a generation", f.jobStates(t))
+		}
+	}
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: a converted job is never removed on an import's proof", removed)
+	}
+}

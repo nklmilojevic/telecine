@@ -531,6 +531,14 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 		if j.Generation == "" {
 			next.Generation = observed
 		}
+	case DownloadJobClientResumed:
+		// A job blocked without a generation finished downloading without
+		// one: its client reports none, or it is an import recorded before
+		// generations were. Resuming it would let the next completion bind
+		// whatever the client lists then (I6).
+		if j.Generation == "" {
+			return j, fmt.Errorf("%w: download job of unknown generation on %s", ErrInvalidStateTransition, ev)
+		}
 	case DownloadJobClientFailed:
 		// A grab that failed before a poll saw it downloading has its
 		// generation only now. On the import path it was bound when the
