@@ -52,51 +52,6 @@ func (s *Service) tvQueue(ctx context.Context) []TrackedTVDownload {
 	return out
 }
 
-// tvTarget is the series, episodes and season a TV item's title names.
-func tvTarget(title string, tvState *tvDecisionState, d *jobs.Details) {
-	if tvState == nil {
-		return
-	}
-	if d.SeriesID == 0 && len(tvState.series) > 0 {
-		if ser := matchTitleToSeries(title, tvState.series); ser != nil {
-			d.SeriesID = ser.ID
-		}
-	}
-	if d.SeriesID > 0 && len(d.EpisodeIDs) == 0 {
-		if ser, ok := tvState.seriesByID[d.SeriesID]; ok {
-			if parsed := parseEpisodeOrSeasonTitle(title); parsed != nil && parsed.Episode != nil {
-				for _, ep := range decision.MatchParsedEpisodes(ser, tvState.episodesBySeries[ser.ID], parsed.Episode, parsed.SeasonNumbers) {
-					if !slices.Contains(d.EpisodeIDs, ep.ID) {
-						d.EpisodeIDs = append(d.EpisodeIDs, ep.ID)
-					}
-				}
-			}
-		}
-	}
-	if d.SeasonNumber == nil {
-		for _, id := range d.EpisodeIDs {
-			if ep, ok := tvState.episodesByID[id]; ok {
-				sn := ep.SeasonNumber
-				d.SeasonNumber = &sn
-				break
-			}
-		}
-	}
-}
-
-// trackTVItem matches a TV item the client lists to its job, creating an
-// external job for an item nothing tracks; see trackItem. tvState holds the
-// series and the episodes of the series the item names.
-func (s *Service) trackTVItem(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, tvState *tvDecisionState, now time.Time) (sqlc.DownloadJob, bool, error) {
-	target := func(d *jobs.Details) { tvTarget(item.Title, tvState, d) }
-	return s.trackItem(ctx, cfg, item, now,
-		func(gen string) (sqlc.DownloadJob, error) {
-			var d jobs.Details
-			target(&d)
-			return s.createExternalJob(ctx, cfg, item, gen, domain.MediaTypeSeries, d, now)
-		}, target)
-}
-
 // tvPoll is what the full poll of one client needs for its TV items.
 type tvPoll struct {
 	client      download.Client

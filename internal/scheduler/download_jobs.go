@@ -193,22 +193,6 @@ func (s *Service) jobOf(ctx context.Context, cfg domain.DownloadClientConfig, it
 	return job, true
 }
 
-// trackMovieItem matches a movie item the client lists to its job, creating
-// an external job for an item nothing tracks; see trackItem.
-func (s *Service) trackMovieItem(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, movies []domain.Movie, now time.Time) (sqlc.DownloadJob, bool, error) {
-	return s.trackItem(ctx, cfg, item, now,
-		func(gen string) (sqlc.DownloadJob, error) {
-			return s.createExternalMovieJob(ctx, cfg, item, gen, movies, now)
-		},
-		func(d *jobs.Details) {
-			if d.MovieID == 0 {
-				if m := matchTitleToMovie(item.Title, movies); m != nil {
-					d.MovieID = m.ID
-				}
-			}
-		})
-}
-
 // trackItem matches an item the client lists to its job, creating one with
 // create for an item nothing tracks, and moves the job along as the client
 // reports the item: listed, completed, or downloading again. Failure and
@@ -300,16 +284,6 @@ func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig
 	changed := created || job.State != before.State || !reflect.DeepEqual(jobs.DetailsOf(before), jobs.DetailsOf(job)) ||
 		!seen || !reflect.DeepEqual(prior, live)
 	return job, changed, nil
-}
-
-// createExternalMovieJob tracks a movie item nothing grabbed, as the client
-// first shows it.
-func (s *Service) createExternalMovieJob(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, gen string, movies []domain.Movie, now time.Time) (sqlc.DownloadJob, error) {
-	var d jobs.Details
-	if m := matchTitleToMovie(item.Title, movies); m != nil {
-		d.MovieID = m.ID
-	}
-	return s.createExternalJob(ctx, cfg, item, gen, domain.MediaTypeMovie, d, now)
 }
 
 // createExternalJob tracks an item nothing grabbed, as the client first
