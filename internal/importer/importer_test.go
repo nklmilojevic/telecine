@@ -345,8 +345,8 @@ func TestEXDEVFallbackAtomicCopyAndStaleTempCleanup(t *testing.T) {
 	generateTestVideo(t, srcFile, 3, oldTime)
 
 	// Simulate leftover crashed temp file in destination movie directory and root folder.
-	staleDestTmp := filepath.Join(env.movie.Path, "Arrival (2016) WEBDL-1080p.mkv"+importer.TempFileSuffix)
-	staleRootTmp := filepath.Join(env.rootDir, "abandoned.mkv"+importer.TempFileSuffix)
+	staleDestTmp := filepath.Join(env.movie.Path, "Arrival (2016) WEBDL-1080p.mkv"+fsjournal.TempFileSuffix)
+	staleRootTmp := filepath.Join(env.rootDir, "abandoned.mkv"+fsjournal.TempFileSuffix)
 	if err := os.WriteFile(staleDestTmp, []byte("partial-crash-garbage"), 0o600); err != nil {
 		t.Fatalf("write stale dest tmp: %v", err)
 	}

@@ -2777,3 +2777,62 @@ func TestASubtitleReplacementTheCatalogRefusesKeepsTheOldSubtitle(t *testing.T) 
 		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
 	}
 }
+
+func TestASubtitleDeleteInAFolderTheServiceCannotWriteKeepsTheSubtitleAndRecordsNothing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any folder")
+	}
+	ctx := context.Background()
+	dir := libraryDir(t)
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	root := filepath.Join(dir, "movies")
+	addRootFolders(t, st, root)
+	qp, err := st.WriteQueries().CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", LanguageID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	movieDir := filepath.Join(root, "Arrival (2016)")
+	video := filepath.Join(movieDir, "Arrival (2016).mkv")
+	sub := filepath.Join(movieDir, "Arrival (2016).en.srt")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{video, sub} {
+		if err := os.WriteFile(p, []byte(filepath.Base(p)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	movie, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 329865, Title: "Arrival", Year: 2016, Status: "released", MinimumAvailability: "released",
+		Path: movieDir, RootFolderPath: root, QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie.ID, RelativePath: filepath.Base(video), Path: video, Size: int64(len(filepath.Base(video))),
+		DateAdded: time.Now().UTC().Format(time.RFC3339), QualityJson: "{}", LanguagesJson: "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(movieDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(movieDir, 0o755) })
+
+	svc := NewService(st, http.DefaultClient, nil, nil)
+	if err := svc.DeleteMovieSubtitle(ctx, movie.ID, sub); err == nil {
+		t.Fatal("deleted a subtitle from a folder the service cannot write")
+	}
+	if b, err := os.ReadFile(sub); err != nil || string(b) != filepath.Base(sub) {
+		t.Fatalf("subtitle = %q, %v; want it kept", b, err)
+	}
+	if hist, total, err := svc.ListHistory(ctx, 1, 25); err != nil || total != 0 {
+		t.Fatalf("history = %+v (%d), %v; want no delete recorded", hist, total, err)
+	}
+}

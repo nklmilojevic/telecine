@@ -300,7 +300,7 @@ func executeImportRadarr(
 		if mkErr != nil {
 			return radarrimport.Report{}, fmt.Errorf("create temp dry-run dir: %w", mkErr)
 		}
-		defer func() { _ = os.RemoveAll(tmpDir) }()
+		defer func() { _ = os.RemoveAll(tmpDir) }() //nolint:forbidigo // the dry run's own temp dir
 		tmpDB := filepath.Join(tmpDir, "telecine.db")
 
 		if strings.TrimSpace(dbPath) != "" {

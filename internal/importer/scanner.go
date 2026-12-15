@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 )
 
@@ -216,7 +217,7 @@ func scanDownloadMedia(
 
 			name := d.Name()
 			if d.IsDir() {
-				if isSourceHoldDir(name) {
+				if fsjournal.IsHoldDir(name) {
 					return filepath.SkipDir
 				}
 				if isUnpackingDirName(name) {
@@ -229,7 +230,7 @@ func scanDownloadMedia(
 				return fmt.Errorf("%w: partial marker %q", ErrDownloadNotReady, entryPath)
 			}
 
-			if strings.HasSuffix(name, TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
+			if strings.HasSuffix(name, fsjournal.TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
 				passedOver = append(passedOver, filepath.Clean(resolvedEntry))
 				return nil
 			}

@@ -51,7 +51,7 @@ func openDoctorSnapshot(ctx context.Context, dbPath string, stopped bool) (*sql.
 	if err != nil {
 		return nil, nil, err
 	}
-	cleanup := func() { _ = os.RemoveAll(dir) }
+	cleanup := func() { _ = os.RemoveAll(dir) } //nolint:forbidigo // the snapshot's own temp dir
 	copyPath := filepath.Join(dir, "telecine.db")
 	snapshot := sqlitesnap.SnapshotConsistent
 	if stopped {

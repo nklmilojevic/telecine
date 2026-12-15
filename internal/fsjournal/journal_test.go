@@ -417,6 +417,35 @@ func TestRecoverWithEmptyJournalOnlyRemovesTempFiles(t *testing.T) {
 	}
 }
 
+func TestRecoverRemovesTheTempFilesThePreJournalSubtitleWriterLeft(t *testing.T) {
+	e := newRealEnv(t)
+	left := e.write("library/Movie/.telecine-sub-123456789.tmp", "partial subtitle")
+	nested := e.write("library/Show/Season 1/.telecine-sub-42.tmp", "partial subtitle")
+	keep := []string{
+		e.write("library/Movie/Movie.en.srt", "subtitle"),
+		e.write("library/Movie/.telecine-sub-abc.tmp", "not the writer's name"),
+		e.write("library/Movie/telecine-sub-1.tmp", "not the writer's name"),
+		e.write("library/Movie/.telecine-sub-1.tmp.srt", "not the writer's name"),
+	}
+	dir := e.path("library/Movie/.telecine-sub-7.tmp")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keep = append(keep, dir)
+
+	report, err := fsjournal.Recover(context.Background(), e.st, []string{e.path("library")})
+	if err != nil || report.TempCleanupErr != nil {
+		t.Fatalf("recover = %+v, %v", report, err)
+	}
+	assertMissing(t, left)
+	assertMissing(t, nested)
+	for _, p := range keep {
+		if _, err := os.Lstat(p); err != nil {
+			t.Fatalf("%q was removed: %v", p, err)
+		}
+	}
+}
+
 func TestAGroupRecordsTheFilesItLeavesAsTheyWereAtIntend(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()

@@ -2633,7 +2633,7 @@ func scanTVSidecarPool(
 		}
 		for _, e := range entries {
 			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || importer.HasPartialMarker(e.Name()) ||
-				strings.HasSuffix(e.Name(), importer.TempFileSuffix) ||
+				strings.HasSuffix(e.Name(), fsjournal.TempFileSuffix) ||
 				strings.HasSuffix(e.Name(), importer.BackupFileSuffix) {
 				continue
 			}
@@ -2656,7 +2656,7 @@ func scanTVSidecarPool(
 			}
 			name := d.Name()
 			if importer.HasPartialMarker(name) ||
-				strings.HasSuffix(name, importer.TempFileSuffix) ||
+				strings.HasSuffix(name, fsjournal.TempFileSuffix) ||
 				strings.HasSuffix(name, importer.BackupFileSuffix) {
 				return nil
 			}

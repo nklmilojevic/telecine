@@ -23,7 +23,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
-	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/indexer"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -831,7 +831,7 @@ func TestCommandRunnerDeduplicationAbortRenameHousekeepingAndScheduler(t *testin
 	if err != nil {
 		t.Fatalf("CreateCommand old: %v", err)
 	}
-	staleTmp := filepath.Join(movieRow.Path, "leftover"+importer.TempFileSuffix)
+	staleTmp := filepath.Join(movieRow.Path, "leftover"+fsjournal.TempFileSuffix)
 	if err := os.WriteFile(staleTmp, []byte("tmp"), 0o644); err != nil {
 		t.Fatalf("write stale tmp: %v", err)
 	}

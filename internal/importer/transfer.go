@@ -13,8 +13,6 @@ import (
 )
 
 const (
-	// TempFileSuffix marks in-progress copies; startup recovery removes them.
-	TempFileSuffix = ".telecine.tmp"
 	// BackupFileSuffix marks the backups same-path upgrades made before
 	// imports ran on the file journal. Startup retires a backup only as part
 	// of a recorded cleanup it verified; untracked backups are kept.

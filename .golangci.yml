@@ -24,6 +24,8 @@ linters:
         - pattern: ^fsjournal\.WaitForContention$
           pkg: ^github\.com/nklmilojevic/telecine/internal/fsjournal$
           msg: test-only lock hook; production code must not wait for contention
+        - pattern: ^os\.(Rename|Remove|RemoveAll|Link|Symlink)$
+          msg: change library files through internal/fsjournal
     gocritic:
       disabled-checks:
         - ifElseChain
@@ -34,6 +36,12 @@ linters:
     rules:
       - path: _test\.go$
         text: test-only lock hook; production code must not wait for contention
+        linters:
+          - forbidigo
+      # Library files change only through internal/fsjournal. These touch
+      # only their own temp files or test fixtures.
+      - path: (_test\.go$|^internal/fsjournal/|^internal/(radarrimport|sonarrimport|bazarrimport|prowlarrimport|config)/|^internal/api/v3/migration\.go$|^internal/crashtest/|^qa/)
+        text: change library files through internal/fsjournal
         linters:
           - forbidigo
 

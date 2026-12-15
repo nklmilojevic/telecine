@@ -11,12 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
-	"github.com/nklmilojevic/telecine/internal/mounts"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -196,7 +192,7 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			// naming orig, a later delete would take the folder there. A tree
 			// a delete could not safely remove keeps the record instead, and
 			// with it the refusal to delete the movie.
-			if reason, err := Unremovable(dest); err != nil {
+			if reason, err := fsjournal.Unremovable(dest, sameMountAs); err != nil {
 				return fsjournal.Report{}, err
 			} else if reason != "" {
 				return fsjournal.Report{Problems: []fsjournal.Problem{{Path: dest, Retry: true,
@@ -253,7 +249,7 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		// naming orig, a later delete would take the folder there. A tree
 		// a delete could not safely remove keeps the record instead, and
 		// with it the API's refusal to delete the movie.
-		if reason, err := Unremovable(staging); err != nil {
+		if reason, err := fsjournal.Unremovable(staging, sameMountAs); err != nil {
 			return fsjournal.Report{}, err
 		} else if reason != "" {
 			return fsjournal.Report{Problems: []fsjournal.Problem{{Path: staging, Retry: true,
@@ -434,7 +430,7 @@ func moveDirBack(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.Medi
 // deepest first. A file without such a keeper is kept and reported, and so
 // is every directory above it.
 func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string) ([]fsjournal.LegacyOp, error) {
-	if reason, err := Unremovable(root); err != nil {
+	if reason, err := fsjournal.Unremovable(root, sameMountAs); err != nil {
 		return nil, err
 	} else if reason != "" {
 		return []fsjournal.LegacyOp{{Kind: fsjournal.KindRemoveDir, Src: root, Refuse: reason}}, nil
@@ -478,95 +474,6 @@ func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string
 	return append(files, dirs...), nil
 }
 
-// Unremovable returns why the journal could not remove the tree at root:
-// an entry on another mount than root's parent, which a removal would
-// reach into, or one whose mount it cannot tell; a directory, root's parent
-// included, the service cannot write and search, where it could not hold a
-// file before removing it; or an entry of a sticky directory the service
-// may not rename.
-func Unremovable(root string) (string, error) {
-	parent := filepath.Dir(root)
-	info, err := os.Lstat(parent)
-	if err != nil {
-		return "", err
-	}
-	sameMount, err := sameMountAs(parent, info)
-	if err != nil {
-		return fmt.Sprintf("cannot tell which mount %q is on: %v", parent, err), nil
-	}
-	if !writable(parent) {
-		return fmt.Sprintf("cannot remove %q from %q without write access to it", root, parent), nil
-	}
-	dirs := map[string]fs.FileInfo{parent: info}
-	caller := currentStickyCaller()
-	var reason string
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if same, err := sameMount(path, info); err != nil {
-			reason = fmt.Sprintf("cannot tell whether %q is on the mount of %q: %v", path, parent, err)
-			return filepath.SkipAll
-		} else if !same {
-			reason = fmt.Sprintf("%q is on another mount than %q", path, parent)
-			return filepath.SkipAll
-		}
-		if dir := filepath.Dir(path); !caller.mayRemove(dirs[dir], info) {
-			reason = fmt.Sprintf("the sticky directory %q does not let the service remove %q", dir, path)
-			return filepath.SkipAll
-		}
-		if d.IsDir() {
-			if !writable(path) {
-				reason = fmt.Sprintf("cannot remove files from %q without write access to it", path)
-				return filepath.SkipAll
-			}
-			dirs[path] = info
-		}
-		return nil
-	})
-	return reason, err
-}
-
-// sameMountAs returns a check of whether an entry is on the mount of the
-// directory root; tests replace it to stand in for a kernel that cannot tell.
-var sameMountAs = func(root string, info fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
-	c, err := mounts.NewChecker(root, info)
-	if err != nil {
-		return nil, err
-	}
-	return c.SameMount, nil
-}
-
-// stickyCaller is the process asking to remove an entry of a directory
-// that may be sticky: its effective user, and whether the kernel lets it
-// override the sticky bit.
-type stickyCaller struct {
-	euid      int
-	overrides bool
-}
-
-// mayRemove reports whether c may rename or remove entry from dir: always,
-// unless dir is sticky, where only a process that overrides the sticky bit
-// and the owners of dir and of entry may.
-func (c stickyCaller) mayRemove(dir, entry fs.FileInfo) bool {
-	if dir.Mode()&fs.ModeSticky == 0 || c.overrides {
-		return true
-	}
-	owner := func(fi fs.FileInfo) int {
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			return int(st.Uid)
-		}
-		return -1
-	}
-	return owner(dir) == c.euid || owner(entry) == c.euid
-}
-
-// writable reports whether the service may add and remove entries in the
-// directory at path.
-func writable(path string) bool {
-	return unix.Access(path, unix.W_OK|unix.X_OK) == nil
-}
+// sameMountAs is the mount check startup runs before adopting a tree; tests
+// replace it to stand in for a kernel that cannot tell.
+var sameMountAs = fsjournal.SameMount
