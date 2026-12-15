@@ -4,11 +4,105 @@ import (
 	"fmt"
 	"hash/fnv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/parser"
 )
+
+// Downloads live in download_jobs (internal/jobs): the job is the only
+// record of where a download is, and the queue is read from it. What only
+// the client knows about the item now, its progress, is this overlay in
+// memory, keyed by job: shown, never decided on, and lost on a restart.
+
+// liveProgress is what the client last reported about a job's item.
+type liveProgress struct {
+	sizeLeft           int64
+	timeLeft           *time.Duration
+	clientStatus       string
+	clientStatusDetail string
+	// warnings are the client's own, such as a stalled torrent.
+	warnings []domain.TrackedDownloadStatusMessage
+}
+
+// progressOverlay holds liveProgress by job id, and how many listings in a
+// row have missed each job's item.
+type progressOverlay struct {
+	mu      sync.RWMutex
+	byJob   map[int64]liveProgress
+	missing map[int64]int
+}
+
+func newProgressOverlay() *progressOverlay {
+	return &progressOverlay{byJob: make(map[int64]liveProgress), missing: make(map[int64]int)}
+}
+
+// missed counts a listing of its client that did not show the job's item,
+// and returns how many in a row have.
+func (o *progressOverlay) missed(jobID int64) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.missing[jobID]++
+	return o.missing[jobID]
+}
+
+func (o *progressOverlay) set(jobID int64, p liveProgress) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.byJob[jobID] = p
+	delete(o.missing, jobID)
+}
+
+func (o *progressOverlay) get(jobID int64) (liveProgress, bool) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	p, ok := o.byJob[jobID]
+	return p, ok
+}
+
+func (o *progressOverlay) drop(jobID int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.byJob, jobID)
+	delete(o.missing, jobID)
+}
+
+func progressOf(item download.DownloadItem, size int64) liveProgress {
+	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus)}
+	if p.clientStatus == "" {
+		p.clientStatus = string(item.Status)
+	}
+	if item.Status == download.ItemStatusCompleted {
+		return p
+	}
+	p.clientStatusDetail = strings.TrimSpace(item.ClientStatusDetail)
+	switch {
+	case item.RemainingSize > 0:
+		p.sizeLeft = item.RemainingSize
+		if size > 0 && p.sizeLeft > size {
+			p.sizeLeft = size
+		}
+	case item.Status == download.ItemStatusQueued && size > 0 && item.RemainingSize == 0:
+		p.sizeLeft = size
+	case item.RemainingSize >= 0:
+		p.sizeLeft = item.RemainingSize
+	}
+	if item.RemainingTime != nil && *item.RemainingTime >= 0 {
+		tl := *item.RemainingTime
+		p.timeLeft = &tl
+	}
+	if item.Status == download.ItemStatusWarning {
+		msg := strings.TrimSpace(item.Message)
+		if msg == "" {
+			msg = "The download client reports a problem with this download"
+		}
+		p.warnings = []domain.TrackedDownloadStatusMessage{{Title: "Download client warning", Messages: []string{msg}}}
+	}
+	return p
+}
 
 // TrackedTVDownload represents a tracked TV series/episode download in the active queue.
 type TrackedTVDownload struct {
