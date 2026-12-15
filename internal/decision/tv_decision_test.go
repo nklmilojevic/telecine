@@ -518,3 +518,64 @@ func TestMatchParsedEpisodesSeasonPacksAndRanges(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchParsedEpisodesPrefersSceneNumberOverCanonicalCollision(t *testing.T) {
+	t.Parallel()
+
+	intPtr := func(v int) *int { return &v }
+
+	// Seasonal collision: canonical S02E01 has scene S03E05; another episode is canonical S03E05.
+	ser := domain.Series{
+		ID:                1,
+		Title:             "Collision Show",
+		SeriesType:        domain.SeriesTypeStandard,
+		UseSceneNumbering: true,
+	}
+	seasonalEps := []domain.Episode{
+		{ID: 10, SeriesID: 1, SeasonNumber: 2, EpisodeNumber: 1, SceneSeasonNumber: intPtr(3), SceneEpisodeNumber: intPtr(5)},
+		{ID: 20, SeriesID: 1, SeasonNumber: 3, EpisodeNumber: 5},
+		{ID: 30, SeriesID: 1, SeasonNumber: 3, EpisodeNumber: 6},
+	}
+	gotSeasonal := decision.MatchParsedEpisodes(ser, seasonalEps, &domain.ParsedEpisodeInfo{
+		SeasonNumber:   3,
+		EpisodeNumbers: []int{5},
+	}, []int{3})
+	if len(gotSeasonal) != 1 || gotSeasonal[0].ID != 10 {
+		t.Fatalf("seasonal scene collision: got %+v, want only episode ID 10", gotSeasonal)
+	}
+	// Multi-episode: 5 resolves via scene (ID 10), 6 falls back to canonical (ID 30).
+	gotMulti := decision.MatchParsedEpisodes(ser, seasonalEps, &domain.ParsedEpisodeInfo{
+		SeasonNumber:   3,
+		EpisodeNumbers: []int{5, 6},
+	}, []int{3})
+	if len(gotMulti) != 2 || gotMulti[0].ID != 10 || gotMulti[1].ID != 30 {
+		t.Fatalf("seasonal mixed scene+canonical: got %+v, want IDs [10, 30]", gotMulti)
+	}
+
+	// Absolute collision: canonical abs 10 has scene abs 15; another episode is canonical abs 15.
+	animeSer := domain.Series{
+		ID:                2,
+		Title:             "Collision Anime",
+		SeriesType:        domain.SeriesTypeAnime,
+		UseSceneNumbering: true,
+	}
+	absEps := []domain.Episode{
+		{ID: 100, SeriesID: 2, SeasonNumber: 1, EpisodeNumber: 10, AbsoluteEpisodeNumber: intPtr(10), SceneAbsoluteEpisodeNumber: intPtr(15)},
+		{ID: 200, SeriesID: 2, SeasonNumber: 1, EpisodeNumber: 15, AbsoluteEpisodeNumber: intPtr(15)},
+		{ID: 300, SeriesID: 2, SeasonNumber: 1, EpisodeNumber: 16, AbsoluteEpisodeNumber: intPtr(16)},
+	}
+	gotAbs := decision.MatchParsedEpisodes(animeSer, absEps, &domain.ParsedEpisodeInfo{
+		IsAbsoluteNumbering:    true,
+		AbsoluteEpisodeNumbers: []int{15},
+	}, nil)
+	if len(gotAbs) != 1 || gotAbs[0].ID != 100 {
+		t.Fatalf("absolute scene collision: got %+v, want only episode ID 100", gotAbs)
+	}
+	gotAbsMulti := decision.MatchParsedEpisodes(animeSer, absEps, &domain.ParsedEpisodeInfo{
+		IsAbsoluteNumbering:    true,
+		AbsoluteEpisodeNumbers: []int{15, 16},
+	}, nil)
+	if len(gotAbsMulti) != 2 || gotAbsMulti[0].ID != 100 || gotAbsMulti[1].ID != 300 {
+		t.Fatalf("absolute mixed scene+canonical: got %+v, want IDs [100, 300]", gotAbsMulti)
+	}
+}
