@@ -390,7 +390,6 @@ func (s *Service) vanishJobs(ctx context.Context, clientID int64, seen map[int64
 // moviePoll is what the full poll of one client needs for its movie items.
 type moviePoll struct {
 	clientPoll
-	imp     *importer.Importer
 	failed  func(movieID int64)
 	adapter *movieAdapter
 }
@@ -444,7 +443,7 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 		}
 		fallthrough
 	case domain.DownloadJobImported, domain.DownloadJobRemovalAuthorised:
-		return s.finishImportedMovie(ctx, p, job, item, now)
+		return s.finishImported(ctx, &p.clientPoll, p.adapter, job, item, now)
 	}
 	return nil
 }
@@ -564,17 +563,18 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 	return slices.ContainsFunc(jobs.DetailsOf(job).Messages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == title })
 }
 
-// finishImportedMovie does what is left of an imported movie download. An
-// import whose cleanup did not finish has it retried, as the next import of
-// the movie would: the download counts as blocked until it finishes, and as
-// imported when it does. Then, with completed-download removal on, the
-// download is removed from its client once the import is proven for the
-// item the client lists now: the job is authorised, the client removes the
-// item, and the job is removed. The movie's lock is held throughout, so
+// finishImported does what is left of an imported download. An import
+// whose cleanup did not finish has it retried, as the next import of the
+// movie or series would: the download counts as blocked until it finishes,
+// and as imported when it does. Then, with completed-download removal on,
+// the download is removed from its client once the import is proven for
+// the item the client lists now: the job is authorised, the client removes
+// the item, and the job is removed. The media's lock is held throughout, so
 // nothing changes the library between the proof and the removal. A job
 // authorised before a restart is proven again.
-func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
-	if !job.MovieID.Valid {
+func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+	media, known := jobMedia(job)
+	if !known || !a.owns(job) {
 		return nil
 	}
 	cleanup := hasMessage(job, importCleanupUnfinished)
@@ -582,23 +582,18 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 	if !cleanup && !remove {
 		return s.noRemoval(ctx, p.cfg, job, now)
 	}
-	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(job.MovieID.Int64))
+	if !a.loaded(job) {
+		return nil
+	}
+	lock, err := fsjournal.LockMedia(ctx, s.store, media)
 	if err != nil {
 		return err
 	}
 	defer lock.Unlock()
 	gen := download.Generation(p.cfg.Kind, item)
-	// The download as the client lists it now must be what the committed
-	// import took, with nothing arrived beside it since; removals the
-	// import left to retry run first, as the next import would run them.
-	proof := errors.New("no importer to prove the download imported")
-	if p.imp != nil {
-		proof = p.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
-			Host: p.clientHost, SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: job.MovieID.Int64,
-		})
-	}
-	if proof == nil {
-		proof = s.proveMovieImport(ctx, job)
+	proof, err := a.settle(ctx, p, lock, job, item, cleanup)
+	if err != nil {
+		return err
 	}
 	if cleanup {
 		if proof != nil {
@@ -614,6 +609,9 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 	}
 	if !remove {
 		return nil
+	}
+	if proof == nil {
+		proof = a.proveRemoval(ctx, p, lock, job, item)
 	}
 	if proof == nil {
 		proof = sameLiveItem(ctx, p.client, p.cfg, item)
@@ -633,6 +631,34 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 		}
 	}
 	return s.removeAuthorised(ctx, p.client, job, item, gen, now)
+}
+
+func (a *movieAdapter) owns(job sqlc.DownloadJob) bool { return job.MovieID.Valid }
+
+// loaded: a movie deleted since the import fails its proof instead.
+func (a *movieAdapter) loaded(sqlc.DownloadJob) bool { return true }
+
+// settle runs the removals the import left to retry, as the next import
+// of the movie would, and proves the download as the client lists it now
+// is what the committed import took, with nothing arrived beside it since,
+// and that the import still stands. The proof serves both the cleanup and
+// the removal.
+func (a *movieAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem, _ bool) (proof, err error) {
+	proof = errors.New("no importer to prove the download imported")
+	if a.imp != nil {
+		proof = a.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
+			Host: p.clientHost, SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: job.MovieID.Int64,
+		})
+	}
+	if proof == nil {
+		proof = a.s.proveMovieImport(ctx, job)
+	}
+	return proof, nil
+}
+
+// proveRemoval: settle proved the movie download whole.
+func (a *movieAdapter) proveRemoval(context.Context, *clientPoll, *fsjournal.MediaLock, sqlc.DownloadJob, download.DownloadItem) error {
+	return nil
 }
 
 // removeAuthorised removes a job's item from its client and records it.

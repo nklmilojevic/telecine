@@ -9,6 +9,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -35,6 +36,18 @@ type mediaAdapter interface {
 	// back; the importer commits it imported itself. An error is one the
 	// poll reports, with the job left as it is.
 	importDownload(ctx context.Context, p *clientPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, importOutcome, error)
+
+	// owns reports whether the job names its movie or series; loaded,
+	// whether this poll has it.
+	owns(job sqlc.DownloadJob) bool
+	loaded(job sqlc.DownloadJob) bool
+	// settle runs, under the media lock, what the import left to retry,
+	// and returns why its cleanup is unfinished, or nil, as proof. err is
+	// a failure the poll reports.
+	settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem, cleanup bool) (proof, err error)
+	// proveRemoval proves, under the media lock and after settle, that the
+	// client may delete the item now.
+	proveRemoval(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error
 
 	// recordFailure blocklists the job's release and, when blocklistOnly
 	// is "", records the failure in history, in one transaction.
@@ -162,20 +175,20 @@ type movieAdapter struct {
 	movieByID  map[int64]domain.Movie
 	movieFiles map[int64]domain.MovieFile
 	// lazy adapters (the live refresh) load movies on first prepare.
-	lazy, loaded bool
+	lazy, moviesLoaded bool
 }
 
 func (a *movieAdapter) mediaType() domain.MediaType { return domain.MediaTypeMovie }
 
 func (a *movieAdapter) prepare(ctx context.Context, _ string, _ jobs.Details) error {
-	if !a.lazy || a.loaded {
+	if !a.lazy || a.moviesLoaded {
 		return nil
 	}
 	movies, err := a.s.loadMoviesForTitleMatching(ctx)
 	if err != nil {
 		return err
 	}
-	a.movies, a.loaded = movies, true
+	a.movies, a.moviesLoaded = movies, true
 	return nil
 }
 

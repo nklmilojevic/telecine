@@ -1187,7 +1187,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		jobsUncertain := false
 		cp := clientPoll{client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, res: &res}
 		mp := moviePoll{
-			clientPoll: cp, imp: imp, adapter: movieA,
+			clientPoll: cp, adapter: movieA,
 			failed: func(movieID int64) {
 				if _, ok := seenFailed[movieID]; !ok {
 					seenFailed[movieID] = struct{}{}
@@ -1196,7 +1196,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			},
 		}
 		tp := tvPoll{
-			clientPoll: cp, settings: settings, imp: tvImp, tvState: &tvState, adapter: tvA,
+			clientPoll: cp, adapter: tvA,
 			failed: func(target failedTVRetryTarget) {
 				key := target.key()
 				if _, seen := seenFailedTV[key]; !seen {

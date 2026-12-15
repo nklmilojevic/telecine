@@ -54,11 +54,8 @@ func (s *Service) tvQueue(ctx context.Context) []TrackedTVDownload {
 // tvPoll is what the full poll of one client needs for its TV items.
 type tvPoll struct {
 	clientPoll
-	settings loadedSettings
-	imp      *importer.Importer
-	tvState  *tvDecisionState
-	failed   func(failedTVRetryTarget)
-	adapter  *tvAdapter
+	failed  func(failedTVRetryTarget)
+	adapter *tvAdapter
 }
 
 // pollTVJob does what the full poll does with a tracked TV item: handles
@@ -111,7 +108,7 @@ func (s *Service) pollTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJob,
 		}
 		fallthrough
 	case domain.DownloadJobImported, domain.DownloadJobRemovalAuthorised:
-		return s.finishImportedTV(ctx, p, job, item, now)
+		return s.finishImported(ctx, &p.clientPoll, p.adapter, job, item, now)
 	}
 	return nil
 }
@@ -264,83 +261,43 @@ func unmatchedVideoInDownload(result *importer.ImportEpisodeResult) error {
 	return nil
 }
 
-// finishImportedTV does what is left of an imported TV download, as
-// finishImportedMovie does for a movie: an unfinished import cleanup is
-// retried, and with completed-download removal on the download is removed
-// once the whole import is proven for the item the client lists now, under
-// the series' lock.
-func (s *Service) finishImportedTV(ctx context.Context, p tvPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
-	d := jobs.DetailsOf(job)
-	if d.SeriesID <= 0 {
-		return nil
-	}
-	cleanup := hasMessage(job, importCleanupUnfinished)
-	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
-	if !cleanup && !remove {
-		return s.noRemoval(ctx, p.cfg, job, now)
-	}
-	series, ok := p.tvState.seriesByID[d.SeriesID]
-	if !ok {
-		return nil
-	}
-	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(d.SeriesID))
-	if err != nil {
-		return err
-	}
-	defer lock.Unlock()
-	gen := download.Generation(p.cfg.Kind, item)
-	// Removals the import left to retry run now, as the next import of the
-	// series would run them.
-	proof := p.imp.SettleSeries(ctx, lock, p.allowedDirs)
+func (a *tvAdapter) owns(job sqlc.DownloadJob) bool { return jobs.DetailsOf(job).SeriesID > 0 }
+
+// loaded: a series this poll does not have is left alone.
+func (a *tvAdapter) loaded(job sqlc.DownloadJob) bool {
+	_, ok := a.state.seriesByID[jobs.DetailsOf(job).SeriesID]
+	return ok
+}
+
+// settle runs the removals the import left to retry, as the next import of
+// the series would run them; an unfinished cleanup also waits for the
+// series' open file operations.
+func (a *tvAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, _ download.DownloadItem, cleanup bool) (proof, err error) {
+	proof = a.imp.SettleSeries(ctx, lock, p.allowedDirs)
 	if proof == nil && cleanup {
-		if open, err := fsjournal.HasOpenOps(ctx, s.store.ReadQueries(), fsjournal.Series(d.SeriesID)); err != nil {
-			return err
-		} else if open {
+		open, err := fsjournal.HasOpenOps(ctx, a.s.store.ReadQueries(), fsjournal.Series(jobs.DetailsOf(job).SeriesID))
+		if err != nil {
+			return nil, err
+		}
+		if open {
 			proof = errors.New("file operations of this series are unfinished")
 		}
 	}
-	if cleanup {
-		if proof != nil {
-			p.res.Blocked++
-			_, err := s.setJobMessages(ctx, job, message(importCleanupUnfinished, proof.Error()), now)
-			return err
-		}
-		p.res.Imported++
-		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
-		if job, err = s.setJobMessages(ctx, job, nil, now); err != nil {
-			return err
-		}
-	}
-	if !remove {
-		return nil
-	}
-	if proof == nil {
-		var source string
-		if source, proof = s.resolveDownloadSource(ctx, p.clientHost, p.allowedDirs, item); proof == nil {
-			proof = p.imp.ProveEpisodeDownload(ctx, lock, importer.EpisodeRemoval{
-				JobID: job.ID, SeriesID: d.SeriesID, SeriesDir: s.resolveTVSeriesDir(ctx, series, p.settings.tvNaming),
-				Source: source, ClientTitle: item.Title,
-			})
-		}
-	}
-	if proof == nil {
-		proof = sameLiveItem(ctx, p.client, p.cfg, item)
-	}
-	if proof != nil {
-		if domain.DownloadJobState(job.State) == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalImport) {
-			if job, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobProofLost, gen, now); err != nil {
-				return err
-			}
-		}
-		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, proof.Error()), now)
+	return proof, nil
+}
+
+// proveRemoval proves the whole import for the folder the client would
+// delete.
+func (a *tvAdapter) proveRemoval(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error {
+	source, err := a.s.resolveDownloadSource(ctx, p.clientHost, p.allowedDirs, item)
+	if err != nil {
 		return err
 	}
-	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
-		if job, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobAuthorise, gen, now); err != nil {
-			return err
-		}
-	}
-	return s.removeAuthorised(ctx, p.client, job, item, gen, now)
+	d := jobs.DetailsOf(job)
+	return a.imp.ProveEpisodeDownload(ctx, lock, importer.EpisodeRemoval{
+		JobID: job.ID, SeriesID: d.SeriesID, SeriesDir: a.s.resolveTVSeriesDir(ctx, a.state.seriesByID[d.SeriesID], a.settings.tvNaming),
+		Source: source, ClientTitle: item.Title,
+	})
 }
 
 // resolveDownloadSource is the folder the client would delete for item,
