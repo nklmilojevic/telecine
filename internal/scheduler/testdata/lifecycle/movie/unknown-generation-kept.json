@@ -1,0 +1,529 @@
+[
+  {
+    "blocklist": [],
+    "catalog": [],
+    "client": {
+      "added": [
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+      ],
+      "marked": null,
+      "removed": null
+    },
+    "events": [
+      "queue/updated"
+    ],
+    "files": null,
+    "history": [
+      {
+        "data_json": {
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "torrentInfoHash": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
+        },
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_id": null,
+        "event_type": "grabbed",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      }
+    ],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T12:01:00Z",
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_ids": [],
+        "generation": "",
+        "grab_json": {
+          "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+          "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
+          "infoHash": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 1,
+        "indexer": "Golden",
+        "media_type": "movie",
+        "movie_id": 1,
+        "origin": "grab",
+        "output_path": "",
+        "planned": 0,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "removal": "",
+        "season_number": null,
+        "series_id": null,
+        "size": 1073741824,
+        "state": "grabbed",
+        "status_messages": []
+      }
+    ],
+    "notifications": [
+      {
+        "client": "qbit",
+        "downloadId": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "movie": "Dune",
+        "release": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "type": "grab"
+      }
+    ],
+    "queue": [
+      {
+        "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "downloadClientId": 1,
+        "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "size": 1073741824,
+        "sizeLeft": 1073741824,
+        "state": "queued",
+        "status": "ok",
+        "statusMessages": [],
+        "movieId": 1,
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:01:00Z",
+        "updatedAt": "2026-12-15T12:01:00Z"
+      }
+    ],
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "grab"
+  },
+  {
+    "blocklist": [],
+    "catalog": [
+      {
+        "kind": "movie",
+        "owner": 1,
+        "relative_path": "Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+      }
+    ],
+    "client": {
+      "added": [
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+      ],
+      "marked": [
+        "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
+      ],
+      "removed": null
+    },
+    "events": [
+      "movieFile/created",
+      "queue/sync"
+    ],
+    "files": [
+      "downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
+      "movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [
+      {
+        "data_json": {
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "torrentInfoHash": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
+        },
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_id": null,
+        "event_type": "grabbed",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "downloadClientId": "1",
+          "droppedPath": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "$BASE/movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+        },
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_id": null,
+        "event_type": "imported",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      }
+    ],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T12:01:00Z",
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_ids": [],
+        "generation": "",
+        "grab_json": {
+          "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+          "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
+          "infoHash": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 1,
+        "indexer": "Golden",
+        "media_type": "movie",
+        "movie_id": 1,
+        "origin": "grab",
+        "output_path": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP",
+        "planned": 0,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "removal": "",
+        "season_number": null,
+        "series_id": null,
+        "size": 1073741824,
+        "state": "imported",
+        "status_messages": [
+          {
+            "title": "Download kept in client",
+            "messages": [
+              "The download client gives no way to tell this download from a later one with the same ID, so Telecine never removes it. Remove it in the client once it is no longer needed."
+            ]
+          }
+        ]
+      }
+    ],
+    "notifications": [
+      {
+        "client": "qbit",
+        "downloadId": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "file": "Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
+        "movie": "Dune",
+        "type": "download"
+      }
+    ],
+    "queue": [
+      {
+        "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "downloadClientId": 1,
+        "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "outputPath": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP",
+        "size": 1073741824,
+        "sizeLeft": 0,
+        "clientStatus": "completed",
+        "state": "imported",
+        "status": "warning",
+        "statusMessages": [
+          {
+            "title": "Download kept in client",
+            "messages": [
+              "The download client gives no way to tell this download from a later one with the same ID, so Telecine never removes it. Remove it in the client once it is no longer needed."
+            ]
+          }
+        ],
+        "movieId": 1,
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:01:00Z",
+        "updatedAt": "2026-12-15T12:02:00Z"
+      }
+    ],
+    "result": {
+      "polled": 1,
+      "imported": 1,
+      "blocked": 0,
+      "failed": 0,
+      "retried": 0
+    },
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "poll"
+  },
+  {
+    "blocklist": [],
+    "catalog": [
+      {
+        "kind": "movie",
+        "owner": 1,
+        "relative_path": "Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+      }
+    ],
+    "client": {
+      "added": [
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+      ],
+      "marked": [
+        "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
+      ],
+      "removed": null
+    },
+    "events": null,
+    "files": [
+      "downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
+      "movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [
+      {
+        "data_json": {
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "torrentInfoHash": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
+        },
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_id": null,
+        "event_type": "grabbed",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "downloadClientId": "1",
+          "droppedPath": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "$BASE/movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+        },
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_id": null,
+        "event_type": "imported",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      }
+    ],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T12:01:00Z",
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_ids": [],
+        "generation": "",
+        "grab_json": {
+          "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+          "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
+          "infoHash": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 1,
+        "indexer": "Golden",
+        "media_type": "movie",
+        "movie_id": 1,
+        "origin": "grab",
+        "output_path": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP",
+        "planned": 0,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "removal": "",
+        "season_number": null,
+        "series_id": null,
+        "size": 1073741824,
+        "state": "imported",
+        "status_messages": [
+          {
+            "title": "Download kept in client",
+            "messages": [
+              "The download client gives no way to tell this download from a later one with the same ID, so Telecine never removes it. Remove it in the client once it is no longer needed."
+            ]
+          }
+        ]
+      }
+    ],
+    "notifications": null,
+    "queue": [
+      {
+        "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "downloadClientId": 1,
+        "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "outputPath": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP",
+        "size": 1073741824,
+        "sizeLeft": 0,
+        "clientStatus": "completed",
+        "state": "imported",
+        "status": "warning",
+        "statusMessages": [
+          {
+            "title": "Download kept in client",
+            "messages": [
+              "The download client gives no way to tell this download from a later one with the same ID, so Telecine never removes it. Remove it in the client once it is no longer needed."
+            ]
+          }
+        ],
+        "movieId": 1,
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:01:00Z",
+        "updatedAt": "2026-12-15T12:02:00Z"
+      }
+    ],
+    "result": {
+      "polled": 1,
+      "imported": 0,
+      "blocked": 0,
+      "failed": 0,
+      "retried": 0
+    },
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "poll"
+  }
+]
