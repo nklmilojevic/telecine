@@ -2,8 +2,9 @@
 // body of every Test, Fuzz, Benchmark and Example function in the *_test.go
 // files of a git revision and of the working tree, and fails when a test of
 // the base is missing or its body changed. A test moved to another file or
-// package keeps its hash and passes. New tests are listed, as are test
-// helpers whose bodies changed, for the reviewer to read.
+// package keeps its hash and passes, as does a test renamed within its
+// package. New tests are listed, as are test helpers whose bodies changed,
+// for the reviewer to read.
 //
 //	go run ./scripts/testbodies -base origin/architecture/stability
 package main
@@ -29,13 +30,18 @@ import (
 
 // fn is one top-level function of a test file: its package directory, its
 // declared package (p and p_test share a directory), its name (with
-// receiver for methods) and the hash of its printed body.
+// receiver for methods), the hash of its printed body and whether that
+// body is empty.
 type fn struct {
 	dir, pkg, name, hash string
-	test                 bool
+	test, empty          bool
 }
 
 func (f fn) key() string { return f.dir + ":" + f.pkg + "." + f.name }
+
+// renameKey is what a test keeps when it is renamed: its package, its kind
+// (a Test renamed to a Benchmark no longer runs under go test) and its body.
+func (f fn) renameKey() string { return f.dir + ":" + f.pkg + " " + testKind(f.name) + " " + f.hash }
 
 func main() {
 	base := flag.String("base", "", "git revision to compare the working tree against (required)")
@@ -139,7 +145,7 @@ func parseFile(dir, name string, src []byte) ([]fn, error) {
 		sum := sha256.Sum256(buf.Bytes())
 		out = append(out, fn{
 			dir: dir, pkg: file.Name.Name, name: funcName(fd), hash: hex.EncodeToString(sum[:8]),
-			test: fd.Recv == nil && isTestName(fd.Name.Name),
+			test: fd.Recv == nil && isTestName(fd.Name.Name), empty: len(fd.Body.List) == 0,
 		})
 	}
 	return out, nil
@@ -154,38 +160,47 @@ func funcName(fd *ast.FuncDecl) string {
 	return "(" + buf.String() + ")." + fd.Name.Name
 }
 
-func isTestName(name string) bool {
+func isTestName(name string) bool { return testKind(name) != "" }
+
+// testKind is the prefix that makes name a Go test, benchmark, fuzz test or
+// example, or "" when it is none of them.
+func testKind(name string) string {
 	if name == "TestMain" {
-		return false
+		return ""
 	}
 	for _, prefix := range []string{"Test", "Fuzz", "Benchmark", "Example"} {
 		if name == prefix || strings.HasPrefix(name, prefix) && !isLower(name[len(prefix):]) {
-			return true
+			return prefix
 		}
 	}
-	return false
+	return ""
 }
 
 func isLower(rest string) bool { return rest != "" && rest[0] >= 'a' && rest[0] <= 'z' }
 
 // report is what changed between two sets of test files.
 type report struct {
-	changed, removed, added, moved, helpers []string
-	kept                                    int
+	changed, removed, added, moved, renamed, helpers []string
+	kept                                             int
 }
 
 // compare matches every test of old to at most one test of cur: first the
-// unchanged ones at the same key, then intact moves by name and body, and
-// only then the same-key differences, which are changes. A test of cur
-// left unmatched is added.
+// unchanged ones at the same key, then intact moves by name and body, then
+// intact renames by package, test kind and non-empty body, and only then
+// the same-key differences, which are changes. A test of cur left
+// unmatched is added.
 func compare(old, cur []fn) report {
 	used := make([]bool, len(cur))
 	curByKey := make(map[string][]int)
 	curByTest := make(map[string][]int)
+	curByBody := make(map[string][]int)
 	for i, c := range cur {
 		curByKey[c.key()] = append(curByKey[c.key()], i)
 		if c.test {
 			curByTest[c.name+" "+c.hash] = append(curByTest[c.name+" "+c.hash], i)
+		}
+		if c.test && !c.empty {
+			curByBody[c.renameKey()] = append(curByBody[c.renameKey()], i)
 		}
 	}
 	take := func(candidates []int, ok func(fn) bool) (int, bool) {
@@ -221,7 +236,15 @@ func compare(old, cur []fn) report {
 		}
 		unmoved = append(unmoved, o)
 	}
+	var unrenamed []fn
 	for _, o := range unmoved {
+		if i, ok := take(curByBody[o.renameKey()], func(fn) bool { return true }); ok {
+			r.renamed = append(r.renamed, o.key()+" -> "+cur[i].key())
+			continue
+		}
+		unrenamed = append(unrenamed, o)
+	}
+	for _, o := range unrenamed {
 		if _, ok := take(curByKey[o.key()], func(c fn) bool { return c.test }); ok {
 			r.changed = append(r.changed, o.key())
 		} else {
@@ -233,7 +256,7 @@ func compare(old, cur []fn) report {
 			r.added = append(r.added, c.key())
 		}
 	}
-	for _, l := range [][]string{r.changed, r.removed, r.added, r.moved, r.helpers} {
+	for _, l := range [][]string{r.changed, r.removed, r.added, r.moved, r.renamed, r.helpers} {
 		slices.Sort(l)
 	}
 	return r
@@ -241,8 +264,8 @@ func compare(old, cur []fn) report {
 
 func (r report) String(base string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "tests against %s: %d unchanged, %d moved, %d added, %d changed, %d removed\n",
-		base, r.kept, len(r.moved), len(r.added), len(r.changed), len(r.removed))
+	fmt.Fprintf(&b, "tests against %s: %d unchanged, %d moved, %d renamed, %d added, %d changed, %d removed\n",
+		base, r.kept, len(r.moved), len(r.renamed), len(r.added), len(r.changed), len(r.removed))
 	section := func(title string, lines []string) {
 		if len(lines) == 0 {
 			return
@@ -255,6 +278,7 @@ func (r report) String(base string) string {
 	section("CHANGED test bodies (not allowed)", r.changed)
 	section("REMOVED tests (not allowed)", r.removed)
 	section("moved tests", r.moved)
+	section("renamed tests", r.renamed)
 	section("added tests", r.added)
 	section("helpers whose bodies changed (review them)", r.helpers)
 	return b.String()

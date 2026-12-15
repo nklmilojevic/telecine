@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -118,5 +119,52 @@ func TestADeletedDuplicateIsRemoved(t *testing.T) {
 	for _, survivor := range []string{"a", "b"} {
 		gone := map[string]string{"a": "b", "b": "a"}[survivor]
 		checkReport(t, compare(old, parse(t, survivor, src)), 1, map[string][]string{"removed": {gone + ":p.TestX"}})
+	}
+}
+
+func TestARenameWithinThePackageIsNotRemoved(t *testing.T) {
+	old := parse(t, "a", `package p
+
+import "testing"
+
+func TestOld(t *testing.T) { t.Log("x") }
+
+func TestReplaced(t *testing.T) { t.Log("y") }
+
+func TestEmpty(t *testing.T) {}
+`)
+	cur := append(parse(t, "a", `package p
+
+import "testing"
+
+func TestNew(t *testing.T) { t.Log("x") }
+
+func TestOld(t *testing.T) { t.Log("replacement") }
+
+func TestNewEmpty(t *testing.T) {}
+`), parse(t, "b", "package p\n\nimport \"testing\"\n\nfunc TestElsewhere(t *testing.T) { t.Log(\"y\") }\n")...)
+	r := compare(old, cur)
+	checkReport(t, report{kept: r.kept, changed: r.changed, removed: r.removed, added: r.added, moved: r.moved, helpers: r.helpers}, 0, map[string][]string{
+		"removed": {"a:p.TestEmpty", "a:p.TestReplaced"},
+		"added":   {"a:p.TestNewEmpty", "a:p.TestOld", "b:p.TestElsewhere"},
+	})
+	if want := []string{"a:p.TestOld -> a:p.TestNew"}; !slices.Equal(r.renamed, want) {
+		t.Errorf("renamed = %v, want %v", r.renamed, want)
+	}
+	if out := r.String("base"); !strings.Contains(out, "1 renamed") || !strings.Contains(out, "renamed tests:\n  a:p.TestOld -> a:p.TestNew\n") {
+		t.Errorf("report does not list the rename:\n%s", out)
+	}
+}
+
+func TestATestTurnedIntoABenchmarkIsNotARename(t *testing.T) {
+	old := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc check(tb testing.TB) {}\n\nfunc TestCheck(t *testing.T) { check(t) }\n")
+	cur := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc check(tb testing.TB) {}\n\nfunc BenchmarkCheck(t *testing.B) { check(t) }\n")
+	r := compare(old, cur)
+	checkReport(t, report{kept: r.kept, changed: r.changed, removed: r.removed, added: r.added, moved: r.moved, helpers: r.helpers}, 0, map[string][]string{
+		"removed": {"a:p.TestCheck"},
+		"added":   {"a:p.BenchmarkCheck"},
+	})
+	if len(r.renamed) != 0 {
+		t.Errorf("renamed = %v, want none", r.renamed)
 	}
 }
