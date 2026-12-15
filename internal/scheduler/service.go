@@ -512,62 +512,8 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 		return
 	}
 
-	var (
-		moviesLoaded bool
-		movies       []domain.Movie
-		seriesLoaded bool
-		tvState      = tvDecisionState{
-			episodesBySeries: make(map[int64][]domain.Episode),
-			episodesByID:     make(map[int64]domain.Episode),
-		}
-		loadedSeriesEpisodes = make(map[int64]bool)
-	)
-
-	ensureMovies := func() error {
-		if moviesLoaded {
-			return nil
-		}
-		loaded, merr := s.loadMoviesForTitleMatching(ctx)
-		if merr != nil {
-			return merr
-		}
-		movies = loaded
-		moviesLoaded = true
-		return nil
-	}
-
-	ensureSeries := func() error {
-		if seriesLoaded {
-			return nil
-		}
-		byID, list, serr := s.loadSeriesForTitleMatching(ctx)
-		if serr != nil {
-			return serr
-		}
-		tvState.seriesByID = byID
-		tvState.series = list
-		seriesLoaded = true
-		return nil
-	}
-
-	ensureSeriesEpisodes := func(seriesID int64) error {
-		if seriesID <= 0 || loadedSeriesEpisodes[seriesID] {
-			return nil
-		}
-		epRows, eerr := s.store.ReadQueries().ListEpisodesBySeries(ctx, seriesID)
-		if eerr != nil {
-			return eerr
-		}
-		eps := make([]domain.Episode, 0, len(epRows))
-		for _, er := range epRows {
-			ep := episodeFromSQLC(er)
-			eps = append(eps, ep)
-			tvState.episodesByID[ep.ID] = ep
-		}
-		tvState.episodesBySeries[seriesID] = eps
-		loadedSeriesEpisodes[seriesID] = true
-		return nil
-	}
+	movieA := &movieAdapter{s: s, lazy: true}
+	tvA := newLazyTVAdapter(s)
 
 	var (
 		queueChanged   bool
@@ -609,56 +555,27 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 		for _, item := range items {
 			now := s.nowFn().UTC()
 			// track follows one item: its job, created if nothing tracks it.
-			track := func(mediaType domain.MediaType, known sqlc.DownloadJob) {
-				var job sqlc.DownloadJob
-				var changed bool
-				var err error
-				if mediaType == domain.MediaTypeSeries {
-					if serr := ensureSeries(); serr != nil {
-						jobsUncertain = true
-						return
-					}
-					// The series' episodes name the job's target; an item
-					// whose episodes cannot be read now waits for them.
-					seriesID := jobs.DetailsOf(known).SeriesID
-					if seriesID == 0 {
-						if ser := matchTitleToSeries(item.Title, tvState.series); ser != nil {
-							seriesID = ser.ID
-						}
-					}
-					if seriesID > 0 {
-						if eerr := ensureSeriesEpisodes(seriesID); eerr != nil {
-							jobsUncertain = true
-							return
-						}
-					}
-					job, changed, err = s.trackTVItem(ctx, clientCfg, item, &tvState, now)
-				} else {
-					if merr := ensureMovies(); merr != nil {
-						jobsUncertain = true
-						return
-					}
-					job, changed, err = s.trackMovieItem(ctx, clientCfg, item, movies, now)
-				}
+			track := func(a mediaAdapter, known sqlc.DownloadJob) {
+				job, changed, err := s.trackJob(ctx, clientCfg, a, jobs.DetailsOf(known), item, now)
 				if err != nil {
 					jobsUncertain = true
 					return
 				}
 				seenJobs[job.ID] = true
-				if mediaType == domain.MediaTypeSeries {
+				if a.mediaType() == domain.MediaTypeSeries {
 					tvQueueChanged = tvQueueChanged || changed
 				} else {
 					queueChanged = queueChanged || changed
 				}
 			}
 			if job, ok := s.jobOf(ctx, clientCfg, item); ok {
-				track(domain.MediaType(job.MediaType), job)
+				track(adapterFor(domain.MediaType(job.MediaType), movieA, tvA), job)
 				continue
 			}
-			if serr := ensureSeries(); serr != nil {
+			if serr := tvA.ensureSeries(ctx); serr != nil {
 				continue
 			}
-			track(untrackedMediaType(item, entry, tvState.series), sqlc.DownloadJob{})
+			track(adapterFor(untrackedMediaType(item, entry, tvA.state.series), movieA, tvA), sqlc.DownloadJob{})
 		}
 
 		if !jobsUncertain {
@@ -690,57 +607,10 @@ func (s *Service) TrackedDownloadByQueueID(queueID int64) (domain.TrackedDownloa
 // entry, deleting it from the download client, and triggering a replacement movie search. Without
 // removal from the client the job is ignored: it leaves the queue and stays in the client.
 func (s *Service) RemoveTrackedDownload(ctx context.Context, queueID int64, removeFromClient, blocklist, skipRedownload bool) error {
-	job, ok := s.jobForQueueID(ctx, domain.MediaTypeMovie, queueID)
-	if !ok {
-		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
-	}
-	p, live := s.progress.get(job.ID)
-	td := trackedFromJob(job, p, live)
-	now := s.nowFn().UTC()
-	movieID := job.MovieID.Int64
-
-	if blocklist && movieID > 0 {
-		meta := blocklistMetadataForJob(job)
-		qualJSON, qerr := json.Marshal(meta.quality)
-		if qerr != nil {
-			return fmt.Errorf("marshal blocklist quality: %w", qerr)
-		}
-		langJSON, lerr := json.Marshal(meta.languages)
-		if lerr != nil {
-			return fmt.Errorf("marshal blocklist languages: %w", lerr)
-		}
-		if _, berr := s.store.WriteQueries().CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
-			MovieID:         movieID,
-			SourceTitle:     meta.sourceTitle,
-			QualityJson:     string(qualJSON),
-			LanguagesJson:   string(langJSON),
-			Protocol:        string(td.Protocol),
-			Indexer:         meta.indexerName,
-			IndexerFlags:    0,
-			TorrentInfohash: meta.infoHash,
-			Message:         "Manually blocklisted from queue",
-			PublishedDate:   meta.pubDateNull,
-			Date:            now.Format(time.RFC3339Nano),
-		}); berr != nil {
-			return fmt.Errorf("record blocklist item: %w", berr)
-		}
-	}
-
-	if removeFromClient {
-		if err := s.removeForUser(ctx, job, now); err != nil {
-			return err
-		}
-	} else if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {
-		return err
-	}
-	s.progress.drop(job.ID)
-	s.publishEvent(EventQueue, EventActionDeleted, td)
-
-	if !skipRedownload && blocklist && movieID > 0 {
-		_, _ = s.SearchMovies(ctx, []int64{movieID}, true)
-	}
-
-	return nil
+	return s.removeQueueItem(ctx, &movieAdapter{s: s}, queueID, removeFromClient, blocklist, skipRedownload,
+		func(job sqlc.DownloadJob, p liveProgress, live bool) {
+			s.publishEvent(EventQueue, EventActionDeleted, trackedFromJob(job, p, live))
+		})
 }
 
 // RssSync fetches RSS feeds from enabled, non-backed-off indexers, evaluates releases against
@@ -1258,6 +1128,9 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		return DownloadPollResult{}, err
 	}
 
+	movieA := &movieAdapter{s: s, movies: movies}
+	tvA := &tvAdapter{s: s, state: &tvState}
+
 	var (
 		res              DownloadPollResult
 		failedMovies     []int64
@@ -1308,7 +1181,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		jobsUncertain := false
 		mp := moviePoll{
 			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
-			imp: imp, movieByID: movieByID, movieFiles: movieFiles, res: &res,
+			imp: imp, movieByID: movieByID, movieFiles: movieFiles, res: &res, adapter: movieA,
 			failed: func(movieID int64) {
 				if _, ok := seenFailed[movieID]; !ok {
 					seenFailed[movieID] = struct{}{}
@@ -1318,7 +1191,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		}
 		tp := tvPoll{
 			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
-			imp: tvImp, tvState: &tvState, res: &res,
+			imp: tvImp, tvState: &tvState, res: &res, adapter: tvA,
 			failed: func(target failedTVRetryTarget) {
 				if _, seen := seenFailedSeries[target.seriesID]; !seen {
 					seenFailedSeries[target.seriesID] = struct{}{}
@@ -1327,15 +1200,8 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			},
 		}
 		// pollItem tracks an item and does what its job needs.
-		pollItem := func(mediaType domain.MediaType, item download.DownloadItem, now time.Time) {
-			var job sqlc.DownloadJob
-			var changed bool
-			var err error
-			if mediaType == domain.MediaTypeSeries {
-				job, changed, err = s.trackTVItem(ctx, clientCfg, item, &tvState, now)
-			} else {
-				job, changed, err = s.trackMovieItem(ctx, clientCfg, item, movies, now)
-			}
+		pollItem := func(mediaType domain.MediaType, known sqlc.DownloadJob, item download.DownloadItem, now time.Time) {
+			job, changed, err := s.trackJob(ctx, clientCfg, adapterFor(mediaType, movieA, tvA), jobs.DetailsOf(known), item, now)
 			if err != nil {
 				jobsUncertain = true
 				pollErrors = append(pollErrors, err)
@@ -1364,10 +1230,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			res.Polled++
 			now := s.nowFn().UTC()
 			if job, ok := s.jobOf(ctx, clientCfg, item); ok {
-				pollItem(domain.MediaType(job.MediaType), item, now)
+				pollItem(domain.MediaType(job.MediaType), job, item, now)
 				continue
 			}
-			pollItem(untrackedMediaType(item, entry, tvState.series), item, now)
+			pollItem(untrackedMediaType(item, entry, tvState.series), sqlc.DownloadJob{}, item, now)
 		}
 
 		if !jobsUncertain {

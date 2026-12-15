@@ -708,6 +708,16 @@ var goldenScenarios = []struct {
 		w.list(w.item(title, download.ItemStatusFailed, w.at(0)))
 		w.poll()
 	}},
+	{"failed-listed-without-protocol", func(w *goldenWorld) {
+		// The client lists a grabbed torrent's failure without naming
+		// its protocol (D6): what the blocklist records.
+		title := w.m.title("1080p.WEB-DL.x264", 1)
+		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
+		it := w.item(title, download.ItemStatusFailed, w.at(0))
+		it.Protocol = ""
+		w.list(it)
+		w.poll()
+	}},
 	{"failed-after-import-kept", func(w *goldenWorld) {
 		w.removals(false, true)
 		title := w.m.title("1080p.WEB-DL.x264", 1)
