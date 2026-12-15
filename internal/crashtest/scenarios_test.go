@@ -783,7 +783,7 @@ func scenarios() []Scenario {
 	// The old release's subtitle has the new one's library name, so the
 	// upgrade replaces an occupied subtitle destination.
 	severanceOldSub := withSubtitle(severance720)
-	return []Scenario{
+	return append([]Scenario{
 		{
 			Name: "movie/first-import-hardlink", RequiredSteps: []string{"link "}, Short: true,
 			Seed: offerMovie(arrival1080, false), Configure: hardlinks(true), Run: runPoll,
@@ -1086,5 +1086,5 @@ func scenarios() []Scenario {
 			Verify:  deletedFolder("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles()),
 			Keepers: severance1080.keepers(),
 		},
-	}
+	}, subtitleScenarios()...)
 }

@@ -947,7 +947,6 @@ func runServe(
 			Timestamp: time.Now().UTC(),
 		})
 	})
-	subSvc.SetMovieLocker(libSvc.LockMovie)
 	if err := subSvc.SeedDefaults(ctx); err != nil {
 		return fmt.Errorf("seed subtitle defaults: %w", err)
 	}

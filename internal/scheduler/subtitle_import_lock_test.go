@@ -16,6 +16,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
@@ -187,7 +188,22 @@ func TestSchedulerMovieImportSerializesWithSubtitleSidecarWrite(t *testing.T) {
 	t.Cleanup(releaseDL2)
 	mockURL = mockOS.URL
 
-	subSvc := subtitle.NewService(st, mockOS.Client(), nil, nil)
+	// The first subtitle write pauses as it creates its temp file, which it
+	// does inside its journal group, holding the movie's lock.
+	subInCritical := make(chan struct{})
+	releaseSubCritical := make(chan struct{})
+	var releaseSubOnce, pauseOnce sync.Once
+	releaseSub := func() { releaseSubOnce.Do(func() { close(releaseSubCritical) }) }
+	t.Cleanup(releaseSub)
+	subSvc := subtitle.NewService(st, mockOS.Client(), nil, nil, subtitle.WithFS(hookfs.New(func(op, from, _ string) error {
+		if op == "create" && strings.HasSuffix(from, fsjournal.TempFileSuffix) {
+			pauseOnce.Do(func() {
+				close(subInCritical)
+				<-releaseSubCritical
+			})
+		}
+		return nil
+	})))
 	if err := subSvc.SeedDefaults(ctx); err != nil {
 		t.Fatalf("subSvc.SeedDefaults: %v", err)
 	}
@@ -201,24 +217,9 @@ func TestSchedulerMovieImportSerializesWithSubtitleSidecarWrite(t *testing.T) {
 		t.Fatalf("UpdateProvider: %v", err)
 	}
 
-	// Part 1: Pause while downloadForTarget holds libSvc.LockMovie for its final critical section
+	// Part 1: Pause while downloadForTarget holds the movie lock for its final critical section
 	// and prove that the scheduler-built importer blocks on the same per-movie lock instead of
 	// racing replacement.
-	subInCritical := make(chan struct{})
-	releaseSubCritical := make(chan struct{})
-	var releaseSubOnce sync.Once
-	releaseSub := func() { releaseSubOnce.Do(func() { close(releaseSubCritical) }) }
-	t.Cleanup(releaseSub)
-
-	subSvc.SetMovieLocker(func(lockCtx context.Context, movieID int64) (*fsjournal.MediaLock, error) {
-		lock, lerr := libSvc.LockMovie(lockCtx, movieID)
-		if lerr != nil {
-			return nil, lerr
-		}
-		close(subInCritical)
-		<-releaseSubCritical
-		return lock, nil
-	})
 
 	type subRes struct {
 		sub subtitle.DiskSubtitle
@@ -295,11 +296,10 @@ func TestSchedulerMovieImportSerializesWithSubtitleSidecarWrite(t *testing.T) {
 	}
 	v2Path := impRes1.DestinationPath
 
-	// Part 2: Restore normal libSvc.LockMovie on subtitle service. While a second subtitle download
+	// Part 2: Writes no longer pause. While a second subtitle download
 	// is in provider HTTP I/O (outside the lock), a replacement import MUST proceed without blocking
 	// and the subsequent subtitle revalidation MUST fail with ErrStaleMediaFile without writing a
 	// sidecar for the superseded v2 file.
-	subSvc.SetMovieLocker(libSvc.LockMovie)
 	subCh2 := make(chan subRes, 1)
 	go func() {
 		s, derr := subSvc.DownloadForMovie(ctx, movieRow.ID, subtitle.Candidate{
