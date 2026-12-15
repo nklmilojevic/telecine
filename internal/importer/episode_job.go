@@ -179,7 +179,7 @@ func (e episodeJob) standingImports(ctx context.Context, q *sqlc.Queries) (map[s
 		if !ok || len(ids) == 0 {
 			return "", false
 		}
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
 			return "", false
 		}
 		for _, id := range ids {
@@ -524,7 +524,7 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	proofs := make(videoProofs)
 	var installed []string
 	imported := make(map[int64]struct{}, len(plan.EpisodeIDs))
-	proven := make(map[string]bool)
+	proven := make(map[string]episodeVideoBinding)
 	verify := func(src string, binding *episodeVideoBinding) error {
 		if err := proofs.verify(ctx, imp.store, r.SeriesDir, binding); err != nil {
 			if errors.Is(err, errVideoUnbound) {
@@ -537,7 +537,7 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		for _, id := range binding.EpisodeIDs {
 			imported[id] = struct{}{}
 		}
-		proven[filepath.Clean(src)] = true
+		proven[filepath.Clean(src)] = *binding
 		return nil
 	}
 	// A source placed again, after the file of its earlier placement went,
@@ -655,19 +655,60 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 			return fmt.Errorf("%w: %q changed after the import", ErrEpisodeDownloadUnproven, path)
 		}
 		// Unchanged bytes are not an import: a video the plan meant to
-		// import that is still here needs its library copy proven, by its
-		// placement or receipt or, already in place, as the same file as a
-		// catalogued, linked episode file.
-		if _, planned := plan.Videos[path]; !planned || proven[path] {
+		// import that is still here must be the library copy its placement
+		// or receipt proved or, already in place, the catalogued and linked
+		// episode file itself.
+		if _, planned := plan.Videos[path]; !planned {
 			continue
 		}
-		s, ok := standing[path]
-		if _, present := plan.Present[path]; !ok || !present {
+		var dest string
+		var installed fileIdentity
+		if binding, ok := proven[path]; ok {
+			dest, installed = binding.Destination, binding.Identity
+		} else if s, ok := standing[path]; ok {
+			if _, present := plan.Present[path]; !present {
+				return fmt.Errorf("%w: %q was planned and has no import in the library", ErrEpisodeDownloadUnproven, path)
+			}
+			dest = s.dest
+		} else {
 			return fmt.Errorf("%w: %q was planned and has no import in the library", ErrEpisodeDownloadUnproven, path)
 		}
-		if same, err := SameFile(path, s.dest); err != nil || !same {
-			return fmt.Errorf("%w: %q is no longer the file catalogued at %q", ErrEpisodeDownloadUnproven, path, s.dest)
+		if same, err = sameVideo(ctx, r.SeriesDir, path, info, dest, installed); err != nil {
+			return fmt.Errorf("verify download video %q: %w", path, err)
+		}
+		if !same {
+			return fmt.Errorf("%w: %q is not the file the library holds at %q", ErrEpisodeDownloadUnproven, path, dest)
 		}
 	}
 	return nil
+}
+
+// sameVideo reports whether the video at src in a download is the library's
+// copy at dest: the same regular file, or, when the library copy's recorded
+// identity carries a full digest, a file with that digest. The library copy
+// must be a regular file inside the series folder with no symlink at its
+// leaf: a link back into the download holds nothing once the download goes.
+func sameVideo(ctx context.Context, seriesDir, src string, srcInfo os.FileInfo, dest string, recorded fileIdentity) (bool, error) {
+	if srcInfo == nil || !srcInfo.Mode().IsRegular() {
+		return false, nil
+	}
+	contained, err := ensureContainedNonSymlinkLeaf(seriesDir, dest)
+	if err != nil {
+		return false, nil //nolint:nilerr // a library copy outside the series or behind a symlink is not proof
+	}
+	destInfo, err := os.Lstat(contained)
+	if err != nil || !destInfo.Mode().IsRegular() {
+		return false, nil //nolint:nilerr // a missing or irregular library copy is not proof
+	}
+	if os.SameFile(srcInfo, destInfo) {
+		return true, nil
+	}
+	if !strings.HasPrefix(recorded.ContentHash, fileIdentityFullHashPrefix) {
+		return false, nil
+	}
+	sum, err := computeFileContentHash(ctx, src, srcInfo)
+	if err != nil {
+		return false, err
+	}
+	return sum == recorded.ContentHash, nil
 }

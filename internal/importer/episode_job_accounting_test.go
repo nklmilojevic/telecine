@@ -153,3 +153,100 @@ func TestAVideoARetryNoLongerMatchesKeepsTheDownload(t *testing.T) {
 		t.Fatalf("proof = %v; want E03, which no episode matches now, to keep the download", err)
 	}
 }
+
+// The download's video must be the file the library holds, not only bytes
+// the import once saw: a retry that imported replacement bytes from the
+// source path, after which the original bytes came back, leaves a download
+// whose video the library does not hold.
+func TestAProofBindsTheVideoInTheDownloadToItsLibraryCopy(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	dir := episodeDir(t, env, "S01E01")
+	src := filepath.Join(dir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv")
+	original, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imp := newTVTestImporter(env)
+	req := withJob(t, env.store, grabbedRequest(env, dir, "REPLACED-BYTES", 0, importer.TransferModeCopy))
+	lift := failCatalogInsert(t, env.store, "S01E01")
+	_, _ = imp.ImportEpisodeDownload(ctx, req)
+	lift()
+
+	generateTestVideo(t, src, 3, before.ModTime())
+	retry := withJob(t, env.store, req)
+	if _, err := imp.ImportEpisodeDownload(ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(src, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := finishAndProve(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err == nil {
+		t.Fatal("the download was proven imported, but the library holds other bytes than its video")
+	}
+}
+
+// A video found already in place is proven only by a regular library file
+// that is the same file: a library path that is a symlink into the download
+// holds nothing once the download goes.
+func TestAVideoInPlaceThroughASymlinkProvesNothing(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	dir := episodeDir(t, env, "S01E01", "S01E02")
+	e02 := filepath.Join(dir, "Severance.S01E02.1080p.WEB-DL.x264-GRP.mkv")
+	imp := newTVTestImporter(env)
+	// E02 is in the library first, imported from another download that
+	// holds the same file.
+	other := filepath.Join(env.downloadDir, "Severance.S01E02.1080p.WEB-DL.x264-GRP")
+	if err := os.MkdirAll(other, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(e02, filepath.Join(other, filepath.Base(e02))); err != nil {
+		t.Fatal(err)
+	}
+	first := withJob(t, env.store, grabbedRequest(env, other, "E02-FIRST", 1, importer.TransferModeHardlink))
+	if _, err := imp.ImportEpisodeDownload(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	// A grab of E01 from the same download finds E02 already in place.
+	second := grabbedRequest(env, dir, "E01-SECOND", 0, importer.TransferModeHardlink)
+	second.DownloadGeneration = env.now.Add(-30 * time.Minute).UTC().Format(time.RFC3339Nano)
+	second = withJob(t, env.store, second)
+	if _, err := imp.ImportEpisodeDownload(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if err := imp.FinishEpisodeJob(ctx, second.JobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := prove(t, imp, env.store, second, env.series.Path, mustEvalPath(t, dir)); err != nil {
+		t.Fatalf("before the symlink: %v", err)
+	}
+	// E02's library file is then replaced by a symlink into the download.
+	files, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if !strings.Contains(f.RelativePath, "S01E02") {
+			continue
+		}
+		if err := os.Remove(f.Path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(mustEvalPath(t, e02), f.Path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := prove(t, imp, env.store, second, env.series.Path, mustEvalPath(t, dir)); err == nil {
+		t.Fatal("the download was proven imported through a library symlink into it")
+	}
+}
