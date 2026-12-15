@@ -219,7 +219,7 @@ func TestWantedCutoffMonitoredFalseExcludesMonitoredEpisodes(t *testing.T) {
 	}
 }
 
-func TestLoadEpisodeFileCountsReturnsOnlyRequestedFileIDs(t *testing.T) {
+func TestLoadEpisodeFileCountsWithScopedAndUnscopedIDs(t *testing.T) {
 	t.Parallel()
 
 	h := newSonarrTestHarness(t, "")

@@ -19,7 +19,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-func TestIndexerTestAndCapsRouteThroughGlobalProxy(t *testing.T) {
+func TestIndexerTestAndCapsPassGlobalProxyToClientFactory(t *testing.T) {
 	t.Parallel()
 
 	tmpDir := t.TempDir()
