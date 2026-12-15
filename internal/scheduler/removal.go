@@ -1,0 +1,250 @@
+package scheduler
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/jobs"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// removeAuthorised removes a job's item from its client and records it.
+// A removal that fails leaves the job authorised; the next poll proves it
+// again and retries.
+func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
+	if err := client.RemoveItem(ctx, item.DownloadID, true); err != nil && !errors.Is(err, download.ErrNotFound) {
+		if errors.Is(err, download.ErrReadOnly) {
+			return nil
+		}
+		return fmt.Errorf("remove %q from its client: %w", item.DownloadID, err)
+	}
+	if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobClientRemoved, gen, now); err != nil {
+		return err
+	}
+	s.progress.drop(job.ID)
+	return nil
+}
+
+// removeFailedDownload removes a failed download nothing was imported
+// from. One an import read, in any generation, is kept: its files may be
+// all that is left of what the import did not finish.
+func (s *Service) removeFailedDownload(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+	gen := download.Generation(cfg.Kind, item)
+	if job.Generation != "" {
+		if err := s.failedRemovalStands(ctx, client, cfg, job); err != nil {
+			_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
+			return err
+		}
+	}
+	next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobFailedCleanup, gen, now)
+	switch {
+	case errors.Is(err, jobs.ErrImportedFrom):
+		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, "an import of this download was started; remove it once its files are no longer needed"), now)
+		return err
+	case errors.Is(err, domain.ErrInvalidStateTransition):
+		// Its generation is unknown: kept (I6).
+		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, keptUnknownGeneration), now)
+		return err
+	case err != nil:
+		return err
+	}
+	return s.removeFailedAuthorised(ctx, client, cfg, next, item, now)
+}
+
+// removeFailedAuthorised removes the item of a failed download whose
+// cleanup is authorised, once the cleanup still stands.
+func (s *Service) removeFailedAuthorised(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+	if media, ok := jobMedia(job); ok {
+		// An import of the media starting now would read the files.
+		lock, err := fsjournal.LockMedia(ctx, s.store, media)
+		if err != nil {
+			return err
+		}
+		defer lock.Unlock()
+	}
+	if err := s.failedRemovalStands(ctx, client, cfg, job); err != nil {
+		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
+		return err
+	}
+	return s.removeAuthorised(ctx, client, job, item, job.Generation, now)
+}
+
+// failedRemovalStands checks, just before a failed download's cleanup is
+// authorised or carried out, what the client would delete. A cleanup of
+// the movie or series recorded before file operations named their job may
+// still need the download's files. The client deletes by ID, so the ID
+// must still name the failed item of the job's generation.
+func (s *Service) failedRemovalStands(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob) error {
+	if job.Generation == "" {
+		return errors.New("the client named no generation for this download")
+	}
+	var pending bool
+	var err error
+	switch {
+	case job.MovieID.Valid:
+		pending, err = importer.MovieCleanupPending(ctx, s.store, job.MovieID.Int64)
+	case job.SeriesID.Valid:
+		pending, err = importer.SeriesCleanupPending(ctx, s.store, job.SeriesID.Int64)
+	default:
+		// A manual import may have read its files into any movie or
+		// series, and nothing says which: its cleanup cannot be checked.
+		return errors.New("the download names no movie or series, so whether an import still needs its files cannot be checked")
+	}
+	if err != nil {
+		return err
+	}
+	if pending {
+		return errors.New("file operations of this download's media are unfinished")
+	}
+	live, found, err := liveItemOf(ctx, client, cfg, job)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%q is no longer listed by the client", jobs.DetailsOf(job).ClientDownloadID)
+	}
+	if live.Status != download.ItemStatusFailed || download.Generation(cfg.Kind, live) != job.Generation {
+		return fmt.Errorf("%q changed in the client before removal", strings.TrimSpace(live.DownloadID))
+	}
+	return nil
+}
+
+// liveItemOf lists the client again and returns the item a job's ID names
+// now. The client removes by ID, so the ID must name exactly one item: as
+// the client spells it for SABnzbd, whose IDs are case-sensitive, and
+// regardless of case for the others.
+func liveItemOf(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob) (download.DownloadItem, bool, error) {
+	if cfg.Kind == domain.DownloadClientKindSABnzbd && strings.TrimSpace(job.ClientDownloadID) == "" {
+		return download.DownloadItem{}, false, fmt.Errorf("the client's spelling of %q is not known yet", job.DownloadID)
+	}
+	items, err := client.GetItems(ctx)
+	if err != nil {
+		return download.DownloadItem{}, false, fmt.Errorf("recheck %q before removal: %w", job.DownloadID, err)
+	}
+	var match []download.DownloadItem
+	for _, item := range items {
+		if sameClientID(cfg.Kind, item.DownloadID, job) {
+			match = append(match, item)
+		}
+	}
+	switch len(match) {
+	case 0:
+		return download.DownloadItem{}, false, nil
+	case 1:
+		return match[0], true, nil
+	}
+	return download.DownloadItem{}, false, fmt.Errorf("the client lists %d items under %q", len(match), job.ClientDownloadID)
+}
+
+// sameClientID reports whether a listed ID names a job's item: exactly as
+// the job recorded it for SABnzbd, regardless of case for the others.
+func sameClientID(kind domain.DownloadClientKind, listed string, job sqlc.DownloadJob) bool {
+	if kind == domain.DownloadClientKindSABnzbd {
+		return strings.TrimSpace(listed) == strings.TrimSpace(job.ClientDownloadID)
+	}
+	return jobs.NormalizeDownloadID(listed) == job.DownloadID
+}
+
+// removeForUser removes a job's item from its client because the user
+// asked: the request is the authority, whatever the job's generation. The
+// item is the one the client lists now under the job's ID and generation;
+// one it no longer lists needs no removal.
+func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, now time.Time) error {
+	client, cfg, err := s.clientFor(ctx, job.ClientID)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	item, found, err := liveItemOf(ctx, client, cfg, job)
+	if err != nil {
+		return fmt.Errorf("remove %q from %q: %w", job.DownloadID, cfg.Name, err)
+	}
+	gen := download.Generation(cfg.Kind, item)
+	if !found || (job.Generation != "" && gen != job.Generation) {
+		_, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobVanish, "", now)
+		return err
+	}
+	authorised, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobUserRemove, gen, now)
+	if err != nil {
+		return err
+	}
+	return s.removeAuthorised(ctx, client, authorised, item, gen, now)
+}
+
+// resumeUserRemoval carries out a user's removal that was cut short, for
+// the generation the user's request saw, after listing the client again.
+// One of unknown generation cannot be told from a later item under its ID:
+// it is dropped, never replayed, and the user asks again.
+func (s *Service) resumeUserRemoval(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, now time.Time) error {
+	if job.Generation == "" {
+		_, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now)
+		return err
+	}
+	item, found, err := liveItemOf(ctx, client, cfg, job)
+	if err != nil {
+		return err
+	}
+	if !found || download.Generation(cfg.Kind, item) != job.Generation {
+		// Its item is gone; the listing that misses it ends the job.
+		return nil
+	}
+	return s.removeAuthorised(ctx, client, job, item, job.Generation, now)
+}
+
+// clientFor builds the client of a configured download client.
+func (s *Service) clientFor(ctx context.Context, clientID int64) (download.Client, domain.DownloadClientConfig, error) {
+	row, err := s.store.ReadQueries().GetDownloadClient(ctx, clientID)
+	if err != nil {
+		return nil, domain.DownloadClientConfig{}, err
+	}
+	entry, err := downloadClientEntryFromSQLC(row)
+	if err != nil {
+		return nil, domain.DownloadClientConfig{}, err
+	}
+	client, err := s.buildDownloadClient(entry)
+	if err != nil {
+		return nil, entry.cfg, fmt.Errorf("build download client %q: %w", entry.cfg.Name, err)
+	}
+	return client, entry.cfg, nil
+}
+
+// sameListedID reports whether two listed IDs name one item: exactly for
+// SABnzbd, whose IDs are case-sensitive, regardless of case for the others.
+func sameListedID(kind domain.DownloadClientKind, a, b string) bool {
+	if kind == domain.DownloadClientKindSABnzbd {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+// sameLiveItem lists the client again and checks it still reports the item
+// that was proven, unchanged: a re-added item reuses the ID.
+func sameLiveItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) error {
+	items, err := client.GetItems(ctx)
+	if err != nil {
+		return fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
+	}
+	for _, live := range items {
+		if !sameListedID(cfg.Kind, live.DownloadID, proven.DownloadID) {
+			continue
+		}
+		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||
+			download.Generation(cfg.Kind, live) != download.Generation(cfg.Kind, proven) ||
+			live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
+			return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+}

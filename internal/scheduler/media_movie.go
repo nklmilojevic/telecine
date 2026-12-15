@@ -1,0 +1,384 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/customformat"
+	"github.com/nklmilojevic/telecine/internal/decision"
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/jobs"
+	"github.com/nklmilojevic/telecine/internal/notify"
+	"github.com/nklmilojevic/telecine/internal/parser"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// importUnfinished: a movie's failure is always acted on.
+func (a *movieAdapter) importUnfinished(context.Context, sqlc.DownloadJob) (bool, error) {
+	return false, nil
+}
+
+// retryLater queues a search for a failed job's movie, once per poll.
+func (a *movieAdapter) retryLater(job sqlc.DownloadJob) {
+	if !job.MovieID.Valid {
+		return
+	}
+	if _, seen := a.seenFailed[job.MovieID.Int64]; seen {
+		return
+	}
+	if a.seenFailed == nil {
+		a.seenFailed = make(map[int64]struct{})
+	}
+	a.seenFailed[job.MovieID.Int64] = struct{}{}
+	a.failedIDs = append(a.failedIDs, job.MovieID.Int64)
+}
+
+// retry searches again for the movies whose downloads failed in this poll.
+func (a *movieAdapter) retry(ctx context.Context) (int, []error) {
+	if len(a.failedIDs) == 0 {
+		return 0, nil
+	}
+	grabbed, err := a.s.SearchMovies(ctx, a.failedIDs, false)
+	if err != nil {
+		return 0, []error{err}
+	}
+	return grabbed, nil
+}
+
+func (a *movieAdapter) completedHandling() bool {
+	return a.settings.mediaManagement.EnableCompletedDownloadHandling
+}
+
+// importable blocks a job with no movie, or whose movie is gone.
+func (a *movieAdapter) importable(_ context.Context, job sqlc.DownloadJob, item download.DownloadItem) (string, string) {
+	if !job.MovieID.Valid {
+		return "Unknown movie", fmt.Sprintf("Could not match %q to any movie in library", item.Title)
+	}
+	if _, exists := a.movieByID[job.MovieID.Int64]; !exists {
+		return "Movie missing", fmt.Sprintf("Movie ID %d no longer exists", job.MovieID.Int64)
+	}
+	return "", ""
+}
+
+// importDownload imports a completed movie download. The importer commits
+// the job imported with the movie's new catalog row.
+func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, importOutcome, error) {
+	movie := a.movieByID[job.MovieID.Int64]
+	sourceTitle := releaseTitle(job, item)
+	existingFile, hadExistingFile := a.movieFiles[movie.ID]
+	// A download Telecine did not grab (an old torrent still seeding, say)
+	// replaces a movie's file only as an upgrade. The importer asks once it
+	// knows the download is not already imported and which video it holds.
+	var checkReplacement func(context.Context, domain.MovieFile) error
+	if hadExistingFile && job.Origin != string(domain.DownloadJobOriginGrab) {
+		checkReplacement = func(ctx context.Context, candidate domain.MovieFile) error {
+			return a.s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), a.settings.mediaManagement)
+		}
+	}
+	td := trackedFromJob(job, liveProgress{}, false)
+	impRes, impErr := a.imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: item.DownloadID, DownloadClientID: p.cfg.ID, Host: p.clientHost, Title: sourceTitle,
+		SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: movie.ID, Protocol: item.Protocol,
+		CanMoveFiles: item.CanMoveFiles, Indexer: job.Indexer, TrackedDownload: &td, JobID: job.ID,
+		CheckReplacement: checkReplacement,
+	})
+	job, err := a.s.store.ReadQueries().GetDownloadJob(ctx, job.ID)
+	if err != nil {
+		return job, importOutcome{}, err
+	}
+	// The importer found the download already in the library: a committed
+	// placement of this content, by an earlier job or before jobs existed.
+	if impErr == nil && impRes != nil && impRes.AlreadyImported && domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
+		if impRes.MovieFile.ID <= 0 || impRes.MovieFile.MovieID != movie.ID || !impRes.Transfer.AlreadyPresent {
+			impErr = errors.New("no committed import proven for this movie download")
+		} else if job, err = jobs.TransitionDurable(ctx, a.s.store, job.ID, domain.DownloadJobImportCommitted, "", now); err != nil {
+			return job, importOutcome{}, err
+		}
+	}
+	if impRes != nil && impRes.MovieFile.ID > 0 && !impRes.AlreadyImported {
+		a.announceImport(ctx, p.cfg, movie, impRes.MovieFile, hadExistingFile, item, now)
+	}
+	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
+		out := importOutcome{committedErr: impErr}
+		if impRes != nil && impRes.TrackedDownload != nil {
+			out.kept = impRes.TrackedDownload.StatusMessages
+		}
+		return job, out, nil
+	}
+	if impErr == nil {
+		impErr = errors.New("no committed import proven for this movie download")
+	}
+	var refused replacementRefused
+	if errors.As(impErr, &refused) {
+		return job, importOutcome{err: impErr, title: refused.title}, nil
+	}
+	return job, importOutcome{err: impErr, title: "Import failed"}, nil
+}
+
+func (a *movieAdapter) announceImport(ctx context.Context, cfg domain.DownloadClientConfig, movie domain.Movie, mf domain.MovieFile, upgrade bool, item download.DownloadItem, now time.Time) {
+	mCopy, mfCopy := movie, mf
+	mCopy.MovieFileID = &mfCopy.ID
+	a.movieFiles[movie.ID] = mfCopy
+	a.movieByID[movie.ID] = mCopy
+	evType := notify.EventDownload
+	if upgrade {
+		evType = notify.EventUpgrade
+	}
+	a.s.dispatchNotification(ctx, notify.Event{
+		Type: evType, InstanceName: a.s.instanceName, ApplicationURL: a.s.applicationURL,
+		Movie: &mCopy, MovieFile: &mfCopy, DownloadClient: cfg.Name, DownloadID: item.DownloadID,
+		IsUpgrade: upgrade, Timestamp: now,
+	})
+	a.s.publishEvent(EventMovieFile, EventActionCreated, mfCopy)
+	a.s.triggerMovieImported(movie.ID)
+}
+
+func (a *movieAdapter) owns(job sqlc.DownloadJob) bool { return job.MovieID.Valid }
+
+// loaded: a movie deleted since the import fails its proof instead.
+func (a *movieAdapter) loaded(sqlc.DownloadJob) bool { return true }
+
+// settle runs the removals the import left to retry, as the next import
+// of the movie would, and proves the download as the client lists it now
+// is what the committed import took, with nothing arrived beside it since,
+// and that the import still stands. The proof serves both the cleanup and
+// the removal.
+func (a *movieAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem, _ bool) (proof, err error) {
+	proof = errors.New("no importer to prove the download imported")
+	if a.imp != nil {
+		proof = a.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
+			Host: p.clientHost, SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: job.MovieID.Int64,
+		})
+	}
+	if proof == nil {
+		proof = a.s.proveMovieImport(ctx, job)
+	}
+	return proof, nil
+}
+
+// proveRemoval: settle proved the movie download whole.
+func (a *movieAdapter) proveRemoval(context.Context, *clientPoll, *fsjournal.MediaLock, sqlc.DownloadJob, download.DownloadItem) error {
+	return nil
+}
+
+// proveMovieImport checks, under the movie's lock, that the import of an
+// imported job still stands: the movie has a catalogued file on disk with
+// its recorded size, and no file operation, refused source removal or
+// pre-journal cleanup of the movie is unfinished.
+func (s *Service) proveMovieImport(ctx context.Context, job sqlc.DownloadJob) error {
+	movieID := job.MovieID.Int64
+	pending, err := importer.MovieCleanupPending(ctx, s.store, movieID)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return errors.New("file operations of this movie are unfinished")
+	}
+	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
+	if err != nil {
+		return fmt.Errorf("read movie %d: %w", movieID, err)
+	}
+	rows, err := s.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return fmt.Errorf("list movie %d files: %w", movieID, err)
+	}
+	for _, row := range rows {
+		path := row.Path
+		if path == "" {
+			path = filepath.Join(movie.Path, filepath.FromSlash(row.RelativePath))
+		}
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Size() == row.Size {
+			return nil
+		}
+	}
+	return errors.New("the movie has no imported file on disk")
+}
+
+// failed tells of a movie job that just failed in this poll: nothing more
+// is done for a movie.
+func (a *movieAdapter) failed(context.Context, domain.DownloadClientConfig, sqlc.DownloadJob, download.DownloadItem, string, time.Time) {
+}
+
+// redownload searches again for a job's movie.
+func (a *movieAdapter) redownload(ctx context.Context, job sqlc.DownloadJob) {
+	if movieID := job.MovieID.Int64; movieID > 0 {
+		_, _ = a.s.SearchMovies(ctx, []int64{movieID}, true)
+	}
+}
+
+// recordFailure blocklists a movie job's release and, for a failed download
+// (blocklistOnly ""), records the failure in history, in one transaction.
+// A blocklist message names a manual blocklisting.
+func (a *movieAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error {
+	meta := blocklistMetadataForJob(job)
+	qualJSON, err := json.Marshal(meta.quality)
+	if err != nil {
+		return fmt.Errorf("marshal failed quality: %w", err)
+	}
+	langJSON, err := json.Marshal(meta.languages)
+	if err != nil {
+		return fmt.Errorf("marshal failed languages: %w", err)
+	}
+	dataJSON, err := json.Marshal(map[string]string{
+		"message": failMsg, "downloadClient": cfg.Name, "indexer": meta.indexerName,
+		"downloadClientId": strconv.FormatInt(cfg.ID, 10),
+	})
+	if err != nil {
+		return fmt.Errorf("marshal failed history data: %w", err)
+	}
+	message := failMsg
+	if blocklistOnly != "" {
+		message = blocklistOnly
+	}
+	return a.s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+		if job.MovieID.Valid {
+			if _, err := q.CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
+				MovieID: job.MovieID.Int64, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
+				LanguagesJson: string(langJSON), Protocol: string(jobs.DetailsOf(job).Protocol), Indexer: meta.indexerName,
+				TorrentInfohash: meta.infoHash, Message: message, PublishedDate: meta.pubDateNull,
+				Date: now.Format(time.RFC3339Nano),
+			}); err != nil {
+				return fmt.Errorf("insert blocklist item: %w", err)
+			}
+		}
+		if blocklistOnly != "" {
+			return nil
+		}
+		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
+			MovieID: job.MovieID, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
+			LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
+			DownloadID: downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
+		}); err != nil {
+			return fmt.Errorf("insert failed history event: %w", err)
+		}
+		return nil
+	})
+}
+
+// movieAdapter decides for a movie download.
+type movieAdapter struct {
+	s          *Service
+	imp        *importer.Importer
+	settings   loadedSettings
+	movies     []domain.Movie
+	movieByID  map[int64]domain.Movie
+	movieFiles map[int64]domain.MovieFile
+	// the movies whose downloads failed in this poll, to search again
+	failedIDs  []int64
+	seenFailed map[int64]struct{}
+	// lazy adapters (the live refresh) load movies on first prepare.
+	lazy, moviesLoaded bool
+}
+
+func (a *movieAdapter) mediaType() domain.MediaType { return domain.MediaTypeMovie }
+
+func (a *movieAdapter) prepare(ctx context.Context, _ string, _ jobs.Details) error {
+	if !a.lazy || a.moviesLoaded {
+		return nil
+	}
+	movies, err := a.s.loadMoviesForTitleMatching(ctx)
+	if err != nil {
+		return err
+	}
+	a.movies, a.moviesLoaded = movies, true
+	return nil
+}
+
+func (a *movieAdapter) target(title string, d *jobs.Details) {
+	if d.MovieID == 0 {
+		if m := matchTitleToMovie(title, a.movies); m != nil {
+			d.MovieID = m.ID
+		}
+	}
+}
+
+// replacementRefused is why a download Telecine did not grab may not
+// replace a movie's file; its job is blocked with this title and message.
+type replacementRefused struct{ title, msg string }
+
+func (r replacementRefused) Error() string { return r.msg }
+
+// checkCompletedMovieUpgrade refuses a download that would replace
+// existingFile unless it is shown to be an upgrade. candQuality is the
+// quality the importer resolved for the video it would place: the release
+// title's, else the video file name's; the tracked quality stands in when
+// neither names one. A movie whose profile is missing is not judged.
+func (s *Service) checkCompletedMovieUpgrade(
+	ctx context.Context,
+	movie domain.Movie,
+	existingFile domain.MovieFile,
+	sourceTitle string,
+	candQuality domain.QualityModel,
+	trackedQuality *domain.QualityModel,
+	mm decision.MediaManagementConfig,
+) error {
+	profiles, err := s.loadQualityProfiles(ctx)
+	if err != nil {
+		return replacementRefused{"Import blocked", err.Error()}
+	}
+	profile, ok := profiles[movie.QualityProfileID]
+	if !ok {
+		return nil
+	}
+	cfs, _ := s.loadCustomFormats(ctx)
+
+	if candQuality.Quality.ID == domain.QualityUnknown.ID && trackedQuality != nil {
+		candQuality = *trackedQuality
+	}
+	if candQuality.Quality.ID == domain.QualityUnknown.ID {
+		return replacementRefused{"Unknown quality", fmt.Sprintf("Not imported over the existing movie file: %s", decision.UpgradeRejectUnknownQuality)}
+	}
+	if !profileAllowsQuality(profile, candQuality.Quality.ID) {
+		return notAnUpgrade(decision.UpgradeRejectBetterQuality)
+	}
+
+	var existingCFs, candCFs []domain.CustomFormat
+	if len(cfs) > 0 {
+		existingInput := customformat.NewInputFromMovieFile(movie, existingFile)
+		if m, cerr := customformat.Calculate(cfs, existingInput); cerr == nil {
+			existingCFs = m
+		}
+		parsed := parser.ParseMovieTitle(sourceTitle)
+		var parsedVal domain.ParsedMovieInfo
+		if parsed != nil {
+			parsedVal = *parsed
+		}
+		parsedVal.Quality = candQuality
+		candInput := customformat.NewInputFromRelease(movie, parsedVal, domain.ReleaseInfo{Title: sourceTitle})
+		if m, cerr := customformat.Calculate(cfs, candInput); cerr == nil {
+			candCFs = m
+		}
+	}
+
+	if reason := decision.IsUpgradable(profile, existingFile.Quality, existingCFs, candQuality, candCFs, mm.DownloadPropersAndRepacks); reason != decision.UpgradeRejectNone {
+		return notAnUpgrade(reason)
+	}
+	return nil
+}
+
+func notAnUpgrade(reason decision.UpgradeRejectReason) replacementRefused {
+	return replacementRefused{"Not an upgrade", fmt.Sprintf("Not an upgrade for existing movie file (%s)", reason)}
+}
+
+func profileAllowsQuality(profile domain.QualityProfile, qualityID int) bool {
+	for _, item := range profile.Items {
+		if item.Quality != nil && item.Quality.ID == qualityID {
+			return item.Allowed
+		}
+		for _, sub := range item.Items {
+			if sub.Quality != nil && sub.Quality.ID == qualityID {
+				return item.Allowed
+			}
+		}
+	}
+	return false
+}
