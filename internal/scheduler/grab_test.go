@@ -19,7 +19,11 @@ func TestOnlyATVGrabCountsInItsIndexersGrabStats(t *testing.T) {
 			}
 			title := m.title("1080p.WEB-DL.x264", 1)
 			release := goldenRelease(title)
-			release.IndexerID = ids[0]["id"].(int64)
+			id, ok := ids[0]["id"].(int64)
+			if !ok {
+				t.Fatalf("indexer id = %v", ids[0]["id"])
+			}
+			release.IndexerID = id
 			var err error
 			if m.name == "tv" {
 				_, err = w.svc.GrabEpisodeRelease(w.ctx, domain.Series{ID: w.series.ID, Title: w.series.Title, TVDBID: int(w.series.TvdbID)}, nil, release)
