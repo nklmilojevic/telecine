@@ -197,8 +197,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
-          "importedPath": "/private$BASE/movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "$BASE/movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
         },
         "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "episode_id": null,
@@ -380,8 +380,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
-          "importedPath": "/private$BASE/movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "$BASE/movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
         },
         "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "episode_id": null,
@@ -565,8 +565,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
-          "importedPath": "/private$BASE/movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "$BASE/movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
         },
         "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "episode_id": null,

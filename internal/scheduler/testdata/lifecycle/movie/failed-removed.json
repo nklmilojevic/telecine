@@ -169,7 +169,10 @@
       ],
       "marked": null,
       "removed": [
-        "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
+        {
+          "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+          "deleteData": true
+        }
       ]
     },
     "events": [

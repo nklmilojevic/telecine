@@ -309,7 +309,10 @@
       ],
       "marked": null,
       "removed": [
-        "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+        {
+          "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+          "deleteData": true
+        }
       ]
     },
     "events": [
@@ -443,7 +446,10 @@
       ],
       "marked": null,
       "removed": [
-        "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+        {
+          "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+          "deleteData": true
+        }
       ]
     },
     "events": null,

@@ -29,8 +29,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.BluRay.x264-GRP/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
-          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Fallout.S01E01.1080p.BluRay.x264-GRP/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
+          "importedPath": "$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv"
         },
         "download_id": "B542DA36DC309A2AD51AE14E7616283BB857A47A",
         "episode_id": 1,
@@ -196,8 +196,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.BluRay.x264-GRP/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
-          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Fallout.S01E01.1080p.BluRay.x264-GRP/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
+          "importedPath": "$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv"
         },
         "download_id": "B542DA36DC309A2AD51AE14E7616283BB857A47A",
         "episode_id": 1,
@@ -424,8 +424,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.BluRay.x264-GRP/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
-          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Fallout.S01E01.1080p.BluRay.x264-GRP/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
+          "importedPath": "$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv"
         },
         "download_id": "B542DA36DC309A2AD51AE14E7616283BB857A47A",
         "episode_id": 1,
@@ -649,8 +649,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.BluRay.x264-GRP/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
-          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Fallout.S01E01.1080p.BluRay.x264-GRP/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
+          "importedPath": "$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv"
         },
         "download_id": "B542DA36DC309A2AD51AE14E7616283BB857A47A",
         "episode_id": 1,

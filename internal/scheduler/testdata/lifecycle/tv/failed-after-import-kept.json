@@ -215,8 +215,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
-          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
         },
         "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
         "episode_id": 1,
@@ -413,8 +413,8 @@
       {
         "data_json": {
           "downloadClientId": "1",
-          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
-          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+          "droppedPath": "$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
         },
         "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
         "episode_id": 1,

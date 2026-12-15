@@ -236,6 +236,32 @@ func (ix *goldenIndexer) take() []string {
 	return out
 }
 
+// goldenClient is the mock client that also records whether each removal
+// asked the client to delete the downloaded data.
+type goldenClient struct {
+	*mockDownloadClient
+	mu       sync.Mutex
+	removals []goldenRemoval
+}
+
+type goldenRemoval struct {
+	ID         string `json:"id"`
+	DeleteData bool   `json:"deleteData"`
+}
+
+func (c *goldenClient) RemoveItem(ctx context.Context, downloadID string, deleteData bool) error {
+	c.mu.Lock()
+	c.removals = append(c.removals, goldenRemoval{ID: downloadID, DeleteData: deleteData})
+	c.mu.Unlock()
+	return c.mockDownloadClient.RemoveItem(ctx, downloadID, deleteData)
+}
+
+func (c *goldenClient) snapshotRemovals() []goldenRemoval {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]goldenRemoval(nil), c.removals...)
+}
+
 // goldenWorld is one scenario's service, client and recorders.
 type goldenWorld struct {
 	t        *testing.T
@@ -244,7 +270,7 @@ type goldenWorld struct {
 	base, dl string
 	st       *store.Store
 	svc      *scheduler.Service
-	client   *mockDownloadClient
+	client   *goldenClient
 	clientID int64
 	movie    sqlc.Movie
 	series   sqlc.Series
@@ -264,7 +290,7 @@ func newGoldenWorld(t *testing.T, m goldenMedia) *goldenWorld {
 	m.seed(w)
 	row := seedMockDownloadClientRow(t, w.st, "qbit")
 	w.clientID = row.ID
-	w.client = &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: domain.DownloadClientKindQBittorrent, Name: row.Name, Enabled: true}}
+	w.client = &goldenClient{mockDownloadClient: &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: domain.DownloadClientKindQBittorrent, Name: row.Name, Enabled: true}}}
 	w.indexer = newGoldenIndexer(t)
 	seedTorznabIndexer(t, w.st, "Golden", w.indexer.srv.URL, 10)
 	triggers, err := json.Marshal(domain.NotificationTriggers{
@@ -393,7 +419,7 @@ func (w *goldenWorld) snapshot(rec map[string]any) {
 	rec["blocklist"] = w.rows(`SELECT movie_id, source_title, quality_json, protocol, indexer, torrent_infohash, message FROM blocklist ORDER BY id`)
 	rec["seriesBlocklist"] = w.rows(`SELECT series_id, episode_ids_json, source_title, quality_json, protocol, indexer, torrent_infohash, message FROM series_blocklist ORDER BY id`)
 	rec["history"] = w.rows(`SELECT movie_id, series_id, episode_id, event_type, source_title, quality_json, download_id, data_json FROM history ORDER BY id`)
-	rec["client"] = map[string]any{"added": addedTitles(w.client.snapshotAdded()), "removed": w.client.snapshotRemoved(), "marked": w.client.snapshotMarked()}
+	rec["client"] = map[string]any{"added": addedTitles(w.client.snapshotAdded()), "removed": w.client.snapshotRemovals(), "marked": w.client.snapshotMarked()}
 	rec["notifications"] = w.notes.take()
 	rec["events"] = w.takeEvents()
 	rec["searches"] = w.indexer.take()
@@ -497,7 +523,9 @@ func (w *goldenWorld) golden(name string) {
 		w.t.Fatal(err)
 	}
 	got := raw
-	for _, base := range []string{w.base, mustEvalSymlinks(w.t, w.base)} {
+	// The resolved root goes first: on macOS the raw /var/... root is a
+	// suffix of the resolved /private/var/... one and would leave /private.
+	for _, base := range []string{mustEvalSymlinks(w.t, w.base), w.base} {
 		got = bytes.ReplaceAll(got, []byte(base), []byte("$BASE"))
 	}
 	got = append(got, '\n')
@@ -750,6 +778,41 @@ func TestLifecycleGoldens(t *testing.T) {
 				sc.run(w)
 				w.golden(sc.name)
 			})
+		}
+	}
+}
+
+// TestLifecycleGoldenFilesMatchScenarios fails when a scenario loses its
+// golden file or a golden file loses its scenario, so dropping an entry
+// from goldenScenarios cannot silently stop checking a lifecycle.
+func TestLifecycleGoldenFilesMatchScenarios(t *testing.T) {
+	var want []string
+	for _, sc := range goldenScenarios {
+		want = append(want, sc.name+".json")
+	}
+	slices.Sort(want)
+	if dup := len(want) - len(slices.Compact(slices.Clone(want))); dup > 0 {
+		t.Fatalf("goldenScenarios has %d duplicate names: %v", dup, want)
+	}
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		dir := filepath.Join("testdata", "lifecycle", m.name)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		for _, name := range got {
+			if !slices.Contains(want, name) {
+				t.Errorf("%s/%s has no scenario in goldenScenarios", dir, name)
+			}
+		}
+		for _, name := range want {
+			if !slices.Contains(got, name) {
+				t.Errorf("scenario %s has no golden file in %s (regenerate with -update-lifecycle)", name, dir)
+			}
 		}
 	}
 }
