@@ -347,11 +347,9 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 	// tvJob records an episode download job authorised for removal on its
 	// import: its plan, the videos it placed (source to library path) and
 	// the ones it recorded by receipt (source to episode file).
-	tvJob := func(downloadID string, plan map[string][]int64, placed map[string]string, receipts map[string]int64) {
-		var targets []int64
-		for _, eps := range plan {
-			targets = append(targets, eps...)
-		}
+	// tvJobFor is tvJob for a grab that targets only some of the planned
+	// videos' episodes.
+	tvJobFor := func(downloadID string, targets []int64, plan map[string][]int64, placed map[string]string, receipts map[string]int64) {
 		byReceipt := make(map[string]any, len(receipts))
 		for src, fileID := range receipts {
 			byReceipt[src] = map[string]any{"episodeFileId": fileID, "episodeIds": plan[src]}
@@ -367,8 +365,19 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 				VALUES (?, 1, ?, 'series', ?, 'place', ?, ?, 'applied', '')`, "g-"+downloadID, id, l.series, src, dst)
 		}
 	}
+	tvJob := func(downloadID string, plan map[string][]int64, placed map[string]string, receipts map[string]int64) {
+		var targets []int64
+		for _, eps := range plan {
+			targets = append(targets, eps...)
+		}
+		tvJobFor(downloadID, targets, plan, placed, receipts)
+	}
 	_, packEps, packPath := episode("Andor/Season 01/E01.mkv", "episode", 1)
 	tvJob("PACK", map[string][]int64{"/dl/pack/e1.mkv": packEps}, map[string]string{"/dl/pack/e1.mkv": packPath}, nil)
+	// A grab of E01 whose download also held a matched video the import
+	// never took: removing the download deleted it.
+	tvJobFor("EXTRA", packEps, map[string][]int64{"/dl/extra/e1.mkv": packEps, "/dl/extra/e9.mkv": {99}},
+		map[string]string{"/dl/extra/e1.mkv": packPath}, nil)
 	goneFile, goneEps, _ := episode("Andor/Season 01/E02.mkv", "episode two", 2)
 	if err := os.Remove(filepath.Join(l.root, "Andor/Season 01/E02.mkv")); err != nil {
 		t.Fatal(err)
@@ -396,6 +405,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "MOVIE", Generation: genTime.Add(time.Hour).Format(time.RFC3339Nano)},
 		invariants.ClientRemoval{ClientID: 8, DownloadID: "MOVIE", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "PACK", Generation: gen},
+		invariants.ClientRemoval{ClientID: 7, DownloadID: "EXTRA", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "GONE", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "PARTIAL", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "CLEANING", Generation: gen},
@@ -409,6 +419,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "FAILED", Generation: gen},
 	),
 		"I3 client 7 download CLEANING",
+		"I3 client 7 download EXTRA",
 		"I3 client 7 download FORGED",
 		"I3 client 7 download GONE",
 		"I3 client 7 download HALF",

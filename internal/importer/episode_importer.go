@@ -169,8 +169,14 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		if err != nil {
 			return nil, err
 		}
-		for id := range prior.importedEpisodes() {
-			importedEpisodeIDs[id] = struct{}{}
+		standing, err := prior.standingImports(ctx, imp.store.ReadQueries())
+		if err != nil {
+			return nil, err
+		}
+		for _, imported := range standing {
+			for _, id := range imported.episodes {
+				importedEpisodeIDs[id] = struct{}{}
+			}
 		}
 	}
 

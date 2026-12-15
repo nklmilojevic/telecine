@@ -111,6 +111,8 @@ var (
 	severance1080   = episodeRelease("SEV1080", "Severance.S01.1080p.WEB-DL.x264-GRP", -time.Hour, 1)
 	severanceReused = episodeRelease("SEV1080", "Severance.S01.1080p.BluRay.x264-NEW", -30*time.Minute, 1)
 	andorPack       = episodeRelease("ANDORPACK", "Andor.S01.1080p.WEB-DL.x264-PACK", -time.Hour, 1, 2, 3)
+	// severanceExtra holds E02 beside the E01 its grab is for.
+	severanceExtra = episodeRelease("SEVEXTRA", "Severance.S01.1080p.WEB-DL.x264-EXTRA", -time.Hour, 1, 2)
 )
 
 func addArrival(ctx context.Context, w *World) (sqlc.Movie, error) {
@@ -1260,6 +1262,39 @@ func scenarios() []Scenario {
 			},
 			Verify:  all(importedEpisodes(andorPack, "S01E01", "S01E02"), keptInClient(andorPack)),
 			Keepers: andorPack.keepers(),
+		},
+		{
+			// A grab of E01 whose download also holds a matched E02: E01's
+			// commit does not complete the job, and the download is removed
+			// only once E02 is imported too. At every abort point between,
+			// E02 is in the library or still in the download.
+			Name: "tv/extra-episode-kept", Resume: true,
+			Seed: func(ctx context.Context, w *World) error {
+				series, err := addSeries(ctx, w, "Severance", 371980, 2)
+				if err != nil {
+					return err
+				}
+				eps, err := w.Store.ReadQueries().ListEpisodesBySeries(ctx, series.ID)
+				if err != nil {
+					return err
+				}
+				var e01 int64
+				for _, ep := range eps {
+					if ep.EpisodeNumber == 1 {
+						e01 = ep.ID
+					}
+				}
+				if err := w.RecordTVGrab(ctx, w.Now.Add(-2*time.Hour), series.ID, severanceExtra.id, severanceExtra.title, e01); err != nil {
+					return err
+				}
+				return severanceExtra.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+				_, err := svc.RefreshMonitoredDownloads(ctx)
+				return err
+			},
+			Verify:  importedEpisodes(severanceExtra, "S01E01", "S01E02"),
+			Keepers: severanceExtra.keepers(),
 		},
 		{
 			// After a restart, the TV queue is what it was before it, without

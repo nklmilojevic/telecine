@@ -129,37 +129,131 @@ func (e episodeJob) committed() map[string][]int64 {
 	return out
 }
 
-// importedEpisodes are the episodes the job's import took: committed, or
-// already at their destination.
-func (e episodeJob) importedEpisodes() map[int64]struct{} {
-	ids := make(map[int64]struct{})
-	for _, eps := range e.committed() {
-		for _, id := range eps {
-			ids[id] = struct{}{}
-		}
-	}
-	for src := range e.plan.Present {
-		for _, id := range e.plan.Videos[filepath.Clean(src)] {
-			ids[id] = struct{}{}
-		}
-	}
-	return ids
+// standingImport is a video the job's import took whose library file still
+// stands.
+type standingImport struct {
+	episodes []int64
+	fileID   int64
+	dest     string
 }
 
-// missing are the targeted episodes the import has not taken, all of them
-// when nothing was planned.
-func (e episodeJob) missing() []int64 {
-	if e.plan.SourceRoot == "" || len(e.plan.EpisodeIDs) == 0 {
-		return []int64{0}
+// standingImports are the sources the job's import took, by a placement, a
+// receipt, or as already at their destination, whose library file still
+// stands: catalogued, on disk, and linked to every episode recorded for it.
+// A file deleted since no longer counts, so a retry imports its source
+// again and the job does not complete without it. A source placed again
+// counts by its latest placement.
+func (e episodeJob) standingImports(ctx context.Context, q *sqlc.Queries) (map[string]standingImport, error) {
+	out := make(map[string]standingImport)
+	if !e.job.SeriesID.Valid {
+		return out, nil
 	}
-	imported := e.importedEpisodes()
-	var out []int64
-	for _, id := range e.plan.EpisodeIDs {
-		if _, ok := imported[id]; !ok {
-			out = append(out, id)
+	seriesID := e.job.SeriesID.Int64
+	series, err := q.GetSeries(ctx, seriesID)
+	if err != nil {
+		return nil, fmt.Errorf("read series %d: %w", seriesID, err)
+	}
+	files, err := q.ListEpisodeFilesBySeries(ctx, seriesID)
+	if err != nil {
+		return nil, fmt.Errorf("list episode files: %w", err)
+	}
+	episodes, err := q.ListEpisodesBySeries(ctx, seriesID)
+	if err != nil {
+		return nil, fmt.Errorf("list episodes: %w", err)
+	}
+	linkedTo := make(map[int64]int64, len(episodes))
+	for _, ep := range episodes {
+		if ep.EpisodeFileID.Valid {
+			linkedTo[ep.ID] = ep.EpisodeFileID.Int64
 		}
 	}
-	return out
+	pathOf := make(map[int64]string, len(files))
+	idAt := make(map[string]int64, len(files))
+	for _, f := range files {
+		if path, err := storedRowPathChecked(f.Path, f.RelativePath, series.Path); err == nil {
+			pathOf[f.ID], idAt[path] = path, f.ID
+		}
+	}
+	stands := func(fileID int64, ids []int64) (string, bool) {
+		path, ok := pathOf[fileID]
+		if !ok || len(ids) == 0 {
+			return "", false
+		}
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			return "", false
+		}
+		for _, id := range ids {
+			if linkedTo[id] != fileID {
+				return "", false
+			}
+		}
+		return path, true
+	}
+	for src, r := range e.plan.Receipts {
+		if path, ok := stands(r.EpisodeFileID, r.EpisodeIDs); ok && path == filepath.Clean(r.Destination) {
+			out[filepath.Clean(src)] = standingImport{episodes: r.EpisodeIDs, fileID: r.EpisodeFileID, dest: path}
+		}
+	}
+	for src, fileID := range e.plan.Present {
+		ids := e.plan.Videos[filepath.Clean(src)]
+		if path, ok := stands(fileID, ids); ok {
+			out[filepath.Clean(src)] = standingImport{episodes: ids, fileID: fileID, dest: path}
+		}
+	}
+	for _, p := range e.places {
+		src := filepath.Clean(p.Src)
+		ids, ok := e.plan.Videos[src]
+		if !ok {
+			continue
+		}
+		fileID := idAt[filepath.Clean(p.Dst)]
+		if path, ok := stands(fileID, ids); ok {
+			out[src] = standingImport{episodes: ids, fileID: fileID, dest: path}
+		} else {
+			delete(out, src)
+		}
+	}
+	return out, nil
+}
+
+// outstanding is what keeps the job from being imported: the targeted
+// episodes no standing import holds (all of them, as 0, when nothing was
+// planned), and the planned videos still in the download that the import
+// neither took nor recorded as matching no episode. A planned video no
+// longer in the download holds nothing to lose.
+func (e episodeJob) outstanding(ctx context.Context, q *sqlc.Queries) ([]int64, []string, error) {
+	if e.plan.SourceRoot == "" || len(e.plan.EpisodeIDs) == 0 {
+		return []int64{0}, nil, nil
+	}
+	standing, err := e.standingImports(ctx, q)
+	if err != nil {
+		return nil, nil, err
+	}
+	imported := make(map[int64]struct{})
+	for _, s := range standing {
+		for _, id := range s.episodes {
+			imported[id] = struct{}{}
+		}
+	}
+	var episodes []int64
+	for _, id := range e.plan.EpisodeIDs {
+		if _, ok := imported[id]; !ok {
+			episodes = append(episodes, id)
+		}
+	}
+	var sources []string
+	for _, src := range slices.Sorted(maps.Keys(e.plan.Videos)) {
+		if _, ok := standing[src]; ok || slices.Contains(e.plan.Unmatched, src) {
+			continue
+		}
+		if _, err := os.Lstat(src); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, nil, err
+		}
+		sources = append(sources, src)
+	}
+	return episodes, sources, nil
 }
 
 // recordEpisodePlan freezes the job's import plan on its first attempt. A
@@ -208,8 +302,11 @@ func (imp *Importer) recordEpisodePlan(ctx context.Context, jobID int64, plan ep
 				}
 			}
 			// A subtitle a retry cannot install keeps the download as one
-			// the first attempt could not install does.
+			// the first attempt could not install does, and so does a video
+			// it no longer matches to any episode: both are recorded before
+			// anything of the retry commits.
 			next.Unplaced = slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(next.Unplaced), plan.Unplaced...))))
+			next.Unmatched = slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(next.Unmatched), plan.Unmatched...))))
 		}
 		return writeEpisodePlan(ctx, q, cur, next, now)
 	})
@@ -294,15 +391,21 @@ func recordReceipt(ctx context.Context, q *sqlc.Queries, jobID int64, src string
 }
 
 // importedWhenComplete moves the job to imported, inside the commit of one
-// of its groups, once every episode its plan targets is imported. A job that
-// is not importing is left as it is.
+// of its groups, once nothing is outstanding: every episode its plan
+// targets is imported, and so is every planned video still in the
+// download, unless it matches no episode now. A job that is not importing
+// is left as it is.
 func importedWhenComplete(ctx context.Context, q *sqlc.Queries, jobID int64, now time.Time) error {
 	e, err := loadEpisodeJob(ctx, q, jobID)
 	if err != nil {
 		return err
 	}
-	if domain.DownloadJobState(e.job.State) != domain.DownloadJobImporting || len(e.missing()) > 0 {
+	if domain.DownloadJobState(e.job.State) != domain.DownloadJobImporting {
 		return nil
+	}
+	episodes, sources, err := e.outstanding(ctx, q)
+	if err != nil || len(episodes) > 0 || len(sources) > 0 {
+		return err
 	}
 	_, err = jobs.Transition(ctx, q, jobID, domain.DownloadJobImportCommitted, "", now)
 	return err
@@ -318,6 +421,7 @@ var ErrEpisodesNotImported = errors.New("the download did not import every episo
 // ErrEpisodesNotImported names the episodes it has not taken.
 func (imp *Importer) FinishEpisodeJob(ctx context.Context, jobID int64) error {
 	var missing []int64
+	var sources []string
 	err := imp.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
 		e, err := loadEpisodeJob(ctx, q, jobID)
 		if err != nil {
@@ -330,8 +434,8 @@ func (imp *Importer) FinishEpisodeJob(ctx context.Context, jobID int64) error {
 		default:
 			return fmt.Errorf("download job %d is %s, not importing", jobID, e.job.State)
 		}
-		if missing = e.missing(); len(missing) > 0 {
-			return nil
+		if missing, sources, err = e.outstanding(ctx, q); err != nil || len(missing) > 0 || len(sources) > 0 {
+			return err
 		}
 		_, err = jobs.Transition(ctx, q, jobID, domain.DownloadJobImportCommitted, "", imp.cfg.Clock().UTC())
 		return err
@@ -344,6 +448,9 @@ func (imp *Importer) FinishEpisodeJob(ctx context.Context, jobID int64) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("%w: episodes %v", ErrEpisodesNotImported, missing)
+	}
+	if len(sources) > 0 {
+		return fmt.Errorf("%w: %q is planned and still in the download", ErrEpisodesNotImported, sources)
 	}
 	return nil
 }
@@ -417,6 +524,7 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	proofs := make(videoProofs)
 	var installed []string
 	imported := make(map[int64]struct{}, len(plan.EpisodeIDs))
+	proven := make(map[string]bool)
 	verify := func(src string, binding *episodeVideoBinding) error {
 		if err := proofs.verify(ctx, imp.store, r.SeriesDir, binding); err != nil {
 			if errors.Is(err, errVideoUnbound) {
@@ -429,9 +537,20 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		for _, id := range binding.EpisodeIDs {
 			imported[id] = struct{}{}
 		}
+		proven[filepath.Clean(src)] = true
 		return nil
 	}
-	for src, receipt := range plan.Receipts {
+	// A source placed again, after the file of its earlier placement went,
+	// is proven by its latest placement.
+	latest := make(map[string]fsjournal.JobPlace, len(e.places))
+	for _, p := range e.places {
+		latest[filepath.Clean(p.Src)] = p
+	}
+	for _, src := range slices.Sorted(maps.Keys(plan.Receipts)) {
+		receipt := plan.Receipts[src]
+		if _, placed := latest[filepath.Clean(src)]; placed {
+			continue
+		}
 		if err := verify(src, &episodeVideoBinding{
 			SeriesID: r.SeriesID, FileID: receipt.EpisodeFileID, EpisodeIDs: receipt.EpisodeIDs,
 			Destination: receipt.Destination, Identity: receipt.Identity,
@@ -443,8 +562,9 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	if err != nil {
 		return fmt.Errorf("list episode files: %w", err)
 	}
-	for _, p := range e.places {
-		episodes, ok := plan.Videos[filepath.Clean(p.Src)]
+	for _, src := range slices.Sorted(maps.Keys(latest)) {
+		p := latest[src]
+		episodes, ok := plan.Videos[src]
 		if !ok {
 			continue
 		}
@@ -516,6 +636,10 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	if err != nil {
 		return err
 	}
+	standing, err := e.standingImports(ctx, q)
+	if err != nil {
+		return err
+	}
 	for path, info := range current {
 		// Recorded videos may be gone after a move; any other video, or
 		// different bytes at a recorded path, is not what the import saw.
@@ -529,6 +653,20 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		}
 		if !same {
 			return fmt.Errorf("%w: %q changed after the import", ErrEpisodeDownloadUnproven, path)
+		}
+		// Unchanged bytes are not an import: a video the plan meant to
+		// import that is still here needs its library copy proven, by its
+		// placement or receipt or, already in place, as the same file as a
+		// catalogued, linked episode file.
+		if _, planned := plan.Videos[path]; !planned || proven[path] {
+			continue
+		}
+		s, ok := standing[path]
+		if _, present := plan.Present[path]; !ok || !present {
+			return fmt.Errorf("%w: %q was planned and has no import in the library", ErrEpisodeDownloadUnproven, path)
+		}
+		if same, err := SameFile(path, s.dest); err != nil || !same {
+			return fmt.Errorf("%w: %q is no longer the file catalogued at %q", ErrEpisodeDownloadUnproven, path, s.dest)
 		}
 	}
 	return nil

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -108,7 +109,9 @@ FROM download_jobs WHERE client_id = ? AND download_id = ? AND state = 'removal_
 
 // episodeJobFullyImported: every episode the job's plan targets has a video
 // the job placed (or an import recorded before jobs) whose episode file is
-// catalogued, on disk and linked to every episode the plan names for it.
+// catalogued, on disk and linked to every episode the plan names for it,
+// and so does every video the plan meant to import, unless it matched no
+// episode: a removal deletes those videos too.
 func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJSON string) (bool, error) {
 	var plan struct {
 		EpisodeIDs []int64            `json:"episodeIds"`
@@ -117,6 +120,8 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 			EpisodeFileID int64   `json:"episodeFileId"`
 			EpisodeIDs    []int64 `json:"episodeIds"`
 		} `json:"receipts"`
+		Present   map[string]int64 `json:"present"`
+		Unmatched []string         `json:"unmatched"`
 	}
 	if err := json.Unmarshal([]byte(planJSON), &plan); err != nil {
 		return false, nil //nolint:nilerr // an undecodable plan is not proof, not a checker failure
@@ -135,12 +140,16 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 		}
 	}
 	type video struct {
+		src      string
 		fileID   int64
 		episodes []int64
 	}
 	var videos []video
-	for _, r := range plan.Receipts {
-		videos = append(videos, video{r.EpisodeFileID, r.EpisodeIDs})
+	for src, r := range plan.Receipts {
+		videos = append(videos, video{filepath.Clean(src), r.EpisodeFileID, r.EpisodeIDs})
+	}
+	for src, fileID := range plan.Present {
+		videos = append(videos, video{filepath.Clean(src), fileID, plan.Videos[filepath.Clean(src)]})
 	}
 	rows, err := db.QueryContext(ctx, `SELECT src, dst FROM file_ops WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')`, jobID)
 	if err != nil {
@@ -153,7 +162,7 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 			return false, err
 		}
 		if eps, ok := plan.Videos[filepath.Clean(src)]; ok {
-			videos = append(videos, video{fileAt[filepath.Clean(dst)], eps})
+			videos = append(videos, video{filepath.Clean(src), fileAt[filepath.Clean(dst)], eps})
 		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
@@ -164,6 +173,7 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 		live[id] = true
 	}
 	covered := make(map[int64]bool)
+	stands := make(map[string]bool)
 	for _, v := range videos {
 		if !live[v.fileID] || len(v.episodes) == 0 {
 			continue
@@ -178,6 +188,7 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 			}
 		}
 		if linked {
+			stands[v.src] = true
 			for _, id := range v.episodes {
 				covered[id] = true
 			}
@@ -185,6 +196,11 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 	}
 	for _, id := range plan.EpisodeIDs {
 		if !covered[id] {
+			return false, nil
+		}
+	}
+	for src := range plan.Videos {
+		if !stands[filepath.Clean(src)] && !slices.Contains(plan.Unmatched, filepath.Clean(src)) {
 			return false, nil
 		}
 	}
