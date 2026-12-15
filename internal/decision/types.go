@@ -143,6 +143,9 @@ const (
 	UpgradeRejectCustomFormatCutoff
 	UpgradeRejectMinCustomFormatScore
 	UpgradeRejectUpgradesNotAllowed
+	// UpgradeRejectUnknownQuality: the candidate's quality could not be
+	// identified, so nothing shows it is an upgrade.
+	UpgradeRejectUnknownQuality
 )
 
 func (r UpgradeRejectReason) String() string {
@@ -163,6 +166,8 @@ func (r UpgradeRejectReason) String() string {
 		return "custom format score below minimum upgrade threshold"
 	case UpgradeRejectUpgradesNotAllowed:
 		return "upgrades are not allowed by quality profile"
+	case UpgradeRejectUnknownQuality:
+		return "quality of the download is unknown"
 	default:
 		return "not an upgrade"
 	}
