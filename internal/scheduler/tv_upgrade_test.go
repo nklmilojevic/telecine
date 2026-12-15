@@ -189,13 +189,13 @@ func TestTVExternalUpgradeEvaluatesActualEpisodeFilesAndRejectsMultiEpisodePackE
 		t.Fatalf("seed ep1Existing: %v", err)
 	}
 
-	// Case 1 (#17): Client title advertises 1080p BluRay (an upgrade over WEBDL-1080p),
+	// Case 1: Client title advertises 1080p BluRay (an upgrade over WEBDL-1080p),
 	// while the actual filename inside is 720p WEB-DL (a downgrade).
 	misleadingDir := filepath.Join(dlDir, "Severance.S01E01.1080p.BluRay.x264-FAKE")
 	actualLowFile := filepath.Join(misleadingDir, "Severance.S01E01.720p.WEB-DL.x264-ACTUAL.mkv")
 	seedFakeVideoFile(t, actualLowFile, "actual-720p", now.Add(-2*time.Minute))
 
-	// Case 2 (#19): Double episode S01E01E02 (not FullSeason) in 720p WEB-DL while E02 is missing.
+	// Case 2: Double episode S01E01E02 (not FullSeason) in 720p WEB-DL while E02 is missing.
 	doubleEpFile := filepath.Join(dlDir, "Severance.S01E01E02.720p.WEB-DL.x264-DBL.mkv")
 	seedFakeVideoFile(t, doubleEpFile, "double-720p", now.Add(-2*time.Minute))
 

@@ -1118,7 +1118,7 @@ func TestScanBindingRejectsReplacedOrTraversingTargetsAndKeepsExactPathsAndInteg
 		return "", nil
 	})
 
-	// #4: 64-bit integer precision preserved in rewriteScanBodyPath
+	// 64-bit integer precision preserved in rewriteScanBodyPath
 	rawBody := `{"path":"/old","largeId":9007199254740993,"Path":"/dup"}`
 	rewritten, err := rewriteScanBodyPath(rawBody, "/canonical/path ")
 	if err != nil {
@@ -1140,7 +1140,7 @@ func TestScanBindingRejectsReplacedOrTraversingTargetsAndKeepsExactPathsAndInteg
 		t.Fatalf("expected duplicate case-variant Path key removed, got %s", rewritten)
 	}
 
-	// #5: '..' segments rejected before binding (both / and \)
+	// '..' segments rejected before binding (both / and \)
 	for _, bad := range []string{
 		filepath.Join(tmp, "dl") + "/../outside",
 		filepath.Join(tmp, "dl") + `\..\outside`,
@@ -1150,7 +1150,7 @@ func TestScanBindingRejectsReplacedOrTraversingTargetsAndKeepsExactPathsAndInteg
 		}
 	}
 
-	// #3: Trailing-space pathname preserved end-to-end through Enqueue -> bindScanCommandForExecution
+	// Trailing-space pathname preserved end-to-end through Enqueue -> bindScanCommandForExecution
 	spaceDir := filepath.Join(tmp, "release-dir ")
 	if err := os.MkdirAll(spaceDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -1181,7 +1181,7 @@ func TestScanBindingRejectsReplacedOrTraversingTargetsAndKeepsExactPathsAndInteg
 		t.Fatalf("bound path = %q, want exact trailing-space path %q", body.Path, realSpaceDir)
 	}
 
-	// #2: Replacing the bound directory with a different directory (new inode) at the same path
+	// Replacing the bound directory with a different directory (new inode) at the same path
 	// must fail execution-time identity verification.
 	targetDir := filepath.Join(tmp, "swap-target")
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {

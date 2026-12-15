@@ -97,7 +97,7 @@ func TestTVSidecarRetryAcrossRestartSkipsSampleAndInstallsUnnumberedSubtitle(t *
 		return svc
 	}
 
-	// Attempt 1: video commits, unnumbered english.srt fails due to directory blocker.
+	// Attempt 1: the directory at the subtitle destination blocks the episode import.
 	poll1, err := newSvc().RefreshMonitoredDownloads(ctx)
 	if err != nil {
 		t.Fatalf("poll1: %v", err)

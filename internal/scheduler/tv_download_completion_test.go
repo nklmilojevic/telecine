@@ -140,11 +140,10 @@ func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t
 	}
 }
 
-// When the final episode commits (writing HistoryEventImported) but its subtitle sidecar
-// transfer fails, neither live refresh nor full poll (including after a restart) may declare
-// the download imported or call RemoveItem(..., true). Once the obstacle is cleared, retry
-// transfers the unfinished sidecar, marks the download Imported, and removes the client
-// item.
+// A failed subtitle transfer prevents the episode from committing and keeps the
+// download blocked and on the client during live refresh and after a restart.
+// Clearing the obstacle lets a full poll install the subtitle, complete the
+// import, and remove the client item.
 func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -573,10 +572,9 @@ func TestTVPartialSeasonPackEmitsImportEffectsOncePerCommittedEpisodeAcrossRetry
 	}
 }
 
-// In a move-mode multi-episode pack, if E01's video moves and commits before E01's sidecar fails
-// while E02's video remains in the download, attempt 2 scans only E02 (so every file in impRes is
-// newly imported and hasAlreadyImportedEpisodeFiles is false). The scheduler must STILL reconcile
-// E01's durable pending sidecar before persisting completion and removing client data.
+// A blocked subtitle in a move-mode season pack leaves both source videos
+// in place and prevents client removal. After the blocker is cleared, a fresh
+// service imports both episodes and subtitles and removes the client item.
 func TestTVMovePackRetryInstallsEveryEpisodeWithItsSubtitle(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -722,7 +720,7 @@ func TestTVMovePackRetryInstallsEveryEpisodeWithItsSubtitle(t *testing.T) {
 // Two NZBGet clients colliding on the same numeric DownloadID ("42") for different episodes of
 // the same series must NOT let client 1's import short-circuit or delete client 2's download
 // without importing client 2's episode.
-func TestTVSameDownloadIDOnTwoClientsImportsEachEpisodeBeforeRemoval(t *testing.T) {
+func TestTVSameDownloadIDOnTwoClientsDoesNotSkipSecondEpisodeImport(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot := filepath.Join(tmp, "tv")

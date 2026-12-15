@@ -105,7 +105,7 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 		}
 	}
 
-	// #17: Video moves on same FS (0 video copy bytes), but large sidecar copies (5 MiB).
+	// Video moves on same FS (0 video copy bytes), but large sidecar copies (5 MiB).
 	vidSrc := filepath.Join(dlDir, "Severance.S01E01.mkv")
 	subSrc := filepath.Join(dlDir, "Severance.S01E01.en.srt")
 	if err := os.WriteFile(vidSrc, make([]byte, 1024), 0o644); err != nil {
@@ -154,7 +154,7 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 		t.Fatalf("reserve outside the byte range should refuse import: %v", err)
 	}
 
-	// #18: Separate bind mounts for Season 01 & Season 02 share one backing disk capacity pool.
+	// Separate bind mounts for Season 01 & Season 02 share one backing disk capacity pool.
 	// sameFilesystemProvider returns false (distinct mounts -> copy required), while
 	// sameCapacityProvider returns true (same backing device -> bytes must be aggregated!).
 	vid1 := filepath.Join(dlDir, "ep1.mkv")

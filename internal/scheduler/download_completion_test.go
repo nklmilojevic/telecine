@@ -487,7 +487,7 @@ func TestTVDownloadImportedWithoutProofIsNotReimportedOnLaterPolls(t *testing.T)
 
 // Two movie download clients colliding on the same numeric DownloadID ("77") must NOT let
 // client 1's completion short-circuit or delete client 2's download without importing client 2's movie.
-func TestMovieSameDownloadIDOnTwoClientsImportsEachMovieBeforeRemoval(t *testing.T) {
+func TestMovieSameDownloadIDOnTwoClientsDoesNotSkipSecondImport(t *testing.T) {
 	ctx := context.Background()
 	// Each client times its completed job, the job's generation.
 	completedAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)

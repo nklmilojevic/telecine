@@ -138,9 +138,7 @@ func TestDownloadedMoviesScanForwardsImportMode(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("expected 1 movie_file imported, got %d (err=%v)", len(files), err)
 	}
-	// Findings 14 & 15 (TestAbortCommandImmediatelyAfterClaimRaceFree and
-	// TestCommandRunnerExecutesQueuedCommandsConcurrently) live in commands_internal_test.go
-	// with deterministic worker/claim synchronization barriers.
+	// The scan honoured ImportMode=move: the source is gone and one movie file is catalogued.
 }
 
 // Conflicting import modes for the same active DownloadedMoviesScan return ErrCommandConflict.
