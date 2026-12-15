@@ -389,17 +389,9 @@ func (s *Service) vanishJobs(ctx context.Context, clientID int64, seen map[int64
 
 // moviePoll is what the full poll of one client needs for its movie items.
 type moviePoll struct {
-	client      download.Client
-	cfg         domain.DownloadClientConfig
-	clientHost  string
-	allowedDirs []string
-	settings    loadedSettings
-	imp         *importer.Importer
-	movieByID   map[int64]domain.Movie
-	movieFiles  map[int64]domain.MovieFile
-	res         *DownloadPollResult
-	failed      func(movieID int64)
-	adapter     *movieAdapter
+	clientPoll
+	failed  func(movieID int64)
+	adapter *movieAdapter
 }
 
 // pollMovieJob does what the full poll does with a tracked movie item:
@@ -439,11 +431,11 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 	}
 	switch state {
 	case domain.DownloadJobCompleted, domain.DownloadJobImportBlocked, domain.DownloadJobImporting:
-		if !p.settings.mediaManagement.EnableCompletedDownloadHandling {
+		if !p.adapter.completedHandling() {
 			return nil
 		}
 		var err error
-		if job, err = s.importMovieJob(ctx, p, job, item, now); err != nil {
+		if job, err = s.importJob(ctx, &p.clientPoll, p.adapter, job, item, now); err != nil {
 			return err
 		}
 		if domain.DownloadJobState(job.State) != domain.DownloadJobImported {
@@ -451,115 +443,97 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 		}
 		fallthrough
 	case domain.DownloadJobImported, domain.DownloadJobRemovalAuthorised:
-		return s.finishImportedMovie(ctx, p, job, item, now)
+		return s.finishImported(ctx, &p.clientPoll, p.adapter, job, item, now)
 	}
 	return nil
 }
 
-// importMovieJob imports a completed movie download. The importer commits
-// the job imported with the movie's new catalog row.
-func (s *Service) importMovieJob(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
+func (a *movieAdapter) completedHandling() bool {
+	return a.settings.mediaManagement.EnableCompletedDownloadHandling
+}
+
+// importable blocks a job with no movie, or whose movie is gone.
+func (a *movieAdapter) importable(_ context.Context, job sqlc.DownloadJob, item download.DownloadItem) (string, string) {
 	if !job.MovieID.Valid {
-		p.res.Blocked++
-		return s.blockJob(ctx, job, "Unknown movie", fmt.Sprintf("Could not match %q to any movie in library", item.Title), now)
+		return "Unknown movie", fmt.Sprintf("Could not match %q to any movie in library", item.Title)
 	}
-	movie, exists := p.movieByID[job.MovieID.Int64]
-	if !exists {
-		p.res.Blocked++
-		return s.blockJob(ctx, job, "Movie missing", fmt.Sprintf("Movie ID %d no longer exists", job.MovieID.Int64), now)
+	if _, exists := a.movieByID[job.MovieID.Int64]; !exists {
+		return "Movie missing", fmt.Sprintf("Movie ID %d no longer exists", job.MovieID.Int64)
 	}
-	if domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
-		// An import this process did not finish: the journal recovered
-		// it. It starts again.
-		next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportFailed, "", now)
-		if err != nil {
-			return job, err
-		}
-		job = next
-	}
-	sourceTitle := item.Title
-	if g := grabInfoOf(job); strings.TrimSpace(g.Title) != "" {
-		sourceTitle = g.Title
-	}
-	existingFile, hadExistingFile := p.movieFiles[movie.ID]
+	return "", ""
+}
+
+// importDownload imports a completed movie download. The importer commits
+// the job imported with the movie's new catalog row.
+func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, importOutcome, error) {
+	movie := a.movieByID[job.MovieID.Int64]
+	sourceTitle := releaseTitle(job, item)
+	existingFile, hadExistingFile := a.movieFiles[movie.ID]
 	// A download Telecine did not grab (an old torrent still seeding, say)
 	// replaces a movie's file only as an upgrade. The importer asks once it
 	// knows the download is not already imported and which video it holds.
 	var checkReplacement func(context.Context, domain.MovieFile) error
 	if hadExistingFile && job.Origin != string(domain.DownloadJobOriginGrab) {
 		checkReplacement = func(ctx context.Context, candidate domain.MovieFile) error {
-			return s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), p.settings.mediaManagement)
+			return a.s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), a.settings.mediaManagement)
 		}
 	}
-	started, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportStarted, download.Generation(p.cfg.Kind, item), now)
-	if err != nil {
-		return job, err
-	}
-	job = started
 	td := trackedFromJob(job, liveProgress{}, false)
-	impRes, impErr := p.imp.ImportDownload(ctx, importer.ImportRequest{
+	impRes, impErr := a.imp.ImportDownload(ctx, importer.ImportRequest{
 		DownloadID: item.DownloadID, DownloadClientID: p.cfg.ID, Host: p.clientHost, Title: sourceTitle,
 		SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: movie.ID, Protocol: item.Protocol,
 		CanMoveFiles: item.CanMoveFiles, Indexer: job.Indexer, TrackedDownload: &td, JobID: job.ID,
 		CheckReplacement: checkReplacement,
 	})
-	if job, err = s.store.ReadQueries().GetDownloadJob(ctx, job.ID); err != nil {
-		return job, err
+	job, err := a.s.store.ReadQueries().GetDownloadJob(ctx, job.ID)
+	if err != nil {
+		return job, importOutcome{}, err
 	}
 	// The importer found the download already in the library: a committed
 	// placement of this content, by an earlier job or before jobs existed.
 	if impErr == nil && impRes != nil && impRes.AlreadyImported && domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
 		if impRes.MovieFile.ID <= 0 || impRes.MovieFile.MovieID != movie.ID || !impRes.Transfer.AlreadyPresent {
 			impErr = errors.New("no committed import proven for this movie download")
-		} else if job, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportCommitted, "", now); err != nil {
-			return job, err
+		} else if job, err = jobs.TransitionDurable(ctx, a.s.store, job.ID, domain.DownloadJobImportCommitted, "", now); err != nil {
+			return job, importOutcome{}, err
 		}
 	}
 	if impRes != nil && impRes.MovieFile.ID > 0 && !impRes.AlreadyImported {
-		s.announceMovieImport(ctx, p, movie, impRes.MovieFile, hadExistingFile, item, now)
-	}
-	var kept []domain.TrackedDownloadStatusMessage
-	if impRes != nil && impRes.TrackedDownload != nil {
-		kept = impRes.TrackedDownload.StatusMessages
+		a.announceImport(ctx, p.cfg, movie, impRes.MovieFile, hadExistingFile, item, now)
 	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
-		if impErr != nil {
-			// The import committed; its cleanup did not finish. Finishing
-			// the job retries it and counts the download blocked until it
-			// is done; until then nothing proves the download may go.
-			return s.setJobMessages(ctx, job, message(importCleanupUnfinished, impErr.Error()), now)
+		out := importOutcome{committedErr: impErr}
+		if impRes != nil && impRes.TrackedDownload != nil {
+			out.kept = impRes.TrackedDownload.StatusMessages
 		}
-		p.res.Imported++
-		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
-		return s.setJobMessages(ctx, job, kept, now)
+		return job, out, nil
 	}
 	if impErr == nil {
 		impErr = errors.New("no committed import proven for this movie download")
 	}
-	p.res.Blocked++
 	var refused replacementRefused
 	if errors.As(impErr, &refused) {
-		return s.blockJob(ctx, job, refused.title, refused.msg, now)
+		return job, importOutcome{err: impErr, title: refused.title}, nil
 	}
-	return s.blockJob(ctx, job, "Import failed", impErr.Error(), now)
+	return job, importOutcome{err: impErr, title: "Import failed"}, nil
 }
 
-func (s *Service) announceMovieImport(ctx context.Context, p moviePoll, movie domain.Movie, mf domain.MovieFile, upgrade bool, item download.DownloadItem, now time.Time) {
+func (a *movieAdapter) announceImport(ctx context.Context, cfg domain.DownloadClientConfig, movie domain.Movie, mf domain.MovieFile, upgrade bool, item download.DownloadItem, now time.Time) {
 	mCopy, mfCopy := movie, mf
 	mCopy.MovieFileID = &mfCopy.ID
-	p.movieFiles[movie.ID] = mfCopy
-	p.movieByID[movie.ID] = mCopy
+	a.movieFiles[movie.ID] = mfCopy
+	a.movieByID[movie.ID] = mCopy
 	evType := notify.EventDownload
 	if upgrade {
 		evType = notify.EventUpgrade
 	}
-	s.dispatchNotification(ctx, notify.Event{
-		Type: evType, InstanceName: s.instanceName, ApplicationURL: s.applicationURL,
-		Movie: &mCopy, MovieFile: &mfCopy, DownloadClient: p.cfg.Name, DownloadID: item.DownloadID,
+	a.s.dispatchNotification(ctx, notify.Event{
+		Type: evType, InstanceName: a.s.instanceName, ApplicationURL: a.s.applicationURL,
+		Movie: &mCopy, MovieFile: &mfCopy, DownloadClient: cfg.Name, DownloadID: item.DownloadID,
 		IsUpgrade: upgrade, Timestamp: now,
 	})
-	s.publishEvent(EventMovieFile, EventActionCreated, mfCopy)
-	s.triggerMovieImported(movie.ID)
+	a.s.publishEvent(EventMovieFile, EventActionCreated, mfCopy)
+	a.s.triggerMovieImported(movie.ID)
 }
 
 // keptUnknownGeneration is the message of a download Telecine never
@@ -589,17 +563,18 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 	return slices.ContainsFunc(jobs.DetailsOf(job).Messages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == title })
 }
 
-// finishImportedMovie does what is left of an imported movie download. An
-// import whose cleanup did not finish has it retried, as the next import of
-// the movie would: the download counts as blocked until it finishes, and as
-// imported when it does. Then, with completed-download removal on, the
-// download is removed from its client once the import is proven for the
-// item the client lists now: the job is authorised, the client removes the
-// item, and the job is removed. The movie's lock is held throughout, so
+// finishImported does what is left of an imported download. An import
+// whose cleanup did not finish has it retried, as the next import of the
+// movie or series would: the download counts as blocked until it finishes,
+// and as imported when it does. Then, with completed-download removal on,
+// the download is removed from its client once the import is proven for
+// the item the client lists now: the job is authorised, the client removes
+// the item, and the job is removed. The media's lock is held throughout, so
 // nothing changes the library between the proof and the removal. A job
 // authorised before a restart is proven again.
-func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
-	if !job.MovieID.Valid {
+func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+	media, known := jobMedia(job)
+	if !known || !a.owns(job) {
 		return nil
 	}
 	cleanup := hasMessage(job, importCleanupUnfinished)
@@ -607,23 +582,18 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 	if !cleanup && !remove {
 		return s.noRemoval(ctx, p.cfg, job, now)
 	}
-	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(job.MovieID.Int64))
+	if !a.loaded(job) {
+		return nil
+	}
+	lock, err := fsjournal.LockMedia(ctx, s.store, media)
 	if err != nil {
 		return err
 	}
 	defer lock.Unlock()
 	gen := download.Generation(p.cfg.Kind, item)
-	// The download as the client lists it now must be what the committed
-	// import took, with nothing arrived beside it since; removals the
-	// import left to retry run first, as the next import would run them.
-	proof := errors.New("no importer to prove the download imported")
-	if p.imp != nil {
-		proof = p.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
-			Host: p.clientHost, SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: job.MovieID.Int64,
-		})
-	}
-	if proof == nil {
-		proof = s.proveMovieImport(ctx, job)
+	proof, err := a.settle(ctx, p, lock, job, item, cleanup)
+	if err != nil {
+		return err
 	}
 	if cleanup {
 		if proof != nil {
@@ -639,6 +609,9 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 	}
 	if !remove {
 		return nil
+	}
+	if proof == nil {
+		proof = a.proveRemoval(ctx, p, lock, job, item)
 	}
 	if proof == nil {
 		proof = sameLiveItem(ctx, p.client, p.cfg, item)
@@ -658,6 +631,34 @@ func (s *Service) finishImportedMovie(ctx context.Context, p moviePoll, job sqlc
 		}
 	}
 	return s.removeAuthorised(ctx, p.client, job, item, gen, now)
+}
+
+func (a *movieAdapter) owns(job sqlc.DownloadJob) bool { return job.MovieID.Valid }
+
+// loaded: a movie deleted since the import fails its proof instead.
+func (a *movieAdapter) loaded(sqlc.DownloadJob) bool { return true }
+
+// settle runs the removals the import left to retry, as the next import
+// of the movie would, and proves the download as the client lists it now
+// is what the committed import took, with nothing arrived beside it since,
+// and that the import still stands. The proof serves both the cleanup and
+// the removal.
+func (a *movieAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem, _ bool) (proof, err error) {
+	proof = errors.New("no importer to prove the download imported")
+	if a.imp != nil {
+		proof = a.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
+			Host: p.clientHost, SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: job.MovieID.Int64,
+		})
+	}
+	if proof == nil {
+		proof = a.s.proveMovieImport(ctx, job)
+	}
+	return proof, nil
+}
+
+// proveRemoval: settle proved the movie download whole.
+func (a *movieAdapter) proveRemoval(context.Context, *clientPoll, *fsjournal.MediaLock, sqlc.DownloadJob, download.DownloadItem) error {
+	return nil
 }
 
 // removeAuthorised removes a job's item from its client and records it.
