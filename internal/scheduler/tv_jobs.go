@@ -9,7 +9,6 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/decision"
@@ -54,16 +53,12 @@ func (s *Service) tvQueue(ctx context.Context) []TrackedTVDownload {
 
 // tvPoll is what the full poll of one client needs for its TV items.
 type tvPoll struct {
-	client      download.Client
-	cfg         domain.DownloadClientConfig
-	clientHost  string
-	allowedDirs []string
-	settings    loadedSettings
-	imp         *importer.Importer
-	tvState     *tvDecisionState
-	res         *DownloadPollResult
-	failed      func(failedTVRetryTarget)
-	adapter     *tvAdapter
+	clientPoll
+	settings loadedSettings
+	imp      *importer.Importer
+	tvState  *tvDecisionState
+	failed   func(failedTVRetryTarget)
+	adapter  *tvAdapter
 }
 
 // pollTVJob does what the full poll does with a tracked TV item: handles
@@ -104,11 +99,11 @@ func (s *Service) pollTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJob,
 	}
 	switch state {
 	case domain.DownloadJobCompleted, domain.DownloadJobImportBlocked, domain.DownloadJobImporting:
-		if !p.settings.tvMediaManagement.enableCompletedDownloadHandling {
+		if !p.adapter.completedHandling() {
 			return nil
 		}
 		var err error
-		if job, err = s.importTVJob(ctx, p, job, item, now); err != nil {
+		if job, err = s.importJob(ctx, &p.clientPoll, p.adapter, job, item, now); err != nil {
 			return err
 		}
 		if domain.DownloadJobState(job.State) != domain.DownloadJobImported {
@@ -135,37 +130,34 @@ func (s *Service) tvImportUnfinished(ctx context.Context, job sqlc.DownloadJob) 
 	return importer.LegacySubtitleTransfersPending(ctx, s.store, job.ClientID, job.DownloadID)
 }
 
-// importTVJob imports a completed TV download. The importer commits the job
-// imported with the episode file that completes its plan; an import whose
-// last videos were already in place is finished here.
-func (s *Service) importTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
+func (a *tvAdapter) completedHandling() bool {
+	return a.settings.tvMediaManagement.enableCompletedDownloadHandling
+}
+
+// importable blocks a job with no series, whose series is gone, or whose
+// series' state this poll could not refresh after an earlier import.
+func (a *tvAdapter) importable(_ context.Context, job sqlc.DownloadJob, item download.DownloadItem) (string, string) {
 	d := jobs.DetailsOf(job)
 	if d.SeriesID <= 0 {
-		p.res.Blocked++
-		return s.blockJob(ctx, job, "Unknown series", fmt.Sprintf("Could not match %q to any series in library", item.Title), now)
+		return "Unknown series", fmt.Sprintf("Could not match %q to any series in library", item.Title)
 	}
-	series, exists := p.tvState.seriesByID[d.SeriesID]
+	series, exists := a.state.seriesByID[d.SeriesID]
 	if !exists {
-		p.res.Blocked++
-		return s.blockJob(ctx, job, "Series missing", fmt.Sprintf("Series ID %d no longer exists", d.SeriesID), now)
+		return "Series missing", fmt.Sprintf("Series ID %d no longer exists", d.SeriesID)
 	}
-	if p.tvState.staleSeries[series.ID] {
-		p.res.Blocked++
-		return s.blockJob(ctx, job, "Series state stale", fmt.Sprintf("Skipped import for series %d after earlier state refresh error", series.ID), now)
+	if a.state.staleSeries[series.ID] {
+		return "Series state stale", fmt.Sprintf("Skipped import for series %d after earlier state refresh error", series.ID)
 	}
-	if domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
-		// An import this process did not finish: the journal recovered
-		// it. It starts again.
-		next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportFailed, "", now)
-		if err != nil {
-			return job, err
-		}
-		job = next
-	}
-	sceneName := item.Title
-	if g := grabInfoOf(job); strings.TrimSpace(g.Title) != "" {
-		sceneName = g.Title
-	}
+	return "", ""
+}
+
+// importDownload imports a completed TV download. The importer commits the
+// job imported with the episode file that completes its plan; an import
+// whose last videos were already in place is finished here.
+func (a *tvAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, importOutcome, error) {
+	d := jobs.DetailsOf(job)
+	series := a.state.seriesByID[d.SeriesID]
+	sceneName := releaseTitle(job, item)
 	// Only a grab's episodes approve replacing existing files without an
 	// upgrade check, and only they can prove the whole download imported.
 	var grabbedEpIDs map[int64]struct{}
@@ -175,26 +167,20 @@ func (s *Service) importTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJo
 			grabbedEpIDs[id] = struct{}{}
 		}
 	}
-	seriesDir := s.resolveTVSeriesDir(ctx, series, p.settings.tvNaming)
+	seriesDir := a.s.resolveTVSeriesDir(ctx, series, a.settings.tvNaming)
 	validateCandidates := func(candidates []importer.EpisodeCandidateAssessment) error {
 		toValidate := unapprovedGrabCandidates(candidates, grabbedEpIDs)
-		if err := s.validateCompletedTVUpgradeCandidates(series, *p.tvState, sceneName, p.settings.tvMediaManagement, toValidate); err != nil {
+		if err := a.s.validateCompletedTVUpgradeCandidates(series, *a.state, sceneName, a.settings.tvMediaManagement, toValidate); err != nil {
 			return err
 		}
-		return s.validateTVImportFreeSpace(series, seriesDir, p.settings.tvMediaManagement, "", item.Protocol, item.CanMoveFiles, candidates)
+		return a.s.validateTVImportFreeSpace(series, seriesDir, a.settings.tvMediaManagement, "", item.Protocol, item.CanMoveFiles, candidates)
 	}
-	gen := download.Generation(p.cfg.Kind, item)
-	started, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportStarted, gen, now)
-	if err != nil {
-		return job, err
-	}
-	job = started
-	impRes, importErr := p.imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series: series, Episodes: p.tvState.episodesBySeries[series.ID], SourcePath: item.OutputPath,
-		DownloadClientID: p.cfg.ID, DownloadClientHost: p.clientHost, DownloadID: item.DownloadID, DownloadGeneration: gen,
+	impRes, importErr := a.imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		Series: series, Episodes: a.state.episodesBySeries[series.ID], SourcePath: item.OutputPath,
+		DownloadClientID: p.cfg.ID, DownloadClientHost: p.clientHost, DownloadID: item.DownloadID, DownloadGeneration: download.Generation(p.cfg.Kind, item),
 		JobID: job.ID, GrabbedEpisodeIDs: slices.Collect(maps.Keys(grabbedEpIDs)), ClientTitle: item.Title,
-		SceneName: sceneName, Naming: p.settings.tvNaming, CustomFormats: p.tvState.formats,
-		ExtraFileExtensions: p.settings.tvMediaManagement.extraFileExtensions, AllowedDownloadDirs: p.allowedDirs,
+		SceneName: sceneName, Naming: a.settings.tvNaming, CustomFormats: a.state.formats,
+		ExtraFileExtensions: a.settings.tvMediaManagement.extraFileExtensions, AllowedDownloadDirs: p.allowedDirs,
 		Protocol: item.Protocol, CanMoveFiles: item.CanMoveFiles, ValidateCandidates: validateCandidates,
 	})
 	impErr := importErr
@@ -204,35 +190,30 @@ func (s *Service) importTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJo
 	if impErr == nil && hasAlreadyImportedEpisodeFiles(impRes) {
 		// A subtitle beside an earlier import's video that was never
 		// installed keeps the download until someone installs it.
-		impErr = s.checkUninstalledTVSidecars(ctx, series, seriesDir, item, p.clientHost, p.allowedDirs, p.settings, impRes)
+		impErr = a.s.checkUninstalledTVSidecars(ctx, series, seriesDir, item, p.clientHost, p.allowedDirs, a.settings, impRes)
 	}
 	if impErr == nil {
-		impErr = p.imp.FinishEpisodeJob(ctx, job.ID)
+		impErr = a.imp.FinishEpisodeJob(ctx, job.ID)
 	}
-	if job, err = s.store.ReadQueries().GetDownloadJob(ctx, job.ID); err != nil {
-		return job, err
+	job, err := a.s.store.ReadQueries().GetDownloadJob(ctx, job.ID)
+	if err != nil {
+		return job, importOutcome{}, err
 	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
 		if impRes != nil {
-			updateTVStateAfterImport(p.tvState, series.ID, impRes)
+			updateTVStateAfterImport(a.state, series.ID, impRes)
 		}
 		if importErr != nil {
-			// The import committed; its cleanup did not finish. Finishing
-			// the job retries it.
-			return s.setJobMessages(ctx, job, message(importCleanupUnfinished, importErr.Error()), now)
+			return job, importOutcome{committedErr: importErr}, nil
 		}
 		if impErr != nil {
-			// Every targeted episode is in the library, but the download
-			// holds what the import did not take: it stays, and says why.
-			p.res.Blocked++
-			return s.setJobMessages(ctx, job, message("Import blocked", impErr.Error()), now)
+			return job, importOutcome{keepErr: impErr}, nil
 		}
-		p.res.Imported++
-		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		out := importOutcome{}
 		if impRes != nil && !impRes.AlreadyImported {
-			s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now)
+			out.announce = func() { a.s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now) }
 		}
-		return s.setJobMessages(ctx, job, nil, now)
+		return job, out, nil
 	}
 	// A multi-file import may have committed earlier episodes before failing
 	// on a later file or sidecar. Refresh the series from the database so
@@ -240,17 +221,17 @@ func (s *Service) importTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJo
 	var upgErr *tvUpgradeRejectedError
 	isUpgradeReject := errors.As(impErr, &upgErr)
 	if !isUpgradeReject {
-		if rerr := s.refreshSeriesTVState(ctx, p.tvState, series.ID); rerr != nil {
+		if rerr := a.s.refreshSeriesTVState(ctx, a.state, series.ID); rerr != nil {
 			if impRes != nil && len(impRes.ImportedFiles) > 0 {
-				updateTVStateAfterImport(p.tvState, series.ID, impRes)
+				updateTVStateAfterImport(a.state, series.ID, impRes)
 			}
-			if p.tvState.staleSeries == nil {
-				p.tvState.staleSeries = make(map[int64]bool)
+			if a.state.staleSeries == nil {
+				a.state.staleSeries = make(map[int64]bool)
 			}
-			p.tvState.staleSeries[series.ID] = true
+			a.state.staleSeries[series.ID] = true
 		}
 		if impRes != nil && len(impRes.ImportedFiles) > 0 {
-			s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now)
+			a.s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now)
 		}
 	}
 	if impErr == nil {
@@ -262,8 +243,7 @@ func (s *Service) importTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJo
 	} else if !isBlockedTVImportErr(impErr) && !errors.Is(impErr, importer.ErrEpisodesNotImported) {
 		title = "Import failed"
 	}
-	p.res.Blocked++
-	return s.blockJob(ctx, job, title, impErr.Error(), now)
+	return job, importOutcome{err: impErr, title: title}, nil
 }
 
 // unmatchedVideoInDownload refuses an import that left a video it could not

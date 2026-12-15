@@ -3,11 +3,13 @@ package scheduler
 import (
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -24,6 +26,16 @@ type mediaAdapter interface {
 	// episodes and season, that an item's title names.
 	target(title string, d *jobs.Details)
 
+	// completedHandling reports whether completed downloads are imported.
+	completedHandling() bool
+	// importable says why a completed job cannot be imported now, as a
+	// block title and message, or "" when it can.
+	importable(ctx context.Context, job sqlc.DownloadJob, item download.DownloadItem) (title, msg string)
+	// importDownload imports a job in state importing and reads the job
+	// back; the importer commits it imported itself. An error is one the
+	// poll reports, with the job left as it is.
+	importDownload(ctx context.Context, p *clientPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, importOutcome, error)
+
 	// recordFailure blocklists the job's release and, when blocklistOnly
 	// is "", records the failure in history, in one transaction.
 	recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error
@@ -31,6 +43,89 @@ type mediaAdapter interface {
 	failed(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time)
 	// redownload searches again after the user blocklisted a queue item.
 	redownload(ctx context.Context, job sqlc.DownloadJob)
+}
+
+// clientPoll is what one client's turn of the full poll knows.
+type clientPoll struct {
+	client      download.Client
+	cfg         domain.DownloadClientConfig
+	clientHost  string
+	allowedDirs []string
+	res         *DownloadPollResult
+}
+
+// importOutcome is what an import left, for the shared bookkeeping.
+type importOutcome struct {
+	// committedErr: the import committed, and its cleanup did not finish.
+	committedErr error
+	// keepErr: imported, but the download holds what the import did not
+	// take.
+	keepErr error
+	// err and title: why the job was not imported, and its block title.
+	err   error
+	title string
+	// kept are the job's messages once imported.
+	kept []domain.TrackedDownloadStatusMessage
+	// announce, when set, runs once the client is told of the import.
+	announce func()
+}
+
+// importJob imports a completed download: the adapter says whether it can
+// be imported and runs the import, and the job is left imported, with its
+// cleanup unfinished, or blocked.
+func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
+	if title, msg := a.importable(ctx, job, item); title != "" {
+		p.res.Blocked++
+		return s.blockJob(ctx, job, title, msg, now)
+	}
+	if domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
+		// An import this process did not finish: the journal recovered
+		// it. It starts again.
+		next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportFailed, "", now)
+		if err != nil {
+			return job, err
+		}
+		job = next
+	}
+	started, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportStarted, download.Generation(p.cfg.Kind, item), now)
+	if err != nil {
+		return job, err
+	}
+	job, out, err := a.importDownload(ctx, p, started, item, now)
+	if err != nil {
+		return job, err
+	}
+	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
+		if out.committedErr != nil {
+			// The import committed; its cleanup did not finish. Finishing
+			// the job retries it and counts the download blocked until it
+			// is done; until then nothing proves the download may go.
+			return s.setJobMessages(ctx, job, message(importCleanupUnfinished, out.committedErr.Error()), now)
+		}
+		if out.keepErr != nil {
+			// Everything targeted is in the library, but the download
+			// holds what the import did not take: it stays, and says why.
+			p.res.Blocked++
+			return s.setJobMessages(ctx, job, message("Import blocked", out.keepErr.Error()), now)
+		}
+		p.res.Imported++
+		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		if out.announce != nil {
+			out.announce()
+		}
+		return s.setJobMessages(ctx, job, out.kept, now)
+	}
+	p.res.Blocked++
+	return s.blockJob(ctx, job, out.title, out.err.Error(), now)
+}
+
+// releaseTitle is the title a job's release was grabbed under, or the
+// client's title of an item nothing grabbed.
+func releaseTitle(job sqlc.DownloadJob, item download.DownloadItem) string {
+	if g := grabInfoOf(job); strings.TrimSpace(g.Title) != "" {
+		return g.Title
+	}
+	return item.Title
 }
 
 // adapterFor is the adapter of a media type: series downloads are TV's,
@@ -60,8 +155,12 @@ func (s *Service) trackJob(ctx context.Context, cfg domain.DownloadClientConfig,
 
 // movieAdapter decides for a movie download.
 type movieAdapter struct {
-	s      *Service
-	movies []domain.Movie
+	s          *Service
+	imp        *importer.Importer
+	settings   loadedSettings
+	movies     []domain.Movie
+	movieByID  map[int64]domain.Movie
+	movieFiles map[int64]domain.MovieFile
 	// lazy adapters (the live refresh) load movies on first prepare.
 	lazy, loaded bool
 }
@@ -90,8 +189,10 @@ func (a *movieAdapter) target(title string, d *jobs.Details) {
 
 // tvAdapter decides for a series download.
 type tvAdapter struct {
-	s     *Service
-	state *tvDecisionState
+	s        *Service
+	imp      *importer.Importer
+	settings loadedSettings
+	state    *tvDecisionState
 	// lazy adapters (the live refresh) load the series, and the episodes of
 	// each series an item names, on demand.
 	lazy, seriesLoaded bool

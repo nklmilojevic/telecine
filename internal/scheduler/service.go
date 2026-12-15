@@ -1134,8 +1134,8 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		return DownloadPollResult{}, err
 	}
 
-	movieA := &movieAdapter{s: s, movies: movies}
-	tvA := &tvAdapter{s: s, state: &tvState}
+	movieA := &movieAdapter{s: s, imp: imp, settings: settings, movies: movies, movieByID: movieByID, movieFiles: movieFiles}
+	tvA := &tvAdapter{s: s, imp: tvImp, settings: settings, state: &tvState}
 
 	var (
 		res             DownloadPollResult
@@ -1185,9 +1185,9 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		allowedDirs := s.collectAllowedDirs(clientHost, mappings, localRoots)
 		seenJobs := make(map[int64]bool, len(items))
 		jobsUncertain := false
+		cp := clientPoll{client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, res: &res}
 		mp := moviePoll{
-			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
-			imp: imp, movieByID: movieByID, movieFiles: movieFiles, res: &res, adapter: movieA,
+			clientPoll: cp, imp: imp, adapter: movieA,
 			failed: func(movieID int64) {
 				if _, ok := seenFailed[movieID]; !ok {
 					seenFailed[movieID] = struct{}{}
@@ -1196,8 +1196,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			},
 		}
 		tp := tvPoll{
-			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
-			imp: tvImp, tvState: &tvState, res: &res, adapter: tvA,
+			clientPoll: cp, settings: settings, imp: tvImp, tvState: &tvState, adapter: tvA,
 			failed: func(target failedTVRetryTarget) {
 				key := target.key()
 				if _, seen := seenFailedTV[key]; !seen {
