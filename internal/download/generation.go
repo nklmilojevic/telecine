@@ -12,7 +12,7 @@ import (
 // identity: then nothing is ever removed on the proof of its import.
 //
 // Torrent clients time an item when it is added. Usenet clients time it only
-// once it is in their history, which is when it completes; their queue
+// once it is in their history, which is when it completes or fails; their queue
 // times are not of the item (NZBGet's is the articles' posting time). A
 // blackhole folder's modification time changes with its content.
 func Generation(kind domain.DownloadClientKind, item DownloadItem) string {
@@ -22,7 +22,7 @@ func Generation(kind domain.DownloadClientKind, item DownloadItem) string {
 	switch kind {
 	case domain.DownloadClientKindQBittorrent, domain.DownloadClientKindTransmission:
 	case domain.DownloadClientKindSABnzbd, domain.DownloadClientKindNZBGet:
-		if item.Status != ItemStatusCompleted {
+		if item.Status != ItemStatusCompleted && item.Status != ItemStatusFailed {
 			return ""
 		}
 	default:

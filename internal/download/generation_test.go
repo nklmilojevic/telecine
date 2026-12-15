@@ -25,11 +25,20 @@ func TestGenerationIsTheClientsItemIdentityPerKind(t *testing.T) {
 		{domain.DownloadClientKindQBittorrent, item(download.ItemStatusDownloading, &at), want},
 		{domain.DownloadClientKindQBittorrent, item(download.ItemStatusCompleted, &at), want},
 		{domain.DownloadClientKindTransmission, item(download.ItemStatusQueued, &at), want},
-		// Usenet clients time an item only once it is in their history.
+		// Usenet clients time an item only once it is in their history:
+		// completed or failed.
 		{domain.DownloadClientKindSABnzbd, item(download.ItemStatusDownloading, &at), ""},
 		{domain.DownloadClientKindSABnzbd, item(download.ItemStatusCompleted, &at), want},
 		{domain.DownloadClientKindNZBGet, item(download.ItemStatusQueued, &at), ""},
 		{domain.DownloadClientKindNZBGet, item(download.ItemStatusCompleted, &at), want},
+		// A failed job is in the client's history too, timed the same way;
+		// any other status is a queue entry, whose time is not the item's.
+		{domain.DownloadClientKindSABnzbd, item(download.ItemStatusFailed, &at), want},
+		{domain.DownloadClientKindNZBGet, item(download.ItemStatusFailed, &at), want},
+		{domain.DownloadClientKindSABnzbd, item(download.ItemStatusFailed, nil), ""},
+		{domain.DownloadClientKindNZBGet, item(download.ItemStatusFailed, &zero), ""},
+		{domain.DownloadClientKindSABnzbd, item(download.ItemStatusQueued, &at), ""},
+		{domain.DownloadClientKindNZBGet, item(download.ItemStatusWarning, &at), ""},
 		// A blackhole folder's modification time is not an item identity.
 		{domain.DownloadClientKindBlackhole, item(download.ItemStatusCompleted, &at), ""},
 		{domain.DownloadClientKindQBittorrent, item(download.ItemStatusCompleted, nil), ""},
