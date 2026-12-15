@@ -20,6 +20,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 )
@@ -109,8 +110,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			Message: "No root folders configured",
 			WikiURL: "https://wiki.servarr.com/radarr/system#missing-root-folder",
 		})
-		writeJSON(w, http.StatusOK, checks)
-		return
 	}
 
 	for _, rf := range roots {
@@ -123,6 +122,23 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				WikiURL: "https://wiki.servarr.com/radarr/system#missing-root-folder",
 			})
 		}
+	}
+
+	// Downloads whose client gives no generation are never removed by
+	// Telecine (I6); with completed-download removal on, the user should know.
+	kept, err := jobs.CountKeptUnknownGeneration(r.Context(), s.store.ReadQueries())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		return
+	}
+	if kept > 0 {
+		checks = append(checks, HealthResource{
+			ID:     int64(len(checks) + 1),
+			Source: "DownloadClientRemovalCheck",
+			Type:   "warning",
+			Message: fmt.Sprintf("%d imported downloads are kept in their download client: the client gives no way to tell them from a later download with the same ID, so Telecine never removes them. Remove them in the client once they are no longer needed.",
+				kept),
+		})
 	}
 
 	writeJSON(w, http.StatusOK, checks)

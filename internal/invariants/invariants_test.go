@@ -318,13 +318,19 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 	gen := genTime.Format(time.RFC3339Nano)
 	movie := l.write("Arrival (2016)/Arrival.mkv", "movie")
 	l.movieFile(movie, 5)
-	marker := func(key string, clientID int64, downloadID string) {
-		l.insert(`INSERT INTO metadata_cache (cache_key, payload_json, fetched_at, expires_at) VALUES (?, ?, '', '')`, key,
-			fmt.Sprintf(`{"clientId":%d,"movieId":%d,"downloadId":%q,"itemTimestamp":%q}`, clientID, l.movieID, downloadID, genTime.Format(time.RFC3339)))
+	// job records a movie download job of a client in state, with the
+	// removal authority that state implies.
+	job := func(clientID int64, downloadID, generation, state, removal string) {
+		l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, movie_id, state, removal, added_at, created_at, updated_at)
+			VALUES (?, ?, ?, 'grab', 'movie', ?, ?, ?, '', '', '')`, clientID, downloadID, generation, l.movieID, state, removal)
 	}
-	marker("movie:download_import_complete:7:MOVIE", 7, "movie")
-	marker("movie:download_import_complete:7:FORGED", 8, "FORGED")
-	marker("movie:download_import_complete:7:OTHER", 7, "SOMETHING-ELSE")
+	// The record's own RFC 3339 precision does not matter.
+	job(7, "MOVIE", genTime.Format(time.RFC3339), "removal_authorised", "import")
+	job(8, "FORGED", gen, "removal_authorised", "import")
+	job(7, "SOMETHING-ELSE", gen, "removal_authorised", "import")
+	job(7, "STALE", gen, "imported", "")
+	job(7, "USER", "", "removal_authorised", "user")
+	job(7, "FAILED", gen, "removal_authorised", "failed")
 
 	// episode catalogs a file for content and links it to the given episode
 	// numbers; it returns the file id and the episode ids.
@@ -385,6 +391,10 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "OTHER", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "HALF", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "UNKNOWN"},
+		invariants.ClientRemoval{ClientID: 7, DownloadID: "STALE", Generation: gen},
+		invariants.ClientRemoval{ClientID: 7, DownloadID: "USER"},
+		invariants.ClientRemoval{ClientID: 7, DownloadID: "user", Generation: gen},
+		invariants.ClientRemoval{ClientID: 7, DownloadID: "FAILED", Generation: gen},
 	),
 		"I3 client 7 download CLEANING",
 		"I3 client 7 download FORGED",
@@ -393,6 +403,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 		"I3 client 7 download MOVIE",
 		"I3 client 7 download OTHER",
 		"I3 client 7 download PARTIAL",
+		"I3 client 7 download STALE",
 		"I3 client 8 download MOVIE",
 		"I6 client 7 download UNKNOWN",
 	)

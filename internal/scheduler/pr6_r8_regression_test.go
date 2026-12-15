@@ -1092,7 +1092,10 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 		t.Fatalf("expected 2 TV + 2 movie active downloads seeded, got tv=%d movie=%d", len(svc.ListTVQueue()), len(svc.TrackedDownloads()))
 	}
 
-	// Now insert invalid JSON and empty JSON completion markers and flip all 4 items to Completed.
+	// Now insert invalid JSON and empty JSON TV completion markers and flip
+	// all 4 items to Completed. Movie downloads are download jobs: a movie
+	// marker written now means nothing, and the movie items, with no files,
+	// must not import or go either.
 	badMarkers := map[string]string{
 		fmt.Sprintf("tv:download_import_complete:%d:TV-CORRUPT-1", dlRow.ID):    "{not-json",
 		fmt.Sprintf("tv:download_import_complete:%d:TV-EMPTY-2", dlRow.ID):      "{}",
@@ -1138,10 +1141,7 @@ func TestTVAndMovieCorruptOrIncompleteCompletionMarkersStayPending(t *testing.T)
 	// Full poll: must ALSO NOT mark any of the 4 items Imported or remove any of them!
 	nowNano.Store(now.Add(30 * time.Second).UnixNano())
 	fullPoll, err := svc.RefreshMonitoredDownloads(ctx)
-	for _, detail := range []string{
-		"decode movie download completion marker", "incomplete movie download completion marker",
-		"decode tv download completion marker", "incomplete tv download completion marker",
-	} {
+	for _, detail := range []string{"decode tv download completion marker", "incomplete tv download completion marker"} {
 		if err == nil || !strings.Contains(err.Error(), detail) {
 			t.Fatalf("full poll = %+v, %v; want reconciliation error containing %q", fullPoll, err, detail)
 		}
@@ -1477,6 +1477,8 @@ func TestTVLegacySidecarRetryPreservesBothCopiesWithoutBinding(t *testing.T) {
 // client 1's completion short-circuit or delete client 2's download without importing client 2's movie.
 func TestMovieCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *testing.T) {
 	ctx := context.Background()
+	// Each client times its completed job, the job's generation.
+	completedAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	tmp := t.TempDir()
 	movieRoot := filepath.Join(tmp, "movies")
 	dlDir := filepath.Join(tmp, "downloads")
@@ -1541,6 +1543,7 @@ func TestMovieCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *
 	}
 	dl1.setItems(download.DownloadItem{
 		DownloadID:   "77",
+		AddedAt:      &completedAt,
 		Title:        "Arrival.2016.1080p.WEB-DL.x264-NZB1",
 		Category:     "movies",
 		Protocol:     domain.ProtocolUsenet,
@@ -1581,6 +1584,7 @@ func TestMovieCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *
 	// Now client 2 completes Movie B under the SAME numeric DownloadID "77".
 	dl2.setItems(download.DownloadItem{
 		DownloadID:   "77",
+		AddedAt:      &completedAt,
 		Title:        "Dune.2021.1080p.WEB-DL.x264-NZB2",
 		Category:     "movies",
 		Protocol:     domain.ProtocolUsenet,
@@ -1603,68 +1607,6 @@ func TestMovieCompletionMarkerScopedByClientIDPreventsCollidingNZBIDDeletion(t *
 	}
 	if removed2 := dl2.snapshotRemoved(); len(removed2) != 1 || removed2[0] != "77" {
 		t.Fatalf("expected client 2 item removed after Movie B import, removed=%v", removed2)
-	}
-}
-
-func TestFullMoviePollOnlyHonorsCompletionMarkerForMatchingItemAndMovie(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	st := openTestStore(t, tmp)
-	root := filepath.Join(tmp, "movies")
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_, movie := seedTestProfileAndMovie(t, st, root, "Arrival", 2016, 329865, "tt2543164")
-	dlRow := seedMockDownloadClientRow(t, st, "movie-marker")
-	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
-		t.Fatal(err)
-	}
-
-	addedAt := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
-	replacementAt := addedAt.Add(time.Hour)
-	const title = "Arrival.2016.1080p.WEB-DL"
-	var items []download.DownloadItem
-	for _, entry := range []struct {
-		id, title string
-		addedAt   *time.Time
-	}{
-		{"MATCHED", title, &addedAt},
-		{"UNMATCHED", "Not.In.Library.2026.1080p.WEB-DL", &addedAt},
-		{"NEW-ITEM", title, &replacementAt},
-		{"NO-CLIENT-TIME", title, nil},
-		{"UNBOUND-MARKER", title, &addedAt},
-	} {
-		items = append(items, download.DownloadItem{
-			DownloadID: entry.id, Title: entry.title, AddedAt: entry.addedAt,
-			Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, CanBeRemoved: true,
-		})
-		markerTime := addedAt.Format(time.RFC3339)
-		if entry.id == "UNBOUND-MARKER" {
-			markerTime = ""
-		}
-		if _, err := st.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
-			CacheKey:    fmt.Sprintf("movie:download_import_complete:%d:%s", dlRow.ID, entry.id),
-			PayloadJson: fmt.Sprintf(`{"clientId":%d,"movieId":%d,"downloadId":%q,"itemTimestamp":%q}`, dlRow.ID, movie.ID, entry.id, markerTime),
-			FetchedAt:   addedAt.Add(time.Minute).Format(time.RFC3339),
-			ExpiresAt:   "9999-12-31T23:59:59Z",
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true}}
-	client.setItems(items...)
-	svc, err := scheduler.NewService(scheduler.ServiceConfig{
-		Store: st, RootFolders: []string{root},
-		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if poll, err := svc.RefreshMonitoredDownloads(ctx); err != nil || poll.Polled != len(items) || poll.Blocked != len(items)-1 {
-		t.Fatalf("poll = %+v, %v; want items without matching completion blocked", poll, err)
-	}
-	if removed := client.snapshotRemoved(); len(removed) != 1 || removed[0] != "MATCHED" {
-		t.Fatalf("removed = %v; want only the item matching the completion marker removed", removed)
 	}
 }
 
@@ -1860,8 +1802,10 @@ doneDrain1:
 	for _, q := range svcRestartPending.TrackedDownloads() {
 		if q.ID == "MV-POSTCOMMIT-1" {
 			foundPostCommit = true
-			if q.State == domain.TrackedDownloadStateImported {
-				t.Fatalf("live refresh must NOT short-circuit pending movie cleanup to Imported: %+v", q)
+			// The movie file is committed, so the job is imported; the
+			// queue says the download is kept until its cleanup finishes.
+			if q.Status != domain.TrackedDownloadStatusWarning || len(q.StatusMessages) == 0 {
+				t.Fatalf("live refresh must show pending movie cleanup as a warning: %+v", q)
 			}
 		}
 	}

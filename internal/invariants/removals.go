@@ -11,28 +11,30 @@ import (
 	"time"
 )
 
-const movieCompletePrefix = "movie:download_import_complete:"
-
 // CheckRemovals reports I3 for removals with no proof of a complete import of
 // the same client generation, and I6 for removals of an unknown generation.
-// The proof is checked against live state: the imported files must be in the
-// catalog and on disk, and no cleanup for the download may be pending. Call it
-// at the moment of removal; later upgrades, deletions or a reused download id
-// legitimately change that state without retracting a removal that was proven.
+// A removal is authorised when its download job is in removal_authorised for
+// the generation removed: on a proven import, on the user's request (any
+// generation), or as the cleanup of a failed download. For an import the
+// proof is also checked against live state: the movie's file must be in the
+// catalog and on disk, and no cleanup for the download may be pending. Call
+// it at the moment of removal; later upgrades, deletions or a reused download
+// id legitimately change that state without retracting a removal that was
+// proven.
 func CheckRemovals(ctx context.Context, db *sql.DB, removals []ClientRemoval) ([]Violation, error) {
 	var out []Violation
 	for _, r := range removals {
 		id := strings.ToUpper(strings.TrimSpace(r.DownloadID))
 		subject := fmt.Sprintf("client %d download %s", r.ClientID, id)
-		if r.Generation == "" {
-			out = append(out, Violation{I6AmbiguityKeeps, subject, "removed from the client although its generation is unknown"})
-			continue
-		}
-		movie, err := movieRemovalProven(ctx, db, r.ClientID, id, r.Generation)
+		authorised, err := jobRemovalAuthorised(ctx, db, r.ClientID, id, r.Generation)
 		if err != nil {
 			return nil, err
 		}
-		if movie {
+		if authorised {
+			continue
+		}
+		if r.Generation == "" {
+			out = append(out, Violation{I6AmbiguityKeeps, subject, "removed from the client although its generation is unknown"})
 			continue
 		}
 		tv, err := episodeRemovalProven(ctx, db, r.ClientID, id, r.Generation)
@@ -55,37 +57,51 @@ func sameGeneration(recorded, gen string) bool {
 	return errA == nil && errB == nil && a.Equal(b)
 }
 
-// movieRemovalProven: a completion marker for this generation, a catalogued
-// file for its movie that is on disk, and no cleanup pending for the download.
-func movieRemovalProven(ctx context.Context, db *sql.DB, clientID int64, downloadID, gen string) (bool, error) {
-	var raw string
-	err := db.QueryRowContext(ctx, `SELECT payload_json FROM metadata_cache WHERE cache_key = ?`,
-		fmt.Sprintf("%s%d:%s", movieCompletePrefix, clientID, downloadID)).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+// jobRemovalAuthorised: a download job of the client and ID is authorised
+// for removal. With the user's authority any generation is theirs to remove;
+// a failed download's cleanup needs the generation removed; an import's
+// authorisation needs it too, and a catalogued movie file on disk with no
+// cleanup pending for the download.
+func jobRemovalAuthorised(ctx context.Context, db *sql.DB, clientID int64, downloadID, gen string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT generation, removal, media_type, coalesce(movie_id, 0) FROM download_jobs
+WHERE client_id = ? AND download_id = ? AND state = 'removal_authorised'`, clientID, downloadID)
 	if err != nil {
-		return false, fmt.Errorf("read movie completion for %s: %w", downloadID, err)
+		return false, fmt.Errorf("list authorised removals for %s: %w", downloadID, err)
 	}
-	var marker struct {
-		ClientID      int64  `json:"clientId"`
-		MovieID       int64  `json:"movieId"`
-		DownloadID    string `json:"downloadId"`
-		ItemTimestamp string `json:"itemTimestamp"`
+	type authorised struct {
+		generation, removal, mediaType string
+		movieID                        int64
 	}
-	// An undecodable marker, or one whose payload names another client or
-	// download than its key (the scheduler rejects those too), proves nothing.
-	decoded := json.Unmarshal([]byte(raw), &marker) == nil
-	if !decoded || marker.MovieID <= 0 || marker.ClientID != clientID ||
-		!strings.EqualFold(strings.TrimSpace(marker.DownloadID), downloadID) || !sameGeneration(marker.ItemTimestamp, gen) {
-		return false, nil
+	var found []authorised
+	for rows.Next() {
+		var a authorised
+		if err := rows.Scan(&a.generation, &a.removal, &a.mediaType, &a.movieID); err != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("scan authorised removal: %w", err)
+		}
+		found = append(found, a)
 	}
-	files, err := liveCatalogFiles(ctx, db, "movie_files", `SELECT id FROM movie_files WHERE movie_id = ?`, marker.MovieID)
-	if err != nil || files == 0 {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return false, err
 	}
-	pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:movie:%d", marker.MovieID), downloadID)
-	return !pending, err
+	for _, a := range found {
+		switch {
+		case a.removal == "user" && (a.generation == "" || sameGeneration(a.generation, gen)):
+			return true, nil
+		case a.generation == "" || !sameGeneration(a.generation, gen):
+			continue
+		case a.removal == "failed":
+			return true, nil
+		case a.removal == "import" && a.mediaType == "movie" && a.movieID > 0:
+			files, err := liveCatalogFiles(ctx, db, "movie_files", `SELECT id FROM movie_files WHERE movie_id = ?`, a.movieID)
+			if err != nil || files == 0 {
+				return false, err
+			}
+			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:movie:%d", a.movieID), downloadID)
+			return !pending, err
+		}
+	}
+	return false, nil
 }
 
 // episodeRemovalProven: a completed import attempt for this generation in

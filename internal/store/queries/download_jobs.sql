@@ -1,13 +1,29 @@
 -- name: CreateDownloadJob :one
 INSERT INTO download_jobs (
-    client_id, download_id, generation, origin, media_type, movie_id, series_id,
+    client_id, download_id, client_download_id, generation, origin, media_type, movie_id, series_id,
     episode_ids, season_number, release_title, protocol, indexer, quality_json,
     size, output_path, grab_json, state, added_at, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *;
 
 -- name: GetDownloadJob :one
 SELECT * FROM download_jobs WHERE id = ?;
+
+-- name: GetDownloadJobByGeneration :one
+SELECT * FROM download_jobs
+WHERE client_id = ? AND download_id = ? AND generation = ? AND generation <> '';
+
+-- name: GetOpenUnboundDownloadJob :one
+SELECT * FROM download_jobs
+WHERE client_id = ? AND download_id = ? AND generation = ''
+  AND state IN ('grabbed', 'downloading', 'completed', 'importing', 'import_blocked');
+
+-- name: GetNewestLiveUnboundDownloadJob :one
+SELECT * FROM download_jobs
+WHERE client_id = ? AND download_id = ? AND generation = ''
+  AND state NOT IN ('removed', 'ignored', 'gone')
+ORDER BY id DESC
+LIMIT 1;
 
 -- name: ListLiveDownloadJobs :many
 SELECT * FROM download_jobs
@@ -35,3 +51,21 @@ SELECT EXISTS (
 
 -- name: DownloadJobHasFileOps :one
 SELECT EXISTS (SELECT 1 FROM file_ops WHERE job_id = ?);
+
+-- name: SetDownloadJobDetails :execrows
+-- What a job shows, never its lifecycle: state, generation and removal
+-- change only through TransitionDownloadJob.
+UPDATE download_jobs
+SET client_download_id = ?, movie_id = ?, release_title = ?, protocol = ?, indexer = ?,
+    quality_json = ?, size = ?, output_path = ?, status_messages = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: CountKeptUnknownGenerationDownloads :one
+-- Imported downloads Telecine never removes because their client gave no
+-- generation, on clients that otherwise remove completed downloads.
+SELECT COUNT(*) FROM download_jobs j
+JOIN download_clients c ON c.id = j.client_id
+WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1;
+
+-- name: DownloadHasJobOfAnotherClient :one
+SELECT EXISTS (SELECT 1 FROM download_jobs WHERE download_id = ? AND client_id <> ?);

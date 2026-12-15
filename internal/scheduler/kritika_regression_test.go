@@ -1355,7 +1355,13 @@ func TestMovieRSSAndSearchFallbackToAlternateIndexerOnGrabFailure(t *testing.T) 
 		t.Fatalf("RssSync downloads primary=%d backup=%d, want >=1 and 1", primaryDownloads.Load(), backupDownloads.Load())
 	}
 
-	// Clear tracked queue and verify SearchMovies also falls back to backup indexer.
+	// Clear the queue, which survives a restart, and verify SearchMovies
+	// also falls back to the backup indexer.
+	for _, td := range svc.TrackedDownloads() {
+		if err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(td.DownloadClientID, td.ID), false, false, true); err != nil {
+			t.Fatalf("clear the queue: %v", err)
+		}
+	}
 	svc2, err := scheduler.NewService(scheduler.ServiceConfig{
 		Store: st,
 		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {

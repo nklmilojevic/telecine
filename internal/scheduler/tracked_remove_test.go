@@ -2,7 +2,6 @@ package scheduler_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -67,7 +67,9 @@ func TestRemoveTrackedDownload(t *testing.T) {
 		},
 	}
 	dlID := "DEADBEAFDEADBEAFDEADBEAFDEADBEAFDEADBEAF"
+	added := time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)
 	dlClient.setItems(download.DownloadItem{
+		AddedAt:      &added,
 		DownloadID:   dlID,
 		Title:        "Inception.2010.1080p.BluRay.x264-GROUP",
 		Protocol:     domain.ProtocolTorrent,
@@ -94,6 +96,17 @@ func TestRemoveTrackedDownload(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 
+	// The release was grabbed by this client: the grab, not the client's
+	// title, names what the blocklist refuses next time.
+	const ownRelease = "Inception.2010.1080p.BluRay.x264-OWN"
+	if _, err := jobs.Create(ctx, st.WriteQueries(), jobs.New{
+		ClientID: dlRow.ID, DownloadID: strings.ToLower(dlID), Origin: domain.DownloadJobOriginGrab,
+		MediaType: domain.MediaTypeMovie, MovieID: movie.ID, ReleaseTitle: ownRelease, Protocol: domain.ProtocolTorrent,
+		GrabJSON: fmt.Sprintf(`{"title":%q}`, ownRelease), State: domain.DownloadJobGrabbed, AddedAt: fixedNow.Add(-time.Hour),
+	}, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
 		t.Fatalf("RefreshMonitoredDownloads: %v", err)
 	}
@@ -111,42 +124,6 @@ func TestRemoveTrackedDownload(t *testing.T) {
 
 	if err := svc.RemoveTrackedDownload(ctx, queueID+999, true, false, true); !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
 		t.Fatalf("expected ErrTrackedDownloadNotFound, got %v", err)
-	}
-
-	otherMovie, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
-		TmdbID:           157336,
-		Title:            "Interstellar",
-		QualityProfileID: movie.QualityProfileID,
-		AddedAt:          fixedNow.Format(time.RFC3339),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	const ownRelease = "Inception.2010.1080p.BluRay.x264-OWN"
-	for _, grab := range []struct {
-		movieID    int64
-		clientID   int64
-		clientName string
-		title      string
-		date       time.Time
-	}{
-		{movie.ID, dlRow.ID, "previous-client-name", ownRelease, fixedNow},
-		{movie.ID, dlRow.ID + 1, dlRow.Name, "Inception.2010.720p.WEB-DL-OTHER", fixedNow.Add(time.Second)},
-		{otherMovie.ID, dlRow.ID, dlRow.Name, "Interstellar.2014.1080p.BluRay.x264-OTHER", fixedNow.Add(2 * time.Second)},
-	} {
-		if _, err := st.WriteQueries().CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
-			MovieID:       sql.NullInt64{Int64: grab.movieID, Valid: true},
-			SourceTitle:   grab.title,
-			QualityJson:   `{}`,
-			LanguagesJson: `[]`,
-			EventType:     string(domain.HistoryEventGrabbed),
-			DownloadID:    " \t" + strings.ToLower(dlID) + "\r\n",
-			DataJson:      fmt.Sprintf(`{"downloadClientId":%d,"downloadClient":%q}`, grab.clientID, grab.clientName),
-			Date:          grab.date.Format(time.RFC3339),
-		}); err != nil {
-			t.Fatal(err)
-		}
 	}
 
 	// Remove with removeFromClient=true, blocklist=true, skipRedownload=false.

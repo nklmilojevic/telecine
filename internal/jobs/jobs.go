@@ -31,6 +31,9 @@ var ErrImportedFrom = errors.New("an import read this download's files")
 type New struct {
 	ClientID   int64
 	DownloadID string
+	// ClientDownloadID is the ID as the client spells it; DownloadID
+	// trimmed when "".
+	ClientDownloadID string
 	// Generation is "" until the client names its item.
 	Generation   string
 	Origin       domain.DownloadJobOrigin
@@ -76,8 +79,12 @@ func Create(ctx context.Context, q *sqlc.Queries, n New, now time.Time) (sqlc.Do
 		grabJSON = "{}"
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
+	clientID := strings.TrimSpace(n.ClientDownloadID)
+	if clientID == "" {
+		clientID = strings.TrimSpace(n.DownloadID)
+	}
 	job, err := q.CreateDownloadJob(ctx, sqlc.CreateDownloadJobParams{
-		ClientID: n.ClientID, DownloadID: downloadID, Generation: n.Generation,
+		ClientID: n.ClientID, DownloadID: downloadID, ClientDownloadID: clientID, Generation: n.Generation,
 		Origin: string(n.Origin), MediaType: string(n.MediaType),
 		MovieID: optionalID(n.MovieID), SeriesID: optionalID(n.SeriesID),
 		EpisodeIds: string(episodeJSON), SeasonNumber: optionalInt(n.SeasonNumber),
@@ -174,6 +181,87 @@ func checkFiles(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, ev d
 		return fmt.Errorf("download job %d on %s: %w", job.ID, ev, ErrImportedFrom)
 	}
 	return nil
+}
+
+// Find returns the job of the item a client lists now under downloadID,
+// with generation as the client reports it ("" when it reports none): the
+// job bound to that generation; else the open job still waiting for one,
+// which a transition will bind; else the newest live job of unknown
+// generation, an import recorded before generations were, which is matched
+// but never bound and so never removed. sql.ErrNoRows when none is the item.
+func Find(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID, generation string) (sqlc.DownloadJob, error) {
+	id := NormalizeDownloadID(downloadID)
+	if generation != "" {
+		job, err := q.GetDownloadJobByGeneration(ctx, sqlc.GetDownloadJobByGenerationParams{ClientID: clientID, DownloadID: id, Generation: generation})
+		if !errors.Is(err, sql.ErrNoRows) {
+			return job, err
+		}
+	}
+	job, err := q.GetOpenUnboundDownloadJob(ctx, sqlc.GetOpenUnboundDownloadJobParams{ClientID: clientID, DownloadID: id})
+	if !errors.Is(err, sql.ErrNoRows) {
+		return job, err
+	}
+	return q.GetNewestLiveUnboundDownloadJob(ctx, sqlc.GetNewestLiveUnboundDownloadJobParams{ClientID: clientID, DownloadID: id})
+}
+
+// Details are what a job shows, apart from where it is in its lifecycle.
+type Details struct {
+	ClientDownloadID string
+	MovieID          int64 // 0 when unknown
+	Title            string
+	Protocol         domain.Protocol
+	Indexer          string
+	QualityJSON      string
+	Size             int64
+	OutputPath       string
+	// Messages are Telecine's own about the job; the client's are live data.
+	Messages []domain.TrackedDownloadStatusMessage
+}
+
+// DetailsOf reads a job's details. Undecodable messages read as none.
+func DetailsOf(j sqlc.DownloadJob) Details {
+	d := Details{
+		ClientDownloadID: j.ClientDownloadID, MovieID: j.MovieID.Int64, Title: j.ReleaseTitle,
+		Protocol: domain.Protocol(j.Protocol), Indexer: j.Indexer, QualityJSON: j.QualityJson,
+		Size: j.Size, OutputPath: j.OutputPath,
+	}
+	_ = json.Unmarshal([]byte(j.StatusMessages), &d.Messages)
+	if d.ClientDownloadID == "" {
+		d.ClientDownloadID = j.DownloadID
+	}
+	return d
+}
+
+// SetDetails writes a job's details. It cannot change the job's state,
+// generation or removal.
+func SetDetails(ctx context.Context, q *sqlc.Queries, id int64, d Details, now time.Time) (sqlc.DownloadJob, error) {
+	messages := d.Messages
+	if messages == nil {
+		messages = []domain.TrackedDownloadStatusMessage{}
+	}
+	raw, err := json.Marshal(messages)
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("encode download job messages: %w", err)
+	}
+	n, err := q.SetDownloadJobDetails(ctx, sqlc.SetDownloadJobDetailsParams{
+		ClientDownloadID: strings.TrimSpace(d.ClientDownloadID), MovieID: optionalID(d.MovieID), ReleaseTitle: d.Title,
+		Protocol: string(d.Protocol), Indexer: d.Indexer, QualityJson: d.QualityJSON, Size: d.Size,
+		OutputPath: d.OutputPath, StatusMessages: string(raw), UpdatedAt: now.UTC().Format(time.RFC3339Nano), ID: id,
+	})
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("set download job %d details: %w", id, err)
+	}
+	if n == 0 {
+		return sqlc.DownloadJob{}, fmt.Errorf("set download job %d details: %w", id, sql.ErrNoRows)
+	}
+	return q.GetDownloadJob(ctx, id)
+}
+
+// CountKeptUnknownGeneration counts imported downloads Telecine never
+// removes because their client gave no generation, on clients that
+// otherwise remove completed downloads.
+func CountKeptUnknownGeneration(ctx context.Context, q *sqlc.Queries) (int64, error) {
+	return q.CountKeptUnknownGenerationDownloads(ctx)
 }
 
 // Live lists the jobs the queue shows: every job not finished, oldest first.

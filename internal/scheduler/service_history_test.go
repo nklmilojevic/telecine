@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
@@ -61,46 +60,4 @@ func TestScopeHistoryRecordsForClientRequiresFailureOwnership(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestMovieCompletionAndPendingRemovalCommitTogether(t *testing.T) {
-	ctx := context.Background()
-	st := openInternalTestStore(t)
-	svc, err := NewService(ServiceConfig{Store: st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const clientID, movieID, downloadID = 1, 2, "download"
-	now := time.Now()
-	key := downloadCompletionKey{clientID: clientID, downloadID: downloadID, mediaType: domain.MediaTypeMovie, mediaID: movieID, generation: now.Add(-time.Minute).UTC().Format(time.RFC3339Nano)}
-	if err := svc.markMovieDownloadImportPending(ctx, key, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.WriterDB().ExecContext(ctx, `CREATE TRIGGER block_pending_delete BEFORE DELETE ON metadata_cache
-WHEN OLD.cache_key LIKE 'movie:download_import_pending:%'
-BEGIN SELECT RAISE(ABORT, 'injected pending deletion failure'); END`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.persistDownloadCompletion(ctx, key, now); err == nil || !strings.Contains(err.Error(), "injected pending deletion failure") {
-		t.Fatalf("mark complete = %v, want injected delete error", err)
-	}
-	assertMarkerState := func(completed bool) {
-		t.Helper()
-		for key, want := range map[string]bool{
-			downloadCompletionCacheKey(movieDownloadPendingCachePrefix, clientID, downloadID):  !completed,
-			downloadCompletionCacheKey(movieDownloadCompleteCachePrefix, clientID, downloadID): completed,
-		} {
-			if exists, err := svc.hasMetadataCacheKey(ctx, key); err != nil || exists != want {
-				t.Fatalf("marker %q exists = %v, %v; want %v", key, exists, err, want)
-			}
-		}
-	}
-	assertMarkerState(false)
-	if _, err := st.WriterDB().ExecContext(ctx, `DROP TRIGGER block_pending_delete`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.persistDownloadCompletion(ctx, key, now); err != nil {
-		t.Fatal(err)
-	}
-	assertMarkerState(true)
 }

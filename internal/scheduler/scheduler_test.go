@@ -522,8 +522,11 @@ func TestRSSSyncGrabPollHardlinkImportWebhookLoop(t *testing.T) {
 		t.Fatalf("expected 1 torrent payload added, got %+v", added)
 	}
 
-	// Simulate download completion in remote client path.
+	// Simulate download completion in remote client path. The torrent's
+	// added time is its generation: without one it would never be removed.
+	addedAt := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	mockClient.setItems(download.DownloadItem{
+		AddedAt:      &addedAt,
 		DownloadID:   strings.ToUpper(torrentMeta.InfoHash),
 		Title:        "Story.of.Your.Life.2016.1080p.BluRay.x264-SPARKS",
 		Protocol:     domain.ProtocolTorrent,
@@ -722,8 +725,11 @@ func TestFailedDownloadBlocklistsAndRetriesSecondRelease(t *testing.T) {
 		t.Fatalf("expected BAD release grabbed first, got %+v", mockClient.snapshotAdded())
 	}
 
-	// Step 2: report BAD release as failed in download client.
+	// Step 2: report BAD release as failed in download client. Its added
+	// time names the torrent, so its cleanup is of a known generation.
+	badAdded := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	mockClient.setItems(download.DownloadItem{
+		AddedAt:    &badAdded,
 		DownloadID: strings.ToUpper(metaBad.InfoHash),
 		Title:      "Dune.2021.1080p.BluRay.x264-BAD",
 		Protocol:   domain.ProtocolTorrent,

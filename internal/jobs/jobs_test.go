@@ -196,3 +196,107 @@ func TestLiveListsJobsUntilTheyFinish(t *testing.T) {
 		t.Fatalf("live jobs after the item vanished: %+v, %v", live, err)
 	}
 }
+
+// Find maps what the client lists to a job: the job of the generation it
+// reports, else the open job still waiting for one, else the newest live
+// job of unknown generation, which is matched but never bound (an import
+// from before generations were recorded). A job of another generation is
+// not the item.
+func TestFindMatchesTheItemTheClientListsNow(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	q := st.ReadQueries()
+	find := func(downloadID, generation string) (sqlc.DownloadJob, error) {
+		return Find(ctx, q, 1, downloadID, generation)
+	}
+	if _, err := find("ABC", gen1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("nothing tracked: %v, want sql.ErrNoRows", err)
+	}
+	unbound := create(t, st, grab("ABC"))
+	if j, err := find("abc", gen1); err != nil || j.ID != unbound.ID {
+		t.Fatalf("the open grab takes the reported generation: %+v, %v", j, err)
+	}
+	bound := step(t, st, unbound.ID, domain.DownloadJobListed, gen1)
+	if j, err := find("ABC", gen1); err != nil || j.ID != bound.ID {
+		t.Fatalf("the bound generation: %+v, %v", j, err)
+	}
+	if _, err := find("ABC", gen2); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("another generation: %v, want sql.ErrNoRows", err)
+	}
+	if _, err := find("ABC", ""); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("no generation reported, only a bound job: %v, want sql.ErrNoRows", err)
+	}
+
+	legacy := insertLegacy(t, st, "OLD")
+	for _, g := range []string{gen1, ""} {
+		j, err := find("OLD", g)
+		if err != nil || j.ID != legacy {
+			t.Fatalf("a legacy import, %q reported: %+v, %v", g, j, err)
+		}
+		if j.Generation != "" {
+			t.Fatalf("finding a legacy import bound it: %+v", j)
+		}
+	}
+	// A new grab of the same ID is the open job, and comes first.
+	grabbed := create(t, st, grab("OLD"))
+	if j, err := find("OLD", gen1); err != nil || j.ID != grabbed.ID {
+		t.Fatalf("a new grab beside a legacy import: %+v, %v", j, err)
+	}
+}
+
+// insertLegacy inserts an import from before download jobs, as migration
+// 015 converts one: imported, generation unknown.
+func insertLegacy(t *testing.T, st *store.Store, downloadID string) int64 {
+	t.Helper()
+	res, err := st.WriterDB().ExecContext(context.Background(), `INSERT INTO download_jobs
+		(client_id, download_id, origin, media_type, movie_id, state, added_at, created_at, updated_at)
+		VALUES (1, ?, 'grab', 'movie', 7, 'imported', '', '', '')`, downloadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// Details change what a job shows, never where it is in its lifecycle.
+func TestSetDetailsKeepsTheLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	j := step(t, st, create(t, st, grab("ABC")).ID, domain.DownloadJobListed, gen1)
+	d := DetailsOf(j)
+	d.Title = "Arrival.2016.2160p"
+	d.Messages = []domain.TrackedDownloadStatusMessage{{Title: "Import blocked", Messages: []string{"why"}}}
+	got, err := SetDetails(ctx, st.WriteQueries(), j.ID, d, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ReleaseTitle != d.Title || got.State != j.State || got.Generation != j.Generation || got.Removal != j.Removal {
+		t.Fatalf("after details: %+v", got)
+	}
+	if back := DetailsOf(got); len(back.Messages) != 1 || back.Messages[0].Messages[0] != "why" {
+		t.Fatalf("messages read back as %+v", back.Messages)
+	}
+}
+
+// Imported downloads of unknown generation on clients that remove completed
+// downloads are the ones Telecine keeps that the user would expect removed.
+func TestCountKeptUnknownGeneration(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO download_clients (id, kind, name, remove_completed_downloads)
+		VALUES (1, 'qbittorrent', 'qbit', 1), (2, 'sabnzbd', 'sab', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	insertLegacy(t, st, "A")
+	insertLegacy(t, st, "B")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_jobs SET client_id = 2 WHERE download_id = 'B'`); err != nil {
+		t.Fatal(err)
+	}
+	create(t, st, grab("C"))
+	if n, err := CountKeptUnknownGeneration(ctx, st.ReadQueries()); err != nil || n != 1 {
+		t.Fatalf("kept = %d, %v; want 1", n, err)
+	}
+}
