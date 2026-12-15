@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -112,7 +113,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return Identity{}, err
 			}
 		}
-		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, o.mode&PreserveMeta != 0, func(staged Identity) error {
+		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, o.mode&PreserveMeta != 0, nil, func(staged Identity) error {
 			o.dstID = staged
 			return j.recordDstIdentity(ctx, o)
 		})
@@ -176,6 +177,11 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				err = fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 			}
 			return Identity{}, err
+		}
+		if o.dirMode != nil {
+			if err := fsys.ChmodDir(o.dst, *o.dirMode); err != nil {
+				return Identity{}, err
+			}
 		}
 		if info, err = fsys.Lstat(o.dst); err != nil {
 			return Identity{}, err
@@ -547,13 +553,21 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	}
 	if isEXDEV(err) {
 		// A copy that a crash interrupted left its temp file behind.
-		if err := j.removeTemp(o, o.recycle); err != nil {
+		if err := j.removeRecycleTemp(o); err != nil {
 			return err
 		}
-		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, opTempPath(o.recycle, o.id), o.srcID, true, func(staged Identity) error {
+		tmp, ferr := j.freeRecycleTemp(o)
+		if ferr != nil {
+			return ferr
+		}
+		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, tmp, o.srcID, true, func(sysID string) error {
+			// Recorded before any byte is written, so a retry can tell the
+			// temp file this op made from one it did not.
+			o.recycleID, o.recycleTmp = Identity{SysID: sysID}, tmp
+			return j.recordRecycleIdentity(ctx, o)
+		}, func(staged Identity) error {
 			// A retry verifies the copy by reading it; one the service
 			// cannot read with its final mode would keep the op open forever.
-			tmp := opTempPath(o.recycle, o.id)
 			f, err := fsys.Open(tmp)
 			if errors.Is(err, fs.ErrPermission) {
 				return refuse("recycle copy %q could not be read back: %v", tmp, err)
@@ -634,7 +648,8 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 // publish in the bin.
 func (j *Journal) recordRecycleIdentity(ctx context.Context, o *op) error {
 	return j.withTx(ctx, func(q *sqlc.Queries) error {
-		n, err := q.SetFileOpRecycleIdentity(ctx, sqlc.SetFileOpRecycleIdentityParams{RecycleIdentity: o.recycleID.encode(), ID: o.id})
+		rec := recycleCopy{Identity: o.recycleID, Staging: o.recycleTmp}
+		n, err := q.SetFileOpRecycleIdentity(ctx, sqlc.SetFileOpRecycleIdentityParams{RecycleIdentity: rec.encode(), ID: o.id})
 		if err == nil && n != 1 {
 			err = fmt.Errorf("stage recycle copy at %q: %s op %d is not committed", o.recycle, o.kind, o.seq)
 		}
@@ -677,6 +692,43 @@ func (j *Journal) removeTemp(o *op, path string) error {
 		return err
 	}
 	return syncDirs(j.fs, filepath.Dir(tmp))
+}
+
+// removeRecycleTemp removes the temp file an interrupted recycle copy of
+// op o left, once its recorded identity proves the op made it. Anything
+// else at that name is not the op's own and is left as it is.
+func (j *Journal) removeRecycleTemp(o *op) error {
+	tmp := o.recycleTmp
+	if tmp == "" {
+		tmp = opTempPath(o.recycle, o.id)
+	}
+	info, ok, err := exists(j.fs, tmp)
+	if err != nil || !ok || !info.Mode().IsRegular() || !o.recycleID.sameInode(j.fs, info) {
+		return err
+	}
+	if err := j.fs.Remove(tmp); err != nil {
+		return err
+	}
+	return syncDirs(j.fs, filepath.Dir(tmp))
+}
+
+// maxRecycleTemps bounds the staging names a recycle copy tries.
+const maxRecycleTemps = 100
+
+// freeRecycleTemp returns the first staging name for a recycle copy of op
+// o that nothing occupies: the op's own name, then numbered ones, so a
+// file the op cannot prove it made never blocks the recycle.
+func (j *Journal) freeRecycleTemp(o *op) (string, error) {
+	for n := range maxRecycleTemps {
+		tmp := opTempPath(o.recycle, o.id)
+		if n > 0 {
+			tmp = tempPathFor(o.recycle + "." + strconv.FormatInt(o.id, 10) + "." + strconv.Itoa(n))
+		}
+		if _, ok, err := exists(j.fs, tmp); err != nil || !ok {
+			return tmp, err
+		}
+	}
+	return "", refuse("every staging name for a recycle copy to %q is taken", o.recycle)
 }
 
 // removeDir removes the directory of a committed remove_dir op if it is
@@ -1143,7 +1195,9 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 }
 
 // syncTree flushes every regular file and directory under dir, children
-// before the directory that names them. Symlinks are not followed.
+// before the directory that names them. Symlinks are not followed. A file
+// the service cannot open is skipped: it cannot hold data the service
+// wrote and has yet to flush, and moving it needs no access to it.
 func syncTree(ctx context.Context, fsys pathFS, dir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1164,7 +1218,7 @@ func syncTree(ctx context.Context, fsys pathFS, dir string) error {
 			if err != nil {
 				return err
 			}
-			if err := syncFile(fsys, p, info); err != nil {
+			if err := syncFile(fsys, p, info); err != nil && !errors.Is(err, fs.ErrPermission) {
 				return err
 			}
 		}

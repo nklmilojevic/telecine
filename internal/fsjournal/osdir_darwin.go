@@ -19,3 +19,9 @@ func setModTime(fd int, mtime time.Time) error {
 	tv := unix.NsecToTimeval(mtime.UnixNano())
 	return unix.Futimes(fd, []unix.Timeval{tv, tv})
 }
+
+// chmodAt sets the mode of the entry name of the directory dirfd without
+// following a symlink.
+func chmodAt(dirfd int, name string, mode uint32) error {
+	return unix.Fchmodat(dirfd, name, mode, unix.AT_SYMLINK_NOFOLLOW)
+}

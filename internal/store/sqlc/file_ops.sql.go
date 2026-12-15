@@ -283,6 +283,55 @@ func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]Fil
 	return items, nil
 }
 
+const listKeptByLegacyRecoveryForMedia = `-- name: ListKeptByLegacyRecoveryForMedia :many
+SELECT f.src, f.kind, f.dst FROM file_ops f
+WHERE f.status = 'aborted' AND EXISTS (
+  SELECT 1 FROM file_ops k
+  WHERE k.group_id = f.group_id
+    AND k.media_type = ?1 AND k.media_id = ?2
+    AND k.kind = 'remove_dir' AND k.status = 'aborted' AND k.dst <> ''
+)
+ORDER BY f.id
+`
+
+type ListKeptByLegacyRecoveryForMediaParams struct {
+	MediaType string `json:"media_type"`
+	MediaID   int64  `json:"media_id"`
+}
+
+type ListKeptByLegacyRecoveryForMediaRow struct {
+	Src  string `json:"src"`
+	Kind string `json:"kind"`
+	Dst  string `json:"dst"`
+}
+
+// Every path recovery kept in a group where it kept a folder naming the
+// media's catalog folder as its keeper, and that keeper for the kept
+// folders: the folder the media's catalog row named when it was kept. The
+// journal's own folder removals name no keeper.
+func (q *Queries) ListKeptByLegacyRecoveryForMedia(ctx context.Context, arg ListKeptByLegacyRecoveryForMediaParams) ([]ListKeptByLegacyRecoveryForMediaRow, error) {
+	rows, err := q.db.QueryContext(ctx, listKeptByLegacyRecoveryForMedia, arg.MediaType, arg.MediaID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListKeptByLegacyRecoveryForMediaRow{}
+	for rows.Next() {
+		var i ListKeptByLegacyRecoveryForMediaRow
+		if err := rows.Scan(&i.Src, &i.Kind, &i.Dst); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOpenFileOps = `-- name: ListOpenFileOps :many
 SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
 WHERE status IN ('intent', 'applied')

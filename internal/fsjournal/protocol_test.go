@@ -2059,3 +2059,50 @@ func TestApplyDoesNotAdoptADirectoryAtAMakeDirsStagingNameItNeverMade(t *testing
 	assertMissing(t, stage)
 	assertMissing(t, dst)
 }
+
+// A file at the name a recycle copy across filesystems stages under that
+// the op never recorded, such as the empty temp a crash between creating
+// it and recording its identity leaves, or one someone else put there, is
+// not the op's own: the retire stages its copy under a fresh name, leaves
+// that file as it is and still recycles the old file.
+func TestARecycleCopyStagesBesideAFileAlreadyAtItsStagingName(t *testing.T) {
+	for _, tc := range []struct{ name, content string }{
+		{"left by a crash before it was recorded", ""},
+		{"someone else's", "someone else's"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newFaultEnv(t)
+			ctx := context.Background()
+			g, bin := recycleOld(t, e)
+			e.fs.armAlways("exdev-into", "/library/.recycle")
+			tmp := fsjournal.OpTempPath(bin, opOfKind(t, e.st, "retire").ID)
+			if err := e.ffs.Mkdir(filepath.Dir(bin), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			w, err := e.ffs.CreateExcl(tmp, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(tc.content)); err != nil {
+				t.Fatal(err)
+			}
+			_ = w.Close()
+			if _, err := g.Finish(ctx); err != nil {
+				t.Fatalf("finish: %v", err)
+			}
+			if f, ok := e.ffs.Tree()[tmp]; !ok || f.Content != sha(tc.content) {
+				t.Fatalf("the file at the staging name %q was removed or changed", tmp)
+			}
+			if e.content(bin) != sha("old") {
+				t.Fatalf("bin entry %q does not hold the old file", bin)
+			}
+			if _, ok := e.ffs.Tree()["/library/M/old.mkv"]; ok {
+				t.Fatal("the retired file was put back")
+			}
+			e.lock.Unlock()
+			if report, err := e.j.Recover(ctx); err != nil || len(report.Problems) != 0 {
+				t.Fatalf("recover: %v %+v", err, report.Problems)
+			}
+		})
+	}
+}

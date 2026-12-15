@@ -1,4 +1,6 @@
-package v3
+// Package mounts tells mount points apart from the directories around them,
+// including bind mounts of the same filesystem.
+package mounts
 
 import (
 	"bufio"

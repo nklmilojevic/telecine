@@ -241,9 +241,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err := s.loadSupersededAPIKeys(context.Background()); err != nil {
 		return nil, fmt.Errorf("load superseded api key fingerprints: %w", err)
 	}
-	if s.store != nil {
-		s.reconcilePendingMovieMoves(context.Background())
-	}
 
 	s.registerRoutes()
 	s.handler = s.buildHandler()

@@ -37,6 +37,9 @@ type World struct {
 	Store      *store.Store
 	Client     *FakeClient
 	Now        time.Time
+	// FS is the filesystem the run's services change files through, with
+	// the crasher's abort points.
+	FS fsjournal.FS
 }
 
 // Scenario is one lifecycle operation run against a fresh World.
@@ -50,7 +53,8 @@ type Scenario struct {
 	// payload, in their dry run.
 	RemovesDownload bool
 	// RequiredSteps must each be a substring of some "kind detail" the dry run
-	// reaches, so a scenario cannot silently take another code path.
+	// reaches, so a scenario cannot silently take another code path. One
+	// ending in "$" must be a whole "kind detail".
 	RequiredSteps []string
 	// NoAbortPoints scenarios are expected to change nothing: their dry run
 	// must reach no abort point, and is still checked.
@@ -281,6 +285,7 @@ func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, erro
 		cfg.FS = fsjournal.OS{}
 	}
 	cfg.FS = crasher.FS(cfg.FS)
+	w.FS = cfg.FS
 	imp := importer.New(w.Store, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
 	return scheduler.NewService(scheduler.ServiceConfig{
 		Store:                 w.Store,

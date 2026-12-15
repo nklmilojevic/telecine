@@ -21,6 +21,7 @@ type pathFS interface {
 	Open(name string) (File, error)
 	CreateExcl(name string, perm fs.FileMode) (File, error)
 	Mkdir(name string, perm fs.FileMode) error
+	ChmodDir(name string, mode fs.FileMode) error
 	Link(oldname, newname string) error
 	RenameNoReplace(oldpath, newpath string) error
 	Rename(oldpath, newpath string) error
@@ -231,6 +232,22 @@ func (r *rootedFS) CreateExcl(name string, perm fs.FileMode) (f File, err error)
 
 func (r *rootedFS) Mkdir(name string, perm fs.FileMode) error {
 	return r.at(name, func(d Dir, n string) error { return d.Mkdir(n, perm) })
+}
+
+// ChmodDir sets the mode of the directory at name and syncs it, so the mode
+// is durable with the group's later syncs.
+func (r *rootedFS) ChmodDir(name string, mode fs.FileMode) error {
+	return r.at(name, func(d Dir, n string) error {
+		if err := d.ChmodDir(n, mode); err != nil {
+			return err
+		}
+		sub, err := d.OpenDir(n)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = sub.Close() }()
+		return sub.Sync()
+	})
 }
 
 func (r *rootedFS) Link(oldname, newname string) error {

@@ -1,4 +1,4 @@
-package v3
+package mounts
 
 import (
 	"fmt"
@@ -19,13 +19,16 @@ func cBytesToString[T ~int8 | ~uint8](buf []T) string {
 	return string(out)
 }
 
-type mountBoundaryChecker struct {
+// Checker tells whether paths below a root are on the root's own mount.
+type Checker struct {
 	rootDev       uint64
 	rootFsid      unix.Fsid
 	rootMntOnName string
 }
 
-func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo, _ bool) (*mountBoundaryChecker, error) {
+// NewChecker returns a Checker for the root at rootPath, which rootInfo
+// describes without following a final symlink.
+func NewChecker(rootPath string, rootInfo fs.FileInfo) (*Checker, error) {
 	if rootInfo == nil {
 		return nil, fmt.Errorf("cannot verify mount boundary for root %q: missing file info", rootPath)
 	}
@@ -37,14 +40,16 @@ func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo, _ bool) (*mo
 	if err := unix.Statfs(rootPath, &rootFS); err != nil {
 		return nil, fmt.Errorf("statfs root %q: %w", rootPath, err)
 	}
-	return &mountBoundaryChecker{
+	return &Checker{
 		rootDev:       uint64(sa.Dev),
 		rootFsid:      rootFS.Fsid,
 		rootMntOnName: cBytesToString(rootFS.Mntonname[:]),
 	}, nil
 }
 
-func (c *mountBoundaryChecker) sameMount(entryPath string, entryInfo fs.FileInfo) (bool, error) {
+// SameMount reports whether the entry at entryPath, which entryInfo
+// describes, is on the root's mount: neither a mount point nor below one.
+func (c *Checker) SameMount(entryPath string, entryInfo fs.FileInfo) (bool, error) {
 	if entryInfo == nil {
 		return false, fmt.Errorf("cannot verify mount boundary for %q: missing file info", entryPath)
 	}
@@ -71,12 +76,4 @@ func (c *mountBoundaryChecker) sameMount(entryPath string, entryInfo fs.FileInfo
 		return false, nil
 	}
 	return true, nil
-}
-
-func sameMountBoundary(rootPath string, rootInfo fs.FileInfo, entryPath string, entryInfo fs.FileInfo) (bool, error) {
-	c, err := newMountBoundaryChecker(rootPath, rootInfo, false)
-	if err != nil {
-		return false, err
-	}
-	return c.sameMount(entryPath, entryInfo)
 }

@@ -1,6 +1,6 @@
 //go:build linux
 
-package v3
+package mounts
 
 import (
 	"fmt"
@@ -20,17 +20,19 @@ const (
 
 var linuxLiveMountIDFn = linuxLiveMountID
 
-type mountBoundaryChecker struct {
+// Checker tells whether paths below a root are on the root's own mount.
+type Checker struct {
 	rootDev        uint64
 	rootMountID    uint64
 	idSpace        linuxMountIDSpace
-	requireLive    bool
 	mountInfoRead  bool
 	mountInfoTable *mountInfoTable
 	mountInfoError error
 }
 
-func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo, requireLive bool) (*mountBoundaryChecker, error) {
+// NewChecker returns a Checker for the root at rootPath, which rootInfo
+// describes without following a final symlink.
+func NewChecker(rootPath string, rootInfo fs.FileInfo) (*Checker, error) {
 	if rootInfo == nil {
 		return nil, fmt.Errorf("cannot verify mount boundary for root %q: missing file info", rootPath)
 	}
@@ -38,7 +40,7 @@ func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo, requireLive 
 	if !okA || sa == nil {
 		return nil, fmt.Errorf("cannot verify mount boundary for root %q: missing stat_t", rootPath)
 	}
-	c := &mountBoundaryChecker{rootDev: sa.Dev, requireLive: requireLive}
+	c := &Checker{rootDev: sa.Dev}
 	id, space, err := c.detectMountID(rootPath, 0)
 	if err != nil {
 		return nil, fmt.Errorf("determine mount identity for root %q: %w", rootPath, err)
@@ -48,7 +50,9 @@ func newMountBoundaryChecker(rootPath string, rootInfo fs.FileInfo, requireLive 
 	return c, nil
 }
 
-func (c *mountBoundaryChecker) sameMount(entryPath string, entryInfo fs.FileInfo) (bool, error) {
+// SameMount reports whether the entry at entryPath, which entryInfo
+// describes, is on the root's mount: neither a mount point nor below one.
+func (c *Checker) SameMount(entryPath string, entryInfo fs.FileInfo) (bool, error) {
 	if entryInfo == nil {
 		return false, fmt.Errorf("cannot verify mount boundary for %q: missing file info", entryPath)
 	}
@@ -66,17 +70,9 @@ func (c *mountBoundaryChecker) sameMount(entryPath string, entryInfo fs.FileInfo
 	return c.rootMountID == entryMntID, nil
 }
 
-func sameMountBoundary(rootPath string, rootInfo fs.FileInfo, entryPath string, entryInfo fs.FileInfo) (bool, error) {
-	c, err := newMountBoundaryChecker(rootPath, rootInfo, false)
-	if err != nil {
-		return false, err
-	}
-	return c.sameMount(entryPath, entryInfo)
-}
-
-func (c *mountBoundaryChecker) detectMountID(path string, requiredSpace linuxMountIDSpace) (uint64, linuxMountIDSpace, error) {
+func (c *Checker) detectMountID(path string, requiredSpace linuxMountIDSpace) (uint64, linuxMountIDSpace, error) {
 	id, space, err := linuxLiveMountIDFn(path, requiredSpace)
-	if err == nil || c.requireLive || requiredSpace == linuxMountIDUnique {
+	if err == nil || requiredSpace == linuxMountIDUnique {
 		return id, space, err
 	}
 
@@ -118,7 +114,7 @@ func linuxLiveMountID(path string, requiredSpace linuxMountIDSpace) (uint64, lin
 	return id, linuxMountIDLegacy, nil
 }
 
-func (c *mountBoundaryChecker) cachedMountInfoTable() (*mountInfoTable, error) {
+func (c *Checker) cachedMountInfoTable() (*mountInfoTable, error) {
 	if !c.mountInfoRead {
 		c.mountInfoRead = true
 		data, err := os.ReadFile("/proc/self/mountinfo")

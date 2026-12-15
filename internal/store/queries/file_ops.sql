@@ -67,3 +67,17 @@ ORDER BY f.id;
 -- Retirements and removals of the file at src that the journal did not do.
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
+
+-- name: ListKeptByLegacyRecoveryForMedia :many
+-- Every path recovery kept in a group where it kept a folder naming the
+-- media's catalog folder as its keeper, and that keeper for the kept
+-- folders: the folder the media's catalog row named when it was kept. The
+-- journal's own folder removals name no keeper.
+SELECT f.src, f.kind, f.dst FROM file_ops f
+WHERE f.status = 'aborted' AND EXISTS (
+  SELECT 1 FROM file_ops k
+  WHERE k.group_id = f.group_id
+    AND k.media_type = sqlc.arg(media_type) AND k.media_id = sqlc.arg(media_id)
+    AND k.kind = 'remove_dir' AND k.status = 'aborted' AND k.dst <> ''
+)
+ORDER BY f.id;

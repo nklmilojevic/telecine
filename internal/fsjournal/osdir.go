@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -144,6 +145,34 @@ func (f osFile) SetModTime(mtime time.Time) error {
 func (d *osDir) Mkdir(name string, perm fs.FileMode) error {
 	if err := unix.Mkdirat(d.fd(), name, uint32(perm.Perm())); err != nil {
 		return d.pathErr("mkdir", name, err)
+	}
+	return nil
+}
+
+func (d *osDir) ChmodDir(name string, mode fs.FileMode) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(d.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return d.pathErr("chmod", name, err)
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+	case unix.S_IFLNK:
+		return d.pathErr("chmod", name, ErrSymlinkInPath)
+	default:
+		return d.pathErr("chmod", name, syscall.ENOTDIR)
+	}
+	m := uint32(mode.Perm())
+	if mode&fs.ModeSetuid != 0 {
+		m |= unix.S_ISUID
+	}
+	if mode&fs.ModeSetgid != 0 {
+		m |= unix.S_ISGID
+	}
+	if mode&fs.ModeSticky != 0 {
+		m |= unix.S_ISVTX
+	}
+	if err := chmodAt(d.fd(), name, m); err != nil {
+		return d.pathErr("chmod", name, err)
 	}
 	return nil
 }

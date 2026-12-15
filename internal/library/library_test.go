@@ -1914,11 +1914,13 @@ func TestRefreshMovieCoordinatesWithConcurrentMove(t *testing.T) {
 		},
 	}
 
+	var gate renameGate
 	svc, err := library.NewService(library.ServiceConfig{
 		Store:     st,
 		Provider:  provider,
 		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
 		Now:       func() time.Time { return now },
+		FS:        gate.fs(),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -1954,14 +1956,9 @@ func TestRefreshMovieCoordinatesWithConcurrentMove(t *testing.T) {
 	moveB.Path = dirB
 	moveBErrCh := make(chan error, 1)
 	go func() {
-		_, merr := svc.UpdateMovieWithMove(ctx, moveB, library.MovieMoveHooks{
+		_, merr := svc.UpdateMovieWithMove(ctx, moveB, library.MovieUpdateOptions{
 			ExpectedOldPath: &oldDir,
-			MoveDir: func(newPath string) (bool, error) {
-				if err := os.Rename(oldDir, newPath); err != nil {
-					return false, err
-				}
-				return true, nil
-			},
+			MoveFiles:       true,
 		})
 		moveBErrCh <- merr
 	}()
@@ -2007,28 +2004,16 @@ func TestRefreshMovieCoordinatesWithConcurrentMove(t *testing.T) {
 
 	// Interleaving 2: Move holds per-movie lock inside MoveDir while RefreshMovie finishes lookup
 	// and waits on lockMovie(id); RefreshMovie must observe and preserve dirC after the move commits.
-	moveEntered := make(chan struct{})
-	moveRelease := make(chan struct{})
+	moveEntered, moveRelease := gate.arm()
 	dirC := filepath.Join(rootC, "Refresh Race (2024)")
 	moveErrCh := make(chan error, 1)
 	go func() {
 		moveC := *after1
 		moveC.RootFolderPath = rootC
 		moveC.Path = dirC
-		_, merr := svc.UpdateMovieWithMove(ctx, moveC, library.MovieMoveHooks{
+		_, merr := svc.UpdateMovieWithMove(ctx, moveC, library.MovieUpdateOptions{
 			ExpectedOldPath: &dirB,
-			MoveDir: func(newPath string) (bool, error) {
-				close(moveEntered)
-				select {
-				case <-moveRelease:
-				case <-ctx.Done():
-					return false, ctx.Err()
-				}
-				if err := os.Rename(dirB, newPath); err != nil {
-					return false, err
-				}
-				return true, nil
-			},
+			MoveFiles:       true,
 		})
 		moveErrCh <- merr
 	}()
@@ -2170,18 +2155,19 @@ func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
 		},
 	}
 
+	var gate renameGate
 	svc, err := library.NewService(library.ServiceConfig{
 		Store:     st,
 		Provider:  provider,
 		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
 		Now:       func() time.Time { return now },
+		FS:        gate.fs(),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	moveEntered := make(chan struct{})
-	moveRelease := make(chan struct{})
+	moveEntered, moveRelease := gate.arm()
 	var releaseMoveOnce sync.Once
 	releaseMove := func() {
 		releaseMoveOnce.Do(func() { close(moveRelease) })
@@ -2205,16 +2191,9 @@ func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
 		moved := *cur
 		moved.RootFolderPath = rootB
 		moved.Path = dirB
-		_, merr := svc.UpdateMovieWithMove(ctx, moved, library.MovieMoveHooks{
+		_, merr := svc.UpdateMovieWithMove(ctx, moved, library.MovieUpdateOptions{
 			ExpectedOldPath: &oldDir,
-			MoveDir: func(newPath string) (bool, error) {
-				close(moveEntered)
-				<-moveRelease
-				if err := os.Rename(oldDir, newPath); err != nil {
-					return false, err
-				}
-				return true, nil
-			},
+			MoveFiles:       true,
 		})
 		moveErrCh <- merr
 	}()
@@ -2255,7 +2234,7 @@ func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
 	runCanceledMutation("UpdateMovieWithMove", func() error {
 		updateCtx, cancelUpdate := context.WithTimeout(ctx, 40*time.Millisecond)
 		defer cancelUpdate()
-		_, err := svc.UpdateMovieWithMove(updateCtx, edit, library.MovieMoveHooks{})
+		_, err := svc.UpdateMovieWithMove(updateCtx, edit, library.MovieUpdateOptions{})
 		return err
 	})
 	runCanceledMutation("RefreshMovie", func() error {

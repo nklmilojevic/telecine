@@ -1,6 +1,8 @@
 package fsjournal
 
 import (
+	"errors"
+	"strconv"
 	"time"
 	"unsafe"
 
@@ -24,4 +26,20 @@ func setModTime(fd int, mtime time.Time) error {
 		return errno
 	}
 	return nil
+}
+
+// chmodAt sets the mode of the entry name of the directory dirfd without
+// following a symlink. Kernels without fchmodat2 change it through a
+// path-only descriptor of the entry, as the C library does.
+func chmodAt(dirfd int, name string, mode uint32) error {
+	err := unix.Fchmodat(dirfd, name, mode, unix.AT_SYMLINK_NOFOLLOW)
+	if !errors.Is(err, unix.EOPNOTSUPP) {
+		return err
+	}
+	fd, err := unix.Openat(dirfd, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return unix.Chmod("/proc/self/fd/"+strconv.Itoa(fd), mode)
 }

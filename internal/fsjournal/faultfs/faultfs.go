@@ -36,8 +36,8 @@ type node struct {
 	mtime        time.Time
 	durableData  []byte
 	durableMtime time.Time
-	// durablePerm is the mode a crash restores: like mtime, a file's mode
-	// is durable once the file is synced.
+	// durablePerm is the mode a crash restores: a file's mode is durable
+	// once the file is synced, a directory's once the directory is.
 	durablePerm fs.FileMode
 }
 
@@ -122,9 +122,8 @@ func (f *FS) newNode(dir bool, perm fs.FileMode, path string, parent *node) *nod
 			dev = parent.dev
 		}
 	}
-	n := &node{ino: f.nextIno, dev: dev, dir: dir, perm: perm, mtime: f.tick()}
+	n := &node{ino: f.nextIno, dev: dev, dir: dir, perm: perm, durablePerm: perm, mtime: f.tick()}
 	n.durableMtime = n.mtime
-	n.durablePerm = perm
 	if dir {
 		n.entries = make(map[string]*node)
 	} else {
@@ -252,6 +251,16 @@ func (f *FS) Crash() {
 		n.mtime = n.durableMtime
 		n.perm = n.durablePerm
 	}
+	var restorePerms func(n *node)
+	restorePerms = func(n *node) {
+		n.perm = n.durablePerm
+		for _, c := range n.entries {
+			if c.dir {
+				restorePerms(c)
+			}
+		}
+	}
+	restorePerms(f.root)
 	f.crashed, f.failAt, f.steps = false, 0, 0
 	f.gen++
 	f.checkDirsLinkedOnce()
@@ -527,6 +536,7 @@ func readDir(n *node) []fs.DirEntry {
 // record makes every earlier record durable that touched a directory it
 // touches, as a journaling filesystem commits in order.
 func (f *FS) syncDir(n *node) {
+	n.durablePerm = n.perm
 	dirs := map[*node]bool{n: true}
 	durable := make(map[*record]bool)
 	for i := len(f.pending) - 1; i >= 0; i-- {
@@ -596,6 +606,28 @@ func (f *FS) Mkdir(name string, perm fs.FileMode) error {
 		return err
 	}
 	return f.mkdir(e, perm)
+}
+
+// ChmodDir sets the mode of the directory at name; a crash undoes it until
+// the directory is synced.
+func (f *FS) ChmodDir(name string, mode fs.FileMode) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step(); err != nil {
+		return err
+	}
+	e, err := f.lookup("chmod", name)
+	if err != nil {
+		return err
+	}
+	if err := e.must("chmod"); err != nil {
+		return err
+	}
+	if !e.n.dir {
+		return pathErr("chmod", e.path, syscall.ENOTDIR)
+	}
+	e.n.perm = mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	return nil
 }
 
 func (f *FS) Link(oldname, newname string) error {
@@ -942,6 +974,28 @@ func (d *dir) RemoveDir(name string) error {
 		return pathErr("rmdir", e.path, syscall.ENOTDIR)
 	}
 	return d.fs.remove(e)
+}
+
+// ChmodDir sets the mode of the directory entry name; a crash undoes it
+// until that directory is synced.
+func (d *dir) ChmodDir(name string, mode fs.FileMode) error {
+	d.fs.mu.Lock()
+	defer d.fs.mu.Unlock()
+	if err := d.fs.step(); err != nil {
+		return err
+	}
+	if err := d.usable("chmod"); err != nil {
+		return err
+	}
+	n, ok := d.n.entries[name]
+	if !ok {
+		return pathErr("chmod", filepath.Join(d.path, name), syscall.ENOENT)
+	}
+	if !n.dir {
+		return pathErr("chmod", filepath.Join(d.path, name), syscall.ENOTDIR)
+	}
+	n.perm = mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	return nil
 }
 
 func (d *dir) Sync() error {

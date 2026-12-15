@@ -44,6 +44,9 @@ type ServiceConfig struct {
 	Organizer *organizer.Builder
 	Enricher  metadata.RatingEnricher
 	Now       func() time.Time
+	// FS is the filesystem movie moves run on through the file journal;
+	// nil is the operating system's.
+	FS fsjournal.FS
 }
 
 // AddMovieRequest describes parameters for adding a movie to the library.
@@ -61,24 +64,18 @@ type AddMovieRequest struct {
 type DeleteOptions struct {
 	DeleteFiles        bool `json:"deleteFiles"`
 	AddImportExclusion bool `json:"addImportExclusion"`
-	// BeforeDelete may reconcile pending filesystem work under the movie lock.
-	BeforeDelete func(context.Context, int64) error `json:"-"`
 }
 
-// MovieMoveHooks controls optional filesystem move behavior during UpdateMovieWithMove.
-type MovieMoveHooks struct {
+// MovieUpdateOptions controls UpdateMovieWithMove.
+type MovieUpdateOptions struct {
 	// ExpectedOldPath, when non-nil, must match the movie's current persisted path under
-	// the per-movie lock before MoveDir runs; otherwise ErrMoviePathConflict is returned.
+	// the per-movie lock; otherwise ErrMoviePathConflict is returned.
 	ExpectedOldPath *string
 	// Edit reapplies a partial update to the current movie under the lock.
 	Edit func(domain.Movie) domain.Movie
-	// MoveDir moves the movie directory on disk to newPath before the DB transaction commits.
-	MoveDir func(newPath string) (moved bool, err error)
-	// RollbackDir reverts the filesystem move if the DB transaction fails after MoveDir succeeded.
-	RollbackDir func(newPath string) error
-	// CleanupDir removes any staged source artifacts after the DB transaction commits.
-	// Cleanup is best-effort and does not roll back the committed move.
-	CleanupDir func(newPath string) error
+	// MoveFiles moves the movie's folder on disk to the updated path, in
+	// the same journal group as the catalog update.
+	MoveFiles bool
 }
 
 // Service manages movie lookup, persistence, refresh, and deletion.
@@ -88,6 +85,7 @@ type Service struct {
 	organizer *organizer.Builder
 	enricher  metadata.RatingEnricher
 	nowFn     func() time.Time
+	fs        fsjournal.FS
 }
 
 // NewService constructs a library Service.
@@ -103,12 +101,17 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	fsys := cfg.FS
+	if fsys == nil {
+		fsys = fsjournal.OS{}
+	}
 	return &Service{
 		store:     cfg.Store,
 		provider:  cfg.Provider,
 		organizer: org,
 		enricher:  cfg.Enricher,
 		nowFn:     nowFn,
+		fs:        fsys,
 	}, nil
 }
 
@@ -403,19 +406,18 @@ func (s *Service) ListMovies(ctx context.Context) ([]domain.Movie, error) {
 
 // UpdateMovie updates an existing movie record and its tag associations atomically.
 func (s *Service) UpdateMovie(ctx context.Context, movie domain.Movie) (*domain.Movie, error) {
-	return s.UpdateMovieWithMove(ctx, movie, MovieMoveHooks{})
+	return s.UpdateMovieWithMove(ctx, movie, MovieUpdateOptions{})
 }
 
 // UpdateMovieWithMove serializes updates for movie.ID, validates the updated movie,
-// optionally verifies the expected persisted path and moves its directory on disk,
-// and commits the movie record, tag associations, and (when moved) movie file paths in one transaction.
-// If the database transaction fails after MoveDir succeeds, RollbackDir is invoked and any rollback
-// error is surfaced alongside the transaction error. After the transaction commits, CleanupDir (if set)
-// is invoked best-effort to remove staged source artifacts.
+// optionally verifies the expected persisted path, and commits the movie record and
+// tag associations. With MoveFiles it moves the movie's folder to the updated path as
+// one journal group whose commit also rewrites the movie file paths, so a crash at
+// any point leaves the folder and the catalog agreeing.
 func (s *Service) UpdateMovieWithMove(
 	ctx context.Context,
 	movie domain.Movie,
-	hooks MovieMoveHooks,
+	opts MovieUpdateOptions,
 ) (*domain.Movie, error) {
 	if movie.ID <= 0 {
 		return nil, ErrMovieNotFound
@@ -425,6 +427,9 @@ func (s *Service) UpdateMovieWithMove(
 		return nil, err
 	}
 	defer lock.Unlock()
+	if err := s.SettleMovie(ctx, lock); err != nil {
+		return nil, err
+	}
 
 	curRow, err := s.store.ReadQueries().GetMovie(ctx, movie.ID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -433,15 +438,15 @@ func (s *Service) UpdateMovieWithMove(
 	if err != nil {
 		return nil, fmt.Errorf("get movie %d before update: %w", movie.ID, err)
 	}
-	if hooks.ExpectedOldPath != nil && filepath.Clean(curRow.Path) != filepath.Clean(*hooks.ExpectedOldPath) {
-		return nil, fmt.Errorf("%w: expected %q, found %q", ErrMoviePathConflict, *hooks.ExpectedOldPath, curRow.Path)
+	if opts.ExpectedOldPath != nil && filepath.Clean(curRow.Path) != filepath.Clean(*opts.ExpectedOldPath) {
+		return nil, fmt.Errorf("%w: expected %q, found %q", ErrMoviePathConflict, *opts.ExpectedOldPath, curRow.Path)
 	}
-	if hooks.Edit != nil {
+	if opts.Edit != nil {
 		current, err := s.GetMovie(ctx, movie.ID)
 		if err != nil {
 			return nil, err
 		}
-		movie = hooks.Edit(*current)
+		movie = opts.Edit(*current)
 		movie.ID = curRow.ID
 	}
 	cleaned, err := s.validateMovieUpdate(ctx, movie)
@@ -452,84 +457,78 @@ func (s *Service) UpdateMovieWithMove(
 		return nil, err
 	}
 
-	var moved bool
-	if hooks.MoveDir != nil {
-		moved, err = hooks.MoveDir(cleaned.Path)
+	tags := dedupeInt64s(cleaned.Tags)
+	write := func(moved bool) func(q *sqlc.Queries) error {
+		return func(q *sqlc.Queries) error { return writeMovieUpdate(ctx, q, cleaned, tags, moved) }
+	}
+	if opts.MoveFiles {
+		moved, err := s.moveMovie(ctx, lock, cleaned.ID, curRow.Path, cleaned.Path, write(true))
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	tags := dedupeInt64s(cleaned.Tags)
-	withTx := s.store.WithTx
-	if moved {
-		withTx = s.store.WithDurableTx
-	}
-	if err := withTx(ctx, func(q *sqlc.Queries) error {
-		params, err := toUpdateMovieParams(cleaned)
-		if err != nil {
-			return err
-		}
-		if _, err := q.UpdateMovie(ctx, params); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrMovieNotFound
-			}
-			return fmt.Errorf("update movie %d: %w", cleaned.ID, err)
-		}
-		if err := q.ClearMovieTags(ctx, cleaned.ID); err != nil {
-			return fmt.Errorf("clear movie tags %d: %w", cleaned.ID, err)
-		}
-		for _, tagID := range tags {
-			if err := q.AddMovieTag(ctx, sqlc.AddMovieTagParams{
-				MovieID: cleaned.ID,
-				TagID:   tagID,
-			}); err != nil {
-				return fmt.Errorf("add movie tag %d: %w", tagID, err)
-			}
-		}
 		if moved {
-			mfs, err := q.ListMovieFilesByMovie(ctx, cleaned.ID)
-			if err != nil {
-				return fmt.Errorf("list movie files: %w", err)
-			}
-			for _, mf := range mfs {
-				if !filepath.IsLocal(mf.RelativePath) || filepath.Clean(mf.RelativePath) == "." || hasDotDot(mf.RelativePath) {
-					return fmt.Errorf("cannot move movie file %d: invalid relative path %q", mf.ID, mf.RelativePath)
-				}
-				newFilePath := filepath.Join(cleaned.Path, mf.RelativePath)
-				if _, err := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
-					ID:               mf.ID,
-					RelativePath:     mf.RelativePath,
-					Path:             newFilePath,
-					Size:             mf.Size,
-					OriginalFilePath: mf.OriginalFilePath,
-					SceneName:        mf.SceneName,
-					ReleaseGroup:     mf.ReleaseGroup,
-					Edition:          mf.Edition,
-					QualityJson:      mf.QualityJson,
-					LanguagesJson:    mf.LanguagesJson,
-					IndexerFlags:     mf.IndexerFlags,
-					MediaInfoJson:    mf.MediaInfoJson,
-				}); err != nil {
-					return fmt.Errorf("update movie file %d path: %w", mf.ID, err)
-				}
-			}
+			return s.GetMovie(ctx, cleaned.ID)
 		}
-		return nil
-	}); err != nil {
-		if moved && hooks.RollbackDir != nil {
-			if rbErr := hooks.RollbackDir(cleaned.Path); rbErr != nil {
-				return nil, fmt.Errorf("%w (rollback filesystem move failed: %v)", err, rbErr)
-			}
-		}
+	}
+	if err := s.store.WithTx(ctx, write(false)); err != nil {
 		return nil, err
 	}
-
-	if moved && hooks.CleanupDir != nil {
-		_ = hooks.CleanupDir(cleaned.Path)
-	}
-
 	return s.GetMovie(ctx, cleaned.ID)
+}
+
+// writeMovieUpdate writes the movie record and its tags and, when its
+// folder moved, the paths of its files below the new folder.
+func writeMovieUpdate(ctx context.Context, q *sqlc.Queries, cleaned domain.Movie, tags []int64, moved bool) error {
+	params, err := toUpdateMovieParams(cleaned)
+	if err != nil {
+		return err
+	}
+	if _, err := q.UpdateMovie(ctx, params); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMovieNotFound
+		}
+		return fmt.Errorf("update movie %d: %w", cleaned.ID, err)
+	}
+	if err := q.ClearMovieTags(ctx, cleaned.ID); err != nil {
+		return fmt.Errorf("clear movie tags %d: %w", cleaned.ID, err)
+	}
+	for _, tagID := range tags {
+		if err := q.AddMovieTag(ctx, sqlc.AddMovieTagParams{
+			MovieID: cleaned.ID,
+			TagID:   tagID,
+		}); err != nil {
+			return fmt.Errorf("add movie tag %d: %w", tagID, err)
+		}
+	}
+	if moved {
+		mfs, err := q.ListMovieFilesByMovie(ctx, cleaned.ID)
+		if err != nil {
+			return fmt.Errorf("list movie files: %w", err)
+		}
+		for _, mf := range mfs {
+			if !filepath.IsLocal(mf.RelativePath) || filepath.Clean(mf.RelativePath) == "." || hasDotDot(mf.RelativePath) {
+				return fmt.Errorf("cannot move movie file %d: invalid relative path %q", mf.ID, mf.RelativePath)
+			}
+			newFilePath := filepath.Join(cleaned.Path, mf.RelativePath)
+			if _, err := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
+				ID:               mf.ID,
+				RelativePath:     mf.RelativePath,
+				Path:             newFilePath,
+				Size:             mf.Size,
+				OriginalFilePath: mf.OriginalFilePath,
+				SceneName:        mf.SceneName,
+				ReleaseGroup:     mf.ReleaseGroup,
+				Edition:          mf.Edition,
+				QualityJson:      mf.QualityJson,
+				LanguagesJson:    mf.LanguagesJson,
+				IndexerFlags:     mf.IndexerFlags,
+				MediaInfoJson:    mf.MediaInfoJson,
+			}); err != nil {
+				return fmt.Errorf("update movie file %d path: %w", mf.ID, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) validateMovieUpdate(ctx context.Context, movie domain.Movie) (domain.Movie, error) {
@@ -581,6 +580,14 @@ func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie) e
 	if err != nil {
 		return err
 	}
+	lock, err := s.LockMovie(ctx, cleaned.ID)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	if err := s.SettleMovie(ctx, lock); err != nil {
+		return err
+	}
 	current, err := s.store.ReadQueries().GetMovie(ctx, cleaned.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMovieNotFound
@@ -621,19 +628,21 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 		return err
 	}
 	defer lock.Unlock()
+	// An interrupted move must finish before the folder is deleted: its
+	// source removal needs the destination it copied to.
+	if err := s.SettleMovie(ctx, lock); err != nil {
+		return err
+	}
 
 	existing, err := s.GetMovie(ctx, id)
 	if err != nil {
 		return err
 	}
 
-	if opts.BeforeDelete != nil {
-		if err := opts.BeforeDelete(ctx, id); err != nil {
+	if opts.DeleteFiles && strings.TrimSpace(existing.Path) != "" {
+		if err := RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), existing.ID, existing.Path); err != nil {
 			return err
 		}
-	}
-
-	if opts.DeleteFiles && strings.TrimSpace(existing.Path) != "" {
 		if err := s.deleteMovieDirSafely(ctx, *existing); err != nil {
 			return err
 		}
@@ -659,6 +668,85 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 		}
 		return nil
 	})
+}
+
+// RefuseUnverifiedMovieFolder refuses to delete or move the files of
+// movie id, whose catalog row names path, while a move the API left before
+// the journal is still recorded, while recovery of such a move kept a
+// folder it could not verify when the catalog named path, or while path or
+// any of targets is, holds or lies inside a path that recovery kept (I6).
+// The refusal by movie clears once the movie's path changes; the one by
+// kept path stays.
+func RefuseUnverifiedMovieFolder(ctx context.Context, q *sqlc.Queries, id int64, path string, targets ...string) error {
+	if _, err := q.GetSetting(ctx, fmt.Sprintf("pending_movie_move:%d", id)); err == nil {
+		return fmt.Errorf("%w: an interrupted move of movie %d is not yet recovered", ErrInvalidRootFolder, id)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("load pending movie move: %w", err)
+	}
+	kept, err := q.ListKeptByLegacyRecoveryForMedia(ctx, sqlc.ListKeptByLegacyRecoveryForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: id})
+	if err != nil {
+		return fmt.Errorf("list paths recovery kept: %w", err)
+	}
+	var checked []string
+	for _, p := range append([]string{path}, targets...) {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		checked = append(checked, filepath.Clean(p))
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			checked = append(checked, resolved)
+		}
+	}
+	for _, k := range kept {
+		if k.Kind == string(fsjournal.KindRemoveDir) && k.Dst != "" && (k.Dst == filepath.Clean(path) || sameFile(k.Dst, path)) {
+			return fmt.Errorf("%w: recovery of an interrupted move of movie %d kept folders it could not verify; change the movie's path once they are resolved", ErrInvalidRootFolder, id)
+		}
+		for _, p := range checked {
+			if overlaps(p, k.Src) {
+				return fmt.Errorf("%w: recovery of an interrupted move of movie %d kept %q, which it could not verify", ErrInvalidRootFolder, id, k.Src)
+			}
+		}
+	}
+	return nil
+}
+
+// overlaps reports whether a and b are the same path or one lies inside the
+// other, comparing whole components, or, where both exist, whether one is or
+// holds the other on disk, which also catches a path a case-insensitive or
+// normalizing filesystem spells differently.
+func overlaps(a, b string) bool {
+	within := func(path, dir string) bool {
+		rel, err := filepath.Rel(dir, path)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	return within(a, b) || within(b, a) || withinOnDisk(a, b) || withinOnDisk(b, a)
+}
+
+// withinOnDisk reports whether the file at dir, as it exists now, is path
+// or one of its parent folders.
+func withinOnDisk(path, dir string) bool {
+	d, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if info, err := os.Stat(p); err == nil && os.SameFile(info, d) {
+			return true
+		}
+		if filepath.Dir(p) == p {
+			return false
+		}
+	}
+}
+
+// sameFile reports whether a and b both exist and are the same file.
+func sameFile(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	return err == nil && os.SameFile(ai, bi)
 }
 
 // RefreshMovie forces a metadata refresh from the provider, applies optional rating enrichment,
