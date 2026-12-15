@@ -519,7 +519,7 @@ func TestMatchParsedEpisodesSeasonPacksAndRanges(t *testing.T) {
 	}
 }
 
-func TestMatchParsedEpisodesPrefersSceneNumberOverCanonicalCollision(t *testing.T) {
+func TestMatchParsedEpisodesSceneCollisions(t *testing.T) {
 	t.Parallel()
 
 	intPtr := func(v int) *int { return &v }
