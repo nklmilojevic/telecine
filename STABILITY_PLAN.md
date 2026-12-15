@@ -227,6 +227,11 @@ Gate: expected-failures list is empty; I3 holds at every abort point of the "cli
 
 Gate: no poll, completion, failure or removal function exists in both a movie and a TV variant; crash harness unchanged and green; behaviour tests unchanged and green.
 
+Amendments (approved 2026-12-15):
+
+- **The adapter's methods replace the sketch above.** Since Phases 4 and 5 the importer builds the plan and commits the job `imported` inside the journal's commit, so `Plan` and `Commit` are one call into the importer. What still differs per media is where an item belongs, whether a completed job may import, the import call, the removal proof and how a failure is recorded. The interface is `target`, `importable`, `importDownload`, `settle`, `proveRemoval`, `importUnfinished`, `recordFailure`, `failed`, `retry` and `redownload`, plus accessors. It is still one interface, not a pipeline of steps.
+- **"Crash harness unchanged" means:** the same scenarios and checks, and `expected_failures.txt` unchanged. Abort sites are named after the function that commits, so a rename renames them. Each PR therefore lists every scenario's abort sites with `-sites`; no scenario may lose one, and every renamed site maps one to one.
+
 ### Phase 7: Test consolidation
 
 - For each review-round test file (`kritika_regression_test.go`, `pr6_*`, `*_fixes_test.go`): keep tests that assert behaviour through a public entry point and move them next to the feature under a name that says what they assert; delete tests that assert internals which no longer exist, noting which invariant or harness scenario covers the case.

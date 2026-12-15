@@ -1,0 +1,734 @@
+[
+  {
+    "blocklist": [],
+    "catalog": [],
+    "client": {
+      "added": [
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]"
+      ],
+      "marked": null,
+      "removed": null
+    },
+    "events": [
+      "episodeGrabbed/created",
+      "queueUpdated/updated"
+    ],
+    "files": null,
+    "history": [
+      {
+        "data_json": {
+          "category": "tv",
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "episodeIds": "[1]",
+          "guid": "guid-Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "torrentInfoHash": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+        },
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_id": 1,
+        "event_type": "grabbed",
+        "movie_id": null,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": 1,
+        "source_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+      }
+    ],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T12:01:00Z",
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_ids": [
+          1
+        ],
+        "generation": "",
+        "grab_json": {
+          "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "guid": "guid-Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "infoHash": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 1,
+        "indexer": "Golden",
+        "media_type": "series",
+        "movie_id": null,
+        "origin": "grab",
+        "output_path": "",
+        "planned": 0,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "removal": "",
+        "season_number": 1,
+        "series_id": 1,
+        "size": 1073741824,
+        "state": "grabbed",
+        "status_messages": []
+      }
+    ],
+    "notifications": [
+      {
+        "client": "qbit",
+        "downloadId": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episodes": [
+          1
+        ],
+        "release": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "series": "Fallout",
+        "type": "grab"
+      }
+    ],
+    "queue": [
+      {
+        "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "downloadClientId": 1,
+        "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "size": 1073741824,
+        "sizeLeft": 1073741824,
+        "state": "queued",
+        "status": "ok",
+        "statusMessages": [],
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:01:00Z",
+        "updatedAt": "2026-12-15T12:01:00Z",
+        "queueId": 1269169957,
+        "mediaType": "series",
+        "seriesId": 1,
+        "episodeIds": [
+          1
+        ],
+        "seasonNumber": 1
+      }
+    ],
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "grab"
+  },
+  {
+    "blocklist": [],
+    "catalog": [
+      {
+        "kind": "episode",
+        "owner": 1,
+        "relative_path": "Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+      }
+    ],
+    "client": {
+      "added": [
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]"
+      ],
+      "marked": [
+        "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+      ],
+      "removed": null
+    },
+    "events": [
+      "episodeImported/created",
+      "episodeFile/created",
+      "seriesUpdated/updated",
+      "queueUpdated/sync"
+    ],
+    "files": [
+      "downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+      "tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [
+      {
+        "data_json": {
+          "category": "tv",
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "episodeIds": "[1]",
+          "guid": "guid-Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "torrentInfoHash": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+        },
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_id": 1,
+        "event_type": "grabbed",
+        "movie_id": null,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": 1,
+        "source_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "downloadClientId": "1",
+          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+        },
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_id": 1,
+        "event_type": "imported",
+        "movie_id": null,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": 1,
+        "source_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+      }
+    ],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T12:01:00Z",
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_ids": [
+          1
+        ],
+        "generation": "2026-12-15T11:00:00Z",
+        "grab_json": {
+          "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "guid": "guid-Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "infoHash": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 1,
+        "indexer": "Golden",
+        "media_type": "series",
+        "movie_id": null,
+        "origin": "grab",
+        "output_path": "$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "planned": 1,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "removal": "",
+        "season_number": 1,
+        "series_id": 1,
+        "size": 1073741824,
+        "state": "imported",
+        "status_messages": []
+      }
+    ],
+    "notifications": [
+      {
+        "client": "qbit",
+        "downloadId": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episodes": [
+          1
+        ],
+        "file": "Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+        "series": "Fallout",
+        "type": "download"
+      }
+    ],
+    "queue": [
+      {
+        "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "downloadClientId": 1,
+        "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "outputPath": "$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "size": 1073741824,
+        "sizeLeft": 0,
+        "clientStatus": "completed",
+        "state": "imported",
+        "status": "ok",
+        "statusMessages": [],
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:01:00Z",
+        "updatedAt": "2026-12-15T12:02:00Z",
+        "queueId": 1269169957,
+        "mediaType": "series",
+        "seriesId": 1,
+        "episodeIds": [
+          1
+        ],
+        "seasonNumber": 1
+      }
+    ],
+    "result": {
+      "polled": 1,
+      "imported": 1,
+      "blocked": 0,
+      "failed": 0,
+      "retried": 0
+    },
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "poll"
+  },
+  {
+    "blocklist": [],
+    "catalog": [
+      {
+        "kind": "episode",
+        "owner": 1,
+        "relative_path": "Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+      }
+    ],
+    "client": {
+      "added": [
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]"
+      ],
+      "marked": [
+        "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+      ],
+      "removed": null
+    },
+    "events": null,
+    "files": [
+      "downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+      "tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [
+      {
+        "data_json": {
+          "category": "tv",
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "episodeIds": "[1]",
+          "guid": "guid-Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "torrentInfoHash": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+        },
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_id": 1,
+        "event_type": "grabbed",
+        "movie_id": null,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": 1,
+        "source_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "downloadClientId": "1",
+          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+        },
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_id": 1,
+        "event_type": "imported",
+        "movie_id": null,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": 1,
+        "source_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+      }
+    ],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T12:01:00Z",
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_ids": [
+          1
+        ],
+        "generation": "2026-12-15T11:00:00Z",
+        "grab_json": {
+          "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "guid": "guid-Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "infoHash": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 1,
+        "indexer": "Golden",
+        "media_type": "series",
+        "movie_id": null,
+        "origin": "grab",
+        "output_path": "$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "planned": 1,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "removal": "import",
+        "season_number": 1,
+        "series_id": 1,
+        "size": 1073741824,
+        "state": "removal_authorised",
+        "status_messages": []
+      }
+    ],
+    "notifications": null,
+    "queue": [
+      {
+        "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "downloadClientId": 1,
+        "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "outputPath": "$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "size": 1073741824,
+        "sizeLeft": 0,
+        "clientStatus": "completed",
+        "state": "imported",
+        "status": "ok",
+        "statusMessages": [],
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:01:00Z",
+        "updatedAt": "2026-12-15T12:02:00Z",
+        "queueId": 1269169957,
+        "mediaType": "series",
+        "seriesId": 1,
+        "episodeIds": [
+          1
+        ],
+        "seasonNumber": 1
+      }
+    ],
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "crash after authorise"
+  },
+  {
+    "blocklist": [],
+    "catalog": [
+      {
+        "kind": "episode",
+        "owner": 1,
+        "relative_path": "Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+      }
+    ],
+    "client": {
+      "added": [
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]"
+      ],
+      "marked": [
+        "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+      ],
+      "removed": null
+    },
+    "events": [
+      "queueUpdated/sync"
+    ],
+    "files": [
+      "downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+      "tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [
+      {
+        "data_json": {
+          "category": "tv",
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "episodeIds": "[1]",
+          "guid": "guid-Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "torrentInfoHash": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F"
+        },
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_id": 1,
+        "event_type": "grabbed",
+        "movie_id": null,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": 1,
+        "source_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "downloadClientId": "1",
+          "droppedPath": "/private$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+          "importedPath": "/private$BASE/tv/Fallout/Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+        },
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_id": 1,
+        "event_type": "imported",
+        "movie_id": null,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": 1,
+        "source_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+      }
+    ],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T12:01:00Z",
+        "download_id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "episode_ids": [
+          1
+        ],
+        "generation": "2026-12-15T11:00:00Z",
+        "grab_json": {
+          "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "guid": "guid-Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+          "infoHash": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 1,
+        "indexer": "Golden",
+        "media_type": "series",
+        "movie_id": null,
+        "origin": "grab",
+        "output_path": "$BASE/downloads/elsewhere",
+        "planned": 1,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "removal": "",
+        "season_number": 1,
+        "series_id": 1,
+        "size": 1073741824,
+        "state": "imported",
+        "status_messages": [
+          {
+            "title": "Download kept in client",
+            "messages": [
+              "no import record proves the whole download imported: the client now reports \"/private$BASE/downloads/elsewhere\", not the imported \"/private$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP\""
+            ]
+          }
+        ]
+      }
+    ],
+    "notifications": null,
+    "queue": [
+      {
+        "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+        "downloadClientId": 1,
+        "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "outputPath": "$BASE/downloads/elsewhere",
+        "size": 1073741824,
+        "sizeLeft": 0,
+        "clientStatus": "completed",
+        "state": "imported",
+        "status": "warning",
+        "statusMessages": [
+          {
+            "title": "Download kept in client",
+            "messages": [
+              "no import record proves the whole download imported: the client now reports \"/private$BASE/downloads/elsewhere\", not the imported \"/private$BASE/downloads/Fallout.S01E01.1080p.WEB-DL.x264-GRP\""
+            ]
+          }
+        ],
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:01:00Z",
+        "updatedAt": "2026-12-15T12:04:00Z",
+        "queueId": 1269169957,
+        "mediaType": "series",
+        "seriesId": 1,
+        "episodeIds": [
+          1
+        ],
+        "seasonNumber": 1
+      }
+    ],
+    "result": {
+      "polled": 1,
+      "imported": 0,
+      "blocked": 0,
+      "failed": 0,
+      "retried": 0
+    },
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "poll"
+  }
+]

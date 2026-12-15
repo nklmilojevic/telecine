@@ -20,6 +20,49 @@ const expectedFailuresFile = "expected_failures.txt"
 
 var update = flag.Bool("update", false, "rewrite "+expectedFailuresFile+" from this run")
 
+// sitesFile, when set, receives every abort site each scenario's dry run
+// reached, one "scenario<TAB>site" line each, sorted, so a change can show
+// that no scenario lost an abort point and that renamed sites map one to
+// one.
+var sitesFile = flag.String("sites", "", "write every scenario's abort sites to this file")
+
+// reached collects, by scenario, the abort sites enumerate found.
+var reached = struct {
+	sync.Mutex
+	sites map[string][]string
+}{sites: make(map[string][]string)}
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	code := m.Run()
+	if *sitesFile != "" && code == 0 {
+		if err := writeSites(*sitesFile); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+// writeSites writes what enumerate reached to path and says how many
+// scenarios reached how many sites.
+func writeSites(path string) error {
+	reached.Lock()
+	defer reached.Unlock()
+	var lines []string
+	for name, sites := range reached.sites {
+		for _, site := range sites {
+			lines = append(lines, name+"\t"+site+"\n")
+		}
+	}
+	slices.Sort(lines)
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "")), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	fmt.Printf("abort sites: %d scenarios, %d sites, written to %s\n", len(reached.sites), len(lines), path)
+	return nil
+}
+
 // failure is one line of the expected-failures list: a scenario, the abort
 // site it stopped at, the invariant found violated afterwards and what the
 // violation was about.
@@ -330,6 +373,7 @@ func enumerate(t *testing.T, sc Scenario) (outcomes []observedOutcome, complete 
 		if len(steps) != 0 {
 			t.Fatalf("scenario is meant to change nothing but reached %v", steps)
 		}
+		recordSites(sc.Name, nil)
 		return []observedOutcome{{site: siteOf(steps, 0), violations: dry.Violations}}, true
 	}
 	if len(steps) == 0 {
@@ -343,6 +387,7 @@ func enumerate(t *testing.T, sc Scenario) (outcomes []observedOutcome, complete 
 	for i, s := range steps {
 		t.Logf("abort point %d: %s %s", i+1, s.Kind, s.Detail)
 	}
+	recordSites(sc.Name, steps)
 	if sc.RemovesDownload && dry.ClientRemovals == 0 {
 		t.Fatal("scenario is meant to remove its download from the client but its dry run never finished a removal")
 	}
@@ -368,6 +413,17 @@ func enumerate(t *testing.T, sc Scenario) (outcomes []observedOutcome, complete 
 		}
 	})
 	return outcomes, replayed == len(steps)
+}
+
+// recordSites keeps the abort sites a scenario's dry run reached for -sites.
+func recordSites(scenario string, steps []Step) {
+	sites := make([]string, 0, len(steps))
+	for k := 1; k <= len(steps); k++ {
+		sites = append(sites, siteOf(steps, k))
+	}
+	reached.Lock()
+	defer reached.Unlock()
+	reached.sites[scenario] = sites
 }
 
 func readExpectedFailures(t *testing.T) map[failure]bool {

@@ -1,0 +1,115 @@
+[
+  {
+    "blocklist": [],
+    "catalog": [],
+    "client": {
+      "added": [],
+      "marked": null,
+      "removed": null
+    },
+    "events": [
+      "queueUpdated/sync"
+    ],
+    "files": [
+      "downloads/Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP/Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T11:00:00Z",
+        "download_id": "892F3734AFC0DCD7C53E6D7B5D026A26BA18FD8E",
+        "episode_ids": [],
+        "generation": "2026-12-15T11:00:00Z",
+        "grab_json": {},
+        "id": 1,
+        "indexer": "",
+        "media_type": "series",
+        "movie_id": null,
+        "origin": "external",
+        "output_path": "$BASE/downloads/Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "planned": 0,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "removal": "",
+        "season_number": null,
+        "series_id": null,
+        "size": 1073741824,
+        "state": "import_blocked",
+        "status_messages": [
+          {
+            "title": "Unknown series",
+            "messages": [
+              "Could not match \"Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP\" to any series in library"
+            ]
+          }
+        ]
+      }
+    ],
+    "notifications": null,
+    "queue": [
+      {
+        "id": "892F3734AFC0DCD7C53E6D7B5D026A26BA18FD8E",
+        "downloadClientId": 1,
+        "title": "Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "outputPath": "$BASE/downloads/Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP",
+        "size": 1073741824,
+        "sizeLeft": 0,
+        "clientStatus": "completed",
+        "state": "import_blocked",
+        "status": "warning",
+        "statusMessages": [
+          {
+            "title": "Unknown series",
+            "messages": [
+              "Could not match \"Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP\" to any series in library"
+            ]
+          }
+        ],
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T11:00:00Z",
+        "updatedAt": "2026-12-15T12:01:00Z",
+        "queueId": 936065052,
+        "mediaType": "series",
+        "seriesId": 0
+      }
+    ],
+    "result": {
+      "polled": 1,
+      "imported": 0,
+      "blocked": 1,
+      "failed": 0,
+      "retried": 0
+    },
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "poll"
+  }
+]

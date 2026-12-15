@@ -1297,6 +1297,55 @@ func scenarios() []Scenario {
 			Keepers: severanceExtra.keepers(),
 		},
 		{
+			// A torrent imported earlier is added again and fails. Its files
+			// may be all that is left of what the import read, so the failed
+			// download is not removed, even with failed-download removal on.
+			Name: "tv/failed-after-import-kept",
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_failed_downloads = 1 WHERE id = ?`, w.Client.cfg.ID)
+				return err
+			},
+			Configure: hardlinks(true),
+			Setup: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				if err := severance1080.offer(w, "tv", false); err != nil {
+					return err
+				}
+				if err := pollImports(ctx, svc); err != nil {
+					return err
+				}
+				w.Now = w.Now.Add(generationGap)
+				item := w.CompletedItem(severance1080.id, severance1080.title, severance1080.dir(w), w.Now.Add(-time.Minute), "tv", true)
+				item.Status = download.ItemStatusFailed
+				w.Client.SetItems(item)
+				return nil
+			},
+			Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+				_, err := svc.RefreshMonitoredDownloads(ctx)
+				return err
+			},
+			Verify:  keptInClient(severance1080),
+			Keepers: severance1080.keepers(),
+		},
+		{
+			// The user removes a TV download from the queue and its client.
+			// Their request is the removal's authority.
+			Name: "tv/queue-remove-from-client", RemovesDownload: true,
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return offerDownloading(w, severance1080, "tv")
+			},
+			Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+			Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				return svc.RemoveTVQueueItem(ctx, scheduler.QueueItemID(w.Client.cfg.ID, severance1080.id), true, false, true)
+			},
+			Verify: removedFromClient(severance1080),
+		},
+		{
 			// After a restart, the TV queue is what it was before it, without
 			// the live progress only the client can report.
 			Name: "tv/restart-mid-download",
