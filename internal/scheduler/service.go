@@ -2717,14 +2717,14 @@ func (s *Service) checkCompletedMovieUpgrade(
 	sourceTitle string,
 	trackedQuality *domain.QualityModel,
 	mm decision.MediaManagementConfig,
-) decision.UpgradeRejectReason {
+) (decision.UpgradeRejectReason, error) {
 	profiles, err := s.loadQualityProfiles(ctx)
 	if err != nil {
-		return decision.UpgradeRejectNone
+		return decision.UpgradeRejectNone, err
 	}
 	profile, ok := profiles[movie.QualityProfileID]
 	if !ok {
-		return decision.UpgradeRejectNone
+		return decision.UpgradeRejectNone, nil
 	}
 	cfs, _ := s.loadCustomFormats(ctx)
 
@@ -2732,11 +2732,8 @@ func (s *Service) checkCompletedMovieUpgrade(
 	if candQuality.Quality.ID == 0 && trackedQuality != nil {
 		candQuality = *trackedQuality
 	}
-	if candQuality.Quality.ID == 0 {
-		return decision.UpgradeRejectNone
-	}
-	if !profileAllowsQuality(profile, candQuality.Quality.ID) {
-		return decision.UpgradeRejectBetterQuality
+	if candQuality.Quality.ID == domain.QualityUnknown.ID || !profileAllowsQuality(profile, candQuality.Quality.ID) {
+		return decision.UpgradeRejectBetterQuality, nil
 	}
 
 	var existingCFs, candCFs []domain.CustomFormat
@@ -2757,7 +2754,7 @@ func (s *Service) checkCompletedMovieUpgrade(
 		}
 	}
 
-	return decision.IsUpgradable(profile, existingFile.Quality, existingCFs, candQuality, candCFs, mm.DownloadPropersAndRepacks)
+	return decision.IsUpgradable(profile, existingFile.Quality, existingCFs, candQuality, candCFs, mm.DownloadPropersAndRepacks), nil
 }
 
 func profileAllowsQuality(profile domain.QualityProfile, qualityID int) bool {

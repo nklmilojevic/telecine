@@ -242,6 +242,8 @@ type goldenClient struct {
 	*mockDownloadClient
 	mu       sync.Mutex
 	removals []goldenRemoval
+	// listed, when set, runs each time the poll lists the client's items.
+	listed func()
 }
 
 type goldenRemoval struct {
@@ -254,6 +256,13 @@ func (c *goldenClient) RemoveItem(ctx context.Context, downloadID string, delete
 	c.removals = append(c.removals, goldenRemoval{ID: downloadID, DeleteData: deleteData})
 	c.mu.Unlock()
 	return c.mockDownloadClient.RemoveItem(ctx, downloadID, deleteData)
+}
+
+func (c *goldenClient) GetItems(ctx context.Context) ([]download.DownloadItem, error) {
+	if c.listed != nil {
+		c.listed()
+	}
+	return c.mockDownloadClient.GetItems(ctx)
 }
 
 func (c *goldenClient) snapshotRemovals() []goldenRemoval {

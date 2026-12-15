@@ -482,7 +482,12 @@ func (s *Service) importMovieJob(ctx context.Context, p moviePoll, job sqlc.Down
 	// A download Telecine did not grab (an old torrent still seeding, say)
 	// replaces a movie's file only as an upgrade.
 	if hadExistingFile && job.Origin != string(domain.DownloadJobOriginGrab) {
-		if reason := s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, jobQuality(job), p.settings.mediaManagement); reason != decision.UpgradeRejectNone {
+		reason, err := s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, jobQuality(job), p.settings.mediaManagement)
+		if err != nil {
+			p.res.Blocked++
+			return s.blockJob(ctx, job, "Import blocked", err.Error(), now)
+		}
+		if reason != decision.UpgradeRejectNone {
 			p.res.Blocked++
 			return s.blockJob(ctx, job, "Not an upgrade", fmt.Sprintf("Not an upgrade for existing movie file (%s)", reason), now)
 		}
