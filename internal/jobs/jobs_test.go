@@ -242,6 +242,22 @@ func TestFindMatchesTheItemTheClientListsNow(t *testing.T) {
 	if j, err := find("OLD", gen1); err != nil || j.ID != grabbed.ID {
 		t.Fatalf("a new grab beside a legacy import: %+v, %v", j, err)
 	}
+
+	// A job the user ignored before the client named a generation is still
+	// the item's, with none or with the one it names later: the item does
+	// not come back as a new job.
+	queued := create(t, st, grab("NZB"))
+	ignored := step(t, st, queued.ID, domain.DownloadJobIgnore, "")
+	for _, g := range []string{"", gen1} {
+		if j, err := find("NZB", g); err != nil || j.ID != ignored.ID || j.Generation != "" {
+			t.Fatalf("an ignored unbound job, %q reported: %+v, %v", g, j, err)
+		}
+	}
+	// A new grab of the ID is the open job, and comes first.
+	regrab := create(t, st, grab("NZB"))
+	if j, err := find("NZB", gen1); err != nil || j.ID != regrab.ID {
+		t.Fatalf("a new grab beside an ignored job: %+v, %v", j, err)
+	}
 }
 
 // insertLegacy inserts an import from before download jobs, as migration

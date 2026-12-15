@@ -18,10 +18,10 @@ SELECT * FROM download_jobs
 WHERE client_id = ? AND download_id = ? AND generation = ''
   AND state IN ('grabbed', 'downloading', 'completed', 'importing', 'import_blocked');
 
--- name: GetNewestLiveUnboundDownloadJob :one
+-- name: GetNewestKnownUnboundDownloadJob :one
 SELECT * FROM download_jobs
 WHERE client_id = ? AND download_id = ? AND generation = ''
-  AND state NOT IN ('removed', 'ignored', 'gone')
+  AND state NOT IN ('removed', 'gone')
 ORDER BY id DESC
 LIMIT 1;
 

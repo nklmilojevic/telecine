@@ -186,9 +186,11 @@ func checkFiles(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, ev d
 // Find returns the job of the item a client lists now under downloadID,
 // with generation as the client reports it ("" when it reports none): the
 // job bound to that generation; else the open job still waiting for one,
-// which a transition will bind; else the newest live job of unknown
-// generation, an import recorded before generations were, which is matched
-// but never bound and so never removed. sql.ErrNoRows when none is the item.
+// which a transition will bind; else the newest job of unknown generation
+// that is neither removed nor gone, matched but never bound: an import
+// recorded before generations were, never removed, or a job the user
+// ignored before the client named a generation, which stays ignored.
+// sql.ErrNoRows when none is the item.
 func Find(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID, generation string) (sqlc.DownloadJob, error) {
 	id := NormalizeDownloadID(downloadID)
 	if generation != "" {
@@ -201,7 +203,7 @@ func Find(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID, gene
 	if !errors.Is(err, sql.ErrNoRows) {
 		return job, err
 	}
-	return q.GetNewestLiveUnboundDownloadJob(ctx, sqlc.GetNewestLiveUnboundDownloadJobParams{ClientID: clientID, DownloadID: id})
+	return q.GetNewestKnownUnboundDownloadJob(ctx, sqlc.GetNewestKnownUnboundDownloadJobParams{ClientID: clientID, DownloadID: id})
 }
 
 // Details are what a job shows, apart from where it is in its lifecycle.

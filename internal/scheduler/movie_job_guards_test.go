@@ -235,3 +235,34 @@ func TestAConvertedPendingImportNeverBindsAGeneration(t *testing.T) {
 		t.Fatalf("removed %v: a converted job is never removed on an import's proof", removed)
 	}
 }
+
+// Removing a download from the queue only ignores its job. An item with no
+// generation (a queued Usenet job) stays ignored on the next polls, also
+// once it completes and has one; it does not come back as a new job.
+func TestAnIgnoredUnboundDownloadStaysIgnored(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindSABnzbd)
+	ctx := context.Background()
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusDownloading))
+	if _, err := f.svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queue := f.svc.TrackedDownloads()
+	if len(queue) != 1 {
+		t.Fatalf("queue %+v, want the external download", queue)
+	}
+	if err := f.svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(queue[0].DownloadClientID, queue[0].ID), false, false, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []download.ItemStatus{download.ItemStatusDownloading, download.ItemStatusCompleted} {
+		f.client.setItems(guardItem(firstAdded, status))
+		if _, err := f.svc.RefreshMonitoredDownloads(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if queue := f.svc.TrackedDownloads(); len(queue) != 0 {
+			t.Fatalf("%s: queue %+v, want the ignored download to stay out", status, queue)
+		}
+		if got := f.jobStates(t); len(got) != 1 {
+			t.Fatalf("%s: jobs %v, want only the ignored one", status, got)
+		}
+	}
+}

@@ -248,21 +248,21 @@ func (q *Queries) GetDownloadJobByGeneration(ctx context.Context, arg GetDownloa
 	return i, err
 }
 
-const getNewestLiveUnboundDownloadJob = `-- name: GetNewestLiveUnboundDownloadJob :one
+const getNewestKnownUnboundDownloadJob = `-- name: GetNewestKnownUnboundDownloadJob :one
 SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id FROM download_jobs
 WHERE client_id = ? AND download_id = ? AND generation = ''
-  AND state NOT IN ('removed', 'ignored', 'gone')
+  AND state NOT IN ('removed', 'gone')
 ORDER BY id DESC
 LIMIT 1
 `
 
-type GetNewestLiveUnboundDownloadJobParams struct {
+type GetNewestKnownUnboundDownloadJobParams struct {
 	ClientID   int64  `json:"client_id"`
 	DownloadID string `json:"download_id"`
 }
 
-func (q *Queries) GetNewestLiveUnboundDownloadJob(ctx context.Context, arg GetNewestLiveUnboundDownloadJobParams) (DownloadJob, error) {
-	row := q.db.QueryRowContext(ctx, getNewestLiveUnboundDownloadJob, arg.ClientID, arg.DownloadID)
+func (q *Queries) GetNewestKnownUnboundDownloadJob(ctx context.Context, arg GetNewestKnownUnboundDownloadJobParams) (DownloadJob, error) {
+	row := q.db.QueryRowContext(ctx, getNewestKnownUnboundDownloadJob, arg.ClientID, arg.DownloadID)
 	var i DownloadJob
 	err := row.Scan(
 		&i.ID,
