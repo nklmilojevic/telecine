@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/importer"
@@ -53,5 +54,32 @@ func TestRescanSeriesSkipsALegacyCleanupAndContinues(t *testing.T) {
 	rows := w.rows(`SELECT relative_path FROM episode_files`)
 	if len(rows) != 1 || rows[0]["relative_path"] != "Season 1/Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP.mkv" {
 		t.Fatalf("episode files = %v, want the other series' video catalogued", rows)
+	}
+}
+
+// A rescan that stops on a series it cannot read still reports the series
+// it left for the user before it.
+func TestRescanSeriesKeepsTheSkippedSeriesWhenALaterOneFails(t *testing.T) {
+	for name, tc := range map[string]struct {
+		breakSecond string
+		want        string
+	}{
+		"missing":    {`DELETE FROM series WHERE tvdb_id = 399731`, "not found"},
+		"unreadable": {`UPDATE series SET year = 'nineteen' WHERE tvdb_id = 399731`, "get series"},
+		"corrupt":    {`UPDATE series SET genres_json = '{' WHERE tvdb_id = 399731`, "genres"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newGoldenWorld(t, goldenTV)
+			goldenTV.second(w)
+			w.exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, '[]', 't')`, goldenTV.legacyKey(w))
+			second := w.rows(`SELECT id FROM series WHERE tvdb_id = 399731`)[0]["id"].(int64)
+			w.exec(`PRAGMA foreign_keys = OFF`)
+			w.exec(tc.breakSecond)
+
+			_, err := w.svc.RescanSeries(w.ctx, []int64{w.series.ID, second})
+			if !errors.Is(err, importer.ErrLegacyCleanupPending) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("RescanSeries error = %v; want the pending cleanup and %q", err, tc.want)
+			}
+		})
 	}
 }

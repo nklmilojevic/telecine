@@ -815,13 +815,13 @@ func (s *Service) RescanSeries(ctx context.Context, seriesIDs []int64) (int, err
 		row, gerr := s.store.ReadQueries().GetSeries(ctx, id)
 		if gerr != nil {
 			if errors.Is(gerr, sql.ErrNoRows) {
-				return rescanned, fmt.Errorf("series %d not found", id)
+				return rescanned, errors.Join(append(kept, fmt.Errorf("series %d not found", id))...)
 			}
-			return rescanned, fmt.Errorf("get series %d: %w", id, gerr)
+			return rescanned, errors.Join(append(kept, fmt.Errorf("get series %d: %w", id, gerr))...)
 		}
 		ser, cerr := seriesFromSQLC(row)
 		if cerr != nil {
-			return rescanned, cerr
+			return rescanned, errors.Join(append(kept, cerr)...)
 		}
 		res, rerr := imp.RescanSeries(ctx, ser)
 		if errors.Is(rerr, importer.ErrLegacyCleanupPending) {
