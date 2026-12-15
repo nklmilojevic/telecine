@@ -23,6 +23,14 @@ type mediaAdapter interface {
 	// target fills in what d does not know yet: the movie, or the series,
 	// episodes and season, that an item's title names.
 	target(title string, d *jobs.Details)
+
+	// recordFailure blocklists the job's release and, when blocklistOnly
+	// is "", records the failure in history, in one transaction.
+	recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error
+	// failed is told of a job that just failed in this poll.
+	failed(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time)
+	// redownload searches again after the user blocklisted a queue item.
+	redownload(ctx context.Context, job sqlc.DownloadJob)
 }
 
 // adapterFor is the adapter of a media type: series downloads are TV's,

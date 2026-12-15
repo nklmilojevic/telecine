@@ -134,44 +134,10 @@ func (s *Service) ListTVQueue() []TrackedTVDownload {
 // series_blocklist entry, deleting it from the download client, and triggering a replacement search.
 // Without removal from the client the job is ignored: it leaves the queue and stays in the client.
 func (s *Service) RemoveTVQueueItem(ctx context.Context, queueID int64, removeFromClient, blocklist, skipRedownload bool) error {
-	job, ok := s.jobForQueueID(ctx, domain.MediaTypeSeries, queueID)
-	if !ok {
-		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
-	}
-	p, live := s.progress.get(job.ID)
-	tvTD := tvQueueEntry(job, p, live)
-	now := s.nowFn().UTC()
-	if blocklist && tvTD.SeriesID > 0 {
-		cfg := domain.DownloadClientConfig{ID: job.ClientID}
-		if row, err := s.store.ReadQueries().GetDownloadClient(ctx, job.ClientID); err == nil {
-			cfg.Name = row.Name
-		}
-		if err := s.recordTVFailure(ctx, cfg, job, download.DownloadItem{DownloadID: tvTD.ID}, "", "Manually blocklisted from queue", now); err != nil {
-			return fmt.Errorf("record series blocklist item: %w", err)
-		}
-	}
-	if removeFromClient {
-		if err := s.removeForUser(ctx, job, now); err != nil {
-			return err
-		}
-	} else if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {
-		return err
-	}
-	s.progress.drop(job.ID)
-	s.publishEvent(EventQueueUpdated, EventActionDeleted, tvTD)
-
-	if !skipRedownload && blocklist && tvTD.SeriesID > 0 {
-		switch {
-		case len(tvTD.EpisodeIDs) > 0:
-			_, _ = s.SearchEpisodes(ctx, tvTD.EpisodeIDs, true)
-		case tvTD.SeasonNumber != nil:
-			_, _ = s.SearchSeason(ctx, tvTD.SeriesID, *tvTD.SeasonNumber, true)
-		default:
-			_, _ = s.SearchSeries(ctx, tvTD.SeriesID, true)
-		}
-	}
-
-	return nil
+	return s.removeQueueItem(ctx, &tvAdapter{s: s}, queueID, removeFromClient, blocklist, skipRedownload,
+		func(job sqlc.DownloadJob, p liveProgress, live bool) {
+			s.publishEvent(EventQueueUpdated, EventActionDeleted, tvQueueEntry(job, p, live))
+		})
 }
 
 // SearchSeries searches automatic-search-enabled indexers for seriesID and grabs

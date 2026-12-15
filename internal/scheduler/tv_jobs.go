@@ -63,6 +63,7 @@ type tvPoll struct {
 	tvState     *tvDecisionState
 	res         *DownloadPollResult
 	failed      func(failedTVRetryTarget)
+	adapter     *tvAdapter
 }
 
 // pollTVJob does what the full poll does with a tracked TV item: handles
@@ -85,7 +86,7 @@ func (s *Service) pollTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJob,
 		switch state {
 		case domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted, domain.DownloadJobImportBlocked:
 			var err error
-			if job, err = s.failTVJob(ctx, p, job, item, now); err != nil {
+			if job, err = s.failJob(ctx, p.cfg, p.adapter, job, item, now); err != nil {
 				return err
 			}
 			p.res.Failed++
@@ -369,42 +370,50 @@ func (s *Service) resolveDownloadSource(ctx context.Context, clientHost string, 
 	return source, err
 }
 
-// failTVJob records a failed TV download: the job fails, and the release is
-// blocklisted and recorded failed in history.
-func (s *Service) failTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
-	failMsg := strings.TrimSpace(item.Message)
-	if failMsg == "" {
-		failMsg = "Download failed"
+// failed tells of a TV job that just failed in this poll: the user is asked
+// to step in, for the series and episodes the job names.
+func (a *tvAdapter) failed(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time) {
+	if a.state == nil {
+		return
 	}
-	if err := s.recordTVFailure(ctx, p.cfg, job, item, failMsg, "", now); err != nil {
-		return job, err
-	}
-	next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobClientFailed, download.Generation(p.cfg.Kind, item), now)
-	if err != nil {
-		return job, err
-	}
-	d := jobs.DetailsOf(next)
-	if ser, ok := p.tvState.seriesByID[d.SeriesID]; ok {
+	d := jobs.DetailsOf(job)
+	if ser, ok := a.state.seriesByID[d.SeriesID]; ok {
 		eps := make([]domain.Episode, 0, len(d.EpisodeIDs))
 		for _, id := range d.EpisodeIDs {
-			if ep, ok := p.tvState.episodesByID[id]; ok {
+			if ep, ok := a.state.episodesByID[id]; ok {
 				eps = append(eps, ep)
 			}
 		}
 		serCopy := ser
-		s.dispatchNotification(ctx, notify.Event{
-			Type: notify.EventManualInteractionRequired, InstanceName: s.instanceName, ApplicationURL: s.applicationURL,
-			Series: &serCopy, Episodes: eps, DownloadClient: p.cfg.Name, DownloadID: item.DownloadID,
+		a.s.dispatchNotification(ctx, notify.Event{
+			Type: notify.EventManualInteractionRequired, InstanceName: a.s.instanceName, ApplicationURL: a.s.applicationURL,
+			Series: &serCopy, Episodes: eps, DownloadClient: cfg.Name, DownloadID: item.DownloadID,
 			HealthMessage: failMsg, HealthLevel: "error", Timestamp: now,
 		})
 	}
-	return s.setJobMessages(ctx, next, message("Download failed", failMsg), now)
 }
 
-// recordTVFailure blocklists a TV job's release for its series and, for a
+// redownload searches again for what a TV job grabbed: its episodes, else
+// its season, else the series.
+func (a *tvAdapter) redownload(ctx context.Context, job sqlc.DownloadJob) {
+	d := jobs.DetailsOf(job)
+	if d.SeriesID <= 0 {
+		return
+	}
+	switch {
+	case len(d.EpisodeIDs) > 0:
+		_, _ = a.s.SearchEpisodes(ctx, d.EpisodeIDs, true)
+	case d.SeasonNumber != nil:
+		_, _ = a.s.SearchSeason(ctx, d.SeriesID, *d.SeasonNumber, true)
+	default:
+		_, _ = a.s.SearchSeries(ctx, d.SeriesID, true)
+	}
+}
+
+// recordFailure blocklists a TV job's release for its series and, for a
 // failed download (blocklistOnly ""), records the failure in history, in
 // one transaction. A blocklist message names a manual blocklisting.
-func (s *Service) recordTVFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg, blocklistOnly string, now time.Time) error {
+func (a *tvAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error {
 	d := jobs.DetailsOf(job)
 	meta := blocklistMetadataForJob(job)
 	qualJSON, err := json.Marshal(meta.quality)
@@ -434,7 +443,7 @@ func (s *Service) recordTVFailure(ctx context.Context, cfg domain.DownloadClient
 	if blocklistOnly != "" {
 		message = blocklistOnly
 	}
-	return s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	return a.s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		if d.SeriesID > 0 {
 			if _, err := q.CreateSeriesBlocklist(ctx, sqlc.CreateSeriesBlocklistParams{
 				SeriesID: d.SeriesID, EpisodeIdsJson: string(epIDsJSON), SourceTitle: meta.sourceTitle,
@@ -463,7 +472,7 @@ func (s *Service) recordTVFailure(ctx context.Context, cfg domain.DownloadClient
 			if _, err := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
 				SeriesID: seriesNull, EpisodeID: ep, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
 				LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
-				DownloadID: item.DownloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
+				DownloadID: downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
 			}); err != nil {
 				return fmt.Errorf("insert failed series history event: %w", err)
 			}

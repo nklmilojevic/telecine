@@ -607,57 +607,10 @@ func (s *Service) TrackedDownloadByQueueID(queueID int64) (domain.TrackedDownloa
 // entry, deleting it from the download client, and triggering a replacement movie search. Without
 // removal from the client the job is ignored: it leaves the queue and stays in the client.
 func (s *Service) RemoveTrackedDownload(ctx context.Context, queueID int64, removeFromClient, blocklist, skipRedownload bool) error {
-	job, ok := s.jobForQueueID(ctx, domain.MediaTypeMovie, queueID)
-	if !ok {
-		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
-	}
-	p, live := s.progress.get(job.ID)
-	td := trackedFromJob(job, p, live)
-	now := s.nowFn().UTC()
-	movieID := job.MovieID.Int64
-
-	if blocklist && movieID > 0 {
-		meta := blocklistMetadataForJob(job)
-		qualJSON, qerr := json.Marshal(meta.quality)
-		if qerr != nil {
-			return fmt.Errorf("marshal blocklist quality: %w", qerr)
-		}
-		langJSON, lerr := json.Marshal(meta.languages)
-		if lerr != nil {
-			return fmt.Errorf("marshal blocklist languages: %w", lerr)
-		}
-		if _, berr := s.store.WriteQueries().CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
-			MovieID:         movieID,
-			SourceTitle:     meta.sourceTitle,
-			QualityJson:     string(qualJSON),
-			LanguagesJson:   string(langJSON),
-			Protocol:        string(td.Protocol),
-			Indexer:         meta.indexerName,
-			IndexerFlags:    0,
-			TorrentInfohash: meta.infoHash,
-			Message:         "Manually blocklisted from queue",
-			PublishedDate:   meta.pubDateNull,
-			Date:            now.Format(time.RFC3339Nano),
-		}); berr != nil {
-			return fmt.Errorf("record blocklist item: %w", berr)
-		}
-	}
-
-	if removeFromClient {
-		if err := s.removeForUser(ctx, job, now); err != nil {
-			return err
-		}
-	} else if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {
-		return err
-	}
-	s.progress.drop(job.ID)
-	s.publishEvent(EventQueue, EventActionDeleted, td)
-
-	if !skipRedownload && blocklist && movieID > 0 {
-		_, _ = s.SearchMovies(ctx, []int64{movieID}, true)
-	}
-
-	return nil
+	return s.removeQueueItem(ctx, &movieAdapter{s: s}, queueID, removeFromClient, blocklist, skipRedownload,
+		func(job sqlc.DownloadJob, p liveProgress, live bool) {
+			s.publishEvent(EventQueue, EventActionDeleted, trackedFromJob(job, p, live))
+		})
 }
 
 // RssSync fetches RSS feeds from enabled, non-backed-off indexers, evaluates releases against
@@ -1228,7 +1181,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		jobsUncertain := false
 		mp := moviePoll{
 			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
-			imp: imp, movieByID: movieByID, movieFiles: movieFiles, res: &res,
+			imp: imp, movieByID: movieByID, movieFiles: movieFiles, res: &res, adapter: movieA,
 			failed: func(movieID int64) {
 				if _, ok := seenFailed[movieID]; !ok {
 					seenFailed[movieID] = struct{}{}
@@ -1238,7 +1191,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		}
 		tp := tvPoll{
 			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
-			imp: tvImp, tvState: &tvState, res: &res,
+			imp: tvImp, tvState: &tvState, res: &res, adapter: tvA,
 			failed: func(target failedTVRetryTarget) {
 				if _, seen := seenFailedSeries[target.seriesID]; !seen {
 					seenFailedSeries[target.seriesID] = struct{}{}

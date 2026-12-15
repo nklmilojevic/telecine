@@ -396,6 +396,7 @@ type moviePoll struct {
 	movieFiles  map[int64]domain.MovieFile
 	res         *DownloadPollResult
 	failed      func(movieID int64)
+	adapter     *movieAdapter
 }
 
 // pollMovieJob does what the full poll does with a tracked movie item:
@@ -417,7 +418,7 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 		switch state {
 		case domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted, domain.DownloadJobImportBlocked:
 			var err error
-			if job, err = s.failMovieJob(ctx, p, job, item, now); err != nil {
+			if job, err = s.failJob(ctx, p.cfg, p.adapter, job, item, now); err != nil {
 				return err
 			}
 			p.res.Failed++
@@ -700,21 +701,62 @@ func (s *Service) proveMovieImport(ctx context.Context, job sqlc.DownloadJob) er
 	return errors.New("the movie has no imported file on disk")
 }
 
-// failMovieJob records a failed movie download: the job fails, and the
-// release is blocklisted and recorded failed in history.
-func (s *Service) failMovieJob(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
+// failJob records a failed download: the release is blocklisted and
+// recorded failed in history, the job fails, and its adapter is told.
+func (s *Service) failJob(ctx context.Context, cfg domain.DownloadClientConfig, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
 	failMsg := strings.TrimSpace(item.Message)
 	if failMsg == "" {
 		failMsg = "Download failed"
 	}
-	if err := s.recordMovieFailure(ctx, p.cfg, job, item, failMsg, now); err != nil {
+	if err := a.recordFailure(ctx, cfg, job, item.DownloadID, failMsg, "", now); err != nil {
 		return job, err
 	}
-	next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobClientFailed, download.Generation(p.cfg.Kind, item), now)
+	next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobClientFailed, download.Generation(cfg.Kind, item), now)
 	if err != nil {
 		return job, err
 	}
+	a.failed(ctx, cfg, next, item, failMsg, now)
 	return s.setJobMessages(ctx, next, message("Download failed", failMsg), now)
+}
+
+// manualBlocklistMessage is the blocklist message of a release the user
+// blocklisted from the queue.
+const manualBlocklistMessage = "Manually blocklisted from queue"
+
+// removeQueueItem removes a download from the queue of a's media: its
+// release is blocklisted if asked, the job's item is removed from its
+// client or the job ignored, deleted is told with the queue entry as it
+// was, and a blocklisted release is searched for again unless that is
+// skipped.
+func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID int64, removeFromClient, blocklist, skipRedownload bool,
+	deleted func(job sqlc.DownloadJob, p liveProgress, live bool)) error {
+	job, ok := s.jobForQueueID(ctx, a.mediaType(), queueID)
+	if !ok {
+		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
+	}
+	p, live := s.progress.get(job.ID)
+	now := s.nowFn().UTC()
+	if _, known := jobMedia(job); blocklist && known {
+		if err := a.recordFailure(ctx, domain.DownloadClientConfig{ID: job.ClientID}, job, jobs.DetailsOf(job).ClientDownloadID, "", manualBlocklistMessage, now); err != nil {
+			if a.mediaType() == domain.MediaTypeSeries {
+				return fmt.Errorf("record series blocklist item: %w", err)
+			}
+			return fmt.Errorf("record blocklist item: %w", err)
+		}
+	}
+	if removeFromClient {
+		if err := s.removeForUser(ctx, job, now); err != nil {
+			return err
+		}
+	} else if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {
+		return err
+	}
+	s.progress.drop(job.ID)
+	deleted(job, p, live)
+	if !skipRedownload && blocklist {
+		a.redownload(ctx, job)
+	}
+	return nil
 }
 
 // removeFailedDownload removes a failed download nothing was imported
@@ -864,9 +906,22 @@ func blocklistMetadataForJob(job sqlc.DownloadJob) blocklistMetadata {
 	return buildBlocklistMetadata(d.ClientDownloadID, d.Title, d.Protocol, d.Indexer, jobQuality(job), grabs)
 }
 
-// recordMovieFailure blocklists a failed movie download's release and
-// records the failure in history, in one transaction.
-func (s *Service) recordMovieFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time) error {
+// failed tells of a movie job that just failed in this poll: nothing more
+// is done for a movie.
+func (a *movieAdapter) failed(context.Context, domain.DownloadClientConfig, sqlc.DownloadJob, download.DownloadItem, string, time.Time) {
+}
+
+// redownload searches again for a job's movie.
+func (a *movieAdapter) redownload(ctx context.Context, job sqlc.DownloadJob) {
+	if movieID := job.MovieID.Int64; movieID > 0 {
+		_, _ = a.s.SearchMovies(ctx, []int64{movieID}, true)
+	}
+}
+
+// recordFailure blocklists a movie job's release and, for a failed download
+// (blocklistOnly ""), records the failure in history, in one transaction.
+// A blocklist message names a manual blocklisting.
+func (a *movieAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error {
 	meta := blocklistMetadataForJob(job)
 	qualJSON, err := json.Marshal(meta.quality)
 	if err != nil {
@@ -883,21 +938,28 @@ func (s *Service) recordMovieFailure(ctx context.Context, cfg domain.DownloadCli
 	if err != nil {
 		return fmt.Errorf("marshal failed history data: %w", err)
 	}
-	return s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	message := failMsg
+	if blocklistOnly != "" {
+		message = blocklistOnly
+	}
+	return a.s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		if job.MovieID.Valid {
 			if _, err := q.CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
 				MovieID: job.MovieID.Int64, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
 				LanguagesJson: string(langJSON), Protocol: string(jobs.DetailsOf(job).Protocol), Indexer: meta.indexerName,
-				TorrentInfohash: meta.infoHash, Message: failMsg, PublishedDate: meta.pubDateNull,
+				TorrentInfohash: meta.infoHash, Message: message, PublishedDate: meta.pubDateNull,
 				Date: now.Format(time.RFC3339Nano),
 			}); err != nil {
 				return fmt.Errorf("insert blocklist item: %w", err)
 			}
 		}
+		if blocklistOnly != "" {
+			return nil
+		}
 		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
 			MovieID: job.MovieID, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
 			LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
-			DownloadID: item.DownloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
+			DownloadID: downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
 		}); err != nil {
 			return fmt.Errorf("insert failed history event: %w", err)
 		}
