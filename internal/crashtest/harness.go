@@ -67,6 +67,15 @@ type Scenario struct {
 	Setup func(ctx context.Context, w *World, svc *scheduler.Service) error
 	// Run is the operation under test; every abort point it reaches is enumerated.
 	Run func(ctx context.Context, w *World, svc *scheduler.Service) error
+	// WhileDown changes the world while the process is down: after the run
+	// stopped at its abort point, or completed, and before the restart. It
+	// models what the download client does meanwhile.
+	WhileDown func(ctx context.Context, w *World) error
+	// Resume scenarios start serving again after the restart and recovery:
+	// a new service on the restarted store runs Run once more, without
+	// abort points, and every removal it makes is checked like the first
+	// run's. Verify then sees the resumed run's result, as if completed.
+	Resume bool
 	// Keepers are contents that must survive every abort point.
 	Keepers []invariants.Keeper
 	// Verify checks scenario-specific outcomes on the restarted store, such as
@@ -95,6 +104,8 @@ type Outcome struct {
 	// ClientRemovals counts removals the client finished, item and payload,
 	// while the scenario ran.
 	ClientRemovals int
+	// ResumeRemovals counts those of the resumed run.
+	ResumeRemovals int
 	Violations     []invariants.Violation
 }
 
@@ -159,20 +170,19 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 	var mu sync.Mutex
 	var removalViolations []invariants.Violation
 	var removalErr error
-	w.Client.beforeRemove = func(r invariants.ClientRemoval) {
+	removals := 0
+	w.Client.setRemovalHooks(func(r invariants.ClientRemoval) {
 		crasher.Step(StepClientRemove, r.DownloadID)
 		vs, err := invariants.CheckRemovals(ctx, w.Store.ReaderDB(), []invariants.ClientRemoval{r})
 		mu.Lock()
 		defer mu.Unlock()
 		removalViolations = append(removalViolations, vs...)
 		removalErr = errors.Join(removalErr, err)
-	}
-	removals := 0
-	w.Client.afterRemove = func() {
+	}, func() {
 		mu.Lock()
 		defer mu.Unlock()
 		removals++
-	}
+	})
 	crasher.Arm()
 
 	out := Outcome{AbortAt: abortAt}
@@ -197,6 +207,12 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 		}
 	}
 
+	if sc.WhileDown != nil {
+		if err := sc.WhileDown(ctx, w); err != nil {
+			return Outcome{}, nil, fmt.Errorf("while down: %w", err)
+		}
+	}
+
 	restarted, err := w.restart(ctx)
 	if err != nil {
 		return Outcome{}, nil, err
@@ -214,8 +230,18 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 		return Outcome{}, nil, err
 	}
 	vs = append(vs, removed...)
+	verifyAt := out.Step
+	if sc.Resume {
+		resumed, err := w.resume(ctx, sc, restarted)
+		if err != nil {
+			return Outcome{}, nil, err
+		}
+		out.ResumeRemovals = resumed.removals
+		vs = append(vs, resumed.violations...)
+		verifyAt = nil
+	}
 	if sc.Verify != nil {
-		problems, err := sc.Verify(ctx, w, restarted, out.Step)
+		problems, err := sc.Verify(ctx, w, restarted, verifyAt)
 		if err != nil {
 			return Outcome{}, nil, fmt.Errorf("verify: %w", err)
 		}
@@ -272,6 +298,12 @@ var _ mediainfo.Prober = stubProber{}
 func (w *World) clock() time.Time { return w.Now }
 
 func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, error) {
+	return w.serviceOn(w.Store, sc, crasher)
+}
+
+// serviceOn builds the scheduler serving builds, on st, with the crasher's
+// abort points in its filesystem.
+func (w *World) serviceOn(st *store.Store, sc Scenario, crasher *Crasher) (*scheduler.Service, error) {
 	cfg := importer.DefaultConfig()
 	cfg.RootFolders = []string{w.Movies, w.TV}
 	cfg.AllowedDownloadDirs = []string{w.Downloads}
@@ -286,9 +318,9 @@ func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, erro
 	}
 	cfg.FS = crasher.FS(cfg.FS)
 	w.FS = cfg.FS
-	imp := importer.New(w.Store, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
+	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
 	return scheduler.NewService(scheduler.ServiceConfig{
-		Store:                 w.Store,
+		Store:                 st,
 		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.Client, nil },
 		Prober:                stubProber{},
 		Importer:              imp,
@@ -299,6 +331,66 @@ func (w *World) service(sc Scenario, crasher *Crasher) (*scheduler.Service, erro
 		Clock:                 w.clock,
 	}, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return 1 << 40, nil }))
 }
+
+// resumed is what a resumed run did.
+type resumed struct {
+	removals   int
+	violations []invariants.Violation
+}
+
+// resumeSubject is the subject of a resumed run that failed.
+const resumeSubject = "resumed run"
+
+// resume serves again on the restarted store: a new service runs sc.Run
+// with no abort point, each client removal it makes is checked for I3 and
+// I6 against that store, and the invariants are checked once it is done.
+// A failed resumed run is a postcondition violation: after a restart the
+// operation must be able to finish.
+func (w *World) resume(ctx context.Context, sc Scenario, st *store.Store) (resumed, error) {
+	var (
+		mu   sync.Mutex
+		out  resumed
+		cerr error
+	)
+	w.Client.setRemovalHooks(func(r invariants.ClientRemoval) {
+		vs, err := invariants.CheckRemovals(ctx, st.ReaderDB(), []invariants.ClientRemoval{r})
+		mu.Lock()
+		defer mu.Unlock()
+		out.violations = append(out.violations, vs...)
+		cerr = errors.Join(cerr, err)
+	}, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		out.removals++
+	})
+	defer w.Client.setRemovalHooks(nil, nil)
+	svc, err := w.serviceOn(st, sc, NewCrasher(w.Dir, 0))
+	if err != nil {
+		return resumed{}, err
+	}
+	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
+	defer cancel()
+	runErr := sc.Run(runCtx, w, svc)
+	svc.Stop()
+	mu.Lock()
+	defer mu.Unlock()
+	if cerr != nil {
+		return resumed{}, cerr
+	}
+	if runErr != nil {
+		out.violations = append(out.violations, invariants.Violation{Invariant: Postcondition, Subject: resumeSubject, Detail: runErr.Error()})
+	}
+	vs, err := invariants.Check(ctx, st.ReaderDB(), invariants.Input{Roots: w.roots(), Keepers: sc.Keepers})
+	if err != nil {
+		return resumed{}, err
+	}
+	out.violations = append(out.violations, vs...)
+	return out, nil
+}
+
+// roots are the directories the invariants are checked below, besides the
+// catalog's own.
+func (w *World) roots() []string { return []string{w.DataDir, w.Downloads, w.RecycleBin} }
 
 // restart copies the database files as the crashed process left them and
 // opens a new store on the copy, which runs migrations as serving does. The
@@ -333,7 +425,7 @@ func (w *World) startup(ctx context.Context, st *store.Store) error {
 // recoverAndCheck checks the invariants after the first startup, then runs
 // startup again and reports whatever that second run changed as I5.
 func (w *World) recoverAndCheck(ctx context.Context, st *store.Store, keepers []invariants.Keeper) ([]invariants.Violation, error) {
-	roots := []string{w.DataDir, w.Downloads, w.RecycleBin}
+	roots := w.roots()
 	if err := w.startup(ctx, st); err != nil {
 		return nil, fmt.Errorf("startup: %w", err)
 	}

@@ -854,6 +854,26 @@ func scenarios() []Scenario {
 			Keepers: concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
 		},
 		{
+			// The client reuses the job id for new content while Telecine is
+			// down. After the restart the new content is imported, and a
+			// removal is only ever of the generation that was proven.
+			Name: "movie/download-id-reuse-while-down", RemovesDownload: true, Resume: true,
+			RequiredSteps: []string{"client-remove " + arrival1080.id},
+			Seed: func(ctx context.Context, w *World) error {
+				if err := w.UseUsenetClient(ctx); err != nil {
+					return err
+				}
+				return offerMovie(arrival1080, true)(ctx, w)
+			},
+			Configure: hardlinks(true), Run: runPoll,
+			WhileDown: func(_ context.Context, w *World) error {
+				w.Now = w.Now.Add(generationGap)
+				return arrivalReused.offer(w, "movies", true)
+			},
+			Verify:  all(imported(arrivalReused), removedFromClient(arrivalReused)),
+			Keepers: concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
+		},
+		{
 			Name: "movie/rename", RequiredSteps: []string{"misnamed.en.srt -> "},
 			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
 			Configure: hardlinks(true), Setup: misnameMovieFile,
@@ -919,6 +939,21 @@ func scenarios() []Scenario {
 				return severance1080.offer(w, "tv", false)
 			},
 			Configure: hardlinks(true), Run: runPoll, Verify: all(imported(severance1080), transferred(severance1080, true)),
+			Keepers: severance1080.keepers(),
+		},
+		{
+			// Serving resumes after every abort point and the poll runs again.
+			// The download must end imported and removed, and every removal,
+			// before or after the restart, must have its proof.
+			Name: "tv/client-removal-resume", RemovesDownload: true, Resume: true,
+			RequiredSteps: []string{"client-remove " + severance1080.id},
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return severance1080.offer(w, "tv", true)
+			},
+			Configure: hardlinks(true), Run: runPoll, Verify: all(imported(severance1080), removedFromClient(severance1080)),
 			Keepers: severance1080.keepers(),
 		},
 		{

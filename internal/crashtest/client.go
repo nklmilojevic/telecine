@@ -18,6 +18,9 @@ import (
 // real client, removing an item with its data deletes its output directory.
 type FakeClient struct {
 	cfg domain.DownloadClientConfig
+	// The hooks are guarded by mu: a restarted service gets its own while
+	// the crashed one is still parked.
+	//
 	// beforeRemove runs before an item is removed; the harness uses it as an
 	// abort point and to check the removal's proof at that moment.
 	beforeRemove func(invariants.ClientRemoval)
@@ -27,6 +30,29 @@ type FakeClient struct {
 
 	mu    sync.Mutex
 	items []download.DownloadItem
+	// hideGeneration makes the client report no item identity, as a
+	// blackhole or a client without timestamps does.
+	hideGeneration bool
+	// unreachable makes every listing fail, as a client that is down does.
+	unreachable bool
+}
+
+// ErrUnreachable is what an unreachable FakeClient returns.
+var ErrUnreachable = errors.New("fake client is unreachable")
+
+// HideGeneration makes the client report items without an added time, so
+// that no generation identifies them.
+func (c *FakeClient) HideGeneration(hide bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hideGeneration = hide
+}
+
+// SetUnreachable makes listing the client's items fail until it is reset.
+func (c *FakeClient) SetUnreachable(down bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unreachable = down
 }
 
 var _ download.Client = (*FakeClient)(nil)
@@ -36,6 +62,13 @@ func NewFakeClient(id int64, name string) *FakeClient {
 	return &FakeClient{cfg: domain.DownloadClientConfig{
 		ID: id, Kind: domain.DownloadClientKindQBittorrent, Name: name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true,
 	}}
+}
+
+// setRemovalHooks replaces the hooks RemoveItem calls.
+func (c *FakeClient) setRemovalHooks(before func(invariants.ClientRemoval), after func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.beforeRemove, c.afterRemove = before, after
 }
 
 // SetItems replaces what the client reports.
@@ -64,14 +97,27 @@ func (c *FakeClient) Add(context.Context, download.AddRequest) (string, error) {
 func (c *FakeClient) GetItems(context.Context) ([]download.DownloadItem, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]download.DownloadItem(nil), c.items...), nil
+	if c.unreachable {
+		return nil, ErrUnreachable
+	}
+	items := append([]download.DownloadItem(nil), c.items...)
+	if c.hideGeneration {
+		for i := range items {
+			items[i].AddedAt = nil
+		}
+	}
+	return items, nil
 }
 
 func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData bool) error {
 	c.mu.Lock()
+	beforeRemove, afterRemove := c.beforeRemove, c.afterRemove
 	var matched []download.DownloadItem
 	for _, it := range c.items {
 		if strings.EqualFold(it.DownloadID, downloadID) {
+			if c.hideGeneration {
+				it.AddedAt = nil
+			}
 			matched = append(matched, it)
 		}
 	}
@@ -79,12 +125,12 @@ func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData
 
 	// The hook may stop the process here: nothing about the item has changed.
 	for _, it := range matched {
-		if c.beforeRemove != nil {
+		if beforeRemove != nil {
 			var gen time.Time
 			if it.AddedAt != nil {
 				gen = it.AddedAt.UTC()
 			}
-			c.beforeRemove(invariants.ClientRemoval{ClientID: c.cfg.ID, DownloadID: it.DownloadID, Generation: gen})
+			beforeRemove(invariants.ClientRemoval{ClientID: c.cfg.ID, DownloadID: it.DownloadID, Generation: gen})
 		}
 	}
 
@@ -106,9 +152,9 @@ func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData
 			}
 		}
 	}
-	if deleteData && c.afterRemove != nil {
+	if deleteData && afterRemove != nil {
 		for range matched {
-			c.afterRemove()
+			afterRemove()
 		}
 	}
 	return nil
