@@ -549,6 +549,12 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 		if ev == DownloadJobFailedCleanup {
 			next.Removal = DownloadJobRemovalFailed
 		}
+	case DownloadJobClientRemoved:
+		// The removal of a bound job's item is recorded only for that
+		// generation; a report of none is not a match.
+		if j.Generation != "" && observed != j.Generation {
+			return j, fmt.Errorf("%w: bound to %s, the client removed %q", ErrGenerationChanged, j.Generation, observed)
+		}
 	case DownloadJobUserRemove:
 		next.Removal = DownloadJobRemovalUser
 	case DownloadJobProofLost:

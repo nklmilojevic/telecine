@@ -296,3 +296,26 @@ func TestAFailureBeforeImportBindsTheReportedGeneration(t *testing.T) {
 		}
 	}
 }
+
+// A removal is recorded for a bound job only when the client reported
+// exactly the bound generation for the item it removed; a report of none is
+// not a match. A job of unknown generation the user asked to remove accepts
+// one. The item going is vanish, not a removal.
+func TestARecordedRemovalOfABoundJobNeedsItsGeneration(t *testing.T) {
+	for _, r := range []domain.DownloadJobRemoval{domain.DownloadJobRemovalImport, domain.DownloadJobRemovalUser, domain.DownloadJobRemovalFailed} {
+		bound := domain.DownloadJobFacts{State: removalAuthorised, Generation: gen, Removal: r}
+		if next, err := bound.Next(domain.DownloadJobClientRemoved, ""); !errors.Is(err, domain.ErrGenerationChanged) {
+			t.Errorf("%s removal of a bound job with none reported = %+v, %v; want ErrGenerationChanged", r, next, err)
+		}
+		if next, err := bound.Next(domain.DownloadJobClientRemoved, gen); err != nil || next.State != removed {
+			t.Errorf("%s removal of a bound job with its generation = %+v, %v", r, next, err)
+		}
+		if next, err := bound.Next(domain.DownloadJobVanish, ""); err != nil || next.State != removed {
+			t.Errorf("%s authorised job vanishing = %+v, %v; want removed", r, next, err)
+		}
+	}
+	unbound := domain.DownloadJobFacts{State: removalAuthorised, Removal: domain.DownloadJobRemovalUser}
+	if next, err := unbound.Next(domain.DownloadJobClientRemoved, ""); err != nil || next.State != removed {
+		t.Fatalf("user removal of an unbound job with none reported = %+v, %v", next, err)
+	}
+}
