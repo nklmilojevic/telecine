@@ -493,9 +493,14 @@ type moviePoll struct {
 // handles its failure, imports it, and removes it once that is proven.
 func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
 	state := domain.DownloadJobState(job.State)
-	if state == domain.DownloadJobRemovalAuthorised && job.Removal != string(domain.DownloadJobRemovalImport) {
-		// The user's or a failed download's removal was cut short: it is
-		// still asked for, and needs no proof.
+	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalFailed) {
+		// A failed download's cleanup was cut short: it is retried for the
+		// item it was authorised for.
+		return s.removeFailedAuthorised(ctx, p, job, item, now)
+	}
+	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalUser) {
+		// The user's removal was cut short: it is still asked for, and
+		// needs no proof.
 		return s.removeAuthorised(ctx, p.client, job, item, download.Generation(p.cfg.Kind, item), now)
 	}
 	switch item.Status {
@@ -797,6 +802,12 @@ func (s *Service) failMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 // all that is left of what the import did not finish.
 func (s *Service) removeFailedMovieDownload(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
 	gen := download.Generation(p.cfg.Kind, item)
+	if job.Generation != "" {
+		if err := s.failedRemovalStands(ctx, p, job); err != nil {
+			_, err := s.setMovieJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
+			return err
+		}
+	}
 	next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobFailedCleanup, gen, now)
 	switch {
 	case errors.Is(err, jobs.ErrImportedFrom):
@@ -809,7 +820,40 @@ func (s *Service) removeFailedMovieDownload(ctx context.Context, p moviePoll, jo
 	case err != nil:
 		return err
 	}
-	return s.removeAuthorised(ctx, p.client, next, item, gen, now)
+	return s.removeFailedAuthorised(ctx, p, next, item, now)
+}
+
+// removeFailedAuthorised removes the item of a failed download whose
+// cleanup is authorised, once the cleanup still stands.
+func (s *Service) removeFailedAuthorised(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+	if err := s.failedRemovalStands(ctx, p, job); err != nil {
+		_, err := s.setMovieJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
+		return err
+	}
+	return s.removeAuthorised(ctx, p.client, job, item, job.Generation, now)
+}
+
+// failedRemovalStands checks, just before a failed download's cleanup is
+// authorised or carried out, what the client would delete: it deletes by
+// ID, so the ID must still name the failed item of the job's generation.
+func (s *Service) failedRemovalStands(ctx context.Context, p moviePoll, job sqlc.DownloadJob) error {
+	if job.Generation == "" {
+		return errors.New(keptUnknownGeneration)
+	}
+	items, err := p.client.GetItems(ctx)
+	if err != nil {
+		return fmt.Errorf("recheck %q before removal: %w", job.DownloadID, err)
+	}
+	for _, live := range items {
+		if jobs.NormalizeDownloadID(live.DownloadID) != job.DownloadID {
+			continue
+		}
+		if live.Status != download.ItemStatusFailed || download.Generation(p.cfg.Kind, live) != job.Generation {
+			return fmt.Errorf("%q changed in the client before removal", strings.TrimSpace(live.DownloadID))
+		}
+		return nil
+	}
+	return fmt.Errorf("%q is no longer listed by the client", job.DownloadID)
 }
 
 // blocklistMetadataForJob is buildBlocklistMetadata over what the job's

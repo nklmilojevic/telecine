@@ -1,0 +1,170 @@
+package scheduler_test
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/jobs"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// replacingClient lists its item for the first swapAt listings of a poll,
+// then a replacement under the same ID, as a client does when the user
+// re-adds the download between the poll's listing and the removal.
+type replacingClient struct {
+	*mockDownloadClient
+	mu          sync.Mutex
+	listed      int
+	swapAt      int
+	replacement *download.DownloadItem
+	removeErr   error
+}
+
+func (c *replacingClient) GetItems(ctx context.Context) ([]download.DownloadItem, error) {
+	c.mu.Lock()
+	c.listed++
+	swap := c.replacement != nil && c.listed > c.swapAt
+	replacement := c.replacement
+	c.mu.Unlock()
+	if swap {
+		return []download.DownloadItem{*replacement}, nil
+	}
+	return c.mockDownloadClient.GetItems(ctx)
+}
+
+func (c *replacingClient) RemoveItem(ctx context.Context, downloadID string, deleteData bool) error {
+	c.mu.Lock()
+	err := c.removeErr
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return c.mockDownloadClient.RemoveItem(ctx, downloadID, deleteData)
+}
+
+// nextPoll starts counting listings again, for a poll that lists the
+// original item and then the replacement.
+func (c *replacingClient) nextPoll(swapAt int, replacement *download.DownloadItem, removeErr error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listed, c.swapAt, c.replacement, c.removeErr = 0, swapAt, replacement, removeErr
+}
+
+type movieGuardFixture struct {
+	st     *store.Store
+	movie  sqlc.Movie
+	client *replacingClient
+	svc    *scheduler.Service
+	cfgID  int64
+}
+
+const guardID = "GUARDDOWNLOADID"
+
+func newMovieGuardFixture(t *testing.T, kind domain.DownloadClientKind) movieGuardFixture {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openTestStore(t, tmp)
+	_, movie := seedTestProfileAndMovie(t, st, filepath.Join(tmp, "movies"), "Dune", 2021, 438631, "tt1160419")
+	row := seedMockDownloadClientRow(t, st, "client")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET kind = ?, remove_failed_downloads = 1, remove_completed_downloads = 1 WHERE id = ?`, string(kind), row.ID); err != nil {
+		t.Fatal(err)
+	}
+	client := &replacingClient{mockDownloadClient: &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: kind, Name: row.Name, Enabled: true}}}
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return movieGuardFixture{st: st, movie: movie, client: client, svc: svc, cfgID: row.ID}
+}
+
+func (f movieGuardFixture) grab(t *testing.T) {
+	t.Helper()
+	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	if _, err := jobs.Create(context.Background(), f.st.WriteQueries(), jobs.New{
+		ClientID: f.cfgID, DownloadID: guardID, Origin: domain.DownloadJobOriginGrab, MediaType: domain.MediaTypeMovie,
+		MovieID: f.movie.ID, ReleaseTitle: "Dune.2021.1080p.BluRay.x264-GRP", Protocol: domain.ProtocolTorrent,
+		GrabJSON: `{"title":"Dune.2021.1080p.BluRay.x264-GRP"}`, State: domain.DownloadJobGrabbed, AddedAt: now,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func guardItem(added time.Time, status download.ItemStatus) download.DownloadItem {
+	return download.DownloadItem{
+		AddedAt: &added, DownloadID: guardID, Title: "Dune.2021.1080p.BluRay.x264-GRP", Protocol: domain.ProtocolTorrent,
+		TotalSize: 1 << 30, Status: status, CanBeRemoved: true, Message: "tracker error",
+	}
+}
+
+func (f movieGuardFixture) jobStates(t *testing.T) []string {
+	t.Helper()
+	rows, err := f.st.ReaderDB().QueryContext(context.Background(), `SELECT state, generation, removal FROM download_jobs ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var state, gen, removal string
+		if err := rows.Scan(&state, &gen, &removal); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("%s gen=%q removal=%q", state, gen, removal))
+	}
+	return out
+}
+
+var (
+	firstAdded  = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	secondAdded = time.Date(2026, 12, 15, 11, 30, 0, 0, time.UTC)
+)
+
+// The client deletes by ID. A failed download's cleanup asks the client
+// again, just before it removes, that the ID still names the failed item of
+// the generation it authorised; a replacement under the ID is kept.
+func TestAFailedDownloadReplacedBeforeItsRemovalIsKept(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+	f.grab(t)
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusFailed))
+	replacement := guardItem(secondAdded, download.ItemStatusDownloading)
+	f.client.nextPoll(1, &replacement, nil)
+
+	_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: the client lists a replacement under the failed download's ID", removed)
+	}
+}
+
+// A failed cleanup cut short is retried on a later poll; the retry asks the
+// client again too.
+func TestARetriedFailedRemovalOfAReplacedDownloadIsKept(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+	f.grab(t)
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusFailed))
+	f.client.nextPoll(1<<30, nil, fmt.Errorf("client unavailable"))
+	_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+	if got := f.jobStates(t); len(got) != 1 || !strings.HasPrefix(got[0], `removal_authorised`) {
+		t.Fatalf("after a failed removal: %v, want the cleanup authorised", got)
+	}
+
+	replacement := guardItem(secondAdded, download.ItemStatusDownloading)
+	f.client.nextPoll(1, &replacement, nil)
+	_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: the retry deleted the replacement", removed)
+	}
+}
