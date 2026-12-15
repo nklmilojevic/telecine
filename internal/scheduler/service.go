@@ -578,6 +578,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				continue
 			}
 			if serr := tvA.ensureSeries(ctx); serr != nil {
+				jobsUncertain = true
 				continue
 			}
 			track(adapterFor(untrackedMediaType(item, entry, tvA.state.series), movieA, tvA), sqlc.DownloadJob{})
