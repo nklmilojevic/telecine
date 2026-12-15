@@ -1,0 +1,235 @@
+package scheduler
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/decision"
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/indexer"
+	"github.com/nklmilojevic/telecine/internal/parser"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+func hubParsedForGrab(hubRes indexer.HubSearchResult) []indexer.ParsedRelease {
+	if len(hubRes.AllParsed) > 0 {
+		return hubRes.AllParsed
+	}
+	return hubRes.Parsed
+}
+
+// SearchMovies searches automatic-search-enabled indexers for each movie ID and grabs
+// the highest-ranked approved release when found.
+func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvoked bool) (int, error) {
+	if len(movieIDs) == 0 {
+		return 0, nil
+	}
+
+	indexers, idxMap, err := s.loadIndexers(ctx)
+	if err != nil {
+		return 0, err
+	}
+	state, err := s.loadDecisionState(ctx, idxMap)
+	if err != nil {
+		return 0, err
+	}
+
+	proxies, err := s.loadIndexerProxies(ctx)
+	if err != nil {
+		return 0, err
+	}
+	proxyTags := buildProxyTagSet(proxies)
+
+	grabbed := 0
+	for _, movieID := range movieIDs {
+		movie, ok := state.movieByID[movieID]
+		if !ok {
+			return grabbed, fmt.Errorf("movie %d not found", movieID)
+		}
+
+		var matchingIdx []domain.IndexerConfig
+		for _, cfg := range indexers {
+			if !cfg.Enabled || !cfg.EnableAutomaticSearch {
+				continue
+			}
+			if !indexerMatchesMediaTags(cfg.Tags, movie.Tags, proxyTags) {
+				continue
+			}
+			if blocked, _ := s.backoff.IsBlocked(cfg.ID); blocked {
+				continue
+			}
+			matchingIdx = append(matchingIdx, cfg)
+		}
+
+		var releases []domain.ReleaseInfo
+		if len(matchingIdx) > 0 {
+			hubRes := s.indexerHub.SearchMovies(ctx, matchingIdx, proxies, indexer.MovieQuery{
+				Title:  movie.Title,
+				Year:   movie.Year,
+				TMDBID: movie.TMDBID,
+				IMDbID: movie.IMDbID,
+			})
+			for _, pr := range hubParsedForGrab(hubRes) {
+				releases = append(releases, pr.Release)
+			}
+		}
+
+		now := s.nowFn().UTC()
+		_ = s.store.WriteQueries().UpdateMovieLastSearchTime(ctx, sqlc.UpdateMovieLastSearchTimeParams{
+			LastSearchTime: sql.NullString{String: now.Format(time.RFC3339Nano), Valid: true},
+			ID:             movie.ID,
+		})
+
+		if len(releases) == 0 {
+			continue
+		}
+
+		evalCtx := s.buildEvalContext(state, true, isUserInvoked)
+		mCopy := movie
+		evalCtx.Movie = &mCopy
+		evalCtx.Movies = []domain.Movie{mCopy}
+		evalCtx.SearchMovieID = movie.ID
+		if mf, hasFile := state.movieFiles[movie.ID]; hasFile {
+			mfCopy := mf
+			evalCtx.ExistingFile = &mfCopy
+		}
+		evalCtx.Queue = queuedMovieReleases(s.movieQueue(ctx), state.movieByID)
+
+		decisions := s.engine.Evaluate(releases, evalCtx)
+		ranked := decision.PrioritizeWithContext(decisions, evalCtx)
+		for _, d := range ranked {
+			if !d.Approved || d.Candidate.Movie == nil {
+				continue
+			}
+			if _, gerr := s.GrabRelease(ctx, *d.Candidate.Movie, d.Candidate.Release); gerr == nil {
+				grabbed++
+				break
+			}
+		}
+	}
+
+	return grabbed, nil
+}
+
+func (s *Service) groupReleasesByMovie(releases []domain.ReleaseInfo, evalCtx decision.EvalContext) (map[int64][]domain.ReleaseInfo, error) {
+	grouped := make(map[int64][]domain.ReleaseInfo)
+	for _, rel := range releases {
+		parsed := parser.ParseMovieTitle(rel.Title)
+		var parsedVal domain.ParsedMovieInfo
+		if parsed != nil {
+			parsedVal = *parsed
+		} else {
+			parsedVal = domain.ParsedMovieInfo{
+				ReleaseTitle: rel.Title,
+				Quality:      parser.ParseQuality(rel.Title),
+				Languages:    parser.ParseLanguages(rel.Title),
+			}
+		}
+
+		movie, err := matchReleaseToLibraryMovie(parsedVal, rel, evalCtx)
+		if err != nil {
+			return nil, err
+		}
+		if movie == nil {
+			continue
+		}
+		grouped[movie.ID] = append(grouped[movie.ID], rel)
+	}
+	return grouped, nil
+}
+
+func matchReleaseToLibraryMovie(parsed domain.ParsedMovieInfo, release domain.ReleaseInfo, ctx decision.EvalContext) (*domain.Movie, error) {
+	candidates := ctx.Movies
+	if len(candidates) == 0 && ctx.Movie != nil {
+		candidates = []domain.Movie{*ctx.Movie}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	tmdbID := release.TMDBID
+	if tmdbID == 0 {
+		tmdbID = parsed.TMDBID
+	}
+	imdbID := parser.NormalizeImdbID(release.IMDbID)
+	if imdbID == "" {
+		imdbID = parser.NormalizeImdbID(parsed.IMDbID)
+	}
+
+	for i := range candidates {
+		m := candidates[i]
+		if tmdbID > 0 && m.TMDBID == tmdbID {
+			return &m, nil
+		}
+		if imdbID != "" && m.IMDbID != "" && strings.EqualFold(imdbID, parser.NormalizeImdbID(m.IMDbID)) {
+			return &m, nil
+		}
+	}
+
+	for i := range candidates {
+		m := candidates[i]
+		if movieMatchesTitleAndYear(m, parsed) {
+			return &m, nil
+		}
+	}
+	return nil, nil
+}
+
+func matchTitleToMovie(title string, movies []domain.Movie) *domain.Movie {
+	if strings.TrimSpace(title) == "" || len(movies) == 0 {
+		return nil
+	}
+	parsed := parser.ParseMovieTitle(title)
+	if parsed == nil {
+		return nil
+	}
+	m, _ := matchReleaseToLibraryMovie(*parsed, domain.ReleaseInfo{Title: title}, decision.EvalContext{Movies: movies})
+	return m
+}
+
+func movieMatchesTitleAndYear(m domain.Movie, parsed domain.ParsedMovieInfo) bool {
+	if parsed.Year > 0 && m.Year > 0 {
+		diff := parsed.Year - m.Year
+		secMatch := m.SecondaryYear != nil && absInt(parsed.Year-*m.SecondaryYear) <= 1
+		if (diff < -1 || diff > 1) && !secMatch {
+			return false
+		}
+	}
+
+	targets := make([]string, 0, 3+len(m.AlternateTitles)*2)
+	addTarget := func(t string) {
+		norm := parser.NormalizeTitle(t)
+		if norm != "" {
+			targets = append(targets, norm)
+		}
+	}
+	addTarget(m.Title)
+	addTarget(m.OriginalTitle)
+	addTarget(m.CleanTitle)
+	for _, at := range m.AlternateTitles {
+		addTarget(at.Title)
+		addTarget(at.CleanTitle)
+	}
+
+	for _, pt := range parsed.MovieTitles {
+		norm := parser.NormalizeTitle(pt)
+		if norm == "" {
+			continue
+		}
+		if slices.Contains(targets, norm) {
+			return true
+		}
+	}
+	return false
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}

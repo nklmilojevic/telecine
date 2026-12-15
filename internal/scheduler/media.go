@@ -2,15 +2,11 @@ package scheduler
 
 import (
 	"context"
-	"slices"
-	"strings"
 	"time"
 
-	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
-	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -65,15 +61,6 @@ type mediaAdapter interface {
 	redownload(ctx context.Context, job sqlc.DownloadJob)
 }
 
-// clientPoll is what one client's turn of the full poll knows.
-type clientPoll struct {
-	client      download.Client
-	cfg         domain.DownloadClientConfig
-	clientHost  string
-	allowedDirs []string
-	res         *DownloadPollResult
-}
-
 // importOutcome is what an import left, for the shared bookkeeping.
 type importOutcome struct {
 	// committedErr: the import committed, and its cleanup did not finish.
@@ -90,64 +77,6 @@ type importOutcome struct {
 	announce func()
 }
 
-// importJob imports a completed download: the adapter says whether it can
-// be imported and runs the import, and the job is left imported, with its
-// cleanup unfinished, or blocked.
-func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
-	if title, msg := a.importable(ctx, job, item); title != "" {
-		p.res.Blocked++
-		return s.blockJob(ctx, job, title, msg, now)
-	}
-	if domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
-		// An import this process did not finish: the journal recovered
-		// it. It starts again.
-		next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportFailed, "", now)
-		if err != nil {
-			return job, err
-		}
-		job = next
-	}
-	started, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportStarted, download.Generation(p.cfg.Kind, item), now)
-	if err != nil {
-		return job, err
-	}
-	job, out, err := a.importDownload(ctx, p, started, item, now)
-	if err != nil {
-		return job, err
-	}
-	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
-		if out.committedErr != nil {
-			// The import committed; its cleanup did not finish. Finishing
-			// the job retries it and counts the download blocked until it
-			// is done; until then nothing proves the download may go.
-			return s.setJobMessages(ctx, job, message(importCleanupUnfinished, out.committedErr.Error()), now)
-		}
-		if out.keepErr != nil {
-			// Everything targeted is in the library, but the download
-			// holds what the import did not take: it stays, and says why.
-			p.res.Blocked++
-			return s.setJobMessages(ctx, job, message("Import blocked", out.keepErr.Error()), now)
-		}
-		p.res.Imported++
-		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
-		if out.announce != nil {
-			out.announce()
-		}
-		return s.setJobMessages(ctx, job, out.kept, now)
-	}
-	p.res.Blocked++
-	return s.blockJob(ctx, job, out.title, out.err.Error(), now)
-}
-
-// releaseTitle is the title a job's release was grabbed under, or the
-// client's title of an item nothing grabbed.
-func releaseTitle(job sqlc.DownloadJob, item download.DownloadItem) string {
-	if g := grabInfoOf(job); strings.TrimSpace(g.Title) != "" {
-		return g.Title
-	}
-	return item.Title
-}
-
 // adapterFor is the adapter of a media type: series downloads are TV's,
 // every other one a movie's.
 func adapterFor(mediaType domain.MediaType, movie *movieAdapter, tv *tvAdapter) mediaAdapter {
@@ -155,166 +84,4 @@ func adapterFor(mediaType domain.MediaType, movie *movieAdapter, tv *tvAdapter) 
 		return tv
 	}
 	return movie
-}
-
-// trackJob matches an item the client lists to its job, creating an
-// external job for an item nothing tracks; see trackItem. known is what the
-// item's job, if it has one, already records.
-func (s *Service) trackJob(ctx context.Context, cfg domain.DownloadClientConfig, a mediaAdapter, known jobs.Details, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, bool, error) {
-	if err := a.prepare(ctx, item.Title, known); err != nil {
-		return sqlc.DownloadJob{}, false, err
-	}
-	target := func(d *jobs.Details) { a.target(item.Title, d) }
-	return s.trackItem(ctx, cfg, item, now,
-		func(gen string) (sqlc.DownloadJob, error) {
-			var d jobs.Details
-			target(&d)
-			return s.createExternalJob(ctx, cfg, item, gen, a.mediaType(), d, now)
-		}, target)
-}
-
-// movieAdapter decides for a movie download.
-type movieAdapter struct {
-	s          *Service
-	imp        *importer.Importer
-	settings   loadedSettings
-	movies     []domain.Movie
-	movieByID  map[int64]domain.Movie
-	movieFiles map[int64]domain.MovieFile
-	// the movies whose downloads failed in this poll, to search again
-	failedIDs  []int64
-	seenFailed map[int64]struct{}
-	// lazy adapters (the live refresh) load movies on first prepare.
-	lazy, moviesLoaded bool
-}
-
-func (a *movieAdapter) mediaType() domain.MediaType { return domain.MediaTypeMovie }
-
-func (a *movieAdapter) prepare(ctx context.Context, _ string, _ jobs.Details) error {
-	if !a.lazy || a.moviesLoaded {
-		return nil
-	}
-	movies, err := a.s.loadMoviesForTitleMatching(ctx)
-	if err != nil {
-		return err
-	}
-	a.movies, a.moviesLoaded = movies, true
-	return nil
-}
-
-func (a *movieAdapter) target(title string, d *jobs.Details) {
-	if d.MovieID == 0 {
-		if m := matchTitleToMovie(title, a.movies); m != nil {
-			d.MovieID = m.ID
-		}
-	}
-}
-
-// tvAdapter decides for a series download.
-type tvAdapter struct {
-	s        *Service
-	imp      *importer.Importer
-	settings loadedSettings
-	state    *tvDecisionState
-	// what the TV downloads that failed in this poll targeted, to search
-	// again
-	failedTargets []failedTVRetryTarget
-	seenFailed    map[failedTVRetryKey]struct{}
-	// lazy adapters (the live refresh) load the series, and the episodes of
-	// each series an item names, on demand.
-	lazy, seriesLoaded bool
-	loadedEpisodes     map[int64]bool
-}
-
-// newLazyTVAdapter is the live refresh's TV adapter: nothing is loaded
-// until an item needs it.
-func newLazyTVAdapter(s *Service) *tvAdapter {
-	return &tvAdapter{
-		s: s, lazy: true, loadedEpisodes: make(map[int64]bool),
-		state: &tvDecisionState{
-			episodesBySeries: make(map[int64][]domain.Episode),
-			episodesByID:     make(map[int64]domain.Episode),
-		},
-	}
-}
-
-func (a *tvAdapter) mediaType() domain.MediaType { return domain.MediaTypeSeries }
-
-// ensureSeries loads the library's series for title matching, once.
-func (a *tvAdapter) ensureSeries(ctx context.Context) error {
-	if !a.lazy || a.seriesLoaded {
-		return nil
-	}
-	byID, list, err := a.s.loadSeriesForTitleMatching(ctx)
-	if err != nil {
-		return err
-	}
-	a.state.seriesByID, a.state.series, a.seriesLoaded = byID, list, true
-	return nil
-}
-
-// prepare loads the series and the episodes of the series the item names:
-// they name the job's target, and an item whose episodes cannot be read now
-// waits for them.
-func (a *tvAdapter) prepare(ctx context.Context, title string, known jobs.Details) error {
-	if !a.lazy {
-		return nil
-	}
-	if err := a.ensureSeries(ctx); err != nil {
-		return err
-	}
-	seriesID := known.SeriesID
-	if seriesID == 0 {
-		if ser := matchTitleToSeries(title, a.state.series); ser != nil {
-			seriesID = ser.ID
-		}
-	}
-	if seriesID <= 0 || a.loadedEpisodes[seriesID] {
-		return nil
-	}
-	rows, err := a.s.store.ReadQueries().ListEpisodesBySeries(ctx, seriesID)
-	if err != nil {
-		return err
-	}
-	eps := make([]domain.Episode, 0, len(rows))
-	for _, row := range rows {
-		ep := episodeFromSQLC(row)
-		eps = append(eps, ep)
-		a.state.episodesByID[ep.ID] = ep
-	}
-	a.state.episodesBySeries[seriesID] = eps
-	a.loadedEpisodes[seriesID] = true
-	return nil
-}
-
-func (a *tvAdapter) target(title string, d *jobs.Details) {
-	st := a.state
-	if st == nil {
-		return
-	}
-	if d.SeriesID == 0 && len(st.series) > 0 {
-		if ser := matchTitleToSeries(title, st.series); ser != nil {
-			d.SeriesID = ser.ID
-		}
-	}
-	if d.SeriesID > 0 && len(d.EpisodeIDs) == 0 {
-		if ser, ok := st.seriesByID[d.SeriesID]; ok {
-			if parsed := parseEpisodeOrSeasonTitle(title); parsed != nil && parsed.Episode != nil {
-				for _, ep := range decision.MatchParsedEpisodes(ser, st.episodesBySeries[ser.ID], parsed.Episode, parsed.SeasonNumbers) {
-					if !slices.Contains(d.EpisodeIDs, ep.ID) {
-						d.EpisodeIDs = append(d.EpisodeIDs, ep.ID)
-					}
-				}
-			}
-		}
-	}
-	if d.SeasonNumber == nil {
-		for _, id := range d.EpisodeIDs {
-			if ep, ok := st.episodesByID[id]; ok {
-				sn := ep.SeasonNumber
-				d.SeasonNumber = &sn
-				break
-			}
-		}
-	}
 }
