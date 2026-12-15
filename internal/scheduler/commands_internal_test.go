@@ -1104,3 +1104,148 @@ func TestValidateBoundScanTargetWithoutFileIdentity(t *testing.T) {
 		t.Fatal("bound paths must be canonical even when no file identity is saved")
 	}
 }
+
+// - bindScanCommandForExecution rejects replaced target directory (changed filesystem identity)
+// - bindScanCommandForExecution preserves exact trailing-space pathnames
+// - rewriteScanBodyPath preserves 64-bit integer precision without float64 rounding
+// - normalizeScanTargetPath rejects '..' traversal segments before binding
+func TestScanBindingRejectsReplacedOrTraversingTargetsAndKeepsExactPathsAndIntegers(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openR10TestStore(t, tmp)
+	runner := NewCommandRunner(st, nil, nil)
+	runner.RegisterHandler(CommandDownloadedMoviesScan, func(context.Context, domain.Command) (string, error) {
+		return "", nil
+	})
+
+	// #4: 64-bit integer precision preserved in rewriteScanBodyPath
+	rawBody := `{"path":"/old","largeId":9007199254740993,"Path":"/dup"}`
+	rewritten, err := rewriteScanBodyPath(rawBody, "/canonical/path ")
+	if err != nil {
+		t.Fatalf("rewriteScanBodyPath: %v", err)
+	}
+	var decoded map[string]any
+	dec := json.NewDecoder(strings.NewReader(rewritten))
+	dec.UseNumber()
+	if err := dec.Decode(&decoded); err != nil {
+		t.Fatalf("decode rewritten body: %v", err)
+	}
+	if got := decoded["largeId"]; got != json.Number("9007199254740993") {
+		t.Fatalf("largeId = %v (%T), want exact JSON number 9007199254740993", got, got)
+	}
+	if decoded["path"] != "/canonical/path " {
+		t.Fatalf("expected exact trailing-space path preserved, got %q", decoded["path"])
+	}
+	if _, hasUpper := decoded["Path"]; hasUpper {
+		t.Fatalf("expected duplicate case-variant Path key removed, got %s", rewritten)
+	}
+
+	// #5: '..' segments rejected before binding (both / and \)
+	for _, bad := range []string{
+		filepath.Join(tmp, "dl") + "/../outside",
+		filepath.Join(tmp, "dl") + `\..\outside`,
+	} {
+		if _, err := normalizeScanTargetPath(bad); !errors.Is(err, importer.ErrPathTraversal) {
+			t.Fatalf("normalizeScanTargetPath(%q) err = %v, want ErrPathTraversal", bad, err)
+		}
+	}
+
+	// #3: Trailing-space pathname preserved end-to-end through Enqueue -> bindScanCommandForExecution
+	spaceDir := filepath.Join(tmp, "release-dir ")
+	if err := os.MkdirAll(spaceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realSpaceDir, err := filepath.EvalSymlinks(spaceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spaceCmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:    CommandDownloadedMoviesScan,
+		Body:    map[string]any{"path": spaceDir, "importMode": "copy"},
+		Trigger: domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("enqueue trailing-space scan: %v", err)
+	}
+	spaceBound, err := runner.bindScanCommandForExecution(ctx, spaceCmd)
+	if err != nil {
+		t.Fatalf("bindScanCommandForExecution trailing-space: %v", err)
+	}
+	var body struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(spaceBound.BodyJSON), &body); err != nil {
+		t.Fatalf("unmarshal bound body: %v", err)
+	}
+	if body.Path != realSpaceDir {
+		t.Fatalf("bound path = %q, want exact trailing-space path %q", body.Path, realSpaceDir)
+	}
+
+	// #2: Replacing the bound directory with a different directory (new inode) at the same path
+	// must fail execution-time identity verification.
+	targetDir := filepath.Join(tmp, "swap-target")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if scanTargetFileIdentity(targetDir) == "" {
+		t.Fatal("scan target identity is empty for an existing directory")
+	}
+	cmd, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:    CommandDownloadedMoviesScan,
+		Body:    map[string]any{"path": targetDir, "importMode": "copy"},
+		Trigger: domain.CommandTriggerManual,
+	})
+	if err != nil {
+		t.Fatalf("enqueue swap-target scan: %v", err)
+	}
+	backupDir := filepath.Join(tmp, "swap-old")
+	replacementDir := filepath.Join(tmp, "swap-new")
+	if err := os.MkdirAll(replacementDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Move old dir aside (keeping its inode allocated) and rename new dir into place.
+	if err := os.Rename(targetDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacementDir, targetDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.bindScanCommandForExecution(ctx, cmd); err == nil || !strings.Contains(err.Error(), "filesystem identity changed") {
+		t.Fatalf("expected filesystem identity changed error after directory swap, got %v", err)
+	}
+}
+
+// Enqueue must propagate unexpected errors while reading the scan binding.
+func TestEnqueuePropagatesScanBindingLookupFailure(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openR10TestStore(t, tmp)
+	runner := NewCommandRunner(st, nil, nil)
+	runner.RegisterHandler(CommandDownloadedMoviesScan, func(context.Context, domain.Command) (string, error) {
+		return "", nil
+	})
+
+	dirA := filepath.Join(tmp, "dl", "a")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:    CommandDownloadedMoviesScan,
+		Body:    map[string]any{"path": dirA, "importMode": "copy"},
+		Trigger: domain.CommandTriggerManual,
+	}); err != nil {
+		t.Fatalf("first enqueue: %v", err)
+	}
+
+	// Drop command_scan_targets after initialization so reading the binding returns a SQLite error.
+	if _, err := st.WriterDB().ExecContext(ctx, `DROP TABLE command_scan_targets`); err != nil {
+		t.Fatalf("drop command_scan_targets: %v", err)
+	}
+	if _, err := runner.Enqueue(ctx, EnqueueCommandRequest{
+		Name:    CommandDownloadedMoviesScan,
+		Body:    map[string]any{"path": dirA, "importMode": "copy"},
+		Trigger: domain.CommandTriggerManual,
+	}); err == nil || !strings.Contains(err.Error(), "load bound scan target") || !strings.Contains(err.Error(), "no such table: command_scan_targets") {
+		t.Fatalf("expected Enqueue to report the failed bound scan target lookup, got %v", err)
+	}
+}

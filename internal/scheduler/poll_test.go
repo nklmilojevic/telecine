@@ -5,11 +5,16 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
 
 	"modernc.org/sqlite"
 
@@ -152,5 +157,142 @@ func TestASeriesLoadErrorLeavesAMissedJobAlone(t *testing.T) {
 	rows := w.rows(`SELECT state FROM download_jobs`)
 	if len(rows) != 1 || fmt.Sprint(rows[0]["state"]) != "grabbed" {
 		t.Fatalf("jobs = %v, want the grab's job still grabbed", rows)
+	}
+}
+
+// Persistent warned/blocked downloads must not accumulate duplicate StatusMessages across polls.
+func TestTrackedDownloadStatusMessagesDoNotAccumulateAcrossPolls(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	dlDir := filepath.Join(tmp, "downloads")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st := openTestStore(t, tmp)
+	seedTestProfileAndMovie(t, st, rootDir, "Arrival", 2016, 329865, "tt2543164")
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+	dlClient.setItems(
+		download.DownloadItem{
+			DownloadID: "WARN-PERSIST-1",
+			Title:      "Arrival.2016.1080p.WEB-DL.x264-WARN",
+			Protocol:   domain.ProtocolTorrent,
+			Status:     download.ItemStatusWarning,
+			Message:    "Disk space low on download client",
+			TotalSize:  1000,
+		},
+		download.DownloadItem{
+			DownloadID: "BLOCKED-PERSIST-2",
+			Title:      "Completely.Unknown.Movie.2099.1080p.WEB-DL-UNK",
+			Protocol:   domain.ProtocolTorrent,
+			Status:     download.ItemStatusCompleted,
+			TotalSize:  1000,
+			OutputPath: filepath.Join(dlDir, "unknown.mkv"),
+		},
+	)
+
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+		Prober:              &stubSchedulerProber{},
+		AllowedDownloadDirs: []string{dlDir},
+		RootFolders:         []string{rootDir},
+		Clock:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	for range 5 {
+		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+			t.Fatalf("RefreshMonitoredDownloads: %v", err)
+		}
+	}
+
+	tracked := svc.TrackedDownloads()
+	if len(tracked) != 2 {
+		t.Fatalf("expected 2 tracked downloads, got %d", len(tracked))
+	}
+	for _, td := range tracked {
+		if len(td.StatusMessages) != 1 {
+			t.Fatalf("download %q accumulated %d status messages across 5 polls, want 1: %+v", td.ID, len(td.StatusMessages), td.StatusMessages)
+		}
+	}
+}
+
+// Repeated message-less warnings retain warning severity across polls.
+func TestRepeatedMessagelessClientWarningRetainsWarningStatus(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := openTestStore(t, tmp)
+	seedTestProfileAndMovie(t, st, rootDir, "Arrival", 2016, 329865, "tt2543164")
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+	dlClient.setItems(download.DownloadItem{
+		DownloadID: "WARN-EMPTY-MSG",
+		Title:      "Arrival.2016.1080p.WEB-DL.x264-EMPTYWARN",
+		Protocol:   domain.ProtocolTorrent,
+		Status:     download.ItemStatusWarning,
+		Message:    "",
+		TotalSize:  1000,
+	})
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+		RootFolders: []string{rootDir},
+		Clock:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for poll := 1; poll <= 2; poll++ {
+		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+			t.Fatalf("poll %d: %v", poll, err)
+		}
+		tracked := svc.TrackedDownloads()
+		if len(tracked) != 1 {
+			t.Fatalf("poll %d tracked len = %d, want 1", poll, len(tracked))
+		}
+		if tracked[0].State != domain.TrackedDownloadStateImportBlocked {
+			t.Fatalf("poll %d state = %q, want import_blocked", poll, tracked[0].State)
+		}
+		if tracked[0].Status != domain.TrackedDownloadStatusWarning {
+			t.Fatalf("poll %d status = %q, want warning", poll, tracked[0].Status)
+		}
+	}
+
+	dlClient.setItems(download.DownloadItem{
+		DownloadID: "WARN-EMPTY-MSG",
+		Status:     download.ItemStatusDownloading,
+		Protocol:   domain.ProtocolTorrent,
+	})
+	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tracked := svc.TrackedDownloads()
+	if len(tracked) != 1 || tracked[0].State != domain.TrackedDownloadStateDownloading || tracked[0].Status != domain.TrackedDownloadStatusOk || len(tracked[0].StatusMessages) != 0 {
+		t.Fatalf("queue after client resumed downloading = %+v", tracked)
 	}
 }

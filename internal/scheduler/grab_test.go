@@ -1,8 +1,19 @@
 package scheduler_test
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
@@ -42,5 +53,126 @@ func TestOnlyATVGrabCountsInItsIndexersGrabStats(t *testing.T) {
 				t.Fatalf("grab stats = %v, want %d successful", got, want)
 			}
 		})
+	}
+}
+
+// Retain alternate indexers with same infohash/GUID until movie grab succeeds.
+func TestMovieRSSAndSearchFallbackToAlternateIndexerOnGrabFailure(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := openTestStore(t, tmp)
+	_, movieRow := seedTestProfileAndMovie(t, st, rootDir, "Arrival", 2016, 329865, "tt2543164")
+	dlRow := seedMockDownloadClientRow(t, st, "qbit")
+
+	sharedHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	var primaryURL, backupURL string
+	var primaryDownloads, backupDownloads atomic.Int32
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			primaryDownloads.Add(1)
+			http.Error(w, "download broken", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, buildTorznabFeedXML(
+			torznabItemXML(
+				"Arrival.2016.1080p.WEB-DL.x264-SHARED",
+				"guid-shared-1",
+				primaryURL+"/download/fail.torrent",
+				2<<30,
+				sharedHash,
+				329865,
+				50,
+			),
+		))
+	}))
+	defer primarySrv.Close()
+	primaryURL = primarySrv.URL
+
+	backupSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			backupDownloads.Add(1)
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			_, _ = w.Write([]byte("d8:announce15:http://test.org4:infod6:lengthi1024e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, buildTorznabFeedXML(
+			torznabItemXML(
+				"Arrival.2016.1080p.WEB-DL.x264-SHARED",
+				"guid-shared-1",
+				backupURL+"/download/ok.torrent",
+				2<<30,
+				sharedHash,
+				329865,
+				20,
+			),
+		))
+	}))
+	defer backupSrv.Close()
+	backupURL = backupSrv.URL
+
+	// Primary has higher priority (lower number) and more seeders, so Hub prefers it first.
+	seedTorznabIndexer(t, st, "primary-failing", primaryURL, 1)
+	seedTorznabIndexer(t, st, "backup-working", backupURL, 50)
+
+	dlClient := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1},
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	rssRes, err := svc.RssSync(ctx)
+	if err != nil {
+		t.Fatalf("RssSync: %v", err)
+	}
+	if rssRes.Grabbed != 1 {
+		t.Fatalf("RssSync Grabbed = %d, want 1 via backup indexer (errors=%v)", rssRes.Grabbed, rssRes.GrabErrors)
+	}
+	if primaryDownloads.Load() < 1 || backupDownloads.Load() != 1 {
+		t.Fatalf("RssSync downloads primary=%d backup=%d, want >=1 and 1", primaryDownloads.Load(), backupDownloads.Load())
+	}
+
+	// Clear the queue, which survives a restart, and verify SearchMovies
+	// also falls back to the backup indexer.
+	for _, td := range svc.TrackedDownloads() {
+		if err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(td.DownloadClientID, td.ID), false, false, true); err != nil {
+			t.Fatalf("clear the queue: %v", err)
+		}
+	}
+	svc2, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			return dlClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService 2: %v", err)
+	}
+	primaryBeforeSearch := primaryDownloads.Load()
+	grabbed, err := svc2.SearchMovies(ctx, []int64{movieRow.ID}, true)
+	if err != nil {
+		t.Fatalf("SearchMovies: %v", err)
+	}
+	if grabbed != 1 {
+		t.Fatalf("SearchMovies grabbed = %d, want 1 via backup indexer", grabbed)
+	}
+	if primaryDownloads.Load() <= primaryBeforeSearch {
+		t.Fatalf("expected SearchMovies to try primary indexer before backup fallback: primary before=%d after=%d", primaryBeforeSearch, primaryDownloads.Load())
+	}
+	if backupDownloads.Load() != 2 {
+		t.Fatalf("expected backup download count = 2 after SearchMovies, got %d", backupDownloads.Load())
 	}
 }
