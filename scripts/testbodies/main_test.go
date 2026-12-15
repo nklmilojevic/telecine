@@ -155,3 +155,16 @@ func TestNewEmpty(t *testing.T) {}
 		t.Errorf("report does not list the rename:\n%s", out)
 	}
 }
+
+func TestATestTurnedIntoABenchmarkIsNotARename(t *testing.T) {
+	old := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc check(tb testing.TB) {}\n\nfunc TestCheck(t *testing.T) { check(t) }\n")
+	cur := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc check(tb testing.TB) {}\n\nfunc BenchmarkCheck(t *testing.B) { check(t) }\n")
+	r := compare(old, cur)
+	checkReport(t, report{kept: r.kept, changed: r.changed, removed: r.removed, added: r.added, moved: r.moved, helpers: r.helpers}, 0, map[string][]string{
+		"removed": {"a:p.TestCheck"},
+		"added":   {"a:p.BenchmarkCheck"},
+	})
+	if len(r.renamed) != 0 {
+		t.Errorf("renamed = %v, want none", r.renamed)
+	}
+}

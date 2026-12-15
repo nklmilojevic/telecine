@@ -39,6 +39,10 @@ type fn struct {
 
 func (f fn) key() string { return f.dir + ":" + f.pkg + "." + f.name }
 
+// renameKey is what a test keeps when it is renamed: its package, its kind
+// (a Test renamed to a Benchmark no longer runs under go test) and its body.
+func (f fn) renameKey() string { return f.dir + ":" + f.pkg + " " + testKind(f.name) + " " + f.hash }
+
 func main() {
 	base := flag.String("base", "", "git revision to compare the working tree against (required)")
 	flag.Parse()
@@ -156,16 +160,20 @@ func funcName(fd *ast.FuncDecl) string {
 	return "(" + buf.String() + ")." + fd.Name.Name
 }
 
-func isTestName(name string) bool {
+func isTestName(name string) bool { return testKind(name) != "" }
+
+// testKind is the prefix that makes name a Go test, benchmark, fuzz test or
+// example, or "" when it is none of them.
+func testKind(name string) string {
 	if name == "TestMain" {
-		return false
+		return ""
 	}
 	for _, prefix := range []string{"Test", "Fuzz", "Benchmark", "Example"} {
 		if name == prefix || strings.HasPrefix(name, prefix) && !isLower(name[len(prefix):]) {
-			return true
+			return prefix
 		}
 	}
-	return false
+	return ""
 }
 
 func isLower(rest string) bool { return rest != "" && rest[0] >= 'a' && rest[0] <= 'z' }
@@ -178,8 +186,9 @@ type report struct {
 
 // compare matches every test of old to at most one test of cur: first the
 // unchanged ones at the same key, then intact moves by name and body, then
-// intact renames by package and non-empty body, and only then the same-key
-// differences, which are changes. A test of cur left unmatched is added.
+// intact renames by package, test kind and non-empty body, and only then
+// the same-key differences, which are changes. A test of cur left
+// unmatched is added.
 func compare(old, cur []fn) report {
 	used := make([]bool, len(cur))
 	curByKey := make(map[string][]int)
@@ -191,7 +200,7 @@ func compare(old, cur []fn) report {
 			curByTest[c.name+" "+c.hash] = append(curByTest[c.name+" "+c.hash], i)
 		}
 		if c.test && !c.empty {
-			curByBody[c.dir+":"+c.pkg+" "+c.hash] = append(curByBody[c.dir+":"+c.pkg+" "+c.hash], i)
+			curByBody[c.renameKey()] = append(curByBody[c.renameKey()], i)
 		}
 	}
 	take := func(candidates []int, ok func(fn) bool) (int, bool) {
@@ -229,7 +238,7 @@ func compare(old, cur []fn) report {
 	}
 	var unrenamed []fn
 	for _, o := range unmoved {
-		if i, ok := take(curByBody[o.dir+":"+o.pkg+" "+o.hash], func(fn) bool { return true }); ok {
+		if i, ok := take(curByBody[o.renameKey()], func(fn) bool { return true }); ok {
 			r.renamed = append(r.renamed, o.key()+" -> "+cur[i].key())
 			continue
 		}
