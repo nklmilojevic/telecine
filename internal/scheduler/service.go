@@ -1132,14 +1132,14 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	tvA := &tvAdapter{s: s, state: &tvState}
 
 	var (
-		res              DownloadPollResult
-		failedMovies     []int64
-		seenFailed       = make(map[int64]struct{})
-		failedTVTargets  []failedTVRetryTarget
-		seenFailedSeries = make(map[int64]struct{})
-		queueChanged     bool
-		tvQueueChanged   bool
-		pollErrors       []error
+		res             DownloadPollResult
+		failedMovies    []int64
+		seenFailed      = make(map[int64]struct{})
+		failedTVTargets []failedTVRetryTarget
+		seenFailedTV    = make(map[failedTVRetryKey]struct{})
+		queueChanged    bool
+		tvQueueChanged  bool
+		pollErrors      []error
 	)
 
 	for _, entry := range clients {
@@ -1193,8 +1193,9 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 			client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, settings: settings,
 			imp: tvImp, tvState: &tvState, res: &res, adapter: tvA,
 			failed: func(target failedTVRetryTarget) {
-				if _, seen := seenFailedSeries[target.seriesID]; !seen {
-					seenFailedSeries[target.seriesID] = struct{}{}
+				key := target.key()
+				if _, seen := seenFailedTV[key]; !seen {
+					seenFailedTV[key] = struct{}{}
 					failedTVTargets = append(failedTVTargets, target)
 				}
 			},
