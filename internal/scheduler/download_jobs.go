@@ -387,16 +387,9 @@ func (s *Service) vanishJobs(ctx context.Context, clientID int64, seen map[int64
 	return changed, errors.Join(errs...)
 }
 
-// moviePoll is what the full poll of one client needs for its movie items.
-type moviePoll struct {
-	clientPoll
-	failed  func(movieID int64)
-	adapter *movieAdapter
-}
-
-// pollMovieJob does what the full poll does with a tracked movie item:
-// handles its failure, imports it, and removes it once that is proven.
-func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+// pollJob does what the full poll does with a tracked item: handles its
+// failure, imports it, and removes it once that is proven.
+func (s *Service) pollJob(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
 	state := domain.DownloadJobState(job.State)
 	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalFailed) {
 		// A failed download's cleanup was cut short: it is retried for the
@@ -410,16 +403,19 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 	}
 	switch item.Status {
 	case download.ItemStatusFailed:
+		if unfinished, err := a.importUnfinished(ctx, job); err != nil || unfinished {
+			// An import of these files has not finished: the client's
+			// failure is not acted on, and the files stay for it.
+			return err
+		}
 		switch state {
 		case domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted, domain.DownloadJobImportBlocked:
 			var err error
-			if job, err = s.failJob(ctx, p.cfg, p.adapter, job, item, now); err != nil {
+			if job, err = s.failJob(ctx, p.cfg, a, job, item, now); err != nil {
 				return err
 			}
 			p.res.Failed++
-			if job.MovieID.Valid {
-				p.failed(job.MovieID.Int64)
-			}
+			a.retryLater(job)
 		}
 		if domain.DownloadJobState(job.State) == domain.DownloadJobFailed && p.cfg.RemoveFailedDownloads {
 			return s.removeFailedDownload(ctx, p.client, p.cfg, job, item, now)
@@ -431,11 +427,11 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 	}
 	switch state {
 	case domain.DownloadJobCompleted, domain.DownloadJobImportBlocked, domain.DownloadJobImporting:
-		if !p.adapter.completedHandling() {
+		if !a.completedHandling() {
 			return nil
 		}
 		var err error
-		if job, err = s.importJob(ctx, &p.clientPoll, p.adapter, job, item, now); err != nil {
+		if job, err = s.importJob(ctx, p, a, job, item, now); err != nil {
 			return err
 		}
 		if domain.DownloadJobState(job.State) != domain.DownloadJobImported {
@@ -443,9 +439,41 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 		}
 		fallthrough
 	case domain.DownloadJobImported, domain.DownloadJobRemovalAuthorised:
-		return s.finishImported(ctx, &p.clientPoll, p.adapter, job, item, now)
+		return s.finishImported(ctx, p, a, job, item, now)
 	}
 	return nil
+}
+
+// importUnfinished: a movie's failure is always acted on.
+func (a *movieAdapter) importUnfinished(context.Context, sqlc.DownloadJob) (bool, error) {
+	return false, nil
+}
+
+// retryLater queues a search for a failed job's movie, once per poll.
+func (a *movieAdapter) retryLater(job sqlc.DownloadJob) {
+	if !job.MovieID.Valid {
+		return
+	}
+	if _, seen := a.seenFailed[job.MovieID.Int64]; seen {
+		return
+	}
+	if a.seenFailed == nil {
+		a.seenFailed = make(map[int64]struct{})
+	}
+	a.seenFailed[job.MovieID.Int64] = struct{}{}
+	a.failedIDs = append(a.failedIDs, job.MovieID.Int64)
+}
+
+// retry searches again for the movies whose downloads failed in this poll.
+func (a *movieAdapter) retry(ctx context.Context) (int, []error) {
+	if len(a.failedIDs) == 0 {
+		return 0, nil
+	}
+	grabbed, err := a.s.SearchMovies(ctx, a.failedIDs, false)
+	if err != nil {
+		return 0, []error{err}
+	}
+	return grabbed, nil
 }
 
 func (a *movieAdapter) completedHandling() bool {

@@ -1138,14 +1138,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	tvA := &tvAdapter{s: s, imp: tvImp, settings: settings, state: &tvState}
 
 	var (
-		res             DownloadPollResult
-		failedMovies    []int64
-		seenFailed      = make(map[int64]struct{})
-		failedTVTargets []failedTVRetryTarget
-		seenFailedTV    = make(map[failedTVRetryKey]struct{})
-		queueChanged    bool
-		tvQueueChanged  bool
-		pollErrors      []error
+		res            DownloadPollResult
+		queueChanged   bool
+		tvQueueChanged bool
+		pollErrors     []error
 	)
 
 	for _, entry := range clients {
@@ -1185,47 +1181,23 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		allowedDirs := s.collectAllowedDirs(clientHost, mappings, localRoots)
 		seenJobs := make(map[int64]bool, len(items))
 		jobsUncertain := false
-		cp := clientPoll{client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, res: &res}
-		mp := moviePoll{
-			clientPoll: cp, adapter: movieA,
-			failed: func(movieID int64) {
-				if _, ok := seenFailed[movieID]; !ok {
-					seenFailed[movieID] = struct{}{}
-					failedMovies = append(failedMovies, movieID)
-				}
-			},
-		}
-		tp := tvPoll{
-			clientPoll: cp, adapter: tvA,
-			failed: func(target failedTVRetryTarget) {
-				key := target.key()
-				if _, seen := seenFailedTV[key]; !seen {
-					seenFailedTV[key] = struct{}{}
-					failedTVTargets = append(failedTVTargets, target)
-				}
-			},
-		}
+		p := &clientPoll{client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, res: &res}
 		// pollItem tracks an item and does what its job needs.
-		pollItem := func(mediaType domain.MediaType, known sqlc.DownloadJob, item download.DownloadItem, now time.Time) {
-			job, changed, err := s.trackJob(ctx, clientCfg, adapterFor(mediaType, movieA, tvA), jobs.DetailsOf(known), item, now)
+		pollItem := func(a mediaAdapter, known sqlc.DownloadJob, item download.DownloadItem, now time.Time) {
+			job, changed, err := s.trackJob(ctx, clientCfg, a, jobs.DetailsOf(known), item, now)
 			if err != nil {
 				jobsUncertain = true
 				pollErrors = append(pollErrors, err)
 				return
 			}
 			seenJobs[job.ID] = true
-			if mediaType == domain.MediaTypeSeries {
-				err = s.pollTVJob(ctx, tp, job, item, now)
-			} else {
-				err = s.pollMovieJob(ctx, mp, job, item, now)
-			}
-			if err != nil {
+			if err := s.pollJob(ctx, p, a, job, item, now); err != nil {
 				pollErrors = append(pollErrors, err)
 			}
 			if after, err := s.store.ReadQueries().GetDownloadJob(ctx, job.ID); err == nil && !reflect.DeepEqual(after, job) {
 				changed = true
 			}
-			if mediaType == domain.MediaTypeSeries {
+			if a.mediaType() == domain.MediaTypeSeries {
 				tvQueueChanged = tvQueueChanged || changed
 			} else {
 				queueChanged = queueChanged || changed
@@ -1242,10 +1214,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 				continue
 			}
 			if ok {
-				pollItem(domain.MediaType(job.MediaType), job, item, now)
+				pollItem(adapterFor(domain.MediaType(job.MediaType), movieA, tvA), job, item, now)
 				continue
 			}
-			pollItem(untrackedMediaType(item, entry, tvState.series), sqlc.DownloadJob{}, item, now)
+			pollItem(adapterFor(untrackedMediaType(item, entry, tvA.state.series), movieA, tvA), sqlc.DownloadJob{}, item, now)
 		}
 
 		if !jobsUncertain {
@@ -1267,16 +1239,9 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	pollLocked = false
 	<-s.pollGate
 
-	if len(failedMovies) > 0 {
-		grabbed, serr := s.SearchMovies(ctx, failedMovies, false)
-		if serr != nil {
-			pollErrors = append(pollErrors, serr)
-		} else {
-			res.Retried += grabbed
-		}
-	}
-	if len(failedTVTargets) > 0 {
-		retried, rerrs := s.retryFailedTVTargets(ctx, failedTVTargets)
+	// The retries search and grab: they run once the gate is released.
+	for _, a := range []mediaAdapter{movieA, tvA} {
+		retried, rerrs := a.retry(ctx)
 		res.Retried += retried
 		pollErrors = append(pollErrors, rerrs...)
 	}

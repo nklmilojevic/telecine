@@ -49,6 +49,13 @@ type mediaAdapter interface {
 	// client may delete the item now.
 	proveRemoval(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) error
 
+	// importUnfinished: a client failure is not acted on while true.
+	importUnfinished(ctx context.Context, job sqlc.DownloadJob) (bool, error)
+	// retryLater queues a search again for what a job that just failed in
+	// this poll targeted; retry runs the queued searches once the poll has
+	// released its gate.
+	retryLater(job sqlc.DownloadJob)
+	retry(ctx context.Context) (int, []error)
 	// recordFailure blocklists the job's release and, when blocklistOnly
 	// is "", records the failure in history, in one transaction.
 	recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error
@@ -174,6 +181,9 @@ type movieAdapter struct {
 	movies     []domain.Movie
 	movieByID  map[int64]domain.Movie
 	movieFiles map[int64]domain.MovieFile
+	// the movies whose downloads failed in this poll, to search again
+	failedIDs  []int64
+	seenFailed map[int64]struct{}
 	// lazy adapters (the live refresh) load movies on first prepare.
 	lazy, moviesLoaded bool
 }
@@ -206,6 +216,10 @@ type tvAdapter struct {
 	imp      *importer.Importer
 	settings loadedSettings
 	state    *tvDecisionState
+	// what the TV downloads that failed in this poll targeted, to search
+	// again
+	failedTargets []failedTVRetryTarget
+	seenFailed    map[failedTVRetryKey]struct{}
 	// lazy adapters (the live refresh) load the series, and the episodes of
 	// each series an item names, on demand.
 	lazy, seriesLoaded bool
