@@ -834,11 +834,22 @@ func (s *Service) removeFailedAuthorised(ctx context.Context, p moviePoll, job s
 }
 
 // failedRemovalStands checks, just before a failed download's cleanup is
-// authorised or carried out, what the client would delete: it deletes by
-// ID, so the ID must still name the failed item of the job's generation.
+// authorised or carried out, what the client would delete. A cleanup of
+// the movie recorded before file operations named their job may still
+// need the download's files. The client deletes by ID, so the ID must
+// still name the failed item of the job's generation.
 func (s *Service) failedRemovalStands(ctx context.Context, p moviePoll, job sqlc.DownloadJob) error {
 	if job.Generation == "" {
 		return errors.New(keptUnknownGeneration)
+	}
+	if job.MovieID.Valid {
+		pending, err := importer.MovieCleanupPending(ctx, s.store, job.MovieID.Int64)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return errors.New("file operations of this movie are unfinished")
+		}
 	}
 	items, err := p.client.GetItems(ctx)
 	if err != nil {

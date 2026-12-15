@@ -168,3 +168,43 @@ func TestARetriedFailedRemovalOfAReplacedDownloadIsKept(t *testing.T) {
 		t.Fatalf("removed %v: the retry deleted the replacement", removed)
 	}
 }
+
+// A legacy cleanup of the movie (no job recorded it) keeps a failed
+// download, as it did before download jobs, on the first try and on a retry.
+func TestAFailedDownloadIsKeptWhileItsMoviesLegacyCleanupIsPending(t *testing.T) {
+	pending := func(t *testing.T, f movieGuardFixture) {
+		t.Helper()
+		if _, err := f.st.WriteQueries().UpsertSetting(context.Background(), sqlc.UpsertSettingParams{
+			Key:       fmt.Sprintf("importer:pending_cleanup:movie:%d", f.movie.ID),
+			ValueJson: `[{"id":"pending-move-source","kind":"source"}]`, UpdatedAt: "t",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("first", func(t *testing.T) {
+		f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+		f.grab(t)
+		pending(t, f)
+		f.client.setItems(guardItem(firstAdded, download.ItemStatusFailed))
+		_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("removed %v while the movie's legacy cleanup is pending", removed)
+		}
+		if got := f.jobStates(t); len(got) != 1 || !strings.HasPrefix(got[0], "failed ") {
+			t.Fatalf("jobs %v, want the failed job not authorised", got)
+		}
+	})
+	t.Run("retry", func(t *testing.T) {
+		f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+		f.grab(t)
+		f.client.setItems(guardItem(firstAdded, download.ItemStatusFailed))
+		f.client.nextPoll(1<<30, nil, fmt.Errorf("client unavailable"))
+		_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+		pending(t, f)
+		f.client.nextPoll(1<<30, nil, nil)
+		_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+			t.Fatalf("removed %v while the movie's legacy cleanup is pending", removed)
+		}
+	})
+}
