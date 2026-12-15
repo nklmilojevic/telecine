@@ -72,7 +72,7 @@ func TestMovieCompletionAndPendingRemovalCommitTogether(t *testing.T) {
 	}
 	const clientID, movieID, downloadID = 1, 2, "download"
 	now := time.Now()
-	key := downloadCompletionKey{clientID: clientID, downloadID: downloadID, mediaType: domain.MediaTypeMovie, mediaID: movieID, itemTimestamp: now.Add(-time.Minute)}
+	key := downloadCompletionKey{clientID: clientID, downloadID: downloadID, mediaType: domain.MediaTypeMovie, mediaID: movieID, generation: now.Add(-time.Minute).UTC().Format(time.RFC3339Nano)}
 	if err := svc.markMovieDownloadImportPending(ctx, key, now); err != nil {
 		t.Fatal(err)
 	}

@@ -1586,7 +1586,7 @@ func (s *Service) processPolledTVItem(
 			DownloadClientID:    entry.cfg.ID,
 			DownloadClientHost:  clientHost,
 			DownloadID:          item.DownloadID,
-			DownloadGeneration:  completionKey.itemTimestamp,
+			DownloadGeneration:  completionKey.generation,
 			GrabbedEpisodeIDs:   slices.Collect(maps.Keys(grabbedEpIDs)),
 			ClientTitle:         item.Title,
 			SceneName:           sceneName,
@@ -3303,7 +3303,7 @@ func (s *Service) handleFailedTVDownload(
 		// files gets a new one. A torrent that reports no added time may have
 		// had an import nothing recorded.
 		torrent := clientCfg.Kind == domain.DownloadClientKindQBittorrent || clientCfg.Kind == domain.DownloadClientKindTransmission
-		attempted := torrent && downloadItemTimestamp(clientCfg.Kind, item).IsZero()
+		attempted := torrent && download.Generation(clientCfg.Kind, item) == ""
 		if !attempted {
 			var aerr error
 			if attempted, aerr = importer.EpisodeDownloadImportAttempted(ctx, s.store, clientCfg.ID, item.DownloadID); aerr != nil {

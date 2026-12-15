@@ -21,6 +21,12 @@ func TestCopyPublishesByLinkWhereNoReplaceRenameIsUnsupported(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Unlock()
+	// The group is a download job's import; file_ops.job_id references it.
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO download_jobs
+		(id, client_id, download_id, origin, media_type, state, added_at, created_at, updated_at)
+		VALUES (7, 1, 'MOVIE', 'grab', 'movie', 'importing', '', '', '')`); err != nil {
+		t.Fatal(err)
+	}
 	j := fsjournal.New(st, ffs, fsjournal.WithRoots("/library", "/downloads"), fsjournal.WithClock(func() time.Time { return time.Unix(0, 0) }))
 	g, err := j.Begin(ctx, lock, 7)
 	if err != nil {

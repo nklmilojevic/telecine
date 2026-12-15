@@ -17,7 +17,7 @@ func grabbedRequest(env *tvTestEnv, dir, downloadID string, episode int, mode im
 	return importer.ImportEpisodeRequest{
 		Series: env.series, Episodes: env.episodes, SourcePath: dir, DownloadID: downloadID,
 		Mode: mode, CanMoveFiles: mode == importer.TransferModeMove, Naming: testTVNamingConfig(),
-		DownloadClientID: 1, DownloadGeneration: env.now.Add(-time.Hour),
+		DownloadClientID: 1, DownloadGeneration: env.now.Add(-time.Hour).UTC().Format(time.RFC3339Nano),
 		GrabbedEpisodeIDs: []int64{env.episodes[episode].ID},
 		SceneName:         filepath.Base(dir), ClientTitle: filepath.Base(dir),
 	}
@@ -70,7 +70,7 @@ func TestARefusedSubtitleRemovalDoesNotHoldALaterDownloadOfTheSamePath(t *testin
 	generateTestVideo(t, filepath.Join(dir, "Severance.S01E02.1080p.WEB-DL.x264-GRP.mkv"), 2, env.now.Add(-time.Minute))
 	writeAged(t, env, subtitle, "english again")
 	copied := grabbedRequest(env, dir, "COPIED", 1, importer.TransferModeCopy)
-	copied.DownloadGeneration = env.now.Add(-30 * time.Minute)
+	copied.DownloadGeneration = env.now.Add(-30 * time.Minute).UTC().Format(time.RFC3339Nano)
 	res, err := newTVTestImporter(env).ImportEpisodeDownload(ctx, copied)
 	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
 		t.Fatalf("later import = %+v, %v; want the episode and its subtitle", res, err)

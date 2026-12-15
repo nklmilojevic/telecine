@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
@@ -126,11 +125,7 @@ func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData
 	// The hook may stop the process here: nothing about the item has changed.
 	for _, it := range matched {
 		if beforeRemove != nil {
-			var gen time.Time
-			if it.AddedAt != nil {
-				gen = it.AddedAt.UTC()
-			}
-			beforeRemove(invariants.ClientRemoval{ClientID: c.cfg.ID, DownloadID: it.DownloadID, Generation: gen})
+			beforeRemove(invariants.ClientRemoval{ClientID: c.cfg.ID, DownloadID: it.DownloadID, Generation: download.Generation(c.cfg.Kind, it)})
 		}
 	}
 

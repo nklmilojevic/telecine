@@ -102,7 +102,7 @@ func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *test
 		}
 		dlClient.cfg.RemoveCompletedDownloads = on
 	}
-	key := importer.EpisodeDownloadKey{ClientID: client.ID, DownloadID: "TV-LONG", Generation: addedAt, SeriesID: series.ID, ClientTitle: title}
+	key := importer.EpisodeDownloadKey{ClientID: client.ID, DownloadID: "TV-LONG", Generation: addedAt.UTC().Format(time.RFC3339Nano), SeriesID: series.ID, ClientTitle: title}
 	aside := filepath.Join(tmp, "aside.en.srt")
 
 	// Taken out, the import is recorded complete while removal is off.

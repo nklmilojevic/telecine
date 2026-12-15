@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
-	"time"
 )
 
 // Invariant names one invariant from STABILITY_PLAN.md.
@@ -69,9 +68,9 @@ type Keeper struct {
 type ClientRemoval struct {
 	ClientID   int64
 	DownloadID string
-	// Generation identifies the client item that was removed; zero when the
-	// client did not report one.
-	Generation time.Time
+	// Generation identifies the client item that was removed, as
+	// download.Generation names it; "" when the client did not report one.
+	Generation string
 }
 
 // Check returns every violation of I1–I4 and I6 it can observe. I5 needs two

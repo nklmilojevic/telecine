@@ -69,9 +69,9 @@ type ImportEpisodeRequest struct {
 	DownloadClientID    int64
 	DownloadClientHost  string
 	DownloadID          string
-	DownloadGeneration  time.Time // Zero when the adapter cannot identify a stable generation.
-	GrabbedEpisodeIDs   []int64   // Recorded intent; not evidence that an episode was imported.
-	ClientTitle         string    // The title the client reports; a changed title is a different download.
+	DownloadGeneration  string  // download.Generation; "" when the adapter cannot identify a stable one.
+	GrabbedEpisodeIDs   []int64 // Recorded intent; not evidence that an episode was imported.
+	ClientTitle         string  // The title the client reports; a changed title is a different download.
 	SceneName           string
 	ReleaseGroup        string
 	Mode                TransferMode
@@ -439,7 +439,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	// the download is kept for it however the import ends.
 	var attemptID int64
 	var plan episodeImportPlan
-	if !req.DownloadGeneration.IsZero() && len(prepared) > 0 {
+	if req.DownloadGeneration != "" && len(prepared) > 0 {
 		plan = episodeImportPlan{
 			SourceRoot:  resolvedSource,
 			ClientTitle: strings.TrimSpace(req.ClientTitle),

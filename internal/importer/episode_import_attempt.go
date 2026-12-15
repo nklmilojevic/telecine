@@ -63,10 +63,10 @@ func episodeIDsForImport(episodes []domain.Episode) []int64 {
 
 func (imp *Importer) recordEpisodeImportPlan(ctx context.Context, req ImportEpisodeRequest, plan episodeImportPlan, now time.Time) (int64, error) {
 	downloadID := strings.ToUpper(strings.TrimSpace(req.DownloadID))
-	if req.DownloadGeneration.IsZero() || req.DownloadClientID <= 0 || downloadID == "" || len(plan.Videos) == 0 {
+	if req.DownloadGeneration == "" || req.DownloadClientID <= 0 || downloadID == "" || len(plan.Videos) == 0 {
 		return 0, nil
 	}
-	generation := req.DownloadGeneration.UTC().Format(time.RFC3339Nano)
+	generation := req.DownloadGeneration
 	// Only a plan that can authorize removal needs the download's contents.
 	// Hash them once, for the first plan of this generation; a retry reuses
 	// the frozen plan and its inventory.
