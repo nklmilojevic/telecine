@@ -354,7 +354,7 @@ func verifyCopyAccess(src, dst string) error {
 		return err
 	}
 	defer func() { _ = out.Close() }()
-	if err := verifyMovieCopyAccess(in, out); err != nil {
+	if err := fsjournal.VerifyCopyAccess(in, out); err != nil {
 		return fmt.Errorf("cannot copy %q without preserving filesystem metadata; use a same-filesystem move: %w", src, err)
 	}
 	return nil

@@ -1,16 +1,19 @@
-package library
+package fsjournal
 
 import (
 	"encoding/binary"
 	"errors"
-	"os"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-func checkMovieCopyACL(file *os.File) error {
+// aclXattr reports whether name holds an ACL; macOS keeps ACLs apart from
+// extended attributes.
+func aclXattr(string) bool { return false }
+
+func checkCopyACL(file metaFile) error {
 	attr := unix.Attrlist{
 		Bitmapcount: unix.ATTR_BIT_MAP_COUNT,
 		Commonattr:  unix.ATTR_CMN_RETURNED_ATTRS | unix.ATTR_CMN_EXTENDED_SECURITY,

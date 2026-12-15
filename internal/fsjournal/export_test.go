@@ -41,5 +41,9 @@ func (id Identity) SameContent(ctx context.Context, fsys PathFS, path string, in
 func (id Identity) SameInode(fsys PathFS, info fs.FileInfo) bool { return id.sameInode(fsys, info) }
 
 func CopyAtomic(ctx context.Context, fsys PathFS, src, dst string, want Identity, staged func(Identity) error) (Identity, error) {
-	return copyAtomic(ctx, fsys, src, dst, tempPathFor(dst), want, false, nil, staged)
+	var hook func(Identity, File, File) error
+	if staged != nil {
+		hook = func(id Identity, _, _ File) error { return staged(id) }
+	}
+	return copyAtomic(ctx, fsys, src, dst, tempPathFor(dst), want, false, nil, hook)
 }

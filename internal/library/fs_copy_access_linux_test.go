@@ -13,33 +13,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/library"
 )
 
-func TestCrossDeviceMoveRefusesSourcesWithExtendedAttributes(t *testing.T) {
-	for _, name := range []string{"directory", "file"} {
-		t.Run(name, func(t *testing.T) {
-			e := newMoveEnv(t, crossDevice)
-			attrPath := e.src
-			if name == "file" {
-				attrPath = filepath.Join(e.src, "Arrival (2016).mkv")
-			}
-			const attr, value = "user.telecine-test", "movie label"
-			if err := unix.Setxattr(attrPath, attr, []byte(value), 0); errors.Is(err, errors.ErrUnsupported) || errors.Is(err, unix.ENOTSUP) {
-				t.Skipf("test filesystem does not support extended attributes: %v", err)
-			} else if err != nil {
-				t.Fatal(err)
-			}
-			dest := filepath.Join(e.rootB, "Arrival (2016)")
-			if _, err := e.move(dest); !errors.Is(err, library.ErrMovieMoveFailed) || !strings.Contains(err.Error(), "extended attributes cannot be preserved") {
-				t.Fatalf("move with source xattr = %v, want xattr refusal", err)
-			}
-			e.assertUnmoved(dest)
-			buf := make([]byte, len(value))
-			if n, err := unix.Getxattr(attrPath, attr, buf); err != nil || n != len(value) || string(buf) != value {
-				t.Fatalf("source xattr: value=%q length=%d err=%v", buf, n, err)
-			}
-		})
-	}
-}
-
 func TestCrossDeviceMoveRefusesToDropAccessACL(t *testing.T) {
 	e := newMoveEnv(t, crossDevice)
 	video := filepath.Join(e.src, "Arrival (2016).mkv")

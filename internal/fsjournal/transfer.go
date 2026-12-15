@@ -109,11 +109,13 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 // hash to want's digest when it has one; the returned identity carries the
 // digest of what was copied. It never touches an entry it did not create: an
 // occupied temp path fails the copy. preserve gives the copy the source's
-// permissions and modification time. staged, when set, receives the
-// identity of the synced temp file before it is published, and made, when
+// permissions and modification time, and its owner, group and extended
+// attributes where the service may set them. staged, when set, receives the
+// identity of the synced temp file and the open source and copy before it
+// is published, and made, when
 // set, the device and inode of the temp file as soon as it exists,
 // before anything is written to it; an error from either stops the copy.
-func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, preserve bool, made func(sysID string) error, staged func(Identity) error) (Identity, error) {
+func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, preserve bool, made func(sysID string) error, staged func(id Identity, src, dst File) error) (Identity, error) {
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}
@@ -190,6 +192,12 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 		return Identity{}, err
 	}
 	if preserve {
+		// Before the mode, which may take the owner's write access away.
+		if s, ok := in.(metaFile); ok {
+			if d, ok := out.(metaFile); ok {
+				carryMeta(s, d)
+			}
+		}
 		if err := out.Chmod(srcInfo.Mode().Perm()); err != nil {
 			return Identity{}, fmt.Errorf("set mode of %q: %w", tmp, err)
 		}
@@ -207,7 +215,7 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 	id := statIdentity(fsys, info)
 	id.ContentHash = digest
 	if staged != nil {
-		if err := staged(id); err != nil {
+		if err := staged(id, in, out); err != nil {
 			return Identity{}, err
 		}
 	}
