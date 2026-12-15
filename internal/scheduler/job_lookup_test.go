@@ -24,11 +24,26 @@ type jobReadFault struct {
 	armed atomic.Bool
 }
 
-var jobReadFaults sync.Map // base dir -> *jobReadFault
+var jobReadFaults struct {
+	sync.Mutex
+	byBase map[string]*jobReadFault
+}
+
+// jobReadFaultFor returns the fault whose store the name is in, if any.
+func jobReadFaultFor(name string) *jobReadFault {
+	jobReadFaults.Lock()
+	defer jobReadFaults.Unlock()
+	for base, f := range jobReadFaults.byBase {
+		if strings.Contains(name, base) {
+			return f
+		}
+	}
+	return nil
+}
 
 var registerJobReadFaults = sync.OnceFunc(func() {
 	sqlite.MustRegisterScalarFunction("telecine_test_job_read", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
-		if f, ok := jobReadFaults.Load(args[0]); ok && f.(*jobReadFault).armed.CompareAndSwap(true, false) {
+		if f := jobReadFaultFor(fmt.Sprint(args[0])); f != nil && f.armed.CompareAndSwap(true, false) {
 			return nil, errors.New("injected job read failure")
 		}
 		return int64(1), nil
@@ -37,13 +52,7 @@ var registerJobReadFaults = sync.OnceFunc(func() {
 		if !strings.Contains(dsn, "mode=ro") {
 			return nil
 		}
-		var fault *jobReadFault
-		jobReadFaults.Range(func(_, v any) bool {
-			if f := v.(*jobReadFault); strings.Contains(dsn, f.base) {
-				fault = f
-			}
-			return fault == nil
-		})
+		fault := jobReadFaultFor(dsn)
 		if fault == nil {
 			return nil
 		}
@@ -65,8 +74,17 @@ func newJobReadFault(t *testing.T, w *goldenWorld) *jobReadFault {
 	t.Helper()
 	registerJobReadFaults()
 	f := &jobReadFault{base: w.base}
-	jobReadFaults.Store(f.base, f)
-	t.Cleanup(func() { jobReadFaults.Delete(f.base) })
+	jobReadFaults.Lock()
+	if jobReadFaults.byBase == nil {
+		jobReadFaults.byBase = make(map[string]*jobReadFault)
+	}
+	jobReadFaults.byBase[f.base] = f
+	jobReadFaults.Unlock()
+	t.Cleanup(func() {
+		jobReadFaults.Lock()
+		delete(jobReadFaults.byBase, f.base)
+		jobReadFaults.Unlock()
+	})
 	// Readers opened before the fault existed do not see the view.
 	db := w.st.ReaderDB()
 	db.SetMaxIdleConns(0)
