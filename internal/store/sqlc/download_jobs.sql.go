@@ -140,22 +140,6 @@ func (q *Queries) DownloadHasFileOps(ctx context.Context, arg DownloadHasFileOps
 	return column_1, err
 }
 
-const downloadHasJobOfAnotherClient = `-- name: DownloadHasJobOfAnotherClient :one
-SELECT EXISTS (SELECT 1 FROM download_jobs WHERE download_id = ? AND client_id <> ?)
-`
-
-type DownloadHasJobOfAnotherClientParams struct {
-	DownloadID string `json:"download_id"`
-	ClientID   int64  `json:"client_id"`
-}
-
-func (q *Queries) DownloadHasJobOfAnotherClient(ctx context.Context, arg DownloadHasJobOfAnotherClientParams) (bool, error) {
-	row := q.db.QueryRowContext(ctx, downloadHasJobOfAnotherClient, arg.DownloadID, arg.ClientID)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
-}
-
 const downloadJobHasFileOps = `-- name: DownloadJobHasFileOps :one
 SELECT EXISTS (SELECT 1 FROM file_ops WHERE job_id = ?1)
     OR EXISTS (SELECT 1 FROM download_jobs WHERE id = ?1 AND plan_json <> '{}')

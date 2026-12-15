@@ -75,9 +75,6 @@ SELECT COUNT(*) FROM download_jobs j
 JOIN download_clients c ON c.id = j.client_id
 WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1;
 
--- name: DownloadHasJobOfAnotherClient :one
-SELECT EXISTS (SELECT 1 FROM download_jobs WHERE download_id = ? AND client_id <> ?);
-
 -- name: SetDownloadJobPlan :execrows
 -- The import plan a job froze: sources, targets and their inventory.
 UPDATE download_jobs SET plan_json = ?, updated_at = ? WHERE id = ?;

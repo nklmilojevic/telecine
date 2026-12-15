@@ -84,12 +84,6 @@ func WithStatsRecorder(stats indexer.StatsRecorder) ServiceOption {
 	}
 }
 
-type historyRecord struct {
-	domain.HistoryEvent
-	SeriesID  *int64
-	EpisodeID *int64
-}
-
 type downloadClientEntry struct {
 	cfg           domain.DownloadClientConfig
 	movieCategory string
@@ -2699,7 +2693,7 @@ func (s *Service) loadTVDecisionState(ctx context.Context, idxMap map[int64]doma
 	if err != nil {
 		return tvDecisionState{}, err
 	}
-	histRecords, err := s.loadHistoryRecords(ctx)
+	histRecords, err := s.loadHistoryRecords(ctx) //nolint:forbidigo // the decision engine weighs past grabs and failures (design decision 10)
 	if err != nil {
 		return tvDecisionState{}, err
 	}
