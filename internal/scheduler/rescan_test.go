@@ -72,7 +72,10 @@ func TestRescanSeriesKeepsTheSkippedSeriesWhenALaterOneFails(t *testing.T) {
 			w := newGoldenWorld(t, goldenTV)
 			goldenTV.second(w)
 			w.exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, '[]', 't')`, goldenTV.legacyKey(w))
-			second := w.rows(`SELECT id FROM series WHERE tvdb_id = 399731`)[0]["id"].(int64)
+			second, ok := w.rows(`SELECT id FROM series WHERE tvdb_id = 399731`)[0]["id"].(int64)
+			if !ok {
+				t.Fatal("no second series")
+			}
 			w.exec(`PRAGMA foreign_keys = OFF`)
 			w.exec(tc.breakSecond)
 
