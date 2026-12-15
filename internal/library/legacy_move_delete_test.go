@@ -335,3 +335,40 @@ func TestDeletingAMovieRefusesAFolderRecoveryKeptAfterAPathEditPointsAtIt(t *tes
 	}
 	l.refusesToDelete(unrelated, "someone else's")
 }
+
+// On a case-insensitive filesystem a path edited to another casing of a
+// folder recovery kept names that same folder, so deleting the movie with
+// its files must still refuse it.
+func TestDeletingAMovieRefusesAFolderRecoveryKeptUnderAnotherCasing(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	probe := filepath.Join(l.dir, "case-probe")
+	l.write(probe, "")
+	if _, err := os.Stat(filepath.Join(l.dir, "CASE-PROBE")); err != nil {
+		t.Skip("the temporary directory is case-sensitive")
+	}
+	orig := filepath.Join(l.movies, "Arrival (2016)")
+	staging := filepath.Join(l.movies, ".telecine-moving-1")
+	dest := filepath.Join(l.other, "Arrival (2016)")
+	l.write(filepath.Join(dest, "Arrival.mkv"), "video")
+	destDev, destIno := l.dirID(dest)
+	l.write(filepath.Join(staging, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(staging)
+	unrelated := filepath.Join(staging, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(dest)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "cross_device", "originalPath": orig, "stagingPath": staging, "destPath": dest,
+		"sourceDev": dev, "sourceIno": ino, "hasSourceIdentity": true, "destDev": destDev, "destIno": destIno, "hasDestIdentity": true})
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted an unrelated staged folder without a problem")
+	}
+
+	m, err := l.svc.GetMovie(l.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Path, m.RootFolderPath = filepath.Join(l.movies, ".TELECINE-MOVING-1"), l.movies
+	if _, err := l.svc.UpdateMovie(l.ctx, *m); err != nil {
+		t.Fatalf("point the movie at the kept folder under another casing: %v", err)
+	}
+	l.refusesToDelete(unrelated, "someone else's")
+}

@@ -692,7 +692,7 @@ func RefuseUnverifiedMovieFolder(ctx context.Context, q *sqlc.Queries, id int64,
 		}
 	}
 	for _, k := range kept {
-		if k.Kind == string(fsjournal.KindRemoveDir) && k.Dst != "" && k.Dst == filepath.Clean(path) {
+		if k.Kind == string(fsjournal.KindRemoveDir) && k.Dst != "" && (k.Dst == filepath.Clean(path) || sameFile(k.Dst, path)) {
 			return fmt.Errorf("%w: recovery of an interrupted move of movie %d kept folders it could not verify; change the movie's path once they are resolved", ErrInvalidRootFolder, id)
 		}
 		for _, p := range checked {
@@ -705,13 +705,42 @@ func RefuseUnverifiedMovieFolder(ctx context.Context, q *sqlc.Queries, id int64,
 }
 
 // overlaps reports whether a and b are the same path or one lies inside the
-// other, comparing whole components.
+// other, comparing whole components, or, where both exist, whether one is or
+// holds the other on disk, which also catches a path a case-insensitive or
+// normalizing filesystem spells differently.
 func overlaps(a, b string) bool {
 	within := func(path, dir string) bool {
 		rel, err := filepath.Rel(dir, path)
 		return err == nil && filepath.IsLocal(rel)
 	}
-	return within(a, b) || within(b, a)
+	return within(a, b) || within(b, a) || withinOnDisk(a, b) || withinOnDisk(b, a)
+}
+
+// withinOnDisk reports whether the file at dir, as it exists now, is path
+// or one of its parent folders.
+func withinOnDisk(path, dir string) bool {
+	d, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if info, err := os.Stat(p); err == nil && os.SameFile(info, d) {
+			return true
+		}
+		if filepath.Dir(p) == p {
+			return false
+		}
+	}
+}
+
+// sameFile reports whether a and b both exist and are the same file.
+func sameFile(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	return err == nil && os.SameFile(ai, bi)
 }
 
 // RefreshMovie forces a metadata refresh from the provider, applies optional rating enrichment,
