@@ -193,7 +193,7 @@ func TestQualityDefinitionRejectsMaxSizeBelowEffectiveMinSize(t *testing.T) {
 	}
 }
 
-func TestQualityDefinitionsBulkUpdateAppliesDuplicateEntriesInOrder(t *testing.T) {
+func TestQualityDefinitionsBulkUpdateKeepsEditsFromDuplicateEntries(t *testing.T) {
 	t.Parallel()
 
 	h := newAPITestHarness(t)

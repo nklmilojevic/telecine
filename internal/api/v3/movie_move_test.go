@@ -19,7 +19,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-func TestMovieMoveRollsBackPathOnDestinationConflictAndEditorReturnsMovedFile(t *testing.T) {
+func TestMovieMoveLeavesPathUnchangedOnDestinationConflictAndEditorReturnsMovedFile(t *testing.T) {
 	t.Parallel()
 
 	h := newAPITestHarness(t)

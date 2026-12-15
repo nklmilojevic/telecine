@@ -823,7 +823,7 @@ func TestProwlarrMigrationMultipartLiveAndPreserveAPIKey(t *testing.T) {
 	}
 }
 
-func TestSonarrAndProwlarrMigrationPreserveAPIKeyActivatesKeyWithoutLeakingEnvSecrets(t *testing.T) {
+func TestSonarrAndProwlarrMigrationActivatesPreservedAPIKeyWithoutPersistingEnvSecret(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
