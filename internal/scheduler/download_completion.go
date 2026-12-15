@@ -337,13 +337,22 @@ func writeDownloadCompletionMarker(ctx context.Context, q *sqlc.Queries, prefix 
 	return nil
 }
 
+// sameListedID reports whether two listed IDs name one item: exactly for
+// SABnzbd, whose IDs are case-sensitive, regardless of case for the others.
+func sameListedID(kind domain.DownloadClientKind, a, b string) bool {
+	if kind == domain.DownloadClientKindSABnzbd {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
 func sameLiveItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) error {
 	items, err := client.GetItems(ctx)
 	if err != nil {
 		return fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
 	}
 	for _, live := range items {
-		if !strings.EqualFold(strings.TrimSpace(live.DownloadID), strings.TrimSpace(proven.DownloadID)) {
+		if !sameListedID(cfg.Kind, live.DownloadID, proven.DownloadID) {
 			continue
 		}
 		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||

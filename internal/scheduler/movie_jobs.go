@@ -503,8 +503,8 @@ func (s *Service) pollMovieJob(ctx context.Context, p moviePoll, job sqlc.Downlo
 	}
 	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalUser) {
 		// The user's removal was cut short: it is still asked for, and
-		// needs no proof.
-		return s.removeAuthorised(ctx, p.client, job, item, download.Generation(p.cfg.Kind, item), now)
+		// needs no proof, for the item the user asked about.
+		return s.resumeUserRemoval(ctx, p.client, p.cfg, job, now)
 	}
 	switch item.Status {
 	case download.ItemStatusFailed:
@@ -854,20 +854,53 @@ func (s *Service) failedRemovalStands(ctx context.Context, p moviePoll, job sqlc
 			return errors.New("file operations of this movie are unfinished")
 		}
 	}
-	items, err := p.client.GetItems(ctx)
+	live, found, err := liveItemOf(ctx, p.client, p.cfg, job)
 	if err != nil {
-		return fmt.Errorf("recheck %q before removal: %w", job.DownloadID, err)
+		return err
 	}
-	for _, live := range items {
-		if jobs.NormalizeDownloadID(live.DownloadID) != job.DownloadID {
-			continue
-		}
-		if live.Status != download.ItemStatusFailed || download.Generation(p.cfg.Kind, live) != job.Generation {
-			return fmt.Errorf("%q changed in the client before removal", strings.TrimSpace(live.DownloadID))
-		}
-		return nil
+	if !found {
+		return fmt.Errorf("%q is no longer listed by the client", jobs.DetailsOf(job).ClientDownloadID)
 	}
-	return fmt.Errorf("%q is no longer listed by the client", job.DownloadID)
+	if live.Status != download.ItemStatusFailed || download.Generation(p.cfg.Kind, live) != job.Generation {
+		return fmt.Errorf("%q changed in the client before removal", strings.TrimSpace(live.DownloadID))
+	}
+	return nil
+}
+
+// liveItemOf lists the client again and returns the item a job's ID names
+// now. The client removes by ID, so the ID must name exactly one item: as
+// the client spells it for SABnzbd, whose IDs are case-sensitive, and
+// regardless of case for the others.
+func liveItemOf(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob) (download.DownloadItem, bool, error) {
+	if cfg.Kind == domain.DownloadClientKindSABnzbd && strings.TrimSpace(job.ClientDownloadID) == "" {
+		return download.DownloadItem{}, false, fmt.Errorf("the client's spelling of %q is not known yet", job.DownloadID)
+	}
+	items, err := client.GetItems(ctx)
+	if err != nil {
+		return download.DownloadItem{}, false, fmt.Errorf("recheck %q before removal: %w", job.DownloadID, err)
+	}
+	var match []download.DownloadItem
+	for _, item := range items {
+		if sameClientID(cfg.Kind, item.DownloadID, job) {
+			match = append(match, item)
+		}
+	}
+	switch len(match) {
+	case 0:
+		return download.DownloadItem{}, false, nil
+	case 1:
+		return match[0], true, nil
+	}
+	return download.DownloadItem{}, false, fmt.Errorf("the client lists %d items under %q", len(match), job.ClientDownloadID)
+}
+
+// sameClientID reports whether a listed ID names a job's item: exactly as
+// the job recorded it for SABnzbd, regardless of case for the others.
+func sameClientID(kind domain.DownloadClientKind, listed string, job sqlc.DownloadJob) bool {
+	if kind == domain.DownloadClientKindSABnzbd {
+		return strings.TrimSpace(listed) == strings.TrimSpace(job.ClientDownloadID)
+	}
+	return jobs.NormalizeDownloadID(listed) == job.DownloadID
 }
 
 // blocklistMetadataForJob is buildBlocklistMetadata over what the job's
@@ -940,23 +973,40 @@ func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, now t
 	if err != nil {
 		return err
 	}
-	items, err := client.GetItems(ctx)
+	item, found, err := liveItemOf(ctx, client, cfg, job)
 	if err != nil {
-		return fmt.Errorf("list %q before removing %q: %w", cfg.Name, job.DownloadID, err)
+		return fmt.Errorf("remove %q from %q: %w", job.DownloadID, cfg.Name, err)
 	}
-	for _, item := range items {
-		gen := download.Generation(cfg.Kind, item)
-		if jobs.NormalizeDownloadID(item.DownloadID) != job.DownloadID || (job.Generation != "" && gen != job.Generation) {
-			continue
-		}
-		authorised, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobUserRemove, gen, now)
-		if err != nil {
-			return err
-		}
-		return s.removeAuthorised(ctx, client, authorised, item, gen, now)
+	gen := download.Generation(cfg.Kind, item)
+	if !found || (job.Generation != "" && gen != job.Generation) {
+		_, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobVanish, "", now)
+		return err
 	}
-	_, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobVanish, "", now)
-	return err
+	authorised, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobUserRemove, gen, now)
+	if err != nil {
+		return err
+	}
+	return s.removeAuthorised(ctx, client, authorised, item, gen, now)
+}
+
+// resumeUserRemoval carries out a user's removal that was cut short, for
+// the generation the user's request saw, after listing the client again.
+// One of unknown generation cannot be told from a later item under its ID:
+// it is dropped, never replayed, and the user asks again.
+func (s *Service) resumeUserRemoval(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, now time.Time) error {
+	if job.Generation == "" {
+		_, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now)
+		return err
+	}
+	item, found, err := liveItemOf(ctx, client, cfg, job)
+	if err != nil {
+		return err
+	}
+	if !found || download.Generation(cfg.Kind, item) != job.Generation {
+		// Its item is gone; the listing that misses it ends the job.
+		return nil
+	}
+	return s.removeAuthorised(ctx, client, job, item, job.Generation, now)
 }
 
 // clientFor builds the client of a configured download client.

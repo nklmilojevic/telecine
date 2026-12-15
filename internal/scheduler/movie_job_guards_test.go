@@ -266,3 +266,103 @@ func TestAnIgnoredUnboundDownloadStaysIgnored(t *testing.T) {
 		}
 	}
 }
+
+// removeFromQueueAndClient is the user removing the fixture's only queued
+// download from its client.
+func (f movieGuardFixture) removeFromQueueAndClient(t *testing.T) error {
+	t.Helper()
+	queue := f.svc.TrackedDownloads()
+	if len(queue) != 1 {
+		t.Fatalf("queue %+v, want one download", queue)
+	}
+	return f.svc.RemoveTrackedDownload(context.Background(), scheduler.QueueItemID(queue[0].DownloadClientID, queue[0].ID), true, false, true)
+}
+
+// The user's removal is for the item the user's request saw: its
+// generation is recorded with the authorisation, so a retry after a failed
+// delete never reaches a replacement under the same ID.
+func TestAUserRemovalRecordsTheGenerationItWasFor(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+	f.grab(t)
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusDownloading))
+	f.client.nextPoll(1<<30, nil, fmt.Errorf("client unavailable"))
+	if err := f.removeFromQueueAndClient(t); err == nil {
+		t.Fatal("the delete failed, want the error")
+	}
+	if got := f.jobStates(t); len(got) != 1 || got[0] != fmt.Sprintf("removal_authorised gen=%q removal=\"user\"", firstAdded.Format(time.RFC3339Nano)) {
+		t.Fatalf("jobs %v, want the user's removal bound to the generation it saw", got)
+	}
+	f.client.setItems(guardItem(secondAdded, download.ItemStatusDownloading))
+	f.client.nextPoll(1<<30, nil, nil)
+	_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: the retry reached the replacement", removed)
+	}
+}
+
+// A retried user removal lists the client again just before it deletes,
+// and deletes only the generation the user asked for.
+func TestARetriedUserRemovalOfAReplacedDownloadIsKept(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+	f.grab(t)
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusDownloading))
+	if _, err := f.svc.RefreshMonitoredDownloads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.client.nextPoll(1<<30, nil, fmt.Errorf("client unavailable"))
+	_ = f.removeFromQueueAndClient(t)
+
+	replacement := guardItem(secondAdded, download.ItemStatusDownloading)
+	f.client.nextPoll(1, &replacement, nil)
+	_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: the retry deleted the replacement", removed)
+	}
+}
+
+// A download whose client named no generation cannot be told from a later
+// one under its ID. A user removal of it that did not happen is never
+// replayed: the job is ignored and the download stays in the client until
+// the user asks again there.
+func TestAUserRemovalOfUnknownGenerationIsNeverReplayed(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindSABnzbd)
+	f.grab(t)
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusDownloading))
+	if _, err := f.svc.RefreshMonitoredDownloads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.client.nextPoll(1<<30, nil, fmt.Errorf("client unavailable"))
+	_ = f.removeFromQueueAndClient(t)
+
+	f.client.nextPoll(1<<30, nil, nil)
+	_, _ = f.svc.RefreshMonitoredDownloads(context.Background())
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: a user removal of unknown generation was replayed", removed)
+	}
+	if got := f.jobStates(t); len(got) != 1 || got[0] != `ignored gen="" removal=""` {
+		t.Fatalf("jobs %v, want the unconfirmed removal ignored", got)
+	}
+}
+
+// SABnzbd IDs are case-sensitive. The user's removal deletes only the item
+// the job's own spelling names, never one whose ID differs only in case.
+func TestAUserRemovalOnSABnzbdMatchesTheExactID(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindSABnzbd)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	if _, err := jobs.Create(ctx, f.st.WriteQueries(), jobs.New{
+		ClientID: f.cfgID, DownloadID: "SABnzbd_nzo_abc", Origin: domain.DownloadJobOriginGrab, MediaType: domain.MediaTypeMovie,
+		MovieID: f.movie.ID, ReleaseTitle: "Dune.2021.1080p.BluRay.x264-GRP", Protocol: domain.ProtocolUsenet,
+		State: domain.DownloadJobGrabbed, AddedAt: now,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	other := guardItem(firstAdded, download.ItemStatusDownloading)
+	other.DownloadID = "SABnzbd_nzo_ABC"
+	f.client.setItems(other)
+	f.client.nextPoll(1<<30, nil, nil)
+	_ = f.removeFromQueueAndClient(t)
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: another item whose ID differs only in case", removed)
+	}
+}
