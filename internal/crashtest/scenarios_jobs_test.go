@@ -99,7 +99,10 @@ func reusedOnlyIfSwapped(old, next release) verifyFunc {
 	}
 }
 
-const queueBeforeFile = "queue-before.json"
+const (
+	queueBeforeFile     = "queue-before.json"
+	liveQueueBeforeFile = "live-queue-before.json"
+)
 
 // pollAndSnapshotQueue polls and keeps the queue serving shows then.
 func pollAndSnapshotQueue(ctx context.Context, w *World, svc *scheduler.Service) error {
@@ -113,26 +116,75 @@ func pollAndSnapshotQueue(ctx context.Context, w *World, svc *scheduler.Service)
 	if len(snap.Movies)+len(snap.TV) == 0 {
 		return errors.New("the queue is empty after the poll")
 	}
-	b, err := json.Marshal(snap)
+	live, err := w.LiveQueueSnapshot(ctx, w.Store, svc)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(w.Dir, queueBeforeFile), b, 0o600)
+	for name, v := range map[string]QueueSnapshot{queueBeforeFile: snap, liveQueueBeforeFile: live} {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(w.Dir, name), b, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readQueue reads a snapshot pollAndSnapshotQueue wrote.
+func readQueue(w *World, name string) (QueueSnapshot, error) {
+	var q QueueSnapshot
+	b, err := os.ReadFile(filepath.Join(w.Dir, name))
+	if err != nil {
+		return q, err
+	}
+	return q, json.Unmarshal(b, &q)
+}
+
+// asJSON is q as the API returns it, for comparing with a snapshot read
+// back from a file.
+func asJSON(q QueueSnapshot) (QueueSnapshot, error) {
+	var out QueueSnapshot
+	b, err := json.Marshal(q)
+	if err != nil {
+		return out, err
+	}
+	return out, json.Unmarshal(b, &out)
+}
+
+// progressFallbacks reports the records whose progress fields are not the
+// fallbacks a queue without client progress shows: what is left is the
+// whole size, and no time is left or estimated.
+func progressFallbacks(q QueueSnapshot) []Problem {
+	var problems []Problem
+	check := func(kind string, records []map[string]any, sizeLeft, timeLeft string) {
+		for _, r := range records {
+			if r[sizeLeft] != r["size"] || r[timeLeft] != nil || r["estimatedCompletionTime"] != nil {
+				problems = append(problems, Problem{"queue after restart", fmt.Sprintf("%s record %v shows progress the client did not report since the restart", kind, r["title"])})
+			}
+		}
+	}
+	check("movie", q.Movies, "sizeleft", "timeleft")
+	check("TV", q.TV, "sizeLeft", "timeLeft")
+	return problems
 }
 
 // sameQueueAfterRestart: after a run that completed, a service on the
 // restarted store, whose client cannot be reached, shows the same queue as
-// before the restart.
+// before the restart, with no progress (design §5). With the client back,
+// one refresh shows the queue as it was before the restart, progress and
+// all.
 func sameQueueAfterRestart(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
 	if crashedAt != nil {
 		return nil, nil
 	}
-	b, err := os.ReadFile(filepath.Join(w.Dir, queueBeforeFile))
+	before, err := readQueue(w, queueBeforeFile)
 	if err != nil {
 		return nil, err
 	}
-	var before QueueSnapshot
-	if err := json.Unmarshal(b, &before); err != nil {
+	liveBefore, err := readQueue(w, liveQueueBeforeFile)
+	if err != nil {
 		return nil, err
 	}
 	w.Client.SetUnreachable(true)
@@ -146,16 +198,34 @@ func sameQueueAfterRestart(ctx context.Context, w *World, st *store.Store, crash
 	if err != nil {
 		return nil, err
 	}
-	// Compare as JSON values, as the API returns them.
-	if b, err = json.Marshal(after); err != nil {
+	if after, err = asJSON(after); err != nil {
 		return nil, err
 	}
-	var afterJSON QueueSnapshot
-	if err := json.Unmarshal(b, &afterJSON); err != nil {
+	if !reflect.DeepEqual(before, after) {
+		return []Problem{{"queue after restart", fmt.Sprintf("before %v, after %v", before, after)}}, nil
+	}
+	unreachable, err := w.LiveQueueSnapshot(ctx, st, svc)
+	if err != nil {
 		return nil, err
 	}
-	if !reflect.DeepEqual(before, afterJSON) {
-		return []Problem{{"queue after restart", fmt.Sprintf("before %v, after %v", before, afterJSON)}}, nil
+	if unreachable, err = asJSON(unreachable); err != nil {
+		return nil, err
+	}
+	if problems := progressFallbacks(unreachable); len(problems) > 0 {
+		return problems, nil
+	}
+
+	w.Client.SetUnreachable(false)
+	svc.RefreshActiveDownloadsIfStale(ctx, 0)
+	back, err := w.LiveQueueSnapshot(ctx, st, svc)
+	if err != nil {
+		return nil, err
+	}
+	if back, err = asJSON(back); err != nil {
+		return nil, err
+	}
+	if !reflect.DeepEqual(liveBefore, back) {
+		return []Problem{{"queue with the client back", fmt.Sprintf("before %v, after %v", liveBefore, back)}}, nil
 	}
 	return nil, nil
 }
