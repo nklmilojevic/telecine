@@ -113,7 +113,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return Identity{}, err
 			}
 		}
-		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, o.mode&PreserveMeta != 0, nil, func(staged Identity) error {
+		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, o.mode&PreserveMeta != 0, nil, func(staged Identity, _, _ File) error {
 			o.dstID = staged
 			return j.recordDstIdentity(ctx, o)
 		})
@@ -565,7 +565,16 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 			// temp file this op made from one it did not.
 			o.recycleID, o.recycleTmp = Identity{SysID: sysID}, tmp
 			return j.recordRecycleIdentity(ctx, o)
-		}, func(staged Identity) error {
+		}, func(staged Identity, src, dst File) error {
+			// The held file is unlinked once its copy is published, so the
+			// copy must keep what the file had.
+			if s, ok := src.(metaFile); ok {
+				if d, ok := dst.(metaFile); ok {
+					if err := verifyCopyAccess(s, d); err != nil {
+						return refuse("recycle copy %q cannot keep the metadata of %q: %v", tmp, o.hold, err)
+					}
+				}
+			}
 			// A retry verifies the copy by reading it; one the service
 			// cannot read with its final mode would keep the op open forever.
 			f, err := fsys.Open(tmp)

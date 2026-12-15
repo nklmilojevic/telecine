@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/library"
 )
 
@@ -25,4 +27,27 @@ func TestCrossDeviceMoveRefusesToDropMacOSACL(t *testing.T) {
 		t.Fatalf("move with source ACL = %v, want ACL refusal", err)
 	}
 	e.assertUnmoved(dest)
+}
+
+// A recycle bin on another filesystem gets a copy that cannot carry the
+// file's ACL, so the file is kept where it was rather than unlinked.
+func TestDeleteMovieFileKeepsAFileWhoseACLARecycleCopyCannotCarry(t *testing.T) {
+	e := newMoveEnv(t, func(rootB string) fsjournal.FS {
+		return hookfs.CrossDevice(filepath.Join(filepath.Dir(rootB), "recycle"), nil)
+	})
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	video := e.cataloguedFile()
+	out, err := exec.Command("/bin/chmod", "+a", "everyone allow read", video).CombinedOutput()
+	if err != nil {
+		if strings.Contains(string(out), "not supported") {
+			t.Skipf("test filesystem does not support ACLs: %s", out)
+		}
+		t.Fatalf("attach ACL: %v: %s", err, out)
+	}
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err == nil {
+		t.Fatal("DeleteMovieFile reported success although the recycle copy lost the ACL")
+	}
+	assertContent(t, video, "video")
+	assertGone(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"))
 }

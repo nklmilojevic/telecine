@@ -196,7 +196,7 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			// naming orig, a later delete would take the folder there. A tree
 			// a delete could not safely remove keeps the record instead, and
 			// with it the refusal to delete the movie.
-			if reason, err := unremovable(dest); err != nil {
+			if reason, err := Unremovable(dest); err != nil {
 				return fsjournal.Report{}, err
 			} else if reason != "" {
 				return fsjournal.Report{Problems: []fsjournal.Problem{{Path: dest, Retry: true,
@@ -253,7 +253,7 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		// naming orig, a later delete would take the folder there. A tree
 		// a delete could not safely remove keeps the record instead, and
 		// with it the API's refusal to delete the movie.
-		if reason, err := unremovable(staging); err != nil {
+		if reason, err := Unremovable(staging); err != nil {
 			return fsjournal.Report{}, err
 		} else if reason != "" {
 			return fsjournal.Report{Problems: []fsjournal.Problem{{Path: staging, Retry: true,
@@ -434,7 +434,7 @@ func moveDirBack(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.Medi
 // deepest first. A file without such a keeper is kept and reported, and so
 // is every directory above it.
 func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string) ([]fsjournal.LegacyOp, error) {
-	if reason, err := unremovable(root); err != nil {
+	if reason, err := Unremovable(root); err != nil {
 		return nil, err
 	} else if reason != "" {
 		return []fsjournal.LegacyOp{{Kind: fsjournal.KindRemoveDir, Src: root, Refuse: reason}}, nil
@@ -478,13 +478,13 @@ func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string
 	return append(files, dirs...), nil
 }
 
-// unremovable returns why the journal could not remove the tree at root:
+// Unremovable returns why the journal could not remove the tree at root:
 // an entry on another mount than root's parent, which a removal would
 // reach into, or one whose mount it cannot tell; a directory, root's parent
 // included, the service cannot write and search, where it could not hold a
 // file before removing it; or an entry of a sticky directory the service
 // may not rename.
-func unremovable(root string) (string, error) {
+func Unremovable(root string) (string, error) {
 	parent := filepath.Dir(root)
 	info, err := os.Lstat(parent)
 	if err != nil {

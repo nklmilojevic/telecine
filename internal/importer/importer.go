@@ -416,7 +416,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		// The bin is a configured root; the journal never creates a root,
 		// so the bin and the entries that name it are made durable here,
 		// before a committed group can depend on them.
-		if err := mkdirAllSynced(imp.fsys(), bin); err != nil {
+		if err := MkdirAllSynced(imp.fsys(), bin); err != nil {
 			return fail("Recycle bin unavailable", fmt.Errorf("create recycle bin: %w", err))
 		}
 		recycle = append(recycle, fsjournal.RecycleTo(bin))
@@ -866,12 +866,17 @@ func (imp *Importer) fsys() fsjournal.FS {
 	return imp.cfg.FS
 }
 
-// mkdirAllSynced creates dir and its missing ancestors, syncing the parent
+// MkdirAllSynced creates dir and its missing ancestors, syncing the parent
 // of each one it creates and of dir itself, so the whole path survives a
 // crash. Ancestors that exist are walked without following a symlink once
 // the nearest existing one is resolved; an existing dir may itself be a
 // symlink, which is resolved once.
-func mkdirAllSynced(fsys fsjournal.FS, dir string) error {
+func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
+	if hasDotDotSegment(dir) {
+		// Cleaning it away would create directories below the lexical
+		// parent, not below the parent of a symlink before it.
+		return fmt.Errorf("%q has a parent step", dir)
+	}
 	dir = filepath.Clean(dir)
 	if !filepath.IsAbs(dir) {
 		return fmt.Errorf("%q is not an absolute path", dir)

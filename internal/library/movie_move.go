@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -108,14 +109,19 @@ func (s *Service) moveMovie(ctx context.Context, lock *fsjournal.MediaLock, movi
 	}
 }
 
-// movieJournal returns the journal movie folder changes run on, over the
-// root folders.
+// movieJournal returns the journal movie changes run on, over the root
+// folders.
 func (s *Service) movieJournal(ctx context.Context) (*fsjournal.Journal, error) {
 	roots, err := configuredRootFolders(ctx, s.store)
 	if err != nil {
 		return nil, err
 	}
-	return fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(s.nowFn)), nil
+	return s.journal(roots...), nil
+}
+
+// journal returns a journal that may change files under roots.
+func (s *Service) journal(roots ...string) *fsjournal.Journal {
+	return fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(s.nowFn))
 }
 
 // SettleMovie finishes or undoes the open journal groups of the movie lock
@@ -140,7 +146,8 @@ func (s *Service) SettleMovie(ctx context.Context, lock *fsjournal.MediaLock) er
 // the commit rolls the group back; an error from commit comes back as a
 // catalogError, and one the rollback met is joined as
 // errRollbackUnresolved. Once the commit lands it reports committed, with
-// any error or refusal finishing met, which recovery takes up.
+// any error finishing met, which recovery takes up, or errKept for a
+// refusal, which nothing takes up.
 func runGroup(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Group) (func() error, error)) (committed bool, err error) {
 	g, err := j.Begin(ctx, lock, 0)
 	if err != nil {
@@ -181,8 +188,16 @@ func runGroup(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLo
 		return false, err
 	}
 	report, err := g.Finish(context.WithoutCancel(ctx))
-	return true, errors.Join(err, problemsError(report.Problems))
+	perr := problemsError(report.Problems)
+	if slices.ContainsFunc(report.Problems, func(p fsjournal.Problem) bool { return !p.Retry }) {
+		perr = fmt.Errorf("%w: %w", errKept, perr)
+	}
+	return true, errors.Join(err, perr)
 }
+
+// errKept marks a committed group the journal refused to finish: it closed
+// the refused ops and kept their files, so nothing retries them.
+var errKept = errors.New("kept files the journal refused to change")
 
 // problemsError joins the problems a group reported, nil for none.
 func problemsError(problems []fsjournal.Problem) error {
@@ -339,7 +354,7 @@ func verifyCopyAccess(src, dst string) error {
 		return err
 	}
 	defer func() { _ = out.Close() }()
-	if err := verifyMovieCopyAccess(in, out); err != nil {
+	if err := fsjournal.VerifyCopyAccess(in, out); err != nil {
 		return fmt.Errorf("cannot copy %q without preserving filesystem metadata; use a same-filesystem move: %w", src, err)
 	}
 	return nil
