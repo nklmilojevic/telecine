@@ -270,3 +270,29 @@ func TestDownloadJobStatesMapOntoTheUnchangedWireStates(t *testing.T) {
 		}
 	}
 }
+
+// A grab that fails before any poll saw it downloading binds the generation
+// the client reports for the failed item, so its failed cleanup can pass.
+// A failure on the import path binds nothing: such a job's generation was
+// bound when the client completed the item, or is unknown for good.
+func TestAFailureBeforeImportBindsTheReportedGeneration(t *testing.T) {
+	for _, from := range []domain.DownloadJobState{grabbed, downloading} {
+		next, err := domain.DownloadJobFacts{State: from}.Next(domain.DownloadJobClientFailed, gen)
+		if err != nil || next.State != failed || next.Generation != gen {
+			t.Fatalf("client_failed from unbound %s = %+v, %v; want failed bound to %s", from, next, err, gen)
+		}
+		cleaned, err := next.Next(domain.DownloadJobFailedCleanup, gen)
+		if err != nil || cleaned.Removal != domain.DownloadJobRemovalFailed {
+			t.Fatalf("failed cleanup after a failure from %s = %+v, %v", from, cleaned, err)
+		}
+		if next, err := (domain.DownloadJobFacts{State: from}).Next(domain.DownloadJobClientFailed, ""); err != nil || next.Generation != "" {
+			t.Fatalf("client_failed from unbound %s with none reported = %+v, %v; want unbound", from, next, err)
+		}
+	}
+	for _, from := range []domain.DownloadJobState{completed, importBlocked} {
+		next, err := domain.DownloadJobFacts{State: from}.Next(domain.DownloadJobClientFailed, gen)
+		if err != nil || next.State != failed || next.Generation != "" {
+			t.Fatalf("client_failed from unbound %s = %+v, %v; want failed, still unbound", from, next, err)
+		}
+	}
+}

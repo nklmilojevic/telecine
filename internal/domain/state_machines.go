@@ -506,7 +506,8 @@ func allTo(from []DownloadJobState, to DownloadJobState) map[DownloadJobState]Do
 // of the download job lifecycle: internal/jobs persists what it returns.
 //
 // The generation is bound by listed and client_completed while the job's
-// is unknown, and never changed. An event for an item of another
+// is unknown, and by client_failed from grabbed or downloading, and never
+// changed. An event for an item of another
 // generation is ErrGenerationChanged, except vanish and ignore, which are
 // about the job whatever the client lists now. Removal on the import's
 // authority is legal only from imported, for a known generation the client
@@ -528,6 +529,13 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 	switch ev {
 	case DownloadJobListed, DownloadJobClientCompleted:
 		if j.Generation == "" {
+			next.Generation = observed
+		}
+	case DownloadJobClientFailed:
+		// A grab that failed before a poll saw it downloading has its
+		// generation only now. On the import path it was bound when the
+		// item completed, or is unknown for good.
+		if j.Generation == "" && (j.State == DownloadJobGrabbed || j.State == DownloadJobDownloading) {
 			next.Generation = observed
 		}
 	case DownloadJobAuthorise, DownloadJobFailedCleanup:
