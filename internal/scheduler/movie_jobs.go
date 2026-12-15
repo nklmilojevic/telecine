@@ -843,7 +843,7 @@ func (s *Service) removeFailedAuthorised(ctx context.Context, p moviePoll, job s
 // still name the failed item of the job's generation.
 func (s *Service) failedRemovalStands(ctx context.Context, p moviePoll, job sqlc.DownloadJob) error {
 	if job.Generation == "" {
-		return errors.New(keptUnknownGeneration)
+		return errors.New("the client named no generation for this download")
 	}
 	if job.MovieID.Valid {
 		pending, err := importer.MovieCleanupPending(ctx, s.store, job.MovieID.Int64)
