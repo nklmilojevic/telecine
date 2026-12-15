@@ -746,6 +746,20 @@ var goldenScenarios = []struct {
 		w.list(w.item(first, download.ItemStatusFailed, w.at(0)), w.item(second, download.ItemStatusFailed, w.at(time.Minute)))
 		w.poll()
 	}},
+	{"two-imports-one-poll", func(w *goldenWorld) {
+		// Two completed downloads of one movie, or of two episodes of one
+		// series, in the same poll: the second import sees what the first
+		// committed.
+		w.removals(true, false)
+		first, second := w.m.title("1080p.WEB-DL.x264", 1), w.m.title("1080p.BluRay.x264", 2)
+		w.step("grab", func() (any, error) { return nil, w.m.grab(w, first) })
+		w.step("grab", func() (any, error) { return nil, w.m.grab(w, second) })
+		w.video(first)
+		w.video(second)
+		w.list(w.item(first, download.ItemStatusCompleted, w.at(0)), w.item(second, download.ItemStatusCompleted, w.at(time.Minute)))
+		w.poll()
+		w.poll()
+	}},
 	{"user-remove-blocklist-redownload", func(w *goldenWorld) {
 		title := w.m.title("1080p.WEB-DL.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
