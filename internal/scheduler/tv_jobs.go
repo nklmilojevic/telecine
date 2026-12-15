@@ -51,80 +51,46 @@ func (s *Service) tvQueue(ctx context.Context) []TrackedTVDownload {
 	return out
 }
 
-// tvPoll is what the full poll of one client needs for its TV items.
-type tvPoll struct {
-	clientPoll
-	failed  func(failedTVRetryTarget)
-	adapter *tvAdapter
-}
-
-// pollTVJob does what the full poll does with a tracked TV item: handles
-// its failure, imports it, and removes it once that is proven.
-func (s *Service) pollTVJob(ctx context.Context, p tvPoll, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
-	state := domain.DownloadJobState(job.State)
-	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalFailed) {
-		return s.removeFailedAuthorised(ctx, p.client, p.cfg, job, item, now)
-	}
-	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalUser) {
-		return s.resumeUserRemoval(ctx, p.client, p.cfg, job, now)
-	}
-	switch item.Status {
-	case download.ItemStatusFailed:
-		if unfinished, err := s.tvImportUnfinished(ctx, job); err != nil || unfinished {
-			// An import of these files has not finished: the client's
-			// failure is not acted on, and the files stay for it.
-			return err
-		}
-		switch state {
-		case domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted, domain.DownloadJobImportBlocked:
-			var err error
-			if job, err = s.failJob(ctx, p.cfg, p.adapter, job, item, now); err != nil {
-				return err
-			}
-			p.res.Failed++
-			if d := jobs.DetailsOf(job); d.SeriesID > 0 {
-				p.failed(failedTVRetryTarget{seriesID: d.SeriesID, episodeIDs: d.EpisodeIDs, seasonNumber: d.SeasonNumber})
-			}
-		}
-		if domain.DownloadJobState(job.State) == domain.DownloadJobFailed && p.cfg.RemoveFailedDownloads {
-			return s.removeFailedDownload(ctx, p.client, p.cfg, job, item, now)
-		}
-		return nil
-	case download.ItemStatusCompleted:
-	default:
-		return nil
-	}
-	switch state {
-	case domain.DownloadJobCompleted, domain.DownloadJobImportBlocked, domain.DownloadJobImporting:
-		if !p.adapter.completedHandling() {
-			return nil
-		}
-		var err error
-		if job, err = s.importJob(ctx, &p.clientPoll, p.adapter, job, item, now); err != nil {
-			return err
-		}
-		if domain.DownloadJobState(job.State) != domain.DownloadJobImported {
-			return nil
-		}
-		fallthrough
-	case domain.DownloadJobImported, domain.DownloadJobRemovalAuthorised:
-		return s.finishImported(ctx, &p.clientPoll, p.adapter, job, item, now)
-	}
-	return nil
-}
-
-// tvImportUnfinished reports whether an import of a TV job's files began and
+// importUnfinished reports whether an import of a TV job's files began and
 // has not finished: it recorded its plan and the job is not imported, or a
 // subtitle transfer planned for the download before the file journal is
 // unresolved.
-func (s *Service) tvImportUnfinished(ctx context.Context, job sqlc.DownloadJob) (bool, error) {
+func (a *tvAdapter) importUnfinished(ctx context.Context, job sqlc.DownloadJob) (bool, error) {
 	switch domain.DownloadJobState(job.State) {
 	case domain.DownloadJobCompleted, domain.DownloadJobImporting, domain.DownloadJobImportBlocked:
 		if job.PlanJson != "{}" && job.PlanJson != "" {
 			return true, nil
 		}
 	}
-	return importer.LegacySubtitleTransfersPending(ctx, s.store, job.ClientID, job.DownloadID)
+	return importer.LegacySubtitleTransfersPending(ctx, a.s.store, job.ClientID, job.DownloadID)
+}
+
+// retryLater queues a search for what a failed TV job targeted, once per
+// poll for each series, season and set of episodes.
+func (a *tvAdapter) retryLater(job sqlc.DownloadJob) {
+	d := jobs.DetailsOf(job)
+	if d.SeriesID <= 0 {
+		return
+	}
+	target := failedTVRetryTarget{seriesID: d.SeriesID, episodeIDs: d.EpisodeIDs, seasonNumber: d.SeasonNumber}
+	key := target.key()
+	if _, seen := a.seenFailed[key]; seen {
+		return
+	}
+	if a.seenFailed == nil {
+		a.seenFailed = make(map[failedTVRetryKey]struct{})
+	}
+	a.seenFailed[key] = struct{}{}
+	a.failedTargets = append(a.failedTargets, target)
+}
+
+// retry searches again for what the TV downloads that failed in this poll
+// targeted.
+func (a *tvAdapter) retry(ctx context.Context) (int, []error) {
+	if len(a.failedTargets) == 0 {
+		return 0, nil
+	}
+	return a.s.retryFailedTVTargets(ctx, a.failedTargets)
 }
 
 func (a *tvAdapter) completedHandling() bool {
