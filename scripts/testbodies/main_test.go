@@ -61,8 +61,8 @@ func TestMoved(t *testing.T) { t.Log("moved") }
 		"changed": r.changed, "removed": r.removed, "added": r.added, "moved": r.moved, "helpers": r.helpers,
 	} {
 		want := map[string][]string{
-			"changed": {"a.TestWeakened"}, "removed": {"a.TestDropped"}, "added": {"a.TestNew"},
-			"moved": {"a.TestMoved -> b"}, "helpers": {"a.helper"},
+			"changed": {"a:p.TestWeakened"}, "removed": {"a:p.TestDropped"}, "added": {"a:p.TestNew"},
+			"moved": {"a:p.TestMoved -> b:p"}, "helpers": {"a:p.helper"},
 		}[name]
 		if !slices.Equal(got, want) {
 			t.Errorf("%s = %v, want %v", name, got, want)
@@ -78,5 +78,45 @@ func TestOnlyTestFunctionsAreTests(t *testing.T) {
 		if got := isTestName(name); got != want {
 			t.Errorf("isTestName(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+func checkReport(t *testing.T, r report, kept int, want map[string][]string) {
+	t.Helper()
+	if r.kept != kept {
+		t.Errorf("kept = %d, want %d", r.kept, kept)
+	}
+	for name, got := range map[string][]string{
+		"changed": r.changed, "removed": r.removed, "added": r.added, "moved": r.moved, "helpers": r.helpers,
+	} {
+		if !slices.Equal(got, want[name]) {
+			t.Errorf("%s = %v, want %v", name, got, want[name])
+		}
+	}
+}
+
+func TestInternalAndExternalTestPackagesAreDistinct(t *testing.T) {
+	both := func() []fn {
+		return append(
+			parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"internal\") }\n"),
+			parse(t, "a", "package p_test\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"external\") }\n")...)
+	}
+	checkReport(t, compare(both(), both()), 2, nil)
+}
+
+func TestAMoveIsMatchedBeforeAReplacementAtTheOldKey(t *testing.T) {
+	old := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n")
+	cur := append(
+		parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"replacement\") }\n"),
+		parse(t, "b", "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n")...)
+	checkReport(t, compare(old, cur), 0, map[string][]string{"moved": {"a:p.TestX -> b:p"}, "added": {"a:p.TestX"}})
+}
+
+func TestADeletedDuplicateIsRemoved(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	old := append(parse(t, "a", src), parse(t, "b", src)...)
+	for _, survivor := range []string{"a", "b"} {
+		gone := map[string]string{"a": "b", "b": "a"}[survivor]
+		checkReport(t, compare(old, parse(t, survivor, src)), 1, map[string][]string{"removed": {gone + ":p.TestX"}})
 	}
 }

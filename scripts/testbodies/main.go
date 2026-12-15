@@ -28,13 +28,14 @@ import (
 )
 
 // fn is one top-level function of a test file: its package directory, its
-// name (with receiver for methods) and the hash of its printed body.
+// declared package (p and p_test share a directory), its name (with
+// receiver for methods) and the hash of its printed body.
 type fn struct {
-	dir, name, hash string
-	test            bool
+	dir, pkg, name, hash string
+	test                 bool
 }
 
-func (f fn) key() string { return f.dir + "." + f.name }
+func (f fn) key() string { return f.dir + ":" + f.pkg + "." + f.name }
 
 func main() {
 	base := flag.String("base", "", "git revision to compare the working tree against (required)")
@@ -137,7 +138,7 @@ func parseFile(dir, name string, src []byte) ([]fn, error) {
 		}
 		sum := sha256.Sum256(buf.Bytes())
 		out = append(out, fn{
-			dir: dir, name: funcName(fd), hash: hex.EncodeToString(sum[:8]),
+			dir: dir, pkg: file.Name.Name, name: funcName(fd), hash: hex.EncodeToString(sum[:8]),
 			test: fd.Recv == nil && isTestName(fd.Name.Name),
 		})
 	}
@@ -173,43 +174,62 @@ type report struct {
 	kept                                    int
 }
 
+// compare matches every test of old to at most one test of cur: first the
+// unchanged ones at the same key, then intact moves by name and body, and
+// only then the same-key differences, which are changes. A test of cur
+// left unmatched is added.
 func compare(old, cur []fn) report {
-	curByKey := make(map[string]fn, len(cur))
-	curByTest := make(map[string][]fn)
-	for _, f := range cur {
-		curByKey[f.key()] = f
-		if f.test {
-			curByTest[f.name+" "+f.hash] = append(curByTest[f.name+" "+f.hash], f)
+	used := make([]bool, len(cur))
+	curByKey := make(map[string][]int)
+	curByTest := make(map[string][]int)
+	for i, c := range cur {
+		curByKey[c.key()] = append(curByKey[c.key()], i)
+		if c.test {
+			curByTest[c.name+" "+c.hash] = append(curByTest[c.name+" "+c.hash], i)
 		}
 	}
-	oldKeys := make(map[string]bool, len(old))
-	oldTests := make(map[string]bool)
-	for _, o := range old {
-		if o.test {
-			oldTests[o.name+" "+o.hash] = true
+	take := func(candidates []int, ok func(fn) bool) (int, bool) {
+		for _, i := range candidates {
+			if !used[i] && ok(cur[i]) {
+				used[i] = true
+				return i, true
+			}
 		}
+		return 0, false
 	}
 	var r report
+	var tests []fn
 	for _, o := range old {
-		oldKeys[o.key()] = true
-		c, ok := curByKey[o.key()]
-		switch {
-		case !o.test:
-			if ok && c.hash != o.hash {
+		if !o.test {
+			at := curByKey[o.key()]
+			if len(at) > 0 && !slices.ContainsFunc(at, func(i int) bool { return cur[i].hash == o.hash }) {
 				r.helpers = append(r.helpers, o.key())
 			}
-		case ok && c.hash == o.hash:
+			continue
+		}
+		if _, ok := take(curByKey[o.key()], func(c fn) bool { return c.test && c.hash == o.hash }); ok {
 			r.kept++
-		case ok:
+			continue
+		}
+		tests = append(tests, o)
+	}
+	var unmoved []fn
+	for _, o := range tests {
+		if i, ok := take(curByTest[o.name+" "+o.hash], func(fn) bool { return true }); ok {
+			r.moved = append(r.moved, o.key()+" -> "+cur[i].dir+":"+cur[i].pkg)
+			continue
+		}
+		unmoved = append(unmoved, o)
+	}
+	for _, o := range unmoved {
+		if _, ok := take(curByKey[o.key()], func(c fn) bool { return c.test }); ok {
 			r.changed = append(r.changed, o.key())
-		case len(curByTest[o.name+" "+o.hash]) > 0:
-			r.moved = append(r.moved, o.key()+" -> "+curByTest[o.name+" "+o.hash][0].dir)
-		default:
+		} else {
 			r.removed = append(r.removed, o.key())
 		}
 	}
-	for _, c := range cur {
-		if c.test && !oldKeys[c.key()] && !oldTests[c.name+" "+c.hash] {
+	for i, c := range cur {
+		if c.test && !used[i] {
 			r.added = append(r.added, c.key())
 		}
 	}
