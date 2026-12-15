@@ -824,6 +824,11 @@ func (s *Service) RescanSeries(ctx context.Context, seriesIDs []int64) (int, err
 			return rescanned, cerr
 		}
 		res, rerr := imp.RescanSeries(ctx, ser)
+		if errors.Is(rerr, importer.ErrLegacyCleanupPending) {
+			// Left for the user and reported; the others are still rescanned.
+			kept = append(kept, fmt.Errorf("series %d: %w", id, rerr))
+			continue
+		}
 		if rerr != nil {
 			return rescanned, errors.Join(append(kept, rerr)...)
 		}

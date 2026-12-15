@@ -38,3 +38,20 @@ func TestRescanSeriesCataloguesTheVideosOnDisk(t *testing.T) {
 		t.Fatalf("episode files = %v, want the second series' video catalogued", rows)
 	}
 }
+
+// A rescan of every series leaves one whose pre-journal cleanup is pending
+// for the user, says so, and rescans the others.
+func TestRescanSeriesSkipsALegacyCleanupAndContinues(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	goldenTV.second(w)
+	w.exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, '[]', 't')`, goldenTV.legacyKey(w))
+
+	n, err := w.svc.RescanSeries(w.ctx, nil)
+	if n != 1 || !errors.Is(err, importer.ErrLegacyCleanupPending) {
+		t.Fatalf("RescanSeries = %d, %v; want the other series rescanned and the pending cleanup reported", n, err)
+	}
+	rows := w.rows(`SELECT relative_path FROM episode_files`)
+	if len(rows) != 1 || rows[0]["relative_path"] != "Season 1/Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP.mkv" {
+		t.Fatalf("episode files = %v, want the other series' video catalogued", rows)
+	}
+}

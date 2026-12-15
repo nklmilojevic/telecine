@@ -21,14 +21,23 @@
   },
   {
     "blocklist": [],
-    "catalog": [],
+    "catalog": [
+      {
+        "kind": "episode",
+        "owner": 2,
+        "relative_path": "Season 1/Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP.mkv"
+      }
+    ],
     "client": {
       "added": [],
       "marked": null,
       "removed": null
     },
-    "error": "unconverted pre-journal cleanup is pending: importer:pending_cleanup:series:1; see the startup report",
-    "events": null,
+    "error": "series 1: unconverted pre-journal cleanup is pending: importer:pending_cleanup:series:1; see the startup report",
+    "events": [
+      "episodeFile/sync",
+      "seriesUpdated/sync"
+    ],
     "files": [
       "tv/Yellowjackets/Season 1/Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP.mkv"
     ],
@@ -36,7 +45,7 @@
     "jobs": [],
     "notifications": null,
     "queue": [],
-    "result": 0,
+    "result": 1,
     "searches": null,
     "seriesBlocklist": [],
     "step": "rescan all"
