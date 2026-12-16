@@ -59,6 +59,9 @@ SANDBOX_STDOUT="${WORK_DIR}/sandbox.stdout"
 SANDBOX_STDERR="${WORK_DIR}/sandbox.stderr"
 
 echo "[qa] Starting Telecine QA sandbox (work-dir=${WORK_DIR}, control-port=${CONTROL_PORT})..."
+# From ROOT_DIR, where the journey runner and so doctor run too, so telecine
+# and doctor resolve a relative path in the sandbox config the same way.
+cd -- "${ROOT_DIR}"
 # Started directly, not through go run or a subshell, so SANDBOX_PID is the
 # sandbox itself and cleanup's SIGTERM stops it and the telecine it supervises.
 "${SANDBOX_BIN}" \
