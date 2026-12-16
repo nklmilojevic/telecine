@@ -152,21 +152,23 @@ func executeImportSonarr(
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
+	// An import the missing files would refuse must not first write the
+	// destination's config or create its database: it previews first.
+	var preview func() error
 	if !opts.dryRun && !opts.skipMissingFiles {
-		// An import the missing files would refuse must not first write
-		// the destination's config or create its database: preview first.
-		preview := opts
-		preview.dryRun, preview.preserveAPIKey = true, false
-		report, err := executeImportSonarr(ctx, preview, lookupEnv)
-		if err != nil {
-			return nil, err
-		}
-		if err := migrationfiles.Confirmed(report.MissingFiles, false, ""); err != nil {
-			return report, err
+		preview = func() error {
+			dry := opts
+			dry.dryRun, dry.preserveAPIKey = true, false
+			report, err := executeImportSonarr(ctx, dry, lookupEnv)
+			if err != nil {
+				return err
+			}
+			return migrationfiles.Confirmed(report.MissingFiles, false, "")
 		}
 	}
 
 	cfg, initBase, telecineCfgPath, unlock, err := prepareTelecineImportConfig(ctx, telecineImportPathOpts{
+		beforeWrite:        preview,
 		telecineConfigPath: opts.telecineConfigPath,
 		dataDir:            opts.dataDir,
 		telecineDBPath:     opts.telecineDBPath,
