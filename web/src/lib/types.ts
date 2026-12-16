@@ -775,6 +775,7 @@ export interface RadarrMigrationReport {
 	maskedSecretProviders: MaskedSecretProvider[];
 	unresolvedSecretProviders: MaskedSecretProvider[];
 	missingFiles?: MigrationMissingFile[];
+	missingFilesFingerprint?: string;
 	warnings?: string[];
 }
 
@@ -803,6 +804,7 @@ export interface SonarrMigrationReport {
 	skippedProviders: SkippedProvider[];
 	maskedSecretFields: MaskedSecretProvider[];
 	missingFiles?: MigrationMissingFile[];
+	missingFilesFingerprint?: string;
 	warnings?: string[];
 }
 

@@ -103,6 +103,7 @@
 		skippedProviders: SkippedProvider[];
 		providersNeedingCredentials: MaskedSecretProvider[];
 		missingFiles: MigrationMissingFile[];
+		missingFilesFingerprint: string;
 		warnings: string[];
 	}
 
@@ -314,6 +315,7 @@
 			skippedProviders: r.skippedProviders ?? [],
 			providersNeedingCredentials: r.unresolvedSecretProviders ?? [],
 			missingFiles: r.missingFiles ?? [],
+			missingFilesFingerprint: r.missingFilesFingerprint ?? '',
 			warnings: r.warnings ?? []
 		};
 	}
@@ -345,6 +347,7 @@
 			skippedProviders: r.skippedProviders ?? [],
 			providersNeedingCredentials: r.maskedSecretFields ?? [],
 			missingFiles: r.missingFiles ?? [],
+			missingFilesFingerprint: r.missingFilesFingerprint ?? '',
 			warnings: r.warnings ?? []
 		};
 	}
@@ -366,6 +369,7 @@
 			skippedProviders: r.skippedProviders ?? [],
 			providersNeedingCredentials: r.maskedSecretFields ?? [],
 			missingFiles: [],
+			missingFilesFingerprint: '',
 			warnings: r.warnings ?? []
 		};
 	}
@@ -388,6 +392,7 @@
 			skippedProviders: r.skippedProviders ?? [],
 			providersNeedingCredentials: r.maskedSecretFields ?? [],
 			missingFiles: [],
+			missingFilesFingerprint: '',
 			warnings: r.warnings ?? []
 		};
 	}
@@ -450,7 +455,7 @@
 		}
 	}
 
-	async function runUploadMigration(dryRun: boolean, override?: PreviewSnapshot, skipMissingFiles = false) {
+	async function runUploadMigration(dryRun: boolean, override?: PreviewSnapshot, reviewedMissingFiles: string | null = null) {
 		const app = override?.app ?? sourceApp;
 		const file = override?.file ?? selectedFile;
 		const incHistory = override?.includeHistory ?? includeHistory;
@@ -476,14 +481,16 @@
 					dryRun,
 					includeHistory: incHistory,
 					preserveApiKey: keepKey,
-					skipMissingFiles
+					skipMissingFiles: reviewedMissingFiles !== null,
+					reviewedMissingFiles: reviewedMissingFiles ?? ''
 				});
 				await finishMigrationResult(normalizeRadarrReport(raw), 'upload', snap);
 			} else if (app === 'sonarr') {
 				const raw = await api.importSonarrBackup(file, {
 					dryRun,
 					preserveApiKey: keepKey,
-					skipMissingFiles
+					skipMissingFiles: reviewedMissingFiles !== null,
+					reviewedMissingFiles: reviewedMissingFiles ?? ''
 				});
 				await finishMigrationResult(normalizeSonarrReport(raw), 'upload', snap);
 			} else if (app === 'prowlarr') {
@@ -508,7 +515,7 @@
 		}
 	}
 
-	async function runLiveMigration(dryRun: boolean, override?: PreviewSnapshot, skipMissingFiles = false) {
+	async function runLiveMigration(dryRun: boolean, override?: PreviewSnapshot, reviewedMissingFiles: string | null = null) {
 		const app = override?.app ?? sourceApp;
 		const url = (override?.url ?? liveApiUrl).trim();
 		const apiKey = (override?.apiKey ?? liveApiSecret).trim();
@@ -535,7 +542,8 @@
 					apiKey,
 					dryRun,
 					includeHistory: incHistory,
-					skipMissingFiles
+					skipMissingFiles: reviewedMissingFiles !== null,
+					reviewedMissingFiles: reviewedMissingFiles ?? ''
 				});
 				await finishMigrationResult(normalizeRadarrReport(raw), 'live', snap);
 			} else if (app === 'sonarr') {
@@ -544,7 +552,8 @@
 					fromApiKey: apiKey,
 					dryRun,
 					preserveApiKey: keepKey,
-					skipMissingFiles
+					skipMissingFiles: reviewedMissingFiles !== null,
+					reviewedMissingFiles: reviewedMissingFiles ?? ''
 				});
 				await finishMigrationResult(normalizeSonarrReport(raw), 'live', snap);
 			} else if (app === 'prowlarr') {
@@ -576,10 +585,13 @@
 		if (!report?.dryRun || running || !previewSnapshot || !currentInputMatchesPreview(previewSnapshot)) {
 			return;
 		}
+		// The confirmation names the missing files this preview listed; the server
+		// refuses the import if a different set is missing by then.
+		const reviewed = confirmSkipMissing ? report.missingFilesFingerprint : null;
 		if (previewSnapshot.origin === 'upload') {
-			await runUploadMigration(false, previewSnapshot, confirmSkipMissing);
+			await runUploadMigration(false, previewSnapshot, reviewed);
 		} else {
-			await runLiveMigration(false, previewSnapshot, confirmSkipMissing);
+			await runLiveMigration(false, previewSnapshot, reviewed);
 		}
 	}
 

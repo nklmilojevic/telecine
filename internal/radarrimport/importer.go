@@ -179,7 +179,7 @@ func applyWithQueries(
 	}
 
 	// 10. MovieFiles (never touch media files on disk)
-	if err := applyMovieFiles(ctx, q, snap, movieIDMap, moviePathMap, opts.SkipMissingFiles, dryRun, &report); err != nil {
+	if err := applyMovieFiles(ctx, q, snap, movieIDMap, moviePathMap, opts.SkipMissingFiles, opts.ReviewedMissingFiles, dryRun, &report); err != nil {
 		return Report{}, err
 	}
 
@@ -1255,6 +1255,7 @@ func applyMovieFiles(
 	movieIDMap map[int64]int64,
 	moviePathMap map[int64]string,
 	skipMissing bool,
+	reviewed string,
 	dryRun bool,
 	report *Report,
 ) error {
@@ -1393,8 +1394,11 @@ func applyMovieFiles(
 		}
 		report.MovieFiles.Created++
 	}
-	if !dryRun && len(report.MissingFiles) > 0 && !skipMissing {
-		return migrationfiles.Unconfirmed(report.MissingFiles)
+	report.MissingFilesFingerprint = migrationfiles.Fingerprint(report.MissingFiles)
+	if !dryRun {
+		if err := migrationfiles.Confirmed(report.MissingFiles, skipMissing, reviewed); err != nil {
+			return err
+		}
 	}
 	return nil
 }

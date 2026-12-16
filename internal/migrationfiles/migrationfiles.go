@@ -6,17 +6,53 @@
 package migrationfiles
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // ErrUnconfirmed is returned by a migration that would skip missing files the
 // user has not confirmed skipping.
 var ErrUnconfirmed = errors.New("files listed in the backup are missing on disk")
+
+// ErrChangedSincePreview is returned by a migration whose missing files are
+// not the ones the user reviewed and confirmed skipping in the preview.
+var ErrChangedSincePreview = errors.New("the files missing on disk changed since the preview")
+
+// Fingerprint identifies a set of missing files by their paths, so a
+// confirmation can name the set the user reviewed. It is never empty: an
+// empty set has a fingerprint too.
+func Fingerprint(files []MissingFile) string {
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		paths = append(paths, f.Path)
+	}
+	slices.Sort(paths)
+	sum := sha256.Sum256([]byte(strings.Join(paths, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+// Confirmed reports whether a migration may skip files: none are missing, or
+// the user confirmed skipping them. reviewed, when set, is the Fingerprint of
+// the preview the user confirmed; the files missing now must be that set.
+// Without it, skip is a blanket confirmation (the CLI's --skip-missing-files).
+func Confirmed(files []MissingFile, skip bool, reviewed string) error {
+	switch {
+	case len(files) == 0:
+		return nil
+	case !skip:
+		return Unconfirmed(files)
+	case reviewed != "" && reviewed != Fingerprint(files):
+		return fmt.Errorf("%w: preview the migration again", ErrChangedSincePreview)
+	}
+	return nil
+}
 
 // MissingFile is a file the source catalog lists that is not on disk.
 type MissingFile struct {

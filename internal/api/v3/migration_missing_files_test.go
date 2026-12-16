@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -155,5 +156,111 @@ func TestOtherMigrationRoutesIgnoreSkipMissingFiles(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if strings.Contains(rec.Body.String(), "skipMissingFiles") {
 		t.Fatalf("prowlarr form request rejected the field: status %d, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// previewFingerprint runs a dry run and returns the missing files it lists
+// and their fingerprint.
+func previewFingerprint(t *testing.T, rec *httptest.ResponseRecorder) ([]migrationfiles.MissingFile, string) {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		MissingFiles []migrationfiles.MissingFile `json:"missingFiles"`
+		Fingerprint  string                       `json:"missingFilesFingerprint"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Fingerprint == "" {
+		t.Fatalf("preview response has no missingFilesFingerprint (err=%v): %s", err, rec.Body.String())
+	}
+	return resp.MissingFiles, resp.Fingerprint
+}
+
+// A confirmation covers the missing files the user reviewed. When the files
+// missing at apply time differ from the preview, the migration is a 409 that
+// writes nothing, and a fresh preview's confirmation applies.
+func TestMigrationRejectsMissingFilesThatChangedSincePreview(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sonarr: another file is missing at apply time", func(t *testing.T) {
+		srv, key := newMigrationTestServer(t)
+		root := filepath.Join(t.TempDir(), "tv")
+		series := filepath.Join(root, "Breaking Bad")
+		e01 := filepath.Join(series, "Season 01", "E01.mkv")
+		e02 := filepath.Join(series, "Season 01", "E02.mkv")
+		zipBytes := buildTestSonarrBackupZipWith(t, "sonarrkey00112233445566778899aabb",
+			"UPDATE RootFolders SET Path = '"+root+"'",
+			"UPDATE Series SET Path = '"+series+"', RootFolderPath = '"+root+"'",
+			missingEpisodeFileSQL[0],
+			`INSERT INTO EpisodeFiles (Id, SeriesId, SeasonNumber, RelativePath, Size, DateAdded, Quality, Language) VALUES (1, 1, 1, 'Season 01/E01.mkv', 1000, '2024-01-01 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', 1)`,
+			`INSERT INTO EpisodeFiles (Id, SeriesId, SeasonNumber, RelativePath, Size, DateAdded, Quality, Language) VALUES (2, 1, 1, 'Season 01/E02.mkv', 1000, '2024-01-01 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', 1)`,
+		)
+		post := func(fields map[string]string) *httptest.ResponseRecorder {
+			return doAppMultipartMigration(t, srv, "/api/v3/migration/sonarr", key, "file", "sonarr_backup.zip", zipBytes, fields)
+		}
+		writeTestFile(t, e01)
+
+		missing, reviewed := previewFingerprint(t, post(map[string]string{"dryRun": "true"}))
+		if len(missing) != 1 || missing[0].Path != e02 {
+			t.Fatalf("preview lists %+v, want only %s", missing, e02)
+		}
+		writeTestFile(t, e02)
+		if err := os.Remove(e01); err != nil {
+			t.Fatal(err)
+		}
+
+		changed := post(map[string]string{"dryRun": "false", "skipMissingFiles": "true", "reviewedMissingFiles": reviewed})
+		if changed.Code != http.StatusConflict || !strings.Contains(changed.Body.String(), "changed since the preview") {
+			t.Fatalf("apply after the missing set changed: status %d, body=%s, want 409", changed.Code, changed.Body.String())
+		}
+		if s, err := srv.store.ReadQueries().ListSeries(ctx); err != nil || len(s) != 0 {
+			t.Fatalf("rejected apply wrote %d series (err=%v), want none", len(s), err)
+		}
+
+		missing, reviewed = previewFingerprint(t, post(map[string]string{"dryRun": "true"}))
+		if len(missing) != 1 || missing[0].Path != e01 {
+			t.Fatalf("fresh preview lists %+v, want only %s", missing, e01)
+		}
+		if rec := post(map[string]string{"dryRun": "false", "skipMissingFiles": "true", "reviewedMissingFiles": reviewed}); rec.Code != http.StatusOK {
+			t.Fatalf("apply of the fresh preview: status %d, body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("radarr: a file went missing after a preview that listed none", func(t *testing.T) {
+		srv, key := newMigrationTestServer(t)
+		root := filepath.Join(t.TempDir(), "movies")
+		movie := filepath.Join(root, "Inception (2010)")
+		file := filepath.Join(movie, "Inception.mkv")
+		zipBytes := buildTestRadarrBackupZipWith(t, "feedface00112233445566778899aabb", append([]string{
+			"UPDATE RootFolders SET Path = '" + root + "'",
+			"UPDATE Movies SET Path = '" + movie + "'",
+		}, missingMovieFileSQL...)...)
+		writeTestFile(t, file)
+
+		missing, reviewed := previewFingerprint(t, doMultipartMigration(t, srv, key, "radarr_backup.zip", zipBytes, map[string]string{"dryRun": "true"}))
+		if len(missing) != 0 {
+			t.Fatalf("preview lists %+v, want none", missing)
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		changed := doMultipartMigration(t, srv, key, "radarr_backup.zip", zipBytes,
+			map[string]string{"dryRun": "false", "skipMissingFiles": "true", "reviewedMissingFiles": reviewed})
+		if changed.Code != http.StatusConflict {
+			t.Fatalf("apply after a file went missing: status %d, body=%s, want 409", changed.Code, changed.Body.String())
+		}
+		if m, err := srv.store.ReadQueries().ListMovies(ctx); err != nil || len(m) != 0 {
+			t.Fatalf("rejected apply wrote %d movies (err=%v), want none", len(m), err)
+		}
+	})
+}
+
+func writeTestFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("video"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

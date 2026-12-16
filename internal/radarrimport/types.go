@@ -31,6 +31,10 @@ type Options struct {
 	// SkipMissingFiles confirms skipping movie files the backup lists that
 	// are not on disk. Without it such a migration fails; its dry run lists them.
 	SkipMissingFiles bool
+	// ReviewedMissingFiles is the MissingFilesFingerprint of the preview the
+	// user confirmed. When set, the migration fails unless the files missing
+	// now are exactly those; when empty, SkipMissingFiles covers any.
+	ReviewedMissingFiles string
 }
 
 // EntityCounts summarizes import actions for a single entity type.
@@ -89,6 +93,8 @@ type Report struct {
 	// MissingFiles lists movie files the source lists that are not on disk;
 	// no row is written for them and the movie stays missing.
 	MissingFiles []migrationfiles.MissingFile `json:"missingFiles"`
+	// MissingFilesFingerprint identifies MissingFiles for ReviewedMissingFiles.
+	MissingFilesFingerprint string `json:"missingFilesFingerprint"`
 
 	// UnresolvedSecretProviders lists only fields that need re-entry at the destination.
 	UnresolvedSecretProviders []MaskedCredentialProvider `json:"unresolvedSecretProviders"`

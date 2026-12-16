@@ -36,8 +36,12 @@ type Options struct {
 	// SkipMissingFiles confirms skipping episode files the backup lists that
 	// are not on disk. Without it such a migration fails; its dry run lists them.
 	SkipMissingFiles bool
-	HTTPClient       *http.Client
-	Redactor         *config.Redactor
+	// ReviewedMissingFiles is the MissingFilesFingerprint of the preview the
+	// user confirmed. When set, the migration fails unless the files missing
+	// now are exactly those; when empty, SkipMissingFiles covers any.
+	ReviewedMissingFiles string
+	HTTPClient           *http.Client
+	Redactor             *config.Redactor
 }
 
 // EntityCounts summarizes import actions for a single entity type.
@@ -122,9 +126,11 @@ type Report struct {
 	Warnings           []string                   `json:"warnings,omitempty"`
 	// MissingFiles lists episode files the source lists that are not on
 	// disk; no row is written for them and their episodes stay missing.
-	MissingFiles    []migrationfiles.MissingFile `json:"missingFiles"`
-	APIKeyPreserved bool                         `json:"apiKeyPreserved"`
-	ExtractedAPIKey string                       `json:"-"`
+	MissingFiles []migrationfiles.MissingFile `json:"missingFiles"`
+	// MissingFilesFingerprint identifies MissingFiles for ReviewedMissingFiles.
+	MissingFilesFingerprint string `json:"missingFilesFingerprint"`
+	APIKeyPreserved         bool   `json:"apiKeyPreserved"`
+	ExtractedAPIKey         string `json:"-"`
 }
 
 // SeriesBlocklistItem represents a Sonarr blocklist entry before mapping into Telecine's series_blocklist table.

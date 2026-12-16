@@ -312,7 +312,7 @@ func applyWithQueries(
 	}
 
 	// 9. EpisodeFiles (never touch media files on disk)
-	efIDMap, skippedFileIDs, err := applyEpisodeFiles(ctx, q, &snap, seriesIDMap, seriesPathMap, seriesEmpty, opts.SkipMissingFiles, dryRun, &report)
+	efIDMap, skippedFileIDs, err := applyEpisodeFiles(ctx, q, &snap, seriesIDMap, seriesPathMap, seriesEmpty, opts.SkipMissingFiles, opts.ReviewedMissingFiles, dryRun, &report)
 	if err != nil {
 		return Report{}, err
 	}
@@ -1428,6 +1428,7 @@ func applyEpisodeFiles(
 	seriesPathMap map[int64]string,
 	seriesEmpty bool,
 	skipMissing bool,
+	reviewed string,
 	dryRun bool,
 	report *Report,
 ) (idMap map[int64]int64, skipped map[int64]struct{}, err error) {
@@ -1637,8 +1638,11 @@ func applyEpisodeFiles(
 		idMap[ef.ID] = assignedID
 		report.Counts.EpisodeFiles.Created++
 	}
-	if !dryRun && len(report.MissingFiles) > 0 && !skipMissing {
-		return nil, nil, migrationfiles.Unconfirmed(report.MissingFiles)
+	report.MissingFilesFingerprint = migrationfiles.Fingerprint(report.MissingFiles)
+	if !dryRun {
+		if err := migrationfiles.Confirmed(report.MissingFiles, skipMissing, reviewed); err != nil {
+			return nil, nil, err
+		}
 	}
 	return idMap, skipped, nil
 }
