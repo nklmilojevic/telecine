@@ -292,3 +292,57 @@ func TestStartupReportsALeftoverStageItCannotVerify(t *testing.T) {
 		t.Fatalf("problems = %+v; want the stage named", r.Problems)
 	}
 }
+
+// legacyReplacementBeforeBackup records a move-mode scheduler subtitle
+// replacement that staged the new subtitle and stopped before moving the
+// old one aside: the old subtitle is still at its path.
+func (e *legacyEnv) legacyReplacementBeforeBackup() (dest, backup, stage, source, key string) {
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	dest = e.write(season+"Severance - S01E01.de.srt", "alt")
+	backup = filepath.Join(e.dir, season+"Severance - S01E01.de.srt"+BackupFileSuffix)
+	stage = e.write(season+"Severance - S01E01.de.srt.telecine.sidecar-stage", "neu")
+	source = e.write("downloads/S/episode.de.srt", "neu")
+	replaced := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, backup, dest, *e.identity(dest))
+	replaced.KeepIdentity = e.identity(stage)
+	replaced.IsSidecar, replaced.SidecarStagePath, replaced.BoundVideo = true, stage, bound
+	moved := newPendingCleanupAction(pendingCleanupKindSource, "dl", 1, nil, source, dest, *e.identity(source))
+	moved.KeepIdentity = e.identity(stage)
+	moved.IsSidecar, moved.SidecarStagePath, moved.BoundVideo = true, stage, bound
+	key = seriesPendingCleanupKey(1)
+	e.save(key, replaced, moved)
+	return dest, backup, stage, source, key
+}
+
+// A replacement that stopped before it moved the old subtitle aside is
+// rolled back: the old subtitle stays, the download keeps the new one, and
+// the stage, a copy of the download's subtitle, goes.
+func TestStartupRollsBackALegacySubtitleReplacementThatNeverBegan(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, _, stage, source, key := e.legacyReplacementBeforeBackup()
+	e.finished(e.startup(""), key, []string{stage}, dest, source)
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "alt" {
+		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
+	}
+	if got, err := os.ReadFile(source); err != nil || string(got) != "neu" {
+		t.Fatalf("download subtitle = %q, %v", got, err)
+	}
+}
+
+// A replacement that moved the old subtitle aside and stopped before
+// staging the new one gets the old subtitle back.
+func TestStartupRestoresTheOldSubtitleOfALegacyReplacementThatStoppedAfterItsBackup(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, source, key := e.legacyReplacementBeforeBackup()
+	if err := os.Rename(dest, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(stage); err != nil {
+		t.Fatal(err)
+	}
+	e.finished(e.startup(""), key, []string{backup}, dest, source)
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "alt" {
+		t.Fatalf("subtitle = %q, %v; want the old one restored", got, err)
+	}
+}

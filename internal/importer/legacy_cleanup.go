@@ -347,7 +347,31 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 	proofs := make(videoProofs)
 	var ops []fsjournal.LegacyOp
 	var roots []string
+	rolledBack := make(map[[2]string]bool)
 	for _, a := range actions {
+		if p.replacementRolledBack(ctx, media, lib, a, proofs) {
+			rolledBack[[2]string{filepath.Clean(a.KeepPath), filepath.Clean(a.SidecarStagePath)}] = true
+		}
+	}
+	for _, a := range actions {
+		if a.SidecarStagePath != "" && rolledBack[[2]string{filepath.Clean(a.KeepPath), filepath.Clean(a.SidecarStagePath)}] {
+			if a.Kind != pendingCleanupKindReplaced {
+				// The paired source removal: the download keeps the new
+				// subtitle the replacement never installed.
+				continue
+			}
+			// The replacement stopped before it moved the old subtitle
+			// aside: the old one stays, and a staged copy of the new one
+			// goes only where the download proves a copy of its bytes.
+			stage, why := p.rolledBackStage(ctx, a, actions)
+			if why != "" {
+				return nil, nil, why
+			}
+			if stage != nil {
+				ops = append(ops, *stage)
+			}
+			continue
+		}
 		op := fsjournal.LegacyOp{Src: filepath.Clean(a.Path), Dst: filepath.Clean(a.KeepPath), SrcID: fsjournal.Identity(a.Identity), Kind: fsjournal.KindRetire}
 		if a.Kind == pendingCleanupKindSource {
 			op.Kind = fsjournal.KindRemoveSource
@@ -523,6 +547,11 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 			lib = &l
 		}
 		stage, dest := filepath.Clean(a.SidecarStagePath), filepath.Clean(a.KeepPath)
+		if restored, err := p.restoreRolledBackBackup(ctx, j, lock, media, *lib, a, proofs); err != nil {
+			return settled, fmt.Sprintf("restore the previous subtitle %q at %q: %v", a.Path, dest, err), nil
+		} else if restored {
+			continue
+		}
 		if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) ||
 			rootOf(lib.dirs, stage) == "" || rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" ||
 			!a.KeepIdentity.verifies(ctx, stage) || holdsDigest(ctx, a.Path, a.Identity.ContentHash) != "" ||
@@ -534,6 +563,64 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 		}
 	}
 	return settled, "", nil
+}
+
+// replacementRolledBack reports whether a is a subtitle replacement that
+// provably stopped before it changed anything: the subtitle's path still
+// holds the old subtitle, as recorded, beside the video the replacement was
+// recorded for.
+func (p legacyPlan) replacementRolledBack(ctx context.Context, media fsjournal.Media, lib legacyLibrary, a pendingCleanupAction, proofs videoProofs) bool {
+	if a.Kind != pendingCleanupKindReplaced || a.SidecarStagePath == "" || a.BoundVideo == nil || media.Type != fsjournal.MediaSeries ||
+		a.Identity.ContentHash == "" || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "" {
+		return false
+	}
+	dest := filepath.Clean(a.KeepPath)
+	if rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" || rootOf(lib.dirs, filepath.Clean(a.SidecarStagePath)) == "" {
+		return false
+	}
+	return a.Identity.verifies(ctx, dest) && p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) == nil
+}
+
+// rolledBackStage is the removal of the stage a rolled-back replacement a
+// left, when its paired source removal in actions names a download file
+// that still holds the same bytes, or nil when there is no stage. A stage
+// that may be the only copy of the new subtitle keeps the list.
+func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction, actions []pendingCleanupAction) (*fsjournal.LegacyOp, string) {
+	stage := filepath.Clean(a.SidecarStagePath)
+	if _, err := os.Lstat(stage); errors.Is(err, fs.ErrNotExist) {
+		return nil, ""
+	} else if err != nil {
+		return nil, fmt.Sprintf("inspect subtitle stage %q: %v", stage, err)
+	}
+	id, err := captureFileIdentity(ctx, stage)
+	if err != nil || id.ContentHash != a.KeepIdentity.ContentHash {
+		return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is not the recorded new subtitle; move it away if it is not needed", a.KeepPath, stage)
+	}
+	for _, src := range actions {
+		if src.Kind == pendingCleanupKindSource && filepath.Clean(src.KeepPath) == filepath.Clean(a.KeepPath) &&
+			filepath.Clean(src.SidecarStagePath) == stage && holdsDigest(ctx, src.Path, id.ContentHash) == "" {
+			return &fsjournal.LegacyOp{Kind: fsjournal.KindRemove, Src: stage, SrcID: fsjournal.Identity(id)}, ""
+		}
+	}
+	return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q may be the only copy of the new subtitle; move it beside its video or away", a.KeepPath, stage)
+}
+
+// restoreRolledBackBackup puts back the old subtitle of a replacement that
+// stopped after moving it aside and before staging the new one: nothing is
+// at the subtitle's path or the stage, and the backup holds the old
+// subtitle as recorded. The download still holds the new one.
+func (p legacyPlan) restoreRolledBackBackup(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, media fsjournal.Media, lib legacyLibrary, a pendingCleanupAction, proofs videoProofs) (bool, error) {
+	stage, dest, backup := filepath.Clean(a.SidecarStagePath), filepath.Clean(a.KeepPath), filepath.Clean(a.Path)
+	for _, path := range []string{dest, stage} {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+	}
+	if rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" || rootOf(lib.dirs, backup) == "" ||
+		!a.Identity.verifies(ctx, backup) || p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) != nil {
+		return false, nil
+	}
+	return true, publishStage(ctx, j, lock, backup, dest)
 }
 
 func publishStage(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, stage, dest string) (err error) {
