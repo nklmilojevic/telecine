@@ -1,14 +1,17 @@
 package importer
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 // A moved subtitle the old code removed, whose name a later download reused,
@@ -365,5 +368,40 @@ func TestAKeptSubtitleCleanupWithoutAStageStillBindsItsVideo(t *testing.T) {
 		if err != nil || got != want {
 			t.Fatalf("file %d bound = %v, %v; want %v", fileID, got, err, want)
 		}
+	}
+}
+
+// Restoring the previous subtitle from its backup does not release the
+// download while the new subtitle is still in it uninstalled, and neither
+// report promises it does.
+func TestRestoringALegacySubtitleBackupDoesNotReleaseItsDownload(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	source := e.write("downloads/S/episode.en.srt", "new english")
+	dest := filepath.Join(e.dir, season+"Severance - S01E01.en.srt")
+	backup := e.write(season+"Severance - S01E01.en.srt"+BackupFileSuffix, "old english")
+	payload, err := json.Marshal([]map[string]string{{"sourcePath": source, "destPath": dest, "moveSourceSha256": "abc"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.WriteQueries().UpsertMetadataCache(e.ctx, sqlc.UpsertMetadataCacheParams{
+		CacheKey: "tv:pending_sidecars:1:1:SEV", PayloadJson: string(payload), FetchedAt: time.Now().Format(time.RFC3339), ExpiresAt: "9999-12-31T23:59:59Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first := e.startup("")
+	if len(first.Problems) != 1 || !strings.Contains(first.Problems[0].Reason, "stays in its client until") || !strings.Contains(first.Problems[0].Reason, source) {
+		t.Fatalf("problems = %+v; want restoring and releasing told apart", first.Problems)
+	}
+	// The user restores the previous subtitle as told.
+	if err := os.Rename(backup, dest); err != nil {
+		t.Fatal(err)
+	}
+	second := e.startup("")
+	if len(second.Problems) != 1 || !strings.Contains(second.Problems[0].Reason, "stays in its client") {
+		t.Fatalf("problems = %+v; want the download still held for the new subtitle", second.Problems)
+	}
+	if pending, err := LegacySubtitleTransfersPending(e.ctx, e.st, 1, "SEV"); err != nil || !pending {
+		t.Fatalf("pending = %v, %v; the new subtitle is still uninstalled", pending, err)
 	}
 }
