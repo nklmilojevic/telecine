@@ -35,7 +35,10 @@
     },
     "error": "movie 1: unconverted pre-journal cleanup is pending: importer:pending_cleanup:movie:1; see the startup report",
     "events": [
-      "movieFile/sync"
+      {
+        "event": "movieFile/sync",
+        "resource": {}
+      }
     ],
     "files": [
       "movies/Zodiac (2007)/Zodiac.2007.1080p.WEB-DL.x264-GRP.mkv"

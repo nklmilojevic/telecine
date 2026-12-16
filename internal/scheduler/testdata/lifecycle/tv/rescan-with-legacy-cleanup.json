@@ -35,8 +35,14 @@
     },
     "error": "series 1: unconverted pre-journal cleanup is pending: importer:pending_cleanup:series:1; see the startup report",
     "events": [
-      "episodeFile/sync",
-      "seriesUpdated/sync"
+      {
+        "event": "episodeFile/sync",
+        "resource": {}
+      },
+      {
+        "event": "seriesUpdated/sync",
+        "resource": {}
+      }
     ],
     "files": [
       "tv/Yellowjackets/Season 1/Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP.mkv"

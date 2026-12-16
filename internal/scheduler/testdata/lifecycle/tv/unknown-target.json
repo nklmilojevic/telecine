@@ -8,7 +8,19 @@
       "removed": null
     },
     "events": [
-      "queueUpdated/sync"
+      {
+        "event": "queueUpdated/sync",
+        "resource": [
+          {
+            "id": "892F3734AFC0DCD7C53E6D7B5D026A26BA18FD8E",
+            "queueId": 936065052,
+            "seriesId": 0,
+            "state": "import_blocked",
+            "status": "warning",
+            "title": "Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": [
       "downloads/Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP/Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv"

@@ -4,13 +4,25 @@
     "catalog": [],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP"
       ],
       "marked": null,
       "removed": null
     },
     "events": [
-      "queue/updated"
+      {
+        "event": "queue/updated",
+        "resource": [
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 2001498887,
+            "state": "queued",
+            "status": "ok",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
@@ -143,14 +155,34 @@
     "catalog": [],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]",
-        "Dune.2021.1080p.BluRay.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP",
+        "Dune.2021.1080p.BluRay.x264-GRP [movies] magnet:?xt=urn:btih:73E2ED774891E8DDF867A4175A92071849A6DA16\u0026dn=Dune.2021.1080p.BluRay.x264-GRP"
       ],
       "marked": null,
       "removed": null
     },
     "events": [
-      "queue/updated"
+      {
+        "event": "queue/updated",
+        "resource": [
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 2001498887,
+            "state": "queued",
+            "status": "ok",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          },
+          {
+            "id": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+            "movieId": 1,
+            "queueId": 1996967806,
+            "state": "queued",
+            "status": "ok",
+            "title": "Dune.2021.1080p.BluRay.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
@@ -395,8 +427,8 @@
     ],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]",
-        "Dune.2021.1080p.BluRay.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP",
+        "Dune.2021.1080p.BluRay.x264-GRP [movies] magnet:?xt=urn:btih:73E2ED774891E8DDF867A4175A92071849A6DA16\u0026dn=Dune.2021.1080p.BluRay.x264-GRP"
       ],
       "marked": null,
       "removed": [
@@ -411,9 +443,26 @@
       ]
     },
     "events": [
-      "movieFile/created",
-      "movieFile/created",
-      "queue/sync"
+      {
+        "event": "movieFile/created",
+        "resource": {
+          "id": 1,
+          "movieId": 1,
+          "relativePath": "Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+        }
+      },
+      {
+        "event": "movieFile/created",
+        "resource": {
+          "id": 2,
+          "movieId": 1,
+          "relativePath": "Dune.2021.1080p.BluRay.x264-GRP.mkv"
+        }
+      },
+      {
+        "event": "queue/sync",
+        "resource": []
+      }
     ],
     "files": [
       "downloads/Dune.2021.1080p.BluRay.x264-GRP/Dune.2021.1080p.BluRay.x264-GRP.mkv",
@@ -670,8 +719,8 @@
     ],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]",
-        "Dune.2021.1080p.BluRay.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP",
+        "Dune.2021.1080p.BluRay.x264-GRP [movies] magnet:?xt=urn:btih:73E2ED774891E8DDF867A4175A92071849A6DA16\u0026dn=Dune.2021.1080p.BluRay.x264-GRP"
       ],
       "marked": null,
       "removed": [

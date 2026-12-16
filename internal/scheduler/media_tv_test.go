@@ -20,8 +20,8 @@ func TestAFailedTVDownloadNotifiesRecordsEachEpisodeAndSearchesForWhatWasGrabbed
 		episodes    int
 		search      string
 	}{
-		{"one episode", "Fallout.S01E01.1080p.WEB-DL.x264-GRP", 1, "t=tvsearch season=1 ep=1 tvdbid=424823"},
-		{"two episodes", "Fallout.S01E01E02.1080p.WEB-DL.x264-GRP", 2, "t=tvsearch season=1 tvdbid=424823"},
+		{"one episode", "Fallout.S01E01.1080p.WEB-DL.x264-GRP", 1, "t=tvsearch cat=5000,5030,5040 season=1 ep=1 tvdbid=424823"},
+		{"two episodes", "Fallout.S01E01E02.1080p.WEB-DL.x264-GRP", 2, "t=tvsearch cat=5000,5030,5040 season=1 tvdbid=424823"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newGoldenWorld(t, goldenTV)

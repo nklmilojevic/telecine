@@ -16,8 +16,27 @@
       "removed": null
     },
     "events": [
-      "movieFile/created",
-      "queue/sync"
+      {
+        "event": "movieFile/created",
+        "resource": {
+          "id": 1,
+          "movieId": 1,
+          "relativePath": "Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+        }
+      },
+      {
+        "event": "queue/sync",
+        "resource": [
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 2001498887,
+            "state": "imported",
+            "status": "ok",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": [
       "downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",

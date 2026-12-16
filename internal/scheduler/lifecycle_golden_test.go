@@ -212,7 +212,7 @@ func newGoldenIndexer(t *testing.T) *goldenIndexer {
 	ix.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		var parts []string
-		for _, k := range []string{"t", "q", "season", "ep", "tvdbid", "imdbid", "tmdbid"} {
+		for _, k := range []string{"t", "q", "cat", "season", "ep", "tvdbid", "imdbid", "tmdbid"} {
 			if v := q.Get(k); v != "" {
 				parts = append(parts, k+"="+v)
 			}
@@ -437,10 +437,12 @@ func (w *goldenWorld) snapshot(rec map[string]any) {
 	rec["files"] = w.files()
 }
 
+// addedTitles are the client's add requests: title, category and the
+// magnet or URL sent, without which the client adds nothing.
 func addedTitles(reqs []download.AddRequest) []string {
 	out := make([]string, 0, len(reqs))
 	for _, r := range reqs {
-		out = append(out, r.Title+" ["+r.Category+"]")
+		out = append(out, r.Title+" ["+r.Category+"] "+r.DownloadURL)
 	}
 	return out
 }
@@ -485,12 +487,61 @@ func (w *goldenWorld) rows(query string) []map[string]any {
 	return out
 }
 
-func (w *goldenWorld) takeEvents() []string {
-	var out []string
+// goldenEvent is a live event as subscribers receive it: its type, action
+// and the stable fields of its resource.
+type goldenEvent struct {
+	Event    string `json:"event"`
+	Resource any    `json:"resource,omitempty"`
+}
+
+// goldenResourceFields are the fields of an event's resource the trace
+// keeps: what names the queue entries or the file, not what the seed or
+// the clock varies.
+var goldenResourceFields = []string{"queueId", "id", "title", "state", "status", "movieId", "seriesId", "episodeIds", "relativePath"}
+
+// goldenResource keeps the stable fields of a resource, or of each entry of
+// a list resource.
+func goldenResource(v any) any {
+	switch r := v.(type) {
+	case []any:
+		out := make([]any, 0, len(r))
+		for _, e := range r {
+			out = append(out, goldenResource(e))
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any)
+		for _, k := range goldenResourceFields {
+			if f, ok := r[k]; ok {
+				out[k] = f
+			}
+		}
+		if ef, ok := r["episodeFile"].(map[string]any); ok {
+			out["episodeFile"] = goldenResource(ef)
+		}
+		return out
+	}
+	return v
+}
+
+func (w *goldenWorld) takeEvents() []goldenEvent {
+	var out []goldenEvent
 	for {
 		select {
 		case ev := <-w.events:
-			out = append(out, string(ev.Type)+"/"+string(ev.Action))
+			ge := goldenEvent{Event: string(ev.Type) + "/" + string(ev.Action)}
+			if ev.Resource != nil {
+				raw, err := json.Marshal(ev.Resource)
+				if err != nil {
+					w.t.Fatal(err)
+				}
+				var v any
+				if err := json.Unmarshal(raw, &v); err != nil {
+					w.t.Fatal(err)
+				}
+				ge.Resource = goldenResource(v)
+			}
+			out = append(out, ge)
 		default:
 			return out
 		}
