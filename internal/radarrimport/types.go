@@ -28,7 +28,7 @@ type Options struct {
 	IncludeHistory bool
 	PreserveAPIKey bool
 	DryRun         bool
-	// SkipMissingFiles confirms skipping movie files the backup lists that
+	// SkipMissingFiles confirms skipping movie files the source catalog lists that
 	// are not on disk. Without it such a migration fails; its dry run lists them.
 	SkipMissingFiles bool
 	// ReviewedMissingFiles is the MissingFilesFingerprint of the preview the

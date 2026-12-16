@@ -19,7 +19,7 @@ import (
 
 // ErrUnconfirmed is returned by a migration that would skip missing files the
 // user has not confirmed skipping.
-var ErrUnconfirmed = errors.New("files listed in the backup are missing on disk")
+var ErrUnconfirmed = errors.New("files listed in the source catalog are missing on disk")
 
 // ErrChangedSincePreview is returned by a migration whose missing files are
 // not the ones the user reviewed and confirmed skipping in the preview.
@@ -72,7 +72,7 @@ func Unconfirmed(files []MissingFile) error {
 // at a path mapping that differs.
 func Cause(path string, roots []string) string {
 	if path == "" {
-		return "the backup records no path for this file"
+		return "the source catalog records no path for this file"
 	}
 	// Lstat, as the catalog invariant does: a symlink is not a library file
 	// even when it points at one.
