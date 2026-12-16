@@ -15,8 +15,16 @@ INSERT INTO download_jobs (
 )
 SELECT
     CAST(json_extract(payload_json, '$.clientId') AS INTEGER),
-    upper(trim(json_extract(payload_json, '$.downloadId'))),
-    trim(json_extract(payload_json, '$.downloadId')),
+    upper(trim(json_extract(payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13))),
+    coalesce(
+        (SELECT trim(h.download_id, ' ' || char(9) || char(10) || char(13)) FROM history h
+         WHERE h.event_type = 'imported' AND h.movie_id = CAST(json_extract(payload_json, '$.movieId') AS INTEGER)
+           AND upper(trim(h.download_id, ' ' || char(9) || char(10) || char(13))) = upper(trim(json_extract(payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+         ORDER BY rtrim(h.date, 'Z') DESC, h.id DESC LIMIT 1),
+        -- The old marker writer upper-cased the ID: that is not the
+        -- client's spelling, which stays unknown until a listing gives it.
+        CASE WHEN trim(json_extract(payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)) = upper(trim(json_extract(payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+            THEN '' ELSE trim(json_extract(payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)) END),
     '', 'grab', 'movie',
     CAST(json_extract(payload_json, '$.movieId') AS INTEGER),
     'imported',
@@ -29,7 +37,7 @@ WHERE cache_key LIKE 'movie:download_import_complete:%'
   AND json_valid(payload_json)
   AND CAST(json_extract(payload_json, '$.clientId') AS INTEGER) > 0
   AND CAST(json_extract(payload_json, '$.movieId') AS INTEGER) > 0
-  AND trim(coalesce(json_extract(payload_json, '$.downloadId'), '')) <> '';
+  AND trim(coalesce(json_extract(payload_json, '$.downloadId'), ''), ' ' || char(9) || char(10) || char(13)) <> '';
 
 -- A movie import that committed but whose completion was never recorded:
 -- the next poll finishes it, and the job still never removes the download.
@@ -39,8 +47,16 @@ INSERT INTO download_jobs (
 )
 SELECT
     CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER),
-    upper(trim(json_extract(m.payload_json, '$.downloadId'))),
-    trim(json_extract(m.payload_json, '$.downloadId')),
+    upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13))),
+    coalesce(
+        (SELECT trim(h.download_id, ' ' || char(9) || char(10) || char(13)) FROM history h
+         WHERE h.event_type = 'imported' AND h.movie_id = CAST(json_extract(m.payload_json, '$.movieId') AS INTEGER)
+           AND upper(trim(h.download_id, ' ' || char(9) || char(10) || char(13))) = upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+         ORDER BY rtrim(h.date, 'Z') DESC, h.id DESC LIMIT 1),
+        -- The old marker writer upper-cased the ID: that is not the
+        -- client's spelling, which stays unknown until a listing gives it.
+        CASE WHEN trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)) = upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+            THEN '' ELSE trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)) END),
     '', 'grab', 'movie',
     CAST(json_extract(m.payload_json, '$.movieId') AS INTEGER),
     'import_blocked',
@@ -52,11 +68,16 @@ WHERE m.cache_key LIKE 'movie:download_import_pending:%'
   AND json_valid(m.payload_json)
   AND CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER) > 0
   AND CAST(json_extract(m.payload_json, '$.movieId') AS INTEGER) > 0
-  AND trim(coalesce(json_extract(m.payload_json, '$.downloadId'), '')) <> ''
+  AND trim(coalesce(json_extract(m.payload_json, '$.downloadId'), ''), ' ' || char(9) || char(10) || char(13)) <> ''
+  -- A completion of the same download settles a pending marker, unless
+  -- the marker was written after it: completing cleared pending, so such a
+  -- marker is a later import, of a reused ID, that did not finish.
   AND NOT EXISTS (
-      SELECT 1 FROM download_jobs j
-      WHERE j.client_id = CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER)
-        AND j.download_id = upper(trim(json_extract(m.payload_json, '$.downloadId'))));
+      SELECT 1 FROM metadata_cache c
+      WHERE c.cache_key LIKE 'movie:download_import_complete:%' AND json_valid(c.payload_json)
+        AND CAST(json_extract(c.payload_json, '$.clientId') AS INTEGER) = CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER)
+        AND upper(trim(json_extract(c.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13))) = upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+        AND NOT (rtrim(coalesce(json_extract(m.payload_json, '$.completedAt'), ''), 'Z') > rtrim(coalesce(json_extract(c.payload_json, '$.completedAt'), ''), 'Z')));
 
 -- A movie import only history knows of: the newest per client download.
 -- The client is the one the row names by ID, else by name; a row naming
@@ -69,10 +90,10 @@ SELECT client_id, norm_id, raw_id, '', 'grab', 'movie', movie_id, source_title, 
     '[{"title":"Imported before the upgrade","messages":["Telecine cannot tell this download from a later one with the same ID, so it never removes it from the client. Remove it there once it is no longer needed."]}]',
     date, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), date
 FROM (
-    SELECT h.*, ROW_NUMBER() OVER (PARTITION BY client_id, norm_id ORDER BY h.date DESC, h.id DESC) AS newest
+    SELECT h.*, ROW_NUMBER() OVER (PARTITION BY client_id, norm_id ORDER BY rtrim(h.date, 'Z') DESC, h.id DESC) AS newest
     FROM (
         SELECT h.id, h.movie_id, h.source_title, h.date,
-            upper(trim(h.download_id)) AS norm_id, trim(h.download_id) AS raw_id,
+            upper(trim(h.download_id, ' ' || char(9) || char(10) || char(13))) AS norm_id, trim(h.download_id, ' ' || char(9) || char(10) || char(13)) AS raw_id,
             CASE
                 WHEN json_valid(h.data_json) AND CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER) > 0
                     THEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER)
@@ -81,7 +102,7 @@ FROM (
             END AS client_id
         FROM history h
         WHERE h.event_type = 'imported' AND h.movie_id IS NOT NULL AND h.series_id IS NULL
-          AND trim(h.download_id) <> ''
+          AND trim(h.download_id, ' ' || char(9) || char(10) || char(13)) <> ''
     ) h
     WHERE h.client_id > 0
 ) imports
@@ -95,4 +116,4 @@ WHERE (cache_key LIKE 'movie:download_import_complete:%' OR cache_key LIKE 'movi
   AND json_valid(payload_json)
   AND CAST(json_extract(payload_json, '$.clientId') AS INTEGER) > 0
   AND CAST(json_extract(payload_json, '$.movieId') AS INTEGER) > 0
-  AND trim(coalesce(json_extract(payload_json, '$.downloadId'), '')) <> '';
+  AND trim(coalesce(json_extract(payload_json, '$.downloadId'), ''), ' ' || char(9) || char(10) || char(13)) <> '';
