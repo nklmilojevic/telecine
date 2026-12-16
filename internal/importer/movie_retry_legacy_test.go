@@ -1,6 +1,7 @@
 package importer_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -316,5 +317,50 @@ func TestAMovieMoveTakesAFeatureWithABackupNamedLinkToIt(t *testing.T) {
 				t.Fatalf("library file: %v", err)
 			}
 		})
+	}
+}
+
+// A rescan that settles a move's pending source removal after the library
+// copy vanished keeps the source, and a retry then imports it again.
+func TestARescanBeforeTheMoveRetryKeepsTheSourceWhoseLibraryCopyVanished(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	srcFile := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-RO.mkv")
+	generateTestVideo(t, srcFile, 2, env.now.Add(-time.Minute))
+	want := readFile(t, srcFile)
+	unlinkErr := errors.New("injected movie source unlink failure")
+	req := importer.ImportRequest{
+		Title: "Arrival.2016.1080p.WEB-DL.x264-RO", SourcePath: srcFile, MovieID: env.movie.ID,
+		Protocol: domain.ProtocolUsenet, CanMoveFiles: true, TransferMode: importer.TransferModeMove,
+	}
+	res, err := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), func(op, from, _ string) error {
+			if op == "remove" && filepath.Base(from) == filepath.Base(srcFile) {
+				return unlinkErr
+			}
+			return nil
+		})
+	}).ImportDownload(ctx, req)
+	if !errors.Is(err, unlinkErr) {
+		t.Fatalf("import = %v, want the injected unlink failure", err)
+	}
+	if err := os.Remove(res.DestinationPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := newTestImporter(env).RescanMovie(ctx, env.movie.ID); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	if got, err := os.ReadFile(srcFile); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("the source after the rescan = %d bytes, %v; want the download's bytes kept", len(got), err)
+	}
+
+	retry, err := newTestImporter(env).ImportDownload(ctx, req)
+	if err != nil || retry.AlreadyImported {
+		t.Fatalf("retry = %+v, %v; want a fresh import", retry, err)
+	}
+	if !bytes.Equal(readFile(t, retry.DestinationPath), want) {
+		t.Fatal("the download's bytes did not survive into the library")
 	}
 }
