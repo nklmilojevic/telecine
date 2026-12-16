@@ -203,9 +203,18 @@ func (s *Service) proveMovieImport(ctx context.Context, job sqlc.DownloadJob) er
 	return errors.New("the movie has no imported file on disk")
 }
 
-// failed tells of a movie job that just failed in this poll: nothing more
-// is done for a movie.
-func (a *movieAdapter) failed(context.Context, domain.DownloadClientConfig, sqlc.DownloadJob, download.DownloadItem, string, time.Time) {
+// failed tells of a movie job that just failed in this poll: a download
+// of a known movie needs the user, as a series' does.
+func (a *movieAdapter) failed(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time) {
+	movie, ok := a.movieByID[job.MovieID.Int64]
+	if !ok {
+		return
+	}
+	a.s.dispatchNotification(ctx, notify.Event{
+		Type: notify.EventManualInteractionRequired, InstanceName: a.s.instanceName, ApplicationURL: a.s.applicationURL,
+		Movie: &movie, DownloadClient: cfg.Name, DownloadID: item.DownloadID,
+		HealthMessage: failMsg, HealthLevel: "error", Timestamp: now,
+	})
 }
 
 // redownload searches again for a job's movie.

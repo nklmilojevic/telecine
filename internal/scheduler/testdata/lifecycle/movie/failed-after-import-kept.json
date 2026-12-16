@@ -552,7 +552,16 @@
         ]
       }
     ],
-    "notifications": null,
+    "notifications": [
+      {
+        "client": "qbit",
+        "downloadId": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "health": "error",
+        "message": "tracker error",
+        "movie": "Dune",
+        "type": "manual_interaction_required"
+      }
+    ],
     "queue": [
       {
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
