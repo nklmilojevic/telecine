@@ -22,7 +22,9 @@ import (
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 )
 
-// ErrCrashed is returned by every call at and after the crash step.
+// ErrCrashed is returned by every simulated filesystem call at and after
+// the crash step, until Crash. Fixture helpers such as ReadFile, WriteFile
+// and Tree bypass it.
 var ErrCrashed = errors.New("faultfs: crashed")
 
 type node struct {
@@ -41,17 +43,24 @@ type node struct {
 	durablePerm fs.FileMode
 }
 
-// change records the previous target of one directory entry.
+// change records the previous target of one directory entry and the one
+// the call put there.
 type change struct {
 	dir  *node
 	name string
 	prev *node
+	next *node
+	// unlinked is set when prev left the namespace: removed or replaced,
+	// not moved by a rename.
+	unlinked bool
 }
 
 // record is one namespace call. A rename touches two directories; syncing
 // either makes the whole rename durable, as a journaling filesystem does.
 type record struct {
 	changes []change
+	// rename is set for a rename; its second change is the destination.
+	rename bool
 }
 
 // changed lists the directories whose entries a record changed; only a sync
@@ -65,15 +74,26 @@ func (r *record) changed() []*node {
 }
 
 // unlinkedDirs lists directories a record unlinked. Once such a record is
-// durable, so must be whatever emptied those directories.
+// durable, so must be whatever emptied those directories. A directory a
+// rename moved is still linked, and what it holds keeps its own syncs.
 func (r *record) unlinkedDirs() []*node {
 	var out []*node
 	for _, c := range r.changes {
-		if c.prev != nil && c.prev.dir {
+		if c.unlinked && c.prev != nil && c.prev.dir {
 			out = append(out, c.prev)
 		}
 	}
 	return out
+}
+
+// links reports whether the record put any of nodes into a directory.
+func (r *record) links(nodes map[*node]bool) bool {
+	for _, c := range r.changes {
+		if c.next != nil && nodes[c.next] {
+			return true
+		}
+	}
+	return false
 }
 
 // FS is the faulting in-memory filesystem. The zero value is not usable;
@@ -116,6 +136,11 @@ func New(mounts ...string) *FS {
 func (f *FS) newNode(dir bool, perm fs.FileMode, path string, parent *node) *node {
 	f.nextIno++
 	dev := f.mountAt(path)
+	if dev >= 0 && f.mounted(dev) {
+		// The mount is already established, wherever its ancestors moved
+		// it: a new directory at its old path is not mounted.
+		dev = -1
+	}
 	if dev < 0 {
 		dev = 0
 		if parent != nil {
@@ -135,6 +160,27 @@ func (f *FS) newNode(dir bool, perm fs.FileMode, path string, parent *node) *nod
 func (f *FS) tick() time.Time {
 	f.ticks++
 	return time.Unix(1_700_000_000, f.ticks)
+}
+
+// mounted reports whether a directory linked in the tree is the root of
+// device dev: a mount established once stays that one directory.
+func (f *FS) mounted(dev int) bool {
+	if f.root == nil {
+		return false
+	}
+	if f.root.dev == dev {
+		return true
+	}
+	var walk func(n *node) bool
+	walk = func(n *node) bool {
+		for _, c := range n.entries {
+			if c.dir && (c.dev == dev && n.dev != dev || walk(c)) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(f.root)
 }
 
 // mountAt returns the device of the mount configured exactly at path, or -1.
@@ -182,7 +228,7 @@ func (f *FS) Clone() *FS {
 }
 
 // FailAt makes the n-th step from now crash; 0 disables. A crashed FS fails
-// every call until Crash.
+// every simulated filesystem call until Crash; fixture helpers still work.
 func (f *FS) FailAt(n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -246,6 +292,24 @@ func (f *FS) Crash() {
 		}
 	}
 	f.pending = nil
+	// Only files still linked survive a restart; pre-restart handles die
+	// with it, so nothing else can reach the rest.
+	seen := make(map[*node]bool)
+	f.files = f.files[:0]
+	var keep func(d *node)
+	keep = func(d *node) {
+		for _, c := range d.entries {
+			switch {
+			case c.dir:
+				keep(c)
+			case !seen[c]:
+				seen[c] = true
+				f.files = append(f.files, c)
+			}
+		}
+	}
+	keep(f.root)
+	clear(f.files[len(f.files):cap(f.files)])
 	for _, n := range f.files {
 		n.data = slices.Clone(n.durableData)
 		n.mtime = n.durableMtime
@@ -285,6 +349,9 @@ func (f *FS) checkDirsLinkedOnce() {
 }
 
 func (f *FS) commit(changes ...change) {
+	for i := range changes {
+		changes[i].next = changes[i].dir.entries[changes[i].name]
+	}
 	f.pending = append(f.pending, &record{changes: changes})
 }
 
@@ -359,24 +426,43 @@ func (f *FS) lookup(op, path string) (entry, error) {
 	if !filepath.IsAbs(path) {
 		return entry{}, pathErr(op, path, syscall.EINVAL)
 	}
-	path = filepath.Clean(path)
-	parts := split(path)
-	if len(parts) == 0 {
-		return entry{path: "/", name: "/", n: f.root}, nil
+	clean := filepath.Clean(path)
+	// Components are resolved as the kernel does, before ".." is applied:
+	// a ".." after a file fails rather than cancelling it.
+	var parts []string
+	for _, p := range strings.Split(path, "/") {
+		if p != "" {
+			parts = append(parts, p)
+		}
 	}
-	dir := f.root
-	for _, p := range parts[:len(parts)-1] {
+	stack, names := []*node{f.root}, []string{"/"}
+	for i, p := range parts {
+		dir := stack[len(stack)-1]
+		switch p {
+		case ".":
+			continue
+		case "..":
+			if len(stack) > 1 {
+				stack, names = stack[:len(stack)-1], names[:len(names)-1]
+			}
+			continue
+		}
 		next, ok := dir.entries[p]
+		if i == len(parts)-1 {
+			return entry{parent: dir, path: clean, name: p, n: next}, nil
+		}
 		if !ok {
-			return entry{}, pathErr(op, path, syscall.ENOENT)
+			return entry{}, pathErr(op, clean, syscall.ENOENT)
 		}
 		if !next.dir {
-			return entry{}, pathErr(op, path, syscall.ENOTDIR)
+			return entry{}, pathErr(op, clean, syscall.ENOTDIR)
 		}
-		dir = next
+		stack, names = append(stack, next), append(names, p)
 	}
-	name := parts[len(parts)-1]
-	return entry{parent: dir, path: path, name: name, n: dir.entries[name]}, nil
+	if len(stack) == 1 {
+		return entry{path: "/", name: "/", n: f.root}, nil
+	}
+	return entry{parent: stack[len(stack)-2], path: clean, name: names[len(names)-1], n: stack[len(stack)-1]}, nil
 }
 
 func (e entry) must(op string) error {
@@ -419,7 +505,6 @@ func (f *FS) createExcl(e entry, perm fs.FileMode) (fsjournal.File, error) {
 		return nil, pathErr("open", e.path, syscall.EEXIST)
 	}
 	n := f.newNode(false, perm, e.path, e.parent)
-	n.durableMtime = time.Time{}
 	e.parent.entries[e.name] = n
 	f.commit(change{dir: e.parent, name: e.name})
 	return &file{fs: f, n: n, gen: f.gen, name: e.name, read: true, write: true}, nil
@@ -505,7 +590,8 @@ func (f *FS) rename(from, to entry, noReplace bool) error {
 	}
 	delete(from.parent.entries, from.name)
 	to.parent.entries[to.name] = from.n
-	f.commit(change{dir: from.parent, name: from.name, prev: from.n}, change{dir: to.parent, name: to.name, prev: to.n})
+	f.commit(change{dir: from.parent, name: from.name, prev: from.n}, change{dir: to.parent, name: to.name, prev: to.n, unlinked: to.n != nil})
+	f.pending[len(f.pending)-1].rename = true
 	return nil
 }
 
@@ -513,14 +599,15 @@ func (f *FS) remove(e entry) error {
 	if err := e.must("remove"); err != nil {
 		return err
 	}
-	if e.parent == nil {
+	if e.parent == nil || e.n.dir && e.n.dev != e.parent.dev {
+		// The root, or the root of a mount.
 		return pathErr("remove", e.path, syscall.EBUSY)
 	}
 	if e.n.dir && len(e.n.entries) > 0 {
 		return pathErr("remove", e.path, syscall.ENOTEMPTY)
 	}
 	delete(e.parent.entries, e.name)
-	f.commit(change{dir: e.parent, name: e.name, prev: e.n})
+	f.commit(change{dir: e.parent, name: e.name, prev: e.n, unlinked: true})
 	return nil
 }
 
@@ -537,19 +624,42 @@ func readDir(n *node) []fs.DirEntry {
 // touches, as a journaling filesystem commits in order.
 func (f *FS) syncDir(n *node) {
 	n.durablePerm = n.perm
-	dirs := map[*node]bool{n: true}
+	f.persist(map[*node]bool{n: true}, nil, n)
+}
+
+// persist makes durable every pending record that changed one of dirs, and
+// what such a record depends on: every earlier record that changed a
+// directory it changes, whatever emptied a directory it unlinked, and for
+// a rename, what linked its destination directory and that directory's
+// ancestors, so the moved entry stays reachable. Records in also are
+// durable whatever they changed. synced is the directory a sync named: it
+// does not vouch for its own entry in its parent.
+func (f *FS) persist(dirs map[*node]bool, also map[*record]bool, synced *node) {
 	durable := make(map[*record]bool)
+	linked := make(map[*node]bool)
 	for i := len(f.pending) - 1; i >= 0; i-- {
 		r := f.pending[i]
+		if also[r] || r.links(linked) {
+			durable[r] = true
+		}
 		for _, d := range r.changed() {
 			if dirs[d] {
 				durable[r] = true
 				break
 			}
 		}
-		if durable[r] {
-			for _, d := range append(r.changed(), r.unlinkedDirs()...) {
-				dirs[d] = true
+		if !durable[r] {
+			continue
+		}
+		for _, d := range append(r.changed(), r.unlinkedDirs()...) {
+			dirs[d] = true
+		}
+		if r.links(linked) || r.rename {
+			for _, c := range r.changes {
+				if r.rename && c.dir != r.changes[len(r.changes)-1].dir || c.dir == synced {
+					continue
+				}
+				linked[c.dir] = true
 			}
 		}
 	}
@@ -661,6 +771,9 @@ func (f *FS) renamePath(oldpath, newpath string, noReplace bool) error {
 	}
 	from, err := f.lookup("rename", oldpath)
 	if err != nil {
+		return err
+	}
+	if err := from.must("rename"); err != nil {
 		return err
 	}
 	to, err := f.lookup("rename", newpath)
@@ -984,17 +1097,17 @@ func (d *dir) ChmodDir(name string, mode fs.FileMode) error {
 	if err := d.fs.step(); err != nil {
 		return err
 	}
-	if err := d.usable("chmod"); err != nil {
+	e, err := d.child("chmod", name)
+	if err != nil {
 		return err
 	}
-	n, ok := d.n.entries[name]
-	if !ok {
-		return pathErr("chmod", filepath.Join(d.path, name), syscall.ENOENT)
+	if err := e.must("chmod"); err != nil {
+		return err
 	}
-	if !n.dir {
-		return pathErr("chmod", filepath.Join(d.path, name), syscall.ENOTDIR)
+	if !e.n.dir {
+		return pathErr("chmod", e.path, syscall.ENOTDIR)
 	}
-	n.perm = mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	e.n.perm = mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
 	return nil
 }
 
@@ -1109,6 +1222,9 @@ func (h *file) ReadAt(p []byte, off int64) (int, error) {
 	if !h.read {
 		return 0, pathErr("read", h.name, syscall.EBADF)
 	}
+	if off < 0 {
+		return 0, pathErr("readat", h.name, syscall.EINVAL)
+	}
 	if off >= int64(len(h.n.data)) {
 		return 0, io.EOF
 	}
@@ -1122,14 +1238,18 @@ func (h *file) ReadAt(p []byte, off int64) (int, error) {
 func (h *file) Write(p []byte) (int, error) {
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()
-	if err := h.fs.step(); err != nil {
-		return 0, err
-	}
+	// A handle that cannot write changes nothing, so it spends no step.
 	if err := h.usable("write"); err != nil {
 		return 0, err
 	}
 	if !h.write {
 		return 0, pathErr("write", h.name, syscall.EBADF)
+	}
+	if err := h.fs.step(); err != nil {
+		return 0, err
+	}
+	if len(p) == 0 {
+		return 0, nil
 	}
 	h.n.data = append(h.n.data, p...)
 	h.n.mtime = h.fs.tick()
@@ -1148,10 +1268,10 @@ func (h *file) Stat() (fs.FileInfo, error) {
 func (h *file) Sync() error {
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()
-	if err := h.fs.step(); err != nil {
+	if err := h.usable("sync"); err != nil {
 		return err
 	}
-	if err := h.usable("sync"); err != nil {
+	if err := h.fs.step(); err != nil {
 		return err
 	}
 	h.n.durableData = slices.Clone(h.n.data)
@@ -1173,8 +1293,8 @@ func (h *file) Chmod(mode fs.FileMode) error {
 	return nil
 }
 
-// SetModTime changes the modification time; like data, it is durable once
-// the file is synced.
+// SetModTime changes the modification time to the nanosecond, as Linux
+// does; like data, it is durable once the file is synced.
 func (h *file) SetModTime(mtime time.Time) error {
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()
@@ -1184,7 +1304,7 @@ func (h *file) SetModTime(mtime time.Time) error {
 	if err := h.usable("futimes"); err != nil {
 		return err
 	}
-	h.n.mtime = mtime.Truncate(time.Microsecond)
+	h.n.mtime = mtime
 	return nil
 }
 
@@ -1205,16 +1325,38 @@ var _ io.ReadWriter = (*file)(nil)
 func (f *FS) WriteFile(path string, data []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !filepath.IsAbs(path) || filepath.Clean(path) == "/" {
+		panic(fmt.Sprintf("faultfs: fixture path %q is not an absolute file path", path))
+	}
 	path = filepath.Clean(path)
 	dir := f.root
 	parts := split(path)
+	// Ancestors a pending call linked must survive a crash too, or the
+	// fixture would become unreachable.
+	ancestors := make(map[*node]bool)
 	for i, p := range parts[:len(parts)-1] {
 		next, ok := dir.entries[p]
 		if !ok {
 			next = f.newNode(true, 0o755, "/"+strings.Join(parts[:i+1], "/"), dir)
 			dir.entries[p] = next
 		}
+		if !next.dir {
+			panic(fmt.Sprintf("faultfs: fixture path %q: %q is not a directory", path, "/"+strings.Join(parts[:i+1], "/")))
+		}
+		ancestors[next] = true
 		dir = next
+	}
+	if existing := dir.entries[parts[len(parts)-1]]; existing != nil && existing.dir {
+		panic(fmt.Sprintf("faultfs: fixture path %q is a directory", path))
+	}
+	also := make(map[*record]bool)
+	for _, r := range f.pending {
+		if r.links(ancestors) {
+			also[r] = true
+		}
+	}
+	if len(also) > 0 {
+		f.persist(map[*node]bool{}, also, nil)
 	}
 	n := f.newNode(false, 0o644, path, dir)
 	n.data = slices.Clone(data)
@@ -1227,7 +1369,28 @@ func (f *FS) WriteFile(path string, data []byte) {
 	}
 }
 
-// ReadFile returns the contents of path.
+// FileCount returns how many file inodes the filesystem keeps data for.
+func (f *FS) FileCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.files)
+}
+
+// SetModTime sets the modification time of the file at path, durably. It
+// is setup, not a step.
+func (f *FS) SetModTime(path string, mtime time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, err := f.existing("futimes", path)
+	if err != nil || e.n.dir {
+		panic(fmt.Sprintf("faultfs: fixture path %q is not a file: %v", path, err))
+	}
+	e.n.mtime, e.n.durableMtime = mtime, mtime
+}
+
+// ReadFile inspects the current in-memory contents of path, even while the
+// filesystem is crashed: it is a diagnostic helper, not a simulated read.
+// Call Crash first to inspect what survived.
 func (f *FS) ReadFile(path string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
