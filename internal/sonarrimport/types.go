@@ -15,6 +15,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/store"
 )
 
@@ -32,8 +33,15 @@ type Options struct {
 	TargetStore      *store.Store
 	PreserveAPIKey   bool
 	DryRun           bool
-	HTTPClient       *http.Client
-	Redactor         *config.Redactor
+	// SkipMissingFiles confirms skipping episode files the source catalog lists that
+	// are not on disk. Without it such a migration fails; its dry run lists them.
+	SkipMissingFiles bool
+	// ReviewedMissingFiles is the MissingFilesFingerprint of the preview the
+	// user confirmed. When set, the migration fails unless the files missing
+	// now are exactly those; when empty, SkipMissingFiles covers any.
+	ReviewedMissingFiles string
+	HTTPClient           *http.Client
+	Redactor             *config.Redactor
 }
 
 // EntityCounts summarizes import actions for a single entity type.
@@ -116,8 +124,14 @@ type Report struct {
 	SkippedProviders   []SkippedProvider          `json:"skippedProviders"`
 	MaskedSecretFields []MaskedCredentialProvider `json:"maskedSecretFields"`
 	Warnings           []string                   `json:"warnings,omitempty"`
-	APIKeyPreserved    bool                       `json:"apiKeyPreserved"`
-	ExtractedAPIKey    string                     `json:"-"`
+	// MissingFiles lists episode files the source lists that are not on
+	// disk; their rows are neither added nor updated, and existing rows are
+	// kept.
+	MissingFiles []migrationfiles.MissingFile `json:"missingFiles"`
+	// MissingFilesFingerprint identifies MissingFiles for ReviewedMissingFiles.
+	MissingFilesFingerprint string `json:"missingFilesFingerprint"`
+	APIKeyPreserved         bool   `json:"apiKeyPreserved"`
+	ExtractedAPIKey         string `json:"-"`
 }
 
 // SeriesBlocklistItem represents a Sonarr blocklist entry before mapping into Telecine's series_blocklist table.
@@ -219,6 +233,7 @@ func FormatReportText(r Report) string {
 			fmt.Fprintf(&b, "  - [%s] %s (%s): fields=%s\n", mp.Kind, mp.Name, mp.Implementation, strings.Join(mp.MaskedFields, ", "))
 		}
 	}
+	b.WriteString(migrationfiles.FormatText(r.MissingFiles))
 	if len(r.Warnings) > 0 {
 		b.WriteString("Warnings:\n")
 		for _, w := range r.Warnings {

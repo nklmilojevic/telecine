@@ -15,6 +15,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/migrationcred"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -311,13 +312,13 @@ func applyWithQueries(
 	}
 
 	// 9. EpisodeFiles (never touch media files on disk)
-	efIDMap, err := applyEpisodeFiles(ctx, q, snap.EpisodeFiles, seriesIDMap, seriesPathMap, seriesEmpty, dryRun, &report)
+	efIDMap, skippedFileIDs, err := applyEpisodeFiles(ctx, q, &snap, seriesIDMap, seriesPathMap, seriesEmpty, opts.SkipMissingFiles, opts.ReviewedMissingFiles, dryRun, &report)
 	if err != nil {
 		return Report{}, err
 	}
 
 	// 10. Episodes (dedup by (series_id, season_number, episode_number), remap episode_file_id)
-	episodeIDMap, err := applyEpisodes(ctx, q, snap.Episodes, seriesIDMap, efIDMap, seriesEmpty, dryRun, &report)
+	episodeIDMap, err := applyEpisodes(ctx, q, snap.Episodes, seriesIDMap, efIDMap, skippedFileIDs, seriesEmpty, dryRun, &report)
 	if err != nil {
 		return Report{}, err
 	}
@@ -1422,16 +1423,30 @@ func syncSeriesAltTitles(
 func applyEpisodeFiles(
 	ctx context.Context,
 	q *sqlc.Queries,
-	files []domain.EpisodeFile,
+	snap *Snapshot,
 	seriesIDMap map[int64]int64,
 	seriesPathMap map[int64]string,
 	seriesEmpty bool,
+	skipMissing bool,
+	reviewed string,
 	dryRun bool,
 	report *Report,
-) (map[int64]int64, error) {
+) (idMap map[int64]int64, skipped map[int64]struct{}, err error) {
+	roots := make([]string, 0, len(snap.RootFolders))
+	for _, rf := range snap.RootFolders {
+		roots = append(roots, rf.Path)
+	}
+	titles := make(map[int64]string, len(snap.Series))
+	for _, se := range snap.Series {
+		titles[se.ID] = se.Title
+	}
+	report.MissingFiles = []migrationfiles.MissingFile{}
+	// skipped holds the source IDs of files missing on disk: episodes that
+	// reference one keep whatever link telecine already has.
+	skipped = make(map[int64]struct{})
 	existingRows, err := q.ListEpisodeFiles(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list episode files: %w", err)
+		return nil, nil, fmt.Errorf("list episode files: %w", err)
 	}
 	efEmpty := seriesEmpty && len(existingRows) == 0
 	bySeries := make(map[int64][]sqlc.EpisodeFile)
@@ -1445,9 +1460,9 @@ func applyEpisodeFiles(
 		}
 	}
 
-	idMap := make(map[int64]int64, len(files))
+	idMap = make(map[int64]int64, len(snap.EpisodeFiles))
 
-	for _, ef := range files {
+	for _, ef := range snap.EpisodeFiles {
 		report.Counts.EpisodeFiles.Total++
 		telecineSeriesID, ok := seriesIDMap[ef.SeriesID]
 		if !ok {
@@ -1463,7 +1478,7 @@ func applyEpisodeFiles(
 
 		qualJSON, merr := json.Marshal(ef.Quality)
 		if merr != nil {
-			return nil, fmt.Errorf("marshal episode file quality: %w", merr)
+			return nil, nil, fmt.Errorf("marshal episode file quality: %w", merr)
 		}
 		langs := ef.Languages
 		if len(langs) == 0 {
@@ -1471,13 +1486,13 @@ func applyEpisodeFiles(
 		}
 		langsJSON, merr := json.Marshal(langs)
 		if merr != nil {
-			return nil, fmt.Errorf("marshal episode file languages: %w", merr)
+			return nil, nil, fmt.Errorf("marshal episode file languages: %w", merr)
 		}
 		var miNull sql.NullString
 		if ef.MediaInfo != nil {
 			miBytes, merr := json.Marshal(ef.MediaInfo)
 			if merr != nil {
-				return nil, fmt.Errorf("marshal episode file mediainfo: %w", merr)
+				return nil, nil, fmt.Errorf("marshal episode file mediainfo: %w", merr)
 			}
 			miNull = sql.NullString{String: string(miBytes), Valid: true}
 		}
@@ -1494,6 +1509,15 @@ func applyEpisodeFiles(
 				matched = cand
 				break
 			}
+		}
+
+		if cause := migrationfiles.Cause(fullPath, roots); cause != "" {
+			report.Counts.EpisodeFiles.Skipped++
+			report.MissingFiles = append(report.MissingFiles, migrationfiles.MissingFile{
+				Title: fmt.Sprintf("%s season %d", titles[ef.SeriesID], ef.SeasonNumber), Path: fullPath, Cause: cause,
+			})
+			skipped[ef.ID] = struct{}{}
+			continue
 		}
 
 		if matched != nil {
@@ -1528,7 +1552,7 @@ func applyEpisodeFiles(
 					MediaInfoJson:    miNull,
 				})
 				if uerr != nil {
-					return nil, fmt.Errorf("update episode file %d: %w", matched.ID, uerr)
+					return nil, nil, fmt.Errorf("update episode file %d: %w", matched.ID, uerr)
 				}
 				*matched = upd
 			}
@@ -1582,7 +1606,7 @@ func applyEpisodeFiles(
 				MediaInfoJson:    miNull,
 			})
 			if cerr != nil {
-				return nil, fmt.Errorf("insert episode file %d (%q): %w", ef.ID, ef.RelativePath, cerr)
+				return nil, nil, fmt.Errorf("insert episode file %d (%q): %w", ef.ID, ef.RelativePath, cerr)
 			}
 			assignedID = created.ID
 			usedIDs[assignedID] = struct{}{}
@@ -1604,7 +1628,7 @@ func applyEpisodeFiles(
 				MediaInfoJson:    miNull,
 			})
 			if cerr != nil {
-				return nil, fmt.Errorf("create episode file %q: %w", ef.RelativePath, cerr)
+				return nil, nil, fmt.Errorf("create episode file %q: %w", ef.RelativePath, cerr)
 			}
 			assignedID = created.ID
 			usedIDs[assignedID] = struct{}{}
@@ -1614,7 +1638,13 @@ func applyEpisodeFiles(
 		idMap[ef.ID] = assignedID
 		report.Counts.EpisodeFiles.Created++
 	}
-	return idMap, nil
+	report.MissingFilesFingerprint = migrationfiles.Fingerprint(report.MissingFiles)
+	if !dryRun {
+		if err := migrationfiles.Confirmed(report.MissingFiles, skipMissing, reviewed); err != nil {
+			return nil, nil, err
+		}
+	}
+	return idMap, skipped, nil
 }
 
 func applyEpisodes(
@@ -1623,6 +1653,7 @@ func applyEpisodes(
 	episodes []domain.Episode,
 	seriesIDMap map[int64]int64,
 	efIDMap map[int64]int64,
+	skippedFileIDs map[int64]struct{},
 	seriesEmpty bool,
 	dryRun bool,
 	report *Report,
@@ -1667,10 +1698,12 @@ func applyEpisodes(
 		}
 
 		var mappedEFID sql.NullInt64
+		var fileSkipped bool
 		if ep.EpisodeFileID != nil && *ep.EpisodeFileID > 0 {
 			if tid, ok := efIDMap[*ep.EpisodeFileID]; ok && tid > 0 {
 				mappedEFID = sql.NullInt64{Int64: tid, Valid: true}
 			}
+			_, fileSkipped = skippedFileIDs[*ep.EpisodeFileID]
 		}
 
 		absNum := toNullInt64(ep.AbsoluteEpisodeNumber)
@@ -1688,6 +1721,10 @@ func applyEpisodes(
 
 		if ex, exists := byKey[k]; exists {
 			idMap[ep.ID] = ex.ID
+			if fileSkipped {
+				// The source's file is missing on disk: keep telecine's own link.
+				mappedEFID = ex.EpisodeFileID
+			}
 			if ex.TvdbID == int64(ep.TVDBID) &&
 				ex.AbsoluteEpisodeNumber == absNum &&
 				ex.SceneSeasonNumber == sceneSeason &&

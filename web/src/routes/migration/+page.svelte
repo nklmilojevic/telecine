@@ -21,6 +21,7 @@
 		BazarrMigrationReport,
 		MaskedSecretProvider,
 		MigrationEntityCounts,
+		MigrationMissingFile,
 		ProwlarrMigrationReport,
 		RadarrMigrationReport,
 		SkippedProvider,
@@ -101,6 +102,8 @@
 		rows: Array<{ label: string; counts: MigrationEntityCounts }>;
 		skippedProviders: SkippedProvider[];
 		providersNeedingCredentials: MaskedSecretProvider[];
+		missingFiles: MigrationMissingFile[];
+		missingFilesFingerprint: string;
 		warnings: string[];
 	}
 
@@ -153,6 +156,8 @@
 	let lastRunOrigin = $state<'upload' | 'live' | null>(null);
 	let lastRunApp = $state<MigrationSourceApp>('radarr');
 	let previewSnapshot = $state<PreviewSnapshot | null>(null);
+	// The user's confirmation to skip the files the preview lists as missing.
+	let confirmSkipMissing = $state(false);
 
 	// CLI command generator state
 	let cliMode = $state<CliMode>('offline');
@@ -309,6 +314,8 @@
 			],
 			skippedProviders: r.skippedProviders ?? [],
 			providersNeedingCredentials: r.unresolvedSecretProviders ?? [],
+			missingFiles: r.missingFiles ?? [],
+			missingFilesFingerprint: r.missingFilesFingerprint ?? '',
 			warnings: r.warnings ?? []
 		};
 	}
@@ -339,6 +346,8 @@
 			],
 			skippedProviders: r.skippedProviders ?? [],
 			providersNeedingCredentials: r.maskedSecretFields ?? [],
+			missingFiles: r.missingFiles ?? [],
+			missingFilesFingerprint: r.missingFilesFingerprint ?? '',
 			warnings: r.warnings ?? []
 		};
 	}
@@ -359,6 +368,8 @@
 			],
 			skippedProviders: r.skippedProviders ?? [],
 			providersNeedingCredentials: r.maskedSecretFields ?? [],
+			missingFiles: [],
+			missingFilesFingerprint: '',
 			warnings: r.warnings ?? []
 		};
 	}
@@ -380,6 +391,8 @@
 			],
 			skippedProviders: r.skippedProviders ?? [],
 			providersNeedingCredentials: r.maskedSecretFields ?? [],
+			missingFiles: [],
+			missingFilesFingerprint: '',
 			warnings: r.warnings ?? []
 		};
 	}
@@ -418,6 +431,7 @@
 		snap: PreviewSnapshot
 	) {
 		report = normalized;
+		confirmSkipMissing = false;
 		lastRunOrigin = origin;
 		lastRunApp = normalized.app;
 		previewSnapshot = normalized.dryRun && previewSourceInputsMatch(snap) ? snap : null;
@@ -441,7 +455,7 @@
 		}
 	}
 
-	async function runUploadMigration(dryRun: boolean, override?: PreviewSnapshot) {
+	async function runUploadMigration(dryRun: boolean, override?: PreviewSnapshot, reviewedMissingFiles: string | null = null) {
 		const app = override?.app ?? sourceApp;
 		const file = override?.file ?? selectedFile;
 		const incHistory = override?.includeHistory ?? includeHistory;
@@ -466,13 +480,17 @@
 				const raw = await api.importRadarrBackup(file, {
 					dryRun,
 					includeHistory: incHistory,
-					preserveApiKey: keepKey
+					preserveApiKey: keepKey,
+					skipMissingFiles: reviewedMissingFiles !== null,
+					reviewedMissingFiles: reviewedMissingFiles ?? ''
 				});
 				await finishMigrationResult(normalizeRadarrReport(raw), 'upload', snap);
 			} else if (app === 'sonarr') {
 				const raw = await api.importSonarrBackup(file, {
 					dryRun,
-					preserveApiKey: keepKey
+					preserveApiKey: keepKey,
+					skipMissingFiles: reviewedMissingFiles !== null,
+					reviewedMissingFiles: reviewedMissingFiles ?? ''
 				});
 				await finishMigrationResult(normalizeSonarrReport(raw), 'upload', snap);
 			} else if (app === 'prowlarr') {
@@ -497,7 +515,7 @@
 		}
 	}
 
-	async function runLiveMigration(dryRun: boolean, override?: PreviewSnapshot) {
+	async function runLiveMigration(dryRun: boolean, override?: PreviewSnapshot, reviewedMissingFiles: string | null = null) {
 		const app = override?.app ?? sourceApp;
 		const url = (override?.url ?? liveApiUrl).trim();
 		const apiKey = (override?.apiKey ?? liveApiSecret).trim();
@@ -523,7 +541,9 @@
 					url,
 					apiKey,
 					dryRun,
-					includeHistory: incHistory
+					includeHistory: incHistory,
+					skipMissingFiles: reviewedMissingFiles !== null,
+					reviewedMissingFiles: reviewedMissingFiles ?? ''
 				});
 				await finishMigrationResult(normalizeRadarrReport(raw), 'live', snap);
 			} else if (app === 'sonarr') {
@@ -531,7 +551,9 @@
 					fromUrl: url,
 					fromApiKey: apiKey,
 					dryRun,
-					preserveApiKey: keepKey
+					preserveApiKey: keepKey,
+					skipMissingFiles: reviewedMissingFiles !== null,
+					reviewedMissingFiles: reviewedMissingFiles ?? ''
 				});
 				await finishMigrationResult(normalizeSonarrReport(raw), 'live', snap);
 			} else if (app === 'prowlarr') {
@@ -563,10 +585,13 @@
 		if (!report?.dryRun || running || !previewSnapshot || !currentInputMatchesPreview(previewSnapshot)) {
 			return;
 		}
+		// The confirmation names the missing files this preview listed; the server
+		// refuses the import if a different set is missing by then.
+		const reviewed = confirmSkipMissing ? report.missingFilesFingerprint : null;
 		if (previewSnapshot.origin === 'upload') {
-			await runUploadMigration(false, previewSnapshot);
+			await runUploadMigration(false, previewSnapshot, reviewed);
 		} else {
-			await runLiveMigration(false, previewSnapshot);
+			await runLiveMigration(false, previewSnapshot, reviewed);
 		}
 	}
 
@@ -577,6 +602,7 @@
 				currentInputMatchesPreview(previewSnapshot)
 		)
 	);
+	const missingFilesConfirmed = $derived(!report || report.missingFiles.length === 0 || confirmSkipMissing);
 
 	function shellQuote(arg: string): string {
 		if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) {
@@ -1157,7 +1183,7 @@
 				{#if canRunFromPreview}
 					<button
 						type="button"
-						disabled={running}
+						disabled={running || !missingFilesConfirmed}
 						onclick={() => void runFromPreview()}
 						class="inline-flex items-center gap-2 rounded-lg bg-[#e5a00d] px-4 py-2 text-sm font-semibold text-[#0b0c0f] transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-[#f5b82e] disabled:cursor-not-allowed disabled:opacity-50"
 					>
@@ -1198,6 +1224,35 @@
 					</tbody>
 				</table>
 			</div>
+
+			{#if report.missingFiles.length > 0}
+				<div class="border-t border-[#252936] pt-4">
+					<h3 class="flex items-center gap-2 text-sm font-semibold text-[#eef0f4]">
+						<AlertTriangle size={15} class="text-[#e5a00d]" />
+						<span>Files missing on disk ({report.missingFiles.length})</span>
+					</h3>
+					<p class="mt-1 text-[13px] text-[#8e96a6]">
+						{report.dryRun ? 'The import will skip these paths' : 'The import skipped these paths'}: their file rows are
+						neither added nor updated, and file rows Telecine already has are kept. Check the path mapping, or
+						that the library is mounted.
+					</p>
+					<ul class="mt-2.5 max-h-64 divide-y divide-[#252936]/70 overflow-y-auto text-[13px]">
+						{#each report.missingFiles as mf, idx (idx)}
+							<li class="py-2">
+								<span class="font-medium text-[#eef0f4]">{mf.title}</span>
+								<span class="block font-mono text-[12px] break-all text-[#8e96a6]">{mf.path}</span>
+								<span class="block text-[#f5b82e]">{mf.cause}</span>
+							</li>
+						{/each}
+					</ul>
+					{#if canRunFromPreview}
+						<label class="mt-3 flex items-center gap-2 text-[13px] text-[#eef0f4]">
+							<input type="checkbox" bind:checked={confirmSkipMissing} class="accent-[#e5a00d]" />
+							<span>Skip these {report.missingFiles.length} files and import the rest</span>
+						</label>
+					{/if}
+				</div>
+			{/if}
 
 			{#if report.skippedProviders.length > 0}
 				<div class="border-t border-[#252936] pt-4">

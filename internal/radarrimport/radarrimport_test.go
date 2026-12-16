@@ -35,6 +35,18 @@ import (
 
 const realBackupEnvVar = "TELECINE_REAL_BACKUP_ZIP"
 
+// writeMediaFile creates a small file at path, with its directories, so a
+// migrated file row points at a file that exists.
+func writeMediaFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte("video"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
 func sha256File(t *testing.T, path string) string {
 	t.Helper()
 	f, err := os.Open(path)
@@ -273,6 +285,13 @@ func verifyStoreOverAPIv3(t *testing.T, st *store.Store, apiKey string) {
 
 func buildSyntheticRadarrFixture(t *testing.T) (dbPath string, configXMLPath string, zipPath string) {
 	t.Helper()
+	return buildSyntheticRadarrFixtureAt(t, "/data/movies")
+}
+
+// buildSyntheticRadarrFixtureAt is buildSyntheticRadarrFixture with the movie
+// root folder, and so the movie and its file, at moviesRoot.
+func buildSyntheticRadarrFixtureAt(t *testing.T, moviesRoot string) (dbPath string, configXMLPath string, zipPath string) {
+	t.Helper()
 	dir := t.TempDir()
 	dbPath = filepath.Join(dir, "radarr.db")
 	configXMLPath = filepath.Join(dir, "config.xml")
@@ -334,6 +353,7 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SourceTitle TEXT NOT
 		`INSERT INTO History (Id, SourceTitle, Date, Quality, Data, EventType, DownloadId, MovieId, Languages) VALUES (1, 'The.Matrix.1999.1080p.BluRay.x264-FraMeSToR', '2024-05-01 12:10:00Z', '{"quality":7,"revision":{"version":1,"real":0,"isRepack":false}}', '{"indexer":"MyTorznab"}', 1, 'dl-1', 55, '[1]')`,
 	}
 	for _, s := range stmts {
+		s = strings.ReplaceAll(s, "/data/movies", moviesRoot)
 		if _, err := db.Exec(s); err != nil {
 			t.Fatalf("exec %q: %v", s, err)
 		}
@@ -378,7 +398,9 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SourceTitle TEXT NOT
 }
 
 func TestOfflineSQLiteReadOnlyAndAllSpecs(t *testing.T) {
-	dbPath, configXMLPath, _ := buildSyntheticRadarrFixture(t)
+	moviesRoot := filepath.Join(t.TempDir(), "movies")
+	dbPath, configXMLPath, _ := buildSyntheticRadarrFixtureAt(t, moviesRoot)
+	writeMediaFile(t, filepath.Join(moviesRoot, "The Matrix (1999)", "The Matrix (1999) Bluray-1080p.mkv"))
 
 	// Make radarr.db read-only on disk to prove ?mode=ro&immutable=1 never writes.
 	if err := os.Chmod(dbPath, 0o444); err != nil {
@@ -439,8 +461,8 @@ func TestOfflineSQLiteReadOnlyAndAllSpecs(t *testing.T) {
 		t.Fatalf("expected quality profile id=7, got %+v, err=%v", qp7, err)
 	}
 	movie55, err := st.ReadQueries().GetMovie(ctx, 55)
-	if err != nil || movie55.RootFolderPath != "/data/movies" {
-		t.Fatalf("expected movie id=55 rootFolderPath=/data/movies, got %+v, err=%v", movie55, err)
+	if err != nil || movie55.RootFolderPath != moviesRoot {
+		t.Fatalf("expected movie id=55 rootFolderPath=%s, got %+v, err=%v", moviesRoot, movie55, err)
 	}
 	mf, err := st.ReadQueries().GetMovieFileByMovieID(ctx, 55)
 	if err != nil || mf.MediaInfoJson.String == "" {
@@ -501,10 +523,14 @@ func TestCanonicalDeduplicationOnNonEmptyDB(t *testing.T) {
 	}
 
 	rep, err := radarrimport.Import(ctx, st, radarrimport.Options{
-		BackupZipPath: zipPath,
+		BackupZipPath:    zipPath,
+		SkipMissingFiles: true,
 	})
 	if err != nil {
 		t.Fatalf("Import into non-empty DB: %v", err)
+	}
+	if rep.MovieFiles.Skipped != 1 || len(rep.MissingFiles) != 1 {
+		t.Fatalf("expected the fixture's missing movie file skipped and listed: %+v %+v", rep.MovieFiles, rep.MissingFiles)
 	}
 	if rep.RootFolders.Unchanged != 1 || rep.RootFolders.Created != 0 {
 		t.Fatalf("expected root folder deduplicated by cleaned path: %+v", rep.RootFolders)
@@ -525,6 +551,8 @@ func TestCanonicalDeduplicationOnNonEmptyDB(t *testing.T) {
 
 func TestLiveAPIImporterFlagsMaskedSecretsAndPaginates(t *testing.T) {
 	const testKey = "live-radarr-api-key-123"
+	moviesRoot := filepath.Join(t.TempDir(), "movies")
+	writeMediaFile(t, filepath.Join(moviesRoot, "The Matrix (1999)", "The Matrix.mkv"))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Api-Key") != testKey {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -533,7 +561,7 @@ func TestLiveAPIImporterFlagsMaskedSecretsAndPaginates(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v3/rootfolder":
-			_, _ = w.Write([]byte(`[{"id":1,"path":"/movies","accessible":true}]`))
+			_, _ = w.Write([]byte(strings.ReplaceAll(`[{"id":1,"path":"/movies","accessible":true}]`, "\"/movies", "\""+moviesRoot)))
 		case "/api/v3/tag":
 			_, _ = w.Write([]byte(`[{"id":5,"label":"anime"}]`))
 		case "/api/v3/qualitydefinition":
@@ -566,9 +594,9 @@ func TestLiveAPIImporterFlagsMaskedSecretsAndPaginates(t *testing.T) {
 				{"id":2,"name":"MyPushover","implementation":"Pushover","configContract":"PushoverSettings","onGrab":true,"tags":[],"fields":[]}
 			]`))
 		case "/api/v3/movie":
-			_, _ = w.Write([]byte(`[{"id":11,"tmdbId":603,"imdbId":"tt0133093","title":"The Matrix","year":1999,"runtime":136,"status":"released","minimumAvailability":"released","monitored":true,"path":"/movies/The Matrix (1999)","rootFolderPath":"/movies","qualityProfileId":3,"movieFileId":21,"originalLanguage":{"id":1,"name":"English"},"genres":["Action"],"tags":[5],"added":"2024-01-01T00:00:00Z","alternateTitles":[{"sourceType":"tmdb","title":"Matrix","cleanTitle":"matrix"}]}]`))
+			_, _ = w.Write([]byte(strings.ReplaceAll(`[{"id":11,"tmdbId":603,"imdbId":"tt0133093","title":"The Matrix","year":1999,"runtime":136,"status":"released","minimumAvailability":"released","monitored":true,"path":"/movies/The Matrix (1999)","rootFolderPath":"/movies","qualityProfileId":3,"movieFileId":21,"originalLanguage":{"id":1,"name":"English"},"genres":["Action"],"tags":[5],"added":"2024-01-01T00:00:00Z","alternateTitles":[{"sourceType":"tmdb","title":"Matrix","cleanTitle":"matrix"}]}]`, "\"/movies", "\""+moviesRoot)))
 		case "/api/v3/moviefile":
-			_, _ = w.Write([]byte(`[{"id":21,"movieId":11,"relativePath":"The Matrix.mkv","path":"/movies/The Matrix (1999)/The Matrix.mkv","size":5000000,"dateAdded":"2024-01-02T00:00:00Z","languages":[{"id":1,"name":"English"}],"quality":{"quality":{"id":7,"name":"Bluray-1080p"},"revision":{"version":1,"real":0,"isRepack":false}},"mediaInfo":{"videoCodec":"x264","videoDynamicRangeType":"hdr10","audioCodec":"EAC3 Atmos","audioChannels":6,"audioLanguages":"eng","subtitles":"eng","resolution":"1920x1080","runTime":"02:16:00"}}]`))
+			_, _ = w.Write([]byte(strings.ReplaceAll(`[{"id":21,"movieId":11,"relativePath":"The Matrix.mkv","path":"/movies/The Matrix (1999)/The Matrix.mkv","size":5000000,"dateAdded":"2024-01-02T00:00:00Z","languages":[{"id":1,"name":"English"}],"quality":{"quality":{"id":7,"name":"Bluray-1080p"},"revision":{"version":1,"real":0,"isRepack":false}},"mediaInfo":{"videoCodec":"x264","videoDynamicRangeType":"hdr10","audioCodec":"EAC3 Atmos","audioChannels":6,"audioLanguages":"eng","subtitles":"eng","resolution":"1920x1080","runTime":"02:16:00"}}]`, "\"/movies", "\""+moviesRoot)))
 		case "/api/v3/exclusions":
 			_, _ = w.Write([]byte(`[{"id":1,"tmdbId":888,"movieTitle":"Excluded","movieYear":2021}]`))
 		case "/api/v3/blocklist":
