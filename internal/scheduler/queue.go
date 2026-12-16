@@ -47,6 +47,11 @@ func trackedFromJob(job queueJob, p liveProgress, live bool) domain.TrackedDownl
 		td.SizeLeft = td.Size
 	}
 	if live {
+		if p.queued && td.State == domain.TrackedDownloadStateDownloading {
+			// The client has not started it: the job is bound to its item
+			// all the same.
+			td.State = domain.TrackedDownloadStateQueued
+		}
 		td.ClientStatus, td.ClientStatusDetail = p.clientStatus, p.clientStatusDetail
 		if td.State == domain.TrackedDownloadStateDownloading || td.State == domain.TrackedDownloadStateQueued {
 			td.SizeLeft, td.TimeLeft = p.sizeLeft, p.timeLeft
@@ -319,6 +324,8 @@ type liveProgress struct {
 	timeLeft           *time.Duration
 	clientStatus       string
 	clientStatusDetail string
+	// queued: the client lists the item queued, not yet downloading.
+	queued bool
 	// warnings are the client's own, such as a stalled torrent.
 	warnings []domain.TrackedDownloadStatusMessage
 }
@@ -366,7 +373,7 @@ func (o *progressOverlay) drop(jobID int64) {
 }
 
 func progressOf(item download.DownloadItem, size int64) liveProgress {
-	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus)}
+	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus), queued: item.Status == download.ItemStatusQueued}
 	if p.clientStatus == "" {
 		p.clientStatus = string(item.Status)
 	}

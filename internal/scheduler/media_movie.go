@@ -22,7 +22,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-// importUnfinished: a movie's failure is always acted on.
+// importUnfinished does not veto failure handling for movie jobs.
 func (a *movieAdapter) importUnfinished(context.Context, sqlc.DownloadJob) (bool, error) {
 	return false, nil
 }
@@ -150,19 +150,35 @@ func (a *movieAdapter) loaded(sqlc.DownloadJob) bool { return true }
 // settle runs the removals the import left to retry, as the next import
 // of the movie would, and proves the download as the client lists it now
 // is what the committed import took, with nothing arrived beside it since,
-// and that the import still stands. The proof serves both the cleanup and
-// the removal.
-func (a *movieAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem, _ bool) (proof, err error) {
-	proof = errors.New("no importer to prove the download imported")
+// and that the import still stands: that proof is the removal's. Cleanup
+// is unfinished only while the movie's file operations or pre-journal
+// cleanup are: a file that arrived beside the import keeps the download,
+// not the import from finishing.
+func (a *movieAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) (cleanup, removal, err error) {
+	removal = errors.New("no importer to prove the download imported")
 	if a.imp != nil {
-		proof = a.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
+		removal = a.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
 			Host: p.clientHost, SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: job.MovieID.Int64,
 		})
 	}
-	if proof == nil {
-		proof = a.s.proveMovieImport(ctx, job)
+	if removal == nil {
+		removal = a.s.proveMovieImport(ctx, job)
 	}
-	return proof, nil
+	if removal == nil {
+		return nil, nil, nil
+	}
+	open, err := fsjournal.HasOpenOps(ctx, a.s.store.ReadQueries(), lock.Media())
+	if err != nil {
+		return nil, nil, err
+	}
+	pending, err := importer.MovieCleanupPending(ctx, a.s.store, job.MovieID.Int64)
+	if err != nil {
+		return nil, nil, err
+	}
+	if open || pending || a.imp == nil {
+		cleanup = removal
+	}
+	return cleanup, removal, nil
 }
 
 // proveRemoval: settle proved the movie download whole.

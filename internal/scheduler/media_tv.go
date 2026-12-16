@@ -248,11 +248,12 @@ func (a *tvAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.
 		if impRes != nil {
 			updateTVStateAfterImport(a.state, series.ID, impRes)
 		}
-		out := committedTVImport(importErr, impErr)
-		if out.committedErr == nil && out.keepErr == nil && impRes != nil && !impRes.AlreadyImported {
-			out.announce = func() { a.s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now) }
+		// The files committed whatever follows: their effects are
+		// announced now, as a partial commit's are below.
+		if impRes != nil && !impRes.AlreadyImported {
+			a.s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now)
 		}
-		return job, out, nil
+		return job, committedTVImport(importErr, impErr), nil
 	}
 	// A multi-file import may have committed earlier episodes before failing
 	// on a later file or sidecar. Refresh the series from the database so
@@ -309,29 +310,30 @@ func unmatchedVideoInDownload(result *importer.ImportEpisodeResult) error {
 	return nil
 }
 
-func (a *tvAdapter) owns(job sqlc.DownloadJob) bool { return jobs.DetailsOf(job).SeriesID > 0 }
+func (a *tvAdapter) owns(job sqlc.DownloadJob) bool { return job.SeriesID.Valid && job.SeriesID.Int64 > 0 }
 
 // loaded: a series this poll does not have is left alone.
 func (a *tvAdapter) loaded(job sqlc.DownloadJob) bool {
-	_, ok := a.state.seriesByID[jobs.DetailsOf(job).SeriesID]
+	_, ok := a.state.seriesByID[job.SeriesID.Int64]
 	return ok
 }
 
 // settle runs the removals the import left to retry, as the next import of
-// the series would run them; an unfinished cleanup also waits for the
-// series' open file operations.
-func (a *tvAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, _ download.DownloadItem, cleanup bool) (proof, err error) {
-	proof = a.imp.SettleSeries(ctx, lock, p.allowedDirs)
-	if proof == nil && cleanup {
-		open, err := fsjournal.HasOpenOps(ctx, a.s.store.ReadQueries(), fsjournal.Series(jobs.DetailsOf(job).SeriesID))
-		if err != nil {
-			return nil, err
-		}
-		if open {
-			proof = errors.New("file operations of this series are unfinished")
-		}
+// the series would run them. Cleanup is unfinished while that fails or the
+// series' file operations are open; a failed settlement also keeps the
+// download, whose whole import proveRemoval proves.
+func (a *tvAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, _ sqlc.DownloadJob, _ download.DownloadItem) (cleanup, removal, err error) {
+	if settled := a.imp.SettleSeries(ctx, lock, p.allowedDirs); settled != nil {
+		return settled, settled, nil
 	}
-	return proof, nil
+	open, err := fsjournal.HasOpenOps(ctx, a.s.store.ReadQueries(), lock.Media())
+	if err != nil {
+		return nil, nil, err
+	}
+	if open {
+		cleanup = errors.New("file operations of this series are unfinished")
+	}
+	return cleanup, nil, nil
 }
 
 // proveRemoval proves the whole import for the folder the client would
@@ -341,9 +343,9 @@ func (a *tvAdapter) proveRemoval(ctx context.Context, p *clientPoll, lock *fsjou
 	if err != nil {
 		return err
 	}
-	d := jobs.DetailsOf(job)
+	seriesID := lock.Media().ID
 	return a.imp.ProveEpisodeDownload(ctx, lock, importer.EpisodeRemoval{
-		JobID: job.ID, SeriesID: d.SeriesID, SeriesDir: a.s.resolveTVSeriesDir(ctx, a.state.seriesByID[d.SeriesID], a.settings.tvNaming),
+		JobID: job.ID, SeriesID: seriesID, SeriesDir: a.s.resolveTVSeriesDir(ctx, a.state.seriesByID[seriesID], a.settings.tvNaming),
 		Source: source, ClientTitle: item.Title,
 	})
 }

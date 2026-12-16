@@ -73,7 +73,7 @@ func (s *Service) jobOf(ctx context.Context, cfg domain.DownloadClientConfig, it
 		return sqlc.DownloadJob{}, false, nil
 	}
 	if err != nil {
-		return sqlc.DownloadJob{}, false, fmt.Errorf("find the job of download %s: %w", item.DownloadID, err)
+		return sqlc.DownloadJob{}, false, fmt.Errorf("find the job of download %s on client %d: %w", item.DownloadID, cfg.ID, err)
 	}
 	return job, true, nil
 }
@@ -313,13 +313,14 @@ func (s *Service) pollJob(ctx context.Context, p *clientPoll, a mediaAdapter, jo
 	default:
 		return nil
 	}
+	fresh := false
 	switch state {
 	case domain.DownloadJobCompleted, domain.DownloadJobImportBlocked, domain.DownloadJobImporting:
 		if !a.completedHandling() {
 			return nil
 		}
 		var err error
-		if job, err = s.importJob(ctx, p, a, job, item, now); err != nil {
+		if job, fresh, err = s.importJob(ctx, p, a, job, item, now); err != nil {
 			return err
 		}
 		if domain.DownloadJobState(job.State) != domain.DownloadJobImported {
@@ -327,7 +328,7 @@ func (s *Service) pollJob(ctx context.Context, p *clientPoll, a mediaAdapter, jo
 		}
 		fallthrough
 	case domain.DownloadJobImported, domain.DownloadJobRemovalAuthorised:
-		return s.finishImported(ctx, p, a, job, item, now)
+		return s.finishImported(ctx, p, a, job, item, fresh, now)
 	}
 	return nil
 }
@@ -339,16 +340,29 @@ const keptUnknownGeneration = "The download client gives no way to tell this dow
 // noRemoval says why an imported job's download stays when no removal is
 // attempted: its client names no generation for it, with completed-download
 // removal on. A reason from an earlier attempt to remove it no longer holds.
+// Other messages, such as an import's warnings, stay.
 func (s *Service) noRemoval(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, now time.Time) error {
-	var want []domain.TrackedDownloadStatusMessage
+	var want []string
 	if job.Generation == "" && cfg.RemoveCompletedDownloads && domain.DownloadJobState(job.State) == domain.DownloadJobImported {
-		want = message(keptInClientTitle, keptUnknownGeneration)
+		want = []string{keptUnknownGeneration}
 	}
-	if len(want) == 0 && !hasMessage(job, keptInClientTitle) {
-		return nil
-	}
-	_, err := s.setJobMessages(ctx, job, want, now)
+	_, err := s.setJobMessage(ctx, job, keptInClientTitle, want, now)
 	return err
+}
+
+// setJobMessage replaces a job's message titled title with one of msgs,
+// or drops it when there are none, and keeps its other messages.
+func (s *Service) setJobMessage(ctx context.Context, job sqlc.DownloadJob, title string, msgs []string, now time.Time) (sqlc.DownloadJob, error) {
+	var out []domain.TrackedDownloadStatusMessage
+	for _, m := range jobs.DetailsOf(job).Messages {
+		if m.Title != title {
+			out = append(out, m)
+		}
+	}
+	if len(msgs) > 0 {
+		out = append(out, domain.TrackedDownloadStatusMessage{Title: title, Messages: msgs})
+	}
+	return s.setJobMessages(ctx, job, out, now)
 }
 
 // importCleanupUnfinished titles the message of an imported job whose
@@ -360,20 +374,36 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 }
 
 // finishImported does what is left of an imported download. An import
-// whose cleanup did not finish has it retried, as the next import of the
+// whose cleanup did not finish (its job says so, or the media's file
+// journal has open operations) has it retried, as the next import of the
 // movie or series would: the download counts as blocked until it finishes,
 // and as imported when it does. Then, with completed-download removal on,
 // the download is removed from its client once the import is proven for
 // the item the client lists now: the job is authorised, the client removes
 // the item, and the job is removed. The media's lock is held throughout, so
 // nothing changes the library between the proof and the removal. A job
-// authorised before a restart is proven again.
-func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+// authorised before a restart is proven again. fresh is an import that
+// finished in this poll; the client is told an import finished only when
+// the item stays, after the removal was tried, since telling it (a
+// qBittorrent post-import category) can take the item out of the listing
+// that proves it.
+func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, fresh bool, now time.Time) error {
+	mark, removed := fresh, false
+	defer func() {
+		if mark && !removed {
+			_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		}
+	}()
 	media, known := jobMedia(job)
 	if !known || !a.owns(job) {
 		return nil
 	}
-	cleanup := hasMessage(job, importCleanupUnfinished)
+	flagged := hasMessage(job, importCleanupUnfinished)
+	open, err := fsjournal.HasOpenOps(ctx, s.store.ReadQueries(), media)
+	if err != nil {
+		return err
+	}
+	cleanup := flagged || open
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
 	if !cleanup && !remove {
 		return s.noRemoval(ctx, p.cfg, job, now)
@@ -387,24 +417,26 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	}
 	defer lock.Unlock()
 	gen := download.Generation(p.cfg.Kind, item)
-	proof, err := a.settle(ctx, p, lock, job, item, cleanup)
+	unfinished, proof, err := a.settle(ctx, p, lock, job, item)
 	if err != nil {
 		return err
 	}
 	if cleanup {
-		if proof != nil {
+		if unfinished != nil {
 			p.res.Blocked++
-			_, err := s.setJobMessages(ctx, job, message(importCleanupUnfinished, proof.Error()), now)
+			_, err := s.setJobMessage(ctx, job, importCleanupUnfinished, []string{unfinished.Error()}, now)
 			return err
 		}
-		p.res.Imported++
-		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
-		if job, err = s.setJobMessages(ctx, job, nil, now); err != nil {
-			return err
+		if flagged {
+			p.res.Imported++
+			mark = true
+			if job, err = s.setJobMessage(ctx, job, importCleanupUnfinished, nil, now); err != nil {
+				return err
+			}
 		}
 	}
 	if !remove {
-		return nil
+		return s.noRemoval(ctx, p.cfg, job, now)
 	}
 	if proof == nil {
 		proof = a.proveRemoval(ctx, p, lock, job, item)
@@ -418,7 +450,7 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 				return err
 			}
 		}
-		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, proof.Error()), now)
+		_, err := s.setJobMessage(ctx, job, keptInClientTitle, []string{proof.Error()}, now)
 		return err
 	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
@@ -426,9 +458,13 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 			return err
 		}
 	}
-	if err := s.removeAuthorised(ctx, p.client, job, item, gen, now); err != nil && !errors.Is(err, download.ErrReadOnly) {
+	if err := s.removeAuthorised(ctx, p.client, job, item, gen, now); err != nil {
+		if errors.Is(err, download.ErrReadOnly) {
+			return nil
+		}
 		return err
 	}
+	removed = true
 	return nil
 }
 
@@ -515,51 +551,52 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 
 // importJob imports a completed download: the adapter says whether it can
 // be imported and runs the import, and the job is left imported, with its
-// cleanup unfinished, or blocked.
-func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
+// cleanup unfinished, or blocked. fresh is an import that finished whole.
+func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, bool, error) {
 	if title, msg := a.importable(ctx, job, item); title != "" {
 		p.res.Blocked++
-		return s.blockJob(ctx, job, title, msg, now)
+		job, err := s.blockJob(ctx, job, title, msg, now)
+		return job, false, err
 	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImporting {
 		// An import this process did not finish: the journal recovered
 		// it. It starts again.
 		next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportFailed, "", now)
 		if err != nil {
-			return job, err
+			return job, false, err
 		}
 		job = next
 	}
 	started, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobImportStarted, download.Generation(p.cfg.Kind, item), now)
 	if err != nil {
-		return job, err
+		return job, false, err
 	}
 	job, out, err := a.importDownload(ctx, p, started, item, now)
 	if err != nil {
-		return job, err
+		return job, false, err
 	}
 	if domain.DownloadJobState(job.State) == domain.DownloadJobImported {
 		if out.committedErr != nil {
 			// The import committed; its cleanup did not finish. Finishing
 			// the job retries it and counts the download blocked until it
 			// is done; until then nothing proves the download may go.
-			return s.setJobMessages(ctx, job, message(importCleanupUnfinished, out.committedErr.Error()), now)
+			job, err := s.setJobMessages(ctx, job, message(importCleanupUnfinished, out.committedErr.Error()), now)
+			return job, false, err
 		}
 		if out.keepErr != nil {
 			// Everything targeted is in the library, but the download
 			// holds what the import did not take: it stays, and says why.
 			p.res.Blocked++
-			return s.setJobMessages(ctx, job, message("Import blocked", out.keepErr.Error()), now)
+			job, err := s.setJobMessages(ctx, job, message("Import blocked", out.keepErr.Error()), now)
+			return job, false, err
 		}
 		p.res.Imported++
-		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
-		if out.announce != nil {
-			out.announce()
-		}
-		return s.setJobMessages(ctx, job, out.kept, now)
+		job, err := s.setJobMessages(ctx, job, out.kept, now)
+		return job, true, err
 	}
 	p.res.Blocked++
-	return s.blockJob(ctx, job, out.title, out.err.Error(), now)
+	job, err = s.blockJob(ctx, job, out.title, out.err.Error(), now)
+	return job, false, err
 }
 
 // releaseTitle is the title a job's release was grabbed under, or the

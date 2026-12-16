@@ -1,0 +1,218 @@
+package scheduler_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/organizer"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+)
+
+// Telling qBittorrent an import finished moves the torrent to its
+// post-import category, out of the listing that proves the removal. With
+// completed-download removal on, the removal is tried first; an item that
+// is removed is never marked.
+func TestAnImportedDownloadIsRemovedBeforeItIsMarkedImported(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			w.client.markMovesOut = true
+			w.removals(true, false)
+			title := m.title("1080p.WEB-DL.x264", 1)
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			w.video(title)
+			w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+			if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if removed := w.client.snapshotRemoved(); len(removed) != 1 {
+				t.Fatalf("removed %v, want the imported download removed", removed)
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != 0 {
+				t.Fatalf("marked %v, want a removed download left unmarked", marked)
+			}
+			if got := w.rows(`SELECT state FROM download_jobs`); len(got) != 1 || fmt.Sprint(got[0]["state"]) != "removed" {
+				t.Fatalf("jobs %v, want removed", got)
+			}
+		})
+	}
+}
+
+// An imported download that stays in its client is marked imported once.
+func TestAnImportedDownloadThatStaysIsMarkedOnce(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			title := m.title("1080p.WEB-DL.x264", 1)
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			w.video(title)
+			w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+			for range 2 {
+				if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if marked, removed := w.client.snapshotMarked(), w.client.snapshotRemoved(); len(marked) != 1 || len(removed) != 0 {
+				t.Fatalf("marked %v, removed %v; want marked once and kept", marked, removed)
+			}
+		})
+	}
+}
+
+// A TV import that commits its episode but leaves a video it could not
+// match keeps the download and says why. Its episode's import is announced
+// all the same, and the warning survives the unknown-generation notice.
+func TestATVImportKeptForAnUnmatchedVideoAnnouncesItsEpisodeAndKeepsItsWarning(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	w.removals(true, false)
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	seedFakeVideoFile(t, filepath.Join(w.dl, title, "Fallout.S03E09.1080p.WEB-DL.x264-GRP.mkv"), "no such episode", w.time().Add(-time.Minute))
+	w.list(w.item(title, download.ItemStatusCompleted, nil))
+	for range 2 {
+		if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := w.rows(`SELECT relative_path FROM episode_files`); len(got) != 1 {
+		t.Fatalf("episode files %v, want the episode committed", got)
+	}
+	var downloads int
+	for _, n := range w.notes.take() {
+		if n["type"] == "download" {
+			downloads++
+		}
+	}
+	if downloads != 1 {
+		t.Fatalf("%d download notifications, want the committed episode announced once", downloads)
+	}
+	queue := w.svc.ListTVQueue()
+	if len(queue) != 1 {
+		t.Fatalf("queue %+v, want the kept download", queue)
+	}
+	var titles []string
+	for _, msg := range queue[0].StatusMessages {
+		titles = append(titles, msg.Title)
+	}
+	if strings.Join(titles, ",") != "Import blocked,Download kept in client" {
+		t.Fatalf("messages %+v, want the import warning and the unknown-generation notice", queue[0].StatusMessages)
+	}
+	if removed := w.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v", removed)
+	}
+}
+
+// A committed import whose cleanup did not finish is found unfinished from
+// its media's file journal, not from the job's message alone: when that
+// message was never written, the next poll still retries the cleanup and
+// keeps the download until it finishes.
+func TestUnfinishedImportCleanupIsFoundFromTheJournal(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	movieRoot, dlDir := filepath.Join(tmp, "movies"), filepath.Join(tmp, "downloads")
+	st := openTestStore(t, tmp)
+	seedTestProfileAndMovie(t, st, movieRoot, "Arrival", 2016, 329865, "tt2543164")
+	row := seedMockDownloadClientRow(t, st, "nzbget")
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	relDir := filepath.Join(dlDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+	srcVid := filepath.Join(relDir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	seedFakeVideoFile(t, srcVid, "arrival", now.Add(-2*time.Minute))
+	resolved, err := filepath.EvalSymlinks(relDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := true
+	cfg := importer.DefaultConfig()
+	cfg.ReadinessAge, cfg.SampleMinDuration = 5*time.Second, time.Second
+	cfg.Clock = func() time.Time { return now }
+	cfg.FS = hookfs.CrossDevice(resolved, func(op, from, _ string) error {
+		if op == "remove" && filepath.Base(from) == filepath.Base(srcVid) && blocked {
+			return &os.PathError{Op: "remove", Path: from, Err: os.ErrPermission}
+		}
+		return nil
+	})
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Name: row.Name, Enabled: true}}
+	added := now.Add(-time.Hour)
+	client.setItems(download.DownloadItem{
+		DownloadID: "ARRIVAL-1", AddedAt: &added, Title: "Arrival.2016.1080p.WEB-DL.x264-GRP", Category: "movies",
+		Protocol: domain.ProtocolUsenet, Status: download.ItemStatusCompleted, TotalSize: 2000, OutputPath: relDir, CanMoveFiles: true,
+	})
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+		Prober: &stubSchedulerProber{}, Importer: importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg),
+		AllowedDownloadDirs: []string{dlDir}, RootFolders: []string{movieRoot}, ReadinessAge: 5 * time.Second,
+		SampleMinDuration: time.Second, Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Blocked != 1 {
+		t.Fatalf("first poll = %+v, %v; want the cleanup blocked", res, err)
+	}
+	// The cleanup message was lost: the commit made the job imported, and
+	// the write after it did not happen.
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_jobs SET status_messages = '[]'`); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Blocked != 1 {
+		t.Fatalf("poll without the message = %+v, %v; want the cleanup still blocked", res, err)
+	}
+	if q := svc.TrackedDownloads(); len(q) != 1 || len(q[0].StatusMessages) != 1 || q[0].StatusMessages[0].Title != "Import cleanup unfinished" {
+		t.Fatalf("queue %+v, want the unfinished cleanup shown again", q)
+	}
+	blocked = false
+	if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Blocked != 0 {
+		t.Fatalf("poll after the fault = %+v, %v; want the cleanup finished", res, err)
+	}
+	if _, err := os.Stat(srcVid); !os.IsNotExist(err) {
+		t.Fatalf("source after the cleanup: %v, want it gone", err)
+	}
+}
+
+// A download the client lists as queued shows as queued, though its job is
+// bound to the item and counts as downloading.
+func TestAQueuedClientItemShowsQueued(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			title := m.title("1080p.WEB-DL.x264", 1)
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			it := w.item(title, download.ItemStatusQueued, w.at(0))
+			w.list(it)
+			if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+				t.Fatal(err)
+			}
+			var states []domain.TrackedDownloadState
+			if m.name == "movie" {
+				for _, td := range w.svc.TrackedDownloads() {
+					states = append(states, td.State)
+				}
+			} else {
+				for _, td := range w.svc.ListTVQueue() {
+					states = append(states, td.State)
+				}
+			}
+			if len(states) != 1 || states[0] != domain.TrackedDownloadStateQueued {
+				t.Fatalf("queue states %v, want queued", states)
+			}
+		})
+	}
+}
