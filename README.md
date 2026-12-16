@@ -36,7 +36,7 @@ CI builds and tests every change on Linux and macOS.
 
 ### File permissions
 
-Telecine changes library files through a journal that moves each file into a private hold beside it before removing or recycling it. To delete, recycle, rename or replace a file, the service needs read, write and search access to the folder that holds it, and write access to every folder it removes files from. A file or folder marked immutable or append-only (`chattr +i`/`+a` on Linux, `chflags uchg`/`uappnd` on macOS) is refused before anything changes.
+Telecine changes library files through a journal that moves each file into a private hold beside it before removing or recycling it. To delete, recycle, rename or replace a file, the service needs read, write and search access to the folder that holds it, and write access to every folder it removes files from. A file or folder marked immutable or append-only (`chattr +i`/`+a` on Linux, `chflags uchg`/`uappnd` on macOS) is refused before anything changes. Writing a subtitle also needs the library filesystem to support either a no-replace rename (`renameat2` on Linux, `renamex_np` on macOS) or hard links, so a subtitle never replaces a file it did not check; on a filesystem with neither, the download is refused with an error that says so.
 
 ## Quick Start
 

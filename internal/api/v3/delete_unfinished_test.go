@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -123,5 +125,14 @@ func TestDeleteMovieAcceptsADeleteWhoseFolderRemovalWaitsForRecovery(t *testing.
 	assertUnfinishedDelete(t, doJSON(t, srv, http.MethodDelete, "/api/v3/movie/1?deleteFiles=true", nil))
 	if resp := doJSON(t, srv, http.MethodGet, "/api/v3/movie/1", nil); resp.Code != http.StatusNotFound {
 		t.Fatalf("movie after delete = %d; want 404", resp.Code)
+	}
+}
+
+func TestASubtitleChangeOutsideEveryRootFolderIsAConflict(t *testing.T) {
+	srv, _ := newTestServer(t)
+	resp := httptest.NewRecorder()
+	srv.writeSubtitleErr(resp, fmt.Errorf("write subtitle: %w", fsjournal.ErrOutsideRoots))
+	if resp.Code != http.StatusConflict || !strings.Contains(resp.Body.String(), "root folder") {
+		t.Fatalf("subtitle error outside the roots = %d %s; want 409 naming the root folder", resp.Code, resp.Body)
 	}
 }

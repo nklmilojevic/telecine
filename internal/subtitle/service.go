@@ -473,6 +473,16 @@ func (s *Service) SetSeriesProfile(ctx context.Context, seriesID, profileID int6
 
 // GetMovieSubtitles scans embedded + sidecar subtitles and computes missing languages for one movie.
 func (s *Service) GetMovieSubtitles(ctx context.Context, movieID int64) (MediaSubtitles, error) {
+	if movieID <= 0 {
+		return MediaSubtitles{}, ErrNotFound
+	}
+	// A subtitle replacement moves the old file aside before it publishes
+	// the new one; the scan waits for it rather than see either half.
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Movie(movieID))
+	if err != nil {
+		return MediaSubtitles{}, err
+	}
+	defer lock.Unlock()
 	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MediaSubtitles{}, ErrNotFound
@@ -518,6 +528,18 @@ func (s *Service) GetEpisodeSubtitles(ctx context.Context, episodeID int64) (Med
 		return MediaSubtitles{}, ErrNotFound
 	}
 	if err != nil {
+		return MediaSubtitles{}, fmt.Errorf("load episode %d: %w", episodeID, err)
+	}
+	// A subtitle replacement moves the old file aside before it publishes
+	// the new one; the scan waits for it rather than see either half.
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(ep.SeriesID))
+	if err != nil {
+		return MediaSubtitles{}, err
+	}
+	defer lock.Unlock()
+	if ep, err = s.store.ReadQueries().GetEpisode(ctx, episodeID); errors.Is(err, sql.ErrNoRows) {
+		return MediaSubtitles{}, ErrNotFound
+	} else if err != nil {
 		return MediaSubtitles{}, fmt.Errorf("load episode %d: %w", episodeID, err)
 	}
 	series, err := s.store.ReadQueries().GetSeries(ctx, ep.SeriesID)
@@ -884,15 +906,27 @@ func (s *Service) DeleteMovieSubtitle(ctx context.Context, movieID int64, subPat
 
 // DeleteEpisodeSubtitle safely removes an adjacent sidecar subtitle file and records history.
 func (s *Service) DeleteEpisodeSubtitle(ctx context.Context, episodeID int64, subPath string) error {
-	target, _, err := s.buildEpisodeTarget(ctx, episodeID)
-	if err != nil {
-		return err
+	ep, err := s.store.ReadQueries().GetEpisode(ctx, episodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
 	}
-	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
+	if err != nil {
+		return fmt.Errorf("load episode %d: %w", episodeID, err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(ep.SeriesID))
 	if err != nil {
 		return err
 	}
 	defer lock.Unlock()
+	// The episode's file may have changed while this waited for the lock:
+	// only the target as it is now owns the subtitle.
+	target, _, err := s.buildEpisodeTarget(ctx, episodeID)
+	if err != nil {
+		return err
+	}
+	if target.SeriesID != ep.SeriesID {
+		return fmt.Errorf("%w: episode %d moved to another series", ErrStaleMediaFile, episodeID)
+	}
 	if err := checkSidecarDeletion(target.VideoPath, subPath); err != nil {
 		return err
 	}
@@ -1274,9 +1308,6 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 			if oerr := validateSidecarOwnership(target.VideoPath, latestDest); oerr != nil {
 				return oerr
 			}
-			if derr := ensureRegularOrMissingDestination(latestDest); derr != nil {
-				return derr
-			}
 			destPath = latestDest
 			return s.writeSidecar(ctx, lock, destPath, processed, record)
 		}()
@@ -1284,14 +1315,38 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 			return DiskSubtitle{}, writeErr
 		}
 	} else {
-		lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
-		if err != nil {
-			return DiskSubtitle{}, err
-		}
-		err = s.writeSidecar(ctx, lock, destPath, processed, record)
-		lock.Unlock()
-		if err != nil {
-			return DiskSubtitle{}, err
+		writeErr := func() error {
+			lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
+			if err != nil {
+				return err
+			}
+			defer lock.Unlock()
+			// A rename or replacement of the episode's file may have run
+			// while the subtitle downloaded.
+			latestTarget, latestProfile, err := s.buildEpisodeTarget(ctx, target.EpisodeID)
+			if err != nil {
+				return err
+			}
+			if latestTarget.SeriesID != target.SeriesID || latestTarget.EpisodeFileID != target.EpisodeFileID {
+				return fmt.Errorf("%w: episode file changed during download", ErrStaleMediaFile)
+			}
+			latestSettings, err := s.GetSettings(ctx)
+			if err != nil {
+				return err
+			}
+			target = latestTarget
+			latestDest, err := BuildSidecarPath(target.VideoPath, cand.Language, cand.Forced, cand.HI, shouldOmitSingleLanguageSuffix(latestSettings, latestProfile, cand.Language))
+			if err != nil {
+				return err
+			}
+			if err := validateSidecarOwnership(target.VideoPath, latestDest); err != nil {
+				return err
+			}
+			destPath = latestDest
+			return s.writeSidecar(ctx, lock, destPath, processed, record)
+		}()
+		if writeErr != nil {
+			return DiskSubtitle{}, writeErr
 		}
 	}
 
@@ -1484,6 +1539,7 @@ func (s *Service) buildEpisodeTarget(ctx context.Context, episodeID int64) (Sear
 		MediaType:     domain.MediaTypeSeries,
 		SeriesID:      series.ID,
 		EpisodeID:     ep.ID,
+		EpisodeFileID: ef.ID,
 		Title:         ep.Title,
 		SeriesTitle:   series.Title,
 		Year:          int(series.Year),

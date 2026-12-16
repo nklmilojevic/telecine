@@ -2363,6 +2363,10 @@ func TestDownloadForMovieRejectsReplacedFileAndFollowsRelocatedFile(t *testing.T
 		if got, err := os.ReadFile(wantSub); err != nil || strings.TrimSpace(string(got)) != strings.TrimSpace(downloadedSR) {
 			t.Fatalf("relocated subtitle contents = %q err=%v", string(got), err)
 		}
+		var recorded string
+		if err := st.WriterDB().QueryRowContext(ctx, `SELECT subtitle_path FROM subtitle_history WHERE movie_id = ? AND action = 'downloaded'`, movie2.ID).Scan(&recorded); err != nil || recorded != wantSub {
+			t.Fatalf("recorded subtitle path = %q, %v; want %q", recorded, err, wantSub)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for relocated download result")
 	}
@@ -2722,21 +2726,49 @@ func TestEpisodeSubtitlesAreWrittenAndDeletedUnderTheSeriesLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	_, err = svc.DownloadForEpisode(waitCtx, ep.ID, cand)
-	cancel()
-	held.Unlock()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("download while the series is locked = %v, want it to wait for the lock", err)
+	type result struct {
+		sub DiskSubtitle
+		err error
 	}
-
-	sub, err := svc.DownloadForEpisode(ctx, ep.ID, cand)
+	downloaded := make(chan result, 1)
+	go func() {
+		sub, err := svc.DownloadForEpisode(ctx, ep.ID, cand)
+		downloaded <- result{sub, err}
+	}()
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := fsjournal.WaitForContention(waitCtx, st, fsjournal.Series(series.ID)); err != nil {
+		t.Fatalf("the download did not wait for the series lock: %v", err)
+	}
+	held.Unlock()
+	var res result
+	select {
+	case res = <-downloaded:
+	case <-waitCtx.Done():
+		t.Fatal("the download did not finish once the lock was free")
+	}
+	sub, err := res.sub, res.err
 	if err != nil {
 		t.Fatalf("DownloadForEpisode: %v", err)
 	}
 	if got, err := os.ReadFile(sub.Path); err != nil || string(got) != srt || filepath.Dir(sub.Path) != filepath.Dir(video) {
 		t.Fatalf("subtitle at %q = %q, %v; want it beside the episode", sub.Path, got, err)
 	}
+
+	if held, err = fsjournal.LockMedia(ctx, st, fsjournal.Series(series.ID)); err != nil {
+		t.Fatal(err)
+	}
+	blocked, cancelBlocked := context.WithTimeout(ctx, 50*time.Millisecond)
+	err = svc.DeleteEpisodeSubtitle(blocked, ep.ID, sub.Path)
+	cancelBlocked()
+	held.Unlock()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("delete while the series is locked = %v, want it to wait for the lock", err)
+	}
+	if _, err := os.Lstat(sub.Path); err != nil {
+		t.Fatalf("subtitle after a delete that waited: %v", err)
+	}
+
 	if err := svc.DeleteEpisodeSubtitle(ctx, ep.ID, sub.Path); err != nil {
 		t.Fatalf("DeleteEpisodeSubtitle: %v", err)
 	}
@@ -2746,6 +2778,15 @@ func TestEpisodeSubtitlesAreWrittenAndDeletedUnderTheSeriesLock(t *testing.T) {
 	hist, total, err := svc.ListHistory(ctx, 1, 25)
 	if err != nil || total != 2 {
 		t.Fatalf("history = %+v (%d), %v; want the download and the delete", hist, total, err)
+	}
+	actions := map[string]int{}
+	for _, h := range hist {
+		if h.SeriesID != nil && *h.SeriesID == series.ID && h.EpisodeID != nil && *h.EpisodeID == ep.ID && h.SubtitlePath == sub.Path {
+			actions[h.Action]++
+		}
+	}
+	if actions["downloaded"] != 1 || actions["deleted"] != 1 {
+		t.Fatalf("history actions for the episode's subtitle = %v; want one downloaded and one deleted", actions)
 	}
 }
 
@@ -2775,6 +2816,15 @@ func TestASubtitleReplacementTheCatalogRefusesKeepsTheOldSubtitle(t *testing.T) 
 	}
 	if got, err := os.ReadFile(dest); err != nil || string(got) != "old" {
 		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), fsjournal.TempFileSuffix) {
+			t.Fatalf("the refused write left its temp file %q", e.Name())
+		}
 	}
 }
 
@@ -2826,8 +2876,8 @@ func TestASubtitleDeleteInAFolderTheServiceCannotWriteKeepsTheSubtitleAndRecords
 	t.Cleanup(func() { _ = os.Chmod(movieDir, 0o755) })
 
 	svc := NewService(st, http.DefaultClient, nil, nil)
-	if err := svc.DeleteMovieSubtitle(ctx, movie.ID, sub); err == nil {
-		t.Fatal("deleted a subtitle from a folder the service cannot write")
+	if err := svc.DeleteMovieSubtitle(ctx, movie.ID, sub); err == nil || !strings.Contains(err.Error(), "write and search access") {
+		t.Fatalf("delete from an unwritable subtitle directory = %v; want a write-access refusal", err)
 	}
 	if b, err := os.ReadFile(sub); err != nil || string(b) != filepath.Base(sub) {
 		t.Fatalf("subtitle = %q, %v; want it kept", b, err)

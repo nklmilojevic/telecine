@@ -464,6 +464,12 @@ func (j *Journal) Settle(ctx context.Context, lock *MediaLock) (Report, error) {
 	return j.recoverMedia(ctx, lock.Media())
 }
 
+// Lstat describes the entry at path, which must be below the journal's
+// roots, through the journal's filesystem without following a symlink.
+func (j *Journal) Lstat(path string) (fs.FileInfo, error) {
+	return j.fs.Lstat(path)
+}
+
 // CreateTemp creates a new temp file in dir for content written by the
 // caller, such as a downloaded subtitle. The caller writes, syncs and closes
 // it, then publishes it with a group's Rename. A temp file no group

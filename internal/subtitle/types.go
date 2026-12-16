@@ -131,6 +131,7 @@ type SearchTarget struct {
 	MovieFileID   int64
 	SeriesID      int64
 	EpisodeID     int64
+	EpisodeFileID int64
 	Title         string
 	SeriesTitle   string
 	Year          int
