@@ -585,7 +585,11 @@ func TestSidecarSuffixLowercasesOnlyAtDotBoundaries(t *testing.T) {
 	if rest, ok := SidecarSuffix(strings.Repeat("aB", 2000), name); !ok || rest != ".EN" {
 		t.Fatalf("SidecarSuffix = %q, %v; want .EN", rest, ok)
 	}
-	allocs := testing.AllocsPerRun(10, func() { SidecarSuffix("other", name) })
+	var ok bool
+	allocs := testing.AllocsPerRun(10, func() { _, ok = SidecarSuffix("other", name) })
+	if ok {
+		t.Fatal("matched another stem")
+	}
 	if allocs > 4 {
 		t.Fatalf("SidecarSuffix allocated %v times for one dot; want a lowercase per boundary only", allocs)
 	}

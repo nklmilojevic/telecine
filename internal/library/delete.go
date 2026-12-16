@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -81,7 +82,7 @@ func (d deletion) run(ctx context.Context) error {
 	if reason, err := holdable(filepath.Dir(target)); err != nil || reason != "" {
 		return refusal(target, reason, err)
 	}
-	roots := append(d.roots[:len(d.roots):len(d.roots)], root)
+	roots := append(slices.Clone(d.roots), root)
 	var opts []fsjournal.OpOption
 	bin, err := d.bin()
 	if err != nil {
@@ -310,7 +311,7 @@ var volumeOf = func(path string) (volume, error) {
 		return volume{}, fmt.Errorf("statfs %q: %w", path, err)
 	}
 	return volume{
-		dev:       uint64(st.Dev), //nolint:gosec,unconvert // a device number is never negative; its type differs per OS
+		dev:       uint64(st.Dev),                 //nolint:gosec,unconvert // a device number is never negative; its type differs per OS
 		avail:     sfs.Bavail * uint64(sfs.Bsize), //nolint:gosec,unconvert // a block size is never negative; its type differs per OS
 		files:     sfs.Files,
 		freeFiles: sfs.Ffree,

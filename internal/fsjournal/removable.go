@@ -33,7 +33,7 @@ func Unremovable(root string, sameMountAs MountCheck) (string, error) {
 	if err != nil {
 		return fmt.Sprintf("cannot tell which mount %q is on: %v", parent, err), nil
 	}
-	if unix.Access(parent, unix.R_OK|unix.W_OK|unix.X_OK) != nil {
+	if !accessible(parent, unix.R_OK|unix.W_OK|unix.X_OK) {
 		return fmt.Sprintf("cannot remove %q from %q without read, write and search access to it", root, parent), nil
 	}
 	if reason, err := flagged(parent); reason != "" || err != nil {
@@ -135,5 +135,10 @@ func (c stickyCaller) mayRemove(dir, entry fs.FileInfo) bool {
 // writable reports whether the service may add and remove entries in the
 // directory at path.
 func writable(path string) bool {
-	return unix.Access(path, unix.W_OK|unix.X_OK) == nil
+	return accessible(path, unix.W_OK|unix.X_OK)
+}
+
+// accessible reports whether the service has mode access to path.
+func accessible(path string, mode uint32) bool {
+	return unix.Access(path, mode) == nil
 }
