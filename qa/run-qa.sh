@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${QA_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/telecine-qa-XXXXXX")}"
 CONTROL_PORT="${QA_CONTROL_PORT:-19090}"
 TELECINE_BIN="${ROOT_DIR}/bin/telecine"
+SANDBOX_BIN="${ROOT_DIR}/bin/qa-sandbox"
 SANDBOX_PID=""
 
 cleanup() {
@@ -23,19 +24,21 @@ if [[ ! -f "${ROOT_DIR}/internal/webui/dist/index.html" ]]; then
   (cd "${ROOT_DIR}/web" && pnpm install --frozen-lockfile && pnpm build)
 fi
 
-echo "[qa] Building Telecine binary..."
-(cd "${ROOT_DIR}" && go build -o "${TELECINE_BIN}" ./cmd/telecine)
+echo "[qa] Building Telecine and sandbox binaries..."
+(cd "${ROOT_DIR}" && go build -o "${TELECINE_BIN}" ./cmd/telecine && go build -o "${SANDBOX_BIN}" ./qa/sandbox)
 
 SANDBOX_STDOUT="${WORK_DIR}/sandbox.stdout"
 SANDBOX_STDERR="${WORK_DIR}/sandbox.stderr"
 mkdir -p "${WORK_DIR}"
 
 echo "[qa] Starting Telecine QA sandbox (work-dir=${WORK_DIR}, control-port=${CONTROL_PORT})..."
-(cd "${ROOT_DIR}" && go run ./qa/sandbox \
+# Started directly, not through go run or a subshell, so SANDBOX_PID is the
+# sandbox itself and cleanup's SIGTERM stops it and the telecine it supervises.
+"${SANDBOX_BIN}" \
   --work-dir "${WORK_DIR}" \
   --telecine-bin "${TELECINE_BIN}" \
   --control-port "${CONTROL_PORT}" \
-  >"${SANDBOX_STDOUT}" 2>"${SANDBOX_STDERR}") &
+  >"${SANDBOX_STDOUT}" 2>"${SANDBOX_STDERR}" &
 SANDBOX_PID=$!
 
 READY_LINE=""
@@ -63,6 +66,8 @@ echo "[qa] Sandbox ready: ${READY_JSON}"
 
 export QA_CONTROL_URL="http://127.0.0.1:${CONTROL_PORT}"
 export QA_READY_JSON="${READY_JSON}"
+export QA_TELECINE_BIN="${TELECINE_BIN}"
+export QA_DATA_DIR="${WORK_DIR}/config"
 
 echo "[qa] Running user journeys..."
 (cd "${ROOT_DIR}" && node web/scripts/qa-user-journeys.mjs)

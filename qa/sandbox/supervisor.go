@@ -303,3 +303,28 @@ func filterTelecineEnv(env []string) []string {
 	}
 	return out
 }
+
+// DisableNetworkSubtitleProviders turns off the subtitle providers telecine
+// enables on first start, which reach public sites, so the sandbox stays
+// offline. The setting lives in telecine's database and survives restarts.
+func (s *TelecineSupervisor) DisableNetworkSubtitleProviders(ctx context.Context) error {
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, kind := range []string{"gestdown", "tvsubtitles"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.TelecineURL()+"/api/v3/subtitles/provider/"+kind,
+			strings.NewReader(`{"enabled":false,"priority":0,"settings":{}}`))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", s.APIKey())
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("disable subtitle provider %s: %w", kind, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("disable subtitle provider %s: status %d", kind, resp.StatusCode)
+		}
+	}
+	return nil
+}
