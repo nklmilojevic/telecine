@@ -31,6 +31,16 @@ func failTVJobs(t *testing.T, w *goldenWorld, releases map[string][]int64) {
 	w.list(items...)
 }
 
+// rowInt is an integer column of a row read by goldenWorld.rows.
+func rowInt(t *testing.T, row map[string]any, col string) int64 {
+	t.Helper()
+	v, ok := row[col].(int64)
+	if !ok {
+		t.Fatalf("column %s of %v is not an integer", col, row)
+	}
+	return v
+}
+
 func countQueries(queries []string, part string) int {
 	n := 0
 	for _, q := range queries {
@@ -51,7 +61,7 @@ func TestTwoFailedPacksOfOneSeasonRetryTheSeasonOnce(t *testing.T) {
 	ids := func(i ...int) []int64 {
 		var out []int64
 		for _, n := range i {
-			out = append(out, eps[n]["id"].(int64))
+			out = append(out, rowInt(t, eps[n], "id"))
 		}
 		return out
 	}
@@ -72,7 +82,7 @@ func TestTwoFailedPacksOfOneSeasonRetryTheSeasonOnce(t *testing.T) {
 // recorded, and the episode is searched for once.
 func TestTwoFailedReleasesOfOneEpisodeRetryItOnce(t *testing.T) {
 	w := newGoldenWorld(t, goldenTV)
-	ep := w.rows(`SELECT id FROM episodes WHERE series_id = ` + strconv.FormatInt(w.series.ID, 10) + ` AND episode_number = 1`)[0]["id"].(int64)
+	ep := rowInt(t, w.rows(`SELECT id FROM episodes WHERE series_id = ` + strconv.FormatInt(w.series.ID, 10) + ` AND episode_number = 1`)[0], "id")
 	failTVJobs(t, w, map[string][]int64{
 		"Fallout.S01E01.1080p.WEB-DL.x264-GRP": {ep},
 		"Fallout.S01E01.1080p.BluRay.x264-GRP": {ep},
@@ -103,7 +113,7 @@ func TestFailuresOfTwoSeriesInOnePollRetryEach(t *testing.T) {
 	for i, title := range []string{"Fallout.S01E01.1080p.WEB-DL.x264-GRP", "Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP"} {
 		if _, err := jobs.Create(w.ctx, w.st.WriteQueries(), jobs.New{
 			ClientID: w.clientID, DownloadID: goldenHash(title), Origin: domain.DownloadJobOriginGrab,
-			MediaType: domain.MediaTypeSeries, SeriesID: rows[i]["series_id"].(int64), EpisodeIDs: []int64{rows[i]["id"].(int64)},
+			MediaType: domain.MediaTypeSeries, SeriesID: rowInt(t, rows[i], "series_id"), EpisodeIDs: []int64{rowInt(t, rows[i], "id")},
 			SeasonNumber: &season, ReleaseTitle: title, Protocol: domain.ProtocolTorrent, State: domain.DownloadJobGrabbed, AddedAt: w.time(),
 		}, w.time()); err != nil {
 			t.Fatal(err)
