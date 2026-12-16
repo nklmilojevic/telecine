@@ -220,3 +220,50 @@ func TestAFailedMovieImportReportsWhatItsRollbackKept(t *testing.T) {
 		t.Fatalf("status messages = %+v; want a warning naming the kept file", res.TrackedDownload.StatusMessages)
 	}
 }
+
+// A hard link of the download already at the organized destination, with no
+// catalog row, is adopted and catalogued, not refused as an occupied path.
+func TestAMovieImportAdoptsAnUncataloguedHardLinkAtItsDestination(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	src := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-STAGED.mkv")
+	generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+	imp := newTestImporter(env)
+	req := importer.ImportRequest{DownloadID: "dl-staged", Title: "Arrival.2016.1080p.WEB-DL.x264-STAGED", SourcePath: src, MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent}
+
+	// An earlier hard link import leaves the link; forgetting its row and
+	// receipt leaves a link staged by hand.
+	first, err := imp.ImportDownload(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := first.DestinationPath
+	for _, stmt := range []string{`DELETE FROM movie_files`, `DELETE FROM file_ops`} {
+		if _, err := env.store.WriterDB().ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !sameTestFile(t, src, dest) {
+		t.Fatal("the destination must be a hard link of the download")
+	}
+
+	res, err := imp.ImportDownload(ctx, req)
+	if err != nil {
+		t.Fatalf("import with a staged hard link: %v", err)
+	}
+	if res.DestinationPath != dest || !res.Transfer.AlreadyPresent {
+		t.Fatalf("import = %+v; want the staged link adopted at %q", res, dest)
+	}
+	rows, err := env.store.ReadQueries().ListMovieFilesByMovie(ctx, env.movie.ID)
+	if err != nil || len(rows) != 1 || rows[0].Path != dest {
+		t.Fatalf("rows = %+v, %v; want the staged link catalogued", rows, err)
+	}
+	if !sameTestFile(t, src, dest) {
+		t.Fatal("the adopted link is no longer the download's file")
+	}
+	// A second import finds it done, and a further group of the movie runs.
+	if again, err := imp.ImportDownload(ctx, req); err != nil || !again.AlreadyImported {
+		t.Fatalf("re-import = %+v, %v", again, err)
+	}
+}

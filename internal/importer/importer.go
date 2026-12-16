@@ -437,7 +437,20 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if mode == TransferModeCopy {
 		placeMode = fsjournal.PlaceCopy
 	}
-	g.Place(primary.Path, destPath, placeMode)
+	// A destination that already is the download's file, linked there by
+	// hand, is adopted: the group never placed it, so no rollback removes
+	// it, and only the catalog changes for it.
+	adopted := false
+	if dinfo, err := os.Lstat(destPath); err == nil && dinfo.Mode().IsRegular() {
+		if sinfo, err := os.Lstat(primary.Path); err == nil && os.SameFile(sinfo, dinfo) {
+			adopted = true
+		}
+	}
+	ops := 0
+	if !adopted {
+		g.Place(primary.Path, destPath, placeMode)
+		ops++
+	}
 	var recycle []fsjournal.OpOption
 	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && len(existingRows) > 0 {
 		// The bin is a configured root; the journal never creates a root,
@@ -475,6 +488,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 			return fail("Prepare replaced file cleanup failed", fmt.Errorf("inspect replaced file %q: %w", leafOld, err))
 		}
 		g.Retire(leafOld, destPath, recycle...)
+		ops++
 		if leafOld != destPath && len(recycle) == 0 && !hasCommittedSameDirStem(leafOld, kept, destPath) {
 			if subs := orphanedSubtitles(leafOld, destPath); len(subs) > 0 {
 				orphans[leafOld] = subs
@@ -483,6 +497,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	}
 	if mode == TransferModeMove {
 		g.RemoveSource(primary.Path, destPath)
+		ops++
 	}
 	// The videos the import does not take stay: rejecting a video proves
 	// nothing about whether it may go. The group records them, and the
@@ -491,21 +506,24 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	for _, path := range besidePrimary(scan) {
 		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 			g.Leave(path)
+			ops++
 		}
 	}
 
-	if err := g.Intend(ctx); err != nil {
-		return fail("File transfer failed", err)
-	}
-	if err := g.Apply(ctx); err != nil {
-		return fail("File transfer failed", err)
+	if ops > 0 {
+		if err := g.Intend(ctx); err != nil {
+			return fail("File transfer failed", err)
+		}
+		if err := g.Apply(ctx); err != nil {
+			return fail("File transfer failed", err)
+		}
 	}
 	verifiedInfo, err := imp.prober.Probe(ctx, destPath)
 	if err != nil {
 		return fail("Post-transfer verification failed", fmt.Errorf("verify placed file: %w", err))
 	}
 	newMovieFile.MediaInfo = verifiedInfo
-	transfer := TransferResult{ModeUsed: mode}
+	transfer := TransferResult{ModeUsed: mode, AlreadyPresent: adopted}
 	for _, p := range g.Placed() {
 		if p.Kind == fsjournal.KindPlace && p.Identity.SysID != "" {
 			if info, err := os.Lstat(primary.Path); err == nil && !p.Identity.Describes(info) {
@@ -533,12 +551,23 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 			return err
 		}
 	}
-	if err := g.Commit(ctx, commit); err != nil {
-		return fail("Database commit failed", err)
+	var report fsjournal.Report
+	var finishErr error
+	if ops == 0 {
+		// Nothing on disk changes: only the catalog does.
+		if err := imp.store.WithDurableTx(ctx, commit); err != nil {
+			return fail("Database commit failed", err)
+		}
+		committed = true
+		// The group never intended anything; closing it only frees the lock.
+		_, _ = g.Close(ctx)
+	} else {
+		if err := g.Commit(ctx, commit); err != nil {
+			return fail("Database commit failed", err)
+		}
+		committed = true
+		report, finishErr = g.Finish(ctx)
 	}
-	committed = true
-
-	report, finishErr := g.Finish(ctx)
 	if finishErr == nil {
 		finishErr = sourceKept(report.Problems)
 	}
