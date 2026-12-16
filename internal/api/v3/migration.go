@@ -152,7 +152,7 @@ func (s *Server) handleRadarrMigration(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSonarrMigration(w http.ResponseWriter, r *http.Request) {
-	req, cleanupPath, extraSecrets, parseStatus, parseErrMsg := s.parseAppMigrationRequest(w, r)
+	req, cleanupPath, extraSecrets, parseStatus, parseErrMsg := s.parseAppMigrationRequest(w, r, true)
 	defer func() {
 		if cleanupPath != "" {
 			_ = os.Remove(cleanupPath)
@@ -202,7 +202,7 @@ func (s *Server) handleSonarrMigration(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProwlarrMigration(w http.ResponseWriter, r *http.Request) {
-	req, cleanupPath, extraSecrets, parseStatus, parseErrMsg := s.parseAppMigrationRequest(w, r)
+	req, cleanupPath, extraSecrets, parseStatus, parseErrMsg := s.parseAppMigrationRequest(w, r, false)
 	defer func() {
 		if cleanupPath != "" {
 			_ = os.Remove(cleanupPath)
@@ -246,7 +246,7 @@ func (s *Server) handleProwlarrMigration(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleBazarrMigration(w http.ResponseWriter, r *http.Request) {
-	req, cleanupPath, extraSecrets, parseStatus, parseErrMsg := s.parseAppMigrationRequest(w, r)
+	req, cleanupPath, extraSecrets, parseStatus, parseErrMsg := s.parseAppMigrationRequest(w, r, false)
 	defer func() {
 		if cleanupPath != "" {
 			_ = os.Remove(cleanupPath)
@@ -333,7 +333,10 @@ func (s *Server) activatePreservedAPIKey(w http.ResponseWriter, r *http.Request,
 	return trimmedKey, nil
 }
 
-func (s *Server) parseAppMigrationRequest(w http.ResponseWriter, r *http.Request) (appMigrationRequest, string, []string, int, string) {
+// parseAppMigrationRequest parses a Sonarr, Prowlarr or Bazarr migration
+// request. Only a route that sets readsMissingFiles (Sonarr) reads
+// skipMissingFiles; the others ignore the field, as before it existed.
+func (s *Server) parseAppMigrationRequest(w http.ResponseWriter, r *http.Request, readsMissingFiles bool) (appMigrationRequest, string, []string, int, string) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil {
 		return appMigrationRequest{}, "", nil, http.StatusUnsupportedMediaType, "Content-Type must be multipart/form-data, application/x-www-form-urlencoded, or application/json"
@@ -349,11 +352,11 @@ func (s *Server) parseAppMigrationRequest(w http.ResponseWriter, r *http.Request
 
 	switch mediaType {
 	case "multipart/form-data":
-		req, cleanupPath, parseStatus, parseErrMsg = s.parseAppMultipartRequest(w, r)
+		req, cleanupPath, parseStatus, parseErrMsg = s.parseAppMultipartRequest(w, r, readsMissingFiles)
 	case "application/json":
 		req, parseStatus, parseErrMsg = parseAppJSONRequest(r)
 	case "application/x-www-form-urlencoded":
-		req, parseStatus, parseErrMsg = parseAppFormRequest(w, r)
+		req, parseStatus, parseErrMsg = parseAppFormRequest(w, r, readsMissingFiles)
 	default:
 		return appMigrationRequest{}, "", nil, http.StatusUnsupportedMediaType, "Content-Type must be multipart/form-data, application/x-www-form-urlencoded, or application/json"
 	}
@@ -364,7 +367,7 @@ func (s *Server) parseAppMigrationRequest(w http.ResponseWriter, r *http.Request
 	return req, cleanupPath, extraSecrets, parseStatus, parseErrMsg
 }
 
-func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request) (appMigrationRequest, string, int, string) {
+func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request, readsMissingFiles bool) (appMigrationRequest, string, int, string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRadarrBackupUploadBytes)
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -399,6 +402,9 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 		}
 
 		name := part.FormName()
+		if name == "skipMissingFiles" && !readsMissingFiles {
+			name = "" // drained like any field this route does not read
+		}
 		switch name {
 		case "file", "backup":
 			if tmpPath != "" {
@@ -526,7 +532,7 @@ func parseAppJSONRequest(r *http.Request) (appMigrationRequest, int, string) {
 	return req, 0, ""
 }
 
-func parseAppFormRequest(w http.ResponseWriter, r *http.Request) (appMigrationRequest, int, string) {
+func parseAppFormRequest(w http.ResponseWriter, r *http.Request, readsMissingFiles bool) (appMigrationRequest, int, string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxMigrationFormFieldBytes*16)
 	if err := r.ParseForm(); err != nil {
 		if isMaxBytesError(err) {
@@ -547,7 +553,11 @@ func parseAppFormRequest(w http.ResponseWriter, r *http.Request) (appMigrationRe
 		FromAPIKey:     fromKey,
 		SourceTimezone: strings.TrimSpace(r.FormValue("sourceTimezone")),
 	}
-	for _, field := range []string{"dryRun", "preserveApiKey", "includeHistory", "skipMissingFiles"} {
+	boolFields := []string{"dryRun", "preserveApiKey", "includeHistory"}
+	if readsMissingFiles {
+		boolFields = append(boolFields, "skipMissingFiles")
+	}
+	for _, field := range boolFields {
 		if raw := strings.TrimSpace(r.FormValue(field)); raw != "" {
 			val, err := strconv.ParseBool(raw)
 			if err != nil {

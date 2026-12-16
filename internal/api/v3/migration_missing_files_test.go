@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -130,4 +132,28 @@ func TestMigrationOfMissingFilesNeedsConfirmationAndSkipsThem(t *testing.T) {
 			t.Fatalf("episode_files after confirmed import = %+v (err=%v), want none", files, err)
 		}
 	})
+}
+
+// skipMissingFiles belongs to the Radarr and Sonarr migrations. The other
+// migration routes ignore the field, whatever its value, as they did before
+// it existed.
+func TestOtherMigrationRoutesIgnoreSkipMissingFiles(t *testing.T) {
+	srv, key := newMigrationTestServer(t)
+	zipBytes := buildTestProwlarrBackupZip(t, "prowlarrkey0011223344556677889900")
+
+	multipart := doAppMultipartMigration(t, srv, "/api/v3/migration/prowlarr", key, "file", "prowlarr_backup.zip", zipBytes,
+		map[string]string{"dryRun": "true", "skipMissingFiles": "not-a-bool"})
+	if multipart.Code != http.StatusOK {
+		t.Fatalf("prowlarr multipart status = %d, body=%s, want 200", multipart.Code, multipart.Body.String())
+	}
+
+	form := url.Values{"fromUrl": {"http://127.0.0.1:1"}, "fromApiKey": {"key"}, "dryRun": {"true"}, "skipMissingFiles": {"not-a-bool"}}
+	req := httptest.NewRequest(http.MethodPost, "/api/v3/migration/prowlarr", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Api-Key", key)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if strings.Contains(rec.Body.String(), "skipMissingFiles") {
+		t.Fatalf("prowlarr form request rejected the field: status %d, body=%s", rec.Code, rec.Body.String())
+	}
 }
