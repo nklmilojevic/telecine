@@ -162,8 +162,9 @@ type StartupRecovery struct {
 // RecoverAtStartup is the single recovery step serving runs before the
 // scheduler starts: it converts cleanup that movie imports left before they
 // ran on the file journal, finishes interrupted journal groups (including
-// their recycle operations, through the roots each group recorded), and
-// removes stale temp files from the data directory and every root folder.
+// their recycle operations, through the roots each group recorded),
+// removes stale temp files from the data directory and every root folder,
+// and then settles the subtitle transfers planned before the journal.
 // The recycle bin is not swept: files there are the user's. An error
 // means the journal could not be recovered and serving must not start.
 func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (StartupRecovery, error) {
@@ -185,11 +186,6 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	// reaches it through the roots each group recorded.
 	converted, err := imp.convertLegacyCleanup(ctx, rootFolders, rootsErr, bins)
 	if err == nil {
-		var sidecars fsjournal.Report
-		sidecars, err = imp.convertLegacyPendingSidecars(ctx)
-		converted.Problems = append(converted.Problems, sidecars.Problems...)
-	}
-	if err == nil {
 		var moves fsjournal.Report
 		moves, err = imp.convertLegacyMovieMoves(ctx, rootFolders)
 		converted.Problems = append(converted.Problems, moves.Problems...)
@@ -202,6 +198,13 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	r.Report = report
 	r.Problems = converted.Problems
 	r.Problems = append(r.Problems, report.Problems...)
+	if err != nil {
+		return r, err
+	}
+	// Only once recovery has rolled back what never committed is a subtitle
+	// at a planned transfer's destination known to be installed.
+	sidecars, err := imp.convertLegacyPendingSidecars(ctx)
+	r.Problems = append(r.Problems, sidecars.Problems...)
 	return r, err
 }
 
