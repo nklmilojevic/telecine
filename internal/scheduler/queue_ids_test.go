@@ -1,0 +1,134 @@
+package scheduler_test
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/jobs"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+)
+
+// TestEachLiveJobOfAReusedDownloadIDHasItsOwnQueueEntry: a client that
+// reuses a download ID lists the new item while the earlier job has not yet
+// been missed for long enough to end. Both are in the queue; removing the
+// newer row acts on the newer job only.
+func TestEachLiveJobOfAReusedDownloadIDHasItsOwnQueueEntry(t *testing.T) {
+	for _, mediaType := range []domain.MediaType{domain.MediaTypeMovie, domain.MediaTypeSeries} {
+		t.Run(string(mediaType), func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			st := openTestStore(t, tmp)
+			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+			var target jobs.New
+			if mediaType == domain.MediaTypeMovie {
+				_, movie := seedTestProfileAndMovie(t, st, filepath.Join(tmp, "movies"), "Dune", 2021, 438631, "tt1160419")
+				target.MovieID = movie.ID
+			} else {
+				_, series, _ := seedTestSeriesAndEpisodes(t, st, filepath.Join(tmp, "tv"), "Fallout", 424823, 1, 1)
+				target.SeriesID = series.ID
+			}
+			row := seedMockDownloadClientRow(t, st, "qbit")
+			client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: domain.DownloadClientKindQBittorrent, Name: row.Name, Enabled: true}}
+			svc, err := scheduler.NewService(scheduler.ServiceConfig{
+				Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+				Clock: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []int64
+			for i, gen := range []string{"gen-old", "gen-new"} {
+				n := target
+				n.ClientID, n.DownloadID, n.Generation = row.ID, "ABC123", gen
+				n.Origin, n.MediaType, n.State = domain.DownloadJobOriginExternal, mediaType, domain.DownloadJobDownloading
+				n.ReleaseTitle = "Release." + gen
+				n.AddedAt = now.Add(time.Duration(i) * time.Minute)
+				job, err := jobs.Create(ctx, st.WriteQueries(), n, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids = append(ids, job.ID)
+			}
+
+			queueIDs := map[string]int64{}
+			if mediaType == domain.MediaTypeMovie {
+				for _, td := range svc.TrackedDownloads() {
+					queueIDs[td.Title] = td.QueueID
+				}
+			} else {
+				for _, td := range svc.ListTVQueue() {
+					queueIDs[td.Title] = td.QueueID
+				}
+			}
+			oldID, newID := queueIDs["Release.gen-old"], queueIDs["Release.gen-new"]
+			if len(queueIDs) != 2 || oldID == 0 || newID == 0 || oldID == newID {
+				t.Fatalf("queue IDs = %v, want two distinct ones", queueIDs)
+			}
+			if oldID != scheduler.QueueItemID(row.ID, "ABC123") {
+				t.Fatalf("the earlier job's queue ID = %d, want the download's %d", oldID, scheduler.QueueItemID(row.ID, "ABC123"))
+			}
+
+			remove := svc.RemoveTrackedDownload
+			if mediaType == domain.MediaTypeSeries {
+				remove = svc.RemoveTVQueueItem
+			}
+			if err := remove(ctx, newID, false, false, true); err != nil {
+				t.Fatal(err)
+			}
+			for i, want := range []domain.DownloadJobState{domain.DownloadJobDownloading, domain.DownloadJobIgnored} {
+				job, err := st.ReadQueries().GetDownloadJob(ctx, ids[i])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if domain.DownloadJobState(job.State) != want {
+					t.Fatalf("job %d (%s) is %s, want %s", job.ID, job.Generation, job.State, want)
+				}
+			}
+		})
+	}
+}
+
+// TestAMovieSearchStopsWhenTheQueueCannotBeRead: the queue is what keeps a
+// release already on its way from being grabbed again, so a search that
+// cannot read it grabs nothing and says why.
+func TestAMovieSearchStopsWhenTheQueueCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openTestStore(t, tmp)
+	_, movie := seedTestProfileAndMovie(t, st, filepath.Join(tmp, "movies"), "Dune", 2021, 438631, "tt1160419")
+	const hash = "0123456789ABCDEF0123456789ABCDEF01234567"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, buildTorznabFeedXML(torznabItemXML("Dune.2021.1080p.WEB-DL.x264-GRP", "guid-dune",
+			"magnet:?xt=urn:btih:"+hash, 1800*1024*1024, hash, 438631, 30)))
+	}))
+	t.Cleanup(srv.Close)
+	seedTorznabIndexer(t, st, "Torznab", srv.URL, 10)
+	row := seedMockDownloadClientRow(t, st, "qbit")
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: domain.DownloadClientKindQBittorrent, Name: row.Name, Enabled: true}}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriterDB().ExecContext(ctx, `ALTER TABLE download_jobs RENAME TO download_jobs_unreadable`); err != nil {
+		t.Fatal(err)
+	}
+	grabbed, err := svc.SearchMovies(ctx, []int64{movie.ID}, true)
+	if err == nil || !strings.Contains(err.Error(), "list download jobs") || grabbed != 0 {
+		t.Fatalf("search = %d, %v; want nothing grabbed and the queue read error", grabbed, err)
+	}
+	if added := client.snapshotAdded(); len(added) != 0 {
+		t.Fatalf("the client was sent %+v without a readable queue", added)
+	}
+}
+

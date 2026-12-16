@@ -104,6 +104,7 @@
     ],
     "queue": [
       {
+        "queueId": 2001498887,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -281,6 +282,7 @@
     ],
     "queue": [
       {
+        "queueId": 2001498887,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -501,6 +503,7 @@
     "notifications": null,
     "queue": [
       {
+        "queueId": 226642874,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -538,6 +541,7 @@
         "updatedAt": "2026-12-15T12:03:00Z"
       },
       {
+        "queueId": 2001498887,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",

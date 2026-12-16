@@ -84,7 +84,7 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 			return a.s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), a.settings.mediaManagement)
 		}
 	}
-	td := trackedFromJob(job, liveProgress{}, false)
+	td := trackedFromJob(queueJob{DownloadJob: job}, liveProgress{}, false)
 	impRes, impErr := a.imp.ImportDownload(ctx, importer.ImportRequest{
 		DownloadID: item.DownloadID, DownloadClientID: p.cfg.ID, Host: p.clientHost, Title: sourceTitle,
 		SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: movie.ID, Protocol: item.Protocol,

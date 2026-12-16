@@ -94,7 +94,14 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 				mfCopy := mf
 				movieCtx.ExistingFile = &mfCopy
 			}
-			movieCtx.Queue = queuedMovieReleases(s.movieQueue(ctx), state.movieByID)
+			queue, qerr := s.movieQueue(ctx)
+			if qerr != nil {
+				// Without the queue a release already on its way would be
+				// grabbed again.
+				res.GrabErrors = append(res.GrabErrors, fmt.Sprintf("movie %d: %v", movie.ID, qerr))
+				continue
+			}
+			movieCtx.Queue = queuedMovieReleases(queue, state.movieByID)
 
 			decisions := s.engine.Evaluate(mReleases, movieCtx)
 			ranked := decision.PrioritizeWithContext(decisions, movieCtx)

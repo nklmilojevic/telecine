@@ -112,6 +112,7 @@
     ],
     "queue": [
       {
+        "queueId": 1269169957,
         "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
         "downloadClientId": 1,
         "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
@@ -138,7 +139,6 @@
         },
         "addedAt": "2026-12-15T12:01:00Z",
         "updatedAt": "2026-12-15T12:01:00Z",
-        "queueId": 1269169957,
         "mediaType": "series",
         "seriesId": 1,
         "episodeIds": [
@@ -345,6 +345,7 @@
     ],
     "queue": [
       {
+        "queueId": 1269169957,
         "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
         "downloadClientId": 1,
         "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
@@ -371,7 +372,6 @@
         },
         "addedAt": "2026-12-15T12:01:00Z",
         "updatedAt": "2026-12-15T12:01:00Z",
-        "queueId": 1269169957,
         "mediaType": "series",
         "seriesId": 1,
         "episodeIds": [
@@ -380,6 +380,7 @@
         "seasonNumber": 1
       },
       {
+        "queueId": 1556649549,
         "id": "191B56CBD701DB0B28DCEB52AFCD8BDCFC3F7441",
         "downloadClientId": 1,
         "title": "Fallout.S01E02.1080p.BluRay.x264-GRP",
@@ -406,7 +407,6 @@
         },
         "addedAt": "2026-12-15T12:02:00Z",
         "updatedAt": "2026-12-15T12:02:00Z",
-        "queueId": 1556649549,
         "mediaType": "series",
         "seriesId": 1,
         "episodeIds": [

@@ -62,6 +62,7 @@
     "notifications": null,
     "queue": [
       {
+        "queueId": 936065052,
         "id": "892F3734AFC0DCD7C53E6D7B5D026A26BA18FD8E",
         "downloadClientId": 1,
         "title": "Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP",
@@ -96,7 +97,6 @@
         },
         "addedAt": "2026-12-15T11:00:00Z",
         "updatedAt": "2026-12-15T12:01:00Z",
-        "queueId": 936065052,
         "mediaType": "series",
         "seriesId": 0
       }
