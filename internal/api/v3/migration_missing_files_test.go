@@ -28,6 +28,7 @@ var missingMovieFileSQL = []string{
 var missingEpisodeFileSQL = []string{
 	`CREATE TABLE EpisodeFiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, SeasonNumber INTEGER NOT NULL, RelativePath TEXT NOT NULL, Size INTEGER NOT NULL, DateAdded DATETIME NOT NULL, OriginalFilePath TEXT, SceneName TEXT, ReleaseGroup TEXT, Quality TEXT NOT NULL, Language INTEGER NOT NULL, MediaInfo TEXT)`,
 	`INSERT INTO EpisodeFiles (Id, SeriesId, SeasonNumber, RelativePath, Size, DateAdded, Quality, Language) VALUES (7, 1, 1, 'Season 01/Breaking Bad - S01E01.mkv', 1000, '2024-01-01 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', 1)`,
+	`UPDATE Episodes SET EpisodeFileId = 7 WHERE SeriesId = 1 AND SeasonNumber = 1 AND EpisodeNumber = 1`,
 }
 
 func newMigrationTestServer(t *testing.T) (*Server, string) {
@@ -141,6 +142,10 @@ func TestMigrationOfMissingFilesNeedsConfirmationAndSkipsThem(t *testing.T) {
 		}
 		if files, err := srv.store.ReadQueries().ListEpisodeFiles(ctx); err != nil || len(files) != 0 {
 			t.Fatalf("episode_files after confirmed import = %+v (err=%v), want none", files, err)
+		}
+		var episodes, linked int
+		if err := srv.store.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*), COUNT(episode_file_id) FROM episodes WHERE season_number = 1 AND episode_number = 1`).Scan(&episodes, &linked); err != nil || episodes != 1 || linked != 0 {
+			t.Fatalf("S01E01 rows = %d, linked = %d, err = %v; want the episode imported without its skipped file", episodes, linked, err)
 		}
 	})
 }

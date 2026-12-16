@@ -130,3 +130,24 @@ func TestStartupKeepsAnUncommittedLegacyCrossDeviceMoveWhileItsFoldersAreMissing
 	}
 	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
 }
+
+// A committed cross-device move published its destination; another folder
+// has since taken the destination's vacated staging name. Recovery removes
+// the verified staged source and leaves that folder alone.
+func TestStartupLeavesAFolderThatReusedACommittedMovesDestinationStagingName(t *testing.T) {
+	e := newLegacyEnv(t)
+	_, staging, destStaging, dest := e.crossDeviceMove(true)
+	if err := os.Rename(destStaging, filepath.Join(e.dir, "vacated")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	e.write("tv/.telecine-dest-1/sentinel.txt", "someone else's")
+
+	if r := e.startup(""); len(r.Problems) != 0 {
+		t.Fatalf("problems = %+v", r.Problems)
+	}
+	if exists(t, staging) {
+		t.Fatal("the verified staged source was kept")
+	}
+	assertFile(t, filepath.Join(destStaging, "sentinel.txt"), "someone else's")
+	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
+}
