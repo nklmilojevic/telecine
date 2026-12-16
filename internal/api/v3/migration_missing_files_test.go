@@ -307,3 +307,18 @@ func TestMigrationRejectsPreviewWhoseMissingFilesAllReappeared(t *testing.T) {
 		t.Fatalf("rejected apply wrote movie files %+v (err=%v), want none", f, err)
 	}
 }
+
+// The JSON parser of a route that does not read the missing-file fields
+// ignores them like any unknown field, whatever their type.
+func TestOtherMigrationRoutesIgnoreMissingFileFieldsInJSON(t *testing.T) {
+	srv, key := newMigrationTestServer(t)
+	body := `{"fromUrl":"http://127.0.0.1:1","fromApiKey":"key","dryRun":true,"skipMissingFiles":"yes","reviewedMissingFiles":123}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v3/migration/prowlarr", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Api-Key", key)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if strings.Contains(rec.Body.String(), "MissingFiles") || strings.Contains(rec.Body.String(), "invalid JSON") {
+		t.Fatalf("prowlarr JSON request rejected the fields: status %d, body=%s", rec.Code, rec.Body.String())
+	}
+}

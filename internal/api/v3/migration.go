@@ -78,6 +78,13 @@ type appMigrationJSONRequest struct {
 	DryRun         bool   `json:"dryRun"`
 	IncludeHistory bool   `json:"includeHistory"`
 	PreserveAPIKey bool   `json:"preserveApiKey"`
+}
+
+// appMissingFilesJSONRequest is the JSON body of a route that reads the
+// missing-file fields (Sonarr). Other routes decode appMigrationJSONRequest
+// alone, so these fields stay unknown and ignored there.
+type appMissingFilesJSONRequest struct {
+	appMigrationJSONRequest
 	// SkipMissingFiles confirms skipping the files the dry run listed as missing.
 	SkipMissingFiles bool `json:"skipMissingFiles"`
 	// ReviewedMissingFiles is the dry run's missingFilesFingerprint: the
@@ -362,7 +369,7 @@ func (s *Server) parseAppMigrationRequest(w http.ResponseWriter, r *http.Request
 	case "multipart/form-data":
 		req, cleanupPath, parseStatus, parseErrMsg = s.parseAppMultipartRequest(w, r, readsMissingFiles)
 	case "application/json":
-		req, parseStatus, parseErrMsg = parseAppJSONRequest(r)
+		req, parseStatus, parseErrMsg = parseAppJSONRequest(r, readsMissingFiles)
 	case "application/x-www-form-urlencoded":
 		req, parseStatus, parseErrMsg = parseAppFormRequest(w, r, readsMissingFiles)
 	default:
@@ -513,9 +520,13 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 	return req, "", 0, ""
 }
 
-func parseAppJSONRequest(r *http.Request) (appMigrationRequest, int, string) {
-	var body appMigrationJSONRequest
-	if err := decodeJSON(r, &body); err != nil {
+func parseAppJSONRequest(r *http.Request, readsMissingFiles bool) (appMigrationRequest, int, string) {
+	var body appMissingFilesJSONRequest
+	var dst any = &body.appMigrationJSONRequest
+	if readsMissingFiles {
+		dst = &body
+	}
+	if err := decodeJSON(r, dst); err != nil {
 		return appMigrationRequest{}, http.StatusBadRequest, err.Error()
 	}
 	fromURL := strings.TrimSpace(body.FromURL)
