@@ -46,6 +46,9 @@ func dirsSynced(fsys pathFS, root, dir string, create bool) error {
 		if err != nil {
 			return err
 		}
+		if ok && info.Mode()&fs.ModeSymlink != 0 {
+			return refuse("%q: %w", d, ErrSymlinkInPath)
+		}
 		if ok && !info.IsDir() {
 			return fmt.Errorf("%q is not a directory", d)
 		}
