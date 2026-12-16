@@ -56,6 +56,7 @@ func (s *Server) handleListQueue(w http.ResponseWriter, r *http.Request) {
 	protocolFilter := strings.ToLower(strings.TrimSpace(q.Get("protocol")))
 	statusFilter := parseStringSetQuery(r, "status")
 
+	s.refreshQueue(ctx)
 	items, err := s.buildQueueResources(ctx, includeUnknown, includeMovie, movieIDFilter, protocolFilter, statusFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -83,6 +84,7 @@ func (s *Server) handleQueueDetails(w http.ResponseWriter, r *http.Request) {
 		movieFilter = map[int64]struct{}{mid: {}}
 	}
 
+	s.refreshQueue(ctx)
 	items, err := s.buildQueueResources(ctx, movieFilter == nil, includeMovie, movieFilter, "", nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -182,6 +184,21 @@ func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct{}{})
 }
 
+// refreshQueue polls the clients of active downloads, at most every three
+// seconds, before a queue request renders.
+func (s *Server) refreshQueue(ctx context.Context) {
+	if s.service != nil {
+		s.service.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
+	}
+}
+
+// QueueRecords is every record GET /api/v3/queue?includeUnknownMovieItems=true
+// renders, unpaged and without polling the clients first: the queue as
+// the scheduler holds it now.
+func (s *Server) QueueRecords(ctx context.Context) ([]QueueResource, error) {
+	return s.buildQueueResources(ctx, true, false, nil, "", nil)
+}
+
 func (s *Server) buildQueueResources(
 	ctx context.Context,
 	includeUnknown bool,
@@ -193,8 +210,6 @@ func (s *Server) buildQueueResources(
 	if s.service == nil {
 		return []QueueResource{}, nil
 	}
-
-	s.service.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
 
 	tracked := s.service.TrackedDownloads()
 	if len(tracked) == 0 {

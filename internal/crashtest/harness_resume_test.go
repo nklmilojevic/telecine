@@ -185,6 +185,7 @@ func TestQueueSnapshotLeavesOutLiveProgress(t *testing.T) {
 		DownloadID: "DL1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP", Category: "movies",
 		Protocol: w.Client.Protocol(), Status: download.ItemStatusDownloading, OutputPath: filepath.Join(w.Downloads, "Arrival.2016.1080p.WEB-DL.x264-GRP"),
 		AddedAt: &added, TotalSize: 1000, RemainingSize: 600, RemainingTime: &left, ClientStatus: "downloading",
+		ClientStatusDetail: "3 of 5 pieces",
 	})
 	svc, err := w.service(Scenario{}, NewCrasher(w.Dir, 0))
 	if err != nil {
@@ -201,7 +202,7 @@ func TestQueueSnapshotLeavesOutLiveProgress(t *testing.T) {
 	if len(before.Movies) != 1 || before.Movies[0]["downloadId"] != "DL1" || len(before.TV) != 0 {
 		t.Fatalf("snapshot %+v, want the one movie download", before)
 	}
-	for _, k := range liveQueueFields {
+	for _, k := range []string{"sizeleft", "timeleft", "estimatedCompletionTime", "clientStatus", "clientStatusDetail"} {
 		if _, ok := before.Movies[0][k]; ok {
 			t.Errorf("snapshot keeps live field %q", k)
 		}
@@ -326,5 +327,104 @@ func TestAResumedRunThatIgnoresItsContextTimesOut(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run waited on a resumed run that ignores its context")
+	}
+}
+
+// Taking a snapshot polls no client: a report the client changed since the
+// last poll is not in it, however long ago that poll was.
+func TestQueueSnapshotDoesNotPollTheClient(t *testing.T) {
+	ctx := context.Background()
+	w, err := newWorld(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Store.Close() }()
+	if _, err := addArrival(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	if err := offerDownloading(w, arrival1080, "movies"); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := w.service(Scenario{}, NewCrasher(w.Dir, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+	if err := poll(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	items, err := w.Client.GetItems(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("client lists %v, %v", items, err)
+	}
+	items[0].RemainingSize = 100
+	w.Client.SetItems(items...)
+	w.Now = w.Now.Add(time.Hour)
+	snap, err := w.LiveQueueSnapshot(ctx, w.Store, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Movies) != 1 || snap.Movies[0]["sizeleft"] != 600.0 {
+		t.Fatalf("snapshot %v, want the last poll's 600 bytes left", snap.Movies)
+	}
+}
+
+// A paged response that does not hold every record is not a snapshot.
+func TestAPartialQueuePageIsRefused(t *testing.T) {
+	for body, ok := range map[string]bool{
+		`{"totalRecords":1,"records":[{"id":1}]}`: true,
+		`{"totalRecords":0,"records":[]}`:         true,
+		`{"totalRecords":2,"records":[{"id":1}]}`: false,
+		`{"records":[{"id":1}]}`:                  false,
+		`{"totalRecords":1,"records":[{"id":1}]`:  false,
+	} {
+		if _, err := wholePage([]byte(body)); (err == nil) != ok {
+			t.Errorf("wholePage(%s) err = %v, want ok %v", body, err, ok)
+		}
+	}
+}
+
+// The TV snapshot is the Sonarr queue clients read: fields the Sonarr
+// handler derives, such as the episode and whether it has a file, are in it.
+func TestTheTVSnapshotIsTheSonarrQueue(t *testing.T) {
+	ctx := context.Background()
+	w, err := newWorld(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Store.Close() }()
+	series, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := offerDownloading(w, severance1080, "tv"); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := w.service(Scenario{}, NewCrasher(w.Dir, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+	if err := poll(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := w.LiveQueueSnapshot(ctx, w.Store, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.TV) != 1 {
+		t.Fatalf("TV queue %v, want one record", snap.TV)
+	}
+	rec := snap.TV[0]
+	for field, want := range map[string]any{
+		"seriesId": float64(series.ID), "episodeHasFile": false, "trackedDownloadState": "downloading",
+		"estimatedCompletionTime": w.Now.Add(30 * time.Minute).UTC().Format(time.RFC3339),
+	} {
+		if rec[field] != want {
+			t.Errorf("%s = %v, want %v", field, rec[field], want)
+		}
+	}
+	if rec["episodeId"] == nil {
+		t.Errorf("episodeId missing from %v", rec)
 	}
 }

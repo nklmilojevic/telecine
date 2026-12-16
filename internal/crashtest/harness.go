@@ -40,6 +40,9 @@ type World struct {
 	// FS is the filesystem the run's services change files through, with
 	// the crasher's abort points.
 	FS fsjournal.FS
+	// CrashedAt is the abort point the run stopped at, nil while it runs
+	// and once it completed. WhileDown and Verify can read it.
+	CrashedAt *Step
 }
 
 // Scenario is one lifecycle operation run against a fresh World.
@@ -213,6 +216,7 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	// the client's, not Telecine's, and must not park on the dead process's
 	// abort point. A call already parked there captured its hooks earlier.
 	w.Client.setRemovalHooks(nil, nil)
+	w.CrashedAt = out.Step
 	// WhileDown may read the store as the process left it, so it runs
 	// before a finished run's store is closed.
 	if sc.WhileDown != nil {

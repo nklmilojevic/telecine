@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nklmilojevic/telecine/internal/api/sonarr"
+	"github.com/nklmilojevic/telecine/internal/api/sonarrqueue"
 	v3 "github.com/nklmilojevic/telecine/internal/api/v3"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -17,70 +19,121 @@ import (
 
 // QueueSnapshot is the download queue as serving shows it, without the
 // fields only a live client poll can fill: what a restart must reproduce.
-// Movies are the Radarr /api/v3/queue records; TV is the scheduler's TV
-// queue, which the Sonarr adapter renders field for field.
+// Movies are the Radarr /api/v3/queue records, TV the Sonarr ones, both
+// rendered by the serving handlers.
 type QueueSnapshot struct {
 	Movies []map[string]any
 	TV     []map[string]any
 }
 
-// liveQueueFields are filled from the client's progress report.
-var liveQueueFields = []string{"sizeleft", "sizeLeft", "timeleft", "timeLeft", "estimatedCompletionTime", "clientStatus", "clientStatusDetail", "updatedAt"}
+// liveQueueFields are filled from the client's progress report; the Radarr
+// and Sonarr queues name them alike.
+var liveQueueFields = []string{"sizeleft", "timeleft", "estimatedCompletionTime", "clientStatus", "clientStatusDetail"}
 
 const snapshotAPIKey = "crashtest-queue-snapshot"
 
 // QueueSnapshot reads the queue that svc, serving st, shows now, without
-// the fields the client's progress fills.
+// the fields the client's progress fills. Taking it polls no client, so it
+// changes nothing it measures.
 func (w *World) QueueSnapshot(ctx context.Context, st *store.Store, svc *scheduler.Service) (QueueSnapshot, error) {
 	return w.queueSnapshot(ctx, st, svc, liveQueueFields)
 }
 
-// LiveQueueSnapshot is QueueSnapshot with the progress fields, all but the
-// time of the last update.
+// LiveQueueSnapshot is QueueSnapshot with the progress fields.
 func (w *World) LiveQueueSnapshot(ctx context.Context, st *store.Store, svc *scheduler.Service) (QueueSnapshot, error) {
-	return w.queueSnapshot(ctx, st, svc, []string{"updatedAt"})
+	return w.queueSnapshot(ctx, st, svc, nil)
 }
 
 func (w *World) queueSnapshot(ctx context.Context, st *store.Store, svc *scheduler.Service, drop []string) (QueueSnapshot, error) {
 	cfg := config.Default()
 	cfg.APIKey = snapshotAPIKey
-	srv, err := v3.NewServer(v3.ServerConfig{Config: &cfg, Store: st, Service: svc, Now: w.clock})
+	radarr, err := v3.NewServer(v3.ServerConfig{Config: &cfg, Store: st, Service: svc, Now: w.clock})
 	if err != nil {
 		return QueueSnapshot{}, err
 	}
-	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v3/queue?includeUnknownMovieItems=true&page=1&pageSize=1000", nil)
+	movies, err := radarr.QueueRecords(ctx)
+	if err != nil {
+		return QueueSnapshot{}, fmt.Errorf("movie queue: %w", err)
+	}
+	movieRecords, err := asRecords(movies)
+	if err != nil {
+		return QueueSnapshot{}, err
+	}
+	tv, err := sonarr.NewServer(sonarr.ServerConfig{
+		Config: &cfg, APIKey: snapshotAPIKey, Store: st, Now: w.clock,
+		CommandExecutor: tvQueueOnly{svc: svc, w: w},
+	})
+	if err != nil {
+		return QueueSnapshot{}, err
+	}
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v3/queue?includeUnknownSeriesItems=true&page=1&pageSize=100000", nil)
 	req.Header.Set("X-Api-Key", snapshotAPIKey)
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	tv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		return QueueSnapshot{}, fmt.Errorf("GET /api/v3/queue: status %d: %s", rec.Code, strings.TrimSpace(rec.Body.String()))
+		return QueueSnapshot{}, fmt.Errorf("GET sonarr /api/v3/queue: status %d: %s", rec.Code, strings.TrimSpace(rec.Body.String()))
 	}
-	var page struct {
-		Records []map[string]any `json:"records"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
-		return QueueSnapshot{}, fmt.Errorf("decode queue: %w", err)
-	}
-	tv, err := json.Marshal(svc.ListTVQueue())
+	tvRecords, err := wholePage(rec.Body.Bytes())
 	if err != nil {
-		return QueueSnapshot{}, err
+		return QueueSnapshot{}, fmt.Errorf("sonarr queue: %w", err)
 	}
-	var tvRecords []map[string]any
-	if err := json.Unmarshal(tv, &tvRecords); err != nil {
-		return QueueSnapshot{}, err
-	}
-	return QueueSnapshot{Movies: without(page.Records, drop, "id"), TV: without(tvRecords, drop, "queueId")}, nil
+	return QueueSnapshot{Movies: without(movieRecords, drop), TV: without(tvRecords, drop)}, nil
 }
 
-// without drops the fields of each record and orders the records by idKey.
-func without(records []map[string]any, fields []string, idKey string) []map[string]any {
+// tvQueueOnly serves the Sonarr queue from svc through the serving mapping,
+// with the world's clock and without polling the clients. Nothing else of
+// the executor is used.
+type tvQueueOnly struct {
+	sonarr.TVCommandExecutor
+	svc *scheduler.Service
+	w   *World
+}
+
+func (q tvQueueOnly) ListQueue(context.Context) ([]sonarr.QueueEntry, error) {
+	return sonarrqueue.Entries(q.svc.ListTVQueue(), q.w.clock()), nil
+}
+
+// asRecords is v as JSON objects.
+func asRecords(v any) ([]map[string]any, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// wholePage decodes a paged queue response, refusing one that does not hold
+// every record: a snapshot of part of the queue is not the queue.
+func wholePage(body []byte) ([]map[string]any, error) {
+	var page struct {
+		TotalRecords *int             `json:"totalRecords"`
+		Records      []map[string]any `json:"records"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if page.TotalRecords == nil {
+		return nil, fmt.Errorf("response has no totalRecords")
+	}
+	if *page.TotalRecords != len(page.Records) {
+		return nil, fmt.Errorf("page holds %d of %d records", len(page.Records), *page.TotalRecords)
+	}
+	return page.Records, nil
+}
+
+// without drops the fields of each record and orders the records by id.
+func without(records []map[string]any, fields []string) []map[string]any {
 	for _, r := range records {
 		for _, k := range fields {
 			delete(r, k)
 		}
 	}
 	slices.SortFunc(records, func(a, b map[string]any) int {
-		return strings.Compare(fmt.Sprint(a[idKey]), fmt.Sprint(b[idKey]))
+		return strings.Compare(fmt.Sprint(a["id"]), fmt.Sprint(b["id"]))
 	})
 	if records == nil {
 		records = []map[string]any{}
