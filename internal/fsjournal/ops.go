@@ -779,9 +779,11 @@ func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) e
 func (j *Journal) removeTemp(o *op, path string) error {
 	tmp := opTempPath(path, o.id)
 	info, ok, err := exists(j.fs, tmp)
-	if err != nil || !ok || !info.Mode().IsRegular() || !o.dstID.sameInode(j.fs, info) {
-		// Only the op's recorded copy is removed here; any other file at
-		// the name is left to the startup sweep of reserved temp names.
+	if err != nil || !ok || !info.Mode().IsRegular() {
+		// The name ends in TempFileSuffix and carries the op's row id: it
+		// is reserved for the journal, and Recover sweeps every such file.
+		// A copy a crash cut short has no recorded identity yet, and must
+		// still go, or the directory the group made could not be undone.
 		return err
 	}
 	if err := j.fs.Remove(tmp); err != nil {
@@ -856,6 +858,12 @@ func (j *Journal) removeDir(o *op) error {
 	}
 	if !info.IsDir() || !o.srcID.sameInode(fsys, info) {
 		return refuse("%q is not the recorded directory", o.src)
+	}
+	// A removal the service could not flush would stay open for good.
+	if err := fsys.SyncDir(parent); errors.Is(err, fs.ErrPermission) {
+		return refuse("cannot flush %q to remove %q durably: %v", parent, o.src, err)
+	} else if err != nil {
+		return fmt.Errorf("flush directory %q: %w", parent, err)
 	}
 	// rmdir refuses a directory that holds anything, and needs no access
 	// to the directory itself.

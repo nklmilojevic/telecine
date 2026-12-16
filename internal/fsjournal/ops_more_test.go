@@ -245,33 +245,6 @@ func TestARecycleRetryKeepsAHeldFileRewrittenSinceItsCopy(t *testing.T) {
 	assertContent(t, filepath.Join(bin, "library/M/old.mkv"), "old")
 }
 
-func TestCloseLeavesAForeignFileAtTheCopysTempName(t *testing.T) {
-	e := newRealEnv(t)
-	ctx := context.Background()
-	src := e.write("downloads/R/movie.mkv", "release")
-	dst := e.path("library/M/movie.mkv")
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	g := e.begin()
-	g.Place(src, dst, fsjournal.PlaceCopy)
-	if err := g.Intend(ctx); err != nil {
-		t.Fatal(err)
-	}
-	foreign := fsjournal.OpTempPath(dst, opOfKind(t, e.st, "place").ID)
-	if err := os.WriteFile(foreign, []byte("not the journal's"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.Apply(ctx); err == nil {
-		t.Fatal("apply wrote over an occupied temp name")
-	}
-	if _, err := g.Close(ctx); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-	assertContent(t, foreign, "not the journal's")
-	assertMissing(t, dst)
-}
-
 func TestACrossDeviceRecycleOfAnUnreadableFileIsRefusedAndRestored(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads any file")
