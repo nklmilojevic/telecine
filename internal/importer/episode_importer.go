@@ -325,18 +325,23 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		destinationNoOp bool
 	}
 	// sidecars reserve room for the longest sidecar name that follows the
-	// video's name. A name that fits only with the video's own extension, as
-	// an unrenamed long release's, is kept; it returns the sidecars it holds
-	// and those it cannot, which stay in the download.
+	// video's name. When no name leaves that much room, the next shorter
+	// sidecar name is tried, down to the video's own extension, as an
+	// unrenamed long release's needs; it returns the sidecars it holds and
+	// those it cannot, which stay in the download.
 	destinationPath := func(item preparedEpisodeCandidate, sidecars []sidecarMatch) (string, []sidecarMatch, []sidecarMatch, error) {
 		ext := filepath.Ext(item.cand.Path)
 		budget := nameBudget(ext, sidecars)
 		rawPath := organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, budget, item.matchedCFs)
 		var unfit []sidecarMatch
 		if rawPath == "" && budget != ext {
-			budget = ext
-			rawPath = organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, ext, item.matchedCFs)
-			sidecars, unfit = fitSidecars(rawPath, ext, sidecars)
+			for _, shorter := range shorterNameBudgets(ext, sidecars, budget) {
+				budget = shorter
+				if rawPath = organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, budget, item.matchedCFs); rawPath != "" {
+					break
+				}
+			}
+			sidecars, unfit = fitSidecars(strings.TrimSuffix(rawPath, budget)+ext, ext, sidecars)
 		}
 		if rawPath != "" {
 			rawPath = strings.TrimSuffix(rawPath, budget) + ext
@@ -502,7 +507,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				unplaced = append(unplaced, filepath.Clean(m.source))
 				result.Unplaced = append(result.Unplaced, SkippedImportFile{
 					Path:   m.source,
-					Reason: fmt.Sprintf("%q cannot be named after %q within %d bytes", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes),
+					Reason: fmt.Sprintf("%q cannot be named after %q within the file name (%d bytes) and full path (%d bytes) limits", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes, organizer.MaxFilePathBytes),
 				})
 			}
 			existing, _, err := matchingEpisodeDestination(item.cand.Path, item.destinationPath, item.matchedEpisodes, existingByID)
@@ -1185,8 +1190,9 @@ type episodeVideo struct {
 	// kept are the library files that stay after the import; a retired
 	// video's subtitles that share a name with one of them are kept too.
 	kept map[string]struct{}
-	// needDigest asks for the placed file's content digest, which subtitle
-	// bindings verify.
+	// needDigest asks for the placed file's content digest, which the
+	// import receipt of a video the library already held as a hard link
+	// records and its removal proof verifies.
 	needDigest bool
 	// jobID is the download job the group is for, 0 for none.
 	jobID       int64
