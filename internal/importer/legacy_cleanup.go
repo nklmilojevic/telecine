@@ -848,9 +848,11 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 	} else if err != nil {
 		return nil, fmt.Sprintf("read %q: %v", dir, err)
 	}
-	// held are the holds with an original parked in them; emptied are those
-	// the old code unlinked its original from and stopped before removing.
-	var held, emptied []string
+	// held are the holds with an original parked in them; the others may
+	// be ones the old code unlinked its original from and stopped before
+	// removing. Only a hold whose name this action derives is listed, so an
+	// unrelated hold the service cannot read stops nothing.
+	var held, others []string
 	for _, e := range entries {
 		if !e.IsDir() || !fsjournal.IsHoldDir(e.Name()) {
 			continue
@@ -862,15 +864,9 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Sprintf("inspect hold %q: %v", holdDir, err)
 		}
-		inside, err := os.ReadDir(holdDir)
-		if err != nil {
-			return nil, fmt.Sprintf("read hold %q: %v", holdDir, err)
-		}
-		if len(inside) == 0 {
-			emptied = append(emptied, e.Name())
-		}
+		others = append(others, e.Name())
 	}
-	if len(held) == 0 && len(emptied) == 0 {
+	if len(held) == 0 && len(others) == 0 {
 		return nil, ""
 	}
 	copies, why := p.legacyRecycleCopies(logical, bin)
@@ -881,8 +877,17 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 		for _, spelling := range uniquePaths(src, physicalPath(src)) {
 			name := filepath.Base(filepath.Dir(newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, spelling, copied, a.Identity).sourceHoldPath(spelling)))
 			parked := slices.Contains(held, name)
-			if !parked && !slices.Contains(emptied, name) {
-				continue
+			if !parked {
+				if !slices.Contains(others, name) {
+					continue
+				}
+				inside, err := os.ReadDir(filepath.Join(dir, name))
+				if err != nil {
+					return nil, fmt.Sprintf("read hold %q: %v", filepath.Join(dir, name), err)
+				}
+				if len(inside) > 0 {
+					continue
+				}
 			}
 			hold := filepath.Join(dir, name, base)
 			if !parked {
