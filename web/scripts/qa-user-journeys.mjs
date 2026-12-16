@@ -2049,7 +2049,6 @@ async function main() {
 						durationMs: Date.now() - start,
 						detail: summary || 'OK'
 					});
-					console.log(`✓ [${j.num}/${JOURNEYS.length}] PASS (${Date.now() - start}ms) — ${summary || 'OK'}`);
 				}
 			} catch (err) {
 				const shot = await captureFailureScreenshot(page, j.num, j.name);
@@ -2084,6 +2083,11 @@ async function main() {
 					(r.status === 'PASS' ? '' : `\n${r.detail}`);
 				r.status = 'FAIL';
 				console.error(`✗ [${j.num}/${JOURNEYS.length}] doctor FAIL`);
+			}
+			// PASS only once doctor has passed too.
+			const result = results[results.length - 1];
+			if (result.status === 'PASS') {
+				console.log(`✓ [${j.num}/${JOURNEYS.length}] PASS (${result.durationMs}ms) — ${result.detail}`);
 			}
 		}
 
