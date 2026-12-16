@@ -3,6 +3,7 @@ package importer
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -647,23 +649,24 @@ func episodeFileFromSQLC(row sqlc.EpisodeFile) (domain.EpisodeFile, error) {
 
 // missingFileBackups lists the pre-journal backups, such as a subtitle's,
 // beside the series' catalogued videos whose original file is missing: an
-// old replacement stopped after moving it aside. Neither is touched; the
-// user is told (I6).
+// old replacement stopped after moving it aside. Only a backup named after
+// a catalogued video beside it is listed; a backup reported already is not
+// listed again. Neither is touched; the user is told (I6).
 func missingFileBackups(rows []sqlc.EpisodeFile, seriesDir string, reported []fsjournal.Problem) ([]fsjournal.Problem, error) {
 	seen := make(map[string]bool, len(reported))
 	for _, p := range reported {
-		seen[filepath.Base(p.Path)] = true
+		seen[resolvedBackupKey(p.Path)] = true
 	}
-	dirs := make(map[string]bool)
+	stems := make(map[string][]string)
 	for _, row := range rows {
 		if p := storedRowPath(row.Path, row.RelativePath, seriesDir); p != "" {
 			if dir, err := EnsureContained(seriesDir, filepath.Dir(p)); err == nil {
-				dirs[dir] = true
+				stems[dir] = append(stems[dir], strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)))
 			}
 		}
 	}
 	var kept []fsjournal.Problem
-	for _, dir := range slices.Sorted(maps.Keys(dirs)) {
+	for _, dir := range slices.Sorted(maps.Keys(stems)) {
 		entries, err := os.ReadDir(dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -676,18 +679,72 @@ func missingFileBackups(rows []sqlc.EpisodeFile, seriesDir string, reported []fs
 			if !ok || !e.Type().IsRegular() || IsVideoFile(untaggedBackupName(name)) {
 				continue
 			}
+			backup := filepath.Join(dir, e.Name())
+			if seen[resolvedBackupKey(backup)] {
+				continue
+			}
+			if prefix, shortened := shortenedBackupPrefix(e.Name()); shortened {
+				// The name kept only the start of the original's and a
+				// digest of it, so the original's name is not known.
+				if slices.ContainsFunc(stems[dir], func(stem string) bool { return sharesStem(stem, prefix) }) {
+					kept = append(kept, fsjournal.Problem{Path: backup,
+						Reason: "pre-journal backup whose name was shortened, so the name of the file it backs up is not known; move it back beside its video under that name if it belongs there"})
+				}
+				continue
+			}
 			original := filepath.Join(dir, name)
-			if seen[e.Name()] {
+			originalStem := strings.TrimSuffix(name, filepath.Ext(name))
+			if !slices.ContainsFunc(stems[dir], func(stem string) bool { return ownsSidecar(stem, originalStem) }) {
 				continue
 			}
 			if _, err := os.Lstat(original); !errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			kept = append(kept, fsjournal.Problem{Path: filepath.Join(dir, e.Name()),
+			kept = append(kept, fsjournal.Problem{Path: backup,
 				Reason: fmt.Sprintf("pre-journal backup of the missing %q; rename it back if it belongs there", original)})
 		}
 	}
 	return kept, nil
+}
+
+// resolvedBackupKey is path with its directory resolved, so two spellings
+// of one backup's path compare equal.
+func resolvedBackupKey(path string) string {
+	path = filepath.Clean(path)
+	if dir, err := resolvePathWithMissingTail(filepath.Dir(path)); err == nil {
+		return filepath.Join(dir, filepath.Base(path))
+	}
+	return path
+}
+
+// shortenedBackupPrefix reports whether name is a backup name a released
+// version shortened to fit the file name limit, as suffixedPathForDest
+// does, and the start of the original name it kept: the original's name
+// cut short, a dot and 16 hexadecimal digits of its digest.
+func shortenedBackupPrefix(name string) (string, bool) {
+	rest, ok := strings.CutSuffix(name, BackupFileSuffix)
+	if !ok || len(name) <= maxTempNameLen-utf8.UTFMax {
+		return "", false
+	}
+	i := strings.LastIndexByte(rest, '.')
+	if i < 0 {
+		return "", false
+	}
+	digest := rest[i+1:]
+	if len(digest) != 16 || strings.ToLower(digest) != digest {
+		return "", false
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return "", false
+	}
+	return rest[:i], true
+}
+
+// sharesStem reports whether a video named stem could be the start of a
+// shortened name prefix, or prefix the start of stem, case-folded.
+func sharesStem(stem, prefix string) bool {
+	s, p := strings.ToLower(stem), strings.ToLower(prefix)
+	return p != "" && (strings.HasPrefix(s, p) || strings.HasPrefix(p, s))
 }
 
 // untaggedBackupName drops the catalog row tag a released version put after
