@@ -27,9 +27,12 @@ fi
 echo "[qa] Building Telecine and sandbox binaries..."
 (cd "${ROOT_DIR}" && go build -o "${TELECINE_BIN}" ./cmd/telecine && go build -o "${SANDBOX_BIN}" ./qa/sandbox)
 
+mkdir -p "${WORK_DIR}"
+# Absolute, so the sandbox, doctor and the Node runner (which runs from
+# ROOT_DIR) all see the same directory however QA_WORK_DIR was given.
+WORK_DIR="$(cd -- "${WORK_DIR}" && pwd)"
 SANDBOX_STDOUT="${WORK_DIR}/sandbox.stdout"
 SANDBOX_STDERR="${WORK_DIR}/sandbox.stderr"
-mkdir -p "${WORK_DIR}"
 
 echo "[qa] Starting Telecine QA sandbox (work-dir=${WORK_DIR}, control-port=${CONTROL_PORT})..."
 # Started directly, not through go run or a subshell, so SANDBOX_PID is the
