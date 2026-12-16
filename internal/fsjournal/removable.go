@@ -23,11 +23,15 @@ func Unremovable(root string, sameMountAs MountCheck) (string, error) {
 	// The parent may be a configured root given as a symlink; the journal
 	// removes from the directory it leads to, so that is the one checked.
 	// A symlink anywhere else is refused by the journal itself.
-	info, err := os.Stat(parent)
+	real, err := filepath.EvalSymlinks(parent)
 	if err != nil {
 		return "", err
 	}
-	sameMount, err := sameMountAs(parent, info)
+	info, err := os.Lstat(real)
+	if err != nil {
+		return "", err
+	}
+	sameMount, err := sameMountAs(real, info)
 	if err != nil {
 		return fmt.Sprintf("cannot tell which mount %q is on: %v", parent, err), nil
 	}
