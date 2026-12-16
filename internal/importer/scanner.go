@@ -218,12 +218,6 @@ func scanDownloadMedia(
 			if cerr != nil {
 				return cerr
 			}
-			if !d.IsDir() {
-				if listed[filepath.Clean(resolvedEntry)] {
-					return nil
-				}
-				listed[filepath.Clean(resolvedEntry)] = true
-			}
 
 			name := d.Name()
 			if d.IsDir() {
@@ -243,8 +237,10 @@ func scanDownloadMedia(
 				return nil
 			}
 
+			// A passed-over entry is recorded as itself: a symlink there
+			// proves nothing about the file it names.
 			if inHold(holds, entryPath) {
-				passedOver = append(passedOver, filepath.Clean(resolvedEntry))
+				passedOver = append(passedOver, filepath.Clean(entryPath))
 				return nil
 			}
 			if HasPartialMarker(name) {
@@ -252,9 +248,13 @@ func scanDownloadMedia(
 			}
 
 			if strings.HasSuffix(name, fsjournal.TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
-				passedOver = append(passedOver, filepath.Clean(resolvedEntry))
+				passedOver = append(passedOver, filepath.Clean(entryPath))
 				return nil
 			}
+			if listed[filepath.Clean(resolvedEntry)] {
+				return nil
+			}
+			listed[filepath.Clean(resolvedEntry)] = true
 
 			if !IsVideoFile(resolvedEntry) {
 				nonVideos = append(nonVideos, filepath.Clean(resolvedEntry))

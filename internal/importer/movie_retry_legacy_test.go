@@ -290,3 +290,31 @@ func TestAMovieImportTakesAFeatureWithAnAliasBesideIt(t *testing.T) {
 		t.Fatal("the library file is not the feature")
 	}
 }
+
+// A backup-named symlink to the feature is passed over as itself, not as
+// the feature, so a move still places the feature.
+func TestAMovieMoveTakesAFeatureWithABackupNamedLinkToIt(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	for _, link := range []string{"a" + importer.BackupFileSuffix, "z" + importer.BackupFileSuffix} {
+		t.Run(link, func(t *testing.T) {
+			env := setupTestEnv(t)
+			release := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-BAK")
+			feature := filepath.Join(release, "m.mkv")
+			generateTestVideo(t, feature, 3, env.now.Add(-time.Minute))
+			if err := os.Symlink(filepath.Base(feature), filepath.Join(release, link)); err != nil {
+				t.Fatal(err)
+			}
+			res, err := newTestImporter(env).ImportDownload(ctx, importer.ImportRequest{
+				DownloadID: "dl-bak", Title: "Arrival.2016.1080p.WEB-DL.x264-BAK", SourcePath: release, MovieID: env.movie.ID,
+				Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove, CanMoveFiles: true,
+			})
+			if err != nil {
+				t.Fatalf("move with a backup-named link beside the feature: %v", err)
+			}
+			if _, err := os.Stat(res.DestinationPath); err != nil {
+				t.Fatalf("library file: %v", err)
+			}
+		})
+	}
+}
