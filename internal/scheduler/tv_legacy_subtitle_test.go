@@ -64,8 +64,8 @@ func TestFailedTVDownloadWithUninstalledLegacySubtitleStaysInClientUntilItIsInst
 	if err != nil {
 		t.Fatalf("startup: %v", err)
 	}
-	if len(recovered.Problems) != 1 {
-		t.Fatalf("startup problems = %+v, want the uninstalled subtitle", recovered.Problems)
+	if len(recovered.Problems) != 1 || recovered.Problems[0].Path != dest {
+		t.Fatalf("startup problems = %+v, want the uninstalled subtitle at %q", recovered.Problems, dest)
 	}
 
 	addedAt := time.Now().Add(-time.Hour)
@@ -137,10 +137,24 @@ func TestTVMoveKeepsADownloadWhoseReplacedSubtitleTheJournalRefusedToRemove(t *t
 	cfg := importer.DefaultConfig()
 	cfg.ReadinessAge, cfg.SampleMinDuration = 5*time.Second, time.Second
 	cfg.Clock = func() time.Time { return now }
+	// The replacement is a new file renamed over the subtitle, with the same
+	// size and modification time: only its identity tells it apart.
+	const replacement = "ENGLISH"
 	cfg.FS = hookfs.CrossDevice(resolved, func(op, from, _ string) error {
 		if op == "rename" && from == subSrc && !replaced {
 			replaced = true
-			return os.WriteFile(subSrc, []byte("someone else's subtitle"), 0o644)
+			info, err := os.Stat(subSrc)
+			if err != nil {
+				return err
+			}
+			tmpSub := subSrc + ".replacement"
+			if err := os.WriteFile(tmpSub, []byte(replacement), 0o644); err != nil {
+				return err
+			}
+			if err := os.Chtimes(tmpSub, info.ModTime(), info.ModTime()); err != nil {
+				return err
+			}
+			return os.Rename(tmpSub, subSrc)
 		}
 		return nil
 	})
@@ -177,12 +191,12 @@ func TestTVMoveKeepsADownloadWhoseReplacedSubtitleTheJournalRefusedToRemove(t *t
 			if err != nil || len(installed) != 1 {
 				t.Fatalf("installed subtitles = %v, %v", installed, err)
 			}
-			if err := os.WriteFile(installed[0], []byte("someone else's subtitle"), 0o644); err != nil {
+			if err := os.WriteFile(installed[0], []byte(replacement), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if _, err := newService().RefreshMonitoredDownloads(ctx); err != nil {
-			t.Logf("poll %d: %v", poll, err)
+			t.Fatalf("poll %d: %v", poll, err)
 		}
 		if !replaced {
 			t.Fatal("the subtitle was never moved")
@@ -190,7 +204,7 @@ func TestTVMoveKeepsADownloadWhoseReplacedSubtitleTheJournalRefusedToRemove(t *t
 		if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
 			t.Fatalf("poll %d removed the download holding the kept subtitle: %v", poll, removed)
 		}
-		if got, err := os.ReadFile(subSrc); err != nil || string(got) != "someone else's subtitle" {
+		if got, err := os.ReadFile(subSrc); err != nil || string(got) != replacement {
 			t.Fatalf("poll %d: kept subtitle = %q, %v", poll, got, err)
 		}
 	}
