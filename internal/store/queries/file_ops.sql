@@ -82,6 +82,12 @@ ORDER BY f.id;
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
 
+-- name: CountCommittedRemovalsOfPath :one
+-- Committed removals and retirements of the file at src that have not run
+-- yet: the journal deletes that file once it finishes or replays them.
+SELECT COUNT(*) FROM file_ops
+WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied';
+
 -- name: ListKeptByLegacyRecoveryForMedia :many
 -- Every path recovery kept in a group where it kept a folder naming the
 -- media's catalog folder as its keeper, and that keeper for the kept

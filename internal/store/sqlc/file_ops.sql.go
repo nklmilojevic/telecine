@@ -41,6 +41,20 @@ func (q *Queries) CommitFileOpGroup(ctx context.Context, groupID string) (int64,
 	return result.RowsAffected()
 }
 
+const countCommittedRemovalsOfPath = `-- name: CountCommittedRemovalsOfPath :one
+SELECT COUNT(*) FROM file_ops
+WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied'
+`
+
+// Committed removals and retirements of the file at src that have not run
+// yet: the journal deletes that file once it finishes or replays them.
+func (q *Queries) CountCommittedRemovalsOfPath(ctx context.Context, src string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countCommittedRemovalsOfPath, src)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countOpenFileOpsForMedia = `-- name: CountOpenFileOpsForMedia :one
 SELECT COUNT(*) FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied')
