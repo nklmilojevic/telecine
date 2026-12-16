@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/importer"
@@ -61,31 +63,43 @@ func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
 	if strings.TrimSpace(row.Path) == "" {
 		return s.store.WithDurableTx(ctx, forget)
 	}
-	roots, err := s.movieFileRoots(ctx, row.MovieID)
+	roots, err := s.movieFileRoots(ctx, movie, row.Path)
 	if err != nil {
 		return err
 	}
-	bin, err := recycleBin(importer.MovieRecycleBin(ctx, q))
-	if err != nil {
-		return err
-	}
-	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: row.Path, commit: forget}.run(ctx)
+	bin := func() (string, error) { return recycleBin(importer.MovieRecycleBin(ctx, q)) }
+	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, media: movie.Path, target: absPath(row.Path), commit: forget}.run(ctx)
 }
 
-// movieFileRoots returns the directories a file of the movie may be
+// movieFileRoots returns the directories path, a file of movie, may be
 // deleted from: the root folders, and the movie's own root folder, which
-// stays valid after it is unregistered.
-func (s *Service) movieFileRoots(ctx context.Context, movieID int64) ([]string, error) {
+// stays valid after it is unregistered. A file below none of them may
+// still be deleted from the movie's own folder, where an import that
+// named its folder outside every root put it.
+func (s *Service) movieFileRoots(ctx context.Context, movie sqlc.Movie, path string) ([]string, error) {
 	roots, err := configuredRootFolders(ctx, s.store)
 	if err != nil {
 		return nil, err
 	}
-	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
-	if err != nil {
-		return nil, fmt.Errorf("get movie %d: %w", movieID, err)
-	}
 	if strings.TrimSpace(movie.RootFolderPath) != "" {
 		roots = append(roots, movie.RootFolderPath)
 	}
+	if _, _, err := importer.EnsureContainedInAny(roots, absPath(path)); errors.Is(err, importer.ErrPathOutsideAllowedRoot) && filepath.IsAbs(movie.Path) {
+		roots = append(roots, movie.Path)
+	}
 	return roots, nil
+}
+
+// absPath returns path as an absolute path, relative to the working
+// directory, as the importer stores a relative path it was given. It is not
+// cleaned, so a parent step is still refused.
+func absPath(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return path
+	}
+	return wd + string(filepath.Separator) + path
 }

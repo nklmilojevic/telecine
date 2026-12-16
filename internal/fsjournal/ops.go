@@ -1265,6 +1265,11 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 			}
 		}
 		if err := j.finish(ctx, o, result); err != nil {
+			if result == statusAborted {
+				// The refusal is final only once the op is closed; until
+				// then recovery takes it up again.
+				report.Problems[len(report.Problems)-1].Retry = true
+			}
 			return err
 		}
 	}

@@ -675,14 +675,13 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 	if target == "" {
 		return s.store.WithDurableTx(ctx, commit)
 	}
-	roots, err := configuredRootFolders(ctx, s.store)
+	// The roots movieDirToDelete validated the folder against, the stored
+	// root included once no root folder is configured.
+	roots, _, err := deletionRootFolders(ctx, s.store, existing.RootFolderPath)
 	if err != nil {
 		return err
 	}
-	bin, err := recycleBin(importer.MovieRecycleBin(ctx, s.store.ReadQueries()))
-	if err != nil {
-		return err
-	}
+	bin := func() (string, error) { return recycleBin(importer.MovieRecycleBin(ctx, s.store.ReadQueries())) }
 	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: target, folder: true, commit: commit}.run(ctx)
 }
 

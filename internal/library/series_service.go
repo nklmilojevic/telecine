@@ -722,7 +722,7 @@ func (s *SeriesService) Delete(ctx context.Context, id int64, deleteFiles bool) 
 	if target == "" {
 		return s.store.WithDurableTx(ctx, commit)
 	}
-	return s.deletion(ctx, lock, target, true, commit)
+	return s.deletion(ctx, lock, seriesFolder{path: existing.Path, root: existing.RootFolderPath}, target, true, commit)
 }
 
 // settleSeries finishes or undoes the open journal groups of the series
@@ -741,21 +741,23 @@ func (s *SeriesService) settleSeries(ctx context.Context, lock *fsjournal.MediaL
 	return nil
 }
 
+// seriesFolder is the folder of a series and the root folder it names.
+type seriesFolder struct{ path, root string }
+
 // deletion commits commit and deletes target, a folder when folder is set,
-// below the root folders, moving it into the series recycle bin when one is
-// set.
-func (s *SeriesService) deletion(ctx context.Context, lock *fsjournal.MediaLock, target string, folder bool, commit func(q *sqlc.Queries) error) error {
-	roots, err := configuredRootFolders(ctx, s.store)
+// below the root folders the series' paths were validated against, moving
+// it into the series recycle bin when one is set.
+func (s *SeriesService) deletion(ctx context.Context, lock *fsjournal.MediaLock, series seriesFolder, target string, folder bool, commit func(q *sqlc.Queries) error) error {
+	roots, _, err := deletionRootFolders(ctx, s.store, series.root)
 	if err != nil {
 		return err
 	}
-	q := s.store.ReadQueries()
-	movieBin, movieErr := importer.MovieRecycleBin(ctx, q)
-	bin, err := recycleBin(importer.SeriesRecycleBin(ctx, q, movieBin, movieErr))
-	if err != nil {
-		return err
+	bin := func() (string, error) {
+		q := s.store.ReadQueries()
+		movieBin, movieErr := importer.MovieRecycleBin(ctx, q)
+		return recycleBin(importer.SeriesRecycleBin(ctx, q, movieBin, movieErr))
 	}
-	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: target, folder: folder, commit: commit}.run(ctx)
+	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, media: series.path, target: target, folder: folder, commit: commit}.run(ctx)
 }
 
 // Refresh force-refreshes metadata and episodes from TVProvider while preserving
@@ -1137,7 +1139,7 @@ func (s *SeriesService) DeleteEpisodeFile(ctx context.Context, fileID int64, del
 	if target == "" {
 		return s.store.WithDurableTx(ctx, commit)
 	}
-	return s.deletion(ctx, lock, target, false, commit)
+	return s.deletion(ctx, lock, seriesFolder{path: serRow.Path, root: serRow.RootFolderPath}, target, false, commit)
 }
 
 // Calendar returns episodes airing in [start, end] joined with their parent series summary.
