@@ -95,7 +95,14 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 				mfCopy := mf
 				movieCtx.ExistingFile = &mfCopy
 			}
-			movieCtx.Queue = queuedMovieReleases(s.movieQueue(ctx), state.movieByID)
+			queue, qerr := s.movieQueue(ctx)
+			if qerr != nil {
+				// Without the queue no release can be told apart from one
+				// already downloading: nothing more is grabbed.
+				res.GrabErrors = append(res.GrabErrors, qerr.Error())
+				break
+			}
+			movieCtx.Queue = queuedMovieReleases(queue, state.movieByID)
 
 			decisions := s.engine.Evaluate(mReleases, movieCtx)
 			ranked := decision.PrioritizeWithContext(decisions, movieCtx)
@@ -191,7 +198,11 @@ func (s *Service) rssSyncTV(
 		return 0
 	}
 
-	tvCtx := s.buildTVEvalContext(tvState, nil)
+	tvCtx, qerr := s.buildTVEvalContext(ctx, tvState, nil)
+	if qerr != nil {
+		res.GrabErrors = append(res.GrabErrors, qerr.Error())
+		return len(hubRes.Parsed)
+	}
 	grabbed, _, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, nil)
 	res.Grabbed += grabbed
 	if grabErr != nil {

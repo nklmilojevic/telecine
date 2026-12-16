@@ -68,15 +68,16 @@ func trackedFromJob(job sqlc.DownloadJob, p liveProgress, live bool) domain.Trac
 }
 
 // liveJobs are the live jobs of mediaType of configured clients, oldest
-// first, as the queue shows them.
-func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) []sqlc.DownloadJob {
+// first, as the queue shows them. An error means the queue is unknown, not
+// empty.
+func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) ([]sqlc.DownloadJob, error) {
 	all, err := jobs.Live(ctx, s.store.ReadQueries())
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("read the %s queue: %w", mediaType, err)
 	}
 	clients, err := s.store.ReadQueries().ListDownloadClients(ctx)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("read the %s queue's download clients: %w", mediaType, err)
 	}
 	known := make(map[int64]bool, len(clients))
 	for _, c := range clients {
@@ -97,24 +98,47 @@ func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) []sq
 		}
 		return cmp.Compare(jobs.DetailsOf(a).ClientDownloadID, jobs.DetailsOf(b).ClientDownloadID)
 	})
-	return out
+	return out, nil
 }
 
 // movieQueue is the movie queue: every live movie job of a configured
 // client, oldest first.
-func (s *Service) movieQueue(ctx context.Context) []domain.TrackedDownload {
-	live := s.liveJobs(ctx, domain.MediaTypeMovie)
+func (s *Service) movieQueue(ctx context.Context) ([]domain.TrackedDownload, error) {
+	live, err := s.liveJobs(ctx, domain.MediaTypeMovie)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]domain.TrackedDownload, 0, len(live))
 	for _, job := range live {
 		p, seen := s.progress.get(job.ID)
 		out = append(out, trackedFromJob(job, p, seen))
 	}
-	return out
+	return out, nil
+}
+
+// publishMovieQueue publishes the movie queue with action, unless it cannot
+// be read: an unread queue is not an empty one.
+func (s *Service) publishMovieQueue(ctx context.Context, action EventAction) {
+	if q, err := s.movieQueue(ctx); err == nil {
+		s.publishEvent(EventQueue, action, q)
+	}
+}
+
+// publishTVQueue publishes the TV queue with action, unless it cannot be
+// read.
+func (s *Service) publishTVQueue(ctx context.Context, action EventAction) {
+	if q, err := s.tvQueue(ctx); err == nil {
+		s.publishEvent(EventQueueUpdated, action, q)
+	}
 }
 
 // jobForQueueID finds the live job of mediaType behind a queue id.
 func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType, queueID int64) (sqlc.DownloadJob, bool) {
-	for _, job := range s.liveJobs(ctx, mediaType) {
+	live, err := s.liveJobs(ctx, mediaType)
+	if err != nil {
+		return sqlc.DownloadJob{}, false
+	}
+	for _, job := range live {
 		if QueueItemID(job.ClientID, job.DownloadID) == queueID {
 			return job, true
 		}
@@ -182,7 +206,8 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 // TrackedDownloads returns the movie queue for /api/v3/queue: the live movie
 // download jobs, with the progress their clients last reported.
 func (s *Service) TrackedDownloads() []domain.TrackedDownload {
-	return s.movieQueue(s.bgCtx)
+	q, _ := s.movieQueue(s.bgCtx)
+	return q
 }
 
 // TrackedDownloadByQueueID looks up a tracked download by its deterministic queue ID.
@@ -383,14 +408,17 @@ func tvQueueEntry(job sqlc.DownloadJob, p liveProgress, live bool) TrackedTVDown
 
 // tvQueue is the TV queue: every live series job of a configured client,
 // oldest first.
-func (s *Service) tvQueue(ctx context.Context) []TrackedTVDownload {
-	live := s.liveJobs(ctx, domain.MediaTypeSeries)
+func (s *Service) tvQueue(ctx context.Context) ([]TrackedTVDownload, error) {
+	live, err := s.liveJobs(ctx, domain.MediaTypeSeries)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]TrackedTVDownload, 0, len(live))
 	for _, job := range live {
 		p, seen := s.progress.get(job.ID)
 		out = append(out, tvQueueEntry(job, p, seen))
 	}
-	return out
+	return out, nil
 }
 
 // queuedEpisodeReleases are the TV queue's downloads still on their way, as
@@ -455,7 +483,8 @@ func queuedEpisodeReleases(queue []TrackedTVDownload, seriesByID map[int64]domai
 // ListTVQueue returns the TV queue: the live series download jobs, with the
 // progress their clients last reported.
 func (s *Service) ListTVQueue() []TrackedTVDownload {
-	return s.tvQueue(s.bgCtx)
+	q, _ := s.tvQueue(s.bgCtx)
+	return q
 }
 
 // RemoveTVQueueItem removes a TV download from the queue, optionally recording a

@@ -275,7 +275,11 @@ func (s *Service) loadTVDecisionState(ctx context.Context, idxMap map[int64]doma
 	}, nil
 }
 
-func (s *Service) buildTVEvalContext(st tvDecisionState, criteria *decision.EpisodeSearchCriteria) decision.EpisodeDecisionContext {
+func (s *Service) buildTVEvalContext(ctx context.Context, st tvDecisionState, criteria *decision.EpisodeSearchCriteria) (decision.EpisodeDecisionContext, error) {
+	queue, err := s.tvQueue(ctx)
+	if err != nil {
+		return decision.EpisodeDecisionContext{}, err
+	}
 	blocked := make(map[int64]time.Time)
 	for id := range st.indexers {
 		if isBlocked, until := s.backoff.IsBlocked(id); isBlocked {
@@ -283,39 +287,39 @@ func (s *Service) buildTVEvalContext(st tvDecisionState, criteria *decision.Epis
 		}
 	}
 
-	ctx := decision.DefaultEpisodeDecisionContext()
-	ctx.Profiles = st.profiles
-	ctx.QualityDefinitions = st.definitions
-	ctx.CustomFormats = st.formats
-	ctx.FormatEvaluator = customformat.NewEvaluator()
-	ctx.DelayProfiles = st.settings.delayProfiles
-	ctx.ReleaseProfiles = st.settings.releaseProfiles
-	ctx.Indexers = st.indexers
-	ctx.BlockedIndexers = blocked
-	ctx.Blocklist = st.blocklist
-	ctx.History = st.history
-	ctx.Queue = queuedEpisodeReleases(s.ListTVQueue(), st.seriesByID, st.episodesByID)
-	ctx.SeriesList = st.series
-	ctx.EpisodesBySeries = st.episodesBySeries
-	ctx.EpisodesByFileID = st.episodesByFileID
-	ctx.PropersAndRepacksMode = st.settings.tvMediaManagement.downloadPropersAndRepacks
-	ctx.SeasonPackUpgrade = st.settings.tvMediaManagement.seasonPackUpgrade
-	ctx.SeasonPackUpgradeThreshold = st.settings.tvMediaManagement.seasonPackUpgradeThreshold
-	ctx.AutoUnmonitorPreviouslyDownloadedEps = st.settings.tvMediaManagement.autoUnmonitorPreviouslyDownloadedEps
-	ctx.SkipFreeSpaceCheck = st.settings.tvMediaManagement.skipFreeSpaceCheckWhenGrabbing
+	dc := decision.DefaultEpisodeDecisionContext()
+	dc.Profiles = st.profiles
+	dc.QualityDefinitions = st.definitions
+	dc.CustomFormats = st.formats
+	dc.FormatEvaluator = customformat.NewEvaluator()
+	dc.DelayProfiles = st.settings.delayProfiles
+	dc.ReleaseProfiles = st.settings.releaseProfiles
+	dc.Indexers = st.indexers
+	dc.BlockedIndexers = blocked
+	dc.Blocklist = st.blocklist
+	dc.History = st.history
+	dc.Queue = queuedEpisodeReleases(queue, st.seriesByID, st.episodesByID)
+	dc.SeriesList = st.series
+	dc.EpisodesBySeries = st.episodesBySeries
+	dc.EpisodesByFileID = st.episodesByFileID
+	dc.PropersAndRepacksMode = st.settings.tvMediaManagement.downloadPropersAndRepacks
+	dc.SeasonPackUpgrade = st.settings.tvMediaManagement.seasonPackUpgrade
+	dc.SeasonPackUpgradeThreshold = st.settings.tvMediaManagement.seasonPackUpgradeThreshold
+	dc.AutoUnmonitorPreviouslyDownloadedEps = st.settings.tvMediaManagement.autoUnmonitorPreviouslyDownloadedEps
+	dc.SkipFreeSpaceCheck = st.settings.tvMediaManagement.skipFreeSpaceCheckWhenGrabbing
 	if st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting >= 0 {
-		ctx.MinimumFreeSpaceBytes = st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting * 1024 * 1024
+		dc.MinimumFreeSpaceBytes = st.settings.tvMediaManagement.minimumFreeSpaceWhenImporting * 1024 * 1024
 	}
-	ctx.EnableCompletedDownloadHandling = st.settings.tvMediaManagement.enableCompletedDownloadHandling
-	ctx.SearchCriteria = criteria
-	ctx.Now = s.nowFn().UTC()
+	dc.EnableCompletedDownloadHandling = st.settings.tvMediaManagement.enableCompletedDownloadHandling
+	dc.SearchCriteria = criteria
+	dc.Now = s.nowFn().UTC()
 
 	if criteria != nil && criteria.SeriesID > 0 {
 		bySeason := make(map[int][]domain.Episode)
 		for _, ep := range st.episodesBySeries[criteria.SeriesID] {
 			bySeason[ep.SeasonNumber] = append(bySeason[ep.SeasonNumber], ep)
 		}
-		ctx.SeasonEpisodes = bySeason
+		dc.SeasonEpisodes = bySeason
 	}
-	return ctx
+	return dc, nil
 }

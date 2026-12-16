@@ -174,10 +174,10 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 	}
 
 	if queueChanged {
-		s.publishEvent(EventQueue, EventActionSync, s.movieQueue(ctx))
+		s.publishMovieQueue(ctx, EventActionSync)
 	}
 	if tvQueueChanged {
-		s.publishEvent(EventQueueUpdated, EventActionSync, s.ListTVQueue())
+		s.publishTVQueue(ctx, EventActionSync)
 	}
 }
 
@@ -322,10 +322,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	}
 
 	if queueChanged {
-		s.publishEvent(EventQueue, EventActionSync, s.movieQueue(ctx))
+		s.publishMovieQueue(ctx, EventActionSync)
 	}
 	if tvQueueChanged {
-		s.publishEvent(EventQueueUpdated, EventActionSync, s.ListTVQueue())
+		s.publishTVQueue(ctx, EventActionSync)
 	}
 
 	pollLocked = false

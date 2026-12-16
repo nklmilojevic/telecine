@@ -272,7 +272,7 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 	movieID := movie.ID
 	td.MovieID = &movieID
 
-	s.publishEvent(EventQueue, EventActionUpdated, s.movieQueue(ctx))
+	s.publishMovieQueue(ctx, EventActionUpdated)
 	s.dispatchNotification(ctx, notify.Event{
 		Type:           notify.EventGrab,
 		InstanceName:   s.instanceName,
@@ -497,7 +497,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	}
 
 	s.publishEvent(EventEpisodeGrabbed, EventActionCreated, tvTD)
-	s.publishEvent(EventQueueUpdated, EventActionUpdated, s.ListTVQueue())
+	s.publishTVQueue(ctx, EventActionUpdated)
 
 	seriesCopy := series
 	s.dispatchNotification(ctx, notify.Event{
