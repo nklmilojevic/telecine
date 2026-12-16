@@ -253,7 +253,9 @@ func (a *tvAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.
 		if impRes != nil && !impRes.AlreadyImported {
 			a.s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now)
 		}
-		return job, committedTVImport(importErr, impErr), nil
+		out := committedTVImport(importErr, impErr)
+		out.kept = notInstalledNotices(impRes)
+		return job, out, nil
 	}
 	// A multi-file import may have committed earlier episodes before failing
 	// on a later file or sidecar. Refresh the series from the database so
@@ -284,6 +286,37 @@ func (a *tvAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.
 		title = "Import failed"
 	}
 	return job, importOutcome{err: impErr, title: title}, nil
+}
+
+// Titles of what an import that went through left for the user.
+const (
+	subtitleNotInstalledTitle = "Subtitle not installed"
+	fileKeptTitle             = "File kept"
+)
+
+// notInstalledNotices are the messages of what an import committed without:
+// matched subtitles it could not install beside their video, which stay in
+// the download, and files the journal refused to retire, which it kept.
+func notInstalledNotices(impRes *importer.ImportEpisodeResult) []domain.TrackedDownloadStatusMessage {
+	if impRes == nil {
+		return nil
+	}
+	var out []domain.TrackedDownloadStatusMessage
+	if len(impRes.Unplaced) > 0 {
+		msg := domain.TrackedDownloadStatusMessage{Title: subtitleNotInstalledTitle}
+		for _, u := range impRes.Unplaced {
+			msg.Messages = append(msg.Messages, fmt.Sprintf("subtitle %q stays in the download: %s", u.Path, u.Reason))
+		}
+		out = append(out, msg)
+	}
+	if len(impRes.Kept) > 0 {
+		msg := domain.TrackedDownloadStatusMessage{Title: fileKeptTitle}
+		for _, k := range impRes.Kept {
+			msg.Messages = append(msg.Messages, fmt.Sprintf("%q was kept: %s", k.Path, k.Reason))
+		}
+		out = append(out, msg)
+	}
+	return out
 }
 
 // committedTVImport is what an import that committed the job left: an

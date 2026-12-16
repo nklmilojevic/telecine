@@ -93,6 +93,12 @@ func TestTVDownloadStaysInClientWhileAMatchedSubtitleCouldNotBeInstalled(t *test
 		if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
 			t.Fatalf("subtitle in the download = %q, %v", got, err)
 		}
+		// The episode is in the library: the job is imported while the
+		// subtitle is still in the download; only the removal waits.
+		var state string
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT state FROM download_jobs WHERE download_id = 'TV-LONG'`).Scan(&state); err != nil || state != "imported" {
+			t.Fatalf("job with the subtitle still in the download = %q, %v; want imported", state, err)
+		}
 	}
 
 	setRemoval := func(on bool) {
@@ -164,5 +170,67 @@ func TestDownloadedEpisodesScanReportsAMatchedSubtitleItLeft(t *testing.T) {
 	}
 	if files, ferr := st.ReadQueries().ListEpisodeFilesBySeries(ctx, series.ID); ferr != nil || len(files) != 1 {
 		t.Fatalf("catalogued files = %d, %v", len(files), ferr)
+	}
+	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
+		t.Fatalf("subtitle the scan left = %q, %v; want it untouched in the download", got, err)
+	}
+}
+
+// A download nothing grabbed, with completed-download removal off, never
+// reaches the removal proof that names a subtitle left in it: the import
+// itself says which subtitle it could not install, and the queue keeps
+// saying so on later polls.
+func TestATVImportSaysWhichSubtitleItLeftWithoutARemoval(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openTestStore(t, tmp)
+	seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	client := seedMockDownloadClientRow(t, st, "qbit")
+	const prefix = "Severance.S01E01.1080p.WEB-DL.x264-"
+	title := prefix + strings.Repeat("L", 250-len(prefix))
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	relDir := filepath.Join(dlDir, "Severance.S01E01")
+	subtitle := filepath.Join(relDir, "Severance.S01E01.en.srt")
+	seedFakeVideoFile(t, filepath.Join(relDir, title+".mkv"), "episode", now.Add(-time.Minute))
+	seedFakeVideoFile(t, subtitle, "english", now.Add(-time.Minute))
+	cfg := importer.DefaultConfig()
+	cfg.ReadinessAge, cfg.SampleMinDuration = 5*time.Second, time.Second
+	cfg.Clock = func() time.Time { return now }
+	addedAt := now.Add(-time.Hour)
+	dlClient := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: client.ID, Name: client.Name, Enabled: true}}
+	dlClient.setItems(download.DownloadItem{
+		DownloadID: "TV-LONG", Title: title, OutputPath: relDir, Category: "tv", Protocol: domain.ProtocolUsenet,
+		Status: download.ItemStatusCompleted, CanMoveFiles: true, CanBeRemoved: true, AddedAt: &addedAt,
+	})
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store:                 st,
+		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return dlClient, nil },
+		Prober:                &stubSchedulerProber{},
+		Importer:              importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg),
+		AllowedDownloadDirs:   []string{dlDir}, RootFolders: []string{tvRoot},
+		ReadinessAge: 5 * time.Second, SampleMinDuration: time.Second, Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for poll := 1; poll <= 2; poll++ {
+		if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+			t.Fatalf("poll %d: %v", poll, err)
+		}
+		var messages []string
+		for _, td := range svc.ListTVQueue() {
+			for _, m := range td.StatusMessages {
+				messages = append(messages, m.Title+": "+strings.Join(m.Messages, " "))
+			}
+		}
+		if !slices.ContainsFunc(messages, func(m string) bool {
+			return strings.HasPrefix(m, "Subtitle not installed") && strings.Contains(m, filepath.Base(subtitle))
+		}) {
+			t.Fatalf("poll %d: queue messages = %q; want the subtitle left in the download named", poll, messages)
+		}
+	}
+	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
+		t.Fatalf("subtitle in the download = %q, %v", got, err)
 	}
 }

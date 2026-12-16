@@ -388,20 +388,23 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 		Protocol:            domain.ProtocolTorrent,
 		ValidateCandidates:  validateCandidates,
 	})
+	// What the committed videos left (subtitles not installed, files the
+	// journal kept) is reported with any error, which comes first.
+	var notices []error
+	for _, msg := range notInstalledNotices(impRes) {
+		for _, m := range msg.Messages {
+			notices = append(notices, errors.New(m))
+		}
+	}
 	if err != nil {
 		if impRes != nil && len(impRes.ImportedFiles) > 0 {
 			s.emitTVImportEffects(ctx, *series, impRes, "", "", s.nowFn().UTC())
 		}
-		return 0, err
+		return 0, errors.Join(append([]error{err}, notices...)...)
 	}
 
 	if !impRes.AlreadyImported {
 		s.emitTVImportEffects(ctx, *series, impRes, "", "", s.nowFn().UTC())
 	}
-
-	var unplaced []error
-	for _, u := range impRes.Unplaced {
-		unplaced = append(unplaced, fmt.Errorf("subtitle %q stays in the download: %s", u.Path, u.Reason))
-	}
-	return len(impRes.ImportedFiles), errors.Join(unplaced...)
+	return len(impRes.ImportedFiles), errors.Join(notices...)
 }

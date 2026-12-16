@@ -603,14 +603,14 @@ func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, 
 			// The import committed; its cleanup did not finish. Finishing
 			// the job retries it and counts the download blocked until it
 			// is done; until then nothing proves the download may go.
-			job, err := s.setJobMessages(ctx, job, message(importCleanupUnfinished, out.committedErr.Error()), now)
+			job, err := s.setJobMessages(ctx, job, append(message(importCleanupUnfinished, out.committedErr.Error()), out.kept...), now)
 			return job, false, err
 		}
 		if out.keepErr != nil {
 			// Everything targeted is in the library, but the download
 			// holds what the import did not take: it stays, and says why.
 			p.res.Blocked++
-			job, err := s.setJobMessages(ctx, job, message("Import blocked", out.keepErr.Error()), now)
+			job, err := s.setJobMessages(ctx, job, append(message("Import blocked", out.keepErr.Error()), out.kept...), now)
 			return job, false, err
 		}
 		p.res.Imported++
