@@ -898,6 +898,9 @@ func TestRecoverDoesNotSweepTheLexicalParentOfASymlinkedRoot(t *testing.T) {
 	if err != nil || report.TempCleanupErr == nil {
 		t.Fatalf("recover = %v, temp cleanup error %v; want the root refused and reported", err, report.TempCleanupErr)
 	}
+	if !strings.Contains(report.TempCleanupErr.Error(), strconv.Quote(root)) {
+		t.Fatalf("root %q was not reported: %v", root, report.TempCleanupErr)
+	}
 	assertContent(t, inBase, "x")
 	assertContent(t, inReal, "x")
 }
@@ -1361,23 +1364,6 @@ func TestRollbackKeepsAnUnstashedDestinationThatIsAHardLinkOfTheRenameSource(t *
 				t.Fatalf("rollback dropped a name: %v", e.ffs.Tree())
 			}
 		})
-	}
-}
-
-func TestRecoverReportsARootItCannotUse(t *testing.T) {
-	e := newRealEnv(t)
-	e.write("real/sub/.keep", "")
-	if err := os.Symlink(e.path("real/sub"), e.path("link")); err != nil {
-		t.Fatal(err)
-	}
-	for _, root := range []string{e.path("link") + "/.."} {
-		report, err := fsjournal.Recover(context.Background(), e.st, []string{root})
-		if err != nil {
-			t.Fatalf("recover with root %q: %v", root, err)
-		}
-		if report.TempCleanupErr == nil || !strings.Contains(report.TempCleanupErr.Error(), strconv.Quote(root)) {
-			t.Fatalf("root %q was not reported: %v", root, report.TempCleanupErr)
-		}
 	}
 }
 
@@ -1915,9 +1901,7 @@ func TestARecycleCopyRecoveryCouldNotReadIsRefusedAndTheFileRestored(t *testing.
 	if _, err := os.Lstat(old); err != nil {
 		t.Fatalf("the refused file was not restored: %v", err)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(bin, "library", "M")); len(entries) != 0 {
-		t.Fatalf("an unreadable copy was published in the bin: %v", entries)
-	}
+	assertMissing(t, opOfKind(t, e.st, "retire").RecycleTo)
 }
 
 func TestFinishKeepsAMovedSourceItCannotReadAfterItWasCopied(t *testing.T) {

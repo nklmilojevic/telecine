@@ -20,7 +20,10 @@ import (
 // may not rename.
 func Unremovable(root string, sameMountAs MountCheck) (string, error) {
 	parent := filepath.Dir(root)
-	info, err := os.Lstat(parent)
+	// The parent may be a configured root given as a symlink; the journal
+	// removes from the directory it leads to, so that is the one checked.
+	// A symlink anywhere else is refused by the journal itself.
+	info, err := os.Stat(parent)
 	if err != nil {
 		return "", err
 	}
@@ -105,5 +108,7 @@ func (c stickyCaller) mayRemove(dir, entry fs.FileInfo) bool {
 // writable reports whether the service may add and remove entries in the
 // directory at path.
 func writable(path string) bool {
-	return unix.Access(path, unix.W_OK|unix.X_OK) == nil
+	// With the effective credentials and capabilities, as the removal
+	// itself runs.
+	return unix.Faccessat(unix.AT_FDCWD, path, unix.W_OK|unix.X_OK, unix.AT_EACCESS) == nil
 }

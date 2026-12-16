@@ -103,6 +103,8 @@ type Journal struct {
 	raw   FS
 	fs    pathFS
 	roots []root
+	// configured are the roots WithRoots named, resolved by New.
+	configured []string
 	// rootErr names configured roots the journal refused to use.
 	rootErr error
 	clock   func() time.Time
@@ -120,11 +122,7 @@ func WithClock(clock func() time.Time) Option {
 // download directories and the recycle bin. Each root's own symbolic links
 // are resolved now; below a root none is followed.
 func WithRoots(roots ...string) Option {
-	return func(j *Journal) {
-		resolved, err := resolveRoots(roots)
-		j.roots = append(j.roots, resolved...)
-		j.rootErr = errors.Join(j.rootErr, err)
-	}
+	return func(j *Journal) { j.configured = append(j.configured, roots...) }
 }
 
 // New returns a Journal over st and fsys.
@@ -134,6 +132,7 @@ func New(st *store.Store, fsys FS, opts ...Option) *Journal {
 		opt(j)
 	}
 	j.raw = fsys
+	j.roots, j.rootErr = j.resolveRoots(j.configured)
 	j.fs = &rootedFS{fs: fsys, roots: j.roots}
 	return j
 }
@@ -144,7 +143,7 @@ func New(st *store.Store, fsys FS, opts ...Option) *Journal {
 func (j *Journal) including(paths []string) (*Journal, error) {
 	// Each is validated before it is compared: a spelling the journal
 	// refuses must not pass for a configured root it cleans to.
-	resolved, err := resolveRoots(paths)
+	resolved, err := j.resolveRoots(paths)
 	if err != nil {
 		return nil, err
 	}
@@ -163,6 +162,20 @@ func (j *Journal) including(paths []string) (*Journal, error) {
 	sortRoots(cp.roots)
 	cp.fs = &rootedFS{fs: j.raw, roots: cp.roots}
 	return &cp, nil
+}
+
+// RootResolver is implemented by an FS whose namespace is not the host's:
+// it says where a root's symbolic links lead in that namespace.
+type RootResolver interface {
+	ResolveRoot(path string) string
+}
+
+// resolveRoots resolves paths as roots of the journal's filesystem.
+func (j *Journal) resolveRoots(paths []string) ([]root, error) {
+	if r, ok := j.raw.(RootResolver); ok {
+		return resolveRootsWith(paths, r.ResolveRoot)
+	}
+	return resolveRoots(paths)
 }
 
 // recordedRoot is a root as a group recorded it: the prefix its paths use

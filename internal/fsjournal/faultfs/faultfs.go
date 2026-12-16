@@ -1140,6 +1140,10 @@ type Stat struct {
 	Ino uint64
 }
 
+// ResolveRoot returns path: the fake filesystem has no symbolic links, and
+// the host's do not lead anywhere in it.
+func (f *FS) ResolveRoot(path string) string { return path }
+
 func (f *FS) SysID(info fs.FileInfo) string {
 	if info == nil {
 		return ""

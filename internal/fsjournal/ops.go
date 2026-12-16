@@ -362,6 +362,9 @@ func (j *Journal) finishMakeDir(ctx context.Context, o *op) (Identity, error) {
 // both spellings still name that one entry, so a replacing rename cannot
 // replace any other.
 func renameCase(fsys pathFS, from, to string) error {
+	if r, ok := fsys.(*rootedFS); ok {
+		return r.renameCase(from, to)
+	}
 	err := fsys.RenameNoReplace(from, to)
 	if !errors.Is(err, fs.ErrExist) && !errors.Is(err, errors.ErrUnsupported) {
 		return err
