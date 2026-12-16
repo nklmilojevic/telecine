@@ -210,7 +210,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	j := imp.journal([]string{matchedRoot}, allowedDirs, []string{matchedDownloadDir})
 	settled, err := j.Settle(ctx, lock)
 	if err != nil {
-		return nil, fmt.Errorf("finish unfinished file operations: %w", err)
+		return nil, settleFailed(settled, fmt.Errorf("finish unfinished file operations: %w", err))
 	}
 
 	dbEpRows, eerr := imp.store.ReadQueries().ListEpisodesBySeries(ctx, series.ID)

@@ -279,7 +279,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	j := imp.journal(roots, allowedDirs, []string{matchedDownloadDir})
 	settled, err := j.Settle(ctx, lock)
 	if err != nil {
-		return block("Unfinished file operations", err)
+		return block("Unfinished file operations", settleFailed(settled, err))
 	}
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movie.ID)); err != nil {
 		return block("Unconverted legacy cleanup", err)
@@ -671,6 +671,17 @@ func (imp *Importer) removeOrphanedSubtitles(ctx context.Context, j *fsjournal.J
 	return g.Finish(ctx)
 }
 
+// settleFailed is the error of a Settle that failed, with every file it
+// refused before it failed: those ops are closed, so no later settle
+// reports them again.
+func settleFailed(report fsjournal.Report, err error) error {
+	errs := []error{err}
+	for _, p := range refused(report.Problems) {
+		errs = append(errs, fmt.Errorf("kept %s", p))
+	}
+	return errors.Join(errs...)
+}
+
 // refused lists the problems for files the journal kept; a step it will
 // retry is not a kept file.
 func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
@@ -1044,8 +1055,8 @@ func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.Med
 	if err := ensureNoSymlinkBelowRoot(allowedDirs, mappedSource); err != nil {
 		return err
 	}
-	if _, err := imp.journal(roots, allowedDirs, []string{matchedDownloadDir}).Settle(ctx, lock); err != nil {
-		return err
+	if settled, err := imp.journal(roots, allowedDirs, []string{matchedDownloadDir}).Settle(ctx, lock); err != nil {
+		return settleFailed(settled, err)
 	}
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movie.ID)); err != nil {
 		return err
@@ -1101,8 +1112,8 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 
 	// Finish any interrupted import first, so no half-applied group is
 	// mistaken for library content.
-	if _, err := imp.journal(roots).Settle(ctx, lock); err != nil {
-		return nil, err
+	if settled, err := imp.journal(roots).Settle(ctx, lock); err != nil {
+		return nil, settleFailed(settled, err)
 	}
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movieID)); err != nil {
 		return nil, err

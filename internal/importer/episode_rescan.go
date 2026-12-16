@@ -77,7 +77,7 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	// mistaken for library content.
 	settled, err := imp.journal([]string{matchedRoot}).Settle(ctx, lock)
 	if err != nil {
-		return nil, err
+		return nil, settleFailed(settled, err)
 	}
 
 	diskFiles := make(map[string]os.FileInfo)
