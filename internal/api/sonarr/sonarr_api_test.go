@@ -1047,3 +1047,27 @@ func TestSonarrPostCommandReturnsConflictOnErrCommandConflict(t *testing.T) {
 		t.Fatalf("Sonarr POST /api/v3/command conflict status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func insertTestSeries(t *testing.T, st *store.Store, p sqlc.CreateSeriesParams) sqlc.Series {
+	t.Helper()
+	if p.GenresJson == "" {
+		p.GenresJson = `[]`
+	}
+	if p.RatingsJson == "" {
+		p.RatingsJson = `{}`
+	}
+	if p.ImagesJson == "" {
+		p.ImagesJson = `[]`
+	}
+	if p.OriginalLanguageID == 0 {
+		p.OriginalLanguageID = int64(domain.LanguageEnglish.ID)
+	}
+	if p.AddedAt == "" {
+		p.AddedAt = formatTimeUTC(time.Now().UTC())
+	}
+	row, err := st.WriteQueries().CreateSeries(context.Background(), p)
+	if err != nil {
+		t.Fatalf("CreateSeries: %v", err)
+	}
+	return row
+}
