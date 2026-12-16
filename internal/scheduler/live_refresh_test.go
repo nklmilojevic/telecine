@@ -799,3 +799,24 @@ func TestRefreshActiveDownloadsIfStaleLeavesTerminalFailureToFullPoll(t *testing
 		t.Fatalf("expected 1 matching blocklist entry after full poll, got %d (%+v)", matchedBlocklist, blAfter)
 	}
 }
+
+// A new item in the client's movie category becomes a movie job on live
+// refresh even when the TV catalog cannot be read: its category places it.
+func TestLiveRefreshTracksAMovieCategoryItemWithoutTheTVCatalog(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	seedTestProfileAndMovie(t, w.st, filepath.Join(w.base, "movies"), "Dune", 2021, 438631, "tt1160419")
+	tvTitle := goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, tvTitle); err != nil {
+		t.Fatal(err)
+	}
+	movie := w.item("Dune.2021.1080p.WEB-DL.x264-GRP", download.ItemStatusDownloading, w.at(0))
+	movie.Category = "movies"
+	w.list(w.item(tvTitle, download.ItemStatusDownloading, w.at(0)), movie)
+	w.exec(`UPDATE series SET genres_json = '{'`)
+
+	w.svc.RefreshActiveDownloadsIfStale(w.ctx, 0)
+	rows := w.rows(`SELECT media_type FROM download_jobs WHERE download_id = '` + goldenHash(movie.Title) + `'`)
+	if len(rows) != 1 || rows[0]["media_type"] != "movie" {
+		t.Fatalf("jobs of the movie item = %v, want one movie job", rows)
+	}
+}

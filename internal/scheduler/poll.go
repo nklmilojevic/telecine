@@ -158,6 +158,11 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				track(adapterFor(domain.MediaType(job.MediaType), movieA, tvA), job)
 				continue
 			}
+			if mt, ok := categoryMediaType(item, entry); ok {
+				// The category places it; the TV catalog is not needed.
+				track(adapterFor(mt, movieA, tvA), sqlc.DownloadJob{})
+				continue
+			}
 			if serr := tvA.ensureSeries(ctx); serr != nil {
 				jobsUncertain = true
 				continue
@@ -511,18 +516,28 @@ func collectClientCategories(client download.Client, entry downloadClientEntry) 
 	return out
 }
 
+// categoryMediaType places an item by the client's category, when the
+// client's categories tell movies from TV.
+func categoryMediaType(item download.DownloadItem, entry downloadClientEntry) (domain.MediaType, bool) {
+	cat := strings.TrimSpace(item.Category)
+	if cat == "" || strings.EqualFold(entry.tvCategory, entry.movieCategory) {
+		return "", false
+	}
+	if entry.tvCategory != "" && strings.EqualFold(cat, entry.tvCategory) {
+		return domain.MediaTypeSeries, true
+	}
+	if entry.movieCategory != "" && strings.EqualFold(cat, entry.movieCategory) {
+		return domain.MediaTypeMovie, true
+	}
+	return "", false
+}
+
 // untrackedMediaType places an item no job tracks: by the client's
 // category when it tells movies from TV, else by whether its title names a
 // series in the library.
 func untrackedMediaType(item download.DownloadItem, entry downloadClientEntry, series []domain.Series) domain.MediaType {
-	cat := strings.TrimSpace(item.Category)
-	if cat != "" && !strings.EqualFold(entry.tvCategory, entry.movieCategory) {
-		if entry.tvCategory != "" && strings.EqualFold(cat, entry.tvCategory) {
-			return domain.MediaTypeSeries
-		}
-		if entry.movieCategory != "" && strings.EqualFold(cat, entry.movieCategory) {
-			return domain.MediaTypeMovie
-		}
+	if mt, ok := categoryMediaType(item, entry); ok {
+		return mt
 	}
 	if len(series) > 0 && len(matchTitleToSeriesCandidates(item.Title, series)) > 0 {
 		return domain.MediaTypeSeries
