@@ -1145,6 +1145,13 @@ func (g *Group) Apply(ctx context.Context) error {
 			return fmt.Errorf("keeper %q does not hold the bytes of %q", o.dst, o.src)
 		}
 	}
+	for _, o := range g.ops {
+		if o.recycle != "" {
+			if err := g.j.probeRecycle(o); err != nil {
+				return err
+			}
+		}
+	}
 	g.stage = stageApplied
 	return nil
 }
