@@ -3,12 +3,14 @@ package scheduler_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -45,7 +47,9 @@ func TestIndexerProxyRoutingForMovieRSSSearchAndGrabs(t *testing.T) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/download/"):
 			w.Header().Set("Content-Type", "application/x-bittorrent")
-			_, _ = w.Write([]byte("d8:announce15:http://test.org4:infod6:lengthi1024e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee"))
+			// Each path is its own torrent, with its own info hash.
+			name := path.Base(r.URL.Path)
+			_, _ = fmt.Fprintf(w, "d8:announce15:http://test.org4:infod6:lengthi1024e4:name%d:%s12:piece lengthi16384e6:pieces20:01234567890123456789ee", len(name), name)
 		default:
 			q := r.URL.Query()
 			tParam := q.Get("t")

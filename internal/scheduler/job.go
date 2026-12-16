@@ -179,12 +179,11 @@ func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig
 // createExternalJob tracks an item nothing grabbed, as the client first
 // shows it, with the target its title names.
 func (s *Service) createExternalJob(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, gen string, mediaType domain.MediaType, target jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
+	// An item first listed as failed starts as downloading: the full poll
+	// then fails it as it fails any other, recording the failure once.
 	state := domain.DownloadJobDownloading
-	switch item.Status {
-	case download.ItemStatusCompleted:
+	if item.Status == download.ItemStatusCompleted {
 		state = domain.DownloadJobCompleted
-	case download.ItemStatusFailed:
-		state = domain.DownloadJobFailed
 	}
 	added := now
 	if item.AddedAt != nil && !item.AddedAt.IsZero() {
