@@ -13,11 +13,14 @@ import (
 const countKeptUnknownGenerationDownloads = `-- name: CountKeptUnknownGenerationDownloads :one
 SELECT COUNT(*) FROM download_jobs j
 JOIN download_clients c ON c.id = j.client_id
-WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1
+WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1 AND c.enabled = 1
 `
 
 // Imported downloads Telecine never removes because their client gave no
-// generation, on clients that otherwise remove completed downloads.
+// generation, on enabled clients that otherwise remove completed
+// downloads. A disabled client is never listed, so a job there is a stored
+// record, not a download known to be in the client; on an enabled one, a
+// job whose item the listings stop showing leaves 'imported' for 'gone'.
 func (q *Queries) CountKeptUnknownGenerationDownloads(ctx context.Context) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countKeptUnknownGenerationDownloads)
 	var count int64
