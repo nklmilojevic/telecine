@@ -13,6 +13,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/mediainfo"
 )
 
 // A catalogued hard link of the download is not proof of an import while a
@@ -109,5 +110,51 @@ func TestRescanMovieReportsARetirementItsRecoveryRefused(t *testing.T) {
 	}
 	if _, err := os.Stat(old); err != nil {
 		t.Fatalf("refused old file: %v", err)
+	}
+}
+
+type countingProber struct {
+	inner  mediainfo.Prober
+	probes map[string]int
+}
+
+func (p *countingProber) Probe(ctx context.Context, path string) (*domain.MediaInfo, error) {
+	p.probes[path]++
+	return p.inner.Probe(ctx, path)
+}
+
+// An import of a movie that already has a journaled import probes each
+// candidate of the new download once, even when it refuses the download.
+func TestAnImportScansTheDownloadOnceBesideAnEarlierReceipt(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	first := filepath.Join(env.downloadDir, "Arrival.2016.1080p.BluRay.x264-GOOD.mkv")
+	generateTestVideo(t, first, 3, env.now.Add(-time.Minute))
+	imp := newTestImporter(env)
+	if _, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-good", Title: "Arrival.2016.1080p.BluRay.x264-GOOD", SourcePath: first, MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	worse := filepath.Join(env.downloadDir, "Arrival.2016.480p.WEB-DL.x264-WORSE.mkv")
+	generateTestVideo(t, worse, 2, env.now.Add(-time.Minute))
+	prober := &countingProber{inner: mediainfo.NewFFProbe(), probes: make(map[string]int)}
+	cfg := importer.DefaultConfig()
+	cfg.HardlinkEnabled, cfg.ReadinessAge, cfg.SampleMinDuration = true, 10*time.Second, 2*time.Second
+	cfg.AllowedDownloadDirs = []string{env.downloadDir}
+	cfg.Clock = func() time.Time { return env.now }
+	counted := importer.New(env.store, prober, nil, cfg)
+	refused := errors.New("a downgrade")
+	_, err := counted.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-worse", Title: "Arrival.2016.480p.WEB-DL.x264-WORSE", SourcePath: worse, MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+		CheckReplacement: func(context.Context, domain.MovieFile) error { return refused },
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("import = %v, want the downgrade refused", err)
+	}
+	if n := prober.probes[mustEvalPath(t, worse)]; n != 1 {
+		t.Fatalf("the refused download was probed %d times, want once: %v", n, prober.probes)
 	}
 }

@@ -295,7 +295,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	// A download is already imported when a committed group placed the
 	// video it holds now, or placed and then removed it, and that file or a
 	// verified successor is still in the catalog.
-	if done, mf, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, now); errors.Is(err, errUnaccountedBeside) {
+	// One scan serves both the receipt check and the import.
+	scan, scanErr := imp.scanMovieDownload(ctx, movie, matchedDownloadDir, resolvedSource, now)
+	if done, mf, err := imp.importedFrom(ctx, movie.ID, resolvedSource, scan, scanErr); errors.Is(err, errUnaccountedBeside) {
 		return block("Import blocked", err)
 	} else if err != nil {
 		return fail("Database read failed", err)
@@ -319,18 +321,8 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return &ImportResult{TrackedDownload: td}, err
 	}
 
-	scan, err := scanDownload(
-		ctx,
-		imp.prober,
-		matchedDownloadDir,
-		resolvedSource,
-		movie.Runtime,
-		imp.cfg.ReadinessAge,
-		imp.cfg.SampleMinDuration,
-		now,
-	)
 	candidates := scan.Videos
-	if err != nil {
+	if err := scanErr; err != nil {
 		if errors.Is(err, ErrDownloadNotReady) || errors.Is(err, ErrNoVideoFiles) || errors.Is(err, ErrSampleOnly) || errors.Is(err, ErrPathTraversal) || errors.Is(err, ErrPathOutsideAllowedRoot) {
 			return block("Import blocked", err)
 		}
@@ -720,8 +712,7 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // that holds files beside it the import did not leave.
 var errUnaccountedBeside = errors.New("download holds files beside an imported video that its import did not leave")
 
-func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
-	movieID := movie.ID
+func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source string, scan DownloadScanResult, scanErr error) (*fsjournal.ImportedSource, domain.MovieFile, error) {
 	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
 	if err != nil {
 		return nil, domain.MovieFile{}, fmt.Errorf("list committed imports: %w", err)
@@ -730,7 +721,7 @@ func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downl
 		return nil, domain.MovieFile{}, nil
 	}
 	source = filepath.Clean(source)
-	primary, primaryInfo, left, settled, err := imp.currentPrimaryVideo(ctx, movie, downloadDir, source, now)
+	primary, primaryInfo, left, settled, err := currentPrimaryVideo(source, scan, scanErr)
 	if err != nil || !settled {
 		return nil, domain.MovieFile{}, err
 	}
@@ -854,11 +845,10 @@ func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path st
 }
 
 // currentPrimaryVideo returns the video an import of source would take
-// first, chosen as the import chooses it, or "" when source holds no video
-// at all. left names every other file there. settled is false while a video
-// is still being written.
-func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, left []string, settled bool, err error) {
-	scan, err := scanDownload(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
+// first, from scan and scanErr, what scanning it returned, or "" when source
+// holds no video at all. left names every other file there. settled is
+// false while a video is still being written.
+func currentPrimaryVideo(source string, scan DownloadScanResult, err error) (path string, info fs.FileInfo, left []string, settled bool, _ error) {
 	switch {
 	case errors.Is(err, ErrSourceNotFound):
 		return "", nil, nil, true, nil
@@ -875,6 +865,11 @@ func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie
 		return "", nil, nil, false, fmt.Errorf("inspect download file %q: %w", primary, err)
 	}
 	return primary, info, besidePrimary(scan), true, nil
+}
+
+// scanMovieDownload scans the download at source as a movie import does.
+func (imp *Importer) scanMovieDownload(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (DownloadScanResult, error) {
+	return scanDownload(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
 }
 
 // besidePrimary lists what an import of scan leaves beside the video it
@@ -1070,7 +1065,8 @@ func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.Med
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movie.ID)); err != nil {
 		return err
 	}
-	done, _, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, imp.cfg.Clock().UTC())
+	scan, scanErr := imp.scanMovieDownload(ctx, movie, matchedDownloadDir, resolvedSource, imp.cfg.Clock().UTC())
+	done, _, err := imp.importedFrom(ctx, movie.ID, resolvedSource, scan, scanErr)
 	if err != nil {
 		return err
 	}
