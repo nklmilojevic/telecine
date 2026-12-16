@@ -402,6 +402,11 @@ func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 	if !strings.Contains(joined, "permission denied") {
 		t.Fatalf("expected StatusMessages to report the unreadable folder, got: %q", joined)
 	}
+	// The message is the sidecar listing's own, naming the video whose
+	// folder it could not read.
+	if !strings.Contains(joined, "list subtitles beside") || !strings.Contains(joined, filepath.Base(vidPath)) {
+		t.Fatalf("expected StatusMessages to name the failed subtitle listing beside %q, got: %q", vidPath, joined)
+	}
 }
 
 // When an existing regular subtitle already sits at the retry destination, a failed retry
