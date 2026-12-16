@@ -942,14 +942,20 @@ func (g *Group) validate(ctx context.Context) error {
 	// a case-insensitive filesystem. A file deleted by the group must not be
 	// an existing keeper's entry; two names of one inode in one directory are
 	// refused as ambiguous.
+	var existingKeepers []*op
+	for _, k := range g.ops {
+		if (k.kind == KindRetire || k.kind == KindRemoveSource) && written[k.dst] == nil {
+			existingKeepers = append(existingKeepers, k)
+		}
+	}
+	if len(existingKeepers) == 0 {
+		return nil
+	}
 	for _, d := range g.ops {
 		if !d.kind.destructive() || d.stash {
 			continue
 		}
-		for _, k := range g.ops {
-			if (k.kind != KindRetire && k.kind != KindRemoveSource) || written[k.dst] != nil {
-				continue
-			}
+		for _, k := range existingKeepers {
 			if k.dstID.SysID == "" || k.dstID.SysID != d.srcID.SysID {
 				continue
 			}
