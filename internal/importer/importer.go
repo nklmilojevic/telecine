@@ -141,6 +141,13 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	if builder == nil {
 		builder = organizer.NewBuilder(cfg.NamingConfig)
 	}
+	// A relative recycle bin, which the settings accept, names a path below
+	// the working directory, as it always did; the journal needs it whole.
+	if bin := strings.TrimSpace(cfg.RecycleBinPath); bin != "" && !filepath.IsAbs(bin) {
+		if abs, err := filepath.Abs(bin); err == nil {
+			cfg.RecycleBinPath = abs
+		}
+	}
 	return &Importer{
 		store:   st,
 		prober:  prober,
@@ -971,7 +978,7 @@ func (imp *Importer) fsys() fsjournal.FS {
 // the nearest existing one is resolved; an existing dir may itself be a
 // symlink, which is resolved once.
 func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
-	if hasDotDotSegment(dir) {
+	if slices.Contains(strings.Split(dir, string(filepath.Separator)), "..") {
 		// Cleaning it away would create directories below the lexical
 		// parent, not below the parent of a symlink before it.
 		return fmt.Errorf("%q has a parent step", dir)
@@ -994,7 +1001,8 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		missing = append([]string{filepath.Base(existing)}, missing...)
 		existing = filepath.Dir(existing)
 	}
-	if len(missing) == 0 {
+	existed := len(missing) == 0
+	if existed {
 		// The configured directory exists; it may itself be a symlink, as
 		// a root may. Make the entry naming its target durable.
 		if dir, err := filepath.EvalSymlinks(dir); err != nil {
@@ -1011,6 +1019,12 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		return err
 	}
 	d, err := fsys.OpenDir(resolved, ".")
+	if errors.Is(err, fs.ErrPermission) && existed {
+		// The directory was there already, named by a parent the service
+		// may search but not read: nothing here creates an entry in it,
+		// as the journal passes such an ancestor when it flushes a path.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
