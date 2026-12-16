@@ -174,12 +174,11 @@ func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig
 // createExternalJob tracks an item nothing grabbed, as the client first
 // shows it, with the target its title names.
 func (s *Service) createExternalJob(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, gen string, mediaType domain.MediaType, target jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
+	// An item first seen failed starts downloading: the full poll fails it
+	// as it fails any other, recording, blocklisting and retrying once.
 	state := domain.DownloadJobDownloading
-	switch item.Status {
-	case download.ItemStatusCompleted:
+	if item.Status == download.ItemStatusCompleted {
 		state = domain.DownloadJobCompleted
-	case download.ItemStatusFailed:
-		state = domain.DownloadJobFailed
 	}
 	added := now
 	if item.AddedAt != nil && !item.AddedAt.IsZero() {
@@ -434,16 +433,25 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 }
 
 // failJob records a failed download: the release is blocklisted and
-// recorded failed in history, the job fails, and its adapter is told.
+// recorded failed in history and the job fails, in one transaction, and
+// its adapter is told.
 func (s *Service) failJob(ctx context.Context, cfg domain.DownloadClientConfig, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, error) {
 	failMsg := strings.TrimSpace(item.Message)
 	if failMsg == "" {
 		failMsg = "Download failed"
 	}
-	if err := a.recordFailure(ctx, cfg, job, item.DownloadID, failMsg, "", now); err != nil {
-		return job, err
-	}
-	next, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobClientFailed, download.Generation(cfg.Kind, item), now)
+	// The failure's history and blocklist and the job's failed state
+	// commit together: a crash between them would record the failure
+	// again on the next poll.
+	var next sqlc.DownloadJob
+	err := s.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
+		if err := a.recordFailure(ctx, q, job, failMsg, &failureHistory{cfg: cfg, downloadID: item.DownloadID}, now); err != nil {
+			return err
+		}
+		var err error
+		next, err = jobs.Transition(ctx, q, job.ID, domain.DownloadJobClientFailed, download.Generation(cfg.Kind, item), now)
+		return err
+	})
 	if err != nil {
 		return job, err
 	}

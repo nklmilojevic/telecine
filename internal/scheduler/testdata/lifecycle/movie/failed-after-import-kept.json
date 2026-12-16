@@ -326,7 +326,30 @@
     "step": "poll"
   },
   {
-    "blocklist": [],
+    "blocklist": [
+      {
+        "indexer": "",
+        "message": "tracker error",
+        "movie_id": 1,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "torrent_infohash": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
+      }
+    ],
     "catalog": [
       {
         "kind": "movie",
@@ -390,6 +413,34 @@
         "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "episode_id": null,
         "event_type": "imported",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "indexer": "",
+          "message": "tracker error"
+        },
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_id": null,
+        "event_type": "failed",
         "movie_id": 1,
         "quality_json": {
           "quality": {
@@ -577,10 +628,12 @@
       "polled": 1,
       "imported": 0,
       "blocked": 0,
-      "failed": 0,
+      "failed": 1,
       "retried": 0
     },
-    "searches": null,
+    "searches": [
+      "t=movie imdbid=1160419 tmdbid=438631"
+    ],
     "seriesBlocklist": [],
     "step": "poll"
   }

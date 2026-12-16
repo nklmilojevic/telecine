@@ -399,10 +399,9 @@ func (a *tvAdapter) redownload(ctx context.Context, job sqlc.DownloadJob) {
 	}
 }
 
-// recordFailure blocklists a TV job's release for its series and, for a
-// failed download (blocklistOnly ""), records the failure in history, in
-// one transaction. A blocklist message names a manual blocklisting.
-func (a *tvAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error {
+// recordFailure blocklists a TV job's release for its series and, given
+// hist, records the failed download in history, in q's transaction.
+func (a *tvAdapter) recordFailure(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, message string, hist *failureHistory, now time.Time) error {
 	d := jobs.DetailsOf(job)
 	meta := blocklistMetadataForJob(job)
 	qualJSON, err := json.Marshal(meta.quality)
@@ -421,53 +420,47 @@ func (a *tvAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClient
 	if err != nil {
 		return fmt.Errorf("marshal failed TV episode IDs: %w", err)
 	}
+	if d.SeriesID > 0 {
+		if _, err := q.CreateSeriesBlocklist(ctx, sqlc.CreateSeriesBlocklistParams{
+			SeriesID: d.SeriesID, EpisodeIdsJson: string(epIDsJSON), SourceTitle: meta.sourceTitle,
+			QualityJson: string(qualJSON), LanguagesJson: string(langJSON), Protocol: string(d.Protocol),
+			Indexer: meta.indexerName, TorrentInfohash: meta.infoHash, Message: message,
+			PublishedDate: meta.pubDateNull, Date: now.Format(time.RFC3339Nano),
+		}); err != nil {
+			return fmt.Errorf("insert series_blocklist item: %w", err)
+		}
+	}
+	if hist == nil {
+		return nil
+	}
 	dataJSON, err := json.Marshal(map[string]string{
-		"message": failMsg, "downloadClient": cfg.Name, "indexer": meta.indexerName, "episodeIds": string(epIDsJSON),
-		"downloadClientId": strconv.FormatInt(cfg.ID, 10),
+		"message": message, "downloadClient": hist.cfg.Name, "indexer": meta.indexerName, "episodeIds": string(epIDsJSON),
+		"downloadClientId": strconv.FormatInt(hist.cfg.ID, 10),
 	})
 	if err != nil {
 		return fmt.Errorf("marshal failed TV history data: %w", err)
 	}
-	message := failMsg
-	if blocklistOnly != "" {
-		message = blocklistOnly
+	var seriesNull sql.NullInt64
+	if d.SeriesID > 0 {
+		seriesNull = sql.NullInt64{Int64: d.SeriesID, Valid: true}
 	}
-	return a.s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		if d.SeriesID > 0 {
-			if _, err := q.CreateSeriesBlocklist(ctx, sqlc.CreateSeriesBlocklistParams{
-				SeriesID: d.SeriesID, EpisodeIdsJson: string(epIDsJSON), SourceTitle: meta.sourceTitle,
-				QualityJson: string(qualJSON), LanguagesJson: string(langJSON), Protocol: string(d.Protocol),
-				Indexer: meta.indexerName, TorrentInfohash: meta.infoHash, Message: message,
-				PublishedDate: meta.pubDateNull, Date: now.Format(time.RFC3339Nano),
-			}); err != nil {
-				return fmt.Errorf("insert series_blocklist item: %w", err)
-			}
+	rows := []sql.NullInt64{{}}
+	if len(episodes) > 0 {
+		rows = rows[:0]
+		for _, id := range episodes {
+			rows = append(rows, sql.NullInt64{Int64: id, Valid: true})
 		}
-		if blocklistOnly != "" {
-			return nil
+	}
+	for _, ep := range rows {
+		if _, err := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+			SeriesID: seriesNull, EpisodeID: ep, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
+			LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
+			DownloadID: hist.downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
+		}); err != nil {
+			return fmt.Errorf("insert failed series history event: %w", err)
 		}
-		var seriesNull sql.NullInt64
-		if d.SeriesID > 0 {
-			seriesNull = sql.NullInt64{Int64: d.SeriesID, Valid: true}
-		}
-		rows := []sql.NullInt64{{}}
-		if len(episodes) > 0 {
-			rows = rows[:0]
-			for _, id := range episodes {
-				rows = append(rows, sql.NullInt64{Int64: id, Valid: true})
-			}
-		}
-		for _, ep := range rows {
-			if _, err := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-				SeriesID: seriesNull, EpisodeID: ep, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
-				LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
-				DownloadID: downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
-			}); err != nil {
-				return fmt.Errorf("insert failed series history event: %w", err)
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 type tvUpgradeRejectedError struct {

@@ -244,7 +244,9 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 	p, live := s.progress.get(job.ID)
 	now := s.nowFn().UTC()
 	if _, known := jobMedia(job); blocklist && known {
-		if err := a.recordFailure(ctx, domain.DownloadClientConfig{ID: job.ClientID}, job, jobs.DetailsOf(job).ClientDownloadID, "", manualBlocklistMessage, now); err != nil {
+		if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+			return a.recordFailure(ctx, q, job, manualBlocklistMessage, nil, now)
+		}); err != nil {
 			if a.mediaType() == domain.MediaTypeSeries {
 				return fmt.Errorf("record series blocklist item: %w", err)
 			}

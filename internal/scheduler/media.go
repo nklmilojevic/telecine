@@ -52,13 +52,19 @@ type mediaAdapter interface {
 	// released its gate.
 	retryLater(job sqlc.DownloadJob)
 	retry(ctx context.Context) (int, []error)
-	// recordFailure blocklists the job's release and, when blocklistOnly
-	// is "", records the failure in history, in one transaction.
-	recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error
+	// recordFailure blocklists the job's release with message and, given
+	// hist, records the failed download in history, in q's transaction.
+	recordFailure(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, message string, hist *failureHistory, now time.Time) error
 	// failed is told of a job that just failed in this poll.
 	failed(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time)
 	// redownload searches again after the user blocklisted a queue item.
 	redownload(ctx context.Context, job sqlc.DownloadJob)
+}
+
+// failureHistory is what history records of a failed download.
+type failureHistory struct {
+	cfg        domain.DownloadClientConfig
+	downloadID string
 }
 
 // importOutcome is what an import left, for the shared bookkeeping.

@@ -215,10 +215,9 @@ func (a *movieAdapter) redownload(ctx context.Context, job sqlc.DownloadJob) {
 	}
 }
 
-// recordFailure blocklists a movie job's release and, for a failed download
-// (blocklistOnly ""), records the failure in history, in one transaction.
-// A blocklist message names a manual blocklisting.
-func (a *movieAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error {
+// recordFailure blocklists a movie job's release and, given hist, records
+// the failed download in history, in q's transaction.
+func (a *movieAdapter) recordFailure(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, message string, hist *failureHistory, now time.Time) error {
 	meta := blocklistMetadataForJob(job)
 	qualJSON, err := json.Marshal(meta.quality)
 	if err != nil {
@@ -228,40 +227,34 @@ func (a *movieAdapter) recordFailure(ctx context.Context, cfg domain.DownloadCli
 	if err != nil {
 		return fmt.Errorf("marshal failed languages: %w", err)
 	}
+	if job.MovieID.Valid {
+		if _, err := q.CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
+			MovieID: job.MovieID.Int64, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
+			LanguagesJson: string(langJSON), Protocol: job.Protocol, Indexer: meta.indexerName,
+			TorrentInfohash: meta.infoHash, Message: message, PublishedDate: meta.pubDateNull,
+			Date: now.Format(time.RFC3339Nano),
+		}); err != nil {
+			return fmt.Errorf("insert blocklist item: %w", err)
+		}
+	}
+	if hist == nil {
+		return nil
+	}
 	dataJSON, err := json.Marshal(map[string]string{
-		"message": failMsg, "downloadClient": cfg.Name, "indexer": meta.indexerName,
-		"downloadClientId": strconv.FormatInt(cfg.ID, 10),
+		"message": message, "downloadClient": hist.cfg.Name, "indexer": meta.indexerName,
+		"downloadClientId": strconv.FormatInt(hist.cfg.ID, 10),
 	})
 	if err != nil {
 		return fmt.Errorf("marshal failed history data: %w", err)
 	}
-	message := failMsg
-	if blocklistOnly != "" {
-		message = blocklistOnly
+	if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
+		MovieID: job.MovieID, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
+		LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
+		DownloadID: hist.downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
+	}); err != nil {
+		return fmt.Errorf("insert failed history event: %w", err)
 	}
-	return a.s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		if job.MovieID.Valid {
-			if _, err := q.CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
-				MovieID: job.MovieID.Int64, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
-				LanguagesJson: string(langJSON), Protocol: string(jobs.DetailsOf(job).Protocol), Indexer: meta.indexerName,
-				TorrentInfohash: meta.infoHash, Message: message, PublishedDate: meta.pubDateNull,
-				Date: now.Format(time.RFC3339Nano),
-			}); err != nil {
-				return fmt.Errorf("insert blocklist item: %w", err)
-			}
-		}
-		if blocklistOnly != "" {
-			return nil
-		}
-		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
-			MovieID: job.MovieID, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
-			LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
-			DownloadID: downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
-		}); err != nil {
-			return fmt.Errorf("insert failed history event: %w", err)
-		}
-		return nil
-	})
+	return nil
 }
 
 // movieAdapter decides for a movie download.
