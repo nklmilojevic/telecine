@@ -2,6 +2,7 @@ package fsjournal
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -151,7 +152,13 @@ func TestUnlockWaitsForAnAdmittedStep(t *testing.T) {
 	}
 	applied := make(chan error, 1)
 	go func() { applied <- g.Apply(ctx) }()
-	<-fsys.entered
+	select {
+	case <-fsys.entered:
+	case err := <-applied:
+		t.Fatalf("apply returned before it reached the link: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("apply never reached the link: %v", ctx.Err())
+	}
 	lock.Unlock()
 
 	acquired := make(chan *MediaLock, 1)
@@ -241,4 +248,23 @@ func TestLockMediaScopesByResolvedDatabasePath(t *testing.T) {
 		t.Fatalf("alias did not get the released lock: %v", r.err)
 	}
 	r.lock.Unlock()
+}
+
+func TestWaitForContentionRefusesAnInvalidMediaKeyAtOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	for _, media := range []Media{Movie(0), Movie(-1), {Type: "album", ID: 1}} {
+		if err := WaitForContention(ctx, st, media); err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("WaitForContention(%v) = %v, want a key error", media, err)
+		}
+	}
 }

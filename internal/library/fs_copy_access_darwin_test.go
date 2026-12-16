@@ -50,4 +50,8 @@ func TestDeleteMovieFileKeepsAFileWhoseACLARecycleCopyCannotCarry(t *testing.T) 
 	}
 	assertContent(t, video, "video")
 	assertGone(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"))
+	// Refused before the commit, so the file keeps its catalog row.
+	if got := e.cataloguedFile(); got != video {
+		t.Fatalf("catalogued file = %q, want %q", got, video)
+	}
 }

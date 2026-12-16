@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/fsjournal/faultfs"
@@ -245,7 +246,7 @@ func TestMkdirAllSyncedSurvivesCrash(t *testing.T) {
 func TestJournalNamesStayWithinTheNameLimit(t *testing.T) {
 	long := "/lib/" + strings.Repeat("é", 127) + ".mkv"
 	tmp := fsjournal.TempPathFor(long)
-	if base := filepath.Base(tmp); len(base) > 255 || !strings.HasSuffix(base, fsjournal.TempFileSuffix) || filepath.Dir(tmp) != "/lib" {
+	if base := filepath.Base(tmp); len(base) > 255 || !utf8.ValidString(base) || !strings.HasSuffix(base, fsjournal.TempFileSuffix) || filepath.Dir(tmp) != "/lib" {
 		t.Fatalf("temp path %q", tmp)
 	}
 	if got := fsjournal.TempPathFor("/lib/a.mkv"); got != "/lib/a.mkv"+fsjournal.TempFileSuffix {
@@ -757,9 +758,19 @@ func TestPublishedCopySurvivesACrashOnceItsDirectoryIsSynced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := fsjournal.CopyAtomic(ctx, ffs, "/d/src", "/lib/dst", want, nil)
+	var staged *fsjournal.Identity
+	got, err := fsjournal.CopyAtomic(ctx, ffs, "/d/src", "/lib/dst", want, func(id fsjournal.Identity) error {
+		if _, err := ffs.Lstat("/lib/dst"); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("destination before publication: %v, want ErrNotExist", err)
+		}
+		staged = &id
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if staged == nil || *staged != got {
+		t.Fatalf("staged identity %+v, published %+v", staged, got)
 	}
 	if err := ffs.SyncDir("/lib"); err != nil {
 		t.Fatal(err)
@@ -826,6 +837,9 @@ func TestRemoveDirNeverRemovesAFile(t *testing.T) {
 		}
 		if err := fsys.RemoveDir(empty); err != nil {
 			t.Fatalf("%T: RemoveDir of an empty directory: %v", fsys, err)
+		}
+		if _, err := fsys.Lstat(empty); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%T: empty directory after RemoveDir: %v, want ErrNotExist", fsys, err)
 		}
 	}
 }

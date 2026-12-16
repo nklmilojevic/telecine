@@ -6,6 +6,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal/faultfs"
 )
@@ -241,6 +242,10 @@ func TestFailAtCrashesAtTheChosenStepAndAfter(t *testing.T) {
 	if err := f.Step(); !errors.Is(err, faultfs.ErrCrashed) || !f.Crashed() || f.Steps() != 2 {
 		t.Fatalf("after crash: %v crashed=%v steps=%d", err, f.Crashed(), f.Steps())
 	}
+	// The crashing step stops before it changes anything.
+	if !has(f, "/d/one") || has(f, "/d/two") {
+		t.Fatalf("live tree at the crash = %v", f.Tree())
+	}
 	f.Crash()
 	if f.Crashed() || has(f, "/d/one") || has(f, "/d/two") {
 		t.Fatalf("after restart: crashed=%v tree=%v", f.Crashed(), f.Tree())
@@ -257,9 +262,26 @@ func TestFailAtCrashesAtTheChosenStepAndAfter(t *testing.T) {
 func TestARootMountCoversEveryPath(t *testing.T) {
 	f := faultfs.New("/")
 	f.WriteFile("/a/x", []byte("x"))
-	root, _ := f.Lstat("/")
-	file, _ := f.Lstat("/a/x")
+	root, err := f.Lstat("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := f.Lstat("/a/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := faultfs.New()
+	unmounted, err := plain.Lstat("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.SysID(root) == "" || f.SysID(file) == "" || plain.SysID(unmounted) == "" {
+		t.Fatalf("empty identities: %q %q %q", f.SysID(root), f.SysID(file), plain.SysID(unmounted))
+	}
 	dev := func(id string) string { return strings.SplitN(id, ":", 2)[0] }
+	if dev(f.SysID(root)) == dev(plain.SysID(unmounted)) {
+		t.Fatalf("a mount at / left the root on the default device %s", f.SysID(root))
+	}
 	if dev(f.SysID(root)) != dev(f.SysID(file)) {
 		t.Fatalf("/ is device %s but /a/x is device %s", f.SysID(root), f.SysID(file))
 	}
@@ -381,6 +403,16 @@ func TestAMountStaysOneDeviceWhenItsAncestorMoves(t *testing.T) {
 	if err := f.Link("/b/mount/x", "/b/z"); !errors.Is(err, syscall.EXDEV) {
 		t.Fatalf("link out of a moved mount = %v, want EXDEV", err)
 	}
+	// A directory made at the mount's old path is not that mount.
+	if err := f.Mkdir("/a", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Mkdir("/a/mount", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Link("/b/mount/x", "/a/mount/x"); !errors.Is(err, syscall.EXDEV) {
+		t.Fatalf("link from the moved mount into a new directory at its old path = %v, want EXDEV", err)
+	}
 }
 
 func TestDirHandlesFollowTheirDirectoryAndDieWithACrash(t *testing.T) {
@@ -486,6 +518,9 @@ func TestPathCallsReportTheSameFailureAsBefore(t *testing.T) {
 	if err := f.Link("/d/missing", "/d/file/x"); !errors.Is(err, syscall.ENOENT) {
 		t.Fatalf("link of a missing source = %v, want ENOENT", err)
 	}
+	if err := f.RenameNoReplace("/d/missing", "/d/file/x"); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("rename of a missing source = %v, want ENOENT", err)
+	}
 	f.NoRenameNoReplace = true
 	f.WriteFile("/d/a", nil)
 	if err := f.RenameNoReplace("/d/a", "/nowhere/a"); !errors.Is(err, errors.ErrUnsupported) {
@@ -558,6 +593,19 @@ func TestCloneIsIndependentAndKeepsHardLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := f.Clone()
+	h, err := c.Open("/m/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Chmod(0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Close()
+	for fsys, want := range map[*faultfs.FS]fs.FileMode{c: 0o600, f: 0o644} {
+		if info, err := fsys.Lstat("/m/b"); err != nil || info.Mode().Perm() != want {
+			t.Fatalf("/m/b after a chmod of /m/a in the clone = %v, %v; want %s", info, err, want)
+		}
+	}
 	if err := c.Remove("/m/a"); err != nil {
 		t.Fatal(err)
 	}
@@ -579,13 +627,12 @@ func TestCloneIsIndependentAndKeepsHardLinks(t *testing.T) {
 
 func TestCrashUndoesADirectoryModeChangeUntilTheDirectoryIsSynced(t *testing.T) {
 	f := faultfs.New()
-	f.WriteFile("/synced/.keep", nil)
-	f.WriteFile("/unsynced/.keep", nil)
-	before, err := f.Lstat("/unsynced")
+	f.WriteFile("/synced/unsynced/.keep", nil)
+	before, err := f.Lstat("/synced/unsynced")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{"/synced", "/unsynced"} {
+	for _, d := range []string{"/synced", "/synced/unsynced"} {
 		if err := f.ChmodDir(d, 0o770|fs.ModeSetgid); err != nil {
 			t.Fatal(err)
 		}
@@ -594,7 +641,7 @@ func TestCrashUndoesADirectoryModeChangeUntilTheDirectoryIsSynced(t *testing.T) 
 		t.Fatal(err)
 	}
 	f.Crash()
-	for d, want := range map[string]fs.FileMode{"/synced": 0o770 | fs.ModeSetgid, "/unsynced": before.Mode() &^ fs.ModeDir} {
+	for d, want := range map[string]fs.FileMode{"/synced": 0o770 | fs.ModeSetgid, "/synced/unsynced": before.Mode() &^ fs.ModeDir} {
 		info, err := f.Lstat(d)
 		if err != nil {
 			t.Fatal(err)
@@ -602,5 +649,286 @@ func TestCrashUndoesADirectoryModeChangeUntilTheDirectoryIsSynced(t *testing.T) 
 		if got := info.Mode() &^ fs.ModeDir; got != want {
 			t.Errorf("%s mode after crash = %s, want %s", d, got, want)
 		}
+	}
+}
+
+func TestSyncingAMovedDirectorysNewParentKeepsItsUnsyncedEntriesOut(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/sub/.keep", nil)
+	f.WriteFile("/b/.keep", nil)
+	h, err := f.CreateExcl("/a/sub/child", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Close()
+	if err := f.RenameNoReplace("/a/sub", "/b/sub"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/b"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	if !has(f, "/b/sub/.keep") || has(f, "/a/sub") || has(f, "/b/sub/child") {
+		t.Fatalf("tree after crash = %v, want the move without the unsynced child", f.Tree())
+	}
+}
+
+func TestUnreachableFilesAreDroppedAtRestart(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/a", []byte("a"))
+	if err := f.Remove("/d/a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/d"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	if n := f.FileCount(); n != 0 {
+		t.Fatalf("%d files tracked after restart, want none", n)
+	}
+	f.WriteFile("/d/b", []byte("b"))
+	if err := f.Link("/d/b", "/d/c"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/d"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	if n := f.FileCount(); n != 1 {
+		t.Fatalf("%d files tracked for one hard-linked file", n)
+	}
+}
+
+func TestLookupResolvesEachComponentBeforeParentSteps(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/file", nil)
+	if _, err := f.CreateExcl("/d/file/../new", 0o644); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("create through a file = %v, want ENOTDIR", err)
+	}
+	if has(f, "/d/new") {
+		t.Fatal("created /d/new through a regular file")
+	}
+	if _, err := f.Lstat("/d/./x/../file"); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("lstat through a missing directory = %v, want ENOENT", err)
+	}
+	if info, err := f.Lstat("/d/../d/file"); err != nil || info.Name() != "file" {
+		t.Fatalf("lstat through a real parent step = %v, %v", info, err)
+	}
+}
+
+func TestACreatedFileKeepsItsCreationTimeAcrossACrash(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	h, err := f.CreateExcl("/d/f", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := h.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Write([]byte("unsynced")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/d"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	info, err := f.Lstat("/d/f")
+	if err != nil || info.Size() != 0 || !info.ModTime().Equal(created.ModTime()) {
+		t.Fatalf("file after crash = %v, %v; want empty with mtime %v", info, err, created.ModTime())
+	}
+}
+
+func TestMountRootsCannotBeRemoved(t *testing.T) {
+	f := faultfs.New("/root/mount")
+	f.WriteFile("/root/mount/inner/x", nil)
+	if err := f.Remove("/root/mount/inner/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RemoveDir("/root/mount/inner"); err != nil {
+		t.Fatalf("remove a directory inside a mount = %v", err)
+	}
+	if err := f.Remove("/root/mount"); !errors.Is(err, syscall.EBUSY) {
+		t.Fatalf("remove an empty mount root = %v, want EBUSY", err)
+	}
+	d, err := f.OpenDir("/root", ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.RemoveDir("mount"); !errors.Is(err, syscall.EBUSY) {
+		t.Fatalf("rmdir an empty mount root = %v, want EBUSY", err)
+	}
+	if !has(f, "/root/mount") {
+		t.Fatal("the mount root was removed")
+	}
+}
+
+func TestUnusableHandlesSpendNoStep(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	h, err := f.CreateExcl("/d/f", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Close()
+	f.FailAt(1)
+	if _, err := h.Write([]byte("x")); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("write of a closed handle = %v, want fs.ErrClosed", err)
+	}
+	if err := h.Sync(); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("sync of a closed handle = %v, want fs.ErrClosed", err)
+	}
+	r, err := f.Open("/d/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Write([]byte("x")); !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("write of a read-only handle = %v, want EBADF", err)
+	}
+	if f.Steps() != 0 || f.Crashed() {
+		t.Fatalf("unusable handles spent steps: %d crashed=%v", f.Steps(), f.Crashed())
+	}
+	if err := f.Mkdir("/d/x", 0o755); !errors.Is(err, faultfs.ErrCrashed) {
+		t.Fatalf("first real mutation = %v, want the crash", err)
+	}
+}
+
+func TestAnEmptyWriteKeepsTheModificationTime(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	h, err := f.CreateExcl("/d/f", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := h.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := h.Write(nil); n != 0 || err != nil {
+		t.Fatalf("empty write = %d, %v", n, err)
+	}
+	after, err := h.Stat()
+	if err != nil || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("mtime after an empty write = %v (%v), want %v", after.ModTime(), err, before.ModTime())
+	}
+}
+
+func TestWriteFileRefusesPathsItCannotCreate(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/file", nil)
+	for _, p := range []string{"/", "relative", "/d/file/child", "/d"} {
+		func() {
+			defer func() {
+				r := recover()
+				if msg, _ := r.(string); !strings.Contains(msg, "faultfs: fixture path") {
+					t.Fatalf("WriteFile(%q) panicked with %v, want a fixture diagnostic", p, r)
+				}
+			}()
+			f.WriteFile(p, nil)
+		}()
+	}
+}
+
+func TestWriteFileKeepsAFixtureReachableThroughAPendingParent(t *testing.T) {
+	f := faultfs.New()
+	if err := f.Mkdir("/a", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.WriteFile("/a/fixture", []byte("payload"))
+	f.Crash()
+	if data, err := f.ReadFile("/a/fixture"); err != nil || string(data) != "payload" {
+		t.Fatalf("fixture after crash = %q, %v", data, err)
+	}
+}
+
+func TestADurableRenameStaysReachableThroughItsNewParent(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/x", []byte("x"))
+	if err := f.Mkdir("/b", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RenameNoReplace("/a/x", "/b/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/a"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	if !has(f, "/b/x") || has(f, "/a/x") {
+		t.Fatalf("tree after crash = %v, want only /b/x", f.Tree())
+	}
+}
+
+func TestSyncingANewDirectoryDoesNotPersistItsOwnEntry(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/x", []byte("x"))
+	if err := f.Mkdir("/b", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RenameNoReplace("/a/x", "/b/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/b"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	if has(f, "/b") {
+		t.Fatalf("syncing /b made its own entry durable: %v", f.Tree())
+	}
+}
+
+func TestChmodDirOfDotChangesTheOpenDirectory(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	d, err := f.OpenDir("/d", ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.ChmodDir(".", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := f.Lstat("/d"); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("/d after chmod of . = %v, %v", info, err)
+	}
+	if err := d.ChmodDir("a/b", 0o700); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("chmod of a malformed name = %v, want EINVAL", err)
+	}
+}
+
+func TestReadAtRefusesANegativeOffset(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/f", []byte("data"))
+	h, err := f.Open("/d/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := h.ReadAt(make([]byte, 1), -1); n != 0 || !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("ReadAt(-1) = %d, %v; want EINVAL", n, err)
+	}
+}
+
+func TestSetModTimeKeepsNanosecondsAcrossACrash(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/d/.keep", nil)
+	h, err := f.CreateExcl("/d/f", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Unix(1_700_000_123, 456_789_123)
+	if err := h.SetModTime(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/d"); err != nil {
+		t.Fatal(err)
+	}
+	f.Crash()
+	if info, err := f.Lstat("/d/f"); err != nil || !info.ModTime().Equal(want) {
+		t.Fatalf("mtime after crash = %v, %v; want %v", info.ModTime(), err, want)
 	}
 }

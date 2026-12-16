@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -17,8 +18,8 @@ import (
 type Report struct {
 	RolledBack    int
 	RolledForward int
-	// Problems lists files kept because removing or restoring them could
-	// not be proven safe.
+	// Problems lists safety refusals that keep files, and failures that
+	// leave an operation open for a retry (Retry is set).
 	Problems []Problem
 	// RemovedTemp lists stale temp files Recover deleted.
 	RemovedTemp []string
@@ -120,6 +121,9 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 		return report, err
 	}
 	groupID := rows[0].GroupID
+	// Only the roots the open rows still act under must resolve as they
+	// did; one only finished ops used may have changed since.
+	recorded = slices.DeleteFunc(recorded, func(r recordedRoot) bool { return !rootUsed(r, rows) })
 	if j, err = j.includingRecorded(recorded); err != nil {
 		// The group stays open for a later recovery; others still replay.
 		first := rows[0]
@@ -169,9 +173,30 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 	return report, err
 }
 
+// rootUsed reports whether any path of rows is under the recorded root r.
+func rootUsed(r recordedRoot, rows []sqlc.FileOp) bool {
+	for _, row := range rows {
+		for _, p := range []string{row.Src, row.Dst, row.HoldPath, row.RecycleTo} {
+			if p == "" {
+				continue
+			}
+			for _, base := range []string{filepath.Clean(r.Path), r.Real} {
+				if _, ok := under(filepath.Clean(p), base); ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // preJournalSubtitleTemp is the name the subtitle writer gave its temp files
 // before it ran on the journal.
 var preJournalSubtitleTemp = regexp.MustCompile(`^\.telecine-sub-[0-9]+\.tmp$`)
+
+// IsLegacySubtitleTempName reports whether name is a temp file name of the
+// subtitle writer from before the journal, which startup sweeps.
+func IsLegacySubtitleTempName(name string) bool { return preJournalSubtitleTemp.MatchString(name) }
 
 // removeStaleTemps deletes every regular *.telecine.tmp file under roots,
 // and every .telecine-sub-<digits>.tmp the subtitle writer left before it
@@ -209,7 +234,7 @@ func (j *Journal) removeStaleTemps(ctx context.Context) ([]string, error) {
 				if err := walk(p); err != nil {
 					errs = append(errs, err)
 				}
-			case e.Type().IsRegular() && (strings.HasSuffix(e.Name(), TempFileSuffix) || preJournalSubtitleTemp.MatchString(e.Name())):
+			case e.Type().IsRegular() && (strings.HasSuffix(e.Name(), TempFileSuffix) || IsLegacySubtitleTempName(e.Name())):
 				if _, dup := seen[p]; dup {
 					continue
 				}
