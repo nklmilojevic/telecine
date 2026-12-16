@@ -281,7 +281,7 @@ type movieAdapter struct {
 
 func (a *movieAdapter) mediaType() domain.MediaType { return domain.MediaTypeMovie }
 
-func (a *movieAdapter) prepare(ctx context.Context, _ string, _ jobs.Details) error {
+func (a *movieAdapter) prepare(ctx context.Context, _ string, _ int64) error {
 	if !a.lazy || a.moviesLoaded {
 		return nil
 	}

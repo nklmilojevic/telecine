@@ -84,10 +84,15 @@ func (s *Service) jobOf(ctx context.Context, cfg domain.DownloadClientConfig, it
 // import are the full poll's. It records the item's details, with target
 // filling in what the job does not know yet, and its live progress, and
 // reports whether the queue entry changed.
-func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, now time.Time,
+func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, known sqlc.DownloadJob, now time.Time,
 	create func(gen string) (sqlc.DownloadJob, error), target func(*jobs.Details)) (sqlc.DownloadJob, bool, error) {
 	gen := download.Generation(cfg.Kind, item)
-	job, err := jobs.Find(ctx, s.store.ReadQueries(), cfg.ID, item.DownloadID, gen)
+	// known is the job the caller already found for the item, if any.
+	job := known
+	var err error
+	if job.ID == 0 {
+		job, err = jobs.Find(ctx, s.store.ReadQueries(), cfg.ID, item.DownloadID, gen)
+	}
 	created := false
 	if errors.Is(err, sql.ErrNoRows) {
 		job, err = create(gen)
@@ -635,12 +640,12 @@ func releaseTitle(job sqlc.DownloadJob, item download.DownloadItem) string {
 // trackJob matches an item the client lists to its job, creating an
 // external job for an item nothing tracks; see trackItem. known is what the
 // item's job, if it has one, already records.
-func (s *Service) trackJob(ctx context.Context, cfg domain.DownloadClientConfig, a mediaAdapter, known jobs.Details, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, bool, error) {
-	if err := a.prepare(ctx, item.Title, known); err != nil {
+func (s *Service) trackJob(ctx context.Context, cfg domain.DownloadClientConfig, a mediaAdapter, known sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, bool, error) {
+	if err := a.prepare(ctx, item.Title, known.SeriesID.Int64); err != nil {
 		return sqlc.DownloadJob{}, false, err
 	}
 	target := func(d *jobs.Details) { a.target(item.Title, d) }
-	return s.trackItem(ctx, cfg, item, now,
+	return s.trackItem(ctx, cfg, item, known, now,
 		func(gen string) (sqlc.DownloadJob, error) {
 			var d jobs.Details
 			target(&d)

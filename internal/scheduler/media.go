@@ -16,9 +16,10 @@ import (
 // choices differ between a movie and a series.
 type mediaAdapter interface {
 	mediaType() domain.MediaType
-	// prepare loads what target needs for an item. The live refresh loads
+	// prepare loads what target needs for an item, whose job, if it has
+	// one, targets knownSeriesID (0 when none). The live refresh loads
 	// lazily; the full poll has loaded everything and returns nil.
-	prepare(ctx context.Context, title string, known jobs.Details) error
+	prepare(ctx context.Context, title string, knownSeriesID int64) error
 	// target fills in what d does not know yet: the movie, or the series,
 	// episodes and season, that an item's title names.
 	target(title string, d *jobs.Details)

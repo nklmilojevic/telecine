@@ -13,7 +13,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
-	"github.com/nklmilojevic/telecine/internal/jobs"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -138,7 +137,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 			now := s.nowFn().UTC()
 			// track follows one item: its job, created if nothing tracks it.
 			track := func(a mediaAdapter, known sqlc.DownloadJob) {
-				job, changed, err := s.trackJob(ctx, clientCfg, a, jobs.DetailsOf(known), item, now)
+				job, changed, err := s.trackJob(ctx, clientCfg, a, known, item, now)
 				if err != nil {
 					jobsUncertain = true
 					return
@@ -276,7 +275,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 		p := &clientPoll{client: client, cfg: clientCfg, clientHost: clientHost, allowedDirs: allowedDirs, res: &res}
 		// pollItem tracks an item and does what its job needs.
 		pollItem := func(a mediaAdapter, known sqlc.DownloadJob, item download.DownloadItem, now time.Time) {
-			job, changed, err := s.trackJob(ctx, clientCfg, a, jobs.DetailsOf(known), item, now)
+			job, changed, err := s.trackJob(ctx, clientCfg, a, known, item, now)
 			if err != nil {
 				jobsUncertain = true
 				pollErrors = append(pollErrors, err)
