@@ -158,3 +158,65 @@ func TestAnImportScansTheDownloadOnceBesideAnEarlierReceipt(t *testing.T) {
 		t.Fatalf("the refused download was probed %d times, want once: %v", n, prober.probes)
 	}
 }
+
+// changesPlacedProber fails the probe of a placed library file after
+// changing it, so the import rolls back a file that is no longer the one
+// it placed.
+type changesPlacedProber struct {
+	inner mediainfo.Prober
+	root  string
+	dest  string
+}
+
+func (p *changesPlacedProber) Probe(ctx context.Context, path string) (*domain.MediaInfo, error) {
+	if hookfs.Under(path, p.root) {
+		p.dest = path
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(path, []byte("someone else's file"), 0o644); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("simulated verification failure")
+	}
+	return p.inner.Probe(ctx, path)
+}
+
+// What the rollback of a failed import keeps is reported with the failure.
+func TestAFailedMovieImportReportsWhatItsRollbackKept(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	src := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-ROLL.mkv")
+	generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+	prober := &changesPlacedProber{inner: mediainfo.NewFFProbe(), root: mustEvalPath(t, env.rootDir)}
+	cfg := importer.DefaultConfig()
+	cfg.ReadinessAge, cfg.SampleMinDuration = 10*time.Second, 2*time.Second
+	cfg.AllowedDownloadDirs = []string{env.downloadDir}
+	cfg.Clock = func() time.Time { return env.now }
+	imp := importer.New(env.store, prober, nil, cfg)
+
+	res, err := imp.ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-roll", Title: "Arrival.2016.1080p.WEB-DL.x264-ROLL", SourcePath: src, MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if err == nil || !strings.Contains(err.Error(), "simulated verification failure") || prober.dest == "" {
+		t.Fatalf("import = %v; want the verification failure", err)
+	}
+	if _, err := os.Stat(prober.dest); err != nil {
+		t.Fatalf("the changed library file: %v", err)
+	}
+	found := false
+	for _, p := range res.Kept {
+		found = found || strings.Contains(p.Path, filepath.Base(prober.dest))
+	}
+	if !found {
+		t.Fatalf("kept = %+v; want the library file the rollback kept", res.Kept)
+	}
+	warned := false
+	for _, m := range res.TrackedDownload.StatusMessages {
+		warned = warned || strings.Contains(strings.Join(m.Messages, " "), filepath.Base(prober.dest))
+	}
+	if !warned {
+		t.Fatalf("status messages = %+v; want a warning naming the kept file", res.TrackedDownload.StatusMessages)
+	}
+}

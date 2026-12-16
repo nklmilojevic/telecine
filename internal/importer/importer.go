@@ -215,7 +215,7 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 // replaces are retired (into the recycle bin when one is set), and a moved
 // source is removed, each removal only after the catalog commit and only
 // once the new file is verified.
-func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*ImportResult, error) {
+func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (result *ImportResult, retErr error) {
 	now := imp.cfg.Clock().UTC()
 	td := ensureTrackedDownload(req, now)
 
@@ -416,8 +416,19 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	}
 	committed := false
 	defer func() {
-		if !committed {
-			_, _ = g.Close(context.WithoutCancel(ctx))
+		if committed {
+			return
+		}
+		// What the rollback kept, or left to retry, is reported now: a
+		// refused step is closed, so no later settle reports it again.
+		report, closeErr := g.Close(context.WithoutCancel(ctx))
+		kept := refused(report.Problems)
+		if result != nil {
+			result.Kept = append(result.Kept, kept...)
+		}
+		warnKept(td, kept)
+		if closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("roll back the import: %w", closeErr))
 		}
 	}()
 
