@@ -171,6 +171,12 @@ func TestEpisodeAndSubtitleAlreadyLinkedIntoTheLibraryAreCatalogued(t *testing.T
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("catalogued files = %d, %v", len(rows), err)
 	}
+	if extras := res.ImportedFiles[0].ExtraFiles; len(extras) != 1 || extras[0] != sub {
+		t.Fatalf("subtitles = %q; want the linked %q reported", extras, sub)
+	}
+	if same, err := importer.SameFile(f.subtitle(), sub); err != nil || !same {
+		t.Fatalf("the linked subtitle was replaced: same = %v, %v", same, err)
+	}
 }
 
 // An upgrade to a longer name keeps a subtitle already named for it unless
@@ -203,6 +209,10 @@ func TestEpisodeUpgradeToALongerNameReplacesTheSubtitleAlreadyNamedForIt(t *test
 		t.Fatalf("fixture: %q is not named after %q", sub, oldVideo)
 	}
 	f.write(sub, "old english")
+	// A subtitle in another language named for the longer name has no
+	// replacement in the download, so it stays.
+	french := strings.TrimSuffix(sub, ".en.srt") + ".fr.srt"
+	f.write(french, "ancien")
 
 	res, err = importEpisode(t, env.store, imp, ctx, req)
 	if err != nil || len(res.ImportedFiles) != 1 {
@@ -210,6 +220,9 @@ func TestEpisodeUpgradeToALongerNameReplacesTheSubtitleAlreadyNamedForIt(t *test
 	}
 	if got, err := os.ReadFile(sub); err != nil || string(got) != "new english" {
 		t.Fatalf("subtitle after upgrade = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(french); err != nil || string(got) != "ancien" {
+		t.Fatalf("subtitle with no replacement after upgrade = %q, %v", got, err)
 	}
 	if _, err := os.Lstat(oldVideo); !os.IsNotExist(err) {
 		t.Fatalf("replaced video kept: %v", err)
