@@ -86,3 +86,13 @@ ORDER BY f.id;
 SELECT * FROM file_ops
 WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')
 ORDER BY id;
+
+-- name: ListFileOpLeftoversForMedia :many
+-- Files left by the committed groups of a media that placed a file.
+SELECT l.* FROM file_op_leftovers l
+WHERE l.group_id IN (
+  SELECT f.group_id FROM file_ops f
+  WHERE f.media_type = sqlc.arg(media_type) AND f.media_id = sqlc.arg(media_id)
+    AND f.kind = 'place' AND f.status IN ('applied', 'done')
+)
+ORDER BY l.group_id, l.path;

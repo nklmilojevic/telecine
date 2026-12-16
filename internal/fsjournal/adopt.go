@@ -213,10 +213,48 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 		return nil, err
 	}
 	slices.SortFunc(rows, func(a, b sqlc.FileOp) int { return cmp.Compare(a.ID, b.ID) })
+	leftovers, err := q.ListFileOpLeftoversForMedia(ctx, sqlc.ListFileOpLeftoversForMediaParams{MediaType: string(media.Type), MediaID: media.ID})
+	if err != nil {
+		return nil, fmt.Errorf("list files the groups of %s left: %w", media, err)
+	}
+	left := make(map[string][]LeftFile)
+	for _, l := range leftovers {
+		id, err := decodeIdentity(l.Identity)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("file %q group %s left", l.Path, l.GroupID), err)
+		}
+		left[l.GroupID] = append(left[l.GroupID], LeftFile{Path: l.Path, ID: id})
+	}
 	removed := make(map[[2]string]bool)
-	for _, row := range rows {
-		if Kind(row.Kind) == KindRemoveSource && row.Status == string(statusDone) {
+	// retirements indexes each finished retire by the stat of the file it
+	// retired, in journal order.
+	type retirement struct {
+		at     int
+		group  string
+		keeper Identity
+	}
+	retirements := make(map[statKey][]retirement)
+	for i, row := range rows {
+		if row.Status != string(statusDone) {
+			continue
+		}
+		switch Kind(row.Kind) {
+		case KindRemoveSource:
 			removed[[2]string{row.GroupID, row.Src}] = true
+		case KindRetire:
+			retired, err := decodeIdentity(row.SrcIdentity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
+			}
+			if retired.SysID == "" {
+				continue
+			}
+			keeper, err := decodeIdentity(row.DstIdentity)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
+			}
+			k := retired.statKey()
+			retirements[k] = append(retirements[k], retirement{at: i, group: row.GroupID, keeper: keeper})
 		}
 	}
 	var out []ImportedSource
@@ -233,38 +271,19 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 			return nil, errors.Join(fmt.Errorf("op %d", row.ID), err)
 		}
 		src := ImportedSource{Src: row.Src, Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: removed[[2]string{row.GroupID, row.Src}]}
-		left, err := q.ListFileOpLeftovers(ctx, row.GroupID)
-		if err != nil {
-			return nil, fmt.Errorf("list files group %s left: %w", row.GroupID, err)
-		}
-		for _, l := range left {
-			id, err := decodeIdentity(l.Identity)
-			if err != nil {
-				return nil, errors.Join(fmt.Errorf("file %q group %s left", l.Path, row.GroupID), err)
-			}
-			src.Left = append(src.Left, LeftFile{Path: l.Path, ID: id})
-		}
+		src.Left = slices.Clone(left[row.GroupID])
 		// Follow the placed file through every later retire that finished,
 		// by identity: a rename in between keeps the inode, size and mtime
 		// but not the path, and another file may have taken the path since.
-		cur, group := dstID, row.GroupID
-		for _, later := range rows[i+1:] {
-			if Kind(later.Kind) != KindRetire || later.Status != string(statusDone) || later.GroupID == group {
-				continue
+		cur, group, at := dstID, row.GroupID, i
+		for cur.SysID != "" {
+			next := slices.IndexFunc(retirements[cur.statKey()], func(r retirement) bool { return r.at > at && r.group != group })
+			if next < 0 {
+				break
 			}
-			retired, err := decodeIdentity(later.SrcIdentity)
-			if err != nil {
-				return nil, errors.Join(fmt.Errorf("op %d", later.ID), err)
-			}
-			if !retired.sameStatAs(cur) {
-				continue
-			}
-			keeper, err := decodeIdentity(later.DstIdentity)
-			if err != nil {
-				return nil, errors.Join(fmt.Errorf("op %d", later.ID), err)
-			}
-			src.Successors = append(src.Successors, keeper)
-			cur, group = keeper, later.GroupID
+			r := retirements[cur.statKey()][next]
+			src.Successors = append(src.Successors, r.keeper)
+			cur, group, at = r.keeper, r.group, r.at
 		}
 		out = append(out, src)
 	}
@@ -285,10 +304,15 @@ func (id Identity) HoldsContent(ctx context.Context, path string, info fs.FileIn
 	return id.sameContent(ctx, &rootedFS{fs: OS{}, roots: roots}, path, info)
 }
 
-// sameStatAs reports whether id and other pin the same inode with the same
-// size and mtime, ignoring digests.
-func (id Identity) sameStatAs(other Identity) bool {
-	return id.SysID != "" && id.SysID == other.SysID && id.Size == other.Size && id.ModTimeUnix == other.ModTimeUnix
+// statKey is the inode, size and mtime of an identity, ignoring its digest.
+type statKey struct {
+	sysID string
+	size  int64
+	mtime int64
+}
+
+func (id Identity) statKey() statKey {
+	return statKey{sysID: id.SysID, size: id.Size, mtime: id.ModTimeUnix}
 }
 
 // JobPlace is a placement a committed group of a download job made.

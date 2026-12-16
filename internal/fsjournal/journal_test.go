@@ -486,3 +486,60 @@ func TestAGroupCannotLeaveAFileItChanges(t *testing.T) {
 	}
 	assertContent(t, old, "old")
 }
+
+func TestImportedSourcesFollowEachPlacementThroughItsUpgrades(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	run := func(build func(g *fsjournal.Group)) {
+		t.Helper()
+		g := e.begin()
+		build(g)
+		e.applyAndCommit(g)
+		if _, err := g.Finish(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := e.write("downloads/A/a.mkv", "a"), e.write("downloads/A/b.mkv", "b")
+	extra := e.write("downloads/A/extra.nfo", "extra")
+	libA, libB := e.path("library/M/a.mkv"), e.path("library/M/b.mkv")
+	run(func(g *fsjournal.Group) {
+		g.Place(a, libA, fsjournal.PlaceLink)
+		g.Place(b, libB, fsjournal.PlaceLink)
+		g.Leave(extra)
+	})
+	up1 := e.write("downloads/U1/u.mkv", "upgrade one")
+	libU1 := e.path("library/M/u1.mkv")
+	run(func(g *fsjournal.Group) {
+		g.Place(up1, libU1, fsjournal.PlaceCopy)
+		g.Retire(libA, libU1)
+	})
+	up2 := e.write("downloads/U2/u.mkv", "upgrade two")
+	libU2 := e.path("library/M/u2.mkv")
+	run(func(g *fsjournal.Group) {
+		g.Place(up2, libU2, fsjournal.PlaceCopy)
+		g.Retire(libU1, libU2)
+	})
+	placed, err := fsjournal.ImportedSources(ctx, e.st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil || len(placed) != 4 {
+		t.Fatalf("imported sources = %+v, %v; want four placements", placed, err)
+	}
+	describes := func(id fsjournal.Identity, path string) bool {
+		info, err := os.Lstat(path)
+		return err == nil && id.Describes(info)
+	}
+	first, second := placed[0], placed[1]
+	if first.Src != a || len(first.Successors) != 2 || !describes(first.Successors[1], libU2) {
+		t.Fatalf("first placement = %+v, want two successors ending at %q", first, libU2)
+	}
+	if second.Src != b || len(second.Successors) != 0 {
+		t.Fatalf("second placement = %+v, want no successors", second)
+	}
+	for _, p := range placed[:2] {
+		if len(p.Left) != 1 || p.Left[0].Path != extra {
+			t.Fatalf("placement of %q left %+v, want %q", p.Src, p.Left, extra)
+		}
+	}
+	if placed[2].Src != up1 || len(placed[2].Successors) != 1 || !describes(placed[2].Successors[0], libU2) || len(placed[2].Left) != 0 {
+		t.Fatalf("upgrade placement = %+v, want one successor at %q and nothing left", placed[2], libU2)
+	}
+}

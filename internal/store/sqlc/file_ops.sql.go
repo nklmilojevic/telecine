@@ -285,6 +285,45 @@ func (q *Queries) ListFileOpLeftovers(ctx context.Context, groupID string) ([]Fi
 	return items, nil
 }
 
+const listFileOpLeftoversForMedia = `-- name: ListFileOpLeftoversForMedia :many
+SELECT l.group_id, l.path, l.identity FROM file_op_leftovers l
+WHERE l.group_id IN (
+  SELECT f.group_id FROM file_ops f
+  WHERE f.media_type = ?1 AND f.media_id = ?2
+    AND f.kind = 'place' AND f.status IN ('applied', 'done')
+)
+ORDER BY l.group_id, l.path
+`
+
+type ListFileOpLeftoversForMediaParams struct {
+	MediaType string `json:"media_type"`
+	MediaID   int64  `json:"media_id"`
+}
+
+// Files left by the committed groups of a media that placed a file.
+func (q *Queries) ListFileOpLeftoversForMedia(ctx context.Context, arg ListFileOpLeftoversForMediaParams) ([]FileOpLeftover, error) {
+	rows, err := q.db.QueryContext(ctx, listFileOpLeftoversForMedia, arg.MediaType, arg.MediaID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileOpLeftover{}
+	for rows.Next() {
+		var i FileOpLeftover
+		if err := rows.Scan(&i.GroupID, &i.Path, &i.Identity); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listFileOpsByGroup = `-- name: ListFileOpsByGroup :many
 SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops WHERE group_id = ? ORDER BY seq
 `
