@@ -484,18 +484,47 @@ type failedTVRetryTarget struct {
 // failedTVRetryKey is what one retry searches for: two failed downloads
 // with the same key in one poll retry once.
 type failedTVRetryKey struct {
+	scope      tvRetryScope
 	seriesID   int64
 	season     int
-	hasSeason  bool
 	episodeIDs string
 }
 
+// tvRetryScope is what a failed TV download's retry searches.
+type tvRetryScope int
+
+const (
+	retrySeries tvRetryScope = iota
+	retrySeason
+	retryEpisodes
+)
+
+// scope is what the retry of t searches: a multi-episode download's
+// season, else its episodes, else its season, else the series.
+func (t failedTVRetryTarget) scope() tvRetryScope {
+	switch {
+	case len(t.episodeIDs) > 1 && t.seasonNumber != nil:
+		return retrySeason
+	case len(t.episodeIDs) > 0:
+		return retryEpisodes
+	case t.seasonNumber != nil:
+		return retrySeason
+	}
+	return retrySeries
+}
+
+// key names only what the retry searches, so two targets that search the
+// same thing (two packs of one season, two releases of one episode) retry
+// once.
 func (t failedTVRetryTarget) key() failedTVRetryKey {
-	ids := slices.Clone(t.episodeIDs)
-	slices.Sort(ids)
-	k := failedTVRetryKey{seriesID: t.seriesID, episodeIDs: fmt.Sprint(ids)}
-	if t.seasonNumber != nil {
-		k.season, k.hasSeason = *t.seasonNumber, true
+	k := failedTVRetryKey{scope: t.scope(), seriesID: t.seriesID}
+	switch k.scope {
+	case retrySeason:
+		k.season = *t.seasonNumber
+	case retryEpisodes:
+		ids := slices.Clone(t.episodeIDs)
+		slices.Sort(ids)
+		k.episodeIDs = fmt.Sprint(ids)
 	}
 	return k
 }
@@ -770,13 +799,11 @@ func (s *Service) retryFailedTVTargets(ctx context.Context, targets []failedTVRe
 			grabbed int
 			err     error
 		)
-		switch {
-		case len(target.episodeIDs) > 1 && target.seasonNumber != nil:
+		switch target.scope() {
+		case retrySeason:
 			grabbed, err = s.SearchSeason(ctx, target.seriesID, *target.seasonNumber, false)
-		case len(target.episodeIDs) > 0:
+		case retryEpisodes:
 			grabbed, err = s.SearchEpisodes(ctx, target.episodeIDs, false)
-		case target.seasonNumber != nil:
-			grabbed, err = s.SearchSeason(ctx, target.seriesID, *target.seasonNumber, false)
 		default:
 			grabbed, err = s.SearchSeries(ctx, target.seriesID, false)
 		}
