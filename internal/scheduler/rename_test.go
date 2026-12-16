@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/importer"
+
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -650,4 +652,129 @@ func TestRenamesStayStoppedWhileAnEarlierRenamesUndoIsRefused(t *testing.T) {
 			t.Fatalf("the replacement was renamed: %v", names)
 		}
 	})
+}
+
+func isSymlinkCapabilityError(err error) bool {
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	return false
+}
+
+// Verify path containment BEFORE os.MkdirAll in RenameFiles and renameSeriesFiles.
+func TestRenameFilesAndSeriesRejectsEscapeBeforeMkdirAll(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	movieRoot := filepath.Join(tmp, "movies")
+	tvRoot := filepath.Join(tmp, "tv")
+	outsideDir := filepath.Join(tmp, "outside-escape")
+	for _, d := range []string{movieRoot, tvRoot, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := openTestStore(t, tmp)
+	_, movieRow := seedTestProfileAndMovie(t, st, movieRoot, "Arrival", 2016, 329865, "tt2543164")
+	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 3)
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339)
+
+	// Movie: configure naming with a symlinked subdir escaping outside movieRoot.
+	movieFile := filepath.Join(movieRow.Path, "Arrival.mkv")
+	seedFakeVideoFile(t, movieFile, "movie-bytes", now)
+	escapeLink := filepath.Join(movieRow.Path, "EscapeSub")
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		if isSymlinkCapabilityError(err) {
+			t.Skipf("symlinks unsupported or unprivileged on this environment: %v", err)
+		}
+		t.Fatalf("Symlink movie: %v", err)
+	}
+	mfRow, err := st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID:       movieRow.ID,
+		RelativePath:  "Arrival.mkv",
+		Path:          movieFile,
+		Size:          11,
+		DateAdded:     nowStr,
+		QualityJson:   `{"quality":{"id":3,"name":"WEBDL-1080p"}}`,
+		LanguagesJson: `[{"id":1,"name":"English"}]`,
+	})
+	if err != nil {
+		t.Fatalf("CreateMovieFile: %v", err)
+	}
+	namingBytes, _ := json.Marshal(organizer.NamingConfig{
+		RenameMovies:        true,
+		StandardMovieFormat: "EscapeSub/should-not-create/{Movie Title}",
+		MovieFolderFormat:   "{Movie Title} ({Release Year})",
+	})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "naming",
+		ValueJson: string(namingBytes),
+		UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("UpsertSetting naming: %v", err)
+	}
+
+	// Series: symlinked Season 01 pointing to outsideDir so rename tries to mkdir inside outsideDir.
+	epFile := filepath.Join(seriesRow.Path, "Severance.S01E01.mkv")
+	seedFakeVideoFile(t, epFile, "ep-bytes", now)
+	tvEscapeLink := filepath.Join(seriesRow.Path, "EscapeTV")
+	if err := os.Symlink(outsideDir, tvEscapeLink); err != nil {
+		t.Fatalf("Symlink tv: %v", err)
+	}
+	efRow, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID:      seriesRow.ID,
+		SeasonNumber:  1,
+		RelativePath:  "Severance.S01E01.mkv",
+		Path:          epFile,
+		Size:          8,
+		DateAdded:     nowStr,
+		QualityJson:   `{"quality":{"id":3,"name":"WEBDL-1080p"}}`,
+		LanguagesJson: `[{"id":1,"name":"English"}]`,
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisodeFile: %v", err)
+	}
+	if err := st.WriteQueries().SetEpisodeFileID(ctx, sqlc.SetEpisodeFileIDParams{
+		EpisodeFileID: sql.NullInt64{Int64: efRow.ID, Valid: true},
+		ID:            epRows[0].ID,
+	}); err != nil {
+		t.Fatalf("SetEpisodeFileID: %v", err)
+	}
+	tvNamingBytes, _ := json.Marshal(domain.TVNamingConfig{
+		RenameEpisodes:        true,
+		StandardEpisodeFormat: "should-not-create-tv/{Series Title} - S{season:00}E{episode:00}",
+		SeasonFolderFormat:    "EscapeTV",
+		SeriesFolderFormat:    "{Series Title}",
+	})
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       "tv_naming",
+		ValueJson: string(tvNamingBytes),
+		UpdatedAt: nowStr,
+	}); err != nil {
+		t.Fatalf("UpsertSetting tv_naming: %v", err)
+	}
+
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store:       st,
+		RootFolders: []string{movieRoot, tvRoot},
+		Clock:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	if _, err := svc.RenameFiles(ctx, movieRow.ID, []int64{mfRow.ID}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("RenameFiles expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "should-not-create")); !os.IsNotExist(err) {
+		t.Fatalf("RenameFiles created escaped directory outside root before containment check!")
+	}
+
+	if _, err := svc.RenameSeries(ctx, []int64{seriesRow.ID}, []int64{efRow.ID}); !errors.Is(err, importer.ErrPathOutsideAllowedRoot) {
+		t.Fatalf("RenameSeries expected ErrPathOutsideAllowedRoot, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "should-not-create-tv")); !os.IsNotExist(err) {
+		t.Fatalf("RenameSeries created escaped directory outside root before containment check!")
+	}
 }

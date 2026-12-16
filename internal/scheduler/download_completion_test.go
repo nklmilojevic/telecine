@@ -5,11 +5,19 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/organizer"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
@@ -474,5 +482,406 @@ func TestTVDownloadImportedWithoutProofIsNotReimportedOnLaterPolls(t *testing.T)
 	}
 	if removed, marked := client.snapshotRemoved(), client.snapshotMarked(); len(removed) != 0 || len(marked) != 1 {
 		t.Fatalf("removed = %v, marked = %v; want the download kept and marked imported once", removed, marked)
+	}
+}
+
+// Two movie download clients colliding on the same numeric DownloadID ("77") must NOT let
+// client 1's completion short-circuit or delete client 2's download without importing client 2's movie.
+func TestMovieSameDownloadIDOnTwoClientsDoesNotSkipSecondImport(t *testing.T) {
+	ctx := context.Background()
+	// Each client times its completed job, the job's generation.
+	completedAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	movieRoot := filepath.Join(tmp, "movies")
+	dlDir := filepath.Join(tmp, "downloads")
+	for _, d := range []string{movieRoot, dlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := openTestStore(t, tmp)
+	qp, movieA := seedTestProfileAndMovie(t, st, movieRoot, "Arrival", 2016, 329865, "tt2543164")
+	movieBDir := filepath.Join(movieRoot, "Dune (2021)")
+	if err := os.MkdirAll(movieBDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	relDateB := time.Date(2021, 6, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	movieB, err := st.WriteQueries().CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID:              438631,
+		ImdbID:              "tt1160419",
+		Title:               "Dune",
+		OriginalTitle:       "Dune",
+		SortTitle:           "dune",
+		CleanTitle:          "dune",
+		Year:                2021,
+		Status:              string(domain.MovieStatusReleased),
+		MinimumAvailability: string(domain.MovieStatusReleased),
+		Monitored:           1,
+		Path:                movieBDir,
+		RootFolderPath:      movieRoot,
+		QualityProfileID:    qp.ID,
+		OriginalLanguageID:  int64(domain.LanguageEnglish.ID),
+		GenresJson:          "[]",
+		RatingsJson:         "{}",
+		ImagesJson:          "[]",
+		InCinemas:           sql.NullString{String: relDateB, Valid: true},
+		PhysicalRelease:     sql.NullString{String: relDateB, Valid: true},
+		DigitalRelease:      sql.NullString{String: relDateB, Valid: true},
+		AddedAt:             now.Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		t.Fatalf("CreateMovie movieB: %v", err)
+	}
+	clientRow1 := seedMockDownloadClientRow(t, st, "nzbget-mv-1")
+	clientRow2 := seedMockDownloadClientRow(t, st, "nzbget-mv-2")
+	for _, id := range []int64{clientRow1.ID, clientRow2.ID} {
+		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dirA := filepath.Join(dlDir, "Arrival.2016.1080p.WEB-DL.x264-NZB1")
+	dirB := filepath.Join(dlDir, "Dune.2021.1080p.WEB-DL.x264-NZB2")
+	seedFakeVideoFile(t, filepath.Join(dirA, "Arrival.2016.1080p.WEB-DL.x264-NZB1.mkv"), "arrival-bytes", now.Add(-2*time.Minute))
+	seedFakeVideoFile(t, filepath.Join(dirB, "Dune.2021.1080p.WEB-DL.x264-NZB2.mkv"), "dune-bytes", now.Add(-2*time.Minute))
+
+	dl1 := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: clientRow1.ID, Name: clientRow1.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
+	}
+	dl2 := &mockDownloadClient{
+		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
+	}
+	dl1.setItems(download.DownloadItem{
+		DownloadID:   "77",
+		AddedAt:      &completedAt,
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-NZB1",
+		Category:     "movies",
+		Protocol:     domain.ProtocolUsenet,
+		Status:       download.ItemStatusCompleted,
+		TotalSize:    2000,
+		OutputPath:   dirA,
+		CanBeRemoved: true,
+	})
+
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st,
+		DownloadClientFactory: func(cfg domain.DownloadClientConfig) (download.Client, error) {
+			if cfg.ID == clientRow1.ID {
+				return dl1, nil
+			}
+			return dl2, nil
+		},
+		Prober:              &stubSchedulerProber{},
+		AllowedDownloadDirs: []string{dlDir},
+		RootFolders:         []string{movieRoot},
+		ReadinessAge:        5 * time.Second,
+		SampleMinDuration:   1 * time.Second,
+		Clock:               func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	poll1, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil || poll1.Imported != 1 {
+		t.Fatalf("poll1 = %+v err=%v, want Imported=1", poll1, err)
+	}
+	filesA, err := st.ReadQueries().ListMovieFilesByMovie(ctx, movieA.ID)
+	if err != nil || len(filesA) != 1 {
+		t.Fatalf("expected Movie A imported, got %d files (err=%v)", len(filesA), err)
+	}
+
+	// Now client 2 completes Movie B under the SAME numeric DownloadID "77".
+	dl2.setItems(download.DownloadItem{
+		DownloadID:   "77",
+		AddedAt:      &completedAt,
+		Title:        "Dune.2021.1080p.WEB-DL.x264-NZB2",
+		Category:     "movies",
+		Protocol:     domain.ProtocolUsenet,
+		Status:       download.ItemStatusCompleted,
+		TotalSize:    2000,
+		OutputPath:   dirB,
+		CanBeRemoved: true,
+	})
+
+	poll2, err := svc.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		t.Fatalf("poll2: %v", err)
+	}
+	if poll2.Imported != 1 || poll2.Blocked != 0 {
+		t.Fatalf("poll2 = %+v, want Imported=1 Blocked=0 for client 2 Movie B", poll2)
+	}
+	filesB, err := st.ReadQueries().ListMovieFilesByMovie(ctx, movieB.ID)
+	if err != nil || len(filesB) != 1 {
+		t.Fatalf("expected Movie B imported despite colliding DownloadID 77, got %d files (err=%v)", len(filesB), err)
+	}
+	if removed2 := dl2.snapshotRemoved(); len(removed2) != 1 || removed2[0] != "77" {
+		t.Fatalf("expected client 2 item removed after Movie B import, removed=%v", removed2)
+	}
+}
+
+// When movie ImportDownload commits the movie file and writes HistoryEventImported, then fails
+// post-commit source cleanup:
+//  1. Notification & EventMovieFile SSE ARE emitted immediately on attempt 1 (not lost on retry).
+//  2. Neither full poll nor live refresh short-circuits to Imported or deletes client data while
+//     cleanup is pending (even across restart).
+//  3. Once unblocked, retry finishes cleanup, persists durable completion, removes client item,
+//     and does NOT duplicate notifications or EventMovieFile SSE.
+func TestMoviePostCommitCleanupFailureRetainsPendingStateEmitsEffectsAndRecovers(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	movieRoot := filepath.Join(tmp, "movies")
+	dlDir := filepath.Join(tmp, "downloads")
+	for _, d := range []string{movieRoot, dlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := openTestStore(t, tmp)
+	_, movieRow := seedTestProfileAndMovie(t, st, movieRoot, "Arrival", 2016, 329865, "tt2543164")
+	dlRow := seedMockDownloadClientRow(t, st, "nzbget-mv-postcommit")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var webhookMu sync.Mutex
+	var webhookHits int
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		webhookMu.Lock()
+		webhookHits++
+		webhookMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer webhookSrv.Close()
+	seedWebhookNotification(t, st, webhookSrv.URL)
+
+	baseNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	var nowNano atomic.Int64
+	nowNano.Store(baseNow.UnixNano())
+
+	relDir := filepath.Join(dlDir, "Arrival.2016.1080p.WEB-DL.x264-POSTCOMMIT")
+	srcVid := filepath.Join(relDir, "Arrival.2016.1080p.WEB-DL.x264-POSTCOMMIT.mkv")
+	seedFakeVideoFile(t, srcVid, "arrival-postcommit-bytes", baseNow.Add(-2*time.Minute))
+	cleanupBlocked := true
+	var cleanupAttempts int
+	var heldSource string
+
+	var getItemsCalls atomic.Int32
+	dlClient := &blockingMockDownloadClient{
+		mockDownloadClient: mockDownloadClient{
+			cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
+		},
+	}
+	dlClient.onGetItems = func(ctx context.Context) ([]download.DownloadItem, error) {
+		getItemsCalls.Add(1)
+		return dlClient.mockDownloadClient.GetItems(ctx)
+	}
+	addedAt := baseNow.Add(-time.Hour)
+	postCommitItem := download.DownloadItem{
+		DownloadID:   "MV-POSTCOMMIT-1",
+		AddedAt:      &addedAt,
+		Title:        "Arrival.2016.1080p.WEB-DL.x264-POSTCOMMIT",
+		Category:     "movies",
+		Protocol:     domain.ProtocolUsenet,
+		Status:       download.ItemStatusCompleted,
+		TotalSize:    2000,
+		OutputPath:   relDir,
+		CanMoveFiles: true,
+		CanBeRemoved: true,
+	}
+	dlClient.setItems(postCommitItem)
+
+	resolvedRelDir, err := filepath.EvalSymlinks(relDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newImp := func() *importer.Importer {
+		cfg := importer.DefaultConfig()
+		cfg.ReadinessAge = 5 * time.Second
+		cfg.SampleMinDuration = 1 * time.Second
+		cfg.Clock = func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
+		cfg.FS = hookfs.CrossDevice(resolvedRelDir, func(op, from, _ string) error {
+			if op == "remove" && filepath.Base(from) == filepath.Base(srcVid) {
+				cleanupAttempts++
+				if from != srcVid {
+					heldSource = from
+				}
+				if cleanupBlocked {
+					return &os.PathError{Op: "remove", Path: from, Err: os.ErrPermission}
+				}
+			}
+			return nil
+		})
+		return importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
+	}
+
+	bus := scheduler.NewEventBus()
+	eventsCh, unsub := bus.Subscribe(32)
+	defer unsub()
+
+	newSvc := func() *scheduler.Service {
+		svc, err := scheduler.NewService(scheduler.ServiceConfig{
+			Store:    st,
+			EventBus: bus,
+			DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+				return dlClient, nil
+			},
+			Prober:              &stubSchedulerProber{},
+			Importer:            newImp(),
+			AllowedDownloadDirs: []string{dlDir},
+			RootFolders:         []string{movieRoot},
+			ReadinessAge:        5 * time.Second,
+			SampleMinDuration:   1 * time.Second,
+			Clock:               func() time.Time { return time.Unix(0, nowNano.Load()).UTC() },
+		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+
+	// Attempt 1: Movie commits to DB (writing HistoryEventImported), then source unlink fails!
+	svc1 := newSvc()
+	poll1, err := svc1.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		t.Fatalf("poll1: %v", err)
+	}
+	if poll1.Imported != 0 || poll1.Blocked != 1 {
+		t.Fatalf("poll1 = %+v, want Imported=0 Blocked=1 on post-commit cleanup error", poll1)
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("client item must NOT be removed while movie post-commit cleanup is pending, removed=%v", removed)
+	}
+
+	// Verify movie file IS committed AND EventMovieFile SSE + webhook notification WERE emitted on attempt 1!
+	mfRows, err := st.ReadQueries().ListMovieFilesByMovie(ctx, movieRow.ID)
+	if err != nil || len(mfRows) != 1 {
+		t.Fatalf("expected 1 committed movie file, got %d (err=%v)", len(mfRows), err)
+	}
+	movieFileEvents := 0
+	for {
+		select {
+		case ev := <-eventsCh:
+			if ev.Type == scheduler.EventMovieFile && ev.Action == scheduler.EventActionCreated {
+				movieFileEvents++
+			}
+		default:
+			goto doneDrain1
+		}
+	}
+doneDrain1:
+	if movieFileEvents != 1 {
+		t.Fatalf("expected 1 EventMovieFile SSE emitted on committed movie despite post-commit error, got %d", movieFileEvents)
+	}
+	webhookMu.Lock()
+	hits1 := webhookHits
+	webhookMu.Unlock()
+	if hits1 != 1 {
+		t.Fatalf("expected 1 movie download notification emitted on attempt 1, got %d", hits1)
+	}
+
+	// Restart service while cleanup is STILL blocked: seed an active downloading item so
+	// HasActiveDownloads() is true and RefreshActiveDownloadsIfStale actually polls dlClient
+	// and inspects MV-POSTCOMMIT-1 without short-circuiting it to Imported.
+	activeSeed := download.DownloadItem{
+		DownloadID:    "MV-ACTIVE-KEEPALIVE",
+		Title:         "Some.Other.Movie.2026.1080p.WEB-DL-KEEPALIVE",
+		Category:      "movies",
+		Protocol:      domain.ProtocolTorrent,
+		Status:        download.ItemStatusDownloading,
+		TotalSize:     1000,
+		RemainingSize: 500,
+	}
+	dlClient.setItems(activeSeed)
+	nowNano.Store(baseNow.Add(10 * time.Second).UnixNano())
+	svcRestartPending := newSvc()
+	if _, err := svcRestartPending.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatalf("seed restarted active download: %v", err)
+	}
+
+	dlClient.setItems(postCommitItem, activeSeed)
+	pollsBeforeLive := getItemsCalls.Load()
+	nowNano.Store(baseNow.Add(25 * time.Second).UnixNano())
+	svcRestartPending.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
+	if getItemsCalls.Load() <= pollsBeforeLive {
+		t.Fatalf("expected live refresh on restarted service to poll dlClient (before=%d after=%d)", pollsBeforeLive, getItemsCalls.Load())
+	}
+	foundPostCommit := false
+	for _, q := range svcRestartPending.TrackedDownloads() {
+		if q.ID == "MV-POSTCOMMIT-1" {
+			foundPostCommit = true
+			// The movie file is committed, so the job is imported; the
+			// queue says the download is kept until its cleanup finishes.
+			if q.Status != domain.TrackedDownloadStatusWarning || len(q.StatusMessages) == 0 {
+				t.Fatalf("live refresh must show pending movie cleanup as a warning: %+v", q)
+			}
+		}
+	}
+	if !foundPostCommit {
+		t.Fatalf("expected MV-POSTCOMMIT-1 to be present in restarted service TrackedDownloads after live refresh, got %+v", svcRestartPending.TrackedDownloads())
+	}
+
+	attemptsBeforeRestartPoll := cleanupAttempts
+	pollStillBlocked, err := svcRestartPending.RefreshMonitoredDownloads(ctx)
+	if err != nil || pollStillBlocked.Imported != 0 || pollStillBlocked.Blocked != 1 {
+		t.Fatalf("full poll after restart with cleanup blocked = %+v, %v", pollStillBlocked, err)
+	}
+	if cleanupAttempts <= attemptsBeforeRestartPoll {
+		t.Fatal("full poll after restart did not retry pending source cleanup")
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("full poll after restart removed a download with pending cleanup: %v", removed)
+	}
+	// The blocked unlink ran on the source parked in its journal hold.
+	if heldSource == "" {
+		t.Fatal("the blocked removal never ran on a held source")
+	}
+	if _, err := os.Lstat(heldSource); err != nil {
+		t.Fatalf("held source %q after the blocked poll: %v", heldSource, err)
+	}
+
+	dlClient.setItems(postCommitItem)
+	cleanupBlocked = false
+	nowNano.Store(baseNow.Add(40 * time.Second).UnixNano())
+	poll2, err := svcRestartPending.RefreshMonitoredDownloads(ctx)
+	if err != nil {
+		t.Fatalf("poll2: %v", err)
+	}
+	if poll2.Imported != 1 || poll2.Blocked != 0 {
+		t.Fatalf("poll2 = %+v, want Imported=1 Blocked=0 after cleanup recovery", poll2)
+	}
+	if _, err := os.Stat(srcVid); !os.IsNotExist(err) {
+		t.Fatalf("expected source video removed on cleanup retry, stat err=%v", err)
+	}
+	if _, err := os.Lstat(heldSource); !os.IsNotExist(err) {
+		t.Fatalf("the held source %q survived the cleanup retry: %v", heldSource, err)
+	}
+	if removed := dlClient.snapshotRemoved(); len(removed) != 1 || removed[0] != "MV-POSTCOMMIT-1" {
+		t.Fatalf("expected client item removed after cleanup recovery, removed=%v", removed)
+	}
+
+	extraMovieFileEvents := 0
+	for {
+		select {
+		case ev := <-eventsCh:
+			if ev.Type == scheduler.EventMovieFile && ev.Action == scheduler.EventActionCreated {
+				extraMovieFileEvents++
+			}
+		default:
+			goto doneDrain2
+		}
+	}
+doneDrain2:
+	if extraMovieFileEvents != 0 {
+		t.Fatalf("expected 0 duplicate EventMovieFile SSE on cleanup retry, got %d", extraMovieFileEvents)
+	}
+	webhookMu.Lock()
+	hits2 := webhookHits
+	webhookMu.Unlock()
+	if hits2 != 1 {
+		t.Fatalf("expected total webhook notifications to stay 1 (no duplicate on retry), got %d", hits2)
 	}
 }
