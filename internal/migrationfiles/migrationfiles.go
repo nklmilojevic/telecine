@@ -45,12 +45,12 @@ func Fingerprint(files []MissingFile) string {
 // Without it, skip is a blanket confirmation (the CLI's --skip-missing-files).
 func Confirmed(files []MissingFile, skip bool, reviewed string) error {
 	switch {
-	case len(files) == 0:
-		return nil
-	case !skip:
-		return Unconfirmed(files)
 	case reviewed != "" && reviewed != Fingerprint(files):
+		// Also when none is missing now: the import would add the rows the
+		// user agreed to skip.
 		return fmt.Errorf("%w: preview the migration again", ErrChangedSincePreview)
+	case len(files) != 0 && !skip:
+		return Unconfirmed(files)
 	}
 	return nil
 }
