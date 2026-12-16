@@ -1284,14 +1284,54 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 			return DiskSubtitle{}, writeErr
 		}
 	} else {
-		lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
-		if err != nil {
-			return DiskSubtitle{}, err
-		}
-		err = s.writeSidecar(ctx, lock, destPath, processed, record)
-		lock.Unlock()
-		if err != nil {
-			return DiskSubtitle{}, err
+		// As for a movie: under the series lock, the episode is read
+		// again, so a rename that moved its video while the provider was
+		// downloading is followed, and the subtitle is named after the
+		// video as it is now.
+		writeErr := func() error {
+			lock, lerr := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
+			if lerr != nil {
+				return lerr
+			}
+			defer lock.Unlock()
+			latestTarget, latestProfile, berr := s.buildEpisodeTarget(ctx, target.EpisodeID)
+			if berr != nil {
+				return berr
+			}
+			info, err := os.Stat(latestTarget.VideoPath)
+			if errors.Is(err, os.ErrNotExist) {
+				return ErrNoMediaFile
+			}
+			if err != nil {
+				return fmt.Errorf("stat refreshed video: %w", err)
+			}
+			if !info.Mode().IsRegular() {
+				return ErrNoMediaFile
+			}
+			if latestTarget.FileSize != target.FileSize {
+				return fmt.Errorf("%w: episode file changed during download", ErrStaleMediaFile)
+			}
+			latestSettings, serr := s.GetSettings(ctx)
+			if serr != nil {
+				return serr
+			}
+			target = latestTarget
+			singleNoSuffix = shouldOmitSingleLanguageSuffix(latestSettings, latestProfile, cand.Language)
+			latestDest, perr := BuildSidecarPath(target.VideoPath, cand.Language, cand.Forced, cand.HI, singleNoSuffix)
+			if perr != nil {
+				return perr
+			}
+			if oerr := validateSidecarOwnership(target.VideoPath, latestDest); oerr != nil {
+				return oerr
+			}
+			if derr := ensureRegularOrMissingDestination(latestDest); derr != nil {
+				return derr
+			}
+			destPath = latestDest
+			return s.writeSidecar(ctx, lock, destPath, processed, record)
+		}()
+		if writeErr != nil {
+			return DiskSubtitle{}, writeErr
 		}
 	}
 
