@@ -60,7 +60,7 @@ func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []
 	}
 	// The API recorded resolved paths; a root may be a symlink.
 	roots := withResolved(rootFolders)
-	j := fsjournal.New(imp.store, fsjournal.OS{}, fsjournal.WithRoots(roots...), fsjournal.WithClock(imp.cfg.Clock))
+	j := fsjournal.New(imp.store, imp.fsys(), fsjournal.WithRoots(roots...), fsjournal.WithClock(imp.cfg.Clock))
 	for _, row := range rows {
 		if !strings.HasPrefix(row.Key, legacyMovieMovePrefix) {
 			continue
@@ -180,13 +180,13 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		case committed:
 			return adopt(keep(dest, fmt.Sprintf("the catalog names %q, which is not the folder moved there from %q", dest, orig)))
 		case caseOnly && moved(dest) && spelled(dest):
-			return fsjournal.Report{}, moveDirBack(ctx, j, lock, dest, orig, forget)
+			return moveDirBack(ctx, j, lock, dest, orig, forget)
 		case caseOnly && moved(orig) && spelled(orig):
 			return adopt()
 		case caseOnly:
 			return adopt(keep(orig, fmt.Sprintf("interrupted move of %q to %q left neither spelling as recorded", orig, dest)))
 		case moved(dest) && !present(orig):
-			return fsjournal.Report{}, moveDirBack(ctx, j, lock, dest, orig, forget)
+			return moveDirBack(ctx, j, lock, dest, orig, forget)
 		case moved(dest):
 			// The folder cannot go back, so the catalog follows it: left
 			// naming orig, a later delete would take the folder there. A tree
@@ -208,6 +208,8 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 				})
 		case moved(orig):
 			return adopt()
+		case !present(orig) && !present(dest):
+			return unavailable(orig, dest), nil
 		default:
 			return adopt(keep(orig, fmt.Sprintf("interrupted move of %q to %q left neither folder as recorded", orig, dest)))
 		}
@@ -279,11 +281,11 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		}
 		// The record stays until the copies are handled below, so a crash
 		// between the two finds the folder restored and continues.
-		if err := moveDirBack(ctx, j, lock, staging, orig, nil); err != nil {
-			return fsjournal.Report{}, err
+		if r, err := moveDirBack(ctx, j, lock, staging, orig, nil); err != nil || len(r.Problems) != 0 {
+			return r, err
 		}
 	case !present(orig):
-		return adopt(keep(orig, fmt.Sprintf("interrupted move of %q left neither the folder nor its staged copy", orig)))
+		return unavailable(orig, staging), nil
 	}
 	var ops []fsjournal.LegacyOp
 	if !source(orig) {
@@ -404,25 +406,51 @@ func isDir(path string, dev, ino uint64, known bool) bool {
 }
 
 // moveDirBack renames the folder at from back to to as a journal group,
-// running commit in its commit transaction.
-func moveDirBack(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, from, to string, commit func(q *sqlc.Queries) error) error {
+// running commit in its commit transaction. A restore that fails before its
+// commit and rolls back cleanly, on a folder holding a file the service
+// cannot read or a filesystem without a no-replace rename, keeps the record
+// and is reported for the next start rather than stopping this one.
+func moveDirBack(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, from, to string, commit func(q *sqlc.Queries) error) (fsjournal.Report, error) {
 	g, err := j.Begin(ctx, lock, 0)
 	if err != nil {
-		return err
+		return fsjournal.Report{}, err
 	}
-	defer func() { _, _ = g.Close(context.WithoutCancel(ctx)) }()
+	closed := false
+	defer func() {
+		if !closed {
+			_, _ = g.Close(context.WithoutCancel(ctx))
+		}
+	}()
+	undo := func(err error) (fsjournal.Report, error) {
+		closed = true
+		report, cerr := g.Close(context.WithoutCancel(ctx))
+		if cerr != nil || len(report.Problems) != 0 {
+			return report, errors.Join(err, cerr)
+		}
+		return fsjournal.Report{Problems: []fsjournal.Problem{{Path: from, Retry: true,
+			Reason: fmt.Sprintf("could not move the movie's folder back from %q to %q, so its move record is kept for the next start: %v", from, to, err)}}}, nil
+	}
 	g.MoveDir(from, to)
 	if err := g.Intend(ctx); err != nil {
-		return err
+		return undo(err)
 	}
 	if err := g.Apply(ctx); err != nil {
-		return err
+		return undo(err)
 	}
 	if err := g.Commit(ctx, commit); err != nil {
-		return err
+		return undo(err)
 	}
+	closed = true
 	_, err = g.Finish(ctx)
-	return err
+	return fsjournal.Report{}, err
+}
+
+// unavailable reports an interrupted move whose folders are all missing, as
+// when their volume is not mounted: the record is kept, so the move can be
+// undone once they are back.
+func unavailable(paths ...string) fsjournal.Report {
+	return fsjournal.Report{Problems: []fsjournal.Problem{{Path: paths[0], Retry: true,
+		Reason: fmt.Sprintf("none of %q exists, as when their volume is not mounted; the interrupted move's record is kept for the next start", paths)}}}
 }
 
 // treeRemovals removes the tree at root file by file, each file only once
