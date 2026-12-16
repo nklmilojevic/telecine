@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -304,26 +306,51 @@ func filterTelecineEnv(env []string) []string {
 	return out
 }
 
-// DisableNetworkSubtitleProviders turns off the subtitle providers telecine
-// enables on first start, which reach public sites, so the sandbox stays
-// offline. The setting lives in telecine's database and survives restarts.
+// DisableNetworkSubtitleProviders turns off every enabled subtitle provider,
+// since each one reaches a public site, so the sandbox stays offline. It
+// keeps each provider's priority and leaves its settings as they are, so
+// switching one back on restores it. The change lives in telecine's
+// database and survives restarts.
 func (s *TelecineSupervisor) DisableNetworkSubtitleProviders(ctx context.Context) error {
 	client := &http.Client{Timeout: 5 * time.Second}
-	for _, kind := range []string{"gestdown", "tvsubtitles"} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.TelecineURL()+"/api/v3/subtitles/provider/"+kind,
-			strings.NewReader(`{"enabled":false,"priority":0,"settings":{}}`))
+	call := func(method, path string, body io.Reader) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, s.TelecineURL()+path, body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Api-Key", s.APIKey())
-		resp, err := client.Do(req)
+		return client.Do(req)
+	}
+
+	resp, err := call(http.MethodGet, "/api/v3/subtitles/provider", nil)
+	if err != nil {
+		return fmt.Errorf("list subtitle providers: %w", err)
+	}
+	var providers []struct {
+		Kind     string `json:"kind"`
+		Enabled  bool   `json:"enabled"`
+		Priority int    `json:"priority"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&providers)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || err != nil {
+		return fmt.Errorf("list subtitle providers: status %d: %v", resp.StatusCode, err)
+	}
+
+	for _, p := range providers {
+		if !p.Enabled {
+			continue
+		}
+		// No settings field: telecine keeps the provider's settings.
+		body := fmt.Sprintf(`{"enabled":false,"priority":%d}`, p.Priority)
+		resp, err := call(http.MethodPut, "/api/v3/subtitles/provider/"+p.Kind, strings.NewReader(body))
 		if err != nil {
-			return fmt.Errorf("disable subtitle provider %s: %w", kind, err)
+			return fmt.Errorf("disable subtitle provider %s: %w", p.Kind, err)
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("disable subtitle provider %s: status %d", kind, resp.StatusCode)
+			return fmt.Errorf("disable subtitle provider %s: status %d", p.Kind, resp.StatusCode)
 		}
 	}
 	return nil
