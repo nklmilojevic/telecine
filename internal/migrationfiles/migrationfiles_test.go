@@ -1,6 +1,7 @@
 package migrationfiles_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -20,5 +21,28 @@ func TestFormatTextEscapesSourceControlledText(t *testing.T) {
 	}
 	if !strings.Contains(text, `\x1b`) || !strings.Contains(text, `\n`) {
 		t.Fatalf("report does not show the escapes:\n%s", text)
+	}
+}
+
+// A confirmation names the source rows the user reviewed: a source that
+// replaced a missing file's row since, at the same path, needs a new
+// preview.
+func TestAConfirmationIsBoundToTheSourceRowsNotJustThePaths(t *testing.T) {
+	reviewed := []migrationfiles.MissingFile{
+		{Path: "/tv/S/e1.mkv", SourceParentID: 1, SourceFileID: 10},
+		{Path: "/tv/S/e2.mkv", SourceParentID: 1, SourceFileID: 11},
+	}
+	fp := migrationfiles.Fingerprint(reviewed)
+	reordered := []migrationfiles.MissingFile{reviewed[1], reviewed[0]}
+	if err := migrationfiles.Confirmed(reordered, true, fp); err != nil {
+		t.Fatalf("the same rows in another order: %v", err)
+	}
+	replaced := []migrationfiles.MissingFile{reviewed[0], {Path: "/tv/S/e2.mkv", SourceParentID: 1, SourceFileID: 12}}
+	if err := migrationfiles.Confirmed(replaced, true, fp); !errors.Is(err, migrationfiles.ErrChangedSincePreview) {
+		t.Fatalf("a replaced row at the same path: %v, want migrationfiles.ErrChangedSincePreview", err)
+	}
+	moved := []migrationfiles.MissingFile{reviewed[0], {Path: "/tv/S/e2.mkv", SourceParentID: 2, SourceFileID: 11}}
+	if migrationfiles.Fingerprint(moved) == fp {
+		t.Fatal("a row of another parent at the same path has the same fingerprint")
 	}
 }

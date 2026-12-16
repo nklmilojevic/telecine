@@ -26,17 +26,22 @@ var ErrUnconfirmed = errors.New("files listed in the source catalog are missing 
 // not the ones the user reviewed and confirmed skipping in the preview.
 var ErrChangedSincePreview = errors.New("the files missing on disk changed since the preview")
 
-// Fingerprint identifies a set of missing files by their paths, so a
-// confirmation can name the set the user reviewed. It is never empty: an
-// empty set has a fingerprint too.
+// Fingerprint identifies a set of missing files by the source rows they
+// come from and their paths, so a confirmation names the set the user
+// reviewed: a source that replaced a file's row since, at the same path, is
+// another set. It is never empty: an empty set has a fingerprint too.
 func Fingerprint(files []MissingFile) string {
-	paths := make([]string, 0, len(files))
+	keys := make([]string, 0, len(files))
 	for _, f := range files {
-		paths = append(paths, f.Path)
+		// Length-prefixed, so no path can pass for another tuple.
+		keys = append(keys, fmt.Sprintf("%d:%d:%d:%s", f.SourceParentID, f.SourceFileID, len(f.Path), f.Path))
 	}
-	slices.Sort(paths)
-	sum := sha256.Sum256([]byte(strings.Join(paths, "\x00")))
-	return hex.EncodeToString(sum[:])
+	slices.Sort(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		_, _ = fmt.Fprintf(h, "%d:%s", len(k), k) // a hash.Hash never fails to write
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Confirmed reports whether a migration may skip files: none are missing, or
@@ -60,6 +65,10 @@ type MissingFile struct {
 	Title string `json:"title"`
 	Path  string `json:"path"`
 	Cause string `json:"cause"`
+	// SourceParentID and SourceFileID are the source catalog's movie or
+	// series and file row the file comes from.
+	SourceParentID int64 `json:"-"`
+	SourceFileID   int64 `json:"-"`
 }
 
 // Unconfirmed is the error for missing files the user has not confirmed.
