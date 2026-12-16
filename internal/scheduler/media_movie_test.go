@@ -168,3 +168,23 @@ func TestAMovieWithoutItsProfileTakesADownloadOverItsFile(t *testing.T) {
 		t.Fatalf("job = %s %s, want imported", state, msgs)
 	}
 }
+
+// A download already in the library at the quality of the movie's file is
+// recognised as imported, not judged a non-upgrade of itself.
+func TestAnAlreadyImportedDownloadOfEqualQualityIsNotJudged(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The import outlives its job, as a manual import does.
+	w.exec(`DELETE FROM download_jobs`)
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, msgs := jobOf(t, w, title); state != "imported" {
+		t.Fatalf("job = %s %s, want imported as already in the library", state, msgs)
+	}
+}
