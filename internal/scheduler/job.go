@@ -311,6 +311,7 @@ func (s *Service) pollJob(ctx context.Context, p *clientPoll, a mediaAdapter, jo
 	default:
 		return nil
 	}
+	justImported := false
 	switch state {
 	case domain.DownloadJobCompleted, domain.DownloadJobImportBlocked, domain.DownloadJobImporting:
 		if !a.completedHandling() {
@@ -323,9 +324,10 @@ func (s *Service) pollJob(ctx context.Context, p *clientPoll, a mediaAdapter, jo
 		if domain.DownloadJobState(job.State) != domain.DownloadJobImported {
 			return nil
 		}
+		justImported = true
 		fallthrough
 	case domain.DownloadJobImported, domain.DownloadJobRemovalAuthorised:
-		return s.finishImported(ctx, p, a, job, item, now)
+		return s.finishImported(ctx, p, a, job, item, justImported, now)
 	}
 	return nil
 }
@@ -366,13 +368,17 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 // the item, and the job is removed. The media's lock is held throughout, so
 // nothing changes the library between the proof and the removal. A job
 // authorised before a restart is proven again.
-func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
+//
+// A download the poll removes is marked imported, which can give it a
+// post-import category, only once it is kept: by the poll that imported
+// it or finished its cleanup.
+func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, justImported bool, now time.Time) error {
 	media, known := jobMedia(job)
 	if !known || !a.owns(job) {
 		return nil
 	}
 	cleanup := hasMessage(job, importCleanupUnfinished)
-	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
+	remove := removesCompleted(p.cfg, item) && job.Generation != ""
 	if !cleanup && !remove {
 		return s.noRemoval(ctx, p.cfg, job, now)
 	}
@@ -396,7 +402,9 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 			return err
 		}
 		p.res.Imported++
-		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		if !remove {
+			_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		}
 		if job, err = s.setJobMessages(ctx, job, nil, now); err != nil {
 			return err
 		}
@@ -411,6 +419,9 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		proof = sameLiveItem(ctx, p.client, p.cfg, item)
 	}
 	if proof != nil {
+		if justImported || cleanup {
+			_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		}
 		if domain.DownloadJobState(job.State) == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalImport) {
 			if job, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobProofLost, gen, now); err != nil {
 				return err
@@ -425,6 +436,14 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		}
 	}
 	return s.removeAuthorised(ctx, p.client, job, item, gen, now)
+}
+
+// removesCompleted reports whether the poll removes item from its client
+// once its import is proven. Such an item keeps its category until then:
+// a post-import category can take it out of the listing that removal
+// rechecks.
+func removesCompleted(cfg domain.DownloadClientConfig, item download.DownloadItem) bool {
+	return cfg.RemoveCompletedDownloads && item.CanBeRemoved && download.Generation(cfg.Kind, item) != ""
 }
 
 // failJob records a failed download: the release is blocklisted and
@@ -622,7 +641,9 @@ func (s *Service) importJob(ctx context.Context, p *clientPoll, a mediaAdapter, 
 			return s.setJobMessages(ctx, job, message("Import blocked", out.keepErr.Error()), now)
 		}
 		p.res.Imported++
-		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		if !removesCompleted(p.cfg, item) {
+			_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		}
 		if out.announce != nil {
 			out.announce()
 		}

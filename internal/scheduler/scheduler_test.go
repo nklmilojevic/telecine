@@ -594,9 +594,10 @@ func TestRSSSyncGrabPollHardlinkImportWebhookLoop(t *testing.T) {
 		t.Fatalf("expected grabbed and imported history events, got %v", eventTypes)
 	}
 
-	// Verify client MarkItemAsImported and RemoveItem called.
-	if len(mockClient.snapshotMarked()) != 1 || len(mockClient.snapshotRemoved()) != 1 {
-		t.Fatalf("expected MarkItemAsImported and RemoveItem called once, marked=%v removed=%v", mockClient.snapshotMarked(), mockClient.snapshotRemoved())
+	// Verify the client removed the download once, without first giving it
+	// a post-import category.
+	if len(mockClient.snapshotMarked()) != 0 || len(mockClient.snapshotRemoved()) != 1 {
+		t.Fatalf("expected RemoveItem called once and MarkItemAsImported never, marked=%v removed=%v", mockClient.snapshotMarked(), mockClient.snapshotRemoved())
 	}
 
 	// Verify webhooks delivered for Grab and Download.
