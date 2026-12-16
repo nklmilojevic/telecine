@@ -33,6 +33,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/metadata"
 	"github.com/nklmilojevic/telecine/internal/organizer"
+	_ "github.com/nklmilojevic/telecine/internal/platform"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -115,6 +116,9 @@ func run(
 	case "import-bazarr":
 		return runImportBazarrCmd(ctx, args[1:], stdout, stderr, lookupEnv)
 
+	case "doctor":
+		return runDoctorCmd(ctx, args[1:], stdout, stderr, lookupEnv)
+
 	case "version":
 		if len(args) > 1 {
 			_, _ = fmt.Fprintf(stderr, "telecine version: unexpected arguments: %s\n", strings.Join(args[1:], " "))
@@ -143,6 +147,7 @@ Commands:
   import-sonarr    Migrate configuration and series library data from Sonarr
   import-prowlarr  Migrate indexers, proxies, and clients from Prowlarr
   import-bazarr    Migrate subtitle profiles, providers, and history from Bazarr
+  doctor           Check library files and pending operations for lifecycle invariant violations (read-only)
   version          Print version, commit, build date, and Go runtime version
 
 Run "telecine serve --help" for serve flags.
@@ -459,28 +464,33 @@ func newMetadataProvider(
 	return metadata.NewCachedProvider(upstream, st), nil
 }
 
-func cleanupStartupTempFiles(
-	ctx context.Context,
-	dataDir string,
-	imp *importer.Importer,
-	logger *slog.Logger,
-) {
-	if removed, err := importer.CleanupStaleTempFiles(ctx, []string{dataDir}); err != nil {
-		logger.Warn("failed to clean stale temp files in data directory", slog.Any("error", err))
-	} else if len(removed) > 0 {
-		logger.Info("cleaned stale temp files in data directory", slog.Int("count", len(removed)))
-	}
-
-	removed, err := imp.CleanupStartupTempFiles(ctx)
-	if err != nil {
-		if !errors.Is(err, importer.ErrInvalidConfiguration) {
-			logger.Warn("failed to clean stale temp files in root folders", slog.Any("error", err))
+// recoverAtStartup runs serving's startup recovery and logs what it did.
+func recoverAtStartup(ctx context.Context, dataDir string, imp *importer.Importer, logger *slog.Logger) error {
+	r, err := importer.RecoverAtStartup(ctx, imp, dataDir)
+	for _, p := range r.Problems {
+		msg := "kept a file during file journal recovery"
+		if p.Retry {
+			msg = "file journal recovery will retry an operation"
 		}
-		return
+		logger.Warn(msg, slog.String("path", p.Path), slog.String("reason", p.Reason))
 	}
-	if len(removed) > 0 {
-		logger.Info("cleaned stale temp files in root folders", slog.Int("count", len(removed)))
+	if err != nil {
+		return fmt.Errorf("startup recovery: %w", err)
 	}
+	if r.RolledBack+r.RolledForward > 0 {
+		logger.Info("recovered interrupted file operations",
+			slog.Int("rolled_back", r.RolledBack), slog.Int("rolled_forward", r.RolledForward))
+	}
+	if r.RootsErr != nil {
+		logger.Warn("failed to list root folders for startup recovery", slog.Any("error", r.RootsErr))
+	}
+	if r.TempCleanupErr != nil {
+		logger.Warn("failed to clean stale temp files", slog.Any("error", r.TempCleanupErr))
+	}
+	if len(r.RemovedTemp) > 0 {
+		logger.Info("cleaned stale temp files", slog.Int("count", len(r.RemovedTemp)))
+	}
+	return nil
 }
 
 func loadTVNamingConfig(ctx context.Context, st *store.Store) (domain.TVNamingConfig, error) {
@@ -920,10 +930,11 @@ func runServe(
 
 	impCfg := importer.DefaultConfig()
 	impCfg.NamingConfig = naming
-	impCfg.MovieLocker = libSvc.LockMovie
 	imp := importer.New(st, prober, builder, impCfg)
 
-	cleanupStartupTempFiles(ctx, cfg.DataDir, imp, logger)
+	if err := recoverAtStartup(ctx, cfg.DataDir, imp, logger); err != nil {
+		return err
+	}
 
 	bus := scheduler.NewEventBus()
 	defer bus.Close()
@@ -936,7 +947,6 @@ func runServe(
 			Timestamp: time.Now().UTC(),
 		})
 	})
-	subSvc.SetMovieLocker(libSvc.LockMovie)
 	if err := subSvc.SeedDefaults(ctx); err != nil {
 		return fmt.Errorf("seed subtitle defaults: %w", err)
 	}

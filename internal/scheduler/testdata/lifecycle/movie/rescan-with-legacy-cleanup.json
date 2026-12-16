@@ -1,0 +1,52 @@
+[
+  {
+    "blocklist": [],
+    "catalog": [],
+    "client": {
+      "added": [],
+      "marked": null,
+      "removed": null
+    },
+    "events": null,
+    "files": [
+      "movies/Zodiac (2007)/Zodiac.2007.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [],
+    "jobs": [],
+    "notifications": null,
+    "queue": [],
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "legacy cleanup pending"
+  },
+  {
+    "blocklist": [],
+    "catalog": [
+      {
+        "kind": "movie",
+        "owner": 2,
+        "relative_path": "Zodiac.2007.1080p.WEB-DL.x264-GRP.mkv"
+      }
+    ],
+    "client": {
+      "added": [],
+      "marked": null,
+      "removed": null
+    },
+    "error": "movie 1: unconverted pre-journal cleanup is pending: importer:pending_cleanup:movie:1; see the startup report",
+    "events": [
+      "movieFile/sync"
+    ],
+    "files": [
+      "movies/Zodiac (2007)/Zodiac.2007.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [],
+    "jobs": [],
+    "notifications": null,
+    "queue": [],
+    "result": 1,
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "rescan all"
+  }
+]

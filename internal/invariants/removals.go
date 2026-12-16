@@ -1,0 +1,266 @@
+package invariants
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// CheckRemovals reports I3 for removals with no proof of a complete import of
+// the same client generation, and I6 for removals of an unknown generation.
+// A removal is authorised when its download job is in removal_authorised for
+// the generation removed: on a proven import, on the user's request (any
+// generation), or as the cleanup of a failed download. For an import the
+// proof is also checked against live state: the movie's file must be in the
+// catalog and on disk, and no cleanup for the download may be pending. Call
+// it at the moment of removal; later upgrades, deletions or a reused download
+// id legitimately change that state without retracting a removal that was
+// proven.
+func CheckRemovals(ctx context.Context, db *sql.DB, removals []ClientRemoval) ([]Violation, error) {
+	var out []Violation
+	for _, r := range removals {
+		id := strings.ToUpper(strings.TrimSpace(r.DownloadID))
+		subject := fmt.Sprintf("client %d download %s", r.ClientID, id)
+		authorised, err := jobRemovalAuthorised(ctx, db, r.ClientID, id, r.Generation)
+		if err != nil {
+			return nil, err
+		}
+		if authorised {
+			continue
+		}
+		if r.Generation == "" {
+			out = append(out, Violation{I6AmbiguityKeeps, subject, "removed from the client although its generation is unknown"})
+			continue
+		}
+		out = append(out, Violation{I3RemovalProof, subject, "removed from the client without a complete import of generation " + r.Generation})
+	}
+	sortViolations(out)
+	return out, nil
+}
+
+// sameGeneration compares generations as the times they name, so a record
+// written with another RFC 3339 precision still matches.
+func sameGeneration(recorded, gen string) bool {
+	a, errA := time.Parse(time.RFC3339Nano, recorded)
+	b, errB := time.Parse(time.RFC3339Nano, gen)
+	return errA == nil && errB == nil && a.Equal(b)
+}
+
+// jobRemovalAuthorised: a download job of the client and ID is authorised
+// for removal. With the user's authority any generation is theirs to remove;
+// a failed download's cleanup needs the generation removed; an import's
+// authorisation needs it too, and a catalogued movie file on disk with no
+// cleanup pending for the download.
+func jobRemovalAuthorised(ctx context.Context, db *sql.DB, clientID int64, downloadID, gen string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, generation, removal, media_type, coalesce(movie_id, 0), coalesce(series_id, 0), plan_json
+FROM download_jobs WHERE client_id = ? AND download_id = ? AND state = 'removal_authorised'`, clientID, downloadID)
+	if err != nil {
+		return false, fmt.Errorf("list authorised removals for %s: %w", downloadID, err)
+	}
+	type authorised struct {
+		id                                   int64
+		generation, removal, mediaType, plan string
+		movieID, seriesID                    int64
+	}
+	var found []authorised
+	for rows.Next() {
+		var a authorised
+		if err := rows.Scan(&a.id, &a.generation, &a.removal, &a.mediaType, &a.movieID, &a.seriesID, &a.plan); err != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("scan authorised removal: %w", err)
+		}
+		found = append(found, a)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return false, err
+	}
+	for _, a := range found {
+		switch {
+		case a.removal == "user" && (a.generation == "" || sameGeneration(a.generation, gen)):
+			return true, nil
+		case a.generation == "" || !sameGeneration(a.generation, gen):
+			continue
+		case a.removal == "failed":
+			return true, nil
+		case a.removal == "import" && a.mediaType == "movie" && a.movieID > 0:
+			files, err := liveCatalogFiles(ctx, db, "movie_files", `SELECT id FROM movie_files WHERE movie_id = ?`, a.movieID)
+			if err != nil || files == 0 {
+				return false, err
+			}
+			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:movie:%d", a.movieID), downloadID)
+			return !pending, err
+		case a.removal == "import" && a.mediaType == "series" && a.seriesID > 0:
+			ok, err := episodeJobFullyImported(ctx, db, a.id, a.plan)
+			if err != nil || !ok {
+				return false, err
+			}
+			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:series:%d", a.seriesID), downloadID)
+			return !pending, err
+		}
+	}
+	return false, nil
+}
+
+// episodeJobFullyImported: every episode the job's plan targets has a video
+// the job placed (or an import recorded before jobs) whose episode file is
+// catalogued, on disk and linked to every episode the plan names for it,
+// and so does every video the plan meant to import, unless it matched no
+// episode: a removal deletes those videos too.
+func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJSON string) (bool, error) {
+	var plan struct {
+		EpisodeIDs []int64            `json:"episodeIds"`
+		Videos     map[string][]int64 `json:"videos"`
+		Receipts   map[string]struct {
+			EpisodeFileID int64   `json:"episodeFileId"`
+			EpisodeIDs    []int64 `json:"episodeIds"`
+		} `json:"receipts"`
+		Present   map[string]int64 `json:"present"`
+		Unmatched []string         `json:"unmatched"`
+	}
+	if err := json.Unmarshal([]byte(planJSON), &plan); err != nil {
+		return false, nil //nolint:nilerr // an undecodable plan is not proof, not a checker failure
+	}
+	if len(plan.EpisodeIDs) == 0 {
+		return false, nil
+	}
+	catalog, err := loadCatalog(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	fileAt := make(map[string]int64)
+	for _, f := range catalog {
+		if f.table == "episode_files" && len(checkCatalog([]catalogFile{f})) == 0 {
+			fileAt[f.path] = f.id
+		}
+	}
+	type video struct {
+		src      string
+		fileID   int64
+		episodes []int64
+	}
+	var videos []video
+	for src, r := range plan.Receipts {
+		videos = append(videos, video{filepath.Clean(src), r.EpisodeFileID, r.EpisodeIDs})
+	}
+	for src, fileID := range plan.Present {
+		videos = append(videos, video{filepath.Clean(src), fileID, plan.Videos[filepath.Clean(src)]})
+	}
+	rows, err := db.QueryContext(ctx, `SELECT src, dst FROM file_ops WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')`, jobID)
+	if err != nil {
+		return false, fmt.Errorf("list placements of job %d: %w", jobID, err)
+	}
+	for rows.Next() {
+		var src, dst string
+		if err := rows.Scan(&src, &dst); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		if eps, ok := plan.Videos[filepath.Clean(src)]; ok {
+			videos = append(videos, video{filepath.Clean(src), fileAt[filepath.Clean(dst)], eps})
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return false, err
+	}
+	live := make(map[int64]bool, len(fileAt))
+	for _, id := range fileAt {
+		live[id] = true
+	}
+	covered := make(map[int64]bool)
+	stands := make(map[string]bool)
+	for _, v := range videos {
+		if !live[v.fileID] || len(v.episodes) == 0 {
+			continue
+		}
+		linked := true
+		for _, episodeID := range v.episodes {
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episodes WHERE id = ? AND episode_file_id = ?)`, episodeID, v.fileID).Scan(&linked); err != nil {
+				return false, fmt.Errorf("check episode %d link: %w", episodeID, err)
+			}
+			if !linked {
+				break
+			}
+		}
+		if linked {
+			stands[v.src] = true
+			for _, id := range v.episodes {
+				covered[id] = true
+			}
+		}
+	}
+	for _, id := range plan.EpisodeIDs {
+		if !covered[id] {
+			return false, nil
+		}
+	}
+	for src := range plan.Videos {
+		if !stands[filepath.Clean(src)] && !slices.Contains(plan.Unmatched, filepath.Clean(src)) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// liveCatalogFiles counts the catalog rows of table selected by query (which
+// returns ids) whose file is on disk as a regular file with the recorded size.
+func liveCatalogFiles(ctx context.Context, db *sql.DB, table, query string, arg int64) (int, error) {
+	ids := make(map[int64]struct{})
+	rows, err := db.QueryContext(ctx, query, arg)
+	if err != nil {
+		return 0, fmt.Errorf("select %s: %w", table, err)
+	}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		ids[id] = struct{}{}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(ids) == 0 {
+		return 0, err
+	}
+	catalog, err := loadCatalog(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	live := 0
+	for _, f := range catalog {
+		if _, ok := ids[f.id]; ok && f.table == table && len(checkCatalog([]catalogFile{f})) == 0 {
+			live++
+		}
+	}
+	return live, nil
+}
+
+// cleanupPendingFor reports whether the pending cleanup stored under key has
+// an action for downloadID.
+func cleanupPendingFor(ctx context.Context, db *sql.DB, key, downloadID string) (bool, error) {
+	var raw string
+	err := db.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key = ?`, key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read pending cleanup %s: %w", key, err)
+	}
+	var actions []struct {
+		DownloadID string `json:"downloadId"`
+	}
+	// Undecodable cleanup state counts as pending: it may name the download.
+	if decoded := json.Unmarshal([]byte(raw), &actions) == nil; !decoded {
+		return true, nil
+	}
+	for _, a := range actions {
+		if strings.EqualFold(strings.TrimSpace(a.DownloadID), downloadID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}

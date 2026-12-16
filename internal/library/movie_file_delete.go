@@ -1,0 +1,91 @@
+package library
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// ErrMovieFileNotFound is returned when a requested movie file does not exist in the library.
+var ErrMovieFileNotFound = errors.New("movie file not found in library")
+
+// DeleteMovieFile forgets the movie file id and deletes its file, or moves
+// it into the movie recycle bin when one is configured. The catalog row is
+// deleted first, in the journal group's commit, so a crash never leaves a
+// catalogued file missing; the file goes once that commit lands. A row
+// whose file is already gone is only forgotten. The file must be below a
+// root folder, the movie's own included, and one the service can remove.
+func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
+	q := s.store.ReadQueries()
+	row, err := q.GetMovieFile(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrMovieFileNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("get movie file %d: %w", id, err)
+	}
+	lock, err := s.LockMovie(ctx, row.MovieID)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+
+	// An interrupted move's source removal needs the file this removes.
+	if err := s.SettleMovie(ctx, lock); err != nil {
+		return err
+	}
+	// A move may have changed the path while this waited for the lock.
+	if row, err = q.GetMovieFile(ctx, id); errors.Is(err, sql.ErrNoRows) {
+		return ErrMovieFileNotFound
+	} else if err != nil {
+		return fmt.Errorf("get movie file %d: %w", id, err)
+	}
+	movie, err := q.GetMovie(ctx, row.MovieID)
+	if err != nil {
+		return fmt.Errorf("load movie %d: %w", row.MovieID, err)
+	}
+	if err := RefuseUnverifiedMovieFolder(ctx, q, movie.ID, movie.Path, row.Path); err != nil {
+		return err
+	}
+	forget := func(q *sqlc.Queries) error {
+		if err := q.DeleteMovieFile(ctx, row.ID); err != nil {
+			return fmt.Errorf("delete movie file row %d: %w", row.ID, err)
+		}
+		return nil
+	}
+	if strings.TrimSpace(row.Path) == "" {
+		return s.store.WithDurableTx(ctx, forget)
+	}
+	roots, err := s.movieFileRoots(ctx, row.MovieID)
+	if err != nil {
+		return err
+	}
+	bin, err := recycleBin(importer.MovieRecycleBin(ctx, q))
+	if err != nil {
+		return err
+	}
+	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: row.Path, commit: forget}.run(ctx)
+}
+
+// movieFileRoots returns the directories a file of the movie may be
+// deleted from: the root folders, and the movie's own root folder, which
+// stays valid after it is unregistered.
+func (s *Service) movieFileRoots(ctx context.Context, movieID int64) ([]string, error) {
+	roots, err := configuredRootFolders(ctx, s.store)
+	if err != nil {
+		return nil, err
+	}
+	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
+	if err != nil {
+		return nil, fmt.Errorf("get movie %d: %w", movieID, err)
+	}
+	if strings.TrimSpace(movie.RootFolderPath) != "" {
+		roots = append(roots, movie.RootFolderPath)
+	}
+	return roots, nil
+}

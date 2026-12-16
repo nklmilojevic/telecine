@@ -53,20 +53,3 @@ func TestParseLinuxMountIDFromFDInfo(t *testing.T) {
 		}
 	}
 }
-
-func TestExtractWindowsVolumeIdentityRequiresVolumeGUID(t *testing.T) {
-	const want = `\\?\volume{12345678-1234-1234-1234-123456789abc}`
-	for _, path := range []string{
-		`\\?\Volume{12345678-1234-1234-1234-123456789ABC}\`,
-		`\\?\Volume{12345678-1234-1234-1234-123456789abc}\foo\bar.mkv`,
-	} {
-		if got := extractWindowsVolumeIdentity(path); got != want {
-			t.Errorf("extractWindowsVolumeIdentity(%q) = %q, want %q", path, got, want)
-		}
-	}
-	for _, path := range []string{`\\?\UNC\MediaSrv\Share\movies\file.mkv`, `\\MediaSrv\Share\`, `C:\`} {
-		if got := extractWindowsVolumeIdentity(path); got != "" {
-			t.Errorf("extractWindowsVolumeIdentity(%q) = %q, want no identity", path, got)
-		}
-	}
-}

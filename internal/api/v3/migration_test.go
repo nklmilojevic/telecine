@@ -24,6 +24,12 @@ import (
 
 func buildTestRadarrBackupZip(t *testing.T, radarrAPIKey string) []byte {
 	t.Helper()
+	return buildTestRadarrBackupZipWith(t, radarrAPIKey)
+}
+
+// buildTestRadarrBackupZipWith is buildTestRadarrBackupZip with extra SQL statements run after the fixture's own.
+func buildTestRadarrBackupZipWith(t *testing.T, radarrAPIKey string, extra ...string) []byte {
+	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "radarr.db")
 
@@ -45,7 +51,7 @@ CREATE TABLE DownloadClients (Id INTEGER PRIMARY KEY AUTOINCREMENT, Enable INTEG
 	if _, err := db.Exec(ddl); err != nil {
 		t.Fatalf("ddl: %v", err)
 	}
-	for _, stmt := range []string{
+	stmts := []string{
 		`INSERT INTO RootFolders (Id, Path) VALUES (1, '/movies')`,
 		`INSERT INTO Tags (Id, Label) VALUES (1, 'uhd')`,
 		`INSERT INTO CustomFormats (Id, Name, Specifications, IncludeCustomFormatWhenRenaming) VALUES (1, 'HDR10', '[{"type":"ReleaseTitleSpecification","body":{"name":"HDR10","value":"HDR10","negate":false,"required":true}}]', 0)`,
@@ -53,7 +59,8 @@ CREATE TABLE DownloadClients (Id INTEGER PRIMARY KEY AUTOINCREMENT, Enable INTEG
 		`INSERT INTO MovieMetadata (Id, TmdbId, ImdbId, Images, Genres, Title, OriginalLanguage, Status, Runtime, Year, Recommendations) VALUES (1, 27205, 'tt1375666', '[]', '["Sci-Fi"]', 'Inception', 1, 3, 148, 2010, '[]')`,
 		`INSERT INTO Movies (Id, Path, Monitored, QualityProfileId, Added, Tags, MovieFileId, MinimumAvailability, MovieMetadataId) VALUES (1, '/movies/Inception (2010)', 1, 1, '2024-01-01 00:00:00Z', '[1]', 0, 3, 1)`,
 		`INSERT INTO DownloadClients (Id, Enable, Name, Implementation, Settings, ConfigContract, Priority, RemoveCompletedDownloads, RemoveFailedDownloads, Tags) VALUES (1, 1, 'Deluge', 'Deluge', '{}', 'DelugeSettings', 1, 1, 1, '[]')`,
-	} {
+	}
+	for _, stmt := range append(stmts, extra...) {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("stmt %q: %v", stmt, err)
 		}
@@ -438,6 +445,12 @@ func TestRadarrMigrationValidationErrors(t *testing.T) {
 
 func buildTestSonarrBackupZip(t *testing.T, sonarrAPIKey string) []byte {
 	t.Helper()
+	return buildTestSonarrBackupZipWith(t, sonarrAPIKey)
+}
+
+// buildTestSonarrBackupZipWith is buildTestSonarrBackupZip with extra SQL statements run after the fixture's own.
+func buildTestSonarrBackupZipWith(t *testing.T, sonarrAPIKey string, extra ...string) []byte {
+	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "sonarr.db")
 
@@ -458,14 +471,15 @@ CREATE TABLE Episodes (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NO
 	if _, err := db.Exec(ddl); err != nil {
 		t.Fatalf("ddl: %v", err)
 	}
-	for _, stmt := range []string{
+	stmts := []string{
 		`INSERT INTO RootFolders (Id, Path) VALUES (1, '/tv')`,
 		`INSERT INTO Tags (Id, Label) VALUES (1, 'anime')`,
 		`INSERT INTO CustomFormats (Id, Name, Specifications, IncludeCustomFormatWhenRenaming) VALUES (1, 'WEB-Tier-01', '[{"name":"WEB","implementation":"SourceSpecification","negate":false,"required":true,"fields":{"value":7}}]', 0)`,
 		`INSERT INTO QualityProfiles (Id, Name, Cutoff, Items, Language, FormatItems, UpgradeAllowed, MinFormatScore, CutoffFormatScore, MinUpgradeFormatScore) VALUES (1, 'WEB-1080p', 3, '[{"quality":3,"items":[],"allowed":true}]', 1, '[{"format":1,"score":50}]', 1, 0, 50, 1)`,
 		`INSERT INTO Series (Id, TvdbId, ImdbId, Title, TitleSlug, CleanTitle, SortTitle, Status, Overview, Monitored, QualityProfileId, SeasonFolder, SeriesType, Network, Path, RootFolderPath, Year, Runtime, Images, Genres, Tags, Added, Ratings, Certification, UseSceneNumbering, OriginalLanguage, Seasons, AlternateTitles) VALUES (1, 81189, 'tt0903747', 'Breaking Bad', 'breaking-bad', 'breakingbad', 'breaking bad', 1, 'Chemistry teacher', 1, 1, 1, 0, 'AMC', '/tv/Breaking Bad', '/tv', 2008, 45, '[]', '["Drama"]', '[1]', '2024-01-01 00:00:00Z', '{"votes":100,"value":9.5}', 'TV-MA', 0, 1, '[{"seasonNumber":1,"monitored":true}]', '[]')`,
 		`INSERT INTO Episodes (Id, SeriesId, SeasonNumber, EpisodeNumber, Title, Monitored, EpisodeFileId) VALUES (10, 1, 1, 1, 'Pilot', 1, 0)`,
-	} {
+	}
+	for _, stmt := range append(stmts, extra...) {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("stmt %q: %v", stmt, err)
 		}
@@ -820,5 +834,190 @@ func TestProwlarrMigrationMultipartLiveAndPreserveAPIKey(t *testing.T) {
 
 	if strings.Contains(logBuf.String(), prowlarrKey) || strings.Contains(logBuf.String(), initialKey) || strings.Contains(logBuf.String(), liveProwlarrKey) {
 		t.Fatalf("server logs leaked API key")
+	}
+}
+
+func TestSonarrAndProwlarrMigrationActivatesPreservedAPIKeyWithoutPersistingEnvSecret(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmpDir, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	const (
+		initialKey  = "mig-initial-key-1111111111111111"
+		sonarrKey   = "mig-sonarr-key-22222222222222222"
+		prowlarrKey = "mig-prowlarr-key-333333333333333"
+		envSecret   = "env-only-mig-tmdb-secret-xyz"
+	)
+	initialYAML := "host: 127.0.0.1\nport: 8080\ndata_dir: " + tmpDir + "\ndb_path: " + filepath.Join(tmpDir, "telecine.db") + "\napi_key: " + initialKey + "\nauth_method: forms\n"
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatalf("write initial config: %v", err)
+	}
+	cfg, err := config.LoadWithEnv(cfgPath, func(k string) (string, bool) {
+		if k == "TELECINE_TMDB_API_KEY" {
+			return envSecret, true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnv: %v", err)
+	}
+
+	requireConfigDirectorySync(t, cfgPath)
+
+	srv, err := NewServer(ServerConfig{
+		Config:     &cfg,
+		ConfigPath: cfgPath,
+		Store:      st,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Sonarr backup migration with preexisting config.yaml must persist and activate via activatePreservedAPIKey
+	// without leaking env-only secrets.
+	sonarrZip := buildTestSonarrBackupZip(t, sonarrKey)
+	sRec := doAppMultipartMigration(t, srv, "/api/v3/migration/sonarr", initialKey, "file", "sonarr.zip", sonarrZip, map[string]string{
+		"dryRun":         "false",
+		"preserveApiKey": "true",
+	})
+	if sRec.Code != http.StatusOK {
+		t.Fatalf("sonarr migration status=%d body=%s", sRec.Code, sRec.Body.String())
+	}
+	if srv.CurrentAPIKey() != sonarrKey {
+		t.Fatalf("after sonarr migration live key = %q, want %q", srv.CurrentAPIKey(), sonarrKey)
+	}
+	rawAfterSonarr, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config after sonarr: %v", err)
+	}
+	if !strings.Contains(string(rawAfterSonarr), sonarrKey) || strings.Contains(string(rawAfterSonarr), envSecret) {
+		t.Fatalf("unexpected config.yaml after sonarr migration:\n%s", string(rawAfterSonarr))
+	}
+
+	// Prowlarr backup migration with preexisting config.yaml does the same.
+	prowlarrZip := buildTestProwlarrBackupZip(t, prowlarrKey)
+	pRec := doAppMultipartMigration(t, srv, "/api/v3/migration/prowlarr", sonarrKey, "file", "prowlarr.zip", prowlarrZip, map[string]string{
+		"dryRun":         "false",
+		"preserveApiKey": "true",
+	})
+	if pRec.Code != http.StatusOK {
+		t.Fatalf("prowlarr migration status=%d body=%s", pRec.Code, pRec.Body.String())
+	}
+	if srv.CurrentAPIKey() != prowlarrKey {
+		t.Fatalf("after prowlarr migration live key = %q, want %q", srv.CurrentAPIKey(), prowlarrKey)
+	}
+	rawAfterProwlarr, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config after prowlarr: %v", err)
+	}
+	if !strings.Contains(string(rawAfterProwlarr), prowlarrKey) || strings.Contains(string(rawAfterProwlarr), envSecret) {
+		t.Fatalf("unexpected config.yaml after prowlarr migration:\n%s", string(rawAfterProwlarr))
+	}
+}
+
+func TestMigrationPreserveAPIKeyRejectedWhenAPIKeyIsEnvManaged(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmpDir, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	const (
+		fileKey = "file-key-00000000000000000000000"
+		envKey  = "env-key-999999999999999999999999"
+	)
+	initialYAML := "host: 127.0.0.1\nport: 8080\ndata_dir: " + tmpDir + "\ndb_path: " + filepath.Join(tmpDir, "telecine.db") + "\napi_key: " + fileKey + "\nauth_method: forms\n"
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatalf("write initial config: %v", err)
+	}
+	cfg, err := config.LoadWithEnv(cfgPath, func(k string) (string, bool) {
+		if k == "TELECINE_API_KEY" {
+			return envKey, true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnv: %v", err)
+	}
+
+	srv, err := NewServer(ServerConfig{
+		Config:     &cfg,
+		ConfigPath: cfgPath,
+		Store:      st,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	radarrZip := buildTestRadarrBackupZip(t, "radarr-backup-key-11111111111111")
+	rRec := doMultipartMigration(t, srv, envKey, "radarr.zip", radarrZip, map[string]string{
+		"dryRun":         "false",
+		"preserveApiKey": "true",
+	})
+	if rRec.Code != http.StatusConflict {
+		t.Fatalf("radarr migration with env-managed key status=%d, want 409 (%s)", rRec.Code, rRec.Body.String())
+	}
+	if movies, err := st.ReadQueries().ListMovies(ctx); err != nil {
+		t.Fatalf("ListMovies after rejected radarr migration: %v", err)
+	} else if len(movies) != 0 {
+		t.Fatalf("expected 0 movies imported after rejected radarr migration, got %d", len(movies))
+	}
+
+	sonarrZip := buildTestSonarrBackupZip(t, "sonarr-backup-key-22222222222222")
+	sRec := doAppMultipartMigration(t, srv, "/api/v3/migration/sonarr", envKey, "file", "sonarr.zip", sonarrZip, map[string]string{
+		"dryRun":         "false",
+		"preserveApiKey": "true",
+	})
+	if sRec.Code != http.StatusConflict {
+		t.Fatalf("sonarr migration with env-managed key status=%d, want 409 (%s)", sRec.Code, sRec.Body.String())
+	}
+	if series, err := st.ReadQueries().ListSeries(ctx); err != nil {
+		t.Fatalf("ListSeries after rejected sonarr migration: %v", err)
+	} else if len(series) != 0 {
+		t.Fatalf("expected 0 series imported after rejected sonarr migration, got %d", len(series))
+	}
+
+	prowlarrZip := buildTestProwlarrBackupZip(t, "prowlarr-backup-key-333333333333")
+	pRec := doAppMultipartMigration(t, srv, "/api/v3/migration/prowlarr", envKey, "file", "prowlarr.zip", prowlarrZip, map[string]string{
+		"dryRun":         "false",
+		"preserveApiKey": "true",
+	})
+	if pRec.Code != http.StatusConflict {
+		t.Fatalf("prowlarr migration with env-managed key status=%d, want 409 (%s)", pRec.Code, pRec.Body.String())
+	}
+	if indexers, err := st.ReadQueries().ListIndexers(ctx); err != nil {
+		t.Fatalf("ListIndexers after rejected prowlarr migration: %v", err)
+	} else if len(indexers) != 0 {
+		t.Fatalf("expected 0 indexers imported after rejected prowlarr migration, got %d", len(indexers))
+	}
+
+	// Direct activatePreservedAPIKey call must also honor TELECINE_API_KEY.
+	activationReq := httptest.NewRequest(http.MethodPost, "/api/v3/migration/radarr", nil)
+	activationReq.Header.Set("X-Api-Key", cfg.APIKey)
+	if _, err := srv.activatePreservedAPIKey(httptest.NewRecorder(), activationReq, "override-key"); !errors.Is(err, errAPIKeyManagedByEnv) {
+		t.Fatalf("activatePreservedAPIKey err=%v, want errAPIKeyManagedByEnv", err)
+	}
+
+	if srv.CurrentAPIKey() != envKey {
+		t.Fatalf("live API key mutated: got %q, want %q", srv.CurrentAPIKey(), envKey)
+	}
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.yaml: %v", err)
+	}
+	if string(rawCfg) != initialYAML {
+		t.Fatalf("config.yaml was unexpectedly modified:\ngot:\n%s\nwant:\n%s", string(rawCfg), initialYAML)
 	}
 }

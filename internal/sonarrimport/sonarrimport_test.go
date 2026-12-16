@@ -14,7 +14,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +32,18 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 	_ "modernc.org/sqlite"
 )
+
+// writeMediaFile creates a small file at path, with its directories, so a
+// migrated file row points at a file that exists.
+func writeMediaFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte("video"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
 
 func sha256File(t *testing.T, path string) string {
 	t.Helper()
@@ -121,6 +132,13 @@ func snapshotRowCounts(t *testing.T, st *store.Store) tableRowCounts {
 }
 
 func buildSyntheticSonarrV4Fixture(t *testing.T) (dbPath string, configXMLPath string, zipPath string) {
+	t.Helper()
+	return buildSyntheticSonarrV4FixtureAt(t, "/data/tv")
+}
+
+// buildSyntheticSonarrV4FixtureAt is buildSyntheticSonarrV4Fixture with the
+// series root folder, and so the series and its file, at tvRoot.
+func buildSyntheticSonarrV4FixtureAt(t *testing.T, tvRoot string) (dbPath string, configXMLPath string, zipPath string) {
 	t.Helper()
 	dir := t.TempDir()
 	dbPath = filepath.Join(dir, "sonarr.db")
@@ -279,6 +297,7 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT
 		`INSERT INTO History (Id, SeriesId, EpisodeId, SourceTitle, Date, Quality, Data, EventType, DownloadId, Languages) VALUES (1, 11, 101, 'Frieren.S01E01.1080p', '2024-01-02 11:00:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{"indexer":"TVTorznab"}', 1, 'dl-ep1', '[8]'), (2, 11, 101, 'Frieren.S01E01.1080p', '2024-01-02 12:00:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 3, 'dl-ep1', '[8]'), (3, 11, 101, 'Frieren.S01E01.1080p', '2024-01-02 12:05:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 6, 'dl-ep1', '[8]'), (4, 11, 0, 'Frieren.Series.Rename', '2024-01-02 12:06:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 8, '', '[8]'), (5, 11, 102, 'Frieren.S01E02.Ignored', '2024-01-02 12:07:00Z', '{"quality":3,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 7, '', '[8]')`,
 	}
 	for _, s := range stmts {
+		s = strings.ReplaceAll(s, "/data/tv", tvRoot)
 		if _, err := db.Exec(s); err != nil {
 			t.Fatalf("exec %q: %v", s, err)
 		}
@@ -323,7 +342,9 @@ func writeZipFromFiles(t *testing.T, zipPath string, entries map[string]string) 
 }
 
 func TestSonarrV4BackupAndReadOnlySQLiteImportAndRadarrCoexistence(t *testing.T) {
-	dbPath, configXMLPath, zipPath := buildSyntheticSonarrV4Fixture(t)
+	tvRoot := filepath.Join(t.TempDir(), "tv")
+	dbPath, configXMLPath, zipPath := buildSyntheticSonarrV4FixtureAt(t, tvRoot)
+	writeMediaFile(t, filepath.Join(tvRoot, "Frieren", "Season 01", "Frieren - S01E01.mkv"))
 
 	// Make sonarr.db read-only on disk to verify zero sidecars and unchanged hash.
 	if err := os.Chmod(dbPath, 0o444); err != nil {
@@ -424,8 +445,8 @@ func TestSonarrV4BackupAndReadOnlySQLiteImportAndRadarrCoexistence(t *testing.T)
 		t.Fatalf("movie root folders disturbed: %+v, err=%v", movieRFs, err)
 	}
 	seriesRFs, err := st.ReadQueries().ListRootFoldersByMediaType(ctx, string(domain.MediaTypeSeries))
-	if err != nil || len(seriesRFs) != 1 || seriesRFs[0].Path != "/data/tv" {
-		t.Fatalf("expected series root folder /data/tv, got %+v, err=%v", seriesRFs, err)
+	if err != nil || len(seriesRFs) != 1 || seriesRFs[0].Path != tvRoot {
+		t.Fatalf("expected series root folder %s, got %+v, err=%v", tvRoot, seriesRFs, err)
 	}
 	movieHist, err := st.ReadQueries().ListHistoryByMovie(ctx, sql.NullInt64{Int64: movie.ID, Valid: true})
 	if err != nil || len(movieHist) != 1 {
@@ -567,6 +588,8 @@ func TestSonarrV4BackupAndReadOnlySQLiteImportAndRadarrCoexistence(t *testing.T)
 func TestSonarrV3SchemaCompatibilityAndSharedRootFolder(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "sonarr-v3.db")
+	sharedRoot := filepath.Join(dir, "shared", "media")
+	writeMediaFile(t, filepath.Join(sharedRoot, "Breaking Bad", "Season 1", "Breaking Bad - S01E01.mkv"))
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("open v3 db: %v", err)
@@ -601,6 +624,7 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT
 		`INSERT INTO History (Id, SeriesId, EpisodeId, SourceTitle, Date, Quality, Data, EventType, DownloadId, Language) VALUES (1, 1, 10, 'BB.S01E01.HDTV', '2020-01-02 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 2, 'dl-v3', 1), (2, 1, 10, 'BB.S01E01.DEL', '2020-01-04 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', '{}', 5, '', 1)`,
 	}
 	for _, s := range stmts {
+		s = strings.ReplaceAll(s, "/shared/media", sharedRoot)
 		if _, err := db.Exec(s); err != nil {
 			t.Fatalf("exec v3 %q: %v", s, err)
 		}
@@ -614,7 +638,7 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT
 
 	// Pre-seed a movie root folder at the exact same path '/shared/media' to prove UNIQUE(path) never fails.
 	if _, err := st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
-		Path: "/shared/media", Accessible: 1, MediaType: string(domain.MediaTypeMovie), CreatedAt: "2024-01-01T00:00:00Z", UpdatedAt: "2024-01-01T00:00:00Z",
+		Path: sharedRoot, Accessible: 1, MediaType: string(domain.MediaTypeMovie), CreatedAt: "2024-01-01T00:00:00Z", UpdatedAt: "2024-01-01T00:00:00Z",
 	}); err != nil {
 		t.Fatalf("seed shared root folder: %v", err)
 	}
@@ -766,6 +790,9 @@ func TestLiveAPIImportMaskedSecretsAndKindMismatchAndDryRun(t *testing.T) {
 	if !dryRep.DryRun || dryRep.APIKeyPreserved || dryRep.Counts.Series.Created != 1 || dryRep.Counts.Episodes.Created != 1 {
 		t.Fatalf("unexpected DryRun report: %+v", dryRep)
 	}
+	if dryRep.Counts.EpisodeFiles.Skipped != 1 || len(dryRep.MissingFiles) != 1 {
+		t.Fatalf("expected the DryRun to list the missing episode file: %+v %+v", dryRep.Counts.EpisodeFiles, dryRep.MissingFiles)
+	}
 	if _, statErr := os.Stat(dryTargetDB); !os.IsNotExist(statErr) {
 		t.Fatalf("DryRun created TargetDB %s", dryTargetDB)
 	}
@@ -795,15 +822,19 @@ func TestLiveAPIImportMaskedSecretsAndKindMismatchAndDryRun(t *testing.T) {
 	}
 
 	rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
-		FromURL:        srv.URL,
-		FromAPIKey:     testKey,
-		TargetStore:    st,
-		PreserveAPIKey: true,
-		HTTPClient:     customHTTPClient,
-		Redactor:       redactor,
+		FromURL:          srv.URL,
+		FromAPIKey:       testKey,
+		TargetStore:      st,
+		PreserveAPIKey:   true,
+		HTTPClient:       customHTTPClient,
+		Redactor:         redactor,
+		SkipMissingFiles: true,
 	})
 	if err != nil {
 		t.Fatalf("live Run failed: %v", err)
+	}
+	if rep.Counts.EpisodeFiles.Skipped != 1 || len(rep.MissingFiles) != 1 {
+		t.Fatalf("expected the missing episode file skipped and listed: %+v %+v", rep.Counts.EpisodeFiles, rep.MissingFiles)
 	}
 
 	if rep.Counts.Indexers.Updated != 1 || rep.Counts.Indexers.Created != 1 || rep.Counts.Indexers.Skipped != 1 {
@@ -859,11 +890,12 @@ func TestLiveAPIImportMaskedSecretsAndKindMismatchAndDryRun(t *testing.T) {
 
 	// Re-run live API import: ExistingIdx must now be Unchanged (and still keep real-existing-idx-key!).
 	rep2, err := sonarrimport.Run(ctx, sonarrimport.Options{
-		FromURL:     srv.URL,
-		FromAPIKey:  testKey,
-		TargetStore: st,
-		HTTPClient:  customHTTPClient,
-		Redactor:    redactor,
+		FromURL:          srv.URL,
+		FromAPIKey:       testKey,
+		TargetStore:      st,
+		HTTPClient:       customHTTPClient,
+		Redactor:         redactor,
+		SkipMissingFiles: true,
 	})
 	if err != nil {
 		t.Fatalf("2nd live Run failed: %v", err)
@@ -1558,9 +1590,6 @@ func TestRunRejectsSameSourceAndTargetDB(t *testing.T) {
 func createTestSymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
-		if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "privilege")) {
-			t.Skipf("skipping symlink test on Windows without symlink privilege: %v", err)
-		}
 		t.Fatalf("create symlink %q -> %q: %v", link, target, err)
 	}
 }
@@ -2158,11 +2187,16 @@ func TestSonarrImportCustomFormatSourceMappingAndDistinguishRaw(t *testing.T) {
 
 	ctx := context.Background()
 	st, targetDBPath := openTempStore(t)
-	if _, err := sonarrimport.Run(ctx, sonarrimport.Options{
-		FromDB:   dbPath,
-		TargetDB: targetDBPath,
-	}); err != nil {
+	rep, err := sonarrimport.Run(ctx, sonarrimport.Options{
+		FromDB:           dbPath,
+		TargetDB:         targetDBPath,
+		SkipMissingFiles: true,
+	})
+	if err != nil {
 		t.Fatalf("sonarrimport.Run: %v", err)
+	}
+	if rep.Counts.EpisodeFiles.Skipped != 1 || len(rep.MissingFiles) != 1 {
+		t.Fatalf("expected the fixture's missing episode file skipped and listed: %+v %+v", rep.Counts.EpisodeFiles, rep.MissingFiles)
 	}
 
 	cfs, err := st.ReadQueries().ListCustomFormatsByMediaType(ctx, string(domain.MediaTypeSeries))

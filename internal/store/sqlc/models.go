@@ -60,6 +60,36 @@ type DownloadClient struct {
 	TagsJson                 string `json:"tags_json"`
 }
 
+type DownloadJob struct {
+	ID               int64          `json:"id"`
+	ClientID         int64          `json:"client_id"`
+	DownloadID       string         `json:"download_id"`
+	Generation       string         `json:"generation"`
+	Origin           string         `json:"origin"`
+	MediaType        string         `json:"media_type"`
+	MovieID          sql.NullInt64  `json:"movie_id"`
+	SeriesID         sql.NullInt64  `json:"series_id"`
+	EpisodeIds       string         `json:"episode_ids"`
+	SeasonNumber     sql.NullInt64  `json:"season_number"`
+	ReleaseTitle     string         `json:"release_title"`
+	Protocol         string         `json:"protocol"`
+	Indexer          string         `json:"indexer"`
+	QualityJson      string         `json:"quality_json"`
+	Size             int64          `json:"size"`
+	OutputPath       string         `json:"output_path"`
+	GrabJson         string         `json:"grab_json"`
+	State            string         `json:"state"`
+	Removal          string         `json:"removal"`
+	PlanJson         string         `json:"plan_json"`
+	StatusMessages   string         `json:"status_messages"`
+	AddedAt          string         `json:"added_at"`
+	CreatedAt        string         `json:"created_at"`
+	UpdatedAt        string         `json:"updated_at"`
+	ImportedAt       sql.NullString `json:"imported_at"`
+	RemovedAt        sql.NullString `json:"removed_at"`
+	ClientDownloadID string         `json:"client_download_id"`
+}
+
 type Episode struct {
 	ID                         int64          `json:"id"`
 	SeriesID                   int64          `json:"series_id"`
@@ -98,22 +128,32 @@ type EpisodeFile struct {
 	MediaInfoJson    sql.NullString `json:"media_info_json"`
 }
 
-type EpisodeImportAttempt struct {
-	ID          int64          `json:"id"`
-	ClientID    int64          `json:"client_id"`
-	DownloadID  string         `json:"download_id"`
-	Generation  string         `json:"generation"`
-	SeriesID    int64          `json:"series_id"`
-	PlanJson    string         `json:"plan_json"`
-	CreatedAt   string         `json:"created_at"`
-	CompletedAt sql.NullString `json:"completed_at"`
+type FileOp struct {
+	ID              int64          `json:"id"`
+	GroupID         string         `json:"group_id"`
+	Seq             int64          `json:"seq"`
+	JobID           sql.NullInt64  `json:"job_id"`
+	MediaType       string         `json:"media_type"`
+	MediaID         int64          `json:"media_id"`
+	Kind            string         `json:"kind"`
+	PlaceMode       string         `json:"place_mode"`
+	Src             string         `json:"src"`
+	Dst             string         `json:"dst"`
+	HoldPath        string         `json:"hold_path"`
+	RecycleTo       string         `json:"recycle_to"`
+	RecycleIdentity string         `json:"recycle_identity"`
+	Roots           string         `json:"roots"`
+	SrcIdentity     string         `json:"src_identity"`
+	DstIdentity     string         `json:"dst_identity"`
+	Status          string         `json:"status"`
+	CreatedAt       string         `json:"created_at"`
+	FinishedAt      sql.NullString `json:"finished_at"`
 }
 
-type EpisodeImportCommit struct {
-	AttemptID     int64  `json:"attempt_id"`
-	SourcePath    string `json:"source_path"`
-	EpisodeFileID int64  `json:"episode_file_id"`
-	VideoJson     string `json:"video_json"`
+type FileOpLeftover struct {
+	GroupID  string `json:"group_id"`
+	Path     string `json:"path"`
+	Identity string `json:"identity"`
 }
 
 type History struct {

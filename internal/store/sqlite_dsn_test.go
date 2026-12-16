@@ -6,15 +6,15 @@ import (
 	"testing"
 )
 
-func TestBuildSQLiteDSNDriveQualified(t *testing.T) {
-	const path = "C:/temp/telecine #preview.db"
+func TestBuildSQLiteDSNEscapesPathAndSetsReadOnlyMode(t *testing.T) {
+	const path = "/tmp/telecine #preview.db"
 	for _, readOnly := range []bool{false, true} {
 		dsn := buildSQLiteDSN(path, readOnly)
 		u, err := url.Parse(dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.HasPrefix(dsn, "file:///C:/") || u.Host != "" || u.Path != "/"+path {
+		if !strings.HasPrefix(dsn, "file:///tmp/") || u.Host != "" || u.Path != path {
 			t.Fatalf("readOnly=%t: unexpected SQLite URI %q", readOnly, dsn)
 		}
 		wantMode := ""

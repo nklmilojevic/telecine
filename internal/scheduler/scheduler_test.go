@@ -23,7 +23,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
-	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/indexer"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/organizer"
@@ -522,8 +522,11 @@ func TestRSSSyncGrabPollHardlinkImportWebhookLoop(t *testing.T) {
 		t.Fatalf("expected 1 torrent payload added, got %+v", added)
 	}
 
-	// Simulate download completion in remote client path.
+	// Simulate download completion in remote client path. The torrent's
+	// added time is its generation: without one it would never be removed.
+	addedAt := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	mockClient.setItems(download.DownloadItem{
+		AddedAt:      &addedAt,
 		DownloadID:   strings.ToUpper(torrentMeta.InfoHash),
 		Title:        "Story.of.Your.Life.2016.1080p.BluRay.x264-SPARKS",
 		Protocol:     domain.ProtocolTorrent,
@@ -722,8 +725,11 @@ func TestFailedDownloadBlocklistsAndRetriesSecondRelease(t *testing.T) {
 		t.Fatalf("expected BAD release grabbed first, got %+v", mockClient.snapshotAdded())
 	}
 
-	// Step 2: report BAD release as failed in download client.
+	// Step 2: report BAD release as failed in download client. Its added
+	// time names the torrent, so its cleanup is of a known generation.
+	badAdded := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	mockClient.setItems(download.DownloadItem{
+		AddedAt:    &badAdded,
 		DownloadID: strings.ToUpper(metaBad.InfoHash),
 		Title:      "Dune.2021.1080p.BluRay.x264-BAD",
 		Protocol:   domain.ProtocolTorrent,
@@ -800,7 +806,7 @@ func TestCommandRunnerDeduplicationAbortRenameHousekeepingAndScheduler(t *testin
 		t.Fatalf("CreateMovieFile: %v", err)
 	}
 
-	// Seed expired metadata cache + stale temp file + old completed command for Housekeeping.
+	// Seed expired metadata cache + temp file + old completed command for Housekeeping.
 	now := time.Now().UTC()
 	if _, err := st.WriteQueries().UpsertMetadataCache(ctx, sqlc.UpsertMetadataCacheParams{
 		CacheKey:    "expired-key",
@@ -831,7 +837,7 @@ func TestCommandRunnerDeduplicationAbortRenameHousekeepingAndScheduler(t *testin
 	if err != nil {
 		t.Fatalf("CreateCommand old: %v", err)
 	}
-	staleTmp := filepath.Join(movieRow.Path, "leftover"+importer.TempFileSuffix)
+	staleTmp := filepath.Join(movieRow.Path, "leftover"+fsjournal.TempFileSuffix)
 	if err := os.WriteFile(staleTmp, []byte("tmp"), 0o644); err != nil {
 		t.Fatalf("write stale tmp: %v", err)
 	}
@@ -957,8 +963,10 @@ func TestCommandRunnerDeduplicationAbortRenameHousekeepingAndScheduler(t *testin
 		t.Fatalf("Housekeeping status=%s exception=%s", hkFinal.Status, hkFinal.Exception)
 	}
 
-	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
-		t.Fatalf("expected stale tmp %q to be deleted", staleTmp)
+	// A temp file may belong to an import in flight; only startup recovery,
+	// when none can be, removes it.
+	if _, err := os.Stat(staleTmp); err != nil {
+		t.Fatalf("housekeeping touched temp file %q: %v", staleTmp, err)
 	}
 	if _, err := st.ReadQueries().GetMetadataCache(ctx, "expired-key"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expected expired-key deleted, err=%v", err)
@@ -1369,5 +1377,85 @@ func TestPollDownloadClientsAutoDiscoversClientOutputRoots(t *testing.T) {
 	dlClient.mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("client.Test() calls = %d, want 1 (cached across polls)", calls)
+	}
+}
+
+// Service.Stop cancels (context.Canceled, not timeout) and waits for detached post-import callbacks.
+func TestServiceStopCancelsAndWaitsForPostImportCallbacks(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "movies")
+	dlDir := filepath.Join(tmp, "downloads")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st := openTestStore(t, tmp)
+	seedTestProfileAndMovie(t, st, rootDir, "Arrival", 2016, 329865, "tt2543164")
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	srcFile := filepath.Join(dlDir, "Arrival.2016.1080p.WEB-DL.x264-STOP.mkv")
+	seedFakeVideoFile(t, srcFile, "movie-stop-bytes", now.Add(-2*time.Minute))
+
+	started := make(chan struct{})
+	cbErrCh := make(chan error, 1)
+	var finished atomic.Bool
+
+	svc, err := scheduler.NewService(
+		scheduler.ServiceConfig{
+			Store:               st,
+			Prober:              &stubSchedulerProber{},
+			AllowedDownloadDirs: []string{dlDir},
+			RootFolders:         []string{rootDir},
+			ReadinessAge:        5 * time.Second,
+			SampleMinDuration:   1 * time.Second,
+			Clock:               func() time.Time { return now },
+		},
+		scheduler.WithOnMovieImported(func(cbCtx context.Context, _ int64) {
+			close(started)
+			<-cbCtx.Done()
+			cbErrCh <- cbCtx.Err()
+			time.Sleep(20 * time.Millisecond)
+			finished.Store(true)
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	if _, err := svc.DownloadedMoviesScan(ctx, srcFile, 0); err != nil {
+		t.Fatalf("DownloadedMoviesScan: %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for post-import callback to start")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		svc.Stop()
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("svc.Stop() did not cancel and finish callback within 1s")
+	}
+
+	select {
+	case cbErr := <-cbErrCh:
+		if !errors.Is(cbErr, context.Canceled) {
+			t.Fatalf("callback ctx.Err() = %v, want context.Canceled (not timeout)", cbErr)
+		}
+	default:
+		t.Fatalf("expected callback to observe cancellation error")
+	}
+	if !finished.Load() {
+		t.Fatalf("expected Stop() to wait for callback completion")
 	}
 }

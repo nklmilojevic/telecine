@@ -139,6 +139,10 @@ func run() int {
 		return 1
 	}
 	defer func() { _ = supervisor.Stop() }()
+	if err := supervisor.DisableNetworkSubtitleProviders(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "sandbox: %v\n", err)
+		return 1
+	}
 
 	controlSrv, err := StartControlServer(ControlConfig{
 		Port:       controlPort,

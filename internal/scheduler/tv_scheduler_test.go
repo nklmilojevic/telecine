@@ -1061,6 +1061,7 @@ func TestFailedTVDownloadCreatesSeriesBlocklistAndRetries(t *testing.T) {
 		t.Fatalf("initial SearchEpisodes grabbed=%d err=%v, want 1", grabbed, err)
 	}
 
+	addedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	mockClient.setItems(download.DownloadItem{
 		DownloadID: strings.ToUpper(badMeta.InfoHash),
 		Title:      "Fallout.S01E01.1080p.BluRay.x264-BAD",
@@ -1068,6 +1069,7 @@ func TestFailedTVDownloadCreatesSeriesBlocklistAndRetries(t *testing.T) {
 		Protocol:   domain.ProtocolTorrent,
 		Status:     download.ItemStatusFailed,
 		Message:    "CRC error in archive",
+		AddedAt:    &addedAt,
 	})
 
 	pollRes, err := svc.RefreshMonitoredDownloads(ctx)

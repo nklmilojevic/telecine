@@ -8,16 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
+	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -224,7 +226,7 @@ func TestImportSingleEpisodeHardlinkAndHistory(t *testing.T) {
 	generateTestVideo(t, srcFile, 3, oldTime)
 
 	imp := newTVTestImporter(env)
-	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcFile,
@@ -288,7 +290,7 @@ func TestImportSingleEpisodeHardlinkAndHistory(t *testing.T) {
 	}
 
 	// Idempotent retry with same DownloadID.
-	resRetry, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	resRetry, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcFile,
@@ -314,7 +316,7 @@ func TestImportMultiEpisodeLinksBothEpisodesToSingleFile(t *testing.T) {
 	generateTestVideo(t, srcFile, 3, oldTime)
 
 	imp := newTVTestImporter(env)
-	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcFile,
@@ -406,8 +408,8 @@ func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
 	}
 
 	imp := newTVTestImporter(env)
-	var preflight importer.EpisodeSidecarCandidates
-	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	var preflight []string
+	res, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:              env.series,
 		Episodes:            env.episodes,
 		SourcePath:          packDir,
@@ -415,8 +417,12 @@ func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
 		SceneName:           "Severance.S01.1080p.WEB-DL.x264-GRP",
 		Naming:              testTVNamingConfig(),
 		ExtraFileExtensions: []string{".nfo"},
-		ValidateCandidates: func(_ []importer.EpisodeCandidateAssessment, sidecars importer.EpisodeSidecarCandidates) error {
-			preflight = sidecars
+		ValidateCandidates: func(candidates []importer.EpisodeCandidateAssessment) error {
+			for _, c := range candidates {
+				for _, sc := range c.Sidecars {
+					preflight = append(preflight, sc.Source)
+				}
+			}
 			return nil
 		},
 	})
@@ -425,8 +431,9 @@ func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
 	}
 	wantSidecars := []string{mustEvalPath(t, sub1Src), mustEvalPath(t, sub2Src), mustEvalPath(t, nfo1Src)}
 	slices.Sort(wantSidecars)
-	if !slices.Equal(preflight.Paths, wantSidecars) || preflight.DownloadDir != mustEvalPath(t, env.downloadDir) {
-		t.Fatalf("preflight sidecar pool: %+v, want paths %v", preflight, wantSidecars)
+	slices.Sort(preflight)
+	if !slices.Equal(preflight, wantSidecars) {
+		t.Fatalf("planned sidecars: %v, want %v", preflight, wantSidecars)
 	}
 	if len(res.ImportedFiles) != 3 {
 		t.Fatalf("expected 3 imported episodes, got %d (skipped=%+v)", len(res.ImportedFiles), res.SkippedFiles)
@@ -496,7 +503,7 @@ func TestEpisodeUpgradeRecycleBinAndTxRollback(t *testing.T) {
 	src720 := filepath.Join(env.downloadDir, "Severance.S01E01.720p.WEB-DL.x264-OLD.mkv")
 	generateTestVideo(t, src720, 3, oldTime)
 
-	res720, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res720, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: src720,
@@ -526,7 +533,7 @@ func TestEpisodeUpgradeRecycleBinAndTxRollback(t *testing.T) {
 	src1080 := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.Bluray.x264-NEW.mkv")
 	generateTestVideo(t, src1080, 3, oldTime)
 
-	_, err = imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	_, err = importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: src1080,
@@ -567,7 +574,7 @@ func TestEpisodeUpgradeRecycleBinAndTxRollback(t *testing.T) {
 		t.Fatalf("drop trigger: %v", err)
 	}
 
-	res1080, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res1080, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: src1080,
@@ -639,7 +646,7 @@ func TestEpisodeTraversalAndSymlinkEscapesRejected(t *testing.T) {
 			t.Fatalf("symlink outsideVideo: %v", err)
 		}
 
-		_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		_, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:     env.series,
 			Episodes:   env.episodes,
 			SourcePath: dlDir,
@@ -652,7 +659,7 @@ func TestEpisodeTraversalAndSymlinkEscapesRejected(t *testing.T) {
 	})
 
 	t.Run("source_dotdot_traversal_rejected", func(t *testing.T) {
-		_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		_, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:     env.series,
 			Episodes:   env.episodes,
 			SourcePath: env.downloadDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "outside.mkv",
@@ -673,7 +680,7 @@ func TestEpisodeTraversalAndSymlinkEscapesRejected(t *testing.T) {
 			t.Fatalf("symlink escapedSeason: %v", err)
 		}
 
-		_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		_, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:     env.series,
 			Episodes:   env.episodes,
 			SourcePath: validSrc,
@@ -725,7 +732,7 @@ func TestEpisodeTraversalAndSymlinkEscapesRejected(t *testing.T) {
 		badSeries.Title = "EscapedShow"
 		badSeries.Path = escapedSeriesDir
 
-		_, err = imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		_, err = importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:     badSeries,
 			Episodes:   env.episodes,
 			SourcePath: validSrc,
@@ -893,14 +900,10 @@ func TestImportDailyAndAnimeAndEXDEVFallback(t *testing.T) {
 	generateTestVideo(t, dailySrc, 3, oldTime)
 
 	impEXDEV := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.TransferHooks = importer.TransferHooks{
-			Link: func(oldname, newname string) error {
-				return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.EXDEV}
-			},
-		}
+		cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), nil)
 	})
 
-	resDaily, err := impEXDEV.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	resDaily, err := importEpisode(t, env.store, impEXDEV, ctx, importer.ImportEpisodeRequest{
 		Series: domain.Series{
 			ID:             dailyRow.ID,
 			Title:          "The Daily Show",
@@ -975,7 +978,7 @@ func TestImportDailyAndAnimeAndEXDEVFallback(t *testing.T) {
 
 	absInt := 15
 	imp := newTVTestImporter(env)
-	resAnime, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	resAnime, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series: domain.Series{
 			ID:             animeRow.ID,
 			Title:          "Frieren",
@@ -1021,49 +1024,27 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	generateTestVideo(t, ep2Src, 3, oldTime)
 	generateTestVideo(t, ep3Src, 3, oldTime)
 
-	// Fail the import receipt after the episode link and history inserts.
-	// All three writes must roll back together for episode 3.
+	// Fail the commit of episode 3, the group that completes the job's
+	// plan, after the episode link and history inserts. All its writes must
+	// roll back together.
 	ep3ID := env.episodes[2].ID
-	if _, err := env.store.WriterDB().ExecContext(ctx, `
-		CREATE TRIGGER fail_ep3_receipt BEFORE INSERT ON episode_import_commits
-		WHEN NEW.source_path LIKE '%S01E03.%'
-		BEGIN
-			SELECT RAISE(ABORT, 'simulated ep3 commit failure');
-		END;
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	restore := failJobCommit(t, env.store)
 
 	imp := newTVTestImporter(env)
-	req := importer.ImportEpisodeRequest{
+	req := withJob(t, env.store, importer.ImportEpisodeRequest{
 		Series:             env.series,
 		Episodes:           env.episodes,
 		SourcePath:         packDir,
 		DownloadID:         "tv-pack-partial-1",
 		Mode:               importer.TransferModeCopy,
 		DownloadClientID:   1,
-		DownloadGeneration: oldTime,
+		DownloadGeneration: oldTime.UTC().Format(time.RFC3339Nano),
 		GrabbedEpisodeIDs:  []int64{env.episodes[0].ID, env.episodes[1].ID, env.episodes[2].ID},
 		SceneName:          "Severance.S01.1080p.WEB-DL-GRP",
 		ClientTitle:        "Severance.S01.1080p.WEB-DL-GRP",
 		Naming:             testTVNamingConfig(),
-	}
-	var firstSidecar importer.EpisodeSidecarIntent
-	req.PlanSidecars = func(candidates []importer.EpisodeCandidateAssessment, _ importer.EpisodeSidecarCandidates) ([]importer.EpisodeSidecarIntent, error) {
-		for _, candidate := range candidates {
-			if candidate.AlreadyImported || len(candidate.Episodes) != 1 || candidate.Episodes[0].ID != env.episodes[0].ID {
-				continue
-			}
-			dest := candidate.DestinationPath
-			firstSidecar = importer.EpisodeSidecarIntent{
-				VideoSource: candidate.SourcePath, VideoDestination: dest,
-				Source: candidate.SourcePath + ".en.srt", Destination: dest + ".en.srt", Mode: importer.TransferModeCopy,
-			}
-			return []importer.EpisodeSidecarIntent{firstSidecar}, nil
-		}
-		return nil, nil
-	}
-	_, err := imp.ImportEpisodeDownload(ctx, req)
+	})
+	_, err := importEpisode(t, env.store, imp, ctx, req)
 	if err == nil {
 		t.Fatalf("expected partial season-pack import to fail on ep3")
 	}
@@ -1076,81 +1057,71 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 		t.Fatalf("expected 2 episode files committed before ep3 failure, got %d", len(efAfterPartial))
 	}
 
-	key := sqlc.GetEpisodeImportAttemptParams{
-		ClientID: req.DownloadClientID, DownloadID: "TV-PACK-PARTIAL-1",
-		Generation: oldTime.UTC().Format(time.RFC3339Nano), SeriesID: env.series.ID,
-	}
-	attempt, err := env.store.ReadQueries().GetEpisodeImportAttempt(ctx, key)
+	job, err := env.store.ReadQueries().GetDownloadJob(ctx, req.JobID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var plan struct {
 		Videos map[string][]int64 `json:"videos"`
 	}
-	if err := json.Unmarshal([]byte(attempt.PlanJson), &plan); err != nil || len(plan.Videos) != 3 {
+	if err := json.Unmarshal([]byte(job.PlanJson), &plan); err != nil || len(plan.Videos) != 3 {
 		t.Fatalf("expected one frozen three-video plan, got %+v: %v", plan, err)
 	}
+	// The job's record of each imported video is its group's placement.
 	assertReceipts := func(want int) {
 		t.Helper()
-		rows, err := env.store.ReadQueries().ListEpisodeImportCommits(ctx, attempt.ID)
-		if err != nil || len(rows) != want {
-			t.Fatalf("attempt receipts = %d, want %d: %v", len(rows), want, err)
+		places := jobPlaces(t, env.store, req.JobID)
+		if len(places) != want {
+			t.Fatalf("job placements = %d, want %d", len(places), want)
 		}
-		for _, row := range rows {
-			var receipt struct {
-				EpisodeIDs  []int64 `json:"episodeIds"`
-				Destination string  `json:"destination"`
-				Identity    struct {
-					ContentHash string `json:"contentHash"`
-				} `json:"identity"`
+		files, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range places {
+			episodes := plan.Videos[filepath.Clean(p.Src)]
+			if len(episodes) != 1 {
+				t.Fatalf("placement of %q has no planned episode: %v", p.Src, plan.Videos)
 			}
-			if err := json.Unmarshal([]byte(row.VideoJson), &receipt); err != nil {
-				t.Fatal(err)
+			var fileID int64
+			for _, f := range files {
+				if f.Path == p.Dst {
+					fileID = f.ID
+				}
 			}
-			if len(receipt.EpisodeIDs) != 1 || !slices.Equal(receipt.EpisodeIDs, plan.Videos[row.SourcePath]) {
-				t.Fatalf("receipt missing membership: %+v", receipt)
+			if fileID == 0 {
+				t.Fatalf("placed %q is not catalogued", p.Dst)
 			}
-			file, err := env.store.ReadQueries().GetEpisodeFile(ctx, row.EpisodeFileID)
-			if err != nil || file.Path != receipt.Destination {
-				t.Fatalf("file path = %q, want receipt destination %q: %v", file.Path, receipt.Destination, err)
-			}
-			video, err := os.ReadFile(file.Path)
+			video, err := os.ReadFile(p.Dst)
 			if err != nil {
 				t.Fatal(err)
 			}
 			h := sha256.New()
 			_, _ = fmt.Fprintf(h, "size:%d\x00", len(video))
 			_, _ = h.Write(video)
-			if got, want := receipt.Identity.ContentHash, fmt.Sprintf("full:%x", h.Sum(nil)); got != want {
+			if got, want := p.DstID.ContentHash, fmt.Sprintf("full:%x", h.Sum(nil)); got != want {
 				t.Fatalf("installed digest = %q, want %q", got, want)
 			}
-			ep, err := env.store.ReadQueries().GetEpisode(ctx, receipt.EpisodeIDs[0])
-			if err != nil || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != row.EpisodeFileID {
-				t.Fatalf("receipt does not name the installed file for episode %d: %+v %v", receipt.EpisodeIDs[0], ep.EpisodeFileID, err)
+			ep, err := env.store.ReadQueries().GetEpisode(ctx, episodes[0])
+			if err != nil || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != fileID {
+				t.Fatalf("placement does not name the installed file for episode %d: %+v %v", episodes[0], ep.EpisodeFileID, err)
 			}
 		}
 	}
 	assertReceipts(2)
-	download := importer.EpisodeDownloadKey{ClientID: req.DownloadClientID, DownloadID: req.DownloadID, Generation: oldTime, SeriesID: env.series.ID, ClientTitle: req.ClientTitle}
-	assertCompleted := func(key importer.EpisodeDownloadKey, want bool) {
+	if left, err := filepath.Glob(filepath.Join(mustEvalPath(t, env.series.Path), "Season 01", "*S01E03*")); err != nil || len(left) != 0 {
+		t.Fatalf("the failed episode's placed file was not rolled back: %v %v", left, err)
+	}
+	assertImported := func(want bool) {
 		t.Helper()
-		if got, err := importer.EpisodeDownloadCompleted(ctx, env.store, key); err != nil || got != want {
-			t.Fatalf("download %+v completed = %v, want %v: %v", key, got, want, err)
+		if got := jobState(t, env.store, req.JobID) == domain.DownloadJobImported; got != want {
+			t.Fatalf("job imported = %v, want %v", got, want)
 		}
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); err == nil || !strings.Contains(err.Error(), "has no import receipt") {
-		t.Fatalf("a partial pack was recorded complete: %v", err)
+	if err := imp.FinishEpisodeJob(ctx, req.JobID); !errors.Is(err, importer.ErrEpisodesNotImported) {
+		t.Fatalf("a partial pack was finished: %v", err)
 	}
-	assertCompleted(download, false)
-	unlock, err := importer.LockSeries(ctx, env.store, env.series.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bindingErr := importer.VerifyEpisodeSidecarBinding(ctx, env.store, env.series.ID, req.DownloadClientID, req.DownloadID, oldTime, env.series.Path, firstSidecar)
-	unlock()
-	if bindingErr != nil {
-		t.Fatalf("the committed video did not bind its planned subtitle: %v", bindingErr)
-	}
+	assertImported(false)
 	for _, src := range []string{ep1Src, ep2Src} {
 		if err := os.Remove(src); err != nil {
 			t.Fatal(err)
@@ -1158,11 +1129,9 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	}
 
 	// Drop trigger and retry the same DownloadID: ep1-2 must be skipped as already imported, ep3 must import.
-	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_ep3_receipt;`); err != nil {
-		t.Fatalf("drop trigger: %v", err)
-	}
+	restore()
 
-	resRetry, err := imp.ImportEpisodeDownload(ctx, req)
+	resRetry, err := importEpisode(t, env.store, imp, ctx, req)
 	if err != nil {
 		t.Fatalf("retry ImportEpisodeDownload failed: %v", err)
 	}
@@ -1239,31 +1208,39 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	}
 
 	// A subsequent retry when all 3 episodes are imported must return AlreadyImported=true.
-	resFullRetry, err := imp.ImportEpisodeDownload(ctx, req)
+	resFullRetry, err := importEpisode(t, env.store, imp, ctx, req)
 	if err != nil {
 		t.Fatalf("third retry failed: %v", err)
 	}
 	assertReceipts(3)
-	if after, err := env.store.ReadQueries().GetEpisodeImportAttempt(ctx, key); err != nil || after.ID != attempt.ID || after.PlanJson != attempt.PlanJson {
-		t.Fatalf("retry replaced its import plan: %+v %v", after, err)
+	assertImported(true)
+	var frozen struct {
+		Videos map[string][]int64 `json:"videos"`
+	}
+	if after, err := env.store.ReadQueries().GetDownloadJob(ctx, req.JobID); err != nil || json.Unmarshal([]byte(after.PlanJson), &frozen) != nil || !maps.EqualFunc(frozen.Videos, plan.Videos, slices.Equal) {
+		t.Fatalf("retry replaced its import plan: %+v %v", frozen, err)
 	}
 	if !resFullRetry.AlreadyImported {
 		t.Fatalf("expected AlreadyImported=true once all episodes are imported")
 	}
 
-	// Only this generation's receipts prove completion; a reused download ID
-	// or a client without a stable generation has no proof.
-	reused := download
-	reused.Generation = oldTime.Add(time.Hour)
-	ambiguous := download
-	ambiguous.Generation = time.Time{}
-	renamed := download
+	// Only this job's own imports prove the download: a reused download ID,
+	// a client without a stable generation and a renamed item are jobs
+	// that imported nothing.
+	source, _, err := importer.EnsureContainedInAny([]string{env.downloadDir}, packDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused := req
+	reused.DownloadGeneration = oldTime.Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	ambiguous := req
+	ambiguous.DownloadGeneration = ""
+	renamed := req
 	renamed.ClientTitle = "Severance.S01E01.1080p.WEB-DL-GRP"
-	for _, key := range []importer.EpisodeDownloadKey{reused, ambiguous, renamed} {
-		if err := imp.CompleteEpisodeDownload(ctx, key, env.series.Path); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
-			t.Fatalf("download %+v without its own attempt = %v", key, err)
+	for _, other := range []importer.ImportEpisodeRequest{withJob(t, env.store, reused), withJob(t, env.store, ambiguous), renamed} {
+		if err := prove(t, imp, env.store, other, env.series.Path, source); !errors.Is(err, importer.ErrEpisodeDownloadUnproven) {
+			t.Fatalf("download %+v without its own import = %v", other.ClientTitle, err)
 		}
-		assertCompleted(key, false)
 	}
 
 	// The proof re-checks installed files, so a replaced video blocks completion.
@@ -1278,74 +1255,32 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	if err := os.WriteFile(ep3File.Path, append(slices.Clone(original), 0), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); !errors.Is(err, importer.ErrEpisodeVideoChanged) {
-		t.Fatalf("completion accepted a replaced video: %v", err)
+	if err := prove(t, imp, env.store, req, env.series.Path, source); !errors.Is(err, importer.ErrEpisodeVideoChanged) {
+		t.Fatalf("the proof accepted a replaced video: %v", err)
 	}
-	assertCompleted(download, false)
 	if err := os.WriteFile(ep3File.Path, original, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	modTime := time.Unix(0, 0)
-	if rows, err := env.store.ReadQueries().ListEpisodeImportCommits(ctx, attempt.ID); err == nil {
-		for _, row := range rows {
-			if row.EpisodeFileID != ep3File.ID {
-				continue
-			}
-			var receipt struct {
-				Identity struct {
-					ModTimeUnix int64 `json:"modTimeUnix"`
-				} `json:"identity"`
-			}
-			if err := json.Unmarshal([]byte(row.VideoJson), &receipt); err != nil {
-				t.Fatal(err)
-			}
-			modTime = time.Unix(0, receipt.Identity.ModTimeUnix)
+	for _, p := range jobPlaces(t, env.store, req.JobID) {
+		if p.Dst == ep3File.Path {
+			modTime = time.Unix(0, p.DstID.ModTimeUnix)
 		}
 	}
 	if err := os.Chtimes(ep3File.Path, modTime, modTime); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := imp.CompleteEpisodeDownload(ctx, download, env.series.Path); err != nil {
-		t.Fatalf("complete pack was not recorded: %v", err)
-	}
-	assertCompleted(download, true)
-	assertCompleted(reused, false)
-	assertCompleted(renamed, false)
-
-	// Removal re-proves the record against the library and the download, and
-	// calls the client only when the proof holds.
-	source, _, err := importer.EnsureContainedInAny([]string{env.downloadDir}, packDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	removals := 0
-	removeWith := func(folder string) error {
-		return imp.RemoveProvenEpisodeDownload(ctx, download, env.series.Path, folder, func(context.Context) error {
-			removals++
-			return nil
-		})
-	}
+	// The proof re-checks the import against the library and the download.
+	removeWith := func(folder string) error { return prove(t, imp, env.store, req, env.series.Path, folder) }
 	expectKept := func(folder string, want error, why string) {
 		t.Helper()
-		before := removals
-		if err := removeWith(folder); !errors.Is(err, want) || removals != before {
-			t.Fatalf("%s: err = %v, removals = %d", why, err, removals-before)
+		if err := removeWith(folder); !errors.Is(err, want) {
+			t.Fatalf("%s: err = %v", why, err)
 		}
 	}
-	// The client call runs inside the series lock, so library writers that
-	// take it cannot change the proven files before the data is deleted.
-	if err := imp.RemoveProvenEpisodeDownload(ctx, download, env.series.Path, source, func(ctx context.Context) error {
-		removals++
-		probe, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		defer cancel()
-		if unlock, err := importer.LockSeries(probe, env.store, env.series.ID); err == nil {
-			unlock()
-			return errors.New("series lock was released before the client call")
-		}
-		return nil
-	}); err != nil || removals != 1 {
-		t.Fatalf("completed pack was not removed: err = %v, removals = %d", err, removals)
+	if err := removeWith(source); err != nil {
+		t.Fatalf("the complete pack is not proven: %v", err)
 	}
 	expectKept(filepath.Dir(source), importer.ErrEpisodeDownloadUnproven, "a different client folder")
 
@@ -1392,6 +1327,36 @@ func TestImportSeasonPackPartialFailureRetry(t *testing.T) {
 	}
 	if err := os.Chtimes(ep3File.Path, modTime, modTime); err != nil {
 		t.Fatal(err)
+	}
+
+	// An unfinished group of the series may still need the download's files.
+	j := fsjournal.New(env.store, fsjournal.OS{}, fsjournal.WithRoots(env.series.Path))
+	lock, err := fsjournal.LockMedia(ctx, env.store, fsjournal.Series(env.series.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.MakeDir(filepath.Join(env.series.Path, "Extras"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := removeWith(source); err == nil {
+		t.Fatal("the proof accepted an unfinished group")
+	}
+	lock, err = fsjournal.LockMedia(ctx, env.store, fsjournal.Series(env.series.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.Settle(ctx, lock); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := removeWith(source); err != nil {
+		t.Fatalf("the proof after the group settled: %v", err)
 	}
 }
 
@@ -1447,7 +1412,7 @@ func TestMergeSeriesPreservesDBSeasonFolderAndUseSceneNumbering(t *testing.T) {
 	// Pass req.Series with Title set and SeasonFolder=false, UseSceneNumbering=false;
 	// DB flags (true, true) must NOT be clobbered.
 	imp := newTVTestImporter(env)
-	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series: domain.Series{
 			ID:    serRow.ID,
 			Title: "Scene Show",
@@ -1468,7 +1433,7 @@ func TestMergeSeriesPreservesDBSeasonFolderAndUseSceneNumbering(t *testing.T) {
 	}
 }
 
-func TestEpisodeSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *testing.T) {
+func TestEpisodeSamePathUpgradeKeepsTheOldFileWhenItCannotCommit(t *testing.T) {
 	requireFFmpeg(t)
 	ctx := context.Background()
 	env := setupTVTestEnv(t)
@@ -1479,7 +1444,7 @@ func TestEpisodeSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *te
 	oldSize := statSize(t, srcOld)
 
 	imp := newTVTestImporter(env)
-	resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	resOld, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcOld,
@@ -1518,7 +1483,7 @@ func TestEpisodeSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *te
 		t.Fatalf("create trigger: %v", err)
 	}
 
-	if _, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	if _, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   epsWithLink,
 		SourcePath: srcNew,
@@ -1532,7 +1497,7 @@ func TestEpisodeSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *te
 		t.Fatalf("destPath size after DB rollback = %d, want original %d", gotSize, oldSize)
 	}
 
-	// Part B: Disposal failure after commit must leave promoted new file at destPath.
+	// Part B: An unusable recycle bin fails the upgrade before anything changes.
 	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_ep_samepath;`); err != nil {
 		t.Fatalf("drop trigger: %v", err)
 	}
@@ -1544,7 +1509,7 @@ func TestEpisodeSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *te
 		cfg.RecycleBinPath = badRecycle
 	})
 
-	if _, err := impBadRecycle.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	if _, err := importEpisode(t, env.store, impBadRecycle, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   epsWithLink,
 		SourcePath: srcNew,
@@ -1552,10 +1517,10 @@ func TestEpisodeSamePathUpgradePromotesBeforeCommitAndRollsBackOnDBFailure(t *te
 		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-NEW",
 		Naming:     testTVNamingConfig(),
 	}); err == nil {
-		t.Fatalf("expected disposal failure on bad recycle bin")
+		t.Fatalf("expected failure on bad recycle bin")
 	}
-	if gotSize := statSize(t, destPath); gotSize != newSize {
-		t.Fatalf("destPath size after post-commit disposal failure = %d, want promoted new size %d", gotSize, newSize)
+	if gotSize := statSize(t, destPath); gotSize != oldSize {
+		t.Fatalf("destPath size after refused upgrade = %d, want original %d", gotSize, oldSize)
 	}
 }
 
@@ -1584,7 +1549,7 @@ func TestImportEpisodePartialPackEmptyRetryDirPreservesScanError(t *testing.T) {
 	}
 
 	imp := newTVTestImporter(env)
-	if _, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	if _, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: packDir,
@@ -1606,7 +1571,7 @@ func TestImportEpisodePartialPackEmptyRetryDirPreservesScanError(t *testing.T) {
 		t.Fatalf("remove ep2Src: %v", err)
 	}
 
-	_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	_, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: packDir,
@@ -1629,7 +1594,7 @@ func TestImportEpisodeMovedSingleFileRetryRecognizesWrappedNotExist(t *testing.T
 	generateTestVideo(t, srcFile, 3, oldTime)
 
 	imp := newTVTestImporter(env)
-	firstRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	firstRes, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:       env.series,
 		Episodes:     env.episodes,
 		SourcePath:   srcFile,
@@ -1647,7 +1612,7 @@ func TestImportEpisodeMovedSingleFileRetryRecognizesWrappedNotExist(t *testing.T
 	}
 
 	// Retry after move removed srcFile: wrapped os.ErrNotExist + complete history => AlreadyImported.
-	retryRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	retryRes, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:       env.series,
 		Episodes:     env.episodes,
 		SourcePath:   srcFile,
@@ -1666,250 +1631,6 @@ func TestImportEpisodeMovedSingleFileRetryRecognizesWrappedNotExist(t *testing.T
 	if len(retryRes.ImportedFiles) != 1 || retryRes.ImportedFiles[0].EpisodeFile.ID != firstRes.ImportedFiles[0].EpisodeFile.ID {
 		t.Fatalf("expected resolved existing episode file %d, got %+v", firstRes.ImportedFiles[0].EpisodeFile.ID, retryRes.ImportedFiles)
 	}
-}
-
-func TestEpisodeInterruptedUpgradeBackupPreservedAcrossCleanupAndRetry(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-	env := setupTVTestEnv(t)
-	oldTime := env.now.Add(-1 * time.Minute)
-
-	srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-INTOLD.mkv")
-	generateTestVideo(t, srcOld, 2, oldTime)
-	oldSize := statSize(t, srcOld)
-
-	imp := newTVTestImporter(env)
-	resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: srcOld,
-		DownloadID: "tv-int-old",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-INTOLD",
-		Naming:     testTVNamingConfig(),
-	})
-	if err != nil {
-		t.Fatalf("initial import: %v", err)
-	}
-	destPath := resOld.ImportedFiles[0].DestinationPath
-	backupPath := destPath + importer.BackupFileSuffix
-	stagedTmp := destPath + importer.TempFileSuffix
-
-	if err := os.Rename(destPath, backupPath); err != nil {
-		t.Fatalf("simulate backup rename: %v", err)
-	}
-	if err := os.WriteFile(stagedTmp, []byte("half-staged-ep"), 0o644); err != nil {
-		t.Fatalf("write staged tmp: %v", err)
-	}
-
-	removed, err := importer.CleanupStaleTempFiles(ctx, []string{mustEvalPath(t, env.tvRoot)})
-	if err != nil {
-		t.Fatalf("CleanupStaleTempFiles: %v", err)
-	}
-	if len(removed) != 1 || filepath.Clean(removed[0]) != filepath.Clean(stagedTmp) {
-		t.Fatalf("CleanupStaleTempFiles removed %v, want [%q]", removed, stagedTmp)
-	}
-	if _, err := os.Stat(backupPath); err != nil {
-		t.Fatalf("episode backup %q lost during stale temp cleanup: %v", backupPath, err)
-	}
-
-	srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-INTNEW.mkv")
-	generateTestVideo(t, srcNew, 5, oldTime)
-	newSize := statSize(t, srcNew)
-
-	recycleDir := filepath.Join(t.TempDir(), "tv-recycle")
-	impRecycle := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.RecycleBinPath = recycleDir
-	})
-	resRetry, err := impRecycle.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: srcNew,
-		DownloadID: "tv-int-new",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-INTNEW",
-		Naming:     testTVNamingConfig(),
-	})
-	if err != nil {
-		t.Fatalf("retry episode upgrade failed: %v", err)
-	}
-	if got := statSize(t, destPath); got != newSize {
-		t.Fatalf("destPath size = %d, want %d", got, newSize)
-	}
-	if len(resRetry.ImportedFiles) != 1 || len(resRetry.ImportedFiles[0].RecycledFiles) != 1 || statSize(t, resRetry.ImportedFiles[0].RecycledFiles[0]) != oldSize {
-		t.Fatalf("expected original episode recycled with size %d, got %+v", oldSize, resRetry.ImportedFiles)
-	}
-}
-
-func TestEpisodeImportMoveReportsSourceCleanupFailureAfterCommit(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-	env := setupTVTestEnv(t)
-	oldTime := env.now.Add(-1 * time.Minute)
-
-	roDir := filepath.Join(env.downloadDir, "ro-ep-src")
-	if err := os.MkdirAll(roDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	srcFile := filepath.Join(roDir, "Severance.S01E01.1080p.WEB-DL.x264-ROEP.mkv")
-	generateTestVideo(t, srcFile, 2, oldTime)
-	resolvedSrcFile := mustEvalPath(t, srcFile)
-
-	impEXDEV := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.TransferHooks = importer.TransferHooks{
-			Rename: func(oldpath, newpath string) error {
-				if filepath.Clean(oldpath) == filepath.Clean(resolvedSrcFile) {
-					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-				}
-				return os.Rename(oldpath, newpath)
-			},
-			Remove: func(name string) error {
-				if filepath.Base(name) == filepath.Base(resolvedSrcFile) {
-					return &os.PathError{Op: "remove", Path: name, Err: os.ErrPermission}
-				}
-				return os.Remove(name)
-			},
-		}
-	})
-
-	res, err := impEXDEV.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:       env.series,
-		Episodes:     env.episodes,
-		SourcePath:   srcFile,
-		DownloadID:   "tv-move-ro",
-		SceneName:    "Severance.S01E01.1080p.WEB-DL.x264-ROEP",
-		Mode:         importer.TransferModeMove,
-		CanMoveFiles: true,
-		Naming:       testTVNamingConfig(),
-	})
-	if err == nil {
-		t.Fatalf("expected source cleanup error when source unlink fails")
-	}
-	if !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("expected permission error on source unlink, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), resolvedSrcFile) {
-		t.Fatalf("expected error to contain source path %q, got: %v", resolvedSrcFile, err)
-	}
-	if res == nil || len(res.ImportedFiles) != 1 || res.ImportedFiles[0].EpisodeFile.ID == 0 {
-		t.Fatalf("expected committed episode file in result despite cleanup error, got %+v", res)
-	}
-	if _, serr := os.Stat(res.ImportedFiles[0].DestinationPath); serr != nil {
-		t.Fatalf("expected committed destination preserved: %v", serr)
-	}
-}
-
-func TestRescanSeriesRecoversInterruptedBackupBeforeSnapshot(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-
-	t.Run("recovers backup when interrupted before promotion", func(t *testing.T) {
-		env := setupTVTestEnv(t)
-		oldTime := env.now.Add(-1 * time.Minute)
-		srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPPRE.mkv")
-		generateTestVideo(t, srcOld, 2, oldTime)
-		origSize := statSize(t, srcOld)
-
-		imp := newTVTestImporter(env)
-		resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: srcOld,
-			DownloadID: "tv-rescan-pre",
-			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPPRE",
-			Naming:     testTVNamingConfig(),
-		})
-		if err != nil {
-			t.Fatalf("initial import: %v", err)
-		}
-		destPath := resOld.ImportedFiles[0].DestinationPath
-		efID := resOld.ImportedFiles[0].EpisodeFile.ID
-		epID := resOld.ImportedFiles[0].Episodes[0].ID
-		backupPath := destPath + importer.BackupFileSuffix
-
-		if err := os.Rename(destPath, backupPath); err != nil {
-			t.Fatal(err)
-		}
-
-		rescanRes, err := imp.RescanSeries(ctx, env.series)
-		if err != nil {
-			t.Fatalf("RescanSeries: %v", err)
-		}
-		if rescanRes.Removed != 0 {
-			t.Fatalf("expected 0 removed episode_files, got %+v", rescanRes)
-		}
-		if got := statSize(t, destPath); got != origSize {
-			t.Fatalf("restored episode size = %d, want %d", got, origSize)
-		}
-		epRow, err := env.store.ReadQueries().GetEpisode(ctx, epID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !epRow.EpisodeFileID.Valid || epRow.EpisodeFileID.Int64 != efID {
-			t.Fatalf("episode link lost after rescan: got %+v, want %d", epRow.EpisodeFileID, efID)
-		}
-	})
-
-	t.Run("recovers committed original when interrupted after uncommitted promotion", func(t *testing.T) {
-		env := setupTVTestEnv(t)
-		oldTime := env.now.Add(-1 * time.Minute)
-		srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPPOSTOLD.mkv")
-		generateTestVideo(t, srcOld, 2, oldTime)
-		origSize := statSize(t, srcOld)
-
-		imp := newTVTestImporter(env)
-		resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: srcOld,
-			DownloadID: "tv-rescan-post-old",
-			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPPOSTOLD",
-			Naming:     testTVNamingConfig(),
-		})
-		if err != nil {
-			t.Fatalf("initial import: %v", err)
-		}
-		destPath := resOld.ImportedFiles[0].DestinationPath
-		efID := resOld.ImportedFiles[0].EpisodeFile.ID
-		epID := resOld.ImportedFiles[0].Episodes[0].ID
-		backupPath := importer.BackupPathForRow(destPath, efID)
-
-		srcUncommitted := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPPOSTNEW.mkv")
-		generateTestVideo(t, srcUncommitted, 5, oldTime)
-		if statSize(t, srcUncommitted) == origSize {
-			t.Fatalf("test setup requires distinct sizes")
-		}
-		if err := os.Rename(destPath, backupPath); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(srcUncommitted, destPath); err != nil {
-			t.Fatal(err)
-		}
-
-		rescanRes, err := imp.RescanSeries(ctx, env.series)
-		if err != nil {
-			t.Fatalf("RescanSeries: %v", err)
-		}
-		if rescanRes.Removed != 0 || rescanRes.Updated != 0 {
-			t.Fatalf("expected no removals or updates after restoring original, got %+v", rescanRes)
-		}
-		if got := statSize(t, destPath); got != origSize {
-			t.Fatalf("destPath size = %d, want restored original %d", got, origSize)
-		}
-		efRow, err := env.store.ReadQueries().GetEpisodeFile(ctx, efID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if efRow.Size != origSize {
-			t.Fatalf("committed episode_file size = %d, want %d", efRow.Size, origSize)
-		}
-		epRow, err := env.store.ReadQueries().GetEpisode(ctx, epID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !epRow.EpisodeFileID.Valid || epRow.EpisodeFileID.Int64 != efID {
-			t.Fatalf("episode link lost after rescan: got %+v, want %d", epRow.EpisodeFileID, efID)
-		}
-	})
 }
 
 func TestImportEpisodeDownloadAssessesActualDestination(t *testing.T) {
@@ -1933,8 +1654,8 @@ func TestImportEpisodeDownloadAssessesActualDestination(t *testing.T) {
 	req := importer.ImportEpisodeRequest{
 		Series: env.series, SourcePath: src, Mode: importer.TransferModeHardlink, Naming: naming,
 	}
-	checkAssessment := func(destination string, noOp bool, validationErr error) func([]importer.EpisodeCandidateAssessment, importer.EpisodeSidecarCandidates) error {
-		return func(candidates []importer.EpisodeCandidateAssessment, _ importer.EpisodeSidecarCandidates) error {
+	checkAssessment := func(destination string, noOp bool, validationErr error) func([]importer.EpisodeCandidateAssessment) error {
+		return func(candidates []importer.EpisodeCandidateAssessment) error {
 			if len(candidates) != 1 || candidates[0].DestinationPath != destination || candidates[0].DestinationNoOp != noOp {
 				t.Fatalf("candidate assessment = %+v, want destination %s, no-op %t", candidates, destination, noOp)
 			}
@@ -1943,12 +1664,12 @@ func TestImportEpisodeDownloadAssessesActualDestination(t *testing.T) {
 	}
 	seasonDest := filepath.Join(seriesDir, "Season 01", "Severance - S01E01.mkv")
 	req.ValidateCandidates = checkAssessment(seasonDest, false, nil)
-	res, err := imp.ImportEpisodeDownload(ctx, req)
+	res, err := importEpisode(t, env.store, imp, ctx, req)
 	if err != nil || len(res.ImportedFiles) != 1 || res.ImportedFiles[0].DestinationPath != seasonDest {
 		t.Fatalf("first import = %+v, %v, want destination %s", res, err, seasonDest)
 	}
 	req.ValidateCandidates = checkAssessment(seasonDest, true, nil)
-	res, err = imp.ImportEpisodeDownload(ctx, req)
+	res, err = importEpisode(t, env.store, imp, ctx, req)
 	if err != nil || len(res.ImportedFiles) != 1 || !res.ImportedFiles[0].AlreadyImported {
 		t.Fatalf("repeat import = %+v, %v, want an already imported file", res, err)
 	}
@@ -1959,7 +1680,7 @@ func TestImportEpisodeDownloadAssessesActualDestination(t *testing.T) {
 	destination := filepath.Join(seriesDir, "Severance - S01E01.mkv")
 	validationErr := errors.New("destination not approved")
 	req.ValidateCandidates = checkAssessment(destination, false, validationErr)
-	if _, err := imp.ImportEpisodeDownload(ctx, req); !errors.Is(err, validationErr) {
+	if _, err := importEpisode(t, env.store, imp, ctx, req); !errors.Is(err, validationErr) {
 		t.Fatalf("import with a different destination returned %v, want validator rejection", err)
 	}
 	if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
@@ -1980,7 +1701,7 @@ func TestImportEpisodeValidationRejectsUndecodableExistingFile(t *testing.T) {
 	req := importer.ImportEpisodeRequest{
 		Series: env.series, Episodes: env.episodes, SourcePath: oldSrc, Naming: testTVNamingConfig(),
 	}
-	res, err := imp.ImportEpisodeDownload(ctx, req)
+	res, err := importEpisode(t, env.store, imp, ctx, req)
 	if err != nil || len(res.ImportedFiles) != 1 {
 		t.Fatalf("initial episode import failed: %+v, %v", res, err)
 	}
@@ -1990,11 +1711,11 @@ func TestImportEpisodeValidationRejectsUndecodableExistingFile(t *testing.T) {
 	}
 	req.SourcePath = newSrc
 	req.IsUpgrade = true
-	req.ValidateCandidates = func([]importer.EpisodeCandidateAssessment, importer.EpisodeSidecarCandidates) error {
+	req.ValidateCandidates = func([]importer.EpisodeCandidateAssessment) error {
 		t.Error("validator received a candidate without readable existing file metadata")
 		return nil
 	}
-	if _, err := imp.ImportEpisodeDownload(ctx, req); err == nil || !strings.Contains(err.Error(), "decode existing episode file") {
+	if _, err := importEpisode(t, env.store, imp, ctx, req); err == nil || !strings.Contains(err.Error(), "decode existing episode file") {
 		t.Fatalf("expected existing file decode error, got %v", err)
 	}
 	if _, err := os.Stat(oldFile.Path); err != nil {
@@ -2020,14 +1741,14 @@ func TestImportEpisodeDownloadRejectsOverlappingCandidatesForMissingEpisode(t *t
 
 	imp := newTVTestImporter(env)
 	validatorCalled := false
-	_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	_, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: packDir,
 		DownloadID: "tv-overlap-missing",
 		SceneName:  "Severance.S01E01.Ambiguous",
 		Naming:     testTVNamingConfig(),
-		ValidateCandidates: func([]importer.EpisodeCandidateAssessment, importer.EpisodeSidecarCandidates) error {
+		ValidateCandidates: func([]importer.EpisodeCandidateAssessment) error {
 			validatorCalled = true
 			return nil
 		},
@@ -2052,506 +1773,6 @@ func TestImportEpisodeDownloadRejectsOverlappingCandidatesForMissingEpisode(t *t
 	}
 	if ep1.EpisodeFileID.Valid {
 		t.Fatalf("expected episode 1 to remain unlinked, got %+v", ep1.EpisodeFileID)
-	}
-}
-
-func TestRescanSeriesWaitsForActiveEpisodeUpgradeAcrossInstances(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-	env := setupTVTestEnv(t)
-
-	oldTime := env.now.Add(-1 * time.Minute)
-	srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-OLD.mkv")
-	generateTestVideo(t, srcOld, 2, oldTime)
-	origSize := statSize(t, srcOld)
-
-	impInit := newTVTestImporter(env)
-	resOld, err := impInit.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: srcOld,
-		DownloadID: "tv-race-old",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-OLD",
-		Naming:     testTVNamingConfig(),
-	})
-	if err != nil {
-		t.Fatalf("initial episode import: %v", err)
-	}
-	destPath := resOld.ImportedFiles[0].DestinationPath
-	epID := resOld.ImportedFiles[0].Episodes[0].ID
-	backupPath := importer.BackupPathForRow(destPath, resOld.ImportedFiles[0].EpisodeFile.ID)
-
-	srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-NEW.mkv")
-	generateTestVideo(t, srcNew, 5, oldTime)
-	newSize := statSize(t, srcNew)
-	if newSize == origSize {
-		t.Fatalf("test setup requires distinct replacement size (%d)", newSize)
-	}
-	wantBytes, err := os.ReadFile(srcNew)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	promotedCh := make(chan struct{})
-	releasePromoteCh := make(chan struct{})
-	impUpgrade := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.RecycleBinPath = ""
-		cfg.TransferHooks = importer.TransferHooks{
-			Rename: func(oldpath, newpath string) error {
-				if err := os.Rename(oldpath, newpath); err != nil {
-					return err
-				}
-				if filepath.Clean(newpath) == filepath.Clean(destPath) && strings.HasSuffix(oldpath, importer.TempFileSuffix) {
-					close(promotedCh)
-					<-releasePromoteCh
-				}
-				return nil
-			},
-		}
-	})
-	// Separate importer instance sharing the same store, matching scheduler-created importers.
-	impRescan := newTVTestImporter(env)
-
-	type importOutcome struct {
-		res *importer.ImportEpisodeResult
-		err error
-	}
-	importDone := make(chan importOutcome, 1)
-	go func() {
-		res, ierr := impUpgrade.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:       env.series,
-			Episodes:     env.episodes,
-			SourcePath:   srcNew,
-			DownloadID:   "tv-race-new",
-			SceneName:    "Severance.S01E01.1080p.WEB-DL.x264-NEW",
-			Mode:         importer.TransferModeMove,
-			Naming:       testTVNamingConfig(),
-			Protocol:     domain.ProtocolUsenet,
-			CanMoveFiles: true,
-		})
-		importDone <- importOutcome{res: res, err: ierr}
-	}()
-
-	select {
-	case <-promotedCh:
-	case <-time.After(10 * time.Second):
-		close(releasePromoteCh)
-		t.Fatalf("timed out waiting for episode upgrade promotion boundary")
-	}
-
-	if _, err := os.Lstat(backupPath); err != nil {
-		close(releasePromoteCh)
-		t.Fatalf("expected backup %q present at promotion boundary: %v", backupPath, err)
-	}
-	if got := statSize(t, destPath); got != newSize {
-		close(releasePromoteCh)
-		t.Fatalf("destPath size at promotion boundary = %d, want %d", got, newSize)
-	}
-
-	type rescanOutcome struct {
-		res *importer.RescanSeriesResult
-		err error
-	}
-	rescanDone := make(chan rescanOutcome, 1)
-	go func() {
-		res, rerr := impRescan.RescanSeries(ctx, env.series)
-		rescanDone <- rescanOutcome{res: res, err: rerr}
-	}()
-
-	// Deterministically prove RescanSeries reached the per-series lock before releasing the upgrade.
-	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelWait()
-	if err := importer.WaitForSeriesLockContention(waitCtx, env.store, env.series.ID); err != nil {
-		close(releasePromoteCh)
-		t.Fatalf("timed out waiting for RescanSeries to contend on per-series lock: %v", err)
-	}
-	select {
-	case out := <-rescanDone:
-		close(releasePromoteCh)
-		t.Fatalf("RescanSeries completed before active upgrade released lock: res=%+v err=%v", out.res, out.err)
-	default:
-	}
-	if got := statSize(t, destPath); got != newSize {
-		close(releasePromoteCh)
-		t.Fatalf("RescanSeries modified destPath while upgrade paused: size=%d want=%d", got, newSize)
-	}
-
-	close(releasePromoteCh)
-
-	var impOut importOutcome
-	select {
-	case impOut = <-importDone:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for episode upgrade to finish")
-	}
-	if impOut.err != nil {
-		t.Fatalf("upgrade ImportEpisodeDownload failed: %v", impOut.err)
-	}
-
-	var rescanOut rescanOutcome
-	select {
-	case rescanOut = <-rescanDone:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for RescanSeries to finish after lock release")
-	}
-	if rescanOut.err != nil {
-		t.Fatalf("RescanSeries failed: %v", rescanOut.err)
-	}
-	if rescanOut.res.Removed != 0 || rescanOut.res.Added != 0 || rescanOut.res.Updated != 0 || rescanOut.res.Existing != 1 {
-		t.Fatalf("expected clean RescanSeries after upgrade commit, got %+v", rescanOut.res)
-	}
-
-	gotBytes, err := os.ReadFile(destPath)
-	if err != nil {
-		t.Fatalf("read final destPath: %v", err)
-	}
-	if !bytes.Equal(gotBytes, wantBytes) {
-		t.Fatalf("committed episode replacement did not survive: got %d bytes, want %d bytes", len(gotBytes), len(wantBytes))
-	}
-	if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
-		t.Fatalf("expected backup %q disposed after upgrade, err=%v", backupPath, err)
-	}
-	if _, err := os.Stat(srcNew); !os.IsNotExist(err) {
-		t.Fatalf("expected move source %q removed after upgrade, err=%v", srcNew, err)
-	}
-
-	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
-	if err != nil || len(efRows) != 1 || efRows[0].Size != newSize {
-		t.Fatalf("expected single committed episode_file with size %d, got rows=%+v err=%v", newSize, efRows, err)
-	}
-	epRow, err := env.store.ReadQueries().GetEpisode(ctx, epID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !epRow.EpisodeFileID.Valid || epRow.EpisodeFileID.Int64 != efRows[0].ID {
-		t.Fatalf("episode link = %+v, want %d", epRow.EpisodeFileID, efRows[0].ID)
-	}
-}
-
-func TestEpisodeBackupReconciliationByRowIdentitySameLength(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-
-	t.Run("restores uncommitted same-length promotion", func(t *testing.T) {
-		env := setupTVTestEnv(t)
-		oldTime := env.now.Add(-1 * time.Minute)
-		srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPSAME1.mkv")
-		generateTestVideo(t, srcOld, 2, oldTime)
-
-		imp := newTVTestImporter(env)
-		resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: srcOld,
-			DownloadID: "tv-same-len-old",
-			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPSAME1",
-			Naming:     testTVNamingConfig(),
-		})
-		if err != nil {
-			t.Fatalf("initial import: %v", err)
-		}
-		destPath := resOld.ImportedFiles[0].DestinationPath
-		efID := resOld.ImportedFiles[0].EpisodeFile.ID
-		oldBytes, err := os.ReadFile(destPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		backupPath := importer.BackupPathForRow(destPath, efID)
-
-		uncommittedBytes := append([]byte(nil), oldBytes...)
-		uncommittedBytes[len(uncommittedBytes)-1] ^= 0xff
-
-		if err := os.Rename(destPath, backupPath); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(destPath, uncommittedBytes, 0o644); err != nil {
-			t.Fatal(err)
-		}
-
-		rescanRes, err := imp.RescanSeries(ctx, env.series)
-		if err != nil {
-			t.Fatalf("RescanSeries failed: %v", err)
-		}
-		if rescanRes.Removed != 0 || rescanRes.Updated != 0 {
-			t.Fatalf("expected no DB mutations after restore, got %+v", rescanRes)
-		}
-		gotBytes, err := os.ReadFile(destPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(gotBytes, oldBytes) {
-			t.Fatalf("expected original committed episode bytes restored by row identity")
-		}
-	})
-
-	t.Run("disposes stale backup after committed same-length upgrade", func(t *testing.T) {
-		env := setupTVTestEnv(t)
-		oldTime := env.now.Add(-1 * time.Minute)
-		srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPSAME2A.mkv")
-		srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPSAME2B.mkv")
-		generateEqualLengthDistinctVideos(t, srcOld, srcNew, 2, oldTime)
-
-		imp := newTVTestImporter(env)
-		resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: srcOld,
-			DownloadID: "tv-same-len-commit-old",
-			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPSAME2A",
-			Naming:     testTVNamingConfig(),
-		})
-		if err != nil {
-			t.Fatalf("initial import: %v", err)
-		}
-		oldBytes, err := os.ReadFile(resOld.ImportedFiles[0].DestinationPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		resNew, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: srcNew,
-			DownloadID: "tv-same-len-commit-new",
-			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPSAME2B",
-			Naming:     testTVNamingConfig(),
-		})
-		if err != nil {
-			t.Fatalf("upgrade import: %v", err)
-		}
-		newBytes, err := os.ReadFile(resNew.ImportedFiles[0].DestinationPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(oldBytes) != len(newBytes) {
-			t.Fatalf("expected equal-length old and new episode bytes, got old=%d new=%d", len(oldBytes), len(newBytes))
-		}
-		if bytes.Equal(oldBytes, newBytes) {
-			t.Fatalf("expected distinct old and new episode bytes")
-		}
-
-		staleBackup := importer.BackupPathForRow(resNew.ImportedFiles[0].DestinationPath, resOld.ImportedFiles[0].EpisodeFile.ID)
-		if err := os.WriteFile(staleBackup, oldBytes, 0o644); err != nil {
-			t.Fatal(err)
-		}
-
-		if _, err := imp.RescanSeries(ctx, env.series); err != nil {
-			t.Fatalf("RescanSeries failed: %v", err)
-		}
-		if _, err := os.Lstat(staleBackup); !os.IsNotExist(err) {
-			t.Fatalf("expected stale episode backup %q disposed, err=%v", staleBackup, err)
-		}
-		gotBytes, err := os.ReadFile(resNew.ImportedFiles[0].DestinationPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(gotBytes, newBytes) {
-			t.Fatalf("expected committed replacement episode bytes preserved")
-		}
-	})
-}
-
-func TestEpisodeBackupRecoveryPreservesStoredFilenameWhitespace(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-
-	t.Run("RescanSeries preserves leading whitespace in RelativePath", func(t *testing.T) {
-		env := setupTVTestEnv(t)
-		oldTime := env.now.Add(-1 * time.Minute)
-		realSeriesDir := mustEvalPath(t, env.series.Path)
-
-		relPath := " Severance - S01E01 - Good News About Hell WEBDL-1080p.mkv"
-		destPath := filepath.Join(realSeriesDir, relPath)
-		generateTestVideo(t, destPath, 2, oldTime)
-		origBytes, err := os.ReadFile(destPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		qualJSON, err := json.Marshal(domain.QualityModel{Quality: domain.QualityWEBDL1080p})
-		if err != nil {
-			t.Fatal(err)
-		}
-		efRow, err := env.store.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
-			SeriesID:      env.series.ID,
-			SeasonNumber:  1,
-			RelativePath:  filepath.ToSlash(relPath),
-			Path:          "",
-			Size:          int64(len(origBytes)),
-			DateAdded:     env.now.Format(time.RFC3339Nano),
-			QualityJson:   string(qualJSON),
-			LanguagesJson: "[]",
-		})
-		if err != nil {
-			t.Fatalf("CreateEpisodeFile: %v", err)
-		}
-		if err := env.store.WriteQueries().SetEpisodeFileID(ctx, sqlc.SetEpisodeFileIDParams{
-			EpisodeFileID: sql.NullInt64{Int64: efRow.ID, Valid: true},
-			ID:            env.episodes[0].ID,
-		}); err != nil {
-			t.Fatalf("SetEpisodeFileID: %v", err)
-		}
-
-		backupPath := importer.BackupPathForRow(destPath, efRow.ID)
-		if err := os.Rename(destPath, backupPath); err != nil {
-			t.Fatal(err)
-		}
-
-		imp := newTVTestImporter(env)
-		rescanRes, err := imp.RescanSeries(ctx, env.series)
-		if err != nil {
-			t.Fatalf("RescanSeries: %v", err)
-		}
-		if rescanRes.Removed != 0 {
-			t.Fatalf("expected 0 removed episode files, got %+v", rescanRes)
-		}
-		gotBytes, err := os.ReadFile(destPath)
-		if err != nil {
-			t.Fatalf("expected leading-space episode file restored at %q: %v", destPath, err)
-		}
-		if !bytes.Equal(gotBytes, origBytes) {
-			t.Fatalf("restored episode bytes mismatch")
-		}
-		if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
-			t.Fatalf("expected backup %q restored away, err=%v", backupPath, err)
-		}
-	})
-
-	t.Run("ImportEpisodeDownload preserves trailing whitespace in stored Path", func(t *testing.T) {
-		env := setupTVTestEnv(t)
-		oldTime := env.now.Add(-1 * time.Minute)
-		realSeriesDir := mustEvalPath(t, env.series.Path)
-
-		relPath := filepath.Join("Season 01", "Severance - S01E01 - Good News About Hell WEBDL-1080p.mkv ")
-		destPath := filepath.Join(realSeriesDir, relPath)
-		generateTestVideo(t, destPath, 2, oldTime)
-		origBytes, err := os.ReadFile(destPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		qualJSON, err := json.Marshal(domain.QualityModel{Quality: domain.QualityWEBDL1080p})
-		if err != nil {
-			t.Fatal(err)
-		}
-		efRow, err := env.store.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
-			SeriesID:      env.series.ID,
-			SeasonNumber:  1,
-			RelativePath:  filepath.ToSlash(relPath),
-			Path:          destPath,
-			Size:          int64(len(origBytes)),
-			DateAdded:     env.now.Format(time.RFC3339Nano),
-			QualityJson:   string(qualJSON),
-			LanguagesJson: "[]",
-		})
-		if err != nil {
-			t.Fatalf("CreateEpisodeFile: %v", err)
-		}
-
-		backupPath := importer.BackupPathForRow(destPath, efRow.ID)
-		if err := os.Rename(destPath, backupPath); err != nil {
-			t.Fatal(err)
-		}
-
-		if _, err := env.store.WriterDB().ExecContext(ctx, `
-			CREATE TRIGGER fail_ep_ws_import BEFORE INSERT ON history
-			BEGIN
-				SELECT RAISE(ABORT, 'abort after recovery');
-			END;
-		`); err != nil {
-			t.Fatal(err)
-		}
-		srcNew := filepath.Join(env.downloadDir, "Severance.S01E02.1080p.WEB-DL.x264-WS.mkv")
-		generateTestVideo(t, srcNew, 2, oldTime)
-
-		imp := newTVTestImporter(env)
-		if _, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: srcNew,
-			DownloadID: "tv-ws-path",
-			SceneName:  "Severance.S01E02.1080p.WEB-DL.x264-WS",
-			Naming:     testTVNamingConfig(),
-		}); err == nil {
-			t.Fatalf("expected simulated DB failure")
-		}
-
-		gotBytes, err := os.ReadFile(destPath)
-		if err != nil {
-			t.Fatalf("expected trailing-space episode file restored at %q: %v", destPath, err)
-		}
-		if !bytes.Equal(gotBytes, origBytes) {
-			t.Fatalf("restored episode bytes mismatch")
-		}
-		if _, err := os.Lstat(backupPath); !os.IsNotExist(err) {
-			t.Fatalf("expected backup %q restored away, err=%v", backupPath, err)
-		}
-	})
-}
-
-func TestEpisodeBackupRecoveryConfinedToImportedSeries(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-	env := setupTVTestEnv(t)
-	oldTime := env.now.Add(-1 * time.Minute)
-
-	realTVRoot := mustEvalPath(t, env.tvRoot)
-	siblingDir := filepath.Join(realTVRoot, "Sibling Show", "Season 01")
-	if err := os.MkdirAll(siblingDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	siblingTarget := filepath.Join(siblingDir, "Sibling - S01E01.mkv")
-	if err := os.WriteFile(siblingTarget, []byte("current-sibling-file"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	qualJSON, err := json.Marshal(domain.QualityModel{Quality: domain.QualityWEBDL1080p})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Plant an episode_files row under env.series whose stored Path points into a sibling series
-	// directory inside the same TV root folder.
-	efRow, err := env.store.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
-		SeriesID:      env.series.ID,
-		SeasonNumber:  1,
-		RelativePath:  "../Sibling Show/Season 01/Sibling - S01E01.mkv",
-		Path:          siblingTarget,
-		Size:          int64(len("current-sibling-file")),
-		DateAdded:     env.now.Format(time.RFC3339Nano),
-		QualityJson:   string(qualJSON),
-		LanguagesJson: "[]",
-	})
-	if err != nil {
-		t.Fatalf("CreateEpisodeFile: %v", err)
-	}
-	siblingBackup := importer.BackupPathForRow(siblingTarget, efRow.ID)
-	if err := os.WriteFile(siblingBackup, []byte("sibling-backup-must-stay-untouched"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	srcFile := filepath.Join(env.downloadDir, "Severance.S01E02.1080p.WEB-DL.x264-CONFINE.mkv")
-	generateTestVideo(t, srcFile, 2, oldTime)
-
-	imp := newTVTestImporter(env)
-	if _, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: srcFile,
-		DownloadID: "tv-confine-series",
-		SceneName:  "Severance.S01E02.1080p.WEB-DL.x264-CONFINE",
-		Naming:     testTVNamingConfig(),
-	}); err != nil {
-		t.Fatalf("ImportEpisodeDownload failed: %v", err)
-	}
-
-	// Sibling series file and backup MUST remain completely untouched.
-	gotSibling, err := os.ReadFile(siblingTarget)
-	if err != nil || string(gotSibling) != "current-sibling-file" {
-		t.Fatalf("sibling series file was modified during unrelated series import: err=%v got=%q", err, string(gotSibling))
-	}
-	gotBackup, err := os.ReadFile(siblingBackup)
-	if err != nil || string(gotBackup) != "sibling-backup-must-stay-untouched" {
-		t.Fatalf("sibling series backup was touched during unrelated series import: err=%v got=%q", err, string(gotBackup))
 	}
 }
 
@@ -2587,23 +1808,15 @@ func TestEpisodeImportTransfersAllSubtitlesWhenSourceCleanupFails(t *testing.T) 
 	resolvedDir := mustEvalPath(t, downloadDir)
 	unlinkErr := errors.New("injected subtitle source unlink failure")
 	impEXDEV := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.TransferHooks = importer.TransferHooks{
-			Rename: func(oldpath, newpath string) error {
-				if filepath.Dir(oldpath) == resolvedDir {
-					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-				}
-				return os.Rename(oldpath, newpath)
-			},
-			Remove: func(name string) error {
-				if filepath.Ext(name) == ".srt" {
-					return unlinkErr
-				}
-				return os.Remove(name)
-			},
-		}
+		cfg.FS = hookfs.CrossDevice(resolvedDir, func(op, from, _ string) error {
+			if op == "remove" && filepath.Ext(from) == ".srt" {
+				return unlinkErr
+			}
+			return nil
+		})
 	})
 
-	res, err := impEXDEV.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res, err := importEpisode(t, env.store, impEXDEV, ctx, importer.ImportEpisodeRequest{
 		Series:       env.series,
 		Episodes:     env.episodes,
 		SourcePath:   downloadDir,
@@ -2654,7 +1867,7 @@ func TestEpisodeSamePathUpgradeRefusesDirectoryAtDestination(t *testing.T) {
 	srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPDIR-OLD.mkv")
 	generateTestVideo(t, srcOld, 2, oldTime)
 	imp := newTVTestImporter(env)
-	resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	resOld, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcOld,
@@ -2680,7 +1893,7 @@ func TestEpisodeSamePathUpgradeRefusesDirectoryAtDestination(t *testing.T) {
 
 	srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPDIR-NEW.mkv")
 	generateTestVideo(t, srcNew, 3, oldTime)
-	_, err = imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	_, err = importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcNew,
@@ -2691,7 +1904,7 @@ func TestEpisodeSamePathUpgradeRefusesDirectoryAtDestination(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error when same-path episode upgrade destination is a directory")
 	}
-	if !strings.Contains(err.Error(), "non-regular destination") {
+	if !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("expected non-regular destination error from same-path episode upgrade guard, got: %v", err)
 	}
 	info, lerr := os.Lstat(destDir)
@@ -2709,86 +1922,6 @@ func TestEpisodeSamePathUpgradeRefusesDirectoryAtDestination(t *testing.T) {
 		if strings.HasSuffix(entry.Name(), importer.BackupFileSuffix) {
 			t.Fatalf("unexpected recovery backup created for episode directory destination: %q", entry.Name())
 		}
-	}
-}
-
-func TestEpisodeBackupRecoveryScansEachDirectoryOnce(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-	env := setupTVTestEnv(t)
-	oldTime := env.now.Add(-1 * time.Minute)
-	imp := newTVTestImporter(env)
-
-	var imported []importer.ImportedEpisodeFile
-	for i, tag := range []string{"S01E01", "S01E02", "S01E03"} {
-		src := filepath.Join(env.downloadDir, "Severance."+tag+".1080p.WEB-DL.x264-SCAN.mkv")
-		generateTestVideo(t, src, 2, oldTime)
-		res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: src,
-			DownloadID: "tv-scan-once-" + tag,
-			SceneName:  "Severance." + tag + ".1080p.WEB-DL.x264-SCAN",
-			Naming:     testTVNamingConfig(),
-		})
-		if err != nil {
-			t.Fatalf("import %d (%s): %v", i, tag, err)
-		}
-		imported = append(imported, res.ImportedFiles[0])
-	}
-
-	seasonDir := filepath.Clean(filepath.Dir(imported[0].DestinationPath))
-	// Plant a recovery backup for S01E02 so backup restoration is also exercised.
-	e2OrigBytes, err := os.ReadFile(imported[1].DestinationPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e2Backup := importer.BackupPathForRow(imported[1].DestinationPath, imported[1].EpisodeFile.ID)
-	if err := os.Rename(imported[1].DestinationPath, e2Backup); err != nil {
-		t.Fatal(err)
-	}
-
-	readCounts := make(map[string]int)
-	restoreHook := importer.SetReadDirForBackupsHook(func(dir string) ([]os.DirEntry, error) {
-		readCounts[filepath.Clean(dir)]++
-		return os.ReadDir(dir)
-	})
-	t.Cleanup(restoreHook)
-
-	rescanRes, err := imp.RescanSeries(ctx, env.series)
-	if err != nil {
-		t.Fatalf("RescanSeries: %v", err)
-	}
-	if rescanRes.Removed != 0 {
-		t.Fatalf("expected 0 removed during RescanSeries, got %+v", rescanRes)
-	}
-	if readCounts[seasonDir] != 1 {
-		t.Fatalf("expected RescanSeries to ReadDir %q exactly once across 3 episode rows, got %d", seasonDir, readCounts[seasonDir])
-	}
-	gotE2, err := os.ReadFile(imported[1].DestinationPath)
-	if err != nil || !bytes.Equal(gotE2, e2OrigBytes) {
-		t.Fatalf("expected S01E02 restored from backup: err=%v equal=%v", err, bytes.Equal(gotE2, e2OrigBytes))
-	}
-
-	// Reset counts and exercise ImportEpisodeDownload bulk backup scan across the same 3 rows.
-	readCounts = make(map[string]int)
-	retrySrc := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-SCAN.mkv")
-	resRetry, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: retrySrc,
-		DownloadID: "tv-scan-once-S01E01",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-SCAN",
-		Naming:     testTVNamingConfig(),
-	})
-	if err != nil {
-		t.Fatalf("ImportEpisodeDownload retry: %v", err)
-	}
-	if !resRetry.AlreadyImported {
-		t.Fatalf("expected AlreadyImported=true on retry")
-	}
-	if readCounts[seasonDir] != 1 {
-		t.Fatalf("expected ImportEpisodeDownload to ReadDir %q exactly once across 3 episode rows, got %d", seasonDir, readCounts[seasonDir])
 	}
 }
 
@@ -2820,20 +1953,12 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 		failUnlink := true
 
 		impEXDEV := newTVTestImporter(env, func(cfg *importer.Config) {
-			cfg.TransferHooks = importer.TransferHooks{
-				Rename: func(oldpath, newpath string) error {
-					if filepath.Clean(filepath.Dir(oldpath)) == filepath.Clean(resolvedDir) {
-						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-					}
-					return os.Rename(oldpath, newpath)
-				},
-				Remove: func(path string) error {
-					if failUnlink && (filepath.Base(path) == filepath.Base(srcVideo) || filepath.Base(path) == filepath.Base(srcSub)) {
-						return unlinkErr
-					}
-					return os.Remove(path)
-				},
-			}
+			cfg.FS = hookfs.CrossDevice(resolvedDir, func(op, from, _ string) error {
+				if failUnlink && op == "remove" && filepath.Base(from) == filepath.Base(srcVideo) {
+					return unlinkErr
+				}
+				return nil
+			})
 		})
 
 		req := importer.ImportEpisodeRequest{
@@ -2848,7 +1973,7 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 		}
 
 		// Attempt 1: commits episode & transfers subtitle, fails source removal.
-		res1, err1 := impEXDEV.ImportEpisodeDownload(ctx, req)
+		res1, err1 := importEpisode(t, env.store, impEXDEV, ctx, req)
 		if !errors.Is(err1, unlinkErr) {
 			t.Fatalf("attempt 1: expected injected source cleanup failure, got %v", err1)
 		}
@@ -2862,16 +1987,16 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 		}
 
 		// Attempt 2 still fails to remove the source files.
-		if _, err2 := impEXDEV.ImportEpisodeDownload(ctx, req); !errors.Is(err2, unlinkErr) {
+		if _, err2 := importEpisode(t, env.store, impEXDEV, ctx, req); !errors.Is(err2, unlinkErr) {
 			t.Fatalf("attempt 2: expected injected source cleanup failure, got %v", err2)
 		}
-		if _, serr := os.Lstat(srcVideo); serr != nil {
-			t.Fatalf("attempt 2: expected source video still present: %v", serr)
+		if !sourceKept(t, srcVideo) {
+			t.Fatal("attempt 2: source video lost while its removal is failing")
 		}
 
 		// Attempt 3 cleans up both source files without another import.
 		failUnlink = false
-		res3, err3 := impEXDEV.ImportEpisodeDownload(ctx, req)
+		res3, err3 := importEpisode(t, env.store, impEXDEV, ctx, req)
 		if err3 != nil {
 			t.Fatalf("attempt 3: expected retry after clearing unlink failure to succeed, got: %v", err3)
 		}
@@ -2900,7 +2025,7 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res4, err4 := impEXDEV.ImportEpisodeDownload(ctx, req)
+		res4, err4 := importEpisode(t, env.store, impEXDEV, ctx, req)
 		if err4 != nil {
 			t.Fatalf("attempt 4: expected completed retry to succeed, got: %v", err4)
 		}
@@ -2920,7 +2045,7 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 		generateTestVideo(t, srcVideo, 2, oldTime)
 
 		imp := newTVTestImporter(env)
-		if _, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		if _, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:       env.series,
 			Episodes:     env.episodes,
 			SourcePath:   srcVideo,
@@ -2933,7 +2058,7 @@ func TestEpisodeRetryCompletesUnfinishedMoveCleanup(t *testing.T) {
 			t.Fatalf("initial copy import: %v", err)
 		}
 
-		resRetry, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		resRetry, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:       env.series,
 			Episodes:     env.episodes,
 			SourcePath:   srcVideo,
@@ -2967,7 +2092,7 @@ func TestEpisodeImportRejectsSymlinkAtIndexedDestination(t *testing.T) {
 	generateTestVideo(t, srcE1, 2, oldTime)
 	generateTestVideo(t, srcE2, 3, oldTime)
 
-	resE1, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	resE1, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcE1,
@@ -2978,7 +2103,7 @@ func TestEpisodeImportRejectsSymlinkAtIndexedDestination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("import E1: %v", err)
 	}
-	resE2, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	resE2, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcE2,
@@ -3007,7 +2132,7 @@ func TestEpisodeImportRejectsSymlinkAtIndexedDestination(t *testing.T) {
 
 	srcE1New := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-SYME1NEW.mkv")
 	generateTestVideo(t, srcE1New, 4, oldTime)
-	_, err = imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	_, err = importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: srcE1New,
@@ -3046,7 +2171,7 @@ func TestEpisodeRescanPreservesRelativePathFallbackForDotStoredPath(t *testing.T
 
 	src := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-DOTPATH.mkv")
 	generateTestVideo(t, src, 2, oldTime)
-	res, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: src,
@@ -3109,7 +2234,7 @@ func TestImportEpisodeMoveRecoveryWithSampleOnlyPreservesSkippedFiles(t *testing
 		CanMoveFiles: true,
 		Naming:       testTVNamingConfig(),
 	}
-	res1, err := imp.ImportEpisodeDownload(ctx, req)
+	res1, err := importEpisode(t, env.store, imp, ctx, req)
 	if err != nil {
 		t.Fatalf("initial move import failed: %v", err)
 	}
@@ -3124,7 +2249,7 @@ func TestImportEpisodeMoveRecoveryWithSampleOnlyPreservesSkippedFiles(t *testing
 	}
 
 	// Retry when only the sample video remains (scanDownloadMedia returns ErrSampleOnly).
-	res2, err := imp.ImportEpisodeDownload(ctx, req)
+	res2, err := importEpisode(t, env.store, imp, ctx, req)
 	if err != nil {
 		t.Fatalf("retry with sample-only remaining should recover cleanly, got: %v", err)
 	}
@@ -3182,7 +2307,7 @@ func TestImportEpisodeMoveRecoveryPartialAndUnparsedPacks(t *testing.T) {
 				CanMoveFiles: true,
 				Naming:       testTVNamingConfig(),
 			}
-			res1, err := imp.ImportEpisodeDownload(ctx, req)
+			res1, err := importEpisode(t, env.store, imp, ctx, req)
 			if err != nil {
 				t.Fatalf("initial move pack import failed: %v", err)
 			}
@@ -3191,7 +2316,7 @@ func TestImportEpisodeMoveRecoveryPartialAndUnparsedPacks(t *testing.T) {
 			}
 
 			// Pack dir is now empty (ErrNoVideoFiles); move-mode retry must reconcile from importedEpisodeIDs.
-			res2, err := imp.ImportEpisodeDownload(ctx, req)
+			res2, err := importEpisode(t, env.store, imp, ctx, req)
 			if err != nil {
 				t.Fatalf("move-mode empty pack retry failed: %v", err)
 			}
@@ -3228,20 +2353,12 @@ func TestImportEpisodeTwoEpisodeMovePackReconcilesMovedEp1OnRetry(t *testing.T) 
 	unlinkErr := errors.New("injected ep1 subtitle unlink failure")
 	blockUnlink := true
 	imp := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.TransferHooks = importer.TransferHooks{
-			Rename: func(oldpath, newpath string) error {
-				if filepath.Base(oldpath) == filepath.Base(ep1Sub) {
-					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-				}
-				return os.Rename(oldpath, newpath)
-			},
-			Remove: func(path string) error {
-				if blockUnlink && filepath.Base(path) == filepath.Base(ep1Sub) {
-					return unlinkErr
-				}
-				return os.Remove(path)
-			},
-		}
+		cfg.FS = hookfs.New(func(op, from, _ string) error {
+			if blockUnlink && op == "remove" && filepath.Base(from) == filepath.Base(ep1Sub) {
+				return unlinkErr
+			}
+			return nil
+		})
 	})
 
 	req := importer.ImportEpisodeRequest{
@@ -3254,15 +2371,15 @@ func TestImportEpisodeTwoEpisodeMovePackReconcilesMovedEp1OnRetry(t *testing.T) 
 		CanMoveFiles: true,
 		Naming:       testTVNamingConfig(),
 	}
-	_, err1 := imp.ImportEpisodeDownload(ctx, req)
+	_, err1 := importEpisode(t, env.store, imp, ctx, req)
 	if !errors.Is(err1, unlinkErr) {
 		t.Fatalf("expected injected ep1 subtitle unlink error, got %v", err1)
 	}
 	if _, serr := os.Lstat(ep1Src); !os.IsNotExist(serr) {
 		t.Fatalf("expected ep1.mkv already moved out of packDir, err=%v", serr)
 	}
-	if _, serr := os.Lstat(ep1Sub); serr != nil {
-		t.Fatalf("expected ep1.en.srt still pending cleanup in packDir: %v", serr)
+	if !sourceKept(t, ep1Sub) {
+		t.Fatal("ep1.en.srt lost while its removal is failing")
 	}
 	if _, serr := os.Lstat(ep2Src); serr != nil {
 		t.Fatalf("expected ep2.mkv still remaining in packDir: %v", serr)
@@ -3272,15 +2389,15 @@ func TestImportEpisodeTwoEpisodeMovePackReconcilesMovedEp1OnRetry(t *testing.T) 
 	// sidecar cleanup must be retired and BOTH ep1 (AlreadyImported=true) and ep2
 	// (AlreadyImported=false) must be reported once.
 	blockUnlink = false
-	res2, err2 := imp.ImportEpisodeDownload(ctx, req)
+	res2, err2 := importEpisode(t, env.store, imp, ctx, req)
 	if err2 != nil {
 		t.Fatalf("retry failed: %v", err2)
 	}
 	if res2.AlreadyImported {
 		t.Fatalf("expected top-level AlreadyImported=false because ep2 was newly imported")
 	}
-	if _, serr := os.Lstat(ep1Sub); !os.IsNotExist(serr) {
-		t.Fatalf("expected pending ep1.en.srt cleaned up on retry, err=%v", serr)
+	if sourceKept(t, ep1Sub) {
+		t.Fatal("expected pending ep1.en.srt cleaned up on retry")
 	}
 	if _, serr := os.Lstat(ep2Src); !os.IsNotExist(serr) {
 		t.Fatalf("expected ep2.mkv moved on retry, err=%v", serr)
@@ -3320,20 +2437,12 @@ func TestImportEpisodeManualScanEXDEVMoveRetryAfterSourceIsGone(t *testing.T) {
 
 	unlinkErr := errors.New("injected episode source unlink failure")
 	imp := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.TransferHooks = importer.TransferHooks{
-			Rename: func(oldpath, newpath string) error {
-				if filepath.Base(oldpath) == filepath.Base(src) {
-					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-				}
-				return os.Rename(oldpath, newpath)
-			},
-			Remove: func(name string) error {
-				if filepath.Base(name) == filepath.Base(src) {
-					return unlinkErr
-				}
-				return os.Remove(name)
-			},
-		}
+		cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), func(op, from, _ string) error {
+			if op == "remove" && filepath.Base(from) == filepath.Base(src) {
+				return unlinkErr
+			}
+			return nil
+		})
 	})
 
 	req := importer.ImportEpisodeRequest{
@@ -3346,12 +2455,12 @@ func TestImportEpisodeManualScanEXDEVMoveRetryAfterSourceIsGone(t *testing.T) {
 		CanMoveFiles: true,
 		Naming:       testTVNamingConfig(),
 	}
-	_, err1 := imp.ImportEpisodeDownload(ctx, req)
+	_, err1 := importEpisode(t, env.store, imp, ctx, req)
 	if !errors.Is(err1, unlinkErr) {
 		t.Fatalf("expected injected manual move source unlink failure, got %v", err1)
 	}
-	if _, serr := os.Lstat(src); serr != nil {
-		t.Fatalf("expected source video still present before retry: %v", serr)
+	if !sourceKept(t, src) {
+		t.Fatal("source video lost while its removal is failing")
 	}
 	efRowsBefore, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
 	if err != nil {
@@ -3366,10 +2475,8 @@ func TestImportEpisodeManualScanEXDEVMoveRetryAfterSourceIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := os.Remove(src); err != nil {
-		t.Fatalf("finish source removal before retry: %v", err)
-	}
-	res2, err2 := newTVTestImporter(env).ImportEpisodeDownload(ctx, req)
+	// The retry finishes the removal, then finds the source gone.
+	res2, err2 := importEpisode(t, env.store, newTVTestImporter(env), ctx, req)
 	if err2 != nil {
 		t.Fatalf("manual EXDEV retry failed: %v", err2)
 	}
@@ -3442,7 +2549,7 @@ func TestImportEpisodeInitialDisposalConfinedToSeriesDir(t *testing.T) {
 	generateTestVideo(t, src, 3, oldTime)
 
 	imp := newTVTestImporter(env)
-	_, err = imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	_, err = importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: src,
@@ -3495,37 +2602,30 @@ func TestImportEpisodeMovePreTransferIdentityAndMissingSidecarDest(t *testing.T)
 		subReplaced := false
 
 		imp := newTVTestImporter(env, func(cfg *importer.Config) {
-			cfg.TransferHooks = importer.TransferHooks{
-				Rename: func(oldpath, newpath string) error {
-					if filepath.Base(oldpath) == filepath.Base(src) || filepath.Base(oldpath) == filepath.Base(subSrc) {
-						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-					}
-					if strings.HasSuffix(oldpath, importer.TempFileSuffix) && strings.HasSuffix(newpath, ".mkv") && !videoReplaced {
-						videoReplaced = true
-						if err := os.Rename(oldpath, newpath); err != nil {
-							return err
-						}
-						if err := os.Remove(src); err != nil {
-							return err
-						}
-						return os.WriteFile(src, videoReplacement, 0o644)
-					}
-					if strings.HasSuffix(oldpath, importer.TempFileSuffix) && strings.HasSuffix(newpath, ".srt") && !subReplaced {
-						subReplaced = true
-						if err := os.Rename(oldpath, newpath); err != nil {
-							return err
-						}
-						if err := os.Remove(subSrc); err != nil {
-							return err
-						}
-						return os.WriteFile(subSrc, subReplacement, 0o644)
-					}
-					return os.Rename(oldpath, newpath)
-				},
-			}
+			// The source is replaced just before the journal parks it to
+			// remove it.
+			cfg.FS = hookfs.CrossDevice(mustEvalPath(t, dlDir), func(op, from, to string) error {
+				if op != "rename" || !strings.Contains(to, fsjournal.HoldDirPrefix) {
+					return nil
+				}
+				replacement, done := videoReplacement, &videoReplaced
+				if filepath.Base(from) == filepath.Base(subSrc) {
+					replacement, done = subReplacement, &subReplaced
+				} else if filepath.Base(from) != filepath.Base(src) {
+					return nil
+				}
+				if *done {
+					return nil
+				}
+				*done = true
+				if err := os.Remove(from); err != nil {
+					return err
+				}
+				return os.WriteFile(from, replacement, 0o644)
+			})
 		})
 
-		_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		_, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:       env.series,
 			Episodes:     env.episodes,
 			SourcePath:   dlDir,
@@ -3570,25 +2670,13 @@ func TestImportEpisodeMovePreTransferIdentityAndMissingSidecarDest(t *testing.T)
 
 		unlinkErr := errors.New("injected subtitle unlink failure")
 		blockUnlink := true
-		var capturedSubDest string
 		imp := newTVTestImporter(env, func(cfg *importer.Config) {
-			cfg.TransferHooks = importer.TransferHooks{
-				Rename: func(oldpath, newpath string) error {
-					if filepath.Base(oldpath) == filepath.Base(subSrc) {
-						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-					}
-					if strings.HasSuffix(oldpath, importer.TempFileSuffix) && strings.HasSuffix(newpath, ".srt") {
-						capturedSubDest = newpath
-					}
-					return os.Rename(oldpath, newpath)
-				},
-				Remove: func(path string) error {
-					if blockUnlink && filepath.Base(path) == filepath.Base(subSrc) {
-						return unlinkErr
-					}
-					return os.Remove(path)
-				},
-			}
+			cfg.FS = hookfs.New(func(op, from, _ string) error {
+				if blockUnlink && op == "remove" && filepath.Base(from) == filepath.Base(subSrc) {
+					return unlinkErr
+				}
+				return nil
+			})
 		})
 
 		req := importer.ImportEpisodeRequest{
@@ -3601,31 +2689,38 @@ func TestImportEpisodeMovePreTransferIdentityAndMissingSidecarDest(t *testing.T)
 			CanMoveFiles: true,
 			Naming:       testTVNamingConfig(),
 		}
-		_, err1 := imp.ImportEpisodeDownload(ctx, req)
+		res1, err1 := importEpisode(t, env.store, imp, ctx, req)
 		if !errors.Is(err1, unlinkErr) {
 			t.Fatalf("expected injected subtitle unlink error, got %v", err1)
 		}
-		if capturedSubDest == "" {
-			t.Fatalf("expected sidecar destination path captured")
+		if res1 == nil || len(res1.ImportedFiles) != 1 || len(res1.ImportedFiles[0].ExtraFiles) != 1 {
+			t.Fatalf("expected the subtitle installed with its video, got %+v", res1)
 		}
 		// Delete the library sidecar destination before retrying.
-		if err := os.Remove(capturedSubDest); err != nil {
+		if err := os.Remove(res1.ImportedFiles[0].ExtraFiles[0]); err != nil {
 			t.Fatalf("remove library sidecarDest: %v", err)
 		}
 		blockUnlink = false
 
-		_, errRetry := imp.ImportEpisodeDownload(ctx, req)
-		if !errors.Is(errRetry, os.ErrNotExist) {
-			t.Fatalf("expected missing library sidecar destination error, got %v", errRetry)
+		res2, errRetry := importEpisode(t, env.store, imp, ctx, req)
+		if errRetry != nil || res2 == nil || len(res2.Kept) == 0 {
+			t.Fatalf("expected the retry to keep the source subtitle and report it, got %+v, %v", res2, errRetry)
 		}
-		gotSub, serr := os.ReadFile(subSrc)
-		if serr != nil || !bytes.Equal(gotSub, subBytes) {
-			t.Fatalf("expected source sidecar to survive when library sidecar is missing, err=%v got=%q", serr, string(gotSub))
+		held, _ := filepath.Glob(filepath.Join(mustEvalPath(t, dlDir), ".telecine-*", filepath.Base(subSrc)))
+		kept := append([]string{subSrc}, held...)
+		survived := false
+		for _, p := range kept {
+			if got, err := os.ReadFile(p); err == nil && bytes.Equal(got, subBytes) {
+				survived = true
+			}
+		}
+		if !survived {
+			t.Fatal("expected source sidecar to survive when library sidecar is missing")
 		}
 	})
 }
 
-func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testing.T) {
+func TestImportEpisodeReplacesSidecarsWithTheirVideoAndRejectsNonRegularDest(t *testing.T) {
 	requireFFmpeg(t)
 
 	t.Run("reject_non_regular_sidecar_dest", func(t *testing.T) {
@@ -3652,7 +2747,7 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 		}
 
 		imp := newTVTestImporter(env)
-		_, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		_, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:     env.series,
 			Episodes:   env.episodes,
 			SourcePath: dlDir,
@@ -3671,9 +2766,6 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 
 	testReplacement := func(t *testing.T, mode importer.TransferMode, failPromotion bool) {
 		t.Helper()
-		if !failPromotion && runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
-			t.Skip("this platform falls back to hard links for exclusive promotion")
-		}
 		ctx := context.Background()
 		env := setupTVTestEnv(t)
 		oldTime := env.now.Add(-1 * time.Minute)
@@ -3692,7 +2784,7 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 		}
 
 		imp := newTVTestImporter(env)
-		res1, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		res1, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 			Series:     env.series,
 			Episodes:   env.episodes,
 			SourcePath: dl1,
@@ -3721,21 +2813,29 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 			t.Fatal(err)
 		}
 
-		promotionErr := errors.New("simulated sidecar promotion failure")
+		videoDest := res1.ImportedFiles[0].DestinationPath
+		origVideo, err := os.ReadFile(videoDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origFileID := res1.ImportedFiles[0].EpisodeFile.ID
+
+		promotionErr := errors.New("simulated sidecar install failure")
 		upgradeImporter := newTVTestImporter(env, func(cfg *importer.Config) {
 			if failPromotion {
-				cfg.TransferHooks.RenameNoReplace = func(oldpath, newpath string) error {
-					if filepath.Base(newpath) == filepath.Base(sidecarDest) && !strings.HasSuffix(oldpath, importer.BackupFileSuffix) {
+				failed := false
+				cfg.FS = hookfs.New(func(op, from, to string) error {
+					// Only the install fails; restoring the old subtitle does not.
+					if !failed && (op == "rename" || op == "link") && filepath.Base(to) == filepath.Base(sidecarDest) && !strings.Contains(from, fsjournal.HoldDirPrefix) {
+						failed = true
 						return promotionErr
 					}
-					return errors.ErrUnsupported
-				}
-			} else {
-				cfg.TransferHooks.Link = func(string, string) error { return syscall.EOPNOTSUPP }
+					return nil
+				})
 			}
 		})
 
-		_, err = upgradeImporter.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+		_, err = importEpisode(t, env.store, upgradeImporter, ctx, importer.ImportEpisodeRequest{
 			Series:     env.series,
 			Episodes:   env.episodes,
 			SourcePath: dl2,
@@ -3750,8 +2850,19 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 				t.Fatalf("expected injected promotion failure, got %v", err)
 			}
 			want = string(origSub)
+			// The video rolls back with its subtitle.
+			if got, err := os.ReadFile(videoDest); err != nil || !bytes.Equal(got, origVideo) {
+				t.Fatalf("library video changed by the failed upgrade: %v", err)
+			}
+			ep, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[0].ID)
+			if err != nil || !ep.EpisodeFileID.Valid || ep.EpisodeFileID.Int64 != origFileID {
+				t.Fatalf("episode links file %+v after the failed upgrade, want %d: %v", ep.EpisodeFileID, origFileID, err)
+			}
+			if row, err := env.store.ReadQueries().GetEpisodeFile(ctx, origFileID); err != nil || row.Path != videoDest {
+				t.Fatalf("original episode file row = %+v, %v", row, err)
+			}
 		} else if err != nil {
-			t.Fatalf("replace subtitle without hard links: %v", err)
+			t.Fatalf("replace subtitle: %v", err)
 		}
 		if got, err := os.ReadFile(sidecarDest); err != nil || string(got) != want {
 			t.Fatalf("library subtitle = %q, want %q: %v", got, want, err)
@@ -3764,9 +2875,9 @@ func TestImportEpisodeSidecarStageBeforeReplaceAndRejectNonRegularDest(t *testin
 			t.Fatalf("expected source subtitle preserved, got %q, err=%v", got, err)
 		}
 	}
-	t.Run("restore_existing_sidecar_on_promotion_failure", func(t *testing.T) { testReplacement(t, importer.TransferModeCopy, true) })
+	t.Run("keeps_existing_sidecar_when_install_fails", func(t *testing.T) { testReplacement(t, importer.TransferModeCopy, true) })
 	for _, mode := range []importer.TransferMode{importer.TransferModeCopy, importer.TransferModeMove} {
-		t.Run(string(mode)+"_replaces_sidecar_without_hard_links", func(t *testing.T) { testReplacement(t, mode, false) })
+		t.Run(string(mode)+"_replaces_sidecar", func(t *testing.T) { testReplacement(t, mode, false) })
 	}
 }
 
@@ -3788,7 +2899,7 @@ func TestEpisodeImportMidWalkENOENTNotTreatedAsMissingSource(t *testing.T) {
 	generateTestVideo(t, ep1Src, 2, oldTime)
 
 	imp := newTVTestImporter(env)
-	if _, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	if _, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:       env.series,
 		Episodes:     env.episodes,
 		SourcePath:   packDir,
@@ -3833,7 +2944,7 @@ func TestEpisodeImportMidWalkENOENTNotTreatedAsMissingSource(t *testing.T) {
 	cfg.Clock = func() time.Time { return env.now }
 	impMidWalk := importer.New(env.store, midWalkProber, nil, cfg)
 
-	res, err := impMidWalk.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	res, err := importEpisode(t, env.store, impMidWalk, ctx, importer.ImportEpisodeRequest{
 		Series:       env.series,
 		Episodes:     env.episodes,
 		SourcePath:   packDir,
@@ -3860,7 +2971,7 @@ func TestEpisodeImportMidWalkENOENTNotTreatedAsMissingSource(t *testing.T) {
 	}
 }
 
-func TestManualEpisodePackRetryReplaysAbsentMemberCleanup(t *testing.T) {
+func TestManualEpisodePackRetryFinishesTheCommittedMemberAndImportsTheRest(t *testing.T) {
 	requireFFmpeg(t)
 	ctx := context.Background()
 	env := setupTVTestEnv(t)
@@ -3870,7 +2981,7 @@ func TestManualEpisodePackRetryReplaysAbsentMemberCleanup(t *testing.T) {
 	oldEp1Src := filepath.Join(env.downloadDir, "Severance.S01E01.720p.WEB-DL.x264-PACKOLD.mkv")
 	generateTestVideo(t, oldEp1Src, 2, oldTime)
 	imp := newTVTestImporter(env)
-	resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	resOld, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:     env.series,
 		Episodes:   env.episodes,
 		SourcePath: oldEp1Src,
@@ -3884,22 +2995,24 @@ func TestManualEpisodePackRetryReplaysAbsentMemberCleanup(t *testing.T) {
 	oldEp1Dest := resOld.ImportedFiles[0].DestinationPath
 
 	// Step 2: Create a manual pack directory containing 1080p S01E01 + S01E02.
-	// First run uses Move + broken RecycleBinPath: S01E01 moves and commits, then fails disposing oldEp1Dest
-	// before S01E02 is processed, leaving S01E01 absent from packDir and its replaced action pending.
+	// The first run moves and commits S01E01, then fails recycling oldEp1Dest
+	// before S01E02 is processed, leaving that removal unfinished.
 	packDir := filepath.Join(env.downloadDir, "manual-pack-absent")
 	ep1Src := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-PACKNEW.mkv")
 	ep2Src := filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-PACKNEW.mkv")
 	generateTestVideo(t, ep1Src, 3, oldTime)
 	generateTestVideo(t, ep2Src, 3, oldTime)
 
-	badRecycle := filepath.Join(t.TempDir(), "not-a-dir")
-	if err := os.WriteFile(badRecycle, []byte("block"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	removeErr := errors.New("injected recycle failure")
 	impBad := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.RecycleBinPath = badRecycle
+		cfg.FS = hookfs.New(func(op, from, to string) error {
+			if op == "rename" && filepath.Base(from) == filepath.Base(oldEp1Dest) && !strings.Contains(to, fsjournal.HoldDirPrefix) {
+				return removeErr
+			}
+			return nil
+		})
 	})
-	_, err1 := impBad.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	_, err1 := importEpisode(t, env.store, impBad, ctx, importer.ImportEpisodeRequest{
 		Series:       env.series,
 		Episodes:     env.episodes,
 		SourcePath:   packDir,
@@ -3909,22 +3022,19 @@ func TestManualEpisodePackRetryReplaysAbsentMemberCleanup(t *testing.T) {
 		CanMoveFiles: true,
 		Naming:       testTVNamingConfig(),
 	})
-	if err1 == nil {
-		t.Fatalf("expected disposal failure on S01E01 old 720p file")
-	}
-	if _, serr := os.Lstat(ep1Src); !os.IsNotExist(serr) {
-		t.Fatalf("expected S01E01 source moved out of packDir before disposal failure, err=%v", serr)
+	if !errors.Is(err1, removeErr) {
+		t.Fatalf("expected removal failure on S01E01 old 720p file, got %v", err1)
 	}
 	if _, serr := os.Lstat(ep2Src); serr != nil {
 		t.Fatalf("expected S01E02 still present in packDir: %v", serr)
 	}
-	if _, serr := os.Lstat(oldEp1Dest); serr != nil {
-		t.Fatalf("expected old 720p S01E01 still present before retry: %v", serr)
+	if !sourceKept(t, oldEp1Dest) {
+		t.Fatal("old 720p S01E01 lost while its removal is failing")
 	}
 
-	// Step 3: Fix RecycleBinPath and retry manual pack scan.
-	// S01E02 imports AND absent S01E01's pending replaced cleanup replays and retires the journal.
-	res2, err2 := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	// Step 3: Retry the manual pack scan. The unfinished removal of
+	// S01E01's old file finishes and S01E02 imports.
+	res2, err2 := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:       env.series,
 		Episodes:     env.episodes,
 		SourcePath:   packDir,
@@ -3937,8 +3047,11 @@ func TestManualEpisodePackRetryReplaysAbsentMemberCleanup(t *testing.T) {
 	if err2 != nil {
 		t.Fatalf("manual pack retry failed: %v", err2)
 	}
-	if _, serr := os.Lstat(oldEp1Dest); !os.IsNotExist(serr) {
-		t.Fatalf("expected absent S01E01 old 720p file recycled on manual pack retry, err=%v", serr)
+	if sourceKept(t, oldEp1Dest) {
+		t.Fatal("expected S01E01 old 720p file removed on manual pack retry")
+	}
+	if _, serr := os.Lstat(ep1Src); !os.IsNotExist(serr) {
+		t.Fatalf("expected S01E01 moved out of packDir, err=%v", serr)
 	}
 	if _, serr := os.Lstat(ep2Src); !os.IsNotExist(serr) {
 		t.Fatalf("expected S01E02 moved on manual pack retry, err=%v", serr)
@@ -3950,486 +3063,8 @@ func TestManualEpisodePackRetryReplaysAbsentMemberCleanup(t *testing.T) {
 	if len(efRows) != 2 {
 		t.Fatalf("expected 2 committed episode_files (S01E01 + S01E02), got %d (res2=%+v)", len(efRows), res2)
 	}
-	key := "importer:pending_cleanup:series:" + itoa(int(env.series.ID))
-	if _, qerr := env.store.ReadQueries().GetSetting(ctx, key); !errors.Is(qerr, sql.ErrNoRows) {
-		t.Fatalf("expected series pending cleanup journal %q retired, got err=%v", key, qerr)
-	}
-}
-
-func TestEpisodeImportDoesNotCommitWhenReplacedInspectionFails(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-	env := setupTVTestEnv(t)
-	oldTime := env.now.Add(-1 * time.Minute)
-
-	// Step 1: Import 720p S01E01.
-	srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.720p.WEB-DL.x264-EPINSPOLD.mkv")
-	generateTestVideo(t, srcOld, 2, oldTime)
-	imp := newTVTestImporter(env)
-	resOld, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: srcOld,
-		DownloadID: "tv-insp-old",
-		SceneName:  "Severance.S01E01.720p.WEB-DL.x264-EPINSPOLD",
-		Naming:     testTVNamingConfig(),
-	})
-	if err != nil {
-		t.Fatalf("initial import: %v", err)
-	}
-	oldDest := resOld.ImportedFiles[0].DestinationPath
-	oldRowID := resOld.ImportedFiles[0].EpisodeFile.ID
-
-	// Step 2: Make old episode file unreadable so captureFileIdentity fails before commit.
-	if err := os.Chmod(oldDest, 0o000); err != nil {
-		t.Fatalf("chmod 0000 old episode: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(oldDest, 0o644) })
-	if f, err := os.Open(oldDest); err == nil {
-		_ = f.Close()
-		t.Skip("chmod 0000 does not prevent opening the fixture on this host")
-	} else if !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("verify unreadable old episode: %v", err)
-	}
-
-	srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-EPINSPNEW.mkv")
-	generateTestVideo(t, srcNew, 3, oldTime)
-	_, errUpgrade := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: srcNew,
-		DownloadID: "tv-insp-new",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPINSPNEW",
-		Naming:     testTVNamingConfig(),
-	})
-	if errUpgrade == nil || !errors.Is(errUpgrade, os.ErrPermission) {
-		t.Fatalf("expected permission error inspecting replaced episode file, got: %v", errUpgrade)
-	}
-
-	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(efRows) != 1 || efRows[0].ID != oldRowID {
-		t.Fatalf("expected old episode_file row %d preserved before retry, got %+v", oldRowID, efRows)
-	}
-
-	// Step 3: Restore permissions and retry -> succeeds and disposes old 720p file.
-	if err := os.Chmod(oldDest, 0o644); err != nil {
-		t.Fatalf("restore chmod: %v", err)
-	}
-	resRetry, errRetry := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: srcNew,
-		DownloadID: "tv-insp-new",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-EPINSPNEW",
-		Naming:     testTVNamingConfig(),
-	})
-	if errRetry != nil {
-		t.Fatalf("retry episode upgrade after chmod restore failed: %v", errRetry)
-	}
-	if _, serr := os.Lstat(oldDest); !os.IsNotExist(serr) {
-		t.Fatalf("expected old 720p episode file disposed after retry, err=%v", serr)
-	}
-	if len(resRetry.ImportedFiles) != 1 {
-		t.Fatalf("expected 1 imported episode file on retry, got %+v", resRetry.ImportedFiles)
-	}
-}
-
-func TestEpisodeImportRecoversInterruptedSubtitleReplacement(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-
-	t.Run("recovers missing subtitle from telecine backup on rescan", func(t *testing.T) {
-		env := setupTVTestEnv(t)
-		oldTime := env.now.Add(-1 * time.Minute)
-		dl1 := filepath.Join(env.downloadDir, "tv-sub-rec-1")
-		src1 := filepath.Join(dl1, "Severance.S01E01.1080p.WEB-DL.x264-SUBREC.mkv")
-		sub1 := filepath.Join(dl1, "Severance.S01E01.1080p.WEB-DL.x264-SUBREC.en.srt")
-		generateTestVideo(t, src1, 2, oldTime)
-		origSub := []byte("1\n00:00:01,000 --> 00:00:02,000\nOriginal sub\n")
-		if err := os.WriteFile(sub1, origSub, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(sub1, oldTime, oldTime); err != nil {
-			t.Fatal(err)
-		}
-
-		imp := newTVTestImporter(env)
-		res1, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: dl1,
-			DownloadID: "tv-sub-rec-1",
-			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-SUBREC",
-			Naming:     testTVNamingConfig(),
-		})
-		if err != nil {
-			t.Fatalf("initial import: %v", err)
-		}
-		destPath := res1.ImportedFiles[0].DestinationPath
-		subDest := strings.TrimSuffix(destPath, filepath.Ext(destPath)) + ".en.srt"
-		subBak := subDest + importer.BackupFileSuffix
-
-		// Simulate crash right after backing up subDest (before promoting replacement).
-		if err := os.Rename(subDest, subBak); err != nil {
-			t.Fatalf("simulate interrupted subtitle backup: %v", err)
-		}
-
-		if _, err := imp.RescanSeries(ctx, env.series); err != nil {
-			t.Fatalf("RescanSeries: %v", err)
-		}
-		got, rerr := os.ReadFile(subDest)
-		if rerr != nil || !bytes.Equal(got, origSub) {
-			t.Fatalf("expected RescanSeries to restore subtitle from backup, got=%q err=%v", string(got), rerr)
-		}
-		if _, serr := os.Lstat(subBak); !os.IsNotExist(serr) {
-			t.Fatalf("expected backup removed after restore, err=%v", serr)
-		}
-	})
-
-	t.Run("reconciles leftover subtitle backup during next subtitle replacement", func(t *testing.T) {
-		env := setupTVTestEnv(t)
-		oldTime := env.now.Add(-1 * time.Minute)
-		dl1 := filepath.Join(env.downloadDir, "tv-sub-rec-2a")
-		src1 := filepath.Join(dl1, "Severance.S01E01.1080p.WEB-DL.x264-SUBREC2.mkv")
-		sub1 := filepath.Join(dl1, "Severance.S01E01.1080p.WEB-DL.x264-SUBREC2.en.srt")
-		generateTestVideo(t, src1, 2, oldTime)
-		if err := os.WriteFile(sub1, []byte("v1-sub"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(sub1, oldTime, oldTime); err != nil {
-			t.Fatal(err)
-		}
-
-		imp := newTVTestImporter(env)
-		res1, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: dl1,
-			DownloadID: "tv-sub-rec-2a",
-			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-SUBREC2",
-			Naming:     testTVNamingConfig(),
-		})
-		if err != nil {
-			t.Fatalf("initial import: %v", err)
-		}
-		destPath := res1.ImportedFiles[0].DestinationPath
-		subDest := strings.TrimSuffix(destPath, filepath.Ext(destPath)) + ".en.srt"
-		leftoverBak := subDest + importer.BackupFileSuffix
-		if err := os.WriteFile(leftoverBak, []byte("stale-backup"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-
-		dl2 := filepath.Join(env.downloadDir, "tv-sub-rec-2b")
-		src2 := filepath.Join(dl2, "Severance.S01E01.1080p.WEB-DL.x264-SUBREC2B.mkv")
-		sub2 := filepath.Join(dl2, "Severance.S01E01.1080p.WEB-DL.x264-SUBREC2B.en.srt")
-		generateTestVideo(t, src2, 3, oldTime)
-		newSub := []byte("v2-sub-updated")
-		if err := os.WriteFile(sub2, newSub, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(sub2, oldTime, oldTime); err != nil {
-			t.Fatal(err)
-		}
-
-		if _, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-			Series:     env.series,
-			Episodes:   env.episodes,
-			SourcePath: dl2,
-			DownloadID: "tv-sub-rec-2b",
-			SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-SUBREC2B",
-			Naming:     testTVNamingConfig(),
-		}); err != nil {
-			t.Fatalf("upgrade with leftover subtitle backup failed: %v", err)
-		}
-		got, rerr := os.ReadFile(subDest)
-		if rerr != nil || !bytes.Equal(got, newSub) {
-			t.Fatalf("expected updated subtitle %q, got %q err=%v", string(newSub), string(got), rerr)
-		}
-		if _, serr := os.Lstat(leftoverBak); !os.IsNotExist(serr) {
-			t.Fatalf("expected leftover subtitle backup disposed, err=%v", serr)
-		}
-	})
-}
-
-func TestEpisodeImportJournalsFailedSubtitleBackupRemovalWithoutRecycleBin(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-	env := setupTVTestEnv(t)
-	oldTime := env.now.Add(-1 * time.Minute)
-
-	// Step 1: Initial import with subtitle.
-	dl1 := filepath.Join(env.downloadDir, "tv-sub-jnl-1")
-	src1 := filepath.Join(dl1, "Severance.S01E01.1080p.WEB-DL.x264-SUBJNL1.mkv")
-	sub1 := filepath.Join(dl1, "Severance.S01E01.1080p.WEB-DL.x264-SUBJNL1.en.srt")
-	generateTestVideo(t, src1, 2, oldTime)
-	if err := os.WriteFile(sub1, []byte("sub-v1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(sub1, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
-
-	impNoRecycle := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.RecycleBinPath = ""
-	})
-	res1, err := impNoRecycle.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: dl1,
-		DownloadID: "tv-sub-jnl-1",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-SUBJNL1",
-		Naming:     testTVNamingConfig(),
-	})
-	if err != nil {
-		t.Fatalf("initial import: %v", err)
-	}
-	destPath := res1.ImportedFiles[0].DestinationPath
-	subDest := strings.TrimSuffix(destPath, filepath.Ext(destPath)) + ".en.srt"
-
-	// Step 2: Same-path upgrade with updated subtitle, RecycleBinPath == "", and Remove failing on the subtitle backup.
-	dl2 := filepath.Join(env.downloadDir, "tv-sub-jnl-2")
-	src2 := filepath.Join(dl2, "Severance.S01E01.1080p.WEB-DL.x264-SUBJNL2.mkv")
-	sub2 := filepath.Join(dl2, "Severance.S01E01.1080p.WEB-DL.x264-SUBJNL2.en.srt")
-	generateTestVideo(t, src2, 3, oldTime)
-	if err := os.WriteFile(sub2, []byte("sub-v2"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(sub2, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
-
-	var failedBakPath string
-	impFailRemove := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.RecycleBinPath = ""
-		cfg.TransferHooks = importer.TransferHooks{
-			Remove: func(name string) error {
-				if strings.Contains(filepath.Base(name), ".en.srt") && strings.HasSuffix(name, importer.BackupFileSuffix) {
-					failedBakPath = name
-					return &os.PathError{Op: "remove", Path: name, Err: os.ErrPermission}
-				}
-				return os.Remove(name)
-			},
-		}
-	})
-
-	_, err2 := impFailRemove.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: dl2,
-		DownloadID: "tv-sub-jnl-2",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-SUBJNL2",
-		Naming:     testTVNamingConfig(),
-	})
-	if err2 == nil || !errors.Is(err2, os.ErrPermission) {
-		t.Fatalf("expected permission error removing subtitle backup, got: %v", err2)
-	}
-	if failedBakPath == "" {
-		t.Fatalf("expected subtitle backup removal hook to trigger")
-	}
-	if _, serr := os.Lstat(failedBakPath); serr != nil {
-		t.Fatalf("expected failed subtitle backup %q still on disk before retry: %v", failedBakPath, serr)
-	}
-
-	// Journal MUST record the failed subtitle backup cleanup even when RecycleBinPath is empty.
-	key := "importer:pending_cleanup:series:" + itoa(int(env.series.ID))
-	rowBefore, qerr := env.store.ReadQueries().GetSetting(ctx, key)
-	if qerr != nil || !strings.Contains(rowBefore.ValueJson, filepath.Base(failedBakPath)) {
-		t.Fatalf("expected failed subtitle backup journaled in %q, got row=%+v err=%v", key, rowBefore, qerr)
-	}
-
-	// Step 3: Retry without the failing remove hook -> removes backup and retires journal.
-	res3, err3 := impNoRecycle.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: dl2,
-		DownloadID: "tv-sub-jnl-2",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-SUBJNL2",
-		Naming:     testTVNamingConfig(),
-	})
-	if err3 != nil {
-		t.Fatalf("retry after subtitle backup removal failure failed: %v", err3)
-	}
-	if !res3.AlreadyImported {
-		t.Fatalf("expected AlreadyImported=true on retry")
-	}
-	if _, serr := os.Lstat(failedBakPath); !os.IsNotExist(serr) {
-		t.Fatalf("expected subtitle backup %q removed on retry, err=%v", failedBakPath, serr)
-	}
-	if got, rerr := os.ReadFile(subDest); rerr != nil || string(got) != "sub-v2" {
-		t.Fatalf("expected promoted subtitle v2 preserved, got=%q err=%v", string(got), rerr)
-	}
-	if _, qerr := env.store.ReadQueries().GetSetting(ctx, key); !errors.Is(qerr, sql.ErrNoRows) {
-		t.Fatalf("expected pending cleanup journal %q retired after retry, got err=%v", key, qerr)
-	}
-}
-
-func TestEpisodePendingVideoAndSidecarBackupsPreservedWhenPromotedDestMutated(t *testing.T) {
-	requireFFmpeg(t)
-	ctx := context.Background()
-	env := setupTVTestEnv(t)
-	oldTime := env.now.Add(-1 * time.Minute)
-
-	// Step 1: Initial episode + subtitle import.
-	dl1 := filepath.Join(env.downloadDir, "tv-bak-mut-1")
-	src1 := filepath.Join(dl1, "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT1.mkv")
-	sub1 := filepath.Join(dl1, "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT1.en.srt")
-	generateTestVideo(t, src1, 2, oldTime)
-	if err := os.WriteFile(sub1, []byte("sub-v1-orig"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(sub1, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
-
-	impNoRecycle := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.RecycleBinPath = ""
-	})
-	res1, err := impNoRecycle.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: dl1,
-		DownloadID: "tv-bak-mut-1",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT1",
-		Naming:     testTVNamingConfig(),
-	})
-	if err != nil {
-		t.Fatalf("initial import: %v", err)
-	}
-	destPath := res1.ImportedFiles[0].DestinationPath
-	subDest := strings.TrimSuffix(destPath, filepath.Ext(destPath)) + ".en.srt"
-	origVideoBytes, err := os.ReadFile(destPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Step 2: Same-path episode + subtitle upgrade where removing BOTH backups fails,
-	// journaling pendingCleanupKindReplaced actions with KeepIdentity for both.
-	dl2 := filepath.Join(env.downloadDir, "tv-bak-mut-2")
-	src2 := filepath.Join(dl2, "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT2.mkv")
-	sub2 := filepath.Join(dl2, "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT2.en.srt")
-	generateTestVideo(t, src2, 3, oldTime)
-	if err := os.WriteFile(sub2, []byte("sub-v2-promoted"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(sub2, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
-
-	var videoBakPath, subBakPath string
-	impFailRemove := newTVTestImporter(env, func(cfg *importer.Config) {
-		cfg.RecycleBinPath = ""
-		cfg.TransferHooks = importer.TransferHooks{
-			Remove: func(name string) error {
-				if strings.HasSuffix(name, importer.BackupFileSuffix) {
-					if strings.Contains(filepath.Base(name), ".en.srt") {
-						subBakPath = name
-					} else {
-						videoBakPath = name
-					}
-					return &os.PathError{Op: "remove", Path: name, Err: os.ErrPermission}
-				}
-				return os.Remove(name)
-			},
-		}
-	})
-	_, err2 := impFailRemove.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: dl2,
-		DownloadID: "tv-bak-mut-2",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT2",
-		Mode:       importer.TransferModeCopy,
-		Naming:     testTVNamingConfig(),
-	})
-	if err2 == nil || !errors.Is(err2, os.ErrPermission) {
-		t.Fatalf("expected permission error removing backups, got: %v", err2)
-	}
-	if videoBakPath == "" || subBakPath == "" {
-		t.Fatalf("expected both video and subtitle backup paths recorded, got video=%q sub=%q", videoBakPath, subBakPath)
-	}
-
-	// Step 3: Mutate BOTH the promoted video and promoted subtitle so neither matches KeepIdentity.
-	mutatedVideo := filepath.Join(t.TempDir(), "mutated-ep.mkv")
-	generateTestVideo(t, mutatedVideo, 4, env.now)
-	mutatedVideoBytes, err := os.ReadFile(mutatedVideo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(destPath, mutatedVideoBytes, 0o644); err != nil {
-		t.Fatalf("mutate promoted episode video: %v", err)
-	}
-	if err := os.WriteFile(subDest, []byte("sub-mutated-tampered"), 0o644); err != nil {
-		t.Fatalf("mutate promoted episode subtitle: %v", err)
-	}
-
-	// Step 4: RescanSeries must NOT blindly dispose either pending-tracked backup.
-	if _, err := impNoRecycle.RescanSeries(ctx, env.series); err != nil {
-		t.Fatalf("RescanSeries with mutated dests and pending backups failed: %v", err)
-	}
-	if gotVidBak, rerr := os.ReadFile(videoBakPath); rerr != nil || !bytes.Equal(gotVidBak, origVideoBytes) {
-		t.Fatalf("RescanSeries deleted or altered video backup %q: err=%v len=%d want=%d", videoBakPath, rerr, len(gotVidBak), len(origVideoBytes))
-	}
-	if gotSubBak, rerr := os.ReadFile(subBakPath); rerr != nil || string(gotSubBak) != "sub-v1-orig" {
-		t.Fatalf("RescanSeries deleted or altered subtitle backup %q: err=%v got=%q", subBakPath, rerr, string(gotSubBak))
-	}
-
-	// Step 5: Retry ImportEpisodeDownload must fail KeepIdentity verification and preserve both backups.
-	_, errRetry := impNoRecycle.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: dl2,
-		DownloadID: "tv-bak-mut-2",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT2",
-		Naming:     testTVNamingConfig(),
-	})
-	if errRetry == nil {
-		t.Fatalf("expected retry to refuse disposing backups when promoted video/subtitle were mutated")
-	}
-	if gotVidBak, rerr := os.ReadFile(videoBakPath); rerr != nil || !bytes.Equal(gotVidBak, origVideoBytes) {
-		t.Fatalf("retry deleted or altered video backup %q: err=%v len=%d want=%d", videoBakPath, rerr, len(gotVidBak), len(origVideoBytes))
-	}
-	if gotSubBak, rerr := os.ReadFile(subBakPath); rerr != nil || string(gotSubBak) != "sub-v1-orig" {
-		t.Fatalf("retry deleted or altered subtitle backup %q: err=%v got=%q", subBakPath, rerr, string(gotSubBak))
-	}
-
-	// Step 6: Also remove the promoted subtitle completely; RescanSeries and retry must preserve subBakPath.
-	if err := os.Remove(subDest); err != nil {
-		t.Fatalf("remove promoted subtitle: %v", err)
-	}
-	if _, err := impNoRecycle.RescanSeries(ctx, env.series); err != nil {
-		t.Fatalf("RescanSeries with missing promoted subtitle failed: %v", err)
-	}
-	if gotSubBak, rerr := os.ReadFile(subBakPath); rerr != nil || string(gotSubBak) != "sub-v1-orig" {
-		t.Fatalf("RescanSeries deleted or renamed subtitle backup %q when dest missing: err=%v got=%q", subBakPath, rerr, string(gotSubBak))
-	}
-	if _, serr := os.Lstat(subDest); !os.IsNotExist(serr) {
-		t.Fatalf("RescanSeries unexpectedly overwrote missing subtitle dest %q, err=%v", subDest, serr)
-	}
-
-	_, errRetry = impNoRecycle.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
-		Series:     env.series,
-		Episodes:   env.episodes,
-		SourcePath: dl2,
-		DownloadID: "tv-bak-mut-2",
-		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-BAKMUT2",
-		Naming:     testTVNamingConfig(),
-	})
-	// The promoted video was replaced in step 3, so the subtitle action can no
-	// longer prove its video and must stop before inspecting the subtitle.
-	if !errors.Is(errRetry, importer.ErrUnboundEpisodeSidecar) || !strings.Contains(errRetry.Error(), destPath) {
-		t.Fatalf("expected retry to refuse subtitle cleanup for replaced video %q; got %v", destPath, errRetry)
-	}
-	if got, err := os.ReadFile(subBakPath); err != nil || string(got) != "sub-v1-orig" {
-		t.Fatalf("retry did not preserve subtitle backup: data=%q err=%v", got, err)
-	}
-
-	key := "importer:pending_cleanup:series:" + itoa(int(env.series.ID))
-	rowAfter, qerr := env.store.ReadQueries().GetSetting(ctx, key)
-	if qerr != nil || strings.TrimSpace(rowAfter.ValueJson) == "" || strings.TrimSpace(rowAfter.ValueJson) == "[]" {
-		t.Fatalf("expected pending cleanup journal %q preserved, got row=%+v err=%v", key, rowAfter, qerr)
+	if pending, err := importer.SeriesCleanupPending(ctx, env.store, env.series.ID); err != nil || pending {
+		t.Fatalf("cleanup still pending after the retry: %v %v", pending, err)
 	}
 }
 
@@ -4565,7 +3200,7 @@ func TestImportSceneShiftedPackRetryAfterSourceMovedReturnsAlreadyImported(t *te
 	cfg.Clock = func() time.Time { return env.now }
 	imp := importer.New(env.store, stubTVProber{}, nil, cfg)
 
-	firstRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	firstRes, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:       ser,
 		Episodes:     allEps,
 		SourcePath:   packDir,
@@ -4594,7 +3229,7 @@ func TestImportSceneShiftedPackRetryAfterSourceMovedReturnsAlreadyImported(t *te
 		t.Fatalf("RemoveAll packDir: %v", err)
 	}
 
-	retryRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	retryRes, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:       ser,
 		Episodes:     allEps,
 		SourcePath:   packDir,
@@ -4633,7 +3268,7 @@ func TestImportSceneShiftedPackRetryAfterSourceMovedReturnsAlreadyImported(t *te
 			t.Fatalf("chtimes %s: %v", name, err)
 		}
 	}
-	copyFirstRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	copyFirstRes, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:       ser,
 		Episodes:     allEps,
 		SourcePath:   copyPackDir,
@@ -4653,7 +3288,7 @@ func TestImportSceneShiftedPackRetryAfterSourceMovedReturnsAlreadyImported(t *te
 	if err := os.RemoveAll(copyPackDir); err != nil {
 		t.Fatalf("RemoveAll copyPackDir: %v", err)
 	}
-	copyRetryRes, err := imp.ImportEpisodeDownload(ctx, importer.ImportEpisodeRequest{
+	copyRetryRes, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:       ser,
 		Episodes:     allEps,
 		SourcePath:   copyPackDir,
@@ -4840,5 +3475,361 @@ func TestRescanSeriesPrefersCanonicalOverCollidingSceneEpisode(t *testing.T) {
 	}
 	if filepath.ToSlash(fallbackEF.RelativePath) != filepath.ToSlash(wantFallbackRel) {
 		t.Fatalf("fallback episode file relative path = %q, want %q", fallbackEF.RelativePath, wantFallbackRel)
+	}
+}
+
+func TestEpisodeMoveRejectsACopyThatDiffersFromItsSource(t *testing.T) {
+	env := setupTVTestEnv(t)
+	name := "Severance.S01E01.1080p.WEB-DL.x264-COPY.mkv"
+	source := filepath.Join(env.downloadDir, name)
+	if err := os.WriteFile(source, []byte("source video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := env.now.Add(-time.Hour)
+	if err := os.Chtimes(source, old, old); err != nil {
+		t.Fatal(err)
+	}
+	cfg := importer.DefaultConfig()
+	cfg.AllowedDownloadDirs = []string{env.downloadDir}
+	cfg.Clock = func() time.Time { return env.now }
+	cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), func(op, from, _ string) error {
+		if info, err := os.Lstat(from); err == nil && info.Mode().IsRegular() && op == "rename" && strings.HasSuffix(from, fsjournal.TempFileSuffix) {
+			// The copy is corrupted before it is published; a directory
+			// published the same way is left alone.
+			return os.WriteFile(from, []byte("copied video"), 0o644)
+		}
+		return nil
+	})
+	prober := funcProber(func(context.Context, string) (*domain.MediaInfo, error) {
+		return &domain.MediaInfo{RuntimeSeconds: 3600}, nil
+	})
+	_, err := importer.New(env.store, prober, nil, cfg).ImportEpisodeDownload(t.Context(), importer.ImportEpisodeRequest{
+		Series: env.series, Episodes: env.episodes, SourcePath: source, Naming: testTVNamingConfig(),
+		Mode: importer.TransferModeMove, CanMoveFiles: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "changed since verification") {
+		t.Fatalf("import should report a mismatched copy, got %v", err)
+	}
+	if got, err := os.ReadFile(source); err != nil || string(got) != "source video" {
+		t.Fatalf("source was not preserved: %q, %v", got, err)
+	}
+	if rows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(t.Context(), env.series.ID); err != nil || len(rows) != 0 {
+		t.Fatalf("mismatched copy must not be committed: rows=%+v, err=%v", rows, err)
+	}
+}
+
+func TestEpisodeImportMoveReportsSourceCleanupFailureAfterCommit(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	srcFile := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-ROEP.mkv")
+	generateTestVideo(t, srcFile, 2, oldTime)
+	resolvedSrcFile := mustEvalPath(t, srcFile)
+	unlinkErr := errors.New("injected episode source unlink failure")
+
+	impEXDEV := newTVTestImporter(env, func(cfg *importer.Config) {
+		cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), func(op, from, _ string) error {
+			if op == "remove" && filepath.Base(from) == filepath.Base(srcFile) {
+				return unlinkErr
+			}
+			return nil
+		})
+	})
+
+	req := importer.ImportEpisodeRequest{
+		Series:       env.series,
+		Episodes:     env.episodes,
+		SourcePath:   srcFile,
+		DownloadID:   "tv-move-ro",
+		SceneName:    "Severance.S01E01.1080p.WEB-DL.x264-ROEP",
+		Mode:         importer.TransferModeMove,
+		CanMoveFiles: true,
+		Naming:       testTVNamingConfig(),
+	}
+	res, err := importEpisode(t, env.store, impEXDEV, ctx, req)
+	if !errors.Is(err, unlinkErr) {
+		t.Fatalf("expected injected source cleanup error, got %v", err)
+	}
+	if res == nil || len(res.ImportedFiles) != 1 || res.ImportedFiles[0].EpisodeFile.ID == 0 {
+		t.Fatalf("expected committed episode file in result despite cleanup error, got %+v", res)
+	}
+	if res.ImportedFiles[0].TransferUsed != importer.TransferModeCopy {
+		t.Fatalf("cross-device move reported transfer %q, want copy", res.ImportedFiles[0].TransferUsed)
+	}
+	if _, serr := os.Stat(res.ImportedFiles[0].DestinationPath); serr != nil {
+		t.Fatalf("expected committed destination preserved: %v", serr)
+	}
+	if pending, err := importer.SeriesCleanupPending(ctx, env.store, env.series.ID); err != nil || !pending {
+		t.Fatalf("source removal not left pending: %v %v", pending, err)
+	}
+
+	// The retry finishes the removal and reports the committed file.
+	retry, err := importEpisode(t, env.store, newTVTestImporter(env), ctx, req)
+	if err != nil || retry == nil || !retry.AlreadyImported || len(retry.ImportedFiles) != 1 || retry.ImportedFiles[0].EpisodeFile.ID != res.ImportedFiles[0].EpisodeFile.ID {
+		t.Fatalf("retry should return the committed file: %+v, %v", retry, err)
+	}
+	if _, err := os.Lstat(resolvedSrcFile); !os.IsNotExist(err) {
+		t.Fatalf("retry did not finish removing the moved source: %v", err)
+	}
+	if pending, err := importer.SeriesCleanupPending(ctx, env.store, env.series.ID); err != nil || pending {
+		t.Fatalf("source removal still pending after retry: %v %v", pending, err)
+	}
+}
+
+// sourceKept reports whether a download file is still at path or parked in
+// the journal's hold beside it, where a removal that failed leaves it.
+func sourceKept(t *testing.T, path string) bool {
+	t.Helper()
+	if _, err := os.Lstat(path); err == nil {
+		return true
+	}
+	held, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".telecine-*", filepath.Base(path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(held) == 1
+}
+
+func TestEpisodeUpgradeRemovesSubtitlesOnlyOfAReplacedFileWithAnotherName(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		next     string
+		keepSubs bool
+	}{
+		{"another name", "Severance.S01E01.1080p.WEB-DL.x264-STEMB.mkv", false},
+		{"same name, another container", "Severance.S01E01.720p.WEB-DL.x264-STEMA.mp4", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := setupTVTestEnv(t)
+			oldTime := env.now.Add(-1 * time.Minute)
+			// Without a recycle bin the replaced file's subtitles are deleted
+			// with it; a bin keeps them.
+			imp := newTVTestImporter(env, func(cfg *importer.Config) { cfg.RecycleBinPath = "" })
+			srcA := filepath.Join(env.downloadDir, "A", "Severance.S01E01.720p.WEB-DL.x264-STEMA.mkv")
+			generateTestVideo(t, srcA, 3, oldTime)
+			resA, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
+				Series:     env.series,
+				Episodes:   env.episodes,
+				SourcePath: filepath.Dir(srcA),
+				DownloadID: "dl-stem-a",
+				SceneName:  "Severance.S01E01.720p.WEB-DL.x264-STEMA",
+				Naming:     testTVNamingConfig(),
+			})
+			if err != nil {
+				t.Fatalf("import A: %v", err)
+			}
+			oldDest := resA.ImportedFiles[0].DestinationPath
+			sub := strings.TrimSuffix(oldDest, filepath.Ext(oldDest)) + ".en.srt"
+			if err := os.WriteFile(sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nhello\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			srcB := filepath.Join(env.downloadDir, "B", tc.next)
+			generateTestVideo(t, srcB, 4, oldTime)
+			resB, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
+				Series:     env.series,
+				Episodes:   env.episodes,
+				SourcePath: filepath.Dir(srcB),
+				DownloadID: "dl-stem-b",
+				SceneName:  strings.TrimSuffix(tc.next, filepath.Ext(tc.next)),
+				Naming:     testTVNamingConfig(),
+			})
+			if err != nil {
+				t.Fatalf("upgrade: %v", err)
+			}
+			newDest := resB.ImportedFiles[0].DestinationPath
+			if _, err := os.Lstat(oldDest); !os.IsNotExist(err) {
+				t.Fatalf("replaced file kept: %v", err)
+			}
+			if len(resB.ImportedFiles[0].ReplacedFiles) != 1 || resB.ImportedFiles[0].ReplacedFiles[0].ID != resA.ImportedFiles[0].EpisodeFile.ID {
+				t.Fatalf("replaced files = %+v, want the first import's file", resB.ImportedFiles[0].ReplacedFiles)
+			}
+			sameStem := strings.TrimSuffix(newDest, filepath.Ext(newDest)) == strings.TrimSuffix(oldDest, filepath.Ext(oldDest))
+			if sameStem != tc.keepSubs {
+				t.Fatalf("test setup: new file %q, old %q", newDest, oldDest)
+			}
+			if _, err := os.Lstat(sub); (err == nil) != tc.keepSubs {
+				t.Fatalf("subtitle %q exists=%v, want %v; kept %+v", sub, err == nil, tc.keepSubs, resB.Kept)
+			}
+		})
+	}
+}
+
+func TestEpisodeImportAndRescanLeaveAPreJournalBackupToTheUser(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	imp := newTVTestImporter(env)
+	srcOld := filepath.Join(env.downloadDir, "Severance.S01E01.720p.WEB-DL.x264-BAKOLD.mkv")
+	generateTestVideo(t, srcOld, 2, oldTime)
+	first, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
+		Series: env.series, Episodes: env.episodes, SourcePath: srcOld, DownloadID: "tv-bak-old",
+		SceneName: "Severance.S01E01.720p.WEB-DL.x264-BAKOLD", Naming: testTVNamingConfig(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An old importer stopped after parking the file in its row-tagged backup.
+	dest := first.ImportedFiles[0].DestinationPath
+	backup := dest + ".id" + strconv.FormatInt(first.ImportedFiles[0].EpisodeFile.ID, 10) + importer.BackupFileSuffix
+	if err := os.Rename(dest, backup); err != nil {
+		t.Fatal(err)
+	}
+
+	srcNew := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-BAKNEW.mkv")
+	generateTestVideo(t, srcNew, 3, oldTime)
+	if _, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
+		Series: env.series, Episodes: env.episodes, SourcePath: srcNew, DownloadID: "tv-bak-new",
+		SceneName: "Severance.S01E01.1080p.WEB-DL.x264-BAKNEW", Naming: testTVNamingConfig(),
+	}); !errors.Is(err, importer.ErrLegacyCleanupPending) {
+		t.Fatalf("import = %v, want ErrLegacyCleanupPending", err)
+	}
+	res, err := imp.RescanSeries(ctx, env.series)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Removed != 0 || len(res.Kept) != 1 || res.Kept[0].Path != backup {
+		t.Fatalf("rescan = %+v, want the row left alone and its backup reported", res)
+	}
+	rows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil || len(rows) != 1 || rows[0].ID != first.ImportedFiles[0].EpisodeFile.ID {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	if _, err := os.Stat(backup); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+}
+
+func TestATVImportWaitsForLegacyCleanupStartupCouldNotConvert(t *testing.T) {
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	if _, err := env.store.WriterDB().Exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, '{not json', '')`,
+		"importer:pending_cleanup:series:"+strconv.FormatInt(env.series.ID, 10)); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv")
+	if err := os.WriteFile(src, []byte("episode"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imp := newTVTestImporter(env)
+	if _, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
+		Series: env.series, Episodes: env.episodes, SourcePath: src, DownloadID: "dl-1",
+		Mode: importer.TransferModeMove, CanMoveFiles: true, Naming: testTVNamingConfig(),
+	}); !errors.Is(err, importer.ErrLegacyCleanupPending) {
+		t.Fatalf("import = %v, want ErrLegacyCleanupPending", err)
+	}
+	if _, err := os.Lstat(src); err != nil {
+		t.Fatalf("source: %v", err)
+	}
+	if _, err := imp.RescanSeries(ctx, env.series); !errors.Is(err, importer.ErrLegacyCleanupPending) {
+		t.Fatalf("rescan = %v, want ErrLegacyCleanupPending", err)
+	}
+}
+
+func TestEpisodeSubtitlesCommitOrRollBackWithTheirVideo(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+
+	dl := filepath.Join(env.downloadDir, "tv-atomic-sub")
+	src := filepath.Join(dl, "Severance.S01E01.1080p.WEB-DL.x264-ATOMIC.mkv")
+	sub := filepath.Join(dl, "Severance.S01E01.1080p.WEB-DL.x264-ATOMIC.en.srt")
+	generateTestVideo(t, src, 2, oldTime)
+	const subtitleText = "1\n00:00:01,000 --> 00:00:02,000\nhello\n"
+	if err := os.WriteFile(sub, []byte(subtitleText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sub, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.WriterDB().ExecContext(ctx, `
+		CREATE TRIGGER fail_atomic BEFORE INSERT ON history
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated commit failure');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	req := importer.ImportEpisodeRequest{
+		Series:       env.series,
+		Episodes:     env.episodes,
+		SourcePath:   dl,
+		DownloadID:   "tv-atomic-sub",
+		SceneName:    "Severance.S01E01.1080p.WEB-DL.x264-ATOMIC",
+		Mode:         importer.TransferModeMove,
+		CanMoveFiles: true,
+		Naming:       testTVNamingConfig(),
+	}
+	imp := newTVTestImporter(env)
+	if _, err := importEpisode(t, env.store, imp, ctx, req); err == nil || !strings.Contains(err.Error(), "simulated commit failure") {
+		t.Fatalf("expected the commit to fail, got %v", err)
+	}
+	season := filepath.Join(mustEvalPath(t, env.series.Path), "Season 01")
+	if left, err := filepath.Glob(filepath.Join(season, "*S01E01*")); err != nil || len(left) != 0 {
+		t.Fatalf("a failed commit left files in the library: %v %v", left, err)
+	}
+	for _, p := range []string{src, sub} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Fatalf("a failed commit touched source %q: %v", p, err)
+		}
+	}
+
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_atomic;`); err != nil {
+		t.Fatal(err)
+	}
+	res, err := importEpisode(t, env.store, imp, ctx, req)
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("retry = %+v, %v; want the video and its subtitle", res, err)
+	}
+	if got, err := os.ReadFile(res.ImportedFiles[0].ExtraFiles[0]); err != nil || string(got) != subtitleText {
+		t.Fatalf("installed subtitle = %q, %v", got, err)
+	}
+	for _, p := range []string{src, sub} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("moved source %q kept: %v", p, err)
+		}
+	}
+	if pending, err := importer.SeriesCleanupPending(ctx, env.store, env.series.ID); err != nil || pending {
+		t.Fatalf("cleanup pending after the import: %v %v", pending, err)
+	}
+}
+
+func TestEpisodeImportInstallsSubtitlesIntoANewSeriesFolder(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	oldTime := env.now.Add(-1 * time.Minute)
+	if err := os.RemoveAll(env.series.Path); err != nil {
+		t.Fatal(err)
+	}
+	dl := filepath.Join(env.downloadDir, "tv-new-folder")
+	src := filepath.Join(dl, "Severance.S01E01.1080p.WEB-DL.x264-NEWDIR.mkv")
+	sub := filepath.Join(dl, "Severance.S01E01.1080p.WEB-DL.x264-NEWDIR.en.srt")
+	generateTestVideo(t, src, 2, oldTime)
+	if err := os.WriteFile(sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nhello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sub, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	res, err := importEpisode(t, env.store, newTVTestImporter(env), ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: dl,
+		DownloadID: "tv-new-folder",
+		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-NEWDIR",
+		Naming:     testTVNamingConfig(),
+	})
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("import = %+v, %v; want the video and its subtitle", res, err)
+	}
+	if _, err := os.Stat(res.ImportedFiles[0].ExtraFiles[0]); err != nil {
+		t.Fatalf("subtitle not installed: %v", err)
 	}
 }

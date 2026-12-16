@@ -207,7 +207,7 @@ func TestReadSQLiteDBLiveWALSnapshotIsolation(t *testing.T) {
 	}
 }
 
-func TestSQLiteFileURIWindowsDrivePath(t *testing.T) {
+func TestSQLiteFileURIEscapesPathsAndKeepsAuthorityEmpty(t *testing.T) {
 	q := url.Values{}
 	q.Set("mode", "ro")
 	q.Add("_pragma", "query_only(1)")
@@ -220,28 +220,21 @@ func TestSQLiteFileURIWindowsDrivePath(t *testing.T) {
 		wantPath string
 	}{
 		{
-			name:     "windows slash drive path with spaces and hash",
-			input:    "C:/My Data/dir#1/prowlarr.db",
-			wantURI:  "file:///C:/My%20Data/dir%231/prowlarr.db?_pragma=query_only%281%29&mode=ro",
+			name:     "absolute path with spaces and hash",
+			input:    "/My Data/dir#1/prowlarr.db",
+			wantURI:  "file:///My%20Data/dir%231/prowlarr.db?_pragma=query_only%281%29&mode=ro",
 			wantHost: "",
-			wantPath: "/C:/My Data/dir#1/prowlarr.db",
+			wantPath: "/My Data/dir#1/prowlarr.db",
 		},
 		{
-			name:     "windows lowercase drive path",
-			input:    "d:/data/prowlarr.db",
-			wantURI:  "file:///d:/data/prowlarr.db?_pragma=query_only%281%29&mode=ro",
-			wantHost: "",
-			wantPath: "/d:/data/prowlarr.db",
-		},
-		{
-			name:     "windows unc path preserves empty uri authority",
+			name:     "double-slash path preserves empty uri authority",
 			input:    "//nas/media/prowlarr.db",
 			wantURI:  "file:////nas/media/prowlarr.db?_pragma=query_only%281%29&mode=ro",
 			wantHost: "",
 			wantPath: "//nas/media/prowlarr.db",
 		},
 		{
-			name:     "windows localhost unc path preserves empty uri authority",
+			name:     "double-slash localhost path preserves empty uri authority",
 			input:    "//localhost/share/prowlarr.db",
 			wantURI:  "file:////localhost/share/prowlarr.db?_pragma=query_only%281%29&mode=ro",
 			wantHost: "",
@@ -261,22 +254,13 @@ func TestSQLiteFileURIWindowsDrivePath(t *testing.T) {
 			wantHost: "",
 			wantPath: "tmp/telecine/prowlarr.db",
 		},
-	}
-
-	if filepath.Separator == '/' {
-		cases = append(cases, struct {
-			name     string
-			input    string
-			wantURI  string
-			wantHost string
-			wantPath string
-		}{
-			name:     "posix path preserves literal backslash",
+		{
+			name:     "path preserves literal backslash",
 			input:    `/tmp/a\b/prowlarr.db`,
 			wantURI:  "file:///tmp/a%5Cb/prowlarr.db?_pragma=query_only%281%29&mode=ro",
 			wantHost: "",
 			wantPath: `/tmp/a\b/prowlarr.db`,
-		})
+		},
 	}
 
 	for _, tc := range cases {

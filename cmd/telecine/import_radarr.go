@@ -30,6 +30,7 @@ type importRadarrOptions struct {
 	preserveAPIKey     bool
 	includeHistory     bool
 	dryRun             bool
+	skipMissingFiles   bool
 	jsonOutput         bool
 
 	dataDirSet        bool
@@ -93,6 +94,7 @@ func parseImportRadarrOptions(args []string, stderr io.Writer) (importRadarrOpti
 	fs.BoolVar(&opts.preserveAPIKey, "preserve-api-key", false, "Preserve Radarr ApiKey in telecine configuration")
 	fs.BoolVar(&opts.includeHistory, "include-history", false, "Import Radarr history records")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview migration without modifying telecine database or config")
+	fs.BoolVar(&opts.skipMissingFiles, "skip-missing-files", false, "Confirm skipping the files a --dry-run lists as missing on disk: their rows are neither added nor updated")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit structured JSON report")
 
 	if err := fs.Parse(args); err != nil {
@@ -300,7 +302,7 @@ func executeImportRadarr(
 		if mkErr != nil {
 			return radarrimport.Report{}, fmt.Errorf("create temp dry-run dir: %w", mkErr)
 		}
-		defer func() { _ = os.RemoveAll(tmpDir) }()
+		defer func() { _ = os.RemoveAll(tmpDir) }() //nolint:forbidigo // the dry run's own temp dir
 		tmpDB := filepath.Join(tmpDir, "telecine.db")
 
 		if strings.TrimSpace(dbPath) != "" {
@@ -334,6 +336,8 @@ func executeImportRadarr(
 		IncludeHistory: opts.includeHistory,
 		PreserveAPIKey: opts.preserveAPIKey,
 		DryRun:         opts.dryRun,
+
+		SkipMissingFiles: opts.skipMissingFiles,
 	}
 
 	report, err := radarrimport.Import(ctx, st, impOpts)

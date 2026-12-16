@@ -9,13 +9,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/metadata"
@@ -1286,7 +1286,7 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 
 	svc := library.NewSeriesService(st, nil)
 
-	// Case 1: Leading-space filename runs on all OSes (including Windows).
+	// Case 1: Leading-space filename.
 	t.Run("leading space relative path", func(t *testing.T) {
 		epLeadingSpace := filepath.Join(seriesDir, " Space.Show.S01E03.mkv")
 		epTrimmedLeading := filepath.Join(seriesDir, "Space.Show.S01E03.mkv")
@@ -1323,9 +1323,6 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 	// Case 2: Stored absolute Path with trailing space must delete the exact whitespace-named file
 	// and leave the trimmed sibling untouched.
 	t.Run("trailing space absolute path", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Windows strips trailing spaces in filenames")
-		}
 		epTrailingSpace := filepath.Join(seasonDir, "Space.Show.S01E01.mkv ")
 		epTrimmed1 := filepath.Join(seasonDir, "Space.Show.S01E01.mkv")
 		if err := os.WriteFile(epTrailingSpace, []byte("trailing-space"), 0o644); err != nil {
@@ -1361,9 +1358,6 @@ func TestDeleteEpisodeFilePreservesWhitespaceFilename(t *testing.T) {
 	// Case 3: Relative-only row with leading/trailing spaces must delete the exact file
 	// and leave the trimmed sibling untouched.
 	t.Run("leading and trailing space relative path", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Windows strips trailing spaces in filenames")
-		}
 		epRelSpace := filepath.Join(seasonDir, " Space.Show.S01E02.mkv ")
 		epTrimmed2 := filepath.Join(seasonDir, "Space.Show.S01E02.mkv")
 		if err := os.WriteFile(epRelSpace, []byte("rel-space"), 0o644); err != nil {
@@ -1702,5 +1696,102 @@ func TestSeriesServiceUpdateEnforcesConfiguredRootContainment(t *testing.T) {
 	}
 	if updated.Path != filepath.Clean(validUpdate.Path) {
 		t.Fatalf("updated path = %q, want %q", updated.Path, filepath.Clean(validUpdate.Path))
+	}
+}
+
+func TestDeleteSeriesWithoutAnIDReportsNotFound(t *testing.T) {
+	_, svc, _, _, _, _, _, _ := setupSeriesFixture(t)
+	for _, id := range []int64{0, -1} {
+		if err := svc.Delete(context.Background(), id, true); !errors.Is(err, library.ErrSeriesNotFound) {
+			t.Fatalf("Delete(%d) = %v, want ErrSeriesNotFound", id, err)
+		}
+	}
+}
+
+func TestSeriesDeleteWaitsForAJournalGroupOfTheSameSeries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, svc, _, rootDir, profileID, _, _, _ := setupSeriesFixture(t)
+	added, err := svc.Add(ctx, library.AddSeriesRequest{
+		TVDBID: 371980, QualityProfileID: profileID, RootFolderPath: rootDir,
+		Monitored: true, SeasonFolder: true, MonitorOption: "all",
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Series(added.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	g, err := fsjournal.New(st, fsjournal.OS{}).Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = g.Close(context.Background()) }()
+
+	done := make(chan error, 1)
+	go func() { done <- svc.Delete(ctx, added.ID, false) }()
+	if err := fsjournal.WaitForContention(ctx, st, fsjournal.Series(added.ID)); err != nil {
+		t.Fatalf("Delete did not wait on the journal's lock: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Delete ran while a journal group held the series: %v", err)
+	default:
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("Delete after release: %v", err)
+	}
+	if _, err := st.ReadQueries().GetSeries(ctx, added.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("series still there after Delete: %v", err)
+	}
+}
+
+// An episode file a kept legacy subtitle replacement was recorded for stays
+// in the library: startup proves that replacement against it.
+func TestDeleteEpisodeFileRefusesAVideoAKeptSubtitleReplacementIsBoundTo(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, root, profile, _, _, now := setupSeriesFixture(t)
+	series, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(series.Path, "Season 1", "Severance - S01E01.mkv")
+	if err := os.MkdirAll(filepath.Dir(video), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(video, []byte("episode"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ef, err := st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID: series.ID, SeasonNumber: 1, RelativePath: "Season 1/Severance - S01E01.mkv", Path: video,
+		Size: 7, DateAdded: now.Format(time.RFC3339), QualityJson: `{}`, LanguagesJson: `[]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+		Key:       fmt.Sprintf("importer:pending_cleanup:series:%d", series.ID),
+		ValueJson: fmt.Sprintf(`[{"id":"promotion","kind":"replaced","isSidecar":true,"sidecarStagePath":"staged.srt","boundVideo":{"seriesId":%d,"fileId":%d}}]`, series.ID, ef.ID),
+		UpdatedAt: now.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, fromDisk := range []bool{false, true} {
+		if err := svc.DeleteEpisodeFile(ctx, ef.ID, fromDisk); !errors.Is(err, library.ErrEpisodeFileBusy) {
+			t.Fatalf("delete (from disk %v) = %v, want the file kept for its subtitle replacement", fromDisk, err)
+		}
+	}
+	if _, err := os.Stat(video); err != nil {
+		t.Fatalf("video: %v", err)
+	}
+	if _, err := st.ReadQueries().GetEpisodeFile(ctx, ef.ID); err != nil {
+		t.Fatalf("episode file row: %v", err)
 	}
 }

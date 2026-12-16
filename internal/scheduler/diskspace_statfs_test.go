@@ -1,5 +1,3 @@
-//go:build linux || android || darwin || ios || freebsd || dragonfly || openbsd
-
 package scheduler
 
 import (

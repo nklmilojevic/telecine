@@ -17,16 +17,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { checkWithDoctor, findOrganizedMediaFiles } from './qa-journey-lib.mjs';
 
 const QA_CONTROL_URL = (process.env.QA_CONTROL_URL || 'http://127.0.0.1:19090').replace(/\/+$/, '');
 const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || '/tmp/telecine-qa-screenshots';
 const CHROME_PATH =
 	process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const HEADLESS = process.env.HEADLESS !== '0' && process.env.HEADLESS !== 'false';
-
-const VIDEO_EXT_RE = /\.(mkv|mp4|m4v|avi|ts|mov|wmv)$/i;
-const STAGING_DIR_RE =
-	/(^|\/)(downloads|download|sab|sabnzbd|qbit|qbittorrent|incomplete|complete|manual|tmp|temp)\//i;
+const QA_TELECINE_BIN = process.env.QA_TELECINE_BIN || '';
+const QA_DATA_DIR = process.env.QA_DATA_DIR || '';
 
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
@@ -210,13 +209,6 @@ function extractWebhookPayload(entry) {
 		}
 	}
 	return entry;
-}
-
-function findOrganizedMediaFiles(allFiles, titleRegex) {
-	const videoMatches = allFiles.filter(
-		(p) => VIDEO_EXT_RE.test(p) && titleRegex.test(p) && !STAGING_DIR_RE.test(p.replace(/\\/g, '/'))
-	);
-	return videoMatches;
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +439,19 @@ async function dismissOpenDialogs(page) {
 	}
 }
 
+// Runs `telecine doctor` against the sandbox's data dir and download root.
+// Returns null when clean (or when not configured), otherwise the report.
+function runDoctor(state) {
+	if (!QA_TELECINE_BIN || !QA_DATA_DIR) return null;
+	const { ok, exit, report } = checkWithDoctor({
+		bin: QA_TELECINE_BIN,
+		dataDir: QA_DATA_DIR,
+		roots: [path.join(state.mediaDir, 'downloads')]
+	});
+	console.log(`  doctor (${exit}):\n${report.replace(/^/gm, '    ')}`);
+	return ok ? null : report || `telecine doctor ${exit}`;
+}
+
 async function waitForTelecineReady(telecineUrl, timeoutMs = 30000) {
 	await pollUntil(
 		`Telecine to come back online at ${telecineUrl}`,
@@ -578,13 +583,15 @@ async function journey2BackupMigration(ctx) {
 	await navSidebar(page, '/migration', 'Radarr migration');
 
 	const migrations = [
-		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr },
-		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr },
+		// missingFiles: file rows the sandbox backups list without creating the files.
+		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingFiles: 150 },
+		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingFiles: 500 },
 		{
 			key: 'prowlarr',
 			tabLabel: 'Prowlarr',
 			heading: 'Prowlarr migration',
-			file: state.backups.prowlarr
+			file: state.backups.prowlarr,
+			missingFiles: 0
 		}
 	];
 
@@ -609,14 +616,26 @@ async function journey2BackupMigration(ctx) {
 		await page.locator('#migration-backup-file').setInputFiles(mig.file);
 		await page.getByText(path.basename(mig.file)).first().waitFor({ timeout: 10000 });
 
-		// Ensure real import mode (Dry-run preview mode unchecked)
-		const dryRunCheckbox = page.getByLabel('Dry-run preview mode');
-		if (await dryRunCheckbox.isChecked()) {
-			await dryRunCheckbox.uncheck();
+		// Preview first: the preflight lists the backup's files that are missing on disk,
+		// and the import waits until skipping them is confirmed.
+		await page.getByRole('button', { name: 'Preview (dry run)', exact: true }).click();
+		await page
+			.getByRole('heading', { name: 'Dry-run preview' })
+			.waitFor({ state: 'visible', timeout: 120000 });
+		const runImport = page.getByRole('button', { name: 'Run import now' });
+		const missingHeading = page.getByRole('heading', { name: /^Files missing on disk \(\d+\)$/ });
+		const listedMissing = (await missingHeading.count())
+			? Number.parseInt((await missingHeading.textContent()).match(/\((\d+)\)/)[1], 10)
+			: 0;
+		assert(
+			listedMissing === mig.missingFiles,
+			`${mig.tabLabel} preview listed ${listedMissing} missing files, want ${mig.missingFiles}`
+		);
+		if (listedMissing > 0) {
+			assert(await runImport.isDisabled(), `${mig.tabLabel}: import must wait for the missing-files confirmation`);
+			await page.getByLabel(/Skip these \d+ files and import the rest/).check();
 		}
-
-		// Click Import backup
-		await page.getByRole('button', { name: 'Import backup', exact: true }).click();
+		await runImport.click();
 
 		// Wait for Migration complete heading (allow generous timeout for real-scale SQLite backups)
 		await page
@@ -632,7 +651,7 @@ async function journey2BackupMigration(ctx) {
 		// Verify report table has rows
 		const rowCount = await page.locator('main table tbody tr').count();
 		assert(rowCount > 0, `Expected migration report rows for ${mig.tabLabel}`);
-		importedSummaries.push(`${mig.tabLabel}(${rowCount} entity rows)`);
+		importedSummaries.push(`${mig.tabLabel}(${rowCount} entity rows, ${listedMissing} missing files skipped)`);
 		await checkRouteHealth(page, `/migration (${mig.key} complete)`);
 	}
 
@@ -919,7 +938,7 @@ async function journey3MovieWorkflow(ctx) {
 		`organized "${movieTitle}" movie file on disk`,
 		async () => {
 			const files = await qa.getFiles();
-			const matches = findOrganizedMediaFiles(files, movieFileRegex);
+			const matches = findOrganizedMediaFiles(files, movieFileRegex, state.mediaDir);
 			if (matches.length > 0) return matches[0];
 			await clickRefreshQueue();
 			return false;
@@ -1031,7 +1050,7 @@ async function journey3MovieWorkflow(ctx) {
 		`deleted movie file "${movieBasename}" removed from disk`,
 		async () => {
 			const files = await qa.getFiles();
-			return findOrganizedMediaFiles(files, movieFileRegex).length === 0;
+			return findOrganizedMediaFiles(files, movieFileRegex, state.mediaDir).length === 0;
 		},
 		{ timeoutMs: 10000, intervalMs: 400 }
 	);
@@ -1256,7 +1275,7 @@ async function journey4SeriesWorkflow(ctx) {
 		`organized "${seriesTitle}" episode files on disk`,
 		async () => {
 			const files = await qa.getFiles();
-			const matches = findOrganizedMediaFiles(files, severanceRegex);
+			const matches = findOrganizedMediaFiles(files, severanceRegex, state.mediaDir);
 			if (matches.length > 0) return matches;
 			await clickRefreshQueue();
 			return false;
@@ -1338,7 +1357,7 @@ async function journey4SeriesWorkflow(ctx) {
 		`deleted "${seriesTitle}" episode files removed from disk`,
 		async () => {
 			const files = await qa.getFiles();
-			return findOrganizedMediaFiles(files, severanceRegex).length === 0;
+			return findOrganizedMediaFiles(files, severanceRegex, state.mediaDir).length === 0;
 		},
 		{ timeoutMs: 10000, intervalMs: 400 }
 	);
@@ -1448,7 +1467,7 @@ async function journey5ManualImport(ctx) {
 		'organized Arrival movie file on disk after manual import',
 		async () => {
 			const files = await qa.getFiles();
-			const matches = findOrganizedMediaFiles(files, /arrival/i);
+			const matches = findOrganizedMediaFiles(files, /arrival/i, state.mediaDir);
 			return matches.length > 0 ? matches[0] : false;
 		},
 		{ timeoutMs: 15000, intervalMs: 400 }
@@ -1935,6 +1954,14 @@ async function main() {
 	console.log(`Telecine Pillar #2 — Playwright Full-Journey QA Suite`);
 	console.log(`Control API: ${QA_CONTROL_URL}`);
 	console.log(`Screenshots: ${SCREENSHOT_DIR}`);
+	if (Boolean(QA_TELECINE_BIN) !== Boolean(QA_DATA_DIR)) {
+		throw new Error('QA_TELECINE_BIN and QA_DATA_DIR enable telecine doctor together; set both or neither');
+	}
+	console.log(
+		QA_TELECINE_BIN
+			? `Doctor: ${QA_TELECINE_BIN} doctor --data-dir ${QA_DATA_DIR} after every journey`
+			: 'Doctor: disabled (QA_TELECINE_BIN and QA_DATA_DIR are not set); invariants are not checked'
+	);
 
 	const qa = createQaClient(QA_CONTROL_URL);
 	const state = await qa.getState();
@@ -2005,7 +2032,6 @@ async function main() {
 						durationMs: Date.now() - start,
 						detail: summary || 'OK'
 					});
-					console.log(`✓ [${j.num}/${JOURNEYS.length}] PASS (${Date.now() - start}ms) — ${summary || 'OK'}`);
 				}
 			} catch (err) {
 				const shot = await captureFailureScreenshot(page, j.num, j.name);
@@ -2030,6 +2056,22 @@ async function main() {
 				if (j.fatal) {
 					abortRemaining = true;
 				}
+			}
+
+			const doctorReport = runDoctor(state);
+			if (doctorReport) {
+				const r = results[results.length - 1];
+				// Doctor exits non-zero for violations and for errors alike; its report says which.
+				r.detail = `telecine doctor failed:\n${doctorReport}` +
+					(r.status === 'PASS' ? '' : `\n${r.detail}`);
+				r.status = 'FAIL';
+				if (j.fatal) abortRemaining = true;
+				console.error(`✗ [${j.num}/${JOURNEYS.length}] doctor FAIL`);
+			}
+			// PASS only once doctor has passed too.
+			const result = results[results.length - 1];
+			if (result.status === 'PASS') {
+				console.log(`✓ [${j.num}/${JOURNEYS.length}] PASS (${result.durationMs}ms) — ${result.detail}`);
 			}
 		}
 

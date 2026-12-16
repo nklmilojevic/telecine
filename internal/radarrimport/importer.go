@@ -13,6 +13,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/migrationcred"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -178,7 +179,7 @@ func applyWithQueries(
 	}
 
 	// 10. MovieFiles (never touch media files on disk)
-	if err := applyMovieFiles(ctx, q, snap.MovieFiles, movieIDMap, moviePathMap, dryRun, &report); err != nil {
+	if err := applyMovieFiles(ctx, q, snap, movieIDMap, moviePathMap, opts.SkipMissingFiles, opts.ReviewedMissingFiles, dryRun, &report); err != nil {
 		return Report{}, err
 	}
 
@@ -1250,12 +1251,24 @@ func syncMovieAltTitles(
 func applyMovieFiles(
 	ctx context.Context,
 	q *sqlc.Queries,
-	files []domain.MovieFile,
+	snap Snapshot,
 	movieIDMap map[int64]int64,
 	moviePathMap map[int64]string,
+	skipMissing bool,
+	reviewed string,
 	dryRun bool,
 	report *Report,
 ) error {
+	roots := make([]string, 0, len(snap.RootFolders))
+	for _, rf := range snap.RootFolders {
+		roots = append(roots, rf.Path)
+	}
+	titles := make(map[int64]string, len(snap.Movies))
+	for _, m := range snap.Movies {
+		titles[m.ID] = m.Title
+	}
+	report.MissingFiles = []migrationfiles.MissingFile{}
+
 	existingRows, err := q.ListMovieFiles(ctx)
 	if err != nil {
 		return fmt.Errorf("list movie files: %w", err)
@@ -1265,7 +1278,7 @@ func applyMovieFiles(
 		byMovie[r.MovieID] = append(byMovie[r.MovieID], r)
 	}
 
-	for _, mf := range files {
+	for _, mf := range snap.MovieFiles {
 		report.MovieFiles.Total++
 		telecineMovieID, ok := movieIDMap[mf.MovieID]
 		if !ok {
@@ -1277,6 +1290,11 @@ func applyMovieFiles(
 		fullPath := cleanPath(mf.Path)
 		if fullPath == "" && mf.RelativePath != "" && moviePathMap[telecineMovieID] != "" {
 			fullPath = filepath.Join(moviePathMap[telecineMovieID], mf.RelativePath)
+		}
+		if cause := migrationfiles.Cause(fullPath, roots); cause != "" {
+			report.MovieFiles.Skipped++
+			report.MissingFiles = append(report.MissingFiles, migrationfiles.MissingFile{Title: titles[mf.MovieID], Path: fullPath, Cause: cause})
+			continue
 		}
 
 		qualJSON, merr := json.Marshal(mf.Quality)
@@ -1375,6 +1393,12 @@ func applyMovieFiles(
 			byMovie[telecineMovieID] = append(byMovie[telecineMovieID], created)
 		}
 		report.MovieFiles.Created++
+	}
+	report.MissingFilesFingerprint = migrationfiles.Fingerprint(report.MissingFiles)
+	if !dryRun {
+		if err := migrationfiles.Confirmed(report.MissingFiles, skipMissing, reviewed); err != nil {
+			return err
+		}
 	}
 	return nil
 }

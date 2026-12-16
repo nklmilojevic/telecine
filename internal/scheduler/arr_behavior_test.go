@@ -19,6 +19,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -724,17 +725,48 @@ func TestArrBehavior_MaxLength255ByteFilenameAtomicTransfer(t *testing.T) {
 		t.Fatalf("len(longBase) = %d, want 255", len(longBase))
 	}
 
-	for _, mode := range []importer.TransferMode{importer.TransferModeCopy, importer.TransferModeHardlink, importer.TransferModeMove} {
-		src := filepath.Join(srcDir, string(mode)+".mkv")
-		dst := filepath.Join(dstDir, string(mode), longBase)
+	st := openTestStore(t, tmp)
+	j := fsjournal.New(st, fsjournal.OS{}, fsjournal.WithRoots(srcDir, dstDir))
+	for i, mode := range []string{"copy", "hardlink", "move"} {
+		src := filepath.Join(srcDir, mode+".mkv")
+		dst := filepath.Join(dstDir, mode, longBase)
 		if err := os.WriteFile(src, []byte("max-len-video-bytes"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := importer.TransferFile(ctx, src, dst, mode, importer.TransferHooks{}); err != nil {
-			t.Fatalf("TransferFile(%s) on 255-byte filename failed: %v", mode, err)
+		lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(int64(i+1)))
+		if err != nil {
+			t.Fatal(err)
 		}
+		g, err := j.Begin(ctx, lock, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		placeMode := fsjournal.PlaceLink
+		if mode == "copy" {
+			placeMode = fsjournal.PlaceCopy
+		}
+		g.Place(src, dst, placeMode)
+		if mode == "move" {
+			g.RemoveSource(src, dst)
+		}
+		if err := g.Intend(ctx); err != nil {
+			t.Fatalf("%s on 255-byte filename: %v", mode, err)
+		}
+		if err := g.Apply(ctx); err != nil {
+			t.Fatalf("%s on 255-byte filename: %v", mode, err)
+		}
+		if err := g.Commit(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := g.Finish(ctx); err != nil || len(report.Problems) != 0 {
+			t.Fatalf("%s on 255-byte filename: %v %+v", mode, err, report.Problems)
+		}
+		lock.Unlock()
 		if _, err := os.Stat(dst); err != nil {
 			t.Fatalf("expected 255-byte file at %q: %v", dst, err)
+		}
+		if _, err := os.Lstat(src); (mode == "move") != os.IsNotExist(err) {
+			t.Fatalf("%s left source %q: %v", mode, src, err)
 		}
 	}
 }

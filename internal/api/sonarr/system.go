@@ -67,7 +67,7 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		IsNetCore:              true,
 		IsLinux:                runtime.GOOS == "linux",
 		IsOsx:                  runtime.GOOS == "darwin",
-		IsWindows:              runtime.GOOS == "windows",
+		IsWindows:              false,
 		IsDocker:               isDocker,
 		IsContainerized:        isDocker,
 		Mode:                   "console",

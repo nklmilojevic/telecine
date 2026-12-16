@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,11 +80,7 @@ func cPtr(p uintptr) unsafe.Pointer {
 }
 
 func normalizeProtectedKey(path string) string {
-	clean := filepath.Clean(path)
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(clean)
-	}
-	return clean
+	return filepath.Clean(path)
 }
 
 func registerProtectedSource(absSrc string) (*LiveROGuard, func()) {
@@ -462,20 +457,9 @@ func liveROShmMap(tls *libc.TLS, pFile uintptr, iRegion int32, szRegion int32, i
 		return sqlite3.SQLITE_CANTOPEN
 	}
 
-	var err error
-	if runtime.GOOS == "windows" {
-		// Keep the existing sidecar open against deletion while SQLite maps it.
-		var shmFile *os.File
-		shmFile, err = os.Open(st.shmPath)
-		if err == nil {
-			defer func() { _ = shmFile.Close() }()
-		}
-	} else {
-		// Closing a second descriptor would drop SQLite's process-scoped POSIX
-		// locks on this inode. SQLite opens it without O_CREAT via readonly_shm=1.
-		_, err = os.Stat(st.shmPath)
-	}
-	if err != nil {
+	// Closing a second descriptor would drop SQLite's process-scoped POSIX
+	// locks on this inode. SQLite opens it without O_CREAT via readonly_shm=1.
+	if _, err := os.Stat(st.shmPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			st.guard.markSidecarBlocked()
 		}

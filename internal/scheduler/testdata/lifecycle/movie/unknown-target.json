@@ -1,0 +1,112 @@
+[
+  {
+    "blocklist": [],
+    "catalog": [],
+    "client": {
+      "added": [],
+      "marked": null,
+      "removed": null
+    },
+    "events": [
+      "queue/sync"
+    ],
+    "files": [
+      "downloads/Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP/Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP.mkv"
+    ],
+    "history": [],
+    "jobs": [
+      {
+        "added_at": "2026-12-15T11:00:00Z",
+        "download_id": "C0871F1C46130CC079ACC37FDEF73CFC5C87B026",
+        "episode_ids": [],
+        "generation": "2026-12-15T11:00:00Z",
+        "grab_json": {},
+        "id": 1,
+        "indexer": "",
+        "media_type": "movie",
+        "movie_id": null,
+        "origin": "external",
+        "output_path": "$BASE/downloads/Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP",
+        "planned": 0,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP",
+        "removal": "",
+        "season_number": null,
+        "series_id": null,
+        "size": 1073741824,
+        "state": "import_blocked",
+        "status_messages": [
+          {
+            "title": "Unknown movie",
+            "messages": [
+              "Could not match \"Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP\" to any movie in library"
+            ]
+          }
+        ]
+      }
+    ],
+    "notifications": null,
+    "queue": [
+      {
+        "id": "C0871F1C46130CC079ACC37FDEF73CFC5C87B026",
+        "downloadClientId": 1,
+        "title": "Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP",
+        "protocol": "torrent",
+        "outputPath": "$BASE/downloads/Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP",
+        "size": 1073741824,
+        "sizeLeft": 0,
+        "clientStatus": "completed",
+        "state": "import_blocked",
+        "status": "warning",
+        "statusMessages": [
+          {
+            "title": "Unknown movie",
+            "messages": [
+              "Could not match \"Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP\" to any movie in library"
+            ]
+          }
+        ],
+        "quality": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T11:00:00Z",
+        "updatedAt": "2026-12-15T12:01:00Z"
+      }
+    ],
+    "result": {
+      "polled": 1,
+      "imported": 0,
+      "blocked": 1,
+      "failed": 0,
+      "retried": 0
+    },
+    "searches": null,
+    "seriesBlocklist": [],
+    "step": "poll"
+  }
+]

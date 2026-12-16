@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
 )
 
@@ -105,6 +106,8 @@ type DownloadScanResult struct {
 	Videos         []VideoCandidate
 	NonVideoFiles  []string
 	SkippedSamples []SkippedImportFile
+	// PassedOver lists the temp and backup files the scan does not look at.
+	PassedOver []string
 }
 
 // ScanDownloadCandidates discovers video files in sourcePath, verifies containment in allowedBaseDir,
@@ -119,20 +122,34 @@ func ScanDownloadCandidates(
 	sampleMinDuration time.Duration,
 	now time.Time,
 ) ([]VideoCandidate, error) {
+	scanRes, err := scanDownload(ctx, prober, allowedBaseDir, resolvedSource, movieRuntimeMinutes, readinessAge, sampleMinDuration, now)
+	return scanRes.Videos, err
+}
+
+// scanDownload is ScanDownloadCandidates with the samples it rejected,
+// which it also returns with ErrSampleOnly.
+func scanDownload(
+	ctx context.Context,
+	prober mediainfo.Prober,
+	allowedBaseDir string,
+	resolvedSource string,
+	movieRuntimeMinutes int,
+	readinessAge time.Duration,
+	sampleMinDuration time.Duration,
+	now time.Time,
+) (DownloadScanResult, error) {
 	scanRes, err := scanDownloadMedia(ctx, prober, allowedBaseDir, resolvedSource, movieRuntimeMinutes, readinessAge, sampleMinDuration, now)
 	if err != nil {
-		return nil, err
+		// A scan that found only samples still names them.
+		return scanRes, err
 	}
-
-	accepted := scanRes.Videos
-	sort.SliceStable(accepted, func(i, j int) bool {
-		if accepted[i].Size != accepted[j].Size {
-			return accepted[i].Size > accepted[j].Size
+	sort.SliceStable(scanRes.Videos, func(i, j int) bool {
+		if scanRes.Videos[i].Size != scanRes.Videos[j].Size {
+			return scanRes.Videos[i].Size > scanRes.Videos[j].Size
 		}
-		return accepted[i].Path < accepted[j].Path
+		return scanRes.Videos[i].Path < scanRes.Videos[j].Path
 	})
-
-	return accepted, nil
+	return scanRes, nil
 }
 
 func scanDownloadMedia(
@@ -160,7 +177,7 @@ func scanDownloadMedia(
 	}
 
 	var candidates []rawCandidate
-	var nonVideos []string
+	var nonVideos, passedOver []string
 
 	if !info.IsDir() {
 		if HasPartialMarker(filepath.Base(resolvedSource)) {
@@ -200,7 +217,7 @@ func scanDownloadMedia(
 
 			name := d.Name()
 			if d.IsDir() {
-				if isSourceHoldDir(name) {
+				if fsjournal.IsHoldDir(name) {
 					return filepath.SkipDir
 				}
 				if isUnpackingDirName(name) {
@@ -213,7 +230,8 @@ func scanDownloadMedia(
 				return fmt.Errorf("%w: partial marker %q", ErrDownloadNotReady, entryPath)
 			}
 
-			if strings.HasSuffix(name, TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
+			if strings.HasSuffix(name, fsjournal.TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
+				passedOver = append(passedOver, filepath.Clean(resolvedEntry))
 				return nil
 			}
 
@@ -242,7 +260,7 @@ func scanDownloadMedia(
 	}
 
 	if len(candidates) == 0 {
-		return DownloadScanResult{NonVideoFiles: nonVideos}, ErrNoVideoFiles
+		return DownloadScanResult{NonVideoFiles: nonVideos, PassedOver: passedOver}, ErrNoVideoFiles
 	}
 
 	var accepted []VideoCandidate
@@ -288,15 +306,17 @@ func scanDownloadMedia(
 			return DownloadScanResult{
 				NonVideoFiles:  nonVideos,
 				SkippedSamples: skippedSamples,
+				PassedOver:     passedOver,
 			}, ErrSampleOnly
 		}
-		return DownloadScanResult{NonVideoFiles: nonVideos}, ErrNoVideoFiles
+		return DownloadScanResult{NonVideoFiles: nonVideos, PassedOver: passedOver}, ErrNoVideoFiles
 	}
 
 	return DownloadScanResult{
 		Videos:         accepted,
 		NonVideoFiles:  nonVideos,
 		SkippedSamples: skippedSamples,
+		PassedOver:     passedOver,
 	}, nil
 }
 

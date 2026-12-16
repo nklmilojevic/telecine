@@ -1,0 +1,142 @@
+package jobs
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// writesJobs matches SQL that changes download_jobs rows.
+var writesJobs = regexp.MustCompile(`(?is)\b(update|insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+download_jobs\b`)
+
+// jobQueryCall matches Go code running a query that writes download_jobs.
+var jobQueryCall = regexp.MustCompile(`\.(TransitionDownloadJob|CreateDownloadJob|SetDownloadJobDetails|SetDownloadJobPlan)\(`)
+
+// writingQueries are the only named queries allowed to write download_jobs:
+// creation in a starting state, the compare-and-set of a transition, and
+// the details a job shows, which must not touch its lifecycle.
+var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "SetDownloadJobDetails", "SetDownloadJobPlan"}
+
+// lifecycleQueries may write the lifecycle columns; the others may not.
+var lifecycleQueries = []string{"CreateDownloadJob", "TransitionDownloadJob"}
+
+// setsLifecycle matches an assignment to a lifecycle column.
+var setsLifecycle = regexp.MustCompile(`(?i)\b(state|generation|removal)\s*=`)
+
+// sqlViolations lists the named queries in a sqlc query file that write
+// download_jobs without being one of writingQueries.
+func sqlViolations(src string) []string {
+	var out []string
+	for _, stmt := range strings.Split(src, "-- name: ")[1:] {
+		name, _, _ := strings.Cut(stmt, " ")
+		if !writesJobs.MatchString(stmt) {
+			continue
+		}
+		if !slices.Contains(writingQueries, name) {
+			out = append(out, name)
+			continue
+		}
+		set := stmt
+		if _, after, ok := strings.Cut(strings.ToUpper(stmt), "SET "); ok {
+			set, _, _ = strings.Cut(after, "WHERE")
+		}
+		if !slices.Contains(lifecycleQueries, name) && setsLifecycle.MatchString(set) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// goViolations reports whether Go source outside this package and the
+// generated queries writes download_jobs, by SQL or by query.
+func goViolations(src string) []string {
+	var out []string
+	for _, re := range []*regexp.Regexp{writesJobs, jobQueryCall} {
+		out = append(out, re.FindAllString(src, -1)...)
+	}
+	return out
+}
+
+// Only this package changes a download job's state, and only through
+// TransitionDownloadJob: no other query, SQL string or caller writes one.
+func TestOnlyThisPackageWritesDownloadJobs(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries, err := filepath.Glob(filepath.Join(root, "internal", "store", "queries", "*.sql"))
+	if err != nil || len(queries) == 0 {
+		t.Fatalf("no query files: %v", err)
+	}
+	for _, path := range queries {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bad := sqlViolations(string(b)); len(bad) > 0 {
+			t.Errorf("%s: queries %v write download_jobs; only %v may", path, bad, writingQueries)
+		}
+	}
+	allowed := []string{filepath.Join(root, "internal", "jobs"), filepath.Join(root, "internal", "store", "sqlc")}
+	checked := 0
+	for _, dir := range []string{"internal", "cmd"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if slices.Contains(allowed, path) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			checked++
+			if bad := goViolations(string(b)); len(bad) > 0 {
+				t.Errorf("%s writes download_jobs (%v); use internal/jobs", path, bad)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if checked < 100 {
+		t.Fatalf("checked only %d Go files; the walk is not seeing the tree", checked)
+	}
+}
+
+// The scanners catch the writes they are meant to.
+func TestTheSingleWriterCheckCatchesOtherWriters(t *testing.T) {
+	sql := "-- name: CreateDownloadJob :one\nINSERT INTO download_jobs (x) VALUES (?);\n\n" +
+		"-- name: ForceImported :exec\nUPDATE download_jobs SET state = 'imported' WHERE id = ?;\n\n" +
+		"-- name: Purge :exec\ndelete  from\n download_jobs;\n\n" +
+		"-- name: SetDownloadJobDetails :exec\nUPDATE download_jobs SET release_title = ?, state = ? WHERE id = ?;\n\n" +
+		"-- name: ListLiveDownloadJobs :many\nSELECT * FROM download_jobs;\n"
+	if got := sqlViolations(sql); !slices.Equal(got, []string{"ForceImported", "Purge", "SetDownloadJobDetails"}) {
+		t.Errorf("sql violations %v, want ForceImported, Purge and the details update that sets state", got)
+	}
+	for _, src := range []string{
+		"db.ExecContext(ctx, `UPDATE download_jobs SET state = ?`, s)",
+		"_, err := q.TransitionDownloadJob(ctx, p)",
+		"q.CreateDownloadJob(ctx, p)",
+		"`INSERT OR REPLACE INTO download_jobs`",
+	} {
+		if len(goViolations(src)) == 0 {
+			t.Errorf("missed a write in %q", src)
+		}
+	}
+	if bad := goViolations("q.GetDownloadJob(ctx, id) // SELECT * FROM download_jobs"); len(bad) != 0 {
+		t.Errorf("a read was reported as a write: %v", bad)
+	}
+}

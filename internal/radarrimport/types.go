@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 )
 
@@ -27,6 +28,13 @@ type Options struct {
 	IncludeHistory bool
 	PreserveAPIKey bool
 	DryRun         bool
+	// SkipMissingFiles confirms skipping movie files the source catalog lists that
+	// are not on disk. Without it such a migration fails; its dry run lists them.
+	SkipMissingFiles bool
+	// ReviewedMissingFiles is the MissingFilesFingerprint of the preview the
+	// user confirmed. When set, the migration fails unless the files missing
+	// now are exactly those; when empty, SkipMissingFiles covers any.
+	ReviewedMissingFiles string
 }
 
 // EntityCounts summarizes import actions for a single entity type.
@@ -82,6 +90,11 @@ type Report struct {
 	SkippedProviders       []SkippedProvider          `json:"skippedProviders"`
 	MaskedSecretProviders  []MaskedCredentialProvider `json:"maskedSecretProviders"`
 	Warnings               []string                   `json:"warnings,omitempty"`
+	// MissingFiles lists movie files the source lists that are not on disk;
+	// their rows are neither added nor updated, and existing rows are kept.
+	MissingFiles []migrationfiles.MissingFile `json:"missingFiles"`
+	// MissingFilesFingerprint identifies MissingFiles for ReviewedMissingFiles.
+	MissingFilesFingerprint string `json:"missingFilesFingerprint"`
 
 	// UnresolvedSecretProviders lists only fields that need re-entry at the destination.
 	UnresolvedSecretProviders []MaskedCredentialProvider `json:"unresolvedSecretProviders"`
@@ -240,6 +253,7 @@ func FormatReportText(r Report) string {
 			fmt.Fprintf(&b, "  - [%s] %s (%s): fields=%s\n", mp.Kind, mp.Name, mp.Implementation, strings.Join(mp.MaskedFields, ", "))
 		}
 	}
+	b.WriteString(migrationfiles.FormatText(r.MissingFiles))
 	if len(r.Warnings) > 0 {
 		b.WriteString("Warnings:\n")
 		for _, w := range r.Warnings {

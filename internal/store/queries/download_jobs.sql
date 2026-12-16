@@ -1,0 +1,80 @@
+-- name: CreateDownloadJob :one
+INSERT INTO download_jobs (
+    client_id, download_id, client_download_id, generation, origin, media_type, movie_id, series_id,
+    episode_ids, season_number, release_title, protocol, indexer, quality_json,
+    size, output_path, grab_json, state, added_at, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING *;
+
+-- name: GetDownloadJob :one
+SELECT * FROM download_jobs WHERE id = ?;
+
+-- name: GetDownloadJobByGeneration :one
+SELECT * FROM download_jobs
+WHERE client_id = ? AND download_id = ? AND generation = ? AND generation <> '';
+
+-- name: GetOpenUnboundDownloadJob :one
+SELECT * FROM download_jobs
+WHERE client_id = ? AND download_id = ? AND generation = ''
+  AND state IN ('grabbed', 'downloading', 'completed', 'importing', 'import_blocked');
+
+-- name: GetNewestKnownUnboundDownloadJob :one
+SELECT * FROM download_jobs
+WHERE client_id = ? AND download_id = ? AND generation = ''
+  AND state NOT IN ('removed', 'gone')
+ORDER BY id DESC
+LIMIT 1;
+
+-- name: ListLiveDownloadJobs :many
+SELECT * FROM download_jobs
+WHERE state NOT IN ('removed', 'ignored', 'gone')
+ORDER BY added_at, id;
+
+-- name: TransitionDownloadJob :execrows
+-- The only statement that changes a job's state. It writes what
+-- domain.DownloadJobFacts.Next decided, if the job is still as it was read.
+UPDATE download_jobs
+SET state = sqlc.arg(to_state), generation = sqlc.arg(to_generation), removal = sqlc.arg(to_removal),
+    updated_at = sqlc.arg(updated_at),
+    imported_at = COALESCE(imported_at, sqlc.narg(imported_at)),
+    removed_at = COALESCE(sqlc.narg(removed_at), removed_at)
+WHERE id = sqlc.arg(id) AND state = sqlc.arg(from_state)
+  AND generation = sqlc.arg(from_generation) AND removal = sqlc.arg(from_removal);
+
+-- name: DownloadHasFileOps :one
+-- Whether an import read the files of any generation of a client download:
+-- one recorded its plan, which it does before anything can stop it, or had
+-- a file operation.
+SELECT EXISTS (
+    SELECT 1 FROM file_ops f JOIN download_jobs j ON j.id = f.job_id
+    WHERE j.client_id = sqlc.arg(client_id) AND j.download_id = sqlc.arg(download_id)
+) OR EXISTS (
+    SELECT 1 FROM download_jobs
+    WHERE client_id = sqlc.arg(client_id) AND download_id = sqlc.arg(download_id) AND plan_json <> '{}'
+);
+
+-- name: DownloadJobHasFileOps :one
+-- Whether an import read a job's files: it recorded its plan or had a file
+-- operation.
+SELECT EXISTS (SELECT 1 FROM file_ops WHERE job_id = sqlc.arg(job_id))
+    OR EXISTS (SELECT 1 FROM download_jobs WHERE id = sqlc.arg(job_id) AND plan_json <> '{}');
+
+-- name: SetDownloadJobDetails :execrows
+-- What a job shows, never its lifecycle: state, generation and removal
+-- change only through TransitionDownloadJob.
+UPDATE download_jobs
+SET client_download_id = ?, movie_id = ?, series_id = ?, episode_ids = ?, season_number = ?,
+    release_title = ?, protocol = ?, indexer = ?,
+    quality_json = ?, size = ?, output_path = ?, status_messages = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: CountKeptUnknownGenerationDownloads :one
+-- Imported downloads Telecine never removes because their client gave no
+-- generation, on clients that otherwise remove completed downloads.
+SELECT COUNT(*) FROM download_jobs j
+JOIN download_clients c ON c.id = j.client_id
+WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1;
+
+-- name: SetDownloadJobPlan :execrows
+-- The import plan a job froze: sources, targets and their inventory.
+UPDATE download_jobs SET plan_json = ?, updated_at = ? WHERE id = ?;

@@ -29,7 +29,7 @@ func TestValidateTVImportFreeSpaceUsesImporterDestination(t *testing.T) {
 		return 9, nil
 	}}
 	validate := func(c importer.EpisodeCandidateAssessment) error {
-		return svc.validateTVImportFreeSpace(series, seriesDir, tvMediaManagementSettings{}, importer.TransferModeCopy, domain.ProtocolTorrent, false, []importer.EpisodeCandidateAssessment{c}, nil)
+		return svc.validateTVImportFreeSpace(series, seriesDir, tvMediaManagementSettings{}, importer.TransferModeCopy, domain.ProtocolTorrent, false, []importer.EpisodeCandidateAssessment{c})
 	}
 	if err := validate(assessment); !errors.Is(err, ErrInsufficientDiskSpace) || len(probed) != 1 || probed[0] != seasonDir {
 		t.Fatalf("probed %v, error %v; want insufficient space at %q", probed, err, seasonDir)
@@ -38,41 +38,6 @@ func TestValidateTVImportFreeSpaceUsesImporterDestination(t *testing.T) {
 	assessment.DestinationNoOp = true
 	if err := validate(assessment); err != nil || len(probed) != 0 {
 		t.Fatalf("importer no-op probed %v, error %v; want no disk check", probed, err)
-	}
-}
-
-func TestGrabbedEpisodeIDsFromHistoryUsesPackRowsForMatchingSeries(t *testing.T) {
-	seriesID, otherSeriesID := int64(1), int64(2)
-	first, second, third, unrelated := int64(11), int64(12), int64(13), int64(21)
-	key := downloadCompletionKey{mediaType: domain.MediaTypeSeries, mediaID: seriesID}
-	grabbed := domain.HistoryEvent{EventType: domain.HistoryEventGrabbed}
-	pack := grabbed
-	pack.Data = map[string]string{"episodeIds": "[11,12,13]"}
-	history := []historyRecord{
-		{HistoryEvent: grabbed, SeriesID: &seriesID, EpisodeID: &second},
-		{HistoryEvent: grabbed, SeriesID: &seriesID, EpisodeID: &third},
-		{HistoryEvent: grabbed, SeriesID: &otherSeriesID, EpisodeID: &unrelated},
-		{HistoryEvent: pack, SeriesID: &seriesID, EpisodeID: &first},
-	}
-	for _, tc := range []struct {
-		name    string
-		records []historyRecord
-		want    []int64
-	}{
-		{"pack rows", history, []int64{first, second, third}},
-		{"individual rows only", history[:3], []int64{second, third}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ids := grabbedEpisodeIDsFromHistory(key, tc.records)
-			if len(ids) != len(tc.want) {
-				t.Fatalf("approved episodes = %v, want %v", ids, tc.want)
-			}
-			for _, id := range tc.want {
-				if _, ok := ids[id]; !ok {
-					t.Fatalf("missing approved episode %d in %v", id, ids)
-				}
-			}
-		})
 	}
 }
 

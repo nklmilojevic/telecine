@@ -145,31 +145,6 @@ func EnsureContainedInAny(allowedDirs []string, targetPath string) (resolvedTarg
 	return "", "", fmt.Errorf("%w: %q outside all allowed directories", ErrPathOutsideAllowedRoot, targetPath)
 }
 
-// resolvePathParentKeepingLeaf resolves symlinks on targetPath's parent directory while keeping
-// the final filename component unresolved.
-func resolvePathParentKeepingLeaf(targetPath string) (string, error) {
-	if strings.TrimSpace(targetPath) == "" {
-		return "", fmt.Errorf("%w: empty targetPath", ErrPathTraversal)
-	}
-	if hasDotDotSegment(targetPath) {
-		return "", fmt.Errorf("%w: '..' segment in path %q", ErrPathTraversal, targetPath)
-	}
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return "", fmt.Errorf("resolve target path %q: %w", targetPath, err)
-	}
-	parentDir := filepath.Dir(absTarget)
-	leafName := filepath.Base(absTarget)
-	if leafName == "" || leafName == "." || leafName == ".." || parentDir == absTarget {
-		return "", fmt.Errorf("%w: invalid leaf path %q", ErrPathTraversal, targetPath)
-	}
-	resolvedParent, err := resolvePathWithMissingTail(parentDir)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(resolvedParent, leafName), nil
-}
-
 // resolveContainedLeaf validates that targetPath's parent directory resolves inside baseDir
 // without following a symlink at targetPath's final component.
 func resolveContainedLeaf(baseDir, targetPath string) (string, error) {
@@ -193,41 +168,6 @@ func resolveContainedLeaf(baseDir, targetPath string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(resolvedParent, leafName), nil
-}
-
-// resolveContainedLeafInAny validates that targetPath's parent directory is contained in at least
-// one directory in allowedDirs without following a symlink at targetPath's final component.
-func resolveContainedLeafInAny(allowedDirs []string, targetPath string) (leafPath string, matchedBase string, err error) {
-	if len(allowedDirs) == 0 {
-		return "", "", fmt.Errorf("%w: no allowed directories configured", ErrPathOutsideAllowedRoot)
-	}
-	if hasDotDotSegment(targetPath) {
-		return "", "", fmt.Errorf("%w: '..' segment in path %q", ErrPathTraversal, targetPath)
-	}
-
-	var lastErr error
-	for _, base := range allowedDirs {
-		if strings.TrimSpace(base) == "" {
-			continue
-		}
-		leaf, cerr := resolveContainedLeaf(base, targetPath)
-		if cerr == nil {
-			realBase, baseErr := resolveBaseDir(base)
-			if baseErr != nil {
-				lastErr = baseErr
-				continue
-			}
-			return leaf, realBase, nil
-		}
-		if errors.Is(cerr, ErrPathTraversal) {
-			return "", "", cerr
-		}
-		lastErr = cerr
-	}
-	if lastErr != nil {
-		return "", "", lastErr
-	}
-	return "", "", fmt.Errorf("%w: %q outside all allowed directories", ErrPathOutsideAllowedRoot, targetPath)
 }
 
 // ensureContainedNonSymlinkLeaf validates that targetPath's parent directory is contained inside
@@ -330,4 +270,50 @@ func isWithinDir(baseDir, targetPath string) bool {
 		return false
 	}
 	return true
+}
+
+// ensureNoSymlinkBelowRoot checks that path names a place below one of
+// roots, as configured or with the root's own symlinks resolved, without a
+// symbolic link in any component below that root. A root may itself be a
+// symlink; nothing below it may, because the file journal never follows one
+// there and a path resolved through it would name a different directory.
+func ensureNoSymlinkBelowRoot(roots []string, path string) error {
+	path = filepath.Clean(path)
+	for _, r := range roots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		bases := []string{filepath.Clean(r)}
+		if resolved, err := filepath.EvalSymlinks(r); err == nil {
+			bases = append(bases, resolved)
+		}
+		for _, base := range bases {
+			if path != base && !isWithinDir(base, path) {
+				continue
+			}
+			rel, err := filepath.Rel(base, path)
+			if err != nil {
+				return err
+			}
+			cur := base
+			for _, part := range strings.Split(rel, string(filepath.Separator)) {
+				if part == "." {
+					break
+				}
+				cur = filepath.Join(cur, part)
+				info, err := os.Lstat(cur)
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("lstat %q: %w", cur, err)
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("%w: %q is a symlink below root %q", ErrPathTraversal, cur, r)
+				}
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %q is not below a configured root as given", ErrPathOutsideAllowedRoot, path)
 }

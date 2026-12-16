@@ -467,3 +467,44 @@ func TestAuthMethodNoneAndExternal(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthSetupRejectsNonFormsAuthMethod(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmpDir, "telecine.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	for _, method := range []string{config.AuthMethodNone, config.AuthMethodExternal} {
+		t.Run(method, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.DataDir = tmpDir
+			cfg.APIKey = "auth-setup-test-key"
+			cfg.AuthMethod = method
+			srv, err := NewServer(ServerConfig{
+				Config: &cfg,
+				Store:  st,
+			})
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+
+			body := `{"username":"admin","password":"strong-password-123","rememberMe":false}`
+			req := httptest.NewRequest(http.MethodPost, "/api/v3/auth/setup", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("method=%q: POST /api/v3/auth/setup status=%d, want 409 (%s)", method, rec.Code, rec.Body.String())
+			}
+			state := srv.CurrentAuthState()
+			if state.Username != "" || state.PasswordHash != "" {
+				t.Fatalf("credentials should not have been set for method=%q: %+v", method, state)
+			}
+		})
+	}
+}

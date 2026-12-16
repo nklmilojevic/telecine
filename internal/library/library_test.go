@@ -10,15 +10,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/mediainfo"
@@ -31,10 +30,6 @@ import (
 func requireLibrarySymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
-		const windowsPrivilegeNotHeld = syscall.Errno(1314)
-		if runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld) {
-			t.Skipf("symlink privilege unavailable: %v", err)
-		}
 		t.Fatalf("create symlink %q: %v", link, err)
 	}
 }
@@ -1919,11 +1914,13 @@ func TestRefreshMovieCoordinatesWithConcurrentMove(t *testing.T) {
 		},
 	}
 
+	var gate renameGate
 	svc, err := library.NewService(library.ServiceConfig{
 		Store:     st,
 		Provider:  provider,
 		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
 		Now:       func() time.Time { return now },
+		FS:        gate.fs(),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -1959,14 +1956,9 @@ func TestRefreshMovieCoordinatesWithConcurrentMove(t *testing.T) {
 	moveB.Path = dirB
 	moveBErrCh := make(chan error, 1)
 	go func() {
-		_, merr := svc.UpdateMovieWithMove(ctx, moveB, library.MovieMoveHooks{
+		_, merr := svc.UpdateMovieWithMove(ctx, moveB, library.MovieUpdateOptions{
 			ExpectedOldPath: &oldDir,
-			MoveDir: func(newPath string) (bool, error) {
-				if err := os.Rename(oldDir, newPath); err != nil {
-					return false, err
-				}
-				return true, nil
-			},
+			MoveFiles:       true,
 		})
 		moveBErrCh <- merr
 	}()
@@ -2012,28 +2004,16 @@ func TestRefreshMovieCoordinatesWithConcurrentMove(t *testing.T) {
 
 	// Interleaving 2: Move holds per-movie lock inside MoveDir while RefreshMovie finishes lookup
 	// and waits on lockMovie(id); RefreshMovie must observe and preserve dirC after the move commits.
-	moveEntered := make(chan struct{})
-	moveRelease := make(chan struct{})
+	moveEntered, moveRelease := gate.arm()
 	dirC := filepath.Join(rootC, "Refresh Race (2024)")
 	moveErrCh := make(chan error, 1)
 	go func() {
 		moveC := *after1
 		moveC.RootFolderPath = rootC
 		moveC.Path = dirC
-		_, merr := svc.UpdateMovieWithMove(ctx, moveC, library.MovieMoveHooks{
+		_, merr := svc.UpdateMovieWithMove(ctx, moveC, library.MovieUpdateOptions{
 			ExpectedOldPath: &dirB,
-			MoveDir: func(newPath string) (bool, error) {
-				close(moveEntered)
-				select {
-				case <-moveRelease:
-				case <-ctx.Done():
-					return false, ctx.Err()
-				}
-				if err := os.Rename(dirB, newPath); err != nil {
-					return false, err
-				}
-				return true, nil
-			},
+			MoveFiles:       true,
 		})
 		moveErrCh <- merr
 	}()
@@ -2175,18 +2155,19 @@ func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
 		},
 	}
 
+	var gate renameGate
 	svc, err := library.NewService(library.ServiceConfig{
 		Store:     st,
 		Provider:  provider,
 		Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
 		Now:       func() time.Time { return now },
+		FS:        gate.fs(),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	moveEntered := make(chan struct{})
-	moveRelease := make(chan struct{})
+	moveEntered, moveRelease := gate.arm()
 	var releaseMoveOnce sync.Once
 	releaseMove := func() {
 		releaseMoveOnce.Do(func() { close(moveRelease) })
@@ -2210,16 +2191,9 @@ func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
 		moved := *cur
 		moved.RootFolderPath = rootB
 		moved.Path = dirB
-		_, merr := svc.UpdateMovieWithMove(ctx, moved, library.MovieMoveHooks{
+		_, merr := svc.UpdateMovieWithMove(ctx, moved, library.MovieUpdateOptions{
 			ExpectedOldPath: &oldDir,
-			MoveDir: func(newPath string) (bool, error) {
-				close(moveEntered)
-				<-moveRelease
-				if err := os.Rename(oldDir, newPath); err != nil {
-					return false, err
-				}
-				return true, nil
-			},
+			MoveFiles:       true,
 		})
 		moveErrCh <- merr
 	}()
@@ -2260,7 +2234,7 @@ func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
 	runCanceledMutation("UpdateMovieWithMove", func() error {
 		updateCtx, cancelUpdate := context.WithTimeout(ctx, 40*time.Millisecond)
 		defer cancelUpdate()
-		_, err := svc.UpdateMovieWithMove(updateCtx, edit, library.MovieMoveHooks{})
+		_, err := svc.UpdateMovieWithMove(updateCtx, edit, library.MovieUpdateOptions{})
 		return err
 	})
 	runCanceledMutation("RefreshMovie", func() error {
@@ -2305,5 +2279,49 @@ func TestMovieMutationsCancelWhileWaitingForMoveLock(t *testing.T) {
 	}
 	if refreshed.Path != dirB || refreshed.Title != "Lock Cancel Refreshed" {
 		t.Fatalf("unexpected refreshed movie after move: %+v", refreshed)
+	}
+}
+
+func TestLibraryMutationWaitsForAJournalGroupOfTheSameMovie(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, svc, _, rootDir, profileID, _, _ := setupLibraryFixture(t)
+	added, err := svc.AddMovie(ctx, library.AddMovieRequest{
+		TMDBID: 603, QualityProfileID: profileID, RootFolderPath: rootDir,
+		MinimumAvailability: domain.MovieStatusReleased, Monitored: true,
+	})
+	if err != nil {
+		t.Fatalf("AddMovie: %v", err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, st, fsjournal.Movie(added.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	g, err := fsjournal.New(st, fsjournal.OS{}).Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = g.Close(context.Background()) }()
+
+	done := make(chan error, 1)
+	go func() { done <- svc.DeleteMovie(ctx, added.ID, library.DeleteOptions{}) }()
+	if err := fsjournal.WaitForContention(ctx, st, fsjournal.Movie(added.ID)); err != nil {
+		t.Fatalf("DeleteMovie did not wait on the journal's lock: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("DeleteMovie ran while a journal group held the movie: %v", err)
+	default:
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("DeleteMovie after release: %v", err)
+	}
+	if _, err := st.ReadQueries().GetMovie(ctx, added.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("movie still there after DeleteMovie: %v", err)
 	}
 }

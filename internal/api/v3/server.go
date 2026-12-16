@@ -165,9 +165,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if subSvc == nil {
 		subSvc = subtitle.NewService(cfg.Store, nil, logger, nil)
 	}
-	if cfg.Library != nil {
-		subSvc.SetMovieLocker(cfg.Library.LockMovie)
-	}
 
 	idxFactory := cfg.IndexerFactory
 	if idxFactory == nil {
@@ -240,9 +237,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if err := s.loadSupersededAPIKeys(context.Background()); err != nil {
 		return nil, fmt.Errorf("load superseded api key fingerprints: %w", err)
-	}
-	if s.store != nil {
-		s.reconcilePendingMovieMoves(context.Background())
 	}
 
 	s.registerRoutes()

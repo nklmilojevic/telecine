@@ -10,15 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -1948,9 +1947,7 @@ func requireTestSymlink(t *testing.T, target, link string) {
 	if err == nil {
 		return
 	}
-	const windowsPrivilegeNotHeld = syscall.Errno(1314)
-	if errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) ||
-		(runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld)) {
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	t.Fatalf("create symlink %q: %v", link, err)
@@ -2028,7 +2025,7 @@ func TestMoveFilesContainment(t *testing.T) {
 		if _, err := h.store.WriterDB().ExecContext(ctx, `UPDATE movies SET path = ? WHERE id = ?`, outsideOld, movie.ID); err != nil {
 			t.Fatalf("set movie path to outsideOld: %v", err)
 		}
-		_, _, moveErr := h.srv.updateMovieWithOptionalMove(ctx, outsideOld, domain.Movie{
+		_, moveErr := h.srv.updateMovieWithOptionalMove(ctx, outsideOld, domain.Movie{
 			ID:               movie.ID,
 			TMDBID:           movie.TMDBID,
 			Title:            movie.Title,
@@ -2117,5 +2114,60 @@ func TestMovieMoveCanRetryAfterOccupiedDestination(t *testing.T) {
 	assertPaths(destination)
 	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("old movie file still present: %v", err)
+	}
+}
+
+func TestPagingSecretFieldWebhookHeaderAndAudioBitrateEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	// Finding #28: paginateSlice with page = math.MaxInt.
+	res := paginateSlice([]string{"a", "b"}, PagingParams{Page: math.MaxInt, PageSize: 20})
+	if res.TotalRecords != 2 || len(res.Records) != 0 {
+		t.Fatalf("paginateSlice(MaxInt) unexpected: %+v", res)
+	}
+
+	// Finding #29a: fieldIndex.secret returns "" when s == maskedSecret && existingVal == "".
+	fi := indexFields([]FieldResource{{Name: "password", Value: maskedSecret}})
+	if got := fi.secret("", "password"); got != "" {
+		t.Fatalf("fieldIndex.secret('', maskedSecret) = %q, want empty string", got)
+	}
+	if got := fi.secret("real-secret", "password"); got != "real-secret" {
+		t.Fatalf("fieldIndex.secret('real-secret', maskedSecret) = %q, want 'real-secret'", got)
+	}
+
+	// Finding #29b: parseWebhookFields skips nil/missing key and defaults nil value to "".
+	whFields := indexFields([]FieldResource{
+		{Name: "url", Value: "https://hooks.example.com/radarr"},
+		{Name: "headers", Value: []any{
+			map[string]any{"key": nil, "value": "should-skip"},
+			map[string]any{"value": "missing-key-should-skip"},
+			map[string]any{"key": "X-Empty", "value": nil},
+			map[string]any{"key": "X-Real", "value": "val"},
+		}},
+	})
+	wh, err := parseWebhookFields(whFields, nil)
+	if err != nil {
+		t.Fatalf("parseWebhookFields: %v", err)
+	}
+	if len(wh.Headers) != 2 {
+		t.Fatalf("expected 2 valid headers, got %+v", wh.Headers)
+	}
+	if wh.Headers[0].Key != "X-Empty" || wh.Headers[0].Value != "" {
+		t.Fatalf("expected X-Empty with empty value (not <nil>), got %+v", wh.Headers[0])
+	}
+	if wh.Headers[1].Key != "X-Real" || wh.Headers[1].Value != "val" {
+		t.Fatalf("expected X-Real=val, got %+v", wh.Headers[1])
+	}
+
+	// Finding #30: MediaInfoResource.AudioBitrate populated from primaryAudio.Bitrate.
+	mi := &domain.MediaInfo{
+		AudioStreams: []domain.AudioStream{
+			{Format: "DTS", Channels: 6, Bitrate: 1509000, Language: "eng"},
+		},
+		VideoBitrate: 25000000,
+	}
+	miRes := mediaInfoToResource(mi, "Inception.2010.1080p.BluRay.DTS-GRP")
+	if miRes == nil || miRes.AudioBitrate != 1509000 {
+		t.Fatalf("expected MediaInfoResource.AudioBitrate=1509000, got %+v", miRes)
 	}
 }

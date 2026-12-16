@@ -33,6 +33,8 @@ type Store struct {
 	readQ  *sqlc.Queries
 	writeQ *sqlc.Queries
 	path   string
+
+	beforeCommit func()
 }
 
 // Open opens the SQLite database at dbPath, configures WAL and required pragmas on the writer pool,
@@ -142,9 +144,16 @@ func (s *Store) ReaderDB() *sql.DB {
 	return s.reader
 }
 
+// SetCommitHook installs fn to run before every WithTx and WithDurableTx commit.
+// Only the crash harness sets it, to stop the process at a commit boundary.
+// It must be set before the store is shared with other goroutines.
+func (s *Store) SetCommitHook(fn func()) {
+	s.beforeCommit = fn
+}
+
 // WithTx executes fn inside a serialized write transaction and commits if fn returns nil.
 func (s *Store) WithTx(ctx context.Context, fn func(q *sqlc.Queries) error) error {
-	return withWriteTx(ctx, s.writer.BeginTx, fn)
+	return withWriteTx(ctx, s.writer.BeginTx, s.beforeCommit, fn)
 }
 
 // WithDurableTx uses synchronous=FULL so SQLite syncs the WAL on commit.
@@ -163,10 +172,10 @@ func (s *Store) WithDurableTx(ctx context.Context, fn func(q *sqlc.Queries) erro
 	if _, err := conn.ExecContext(ctx, `PRAGMA synchronous = FULL`); err != nil {
 		return fmt.Errorf("enable durable writes: %w", err)
 	}
-	return withWriteTx(ctx, conn.BeginTx, fn)
+	return withWriteTx(ctx, conn.BeginTx, s.beforeCommit, fn)
 }
 
-func withWriteTx(ctx context.Context, beginTx func(context.Context, *sql.TxOptions) (*sql.Tx, error), fn func(q *sqlc.Queries) error) error {
+func withWriteTx(ctx context.Context, beginTx func(context.Context, *sql.TxOptions) (*sql.Tx, error), beforeCommit func(), fn func(q *sqlc.Queries) error) error {
 	tx, err := beginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin write tx: %w", err)
@@ -177,6 +186,9 @@ func withWriteTx(ctx context.Context, beginTx func(context.Context, *sql.TxOptio
 
 	if err := fn(sqlc.New(tx)); err != nil {
 		return err
+	}
+	if beforeCommit != nil {
+		beforeCommit()
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit write tx: %w", err)
