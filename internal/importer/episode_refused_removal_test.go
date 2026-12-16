@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
@@ -52,13 +53,17 @@ func TestARefusedSubtitleRemovalDoesNotHoldALaterDownloadOfTheSamePath(t *testin
 	if _, err := imp.ImportEpisodeDownload(ctx, moved); err != nil || !replaced {
 		t.Fatalf("move = %v, replaced = %v", err, replaced)
 	}
-	if err := finishAndProve(t, imp, env.store, moved, env.series.Path, mustEvalPath(t, dir)); err == nil {
-		t.Fatal("the download holding the refused subtitle was proven imported")
+	if err := finishAndProve(t, imp, env.store, moved, env.series.Path, mustEvalPath(t, dir)); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) || !strings.Contains(err.Error(), "was kept in the download") {
+		t.Fatalf("removal proof = %v; want the refused subtitle to keep the download", err)
 	}
 
-	// The user takes the kept subtitle out; a later download reuses the folder.
+	// The user takes the kept subtitle out, which releases that download; a
+	// later download reuses the folder.
 	if err := os.Remove(subtitle); err != nil {
 		t.Fatal(err)
+	}
+	if err := prove(t, imp, env.store, moved, env.series.Path, mustEvalPath(t, dir)); err != nil {
+		t.Fatalf("removal proof once the kept subtitle is gone = %v", err)
 	}
 	generateTestVideo(t, filepath.Join(dir, "Severance.S01E02.1080p.WEB-DL.x264-GRP.mkv"), 2, env.now.Add(-time.Minute))
 	writeAged(t, env, subtitle, "english again")
@@ -100,8 +105,8 @@ func TestARolledBackMoveDoesNotHoldTheDownloadALaterImportCompletes(t *testing.T
 
 	restore := failJobCommit(t, env.store)
 	move := withJob(t, env.store, grabbedRequest(env, dir, "LINKED", 0, importer.TransferModeMove))
-	if _, err := imp.ImportEpisodeDownload(ctx, move); err == nil {
-		t.Fatal("the move committed despite the commit failure")
+	if _, err := imp.ImportEpisodeDownload(ctx, move); err == nil || !strings.Contains(err.Error(), "simulated commit failure") {
+		t.Fatalf("move = %v; want it rolled back at its commit", err)
 	}
 	restore()
 
@@ -160,6 +165,10 @@ func TestASubtitleARetryCouldNotInstallKeepsTheDownload(t *testing.T) {
 	}
 	if err := finishAndProve(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err == nil || !strings.Contains(err.Error(), filepath.Base(subtitle)) {
 		t.Fatalf("removal proof = %v; want the subtitle left in the download to keep it", err)
+	}
+	// The job completed: the refusal came from the removal proof itself.
+	if state := jobState(t, env.store, retry.JobID); state != domain.DownloadJobImported {
+		t.Fatalf("job state = %s, want imported", state)
 	}
 	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
 		t.Fatalf("subtitle in the download = %q, %v", got, err)
