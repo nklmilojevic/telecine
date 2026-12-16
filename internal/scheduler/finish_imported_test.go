@@ -297,3 +297,43 @@ func TestATVImportsUnfinishedCleanupIsRetriedUntilItFinishes(t *testing.T) {
 		t.Fatalf("removed %v after another poll, want one removal", removed)
 	}
 }
+
+// Movies and TV each follow their own completed-download handling: with
+// one on and the other off, one poll imports only the enabled media's
+// download and leaves the other's job completed.
+func TestCompletedDownloadHandlingIsPerMedia(t *testing.T) {
+	for _, movieOn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("movies=%v", movieOn), func(t *testing.T) {
+			w := newGoldenWorld(t, goldenMovie)
+			_, series, _ := seedTestSeriesAndEpisodes(t, w.st, filepath.Join(w.base, "tv"), "Fallout", 424823, 1, 1)
+			w.series = series
+			for key, on := range map[string]bool{"mediamanagement": movieOn, "tv_mediamanagement": !movieOn} {
+				w.exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, 't')
+					ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, key, fmt.Sprintf(`{"enableCompletedDownloadHandling":%v}`, on))
+			}
+			movie, episode := goldenMovie.title("1080p.WEB-DL.x264", 1), goldenTV.title("1080p.WEB-DL.x264", 1)
+			if err := goldenMovie.grab(w, movie); err != nil {
+				t.Fatal(err)
+			}
+			if err := goldenTV.grab(w, episode); err != nil {
+				t.Fatal(err)
+			}
+			w.video(movie)
+			w.video(episode)
+			tvItem := w.item(episode, download.ItemStatusCompleted, w.at(time.Minute))
+			tvItem.Category = "tv"
+			w.list(w.item(movie, download.ItemStatusCompleted, w.at(0)), tvItem)
+			if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+				t.Fatal(err)
+			}
+			states := map[string]string{}
+			for _, r := range w.rows(`SELECT media_type, state FROM download_jobs`) {
+				states[fmt.Sprint(r["media_type"])] = fmt.Sprint(r["state"])
+			}
+			want := map[bool]string{true: "imported", false: "completed"}
+			if states["movie"] != want[movieOn] || states["series"] != want[!movieOn] {
+				t.Fatalf("job states %v, want movie %s and series %s", states, want[movieOn], want[!movieOn])
+			}
+		})
+	}
+}
