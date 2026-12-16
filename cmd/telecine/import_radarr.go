@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
 	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -280,6 +281,19 @@ func executeImportRadarr(
 ) (radarrimport.Report, error) {
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
+	}
+	if !opts.dryRun && !opts.skipMissingFiles {
+		// An import the missing files would refuse must not first write
+		// the destination's config or create its database: preview first.
+		preview := opts
+		preview.dryRun, preview.preserveAPIKey = true, false
+		report, err := executeImportRadarr(ctx, preview, lookupEnv)
+		if err != nil {
+			return radarrimport.Report{}, err
+		}
+		if err := migrationfiles.Confirmed(report.MissingFiles, false, ""); err != nil {
+			return report, err
+		}
 	}
 
 	cfg, initBase, telecineCfgPath, unlock, err := prepareTelecineImportConfig(ctx, telecineImportPathOpts{

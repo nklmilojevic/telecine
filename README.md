@@ -138,6 +138,8 @@ telecine import-bazarr   --backup /path/to/bazarr_backup.zip    --data-dir /conf
 printf '%s\n' "$BAZARR_API_KEY" | telecine import-bazarr --url http://bazarr:6767 --api-key-stdin --data-dir /config --dry-run
 ```
 
+Radarr and Sonarr imports check every movie and episode file the backup lists against disk, at the path the backup records. A preview (`--dry-run`) lists each file that is missing with its likely cause, and an import without `--dry-run` refuses to run while any file is missing, before it writes anything. If files are missing because a library is not mounted or Telecine sees it at another path, fix the mount or path and preview again. To import the rest and leave those files out, rerun with `--skip-missing-files`: their movies and episodes are imported without a file, and the report lists what was skipped. File rows already in Telecine are never removed by an import.
+
 Re-running any import is idempotent and skips unsupported providers with an explicit summary. For Bazarr, live API imports migrate settings, providers, language profiles, and movie/series profile assignments; supply a backup `.zip` (or `--from-db bazarr.db`) to also migrate subtitle history and blocklist.
 
 For `import-radarr --dry-run` against an existing Telecine database, allow enough space in the system temporary directory for a private database copy, including WAL data. On Unix, set `TMPDIR` to use another volume.
