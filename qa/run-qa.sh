@@ -7,42 +7,40 @@ TELECINE_BIN="${ROOT_DIR}/bin/telecine"
 SANDBOX_BIN="${ROOT_DIR}/bin/qa-sandbox"
 SANDBOX_PID=""
 
-# The work dir is deleted on exit, so it must be a directory this run
-# creates. QA_WORK_DIR may name a new path, or an empty directory, which is
-# kept; never ".", ".." or a directory that already holds files.
-WORK_DIR_CREATED=""
+# Only a scratch dir this run makes with mktemp is deleted on exit. A
+# QA_WORK_DIR the caller names is never deleted, however its path resolves;
+# it is created if absent, and ".", ".." and a directory that already holds
+# files are refused so a run does not mix its files into the caller's.
+SCRATCH_WORK_DIR=""
 if [[ -n "${QA_WORK_DIR:-}" ]]; then
-  WORK_DIR="${QA_WORK_DIR}"
-  case "/${WORK_DIR%/}" in
+  case "/${QA_WORK_DIR%/}" in
     */. | */..)
       echo "[qa] Refusing QA_WORK_DIR=${QA_WORK_DIR}: . and .. are not scratch directories" >&2
       exit 2
       ;;
   esac
-  if [[ -e "${WORK_DIR}" ]]; then
-    if [[ ! -d "${WORK_DIR}" || -n "$(ls -A -- "${WORK_DIR}")" ]]; then
-      echo "[qa] Refusing QA_WORK_DIR=${QA_WORK_DIR}: it exists and is not an empty directory" >&2
-      exit 2
-    fi
-  else
-    mkdir -p -- "${WORK_DIR}"
-    WORK_DIR_CREATED=1
+  if [[ -e "${QA_WORK_DIR}" && ( ! -d "${QA_WORK_DIR}" || -n "$(ls -A -- "${QA_WORK_DIR}")" ) ]]; then
+    echo "[qa] Refusing QA_WORK_DIR=${QA_WORK_DIR}: it exists and is not an empty directory" >&2
+    exit 2
   fi
+  mkdir -p -- "${QA_WORK_DIR}"
+  # Absolute and physical (as is the scratch dir below), so the sandbox,
+  # doctor and the Node runner (which runs from ROOT_DIR) all see the same
+  # directory.
+  WORK_DIR="$(CDPATH='' cd -P -- "${QA_WORK_DIR}" >/dev/null && pwd -P)"
+  echo "[qa] Using QA_WORK_DIR ${WORK_DIR}; it is kept after the run"
 else
-  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/telecine-qa-XXXXXX")"
-  WORK_DIR_CREATED=1
+  SCRATCH_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/telecine-qa-XXXXXX")"
+  WORK_DIR="$(CDPATH='' cd -P -- "${SCRATCH_WORK_DIR}" >/dev/null && pwd -P)"
 fi
-# Absolute, so the sandbox, doctor and the Node runner (which runs from
-# ROOT_DIR) all see the same directory however QA_WORK_DIR was given.
-WORK_DIR="$(CDPATH= cd -- "${WORK_DIR}" >/dev/null && pwd)"
 
 cleanup() {
   if [[ -n "${SANDBOX_PID}" ]] && kill -0 "${SANDBOX_PID}" 2>/dev/null; then
     kill -TERM "${SANDBOX_PID}" 2>/dev/null || true
     wait "${SANDBOX_PID}" 2>/dev/null || true
   fi
-  if [[ -z "${QA_KEEP_WORK_DIR:-}" && -n "${WORK_DIR_CREATED}" ]]; then
-    rm -rf -- "${WORK_DIR}"
+  if [[ -z "${QA_KEEP_WORK_DIR:-}" && -n "${SCRATCH_WORK_DIR}" ]]; then
+    rm -rf -- "${SCRATCH_WORK_DIR}"
   fi
 }
 trap cleanup EXIT INT TERM
