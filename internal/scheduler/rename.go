@@ -41,7 +41,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		return 0, fmt.Errorf("movie %d not found", movieID)
 	}
 
-	roots, err := s.loadRootFolders(ctx)
+	roots, err := s.loadMediaRootFolders(ctx, domain.MediaTypeMovie)
 	if err != nil {
 		return 0, err
 	}

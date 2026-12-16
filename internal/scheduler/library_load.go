@@ -451,6 +451,43 @@ func (s *Service) loadRootFolders(ctx context.Context) ([]string, error) {
 	return roots, nil
 }
 
+// loadMediaRootFolders returns the root folders of mediaType: those
+// registered for it and the configured ones. With neither, it is every
+// registered root, as before roots had a media type.
+func (s *Service) loadMediaRootFolders(ctx context.Context, mediaType domain.MediaType) ([]string, error) {
+	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list root folders: %w", err)
+	}
+	var typed, all []string
+	seenTyped, seenAll := make(map[string]struct{}), make(map[string]struct{})
+	add := func(dst *[]string, seen map[string]struct{}, p string) {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		if _, ok := seen[cleaned]; ok {
+			return
+		}
+		seen[cleaned] = struct{}{}
+		*dst = append(*dst, cleaned)
+	}
+	for _, r := range rows {
+		add(&all, seenAll, r.Path)
+		if strings.EqualFold(r.MediaType, string(mediaType)) {
+			add(&typed, seenTyped, r.Path)
+		}
+	}
+	for _, p := range s.rootFolders {
+		add(&typed, seenTyped, p)
+	}
+	if len(typed) > 0 {
+		return typed, nil
+	}
+	return all, nil
+}
+
 func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
 	out := loadedSettings{
 		naming:          organizer.DefaultNamingConfig(),

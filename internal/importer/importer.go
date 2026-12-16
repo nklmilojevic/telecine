@@ -243,7 +243,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	}
 	movie := movieFromSQLC(movieRow)
 
-	roots, err := imp.effectiveRootFolders(ctx)
+	roots, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return fail("Root folder lookup failed", err)
 	}
@@ -1001,7 +1001,7 @@ func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.Med
 		return fmt.Errorf("get movie %d: %w", req.MovieID, err)
 	}
 	movie := movieFromSQLC(movieRow)
-	roots, err := imp.effectiveRootFolders(ctx)
+	roots, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return err
 	}
@@ -1068,7 +1068,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	}
 	movie := movieFromSQLC(movieRow)
 
-	roots, err := imp.effectiveRootFolders(ctx)
+	roots, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1283,11 +1283,36 @@ func (imp *Importer) selectTransferMode(req ImportRequest) TransferMode {
 	return TransferModeCopy
 }
 
+// movieRootFolders returns the root folders a movie may live in: those
+// registered for movies and the configured ones, or every registered root
+// when none is registered for movies, as before roots had a media type.
+func (imp *Importer) movieRootFolders(ctx context.Context) ([]string, error) {
+	rows, err := imp.store.ReadQueries().ListRootFolders(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list root folders: %w", err)
+	}
+	movieRows := rows[:0:0]
+	for _, r := range rows {
+		if strings.EqualFold(r.MediaType, string(domain.MediaTypeMovie)) {
+			movieRows = append(movieRows, r)
+		}
+	}
+	if len(movieRows) == 0 {
+		movieRows = rows
+	}
+	return imp.rootFoldersOf(movieRows)
+}
+
 func (imp *Importer) effectiveRootFolders(ctx context.Context) ([]string, error) {
 	rows, err := imp.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list root folders: %w", err)
 	}
+	return imp.rootFoldersOf(rows)
+}
+
+// rootFoldersOf is rows' paths with the configured root folders.
+func (imp *Importer) rootFoldersOf(rows []sqlc.RootFolder) ([]string, error) {
 	seen := make(map[string]struct{})
 	var roots []string
 	add := func(p string) {

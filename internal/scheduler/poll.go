@@ -346,7 +346,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 }
 
 type importerInputs struct {
-	roots       []string
+	// movieRoots are the movie root folders; the TV importer takes every
+	// root and finds a series' own (loadSeriesRootFolders).
+	movieRoots []string
+	allRoots   []string
 	mappings    []domain.RemotePathMapping
 	settings    loadedSettings
 	qDefs       map[int]domain.QualityDefinition
@@ -361,7 +364,11 @@ func (s *Service) loadImporterInputs(
 	settings loadedSettings,
 	hasSettings bool,
 ) (importerInputs, error) {
-	roots, err := s.loadRootFolders(ctx)
+	movieRoots, err := s.loadMediaRootFolders(ctx, domain.MediaTypeMovie)
+	if err != nil {
+		return importerInputs{}, err
+	}
+	allRoots, err := s.loadRootFolders(ctx)
 	if err != nil {
 		return importerInputs{}, err
 	}
@@ -386,7 +393,8 @@ func (s *Service) loadImporterInputs(
 		return importerInputs{}, err
 	}
 	return importerInputs{
-		roots:       roots,
+		movieRoots:  movieRoots,
+		allRoots:    allRoots,
 		mappings:    mappings,
 		settings:    settings,
 		qDefs:       qDefs,
@@ -403,11 +411,12 @@ func (s *Service) buildImporterWithInputs(inputs importerInputs, mediaType domai
 	if mediaType == domain.MediaTypeSeries {
 		cfg.HardlinkEnabled = inputs.settings.tvMediaManagement.hardlinkEnabled
 		cfg.RecycleBinPath = inputs.settings.tvMediaManagement.recycleBinPath
+		cfg.RootFolders = inputs.allRoots
 	} else {
 		cfg.HardlinkEnabled = inputs.settings.hardlinkEnabled
 		cfg.RecycleBinPath = inputs.settings.recycleBinPath
+		cfg.RootFolders = inputs.movieRoots
 	}
-	cfg.RootFolders = inputs.roots
 	cfg.AllowedDownloadDirs = inputs.allowedDirs
 	cfg.RemotePathMappings = inputs.mappings
 	cfg.NamingConfig = inputs.settings.naming
