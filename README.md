@@ -34,6 +34,10 @@ Single-binary Go media manager unifying movie management (Radarr `/api/v3`), TV 
 
 CI builds and tests every change on Linux and macOS.
 
+### File permissions
+
+Telecine changes library files through a journal that moves each file into a private hold beside it before removing or recycling it. To delete, recycle, rename or replace a file, the service needs read, write and search access to the folder that holds it, and write access to every folder it removes files from. A file or folder marked immutable or append-only (`chattr +i`/`+a` on Linux, `chflags uchg`/`uappnd` on macOS) is refused before anything changes.
+
 ## Quick Start
 
 ### Docker
