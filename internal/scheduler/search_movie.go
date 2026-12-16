@@ -115,33 +115,6 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 	return grabbed, nil
 }
 
-func (s *Service) groupReleasesByMovie(releases []domain.ReleaseInfo, evalCtx decision.EvalContext) (map[int64][]domain.ReleaseInfo, error) {
-	grouped := make(map[int64][]domain.ReleaseInfo)
-	for _, rel := range releases {
-		parsed := parser.ParseMovieTitle(rel.Title)
-		var parsedVal domain.ParsedMovieInfo
-		if parsed != nil {
-			parsedVal = *parsed
-		} else {
-			parsedVal = domain.ParsedMovieInfo{
-				ReleaseTitle: rel.Title,
-				Quality:      parser.ParseQuality(rel.Title),
-				Languages:    parser.ParseLanguages(rel.Title),
-			}
-		}
-
-		movie, err := matchReleaseToLibraryMovie(parsedVal, rel, evalCtx)
-		if err != nil {
-			return nil, err
-		}
-		if movie == nil {
-			continue
-		}
-		grouped[movie.ID] = append(grouped[movie.ID], rel)
-	}
-	return grouped, nil
-}
-
 func matchReleaseToLibraryMovie(parsed domain.ParsedMovieInfo, release domain.ReleaseInfo, ctx decision.EvalContext) (*domain.Movie, error) {
 	candidates := ctx.Movies
 	if len(candidates) == 0 && ctx.Movie != nil {

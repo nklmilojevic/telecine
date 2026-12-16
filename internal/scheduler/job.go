@@ -468,6 +468,85 @@ func blocklistMetadataForJob(job sqlc.DownloadJob) blocklistMetadata {
 	return buildBlocklistMetadata(d.ClientDownloadID, d.Title, d.Protocol, d.Indexer, jobQuality(job), grabs)
 }
 
+type blocklistMetadata struct {
+	sourceTitle string
+	quality     domain.QualityModel
+	languages   []domain.Language
+	indexerName string
+	infoHash    string
+	pubDateNull sql.NullString
+}
+
+func buildBlocklistMetadata(
+	downloadID, title string,
+	protocol domain.Protocol,
+	indexerName string,
+	trackedQuality *domain.QualityModel,
+	dlHistory []domain.HistoryEvent,
+) blocklistMetadata {
+	sourceTitle := strings.TrimSpace(title)
+	quality := parser.ParseQuality(sourceTitle)
+	if trackedQuality != nil && trackedQuality.Quality.ID != 0 {
+		quality = *trackedQuality
+	}
+	langs := parser.ParseLanguages(sourceTitle)
+	var infoHash string
+	var pubDateNull sql.NullString
+
+	if grabbed := latestHistoryEventOfType(dlHistory, domain.HistoryEventGrabbed); grabbed != nil {
+		if strings.TrimSpace(grabbed.SourceTitle) != "" {
+			sourceTitle = grabbed.SourceTitle
+		}
+		if grabbed.Quality.Quality.ID != 0 {
+			quality = grabbed.Quality
+		}
+		if len(grabbed.Languages) > 0 {
+			langs = grabbed.Languages
+		}
+		if idx := grabbed.Data["indexer"]; idx != "" {
+			indexerName = idx
+		}
+		if h := grabbed.Data["torrentInfoHash"]; h != "" {
+			infoHash = strings.ToUpper(h)
+		}
+		if pd := strings.TrimSpace(grabbed.Data["publishedDate"]); pd != "" {
+			pubDateNull = sql.NullString{String: pd, Valid: true}
+		}
+	}
+
+	if infoHash == "" && protocol == domain.ProtocolTorrent && isHexHash(downloadID) {
+		infoHash = strings.ToUpper(strings.TrimSpace(downloadID))
+	}
+	if len(langs) == 0 {
+		langs = []domain.Language{domain.LanguageUnknown}
+	}
+	if sourceTitle == "" {
+		sourceTitle = downloadID
+	}
+
+	return blocklistMetadata{
+		sourceTitle: sourceTitle,
+		quality:     quality,
+		languages:   langs,
+		indexerName: indexerName,
+		infoHash:    infoHash,
+		pubDateNull: pubDateNull,
+	}
+}
+
+func latestHistoryEventOfType(events []domain.HistoryEvent, eventType domain.HistoryEventType) *domain.HistoryEvent {
+	var latest *domain.HistoryEvent
+	for i := range events {
+		if events[i].EventType != eventType {
+			continue
+		}
+		if latest == nil || events[i].Date.After(latest.Date) {
+			latest = &events[i]
+		}
+	}
+	return latest
+}
+
 // grabJob records a grab as its job, in the grab's transaction. A grab the
 // client names like a job still waiting for its item is that job: the
 // client added nothing new. A client that names no download creates none.

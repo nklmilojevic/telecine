@@ -102,8 +102,8 @@ func (s *Service) submitGrab(ctx context.Context, mediaType domain.MediaType, ta
 	if err != nil {
 		return submittedGrab{}, err
 	}
-	// The media type's own category, unless the client has none or would
-	// use the other media type's.
+	// Keep the client's category unless this media type has one configured
+	// and the client's is empty or is the other media type's distinct one.
 	own, other := entry.movieCategory, entry.tvCategory
 	if mediaType == domain.MediaTypeSeries {
 		own, other = other, own
@@ -149,6 +149,18 @@ func (s *Service) submitGrab(ctx context.Context, mediaType domain.MediaType, ta
 		infoHash = strings.ToUpper(downloadID)
 	}
 	return submittedGrab{cfg: entry.cfg, category: category, downloadID: downloadID, infoHash: infoHash}, nil
+}
+
+func (s *Service) buildIndexerClient(cfg domain.IndexerConfig, proxies []domain.IndexerProxyConfig) (indexer.Client, error) {
+	if s.hasCustomIndexerFactory {
+		return s.indexerFactory(cfg)
+	}
+	proxy := indexer.ResolveProxy(cfg.Tags, proxies)
+	httpClient, err := indexer.NewProxyHTTPClient(proxy, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return indexer.NewClient(cfg, indexer.WithHTTPClient(httpClient), indexer.WithClock(s.nowFn))
 }
 
 // grabRecord is what a submitted grab's history rows and job record.
