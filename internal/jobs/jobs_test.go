@@ -371,6 +371,9 @@ func TestAPlanAloneKeepsAFailedOrBlockedDownload(t *testing.T) {
 	if _, err := TransitionDurable(ctx, st, blocked.ID, domain.DownloadJobClientResumed, gen1, now); !errors.Is(err, ErrImportedFrom) {
 		t.Fatalf("resuming a job whose import recorded a plan: %v, want ErrImportedFrom", err)
 	}
+	if got, err := st.ReadQueries().GetDownloadJob(ctx, blocked.ID); err != nil || got.State != string(domain.DownloadJobImportBlocked) {
+		t.Fatalf("job after the refused resume: %+v, %v; want it still import_blocked", got, err)
+	}
 }
 
 // A job that failed before the client named a generation is the item's
