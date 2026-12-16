@@ -242,9 +242,9 @@ func (s *Service) blockJob(ctx context.Context, job sqlc.DownloadJob, title, msg
 // history, say) is not enough.
 const vanishMissesBeforeGone = 2
 
-// vanishJobs ends every live job of a client whose item the
-// client no longer lists: removed at once if its removal was authorised,
-// gone once listings have missed it vanishMissesBeforeGone times in a row.
+// vanishJobs ends every live job of a client whose item the client no
+// longer lists once listings have missed it vanishMissesBeforeGone times in
+// a row: removed if its removal was authorised, gone otherwise.
 func (s *Service) vanishJobs(ctx context.Context, clientID int64, seen map[int64]bool, now time.Time) (bool, error) {
 	all, err := jobs.Live(ctx, s.store.ReadQueries())
 	if err != nil {
@@ -256,7 +256,9 @@ func (s *Service) vanishJobs(ctx context.Context, clientID int64, seen map[int64
 		if job.ClientID != clientID || seen[job.ID] {
 			continue
 		}
-		if domain.DownloadJobState(job.State) != domain.DownloadJobRemovalAuthorised && s.progress.missed(job.ID) < vanishMissesBeforeGone {
+		// An authorised removal is permission, not proof the client
+		// removed anything: its item must be missed as often.
+		if s.progress.missed(job.ID) < vanishMissesBeforeGone {
 			continue
 		}
 		if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobVanish, "", now); err != nil {
@@ -274,6 +276,11 @@ func (s *Service) vanishJobs(ctx context.Context, clientID int64, seen map[int64
 func (s *Service) pollJob(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, now time.Time) error {
 	state := domain.DownloadJobState(job.State)
 	if state == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalFailed) {
+		if !p.cfg.RemoveFailedDownloads {
+			// Failed-download removal was turned off since: the cleanup
+			// waits for it to be on again, and the download stays.
+			return nil
+		}
 		// A failed download's cleanup was cut short: it is retried for the
 		// item it was authorised for.
 		return s.removeFailedAuthorised(ctx, p.client, p.cfg, job, item, now)
@@ -420,7 +427,10 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 			return err
 		}
 	}
-	return s.removeAuthorised(ctx, p.client, job, item, gen, now)
+	if err := s.removeAuthorised(ctx, p.client, job, item, gen, now); err != nil && !errors.Is(err, download.ErrReadOnly) {
+		return err
+	}
+	return nil
 }
 
 // failJob records a failed download: the release is blocklisted and

@@ -217,6 +217,22 @@ const manualBlocklistMessage = "Manually blocklisted from queue"
 // skipped.
 func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID int64, removeFromClient, blocklist, skipRedownload bool,
 	deleted func(job queueJob, p liveProgress, live bool)) error {
+	// The poll is held off from the lookup to the job's last write, so it
+	// cannot act on the job between the user's authorisation and its
+	// removal. The replacement search runs after.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.pollGate <- struct{}{}:
+	}
+	gated := true
+	release := func() {
+		if gated {
+			gated = false
+			<-s.pollGate
+		}
+	}
+	defer release()
 	qjob, ok, err := s.jobForQueueID(ctx, a.mediaType(), queueID)
 	if err != nil {
 		return err
@@ -243,6 +259,7 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 		return err
 	}
 	s.progress.drop(job.ID)
+	release()
 	deleted(qjob, p, live)
 	if !skipRedownload && blocklist {
 		a.redownload(ctx, job)
