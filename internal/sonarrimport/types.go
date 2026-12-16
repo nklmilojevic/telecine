@@ -125,7 +125,8 @@ type Report struct {
 	MaskedSecretFields []MaskedCredentialProvider `json:"maskedSecretFields"`
 	Warnings           []string                   `json:"warnings,omitempty"`
 	// MissingFiles lists episode files the source lists that are not on
-	// disk; no row is written for them and their episodes stay missing.
+	// disk; their rows are neither added nor updated, and existing rows are
+	// kept.
 	MissingFiles []migrationfiles.MissingFile `json:"missingFiles"`
 	// MissingFilesFingerprint identifies MissingFiles for ReviewedMissingFiles.
 	MissingFilesFingerprint string `json:"missingFilesFingerprint"`

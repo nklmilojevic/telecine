@@ -2,7 +2,8 @@
 // file row, that the file the source catalog lists is on disk here. A row for
 // a file that is not would break the "catalog matches disk" invariant, so the
 // migration lists such files in its preview, needs the user's confirmation and
-// then skips them: the movie or episode stays missing.
+// then skips them: their rows are neither added nor updated, and rows
+// telecine already has are kept.
 package migrationfiles
 
 import (
@@ -116,7 +117,7 @@ func FormatText(files []MissingFile) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Files missing on disk (%d; no row is written, they stay missing):\n", len(files))
+	fmt.Fprintf(&b, "Files missing on disk (%d; skipped: their file rows are neither added nor updated, existing rows are kept):\n", len(files))
 	for _, f := range files {
 		// Quoted: titles and paths come from the source catalog.
 		fmt.Fprintf(&b, "  - %q: %q (%q)\n", f.Title, f.Path, f.Cause)

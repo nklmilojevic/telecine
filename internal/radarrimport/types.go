@@ -91,7 +91,7 @@ type Report struct {
 	MaskedSecretProviders  []MaskedCredentialProvider `json:"maskedSecretProviders"`
 	Warnings               []string                   `json:"warnings,omitempty"`
 	// MissingFiles lists movie files the source lists that are not on disk;
-	// no row is written for them and the movie stays missing.
+	// their rows are neither added nor updated, and existing rows are kept.
 	MissingFiles []migrationfiles.MissingFile `json:"missingFiles"`
 	// MissingFilesFingerprint identifies MissingFiles for ReviewedMissingFiles.
 	MissingFilesFingerprint string `json:"missingFilesFingerprint"`

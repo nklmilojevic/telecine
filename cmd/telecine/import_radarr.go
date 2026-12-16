@@ -94,7 +94,7 @@ func parseImportRadarrOptions(args []string, stderr io.Writer) (importRadarrOpti
 	fs.BoolVar(&opts.preserveAPIKey, "preserve-api-key", false, "Preserve Radarr ApiKey in telecine configuration")
 	fs.BoolVar(&opts.includeHistory, "include-history", false, "Import Radarr history records")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview migration without modifying telecine database or config")
-	fs.BoolVar(&opts.skipMissingFiles, "skip-missing-files", false, "Confirm skipping the files a --dry-run lists as missing on disk; they stay missing")
+	fs.BoolVar(&opts.skipMissingFiles, "skip-missing-files", false, "Confirm skipping the files a --dry-run lists as missing on disk: their rows are neither added nor updated")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit structured JSON report")
 
 	if err := fs.Parse(args); err != nil {

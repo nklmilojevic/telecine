@@ -1232,9 +1232,9 @@
 						<span>Files missing on disk ({report.missingFiles.length})</span>
 					</h3>
 					<p class="mt-1 text-[13px] text-[#8e96a6]">
-						{report.dryRun ? 'These files will be skipped' : 'These files were skipped'}: no file is recorded for
-						them, so their {report.app === 'radarr' ? 'movies' : 'episodes'} stay missing. Check the path mapping,
-						or that the library is mounted.
+						{report.dryRun ? 'The import will skip these paths' : 'The import skipped these paths'}: their file rows are
+						neither added nor updated, and file rows Telecine already has are kept. Check the path mapping, or
+						that the library is mounted.
 					</p>
 					<ul class="mt-2.5 max-h-64 divide-y divide-[#252936]/70 overflow-y-auto text-[13px]">
 						{#each report.missingFiles as mf, idx (idx)}
