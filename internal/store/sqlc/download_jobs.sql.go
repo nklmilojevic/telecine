@@ -241,19 +241,23 @@ func (q *Queries) GetDownloadJobByGeneration(ctx context.Context, arg GetDownloa
 
 const getNewestKnownUnboundDownloadJob = `-- name: GetNewestKnownUnboundDownloadJob :one
 SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id FROM download_jobs
-WHERE client_id = ? AND download_id = ? AND generation = ''
+WHERE client_id = ?1 AND download_id = ?2 AND generation = ''
   AND state NOT IN ('removed', 'gone')
+  AND NOT (state = 'failed' AND ?3 <> '')
 ORDER BY id DESC
 LIMIT 1
 `
 
 type GetNewestKnownUnboundDownloadJobParams struct {
-	ClientID   int64  `json:"client_id"`
-	DownloadID string `json:"download_id"`
+	ClientID         int64       `json:"client_id"`
+	DownloadID       string      `json:"download_id"`
+	ListedGeneration interface{} `json:"listed_generation"`
 }
 
+// A failed job of unknown generation is the item's only while the client
+// still names no generation: once it names one, that item gets its own job.
 func (q *Queries) GetNewestKnownUnboundDownloadJob(ctx context.Context, arg GetNewestKnownUnboundDownloadJobParams) (DownloadJob, error) {
-	row := q.db.QueryRowContext(ctx, getNewestKnownUnboundDownloadJob, arg.ClientID, arg.DownloadID)
+	row := q.db.QueryRowContext(ctx, getNewestKnownUnboundDownloadJob, arg.ClientID, arg.DownloadID, arg.ListedGeneration)
 	var i DownloadJob
 	err := row.Scan(
 		&i.ID,

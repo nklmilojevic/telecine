@@ -1,6 +1,9 @@
 package jobs
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,10 +14,7 @@ import (
 )
 
 // writesJobs matches SQL that changes download_jobs rows.
-var writesJobs = regexp.MustCompile(`(?is)\b(update|insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+download_jobs\b`)
-
-// jobQueryCall matches Go code running a query that writes download_jobs.
-var jobQueryCall = regexp.MustCompile(`\.(TransitionDownloadJob|CreateDownloadJob|SetDownloadJobDetails|SetDownloadJobPlan)\(`)
+var writesJobs = regexp.MustCompile(`(?is)\b(update(\s+or\s+\w+)?|insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+download_jobs\b`)
 
 // writingQueries are the only named queries allowed to write download_jobs:
 // creation in a starting state, the compare-and-set of a transition, and
@@ -24,11 +24,24 @@ var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "Set
 // lifecycleQueries may write the lifecycle columns; the others may not.
 var lifecycleQueries = []string{"CreateDownloadJob", "TransitionDownloadJob"}
 
-// setsLifecycle matches an assignment to a lifecycle column.
-var setsLifecycle = regexp.MustCompile(`(?i)\b(state|generation|removal)\s*=`)
+// displayColumns are what each non-lifecycle writer may assign, and all it
+// may do is one UPDATE of download_jobs.
+var displayColumns = map[string][]string{
+	"SetDownloadJobDetails": {"client_download_id", "movie_id", "series_id", "episode_ids", "season_number", "release_title",
+		"protocol", "indexer", "quality_json", "size", "output_path", "status_messages", "updated_at"},
+	"SetDownloadJobPlan": {"plan_json", "updated_at"},
+}
+
+// displayUpdate is the only statement shape a non-lifecycle writer may
+// have: UPDATE download_jobs SET <assignments> WHERE ...
+var displayUpdate = regexp.MustCompile(`(?is)^\s*update\s+download_jobs\s+set\s+(.*?)\s+where\s+[^;]*;?\s*$`)
+
+// assignment is one "column = ?" of a SET list.
+var assignment = regexp.MustCompile(`(?i)^\s*([a-z_]+)\s*=\s*\?\s*$`)
 
 // sqlViolations lists the named queries in a sqlc query file that write
-// download_jobs without being one of writingQueries.
+// download_jobs without being one of writingQueries, and the
+// non-lifecycle writers that do anything but assign their display columns.
 func sqlViolations(src string) []string {
 	var out []string
 	for _, stmt := range strings.Split(src, "-- name: ")[1:] {
@@ -40,24 +53,59 @@ func sqlViolations(src string) []string {
 			out = append(out, name)
 			continue
 		}
-		set := stmt
-		if _, after, ok := strings.Cut(strings.ToUpper(stmt), "SET "); ok {
-			set, _, _ = strings.Cut(after, "WHERE")
+		if slices.Contains(lifecycleQueries, name) {
+			continue
 		}
-		if !slices.Contains(lifecycleQueries, name) && setsLifecycle.MatchString(set) {
+		if !onlyAssigns(stmt, displayColumns[name]) {
 			out = append(out, name)
 		}
 	}
 	return out
 }
 
-// goViolations reports whether Go source outside this package and the
-// generated queries writes download_jobs, by SQL or by query.
-func goViolations(src string) []string {
-	var out []string
-	for _, re := range []*regexp.Regexp{writesJobs, jobQueryCall} {
-		out = append(out, re.FindAllString(src, -1)...)
+// onlyAssigns reports whether stmt, a named query with its header and
+// comment lines, is one UPDATE of download_jobs assigning only columns.
+func onlyAssigns(stmt string, columns []string) bool {
+	var body []string
+	for i, line := range strings.Split(stmt, "\n") {
+		if i == 0 || strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
+		}
+		body = append(body, line)
 	}
+	m := displayUpdate.FindStringSubmatch(strings.Join(body, "\n"))
+	if m == nil {
+		return false
+	}
+	for _, a := range strings.Split(m[1], ",") {
+		col := assignment.FindStringSubmatch(a)
+		if col == nil || !slices.Contains(columns, strings.ToLower(col[1])) {
+			return false
+		}
+	}
+	return true
+}
+
+// goViolations reports whether Go source outside this package and the
+// generated queries writes download_jobs: by SQL, or by naming one of the
+// writing queries, called or not (a method value is a call later). src is
+// a Go file or, for the scanner's own tests, statements.
+func goViolations(src string) []string {
+	out := writesJobs.FindAllString(src, -1)
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "", src, parser.SkipObjectResolution)
+	if err != nil {
+		file, err = parser.ParseFile(fset, "", "package p\nfunc _() {\n"+src+"\n}\n", parser.SkipObjectResolution)
+	}
+	if err != nil {
+		return append(out, "unparseable Go: "+err.Error())
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && slices.Contains(writingQueries, sel.Sel.Name) {
+			out = append(out, "."+sel.Sel.Name)
+		}
+		return true
+	})
 	return out
 }
 
@@ -126,11 +174,27 @@ func TestTheSingleWriterCheckCatchesOtherWriters(t *testing.T) {
 	if got := sqlViolations(sql); !slices.Equal(got, []string{"ForceImported", "Purge", "SetDownloadJobDetails"}) {
 		t.Errorf("sql violations %v, want ForceImported, Purge and the details update that sets state", got)
 	}
+	for _, bad := range []string{
+		"-- name: Sneak :exec\nUPDATE OR IGNORE download_jobs SET state = 'imported';\n",
+		"-- name: SetDownloadJobDetails :exec\nUPDATE download_jobs SET (release_title, state) = (?, ?) WHERE id = ?;\n",
+		"-- name: SetDownloadJobDetails :exec\nDELETE FROM download_jobs WHERE id = ?;\n",
+		"-- name: SetDownloadJobPlan :exec\nUPDATE download_jobs SET plan_json = ?, removal = 'user' WHERE id = ?;\n",
+	} {
+		if got := sqlViolations(bad); len(got) != 1 {
+			t.Errorf("sql violations of %q = %v, want one", bad, got)
+		}
+	}
+	good := "-- name: SetDownloadJobPlan :execrows\n-- The plan.\nUPDATE download_jobs SET plan_json = ?, updated_at = ? WHERE id = ?;\n"
+	if got := sqlViolations(good); len(got) != 0 {
+		t.Errorf("the plan update was reported: %v", got)
+	}
 	for _, src := range []string{
 		"db.ExecContext(ctx, `UPDATE download_jobs SET state = ?`, s)",
 		"_, err := q.TransitionDownloadJob(ctx, p)",
 		"q.CreateDownloadJob(ctx, p)",
 		"`INSERT OR REPLACE INTO download_jobs`",
+		"db.ExecContext(ctx, `UPDATE OR IGNORE download_jobs SET state = ?`, s)",
+		"write := q.TransitionDownloadJob\n_, err := write(ctx, p)",
 	} {
 		if len(goViolations(src)) == 0 {
 			t.Errorf("missed a write in %q", src)
