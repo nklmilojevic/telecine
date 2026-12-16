@@ -543,3 +543,50 @@ func TestImportedSourcesFollowEachPlacementThroughItsUpgrades(t *testing.T) {
 		t.Fatalf("upgrade placement = %+v, want one successor at %q and nothing left", placed[2], libU2)
 	}
 }
+
+func TestALeftFileIsPinnedAsItWasAtIntend(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/R/movie.mkv", "release")
+	extra := e.write("downloads/R/extra.nfo", "original")
+	original, err := os.Lstat(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := e.begin()
+	g.Place(src, e.path("library/M/movie.mkv"), fsjournal.PlaceLink)
+	g.Leave(extra)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The left file is replaced after Intend.
+	if err := os.Rename(extra, extra+".orig"); err != nil {
+		t.Fatal(err)
+	}
+	e.write("downloads/R/extra.nfo", "replacement")
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, extra, "replacement")
+	placed, err := fsjournal.ImportedSources(ctx, e.st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil || len(placed) != 1 || len(placed[0].Left) != 1 {
+		t.Fatalf("imported sources = %+v, %v", placed, err)
+	}
+	left := placed[0].Left[0].ID
+	now, err := os.Lstat(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !left.Describes(original) || left.Describes(now) {
+		t.Fatalf("left identity %+v describes the original %v and the replacement %v; want only the original", left, left.Describes(original), left.Describes(now))
+	}
+	if ok, err := left.HoldsContent(ctx, extra, now); err != nil || ok {
+		t.Fatalf("left identity holds the replacement's content: %v, %v", ok, err)
+	}
+}
