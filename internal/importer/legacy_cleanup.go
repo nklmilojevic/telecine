@@ -29,9 +29,11 @@ const (
 // convertLegacyCleanup turns each pending-cleanup list an import left before
 // imports ran on the file journal into one committed journal group, removing
 // the list in the same transaction, so recovery finishes it. A list is
-// converted only when every entry is proven as recovery
-// will check it: the keeper is a catalogued file of the media that still
-// holds the recorded bytes, and each file to remove still holds its own. A
+// converted only when every entry is proven as recovery will check it: a
+// video's keeper is a catalogued file of the media, a subtitle's keeper is
+// inside the media's folder and the episode video it was recorded for still
+// verifies, every keeper still holds the recorded bytes, and each file to
+// remove still holds its own. A
 // list with any entry startup cannot prove, or cannot read, is left in place
 // and reported; it keeps the download from being removed by its client and
 // the media's files from being changed until the user resolves it. So is
@@ -992,8 +994,10 @@ func (imp *Importer) recycleBins(ctx context.Context) recycleBins {
 }
 
 // SeriesRecycleBin returns the recycle bin serving recycles series files
-// into: the TV media management setting's when it names one, even as
-// empty, and otherwise movieBin, with movieErr, the error resolving it met.
+// into. A TV media management setting that sets a recycle bin field, even
+// to an empty string, decides it: empty disables recycling, so deleted
+// series files are removed for good. Only when neither TV field is set does
+// it return movieBin and movieErr, the error resolving the movie bin met.
 func SeriesRecycleBin(ctx context.Context, q *sqlc.Queries, movieBin string, movieErr error) (string, error) {
 	row, err := q.GetSetting(ctx, "tv_mediamanagement")
 	if errors.Is(err, sql.ErrNoRows) || err == nil && strings.TrimSpace(row.ValueJson) == "" {
