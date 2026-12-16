@@ -641,7 +641,8 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 	if !ok {
 		return refuse("%q is neither in its hold nor at %q", o.src, o.recycle)
 	}
-	same := o.srcID.statMatches(fsys, info)
+	renamed := o.srcID.statMatches(fsys, info)
+	same := renamed
 	if !same && !o.recycleID.isZero() {
 		if same, err = o.recycleID.matches(ctx, fsys, o.recycle, info); err != nil {
 			return err
@@ -649,6 +650,12 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 	}
 	if !same {
 		return refuse("recycle bin entry %q is not the file recycled from %q", o.recycle, o.src)
+	}
+	if renamed {
+		// The run that renamed it may have stopped before flushing its data.
+		if err := syncFile(fsys, o.recycle, info); err != nil {
+			return err
+		}
 	}
 	return syncDirs(fsys, filepath.Dir(o.recycle))
 }
