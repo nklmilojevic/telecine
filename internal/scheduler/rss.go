@@ -81,6 +81,7 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 			return res, gerr
 		}
 
+		freeSpace := make(map[string]cachedFreeSpaceResult)
 		for _, movie := range state.movies {
 			mReleases := grouped[movie.ID]
 			if len(mReleases) == 0 {
@@ -103,6 +104,10 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 				break
 			}
 			movieCtx.Queue = queuedMovieReleases(queue, state.movieByID)
+			if ferr := s.setMovieFreeSpace(&movieCtx, movie, freeSpace); ferr != nil {
+				res.GrabErrors = append(res.GrabErrors, ferr.Error())
+				continue
+			}
 
 			decisions := s.engine.Evaluate(mReleases, movieCtx)
 			ranked := decision.PrioritizeWithContext(decisions, movieCtx)

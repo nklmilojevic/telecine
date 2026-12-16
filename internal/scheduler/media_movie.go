@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
@@ -84,6 +86,9 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 			return a.s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), a.settings.mediaManagement)
 		}
 	}
+	if err := a.importSpace(ctx, p, movie, item); err != nil {
+		return job, importOutcome{err: err, title: "Import blocked"}, nil
+	}
 	td := trackedFromJob(job, liveProgress{}, false)
 	impRes, impErr := a.imp.ImportDownload(ctx, importer.ImportRequest{
 		DownloadID: item.DownloadID, DownloadClientID: p.cfg.ID, Host: p.clientHost, Title: sourceTitle,
@@ -122,6 +127,42 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 		return job, importOutcome{err: impErr, title: refused.title}, nil
 	}
 	return job, importOutcome{err: impErr, title: "Import failed"}, nil
+}
+
+// importSpace checks that the movie's folder has room for the download
+// and the configured reserve, as a TV import does: the download's bytes
+// count unless it is linked or moved within one filesystem. A free space
+// that cannot be measured blocks the import.
+func (a *movieAdapter) importSpace(ctx context.Context, p *clientPoll, movie domain.Movie, item download.DownloadItem) error {
+	mm := a.settings.mediaManagement
+	if mm.SkipFreeSpaceCheckWhenImporting {
+		return nil
+	}
+	dest := strings.TrimSpace(movie.Path)
+	if dest == "" {
+		dest = strings.TrimSpace(movie.RootFolderPath)
+	}
+	avail, err := a.s.measureAvailableSpaceForPath(resolveExistingAncestorOrClean(dest))
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
+	}
+	if mm.MinimumFreeSpaceWhenImporting > math.MaxInt64/(1024*1024) {
+		return fmt.Errorf("%w: movie import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, mm.MinimumFreeSpaceWhenImporting)
+	}
+	need := max(mm.MinimumFreeSpaceWhenImporting, 0) * 1024 * 1024
+	mappings, err := a.s.loadRemotePathMappings(ctx)
+	if err != nil {
+		return err
+	}
+	src := importer.ApplyRemotePathMappings(p.clientHost, item.OutputPath, mappings)
+	same, serr := a.s.isSameFilesystem(src, resolveExistingAncestorOrClean(dest))
+	if serr != nil || !same || (!a.settings.hardlinkEnabled && !item.CanMoveFiles) {
+		need += max(item.TotalSize, 0)
+	}
+	if avail < need {
+		return fmt.Errorf("%w: %d bytes free at %q, %d needed to import with the configured reserve", ErrInsufficientDiskSpace, avail, dest, need)
+	}
+	return nil
 }
 
 func (a *movieAdapter) announceImport(ctx context.Context, cfg domain.DownloadClientConfig, movie domain.Movie, mf domain.MovieFile, upgrade bool, item download.DownloadItem, now time.Time) {
