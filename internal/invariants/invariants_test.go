@@ -640,3 +640,52 @@ func TestAReplaceJournaledBeforeItsBackupExistsIsNotADeletion(t *testing.T) {
 		"I2 importer:pending_cleanup:series:1 Andor/Season 01/E01.en.srt.telecine.bak",
 		"I4 importer:pending_cleanup:series:1")
 }
+
+// fileOp journals one operation of group in status, with nothing else on
+// disk or in the legacy stores.
+func (l *library) fileOp(group string, seq int, kind, status string) int64 {
+	l.t.Helper()
+	return l.insert(`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at)
+		VALUES (?, ?, 'movie', ?, ?, '', '', ?, '')`, group, seq, l.movieID, kind, status)
+}
+
+func TestAnUnfinishedJournalOperationBreaksRecoveryCompleteness(t *testing.T) {
+	l := newLibrary(t)
+	intent := l.fileOp("g1", 1, "place", "intent")
+	applied := l.fileOp("g1", 2, "retire", "applied")
+	l.fileOp("g2", 1, "place", "done")
+	l.fileOp("g3", 1, "remove_source", "aborted")
+	requireViolations(t, l, l.check(invariants.Input{}),
+		fmt.Sprintf("I4 file_ops %d place", intent),
+		fmt.Sprintf("I4 file_ops %d retire", applied))
+}
+
+func TestSnapshotsCoverTheJournal(t *testing.T) {
+	ctx := context.Background()
+	for name, change := range map[string]func(l *library, op int64){
+		"operation": func(l *library, op int64) { l.insert(`UPDATE file_ops SET finished_at = 'later' WHERE id = ?`, op) },
+		"placement": func(l *library, op int64) { l.insert(`UPDATE file_ops SET dst_identity = '{"size":1}' WHERE id = ?`, op) },
+		"leftover": func(l *library, _ int64) {
+			l.insert(`UPDATE file_op_leftovers SET identity = '{"size":2}' WHERE group_id = 'g1' AND path = '/b'`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLibrary(t)
+			op := l.fileOp("g1", 1, "place", "done")
+			l.insert(`INSERT INTO file_op_leftovers (group_id, path, identity) VALUES ('g1', '/a', '{}'), ('g1', '/b', '{}')`)
+			before, err := invariants.TakeSnapshot(ctx, l.st.ReaderDB(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change(l, op)
+			after, err := invariants.TakeSnapshot(ctx, l.st.ReaderDB(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vs := invariants.Diff(before, after)
+			if len(vs) != 1 || vs[0].Invariant != invariants.I5RecoveryIdempotent {
+				t.Fatalf("diff = %v, want one I5 violation", vs)
+			}
+		})
+	}
+}
