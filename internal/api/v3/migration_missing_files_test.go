@@ -274,3 +274,51 @@ func writeTestFile(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 }
+
+// A confirmation names the files the preview listed. If they all reappear
+// before the apply, the import would add the rows the user agreed to skip,
+// so the stale confirmation is a 409 too.
+func TestMigrationRejectsPreviewWhoseMissingFilesAllReappeared(t *testing.T) {
+	ctx := context.Background()
+	srv, key := newMigrationTestServer(t)
+	root := filepath.Join(t.TempDir(), "movies")
+	movie := filepath.Join(root, "Inception (2010)")
+	file := filepath.Join(movie, "Inception.mkv")
+	zipBytes := buildTestRadarrBackupZipWith(t, "feedface00112233445566778899aabb", append([]string{
+		"UPDATE RootFolders SET Path = '" + root + "'",
+		"UPDATE Movies SET Path = '" + movie + "'",
+	}, missingMovieFileSQL...)...)
+
+	missing, reviewed := previewFingerprint(t, doMultipartMigration(t, srv, key, "radarr_backup.zip", zipBytes, map[string]string{"dryRun": "true"}))
+	if len(missing) != 1 || missing[0].Path != file {
+		t.Fatalf("preview lists %+v, want only %s", missing, file)
+	}
+	writeTestFile(t, file)
+
+	stale := doMultipartMigration(t, srv, key, "radarr_backup.zip", zipBytes,
+		map[string]string{"dryRun": "false", "skipMissingFiles": "true", "reviewedMissingFiles": reviewed})
+	if stale.Code != http.StatusConflict || !strings.Contains(stale.Body.String(), "changed since the preview") {
+		t.Fatalf("apply after every listed file reappeared: status %d, body=%s, want 409", stale.Code, stale.Body.String())
+	}
+	if m, err := srv.store.ReadQueries().ListMovies(ctx); err != nil || len(m) != 0 {
+		t.Fatalf("rejected apply wrote %d movies (err=%v), want none", len(m), err)
+	}
+	if f, err := srv.store.ReadQueries().ListMovieFiles(ctx); err != nil || len(f) != 0 {
+		t.Fatalf("rejected apply wrote movie files %+v (err=%v), want none", f, err)
+	}
+}
+
+// The JSON parser of a route that does not read the missing-file fields
+// ignores them like any unknown field, whatever their type.
+func TestOtherMigrationRoutesIgnoreMissingFileFieldsInJSON(t *testing.T) {
+	srv, key := newMigrationTestServer(t)
+	body := `{"fromUrl":"http://127.0.0.1:1","fromApiKey":"key","dryRun":true,"skipMissingFiles":"yes","reviewedMissingFiles":123}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v3/migration/prowlarr", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Api-Key", key)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if strings.Contains(rec.Body.String(), "MissingFiles") || strings.Contains(rec.Body.String(), "invalid JSON") {
+		t.Fatalf("prowlarr JSON request rejected the fields: status %d, body=%s", rec.Code, rec.Body.String())
+	}
+}
