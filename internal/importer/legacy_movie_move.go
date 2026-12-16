@@ -81,7 +81,7 @@ func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []
 		// A restore an earlier startup left half done is finished or undone
 		// first, so the record's paths are read as they really are.
 		settled, err := j.Settle(ctx, lock)
-		report.Problems = append(report.Problems, settled.Problems...)
+		addSettled(&report, settled)
 		var r fsjournal.Report
 		if err == nil {
 			r, err = imp.convertLegacyMovieMove(ctx, j, lock, row.Key, rec)

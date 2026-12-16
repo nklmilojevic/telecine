@@ -110,7 +110,7 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 			continue
 		}
 		settled, why, err := plan.publishVerifiedStages(ctx, j, media, actions)
-		report.Problems = append(report.Problems, settled.Problems...)
+		addSettled(&report, settled)
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", row.Key, err)
 		} else if why != "" {
@@ -137,6 +137,14 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 		report.Problems = append(report.Problems, r.Problems...)
 	}
 	return report, nil
+}
+
+// addSettled adds what a settle did to report: the groups it finished are
+// not left for the recovery that reports them later.
+func addSettled(report *fsjournal.Report, settled fsjournal.Report) {
+	report.Problems = append(report.Problems, settled.Problems...)
+	report.RolledBack += settled.RolledBack
+	report.RolledForward += settled.RolledForward
 }
 
 // createDirSynced creates dir and its missing ancestors, syncing the parent

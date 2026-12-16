@@ -2,7 +2,10 @@ package importer
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 )
 
 // A moved subtitle the old code removed, whose name a later download reused,
@@ -26,5 +29,45 @@ func TestStartupRetiresALegacySourceRemovalWhoseNameALaterDownloadReused(t *test
 	e.finished(e.startup(""), key, nil, subtitle, source)
 	if got, err := os.ReadFile(source); err != nil || string(got) != "a newer english" {
 		t.Fatalf("the reused name holds %q, %v", got, err)
+	}
+}
+
+// A stage publication startup rolls back while converting legacy cleanup is
+// counted in the startup report, though recovery never sees it.
+func TestStartupCountsTheStagePublicationItRolledBackDuringConversion(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	current := filepath.Join(e.dir, season+"Severance - S01E01.de.srt")
+	aside := e.write(season+"Severance - S01E01.de.srt"+BackupFileSuffix, "alt")
+	staged := e.write(season+"Severance - S01E01.de.srt.telecine.sidecar-stage", "neu")
+	a := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, aside, current, *e.identity(aside))
+	a.KeepIdentity = e.identity(staged)
+	a.IsSidecar, a.SidecarStagePath, a.BoundVideo = true, staged, bound
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Series(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.tv)).Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Rename(staged, current)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+
+	r := e.startup("")
+	e.finished(r, key, []string{aside, staged}, video, current)
+	if r.RolledBack != 1 {
+		t.Fatalf("startup report = %+v; want the interrupted publication counted as rolled back", r)
 	}
 }

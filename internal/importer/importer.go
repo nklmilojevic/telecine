@@ -197,14 +197,17 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 	if err == nil {
 		var moves fsjournal.Report
 		moves, err = imp.convertLegacyMovieMoves(ctx, rootFolders)
-		converted.Problems = append(converted.Problems, moves.Problems...)
+		addSettled(&converted, moves)
 	}
 	if err != nil {
 		r.Problems = converted.Problems
+		r.RolledBack, r.RolledForward = converted.RolledBack, converted.RolledForward
 		return r, err
 	}
 	report, err := fsjournal.Recover(ctx, imp.store, roots)
 	r.Report = report
+	r.RolledBack += converted.RolledBack
+	r.RolledForward += converted.RolledForward
 	r.Problems = converted.Problems
 	r.Problems = append(r.Problems, report.Problems...)
 	if err != nil {
