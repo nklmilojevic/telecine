@@ -778,3 +778,18 @@ func TestRenameFilesAndSeriesRejectsEscapeBeforeMkdirAll(t *testing.T) {
 		t.Fatalf("RenameSeries created escaped directory outside root before containment check!")
 	}
 }
+
+// An episode rename needs only the TV custom formats: a movie format that
+// cannot be read does not stop it.
+func TestRenameSeriesIgnoresAnUnreadableMovieCustomFormat(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	if _, err := f.st.WriteQueries().CreateCustomFormatWithMediaType(ctx, sqlc.CreateCustomFormatWithMediaTypeParams{
+		Name: "Broken", MediaType: string(domain.MediaTypeMovie), SpecificationsJson: "{",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err != nil || n != 1 {
+		t.Fatalf("RenameSeries = %d, %v; want 1 file renamed", n, err)
+	}
+}
