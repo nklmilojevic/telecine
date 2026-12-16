@@ -522,18 +522,41 @@ func blocklistMetadataForJob(job sqlc.DownloadJob) blocklistMetadata {
 	return buildBlocklistMetadata(d.ClientDownloadID, d.Title, d.Protocol, d.Indexer, jobQuality(job), grabs)
 }
 
+// errGrabConflict is a grab the client named like a live job of another
+// movie or series: the client added nothing new for this grab.
+var errGrabConflict = errors.New("the download client named this grab like a download of another movie or series")
+
 // grabJob records a grab as its job, in the grab's transaction. A grab the
-// client names like a job still waiting for its item is that job: the
-// client added nothing new. A client that names no download creates none.
+// client names like a live job still waiting for its item, or bound to the
+// item the client already has, is that job: the client added nothing new.
+// One of another movie or series is a conflict, which rolls the grab's
+// transaction back. A client that names no download creates no job.
 func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID string, mediaType domain.MediaType, target jobs.Details,
 	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, now time.Time) (sqlc.DownloadJob, error) {
 	if strings.TrimSpace(downloadID) == "" {
 		return sqlc.DownloadJob{}, nil
 	}
-	if open, err := jobs.Find(ctx, q, clientID, downloadID, ""); err == nil && open.Generation == "" &&
-		slices.Contains([]domain.DownloadJobState{domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted,
-			domain.DownloadJobImporting, domain.DownloadJobImportBlocked}, domain.DownloadJobState(open.State)) {
-		return open, nil
+	live, err := jobs.Live(ctx, q)
+	if err != nil {
+		return sqlc.DownloadJob{}, err
+	}
+	id := jobs.NormalizeDownloadID(downloadID)
+	for _, job := range live {
+		if job.ClientID != clientID || job.DownloadID != id {
+			continue
+		}
+		// A live job of unknown generation past its import (one recorded
+		// before generations were) is not the client's item now; the grab
+		// gets its own job, which the next listing finds first.
+		open := slices.Contains([]domain.DownloadJobState{domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted,
+			domain.DownloadJobImporting, domain.DownloadJobImportBlocked}, domain.DownloadJobState(job.State))
+		if !open && job.Generation == "" {
+			continue
+		}
+		if job.MediaType != string(mediaType) || job.MovieID.Int64 != target.MovieID || job.SeriesID.Int64 != target.SeriesID {
+			return sqlc.DownloadJob{}, fmt.Errorf("%w: %s is download job %d", errGrabConflict, downloadID, job.ID)
+		}
+		return job, nil
 	}
 	grabJSON, err := json.Marshal(grab)
 	if err != nil {
