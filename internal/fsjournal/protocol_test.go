@@ -3,6 +3,7 @@ package fsjournal_test
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -165,6 +166,13 @@ func (d *failOnceDir) Open(name string) (fsjournal.File, error) {
 		err = os.Chmod(path, 0o244)
 	}
 	return f, err
+}
+
+func (d *failOnceDir) ChmodDir(name string, mode fs.FileMode) error {
+	if err := d.f.hit("chmod", filepath.Join(d.Name(), name)); err != nil {
+		return err
+	}
+	return d.Dir.ChmodDir(name, mode)
 }
 
 func (d *failOnceDir) Sync() error {

@@ -135,10 +135,11 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 
 	case KindMakeDir:
 		if atDst {
-			if dstInfo.IsDir() && o.dstID.sameInode(fsys, dstInfo) {
-				return o.dstID, syncDirs(fsys, filepath.Dir(o.dst))
+			if !dstInfo.IsDir() || !o.dstID.sameInode(fsys, dstInfo) {
+				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 			}
-			return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
+			// A retry of a publish whose mode or flush did not finish.
+			return j.finishMakeDir(ctx, o)
 		}
 		// The directory is made under a name of this op's own and recorded
 		// before it is published, so a rollback only ever removes a
@@ -170,17 +171,16 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 		}
 		err = fsys.RenameNoReplace(stage, o.dst)
 		if errors.Is(err, errors.ErrUnsupported) {
-			// A directory has no link to publish it by. Here it is made at
-			// its path and recorded after: a crash in between leaves an
-			// empty directory behind, never removes one.
-			if err := fsys.RemoveDir(stage); err != nil {
-				return Identity{}, err
-			}
-			if err = fsys.Mkdir(o.dst, 0o750); err == nil {
-				if info, err = fsys.Lstat(o.dst); err == nil {
-					o.dstID = statIdentity(fsys, info)
-					err = j.recordDstIdentity(ctx, o)
-				}
+			// A plain rename still carries the recorded inode to its name,
+			// so a crash leaves a directory rollback can prove is the op's.
+			// The name was free just now; a directory that took it since
+			// is replaced only if it is empty.
+			if _, taken, lerr := exists(fsys, o.dst); lerr != nil {
+				return Identity{}, lerr
+			} else if taken {
+				err = fs.ErrExist
+			} else {
+				err = fsys.Rename(stage, o.dst)
 			}
 		}
 		if err != nil {
@@ -189,19 +189,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			}
 			return Identity{}, err
 		}
-		if o.dirMode != nil {
-			if err := fsys.ChmodDir(o.dst, *o.dirMode); err != nil {
-				return Identity{}, err
-			}
-		}
-		if info, err = fsys.Lstat(o.dst); err != nil {
-			return Identity{}, err
-		}
-		o.dstID = statIdentity(fsys, info)
-		if err := j.recordDstIdentity(ctx, o); err != nil {
-			return Identity{}, err
-		}
-		return o.dstID, syncDirs(fsys, filepath.Dir(o.dst))
+		return j.finishMakeDir(ctx, o)
 
 	case KindRename, KindMoveDir:
 		srcInfo, atSrc, err := exists(fsys, o.src)
@@ -212,24 +200,24 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 		if err != nil {
 			return Identity{}, err
 		}
-		switch alias {
-		case aliasAtSrc:
+		if alias == aliasAtSrc {
 			if !o.srcID.sameInode(fsys, srcInfo) {
 				return Identity{}, fmt.Errorf("%q changed after it was recorded", o.src)
 			}
-			if err := fsys.Rename(o.src, o.dst); err != nil {
+			if err := renameCase(fsys, o.src, o.dst); err != nil {
 				return Identity{}, err
 			}
 			if dstInfo, err = fsys.Lstat(o.dst); err != nil {
 				return Identity{}, err
 			}
-			fallthrough
-		case aliasAtDst:
-			id := statIdentity(fsys, dstInfo)
-			id.ContentHash = o.srcID.ContentHash
-			return id, syncDirs(fsys, filepath.Dir(o.dst))
 		}
-		if !atDst || !o.srcID.sameInode(fsys, dstInfo) {
+		if alias != notAliased {
+			// One entry under either spelling: it must be the recorded one,
+			// and it gets the same checks and flushes as any rename below.
+			if !o.srcID.sameInode(fsys, dstInfo) || dstInfo.IsDir() != (o.kind == KindMoveDir) {
+				return Identity{}, fmt.Errorf("%q is not the renamed entry", o.dst)
+			}
+		} else if !atDst || !o.srcID.sameInode(fsys, dstInfo) {
 			if atDst {
 				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
 			}
@@ -336,6 +324,54 @@ func (o *op) caseAlias(fsys pathFS, srcInfo, dstInfo fs.FileInfo) (caseAliasStat
 		return aliasAtDst, nil
 	}
 	return notAliased, refuse("%q is spelled neither %q nor %q", o.src, filepath.Base(o.src), filepath.Base(o.dst))
+}
+
+// finishMakeDir checks that the published directory of a make_dir op is
+// the one it staged, gives it its mode and records it, then flushes its
+// entry. It is the end of a first publish and of a retry alike.
+func (j *Journal) finishMakeDir(ctx context.Context, o *op) (Identity, error) {
+	fsys := j.fs
+	info, err := fsys.Lstat(o.dst)
+	if err != nil {
+		return Identity{}, err
+	}
+	if !info.IsDir() || !o.dstID.sameInode(fsys, info) {
+		return Identity{}, fmt.Errorf("%q is not the directory this op staged", o.dst)
+	}
+	if o.dirMode != nil {
+		if err := fsys.ChmodDir(o.dst, *o.dirMode); err != nil {
+			return Identity{}, err
+		}
+		if info, err = fsys.Lstat(o.dst); err != nil {
+			return Identity{}, err
+		}
+		if !o.dstID.sameInode(fsys, info) {
+			return Identity{}, fmt.Errorf("%q is not the directory this op staged", o.dst)
+		}
+	}
+	o.dstID = statIdentity(fsys, info)
+	if err := j.recordDstIdentity(ctx, o); err != nil {
+		return Identity{}, err
+	}
+	return o.dstID, syncDirs(fsys, filepath.Dir(o.dst))
+}
+
+// renameCase renames an entry to another spelling of its name on a
+// case-insensitive filesystem, without replacing where the filesystem
+// allows it. Where it refuses a no-replace rename onto the entry itself,
+// both spellings still name that one entry, so a replacing rename cannot
+// replace any other.
+func renameCase(fsys pathFS, from, to string) error {
+	err := fsys.RenameNoReplace(from, to)
+	if !errors.Is(err, fs.ErrExist) && !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	a, aerr := fsys.Lstat(from)
+	b, berr := fsys.Lstat(to)
+	if aerr != nil || berr != nil || !sameEntry(fsys, a, b) {
+		return err
+	}
+	return fsys.Rename(from, to)
 }
 
 // recordDstIdentity durably records the identity of a copy before it is
@@ -462,6 +498,16 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 			}
 			return j.cleanHold(o)
 		}
+		if o.recycle != "" && !o.srcID.sameInode(fsys, srcInfo) {
+			// The file may have reached the bin before its hold was cleaned
+			// up, and its path been taken since; what is there now is not
+			// the op's to move.
+			if err := j.reachedBin(ctx, o); err == nil {
+				return j.cleanHold(o)
+			} else if !isRefusal(err) {
+				return err
+			}
+		}
 		if !srcInfo.Mode().IsRegular() {
 			return refuse("%q is not a regular file", o.src)
 		}
@@ -563,6 +609,13 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 		err = renameNoReplaceOrLink(fsys, o.hold, o.recycle)
 	}
 	if isEXDEV(err) {
+		// A held file the service cannot read can never be copied: it is
+		// kept rather than retried until someone repairs it.
+		if f, oerr := fsys.Open(o.hold); errors.Is(oerr, fs.ErrPermission) {
+			return refuse("held file %q cannot be read to copy it to %q: %v", o.hold, o.recycle, oerr)
+		} else if oerr == nil {
+			_ = f.Close()
+		}
 		// A copy that a crash interrupted left its temp file behind.
 		if err := j.removeRecycleTemp(o); err != nil {
 			return err
@@ -599,6 +652,12 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 			o.recycleID = staged
 			return j.recordRecycleIdentity(ctx, o)
 		})
+		var open *sourceOpenError
+		if errors.As(err, &open) && errors.Is(err, fs.ErrPermission) {
+			// A held file the service cannot read can never be copied: it
+			// is kept rather than retried until someone repairs it.
+			err = refuse("held file %q cannot be read to copy it to %q: %v", o.hold, o.recycle, err)
+		}
 	}
 	if errors.Is(err, fs.ErrExist) || errors.Is(err, ErrDestinationExists) {
 		err = j.recycledBefore(ctx, o, held)
@@ -695,6 +754,21 @@ func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) e
 			return err
 		}
 		if same {
+			// The copy is the op's; the held file, about to be unlinked,
+			// must still hold the bytes copied.
+			if o.recycleID.ContentHash == "" {
+				return refuse("recycle copy %q has no recorded digest to check %q against", o.recycle, o.hold)
+			}
+			ok, err := o.recycleID.sameContent(ctx, fsys, o.hold, held)
+			if errors.Is(err, fs.ErrPermission) {
+				return refuse("held file %q cannot be read to check it against %q: %v", o.hold, o.recycle, err)
+			}
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return refuse("held file %q no longer holds the bytes copied to %q", o.hold, o.recycle)
+			}
 			return nil
 		}
 	}
@@ -705,7 +779,9 @@ func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) e
 func (j *Journal) removeTemp(o *op, path string) error {
 	tmp := opTempPath(path, o.id)
 	info, ok, err := exists(j.fs, tmp)
-	if err != nil || !ok || !info.Mode().IsRegular() {
+	if err != nil || !ok || !info.Mode().IsRegular() || !o.dstID.sameInode(j.fs, info) {
+		// Only the op's recorded copy is removed here; any other file at
+		// the name is left to the startup sweep of reserved temp names.
 		return err
 	}
 	if err := j.fs.Remove(tmp); err != nil {
@@ -781,13 +857,8 @@ func (j *Journal) removeDir(o *op) error {
 	if !info.IsDir() || !o.srcID.sameInode(fsys, info) {
 		return refuse("%q is not the recorded directory", o.src)
 	}
-	entries, err := fsys.ReadDir(o.src)
-	if err != nil {
-		return err
-	}
-	if len(entries) != 0 {
-		return refuse("directory %q is not empty", o.src)
-	}
+	// rmdir refuses a directory that holds anything, and needs no access
+	// to the directory itself.
 	if err := fsys.RemoveDir(o.src); err != nil {
 		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 			return refuse("directory %q is not empty", o.src)
@@ -1026,7 +1097,7 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			if !o.srcID.sameInode(fsys, dstInfo) {
 				return refuse("%q is not the renamed entry", o.dst)
 			}
-			if err := fsys.Rename(o.dst, o.src); err != nil {
+			if err := renameCase(fsys, o.dst, o.src); err != nil {
 				return err
 			}
 			return syncDirs(fsys, filepath.Dir(o.src))
@@ -1107,13 +1178,8 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 			// removal whose sync failed makes the removal durable.
 			return syncNearest(fsys, filepath.Dir(o.dst))
 		}
-		entries, err := fsys.ReadDir(o.dst)
-		if err != nil {
-			return err
-		}
-		if len(entries) != 0 {
-			return refuse("directory %q the group made is not empty", o.dst)
-		}
+		// rmdir refuses a directory that holds anything, and needs no
+		// access to the directory itself.
 		if err := fsys.RemoveDir(o.dst); err != nil {
 			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 				return refuse("directory %q the group made is not empty", o.dst)
@@ -1168,7 +1234,6 @@ func (r *Report) settle(ctx context.Context, groupID string, o *op, path string,
 
 // rollForward completes a committed group.
 func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, report *Report) error {
-	markPlacedKeepers(ops)
 	for _, o := range ops {
 		if o.status != statusApplied {
 			continue

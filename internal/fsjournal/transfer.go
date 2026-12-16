@@ -104,6 +104,12 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 	return fsys.Remove(from)
 }
 
+// sourceOpenError is a copy that could not open its source.
+type sourceOpenError struct{ err error }
+
+func (e *sourceOpenError) Error() string { return e.err.Error() }
+func (e *sourceOpenError) Unwrap() error { return e.err }
+
 // copyMeta is which metadata a copy takes from its source.
 type copyMeta uint8
 
@@ -140,7 +146,7 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 	}
 	in, err := fsys.Open(src)
 	if err != nil {
-		return Identity{}, fmt.Errorf("open source %q: %w", src, err)
+		return Identity{}, &sourceOpenError{fmt.Errorf("open source %q: %w", src, err)}
 	}
 	defer func() { _ = in.Close() }()
 	unchanged := func() (fs.FileInfo, error) {
