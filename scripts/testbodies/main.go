@@ -239,7 +239,7 @@ func bodyHash(fset *token.FileSet, body *ast.BlockStmt) (hash.Hash, error) {
 		if tok == token.SEMICOLON {
 			lit = ";"
 		}
-		fmt.Fprintf(h, "%d %q\n", tok, lit)
+		_, _ = fmt.Fprintf(h, "%d %q\n", tok, lit) // a hash.Hash never fails to write
 	}
 }
 
