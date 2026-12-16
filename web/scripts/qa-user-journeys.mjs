@@ -1971,6 +1971,14 @@ async function main() {
 	console.log(`Telecine Pillar #2 — Playwright Full-Journey QA Suite`);
 	console.log(`Control API: ${QA_CONTROL_URL}`);
 	console.log(`Screenshots: ${SCREENSHOT_DIR}`);
+	if (Boolean(QA_TELECINE_BIN) !== Boolean(QA_DATA_DIR)) {
+		throw new Error('QA_TELECINE_BIN and QA_DATA_DIR enable telecine doctor together; set both or neither');
+	}
+	console.log(
+		QA_TELECINE_BIN
+			? `Doctor: ${QA_TELECINE_BIN} doctor --data-dir ${QA_DATA_DIR} after every journey`
+			: 'Doctor: disabled (QA_TELECINE_BIN and QA_DATA_DIR are not set); invariants are not checked'
+	);
 
 	const qa = createQaClient(QA_CONTROL_URL);
 	const state = await qa.getState();
