@@ -6,10 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/importer"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 // CheckRemovals reports I3 for removals with no proof of a complete import of
@@ -18,7 +24,8 @@ import (
 // the generation removed: on a proven import, on the user's request (any
 // generation), or as the cleanup of a failed download. For an import the
 // proof is also checked against live state: the movie's file must be in the
-// catalog and on disk, and no cleanup for the download may be pending. Call
+// catalog and on disk, and no cleanup for the download, legacy or in the
+// journal, may be pending. Call
 // it at the moment of removal; later upgrades, deletions or a reused download
 // id legitimately change that state without retracting a removal that was
 // proven.
@@ -93,11 +100,17 @@ FROM download_jobs WHERE client_id = ? AND download_id = ? AND state = 'removal_
 			if err != nil || files == 0 {
 				return false, err
 			}
+			if pending, err := journalCleanupPending(ctx, db, fsjournal.Movie(a.movieID)); err != nil || pending {
+				return false, err
+			}
 			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:movie:%d", a.movieID), downloadID)
 			return !pending, err
 		case a.removal == "import" && a.mediaType == "series" && a.seriesID > 0:
 			ok, err := episodeJobFullyImported(ctx, db, a.id, a.plan)
 			if err != nil || !ok {
+				return false, err
+			}
+			if open, err := fsjournal.HasOpenOps(ctx, sqlc.New(db), fsjournal.Series(a.seriesID)); err != nil || open {
 				return false, err
 			}
 			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:series:%d", a.seriesID), downloadID)
@@ -151,22 +164,36 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 	for src, fileID := range plan.Present {
 		videos = append(videos, video{filepath.Clean(src), fileID, plan.Videos[filepath.Clean(src)]})
 	}
-	rows, err := db.QueryContext(ctx, `SELECT src, dst FROM file_ops WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')`, jobID)
+	rows, err := db.QueryContext(ctx, `SELECT src, dst, dst_identity FROM file_ops WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')`, jobID)
 	if err != nil {
 		return false, fmt.Errorf("list placements of job %d: %w", jobID, err)
 	}
+	type placement struct{ src, dst, identity string }
+	var placements []placement
 	for rows.Next() {
-		var src, dst string
-		if err := rows.Scan(&src, &dst); err != nil {
+		var p placement
+		if err := rows.Scan(&p.src, &p.dst, &p.identity); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
-		if eps, ok := plan.Videos[filepath.Clean(src)]; ok {
-			videos = append(videos, video{filepath.Clean(src), fileAt[filepath.Clean(dst)], eps})
-		}
+		placements = append(placements, p)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return false, err
+	}
+	for _, p := range placements {
+		eps, ok := plan.Videos[filepath.Clean(p.src)]
+		if !ok {
+			continue
+		}
+		// The path may hold another file since, catalogued in its place.
+		if stands, err := placementStands(ctx, filepath.Clean(p.dst), p.identity); err != nil || !stands {
+			if err != nil {
+				return false, err
+			}
+			continue
+		}
+		videos = append(videos, video{filepath.Clean(p.src), fileAt[filepath.Clean(p.dst)], eps})
 	}
 	live := make(map[int64]bool, len(fileAt))
 	for _, id := range fileAt {
@@ -205,6 +232,53 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 		}
 	}
 	return true, nil
+}
+
+// journalCleanupPending is the journal's part of the movie cleanup an
+// import's removal waits for (importer.MovieCleanupPending): a file
+// operation of the movie is unfinished, or a source removal recovery
+// refused left its file in the download or its hold.
+func journalCleanupPending(ctx context.Context, db *sql.DB, media fsjournal.Media) (bool, error) {
+	q := sqlc.New(db)
+	if open, err := fsjournal.HasOpenOps(ctx, q, media); err != nil || open {
+		return open, err
+	}
+	refused, err := fsjournal.RefusedSourceRemovals(ctx, q, media)
+	if err != nil {
+		return false, fmt.Errorf("list refused source removals of %s: %w", media, err)
+	}
+	for _, r := range refused {
+		if (r.Src != "" && exists(r.Src)) || (r.Hold != "" && exists(r.Hold)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// placementStands reports whether the file at dst is still the one a
+// placement recorded: by inode, size and mtime for a link, and by digest
+// too when one was recorded, as ProveEpisodeDownload checks it. A
+// placement with no recorded identity proves nothing.
+func placementStands(ctx context.Context, dst, recorded string) (bool, error) {
+	var id fsjournal.Identity
+	if err := json.Unmarshal([]byte(recorded), &id); err != nil || id == (fsjournal.Identity{}) {
+		return false, nil //nolint:nilerr // an unreadable identity is not proof, not a checker failure
+	}
+	if id.ContentHash != "" {
+		ok, err := importer.MatchesRecordedIdentity(ctx, dst, json.RawMessage(recorded))
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return ok, err
+	}
+	info, err := os.Lstat(dst)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return id.Describes(info), nil
 }
 
 // liveCatalogFiles counts the catalog rows of table selected by query (which

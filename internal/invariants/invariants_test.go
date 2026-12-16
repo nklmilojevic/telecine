@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/invariants"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -325,7 +326,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 			VALUES (?, ?, ?, 'grab', 'movie', ?, ?, ?, '', '', '')`, clientID, downloadID, generation, l.movieID, state, removal)
 	}
 	// The record's own RFC 3339 precision does not matter.
-	job(7, "MOVIE", genTime.Format(time.RFC3339), "removal_authorised", "import")
+	job(7, "MOVIE", genTime.Format("2006-01-02T15:04:05.000Z07:00"), "removal_authorised", "import")
 	job(8, "FORGED", gen, "removal_authorised", "import")
 	job(7, "SOMETHING-ELSE", gen, "removal_authorised", "import")
 	job(7, "STALE", gen, "imported", "")
@@ -361,8 +362,8 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 		id := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
 			VALUES (7, ?, ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, downloadID, gen, l.series, string(raw))
 		for src, dst := range placed {
-			l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, status, created_at)
-				VALUES (?, 1, ?, 'series', ?, 'place', ?, ?, 'applied', '')`, "g-"+downloadID, id, l.series, src, dst)
+			l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
+				VALUES (?, 1, ?, 'series', ?, 'place', ?, ?, ?, 'done', '')`, "g-"+downloadID, id, l.series, src, dst, l.identity(dst))
 		}
 	}
 	tvJob := func(downloadID string, plan map[string][]int64, placed map[string]string, receipts map[string]int64) {
@@ -400,6 +401,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 		}
 		return vs
 	}
+	requireViolations(t, l, check(invariants.ClientRemoval{ClientID: 7, DownloadID: "MOVIE", Generation: gen}))
 	requireViolations(t, l, check(
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "movie", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "MOVIE", Generation: genTime.Add(time.Hour).Format(time.RFC3339Nano)},
@@ -688,4 +690,108 @@ func TestSnapshotsCoverTheJournal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// journalLibrary is a library with a movie whose catalogued file is on disk
+// and a download job authorised for removal on its import.
+func journalLibrary(t *testing.T) (*library, string) {
+	t.Helper()
+	l := newLibrary(t)
+	movie := l.write("Arrival (2016)/Arrival.mkv", "movie")
+	l.movieFile(movie, 5)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, movie_id, state, removal, added_at, created_at, updated_at)
+		VALUES (7, 'MOVIE', ?, 'grab', 'movie', ?, 'removal_authorised', 'import', '', '', '')`, gen, l.movieID)
+	return l, gen
+}
+
+func TestAMovieRemovalWaitsForTheJournalsCleanup(t *testing.T) {
+	removal := func(l *library, gen string) []invariants.Violation {
+		t.Helper()
+		vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "MOVIE", Generation: gen}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vs
+	}
+	l, gen := journalLibrary(t)
+	requireViolations(t, l, removal(l, gen))
+
+	for name, setup := range map[string]func(l *library){
+		"unfinished operation": func(l *library) {
+			l.insert(`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at)
+				VALUES ('g', 1, 'movie', ?, 'remove_source', '/dl/a.mkv', '', 'applied', '')`, l.movieID)
+		},
+		"refused source still in the download": func(l *library) {
+			src := l.write("downloads/a.mkv", "movie")
+			l.insert(`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at)
+				VALUES ('g', 1, 'movie', ?, 'remove_source', ?, '', 'aborted', '')`, l.movieID, src)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, gen := journalLibrary(t)
+			setup(l)
+			requireViolations(t, l, removal(l, gen), "I3 client 7 download MOVIE")
+		})
+	}
+	t.Run("refused source gone", func(t *testing.T) {
+		l, gen := journalLibrary(t)
+		l.insert(`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at)
+			VALUES ('g', 1, 'movie', ?, 'remove_source', '/nowhere/a.mkv', '', 'aborted', '')`, l.movieID)
+		requireViolations(t, l, removal(l, gen))
+	})
+}
+
+func TestAnEpisodePlacementProvesNothingOnceItsPathHoldsAnotherFile(t *testing.T) {
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	p := l.write("Andor/Season 01/E01.mkv", "episode")
+	fileID := l.episodeFile(p, int64(len("episode")))
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fileID)
+	placed := l.identity(p)
+	plan := fmt.Sprintf(`{"episodeIds":[%d],"videos":{"/dl/pack/e1.mkv":[%d]}}`, epID, epID)
+	jobID := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
+		VALUES ('g', 1, ?, 'series', ?, 'place', '/dl/pack/e1.mkv', ?, ?, 'done', '')`, jobID, l.series, p, placed)
+	removal := func() []invariants.Violation {
+		t.Helper()
+		vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vs
+	}
+	requireViolations(t, l, removal())
+	open := l.insert(`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at)
+		VALUES ('g2', 1, 'series', ?, 'remove_source', '/dl/pack/e1.mkv', '', 'intent', '')`, l.series)
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+	l.insert(`DELETE FROM file_ops WHERE id = ?`, open)
+	requireViolations(t, l, removal())
+	// Another file of the same size takes the path; the catalog row and
+	// the episode link stay.
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	l.write("Andor/Season 01/E01.mkv", "EPISODE")
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+
+	// A linked placement records no digest: its inode, size and mtime
+	// are what must still be there.
+	var linked fsjournal.Identity
+	if err := json.Unmarshal([]byte(l.identity(p)), &linked); err != nil {
+		t.Fatal(err)
+	}
+	linked.ContentHash = ""
+	raw, err := json.Marshal(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.insert(`UPDATE file_ops SET dst_identity = ? WHERE job_id = ?`, string(raw), jobID)
+	requireViolations(t, l, removal())
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	l.write("Andor/Season 01/E01.mkv", "EPISODE")
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
 }

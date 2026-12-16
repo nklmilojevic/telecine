@@ -23,8 +23,10 @@ import (
 var transientSuffixes = []string{".telecine.tmp", ".telecine.bak", ".telecine.sidecar-stage"}
 
 // transientPatterns are the generated dotfile names: source holds
-// (pending_cleanup.go), movie move staging (api/v3 movies.go) and the temp
-// files of the pre-journal subtitle writer, which startup recovery sweeps.
+// (fsjournal/paths.go, and importer/legacy_cleanup_record.go for the holds
+// of legacy cleanup records), legacy movie move staging
+// (importer/legacy_movie_move.go) and the temp files of the pre-journal
+// subtitle writer, which startup recovery sweeps.
 var transientPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^\.telecine-(source|moving|dest)-[0-9a-f]{16}$`),
 	regexp.MustCompile(`^\.telecine-sub-[0-9]+\.tmp$`),
