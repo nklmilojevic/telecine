@@ -1,7 +1,8 @@
 // Command testbodies checks that a change weakens no test. It hashes the
-// body of every Test, Fuzz, Benchmark and Example function in the *_test.go
-// files of a git revision and of the working tree, and fails when a test of
-// the base is missing or its body changed. A test moved to another file or
+// body of every Test, Fuzz, Benchmark and Example function (and TestMain)
+// in the *_test.go files of a git revision and of the working tree, and
+// fails when a test of the base is missing, its body changed, or it no
+// longer builds on a platform it built on. A test moved to another file or
 // package keeps its hash and passes, as does a test renamed within its
 // package. New tests are listed, as are test helpers whose bodies changed,
 // for the reviewer to read.
@@ -13,12 +14,18 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/build"
+	"go/doc"
 	"go/parser"
 	"go/printer"
+	"go/scanner"
 	"go/token"
+	"hash"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -30,12 +37,18 @@ import (
 
 // fn is one top-level function of a test file: its package directory, its
 // declared package (p and p_test share a directory), its name (with
-// receiver for methods), the hash of its printed body and whether that
-// body is empty.
+// receiver for methods), the hash of its body (and of an example's expected
+// output), whether that body is empty, and the platforms its file builds on.
 type fn struct {
 	dir, pkg, name, hash string
 	test, empty          bool
+	runs                 uint8
 }
+
+// runsWherever reports whether c runs on every platform o ran on. A test
+// moved into a _windows file or behind a narrower build constraint is not
+// the same test.
+func (o fn) runsWherever(c fn) bool { return o.runs&^c.runs == 0 }
 
 func (f fn) key() string { return f.dir + ":" + f.pkg + "." + f.name }
 
@@ -69,15 +82,16 @@ func main() {
 	}
 }
 
-// fromRevision reads every *_test.go file of a git revision.
+// fromRevision reads every *_test.go file of a git revision. Paths come
+// NUL-separated so git neither quotes nor escapes them.
 func fromRevision(rev string) ([]fn, error) {
-	out, err := exec.Command("git", "ls-tree", "-r", "--name-only", rev).Output()
+	out, err := exec.Command("git", "ls-tree", "-rz", "--name-only", rev).Output()
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", rev, err)
 	}
 	var all []fn
-	for _, name := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if !strings.HasSuffix(name, "_test.go") {
+	for _, name := range strings.Split(string(out), "\x00") {
+		if !isTestFile(name) {
 			continue
 		}
 		src, err := exec.Command("git", "show", rev+":"+name).Output()
@@ -93,44 +107,96 @@ func fromRevision(rev string) ([]fn, error) {
 	return all, nil
 }
 
-// fromWorkingTree reads every *_test.go file under root that git tracks or
-// would track.
+// fromWorkingTree reads, from disk, every *_test.go file under root that git
+// tracks or would track. Ignored files are not tests of the change, and a
+// tracked file deleted from disk is absent.
 func fromWorkingTree(root string) ([]fn, error) {
+	out, err := exec.Command("git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate").Output()
+	if err != nil {
+		return nil, fmt.Errorf("list working tree: %w", err)
+	}
 	var all []fn
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	for _, name := range strings.Split(string(out), "\x00") {
+		if !isTestFile(name) {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name)))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "node_modules", "testdata":
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(p, "_test.go") {
-			return nil
-		}
-		src, err := os.ReadFile(p)
+		fns, err := parseFile(path.Dir(name), name, src)
 		if err != nil {
-			return err
-		}
-		rel := filepath.ToSlash(p)
-		fns, err := parseFile(path.Dir(rel), rel, src)
-		if err != nil {
-			return err
+			return nil, err
 		}
 		all = append(all, fns...)
-		return nil
-	})
-	return all, err
+	}
+	return all, nil
+}
+
+// isTestFile reports whether the slash-separated path is a Go test file that
+// go test can see: go ignores testdata directories.
+func isTestFile(name string) bool {
+	if !strings.HasSuffix(name, "_test.go") {
+		return false
+	}
+	for _, part := range strings.Split(path.Dir(name), "/") {
+		if part == "testdata" || part == "node_modules" {
+			return false
+		}
+	}
+	return true
+}
+
+// platforms are the supported builds a test file can run on: Linux and
+// macOS on amd64 and arm64, with and without cgo.
+var platforms = func() []build.Context {
+	var out []build.Context
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, goarch := range []string{"amd64", "arm64"} {
+			for _, cgo := range []bool{true, false} {
+				ctx := build.Default
+				ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = goos, goarch, cgo
+				ctx.BuildTags, ctx.ToolTags, ctx.ReleaseTags = nil, nil, build.Default.ReleaseTags
+				out = append(out, ctx)
+			}
+		}
+	}
+	return out
+}()
+
+// eligibility is the set of platforms, one bit each, whose go test compiles
+// the file: its name suffix (_linux, _arm64) and its build constraints.
+func eligibility(name string, src []byte) (uint8, error) {
+	var set uint8
+	for i, ctx := range platforms {
+		ctx.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(src)), nil }
+		ok, err := ctx.MatchFile(path.Dir(name), path.Base(name))
+		if err != nil {
+			return 0, fmt.Errorf("match %s: %w", name, err)
+		}
+		if ok {
+			set |= 1 << i
+		}
+	}
+	return set, nil
 }
 
 func parseFile(dir, name string, src []byte) ([]fn, error) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, name, src, 0)
+	file, err := parser.ParseFile(fset, name, src, parser.ParseComments)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", name, err)
+	}
+	runs, err := eligibility(name, src)
+	if err != nil {
+		return nil, err
+	}
+	outputs := make(map[string]string)
+	for _, ex := range doc.Examples(file) {
+		outputs["Example"+ex.Name] = fmt.Sprintf("output %q empty %t unordered %t", ex.Output, ex.EmptyOutput, ex.Unordered)
 	}
 	var out []fn
 	for _, decl := range file.Decls {
@@ -138,17 +204,43 @@ func parseFile(dir, name string, src []byte) ([]fn, error) {
 		if !ok || fd.Body == nil {
 			continue
 		}
-		var buf bytes.Buffer
-		if err := printer.Fprint(&buf, fset, fd.Body); err != nil {
+		h, err := bodyHash(fset, fd.Body)
+		if err != nil {
 			return nil, fmt.Errorf("print %s.%s: %w", name, fd.Name.Name, err)
 		}
-		sum := sha256.Sum256(buf.Bytes())
+		if fd.Recv == nil && testKind(fd.Name.Name) == "Example" {
+			h.Write([]byte(outputs[fd.Name.Name]))
+		}
 		out = append(out, fn{
-			dir: dir, pkg: file.Name.Name, name: funcName(fd), hash: hex.EncodeToString(sum[:8]),
-			test: fd.Recv == nil && isTestName(fd.Name.Name), empty: len(fd.Body.List) == 0,
+			dir: dir, pkg: file.Name.Name, name: funcName(fd), hash: hex.EncodeToString(h.Sum(nil)[:8]),
+			test: fd.Recv == nil && isTestName(fd.Name.Name), empty: len(fd.Body.List) == 0, runs: runs,
 		})
 	}
 	return out, nil
+}
+
+// bodyHash hashes the tokens of the printed body, so layout (blank lines,
+// line breaks, comments) does not count and every token and statement
+// boundary does.
+func bodyHash(fset *token.FileSet, body *ast.BlockStmt) (hash.Hash, error) {
+	var buf bytes.Buffer
+	if err := printer.Fprint(&buf, fset, body); err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	var sc scanner.Scanner
+	file := token.NewFileSet().AddFile("", -1, buf.Len())
+	sc.Init(file, buf.Bytes(), nil, 0)
+	for {
+		_, tok, lit := sc.Scan()
+		if tok == token.EOF {
+			return h, nil
+		}
+		if tok == token.SEMICOLON {
+			lit = ";"
+		}
+		fmt.Fprintf(h, "%d %q\n", tok, lit)
+	}
 }
 
 func funcName(fd *ast.FuncDecl) string {
@@ -165,9 +257,6 @@ func isTestName(name string) bool { return testKind(name) != "" }
 // testKind is the prefix that makes name a Go test, benchmark, fuzz test or
 // example, or "" when it is none of them.
 func testKind(name string) string {
-	if name == "TestMain" {
-		return ""
-	}
 	for _, prefix := range []string{"Test", "Fuzz", "Benchmark", "Example"} {
 		if name == prefix || strings.HasPrefix(name, prefix) && !isLower(name[len(prefix):]) {
 			return prefix
@@ -187,7 +276,8 @@ type report struct {
 // compare matches every test of old to at most one test of cur: first the
 // unchanged ones at the same key, then intact moves by name and body, then
 // intact renames by package, test kind and non-empty body, and only then
-// the same-key differences, which are changes. A test of cur left
+// the same-key differences, which are changes. The first three also need
+// the test to still run on every platform it ran on. A test of cur left
 // unmatched is added.
 func compare(old, cur []fn) report {
 	used := make([]bool, len(cur))
@@ -222,7 +312,7 @@ func compare(old, cur []fn) report {
 			}
 			continue
 		}
-		if _, ok := take(curByKey[o.key()], func(c fn) bool { return c.test && c.hash == o.hash }); ok {
+		if _, ok := take(curByKey[o.key()], func(c fn) bool { return c.test && c.hash == o.hash && o.runsWherever(c) }); ok {
 			r.kept++
 			continue
 		}
@@ -230,15 +320,31 @@ func compare(old, cur []fn) report {
 	}
 	var unmoved []fn
 	for _, o := range tests {
-		if i, ok := take(curByTest[o.name+" "+o.hash], func(fn) bool { return true }); ok {
+		if i, ok := take(curByTest[o.name+" "+o.hash], o.runsWherever); ok {
 			r.moved = append(r.moved, o.key()+" -> "+cur[i].dir+":"+cur[i].pkg)
 			continue
 		}
 		unmoved = append(unmoved, o)
 	}
+	// A test whose name still has an unmatched test at its key was edited
+	// there, not renamed: tests whose name is gone pick rename targets
+	// first.
+	editedInPlace := func(o fn) bool {
+		return slices.ContainsFunc(curByKey[o.key()], func(i int) bool { return !used[i] && cur[i].test })
+	}
+	slices.SortStableFunc(unmoved, func(a, b fn) int {
+		switch ea, eb := editedInPlace(a), editedInPlace(b); {
+		case ea == eb:
+			return 0
+		case eb:
+			return -1
+		default:
+			return 1
+		}
+	})
 	var unrenamed []fn
 	for _, o := range unmoved {
-		if i, ok := take(curByBody[o.renameKey()], func(fn) bool { return true }); ok {
+		if i, ok := take(curByBody[o.renameKey()], o.runsWherever); ok {
 			r.renamed = append(r.renamed, o.key()+" -> "+cur[i].key())
 			continue
 		}

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -74,7 +77,7 @@ func TestMoved(t *testing.T) { t.Log("moved") }
 func TestOnlyTestFunctionsAreTests(t *testing.T) {
 	for name, want := range map[string]bool{
 		"TestX": true, "Test": true, "Testify": false, "FuzzParse": true, "BenchmarkPoll": true,
-		"ExampleQueue": true, "Examples": false, "helper": false, "TestMain": false,
+		"ExampleQueue": true, "Examples": false, "helper": false, "TestMain": true,
 	} {
 		if got := isTestName(name); got != want {
 			t.Errorf("isTestName(%q) = %v, want %v", name, got, want)
@@ -88,7 +91,7 @@ func checkReport(t *testing.T, r report, kept int, want map[string][]string) {
 		t.Errorf("kept = %d, want %d", r.kept, kept)
 	}
 	for name, got := range map[string][]string{
-		"changed": r.changed, "removed": r.removed, "added": r.added, "moved": r.moved, "helpers": r.helpers,
+		"changed": r.changed, "removed": r.removed, "added": r.added, "moved": r.moved, "renamed": r.renamed, "helpers": r.helpers,
 	} {
 		if !slices.Equal(got, want[name]) {
 			t.Errorf("%s = %v, want %v", name, got, want[name])
@@ -144,13 +147,11 @@ func TestOld(t *testing.T) { t.Log("replacement") }
 func TestNewEmpty(t *testing.T) {}
 `), parse(t, "b", "package p\n\nimport \"testing\"\n\nfunc TestElsewhere(t *testing.T) { t.Log(\"y\") }\n")...)
 	r := compare(old, cur)
-	checkReport(t, report{kept: r.kept, changed: r.changed, removed: r.removed, added: r.added, moved: r.moved, helpers: r.helpers}, 0, map[string][]string{
+	checkReport(t, r, 0, map[string][]string{
 		"removed": {"a:p.TestEmpty", "a:p.TestReplaced"},
 		"added":   {"a:p.TestNewEmpty", "a:p.TestOld", "b:p.TestElsewhere"},
+		"renamed": {"a:p.TestOld -> a:p.TestNew"},
 	})
-	if want := []string{"a:p.TestOld -> a:p.TestNew"}; !slices.Equal(r.renamed, want) {
-		t.Errorf("renamed = %v, want %v", r.renamed, want)
-	}
 	if out := r.String("base"); !strings.Contains(out, "1 renamed") || !strings.Contains(out, "renamed tests:\n  a:p.TestOld -> a:p.TestNew\n") {
 		t.Errorf("report does not list the rename:\n%s", out)
 	}
@@ -166,5 +167,155 @@ func TestATestTurnedIntoABenchmarkIsNotARename(t *testing.T) {
 	})
 	if len(r.renamed) != 0 {
 		t.Errorf("renamed = %v, want none", r.renamed)
+	}
+}
+
+func TestARenameNeverCrossesIntoTheExternalTestPackage(t *testing.T) {
+	old := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) { t.Log(\"x\") }\n")
+	cur := parse(t, "a", "package p_test\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) { t.Log(\"x\") }\n")
+	checkReport(t, compare(old, cur), 0, map[string][]string{
+		"removed": {"a:p.TestOld"},
+		"added":   {"a:p_test.TestNew"},
+	})
+}
+
+func TestAnEditInPlaceDoesNotStealTheRenameOfAnIdenticalTwin(t *testing.T) {
+	old := parse(t, "a", `package p
+
+import "testing"
+
+func TestA(t *testing.T) { t.Log("x") }
+
+func TestB(t *testing.T) { t.Log("x") }
+`)
+	cur := parse(t, "a", `package p
+
+import "testing"
+
+func TestA(t *testing.T) { t.Log("edited") }
+
+func TestC(t *testing.T) { t.Log("x") }
+`)
+	checkReport(t, compare(old, cur), 0, map[string][]string{
+		"changed": {"a:p.TestA"},
+		"renamed": {"a:p.TestB -> a:p.TestC"},
+	})
+}
+
+func TestBlankLinesBetweenStatementsChangeNothing(t *testing.T) {
+	old := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {\n\tt.Log(1)\n\tt.Log(2)\n}\n")
+	cur := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {\n\tt.Log(1)\n\n\t// why\n\tt.Log(2)\n}\n")
+	checkReport(t, compare(old, cur), 1, nil)
+	joined := parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {\n\tt.Log(1, 2)\n}\n")
+	checkReport(t, compare(old, joined), 0, map[string][]string{"changed": {"a:p.TestX"}})
+}
+
+func TestAnExampleIsComparedWithItsExpectedOutput(t *testing.T) {
+	example := func(directive string) []fn {
+		return parse(t, "a", "package p\n\nimport \"fmt\"\n\nfunc ExampleQueue() {\n\tfmt.Println(\"a\")\n"+directive+"}\n")
+	}
+	runnable := example("\t// Output: a\n")
+	checkReport(t, compare(runnable, example("\t// Output:\n\t// a\n")), 1, nil)
+	for name, directive := range map[string]string{
+		"removed":   "",
+		"edited":    "\t// Output: b\n",
+		"unordered": "\t// Unordered output: a\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkReport(t, compare(runnable, example(directive)), 0, map[string][]string{"changed": {"a:p.ExampleQueue"}})
+		})
+	}
+}
+
+func TestATestThatStopsRunningOnASupportedPlatformIsNotKept(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	at := func(name, src string) []fn {
+		t.Helper()
+		fns, err := parseFile(filepath.Dir(name), name, []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fns
+	}
+	old := at("a/x_test.go", src)
+	checkReport(t, compare(old, at("a/x_windows_test.go", src)), 0, map[string][]string{"changed": {"a:p.TestX"}})
+	checkReport(t, compare(old, at("a/x_test.go", "//go:build linux\n\n"+src)), 0, map[string][]string{"changed": {"a:p.TestX"}})
+	checkReport(t, compare(old, at("b/x_darwin_test.go", src)), 0, map[string][]string{"removed": {"a:p.TestX"}, "added": {"b:p.TestX"}})
+	checkReport(t, compare(old, at("b/x_test.go", "//go:build unix\n\n"+src)), 0, map[string][]string{"moved": {"a:p.TestX -> b:p"}})
+	checkReport(t, compare(at("a/x_linux_test.go", src), old), 1, nil)
+}
+
+func TestARemovedTestMainIsRemoved(t *testing.T) {
+	old := parse(t, "a", "package p\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) { os.Exit(m.Run()) }\n")
+	checkReport(t, compare(old, parse(t, "a", "package p\n")), 0, map[string][]string{"removed": {"a:p.TestMain"}})
+}
+
+func gitRepo(t *testing.T) (string, func(args ...string)) {
+	t.Helper()
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	return dir, git
+}
+
+func write(t *testing.T, name, src string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func names(fns []fn) []string {
+	var out []string
+	for _, f := range fns {
+		out = append(out, f.key())
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestARevisionsTestFileWithANonASCIINameIsRead(t *testing.T) {
+	dir, git := gitRepo(t)
+	write(t, filepath.Join(dir, "a", "fïlm_test.go"), "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {}\n")
+	git("add", ".")
+	git("commit", "-qm", "x")
+	t.Chdir(dir)
+	fns, err := fromRevision("HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(fns), []string{"a:p.TestX"}; !slices.Equal(got, want) {
+		t.Errorf("tests = %v, want %v", got, want)
+	}
+}
+
+func TestTheWorkingTreeLeavesOutIgnoredAndDeletedFiles(t *testing.T) {
+	dir, git := gitRepo(t)
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {}\n"
+	write(t, filepath.Join(dir, ".gitignore"), ".audit/\n")
+	write(t, filepath.Join(dir, "a", "x_test.go"), src)
+	git("add", ".")
+	git("commit", "-qm", "x")
+	if err := os.Remove(filepath.Join(dir, "a", "x_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, ".audit", "a", "x_test.go"), src)
+	write(t, filepath.Join(dir, "b", "y_test.go"), strings.Replace(src, "TestX", "TestY", 1))
+	write(t, filepath.Join(dir, "b", "testdata", "z_test.go"), strings.Replace(src, "TestX", "TestZ", 1))
+	fns, err := fromWorkingTree(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(fns), []string{"b:p.TestY"}; !slices.Equal(got, want) {
+		t.Errorf("tests = %v, want %v", got, want)
 	}
 }
