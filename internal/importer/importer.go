@@ -762,7 +762,11 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 	if err != nil {
 		return nil, domain.MovieFile{}, fmt.Errorf("list committed imports: %w", err)
 	}
-	if len(placed) == 0 {
+	legacy, err := legacyMovedSources(ctx, imp.store.ReadQueries(), movieID)
+	if err != nil {
+		return nil, domain.MovieFile{}, fmt.Errorf("list adopted source removals: %w", err)
+	}
+	if len(placed) == 0 && len(legacy) == 0 {
 		return nil, domain.MovieFile{}, nil
 	}
 	source = filepath.Clean(source)
@@ -826,7 +830,63 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 			return nil, domain.MovieFile{}, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
 		}
 	}
+	// A move made before the journal, whose source removal startup adopted
+	// and finished, recorded nothing it left, so it proves the download
+	// only once nothing at all is left in it.
+	if primary != "" || len(left) > 0 {
+		return nil, domain.MovieFile{}, nil
+	}
+	for _, p := range slices.Backward(legacy) {
+		if p.Src != source && !isWithinDir(source, p.Src) {
+			continue
+		}
+		if _, err := os.Lstat(p.Src); !errors.Is(err, fs.ErrNotExist) {
+			if err != nil {
+				return nil, domain.MovieFile{}, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
+			}
+			continue
+		}
+		mf, live, err := placedKeeper(ctx, rows, p, nil)
+		if err != nil {
+			return nil, domain.MovieFile{}, err
+		}
+		if live {
+			return &p, mf, nil
+		}
+	}
 	return nil, domain.MovieFile{}, nil
+}
+
+// legacyMovedSources lists the source removals of the movie that startup
+// adopted from cleanup recorded before the journal and that finished: done
+// remove_source ops of committed groups that placed nothing. Each names the
+// download file and the catalogued keeper it was verified against.
+func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]fsjournal.ImportedSource, error) {
+	rows, err := q.ListCommittedFileOpsForMedia(ctx, sqlc.ListCommittedFileOpsForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: movieID})
+	if err != nil {
+		return nil, err
+	}
+	placing := make(map[string]bool)
+	for _, row := range rows {
+		if fsjournal.Kind(row.Kind) == fsjournal.KindPlace {
+			placing[row.GroupID] = true
+		}
+	}
+	var out []fsjournal.ImportedSource
+	for _, row := range rows {
+		if fsjournal.Kind(row.Kind) != fsjournal.KindRemoveSource || row.Status != "done" || placing[row.GroupID] {
+			continue
+		}
+		var srcID, dstID fsjournal.Identity
+		if err := json.Unmarshal([]byte(row.SrcIdentity), &srcID); err != nil {
+			return nil, fmt.Errorf("op %d source identity: %w", row.ID, err)
+		}
+		if err := json.Unmarshal([]byte(row.DstIdentity), &dstID); err != nil {
+			return nil, fmt.Errorf("op %d keeper identity: %w", row.ID, err)
+		}
+		out = append(out, fsjournal.ImportedSource{Src: filepath.Clean(row.Src), Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: true})
+	}
+	return out, nil
 }
 
 // placedKeeper returns the catalog entry among rows whose file is what the
