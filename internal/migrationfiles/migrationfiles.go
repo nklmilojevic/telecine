@@ -38,10 +38,14 @@ func Cause(path string, roots []string) string {
 	if path == "" {
 		return "the backup records no path for this file"
 	}
-	info, err := os.Stat(path)
+	// Lstat, as the catalog invariant does: a symlink is not a library file
+	// even when it points at one.
+	info, err := os.Lstat(path)
 	switch {
 	case err == nil && info.Mode().IsRegular():
 		return ""
+	case err == nil && info.Mode()&fs.ModeSymlink != 0:
+		return "the path is a symbolic link, not a regular file"
 	case err == nil:
 		return "the path is not a regular file"
 	case !errors.Is(err, fs.ErrNotExist):

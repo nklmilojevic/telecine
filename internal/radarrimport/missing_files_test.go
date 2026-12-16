@@ -84,3 +84,33 @@ func TestMigrationSkipsMovieFilesMissingOnDiskOnlyWhenConfirmed(t *testing.T) {
 		})
 	}
 }
+
+// A catalog path that is a symlink to a real file is not a library file the
+// catalog invariant accepts, so the migration lists and skips it instead of
+// recording the link.
+func TestMigrationSkipsMovieFileThatIsASymlink(t *testing.T) {
+	ctx := context.Background()
+	moviesRoot := filepath.Join(t.TempDir(), "movies")
+	dbPath, configXMLPath, _ := buildSyntheticRadarrFixtureAt(t, moviesRoot)
+	target := filepath.Join(t.TempDir(), "elsewhere", "matrix.mkv")
+	writeMediaFile(t, target)
+	link := filepath.Join(moviesRoot, "The Matrix (1999)", "The Matrix (1999) Bluray-1080p.mkv")
+	if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	st := openTempStore(t)
+
+	rep, err := radarrimport.Import(ctx, st, radarrimport.Options{DBPath: dbPath, ConfigXMLPath: configXMLPath, SkipMissingFiles: true})
+	if err != nil {
+		t.Fatalf("migration: %v", err)
+	}
+	if len(rep.MissingFiles) != 1 || rep.MissingFiles[0].Path != link || !strings.Contains(rep.MissingFiles[0].Cause, "symbolic link") {
+		t.Fatalf("missing files = %+v, want %s listed as a symbolic link", rep.MissingFiles, link)
+	}
+	if files, err := st.ReadQueries().ListMovieFiles(ctx); err != nil || len(files) != 0 {
+		t.Fatalf("movie_files = %+v (err=%v), want none", files, err)
+	}
+}
