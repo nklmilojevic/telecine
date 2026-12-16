@@ -60,7 +60,7 @@ func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []
 	}
 	// The API recorded resolved paths; a root may be a symlink.
 	roots := withResolved(rootFolders)
-	j := fsjournal.New(imp.store, fsjournal.OS{}, fsjournal.WithRoots(roots...), fsjournal.WithClock(imp.cfg.Clock))
+	j := fsjournal.New(imp.store, imp.fsys(), fsjournal.WithRoots(roots...), fsjournal.WithClock(imp.cfg.Clock))
 	for _, row := range rows {
 		if !strings.HasPrefix(row.Key, legacyMovieMovePrefix) {
 			continue
@@ -84,7 +84,7 @@ func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []
 		addSettled(&report, settled)
 		var r fsjournal.Report
 		if err == nil {
-			r, err = imp.convertLegacyMovieMove(ctx, j, lock, row.Key, rec)
+			r, err = imp.convertLegacyMovieMove(ctx, j, lock, row.Key, rec, legacyRoots{configured: rootFolders, all: roots})
 		}
 		lock.Unlock()
 		if err != nil {
@@ -126,12 +126,61 @@ func (rec legacyMovieMove) invalid(rootFolders []string) string {
 	return ""
 }
 
-func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, key string, rec legacyMovieMove) (fsjournal.Report, error) {
+// legacyRoots are the root folders as configured and, with them, as they
+// resolve.
+type legacyRoots struct {
+	configured, all []string
+}
+
+// of returns the configured root dir is in, as configured, preferring the
+// most specific; the folder's parent when none is.
+func (r legacyRoots) of(dir string) string {
+	best, bestLen := "", -1
+	for _, c := range r.configured {
+		for _, base := range uniquePaths(filepath.Clean(c), physicalPath(c)) {
+			if (dir == base || isWithinDir(base, dir)) && len(base) > bestLen {
+				best, bestLen = filepath.Clean(c), len(base)
+			}
+		}
+	}
+	if best == "" {
+		return filepath.Dir(dir)
+	}
+	return best
+}
+
+// holdsRoot returns why the tree at path may not be removed or moved: it
+// is, or holds, a configured root folder.
+func (r legacyRoots) holdsRoot(path string) string {
+	for _, root := range r.all {
+		for _, p := range uniquePaths(filepath.Clean(path), physicalPath(path)) {
+			if root = filepath.Clean(root); root == p || isWithinDir(p, root) {
+				return fmt.Sprintf("%q is or holds the root folder %q", path, root)
+			}
+		}
+	}
+	return ""
+}
+
+func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, key string, rec legacyMovieMove, roots legacyRoots) (fsjournal.Report, error) {
 	forget := func(q *sqlc.Queries) error { return q.DeleteSetting(ctx, key) }
 	orig, dest := rec.OriginalPath, rec.DestPath
 	moviePath, found, err := imp.moviePath(ctx, rec.MovieID)
 	if err != nil {
 		return fsjournal.Report{}, err
+	}
+	// retain reports a move startup cannot resolve now, and keeps its
+	// record, which keeps refusing to change the movie's files.
+	retain := func(path, reason string) (fsjournal.Report, error) {
+		return fsjournal.Report{Problems: []fsjournal.Problem{{Path: path, Retry: true, Reason: reason + "; the move stays recorded"}}}, nil
+	}
+	for _, p := range []string{orig, dest, rec.StagingPath, rec.DestStagingPath} {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Lstat(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return retain(p, fmt.Sprintf("cannot inspect %q: %v", p, err))
+		}
 	}
 	// settle adopts ops with commit, after which the movie's catalog row
 	// names catalog. Any refusal among them is recorded as a kept folder
@@ -166,6 +215,49 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		return fsjournal.LegacyOp{Kind: fsjournal.KindRemoveDir, Src: path, Refuse: reason}
 	}
 	committed := found && movedTo(moviePath, dest, rec.RequestedDestPath)
+	if found && !committed && !namesPath(moviePath, orig) {
+		// The catalog has moved on since, to a path the move never named.
+		return retain(moviePath, fmt.Sprintf("the catalog names %q, neither the start %q nor the end %q of an interrupted move", moviePath, orig, dest))
+	}
+	// forgetSynced forgets a move whose folders are where they belong, once
+	// the entries naming them are durable: the old code may have stopped
+	// before it synced them.
+	forgetSynced := func(paths ...string) (fsjournal.Report, error) {
+		for _, p := range paths {
+			if err := syncDir(nearestExistingDir(filepath.Dir(p))); err != nil {
+				return retain(p, fmt.Sprintf("cannot make the entry naming %q durable: %v", p, err))
+			}
+		}
+		return adopt()
+	}
+	// restore renames from back to to, unless that would move a root
+	// folder, cross a symlink the journal does not follow, or replace
+	// what is at to; each of those keeps the record and the folder.
+	restore := func(from, to string, commit func(q *sqlc.Queries) error) (fsjournal.Report, bool, error) {
+		if why := roots.holdsRoot(from); why != "" {
+			r, err := retain(from, fmt.Sprintf("cannot restore %q to %q: %s", from, to, why))
+			return r, false, err
+		}
+		for _, p := range []string{from, to} {
+			if err := ensureNoSymlinkBelowRoot(roots.all, p); err != nil {
+				r, err := retain(p, fmt.Sprintf("cannot restore %q to %q: %v", from, to, err))
+				return r, false, err
+			}
+		}
+		err := moveDirBack(ctx, j, lock, from, to, commit)
+		if errors.Is(err, errors.ErrUnsupported) {
+			r, err := retain(from, fmt.Sprintf("cannot restore %q to %q: the filesystem cannot rename a folder without replacing what is there", from, to))
+			return r, false, err
+		}
+		return fsjournal.Report{}, err == nil, err
+	}
+	// keepSelf keeps path, guarding it by its own path, not the folder the
+	// catalog names: recovery verified that folder.
+	keepSelf := func(path, reason string) fsjournal.LegacyOp {
+		op := keep(path, reason)
+		op.Dst = path
+		return op
+	}
 
 	if rec.Mode == "direct_rename" {
 		// A direct move renamed one folder, whose identity is recorded as
@@ -180,13 +272,15 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		case committed:
 			return adopt(keep(dest, fmt.Sprintf("the catalog names %q, which is not the folder moved there from %q", dest, orig)))
 		case caseOnly && moved(dest) && spelled(dest):
-			return fsjournal.Report{}, moveDirBack(ctx, j, lock, dest, orig, forget)
+			r, _, err := restore(dest, orig, forget)
+			return r, err
 		case caseOnly && moved(orig) && spelled(orig):
-			return adopt()
+			return forgetSynced(orig)
 		case caseOnly:
 			return adopt(keep(orig, fmt.Sprintf("interrupted move of %q to %q left neither spelling as recorded", orig, dest)))
 		case moved(dest) && !present(orig):
-			return fsjournal.Report{}, moveDirBack(ctx, j, lock, dest, orig, forget)
+			r, _, err := restore(dest, orig, forget)
+			return r, err
 		case moved(dest):
 			// The folder cannot go back, so the catalog follows it: left
 			// naming orig, a later delete would take the folder there. A tree
@@ -198,16 +292,25 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 				return fsjournal.Report{Problems: []fsjournal.Problem{{Path: dest, Retry: true,
 					Reason: fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken, and it cannot become the movie's folder: %s", dest, orig, reason)}}}, nil
 			}
-			return settle(dest,
-				[]fsjournal.LegacyOp{keep(orig, fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken; the movie now points there", dest, orig))},
+			rels, why, err := imp.movieFileRebases(ctx, rec.MovieID, orig)
+			if err != nil {
+				return fsjournal.Report{}, err
+			} else if why != "" {
+				return retain(dest, fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken, and the movie cannot point there: %s", dest, orig, why))
+			}
+			return settle("",
+				[]fsjournal.LegacyOp{keepSelf(orig, fmt.Sprintf("interrupted move left the movie's folder at %q because %q is taken; the movie now points there", dest, orig))},
 				func(q *sqlc.Queries) error {
-					if err := pointMovieAt(ctx, q, rec.MovieID, dest); err != nil {
+					if err := pointMovieAt(ctx, q, rec.MovieID, dest, roots.of(dest), rels); err != nil {
 						return err
 					}
 					return forget(q)
 				})
 		case moved(orig):
-			return adopt()
+			return forgetSynced(orig, dest)
+		case !present(orig) && !present(dest):
+			// The volume may not be mounted yet.
+			return retain(orig, fmt.Sprintf("neither %q nor %q is there", orig, dest))
 		default:
 			return adopt(keep(orig, fmt.Sprintf("interrupted move of %q to %q left neither folder as recorded", orig, dest)))
 		}
@@ -233,11 +336,13 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			}
 			return adopt(ops...)
 		case !present(staging):
-			return adopt()
+			return forgetSynced(staging)
 		case !source(staging):
 			return adopt(keep(staging, fmt.Sprintf("staged folder %q is not the recorded one", staging)))
 		}
-		ops, err := treeRemovals(ctx, fsjournal.KindRemoveSource, staging, dest)
+		// The staged tree is the old library folder, not a download: its
+		// files are retired in favour of the copies at the destination.
+		ops, err := treeRemovals(ctx, fsjournal.KindRetire, staging, dest, roots)
 		if err != nil {
 			return fsjournal.Report{}, err
 		}
@@ -255,14 +360,20 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			return fsjournal.Report{Problems: []fsjournal.Problem{{Path: staging, Retry: true,
 				Reason: fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken, and it cannot become the movie's folder: %s", staging, orig, reason)}}}, nil
 		}
-		ops := []fsjournal.LegacyOp{keep(orig, fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken; the movie now points there", staging, orig))}
+		rels, why, err := imp.movieFileRebases(ctx, rec.MovieID, orig)
+		if err != nil {
+			return fsjournal.Report{}, err
+		} else if why != "" {
+			return retain(staging, fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken, and the movie cannot point there: %s", staging, orig, why))
+		}
+		ops := []fsjournal.LegacyOp{keepSelf(orig, fmt.Sprintf("interrupted move left the movie's folder staged at %q because %q is taken; the movie now points there", staging, orig))}
 		for _, p := range []string{rec.DestStagingPath, dest} {
 			if p != "" && present(p) && (p != dest || rec.HasDestIdentity) {
-				ops = append(ops, keep(p, fmt.Sprintf("copy of an interrupted move whose folder stays staged at %q", staging)))
+				ops = append(ops, keepSelf(p, fmt.Sprintf("copy of an interrupted move whose folder stays staged at %q", staging)))
 			}
 		}
-		return settle(staging, ops, func(q *sqlc.Queries) error {
-			if err := pointMovieAt(ctx, q, rec.MovieID, staging); err != nil {
+		return settle("", ops, func(q *sqlc.Queries) error {
+			if err := pointMovieAt(ctx, q, rec.MovieID, staging, roots.of(staging), rels); err != nil {
 				return err
 			}
 			return forget(q)
@@ -279,11 +390,12 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		}
 		// The record stays until the copies are handled below, so a crash
 		// between the two finds the folder restored and continues.
-		if err := moveDirBack(ctx, j, lock, staging, orig, nil); err != nil {
-			return fsjournal.Report{}, err
+		if r, ok, err := restore(staging, orig, nil); err != nil || !ok {
+			return r, err
 		}
 	case !present(orig):
-		return adopt(keep(orig, fmt.Sprintf("interrupted move of %q left neither the folder nor its staged copy", orig)))
+		// The volume may not be mounted yet.
+		return retain(orig, fmt.Sprintf("interrupted move of %q left neither the folder nor its staged copy there", orig))
 	}
 	var ops []fsjournal.LegacyOp
 	if !source(orig) {
@@ -306,7 +418,7 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 		case !source(orig):
 			ops = append(ops, keep(c.path, fmt.Sprintf("copy kept because %q is not the folder the move started from", orig)))
 		default:
-			removals, err := treeRemovals(ctx, fsjournal.KindRetire, c.path, orig)
+			removals, err := treeRemovals(ctx, fsjournal.KindRetire, c.path, orig, roots)
 			if err != nil {
 				return fsjournal.Report{}, err
 			}
@@ -316,9 +428,32 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 	return adopt(ops...)
 }
 
-// pointMovieAt moves movie id and its files' rows to the folder dir, as
-// committing a move does.
-func pointMovieAt(ctx context.Context, q *sqlc.Queries, id int64, dir string) error {
+// movieFileRebases returns the path of each of the movie's files relative
+// to its folder from, or why one cannot be told: a row whose relative path
+// is not a local path is rebased from its stored path below from, and
+// otherwise cannot be.
+func (imp *Importer) movieFileRebases(ctx context.Context, id int64, from string) (map[int64]string, string, error) {
+	files, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, id)
+	if err != nil {
+		return nil, "", fmt.Errorf("list movie %d files: %w", id, err)
+	}
+	rels := make(map[int64]string, len(files))
+	for _, f := range files {
+		rel := f.RelativePath
+		if !filepath.IsLocal(rel) && f.Path != "" {
+			rel, _ = filepath.Rel(from, filepath.Clean(f.Path))
+		}
+		if !filepath.IsLocal(rel) || rel == "." {
+			return nil, fmt.Sprintf("movie file %d has no path below %q (relative path %q, path %q)", f.ID, from, f.RelativePath, f.Path), nil
+		}
+		rels[f.ID] = rel
+	}
+	return rels, "", nil
+}
+
+// pointMovieAt moves movie id, in root, and its files' rows to the folder
+// dir, as committing a move does, each file at its path in rels.
+func pointMovieAt(ctx context.Context, q *sqlc.Queries, id int64, dir, root string, rels map[int64]string) error {
 	m, err := q.GetMovie(ctx, id)
 	if err != nil {
 		return fmt.Errorf("load movie %d: %w", id, err)
@@ -326,7 +461,7 @@ func pointMovieAt(ctx context.Context, q *sqlc.Queries, id int64, dir string) er
 	if _, err := q.UpdateMovie(ctx, sqlc.UpdateMovieParams{
 		ImdbID: m.ImdbID, Title: m.Title, OriginalTitle: m.OriginalTitle, SortTitle: m.SortTitle, CleanTitle: m.CleanTitle,
 		Year: m.Year, SecondaryYear: m.SecondaryYear, Overview: m.Overview, Runtime: m.Runtime, Status: m.Status,
-		MinimumAvailability: m.MinimumAvailability, Monitored: m.Monitored, Path: dir, RootFolderPath: filepath.Dir(dir),
+		MinimumAvailability: m.MinimumAvailability, Monitored: m.Monitored, Path: dir, RootFolderPath: root,
 		QualityProfileID: m.QualityProfileID, CollectionTmdbID: m.CollectionTmdbID, CollectionTitle: m.CollectionTitle,
 		OriginalLanguageID: m.OriginalLanguageID, GenresJson: m.GenresJson, Certification: m.Certification, Studio: m.Studio,
 		Website: m.Website, YoutubeTrailerID: m.YoutubeTrailerID, Popularity: m.Popularity, RatingsJson: m.RatingsJson,
@@ -340,11 +475,12 @@ func pointMovieAt(ctx context.Context, q *sqlc.Queries, id int64, dir string) er
 		return fmt.Errorf("list movie %d files: %w", id, err)
 	}
 	for _, f := range files {
-		if !filepath.IsLocal(f.RelativePath) {
-			return fmt.Errorf("cannot move movie file %d: invalid relative path %q", f.ID, f.RelativePath)
+		rel, ok := rels[f.ID]
+		if !ok {
+			return fmt.Errorf("cannot move movie file %d: its path below the old folder was not worked out", f.ID)
 		}
 		if _, err := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
-			RelativePath: f.RelativePath, Path: filepath.Join(dir, f.RelativePath), Size: f.Size,
+			RelativePath: filepath.ToSlash(rel), Path: filepath.Join(dir, rel), Size: f.Size,
 			OriginalFilePath: f.OriginalFilePath, SceneName: f.SceneName, ReleaseGroup: f.ReleaseGroup, Edition: f.Edition,
 			QualityJson: f.QualityJson, LanguagesJson: f.LanguagesJson, IndexerFlags: f.IndexerFlags,
 			MediaInfoJson: f.MediaInfoJson, ID: f.ID,
@@ -378,6 +514,22 @@ func movedTo(moviePath, dest, requested string) bool {
 	}
 	resolved, err := filepath.EvalSymlinks(p)
 	return err == nil && resolved == dest
+}
+
+// namesPath reports whether moviePath names path: the same path, or the
+// same name in the same directory reached through a symlink. The names are
+// compared exactly, so the two spellings of a case-only move stay apart.
+func namesPath(moviePath, path string) bool {
+	m := filepath.Clean(moviePath)
+	if m == path {
+		return true
+	}
+	if filepath.Base(m) != filepath.Base(path) {
+		return false
+	}
+	a, errA := filepath.EvalSymlinks(filepath.Dir(m))
+	b, errB := filepath.EvalSymlinks(filepath.Dir(path))
+	return errA == nil && errB == nil && a == b
 }
 
 func present(path string) bool {
@@ -429,14 +581,40 @@ func moveDirBack(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.Medi
 // the same path below keepers holds its content, then its directories,
 // deepest first. A file without such a keeper is kept and reported, and so
 // is every directory above it.
-func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string) ([]fsjournal.LegacyOp, error) {
-	if reason, err := fsjournal.Unremovable(root, sameMountAs); err != nil {
+//
+// A tree that is or holds a configured root, that the service cannot read,
+// or whose parent it cannot open, is kept whole. A keeper must be another
+// file than the one it keeps, on the keepers' own mount, in a folder the
+// journal can open to verify it.
+func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string, roots legacyRoots) ([]fsjournal.LegacyOp, error) {
+	refuse := func(reason string) []fsjournal.LegacyOp {
+		return []fsjournal.LegacyOp{{Kind: fsjournal.KindRemoveDir, Src: root, Refuse: reason}}
+	}
+	if why := roots.holdsRoot(root); why != "" {
+		return refuse(why), nil
+	}
+	if d, err := os.Open(filepath.Dir(root)); err != nil {
+		return refuse(fmt.Sprintf("cannot open %q to remove %q from it: %v", filepath.Dir(root), root, err)), nil
+	} else {
+		_ = d.Close()
+	}
+	if reason, err := fsjournal.Unremovable(root, sameMountAs); errors.Is(err, fs.ErrPermission) {
+		return refuse(fmt.Sprintf("cannot read %q: %v", root, err)), nil
+	} else if err != nil {
 		return nil, err
 	} else if reason != "" {
-		return []fsjournal.LegacyOp{{Kind: fsjournal.KindRemoveDir, Src: root, Refuse: reason}}, nil
+		return refuse(reason), nil
+	}
+	keepersInfo, err := os.Lstat(filepath.Dir(keepers))
+	if err != nil {
+		return nil, err
+	}
+	keeperMount, err := sameMountAs(filepath.Dir(keepers), keepersInfo)
+	if err != nil {
+		return refuse(fmt.Sprintf("cannot tell which mount %q is on: %v", filepath.Dir(keepers), err)), nil
 	}
 	var files, dirs []fsjournal.LegacyOp
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -462,16 +640,45 @@ func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string
 		keep, kerr := captureFileIdentity(ctx, op.Dst)
 		if serr != nil || kerr != nil || src.ContentHash == "" || src.ContentHash != keep.ContentHash {
 			op.Refuse = fmt.Sprintf("%q does not hold the content of %q", op.Dst, path)
+		} else if why := independentKeeper(path, info, op.Dst, keeperMount); why != "" {
+			op.Refuse = why
 		}
 		op.SrcID, op.DstID = fsjournal.Identity(src), fsjournal.Identity(keep)
 		files = append(files, op)
 		return nil
 	})
+	if errors.Is(err, fs.ErrPermission) {
+		return refuse(fmt.Sprintf("cannot read %q: %v", root, err)), nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list %q: %w", root, err)
 	}
 	slices.Reverse(dirs)
 	return append(files, dirs...), nil
+}
+
+// independentKeeper returns why the file at keeper cannot stand in for the
+// one at path: it is the same file, reached through a bind mount or a hard
+// link, so removing one removes what the other names; it is on another
+// mount than the keepers; or the journal could not open its folder to
+// verify it before a removal.
+func independentKeeper(path string, info fs.FileInfo, keeper string, keeperMount func(string, fs.FileInfo) (bool, error)) string {
+	kinfo, err := os.Lstat(keeper)
+	if err != nil {
+		return fmt.Sprintf("cannot inspect %q: %v", keeper, err)
+	}
+	if os.SameFile(info, kinfo) {
+		return fmt.Sprintf("%q is the same file as %q, not a copy of it", keeper, path)
+	}
+	if same, err := keeperMount(keeper, kinfo); err != nil || !same {
+		return fmt.Sprintf("%q is not on the mount of the folder it keeps files for", keeper)
+	}
+	d, err := os.Open(filepath.Dir(keeper))
+	if err != nil {
+		return fmt.Sprintf("cannot open %q to verify %q: %v", filepath.Dir(keeper), keeper, err)
+	}
+	_ = d.Close()
+	return ""
 }
 
 // sameMountAs is the mount check startup runs before adopting a tree; tests
