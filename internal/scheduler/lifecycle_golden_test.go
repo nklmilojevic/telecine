@@ -61,7 +61,7 @@ type goldenMedia struct {
 	legacyKey func(w *goldenWorld) string
 	// libraryVideo puts an uncatalogued video in the first target's folder.
 	libraryVideo func(w *goldenWorld)
-	rescan    func(w *goldenWorld) (int, error)
+	rescan       func(w *goldenWorld) (int, error)
 }
 
 var goldenMovie = goldenMedia{
@@ -93,7 +93,7 @@ var goldenMovie = goldenMedia{
 	libraryVideo: func(w *goldenWorld) {
 		seedFakeVideoFile(w.t, filepath.Join(w.movie.Path, "Dune.2021.1080p.WEB-DL.x264-GRP.mkv"), "dune", w.time().Add(-time.Minute))
 	},
-	rescan:    func(w *goldenWorld) (int, error) { return w.svc.RescanMovies(w.ctx, nil) },
+	rescan: func(w *goldenWorld) (int, error) { return w.svc.RescanMovies(w.ctx, nil) },
 }
 
 var goldenTV = goldenMedia{
@@ -134,7 +134,7 @@ var goldenTV = goldenMedia{
 	libraryVideo: func(w *goldenWorld) {
 		seedFakeVideoFile(w.t, filepath.Join(w.series.Path, "Season 1", "Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"), "fallout", w.time().Add(-time.Minute))
 	},
-	rescan:    func(w *goldenWorld) (int, error) { return w.svc.RescanSeries(w.ctx, nil) },
+	rescan: func(w *goldenWorld) (int, error) { return w.svc.RescanSeries(w.ctx, nil) },
 }
 
 func goldenRelease(title string) domain.ReleaseInfo {
