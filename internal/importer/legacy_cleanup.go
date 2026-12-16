@@ -358,6 +358,12 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				return nil, nil, fmt.Sprintf("moved source %q was not proven to match its copy %q", a.Path, a.KeepPath)
 			}
 			op.Hold = a.sourceHoldPath(op.Src)
+			if !mayExist(op.Hold) && !mayExist(filepath.Dir(op.Hold)) && holdsOther(ctx, op.Src, a.Identity.ContentHash) {
+				// The old code removed the original, and a later download
+				// put another file at its name: nothing of the original is
+				// left to remove, and the file there now is not touched.
+				continue
+			}
 			// The hold first: the download may have written another file
 			// at the source's name since, which replay leaves alone.
 			found, why := foundHolding(ctx, a.Identity.ContentHash, op.Hold, op.Src)
@@ -730,6 +736,24 @@ func holdsDigest(ctx context.Context, path, digest string) string {
 		return fmt.Sprintf("%q changed since the cleanup was recorded", path)
 	}
 	return ""
+}
+
+// mayExist reports whether path may exist; an error inspecting it is
+// not proof of absence, so it counts as existing.
+func mayExist(path string) bool {
+	_, err := os.Lstat(path)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// holdsOther reports whether path is proven to be a regular file holding
+// other content than digest: read in full without error.
+func holdsOther(ctx context.Context, path, digest string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	got, err := computeFileContentHash(ctx, path, info)
+	return err == nil && got != digest
 }
 
 // foundHolding reports whether any of paths exists, and returns why when the
