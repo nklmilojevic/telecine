@@ -105,7 +105,9 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 		}
 	}
 
-	// Video moves on same FS (0 video copy bytes), but large sidecar copies (5 MiB).
+	// The video moves on one filesystem (0 video copy bytes), but its sidecar,
+	// moved with it as the importer plans, sits on another, so its 5 MiB are
+	// copied.
 	vidSrc := filepath.Join(dlDir, "Severance.S01E01.mkv")
 	subSrc := filepath.Join(dlDir, "Severance.S01E01.en.srt")
 	if err := os.WriteFile(vidSrc, make([]byte, 1024), 0o644); err != nil {
@@ -120,7 +122,7 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 	svc, err := NewService(
 		ServiceConfig{Store: st},
 		WithFreeSpaceProvider(func(string) (int64, error) { return availBytes, nil }),
-		WithSameFilesystemProvider(func(a, b string) (bool, error) { return true, nil }),
+		WithSameFilesystemProvider(func(a, b string) (bool, error) { return a != subSrc && b != subSrc, nil }),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +140,7 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 			Sidecars: []importer.EpisodeSidecarIntent{{
 				Source:      subSrc,
 				Destination: filepath.Join(s1Dir, "Severance - S01E01 - Pilot.en.srt"),
-				Mode:        importer.TransferModeCopy,
+				Mode:        importer.TransferModeMove,
 			}},
 		},
 	}

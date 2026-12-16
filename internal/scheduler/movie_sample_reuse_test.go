@@ -29,7 +29,10 @@ type movedJob struct {
 	dir          string
 	now          time.Time
 	removalFails bool
-	poll         func() scheduler.DownloadPollResult
+	// held is where the journal held the feature when removing it failed.
+	held string
+	item download.DownloadItem
+	poll func() scheduler.DownloadPollResult
 }
 
 func moveWithFailedCleanup(t *testing.T, kind domain.DownloadClientKind) *movedJob {
@@ -66,11 +69,12 @@ func moveWithFailedCleanup(t *testing.T, kind domain.DownloadClientKind) *movedJ
 	j.client = &blockingMockDownloadClient{mockDownloadClient: mockDownloadClient{
 		cfg: domain.DownloadClientConfig{ID: dlRow.ID, Name: dlRow.Name, Kind: kind, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
 	}}
-	j.client.setItems(download.DownloadItem{
+	j.item = download.DownloadItem{
 		DownloadID: "NZB-1", AddedAt: &completed, Title: "Arrival.2016.1080p.WEB-DL.x264-GRP", Category: "movies",
 		Protocol: domain.ProtocolUsenet, Status: download.ItemStatusCompleted, TotalSize: 2000,
 		OutputPath: j.dir, CanMoveFiles: true, CanBeRemoved: true,
-	})
+	}
+	j.client.setItems(j.item)
 	resolvedDir, err := filepath.EvalSymlinks(j.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -82,6 +86,7 @@ func moveWithFailedCleanup(t *testing.T, kind domain.DownloadClientKind) *movedJ
 		cfg.Clock = func() time.Time { return j.now }
 		cfg.FS = hookfs.CrossDevice(resolvedDir, func(op, from, _ string) error {
 			if j.removalFails && op == "remove" && filepath.Base(from) == filepath.Base(feature) {
+				j.held = from
 				return &os.PathError{Op: op, Path: from, Err: os.ErrPermission}
 			}
 			return nil
@@ -114,7 +119,38 @@ func moveWithFailedCleanup(t *testing.T, kind domain.DownloadClientKind) *movedJ
 	if removed := j.client.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("removed %v while the job's cleanup was pending", removed)
 	}
+	if j.held == "" {
+		t.Fatal("the first poll never tried to remove the held feature")
+	}
+	if _, err := os.Lstat(j.held); err != nil {
+		t.Fatalf("the held feature after its removal failed: %v", err)
+	}
+	if n := j.openOps(); n == 0 {
+		t.Fatal("no file operation is open while the job's cleanup is pending")
+	}
 	return j
+}
+
+// openOps counts the journal's unfinished file operations.
+func (j *movedJob) openOps() int {
+	j.t.Helper()
+	var n int
+	if err := j.st.ReaderDB().QueryRow(`SELECT COUNT(*) FROM file_ops WHERE status IN ('intent','applied')`).Scan(&n); err != nil {
+		j.t.Fatal(err)
+	}
+	return n
+}
+
+// cleanedUp fails unless the retry removed the held feature and closed
+// every file operation.
+func (j *movedJob) cleanedUp() {
+	j.t.Helper()
+	if _, err := os.Lstat(j.held); !os.IsNotExist(err) {
+		j.t.Fatalf("the held feature after the retry: %v, want it removed", err)
+	}
+	if n := j.openOps(); n != 0 {
+		j.t.Fatalf("%d file operations still open after the retry", n)
+	}
 }
 
 // retry polls again once the scheduler retries a blocked job.
@@ -139,8 +175,9 @@ func TestAReusedUsenetJobHoldingOnlyARejectedVideoIsNeverRemovedFromItsClient(t 
 	if _, err := os.Lstat(reused); err != nil {
 		t.Fatalf("the second job's video: %v", err)
 	}
-	// The retry did run: the moved feature is gone, and the sample the move
-	// left is still there.
+	// The retry did run: the held feature is removed, the moved feature is
+	// gone, and the sample the move left is still there.
+	j.cleanedUp()
 	if _, err := os.Lstat(filepath.Join(j.dir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")); !os.IsNotExist(err) {
 		t.Fatalf("the moved feature is still in the download: %v", err)
 	}
@@ -167,6 +204,7 @@ func TestAMovedBlackholeJobIsImportedAndKeptOnceItsCleanupSucceeds(t *testing.T)
 	j := moveWithFailedCleanup(t, domain.DownloadClientKindBlackhole)
 	j.removalFails = false
 	j.retry()
+	j.cleanedUp()
 	if removed := j.client.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("removed %v; a download of unknown generation is never removed", removed)
 	}
@@ -206,5 +244,52 @@ func TestAMovedBlackholeJobKeepsABackupNamedFileThatArrivedSince(t *testing.T) {
 	}
 	if _, err := os.Lstat(arrived); err != nil {
 		t.Fatalf("the arrived file: %v", err)
+	}
+}
+
+// The extra-file cases again with a known generation, where only the
+// removal proof stands between the job and its client's removal.
+func TestAMovedUsenetJobKeepsFilesThatArrivedSince(t *testing.T) {
+	for name, base := range map[string]string{
+		"unrecognised video": "Arrival.2016.2160p.NEW.mxf",
+		"backup-named file":  "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv" + importer.BackupFileSuffix,
+	} {
+		t.Run(name, func(t *testing.T) {
+			j := moveWithFailedCleanup(t, domain.DownloadClientKindNZBGet)
+			arrived := filepath.Join(j.dir, base)
+			seedFakeVideoFile(t, arrived, "a file no import accounts for", j.now.Add(-time.Minute))
+			j.removalFails = false
+			j.retry()
+			j.cleanedUp()
+			if removed := j.client.snapshotRemoved(); len(removed) != 0 {
+				t.Fatalf("removed %v from the client with a file no import accounts for", removed)
+			}
+			if _, err := os.Lstat(arrived); err != nil {
+				t.Fatalf("the arrived file: %v", err)
+			}
+		})
+	}
+}
+
+// A Usenet client that reuses an imported and removed job's ID, output
+// directory and completion second lists an item Telecine never imported:
+// its new content stays, and so does the item.
+func TestAUsenetItemReusingARemovedJobsIDAndCompletionIsLeftAlone(t *testing.T) {
+	j := moveWithFailedCleanup(t, domain.DownloadClientKindNZBGet)
+	j.removalFails = false
+	j.retry()
+	if removed := j.client.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("removed = %v, want the completed job once", removed)
+	}
+	reused := filepath.Join(j.dir, "Arrival.2016.2160p.WEB-DL.x265-NEW.mkv")
+	seedFakeVideoFile(t, reused, "the reusing item's own feature", j.now.Add(-2*time.Minute))
+	j.client.setItems(j.item)
+	j.retry()
+	j.retry()
+	if removed := j.client.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("removed = %v; the reusing item was never imported", removed)
+	}
+	if got, err := os.ReadFile(reused); err != nil || string(got) != "the reusing item's own feature" {
+		t.Fatalf("the reusing item's feature = %q, %v", got, err)
 	}
 }

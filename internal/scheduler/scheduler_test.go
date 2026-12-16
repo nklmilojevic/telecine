@@ -42,6 +42,7 @@ type mockDownloadClient struct {
 	markedImported []string
 	outputRoots    []string
 	testCalls      int
+	listCalls      int
 }
 
 func (m *mockDownloadClient) Config() domain.DownloadClientConfig { return m.cfg }
@@ -72,6 +73,7 @@ func (m *mockDownloadClient) Add(_ context.Context, req download.AddRequest) (st
 func (m *mockDownloadClient) GetItems(context.Context) ([]download.DownloadItem, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.listCalls++
 	out := make([]download.DownloadItem, len(m.items))
 	copy(out, m.items)
 	return out, nil
@@ -108,6 +110,12 @@ func (m *mockDownloadClient) snapshotAdded() []download.AddRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]download.AddRequest(nil), m.added...)
+}
+
+func (m *mockDownloadClient) snapshotListCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.listCalls
 }
 
 func (m *mockDownloadClient) snapshotRemoved() []string {

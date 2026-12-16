@@ -384,7 +384,11 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 	}
 	dlClient.setItems(completedItem, activeItem)
 	nowNano.Store(baseNow.Add(55 * time.Second).UnixNano())
+	listedBefore := dlClient.snapshotListCalls()
 	svcLive.RefreshActiveDownloadsIfStale(ctx, 2*time.Second)
+	if dlClient.snapshotListCalls() == listedBefore {
+		t.Fatal("live refresh never listed the client while it showed the removed download")
+	}
 	for _, q := range svcLive.ListTVQueue() {
 		if q.ID == "TV-SUB-FAIL-1" {
 			t.Fatalf("the removed download came back to the queue on live refresh: %+v", q)
@@ -572,155 +576,201 @@ func TestTVPartialSeasonPackEmitsImportEffectsOncePerCommittedEpisodeAcrossRetry
 	}
 }
 
-// A blocked subtitle in a move-mode season pack leaves both source videos
-// in place and prevents client removal. After the blocker is cleared, a fresh
-// service imports both episodes and subtitles and removes the client item.
+// A blocked subtitle in a move-mode season pack stops the import at its
+// episode: that episode and the ones after it keep their sources and leave
+// nothing in the library, the ones before it are installed and linked, and
+// the client item stays. After the blocker is cleared, a fresh service
+// imports the rest with their subtitles and removes the client item.
 func TestTVMovePackRetryInstallsEveryEpisodeWithItsSubtitle(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	tvRoot := filepath.Join(tmp, "tv")
-	dlDir := filepath.Join(tmp, "downloads")
-	for _, d := range []string{tvRoot, dlDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	for _, blocked := range []int{1, 2} {
+		t.Run(fmt.Sprintf("E%02d blocked", blocked), func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			tvRoot := filepath.Join(tmp, "tv")
+			dlDir := filepath.Join(tmp, "downloads")
+			for _, d := range []string{tvRoot, dlDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	st := openTestStore(t, tmp)
-	_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
-	dlRow := seedMockDownloadClientRow(t, st, "nzbget-move")
-	seedTVGrab(t, st, seriesRow.ID, dlRow.ID, "TV-MOVE-PACK-1", "Severance.S01.1080p.WEB-DL.x264-MOVEPACK", epRows[0].ID, epRows[1].ID)
-	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
-		t.Fatalf("enable remove_completed_downloads: %v", err)
-	}
+			st := openTestStore(t, tmp)
+			_, seriesRow, epRows := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 2)
+			dlRow := seedMockDownloadClientRow(t, st, "nzbget-move")
+			seedTVGrab(t, st, seriesRow.ID, dlRow.ID, "TV-MOVE-PACK-1", "Severance.S01.1080p.WEB-DL.x264-MOVEPACK", epRows[0].ID, epRows[1].ID)
+			if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, dlRow.ID); err != nil {
+				t.Fatalf("enable remove_completed_downloads: %v", err)
+			}
 
-	baseNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	seedSimpleTVNaming(t, st, baseNow)
-	var nowNano atomic.Int64
-	nowNano.Store(baseNow.UnixNano())
+			baseNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			seedSimpleTVNaming(t, st, baseNow)
+			var nowNano atomic.Int64
+			nowNano.Store(baseNow.UnixNano())
 
-	packDir := filepath.Join(dlDir, "Severance.S01.1080p.WEB-DL.x264-MOVEPACK")
-	ep1Vid := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-MOVEPACK.mkv")
-	ep1Sub := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-MOVEPACK.en.srt")
-	ep2Vid := filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-MOVEPACK.mkv")
-	ep2Sub := filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-MOVEPACK.en.srt")
-	seedFakeVideoFile(t, ep1Vid, "ep1-move-bytes", baseNow.Add(-2*time.Minute))
-	seedFakeVideoFile(t, ep2Vid, "ep2-move-bytes", baseNow.Add(-2*time.Minute))
-	if err := os.WriteFile(ep1Sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nE01 sub\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(ep2Sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nE02 sub\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+			packDir := filepath.Join(dlDir, "Severance.S01.1080p.WEB-DL.x264-MOVEPACK")
+			ep1Vid := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-MOVEPACK.mkv")
+			ep1Sub := filepath.Join(packDir, "Severance.S01E01.1080p.WEB-DL.x264-MOVEPACK.en.srt")
+			ep2Vid := filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-MOVEPACK.mkv")
+			ep2Sub := filepath.Join(packDir, "Severance.S01E02.1080p.WEB-DL.x264-MOVEPACK.en.srt")
+			seedFakeVideoFile(t, ep1Vid, "ep1-move-bytes", baseNow.Add(-2*time.Minute))
+			seedFakeVideoFile(t, ep2Vid, "ep2-move-bytes", baseNow.Add(-2*time.Minute))
+			if err := os.WriteFile(ep1Sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nE01 sub\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ep2Sub, []byte("1\n00:00:01,000 --> 00:00:02,000\nE02 sub\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 
-	// Block E01's subtitle destination with a directory so E01's subtitle, and with it E01,
-	// cannot be installed, and E02 remains untouched in packDir for attempt 2.
-	seasonDir := filepath.Join(seriesRow.Path, "Season 01")
-	ep1SubDest := filepath.Join(seasonDir, "Severance - S01E01 - Episode 1.en.srt")
-	ep2SubDest := filepath.Join(seasonDir, "Severance - S01E02 - Episode 2.en.srt")
-	if err := os.MkdirAll(filepath.Join(ep1SubDest, "nested-blocker"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+			// Block one episode's subtitle destination with a directory so that
+			// subtitle, and with it the whole pack, cannot be installed.
+			seasonDir := filepath.Join(seriesRow.Path, "Season 01")
+			ep1SubDest := filepath.Join(seasonDir, "Severance - S01E01 - Episode 1.en.srt")
+			ep2SubDest := filepath.Join(seasonDir, "Severance - S01E02 - Episode 2.en.srt")
+			blockedSubDest := ep1SubDest
+			if blocked == 2 {
+				blockedSubDest = ep2SubDest
+			}
+			if err := os.MkdirAll(filepath.Join(blockedSubDest, "nested-blocker"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 
-	dlClient := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{
-			ID:                       dlRow.ID,
-			Name:                     dlRow.Name,
-			Enabled:                  true,
-			Priority:                 1,
-			RemoveCompletedDownloads: true,
-		},
-	}
-	addedAt := baseNow.Add(-time.Hour)
-	dlClient.setItems(download.DownloadItem{
-		DownloadID:   "TV-MOVE-PACK-1",
-		AddedAt:      &addedAt,
-		Title:        "Severance.S01.1080p.WEB-DL.x264-MOVEPACK",
-		Category:     "tv",
-		Protocol:     domain.ProtocolUsenet,
-		Status:       download.ItemStatusCompleted,
-		TotalSize:    4000,
-		OutputPath:   packDir,
-		CanMoveFiles: true,
-		CanBeRemoved: true,
-	})
+			dlClient := &mockDownloadClient{
+				cfg: domain.DownloadClientConfig{
+					ID:                       dlRow.ID,
+					Name:                     dlRow.Name,
+					Enabled:                  true,
+					Priority:                 1,
+					RemoveCompletedDownloads: true,
+				},
+			}
+			addedAt := baseNow.Add(-time.Hour)
+			dlClient.setItems(download.DownloadItem{
+				DownloadID:   "TV-MOVE-PACK-1",
+				AddedAt:      &addedAt,
+				Title:        "Severance.S01.1080p.WEB-DL.x264-MOVEPACK",
+				Category:     "tv",
+				Protocol:     domain.ProtocolUsenet,
+				Status:       download.ItemStatusCompleted,
+				TotalSize:    4000,
+				OutputPath:   packDir,
+				CanMoveFiles: true,
+				CanBeRemoved: true,
+			})
 
-	newSvc := func() *scheduler.Service {
-		svc, err := scheduler.NewService(scheduler.ServiceConfig{
-			Store: st,
-			DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
-				return dlClient, nil
-			},
-			Prober:              &stubSchedulerProber{},
-			AllowedDownloadDirs: []string{dlDir},
-			RootFolders:         []string{tvRoot},
-			ReadinessAge:        5 * time.Second,
-			SampleMinDuration:   1 * time.Second,
-			Clock:               func() time.Time { return time.Unix(0, nowNano.Load()).UTC() },
-		}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
-		if err != nil {
-			t.Fatalf("NewService: %v", err)
-		}
-		return svc
-	}
+			newSvc := func() *scheduler.Service {
+				svc, err := scheduler.NewService(scheduler.ServiceConfig{
+					Store: st,
+					DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+						return dlClient, nil
+					},
+					Prober:              &stubSchedulerProber{},
+					AllowedDownloadDirs: []string{dlDir},
+					RootFolders:         []string{tvRoot},
+					ReadinessAge:        5 * time.Second,
+					SampleMinDuration:   1 * time.Second,
+					Clock:               func() time.Time { return time.Unix(0, nowNano.Load()).UTC() },
+				}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+				return svc
+			}
 
-	// Attempt 1: E01's subtitle fails, so E01 does not commit -> blocked, client NOT removed, both videos still in packDir.
-	svc1 := newSvc()
-	poll1, err := svc1.RefreshMonitoredDownloads(ctx)
-	if err != nil {
-		t.Fatalf("poll1: %v", err)
-	}
-	if poll1.Imported != 0 || poll1.Blocked != 1 {
-		t.Fatalf("poll1 = %+v, want Imported=0 Blocked=1", poll1)
-	}
-	if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
-		t.Fatalf("client item must NOT be removed after E01 sidecar failure, removed=%v", removed)
-	}
-	if _, err := os.Stat(ep1Vid); err != nil {
-		t.Fatalf("expected E01 source video kept in packDir with its uninstalled subtitle, stat err=%v", err)
-	}
-	if _, err := os.Stat(ep2Vid); err != nil {
-		t.Fatalf("expected E02 source video still in packDir for retry, stat err=%v", err)
-	}
+			// Attempt 1: a subtitle fails, so neither episode commits -> blocked, client NOT removed, both videos still in packDir.
+			svc1 := newSvc()
+			poll1, err := svc1.RefreshMonitoredDownloads(ctx)
+			if err != nil {
+				t.Fatalf("poll1: %v", err)
+			}
+			if poll1.Imported != 0 || poll1.Blocked != 1 {
+				t.Fatalf("poll1 = %+v, want Imported=0 Blocked=1", poll1)
+			}
+			if removed := dlClient.snapshotRemoved(); len(removed) != 0 {
+				t.Fatalf("client item must NOT be removed after a sidecar failure, removed=%v", removed)
+			}
+			// The blocked episode keeps both its sources and leaves nothing in
+			// the library. An episode before it in the pack is installed with its
+			// subtitle and linked; the pack's later episodes are not reached.
+			type episodeFiles struct{ vid, sub, subDest string }
+			eps := []episodeFiles{{ep1Vid, ep1Sub, ep1SubDest}, {ep2Vid, ep2Sub, ep2SubDest}}
+			for i, ep := range eps {
+				videoDest := strings.TrimSuffix(ep.subDest, ".en.srt") + ".mkv"
+				linked, err := st.ReadQueries().GetEpisode(ctx, epRows[i].ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i+1 < blocked {
+					if _, err := os.Lstat(videoDest); err != nil {
+						t.Fatalf("E%02d video before the blocked episode: %v", i+1, err)
+					}
+					if _, err := os.Lstat(ep.subDest); err != nil {
+						t.Fatalf("E%02d subtitle before the blocked episode: %v", i+1, err)
+					}
+					if !linked.EpisodeFileID.Valid {
+						t.Fatalf("E%02d before the blocked episode is not linked", i+1)
+					}
+					continue
+				}
+				if _, err := os.Stat(ep.vid); err != nil {
+					t.Fatalf("E%02d source video after the subtitle failure: %v", i+1, err)
+				}
+				if _, err := os.Stat(ep.sub); err != nil {
+					t.Fatalf("E%02d source subtitle after the subtitle failure: %v", i+1, err)
+				}
+				if _, err := os.Lstat(videoDest); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("E%02d video destination after the subtitle failure = %v, want not exist", i+1, err)
+				}
+				if ep.subDest != blockedSubDest {
+					if _, err := os.Lstat(ep.subDest); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("E%02d subtitle destination after the subtitle failure = %v, want not exist", i+1, err)
+					}
+				}
+				if linked.EpisodeFileID.Valid {
+					t.Fatalf("E%02d linked although its pack's subtitle failed", i+1)
+				}
+			}
 
-	// Unblock E01's subtitle destination and retry on a restarted service instance.
-	if err := os.RemoveAll(ep1SubDest); err != nil {
-		t.Fatalf("remove E01 subtitle blocker dir: %v", err)
-	}
-	nowNano.Store(baseNow.Add(30 * time.Second).UnixNano())
-	svc2 := newSvc()
-	poll2, err := svc2.RefreshMonitoredDownloads(ctx)
-	if err != nil {
-		t.Fatalf("poll2: %v", err)
-	}
-	if poll2.Imported != 1 || poll2.Blocked != 0 {
-		t.Fatalf("poll2 = %+v, want Imported=1 Blocked=0 (queue=%+v)", poll2, svc2.ListTVQueue())
-	}
+			// Unblock the subtitle destination and retry on a restarted service instance.
+			if err := os.RemoveAll(blockedSubDest); err != nil {
+				t.Fatalf("remove subtitle blocker dir: %v", err)
+			}
+			nowNano.Store(baseNow.Add(30 * time.Second).UnixNano())
+			svc2 := newSvc()
+			poll2, err := svc2.RefreshMonitoredDownloads(ctx)
+			if err != nil {
+				t.Fatalf("poll2: %v", err)
+			}
+			if poll2.Imported != 1 || poll2.Blocked != 0 {
+				t.Fatalf("poll2 = %+v, want Imported=1 Blocked=0 (queue=%+v)", poll2, svc2.ListTVQueue())
+			}
 
-	// Both E01 and E02 subtitles must now be present in the library, and the download removed.
-	gotSub1, err := os.ReadFile(ep1SubDest)
-	if err != nil || !strings.Contains(string(gotSub1), "E01 sub") {
-		t.Fatalf("expected E01 subtitle recovered at %q, content=%q err=%v", ep1SubDest, string(gotSub1), err)
-	}
-	gotSub2, err := os.ReadFile(ep2SubDest)
-	if err != nil || !strings.Contains(string(gotSub2), "E02 sub") {
-		t.Fatalf("expected E02 subtitle transferred at %q, content=%q err=%v", ep2SubDest, string(gotSub2), err)
-	}
-	if removed := dlClient.snapshotRemoved(); len(removed) != 1 || removed[0] != "TV-MOVE-PACK-1" {
-		t.Fatalf("expected client item removed only after E01 & E02 sidecars succeeded, removed=%v", removed)
-	}
-	for i, epRow := range epRows {
-		gotEp, err := st.ReadQueries().GetEpisode(ctx, epRow.ID)
-		if err != nil || !gotEp.EpisodeFileID.Valid {
-			t.Fatalf("expected E0%d linked in DB, got %+v (err=%v)", i+1, gotEp, err)
-		}
+			// Both E01 and E02 subtitles must now be present in the library, and the download removed.
+			gotSub1, err := os.ReadFile(ep1SubDest)
+			if err != nil || !strings.Contains(string(gotSub1), "E01 sub") {
+				t.Fatalf("expected E01 subtitle recovered at %q, content=%q err=%v", ep1SubDest, string(gotSub1), err)
+			}
+			gotSub2, err := os.ReadFile(ep2SubDest)
+			if err != nil || !strings.Contains(string(gotSub2), "E02 sub") {
+				t.Fatalf("expected E02 subtitle transferred at %q, content=%q err=%v", ep2SubDest, string(gotSub2), err)
+			}
+			if removed := dlClient.snapshotRemoved(); len(removed) != 1 || removed[0] != "TV-MOVE-PACK-1" {
+				t.Fatalf("expected client item removed only after E01 & E02 sidecars succeeded, removed=%v", removed)
+			}
+			for i, epRow := range epRows {
+				gotEp, err := st.ReadQueries().GetEpisode(ctx, epRow.ID)
+				if err != nil || !gotEp.EpisodeFileID.Valid {
+					t.Fatalf("expected E0%d linked in DB, got %+v (err=%v)", i+1, gotEp, err)
+				}
+			}
+		})
 	}
 }
 
-// Two NZBGet clients colliding on the same numeric DownloadID ("42") for different episodes of
-// the same series must NOT let client 1's import short-circuit or delete client 2's download
-// without importing client 2's episode.
-func TestTVSameDownloadIDOnTwoClientsDoesNotSkipSecondEpisodeImport(t *testing.T) {
+// Two NZBGet clients report the same numeric download ID ("42") for different
+// episodes of one series. Each client's item is its own job: client 1's
+// import neither stands in for nor removes client 2's download before client
+// 2's episode is imported.
+func TestTVJobsOfTwoUsenetClientsSharingADownloadIDAreScopedToTheirClient(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	tvRoot := filepath.Join(tmp, "tv")
@@ -736,7 +786,7 @@ func TestTVSameDownloadIDOnTwoClientsDoesNotSkipSecondEpisodeImport(t *testing.T
 	clientRow1 := seedMockDownloadClientRow(t, st, "nzbget-1")
 	clientRow2 := seedMockDownloadClientRow(t, st, "nzbget-2")
 	for _, id := range []int64{clientRow1.ID, clientRow2.ID} {
-		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, id); err != nil {
+		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET kind = 'nzbget', remove_completed_downloads = 1 WHERE id = ?`, id); err != nil {
 			t.Fatalf("enable remove_completed_downloads for %d: %v", id, err)
 		}
 	}
@@ -748,10 +798,10 @@ func TestTVSameDownloadIDOnTwoClientsDoesNotSkipSecondEpisodeImport(t *testing.T
 	seedFakeVideoFile(t, filepath.Join(ep2Dir, "Severance.S01E02.1080p.WEB-DL.x264-NZB2.mkv"), "ep2-bytes", now.Add(-2*time.Minute))
 
 	dl1 := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: clientRow1.ID, Name: clientRow1.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
+		cfg: domain.DownloadClientConfig{ID: clientRow1.ID, Name: clientRow1.Name, Kind: domain.DownloadClientKindNZBGet, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
 	}
 	dl2 := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
+		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Kind: domain.DownloadClientKindNZBGet, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
 	}
 	// Each client reports its own generation; removal needs that generation's import record.
 	added1, added2 := now.Add(-2*time.Hour), now.Add(-time.Hour)
