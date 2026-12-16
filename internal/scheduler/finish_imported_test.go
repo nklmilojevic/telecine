@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -214,5 +215,85 @@ func TestAQueuedClientItemShowsQueued(t *testing.T) {
 				t.Fatalf("queue states %v, want queued", states)
 			}
 		})
+	}
+}
+
+// A TV import that committed but whose source cleanup keeps failing stays
+// blocked on later polls, and its download is neither marked nor removed;
+// once the cleanup can run, the next poll finishes it and removes the
+// proven download once.
+func TestATVImportsUnfinishedCleanupIsRetriedUntilItFinishes(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openTestStore(t, tmp)
+	_, series, episodes := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	row := seedMockDownloadClientRow(t, st, "nzbget")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, row.ID); err != nil {
+		t.Fatal(err)
+	}
+	const title = "Severance.S01E01.1080p.WEB-DL.x264-GRP"
+	seedTVGrab(t, st, series.ID, row.ID, "SEV-1", title, episodes[0].ID)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	relDir := filepath.Join(dlDir, title)
+	srcVid := filepath.Join(relDir, title+".mkv")
+	seedFakeVideoFile(t, srcVid, "severance", now.Add(-2*time.Minute))
+	resolved, err := filepath.EvalSymlinks(relDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := true
+	cfg := importer.DefaultConfig()
+	cfg.ReadinessAge, cfg.SampleMinDuration = 5*time.Second, time.Second
+	cfg.Clock = func() time.Time { return now }
+	cfg.FS = hookfs.CrossDevice(resolved, func(op, from, _ string) error {
+		if op == "remove" && filepath.Base(from) == filepath.Base(srcVid) && blocked {
+			return &os.PathError{Op: "remove", Path: from, Err: os.ErrPermission}
+		}
+		return nil
+	})
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Name: row.Name, Enabled: true, RemoveCompletedDownloads: true}}
+	added := now.Add(-time.Hour)
+	client.setItems(download.DownloadItem{
+		DownloadID: "SEV-1", AddedAt: &added, Title: title, Category: "tv", Protocol: domain.ProtocolUsenet,
+		Status: download.ItemStatusCompleted, TotalSize: 2000, OutputPath: relDir, CanMoveFiles: true, CanBeRemoved: true,
+	})
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+		Prober: &stubSchedulerProber{}, Importer: importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg),
+		AllowedDownloadDirs: []string{dlDir}, RootFolders: []string{tvRoot}, ReadinessAge: 5 * time.Second,
+		SampleMinDuration: time.Second, Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for poll := 1; poll <= 2; poll++ {
+		if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Blocked != 1 || res.Imported != 0 {
+			t.Fatalf("poll %d with the cleanup failing = %+v, %v; want it blocked", poll, res, err)
+		}
+		if marked, removed := client.snapshotMarked(), client.snapshotRemoved(); len(marked) != 0 || len(removed) != 0 {
+			t.Fatalf("poll %d: marked %v, removed %v; want the client untouched", poll, marked, removed)
+		}
+		if q := svc.ListTVQueue(); len(q) != 1 || !slices.ContainsFunc(q[0].StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool {
+			return m.Title == "Import cleanup unfinished"
+		}) {
+			t.Fatalf("poll %d: queue %+v, want the unfinished cleanup shown", poll, q)
+		}
+	}
+	blocked = false
+	if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 || res.Blocked != 0 {
+		t.Fatalf("poll after the fault = %+v, %v; want the import finished", res, err)
+	}
+	if removed := client.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("removed %v, want the proven download removed once", removed)
+	}
+	if _, err := os.Stat(srcVid); !os.IsNotExist(err) {
+		t.Fatalf("source after the cleanup: %v, want it gone", err)
+	}
+	if _, err := svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if removed := client.snapshotRemoved(); len(removed) != 1 {
+		t.Fatalf("removed %v after another poll, want one removal", removed)
 	}
 }
