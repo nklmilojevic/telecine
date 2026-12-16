@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,10 +27,13 @@ var update = flag.Bool("update", false, "rewrite "+expectedFailuresFile+" from t
 // one.
 var sitesFile = flag.String("sites", "", "write every scenario's abort sites to this file")
 
-// reached collects, by scenario, the abort sites enumerate found.
+// reached collects, by scenario, the abort sites enumerate found, and which
+// scenarios a full run covers (runnable) and this run replayed at every
+// abort point (ran).
 var reached = struct {
 	sync.Mutex
-	sites map[string][]string
+	sites         map[string][]string
+	runnable, ran map[string]bool
 }{sites: make(map[string][]string)}
 
 func TestMain(m *testing.M) {
@@ -49,6 +53,12 @@ func TestMain(m *testing.M) {
 func writeSites(path string) error {
 	reached.Lock()
 	defer reached.Unlock()
+	if reached.runnable == nil {
+		return fmt.Errorf("not writing %s: TestEveryAbortPointKeepsTheInvariants did not run", path)
+	}
+	if err := everyScenarioReplayed(reached.runnable, reached.ran); err != nil {
+		return fmt.Errorf("not writing %s: %w", path, err)
+	}
 	var lines []string
 	for name, sites := range reached.sites {
 		for _, site := range sites {
@@ -92,7 +102,8 @@ func siteOf(steps []Step, k int) string {
 }
 
 // normalizeSubject removes the per-run digests in journal names: a
-// source hold's covers the file's inode, a temp file's is random.
+// journal hold's comes from the group ID and operation sequence, and a temp
+// file's is random.
 func normalizeSubject(s string) string {
 	return withoutDigests(s)
 }
@@ -139,6 +150,10 @@ func TestEveryAbortPointKeepsTheInvariants(t *testing.T) {
 			}
 		})
 	}
+
+	reached.Lock()
+	reached.runnable, reached.ran = runnable, ran
+	reached.Unlock()
 
 	if *update {
 		if t.Failed() {
@@ -237,12 +252,51 @@ func canBootstrap(expected map[failure]bool, runnable, ran map[string]bool) erro
 	if expected != nil {
 		return nil
 	}
-	for name, ok := range runnable {
-		if ok && !ran[name] {
-			return fmt.Errorf("not creating %s: %s was not replayed; bootstrap from a full run", expectedFailuresFile, name)
+	if err := everyScenarioReplayed(runnable, ran); err != nil {
+		return fmt.Errorf("not creating %s: %w; bootstrap from a full run", expectedFailuresFile, err)
+	}
+	return nil
+}
+
+// everyScenarioReplayed says which runnable scenario, if any, this run did
+// not replay at every abort point.
+func everyScenarioReplayed(runnable, ran map[string]bool) error {
+	for _, name := range slices.Sorted(maps.Keys(runnable)) {
+		if runnable[name] && !ran[name] {
+			return fmt.Errorf("%s was not replayed", name)
 		}
 	}
 	return nil
+}
+
+func TestAPartialRunDoesNotWriteTheSitesReport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sites.txt")
+	if err := os.WriteFile(path, []byte("full report\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reached.Lock()
+	sites, runnable, ran := reached.sites, reached.runnable, reached.ran
+	reached.sites = map[string][]string{"a": {"commit x #1"}}
+	reached.runnable = map[string]bool{"a": true, "b": true, "skipped": false}
+	reached.ran = map[string]bool{"a": true}
+	reached.Unlock()
+	defer func() {
+		reached.Lock()
+		reached.sites, reached.runnable, reached.ran = sites, runnable, ran
+		reached.Unlock()
+	}()
+	if err := writeSites(path); err == nil {
+		t.Fatal("wrote the sites of a run that did not replay b")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "full report\n" {
+		t.Fatalf("report after a refused write = %q, %v; want it untouched", b, err)
+	}
+	reached.Lock()
+	reached.ran["b"] = true
+	reached.Unlock()
+	if err := writeSites(path); err != nil {
+		t.Fatalf("a run that replayed every runnable scenario: %v", err)
+	}
 }
 
 func TestBootstrappingTheBaselineNeedsEveryScenario(t *testing.T) {

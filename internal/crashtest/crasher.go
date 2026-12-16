@@ -118,8 +118,8 @@ func (c *Crasher) Release() {
 	}
 }
 
-// sourceHoldDigest is the per-run part of a source hold's name: it covers
-// the held file's inode.
+// sourceHoldDigest is the per-run part of a journal hold's name: it comes
+// from the group ID and the operation's sequence number.
 var sourceHoldDigest = regexp.MustCompile(`\.telecine-source-[0-9a-f]{16}`)
 
 // tempNameDigest is the random part of a journal temp file's name.

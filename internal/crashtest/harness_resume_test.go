@@ -3,9 +3,12 @@ package crashtest
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/invariants"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 // A resumed scenario serves again after the restart: its Run finishes what
@@ -97,6 +101,9 @@ func TestWhileDownChangesTheClientBetweenTheCrashAndTheRestart(t *testing.T) {
 			return w.Client.RemoveItem(ctx, first.id, true)
 		},
 		WhileDown: func(ctx context.Context, w *World) error {
+			if _, err := os.Stat(filepath.Join(w.Dir, "restarted", filepath.Base(w.Store.Path()))); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("while down the restarted database exists already: %v", err)
+			}
 			items, err := w.Client.GetItems(ctx)
 			if err != nil {
 				return err
@@ -213,5 +220,111 @@ func TestQueueSnapshotLeavesOutLiveProgress(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("snapshot changed while the client was down:\nbefore %+v\nafter  %+v", before, after)
+	}
+}
+
+// A client removal while Telecine is down is the client's: it neither
+// parks on the crashed process's abort point nor counts as Telecine's.
+func TestARemovalWhileDownDoesNotRunTheCrashedProcessHooks(t *testing.T) {
+	r := movieRelease("ITEM", "Arrival.2016.1080p.WEB-DL.x264-GRP", -time.Hour)
+	sc := Scenario{
+		Name: "harness/removed-while-down",
+		Seed: func(_ context.Context, w *World) error { return r.offer(w, "movies", false) },
+		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+			return w.Client.RemoveItem(ctx, r.id, true)
+		},
+		WhileDown: func(ctx context.Context, w *World) error {
+			return w.Client.RemoveItem(ctx, r.id, true)
+		},
+	}
+	type result struct {
+		out Outcome
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, _, err := run(context.Background(), t.TempDir(), sc, 1, 10*time.Second)
+		done <- result{out, err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if res.out.Step == nil || res.out.Step.Kind != StepClientRemove {
+			t.Fatalf("stopped at %v, want the client removal", res.out.Step)
+		}
+		if res.out.ClientRemovals != 0 {
+			t.Errorf("the client's own removal counted as %d Telecine removals", res.out.ClientRemovals)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the replay hung on a removal made while Telecine was down")
+	}
+}
+
+// After the restart, the resumed run and Verify reach the restarted store
+// through the World, not the crashed or closed one.
+func TestTheResumedRunAndVerifySeeTheRestartedStore(t *testing.T) {
+	runs := 0
+	sc := Scenario{
+		Name:   "harness/resumed-store",
+		Resume: true,
+		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+			runs++
+			_, err := w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "crashtest:run", ValueJson: strconv.Itoa(runs), UpdatedAt: w.Now.Format(time.RFC3339)})
+			return err
+		},
+		Verify: func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+			if w.Store != st {
+				return []Problem{{"world store", "Verify's World does not hold the restarted store"}}, nil
+			}
+			got, err := st.ReadQueries().GetSetting(ctx, "crashtest:run")
+			if err != nil {
+				return nil, err
+			}
+			if got.ValueJson != "2" {
+				return []Problem{{"resumed write", "the restarted store holds run " + got.ValueJson + ", want 2"}}, nil
+			}
+			return nil, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Violations) != 0 {
+		t.Fatalf("violations %v, want none", out.Violations)
+	}
+}
+
+// A resumed run that ignores its context is a harness error after the
+// timeout, not a hang; its store stays open until it exits.
+func TestAResumedRunThatIgnoresItsContextTimesOut(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	runs := 0
+	sc := Scenario{
+		Name:   "harness/resume-hangs",
+		Resume: true,
+		Run: func(context.Context, *World, *scheduler.Service) error {
+			runs++
+			if runs == 2 {
+				<-release
+			}
+			return nil
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := run(context.Background(), t.TempDir(), sc, 0, 200*time.Millisecond)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "resumed run did not finish") {
+			t.Fatalf("err = %v, want the resume timeout", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run waited on a resumed run that ignores its context")
 	}
 }

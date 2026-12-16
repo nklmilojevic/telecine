@@ -76,6 +76,8 @@ type Scenario struct {
 	// a new service on the restarted store runs Run once more, without
 	// abort points, and every removal it makes is checked like the first
 	// run's. Verify then sees the resumed run's result, as if completed.
+	// The resumed run and Verify get a World whose Store is the restarted
+	// one.
 	Resume bool
 	// Keepers are contents that must survive every abort point.
 	Keepers []invariants.Keeper
@@ -116,7 +118,12 @@ const runTimeout = 60 * time.Second
 // abort point (zero: never), then restarts and checks the invariants. It
 // returns the outcome and every abort point the run reached. Paths under dir
 // in violations are made relative to it.
-func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, _ []Step, runErr error) {
+func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (Outcome, []Step, error) {
+	return run(ctx, dir, sc, abortAt, runTimeout)
+}
+
+// run is Run with timeout bounding each wait on a scenario's worker.
+func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time.Duration) (_ Outcome, _ []Step, runErr error) {
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return Outcome{}, nil, err
@@ -140,8 +147,8 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 			select {
 			case err := <-done:
 				_ = err // What a released replay does is never inspected.
-			case <-time.After(runTimeout):
-				runErr = errors.Join(runErr, fmt.Errorf("released scenario did not exit within %s", runTimeout))
+			case <-time.After(timeout):
+				runErr = errors.Join(runErr, fmt.Errorf("released scenario did not exit within %s", timeout))
 				go func() {
 					err := <-done
 					_ = err // A late replay's result is never inspected either.
@@ -195,13 +202,17 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 	case <-crasher.Crashed():
 		steps := crasher.Steps()
 		out.Step = &steps[len(steps)-1]
-	case <-time.After(runTimeout):
-		return Outcome{}, nil, fmt.Errorf("scenario neither finished nor reached abort point %d within %s", abortAt, runTimeout)
+	case <-time.After(timeout):
+		return Outcome{}, nil, fmt.Errorf("scenario neither finished nor reached abort point %d within %s", abortAt, timeout)
 	}
 	steps := crasher.Steps()
 	if abortAt > 0 && out.Step == nil {
 		return Outcome{}, nil, fmt.Errorf("abort point %d not reached: the run had %d steps, so the scenario is not deterministic", abortAt, len(steps))
 	}
+	// The crashed process's hooks go with it: a removal while it is down is
+	// the client's, not Telecine's, and must not park on the dead process's
+	// abort point. A call already parked there captured its hooks earlier.
+	w.Client.setRemovalHooks(nil, nil)
 	// WhileDown may read the store as the process left it, so it runs
 	// before a finished run's store is closed.
 	if sc.WhileDown != nil {
@@ -219,7 +230,22 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 	if err != nil {
 		return Outcome{}, nil, err
 	}
-	defer func() { _ = restarted.Close() }()
+	// A resumed run that timed out may still use the store: it is closed
+	// once that run exits.
+	var resumeRunning <-chan struct{}
+	defer func() {
+		if resumeRunning == nil {
+			_ = restarted.Close()
+			return
+		}
+		go func() {
+			<-resumeRunning
+			_ = restarted.Close()
+		}()
+	}()
+	// The process serving after the restart sees the restarted store.
+	after := *w
+	after.Store = restarted
 	mu.Lock()
 	removed, rerr := append([]invariants.Violation(nil), removalViolations...), removalErr
 	out.ClientRemovals = removals
@@ -234,7 +260,8 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 	vs = append(vs, removed...)
 	verifyAt := out.Step
 	if sc.Resume {
-		resumed, err := w.resume(ctx, sc, restarted)
+		resumed, running, err := after.resume(ctx, sc, timeout)
+		resumeRunning = running
 		if err != nil {
 			return Outcome{}, nil, err
 		}
@@ -243,7 +270,7 @@ func Run(ctx context.Context, dir string, sc Scenario, abortAt int) (_ Outcome, 
 		verifyAt = nil
 	}
 	if sc.Verify != nil {
-		problems, err := sc.Verify(ctx, w, restarted, verifyAt)
+		problems, err := sc.Verify(ctx, &after, restarted, verifyAt)
 		if err != nil {
 			return Outcome{}, nil, fmt.Errorf("verify: %w", err)
 		}
@@ -343,12 +370,15 @@ type resumed struct {
 // resumeSubject is the subject of a resumed run that failed.
 const resumeSubject = "resumed run"
 
-// resume serves again on the restarted store: a new service runs sc.Run
-// with no abort point, each client removal it makes is checked for I3 and
-// I6 against that store, and the invariants are checked once it is done.
-// A failed resumed run is a postcondition violation: after a restart the
-// operation must be able to finish.
-func (w *World) resume(ctx context.Context, sc Scenario, st *store.Store) (resumed, error) {
+// resume serves again on w's store, the restarted one: a new service runs
+// sc.Run with no abort point, each client removal it makes is checked for
+// I3 and I6 against that store, and the invariants are checked once it is
+// done. A failed resumed run is a postcondition violation: after a restart
+// the operation must be able to finish. A run still going after timeout is
+// a harness error; the returned channel closes once it exits, and the store
+// must stay open until then.
+func (w *World) resume(ctx context.Context, sc Scenario, timeout time.Duration) (resumed, <-chan struct{}, error) {
+	st := w.Store
 	var (
 		mu   sync.Mutex
 		out  resumed
@@ -368,26 +398,38 @@ func (w *World) resume(ctx context.Context, sc Scenario, st *store.Store) (resum
 	defer w.Client.setRemovalHooks(nil, nil)
 	svc, err := w.serviceOn(st, sc, NewCrasher(w.Dir, 0))
 	if err != nil {
-		return resumed{}, err
+		return resumed{}, nil, err
 	}
-	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	runErr := sc.Run(runCtx, w, svc)
-	svc.Stop()
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		err := sc.Run(runCtx, w, svc)
+		svc.Stop()
+		done <- err
+	}()
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(timeout):
+		return resumed{}, exited, fmt.Errorf("resumed run did not finish within %s", timeout)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if cerr != nil {
-		return resumed{}, cerr
+		return resumed{}, nil, cerr
 	}
 	if runErr != nil {
 		out.violations = append(out.violations, invariants.Violation{Invariant: Postcondition, Subject: resumeSubject, Detail: runErr.Error()})
 	}
 	vs, err := invariants.Check(ctx, st.ReaderDB(), invariants.Input{Roots: w.roots(), Keepers: sc.Keepers})
 	if err != nil {
-		return resumed{}, err
+		return resumed{}, nil, err
 	}
 	out.violations = append(out.violations, vs...)
-	return out, nil
+	return out, nil, nil
 }
 
 // roots are the directories the invariants are checked below, besides the
