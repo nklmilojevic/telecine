@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/nklmilojevic/telecine/internal/store"
 )
 
 // TelecineSupervisor manages the lifecycle of a real bin/telecine subprocess.
@@ -128,6 +130,14 @@ func (s *TelecineSupervisor) Start(ctx context.Context) error {
 		return fmt.Errorf("mkdir log dir: %w", err)
 	}
 
+	// Offline before any worker runs: a retained database may hold an
+	// enabled provider and a queued search that the command runner claims
+	// before /ping answers.
+	if err := disableStoredSubtitleProviders(ctx, s.dataDir); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+
 	logF, err := os.OpenFile(s.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		s.mu.Unlock()
@@ -142,7 +152,7 @@ func (s *TelecineSupervisor) Start(ctx context.Context) error {
 	)
 	cmd.Stdout = logF
 	cmd.Stderr = logF
-	cmd.Env = append(filterTelecineEnv(os.Environ()),
+	cmd.Env = append(offlineEnv(filterTelecineEnv(os.Environ())),
 		"TELECINE_SONARR_PORT="+strconv.Itoa(s.sonarrPort),
 		"TELECINE_TMDB_API_KEY=qa-mock-key",
 		"TELECINE_TMDB_BASE_URL="+s.tmdbURL,
@@ -293,6 +303,45 @@ func allocateFreePort() (int, error) {
 		return 0, fmt.Errorf("unexpected addr type %T", ln.Addr())
 	}
 	return tcpAddr.Port, nil
+}
+
+// offlineEnv sends every HTTP request of the child that is not to this
+// machine to a proxy address nothing listens on, so a worker that starts
+// before the sandbox finishes configuring telecine cannot reach the
+// internet. The sandbox's own servers are on loopback.
+func offlineEnv(env []string) []string {
+	out := make([]string, 0, len(env)+6)
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(name) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY":
+			continue
+		}
+		out = append(out, kv)
+	}
+	const dead = "http://127.0.0.1:9"
+	return append(out,
+		"HTTP_PROXY="+dead, "HTTPS_PROXY="+dead, "http_proxy="+dead, "https_proxy="+dead,
+		"NO_PROXY=127.0.0.1,localhost,::1", "no_proxy=127.0.0.1,localhost,::1")
+}
+
+// disableStoredSubtitleProviders turns off, in a database a previous run
+// left in dataDir, every subtitle provider, keeping priority and settings
+// as DisableNetworkSubtitleProviders does. A fresh data directory has no
+// database and nothing to do.
+func disableStoredSubtitleProviders(ctx context.Context, dataDir string) error {
+	path := filepath.Join(dataDir, "telecine.db")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("inspect telecine database: %w", err)
+	}
+	st, err := store.Open(ctx, path)
+	if err != nil {
+		return fmt.Errorf("open telecine database to disable subtitle providers: %w", err)
+	}
+	_, err = st.WriterDB().ExecContext(ctx, `UPDATE subtitle_providers SET enabled = 0 WHERE enabled <> 0`)
+	return errors.Join(err, st.Close())
 }
 
 func filterTelecineEnv(env []string) []string {

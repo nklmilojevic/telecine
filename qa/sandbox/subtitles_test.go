@@ -9,8 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/store"
 )
 
 // The sandbox turns off every enabled subtitle provider, OpenSubtitles too,
@@ -72,5 +75,68 @@ func TestDisableNetworkSubtitleProvidersKeepsPriorityAndSettings(t *testing.T) {
 		if _, ok := body["settings"]; ok {
 			t.Fatalf("%s update sends settings %v; they must be left as they are", kind, body["settings"])
 		}
+	}
+}
+
+// A data directory a previous run left has its subtitle providers turned
+// off before telecine starts, so no worker can search before the sandbox
+// is ready; priority and settings stay.
+func TestARetainedDatabaseIsOfflineBeforeTelecineStarts(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := disableStoredSubtitleProviders(ctx, dir); err != nil {
+		t.Fatalf("a fresh data directory: %v", err)
+	}
+	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO subtitle_providers (kind, name, enabled, priority, settings_json)
+		VALUES ('tvsubtitles', 'TVSubtitles', 1, 3, '{"baseUrl":"http://mirror.example"}')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableStoredSubtitleProviders(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	st, err = store.Open(ctx, filepath.Join(dir, "telecine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	var enabled, priority int
+	var settings string
+	if err := st.ReaderDB().QueryRowContext(ctx, `SELECT enabled, priority, settings_json FROM subtitle_providers WHERE kind = 'tvsubtitles'`).Scan(&enabled, &priority, &settings); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 || priority != 3 || settings != `{"baseUrl":"http://mirror.example"}` {
+		t.Fatalf("provider enabled=%d priority=%d settings=%s; want it off, the rest kept", enabled, priority, settings)
+	}
+}
+
+// The child's HTTP requests to anything but this machine go to a proxy
+// nothing listens on.
+func TestTelecineRunsWithLoopbackOnlyHTTP(t *testing.T) {
+	env := offlineEnv([]string{"PATH=/bin", "HTTPS_PROXY=http://corp:3128", "no_proxy=*"})
+	get := func(name string) (string, bool) {
+		for _, kv := range env {
+			if k, v, _ := strings.Cut(kv, "="); k == name {
+				return v, true
+			}
+		}
+		return "", false
+	}
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if v, _ := get(name); v != "http://127.0.0.1:9" {
+			t.Errorf("%s = %q, want the dead loopback proxy", name, v)
+		}
+	}
+	if v, _ := get("no_proxy"); v != "127.0.0.1,localhost,::1" {
+		t.Errorf("no_proxy = %q, want loopback only", v)
+	}
+	if _, ok := get("PATH"); !ok {
+		t.Error("PATH was dropped")
 	}
 }
