@@ -341,6 +341,11 @@ func (s *SeriesService) Add(ctx context.Context, req AddSeriesRequest) (*domain.
 	}
 	series.RootFolderPath = rootFolder
 	series.Path = seriesPath
+	// A delete of another series that committed but has not finished may
+	// still remove files here once replayed.
+	if err := settleOpsUnder(ctx, s.store, s.fs, s.nowFn, seriesPath, fsjournal.Media{}); err != nil {
+		return nil, err
+	}
 
 	seasons, episodes, err := applyMonitorOptions(details.Series.Seasons, details.Episodes, req.MonitorOption, req.Seasons, now)
 	if err != nil {

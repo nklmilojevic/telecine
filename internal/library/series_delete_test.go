@@ -5,10 +5,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/library"
+	"github.com/nklmilojevic/telecine/internal/metadata"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -132,4 +137,50 @@ func TestDeleteMovieRetriesAnEmptyFolderDeleteThatRolledBack(t *testing.T) {
 	if _, err := e.svc.GetMovie(e.ctx, e.movieID); !errors.Is(err, library.ErrMovieNotFound) {
 		t.Fatalf("movie after delete: %v", err)
 	}
+}
+
+type fixedMovieProvider struct {
+	metadata.Provider
+	movie domain.Movie
+}
+
+func (p fixedMovieProvider) LookupTMDB(context.Context, int) (*domain.Movie, error) {
+	m := p.movie
+	return &m, nil
+}
+
+// A movie added at the folder of one whose delete committed but did not
+// finish waits for that delete, so replaying it cannot remove files the
+// new movie catalogues.
+func TestAddMovieFinishesAnUnfinishedDeleteOfItsFolderFirst(t *testing.T) {
+	var fail atomic.Bool
+	e := newMoveEnv(t, func(string) fsjournal.FS {
+		return hookfs.New(func(op, from, _ string) error {
+			if op == "mkdir" && strings.Contains(from, fsjournal.HoldDirPrefix) && fail.Load() {
+				return errors.New("injected I/O error")
+			}
+			return nil
+		})
+	})
+	fail.Store(true)
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, library.ErrDeleteUnfinished) {
+		t.Fatalf("DeleteMovie = %v, want ErrDeleteUnfinished", err)
+	}
+	fail.Store(false)
+	var profile int64
+	if err := e.st.WriterDB().QueryRowContext(e.ctx, `SELECT id FROM quality_profiles LIMIT 1`).Scan(&profile); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := library.NewService(library.ServiceConfig{Store: e.st, Provider: fixedMovieProvider{movie: domain.Movie{TMDBID: 329865, Title: "Arrival", Year: 2016}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.AddMovie(e.ctx, library.AddMovieRequest{TMDBID: 329865, QualityProfileID: profile, RootFolderPath: e.rootA, Path: e.src}); err != nil {
+		t.Fatal(err)
+	}
+	if open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx); err != nil || len(open) != 0 {
+		t.Fatalf("open ops after the add = %d, %v; want the earlier delete finished", len(open), err)
+	}
+	assertGone(t, filepath.Join(e.src, "Arrival (2016).mkv"))
 }

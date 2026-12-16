@@ -283,6 +283,11 @@ func (s *Service) AddMovie(ctx context.Context, req AddMovieRequest) (*domain.Mo
 		return nil, err
 	}
 	movie.Path = moviePath
+	// A delete of another movie that committed but has not finished may
+	// still remove files here once replayed.
+	if err := settleOpsUnder(ctx, s.store, s.fs, s.nowFn, moviePath, fsjournal.Media{}); err != nil {
+		return nil, err
+	}
 
 	tags := dedupeInt64s(req.Tags)
 	altTitles := dedupeAltTitles(movie.AlternateTitles)
@@ -601,6 +606,13 @@ func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie) e
 func (s *Service) checkMovieImportCleanupBeforePathChange(ctx context.Context, movieID int64, oldPath, newPath string) error {
 	if filepath.Clean(oldPath) == filepath.Clean(newPath) {
 		return nil
+	}
+	// The caller holds this movie's lock, so another media's unfinished
+	// operations under the new path are refused rather than settled here.
+	if others, err := openOpsUnder(ctx, s.store, newPath, fsjournal.Movie(movieID)); err != nil {
+		return err
+	} else if len(others) > 0 {
+		return fmt.Errorf("%w: unfinished file operations of %s still change files under %q", ErrInvalidRootFolder, others[0], newPath)
 	}
 	pending, err := importer.MovieCleanupPending(ctx, s.store, movieID)
 	if err != nil {
