@@ -3,6 +3,7 @@ package library_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -183,4 +184,22 @@ func TestAddMovieFinishesAnUnfinishedDeleteOfItsFolderFirst(t *testing.T) {
 		t.Fatalf("open ops after the add = %d, %v; want the earlier delete finished", len(open), err)
 	}
 	assertGone(t, filepath.Join(e.src, "Arrival (2016).mkv"))
+}
+
+// A kept subtitle action whose promotion already installed the subtitle
+// has no stage path left but is still proven against the video it names.
+func TestDeleteEpisodeFileRefusesAVideoAnInstalledKeptSubtitleIsBoundTo(t *testing.T) {
+	e := newTVEnv(t)
+	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{
+		Key:       fmt.Sprintf("importer:pending_cleanup:series:%d", e.series.ID),
+		ValueJson: fmt.Sprintf(`[{"id":"promotion","kind":"replaced","isSidecar":true,"boundVideo":{"seriesId":%d,"fileId":%d}}]`, e.series.ID, e.fileID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, fromDisk := range []bool{false, true} {
+		if err := e.svc.DeleteEpisodeFile(e.ctx, e.fileID, fromDisk); !errors.Is(err, library.ErrEpisodeFileBusy) {
+			t.Fatalf("delete (from disk %v) = %v, want the file kept for its subtitle cleanup", fromDisk, err)
+		}
+	}
+	assertContent(t, e.episode, "episode")
 }
