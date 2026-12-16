@@ -132,18 +132,31 @@ func (s *Service) publishTVQueue(ctx context.Context, action EventAction) {
 	}
 }
 
-// jobForQueueID finds the live job of mediaType behind a queue id.
+// jobForQueueID finds the live job of mediaType behind a queue id: the
+// newest when a client reused the ID while its older item still shows.
 func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType, queueID int64) (sqlc.DownloadJob, bool) {
-	live, err := s.liveJobs(ctx, mediaType)
-	if err != nil {
+	matched, err := s.jobsForQueueID(ctx, mediaType, queueID)
+	if err != nil || len(matched) == 0 {
 		return sqlc.DownloadJob{}, false
 	}
+	return matched[len(matched)-1], true
+}
+
+// jobsForQueueID lists the live jobs of mediaType behind a queue id, oldest
+// first. A queue id names a client and download ID, so a reused ID names
+// every generation still in the queue.
+func (s *Service) jobsForQueueID(ctx context.Context, mediaType domain.MediaType, queueID int64) ([]sqlc.DownloadJob, error) {
+	live, err := s.liveJobs(ctx, mediaType)
+	if err != nil {
+		return nil, err
+	}
+	var out []sqlc.DownloadJob
 	for _, job := range live {
 		if QueueItemID(job.ClientID, job.DownloadID) == queueID {
-			return job, true
+			out = append(out, job)
 		}
 	}
-	return sqlc.DownloadJob{}, false
+	return out, nil
 }
 
 // hasLiveWork reports whether a download is still on its way:
@@ -174,10 +187,21 @@ const manualBlocklistMessage = "Manually blocklisted from queue"
 // skipped.
 func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID int64, removeFromClient, blocklist, skipRedownload bool,
 	deleted func(job sqlc.DownloadJob, p liveProgress, live bool)) error {
-	job, ok := s.jobForQueueID(ctx, a.mediaType(), queueID)
-	if !ok {
-		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
+	matched, err := s.jobsForQueueID(ctx, a.mediaType(), queueID)
+	if err != nil {
+		return err
 	}
+	switch len(matched) {
+	case 0:
+		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
+	case 1:
+	default:
+		// Which of the client's items the user meant cannot be told: none
+		// is touched until the older one leaves the queue (I6).
+		return fmt.Errorf("%w: queue item %d names %d downloads under one ID; try again once the client's older one is gone",
+			ErrTrackedDownloadAmbiguous, queueID, len(matched))
+	}
+	job := matched[0]
 	p, live := s.progress.get(job.ID)
 	now := s.nowFn().UTC()
 	if _, known := jobMedia(job); blocklist && known {

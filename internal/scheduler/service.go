@@ -23,6 +23,11 @@ const defaultCommandRetention = 7 * 24 * time.Hour
 // ErrTrackedDownloadNotFound is returned when a queue item ID does not match an active tracked download.
 var ErrTrackedDownloadNotFound = errors.New("tracked download not found")
 
+// ErrTrackedDownloadAmbiguous is returned when a queue item names more than
+// one download, because a client reused an ID while its older item still
+// shows; nothing is removed.
+var ErrTrackedDownloadAmbiguous = errors.New("tracked download is ambiguous")
+
 // ServiceConfig wires dependencies for the automation Service.
 type ServiceConfig struct {
 	Store                 *store.Store
