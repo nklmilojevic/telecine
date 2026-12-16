@@ -40,24 +40,26 @@ func TestMain(m *testing.M) {
 	flag.Parse()
 	code := m.Run()
 	if *sitesFile != "" && code == 0 {
-		if err := writeSites(*sitesFile); err != nil {
+		if scenarios, sites, err := writeSites(*sitesFile); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			code = 1
+		} else {
+			fmt.Printf("abort sites: %d scenarios, %d sites, written to %s\n", scenarios, sites, *sitesFile)
 		}
 	}
 	os.Exit(code)
 }
 
-// writeSites writes what enumerate reached to path and says how many
+// writeSites writes what enumerate reached to path and returns how many
 // scenarios reached how many sites.
-func writeSites(path string) error {
+func writeSites(path string) (scenarios, sites int, _ error) {
 	reached.Lock()
 	defer reached.Unlock()
 	if reached.runnable == nil {
-		return fmt.Errorf("not writing %s: TestEveryAbortPointKeepsTheInvariants did not run", path)
+		return 0, 0, fmt.Errorf("not writing %s: TestEveryAbortPointKeepsTheInvariants did not run", path)
 	}
 	if err := everyScenarioReplayed(reached.runnable, reached.ran); err != nil {
-		return fmt.Errorf("not writing %s: %w", path, err)
+		return 0, 0, fmt.Errorf("not writing %s: %w", path, err)
 	}
 	var lines []string
 	for name, sites := range reached.sites {
@@ -67,10 +69,9 @@ func writeSites(path string) error {
 	}
 	slices.Sort(lines)
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "")), 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
+		return 0, 0, fmt.Errorf("write %s: %w", path, err)
 	}
-	fmt.Printf("abort sites: %d scenarios, %d sites, written to %s\n", len(reached.sites), len(lines), path)
-	return nil
+	return len(reached.sites), len(lines), nil
 }
 
 // failure is one line of the expected-failures list: a scenario, the abort
@@ -285,7 +286,7 @@ func TestAPartialRunDoesNotWriteTheSitesReport(t *testing.T) {
 		reached.sites, reached.runnable, reached.ran = sites, runnable, ran
 		reached.Unlock()
 	}()
-	if err := writeSites(path); err == nil {
+	if _, _, err := writeSites(path); err == nil {
 		t.Fatal("wrote the sites of a run that did not replay b")
 	}
 	if b, err := os.ReadFile(path); err != nil || string(b) != "full report\n" {
@@ -294,7 +295,7 @@ func TestAPartialRunDoesNotWriteTheSitesReport(t *testing.T) {
 	reached.Lock()
 	reached.ran["b"] = true
 	reached.Unlock()
-	if err := writeSites(path); err != nil {
+	if _, _, err := writeSites(path); err != nil {
 		t.Fatalf("a run that replayed every runnable scenario: %v", err)
 	}
 }
