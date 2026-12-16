@@ -31,7 +31,7 @@ import (
 // progress when this process has seen it.
 func trackedFromJob(job sqlc.DownloadJob, p liveProgress, live bool) domain.TrackedDownload {
 	d := jobs.DetailsOf(job)
-	state, _ := domain.DownloadJobState(job.State).Wire()
+	state, _ := jobs.Facts(job).Wire()
 	td := domain.TrackedDownload{
 		ID: d.ClientDownloadID, DownloadClientID: job.ClientID, Title: d.Title, Protocol: d.Protocol,
 		Indexer: d.Indexer, OutputPath: d.OutputPath, Size: d.Size, State: state,
@@ -84,7 +84,7 @@ func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) []sq
 	}
 	out := make([]sqlc.DownloadJob, 0, len(all))
 	for _, job := range all {
-		if job.MediaType == string(mediaType) && known[job.ClientID] {
+		if _, shown := jobs.Facts(job).Wire(); shown && job.MediaType == string(mediaType) && known[job.ClientID] {
 			out = append(out, job)
 		}
 	}

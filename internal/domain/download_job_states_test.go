@@ -257,7 +257,6 @@ func TestDownloadJobStatesMapOntoTheUnchangedWireStates(t *testing.T) {
 		imported:          domain.TrackedDownloadStateImported,
 		removalAuthorised: domain.TrackedDownloadStateImported,
 		failed:            domain.TrackedDownloadStateFailed,
-		ignored:           domain.TrackedDownloadStateIgnored,
 	}
 	for _, s := range domain.AllDownloadJobStates() {
 		wire, shown := s.Wire()
@@ -353,5 +352,23 @@ func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
 		if _, err := j.Next(domain.DownloadJobIgnore, ""); !errors.Is(err, domain.ErrInvalidStateTransition) {
 			t.Errorf("ignore on %+v: %v, want ErrInvalidStateTransition", j, err)
 		}
+	}
+}
+
+// An authorised removal is shown by its authority: an import's as
+// imported, a failed download's as failed, a user's not at all.
+func TestAnAuthorisedRemovalIsShownByItsAuthority(t *testing.T) {
+	for removal, want := range map[domain.DownloadJobRemoval]domain.TrackedDownloadState{
+		domain.DownloadJobRemovalImport: domain.TrackedDownloadStateImported,
+		domain.DownloadJobRemovalFailed: domain.TrackedDownloadStateFailed,
+		domain.DownloadJobRemovalUser:   "",
+	} {
+		wire, shown := domain.DownloadJobFacts{State: removalAuthorised, Removal: removal}.Wire()
+		if wire != want || shown != (want != "") {
+			t.Errorf("removal by %s = %q shown=%v, want %q", removal, wire, shown, want)
+		}
+	}
+	if _, shown := (domain.DownloadJobFacts{State: ignored}).Wire(); shown {
+		t.Error("an ignored job is shown")
 	}
 }
