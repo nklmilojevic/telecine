@@ -179,6 +179,9 @@ func scanDownloadMedia(
 
 	var candidates []rawCandidate
 	var nonVideos, passedOver, holds []string
+	// Two entries, such as a file and a symlink to it, can resolve to one
+	// path; it is listed once.
+	listed := make(map[string]bool)
 
 	if !info.IsDir() {
 		if HasPartialMarker(filepath.Base(resolvedSource)) {
@@ -214,6 +217,12 @@ func scanDownloadMedia(
 			resolvedEntry, cerr := EnsureContained(allowedBaseDir, entryPath)
 			if cerr != nil {
 				return cerr
+			}
+			if !d.IsDir() {
+				if listed[filepath.Clean(resolvedEntry)] {
+					return nil
+				}
+				listed[filepath.Clean(resolvedEntry)] = true
 			}
 
 			name := d.Name()

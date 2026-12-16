@@ -267,3 +267,26 @@ func TestAMovieImportAdoptsAnUncataloguedHardLinkAtItsDestination(t *testing.T) 
 		t.Fatalf("re-import = %+v, %v", again, err)
 	}
 }
+
+// A symlink in the download to its own feature is the feature, not a second
+// video the import leaves beside it.
+func TestAMovieImportTakesAFeatureWithAnAliasBesideIt(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	release := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-ALIAS")
+	feature := filepath.Join(release, "Arrival.2016.1080p.WEB-DL.x264-ALIAS.mkv")
+	generateTestVideo(t, feature, 3, env.now.Add(-time.Minute))
+	if err := os.Symlink(filepath.Base(feature), filepath.Join(release, "alias.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := newTestImporter(env).ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-alias", Title: "Arrival.2016.1080p.WEB-DL.x264-ALIAS", SourcePath: release, MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if err != nil {
+		t.Fatalf("import with an alias beside the feature: %v", err)
+	}
+	if !sameTestFile(t, feature, res.DestinationPath) {
+		t.Fatal("the library file is not the feature")
+	}
+}
