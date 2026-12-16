@@ -323,17 +323,11 @@ func within(path, dir string) bool {
 	return err == nil && filepath.IsLocal(rel) || rel == "."
 }
 
-// recycleBin resolves a configured recycle bin, "" when none is set. A
-// relative bin is below the working directory, as imports have always
-// taken it; it is joined without cleaning, so a parent step in it is still
-// refused rather than resolved lexically.
+// recycleBin resolves a configured recycle bin, "" when none is set, as
+// imports do (importer.AbsRecycleBin).
 func recycleBin(bin string, err error) (string, error) {
-	if err != nil || bin == "" || filepath.IsAbs(bin) {
-		return bin, err
-	}
-	wd, err := os.Getwd()
 	if err != nil {
-		return "", fmt.Errorf("resolve recycle bin %q: %w", bin, err)
+		return "", err
 	}
-	return wd + string(filepath.Separator) + bin, nil
+	return importer.AbsRecycleBin(bin), nil
 }

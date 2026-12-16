@@ -133,6 +133,7 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
+	cfg.RecycleBinPath = AbsRecycleBin(strings.TrimSpace(cfg.RecycleBinPath))
 	if cfg.NamingConfig.MovieFolderFormat == "" && cfg.NamingConfig.StandardMovieFormat == "" {
 		cfg.NamingConfig = organizer.DefaultNamingConfig()
 	}
@@ -894,11 +895,14 @@ func (imp *Importer) fsys() fsjournal.FS {
 	return imp.cfg.FS
 }
 
-// MkdirAllSynced creates dir and its missing ancestors, syncing the parent
-// of each one it creates and of dir itself, so the whole path survives a
-// crash. Ancestors that exist are walked without following a symlink once
-// the nearest existing one is resolved; an existing dir may itself be a
-// symlink, which is resolved once.
+// MkdirAllSynced creates dir and its missing ancestors and syncs the
+// parent of every directory on its path, created now or by an earlier
+// attempt whose sync failed, so the whole path survives a crash. An
+// existing ancestor the service cannot read, such as a 0711 parent owned by
+// someone else, holds no entry it created and is passed. Ancestors that
+// exist are walked without following a symlink once the nearest existing
+// one is resolved; an existing dir may itself be a symlink, which is
+// resolved once.
 func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 	if hasDotDotSegment(dir) {
 		// Cleaning it away would create directories below the lexical
@@ -923,42 +927,62 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		missing = append([]string{filepath.Base(existing)}, missing...)
 		existing = filepath.Dir(existing)
 	}
-	if len(missing) == 0 {
-		// The configured directory exists; it may itself be a symlink, as
-		// a root may. Make the entry naming its target durable.
-		if dir, err := filepath.EvalSymlinks(dir); err != nil {
-			return err
-		} else if dir == "/" {
-			return nil
-		} else {
-			missing = []string{filepath.Base(dir)}
-			existing = filepath.Dir(dir)
-		}
-	}
 	resolved, err := filepath.EvalSymlinks(existing)
 	if err != nil {
 		return err
 	}
-	d, err := fsys.OpenDir(resolved, ".")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = d.Close() }()
-	for _, name := range missing {
-		if err := d.Mkdir(name, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
-			return err
-		}
-		if err := d.Sync(); err != nil {
-			return fmt.Errorf("sync %q: %w", d.Name(), err)
-		}
-		next, err := d.OpenDir(name)
+	if len(missing) > 0 {
+		d, err := fsys.OpenDir(resolved, ".")
 		if err != nil {
 			return err
 		}
+		defer func() { _ = d.Close() }()
+		for _, name := range missing {
+			if err := d.Mkdir(name, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+				return err
+			}
+			if err := d.Sync(); err != nil {
+				return fmt.Errorf("sync %q: %w", d.Name(), err)
+			}
+			next, err := d.OpenDir(name)
+			if err != nil {
+				return err
+			}
+			_ = d.Close()
+			d = next
+		}
+	}
+	for p := resolved; filepath.Dir(p) != p; p = filepath.Dir(p) {
+		parent := filepath.Dir(p)
+		d, err := fsys.OpenDir(parent, ".")
+		if errors.Is(err, fs.ErrPermission) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		err = d.Sync()
 		_ = d.Close()
-		d = next
+		if err != nil && !errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("sync %q: %w", parent, err)
+		}
 	}
 	return nil
+}
+
+// AbsRecycleBin returns a configured recycle bin as an absolute path: a
+// relative one is below the working directory, as imports and deletes have
+// always taken it. It is joined without cleaning, so a parent step in it is
+// still refused rather than resolved lexically. "" stays "".
+func AbsRecycleBin(bin string) string {
+	if bin == "" || filepath.IsAbs(bin) {
+		return bin
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return bin
+	}
+	return wd + string(filepath.Separator) + bin
 }
 
 // journal returns a file journal over the importer's filesystem that may
