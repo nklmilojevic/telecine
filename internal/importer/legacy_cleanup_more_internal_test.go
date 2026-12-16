@@ -1,8 +1,10 @@
 package importer
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
@@ -69,5 +71,33 @@ func TestStartupCountsTheStagePublicationItRolledBackDuringConversion(t *testing
 	e.finished(r, key, []string{aside, staged}, video, current)
 	if r.RolledBack != 1 {
 		t.Fatalf("startup report = %+v; want the interrupted publication counted as rolled back", r)
+	}
+}
+
+// A bin an earlier startup created but could not sync the parent of is
+// synced when startup finds it.
+func TestCreateDirSyncedSyncsTheParentOfABinItFindsCreated(t *testing.T) {
+	parent := t.TempDir()
+	bin := filepath.Join(parent, "recycle")
+	saved := syncDir
+	t.Cleanup(func() { syncDir = saved })
+	failing := errors.New("sync failed")
+	syncDir = func(string) error { return failing }
+	if err := createDirSynced(bin); !errors.Is(err, failing) {
+		t.Fatalf("first run = %v, want the sync failure", err)
+	}
+	if _, err := os.Stat(bin); err != nil {
+		t.Fatalf("the bin was not created: %v", err)
+	}
+	var synced []string
+	syncDir = func(dir string) error {
+		synced = append(synced, dir)
+		return saved(dir)
+	}
+	if err := createDirSynced(bin); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(synced, parent) {
+		t.Fatalf("synced %q; want the bin's parent %q synced on the retry", synced, parent)
 	}
 }

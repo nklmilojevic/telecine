@@ -147,8 +147,10 @@ func addSettled(report *fsjournal.Report, settled fsjournal.Report) {
 	report.RolledForward += settled.RolledForward
 }
 
-// createDirSynced creates dir and its missing ancestors, syncing the parent
-// of each one it creates.
+// createDirSynced creates dir and its missing ancestors, then syncs the
+// parent of dir and of each ancestor, so an entry an earlier run created
+// but failed to sync is synced now. Of an ancestor that existed, a parent
+// the service cannot read is passed, as the journal passes one.
 func createDirSynced(dir string) error {
 	dir = filepath.Clean(dir)
 	var missing []string
@@ -165,6 +167,14 @@ func createDirSynced(dir string) error {
 			return err
 		}
 		if err := syncDir(filepath.Dir(missing[i])); err != nil {
+			return err
+		}
+	}
+	for p := dir; filepath.Dir(p) != p; p = filepath.Dir(p) {
+		if slices.Contains(missing, p) {
+			continue
+		}
+		if err := syncDir(filepath.Dir(p)); err != nil && (p == dir || !errors.Is(err, fs.ErrPermission)) {
 			return err
 		}
 	}
@@ -194,7 +204,7 @@ func (action pendingCleanupAction) subtitleCleanup() bool {
 }
 
 // syncDir flushes a directory's entries.
-func syncDir(dir string) error {
+var syncDir = func(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return err
