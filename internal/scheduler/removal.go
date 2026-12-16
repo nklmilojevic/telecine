@@ -20,6 +20,15 @@ import (
 // A removal that fails leaves the job authorised; the next poll proves it
 // again and retries.
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
+	// A blackhole deletes its items itself: never from a library root.
+	roots, err := s.loadRootFolders(ctx)
+	if err != nil {
+		return err
+	}
+	if err := download.CheckRemovalOutsideRoots(client.Config(), roots); err != nil {
+		_, merr := s.setJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
+		return merr
+	}
 	if err := client.RemoveItem(ctx, item.DownloadID, true); err != nil && !errors.Is(err, download.ErrNotFound) {
 		if errors.Is(err, download.ErrReadOnly) {
 			return nil
