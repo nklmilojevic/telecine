@@ -2,8 +2,10 @@ package scheduler_test
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
@@ -38,6 +40,12 @@ func TestRescanSeriesCataloguesTheVideosOnDisk(t *testing.T) {
 	if len(rows) != 1 || rows[0]["relative_path"] != "Season 1/Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP.mkv" {
 		t.Fatalf("episode files = %v, want the second series' video catalogued", rows)
 	}
+	linked := w.rows(`SELECT f.relative_path FROM episodes e JOIN series s ON s.id = e.series_id
+		JOIN episode_files f ON f.id = e.episode_file_id
+		WHERE s.tvdb_id = 399731 AND e.season_number = 1 AND e.episode_number = 1`)
+	if len(linked) != 1 || linked[0]["relative_path"] != "Season 1/Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP.mkv" {
+		t.Fatalf("Yellowjackets S01E01's file = %v, want the rescanned video linked", linked)
+	}
 }
 
 // A rescan of every series leaves one whose pre-journal cleanup is pending
@@ -45,6 +53,8 @@ func TestRescanSeriesCataloguesTheVideosOnDisk(t *testing.T) {
 func TestRescanSeriesSkipsALegacyCleanupAndContinues(t *testing.T) {
 	w := newGoldenWorld(t, goldenTV)
 	goldenTV.second(w)
+	// The skipped series has a video a rescan would catalogue.
+	seedFakeVideoFile(t, filepath.Join(w.series.Path, "Season 1", "Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"), "fallout", w.time().Add(-time.Minute))
 	w.exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, '[]', 't')`, goldenTV.legacyKey(w))
 
 	n, err := w.svc.RescanSeries(w.ctx, nil)
