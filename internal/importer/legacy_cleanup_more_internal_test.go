@@ -405,3 +405,88 @@ func TestRestoringALegacySubtitleBackupDoesNotReleaseItsDownload(t *testing.T) {
 		t.Fatalf("pending = %v, %v; the new subtitle is still uninstalled", pending, err)
 	}
 }
+
+// A move-mode replacement's stage is published, and then its paired source
+// removal converts with it: the download's subtitle goes, the list clears.
+func TestStartupPublishesTheStageOfAMoveModeReplacementAndRemovesItsSource(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, source, key := e.legacyStagedReplacement()
+	e.finished(e.startup(""), key, []string{backup, stage, source}, dest)
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "neu" {
+		t.Fatalf("subtitle = %q, %v; want the staged one installed", got, err)
+	}
+}
+
+// With the video the replacement was recorded for changed, the stage is not
+// published and the list is kept.
+func TestStartupDoesNotPublishAStageWhoseVideoChanged(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, source, key := e.legacyStagedReplacement()
+	e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "another episode")
+	r := e.startup("")
+	e.keptUnchanged(r, key, backup, stage, source)
+	if exists(t, dest) {
+		t.Fatal("startup published a stage for a video that changed")
+	}
+	for path, want := range map[string]string{stage: "neu", backup: "alt"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%q = %q, %v; want %q", path, got, err, want)
+		}
+	}
+	if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
+		t.Fatalf("pending = %v, %v; want the list kept", pending, err)
+	}
+}
+
+// A held source that an interrupted restoration linked back to its public
+// name is removed under both names; the keeper stays.
+func TestStartupRemovesAHeldSourceRestoredUnderBothNames(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "episode")
+	e.catalogEpisode(keeper)
+	source := e.write("downloads/S/episode.mkv", "episode")
+	a := e.action(pendingCleanupKindSource, source, keeper)
+	hold := a.sourceHoldPath(source)
+	if err := os.MkdirAll(filepath.Dir(hold), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(source, hold); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(hold, source); err != nil {
+		t.Fatal(err)
+	}
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(""), key, []string{hold, source}, keeper)
+	if got, err := os.ReadFile(keeper); err != nil || string(got) != "episode" {
+		t.Fatalf("keeper = %q, %v", got, err)
+	}
+}
+
+// A v0.3.0 replacement that published its stage through the hard-link
+// fallback and stopped before unlinking the stage: the stage and the
+// installed subtitle are one file. Startup removes the stage name and keeps
+// the installed bytes.
+func TestStartupFinishesAReleasedHardLinkedSubtitlePromotion(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	backup := e.write(season+"Severance - S01E01.fr.srt"+BackupFileSuffix, "ancien")
+	stage := e.write(season+"Severance - S01E01.fr.srt.telecine.sidecar-stage", "nouveau")
+	stageID := e.identity(stage)
+	installed := filepath.Join(e.dir, season+"Severance - S01E01.fr.srt")
+	if err := os.Link(stage, installed); err != nil {
+		t.Fatal(err)
+	}
+	promoted := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, backup, installed, *e.identity(backup))
+	promoted.KeepIdentity = stageID
+	promoted.IsSidecar, promoted.SidecarStagePath, promoted.BoundVideo = true, stage, bound
+	key := seriesPendingCleanupKey(1)
+	e.save(key, promoted)
+	e.finished(e.startup(""), key, []string{backup, stage}, installed, video)
+	if got, err := os.ReadFile(installed); err != nil || string(got) != "nouveau" {
+		t.Fatalf("installed subtitle = %q, %v", got, err)
+	}
+}
