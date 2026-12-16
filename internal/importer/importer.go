@@ -694,7 +694,8 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // source counts only when every file still there is one that group left,
 // unchanged: the client may delete the download whole. The placed file must
 // still be in the catalog, at its own path or renamed, or have been replaced
-// by a committed successor that is; otherwise the download is imported again.
+// by a committed successor that is, holding its recorded bytes while the
+// download still holds a copy; otherwise the download is imported again.
 // errUnaccountedBeside reports a download whose video was imported but
 // that holds files beside it the import did not leave.
 var errUnaccountedBeside = errors.New("download holds files beside an imported video that its import did not leave")
@@ -765,8 +766,25 @@ func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downl
 		if err != nil {
 			return nil, domain.MovieFile{}, fmt.Errorf("inspect library file %q: %w", row.Path, err)
 		}
-		if !done.DstID.Describes(info) && !slices.ContainsFunc(done.Successors, func(id fsjournal.Identity) bool { return id.Describes(info) }) {
-			continue
+		held := done.DstID
+		if !held.Describes(info) {
+			i := slices.IndexFunc(done.Successors, func(id fsjournal.Identity) bool { return id.Describes(info) })
+			if i < 0 {
+				continue
+			}
+			held = done.Successors[i]
+		}
+		// While the download still holds its video, a library file that is
+		// not that same file must still hold the bytes recorded for it:
+		// otherwise removing the download could delete the last intact copy.
+		if primary != "" && held.ContentHash != "" && !os.SameFile(primaryInfo, info) {
+			ok, err := held.HoldsContent(ctx, row.Path, info)
+			if err != nil {
+				return nil, domain.MovieFile{}, fmt.Errorf("verify library file %q: %w", row.Path, err)
+			}
+			if !ok {
+				continue
+			}
 		}
 		mf, err := movieFileFromSQLC(row)
 		if err != nil {

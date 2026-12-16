@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -177,7 +178,7 @@ func scanDownloadMedia(
 	}
 
 	var candidates []rawCandidate
-	var nonVideos, passedOver []string
+	var nonVideos, passedOver, holds []string
 
 	if !info.IsDir() {
 		if HasPartialMarker(filepath.Base(resolvedSource)) {
@@ -218,7 +219,14 @@ func scanDownloadMedia(
 			name := d.Name()
 			if d.IsDir() {
 				if fsjournal.IsHoldDir(name) {
-					return filepath.SkipDir
+					// A name proves nothing: what a hold holds is passed
+					// over, never skipped unseen, so a proof of the download
+					// still accounts for it.
+					holds = append(holds, filepath.Clean(entryPath))
+					return nil
+				}
+				if inHold(holds, entryPath) {
+					return nil
 				}
 				if isUnpackingDirName(name) {
 					return fmt.Errorf("%w: unpacking directory %q", ErrDownloadNotReady, entryPath)
@@ -226,6 +234,10 @@ func scanDownloadMedia(
 				return nil
 			}
 
+			if inHold(holds, entryPath) {
+				passedOver = append(passedOver, filepath.Clean(resolvedEntry))
+				return nil
+			}
 			if HasPartialMarker(name) {
 				return fmt.Errorf("%w: partial marker %q", ErrDownloadNotReady, entryPath)
 			}
@@ -318,6 +330,11 @@ func scanDownloadMedia(
 		SkippedSamples: skippedSamples,
 		PassedOver:     passedOver,
 	}, nil
+}
+
+// inHold reports whether path lies inside one of the hold directories.
+func inHold(holds []string, path string) bool {
+	return slices.ContainsFunc(holds, func(h string) bool { return isWithinDir(h, path) })
 }
 
 func checkDirForPartialMarkers(ctx context.Context, allowedBaseDir, dir string) error {
