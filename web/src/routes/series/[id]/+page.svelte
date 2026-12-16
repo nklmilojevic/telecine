@@ -328,8 +328,12 @@
 		const visit = detailRoute.visit;
 		deleting = true;
 		try {
-			await sonarrApi.deleteSeries(target.id, deleteFiles);
-			toastStore.success('Deleted series', target.title);
+			const result = await sonarrApi.deleteSeries(target.id, deleteFiles);
+			if (result?.message) {
+				toastStore.warning(`Deleted series ${target.title}, but not all of its files`, result.message);
+			} else {
+				toastStore.success('Deleted series', target.title);
+			}
 			if (visit === detailRoute.visit) {
 				deleteOpen = false;
 				await goto(resolve('/series'));
@@ -349,8 +353,12 @@
 		const visit = detailRoute.visit;
 		deletingFile = true;
 		try {
-			await sonarrApi.deleteEpisodeFile(targetFile.fileId);
-			toastStore.success('Deleted episode file', targetFile.label);
+			const result = await sonarrApi.deleteEpisodeFile(targetFile.fileId);
+			if (result?.message) {
+				toastStore.warning(`Deleted ${targetFile.label}, but the file is not off disk yet`, result.message);
+			} else {
+				toastStore.success('Deleted episode file', targetFile.label);
+			}
 			if (visit === detailRoute.visit) {
 				deletedEpisodeFileIds.add(targetFile.fileId);
 				pendingDeleteFile = null;
@@ -1012,7 +1020,8 @@
 			onclose={() => (pendingDeleteFile = null)}
 		>
 			<p class="text-sm text-[#8e96a6]">
-				This permanently deletes the video file from disk and marks the episode as missing.
+				This removes the video file from the library and marks the episode as missing. The file moves to
+				the recycle bin set in Media Management, or is deleted from disk permanently when none is set.
 			</p>
 
 			{#snippet footer()}

@@ -1,0 +1,135 @@
+package library_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/library"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+func (e *tvEnv) storeBin(key, value string) {
+	e.t.Helper()
+	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{Key: key, ValueJson: value}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestDeleteEpisodeFileWithAnExplicitlyEmptyTVBinDeletesRatherThanUseTheMovieBin(t *testing.T) {
+	e := newTVEnv(t)
+	movieBin := filepath.Join(filepath.Dir(e.root), "movie-recycle")
+	e.storeBin("mediamanagement", `{"recycleBinPath":"`+movieBin+`"}`)
+	e.storeBin("tv_mediamanagement", `{"recycleBinPath":""}`)
+
+	if err := e.svc.DeleteEpisodeFile(e.ctx, e.fileID, true); err != nil {
+		t.Fatal(err)
+	}
+	assertGone(t, e.episode)
+	assertGone(t, movieBin)
+}
+
+func TestDeleteEpisodeFilePrefersTheTVBinOverTheMovieBin(t *testing.T) {
+	e := newTVEnv(t)
+	movieBin := filepath.Join(filepath.Dir(e.root), "movie-recycle")
+	e.storeBin("mediamanagement", `{"recycleBinPath":"`+movieBin+`"}`)
+	e.storeRecycleBin("tv_mediamanagement")
+
+	if err := e.svc.DeleteEpisodeFile(e.ctx, e.fileID, true); err != nil {
+		t.Fatal(err)
+	}
+	assertGone(t, e.episode)
+	assertContent(t, filepath.Join(e.bin, "Severance", "Season 1", "Severance.S01E01.mkv"), "episode")
+	assertGone(t, movieBin)
+}
+
+func TestDeleteSeriesStopsWhenAnEarlierOperationIsRefused(t *testing.T) {
+	e := newTVEnv(t)
+	ctx := context.Background()
+	// An earlier group committed the removal of a folder someone has since
+	// put a file in, so settling it refuses.
+	busy := filepath.Join(e.series.Path, "Season 2")
+	if err := os.MkdirAll(busy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Series(e.series.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.RemoveDir(busy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, func(*sqlc.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	late := e.write("Season 2/Severance.S02E01.mkv", "late")
+
+	if err := e.svc.Delete(e.ctx, e.series.ID, true); err == nil {
+		t.Fatal("Delete went ahead although an earlier operation was refused")
+	}
+	if _, err := e.svc.Get(e.ctx, e.series.ID); err != nil {
+		t.Fatalf("series after a refused delete: %v", err)
+	}
+	assertContent(t, e.episode, "episode")
+	assertContent(t, late, "late")
+}
+
+func TestDeleteSeriesRecordsTheImportExclusionWithTheCommittedDelete(t *testing.T) {
+	e := newTVEnv(t)
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `CREATE TRIGGER refuse_done BEFORE UPDATE OF status ON file_ops
+		WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	err := e.svc.DeleteSeries(e.ctx, e.series.ID, library.SeriesDeleteOptions{DeleteFiles: true, AddImportExclusion: true})
+	if !errors.Is(err, library.ErrDeleteUnfinished) {
+		t.Fatalf("DeleteSeries = %v, want ErrDeleteUnfinished", err)
+	}
+	if _, err := e.svc.Get(e.ctx, e.series.ID); !errors.Is(err, library.ErrSeriesNotFound) {
+		t.Fatalf("series after delete: %v", err)
+	}
+	if _, err := e.st.ReadQueries().GetSeriesImportExclusionByTVDBID(e.ctx, e.series.TvdbID); err != nil {
+		t.Fatalf("import exclusion after a committed delete: %v", err)
+	}
+}
+
+func TestDeleteMovieRetriesAnEmptyFolderDeleteThatRolledBack(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	if err := os.Remove(e.cataloguedFile()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `DELETE FROM movie_files`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(e.src, "extras"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	refuseDeletes(t, e.st, "movies")
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil {
+		t.Fatal("DeleteMovie succeeded although the catalog refused")
+	}
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `DROP TRIGGER refuse_delete`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("retry after the rollback: %v", err)
+	}
+	assertGone(t, e.src)
+	if _, err := e.svc.GetMovie(e.ctx, e.movieID); !errors.Is(err, library.ErrMovieNotFound) {
+		t.Fatalf("movie after delete: %v", err)
+	}
+}

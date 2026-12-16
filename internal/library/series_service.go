@@ -685,6 +685,24 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 // in a root folder, or moves it into the recycle bin when one is configured: the catalog
 // commit comes first, then the folder goes through the file journal.
 func (s *SeriesService) Delete(ctx context.Context, id int64, deleteFiles bool) error {
+	return s.DeleteSeries(ctx, id, SeriesDeleteOptions{DeleteFiles: deleteFiles})
+}
+
+// SeriesDeleteOptions says what DeleteSeries does besides forgetting the
+// series.
+type SeriesDeleteOptions struct {
+	// DeleteFiles deletes the series folder too.
+	DeleteFiles bool
+	// AddImportExclusion records the series as an import list exclusion,
+	// in the same transaction that forgets it.
+	AddImportExclusion bool
+}
+
+// DeleteSeries is Delete with an import list exclusion written in the
+// catalog commit, so a delete that commits but keeps a file still records
+// it.
+func (s *SeriesService) DeleteSeries(ctx context.Context, id int64, opts SeriesDeleteOptions) error {
+	deleteFiles := opts.DeleteFiles
 	if err := s.ensureStore(); err != nil {
 		return err
 	}
@@ -707,6 +725,18 @@ func (s *SeriesService) Delete(ctx context.Context, id int64, deleteFiles bool) 
 	}
 
 	commit := func(q *sqlc.Queries) error {
+		if opts.AddImportExclusion && existing.TVDBID > 0 {
+			if _, err := q.GetSeriesImportExclusionByTVDBID(ctx, int64(existing.TVDBID)); errors.Is(err, sql.ErrNoRows) {
+				if _, err := q.CreateSeriesImportExclusion(ctx, sqlc.CreateSeriesImportExclusionParams{
+					TvdbID: int64(existing.TVDBID),
+					Title:  existing.Title,
+				}); err != nil {
+					return fmt.Errorf("create import exclusion: %w", err)
+				}
+			} else if err != nil {
+				return fmt.Errorf("check import exclusion: %w", err)
+			}
+		}
 		if err := q.DeleteSeries(ctx, id); err != nil {
 			return fmt.Errorf("delete series %d: %w", id, err)
 		}
