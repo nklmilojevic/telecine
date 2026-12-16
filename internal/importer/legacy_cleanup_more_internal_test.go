@@ -346,3 +346,24 @@ func TestStartupRestoresTheOldSubtitleOfALegacyReplacementThatStoppedAfterItsBac
 		t.Fatalf("subtitle = %q, %v; want the old one restored", got, err)
 	}
 }
+
+// A kept subtitle cleanup whose replacement already cleared its stage still
+// needs the video it was recorded for, so that video is reported bound.
+func TestAKeptSubtitleCleanupWithoutAStageStillBindsItsVideo(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	installed := e.write(season+"Severance - S01E01.fr.srt", "nouveau")
+	backup := e.write(season+"Severance - S01E01.fr.srt"+BackupFileSuffix, "ancien")
+	promoted := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, backup, installed, *e.identity(backup))
+	promoted.KeepIdentity = e.identity(installed)
+	promoted.IsSidecar, promoted.BoundVideo = true, bound
+	e.save(seriesPendingCleanupKey(1), promoted)
+	for fileID, want := range map[int64]bool{bound.FileID: true, bound.FileID + 1: false} {
+		got, err := EpisodeFileBoundToKeptCleanup(e.ctx, e.st, 1, fileID)
+		if err != nil || got != want {
+			t.Fatalf("file %d bound = %v, %v; want %v", fileID, got, err, want)
+		}
+	}
+}
