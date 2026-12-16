@@ -478,7 +478,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	tvTD := TrackedTVDownload{
 		TrackedDownload: domain.NewTrackedDownload(downloadID, g.cfg.ID, release.Title, release.Protocol, now),
 		MediaType:       domain.MediaTypeSeries,
-		SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum,
+		SeriesID:        series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum,
 	}
 	if job.ID > 0 {
 		tvTD = tvQueueEntry(s.queueJobOf(ctx, job), liveProgress{}, false)

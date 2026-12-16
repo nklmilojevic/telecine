@@ -131,4 +131,3 @@ func TestAMovieSearchStopsWhenTheQueueCannotBeRead(t *testing.T) {
 		t.Fatalf("the client was sent %+v without a readable queue", added)
 	}
 }
-

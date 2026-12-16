@@ -310,7 +310,9 @@ func unmatchedVideoInDownload(result *importer.ImportEpisodeResult) error {
 	return nil
 }
 
-func (a *tvAdapter) owns(job sqlc.DownloadJob) bool { return job.SeriesID.Valid && job.SeriesID.Int64 > 0 }
+func (a *tvAdapter) owns(job sqlc.DownloadJob) bool {
+	return job.SeriesID.Valid && job.SeriesID.Int64 > 0
+}
 
 // loaded: a series this poll does not have is left alone.
 func (a *tvAdapter) loaded(job sqlc.DownloadJob) bool {
