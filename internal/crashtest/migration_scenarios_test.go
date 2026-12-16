@@ -47,12 +47,10 @@ func migrateBackupWithMissingFile(ctx context.Context, w *World, _ *scheduler.Se
 	return err
 }
 
-// migratedWithoutMissingFile checks that both movies were migrated and only
-// Present has a file row: Gone stays missing.
+// migratedWithoutMissingFile checks the migration is atomic: stopped at its
+// commit nothing of it is in the store, and completed both movies were
+// migrated with only Present's file row, so Gone stays missing.
 func migratedWithoutMissingFile(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
-	if crashedAt != nil {
-		return nil, nil
-	}
 	var problems []Problem
 	for _, tc := range []struct {
 		title    string
@@ -63,6 +61,12 @@ func migratedWithoutMissingFile(ctx context.Context, w *World, st *store.Store, 
 			`SELECT COUNT(DISTINCT m.id), COUNT(f.id) FROM movies m LEFT JOIN movie_files f ON f.movie_id = m.id WHERE m.title = ?`,
 			tc.title).Scan(&movies, &files); err != nil {
 			return nil, err
+		}
+		if crashedAt != nil {
+			if movies != 0 || files != 0 {
+				problems = append(problems, Problem{Subject: tc.title, Detail: fmt.Sprintf("stopped before commit, yet %d movies and %d file rows are in the store", movies, files)})
+			}
+			continue
 		}
 		if movies != 1 {
 			problems = append(problems, Problem{Subject: tc.title, Detail: fmt.Sprintf("%d movies migrated, want 1", movies)})
