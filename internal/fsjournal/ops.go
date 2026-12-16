@@ -745,7 +745,19 @@ func (j *Journal) freeRecycleTemp(o *op) (string, error) {
 func (j *Journal) removeDir(o *op) error {
 	fsys := j.fs
 	parent := filepath.Dir(o.src)
+	if _, _, rel, err := locate(j.roots, o.src); err != nil {
+		return err
+	} else if rel == "." {
+		// A root is configuration, and the journal reaches it only from
+		// itself, never as an entry of its parent.
+		return refuse("%q is a configured root", o.src)
+	}
 	info, ok, err := exists(fsys, o.src)
+	if errors.Is(err, fs.ErrPermission) {
+		// The parent cannot be opened, so the directory can be neither
+		// inspected nor removed durably until someone repairs it.
+		return refuse("cannot inspect %q: %v", o.src, err)
+	}
 	if err != nil {
 		return err
 	}
