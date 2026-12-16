@@ -123,7 +123,9 @@ func subtitleDownloaded(old string) verifyFunc {
 		}
 		got, present := string(b), err == nil
 		switch {
-		case recorded > 0 && got == downloadedSubtitle:
+		case recorded > 1:
+			return []Problem{{"subtitle", fmt.Sprintf("one download is recorded %d times", recorded)}}, nil
+		case recorded == 1 && got == downloadedSubtitle:
 			return nil, nil
 		case recorded > 0:
 			return []Problem{{"subtitle", fmt.Sprintf("the download is recorded but the subtitle holds %q", got)}}, nil
@@ -148,11 +150,69 @@ func subtitleScenarios() []Scenario {
 			Keepers: arrival1080.keepers(),
 		},
 		{
-			Name: "movie/subtitle-download-replacing", RequiredSteps: []string{".en.srt"},
+			Name: "movie/subtitle-download-replacing", RequiredSteps: []string{
+				"rename movies/Arrival (2016)/" + arrivalSubtitle + " -> movies/Arrival (2016)/.telecine-source-*/" + arrivalSubtitle + " (no replace)$",
+				"rename movies/Arrival (2016)/" + arrivalSubtitle + ".*.telecine.tmp -> movies/Arrival (2016)/" + arrivalSubtitle + " (no replace)$",
+				"remove movies/Arrival (2016)/.telecine-source-*/" + arrivalSubtitle + "$",
+			},
 			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
 			Configure: hardlinks(true), Setup: importArrivalForSubtitles("old subtitle"), Run: downloadArrivalSubtitle,
 			Verify:  subtitleDownloaded("old subtitle"),
 			Keepers: arrival1080.keepers(),
 		},
+		{
+			// Deleting a sidecar commits its history first and then removes
+			// the file: after any crash both happened or neither did.
+			Name: "movie/subtitle-delete", RequiredSteps: []string{"remove movies/Arrival (2016)/.telecine-source-*/" + arrivalSubtitle + "$"},
+			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
+			Configure: hardlinks(true), Setup: importArrivalForSubtitles("old subtitle"),
+			Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+				dest, err := arrivalSubtitlePath(ctx, w.Store)
+				if err != nil {
+					return err
+				}
+				return subtitles(w).DeleteMovieSubtitle(ctx, 1, dest)
+			},
+			Verify:  subtitleDeleted("old subtitle"),
+			Keepers: arrival1080.keepers(),
+		},
+	}
+}
+
+// arrivalSubtitle is the name of Arrival's English subtitle.
+const arrivalSubtitle = "Arrival.2016.1080p.WEB-DL.x264-GRP.en.srt"
+
+// subtitleDeleted is the postcondition of the sidecar delete: after every
+// recovery the subtitle still holds old and no delete is recorded, or it
+// is gone and exactly one delete is recorded. A completed run must have
+// deleted.
+func subtitleDeleted(old string) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		dest, err := arrivalSubtitlePath(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		var recorded int
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM subtitle_history WHERE action = 'deleted' AND movie_id = 1`).Scan(&recorded); err != nil {
+			return nil, err
+		}
+		b, err := os.ReadFile(dest)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		got, present := string(b), err == nil
+		switch {
+		case recorded > 1:
+			return []Problem{{"subtitle", fmt.Sprintf("one delete is recorded %d times", recorded)}}, nil
+		case recorded == 1 && present:
+			return []Problem{{"subtitle", fmt.Sprintf("the delete is recorded but the subtitle is still there holding %q", got)}}, nil
+		case recorded == 1:
+			return nil, nil
+		case crashedAt == nil:
+			return []Problem{{"subtitle", "the completed delete is not recorded"}}, nil
+		case got != old:
+			return []Problem{{"subtitle", fmt.Sprintf("the subtitle changed before its delete was recorded: present %t, %q", present, got)}}, nil
+		}
+		return nil, nil
 	}
 }

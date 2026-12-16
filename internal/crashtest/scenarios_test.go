@@ -3,6 +3,7 @@ package crashtest
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -183,9 +184,13 @@ func recycleBin(w *World, cfg *importer.Config) { cfg.RecycleBinPath = w.Recycle
 // storeRecycleBin saves the world's recycle bin in the media management
 // setting, where serving reads it both for imports and at startup.
 func storeRecycleBin(ctx context.Context, w *World) error {
-	_, err := w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
+	raw, err := json.Marshal(map[string]string{"recycleBinPath": w.RecycleBin})
+	if err != nil {
+		return err
+	}
+	_, err = w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
 		Key:       "mediamanagement",
-		ValueJson: fmt.Sprintf(`{"recycleBinPath":%q}`, w.RecycleBin),
+		ValueJson: string(raw),
 		UpdatedAt: w.Now.Format(time.RFC3339),
 	})
 	return err
@@ -196,6 +201,9 @@ func storeRecycleBin(ctx context.Context, w *World) error {
 func crossDevice(w *World, cfg *importer.Config) {
 	cfg.HardlinkEnabled = false
 	cfg.FS = hookfs.CrossDevice(w.Downloads, nil)
+	w.SameFilesystem = func(a, b string) (bool, error) {
+		return hookfs.Under(a, w.Downloads) == hookfs.Under(b, w.Downloads), nil
+	}
 }
 
 // offerMovie seeds Arrival and offers r.
@@ -340,36 +348,150 @@ func arrivalFolderFiles() map[string]string {
 	return files
 }
 
+// severanceNotes is a file in a subfolder of Severance's folder that the
+// catalog does not know, which a folder delete must keep in the library
+// or the bin.
+const severanceNotes = "extras/notes.txt"
+
 func severanceFolderFiles() map[string]string {
-	files := map[string]string{}
-	for name, content := range severance1080.videos {
-		files[filepath.Join("Season 1", name)] = content
+	files := map[string]string{severanceNotes: "notes"}
+	for _, rel := range severanceVideos() {
+		files[rel] = severance1080.videos[filepath.Base(rel)]
 	}
 	return files
 }
 
-// deletedFolder is the postcondition of the folder deletes with a recycle
-// bin. After every recovery the delete either happened or did not: the
-// table still holds the one row with every file of folder below root, or
-// the row is gone, the folder too, and every file is in the recycle bin at
-// its path below root. A completed run must have deleted.
-func deletedFolder(table string, root func(*World) string, folder string, files map[string]string) verifyFunc {
-	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+// severanceVideos are severance1080's videos relative to the series folder.
+func severanceVideos() []string {
+	var out []string
+	for name := range severance1080.videos {
+		out = append(out, filepath.Join("Season 1", name))
+	}
+	return out
+}
+
+// seedFirstUseRecycleBin seeds Arrival with a recycle bin configured but
+// not created yet.
+func seedFirstUseRecycleBin(ctx context.Context, w *World) error {
+	if _, err := addArrival(ctx, w); err != nil {
+		return err
+	}
+	if err := os.Remove(w.RecycleBin); err != nil {
+		return err
+	}
+	return storeRecycleBin(ctx, w)
+}
+
+// catalogKeptItsOutcome reports a recovery that changed the catalog: it
+// must finish or undo an operation on the side of its catalog commit the
+// crash left it, never move it across.
+func catalogKeptItsOutcome(ctx context.Context, w *World, st *store.Store) ([]Problem, error) {
+	now, err := cataloguedPaths(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(now, w.CatalogBeforeRecovery) {
+		return []Problem{{"catalog across recovery", fmt.Sprintf("recovery changed the catalog from %v to %v", w.CatalogBeforeRecovery, now)}}, nil
+	}
+	return nil, nil
+}
+
+// notInBin reports every file below the recycle bin that holds content.
+func notInBin(w *World, name, content string) ([]Problem, error) {
+	var problems []Problem
+	err := filepath.WalkDir(w.RecycleBin, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		if b, err := os.ReadFile(path); err == nil && string(b) == content {
+			problems = append(problems, Problem{name, fmt.Sprintf("in the recycle bin at %q although the delete did not happen", path)})
+		}
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	return problems, err
+}
+
+// stillCatalogued is, for a delete the crash left before its commit, the
+// file rows of the parent: each video still has its row at its path, and
+// for a series the episode still links to it.
+func stillCatalogued(ctx context.Context, st *store.Store, table string, paths []string) ([]Problem, error) {
+	var problems []Problem
+	for _, p := range paths {
+		q := `SELECT COUNT(*) FROM movie_files WHERE path = ?`
+		if table == "series" {
+			q = `SELECT COUNT(*) FROM episode_files f JOIN episodes e ON e.episode_file_id = f.id WHERE f.path = ?`
+		}
+		var n int
+		if err := st.ReaderDB().QueryRowContext(ctx, q, p).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			problems = append(problems, Problem{filepath.Base(p), "its file row (and episode link) is gone while the parent is still catalogued"})
+		}
+	}
+	return problems, nil
+}
+
+// folderInPlaceWhileCatalogued is a BeforeRecovery check of the folder
+// deletes: while the crashed process left the parent catalogued, no file of
+// its folder has moved, so nothing catalogued was ever missing.
+func folderInPlaceWhileCatalogued(table string, root func(*World) string, folder string, files map[string]string) func(context.Context, *World, *store.Store, *Step) ([]Problem, error) {
+	return func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
 		var n int
 		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
 			return nil, err
 		}
+		if n == 0 {
+			return nil, nil
+		}
 		var problems []Problem
+		for rel, want := range files {
+			if b, err := os.ReadFile(filepath.Join(root(w), folder, rel)); err != nil || string(b) != want {
+				problems = append(problems, Problem{rel, fmt.Sprintf("moved before the delete's catalog commit: %v", err)})
+			}
+		}
+		return problems, nil
+	}
+}
+
+// deletedFolder is the postcondition of the folder deletes with a recycle
+// bin. After every recovery the delete either happened or did not, on the
+// side of its commit the crash left it: the table still holds the one row
+// with every file of folder below root, its videos still catalogued and
+// nothing in the bin, or the row is gone, the folder too, and every file
+// is in the recycle bin at its path below root. A completed run must have
+// deleted.
+func deletedFolder(table string, root func(*World) string, folder string, files map[string]string, videos ...string) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		problems, err := catalogKeptItsOutcome(ctx, w, st)
+		if err != nil {
+			return nil, err
+		}
+		var n int
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
+			return nil, err
+		}
 		if n > 0 {
 			if crashedAt == nil {
-				return []Problem{{table, "the row is still catalogued after the delete"}}, nil
+				return append(problems, Problem{table, "the row is still catalogued after the delete"}), nil
 			}
 			for rel, want := range files {
 				if b, err := os.ReadFile(filepath.Join(root(w), folder, rel)); err != nil || string(b) != want {
 					problems = append(problems, Problem{rel, fmt.Sprintf("left the library while the row is still catalogued: %v", err)})
 				}
+				if _, err := os.Lstat(filepath.Join(w.RecycleBin, folder, rel)); !errors.Is(err, fs.ErrNotExist) {
+					problems = append(problems, Problem{rel, fmt.Sprintf("in the recycle bin while the row is still catalogued: %v", err)})
+				}
 			}
-			return problems, nil
+			var paths []string
+			for _, v := range videos {
+				paths = append(paths, filepath.Join(root(w), folder, v))
+			}
+			rows, err := stillCatalogued(ctx, st, table, paths)
+			return append(problems, rows...), err
 		}
 		if _, err := os.Lstat(filepath.Join(root(w), folder)); !errors.Is(err, fs.ErrNotExist) {
 			problems = append(problems, Problem{folder, fmt.Sprintf("still in the library after the row was deleted: %v", err)})
@@ -384,22 +506,43 @@ func deletedFolder(table string, root func(*World) string, folder string, files 
 }
 
 // deletedFile is the postcondition of the movie file deletes. After every
-// recovery the delete either happened or did not: the movie keeps its file
-// row and its folder the video, or the row is gone and so is the video,
-// which is in the recycle bin when recycle is set. A completed run must
-// have deleted.
+// recovery the delete either happened or did not, on the side of its commit
+// the crash left it: the movie keeps its file row and its folder the video,
+// with nothing in the recycle bin, or the row is gone and so is the video,
+// which is in the recycle bin when recycle is set, and the journal recorded
+// the removal done. Either way the rest of the folder and the seeding
+// download are untouched. A completed run must have deleted.
 func deletedFile(r release, recycle bool) verifyFunc {
 	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		problems, err := catalogKeptItsOutcome(ctx, w, st)
+		if err != nil {
+			return nil, err
+		}
 		var n int
 		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM movie_files WHERE movie_id = 1`).Scan(&n); err != nil {
 			return nil, err
 		}
 		deleted := n == 0
 		if crashedAt == nil && !deleted {
-			return []Problem{{"movie_files", fmt.Sprintf("%d rows left after the delete", n)}}, nil
+			return append(problems, Problem{"movie_files", fmt.Sprintf("%d rows left after the delete", n)}), nil
 		}
-		var problems []Problem
+		if deleted {
+			var done int
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM file_ops
+				WHERE media_type = 'movie' AND media_id = 1 AND kind = 'remove' AND status = 'done'`).Scan(&done); err != nil {
+				return nil, err
+			}
+			if done == 0 {
+				problems = append(problems, Problem{"movie_files", "the row is gone but the journal has no finished removal"})
+			}
+		}
+		if b, err := os.ReadFile(filepath.Join(w.Movies, "Arrival (2016)", arrivalNotes)); err != nil || string(b) != "notes" {
+			problems = append(problems, Problem{arrivalNotes, fmt.Sprintf("the movie's other file changed: %v", err)})
+		}
 		for name, content := range r.videos {
+			if b, err := os.ReadFile(filepath.Join(r.dir(w), name)); err != nil || string(b) != content {
+				problems = append(problems, Problem{"download " + name, fmt.Sprintf("the seeding download lost its file: %v", err)})
+			}
 			rel := filepath.Join("Arrival (2016)", name)
 			b, err := os.ReadFile(filepath.Join(w.Movies, rel))
 			switch {
@@ -408,11 +551,140 @@ func deletedFile(r release, recycle bool) verifyFunc {
 			case deleted && !errors.Is(err, fs.ErrNotExist):
 				problems = append(problems, Problem{name, fmt.Sprintf("still in the library after the delete: %v", err)})
 			}
-			if !deleted || !recycle {
+			if !recycle {
+				continue
+			}
+			if !deleted {
+				stray, err := notInBin(w, name, content)
+				if err != nil {
+					return nil, err
+				}
+				problems = append(problems, stray...)
 				continue
 			}
 			if b, err := os.ReadFile(filepath.Join(w.RecycleBin, rel)); string(b) != content {
 				problems = append(problems, Problem{name, fmt.Sprintf("deleted but not in the recycle bin: %v", err)})
+			}
+		}
+		return problems, nil
+	}
+}
+
+// retiredOnceReplaced is the postcondition of an upgrade that retires old:
+// once next is catalogued, after any crash too, old's library file is gone.
+func retiredOnceReplaced(old, next release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+		catalogued, err := catalogContents(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		var problems []Problem
+		for _, content := range next.videos {
+			if _, ok := catalogued[ContentSum(content)]; !ok {
+				return nil, nil
+			}
+		}
+		for name := range old.videos {
+			if _, err := os.Lstat(filepath.Join(w.Movies, "Arrival (2016)", name)); !errors.Is(err, fs.ErrNotExist) {
+				problems = append(problems, Problem{"retired " + name, fmt.Sprintf("still in the library after its replacement was catalogued: %v", err)})
+			}
+		}
+		return problems, nil
+	}
+}
+
+// importedWithItsJob is a BeforeRecovery check: the catalog row an import
+// commits and its job's move to imported are one commit, so whenever the
+// crashed process left r's file catalogued its job is imported or beyond.
+func importedWithItsJob(r release) func(context.Context, *World, *store.Store, *Step) ([]Problem, error) {
+	return func(ctx context.Context, _ *World, st *store.Store, _ *Step) ([]Problem, error) {
+		var files int
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM movie_files WHERE movie_id = 1`).Scan(&files); err != nil {
+			return nil, err
+		}
+		if files == 0 {
+			return nil, nil
+		}
+		var state string
+		err := st.ReaderDB().QueryRowContext(ctx, `SELECT state FROM download_jobs WHERE download_id = ? ORDER BY id DESC LIMIT 1`, strings.ToUpper(r.id)).Scan(&state)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if !slices.Contains([]string{"imported", "removal_authorised", "removed"}, state) {
+			return []Problem{{"job of " + r.id, fmt.Sprintf("the movie file is catalogued but the job is %q", state)}}, nil
+		}
+		return nil, nil
+	}
+}
+
+// displacedSubtitle is where tv/upgrade-with-sidecars leaves an old subtitle
+// that the upgrade's own subtitle replaces, relative to the TV root.
+var displacedSubtitle = filepath.Join("Severance", "Season 1", "Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt")
+
+const displacedSubtitleContent = "old subtitle at the new destination"
+
+// displacedSubtitleRestored: while old's video is still the catalogued one
+// after a crash, the upgrade did not commit, and the subtitle it would
+// have replaced is back at its place with its bytes.
+func displacedSubtitleRestored(old release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		if crashedAt == nil {
+			return nil, nil
+		}
+		catalogued, err := catalogContents(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		for _, content := range old.videos {
+			if _, ok := catalogued[ContentSum(content)]; !ok {
+				return nil, nil
+			}
+		}
+		if b, err := os.ReadFile(filepath.Join(w.TV, displacedSubtitle)); err != nil || string(b) != displacedSubtitleContent {
+			return []Problem{{"displaced subtitle", fmt.Sprintf("not restored after the upgrade rolled back: %q, %v", b, err)}}, nil
+		}
+		return nil, nil
+	}
+}
+
+// deletedEpisodeFile is the postcondition of the episode file delete into
+// the bin: the series and its episode stay; the file row, the episode's
+// link and the video in the library, or none of them and the video in the
+// bin. A completed run must have deleted.
+func deletedEpisodeFile(r release) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		problems, err := catalogKeptItsOutcome(ctx, w, st)
+		if err != nil {
+			return nil, err
+		}
+		var series, episodes, files, linked int
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM series), (SELECT COUNT(*) FROM episodes WHERE season_number = 1 AND episode_number = 1),
+			(SELECT COUNT(*) FROM episode_files), (SELECT COUNT(*) FROM episodes WHERE episode_file_id IS NOT NULL)`).Scan(&series, &episodes, &files, &linked); err != nil {
+			return nil, err
+		}
+		if series != 1 || episodes != 1 {
+			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("the series or its episode went: %d series, %d episodes", series, episodes)})
+		}
+		deleted := files == 0
+		if crashedAt == nil && !deleted {
+			return append(problems, Problem{"episode file delete", "the file row is still there after the delete"}), nil
+		}
+		if deleted != (linked == 0) {
+			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("%d file rows but %d linked episodes", files, linked)})
+		}
+		for name, content := range r.videos {
+			lib, lerr := os.ReadFile(filepath.Join(w.TV, "Severance", "Season 1", name))
+			bin, berr := os.ReadFile(filepath.Join(w.RecycleBin, "Severance", "Season 1", name))
+			switch {
+			case !deleted && (lerr != nil || string(lib) != content):
+				problems = append(problems, Problem{name, fmt.Sprintf("catalogued but not in the library: %v", lerr)})
+			case !deleted && !errors.Is(berr, fs.ErrNotExist):
+				problems = append(problems, Problem{name, fmt.Sprintf("in the bin while still catalogued: %v", berr)})
+			case deleted && !errors.Is(lerr, fs.ErrNotExist):
+				problems = append(problems, Problem{name, fmt.Sprintf("still in the library after the delete: %v", lerr)})
+			case deleted && string(bin) != content:
+				problems = append(problems, Problem{name, fmt.Sprintf("deleted but not in the recycle bin: %v", berr)})
 			}
 		}
 		return problems, nil
@@ -662,19 +934,34 @@ func catalogContents(ctx context.Context, st *store.Store) (map[string]string, e
 
 // renamed is the postcondition of the rename scenarios: after recovery
 // from any crash, and after a completed run, the file is still catalogued
-// in table, holds r's content and has its subtitle beside it under the same
-// stem; after a completed run it is no longer under the hand-made name.
+// in table under the name the crash left on its side of the commit, holds
+// r's content and has its subtitle beside it under the same stem, and the
+// rename is in the history exactly when it committed, naming that path;
+// after a completed run it is no longer under the hand-made name.
 func renamed(r release, table string) verifyFunc {
-	return func(ctx context.Context, _ *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+	return func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		problems, err := catalogKeptItsOutcome(ctx, w, st)
+		if err != nil {
+			return nil, err
+		}
 		var path string
-		err := st.ReaderDB().QueryRowContext(ctx, `SELECT path FROM `+table+` ORDER BY id LIMIT 1`).Scan(&path)
+		err = st.ReaderDB().QueryRowContext(ctx, `SELECT path FROM `+table+` ORDER BY id LIMIT 1`).Scan(&path)
 		if errors.Is(err, sql.ErrNoRows) {
-			return []Problem{{"renamed " + table, "the catalog row is gone"}}, nil
+			return append(problems, Problem{"renamed " + table, "the catalog row is gone"}), nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		var problems []Problem
+		history, err := renameHistory(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		switch moved := filepath.Base(path) != "misnamed.mkv"; {
+		case !moved && len(history) != 0:
+			problems = append(problems, Problem{"renamed " + table, fmt.Sprintf("the rename did not commit but history records %v", history)})
+		case moved && (len(history) != 1 || history[0] != path):
+			problems = append(problems, Problem{"renamed " + table, fmt.Sprintf("the rename to %q committed but history records %v", path, history)})
+		}
 		if crashedAt == nil && filepath.Base(path) == "misnamed.mkv" {
 			problems = append(problems, Problem{"renamed " + table, "the file kept its hand-made name"})
 		}
@@ -694,6 +981,30 @@ func renamed(r release, table string) verifyFunc {
 		}
 		return problems, nil
 	}
+}
+
+// renameHistory lists the destination of every rename history row.
+func renameHistory(ctx context.Context, st *store.Store) ([]string, error) {
+	rows, err := st.ReaderDB().QueryContext(ctx, `SELECT data_json FROM history WHERE event_type = 'renamed' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var data struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal([]byte(raw), &data); err != nil {
+			return nil, err
+		}
+		out = append(out, data.Path)
+	}
+	return out, rows.Err()
 }
 
 // transferred is a postcondition for first imports that leave the download
@@ -806,7 +1117,8 @@ func scenarios() []Scenario {
 		},
 		{
 			Name: "movie/first-import-cross-device-move", RemovesDownload: true, Short: true,
-			Seed: offerMovie(arrival1080, true), Configure: crossDevice, Run: runPoll,
+			RequiredSteps: []string{"create movies/Arrival (2016)/" + arrival1080.title + ".mkv."},
+			Seed:          offerMovie(arrival1080, true), Configure: crossDevice, Run: runPoll,
 			Verify:  all(imported(arrival1080), removedFromClient(arrival1080)),
 			Keepers: arrival1080.keepers(),
 		},
@@ -852,7 +1164,7 @@ func scenarios() []Scenario {
 				"client-remove " + arrivalReused.id,
 			},
 			Configure: hardlinks(true), Setup: importFirst(arrival1080, arrivalReused, "movies"), Run: runPoll,
-			Verify:  all(imported(arrivalReused), removedFromClient(arrivalReused)),
+			Verify:  all(imported(arrivalReused), removedFromClient(arrivalReused), retiredOnceReplaced(arrival1080, arrivalReused)),
 			Keepers: concat(arrivalReused.keepers(), arrivalReused.supersedes(arrival1080)),
 		},
 		{
@@ -864,8 +1176,9 @@ func scenarios() []Scenario {
 			Name: "movie/client-removal-resume", RemovesDownload: true, Resume: true,
 			RequiredSteps: []string{"client-remove " + arrival1080.id},
 			Seed:          offerMovie(arrival1080, true), Configure: hardlinks(true), Run: runPoll,
-			Verify:  all(imported(arrival1080), removedFromClient(arrival1080)),
-			Keepers: arrival1080.keepers(),
+			BeforeRecovery: importedWithItsJob(arrival1080),
+			Verify:         all(imported(arrival1080), removedFromClient(arrival1080)),
+			Keepers:        arrival1080.keepers(),
 		},
 		{
 			// A client that names no generation for its item (a blackhole, or
@@ -1008,25 +1321,39 @@ func scenarios() []Scenario {
 			Verify: movedTo4K(arrival1080), Keepers: arrival1080.keepers(),
 		},
 		{
-			Name: "movie/delete-file", RequiredSteps: []string{"remove movies/Arrival (2016)/"},
+			Name: "movie/delete-file", RequiredSteps: []string{"remove movies/Arrival (2016)/.telecine-source-*/" + arrival1080.title + ".mkv$"},
 			Seed:      func(ctx context.Context, w *World) error { _, err := addArrival(ctx, w); return err },
 			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
 			Verify: deletedFile(arrival1080, false),
 		},
 		{
-			Name: "movie/delete-file-to-recycle-bin", RequiredSteps: []string{"recycle/Arrival (2016)/"},
+			// The bin does not exist yet: the delete creates it.
+			Name: "movie/delete-file-to-recycle-bin", RequiredSteps: []string{"mkdir recycle$", " -> recycle/Arrival (2016)/"},
+			Seed:      seedFirstUseRecycleBin,
+			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
+			Verify:  deletedFile(arrival1080, true),
+			Keepers: arrival1080.keepers(),
+		},
+		{
+			// The bin is on another filesystem: the held video is copied
+			// there, verified and published, and only then is the hold removed.
+			Name: "movie/delete-file-to-recycle-bin-cross-device", RequiredSteps: []string{"create recycle/Arrival (2016)/"},
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addArrival(ctx, w); err != nil {
 					return err
 				}
 				return storeRecycleBin(ctx, w)
 			},
-			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
+			Configure: func(w *World, cfg *importer.Config) {
+				cfg.HardlinkEnabled = true
+				cfg.FS = hookfs.CrossDevice(w.RecycleBin, nil)
+			},
+			Setup: importArrival, Run: deleteArrivalFile,
 			Verify:  deletedFile(arrival1080, true),
 			Keepers: arrival1080.keepers(),
 		},
 		{
-			Name: "movie/delete-with-recycle-bin", RequiredSteps: []string{"recycle/Arrival (2016)/"},
+			Name: "movie/delete-with-recycle-bin", RequiredSteps: []string{"recycle/Arrival (2016)/", "remove movies/Arrival (2016)$"},
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addArrival(ctx, w); err != nil {
 					return err
@@ -1034,8 +1361,9 @@ func scenarios() []Scenario {
 				return storeRecycleBin(ctx, w)
 			},
 			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrival,
-			Verify:  deletedFolder("movies", func(w *World) string { return w.Movies }, "Arrival (2016)", arrivalFolderFiles()),
-			Keepers: arrival1080.keepers(),
+			BeforeRecovery: folderInPlaceWhileCatalogued("movies", func(w *World) string { return w.Movies }, "Arrival (2016)", arrivalFolderFiles()),
+			Verify:         deletedFolder("movies", func(w *World) string { return w.Movies }, "Arrival (2016)", arrivalFolderFiles(), slices.Collect(maps.Keys(arrival1080.videos))...),
+			Keepers:        arrival1080.keepers(),
 		},
 
 		{
@@ -1087,10 +1415,10 @@ func scenarios() []Scenario {
 			// it takes the exclusive-rename path.
 			Configure: hardlinks(true), Run: runPoll,
 			Setup: importFirstThen(severanceOldSub, severanceSub, "tv", func(_ context.Context, w *World) error {
-				return w.WriteFile(filepath.Join(w.TV, "Severance", "Season 1", "Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"), "old subtitle at the new destination")
+				return w.WriteFile(filepath.Join(w.TV, displacedSubtitle), displacedSubtitleContent)
 			}),
 			RequiredSteps: []string{"(no replace)"},
-			Verify:        all(imported(severanceSub), subtitlesWithVideo(severanceSub)),
+			Verify:        all(imported(severanceSub), subtitlesWithVideo(severanceSub), displacedSubtitleRestored(severanceOldSub)),
 			Keepers:       concat(severanceSub.keepers(), severanceSub.supersedes(severanceOldSub)),
 		},
 		{
@@ -1164,8 +1492,11 @@ func scenarios() []Scenario {
 				}
 				return severanceSub.offer(w, "tv", true)
 			},
-			RequiredSteps: []string{"create tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"},
-			Configure:     crossDevice, Run: runPoll,
+			RequiredSteps: []string{
+				"create tv/Severance/Season 1/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt",
+				"rename downloads/" + severanceSub.title + "/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt -> downloads/" + severanceSub.title + "/.telecine-source-*/Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt",
+			},
+			Configure: crossDevice, Run: runPoll,
 			Verify:  all(imported(severanceSub), subtitlesWithVideo(severanceSub), removedFromClient(severanceSub)),
 			Keepers: concat(severanceSub.keepers(), []invariants.Keeper{{Name: "subtitle", SHA256: ContentSum(severanceSub.extras["Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"])}}),
 		},
@@ -1383,7 +1714,33 @@ func scenarios() []Scenario {
 		},
 		{Name: "tv/root-folder-move", Skip: "the Sonarr API only changes a series' stored path; it never moves files on disk"},
 		{
-			Name: "tv/delete-with-recycle-bin", RequiredSteps: []string{"recycle/Severance/"},
+			Name: "tv/delete-with-recycle-bin", RequiredSteps: []string{"recycle/Severance/", "remove tv/Severance$"},
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+					return err
+				}
+				return storeRecycleBin(ctx, w)
+			},
+			Configure: hardlinks(true),
+			Setup: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				if err := severance1080.offer(w, "tv", false); err != nil {
+					return err
+				}
+				if err := pollImports(ctx, svc); err != nil {
+					return err
+				}
+				return w.WriteFile(filepath.Join(w.TV, "Severance", severanceNotes), "notes")
+			},
+			Run:            deleteSeverance,
+			BeforeRecovery: folderInPlaceWhileCatalogued("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles()),
+			Verify:         deletedFolder("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles(), severanceVideos()...),
+			Keepers:        severance1080.keepers(),
+		},
+		{
+			// An episode file deleted into the bin: the series and episode
+			// stay, and the file's row, the episode's link and the video
+			// change together.
+			Name: "tv/delete-episode-file-to-recycle-bin", RequiredSteps: []string{" -> recycle/Severance/Season 1/"},
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
 					return err
@@ -1397,8 +1754,15 @@ func scenarios() []Scenario {
 				}
 				return pollImports(ctx, svc)
 			},
-			Run:     deleteSeverance,
-			Verify:  deletedFolder("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles()),
+			Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+				var id int64
+				if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT id FROM episode_files`).Scan(&id); err != nil {
+					return err
+				}
+				lib := library.NewSeriesService(w.Store, nil, library.WithSeriesClock(w.clock), library.WithSeriesFS(w.FS))
+				return lib.DeleteEpisodeFile(ctx, id, true)
+			},
+			Verify:  deletedEpisodeFile(severance1080),
 			Keepers: severance1080.keepers(),
 		},
 	}, append(subtitleScenarios(), migrationScenarios()...)...)

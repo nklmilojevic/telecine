@@ -43,6 +43,15 @@ type World struct {
 	// CrashedAt is the abort point the run stopped at, nil while it runs
 	// and once it completed. WhileDown and Verify can read it.
 	CrashedAt *Step
+	// CatalogBeforeRecovery are the paths movie_files and episode_files
+	// held after the restart and before recovery ran, sorted: which side
+	// of its catalog commit the crash left an operation on, which recovery
+	// must not change.
+	CatalogBeforeRecovery []string
+	// SameFilesystem, when set, is what the scheduler asks whether two
+	// paths share a filesystem, so its planning models the boundary the
+	// scenario's FS fakes.
+	SameFilesystem func(a, b string) (bool, error)
 }
 
 // Scenario is one lifecycle operation run against a fresh World.
@@ -66,6 +75,10 @@ type Scenario struct {
 	Seed func(ctx context.Context, w *World) error
 	// Configure adjusts the importer the scheduler uses.
 	Configure func(w *World, cfg *importer.Config)
+	// BeforeRecovery checks the restarted store and the files as the crash
+	// left them, before startup recovery runs. Its problems are
+	// postcondition violations, like Verify's.
+	BeforeRecovery func(ctx context.Context, w *World, st *store.Store, crashedAt *Step) ([]Problem, error)
 	// Setup runs with the service before abort points are counted.
 	Setup func(ctx context.Context, w *World, svc *scheduler.Service) error
 	// Run is the operation under test; every abort point it reaches is enumerated.
@@ -250,6 +263,15 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	// The process serving after the restart sees the restarted store.
 	after := *w
 	after.Store = restarted
+	if after.CatalogBeforeRecovery, err = cataloguedPaths(ctx, restarted); err != nil {
+		return Outcome{}, nil, err
+	}
+	var early []Problem
+	if sc.BeforeRecovery != nil {
+		if early, err = sc.BeforeRecovery(ctx, &after, restarted, out.Step); err != nil {
+			return Outcome{}, nil, fmt.Errorf("before recovery: %w", err)
+		}
+	}
 	mu.Lock()
 	removed, rerr := append([]invariants.Violation(nil), removalViolations...), removalErr
 	out.ClientRemovals = removals
@@ -257,7 +279,7 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	if rerr != nil {
 		return Outcome{}, nil, rerr
 	}
-	vs, err := w.recoverAndCheck(ctx, restarted, sc.Keepers)
+	vs, err := w.recoverAndCheck(ctx, restarted, sc.Keepers, sc.machineFS(&after))
 	if err != nil {
 		return Outcome{}, nil, err
 	}
@@ -273,11 +295,15 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 		vs = append(vs, resumed.violations...)
 		verifyAt = nil
 	}
+	problems := early
 	if sc.Verify != nil {
-		problems, err := sc.Verify(ctx, &after, restarted, verifyAt)
+		later, err := sc.Verify(ctx, &after, restarted, verifyAt)
 		if err != nil {
 			return Outcome{}, nil, fmt.Errorf("verify: %w", err)
 		}
+		problems = append(problems, later...)
+	}
+	{
 		for _, p := range problems {
 			vs = append(vs, invariants.Violation{Invariant: Postcondition, Subject: p.Subject, Detail: p.Detail})
 		}
@@ -352,6 +378,10 @@ func (w *World) serviceOn(st *store.Store, sc Scenario, crasher *Crasher) (*sche
 	cfg.FS = crasher.FS(cfg.FS)
 	w.FS = cfg.FS
 	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
+	opts := []scheduler.ServiceOption{scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return 1 << 40, nil })}
+	if w.SameFilesystem != nil {
+		opts = append(opts, scheduler.WithSameFilesystemProvider(w.SameFilesystem))
+	}
 	return scheduler.NewService(scheduler.ServiceConfig{
 		Store:                 st,
 		DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.Client, nil },
@@ -362,7 +392,25 @@ func (w *World) serviceOn(st *store.Store, sc Scenario, crasher *Crasher) (*sche
 		ReadinessAge:          time.Second,
 		SampleMinDuration:     time.Second,
 		Clock:                 w.clock,
-	}, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return 1 << 40, nil }))
+	}, opts...)
+}
+
+// cataloguedPaths are the paths of every movie and episode file row, sorted.
+func cataloguedPaths(ctx context.Context, st *store.Store) ([]string, error) {
+	rows, err := st.ReaderDB().QueryContext(ctx, `SELECT path FROM movie_files UNION ALL SELECT path FROM episode_files ORDER BY 1`)
+	if err != nil {
+		return nil, fmt.Errorf("list catalogued paths: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // resumed is what a resumed run did.
@@ -462,19 +510,37 @@ func reopenCopy(ctx context.Context, src, dstDir string) (*store.Store, error) {
 	return store.Open(ctx, dst)
 }
 
+// machineFS is the filesystem the scenario's Configure fakes (separate
+// devices, say), without abort points: a property of the machine, which
+// recovery after the restart meets as the crashed run did. nil is the
+// real one.
+func (sc Scenario) machineFS(w *World) fsjournal.FS {
+	if sc.Configure == nil {
+		return nil
+	}
+	cfg := importer.DefaultConfig()
+	sc.Configure(w, &cfg)
+	return cfg.FS
+}
+
 // startup runs serving's startup recovery with the importer serving builds
-// (cmd/telecine runServe) against the world's data directory.
-func (w *World) startup(ctx context.Context, st *store.Store) error {
-	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), importer.DefaultConfig())
+// (cmd/telecine runServe) against the world's data directory, on fsys when
+// it is set.
+func (w *World) startup(ctx context.Context, st *store.Store, fsys fsjournal.FS) error {
+	cfg := importer.DefaultConfig()
+	if fsys != nil {
+		cfg.FS = fsys
+	}
+	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
 	r, err := importer.RecoverAtStartup(ctx, imp, w.DataDir)
 	return errors.Join(err, r.RootsErr, r.TempCleanupErr)
 }
 
 // recoverAndCheck checks the invariants after the first startup, then runs
 // startup again and reports whatever that second run changed as I5.
-func (w *World) recoverAndCheck(ctx context.Context, st *store.Store, keepers []invariants.Keeper) ([]invariants.Violation, error) {
+func (w *World) recoverAndCheck(ctx context.Context, st *store.Store, keepers []invariants.Keeper, fsys fsjournal.FS) ([]invariants.Violation, error) {
 	roots := w.roots()
-	if err := w.startup(ctx, st); err != nil {
+	if err := w.startup(ctx, st, fsys); err != nil {
 		return nil, fmt.Errorf("startup: %w", err)
 	}
 	vs, err := invariants.Check(ctx, st.ReaderDB(), invariants.Input{Roots: roots, Keepers: keepers})
@@ -485,7 +551,7 @@ func (w *World) recoverAndCheck(ctx context.Context, st *store.Store, keepers []
 	if err != nil {
 		return nil, err
 	}
-	if err := w.startup(ctx, st); err != nil {
+	if err := w.startup(ctx, st, fsys); err != nil {
 		return nil, fmt.Errorf("second startup: %w", err)
 	}
 	second, err := invariants.TakeSnapshot(ctx, st.ReaderDB(), roots)
