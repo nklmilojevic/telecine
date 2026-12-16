@@ -214,6 +214,13 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			}
 			fallthrough
 		case aliasAtDst:
+			if o.kind == KindRename {
+				// The rename flushes the name, not the file's data, which
+				// the catalog may describe once the group commits.
+				if err := syncFile(fsys, o.dst, dstInfo); err != nil {
+					return Identity{}, err
+				}
+			}
 			id := statIdentity(fsys, dstInfo)
 			id.ContentHash = o.srcID.ContentHash
 			return id, syncDirs(fsys, filepath.Dir(o.dst))
