@@ -699,7 +699,8 @@ func RefuseUnverifiedMovieFolder(ctx context.Context, q *sqlc.Queries, id int64,
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("load pending movie move: %w", err)
 	}
-	kept, err := q.ListKeptByLegacyRecoveryForMedia(ctx, sqlc.ListKeptByLegacyRecoveryForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: id})
+	// Any movie's: two catalog rows may name the folder recovery kept.
+	kept, err := q.ListKeptByLegacyRecovery(ctx, string(fsjournal.MediaMovie))
 	if err != nil {
 		return fmt.Errorf("list paths recovery kept: %w", err)
 	}

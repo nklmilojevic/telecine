@@ -372,3 +372,39 @@ func TestDeletingAMovieRefusesAFolderRecoveryKeptUnderAnotherCasing(t *testing.T
 	}
 	l.refusesToDelete(unrelated, "someone else's")
 }
+
+// A folder recovery kept for one movie stays kept when another movie's
+// catalog row names it too: deleting that movie with its files refuses it.
+func TestDeletingAnotherMovieAtAFolderRecoveryKeptRefusesIt(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig, dest := filepath.Join(l.movies, "Arrival (2016)"), filepath.Join(l.movies, "Arrival")
+	l.write(filepath.Join(dest, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(dest)
+	unrelated := filepath.Join(dest, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(dest)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "direct_rename", "originalPath": orig, "destPath": dest,
+		"destDev": dev, "destIno": ino, "hasDestIdentity": true})
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted a replaced destination without a problem")
+	}
+	first, err := l.svc.GetMovie(l.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := l.st.WriteQueries().CreateMovie(l.ctx, sqlc.CreateMovieParams{
+		TmdbID: 1, Title: "Another", Year: 2020,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: dest, RootFolderPath: l.movies, QualityProfileID: first.QualityProfileID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.svc.DeleteMovie(l.ctx, second.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("delete of the other movie: %v; want it refused", err)
+	}
+	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "someone else's" {
+		t.Fatalf("%s = %q, %v; want it left as it was", unrelated, b, err)
+	}
+}

@@ -3,9 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
-	"os"
-	"path/filepath"
-	"regexp"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -117,8 +115,8 @@ func TestFileOpQueriesTrackGroupsThroughCommitAndFinish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := opKeys(group); got != "b1:done b2:applied" || !group[0].FinishedAt.Valid {
-		t.Fatalf("group b = %s", got)
+	if got := opKeys(group); got != "b1:done b2:applied" || group[0].FinishedAt != finished {
+		t.Fatalf("group b = %+v", group)
 	}
 
 	if n, err := q.AbortFileOp(ctx, sqlc.AbortFileOpParams{FinishedAt: finished, ID: b2.ID}); err != nil || n != 1 {
@@ -147,28 +145,32 @@ func opKeys(rows []sqlc.FileOp) string {
 	return out
 }
 
-// Completion proofs look up a media's refused source removals on every poll;
-// on a long journal history that lookup must seek, not scan file_ops.
-func TestRefusedSourceRemovalLookupSeeksAnIndex(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("queries", "file_ops.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, block, ok := strings.Cut(string(src), "-- name: ListRefusedSourceRemovalsForMedia :many\n")
-	if !ok {
-		t.Fatal("query ListRefusedSourceRemovalsForMedia not found")
-	}
-	block, _, _ = strings.Cut(block, "\n-- name:")
-	var query []string
-	for line := range strings.SplitSeq(block, "\n") {
-		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
-			query = append(query, line)
-		}
-	}
-	sqlText := regexp.MustCompile(`sqlc\.arg\(\w+\)`).ReplaceAllString(strings.Join(query, "\n"), "?")
+// capturedQuery is a sqlc.DBTX that records the one query run through it
+// and fails it, so a test can explain the SQL the application executes.
+type capturedQuery struct {
+	sqlc.DBTX
+	query string
+	args  []any
+}
 
+var errCaptured = errors.New("query captured")
+
+func (c *capturedQuery) QueryContext(_ context.Context, query string, args ...any) (*sql.Rows, error) {
+	c.query, c.args = query, args
+	return nil, errCaptured
+}
+
+// explainExecuted runs call against a capturing DBTX and returns the query
+// plan of the SQL and arguments it ran, failing on any table scan or
+// temporary b-tree.
+func explainExecuted(t *testing.T, what string, call func(q *sqlc.Queries) error) {
+	t.Helper()
+	var c capturedQuery
+	if err := call(sqlc.New(&c)); !errors.Is(err, errCaptured) {
+		t.Fatalf("%s did not run its query: %v", what, err)
+	}
 	s, _ := openTestStore(t)
-	rows, err := s.WriterDB().QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+sqlText, "series", 1)
+	rows, err := s.WriterDB().QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+c.query, c.args...)
 	if err != nil {
 		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
 	}
@@ -187,7 +189,25 @@ func TestRefusedSourceRemovalLookupSeeksAnIndex(t *testing.T) {
 	}
 	for _, line := range plan {
 		if strings.HasPrefix(line, "SCAN") || strings.Contains(line, "TEMP B-TREE") {
-			t.Fatalf("refused removal lookup scans a table:\n%s", strings.Join(plan, "\n"))
+			t.Fatalf("%s scans a table:\n%s", what, strings.Join(plan, "\n"))
 		}
 	}
+}
+
+// Completion proofs look up a media's refused source removals on every poll;
+// on a long journal history that lookup must seek, not scan file_ops.
+func TestRefusedSourceRemovalLookupSeeksAnIndex(t *testing.T) {
+	explainExecuted(t, "refused removal lookup", func(q *sqlc.Queries) error {
+		_, err := q.ListRefusedSourceRemovalsForMedia(context.Background(), sqlc.ListRefusedSourceRemovalsForMediaParams{MediaType: "series", MediaID: 1})
+		return err
+	})
+}
+
+// Every movie delete or move with files looks up the folders legacy
+// recovery kept; that lookup must seek too.
+func TestKeptFolderLookupSeeksAnIndex(t *testing.T) {
+	explainExecuted(t, "kept folder lookup", func(q *sqlc.Queries) error {
+		_, err := q.ListKeptByLegacyRecovery(context.Background(), "movie")
+		return err
+	})
 }

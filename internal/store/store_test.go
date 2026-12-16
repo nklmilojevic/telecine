@@ -45,8 +45,8 @@ func TestMigrationIdempotency(t *testing.T) {
 	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 15 {
-		t.Fatalf("expected 15 applied migrations, got %d", count)
+	if want := migrationFiles(t); count != want {
+		t.Fatalf("expected %d applied migrations, got %d", want, count)
 	}
 
 	// Close and reopen repeatedly.
@@ -63,9 +63,9 @@ func TestMigrationIdempotency(t *testing.T) {
 			_ = reopened.Close()
 			t.Fatalf("count on reopen %d: %v", i, err)
 		}
-		if reopenedCount != 15 {
+		if want := migrationFiles(t); reopenedCount != want {
 			_ = reopened.Close()
-			t.Fatalf("expected 15 migrations on reopen %d, got %d", i, reopenedCount)
+			t.Fatalf("expected %d migrations on reopen %d, got %d", want, i, reopenedCount)
 		}
 		if err := reopened.Close(); err != nil {
 			t.Fatalf("close reopen %d: %v", i, err)
@@ -697,4 +697,15 @@ func TestMigrateRestoresForeignKeysOnCanceledContext(t *testing.T) {
 	if fk != 1 {
 		t.Fatalf("expected PRAGMA foreign_keys = 1 after canceled Migrate, got %d", fk)
 	}
+}
+
+// migrationFiles counts the migrations the store embeds, which a fully
+// migrated database records one row each.
+func migrationFiles(t *testing.T) int {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join("migrations", "*.sql"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("list migrations: %d files, %v", len(files), err)
+	}
+	return len(files)
 }
