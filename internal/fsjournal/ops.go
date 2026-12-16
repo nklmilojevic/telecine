@@ -373,7 +373,7 @@ func (j *Journal) stash(ctx context.Context, o *op) error {
 	if err := j.makeHoldDir(o.hold); err != nil {
 		return err
 	}
-	if err := renameNoReplaceOrLink(fsys, o.src, o.hold); err != nil {
+	if err := j.moveIntoHold(o.src, o.hold); err != nil {
 		return fmt.Errorf("hold %q: %w", o.src, err)
 	}
 	return syncDirs(fsys, filepath.Dir(o.hold), filepath.Dir(o.src))
@@ -397,6 +397,21 @@ func (j *Journal) makeHoldDir(hold string) error {
 	}
 	// The hold must be durable before a file moves into it.
 	return syncDirs(j.fs, filepath.Dir(dir))
+}
+
+// moveIntoHold moves the file at src into its hold without replacing
+// anything. Where the filesystem has neither a no-replace rename nor hard
+// links, a plain rename is used: the hold is the journal's own private
+// directory, and the name in it is free.
+func (j *Journal) moveIntoHold(src, hold string) error {
+	err := renameNoReplaceOrLink(j.fs, src, hold)
+	if err == nil || !linkUnsupported(err) {
+		return err
+	}
+	if _, taken, lerr := exists(j.fs, hold); lerr != nil || taken {
+		return errors.Join(err, lerr)
+	}
+	return j.fs.Rename(src, hold)
 }
 
 // removeHoldDir removes an empty hold directory; a non-empty one is kept.
@@ -457,7 +472,7 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 		if err := j.makeHoldDir(o.hold); err != nil {
 			return err
 		}
-		if err := renameNoReplaceOrLink(fsys, o.src, o.hold); err != nil {
+		if err := j.moveIntoHold(o.src, o.hold); err != nil {
 			return err
 		}
 		if heldInfo, err = fsys.Lstat(o.hold); err != nil {
