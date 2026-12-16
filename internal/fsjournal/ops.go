@@ -87,6 +87,10 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			}
 			return id, syncDirs(fsys, filepath.Dir(o.dst))
 		}
+		meta := copyFresh
+		if o.mode&PreserveMeta != 0 {
+			meta = copyPreserve
+		}
 		if !o.mode.copies() {
 			err := fsys.Link(o.src, o.dst)
 			switch {
@@ -109,11 +113,18 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return o.srcID, syncDirs(fsys, filepath.Dir(o.dst))
 			case errors.Is(err, fs.ErrExist):
 				return Identity{}, fmt.Errorf("%w: %q", ErrDestinationExists, o.dst)
-			case !isEXDEV(err) && !linkUnsupported(err):
+			case linkUnsupported(err):
+				// On one filesystem a link, or the rename of a move, would
+				// have kept the source's mode; the copy must not be more
+				// readable.
+				if meta == copyFresh {
+					meta = copyNoBroader
+				}
+			case !isEXDEV(err):
 				return Identity{}, err
 			}
 		}
-		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, o.mode&PreserveMeta != 0, nil, func(staged Identity, _, _ File) error {
+		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, meta, nil, func(staged Identity, _, _ File) error {
 			o.dstID = staged
 			return j.recordDstIdentity(ctx, o)
 		})
@@ -560,7 +571,7 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 		if ferr != nil {
 			return ferr
 		}
-		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, tmp, o.srcID, true, func(sysID string) error {
+		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, tmp, o.srcID, copyPreserve, func(sysID string) error {
 			// Recorded before any byte is written, so a retry can tell the
 			// temp file this op made from one it did not.
 			o.recycleID, o.recycleTmp = Identity{SysID: sysID}, tmp
