@@ -209,7 +209,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
-	tvState, err := s.loadTVDecisionState(ctx, nil, nil)
+	tvState, err := s.loadTVLibraryState(ctx)
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
