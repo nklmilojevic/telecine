@@ -701,12 +701,13 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 		// A pre-journal backup beside a replaced file may be its only copy;
 		// replacing the row would lose what ties the backup to it (I6).
+		backupsOf := make(recoveryBackups)
 		for _, row := range supersededRows {
 			p := storedRowPath(row.Path, row.RelativePath, seriesDir)
 			if p == "" {
 				continue
 			}
-			backups, err := findRecoveryBackups(p)
+			backups, err := backupsOf.of(p)
 			if err != nil {
 				return result, fmt.Errorf("look for legacy backups of %q: %w", p, err)
 			}

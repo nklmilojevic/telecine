@@ -108,8 +108,10 @@ type RescanResult struct {
 	Added   []domain.MovieFile
 	Updated []domain.MovieFile
 	Removed []int64
-	// Kept lists catalog rows the rescan left alone because a pre-journal
-	// backup of their file exists; the user decides what to do with it.
+	// Kept lists the files the journal refused to remove or restore when
+	// the rescan finished the movie's interrupted groups, and the catalog
+	// rows it left alone because a pre-journal backup of their file exists;
+	// the user decides what to do with them.
 	Kept []fsjournal.Problem
 }
 
@@ -335,6 +337,28 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return fail("Scan download failed", err)
 	}
 	primary := candidates[0]
+	existingRows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movie.ID)
+	if err != nil {
+		return fail("Database read failed", fmt.Errorf("list existing movie files: %w", err))
+	}
+	// A pre-journal backup beside a row's path may be that row's only copy:
+	// replacing the row would lose what ties the backup to it, and a hard
+	// link at the row's path may be an uncommitted replacement, not the
+	// row's file (I6).
+	backupsOf := make(recoveryBackups)
+	for _, row := range existingRows {
+		p := storedRowPath(row.Path, row.RelativePath, movieDir)
+		if p == "" {
+			continue
+		}
+		backups, err := backupsOf.of(p)
+		if err != nil {
+			return fail("Legacy backup check failed", fmt.Errorf("look for legacy backups of %q: %w", p, err))
+		}
+		if len(backups) > 0 {
+			return block("Pre-journal backup pending", fmt.Errorf("%w: %q is a pre-journal backup of movie file %d (%q); resolve it before importing", ErrLegacyCleanupPending, backups[0].path, row.ID, p))
+		}
+	}
 	// An import made before the journal left no receipt; its hard link in
 	// the catalog still proves it.
 	if mf, ok, err := imp.catalogedHardLinkOf(ctx, movie.ID, primary.Path); err != nil {
@@ -393,26 +417,6 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	}
 	newMovieFile.Path = destPath
 	newMovieFile.RelativePath = filepath.ToSlash(relPath)
-
-	existingRows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movie.ID)
-	if err != nil {
-		return fail("Database read failed", fmt.Errorf("list existing movie files: %w", err))
-	}
-	// A pre-journal backup beside a row's path may be that row's only copy;
-	// replacing the row would lose what ties the backup to it (I6).
-	for _, row := range existingRows {
-		p := storedRowPath(row.Path, row.RelativePath, movieDir)
-		if p == "" {
-			continue
-		}
-		backups, err := findRecoveryBackups(p)
-		if err != nil {
-			return fail("Legacy backup check failed", fmt.Errorf("look for legacy backups of %q: %w", p, err))
-		}
-		if len(backups) > 0 {
-			return block("Pre-journal backup pending", fmt.Errorf("%w: %q is a pre-journal backup of movie file %d (%q); resolve it before importing", ErrLegacyCleanupPending, backups[0].path, row.ID, p))
-		}
-	}
 
 	g, err := j.Begin(ctx, lock, req.JobID)
 	if err != nil {
@@ -1117,7 +1121,8 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 
 	// Finish any interrupted import first, so no half-applied group is
 	// mistaken for library content.
-	if settled, err := imp.journal(roots).Settle(ctx, lock); err != nil {
+	settled, err := imp.journal(roots).Settle(ctx, lock)
+	if err != nil {
 		return nil, settleFailed(settled, err)
 	}
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movieID)); err != nil {
@@ -1164,8 +1169,9 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	var toDelete []int64
 	var toUpdate []domain.MovieFile
 	var toCreate []domain.MovieFile
-	var kept []fsjournal.Problem
+	kept := refused(settled.Problems)
 
+	backupsOf := make(recoveryBackups)
 	for _, row := range existingRows {
 		existingPath := storedRowPath(row.Path, row.RelativePath, movieDir)
 		// A pre-journal backup beside the row's path means an old import
@@ -1173,7 +1179,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 		// at the name an uncommitted replacement. Neither is touched, nor is
 		// the row; the user is told (I6).
 		if existingPath != "" {
-			backups, berr := findRecoveryBackups(existingPath)
+			backups, berr := backupsOf.of(existingPath)
 			if berr != nil {
 				return nil, fmt.Errorf("look for legacy backups of %q: %w", existingPath, berr)
 			}

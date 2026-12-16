@@ -130,13 +130,14 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	existingCount := 0
 	kept := slices.Clone(settled.Problems)
 
+	backupsOf := make(recoveryBackups)
 	for _, row := range existingRows {
 		existingPath := storedRowPath(row.Path, row.RelativePath, seriesDir)
 		// A pre-journal backup beside the row's path means an old import
 		// stopped half way: the row's file may be the backup. Neither it
 		// nor the row is touched; the user is told (I6).
 		if existingPath != "" {
-			backups, berr := findRecoveryBackups(existingPath)
+			backups, berr := backupsOf.of(existingPath)
 			if berr != nil {
 				return nil, fmt.Errorf("look for legacy backups of %q: %w", existingPath, berr)
 			}
