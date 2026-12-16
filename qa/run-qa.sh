@@ -34,7 +34,7 @@ else
 fi
 # Absolute, so the sandbox, doctor and the Node runner (which runs from
 # ROOT_DIR) all see the same directory however QA_WORK_DIR was given.
-WORK_DIR="$(cd -- "${WORK_DIR}" && pwd)"
+WORK_DIR="$(CDPATH= cd -- "${WORK_DIR}" >/dev/null && pwd)"
 
 cleanup() {
   if [[ -n "${SANDBOX_PID}" ]] && kill -0 "${SANDBOX_PID}" 2>/dev/null; then
