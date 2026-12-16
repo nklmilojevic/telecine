@@ -1,9 +1,11 @@
 package scheduler_test
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
@@ -84,5 +86,68 @@ func TestTwoFailedReleasesOfOneEpisodeRetryItOnce(t *testing.T) {
 	}
 	if queries := w.indexer.take(); countQueries(queries, "ep=1") != 1 {
 		t.Fatalf("searches %v, want one episode 1 search", queries)
+	}
+}
+
+// Failures of two series in one poll retry each series: the dedup is per
+// search, not one retry per poll.
+func TestFailuresOfTwoSeriesInOnePollRetryEach(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	goldenTV.second(w)
+	rows := w.rows(`SELECT e.id, e.series_id FROM episodes e WHERE e.season_number = 1 AND e.episode_number = 1 ORDER BY e.series_id`)
+	if len(rows) != 2 {
+		t.Fatalf("episodes %v, want one per series", rows)
+	}
+	season := 1
+	var items []download.DownloadItem
+	for i, title := range []string{"Fallout.S01E01.1080p.WEB-DL.x264-GRP", "Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP"} {
+		if _, err := jobs.Create(w.ctx, w.st.WriteQueries(), jobs.New{
+			ClientID: w.clientID, DownloadID: goldenHash(title), Origin: domain.DownloadJobOriginGrab,
+			MediaType: domain.MediaTypeSeries, SeriesID: rows[i]["series_id"].(int64), EpisodeIDs: []int64{rows[i]["id"].(int64)},
+			SeasonNumber: &season, ReleaseTitle: title, Protocol: domain.ProtocolTorrent, State: domain.DownloadJobGrabbed, AddedAt: w.time(),
+		}, w.time()); err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, w.item(title, download.ItemStatusFailed, w.at(0)))
+	}
+	w.list(items...)
+	res, err := w.svc.RefreshMonitoredDownloads(w.ctx)
+	if err != nil || res.Failed != 2 {
+		t.Fatalf("poll = %+v, %v; want both failed", res, err)
+	}
+	queries := w.indexer.take()
+	if countQueries(queries, "tvdbid=424823") != 1 || countQueries(queries, "tvdbid=399731") != 1 {
+		t.Fatalf("searches %v, want one for each series", queries)
+	}
+}
+
+// Two completed downloads of one episode in the same poll: the second, a
+// lower-quality release nothing grabbed, is judged against the file the
+// first just committed, and is blocked as not an upgrade.
+func TestTheSecondTVImportOfAPollSeesTheFirst(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	w.removals(true, false)
+	better, worse := goldenTV.title("1080p.BluRay.x264", 1), goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, better); err != nil {
+		t.Fatal(err)
+	}
+	w.video(better)
+	w.video(worse)
+	w.list(w.item(better, download.ItemStatusCompleted, w.at(0)), w.item(worse, download.ItemStatusCompleted, w.at(time.Minute)))
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	catalog := w.rows(`SELECT relative_path FROM episode_files`)
+	if len(catalog) != 1 || !strings.Contains(fmt.Sprint(catalog[0]["relative_path"]), "BluRay") {
+		t.Fatalf("catalog %v, want the BluRay file", catalog)
+	}
+	got := w.rows(`SELECT state, status_messages FROM download_jobs WHERE download_id = '` + goldenHash(worse) + `'`)
+	if len(got) != 1 || fmt.Sprint(got[0]["state"]) != "import_blocked" || !strings.Contains(fmt.Sprint(got[0]["status_messages"]), "Not an upgrade") {
+		t.Fatalf("the WEB-DL's job %v, want it blocked as not an upgrade", got)
+	}
+	for _, r := range w.client.snapshotRemovals() {
+		if r.ID == goldenHash(worse) {
+			t.Fatalf("removed the WEB-DL download %v", r)
+		}
 	}
 }
