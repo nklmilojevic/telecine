@@ -380,3 +380,41 @@ func TestRescanDoesNotTakeARowTaggedVideoBackupForASubtitle(t *testing.T) {
 		t.Fatalf("tagged backup = %q, %v", got, err)
 	}
 }
+
+// On a filesystem that refuses hard links, a move that replaces an episode
+// and its subtitle copies them instead, installs the new subtitle, and
+// leaves neither the source subtitle nor a hold in the download.
+func TestEpisodeMoveReplacementWithoutHardLinksCopiesTheSubtitle(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	old := sidecarFixtureIn(t, env, "Severance.S01E01.720p.WEB-DL.x264-OLD")
+	old.write(old.subtitle(), "old english")
+	if _, err := importEpisode(t, env.store, newTVTestImporter(env), ctx, old.request(importer.TransferModeCopy)); err != nil {
+		t.Fatalf("first import: %v", err)
+	}
+
+	f := sidecarFixtureIn(t, env, "Severance.S01E01.1080p.WEB-DL.x264-NEW")
+	f.write(f.subtitle(), "new english")
+	imp := newTVTestImporter(env, func(c *importer.Config) {
+		c.FS = hookfs.New(func(op, from, to string) error {
+			if op == "link" {
+				return &os.LinkError{Op: op, Old: from, New: to, Err: syscall.EOPNOTSUPP}
+			}
+			return nil
+		})
+	})
+	res, err := importEpisode(t, env.store, imp, ctx, f.request(importer.TransferModeMove))
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("replacement = %+v, %v; want the episode and its subtitle", res, err)
+	}
+	if got, err := os.ReadFile(res.ImportedFiles[0].ExtraFiles[0]); err != nil || string(got) != "new english" {
+		t.Fatalf("installed subtitle = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(f.subtitle()); !os.IsNotExist(err) {
+		t.Fatalf("the moved subtitle is still in the download: %v", err)
+	}
+	if holds, _ := filepath.Glob(filepath.Join(mustEvalPath(t, f.dl), fsjournal.HoldDirPrefix+"*")); len(holds) != 0 {
+		t.Fatalf("holds left in the download: %v", holds)
+	}
+}
