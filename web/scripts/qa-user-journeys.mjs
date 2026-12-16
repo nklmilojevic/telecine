@@ -16,9 +16,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
-import { findOrganizedMediaFiles } from './qa-journey-lib.mjs';
+import { checkWithDoctor, findOrganizedMediaFiles } from './qa-journey-lib.mjs';
 
 const QA_CONTROL_URL = (process.env.QA_CONTROL_URL || 'http://127.0.0.1:19090').replace(/\/+$/, '');
 const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || '/tmp/telecine-qa-screenshots';
@@ -444,14 +443,13 @@ async function dismissOpenDialogs(page) {
 // Returns null when clean (or when not configured), otherwise the report.
 function runDoctor(state) {
 	if (!QA_TELECINE_BIN || !QA_DATA_DIR) return null;
-	const env = Object.fromEntries(
-		Object.entries(process.env).filter(([k]) => !k.startsWith('TELECINE_'))
-	);
-	const args = ['doctor', '--data-dir', QA_DATA_DIR, '--root', path.join(state.mediaDir, 'downloads')];
-	const res = spawnSync(QA_TELECINE_BIN, args, { env, encoding: 'utf8' });
-	const report = [res.stdout, res.stderr, res.error?.message].filter(Boolean).join('').trim();
-	console.log(`  doctor (exit ${res.status}):\n${report.replace(/^/gm, '    ')}`);
-	return res.status === 0 ? null : report || `telecine doctor exited ${res.status}`;
+	const { ok, exit, report } = checkWithDoctor({
+		bin: QA_TELECINE_BIN,
+		dataDir: QA_DATA_DIR,
+		roots: [path.join(state.mediaDir, 'downloads')]
+	});
+	console.log(`  doctor (${exit}):\n${report.replace(/^/gm, '    ')}`);
+	return ok ? null : report || `telecine doctor ${exit}`;
 }
 
 async function waitForTelecineReady(telecineUrl, timeoutMs = 30000) {
