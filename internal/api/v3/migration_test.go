@@ -24,6 +24,12 @@ import (
 
 func buildTestRadarrBackupZip(t *testing.T, radarrAPIKey string) []byte {
 	t.Helper()
+	return buildTestRadarrBackupZipWith(t, radarrAPIKey)
+}
+
+// buildTestRadarrBackupZipWith is buildTestRadarrBackupZip with extra SQL statements run after the fixture's own.
+func buildTestRadarrBackupZipWith(t *testing.T, radarrAPIKey string, extra ...string) []byte {
+	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "radarr.db")
 
@@ -45,7 +51,7 @@ CREATE TABLE DownloadClients (Id INTEGER PRIMARY KEY AUTOINCREMENT, Enable INTEG
 	if _, err := db.Exec(ddl); err != nil {
 		t.Fatalf("ddl: %v", err)
 	}
-	for _, stmt := range []string{
+	stmts := []string{
 		`INSERT INTO RootFolders (Id, Path) VALUES (1, '/movies')`,
 		`INSERT INTO Tags (Id, Label) VALUES (1, 'uhd')`,
 		`INSERT INTO CustomFormats (Id, Name, Specifications, IncludeCustomFormatWhenRenaming) VALUES (1, 'HDR10', '[{"type":"ReleaseTitleSpecification","body":{"name":"HDR10","value":"HDR10","negate":false,"required":true}}]', 0)`,
@@ -53,7 +59,8 @@ CREATE TABLE DownloadClients (Id INTEGER PRIMARY KEY AUTOINCREMENT, Enable INTEG
 		`INSERT INTO MovieMetadata (Id, TmdbId, ImdbId, Images, Genres, Title, OriginalLanguage, Status, Runtime, Year, Recommendations) VALUES (1, 27205, 'tt1375666', '[]', '["Sci-Fi"]', 'Inception', 1, 3, 148, 2010, '[]')`,
 		`INSERT INTO Movies (Id, Path, Monitored, QualityProfileId, Added, Tags, MovieFileId, MinimumAvailability, MovieMetadataId) VALUES (1, '/movies/Inception (2010)', 1, 1, '2024-01-01 00:00:00Z', '[1]', 0, 3, 1)`,
 		`INSERT INTO DownloadClients (Id, Enable, Name, Implementation, Settings, ConfigContract, Priority, RemoveCompletedDownloads, RemoveFailedDownloads, Tags) VALUES (1, 1, 'Deluge', 'Deluge', '{}', 'DelugeSettings', 1, 1, 1, '[]')`,
-	} {
+	}
+	for _, stmt := range append(stmts, extra...) {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("stmt %q: %v", stmt, err)
 		}
@@ -438,6 +445,12 @@ func TestRadarrMigrationValidationErrors(t *testing.T) {
 
 func buildTestSonarrBackupZip(t *testing.T, sonarrAPIKey string) []byte {
 	t.Helper()
+	return buildTestSonarrBackupZipWith(t, sonarrAPIKey)
+}
+
+// buildTestSonarrBackupZipWith is buildTestSonarrBackupZip with extra SQL statements run after the fixture's own.
+func buildTestSonarrBackupZipWith(t *testing.T, sonarrAPIKey string, extra ...string) []byte {
+	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "sonarr.db")
 
@@ -458,14 +471,15 @@ CREATE TABLE Episodes (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NO
 	if _, err := db.Exec(ddl); err != nil {
 		t.Fatalf("ddl: %v", err)
 	}
-	for _, stmt := range []string{
+	stmts := []string{
 		`INSERT INTO RootFolders (Id, Path) VALUES (1, '/tv')`,
 		`INSERT INTO Tags (Id, Label) VALUES (1, 'anime')`,
 		`INSERT INTO CustomFormats (Id, Name, Specifications, IncludeCustomFormatWhenRenaming) VALUES (1, 'WEB-Tier-01', '[{"name":"WEB","implementation":"SourceSpecification","negate":false,"required":true,"fields":{"value":7}}]', 0)`,
 		`INSERT INTO QualityProfiles (Id, Name, Cutoff, Items, Language, FormatItems, UpgradeAllowed, MinFormatScore, CutoffFormatScore, MinUpgradeFormatScore) VALUES (1, 'WEB-1080p', 3, '[{"quality":3,"items":[],"allowed":true}]', 1, '[{"format":1,"score":50}]', 1, 0, 50, 1)`,
 		`INSERT INTO Series (Id, TvdbId, ImdbId, Title, TitleSlug, CleanTitle, SortTitle, Status, Overview, Monitored, QualityProfileId, SeasonFolder, SeriesType, Network, Path, RootFolderPath, Year, Runtime, Images, Genres, Tags, Added, Ratings, Certification, UseSceneNumbering, OriginalLanguage, Seasons, AlternateTitles) VALUES (1, 81189, 'tt0903747', 'Breaking Bad', 'breaking-bad', 'breakingbad', 'breaking bad', 1, 'Chemistry teacher', 1, 1, 1, 0, 'AMC', '/tv/Breaking Bad', '/tv', 2008, 45, '[]', '["Drama"]', '[1]', '2024-01-01 00:00:00Z', '{"votes":100,"value":9.5}', 'TV-MA', 0, 1, '[{"seasonNumber":1,"monitored":true}]', '[]')`,
 		`INSERT INTO Episodes (Id, SeriesId, SeasonNumber, EpisodeNumber, Title, Monitored, EpisodeFileId) VALUES (10, 1, 1, 1, 'Pilot', 1, 0)`,
-	} {
+	}
+	for _, stmt := range append(stmts, extra...) {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("stmt %q: %v", stmt, err)
 		}

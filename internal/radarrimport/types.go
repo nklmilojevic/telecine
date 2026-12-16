@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 )
 
@@ -27,6 +28,9 @@ type Options struct {
 	IncludeHistory bool
 	PreserveAPIKey bool
 	DryRun         bool
+	// SkipMissingFiles confirms skipping movie files the backup lists that
+	// are not on disk. Without it such a migration fails; its dry run lists them.
+	SkipMissingFiles bool
 }
 
 // EntityCounts summarizes import actions for a single entity type.
@@ -82,6 +86,9 @@ type Report struct {
 	SkippedProviders       []SkippedProvider          `json:"skippedProviders"`
 	MaskedSecretProviders  []MaskedCredentialProvider `json:"maskedSecretProviders"`
 	Warnings               []string                   `json:"warnings,omitempty"`
+	// MissingFiles lists movie files the source lists that are not on disk;
+	// no row is written for them and the movie stays missing.
+	MissingFiles []migrationfiles.MissingFile `json:"missingFiles"`
 
 	// UnresolvedSecretProviders lists only fields that need re-entry at the destination.
 	UnresolvedSecretProviders []MaskedCredentialProvider `json:"unresolvedSecretProviders"`
@@ -240,6 +247,7 @@ func FormatReportText(r Report) string {
 			fmt.Fprintf(&b, "  - [%s] %s (%s): fields=%s\n", mp.Kind, mp.Name, mp.Implementation, strings.Join(mp.MaskedFields, ", "))
 		}
 	}
+	b.WriteString(migrationfiles.FormatText(r.MissingFiles))
 	if len(r.Warnings) > 0 {
 		b.WriteString("Warnings:\n")
 		for _, w := range r.Warnings {

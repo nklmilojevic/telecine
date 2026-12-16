@@ -14,6 +14,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/bazarrimport"
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/prowlarrimport"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
 	"github.com/nklmilojevic/telecine/internal/sonarrimport"
@@ -49,16 +50,19 @@ type radarrMigrationJSONRequest struct {
 	DryRun         bool   `json:"dryRun"`
 	IncludeHistory bool   `json:"includeHistory"`
 	PreserveAPIKey bool   `json:"preserveApiKey"`
+	// SkipMissingFiles confirms skipping the files the dry run listed as missing.
+	SkipMissingFiles bool `json:"skipMissingFiles"`
 }
 
 type appMigrationRequest struct {
-	BackupZipPath  string
-	FromURL        string
-	FromAPIKey     string
-	SourceTimezone string
-	DryRun         bool
-	IncludeHistory bool
-	PreserveAPIKey bool
+	BackupZipPath    string
+	FromURL          string
+	FromAPIKey       string
+	SourceTimezone   string
+	DryRun           bool
+	IncludeHistory   bool
+	PreserveAPIKey   bool
+	SkipMissingFiles bool
 }
 
 type appMigrationJSONRequest struct {
@@ -70,6 +74,8 @@ type appMigrationJSONRequest struct {
 	DryRun         bool   `json:"dryRun"`
 	IncludeHistory bool   `json:"includeHistory"`
 	PreserveAPIKey bool   `json:"preserveApiKey"`
+	// SkipMissingFiles confirms skipping the files the dry run listed as missing.
+	SkipMissingFiles bool `json:"skipMissingFiles"`
 }
 
 func (s *Server) registerMigrationRoutes() {
@@ -168,6 +174,8 @@ func (s *Server) handleSonarrMigration(w http.ResponseWriter, r *http.Request) {
 		TargetDB:    s.cfg.DBPath,
 		DryRun:      req.DryRun,
 		Redactor:    s.redactor,
+
+		SkipMissingFiles: req.SkipMissingFiles,
 	})
 	if err != nil {
 		status := classifyMigrationError(err)
@@ -432,7 +440,7 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 				req.SourceTimezone = strings.TrimSpace(raw)
 			}
 
-		case "dryRun", "preserveApiKey", "includeHistory":
+		case "dryRun", "preserveApiKey", "includeHistory", "skipMissingFiles":
 			raw, rerr := readFormFieldString(part, maxMigrationFormFieldBytes)
 			_ = part.Close()
 			if rerr != nil {
@@ -457,6 +465,8 @@ func (s *Server) parseAppMultipartRequest(w http.ResponseWriter, r *http.Request
 				req.PreserveAPIKey = val
 			case "includeHistory":
 				req.IncludeHistory = val
+			case "skipMissingFiles":
+				req.SkipMissingFiles = val
 			}
 
 		default:
@@ -507,6 +517,8 @@ func parseAppJSONRequest(r *http.Request) (appMigrationRequest, int, string) {
 		DryRun:         body.DryRun,
 		IncludeHistory: body.IncludeHistory,
 		PreserveAPIKey: body.PreserveAPIKey,
+
+		SkipMissingFiles: body.SkipMissingFiles,
 	}
 	if errMsg := validateMigrationLiveParams(req.FromURL, req.FromAPIKey); errMsg != "" {
 		return req, http.StatusBadRequest, errMsg
@@ -535,7 +547,7 @@ func parseAppFormRequest(w http.ResponseWriter, r *http.Request) (appMigrationRe
 		FromAPIKey:     fromKey,
 		SourceTimezone: strings.TrimSpace(r.FormValue("sourceTimezone")),
 	}
-	for _, field := range []string{"dryRun", "preserveApiKey", "includeHistory"} {
+	for _, field := range []string{"dryRun", "preserveApiKey", "includeHistory", "skipMissingFiles"} {
 		if raw := strings.TrimSpace(r.FormValue(field)); raw != "" {
 			val, err := strconv.ParseBool(raw)
 			if err != nil {
@@ -548,6 +560,8 @@ func parseAppFormRequest(w http.ResponseWriter, r *http.Request) (appMigrationRe
 				req.PreserveAPIKey = val
 			case "includeHistory":
 				req.IncludeHistory = val
+			case "skipMissingFiles":
+				req.SkipMissingFiles = val
 			}
 		}
 	}
@@ -651,7 +665,7 @@ func (s *Server) parseRadarrMultipartRequest(w http.ResponseWriter, r *http.Requ
 			}
 			tmpPath = savedPath
 
-		case "dryRun", "includeHistory", "preserveApiKey":
+		case "dryRun", "includeHistory", "preserveApiKey", "skipMissingFiles":
 			raw, rerr := readFormFieldString(part, maxMigrationFormFieldBytes)
 			_ = part.Close()
 			if rerr != nil {
@@ -676,6 +690,8 @@ func (s *Server) parseRadarrMultipartRequest(w http.ResponseWriter, r *http.Requ
 				opts.IncludeHistory = val
 			case "preserveApiKey":
 				opts.PreserveAPIKey = val
+			case "skipMissingFiles":
+				opts.SkipMissingFiles = val
 			}
 
 		default:
@@ -721,6 +737,8 @@ func parseRadarrJSONRequest(r *http.Request) (radarrimport.Options, int, string)
 		DryRun:         req.DryRun,
 		IncludeHistory: req.IncludeHistory,
 		PreserveAPIKey: req.PreserveAPIKey,
+
+		SkipMissingFiles: req.SkipMissingFiles,
 	}, 0, ""
 }
 
@@ -752,6 +770,9 @@ func redactWithExtra(base *config.Redactor, msg string, extraSecrets ...string) 
 }
 
 func classifyMigrationError(err error) int {
+	if errors.Is(err, migrationfiles.ErrUnconfirmed) {
+		return http.StatusConflict
+	}
 	if errors.Is(err, bazarrimport.ErrInvalidInput) ||
 		errors.Is(err, zip.ErrFormat) || errors.Is(err, zip.ErrChecksum) || errors.Is(err, zip.ErrAlgorithm) {
 		return http.StatusBadRequest

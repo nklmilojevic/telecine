@@ -1,0 +1,84 @@
+// Package migrationfiles checks, before a Radarr or Sonarr migration writes a
+// file row, that the file the source catalog lists is on disk here. A row for
+// a file that is not would break the "catalog matches disk" invariant, so the
+// migration lists such files in its preview, needs the user's confirmation and
+// then skips them: the movie or episode stays missing.
+package migrationfiles
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ErrUnconfirmed is returned by a migration that would skip missing files the
+// user has not confirmed skipping.
+var ErrUnconfirmed = errors.New("files listed in the backup are missing on disk")
+
+// MissingFile is a file the source catalog lists that is not on disk.
+type MissingFile struct {
+	Title string `json:"title"`
+	Path  string `json:"path"`
+	Cause string `json:"cause"`
+}
+
+// Unconfirmed is the error for missing files the user has not confirmed.
+func Unconfirmed(files []MissingFile) error {
+	return fmt.Errorf("%w: %d file(s); preview the migration and confirm skipping them", ErrUnconfirmed, len(files))
+}
+
+// Cause returns why path cannot be imported as a library file, or "" when it
+// is a regular file. roots are the source's root folders; a path under a
+// root that is itself unreachable points at an unmounted library rather than
+// at a path mapping that differs.
+func Cause(path string, roots []string) string {
+	if path == "" {
+		return "the backup records no path for this file"
+	}
+	info, err := os.Stat(path)
+	switch {
+	case err == nil && info.Mode().IsRegular():
+		return ""
+	case err == nil:
+		return "the path is not a regular file"
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Sprintf("the file cannot be read: %v", err)
+	}
+	if root := rootOf(path, roots); root != "" {
+		if _, err := os.Stat(root); err != nil {
+			return fmt.Sprintf("root folder %s is not reachable: the library may not be mounted", root)
+		}
+		return fmt.Sprintf("not found under root folder %s: the file was removed or the path mapping differs", root)
+	}
+	return "not found: the path mapping between the source and telecine may differ, or the library is not mounted"
+}
+
+func rootOf(path string, roots []string) string {
+	best := ""
+	for _, r := range roots {
+		r = filepath.Clean(r)
+		if r == "." || r == "" {
+			continue
+		}
+		if (path == r || strings.HasPrefix(path, r+string(filepath.Separator))) && len(r) > len(best) {
+			best = r
+		}
+	}
+	return best
+}
+
+// FormatText renders files for a text report, or "" when there are none.
+func FormatText(files []MissingFile) string {
+	if len(files) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Files missing on disk (%d; no row is written, they stay missing):\n", len(files))
+	for _, f := range files {
+		fmt.Fprintf(&b, "  - %s: %s (%s)\n", f.Title, f.Path, f.Cause)
+	}
+	return b.String()
+}

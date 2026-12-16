@@ -742,6 +742,12 @@ export interface MaskedSecretProvider {
 	maskedFields: string[];
 }
 
+export interface MigrationMissingFile {
+	title: string;
+	path: string;
+	cause: string;
+}
+
 export interface RadarrMigrationReport {
 	source: string;
 	dryRun: boolean;
@@ -768,6 +774,7 @@ export interface RadarrMigrationReport {
 	skippedProviders: SkippedProvider[];
 	maskedSecretProviders: MaskedSecretProvider[];
 	unresolvedSecretProviders: MaskedSecretProvider[];
+	missingFiles?: MigrationMissingFile[];
 	warnings?: string[];
 }
 
@@ -795,6 +802,7 @@ export interface SonarrMigrationReport {
 	};
 	skippedProviders: SkippedProvider[];
 	maskedSecretFields: MaskedSecretProvider[];
+	missingFiles?: MigrationMissingFile[];
 	warnings?: string[];
 }
 

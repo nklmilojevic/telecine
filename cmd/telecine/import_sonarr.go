@@ -24,6 +24,7 @@ type importAppOptions struct {
 	telecineConfigPath string
 	telecineDBPath     string
 	dryRun             bool
+	skipMissingFiles   bool
 	preserveAPIKey     bool
 	jsonOutput         bool
 
@@ -49,6 +50,7 @@ func parseImportAppOptions(cmdName, dbLabel string, args []string, stderr io.Wri
 	fs.StringVar(&opts.telecineConfigPath, "telecine-config", "", "Path to telecine config file (.yaml/.toml)")
 	fs.StringVar(&opts.telecineDBPath, "db-path", "", "Telecine SQLite database path override")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview migration without modifying telecine database or config")
+	fs.BoolVar(&opts.skipMissingFiles, "skip-missing-files", false, "Confirm skipping the files a --dry-run lists as missing on disk; they stay missing")
 	fs.BoolVar(&opts.preserveAPIKey, "preserve-api-key", false, "Preserve source ApiKey in telecine configuration")
 	fs.BoolVar(&opts.jsonOutput, "json", false, "Emit structured JSON report")
 
@@ -178,6 +180,8 @@ func executeImportSonarr(
 		PreserveAPIKey: opts.preserveAPIKey,
 		DryRun:         opts.dryRun,
 		Redactor:       redactor,
+
+		SkipMissingFiles: opts.skipMissingFiles,
 	})
 	if err != nil {
 		return nil, err

@@ -15,6 +15,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/migrationcred"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -311,7 +312,7 @@ func applyWithQueries(
 	}
 
 	// 9. EpisodeFiles (never touch media files on disk)
-	efIDMap, err := applyEpisodeFiles(ctx, q, snap.EpisodeFiles, seriesIDMap, seriesPathMap, seriesEmpty, dryRun, &report)
+	efIDMap, err := applyEpisodeFiles(ctx, q, &snap, seriesIDMap, seriesPathMap, seriesEmpty, opts.SkipMissingFiles, dryRun, &report)
 	if err != nil {
 		return Report{}, err
 	}
@@ -1422,13 +1423,23 @@ func syncSeriesAltTitles(
 func applyEpisodeFiles(
 	ctx context.Context,
 	q *sqlc.Queries,
-	files []domain.EpisodeFile,
+	snap *Snapshot,
 	seriesIDMap map[int64]int64,
 	seriesPathMap map[int64]string,
 	seriesEmpty bool,
+	skipMissing bool,
 	dryRun bool,
 	report *Report,
 ) (map[int64]int64, error) {
+	roots := make([]string, 0, len(snap.RootFolders))
+	for _, rf := range snap.RootFolders {
+		roots = append(roots, rf.Path)
+	}
+	titles := make(map[int64]string, len(snap.Series))
+	for _, se := range snap.Series {
+		titles[se.ID] = se.Title
+	}
+	report.MissingFiles = []migrationfiles.MissingFile{}
 	existingRows, err := q.ListEpisodeFiles(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list episode files: %w", err)
@@ -1445,9 +1456,9 @@ func applyEpisodeFiles(
 		}
 	}
 
-	idMap := make(map[int64]int64, len(files))
+	idMap := make(map[int64]int64, len(snap.EpisodeFiles))
 
-	for _, ef := range files {
+	for _, ef := range snap.EpisodeFiles {
 		report.Counts.EpisodeFiles.Total++
 		telecineSeriesID, ok := seriesIDMap[ef.SeriesID]
 		if !ok {
@@ -1494,6 +1505,18 @@ func applyEpisodeFiles(
 				matched = cand
 				break
 			}
+		}
+
+		if cause := migrationfiles.Cause(fullPath, roots); cause != "" {
+			report.Counts.EpisodeFiles.Skipped++
+			report.MissingFiles = append(report.MissingFiles, migrationfiles.MissingFile{
+				Title: fmt.Sprintf("%s season %d", titles[ef.SeriesID], ef.SeasonNumber), Path: fullPath, Cause: cause,
+			})
+			if matched != nil {
+				// A row an earlier migration wrote stays as it is, linked to its episodes.
+				idMap[ef.ID] = matched.ID
+			}
+			continue
 		}
 
 		if matched != nil {
@@ -1613,6 +1636,9 @@ func applyEpisodeFiles(
 
 		idMap[ef.ID] = assignedID
 		report.Counts.EpisodeFiles.Created++
+	}
+	if !dryRun && len(report.MissingFiles) > 0 && !skipMissing {
+		return nil, migrationfiles.Unconfirmed(report.MissingFiles)
 	}
 	return idMap, nil
 }

@@ -1401,5 +1401,5 @@ func scenarios() []Scenario {
 			Verify:  deletedFolder("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles()),
 			Keepers: severance1080.keepers(),
 		},
-	}, subtitleScenarios()...)
+	}, append(subtitleScenarios(), migrationScenarios()...)...)
 }

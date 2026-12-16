@@ -348,13 +348,19 @@ export const api = {
 	// Migration
 	importRadarrBackup: (
 		file: File,
-		opts: { dryRun: boolean; includeHistory: boolean; preserveApiKey: boolean }
+		opts: {
+			dryRun: boolean;
+			includeHistory: boolean;
+			preserveApiKey: boolean;
+			skipMissingFiles?: boolean;
+		}
 	) => {
 		const formData = new FormData();
 		formData.append('backup', file);
 		formData.append('dryRun', String(opts.dryRun));
 		formData.append('includeHistory', String(opts.includeHistory));
 		formData.append('preserveApiKey', String(opts.preserveApiKey));
+		formData.append('skipMissingFiles', String(Boolean(opts.skipMissingFiles)));
 		return apiFetch<RadarrMigrationReport>('/api/v3/migration/radarr', {
 			method: 'POST',
 			body: formData
@@ -365,6 +371,7 @@ export const api = {
 		apiKey: string;
 		dryRun: boolean;
 		includeHistory: boolean;
+		skipMissingFiles?: boolean;
 	}) =>
 		apiFetch<RadarrMigrationReport>('/api/v3/migration/radarr', {
 			method: 'POST',
@@ -372,17 +379,19 @@ export const api = {
 				url: opts.url,
 				apiKey: opts.apiKey,
 				dryRun: opts.dryRun,
-				includeHistory: opts.includeHistory
+				includeHistory: opts.includeHistory,
+				skipMissingFiles: Boolean(opts.skipMissingFiles)
 			})
 		}),
 	importSonarrBackup: (
 		file: File,
-		opts: { dryRun: boolean; preserveApiKey: boolean }
+		opts: { dryRun: boolean; preserveApiKey: boolean; skipMissingFiles?: boolean }
 	) => {
 		const formData = new FormData();
 		formData.append('file', file);
 		formData.append('dryRun', String(opts.dryRun));
 		formData.append('preserveApiKey', String(opts.preserveApiKey));
+		formData.append('skipMissingFiles', String(Boolean(opts.skipMissingFiles)));
 		return apiFetch<SonarrMigrationReport>('/api/v3/migration/sonarr', {
 			method: 'POST',
 			body: formData
@@ -393,12 +402,14 @@ export const api = {
 		fromApiKey: string;
 		dryRun: boolean;
 		preserveApiKey?: boolean;
+		skipMissingFiles?: boolean;
 	}) => {
 		const formData = new FormData();
 		formData.append('fromUrl', opts.fromUrl);
 		formData.append('fromApiKey', opts.fromApiKey);
 		formData.append('dryRun', String(opts.dryRun));
 		formData.append('preserveApiKey', String(Boolean(opts.preserveApiKey)));
+		formData.append('skipMissingFiles', String(Boolean(opts.skipMissingFiles)));
 		return apiFetch<SonarrMigrationReport>('/api/v3/migration/sonarr', {
 			method: 'POST',
 			body: formData
