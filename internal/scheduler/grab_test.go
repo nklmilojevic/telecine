@@ -196,3 +196,68 @@ func TestAMovieGrabOfADownloadTrackedAsTVFails(t *testing.T) {
 		t.Fatalf("jobs = %v, want the TV job only", rows)
 	}
 }
+
+// pollingAddClient lists an added release at once and runs poll before
+// Add returns, as a poll that lands between the client's add and the
+// grab's record does.
+type pollingAddClient struct {
+	*mockDownloadClient
+	item func(id string) download.DownloadItem
+	poll func()
+}
+
+func (c *pollingAddClient) Add(ctx context.Context, req download.AddRequest) (string, error) {
+	id, err := c.mockDownloadClient.Add(ctx, req)
+	if err != nil {
+		return id, err
+	}
+	c.setItems(c.item(id))
+	c.poll()
+	return id, nil
+}
+
+// A poll that tracks a grab's item before the grab is recorded made an
+// external job; the grab adopts it, so the item has one job, the grab's,
+// with the grab's target.
+func TestAGrabAdoptsTheJobAPollMadeForItsItem(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			title := m.title("1080p.WEB-DL.x264", 1)
+			var svc *scheduler.Service
+			c := &pollingAddClient{mockDownloadClient: w.client.mockDownloadClient,
+				item: func(id string) download.DownloadItem {
+					it := w.item(title, download.ItemStatusDownloading, w.at(0))
+					it.DownloadID = id
+					return it
+				},
+				poll: func() {
+					if _, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+						t.Error(err)
+					}
+				},
+			}
+			var err error
+			svc, err = scheduler.NewService(scheduler.ServiceConfig{
+				Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return c, nil },
+				RootFolders: []string{w.base + "/movies", w.base + "/tv"}, AllowedDownloadDirs: []string{w.dl}, Prober: &stubSchedulerProber{},
+				Clock: w.time,
+			}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(svc.Stop)
+			w.svc = svc
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			rows := w.rows(`SELECT origin, movie_id, series_id FROM download_jobs`)
+			if len(rows) != 1 || rows[0]["origin"] != "grab" {
+				t.Fatalf("jobs = %v, want one job, the grab's", rows)
+			}
+			if m.name == "movie" && rows[0]["movie_id"] != w.movie.ID || m.name == "tv" && rows[0]["series_id"] != w.series.ID {
+				t.Fatalf("job = %v, want the grab's target", rows[0])
+			}
+		})
+	}
+}

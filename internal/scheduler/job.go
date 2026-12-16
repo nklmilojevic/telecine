@@ -573,8 +573,13 @@ func latestHistoryEventOfType(events []domain.HistoryEvent, eventType domain.His
 // grabJob records a grab as its job, in the grab's transaction. A grab the
 // client names like a job still waiting for its item is that job: the
 // client added nothing new. A client that names no download creates none.
+//
+// since is when the grab began, before the client was asked to add it. A
+// poll that listed the new item before the grab was recorded created an
+// external job for it; that job, made since and of this media type, is
+// the grab's, and takes its target and details.
 func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID string, mediaType domain.MediaType, target jobs.Details,
-	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, now time.Time) (sqlc.DownloadJob, error) {
+	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, since, now time.Time) (sqlc.DownloadJob, error) {
 	if strings.TrimSpace(downloadID) == "" {
 		return sqlc.DownloadJob{}, nil
 	}
@@ -592,14 +597,40 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 	if err != nil {
 		return sqlc.DownloadJob{}, fmt.Errorf("marshal grab: %w", err)
 	}
-	return jobs.Create(ctx, q, jobs.New{
+	n := jobs.New{
 		ClientID: clientID, DownloadID: downloadID, ClientDownloadID: downloadID,
 		Origin: domain.DownloadJobOriginGrab, MediaType: mediaType, MovieID: target.MovieID,
 		SeriesID: target.SeriesID, EpisodeIDs: target.EpisodeIDs, SeasonNumber: target.SeasonNumber,
 		ReleaseTitle: release.Title, Protocol: release.Protocol, Indexer: release.Indexer,
 		QualityJSON: qualityJSON(quality), Size: release.Size, GrabJSON: string(grabJSON),
 		State: domain.DownloadJobGrabbed, AddedAt: now,
-	}, now)
+	}
+	polled, err := polledSince(ctx, q, clientID, downloadID, since)
+	if err != nil {
+		return sqlc.DownloadJob{}, err
+	}
+	if len(polled) == 1 && polled[0].MediaType == string(mediaType) {
+		return jobs.AdoptGrab(ctx, q, polled[0].ID, n, now)
+	}
+	return jobs.Create(ctx, q, n, now)
+}
+
+// polledSince lists the live external jobs of a client's download ID that
+// a poll created at or after since.
+func polledSince(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID string, since time.Time) ([]sqlc.DownloadJob, error) {
+	live, err := jobs.Live(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("read the jobs a poll may have made for %s: %w", downloadID, err)
+	}
+	id := jobs.NormalizeDownloadID(downloadID)
+	var out []sqlc.DownloadJob
+	for _, j := range live {
+		if j.ClientID == clientID && j.DownloadID == id && j.Origin == string(domain.DownloadJobOriginExternal) &&
+			!jobTime(j.CreatedAt).Before(since) {
+			out = append(out, j)
+		}
+	}
+	return out, nil
 }
 
 // importJob imports a completed download: the adapter says whether it can

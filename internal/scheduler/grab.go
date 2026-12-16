@@ -216,6 +216,7 @@ func (s *Service) recordOf(mediaType domain.MediaType, g submittedGrab, release 
 // matching download client, records a grabbed history event, tracks it in the queue,
 // and dispatches EventGrab notifications.
 func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release domain.ReleaseInfo) (domain.TrackedDownload, error) {
+	since := s.nowFn().UTC()
 	g, err := s.submitGrab(ctx, domain.MediaTypeMovie, movie.Tags, &release)
 	if err != nil {
 		return domain.TrackedDownload{}, err
@@ -258,7 +259,7 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 			return fmt.Errorf("record grabbed history event: %w", err)
 		}
 		var err error
-		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, now)
+		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, since, now)
 		return err
 	})
 	if err != nil {
@@ -366,6 +367,7 @@ func isHexHash(s string) bool {
 // matching download client with its resolved TV category, records grab stats and grabbed history,
 // tracks it in the TV queue, and dispatches EventGrab notifications + SSE events.
 func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, episodes []domain.Episode, release domain.ReleaseInfo) (TrackedTVDownload, error) {
+	since := s.nowFn().UTC()
 	g, err := s.submitGrab(ctx, domain.MediaTypeSeries, series.Tags, &release)
 	if err != nil {
 		return TrackedTVDownload{}, err
@@ -439,7 +441,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		var err error
 		job, err = grabJob(ctx, q, g.cfg.ID, downloadID, domain.MediaTypeSeries,
-			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, now)
+			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, since, now)
 		if err != nil {
 			return err
 		}

@@ -78,3 +78,13 @@ WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_download
 -- name: SetDownloadJobPlan :execrows
 -- The import plan a job froze: sources, targets and their inventory.
 UPDATE download_jobs SET plan_json = ?, updated_at = ? WHERE id = ?;
+
+-- name: AdoptExternalDownloadJobAsGrab :one
+-- A grab whose item a poll began tracking before the grab was recorded:
+-- the job the poll created becomes the grab's. Its state, generation and
+-- removal stay as the poll left them.
+UPDATE download_jobs
+SET origin = 'grab', movie_id = ?, series_id = ?, episode_ids = ?, season_number = ?,
+    release_title = ?, indexer = ?, quality_json = ?, grab_json = ?, updated_at = ?
+WHERE id = ? AND origin = 'external'
+RETURNING *;
