@@ -22,6 +22,12 @@ import (
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	if err := client.RemoveItem(ctx, item.DownloadID, true); err != nil && !errors.Is(err, download.ErrNotFound) {
 		if errors.Is(err, download.ErrReadOnly) {
+			// No retry can remove it: the removal is dropped and the item
+			// stays, as a queue-only removal leaves it.
+			if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {
+				return err
+			}
+			s.progress.drop(job.ID)
 			return nil
 		}
 		return fmt.Errorf("remove %q from its client: %w", item.DownloadID, err)

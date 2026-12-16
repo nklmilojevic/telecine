@@ -485,8 +485,7 @@ var downloadJobTransitions = map[DownloadJobEvent]map[DownloadJobState]DownloadJ
 	DownloadJobUserRemove:    allTo(removable, DownloadJobRemovalAuthorised),
 	DownloadJobIgnore: func() map[DownloadJobState]DownloadJobState {
 		m := allTo(removable, DownloadJobIgnored)
-		// Only a user's removal of unknown generation that did not happen:
-		// it is never replayed (Next).
+		// A removal that did not happen is dropped, never replayed (Next).
 		m[DownloadJobRemovalAuthorised] = DownloadJobIgnored
 		return m
 	}(),
@@ -578,13 +577,11 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 		next.Removal = DownloadJobRemovalUser
 	case DownloadJobIgnore:
 		if j.State == DownloadJobRemovalAuthorised {
-			// A user's removal of an item that cannot be told from a later
-			// one under its ID, which did not happen, is dropped rather
-			// than replayed: the user asks again. Any other authorised
-			// removal is carried out or proven gone.
-			if j.Removal != DownloadJobRemovalUser || j.Generation != "" {
-				return j, fmt.Errorf("%w: download job %s with a %q removal on %s", ErrInvalidStateTransition, j.State, j.Removal, ev)
-			}
+			// The removal did not happen and is dropped, never replayed: a
+			// user's of an item that cannot be told from a later one under
+			// its ID, one the client refuses as read-only, or one the user
+			// dismisses from the queue while it is stuck. The item stays in
+			// its client.
 			next.Removal = ""
 		}
 	case DownloadJobProofLost:

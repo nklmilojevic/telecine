@@ -42,7 +42,7 @@ var legalDownloadJobTransitions = map[domain.DownloadJobEvent]map[domain.Downloa
 	},
 	domain.DownloadJobIgnore: {
 		grabbed: ignored, downloading: ignored, completed: ignored, importing: ignored,
-		importBlocked: ignored, imported: ignored, failed: ignored,
+		importBlocked: ignored, imported: ignored, failed: ignored, removalAuthorised: ignored,
 	},
 	domain.DownloadJobVanish: {
 		grabbed: gone, downloading: gone, completed: gone, importing: gone,
@@ -112,8 +112,8 @@ func TestEveryDownloadJobStateEventPairIsLegalOnlyWhereTheDesignSaysSo(t *testin
 			})
 		}
 	}
-	if legal != 39 {
-		t.Fatalf("%d legal pairs, want the design's 39", legal)
+	if legal != 40 {
+		t.Fatalf("%d legal pairs, want the design's 40", legal)
 	}
 }
 
@@ -345,13 +345,15 @@ func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
 	if next, err := unknown.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" {
 		t.Fatalf("dropping a user removal of unknown generation = %+v, %v; want ignored", next, err)
 	}
+	// The user may dismiss any authorised removal that is stuck: it is
+	// dropped, and the item stays in its client.
 	for _, j := range []domain.DownloadJobFacts{
 		{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser},
 		{State: removalAuthorised, Removal: domain.DownloadJobRemovalFailed},
 		facts(removalAuthorised),
 	} {
-		if _, err := j.Next(domain.DownloadJobIgnore, ""); !errors.Is(err, domain.ErrInvalidStateTransition) {
-			t.Errorf("ignore on %+v: %v, want ErrInvalidStateTransition", j, err)
+		if next, err := j.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" {
+			t.Errorf("ignore on %+v = %+v, %v; want ignored with the removal dropped", j, next, err)
 		}
 	}
 }
