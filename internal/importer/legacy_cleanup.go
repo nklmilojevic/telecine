@@ -440,12 +440,14 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				break
 			}
 			// The journal follows no symlink below the bin, so the target is
-			// named as it resolves; it must still be in the bin.
-			target := physicalPath(legacyRecycleBase(root, logical, bin))
-			if realBin := physicalPath(bin); target != realBin && !isWithinDir(realBin, target) {
-				return nil, nil, fmt.Sprintf("recycle target for %q resolves to %q, outside the bin %q", a.Path, target, realBin)
+			// named as it resolves; it must still be in the bin, and a
+			// dangling symlink on its way names no directory replay could
+			// recycle into.
+			target, err := EnsureContained(bin, legacyRecycleBase(root, logical, bin))
+			if err != nil {
+				return nil, nil, fmt.Sprintf("recycle target for %q: %v", a.Path, err)
 			}
-			target, err := p.imp.freeRecycleTarget(target, func(path string) bool {
+			target, err = p.imp.freeRecycleTarget(target, func(path string) bool {
 				path = physicalPath(path)
 				return p.reserved[path] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo != "" && physicalPath(o.RecycleTo) == path })
 			})

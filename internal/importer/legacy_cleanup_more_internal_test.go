@@ -131,3 +131,27 @@ func TestStartupIsNotStoppedByAnUnrelatedUnreadableHold(t *testing.T) {
 	e.save(key, a)
 	e.finished(e.startup(""), key, nil, keeper, stray)
 }
+
+// A dangling symlink where a recycle target's directory would be keeps the
+// list: replay could not recycle through it.
+func TestStartupKeepsALegacyRetirementWhoseBinDirectoryIsADanglingSymlink(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	if err := os.Symlink(filepath.Join(e.dir, "nowhere"), filepath.Join(e.bin, "Arrival (2016)")); err != nil {
+		t.Fatal(err)
+	}
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	r := e.startup(e.bin)
+	if len(r.Problems) != 1 || r.Problems[0].Path != key {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if e.keyGone(key) || !exists(t, old) {
+		t.Fatal("startup converted a retirement it could not recycle")
+	}
+	if ops, err := e.st.ReadQueries().ListOpenFileOps(e.ctx); err != nil || len(ops) != 0 {
+		t.Fatalf("open ops = %v, %v; want none", ops, err)
+	}
+}
