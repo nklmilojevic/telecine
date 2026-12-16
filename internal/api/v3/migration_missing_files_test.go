@@ -15,16 +15,16 @@ import (
 	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 )
 
-// missingMovieFileSQL adds a file row for the fixture's movie at a path that
-// is not on disk: /movies does not exist here.
+// missingMovieFileSQL adds a file row for the fixture's movie. Its path is
+// under the movie's folder, which a test points at a root of its own.
 var missingMovieFileSQL = []string{
 	`CREATE TABLE MovieFiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, MovieId INTEGER NOT NULL, Quality TEXT NOT NULL, Size INTEGER NOT NULL, DateAdded DATETIME NOT NULL, SceneName TEXT, MediaInfo TEXT, ReleaseGroup TEXT, RelativePath TEXT, Edition TEXT, Languages TEXT NOT NULL, IndexerFlags INTEGER NOT NULL, OriginalFilePath TEXT)`,
 	`INSERT INTO MovieFiles (Id, MovieId, Quality, Size, DateAdded, RelativePath, Languages, IndexerFlags) VALUES (1, 1, '{"quality":7,"revision":{"version":1,"real":0,"isRepack":false}}', 1000, '2024-01-01 00:00:00Z', 'Inception.mkv', '[1]', 0)`,
 	`UPDATE Movies SET MovieFileId = 1 WHERE Id = 1`,
 }
 
-// missingEpisodeFileSQL adds a file row for the fixture's series at a path
-// that is not on disk: /tv does not exist here.
+// missingEpisodeFileSQL adds a file row for the fixture's series. Its path is
+// under the series folder, which a test points at a root of its own.
 var missingEpisodeFileSQL = []string{
 	`CREATE TABLE EpisodeFiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, SeasonNumber INTEGER NOT NULL, RelativePath TEXT NOT NULL, Size INTEGER NOT NULL, DateAdded DATETIME NOT NULL, OriginalFilePath TEXT, SceneName TEXT, ReleaseGroup TEXT, Quality TEXT NOT NULL, Language INTEGER NOT NULL, MediaInfo TEXT)`,
 	`INSERT INTO EpisodeFiles (Id, SeriesId, SeasonNumber, RelativePath, Size, DateAdded, Quality, Language) VALUES (7, 1, 1, 'Season 01/Breaking Bad - S01E01.mkv', 1000, '2024-01-01 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', 1)`,
@@ -62,8 +62,13 @@ func TestMigrationOfMissingFilesNeedsConfirmationAndSkipsThem(t *testing.T) {
 
 	t.Run("radarr", func(t *testing.T) {
 		srv, key := newMigrationTestServer(t)
-		zipBytes := buildTestRadarrBackupZipWith(t, "feedface00112233445566778899aabb", missingMovieFileSQL...)
-		wantPath := "/movies/Inception (2010)/Inception.mkv"
+		root := filepath.Join(t.TempDir(), "movies") // never created: an unmounted library
+		movie := filepath.Join(root, "Inception (2010)")
+		zipBytes := buildTestRadarrBackupZipWith(t, "feedface00112233445566778899aabb", append([]string{
+			"UPDATE RootFolders SET Path = '" + root + "'",
+			"UPDATE Movies SET Path = '" + movie + "'",
+		}, missingMovieFileSQL...)...)
+		wantPath := filepath.Join(movie, "Inception.mkv")
 
 		dry := doMultipartMigration(t, srv, key, "radarr_backup.zip", zipBytes, map[string]string{"dryRun": "true"})
 		if dry.Code != http.StatusOK {
@@ -100,8 +105,13 @@ func TestMigrationOfMissingFilesNeedsConfirmationAndSkipsThem(t *testing.T) {
 
 	t.Run("sonarr", func(t *testing.T) {
 		srv, key := newMigrationTestServer(t)
-		zipBytes := buildTestSonarrBackupZipWith(t, "sonarrkey00112233445566778899aabb", missingEpisodeFileSQL...)
-		wantPath := "/tv/Breaking Bad/Season 01/Breaking Bad - S01E01.mkv"
+		root := filepath.Join(t.TempDir(), "tv") // never created: an unmounted library
+		series := filepath.Join(root, "Breaking Bad")
+		zipBytes := buildTestSonarrBackupZipWith(t, "sonarrkey00112233445566778899aabb", append([]string{
+			"UPDATE RootFolders SET Path = '" + root + "'",
+			"UPDATE Series SET Path = '" + series + "', RootFolderPath = '" + root + "'",
+		}, missingEpisodeFileSQL...)...)
+		wantPath := filepath.Join(series, "Season 01", "Breaking Bad - S01E01.mkv")
 		post := func(fields map[string]string) (int, string) {
 			rec := doAppMultipartMigration(t, srv, "/api/v3/migration/sonarr", key, "file", "sonarr_backup.zip", zipBytes, fields)
 			return rec.Code, rec.Body.String()
