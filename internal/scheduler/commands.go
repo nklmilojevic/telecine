@@ -273,7 +273,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		ids := normalizeIDList(body.MovieID, body.MovieIDs)
 		count, err := svc.RescanMovies(ctx, ids)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, count, "Rescanned %d movie(s)")
 		}
 		return fmt.Sprintf("Rescanned %d movie(s)", count), nil
 	})
@@ -291,7 +291,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		renamed, err := svc.RenameFiles(ctx, body.MovieID, body.Files)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d file(s)")
 		}
 		return fmt.Sprintf("Renamed %d file(s)", renamed), nil
 	})
@@ -302,7 +302,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		renamed, err := svc.RenameMovies(ctx, body.MovieIDs)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d file(s)")
 		}
 		return fmt.Sprintf("Renamed %d file(s)", renamed), nil
 	})
@@ -414,7 +414,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
 		count, err := svc.RescanSeries(ctx, ids)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, count, "Rescanned %d series")
 		}
 		return fmt.Sprintf("Rescanned %d series", count), nil
 	})
@@ -426,7 +426,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
 		renamed, err := svc.RenameSeries(ctx, ids, body.Files)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d episode file(s)")
 		}
 		return fmt.Sprintf("Renamed %d episode file(s)", renamed), nil
 	})
@@ -1820,4 +1820,13 @@ func parseTimestamp(raw string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return t.UTC(), nil
+}
+
+// partialProgress is a command's error after it did part of its work:
+// what it finished, in format, then what stopped it.
+func partialProgress(err error, done int, format string) error {
+	if done <= 0 {
+		return err
+	}
+	return fmt.Errorf(format+" before an error: %w", done, err)
 }

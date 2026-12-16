@@ -108,8 +108,9 @@ type RescanResult struct {
 	Added   []domain.MovieFile
 	Updated []domain.MovieFile
 	Removed []int64
-	// Kept lists catalog rows the rescan left alone because a pre-journal
-	// backup of their file exists; the user decides what to do with it.
+	// Kept lists what the rescan's journal recovery kept, and catalog rows
+	// it left alone because a pre-journal backup of their file exists; the
+	// user decides what to do with them.
 	Kept []fsjournal.Problem
 }
 
@@ -1082,8 +1083,9 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	}
 
 	// Finish any interrupted import first, so no half-applied group is
-	// mistaken for library content.
-	if _, err := imp.journal(roots).Settle(ctx, lock); err != nil {
+	// mistaken for library content. What recovery kept is reported.
+	settled, err := imp.journal(roots).Settle(ctx, lock)
+	if err != nil {
 		return nil, err
 	}
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movieID)); err != nil {
@@ -1130,7 +1132,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	var toDelete []int64
 	var toUpdate []domain.MovieFile
 	var toCreate []domain.MovieFile
-	var kept []fsjournal.Problem
+	kept := slices.Clone(settled.Problems)
 
 	for _, row := range existingRows {
 		existingPath := storedRowPath(row.Path, row.RelativePath, movieDir)

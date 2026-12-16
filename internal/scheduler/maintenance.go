@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/notify"
 )
@@ -162,7 +163,7 @@ func (s *Service) RescanMovies(ctx context.Context, movieIDs []int64) (int, erro
 		}
 		rescanned++
 		for _, p := range res.Kept {
-			skipped = append(skipped, fmt.Errorf("movie %d: kept %s", id, p))
+			skipped = append(skipped, fmt.Errorf("movie %d: kept %s", id, keptProblem(p)))
 		}
 		if len(res.Added) > 0 || len(res.Updated) > 0 || len(res.Removed) > 0 {
 			s.publishEvent(EventMovieFile, EventActionSync, res)
@@ -271,7 +272,7 @@ func (s *Service) RescanSeries(ctx context.Context, seriesIDs []int64) (int, err
 		}
 		rescanned++
 		for _, p := range res.Kept {
-			kept = append(kept, fmt.Errorf("series %d: kept %s", id, p))
+			kept = append(kept, fmt.Errorf("series %d: kept %s", id, keptProblem(p)))
 		}
 		if res.Added > 0 || res.Removed > 0 || res.Updated > 0 {
 			s.publishEvent(EventEpisodeFile, EventActionSync, res)
@@ -368,4 +369,13 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 		unplaced = append(unplaced, fmt.Errorf("subtitle %q stays in the download: %s", u.Path, u.Reason))
 	}
 	return len(impRes.ImportedFiles), errors.Join(unplaced...)
+}
+
+// keptProblem describes a file a rescan kept: the journal op that kept it,
+// or, for a file no op names, its path and why.
+func keptProblem(p fsjournal.Problem) string {
+	if p.GroupID == "" {
+		return fmt.Sprintf("%q: %s", p.Path, p.Reason)
+	}
+	return p.String()
 }
