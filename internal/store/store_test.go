@@ -45,8 +45,8 @@ func TestMigrationIdempotency(t *testing.T) {
 	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 15 {
-		t.Fatalf("expected 15 applied migrations, got %d", count)
+	if count != 16 {
+		t.Fatalf("expected 16 applied migrations, got %d", count)
 	}
 
 	// Close and reopen repeatedly.
@@ -63,9 +63,9 @@ func TestMigrationIdempotency(t *testing.T) {
 			_ = reopened.Close()
 			t.Fatalf("count on reopen %d: %v", i, err)
 		}
-		if reopenedCount != 15 {
+		if reopenedCount != 16 {
 			_ = reopened.Close()
-			t.Fatalf("expected 15 migrations on reopen %d, got %d", i, reopenedCount)
+			t.Fatalf("expected 16 migrations on reopen %d, got %d", i, reopenedCount)
 		}
 		if err := reopened.Close(); err != nil {
 			t.Fatalf("close reopen %d: %v", i, err)

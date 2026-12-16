@@ -1244,6 +1244,11 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 				}
 				return syncDirs(fsys, filepath.Dir(o.dst))
 			}
+			if o.ancillary {
+				// The catalog does not name it: it stays where the group
+				// put it, and the rest of the group rolls back.
+				return refuse("%q is occupied; renamed entry kept at %q", o.src, o.dst)
+			}
 			// The op stays open: closing it would leave the catalog naming
 			// whatever took the original name.
 			return fmt.Errorf("%q is occupied; renamed entry kept at %q until it is free", o.src, o.dst)

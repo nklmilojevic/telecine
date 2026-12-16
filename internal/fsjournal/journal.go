@@ -87,6 +87,14 @@ func RecycleTo(bin string) OpOption {
 	return func(o *op) { o.bin, o.recycles = bin, true }
 }
 
+// Ancillary marks a Rename of a file the catalog does not name, such as a
+// subtitle beside a video. If a rollback cannot rename it back because
+// another file took its name, it is left where the group put it and
+// reported, and the rest of the group still rolls back.
+func Ancillary() OpOption {
+	return func(o *op) { o.ancillary = true }
+}
+
 // DirMode makes a MakeDir give its directory mode, with its setuid, setgid
 // and sticky bits, whatever the umask. The mode must let the owner read,
 // write and search the directory, so the group can fill and undo it. Only
@@ -356,6 +364,8 @@ type op struct {
 	// placedFromSrc is set on a remove_source whose keeper the same group
 	// placed from its source, so the keeper's digest is of the source's bytes.
 	placedFromSrc bool
+	// ancillary is set by Ancillary.
+	ancillary bool
 }
 
 func opFromRow(row sqlc.FileOp) (*op, error) {
@@ -384,6 +394,7 @@ func opFromRow(row sqlc.FileOp) (*op, error) {
 		recycle:    row.RecycleTo,
 		dstID:      dstID,
 		status:     status(row.Status),
+		ancillary:  row.Ancillary != 0,
 	}
 	o.stash = o.kind == KindRetire && o.src == o.dst
 	if row.PlaceMode == "copy" {
@@ -495,6 +506,13 @@ func (j *Journal) CreateTemp(dir, base string) (File, string, error) {
 	return f, path, nil
 }
 
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func newGroupID() string {
 	var raw [16]byte
 	_, _ = rand.Read(raw[:])
@@ -566,8 +584,8 @@ func (g *Group) Place(src, dst string, mode PlaceMode) {
 }
 
 // Rename renames the file at src to dst.
-func (g *Group) Rename(src, dst string) {
-	g.add(&op{kind: KindRename, src: src, dst: dst})
+func (g *Group) Rename(src, dst string, opts ...OpOption) {
+	g.add(withOptions(&op{kind: KindRename, src: src, dst: dst}, opts))
 }
 
 // MoveDir renames the directory at src to dst. Both must be on the same
@@ -698,6 +716,7 @@ func (g *Group) Intend(ctx context.Context) error {
 				Roots:       roots,
 				SrcIdentity: o.srcID.encode(),
 				DstIdentity: o.dstID.encode(),
+				Ancillary:   boolInt(o.ancillary),
 				CreatedAt:   now,
 			})
 			if err != nil {
@@ -824,6 +843,9 @@ func (g *Group) validate(ctx context.Context) error {
 	fsys := g.j.fs
 	written := make(map[string]*op)
 	for _, o := range g.ops {
+		if o.ancillary && o.kind != KindRename {
+			return fmt.Errorf("%s of %q cannot be ancillary", o.kind, cmp.Or(o.src, o.dst))
+		}
 		if o.dirMode != nil && o.kind != KindMakeDir {
 			return fmt.Errorf("%s of %q cannot take a directory mode", o.kind, cmp.Or(o.src, o.dst))
 		}
