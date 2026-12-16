@@ -2065,6 +2065,7 @@ async function main() {
 				r.detail = `telecine doctor failed:\n${doctorReport}` +
 					(r.status === 'PASS' ? '' : `\n${r.detail}`);
 				r.status = 'FAIL';
+				if (j.fatal) abortRemaining = true;
 				console.error(`✗ [${j.num}/${JOURNEYS.length}] doctor FAIL`);
 			}
 			// PASS only once doctor has passed too.
