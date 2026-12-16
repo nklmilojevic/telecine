@@ -617,8 +617,13 @@ func (p legacyPlan) restoreRolledBackBackup(ctx context.Context, j *fsjournal.Jo
 		}
 	}
 	if rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" || rootOf(lib.dirs, backup) == "" ||
-		!a.Identity.verifies(ctx, backup) || p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) != nil {
+		!a.Identity.verifies(ctx, backup) {
 		return false, nil
+	}
+	if p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) != nil {
+		// Without the video it was recorded for, the replacement is not
+		// known to have stopped where this restores it from.
+		return false, nil //nolint:nilerr // an unverified video means no restore, not a failure
 	}
 	return true, publishStage(ctx, j, lock, backup, dest)
 }

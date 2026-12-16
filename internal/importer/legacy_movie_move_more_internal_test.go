@@ -399,4 +399,3 @@ func TestStartupKeepsAMalformedMoveRecord(t *testing.T) {
 		t.Fatal("startup dropped the malformed record")
 	}
 }
-
