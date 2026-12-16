@@ -2079,7 +2079,8 @@ async function main() {
 			const doctorReport = runDoctor(state);
 			if (doctorReport) {
 				const r = results[results.length - 1];
-				r.detail = `telecine doctor reported violations:\n${doctorReport}` +
+				// Doctor exits non-zero for violations and for errors alike; its report says which.
+				r.detail = `telecine doctor failed:\n${doctorReport}` +
 					(r.status === 'PASS' ? '' : `\n${r.detail}`);
 				r.status = 'FAIL';
 				console.error(`✗ [${j.num}/${JOURNEYS.length}] doctor FAIL`);
