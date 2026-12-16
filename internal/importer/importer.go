@@ -153,6 +153,10 @@ type StartupRecovery struct {
 	// RootsErr is set when the root folders could not be listed, so temp
 	// files in them were not swept.
 	RootsErr error
+	// RecycleBinErr is set when a media management setting naming a
+	// recycle bin could not be read; legacy cleanup that needs that bin
+	// is kept.
+	RecycleBinErr error
 }
 
 // RecoverAtStartup is the single recovery step serving runs before the
@@ -176,9 +180,7 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 		roots = append(roots, rootFolders...)
 	}
 	bins := imp.recycleBins(ctx)
-	if binErr := bins.err(); binErr != nil {
-		r.RootsErr = errors.Join(r.RootsErr, binErr)
-	}
+	r.RecycleBinErr = bins.err()
 	// The recycle bin is not swept: files there are the user's. Recovery
 	// reaches it through the roots each group recorded.
 	converted, err := imp.convertLegacyCleanup(ctx, rootFolders, rootsErr, bins)

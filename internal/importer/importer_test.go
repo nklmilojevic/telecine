@@ -365,7 +365,7 @@ func TestEXDEVFallbackAtomicCopyAndStaleTempCleanup(t *testing.T) {
 
 	// Startup recovery sweeps temp files a crashed import left.
 	startup, err := importer.RecoverAtStartup(ctx, imp, t.TempDir())
-	if err != nil || startup.RootsErr != nil || startup.TempCleanupErr != nil {
+	if err != nil || startup.RootsErr != nil || startup.RecycleBinErr != nil || startup.TempCleanupErr != nil {
 		t.Fatalf("RecoverAtStartup = %+v, %v", startup, err)
 	}
 	if len(startup.RemovedTemp) != 2 {

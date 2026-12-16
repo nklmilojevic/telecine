@@ -484,6 +484,9 @@ func recoverAtStartup(ctx context.Context, dataDir string, imp *importer.Importe
 	if r.RootsErr != nil {
 		logger.Warn("failed to list root folders for startup recovery", slog.Any("error", r.RootsErr))
 	}
+	if r.RecycleBinErr != nil {
+		logger.Warn("failed to read the recycle bin setting for startup recovery", slog.Any("error", r.RecycleBinErr))
+	}
 	if r.TempCleanupErr != nil {
 		logger.Warn("failed to clean stale temp files", slog.Any("error", r.TempCleanupErr))
 	}

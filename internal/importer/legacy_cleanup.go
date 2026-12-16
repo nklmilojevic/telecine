@@ -975,7 +975,7 @@ func SeriesRecycleBin(ctx context.Context, q *sqlc.Queries, movieBin string, mov
 	if errors.Is(err, sql.ErrNoRows) || err == nil && strings.TrimSpace(row.ValueJson) == "" {
 		return movieBin, movieErr
 	} else if err != nil {
-		return "", err
+		return "", fmt.Errorf("read tv_mediamanagement setting: %w", err)
 	}
 	var tv struct {
 		RecycleBin     *string `json:"recycleBin"`
@@ -1001,7 +1001,7 @@ func MovieRecycleBin(ctx context.Context, q *sqlc.Queries) (string, error) {
 		return "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("read mediamanagement setting: %w", err)
 	}
 	var mm struct {
 		RecycleBin     string `json:"recycleBin"`
