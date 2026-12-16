@@ -606,8 +606,6 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 		// The import committed; its unfinished removals are retried by the
 		// next import or rescan of this movie and at startup.
 		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", finishErr.Error())
-	}
-	if finishErr != nil {
 		warnKept(td, res.Kept)
 		return res, finishErr
 	}
@@ -1048,8 +1046,9 @@ func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
 	return fsjournal.New(imp.store, fsys, fsjournal.WithRoots(all...), fsjournal.WithClock(imp.cfg.Clock))
 }
 
-// Journal returns a file journal over the importer's filesystem that may
-// change files under roots, for library changes made outside an import.
+// Journal returns a file journal over the importer's filesystem for library
+// changes made outside an import. It may change files under roots and under
+// the configured recycle bin, if any.
 func (imp *Importer) Journal(roots ...string) *fsjournal.Journal {
 	return imp.journal(roots)
 }
