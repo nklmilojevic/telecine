@@ -24,9 +24,9 @@ linters:
         - pattern: ^fsjournal\.WaitForContention$
           pkg: ^github\.com/nklmilojevic/telecine/internal/fsjournal$
           msg: test-only lock hook; production code must not wait for contention
-        - pattern: ^os\.(Rename|Remove|RemoveAll|Link|Symlink)$
+        - pattern: ^os\.(Root\.)?(Rename|Remove|RemoveAll|Link|Symlink)$
           msg: change library files through internal/fsjournal
-        - pattern: ^(sqlc\.Queries\.ListHistory.*|scheduler\.Service\.loadHistory.*)$
+        - pattern: ^(sqlc\.Queries\.(GetHistoryEvent|ListAllHistory|ListHistory.*)|scheduler\.Service\.loadHistory.*)$
           msg: history is not a download's authority; only loadDecisionState and loadTVDecisionState read it
     gocritic:
       disabled-checks:
@@ -52,7 +52,7 @@ linters:
         text: history is not a download's authority
         linters:
           - forbidigo
-      - path: (_test\.go$|^internal/scheduler/decision_history\.go$)
+      - path: _test\.go$
         text: history is not a download's authority
         linters:
           - forbidigo

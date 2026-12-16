@@ -18,7 +18,7 @@ import (
 
 func (s *Service) loadHistoryRecords(ctx context.Context) ([]historyRecord, error) {
 	const maxHistoryLoad = 10000
-	rows, err := s.store.ReadQueries().ListHistory(ctx, sqlc.ListHistoryParams{
+	rows, err := s.store.ReadQueries().ListHistory(ctx, sqlc.ListHistoryParams{ //nolint:forbidigo // the decision engine's one history read
 		Limit:  maxHistoryLoad,
 		Offset: 0,
 	})
@@ -37,7 +37,7 @@ func (s *Service) loadHistoryRecords(ctx context.Context) ([]historyRecord, erro
 }
 
 func (s *Service) loadHistory(ctx context.Context) ([]domain.HistoryEvent, error) {
-	recs, err := s.loadHistoryRecords(ctx)
+	recs, err := s.loadHistoryRecords(ctx) //nolint:forbidigo // same read, unwrapped for loadDecisionState
 	if err != nil {
 		return nil, err
 	}
