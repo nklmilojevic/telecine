@@ -110,3 +110,39 @@ func TestMovieRemovalProofRefusesFilesInAHoldShapedDirectory(t *testing.T) {
 		t.Fatalf("file in the hold-shaped directory: %v", err)
 	}
 }
+
+// A receipt whose library file is gone does not veto the import that
+// restores it because a file beside the video changed since.
+func TestAStaleReceiptDoesNotBlockRestoringTheLibraryFile(t *testing.T) {
+	env := setupTestEnv(t)
+	imp := newTestImporter(env, func(cfg *importer.Config) { cfg.HardlinkEnabled = false })
+	release := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+	nfo := filepath.Join(release, "Arrival.nfo")
+	if err := os.MkdirAll(release, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nfo, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, dest := copyImportedRelease(t, env, imp)
+	if err := os.Remove(dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nfo, []byte("second, longer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+		DownloadID: "dl-proof", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP", SourcePath: release,
+		MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if err != nil || res.AlreadyImported {
+		t.Fatalf("repair import = %+v, %v; want the library file restored", res, err)
+	}
+	if _, err := os.Stat(res.DestinationPath); err != nil {
+		t.Fatalf("restored library file: %v", err)
+	}
+	if got, err := os.ReadFile(nfo); err != nil || string(got) != "second, longer" {
+		t.Fatalf("changed file beside the video = %q, %v", got, err)
+	}
+}

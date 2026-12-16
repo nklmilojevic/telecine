@@ -770,26 +770,41 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 	if err != nil || !settled {
 		return nil, domain.MovieFile{}, err
 	}
-	var done *fsjournal.ImportedSource
-	for i := len(placed) - 1; i >= 0 && done == nil; i-- {
+	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return nil, domain.MovieFile{}, err
+	}
+	for i := len(placed) - 1; i >= 0; i-- {
 		p := placed[i]
 		if primary != "" {
-			if p.Src == primary && p.SrcID.Describes(primaryInfo) {
-				ok, err := stillPlacedContent(ctx, p, primary, primaryInfo)
-				if err != nil {
-					return nil, domain.MovieFile{}, err
-				}
-				if !ok {
+			if p.Src != primary || !p.SrcID.Describes(primaryInfo) {
+				continue
+			}
+			ok, err := stillPlacedContent(ctx, p, primary, primaryInfo)
+			if err != nil {
+				return nil, domain.MovieFile{}, err
+			}
+			if !ok {
+				continue
+			}
+			mf, live, err := placedKeeper(ctx, rows, p, primaryInfo)
+			if err != nil {
+				return nil, domain.MovieFile{}, err
+			}
+			if ok, err := leftByGroup(ctx, p, left); err != nil {
+				return nil, domain.MovieFile{}, err
+			} else if !ok {
+				if !live {
+					// The library lost the file this placement made: the
+					// receipt is stale, and a new import may restore it.
 					continue
 				}
-				if ok, err := leftByGroup(ctx, p, left); err != nil {
-					return nil, domain.MovieFile{}, err
-				} else if !ok {
-					return nil, domain.MovieFile{}, fmt.Errorf("%w: %q", errUnaccountedBeside, primary)
-				}
-				done = &p
+				return nil, domain.MovieFile{}, fmt.Errorf("%w: %q", errUnaccountedBeside, primary)
 			}
-			continue
+			if !live {
+				return nil, domain.MovieFile{}, nil
+			}
+			return &p, mf, nil
 		}
 		if !p.Removed || (p.Src != source && !isWithinDir(source, p.Src)) {
 			continue
@@ -802,53 +817,53 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 		}
 		switch _, err := os.Lstat(p.Src); {
 		case errors.Is(err, fs.ErrNotExist):
-			done = &p
+			mf, live, err := placedKeeper(ctx, rows, p, nil)
+			if err != nil || !live {
+				return nil, domain.MovieFile{}, err
+			}
+			return &p, mf, nil
 		case err != nil:
 			return nil, domain.MovieFile{}, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
 		}
 	}
-	if done == nil {
-		return nil, domain.MovieFile{}, nil
-	}
-	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
-	if err != nil {
-		return nil, domain.MovieFile{}, err
-	}
+	return nil, domain.MovieFile{}, nil
+}
+
+// placedKeeper returns the catalog entry among rows whose file is what the
+// placement p made, or a committed successor of it. While the download still
+// holds its video, described by primaryInfo, a library file that is not that
+// same file must still hold the bytes recorded for it: otherwise removing
+// the download could delete the last intact copy.
+func placedKeeper(ctx context.Context, rows []sqlc.MovieFile, p fsjournal.ImportedSource, primaryInfo fs.FileInfo) (domain.MovieFile, bool, error) {
 	for _, row := range rows {
 		info, err := os.Lstat(row.Path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, domain.MovieFile{}, fmt.Errorf("inspect library file %q: %w", row.Path, err)
+			return domain.MovieFile{}, false, fmt.Errorf("inspect library file %q: %w", row.Path, err)
 		}
-		held := done.DstID
+		held := p.DstID
 		if !held.Describes(info) {
-			i := slices.IndexFunc(done.Successors, func(id fsjournal.Identity) bool { return id.Describes(info) })
+			i := slices.IndexFunc(p.Successors, func(id fsjournal.Identity) bool { return id.Describes(info) })
 			if i < 0 {
 				continue
 			}
-			held = done.Successors[i]
+			held = p.Successors[i]
 		}
-		// While the download still holds its video, a library file that is
-		// not that same file must still hold the bytes recorded for it:
-		// otherwise removing the download could delete the last intact copy.
-		if primary != "" && held.ContentHash != "" && !os.SameFile(primaryInfo, info) {
+		if primaryInfo != nil && held.ContentHash != "" && !os.SameFile(primaryInfo, info) {
 			ok, err := held.HoldsContent(ctx, row.Path, info)
 			if err != nil {
-				return nil, domain.MovieFile{}, fmt.Errorf("verify library file %q: %w", row.Path, err)
+				return domain.MovieFile{}, false, fmt.Errorf("verify library file %q: %w", row.Path, err)
 			}
 			if !ok {
 				continue
 			}
 		}
 		mf, err := movieFileFromSQLC(row)
-		if err != nil {
-			return nil, domain.MovieFile{}, err
-		}
-		return done, mf, nil
+		return mf, err == nil, err
 	}
-	return nil, domain.MovieFile{}, nil
+	return domain.MovieFile{}, false, nil
 }
 
 // catalogedHardLinkOf returns the movie's catalog entry whose file is the
