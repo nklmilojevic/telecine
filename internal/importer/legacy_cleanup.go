@@ -89,7 +89,7 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 	reserved := make(map[string]bool)
 	for _, op := range open {
 		if op.RecycleTo != "" {
-			reserved[physicalPath(op.RecycleTo)] = true
+			reserved[reservationKey(op.RecycleTo)] = true
 		}
 	}
 	plan := legacyPlan{imp: imp, roots: withResolved(rootFolders), bins: bins, binErrs: binErrs, reserved: reserved}
@@ -133,7 +133,7 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 		}
 		for _, op := range ops {
 			if op.RecycleTo != "" {
-				reserved[physicalPath(op.RecycleTo)] = true
+				reserved[reservationKey(op.RecycleTo)] = true
 			}
 		}
 		report.Problems = append(report.Problems, r.Problems...)
@@ -252,6 +252,13 @@ func physicalPath(path string) string {
 	}
 }
 
+// reservationKey is how a bin entry an op will recycle into is reserved: by
+// physical path, case-folded, since the bin may be on a case-insensitive
+// filesystem where names that differ only in case are one entry.
+func reservationKey(path string) string {
+	return strings.ToLower(physicalPath(path))
+}
+
 func samePath(a, b string) bool {
 	if filepath.Clean(a) == filepath.Clean(b) {
 		return true
@@ -267,7 +274,7 @@ type legacyPlan struct {
 	bins    recycleBins
 	binErrs map[string]error
 	// reserved holds the bin entries open groups will recycle into, by
-	// physical path.
+	// reservationKey.
 	reserved map[string]bool
 }
 
@@ -450,8 +457,8 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				return nil, nil, fmt.Sprintf("recycle target for %q: %v", a.Path, err)
 			}
 			target, err = p.imp.freeRecycleTarget(target, func(path string) bool {
-				path = physicalPath(path)
-				return p.reserved[path] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo != "" && physicalPath(o.RecycleTo) == path })
+				key := reservationKey(path)
+				return p.reserved[key] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo != "" && reservationKey(o.RecycleTo) == key })
 			})
 			if err != nil {
 				return nil, nil, err.Error()

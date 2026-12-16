@@ -180,3 +180,34 @@ func TestStartupKeepsALegacyRetirementIntoABinItCannotWrite(t *testing.T) {
 		t.Fatal("startup converted a retirement into a bin it cannot write")
 	}
 }
+
+// A bin entry an open group will recycle into is taken for a legacy
+// retirement whose target differs from it only in case: on a
+// case-insensitive bin they are one entry.
+func TestStartupReservesABinEntryThatDiffersOnlyInCase(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	other := filepath.Join(e.dir, "other")
+	otherKeeper := e.write("other/Arrival (2016)/Arrival (2016).mkv", "other new")
+	otherOld := e.write("other/Arrival (2016)/arrival (2016) sd.mkv", "other old")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(other, e.bin))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Retire(otherOld, otherKeeper, fsjournal.RecycleTo(e.bin))
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(e.bin), key, []string{old}, keeper, otherKeeper)
+	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
+}
