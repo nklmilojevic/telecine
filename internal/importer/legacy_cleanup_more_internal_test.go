@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
@@ -210,4 +211,84 @@ func TestStartupReservesABinEntryThatDiffersOnlyInCase(t *testing.T) {
 	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
 	e.finished(e.startup(e.bin), key, []string{old}, keeper, otherKeeper)
 	recycledAs(t, filepath.Join(e.bin, "Arrival (2016)", "Arrival (2016) SD.*.mkv"), "old release")
+}
+
+// legacyStagedReplacement records a scheduler subtitle replacement that
+// moved the old subtitle aside and staged the new one, in move mode: the
+// replacement and its paired source removal. It returns the subtitle's
+// path, the backup, the stage, the download source and the list's key.
+func (e *legacyEnv) legacyStagedReplacement() (dest, backup, stage, source, key string) {
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	dest = filepath.Join(e.dir, season+"Severance - S01E01.de.srt")
+	backup = e.write(season+"Severance - S01E01.de.srt"+BackupFileSuffix, "alt")
+	stage = e.write(season+"Severance - S01E01.de.srt.telecine.sidecar-stage", "neu")
+	source = e.write("downloads/S/episode.de.srt", "neu")
+	replaced := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, backup, dest, *e.identity(backup))
+	replaced.KeepIdentity = e.identity(stage)
+	replaced.IsSidecar, replaced.SidecarStagePath, replaced.BoundVideo = true, stage, bound
+	moved := newPendingCleanupAction(pendingCleanupKindSource, "dl", 1, nil, source, dest, *e.identity(source))
+	moved.KeepIdentity = e.identity(stage)
+	moved.IsSidecar, moved.SidecarStagePath, moved.BoundVideo = true, stage, bound
+	key = seriesPendingCleanupKey(1)
+	e.save(key, replaced, moved)
+	return dest, backup, stage, source, key
+}
+
+// The paired source removal of a move-mode replacement names the incoming
+// subtitle, so it never stands in for the old subtitle's backup: with the
+// backup changed, the stage is not published.
+func TestStartupDoesNotPublishAStageOnTheProofOfItsSourceRemoval(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, source, key := e.legacyStagedReplacement()
+	if err := os.WriteFile(backup, []byte("edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := e.startup("")
+	e.keptUnchanged(r, key, backup, stage, source)
+	if exists(t, dest) {
+		t.Fatal("startup published the stage without the old subtitle's backup proven")
+	}
+}
+
+// A stage restored with the recorded bytes but as another file is not the
+// staged subtitle: it is not published.
+func TestStartupDoesNotPublishAStageThatIsAnotherFile(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, source, key := e.legacyStagedReplacement()
+	if err := os.Remove(stage); err != nil {
+		t.Fatal(err)
+	}
+	e.write(filepath.Join(strings.TrimPrefix(filepath.Dir(stage), e.dir+string(filepath.Separator)), filepath.Base(stage)), "neu")
+	r := e.startup("")
+	e.keptUnchanged(r, key, backup, stage, source)
+	if exists(t, dest) {
+		t.Fatal("startup published a stage that is not the one recorded")
+	}
+}
+
+// A completed replacement whose leftover stage holds other bytes keeps its
+// list, and the report names the stage.
+func TestStartupReportsALeftoverStageItCannotVerify(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	installed := e.write(season+"Severance - S01E01.fr.srt", "nouveau")
+	backup := e.write(season+"Severance - S01E01.fr.srt"+BackupFileSuffix, "ancien")
+	stage := e.write(season+"Severance - S01E01.fr.srt.telecine.sidecar-stage", "nouveau")
+	promoted := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, backup, installed, *e.identity(backup))
+	promoted.KeepIdentity = e.identity(installed)
+	promoted.IsSidecar, promoted.SidecarStagePath, promoted.BoundVideo = true, stage, bound
+	key := seriesPendingCleanupKey(1)
+	e.save(key, promoted)
+	if err := os.WriteFile(stage, []byte("something else"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := e.startup("")
+	e.keptUnchanged(r, key, installed, backup, stage)
+	if !strings.Contains(r.Problems[0].Reason, filepath.Base(stage)) {
+		t.Fatalf("problems = %+v; want the stage named", r.Problems)
+	}
 }

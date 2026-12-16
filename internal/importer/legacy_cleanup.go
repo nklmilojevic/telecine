@@ -473,7 +473,11 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 		}
 		ops = append(ops, op)
 		if a.Kind == pendingCleanupKindReplaced && a.SidecarStagePath != "" {
-			if stage, ok := stagedPromotionCopy(ctx, a); ok {
+			stage, ok, why := stagedPromotionCopy(ctx, a)
+			if why != "" {
+				return nil, nil, why
+			}
+			if ok {
 				ops = append(ops, stage)
 			}
 		}
@@ -505,7 +509,9 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 	var lib *legacyLibrary
 	proofs := make(videoProofs)
 	for _, a := range actions {
-		if a.SidecarStagePath == "" || a.BoundVideo == nil || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "" ||
+		// Only the replacement publishes its stage: a paired source action
+		// names the incoming subtitle, not the old one's backup.
+		if a.Kind != pendingCleanupKindReplaced || a.SidecarStagePath == "" || a.BoundVideo == nil || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "" ||
 			a.Identity.ContentHash == "" || promotionCompleted(ctx, a) {
 			continue
 		}
@@ -519,7 +525,7 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 		stage, dest := filepath.Clean(a.SidecarStagePath), filepath.Clean(a.KeepPath)
 		if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) ||
 			rootOf(lib.dirs, stage) == "" || rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" ||
-			holdsDigest(ctx, stage, a.KeepIdentity.ContentHash) != "" || holdsDigest(ctx, a.Path, a.Identity.ContentHash) != "" ||
+			!a.KeepIdentity.verifies(ctx, stage) || holdsDigest(ctx, a.Path, a.Identity.ContentHash) != "" ||
 			p.boundVideoChanged(ctx, media, *lib, a.BoundVideo, proofs) != nil {
 			continue
 		}
@@ -557,6 +563,17 @@ func publishStage(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.Med
 	return err
 }
 
+// verifies reports whether the regular file at path is the one id recorded:
+// the same inode, size and modification time, holding the same bytes.
+func (id fileIdentity) verifies(ctx context.Context, path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	ok, err := id.matchesFile(ctx, path, info)
+	return err == nil && ok
+}
+
 // promotionCompleted reports whether an interrupted subtitle replacement
 // installed its new subtitle: the destination holds the recorded new content.
 func promotionCompleted(ctx context.Context, a pendingCleanupAction) bool {
@@ -572,17 +589,25 @@ func promotionCompleted(ctx context.Context, a pendingCleanupAction) bool {
 }
 
 // stagedPromotionCopy retires the staged copy a completed subtitle
-// replacement may have left, when it holds the installed content.
-func stagedPromotionCopy(ctx context.Context, a pendingCleanupAction) (fsjournal.LegacyOp, bool) {
+// replacement may have left, when it holds the installed content. No stage
+// needs nothing; a stage that cannot be read, or holds anything else, is
+// kept and named, so the list stays.
+func stagedPromotionCopy(ctx context.Context, a pendingCleanupAction) (fsjournal.LegacyOp, bool, string) {
 	stage := filepath.Clean(a.SidecarStagePath)
+	if _, err := os.Lstat(stage); errors.Is(err, fs.ErrNotExist) {
+		return fsjournal.LegacyOp{}, false, ""
+	}
 	id, err := captureFileIdentity(ctx, stage)
-	if err != nil || id.ContentHash != a.KeepIdentity.ContentHash {
-		return fsjournal.LegacyOp{}, false
+	if err != nil {
+		return fsjournal.LegacyOp{}, false, fmt.Sprintf("the leftover subtitle stage %q of %q cannot be verified: %v; move it away if it is not needed", stage, a.KeepPath, err)
+	}
+	if id.ContentHash != a.KeepIdentity.ContentHash {
+		return fsjournal.LegacyOp{}, false, fmt.Sprintf("the leftover subtitle stage %q is not the subtitle installed at %q; move it away if it is not needed", stage, a.KeepPath)
 	}
 	return fsjournal.LegacyOp{
 		Kind: fsjournal.KindRetire, Src: stage, Dst: filepath.Clean(a.KeepPath),
 		SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(*a.KeepIdentity),
-	}, true
+	}, true, ""
 }
 
 // The scheduler keyed each planned transfer list by client, series and
