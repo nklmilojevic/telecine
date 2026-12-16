@@ -27,7 +27,11 @@ func TestRunQARefusesAWorkDirHoldingTheCallersFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = held.Close() }()
-	port := strconv.Itoa(held.Addr().(*net.TCPAddr).Port)
+	addr, ok := held.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("listener address %v is not TCP", held.Addr())
+	}
+	port := strconv.Itoa(addr.Port)
 
 	for _, tc := range []struct{ name, workDir string }{
 		{"current directory", "."},

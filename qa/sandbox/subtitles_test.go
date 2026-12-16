@@ -51,7 +51,11 @@ func TestDisableNetworkSubtitleProvidersKeepsPriorityAndSettings(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dataDir, "config.yaml"), []byte("api_key: qa-key\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sup := &TelecineSupervisor{dataDir: dataDir, port: srv.Listener.Addr().(*net.TCPAddr).Port}
+	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("stub address %v is not TCP", srv.Listener.Addr())
+	}
+	sup := &TelecineSupervisor{dataDir: dataDir, port: addr.Port}
 	if err := sup.DisableNetworkSubtitleProviders(context.Background()); err != nil {
 		t.Fatalf("DisableNetworkSubtitleProviders: %v", err)
 	}
