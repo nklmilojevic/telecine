@@ -176,3 +176,23 @@ func TestMovieRSSAndSearchFallbackToAlternateIndexerOnGrabFailure(t *testing.T) 
 		t.Fatalf("expected backup download count = 2 after SearchMovies, got %d", backupDownloads.Load())
 	}
 }
+
+// A movie grab of a download the client already has as a TV grab adds
+// nothing to track: it fails, and records no movie grab.
+func TestAMovieGrabOfADownloadTrackedAsTVFails(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	_, movie := seedTestProfileAndMovie(t, w.st, filepath.Join(w.base, "movies"), "Dune", 2021, 438631, "tt1160419")
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.GrabRelease(w.ctx, domain.Movie{ID: movie.ID, Title: movie.Title, Year: int(movie.Year)}, goldenRelease(title)); err == nil {
+		t.Fatal("a movie grab of a TV job's download succeeded")
+	}
+	if rows := w.rows(`SELECT id FROM history WHERE movie_id IS NOT NULL`); len(rows) != 0 {
+		t.Fatalf("movie history = %v, want none", rows)
+	}
+	if rows := w.rows(`SELECT media_type FROM download_jobs`); len(rows) != 1 || rows[0]["media_type"] != "series" {
+		t.Fatalf("jobs = %v, want the TV job only", rows)
+	}
+}

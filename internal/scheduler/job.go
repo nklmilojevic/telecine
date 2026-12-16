@@ -563,6 +563,11 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 	if open, err := jobs.Find(ctx, q, clientID, downloadID, ""); err == nil && open.Generation == "" &&
 		slices.Contains([]domain.DownloadJobState{domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted,
 			domain.DownloadJobImporting, domain.DownloadJobImportBlocked}, domain.DownloadJobState(open.State)) {
+		if open.MediaType != string(mediaType) {
+			// The client already has this download as the other media
+			// type's: this grab added nothing it could track.
+			return sqlc.DownloadJob{}, fmt.Errorf("download %s on this client is already tracked as a %s download", downloadID, open.MediaType)
+		}
 		return open, nil
 	}
 	grabJSON, err := json.Marshal(grab)
