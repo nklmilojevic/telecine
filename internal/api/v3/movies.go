@@ -685,6 +685,11 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		if err == nil && shouldMove {
 			_, _, err = s.library.ValidateStoredMovieMove(ctx, updated.ID, existing.Path, updated.Path)
 		}
+		if err == nil && shouldMove {
+			// A refusal checked only under the movie's lock would stop the
+			// request after earlier movies had already moved.
+			err = library.RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), updated.ID, existing.Path, updated.Path)
+		}
 		if err != nil {
 			s.writeMovieMutationError(w, err, MovieResource{
 				ID:               updated.ID,
