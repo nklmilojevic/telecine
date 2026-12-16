@@ -118,7 +118,8 @@ func FormatText(files []MissingFile) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Files missing on disk (%d; no row is written, they stay missing):\n", len(files))
 	for _, f := range files {
-		fmt.Fprintf(&b, "  - %s: %s (%s)\n", f.Title, f.Path, f.Cause)
+		// Quoted: titles and paths come from the source catalog.
+		fmt.Fprintf(&b, "  - %q: %q (%q)\n", f.Title, f.Path, f.Cause)
 	}
 	return b.String()
 }
