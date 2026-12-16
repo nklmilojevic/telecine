@@ -2,19 +2,47 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORK_DIR="${QA_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/telecine-qa-XXXXXX")}"
 CONTROL_PORT="${QA_CONTROL_PORT:-19090}"
 TELECINE_BIN="${ROOT_DIR}/bin/telecine"
 SANDBOX_BIN="${ROOT_DIR}/bin/qa-sandbox"
 SANDBOX_PID=""
+
+# The work dir is deleted on exit, so it must be a directory this run
+# creates. QA_WORK_DIR may name a new path, or an empty directory, which is
+# kept; never ".", ".." or a directory that already holds files.
+WORK_DIR_CREATED=""
+if [[ -n "${QA_WORK_DIR:-}" ]]; then
+  WORK_DIR="${QA_WORK_DIR}"
+  case "/${WORK_DIR%/}" in
+    */. | */..)
+      echo "[qa] Refusing QA_WORK_DIR=${QA_WORK_DIR}: . and .. are not scratch directories" >&2
+      exit 2
+      ;;
+  esac
+  if [[ -e "${WORK_DIR}" ]]; then
+    if [[ ! -d "${WORK_DIR}" || -n "$(ls -A -- "${WORK_DIR}")" ]]; then
+      echo "[qa] Refusing QA_WORK_DIR=${QA_WORK_DIR}: it exists and is not an empty directory" >&2
+      exit 2
+    fi
+  else
+    mkdir -p -- "${WORK_DIR}"
+    WORK_DIR_CREATED=1
+  fi
+else
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/telecine-qa-XXXXXX")"
+  WORK_DIR_CREATED=1
+fi
+# Absolute, so the sandbox, doctor and the Node runner (which runs from
+# ROOT_DIR) all see the same directory however QA_WORK_DIR was given.
+WORK_DIR="$(cd -- "${WORK_DIR}" && pwd)"
 
 cleanup() {
   if [[ -n "${SANDBOX_PID}" ]] && kill -0 "${SANDBOX_PID}" 2>/dev/null; then
     kill -TERM "${SANDBOX_PID}" 2>/dev/null || true
     wait "${SANDBOX_PID}" 2>/dev/null || true
   fi
-  if [[ -z "${QA_KEEP_WORK_DIR:-}" && -d "${WORK_DIR}" ]]; then
-    rm -rf "${WORK_DIR}"
+  if [[ -z "${QA_KEEP_WORK_DIR:-}" && -n "${WORK_DIR_CREATED}" ]]; then
+    rm -rf -- "${WORK_DIR}"
   fi
 }
 trap cleanup EXIT INT TERM
@@ -27,10 +55,6 @@ fi
 echo "[qa] Building Telecine and sandbox binaries..."
 (cd "${ROOT_DIR}" && go build -o "${TELECINE_BIN}" ./cmd/telecine && go build -o "${SANDBOX_BIN}" ./qa/sandbox)
 
-mkdir -p "${WORK_DIR}"
-# Absolute, so the sandbox, doctor and the Node runner (which runs from
-# ROOT_DIR) all see the same directory however QA_WORK_DIR was given.
-WORK_DIR="$(cd -- "${WORK_DIR}" && pwd)"
 SANDBOX_STDOUT="${WORK_DIR}/sandbox.stdout"
 SANDBOX_STDERR="${WORK_DIR}/sandbox.stderr"
 
