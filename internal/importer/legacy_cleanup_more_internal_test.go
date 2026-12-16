@@ -390,7 +390,7 @@ func TestRestoringALegacySubtitleBackupDoesNotReleaseItsDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := e.startup("")
-	if len(first.Problems) != 1 || !strings.Contains(first.Problems[0].Reason, "stays in its client until") || !strings.Contains(first.Problems[0].Reason, source) {
+	if len(first.Problems) != 1 || !strings.Contains(first.Problems[0].Reason, "restores it, but the download stays in its client until") || !strings.Contains(first.Problems[0].Reason, source) {
 		t.Fatalf("problems = %+v; want restoring and releasing told apart", first.Problems)
 	}
 	// The user restores the previous subtitle as told.
