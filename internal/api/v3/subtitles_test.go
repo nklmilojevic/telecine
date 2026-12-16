@@ -621,3 +621,12 @@ func TestSubtitlePaginationEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteSubtitleErrMapsWrappedStaleMediaFileToConflict(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	(&Server{}).writeSubtitleErr(rec, fmt.Errorf("download did not finish: %w", subtitle.ErrStaleMediaFile))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale subtitle download status = %d, want %d", rec.Code, http.StatusConflict)
+	}
+}
