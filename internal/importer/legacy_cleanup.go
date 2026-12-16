@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -454,6 +456,12 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			if err != nil {
 				return nil, nil, err.Error()
 			}
+			// Replay parks the original before it publishes into the bin, so
+			// a bin it cannot write to, as on a read-only mount, would leave
+			// an open group serving cannot start past.
+			if dir := nearestExistingDir(filepath.Dir(target)); unix.Access(dir, unix.W_OK|unix.X_OK) != nil {
+				return nil, nil, fmt.Sprintf("recycle target for %q: %q cannot be written to", a.Path, dir)
+			}
 			op.RecycleTo = target
 		}
 		ops = append(ops, op)
@@ -758,6 +766,15 @@ func holdsDigest(ctx context.Context, path, digest string) string {
 		return fmt.Sprintf("%q changed since the cleanup was recorded", path)
 	}
 	return ""
+}
+
+// nearestExistingDir returns dir, or its nearest ancestor that exists.
+func nearestExistingDir(dir string) string {
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); err == nil || filepath.Dir(p) == p {
+			return p
+		}
+	}
 }
 
 // mayExist reports whether path may exist; an error inspecting it is

@@ -155,3 +155,28 @@ func TestStartupKeepsALegacyRetirementWhoseBinDirectoryIsADanglingSymlink(t *tes
 		t.Fatalf("open ops = %v, %v; want none", ops, err)
 	}
 }
+
+// A bin startup cannot write to, as on a read-only mount, keeps a legacy
+// retirement that would recycle into it.
+func TestStartupKeepsALegacyRetirementIntoABinItCannotWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any directory")
+	}
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	if err := os.Chmod(e.bin, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.bin, 0o750) })
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	r := e.startup(e.bin)
+	if len(r.Problems) != 1 || r.Problems[0].Path != key {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if e.keyGone(key) || !exists(t, old) {
+		t.Fatal("startup converted a retirement into a bin it cannot write")
+	}
+}
