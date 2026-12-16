@@ -666,7 +666,9 @@ func TestSnapshotsCoverTheJournal(t *testing.T) {
 	ctx := context.Background()
 	for name, change := range map[string]func(l *library, op int64){
 		"operation": func(l *library, op int64) { l.insert(`UPDATE file_ops SET finished_at = 'later' WHERE id = ?`, op) },
-		"placement": func(l *library, op int64) { l.insert(`UPDATE file_ops SET dst_identity = '{"size":1}' WHERE id = ?`, op) },
+		"placement": func(l *library, op int64) {
+			l.insert(`UPDATE file_ops SET dst_identity = '{"size":1}' WHERE id = ?`, op)
+		},
 		"leftover": func(l *library, _ int64) {
 			l.insert(`UPDATE file_op_leftovers SET identity = '{"size":2}' WHERE group_id = 'g1' AND path = '/b'`)
 		},
