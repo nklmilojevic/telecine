@@ -86,12 +86,6 @@ func (c *readCounter) OpenDir(root, rel string) (fsjournal.Dir, error) {
 	return &countingDir{Dir: d, c: c}, nil
 }
 
-func (c *readCounter) bytes(path string) int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.read[path]
-}
-
 type countingDir struct {
 	fsjournal.Dir
 	c *readCounter

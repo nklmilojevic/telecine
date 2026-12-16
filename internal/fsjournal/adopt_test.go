@@ -127,7 +127,10 @@ func adoptRemoveDir(t *testing.T, e *realEnv, dir string, roots ...string) fsjou
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := info.Sys().(*syscall.Stat_t)
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("no stat_t for %q", dir)
+	}
 	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(roots...))
 	if _, err := j.Adopt(ctx, fsjournal.Movie(movieID), nil, []fsjournal.LegacyOp{
 		{Kind: fsjournal.KindRemoveDir, Src: dir, SrcID: fsjournal.Identity{SysID: fmt.Sprintf("%d:%d", st.Dev, st.Ino)}},

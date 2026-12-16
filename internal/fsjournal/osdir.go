@@ -205,8 +205,8 @@ func (d *osDir) ChmodDir(name string, mode fs.FileMode) error {
 		if err := unix.Fstat(fd, &st); err != nil {
 			return d.pathErr("chmod", name, err)
 		}
-		if uint32(st.Mode)&bits != m {
-			return d.pathErr("chmod", name, fmt.Errorf("mode is %o, not the %o requested", uint32(st.Mode)&bits, m))
+		if modeBits(&st)&bits != m {
+			return d.pathErr("chmod", name, fmt.Errorf("mode is %o, not the %o requested", modeBits(&st)&bits, m))
 		}
 		return nil
 	}
@@ -232,8 +232,8 @@ func (d *osDir) ChmodDir(name string, mode fs.FileMode) error {
 	if err := unix.Fstatat(d.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return d.pathErr("chmod", name, err)
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR || uint32(st.Mode)&bits != m {
-		return d.pathErr("chmod", name, fmt.Errorf("mode is %o, not the %o requested", uint32(st.Mode)&bits, m))
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || modeBits(&st)&bits != m {
+		return d.pathErr("chmod", name, fmt.Errorf("mode is %o, not the %o requested", modeBits(&st)&bits, m))
 	}
 	return nil
 }
