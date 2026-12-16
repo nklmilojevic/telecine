@@ -560,6 +560,13 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 		if ferr != nil {
 			return ferr
 		}
+		// The staging name is recorded before the file exists, so a
+		// crash before its inode is recorded leaves a file recovery
+		// knows it named.
+		o.recycleID, o.recycleTmp = Identity{}, tmp
+		if err := j.recordRecycleIdentity(ctx, o); err != nil {
+			return err
+		}
 		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, tmp, o.srcID, true, func(sysID string) error {
 			// Recorded before any byte is written, so a retry can tell the
 			// temp file this op made from one it did not.
@@ -704,16 +711,22 @@ func (j *Journal) removeTemp(o *op, path string) error {
 }
 
 // removeRecycleTemp removes the temp file an interrupted recycle copy of
-// op o left, once its recorded identity proves the op made it. Anything
-// else at that name is not the op's own and is left as it is.
+// op o left, once its recorded identity proves the op made it. A copy
+// cut short before its inode was recorded wrote no byte yet: an empty file
+// at the staging name it recorded holds nothing to keep. Anything else at
+// that name is not the op's own and is left as it is.
 func (j *Journal) removeRecycleTemp(o *op) error {
 	tmp := o.recycleTmp
 	if tmp == "" {
 		tmp = opTempPath(o.recycle, o.id)
 	}
 	info, ok, err := exists(j.fs, tmp)
-	if err != nil || !ok || !info.Mode().IsRegular() || !o.recycleID.sameInode(j.fs, info) {
+	if err != nil || !ok || !info.Mode().IsRegular() {
 		return err
+	}
+	named := o.recycleTmp != "" && o.recycleID.isZero() && info.Size() == 0
+	if !named && !o.recycleID.sameInode(j.fs, info) {
+		return nil
 	}
 	if err := j.fs.Remove(tmp); err != nil {
 		return err

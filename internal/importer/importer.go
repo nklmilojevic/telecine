@@ -196,7 +196,9 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 		r.Problems = converted.Problems
 		return r, err
 	}
-	report, err := fsjournal.Recover(ctx, imp.store, roots)
+	// The importer's filesystem: the real one when serving, the machine a
+	// test fakes (separate devices, say) otherwise.
+	report, err := fsjournal.New(imp.store, imp.fsys(), fsjournal.WithRoots(roots...)).Recover(ctx)
 	r.Report = report
 	r.Problems = converted.Problems
 	r.Problems = append(r.Problems, report.Problems...)
