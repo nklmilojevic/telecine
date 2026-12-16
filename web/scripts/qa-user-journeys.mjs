@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
+import { findOrganizedMediaFiles } from './qa-journey-lib.mjs';
 
 const QA_CONTROL_URL = (process.env.QA_CONTROL_URL || 'http://127.0.0.1:19090').replace(/\/+$/, '');
 const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || '/tmp/telecine-qa-screenshots';
@@ -26,10 +27,6 @@ const CHROME_PATH =
 const HEADLESS = process.env.HEADLESS !== '0' && process.env.HEADLESS !== 'false';
 const QA_TELECINE_BIN = process.env.QA_TELECINE_BIN || '';
 const QA_DATA_DIR = process.env.QA_DATA_DIR || '';
-
-const VIDEO_EXT_RE = /\.(mkv|mp4|m4v|avi|ts|mov|wmv)$/i;
-const STAGING_DIR_RE =
-	/(^|\/)(downloads|download|sab|sabnzbd|qbit|qbittorrent|incomplete|complete|manual|tmp|temp)\//i;
 
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
@@ -213,18 +210,6 @@ function extractWebhookPayload(entry) {
 		}
 	}
 	return entry;
-}
-
-// Staging directories are matched only below the media root, so a work dir
-// under /tmp does not hide every organized file.
-function findOrganizedMediaFiles(allFiles, titleRegex, mediaDir) {
-	const videoMatches = allFiles.filter(
-		(p) =>
-			VIDEO_EXT_RE.test(p) &&
-			titleRegex.test(p) &&
-			!STAGING_DIR_RE.test(path.relative(mediaDir, p).replace(/\\/g, '/'))
-	);
-	return videoMatches;
 }
 
 // ---------------------------------------------------------------------------
