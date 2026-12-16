@@ -607,6 +607,10 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		}
 	}
 	for _, path := range plan.Unmatched {
+		if _, ok := proven[filepath.Clean(path)]; ok {
+			// A retry matched it, and its import is proven above.
+			continue
+		}
 		if _, err := os.Lstat(path); err == nil {
 			return fmt.Errorf("%q matched no episode and was not imported; move it out of the download to release the download", path)
 		} else if !errors.Is(err, fs.ErrNotExist) {
@@ -673,7 +677,7 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		} else {
 			return fmt.Errorf("%w: %q was planned and has no import in the library", ErrEpisodeDownloadUnproven, path)
 		}
-		if same, err = sameVideo(ctx, r.SeriesDir, path, info, dest, installed); err != nil {
+		if same, err = sameVideo(ctx, r.SeriesDir, path, info, recorded.ContentHash, dest, installed); err != nil {
 			return fmt.Errorf("verify download video %q: %w", path, err)
 		}
 		if !same {
@@ -688,7 +692,9 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 // identity carries a full digest, a file with that digest. The library copy
 // must be a regular file inside the series folder with no symlink at its
 // leaf: a link back into the download holds nothing once the download goes.
-func sameVideo(ctx context.Context, seriesDir, src string, srcInfo os.FileInfo, dest string, recorded fileIdentity) (bool, error) {
+// srcDigest is the digest src was just verified to hold as srcInfo
+// describes it, so src is not read again.
+func sameVideo(ctx context.Context, seriesDir, src string, srcInfo os.FileInfo, srcDigest, dest string, recorded fileIdentity) (bool, error) {
 	if srcInfo == nil || !srcInfo.Mode().IsRegular() {
 		return false, nil
 	}
@@ -706,9 +712,8 @@ func sameVideo(ctx context.Context, seriesDir, src string, srcInfo os.FileInfo, 
 	if !strings.HasPrefix(recorded.ContentHash, fileIdentityFullHashPrefix) {
 		return false, nil
 	}
-	sum, err := computeFileContentHash(ctx, src, srcInfo)
-	if err != nil {
-		return false, err
+	if srcDigest != recorded.ContentHash {
+		return false, nil
 	}
-	return sum == recorded.ContentHash, nil
+	return true, verifyFileSnapshot(src, srcInfo)
 }
