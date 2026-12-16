@@ -86,8 +86,9 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 			return a.s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), a.settings.mediaManagement)
 		}
 	}
-	if err := a.importSpace(ctx, p, movie, item); err != nil {
-		return job, importOutcome{err: err, title: "Import blocked"}, nil
+	if blocked := a.importSpace(ctx, p, movie, item); blocked != nil {
+		// Not an error of the poll: the job is blocked until there is room.
+		return job, importOutcome{err: blocked, title: "Import blocked"}, nil //nolint:nilerr // the outcome carries it
 	}
 	td := trackedFromJob(job, liveProgress{}, false)
 	impRes, impErr := a.imp.ImportDownload(ctx, importer.ImportRequest{
