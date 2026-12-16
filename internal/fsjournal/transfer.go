@@ -30,12 +30,13 @@ func exists(fsys pathFS, path string) (fs.FileInfo, bool, error) {
 // the parent of every directory on the path, created now or by an earlier
 // attempt whose sync failed, so the whole path survives a crash.
 func mkdirAllSynced(fsys pathFS, root, dir string) error {
-	return dirsSynced(fsys, root, dir, true)
+	return dirsSynced(fsys, root, dir, true, nil)
 }
 
 // dirsSynced syncs the path to dir as mkdirAllSynced does. Unless create is
-// set, a missing directory on it is an error rather than made.
-func dirsSynced(fsys pathFS, root, dir string, create bool) error {
+// set, a missing directory on it is an error rather than made. mode, when
+// set, gives the mode of each directory it makes; otherwise it is 0750.
+func dirsSynced(fsys pathFS, root, dir string, create bool, mode func(dir string) fs.FileMode) error {
 	var chain []string
 	for d := filepath.Clean(dir); d != root && filepath.Dir(d) != d; d = filepath.Dir(d) {
 		chain = append(chain, d)
@@ -53,7 +54,11 @@ func dirsSynced(fsys pathFS, root, dir string, create bool) error {
 			return fmt.Errorf("directory %q: %w", d, fs.ErrNotExist)
 		}
 		if !ok {
-			err := fsys.Mkdir(d, 0o750)
+			perm := fs.FileMode(0o750)
+			if mode != nil {
+				perm = mode(d)
+			}
+			err := fsys.Mkdir(d, perm)
 			if errors.Is(err, fs.ErrExist) {
 				// Something appeared there meanwhile; it must be a directory.
 				if info, err = fsys.Lstat(d); err == nil && !info.IsDir() {

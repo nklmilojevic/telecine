@@ -58,6 +58,22 @@ func (q *Queries) CountOpenFileOpsForMedia(ctx context.Context, arg CountOpenFil
 	return count, err
 }
 
+const countOpenRecycleTargets = `-- name: CountOpenRecycleTargets :one
+SELECT COUNT(*) FROM file_ops
+WHERE status IN ('intent', 'applied') AND recycle_to <> ''
+  AND lower(recycle_to) = lower(?1)
+`
+
+// Open ops of any group that will recycle a file to path, compared
+// without case: a bin on a case-insensitive filesystem has one entry for
+// names that differ only in case.
+func (q *Queries) CountOpenRecycleTargets(ctx context.Context, path string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countOpenRecycleTargets, path)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countRefusedRemovalsOfPath = `-- name: CountRefusedRemovalsOfPath :one
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted'
@@ -591,6 +607,26 @@ type SetFileOpRecycleIdentityParams struct {
 
 func (q *Queries) SetFileOpRecycleIdentity(ctx context.Context, arg SetFileOpRecycleIdentityParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setFileOpRecycleIdentity, arg.RecycleIdentity, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setFileOpRecycleTarget = `-- name: SetFileOpRecycleTarget :execrows
+UPDATE file_ops SET recycle_to = ?, recycle_identity = '{}'
+WHERE id = ? AND status = 'applied'
+`
+
+type SetFileOpRecycleTargetParams struct {
+	RecycleTo string `json:"recycle_to"`
+	ID        int64  `json:"id"`
+}
+
+// Points a committed recycle at a new free name after another file took
+// its target; the copy recorded for the old target no longer applies.
+func (q *Queries) SetFileOpRecycleTarget(ctx context.Context, arg SetFileOpRecycleTargetParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setFileOpRecycleTarget, arg.RecycleTo, arg.ID)
 	if err != nil {
 		return 0, err
 	}

@@ -405,6 +405,8 @@ type Group struct {
 	stage  stage
 	err    error
 	report Report
+	// binNames are the recycle targets the group has taken, case-folded.
+	binNames map[string]bool
 }
 
 // RecoveryError is returned by Begin when recovering the media's unfinished
@@ -650,6 +652,19 @@ func (g *Group) Intend(ctx context.Context) error {
 	err = g.j.withTx(ctx, func(q *sqlc.Queries) error {
 		for i, o := range g.ops {
 			o.seq = int64(i + 1)
+			for o.recycle != "" {
+				// Another group's open op may be about to publish there.
+				n, err := q.CountOpenRecycleTargets(ctx, o.recycle)
+				if err != nil {
+					return fmt.Errorf("check recycle target %q: %w", o.recycle, err)
+				}
+				if n == 0 {
+					break
+				}
+				if o.recycle, err = g.recycleTarget(o); err != nil {
+					return err
+				}
+			}
 			if o.kind.held() {
 				o.hold = holdPathFor(g.id, o.seq, o.src)
 			}
@@ -855,7 +870,7 @@ func (g *Group) validate(ctx context.Context) error {
 		return statIdentity(fsys, info), nil
 	}
 
-	recycled := make(map[string]bool)
+	g.binNames = make(map[string]bool)
 	for _, o := range g.ops {
 		switch {
 		case o.kind == KindMakeDir:
@@ -933,7 +948,7 @@ func (g *Group) validate(ctx context.Context) error {
 			}
 		}
 		if o.bin != "" {
-			if o.recycle, err = g.recycleTarget(o, recycled); err != nil {
+			if o.recycle, err = g.recycleTarget(o); err != nil {
 				return err
 			}
 		}
@@ -985,9 +1000,11 @@ func sameDir(fsys pathFS, a, b string) (bool, error) {
 }
 
 // recycleTarget returns the free path in the op's recycle bin that mirrors
-// the file's path below its root. A taken name, or one with the temp suffix,
-// gets a timestamp before its extension.
-func (g *Group) recycleTarget(o *op, taken map[string]bool) (string, error) {
+// the file's path below its root. A name taken on disk or by the group, or
+// one with the temp suffix, gets a timestamp before its extension. Names
+// the group takes are compared without case: on a case-insensitive bin two
+// of them would be one entry.
+func (g *Group) recycleTarget(o *op) (string, error) {
 	_, _, rel, err := locate(g.j.roots, o.src)
 	if err != nil {
 		return "", err
@@ -996,23 +1013,33 @@ func (g *Group) recycleTarget(o *op, taken map[string]bool) (string, error) {
 	if _, err := g.j.rootOf(base); err != nil {
 		return "", err
 	}
+	target, err := g.j.freeRecycleName(base, func(name string) bool { return g.binNames[strings.ToLower(name)] })
+	if err != nil {
+		return "", err
+	}
+	g.binNames[strings.ToLower(target)] = true
+	return target, nil
+}
+
+// freeRecycleName returns base, or base with a timestamp before its
+// extension, whichever is first free on disk and not taken.
+func (j *Journal) freeRecycleName(base string, taken func(string) bool) (string, error) {
 	ext := filepath.Ext(base)
-	stamp := g.j.clock().UTC().UnixNano()
+	stamp := j.clock().UTC().UnixNano()
 	for i := 0; ; i++ {
 		target := base
 		if i > 0 {
 			target = stampedPath(base, ext, stamp+int64(i-1))
 		}
 		// Recovery sweeps a name with the temp suffix as stale.
-		if taken[target] || strings.HasSuffix(target, TempFileSuffix) {
+		if taken(target) || strings.HasSuffix(target, TempFileSuffix) {
 			continue
 		}
-		_, ok, err := exists(g.j.fs, target)
+		_, ok, err := exists(j.fs, target)
 		if err != nil {
 			return "", err
 		}
 		if !ok {
-			taken[target] = true
 			return target, nil
 		}
 	}

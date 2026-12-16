@@ -67,3 +67,24 @@ func TestDeleteMovieFileNamesTheMissingReadAccessToItsFolder(t *testing.T) {
 	}
 	assertContent(t, video, "video")
 }
+
+func TestDeleteMovieKeepsAPrivateFolderPrivateInTheRecycleBin(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	if err := os.Chmod(e.src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(bin, "Arrival (2016)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("recycled folder has mode %v; want the private 0700 of the folder it came from", perm)
+	}
+	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
+}

@@ -28,6 +28,20 @@ UPDATE file_ops SET dst_identity = ? WHERE id = ? AND status = 'intent';
 -- name: SetFileOpRecycleIdentity :execrows
 UPDATE file_ops SET recycle_identity = ? WHERE id = ? AND status = 'applied';
 
+-- name: CountOpenRecycleTargets :one
+-- Open ops of any group that will recycle a file to path, compared
+-- without case: a bin on a case-insensitive filesystem has one entry for
+-- names that differ only in case.
+SELECT COUNT(*) FROM file_ops
+WHERE status IN ('intent', 'applied') AND recycle_to <> ''
+  AND lower(recycle_to) = lower(sqlc.arg(path));
+
+-- name: SetFileOpRecycleTarget :execrows
+-- Points a committed recycle at a new free name after another file took
+-- its target; the copy recorded for the old target no longer applies.
+UPDATE file_ops SET recycle_to = ?, recycle_identity = '{}'
+WHERE id = ? AND status = 'applied';
+
 -- name: MarkFileOpDone :execrows
 UPDATE file_ops SET status = 'done', finished_at = ?
 WHERE id = ? AND status = 'applied';

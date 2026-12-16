@@ -199,7 +199,7 @@ func TestDeleteMovieFileDeletesAFileUnderTheMoviesRootFolderOnceItIsUnregistered
 	assertGone(t, video)
 }
 
-func TestDeleteMovieFileReportsAFileTheRecycleBinRefusedAndKeepsIt(t *testing.T) {
+func TestDeleteMovieFileRecyclesUnderAFreshNameWhenAnotherFileTakesItsTarget(t *testing.T) {
 	var taken string
 	e := newMoveEnv(t, func(rootB string) fsjournal.FS {
 		return hookfs.CrossDevice(rootB, func(_, _, to string) error {
@@ -215,12 +215,17 @@ func TestDeleteMovieFileReportsAFileTheRecycleBinRefusedAndKeepsIt(t *testing.T)
 	taken = filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv")
 	video := e.cataloguedFile()
 
-	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err == nil {
-		t.Fatal("DeleteMovieFile reported success although the journal kept the file")
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile with a taken recycle name: %v", err)
 	}
 	e.assertForgotten()
-	assertContent(t, video, "video")
+	assertGone(t, video)
 	assertContent(t, taken, "other")
+	stamped, err := filepath.Glob(filepath.Join(bin, "Arrival (2016)", "Arrival (2016).*.mkv"))
+	if err != nil || len(stamped) != 1 {
+		t.Fatalf("recycled copies under a fresh name = %v, %v; want one", stamped, err)
+	}
+	assertContent(t, stamped[0], "video")
 }
 
 func TestDeleteMovieFileRefusesAFileInTheRecycleBinOutsideTheMovieRoots(t *testing.T) {

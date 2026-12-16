@@ -54,7 +54,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 	}
 	// Every parent the group makes has a make_dir op before this one; a
 	// parent missing now was removed by someone else and is not recreated.
-	if err := dirsSynced(fsys, root, filepath.Dir(o.dst), false); err != nil {
+	if err := dirsSynced(fsys, root, filepath.Dir(o.dst), false, nil); err != nil {
 		return Identity{}, err
 	}
 	dstInfo, atDst, err := exists(fsys, o.dst)
@@ -552,9 +552,87 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if err := mkdirAllSynced(fsys, root, filepath.Dir(o.recycle)); err != nil {
+	if err := dirsSynced(fsys, root, filepath.Dir(o.recycle), true, j.mirroredMode(o, root)); err != nil {
 		return err
 	}
+	for tries := 0; ; tries++ {
+		err = j.publishRecycled(ctx, o, held)
+		if !errors.Is(err, errRecycleTargetTaken) || tries == maxRecycleTargets {
+			break
+		}
+		// Another file took the name after it was chosen: the file goes
+		// to a fresh one rather than back into the library.
+		if err = j.retargetRecycle(ctx, o); err != nil {
+			return err
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return j.finishRecycled(o, held)
+}
+
+// mirroredMode returns the mode of a directory made in the bin at
+// binRoot for the recycle op o: that of the folder it mirrors below the
+// source's root, so a folder only the service could enter stays private
+// there, or 0700 when that folder is gone. The service keeps full access.
+func (j *Journal) mirroredMode(o *op, binRoot string) func(string) fs.FileMode {
+	return func(dir string) fs.FileMode {
+		srcRoot, err := j.rootOf(o.src)
+		if err != nil {
+			return 0o700
+		}
+		rel, err := filepath.Rel(binRoot, dir)
+		if err != nil || !filepath.IsLocal(rel) {
+			return 0o700
+		}
+		info, err := j.fs.Lstat(filepath.Join(srcRoot, rel))
+		if err != nil || !info.IsDir() {
+			return 0o700
+		}
+		return info.Mode().Perm() | 0o700
+	}
+}
+
+// errRecycleTargetTaken means a file the op did not put there occupies its
+// recycle target.
+var errRecycleTargetTaken = errors.New("recycle bin entry is taken by another file")
+
+// maxRecycleTargets bounds the fresh names a recycle tries after its
+// target was taken.
+const maxRecycleTargets = 100
+
+// retargetRecycle durably points the committed recycle op o at a free name
+// next to its taken target.
+func (j *Journal) retargetRecycle(ctx context.Context, o *op) error {
+	target, err := j.freeRecycleName(o.recycle, func(name string) bool {
+		if name == o.recycle {
+			return true
+		}
+		n, err := j.st.ReadQueries().CountOpenRecycleTargets(ctx, name)
+		return err != nil || n != 0
+	})
+	if err != nil {
+		return err
+	}
+	if err := j.withTx(ctx, func(q *sqlc.Queries) error {
+		n, err := q.SetFileOpRecycleTarget(ctx, sqlc.SetFileOpRecycleTargetParams{RecycleTo: target, ID: o.id})
+		if err == nil && n != 1 {
+			err = fmt.Errorf("recycle to %q: %s op %d is not committed", target, o.kind, o.seq)
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	o.recycle, o.recycleID, o.recycleTmp = target, Identity{}, ""
+	return nil
+}
+
+// publishRecycled puts the held file of o at its recycle target: renamed,
+// or copied across filesystems. A target that already holds the op's own
+// earlier result is accepted.
+func (j *Journal) publishRecycled(ctx context.Context, o *op, held fs.FileInfo) error {
+	fsys := j.fs
 	// An earlier attempt may have published the file already; a rename onto
 	// it can still fail with EXDEV first, so look before staging a new copy.
 	_, published, err := exists(fsys, o.recycle)
@@ -607,9 +685,13 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if errors.Is(err, fs.ErrExist) || errors.Is(err, ErrDestinationExists) {
 		err = j.recycledBefore(ctx, o, held)
 	}
-	if err != nil {
-		return err
-	}
+	return err
+}
+
+// finishRecycled makes the recycled file of o durable in the bin and
+// removes what is left in its hold.
+func (j *Journal) finishRecycled(o *op, held fs.FileInfo) error {
+	fsys := j.fs
 	// A rename moves the name, not the data: the bytes of a file renamed
 	// into the bin must be durable before the op can finish. A copy synced
 	// its own.
@@ -709,7 +791,7 @@ func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) e
 			return nil
 		}
 	}
-	return refuse("recycle bin entry %q is taken by another file", o.recycle)
+	return &refusal{err: fmt.Errorf("%w: %q", errRecycleTargetTaken, o.recycle)}
 }
 
 // removeTemp removes the temp file op o staged for path, if any.
