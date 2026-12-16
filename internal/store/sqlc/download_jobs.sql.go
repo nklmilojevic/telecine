@@ -13,7 +13,7 @@ import (
 const countKeptUnknownGenerationDownloads = `-- name: CountKeptUnknownGenerationDownloads :one
 SELECT COUNT(*) FROM download_jobs j
 JOIN download_clients c ON c.id = j.client_id
-WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1
+WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1 AND c.enabled <> 0
 `
 
 // Imported downloads Telecine never removes because their client gave no
@@ -340,9 +340,12 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 const listLiveDownloadJobs = `-- name: ListLiveDownloadJobs :many
 SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
-ORDER BY added_at, id
+ORDER BY rtrim(added_at, 'Z'), id
 `
 
+// Oldest first. added_at is RFC 3339 UTC with as many fractional digits
+// as it needs, so a whole second sorts before its fractions only without
+// the trailing Z.
 func (q *Queries) ListLiveDownloadJobs(ctx context.Context) ([]DownloadJob, error) {
 	rows, err := q.db.QueryContext(ctx, listLiveDownloadJobs)
 	if err != nil {

@@ -275,6 +275,9 @@ func TestMigration015ConvertsTheMovieStoresToJobsOfUnknownGeneration(t *testing.
 		}
 		got = append(got, fmt.Sprintf("%d %s %q gen=%q movie=%d %s removal=%q", client, id, clientSpelling, gen, movie, state, removal))
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	want := []string{
 		`1 ABC "abc" gen="" movie=10 imported removal=""`,
 		`1 PEND "Pend" gen="" movie=11 import_blocked removal=""`,
@@ -295,6 +298,9 @@ func TestMigration015ConvertsTheMovieStoresToJobsOfUnknownGeneration(t *testing.
 			t.Fatal(err)
 		}
 		left = append(left, k)
+	}
+	if err := keys.Err(); err != nil {
+		t.Fatal(err)
 	}
 	if want := []string{"movie:download_import_complete:1:BAD", "movie:download_import_complete:1:EMPTY"}; !slices.Equal(left, want) {
 		t.Fatalf("movie markers left %v, want only the unreadable %v", left, want)

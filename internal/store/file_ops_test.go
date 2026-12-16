@@ -149,6 +149,8 @@ func opKeys(rows []sqlc.FileOp) string {
 // and fails it, so a test can explain the SQL the application executes.
 type capturedQuery struct {
 	sqlc.DBTX
+	// empty answers a single-row query with no row.
+	empty *sql.DB
 	query string
 	args  []any
 }
@@ -160,16 +162,21 @@ func (c *capturedQuery) QueryContext(_ context.Context, query string, args ...an
 	return nil, errCaptured
 }
 
+func (c *capturedQuery) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	c.query, c.args = query, args
+	return c.empty.QueryRowContext(ctx, `SELECT NULL WHERE 0`)
+}
+
 // explainExecuted runs call against a capturing DBTX and returns the query
 // plan of the SQL and arguments it ran, failing on any table scan or
 // temporary b-tree.
 func explainExecuted(t *testing.T, what string, call func(q *sqlc.Queries) error) {
 	t.Helper()
-	var c capturedQuery
-	if err := call(sqlc.New(&c)); !errors.Is(err, errCaptured) {
+	s, _ := openTestStore(t)
+	c := capturedQuery{empty: s.ReaderDB()}
+	if err := call(sqlc.New(&c)); c.query == "" || err != nil && !errors.Is(err, errCaptured) && !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("%s did not run its query: %v", what, err)
 	}
-	s, _ := openTestStore(t)
 	rows, err := s.WriterDB().QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+c.query, c.args...)
 	if err != nil {
 		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
@@ -188,7 +195,8 @@ func explainExecuted(t *testing.T, what string, call func(q *sqlc.Queries) error
 		t.Fatal(err)
 	}
 	for _, line := range plan {
-		if strings.HasPrefix(line, "SCAN") || strings.Contains(line, "TEMP B-TREE") {
+		// A SELECT of EXISTS terms reads one constant row, not a table.
+		if line != "SCAN CONSTANT ROW" && strings.HasPrefix(line, "SCAN") || strings.Contains(line, "TEMP B-TREE") {
 			t.Fatalf("%s scans a table:\n%s", what, strings.Join(plan, "\n"))
 		}
 	}
@@ -208,6 +216,15 @@ func TestRefusedSourceRemovalLookupSeeksAnIndex(t *testing.T) {
 func TestKeptFolderLookupSeeksAnIndex(t *testing.T) {
 	explainExecuted(t, "kept folder lookup", func(q *sqlc.Queries) error {
 		_, err := q.ListKeptByLegacyRecovery(context.Background(), "movie")
+		return err
+	})
+}
+
+// Failed cleanup and resume ask whether an import ever read a download,
+// across every state and generation of its jobs; that must seek too.
+func TestImportEvidenceLookupSeeksAnIndex(t *testing.T) {
+	explainExecuted(t, "download import evidence lookup", func(q *sqlc.Queries) error {
+		_, err := q.DownloadHasFileOps(context.Background(), sqlc.DownloadHasFileOpsParams{ClientID: 1, DownloadID: "ABC"})
 		return err
 	})
 }

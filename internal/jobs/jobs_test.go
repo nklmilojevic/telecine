@@ -401,3 +401,35 @@ func TestAFailedUnboundJobIsNotTheItemOnceItHasAGeneration(t *testing.T) {
 		t.Fatalf("a known generation beside a legacy import: %+v, %v; want the legacy import", j, err)
 	}
 }
+
+// Live jobs come oldest first by the time they were added, whatever the
+// fractional digits of that time.
+func TestLiveJobsAreOldestFirstAcrossFractionalSeconds(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	later := grab("LATER")
+	later.AddedAt = now.Add(100 * time.Millisecond)
+	first := create(t, st, later)
+	earlier := grab("EARLIER")
+	earlier.AddedAt = now
+	second := create(t, st, earlier)
+	live, err := Live(ctx, st.ReadQueries())
+	if err != nil || len(live) != 2 || live[0].ID != second.ID || live[1].ID != first.ID {
+		t.Fatalf("live jobs %+v, %v; want %q added at the whole second first", live, err, "EARLIER")
+	}
+}
+
+// A disabled client's downloads are not counted as kept: it is not
+// polled, so nothing it lists could clear them.
+func TestCountKeptUnknownGenerationLeavesOutDisabledClients(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO download_clients (id, kind, name, remove_completed_downloads, enabled)
+		VALUES (1, 'qbittorrent', 'qbit', 1, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	insertLegacy(t, st, "A")
+	if n, err := CountKeptUnknownGeneration(ctx, st.ReadQueries()); err != nil || n != 0 {
+		t.Fatalf("kept = %d, %v; want 0 for a disabled client", n, err)
+	}
+}

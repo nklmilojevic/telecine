@@ -29,9 +29,12 @@ ORDER BY id DESC
 LIMIT 1;
 
 -- name: ListLiveDownloadJobs :many
+-- Oldest first. added_at is RFC 3339 UTC with as many fractional digits
+-- as it needs, so a whole second sorts before its fractions only without
+-- the trailing Z.
 SELECT * FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
-ORDER BY added_at, id;
+ORDER BY rtrim(added_at, 'Z'), id;
 
 -- name: TransitionDownloadJob :execrows
 -- The only statement that changes a job's state. It writes what
@@ -76,7 +79,7 @@ WHERE id = ?;
 -- generation, on clients that otherwise remove completed downloads.
 SELECT COUNT(*) FROM download_jobs j
 JOIN download_clients c ON c.id = j.client_id
-WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1;
+WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1 AND c.enabled <> 0;
 
 -- name: SetDownloadJobPlan :execrows
 -- The import plan a job froze: sources, targets and their inventory.
