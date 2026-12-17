@@ -854,14 +854,21 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 			return nil, domain.MovieFile{}, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
 		}
 	}
-	// A move made before the journal, whose source removal startup adopted
-	// and finished, recorded nothing it left, so it proves the download
-	// only once nothing at all is left in it.
-	if primary != "" || len(left) > 0 {
+	// A source removal that placed nothing, as a move made before the
+	// journal whose removal startup adopted, or a move that adopted a hard
+	// link staged by hand, proves the download only once what is left in
+	// it is what the group recorded leaving; an adopted legacy removal
+	// recorded nothing, so nothing at all may be left.
+	if primary != "" {
 		return nil, domain.MovieFile{}, nil
 	}
 	for _, p := range slices.Backward(legacy) {
 		if p.Src != source && !isWithinDir(source, p.Src) {
+			continue
+		}
+		if ok, err := leftByGroup(ctx, p, left); err != nil {
+			return nil, domain.MovieFile{}, err
+		} else if !ok {
 			continue
 		}
 		if _, err := os.Lstat(p.Src); !errors.Is(err, fs.ErrNotExist) {
@@ -881,10 +888,11 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 	return nil, domain.MovieFile{}, nil
 }
 
-// legacyMovedSources lists the source removals of the movie that startup
-// adopted from cleanup recorded before the journal and that finished: done
-// remove_source ops of committed groups that placed nothing. Each names the
-// download file and the catalogued keeper it was verified against.
+// legacyMovedSources lists the finished source removals of committed
+// groups that placed nothing: those startup adopted from cleanup recorded
+// before the journal, and moves that adopted a hard link staged by hand.
+// Each names the download file, the catalogued keeper it was verified
+// against, and the files its group recorded leaving.
 func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]fsjournal.ImportedSource, error) {
 	rows, err := q.ListCommittedFileOpsForMedia(ctx, sqlc.ListCommittedFileOpsForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: movieID})
 	if err != nil {
@@ -895,6 +903,27 @@ func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]
 		if fsjournal.Kind(row.Kind) == fsjournal.KindPlace {
 			placing[row.GroupID] = true
 		}
+	}
+	// The files each group recorded leaving, loaded once per group.
+	left := make(map[string][]fsjournal.LeftFile)
+	leftOf := func(group string) ([]fsjournal.LeftFile, error) {
+		if files, ok := left[group]; ok {
+			return files, nil
+		}
+		rows, err := q.ListFileOpLeftovers(ctx, group)
+		if err != nil {
+			return nil, fmt.Errorf("list files group %s left: %w", group, err)
+		}
+		files := []fsjournal.LeftFile{}
+		for _, l := range rows {
+			var id fsjournal.Identity
+			if err := json.Unmarshal([]byte(l.Identity), &id); err != nil {
+				return nil, fmt.Errorf("file %q group %s left: %w", l.Path, group, err)
+			}
+			files = append(files, fsjournal.LeftFile{Path: filepath.Clean(l.Path), ID: id})
+		}
+		left[group] = files
+		return files, nil
 	}
 	var out []fsjournal.ImportedSource
 	for _, row := range rows {
@@ -908,7 +937,11 @@ func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]
 		if err := json.Unmarshal([]byte(row.DstIdentity), &dstID); err != nil {
 			return nil, fmt.Errorf("op %d keeper identity: %w", row.ID, err)
 		}
-		out = append(out, fsjournal.ImportedSource{Src: filepath.Clean(row.Src), Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: true})
+		files, err := leftOf(row.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, fsjournal.ImportedSource{Src: filepath.Clean(row.Src), Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: true, Left: slices.Clone(files)})
 	}
 	return out, nil
 }
