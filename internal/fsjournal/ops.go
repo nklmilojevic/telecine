@@ -501,10 +501,14 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 			}
 			return j.cleanHold(o)
 		}
-		if o.recycle != "" && !o.srcID.sameInode(fsys, srcInfo) {
+		if o.recycle != "" && !o.srcID.statMatches(fsys, srcInfo) {
 			// The file may have reached the bin before its hold was cleaned
 			// up, and its path been taken since; what is there now is not
-			// the op's to move.
+			// the op's to move. The inode number alone does not tell: a
+			// copy across filesystems unlinks the held file, and a new file
+			// at the path can be given the freed number. A crash can undo
+			// the move into the hold after the copy was published, so a
+			// file that still matches by stat is the op's own.
 			if err := j.reachedBin(ctx, o); err == nil {
 				return j.cleanHold(o)
 			} else if !isRefusal(err) {
