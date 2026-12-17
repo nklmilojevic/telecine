@@ -25,7 +25,7 @@ import (
 // Verify sees it as completed.
 func TestResumeFinishesWhatTheCrashStoppedAndChecksItsRemovals(t *testing.T) {
 	r := movieRelease("ITEM", "Arrival.2016.1080p.WEB-DL.x264-GRP", -time.Hour)
-	var verifiedAt []*Step
+	var verifiedAt, worldCrashedAt []*Step
 	sc := Scenario{
 		Name:   "harness/resume",
 		Resume: true,
@@ -33,8 +33,9 @@ func TestResumeFinishesWhatTheCrashStoppedAndChecksItsRemovals(t *testing.T) {
 		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
 			return w.Client.RemoveItem(ctx, r.id, true)
 		},
-		Verify: func(_ context.Context, _ *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
+		Verify: func(_ context.Context, w *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
 			verifiedAt = append(verifiedAt, crashedAt)
+			worldCrashedAt = append(worldCrashedAt, w.CrashedAt)
 			return nil, nil
 		},
 	}
@@ -54,6 +55,13 @@ func TestResumeFinishesWhatTheCrashStoppedAndChecksItsRemovals(t *testing.T) {
 	}
 	if len(verifiedAt) != 1 || verifiedAt[0] != nil {
 		t.Errorf("Verify saw %v, want one completed run", verifiedAt)
+	}
+	// The world says the same: the resumed run completed.
+	if len(worldCrashedAt) != 1 || worldCrashedAt[0] != nil {
+		t.Errorf("Verify's world crashed at %v, want one completed run", worldCrashedAt)
+	}
+	if out.Step == nil {
+		t.Error("the outcome lost the step the first run crashed at")
 	}
 }
 

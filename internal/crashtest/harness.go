@@ -300,7 +300,9 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 		}
 		out.ResumeRemovals = resumed.removals
 		vs = append(vs, resumed.violations...)
+		// Verify sees a completed run, in its argument and its world.
 		verifyAt = nil
+		after.CrashedAt = nil
 	}
 	problems := early
 	if sc.Verify != nil {
