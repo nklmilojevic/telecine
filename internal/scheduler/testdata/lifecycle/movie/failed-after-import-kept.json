@@ -4,13 +4,25 @@
     "catalog": [],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP"
       ],
       "marked": null,
       "removed": null
     },
     "events": [
-      "queue/updated"
+      {
+        "event": "queue/updated",
+        "resource": [
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 2001498887,
+            "state": "queued",
+            "status": "ok",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
@@ -104,6 +116,7 @@
     ],
     "queue": [
       {
+        "queueId": 2001498887,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -148,7 +161,7 @@
     ],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP"
       ],
       "marked": [
         "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
@@ -156,8 +169,27 @@
       "removed": null
     },
     "events": [
-      "movieFile/created",
-      "queue/sync"
+      {
+        "event": "movieFile/created",
+        "resource": {
+          "id": 1,
+          "movieId": 1,
+          "relativePath": "Dune.2021.1080p.WEB-DL.x264-GRP.mkv"
+        }
+      },
+      {
+        "event": "queue/sync",
+        "resource": [
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 2001498887,
+            "state": "imported",
+            "status": "ok",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": [
       "downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
@@ -281,6 +313,7 @@
     ],
     "queue": [
       {
+        "queueId": 2001498887,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -324,7 +357,30 @@
     "step": "poll"
   },
   {
-    "blocklist": [],
+    "blocklist": [
+      {
+        "indexer": "",
+        "message": "tracker error",
+        "movie_id": 1,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP",
+        "torrent_infohash": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
+      }
+    ],
     "catalog": [
       {
         "kind": "movie",
@@ -334,7 +390,7 @@
     ],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP"
       ],
       "marked": [
         "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A"
@@ -342,7 +398,27 @@
       "removed": null
     },
     "events": [
-      "queue/sync"
+      {
+        "event": "queue/sync",
+        "resource": [
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 226642874,
+            "state": "failed",
+            "status": "error",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          },
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 2001498887,
+            "state": "imported",
+            "status": "ok",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": [
       "downloads/Dune.2021.1080p.WEB-DL.x264-GRP/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
@@ -388,6 +464,34 @@
         "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "episode_id": null,
         "event_type": "imported",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 3,
+            "name": "WEBDL-1080p",
+            "source": "webdl",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "indexer": "",
+          "message": "tracker error"
+        },
+        "download_id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "episode_id": null,
+        "event_type": "failed",
         "movie_id": 1,
         "quality_json": {
           "quality": {
@@ -501,6 +605,7 @@
     "notifications": null,
     "queue": [
       {
+        "queueId": 226642874,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -538,6 +643,7 @@
         "updatedAt": "2026-12-15T12:03:00Z"
       },
       {
+        "queueId": 2001498887,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -573,10 +679,12 @@
       "polled": 1,
       "imported": 0,
       "blocked": 0,
-      "failed": 0,
+      "failed": 1,
       "retried": 0
     },
-    "searches": null,
+    "searches": [
+      "t=movie cat=2000 imdbid=1160419 tmdbid=438631"
+    ],
     "seriesBlocklist": [],
     "step": "poll"
   }

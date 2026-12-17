@@ -29,14 +29,14 @@ import (
 
 // trackedFromJob is the queue entry of a job, with the client's live
 // progress when this process has seen it.
-func trackedFromJob(job sqlc.DownloadJob, p liveProgress, live bool) domain.TrackedDownload {
-	d := jobs.DetailsOf(job)
+func trackedFromJob(job queueJob, p liveProgress, live bool) domain.TrackedDownload {
+	d := jobs.DetailsOf(job.DownloadJob)
 	state, _ := domain.DownloadJobState(job.State).Wire()
 	td := domain.TrackedDownload{
-		ID: d.ClientDownloadID, DownloadClientID: job.ClientID, Title: d.Title, Protocol: d.Protocol,
+		QueueID: job.queueID, ID: d.ClientDownloadID, DownloadClientID: job.ClientID, Title: d.Title, Protocol: d.Protocol,
 		Indexer: d.Indexer, OutputPath: d.OutputPath, Size: d.Size, State: state,
 		Status: domain.TrackedDownloadStatusOk, StatusMessages: append([]domain.TrackedDownloadStatusMessage{}, d.Messages...),
-		Quality: jobQuality(job), AddedAt: jobTime(job.AddedAt), UpdatedAt: jobTime(job.UpdatedAt),
+		Quality: jobQuality(job.DownloadJob), AddedAt: jobTime(job.AddedAt), UpdatedAt: jobTime(job.UpdatedAt),
 	}
 	if d.MovieID > 0 {
 		id := d.MovieID
@@ -47,6 +47,11 @@ func trackedFromJob(job sqlc.DownloadJob, p liveProgress, live bool) domain.Trac
 		td.SizeLeft = td.Size
 	}
 	if live {
+		if p.queued && td.State == domain.TrackedDownloadStateDownloading {
+			// The client has not started it: the job is bound to its item
+			// all the same.
+			td.State = domain.TrackedDownloadStateQueued
+		}
 		td.ClientStatus, td.ClientStatusDetail = p.clientStatus, p.clientStatusDetail
 		if td.State == domain.TrackedDownloadStateDownloading || td.State == domain.TrackedDownloadStateQueued {
 			td.SizeLeft, td.TimeLeft = p.sizeLeft, p.timeLeft
@@ -67,59 +72,126 @@ func trackedFromJob(job sqlc.DownloadJob, p liveProgress, live bool) domain.Trac
 	return td
 }
 
+// queueJob is a live job and the ID of its queue entry.
+type queueJob struct {
+	sqlc.DownloadJob
+	queueID int64
+}
+
 // liveJobs are the live jobs of mediaType of configured clients, oldest
-// first, as the queue shows them.
-func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) []sqlc.DownloadJob {
+// first, as the queue shows them. An error is a failed read, never an
+// empty queue.
+func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) ([]queueJob, error) {
 	all, err := jobs.Live(ctx, s.store.ReadQueries())
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list download jobs: %w", err)
 	}
 	clients, err := s.store.ReadQueries().ListDownloadClients(ctx)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list download clients: %w", err)
 	}
 	known := make(map[int64]bool, len(clients))
 	for _, c := range clients {
 		known[c.ID] = true
 	}
-	out := make([]sqlc.DownloadJob, 0, len(all))
+	ids := queueIDs(all)
+	out := make([]queueJob, 0, len(all))
 	for _, job := range all {
 		if job.MediaType == string(mediaType) && known[job.ClientID] {
-			out = append(out, job)
+			out = append(out, queueJob{DownloadJob: job, queueID: ids[job.ID]})
 		}
 	}
-	slices.SortFunc(out, func(a, b sqlc.DownloadJob) int {
+	slices.SortFunc(out, func(a, b queueJob) int {
 		if c := jobTime(a.AddedAt).Compare(jobTime(b.AddedAt)); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(a.ClientID, b.ClientID); c != 0 {
 			return c
 		}
-		return cmp.Compare(jobs.DetailsOf(a).ClientDownloadID, jobs.DetailsOf(b).ClientDownloadID)
+		return cmp.Compare(clientDownloadID(a.DownloadJob), clientDownloadID(b.DownloadJob))
 	})
+	return out, nil
+}
+
+// clientDownloadID is the download ID as the client spells it, as
+// jobs.DetailsOf reads it.
+func clientDownloadID(job sqlc.DownloadJob) string {
+	if job.ClientDownloadID != "" {
+		return job.ClientDownloadID
+	}
+	return job.DownloadID
+}
+
+// queueIDs gives each live job the ID of its queue entry. A download's
+// client and ID name it (QueueItemID). While a client's item has a job
+// beside an earlier one under the same ID (the client reused the ID and the
+// earlier job has not yet been missed for long enough to end), the earlier
+// job keeps that ID and each later one has its own, so an action taken on a
+// queue row reaches that row's job.
+func queueIDs(live []sqlc.DownloadJob) map[int64]int64 {
+	first := make(map[string]int64, len(live))
+	for _, job := range live {
+		key := trackedKey(job.ClientID, job.DownloadID)
+		if id, ok := first[key]; !ok || job.ID < id {
+			first[key] = job.ID
+		}
+	}
+	out := make(map[int64]int64, len(live))
+	for _, job := range live {
+		if first[trackedKey(job.ClientID, job.DownloadID)] == job.ID {
+			out[job.ID] = QueueItemID(job.ClientID, job.DownloadID)
+		} else {
+			out[job.ID] = QueueItemID(job.ClientID, fmt.Sprintf("%s#%d", job.DownloadID, job.ID))
+		}
+	}
 	return out
+}
+
+// queueJobOf is a job with the ID of its queue entry; 0 when it is not live.
+func (s *Service) queueJobOf(ctx context.Context, job sqlc.DownloadJob) queueJob {
+	live, err := s.liveJobs(ctx, domain.MediaType(job.MediaType))
+	if err == nil {
+		for _, q := range live {
+			if q.ID == job.ID {
+				return q
+			}
+		}
+	}
+	return queueJob{DownloadJob: job}
 }
 
 // movieQueue is the movie queue: every live movie job of a configured
 // client, oldest first.
-func (s *Service) movieQueue(ctx context.Context) []domain.TrackedDownload {
-	live := s.liveJobs(ctx, domain.MediaTypeMovie)
+func (s *Service) movieQueue(ctx context.Context) ([]domain.TrackedDownload, error) {
+	live, err := s.liveJobs(ctx, domain.MediaTypeMovie)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]domain.TrackedDownload, 0, len(live))
 	for _, job := range live {
 		p, seen := s.progress.get(job.ID)
 		out = append(out, trackedFromJob(job, p, seen))
 	}
-	return out
+	return out, nil
 }
 
-// jobForQueueID finds the live job of mediaType behind a queue id.
-func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType, queueID int64) (sqlc.DownloadJob, bool) {
-	for _, job := range s.liveJobs(ctx, mediaType) {
-		if QueueItemID(job.ClientID, job.DownloadID) == queueID {
-			return job, true
+// jobForQueueID finds the live job of mediaType behind a queue id. An id
+// two jobs share names neither.
+func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType, queueID int64) (queueJob, bool, error) {
+	live, err := s.liveJobs(ctx, mediaType)
+	if err != nil {
+		return queueJob{}, false, err
+	}
+	var found []queueJob
+	for _, job := range live {
+		if job.queueID == queueID {
+			found = append(found, job)
 		}
 	}
-	return sqlc.DownloadJob{}, false
+	if len(found) != 1 {
+		return queueJob{}, false, nil
+	}
+	return found[0], true, nil
 }
 
 // hasLiveWork reports whether a download is still on its way:
@@ -149,15 +221,37 @@ const manualBlocklistMessage = "Manually blocklisted from queue"
 // was, and a blocklisted release is searched for again unless that is
 // skipped.
 func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID int64, removeFromClient, blocklist, skipRedownload bool,
-	deleted func(job sqlc.DownloadJob, p liveProgress, live bool)) error {
-	job, ok := s.jobForQueueID(ctx, a.mediaType(), queueID)
+	deleted func(job queueJob, p liveProgress, live bool)) error {
+	// The poll is held off from the lookup to the job's last write, so it
+	// cannot act on the job between the user's authorisation and its
+	// removal. The replacement search runs after.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.pollGate <- struct{}{}:
+	}
+	gated := true
+	release := func() {
+		if gated {
+			gated = false
+			<-s.pollGate
+		}
+	}
+	defer release()
+	qjob, ok, err := s.jobForQueueID(ctx, a.mediaType(), queueID)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrTrackedDownloadNotFound, queueID)
 	}
+	job := qjob.DownloadJob
 	p, live := s.progress.get(job.ID)
 	now := s.nowFn().UTC()
 	if _, known := jobMedia(job); blocklist && known {
-		if err := a.recordFailure(ctx, domain.DownloadClientConfig{ID: job.ClientID}, job, jobs.DetailsOf(job).ClientDownloadID, "", manualBlocklistMessage, now); err != nil {
+		if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+			return a.recordFailure(ctx, q, job, manualBlocklistMessage, nil, now)
+		}); err != nil {
 			if a.mediaType() == domain.MediaTypeSeries {
 				return fmt.Errorf("record series blocklist item: %w", err)
 			}
@@ -172,23 +266,42 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 		return err
 	}
 	s.progress.drop(job.ID)
-	deleted(job, p, live)
+	release()
+	deleted(qjob, p, live)
 	if !skipRedownload && blocklist {
 		a.redownload(ctx, job)
 	}
 	return nil
 }
 
+// publishMovieQueue publishes the movie queue; a queue that cannot be
+// read is not published.
+func (s *Service) publishMovieQueue(ctx context.Context, action EventAction) {
+	if queue, err := s.movieQueue(ctx); err == nil {
+		s.publishEvent(EventQueue, action, queue)
+	}
+}
+
+// publishTVQueue publishes the TV queue; a queue that cannot be read is
+// not published.
+func (s *Service) publishTVQueue(ctx context.Context, action EventAction) {
+	if queue, err := s.tvQueue(ctx); err == nil {
+		s.publishEvent(EventQueueUpdated, action, queue)
+	}
+}
+
 // TrackedDownloads returns the movie queue for /api/v3/queue: the live movie
 // download jobs, with the progress their clients last reported.
+// A failed read shows an empty queue.
 func (s *Service) TrackedDownloads() []domain.TrackedDownload {
-	return s.movieQueue(s.bgCtx)
+	queue, _ := s.movieQueue(s.bgCtx)
+	return queue
 }
 
 // TrackedDownloadByQueueID looks up a tracked download by its deterministic queue ID.
 func (s *Service) TrackedDownloadByQueueID(queueID int64) (domain.TrackedDownload, bool) {
-	job, ok := s.jobForQueueID(s.bgCtx, domain.MediaTypeMovie, queueID)
-	if !ok {
+	job, ok, err := s.jobForQueueID(s.bgCtx, domain.MediaTypeMovie, queueID)
+	if err != nil || !ok {
 		return domain.TrackedDownload{}, false
 	}
 	p, live := s.progress.get(job.ID)
@@ -200,7 +313,7 @@ func (s *Service) TrackedDownloadByQueueID(queueID int64) (domain.TrackedDownloa
 // removal from the client the job is ignored: it leaves the queue and stays in the client.
 func (s *Service) RemoveTrackedDownload(ctx context.Context, queueID int64, removeFromClient, blocklist, skipRedownload bool) error {
 	return s.removeQueueItem(ctx, &movieAdapter{s: s}, queueID, removeFromClient, blocklist, skipRedownload,
-		func(job sqlc.DownloadJob, p liveProgress, live bool) {
+		func(job queueJob, p liveProgress, live bool) {
 			s.publishEvent(EventQueue, EventActionDeleted, trackedFromJob(job, p, live))
 		})
 }
@@ -211,6 +324,8 @@ type liveProgress struct {
 	timeLeft           *time.Duration
 	clientStatus       string
 	clientStatusDetail string
+	// queued: the client lists the item queued, not yet downloading.
+	queued bool
 	// warnings are the client's own, such as a stalled torrent.
 	warnings []domain.TrackedDownloadStatusMessage
 }
@@ -258,7 +373,7 @@ func (o *progressOverlay) drop(jobID int64) {
 }
 
 func progressOf(item download.DownloadItem, size int64) liveProgress {
-	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus)}
+	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus), queued: item.Status == download.ItemStatusQueued}
 	if p.clientStatus == "" {
 		p.clientStatus = string(item.Status)
 	}
@@ -294,7 +409,6 @@ func progressOf(item download.DownloadItem, size int64) liveProgress {
 // TrackedTVDownload represents a tracked TV series/episode download in the active queue.
 type TrackedTVDownload struct {
 	domain.TrackedDownload
-	QueueID      int64            `json:"queueId"`
 	MediaType    domain.MediaType `json:"mediaType"`
 	SeriesID     int64            `json:"seriesId"`
 	EpisodeIDs   []int64          `json:"episodeIds,omitempty"`
@@ -369,11 +483,10 @@ func queuedMovieReleases(queue []domain.TrackedDownload, movies map[int64]domain
 }
 
 // tvQueueEntry is a TV job as the TV queue shows it.
-func tvQueueEntry(job sqlc.DownloadJob, p liveProgress, live bool) TrackedTVDownload {
-	d := jobs.DetailsOf(job)
+func tvQueueEntry(job queueJob, p liveProgress, live bool) TrackedTVDownload {
+	d := jobs.DetailsOf(job.DownloadJob)
 	return TrackedTVDownload{
 		TrackedDownload: trackedFromJob(job, p, live),
-		QueueID:         QueueItemID(job.ClientID, job.DownloadID),
 		MediaType:       domain.MediaTypeSeries,
 		SeriesID:        d.SeriesID,
 		EpisodeIDs:      d.EpisodeIDs,
@@ -383,14 +496,17 @@ func tvQueueEntry(job sqlc.DownloadJob, p liveProgress, live bool) TrackedTVDown
 
 // tvQueue is the TV queue: every live series job of a configured client,
 // oldest first.
-func (s *Service) tvQueue(ctx context.Context) []TrackedTVDownload {
-	live := s.liveJobs(ctx, domain.MediaTypeSeries)
+func (s *Service) tvQueue(ctx context.Context) ([]TrackedTVDownload, error) {
+	live, err := s.liveJobs(ctx, domain.MediaTypeSeries)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]TrackedTVDownload, 0, len(live))
 	for _, job := range live {
 		p, seen := s.progress.get(job.ID)
 		out = append(out, tvQueueEntry(job, p, seen))
 	}
-	return out
+	return out, nil
 }
 
 // queuedEpisodeReleases are the TV queue's downloads still on their way, as
@@ -453,9 +569,10 @@ func queuedEpisodeReleases(queue []TrackedTVDownload, seriesByID map[int64]domai
 }
 
 // ListTVQueue returns the TV queue: the live series download jobs, with the
-// progress their clients last reported.
+// progress their clients last reported. A failed read shows an empty queue.
 func (s *Service) ListTVQueue() []TrackedTVDownload {
-	return s.tvQueue(s.bgCtx)
+	queue, _ := s.tvQueue(s.bgCtx)
+	return queue
 }
 
 // RemoveTVQueueItem removes a TV download from the queue, optionally recording a
@@ -463,7 +580,7 @@ func (s *Service) ListTVQueue() []TrackedTVDownload {
 // Without removal from the client the job is ignored: it leaves the queue and stays in the client.
 func (s *Service) RemoveTVQueueItem(ctx context.Context, queueID int64, removeFromClient, blocklist, skipRedownload bool) error {
 	return s.removeQueueItem(ctx, &tvAdapter{s: s}, queueID, removeFromClient, blocklist, skipRedownload,
-		func(job sqlc.DownloadJob, p liveProgress, live bool) {
+		func(job queueJob, p liveProgress, live bool) {
 			s.publishEvent(EventQueueUpdated, EventActionDeleted, tvQueueEntry(job, p, live))
 		})
 }

@@ -302,7 +302,10 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		return &ImportEpisodeResult{SkippedFiles: skippedSamples}, err
 	}
 
-	sidecarPool, extraExts := collectSidecarPool(resolvedSource, matchedDownloadDir, scanRes.NonVideoFiles, req.ExtraFileExtensions)
+	sidecarPool, extraExts, err := collectSidecarPool(resolvedSource, matchedDownloadDir, scanRes.NonVideoFiles, req.ExtraFileExtensions)
+	if err != nil {
+		return &ImportEpisodeResult{SkippedFiles: append([]SkippedImportFile(nil), scanRes.SkippedSamples...), Kept: settled.Problems}, err
+	}
 
 	result := &ImportEpisodeResult{
 		SkippedFiles: append([]SkippedImportFile(nil), scanRes.SkippedSamples...),
@@ -1451,7 +1454,7 @@ func collectSidecarPool(
 	allowedBaseDir string,
 	nonVideoFiles []string,
 	extraExts []string,
-) ([]string, map[string]struct{}) {
+) ([]string, map[string]struct{}, error) {
 	allowedExts := make(map[string]struct{}, len(defaultSubtitleExtensions)+len(extraExts))
 	for ext := range defaultSubtitleExtensions {
 		allowedExts[ext] = struct{}{}
@@ -1490,7 +1493,12 @@ func collectSidecarPool(
 	if err == nil && !info.IsDir() {
 		parentDir := filepath.Dir(resolvedSource)
 		vidStem := strings.TrimSuffix(filepath.Base(resolvedSource), filepath.Ext(resolvedSource))
-		if entries, rerr := os.ReadDir(parentDir); rerr == nil {
+		entries, rerr := os.ReadDir(parentDir)
+		if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			// Sidecars that cannot be listed cannot be accounted for.
+			return nil, nil, fmt.Errorf("list sidecars beside %q: %w", resolvedSource, rerr)
+		}
+		if rerr == nil {
 			for _, e := range entries {
 				if e.IsDir() || HasPartialMarker(e.Name()) || strings.HasSuffix(e.Name(), fsjournal.TempFileSuffix) || strings.HasSuffix(e.Name(), BackupFileSuffix) {
 					continue
@@ -1508,7 +1516,7 @@ func collectSidecarPool(
 	}
 
 	sort.Strings(pool)
-	return pool, allowedExts
+	return pool, allowedExts, nil
 }
 
 // TrimCaseFoldStemPrefix matches srcStem as a case-folded prefix of sidecarStem (either an exact

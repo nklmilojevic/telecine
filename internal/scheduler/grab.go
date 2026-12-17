@@ -255,12 +255,12 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 
 	td := domain.NewTrackedDownload(downloadID, clientCfg.ID, release.Title, release.Protocol, now)
 	if job.ID > 0 {
-		td = trackedFromJob(job, liveProgress{}, false)
+		td = trackedFromJob(s.queueJobOf(ctx, job), liveProgress{}, false)
 	}
 	movieID := movie.ID
 	td.MovieID = &movieID
 
-	s.publishEvent(EventQueue, EventActionUpdated, s.movieQueue(ctx))
+	s.publishMovieQueue(ctx, EventActionUpdated)
 	s.dispatchNotification(ctx, notify.Event{
 		Type:           notify.EventGrab,
 		InstanceName:   s.instanceName,
@@ -477,15 +477,15 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 
 	tvTD := TrackedTVDownload{
 		TrackedDownload: domain.NewTrackedDownload(downloadID, g.cfg.ID, release.Title, release.Protocol, now),
-		QueueID:         QueueItemID(g.cfg.ID, downloadID), MediaType: domain.MediaTypeSeries,
-		SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum,
+		MediaType:       domain.MediaTypeSeries,
+		SeriesID:        series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum,
 	}
 	if job.ID > 0 {
-		tvTD = tvQueueEntry(job, liveProgress{}, false)
+		tvTD = tvQueueEntry(s.queueJobOf(ctx, job), liveProgress{}, false)
 	}
 
 	s.publishEvent(EventEpisodeGrabbed, EventActionCreated, tvTD)
-	s.publishEvent(EventQueueUpdated, EventActionUpdated, s.ListTVQueue())
+	s.publishTVQueue(ctx, EventActionUpdated)
 
 	seriesCopy := series
 	s.dispatchNotification(ctx, notify.Event{

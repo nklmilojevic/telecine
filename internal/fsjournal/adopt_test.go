@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
@@ -57,6 +60,8 @@ func TestAdoptedRemovalsFinishAtRecoveryAndRefusedOnesAreKept(t *testing.T) {
 	if got := strings.Join(e.statuses(), " "); got != "remove_source:applied remove_source:aborted" {
 		t.Fatalf("ops = %s", got)
 	}
+	// Adopting only records the removal; recovery performs it.
+	assertContent(t, held, "release")
 	e.lock.Unlock()
 	if r, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.path("library"))).Recover(ctx); err != nil || len(r.Problems) != 0 {
 		t.Fatalf("recover: %v %+v", err, r.Problems)
@@ -111,4 +116,75 @@ func TestAdoptRefusesARootItCannotUseAndNamesIt(t *testing.T) {
 		t.Fatalf("adopted through an unusable root: forgotten=%v ops=%v", forgotten, e.statuses())
 	}
 	assertContent(t, held, "release")
+}
+
+// adoptRemoveDir adopts the removal of the empty directory at dir, then
+// recovers with roots, and returns what recovery reported.
+func adoptRemoveDir(t *testing.T, e *realEnv, dir string, roots ...string) fsjournal.Report {
+	t.Helper()
+	ctx := context.Background()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("no stat_t for %q", dir)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(roots...))
+	if _, err := j.Adopt(ctx, fsjournal.Movie(movieID), nil, []fsjournal.LegacyOp{
+		{Kind: fsjournal.KindRemoveDir, Src: dir, SrcID: fsjournal.Identity{SysID: fmt.Sprintf("%d:%d", st.Dev, st.Ino)}},
+	}, nil); err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+	e.lock.Unlock()
+	report, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(roots...)).Recover(ctx)
+	if err != nil {
+		t.Fatalf("recover: %v (problems %+v)", err, report.Problems)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "remove_dir:aborted" {
+		t.Fatalf("ops = %s, want the removal refused and closed", got)
+	}
+	return report
+}
+
+func TestAdoptedRemovalOfAConfiguredRootIsRefusedAtRecovery(t *testing.T) {
+	e := newRealEnv(t)
+	stage := e.path("library/Stage")
+	if err := os.Mkdir(stage, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	report := adoptRemoveDir(t, e, stage, e.path("library"), stage)
+	if !problemsAt(report, stage) {
+		t.Fatalf("problems = %+v, want the root reported as kept", report.Problems)
+	}
+	if info, err := os.Lstat(stage); err != nil || !info.IsDir() {
+		t.Fatalf("configured root %q is gone: %v", stage, err)
+	}
+}
+
+func TestAdoptedRemovalUnderAnUnreadableParentIsRefusedAtRecovery(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newRealEnv(t)
+	parent := e.path("downloads/Release")
+	stage := filepath.Join(parent, ".telecine-moving-1")
+	if err := os.MkdirAll(stage, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o750) })
+	report := adoptRemoveDir(t, e, stage, e.root)
+	if !problemsAt(report, stage) {
+		t.Fatalf("problems = %+v, want the staged folder reported as kept", report.Problems)
+	}
+	if err := os.Chmod(parent, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(stage); err != nil || !info.IsDir() {
+		t.Fatalf("staged folder %q is gone: %v", stage, err)
+	}
 }

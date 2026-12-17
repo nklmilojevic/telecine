@@ -11,9 +11,9 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
 
-// MaxFilePathBytes is the full path byte limit a built file path is kept
-// within: Linux's PATH_MAX of 4096 counts the terminating NUL, so a path of
-// 4096 bytes already fails with ENAMETOOLONG.
+// MaxFilePathBytes is the byte limit a built file path's string is kept
+// within. Linux's PATH_MAX of 4096 counts the terminating NUL, so the
+// longest path a call accepts is one byte shorter.
 const MaxFilePathBytes = 4095
 
 var (
@@ -58,7 +58,7 @@ type TVOptions struct {
 	// MaxFileNameBytes overrides the per-component UTF-8 byte limit (defaults to 255 when <= 0).
 	MaxFileNameBytes int
 
-	// MaxFilePathBytes overrides the total path UTF-8 byte limit (defaults to MaxFilePathBytes when <= 0).
+	// MaxFilePathBytes overrides the total path UTF-8 byte limit (defaults to 4096 when <= 0).
 	MaxFilePathBytes int
 }
 

@@ -335,7 +335,8 @@ func TestAJobBlockedWithoutAGenerationDoesNotResume(t *testing.T) {
 
 // The user's removal is for the item the user saw: it binds the generation
 // the client reports for it. One the client named none for is never
-// replayed: it can only be dropped, to ignored.
+// replayed: it can only be dropped, to ignored. Only a user's authorised
+// removal can be dropped.
 func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
 	next, err := domain.DownloadJobFacts{State: downloading}.Next(domain.DownloadJobUserRemove, gen)
 	if err != nil || next.Generation != gen || next.Removal != domain.DownloadJobRemovalUser {
@@ -345,8 +346,13 @@ func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
 	if next, err := unknown.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" {
 		t.Fatalf("dropping a user removal of unknown generation = %+v, %v; want ignored", next, err)
 	}
+	// One of a known generation the client refuses (read-only), or that
+	// the user takes back, is dropped too; the item stays in the client.
+	bound := domain.DownloadJobFacts{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser}
+	if next, err := bound.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" || next.Generation != gen {
+		t.Fatalf("dropping a user removal of a known generation = %+v, %v; want ignored", next, err)
+	}
 	for _, j := range []domain.DownloadJobFacts{
-		{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser},
 		{State: removalAuthorised, Removal: domain.DownloadJobRemovalFailed},
 		facts(removalAuthorised),
 	} {

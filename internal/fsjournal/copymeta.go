@@ -112,7 +112,9 @@ func getXattr(f metaFile, name string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		buf := make([]byte, size)
+		// An empty buffer would make the read a size probe too, which
+		// returns the size of a value grown since without ERANGE.
+		buf := make([]byte, max(size, 1))
 		n, err := unix.Fgetxattr(int(f.Fd()), name, buf)
 		if errors.Is(err, unix.ERANGE) {
 			continue

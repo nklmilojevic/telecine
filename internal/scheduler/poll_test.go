@@ -296,3 +296,21 @@ func TestRepeatedMessagelessClientWarningRetainsWarningStatus(t *testing.T) {
 		t.Fatalf("queue after client resumed downloading = %+v", tracked)
 	}
 }
+
+// History is a log, not the poll's input: an unreadable history row does
+// not stop the download poll from following a tracked download.
+func TestAnUnreadableHistoryRowDoesNotStopThePoll(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.exec(`UPDATE history SET quality_json = '{'`)
+	w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if rows := w.rows(`SELECT state FROM download_jobs`); len(rows) != 1 || fmt.Sprint(rows[0]["state"]) != "downloading" {
+		t.Fatalf("jobs = %v, want the grab's job downloading", rows)
+	}
+}

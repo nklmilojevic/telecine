@@ -778,3 +778,42 @@ func TestRenameFilesAndSeriesRejectsEscapeBeforeMkdirAll(t *testing.T) {
 		t.Fatalf("RenameSeries created escaped directory outside root before containment check!")
 	}
 }
+
+// An episode rename needs only the TV custom formats: a movie format that
+// cannot be read does not stop it.
+func TestRenameSeriesIgnoresAnUnreadableMovieCustomFormat(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	if _, err := f.st.WriteQueries().CreateCustomFormatWithMediaType(ctx, sqlc.CreateCustomFormatWithMediaTypeParams{
+		Name: "Broken", MediaType: string(domain.MediaTypeMovie), SpecificationsJson: "{",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err != nil || n != 1 {
+		t.Fatalf("RenameSeries = %d, %v; want 1 file renamed", n, err)
+	}
+}
+
+// An episode whose name fits beside its video but not beside its longest
+// subtitle is not silently skipped: the rename says why it cannot rename it.
+func TestRenameSeriesReportsANameWithNoRoomForItsSubtitle(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	naming, _ := json.Marshal(domain.TVNamingConfig{
+		RenameEpisodes:        true,
+		StandardEpisodeFormat: "S{season:00}E{episode:00}" + strings.Repeat("x", 244),
+		SeasonFolderFormat:    "Season {season}",
+		SeriesFolderFormat:    "{Series Title}",
+	})
+	if _, err := f.st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "tv_naming", ValueJson: string(naming)}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil)
+	if err == nil || !strings.Contains(err.Error(), "beside its subtitles") || n != 0 {
+		t.Fatalf("RenameSeries = %d, %v; want the subtitle budget reported", n, err)
+	}
+	want := []string{"severance - s01e01.en.srt", "severance - s01e01.mkv"}
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
+		t.Fatalf("season dir = %v, want it unchanged %v", got, want)
+	}
+}

@@ -63,7 +63,10 @@ func (s *Service) SearchSeries(ctx context.Context, seriesID int64, isUserInvoke
 		MonitoredEpisodesOnly: true,
 		UserInvokedSearch:     userInvoked,
 	}
-	tvCtx := s.buildTVEvalContext(tvState, criteria)
+	tvCtx, err := s.buildTVEvalContext(ctx, tvState, criteria)
+	if err != nil {
+		return 0, err
+	}
 
 	grabbed, _, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, nil)
 	if grabErr != nil && grabbed == 0 {
@@ -131,7 +134,10 @@ func (s *Service) SearchSeason(ctx context.Context, seriesID int64, seasonNumber
 		MonitoredEpisodesOnly: true,
 		UserInvokedSearch:     userInvoked,
 	}
-	tvCtx := s.buildTVEvalContext(tvState, criteria)
+	tvCtx, err := s.buildTVEvalContext(ctx, tvState, criteria)
+	if err != nil {
+		return 0, err
+	}
 
 	grabbed, _, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, nil)
 	if grabErr != nil && grabbed == 0 {
@@ -229,7 +235,11 @@ func (s *Service) SearchEpisodes(ctx context.Context, episodeIDs []int64, isUser
 			MonitoredEpisodesOnly: true,
 			UserInvokedSearch:     userInvoked,
 		}
-		tvCtx := s.buildTVEvalContext(tvState, criteria)
+		tvCtx, err := s.buildTVEvalContext(ctx, tvState, criteria)
+		if err != nil {
+			grabErrs = append(grabErrs, err)
+			continue
+		}
 
 		g, newlyGrabbed, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, alreadyGrabbed)
 		if grabErr != nil {
@@ -337,7 +347,11 @@ func (s *Service) MissingEpisodeSearch(ctx context.Context, seriesID int64, isUs
 			continue
 		}
 
-		tvCtx := s.buildTVEvalContext(tvState, criteria)
+		tvCtx, err := s.buildTVEvalContext(ctx, tvState, criteria)
+		if err != nil {
+			grabErrs = append(grabErrs, err)
+			continue
+		}
 		g, newlyGrabbed, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, alreadyGrabbed)
 		if grabErr != nil {
 			grabErrs = append(grabErrs, grabErr)
@@ -392,7 +406,11 @@ func (s *Service) rssSyncTV(
 		return 0
 	}
 
-	tvCtx := s.buildTVEvalContext(tvState, nil)
+	tvCtx, err := s.buildTVEvalContext(ctx, tvState, nil)
+	if err != nil {
+		res.GrabErrors = append(res.GrabErrors, err.Error())
+		return len(hubRes.Parsed)
+	}
 	grabbed, _, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, nil)
 	res.Grabbed += grabbed
 	if grabErr != nil {
