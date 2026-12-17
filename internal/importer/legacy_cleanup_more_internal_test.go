@@ -831,3 +831,35 @@ func TestStartupKeepsARestoreItCannotFlush(t *testing.T) {
 		t.Fatalf("open file ops = %d, %v; want none", n, err)
 	}
 }
+
+// With the replaced file gone and no hold holding its name, there is no
+// parked original to prove, so a recycle directory startup cannot list
+// beside an unrelated hold stops nothing.
+func TestStartupIsNotStoppedByAnUnlistableBinWhenNoOriginalIsParked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	stray := filepath.Join(filepath.Dir(old), fsjournal.HoldDirPrefix+"0123456789abcdef")
+	if err := os.Mkdir(stray, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stray, "other.mkv"), []byte("someone's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	mirrored := filepath.Join(e.bin, "Arrival (2016)")
+	if err := os.Mkdir(mirrored, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(mirrored, 0o750) })
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, nil, keeper, filepath.Join(stray, "other.mkv"))
+}

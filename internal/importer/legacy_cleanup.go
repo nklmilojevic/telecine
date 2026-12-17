@@ -1126,6 +1126,11 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 	}
 	copies, why := p.legacyRecycleCopies(logical, bin)
 	if why != "" {
+		if len(held) == 0 {
+			// No original is parked, so there is nothing to prove: an
+			// empty hold the copies could have owned is left alone.
+			return nil, ""
+		}
 		return nil, why
 	}
 	for _, copied := range copies {
