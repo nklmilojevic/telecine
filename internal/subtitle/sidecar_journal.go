@@ -147,8 +147,9 @@ func (s *Service) removeSidecar(ctx context.Context, lock *fsjournal.MediaLock, 
 	}, nil)
 }
 
-// journal is the file journal over the root folders.
-func (s *Service) journal(ctx context.Context) (*fsjournal.Journal, error) {
+// sidecarJournal is the file journal subtitles change files through: over
+// the root folders.
+func (s *Service) sidecarJournal(ctx context.Context) (*fsjournal.Journal, error) {
 	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list root folders: %w", err)
@@ -179,17 +180,18 @@ func (s *Service) splitProblems(ctx context.Context, g *fsjournal.Group, all []f
 	return own
 }
 
-// settle finishes the open journal groups of lock's media, so a scan reads
-// the media's folder as the last change left it. It fails while any group
-// is still open.
-func (s *Service) settle(ctx context.Context, lock *fsjournal.MediaLock) error {
-	j, err := s.journal(ctx)
+// settleMedia finishes the locked media's unfinished journal groups, such
+// as a rename cut short or a replacement whose rollback could not finish,
+// so the media's files are read where they are meant to be. It fails while
+// any group is still open.
+func (s *Service) settleMedia(ctx context.Context, lock *fsjournal.MediaLock) error {
+	j, err := s.sidecarJournal(ctx)
 	if err != nil {
 		return err
 	}
 	report, err := j.Settle(ctx, lock)
 	if err != nil {
-		return fmt.Errorf("an unfinished file change of the media is not yet recovered: %w", err)
+		return fmt.Errorf("settle %s before reading its subtitles: %w", lock.Media(), err)
 	}
 	if len(report.Problems) > 0 {
 		s.logger.WarnContext(ctx, "an earlier subtitle change of the media kept files", slog.Any("problems", problems(report.Problems)))
@@ -205,7 +207,7 @@ func (s *Service) settle(ctx context.Context, lock *fsjournal.MediaLock) error {
 // to recovery; a file it refused to change in this group is reported. A
 // refusal recovering an earlier group of the media is only logged.
 func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Journal, *fsjournal.Group) error, rolledBack func()) (err error) {
-	j, err := s.journal(ctx)
+	j, err := s.sidecarJournal(ctx)
 	if err != nil {
 		return err
 	}

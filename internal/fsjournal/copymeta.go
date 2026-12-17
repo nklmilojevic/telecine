@@ -88,7 +88,7 @@ func listXattrs(f metaFile) ([]string, error) {
 		if err != nil || size == 0 {
 			return nil, err
 		}
-		buf := make([]byte, size)
+		buf := make([]byte, max(size, 1))
 		n, err := unix.Flistxattr(int(f.Fd()), buf)
 		if errors.Is(err, unix.ERANGE) {
 			continue
@@ -107,15 +107,22 @@ func listXattrs(f metaFile) ([]string, error) {
 }
 
 func getXattr(f metaFile, name string) ([]byte, error) {
+	return readXattr(func(buf []byte) (int, error) { return unix.Fgetxattr(int(f.Fd()), name, buf) })
+}
+
+// readXattr reads a value with get, which follows getxattr: an empty
+// buffer asks for the value's size, and a buffer too small for the value
+// fails with ERANGE.
+func readXattr(get func(buf []byte) (int, error)) ([]byte, error) {
 	for {
-		size, err := unix.Fgetxattr(int(f.Fd()), name, nil)
+		size, err := get(nil)
 		if err != nil {
 			return nil, err
 		}
 		// An empty buffer would make the read a size probe too, which
 		// returns the size of a value grown since without ERANGE.
 		buf := make([]byte, max(size, 1))
-		n, err := unix.Fgetxattr(int(f.Fd()), name, buf)
+		n, err := get(buf)
 		if errors.Is(err, unix.ERANGE) {
 			continue
 		}

@@ -59,6 +59,18 @@ func (q *Queries) CountCommittedRemovalsOfPath(ctx context.Context, src string) 
 	return count, err
 }
 
+const countOpenFileOpsForJob = `-- name: CountOpenFileOpsForJob :one
+SELECT COUNT(*) FROM file_ops
+WHERE job_id = ? AND status IN ('intent', 'applied')
+`
+
+func (q *Queries) CountOpenFileOpsForJob(ctx context.Context, jobID sql.NullInt64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countOpenFileOpsForJob, jobID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countOpenFileOpsForMedia = `-- name: CountOpenFileOpsForMedia :one
 SELECT COUNT(*) FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied')

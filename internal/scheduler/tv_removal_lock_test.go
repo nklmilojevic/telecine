@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,25 +18,62 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-// lockProbingClient asks, from inside RemoveItem, for the series lock with a
-// short deadline: the proof of the download's removal must still hold it.
+// lockProbingClient asks, from inside RemoveItem, for the series lock: the
+// proof of the download's removal must still hold it, so the request waits,
+// and the wait is observed as contention, not inferred from a timeout.
 type lockProbingClient struct {
 	*mockDownloadClient
-	st       *store.Store
-	seriesID int64
-	probed   error
-	calls    int
+	st        *store.Store
+	seriesID  int64
+	contended bool
+	probed    error
+	calls     int
 }
 
 func (c *lockProbingClient) RemoveItem(ctx context.Context, downloadID string, deleteData bool) error {
 	c.calls++
-	probe, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer cancel()
-	lock, err := fsjournal.LockMedia(probe, c.st, fsjournal.Series(c.seriesID))
-	if err == nil {
-		lock.Unlock()
+	media := fsjournal.Series(c.seriesID)
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	acquired := make(chan error, 1)
+	go func() {
+		lock, err := fsjournal.LockMedia(probeCtx, c.st, media)
+		if err == nil {
+			lock.Unlock()
+		}
+		acquired <- err
+	}()
+	watchCtx, stopWatch := context.WithTimeout(ctx, 10*time.Second)
+	contended := make(chan error, 1)
+	go func() { contended <- fsjournal.WaitForContention(watchCtx, c.st, media) }()
+
+	probeDone, watchDone := false, false
+	select {
+	case err := <-acquired:
+		probeDone = true
+		c.probed = fmt.Errorf("the series lock request returned during RemoveItem without waiting: %v", err)
+	case err := <-contended:
+		watchDone = true
+		if err != nil {
+			c.probed = fmt.Errorf("no wait for the series lock observed during RemoveItem: %w", err)
+		} else {
+			c.contended = true
+		}
 	}
-	c.probed = err
+	// Both goroutines end while RemoveItem still runs.
+	cancelProbe()
+	stopWatch()
+	if !probeDone {
+		if err := <-acquired; err == nil {
+			c.contended = false
+			c.probed = errors.New("the series lock was taken during RemoveItem")
+		}
+	}
+	if !watchDone {
+		// The watch was cancelled above; only an error of its own counts.
+		if err := <-contended; err != nil && !errors.Is(err, context.Canceled) && c.probed == nil {
+			c.probed = err
+		}
+	}
 	return c.mockDownloadClient.RemoveItem(ctx, downloadID, deleteData)
 }
 
@@ -104,7 +142,7 @@ func TestTVDownloadRemovalHoldsTheSeriesLockThroughRemoveItem(t *testing.T) {
 	if client.calls != 1 {
 		t.Fatalf("RemoveItem calls = %d; want the imported download removed", client.calls)
 	}
-	if !errors.Is(client.probed, context.DeadlineExceeded) {
+	if !client.contended {
 		t.Fatalf("taking the series lock during RemoveItem = %v; want it held by the removal", client.probed)
 	}
 }

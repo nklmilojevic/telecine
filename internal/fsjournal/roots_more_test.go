@@ -194,3 +194,92 @@ func TestARetriedRecycleRefusesItsCopyEditedInPlace(t *testing.T) {
 		t.Fatalf("recover: %v %+v; want the edited copy refused", err, report.Problems)
 	}
 }
+
+func TestRecoveryIgnoresARetargetedBroadRootThatOnlyFinishedOpsUsed(t *testing.T) {
+	ctx := context.Background()
+	e := newRealEnv(t)
+	real, err := filepath.EvalSymlinks(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broad := filepath.Join(t.TempDir(), "broad")
+	if err := os.Symlink(real, broad); err != nil {
+		t.Fatal(err)
+	}
+	inner := filepath.Join(real, "inner")
+	if err := os.MkdirAll(inner, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	gone := e.write("library/M/gone.mkv", "gone")
+	pending := e.write("inner/M/pending.mkv", "pending")
+	f := &failOnce{FS: fsjournal.OS{}}
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(broad, inner))
+	g := beginWith(e, j)
+	g.Remove(filepath.Join(broad, "library/M/gone.mkv"))
+	g.Remove(pending)
+	e.applyAndCommit(g)
+	var hold string
+	for _, op := range fileOps(t, e.st) {
+		if op.Src == pending {
+			hold = op.HoldPath
+		}
+	}
+	f.arm("remove", filepath.Dir(hold))
+	if _, err := g.Finish(ctx); err == nil {
+		t.Fatal("finish ignored the failed hold cleanup")
+	}
+	if got := strings.Join(e.statuses(), " "); got != "remove:done remove:applied" {
+		t.Fatalf("ops = %s, want the broad root's op finished and the inner one open", got)
+	}
+	assertMissing(t, gone)
+	// The broad root now points elsewhere; the open op is under the inner
+	// root, which still resolves as it did.
+	if err := os.Remove(broad); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), broad); err != nil {
+		t.Fatal(err)
+	}
+	e.lock.Unlock()
+	report, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(broad, inner)).Recover(ctx)
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("recover: %v %+v", err, report.Problems)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "remove:done remove:done" {
+		t.Fatalf("ops = %s", got)
+	}
+	assertMissing(t, pending)
+}
+
+func TestAFakeFilesystemsRootTakesItsParentStepsInItsOwnNamespace(t *testing.T) {
+	ctx := context.Background()
+	host, err := os.MkdirTemp("", "host-only-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(host) })
+	for _, c := range []struct {
+		root string
+		ok   bool
+	}{
+		// A directory only the fake filesystem has.
+		{"/fake/only/../../library", true},
+		// A directory only the host has.
+		{host + "/../../library", false},
+	} {
+		st := openStore(t)
+		ffs := faultfs.New()
+		ffs.WriteFile("/fake/only/.keep", nil)
+		ffs.WriteFile("/library/.keep", nil)
+		report, err := fsjournal.New(st, ffs, fsjournal.WithRoots(c.root)).Recover(ctx)
+		if err == nil {
+			err = report.TempCleanupErr
+		}
+		if c.ok && err != nil {
+			t.Fatalf("root %q: recover = %v, want the root used", c.root, err)
+		}
+		if !c.ok && (err == nil || !strings.Contains(err.Error(), c.root)) {
+			t.Fatalf("root %q: recover = %v, want the root refused", c.root, err)
+		}
+	}
+}

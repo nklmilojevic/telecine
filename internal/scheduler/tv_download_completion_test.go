@@ -622,7 +622,8 @@ func TestTVMovePackRetryInstallsEveryEpisodeWithItsSubtitle(t *testing.T) {
 			}
 
 			// Block one episode's subtitle destination with a directory so that
-			// subtitle, and with it the whole pack, cannot be installed.
+			// episode cannot be installed with its subtitle; an episode before
+			// it in the pack may still commit, and the download stays blocked.
 			seasonDir := filepath.Join(seriesRow.Path, "Season 01")
 			ep1SubDest := filepath.Join(seasonDir, "Severance - S01E01 - Episode 1.en.srt")
 			ep2SubDest := filepath.Join(seasonDir, "Severance - S01E02 - Episode 2.en.srt")
@@ -676,7 +677,8 @@ func TestTVMovePackRetryInstallsEveryEpisodeWithItsSubtitle(t *testing.T) {
 				return svc
 			}
 
-			// Attempt 1: a subtitle fails, so neither episode commits -> blocked, client NOT removed, both videos still in packDir.
+			// Attempt 1 leaves the download blocked and in its client, even if an
+			// earlier episode committed with its subtitle.
 			svc1 := newSvc()
 			poll1, err := svc1.RefreshMonitoredDownloads(ctx)
 			if err != nil {

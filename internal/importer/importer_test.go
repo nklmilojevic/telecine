@@ -2088,3 +2088,52 @@ func TestMovieImportMoveRetryAfterTheLibraryCopyVanishedKeepsTheSource(t *testin
 		t.Fatalf("the download's bytes did not survive into the library: %v", err)
 	}
 }
+
+// Legacy history and a library copy with the download's very bytes, in a
+// distinct file, are no proof of an import either: the retry imports the
+// source again.
+func TestMovieRetryDoesNotTakeLegacyHistoryAndMatchingBytesForAnImport(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	srcPath := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-LEGACY.mkv")
+	generateTestVideo(t, srcPath, 2, env.now.Add(-time.Minute))
+	imp := newTestImporter(env)
+	req := importer.ImportRequest{
+		DownloadID: "dl-legacy-copy", Title: "Arrival.2016.1080p.WEB-DL.x264-LEGACY", SourcePath: srcPath,
+		MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeCopy,
+	}
+	res1, err := imp.ImportDownload(ctx, req)
+	if err != nil {
+		t.Fatalf("initial copy import: %v", err)
+	}
+	legacyJSON, err := json.Marshal(map[string]string{"droppedPath": mustEvalPath(t, srcPath), "importedPath": res1.DestinationPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.WriterDB().ExecContext(ctx, `UPDATE history SET data_json = ? WHERE download_id = ?`, string(legacyJSON), "dl-legacy-copy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.WriterDB().ExecContext(ctx, `DELETE FROM file_ops`); err != nil {
+		t.Fatal(err)
+	}
+	if sameTestFile(t, srcPath, res1.DestinationPath) {
+		t.Fatal("test setup: the copy must be a distinct file")
+	}
+	wantBytes := readFile(t, srcPath)
+	if !bytes.Equal(wantBytes, readFile(t, res1.DestinationPath)) {
+		t.Fatal("test setup: the library copy must hold the download's bytes")
+	}
+
+	req.TransferMode, req.CanMoveFiles = importer.TransferModeMove, true
+	res2, err := imp.ImportDownload(ctx, req)
+	if err != nil {
+		t.Fatalf("legacy retry failed: %v", err)
+	}
+	if res2.AlreadyImported {
+		t.Fatal("legacy history and matching bytes were taken as proof of an import")
+	}
+	if got, err := os.ReadFile(res2.DestinationPath); err != nil || !bytes.Equal(got, wantBytes) {
+		t.Fatalf("the source's bytes are not in the library: %v", err)
+	}
+}

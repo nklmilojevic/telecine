@@ -260,10 +260,19 @@ func TestStartupDoesNotPublishAStageOnTheProofOfItsSourceRemoval(t *testing.T) {
 func TestStartupDoesNotPublishAStageThatIsAnotherFile(t *testing.T) {
 	e := newLegacyEnv(t)
 	dest, backup, stage, source, key := e.legacyStagedReplacement()
-	if err := os.Remove(stage); err != nil {
+	// The recorded stage stays alive aside, so its inode cannot be reused,
+	// and the new file at its path matches it in all but inode.
+	info, err := os.Stat(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(stage, stage+".aside"); err != nil {
 		t.Fatal(err)
 	}
 	e.write(filepath.Join(strings.TrimPrefix(filepath.Dir(stage), e.dir+string(filepath.Separator)), filepath.Base(stage)), "neu")
+	if err := os.Chtimes(stage, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
 	r := e.startup("")
 	e.keptUnchanged(r, key, backup, stage, source)
 	if exists(t, dest) {
@@ -489,4 +498,117 @@ func TestStartupFinishesAReleasedHardLinkedSubtitlePromotion(t *testing.T) {
 	if got, err := os.ReadFile(installed); err != nil || string(got) != "nouveau" {
 		t.Fatalf("installed subtitle = %q, %v", got, err)
 	}
+}
+
+// The stage of a replacement that never began goes only while the download
+// still holds its bytes: a download subtitle that changes between the
+// conversion and its replay keeps the stage.
+func TestStartupKeepsARolledBackStageWhoseDownloadCopyChangedBeforeReplay(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, _, stage, source, key := e.legacyReplacementBeforeBackup()
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	if _, err := imp.convertLegacyCleanup(e.ctx, []string{e.movies, e.tv}, nil, recycleBins{}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.keyGone(key) || !exists(t, stage) {
+		t.Fatal("want the list adopted and the stage not yet removed")
+	}
+	if err := os.WriteFile(source, []byte("geändert"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := e.startup("")
+	if got, err := os.ReadFile(stage); err != nil || string(got) != "neu" {
+		t.Fatalf("stage = %q, %v; want it kept once the download no longer holds its bytes", got, err)
+	}
+	if len(r.Problems) == 0 {
+		t.Fatal("want the kept stage reported")
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "alt" {
+		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
+	}
+}
+
+// recycledOnce checks that dir holds one entry, with content.
+func recycledOnce(t *testing.T, dir, content string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("recycled entries in %q = %v, %v; want one", dir, entries, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, entries[0].Name())); err != nil || string(b) != content {
+		t.Fatalf("recycled %q = %q, %v", entries[0].Name(), b, err)
+	}
+}
+
+// An existing, writable bin below a parent the service may search but not
+// read takes a legacy retirement: nothing is created in that parent.
+func TestStartupRecyclesIntoAnExistingBinBelowASearchOnlyParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	parent := filepath.Join(e.dir, "private")
+	bin := filepath.Join(parent, "recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o750) })
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(bin), key, []string{old}, keeper)
+	recycledOnce(t, filepath.Join(bin, "Arrival (2016)"), "old release")
+}
+
+// A recycle directory startup may write to but not read cannot be flushed
+// by replay, so the retirement into it is kept.
+func TestStartupKeepsALegacyRetirementIntoADirectoryItCannotFlush(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	target := filepath.Join(e.bin, "Arrival (2016)")
+	if err := os.Mkdir(target, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(target, 0o750) })
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	r := e.startup(e.bin)
+	if len(r.Problems) != 1 || r.Problems[0].Path != key {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if e.keyGone(key) || !exists(t, old) {
+		t.Fatal("startup converted a retirement into a directory replay cannot flush")
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none left for serving to stop at", n, err)
+	}
+}
+
+func countOpenFileOps(e *legacyEnv) (int, error) {
+	open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx)
+	return len(open), err
+}
+
+// A bin named with literal backslashes around two dots is one name on
+// Linux and macOS, as imports take it, so startup recycles into it too.
+func TestStartupRecyclesIntoABinNamedWithBackslashes(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	bin := filepath.Join(e.dir, `archive\..\recycled`)
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	e.finished(e.startup(bin), key, []string{old}, keeper)
+	recycledOnce(t, filepath.Join(bin, "Arrival (2016)"), "old release")
 }

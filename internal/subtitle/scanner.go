@@ -136,13 +136,6 @@ func SidecarsAmong(videoPath string, entries []os.DirEntry) []DiskSubtitle {
 	return sidecarsAmong(videoPath, entries)
 }
 
-// VideoStems lists the stems of the videos among entries of dir as the
-// scanner sees them: files, or links to files, with a video extension or
-// videoExt.
-func VideoStems(dir string, entries []os.DirEntry, videoExt string) []string {
-	return collectSiblingVideoStems(dir, entries, strings.ToLower(videoExt))
-}
-
 // OwnsSidecar reports whether the scanner gives the subtitle named
 // subNameNoExt, without its extension, to the video with videoStem when
 // siblingVideoStems are the videos in its folder.

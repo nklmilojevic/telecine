@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,8 +16,15 @@ import (
 
 // A movie whose folder is in a root folder registered for series is not
 // imported there: the download is blocked and kept, and nothing is
-// catalogued.
+// catalogued. That holds too when no root is registered for movies and
+// none is configured: series roots are never movie roots.
 func TestAMovieIsNotImportedIntoASeriesRootFolder(t *testing.T) {
+	for _, seriesOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seriesOnly=%v", seriesOnly), func(t *testing.T) { movieIntoSeriesRoot(t, seriesOnly) })
+	}
+}
+
+func movieIntoSeriesRoot(t *testing.T, seriesOnly bool) {
 	ctx := context.Background()
 	tmp := resolvedTempDir(t)
 	st := openTestStore(t, tmp)
@@ -35,6 +43,11 @@ func TestAMovieIsNotImportedIntoASeriesRootFolder(t *testing.T) {
 	}
 	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET path = ?, root_folder_path = ? WHERE id = ?`, filepath.Join(tvRoot, "Dune (2021)"), tvRoot, movie.ID); err != nil {
 		t.Fatal(err)
+	}
+	if seriesOnly {
+		if _, err := st.WriterDB().ExecContext(ctx, `DELETE FROM root_folders WHERE media_type <> 'series'`); err != nil {
+			t.Fatal(err)
+		}
 	}
 	title := "Dune.2021.1080p.WEB-DL.x264-GRP"
 	video := filepath.Join(dl, title, title+".mkv")
@@ -69,5 +82,26 @@ func TestAMovieIsNotImportedIntoASeriesRootFolder(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(tvRoot, "Dune (2021)")); !os.IsNotExist(err) {
 		t.Fatalf("movie folder in the series root: %v", err)
+	}
+}
+
+// A movie file in a root folder registered for series, in a database with
+// no root registered for movies and none configured, is not renamed.
+func TestAMovieInASeriesOnlyRootIsNotRenamed(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	if _, err := f.st.WriterDB().ExecContext(ctx, `UPDATE root_folders SET media_type = 'series'`); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{Store: f.st, Clock: func() time.Time { return time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+	if n, err := svc.RenameFiles(ctx, f.movieID, nil); err == nil || n != 0 {
+		t.Fatalf("RenameFiles = %d, %v; want it refused", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, "arrival.2016.web.mkv")); err != nil {
+		t.Fatalf("the movie file was moved: %v", err)
 	}
 }

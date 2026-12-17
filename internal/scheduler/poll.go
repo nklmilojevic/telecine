@@ -368,11 +368,7 @@ func (s *Service) loadImporterInputs(
 	hasSettings bool,
 	mediaTypes ...domain.MediaType,
 ) (importerInputs, error) {
-	movieRoots, err := s.loadMediaRootFolders(ctx, domain.MediaTypeMovie)
-	if err != nil {
-		return importerInputs{}, err
-	}
-	allRoots, err := s.loadRootFolders(ctx)
+	allRoots, movieRoots, err := s.loadRootFolderLists(ctx)
 	if err != nil {
 		return importerInputs{}, err
 	}

@@ -1,4 +1,5 @@
--- Nothing looks history up by a normalised download ID any more: jobs are
--- the authority, and the one remaining lookup is by the exact ID, which
--- idx_history_download_id serves.
+-- Runtime history queries no longer look up normalised download IDs: jobs
+-- are the authority, and exact-ID history queries use
+-- idx_history_download_id. Migration backfills (020) normalise with a
+-- different expression, which this index never served.
 DROP INDEX IF EXISTS idx_history_normalized_download_id;

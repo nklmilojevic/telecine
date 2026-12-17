@@ -58,6 +58,10 @@ ORDER BY group_id, seq;
 SELECT COUNT(*) FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied');
 
+-- name: CountOpenFileOpsForJob :one
+SELECT COUNT(*) FROM file_ops
+WHERE job_id = ? AND status IN ('intent', 'applied');
+
 -- name: InsertFileOpLeftover :exec
 INSERT INTO file_op_leftovers (group_id, path, identity) VALUES (?, ?, ?);
 

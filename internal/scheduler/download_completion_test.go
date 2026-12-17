@@ -951,4 +951,13 @@ func TestAFileArrivedAfterTheImportKeepsAGrabbedDownload(t *testing.T) {
 	if got, err := st.ReadQueries().GetEpisode(ctx, episodes[1].ID); err != nil || got.EpisodeFileID.Valid {
 		t.Fatalf("episode 2 = %+v, %v; want it left for a manual import", got.EpisodeFileID, err)
 	}
+	// The late file is why: the queue says so.
+	queue := svc.ListTVQueue()
+	if len(queue) != 1 || !slices.ContainsFunc(queue[0].StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool {
+		return m.Title == "Download kept in client" && slices.ContainsFunc(m.Messages, func(s string) bool {
+			return strings.Contains(s, "Severance.S01E02.1080p.WEB-DL.mkv") && strings.Contains(s, "was added after the import")
+		})
+	}) {
+		t.Fatalf("queue %+v, want the download kept for the file added after the import", queue)
+	}
 }

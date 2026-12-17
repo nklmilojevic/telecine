@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,17 +89,26 @@ func TestAUserCanRetryOrTakeBackARemovalWhoseDeleteFailed(t *testing.T) {
 	}
 }
 
-// blockingClient holds a poll's listing until released.
+// blockingClient holds a poll's listing until released, or until the
+// listing's context ends.
 type blockingClient struct {
 	*replacingClient
 	entered chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
+
+// unblock releases the listing; it may be called more than once.
+func (c *blockingClient) unblock() { c.once.Do(func() { close(c.release) }) }
 
 func (c *blockingClient) GetItems(ctx context.Context) ([]download.DownloadItem, error) {
 	select {
 	case c.entered <- struct{}{}:
-		<-c.release
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	default:
 	}
 	return c.replacingClient.GetItems(ctx)
@@ -124,22 +134,48 @@ func TestAQueueRemovalWaitsForThePollInProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(svc.Stop)
+	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	polled := make(chan error, 1)
-	go func() { _, err := svc.RefreshMonitoredDownloads(ctx); polled <- err }()
-	<-blocking.entered
+	go func() { _, err := svc.RefreshMonitoredDownloads(bounded); polled <- err }()
+	// However the test ends, the listing is released and the poll joined.
+	pollDone := false
+	t.Cleanup(func() {
+		blocking.unblock()
+		if !pollDone {
+			// The test has already failed; the poll's own error adds nothing.
+			if err := <-polled; err != nil {
+				t.Logf("poll after the failure: %v", err)
+			}
+		}
+	})
+	select {
+	case <-blocking.entered:
+	case err := <-polled:
+		pollDone = true
+		t.Fatalf("the poll finished without listing the client: %v", err)
+	case <-bounded.Done():
+		t.Fatal("timed out waiting for the poll to list the client")
+	}
 	removed := make(chan error, 1)
-	go func() { removed <- svc.RemoveTrackedDownload(ctx, queueID, true, false, true) }()
+	go func() { removed <- svc.RemoveTrackedDownload(bounded, queueID, true, false, true) }()
 	select {
 	case err := <-removed:
 		t.Fatalf("the removal ran during the poll: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
-	close(blocking.release)
+	blocking.unblock()
+	pollDone = true
 	if err := <-polled; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-removed; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-bounded.Done():
+		t.Fatal("timed out waiting for the removal after the poll")
 	}
 	if got := f.jobStates(t); len(got) != 1 || got[0][:len("removed")] != "removed" {
 		t.Fatalf("jobs %v, want the download removed", got)
@@ -222,5 +258,50 @@ func TestRemovingAnUnboundJobLeavesAnotherJobsItem(t *testing.T) {
 	}
 	if got := f.jobStates(t); len(got) != 2 || got[0][:len("gone")] != "gone" {
 		t.Fatalf("jobs %v, want the unbound job gone", got)
+	}
+}
+
+// A user's removal of a download whose failed-download cleanup was already
+// authorised takes the cleanup over before the client is asked: when the
+// delete fails, the next poll retries it as the user's, though
+// failed-download removal is off, and the user can still take it back.
+func TestAUserRemovalTakesOverAnAuthorisedFailedCleanup(t *testing.T) {
+	for _, retry := range []bool{true, false} {
+		t.Run(fmt.Sprintf("retry=%v", retry), func(t *testing.T) {
+			f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+			f.grab(t)
+			ctx := context.Background()
+			f.client.setItems(guardItem(firstAdded, download.ItemStatusFailed))
+			f.client.nextPoll(1<<30, nil, errors.New("client unavailable"))
+			_, _ = f.svc.RefreshMonitoredDownloads(ctx)
+			if _, err := f.st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_failed_downloads = 0`); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.removeFromQueueAndClient(t); err == nil {
+				t.Fatal("the delete failed, want the error")
+			}
+			if got := f.jobStates(t); len(got) != 1 || got[0] != fmt.Sprintf(`removal_authorised gen=%q removal="user"`, firstAdded.Format(time.RFC3339Nano)) {
+				t.Fatalf("jobs %v, want the removal the user's", got)
+			}
+			f.client.nextPoll(1<<30, nil, nil)
+			wantState, wantRemoved := "ignored", 0
+			if retry {
+				if _, err := f.svc.RefreshMonitoredDownloads(ctx); err != nil {
+					t.Fatal(err)
+				}
+				wantState, wantRemoved = "removed", 1
+			} else {
+				queueID := f.queueIDOf(t, guardItem(firstAdded, download.ItemStatusFailed).Title)
+				if err := f.svc.RemoveTrackedDownload(ctx, queueID, false, false, true); err != nil {
+					t.Fatalf("taking the removal back: %v", err)
+				}
+			}
+			if got := f.jobStates(t); len(got) != 1 || got[0][:len(wantState)] != wantState {
+				t.Fatalf("jobs %v, want %s", got, wantState)
+			}
+			if removed := f.client.snapshotRemoved(); len(removed) != wantRemoved {
+				t.Fatalf("removed %v, want %d removal", removed, wantRemoved)
+			}
+		})
 	}
 }

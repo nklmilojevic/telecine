@@ -181,3 +181,55 @@ func TestIntendRefusesRemovingTheEntryACaseOnlyRenamePublishes(t *testing.T) {
 		t.Fatalf("recorded ops: %v", got)
 	}
 }
+
+func TestIntendRefusesRemovingACaseOnlyRenamesEntryThroughAnotherSpellingOfItsDirectory(t *testing.T) {
+	e := newRealEnv(t)
+	from := e.write("library/M/movie.mkv", "release")
+	to := e.path("library/M/Movie.mkv")
+	if _, err := os.Lstat(to); err != nil {
+		t.Skip("the filesystem is case-sensitive")
+	}
+	removed := e.path("library/m/movie.mkv")
+	g := e.begin()
+	g.Rename(from, to)
+	g.Remove(removed)
+	if err := g.Intend(context.Background()); err == nil {
+		t.Fatalf("intend accepted a case-only rename with a removal of %q", removed)
+	}
+	_, _ = g.Close(context.Background())
+	assertContent(t, from, "release")
+	if got := e.statuses(); len(got) != 0 {
+		t.Fatalf("recorded ops: %v", got)
+	}
+}
+
+func TestIntendRefusesLeavingAFileAMoveTakesThroughTheOtherSpellingOfItsRoot(t *testing.T) {
+	e := newRealEnv(t)
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(e.root, link); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.write("library/A/movie.mkv", "release")
+	extra := e.write("library/A/extra.nfo", "extra")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(link))
+	for _, c := range []struct{ moved, left string }{
+		{filepath.Join(link, "library/A"), filepath.Join(real, "library/A/extra.nfo")},
+		{filepath.Join(real, "library/A"), filepath.Join(link, "library/A/extra.nfo")},
+	} {
+		g := beginWith(e, j)
+		g.MoveDir(c.moved, filepath.Join(link, "library/B"))
+		g.Leave(c.left)
+		if err := g.Intend(context.Background()); err == nil {
+			t.Fatalf("intend accepted moving %q while leaving %q", c.moved, c.left)
+		}
+		_, _ = g.Close(context.Background())
+	}
+	assertContent(t, extra, "extra")
+	if got := e.statuses(); len(got) != 0 {
+		t.Fatalf("recorded ops: %v", got)
+	}
+}

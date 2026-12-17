@@ -82,3 +82,44 @@ func TestARelativeRecycleBinStillTakesReplacedFiles(t *testing.T) {
 		}
 	}
 }
+
+// A relative bin with a parent step after a symlink names a directory that
+// cleaning the step away would not: an upgrade refuses it rather than
+// recycle into the working directory's folder of that name.
+func TestARelativeRecycleBinWithAParentStepIsRefused(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	base := mustEvalPath(t, t.TempDir())
+	elsewhere := filepath.Join(base, "elsewhere", "inner")
+	if err := os.MkdirAll(elsewhere, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(base)
+	imp := newTestImporter(env, func(c *importer.Config) { c.RecycleBinPath = "link/../recycle" })
+	var first *importer.ImportResult
+	for i, name := range []string{"Arrival.2016.720p.WEB-DL.x264-OLD", "Arrival.2016.1080p.BluRay.x264-NEW"} {
+		src := filepath.Join(env.downloadDir, name+".mkv")
+		generateTestVideo(t, src, 2+i, env.now.Add(-time.Minute))
+		res, err := imp.ImportDownload(ctx, importer.ImportRequest{DownloadID: name, Title: name, SourcePath: src, MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent})
+		if i == 0 {
+			if err != nil {
+				t.Fatalf("first import: %v", err)
+			}
+			first = res
+			continue
+		}
+		if err == nil {
+			t.Fatalf("upgrade recycled %v replaced %v; want the bin with a parent step refused", res.RecycledFiles, res.ReplacedFiles)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(base, "recycle")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the working directory's recycle folder = %v; want none made", err)
+	}
+	if _, err := os.Stat(first.DestinationPath); err != nil {
+		t.Fatalf("the library file the refused upgrade would replace: %v", err)
+	}
+}

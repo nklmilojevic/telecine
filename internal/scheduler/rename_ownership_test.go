@@ -259,3 +259,45 @@ func setSeasonFolderFormat(t *testing.T, f seriesRenameFixture, format string) {
 		t.Fatal(err)
 	}
 }
+
+// Stems pair as the scanner pairs them, lowercased: a linked video whose
+// stem differs only by a letter that case folding (but not lowercasing)
+// equates does not share the renamed video's subtitle, which moves with it.
+func TestRenameFilesComparesSiblingStemsAsTheScannerDoes(t *testing.T) {
+	f := newMovieRenameFixture(t, "cut.s.mkv")
+	elsewhere := filepath.Join(filepath.Dir(filepath.Dir(f.dir)), "other.mp4")
+	writeFile(t, elsewhere, "another video")
+	if err := os.Symlink(elsewhere, filepath.Join(f.dir, "cut.ſ.mp4")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(f.dir, "cut.s.en.srt"), "english")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v", n, err)
+	}
+	requireDir(t, f.dir, "Arrival (2016).en.srt", "Arrival (2016).mkv", "cut.ſ.mp4")
+}
+
+// A rename into another folder that already holds a hard link of the video
+// under its old name leaves that link a video of its own: the new name may
+// not take a subtitle there from it.
+func TestRenameFilesIntoAnotherFolderDoesNotTakeAHardLinksSubtitle(t *testing.T) {
+	f := newMovieRenameFixtureWithFormat(t, "old.mkv", "Cuts/old.extended")
+	cuts := filepath.Join(f.dir, "Cuts")
+	if err := os.MkdirAll(cuts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(f.dir, "old.mkv"), filepath.Join(cuts, "old.mkv")); err != nil {
+		t.Skipf("hard link: %v", err)
+	}
+	writeFile(t, filepath.Join(cuts, "old.extended.en.srt"), "the link's subtitle")
+
+	n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil)
+	if err == nil || n != 0 || !errors.Is(err, fsjournal.ErrDestinationExists) {
+		t.Fatalf("RenameFiles = %d, %v; want it refused for the link's subtitle", n, err)
+	}
+	requireDir(t, cuts, "old.extended.en.srt", "old.mkv")
+	if _, err := os.Stat(filepath.Join(f.dir, "old.mkv")); err != nil {
+		t.Fatalf("the video moved: %v", err)
+	}
+}
