@@ -98,10 +98,10 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 			}
 			queue, qerr := s.movieQueue(ctx)
 			if qerr != nil {
-				// Without the queue no release can be told apart from one
-				// already downloading: nothing more is grabbed.
-				res.GrabErrors = append(res.GrabErrors, qerr.Error())
-				break
+				// Without the queue a release already on its way would be
+				// grabbed again.
+				res.GrabErrors = append(res.GrabErrors, fmt.Sprintf("movie %d: %v", movie.ID, qerr))
+				continue
 			}
 			movieCtx.Queue = queuedMovieReleases(queue, state.movieByID)
 			if ferr := s.setMovieFreeSpace(&movieCtx, movie, freeSpace); ferr != nil {

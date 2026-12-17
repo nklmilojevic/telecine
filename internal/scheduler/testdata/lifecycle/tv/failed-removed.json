@@ -4,14 +4,42 @@
     "catalog": [],
     "client": {
       "added": [
-        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]"
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv] magnet:?xt=urn:btih:AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F\u0026dn=Fallout.S01E01.1080p.WEB-DL.x264-GRP"
       ],
       "marked": null,
       "removed": null
     },
     "events": [
-      "episodeGrabbed/created",
-      "queueUpdated/updated"
+      {
+        "event": "episodeGrabbed/created",
+        "resource": {
+          "episodeIds": [
+            1
+          ],
+          "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+          "queueId": 1269169957,
+          "seriesId": 1,
+          "state": "queued",
+          "status": "ok",
+          "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+        }
+      },
+      {
+        "event": "queueUpdated/updated",
+        "resource": [
+          {
+            "episodeIds": [
+              1
+            ],
+            "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
+            "queueId": 1269169957,
+            "seriesId": 1,
+            "state": "queued",
+            "status": "ok",
+            "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
@@ -112,6 +140,7 @@
     ],
     "queue": [
       {
+        "queueId": 1269169957,
         "id": "AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F",
         "downloadClientId": 1,
         "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP",
@@ -138,7 +167,6 @@
         },
         "addedAt": "2026-12-15T12:01:00Z",
         "updatedAt": "2026-12-15T12:01:00Z",
-        "queueId": 1269169957,
         "mediaType": "series",
         "seriesId": 1,
         "episodeIds": [
@@ -156,7 +184,7 @@
     "catalog": [],
     "client": {
       "added": [
-        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv]"
+        "Fallout.S01E01.1080p.WEB-DL.x264-GRP [tv] magnet:?xt=urn:btih:AC723EBF6D1BB5AF8A98A5B86D9EA5E58F67448F\u0026dn=Fallout.S01E01.1080p.WEB-DL.x264-GRP"
       ],
       "marked": null,
       "removed": [
@@ -167,7 +195,10 @@
       ]
     },
     "events": [
-      "queueUpdated/sync"
+      {
+        "event": "queueUpdated/sync",
+        "resource": []
+      }
     ],
     "files": null,
     "history": [
@@ -312,7 +343,7 @@
       "retried": 0
     },
     "searches": [
-      "t=tvsearch season=1 ep=1 tvdbid=424823"
+      "t=tvsearch cat=5000,5030,5040 season=1 ep=1 tvdbid=424823"
     ],
     "seriesBlocklist": [
       {

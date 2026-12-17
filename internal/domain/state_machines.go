@@ -101,6 +101,8 @@ type TrackedDownloadStatusMessage struct {
 
 // TrackedDownload tracks an active download from a download client through import.
 type TrackedDownload struct {
+	// QueueID is the ID of the download's queue entry.
+	QueueID            int64                          `json:"queueId"`
 	ID                 string                         `json:"id"`
 	DownloadClientID   int64                          `json:"downloadClientId"`
 	Title              string                         `json:"title"`

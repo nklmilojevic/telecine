@@ -242,6 +242,9 @@ func (t *lockTable) acquire(ctx context.Context, key lockKey) (func(), error) {
 // media's lock on st. It exists for tests, which use it to order a holder and
 // a waiter without sleeping; production code must not call it.
 func WaitForContention(ctx context.Context, st *store.Store, media Media) error {
+	if err := media.validate(); err != nil {
+		return err
+	}
 	return sharedLocks.waitForContention(ctx, lockKey{storeScope: storeScope(st), media: media})
 }
 

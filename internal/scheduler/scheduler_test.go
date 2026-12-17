@@ -43,6 +43,9 @@ type mockDownloadClient struct {
 	outputRoots    []string
 	testCalls      int
 	listCalls      int
+	// markMovesOut makes MarkItemAsImported take the item out of the
+	// listing, as a qBittorrent post-import category does.
+	markMovesOut bool
 }
 
 func (m *mockDownloadClient) Config() domain.DownloadClientConfig { return m.cfg }
@@ -97,6 +100,15 @@ func (m *mockDownloadClient) MarkItemAsImported(_ context.Context, downloadID st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.markedImported = append(m.markedImported, downloadID)
+	if m.markMovesOut {
+		filtered := m.items[:0]
+		for _, it := range m.items {
+			if !strings.EqualFold(it.DownloadID, downloadID) {
+				filtered = append(filtered, it)
+			}
+		}
+		m.items = filtered
+	}
 	return nil
 }
 
@@ -594,10 +606,9 @@ func TestRSSSyncGrabPollHardlinkImportWebhookLoop(t *testing.T) {
 		t.Fatalf("expected grabbed and imported history events, got %v", eventTypes)
 	}
 
-	// Verify the client removed the download once, without first giving it
-	// a post-import category.
+	// Verify RemoveItem called once; a removed item is not marked imported.
 	if len(mockClient.snapshotMarked()) != 0 || len(mockClient.snapshotRemoved()) != 1 {
-		t.Fatalf("expected RemoveItem called once and MarkItemAsImported never, marked=%v removed=%v", mockClient.snapshotMarked(), mockClient.snapshotRemoved())
+		t.Fatalf("expected RemoveItem called once and no MarkItemAsImported, marked=%v removed=%v", mockClient.snapshotMarked(), mockClient.snapshotRemoved())
 	}
 
 	// Verify webhooks delivered for Grab and Download.

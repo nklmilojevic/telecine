@@ -237,7 +237,8 @@ func (s *Service) SearchEpisodes(ctx context.Context, episodeIDs []int64, isUser
 		}
 		tvCtx, err := s.buildTVEvalContext(ctx, tvState, criteria)
 		if err != nil {
-			return grabbed, errors.Join(append(grabErrs, err)...)
+			grabErrs = append(grabErrs, err)
+			continue
 		}
 
 		g, newlyGrabbed, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, alreadyGrabbed)
@@ -348,7 +349,8 @@ func (s *Service) MissingEpisodeSearch(ctx context.Context, seriesID int64, isUs
 
 		tvCtx, err := s.buildTVEvalContext(ctx, tvState, criteria)
 		if err != nil {
-			return grabbed, errors.Join(append(grabErrs, err)...)
+			grabErrs = append(grabErrs, err)
+			continue
 		}
 		g, newlyGrabbed, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, alreadyGrabbed)
 		if grabErr != nil {

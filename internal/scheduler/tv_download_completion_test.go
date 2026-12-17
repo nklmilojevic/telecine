@@ -113,7 +113,6 @@ func TestTVPollRequiresCommittedEpisodesAndUnambiguousSidecarsBeforeCompletion(t
 				seedFakeVideoFile(t, restoreEpisode, "episode two", now.Add(-time.Minute))
 				result := poll()
 				marked, removed := dlClient.snapshotMarked(), dlClient.snapshotRemoved()
-				// Removed without first taking a post-import category.
 				if result.Imported != 1 || result.Blocked != 0 || len(marked) != 0 || len(removed) != 1 {
 					t.Fatalf("poll after remaining episode arrived = %+v, marked = %v, removed = %v", result, marked, removed)
 				}

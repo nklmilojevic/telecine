@@ -47,7 +47,8 @@ func TestIndexerProxyRoutingForMovieRSSSearchAndGrabs(t *testing.T) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/download/"):
 			w.Header().Set("Content-Type", "application/x-bittorrent")
-			// Each path is its own torrent, with its own info hash.
+			// Each path is its own torrent: a movie and a TV grab of one
+			// torrent would be one client item.
 			name := path.Base(r.URL.Path)
 			_, _ = fmt.Fprintf(w, "d8:announce15:http://test.org4:infod6:lengthi1024e4:name%d:%s12:piece lengthi16384e6:pieces20:01234567890123456789ee", len(name), name)
 		default:

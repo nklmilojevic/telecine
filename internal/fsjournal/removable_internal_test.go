@@ -42,3 +42,37 @@ func (i fakeInfo) Mode() fs.FileMode  { return i.mode }
 func (i fakeInfo) ModTime() time.Time { return time.Time{} }
 func (i fakeInfo) IsDir() bool        { return i.mode.IsDir() }
 func (i fakeInfo) Sys() any           { return i.st }
+
+// CAP_FOWNER overrides the sticky bit only for an entry whose owner and
+// group both map into the caller's user namespace.
+func TestTheStickyOverrideNeedsTheEntrysIDsMapped(t *testing.T) {
+	const service, other, unmapped = 1000, 2000, 65534
+	sticky := fakeInfo{mode: fs.ModeDir | fs.ModeSticky | 0o777, st: &syscall.Stat_t{Uid: other}}
+	nsMap := "0 100000 65536"
+	caller := stickyCaller{euid: service, overrides: true, mapped: func(uid, gid uint32) bool {
+		return idMapped(nsMap, uid, unmapped) && idMapped(nsMap, gid, unmapped)
+	}}
+	for _, c := range []struct {
+		name     string
+		uid, gid uint32
+		want     bool
+	}{
+		{"an entry whose IDs map", other, other, true},
+		{"an entry whose group does not map", other, unmapped, false},
+		{"an entry whose owner does not map", unmapped, other, false},
+	} {
+		entry := fakeInfo{mode: 0o644, st: &syscall.Stat_t{Uid: c.uid, Gid: c.gid}}
+		if got := caller.mayRemove(sticky, entry); got != c.want {
+			t.Errorf("%s: removal allowed = %v, want %v", c.name, got, c.want)
+		}
+	}
+	initial := "         0          0 4294967295\n"
+	if !idMapped(initial, unmapped, unmapped) || !idMapped(initial, 0, unmapped) {
+		t.Error("the initial namespace maps every ID")
+	}
+	for _, bad := range []string{"", "0 0", "x 0 1"} {
+		if idMapped(bad, 0, unmapped) {
+			t.Errorf("map %q must map nothing", bad)
+		}
+	}
+}

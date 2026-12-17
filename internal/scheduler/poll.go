@@ -213,7 +213,7 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
-	tvState, err := s.loadTVDecisionState(ctx, nil, nil)
+	tvState, err := s.loadTVLibraryState(ctx)
 	if err != nil {
 		return DownloadPollResult{}, err
 	}
@@ -353,16 +353,20 @@ type importerInputs struct {
 	mappings    []domain.RemotePathMapping
 	settings    loadedSettings
 	qDefs       map[int]domain.QualityDefinition
-	cfs         []domain.CustomFormat
+	cfs         map[domain.MediaType][]domain.CustomFormat
 	allowedDirs []string
 }
 
+// loadImporterInputs loads what importers of mediaTypes need: the custom
+// formats of those media only, so a movie format that cannot be read does
+// not stop a TV import or rename.
 func (s *Service) loadImporterInputs(
 	ctx context.Context,
 	mappings []domain.RemotePathMapping,
 	hasMappings bool,
 	settings loadedSettings,
 	hasSettings bool,
+	mediaTypes ...domain.MediaType,
 ) (importerInputs, error) {
 	movieRoots, err := s.loadMediaRootFolders(ctx, domain.MediaTypeMovie)
 	if err != nil {
@@ -388,9 +392,11 @@ func (s *Service) loadImporterInputs(
 	if err != nil {
 		return importerInputs{}, err
 	}
-	cfs, err := s.loadCustomFormats(ctx)
-	if err != nil {
-		return importerInputs{}, err
+	cfs := make(map[domain.MediaType][]domain.CustomFormat, len(mediaTypes))
+	for _, mt := range mediaTypes {
+		if cfs[mt], err = s.loadCustomFormatsByMediaType(ctx, mt); err != nil {
+			return importerInputs{}, err
+		}
 	}
 	return importerInputs{
 		movieRoots:  movieRoots,
@@ -420,7 +426,7 @@ func (s *Service) buildImporterWithInputs(inputs importerInputs, mediaType domai
 	cfg.AllowedDownloadDirs = inputs.allowedDirs
 	cfg.RemotePathMappings = inputs.mappings
 	cfg.NamingConfig = inputs.settings.naming
-	cfg.CustomFormats = inputs.cfs
+	cfg.CustomFormats = inputs.cfs[mediaType]
 	cfg.Clock = s.nowFn
 	if s.readinessAge > 0 {
 		cfg.ReadinessAge = s.readinessAge
@@ -440,7 +446,7 @@ func (s *Service) buildPollImporters(
 	if s.customImporter != nil {
 		return s.customImporter, s.customImporter, nil
 	}
-	inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true)
+	inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true, domain.MediaTypeMovie, domain.MediaTypeSeries)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -461,7 +467,7 @@ func (s *Service) buildImporterForMediaType(ctx context.Context, mediaType domai
 	if s.customImporter != nil {
 		return s.customImporter, nil
 	}
-	inputs, err := s.loadImporterInputs(ctx, nil, false, loadedSettings{}, false)
+	inputs, err := s.loadImporterInputs(ctx, nil, false, loadedSettings{}, false, mediaType)
 	if err != nil {
 		return nil, err
 	}

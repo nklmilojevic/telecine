@@ -1,0 +1,72 @@
+package importer
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+func TestMissingFileBackupsReportsEachBackupOnceAndOnlyAVideosOwn(t *testing.T) {
+	seriesDir := t.TempDir()
+	var rows []sqlc.EpisodeFile
+	var dirs []string
+	for i, season := range []string{"Season 01", "Season 02"} {
+		dir := filepath.Join(seriesDir, season)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		video := filepath.Join(dir, "Ep.mkv")
+		if err := os.WriteFile(video, []byte("video"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, sqlc.EpisodeFile{ID: int64(i + 1), Path: video})
+		dirs = append(dirs, dir)
+	}
+	write := func(path string) string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	// The same backup name in both seasons; recovery already reported the
+	// first.
+	reported := write(filepath.Join(dirs[0], "Ep.en.srt"+BackupFileSuffix))
+	second := write(filepath.Join(dirs[1], "Ep.en.srt"+BackupFileSuffix))
+	// A file that only shares the suffix is not a video's backup.
+	write(filepath.Join(dirs[1], "notes.txt"+BackupFileSuffix))
+	// A backup whose name a released version shortened keeps no original
+	// name to restore it to.
+	long := "Ep.commentary." + strings.Repeat("x", 250) + ".srt"
+	shortened := write(suffixedPathForDest(filepath.Join(dirs[1], long), BackupFileSuffix))
+	if len(filepath.Base(shortened)) != maxTempNameLen {
+		t.Fatalf("shortened backup %q is %d bytes", filepath.Base(shortened), len(filepath.Base(shortened)))
+	}
+
+	kept, err := missingFileBackups(rows, seriesDir, []fsjournal.Problem{{Path: reported, Reason: "refused"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]fsjournal.Problem)
+	for _, p := range kept {
+		byName[resolvedBackupKey(p.Path)] = p
+	}
+	if len(kept) != 2 {
+		t.Fatalf("kept = %+v; want the second season's backup and the shortened one", kept)
+	}
+	if p, ok := byName[resolvedBackupKey(second)]; !ok || !strings.Contains(p.Reason, "Ep.en.srt") {
+		t.Fatalf("kept = %+v; want %q with the subtitle to restore it to", kept, second)
+	}
+	p, ok := byName[resolvedBackupKey(shortened)]
+	if !ok {
+		t.Fatalf("kept = %+v; want the shortened backup %q", kept, shortened)
+	}
+	stripped := strings.TrimSuffix(filepath.Base(shortened), BackupFileSuffix)
+	if strings.Contains(p.Reason, stripped) || !strings.Contains(p.Reason, "not known") {
+		t.Fatalf("reason %q must say the original name is not known, not name %q", p.Reason, stripped)
+	}
+}

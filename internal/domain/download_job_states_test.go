@@ -345,10 +345,14 @@ func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
 	if next, err := unknown.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" {
 		t.Fatalf("dropping a user removal of unknown generation = %+v, %v; want ignored", next, err)
 	}
-	// The user may dismiss any authorised removal that is stuck: it is
-	// dropped, and the item stays in its client.
+	// The user may dismiss any authorised removal that is stuck, and the
+	// client may refuse one as read-only: it is dropped, and the item
+	// stays in its client.
+	bound := domain.DownloadJobFacts{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser}
+	if next, err := bound.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" || next.Generation != gen {
+		t.Fatalf("dropping a user removal of a known generation = %+v, %v; want ignored", next, err)
+	}
 	for _, j := range []domain.DownloadJobFacts{
-		{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser},
 		{State: removalAuthorised, Removal: domain.DownloadJobRemovalFailed},
 		facts(removalAuthorised),
 	} {

@@ -409,6 +409,7 @@ func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
 
 	imp := newTVTestImporter(env)
 	var preflight []string
+	planned := make(map[string]importer.EpisodeCandidateAssessment)
 	res, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
 		Series:              env.series,
 		Episodes:            env.episodes,
@@ -419,6 +420,7 @@ func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
 		ExtraFileExtensions: []string{".nfo"},
 		ValidateCandidates: func(candidates []importer.EpisodeCandidateAssessment) error {
 			for _, c := range candidates {
+				planned[c.SourcePath] = c
 				for _, sc := range c.Sidecars {
 					preflight = append(preflight, sc.Source)
 				}
@@ -434,6 +436,28 @@ func TestImportSeasonPackWithSampleAndSidecarSubtitles(t *testing.T) {
 	slices.Sort(preflight)
 	if !slices.Equal(preflight, wantSidecars) {
 		t.Fatalf("planned sidecars: %v, want %v", preflight, wantSidecars)
+	}
+	// Each sidecar is planned beside its own episode, named after it, and
+	// placed as its video is.
+	for video, want := range map[string]map[string]string{
+		ep1Src: {mustEvalPath(t, sub1Src): ".en.srt", mustEvalPath(t, nfo1Src): ".nfo"},
+		ep2Src: {mustEvalPath(t, sub2Src): ".srt"},
+		ep3Src: {},
+	} {
+		c, ok := planned[mustEvalPath(t, video)]
+		if !ok {
+			t.Fatalf("no candidate planned for %q: %v", video, slices.Collect(maps.Keys(planned)))
+		}
+		if len(c.Sidecars) != len(want) {
+			t.Fatalf("%q planned sidecars %+v, want %v", filepath.Base(video), c.Sidecars, want)
+		}
+		stem := strings.TrimSuffix(c.DestinationPath, filepath.Ext(c.DestinationPath))
+		for _, sc := range c.Sidecars {
+			tail, ok := want[sc.Source]
+			if !ok || sc.Destination != stem+tail || sc.Mode != importer.TransferModeHardlink {
+				t.Fatalf("%q planned sidecar %+v; want %q at %q by hardlink", filepath.Base(video), sc, sc.Source, stem+tail)
+			}
+		}
 	}
 	if len(res.ImportedFiles) != 3 {
 		t.Fatalf("expected 3 imported episodes, got %d (skipped=%+v)", len(res.ImportedFiles), res.SkippedFiles)
@@ -3492,10 +3516,12 @@ func TestEpisodeMoveRejectsACopyThatDiffersFromItsSource(t *testing.T) {
 	cfg := importer.DefaultConfig()
 	cfg.AllowedDownloadDirs = []string{env.downloadDir}
 	cfg.Clock = func() time.Time { return env.now }
-	cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), func(op, from, _ string) error {
+	var published string
+	cfg.FS = hookfs.CrossDevice(mustEvalPath(t, env.downloadDir), func(op, from, to string) error {
 		if info, err := os.Lstat(from); err == nil && info.Mode().IsRegular() && op == "rename" && strings.HasSuffix(from, fsjournal.TempFileSuffix) {
 			// The copy is corrupted before it is published; a directory
 			// published the same way is left alone.
+			published = to
 			return os.WriteFile(from, []byte("copied video"), 0o644)
 		}
 		return nil
@@ -3503,7 +3529,7 @@ func TestEpisodeMoveRejectsACopyThatDiffersFromItsSource(t *testing.T) {
 	prober := funcProber(func(context.Context, string) (*domain.MediaInfo, error) {
 		return &domain.MediaInfo{RuntimeSeconds: 3600}, nil
 	})
-	_, err := importer.New(env.store, prober, nil, cfg).ImportEpisodeDownload(t.Context(), importer.ImportEpisodeRequest{
+	res, err := importer.New(env.store, prober, nil, cfg).ImportEpisodeDownload(t.Context(), importer.ImportEpisodeRequest{
 		Series: env.series, Episodes: env.episodes, SourcePath: source, Naming: testTVNamingConfig(),
 		Mode: importer.TransferModeMove, CanMoveFiles: true,
 	})
@@ -3515,6 +3541,19 @@ func TestEpisodeMoveRejectsACopyThatDiffersFromItsSource(t *testing.T) {
 	}
 	if rows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(t.Context(), env.series.ID); err != nil || len(rows) != 0 {
 		t.Fatalf("mismatched copy must not be committed: rows=%+v, err=%v", rows, err)
+	}
+	if published == "" {
+		t.Fatal("the copy was never published")
+	}
+	// The copy changed after the journal staged it, so the rollback cannot
+	// prove it is the file it wrote: it is kept, and reported (I6).
+	if _, err := os.Lstat(published); err == nil {
+		kept := res != nil && slices.ContainsFunc(res.Kept, func(p fsjournal.Problem) bool { return p.Path == published })
+		if !kept {
+			t.Fatalf("the rejected copy %q is left in the library unreported: kept = %+v", published, res)
+		}
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
 }
 
@@ -3766,11 +3805,26 @@ func TestEpisodeSubtitlesCommitOrRollBackWithTheirVideo(t *testing.T) {
 		CanMoveFiles: true,
 		Naming:       testTVNamingConfig(),
 	}
-	imp := newTVTestImporter(env)
+	season := filepath.Join(mustEvalPath(t, env.series.Path), "Season 01")
+	// The rollback finds the subtitle placed: it takes it out of the library
+	// holding the download's bytes.
+	placedSubtitle := false
+	imp := newTVTestImporter(env, func(c *importer.Config) {
+		c.FS = hookfs.New(func(op, from, _ string) error {
+			if (op == "remove" || op == "rename") && filepath.Dir(from) == season && strings.HasSuffix(from, ".en.srt") {
+				if got, err := os.ReadFile(from); err == nil && string(got) == subtitleText {
+					placedSubtitle = true
+				}
+			}
+			return nil
+		})
+	})
 	if _, err := importEpisode(t, env.store, imp, ctx, req); err == nil || !strings.Contains(err.Error(), "simulated commit failure") {
 		t.Fatalf("expected the commit to fail, got %v", err)
 	}
-	season := filepath.Join(mustEvalPath(t, env.series.Path), "Season 01")
+	if !placedSubtitle {
+		t.Fatal("the subtitle was not placed before the commit that failed")
+	}
 	if left, err := filepath.Glob(filepath.Join(season, "*S01E01*")); err != nil || len(left) != 0 {
 		t.Fatalf("a failed commit left files in the library: %v %v", left, err)
 	}
@@ -3778,6 +3832,12 @@ func TestEpisodeSubtitlesCommitOrRollBackWithTheirVideo(t *testing.T) {
 		if _, err := os.Lstat(p); err != nil {
 			t.Fatalf("a failed commit touched source %q: %v", p, err)
 		}
+	}
+	if rows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID); err != nil || len(rows) != 0 {
+		t.Fatalf("a failed commit left episode files catalogued: %+v, %v", rows, err)
+	}
+	if ep, err := env.store.ReadQueries().GetEpisode(ctx, env.episodes[0].ID); err != nil || ep.EpisodeFileID.Valid {
+		t.Fatalf("a failed commit left E01 linked: %+v, %v", ep.EpisodeFileID, err)
 	}
 
 	if _, err := env.store.WriterDB().ExecContext(ctx, `DROP TRIGGER fail_atomic;`); err != nil {

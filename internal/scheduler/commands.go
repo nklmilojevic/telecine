@@ -272,10 +272,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		ids := normalizeIDList(body.MovieID, body.MovieIDs)
 		count, err := svc.RescanMovies(ctx, ids)
-		if err != nil {
-			return "", partialProgress(err, count, "Rescanned %d movie(s)")
-		}
-		return fmt.Sprintf("Rescanned %d movie(s)", count), nil
+		return rescanResult(count, "movie(s)", err)
 	})
 	r.RegisterHandler(CommandRssSync, func(ctx context.Context, _ domain.Command) (string, error) {
 		res, err := svc.RssSync(ctx)
@@ -413,10 +410,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
 		count, err := svc.RescanSeries(ctx, ids)
-		if err != nil {
-			return "", partialProgress(err, count, "Rescanned %d series")
-		}
-		return fmt.Sprintf("Rescanned %d series", count), nil
+		return rescanResult(count, "series", err)
 	})
 	r.RegisterHandler(CommandRenameSeries, func(ctx context.Context, cmd domain.Command) (string, error) {
 		var body RenameSeriesBody

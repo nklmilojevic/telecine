@@ -404,8 +404,8 @@ func TestTVSingleFileSidecarPlanningPropagatesReadDirError(t *testing.T) {
 	}
 	// The message is the sidecar listing's own, naming the video whose
 	// folder it could not read.
-	if !strings.Contains(joined, "list subtitles beside") || !strings.Contains(joined, filepath.Base(vidPath)) {
-		t.Fatalf("expected StatusMessages to name the failed subtitle listing beside %q, got: %q", vidPath, joined)
+	if !strings.Contains(joined, "list sidecars beside") || !strings.Contains(joined, filepath.Base(vidPath)) {
+		t.Fatalf("expected StatusMessages to name the failed sidecar listing beside %q, got: %q", vidPath, joined)
 	}
 }
 

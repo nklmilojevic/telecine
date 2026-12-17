@@ -9,6 +9,7 @@
     },
     "events": null,
     "files": [
+      "movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
       "movies/Zodiac (2007)/Zodiac.2007.1080p.WEB-DL.x264-GRP.mkv"
     ],
     "history": [],
@@ -35,9 +36,13 @@
     },
     "error": "movie 1: unconverted pre-journal cleanup is pending: importer:pending_cleanup:movie:1; see the startup report",
     "events": [
-      "movieFile/sync"
+      {
+        "event": "movieFile/sync",
+        "resource": {}
+      }
     ],
     "files": [
+      "movies/Dune (2021)/Dune.2021.1080p.WEB-DL.x264-GRP.mkv",
       "movies/Zodiac (2007)/Zodiac.2007.1080p.WEB-DL.x264-GRP.mkv"
     ],
     "history": [],

@@ -9,10 +9,10 @@ import (
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 )
 
-// While a client's reused ID shows both its old and its new item, the
-// queue item names both: removing it touches neither. Once the old item
-// is gone, the removal removes the new one.
-func TestQueueRemovalOfAReusedIDWaitsForTheOlderItemToGo(t *testing.T) {
+// While a client's reused ID shows both its old and its new item, each
+// job has its own queue entry. Removing the old job's entry never touches
+// the new item; removing the new job's entry removes it.
+func TestQueueRemovalOfAReusedIDReachesOnlyTheRowsJob(t *testing.T) {
 	w := newGoldenWorld(t, goldenMovie)
 	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
 	w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
@@ -26,18 +26,33 @@ func TestQueueRemovalOfAReusedIDWaitsForTheOlderItemToGo(t *testing.T) {
 	if n := len(w.rows(`SELECT id FROM download_jobs WHERE state = 'downloading'`)); n != 2 {
 		t.Fatalf("live jobs = %d, want the old and the new generation", n)
 	}
-	queueID := scheduler.QueueItemID(w.clientID, goldenHash(title))
-	if err := w.svc.RemoveTrackedDownload(w.ctx, queueID, true, false, true); !errors.Is(err, scheduler.ErrTrackedDownloadAmbiguous) {
-		t.Fatalf("remove = %v, want it refused as ambiguous", err)
+	oldID := scheduler.QueueItemID(w.clientID, goldenHash(title))
+	var newID int64
+	for _, td := range w.svc.TrackedDownloads() {
+		if td.QueueID != oldID {
+			newID = td.QueueID
+		}
+	}
+	if newID == 0 {
+		t.Fatalf("queue = %+v, want the new job under its own queue ID", w.svc.TrackedDownloads())
+	}
+	if err := w.svc.RemoveTrackedDownload(w.ctx, oldID, true, false, true); err != nil {
+		t.Fatalf("remove the old job's entry = %v", err)
 	}
 	if removed := w.client.snapshotRemovals(); len(removed) != 0 {
-		t.Fatalf("removed %v while the queue item named two downloads", removed)
+		t.Fatalf("removed %v for the old job, whose item the client no longer has", removed)
 	}
-	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
-		t.Fatal(err)
+	// The new job is the only one left under the ID: its entry is now the
+	// download's own.
+	queue := w.svc.TrackedDownloads()
+	if len(queue) != 1 || queue[0].QueueID != oldID {
+		t.Fatalf("queue = %+v, want only the new job, under the download's queue ID", queue)
 	}
-	if err := w.svc.RemoveTrackedDownload(w.ctx, queueID, true, false, true); err != nil {
-		t.Fatalf("remove once the old item is gone = %v", err)
+	if err := w.svc.RemoveTrackedDownload(w.ctx, newID, true, false, true); !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
+		t.Fatalf("remove by the new job's former entry = %v, want not found", err)
+	}
+	if err := w.svc.RemoveTrackedDownload(w.ctx, queue[0].QueueID, true, false, true); err != nil {
+		t.Fatalf("remove the new job's entry = %v", err)
 	}
 	if removed := w.client.snapshotRemovals(); len(removed) != 1 {
 		t.Fatalf("removed = %v, want the new item", removed)
@@ -60,10 +75,13 @@ func TestAUserRemovalOfAnUnknownGenerationLeavesAnotherJobsItem(t *testing.T) {
 		VALUES (?, ?, ?, 'external', 'movie', ?, 'ignored', 't', 't', 't')`, w.clientID, id, at, w.movie.ID)
 	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
 
-	if err := w.svc.RemoveTrackedDownload(w.ctx, scheduler.QueueItemID(w.clientID, id), true, false, true); err == nil {
-		t.Fatal("removed another job's item for a job of unknown generation")
+	if err := w.svc.RemoveTrackedDownload(w.ctx, scheduler.QueueItemID(w.clientID, id), true, false, true); err != nil {
+		t.Fatalf("remove = %v", err)
 	}
 	if removed := w.client.snapshotRemovals(); len(removed) != 0 {
-		t.Fatalf("removed %v", removed)
+		t.Fatalf("removed another job's item for a job of unknown generation: %v", removed)
+	}
+	if rows := w.rows(`SELECT state FROM download_jobs WHERE generation = '` + at + `'`); len(rows) != 1 || rows[0]["state"] != "ignored" {
+		t.Fatalf("the item's own job = %v, want it untouched", rows)
 	}
 }

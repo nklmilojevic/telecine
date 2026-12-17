@@ -159,6 +159,45 @@ type tvDecisionState struct {
 }
 
 func (s *Service) loadTVDecisionState(ctx context.Context, idxMap map[int64]domain.IndexerConfig, proxies []domain.IndexerProxyConfig) (tvDecisionState, error) {
+	st, err := s.loadTVLibraryState(ctx)
+	if err != nil {
+		return tvDecisionState{}, err
+	}
+	histRecords, err := s.loadHistoryRecords(ctx) //nolint:forbidigo // the decision engine weighs past grabs and failures (design decision 10)
+	if err != nil {
+		return tvDecisionState{}, err
+	}
+	for _, hr := range histRecords {
+		if hr.SeriesID == nil || *hr.SeriesID <= 0 {
+			continue
+		}
+		var epID int64
+		if hr.EpisodeID != nil {
+			epID = *hr.EpisodeID
+		}
+		st.history = append(st.history, decision.EpisodeHistoryRecord{
+			ID:          hr.ID,
+			SeriesID:    *hr.SeriesID,
+			EpisodeID:   epID,
+			SourceTitle: hr.SourceTitle,
+			Quality:     hr.Quality,
+			Languages:   hr.Languages,
+			EventType:   hr.EventType,
+			DownloadID:  hr.DownloadID,
+			Date:        hr.Date,
+		})
+	}
+	if st.blocklist, err = s.loadSeriesBlocklist(ctx); err != nil {
+		return tvDecisionState{}, err
+	}
+	st.indexers, st.proxies = idxMap, proxies
+	return st, nil
+}
+
+// loadTVLibraryState is the TV state the download poll imports against:
+// the library, profiles, formats and settings, without the history and
+// blocklist only release decisions weigh.
+func (s *Service) loadTVLibraryState(ctx context.Context) (tvDecisionState, error) {
 	seriesByID, seriesList, err := s.loadAllSeries(ctx)
 	if err != nil {
 		return tvDecisionState{}, err
@@ -221,35 +260,6 @@ func (s *Service) loadTVDecisionState(ctx context.Context, idxMap map[int64]doma
 	if err != nil {
 		return tvDecisionState{}, err
 	}
-	histRecords, err := s.loadHistoryRecords(ctx) //nolint:forbidigo // the decision engine weighs past grabs and failures (design decision 10)
-	if err != nil {
-		return tvDecisionState{}, err
-	}
-	var tvHistory []decision.EpisodeHistoryRecord
-	for _, hr := range histRecords {
-		if hr.SeriesID == nil || *hr.SeriesID <= 0 {
-			continue
-		}
-		var epID int64
-		if hr.EpisodeID != nil {
-			epID = *hr.EpisodeID
-		}
-		tvHistory = append(tvHistory, decision.EpisodeHistoryRecord{
-			ID:          hr.ID,
-			SeriesID:    *hr.SeriesID,
-			EpisodeID:   epID,
-			SourceTitle: hr.SourceTitle,
-			Quality:     hr.Quality,
-			Languages:   hr.Languages,
-			EventType:   hr.EventType,
-			DownloadID:  hr.DownloadID,
-			Date:        hr.Date,
-		})
-	}
-	blocklist, err := s.loadSeriesBlocklist(ctx)
-	if err != nil {
-		return tvDecisionState{}, err
-	}
 	settings, err := s.loadSettings(ctx)
 	if err != nil {
 		return tvDecisionState{}, err
@@ -267,14 +277,12 @@ func (s *Service) loadTVDecisionState(ctx context.Context, idxMap map[int64]doma
 		profiles:             profiles,
 		definitions:          defs,
 		formats:              cfs,
-		history:              tvHistory,
-		blocklist:            blocklist,
-		indexers:             idxMap,
-		proxies:              proxies,
 		settings:             settings,
 	}, nil
 }
 
+// buildTVEvalContext fails when the TV queue cannot be read: without it a
+// release already on its way would be grabbed again.
 func (s *Service) buildTVEvalContext(ctx context.Context, st tvDecisionState, criteria *decision.EpisodeSearchCriteria) (decision.EpisodeDecisionContext, error) {
 	queue, err := s.tvQueue(ctx)
 	if err != nil {

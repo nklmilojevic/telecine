@@ -46,6 +46,9 @@ func dirsSynced(fsys pathFS, root, dir string, create bool) error {
 		if err != nil {
 			return err
 		}
+		if ok && info.Mode()&fs.ModeSymlink != 0 {
+			return refuse("%q: %w", d, ErrSymlinkInPath)
+		}
 		if ok && !info.IsDir() {
 			return fmt.Errorf("%q is not a directory", d)
 		}
@@ -114,6 +117,28 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 	return fsys.Remove(from)
 }
 
+// sourceOpenError is a copy that could not open its source.
+type sourceOpenError struct{ err error }
+
+func (e *sourceOpenError) Error() string { return e.err.Error() }
+func (e *sourceOpenError) Unwrap() error { return e.err }
+
+// copyMeta is which metadata a copy takes from its source.
+type copyMeta uint8
+
+const (
+	// copyFresh gives the copy a new file's mode under the umask.
+	copyFresh copyMeta = iota
+	// copyPreserve gives the copy the source's permissions and
+	// modification time, and its owner, group and extended attributes
+	// where the service may set them.
+	copyPreserve
+	// copyNoBroader gives the copy a new file's mode, less whatever the
+	// source denies others: it stands in for a link or rename, which
+	// would have kept the source's mode.
+	copyNoBroader
+)
+
 // copyAtomic copies src to the temp file tmp next to dst, syncs its data, and
 // publishes it at dst without replacing anything. It does not make dst's
 // directory entry durable: the caller syncs filepath.Dir(dst) before
@@ -121,20 +146,20 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 // was captured from, before and after the copy, and the copied bytes must
 // hash to want's digest when it has one; the returned identity carries the
 // digest of what was copied. It never touches an entry it did not create: an
-// occupied temp path fails the copy. preserve gives the copy the source's
-// permissions and modification time, and its owner, group and extended
-// attributes where the service may set them. staged, when set, receives the
+// occupied temp path fails the copy. meta says which metadata the copy
+// takes from the source. staged, when set, receives the
 // identity of the synced temp file and the open source and copy before it
 // is published, and made, when
 // set, the device and inode of the temp file as soon as it exists,
 // before anything is written to it; an error from either stops the copy.
-func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, preserve bool, made func(sysID string) error, staged func(id Identity, src, dst File) error) (Identity, error) {
+func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Identity, meta copyMeta, made func(sysID string) error, staged func(id Identity, src, dst File) error) (Identity, error) {
+	preserve := meta == copyPreserve
 	if err := ctx.Err(); err != nil {
 		return Identity{}, err
 	}
 	in, err := fsys.Open(src)
 	if err != nil {
-		return Identity{}, fmt.Errorf("open source %q: %w", src, err)
+		return Identity{}, &sourceOpenError{fmt.Errorf("open source %q: %w", src, err)}
 	}
 	defer func() { _ = in.Close() }()
 	unchanged := func() (fs.FileInfo, error) {
@@ -155,8 +180,12 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 	// A copy that takes its source's mode is owner-only until it has it, so
 	// no one the source denied can read the bytes while they are written.
 	perm := fs.FileMode(0o644)
-	if preserve {
+	switch meta {
+	case copyPreserve:
 		perm = 0o600
+	case copyNoBroader:
+		// Others get no access the source does not give them.
+		perm = perm&srcInfo.Mode().Perm() | 0o600
 	}
 	out, err := fsys.CreateExcl(tmp, perm)
 	if err != nil {

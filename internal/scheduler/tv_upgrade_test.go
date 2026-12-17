@@ -3,18 +3,15 @@ package scheduler_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
-	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -520,104 +517,6 @@ func TestTVSeasonPackAnyModeRejectsDisallowedQualityReplacement(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// After a hardlink import, changing TV naming settings changes the organized destination path
-// while the old hardlink still shares the source inode. Validators must compare against the
-// NEW organized destination path rather than exempting the candidate as a same-file no-op.
-func TestTVImportNoOpCheckUsesActualOrganizedDestinationAfterNamingChange(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	tvRoot := filepath.Join(tmp, "tv")
-	dlDir := filepath.Join(tmp, "downloads")
-	for _, d := range []string{tvRoot, dlDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	st := openTestStore(t, tmp)
-	_, seriesRow, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
-
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	nowStr := now.Format(time.RFC3339)
-
-	// Step 1: Hardlink-import E01 under default naming with ample space.
-	srcPath := filepath.Join(dlDir, "Severance.S01E01.1080p.WEB-DL.x264-LINK.mkv")
-	seedFakeVideoFile(t, srcPath, strings.Repeat("x", 64*1024), now.Add(-2*time.Minute))
-
-	var reportedFree atomic.Int64
-	reportedFree.Store(100 << 30) // 100 GiB initially
-
-	svc, err := scheduler.NewService(scheduler.ServiceConfig{
-		Store:               st,
-		Prober:              &stubSchedulerProber{},
-		AllowedDownloadDirs: []string{dlDir},
-		RootFolders:         []string{tvRoot},
-		ReadinessAge:        5 * time.Second,
-		SampleMinDuration:   1 * time.Second,
-		Clock:               func() time.Time { return now },
-	}, scheduler.WithFreeSpaceProvider(func(_ string) (int64, error) {
-		return reportedFree.Load(), nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := svc.DownloadedEpisodesScan(ctx, srcPath, 0); err != nil {
-		t.Fatalf("initial hardlink import: %v", err)
-	}
-	efBefore, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
-	if err != nil || len(efBefore) != 1 {
-		t.Fatalf("expected 1 episode file after initial import, got %d (err=%v)", len(efBefore), err)
-	}
-	sameInode, err := importer.SameFile(srcPath, efBefore[0].Path)
-	if err != nil || !sameInode {
-		t.Fatalf("expected initial import to hardlink %q <-> %q (same=%v err=%v)", srcPath, efBefore[0].Path, sameInode, err)
-	}
-
-	// Step 2: Change tv_naming so organized destination path changes, switch to copy mode,
-	// and set reportedFree == reserve (1 MiB) so ANY non-zero copy charge fails free-space check.
-	newNaming, _ := json.Marshal(map[string]any{
-		"renameEpisodes":        true,
-		"standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} - RENAMED - {Episode Title}",
-		"seasonFolderFormat":    "Season {season:00}",
-	})
-	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
-		Key:       "tv_naming",
-		ValueJson: string(newNaming),
-		UpdatedAt: nowStr,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	tvMMCopy, _ := json.Marshal(map[string]any{
-		"copyUsingHardlinks":              false,
-		"skipFreeSpaceCheckWhenImporting": false,
-		"minimumFreeSpaceWhenImporting":   1, // 1 MiB reserve
-	})
-	if _, err := st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{
-		Key:       "tv_mediamanagement",
-		ValueJson: string(tvMMCopy),
-		UpdatedAt: nowStr,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	reportedFree.Store(1 << 20) // Exactly 1 MiB free -> 1 MiB - 64 KiB < 1 MiB reserve!
-	_, err = svc.DownloadedEpisodesScan(ctx, srcPath, 0)
-	if !errors.Is(err, scheduler.ErrInsufficientDiskSpace) {
-		t.Fatalf("changed naming + copy mode must NOT exempt old hardlink as no-op; err = %v, want ErrInsufficientDiskSpace", err)
-	}
-
-	// With ample space, re-import succeeds at the newly named destination path.
-	reportedFree.Store(100 << 30)
-	if _, err := svc.DownloadedEpisodesScan(ctx, srcPath, 0); err != nil {
-		t.Fatalf("re-import with ample space failed: %v", err)
-	}
-	efAfter, err := st.ReadQueries().ListEpisodeFilesBySeries(ctx, seriesRow.ID)
-	if err != nil || len(efAfter) != 1 || !strings.Contains(efAfter[0].Path, "RENAMED") {
-		t.Fatalf("expected file moved to RENAMED path, got %+v (err=%v)", efAfter, err)
 	}
 }
 

@@ -248,10 +248,13 @@ func (a *tvAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.
 		if impRes != nil {
 			updateTVStateAfterImport(a.state, series.ID, impRes)
 		}
-		out := committedTVImport(importErr, impErr)
-		if out.committedErr == nil && out.keepErr == nil && impRes != nil && !impRes.AlreadyImported {
-			out.announce = func() { a.s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now) }
+		// The files committed whatever follows: their effects are
+		// announced now, as a partial commit's are below.
+		if impRes != nil && !impRes.AlreadyImported {
+			a.s.emitTVImportEffects(ctx, series, impRes, p.cfg.Name, item.DownloadID, now)
 		}
+		out := committedTVImport(importErr, impErr)
+		out.kept = notInstalledNotices(impRes)
 		return job, out, nil
 	}
 	// A multi-file import may have committed earlier episodes before failing
@@ -285,6 +288,37 @@ func (a *tvAdapter) importDownload(ctx context.Context, p *clientPoll, job sqlc.
 	return job, importOutcome{err: impErr, title: title}, nil
 }
 
+// Titles of what an import that went through left for the user.
+const (
+	subtitleNotInstalledTitle = "Subtitle not installed"
+	fileKeptTitle             = "File kept"
+)
+
+// notInstalledNotices are the messages of what an import committed without:
+// matched subtitles it could not install beside their video, which stay in
+// the download, and files the journal refused to retire, which it kept.
+func notInstalledNotices(impRes *importer.ImportEpisodeResult) []domain.TrackedDownloadStatusMessage {
+	if impRes == nil {
+		return nil
+	}
+	var out []domain.TrackedDownloadStatusMessage
+	if len(impRes.Unplaced) > 0 {
+		msg := domain.TrackedDownloadStatusMessage{Title: subtitleNotInstalledTitle}
+		for _, u := range impRes.Unplaced {
+			msg.Messages = append(msg.Messages, fmt.Sprintf("subtitle %q stays in the download: %s", u.Path, u.Reason))
+		}
+		out = append(out, msg)
+	}
+	if len(impRes.Kept) > 0 {
+		msg := domain.TrackedDownloadStatusMessage{Title: fileKeptTitle}
+		for _, k := range impRes.Kept {
+			msg.Messages = append(msg.Messages, fmt.Sprintf("%q was kept: %s", k.Path, k.Reason))
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
 // committedTVImport is what an import that committed the job left: an
 // error from the import means its cleanup did not finish; a refusal after
 // it, that the download holds what the import did not take.
@@ -309,29 +343,32 @@ func unmatchedVideoInDownload(result *importer.ImportEpisodeResult) error {
 	return nil
 }
 
-func (a *tvAdapter) owns(job sqlc.DownloadJob) bool { return jobs.DetailsOf(job).SeriesID > 0 }
+func (a *tvAdapter) owns(job sqlc.DownloadJob) bool {
+	return job.SeriesID.Valid && job.SeriesID.Int64 > 0
+}
 
 // loaded: a series this poll does not have is left alone.
 func (a *tvAdapter) loaded(job sqlc.DownloadJob) bool {
-	_, ok := a.state.seriesByID[jobs.DetailsOf(job).SeriesID]
+	_, ok := a.state.seriesByID[job.SeriesID.Int64]
 	return ok
 }
 
 // settle runs the removals the import left to retry, as the next import of
-// the series would run them; an unfinished cleanup also waits for the
-// series' open file operations.
-func (a *tvAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, _ download.DownloadItem, cleanup bool) (proof, err error) {
-	proof = a.imp.SettleSeries(ctx, lock, p.allowedDirs)
-	if proof == nil && cleanup {
-		open, err := fsjournal.HasOpenOps(ctx, a.s.store.ReadQueries(), fsjournal.Series(jobs.DetailsOf(job).SeriesID))
-		if err != nil {
-			return nil, err
-		}
-		if open {
-			proof = errors.New("file operations of this series are unfinished")
-		}
+// the series would run them. Cleanup is unfinished while that fails or the
+// series' file operations are open; a failed settlement also keeps the
+// download, whose whole import proveRemoval proves.
+func (a *tvAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, _ sqlc.DownloadJob, _ download.DownloadItem) (cleanup, removal, err error) {
+	if settled := a.imp.SettleSeries(ctx, lock, p.allowedDirs); settled != nil {
+		return settled, settled, nil
 	}
-	return proof, nil
+	open, err := fsjournal.HasOpenOps(ctx, a.s.store.ReadQueries(), lock.Media())
+	if err != nil {
+		return nil, nil, err
+	}
+	if open {
+		cleanup = errors.New("file operations of this series are unfinished")
+	}
+	return cleanup, nil, nil
 }
 
 // proveRemoval proves the whole import for the folder the client would
@@ -341,9 +378,9 @@ func (a *tvAdapter) proveRemoval(ctx context.Context, p *clientPoll, lock *fsjou
 	if err != nil {
 		return err
 	}
-	d := jobs.DetailsOf(job)
+	seriesID := lock.Media().ID
 	return a.imp.ProveEpisodeDownload(ctx, lock, importer.EpisodeRemoval{
-		JobID: job.ID, SeriesID: d.SeriesID, SeriesDir: a.s.resolveTVSeriesDir(ctx, a.state.seriesByID[d.SeriesID], a.settings.tvNaming),
+		JobID: job.ID, SeriesID: seriesID, SeriesDir: a.s.resolveTVSeriesDir(ctx, a.state.seriesByID[seriesID], a.settings.tvNaming),
 		Source: source, ClientTitle: item.Title,
 	})
 }
@@ -399,10 +436,9 @@ func (a *tvAdapter) redownload(ctx context.Context, job sqlc.DownloadJob) {
 	}
 }
 
-// recordFailure blocklists a TV job's release for its series and, for a
-// failed download (blocklistOnly ""), records the failure in history, in
-// one transaction. A blocklist message names a manual blocklisting.
-func (a *tvAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error {
+// recordFailure blocklists a TV job's release for its series and, given
+// hist, records the failed download in history, in q's transaction.
+func (a *tvAdapter) recordFailure(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, message string, hist *failureHistory, now time.Time) error {
 	d := jobs.DetailsOf(job)
 	meta := blocklistMetadataForJob(job)
 	qualJSON, err := json.Marshal(meta.quality)
@@ -421,53 +457,47 @@ func (a *tvAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClient
 	if err != nil {
 		return fmt.Errorf("marshal failed TV episode IDs: %w", err)
 	}
+	if d.SeriesID > 0 {
+		if _, err := q.CreateSeriesBlocklist(ctx, sqlc.CreateSeriesBlocklistParams{
+			SeriesID: d.SeriesID, EpisodeIdsJson: string(epIDsJSON), SourceTitle: meta.sourceTitle,
+			QualityJson: string(qualJSON), LanguagesJson: string(langJSON), Protocol: string(d.Protocol),
+			Indexer: meta.indexerName, TorrentInfohash: meta.infoHash, Message: message,
+			PublishedDate: meta.pubDateNull, Date: now.Format(time.RFC3339Nano),
+		}); err != nil {
+			return fmt.Errorf("insert series_blocklist item: %w", err)
+		}
+	}
+	if hist == nil {
+		return nil
+	}
 	dataJSON, err := json.Marshal(map[string]string{
-		"message": failMsg, "downloadClient": cfg.Name, "indexer": meta.indexerName, "episodeIds": string(epIDsJSON),
-		"downloadClientId": strconv.FormatInt(cfg.ID, 10),
+		"message": message, "downloadClient": hist.cfg.Name, "indexer": meta.indexerName, "episodeIds": string(epIDsJSON),
+		"downloadClientId": strconv.FormatInt(hist.cfg.ID, 10),
 	})
 	if err != nil {
 		return fmt.Errorf("marshal failed TV history data: %w", err)
 	}
-	message := failMsg
-	if blocklistOnly != "" {
-		message = blocklistOnly
+	var seriesNull sql.NullInt64
+	if d.SeriesID > 0 {
+		seriesNull = sql.NullInt64{Int64: d.SeriesID, Valid: true}
 	}
-	return a.s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		if d.SeriesID > 0 {
-			if _, err := q.CreateSeriesBlocklist(ctx, sqlc.CreateSeriesBlocklistParams{
-				SeriesID: d.SeriesID, EpisodeIdsJson: string(epIDsJSON), SourceTitle: meta.sourceTitle,
-				QualityJson: string(qualJSON), LanguagesJson: string(langJSON), Protocol: string(d.Protocol),
-				Indexer: meta.indexerName, TorrentInfohash: meta.infoHash, Message: message,
-				PublishedDate: meta.pubDateNull, Date: now.Format(time.RFC3339Nano),
-			}); err != nil {
-				return fmt.Errorf("insert series_blocklist item: %w", err)
-			}
+	rows := []sql.NullInt64{{}}
+	if len(episodes) > 0 {
+		rows = rows[:0]
+		for _, id := range episodes {
+			rows = append(rows, sql.NullInt64{Int64: id, Valid: true})
 		}
-		if blocklistOnly != "" {
-			return nil
+	}
+	for _, ep := range rows {
+		if _, err := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
+			SeriesID: seriesNull, EpisodeID: ep, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
+			LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
+			DownloadID: hist.downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
+		}); err != nil {
+			return fmt.Errorf("insert failed series history event: %w", err)
 		}
-		var seriesNull sql.NullInt64
-		if d.SeriesID > 0 {
-			seriesNull = sql.NullInt64{Int64: d.SeriesID, Valid: true}
-		}
-		rows := []sql.NullInt64{{}}
-		if len(episodes) > 0 {
-			rows = rows[:0]
-			for _, id := range episodes {
-				rows = append(rows, sql.NullInt64{Int64: id, Valid: true})
-			}
-		}
-		for _, ep := range rows {
-			if _, err := q.CreateSeriesHistory(ctx, sqlc.CreateSeriesHistoryParams{
-				SeriesID: seriesNull, EpisodeID: ep, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
-				LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
-				DownloadID: downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
-			}); err != nil {
-				return fmt.Errorf("insert failed series history event: %w", err)
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 type tvUpgradeRejectedError struct {
@@ -487,18 +517,47 @@ type failedTVRetryTarget struct {
 // failedTVRetryKey is what one retry searches for: two failed downloads
 // with the same key in one poll retry once.
 type failedTVRetryKey struct {
+	scope      tvRetryScope
 	seriesID   int64
 	season     int
-	hasSeason  bool
 	episodeIDs string
 }
 
+// tvRetryScope is what a failed TV download's retry searches.
+type tvRetryScope int
+
+const (
+	retrySeries tvRetryScope = iota
+	retrySeason
+	retryEpisodes
+)
+
+// scope is what the retry of t searches: a multi-episode download's
+// season, else its episodes, else its season, else the series.
+func (t failedTVRetryTarget) scope() tvRetryScope {
+	switch {
+	case len(t.episodeIDs) > 1 && t.seasonNumber != nil:
+		return retrySeason
+	case len(t.episodeIDs) > 0:
+		return retryEpisodes
+	case t.seasonNumber != nil:
+		return retrySeason
+	}
+	return retrySeries
+}
+
+// key names only what the retry searches, so two targets that search the
+// same thing (two packs of one season, two releases of one episode) retry
+// once.
 func (t failedTVRetryTarget) key() failedTVRetryKey {
-	ids := slices.Clone(t.episodeIDs)
-	slices.Sort(ids)
-	k := failedTVRetryKey{seriesID: t.seriesID, episodeIDs: fmt.Sprint(ids)}
-	if t.seasonNumber != nil {
-		k.season, k.hasSeason = *t.seasonNumber, true
+	k := failedTVRetryKey{scope: t.scope(), seriesID: t.seriesID}
+	switch k.scope {
+	case retrySeason:
+		k.season = *t.seasonNumber
+	case retryEpisodes:
+		ids := slices.Clone(t.episodeIDs)
+		slices.Sort(ids)
+		k.episodeIDs = fmt.Sprint(ids)
 	}
 	return k
 }
@@ -773,13 +832,11 @@ func (s *Service) retryFailedTVTargets(ctx context.Context, targets []failedTVRe
 			grabbed int
 			err     error
 		)
-		switch {
-		case len(target.episodeIDs) > 1 && target.seasonNumber != nil:
+		switch target.scope() {
+		case retrySeason:
 			grabbed, err = s.SearchSeason(ctx, target.seriesID, *target.seasonNumber, false)
-		case len(target.episodeIDs) > 0:
+		case retryEpisodes:
 			grabbed, err = s.SearchEpisodes(ctx, target.episodeIDs, false)
-		case target.seasonNumber != nil:
-			grabbed, err = s.SearchSeason(ctx, target.seriesID, *target.seasonNumber, false)
 		default:
 			grabbed, err = s.SearchSeries(ctx, target.seriesID, false)
 		}

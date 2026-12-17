@@ -222,7 +222,9 @@ func renameWithSubtitles(ctx context.Context, j *fsjournal.Journal, lock *fsjour
 	g.Rename(from, to)
 	for _, s := range subs {
 		if dst := filepath.Join(dir, newStem+s.tail); dst != s.path {
-			g.Rename(s.path, dst)
+			// A subtitle has no catalog row: one that cannot be renamed
+			// back must not keep the video from being.
+			g.Rename(s.path, dst, fsjournal.Ancillary())
 		}
 	}
 	if err := g.Intend(ctx); err != nil {
