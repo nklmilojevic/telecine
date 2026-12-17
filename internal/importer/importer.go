@@ -500,11 +500,12 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	ops := 0
 	if !adopted {
 		var placeOpts []fsjournal.OpOption
-		if req.CheckPlacement != nil && placeMode == fsjournal.PlaceLink {
-			// A link the filesystem cannot make is a copy, which places
-			// the whole video: it is checked as one before it starts.
-			placeOpts = append(placeOpts, fsjournal.BeforeFallbackCopy(func(ctx context.Context) error {
-				if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: primary.Size, Destination: destPath, Mode: TransferModeCopy}); err != nil {
+		if req.CheckPlacement != nil {
+			// A copy, asked for or made because the filesystem cannot
+			// link, places the whole video: it is checked as one before it
+			// starts, at the size the journal recorded and will copy.
+			placeOpts = append(placeOpts, fsjournal.BeforeCopy(func(ctx context.Context, size int64) error {
+				if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: size, Destination: destPath, Mode: TransferModeCopy}); err != nil {
 					return placementRefused{err}
 				}
 				return nil
