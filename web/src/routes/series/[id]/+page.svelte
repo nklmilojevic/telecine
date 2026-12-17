@@ -355,7 +355,7 @@
 		try {
 			const result = await sonarrApi.deleteEpisodeFile(targetFile.fileId);
 			if (result?.message) {
-				toastStore.warning(`Deleted ${targetFile.label}, but the file is not off disk yet`, result.message);
+				toastStore.warning(`Removed ${targetFile.label} from the library, but disk removal did not finish`, result.message);
 			} else {
 				toastStore.success('Deleted episode file', targetFile.label);
 			}
@@ -1020,8 +1020,9 @@
 			onclose={() => (pendingDeleteFile = null)}
 		>
 			<p class="text-sm text-[#8e96a6]">
-				This removes the video file from the library and marks the episode as missing. The file moves to
-				the recycle bin set in Media Management, or is deleted from disk permanently when none is set.
+				This removes the video file from the library and marks the episode as missing. The file moves to the
+				TV recycle bin if configured. If TV recycling is explicitly disabled, the file is deleted permanently;
+				if no TV setting exists, the movie recycle setting applies.
 			</p>
 
 			{#snippet footer()}
