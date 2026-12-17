@@ -1901,6 +1901,9 @@ func TestARecycleCopyRecoveryCouldNotReadIsRefusedAndTheFileRestored(t *testing.
 	if _, err := os.Lstat(old); err != nil {
 		t.Fatalf("the refused file was not restored: %v", err)
 	}
+	if entries, _ := os.ReadDir(filepath.Join(bin, "library", "M")); len(entries) != 0 {
+		t.Fatalf("an unreadable copy was published in the bin: %v", entries)
+	}
 	assertMissing(t, opOfKind(t, e.st, "retire").RecycleTo)
 }
 
