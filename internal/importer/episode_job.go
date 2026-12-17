@@ -609,9 +609,10 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 			return err
 		}
 		// A retry may have installed it after all.
-		if ok, err := installedByJob(ctx, e.places, r.SeriesDir, filepath.Clean(path), info); err != nil {
+		p, placed := latest[filepath.Clean(path)]
+		if ok, err := installedByJob(ctx, p, r.SeriesDir, filepath.Clean(path), info); err != nil {
 			return err
-		} else if !ok {
+		} else if !placed || !ok {
 			return fmt.Errorf("%q matched an episode but could not be installed beside it; move it out of the download to release the download", path)
 		}
 	}
@@ -701,30 +702,27 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 }
 
 // installedByJob reports whether the download file at path, described by
-// info, is what the job's latest committed placement of it installed, and
+// info, is what p, the job's latest committed placement of it, installed, and
 // the library still holds it there: the same file, or the same bytes.
-func installedByJob(ctx context.Context, places []fsjournal.JobPlace, seriesDir, path string, info fs.FileInfo) (bool, error) {
-	for _, p := range slices.Backward(places) {
-		if filepath.Clean(p.Src) != path {
-			continue
-		}
-		dest, err := ensureContainedNonSymlinkLeaf(seriesDir, p.Dst)
-		if err != nil {
-			return false, nil //nolint:nilerr // a placement outside the series folder is no proof
-		}
-		dinfo, err := os.Lstat(dest)
-		if err != nil || !p.DstID.Describes(dinfo) {
-			return false, nil //nolint:nilerr // a library file gone or changed is no proof
-		}
-		if os.SameFile(info, dinfo) {
-			return true, nil
-		}
-		if ok, err := p.DstID.HoldsContent(ctx, dest, dinfo); err != nil || !ok {
-			return false, err
-		}
-		return p.DstID.HoldsContent(ctx, path, info)
+func installedByJob(ctx context.Context, p fsjournal.JobPlace, seriesDir, path string, info fs.FileInfo) (bool, error) {
+	if filepath.Clean(p.Src) != path {
+		return false, nil
 	}
-	return false, nil
+	dest, err := ensureContainedNonSymlinkLeaf(seriesDir, p.Dst)
+	if err != nil {
+		return false, nil //nolint:nilerr // a placement outside the series folder is no proof
+	}
+	dinfo, err := os.Lstat(dest)
+	if err != nil || !p.DstID.Describes(dinfo) {
+		return false, nil //nolint:nilerr // a library file gone or changed is no proof
+	}
+	if os.SameFile(info, dinfo) {
+		return true, nil
+	}
+	if ok, err := p.DstID.HoldsContent(ctx, dest, dinfo); err != nil || !ok {
+		return false, err
+	}
+	return p.DstID.HoldsContent(ctx, path, info)
 }
 
 // sameVideo reports whether the video at src in a download is the library's
