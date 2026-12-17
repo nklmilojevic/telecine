@@ -65,7 +65,12 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 			continue
 		}
 		// The old code accepted a bin relative to the working directory and
-		// created it on first use.
+		// created it on first use. A parent step is not cleaned away, which
+		// would name another directory than the one through a symlink.
+		if hasNativeParentStep(*bin) {
+			binErrs[*bin] = fmt.Errorf("%q has a parent step", *bin)
+			continue
+		}
 		abs, err := filepath.Abs(*bin)
 		if err != nil {
 			binErrs[*bin] = err
@@ -1274,7 +1279,7 @@ func (imp *Importer) checkLegacyCleanupConverted(ctx context.Context, media fsjo
 // is part of a name on Linux and macOS, as MkdirAllSynced takes it.
 func containedNative(bin, target string) (string, error) {
 	for _, p := range []string{bin, target} {
-		if slices.Contains(strings.Split(p, string(filepath.Separator)), "..") {
+		if hasNativeParentStep(p) {
 			return "", fmt.Errorf("%w: '..' segment in path %q", ErrPathTraversal, p)
 		}
 	}

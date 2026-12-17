@@ -143,7 +143,10 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	}
 	// A relative recycle bin, which the settings accept, names a path below
 	// the working directory, as it always did; the journal needs it whole.
-	if bin := strings.TrimSpace(cfg.RecycleBinPath); bin != "" && !filepath.IsAbs(bin) {
+	// One with a parent step is left as configured: cleaning the step away
+	// would name another directory than the one through a symlink before
+	// it, so the bin is refused where it is used.
+	if bin := strings.TrimSpace(cfg.RecycleBinPath); bin != "" && !filepath.IsAbs(bin) && !hasNativeParentStep(bin) {
 		if abs, err := filepath.Abs(bin); err == nil {
 			cfg.RecycleBinPath = abs
 		}
@@ -1073,7 +1076,7 @@ func (imp *Importer) fsys() fsjournal.FS {
 // the nearest existing one is resolved; an existing dir may itself be a
 // symlink, which is resolved once.
 func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
-	if slices.Contains(strings.Split(dir, string(filepath.Separator)), "..") {
+	if hasNativeParentStep(dir) {
 		// Cleaning it away would create directories below the lexical
 		// parent, not below the parent of a symlink before it.
 		return fmt.Errorf("%q has a parent step", dir)
@@ -1157,7 +1160,8 @@ func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
 	for _, r := range roots {
 		all = append(all, r...)
 	}
-	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" {
+	// A bin New could not make absolute is no root; an upgrade refuses it.
+	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && filepath.IsAbs(bin) {
 		all = append(all, bin)
 	}
 	return fsjournal.New(imp.store, fsys, fsjournal.WithRoots(all...), fsjournal.WithClock(imp.cfg.Clock))
@@ -1249,6 +1253,12 @@ func (imp *Importer) downloadIsCataloguedFile(ctx context.Context, movieID int64
 	}
 	_, ok, err := imp.catalogedHardLinkOf(ctx, movieID, primary)
 	return ok, err
+}
+
+// hasNativeParentStep reports whether p has a ".." component between native
+// separators; a literal backslash is part of a name on Linux and macOS.
+func hasNativeParentStep(p string) bool {
+	return slices.Contains(strings.Split(p, string(filepath.Separator)), "..")
 }
 
 // syncAdoptedLink makes the adopted link at dst durable, its file and the
