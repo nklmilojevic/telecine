@@ -559,13 +559,42 @@ func sameGrabTarget(job sqlc.DownloadJob, mediaType domain.MediaType, target job
 var errGrabOfFailedDownload = errors.New("the download client has already failed this release")
 
 // refuseFailedDownload refuses a grab that grabJob found to be a live job
-// the client lists failed, so a search tries its next release rather than
-// counting the failed item as its grab.
+// the client last listed failed, so a search tries its next release rather
+// than counting the failed item as its grab. recordGrab checks the refusal
+// against the client again.
 func (s *Service) refuseFailedDownload(job sqlc.DownloadJob) error {
 	if p, seen := s.progress.get(job.ID); job.ID > 0 && seen && p.failed {
 		return fmt.Errorf("%w: %s is download job %d", errGrabOfFailedDownload, job.DownloadID, job.ID)
 	}
 	return nil
+}
+
+// recordGrab runs a grab's transaction, record, which sets *job. A refusal
+// on the failure the last listing showed is checked against the client
+// again, outside the transaction: an item the client lists unfailed now
+// has its progress replaced by the listing, and the grab is recorded as
+// that download's. One the client still lists failed, or does not list,
+// or a listing that fails, leaves the refusal.
+func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.DownloadJob, record func(q *sqlc.Queries) error) error {
+	err := s.store.WithTx(ctx, record)
+	if !errors.Is(err, errGrabOfFailedDownload) || g.client == nil {
+		return err
+	}
+	items, lerr := g.client.GetItems(ctx)
+	if lerr != nil {
+		return err
+	}
+	for _, item := range items {
+		if !sameListedID(g.cfg.Kind, item.DownloadID, job.DownloadID) {
+			continue
+		}
+		if item.Status == download.ItemStatusFailed {
+			return err
+		}
+		s.progress.set(job.ID, progressOf(item, job.Size))
+		return s.store.WithTx(ctx, record)
+	}
+	return err
 }
 
 // errGrabConflict is a grab the client named like a live job of another
