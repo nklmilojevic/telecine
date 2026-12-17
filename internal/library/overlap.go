@@ -9,6 +9,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 // openOpsUnder returns the media other than self whose open journal ops
@@ -18,10 +19,29 @@ import (
 // are compared as written, with symlinks resolved, and by directory
 // identity, which also matches a case alias on a case-insensitive volume.
 func openOpsUnder(ctx context.Context, st *store.Store, path string, self fsjournal.Media) ([]fsjournal.Media, error) {
+	return openOpsIn(ctx, st.ReadQueries(), path, self)
+}
+
+// refuseOpsUnder fails, in the write transaction that adds a catalog entry
+// at path, while another media's journal op still changes files there: a
+// delete that committed after settleOpsUnder looked would otherwise be
+// replayed under the new entry.
+func refuseOpsUnder(ctx context.Context, q *sqlc.Queries, path string) error {
+	others, err := openOpsIn(ctx, q, path, fsjournal.Media{})
+	if err != nil {
+		return err
+	}
+	if len(others) > 0 {
+		return fmt.Errorf("%w: unfinished file operations of %s still change files under %q", ErrInvalidRootFolder, others[0], path)
+	}
+	return nil
+}
+
+func openOpsIn(ctx context.Context, q *sqlc.Queries, path string, self fsjournal.Media) ([]fsjournal.Media, error) {
 	if path == "" {
 		return nil, nil
 	}
-	rows, err := st.ReadQueries().ListOpenFileOps(ctx)
+	rows, err := q.ListOpenFileOps(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list open file operations: %w", err)
 	}

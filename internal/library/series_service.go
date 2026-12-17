@@ -369,6 +369,9 @@ func (s *SeriesService) Add(ctx context.Context, req AddSeriesRequest) (*domain.
 			return fmt.Errorf("create series: %w", cerr)
 		}
 		createdID = created.ID
+		if err := refuseOpsUnder(ctx, q, seriesPath); err != nil {
+			return err
+		}
 
 		for _, season := range seasons {
 			if _, serr := q.UpsertSeason(ctx, sqlc.UpsertSeasonParams{
