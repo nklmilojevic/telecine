@@ -391,13 +391,19 @@ func TestAFailedUnboundJobIsNotTheItemOnceItHasAGeneration(t *testing.T) {
 	if _, err := Find(ctx, st.ReadQueries(), 1, "NZB", gen1); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("a known generation matched the failed unbound job: %v", err)
 	}
-	// A legacy import still matches, past a newer failed unbound job.
+	// A legacy import from before the failed job is not the item either:
+	// the item gets its own job.
 	legacy := insertLegacy(t, st, "OLD")
 	create(t, st, New{
 		ClientID: 1, DownloadID: "OLD", Origin: domain.DownloadJobOriginExternal,
 		MediaType: domain.MediaTypeMovie, State: domain.DownloadJobFailed, AddedAt: now,
 	})
-	if j, err := Find(ctx, st.ReadQueries(), 1, "OLD", gen1); err != nil || j.ID != legacy {
+	if j, err := Find(ctx, st.ReadQueries(), 1, "OLD", gen1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("a known generation past a newer failed job matched %+v (legacy import %d), %v; want no job", j, legacy, err)
+	}
+	// With no failed job after it, the legacy import still matches.
+	alone := insertLegacy(t, st, "LEGACY")
+	if j, err := Find(ctx, st.ReadQueries(), 1, "LEGACY", gen1); err != nil || j.ID != alone {
 		t.Fatalf("a known generation beside a legacy import: %+v, %v; want the legacy import", j, err)
 	}
 }

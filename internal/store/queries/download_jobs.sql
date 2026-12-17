@@ -19,14 +19,18 @@ WHERE client_id = ? AND download_id = ? AND generation = ''
   AND state IN ('grabbed', 'downloading', 'completed', 'importing', 'import_blocked');
 
 -- name: GetNewestKnownUnboundDownloadJob :one
--- A failed job of unknown generation is the item's only while the client
--- still names no generation: once it names one, that item gets its own job.
-SELECT * FROM download_jobs
-WHERE client_id = sqlc.arg(client_id) AND download_id = sqlc.arg(download_id) AND generation = ''
-  AND state NOT IN ('removed', 'gone')
-  AND NOT (state = 'failed' AND sqlc.arg(listed_generation) <> '')
-ORDER BY id DESC
-LIMIT 1;
+-- The newest job of unknown generation under the ID. A failed one is the
+-- item's only while the client still names no generation: once it names
+-- one, that item gets its own job, and an older job under the ID, which
+-- came before the failed one, is not it either.
+SELECT j.* FROM download_jobs j
+WHERE j.id = (
+    SELECT n.id FROM download_jobs n
+    WHERE n.client_id = sqlc.arg(client_id) AND n.download_id = sqlc.arg(download_id) AND n.generation = ''
+      AND n.state NOT IN ('removed', 'gone')
+    ORDER BY n.id DESC
+    LIMIT 1)
+  AND NOT (j.state = 'failed' AND sqlc.arg(listed_generation) <> '');
 
 -- name: ListLiveDownloadJobs :many
 -- Oldest first. added_at is RFC 3339 UTC with as many fractional digits
