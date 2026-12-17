@@ -410,6 +410,11 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			if !present(parent) {
 				return retain(staging, fmt.Sprintf("the folder %q that held the staged source is not there", parent))
 			}
+			// Nor does one on another file system than the source was
+			// staged on, as a mountpoint whose volume is not mounted.
+			if rec.HasSourceIdentity && !onDevice(parent, rec.SourceDev) {
+				return retain(staging, fmt.Sprintf("the folder %q that held the staged source is not on the file system the move staged it on", parent))
+			}
 			if err := syncDir(parent); err != nil {
 				return retain(staging, fmt.Sprintf("cannot make the removal of %q durable: %v", staging, err))
 			}
@@ -623,6 +628,16 @@ func spelled(path string) bool {
 		return false
 	}
 	return slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == filepath.Base(path) })
+}
+
+// onDevice reports whether the directory at path is on the device dev.
+func onDevice(path string, dev uint64) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	id := statSysID(info)
+	return id != "" && strings.HasPrefix(id, fmt.Sprintf("%d:", dev))
 }
 
 // isDir reports whether path is the directory with the recorded device and
