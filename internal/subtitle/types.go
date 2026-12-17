@@ -131,6 +131,9 @@ type SearchTarget struct {
 	MovieFileID   int64
 	SeriesID      int64
 	EpisodeID     int64
+	// EpisodeFileID is the episode's file row: an upgrade links the episode
+	// to another, a rename keeps it.
+	EpisodeFileID int64
 	Title         string
 	SeriesTitle   string
 	Year          int

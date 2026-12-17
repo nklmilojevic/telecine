@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +33,10 @@ func TestAnEpisodeSubtitleFollowsARenameDuringItsDownload(t *testing.T) {
 
 	const srt = "1\n00:00:01,000 --> 00:00:02,000\nEpisode subtitle\n"
 	entered, release := make(chan struct{}), make(chan struct{})
+	// unblock lets the provider answer; it runs before the server closes,
+	// so a test that fails while the download waits does not hang.
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -48,6 +53,7 @@ func TestAnEpisodeSubtitleFollowsARenameDuringItsDownload(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(unblock)
 	srvURL = srv.URL
 	svc := NewService(st, srv.Client(), nil, nil)
 	if err := svc.SeedDefaults(ctx); err != nil {
@@ -118,7 +124,7 @@ func TestAnEpisodeSubtitleFollowsARenameDuringItsDownload(t *testing.T) {
 		renamed, "Season 1/"+filepath.Base(renamed), ef.ID); err != nil {
 		t.Fatal(err)
 	}
-	close(release)
+	unblock()
 	res := <-done
 	if res.err != nil {
 		t.Fatalf("DownloadForEpisode: %v", res.err)
