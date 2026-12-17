@@ -175,12 +175,13 @@ func TestAnAdoptedHardLinkThatCannotBeSyncedIsNotCatalogued(t *testing.T) {
 // catalogued entry outside what the client would delete.
 func TestADownloadThatIsTheCataloguedFileIsNotProven(t *testing.T) {
 	env := setupTestEnv(t)
-	release, _, dest := stagedLink(t, env)
+	release, video, dest := stagedLink(t, env)
 	imp := newTestImporter(env)
 	if _, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, "")); err != nil {
 		t.Fatalf("adopt the staged link: %v", err)
 	}
-	if err := os.Remove(filepath.Join(release, filepath.Base(dest))); err != nil && !errors.Is(err, os.ErrNotExist) {
+	// The catalogued file is left with its library name only.
+	if err := os.Remove(video); err != nil {
 		t.Fatal(err)
 	}
 	for _, source := range []string{dest, filepath.Dir(dest)} {
