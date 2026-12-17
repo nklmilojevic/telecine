@@ -20,9 +20,9 @@ type LegacyOp struct {
 	// Kind is KindRetire, KindRemoveSource, KindRemove or KindRemoveDir.
 	Kind Kind
 	Src  string
-	// Dst is the keeper; empty for KindRemove and KindRemoveDir, which have
-	// none and are not checked against one. A refused KindRemoveDir
-	// names the folder the media's catalog row named when it was refused.
+	// Dst is the keeper for KindRetire and KindRemoveSource. KindRemove
+	// leaves it empty. KindRemoveDir also leaves it empty unless Refuse is set
+	// and the legacy move records the folder named by the catalog.
 	Dst string
 	// Hold is where that code parked the file before removing it. Empty
 	// picks the journal's own hold.
