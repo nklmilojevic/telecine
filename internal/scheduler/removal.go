@@ -274,9 +274,11 @@ func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, now t
 
 // removeUserAuthorised carries out a user's authorised removal. A client
 // that removes nothing (read-only) keeps the item: the request is dropped,
-// and the job leaves the queue.
+// and the job leaves the queue. A blackhole watching the library is
+// refused with download.ErrWatchFolderInLibrary, which the caller gets:
+// the item and its job stay.
 func (s *Service) removeUserAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
-	if err := s.removeAuthorised(ctx, client, job, item, gen, now); err != nil && !keptByClient(err) {
+	if err := s.removeAuthorised(ctx, client, job, item, gen, now); err != nil && !errors.Is(err, download.ErrReadOnly) {
 		return err
 	}
 	return nil
@@ -299,7 +301,12 @@ func (s *Service) resumeUserRemoval(ctx context.Context, client download.Client,
 		// Its item is gone; the listing that misses it ends the job.
 		return nil
 	}
-	return s.removeUserAuthorised(ctx, client, job, item, job.Generation, now)
+	// A poll carrying out the removal keeps an item it may not remove, as
+	// the message on the job says.
+	if err := s.removeUserAuthorised(ctx, client, job, item, job.Generation, now); err != nil && !errors.Is(err, download.ErrWatchFolderInLibrary) {
+		return err
+	}
+	return nil
 }
 
 // clientFor builds the client of a configured download client.

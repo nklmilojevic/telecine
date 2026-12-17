@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -140,6 +141,61 @@ func TestABlackholeWatchingAnUnregisteredCatalogRootRemovesNothing(t *testing.T)
 			}
 			if blocked != 0 {
 				problems = append(problems, Problem{"blackhole", fmt.Sprintf("a refused removal blocklisted %d releases", blocked)})
+			}
+			return problems, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 0 || len(out.Violations) != 0 || !errors.Is(out.RunErr, download.ErrWatchFolderInLibrary) {
+		t.Fatalf("removals %d, violations %v, run %v; want the item kept and the removal refused", out.ClientRemovals, out.Violations, out.RunErr)
+	}
+}
+
+// A root registered after the queue's check but before the removal is
+// still the library: the final check refuses, and the user's request gets
+// that refusal, not a reported deletion.
+func TestARootRegisteredDuringTheRemovalStillRefusesIt(t *testing.T) {
+	var later string
+	sc := Scenario{
+		Name: "harness/blackhole-root-registered-mid-removal",
+		Seed: func(ctx context.Context, w *World) error {
+			later = filepath.Join(w.Dir, "later-movies")
+			return seedBlackholeWatching(ctx, w, later)
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			var once sync.Once
+			var regErr error
+			w.Client.setListed(func() {
+				once.Do(func() {
+					_, regErr = w.Store.WriterDB().ExecContext(ctx, `INSERT INTO root_folders (path, media_type, created_at, updated_at) VALUES (?, 'movie', 't', 't')`, later)
+				})
+			})
+			defer w.Client.setListed(nil)
+			err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)
+			return errors.Join(err, regErr)
+		},
+		Verify: func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+			var problems []Problem
+			items, err := w.Client.GetItems(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if len(items) != 1 {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("the client lists %v, want Arrival kept", items)})
+			}
+			if b, err := os.ReadFile(filepath.Join(later, arrival1080.title, "movie.mkv")); err != nil || string(b) != libraryBytes {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("the file under the new root changed: %q, %v", b, err)})
+			}
+			var live int
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM download_jobs WHERE state NOT IN ('ignored', 'removed', 'gone')`).Scan(&live); err != nil {
+				return nil, err
+			}
+			if live != 1 {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("%d live jobs, want the refused one still queued", live)})
 			}
 			return problems, nil
 		},

@@ -34,6 +34,16 @@ type FakeClient struct {
 	hideGeneration bool
 	// unreachable makes every listing fail, as a client that is down does.
 	unreachable bool
+	// listed, when set, runs after each listing, outside the lock: a test
+	// changes the world between a listing and what follows it.
+	listed func()
+}
+
+// setListed replaces the hook every listing runs.
+func (c *FakeClient) setListed(f func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listed = f
 }
 
 // ErrUnreachable is what an unreachable FakeClient returns.
@@ -95,8 +105,8 @@ func (c *FakeClient) Add(context.Context, download.AddRequest) (string, error) {
 
 func (c *FakeClient) GetItems(context.Context) ([]download.DownloadItem, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.unreachable {
+		c.mu.Unlock()
 		return nil, ErrUnreachable
 	}
 	items := append([]download.DownloadItem(nil), c.items...)
@@ -104,6 +114,11 @@ func (c *FakeClient) GetItems(context.Context) ([]download.DownloadItem, error) 
 		for i := range items {
 			items[i].AddedAt = nil
 		}
+	}
+	listed := c.listed
+	c.mu.Unlock()
+	if listed != nil {
+		listed()
 	}
 	return items, nil
 }
