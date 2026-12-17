@@ -467,6 +467,9 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		if errors.Is(err, download.ErrReadOnly) {
 			return nil
 		}
+		// The next poll retries the removal; marking the item now could
+		// take it out of the listing the retry proves it by.
+		mark = false
 		return err
 	}
 	removed = true
