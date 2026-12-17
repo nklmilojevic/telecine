@@ -423,44 +423,28 @@ func (s *Service) loadRemotePathMappings(ctx context.Context) ([]domain.RemotePa
 	return out, nil
 }
 
+// loadRootFolders returns every root folder: those registered and the
+// configured ones.
 func (s *Service) loadRootFolders(ctx context.Context) ([]string, error) {
-	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list root folders: %w", err)
-	}
-	seen := make(map[string]struct{})
-	var roots []string
-	add := func(p string) {
-		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
-			return
-		}
-		cleaned := filepath.Clean(trimmed)
-		if _, ok := seen[cleaned]; ok {
-			return
-		}
-		seen[cleaned] = struct{}{}
-		roots = append(roots, cleaned)
-	}
-	for _, r := range rows {
-		add(r.Path)
-	}
-	for _, p := range s.rootFolders {
-		add(p)
-	}
-	return roots, nil
+	all, _, err := s.loadRootFolderLists(ctx)
+	return all, err
 }
 
-// loadMediaRootFolders returns the root folders of mediaType: those
-// registered for it and the configured ones. With neither, it is every
-// registered root, as before roots had a media type.
-func (s *Service) loadMediaRootFolders(ctx context.Context, mediaType domain.MediaType) ([]string, error) {
+// loadMovieRootFolders returns the root folders a movie may live in.
+func (s *Service) loadMovieRootFolders(ctx context.Context) ([]string, error) {
+	_, movie, err := s.loadRootFolderLists(ctx)
+	return movie, err
+}
+
+// loadRootFolderLists returns, from one read, every root folder and the
+// ones a movie may live in: every registered root but those registered for
+// series, and the configured ones.
+func (s *Service) loadRootFolderLists(ctx context.Context) (all, movie []string, err error) {
 	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list root folders: %w", err)
+		return nil, nil, fmt.Errorf("list root folders: %w", err)
 	}
-	var typed, all []string
-	seenTyped, seenAll := make(map[string]struct{}), make(map[string]struct{})
+	seenAll, seenMovie := make(map[string]struct{}), make(map[string]struct{})
 	add := func(dst *[]string, seen map[string]struct{}, p string) {
 		trimmed := strings.TrimSpace(p)
 		if trimmed == "" {
@@ -475,17 +459,15 @@ func (s *Service) loadMediaRootFolders(ctx context.Context, mediaType domain.Med
 	}
 	for _, r := range rows {
 		add(&all, seenAll, r.Path)
-		if strings.EqualFold(r.MediaType, string(mediaType)) {
-			add(&typed, seenTyped, r.Path)
+		if !strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) {
+			add(&movie, seenMovie, r.Path)
 		}
 	}
 	for _, p := range s.rootFolders {
-		add(&typed, seenTyped, p)
+		add(&all, seenAll, p)
+		add(&movie, seenMovie, p)
 	}
-	if len(typed) > 0 {
-		return typed, nil
-	}
-	return all, nil
+	return all, movie, nil
 }
 
 func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {

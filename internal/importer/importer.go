@@ -1478,9 +1478,9 @@ func (imp *Importer) selectTransferMode(req ImportRequest) TransferMode {
 	return TransferModeCopy
 }
 
-// movieRootFolders returns the root folders a movie may live in: those
-// registered for movies and the configured ones, or every registered root
-// when none is registered for movies, as before roots had a media type.
+// movieRootFolders returns the root folders a movie may live in: every
+// registered root but those registered for series, and the configured
+// ones.
 func (imp *Importer) movieRootFolders(ctx context.Context) ([]string, error) {
 	rows, err := imp.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
@@ -1488,12 +1488,9 @@ func (imp *Importer) movieRootFolders(ctx context.Context) ([]string, error) {
 	}
 	movieRows := rows[:0:0]
 	for _, r := range rows {
-		if strings.EqualFold(r.MediaType, string(domain.MediaTypeMovie)) {
+		if !strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) {
 			movieRows = append(movieRows, r)
 		}
-	}
-	if len(movieRows) == 0 {
-		movieRows = rows
 	}
 	return imp.rootFoldersOf(movieRows)
 }
