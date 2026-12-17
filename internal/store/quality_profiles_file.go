@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
+	"github.com/nklmilojevic/telecine/internal/sqliteuri"
 )
 
 // HasQualityProfileInFile reports whether the database at dbPath has a
@@ -27,7 +29,8 @@ func HasQualityProfileInFile(ctx context.Context, dbPath string, mediaType domai
 	}
 	// SQLite opens a WAL database's -shm even read-only, so the file is
 	// read through a VFS that refuses to create its sidecars. An offline
-	// WAL that cannot be read that way is read from a private copy.
+	// WAL database that cannot be read that way is read in place while
+	// locked if its WAL holds nothing, else from a private copy.
 	db, guard, unregister, err := sqlitesnap.OpenLiveReadOnly(absPath)
 	if err != nil {
 		return false, err
@@ -36,6 +39,9 @@ func HasQualityProfileInFile(ctx context.Context, dbPath string, mediaType domai
 	_ = db.Close()
 	unregister()
 	if err == nil || !guard.WasSidecarBlocked() {
+		return has, err
+	}
+	if has, ok, err := hasQualityProfileInCheckpointed(ctx, absPath, mediaType); ok || err != nil {
 		return has, err
 	}
 	tmpDir, err := os.MkdirTemp("", "telecine-profile-probe-*")
@@ -53,6 +59,37 @@ func HasQualityProfileInFile(ctx context.Context, dbPath string, mediaType domai
 	}
 	defer func() { _ = copyDB.Close() }()
 	return hasQualityProfileIn(ctx, copyDB, mediaType)
+}
+
+// hasQualityProfileInCheckpointed reads an offline database whose WAL is
+// absent or empty in place, under SQLite's exclusive lock, as immutable:
+// its main file then holds all of it. ok is false when it is not offline
+// or its WAL holds frames.
+func hasQualityProfileInCheckpointed(ctx context.Context, absPath string, mediaType domain.MediaType) (has, ok bool, err error) {
+	lock, err := sqlitesnap.OpenAndLockSource(absPath)
+	if err != nil {
+		return false, false, nil
+	}
+	defer func() { _ = lock.Close() }()
+	for _, sidecar := range []string{absPath + "-wal", absPath + "-shm"} {
+		if fi, err := os.Stat(sidecar); err == nil && fi.Size() > 0 {
+			return false, false, nil
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, false, err
+		}
+	}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Set("immutable", "1")
+	q.Add("_pragma", "query_only(1)")
+	db, err := sql.Open("sqlite", sqliteuri.File(absPath, q))
+	if err != nil {
+		return false, false, err
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	has, err = hasQualityProfileIn(ctx, db, mediaType)
+	return has, err == nil, err
 }
 
 func hasQualityProfileIn(ctx context.Context, db *sql.DB, mediaType domain.MediaType) (bool, error) {

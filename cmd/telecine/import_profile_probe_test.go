@@ -155,3 +155,58 @@ func TestCLIImportSonarrProbesTheTrimmedDestinationPath(t *testing.T) {
 		t.Fatalf("data dir after a refused import: %v; want it not created", err)
 	}
 }
+
+// An apply from an offline SQLite source into an existing destination
+// needs no temporary space either, including when it checks the
+// destination's quality profiles because the source has none.
+func TestCLIImportsApplyIntoAnExistingDatabaseWithoutTemporarySpace(t *testing.T) {
+	noEnv := func(string) (string, bool) { return "", false }
+	for _, tc := range []struct {
+		name    string
+		fixture func(t *testing.T) []string
+	}{
+		{"radarr", func(t *testing.T) []string {
+			dbPath, xml, _ := createCLITestRadarrFixtures(t)
+			return []string{"import-radarr", "--db", dbPath, "--config", xml}
+		}},
+		{"sonarr", func(t *testing.T) []string {
+			dbPath, xml, _, _ := buildCLITestSonarrFixtures(t, "sonarrkey00112233445566778899aabb")
+			return []string{"import-sonarr", "--from-db", dbPath, "--config-xml", xml}
+		}},
+	} {
+		for _, sourceProfiles := range []bool{true, false} {
+			name := tc.name + "/source profiles"
+			if !sourceProfiles {
+				name = tc.name + "/destination profiles"
+			}
+			t.Run(name, func(t *testing.T) {
+				args := tc.fixture(t)
+				dataDir := filepath.Join(t.TempDir(), "telecine-data")
+				var stdout, stderr bytes.Buffer
+				if code := run(context.Background(), append(append([]string{}, args...), "--data-dir", dataDir), &stdout, &stderr, noEnv); code != 0 {
+					t.Fatalf("seed import: exit %d, stderr=%s", code, stderr.String())
+				}
+				if !sourceProfiles {
+					src, err := sql.Open("sqlite", args[2])
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := src.Exec(`DELETE FROM QualityProfiles`); err != nil {
+						t.Fatal(err)
+					}
+					_ = src.Close()
+				}
+				if _, err := os.Stat(filepath.Join(dataDir, "telecine.db")); err != nil {
+					t.Fatalf("existing destination database: %v", err)
+				}
+
+				t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "no-such-temp-dir"))
+				stdout.Reset()
+				stderr.Reset()
+				if code := run(context.Background(), append(args, "--data-dir", dataDir), &stdout, &stderr, noEnv); code != 0 {
+					t.Fatalf("import into an existing database without temporary space: exit %d, stderr=%s", code, stderr.String())
+				}
+			})
+		}
+	}
+}
