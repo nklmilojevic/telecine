@@ -106,7 +106,10 @@ type DownloadScanResult struct {
 	Videos         []VideoCandidate
 	NonVideoFiles  []string
 	SkippedSamples []SkippedImportFile
-	// PassedOver lists the temp and backup files the scan does not look at.
+	// PassedOver lists the entries the scan does not look at, each as
+	// itself, never resolved: temp and backup files, everything in a
+	// hold-shaped folder (a folder there it cannot list as one entry), and
+	// entries that resolve outside the download.
 	PassedOver []string
 }
 

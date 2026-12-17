@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,8 +104,13 @@ func TestMovieRemovalProofRefusesFilesInAHoldShapedDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := proveMovieDownload(t, env, imp, release); err == nil {
+	err := proveMovieDownload(t, env, imp, release)
+	if err == nil {
 		t.Fatal("proof accepted a download holding a file no import accounts for")
+	}
+	// Refused for the file the import did not leave, not for another failure.
+	if !strings.Contains(err.Error(), "its import did not leave") {
+		t.Fatalf("proof = %v; want it refused for the file beside the video", err)
 	}
 	if _, err := os.Stat(filepath.Join(hold, "keep.nfo")); err != nil {
 		t.Fatalf("file in the hold-shaped directory: %v", err)

@@ -863,3 +863,70 @@ func TestStartupIsNotStoppedByAnUnlistableBinWhenNoOriginalIsParked(t *testing.T
 	e.save(key, a)
 	e.finished(e.startup(e.bin), key, nil, keeper, filepath.Join(stray, "other.mkv"))
 }
+
+// Replay parks the linked backup name beside it before removing it, so one
+// in a folder startup cannot write to keeps the list rather than leaving
+// a group serving cannot start past.
+func TestStartupKeepsALinkedBackupInADirectoryItCannotWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any directory")
+	}
+	e := newLegacyEnv(t)
+	dest, backup, stage, source, key := e.legacyReplacementBeforeBackup()
+	if err := os.Link(dest, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(stage); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(backup)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v; want the list kept and serving to start", err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	for _, p := range []string{dest, backup, source} {
+		if !exists(t, p) {
+			t.Fatalf("%q was removed", p)
+		}
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none", n, err)
+	}
+}
+
+// Publishing a verified stage renames it into place, so a season folder
+// startup may search but not read keeps the list.
+func TestStartupKeepsAStagePublicationItCannotFlush(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newLegacyEnv(t)
+	dest, backup, stage, _, key := e.legacyStagedReplacement()
+	dir := filepath.Dir(stage)
+	if err := os.Chmod(dir, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v; want the list kept and serving to start", err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if exists(t, dest) || !exists(t, backup) || !exists(t, stage) {
+		t.Fatal("startup changed a replacement it could not make durable")
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none", n, err)
+	}
+}
