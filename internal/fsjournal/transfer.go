@@ -184,9 +184,10 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 		_ = out.Close()
 		return Identity{}, fmt.Errorf("stat temp file %q: %w", tmp, err)
 	}
-	if meta == copyNoBroader && created.Mode().Perm()&0o070 != 0 && !sameGroup(srcInfo, created) {
-		// A setgid directory gave the copy another group than the source's:
-		// the source's group bits say nothing about what that group may read.
+	if meta == copyNoBroader && created.Mode().Perm()&0o070 != 0 && !sameGroup(srcInfo, created) && !takeGroup(out, srcInfo) {
+		// A setgid directory gave the copy another group than the source's,
+		// and the service may not give it the source's: the source's group
+		// bits say nothing about what that group may read.
 		if err := out.Chmod(created.Mode().Perm() &^ 0o070); err != nil {
 			_ = out.Close()
 			_ = fsys.Remove(tmp)
