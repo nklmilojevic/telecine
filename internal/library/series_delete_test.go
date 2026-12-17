@@ -236,3 +236,40 @@ func TestAddMovieRefusesADeleteOfItsFolderThatCommitsBeforeTheInsert(t *testing.
 	}
 	assertContent(t, video, "video")
 }
+
+// A series delete stopped by an earlier refused operation says so: the
+// error names that operation's refusal of the folder that is not empty.
+func TestDeleteSeriesNamesTheEarlierOperationsRefusal(t *testing.T) {
+	e := newTVEnv(t)
+	ctx := context.Background()
+	busy := filepath.Join(e.series.Path, "Season 2")
+	if err := os.MkdirAll(busy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Series(e.series.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.RemoveDir(busy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, func(*sqlc.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	e.write("Season 2/Severance.S02E01.mkv", "late")
+
+	err = e.svc.Delete(e.ctx, e.series.ID, true)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("directory %q is not empty", busy)) {
+		t.Fatalf("Delete = %v, want the earlier operation's refusal of %q", err, busy)
+	}
+}
