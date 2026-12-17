@@ -155,10 +155,7 @@ func executeImportSonarr(
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
-	fromDB, backupZip := opts.resolveSourcePaths()
 	srcOpts := sonarrimport.Options{
-		FromDB:     fromDB,
-		BackupZip:  backupZip,
 		ConfigXML:  strings.TrimSpace(opts.configXMLPath),
 		FromURL:    strings.TrimSpace(opts.fromURL),
 		FromAPIKey: strings.TrimSpace(opts.fromAPIKey),
@@ -172,6 +169,9 @@ func executeImportSonarr(
 	var readOnce sync.Once
 	read := func(dest config.Config) error {
 		readOnce.Do(func() {
+			// Telling a backup ZIP from a database opens the source, so it
+			// waits for the destination's guards too.
+			srcOpts.FromDB, srcOpts.BackupZip = opts.resolveSourcePaths()
 			srcOpts.Redactor = config.NewRedactor(dest.Secrets()...)
 			snap, readErr = sonarrimport.ReadSnapshot(ctx, srcOpts)
 		})
@@ -186,7 +186,7 @@ func executeImportSonarr(
 				return err
 			}
 			missing, err := sonarrimport.MissingFiles(snap, func() (bool, error) {
-				ok, err := store.HasQualityProfileInFile(ctx, dest.DBPath, domain.MediaTypeSeries)
+				ok, err := store.HasQualityProfileInFile(ctx, strings.TrimSpace(dest.DBPath), domain.MediaTypeSeries)
 				// The destination's path may hold its secrets.
 				return ok, config.NewRedactor(append(dest.Secrets(), srcOpts.FromAPIKey)...).RedactError(err)
 			})
@@ -221,8 +221,8 @@ func executeImportSonarr(
 	}
 
 	report, err := sonarrimport.Run(ctx, sonarrimport.Options{
-		FromDB:         fromDB,
-		BackupZip:      backupZip,
+		FromDB:         srcOpts.FromDB,
+		BackupZip:      srcOpts.BackupZip,
 		ConfigXML:      strings.TrimSpace(opts.configXMLPath),
 		FromURL:        strings.TrimSpace(opts.fromURL),
 		FromAPIKey:     strings.TrimSpace(opts.fromAPIKey),
