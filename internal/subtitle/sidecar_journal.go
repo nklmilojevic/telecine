@@ -28,10 +28,10 @@ func WithFS(fsys fsjournal.FS) Option {
 	}
 }
 
-// errNoSafePublish means the library filesystem has neither a no-replace
-// rename nor hard links, one of which publishing a subtitle needs so that
-// it never replaces a file it did not check.
-var errNoSafePublish = errors.New("the library filesystem supports neither a no-replace rename nor hard links, one of which subtitle writes need")
+// errNoSafePublish means the library filesystem has no no-replace rename
+// and a hard link, the fallback publishing a subtitle needs so that it
+// never replaces a file it did not check, could not be made.
+var errNoSafePublish = errors.New("the library filesystem has no no-replace rename and subtitle writes could not fall back to a hard link")
 
 // writeSidecar publishes content at dest in one journal group of lock's
 // media. The bytes go to a journal temp file in dest's folder, which a
@@ -90,18 +90,27 @@ func (s *Service) writeSidecar(ctx context.Context, lock *fsjournal.MediaLock, d
 			_ = d.Close()
 		}
 	})
-	if isLinkUnsupported(err) {
-		return fmt.Errorf("%w: %w", errNoSafePublish, err)
+	if why := linkRefusal(err); why != "" {
+		return fmt.Errorf("%w (%s): %w", errNoSafePublish, why, err)
 	}
 	return err
 }
 
-// isLinkUnsupported reports a hard link the filesystem cannot make at all,
-// which the journal falls back to where it has no no-replace rename.
-func isLinkUnsupported(err error) bool {
+// linkRefusal explains a hard link the journal could not make, which it
+// falls back to where it has no no-replace rename, or returns "" for any
+// other error. EPERM may be the filesystem or the linked file's owner and
+// permissions, such as Linux's protected_hardlinks.
+func linkRefusal(err error) string {
 	var le *os.LinkError
-	return errors.As(err, &le) && le.Op == "link" &&
-		(errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP))
+	switch {
+	case !errors.As(err, &le) || le.Op != "link":
+		return ""
+	case errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP):
+		return "the filesystem does not support hard links"
+	case errors.Is(err, syscall.EPERM):
+		return "the filesystem may not support hard links, or the file's owner and permissions forbid linking it"
+	}
+	return ""
 }
 
 // resolveParent returns path with its folder's symlinks resolved, keeping

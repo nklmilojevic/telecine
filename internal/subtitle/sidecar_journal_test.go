@@ -733,3 +733,171 @@ func TestAKeptSubtitleFailsOnlyTheWriteThatSettlesIt(t *testing.T) {
 		t.Fatalf("subtitle = %q, %v", b, err)
 	}
 }
+
+// A movie whose delete committed but whose files could not be removed yet
+// is gone from the catalog: its subtitle scan reports it not found rather
+// than the recovery that still fails.
+func TestAScanOfADeletedMovieWithAnUnsettledRemovalIsNotFound(t *testing.T) {
+	var removeFails atomic.Bool
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, _ string) error {
+		if op == "remove" && strings.Contains(from, fsjournal.HoldDirPrefix) && removeFails.Load() {
+			return errors.New("injected remove failure")
+		}
+		return nil
+	})))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(e.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(e.video)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(q *sqlc.Queries) error { return q.DeleteMovie(e.ctx, e.movieID) }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	removeFails.Store(true)
+
+	if _, err := e.svc.GetMovieSubtitles(e.ctx, e.movieID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetMovieSubtitles of a deleted movie = %v; want ErrNotFound", err)
+	}
+	if open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx); err != nil || len(open) == 0 {
+		t.Fatalf("open ops = %d, %v; want the removal still pending", len(open), err)
+	}
+}
+
+// An episode scan that waited for the series lock while the series' delete
+// committed, but whose files could not be removed yet, reports the episode
+// not found rather than the recovery that still fails.
+func TestAnEpisodeScanThatWaitedOutASeriesDeleteIsNotFound(t *testing.T) {
+	var removeFails atomic.Bool
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, _ string) error {
+		if op == "remove" && strings.Contains(from, fsjournal.HoldDirPrefix) && removeFails.Load() {
+			return errors.New("injected remove failure")
+		}
+		return nil
+	})))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Series(e.seriesID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanned := make(chan error, 1)
+	go func() {
+		_, err := e.svc.GetEpisodeSubtitles(e.ctx, e.epID)
+		scanned <- err
+	}()
+	// The scan reads the episode, then waits for the lock.
+	time.Sleep(100 * time.Millisecond)
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(e.epVideo)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(q *sqlc.Queries) error { return q.DeleteSeries(e.ctx, e.seriesID) }); err != nil {
+		t.Fatal(err)
+	}
+	removeFails.Store(true)
+	lock.Unlock()
+
+	if err := <-scanned; !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetEpisodeSubtitles after its series was deleted = %v; want ErrNotFound", err)
+	}
+	if open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx); err != nil || len(open) == 0 {
+		t.Fatalf("open ops = %d, %v; want the removal still pending", len(open), err)
+	}
+}
+
+// A hard link refused with EPERM may be the filesystem or the file's owner
+// and permissions (Linux protected_hardlinks); replacing an existing
+// subtitle that way names both, keeps the link error and its path, and
+// leaves the old subtitle.
+func TestASubtitleReplacementRefusedAHardLinkNamesPermissionsToo(t *testing.T) {
+	e := newSubEnv(t, WithFS(noSafePublish{fsjournal.OS{}}))
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	e.write(sub, "old subtitle")
+	_, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate)
+	if !errors.Is(err, errNoSafePublish) || !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("replacement with a refused hard link = %v; want errNoSafePublish wrapping EPERM", err)
+	}
+	var le *os.LinkError
+	if !errors.As(err, &le) || le.Old == "" {
+		t.Fatalf("replacement error %v does not keep the link error and its path", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "permissions") || strings.Contains(msg, "supports neither") {
+		t.Fatalf("replacement error %q; want it to name permissions, not assert the filesystem lacks hard links", msg)
+	}
+	if b, rerr := os.ReadFile(sub); rerr != nil || string(b) != "old subtitle" {
+		t.Fatalf("subtitle = %q, %v; want the old one", b, rerr)
+	}
+}
+
+// A write that rolls back cleanly removes its temp file when Begin, not an
+// earlier settle, recovered an earlier group of the media that kept a
+// file, so that refusal is in the rollback's report.
+func TestAFailedWriteWhoseBeginMetAnEarlierRefusalRemovesItsTempFile(t *testing.T) {
+	e := newSubEnv(t)
+	other := filepath.Join(e.movieDir, "notes.txt")
+	e.write(other, "notes")
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(e.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(other)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(*sqlc.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	// The file changes, so recovering that group refuses to remove it.
+	e.write(other, "changed notes")
+	lock, err = fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(e.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+
+	injected := errors.New("injected commit failure")
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	err = e.svc.writeSidecar(e.ctx, lock, sub, []byte(journalTestSRT), func(*sqlc.Queries) error { return injected })
+	if !errors.Is(err, injected) {
+		t.Fatalf("write with a failing commit = %v; want the injected error", err)
+	}
+	if b, rerr := os.ReadFile(other); rerr != nil || string(b) != "changed notes" {
+		t.Fatalf("earlier group's file = %q, %v; want it kept", b, rerr)
+	}
+	entries, err := os.ReadDir(e.movieDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), fsjournal.TempFileSuffix) {
+			t.Fatalf("temp file %q left after the write rolled back", entry.Name())
+		}
+	}
+}
