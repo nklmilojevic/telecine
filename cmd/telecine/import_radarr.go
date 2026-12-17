@@ -203,8 +203,11 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 	// and lock file, which stay; so a destination without a lock file is
 	// checked first. Any other is locked first, so a serving instance or a
 	// pending key rotation refuses before the source is read.
-	_, statErr := os.Lstat(resolved.DBPath + ".serve.lock")
-	fresh := errors.Is(statErr, os.ErrNotExist)
+	fresh := true
+	if lockPath, err := servingLockPath(resolved.DBPath); err == nil {
+		_, statErr := os.Lstat(lockPath)
+		fresh = errors.Is(statErr, os.ErrNotExist)
+	}
 	if fresh {
 		if err := beforeWrite(resolved); err != nil {
 			return config.Config{}, config.Config{}, "", nil, err
