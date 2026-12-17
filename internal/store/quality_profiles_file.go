@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 )
 
 // HasQualityProfileInFile reports whether the database at dbPath has a
@@ -24,12 +25,37 @@ func HasQualityProfileInFile(ctx context.Context, dbPath string, mediaType domai
 	} else if err != nil {
 		return false, err
 	}
-	db, err := sql.Open("sqlite", buildSQLiteDSN(absPath, true))
+	// SQLite opens a WAL database's -shm even read-only, so the file is
+	// read through a VFS that refuses to create its sidecars. An offline
+	// WAL that cannot be read that way is read from a private copy.
+	db, guard, unregister, err := sqlitesnap.OpenLiveReadOnly(absPath)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = db.Close() }()
+	has, err := hasQualityProfileIn(ctx, db, mediaType)
+	_ = db.Close()
+	unregister()
+	if err == nil || !guard.WasSidecarBlocked() {
+		return has, err
+	}
+	tmpDir, err := os.MkdirTemp("", "telecine-profile-probe-*")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }() //nolint:forbidigo // the probe's own temp dir
+	copyPath := filepath.Join(tmpDir, "telecine.db")
+	if err := sqlitesnap.SnapshotConsistent(ctx, absPath, copyPath); err != nil {
+		return false, err
+	}
+	copyDB, err := sql.Open("sqlite", buildSQLiteDSN(copyPath, false))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = copyDB.Close() }()
+	return hasQualityProfileIn(ctx, copyDB, mediaType)
+}
 
+func hasQualityProfileIn(ctx context.Context, db *sql.DB, mediaType domain.MediaType) (bool, error) {
 	hasTable := func(name string) (bool, error) {
 		var ok bool
 		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE)`, name).Scan(&ok)
