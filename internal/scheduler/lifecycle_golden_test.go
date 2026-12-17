@@ -779,19 +779,20 @@ var goldenScenarios = []struct {
 		w.poll()
 	}},
 	{"import-reset-then-import", func(w *goldenWorld) {
-		// An import a crash cut short starts again on the next poll and
-		// imports.
+		// An import of a completed download that a crash cut short starts
+		// again on the first poll after the restart, and imports once.
 		w.removals(true, false)
 		title := w.m.title("1080p.WEB-DL.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
 		w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
 		w.poll()
+		w.video(title)
+		w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
 		w.step("crash mid-import", func() (any, error) {
 			w.exec(`UPDATE download_jobs SET state = 'importing' WHERE download_id = ?`, goldenHash(title))
 			return nil, nil
 		})
-		w.video(title)
-		w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+		w.step("restart", func() (any, error) { w.restart(); return nil, nil })
 		w.poll()
 	}},
 	{"import-error-then-retry", func(w *goldenWorld) {
