@@ -319,3 +319,78 @@ func TestTheWorkingTreeLeavesOutIgnoredAndDeletedFiles(t *testing.T) {
 		t.Errorf("tests = %v, want %v", got, want)
 	}
 }
+
+// go test ./... skips directories and files whose names begin with "." or
+// "_", so their tests are not tests of the change.
+func TestFilesGoTestSkipsAreNotTests(t *testing.T) {
+	for name, want := range map[string]bool{
+		"x_test.go":                true,
+		"a/b/x_test.go":            true,
+		"_archive/x_test.go":       false,
+		"a/.archive/x_test.go":     false,
+		"a/_old/b/x_test.go":       false,
+		"a/_x_test.go":             false,
+		"a/.x_test.go":             false,
+		"a/testdata/x_test.go":     false,
+		"a/archive_x/x_test.go":    true,
+		"a/b.c/x_test.go":          true,
+		"a/node_modules/x_test.go": false,
+	} {
+		if got := isTestFile(name); got != want {
+			t.Errorf("isTestFile(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// A test kept out of race builds no longer runs where make test and CI run
+// it.
+func TestATestKeptOutOfRaceBuildsIsNotKept(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	checkReport(t, compare(parse(t, "a", src), parse(t, "a", "//go:build !race\n\n"+src)), 0, map[string][]string{"changed": {"a:p.TestX"}})
+}
+
+// Wrapping a call or a literal over several lines changes no token that
+// matters: go/printer adds a trailing comma and the line break a semicolon.
+func TestATrailingSeparatorBeforeAClosingBracketIsLayout(t *testing.T) {
+	test := func(body string) []fn {
+		return parse(t, "a", "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {\n"+body+"}\n")
+	}
+	one := test("\tt.Log(1, []int{2, 3})\n\tif true { t.Log(4) }\n")
+	wrapped := test("\tt.Log(\n\t\t1,\n\t\t[]int{\n\t\t\t2,\n\t\t\t3,\n\t\t},\n\t)\n\tif true {\n\t\tt.Log(4)\n\t}\n")
+	checkReport(t, compare(one, wrapped), 1, nil)
+	checkReport(t, compare(one, test("\tt.Log(1, []int{2})\n\tif true { t.Log(4) }\n")), 0, map[string][]string{"changed": {"a:p.TestX"}})
+}
+
+// A package's TestMain belongs to its test binary: moved elsewhere it is
+// removed from its package, and it is never taken for a renamed test.
+func TestATestMainStaysWithItsPackage(t *testing.T) {
+	main := "package p\n\nimport \"testing\"\n\nfunc TestMain(m *testing.M) { m.Run() }\n"
+	checkReport(t, compare(parse(t, "a", main), parse(t, "b", main)), 0,
+		map[string][]string{"removed": {"a:p.TestMain"}, "added": {"b:p.TestMain"}})
+	asTest := "package p\n\nimport \"testing\"\n\nfunc TestX(m *testing.M) { m.Run() }\n"
+	checkReport(t, compare(parse(t, "a", main), parse(t, "a", asTest)), 0,
+		map[string][]string{"removed": {"a:p.TestMain"}, "added": {"a:p.TestX"}})
+	checkReport(t, compare(parse(t, "a", main), parse(t, "a", main)), 1, nil)
+}
+
+// Two moved twins each find a destination that runs where they ran, in
+// whichever order they and the destinations are listed.
+func TestAFlexibleMoveDoesNotTakeTheOnlyDestinationAnotherNeeds(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	at := func(name string) []fn {
+		t.Helper()
+		fns, err := parseFile(filepath.Dir(name), name, []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fns
+	}
+	linux, darwin := at("a/x_linux_test.go"), at("b/x_darwin_test.go")
+	toLinux, toAny := at("c/x_linux_test.go"), at("d/x_test.go")
+	want := map[string][]string{"moved": {"a:p.TestX -> c:p", "b:p.TestX -> d:p"}}
+	for _, old := range [][]fn{slices.Concat(linux, darwin), slices.Concat(darwin, linux)} {
+		for _, cur := range [][]fn{slices.Concat(toAny, toLinux), slices.Concat(toLinux, toAny)} {
+			checkReport(t, compare(old, cur), 0, want)
+		}
+	}
+}

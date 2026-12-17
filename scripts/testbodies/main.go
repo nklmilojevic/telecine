@@ -42,7 +42,7 @@ import (
 type fn struct {
 	dir, pkg, name, hash string
 	test, empty          bool
-	runs                 uint8
+	runs                 uint32
 }
 
 // runsWherever reports whether c runs on every platform o ran on. A test
@@ -137,30 +137,40 @@ func fromWorkingTree(root string) ([]fn, error) {
 }
 
 // isTestFile reports whether the slash-separated path is a Go test file that
-// go test can see: go ignores testdata directories.
+// go test ./... can see: go ignores testdata directories and files and
+// directories whose names begin with "." or "_".
 func isTestFile(name string) bool {
 	if !strings.HasSuffix(name, "_test.go") {
 		return false
 	}
-	for _, part := range strings.Split(path.Dir(name), "/") {
-		if part == "testdata" || part == "node_modules" {
-			return false
+	if dir := path.Dir(name); dir != "." {
+		for _, part := range strings.Split(dir, "/") {
+			if part == "testdata" || part == "node_modules" || strings.HasPrefix(part, ".") || strings.HasPrefix(part, "_") {
+				return false
+			}
 		}
 	}
-	return true
+	base := path.Base(name)
+	return !strings.HasPrefix(base, ".") && !strings.HasPrefix(base, "_")
 }
 
 // platforms are the supported builds a test file can run on: Linux and
-// macOS on amd64 and arm64, with and without cgo.
+// macOS on amd64 and arm64, with and without cgo, and each with the race
+// detector, as make test and CI run go test -race.
 var platforms = func() []build.Context {
 	var out []build.Context
 	for _, goos := range []string{"linux", "darwin"} {
 		for _, goarch := range []string{"amd64", "arm64"} {
 			for _, cgo := range []bool{true, false} {
-				ctx := build.Default
-				ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = goos, goarch, cgo
-				ctx.BuildTags, ctx.ToolTags, ctx.ReleaseTags = nil, nil, build.Default.ReleaseTags
-				out = append(out, ctx)
+				for _, race := range []bool{false, true} {
+					ctx := build.Default
+					ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = goos, goarch, cgo
+					ctx.BuildTags, ctx.ToolTags, ctx.ReleaseTags = nil, nil, build.Default.ReleaseTags
+					if race {
+						ctx.BuildTags = []string{"race"}
+					}
+					out = append(out, ctx)
+				}
 			}
 		}
 	}
@@ -169,8 +179,8 @@ var platforms = func() []build.Context {
 
 // eligibility is the set of platforms, one bit each, whose go test compiles
 // the file: its name suffix (_linux, _arm64) and its build constraints.
-func eligibility(name string, src []byte) (uint8, error) {
-	var set uint8
+func eligibility(name string, src []byte) (uint32, error) {
+	var set uint32
 	for i, ctx := range platforms {
 		ctx.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(src)), nil }
 		ok, err := ctx.MatchFile(path.Dir(name), path.Base(name))
@@ -231,15 +241,34 @@ func bodyHash(fset *token.FileSet, body *ast.BlockStmt) (hash.Hash, error) {
 	var sc scanner.Scanner
 	file := token.NewFileSet().AddFile("", -1, buf.Len())
 	sc.Init(file, buf.Bytes(), nil, 0)
+	// A separator just before a closing bracket is layout: go/printer
+	// writes a trailing comma, and the scanner a semicolon, when the
+	// bracket goes on its own line.
+	var pending []string
 	for {
 		_, tok, lit := sc.Scan()
 		if tok == token.EOF {
+			for _, p := range pending {
+				_, _ = h.Write([]byte(p))
+			}
 			return h, nil
 		}
 		if tok == token.SEMICOLON {
 			lit = ";"
 		}
-		_, _ = fmt.Fprintf(h, "%d %q\n", tok, lit) // a hash.Hash never fails to write
+		line := fmt.Sprintf("%d %q\n", tok, lit)
+		switch tok {
+		case token.COMMA, token.SEMICOLON:
+			pending = append(pending, line)
+			continue
+		case token.RPAREN, token.RBRACE, token.RBRACK:
+			pending = nil
+		}
+		for _, p := range pending {
+			_, _ = h.Write([]byte(p)) // a hash.Hash never fails to write
+		}
+		pending = nil
+		_, _ = h.Write([]byte(line))
 	}
 }
 
@@ -257,6 +286,11 @@ func isTestName(name string) bool { return testKind(name) != "" }
 // testKind is the prefix that makes name a Go test, benchmark, fuzz test or
 // example, or "" when it is none of them.
 func testKind(name string) string {
+	if name == "TestMain" {
+		// The package's test hook, not a test: it belongs to its test
+		// binary.
+		return "Main"
+	}
 	for _, prefix := range []string{"Test", "Fuzz", "Benchmark", "Example"} {
 		if name == prefix || strings.HasPrefix(name, prefix) && !isLower(name[len(prefix):]) {
 			return prefix
@@ -318,9 +352,12 @@ func compare(old, cur []fn) report {
 		}
 		tests = append(tests, o)
 	}
+	// A package's TestMain sets up its own test binary: it never moves.
+	movable := func(o, c fn) bool { return o.runsWherever(c) && (testKind(o.name) != "Main" || c.dir == o.dir) }
 	var unmoved []fn
-	for _, o := range tests {
-		if i, ok := take(curByTest[o.name+" "+o.hash], o.runsWherever); ok {
+	moves := matchAll(tests, func(o fn) []int { return curByTest[o.name+" "+o.hash] }, movable, cur, used)
+	for k, o := range tests {
+		if i, ok := moves[k]; ok {
 			r.moved = append(r.moved, o.key()+" -> "+cur[i].dir+":"+cur[i].pkg)
 			continue
 		}
@@ -343,8 +380,9 @@ func compare(old, cur []fn) report {
 		}
 	})
 	var unrenamed []fn
-	for _, o := range unmoved {
-		if i, ok := take(curByBody[o.renameKey()], o.runsWherever); ok {
+	renames := matchAll(unmoved, func(o fn) []int { return curByBody[o.renameKey()] }, fn.runsWherever, cur, used)
+	for k, o := range unmoved {
+		if i, ok := renames[k]; ok {
 			r.renamed = append(r.renamed, o.key()+" -> "+cur[i].key())
 			continue
 		}
@@ -366,6 +404,37 @@ func compare(old, cur []fn) report {
 		slices.Sort(l)
 	}
 	return r
+}
+
+// matchAll pairs as many of olds as it can, each with one unused test of
+// cur among its candidates that ok accepts, and marks those used. No pair
+// takes a test another old needs when that one has no other: earlier olds
+// keep what they were given unless another free test lets them give it up.
+func matchAll(olds []fn, candidates func(fn) []int, ok func(o, c fn) bool, cur []fn, used []bool) map[int]int {
+	owner := make(map[int]int) // cur index -> old index
+	var try func(k int, seen map[int]bool) bool
+	try = func(k int, seen map[int]bool) bool {
+		for _, i := range candidates(olds[k]) {
+			if used[i] || seen[i] || !ok(olds[k], cur[i]) {
+				continue
+			}
+			seen[i] = true
+			if prev, taken := owner[i]; !taken || try(prev, seen) {
+				owner[i] = k
+				return true
+			}
+		}
+		return false
+	}
+	for k := range olds {
+		try(k, make(map[int]bool))
+	}
+	out := make(map[int]int, len(owner))
+	for i, k := range owner {
+		out[k] = i
+		used[i] = true
+	}
+	return out
 }
 
 func (r report) String(base string) string {
