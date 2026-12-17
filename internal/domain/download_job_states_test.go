@@ -362,12 +362,12 @@ func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
 }
 
 // An authorised removal is shown by its authority: an import's as
-// imported, a failed download's as failed, a user's not at all.
+// imported, a failed download's or a user's as failed.
 func TestAnAuthorisedRemovalIsShownByItsAuthority(t *testing.T) {
 	for removal, want := range map[domain.DownloadJobRemoval]domain.TrackedDownloadState{
 		domain.DownloadJobRemovalImport: domain.TrackedDownloadStateImported,
 		domain.DownloadJobRemovalFailed: domain.TrackedDownloadStateFailed,
-		domain.DownloadJobRemovalUser:   "",
+		domain.DownloadJobRemovalUser:   domain.TrackedDownloadStateFailed,
 	} {
 		wire, shown := domain.DownloadJobFacts{State: removalAuthorised, Removal: removal}.Wire()
 		if wire != want || shown != (want != "") {

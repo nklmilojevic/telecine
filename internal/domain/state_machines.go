@@ -377,21 +377,18 @@ func (s DownloadJobState) Wire() (TrackedDownloadState, bool) {
 }
 
 // Wire is the job's queue state, as State.Wire, with an authorised
-// removal shown by its authority: an import's as imported, a failed
-// download's as failed, and a user's not at all, since the user removed it
-// from the queue.
+// removal shown by its authority: an import's as imported, and a failed
+// download's or a user's as failed. A user's removal stays only while the
+// client has not removed the item, so the user can ask again or dismiss
+// it; it never imported anything.
 func (j DownloadJobFacts) Wire() (TrackedDownloadState, bool) {
 	if j.State != DownloadJobRemovalAuthorised {
 		return j.State.Wire()
 	}
-	switch j.Removal {
-	case DownloadJobRemovalImport:
+	if j.Removal == DownloadJobRemovalImport {
 		return TrackedDownloadStateImported, true
-	case DownloadJobRemovalFailed:
-		return TrackedDownloadStateFailed, true
-	default:
-		return "", false
 	}
+	return TrackedDownloadStateFailed, true
 }
 
 // DownloadJobEvent is what moves a download job from one state to another.
