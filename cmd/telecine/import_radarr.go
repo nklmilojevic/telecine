@@ -168,10 +168,12 @@ type telecineImportPathOpts struct {
 	preserveAPIKey     bool
 	dataDirSet         bool
 	telecineDBPathSet  bool
-	// beforeWrite, when set, runs after the destination's lock and
-	// rotation checks and before its config is written or its database
-	// opened, with the destination's config read without writing it; an
-	// error stops the import there.
+	// beforeWrite, when set, runs before the destination's config is
+	// written or its database or lock file created, with the destination's
+	// config read without writing it; an error stops the import there.
+	// With --preserve-api-key on a destination that has a lock file, it
+	// runs after the serving lock and rotation checks; otherwise before
+	// them. A dry run does not call it.
 	beforeWrite func(readOnly config.Config) error
 }
 
@@ -314,8 +316,9 @@ func executeImportRadarr(
 
 		SkipMissingFiles: opts.skipMissingFiles,
 	}
-	// The source is read once, after the destination's lock checks: its
-	// missing files are checked from it, and the same snapshot is applied.
+	// The source is read once, before anything at the destination is
+	// written: its missing files are checked from it, and the same
+	// snapshot is applied.
 	var snap radarrimport.Snapshot
 	read := sync.OnceValue(func() (err error) {
 		snap, err = radarrimport.ReadSnapshot(ctx, impOpts)
