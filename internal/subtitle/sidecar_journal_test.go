@@ -846,3 +846,58 @@ func TestASubtitleReplacementRefusedAHardLinkNamesPermissionsToo(t *testing.T) {
 		t.Fatalf("subtitle = %q, %v; want the old one", b, rerr)
 	}
 }
+
+// A write that rolls back cleanly removes its temp file when Begin, not an
+// earlier settle, recovered an earlier group of the media that kept a
+// file, so that refusal is in the rollback's report.
+func TestAFailedWriteWhoseBeginMetAnEarlierRefusalRemovesItsTempFile(t *testing.T) {
+	e := newSubEnv(t)
+	other := filepath.Join(e.movieDir, "notes.txt")
+	e.write(other, "notes")
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(e.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(other)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(*sqlc.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	// The file changes, so recovering that group refuses to remove it.
+	e.write(other, "changed notes")
+	lock, err = fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(e.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+
+	injected := errors.New("injected commit failure")
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	err = e.svc.writeSidecar(e.ctx, lock, sub, []byte(journalTestSRT), func(*sqlc.Queries) error { return injected })
+	if !errors.Is(err, injected) {
+		t.Fatalf("write with a failing commit = %v; want the injected error", err)
+	}
+	if b, rerr := os.ReadFile(other); rerr != nil || string(b) != "changed notes" {
+		t.Fatalf("earlier group's file = %q, %v; want it kept", b, rerr)
+	}
+	entries, err := os.ReadDir(e.movieDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), fsjournal.TempFileSuffix) {
+			t.Fatalf("temp file %q left after the write rolled back", entry.Name())
+		}
+	}
+}
