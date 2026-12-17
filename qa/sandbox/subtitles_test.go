@@ -162,7 +162,11 @@ func TestTheSandboxProxyRefusesEveryRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The client trusts the TLS upstream: only the proxy can stop it.
-	tlsConfig := tlsUpstream.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	trusting, ok := tlsUpstream.Client().Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("the TLS upstream's client transport is %T", tlsUpstream.Client().Transport)
+	}
+	tlsConfig := trusting.TLSClientConfig.Clone()
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: tlsConfig}}
 	resp, err := client.Get(upstream.URL)
 	if err != nil {
