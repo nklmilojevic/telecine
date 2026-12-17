@@ -91,7 +91,9 @@ type ImportRequest struct {
 	// how. It runs only for a placement: after the download was not found
 	// already imported, once the destination is known and is not already
 	// the video, and before any file changes. Its error blocks the import
-	// and is returned as is.
+	// and is returned as is. A link or move the filesystem cannot make is
+	// a copy, so it is called again, in copy mode, before that copy starts;
+	// its error there blocks the import and rolls back what was placed.
 	CheckPlacement func(ctx context.Context, p Placement) error
 }
 
@@ -103,6 +105,12 @@ type Placement struct {
 	Destination string
 	Mode        TransferMode
 }
+
+// placementRefused is a CheckPlacement error that stopped a fallback copy.
+type placementRefused struct{ err error }
+
+func (e placementRefused) Error() string { return e.err.Error() }
+func (e placementRefused) Unwrap() error { return e.err }
 
 // ImportResult captures the outcome of ImportDownload.
 type ImportResult struct {
@@ -491,7 +499,18 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	}
 	ops := 0
 	if !adopted {
-		g.Place(primary.Path, destPath, placeMode)
+		var placeOpts []fsjournal.OpOption
+		if req.CheckPlacement != nil && placeMode == fsjournal.PlaceLink {
+			// A link the filesystem cannot make is a copy, which places
+			// the whole video: it is checked as one before it starts.
+			placeOpts = append(placeOpts, fsjournal.BeforeFallbackCopy(func(ctx context.Context) error {
+				if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: primary.Size, Destination: destPath, Mode: TransferModeCopy}); err != nil {
+					return placementRefused{err}
+				}
+				return nil
+			}))
+		}
+		g.Place(primary.Path, destPath, placeMode, placeOpts...)
 		ops++
 	}
 	var recycle []fsjournal.OpOption
@@ -559,6 +578,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 			return fail("File transfer failed", err)
 		}
 		if err := g.Apply(ctx); err != nil {
+			if errors.As(err, new(placementRefused)) {
+				return block("Import blocked", err)
+			}
 			return fail("File transfer failed", err)
 		}
 	}

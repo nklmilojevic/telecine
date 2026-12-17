@@ -123,6 +123,11 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 			case !isEXDEV(err):
 				return Identity{}, err
 			}
+			if o.beforeFallbackCopy != nil {
+				if err := o.beforeFallbackCopy(ctx); err != nil {
+					return Identity{}, fmt.Errorf("copy %q instead of linking it: %w", o.src, err)
+				}
+			}
 		}
 		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, meta, nil, func(staged Identity, _, _ File) error {
 			o.dstID = staged
