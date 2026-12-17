@@ -662,6 +662,44 @@ func displacedSubtitleRestored(old release) verifyFunc {
 	}
 }
 
+// baselineTracksEpisodes checks the queue pollAndSnapshotQueue saved, the
+// baseline a restart is compared with: its one TV item tracks exactly the
+// seeded season 1 episodes numbered. A crash before it was saved has none.
+func baselineTracksEpisodes(numbers ...int64) verifyFunc {
+	return func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+		before, err := readQueue(w, queueBeforeFile)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var want []float64
+		for _, n := range numbers {
+			var id int64
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT id FROM episodes WHERE season_number = 1 AND episode_number = ?`, n).Scan(&id); err != nil {
+				return nil, fmt.Errorf("episode %d: %w", n, err)
+			}
+			want = append(want, float64(id))
+		}
+		slices.Sort(want)
+		if len(before.TVEpisodes) != 1 {
+			return []Problem{{"queue before the restart", fmt.Sprintf("TV items %v, want one", before.TVEpisodes)}}, nil
+		}
+		raw, _ := before.TVEpisodes[0]["episodeIds"].([]any)
+		var got []float64
+		for _, v := range raw {
+			f, _ := v.(float64)
+			got = append(got, f)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			return []Problem{{"queue before the restart", fmt.Sprintf("the pack tracks episodes %v, want %v", got, want)}}, nil
+		}
+		return nil, nil
+	}
+}
+
 // deletedEpisodeFile is the postcondition of the episode file delete into
 // the bin: the series and its episode stay; the file row, the episode's
 // link and the video in the library, or none of them and the video in the
@@ -1502,7 +1540,7 @@ func scenarios() []Scenario {
 				func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
 					return catalogKeptItsOutcome(ctx, w, st)
 				}),
-			Keepers:       concat(severanceSub.keepers(), severanceSub.supersedes(severanceOldSub)),
+			Keepers: concat(severanceSub.keepers(), severanceSub.supersedes(severanceOldSub)),
 		},
 		{
 			Name: "tv/first-import-cross-device-move", RemovesDownload: true,
@@ -1785,7 +1823,7 @@ func scenarios() []Scenario {
 				return offerDownloading(w, andorPack, "tv")
 			},
 			Run: pollAndSnapshotQueue, BeforeRecovery: recordCommittedJobs,
-			Verify: sameQueueAfterRestart,
+			Verify: all(sameQueueAfterRestart, baselineTracksEpisodes(1, 2, 3)),
 		},
 		{
 			Name: "tv/rename", RequiredSteps: []string{"misnamed.en.srt -> "},
