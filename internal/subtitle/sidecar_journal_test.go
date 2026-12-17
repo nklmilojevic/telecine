@@ -733,3 +733,92 @@ func TestAKeptSubtitleFailsOnlyTheWriteThatSettlesIt(t *testing.T) {
 		t.Fatalf("subtitle = %q, %v", b, err)
 	}
 }
+
+// A movie whose delete committed but whose files could not be removed yet
+// is gone from the catalog: its subtitle scan reports it not found rather
+// than the recovery that still fails.
+func TestAScanOfADeletedMovieWithAnUnsettledRemovalIsNotFound(t *testing.T) {
+	var removeFails atomic.Bool
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, _ string) error {
+		if op == "remove" && strings.Contains(from, fsjournal.HoldDirPrefix) && removeFails.Load() {
+			return errors.New("injected remove failure")
+		}
+		return nil
+	})))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(e.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(e.video)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(q *sqlc.Queries) error { return q.DeleteMovie(e.ctx, e.movieID) }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	removeFails.Store(true)
+
+	if _, err := e.svc.GetMovieSubtitles(e.ctx, e.movieID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetMovieSubtitles of a deleted movie = %v; want ErrNotFound", err)
+	}
+	if open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx); err != nil || len(open) == 0 {
+		t.Fatalf("open ops = %d, %v; want the removal still pending", len(open), err)
+	}
+}
+
+// An episode scan that waited for the series lock while the series' delete
+// committed, but whose files could not be removed yet, reports the episode
+// not found rather than the recovery that still fails.
+func TestAnEpisodeScanThatWaitedOutASeriesDeleteIsNotFound(t *testing.T) {
+	var removeFails atomic.Bool
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, _ string) error {
+		if op == "remove" && strings.Contains(from, fsjournal.HoldDirPrefix) && removeFails.Load() {
+			return errors.New("injected remove failure")
+		}
+		return nil
+	})))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Series(e.seriesID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanned := make(chan error, 1)
+	go func() {
+		_, err := e.svc.GetEpisodeSubtitles(e.ctx, e.epID)
+		scanned <- err
+	}()
+	// The scan reads the episode, then waits for the lock.
+	time.Sleep(100 * time.Millisecond)
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(e.epVideo)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(q *sqlc.Queries) error { return q.DeleteSeries(e.ctx, e.seriesID) }); err != nil {
+		t.Fatal(err)
+	}
+	removeFails.Store(true)
+	lock.Unlock()
+
+	if err := <-scanned; !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetEpisodeSubtitles after its series was deleted = %v; want ErrNotFound", err)
+	}
+	if open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx); err != nil || len(open) == 0 {
+		t.Fatalf("open ops = %d, %v; want the removal still pending", len(open), err)
+	}
+}
