@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -91,6 +92,93 @@ func TestEachLiveJobOfAReusedDownloadIDHasItsOwnQueueEntry(t *testing.T) {
 				if domain.DownloadJobState(job.State) != want {
 					t.Fatalf("job %d (%s) is %s, want %s", job.ID, job.Generation, job.State, want)
 				}
+			}
+		})
+	}
+}
+
+// TestAQueueIDOutlivesTheEarlierJobOfItsDownloadID: once the earlier job of
+// a reused download ID ends, the later job keeps the ID it was shown
+// under, and the earlier job's ID does not come to name it.
+func TestAQueueIDOutlivesTheEarlierJobOfItsDownloadID(t *testing.T) {
+	for _, mediaType := range []domain.MediaType{domain.MediaTypeMovie, domain.MediaTypeSeries} {
+		t.Run(string(mediaType), func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			st := openTestStore(t, tmp)
+			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+			var target jobs.New
+			if mediaType == domain.MediaTypeMovie {
+				_, movie := seedTestProfileAndMovie(t, st, filepath.Join(tmp, "movies"), "Dune", 2021, 438631, "tt1160419")
+				target.MovieID = movie.ID
+			} else {
+				_, series, _ := seedTestSeriesAndEpisodes(t, st, filepath.Join(tmp, "tv"), "Fallout", 424823, 1, 1)
+				target.SeriesID = series.ID
+			}
+			row := seedMockDownloadClientRow(t, st, "qbit")
+			client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: domain.DownloadClientKindQBittorrent, Name: row.Name, Enabled: true}}
+			svc, err := scheduler.NewService(scheduler.ServiceConfig{
+				Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+				Clock: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []int64
+			for i, gen := range []string{"gen-old", "gen-new"} {
+				n := target
+				n.ClientID, n.DownloadID, n.Generation = row.ID, "ABC123", gen
+				n.Origin, n.MediaType, n.State = domain.DownloadJobOriginExternal, mediaType, domain.DownloadJobDownloading
+				n.ReleaseTitle = "Release." + gen
+				n.AddedAt = now.Add(time.Duration(i) * time.Minute)
+				job, err := jobs.Create(ctx, st.WriteQueries(), n, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids = append(ids, job.ID)
+			}
+			queueIDs := func() map[string]int64 {
+				out := map[string]int64{}
+				if mediaType == domain.MediaTypeMovie {
+					for _, td := range svc.TrackedDownloads() {
+						out[td.Title] = td.QueueID
+					}
+				} else {
+					for _, td := range svc.ListTVQueue() {
+						out[td.Title] = td.QueueID
+					}
+				}
+				return out
+			}
+			before := queueIDs()
+			oldID, newID := before["Release.gen-old"], before["Release.gen-new"]
+			if len(before) != 2 || oldID == newID {
+				t.Fatalf("queue IDs = %v, want two distinct ones", before)
+			}
+
+			if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_jobs SET state = 'gone' WHERE id = ?`, ids[0]); err != nil {
+				t.Fatal(err)
+			}
+			after := queueIDs()
+			if len(after) != 1 || after["Release.gen-new"] != newID {
+				t.Fatalf("after the earlier job ended, queue IDs = %v, want only the later job at %d", after, newID)
+			}
+
+			remove := svc.RemoveTrackedDownload
+			if mediaType == domain.MediaTypeSeries {
+				remove = svc.RemoveTVQueueItem
+			}
+			if err := remove(ctx, oldID, false, false, true); !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
+				t.Fatalf("removing the ended job's queue ID: err = %v, want not found", err)
+			}
+			if job, err := st.ReadQueries().GetDownloadJob(ctx, ids[1]); err != nil || domain.DownloadJobState(job.State) != domain.DownloadJobDownloading {
+				t.Fatalf("after removing a stale ID the later job is %s (%v), want downloading", job.State, err)
+			}
+			if err := remove(ctx, newID, false, false, true); err != nil {
+				t.Fatal(err)
+			}
+			if job, err := st.ReadQueries().GetDownloadJob(ctx, ids[1]); err != nil || domain.DownloadJobState(job.State) != domain.DownloadJobIgnored {
+				t.Fatalf("after removing its own ID the later job is %s (%v), want ignored", job.State, err)
 			}
 		})
 	}
