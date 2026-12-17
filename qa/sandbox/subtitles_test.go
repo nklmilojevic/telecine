@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,7 +85,7 @@ func TestDisableNetworkSubtitleProvidersKeepsPriorityAndSettings(t *testing.T) {
 func TestARetainedDatabaseIsOfflineBeforeTelecineStarts(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	if err := disableStoredSubtitleProviders(ctx, dir); err != nil {
+	if err := disableStoredSubtitleProviders(ctx, dir, noEnv); err != nil {
 		t.Fatalf("a fresh data directory: %v", err)
 	}
 	st, err := store.Open(ctx, filepath.Join(dir, "telecine.db"))
@@ -98,7 +99,7 @@ func TestARetainedDatabaseIsOfflineBeforeTelecineStarts(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := disableStoredSubtitleProviders(ctx, dir); err != nil {
+	if err := disableStoredSubtitleProviders(ctx, dir, noEnv); err != nil {
 		t.Fatal(err)
 	}
 	st, err = store.Open(ctx, filepath.Join(dir, "telecine.db"))
@@ -116,10 +117,11 @@ func TestARetainedDatabaseIsOfflineBeforeTelecineStarts(t *testing.T) {
 	}
 }
 
-// The child's HTTP requests to anything but this machine go to a proxy
-// nothing listens on.
+// The child's HTTP requests to anything but this machine go to the proxy
+// the sandbox gives it.
 func TestTelecineRunsWithLoopbackOnlyHTTP(t *testing.T) {
-	env := offlineEnv([]string{"PATH=/bin", "HTTPS_PROXY=http://corp:3128", "no_proxy=*"})
+	const proxy = "http://127.0.0.1:41234"
+	env := offlineEnv([]string{"PATH=/bin", "HTTPS_PROXY=http://corp:3128", "no_proxy=*"}, proxy)
 	get := func(name string) (string, bool) {
 		for _, kv := range env {
 			if k, v, _ := strings.Cut(kv, "="); k == name {
@@ -129,8 +131,8 @@ func TestTelecineRunsWithLoopbackOnlyHTTP(t *testing.T) {
 		return "", false
 	}
 	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
-		if v, _ := get(name); v != "http://127.0.0.1:9" {
-			t.Errorf("%s = %q, want the dead loopback proxy", name, v)
+		if v, _ := get(name); v != proxy {
+			t.Errorf("%s = %q, want the sandbox's proxy", name, v)
 		}
 	}
 	if v, _ := get("no_proxy"); v != "127.0.0.1,localhost,::1" {
@@ -138,5 +140,39 @@ func TestTelecineRunsWithLoopbackOnlyHTTP(t *testing.T) {
 	}
 	if _, ok := get("PATH"); !ok {
 		t.Error("PATH was dropped")
+	}
+}
+
+// The sandbox's proxy forwards nothing: a plain request and an HTTPS
+// tunnel through it are both refused, and nothing answers once it stops.
+func TestTheSandboxProxyRefusesEveryRequest(t *testing.T) {
+	reached := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	defer upstream.Close()
+	proxy, stop, err := startRefusingProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyURL, err := url.Parse(proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || reached {
+		t.Fatalf("a request through the proxy: %d, upstream reached %t; want it refused", resp.StatusCode, reached)
+	}
+	if resp, err := client.Get("https://example.invalid/"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("an HTTPS tunnel through the proxy answered %d; want it refused", resp.StatusCode)
+	}
+	stop()
+	if resp, err := client.Get(upstream.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("the stopped proxy answered %d", resp.StatusCode)
 	}
 }

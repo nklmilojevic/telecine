@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +23,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/nklmilojevic/telecine/internal/config"
-	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/sqliteuri"
+	_ "modernc.org/sqlite" // the driver telecine opens its database with
 )
 
 // TelecineSupervisor manages the lifecycle of a real bin/telecine subprocess.
@@ -39,6 +42,8 @@ type TelecineSupervisor struct {
 	exited chan exitResult
 	logF   *os.File
 	apiKey string
+	// stopProxy closes the offline proxy of the running child.
+	stopProxy func()
 }
 
 type exitResult struct {
@@ -132,16 +137,25 @@ func (s *TelecineSupervisor) Start(ctx context.Context) error {
 		return fmt.Errorf("mkdir log dir: %w", err)
 	}
 
+	proxy, stopProxy, err := startRefusingProxy()
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("start the offline proxy: %w", err)
+	}
+	env := s.childEnv(proxy)
+
 	// Offline before any worker runs: a retained database may hold an
 	// enabled provider and a queued search that the command runner claims
 	// before /ping answers.
-	if err := disableStoredSubtitleProviders(ctx, s.dataDir); err != nil {
+	if err := disableStoredSubtitleProviders(ctx, s.dataDir, lookupIn(env)); err != nil {
+		stopProxy()
 		s.mu.Unlock()
 		return err
 	}
 
 	logF, err := os.OpenFile(s.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		stopProxy()
 		s.mu.Unlock()
 		return fmt.Errorf("open telecine log: %w", err)
 	}
@@ -154,29 +168,27 @@ func (s *TelecineSupervisor) Start(ctx context.Context) error {
 	)
 	cmd.Stdout = logF
 	cmd.Stderr = logF
-	cmd.Env = append(offlineEnv(filterTelecineEnv(os.Environ())),
-		"TELECINE_SONARR_PORT="+strconv.Itoa(s.sonarrPort),
-		"TELECINE_TMDB_API_KEY=qa-mock-key",
-		"TELECINE_TMDB_BASE_URL="+s.tmdbURL,
-		"TELECINE_SKYHOOK_BASE_URL="+s.skyhookURL,
-		"TELECINE_APPLICATION_URL="+s.TelecineURL(),
-	)
+	cmd.Env = env
 
 	if err := cmd.Start(); err != nil {
 		_ = logF.Close()
+		stopProxy()
 		s.mu.Unlock()
 		return fmt.Errorf("start telecine %q: %w", s.binPath, err)
 	}
 
 	exited := make(chan exitResult, 1)
 	go func() {
-		exited <- exitResult{err: cmd.Wait()}
+		err := cmd.Wait()
+		stopProxy()
+		exited <- exitResult{err: err}
 		close(exited)
 	}()
 
 	s.cmd = cmd
 	s.exited = exited
 	s.logF = logF
+	s.stopProxy = stopProxy
 	s.mu.Unlock()
 
 	if err := s.waitForPing(ctx, exited, 30*time.Second); err != nil {
@@ -202,10 +214,15 @@ func (s *TelecineSupervisor) Stop() error {
 	cmd := s.cmd
 	exited := s.exited
 	logF := s.logF
+	stopProxy := s.stopProxy
 	s.cmd = nil
 	s.exited = nil
 	s.logF = nil
+	s.stopProxy = nil
 	s.mu.Unlock()
+	if stopProxy != nil {
+		defer stopProxy()
+	}
 
 	if cmd == nil || cmd.Process == nil {
 		if logF != nil {
@@ -307,11 +324,56 @@ func allocateFreePort() (int, error) {
 	return tcpAddr.Port, nil
 }
 
+// childEnv is the environment telecine runs with: the sandbox's own
+// TELECINE_* settings, none inherited, and offline but for loopback, with
+// proxy as its only way out.
+func (s *TelecineSupervisor) childEnv(proxy string) []string {
+	return append(offlineEnv(filterTelecineEnv(os.Environ()), proxy),
+		"TELECINE_SONARR_PORT="+strconv.Itoa(s.sonarrPort),
+		"TELECINE_TMDB_API_KEY=qa-mock-key",
+		"TELECINE_TMDB_BASE_URL="+s.tmdbURL,
+		"TELECINE_SKYHOOK_BASE_URL="+s.skyhookURL,
+		"TELECINE_APPLICATION_URL="+s.TelecineURL(),
+	)
+}
+
+// lookupIn looks a variable up in env as the child sees it: the last
+// setting of a name wins.
+func lookupIn(env []string) func(string) (string, bool) {
+	return func(name string) (string, bool) {
+		for i := len(env) - 1; i >= 0; i-- {
+			if k, v, ok := strings.Cut(env[i], "="); ok && k == name {
+				return v, true
+			}
+		}
+		return "", false
+	}
+}
+
+// startRefusingProxy serves, on an ephemeral loopback port the sandbox
+// holds, an HTTP proxy that forwards nothing: every request through it,
+// CONNECT included, is refused. stop closes it.
+func startRefusingProxy() (proxyURL string, stop func(), _ error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "the QA sandbox is offline", http.StatusForbidden)
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = srv.Serve(ln) }()
+	var once sync.Once
+	return "http://" + ln.Addr().String(), func() { once.Do(func() { _ = srv.Close() }) }, nil
+}
+
 // offlineEnv sends every HTTP request of the child that is not to this
-// machine to a proxy address nothing listens on, so a worker that starts
-// before the sandbox finishes configuring telecine cannot reach the
-// internet. The sandbox's own servers are on loopback.
-func offlineEnv(env []string) []string {
+// machine to proxy, which refuses it, so a worker that starts before the
+// sandbox finishes configuring telecine cannot reach the internet. The
+// sandbox's own servers are on loopback.
+func offlineEnv(env []string, proxy string) []string {
 	out := make([]string, 0, len(env)+6)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
@@ -321,9 +383,8 @@ func offlineEnv(env []string) []string {
 		}
 		out = append(out, kv)
 	}
-	const dead = "http://127.0.0.1:9"
 	return append(out,
-		"HTTP_PROXY="+dead, "HTTPS_PROXY="+dead, "http_proxy="+dead, "https_proxy="+dead,
+		"HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy, "http_proxy="+proxy, "https_proxy="+proxy,
 		"NO_PROXY=127.0.0.1,localhost,::1", "no_proxy=127.0.0.1,localhost,::1")
 }
 
@@ -331,11 +392,13 @@ func offlineEnv(env []string) []string {
 // left in dataDir, every subtitle provider, keeping priority and settings
 // as DisableNetworkSubtitleProviders does. A fresh data directory has no
 // database and nothing to do. The database is the one telecine serve
-// --data-dir opens; a retained config naming another one is refused. It
-// holds the serving lock while it works, so a database another server is
-// serving is never migrated or changed.
-func disableStoredSubtitleProviders(ctx context.Context, dataDir string) error {
-	path, err := sandboxDatabase(dataDir)
+// --data-dir opens with the child's environment, looked up by lookupEnv; a
+// retained config naming another one is refused. It holds the serving
+// lock while it works, so a database another server is serving is never
+// changed, and it migrates nothing: the schema is the selected binary's to
+// upgrade, and one with no subtitle providers yet is left as it is.
+func disableStoredSubtitleProviders(ctx context.Context, dataDir string, lookupEnv func(string) (string, bool)) error {
+	path, err := sandboxDatabase(dataDir, lookupEnv)
 	if err != nil {
 		return err
 	}
@@ -349,20 +412,39 @@ func disableStoredSubtitleProviders(ctx context.Context, dataDir string) error {
 		return err
 	}
 	defer func() { _ = lock.Close() }()
-	st, err := store.Open(ctx, path)
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Set("mode", "rw")
+	q.Set("_txlock", "immediate")
+	db, err := sql.Open("sqlite", sqliteuri.File(abs, q))
 	if err != nil {
 		return fmt.Errorf("open telecine database to disable subtitle providers: %w", err)
 	}
-	_, err = st.WriterDB().ExecContext(ctx, `UPDATE subtitle_providers SET enabled = 0 WHERE enabled <> 0`)
-	return errors.Join(err, st.Close())
+	defer func() { _ = db.Close() }()
+	var has bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'subtitle_providers')`).Scan(&has); err != nil {
+		return fmt.Errorf("inspect telecine database: %w", err)
+	}
+	if !has {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE subtitle_providers SET enabled = 0 WHERE enabled <> 0`); err != nil {
+		return fmt.Errorf("disable stored subtitle providers: %w", err)
+	}
+	return db.Close()
 }
 
 // sandboxDatabase is the database telecine serve --data-dir dataDir opens:
-// dataDir/telecine.db, unless the retained config.yaml names another, which
-// the sandbox refuses rather than prepare the wrong file.
-func sandboxDatabase(dataDir string) (string, error) {
+// dataDir/telecine.db, unless the retained config.yaml, read with the
+// child's environment, names another, which the sandbox refuses rather
+// than prepare the wrong file.
+func sandboxDatabase(dataDir string, lookupEnv func(string) (string, bool)) (string, error) {
 	want := filepath.Join(dataDir, "telecine.db")
-	cfg, err := config.ReadWithEnv(filepath.Join(dataDir, "config.yaml"), func(string) (string, bool) { return "", false }, config.InitOverrides{})
+	cfg, err := config.ReadWithEnv(filepath.Join(dataDir, "config.yaml"), lookupEnv, config.InitOverrides{})
 	if err != nil {
 		return "", fmt.Errorf("read the sandbox config: %w", err)
 	}

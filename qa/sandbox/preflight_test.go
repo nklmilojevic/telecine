@@ -131,7 +131,7 @@ func TestTheSandboxLeavesADatabaseAnotherServerServes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = disableStoredSubtitleProviders(context.Background(), dataDir)
+	err = disableStoredSubtitleProviders(context.Background(), dataDir, noEnv)
 	_ = lock.Close()
 	if err == nil || !strings.Contains(err.Error(), "another telecine is serving") {
 		t.Fatalf("preparing a served database: %v, want it refused", err)
@@ -148,7 +148,83 @@ func TestTheSandboxRefusesAConfigNamingAnotherDatabase(t *testing.T) {
 	dataDir := filepath.Join(dir, "data")
 	other := filepath.Join(dir, "elsewhere.db")
 	seedRetainedDatabase(t, dataDir, "db_path: "+other+"\n")
-	if err := disableStoredSubtitleProviders(context.Background(), dataDir); err == nil || !strings.Contains(err.Error(), other) {
+	if err := disableStoredSubtitleProviders(context.Background(), dataDir, noEnv); err == nil || !strings.Contains(err.Error(), other) {
 		t.Fatalf("a config naming %q: %v, want it refused", other, err)
+	}
+}
+
+// noEnv is an environment with nothing set.
+func noEnv(string) (string, bool) { return "", false }
+
+// Preflight leaves the schema to the binary it starts: a retained database
+// from before subtitle providers existed gets no migration and no table.
+func TestPreflightMigratesNothing(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dataDir, "telecine.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+		INSERT INTO schema_migrations VALUES ('001_initial.sql', 't');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableStoredSubtitleProviders(ctx, dataDir, noEnv); err != nil {
+		t.Fatalf("preflight on an older schema: %v", err)
+	}
+	db, err = sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var migrations, tables int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'`).Scan(&tables); err != nil {
+		t.Fatal(err)
+	}
+	if migrations != 1 || tables != 1 {
+		t.Fatalf("after preflight: %d migrations, %d tables; want the schema as it was", migrations, tables)
+	}
+}
+
+// Preflight reads the retained config as the child will, with the Sonarr
+// port the sandbox gives it: a file whose own Sonarr port is the default
+// HTTP port is no conflict once that is overridden.
+func TestPreflightReadsTheConfigWithTheChildsSonarrPort(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	seedRetainedDatabase(t, dataDir, fmt.Sprintf("sonarr_port: %d\n", config.Default().Port))
+	if err := disableStoredSubtitleProviders(context.Background(), dataDir, noEnv); err == nil {
+		t.Fatal("the config's own ports conflict, and the test cannot show the override")
+	}
+	sup := &TelecineSupervisor{dataDir: dataDir, port: 18080, sonarrPort: 18989}
+	env := sup.childEnv("http://127.0.0.1:9")
+	if err := disableStoredSubtitleProviders(context.Background(), dataDir, lookupIn(env)); err != nil {
+		t.Fatalf("preflight with the child's environment: %v", err)
+	}
+	if n := enabledProviders(t, dataDir); n != 0 {
+		t.Fatalf("%d providers enabled, want none", n)
+	}
+}
+
+// The child's environment has the sandbox's settings and none inherited.
+func TestTheChildEnvironmentIsTheSandboxs(t *testing.T) {
+	t.Setenv("TELECINE_SONARR_PORT", "1")
+	t.Setenv("TELECINE_DB_PATH", "/elsewhere.db")
+	sup := &TelecineSupervisor{port: 18080, sonarrPort: 18989}
+	lookup := lookupIn(sup.childEnv("http://127.0.0.1:9"))
+	if v, _ := lookup("TELECINE_SONARR_PORT"); v != "18989" {
+		t.Errorf("TELECINE_SONARR_PORT = %q, want the allocated port", v)
+	}
+	if v, ok := lookup("TELECINE_DB_PATH"); ok {
+		t.Errorf("TELECINE_DB_PATH = %q inherited", v)
 	}
 }
