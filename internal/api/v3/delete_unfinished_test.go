@@ -4,47 +4,70 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-// newUnfinishedDeleteServer is a server with a movie and two catalogued
-// files whose journal cannot record a finished op, so every delete commits
-// its catalog change and leaves its file removal to recovery.
-func newUnfinishedDeleteServer(t *testing.T) (*Server, []int64) {
+// unfinishedDeletes is a server with a movie and two catalogued files
+// whose journal cannot make a hold folder while fail is set, so every
+// delete commits its catalog change and leaves the file on disk for
+// recovery. The movie's folder name holds a configured secret.
+type unfinishedDeletes struct {
+	srv    *Server
+	ids    []int64
+	paths  []string
+	movies string
+	fail   *atomic.Bool
+}
+
+func newUnfinishedDeleteServer(t *testing.T) unfinishedDeletes {
 	t.Helper()
+	u := unfinishedDeletes{fail: &atomic.Bool{}}
+	u.fail.Store(true)
 	srv, _ := newTestServer(t, func(sc *ServerConfig, _ *bytes.Buffer) {
-		lib, err := library.NewService(library.ServiceConfig{Store: sc.Store, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig())})
+		lib, err := library.NewService(library.ServiceConfig{
+			Store: sc.Store, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig()),
+			FS: hookfs.New(func(op, from, _ string) error {
+				if op == "mkdir" && strings.Contains(from, fsjournal.HoldDirPrefix) && u.fail.Load() {
+					return errors.New("injected I/O error")
+				}
+				return nil
+			}),
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		sc.Library = lib
 	})
+	u.srv = srv
 	ctx := context.Background()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	movies := filepath.Join(dir, "movies")
-	folder := filepath.Join(movies, "Arrival (2016)")
+	u.movies = filepath.Join(dir, "movies")
+	folder := filepath.Join(u.movies, "Arrival tmdb-secret-value (2016)")
 	if err := os.MkdirAll(folder, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	q := srv.store.WriteQueries()
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := q.CreateRootFolder(ctx, sqlc.CreateRootFolderParams{Path: movies, Accessible: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
+	if _, err := q.CreateRootFolder(ctx, sqlc.CreateRootFolderParams{Path: u.movies, Accessible: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1})
@@ -54,13 +77,12 @@ func newUnfinishedDeleteServer(t *testing.T) (*Server, []int64) {
 	movie, err := q.CreateMovie(ctx, sqlc.CreateMovieParams{
 		TmdbID: 329865, Title: "Arrival", Year: 2016,
 		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
-		Path: folder, RootFolderPath: movies, QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		Path: folder, RootFolderPath: u.movies, QualityProfileID: qp.ID, OriginalLanguageID: 1,
 		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ids []int64
 	for _, name := range []string{"Arrival.mkv", "Arrival.2.mkv"} {
 		path := filepath.Join(folder, name)
 		if err := os.WriteFile(path, []byte("video"), 0o640); err != nil {
@@ -72,13 +94,27 @@ func newUnfinishedDeleteServer(t *testing.T) (*Server, []int64) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids = append(ids, f.ID)
+		u.ids = append(u.ids, f.ID)
+		u.paths = append(u.paths, path)
 	}
-	if _, err := srv.store.WriterDB().ExecContext(ctx, `CREATE TRIGGER refuse_done BEFORE UPDATE OF status ON file_ops
-		WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
-		t.Fatal(err)
+	return u
+}
+
+// recover clears the fault and runs startup recovery.
+func (u unfinishedDeletes) recover(t *testing.T) {
+	t.Helper()
+	u.fail.Store(false)
+	if report, err := fsjournal.Recover(context.Background(), u.srv.store, []string{u.movies}); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("recover = %+v, %v", report.Problems, err)
 	}
-	return srv, ids
+}
+
+func assertOnDisk(t *testing.T, path string, want bool) {
+	t.Helper()
+	_, err := os.Lstat(path)
+	if want && err != nil || !want && !os.IsNotExist(err) {
+		t.Fatalf("%q on disk: %v; want present=%v", path, err, want)
+	}
 }
 
 func doJSON(t *testing.T, srv *Server, method, path string, body any) *httptest.ResponseRecorder {
@@ -105,27 +141,58 @@ func assertUnfinishedDelete(t *testing.T, resp *httptest.ResponseRecorder) {
 	if resp.Code != http.StatusAccepted || json.Unmarshal(resp.Body.Bytes(), &body) != nil || body.Message == "" {
 		t.Fatalf("delete = %d %s; want 202 with a message", resp.Code, resp.Body)
 	}
+	if strings.Contains(body.Message, "tmdb-secret-value") {
+		t.Fatalf("202 message %q names a configured secret", body.Message)
+	}
 }
 
 func TestDeleteMovieFileAcceptsADeleteWhoseRemovalWaitsForRecovery(t *testing.T) {
-	srv, ids := newUnfinishedDeleteServer(t)
-	assertUnfinishedDelete(t, doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/v3/moviefile/%d", ids[0]), nil))
-	if resp := doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/v3/moviefile/%d", ids[0]), nil); resp.Code != http.StatusNotFound {
+	u := newUnfinishedDeleteServer(t)
+	assertUnfinishedDelete(t, doJSON(t, u.srv, http.MethodDelete, fmt.Sprintf("/api/v3/moviefile/%d", u.ids[0]), nil))
+	assertOnDisk(t, u.paths[0], true)
+	if resp := doJSON(t, u.srv, http.MethodDelete, fmt.Sprintf("/api/v3/moviefile/%d", u.ids[0]), nil); resp.Code != http.StatusNotFound {
 		t.Fatalf("second delete = %d; want 404, the record is gone", resp.Code)
 	}
+	u.recover(t)
+	assertOnDisk(t, u.paths[0], false)
 }
 
 func TestBulkDeleteMovieFilesAcceptsDeletesWhoseRemovalWaitsForRecovery(t *testing.T) {
-	srv, ids := newUnfinishedDeleteServer(t)
-	assertUnfinishedDelete(t, doJSON(t, srv, http.MethodDelete, "/api/v3/moviefile/bulk", movieFileListRequest{MovieFileIDs: ids[:1]}))
+	u := newUnfinishedDeleteServer(t)
+	assertUnfinishedDelete(t, doJSON(t, u.srv, http.MethodDelete, "/api/v3/moviefile/bulk", movieFileListRequest{MovieFileIDs: u.ids[:1]}))
+	assertOnDisk(t, u.paths[0], true)
+	u.recover(t)
+	assertOnDisk(t, u.paths[0], false)
+}
+
+// A batch that stops at a later file still names the earlier file it
+// already removed from the catalog.
+func TestBulkDeleteMovieFilesThatStopsNamesTheFilesItAlreadyForgot(t *testing.T) {
+	u := newUnfinishedDeleteServer(t)
+	resp := doJSON(t, u.srv, http.MethodDelete, "/api/v3/moviefile/bulk", movieFileListRequest{MovieFileIDs: u.ids})
+	var body ErrorResource
+	if resp.Code != http.StatusInternalServerError || json.Unmarshal(resp.Body.Bytes(), &body) != nil {
+		t.Fatalf("bulk delete = %d %s; want 500", resp.Code, resp.Body)
+	}
+	for _, want := range []string{fmt.Sprintf("movie file %d:", u.ids[1]), fmt.Sprintf("movie file %d:", u.ids[0]), "not yet from disk"} {
+		if !strings.Contains(body.Message, want) {
+			t.Fatalf("bulk delete message %q; want it to name %q", body.Message, want)
+		}
+	}
+	if strings.Contains(body.Message, "tmdb-secret-value") {
+		t.Fatalf("message %q names a configured secret", body.Message)
+	}
 }
 
 func TestDeleteMovieAcceptsADeleteWhoseFolderRemovalWaitsForRecovery(t *testing.T) {
-	srv, _ := newUnfinishedDeleteServer(t)
-	assertUnfinishedDelete(t, doJSON(t, srv, http.MethodDelete, "/api/v3/movie/1?deleteFiles=true", nil))
-	if resp := doJSON(t, srv, http.MethodGet, "/api/v3/movie/1", nil); resp.Code != http.StatusNotFound {
+	u := newUnfinishedDeleteServer(t)
+	assertUnfinishedDelete(t, doJSON(t, u.srv, http.MethodDelete, "/api/v3/movie/1?deleteFiles=true", nil))
+	if resp := doJSON(t, u.srv, http.MethodGet, "/api/v3/movie/1", nil); resp.Code != http.StatusNotFound {
 		t.Fatalf("movie after delete = %d; want 404", resp.Code)
 	}
+	assertOnDisk(t, u.paths[0], true)
+	u.recover(t)
+	assertOnDisk(t, filepath.Dir(u.paths[0]), false)
 }
 
 func TestASubtitleChangeOutsideEveryRootFolderIsAConflict(t *testing.T) {

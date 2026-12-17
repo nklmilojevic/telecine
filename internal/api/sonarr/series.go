@@ -421,7 +421,7 @@ func (s *Server) handleDeleteSeries(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	err = s.series.DeleteSeries(ctx, id, library.SeriesDeleteOptions{DeleteFiles: deleteFiles, AddImportExclusion: addExclusion})
 	if errors.Is(err, library.ErrDeleteUnfinished) {
-		writeDeleteUnfinished(w, err)
+		s.writeDeleteUnfinished(w, err)
 		return
 	}
 	if err != nil {
