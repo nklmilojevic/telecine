@@ -113,6 +113,9 @@ FROM download_jobs WHERE client_id = ? AND download_id = ? AND state = 'removal_
 			if open, err := fsjournal.HasOpenOps(ctx, sqlc.New(db), fsjournal.Series(a.seriesID)); err != nil || open {
 				return false, err
 			}
+			if kept, err := refusedHoldInDownload(ctx, db, a.seriesID, a.plan); err != nil || kept {
+				return false, err
+			}
 			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:series:%d", a.seriesID), downloadID)
 			return !pending, err
 		}
@@ -164,7 +167,7 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 	for src, fileID := range plan.Present {
 		videos = append(videos, video{filepath.Clean(src), fileID, plan.Videos[filepath.Clean(src)]})
 	}
-	rows, err := db.QueryContext(ctx, `SELECT src, dst, dst_identity FROM file_ops WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')`, jobID)
+	rows, err := db.QueryContext(ctx, `SELECT src, dst, dst_identity FROM file_ops WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done') ORDER BY id`, jobID)
 	if err != nil {
 		return false, fmt.Errorf("list placements of job %d: %w", jobID, err)
 	}
@@ -181,7 +184,16 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return false, err
 	}
-	for _, p := range placements {
+	// A retry places a source again: only its latest placement is what the
+	// import left, as ProveEpisodeDownload reads it.
+	latest := make(map[string]int, len(placements))
+	for i, p := range placements {
+		latest[filepath.Clean(p.src)] = i
+	}
+	for i, p := range placements {
+		if latest[filepath.Clean(p.src)] != i {
+			continue
+		}
 		eps, ok := plan.Videos[filepath.Clean(p.src)]
 		if !ok {
 			continue
@@ -249,6 +261,34 @@ func journalCleanupPending(ctx context.Context, db *sql.DB, media fsjournal.Medi
 	}
 	for _, r := range refused {
 		if (r.Src != "" && exists(r.Src)) || (r.Hold != "" && exists(r.Hold)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// refusedHoldInDownload reports whether a source removal recovery refused
+// for the series left its hold inside the job's download, as
+// ProveEpisodeDownload's keptInDownload refuses it: the held file was not
+// proven to be what the import took, and removing the download deletes it.
+func refusedHoldInDownload(ctx context.Context, db *sql.DB, seriesID int64, planJSON string) (bool, error) {
+	var plan struct {
+		SourceRoot string `json:"sourceRoot"`
+	}
+	if err := json.Unmarshal([]byte(planJSON), &plan); err != nil || plan.SourceRoot == "" {
+		return false, nil //nolint:nilerr // no recorded download root: episodeJobFullyImported decides
+	}
+	root := filepath.Clean(plan.SourceRoot)
+	refused, err := fsjournal.RefusedSourceRemovals(ctx, sqlc.New(db), fsjournal.Series(seriesID))
+	if err != nil {
+		return false, fmt.Errorf("list refused source removals of series %d: %w", seriesID, err)
+	}
+	for _, r := range refused {
+		if r.Hold == "" {
+			continue
+		}
+		hold := filepath.Clean(r.Hold)
+		if rel, err := filepath.Rel(root, hold); err == nil && filepath.IsLocal(rel) && exists(hold) {
 			return true, nil
 		}
 	}

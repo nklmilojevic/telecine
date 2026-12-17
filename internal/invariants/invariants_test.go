@@ -670,7 +670,7 @@ func TestSnapshotsCoverTheJournal(t *testing.T) {
 			l.insert(`UPDATE file_ops SET dst_identity = '{"size":1}' WHERE id = ?`, op)
 		},
 		"leftover": func(l *library, _ int64) {
-			l.insert(`UPDATE file_op_leftovers SET identity = '{"size":2}' WHERE group_id = 'g1' AND path = '/b'`)
+			l.insert(`UPDATE file_op_leftovers SET identity = '{"size":2}' WHERE group_id = 'g1' AND path = '/a'`)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -770,6 +770,27 @@ func TestAnEpisodePlacementProvesNothingOnceItsPathHoldsAnotherFile(t *testing.T
 	requireViolations(t, l, removal(), "I3 client 7 download PACK")
 	l.insert(`DELETE FROM file_ops WHERE id = ?`, open)
 	requireViolations(t, l, removal())
+	// The same inode is rewritten with other bytes of the same length and
+	// its modification time put back: only the digest tells it changed.
+	var recorded fsjournal.Identity
+	if err := json.Unmarshal([]byte(placed), &recorded); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("EPISODE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Unix(0, recorded.ModTimeUnix)
+	if err := os.Chtimes(p, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(p); err != nil || !os.SameFile(before, after) || after.Size() != recorded.Size || !after.ModTime().Equal(mtime) {
+		t.Fatalf("the rewrite changed more than the bytes: %v", err)
+	}
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
 	// Another file of the same size takes the path; the catalog row and
 	// the episode link stay.
 	if err := os.Remove(p); err != nil {
@@ -796,4 +817,69 @@ func TestAnEpisodePlacementProvesNothingOnceItsPathHoldsAnotherFile(t *testing.T
 	}
 	l.write("Andor/Season 01/E01.mkv", "EPISODE")
 	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+}
+
+// A series import's removal is not proven while recovery's refused source
+// removal left its hold inside the download: the held file was not proven
+// to be what the import took.
+func TestASeriesRemovalWaitsForARefusedHoldInTheDownload(t *testing.T) {
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	p := l.write("Andor/Season 01/E01.mkv", "episode")
+	fileID := l.episodeFile(p, int64(len("episode")))
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fileID)
+	download := filepath.Dir(l.write("downloads/pack/e1.mkv", "episode"))
+	src := filepath.Join(download, "e1.mkv")
+	plan := fmt.Sprintf(`{"sourceRoot":%q,"episodeIds":[%d],"videos":{%q:[%d]}}`, download, epID, src, epID)
+	jobID := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
+		VALUES ('g', 1, ?, 'series', ?, 'place', ?, ?, ?, 'done', '')`, jobID, l.series, src, p, l.identity(p))
+	removal := func() []invariants.Violation {
+		t.Helper()
+		vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vs
+	}
+	requireViolations(t, l, removal())
+	hold := l.write("downloads/pack/.telecine-source-1/e1.mkv", "episode")
+	l.insert(`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, hold_path, status, created_at)
+		VALUES ('g', 2, 'series', ?, 'remove_source', ?, '', ?, 'aborted', '')`, l.series, src, hold)
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	requireViolations(t, l, removal())
+}
+
+// A retry that placed a source again is judged by its latest placement:
+// an earlier destination the checker can no longer read does not matter.
+func TestAnEpisodeRemovalChecksOnlyTheLatestPlacementOfASource(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	p := l.write("Andor/Season 01/E01.mkv", "episode")
+	fileID := l.episodeFile(p, int64(len("episode")))
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fileID)
+	plan := fmt.Sprintf(`{"episodeIds":[%d],"videos":{"/dl/pack/e1.mkv":[%d]}}`, epID, epID)
+	jobID := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	earlier := l.write("Old/E01.mkv", "episode")
+	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
+		VALUES ('g1', 1, ?, 'series', ?, 'place', '/dl/pack/e1.mkv', ?, ?, 'done', '')`, jobID, l.series, earlier, l.identity(earlier))
+	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
+		VALUES ('g2', 1, ?, 'series', ?, 'place', '/dl/pack/e1.mkv', ?, ?, 'done', '')`, jobID, l.series, p, l.identity(p))
+	if err := os.Chmod(filepath.Dir(earlier), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(earlier), 0o750) })
+	vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+	if err != nil {
+		t.Fatalf("the obsolete placement was probed: %v", err)
+	}
+	requireViolations(t, l, vs)
 }
