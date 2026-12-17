@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
 // unfinishedDeletes is a server with a movie and two catalogued files
@@ -202,4 +204,101 @@ func TestASubtitleChangeOutsideEveryRootFolderIsAConflict(t *testing.T) {
 	if resp.Code != http.StatusConflict || !strings.Contains(resp.Body.String(), "root folder") {
 		t.Fatalf("subtitle error outside the roots = %d %s; want 409 naming the root folder", resp.Code, resp.Body)
 	}
+}
+
+// The 202 of a bulk delete means the records are already gone, so a
+// client refreshing at once sees them gone before recovery runs.
+func TestBulkDeleteMovieFilesForgetsTheRecordsBeforeRecovery(t *testing.T) {
+	u := newUnfinishedDeleteServer(t)
+	assertUnfinishedDelete(t, doJSON(t, u.srv, http.MethodDelete, "/api/v3/moviefile/bulk", movieFileListRequest{MovieFileIDs: u.ids[:1]}))
+	assertOnDisk(t, u.paths[0], true)
+	if resp := doJSON(t, u.srv, http.MethodGet, fmt.Sprintf("/api/v3/moviefile/%d", u.ids[0]), nil); resp.Code != http.StatusNotFound {
+		t.Fatalf("movie file after bulk delete = %d; want 404, the record is gone before recovery", resp.Code)
+	}
+	u.recover(t)
+	assertOnDisk(t, u.paths[0], false)
+}
+
+// A missing id ahead of an existing one does not end the batch.
+func TestBulkDeleteMovieFilesDeletesAnExistingFileAfterAMissingOne(t *testing.T) {
+	u := newUnfinishedDeleteServer(t)
+	u.fail.Store(false)
+	if resp := doJSON(t, u.srv, http.MethodDelete, "/api/v3/moviefile/bulk", movieFileListRequest{MovieFileIDs: []int64{99999, u.ids[0]}}); resp.Code != http.StatusOK {
+		t.Fatalf("bulk delete = %d %s; want 200", resp.Code, resp.Body)
+	}
+	if resp := doJSON(t, u.srv, http.MethodGet, fmt.Sprintf("/api/v3/moviefile/%d", u.ids[0]), nil); resp.Code != http.StatusNotFound {
+		t.Fatalf("movie file after bulk delete = %d; want 404", resp.Code)
+	}
+	assertOnDisk(t, u.paths[0], false)
+	assertOnDisk(t, u.paths[1], true)
+}
+
+func TestMovieEditorDeleteAcceptsADeleteWhoseFolderRemovalWaitsForRecovery(t *testing.T) {
+	u := newUnfinishedDeleteServer(t)
+	deleteFiles := true
+	assertUnfinishedDelete(t, doJSON(t, u.srv, http.MethodDelete, "/api/v3/movie/editor", MovieEditorResource{MovieIDs: []int64{1}, DeleteFiles: &deleteFiles}))
+	if resp := doJSON(t, u.srv, http.MethodGet, "/api/v3/movie/1", nil); resp.Code != http.StatusNotFound {
+		t.Fatalf("movie after editor delete = %d; want 404 before recovery", resp.Code)
+	}
+	assertOnDisk(t, u.paths[0], true)
+	u.recover(t)
+	assertOnDisk(t, filepath.Dir(u.paths[0]), false)
+}
+
+// A subtitle delete for a movie whose folder is below no root folder is
+// refused as a conflict through the route, and the sidecar stays.
+func TestDeletingAMovieSubtitleOutsideEveryRootFolderIsAConflict(t *testing.T) {
+	srv, _ := newTestServer(t, func(sc *ServerConfig, _ *bytes.Buffer) {
+		sc.Subtitles = subtitle.NewService(sc.Store, nil, nil, nil)
+	})
+	ctx := context.Background()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "movies")
+	elsewhere := filepath.Join(dir, "elsewhere")
+	folder := filepath.Join(elsewhere, "Arrival (2016)")
+	if err := os.MkdirAll(folder, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(folder, "Arrival.mkv")
+	sidecar := filepath.Join(folder, "Arrival.en.srt")
+	for _, p := range []string{video, sidecar} {
+		if err := os.WriteFile(p, []byte("data"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := srv.store.WriteQueries()
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := q.CreateRootFolder(ctx, sqlc.CreateRootFolderParams{Path: root, Accessible: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	movie, err := q.CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 329865, Title: "Arrival", Year: 2016,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: folder, RootFolderPath: elsewhere, QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: movie.ID, RelativePath: "Arrival.mkv", Path: video, Size: 4, DateAdded: now, QualityJson: "{}", LanguagesJson: "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/v3/subtitles/movie/%d?path=%s", movie.ID, url.QueryEscape(sidecar)), nil)
+	if resp.Code != http.StatusConflict || !strings.Contains(resp.Body.String(), "root folder") {
+		t.Fatalf("subtitle delete outside the roots = %d %s; want 409 naming the root folder", resp.Code, resp.Body)
+	}
+	assertOnDisk(t, sidecar, true)
 }
