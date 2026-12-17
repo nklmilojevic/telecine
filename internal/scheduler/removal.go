@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,8 +59,8 @@ func keptByClient(err error) bool {
 
 // checkRemovalOutsideLibrary refuses, with download.ErrWatchFolderInLibrary,
 // a removal from a client that deletes its own files where they could be
-// library files: under a registered or configured root, or one a catalogued
-// movie or series still names.
+// library files: under a registered or configured root, one a catalogued
+// movie or series still names, or a folder a catalogued file is in.
 func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.DownloadClientConfig) error {
 	if !download.RemovesFilesItself(cfg) {
 		return nil
@@ -72,7 +73,11 @@ func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.Dow
 	if err != nil {
 		return fmt.Errorf("list catalogued root folders: %w", err)
 	}
-	return download.CheckRemovalOutsideRoots(cfg, append(roots, named...))
+	folders, err := s.store.ReadQueries().ListCatalogFileFolders(ctx)
+	if err != nil {
+		return fmt.Errorf("list catalogued file folders: %w", err)
+	}
+	return download.CheckRemovalOutsideRoots(cfg, slices.Concat(roots, named, folders))
 }
 
 // refuseRemovalInLibrary refuses a user's removal of a job's item from a

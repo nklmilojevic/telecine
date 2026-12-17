@@ -884,6 +884,40 @@ func (q *Queries) ListAllMovieTags(ctx context.Context) ([]MovieTag, error) {
 	return items, nil
 }
 
+const listCatalogFileFolders = `-- name: ListCatalogFileFolders :many
+SELECT DISTINCT rtrim(path, replace(path, '/', '')) AS folder FROM (
+    SELECT path FROM movie_files WHERE path <> ''
+    UNION ALL
+    SELECT path FROM episode_files WHERE path <> ''
+)
+ORDER BY 1
+`
+
+// The folders the catalog's movie and episode files are in, wherever their
+// movie or series has moved to since.
+func (q *Queries) ListCatalogFileFolders(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogFileFolders)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var folder string
+		if err := rows.Scan(&folder); err != nil {
+			return nil, err
+		}
+		items = append(items, folder)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCatalogRootFolderPaths = `-- name: ListCatalogRootFolderPaths :many
 SELECT root_folder_path FROM movies WHERE root_folder_path <> ''
 UNION

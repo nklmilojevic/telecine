@@ -158,6 +158,60 @@ func TestABlackholeWatchingAnUnregisteredCatalogRootRemovesNothing(t *testing.T)
 	}
 }
 
+// A movie whose path was changed without moving its files still has them
+// catalogued where they were: a blackhole watching that old root, no
+// longer registered or named by any movie, removes nothing.
+func TestABlackholeWatchingWhereCataloguedFilesStayedRemovesNothing(t *testing.T) {
+	var old, kept string
+	sc := Scenario{
+		Name: "harness/blackhole-over-catalogued-files",
+		Seed: func(ctx context.Context, w *World) error {
+			old = filepath.Join(w.Dir, "old-movies")
+			if err := seedBlackholeWatching(ctx, w, old); err != nil {
+				return err
+			}
+			kept = filepath.Join(old, "Arrival (2016)", "Arrival.mkv")
+			if err := w.WriteFile(kept, libraryBytes); err != nil {
+				return err
+			}
+			// The edit moved the movie, not its file.
+			if _, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = ?, path = ?`, w.Movies, filepath.Join(w.Movies, "Arrival (2016)")); err != nil {
+				return err
+			}
+			_, err := w.Store.WriterDB().ExecContext(ctx, `INSERT INTO movie_files (movie_id, relative_path, path, size, date_added, quality_json, languages_json)
+				SELECT id, 'Arrival.mkv', ?, ?, 't', '{}', '[]' FROM movies`, kept, len(libraryBytes))
+			return err
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			return svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)
+		},
+		Verify: func(ctx context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
+			var problems []Problem
+			items, err := w.Client.GetItems(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if len(items) != 1 {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("the client lists %v, want Arrival kept", items)})
+			}
+			for _, p := range []string{kept, filepath.Join(old, arrival1080.title, "movie.mkv")} {
+				if b, err := os.ReadFile(p); err != nil || string(b) != libraryBytes {
+					problems = append(problems, Problem{"blackhole", fmt.Sprintf("%s changed: %q, %v", p, b, err)})
+				}
+			}
+			return problems, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 0 || len(out.Violations) != 0 || !errors.Is(out.RunErr, download.ErrWatchFolderInLibrary) {
+		t.Fatalf("removals %d, violations %v, run %v; want the item kept and the removal refused", out.ClientRemovals, out.Violations, out.RunErr)
+	}
+}
+
 // A root registered after the queue's check but before the removal is
 // still the library: the check once the client is listed refuses, and the
 // user's request gets that refusal, not a reported deletion. Nothing of the

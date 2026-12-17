@@ -192,6 +192,16 @@ RETURNING *;
 -- name: DeleteRemotePathMapping :exec
 DELETE FROM remote_path_mappings WHERE id = ?;
 
+-- name: ListCatalogFileFolders :many
+-- The folders the catalog's movie and episode files are in, wherever their
+-- movie or series has moved to since.
+SELECT DISTINCT rtrim(path, replace(path, '/', '')) AS folder FROM (
+    SELECT path FROM movie_files WHERE path <> ''
+    UNION ALL
+    SELECT path FROM episode_files WHERE path <> ''
+)
+ORDER BY 1;
+
 -- name: ListCatalogRootFolderPaths :many
 -- The root folders the catalog's movies and series still name, registered
 -- or not.
