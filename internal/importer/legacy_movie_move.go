@@ -39,6 +39,9 @@ type legacyMovieMove struct {
 	DestStageDev         uint64 `json:"destStageDev,omitempty"`
 	DestStageIno         uint64 `json:"destStageIno,omitempty"`
 	HasDestStageIdentity bool   `json:"hasDestStageIdentity,omitempty"`
+	// DestExistingAncestor is the destination's nearest ancestor that
+	// existed before a direct move created the folders below it.
+	DestExistingAncestor string `json:"destExistingAncestor,omitempty"`
 }
 
 // convertLegacyMovieMoves finishes or undoes each movie folder move the API
@@ -353,6 +356,11 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 					return forget(q)
 				})
 		case moved(orig):
+			// The move may have stopped while it made the destination's new
+			// parents durable; each entry it created reaches disk first.
+			if err := syncNewAncestors(filepath.Dir(dest), rec.DestExistingAncestor); err != nil {
+				return retain(dest, fmt.Sprintf("cannot make the folders created for %q durable: %v", dest, err))
+			}
 			return forgetSynced(orig, dest)
 		case !present(orig) && !present(dest):
 			// The volume may not be mounted yet.
@@ -730,3 +738,26 @@ func independentKeeper(path string, info fs.FileInfo, keeper string, keeperMount
 // sameMountAs is the mount check startup runs before adopting a tree; tests
 // replace it to stand in for a kernel that cannot tell.
 var sameMountAs = fsjournal.SameMount
+
+// syncNewAncestors flushes the nearest existing directory of dir and each
+// ancestor through ancestor, the one that existed before the folders below
+// it were created, so every entry made for dir is durable. An empty
+// ancestor means none were created.
+func syncNewAncestors(dir, ancestor string) error {
+	if ancestor == "" {
+		return nil
+	}
+	ancestor = filepath.Clean(ancestor)
+	from := nearestExistingDir(dir)
+	if !filepath.IsAbs(ancestor) || (from != ancestor && !isWithinDir(ancestor, from)) {
+		return fmt.Errorf("recorded ancestor %q is not an ancestor of %q", ancestor, dir)
+	}
+	for p := from; ; p = filepath.Dir(p) {
+		if err := syncDir(p); err != nil {
+			return fmt.Errorf("sync %q: %w", p, err)
+		}
+		if p == ancestor {
+			return nil
+		}
+	}
+}

@@ -431,3 +431,37 @@ func TestStartupKeepsAMalformedMoveRecord(t *testing.T) {
 		t.Fatal("startup dropped the malformed record")
 	}
 }
+
+// A direct move the old code had already renamed back, whose destination
+// parents it created, is forgotten only once every entry it created there
+// is durable, up to the ancestor it recorded.
+func TestStartupKeepsARolledBackDirectMoveUntilItsNewParentsAreDurable(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig := filepath.Join(e.movies, "Arrival (2016)")
+	created := filepath.Join(e.movies, "new")
+	dest := filepath.Join(created, "a", "b", "Arrival")
+	e.write("movies/Arrival (2016)/Arrival.mkv", "video")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.addMovie(orig)
+	dev, ino := e.dirID(orig)
+	e.saveMove(legacyMovieMove{MovieID: 1, Mode: "direct_rename", OriginalPath: orig, DestPath: dest, DestDev: dev, DestIno: ino,
+		HasDestIdentity: true, DestExistingAncestor: e.movies})
+
+	saved := syncDir
+	t.Cleanup(func() { syncDir = saved })
+	syncDir = func(dir string) error {
+		if dir == created {
+			return errors.New("sync failed")
+		}
+		return saved(dir)
+	}
+	e.retained(e.startup(""))
+	syncDir = saved
+	if r := e.startup(""); len(r.Problems) != 0 || !e.keyGone(legacyMoveKey) {
+		t.Fatalf("problems = %+v, record gone = %v", r.Problems, e.keyGone(legacyMoveKey))
+	}
+	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
+}
+
