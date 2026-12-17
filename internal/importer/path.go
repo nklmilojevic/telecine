@@ -202,9 +202,10 @@ func hasDotDotSegment(p string) bool {
 
 // EnsureContainedInMovieRoots resolves target inside one of movieRoots, as
 // EnsureContainedInAny does, and refuses it when the most specific root
-// holding it is one of seriesRoots: a series root registered inside a
-// movie root is not the movie root's to fill, while a movie root inside
-// that series root is its own. matchedRoot is the most specific movie root.
+// holding it is one of seriesRoots, or a series root resolving to the same
+// directory as that movie root: a series root registered inside a movie
+// root is not the movie root's to fill, while a movie root inside that
+// series root is its own. matchedRoot is the most specific movie root.
 func EnsureContainedInMovieRoots(movieRoots, seriesRoots []string, target string) (resolvedTarget, matchedRoot string, err error) {
 	resolved, matched, err := EnsureContainedInAny(movieRoots, target)
 	if err != nil {
@@ -215,8 +216,10 @@ func EnsureContainedInMovieRoots(movieRoots, seriesRoots []string, target string
 			matched = real
 		}
 	}
+	// A series root as specific as the movie root is the same directory
+	// under another spelling: its registration for series stands.
 	for _, r := range seriesRoots {
-		if real, err := resolveBaseDir(r); err == nil && len(real) > len(matched) && isWithinDir(real, resolved) {
+		if real, err := resolveBaseDir(r); err == nil && len(real) >= len(matched) && isWithinDir(real, resolved) {
 			return "", "", fmt.Errorf("%w: %q is inside series root folder %q", ErrPathOutsideAllowedRoot, target, r)
 		}
 	}
