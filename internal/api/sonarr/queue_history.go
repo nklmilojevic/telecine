@@ -854,11 +854,28 @@ func (e *defaultTVCommandExecutor) EnqueueCommand(ctx context.Context, name stri
 	return sqlcCommandToResource(created), nil
 }
 
+// ListCommands returns the newest 100 commands and every queued or running
+// one, however old, newest first, so a caller can tell when nothing is
+// left to run.
 func (e *defaultTVCommandExecutor) ListCommands(ctx context.Context) ([]CommandResource, error) {
 	rows, err := e.s.store.ReadQueries().ListCommands(ctx, sqlc.ListCommandsParams{Limit: 100, Offset: 0})
 	if err != nil {
 		return nil, err
 	}
+	active, err := e.s.store.ReadQueries().ListActiveCommands(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]bool, len(rows))
+	for _, r := range rows {
+		seen[r.ID] = true
+	}
+	for _, r := range active {
+		if !seen[r.ID] {
+			rows = append(rows, r)
+		}
+	}
+	slices.SortStableFunc(rows, func(a, b sqlc.Command) int { return cmp.Compare(b.ID, a.ID) })
 	out := make([]CommandResource, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, sqlcCommandToResource(r))
