@@ -18,6 +18,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/parser"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -866,16 +867,7 @@ func (e *defaultTVCommandExecutor) ListCommands(ctx context.Context) ([]CommandR
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[int64]bool, len(rows))
-	for _, r := range rows {
-		seen[r.ID] = true
-	}
-	for _, r := range active {
-		if !seen[r.ID] {
-			rows = append(rows, r)
-		}
-	}
-	slices.SortStableFunc(rows, func(a, b sqlc.Command) int { return cmp.Compare(b.ID, a.ID) })
+	rows = scheduler.WithActiveCommands(rows, active)
 	out := make([]CommandResource, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, sqlcCommandToResource(r))
