@@ -3,6 +3,7 @@ package scheduler_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/download"
@@ -24,7 +25,7 @@ func TestARefusedImportCommitCataloguesNothingAndKeepsTheDownload(t *testing.T) 
 			source := filepath.Join(w.dl, title, title+".mkv")
 			w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
 			w.exec(`CREATE TRIGGER refuse_imported BEFORE UPDATE OF state ON download_jobs
-				WHEN NEW.state = 'imported' BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+				WHEN NEW.state = 'imported' BEGIN SELECT RAISE(ABORT, 'imported-state-refused-by-test'); END`)
 			catalogued := `SELECT (SELECT COUNT(*) FROM movie_files) + (SELECT COUNT(*) FROM episode_files) AS n`
 			if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
 				t.Logf("poll with the commit refused: %v", err)
@@ -38,8 +39,8 @@ func TestARefusedImportCommitCataloguesNothingAndKeepsTheDownload(t *testing.T) 
 			if _, err := os.Lstat(source); err != nil {
 				t.Fatalf("the download's video after the refused commit: %v", err)
 			}
-			if state, msgs := jobOf(t, w, title); state == "imported" || state == "removal_authorised" || state == "removed" {
-				t.Fatalf("job = %s %s after its commit was refused", state, msgs)
+			if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "imported-state-refused-by-test") {
+				t.Fatalf("job = %s %s after its commit was refused, want it blocked by the refusal", state, msgs)
 			}
 
 			w.exec(`DROP TRIGGER refuse_imported`)

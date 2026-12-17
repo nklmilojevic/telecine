@@ -57,16 +57,16 @@ func TestRenameCommandsReportACommittedRenameWhoseJournalCannotFinish(t *testing
 		f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
 		refuseFinishingFileOps(t, f.st)
 		final := runCommand(t, f.st, f.svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandRenameFiles, Body: scheduler.RenameFilesBody{MovieID: f.movieID}})
-		if !strings.Contains(final.Message+" "+final.Exception, "Renamed 1 file(s)") {
-			t.Fatalf("rename command = %s %q %q; want the committed rename reported", final.Status, final.Message, final.Exception)
+		if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "Renamed 1 file(s)") || !strings.Contains(final.Exception, "refused") {
+			t.Fatalf("rename command = %s %q %q; want it failed with the committed rename and the refusal", final.Status, final.Message, final.Exception)
 		}
 	})
 	t.Run("series", func(t *testing.T) {
 		f := newSeriesRenameFixture(t)
 		refuseFinishingFileOps(t, f.st)
 		final := runCommand(t, f.st, f.svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandRenameSeries, Body: scheduler.RenameSeriesBody{SeriesID: f.seriesID}})
-		if !strings.Contains(final.Message+" "+final.Exception, "Renamed 1 episode file(s)") {
-			t.Fatalf("rename command = %s %q %q; want the committed rename reported", final.Status, final.Message, final.Exception)
+		if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "Renamed 1 episode file(s)") || !strings.Contains(final.Exception, "refused") {
+			t.Fatalf("rename command = %s %q %q; want it failed with the committed rename and the refusal", final.Status, final.Message, final.Exception)
 		}
 	})
 }
