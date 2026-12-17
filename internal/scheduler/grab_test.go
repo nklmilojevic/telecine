@@ -392,6 +392,51 @@ func TestAGrabDoesNotTakeAPolledJobWhoseImportStarted(t *testing.T) {
 	}
 }
 
+// A poll that finds the grab's item complete before the grab is recorded,
+// under a client title that names no movie or series, blocks its external
+// job for want of a target before any import starts. The grab supplies the
+// target: it adopts the job, and the next poll imports the download.
+func TestAGrabFillsTheTargetAPolledJobWasBlockedWithout(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			title := m.title("1080p.WEB-DL.x264", 1)
+			const clientTitle = "a7f3c9e1"
+			var external map[string]any
+			w := pollingAddWorld(t, m, func(w *goldenWorld, id string) download.DownloadItem {
+				w.video(clientTitle)
+				it := w.item(clientTitle, download.ItemStatusCompleted, w.at(0))
+				it.DownloadID = id
+				return it
+			}, func(w *goldenWorld) {
+				rows := w.rows(`SELECT id, state, movie_id, series_id FROM download_jobs WHERE origin = 'external'`)
+				if len(rows) != 1 || rows[0]["state"] != "import_blocked" || rows[0]["movie_id"] != nil || rows[0]["series_id"] != nil {
+					t.Fatalf("jobs after the poll = %v, want the poll's job blocked without a target", rows)
+				}
+				external = rows[0]
+			})
+			if err := m.grab(w, title); err != nil {
+				t.Fatalf("grab = %v, want it to adopt the blocked job", err)
+			}
+			if external == nil {
+				t.Fatal("the grab's item was never polled before the grab was recorded")
+			}
+			rows := w.rows(`SELECT id, origin, movie_id, series_id FROM download_jobs`)
+			if len(rows) != 1 || rows[0]["origin"] != "grab" || rows[0]["id"] != external["id"] {
+				t.Fatalf("jobs = %v, want the poll's job %v, now the grab's", rows, external["id"])
+			}
+			if m.name == "movie" && rows[0]["movie_id"] != w.movie.ID || m.name == "tv" && rows[0]["series_id"] != w.series.ID {
+				t.Fatalf("job = %v, want the grab's target", rows[0])
+			}
+			if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if rows := w.rows(`SELECT state FROM download_jobs`); len(rows) != 1 || rows[0]["state"] == "import_blocked" || rows[0]["state"] == "completed" {
+				t.Fatalf("jobs after the next poll = %v, want the download imported", rows)
+			}
+		})
+	}
+}
+
 // A grab records its client category in history for movies and TV alike,
 // and, when its title does not parse as a release, takes its languages
 // from the title's words.

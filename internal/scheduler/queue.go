@@ -86,7 +86,7 @@ type queueJob struct {
 // first, as the queue shows them. An error is a failed read, never an
 // empty queue.
 func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) ([]queueJob, error) {
-	all, err := jobs.Live(ctx, s.store.ReadQueries())
+	all, err := s.store.ReadQueries().ListQueueDownloadJobs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list download jobs: %w", err)
 	}
@@ -98,16 +98,11 @@ func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) ([]q
 	for _, c := range clients {
 		known[c.ID] = true
 	}
-	// Read after the live jobs, so every live job's first job is listed.
-	first, err := s.store.ReadQueries().ListFirstDownloadJobIDs(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list first download jobs: %w", err)
-	}
-	ids := queueIDs(all, first)
 	out := make([]queueJob, 0, len(all))
-	for _, job := range all {
+	for _, row := range all {
+		job := row.DownloadJob
 		if _, shown := jobs.Facts(job).Wire(); shown && job.MediaType == string(mediaType) && known[job.ClientID] {
-			out = append(out, queueJob{DownloadJob: job, queueID: ids[job.ID]})
+			out = append(out, queueJob{DownloadJob: job, queueID: queueID(job, row.FirstID)})
 		}
 	}
 	slices.SortFunc(out, func(a, b queueJob) int {
@@ -131,26 +126,17 @@ func clientDownloadID(job sqlc.DownloadJob) string {
 	return job.DownloadID
 }
 
-// queueIDs gives each live job the ID of its queue entry. A download's
-// client and ID name it (QueueItemID) for the first job ever made for that
-// client download ID; a later job of the same ID (the client reused it) has
-// an ID of its own. Both depend only on the job, so a queue row keeps its
-// ID for the job's life and an ID once shown never comes to name another
-// job.
-func queueIDs(live []sqlc.DownloadJob, first []sqlc.ListFirstDownloadJobIDsRow) map[int64]int64 {
-	firstOf := make(map[string]int64, len(first))
-	for _, f := range first {
-		firstOf[trackedKey(f.ClientID, f.DownloadID)] = f.FirstID
+// queueID is the ID of a live job's queue entry, given the first job ever
+// made for its client download ID. A download's client and ID name the
+// first job's entry (QueueItemID); a later job of the same ID (the client
+// reused it) has an ID of its own. Both depend only on the job, so a queue
+// row keeps its ID for the job's life and an ID once shown never comes to
+// name another job.
+func queueID(job sqlc.DownloadJob, firstID int64) int64 {
+	if firstID == job.ID {
+		return QueueItemID(job.ClientID, job.DownloadID)
 	}
-	out := make(map[int64]int64, len(live))
-	for _, job := range live {
-		if id, ok := firstOf[trackedKey(job.ClientID, job.DownloadID)]; ok && id == job.ID {
-			out[job.ID] = QueueItemID(job.ClientID, job.DownloadID)
-		} else {
-			out[job.ID] = QueueItemID(job.ClientID, fmt.Sprintf("%s#%d", job.DownloadID, job.ID))
-		}
-	}
-	return out
+	return QueueItemID(job.ClientID, fmt.Sprintf("%s#%d", job.DownloadID, job.ID))
 }
 
 // queueJobOf is a job with the ID of its queue entry; 0 when it is not live.

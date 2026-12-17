@@ -63,17 +63,29 @@ func TestAVideoARetryMatchedAndImportedDoesNotKeepTheDownload(t *testing.T) {
 func TestASubtitleARetryInstalledAfterARolledBackAttemptDoesNotKeepTheDownload(t *testing.T) {
 	requireFFmpeg(t)
 	ctx := context.Background()
-	env := setupTVTestEnv(t)
 	stem := "Severance.S01E01.1080p.WEB-DL.x264-" + strings.Repeat("L", 250-len("Severance.S01E01.1080p.WEB-DL.x264-"))
-	dir := filepath.Join(env.downloadDir, "Severance.S01E01")
-	generateTestVideo(t, filepath.Join(dir, stem+".mkv"), 2, env.now.Add(-time.Minute))
-	subtitle := filepath.Join(dir, "Severance.S01E01.en.srt")
-	writeAged(t, env, subtitle, "english")
-	imp := newTVTestImporter(env)
+	setup := func() (*tvTestEnv, string, string, *importer.Importer, importer.ImportEpisodeRequest) {
+		env := setupTVTestEnv(t)
+		dir := filepath.Join(env.downloadDir, "Severance.S01E01")
+		generateTestVideo(t, filepath.Join(dir, stem+".mkv"), 2, env.now.Add(-time.Minute))
+		subtitle := filepath.Join(dir, "Severance.S01E01.en.srt")
+		writeAged(t, env, subtitle, "english")
+		long := grabbedRequest(env, dir, "LONG", 0, importer.TransferModeCopy)
+		long.SceneName, long.Naming.RenameEpisodes = "", false
+		return env, dir, subtitle, newTVTestImporter(env), withJob(t, env.store, long)
+	}
 
-	long := grabbedRequest(env, dir, "LONG", 0, importer.TransferModeCopy)
-	long.SceneName, long.Naming.RenameEpisodes = "", false
-	long = withJob(t, env.store, long)
+	// The same long-name import that commits leaves the subtitle unplaced:
+	// it does not fit beside the long name.
+	{
+		_, _, _, imp, long := setup()
+		if res, err := imp.ImportEpisodeDownload(ctx, long); err != nil || len(res.Unplaced) != 1 ||
+			len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 0 {
+			t.Fatalf("committed long-name import = %+v, %v; want the video in and its subtitle unplaced", res, err)
+		}
+	}
+
+	env, dir, subtitle, imp, long := setup()
 	restore := failJobCommit(t, env.store)
 	// The subtitle does not fit beside the long name; a video that never
 	// reached the library reports no subtitle left for it.

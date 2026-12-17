@@ -4,8 +4,11 @@
 -- again. Each takes them from the newest grabbed history row of its
 -- download, media and client within its own generation's time: after the
 -- import of an earlier job of the same client download ID, and no later
--- than its own import. A job that already has its grab, or no grab history
--- that can be told to be its own, is left as it is.
+-- than its own import or, for one never imported, than its added time.
+-- Every conversion added its job at or after the job's grab: at its import,
+-- or at the start of an import attempt interrupted before the upgrade. A
+-- job that already has its grab, or no grab history that can be told to
+-- be its own, is left as it is.
 
 -- Every grab in history once, with its client resolved (a positive stored
 -- ID, else the client of that exact name; a grab of no known client is
@@ -37,32 +40,37 @@ WHERE h.event_type = 'grabbed' AND json_valid(h.data_json);
 CREATE INDEX m020_grabs_key ON m020_grabs (download_key, client_id, at);
 
 -- The converted grab jobs without their grab, with the bounds of their
--- generation's time in the same form.
+-- generation's time in the same form: until_at is the job's import, else
+-- its added time when that is a timestamp.
 CREATE TEMP TABLE m020_jobs (
     job_id      INTEGER PRIMARY KEY,
     client_id   INTEGER NOT NULL,
     download_id TEXT    NOT NULL,
     movie_id    INTEGER,
     series_id   INTEGER,
-    imported    TEXT,
+    until_at    TEXT,
     after       TEXT,
     history_id  INTEGER
 );
 
-INSERT INTO m020_jobs (job_id, client_id, download_id, movie_id, series_id, imported)
+INSERT INTO m020_jobs (job_id, client_id, download_id, movie_id, series_id, until_at)
 SELECT j.id, j.client_id, j.download_id, j.movie_id, j.series_id,
     CASE
-        WHEN j.imported_at IS NULL OR j.imported_at = '' THEN NULL
-        WHEN substr(j.imported_at, 20, 1) = '.'
-            THEN substr(j.imported_at, 1, 19) || '.' || substr(substr(j.imported_at, 21, length(j.imported_at) - 21) || '000000000', 1, 9)
-        ELSE substr(j.imported_at, 1, 19) || '.000000000'
+        WHEN j.imported_at IS NOT NULL AND j.imported_at <> '' THEN
+            CASE WHEN substr(j.imported_at, 20, 1) = '.'
+                THEN substr(j.imported_at, 1, 19) || '.' || substr(substr(j.imported_at, 21, length(j.imported_at) - 21) || '000000000', 1, 9)
+                ELSE substr(j.imported_at, 1, 19) || '.000000000' END
+        WHEN j.added_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*' THEN
+            CASE WHEN substr(j.added_at, 20, 1) = '.'
+                THEN substr(j.added_at, 1, 19) || '.' || substr(substr(j.added_at, 21, length(j.added_at) - 21) || '000000000', 1, 9)
+                ELSE substr(j.added_at, 1, 19) || '.000000000' END
     END
 FROM download_jobs j
 WHERE j.origin = 'grab' AND j.grab_json IN ('', '{}');
 
 -- A job's generation starts after the latest import of another job of its
--- client download ID imported before it (or at all, for a job not
--- imported).
+-- client download ID imported before its until_at (or at all, for a job
+-- without one).
 UPDATE m020_jobs SET after = (
     SELECT max(o.imported) FROM (
         SELECT CASE WHEN substr(d.imported_at, 20, 1) = '.'
@@ -72,7 +80,7 @@ UPDATE m020_jobs SET after = (
         WHERE d.client_id = m020_jobs.client_id AND d.download_id = m020_jobs.download_id AND d.id <> m020_jobs.job_id
           AND d.imported_at IS NOT NULL AND d.imported_at <> ''
     ) o
-    WHERE m020_jobs.imported IS NULL OR o.imported < m020_jobs.imported
+    WHERE m020_jobs.until_at IS NULL OR o.imported < m020_jobs.until_at
 );
 
 UPDATE m020_jobs SET history_id = (
@@ -80,7 +88,7 @@ UPDATE m020_jobs SET history_id = (
     WHERE g.download_key = m020_jobs.download_id AND g.client_id = m020_jobs.client_id
       AND (g.movie_id = m020_jobs.movie_id OR g.series_id = m020_jobs.series_id)
       AND (m020_jobs.after IS NULL OR g.at > m020_jobs.after)
-      AND (m020_jobs.imported IS NULL OR g.at <= m020_jobs.imported)
+      AND (m020_jobs.until_at IS NULL OR g.at <= m020_jobs.until_at)
     ORDER BY g.at DESC, g.history_id DESC LIMIT 1
 );
 

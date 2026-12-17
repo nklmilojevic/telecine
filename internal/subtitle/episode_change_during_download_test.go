@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -224,5 +225,51 @@ func TestAnEpisodeSubtitleWaitsForAnUnfinishedRenameToSettle(t *testing.T) {
 	}
 	if _, err := os.Stat(f.video); err != nil {
 		t.Fatalf("video after the rollback: %v", err)
+	}
+}
+
+// A rename cut short whose rollback cannot put a subtitle back, because
+// another file has taken its old name, keeps the subtitle at its new
+// name. The download is refused and names where the subtitle was kept,
+// rather than writing beside a library the user has yet to sort out.
+func TestAnEpisodeSubtitleIsRefusedWhileARolledBackRenameKeptAFile(t *testing.T) {
+	ctx := context.Background()
+	f := newPausedEpisodeDownload(t)
+	old := filepath.Join(filepath.Dir(f.video), "Severance.S01E01.de.srt")
+	moved := filepath.Join(filepath.Dir(f.video), "Severance - S01E01.de.srt")
+	if err := os.WriteFile(old, []byte("german"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.download(t, func() {
+		lock, err := fsjournal.LockMedia(ctx, f.st, fsjournal.Series(f.seriesID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := f.svc.sidecarJournal(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := j.Begin(ctx, lock, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.Rename(old, moved, fsjournal.Ancillary())
+		if err := g.Intend(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Apply(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// The process stops here, and another file takes the old name.
+		lock.Unlock()
+		if err := os.WriteFile(old, []byte("another"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), moved) {
+		t.Fatalf("DownloadForEpisode = %v; want an error naming the subtitle kept at %q", err, moved)
+	}
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(f.video), "Severance.S01E01.en.srt")); !os.IsNotExist(err) {
+		t.Fatalf("the refused download wrote its subtitle: %v", err)
 	}
 }

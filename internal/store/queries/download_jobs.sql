@@ -30,12 +30,14 @@ SELECT * FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
 ORDER BY added_at, id;
 
--- name: ListFirstDownloadJobIDs :many
--- The first job ever made for each client download ID. Jobs are never
--- deleted, so a download's first job never changes.
-SELECT client_id, download_id, CAST(MIN(id) AS INTEGER) AS first_id
-FROM download_jobs
-GROUP BY client_id, download_id;
+-- name: ListQueueDownloadJobs :many
+-- The live jobs, each with the first job ever made for its client download
+-- ID. Jobs are never deleted, so a download's first job never changes.
+SELECT sqlc.embed(j), CAST((SELECT MIN(f.id) FROM download_jobs f
+    WHERE f.client_id = j.client_id AND f.download_id = j.download_id) AS INTEGER) AS first_id
+FROM download_jobs j
+WHERE j.state NOT IN ('removed', 'ignored', 'gone')
+ORDER BY j.added_at, j.id;
 
 -- name: TransitionDownloadJob :execrows
 -- The only statement that changes a job's state. It writes what
@@ -94,14 +96,19 @@ UPDATE download_jobs SET plan_json = ?, updated_at = ? WHERE id = ?;
 -- the job the poll created becomes the grab's. Its state, generation and
 -- removal stay as the poll left them. Only a job no import has started
 -- on, with no plan, whose target is unknown or the grab's own, is adopted:
--- anything else returns no row, and the grab is checked as a conflict.
+-- anything else returns no row, and the grab is checked as a conflict. A
+-- job blocked before its import for want of a target, with no file
+-- operation of its own, is adopted too: the grab supplies the target.
 UPDATE download_jobs
 SET origin = 'grab', movie_id = sqlc.narg(movie_id), series_id = sqlc.narg(series_id),
     episode_ids = sqlc.arg(episode_ids), season_number = sqlc.narg(season_number),
     release_title = sqlc.arg(release_title), indexer = sqlc.arg(indexer), quality_json = sqlc.arg(quality_json),
     grab_json = sqlc.arg(grab_json), updated_at = sqlc.arg(updated_at)
-WHERE id = sqlc.arg(id) AND origin = 'external'
-    AND state IN ('grabbed', 'downloading', 'completed') AND plan_json = '{}'
+WHERE download_jobs.id = sqlc.arg(id) AND origin = 'external'
+    AND (state IN ('grabbed', 'downloading', 'completed')
+        OR (state = 'import_blocked' AND movie_id IS NULL AND series_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM file_ops WHERE file_ops.job_id = download_jobs.id)))
+    AND plan_json = '{}'
     AND (movie_id IS NULL OR movie_id IS sqlc.narg(movie_id))
     AND (series_id IS NULL OR series_id IS sqlc.narg(series_id))
 RETURNING *;

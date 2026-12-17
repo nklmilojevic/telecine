@@ -91,7 +91,9 @@ type ImportRequest struct {
 	// how. It runs only for a placement: after the download was not found
 	// already imported, once the destination is known and is not already
 	// the video, and before any file changes. Its error blocks the import
-	// and is returned as is.
+	// and is returned as is. A link or move the filesystem cannot make is
+	// a copy, so it is called again, in copy mode, before that copy starts;
+	// its error there blocks the import and rolls back what was placed.
 	CheckPlacement func(ctx context.Context, p Placement) error
 }
 
@@ -103,6 +105,12 @@ type Placement struct {
 	Destination string
 	Mode        TransferMode
 }
+
+// placementRefused is a CheckPlacement error that stopped a fallback copy.
+type placementRefused struct{ err error }
+
+func (e placementRefused) Error() string { return e.err.Error() }
+func (e placementRefused) Unwrap() error { return e.err }
 
 // ImportResult captures the outcome of ImportDownload.
 type ImportResult struct {
@@ -492,7 +500,18 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	}
 	ops := 0
 	if !adopted {
-		g.Place(primary.Path, destPath, placeMode)
+		var placeOpts []fsjournal.OpOption
+		if req.CheckPlacement != nil && placeMode == fsjournal.PlaceLink {
+			// A link the filesystem cannot make is a copy, which places
+			// the whole video: it is checked as one before it starts.
+			placeOpts = append(placeOpts, fsjournal.BeforeFallbackCopy(func(ctx context.Context) error {
+				if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: primary.Size, Destination: destPath, Mode: TransferModeCopy}); err != nil {
+					return placementRefused{err}
+				}
+				return nil
+			}))
+		}
+		g.Place(primary.Path, destPath, placeMode, placeOpts...)
 		ops++
 	}
 	var recycle []fsjournal.OpOption
@@ -560,6 +579,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 			return fail("File transfer failed", err)
 		}
 		if err := g.Apply(ctx); err != nil {
+			if errors.As(err, new(placementRefused)) {
+				return block("Import blocked", err)
+			}
 			return fail("File transfer failed", err)
 		}
 	}
@@ -1317,13 +1339,70 @@ func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.Med
 // it. Removing the download then only unlinks a second name of the library
 // file. The adoption recorded nothing it left, so any other file keeps the
 // download.
+//
+// The catalogued name must lie outside what the client deletes: not the
+// download file itself, nor anywhere inside a download folder.
 func (imp *Importer) downloadIsCataloguedFile(ctx context.Context, movieID int64, source string, scan DownloadScanResult, scanErr error) (bool, error) {
-	primary, _, left, settled, err := currentPrimaryVideo(filepath.Clean(source), scan, scanErr)
+	source = filepath.Clean(source)
+	primary, primaryInfo, left, settled, err := currentPrimaryVideo(source, scan, scanErr)
 	if err != nil || !settled || primary == "" || len(left) > 0 {
 		return false, err
 	}
-	_, ok, err := imp.catalogedHardLinkOf(ctx, movieID, primary)
-	return ok, err
+	sourceInfo, err := os.Stat(source)
+	if err != nil {
+		return false, fmt.Errorf("inspect download %q: %w", source, err)
+	}
+	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		info, err := os.Lstat(row.Path)
+		if err != nil || !info.Mode().IsRegular() || !os.SameFile(primaryInfo, info) {
+			continue
+		}
+		if outside, err := outsideDownload(source, sourceInfo, row.Path); err != nil || outside {
+			return outside, err
+		}
+	}
+	return false, nil
+}
+
+// outsideDownload reports whether keeper names a directory entry the
+// removal of the download at source leaves: for a folder, one with no
+// ancestor that is the folder; for a single file, any other entry. Names
+// are compared by directory identity, and a name differing only in case in
+// the same directory counts as the same entry, since the file system may
+// fold case.
+func outsideDownload(source string, sourceInfo fs.FileInfo, keeper string) (bool, error) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(keeper))
+	if err != nil {
+		return false, fmt.Errorf("resolve the directory of %q: %w", keeper, err)
+	}
+	if !sourceInfo.IsDir() {
+		srcParent, err := os.Stat(filepath.Dir(source))
+		if err != nil {
+			return false, fmt.Errorf("inspect the directory of %q: %w", source, err)
+		}
+		keeperParent, err := os.Stat(parent)
+		if err != nil {
+			return false, fmt.Errorf("inspect the directory of %q: %w", keeper, err)
+		}
+		same := os.SameFile(srcParent, keeperParent) && strings.EqualFold(filepath.Base(source), filepath.Base(keeper))
+		return !same, nil
+	}
+	for dir := parent; ; dir = filepath.Dir(dir) {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return false, fmt.Errorf("inspect %q: %w", dir, err)
+		}
+		if os.SameFile(info, sourceInfo) {
+			return false, nil
+		}
+		if filepath.Dir(dir) == dir {
+			return true, nil
+		}
+	}
 }
 
 // hasNativeParentStep reports whether p has a ".." component between native

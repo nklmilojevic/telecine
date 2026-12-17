@@ -190,3 +190,38 @@ func TestAFileAtTheProbeNameIsLeftAlone(t *testing.T) {
 		t.Fatal("the file to recycle was not left in place")
 	}
 }
+
+func TestRollbackDoesNotFlushABinDirectoryTheProbeNeverEntered(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any directory")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	old := e.write("library/M/old.mkv", "old")
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	target := opOfKind(t, e.st, "remove").RecycleTo
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// The bin can be searched and written but not listed or opened; the
+	// directory the probe enters is readable.
+	if err := os.Chmod(bin, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bin, 0o750) })
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	assertContent(t, old, "old")
+	if entries, err := os.ReadDir(filepath.Dir(target)); err != nil || len(entries) != 0 {
+		t.Fatalf("bin entries %v (%v), want none", entries, err)
+	}
+}

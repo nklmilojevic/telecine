@@ -182,9 +182,40 @@ func (s *Service) splitProblems(ctx context.Context, g *fsjournal.Group, all []f
 
 // settleMedia finishes the locked media's unfinished journal groups, such
 // as a rename cut short or a replacement whose rollback could not finish,
-// so the media's files are read where they are meant to be. It fails while
-// any group is still open.
+// so the media's files are where they are meant to be before a subtitle is
+// written. A file the journal kept where it could not put it back is
+// reported, and no subtitle is written until the user has sorted it out. A
+// refused removal kept its file where it was, displacing nothing, so it is
+// only logged.
 func (s *Service) settleMedia(ctx context.Context, lock *fsjournal.MediaLock) error {
+	j, err := s.sidecarJournal(ctx)
+	if err != nil {
+		return err
+	}
+	report, err := j.Settle(ctx, lock)
+	var kept, removals []fsjournal.Problem
+	for _, p := range report.Problems {
+		switch p.Kind {
+		case fsjournal.KindRemove, fsjournal.KindRemoveDir, fsjournal.KindRemoveSource:
+			removals = append(removals, p)
+		default:
+			kept = append(kept, p)
+		}
+	}
+	if len(removals) > 0 {
+		s.logger.WarnContext(ctx, "an earlier change of the media kept files it was to remove", slog.Any("problems", problems(removals)))
+	}
+	if err = errors.Join(err, problems(kept)); err != nil {
+		return fmt.Errorf("settle %s before writing its subtitle: %w", lock.Media(), err)
+	}
+	return nil
+}
+
+// settleBeforeScan settles the locked media's unfinished journal groups as
+// settleMedia does, so a scan reads the media's files where they are meant
+// to be. A file the journal kept is logged rather than failing the scan,
+// which reads the folder as it is. It fails while any group is still open.
+func (s *Service) settleBeforeScan(ctx context.Context, lock *fsjournal.MediaLock) error {
 	j, err := s.sidecarJournal(ctx)
 	if err != nil {
 		return err

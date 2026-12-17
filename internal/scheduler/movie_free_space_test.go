@@ -240,6 +240,41 @@ func TestAMovieSearchContinuesPastAFolderItCannotMeasure(t *testing.T) {
 	}
 }
 
+// A MoviesSearch command whose batch grabbed one movie before another's
+// folder could not be measured reports both: the grab sent to the client
+// and the failed measurement.
+func TestAMoviesSearchCommandReportsItsGrabsBesideAFolderItCannotMeasure(t *testing.T) {
+	ctx := context.Background()
+	st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(p string) (int64, error) {
+		if strings.Contains(p, "Zodiac") {
+			return 0, errors.New("statfs: input/output error")
+		}
+		return 1 << 40, nil
+	}))
+	zodiacDir := filepath.Join(filepath.Dir(movie.Path), "Zodiac (2007)")
+	if err := os.MkdirAll(zodiacDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.WriterDB().ExecContext(ctx, `INSERT INTO movies (tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, status,
+		minimum_availability, monitored, path, root_folder_path, quality_profile_id, original_language_id,
+		genres_json, ratings_json, images_json, added_at)
+		SELECT 1949, 'tt0443706', 'Zodiac', 'Zodiac', 'zodiac', 'zodiac', 2007, status, minimum_availability, 1, ?,
+		root_folder_path, quality_profile_id, original_language_id, '[]', '{}', '[]', added_at FROM movies WHERE id = ?`, zodiacDir, movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zodiac, _ := res.LastInsertId()
+	final := runCommand(t, st, svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandMoviesSearch,
+		Body: scheduler.MoviesSearchBody{MovieIDs: []int64{zodiac, movie.ID}}})
+	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "Grabbed 1 release(s)") ||
+		!strings.Contains(final.Exception, "input/output error") {
+		t.Fatalf("MoviesSearch = %s %q %q; want the grab counted beside the failed measurement", final.Status, final.Message, final.Exception)
+	}
+	if added := client.snapshotAdded(); len(added) != 1 {
+		t.Fatalf("added = %v, want Dune's release", added)
+	}
+}
+
 // A movie folder that cannot be looked up (here, a path through a file) is
 // not measured on an ancestor: nothing is grabbed for it.
 func TestAMovieSearchDoesNotMeasureAnAncestorOfAFolderItCannotLookUp(t *testing.T) {
