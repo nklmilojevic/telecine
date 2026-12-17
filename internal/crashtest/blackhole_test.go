@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +14,8 @@ import (
 	"sync"
 	"testing"
 
+	v3 "github.com/nklmilojevic/telecine/internal/api/v3"
+	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -206,5 +210,58 @@ func TestARootRegisteredDuringTheRemovalStillRefusesIt(t *testing.T) {
 	}
 	if out.ClientRemovals != 0 || len(out.Violations) != 0 || !errors.Is(out.RunErr, download.ErrWatchFolderInLibrary) {
 		t.Fatalf("removals %d, violations %v, run %v; want the item kept and the removal refused", out.ClientRemovals, out.Violations, out.RunErr)
+	}
+}
+
+// The Radarr queue answers a removal the library overlap refuses with a
+// conflict naming why, not a server error, for one item and in bulk.
+func TestTheQueueAPIAnswersALibraryOverlapRefusalWithAConflict(t *testing.T) {
+	var single, bulk *httptest.ResponseRecorder
+	sc := Scenario{
+		Name:  "harness/blackhole-in-library-api",
+		Seed:  func(ctx context.Context, w *World) error { return seedBlackholeWatching(ctx, w, w.Movies) },
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			cfg := config.Default()
+			cfg.APIKey = snapshotAPIKey
+			srv, err := v3.NewServer(v3.ServerConfig{Config: &cfg, Store: w.Store, Service: svc, Now: w.clock})
+			if err != nil {
+				return err
+			}
+			id := scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id)
+			serve := func(method, target, body string) *httptest.ResponseRecorder {
+				req := httptest.NewRequestWithContext(ctx, method, target, strings.NewReader(body))
+				req.Header.Set("X-Api-Key", snapshotAPIKey)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				return rec
+			}
+			single = serve(http.MethodDelete, fmt.Sprintf("/api/v3/queue/%d?removeFromClient=true", id), "")
+			bulk = serve(http.MethodDelete, "/api/v3/queue/bulk?removeFromClient=true", fmt.Sprintf(`{"ids":[%d,%d]}`, id, id+1))
+			return nil
+		},
+		Verify: func(ctx context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
+			items, err := w.Client.GetItems(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if !slices.ContainsFunc(items, func(it download.DownloadItem) bool { return strings.EqualFold(it.DownloadID, arrival1080.id) }) {
+				return []Problem{{"blackhole", "the item was removed from a watch folder that is a library root"}}, nil
+			}
+			return nil, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 0 || len(out.Violations) != 0 || out.RunErr != nil {
+		t.Fatalf("removals %d, violations %v, run %v; want the item kept", out.ClientRemovals, out.Violations, out.RunErr)
+	}
+	for name, rec := range map[string]*httptest.ResponseRecorder{"single": single, "bulk": bulk} {
+		if rec == nil || rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "library") {
+			t.Errorf("%s delete: %v", name, rec)
+		}
 	}
 }

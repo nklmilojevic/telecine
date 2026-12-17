@@ -19,6 +19,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -153,10 +154,19 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "Queue item not found", s.redactor)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		writeError(w, removalErrorStatus(err), err.Error(), s.redactor)
 		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})
+}
+
+// removalErrorStatus is the status of a failed queue removal: a removal
+// the client's configuration refuses is a conflict the user resolves there.
+func removalErrorStatus(err error) int {
+	if errors.Is(err, download.ErrWatchFolderInLibrary) {
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
 }
 
 func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
@@ -174,12 +184,22 @@ func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
 	blocklist := parseBoolQuery(r, "blocklist", false)
 	skipRedownload := parseBoolQuery(r, "skipRedownload", false)
 
+	// A refused item does not stop the others; the response names it.
+	var refused error
 	for _, id := range req.IDs {
 		err := s.service.RemoveTrackedDownload(r.Context(), id, removeFromClient, blocklist, skipRedownload)
-		if err != nil && !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
+		switch {
+		case err == nil || errors.Is(err, scheduler.ErrTrackedDownloadNotFound):
+		case errors.Is(err, download.ErrWatchFolderInLibrary):
+			refused = errors.Join(refused, err)
+		default:
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
 		}
+	}
+	if refused != nil {
+		writeError(w, http.StatusConflict, refused.Error(), s.redactor)
+		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})
 }
