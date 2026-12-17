@@ -191,7 +191,7 @@ func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case err == nil || errors.Is(err, scheduler.ErrTrackedDownloadNotFound):
 		case errors.Is(err, download.ErrWatchFolderInLibrary):
-			refused = errors.Join(refused, err)
+			refused = errors.Join(refused, fmt.Errorf("queue item %d: %w", id, err))
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
