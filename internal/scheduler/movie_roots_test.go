@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -181,4 +183,60 @@ func TestAMovieInASeriesRootInsideAMovieRootIsNotRenamed(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.dir, "arrival.2016.web.mkv")); err != nil {
 		t.Fatalf("the movie file was moved: %v", err)
 	}
+}
+
+// A naming format that puts the file in a series root registered below the
+// movie's folder (TV/ inside the folder) is refused at the rendered file:
+// the download stays, and nothing is placed there or catalogued.
+func TestAMovieIsNotImportedIntoASeriesRootItsNamingRendersInto(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	seriesRoot := filepath.Join(w.movie.Path, "TV")
+	if err := os.MkdirAll(seriesRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.exec(`INSERT INTO root_folders (path, accessible, media_type, created_at, updated_at) VALUES (?, 1, 'series', 't', 't')`, seriesRoot)
+	naming := organizer.DefaultNamingConfig()
+	naming.RenameMovies = true
+	naming.StandardMovieFormat = "TV/{Movie CleanTitle} ({Release Year})"
+	raw, err := json.Marshal(naming)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.exec(`INSERT INTO settings (key, value_json, updated_at) VALUES ('naming', ?, 't')
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, string(raw))
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 0 || res.Blocked != 1 {
+		t.Fatalf("poll = %+v, %v; want the import blocked", res, err)
+	}
+	if rows := w.rows(`SELECT id FROM movie_files`); len(rows) != 0 {
+		t.Fatalf("movie files = %v, want none", rows)
+	}
+	if _, err := os.Stat(filepath.Join(w.dl, title, title+".mkv")); err != nil {
+		t.Fatalf("download video: %v", err)
+	}
+	requireDir(t, seriesRoot)
+}
+
+// A rename whose naming format renders the file into a series root
+// registered below the movie's folder is refused, and nothing moves.
+func TestAMovieIsNotRenamedIntoASeriesRootItsNamingRendersInto(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixtureWithFormat(t, "arrival.2016.web.mkv", "TV/{Movie Title} ({Release Year})")
+	seriesRoot := filepath.Join(f.dir, "TV")
+	if err := os.MkdirAll(seriesRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	if _, err := f.st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path: seriesRoot, Accessible: 1, MediaType: string(domain.MediaTypeSeries), CreatedAt: at, UpdatedAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.RenameFiles(ctx, f.movieID, nil); err == nil || n != 0 {
+		t.Fatalf("RenameFiles = %d, %v; want it refused", n, err)
+	}
+	requireDir(t, f.dir, "TV", "arrival.2016.web.mkv")
+	requireDir(t, seriesRoot)
 }

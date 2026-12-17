@@ -435,6 +435,13 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if err := ensureNoSymlinkBelowRoot([]string{matchedRoot}, rawDestPath); err != nil {
 		return block("Destination path escapes root folder", err)
 	}
+	// Naming may put the file below the movie's folder in a root registered
+	// for series: the file itself is classified, as its folder was.
+	if series, err := imp.seriesRootFolders(ctx); err != nil {
+		return fail("Root folder lookup failed", err)
+	} else if _, _, err := EnsureContainedInMovieRoots(roots, series, destPath); err != nil {
+		return block("Invalid destination root", err)
+	}
 	if _, err := os.Lstat(movieDir); err == nil {
 		if _, err := ensureContainedNonSymlinkLeaf(movieDir, destPath); err != nil {
 			return block("Destination path escapes movie folder", err)
