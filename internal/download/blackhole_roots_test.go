@@ -207,3 +207,38 @@ func TestABlackholeWithoutItsWatchFolderYetIsNotRefused(t *testing.T) {
 		t.Fatalf("a watch folder that does not exist yet: %v", err)
 	}
 }
+
+// A library root mounted from a category folder of the watch folder holds
+// every item below it: removing one of them deletes files the root shows,
+// though the item's own tree holds no root.
+func TestABlackholeItemBelowAMountedCategoryRootRemovesNothing(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	category := filepath.Join(watch, "movies")
+	library := filepath.Join(dir, "library")
+	for _, d := range []string{filepath.Join(category, "Arrival.2016.1080p"), library} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := blackholeEntryID("movies/Arrival.2016.1080p")
+	cfg := domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: watch, WatchFolder: watch, Protocol: domain.ProtocolTorrent}}
+	if err := CheckRemovalOutsideRoots(cfg, id, []string{library}); err != nil {
+		t.Fatalf("a library root apart from the watch folder: %v", err)
+	}
+	// The mount: the library root is, on disk, the category folder.
+	statPath = func(p string) (os.FileInfo, error) {
+		if p == library {
+			p = category
+		}
+		return os.Stat(p)
+	}
+	t.Cleanup(func() { statPath = os.Stat })
+	if err := CheckRemovalOutsideRoots(cfg, id, []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("an item below a library root mounted from its category: %v, want it refused", err)
+	}
+}

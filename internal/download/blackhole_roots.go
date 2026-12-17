@@ -36,8 +36,9 @@ func RemovesFilesItself(cfg domain.DownloadClientConfig) bool {
 // clients delete only their own data and pass. Paths are compared
 // absolute, with symlinks resolved, and by directory identity on disk, so
 // a relative or differently cased spelling of a root is caught too, and so
-// is a root mounted from a folder inside the item: removing it deletes its
-// whole tree, whatever another path shows of it. An item tree that cannot
+// is a root mounted from a folder inside the item, or from the category
+// folder holding it: removing it deletes its whole tree, whatever another
+// path shows of it. An item tree that cannot
 // be inspected is refused; the rest of the watch folder is not the
 // removal's.
 func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string, roots []string) error {
@@ -56,7 +57,7 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 	if err != nil {
 		return uninspected{fmt.Sprintf("blackhole watch folder %q", watch), err}
 	}
-	tree, err := itemFolderIdentities(watch, strings.TrimSpace(downloadID))
+	tree, holders, err := itemFolderIdentities(watch, strings.TrimSpace(downloadID))
 	if err != nil {
 		return uninspected{fmt.Sprintf("blackhole item %q in watch folder %q", downloadID, watch), err}
 	}
@@ -68,7 +69,7 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 		if err != nil {
 			return uninspected{fmt.Sprintf("library root %q", root), err}
 		}
-		if overlaps(watchForms, rootForms) || reachesInto(rootForms, tree) {
+		if overlaps(watchForms, rootForms) || reachesInto(rootForms, tree) || isOneOf(rootForms, holders) {
 			return fmt.Errorf("%w: %w: blackhole watch folder %q overlaps library root %q; its items are not removed", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, root)
 		}
 	}
@@ -93,23 +94,34 @@ func (e uninspected) Unwrap() []error { return []error{ErrWatchFolderInLibrary, 
 var statPath = os.Stat
 
 // itemFolderIdentities are the identities on disk of every folder in the
-// tree that removing the item id deletes, found as RemoveItem finds it. A
-// watch folder that does not exist yet, or holds no such item, has none.
-func itemFolderIdentities(watch, id string) (map[string]bool, error) {
-	ids := map[string]bool{}
+// tree that removing the item id deletes, found as RemoveItem finds it, and
+// of the folders between it and the watch folder (its category), which
+// hold it. A watch folder that does not exist yet, or holds no such item,
+// has none.
+func itemFolderIdentities(watch, id string) (tree, holders map[string]bool, _ error) {
+	tree, holders = map[string]bool{}, map[string]bool{}
 	if id == "" {
-		return ids, nil
+		return tree, holders, nil
 	}
 	resolved, err := filepath.EvalSymlinks(filepath.Clean(watch))
 	if errors.Is(err, fs.ErrNotExist) {
-		return ids, nil
+		return tree, holders, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	target, err := removalTarget(resolved, id)
 	if err != nil || target == "" {
-		return ids, err
+		return tree, holders, err
+	}
+	for p := filepath.Dir(target); within(p, resolved) && p != resolved; p = filepath.Dir(p) {
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		if id := identity(info); id != "" {
+			holders[id] = true
+		}
 	}
 	err = filepath.WalkDir(target, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -123,11 +135,22 @@ func itemFolderIdentities(watch, id string) (map[string]bool, error) {
 			return err
 		}
 		if id := identity(info); id != "" {
-			ids[id] = true
+			tree[id] = true
 		}
 		return nil
 	})
-	return ids, err
+	return tree, holders, err
+}
+
+// isOneOf reports whether a library path is on disk one of the folders
+// that hold a removed item: removing the item deletes files it shows.
+func isOneOf(forms []string, holders map[string]bool) bool {
+	for _, f := range forms {
+		if info, err := statPath(filepath.Clean(f)); err == nil && holders[identity(info)] {
+			return true
+		}
+	}
+	return false
 }
 
 // reachesInto reports whether a library path, or a folder holding it, is
