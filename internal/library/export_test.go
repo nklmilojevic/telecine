@@ -1,6 +1,7 @@
 package library
 
 import (
+	"io/fs"
 	"testing"
 )
 
@@ -14,4 +15,15 @@ func FakeVolumes(t *testing.T, fake func(path string) (dev, avail, files, freeFi
 		return volume{dev: dev, avail: avail, files: files, freeFiles: free}, nil
 	}
 	t.Cleanup(func() { volumeOf = old })
+}
+
+// FakeMounts makes deletes see whether an entry is on the mount of a
+// directory as same says, whatever the devices are.
+func FakeMounts(t *testing.T, same func(dir, path string) bool) {
+	t.Helper()
+	old := sameMountAs
+	sameMountAs = func(dir string, _ fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
+		return func(path string, _ fs.FileInfo) (bool, error) { return same(dir, path), nil }, nil
+	}
+	t.Cleanup(func() { sameMountAs = old })
 }
