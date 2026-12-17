@@ -460,3 +460,36 @@ func TestAKeptTestMovesWhenThatPreservesAnother(t *testing.T) {
 	// With nothing to preserve, a test stays kept at its key.
 	checkReport(t, compare(at("a/x_linux_test.go"), cur), 1, map[string][]string{"added": {"c:p.TestX"}})
 }
+
+// A tracked test file whose folder was replaced on disk by a file is gone,
+// as one deleted is.
+func TestATestFileUnderAFolderReplacedByAFileIsGone(t *testing.T) {
+	dir, git := gitRepo(t)
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {}\n"
+	write(t, filepath.Join(dir, "a", "b", "x_test.go"), src)
+	write(t, filepath.Join(dir, "a", "y_test.go"), strings.Replace(src, "TestX", "TestY", 1))
+	git("add", ".")
+	git("commit", "-qm", "x")
+	if err := os.RemoveAll(filepath.Join(dir, "a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "a", "b"), "not a folder")
+	fns, err := fromWorkingTree(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(fns), []string{"a:p.TestY"}; !slices.Equal(got, want) {
+		t.Errorf("tests = %v, want %v", got, want)
+	}
+}
+
+// A move does not take the only rename target another test has: both are
+// preserved when a test moves away and another is renamed into its name.
+func TestAMoveLeavesTheOnlyRenameTargetToTheTestThatNeedsIt(t *testing.T) {
+	test := func(dir, name string) []fn {
+		return parse(t, dir, "package p\n\nimport \"testing\"\n\nfunc "+name+"(t *testing.T) { t.Log(\"x\") }\n")
+	}
+	old := slices.Concat(test("a", "TestX"), test("b", "TestY"))
+	cur := slices.Concat(test("b", "TestX"), test("c", "TestX"))
+	checkReport(t, compare(old, cur), 0, map[string][]string{"moved": {"a:p.TestX -> c:p"}, "renamed": {"b:p.TestY -> b:p.TestX"}})
+}

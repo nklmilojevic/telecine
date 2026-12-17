@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // fn is one top-level function of a test file: its package directory, its
@@ -124,9 +125,9 @@ func fromWorkingTree(root string) ([]fn, error) {
 			continue
 		}
 		file := filepath.Join(root, filepath.FromSlash(name))
-		// A tracked file deleted from disk, or replaced by a directory, is
-		// gone.
-		if info, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) || err == nil && info.IsDir() {
+		// A tracked file deleted from disk, replaced by a directory, or
+		// below a folder replaced by a file, is gone.
+		if info, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && info.IsDir() {
 			continue
 		} else if err != nil {
 			return nil, err
@@ -346,12 +347,13 @@ type report struct {
 	kept                                             int
 }
 
-// compare matches every test of old to at most one test of cur: first the
-// intact ones, by name, kind and body, at the same key where it can
-// (kept) or elsewhere (moved), then intact renames by package, test kind
-// and non-empty body, and only then the same-key differences, which are
-// changes. The first two also need the test to still run on every
-// platform it ran on. A test of cur left unmatched is added.
+// compare matches every test of old to at most one test of cur, in one
+// matching that preserves as many as it can: unchanged at the same key
+// (kept), intact by name, kind and body elsewhere (moved), or by package,
+// test kind and non-empty body under another name (renamed), each still
+// running on every platform it ran on. Only then are the same-key
+// differences matched, which are changes. A test of cur left unmatched is
+// added.
 func compare(old, cur []fn) report {
 	used := make([]bool, len(cur))
 	curByKey := make(map[string][]int)
@@ -393,59 +395,44 @@ func compare(old, cur []fn) report {
 	intact := func(o, c fn) bool {
 		return c.test && c.hash == o.hash && c.kind == o.kind && o.runsWherever(c) && (o.kind != "Main" || c.dir == o.dir)
 	}
-	atKeyFirst := func(o fn) []int { return slices.Concat(curByKey[o.key()], curByTest[o.name+" "+o.hash]) }
-	// Tests that can stay at their key choose first, so one only moves to
-	// make room.
-	atKey := func(o fn) bool {
-		return slices.ContainsFunc(curByKey[o.key()], func(i int) bool { return intact(o, cur[i]) })
+	// A rename keeps the package, the kind and a non-empty body.
+	renamed := func(o, c fn) bool {
+		return c.test && !c.empty && c.renameKey() == o.renameKey() && o.runsWherever(c)
 	}
-	slices.SortStableFunc(tests, func(a, b fn) int {
-		switch ka, kb := atKey(a), atKey(b); {
-		case ka == kb:
+	// One matching for keeps, moves and renames, so none takes what another
+	// test needs when it has somewhere else to go: the same key first, then
+	// the same name elsewhere, then a rename.
+	candidates := func(o fn) []int {
+		return slices.Concat(curByKey[o.key()], curByTest[o.name+" "+o.hash], curByBody[o.renameKey()])
+	}
+	// Tests that can stay at their key choose first, so one only moves to
+	// make room; then tests whose name is gone, so a test edited in place
+	// at its key does not take the rename of an identical twin.
+	rank := func(o fn) int {
+		switch {
+		case slices.ContainsFunc(curByKey[o.key()], func(i int) bool { return intact(o, cur[i]) }):
 			return 0
-		case ka:
-			return -1
-		default:
+		case !slices.ContainsFunc(curByKey[o.key()], func(i int) bool { return cur[i].test }):
 			return 1
+		default:
+			return 2
 		}
-	})
-	var unmoved []fn
-	matches := matchAll(tests, atKeyFirst, intact, cur, used)
+	}
+	slices.SortStableFunc(tests, func(a, b fn) int { return rank(a) - rank(b) })
+	var unrenamed []fn
+	matches := matchAll(tests, candidates, func(o, c fn) bool { return intact(o, c) || renamed(o, c) }, cur, used)
 	for k, o := range tests {
 		i, ok := matches[k]
 		switch {
 		case !ok:
-			unmoved = append(unmoved, o)
+			unrenamed = append(unrenamed, o)
 		case cur[i].key() == o.key():
 			r.kept++
-		default:
+		case cur[i].name == o.name:
 			r.moved = append(r.moved, o.key()+" -> "+cur[i].dir+":"+cur[i].pkg)
-		}
-	}
-	// A test whose name still has an unmatched test at its key was edited
-	// there, not renamed: tests whose name is gone pick rename targets
-	// first.
-	editedInPlace := func(o fn) bool {
-		return slices.ContainsFunc(curByKey[o.key()], func(i int) bool { return !used[i] && cur[i].test })
-	}
-	slices.SortStableFunc(unmoved, func(a, b fn) int {
-		switch ea, eb := editedInPlace(a), editedInPlace(b); {
-		case ea == eb:
-			return 0
-		case eb:
-			return -1
 		default:
-			return 1
-		}
-	})
-	var unrenamed []fn
-	renames := matchAll(unmoved, func(o fn) []int { return curByBody[o.renameKey()] }, fn.runsWherever, cur, used)
-	for k, o := range unmoved {
-		if i, ok := renames[k]; ok {
 			r.renamed = append(r.renamed, o.key()+" -> "+cur[i].key())
-			continue
 		}
-		unrenamed = append(unrenamed, o)
 	}
 	for _, o := range unrenamed {
 		if _, ok := take(curByKey[o.key()], func(c fn) bool { return c.test }); ok {
