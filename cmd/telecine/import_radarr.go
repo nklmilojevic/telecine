@@ -319,17 +319,21 @@ func executeImportRadarr(
 	// The source is read once, before anything at the destination is
 	// written: its missing files are checked from it, and the same
 	// snapshot is applied.
+	// Its errors are redacted of the destination's secrets too.
 	var snap radarrimport.Snapshot
-	read := sync.OnceValue(func() (err error) {
+	readOnce := sync.OnceValue(func() (err error) {
 		snap, err = radarrimport.ReadSnapshot(ctx, impOpts)
 		return err
 	})
+	read := func(dest config.Config) error {
+		return config.NewRedactor(append(dest.Secrets(), impOpts.APIKey)...).RedactError(readOnce())
+	}
 	// An import the missing files would refuse must not first write the
 	// destination's config or create its database: it checks them first.
 	var preview func(config.Config) error
 	if !opts.dryRun && !opts.skipMissingFiles {
 		preview = func(dest config.Config) error {
-			if err := read(); err != nil {
+			if err := read(dest); err != nil {
 				return err
 			}
 			missing, err := radarrimport.MissingFiles(snap, func() (bool, error) {
@@ -390,7 +394,7 @@ func executeImportRadarr(
 	}
 	defer func() { _ = st.Close() }()
 
-	if err := read(); err != nil {
+	if err := read(cfg); err != nil {
 		return radarrimport.Report{}, err
 	}
 	report, err := radarrimport.ApplySnapshot(ctx, st, snap, impOpts)
