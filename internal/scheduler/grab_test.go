@@ -353,6 +353,11 @@ func TestAGrabDoesNotTakeAPolledJobOfAnotherTarget(t *testing.T) {
 			if m.name == "movie" && rows[0]["movie_id"] == w.movie.ID || m.name == "tv" && rows[0]["series_id"] == w.series.ID {
 				t.Fatalf("job = %v, retargeted to the grab's target", rows[0])
 			}
+			other := map[string]string{"movie": `SELECT id FROM movies WHERE title = 'Zodiac'`, "tv": `SELECT id FROM series WHERE title = 'Yellowjackets'`}
+			col := map[string]string{"movie": "movie_id", "tv": "series_id"}
+			if want := w.rows(other[m.name]); len(want) != 1 || rows[0][col[m.name]] != want[0]["id"] {
+				t.Fatalf("job = %v, want it still of the other target %v", rows[0], want)
+			}
 			if hist := w.rows(`SELECT id FROM history WHERE event_type = 'grabbed'`); len(hist) != 0 {
 				t.Fatalf("grabbed history = %v, want none", hist)
 			}
@@ -455,8 +460,15 @@ func TestAGrabFillsTheTargetAPolledJobWasBlockedWithout(t *testing.T) {
 			if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
 				t.Fatal(err)
 			}
-			if rows := w.rows(`SELECT state FROM download_jobs`); len(rows) != 1 || rows[0]["state"] == "import_blocked" || rows[0]["state"] == "completed" {
+			if rows := w.rows(`SELECT state FROM download_jobs`); len(rows) != 1 || rows[0]["state"] != "imported" {
 				t.Fatalf("jobs after the next poll = %v, want the download imported", rows)
+			}
+			files := map[string]string{
+				"movie": fmt.Sprintf(`SELECT id FROM movie_files WHERE movie_id = %d`, w.movie.ID),
+				"tv":    fmt.Sprintf(`SELECT f.id FROM episode_files f JOIN episodes e ON e.episode_file_id = f.id WHERE e.series_id = %d AND e.season_number = 1 AND e.episode_number = 1`, w.series.ID),
+			}
+			if rows := w.rows(files[m.name]); len(rows) != 1 {
+				t.Fatalf("catalogued files of the grab's target = %v, want one", rows)
 			}
 		})
 	}
