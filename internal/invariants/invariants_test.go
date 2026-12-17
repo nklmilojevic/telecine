@@ -815,7 +815,8 @@ func TestAnEpisodePlacementProvesNothingOnceItsPathHoldsAnotherFile(t *testing.T
 	}
 	l.insert(`UPDATE file_ops SET dst_identity = ? WHERE job_id = ?`, string(raw), jobID)
 	requireViolations(t, l, removal())
-	if err := os.Remove(p); err != nil {
+	// Moved aside, not removed: the replacement cannot reuse its inode.
+	if err := os.Rename(p, filepath.Join(t.TempDir(), "E01.mkv")); err != nil {
 		t.Fatal(err)
 	}
 	l.write("Andor/Season 01/E01.mkv", "EPISODE")
