@@ -164,7 +164,7 @@ func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig
 		next.Protocol = item.Protocol
 	}
 	if !reflect.DeepEqual(d, next) {
-		if job, err = s.setJobDetails(ctx, job.ID, next, now); err != nil {
+		if job, err = s.setJobDetails(ctx, job, next, now); err != nil {
 			return job, false, err
 		}
 	}
@@ -210,14 +210,17 @@ func (s *Service) setJobMessages(ctx context.Context, job sqlc.DownloadJob, mess
 		return job, nil
 	}
 	d.Messages = messages
-	return s.setJobDetails(ctx, job.ID, d, now)
+	return s.setJobDetails(ctx, job, d, now)
 }
 
-func (s *Service) setJobDetails(ctx context.Context, id int64, d jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
+// setJobDetails writes the details d, derived from the row read, merged
+// onto the job as it is now: a grab that adopted the job since keeps its
+// target and details.
+func (s *Service) setJobDetails(ctx context.Context, read sqlc.DownloadJob, d jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
 	var job sqlc.DownloadJob
 	err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		var err error
-		job, err = jobs.SetDetails(ctx, q, id, d, now)
+		job, err = jobs.MergeDetails(ctx, q, read.ID, jobs.DetailsOf(read), d, now)
 		return err
 	})
 	return job, err
