@@ -2,6 +2,8 @@ package importer_test
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,6 +51,9 @@ func TestMkdirAllSyncedAcceptsAnExistingBinBelowASearchOnlyParent(t *testing.T) 
 	// A bin that must still be created there is not.
 	if err := importer.MkdirAllSynced(fsjournal.OS{}, filepath.Join(parent, "new")); err == nil {
 		t.Fatal("created an entry in a parent it cannot read")
+	}
+	if _, err := os.Lstat(filepath.Join(parent, "new")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused bin left an entry it could not make durable: %v", err)
 	}
 }
 

@@ -1107,6 +1107,14 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		return err
 	}
 	defer func() { _ = d.Close() }()
+	// A parent opened only for search cannot be flushed, so an entry made
+	// in it would not survive a crash: find that out before making one.
+	if err := d.Sync(); err != nil {
+		if errors.Is(err, fs.ErrPermission) && existed {
+			return nil
+		}
+		return fmt.Errorf("sync %q: %w", d.Name(), err)
+	}
 	for _, name := range missing {
 		if err := d.Mkdir(name, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
