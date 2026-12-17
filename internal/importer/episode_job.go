@@ -615,17 +615,6 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 			return fmt.Errorf("%q matched an episode but could not be installed beside it; move it out of the download to release the download", path)
 		}
 	}
-	for _, path := range plan.Unmatched {
-		if _, ok := proven[filepath.Clean(path)]; ok {
-			// A retry matched it, and its import is proven above.
-			continue
-		}
-		if _, err := os.Lstat(path); err == nil {
-			return fmt.Errorf("%q matched no episode and was not imported; move it out of the download to release the download", path)
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-	}
 	if pending, err := LegacySubtitleTransfersPending(ctx, imp.store, e.job.ClientID, e.job.DownloadID); err != nil {
 		return err
 	} else if pending {
@@ -648,6 +637,21 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	current, err := sourceVideoInventory(plan.SourceRoot)
 	if err != nil {
 		return err
+	}
+	for _, path := range plan.Unmatched {
+		path = filepath.Clean(path)
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		// A retry may have matched it, and its import is proven above; what
+		// is there now must still be that video, whose bytes are checked
+		// below, not a directory or another file in its place.
+		_, matched := proven[path]
+		if _, video := current[path]; !matched || !video {
+			return fmt.Errorf("%q matched no episode and was not imported; move it out of the download to release the download", path)
+		}
 	}
 	standing, err := e.standingImports(ctx, q)
 	if err != nil {

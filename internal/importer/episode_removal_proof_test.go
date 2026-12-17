@@ -2,6 +2,7 @@ package importer_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,6 +40,21 @@ func TestAVideoARetryMatchedAndImportedDoesNotKeepTheDownload(t *testing.T) {
 	}
 	if err := finishAndProve(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err != nil {
 		t.Fatalf("removal proof = %v; the retry imported %q", err, filepath.Base(second))
+	}
+
+	// A directory now at the matched video's path holds files the retry
+	// never imported.
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(second, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(second, "notes.txt"), []byte("not imported"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prove(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err == nil || !strings.Contains(err.Error(), filepath.Base(second)) {
+		t.Fatalf("removal proof = %v; want the directory at %q to keep the download", err, filepath.Base(second))
 	}
 }
 
