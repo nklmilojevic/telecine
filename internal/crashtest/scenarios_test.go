@@ -1496,7 +1496,12 @@ func scenarios() []Scenario {
 				return w.WriteFile(filepath.Join(w.TV, displacedSubtitle), displacedSubtitleContent)
 			}),
 			RequiredSteps: []string{"(no replace)"},
-			Verify:        all(imported(severanceSub), subtitlesWithVideo(severanceSub), displacedSubtitleRestored(severanceOldSub)),
+			// Recovery keeps the catalog as the crash left it: a lost row of
+			// the old episode cannot pass as an upgrade nothing rolled back.
+			Verify: all(imported(severanceSub), subtitlesWithVideo(severanceSub), displacedSubtitleRestored(severanceOldSub),
+				func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+					return catalogKeptItsOutcome(ctx, w, st)
+				}),
 			Keepers:       concat(severanceSub.keepers(), severanceSub.supersedes(severanceOldSub)),
 		},
 		{
