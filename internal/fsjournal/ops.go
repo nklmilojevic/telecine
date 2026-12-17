@@ -639,7 +639,9 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 // mirroredMode returns the mode of a directory made in the bin at
 // binRoot for the recycle op o: that of the folder it mirrors below the
 // source's root, so a folder only the service could enter stays private
-// there, or 0700 when that folder is gone. The service keeps full access.
+// there, or 0700 when that folder is gone. The service keeps full access,
+// and others get none: ancestors above the source's root may have kept a
+// folder from them that its own mode opens.
 func (j *Journal) mirroredMode(o *op, binRoot string) func(string) fs.FileMode {
 	return func(dir string) fs.FileMode {
 		srcRoot, err := j.rootOf(o.src)
@@ -654,7 +656,7 @@ func (j *Journal) mirroredMode(o *op, binRoot string) func(string) fs.FileMode {
 		if err != nil || !info.IsDir() {
 			return 0o700
 		}
-		return info.Mode().Perm() | 0o700
+		return info.Mode().Perm()&0o750 | 0o700
 	}
 }
 

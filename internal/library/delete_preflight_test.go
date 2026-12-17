@@ -95,6 +95,30 @@ func TestDeleteMovieKeepsAPrivateFolderPrivateInTheRecycleBin(t *testing.T) {
 	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
 }
 
+// A folder the library shares with everyone is not shared from the bin:
+// ancestors above the root may have kept it private, which the bin does
+// not repeat. Folders the bin makes stay within 0750.
+func TestDeleteMovieDoesNotOpenAFolderToOthersInTheRecycleBin(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	if err := os.Chmod(e.src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(bin, "Arrival (2016)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o750 {
+		t.Fatalf("recycled folder has mode %v; want 0750", perm)
+	}
+	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
+}
+
 func (e *moveEnv) storeSetting(key, value string) {
 	e.t.Helper()
 	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{
