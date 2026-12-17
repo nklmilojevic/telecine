@@ -642,7 +642,13 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 		State: domain.DownloadJobGrabbed, AddedAt: now,
 	}
 	if polled := polledSince(live, clientID, downloadID, since); len(polled) == 1 && polled[0].MediaType == string(mediaType) {
-		return jobs.AdoptGrab(ctx, q, polled[0].ID, n, now)
+		// A job a poll made since the grab began is the grab's while
+		// nothing has been imported from it and it names no other target.
+		// Otherwise, as for a client that named an item it already had,
+		// the job stands as it is and the grab is checked against it.
+		if job, ok, err := jobs.AdoptGrab(ctx, q, polled[0].ID, n, now); err != nil || ok {
+			return job, err
+		}
 	}
 	id := jobs.NormalizeDownloadID(downloadID)
 	for _, job := range live {

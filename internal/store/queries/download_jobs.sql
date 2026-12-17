@@ -82,9 +82,16 @@ UPDATE download_jobs SET plan_json = ?, updated_at = ? WHERE id = ?;
 -- name: AdoptExternalDownloadJobAsGrab :one
 -- A grab whose item a poll began tracking before the grab was recorded:
 -- the job the poll created becomes the grab's. Its state, generation and
--- removal stay as the poll left them.
+-- removal stay as the poll left them. Only a job no import has started
+-- on, with no plan, whose target is unknown or the grab's own, is adopted:
+-- anything else returns no row, and the grab is checked as a conflict.
 UPDATE download_jobs
-SET origin = 'grab', movie_id = ?, series_id = ?, episode_ids = ?, season_number = ?,
-    release_title = ?, indexer = ?, quality_json = ?, grab_json = ?, updated_at = ?
-WHERE id = ? AND origin = 'external'
+SET origin = 'grab', movie_id = sqlc.narg(movie_id), series_id = sqlc.narg(series_id),
+    episode_ids = sqlc.arg(episode_ids), season_number = sqlc.narg(season_number),
+    release_title = sqlc.arg(release_title), indexer = sqlc.arg(indexer), quality_json = sqlc.arg(quality_json),
+    grab_json = sqlc.arg(grab_json), updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id) AND origin = 'external'
+    AND state IN ('grabbed', 'downloading', 'completed') AND plan_json = '{}'
+    AND (movie_id IS NULL OR movie_id IS sqlc.narg(movie_id))
+    AND (series_id IS NULL OR series_id IS sqlc.narg(series_id))
 RETURNING *;
