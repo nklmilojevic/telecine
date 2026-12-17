@@ -2726,6 +2726,13 @@ func TestEpisodeSubtitlesAreWrittenAndDeletedUnderTheSeriesLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	expiring, cancelExpiring := context.WithTimeout(ctx, 50*time.Millisecond)
+	_, err = svc.DownloadForEpisode(expiring, ep.ID, cand)
+	cancelExpiring()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("download while the series is locked = %v, want it to wait for the lock", err)
+	}
+
 	type result struct {
 		sub DiskSubtitle
 		err error
