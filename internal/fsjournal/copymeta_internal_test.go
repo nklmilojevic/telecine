@@ -29,3 +29,25 @@ func TestGetXattrReadsAnEmptyValue(t *testing.T) {
 		t.Fatalf("getXattr = %q, %v; want an empty value", got, err)
 	}
 }
+
+func TestReadXattrRetriesAValueThatGrewAfterAnEmptyProbe(t *testing.T) {
+	value := []byte{}
+	probes := 0
+	get := func(buf []byte) (int, error) {
+		if len(buf) == 0 {
+			probes++
+			n := len(value)
+			// The value grows right after the first probe saw it empty.
+			value = []byte("grown")
+			return n, nil
+		}
+		if len(buf) < len(value) {
+			return 0, unix.ERANGE
+		}
+		return copy(buf, value), nil
+	}
+	got, err := readXattr(get)
+	if err != nil || string(got) != "grown" || probes != 2 {
+		t.Fatalf("readXattr = %q, %v after %d probes; want \"grown\" after a retry", got, err, probes)
+	}
+}

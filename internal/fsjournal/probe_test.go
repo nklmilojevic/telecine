@@ -1,0 +1,192 @@
+package fsjournal_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+)
+
+// intendRecycle records a group that retires /library/M/old.mkv into the
+// bin at /library/.recycle, making dirs first, and returns the group and
+// the retire op's id and recycle target.
+func intendRecycle(t *testing.T, e *faultEnv, dirs ...string) (*fsjournal.Group, int64, string) {
+	t.Helper()
+	e.ffs.WriteFile("/downloads/new.mkv", []byte("new"))
+	e.ffs.WriteFile("/library/M/old.mkv", []byte("old"))
+	e.ffs.WriteFile("/library/.recycle/.keep", nil)
+	g := e.begin()
+	for _, d := range dirs {
+		g.MakeDir(d)
+	}
+	g.Place("/downloads/new.mkv", "/library/M/new.mkv", fsjournal.PlaceCopy)
+	g.Retire("/library/M/old.mkv", "/library/M/new.mkv", fsjournal.RecycleTo("/library/.recycle"))
+	if err := g.Intend(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	op := opOfKind(t, e.st, "retire")
+	return g, op.ID, op.RecycleTo
+}
+
+func noProbes(t *testing.T, e *faultEnv) {
+	t.Helper()
+	for path := range e.ffs.Tree() {
+		if strings.Contains(path, ".telecine-recycle-probe-") {
+			t.Fatalf("probe %q was left behind", path)
+		}
+	}
+}
+
+func TestTheRecycleProbeNeverMovesTheFileIntoTheBin(t *testing.T) {
+	for _, crossDevice := range []bool{false, true} {
+		t.Run(map[bool]string{false: "rename", true: "copy"}[crossDevice], func(t *testing.T) {
+			e := newFaultEnv(t)
+			ctx := context.Background()
+			if crossDevice {
+				e.fs.armAlways("exdev-into", "/library/.recycle")
+			}
+			g, _, _ := intendRecycle(t, e)
+			if err := g.Apply(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range e.fs.movedPaths() {
+				if p == "/library/M/old.mkv" {
+					t.Fatalf("Apply linked or renamed the file to recycle before the commit: %v", e.fs.movedPaths())
+				}
+			}
+			noProbes(t, e)
+			if _, err := g.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestApplyFailsWhenTheRecycleBinIsReadOnly(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	g, _, _ := intendRecycle(t, e)
+	e.fs.armAlways("erofs", "/library/.recycle")
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("Apply accepted a recycle into a read-only bin")
+	}
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	if e.content("/library/M/old.mkv") != sha("old") {
+		t.Fatal("the file to recycle was not left in place")
+	}
+	noProbes(t, e)
+}
+
+func TestApplyFailsWhenTheRecycleBinCannotBeWritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any directory")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := e.write("library/M/old.mkv", "old")
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bin, 0o550); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bin, 0o750) })
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("Apply accepted a recycle into a bin the service cannot write")
+	}
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	assertContent(t, old, "old")
+	if entries, err := os.ReadDir(filepath.Dir(old)); err != nil || len(entries) != 1 {
+		t.Fatalf("library entries %v (%v), want only the file", entries, err)
+	}
+}
+
+func TestRollbackRemovesAProbeBeforeTheBinDirectoryItsGroupMade(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	made := "/library/.recycle/M"
+	g, id, target := intendRecycle(t, e, made)
+	if filepath.Dir(target) != made {
+		t.Fatalf("recycle target %q is not in %q", target, made)
+	}
+	e.fs.arm("remove", fsjournal.RecycleProbePath(made, id))
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("Apply ignored the failed probe removal")
+	}
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	if _, ok := e.ffs.Tree()[made]; ok {
+		t.Fatalf("rollback kept %q", made)
+	}
+	noProbes(t, e)
+}
+
+func TestAProbeRemovalWhoseSyncFailedIsMadeDurableBeforeTheGroupCloses(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	g, id, target := intendRecycle(t, e)
+	dir := filepath.Dir(target)
+	for dir != "/library/.recycle" {
+		dir = filepath.Dir(dir)
+	}
+	e.fs.arm("remove", fsjournal.RecycleProbePath(dir, id))
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("Apply ignored the failed probe removal")
+	}
+	// The leftover probe is durable, as after a crash once its directory
+	// was synced.
+	if err := e.ffs.SyncDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.ffs.Tree()[fsjournal.RecycleProbePath(dir, id)]; !ok {
+		t.Fatal("no probe was left to remove")
+	}
+	e.fs.arm("syncdir", dir)
+	if _, err := g.Close(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("close = %v, want ErrPending", err)
+	}
+	e.lock.Unlock()
+	if report, err := e.j.Recover(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("recover: %v %+v", err, report.Problems)
+	}
+	if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); strings.Contains(got, "intent") {
+		t.Fatalf("ops = %s, want the group closed", got)
+	}
+	e.ffs.Crash()
+	noProbes(t, e)
+}
+
+func TestAFileAtTheProbeNameIsLeftAlone(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	g, id, _ := intendRecycle(t, e)
+	taken := fsjournal.RecycleProbePath("/library/.recycle", id)
+	e.ffs.WriteFile(taken, []byte("someone else's"))
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("Apply accepted a probe name it could not take")
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if e.content(taken) != sha("someone else's") {
+		t.Fatalf("the file at %q was removed", taken)
+	}
+	if e.content("/library/M/old.mkv") != sha("old") {
+		t.Fatal("the file to recycle was not left in place")
+	}
+}
