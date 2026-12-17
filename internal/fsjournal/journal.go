@@ -1059,13 +1059,16 @@ func (g *Group) validate(ctx context.Context) error {
 	// a case-insensitive filesystem. A file deleted by the group must not be
 	// an existing keeper's entry; two names of one inode in one directory are
 	// refused as ambiguous.
-	var existingKeepers []*op
+	var existingKeepers, caseRenames []*op
 	for _, k := range g.ops {
 		if (k.kind == KindRetire || k.kind == KindRemoveSource) && written[k.dst] == nil {
 			existingKeepers = append(existingKeepers, k)
 		}
+		if k.caseOnly() {
+			caseRenames = append(caseRenames, k)
+		}
 	}
-	if len(existingKeepers) == 0 {
+	if len(existingKeepers) == 0 && len(caseRenames) == 0 {
 		return nil
 	}
 	for _, d := range g.ops {
@@ -1087,8 +1090,8 @@ func (g *Group) validate(ctx context.Context) error {
 		// On a case-insensitive filesystem a case-only rename and a removal
 		// of either spelling name one entry: the removal would delete what
 		// the rename published.
-		for _, r := range g.ops {
-			if !r.caseOnly() || filepath.Dir(d.src) != filepath.Dir(r.src) || !strings.EqualFold(filepath.Base(d.src), filepath.Base(r.src)) {
+		for _, r := range caseRenames {
+			if filepath.Dir(d.src) != filepath.Dir(r.src) || !strings.EqualFold(filepath.Base(d.src), filepath.Base(r.src)) {
 				continue
 			}
 			if d.srcID.SysID != "" && d.srcID.SysID == r.srcID.SysID {
