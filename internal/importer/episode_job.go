@@ -657,6 +657,21 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	if err != nil {
 		return err
 	}
+	rootInfo, err := os.Stat(plan.SourceRoot)
+	if err != nil {
+		return fmt.Errorf("inspect download %q: %w", plan.SourceRoot, err)
+	}
+	// The library file must be a name the client's removal leaves: one
+	// inside the download, as a series folder that is the download folder
+	// holds it, goes with the download.
+	survives := func(path, dest string) error {
+		if outside, err := outsideDownload(plan.SourceRoot, rootInfo, dest); err != nil {
+			return fmt.Errorf("verify download video %q: %w", path, err)
+		} else if !outside {
+			return fmt.Errorf("%w: the library file %q of %q is inside the download", ErrEpisodeDownloadUnproven, dest, path)
+		}
+		return nil
+	}
 	for _, path := range plan.Unmatched {
 		path = filepath.Clean(path)
 		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
@@ -667,9 +682,12 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 		// A retry may have matched it, and its import is proven above; what
 		// is there now must still be that video, whose bytes are checked
 		// below, not a directory or another file in its place.
-		_, matched := proven[path]
+		binding, matched := proven[path]
 		if _, video := current[path]; !matched || !video {
 			return fmt.Errorf("%q matched no episode and was not imported; move it out of the download to release the download", path)
+		}
+		if err := survives(path, binding.Destination); err != nil {
+			return err
 		}
 	}
 	standing, err := e.standingImports(ctx, q)
@@ -708,6 +726,9 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 			dest = s.dest
 		} else {
 			return fmt.Errorf("%w: %q was planned and has no import in the library", ErrEpisodeDownloadUnproven, path)
+		}
+		if err := survives(path, dest); err != nil {
+			return err
 		}
 		if same, err = sameVideo(ctx, r.SeriesDir, path, info, recorded.ContentHash, dest, installed); err != nil {
 			return fmt.Errorf("verify download video %q: %w", path, err)
