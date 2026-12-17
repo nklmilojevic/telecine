@@ -297,7 +297,10 @@ func sameQueueAfterRestart(ctx context.Context, w *World, st *store.Store, crash
 	if err != nil {
 		return nil, err
 	}
-	if crashedAt != nil {
+	// A crash at the commit after the poll's has the whole queue the poll
+	// served before it; one earlier has only the jobs it committed.
+	postPoll := crashedAt != nil && crashedAt.Kind == StepCommit && strings.HasSuffix(crashedAt.Detail, "crashtest.pollAndSnapshotQueue")
+	if crashedAt != nil && !postPoll {
 		return queuedJobs(w, unreachable)
 	}
 	if problems := progressFallbacks(unreachable); len(problems) > 0 {
@@ -306,6 +309,20 @@ func sameQueueAfterRestart(ctx context.Context, w *World, st *store.Store, crash
 	before, err := readQueue(w, queueBeforeFile)
 	if err != nil {
 		return nil, err
+	}
+	if postPoll {
+		if problems, err := queuedJobs(w, unreachable); err != nil || len(problems) > 0 {
+			return problems, err
+		}
+		after, err := w.QueueSnapshot(ctx, st, svc)
+		if err != nil {
+			return nil, err
+		}
+		if !reflect.DeepEqual(before, after) {
+			return []Problem{{"queue after a crash", fmt.Sprintf("before %v, after %v", before, after)}}, nil
+		}
+		// The client is not back for a crashed run.
+		return nil, nil
 	}
 	liveBefore, err := readQueue(w, liveQueueBeforeFile)
 	if err != nil {
