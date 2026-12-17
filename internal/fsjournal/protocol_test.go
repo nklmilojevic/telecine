@@ -29,6 +29,8 @@ type failOnce struct {
 	always map[string]bool
 	// moved lists the paths renamed or linked elsewhere, in order.
 	moved []string
+	// squatted is set once a "squat" directory was made.
+	squatted bool
 }
 
 func (f *failOnce) record(path string) {
@@ -159,7 +161,25 @@ func (d *failOnceDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newN
 }
 
 func (d *failOnceDir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	d.f.squat(newDir, newName)
 	return d.Dir.Rename(oldName, unwrap(newDir), newName)
+}
+
+// Mkdir and Rename let another process make an empty directory at their
+// target first, when armed with "squat".
+func (d *failOnceDir) Mkdir(name string, perm fs.FileMode) error {
+	d.f.squat(d, name)
+	return d.Dir.Mkdir(name, perm)
+}
+
+func (f *failOnce) squat(dir fsjournal.Dir, name string) {
+	if f.hit("squat", filepath.Join(dir.Name(), name)) == nil {
+		return
+	}
+	f.mu.Lock()
+	f.squatted = true
+	f.mu.Unlock()
+	_ = unwrap(dir).Mkdir(name, 0o750)
 }
 
 func (d *failOnceDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {

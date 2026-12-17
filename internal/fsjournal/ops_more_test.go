@@ -2,6 +2,7 @@ package fsjournal_test
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -323,4 +324,32 @@ func TestARecycleCopiedToTheBinFinishesWhenItsPathReusedTheInodeNumber(t *testin
 	}
 	assertContent(t, old, "another file")
 	assertContent(t, filepath.Join(bin, "library/M/old.mkv"), "old")
+}
+
+func TestWithoutANoReplaceRenameAMadeDirectoryNeverReplacesOneMadeMeanwhile(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.NoRenameNoReplace = true
+	g := e.begin()
+	g.MakeDir("/library/M")
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.fs.armAlways("squat", "/library/M")
+	if err := g.Apply(ctx); !errors.Is(err, fsjournal.ErrDestinationExists) {
+		t.Fatalf("apply = %v, want ErrDestinationExists", err)
+	}
+	if !e.fs.squatted {
+		t.Fatal("no other directory took the name")
+	}
+	squatter := e.ffs.Tree()["/library/M"]
+	if !squatter.Dir {
+		t.Fatal("the other directory is gone")
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := e.ffs.Tree()["/library/M"]; got != squatter {
+		t.Fatalf("the other directory was replaced or removed: %+v, want %+v", got, squatter)
+	}
 }

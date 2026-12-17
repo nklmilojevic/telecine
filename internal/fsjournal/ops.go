@@ -171,16 +171,19 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 		}
 		err = fsys.RenameNoReplace(stage, o.dst)
 		if errors.Is(err, errors.ErrUnsupported) {
-			// A plain rename still carries the recorded inode to its name,
-			// so a crash leaves a directory rollback can prove is the op's.
-			// The name was free just now; a directory that took it since
-			// is replaced only if it is empty.
-			if _, taken, lerr := exists(fsys, o.dst); lerr != nil {
-				return Identity{}, lerr
-			} else if taken {
-				err = fs.ErrExist
-			} else {
-				err = fsys.Rename(stage, o.dst)
+			// A plain rename would replace an empty directory another
+			// process made at the name since it was checked. The directory
+			// is made at its path instead and recorded after: a crash in
+			// between leaves an empty directory that rollback cannot prove
+			// is the op's, so it is kept and reported, never removed.
+			if err := fsys.RemoveDir(stage); err != nil {
+				return Identity{}, err
+			}
+			if err = fsys.Mkdir(o.dst, 0o750); err == nil {
+				if info, err = fsys.Lstat(o.dst); err == nil {
+					o.dstID = statIdentity(fsys, info)
+					err = j.recordDstIdentity(ctx, o)
+				}
 			}
 		}
 		if err != nil {
