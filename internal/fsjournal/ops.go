@@ -747,24 +747,10 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 func (j *Journal) probeRecycle(o *op) error {
 	fsys := j.fs
 	file := o.recycleSource()
-	root, err := j.rootOf(o.recycle)
-	if err != nil {
+	dir, err := j.recycleProbeDir(o)
+	if err != nil || dir == "" {
+		// With nothing of the bin there yet to probe, Finish checks.
 		return err
-	}
-	dir := filepath.Dir(o.recycle)
-	for {
-		info, ok, err := exists(fsys, dir)
-		if err != nil {
-			return err
-		}
-		if ok && info.IsDir() {
-			break
-		}
-		if dir == root || filepath.Dir(dir) == dir {
-			// Nothing of the bin exists yet to probe; Finish checks.
-			return nil
-		}
-		dir = filepath.Dir(dir)
 	}
 	if err := j.removeRecycleProbes(o, false); err != nil {
 		return err
@@ -825,15 +811,38 @@ func recycleProbePath(dir string, o *op) string {
 	return tempPathFor(filepath.Join(dir, ".telecine-recycle-probe-"+strconv.FormatInt(o.id, 10)))
 }
 
+// recycleProbeDir is the directory probeRecycle moves its probe into: the
+// deepest directory of the bin that exists, or "" when none of it does.
+func (j *Journal) recycleProbeDir(o *op) (string, error) {
+	root, err := j.rootOf(o.recycle)
+	if err != nil {
+		return "", err
+	}
+	for dir := filepath.Dir(o.recycle); ; dir = filepath.Dir(dir) {
+		info, ok, err := exists(j.fs, dir)
+		if err != nil {
+			return "", err
+		}
+		if ok && info.IsDir() {
+			return dir, nil
+		}
+		if dir == root || filepath.Dir(dir) == dir {
+			return "", nil
+		}
+	}
+}
+
 // removeRecycleProbes removes the probes probeRecycle may have left for o
 // beside its file and in the bin's existing directories, and makes the
 // removals durable. The bin is not swept at startup, so a rollback must
 // take its probe away. Only an empty regular file is removed: a probe
 // never holds bytes, so whatever else has the name is left alone. A
-// rollback syncs every existing bin directory even when no probe is left,
-// since an earlier attempt may have removed the probe and then failed to
-// sync its directory.
-func (j *Journal) removeRecycleProbes(o *op, syncAll bool) error {
+// rollback also syncs the directories a probe enters, beside the file and
+// in the bin, even when no probe is left, since an earlier attempt may
+// have removed the probe and then failed to sync its directory. It leaves
+// the bin's other directories alone: the probe never entered them, and one
+// the service may search but not open would hold the group open forever.
+func (j *Journal) removeRecycleProbes(o *op, rollback bool) error {
 	root, err := j.rootOf(o.recycle)
 	if err != nil {
 		return err
@@ -843,6 +852,12 @@ func (j *Journal) removeRecycleProbes(o *op, syncAll bool) error {
 		dirs = append(dirs, dir)
 		if dir == root || filepath.Dir(dir) == dir {
 			break
+		}
+	}
+	probed := ""
+	if rollback {
+		if probed, err = j.recycleProbeDir(o); err != nil {
+			return err
 		}
 	}
 	for i, dir := range dirs {
@@ -858,7 +873,7 @@ func (j *Journal) removeRecycleProbes(o *op, syncAll bool) error {
 			}
 			removed = true
 		}
-		if !removed && (!syncAll || i == 0) {
+		if !removed && (!rollback || (i != 0 && dir != probed)) {
 			continue
 		}
 		if err := syncDirs(j.fs, dir); err != nil && (removed || !errors.Is(err, fs.ErrNotExist)) {

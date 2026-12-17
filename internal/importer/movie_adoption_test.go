@@ -169,3 +169,35 @@ func TestAnAdoptedHardLinkThatCannotBeSyncedIsNotCatalogued(t *testing.T) {
 		t.Fatalf("catalog rows = %d; want an unsynced link left uncatalogued", n)
 	}
 }
+
+// A download that is the catalogued file itself, or a folder holding it,
+// has no second name for the client's removal to leave: proof needs the
+// catalogued entry outside what the client would delete.
+func TestADownloadThatIsTheCataloguedFileIsNotProven(t *testing.T) {
+	env := setupTestEnv(t)
+	release, _, dest := stagedLink(t, env)
+	imp := newTestImporter(env)
+	if _, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, "")); err != nil {
+		t.Fatalf("adopt the staged link: %v", err)
+	}
+	if err := os.Remove(filepath.Join(release, filepath.Base(dest))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	for _, source := range []string{dest, filepath.Dir(dest)} {
+		lock, err := fsjournal.LockMedia(context.Background(), env.store, fsjournal.Movie(env.movie.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = imp.ProveMovieDownload(context.Background(), lock, importer.ImportRequest{
+			SourcePath: source, MovieID: env.movie.ID, SourcePathIsLocal: true,
+			AllowedDownloadDirs: []string{env.downloadDir, env.rootDir},
+		})
+		lock.Unlock()
+		if !errors.Is(err, importer.ErrDownloadNotProven) {
+			t.Fatalf("removal proof of %q = %v; want the catalogued file itself kept", source, err)
+		}
+		if _, err := os.Stat(dest); err != nil {
+			t.Fatalf("catalogued file: %v", err)
+		}
+	}
+}

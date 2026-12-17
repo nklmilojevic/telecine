@@ -163,3 +163,19 @@ func TestMigration020KeepsEachGenerationsGrab(t *testing.T) {
 		t.Fatalf("jobs after 020 = %v, want %v", got, want)
 	}
 }
+
+// An import attempt interrupted before the upgrade converted with its
+// start as the job's added time and no import: a grab of the same client
+// download ID after that start is a later download's, not the job's.
+func TestMigration020BoundsAnInterruptedAttemptByItsStart(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, series_id, state, grab_json, indexer, plan_json, added_at, created_at, updated_at) VALUES
+			(1, 1, 'NZB1', 'nzb1', 'grab', 'series', 20, 'import_blocked', '{}', '', '{"clientTitle":"Severance.S01.Started"}', '2026-12-02T00:00:00.25Z', 't', 't');
+		INSERT INTO history (series_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(20, 'Severance.S01.Started', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","indexer":"Started"}', '2026-12-01T00:00:00Z'),
+			(20, 'Severance.S01.Later', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","indexer":"Later"}', '2026-12-03T00:00:00Z');
+	`)
+	if want := []string{"1 Severance.S01.Started Started"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}

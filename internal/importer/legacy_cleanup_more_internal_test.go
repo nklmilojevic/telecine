@@ -612,3 +612,39 @@ func TestStartupRecyclesIntoABinNamedWithBackslashes(t *testing.T) {
 	e.finished(e.startup(bin), key, []string{old}, keeper)
 	recycledOnce(t, filepath.Join(bin, "Arrival (2016)"), "old release")
 }
+
+// The stage of a replacement that never began is retired against the
+// download's copy, and replay flushes that copy's directory. A download
+// directory startup may search but not read cannot be flushed, so the list
+// is kept and both copies stay.
+func TestStartupKeepsARolledBackStageWhoseDownloadDirectoryItCannotFlush(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newLegacyEnv(t)
+	dest, _, stage, source, key := e.legacyReplacementBeforeBackup()
+	dir := filepath.Dir(source)
+	if err := os.Chmod(dir, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v; want the list kept and serving to start", err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != key {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if e.keyGone(key) {
+		t.Fatal("startup converted a retirement whose keeper's directory replay cannot flush")
+	}
+	for path, want := range map[string]string{stage: "neu", source: "neu", dest: "alt"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%q = %q, %v; want %q kept", path, got, err, want)
+		}
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none left for serving to stop at", n, err)
+	}
+}

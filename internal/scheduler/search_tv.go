@@ -444,7 +444,11 @@ func (s *Service) evaluateAndGrabTVReleases(
 		}
 
 		if _, gerr := s.GrabEpisodeRelease(ctx, *d.RemoteEpisode.Series, d.RemoteEpisode.Episodes, d.RemoteEpisode.Release); gerr != nil {
-			grabErrs = append(grabErrs, gerr)
+			if !errors.Is(gerr, errGrabOfFailedDownload) {
+				// A release the client has failed is rejected, like
+				// a blocklisted one: the next release is tried.
+				grabErrs = append(grabErrs, gerr)
+			}
 			continue
 		}
 
