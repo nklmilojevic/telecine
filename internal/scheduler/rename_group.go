@@ -39,6 +39,9 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, linked, err e
 		return nil, nil, nil, fmt.Errorf("list the subtitles beside %q: %w", video, err)
 	}
 	self := selfEntry(dir, entries, video)
+	// Every same-stem video is looked at: a link to the video is a
+	// conflict whichever other video's name sorts before it.
+	sibling := false
 	for _, e := range entries {
 		name := e.Name()
 		// Stems compare as the scanner compares them, lowercased.
@@ -47,8 +50,11 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, linked, err e
 			if linksTo(filepath.Join(dir, name), video) {
 				return nil, fmt.Errorf("%q is a link to %q, which renaming the video would break", filepath.Join(dir, name), video), nil, nil
 			}
-			return nil, nil, nil, nil
+			sibling = true
 		}
+	}
+	if sibling {
+		return nil, nil, nil, nil
 	}
 	var out []ownedSubtitle
 	var vobsubs []ownedSubtitle

@@ -235,6 +235,44 @@ func TestAMovieGrabMeasuresTheFolderItsNamingPlacesTheFileIn(t *testing.T) {
 	}
 }
 
+// A naming folder that depends on the release (its quality, or what the
+// file's media info says) is not known at grab time: search and RSS leave
+// the room to the import's placement check rather than measuring another
+// folder, so a full disk does not refuse the release there.
+func TestAMovieGrabDefersToTheImportWhenTheReleaseDecidesTheFolder(t *testing.T) {
+	for _, format := range []string{"{Quality Title}/{Movie CleanTitle} ({Release Year})", "{MediaInfo VideoCodec}/{Movie CleanTitle} ({Release Year})",
+		"{Custom Formats}/{Movie CleanTitle} ({Release Year})", "{Quality Proper}/{Movie CleanTitle} ({Release Year})"} {
+		for _, via := range []string{"search", "rss"} {
+			t.Run(fmt.Sprintf("%s/%s", via, format), func(t *testing.T) {
+				ctx := context.Background()
+				st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return 0, nil }))
+				naming := organizer.DefaultNamingConfig()
+				naming.RenameMovies = true
+				naming.StandardMovieFormat = format
+				raw, err := json.Marshal(naming)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO settings (key, value_json, updated_at) VALUES ('naming', ?, 't')
+					ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, string(raw)); err != nil {
+					t.Fatal(err)
+				}
+				var grabbed int
+				if via == "search" {
+					grabbed, err = svc.SearchMovies(ctx, []int64{movie.ID}, false)
+				} else {
+					var res scheduler.RssSyncResult
+					res, err = svc.RssSync(ctx)
+					grabbed = res.Grabbed
+				}
+				if err != nil || grabbed != 1 || len(client.snapshotAdded()) != 1 {
+					t.Fatalf("%s = %d, %v (added %v); want the release grabbed for the import to check", via, grabbed, err, client.snapshotAdded())
+				}
+			})
+		}
+	}
+}
+
 // A reserve near the largest size the setting allows is compared without
 // overflowing: a copy that does not fit beside it is blocked, however much
 // is free.

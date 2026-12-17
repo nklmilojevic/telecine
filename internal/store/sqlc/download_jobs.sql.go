@@ -42,10 +42,12 @@ type AdoptExternalDownloadJobAsGrabParams struct {
 // A grab whose item a poll began tracking before the grab was recorded:
 // the job the poll created becomes the grab's. Its state, generation and
 // removal stay as the poll left them. Only a job no import has started
-// on, with no plan, whose target is unknown or the grab's own, is adopted:
-// anything else returns no row, and the grab is checked as a conflict. A
-// job blocked before its import for want of a target, with no file
-// operation of its own, is adopted too: the grab supplies the target.
+// on, with no plan, whose movie and series are unknown or the grab's own,
+// is adopted: anything else returns no row, and the grab is checked as a
+// conflict. Episodes and season are not compared here: the caller checks
+// them first, in the same transaction. A job blocked before its import for
+// want of a target, with no file operation of its own, is adopted too: the
+// grab supplies the target.
 func (q *Queries) AdoptExternalDownloadJobAsGrab(ctx context.Context, arg AdoptExternalDownloadJobAsGrabParams) (DownloadJob, error) {
 	row := q.db.QueryRowContext(ctx, adoptExternalDownloadJobAsGrab,
 		arg.MovieID,

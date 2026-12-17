@@ -346,8 +346,10 @@ func (s *Service) pollDownloadClients(ctx context.Context, onlyClientID int64) (
 }
 
 type importerInputs struct {
-	// movieRoots are the movie root folders; the TV importer takes every
-	// root and finds a series' own (loadSeriesRootFolders).
+	// movieRoots are the movie root folders. The TV importer is given
+	// every root, allRoots, and counts each as a series root
+	// (importer.effectiveSeriesRootFolders), as before movie roots were
+	// told apart.
 	movieRoots  []string
 	allRoots    []string
 	mappings    []domain.RemotePathMapping

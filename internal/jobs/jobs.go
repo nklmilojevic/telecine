@@ -102,8 +102,10 @@ func Create(ctx context.Context, q *sqlc.Queries, n New, now time.Time) (sqlc.Do
 // AdoptGrab makes the external job id, which a poll created for an item
 // before its grab was recorded, the grab's job: its origin, target and
 // grab details become n's. Its state, generation and removal are kept.
-// A job an import has started on, or one whose target is another's, is not
-// adopted: ok is false and nothing changes.
+// A job an import has started on, or one of another movie or series, is
+// not adopted: ok is false and nothing changes. The query compares only the
+// movie and series; the caller checks a known episode set or season first
+// (the scheduler's fillsGrabTarget), in the same transaction.
 func AdoptGrab(ctx context.Context, q *sqlc.Queries, id int64, n New, now time.Time) (sqlc.DownloadJob, bool, error) {
 	episodes := n.EpisodeIDs
 	if episodes == nil {

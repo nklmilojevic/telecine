@@ -81,3 +81,25 @@ func TestARetryMatchedVideoCataloguedInPlaceDoesNotProveTheDownload(t *testing.T
 		t.Fatal(err)
 	}
 }
+
+// A single-file download a move took is gone: nothing of it is left to
+// hold a library file, so its import still proves it.
+func TestAMovedSingleFileEpisodeDownloadIsProven(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	video := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, video, 2, env.now.Add(-time.Minute))
+	imp := newTVTestImporter(env)
+	source := mustEvalPath(t, video)
+	req := withJob(t, env.store, grabbedRequest(env, video, "SINGLE", 0, importer.TransferModeMove))
+	if res, err := imp.ImportEpisodeDownload(ctx, req); err != nil || len(res.ImportedFiles) != 1 {
+		t.Fatalf("import = %+v, %v; want the episode moved in", res, err)
+	}
+	if _, err := os.Lstat(video); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("download after the move: %v; want it gone", err)
+	}
+	if err := finishAndProve(t, imp, env.store, req, env.series.Path, source); err != nil {
+		t.Fatalf("removal proof = %v; want the moved download proven", err)
+	}
+}
