@@ -523,7 +523,7 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			// a bin it cannot write to, as on a read-only mount, would leave
 			// an open group serving cannot start past.
 			// Nor can it flush a directory it may write to but not read.
-			if dir := nearestExistingDir(filepath.Dir(target)); unix.Access(dir, unix.W_OK|unix.X_OK) != nil {
+			if dir := nearestExistingDir(filepath.Dir(target)); !writableDir(dir) {
 				return nil, nil, fmt.Sprintf("recycle target for %q: %q cannot be written to", a.Path, dir)
 			} else if err := syncableDir(dir); err != nil {
 				return nil, nil, fmt.Sprintf("recycle target for %q: %q cannot be flushed: %v", a.Path, dir, err)
@@ -676,8 +676,12 @@ func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction,
 			continue
 		}
 		if kid, err := captureFileIdentity(ctx, keeper); err == nil && kid.ContentHash == id.ContentHash {
-			// Replay flushes the keeper's directory before it removes the
-			// stage; one it cannot flush would hold the group open.
+			// Replay parks the stage beside it and flushes that directory,
+			// then flushes the keeper's; a directory it cannot write to or
+			// flush would hold the group open.
+			if err := replayableDir(filepath.Dir(stage)); err != nil {
+				return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is kept because its directory cannot be changed: %v", a.KeepPath, stage, err)
+			}
 			if err := syncableKeeperDir(keeper); err != nil {
 				return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is kept because the directory of the download copy %q cannot be flushed: %v", a.KeepPath, stage, keeper, err)
 			}
@@ -1348,6 +1352,21 @@ func containedNative(bin, target string) (string, error) {
 		return "", fmt.Errorf("%w: %q resolved to %q which is outside %q", ErrPathOutsideAllowedRoot, target, resolved, realBin)
 	}
 	return resolved, nil
+}
+
+// writableDir reports whether the service may add and remove entries in
+// dir, with the effective credentials replay runs with.
+func writableDir(dir string) bool {
+	return unix.Faccessat(unix.AT_FDCWD, dir, unix.W_OK|unix.X_OK, unix.AT_EACCESS) == nil
+}
+
+// replayableDir reports why replay could not rename an entry out of dir
+// and flush it.
+func replayableDir(dir string) error {
+	if !writableDir(dir) {
+		return fmt.Errorf("%q cannot be written to", dir)
+	}
+	return syncableDir(dir)
 }
 
 // syncableKeeperDir checks that the directory holding keeper, resolved,

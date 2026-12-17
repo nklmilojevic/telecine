@@ -760,3 +760,38 @@ func TestStartupChecksALeftoverStageOnceTheBackupIsGone(t *testing.T) {
 		})
 	}
 }
+
+// Replay parks a rolled-back stage beside it before removing it, so a
+// stage in a directory startup cannot write to keeps the list rather than
+// leaving a group serving cannot start past.
+func TestStartupKeepsARolledBackStageInADirectoryItCannotWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any directory")
+	}
+	e := newLegacyEnv(t)
+	dest, _, stage, source, key := e.legacyReplacementBeforeBackup()
+	dir := filepath.Dir(stage)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v; want the list kept and serving to start", err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if !strings.Contains(r.Problems[0].Reason, filepath.Base(stage)) {
+		t.Fatalf("problems = %+v; want the stage named", r.Problems)
+	}
+	for _, p := range []string{dest, stage, source} {
+		if !exists(t, p) {
+			t.Fatalf("%q was removed", p)
+		}
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none", n, err)
+	}
+}
