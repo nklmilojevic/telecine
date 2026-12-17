@@ -90,3 +90,21 @@ func TestABlackholeWatchingTheLibraryUnderAnotherSpellingRemovesNothing(t *testi
 		}
 	}
 }
+
+// A read-only blackhole deletes nothing, so watching the library does not
+// stop its items leaving the queue: its removal is refused as read-only.
+func TestAReadOnlyBlackholeWatchingTheLibraryIsNotRefused(t *testing.T) {
+	library := t.TempDir()
+	cfg := domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: library, WatchFolder: library, Protocol: domain.ProtocolTorrent, ReadOnly: true}}
+	if err := CheckRemovalOutsideRoots(cfg, []string{library}); err != nil {
+		t.Fatalf("a read-only blackhole watching the library: %v, want no refusal", err)
+	}
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.RemoveItem(t.Context(), "anything", true); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("removing from a read-only blackhole: %v, want ErrReadOnly", err)
+	}
+}

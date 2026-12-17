@@ -15,9 +15,15 @@ import (
 var ErrWatchFolderInLibrary = errors.New("blackhole watch folder overlaps the library")
 
 // RemovesFilesItself reports whether removing an item of the client deletes
-// files Telecine can see directly, not through the client: a blackhole.
+// files Telecine can see directly, not through the client: a blackhole that
+// is not read-only. A read-only one refuses every removal with ErrReadOnly
+// before touching a file.
 func RemovesFilesItself(cfg domain.DownloadClientConfig) bool {
-	return cfg.Kind == domain.DownloadClientKindBlackhole
+	if cfg.Kind != domain.DownloadClientKindBlackhole {
+		return false
+	}
+	s, ok := extractBlackholeSettings(cfg.Settings)
+	return !ok || !s.ReadOnly
 }
 
 // CheckRemovalOutsideRoots refuses a removal from a client whose own files
