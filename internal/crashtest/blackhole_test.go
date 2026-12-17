@@ -265,3 +265,118 @@ func TestTheQueueAPIAnswersALibraryOverlapRefusalWithAConflict(t *testing.T) {
 		}
 	}
 }
+
+// makeBlackholeOverDownloads makes the world's client a blackhole watching
+// the downloads folder, and registers that folder as a library root: every
+// removal from the client overlaps the library.
+func makeBlackholeOverDownloads(ctx context.Context, w *World) error {
+	settings := domain.BlackholeSettings{Folder: w.Downloads, WatchFolder: w.Downloads, Protocol: domain.ProtocolTorrent}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	if _, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE download_clients SET kind = ?, settings_json = ?, remove_failed_downloads = 1 WHERE id = ?`,
+		string(domain.DownloadClientKindBlackhole), string(raw), w.Client.cfg.ID); err != nil {
+		return err
+	}
+	w.Client.cfg.Kind = domain.DownloadClientKindBlackhole
+	w.Client.cfg.Settings = settings
+	_, err = w.Store.WriterDB().ExecContext(ctx, `INSERT INTO root_folders (path, media_type, created_at, updated_at) VALUES (?, 'movie', 't', 't')`, w.Downloads)
+	return err
+}
+
+// A poll never removes an item from a blackhole whose watch folder
+// overlaps the library, and does not fail over it: after an import, after
+// a failure, or resuming a user's removal. A blackhole names no generation,
+// so the poll keeps the item before the overlap is even checked.
+func TestAPollKeepsWhatABlackholeOverlappingTheLibraryWouldRemove(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		setup   func(ctx context.Context, w *World, svc *scheduler.Service) error
+		state   string
+		message string
+	}{
+		{
+			name: "imported",
+			setup: func(_ context.Context, w *World, _ *scheduler.Service) error {
+				return arrival1080.offer(w, "movies", true)
+			},
+			state: "imported", message: "Download kept in client",
+		},
+		{
+			name: "failed",
+			setup: func(_ context.Context, w *World, _ *scheduler.Service) error {
+				if err := arrival1080.write(w); err != nil {
+					return err
+				}
+				item := w.CompletedItem(arrival1080.id, arrival1080.title, arrival1080.dir(w), w.Now.Add(arrival1080.addedAt), "movies", true)
+				item.Status = download.ItemStatusFailed
+				w.Client.SetItems(item)
+				return nil
+			},
+			state: "failed", message: "Download kept in client",
+		},
+		{
+			name: "user removal resumed",
+			setup: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				added := w.Now.Add(arrival1080.addedAt)
+				w.Client.SetItems(download.DownloadItem{
+					DownloadID: arrival1080.id, Title: arrival1080.title, Category: "movies", Protocol: w.Client.Protocol(),
+					Status: download.ItemStatusDownloading, OutputPath: arrival1080.dir(w), AddedAt: &added,
+					TotalSize: 1000, RemainingSize: 600,
+				})
+				if err := poll(ctx, svc); err != nil {
+					return err
+				}
+				// A user's removal cut short after it was authorised.
+				_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE download_jobs SET state = 'removal_authorised', removal = 'user'`)
+				return err
+			},
+			// Of unknown generation, it is dropped and the user asks again.
+			state: "ignored",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := Scenario{
+				Name: "harness/blackhole-poll-" + tc.name,
+				Seed: func(ctx context.Context, w *World) error {
+					if _, err := addArrival(ctx, w); err != nil {
+						return err
+					}
+					return makeBlackholeOverDownloads(ctx, w)
+				},
+				Configure: hardlinks(true),
+				Setup:     tc.setup,
+				Run: func(ctx context.Context, _ *World, svc *scheduler.Service) error {
+					_, err := svc.RefreshMonitoredDownloads(ctx)
+					return err
+				},
+				Verify: func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+					var problems []Problem
+					items, err := w.Client.GetItems(ctx)
+					if err != nil {
+						return nil, err
+					}
+					if !slices.ContainsFunc(items, func(it download.DownloadItem) bool { return strings.EqualFold(it.DownloadID, arrival1080.id) }) {
+						problems = append(problems, Problem{"blackhole", "the item was removed from a watch folder that is a library root"})
+					}
+					var state, messages string
+					if err := st.ReaderDB().QueryRowContext(ctx, `SELECT state, status_messages FROM download_jobs`).Scan(&state, &messages); err != nil {
+						return nil, err
+					}
+					if state != tc.state || !strings.Contains(messages, tc.message) {
+						problems = append(problems, Problem{"blackhole", fmt.Sprintf("job %s with %s, want %s with %q", state, messages, tc.state, tc.message)})
+					}
+					return problems, nil
+				},
+			}
+			out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.ClientRemovals != 0 || len(out.Violations) != 0 || out.RunErr != nil {
+				t.Fatalf("removals %d, violations %v, run %v; want the item kept and the poll to succeed", out.ClientRemovals, out.Violations, out.RunErr)
+			}
+		})
+	}
+}
