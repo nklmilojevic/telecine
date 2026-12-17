@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
@@ -1161,7 +1162,7 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		} else if info, err := os.Stat(dir); err != nil {
 			return err
 		} else if !info.IsDir() {
-			return fmt.Errorf("%q is not a directory", dir)
+			return &fs.PathError{Op: "open", Path: dir, Err: syscall.ENOTDIR}
 		} else if dir == "/" {
 			return nil
 		} else {
