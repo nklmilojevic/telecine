@@ -225,3 +225,34 @@ func TestRollbackDoesNotFlushABinDirectoryTheProbeNeverEntered(t *testing.T) {
 		t.Fatalf("bin entries %v (%v), want none", entries, err)
 	}
 }
+
+func TestRollbackDoesNotFlushASourceDirectoryTheProbeNeverEntered(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any directory")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := e.write("library/M/old.mkv", "old")
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The file's directory can be searched and written but not opened, and
+	// the group stops before any probe is made.
+	if err := os.Chmod(filepath.Dir(old), 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(old), 0o750) })
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	if err := os.Chmod(filepath.Dir(old), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, old, "old")
+}

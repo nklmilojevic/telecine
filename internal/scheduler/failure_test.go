@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,6 +159,49 @@ func TestASearchDoesNotGrabAgainAReleaseTheClientHasFailed(t *testing.T) {
 			got := w.rows(`SELECT release_title FROM download_jobs ORDER BY id`)
 			if grabbed != 1 || len(got) != 2 || fmt.Sprint(got[1]["release_title"]) != alternative {
 				t.Fatalf("grabbed %d, jobs %v; want the alternative grabbed", grabbed, got)
+			}
+		})
+	}
+}
+
+// A failure the last live refresh saw is checked against the client again
+// before a grab is refused on it: a grab of the release the user has since
+// resumed in the client is that download's grab, not a refusal.
+func TestAGrabOfADownloadResumedSinceItsFailureWasSeenIsNotRefused(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			title := m.title("1080p.BluRay.x264", 1)
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			w.list(w.item(title, download.ItemStatusFailed, w.at(0)))
+			w.svc.RefreshActiveDownloadsIfStale(w.ctx, 0)
+			w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
+			if err := m.grab(w, title); err != nil {
+				t.Fatalf("grab of the resumed download: %v", err)
+			}
+			if jobs := w.rows(`SELECT state FROM download_jobs`); len(jobs) != 1 || fmt.Sprint(jobs[0]["state"]) == string(domain.DownloadJobFailed) {
+				t.Fatalf("jobs %v; want the one download's job, not failed", jobs)
+			}
+		})
+	}
+}
+
+// A failure the client still lists when the grab is checked again refuses
+// the grab, as the last live refresh said.
+func TestAGrabOfADownloadStillFailedIsRefused(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			title := m.title("1080p.BluRay.x264", 1)
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			w.list(w.item(title, download.ItemStatusFailed, w.at(0)))
+			w.svc.RefreshActiveDownloadsIfStale(w.ctx, 0)
+			if err := m.grab(w, title); err == nil || !strings.Contains(err.Error(), "already failed") {
+				t.Fatalf("grab of the failed download = %v, want it refused as failed", err)
 			}
 		})
 	}

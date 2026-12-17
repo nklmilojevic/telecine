@@ -267,8 +267,14 @@ func sameListedID(kind domain.DownloadClientKind, a, b string) bool {
 	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
 }
 
+// errNotTheProvenItem is a recheck that found the proven item gone, or
+// another item under its ID: the client is told nothing of the import.
+var errNotTheProvenItem = errors.New("the client no longer lists the imported item")
+
 // sameLiveItem lists the client again and checks it still reports the item
-// that was proven, unchanged: a re-added item reuses the ID.
+// that was proven, unchanged: a re-added item reuses the ID. An item gone
+// or replaced is errNotTheProvenItem too; one that only stopped being
+// removable is still the imported item.
 func sameLiveItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) error {
 	items, err := client.GetItems(ctx)
 	if err != nil {
@@ -279,11 +285,13 @@ func sameLiveItem(ctx context.Context, client download.Client, cfg domain.Downlo
 			continue
 		}
 		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||
-			download.Generation(cfg.Kind, live) != download.Generation(cfg.Kind, proven) ||
-			live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
+			download.Generation(cfg.Kind, live) != download.Generation(cfg.Kind, proven) {
+			return fmt.Errorf("%w: %w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
+		}
+		if live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
 			return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
 		}
 		return nil
 	}
-	return fmt.Errorf("%w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+	return fmt.Errorf("%w: %w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
 }

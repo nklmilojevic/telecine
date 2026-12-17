@@ -1361,34 +1361,66 @@ func (imp *Importer) downloadIsCataloguedFile(ctx context.Context, movieID int64
 }
 
 // outsideDownload reports whether keeper names a directory entry the
-// removal of the download at source leaves: for a folder, one with no
-// ancestor that is the folder; for a single file, any other entry. Names
-// are compared by directory identity, and a name differing only in case in
-// the same directory counts as the same entry, since the file system may
-// fold case.
+// removal of the download at source leaves. For a single file, a keeper in
+// another directory is another entry; in the same directory, both names
+// must be listed there as distinct entries, since a file system may fold
+// case or Unicode normalization and resolve two spellings to one entry.
+// For a folder, no directory above keeper may be the folder or any
+// directory inside it, so a library folder that aliases one, as a bind
+// mount does, counts as inside. Directories are compared by identity.
 func outsideDownload(source string, sourceInfo fs.FileInfo, keeper string) (bool, error) {
 	parent, err := filepath.EvalSymlinks(filepath.Dir(keeper))
 	if err != nil {
 		return false, fmt.Errorf("resolve the directory of %q: %w", keeper, err)
 	}
 	if !sourceInfo.IsDir() {
-		srcParent, err := os.Stat(filepath.Dir(source))
+		srcParent, err := statDir(filepath.Dir(source))
 		if err != nil {
 			return false, fmt.Errorf("inspect the directory of %q: %w", source, err)
 		}
-		keeperParent, err := os.Stat(parent)
+		keeperParent, err := statDir(parent)
 		if err != nil {
 			return false, fmt.Errorf("inspect the directory of %q: %w", keeper, err)
 		}
-		same := os.SameFile(srcParent, keeperParent) && strings.EqualFold(filepath.Base(source), filepath.Base(keeper))
-		return !same, nil
+		if !os.SameFile(srcParent, keeperParent) {
+			return true, nil
+		}
+		srcName, keeperName := filepath.Base(source), filepath.Base(keeper)
+		if srcName == keeperName {
+			return false, nil
+		}
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			return false, fmt.Errorf("list %q: %w", parent, err)
+		}
+		listed := func(name string) bool {
+			return slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == name })
+		}
+		return listed(srcName) && listed(keeperName), nil
+	}
+	var inside []fs.FileInfo
+	if err := filepath.WalkDir(source, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		inside = append(inside, info)
+		return nil
+	}); err != nil {
+		return false, fmt.Errorf("list the directories of %q: %w", source, err)
 	}
 	for dir := parent; ; dir = filepath.Dir(dir) {
-		info, err := os.Stat(dir)
+		info, err := statDir(dir)
 		if err != nil {
 			return false, fmt.Errorf("inspect %q: %w", dir, err)
 		}
-		if os.SameFile(info, sourceInfo) {
+		if slices.ContainsFunc(inside, func(d fs.FileInfo) bool { return os.SameFile(info, d) }) {
 			return false, nil
 		}
 		if filepath.Dir(dir) == dir {
@@ -1396,6 +1428,9 @@ func outsideDownload(source string, sourceInfo fs.FileInfo, keeper string) (bool
 		}
 	}
 }
+
+// statDir inspects a directory, following symbolic links.
+var statDir = os.Stat
 
 // hasNativeParentStep reports whether p has a ".." component between native
 // separators; a literal backslash is part of a name on Linux and macOS.
