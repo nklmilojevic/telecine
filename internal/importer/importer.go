@@ -440,6 +440,11 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 		if closeErr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("roll back the import: %w", closeErr))
 		}
+		// A failed job persists only its error, so what the rollback kept
+		// is named there too.
+		for _, p := range kept {
+			retErr = errors.Join(retErr, fmt.Errorf("the rollback kept %s", p))
+		}
 	}()
 
 	mode := imp.selectTransferMode(req)

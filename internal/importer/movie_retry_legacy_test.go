@@ -206,6 +206,10 @@ func TestAFailedMovieImportReportsWhatItsRollbackKept(t *testing.T) {
 	if _, err := os.Stat(prober.dest); err != nil {
 		t.Fatalf("the changed library file: %v", err)
 	}
+	// A failed job persists only the error, so it names the kept file too.
+	if !strings.Contains(err.Error(), filepath.Base(prober.dest)) {
+		t.Fatalf("import error = %v; want it to name the file the rollback kept", err)
+	}
 	found := false
 	for _, p := range res.Kept {
 		found = found || strings.Contains(p.Path, filepath.Base(prober.dest))
