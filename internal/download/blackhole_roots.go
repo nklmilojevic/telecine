@@ -54,11 +54,11 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 	}
 	watchForms, err := resolvedForms(watch)
 	if err != nil {
-		return fmt.Errorf("%w: %w: blackhole watch folder %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, err)
+		return uninspected{fmt.Sprintf("blackhole watch folder %q", watch), err}
 	}
 	tree, err := itemFolderIdentities(watch, strings.TrimSpace(downloadID))
 	if err != nil {
-		return fmt.Errorf("%w: %w: blackhole item %q in watch folder %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, downloadID, watch, err)
+		return uninspected{fmt.Sprintf("blackhole item %q in watch folder %q", downloadID, watch), err}
 	}
 	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
@@ -66,7 +66,7 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 		}
 		rootForms, err := resolvedForms(root)
 		if err != nil {
-			return fmt.Errorf("%w: %w: library root %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, root, err)
+			return uninspected{fmt.Sprintf("library root %q", root), err}
 		}
 		if overlaps(watchForms, rootForms) || reachesInto(rootForms, tree) {
 			return fmt.Errorf("%w: %w: blackhole watch folder %q overlaps library root %q; its items are not removed", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, root)
@@ -74,6 +74,20 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 	}
 	return nil
 }
+
+// uninspected is a removal refused because what it would delete, or a
+// library path, could not be inspected: whether it reaches the library is
+// unknown, so it is refused as one that does (I6), saying why.
+type uninspected struct {
+	what string
+	err  error
+}
+
+func (e uninspected) Error() string {
+	return fmt.Sprintf("%s could not be inspected for library folders, so the item is not removed: %v", e.what, e.err)
+}
+
+func (e uninspected) Unwrap() []error { return []error{ErrWatchFolderInLibrary, e.err} }
 
 // statPath stats a library path and its parent folders on disk.
 var statPath = os.Stat

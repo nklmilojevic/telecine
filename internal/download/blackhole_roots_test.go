@@ -2,8 +2,10 @@ package download
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -186,8 +188,13 @@ func TestAnUnreadableFolderBlocksOnlyTheRemovalThatDeletesIt(t *testing.T) {
 	if err := CheckRemovalOutsideRoots(cfg, "Dune.2021.1080p", roots); err != nil {
 		t.Fatalf("removing an item beside an unreadable folder: %v", err)
 	}
-	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", roots); !errors.Is(err, ErrWatchFolderInLibrary) {
+	err = CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", roots)
+	if !errors.Is(err, ErrWatchFolderInLibrary) {
 		t.Fatalf("removing an item holding an unreadable folder: %v, want it refused", err)
+	}
+	// Refused for what it is: unreadable, not an overlap.
+	if msg := err.Error(); strings.Contains(msg, "overlaps") || !strings.Contains(msg, "could not be inspected") || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("refusal %q, want it to say the item could not be inspected", msg)
 	}
 }
 
