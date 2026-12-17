@@ -50,3 +50,22 @@ func TestPinnedByFlagsDoesNotFollowASymlinkWhereStatxIsUnavailable(t *testing.T)
 		t.Fatalf("pinnedByFlags = %v, %v; want false, nil", pinned, err)
 	}
 }
+
+// A filesystem whose statx leaves the immutable and append-only attributes
+// out of its mask, as JFS does, has them read through FS_IOC_GETFLAGS:
+// statx saying nothing of them is not the entry having none.
+func TestPinnedByFlagsReadsTheInodeFlagsWhereStatxDoesNotReportThem(t *testing.T) {
+	prev := statxFn
+	statxFn = func(int, string, int, int, *unix.Statx_t) error { return nil }
+	t.Cleanup(func() { statxFn = prev })
+	if _, err := pinnedByFlags(filepath.Join(t.TempDir(), "missing.mkv")); err == nil {
+		t.Fatal("pinnedByFlags of a missing entry = nil error; want the inode flags read, which fails")
+	}
+	path := filepath.Join(t.TempDir(), "movie.mkv")
+	if err := os.WriteFile(path, []byte("video"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if pinned, err := pinnedByFlags(path); err != nil || pinned {
+		t.Fatalf("pinnedByFlags = %v, %v; want false, nil", pinned, err)
+	}
+}
