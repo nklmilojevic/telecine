@@ -34,7 +34,9 @@ func TestStartupReportsAnUnreadableRecycleSettingApartFromTheRoots(t *testing.T)
 	if r.RootsErr != nil {
 		t.Fatalf("RootsErr = %v; the root folders were listed", r.RootsErr)
 	}
-	if !slices.ContainsFunc(r.RemovedTemp, func(p string) bool { return mustEvalPath(t, filepath.Dir(p)) == mustEvalPath(t, env.rootDir) && filepath.Base(p) == filepath.Base(stale) }) {
+	if !slices.ContainsFunc(r.RemovedTemp, func(p string) bool {
+		return mustEvalPath(t, filepath.Dir(p)) == mustEvalPath(t, env.rootDir) && filepath.Base(p) == filepath.Base(stale)
+	}) {
 		t.Fatalf("removed temp = %v; want the root folders swept of %q", r.RemovedTemp, stale)
 	}
 	if _, err := os.Lstat(stale); !errors.Is(err, fs.ErrNotExist) {

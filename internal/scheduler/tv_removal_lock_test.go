@@ -69,7 +69,10 @@ func (c *lockProbingClient) RemoveItem(ctx context.Context, downloadID string, d
 		}
 	}
 	if !watchDone {
-		<-contended
+		// The watch was cancelled above; only an error of its own counts.
+		if err := <-contended; err != nil && !errors.Is(err, context.Canceled) && c.probed == nil {
+			c.probed = err
+		}
 	}
 	return c.mockDownloadClient.RemoveItem(ctx, downloadID, deleteData)
 }
