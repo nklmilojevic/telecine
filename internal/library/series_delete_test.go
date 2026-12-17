@@ -273,3 +273,24 @@ func TestDeleteSeriesNamesTheEarlierOperationsRefusal(t *testing.T) {
 		t.Fatalf("Delete = %v, want the earlier operation's refusal of %q", err, busy)
 	}
 }
+
+// The video an installed kept subtitle is bound to keeps its catalog row
+// through each refused delete, not only its bytes.
+func TestDeleteEpisodeFileKeepsTheRowAnInstalledKeptSubtitleIsBoundTo(t *testing.T) {
+	e := newTVEnv(t)
+	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{
+		Key:       fmt.Sprintf("importer:pending_cleanup:series:%d", e.series.ID),
+		ValueJson: fmt.Sprintf(`[{"id":"promotion","kind":"replaced","isSidecar":true,"boundVideo":{"seriesId":%d,"fileId":%d}}]`, e.series.ID, e.fileID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, fromDisk := range []bool{false, true} {
+		if err := e.svc.DeleteEpisodeFile(e.ctx, e.fileID, fromDisk); !errors.Is(err, library.ErrEpisodeFileBusy) {
+			t.Fatalf("delete (from disk %v) = %v, want the file kept for its subtitle cleanup", fromDisk, err)
+		}
+		row, err := e.st.ReadQueries().GetEpisodeFile(e.ctx, e.fileID)
+		if err != nil || row.Path != e.episode {
+			t.Fatalf("episode file row after the refused delete (from disk %v) = %+v, %v; want it naming %q", fromDisk, row, err, e.episode)
+		}
+	}
+}
