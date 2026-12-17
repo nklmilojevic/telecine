@@ -66,6 +66,10 @@ func trackedFromJob(job queueJob, p liveProgress, live bool) domain.TrackedDownl
 	switch {
 	case td.State == domain.TrackedDownloadStateFailed:
 		td.Status = domain.TrackedDownloadStatusError
+	case live && p.failed && (td.State == domain.TrackedDownloadStateDownloading || td.State == domain.TrackedDownloadStateQueued):
+		// The client has failed it and the full poll, which fails the job,
+		// has not yet run: shown in error, and no longer on its way.
+		td.Status = domain.TrackedDownloadStatusError
 	case len(td.StatusMessages) > 0:
 		td.Status = domain.TrackedDownloadStatusWarning
 	}
@@ -328,6 +332,9 @@ type liveProgress struct {
 	clientStatusDetail string
 	// queued: the client lists the item queued, not yet downloading.
 	queued bool
+	// failed: the client lists the item failed; the next full poll fails
+	// its job.
+	failed bool
 	// warnings are the client's own, such as a stalled torrent.
 	warnings []domain.TrackedDownloadStatusMessage
 }
@@ -375,7 +382,8 @@ func (o *progressOverlay) drop(jobID int64) {
 }
 
 func progressOf(item download.DownloadItem, size int64) liveProgress {
-	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus), queued: item.Status == download.ItemStatusQueued}
+	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus), queued: item.Status == download.ItemStatusQueued,
+		failed: item.Status == download.ItemStatusFailed}
 	if p.clientStatus == "" {
 		p.clientStatus = string(item.Status)
 	}
@@ -441,7 +449,8 @@ func queuedMovieReleases(queue []domain.TrackedDownload, movies map[int64]domain
 	for _, td := range queue {
 		if td.State == domain.TrackedDownloadStateImported ||
 			td.State == domain.TrackedDownloadStateFailed ||
-			td.State == domain.TrackedDownloadStateIgnored {
+			td.State == domain.TrackedDownloadStateIgnored ||
+			td.Status == domain.TrackedDownloadStatusError {
 			continue
 		}
 		if td.MovieID == nil {
@@ -519,7 +528,8 @@ func queuedEpisodeReleases(queue []TrackedTVDownload, seriesByID map[int64]domai
 		td := e.TrackedDownload
 		if td.State == domain.TrackedDownloadStateImported ||
 			td.State == domain.TrackedDownloadStateFailed ||
-			td.State == domain.TrackedDownloadStateIgnored {
+			td.State == domain.TrackedDownloadStateIgnored ||
+			td.Status == domain.TrackedDownloadStatusError {
 			continue
 		}
 		ser, ok := seriesByID[e.SeriesID]

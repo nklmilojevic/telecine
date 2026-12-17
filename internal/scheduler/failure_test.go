@@ -3,6 +3,7 @@ package scheduler_test
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
@@ -31,6 +32,40 @@ func TestADownloadFirstSeenFailedIsRecordedOnce(t *testing.T) {
 				if len(failed) != 1 || len(blocked) != 1 || len(jobs) != 1 || fmt.Sprint(jobs[0]["state"]) != "failed" {
 					t.Fatalf("poll %d: failed history %v, blocklist %v, jobs %v; want one each, failed", poll, failed, blocked, jobs)
 				}
+			}
+		})
+	}
+}
+
+// Between the live refresh that first sees an item already failed and the
+// full poll that fails its job, the queue shows it in error, not on its
+// way, so it holds back no replacement.
+func TestADownloadFirstSeenFailedByTheLiveRefreshShowsFailed(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			grabbed := m.title("720p.HDTV.x264", 1)
+			if err := m.grab(w, grabbed); err != nil {
+				t.Fatal(err)
+			}
+			failed := m.title("1080p.WEB-DL.x264", 1)
+			w.list(w.item(grabbed, download.ItemStatusDownloading, w.at(0)), w.item(failed, download.ItemStatusFailed, w.at(time.Minute)))
+			w.svc.RefreshActiveDownloadsIfStale(w.ctx, 0)
+			statuses := map[string]domain.TrackedDownloadStatus{}
+			if m.name == "movie" {
+				for _, td := range w.svc.TrackedDownloads() {
+					statuses[td.Title] = td.Status
+				}
+			} else {
+				for _, td := range w.svc.ListTVQueue() {
+					statuses[td.Title] = td.Status
+				}
+			}
+			if statuses[failed] != domain.TrackedDownloadStatusError || statuses[grabbed] != domain.TrackedDownloadStatusOk {
+				t.Fatalf("queue statuses = %v, want %s in error and %s ok", statuses, failed, grabbed)
+			}
+			if got := w.rows(`SELECT id FROM history WHERE event_type = 'failed'`); len(got) != 0 {
+				t.Fatalf("the live refresh recorded failed history %v; the full poll records it", got)
 			}
 		})
 	}
