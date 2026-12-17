@@ -93,13 +93,15 @@ func (s *Service) sidecarJournal(ctx context.Context) (*fsjournal.Journal, error
 
 // settleMedia finishes the locked media's unfinished journal groups, such
 // as a rename cut short, so the media's files are read where they are
-// meant to be.
+// meant to be. A file the journal kept where it could not put it back is
+// reported, and no subtitle is written until the user has sorted it out.
 func (s *Service) settleMedia(ctx context.Context, lock *fsjournal.MediaLock) error {
 	j, err := s.sidecarJournal(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := j.Settle(ctx, lock); err != nil {
+	report, err := j.Settle(ctx, lock)
+	if err = errors.Join(err, problems(report)); err != nil {
 		return fmt.Errorf("settle %s before writing its subtitle: %w", lock.Media(), err)
 	}
 	return nil
