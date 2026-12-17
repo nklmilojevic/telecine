@@ -927,3 +927,75 @@ func TestAnEpisodeRemovalChecksOnlyTheLatestPlacementOfASource(t *testing.T) {
 	}
 	requireViolations(t, l, vs)
 }
+
+// A source the job placed is proven by its latest placement only, as
+// ProveEpisodeDownload reads it: an earlier receipt for the same source,
+// still catalogued and linked, does not stand in for a placement whose
+// destination no longer holds what it placed.
+func TestAnEpisodeReceiptDoesNotOverrideAFailedLaterPlacement(t *testing.T) {
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	received := l.write("Andor/Season 01/E01.mkv", "episode")
+	fileID := l.episodeFile(received, int64(len("episode")))
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fileID)
+	const src = "/dl/pack/e1.mkv"
+	plan := fmt.Sprintf(`{"episodeIds":[%d],"videos":{%q:[%d]},"receipts":{%q:{"episodeFileId":%d,"episodeIds":[%d],"destination":%q,"identity":%s}}}`,
+		epID, src, epID, src, fileID, epID, received, l.identity(received))
+	jobID := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	removal := func() []invariants.Violation {
+		t.Helper()
+		vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vs
+	}
+	// The receipt alone proves the import.
+	requireViolations(t, l, removal())
+	// A later placement of the same source whose destination now holds
+	// other bytes.
+	placed := l.write("Andor/Season 01/E01.retry.mkv", "episode")
+	placedID := l.identity(placed)
+	l.write("Andor/Season 01/E01.retry.mkv", "EPISODE")
+	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
+		VALUES ('g', 1, ?, 'series', ?, 'place', ?, ?, ?, 'done', '')`, jobID, l.series, src, placed, placedID)
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+}
+
+// A refused source in the download is cleared only by a library file the
+// import is proven to have installed: a receipt's destination replaced by
+// a hard link to that source, the same size, is not the received file.
+func TestARefusedSourceIsNotClearedByAReplacedReceiptDestination(t *testing.T) {
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	dst := l.write("Andor/Season 01/E01.mkv", "episode")
+	fileID := l.episodeFile(dst, int64(len("episode")))
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fileID)
+	src := l.write("downloads/pack/e1.mkv", "EPISODE")
+	download := filepath.Dir(src)
+	plan := fmt.Sprintf(`{"sourceRoot":%q,"episodeIds":[%d],"videos":{%q:[%d]},"receipts":{%q:{"episodeFileId":%d,"episodeIds":[%d],"destination":%q,"identity":%s}}}`,
+		download, epID, src, epID, src, fileID, epID, dst, l.identity(dst))
+	l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	l.insert(`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at)
+		VALUES ('g', 2, 'series', ?, 'remove_source', ?, '', 'aborted', '')`, l.series, src)
+	removal := func() []invariants.Violation {
+		t.Helper()
+		vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vs
+	}
+	// The received file is not the refused source: it is kept.
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+	// The destination replaced by a hard link to the refused source.
+	if err := os.Rename(dst, filepath.Join(t.TempDir(), "E01.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+}
