@@ -369,6 +369,7 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			}
 			if stage != nil {
 				ops = append(ops, *stage)
+				roots = append(roots, filepath.Dir(stage.Dst))
 			}
 			continue
 		}
@@ -581,10 +582,13 @@ func (p legacyPlan) replacementRolledBack(ctx context.Context, media fsjournal.M
 	return a.Identity.verifies(ctx, dest) && p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) == nil
 }
 
-// rolledBackStage is the removal of the stage a rolled-back replacement a
-// left, when its paired source removal in actions names a download file
-// that still holds the same bytes, or nil when there is no stage. A stage
-// that may be the only copy of the new subtitle keeps the list.
+// rolledBackStage is the retirement of the stage a rolled-back replacement
+// a left, when its paired source removal in actions names a download file
+// that still holds the same bytes, or nil when there is no stage. That
+// download file is the stage's keeper, so replay removes the stage only
+// while the download still holds its bytes; its directory is a root of the
+// adopted group. A stage that may be the only copy of the new subtitle
+// keeps the list.
 func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction, actions []pendingCleanupAction) (*fsjournal.LegacyOp, string) {
 	stage := filepath.Clean(a.SidecarStagePath)
 	if _, err := os.Lstat(stage); errors.Is(err, fs.ErrNotExist) {
@@ -597,9 +601,16 @@ func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction,
 		return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is not the recorded new subtitle; move it away if it is not needed", a.KeepPath, stage)
 	}
 	for _, src := range actions {
-		if src.Kind == pendingCleanupKindSource && filepath.Clean(src.KeepPath) == filepath.Clean(a.KeepPath) &&
-			filepath.Clean(src.SidecarStagePath) == stage && holdsDigest(ctx, src.Path, id.ContentHash) == "" {
-			return &fsjournal.LegacyOp{Kind: fsjournal.KindRemove, Src: stage, SrcID: fsjournal.Identity(id)}, ""
+		if src.Kind != pendingCleanupKindSource || filepath.Clean(src.KeepPath) != filepath.Clean(a.KeepPath) ||
+			filepath.Clean(src.SidecarStagePath) != stage {
+			continue
+		}
+		keeper := filepath.Clean(src.Path)
+		if info, err := os.Lstat(keeper); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if kid, err := captureFileIdentity(ctx, keeper); err == nil && kid.ContentHash == id.ContentHash {
+			return &fsjournal.LegacyOp{Kind: fsjournal.KindRetire, Src: stage, Dst: keeper, SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(kid)}, ""
 		}
 	}
 	return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q may be the only copy of the new subtitle; move it beside its video or away", a.KeepPath, stage)

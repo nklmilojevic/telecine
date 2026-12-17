@@ -490,3 +490,31 @@ func TestStartupFinishesAReleasedHardLinkedSubtitlePromotion(t *testing.T) {
 		t.Fatalf("installed subtitle = %q, %v", got, err)
 	}
 }
+
+// The stage of a replacement that never began goes only while the download
+// still holds its bytes: a download subtitle that changes between the
+// conversion and its replay keeps the stage.
+func TestStartupKeepsARolledBackStageWhoseDownloadCopyChangedBeforeReplay(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, _, stage, source, key := e.legacyReplacementBeforeBackup()
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	if _, err := imp.convertLegacyCleanup(e.ctx, []string{e.movies, e.tv}, nil, recycleBins{}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.keyGone(key) || !exists(t, stage) {
+		t.Fatal("want the list adopted and the stage not yet removed")
+	}
+	if err := os.WriteFile(source, []byte("geändert"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := e.startup("")
+	if got, err := os.ReadFile(stage); err != nil || string(got) != "neu" {
+		t.Fatalf("stage = %q, %v; want it kept once the download no longer holds its bytes", got, err)
+	}
+	if len(r.Problems) == 0 {
+		t.Fatal("want the kept stage reported")
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "alt" {
+		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
+	}
+}
