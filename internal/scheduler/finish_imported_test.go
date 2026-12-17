@@ -494,3 +494,23 @@ func TestAnotherDownloadsUnfinishedCleanupIsNotThisImports(t *testing.T) {
 		t.Fatalf("marked %v, want each download marked once", marked)
 	}
 }
+
+// A source cleanup that failed and is retried is unfinished cleanup, not a
+// file kept: once the retry finishes, the queue says nothing was kept.
+func TestARetriedSourceCleanupIsNotReportedAsAFileKept(t *testing.T) {
+	ctx := context.Background()
+	w := newUnfinishedCleanupWorld(t, false, "SEV-1")
+	w.blocked["SEV-1"] = true
+	if _, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.blocked["SEV-1"] = false
+	if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 {
+		t.Fatalf("poll after the fault = %+v, %v; want the import finished", res, err)
+	}
+	for _, q := range w.svc.ListTVQueue() {
+		if len(q.StatusMessages) != 0 {
+			t.Fatalf("queue entry %s says %+v once its cleanup finished, want nothing", q.ID, q.StatusMessages)
+		}
+	}
+}
