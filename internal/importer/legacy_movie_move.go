@@ -390,7 +390,17 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			}
 			return adopt(ops...)
 		case !present(staging):
-			return forgetSynced(staging)
+			// Only a staging parent that is there shows the staged source
+			// gone: a missing one may be a volume not mounted yet, whose
+			// staged source still needs this record to be retired.
+			parent := filepath.Dir(staging)
+			if !present(parent) {
+				return retain(staging, fmt.Sprintf("the folder %q that held the staged source is not there", parent))
+			}
+			if err := syncDir(parent); err != nil {
+				return retain(staging, fmt.Sprintf("cannot make the removal of %q durable: %v", staging, err))
+			}
+			return adopt()
 		case !source(staging):
 			return adopt(keep(staging, fmt.Sprintf("staged folder %q is not the recorded one", staging)))
 		}

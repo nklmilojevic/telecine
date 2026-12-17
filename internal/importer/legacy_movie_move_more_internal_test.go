@@ -465,3 +465,37 @@ func TestStartupKeepsARolledBackDirectMoveUntilItsNewParentsAreDurable(t *testin
 	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
 }
 
+
+// A committed cross-device move whose staging parent is not there, as on a
+// volume not mounted yet, keeps its record, and retires the staged source
+// once the volume is back.
+func TestStartupKeepsACommittedMoveWhoseStagingParentIsNotThere(t *testing.T) {
+	e := newLegacyEnv(t)
+	vol := filepath.Join(e.movies, "vol")
+	orig := filepath.Join(vol, "Arrival (2016)")
+	staging := filepath.Join(vol, ".telecine-moving-1")
+	dest := filepath.Join(e.tv, "Arrival (2016)")
+	e.write("movies/vol/.telecine-moving-1/Arrival.mkv", "video")
+	e.write("tv/Arrival (2016)/Arrival.mkv", "video")
+	e.addMovie(dest)
+	rec := legacyMovieMove{MovieID: 1, Mode: "cross_device", OriginalPath: orig, StagingPath: staging, DestPath: dest, HasSourceIdentity: true, HasDestIdentity: true}
+	rec.SourceDev, rec.SourceIno = e.dirID(staging)
+	rec.DestDev, rec.DestIno = e.dirID(dest)
+	e.saveMove(rec)
+	aside := filepath.Join(e.dir, "unmounted")
+	if err := os.Rename(vol, aside); err != nil {
+		t.Fatal(err)
+	}
+	e.retained(e.startup(""))
+
+	if err := os.Rename(aside, vol); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.startup(""); len(r.Problems) != 0 || !e.keyGone(legacyMoveKey) {
+		t.Fatalf("problems = %+v, record gone = %v", r.Problems, e.keyGone(legacyMoveKey))
+	}
+	if present(filepath.Join(staging, "Arrival.mkv")) {
+		t.Fatal("the staged source was not retired once its volume was back")
+	}
+	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
+}
