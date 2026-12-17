@@ -525,3 +525,27 @@ func TestStartupKeepsACommittedMoveWhoseStagingParentIsOnAnotherFileSystem(t *te
 		t.Fatal("startup forgot a move whose staged source may be on a volume not mounted")
 	}
 }
+
+// A staged source gone from a staging parent on the file system the move
+// staged it on is gone: the record is forgotten.
+func TestStartupForgetsACommittedMoveWhoseStagedSourceIsGoneFromItsFileSystem(t *testing.T) {
+	e := newLegacyEnv(t)
+	vol := filepath.Join(e.movies, "vol")
+	orig := filepath.Join(vol, "Arrival (2016)")
+	staging := filepath.Join(vol, ".telecine-moving-1")
+	dest := filepath.Join(e.tv, "Arrival (2016)")
+	e.write("movies/vol/.telecine-moving-1/Arrival.mkv", "video")
+	e.write("tv/Arrival (2016)/Arrival.mkv", "video")
+	e.addMovie(dest)
+	rec := legacyMovieMove{MovieID: 1, Mode: "cross_device", OriginalPath: orig, StagingPath: staging, DestPath: dest, HasSourceIdentity: true, HasDestIdentity: true}
+	rec.SourceDev, rec.SourceIno = e.dirID(staging)
+	rec.DestDev, rec.DestIno = e.dirID(dest)
+	e.saveMove(rec)
+	if err := os.RemoveAll(staging); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.startup(""); len(r.Problems) != 0 || !e.keyGone(legacyMoveKey) {
+		t.Fatalf("problems = %+v, record gone = %v; want the record forgotten", r.Problems, e.keyGone(legacyMoveKey))
+	}
+	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
+}
