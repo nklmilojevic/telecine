@@ -407,9 +407,16 @@ func TestDeletingAnotherMovieAtAFolderRecoveryKeptRefusesIt(t *testing.T) {
 	if !errors.Is(err, library.ErrInvalidRootFolder) {
 		t.Fatalf("delete of the other movie: %v; want it refused", err)
 	}
-	// The message names the movie whose recovery kept the folder.
-	if keeper := fmt.Sprintf("movie %d", first.ID); !strings.Contains(err.Error(), keeper) || strings.Contains(err.Error(), fmt.Sprintf("movie %d ", second.ID)) {
-		t.Fatalf("refusal %q, want it to name %s", err, keeper)
+	// The message names the folder, the movie whose recovery kept it, and
+	// the refused movie as the one whose path must change.
+	for _, want := range []string{
+		fmt.Sprintf("movie %d's folder %q", second.ID, dest),
+		fmt.Sprintf("interrupted move of movie %d kept", first.ID),
+		fmt.Sprintf("change movie %d's path", second.ID),
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q, want it to say %s", err, want)
+		}
 	}
 	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "someone else's" {
 		t.Fatalf("%s = %q, %v; want it left as it was", unrelated, b, err)
