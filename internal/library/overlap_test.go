@@ -87,3 +87,16 @@ func TestSeriesPathChangeOntoAFolderWithAnUnfinishedDeleteIsRefused(t *testing.T
 		t.Fatalf("series after the refused edit = %+v, %v; want its path unchanged", got, err)
 	}
 }
+
+// A committed delete whose recycle target is below the folder publishes
+// its file there when it is replayed, wherever its source is.
+func TestOpenOpsUnderAFolderMatchARecycleTargetBelowIt(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	if _, err := e.st.WriterDB().ExecContext(context.Background(),
+		`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, recycle_to, status, created_at) VALUES ('g', 1, 'movie', 7, 'remove', ?, '', ?, 'applied', ?)`,
+		filepath.Join(e.rootB, "Other (2020)", "Other (2020).mkv"), filepath.Join(e.src, "bin", "Other (2020).mkv"),
+		time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	assertOpenUnder(t, e.st, e.src)
+}

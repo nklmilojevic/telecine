@@ -53,7 +53,7 @@ func openOpsIn(ctx context.Context, q *sqlc.Queries, path string, self fsjournal
 		if m == self || seen[m] {
 			continue
 		}
-		for _, p := range []string{r.Src, r.Dst} {
+		for _, p := range []string{r.Src, r.Dst, r.RecycleTo} {
 			if p == "" {
 				continue
 			}
