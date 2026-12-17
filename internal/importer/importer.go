@@ -786,12 +786,28 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 	if err != nil {
 		return nil, domain.MovieFile{}, fmt.Errorf("list committed imports: %w", err)
 	}
-	legacy, err := legacyMovedSources(ctx, imp.store.ReadQueries(), movieID)
-	if err != nil {
-		return nil, domain.MovieFile{}, fmt.Errorf("list adopted source removals: %w", err)
+	// Removal-only receipts prove only a download whose video is gone, so
+	// they are read only when they could be used.
+	var legacy []fsjournal.ImportedSource
+	legacyRead := false
+	readLegacy := func() error {
+		if legacyRead {
+			return nil
+		}
+		legacyRead = true
+		var err error
+		if legacy, err = legacyMovedSources(ctx, imp.store.ReadQueries(), movieID); err != nil {
+			return fmt.Errorf("list adopted source removals: %w", err)
+		}
+		return nil
 	}
-	if len(placed) == 0 && len(legacy) == 0 {
-		return nil, domain.MovieFile{}, nil
+	if len(placed) == 0 {
+		if err := readLegacy(); err != nil {
+			return nil, domain.MovieFile{}, err
+		}
+		if len(legacy) == 0 {
+			return nil, domain.MovieFile{}, nil
+		}
 	}
 	source = filepath.Clean(source)
 	primary, primaryInfo, left, settled, err := currentPrimaryVideo(source, scan, scanErr)
@@ -861,6 +877,9 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 	// recorded nothing, so nothing at all may be left.
 	if primary != "" {
 		return nil, domain.MovieFile{}, nil
+	}
+	if err := readLegacy(); err != nil {
+		return nil, domain.MovieFile{}, err
 	}
 	for _, p := range slices.Backward(legacy) {
 		if p.Src != source && !isWithinDir(source, p.Src) {
