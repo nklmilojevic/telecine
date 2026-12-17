@@ -94,7 +94,8 @@ func (s *Service) sidecarJournal(ctx context.Context) (*fsjournal.Journal, error
 // settleMedia finishes the locked media's unfinished journal groups, such
 // as a rename cut short, so the media's files are read where they are
 // meant to be. A file the journal kept where it could not put it back is
-// reported, and no subtitle is written until the user has sorted it out.
+// reported by the download whose settle found it, which writes nothing:
+// the journal closes the kept op, so later settles report it no more.
 func (s *Service) settleMedia(ctx context.Context, lock *fsjournal.MediaLock) error {
 	j, err := s.sidecarJournal(ctx)
 	if err != nil {

@@ -38,8 +38,8 @@ func TestARecycleCopyThatCannotKeepAnACLIsRefusedBeforeTheCommit(t *testing.T) {
 	if err := g.Intend(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.Apply(ctx); err == nil {
-		t.Fatal("apply accepted a recycle that cannot keep the old file's ACL")
+	if err := g.Apply(ctx); err == nil || !strings.Contains(err.Error(), "ACLs cannot be preserved") {
+		t.Fatalf("apply = %v, want the refusal of a recycle that cannot keep the old file's ACL", err)
 	}
 	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
 		t.Fatalf("close: %v %+v", err, report.Problems)

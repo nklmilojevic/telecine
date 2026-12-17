@@ -8,7 +8,10 @@
 -- Every conversion added its job at or after the job's grab: at its import,
 -- or at the start of an import attempt interrupted before the upgrade. A
 -- job that already has its grab, or no grab history that can be told to
--- be its own, is left as it is.
+-- be its own, is left as it is. A protocol is taken only when it names one
+-- (Radarr's history names it by number: 1 usenet, 2 torrent), and a quality
+-- only when it names one; otherwise both stay unknown (''), so the job reads
+-- them from the client and the release title.
 
 -- Every grab in history once, with its client resolved (a positive stored
 -- ID, else the client of that exact name; a grab of no known client is
@@ -95,9 +98,14 @@ UPDATE m020_jobs SET history_id = (
 UPDATE download_jobs
 SET indexer = CASE WHEN indexer = '' THEN coalesce((SELECT json_extract(h.data_json, '$.indexer') FROM history h
             WHERE h.id = (SELECT m.history_id FROM m020_jobs m WHERE m.job_id = download_jobs.id)), '') ELSE indexer END,
-    protocol = CASE WHEN protocol = '' THEN coalesce((SELECT json_extract(h.data_json, '$.protocol') FROM history h
+    protocol = CASE WHEN protocol = '' THEN coalesce((SELECT
+            CASE lower(trim(CAST(json_extract(h.data_json, '$.protocol') AS TEXT)))
+                WHEN 'usenet' THEN 'usenet' WHEN '1' THEN 'usenet'
+                WHEN 'torrent' THEN 'torrent' WHEN '2' THEN 'torrent'
+            END FROM history h
             WHERE h.id = (SELECT m.history_id FROM m020_jobs m WHERE m.job_id = download_jobs.id)), '') ELSE protocol END,
-    quality_json = CASE WHEN quality_json = '' THEN coalesce((SELECT CASE WHEN json_valid(h.quality_json) THEN h.quality_json END FROM history h
+    quality_json = CASE WHEN quality_json = '' THEN coalesce((SELECT
+            CASE WHEN json_valid(h.quality_json) AND coalesce(json_extract(h.quality_json, '$.quality.id'), 0) > 0 THEN h.quality_json END FROM history h
             WHERE h.id = (SELECT m.history_id FROM m020_jobs m WHERE m.job_id = download_jobs.id)), '') ELSE quality_json END,
     grab_json = (SELECT json_object(
         'title', h.source_title,

@@ -60,6 +60,21 @@ func verifyCopyAccess(src, dst metaFile) error {
 	return nil
 }
 
+// takeGroup gives f the group of src, as an owner may give its file any
+// group it is in, and reports whether f has it.
+func takeGroup(f File, src fs.FileInfo) bool {
+	d, ok := f.(metaFile)
+	st, sok := src.Sys().(*syscall.Stat_t)
+	if !ok || !sok || st == nil {
+		return false
+	}
+	if err := unix.Fchown(int(d.Fd()), -1, int(st.Gid)); err != nil {
+		return false
+	}
+	info, err := d.Stat()
+	return err == nil && sameGroup(src, info)
+}
+
 // carryMeta gives dst, a copy of src, src's owner and group and extended
 // attributes where the service may set them; verifyCopyAccess tells
 // whether it could.

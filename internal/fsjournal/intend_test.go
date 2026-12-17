@@ -203,6 +203,45 @@ func TestIntendRefusesRemovingACaseOnlyRenamesEntryThroughAnotherSpellingOfItsDi
 	}
 }
 
+func TestIntendRefusesLeavingAFileTheGroupTakesThroughTheOtherSpellingOfItsRoot(t *testing.T) {
+	e := newRealEnv(t)
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(e.root, link); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.write("library/A/movie.mkv", "release")
+	extra := e.write("library/A/extra.nfo", "extra")
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(link))
+	for name, take := range map[string]func(g *fsjournal.Group, path string){
+		"remove": func(g *fsjournal.Group, path string) { g.Remove(path) },
+		"retire": func(g *fsjournal.Group, path string) {
+			g.Retire(path, filepath.Join(link, "library/A/movie.mkv"))
+		},
+		"rename": func(g *fsjournal.Group, path string) { g.Rename(path, filepath.Join(link, "library/A/other.nfo")) },
+	} {
+		for _, c := range []struct{ taken, left string }{
+			{filepath.Join(link, "library/A/extra.nfo"), filepath.Join(real, "library/A/extra.nfo")},
+			{filepath.Join(real, "library/A/extra.nfo"), filepath.Join(link, "library/A/extra.nfo")},
+		} {
+			g := beginWith(e, j)
+			take(g, c.taken)
+			g.Leave(c.left)
+			if err := g.Intend(context.Background()); err == nil || !strings.Contains(err.Error(), "is left by the group") {
+				t.Fatalf("%s: intend = %v for taking %q while leaving %q, want the refusal", name, err, c.taken, c.left)
+			}
+			_, _ = g.Close(context.Background())
+		}
+	}
+	assertContent(t, extra, "extra")
+	if got := e.statuses(); len(got) != 0 {
+		t.Fatalf("recorded ops: %v", got)
+	}
+}
+
 func TestIntendRefusesLeavingAFileAMoveTakesThroughTheOtherSpellingOfItsRoot(t *testing.T) {
 	e := newRealEnv(t)
 	link := filepath.Join(t.TempDir(), "alias")

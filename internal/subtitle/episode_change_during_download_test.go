@@ -230,8 +230,9 @@ func TestAnEpisodeSubtitleWaitsForAnUnfinishedRenameToSettle(t *testing.T) {
 
 // A rename cut short whose rollback cannot put a subtitle back, because
 // another file has taken its old name, keeps the subtitle at its new
-// name. The download is refused and names where the subtitle was kept,
-// rather than writing beside a library the user has yet to sort out.
+// name. The download whose settle rolled it back is refused and names
+// where the subtitle was kept, so the one report of the kept file reaches
+// the user rather than being dropped.
 func TestAnEpisodeSubtitleIsRefusedWhileARolledBackRenameKeptAFile(t *testing.T) {
 	ctx := context.Background()
 	f := newPausedEpisodeDownload(t)
