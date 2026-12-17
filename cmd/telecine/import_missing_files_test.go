@@ -269,3 +269,65 @@ func TestCLIImportSonarrSourceErrorsHideDestinationSecrets(t *testing.T) {
 		})
 	}
 }
+
+// The check for the destination's quality profiles, which an import with
+// unconfirmed missing files makes before writing anything, reports a
+// failure without the destination's secrets its database path may contain.
+func TestCLIImportsProfileProbeErrorsHideDestinationSecrets(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory without permission")
+	}
+	destKey := strings.Repeat("d7", 16)
+	lookupEnv := func(name string) (string, bool) {
+		if name == "TELECINE_API_KEY" {
+			return destKey, true
+		}
+		return "", false
+	}
+	for _, app := range []struct {
+		cmd, dbFlag, configFlag string
+		source                  func(t *testing.T) (dbPath, configXMLPath string)
+	}{
+		{"import-radarr", "--db", "--config", radarrFixtureWithMissingFile},
+		{"import-sonarr", "--from-db", "--config-xml", sonarrFixtureWithMissingFile},
+	} {
+		t.Run(app.cmd, func(t *testing.T) {
+			dbPath, configXMLPath := app.source(t)
+			// A source whose profiles have no names leaves the import to
+			// check the destination's own.
+			db, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = db.Exec(`UPDATE QualityProfiles SET Name = ''`)
+			_ = db.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			locked := filepath.Join(t.TempDir(), "locked")
+			destDB := filepath.Join(locked, destKey, "telecine.db")
+			if err := os.MkdirAll(filepath.Dir(destDB), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(locked, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), []string{
+				app.cmd, app.dbFlag, dbPath, app.configFlag, configXMLPath,
+				"--data-dir", filepath.Join(t.TempDir(), "telecine-data"), "--db-path", destDB,
+			}, &stdout, &stderr, lookupEnv)
+			if code == 0 {
+				t.Fatalf("import into an unsearchable destination succeeded; stdout=%s", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "permission denied") {
+				t.Fatalf("stderr does not report the failed check:\n%s", stderr.String())
+			}
+			if strings.Contains(stderr.String(), destKey) {
+				t.Fatalf("stderr shows the destination's API key:\n%s", stderr.String())
+			}
+		})
+	}
+}
