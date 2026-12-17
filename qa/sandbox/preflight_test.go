@@ -127,7 +127,8 @@ func TestStartDisablesProvidersBeforeTelecineRuns(t *testing.T) {
 func TestTheSandboxLeavesADatabaseAnotherServerServes(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	seedRetainedDatabase(t, dataDir, "log_level: info\n")
-	lock, err := lockServing(filepath.Join(dataDir, "telecine.db"))
+	// The lock telecine serve takes.
+	lock, err := store.LockServing(filepath.Join(dataDir, "telecine.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

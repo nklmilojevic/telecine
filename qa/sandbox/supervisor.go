@@ -19,11 +19,11 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/sqliteuri"
+	"github.com/nklmilojevic/telecine/internal/store"
 	_ "modernc.org/sqlite" // the driver telecine opens its database with
 )
 
@@ -455,22 +455,10 @@ func sandboxDatabase(dataDir string, lookupEnv func(string) (string, bool)) (str
 }
 
 // lockServing takes the lock telecine serve holds on the database at path,
-// failing if a server holds it now.
+// the same one (store.LockServing), failing if a server holds it now.
 func lockServing(path string) (*os.File, error) {
-	abs, err := filepath.Abs(path)
+	lock, err := store.LockServing(path)
 	if err != nil {
-		return nil, err
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(resolved+".serve.lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = lock.Close()
 		return nil, fmt.Errorf("another telecine is serving %q: %w", path, err)
 	}
 	return lock, nil
