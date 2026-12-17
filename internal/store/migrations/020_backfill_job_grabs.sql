@@ -2,38 +2,104 @@
 -- record of the grab: the grabbed release's title, info hash, publish date,
 -- indexer and quality, which the blocklist needs to refuse that release
 -- again. Each takes them from the newest grabbed history row of its
--- download, media and client. A job that already has its grab, or no grab
--- history that can be read, is left as it is.
+-- download, media and client within its own generation's time: after the
+-- import of an earlier job of the same client download ID, and no later
+-- than its own import. A job that already has its grab, or no grab history
+-- that can be told to be its own, is left as it is.
+
+-- Every grab in history once, with its client resolved (a positive stored
+-- ID, else the client of that exact name; a grab of no known client is
+-- nobody's) and its time in a fixed-width form that sorts as it reads:
+-- history writes RFC 3339 with the fraction's trailing zeros dropped.
+CREATE TEMP TABLE m020_grabs (
+    history_id   INTEGER PRIMARY KEY,
+    download_key TEXT    NOT NULL,
+    movie_id     INTEGER,
+    series_id    INTEGER,
+    client_id    INTEGER,
+    at           TEXT    NOT NULL
+);
+
+INSERT INTO m020_grabs (history_id, download_key, movie_id, series_id, client_id, at)
+SELECT h.id, upper(trim(h.download_id)), h.movie_id, h.series_id,
+    CASE
+        WHEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER) > 0
+            THEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER)
+        ELSE (SELECT c.id FROM download_clients c WHERE c.name = json_extract(h.data_json, '$.downloadClient'))
+    END,
+    CASE WHEN substr(h.date, 20, 1) = '.'
+        THEN substr(h.date, 1, 19) || '.' || substr(substr(h.date, 21, length(h.date) - 21) || '000000000', 1, 9)
+        ELSE substr(h.date, 1, 19) || '.000000000'
+    END
+FROM history h
+WHERE h.event_type = 'grabbed' AND json_valid(h.data_json);
+
+CREATE INDEX m020_grabs_key ON m020_grabs (download_key, client_id, at);
+
+-- The converted grab jobs without their grab, with the bounds of their
+-- generation's time in the same form.
+CREATE TEMP TABLE m020_jobs (
+    job_id      INTEGER PRIMARY KEY,
+    client_id   INTEGER NOT NULL,
+    download_id TEXT    NOT NULL,
+    movie_id    INTEGER,
+    series_id   INTEGER,
+    imported    TEXT,
+    after       TEXT,
+    history_id  INTEGER
+);
+
+INSERT INTO m020_jobs (job_id, client_id, download_id, movie_id, series_id, imported)
+SELECT j.id, j.client_id, j.download_id, j.movie_id, j.series_id,
+    CASE
+        WHEN j.imported_at IS NULL OR j.imported_at = '' THEN NULL
+        WHEN substr(j.imported_at, 20, 1) = '.'
+            THEN substr(j.imported_at, 1, 19) || '.' || substr(substr(j.imported_at, 21, length(j.imported_at) - 21) || '000000000', 1, 9)
+        ELSE substr(j.imported_at, 1, 19) || '.000000000'
+    END
+FROM download_jobs j
+WHERE j.origin = 'grab' AND j.grab_json IN ('', '{}');
+
+-- A job's generation starts after the latest import of another job of its
+-- client download ID imported before it (or at all, for a job not
+-- imported).
+UPDATE m020_jobs SET after = (
+    SELECT max(o.imported) FROM (
+        SELECT CASE WHEN substr(d.imported_at, 20, 1) = '.'
+                THEN substr(d.imported_at, 1, 19) || '.' || substr(substr(d.imported_at, 21, length(d.imported_at) - 21) || '000000000', 1, 9)
+                ELSE substr(d.imported_at, 1, 19) || '.000000000' END AS imported
+        FROM download_jobs d
+        WHERE d.client_id = m020_jobs.client_id AND d.download_id = m020_jobs.download_id AND d.id <> m020_jobs.job_id
+          AND d.imported_at IS NOT NULL AND d.imported_at <> ''
+    ) o
+    WHERE m020_jobs.imported IS NULL OR o.imported < m020_jobs.imported
+);
+
+UPDATE m020_jobs SET history_id = (
+    SELECT g.history_id FROM m020_grabs g
+    WHERE g.download_key = m020_jobs.download_id AND g.client_id = m020_jobs.client_id
+      AND (g.movie_id = m020_jobs.movie_id OR g.series_id = m020_jobs.series_id)
+      AND (m020_jobs.after IS NULL OR g.at > m020_jobs.after)
+      AND (m020_jobs.imported IS NULL OR g.at <= m020_jobs.imported)
+    ORDER BY g.at DESC, g.history_id DESC LIMIT 1
+);
+
 UPDATE download_jobs
-SET indexer = CASE WHEN indexer = '' THEN coalesce((SELECT json_extract(h.data_json, '$.indexer') FROM history h WHERE h.event_type = 'grabbed' AND json_valid(h.data_json)
-            AND upper(trim(h.download_id)) = download_jobs.download_id
-            AND (h.movie_id = download_jobs.movie_id OR h.series_id = download_jobs.series_id)
-            AND coalesce(CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER), download_jobs.client_id) = download_jobs.client_id
-        ORDER BY h.date DESC, h.id DESC LIMIT 1), '') ELSE indexer END,
-    protocol = CASE WHEN protocol = '' THEN coalesce((SELECT json_extract(h.data_json, '$.protocol') FROM history h WHERE h.event_type = 'grabbed' AND json_valid(h.data_json)
-            AND upper(trim(h.download_id)) = download_jobs.download_id
-            AND (h.movie_id = download_jobs.movie_id OR h.series_id = download_jobs.series_id)
-            AND coalesce(CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER), download_jobs.client_id) = download_jobs.client_id
-        ORDER BY h.date DESC, h.id DESC LIMIT 1), '') ELSE protocol END,
-    quality_json = CASE WHEN quality_json = '' THEN coalesce((SELECT CASE WHEN json_valid(h.quality_json) THEN h.quality_json END FROM history h WHERE h.event_type = 'grabbed' AND json_valid(h.data_json)
-            AND upper(trim(h.download_id)) = download_jobs.download_id
-            AND (h.movie_id = download_jobs.movie_id OR h.series_id = download_jobs.series_id)
-            AND coalesce(CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER), download_jobs.client_id) = download_jobs.client_id
-        ORDER BY h.date DESC, h.id DESC LIMIT 1), '') ELSE quality_json END,
+SET indexer = CASE WHEN indexer = '' THEN coalesce((SELECT json_extract(h.data_json, '$.indexer') FROM history h
+            WHERE h.id = (SELECT m.history_id FROM m020_jobs m WHERE m.job_id = download_jobs.id)), '') ELSE indexer END,
+    protocol = CASE WHEN protocol = '' THEN coalesce((SELECT json_extract(h.data_json, '$.protocol') FROM history h
+            WHERE h.id = (SELECT m.history_id FROM m020_jobs m WHERE m.job_id = download_jobs.id)), '') ELSE protocol END,
+    quality_json = CASE WHEN quality_json = '' THEN coalesce((SELECT CASE WHEN json_valid(h.quality_json) THEN h.quality_json END FROM history h
+            WHERE h.id = (SELECT m.history_id FROM m020_jobs m WHERE m.job_id = download_jobs.id)), '') ELSE quality_json END,
     grab_json = (SELECT json_object(
         'title', h.source_title,
         'guid', coalesce(json_extract(h.data_json, '$.guid'), ''),
         'infoHash', upper(coalesce(json_extract(h.data_json, '$.torrentInfoHash'), '')),
         'publishedDate', coalesce(json_extract(h.data_json, '$.publishedDate'), ''),
         'languages', CASE WHEN json_valid(h.languages_json) AND json_type(h.languages_json) = 'array'
-            THEN json(h.languages_json) ELSE json('[]') END) FROM history h WHERE h.event_type = 'grabbed' AND json_valid(h.data_json)
-            AND upper(trim(h.download_id)) = download_jobs.download_id
-            AND (h.movie_id = download_jobs.movie_id OR h.series_id = download_jobs.series_id)
-            AND coalesce(CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER), download_jobs.client_id) = download_jobs.client_id
-        ORDER BY h.date DESC, h.id DESC LIMIT 1)
-WHERE origin = 'grab' AND grab_json IN ('', '{}')
-  AND EXISTS (SELECT 1 FROM history h WHERE h.event_type = 'grabbed' AND json_valid(h.data_json)
-            AND upper(trim(h.download_id)) = download_jobs.download_id
-            AND (h.movie_id = download_jobs.movie_id OR h.series_id = download_jobs.series_id)
-            AND coalesce(CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER), download_jobs.client_id) = download_jobs.client_id
-        ORDER BY h.date DESC, h.id DESC LIMIT 1);
+            THEN json(h.languages_json) ELSE json('[]') END) FROM history h
+        WHERE h.id = (SELECT m.history_id FROM m020_jobs m WHERE m.job_id = download_jobs.id))
+WHERE id IN (SELECT m.job_id FROM m020_jobs m WHERE m.history_id IS NOT NULL);
+
+DROP TABLE m020_jobs;
+DROP TABLE m020_grabs;
