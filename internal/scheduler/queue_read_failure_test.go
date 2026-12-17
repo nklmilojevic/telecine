@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -37,15 +38,15 @@ func TestAnUnreadableQueueStopsAutomaticMovieGrabs(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			st, svc, client, movie, row := newMovieSearchWorld(t)
+			st, svc, client, movie, row := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 			// A live job whose row cannot be read breaks the queue.
 			if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO download_jobs
 				(client_id, download_id, origin, media_type, state, size, added_at, created_at, updated_at)
 				VALUES (?, 'BROKEN', 'external', 'movie', 'downloading', 'not a size', 't', 't', 't')`, row.ID); err != nil {
 				t.Fatal(err)
 			}
-			if err := run(ctx, svc, movie.ID); err == nil {
-				t.Fatal("no error while the queue could not be read")
+			if err := run(ctx, svc, movie.ID); err == nil || !strings.Contains(err.Error(), "list download jobs") {
+				t.Fatalf("error = %v, want the queue read's failure", err)
 			}
 			if added := client.snapshotAdded(); len(added) != 0 {
 				t.Fatalf("grabbed %v without reading the queue", added)
