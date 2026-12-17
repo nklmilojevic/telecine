@@ -186,7 +186,7 @@ func executeImportSonarr(
 				return err
 			}
 			missing, err := sonarrimport.MissingFiles(snap, func() (bool, error) {
-				ok, err := store.HasQualityProfileInFile(ctx, dest.DBPath, domain.MediaTypeSeries)
+				ok, err := store.HasQualityProfileInFile(ctx, strings.TrimSpace(dest.DBPath), domain.MediaTypeSeries)
 				// The destination's path may hold its secrets.
 				return ok, config.NewRedactor(append(dest.Secrets(), srcOpts.FromAPIKey)...).RedactError(err)
 			})

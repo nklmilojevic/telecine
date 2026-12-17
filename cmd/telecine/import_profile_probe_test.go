@@ -115,3 +115,43 @@ func copyWALDestination(t *testing.T, from, to string, withWAL bool) {
 	_ = db.Close()
 	copyFile(from, to)
 }
+
+// The destination's quality profiles are read from the database the Sonarr
+// import then opens, whose path it trims: with only that database having a
+// series profile, a missing file refuses the import before its data
+// directory is written.
+func TestCLIImportSonarrProbesTheTrimmedDestinationPath(t *testing.T) {
+	noEnv := func(string) (string, bool) { return "", false }
+	dbPath, xml := sonarrFixtureWithMissingFile(t)
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"import-sonarr", "--from-db", dbPath, "--config-xml", xml, "--data-dir", seedDir, "--skip-missing-files"}, &stdout, &stderr, noEnv); code != 0 {
+		t.Fatalf("seed import: exit %d, stderr=%s", code, stderr.String())
+	}
+	src, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Exec(`DELETE FROM QualityProfiles`); err != nil {
+		t.Fatal(err)
+	}
+	_ = src.Close()
+
+	paddedDB := "  " + filepath.Join(seedDir, "telecine.db") + "  "
+	lookupEnv := func(name string) (string, bool) {
+		if name == "TELECINE_DB_PATH" {
+			return paddedDB, true
+		}
+		return "", false
+	}
+	dataDir := filepath.Join(t.TempDir(), "telecine-data")
+	stdout.Reset()
+	stderr.Reset()
+	code := run(context.Background(), []string{"import-sonarr", "--from-db", dbPath, "--config-xml", xml, "--data-dir", dataDir}, &stdout, &stderr, lookupEnv)
+	if code == 0 || !strings.Contains(stderr.String(), "missing on disk") {
+		t.Fatalf("import into a destination with a series profile: exit %d, stderr=%s; want the missing file refused", code, stderr.String())
+	}
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("data dir after a refused import: %v; want it not created", err)
+	}
+}
