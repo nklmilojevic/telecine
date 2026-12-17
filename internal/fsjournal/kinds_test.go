@@ -512,6 +512,53 @@ func TestMakeDirRefusesAModeTheOwnerCannotReadWriteAndSearch(t *testing.T) {
 	}
 }
 
+func TestMakeDirAcceptsASetgidBitTheKernelDeclines(t *testing.T) {
+	// macOS gives a new directory its parent's group, so one in the system
+	// temp directory belongs to wheel; Linux likewise below a setgid parent.
+	// A caller outside that group keeps no setgid bit, and chmod still
+	// succeeds.
+	tmp, err := os.MkdirTemp("/private/tmp", "telecine-setgid-")
+	if err != nil {
+		t.Skipf("no /private/tmp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(tmp, "probe")
+	if err := os.Mkdir(probe, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(probe, 0o750|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(probe); err != nil || info.Mode()&os.ModeSetgid != 0 {
+		t.Skipf("the kernel kept the setgid bit here (%v)", err)
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(tmp))
+	made := filepath.Join(tmp, "Movie")
+	g := beginWith(e, j)
+	g.MakeDir(made, fsjournal.DirMode(0o750|os.ModeSetgid))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatalf("apply = %v, want the directory made without the declined setgid bit", err)
+	}
+	info, err := os.Lstat(made)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode() & (os.ModePerm | os.ModeSetgid); got != 0o750 {
+		t.Fatalf("mode = %s, want %s", got, os.FileMode(0o750))
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAdoptedDirectoryRemovalsRemoveOnlyEmptyDirectories(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
