@@ -648,6 +648,11 @@ func (p legacyPlan) rolledBackBackup(ctx context.Context, a pendingCleanupAction
 	if err != nil || id.ContentHash != a.Identity.ContentHash {
 		return nil, unknown
 	}
+	// Replay parks the backup name beside it and flushes that directory;
+	// one it cannot write to or flush would hold the group open.
+	if err := replayableDir(filepath.Dir(backup)); err != nil {
+		return nil, fmt.Sprintf("the replacement of %q stopped before it began; its backup %q is kept because its directory cannot be changed: %v", a.KeepPath, backup, err)
+	}
 	return &fsjournal.LegacyOp{Kind: fsjournal.KindRetire, Src: backup, Dst: dest, SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(id)}, ""
 }
 
