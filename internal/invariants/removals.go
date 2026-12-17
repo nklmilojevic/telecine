@@ -113,7 +113,7 @@ FROM download_jobs WHERE client_id = ? AND download_id = ? AND state = 'removal_
 			if open, err := fsjournal.HasOpenOps(ctx, sqlc.New(db), fsjournal.Series(a.seriesID)); err != nil || open {
 				return false, err
 			}
-			if kept, err := refusedHoldInDownload(ctx, db, a.seriesID, a.plan); err != nil || kept {
+			if kept, err := refusedLeftInDownload(ctx, db, a.seriesID, a.plan); err != nil || kept {
 				return false, err
 			}
 			pending, err := cleanupPendingFor(ctx, db, fmt.Sprintf("importer:pending_cleanup:series:%d", a.seriesID), downloadID)
@@ -267,29 +267,79 @@ func journalCleanupPending(ctx context.Context, db *sql.DB, media fsjournal.Medi
 	return false, nil
 }
 
-// refusedHoldInDownload reports whether a source removal recovery refused
-// for the series left its hold inside the job's download, as
-// ProveEpisodeDownload's keptInDownload refuses it: the held file was not
-// proven to be what the import took, and removing the download deletes it.
-func refusedHoldInDownload(ctx context.Context, db *sql.DB, seriesID int64, planJSON string) (bool, error) {
+// refusedLeftInDownload reports whether a source removal recovery refused
+// for the series left a file inside the job's download, as
+// ProveEpisodeDownload's keptInDownload refuses it: a hold always counts,
+// and a refused source counts until it is proven to be what an import
+// took, a hard link of a video the plan's receipts installed or the source
+// of a committed placement that still holds the placed content. Removing
+// the download deletes it.
+func refusedLeftInDownload(ctx context.Context, db *sql.DB, seriesID int64, planJSON string) (bool, error) {
 	var plan struct {
-		SourceRoot string `json:"sourceRoot"`
+		SourceRoot string             `json:"sourceRoot"`
+		Receipts   map[string]receipt `json:"receipts"`
 	}
 	if err := json.Unmarshal([]byte(planJSON), &plan); err != nil || plan.SourceRoot == "" {
 		return false, nil //nolint:nilerr // no recorded download root: episodeJobFullyImported decides
 	}
 	root := filepath.Clean(plan.SourceRoot)
-	refused, err := fsjournal.RefusedSourceRemovals(ctx, sqlc.New(db), fsjournal.Series(seriesID))
+	q := sqlc.New(db)
+	refused, err := fsjournal.RefusedSourceRemovals(ctx, q, fsjournal.Series(seriesID))
 	if err != nil {
 		return false, fmt.Errorf("list refused source removals of series %d: %w", seriesID, err)
 	}
+	var placed []fsjournal.ImportedSource
 	for _, r := range refused {
-		if r.Hold == "" {
+		for _, p := range []string{r.Hold, r.Src} {
+			if p == "" {
+				continue
+			}
+			p = filepath.Clean(p)
+			if rel, err := filepath.Rel(root, p); err != nil || !filepath.IsLocal(rel) {
+				continue
+			}
+			info, err := os.Lstat(p)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil || p != filepath.Clean(r.Src) {
+				return true, nil
+			}
+			if placed == nil {
+				if placed, err = fsjournal.ImportedSources(ctx, q, fsjournal.Series(seriesID)); err != nil {
+					return false, fmt.Errorf("list committed imports of series %d: %w", seriesID, err)
+				}
+			}
+			if taken, err := takenByImport(ctx, p, info, placed, plan.Receipts); err != nil || !taken {
+				return !taken, err
+			}
+		}
+	}
+	return false, nil
+}
+
+// receipt is a video an episode job's import committed without placing it.
+type receipt struct {
+	Destination string `json:"destination"`
+}
+
+// takenByImport reports whether the download file at path is proven to be
+// what an import took.
+func takenByImport(ctx context.Context, path string, info fs.FileInfo, placed []fsjournal.ImportedSource, receipts map[string]receipt) (bool, error) {
+	for _, r := range receipts {
+		if dinfo, err := os.Lstat(r.Destination); err == nil && dinfo.Mode().IsRegular() && os.SameFile(info, dinfo) {
+			return true, nil
+		}
+	}
+	for _, p := range placed {
+		if filepath.Clean(p.Src) != path || !p.SrcID.Describes(info) {
 			continue
 		}
-		hold := filepath.Clean(r.Hold)
-		if rel, err := filepath.Rel(root, hold); err == nil && filepath.IsLocal(rel) && exists(hold) {
+		if p.DstID.SysID != "" && p.DstID.SysID == p.SrcID.SysID {
 			return true, nil
+		}
+		if ok, err := p.DstID.HoldsContent(ctx, path, info); err != nil || ok {
+			return ok, err
 		}
 	}
 	return false, nil

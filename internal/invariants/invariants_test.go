@@ -836,8 +836,8 @@ func TestASeriesRemovalWaitsForARefusedHoldInTheDownload(t *testing.T) {
 	plan := fmt.Sprintf(`{"sourceRoot":%q,"episodeIds":[%d],"videos":{%q:[%d]}}`, download, epID, src, epID)
 	jobID := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
 		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
-	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
-		VALUES ('g', 1, ?, 'series', ?, 'place', ?, ?, ?, 'done', '')`, jobID, l.series, src, p, l.identity(p))
+	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, src_identity, dst, dst_identity, status, created_at)
+		VALUES ('g', 1, ?, 'series', ?, 'place', ?, ?, ?, ?, 'done', '')`, jobID, l.series, src, l.identity(src), p, l.identity(p))
 	removal := func() []invariants.Violation {
 		t.Helper()
 		vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
@@ -852,6 +852,46 @@ func TestASeriesRemovalWaitsForARefusedHoldInTheDownload(t *testing.T) {
 		VALUES ('g', 2, 'series', ?, 'remove_source', ?, '', ?, 'aborted', '')`, l.series, src, hold)
 	requireViolations(t, l, removal(), "I3 client 7 download PACK")
 	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	requireViolations(t, l, removal())
+}
+
+// A source whose removal recovery refused, left in the download with no
+// hold, blocks the series removal until it is proven to be what the import
+// took, as ProveEpisodeDownload's keptInDownload requires.
+func TestASeriesRemovalWaitsForARefusedSourceInTheDownload(t *testing.T) {
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	p := l.write("Andor/Season 01/E01.mkv", "episode")
+	fileID := l.episodeFile(p, int64(len("episode")))
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fileID)
+	src := l.write("downloads/pack/e1.mkv", "episode")
+	download := filepath.Dir(src)
+	plan := fmt.Sprintf(`{"sourceRoot":%q,"episodeIds":[%d],"videos":{%q:[%d]}}`, download, epID, src, epID)
+	jobID := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, src_identity, dst, dst_identity, status, created_at)
+		VALUES ('g', 1, ?, 'series', ?, 'place', ?, ?, ?, ?, 'done', '')`, jobID, l.series, src, l.identity(src), p, l.identity(p))
+	l.insert(`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at)
+		VALUES ('g', 2, 'series', ?, 'remove_source', ?, '', 'aborted', '')`, l.series, src)
+	removal := func() []invariants.Violation {
+		t.Helper()
+		vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vs
+	}
+	// Still the placed content: what the import took.
+	requireViolations(t, l, removal())
+	// Rewritten in place: no longer proven, and removing the download
+	// would delete it.
+	if err := os.WriteFile(src, []byte("not it!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+	if err := os.Remove(src); err != nil {
 		t.Fatal(err)
 	}
 	requireViolations(t, l, removal())
