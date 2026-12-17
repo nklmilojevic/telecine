@@ -474,18 +474,20 @@ func recoverAtStartup(ctx context.Context, dataDir string, imp *importer.Importe
 		}
 		logger.Warn(msg, slog.String("path", p.Path), slog.String("reason", p.Reason))
 	}
+	// The settings recovery could not read are reported even when it
+	// fails: the fatal error does not carry them.
+	if r.RootsErr != nil {
+		logger.Warn("failed to list root folders for startup recovery", slog.Any("error", r.RootsErr))
+	}
+	if r.RecycleBinErr != nil {
+		logger.Warn("failed to read the recycle bin setting for startup recovery", slog.Any("error", r.RecycleBinErr))
+	}
 	if err != nil {
 		return fmt.Errorf("startup recovery: %w", err)
 	}
 	if r.RolledBack+r.RolledForward > 0 {
 		logger.Info("recovered interrupted file operations",
 			slog.Int("rolled_back", r.RolledBack), slog.Int("rolled_forward", r.RolledForward))
-	}
-	if r.RootsErr != nil {
-		logger.Warn("failed to list root folders for startup recovery", slog.Any("error", r.RootsErr))
-	}
-	if r.RecycleBinErr != nil {
-		logger.Warn("failed to read the recycle bin setting for startup recovery", slog.Any("error", r.RecycleBinErr))
 	}
 	if r.TempCleanupErr != nil {
 		logger.Warn("failed to clean stale temp files", slog.Any("error", r.TempCleanupErr))

@@ -156,12 +156,25 @@ func (r legacyRoots) of(dir string) string {
 // is, or holds, a configured root folder, or a path, symlink hops
 // included, that a root resolves through.
 func (r legacyRoots) holdsRoot(path string) string {
+	// A file system that folds case or normalization names one folder by
+	// several spellings, so the folder's identity is compared too: every
+	// directory resolving a root passes through is listed.
+	folder, err := os.Stat(path)
+	if err != nil || !folder.IsDir() {
+		folder = nil
+	}
 	for _, root := range r.all {
 		for _, t := range append([]string{filepath.Clean(root)}, resolutionPaths(root)...) {
 			for _, p := range uniquePaths(filepath.Clean(path), physicalPath(path)) {
 				if t == p || isWithinDir(p, t) {
 					return fmt.Sprintf("%q is or holds %q, which the root folder %q depends on", path, t, root)
 				}
+			}
+			if folder == nil {
+				continue
+			}
+			if info, err := os.Lstat(t); err == nil && info.IsDir() && os.SameFile(info, folder) {
+				return fmt.Sprintf("%q is or holds %q, which the root folder %q depends on", path, t, root)
 			}
 		}
 	}
@@ -397,6 +410,11 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			if !present(parent) {
 				return retain(staging, fmt.Sprintf("the folder %q that held the staged source is not there", parent))
 			}
+			// Nor does one on another file system than the source was
+			// staged on, as a mountpoint whose volume is not mounted.
+			if rec.HasSourceIdentity && !onDevice(parent, rec.SourceDev) {
+				return retain(staging, fmt.Sprintf("the folder %q that held the staged source is not on the file system the move staged it on", parent))
+			}
 			if err := syncDir(parent); err != nil {
 				return retain(staging, fmt.Sprintf("cannot make the removal of %q durable: %v", staging, err))
 			}
@@ -612,6 +630,16 @@ func spelled(path string) bool {
 	return slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == filepath.Base(path) })
 }
 
+// onDevice reports whether the directory at path is on the device dev.
+func onDevice(path string, dev uint64) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	id := statSysID(info)
+	return id != "" && strings.HasPrefix(id, fmt.Sprintf("%d:", dev))
+}
+
 // isDir reports whether path is the directory with the recorded device and
 // inode, which a symlink never is.
 func isDir(path string, dev, ino uint64, known bool) bool {
@@ -722,10 +750,11 @@ func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string
 }
 
 // independentKeeper returns why the file at keeper cannot stand in for the
-// one at path: it is the same file, reached through a bind mount or a hard
-// link, so removing one removes what the other names; it is on another
-// mount than the keepers; or the journal could not open its folder to
-// verify it before a removal.
+// one at path. A matching inode is refused conservatively: the two paths
+// may be aliases of one directory entry, as through a bind mount, not
+// necessarily distinct hard links, and nothing here tells them apart. The
+// keeper must also be on the keepers' mount, in a folder the journal can
+// open to verify it before a removal.
 func independentKeeper(path string, info fs.FileInfo, keeper string, keeperMount func(string, fs.FileInfo) (bool, error)) string {
 	kinfo, err := os.Lstat(keeper)
 	if err != nil {

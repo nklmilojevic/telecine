@@ -320,6 +320,9 @@ func TestAMovieMoveTakesAFeatureWithABackupNamedLinkToIt(t *testing.T) {
 			if _, err := os.Stat(res.DestinationPath); err != nil {
 				t.Fatalf("library file: %v", err)
 			}
+			if _, err := os.Lstat(feature); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("feature after the move: %v; want it moved out of the download", err)
+			}
 		})
 	}
 }

@@ -185,6 +185,11 @@ func scanDownloadMedia(
 	// Two entries, such as a file and a symlink to it, can resolve to one
 	// path; it is listed once.
 	listed := make(map[string]bool)
+	// The download as its entries resolve, for telling them inside it.
+	scanRoot, err := resolvePathWithMissingTail(resolvedSource)
+	if err != nil {
+		return DownloadScanResult{}, fmt.Errorf("resolve source %q: %w", resolvedSource, err)
+	}
 
 	if !info.IsDir() {
 		if HasPartialMarker(filepath.Base(resolvedSource)) {
@@ -226,6 +231,16 @@ func scanDownloadMedia(
 				return err
 			}
 
+			// A passed-over entry is recorded as itself, before anything
+			// resolves it: a symlink in a hold proves nothing about the file
+			// it names, nor may it stop the import beside the hold.
+			if hold != "" {
+				if !d.IsDir() {
+					passedOver = append(passedOver, filepath.Clean(entryPath))
+				}
+				return nil
+			}
+
 			// Enforce containment on every entry, catching symlinks pointing outside allowedBaseDir.
 			resolvedEntry, cerr := EnsureContained(allowedBaseDir, entryPath)
 			if cerr != nil {
@@ -234,9 +249,6 @@ func scanDownloadMedia(
 
 			name := d.Name()
 			if d.IsDir() {
-				if hold != "" {
-					return nil
-				}
 				if fsjournal.IsHoldDir(name) {
 					// A name proves nothing: what a hold holds is passed
 					// over, never skipped unseen, so a proof of the download
@@ -250,9 +262,11 @@ func scanDownloadMedia(
 				return nil
 			}
 
-			// A passed-over entry is recorded as itself: a symlink there
-			// proves nothing about the file it names.
-			if hold != "" {
+			// An entry that resolves outside this download, as a symlink
+			// into a sibling download, is not one of its files: it is
+			// passed over as itself, so no import takes or removes the file
+			// it names.
+			if !isWithinDir(scanRoot, resolvedEntry) {
 				passedOver = append(passedOver, filepath.Clean(entryPath))
 				return nil
 			}

@@ -388,10 +388,17 @@ func TestEpisodeMoveReplacementWithoutHardLinksCopiesTheSubtitle(t *testing.T) {
 	requireFFmpeg(t)
 	ctx := context.Background()
 	env := setupTVTestEnv(t)
+	// A name without the quality puts both subtitles at one path, so the
+	// new one replaces the old one there.
+	samePath := func(req importer.ImportEpisodeRequest) importer.ImportEpisodeRequest {
+		req.Naming.StandardEpisodeFormat = "{Series Title} - S{season:00}E{episode:00} - {Episode Title}"
+		return req
+	}
 	old := sidecarFixtureIn(t, env, "Severance.S01E01.720p.WEB-DL.x264-OLD")
 	old.write(old.subtitle(), "old english")
-	if _, err := importEpisode(t, env.store, newTVTestImporter(env), ctx, old.request(importer.TransferModeCopy)); err != nil {
-		t.Fatalf("first import: %v", err)
+	first, err := importEpisode(t, env.store, newTVTestImporter(env), ctx, samePath(old.request(importer.TransferModeCopy)))
+	if err != nil || len(first.ImportedFiles) != 1 || len(first.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("first import = %+v, %v", first, err)
 	}
 
 	f := sidecarFixtureIn(t, env, "Severance.S01E01.1080p.WEB-DL.x264-NEW")
@@ -404,9 +411,12 @@ func TestEpisodeMoveReplacementWithoutHardLinksCopiesTheSubtitle(t *testing.T) {
 			return nil
 		})
 	})
-	res, err := importEpisode(t, env.store, imp, ctx, f.request(importer.TransferModeMove))
+	res, err := importEpisode(t, env.store, imp, ctx, samePath(f.request(importer.TransferModeMove)))
 	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
 		t.Fatalf("replacement = %+v, %v; want the episode and its subtitle", res, err)
+	}
+	if res.ImportedFiles[0].ExtraFiles[0] != first.ImportedFiles[0].ExtraFiles[0] {
+		t.Fatalf("subtitle installed at %q; want it to replace the old one at %q", res.ImportedFiles[0].ExtraFiles[0], first.ImportedFiles[0].ExtraFiles[0])
 	}
 	if got, err := os.ReadFile(res.ImportedFiles[0].ExtraFiles[0]); err != nil || string(got) != "new english" {
 		t.Fatalf("installed subtitle = %q, %v", got, err)
