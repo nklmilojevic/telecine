@@ -44,10 +44,14 @@ func (q *Queries) CommitFileOpGroup(ctx context.Context, groupID string) (int64,
 const countCommittedRemovalsOfPath = `-- name: CountCommittedRemovalsOfPath :one
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied'
+  AND NOT (kind = 'retire' AND src = dst)
 `
 
 // Committed removals and retirements of the file at src that have not run
-// yet: the journal deletes that file once it finishes or replays them.
+// yet: the journal deletes that file once it finishes or replays them. A
+// retirement in place (src = dst) moved the old file aside before its
+// commit and only ever removes it from there: the file at src now is its
+// keeper.
 func (q *Queries) CountCommittedRemovalsOfPath(ctx context.Context, src string) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countCommittedRemovalsOfPath, src)
 	var count int64

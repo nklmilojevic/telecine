@@ -2099,14 +2099,25 @@ func boolToInt64(b bool) int64 {
 var ErrRemovalPending = errors.New("a committed removal of the file has not finished")
 
 // refusePendingRemoval fails, in the migration's write transaction, for a
-// file a committed journal removal will still delete.
+// file a committed delete still removes. The journal records the file with
+// its parent folders resolved, so the path is checked as the backup names
+// it and with its parent's symlinks resolved; distinct hard links stay
+// distinct entries.
 func refusePendingRemoval(ctx context.Context, q *sqlc.Queries, path string) error {
-	n, err := q.CountCommittedRemovalsOfPath(ctx, path)
-	if err != nil {
-		return fmt.Errorf("check pending removals of %q: %w", path, err)
+	paths := []string{path}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		if resolved := filepath.Join(dir, filepath.Base(path)); resolved != path {
+			paths = append(paths, resolved)
+		}
 	}
-	if n > 0 {
-		return fmt.Errorf("%w: %q; migrate again once Telecine has finished it", ErrRemovalPending, path)
+	for _, p := range paths {
+		n, err := q.CountCommittedRemovalsOfPath(ctx, p)
+		if err != nil {
+			return fmt.Errorf("check pending removals of %q: %w", p, err)
+		}
+		if n > 0 {
+			return fmt.Errorf("%w: %q; migrate again once Telecine has finished it", ErrRemovalPending, path)
+		}
 	}
 	return nil
 }
