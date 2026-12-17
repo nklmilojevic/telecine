@@ -1239,11 +1239,11 @@ func (j *Journal) restore(o *op, cause error) error {
 		err = fsys.Remove(o.hold)
 	} else {
 		err = renameNoReplaceOrLink(fsys, o.hold, o.src)
-		if linkUnsupported(err) && !o.stash {
-			// A committed removal held the file with a plain rename on
-			// such a filesystem; it goes back the same way to the name
-			// just found free, which the media lock keeps free.
-			err = fsys.Rename(o.hold, o.src)
+		if linkUnsupported(err) {
+			// Only a replacing rename is left, and another program may
+			// have created o.src since it was found free: the file stays
+			// held rather than risk replacing that one.
+			return &refusal{err: errors.Join(cause, fmt.Errorf("cannot put %q back without replacing: %w; kept at %q", o.src, err, o.hold))}
 		}
 	}
 	if err != nil {
