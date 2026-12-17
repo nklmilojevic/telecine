@@ -17,7 +17,7 @@ go run ./qa/sandbox --work-dir /tmp/telecine-qa --telecine-bin ./bin/telecine --
 
 When ready, `qa/sandbox` prints a single `READY {...}` JSON line to stdout and exposes the control API on `http://127.0.0.1:19090`.
 
-`./qa/run-qa.sh` runs `telecine doctor` after every journey. To do the same when you start the sandbox yourself, set both variables before running the journeys; with neither set, the runner says doctor is off:
+`./qa/run-qa.sh` runs `telecine doctor` after every journey. To do the same when you start the sandbox yourself, set both `QA_TELECINE_BIN` and `QA_DATA_DIR` before running the journeys (`QA_CONTROL_URL` points the runner at the sandbox's control API); with neither set, the runner says doctor is off, and setting only one of them is an error:
 
 ```bash
 QA_CONTROL_URL=http://127.0.0.1:19090 \
