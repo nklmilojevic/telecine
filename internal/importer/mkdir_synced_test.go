@@ -39,6 +39,26 @@ func (d recordingDir) OpenDir(name string) (fsjournal.Dir, error) {
 	return recordingDir{Dir: next, r: d.r}, nil
 }
 
+// inner is the directory d wraps, for calls that take a second one.
+func inner(d fsjournal.Dir) fsjournal.Dir {
+	if r, ok := d.(recordingDir); ok {
+		return r.Dir
+	}
+	return d
+}
+
+func (d recordingDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Link(oldName, inner(newDir), newName)
+}
+
+func (d recordingDir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Rename(oldName, inner(newDir), newName)
+}
+
+func (d recordingDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.RenameNoReplace(oldName, inner(newDir), newName)
+}
+
 func (d recordingDir) Sync() error {
 	d.r.mu.Lock()
 	d.r.synced = append(d.r.synced, d.Name())

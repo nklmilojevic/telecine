@@ -1255,8 +1255,10 @@ func (imp *Importer) importEpisodeVideo(
 	var recycle []fsjournal.OpOption
 	retire := func(path, keeper string) error {
 		if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && recycle == nil {
-			// The bin is a configured root; the journal never creates a root.
-			if err := os.MkdirAll(bin, 0o750); err != nil {
+			// The bin is a configured root; the journal never creates a root,
+			// so the bin and the entries that name it are made durable here,
+			// before a committed group can depend on them.
+			if err := MkdirAllSynced(imp.fsys(), bin); err != nil {
 				return fmt.Errorf("create recycle bin: %w", err)
 			}
 			recycle = append(recycle, fsjournal.RecycleTo(bin))
