@@ -9,7 +9,8 @@
 
 -- 015 trimmed only spaces from a download ID: one ending in a tab or a
 -- newline never matched the client's ID. Unless the trimmed ID is taken,
--- or nothing is left of it.
+-- or nothing is left of it, or another job of the client trims to it too:
+-- the statement sees the table as it was, so two would both take it.
 UPDATE download_jobs
 SET download_id = upper(trim(download_id, ' ' || char(9) || char(10) || char(13))),
     client_download_id = trim(client_download_id, ' ' || char(9) || char(10) || char(13))
@@ -19,8 +20,8 @@ WHERE generation = '' AND media_type = 'movie'
   AND trim(download_id, ' ' || char(9) || char(10) || char(13)) <> ''
   AND NOT EXISTS (
       SELECT 1 FROM download_jobs o
-      WHERE o.client_id = download_jobs.client_id
-        AND o.download_id = upper(trim(download_jobs.download_id, ' ' || char(9) || char(10) || char(13))));
+      WHERE o.client_id = download_jobs.client_id AND o.id <> download_jobs.id
+        AND upper(trim(o.download_id, ' ' || char(9) || char(10) || char(13))) = upper(trim(download_jobs.download_id, ' ' || char(9) || char(10) || char(13))));
 
 -- The client's spelling of the ID is its own import record's, newest
 -- first; else the converted one, unless it is the upper-cased ID the old

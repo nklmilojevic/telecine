@@ -579,6 +579,13 @@ func TestMigration023RepairsWhatTheReleased015Converted(t *testing.T) {
 		{2, "XYZ\t", "xyz\t", 11, "imported", imported},
 		// Nothing but a tab: no ID once trimmed, so it stays as it is.
 		{2, "\t", "\t", 10, "imported", imported},
+		// A trimmed ID another job has already: it stays as it is.
+		{2, "TAKEN", "TAKEN", 10, "imported", imported},
+		{2, "TAKEN\t", "TAKEN\t", 10, "imported", imported},
+		// Two spellings of one ID, both open: neither takes the trimmed
+		// one from the other.
+		{2, "PAIR\t", "PAIR\t", 10, "import_blocked", interrupted},
+		{2, "PAIR\n", "PAIR\n", 11, "import_blocked", interrupted},
 		// A job Telecine grabbed itself.
 		{2, "4521", "4521", 11, "downloading", `[]`},
 	} {
@@ -619,6 +626,10 @@ func TestMigration023RepairsWhatTheReleased015Converted(t *testing.T) {
 		`1 "SABNZBD_NZO_B" "" imported`,
 		`2 "\t" "" imported`,
 		`2 "4521" "4521" downloading`,
+		`2 "PAIR\t" "" import_blocked`,
+		`2 "PAIR\n" "" import_blocked`,
+		`2 "TAKEN" "" imported`,
+		`2 "TAKEN\t" "" imported`,
 		`2 "XYZ" "xyz" imported`,
 	}
 	if !slices.Equal(got, want) {
