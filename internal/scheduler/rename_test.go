@@ -861,7 +861,9 @@ func TestRenameSeriesMovesAnEpisodeAndItsSubtitleIntoANewSeasonFolder(t *testing
 	if got := readFile(t, filepath.Join(newDir, "Severance - S01E01.en.srt")); got != "english" {
 		t.Fatalf("moved subtitle holds %q", got)
 	}
-	if names, err := os.ReadDir(f.dir); err == nil && len(names) != 0 {
+	if names, err := os.ReadDir(f.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read old season dir: %v", err)
+	} else if len(names) != 0 {
 		t.Fatalf("old season dir still holds %v", names)
 	}
 	row, err := f.st.ReadQueries().GetEpisodeFile(ctx, f.fileID)

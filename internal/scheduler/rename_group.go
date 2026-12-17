@@ -36,8 +36,9 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, err error) {
 	self := selfEntry(dir, entries, video)
 	for _, e := range entries {
 		name := e.Name()
+		// Stems compare as the scanner compares them, lowercased.
 		if name != self && subtitle.IsVideoFile(name, ext) && isFile(filepath.Join(dir, name)) &&
-			strings.EqualFold(strings.TrimSuffix(name, filepath.Ext(name)), stem) {
+			strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name))) == strings.ToLower(stem) {
 			return nil, nil, nil
 		}
 	}
@@ -258,17 +259,25 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 	if err != nil {
 		return fmt.Errorf("list %q to check whose subtitles are there: %w", dir, err)
 	}
-	fromInfo, _ := os.Stat(from)
+	// The video being renamed is in the new folder only when the rename
+	// stays in its folder; there it is the entry that names it. Elsewhere a
+	// name, even of the same file, is another video that stays.
+	self := ""
+	if filepath.Dir(from) == dir {
+		self = selfEntry(dir, entries, from)
+	}
 	var others []libraryVideo
 	var fromHere *libraryVideo
 	for _, e := range entries {
+		if !subtitle.IsVideoFile(e.Name(), ext) {
+			continue
+		}
 		p := filepath.Join(dir, e.Name())
-		info, serr := os.Stat(p)
-		if !subtitle.IsVideoFile(e.Name(), ext) || serr != nil || !info.Mode().IsRegular() {
+		if info, serr := os.Stat(p); serr != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		v := libraryVideo{path: p, stem: strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))}
-		if p == from || (fromInfo != nil && os.SameFile(fromInfo, info) && strings.EqualFold(e.Name(), filepath.Base(from))) {
+		if e.Name() == self {
 			fromHere = &v
 			continue
 		}
