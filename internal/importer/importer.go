@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
@@ -428,6 +429,13 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if err := ensureNoSymlinkBelowRoot([]string{matchedRoot}, rawDestPath); err != nil {
 		return block("Destination path escapes root folder", err)
 	}
+	// Naming may put the file below the movie's folder in a root registered
+	// for series: the file itself is classified, as its folder was.
+	if series, err := imp.seriesRootFolders(ctx); err != nil {
+		return fail("Root folder lookup failed", err)
+	} else if _, _, err := EnsureContainedInMovieRoots(roots, series, destPath); err != nil {
+		return block("Invalid destination root", err)
+	}
 	if _, err := os.Lstat(movieDir); err == nil {
 		if _, err := ensureContainedNonSymlinkLeaf(movieDir, destPath); err != nil {
 			return block("Destination path escapes movie folder", err)
@@ -731,10 +739,11 @@ func orphanedSubtitles(replaced, dest string) []string {
 }
 
 // ownsSidecar reports whether a sidecar named subStem belongs to a video
-// named videoStem: the same name, or that name followed by a dot.
+// named videoStem: the same name, or that name followed by a dot, compared
+// with the simple case folding sidecar association uses.
 func ownsSidecar(videoStem, subStem string) bool {
-	v, s := strings.ToLower(videoStem), strings.ToLower(subStem)
-	return s == v || strings.HasPrefix(s, v+".")
+	_, ok := TrimCaseFoldStemPrefix(subStem, videoStem)
+	return ok
 }
 
 // removeOrphanedSubtitles removes, in a group of its own, the subtitles of
@@ -823,12 +832,28 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 	if err != nil {
 		return nil, domain.MovieFile{}, fmt.Errorf("list committed imports: %w", err)
 	}
-	legacy, err := legacyMovedSources(ctx, imp.store.ReadQueries(), movieID)
-	if err != nil {
-		return nil, domain.MovieFile{}, fmt.Errorf("list adopted source removals: %w", err)
+	// Removal-only receipts prove only a download whose video is gone, so
+	// they are read only when they could be used.
+	var legacy []fsjournal.ImportedSource
+	legacyRead := false
+	readLegacy := func() error {
+		if legacyRead {
+			return nil
+		}
+		legacyRead = true
+		var err error
+		if legacy, err = legacyMovedSources(ctx, imp.store.ReadQueries(), movieID); err != nil {
+			return fmt.Errorf("list adopted source removals: %w", err)
+		}
+		return nil
 	}
-	if len(placed) == 0 && len(legacy) == 0 {
-		return nil, domain.MovieFile{}, nil
+	if len(placed) == 0 {
+		if err := readLegacy(); err != nil {
+			return nil, domain.MovieFile{}, err
+		}
+		if len(legacy) == 0 {
+			return nil, domain.MovieFile{}, nil
+		}
 	}
 	source = filepath.Clean(source)
 	primary, primaryInfo, left, settled, err := currentPrimaryVideo(source, scan, scanErr)
@@ -891,14 +916,24 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 			return nil, domain.MovieFile{}, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
 		}
 	}
-	// A move made before the journal, whose source removal startup adopted
-	// and finished, recorded nothing it left, so it proves the download
-	// only once nothing at all is left in it.
-	if primary != "" || len(left) > 0 {
+	// A source removal that placed nothing, as a move made before the
+	// journal whose removal startup adopted, or a move that adopted a hard
+	// link staged by hand, proves the download only once what is left in
+	// it is what the group recorded leaving; an adopted legacy removal
+	// recorded nothing, so nothing at all may be left.
+	if primary != "" {
 		return nil, domain.MovieFile{}, nil
+	}
+	if err := readLegacy(); err != nil {
+		return nil, domain.MovieFile{}, err
 	}
 	for _, p := range slices.Backward(legacy) {
 		if p.Src != source && !isWithinDir(source, p.Src) {
+			continue
+		}
+		if ok, err := leftByGroup(ctx, p, left); err != nil {
+			return nil, domain.MovieFile{}, err
+		} else if !ok {
 			continue
 		}
 		if _, err := os.Lstat(p.Src); !errors.Is(err, fs.ErrNotExist) {
@@ -918,10 +953,11 @@ func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source str
 	return nil, domain.MovieFile{}, nil
 }
 
-// legacyMovedSources lists the source removals of the movie that startup
-// adopted from cleanup recorded before the journal and that finished: done
-// remove_source ops of committed groups that placed nothing. Each names the
-// download file and the catalogued keeper it was verified against.
+// legacyMovedSources lists the finished source removals of committed
+// groups that placed nothing: those startup adopted from cleanup recorded
+// before the journal, and moves that adopted a hard link staged by hand.
+// Each names the download file, the catalogued keeper it was verified
+// against, and the files its group recorded leaving.
 func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]fsjournal.ImportedSource, error) {
 	rows, err := q.ListCommittedFileOpsForMedia(ctx, sqlc.ListCommittedFileOpsForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: movieID})
 	if err != nil {
@@ -932,6 +968,27 @@ func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]
 		if fsjournal.Kind(row.Kind) == fsjournal.KindPlace {
 			placing[row.GroupID] = true
 		}
+	}
+	// The files each group recorded leaving, loaded once per group.
+	left := make(map[string][]fsjournal.LeftFile)
+	leftOf := func(group string) ([]fsjournal.LeftFile, error) {
+		if files, ok := left[group]; ok {
+			return files, nil
+		}
+		rows, err := q.ListFileOpLeftovers(ctx, group)
+		if err != nil {
+			return nil, fmt.Errorf("list files group %s left: %w", group, err)
+		}
+		files := []fsjournal.LeftFile{}
+		for _, l := range rows {
+			var id fsjournal.Identity
+			if err := json.Unmarshal([]byte(l.Identity), &id); err != nil {
+				return nil, fmt.Errorf("file %q group %s left: %w", l.Path, group, err)
+			}
+			files = append(files, fsjournal.LeftFile{Path: filepath.Clean(l.Path), ID: id})
+		}
+		left[group] = files
+		return files, nil
 	}
 	var out []fsjournal.ImportedSource
 	for _, row := range rows {
@@ -945,7 +1002,11 @@ func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]
 		if err := json.Unmarshal([]byte(row.DstIdentity), &dstID); err != nil {
 			return nil, fmt.Errorf("op %d keeper identity: %w", row.ID, err)
 		}
-		out = append(out, fsjournal.ImportedSource{Src: filepath.Clean(row.Src), Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: true})
+		files, err := leftOf(row.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, fsjournal.ImportedSource{Src: filepath.Clean(row.Src), Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: true, Left: slices.Clone(files)})
 	}
 	return out, nil
 }
@@ -1146,6 +1207,10 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		// a root may. Make the entry naming its target durable.
 		if dir, err := filepath.EvalSymlinks(dir); err != nil {
 			return err
+		} else if info, err := os.Stat(dir); err != nil {
+			return err
+		} else if !info.IsDir() {
+			return &fs.PathError{Op: "open", Path: dir, Err: syscall.ENOTDIR}
 		} else if dir == "/" {
 			return nil
 		} else {
@@ -1480,7 +1545,7 @@ func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
 
 // RescanMovie reconciles a movie's directory on disk with SQLite movie_files,
 // discovering new video files, lazily probing missing MediaInfo, and removing vanished DB entries.
-func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanResult, error) {
+func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanResult, retErr error) {
 	if imp.store == nil || imp.prober == nil {
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
 	}
@@ -1523,6 +1588,13 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if err != nil {
 		return nil, settleFailed(settled, err)
 	}
+	// Settling closed what it refused, so no later rescan reports it: a
+	// rescan that fails from here on reports it with its failure.
+	defer func() {
+		if retErr != nil {
+			retErr = settleFailed(settled, retErr)
+		}
+	}()
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movieID)); err != nil {
 		return nil, err
 	}

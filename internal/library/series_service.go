@@ -369,7 +369,7 @@ func (s *SeriesService) Add(ctx context.Context, req AddSeriesRequest) (*domain.
 			return fmt.Errorf("create series: %w", cerr)
 		}
 		createdID = created.ID
-		if err := refuseOpsUnder(ctx, q, seriesPath); err != nil {
+		if err := refuseOpsUnder(ctx, q, seriesPath, fsjournal.Media{}); err != nil {
 			return err
 		}
 
@@ -594,6 +594,11 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 				return ErrSeriesNotFound
 			}
 			return fmt.Errorf("update series %d: %w", series.ID, err)
+		}
+		if filepath.Clean(path) != filepath.Clean(existingRow.Path) {
+			if err := refuseOpsUnder(ctx, q, path, fsjournal.Series(series.ID)); err != nil {
+				return err
+			}
 		}
 
 		if err := q.ClearSeriesTags(ctx, series.ID); err != nil {

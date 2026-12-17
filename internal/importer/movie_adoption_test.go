@@ -202,3 +202,27 @@ func TestADownloadThatIsTheCataloguedFileIsNotProven(t *testing.T) {
 		}
 	}
 }
+
+// A move that adopts a staged link removes the download's video and leaves
+// its other files recorded, so those files, unchanged, do not keep the
+// download; one changed since does.
+func TestAMoveThatAdoptedAStagedLinkProvesADownloadLeftAsRecorded(t *testing.T) {
+	env := setupTestEnv(t)
+	release, video, dest := stagedLink(t, env, "movie.nfo")
+	imp := newTestImporter(env)
+	res, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, importer.TransferModeMove))
+	if err != nil || !res.Transfer.AlreadyPresent || res.DestinationPath != dest {
+		t.Fatalf("import = %+v, %v; want the staged link adopted", res, err)
+	}
+	if _, err := os.Lstat(video); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("download video after the move: %v; want it removed", err)
+	}
+	if err := proveMovieDownload(t, env, imp, release); err != nil {
+		t.Fatalf("removal proof = %v; want the recorded NFO not to keep the download", err)
+	}
+
+	writeOld(t, filepath.Join(release, "movie.nfo"), "edited", env.now.Add(-time.Minute))
+	if err := proveMovieDownload(t, env, imp, release); !errors.Is(err, importer.ErrDownloadNotProven) {
+		t.Fatalf("removal proof = %v; want the changed NFO to keep the download", err)
+	}
+}

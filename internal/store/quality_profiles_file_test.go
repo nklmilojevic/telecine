@@ -82,3 +82,46 @@ func TestHasQualityProfileInFileScopesUnscopedProfilesAsTheirMigrationWill(t *te
 	}
 	_ = db.Close()
 }
+
+// A database left with its last writes in an uncheckpointed WAL and no
+// -shm, as a crash leaves it, has those profiles read without the check
+// creating a -shm or changing the WAL.
+func TestHasQualityProfileInFileReadsAnOfflineWALWithoutCreatingSidecars(t *testing.T) {
+	s, livePath := openTestStore(t)
+	if _, err := s.WriteQueries().CreateQualityProfileWithMediaType(context.Background(), sqlc.CreateQualityProfileWithMediaTypeParams{
+		Name: "HD", MediaType: string(domain.MediaTypeSeries), Cutoff: 1, ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "telecine.db")
+	for _, suffix := range []string{"", "-wal"} {
+		b, err := os.ReadFile(livePath + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dbPath+suffix, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wal, err := os.ReadFile(dbPath + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wal) == 0 {
+		t.Fatal("the copied WAL is empty; want the profile uncheckpointed")
+	}
+
+	if movie, series := hasProfiles(t, dbPath); movie || !series {
+		t.Fatalf("a series profile in the WAL: movie=%v series=%v; want series only", movie, series)
+	}
+	if _, err := os.Stat(dbPath + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("-shm after the check: %v; want it not created", err)
+	}
+	after, err := os.ReadFile(dbPath + "-wal")
+	if err != nil {
+		t.Fatalf("WAL after the check: %v", err)
+	}
+	if string(after) != string(wal) {
+		t.Fatal("the check changed the WAL")
+	}
+}

@@ -95,6 +95,16 @@ SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied'
   AND NOT (kind = 'retire' AND src = dst);
 
+-- name: CountUndoableOpsCoveringPath :one
+-- Ops of groups that have not committed which published a file at path or
+-- moved a folder holding it: if the group rolls back, undo removes or
+-- renames that file away from path.
+SELECT COUNT(*) FROM file_ops
+WHERE status = 'intent' AND kind IN ('place', 'rename', 'move_dir') AND (
+  dst = sqlc.arg(path)
+  OR (kind = 'move_dir' AND substr(sqlc.arg(path), 1, length(dst) + 1) = dst || '/')
+);
+
 -- name: ListKeptByLegacyRecovery :many
 -- Every path recovery kept in a group where it kept a folder naming a
 -- catalog folder of the media type as its keeper, and that keeper for the

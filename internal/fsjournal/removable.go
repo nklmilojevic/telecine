@@ -171,6 +171,17 @@ func idMapped(idMap string, id, overflow uint32) bool {
 	return inRange && id != overflow
 }
 
+// mapsID is idMapped for an overflow ID that may not be known. An unknown
+// overflow may be any ID the map covers, so then only a map of every ID
+// proves id mapped.
+func mapsID(idMap string, id, overflow uint32, overflowKnown bool) bool {
+	if !overflowKnown {
+		// With id as the overflow, only the map of every ID maps it.
+		return idMapped(idMap, id, id)
+	}
+	return idMapped(idMap, id, overflow)
+}
+
 // writable reports whether the service may add and remove entries in the
 // directory at path.
 func writable(path string) bool {

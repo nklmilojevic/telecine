@@ -83,7 +83,12 @@ func (s *Service) movieFileRoots(ctx context.Context, movie sqlc.Movie, path str
 	if strings.TrimSpace(movie.RootFolderPath) != "" {
 		roots = append(roots, movie.RootFolderPath)
 	}
-	if _, _, err := importer.EnsureContainedInAny(roots, importer.AbsUncleaned(path)); errors.Is(err, importer.ErrPathOutsideAllowedRoot) && filepath.IsAbs(movie.Path) {
+	target := importer.AbsUncleaned(path)
+	if _, _, err := importer.EnsureContainedInAny(roots, target); err == nil || errors.Is(err, importer.ErrPathTraversal) || !filepath.IsAbs(movie.Path) {
+		return roots, nil
+	}
+	// A missing root's error must not hide the movie's own folder.
+	if _, err := importer.EnsureContained(movie.Path, target); err == nil {
 		roots = append(roots, movie.Path)
 	}
 	return roots, nil

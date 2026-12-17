@@ -76,3 +76,20 @@ func TestTheStickyOverrideNeedsTheEntrysIDsMapped(t *testing.T) {
 		}
 	}
 }
+
+// An overflow ID that could not be read may be any ID the namespace map
+// covers, so only a map of every ID proves an ID mapped.
+func TestAnUnknownOverflowIDMapsOnlyUnderTheFullMap(t *testing.T) {
+	const custom = 1500 // the namespace's overflow, which could not be read
+	nsMap := "0 100000 65536"
+	if mapsID(nsMap, custom, 0, false) || mapsID(nsMap, 1000, 0, false) {
+		t.Error("an ID under a partial map counted as mapped with the overflow ID unknown")
+	}
+	if !mapsID(nsMap, 1000, custom, true) || mapsID(nsMap, custom, custom, true) {
+		t.Error("a known overflow ID: want 1000 mapped and the overflow ID unmapped")
+	}
+	full := "0 0 4294967295"
+	if !mapsID(full, custom, 0, false) || !mapsID(full, 0, 0, false) {
+		t.Error("the initial namespace maps every ID, overflow known or not")
+	}
+}

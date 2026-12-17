@@ -419,3 +419,62 @@ func TestDeleteMovieFileReportsAFileTheJournalKeptAfterTheCommit(t *testing.T) {
 		t.Fatalf("open ops = %d, %v; want none", len(open), err)
 	}
 }
+
+// A folder delete that keeps one file the journal refused and leaves
+// another for recovery reports both, not only the kept file.
+func TestDeleteMovieReportsAKeptFileAndARemovalThatWaitsForRecovery(t *testing.T) {
+	var video, subtitle string
+	e := newMoveEnv(t, func(string) fsjournal.FS {
+		return hookfs.New(func(op, from, _ string) error {
+			switch {
+			case op == "rename" && from == video:
+				// The file changes after the commit, so the journal refuses it.
+				return os.WriteFile(video, []byte("changed video"), 0o640)
+			case op == "rename" && from == subtitle:
+				return errors.New("injected I/O error")
+			}
+			return nil
+		})
+	})
+	video = e.cataloguedFile()
+	subtitle = filepath.Join(e.src, "Arrival (2016).srt")
+	if err := os.WriteFile(subtitle, []byte("subtitle"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true})
+	if !errors.Is(err, library.ErrDeleteUnfinished) || !strings.Contains(err.Error(), "kept") || !strings.Contains(err.Error(), "waits for recovery") {
+		t.Fatalf("DeleteMovie = %v, want an unfinished delete that kept a file and waits for recovery", err)
+	}
+	assertContent(t, video, "changed video")
+	assertContent(t, subtitle, "subtitle")
+	open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx)
+	if err != nil || len(open) == 0 {
+		t.Fatalf("open ops = %d, %v; want the subtitle's removal still open", len(open), err)
+	}
+}
+
+// A stored root folder that no longer exists does not hide the movie's own
+// folder, which holds the file.
+func TestDeleteMovieFileDeletesAFileInTheMoviesFolderOnceItsStoredRootIsGone(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	outside := filepath.Join(filepath.Dir(e.rootA), "elsewhere", "Arrival (2016)")
+	if err := os.MkdirAll(outside, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(outside, "Arrival (2016).mkv")
+	if err := os.WriteFile(video, []byte("video"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(filepath.Dir(e.rootA), "unmounted")
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `UPDATE movies SET path = ?, root_folder_path = ? WHERE id = ?`, outside, gone, e.movieID); err != nil {
+		t.Fatal(err)
+	}
+	e.setFilePath(video)
+
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatal(err)
+	}
+	e.assertForgotten()
+	assertGone(t, video)
+}

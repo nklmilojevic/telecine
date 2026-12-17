@@ -47,3 +47,60 @@ func TestAnUnreadableHoldShapedFolderDoesNotBlockTheImportButKeepsTheDownload(t 
 		t.Fatalf("removal proof = %v; want the unseen folder to keep the download, not a read failure", err)
 	}
 }
+
+// A dangling symlink in a hold-shaped folder is recorded as itself, never
+// followed: it does not stop the import beside it, and keeps the download.
+func TestADanglingLinkInAHoldShapedFolderDoesNotBlockTheImportButKeepsTheDownload(t *testing.T) {
+	requireFFmpeg(t)
+	env := setupTestEnv(t)
+	imp := newTestImporter(env, func(cfg *importer.Config) { cfg.HardlinkEnabled = false })
+	release := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+	generateTestVideo(t, filepath.Join(release, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv"), 3, env.now.Add(-2*time.Minute))
+	hold := filepath.Join(release, ".telecine-source-0123456789abcdef")
+	if err := os.Mkdir(hold, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(env.downloadDir, "gone.mkv"), filepath.Join(hold, "gone.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+		DownloadID: "dl-hold", Title: filepath.Base(release), SourcePath: release,
+		MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if err != nil || res.DestinationPath == "" {
+		t.Fatalf("import = %+v, %v; want the video imported past the dangling link", res, err)
+	}
+	if err := proveMovieDownload(t, env, imp, release); err == nil {
+		t.Fatal("removal proof passed; want the dangling link to keep the download")
+	}
+}
+
+// A symlink in a folder download that names a file outside that folder,
+// as in a sibling download, is not one of this download's files: a move
+// takes nothing through it.
+func TestALinkToASiblingDownloadIsNotTakenByAMove(t *testing.T) {
+	requireFFmpeg(t)
+	env := setupTestEnv(t)
+	imp := newTestImporter(env, func(cfg *importer.Config) { cfg.HardlinkEnabled = false })
+	sibling := filepath.Join(env.downloadDir, "Other.Release", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, sibling, 3, env.now.Add(-2*time.Minute))
+	release := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+	if err := os.MkdirAll(release, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.mkv", "b.mkv"} {
+		if err := os.Symlink(sibling, filepath.Join(release, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+		DownloadID: "dl-alias", Title: filepath.Base(release), SourcePath: release,
+		MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeMove,
+	})
+	if err == nil {
+		t.Fatal("a move imported a video from a sibling download through links")
+	}
+	if _, err := os.Stat(sibling); err != nil {
+		t.Fatalf("sibling download's video: %v", err)
+	}
+}

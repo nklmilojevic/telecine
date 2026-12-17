@@ -369,6 +369,13 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			// The replacement stopped before it moved the old subtitle
 			// aside: the old one stays, and a staged copy of the new one
 			// goes only where the download proves a copy of its bytes.
+			backup, why := p.rolledBackBackup(ctx, a)
+			if why != "" {
+				return nil, nil, why
+			}
+			if backup != nil {
+				ops = append(ops, *backup)
+			}
 			stage, why := p.rolledBackStage(ctx, a, actions)
 			if why != "" {
 				return nil, nil, why
@@ -480,6 +487,15 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 					return nil, nil, why
 				}
 				if legacy == nil {
+					// Nothing of the old file is left to retire; a stage
+					// the replacement left is still checked.
+					stage, ok, why := leftoverStage(ctx, a)
+					if why != "" {
+						return nil, nil, why
+					}
+					if ok {
+						ops = append(ops, stage)
+					}
 					continue
 				}
 				op.Hold, op.RecycleTo, op.RecycleID = legacy.hold, legacy.copy, legacy.copyID
@@ -507,7 +523,7 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			// a bin it cannot write to, as on a read-only mount, would leave
 			// an open group serving cannot start past.
 			// Nor can it flush a directory it may write to but not read.
-			if dir := nearestExistingDir(filepath.Dir(target)); unix.Access(dir, unix.W_OK|unix.X_OK) != nil {
+			if dir := nearestExistingDir(filepath.Dir(target)); !writableDir(dir) {
 				return nil, nil, fmt.Sprintf("recycle target for %q: %q cannot be written to", a.Path, dir)
 			} else if err := syncableDir(dir); err != nil {
 				return nil, nil, fmt.Sprintf("recycle target for %q: %q cannot be flushed: %v", a.Path, dir, err)
@@ -515,17 +531,24 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			op.RecycleTo = target
 		}
 		ops = append(ops, op)
-		if a.Kind == pendingCleanupKindReplaced && a.SidecarStagePath != "" {
-			stage, ok, why := stagedPromotionCopy(ctx, a)
-			if why != "" {
-				return nil, nil, why
-			}
-			if ok {
-				ops = append(ops, stage)
-			}
+		stage, ok, why := leftoverStage(ctx, a)
+		if why != "" {
+			return nil, nil, why
+		}
+		if ok {
+			ops = append(ops, stage)
 		}
 	}
 	return ops, roots, ""
+}
+
+// leftoverStage is the retirement of the stage a completed subtitle
+// replacement a left, by stagedPromotionCopy, when a is one.
+func leftoverStage(ctx context.Context, a pendingCleanupAction) (fsjournal.LegacyOp, bool, string) {
+	if a.Kind != pendingCleanupKindReplaced || a.SidecarStagePath == "" {
+		return fsjournal.LegacyOp{}, false, ""
+	}
+	return stagedPromotionCopy(ctx, a)
 }
 
 // publishVerifiedStages finishes the subtitle replacements of a series list
@@ -577,6 +600,9 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 			p.boundVideoChanged(ctx, media, *lib, a.BoundVideo, proofs) != nil {
 			continue
 		}
+		if err := publishableDirs(stage, dest); err != nil {
+			return settled, fmt.Sprintf("publish the verified new subtitle %q at %q: %v", stage, dest, err), nil
+		}
 		if err := publishStage(ctx, j, lock, stage, dest); err != nil {
 			return settled, fmt.Sprintf("publish the verified new subtitle %q at %q: %v", stage, dest, err), nil
 		}
@@ -598,6 +624,31 @@ func (p legacyPlan) replacementRolledBack(ctx context.Context, media fsjournal.M
 		return false
 	}
 	return a.Identity.verifies(ctx, dest) && p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) == nil
+}
+
+// rolledBackBackup is the removal of the backup name a rolled-back
+// replacement a linked to the old subtitle before it stopped, short of
+// unlinking the original, or nil when there is no backup. The old
+// subtitle stays at its path, the keeper, so removing the other name of
+// it loses nothing. Anything else at the backup name keeps the list.
+func (p legacyPlan) rolledBackBackup(ctx context.Context, a pendingCleanupAction) (*fsjournal.LegacyOp, string) {
+	backup, dest := filepath.Clean(a.Path), filepath.Clean(a.KeepPath)
+	info, err := os.Lstat(backup)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ""
+	} else if err != nil {
+		return nil, fmt.Sprintf("inspect subtitle backup %q: %v", backup, err)
+	}
+	unknown := fmt.Sprintf("the replacement of %q stopped before it began; %q is not another name of the old subtitle there; move it away if it is not needed", a.KeepPath, backup)
+	destInfo, err := os.Lstat(dest)
+	if err != nil || backup == dest || !info.Mode().IsRegular() || !os.SameFile(info, destInfo) || rootOf(p.roots, backup) == "" {
+		return nil, unknown
+	}
+	id, err := captureFileIdentity(ctx, dest)
+	if err != nil || id.ContentHash != a.Identity.ContentHash {
+		return nil, unknown
+	}
+	return &fsjournal.LegacyOp{Kind: fsjournal.KindRetire, Src: backup, Dst: dest, SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(id)}, ""
 }
 
 // rolledBackStage is the retirement of the stage a rolled-back replacement
@@ -628,8 +679,12 @@ func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction,
 			continue
 		}
 		if kid, err := captureFileIdentity(ctx, keeper); err == nil && kid.ContentHash == id.ContentHash {
-			// Replay flushes the keeper's directory before it removes the
-			// stage; one it cannot flush would hold the group open.
+			// Replay parks the stage beside it and flushes that directory,
+			// then flushes the keeper's; a directory it cannot write to or
+			// flush would hold the group open.
+			if err := replayableDir(filepath.Dir(stage)); err != nil {
+				return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is kept because its directory cannot be changed: %v", a.KeepPath, stage, err)
+			}
 			if err := syncableKeeperDir(keeper); err != nil {
 				return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is kept because the directory of the download copy %q cannot be flushed: %v", a.KeepPath, stage, keeper, err)
 			}
@@ -659,7 +714,21 @@ func (p legacyPlan) restoreRolledBackBackup(ctx context.Context, j *fsjournal.Jo
 		// known to have stopped where this restores it from.
 		return false, nil //nolint:nilerr // an unverified video means no restore, not a failure
 	}
+	if err := publishableDirs(backup, dest); err != nil {
+		return false, err
+	}
 	return true, publishStage(ctx, j, lock, backup, dest)
+}
+
+// publishableDirs reports why replay could not rename from to to: it
+// changes and flushes both directories.
+func publishableDirs(from, to string) error {
+	for _, dir := range []string{filepath.Dir(from), filepath.Dir(to)} {
+		if err := replayableDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func publishStage(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, stage, dest string) (err error) {
@@ -837,7 +906,7 @@ func (e legacyPendingSidecar) settle() (fsjournal.Problem, bool) {
 	_, destErr := os.Lstat(e.DestPath)
 	if _, err := os.Lstat(backup); err == nil && errors.Is(destErr, fs.ErrNotExist) {
 		return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
-			"an interrupted subtitle replacement left the previous subtitle at %q; renaming it to %q restores it, but the download stays in its client until %q is installed there or removed from the download",
+			"an interrupted subtitle replacement left the previous subtitle at %q; renaming it to %q restores it, but the download stays in its client until the backup is resolved and %q is installed there or no longer in the download",
 			backup, e.DestPath, e.SourcePath)}, true
 	}
 	if sourceGone {
@@ -1057,6 +1126,11 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 	}
 	copies, why := p.legacyRecycleCopies(logical, bin)
 	if why != "" {
+		if len(held) == 0 {
+			// No original is parked, so there is nothing to prove: an
+			// empty hold the copies could have owned is left alone.
+			return nil, ""
+		}
 		return nil, why
 	}
 	for _, copied := range copies {
@@ -1300,6 +1374,21 @@ func containedNative(bin, target string) (string, error) {
 		return "", fmt.Errorf("%w: %q resolved to %q which is outside %q", ErrPathOutsideAllowedRoot, target, resolved, realBin)
 	}
 	return resolved, nil
+}
+
+// writableDir reports whether the service may add and remove entries in
+// dir, with the effective credentials replay runs with.
+func writableDir(dir string) bool {
+	return unix.Faccessat(unix.AT_FDCWD, dir, unix.W_OK|unix.X_OK, unix.AT_EACCESS) == nil
+}
+
+// replayableDir reports why replay could not rename an entry out of dir
+// and flush it.
+func replayableDir(dir string) error {
+	if !writableDir(dir) {
+		return fmt.Errorf("%q cannot be written to", dir)
+	}
+	return syncableDir(dir)
 }
 
 // syncableKeeperDir checks that the directory holding keeper, resolved,

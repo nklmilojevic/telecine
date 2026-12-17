@@ -30,9 +30,8 @@ func TestUnremovableChecksTheMountOfAResolvedSymlinkParent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(real, "movie.mkv"), []byte("video"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	// The symlink is on its own mount; everything below its target is on
-	// the target's. An entry named through the symlink is on the
-	// symlink's mount, so the walk must pass resolved paths.
+	// The fake checker accepts only the resolved spelling, so this test
+	// verifies which paths Unremovable passes to the mount checker.
 	var checked []string
 	onTargetMount := func(root string, info fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
 		rootOnTarget := root == real && info.Mode()&fs.ModeSymlink == 0

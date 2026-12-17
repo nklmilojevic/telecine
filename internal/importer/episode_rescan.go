@@ -29,7 +29,7 @@ import (
 // RescanSeries reconciles a series directory on disk with SQLite episode_files and episodes,
 // removing vanished episode_files (and clearing episodes.episode_file_id), lazily probing missing
 // MediaInfo on existing files, and indexing newly discovered episode files on disk.
-func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*RescanSeriesResult, error) {
+func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (_ *RescanSeriesResult, retErr error) {
 	if imp.store == nil {
 		return nil, fmt.Errorf("%w: store is required", ErrInvalidConfiguration)
 	}
@@ -81,6 +81,13 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	if err != nil {
 		return nil, settleFailed(settled, err)
 	}
+	// Settling closed what it refused, so no later rescan reports it: a
+	// rescan that fails from here on reports it with its failure.
+	defer func() {
+		if retErr != nil {
+			retErr = settleFailed(settled, retErr)
+		}
+	}()
 
 	diskFiles := make(map[string]os.FileInfo)
 	if _, statErr := os.Stat(seriesDir); statErr == nil {
@@ -680,8 +687,9 @@ func missingFileBackups(rows []sqlc.EpisodeFile, seriesDir string, reported []fs
 			if !ok || !e.Type().IsRegular() || IsVideoFile(untaggedBackupName(name)) {
 				continue
 			}
+			// dir is resolved already, as EnsureContained returned it.
 			backup := filepath.Join(dir, e.Name())
-			if seen[resolvedBackupKey(backup)] {
+			if seen[backup] {
 				continue
 			}
 			if prefix, shortened := shortenedBackupPrefix(e.Name()); shortened {
@@ -745,8 +753,24 @@ func shortenedBackupPrefix(name string) (string, bool) {
 // video named stem, case-folded: prefix is cut inside stem, or it is longer
 // and names one of stem's sidecars, with a dot after the stem.
 func sharesStem(stem, prefix string) bool {
-	s, p := strings.ToLower(stem), strings.ToLower(prefix)
-	return p != "" && (strings.HasPrefix(s, p) || ownsSidecar(s, p))
+	return prefix != "" && (hasCaseFoldPrefix(stem, prefix) || ownsSidecar(stem, prefix))
+}
+
+// hasCaseFoldPrefix reports whether s starts with prefix under the simple
+// case folding sidecar association uses.
+func hasCaseFoldPrefix(s, prefix string) bool {
+	si := 0
+	for _, pr := range prefix {
+		if si >= len(s) {
+			return false
+		}
+		sr, size := utf8.DecodeRuneInString(s[si:])
+		if !equalFoldRune(sr, pr) {
+			return false
+		}
+		si += size
+	}
+	return true
 }
 
 // untaggedBackupName drops the catalog row tag a released version put after

@@ -483,15 +483,15 @@ func (s *Service) GetMovieSubtitles(ctx context.Context, movieID int64) (MediaSu
 		return MediaSubtitles{}, err
 	}
 	defer lock.Unlock()
-	if err := s.settleBeforeScan(ctx, lock); err != nil {
-		return MediaSubtitles{}, err
-	}
 	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MediaSubtitles{}, ErrNotFound
 	}
 	if err != nil {
 		return MediaSubtitles{}, fmt.Errorf("load movie %d: %w", movieID, err)
+	}
+	if err := s.settleBeforeScan(ctx, lock); err != nil {
+		return MediaSubtitles{}, err
 	}
 	cfg, err := s.GetSettings(ctx)
 	if err != nil {
@@ -540,13 +540,13 @@ func (s *Service) GetEpisodeSubtitles(ctx context.Context, episodeID int64) (Med
 		return MediaSubtitles{}, err
 	}
 	defer lock.Unlock()
-	if err := s.settleBeforeScan(ctx, lock); err != nil {
-		return MediaSubtitles{}, err
-	}
 	if ep, err = s.store.ReadQueries().GetEpisode(ctx, episodeID); errors.Is(err, sql.ErrNoRows) {
 		return MediaSubtitles{}, ErrNotFound
 	} else if err != nil {
 		return MediaSubtitles{}, fmt.Errorf("load episode %d: %w", episodeID, err)
+	}
+	if err := s.settleBeforeScan(ctx, lock); err != nil {
+		return MediaSubtitles{}, err
 	}
 	series, err := s.store.ReadQueries().GetSeries(ctx, ep.SeriesID)
 	if err != nil {

@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
-import { checkWithDoctor, findOrganizedMediaFiles } from './qa-journey-lib.mjs';
+import { checkWithDoctor, findOrganizedMediaFiles, waitForLibraryWritesToSettle } from './qa-journey-lib.mjs';
 
 const QA_CONTROL_URL = (process.env.QA_CONTROL_URL || 'http://127.0.0.1:19090').replace(/\/+$/, '');
 const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || '/tmp/telecine-qa-screenshots';
@@ -76,11 +76,12 @@ function slugify(str) {
 // ---------------------------------------------------------------------------
 
 function createQaClient(baseUrl) {
-	async function request(method, pathname, body) {
+	async function request(method, pathname, body, signal) {
 		const url = `${baseUrl}${pathname}`;
 		const opts = {
 			method,
-			headers: {}
+			headers: {},
+			signal
 		};
 		if (body !== undefined) {
 			opts.headers['Content-Type'] = 'application/json';
@@ -100,8 +101,8 @@ function createQaClient(baseUrl) {
 	}
 
 	return {
-		async getState() {
-			const st = await request('GET', '/_qa/state');
+		async getState({ signal } = {}) {
+			const st = await request('GET', '/_qa/state', undefined, signal);
 			if (!st || !st.telecineUrl) {
 				throw new Error(`Invalid /_qa/state payload: ${JSON.stringify(st)}`);
 			}
@@ -439,42 +440,6 @@ async function dismissOpenDialogs(page) {
 	}
 }
 
-// waitForLibraryWritesToSettle waits until no Radarr or Sonarr command is
-// queued or running, so doctor does not read an import's temp file or hold
-// as a leftover. A journey that failed may have left its commands running.
-// Returns null once settled, otherwise why not.
-async function waitForLibraryWritesToSettle(page, timeoutMs = 120000) {
-	const deadline = Date.now() + timeoutMs;
-	let busy = [];
-	while (Date.now() < deadline) {
-		const remaining = deadline - Date.now();
-		// Both requests and their bodies share the deadline; the evaluation
-		// is bounded too, so a stalled page cannot hold the runner.
-		const listing = page.evaluate(async (ms) => {
-			const signal = AbortSignal.timeout(ms);
-			const out = [];
-			for (const url of ['/api/v3/command', '/sonarr/api/v3/command']) {
-				const res = await fetch(url, { credentials: 'same-origin', signal });
-				if (!res.ok) return [`${url}: HTTP ${res.status}`];
-				for (const c of await res.json()) {
-					if (c.status === 'queued' || c.status === 'started') out.push(`${c.name} (${c.status})`);
-				}
-			}
-			return out;
-		}, remaining);
-		let timer;
-		const timeout = new Promise((_, reject) => {
-			timer = setTimeout(() => reject(new Error(`no answer within ${Math.ceil(remaining / 1000)}s`)), remaining + 1000);
-		});
-		busy = await Promise.race([listing, timeout])
-			.catch((err) => [`listing commands: ${err?.message || err}`])
-			.finally(() => clearTimeout(timer));
-		if (busy.length === 0) return null;
-		await sleep(500);
-	}
-	return `library writes did not settle within ${timeoutMs / 1000}s: ${busy.join(', ')}`;
-}
-
 // Runs `telecine doctor` against the sandbox's data dir and download root.
 // Returns null when clean (or when not configured), otherwise the report.
 function runDoctor(state) {
@@ -647,8 +612,8 @@ async function journey2BackupMigration(ctx) {
 
 	const migrations = [
 		// missingPaths: the file rows the sandbox backups list without creating the files.
-		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingPaths: state.backups.missingFiles?.radarr ?? [] },
-		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingPaths: state.backups.missingFiles?.sonarr ?? [] },
+		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingPaths: state.backups.missingFiles?.radarr ?? [], fileRow: 'Movie files' },
+		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingPaths: state.backups.missingFiles?.sonarr ?? [], fileRow: 'Episode files' },
 		{
 			key: 'prowlarr',
 			tabLabel: 'Prowlarr',
@@ -719,6 +684,23 @@ async function journey2BackupMigration(ctx) {
 			skippedMissing === listedMissing,
 			`${mig.tabLabel} skipped ${skippedMissing} missing files, but the preview listed ${listedMissing}`
 		);
+		if (mig.fileRow) {
+			// Every file row the sandbox backups list is missing on disk, so
+			// the import skips them all and creates or updates none.
+			const cells = (
+				await page
+					.locator('main table tbody tr')
+					.filter({ has: page.getByRole('cell', { name: mig.fileRow, exact: true }) })
+					.locator('td')
+					.allTextContents()
+			).map((c) => c.trim());
+			assert(cells.length === 6, `${mig.tabLabel} completion report has no single ${mig.fileRow} row: ${JSON.stringify(cells)}`);
+			const [, created, updated, , skipped] = cells.map(Number);
+			assert(
+				created === 0 && updated === 0 && skipped === mig.missingPaths.length,
+				`${mig.tabLabel} completion report ${mig.fileRow}: created ${cells[1]}, updated ${cells[2]}, skipped ${cells[4]}; want 0, 0, ${mig.missingPaths.length}`
+			);
+		}
 		importedSummaries.push(`${mig.tabLabel}(${rowCount} entity rows, ${skippedMissing} missing files skipped)`);
 		await checkRouteHealth(page, `/migration (${mig.key} complete)`);
 	}
@@ -2128,7 +2110,7 @@ async function main() {
 
 			// Doctor reads the disk as it is; it runs once queued commands
 			// have finished, failed journeys included.
-			const unsettled = QA_TELECINE_BIN && QA_DATA_DIR ? await waitForLibraryWritesToSettle(page) : null;
+			const unsettled = QA_TELECINE_BIN && QA_DATA_DIR ? await waitForLibraryWritesToSettle((opts) => qa.getState(opts)) : null;
 			if (unsettled) {
 				const r = results[results.length - 1];
 				r.detail = `doctor not run: ${unsettled}` + (r.status === 'PASS' ? '' : `\n${r.detail}`);

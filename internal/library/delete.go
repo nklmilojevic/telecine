@@ -120,11 +120,15 @@ func (d deletion) run(ctx context.Context) error {
 	var catalogErr catalogError
 	switch {
 	case committed && err != nil:
-		if pendingCleanup(err) {
+		pending, kept := pendingCleanup(err), errors.Is(err, errKept)
+		if pending {
 			slog.WarnContext(ctx, "deleted from the catalog; removing its files from disk waits for recovery",
 				slog.String("path", target), slog.Any("error", err))
 		}
-		if errors.Is(err, errKept) {
+		switch {
+		case pending && kept:
+			return fmt.Errorf("%w: kept part of %q; removing the rest waits for recovery: %w", ErrDeleteUnfinished, target, err)
+		case kept:
 			return fmt.Errorf("%w: kept %q: %w", ErrDeleteUnfinished, target, err)
 		}
 		return fmt.Errorf("%w: removing %q waits for recovery: %w", ErrDeleteUnfinished, target, err)

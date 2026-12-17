@@ -90,15 +90,47 @@ func renameConflict(from, to string, conflict, linked error) error {
 	return linked
 }
 
-// linksTo reports whether path is a symbolic link that resolves to the file
-// at target.
-func linksTo(path, target string) bool {
+// linksTo reports whether path is a symbolic link whose resolution goes
+// through the directory entry of video, so renaming the video breaks it. A
+// link to another hard link of the same file does not: the entry it ends
+// at is compared, not the file. On a filesystem that ignores case, a link
+// naming the video in another case reaches the video's entry when no entry
+// is spelled as it names.
+func linksTo(path, video string) bool {
 	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		return false
 	}
-	a, aerr := os.Stat(path)
-	b, berr := os.Stat(target)
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	dir := filepath.Dir(video)
+	if !sameDir(filepath.Dir(resolved), dir) {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	name, self := filepath.Base(resolved), selfEntry(dir, entries, video)
+	for _, e := range entries {
+		if e.Name() == name {
+			return name == self
+		}
+	}
+	if !strings.EqualFold(name, self) {
+		return false
+	}
+	a, aerr := os.Stat(resolved)
+	b, berr := os.Stat(video)
 	return aerr == nil && berr == nil && os.SameFile(a, b)
+}
+
+// sameDir reports whether a and b name the same directory.
+func sameDir(a, b string) bool {
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	return aerr == nil && berr == nil && ai.IsDir() && os.SameFile(ai, bi)
 }
 
 // selfEntry is the name video has among entries of its directory: its own

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -1172,9 +1173,17 @@ func (g *Group) recycleTarget(o *op) (string, error) {
 
 // recycleKey is the key under which a recycle target is reserved: names
 // that differ only in case, in any script, are one entry in a bin on a
-// case-insensitive filesystem.
+// case-insensitive filesystem. Each rune becomes the least of its
+// Unicode simple case folding orbit, so letters that fold together but
+// lower apart, as capital and final sigma do, share a key.
 func recycleKey(path string) string {
-	return strings.ToLower(path)
+	return strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+		return least
+	}, path)
 }
 
 // openRecycleTargets returns the keys of the recycle targets of every open
