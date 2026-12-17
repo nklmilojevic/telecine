@@ -369,6 +369,13 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			// The replacement stopped before it moved the old subtitle
 			// aside: the old one stays, and a staged copy of the new one
 			// goes only where the download proves a copy of its bytes.
+			backup, why := p.rolledBackBackup(ctx, a)
+			if why != "" {
+				return nil, nil, why
+			}
+			if backup != nil {
+				ops = append(ops, *backup)
+			}
 			stage, why := p.rolledBackStage(ctx, a, actions)
 			if why != "" {
 				return nil, nil, why
@@ -598,6 +605,31 @@ func (p legacyPlan) replacementRolledBack(ctx context.Context, media fsjournal.M
 		return false
 	}
 	return a.Identity.verifies(ctx, dest) && p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) == nil
+}
+
+// rolledBackBackup is the removal of the backup name a rolled-back
+// replacement a linked to the old subtitle before it stopped, short of
+// unlinking the original, or nil when there is no backup. The old
+// subtitle stays at its path, the keeper, so removing the other name of
+// it loses nothing. Anything else at the backup name keeps the list.
+func (p legacyPlan) rolledBackBackup(ctx context.Context, a pendingCleanupAction) (*fsjournal.LegacyOp, string) {
+	backup, dest := filepath.Clean(a.Path), filepath.Clean(a.KeepPath)
+	info, err := os.Lstat(backup)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ""
+	} else if err != nil {
+		return nil, fmt.Sprintf("inspect subtitle backup %q: %v", backup, err)
+	}
+	unknown := fmt.Sprintf("the replacement of %q stopped before it began; %q is not another name of the old subtitle there; move it away if it is not needed", a.KeepPath, backup)
+	destInfo, err := os.Lstat(dest)
+	if err != nil || backup == dest || !info.Mode().IsRegular() || !os.SameFile(info, destInfo) || rootOf(p.roots, backup) == "" {
+		return nil, unknown
+	}
+	id, err := captureFileIdentity(ctx, dest)
+	if err != nil || id.ContentHash != a.Identity.ContentHash {
+		return nil, unknown
+	}
+	return &fsjournal.LegacyOp{Kind: fsjournal.KindRetire, Src: backup, Dst: dest, SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(id)}, ""
 }
 
 // rolledBackStage is the retirement of the stage a rolled-back replacement

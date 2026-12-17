@@ -686,3 +686,37 @@ func TestStartupKeepsALegacyRetirementIntoABinWithAParentStep(t *testing.T) {
 		t.Fatalf("open file ops = %d, %v; want none", n, err)
 	}
 }
+
+// A replacement that linked the old subtitle to its backup name and
+// stopped before unlinking the original leaves the old subtitle under both
+// names: rolling it back drops the backup name, keeping the subtitle.
+func TestStartupRollsBackAReplacementThatOnlyLinkedItsBackup(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, source, key := e.legacyReplacementBeforeBackup()
+	if err := os.Link(dest, backup); err != nil {
+		t.Fatal(err)
+	}
+	e.finished(e.startup(""), key, []string{stage, backup}, dest, source)
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "alt" {
+		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
+	}
+}
+
+// A file at the backup name that is not the old subtitle installed at its
+// path is not known to be the replacement's, so the list is kept.
+func TestStartupKeepsARolledBackReplacementWithAnUnknownBackup(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, _, key := e.legacyReplacementBeforeBackup()
+	if err := os.WriteFile(backup, []byte("alt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := e.startup("")
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	for _, p := range []string{dest, backup, stage} {
+		if !exists(t, p) {
+			t.Fatalf("%q was removed", p)
+		}
+	}
+}
