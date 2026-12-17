@@ -669,8 +669,11 @@ func TestSnapshotsCoverTheJournal(t *testing.T) {
 		"placement": func(l *library, op int64) {
 			l.insert(`UPDATE file_ops SET dst_identity = '{"size":1}' WHERE id = ?`, op)
 		},
-		"leftover": func(l *library, _ int64) {
+		"leftover-first": func(l *library, _ int64) {
 			l.insert(`UPDATE file_op_leftovers SET identity = '{"size":2}' WHERE group_id = 'g1' AND path = '/a'`)
+		},
+		"leftover-last": func(l *library, _ int64) {
+			l.insert(`UPDATE file_op_leftovers SET identity = '{"size":2}' WHERE group_id = 'g1' AND path = '/b'`)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
