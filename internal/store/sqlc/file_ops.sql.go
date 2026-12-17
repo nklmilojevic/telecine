@@ -41,24 +41,6 @@ func (q *Queries) CommitFileOpGroup(ctx context.Context, groupID string) (int64,
 	return result.RowsAffected()
 }
 
-const countCommittedRemovalsOfPath = `-- name: CountCommittedRemovalsOfPath :one
-SELECT COUNT(*) FROM file_ops
-WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied'
-  AND NOT (kind = 'retire' AND src = dst)
-`
-
-// Committed removals and retirements of the file at src that have not run
-// yet: the journal deletes that file once it finishes or replays them. A
-// retirement in place (src = dst) moved the old file aside before its
-// commit and only ever removes it from there: the file at src now is its
-// keeper.
-func (q *Queries) CountCommittedRemovalsOfPath(ctx context.Context, src string) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countCommittedRemovalsOfPath, src)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
 const countOpenFileOpsForJob = `-- name: CountOpenFileOpsForJob :one
 SELECT COUNT(*) FROM file_ops
 WHERE job_id = ? AND status IN ('intent', 'applied')
@@ -96,24 +78,6 @@ WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted'
 // Retirements and removals of the file at src that the journal did not do.
 func (q *Queries) CountRefusedRemovalsOfPath(ctx context.Context, src string) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countRefusedRemovalsOfPath, src)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
-const countUndoableOpsCoveringPath = `-- name: CountUndoableOpsCoveringPath :one
-SELECT COUNT(*) FROM file_ops
-WHERE status = 'intent' AND kind IN ('place', 'rename', 'move_dir') AND (
-  dst = ?1
-  OR (kind = 'move_dir' AND substr(?1, 1, length(dst) + 1) = dst || '/')
-)
-`
-
-// Ops of groups that have not committed which published a file at path or
-// moved a folder holding it: if the group rolls back, undo removes or
-// renames that file away from path.
-func (q *Queries) CountUndoableOpsCoveringPath(ctx context.Context, path string) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countUndoableOpsCoveringPath, path)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -537,6 +501,57 @@ type ListOpenFileOpsForMediaParams struct {
 
 func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileOpsForMediaParams) ([]FileOp, error) {
 	rows, err := q.db.QueryContext(ctx, listOpenFileOpsForMedia, arg.MediaType, arg.MediaID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileOp{}
+	for rows.Next() {
+		var i FileOp
+		if err := rows.Scan(
+			&i.ID,
+			&i.GroupID,
+			&i.Seq,
+			&i.JobID,
+			&i.MediaType,
+			&i.MediaID,
+			&i.Kind,
+			&i.PlaceMode,
+			&i.Src,
+			&i.Dst,
+			&i.HoldPath,
+			&i.RecycleTo,
+			&i.RecycleIdentity,
+			&i.Roots,
+			&i.SrcIdentity,
+			&i.DstIdentity,
+			&i.Status,
+			&i.CreatedAt,
+			&i.FinishedAt,
+			&i.Ancillary,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenFileOpsUnordered = `-- name: ListOpenFileOpsUnordered :many
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops
+WHERE status IN ('intent', 'applied')
+`
+
+// Every open op, read through the open-ops index alone: unlike
+// ListOpenFileOps it is not ordered, which would read the whole journal.
+func (q *Queries) ListOpenFileOpsUnordered(ctx context.Context) ([]FileOp, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenFileOpsUnordered)
 	if err != nil {
 		return nil, err
 	}
