@@ -202,6 +202,13 @@ SELECT DISTINCT rtrim(path, replace(path, '/', '')) AS folder FROM (
 )
 ORDER BY 1;
 
+-- name: ListCatalogMediaFolders :many
+-- The folders the catalog's movies and series name, whatever they hold.
+SELECT path FROM movies WHERE path <> ''
+UNION
+SELECT path FROM series WHERE path <> ''
+ORDER BY 1;
+
 -- name: ListCatalogRootFolderPaths :many
 -- The root folders the catalog's movies and series still name, registered
 -- or not.

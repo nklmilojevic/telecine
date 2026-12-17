@@ -918,6 +918,37 @@ func (q *Queries) ListCatalogFileFolders(ctx context.Context) ([]string, error) 
 	return items, nil
 }
 
+const listCatalogMediaFolders = `-- name: ListCatalogMediaFolders :many
+SELECT path FROM movies WHERE path <> ''
+UNION
+SELECT path FROM series WHERE path <> ''
+ORDER BY 1
+`
+
+// The folders the catalog's movies and series name, whatever they hold.
+func (q *Queries) ListCatalogMediaFolders(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogMediaFolders)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		items = append(items, path)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCatalogRootFolderPaths = `-- name: ListCatalogRootFolderPaths :many
 SELECT root_folder_path FROM movies WHERE root_folder_path <> ''
 UNION

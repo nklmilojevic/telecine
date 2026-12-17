@@ -212,6 +212,45 @@ func TestABlackholeWatchingWhereCataloguedFilesStayedRemovesNothing(t *testing.T
 	}
 }
 
+// A movie's folder is the library whatever it holds: a blackhole watching
+// where a movie's folder is, with no file catalogued there and its root
+// elsewhere, removes nothing.
+func TestABlackholeWatchingAMovieFolderRemovesNothing(t *testing.T) {
+	var old string
+	sc := Scenario{
+		Name: "harness/blackhole-over-movie-folder",
+		Seed: func(ctx context.Context, w *World) error {
+			old = filepath.Join(w.Dir, "old-movies")
+			if err := seedBlackholeWatching(ctx, w, old); err != nil {
+				return err
+			}
+			_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = ?, path = ?`, w.Movies, filepath.Join(old, "Arrival (2016)"))
+			return err
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			return svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)
+		},
+		Verify: func(ctx context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
+			items, err := w.Client.GetItems(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if len(items) != 1 {
+				return []Problem{{"blackhole", fmt.Sprintf("the client lists %v, want Arrival kept", items)}}, nil
+			}
+			return nil, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 0 || len(out.Violations) != 0 || !errors.Is(out.RunErr, download.ErrWatchFolderInLibrary) {
+		t.Fatalf("removals %d, violations %v, run %v; want the item kept and the removal refused", out.ClientRemovals, out.Violations, out.RunErr)
+	}
+}
+
 // A root registered after the queue's check but before the removal is
 // still the library: the check once the client is listed refuses, and the
 // user's request gets that refusal, not a reported deletion. Nothing of the
