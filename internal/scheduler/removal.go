@@ -157,8 +157,9 @@ func sameClientID(kind domain.DownloadClientKind, listed string, job sqlc.Downlo
 // asked: the request is the authority, whatever the job's generation. The
 // item is the one the client lists now under the job's ID and generation;
 // one it no longer lists, or that another job tracks, needs no removal. A
-// removal already authorised (an earlier request whose delete failed, or
-// an import's) is carried out again.
+// removal already authorised is carried out again, as the user's: an
+// earlier request whose delete failed, or one on an import's or a failed
+// download's authority, which the request takes over.
 func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, now time.Time) error {
 	client, cfg, err := s.clientFor(ctx, job.ClientID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -192,7 +193,9 @@ func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, now t
 		_, err = jobs.TransitionDurable(ctx, s.store, job.ID, ev, "", now)
 		return err
 	}
-	if !authorised {
+	if !authorised || job.Removal != string(domain.DownloadJobRemovalUser) {
+		// Recorded before the client is asked: a delete that fails is
+		// retried as the user's, not on the authority it took over.
 		if job, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobUserRemove, gen, now); err != nil {
 			return err
 		}

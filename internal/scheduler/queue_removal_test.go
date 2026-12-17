@@ -224,3 +224,48 @@ func TestRemovingAnUnboundJobLeavesAnotherJobsItem(t *testing.T) {
 		t.Fatalf("jobs %v, want the unbound job gone", got)
 	}
 }
+
+// A user's removal of a download whose failed-download cleanup was already
+// authorised takes the cleanup over before the client is asked: when the
+// delete fails, the next poll retries it as the user's, though
+// failed-download removal is off, and the user can still take it back.
+func TestAUserRemovalTakesOverAnAuthorisedFailedCleanup(t *testing.T) {
+	for _, retry := range []bool{true, false} {
+		t.Run(fmt.Sprintf("retry=%v", retry), func(t *testing.T) {
+			f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+			f.grab(t)
+			ctx := context.Background()
+			f.client.setItems(guardItem(firstAdded, download.ItemStatusFailed))
+			f.client.nextPoll(1<<30, nil, errors.New("client unavailable"))
+			_, _ = f.svc.RefreshMonitoredDownloads(ctx)
+			if _, err := f.st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_failed_downloads = 0`); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.removeFromQueueAndClient(t); err == nil {
+				t.Fatal("the delete failed, want the error")
+			}
+			if got := f.jobStates(t); len(got) != 1 || got[0] != fmt.Sprintf(`removal_authorised gen=%q removal="user"`, firstAdded.Format(time.RFC3339Nano)) {
+				t.Fatalf("jobs %v, want the removal the user's", got)
+			}
+			f.client.nextPoll(1<<30, nil, nil)
+			wantState, wantRemoved := "ignored", 0
+			if retry {
+				if _, err := f.svc.RefreshMonitoredDownloads(ctx); err != nil {
+					t.Fatal(err)
+				}
+				wantState, wantRemoved = "removed", 1
+			} else {
+				queueID := f.queueIDOf(t, guardItem(firstAdded, download.ItemStatusFailed).Title)
+				if err := f.svc.RemoveTrackedDownload(ctx, queueID, false, false, true); err != nil {
+					t.Fatalf("taking the removal back: %v", err)
+				}
+			}
+			if got := f.jobStates(t); len(got) != 1 || got[0][:len(wantState)] != wantState {
+				t.Fatalf("jobs %v, want %s", got, wantState)
+			}
+			if removed := f.client.snapshotRemoved(); len(removed) != wantRemoved {
+				t.Fatalf("removed %v, want %d removal", removed, wantRemoved)
+			}
+		})
+	}
+}
