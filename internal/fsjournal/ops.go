@@ -616,13 +616,6 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 		err = renameNoReplaceOrLink(fsys, o.hold, o.recycle)
 	}
 	if isEXDEV(err) {
-		// A held file the service cannot read can never be copied: it is
-		// kept rather than retried until someone repairs it.
-		if f, oerr := fsys.Open(o.hold); errors.Is(oerr, fs.ErrPermission) {
-			return refuse("held file %q cannot be read to copy it to %q: %v", o.hold, o.recycle, oerr)
-		} else if oerr == nil {
-			_ = f.Close()
-		}
 		// A copy that a crash interrupted left its temp file behind.
 		if err := j.removeRecycleTemp(o); err != nil {
 			return err
@@ -730,19 +723,22 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 	return syncDirs(fsys, filepath.Dir(o.recycle))
 }
 
-// probeRecycle checks, before the commit, that a recycle which will have
-// to copy its file across filesystems can do so: that the service can read
-// the file and that a copy in the bin keeps its owner, group, ACL and
-// extended attributes. A refusal then fails Apply and the group rolls
-// back, rather than stranding the file after its catalog row is gone or
-// its path taken by a replacement. A probe a crash leaves behind has the
-// temp suffix and is swept at startup.
+// probeRecycle checks, before the commit, that the service can move a file
+// into the recycle bin, and that a recycle which will have to copy its file
+// across filesystems can do so: that the service can read the file and
+// that a copy in the bin keeps its owner, group, ACL and extended
+// attributes. A refusal or error then fails Apply and the group rolls back,
+// rather than stranding the file after its catalog row is gone or its path
+// taken by a replacement.
+//
+// The probe is a new empty file made beside the file and moved into the
+// bin the way the recycle will move the file, so neither the file nor its
+// bytes appear in the bin before the commit. A probe is only ever removed
+// while it is empty, so an occupied probe name loses nothing; one a crash
+// leaves beside the file has the temp suffix and is swept at startup.
 func (j *Journal) probeRecycle(o *op) error {
 	fsys := j.fs
-	file := o.src
-	if o.stash {
-		file = o.hold
-	}
+	file := o.recycleSource()
 	root, err := j.rootOf(o.recycle)
 	if err != nil {
 		return err
@@ -762,17 +758,26 @@ func (j *Journal) probeRecycle(o *op) error {
 		}
 		dir = filepath.Dir(dir)
 	}
-	probe := recycleProbePath(dir, o)
-	if err := j.removeRecycleProbes(o); err != nil {
+	if err := j.removeRecycleProbes(o, false); err != nil {
 		return err
 	}
-	err = fsys.Link(file, probe)
-	if err == nil {
-		// One filesystem: the recycle is a rename, which keeps everything.
-		return j.removeRecycleProbes(o)
+	local := recycleProbePath(filepath.Dir(file), o)
+	f, err := fsys.CreateExcl(local, 0o600)
+	if err != nil {
+		return err
 	}
-	if !isEXDEV(err) {
-		return nil
+	if err := f.Close(); err != nil {
+		return errors.Join(err, j.removeRecycleProbes(o, false))
+	}
+	probe := recycleProbePath(dir, o)
+	err = renameNoReplaceOrLink(fsys, local, probe)
+	if err == nil || !isEXDEV(err) {
+		// One filesystem: the recycle is a rename, which keeps everything.
+		// Any other failure would stop the recycle after the commit.
+		return errors.Join(err, j.removeRecycleProbes(o, false))
+	}
+	if err := j.removeRecycleProbes(o, false); err != nil {
+		return err
 	}
 	in, err := fsys.Open(file)
 	if errors.Is(err, fs.ErrPermission) {
@@ -796,39 +801,63 @@ func (j *Journal) probeRecycle(o *op) error {
 		}
 	}
 	_ = out.Close()
-	return errors.Join(verr, j.removeRecycleProbes(o))
+	return errors.Join(verr, j.removeRecycleProbes(o, false))
+}
+
+// recycleSource is the file a recycling op moves into the bin before the
+// commit: a stashed file already lives in its hold.
+func (o *op) recycleSource() string {
+	if o.stash {
+		return o.hold
+	}
+	return o.src
 }
 
 func recycleProbePath(dir string, o *op) string {
 	return tempPathFor(filepath.Join(dir, ".telecine-recycle-probe-"+strconv.FormatInt(o.id, 10)))
 }
 
-// removeRecycleProbes removes the probe probeRecycle may have left for o
-// in the bin's existing directories, and makes the removal durable. The
-// bin is not swept at startup, so a rollback must take it away.
-func (j *Journal) removeRecycleProbes(o *op) error {
+// removeRecycleProbes removes the probes probeRecycle may have left for o
+// beside its file and in the bin's existing directories, and makes the
+// removals durable. The bin is not swept at startup, so a rollback must
+// take its probe away. Only an empty regular file is removed: a probe
+// never holds bytes, so whatever else has the name is left alone. A
+// rollback syncs every existing bin directory even when no probe is left,
+// since an earlier attempt may have removed the probe and then failed to
+// sync its directory.
+func (j *Journal) removeRecycleProbes(o *op, syncAll bool) error {
 	root, err := j.rootOf(o.recycle)
 	if err != nil {
 		return err
 	}
+	dirs := []string{filepath.Dir(o.recycleSource())}
 	for dir := filepath.Dir(o.recycle); ; dir = filepath.Dir(dir) {
-		probe := recycleProbePath(dir, o)
-		info, ok, err := exists(j.fs, probe)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if ok && info.Mode().IsRegular() {
-			if err := j.fs.Remove(probe); err != nil {
-				return err
-			}
-			if err := syncDirs(j.fs, dir); err != nil {
-				return err
-			}
-		}
+		dirs = append(dirs, dir)
 		if dir == root || filepath.Dir(dir) == dir {
-			return nil
+			break
 		}
 	}
+	for i, dir := range dirs {
+		probe := recycleProbePath(dir, o)
+		info, ok, err := exists(j.fs, probe)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return err
+		}
+		removed := false
+		if ok && info.Mode().IsRegular() && info.Size() == 0 {
+			if err := j.fs.Remove(probe); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			removed = true
+		}
+		if !removed && (!syncAll || i == 0) {
+			continue
+		}
+		if err := syncDirs(j.fs, dir); err != nil && (removed || !errors.Is(err, fs.ErrNotExist)) {
+			return err
+		}
+	}
+	return nil
 }
 
 // recordRecycleIdentity durably records the copy a recycle is about to
@@ -1379,6 +1408,15 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 // rollBack reverses a group that never committed. Sources are untouched by
 // construction; only what the group provably published is removed.
 func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, report *Report) error {
+	// Probes first: one may sit in a directory the group made, which the
+	// undo below removes only when it is empty.
+	for _, o := range ops {
+		if o.status == statusIntent && o.recycle != "" {
+			if _, err := report.settle(ctx, groupID, o, o.recycle, j.removeRecycleProbes(o, true)); err != nil {
+				return err
+			}
+		}
+	}
 	for i := len(ops) - 1; i >= 0; i-- {
 		o := ops[i]
 		if o.status != statusIntent || o.kind.destructive() {
@@ -1397,11 +1435,6 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 	for _, o := range ops {
 		if o.status == statusIntent && o.stash {
 			if _, err := report.settle(ctx, groupID, o, o.src, j.restore(o, nil)); err != nil {
-				return err
-			}
-		}
-		if o.status == statusIntent && o.recycle != "" {
-			if _, err := report.settle(ctx, groupID, o, o.recycle, j.removeRecycleProbes(o)); err != nil {
 				return err
 			}
 		}
