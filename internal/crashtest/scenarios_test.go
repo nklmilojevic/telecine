@@ -729,6 +729,14 @@ func deletedEpisodeFile(r release) verifyFunc {
 			case deleted && string(bin) != content:
 				problems = append(problems, Problem{name, fmt.Sprintf("deleted but not in the recycle bin: %v", berr)})
 			}
+			if !deleted {
+				// Under any name the bin might have given it, too.
+				inBin, err := notInBin(w, name, content)
+				if err != nil {
+					return nil, err
+				}
+				problems = append(problems, inBin...)
+			}
 		}
 		return problems, nil
 	}
