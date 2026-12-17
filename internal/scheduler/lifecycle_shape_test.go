@@ -99,6 +99,13 @@ func declKey(fd *ast.FuncDecl) string {
 	if star, ok := recv.(*ast.StarExpr); ok {
 		recv = star.X
 	}
+	// A generic receiver, Runner[T] or Pair[K, V], is its type's name.
+	switch g := recv.(type) {
+	case *ast.IndexExpr:
+		recv = g.X
+	case *ast.IndexListExpr:
+		recv = g.X
+	}
 	if id, ok := recv.(*ast.Ident); ok {
 		return id.Name + "." + fd.Name.Name
 	}
@@ -115,4 +122,28 @@ func adapterMethod(fd *ast.FuncDecl) bool {
 	}
 	id, ok := recv.(*ast.Ident)
 	return ok && (id.Name == "movieAdapter" || id.Name == "tvAdapter")
+}
+
+// A method of a generic receiver and a function of the same name have
+// different keys, so neither inherits the other's exemption.
+func TestDeclKeyKeepsGenericReceivers(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "generic.go", `package p
+type Runner[T any] struct{}
+type Pair[K comparable, V any] struct{}
+func (r *Runner[T]) run() {}
+func (p Pair[K, V]) run() {}
+func run() {}
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			keys = append(keys, declKey(fd))
+		}
+	}
+	if want := []string{"Runner.run", "Pair.run", "run"}; !slices.Equal(keys, want) {
+		t.Fatalf("keys = %v, want %v", keys, want)
+	}
 }

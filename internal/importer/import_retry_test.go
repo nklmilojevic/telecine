@@ -405,9 +405,15 @@ func TestARecycleBinCreatedForAnUpgradeIsDurable(t *testing.T) {
 	first := importOnce(t, imp, env, "dl-old", filepath.Dir(old), importer.TransferModeCopy)
 	// Each directory naming the bin is synced while the catalog still names
 	// the old file: before the upgrade's commit, which may depend on it.
+	// A sync counts only once the directory names the child created in it.
 	beforeCommit := make(map[string]bool)
+	child := map[string]string{base: filepath.Join(base, "new"), filepath.Join(base, "new"): bin}
 	spy.onSync = func(dir string) {
-		if dir != base && dir != filepath.Join(base, "new") {
+		created, ok := child[dir]
+		if !ok || beforeCommit[dir] {
+			return
+		}
+		if info, err := os.Lstat(created); err != nil || !info.IsDir() {
 			return
 		}
 		rows, err := env.store.ReadQueries().ListMovieFilesByMovie(context.Background(), env.movie.ID)

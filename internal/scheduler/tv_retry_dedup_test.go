@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,8 +74,20 @@ func TestTwoFailedPacksOfOneSeasonRetryTheSeasonOnce(t *testing.T) {
 	if err != nil || res.Failed != 2 {
 		t.Fatalf("poll = %+v, %v; want both failed", res, err)
 	}
-	if queries := w.indexer.take(); countQueries(queries, "season=1") != 1 {
+	// One search, of the whole season: of the series and season 1, and of
+	// no episode.
+	queries := w.indexer.take()
+	if len(queries) != 1 {
 		t.Fatalf("searches %v, want one season 1 search", queries)
+	}
+	fields := strings.Fields(queries[0])
+	for _, want := range []string{"t=tvsearch", "tvdbid=424823", "season=1"} {
+		if !slices.Contains(fields, want) {
+			t.Fatalf("search %q lacks %s, want a season 1 search of the series", queries[0], want)
+		}
+	}
+	if slices.ContainsFunc(fields, func(f string) bool { return strings.HasPrefix(f, "ep=") }) {
+		t.Fatalf("search %q names an episode, want the whole season", queries[0])
 	}
 }
 

@@ -74,6 +74,38 @@ func TestStartupDoesNotRemoveARootFolderInsideAStagedTree(t *testing.T) {
 		t.Fatal("startup did not report the staged tree it kept")
 	}
 	assertFile(t, filepath.Join(nested, "trailer.mkv"), "trailer")
+	// The whole staged tree stays, not only the root inside it.
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
+}
+
+// A root reached through a symlink hop inside a staged tree depends on
+// that tree, though neither its configured path nor its target is in it.
+func TestStartupDoesNotRemoveAStagedTreeARootResolvesThrough(t *testing.T) {
+	e := newLegacyEnv(t)
+	staging, _ := e.committedCrossDeviceMove()
+	library := filepath.Join(e.dir, "other", "library")
+	if err := os.MkdirAll(library, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hop := filepath.Join(staging, "extras", "hop")
+	if err := os.Symlink(library, hop); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(e.dir, "root-link")
+	if err := os.Symlink(hop, rootLink); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.startupWith(Config{RootFolders: []string{e.movies, e.tv, rootLink}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Problems) == 0 {
+		t.Fatal("startup did not report the staged tree it kept")
+	}
+	if resolved, err := filepath.EvalSymlinks(rootLink); err != nil || resolved != library {
+		t.Fatalf("root %q resolves to %q, %v; want %q still", rootLink, resolved, err, library)
+	}
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
 }
 
 func TestStartupLeavesAMoveWhoseCatalogNamesAThirdPath(t *testing.T) {
@@ -398,4 +430,71 @@ func TestStartupKeepsAMalformedMoveRecord(t *testing.T) {
 	if e.keyGone(legacyMoveKey) {
 		t.Fatal("startup dropped the malformed record")
 	}
+}
+
+// A direct move the old code had already renamed back, whose destination
+// parents it created, is forgotten only once every entry it created there
+// is durable, up to the ancestor it recorded.
+func TestStartupKeepsARolledBackDirectMoveUntilItsNewParentsAreDurable(t *testing.T) {
+	e := newLegacyEnv(t)
+	orig := filepath.Join(e.movies, "Arrival (2016)")
+	created := filepath.Join(e.movies, "new")
+	dest := filepath.Join(created, "a", "b", "Arrival")
+	e.write("movies/Arrival (2016)/Arrival.mkv", "video")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.addMovie(orig)
+	dev, ino := e.dirID(orig)
+	e.saveMove(legacyMovieMove{MovieID: 1, Mode: "direct_rename", OriginalPath: orig, DestPath: dest, DestDev: dev, DestIno: ino,
+		HasDestIdentity: true, DestExistingAncestor: e.movies})
+
+	saved := syncDir
+	t.Cleanup(func() { syncDir = saved })
+	syncDir = func(dir string) error {
+		if dir == created {
+			return errors.New("sync failed")
+		}
+		return saved(dir)
+	}
+	e.retained(e.startup(""))
+	syncDir = saved
+	if r := e.startup(""); len(r.Problems) != 0 || !e.keyGone(legacyMoveKey) {
+		t.Fatalf("problems = %+v, record gone = %v", r.Problems, e.keyGone(legacyMoveKey))
+	}
+	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
+}
+
+// A committed cross-device move whose staging parent is not there, as on a
+// volume not mounted yet, keeps its record, and retires the staged source
+// once the volume is back.
+func TestStartupKeepsACommittedMoveWhoseStagingParentIsNotThere(t *testing.T) {
+	e := newLegacyEnv(t)
+	vol := filepath.Join(e.movies, "vol")
+	orig := filepath.Join(vol, "Arrival (2016)")
+	staging := filepath.Join(vol, ".telecine-moving-1")
+	dest := filepath.Join(e.tv, "Arrival (2016)")
+	e.write("movies/vol/.telecine-moving-1/Arrival.mkv", "video")
+	e.write("tv/Arrival (2016)/Arrival.mkv", "video")
+	e.addMovie(dest)
+	rec := legacyMovieMove{MovieID: 1, Mode: "cross_device", OriginalPath: orig, StagingPath: staging, DestPath: dest, HasSourceIdentity: true, HasDestIdentity: true}
+	rec.SourceDev, rec.SourceIno = e.dirID(staging)
+	rec.DestDev, rec.DestIno = e.dirID(dest)
+	e.saveMove(rec)
+	aside := filepath.Join(e.dir, "unmounted")
+	if err := os.Rename(vol, aside); err != nil {
+		t.Fatal(err)
+	}
+	e.retained(e.startup(""))
+
+	if err := os.Rename(aside, vol); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.startup(""); len(r.Problems) != 0 || !e.keyGone(legacyMoveKey) {
+		t.Fatalf("problems = %+v, record gone = %v", r.Problems, e.keyGone(legacyMoveKey))
+	}
+	if present(filepath.Join(staging, "Arrival.mkv")) {
+		t.Fatal("the staged source was not retired once its volume was back")
+	}
+	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
 }

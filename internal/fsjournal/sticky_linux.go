@@ -17,7 +17,7 @@ func currentStickyCaller() stickyCaller {
 	overrides := unix.Capget(&hdr, &data[0]) == nil && data[0].Effective&(1<<unix.CAP_FOWNER) != 0
 	uidMap, uerr := os.ReadFile("/proc/self/uid_map")
 	gidMap, gerr := os.ReadFile("/proc/self/gid_map")
-	overflowUID, overflowGID := overflowID("/proc/sys/kernel/overflowuid"), overflowID("/proc/sys/fs/overflowgid")
+	overflowUID, overflowGID := overflowID("/proc/sys/kernel/overflowuid"), overflowID("/proc/sys/kernel/overflowgid")
 	mapped := func(uid, gid uint32) bool {
 		// Maps that cannot be read prove nothing.
 		return uerr == nil && gerr == nil &&

@@ -145,3 +145,25 @@ func TestLiveMountIDsNeverTriggerAnAutomount(t *testing.T) {
 		}
 	}
 }
+
+func TestMountCheckerRefusesADirectoryOnAnotherDeviceOfTheSameMount(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "subvolume")
+	if err := os.Mkdir(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	rootInfo, _ := os.Lstat(root)
+	subInfo, _ := os.Lstat(sub)
+	stubMountIDs(t, root, linuxMountIDLegacy, 42, nil, nil)
+	checker, err := NewChecker(root, rootInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same, err := checker.SameMount(sub, subInfo); !same || err != nil {
+		t.Fatalf("directory on the root's device: same=%v err=%v", same, err)
+	}
+	// A Btrfs subvolume shares its parent's mount ID but not its device.
+	if same, err := checker.SameMount(sub, otherDevice{subInfo}); same || err != nil {
+		t.Fatalf("same mount ID, another device: same=%v err=%v; want refused", same, err)
+	}
+}

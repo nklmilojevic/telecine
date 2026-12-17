@@ -769,11 +769,10 @@ func (f *FS) renamePath(oldpath, newpath string, noReplace bool) error {
 	if noReplace && f.NoRenameNoReplace {
 		return errors.ErrUnsupported
 	}
+	// Both parents resolve before the source leaf is looked at, as in
+	// Linux's do_renameat2: f.rename checks the source.
 	from, err := f.lookup("rename", oldpath)
 	if err != nil {
-		return err
-	}
-	if err := from.must("rename"); err != nil {
 		return err
 	}
 	to, err := f.lookup("rename", newpath)
@@ -1140,9 +1139,26 @@ type Stat struct {
 	Ino uint64
 }
 
-// ResolveRoot returns path: the fake filesystem has no symbolic links, and
-// the host's do not lead anywhere in it.
-func (f *FS) ResolveRoot(path string) string { return path }
+// ResolveRoot takes each ".." of path out of a directory of this
+// filesystem, which must be there. The fake filesystem has no symbolic
+// links, so the path it names is also where it leads.
+func (f *FS) ResolveRoot(path string) (string, string, error) {
+	cur := "/"
+	for _, c := range strings.Split(filepath.ToSlash(path), "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			info, err := f.Lstat(cur)
+			if err != nil || !info.IsDir() {
+				return "", "", fmt.Errorf(`steps out of %q, which is not a directory`, cur)
+			}
+			cur = filepath.Dir(cur)
+		default:
+			cur = filepath.Join(cur, c)
+		}
+	}
+	return cur, cur, nil
+}
 
 func (f *FS) SysID(info fs.FileInfo) string {
 	if info == nil {
@@ -1249,11 +1265,12 @@ func (h *file) Write(p []byte) (int, error) {
 	if !h.write {
 		return 0, pathErr("write", h.name, syscall.EBADF)
 	}
-	if err := h.fs.step(); err != nil {
-		return 0, err
-	}
+	// An empty write changes neither data nor mtime: no step either.
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if err := h.fs.step(); err != nil {
+		return 0, err
 	}
 	h.n.data = append(h.n.data, p...)
 	h.n.mtime = h.fs.tick()
@@ -1338,7 +1355,15 @@ func (f *FS) WriteFile(path string, data []byte) {
 	// Ancestors a pending call linked must survive a crash too, or the
 	// fixture would become unreachable.
 	ancestors := make(map[*node]bool)
+	// So must a pending change to an entry the path goes through: undoing
+	// it would put an old inode back over the fixture's ancestor.
+	type slot struct {
+		dir  *node
+		name string
+	}
+	slots := make(map[slot]bool)
 	for i, p := range parts[:len(parts)-1] {
+		slots[slot{dir, p}] = true
 		next, ok := dir.entries[p]
 		if !ok {
 			next = f.newNode(true, 0o755, "/"+strings.Join(parts[:i+1], "/"), dir)
@@ -1355,7 +1380,7 @@ func (f *FS) WriteFile(path string, data []byte) {
 	}
 	also := make(map[*record]bool)
 	for _, r := range f.pending {
-		if r.links(ancestors) {
+		if r.links(ancestors) || slices.ContainsFunc(r.changes, func(c change) bool { return slots[slot{c.dir, c.name}] }) {
 			also[r] = true
 		}
 	}

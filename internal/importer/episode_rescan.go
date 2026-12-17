@@ -741,11 +741,12 @@ func shortenedBackupPrefix(name string) (string, bool) {
 	return rest[:i], true
 }
 
-// sharesStem reports whether a video named stem could be the start of a
-// shortened name prefix, or prefix the start of stem, case-folded.
+// sharesStem reports whether a shortened name prefix could belong to a
+// video named stem, case-folded: prefix is cut inside stem, or it is longer
+// and names one of stem's sidecars, with a dot after the stem.
 func sharesStem(stem, prefix string) bool {
 	s, p := strings.ToLower(stem), strings.ToLower(prefix)
-	return p != "" && (strings.HasPrefix(s, p) || strings.HasPrefix(p, s))
+	return p != "" && (strings.HasPrefix(s, p) || ownsSidecar(s, p))
 }
 
 // untaggedBackupName drops the catalog row tag a released version put after

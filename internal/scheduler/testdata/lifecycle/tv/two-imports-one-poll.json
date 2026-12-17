@@ -21,6 +21,7 @@
           "seriesId": 1,
           "state": "queued",
           "status": "ok",
+          "statusMessages": [],
           "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
         }
       },
@@ -36,6 +37,7 @@
             "seriesId": 1,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -202,6 +204,7 @@
           "seriesId": 1,
           "state": "queued",
           "status": "ok",
+          "statusMessages": [],
           "title": "Fallout.S01E02.1080p.BluRay.x264-GRP"
         }
       },
@@ -217,6 +220,7 @@
             "seriesId": 1,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
           },
           {
@@ -228,6 +232,7 @@
             "seriesId": 1,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Fallout.S01E02.1080p.BluRay.x264-GRP"
           }
         ]
@@ -520,7 +525,16 @@
     "events": [
       {
         "event": "episodeImported/created",
-        "resource": {}
+        "resource": {
+          "episodeFile": {
+            "id": 1,
+            "relativePath": "Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+            "seriesId": 1
+          },
+          "episodeIds": [
+            1
+          ]
+        }
       },
       {
         "event": "episodeFile/created",
@@ -540,7 +554,16 @@
       },
       {
         "event": "episodeImported/created",
-        "resource": {}
+        "resource": {
+          "episodeFile": {
+            "id": 2,
+            "relativePath": "Season 1/Fallout.S01E02.1080p.BluRay.x264-GRP.mkv",
+            "seriesId": 1
+          },
+          "episodeIds": [
+            2
+          ]
+        }
       },
       {
         "event": "episodeFile/created",

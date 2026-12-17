@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,22 @@ type failOnce struct {
 	mu     sync.Mutex
 	fail   map[string]bool
 	always map[string]bool
+	// moved lists the paths renamed or linked elsewhere, in order.
+	moved []string
+	// squatted is set once a "squat" directory was made.
+	squatted bool
+}
+
+func (f *failOnce) record(path string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.moved = append(f.moved, path)
+}
+
+func (f *failOnce) movedPaths() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.moved...)
 }
 
 func (f *failOnce) armAlways(op, path string) {
@@ -126,8 +143,12 @@ func (f *failOnce) crossDeviceInto(fromDir, dir string) bool {
 }
 
 func (d *failOnceDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
+	d.f.record(filepath.Join(d.Name(), oldName))
 	if err := d.f.hit("rename", filepath.Join(d.Name(), oldName)); err != nil {
 		return err
+	}
+	if d.f.hit("erofs", newDir.Name()) != nil {
+		return &os.LinkError{Op: "rename", Old: oldName, New: newName, Err: syscall.EROFS}
 	}
 	if d.f.crossDevice(filepath.Join(d.Name(), oldName)) || d.f.crossDeviceInto(d.Name(), newDir.Name()) {
 		return &os.LinkError{Op: "rename", Old: oldName, New: newName, Err: syscall.EXDEV}
@@ -140,10 +161,32 @@ func (d *failOnceDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newN
 }
 
 func (d *failOnceDir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	d.f.squat(newDir, newName)
 	return d.Dir.Rename(oldName, unwrap(newDir), newName)
 }
 
+// Mkdir and Rename let another process make an empty directory at their
+// target first, when armed with "squat".
+func (d *failOnceDir) Mkdir(name string, perm fs.FileMode) error {
+	d.f.squat(d, name)
+	return d.Dir.Mkdir(name, perm)
+}
+
+func (f *failOnce) squat(dir fsjournal.Dir, name string) {
+	if f.hit("squat", filepath.Join(dir.Name(), name)) == nil {
+		return
+	}
+	f.mu.Lock()
+	f.squatted = true
+	f.mu.Unlock()
+	_ = unwrap(dir).Mkdir(name, 0o750)
+}
+
 func (d *failOnceDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	d.f.record(filepath.Join(d.Name(), oldName))
+	if d.f.hit("erofs", newDir.Name()) != nil {
+		return &os.LinkError{Op: "link", Old: oldName, New: newName, Err: syscall.EROFS}
+	}
 	if d.f.crossDevice(filepath.Join(d.Name(), oldName)) || d.f.crossDeviceInto(d.Name(), newDir.Name()) {
 		return &os.LinkError{Op: "link", Old: oldName, New: newName, Err: syscall.EXDEV}
 	}
@@ -1897,6 +1940,17 @@ func TestARecycleCopyRecoveryCouldNotReadIsRefusedAndTheFileRestored(t *testing.
 	}
 	if !problemsAt(report, old) || opOfKind(t, e.st, "retire").Status != "aborted" {
 		t.Fatalf("problems %+v, op %s: want the recycle refused", report.Problems, opOfKind(t, e.st, "retire").Status)
+	}
+	// The revoke reaches the open the copy reads from. Linux then checks
+	// the copy's metadata through the open descriptors and refuses at the
+	// read-back; Darwin already refuses to list the source's extended
+	// attributes once its mode denies reading.
+	want := "could not be read back"
+	if runtime.GOOS == "darwin" {
+		want = "list source extended attributes"
+	}
+	if reason := report.Problems[0].Reason; !strings.Contains(reason, want) {
+		t.Fatalf("refusal %q: want it to contain %q", reason, want)
 	}
 	if _, err := os.Lstat(old); err != nil {
 		t.Fatalf("the refused file was not restored: %v", err)

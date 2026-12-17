@@ -410,31 +410,33 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 	return i, err
 }
 
-const listLaterLiveDownloadJobIDs = `-- name: ListLaterLiveDownloadJobIDs :many
-SELECT j.id FROM download_jobs j
-WHERE j.state NOT IN ('removed', 'ignored', 'gone')
-    AND EXISTS (
-        SELECT 1 FROM download_jobs e
-        WHERE e.client_id = j.client_id AND e.download_id = j.download_id
-            AND e.generation <> '' AND e.id < j.id
-    )
+const listFirstDownloadJobIDs = `-- name: ListFirstDownloadJobIDs :many
+SELECT client_id, download_id, CAST(MIN(id) AS INTEGER) AS first_id
+FROM download_jobs
+GROUP BY client_id, download_id
 `
 
-// The live jobs of a download ID that an earlier job of a known generation
-// had before them: the client reused the ID.
-func (q *Queries) ListLaterLiveDownloadJobIDs(ctx context.Context) ([]int64, error) {
-	rows, err := q.db.QueryContext(ctx, listLaterLiveDownloadJobIDs)
+type ListFirstDownloadJobIDsRow struct {
+	ClientID   int64  `json:"client_id"`
+	DownloadID string `json:"download_id"`
+	FirstID    int64  `json:"first_id"`
+}
+
+// The first job ever made for each client download ID. Jobs are never
+// deleted, so a download's first job never changes.
+func (q *Queries) ListFirstDownloadJobIDs(ctx context.Context) ([]ListFirstDownloadJobIDsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listFirstDownloadJobIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []int64{}
+	items := []ListFirstDownloadJobIDsRow{}
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var i ListFirstDownloadJobIDsRow
+		if err := rows.Scan(&i.ClientID, &i.DownloadID, &i.FirstID); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

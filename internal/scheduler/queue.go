@@ -66,6 +66,10 @@ func trackedFromJob(job queueJob, p liveProgress, live bool) domain.TrackedDownl
 	switch {
 	case td.State == domain.TrackedDownloadStateFailed:
 		td.Status = domain.TrackedDownloadStatusError
+	case live && p.failed && (td.State == domain.TrackedDownloadStateDownloading || td.State == domain.TrackedDownloadStateQueued):
+		// The client has failed it and the full poll, which fails the job,
+		// has not yet run: shown in error, and no longer on its way.
+		td.Status = domain.TrackedDownloadStatusError
 	case len(td.StatusMessages) > 0:
 		td.Status = domain.TrackedDownloadStatusWarning
 	}
@@ -94,11 +98,12 @@ func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) ([]q
 	for _, c := range clients {
 		known[c.ID] = true
 	}
-	later, err := s.store.ReadQueries().ListLaterLiveDownloadJobIDs(ctx)
+	// Read after the live jobs, so every live job's first job is listed.
+	first, err := s.store.ReadQueries().ListFirstDownloadJobIDs(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list reused download IDs: %w", err)
+		return nil, fmt.Errorf("list first download jobs: %w", err)
 	}
-	ids := queueIDs(all, later)
+	ids := queueIDs(all, first)
 	out := make([]queueJob, 0, len(all))
 	for _, job := range all {
 		if job.MediaType == string(mediaType) && known[job.ClientID] {
@@ -126,27 +131,20 @@ func clientDownloadID(job sqlc.DownloadJob) string {
 	return job.DownloadID
 }
 
-// queueIDs gives each live job the ID of its queue entry, one that stays
-// its own for as long as the job is live. A download's client and ID name
-// it (QueueItemID) unless the client reused the ID: a job with an earlier
-// job of its ID before it (later, from the store, or another live job) has
-// its own, so an action taken on a queue row reaches that row's job, and
-// never a later one's once the row's job has ended.
-func queueIDs(live []sqlc.DownloadJob, later []int64) map[int64]int64 {
-	reused := make(map[int64]bool, len(later))
-	for _, id := range later {
-		reused[id] = true
-	}
-	first := make(map[string]int64, len(live))
-	for _, job := range live {
-		key := trackedKey(job.ClientID, job.DownloadID)
-		if id, ok := first[key]; !ok || job.ID < id {
-			first[key] = job.ID
-		}
+// queueIDs gives each live job the ID of its queue entry. A download's
+// client and ID name it (QueueItemID) for the first job ever made for that
+// client download ID; a later job of the same ID (the client reused it) has
+// an ID of its own. Both depend only on the job, so a queue row keeps its
+// ID for the job's life and an ID once shown never comes to name another
+// job.
+func queueIDs(live []sqlc.DownloadJob, first []sqlc.ListFirstDownloadJobIDsRow) map[int64]int64 {
+	firstOf := make(map[string]int64, len(first))
+	for _, f := range first {
+		firstOf[trackedKey(f.ClientID, f.DownloadID)] = f.FirstID
 	}
 	out := make(map[int64]int64, len(live))
 	for _, job := range live {
-		if !reused[job.ID] && first[trackedKey(job.ClientID, job.DownloadID)] == job.ID {
+		if id, ok := firstOf[trackedKey(job.ClientID, job.DownloadID)]; ok && id == job.ID {
 			out[job.ID] = QueueItemID(job.ClientID, job.DownloadID)
 		} else {
 			out[job.ID] = QueueItemID(job.ClientID, fmt.Sprintf("%s#%d", job.DownloadID, job.ID))
@@ -334,6 +332,9 @@ type liveProgress struct {
 	clientStatusDetail string
 	// queued: the client lists the item queued, not yet downloading.
 	queued bool
+	// failed: the client lists the item failed; the next full poll fails
+	// its job.
+	failed bool
 	// warnings are the client's own, such as a stalled torrent.
 	warnings []domain.TrackedDownloadStatusMessage
 }
@@ -381,7 +382,8 @@ func (o *progressOverlay) drop(jobID int64) {
 }
 
 func progressOf(item download.DownloadItem, size int64) liveProgress {
-	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus), queued: item.Status == download.ItemStatusQueued}
+	p := liveProgress{clientStatus: strings.TrimSpace(item.ClientStatus), queued: item.Status == download.ItemStatusQueued,
+		failed: item.Status == download.ItemStatusFailed}
 	if p.clientStatus == "" {
 		p.clientStatus = string(item.Status)
 	}
@@ -447,7 +449,8 @@ func queuedMovieReleases(queue []domain.TrackedDownload, movies map[int64]domain
 	for _, td := range queue {
 		if td.State == domain.TrackedDownloadStateImported ||
 			td.State == domain.TrackedDownloadStateFailed ||
-			td.State == domain.TrackedDownloadStateIgnored {
+			td.State == domain.TrackedDownloadStateIgnored ||
+			td.Status == domain.TrackedDownloadStatusError {
 			continue
 		}
 		if td.MovieID == nil {
@@ -525,7 +528,8 @@ func queuedEpisodeReleases(queue []TrackedTVDownload, seriesByID map[int64]domai
 		td := e.TrackedDownload
 		if td.State == domain.TrackedDownloadStateImported ||
 			td.State == domain.TrackedDownloadStateFailed ||
-			td.State == domain.TrackedDownloadStateIgnored {
+			td.State == domain.TrackedDownloadStateIgnored ||
+			td.Status == domain.TrackedDownloadStatusError {
 			continue
 		}
 		ser, ok := seriesByID[e.SeriesID]

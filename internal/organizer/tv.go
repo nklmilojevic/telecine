@@ -58,7 +58,8 @@ type TVOptions struct {
 	// MaxFileNameBytes overrides the per-component UTF-8 byte limit (defaults to 255 when <= 0).
 	MaxFileNameBytes int
 
-	// MaxFilePathBytes overrides the total path UTF-8 byte limit (defaults to 4096 when <= 0).
+	// MaxFilePathBytes overrides the total path UTF-8 byte limit (defaults to the
+	// package's MaxFilePathBytes when <= 0).
 	MaxFilePathBytes int
 }
 

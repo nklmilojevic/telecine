@@ -159,7 +159,10 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	}
 	// A relative recycle bin, which the settings accept, names a path below
 	// the working directory, as it always did; the journal needs it whole.
-	if bin := strings.TrimSpace(cfg.RecycleBinPath); bin != "" && !filepath.IsAbs(bin) {
+	// One with a parent step is left as configured: cleaning the step away
+	// would name another directory than the one through a symlink before
+	// it, so the bin is refused where it is used.
+	if bin := strings.TrimSpace(cfg.RecycleBinPath); bin != "" && !filepath.IsAbs(bin) && !hasNativeParentStep(bin) {
 		if abs, err := filepath.Abs(bin); err == nil {
 			cfg.RecycleBinPath = abs
 		}
@@ -439,11 +442,14 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	mode := imp.selectTransferMode(req)
 	// A destination that already is the download's file, linked there by
 	// hand, is adopted: the group never placed it, so no rollback removes
-	// it, and only the catalog changes for it.
+	// it, and only the catalog changes for it. A copy is asked for to keep
+	// the library apart from the download, so copy mode adopts nothing.
 	adopted := false
-	if dinfo, err := os.Lstat(destPath); err == nil && dinfo.Mode().IsRegular() {
-		if sinfo, err := os.Lstat(primary.Path); err == nil && os.SameFile(sinfo, dinfo) {
-			adopted = true
+	if mode != TransferModeCopy {
+		if dinfo, err := os.Lstat(destPath); err == nil && dinfo.Mode().IsRegular() {
+			if sinfo, err := os.Lstat(primary.Path); err == nil && os.SameFile(sinfo, dinfo) {
+				adopted = true
+			}
 		}
 	}
 	if !adopted && req.CheckPlacement != nil {
@@ -471,6 +477,11 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 		warnKept(td, kept)
 		if closeErr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("roll back the import: %w", closeErr))
+		}
+		// A failed job persists only its error, so what the rollback kept
+		// is named there too.
+		for _, p := range kept {
+			retErr = errors.Join(retErr, fmt.Errorf("the rollback kept %s", p))
 		}
 	}()
 
@@ -535,10 +546,11 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	// nothing about whether it may go. The group records them, and the
 	// job's other files, as it leaves them, so a retry can tell what is left
 	// of this job from a file that arrived since.
+	// Leaving a file is no operation: an adoption that only leaves files
+	// changes nothing on disk, and its files stay unrecorded.
 	for _, path := range besidePrimary(scan) {
 		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 			g.Leave(path)
-			ops++
 		}
 	}
 
@@ -562,6 +574,14 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 				transfer.FallbackCopied = placeMode == fsjournal.PlaceLink
 				transfer.ModeUsed = TransferModeCopy
 			}
+		}
+	}
+
+	if adopted {
+		// Nothing the group did made the adopted link durable: its entry
+		// may still be only in memory when the catalog names it.
+		if err := syncAdoptedLink(imp.fsys(), primary.Path, destPath); err != nil {
+			return fail("File transfer failed", err)
 		}
 	}
 
@@ -637,7 +657,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if finishErr != nil {
 		// The import committed; its unfinished removals are retried by the
 		// next import or rescan of this movie and at startup.
-		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", finishErr.Error())
+		imp.blockTrackedDownload(td, now, PostCommitCleanupFailed, finishErr.Error())
 		warnKept(td, res.Kept)
 		return res, finishErr
 	}
@@ -1078,7 +1098,7 @@ func (imp *Importer) fsys() fsjournal.FS {
 // the nearest existing one is resolved; an existing dir may itself be a
 // symlink, which is resolved once.
 func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
-	if slices.Contains(strings.Split(dir, string(filepath.Separator)), "..") {
+	if hasNativeParentStep(dir) {
 		// Cleaning it away would create directories below the lexical
 		// parent, not below the parent of a symlink before it.
 		return fmt.Errorf("%q has a parent step", dir)
@@ -1162,7 +1182,8 @@ func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
 	for _, r := range roots {
 		all = append(all, r...)
 	}
-	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" {
+	// A bin New could not make absolute is no root; an upgrade refuses it.
+	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && filepath.IsAbs(bin) {
 		all = append(all, bin)
 	}
 	return fsjournal.New(imp.store, fsys, fsjournal.WithRoots(all...), fsjournal.WithClock(imp.cfg.Clock))
@@ -1174,6 +1195,10 @@ func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
 func (imp *Importer) Journal(roots ...string) *fsjournal.Journal {
 	return imp.journal(roots)
 }
+
+// PostCommitCleanupFailed is the title of a tracked download's message
+// saying a committed import's removals did not finish.
+const PostCommitCleanupFailed = "Post-commit cleanup failed"
 
 // ErrDownloadNotProven means a download is not proven to be what a
 // committed import of its movie took, so it may not be removed.
@@ -1232,7 +1257,69 @@ func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.Med
 		return err
 	}
 	if done == nil {
-		return ErrDownloadNotProven
+		if ok, err := imp.downloadIsCataloguedFile(ctx, movie.ID, resolvedSource, scan, scanErr); err != nil {
+			return err
+		} else if !ok {
+			return ErrDownloadNotProven
+		}
+	}
+	return nil
+}
+
+// downloadIsCataloguedFile reports whether the download at source holds
+// nothing but its video, and that video is the very file the movie
+// catalogues, as an import that adopted a hard link staged by hand leaves
+// it. Removing the download then only unlinks a second name of the library
+// file. The adoption recorded nothing it left, so any other file keeps the
+// download.
+func (imp *Importer) downloadIsCataloguedFile(ctx context.Context, movieID int64, source string, scan DownloadScanResult, scanErr error) (bool, error) {
+	primary, _, left, settled, err := currentPrimaryVideo(filepath.Clean(source), scan, scanErr)
+	if err != nil || !settled || primary == "" || len(left) > 0 {
+		return false, err
+	}
+	_, ok, err := imp.catalogedHardLinkOf(ctx, movieID, primary)
+	return ok, err
+}
+
+// hasNativeParentStep reports whether p has a ".." component between native
+// separators; a literal backslash is part of a name on Linux and macOS.
+func hasNativeParentStep(p string) bool {
+	return slices.Contains(strings.Split(p, string(filepath.Separator)), "..")
+}
+
+// syncAdoptedLink makes the adopted link at dst durable, its file and the
+// directory entry naming it, and checks it is still the download file at
+// src once both are on disk.
+func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
+	d, err := fsys.OpenDir(filepath.Dir(dst), ".")
+	if err != nil {
+		return fmt.Errorf("open the directory of %q: %w", dst, err)
+	}
+	defer func() { _ = d.Close() }()
+	f, err := d.Open(filepath.Base(dst))
+	if err != nil {
+		return fmt.Errorf("open adopted file %q: %w", dst, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync adopted file %q: %w", dst, err)
+	}
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync %q: %w", d.Name(), err)
+	}
+	dinfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect adopted file %q: %w", dst, err)
+	}
+	if now, err := d.Lstat(filepath.Base(dst)); err != nil {
+		return fmt.Errorf("inspect adopted file %q: %w", dst, err)
+	} else if id := fsys.SysID(dinfo); id == "" || fsys.SysID(now) != id {
+		return fmt.Errorf("adopted file %q was replaced while it was synced", dst)
+	}
+	if sinfo, err := os.Lstat(src); err != nil {
+		return fmt.Errorf("inspect download file %q: %w", src, err)
+	} else if fsys.SysID(sinfo) != fsys.SysID(dinfo) {
+		return fmt.Errorf("%q is no longer the download file %q", dst, src)
 	}
 	return nil
 }

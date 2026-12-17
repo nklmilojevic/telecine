@@ -281,9 +281,9 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		msg := fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed)
 		if len(res.GrabErrors) > 0 {
-			// What kept releases from being grabbed, such as a movie folder
-			// whose free space could not be measured, is not a quiet feed.
-			msg += "; not grabbed: " + strings.Join(res.GrabErrors, "; ")
+			// Such as a queue it could not read, without which nothing
+			// was grabbed: not the same as nothing approved.
+			msg += fmt.Sprintf("; %d not grabbed: %s", len(res.GrabErrors), strings.Join(res.GrabErrors, "; "))
 		}
 		return msg, nil
 	})
@@ -436,10 +436,15 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 			return "", err
 		}
 		imported, err := svc.DownloadedEpisodesScan(ctx, body.Path, body.DownloadClientID, body.ImportMode)
+		msg := fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported)
+		var notices *ScanNotices
+		if errors.As(err, &notices) && error(notices) == err {
+			return msg + "; " + notices.Error(), nil
+		}
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported), nil
+		return msg, nil
 	})
 	r.RegisterHandler(CommandSubtitleSearch, func(ctx context.Context, _ domain.Command) (string, error) {
 		return svc.SearchWantedSubtitles(ctx)

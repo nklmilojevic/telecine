@@ -44,12 +44,25 @@ type root struct {
 // ".." cannot be resolved is never used, and is returned in the error so the
 // user is told.
 func resolveRoots(paths []string) ([]root, error) {
-	return resolveRootsWith(paths, resolveNearest)
+	return resolveRootsWith(paths, resolveHostRoot)
 }
 
-// resolveRootsWith is resolveRoots with resolve finding where a root's
-// symbolic links lead, in the namespace of the filesystem that serves it.
-func resolveRootsWith(paths []string, resolve func(string) string) ([]root, error) {
+// resolveHostRoot resolves a root of the host's filesystem: abs with its
+// ".." steps taken as the kernel takes them, and where that leads.
+func resolveHostRoot(abs string) (clean, real string, err error) {
+	clean, ok := resolveParentSteps(abs)
+	if !ok {
+		// Cleaning would resolve ".." lexically, not through symlinks,
+		// and name a directory that was not configured.
+		return "", "", errors.New(`contains ".."`)
+	}
+	return clean, resolveNearest(clean), nil
+}
+
+// resolveRootsWith is resolveRoots with resolve taking each absolute root
+// path, ".." steps included, in the namespace of the filesystem that
+// serves it, to the path it names and the directory that leads to.
+func resolveRootsWith(paths []string, resolve func(abs string) (clean, real string, err error)) ([]root, error) {
 	var roots []root
 	var errs []error
 	for _, p := range paths {
@@ -65,14 +78,12 @@ func resolveRootsWith(paths []string, resolve func(string) string) ([]root, erro
 			}
 			abs = wd + string(filepath.Separator) + p
 		}
-		clean, ok := resolveParentSteps(abs)
-		if !ok {
-			// Cleaning would resolve ".." lexically, not through symlinks,
-			// and name a directory that was not configured.
-			errs = append(errs, fmt.Errorf("root %q contains \"..\"; not used", p))
+		clean, real, err := resolve(abs)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("root %q %w; not used", p, err))
 			continue
 		}
-		r := root{path: clean, real: resolve(clean)}
+		r := root{path: clean, real: real}
 		roots = append(roots, r)
 	}
 	sortRoots(roots)

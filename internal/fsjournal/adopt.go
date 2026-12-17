@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"sort"
 
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -19,9 +20,9 @@ type LegacyOp struct {
 	// Kind is KindRetire, KindRemoveSource, KindRemove or KindRemoveDir.
 	Kind Kind
 	Src  string
-	// Dst is the keeper; empty for KindRemove and KindRemoveDir, which have
-	// none and are not checked against one. A refused KindRemoveDir
-	// names the folder the media's catalog row named when it was refused.
+	// Dst is the keeper for KindRetire and KindRemoveSource. KindRemove
+	// leaves it empty. KindRemoveDir also leaves it empty unless Refuse is set
+	// and the legacy move records the folder named by the catalog.
 	Dst string
 	// Hold is where that code parked the file before removing it. Empty
 	// picks the journal's own hold.
@@ -277,11 +278,17 @@ func ImportedSources(ctx context.Context, q *sqlc.Queries, media Media) ([]Impor
 		// but not the path, and another file may have taken the path since.
 		cur, group, at := dstID, row.GroupID, i
 		for cur.SysID != "" {
-			next := slices.IndexFunc(retirements[cur.statKey()], func(r retirement) bool { return r.at > at && r.group != group })
-			if next < 0 {
+			// A bucket is in journal order: seek past the rows at or before
+			// the cursor, then past the rest of the cursor's own group.
+			bucket := retirements[cur.statKey()]
+			next := sort.Search(len(bucket), func(k int) bool { return bucket[k].at > at })
+			for next < len(bucket) && bucket[next].group == group {
+				next++
+			}
+			if next == len(bucket) {
 				break
 			}
-			r := retirements[cur.statKey()][next]
+			r := bucket[next]
 			src.Successors = append(src.Successors, r.keeper)
 			cur, group, at = r.keeper, r.group, r.at
 		}

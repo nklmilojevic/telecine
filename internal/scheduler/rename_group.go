@@ -204,7 +204,10 @@ func withExtension(rendered, budget, ext string) (string, error) {
 // the catalog in the group's commit transaction, so a crash before it
 // renames every file back and a crash after it leaves them all renamed.
 // committed reports whether the commit landed, even when finishing the
-// group afterwards failed.
+// group afterwards failed. A subtitle is renamed as an ancillary file: if
+// rollback cannot rename it back because its old name was taken, it stays
+// at its new name rather than keeping the video from rolling back, and the
+// returned error says so.
 func renameWithSubtitles(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, from, to string, subs []ownedSubtitle, commit func(q *sqlc.Queries) error) (committed bool, err error) {
 	dir := filepath.Dir(to)
 	newStem := strings.TrimSuffix(filepath.Base(to), filepath.Ext(to))
@@ -216,7 +219,15 @@ func renameWithSubtitles(ctx context.Context, j *fsjournal.Journal, lock *fsjour
 		return false, err
 	}
 	defer func() {
-		if _, cerr := g.Close(context.WithoutCancel(ctx)); cerr != nil {
+		report, cerr := g.Close(context.WithoutCancel(ctx))
+		if err != nil {
+			// A subtitle rollback could not put back is left at its new
+			// name and closed: this is the only place that says where it is.
+			for _, p := range report.Problems {
+				err = errors.Join(err, errors.New(p.String()))
+			}
+		}
+		if cerr != nil {
 			err = errors.Join(err, cerr)
 		}
 	}()

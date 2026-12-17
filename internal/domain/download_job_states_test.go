@@ -39,6 +39,7 @@ var legalDownloadJobTransitions = map[domain.DownloadJobEvent]map[domain.Downloa
 	domain.DownloadJobUserRemove: {
 		grabbed: removalAuthorised, downloading: removalAuthorised, completed: removalAuthorised, importing: removalAuthorised,
 		importBlocked: removalAuthorised, imported: removalAuthorised, failed: removalAuthorised,
+		removalAuthorised: removalAuthorised,
 	},
 	domain.DownloadJobIgnore: {
 		grabbed: ignored, downloading: ignored, completed: ignored, importing: ignored,
@@ -112,8 +113,8 @@ func TestEveryDownloadJobStateEventPairIsLegalOnlyWhereTheDesignSaysSo(t *testin
 			})
 		}
 	}
-	if legal != 40 {
-		t.Fatalf("%d legal pairs, want the design's 40", legal)
+	if legal != 41 {
+		t.Fatalf("%d legal pairs, want the design's 41", legal)
 	}
 }
 
@@ -359,5 +360,25 @@ func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
 		if next, err := j.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" {
 			t.Errorf("ignore on %+v = %+v, %v; want ignored with the removal dropped", j, next, err)
 		}
+	}
+}
+
+// A user's removal takes over a removal authorised on the import's or a
+// failed download's authority, for the item that removal was authorised
+// for; one the user already authorised is not asked for again.
+func TestAUserRemovalTakesOverAnotherAuthorisedRemoval(t *testing.T) {
+	for _, removal := range []domain.DownloadJobRemoval{domain.DownloadJobRemovalImport, domain.DownloadJobRemovalFailed} {
+		job := domain.DownloadJobFacts{State: removalAuthorised, Generation: gen, Removal: removal}
+		next, err := job.Next(domain.DownloadJobUserRemove, gen)
+		if err != nil || next.State != removalAuthorised || next.Removal != domain.DownloadJobRemovalUser || next.Generation != gen {
+			t.Errorf("user removal of a %q removal = %+v, %v; want the user's", removal, next, err)
+		}
+		if _, err := job.Next(domain.DownloadJobUserRemove, "2026-12-10T13:00:00Z"); !errors.Is(err, domain.ErrGenerationChanged) {
+			t.Errorf("user removal of a %q removal for another generation: %v, want ErrGenerationChanged", removal, err)
+		}
+	}
+	users := domain.DownloadJobFacts{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser}
+	if _, err := users.Next(domain.DownloadJobUserRemove, gen); !errors.Is(err, domain.ErrInvalidStateTransition) {
+		t.Errorf("user removal of the user's removal: %v, want ErrInvalidStateTransition", err)
 	}
 }

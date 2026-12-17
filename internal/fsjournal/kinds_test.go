@@ -23,7 +23,7 @@ func TestPreserveMetaCopiesModeAndModificationTime(t *testing.T) {
 	ctx := context.Background()
 	src := e.write("downloads/movie.mkv", "release")
 	// A mode no umask gives a new file, so the preserved one is told apart.
-	if err := os.Chmod(src, 0o400); err != nil {
+	if err := os.Chmod(src, 0o500); err != nil {
 		t.Fatal(err)
 	}
 	mtime := time.Date(2020, 5, 17, 10, 30, 0, 123456789, time.UTC)
@@ -48,8 +48,8 @@ func TestPreserveMetaCopiesModeAndModificationTime(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		want = time.Unix(0, (mtime.UnixNano()+999)/1000*1000).UTC()
 	}
-	if info.Mode().Perm() != 0o400 || !info.ModTime().Equal(want) {
-		t.Fatalf("preserved copy has mode %v mtime %v, want 0400 %v", info.Mode().Perm(), info.ModTime(), want)
+	if info.Mode().Perm() != 0o500 || !info.ModTime().Equal(want) {
+		t.Fatalf("preserved copy has mode %v mtime %v, want 0500 %v", info.Mode().Perm(), info.ModTime(), want)
 	}
 	// A plain copy gets what any new file gets under the running umask.
 	control := e.path("library/Movie/control")

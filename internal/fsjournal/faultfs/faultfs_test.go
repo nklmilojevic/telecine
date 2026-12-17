@@ -518,7 +518,11 @@ func TestPathCallsReportTheSameFailureAsBefore(t *testing.T) {
 	if err := f.Link("/d/missing", "/d/file/x"); !errors.Is(err, syscall.ENOENT) {
 		t.Fatalf("link of a missing source = %v, want ENOENT", err)
 	}
-	if err := f.RenameNoReplace("/d/missing", "/d/file/x"); !errors.Is(err, syscall.ENOENT) {
+	// Rename resolves both parents before it looks for the source.
+	if err := f.RenameNoReplace("/d/missing", "/d/file/x"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("rename of a missing source through a file = %v, want ENOTDIR", err)
+	}
+	if err := f.RenameNoReplace("/d/missing", "/d/x"); !errors.Is(err, syscall.ENOENT) {
 		t.Fatalf("rename of a missing source = %v, want ENOENT", err)
 	}
 	f.NoRenameNoReplace = true
@@ -813,6 +817,15 @@ func TestAnEmptyWriteKeepsTheModificationTime(t *testing.T) {
 	if err != nil || !after.ModTime().Equal(before.ModTime()) {
 		t.Fatalf("mtime after an empty write = %v (%v), want %v", after.ModTime(), err, before.ModTime())
 	}
+	// It changes nothing, so it is no crash point either: the next real
+	// write is.
+	f.FailAt(1)
+	if n, err := h.Write(nil); n != 0 || err != nil {
+		t.Fatalf("empty write with a crash armed = %d, %v; want no step", n, err)
+	}
+	if _, err := h.Write([]byte("x")); !errors.Is(err, faultfs.ErrCrashed) {
+		t.Fatalf("first nonempty write = %v, want the armed crash", err)
+	}
 }
 
 func TestWriteFileRefusesPathsItCannotCreate(t *testing.T) {
@@ -930,5 +943,25 @@ func TestSetModTimeKeepsNanosecondsAcrossACrash(t *testing.T) {
 	f.Crash()
 	if info, err := f.Lstat("/d/f"); err != nil || !info.ModTime().Equal(want) {
 		t.Fatalf("mtime after crash = %v, %v; want %v", info.ModTime(), err, want)
+	}
+}
+
+func TestAFixtureUnderARecreatedDirectoryWhoseRemovalIsPendingSurvivesACrash(t *testing.T) {
+	f := faultfs.New()
+	f.WriteFile("/a/x", nil)
+	if err := f.Remove("/a/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SyncDir("/a"); err != nil {
+		t.Fatal(err)
+	}
+	// /a is durable and empty; its removal is not.
+	if err := f.RemoveDir("/a"); err != nil {
+		t.Fatal(err)
+	}
+	f.WriteFile("/a/fixture", []byte("fixture"))
+	f.Crash()
+	if got, err := f.ReadFile("/a/fixture"); err != nil || string(got) != "fixture" {
+		t.Fatalf("fixture after a crash = %q, %v; tree %v", got, err, f.Tree())
 	}
 }

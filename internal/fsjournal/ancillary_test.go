@@ -67,3 +67,28 @@ func TestOnlyARenameCanBeAncillary(t *testing.T) {
 	}
 	_, _ = g.Close(context.Background())
 }
+
+func TestStartupRecoveryRestoresTheVideoWhenAnAncillarySubtitleCannotGoBack(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	renameWithSubtitle(t, e, fsjournal.Ancillary())
+	// The process stops before the commit: no Close, and startup recovery
+	// finds the group through its scan of open operations.
+	e.lock.Unlock()
+	report, err := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root)).Recover(ctx)
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if !problemsAt(report, e.path("library/M/new.en.srt")) {
+		t.Fatalf("problems = %+v, want the subtitle reported as kept", report.Problems)
+	}
+	assertContent(t, e.path("library/M/old.mkv"), "video")
+	assertMissing(t, e.path("library/M/new.mkv"))
+	assertContent(t, e.path("library/M/new.en.srt"), "subtitle")
+	assertContent(t, e.path("library/M/old.en.srt"), "another subtitle")
+	for _, st := range e.statuses() {
+		if st != "rename:aborted" {
+			t.Fatalf("ops = %v, want every op closed", e.statuses())
+		}
+	}
+}

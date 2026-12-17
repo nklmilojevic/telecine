@@ -286,12 +286,21 @@ func (s *Service) checkUninstalledTVSidecars(
 	// Two different subtitles that belong at one destination cannot both be
 	// installed there: copying one and then the other would only trade
 	// which one blocks the download. The user chooses.
+	// Destinations are compared folded, as the import plans them: on a
+	// case-insensitive library, .en.srt and .EN.srt are one file.
 	byDest := make(map[string]string, len(matches))
 	for _, m := range matches {
-		if other, ok := byDest[m.dest]; ok && !sameSidecarContent(other, m.src) {
-			return fmt.Errorf("%w: subtitles %q and %q both belong at %q; keep the right one there and move the other out of the download", errUninstalledTVSidecar, other, m.src, m.dest)
+		key := strings.ToLower(m.dest)
+		if other, ok := byDest[key]; ok {
+			same, err := sameSidecarContent(other, m.src)
+			if err != nil {
+				return fmt.Errorf("%w: subtitles %q and %q both belong at %q and could not be compared: %w", errUninstalledTVSidecar, other, m.src, m.dest, err)
+			}
+			if !same {
+				return fmt.Errorf("%w: subtitles %q and %q both belong at %q; keep the right one there and move the other out of the download", errUninstalledTVSidecar, other, m.src, m.dest)
+			}
 		}
-		byDest[m.dest] = m.src
+		byDest[key] = m.src
 	}
 	var planned []string
 	for _, m := range matches {
@@ -307,14 +316,18 @@ func (s *Service) checkUninstalledTVSidecars(
 	return nil
 }
 
-// sameSidecarContent reports whether two subtitle files hold the same bytes.
-func sameSidecarContent(a, b string) bool {
+// sameSidecarContent reports whether two subtitle files hold the same
+// bytes; an error is one it could not read.
+func sameSidecarContent(a, b string) (bool, error) {
 	ha, err := regularSidecarSHA256(a)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("read subtitle %q: %w", a, err)
 	}
 	hb, err := regularSidecarSHA256(b)
-	return err == nil && ha == hb
+	if err != nil {
+		return false, fmt.Errorf("read subtitle %q: %w", b, err)
+	}
+	return ha == hb, nil
 }
 
 func installedSidecarMatchesSource(source, dest string) bool {

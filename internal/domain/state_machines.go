@@ -484,7 +484,13 @@ var downloadJobTransitions = map[DownloadJobEvent]map[DownloadJobState]DownloadJ
 		DownloadJobCompleted: DownloadJobFailed, DownloadJobImportBlocked: DownloadJobFailed,
 	},
 	DownloadJobFailedCleanup: {DownloadJobFailed: DownloadJobRemovalAuthorised},
-	DownloadJobUserRemove:    allTo(removable, DownloadJobRemovalAuthorised),
+	DownloadJobUserRemove: func() map[DownloadJobState]DownloadJobState {
+		m := allTo(removable, DownloadJobRemovalAuthorised)
+		// The user's request takes over a removal authorised on another
+		// authority (Next).
+		m[DownloadJobRemovalAuthorised] = DownloadJobRemovalAuthorised
+		return m
+	}(),
 	DownloadJobIgnore: func() map[DownloadJobState]DownloadJobState {
 		m := allTo(removable, DownloadJobIgnored)
 		// A removal that did not happen is dropped, never replayed (Next).
@@ -571,6 +577,10 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 			return j, fmt.Errorf("%w: bound to %s, the client removed %q", ErrGenerationChanged, j.Generation, observed)
 		}
 	case DownloadJobUserRemove:
+		// A removal the user already authorised is not asked for again.
+		if j.State == DownloadJobRemovalAuthorised && j.Removal == DownloadJobRemovalUser {
+			return j, fmt.Errorf("%w: download job %s with a %q removal on %s", ErrInvalidStateTransition, j.State, j.Removal, ev)
+		}
 		// The removal is for the item the user's request saw: its
 		// generation, when the client names one, is recorded with it.
 		if j.Generation == "" {

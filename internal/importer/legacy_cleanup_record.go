@@ -102,6 +102,20 @@ func MovieCleanupPending(ctx context.Context, st *store.Store, movieID int64) (b
 	return len(actions) != 0, err
 }
 
+// MovieCleanupUnfinished reports whether a movie has cleanup left to
+// retry: an unfinished file journal group, or cleanup from before the
+// journal that could not be converted. A source removal recovery refused
+// is not: nothing retries it, though MovieCleanupPending still keeps the
+// download for it.
+func MovieCleanupUnfinished(ctx context.Context, st *store.Store, movieID int64) (bool, error) {
+	open, err := fsjournal.HasOpenOps(ctx, st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil || open {
+		return open, err
+	}
+	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), moviePendingCleanupKey(movieID))
+	return len(actions) != 0, err
+}
+
 func seriesPendingCleanupKey(seriesID int64) string {
 	return fmt.Sprintf("importer:pending_cleanup:series:%d", seriesID)
 }
