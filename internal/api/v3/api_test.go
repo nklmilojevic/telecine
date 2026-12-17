@@ -1224,7 +1224,9 @@ func TestAPIv3ContractAndBehavior(t *testing.T) {
 			t.Fatalf("mkdir src2Dir: %v", err)
 		}
 		src2File := filepath.Join(src2Dir, "Interstellar.2014.1080p.BluRay.x264-GROUP.mkv")
-		if err := os.WriteFile(src2File, make([]byte, 4096), 0o640); err != nil {
+		// Distinct bytes, so a recycled copy can be told from any other file.
+		payload2 := bytes.Repeat([]byte{'2'}, 4096)
+		if err := os.WriteFile(src2File, payload2, 0o640); err != nil {
 			t.Fatalf("write src2File: %v", err)
 		}
 		_ = os.Chtimes(src2File, past, past)
@@ -1240,12 +1242,12 @@ func TestAPIv3ContractAndBehavior(t *testing.T) {
 		}
 
 		// Delete m2's file via DELETE /api/v3/moviefile/{id}, then 404 on same id, plus bulk delete validation and delete of m2 via DELETE /movie/{id}?deleteFiles=true&addImportExclusion=true
-		recycledCopies := func(name string) []string {
+		recycledCopies := func(name string, payload []byte) []string {
 			t.Helper()
 			var found []string
 			_ = filepath.WalkDir(filepath.Join(h.tempDir, "recycle"), func(p string, d os.DirEntry, err error) error {
 				if err == nil && !d.IsDir() && d.Name() == name {
-					if info, ierr := d.Info(); ierr == nil && info.Size() == 4096 {
+					if got, rerr := os.ReadFile(p); rerr == nil && bytes.Equal(got, payload) {
 						found = append(found, p)
 					}
 				}
@@ -1257,7 +1259,7 @@ func TestAPIv3ContractAndBehavior(t *testing.T) {
 		if _, statErr := os.Stat(m2Files[0].Path); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("single-file DELETE left %q in the library: %v", m2Files[0].Path, statErr)
 		}
-		if got := recycledCopies(filepath.Base(m2Files[0].Path)); len(got) != 1 {
+		if got := recycledCopies(filepath.Base(m2Files[0].Path), payload2); len(got) != 1 {
 			t.Fatalf("single-file DELETE recycled %v; want the file in the recycle bin", got)
 		}
 		h.doAndValidate(t, http.MethodDelete, fmt.Sprintf("/api/v3/moviefile/%d", m2Files[0].ID), nil, http.StatusNotFound, "DELETE /api/v3/moviefile/{id}")
@@ -1266,7 +1268,8 @@ func TestAPIv3ContractAndBehavior(t *testing.T) {
 
 		// A bulk DELETE with an existing and a missing id deletes the existing one.
 		src3File := filepath.Join(src2Dir, "Interstellar.2014.2160p.BluRay.x265-GROUP.mkv")
-		if err := os.WriteFile(src3File, make([]byte, 4096), 0o640); err != nil {
+		payload3 := bytes.Repeat([]byte{'3'}, 4096)
+		if err := os.WriteFile(src3File, payload3, 0o640); err != nil {
 			t.Fatalf("write src3File: %v", err)
 		}
 		_ = os.Chtimes(src3File, past, past)
@@ -1284,7 +1287,7 @@ func TestAPIv3ContractAndBehavior(t *testing.T) {
 		if _, statErr := os.Stat(m2Files[0].Path); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("bulk DELETE left %q in the library: %v", m2Files[0].Path, statErr)
 		}
-		if got := recycledCopies(filepath.Base(m2Files[0].Path)); len(got) != 1 {
+		if got := recycledCopies(filepath.Base(m2Files[0].Path), payload3); len(got) != 1 {
 			t.Fatalf("bulk DELETE recycled %v; want the file in the recycle bin", got)
 		}
 		// m2 has no file left; give the movie delete below one again.
