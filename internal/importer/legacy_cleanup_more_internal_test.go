@@ -260,10 +260,19 @@ func TestStartupDoesNotPublishAStageOnTheProofOfItsSourceRemoval(t *testing.T) {
 func TestStartupDoesNotPublishAStageThatIsAnotherFile(t *testing.T) {
 	e := newLegacyEnv(t)
 	dest, backup, stage, source, key := e.legacyStagedReplacement()
-	if err := os.Remove(stage); err != nil {
+	// The recorded stage stays alive aside, so its inode cannot be reused,
+	// and the new file at its path matches it in all but inode.
+	info, err := os.Stat(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(stage, stage+".aside"); err != nil {
 		t.Fatal(err)
 	}
 	e.write(filepath.Join(strings.TrimPrefix(filepath.Dir(stage), e.dir+string(filepath.Separator)), filepath.Base(stage)), "neu")
+	if err := os.Chtimes(stage, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
 	r := e.startup("")
 	e.keptUnchanged(r, key, backup, stage, source)
 	if exists(t, dest) {
