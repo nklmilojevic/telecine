@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -80,11 +81,14 @@ func TestDeleteMovieFileKeepsTheFileWhenTheCatalogCannotForgetIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	video := e.cataloguedFile()
-	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err == nil {
-		t.Fatal("DeleteMovieFile succeeded although the catalog refused to forget the file")
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("DeleteMovieFile = %v; want the catalog trigger's refusal", err)
 	}
 	if b, err := os.ReadFile(video); err != nil || string(b) != "video" {
 		t.Fatalf("video = %q, %v; want it kept while catalogued", b, err)
+	}
+	if e.cataloguedFile() != video {
+		t.Fatal("the refused delete changed the catalogued path")
 	}
 }
 
@@ -126,8 +130,14 @@ func TestDeleteMovieFileWaitingOnAMoveDeletesTheMovedFile(t *testing.T) {
 	open := func() { once.Do(func() { close(release) }) }
 	t.Cleanup(open)
 	moved := make(chan error, 1)
+	cur, err := e.svc.GetMovie(ctx, e.movieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, next := cur.Path, *cur
+	next.RootFolderPath, next.Path = filepath.Dir(dest), dest
 	go func() {
-		_, err := e.move(dest)
+		_, err := e.svc.UpdateMovieWithMove(ctx, next, library.MovieUpdateOptions{ExpectedOldPath: &old, MoveFiles: true})
 		moved <- err
 	}()
 	select {
@@ -143,9 +153,17 @@ func TestDeleteMovieFileWaitingOnAMoveDeletesTheMovedFile(t *testing.T) {
 		t.Fatalf("the delete did not wait for the move: %v", err)
 	}
 	open()
-	for _, done := range []chan error{moved, deleted} {
-		if err := <-done; err != nil {
-			t.Fatal(err)
+	for _, op := range []struct {
+		name string
+		done chan error
+	}{{"move", moved}, {"delete", deleted}} {
+		select {
+		case err := <-op.done:
+			if err != nil {
+				t.Fatalf("%s: %v", op.name, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("the %s did not finish once the gate opened", op.name)
 		}
 	}
 	e.assertForgotten()
@@ -199,7 +217,7 @@ func TestDeleteMovieFileDeletesAFileUnderTheMoviesRootFolderOnceItIsUnregistered
 	assertGone(t, video)
 }
 
-func TestDeleteMovieFileReportsAFileTheRecycleBinRefusedAndKeepsIt(t *testing.T) {
+func TestDeleteMovieFileRecyclesUnderAFreshNameWhenAnotherFileTakesItsTarget(t *testing.T) {
 	var taken string
 	e := newMoveEnv(t, func(rootB string) fsjournal.FS {
 		return hookfs.CrossDevice(rootB, func(_, _, to string) error {
@@ -215,12 +233,17 @@ func TestDeleteMovieFileReportsAFileTheRecycleBinRefusedAndKeepsIt(t *testing.T)
 	taken = filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv")
 	video := e.cataloguedFile()
 
-	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err == nil {
-		t.Fatal("DeleteMovieFile reported success although the journal kept the file")
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile with a taken recycle name: %v", err)
 	}
 	e.assertForgotten()
-	assertContent(t, video, "video")
+	assertGone(t, video)
 	assertContent(t, taken, "other")
+	stamped, err := filepath.Glob(filepath.Join(bin, "Arrival (2016)", "Arrival (2016).*.mkv"))
+	if err != nil || len(stamped) != 1 {
+		t.Fatalf("recycled copies under a fresh name = %v, %v; want one", stamped, err)
+	}
+	assertContent(t, stamped[0], "video")
 }
 
 func TestDeleteMovieFileRefusesAFileInTheRecycleBinOutsideTheMovieRoots(t *testing.T) {
@@ -278,6 +301,9 @@ func TestDeleteMovieFileRefusesARecycleBinWithAParentStepBeforeCreatingIt(t *tes
 		t.Fatal("DeleteMovieFile accepted a recycle bin with a parent step")
 	}
 	assertContent(t, video, "video")
+	if e.cataloguedFile() != video {
+		t.Fatal("the refused delete changed the catalogued path")
+	}
 	for _, p := range []string{filepath.Join(base, "recycle"), filepath.Join(base, "elsewhere", "recycle")} {
 		assertGone(t, p)
 	}

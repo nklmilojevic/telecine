@@ -283,6 +283,11 @@ func (s *Service) AddMovie(ctx context.Context, req AddMovieRequest) (*domain.Mo
 		return nil, err
 	}
 	movie.Path = moviePath
+	// A delete of another movie that committed but has not finished may
+	// still remove files here once replayed.
+	if err := settleOpsUnder(ctx, s.store, s.fs, s.nowFn, moviePath, fsjournal.Media{}); err != nil {
+		return nil, err
+	}
 
 	tags := dedupeInt64s(req.Tags)
 	altTitles := dedupeAltTitles(movie.AlternateTitles)
@@ -602,6 +607,13 @@ func (s *Service) checkMovieImportCleanupBeforePathChange(ctx context.Context, m
 	if filepath.Clean(oldPath) == filepath.Clean(newPath) {
 		return nil
 	}
+	// The caller holds this movie's lock, so another media's unfinished
+	// operations under the new path are refused rather than settled here.
+	if others, err := openOpsUnder(ctx, s.store, newPath, fsjournal.Movie(movieID)); err != nil {
+		return err
+	} else if len(others) > 0 {
+		return fmt.Errorf("%w: unfinished file operations of %s still change files under %q", ErrInvalidRootFolder, others[0], newPath)
+	}
 	pending, err := importer.MovieCleanupPending(ctx, s.store, movieID)
 	if err != nil {
 		return err
@@ -675,14 +687,13 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 	if target == "" {
 		return s.store.WithDurableTx(ctx, commit)
 	}
-	roots, err := configuredRootFolders(ctx, s.store)
+	// The roots movieDirToDelete validated the folder against, the stored
+	// root included once no root folder is configured.
+	roots, _, err := deletionRootFolders(ctx, s.store, existing.RootFolderPath)
 	if err != nil {
 		return err
 	}
-	bin, err := recycleBin(importer.MovieRecycleBin(ctx, s.store.ReadQueries()))
-	if err != nil {
-		return err
-	}
+	bin := func() (string, error) { return recycleBin(importer.MovieRecycleBin(ctx, s.store.ReadQueries())) }
 	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, target: target, folder: true, commit: commit}.run(ctx)
 }
 

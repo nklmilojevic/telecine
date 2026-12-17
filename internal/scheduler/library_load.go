@@ -13,7 +13,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/organizer"
-	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -323,72 +322,6 @@ func (s *Service) loadDownloadClientEntries(ctx context.Context) ([]downloadClie
 	return out, nil
 }
 
-type blocklistMetadata struct {
-	sourceTitle string
-	quality     domain.QualityModel
-	languages   []domain.Language
-	indexerName string
-	infoHash    string
-	pubDateNull sql.NullString
-}
-
-func buildBlocklistMetadata(
-	downloadID, title string,
-	protocol domain.Protocol,
-	indexerName string,
-	trackedQuality *domain.QualityModel,
-	dlHistory []domain.HistoryEvent,
-) blocklistMetadata {
-	sourceTitle := strings.TrimSpace(title)
-	quality := parser.ParseQuality(sourceTitle)
-	if trackedQuality != nil && trackedQuality.Quality.ID != 0 {
-		quality = *trackedQuality
-	}
-	langs := parser.ParseLanguages(sourceTitle)
-	var infoHash string
-	var pubDateNull sql.NullString
-
-	if grabbed := latestHistoryEventOfType(dlHistory, domain.HistoryEventGrabbed); grabbed != nil {
-		if strings.TrimSpace(grabbed.SourceTitle) != "" {
-			sourceTitle = grabbed.SourceTitle
-		}
-		if grabbed.Quality.Quality.ID != 0 {
-			quality = grabbed.Quality
-		}
-		if len(grabbed.Languages) > 0 {
-			langs = grabbed.Languages
-		}
-		if idx := grabbed.Data["indexer"]; idx != "" {
-			indexerName = idx
-		}
-		if h := grabbed.Data["torrentInfoHash"]; h != "" {
-			infoHash = strings.ToUpper(h)
-		}
-		if pd := strings.TrimSpace(grabbed.Data["publishedDate"]); pd != "" {
-			pubDateNull = sql.NullString{String: pd, Valid: true}
-		}
-	}
-
-	if infoHash == "" && protocol == domain.ProtocolTorrent && isHexHash(downloadID) {
-		infoHash = strings.ToUpper(strings.TrimSpace(downloadID))
-	}
-	if len(langs) == 0 {
-		langs = []domain.Language{domain.LanguageUnknown}
-	}
-	if sourceTitle == "" {
-		sourceTitle = downloadID
-	}
-
-	return blocklistMetadata{
-		sourceTitle: sourceTitle,
-		quality:     quality,
-		languages:   langs,
-		indexerName: indexerName,
-		infoHash:    infoHash,
-		pubDateNull: pubDateNull,
-	}
-}
-
 func (s *Service) loadNotifications(ctx context.Context) ([]domain.NotificationConfig, error) {
 	rows, err := s.store.ReadQueries().ListNotifications(ctx)
 	if err != nil {
@@ -516,6 +449,43 @@ func (s *Service) loadRootFolders(ctx context.Context) ([]string, error) {
 		add(p)
 	}
 	return roots, nil
+}
+
+// loadMediaRootFolders returns the root folders of mediaType: those
+// registered for it and the configured ones. With neither, it is every
+// registered root, as before roots had a media type.
+func (s *Service) loadMediaRootFolders(ctx context.Context, mediaType domain.MediaType) ([]string, error) {
+	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list root folders: %w", err)
+	}
+	var typed, all []string
+	seenTyped, seenAll := make(map[string]struct{}), make(map[string]struct{})
+	add := func(dst *[]string, seen map[string]struct{}, p string) {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		if _, ok := seen[cleaned]; ok {
+			return
+		}
+		seen[cleaned] = struct{}{}
+		*dst = append(*dst, cleaned)
+	}
+	for _, r := range rows {
+		add(&all, seenAll, r.Path)
+		if strings.EqualFold(r.MediaType, string(mediaType)) {
+			add(&typed, seenTyped, r.Path)
+		}
+	}
+	for _, p := range s.rootFolders {
+		add(&typed, seenTyped, p)
+	}
+	if len(typed) > 0 {
+		return typed, nil
+	}
+	return all, nil
 }
 
 func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {
@@ -685,19 +655,6 @@ func parseSeasonPackUpgradeType(raw string) decision.SeasonPackUpgradeType {
 	default:
 		return decision.SeasonPackUpgradeAll
 	}
-}
-
-func latestHistoryEventOfType(events []domain.HistoryEvent, eventType domain.HistoryEventType) *domain.HistoryEvent {
-	var latest *domain.HistoryEvent
-	for i := range events {
-		if events[i].EventType != eventType {
-			continue
-		}
-		if latest == nil || events[i].Date.After(latest.Date) {
-			latest = &events[i]
-		}
-	}
-	return latest
 }
 
 type downloadClientEntry struct {

@@ -42,7 +42,7 @@ var legalDownloadJobTransitions = map[domain.DownloadJobEvent]map[domain.Downloa
 	},
 	domain.DownloadJobIgnore: {
 		grabbed: ignored, downloading: ignored, completed: ignored, importing: ignored,
-		importBlocked: ignored, imported: ignored, failed: ignored,
+		importBlocked: ignored, imported: ignored, failed: ignored, removalAuthorised: ignored,
 	},
 	domain.DownloadJobVanish: {
 		grabbed: gone, downloading: gone, completed: gone, importing: gone,
@@ -112,8 +112,8 @@ func TestEveryDownloadJobStateEventPairIsLegalOnlyWhereTheDesignSaysSo(t *testin
 			})
 		}
 	}
-	if legal != 39 {
-		t.Fatalf("%d legal pairs, want the design's 39", legal)
+	if legal != 40 {
+		t.Fatalf("%d legal pairs, want the design's 40", legal)
 	}
 }
 
@@ -257,7 +257,6 @@ func TestDownloadJobStatesMapOntoTheUnchangedWireStates(t *testing.T) {
 		imported:          domain.TrackedDownloadStateImported,
 		removalAuthorised: domain.TrackedDownloadStateImported,
 		failed:            domain.TrackedDownloadStateFailed,
-		ignored:           domain.TrackedDownloadStateIgnored,
 	}
 	for _, s := range domain.AllDownloadJobStates() {
 		wire, shown := s.Wire()
@@ -345,13 +344,37 @@ func TestAUserRemovalIsBoundToTheItemTheUserSaw(t *testing.T) {
 	if next, err := unknown.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" {
 		t.Fatalf("dropping a user removal of unknown generation = %+v, %v; want ignored", next, err)
 	}
+	// The user may dismiss any authorised removal that is stuck, and the
+	// client may refuse one as read-only: it is dropped, and the item
+	// stays in its client.
+	bound := domain.DownloadJobFacts{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser}
+	if next, err := bound.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" || next.Generation != gen {
+		t.Fatalf("dropping a user removal of a known generation = %+v, %v; want ignored", next, err)
+	}
 	for _, j := range []domain.DownloadJobFacts{
-		{State: removalAuthorised, Generation: gen, Removal: domain.DownloadJobRemovalUser},
 		{State: removalAuthorised, Removal: domain.DownloadJobRemovalFailed},
 		facts(removalAuthorised),
 	} {
-		if _, err := j.Next(domain.DownloadJobIgnore, ""); !errors.Is(err, domain.ErrInvalidStateTransition) {
-			t.Errorf("ignore on %+v: %v, want ErrInvalidStateTransition", j, err)
+		if next, err := j.Next(domain.DownloadJobIgnore, ""); err != nil || next.State != ignored || next.Removal != "" {
+			t.Errorf("ignore on %+v = %+v, %v; want ignored with the removal dropped", j, next, err)
 		}
+	}
+}
+
+// An authorised removal is shown by its authority: an import's as
+// imported, a failed download's or a user's as failed.
+func TestAnAuthorisedRemovalIsShownByItsAuthority(t *testing.T) {
+	for removal, want := range map[domain.DownloadJobRemoval]domain.TrackedDownloadState{
+		domain.DownloadJobRemovalImport: domain.TrackedDownloadStateImported,
+		domain.DownloadJobRemovalFailed: domain.TrackedDownloadStateFailed,
+		domain.DownloadJobRemovalUser:   domain.TrackedDownloadStateFailed,
+	} {
+		wire, shown := domain.DownloadJobFacts{State: removalAuthorised, Removal: removal}.Wire()
+		if wire != want || shown != (want != "") {
+			t.Errorf("removal by %s = %q shown=%v, want %q", removal, wire, shown, want)
+		}
+	}
+	if _, shown := (domain.DownloadJobFacts{State: ignored}).Wire(); shown {
+		t.Error("an ignored job is shown")
 	}
 }

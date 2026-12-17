@@ -1,0 +1,84 @@
+package importer_test
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/importer"
+)
+
+// A literal backslash is part of a name on Linux and macOS, not a separator,
+// so a bin named with backslashes around two dots is no parent step.
+func TestMkdirAllSyncedAcceptsBackslashesInANativeName(t *testing.T) {
+	base := t.TempDir()
+	bin := filepath.Join(base, `archive\..\recycled`)
+	if err := importer.MkdirAllSynced(fsjournal.OS{}, bin); err != nil {
+		t.Fatalf("MkdirAllSynced(%q): %v", bin, err)
+	}
+	if info, err := os.Stat(bin); err != nil || !info.IsDir() {
+		t.Fatalf("bin = %v, %v", info, err)
+	}
+	if err := importer.MkdirAllSynced(fsjournal.OS{}, base+"/a/../b"); err == nil {
+		t.Fatal("a real parent step was accepted")
+	}
+}
+
+// An existing bin below a parent the service may search but not list is
+// still usable.
+func TestMkdirAllSyncedAcceptsAnExistingBinBelowASearchOnlyParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	parent := filepath.Join(t.TempDir(), "private")
+	bin := filepath.Join(parent, "recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o750) })
+	if err := importer.MkdirAllSynced(fsjournal.OS{}, bin); err != nil {
+		t.Fatalf("MkdirAllSynced below a search-only parent: %v", err)
+	}
+	// A bin that must still be created there is not.
+	if err := importer.MkdirAllSynced(fsjournal.OS{}, filepath.Join(parent, "new")); err == nil {
+		t.Fatal("created an entry in a parent it cannot read")
+	}
+	if _, err := os.Lstat(filepath.Join(parent, "new")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused bin left an entry it could not make durable: %v", err)
+	}
+}
+
+// A relative recycle bin keeps working: an upgrade recycles into it,
+// resolved against the working directory.
+func TestARelativeRecycleBinStillTakesReplacedFiles(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	t.Chdir(filepath.Dir(env.recycleDir))
+	imp := newTestImporter(env, func(c *importer.Config) { c.RecycleBinPath = filepath.Base(env.recycleDir) })
+	for i, name := range []string{"Arrival.2016.720p.WEB-DL.x264-OLD", "Arrival.2016.1080p.BluRay.x264-NEW"} {
+		src := filepath.Join(env.downloadDir, name+".mkv")
+		generateTestVideo(t, src, 2+i, env.now.Add(-time.Minute))
+		res, err := imp.ImportDownload(ctx, importer.ImportRequest{DownloadID: name, Title: name, SourcePath: src, MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent})
+		if err != nil {
+			t.Fatalf("import %s: %v", name, err)
+		}
+		if i == 1 && (len(res.RecycledFiles) != 1 || !filepath.IsAbs(res.RecycledFiles[0])) {
+			t.Fatalf("recycled = %v; want the replaced file in the bin", res.RecycledFiles)
+		}
+		if i == 1 {
+			if rel, err := filepath.Rel(mustEvalPath(t, env.recycleDir), mustEvalPath(t, res.RecycledFiles[0])); err != nil || filepath.IsAbs(rel) || rel[:2] == ".." {
+				t.Fatalf("recycled to %q, outside %q", res.RecycledFiles[0], env.recycleDir)
+			}
+		}
+	}
+}

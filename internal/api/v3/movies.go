@@ -565,7 +565,10 @@ func (s *Server) handleDeleteMovie(w http.ResponseWriter, r *http.Request) {
 		DeleteFiles:        parseBoolQuery(r, "deleteFiles", false),
 		AddImportExclusion: parseBoolQuery(r, "addImportExclusion", false),
 	}
-	if err := s.library.DeleteMovie(r.Context(), id, opts); err != nil {
+	if err := s.library.DeleteMovie(r.Context(), id, opts); errors.Is(err, library.ErrDeleteUnfinished) {
+		writeDeleteUnfinished(w, err)
+		return
+	} else if err != nil {
 		if errors.Is(err, library.ErrMovieNotFound) {
 			writeError(w, http.StatusNotFound, "Movie not found", s.redactor)
 			return
@@ -682,6 +685,11 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		if err == nil && shouldMove {
 			_, _, err = s.library.ValidateStoredMovieMove(ctx, updated.ID, existing.Path, updated.Path)
 		}
+		if err == nil && shouldMove {
+			// A refusal checked only under the movie's lock would stop the
+			// request after earlier movies had already moved.
+			err = library.RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), updated.ID, existing.Path, updated.Path)
+		}
 		if err != nil {
 			s.writeMovieMutationError(w, err, MovieResource{
 				ID:               updated.ID,
@@ -752,11 +760,19 @@ func (s *Server) handleMovieEditorDelete(w http.ResponseWriter, r *http.Request)
 		DeleteFiles:        req.DeleteFiles != nil && *req.DeleteFiles,
 		AddImportExclusion: req.AddImportExclusion != nil && *req.AddImportExclusion,
 	}
+	var unfinished []error
 	for _, movieID := range req.MovieIDs {
-		if err := s.library.DeleteMovie(r.Context(), movieID, opts); err != nil && !errors.Is(err, library.ErrMovieNotFound) {
+		err := s.library.DeleteMovie(r.Context(), movieID, opts)
+		if errors.Is(err, library.ErrDeleteUnfinished) {
+			unfinished = append(unfinished, err)
+		} else if err != nil && !errors.Is(err, library.ErrMovieNotFound) {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
 		}
+	}
+	if len(unfinished) > 0 {
+		writeDeleteUnfinished(w, errors.Join(unfinished...))
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
@@ -1218,7 +1234,10 @@ func (s *Server) handleDeleteMovieFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "library service is not configured", s.redactor)
 		return
 	}
-	if err := s.library.DeleteMovieFile(r.Context(), id); err != nil {
+	if err := s.library.DeleteMovieFile(r.Context(), id); errors.Is(err, library.ErrDeleteUnfinished) {
+		writeDeleteUnfinished(w, err)
+		return
+	} else if err != nil {
 		if errors.Is(err, library.ErrMovieFileNotFound) {
 			writeError(w, http.StatusNotFound, "Movie file not found", s.redactor)
 			return
@@ -1248,11 +1267,19 @@ func (s *Server) handleBulkDeleteMovieFiles(w http.ResponseWriter, r *http.Reque
 	}
 
 	ctx := r.Context()
+	var unfinished []error
 	for _, id := range req.MovieFileIDs {
-		if err := s.library.DeleteMovieFile(ctx, id); err != nil && !errors.Is(err, library.ErrMovieFileNotFound) {
+		err := s.library.DeleteMovieFile(ctx, id)
+		if errors.Is(err, library.ErrDeleteUnfinished) {
+			unfinished = append(unfinished, err)
+		} else if err != nil && !errors.Is(err, library.ErrMovieFileNotFound) {
 			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 			return
 		}
+	}
+	if len(unfinished) > 0 {
+		writeDeleteUnfinished(w, errors.Join(unfinished...))
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
@@ -2257,4 +2284,11 @@ func hasDotDotSegment(p string) bool {
 		}
 	}
 	return false
+}
+
+// writeDeleteUnfinished answers a delete whose catalog change committed
+// but whose files are not all off disk: the record is gone, so the client
+// must refresh, and message says what was kept or is still pending.
+func writeDeleteUnfinished(w http.ResponseWriter, err error) {
+	writeJSON(w, http.StatusAccepted, map[string]any{"message": err.Error()})
 }

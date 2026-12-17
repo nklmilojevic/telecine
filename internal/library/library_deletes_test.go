@@ -49,6 +49,9 @@ func TestDeleteMovieWithoutARecycleBinDeletesItsFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertGone(t, e.src)
+	if _, err := e.svc.GetMovie(e.ctx, e.movieID); !errors.Is(err, library.ErrMovieNotFound) {
+		t.Fatalf("movie after delete: %v", err)
+	}
 }
 
 func TestDeleteMovieKeepsItsFolderWhenTheCatalogCannotDeleteIt(t *testing.T) {
@@ -194,12 +197,22 @@ func TestDeleteEpisodeFileMovesTheFileIntoTheRecycleBin(t *testing.T) {
 
 func TestDeleteEpisodeFileKeepsTheFileWhenTheCatalogCannotForgetIt(t *testing.T) {
 	e := newTVEnv(t)
+	ep, err := e.st.WriteQueries().CreateEpisode(e.ctx, sqlc.CreateEpisodeParams{
+		SeriesID: e.series.ID, TvdbID: 1, SeasonNumber: 1, EpisodeNumber: 1, Title: "Good News About Hell",
+		AirDate: "2022-02-18", Monitored: 1, EpisodeFileID: sql.NullInt64{Int64: e.fileID, Valid: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	refuseDeletes(t, e.st, "episode_files")
 
 	if err := e.svc.DeleteEpisodeFile(e.ctx, e.fileID, true); err == nil {
 		t.Fatal("DeleteEpisodeFile succeeded although the catalog refused to forget the file")
 	}
 	assertContent(t, e.episode, "episode")
+	if got, err := e.st.ReadQueries().GetEpisode(e.ctx, ep.ID); err != nil || got.EpisodeFileID.Int64 != e.fileID {
+		t.Fatalf("episode after a refused delete = %+v, %v; want it still linked to file %d", got.EpisodeFileID, err, e.fileID)
+	}
 }
 
 func TestDeleteMovieRefusesAFolderHoldingASymlinkAndKeepsTheMovie(t *testing.T) {
@@ -220,6 +233,9 @@ func TestDeleteMovieRefusesAFolderHoldingASymlinkAndKeepsTheMovie(t *testing.T) 
 	}
 	assertContent(t, e.cataloguedFile(), "video")
 	assertContent(t, outside, "outside")
+	if got, err := os.Readlink(filepath.Join(e.src, "link.txt")); err != nil || got != outside {
+		t.Fatalf("link after a refused delete = %q, %v; want %q", got, err, outside)
+	}
 }
 
 func TestDeleteMovieKeepsTheMovieWhenItCannotRemoveItsFolder(t *testing.T) {

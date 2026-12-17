@@ -34,10 +34,11 @@ import type {
 	TagResource,
 	TaskResource
 } from './types';
-import { apiFetch, qs } from './api/client';
+import { apiFetch, qs, type DeleteResult } from './api/client';
 
 export {
 	ApiError,
+	type DeleteResult,
 	apiFetch,
 	clearStoredApiKey,
 	getStoredApiKey,
@@ -112,7 +113,7 @@ export const api = {
 			body: JSON.stringify(movie)
 		}),
 	deleteMovie: (id: number, deleteFiles = false, addImportExclusion = false) =>
-		apiFetch<Record<string, never>>(
+		apiFetch<DeleteResult | undefined>(
 			`/api/v3/movie/${id}${qs({ deleteFiles, addImportExclusion })}`,
 			{ method: 'DELETE' }
 		),

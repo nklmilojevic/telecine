@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/subtitle"
 )
 
@@ -55,6 +56,8 @@ func (s *Server) writeSubtitleErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error(), s.redactor)
 	case errors.Is(err, subtitle.ErrStaleMediaFile):
 		writeError(w, http.StatusConflict, err.Error(), s.redactor)
+	case errors.Is(err, fsjournal.ErrOutsideRoots):
+		writeError(w, http.StatusConflict, "the media's folder must be under a configured root folder: "+err.Error(), s.redactor)
 	case errors.Is(err, subtitle.ErrNoMediaFile), errors.Is(err, subtitle.ErrInvalidSubtitlePath), errors.Is(err, subtitle.ErrInvalidDownloadURL), errors.Is(err, subtitle.ErrProviderNotConfigured):
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 	case errors.Is(err, subtitle.ErrUnauthorized):

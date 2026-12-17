@@ -533,7 +533,7 @@ func (w *World) startup(ctx context.Context, st *store.Store, fsys fsjournal.FS)
 	}
 	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
 	r, err := importer.RecoverAtStartup(ctx, imp, w.DataDir)
-	return errors.Join(err, r.RootsErr, r.TempCleanupErr)
+	return errors.Join(err, r.RootsErr, r.RecycleBinErr, r.TempCleanupErr)
 }
 
 // recoverAndCheck checks the invariants after the first startup, then runs

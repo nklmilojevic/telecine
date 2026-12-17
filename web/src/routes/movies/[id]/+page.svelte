@@ -205,8 +205,12 @@
 		const visit = detailRoute.visit;
 		deleting = true;
 		try {
-			await api.deleteMovie(target.id, deleteFiles, addImportExclusion);
-			toastStore.success('Deleted movie', target.title);
+			const result = await api.deleteMovie(target.id, deleteFiles, addImportExclusion);
+			if (result?.message) {
+				toastStore.warning(`Deleted movie ${target.title}, but not all of its files`, result.message);
+			} else {
+				toastStore.success('Deleted movie', target.title);
+			}
 			if (visit === detailRoute.visit) {
 				deleteOpen = false;
 				await goto(resolve('/'));

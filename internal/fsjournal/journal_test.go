@@ -487,6 +487,110 @@ func TestAGroupCannotLeaveAFileItChanges(t *testing.T) {
 	assertContent(t, old, "old")
 }
 
+func TestImportedSourcesFollowEachPlacementThroughItsUpgrades(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	run := func(build func(g *fsjournal.Group)) {
+		t.Helper()
+		g := e.begin()
+		build(g)
+		e.applyAndCommit(g)
+		if _, err := g.Finish(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := e.write("downloads/A/a.mkv", "a"), e.write("downloads/A/b.mkv", "b")
+	extra := e.write("downloads/A/extra.nfo", "extra")
+	libA, libB := e.path("library/M/a.mkv"), e.path("library/M/b.mkv")
+	run(func(g *fsjournal.Group) {
+		g.Place(a, libA, fsjournal.PlaceLink)
+		g.Place(b, libB, fsjournal.PlaceLink)
+		g.Leave(extra)
+	})
+	up1 := e.write("downloads/U1/u.mkv", "upgrade one")
+	libU1 := e.path("library/M/u1.mkv")
+	run(func(g *fsjournal.Group) {
+		g.Place(up1, libU1, fsjournal.PlaceCopy)
+		g.Retire(libA, libU1)
+	})
+	up2 := e.write("downloads/U2/u.mkv", "upgrade two")
+	libU2 := e.path("library/M/u2.mkv")
+	run(func(g *fsjournal.Group) {
+		g.Place(up2, libU2, fsjournal.PlaceCopy)
+		g.Retire(libU1, libU2)
+	})
+	placed, err := fsjournal.ImportedSources(ctx, e.st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil || len(placed) != 4 {
+		t.Fatalf("imported sources = %+v, %v; want four placements", placed, err)
+	}
+	describes := func(id fsjournal.Identity, path string) bool {
+		info, err := os.Lstat(path)
+		return err == nil && id.Describes(info)
+	}
+	first, second := placed[0], placed[1]
+	if first.Src != a || len(first.Successors) != 2 || !describes(first.Successors[1], libU2) {
+		t.Fatalf("first placement = %+v, want two successors ending at %q", first, libU2)
+	}
+	if second.Src != b || len(second.Successors) != 0 {
+		t.Fatalf("second placement = %+v, want no successors", second)
+	}
+	for _, p := range placed[:2] {
+		if len(p.Left) != 1 || p.Left[0].Path != extra {
+			t.Fatalf("placement of %q left %+v, want %q", p.Src, p.Left, extra)
+		}
+	}
+	if placed[2].Src != up1 || len(placed[2].Successors) != 1 || !describes(placed[2].Successors[0], libU2) || len(placed[2].Left) != 0 {
+		t.Fatalf("upgrade placement = %+v, want one successor at %q and nothing left", placed[2], libU2)
+	}
+}
+
+func TestALeftFileIsPinnedAsItWasAtIntend(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/R/movie.mkv", "release")
+	extra := e.write("downloads/R/extra.nfo", "original")
+	original, err := os.Lstat(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := e.begin()
+	g.Place(src, e.path("library/M/movie.mkv"), fsjournal.PlaceLink)
+	g.Leave(extra)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The left file is replaced after Intend.
+	if err := os.Rename(extra, extra+".orig"); err != nil {
+		t.Fatal(err)
+	}
+	e.write("downloads/R/extra.nfo", "replacement")
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, extra, "replacement")
+	placed, err := fsjournal.ImportedSources(ctx, e.st.ReadQueries(), fsjournal.Movie(movieID))
+	if err != nil || len(placed) != 1 || len(placed[0].Left) != 1 {
+		t.Fatalf("imported sources = %+v, %v", placed, err)
+	}
+	left := placed[0].Left[0].ID
+	now, err := os.Lstat(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !left.Describes(original) || left.Describes(now) {
+		t.Fatalf("left identity %+v describes the original %v and the replacement %v; want only the original", left, left.Describes(original), left.Describes(now))
+	}
+	if ok, err := left.HoldsContent(ctx, extra, now); err != nil || ok {
+		t.Fatalf("left identity holds the replacement's content: %v, %v", ok, err)
+	}
+}
+
 // A group that rolls back records nothing it left: only a committed
 // group's leftovers are read, and each failed retry would add rows.
 func TestAGroupThatRollsBackRecordsNoLeftFiles(t *testing.T) {

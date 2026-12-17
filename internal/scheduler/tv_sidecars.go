@@ -200,7 +200,10 @@ func (s *Service) checkUninstalledTVSidecars(
 	sourceVideos = slices.DeleteFunc(sourceVideos, importer.HasSampleName)
 	isSingleVideo := len(sourceVideos) == 1 || (len(sourceVideos) == 0 && len(impRes.ImportedFiles) == 1)
 	claimed := make(map[string]bool)
-	var planned []string
+	// Each matched subtitle with its destination; aliases are found across
+	// all of them before installed copies are set aside.
+	type sidecarMatch struct{ src, dest string }
+	var matches []sidecarMatch
 
 	for _, impFile := range impRes.ImportedFiles {
 		if !impFile.AlreadyImported || len(impFile.Episodes) == 0 {
@@ -277,18 +280,41 @@ func (s *Service) checkUninstalledTVSidecars(
 			}
 
 			claimed[sidecarSrc] = true
-			// An identical installed copy needs no transfer and no binding; this
-			// branch never transfers, it only reports subtitles still left to install.
-			if installedSidecarMatchesSource(sidecarSrc, sidecarDest) {
-				continue
-			}
-			planned = append(planned, sidecarSrc)
+			matches = append(matches, sidecarMatch{src: sidecarSrc, dest: sidecarDest})
+		}
+	}
+	// Two different subtitles that belong at one destination cannot both be
+	// installed there: copying one and then the other would only trade
+	// which one blocks the download. The user chooses.
+	byDest := make(map[string]string, len(matches))
+	for _, m := range matches {
+		if other, ok := byDest[m.dest]; ok && !sameSidecarContent(other, m.src) {
+			return fmt.Errorf("%w: subtitles %q and %q both belong at %q; keep the right one there and move the other out of the download", errUninstalledTVSidecar, other, m.src, m.dest)
+		}
+		byDest[m.dest] = m.src
+	}
+	var planned []string
+	for _, m := range matches {
+		// An identical installed copy needs no transfer and no binding; this
+		// branch never transfers, it only reports subtitles still left to install.
+		if !installedSidecarMatchesSource(m.src, m.dest) {
+			planned = append(planned, m.src)
 		}
 	}
 	if len(planned) > 0 {
 		return fmt.Errorf("%w: verify which video %q belongs to, then copy it beside that video with the matching filename stem", errUninstalledTVSidecar, planned[0])
 	}
 	return nil
+}
+
+// sameSidecarContent reports whether two subtitle files hold the same bytes.
+func sameSidecarContent(a, b string) bool {
+	ha, err := regularSidecarSHA256(a)
+	if err != nil {
+		return false
+	}
+	hb, err := regularSidecarSHA256(b)
+	return err == nil && ha == hb
 }
 
 func installedSidecarMatchesSource(source, dest string) bool {

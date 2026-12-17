@@ -10,7 +10,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/library"
 	"github.com/nklmilojevic/telecine/internal/organizer"
-	"github.com/nklmilojevic/telecine/internal/scheduler"
 )
 
 // PingResource matches Radarr's PingResource schema.
@@ -1572,7 +1571,7 @@ func trackedDownloadToQueueResource(
 		estCompletion = &est
 	}
 	return QueueResource{
-		ID:                                  scheduler.QueueItemID(td.DownloadClientID, td.ID),
+		ID:                                  td.QueueID,
 		MovieID:                             td.MovieID,
 		Movie:                               movie,
 		Languages:                           languagesToDTO(langs),

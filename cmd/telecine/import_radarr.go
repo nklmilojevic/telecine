@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
 	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -165,10 +166,25 @@ type telecineImportPathOpts struct {
 	preserveAPIKey     bool
 	dataDirSet         bool
 	telecineDBPathSet  bool
+	// beforeWrite, when set, runs after the destination's lock and
+	// rotation checks and before its config is written or its database
+	// opened; an error stops the import there.
+	beforeWrite func() error
 }
 
 func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpts, lookupEnv func(string) (string, bool)) (config.Config, config.Config, string, func(), error) {
+	beforeWrite := func() error {
+		if opts.beforeWrite == nil {
+			return nil
+		}
+		return opts.beforeWrite()
+	}
 	if opts.dryRun || !opts.preserveAPIKey {
+		if !opts.dryRun {
+			if err := beforeWrite(); err != nil {
+				return config.Config{}, config.Config{}, "", nil, err
+			}
+		}
 		cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, opts.dryRun)
 		return cfg, base, path, func() {}, err
 	}
@@ -184,6 +200,10 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 	if err := store.CheckNoPendingAPIKeyRotationInFile(ctx, resolved.DBPath); err != nil {
 		unlock()
 		return config.Config{}, config.Config{}, "", nil, fmt.Errorf("check target API key rotation: %w", err)
+	}
+	if err := beforeWrite(); err != nil {
+		unlock()
+		return config.Config{}, config.Config{}, "", nil, err
 	}
 	cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, false)
 	if err == nil && cfg.DBPath != resolved.DBPath {
@@ -281,8 +301,23 @@ func executeImportRadarr(
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
+	// An import the missing files would refuse must not first write the
+	// destination's config or create its database: it previews first.
+	var preview func() error
+	if !opts.dryRun && !opts.skipMissingFiles {
+		preview = func() error {
+			dry := opts
+			dry.dryRun, dry.preserveAPIKey = true, false
+			report, err := executeImportRadarr(ctx, dry, lookupEnv)
+			if err != nil {
+				return err
+			}
+			return migrationfiles.Confirmed(report.MissingFiles, false, "")
+		}
+	}
 
 	cfg, initBase, telecineCfgPath, unlock, err := prepareTelecineImportConfig(ctx, telecineImportPathOpts{
+		beforeWrite:        preview,
 		telecineConfigPath: opts.telecineConfigPath,
 		dataDir:            opts.dataDir,
 		telecineDBPath:     opts.telecineDBPath,

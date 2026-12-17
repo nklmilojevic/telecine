@@ -13,7 +13,7 @@ import type {
 	SonarrReleaseResource,
 	TVNamingConfigResource
 } from '../types';
-import { apiFetch, qs } from './client';
+import { apiFetch, qs, type DeleteResult } from './client';
 
 function normalizePaged<T>(data: PagingResource<T> | T[]): PagingResource<T> {
 	if (Array.isArray(data)) {
@@ -46,7 +46,7 @@ export const sonarrApi = {
 			body: JSON.stringify(series)
 		}),
 	deleteSeries: (id: number, deleteFiles = false) =>
-		apiFetch<Record<string, never>>(`/sonarr/api/v3/series/${id}${qs({ deleteFiles })}`, {
+		apiFetch<DeleteResult | undefined>(`/sonarr/api/v3/series/${id}${qs({ deleteFiles })}`, {
 			method: 'DELETE'
 		}),
 
@@ -61,7 +61,7 @@ export const sonarrApi = {
 			body: JSON.stringify({ episodeIds, monitored })
 		}),
 	deleteEpisodeFile: (id: number) =>
-		apiFetch<Record<string, never>>(`/sonarr/api/v3/episodefile/${id}`, {
+		apiFetch<DeleteResult | undefined>(`/sonarr/api/v3/episodefile/${id}`, {
 			method: 'DELETE'
 		}),
 

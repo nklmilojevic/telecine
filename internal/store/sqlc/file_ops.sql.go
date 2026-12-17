@@ -41,6 +41,20 @@ func (q *Queries) CommitFileOpGroup(ctx context.Context, groupID string) (int64,
 	return result.RowsAffected()
 }
 
+const countCommittedRemovalsOfPath = `-- name: CountCommittedRemovalsOfPath :one
+SELECT COUNT(*) FROM file_ops
+WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied'
+`
+
+// Committed removals and retirements of the file at src that have not run
+// yet: the journal deletes that file once it finishes or replays them.
+func (q *Queries) CountCommittedRemovalsOfPath(ctx context.Context, src string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countCommittedRemovalsOfPath, src)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countOpenFileOpsForMedia = `-- name: CountOpenFileOpsForMedia :one
 SELECT COUNT(*) FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied')
@@ -53,6 +67,22 @@ type CountOpenFileOpsForMediaParams struct {
 
 func (q *Queries) CountOpenFileOpsForMedia(ctx context.Context, arg CountOpenFileOpsForMediaParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countOpenFileOpsForMedia, arg.MediaType, arg.MediaID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countOpenRecycleTargets = `-- name: CountOpenRecycleTargets :one
+SELECT COUNT(*) FROM file_ops
+WHERE status IN ('intent', 'applied') AND recycle_to <> ''
+  AND lower(recycle_to) = lower(?1)
+`
+
+// Open ops of any group that will recycle a file to path, compared
+// without case: a bin on a case-insensitive filesystem has one entry for
+// names that differ only in case.
+func (q *Queries) CountOpenRecycleTargets(ctx context.Context, path string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countOpenRecycleTargets, path)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -74,9 +104,9 @@ func (q *Queries) CountRefusedRemovalsOfPath(ctx context.Context, src string) (i
 const insertFileOp = `-- name: InsertFileOp :one
 INSERT INTO file_ops (
     group_id, seq, job_id, media_type, media_id, kind, place_mode,
-    src, dst, hold_path, recycle_to, roots, src_identity, dst_identity, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
-RETURNING id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at
+    src, dst, hold_path, recycle_to, roots, src_identity, dst_identity, ancillary, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
+RETURNING id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary
 `
 
 type InsertFileOpParams struct {
@@ -94,6 +124,7 @@ type InsertFileOpParams struct {
 	Roots       string        `json:"roots"`
 	SrcIdentity string        `json:"src_identity"`
 	DstIdentity string        `json:"dst_identity"`
+	Ancillary   int64         `json:"ancillary"`
 	CreatedAt   string        `json:"created_at"`
 }
 
@@ -113,6 +144,7 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 		arg.Roots,
 		arg.SrcIdentity,
 		arg.DstIdentity,
+		arg.Ancillary,
 		arg.CreatedAt,
 	)
 	var i FileOp
@@ -136,6 +168,7 @@ func (q *Queries) InsertFileOp(ctx context.Context, arg InsertFileOpParams) (Fil
 		&i.Status,
 		&i.CreatedAt,
 		&i.FinishedAt,
+		&i.Ancillary,
 	)
 	return i, err
 }
@@ -156,7 +189,7 @@ func (q *Queries) InsertFileOpLeftover(ctx context.Context, arg InsertFileOpLeft
 }
 
 const listCommittedFileOpsForMedia = `-- name: ListCommittedFileOpsForMedia :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('applied', 'done')
 ORDER BY group_id, seq
 `
@@ -195,6 +228,7 @@ func (q *Queries) ListCommittedFileOpsForMedia(ctx context.Context, arg ListComm
 			&i.Status,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.Ancillary,
 		); err != nil {
 			return nil, err
 		}
@@ -210,7 +244,7 @@ func (q *Queries) ListCommittedFileOpsForMedia(ctx context.Context, arg ListComm
 }
 
 const listCommittedPlacesForJob = `-- name: ListCommittedPlacesForJob :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops
 WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done')
 ORDER BY id
 `
@@ -244,6 +278,7 @@ func (q *Queries) ListCommittedPlacesForJob(ctx context.Context, jobID sql.NullI
 			&i.Status,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.Ancillary,
 		); err != nil {
 			return nil, err
 		}
@@ -285,8 +320,47 @@ func (q *Queries) ListFileOpLeftovers(ctx context.Context, groupID string) ([]Fi
 	return items, nil
 }
 
+const listFileOpLeftoversForMedia = `-- name: ListFileOpLeftoversForMedia :many
+SELECT l.group_id, l.path, l.identity FROM file_op_leftovers l
+WHERE l.group_id IN (
+  SELECT f.group_id FROM file_ops f
+  WHERE f.media_type = ?1 AND f.media_id = ?2
+    AND f.kind = 'place' AND f.status IN ('applied', 'done')
+)
+ORDER BY l.group_id, l.path
+`
+
+type ListFileOpLeftoversForMediaParams struct {
+	MediaType string `json:"media_type"`
+	MediaID   int64  `json:"media_id"`
+}
+
+// Files left by the committed groups of a media that placed a file.
+func (q *Queries) ListFileOpLeftoversForMedia(ctx context.Context, arg ListFileOpLeftoversForMediaParams) ([]FileOpLeftover, error) {
+	rows, err := q.db.QueryContext(ctx, listFileOpLeftoversForMedia, arg.MediaType, arg.MediaID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileOpLeftover{}
+	for rows.Next() {
+		var i FileOpLeftover
+		if err := rows.Scan(&i.GroupID, &i.Path, &i.Identity); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listFileOpsByGroup = `-- name: ListFileOpsByGroup :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops WHERE group_id = ? ORDER BY seq
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops WHERE group_id = ? ORDER BY seq
 `
 
 func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]FileOp, error) {
@@ -318,6 +392,7 @@ func (q *Queries) ListFileOpsByGroup(ctx context.Context, groupID string) ([]Fil
 			&i.Status,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.Ancillary,
 		); err != nil {
 			return nil, err
 		}
@@ -383,7 +458,7 @@ func (q *Queries) ListKeptByLegacyRecovery(ctx context.Context, mediaType string
 }
 
 const listOpenFileOps = `-- name: ListOpenFileOps :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops
 WHERE status IN ('intent', 'applied')
 ORDER BY group_id, seq
 `
@@ -417,6 +492,7 @@ func (q *Queries) ListOpenFileOps(ctx context.Context) ([]FileOp, error) {
 			&i.Status,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.Ancillary,
 		); err != nil {
 			return nil, err
 		}
@@ -432,7 +508,7 @@ func (q *Queries) ListOpenFileOps(ctx context.Context) ([]FileOp, error) {
 }
 
 const listOpenFileOpsForMedia = `-- name: ListOpenFileOpsForMedia :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied')
 ORDER BY group_id, seq
 `
@@ -471,6 +547,7 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 			&i.Status,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.Ancillary,
 		); err != nil {
 			return nil, err
 		}
@@ -486,7 +563,7 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 }
 
 const listRefusedSourceRemovalsForMedia = `-- name: ListRefusedSourceRemovalsForMedia :many
-SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at FROM file_ops f
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops f
 WHERE f.media_type = ?1 AND f.media_id = ?2
   AND f.kind = 'remove_source' AND f.status = 'aborted'
   AND NOT EXISTS (
@@ -532,6 +609,7 @@ func (q *Queries) ListRefusedSourceRemovalsForMedia(ctx context.Context, arg Lis
 			&i.Status,
 			&i.CreatedAt,
 			&i.FinishedAt,
+			&i.Ancillary,
 		); err != nil {
 			return nil, err
 		}
@@ -592,6 +670,26 @@ type SetFileOpRecycleIdentityParams struct {
 
 func (q *Queries) SetFileOpRecycleIdentity(ctx context.Context, arg SetFileOpRecycleIdentityParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setFileOpRecycleIdentity, arg.RecycleIdentity, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setFileOpRecycleTarget = `-- name: SetFileOpRecycleTarget :execrows
+UPDATE file_ops SET recycle_to = ?, recycle_identity = '{}'
+WHERE id = ? AND status = 'applied'
+`
+
+type SetFileOpRecycleTargetParams struct {
+	RecycleTo string `json:"recycle_to"`
+	ID        int64  `json:"id"`
+}
+
+// Points a committed recycle at a new free name after another file took
+// its target; the copy recorded for the old target no longer applies.
+func (q *Queries) SetFileOpRecycleTarget(ctx context.Context, arg SetFileOpRecycleTargetParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setFileOpRecycleTarget, arg.RecycleTo, arg.ID)
 	if err != nil {
 		return 0, err
 	}

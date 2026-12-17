@@ -1,0 +1,369 @@
+package library_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
+	"github.com/nklmilojevic/telecine/internal/library"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+func TestDeleteMovieFileRefusesAnImmutableFileAndKeepsItsRow(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	video := e.cataloguedFile()
+	setImmutable(t, video)
+
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("DeleteMovieFile of an immutable file = %v, want a refusal naming it", err)
+	}
+	if e.cataloguedFile() != video {
+		t.Fatal("the refused delete changed the catalogued path")
+	}
+	assertContent(t, video, "video")
+}
+
+func TestDeleteMovieRemovesAnEmptyFolderItCannotWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any directory")
+	}
+	e := newMoveEnv(t, nil)
+	empty := filepath.Join(e.src, "extras", "empty")
+	if err := os.MkdirAll(empty, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(empty, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(empty, 0o750) })
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("DeleteMovie with an empty read-only folder: %v", err)
+	}
+	assertGone(t, e.src)
+}
+
+func TestDeleteMovieFileNamesTheMissingReadAccessToItsFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newMoveEnv(t, nil)
+	video := e.cataloguedFile()
+	if err := os.Chmod(e.src, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.src, 0o750) })
+
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "read, write and search access") {
+		t.Fatalf("DeleteMovieFile in an unreadable folder = %v, want an error naming the access it needs", err)
+	}
+	if err := os.Chmod(e.src, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if e.cataloguedFile() != video {
+		t.Fatal("the refused delete changed the catalogued path")
+	}
+	assertContent(t, video, "video")
+}
+
+func TestDeleteMovieKeepsAPrivateFolderPrivateInTheRecycleBin(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	if err := os.Chmod(e.src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(bin, "Arrival (2016)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("recycled folder has mode %v; want the private 0700 of the folder it came from", perm)
+	}
+	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
+}
+
+func (e *moveEnv) storeSetting(key, value string) {
+	e.t.Helper()
+	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{
+		Key: key, ValueJson: value, UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *moveEnv) setFilePath(path string) {
+	e.t.Helper()
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `UPDATE movie_files SET path = ? WHERE id = ?`, path, e.fileID); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// assertRefusedBeforeCommit checks that a delete was refused and changed
+// neither the row nor the video.
+func (e *moveEnv) assertRefusedBeforeCommit(err error, video string) {
+	e.t.Helper()
+	if err == nil {
+		e.t.Fatal("the delete succeeded")
+	}
+	if errors.Is(err, library.ErrDeleteUnfinished) {
+		e.t.Fatalf("the delete committed: %v", err)
+	}
+	if e.cataloguedFile() != video {
+		e.t.Fatal("the refused delete changed the catalogued path")
+	}
+	assertContent(e.t, video, "video")
+}
+
+func TestDeleteMovieFileForgetsAFileAlreadyGoneDespiteAnUnreadableRecycleSetting(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	e.storeSetting("mediamanagement", "{not json")
+	if err := os.Remove(e.cataloguedFile()); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatal(err)
+	}
+	e.assertForgotten()
+}
+
+func TestDeleteMovieFileWithAnUnreadableRecycleSettingKeepsTheFileAndRow(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	e.storeSetting("mediamanagement", "{not json")
+	video := e.cataloguedFile()
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "mediamanagement") {
+		t.Fatalf("DeleteMovieFile = %v, want the settings error", err)
+	}
+	e.assertRefusedBeforeCommit(err, video)
+}
+
+func TestDeleteMovieFileDeletesThroughASymlinkedFolderInsideTheRoot(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	alias := filepath.Join(e.rootA, "alias")
+	if err := os.Symlink(e.src, alias); err != nil {
+		t.Fatal(err)
+	}
+	video := e.cataloguedFile()
+	e.setFilePath(filepath.Join(alias, filepath.Base(video)))
+
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatal(err)
+	}
+	e.assertForgotten()
+	assertGone(t, video)
+}
+
+func TestDeleteMovieFileDeletesAFileStoredRelativeToTheWorkingDirectory(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	t.Chdir(filepath.Dir(e.rootA))
+	video := e.cataloguedFile()
+	rel, err := filepath.Rel(filepath.Dir(e.rootA), video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.setFilePath(rel)
+
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatal(err)
+	}
+	e.assertForgotten()
+	assertGone(t, video)
+}
+
+func TestDeleteMovieFileDeletesAFileInTheMoviesFolderOutsideEveryRoot(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	outside := filepath.Join(filepath.Dir(e.rootA), "elsewhere", "Arrival (2016)")
+	if err := os.MkdirAll(outside, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(outside, "Arrival (2016).mkv")
+	if err := os.WriteFile(video, []byte("video"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `UPDATE movies SET path = ? WHERE id = ?`, outside, e.movieID); err != nil {
+		t.Fatal(err)
+	}
+	e.setFilePath(video)
+
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatal(err)
+	}
+	e.assertForgotten()
+	assertGone(t, video)
+}
+
+func TestDeleteMovieDeletesItsFolderUnderItsStoredRootOnceNoRootIsConfigured(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `DELETE FROM root_folders`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatal(err)
+	}
+	assertGone(t, e.src)
+}
+
+func TestDeleteMovieFileRefusesTheRootFolderAsRecycleBin(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	e.storeRecycleBin(e.rootA)
+	video := e.cataloguedFile()
+	e.assertRefusedBeforeCommit(e.svc.DeleteMovieFile(e.ctx, e.fileID), video)
+	entries, err := os.ReadDir(e.src)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("movie folder after a refused delete = %v, %v; want only the video", entries, err)
+	}
+}
+
+func TestDeleteMovieFileRefusesARecycleBinInsideTheMoviesFolder(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	e.storeRecycleBin(filepath.Join(e.src, ".recycle"))
+	video := e.cataloguedFile()
+	e.assertRefusedBeforeCommit(e.svc.DeleteMovieFile(e.ctx, e.fileID), video)
+}
+
+func TestDeleteMovieRefusesARecycleBinInsideTheFolderItDeletes(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	e.storeRecycleBin(filepath.Join(e.src, "bin"))
+	video := e.cataloguedFile()
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil {
+		t.Fatal("DeleteMovie recycled a folder into a bin inside it")
+	}
+	if _, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil {
+		t.Fatalf("movie after a refused delete: %v", err)
+	}
+	assertContent(t, video, "video")
+}
+
+func TestDeleteMovieFileRefusesToRecycleAFileItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	e := newMoveEnv(t, nil)
+	e.storeRecycleBin(filepath.Join(filepath.Dir(e.rootA), "recycle"))
+	video := e.cataloguedFile()
+	if err := os.Chmod(video, 0o200); err != nil {
+		t.Fatal(err)
+	}
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err := os.Chmod(video, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	e.assertRefusedBeforeCommit(err, video)
+}
+
+func TestDeleteMovieFileRefusesARecycleBinItCannotAddTo(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any folder")
+	}
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	if err := os.Mkdir(bin, 0o550); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bin, 0o750) })
+	e.storeRecycleBin(bin)
+	video := e.cataloguedFile()
+	e.assertRefusedBeforeCommit(e.svc.DeleteMovieFile(e.ctx, e.fileID), video)
+}
+
+func TestDeleteMovieFileRefusesARecycleBinOnAFullFilesystem(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	library.FakeVolumes(t, func(path string) (uint64, uint64, uint64, uint64) {
+		if strings.HasPrefix(path, bin) {
+			return 2, 1, 100, 100 // another filesystem with one byte free
+		}
+		return 1, 1 << 30, 100, 100
+	})
+	video := e.cataloguedFile()
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "bytes free") {
+		t.Fatalf("DeleteMovieFile = %v, want a refusal for space", err)
+	}
+	e.assertRefusedBeforeCommit(err, video)
+}
+
+func TestDeleteMovieFileRefusesAFilesystemWithoutFreeInodes(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	library.FakeVolumes(t, func(string) (uint64, uint64, uint64, uint64) { return 1, 1 << 30, 100, 0 })
+	video := e.cataloguedFile()
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "inodes") {
+		t.Fatalf("DeleteMovieFile = %v, want a refusal for inodes", err)
+	}
+	e.assertRefusedBeforeCommit(err, video)
+}
+
+func TestDeleteMovieFileReportsACommittedDeleteWhoseRemovalIsPending(t *testing.T) {
+	var fail atomic.Bool
+	e := newMoveEnv(t, func(string) fsjournal.FS {
+		return hookfs.New(func(op, from, _ string) error {
+			if op == "mkdir" && strings.Contains(from, fsjournal.HoldDirPrefix) && fail.Load() {
+				return errors.New("injected I/O error")
+			}
+			return nil
+		})
+	})
+	video := e.cataloguedFile()
+	fail.Store(true)
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if !errors.Is(err, library.ErrDeleteUnfinished) {
+		t.Fatalf("DeleteMovieFile = %v, want ErrDeleteUnfinished", err)
+	}
+	e.assertForgotten()
+	assertContent(t, video, "video")
+	// Settling the movie finishes the removal.
+	fail.Store(false)
+	lock, err := e.svc.LockMovie(e.ctx, e.movieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.svc.SettleMovie(e.ctx, lock)
+	lock.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGone(t, video)
+}
+
+func TestDeleteMovieFileDoesNotReportARefusalAsFinalBeforeItIsRecorded(t *testing.T) {
+	var video string
+	e := newMoveEnv(t, func(string) fsjournal.FS {
+		return hookfs.New(func(op, from, _ string) error {
+			if op == "rename" && from == video {
+				// The file changes after the commit, so the journal refuses it.
+				return os.WriteFile(video, []byte("changed video"), 0o640)
+			}
+			return nil
+		})
+	})
+	video = e.cataloguedFile()
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `CREATE TRIGGER refuse_abort BEFORE UPDATE OF status ON file_ops
+		WHEN NEW.status = 'aborted' BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if !errors.Is(err, library.ErrDeleteUnfinished) || !strings.Contains(err.Error(), "waits for recovery") {
+		t.Fatalf("DeleteMovieFile = %v, want a removal that waits for recovery", err)
+	}
+	e.assertForgotten()
+	open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx)
+	if err != nil || len(open) == 0 {
+		t.Fatalf("open ops = %d, %v; want the refused op still open", len(open), err)
+	}
+}

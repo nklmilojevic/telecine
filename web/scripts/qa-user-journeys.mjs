@@ -439,6 +439,33 @@ async function dismissOpenDialogs(page) {
 	}
 }
 
+// waitForLibraryWritesToSettle waits until no Radarr or Sonarr command is
+// queued or running, so doctor does not read an import's temp file or hold
+// as a leftover. A journey that failed may have left its commands running.
+// Returns null once settled, otherwise why not.
+async function waitForLibraryWritesToSettle(page, timeoutMs = 120000) {
+	const deadline = Date.now() + timeoutMs;
+	let busy = [];
+	while (Date.now() < deadline) {
+		busy = await page
+			.evaluate(async () => {
+				const out = [];
+				for (const url of ['/api/v3/command', '/sonarr/api/v3/command']) {
+					const res = await fetch(url, { credentials: 'same-origin' });
+					if (!res.ok) return [`${url}: HTTP ${res.status}`];
+					for (const c of await res.json()) {
+						if (c.status === 'queued' || c.status === 'started') out.push(`${c.name} (${c.status})`);
+					}
+				}
+				return out;
+			})
+			.catch((err) => [`listing commands: ${err?.message || err}`]);
+		if (busy.length === 0) return null;
+		await sleep(500);
+	}
+	return `library writes did not settle within ${timeoutMs / 1000}s: ${busy.join(', ')}`;
+}
+
 // Runs `telecine doctor` against the sandbox's data dir and download root.
 // Returns null when clean (or when not configured), otherwise the report.
 function runDoctor(state) {
@@ -576,6 +603,29 @@ async function journey1AuthLifecycle(ctx) {
 // Journey 2 — Real-Scale Backup Migration via /migration
 // ---------------------------------------------------------------------------
 
+
+// missingFilesShown checks the missing-files section of the migration
+// report on screen: its heading count, one listed entry per file, and each
+// entry's path, and returns the count. A report without the section shows
+// none.
+async function missingFilesShown(page, mig, what) {
+	const heading = page.getByRole('heading', { name: /^Files missing on disk \(\d+\)$/ });
+	if ((await heading.count()) === 0) {
+		assert(mig.missingFiles === 0, `${mig.tabLabel} ${what} lists no missing files, want ${mig.missingFiles}`);
+		return 0;
+	}
+	const counted = Number.parseInt((await heading.textContent()).match(/\((\d+)\)/)[1], 10);
+	const section = heading.locator('xpath=..');
+	const paths = await section.locator('ul > li span.font-mono').allTextContents();
+	assert(
+		counted === mig.missingFiles && paths.length === counted,
+		`${mig.tabLabel} ${what} heading says ${counted} missing files and lists ${paths.length}, want ${mig.missingFiles}`
+	);
+	const stray = paths.filter((p) => !p.includes(mig.missingPath));
+	assert(stray.length === 0, `${mig.tabLabel} ${what} lists paths outside the backup's library: ${stray.slice(0, 3).join(', ')}`);
+	return counted;
+}
+
 async function journey2BackupMigration(ctx) {
 	const { page, state } = ctx;
 	assert(state.backups, 'Expected state.backups from /_qa/state');
@@ -584,8 +634,9 @@ async function journey2BackupMigration(ctx) {
 
 	const migrations = [
 		// missingFiles: file rows the sandbox backups list without creating the files.
-		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingFiles: 150 },
-		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingFiles: 500 },
+		// missingPath: a part of every path the backup lists without a file.
+		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingFiles: 150, missingPath: '/movies/' },
+		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingFiles: 500, missingPath: '/tv/Archive Series ' },
 		{
 			key: 'prowlarr',
 			tabLabel: 'Prowlarr',
@@ -623,14 +674,7 @@ async function journey2BackupMigration(ctx) {
 			.getByRole('heading', { name: 'Dry-run preview' })
 			.waitFor({ state: 'visible', timeout: 120000 });
 		const runImport = page.getByRole('button', { name: 'Run import now' });
-		const missingHeading = page.getByRole('heading', { name: /^Files missing on disk \(\d+\)$/ });
-		const listedMissing = (await missingHeading.count())
-			? Number.parseInt((await missingHeading.textContent()).match(/\((\d+)\)/)[1], 10)
-			: 0;
-		assert(
-			listedMissing === mig.missingFiles,
-			`${mig.tabLabel} preview listed ${listedMissing} missing files, want ${mig.missingFiles}`
-		);
+		const listedMissing = await missingFilesShown(page, mig, 'preview');
 		if (listedMissing > 0) {
 			assert(await runImport.isDisabled(), `${mig.tabLabel}: import must wait for the missing-files confirmation`);
 			await page.getByLabel(/Skip these \d+ files and import the rest/).check();
@@ -651,7 +695,13 @@ async function journey2BackupMigration(ctx) {
 		// Verify report table has rows
 		const rowCount = await page.locator('main table tbody tr').count();
 		assert(rowCount > 0, `Expected migration report rows for ${mig.tabLabel}`);
-		importedSummaries.push(`${mig.tabLabel}(${rowCount} entity rows, ${listedMissing} missing files skipped)`);
+		// The completion report, not the preview, says what the import skipped.
+		const skippedMissing = await missingFilesShown(page, mig, 'completion report');
+		assert(
+			skippedMissing === listedMissing,
+			`${mig.tabLabel} skipped ${skippedMissing} missing files, but the preview listed ${listedMissing}`
+		);
+		importedSummaries.push(`${mig.tabLabel}(${rowCount} entity rows, ${skippedMissing} missing files skipped)`);
 		await checkRouteHealth(page, `/migration (${mig.key} complete)`);
 	}
 
@@ -2058,7 +2108,17 @@ async function main() {
 				}
 			}
 
-			const doctorReport = runDoctor(state);
+			// Doctor reads the disk as it is; it runs once queued commands
+			// have finished, failed journeys included.
+			const unsettled = QA_TELECINE_BIN && QA_DATA_DIR ? await waitForLibraryWritesToSettle(page) : null;
+			if (unsettled) {
+				const r = results[results.length - 1];
+				r.detail = `doctor not run: ${unsettled}` + (r.status === 'PASS' ? '' : `\n${r.detail}`);
+				r.status = 'FAIL';
+				if (j.fatal) abortRemaining = true;
+				console.error(`✗ [${j.num}/${JOURNEYS.length}] ${unsettled}`);
+			}
+			const doctorReport = unsettled ? null : runDoctor(state);
 			if (doctorReport) {
 				const r = results[results.length - 1];
 				// Doctor exits non-zero for violations and for errors alike; its report says which.

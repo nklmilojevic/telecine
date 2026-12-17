@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -16,15 +18,26 @@ import (
 // Option configures a Service.
 type Option func(*Service)
 
-// WithFS sets the filesystem subtitle files are written and deleted on.
+// WithFS sets the filesystem subtitle files are written and deleted on;
+// nil keeps the default.
 func WithFS(fsys fsjournal.FS) Option {
-	return func(s *Service) { s.fs = fsys }
+	return func(s *Service) {
+		if fsys != nil {
+			s.fs = fsys
+		}
+	}
 }
+
+// errNoSafePublish means the library filesystem has neither a no-replace
+// rename nor hard links, one of which publishing a subtitle needs so that
+// it never replaces a file it did not check.
+var errNoSafePublish = errors.New("the library filesystem supports neither a no-replace rename nor hard links, one of which subtitle writes need")
 
 // writeSidecar publishes content at dest in one journal group of lock's
 // media. The bytes go to a journal temp file in dest's folder, which a
 // no-replace rename publishes; a subtitle already at dest is retired once
 // the new one is in place. commit runs in the group's commit transaction.
+// A temp file a failed write left is removed once the group is rolled back.
 func (s *Service) writeSidecar(ctx context.Context, lock *fsjournal.MediaLock, dest string, content []byte, commit func(q *sqlc.Queries) error) error {
 	if strings.TrimSpace(dest) == "" {
 		return ErrInvalidSubtitlePath
@@ -32,11 +45,17 @@ func (s *Service) writeSidecar(ctx context.Context, lock *fsjournal.MediaLock, d
 	if err := ensureRegularOrMissingDestination(dest); err != nil {
 		return err
 	}
-	return s.runSidecarGroup(ctx, lock, commit, func(j *fsjournal.Journal, g *fsjournal.Group) error {
-		f, tmp, err := j.CreateTemp(filepath.Dir(dest), filepath.Base(dest))
+	dest, err := resolveParent(dest)
+	if err != nil {
+		return err
+	}
+	var tmp string
+	err = s.runSidecarGroup(ctx, lock, commit, func(j *fsjournal.Journal, g *fsjournal.Group) error {
+		f, path, err := j.CreateTemp(filepath.Dir(dest), filepath.Base(dest))
 		if err != nil {
 			return fmt.Errorf("create temp subtitle file: %w", err)
 		}
+		tmp = path
 		_, err = f.Write(content)
 		if err == nil {
 			err = f.Chmod(0o644)
@@ -47,21 +66,68 @@ func (s *Service) writeSidecar(ctx context.Context, lock *fsjournal.MediaLock, d
 		if err = errors.Join(err, f.Close()); err != nil {
 			return fmt.Errorf("write temp subtitle file: %w", err)
 		}
-		// The destination is checked again: it may have changed while the
-		// temp file was written.
-		if err := ensureRegularOrMissingDestination(dest); err != nil {
+		// The destination is checked again, through the journal: it may
+		// have changed while the temp file was written.
+		info, err := j.Lstat(dest)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
 			return err
+		case !info.Mode().IsRegular():
+			return fmt.Errorf("%w: destination is not a regular file", ErrInvalidSubtitlePath)
 		}
 		g.Rename(tmp, dest)
-		if _, err := os.Lstat(dest); err == nil {
+		if err == nil {
 			g.Retire(dest, dest)
 		}
 		return nil
+	}, func() {
+		if tmp == "" {
+			return
+		}
+		if d, err := s.fs.OpenDir(filepath.Dir(tmp), "."); err == nil {
+			_ = d.Remove(filepath.Base(tmp))
+			_ = d.Close()
+		}
 	})
+	if isLinkUnsupported(err) {
+		return fmt.Errorf("%w: %w", errNoSafePublish, err)
+	}
+	return err
 }
 
-// removeSidecar deletes the subtitle at path once commit lands.
+// isLinkUnsupported reports a hard link the filesystem cannot make at all,
+// which the journal falls back to where it has no no-replace rename.
+func isLinkUnsupported(err error) bool {
+	var le *os.LinkError
+	return errors.As(err, &le) && le.Op == "link" &&
+		(errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP))
+}
+
+// resolveParent returns path with its folder's symlinks resolved, keeping
+// its final name, so a subtitle beside a video reached through a symlinked
+// folder inside a root is changed where it is. The journal still confines
+// the resolved path to the root folders.
+func resolveParent(path string) (string, error) {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(filepath.Clean(path)))
+	if errors.Is(err, fs.ErrNotExist) {
+		// The journal refuses a path whose folder is missing.
+		return filepath.Clean(path), nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve subtitle folder: %w", err)
+	}
+	return filepath.Join(dir, filepath.Base(path)), nil
+}
+
+// removeSidecar deletes the subtitle at path once commit lands. The path is
+// cleaned as checkSidecarDeletion validated it. A subtitle an earlier
+// delete finished removing while this waited is reported as not found.
 func (s *Service) removeSidecar(ctx context.Context, lock *fsjournal.MediaLock, path string, commit func(q *sqlc.Queries) error) error {
+	path, err := resolveParent(filepath.Clean(path))
+	if err != nil {
+		return err
+	}
 	// The removal runs after the commit; one the journal could not do would
 	// leave the delete recorded and the subtitle in place.
 	if reason, err := fsjournal.Unremovable(path, fsjournal.SameMount); err != nil {
@@ -69,18 +135,26 @@ func (s *Service) removeSidecar(ctx context.Context, lock *fsjournal.MediaLock, 
 	} else if reason != "" {
 		return fmt.Errorf("refusing to delete subtitle %q: %s", path, reason)
 	}
-	return s.runSidecarGroup(ctx, lock, commit, func(_ *fsjournal.Journal, g *fsjournal.Group) error {
+	return s.runSidecarGroup(ctx, lock, commit, func(j *fsjournal.Journal, g *fsjournal.Group) error {
+		// Begin finished the media's earlier groups, which may have removed it.
+		if _, err := j.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: subtitle %q", ErrNotFound, path)
+		} else if err != nil {
+			return err
+		}
 		g.Remove(path)
 		return nil
-	})
+	}, nil)
 }
 
 // runSidecarGroup runs the ops plan adds as one journal group over the
-// root folders: nothing changes before the commit, and the commit is the
-// point the change happened. A cleanup the journal could not finish after
-// the commit is logged and left to recovery; a file it refused to change
-// is reported.
-func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Journal, *fsjournal.Group) error) (err error) {
+// root folders. Apply may stage or publish files before the commit, which
+// is the point the change happened; a group that does not commit is rolled
+// back, and rolledBack, when set, runs once that rollback finished. A
+// cleanup the journal could not finish after the commit is logged and left
+// to recovery; a file it refused to change in this group is reported. A
+// refusal recovering an earlier group of the media is only logged.
+func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Journal, *fsjournal.Group) error, rolledBack func()) (err error) {
 	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
 		return fmt.Errorf("list root folders: %w", err)
@@ -102,7 +176,11 @@ func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock
 			return
 		}
 		report, cerr := g.Close(context.WithoutCancel(ctx))
-		err = errors.Join(err, cerr, problems(report))
+		if rerr := errors.Join(cerr, problems(report.Problems)); rerr != nil {
+			err = errors.Join(err, rerr)
+		} else if rolledBack != nil {
+			rolledBack()
+		}
 	}()
 	if err := plan(j, g); err != nil {
 		return err
@@ -121,20 +199,31 @@ func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock
 	}
 	committed = true
 	report, err := g.Finish(context.WithoutCancel(ctx))
+	var own, earlier []fsjournal.Problem
 	for _, p := range report.Problems {
+		if p.GroupID == g.ID() {
+			own = append(own, p)
+		} else {
+			earlier = append(earlier, p)
+		}
+	}
+	if len(earlier) > 0 {
+		s.logger.WarnContext(ctx, "an earlier subtitle change of the media kept files", slog.Any("problems", problems(earlier)))
+	}
+	for _, p := range own {
 		if !p.Retry {
 			return errors.Join(err, fmt.Errorf("subtitle change committed but the journal kept a file: %s", p))
 		}
 	}
-	if err = errors.Join(err, problems(report)); err != nil {
+	if err = errors.Join(err, problems(own)); err != nil {
 		s.logger.WarnContext(ctx, "subtitle change committed; finishing it on disk waits for recovery", slog.Any("error", err))
 	}
 	return nil
 }
 
-func problems(report fsjournal.Report) error {
+func problems(ps []fsjournal.Problem) error {
 	var errs []error
-	for _, p := range report.Problems {
+	for _, p := range ps {
 		errs = append(errs, errors.New(p.String()))
 	}
 	return errors.Join(errs...)

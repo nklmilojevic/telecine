@@ -34,6 +34,10 @@ Single-binary Go media manager unifying movie management (Radarr `/api/v3`), TV 
 
 CI builds and tests every change on Linux and macOS.
 
+### File permissions
+
+Telecine changes library files through a journal that moves each file into a private hold beside it before removing or recycling it. To delete, recycle, rename or replace a file, the service needs read, write and search access to the folder that holds it, and write access to every folder it removes files from. A file or folder marked immutable or append-only (`chattr +i`/`+a` on Linux, `chflags uchg`/`uappnd` on macOS) is refused before anything changes. Writing a subtitle also needs the library filesystem to support either a no-replace rename (`renameat2` on Linux, `renamex_np` on macOS) or hard links, so a subtitle never replaces a file it did not check; on a filesystem with neither, the download is refused with an error that says so.
+
 ## Quick Start
 
 ### Docker
@@ -133,6 +137,8 @@ telecine import-prowlarr --from-db /path/to/prowlarr_backup.zip --data-dir /conf
 telecine import-bazarr   --backup /path/to/bazarr_backup.zip    --data-dir /config --dry-run
 printf '%s\n' "$BAZARR_API_KEY" | telecine import-bazarr --url http://bazarr:6767 --api-key-stdin --data-dir /config --dry-run
 ```
+
+Radarr and Sonarr imports check every movie and episode file the backup lists against disk, at the path the backup records. A preview (`--dry-run`) lists each file that is missing with its likely cause, and an import without `--dry-run` refuses to run while any file is missing, before it writes anything. If files are missing because a library is not mounted or Telecine sees it at another path, fix the mount or path and preview again. To import the rest and leave those files out, rerun with `--skip-missing-files`: their movies and episodes are imported without a file, and the report lists what was skipped. File rows already in Telecine are never removed by an import.
 
 Re-running any import is idempotent and skips unsupported providers with an explicit summary. For Bazarr, live API imports migrate settings, providers, language profiles, and movie/series profile assignments; supply a backup `.zip` (or `--from-db bazarr.db`) to also migrate subtitle history and blocklist.
 

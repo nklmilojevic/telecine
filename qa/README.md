@@ -15,6 +15,17 @@ go run ./qa/sandbox --work-dir /tmp/telecine-qa --telecine-bin ./bin/telecine --
 
 When ready, `qa/sandbox` prints a single `READY {...}` JSON line to stdout and exposes the control API on `http://127.0.0.1:19090`.
 
+`./qa/run-qa.sh` runs `telecine doctor` after every journey. To do the same when you start the sandbox yourself, set both variables before running the journeys; with neither set, the runner says doctor is off:
+
+```bash
+QA_CONTROL_URL=http://127.0.0.1:19090 \
+QA_TELECINE_BIN=./bin/telecine \
+QA_DATA_DIR=/tmp/telecine-qa/config \
+  node web/scripts/qa-user-journeys.mjs
+```
+
+`QA_DATA_DIR` is the sandbox's Telecine data directory, `<work-dir>/config`. Before each doctor run the runner waits for queued Radarr and Sonarr commands to finish, so an import still writing is not reported as a leftover; if they do not finish within two minutes, the journey fails with that reason instead.
+
 ## Components
 
 - **Real `ffmpeg` fixtures**: Generates genuine 640x360 H.264 + AAC `.mkv` files on startup (a 3-second sample fixture plus a stream-copied 11-minute feature fixture that passes Telecine's 600s sample filter).

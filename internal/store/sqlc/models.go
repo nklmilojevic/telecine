@@ -148,6 +148,7 @@ type FileOp struct {
 	Status          string         `json:"status"`
 	CreatedAt       string         `json:"created_at"`
 	FinishedAt      sql.NullString `json:"finished_at"`
+	Ancillary       int64          `json:"ancillary"`
 }
 
 type FileOpLeftover struct {

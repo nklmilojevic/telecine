@@ -45,5 +45,5 @@ func CopyAtomic(ctx context.Context, fsys PathFS, src, dst string, want Identity
 	if staged != nil {
 		hook = func(id Identity, _, _ File) error { return staged(id) }
 	}
-	return copyAtomic(ctx, fsys, src, dst, tempPathFor(dst), want, false, nil, hook)
+	return copyAtomic(ctx, fsys, src, dst, tempPathFor(dst), want, copyFresh, nil, hook)
 }

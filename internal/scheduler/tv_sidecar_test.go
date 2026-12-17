@@ -153,3 +153,55 @@ func TestUninstalledSubtitleCheckPropagatesDirectoryReadError(t *testing.T) {
 		t.Fatalf("subtitle check = %v; want read sidecar directory permission error", err)
 	}
 }
+
+// Two different subtitles in the download that belong at the same place
+// beside an imported episode are reported as a conflict for the user to
+// resolve, even once one of them is installed: telling the user to copy
+// one and then the other would only trade which one keeps the download.
+func TestUninstalledSubtitleCheckReportsTwoSubtitlesForOneDestination(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	root, downloads := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openInternalTestStore(t)
+	series := createTVSidecarTestSeries(t, st, filepath.Join(root, "Show"))
+	src := filepath.Join(downloads, "Show.S01E01")
+	for _, p := range []string{series.Path, src} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dest := filepath.Join(series.Path, "Season 1", "Show - S01E01.mkv")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "Subs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, body := range map[string]string{
+		filepath.Join(src, "Show.S01E01.mkv"):            "video",
+		filepath.Join(src, "Show.S01E01.en.srt"):         "first",
+		filepath.Join(src, "Subs", "Show.S01E01.en.srt"): "second",
+		dest: "video",
+		strings.TrimSuffix(dest, ".mkv") + ".en.srt": "first",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc, err := NewService(ServiceConfig{Store: st, RootFolders: []string{root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := download.DownloadItem{DownloadID: "dup", OutputPath: src}
+	impRes := &importer.ImportEpisodeResult{
+		AlreadyImported: true,
+		ImportedFiles: []importer.ImportedEpisodeFile{{
+			AlreadyImported: true, DestinationPath: dest,
+			Episodes: []domain.Episode{{ID: 1, SeriesID: series.ID, SeasonNumber: 1, EpisodeNumber: 1}},
+		}},
+	}
+	err = svc.checkUninstalledTVSidecars(ctx, series, series.Path, item, "", []string{downloads}, loadedSettings{}, impRes)
+	if !errors.Is(err, errUninstalledTVSidecar) || !strings.Contains(err.Error(), "both belong at") {
+		t.Fatalf("subtitle check = %v; want the two subtitles for one destination reported", err)
+	}
+}

@@ -17,9 +17,10 @@ import (
 var writesJobs = regexp.MustCompile(`(?is)\b(update(\s+or\s+\w+)?|insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+download_jobs\b`)
 
 // writingQueries are the only named queries allowed to write download_jobs:
-// creation in a starting state, the compare-and-set of a transition, and
-// the details a job shows, which must not touch its lifecycle.
-var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "SetDownloadJobDetails", "SetDownloadJobPlan"}
+// creation in a starting state, the compare-and-set of a transition, the
+// details a job shows, and a grab's adoption of the external job a poll
+// made for its item, which must not touch its lifecycle.
+var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "SetDownloadJobDetails", "SetDownloadJobPlan", "AdoptExternalDownloadJobAsGrab"}
 
 // lifecycleQueries may write the lifecycle columns; the others may not.
 var lifecycleQueries = []string{"CreateDownloadJob", "TransitionDownloadJob"}
@@ -30,14 +31,16 @@ var displayColumns = map[string][]string{
 	"SetDownloadJobDetails": {"client_download_id", "movie_id", "series_id", "episode_ids", "season_number", "release_title",
 		"protocol", "indexer", "quality_json", "size", "output_path", "status_messages", "updated_at"},
 	"SetDownloadJobPlan": {"plan_json", "updated_at"},
+	"AdoptExternalDownloadJobAsGrab": {"origin", "movie_id", "series_id", "episode_ids", "season_number", "release_title",
+		"indexer", "quality_json", "grab_json", "updated_at"},
 }
 
 // displayUpdate is the only statement shape a non-lifecycle writer may
 // have: UPDATE download_jobs SET <assignments> WHERE ...
 var displayUpdate = regexp.MustCompile(`(?is)^\s*update\s+download_jobs\s+set\s+(.*?)\s+where\s+[^;]*;?\s*$`)
 
-// assignment is one "column = ?" of a SET list.
-var assignment = regexp.MustCompile(`(?i)^\s*([a-z_]+)\s*=\s*\?\s*$`)
+// assignment is one "column = ?" or "column = 'literal'" of a SET list.
+var assignment = regexp.MustCompile(`(?i)^\s*([a-z_]+)\s*=\s*(\?|'[a-z_]*')\s*$`)
 
 // sqlViolations lists the named queries in a sqlc query file that write
 // download_jobs without being one of writingQueries, and the

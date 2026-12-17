@@ -1350,6 +1350,9 @@ func applyMovieFiles(
 				continue
 			}
 			if !dryRun {
+				if err := refusePendingRemoval(ctx, q, fullPath); err != nil {
+					return err
+				}
 				upd, uerr := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
 					ID:               matched.ID,
 					RelativePath:     mf.RelativePath,
@@ -1374,6 +1377,9 @@ func applyMovieFiles(
 		}
 
 		if !dryRun {
+			if err := refusePendingRemoval(ctx, q, fullPath); err != nil {
+				return err
+			}
 			created, cerr := q.CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
 				MovieID:          telecineMovieID,
 				RelativePath:     mf.RelativePath,
@@ -2087,4 +2093,22 @@ func boolToInt64(b bool) int64 {
 		return 1
 	}
 	return 0
+}
+
+// ErrRemovalPending means a migrated movie file is one a committed delete
+// or replacement has not finished removing: cataloguing it would leave a
+// row the journal then deletes the file under.
+var ErrRemovalPending = errors.New("a committed removal of the file has not finished")
+
+// refusePendingRemoval fails, in the migration's write transaction, for a
+// file a committed journal removal will still delete.
+func refusePendingRemoval(ctx context.Context, q *sqlc.Queries, path string) error {
+	n, err := q.CountCommittedRemovalsOfPath(ctx, path)
+	if err != nil {
+		return fmt.Errorf("check pending removals of %q: %w", path, err)
+	}
+	if n > 0 {
+		return fmt.Errorf("%w: %q; migrate again once Telecine has finished it", ErrRemovalPending, path)
+	}
+	return nil
 }

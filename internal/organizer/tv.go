@@ -11,8 +11,10 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
 
-// MaxFilePathBytes is the full path byte limit a built file path is kept within.
-const MaxFilePathBytes = 4096
+// MaxFilePathBytes is the byte limit a built file path's string is kept
+// within. Linux's PATH_MAX of 4096 counts the terminating NUL, so the
+// longest path a call accepts is one byte shorter.
+const MaxFilePathBytes = 4095
 
 var (
 	sonarrTitleRegex = mustCompile(

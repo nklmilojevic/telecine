@@ -10,14 +10,87 @@ import (
 	"database/sql"
 )
 
+const adoptExternalDownloadJobAsGrab = `-- name: AdoptExternalDownloadJobAsGrab :one
+UPDATE download_jobs
+SET origin = 'grab', movie_id = ?, series_id = ?, episode_ids = ?, season_number = ?,
+    release_title = ?, indexer = ?, quality_json = ?, grab_json = ?, updated_at = ?
+WHERE id = ? AND origin = 'external'
+RETURNING id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id
+`
+
+type AdoptExternalDownloadJobAsGrabParams struct {
+	MovieID      sql.NullInt64 `json:"movie_id"`
+	SeriesID     sql.NullInt64 `json:"series_id"`
+	EpisodeIds   string        `json:"episode_ids"`
+	SeasonNumber sql.NullInt64 `json:"season_number"`
+	ReleaseTitle string        `json:"release_title"`
+	Indexer      string        `json:"indexer"`
+	QualityJson  string        `json:"quality_json"`
+	GrabJson     string        `json:"grab_json"`
+	UpdatedAt    string        `json:"updated_at"`
+	ID           int64         `json:"id"`
+}
+
+// A grab whose item a poll began tracking before the grab was recorded:
+// the job the poll created becomes the grab's. Its state, generation and
+// removal stay as the poll left them.
+func (q *Queries) AdoptExternalDownloadJobAsGrab(ctx context.Context, arg AdoptExternalDownloadJobAsGrabParams) (DownloadJob, error) {
+	row := q.db.QueryRowContext(ctx, adoptExternalDownloadJobAsGrab,
+		arg.MovieID,
+		arg.SeriesID,
+		arg.EpisodeIds,
+		arg.SeasonNumber,
+		arg.ReleaseTitle,
+		arg.Indexer,
+		arg.QualityJson,
+		arg.GrabJson,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	var i DownloadJob
+	err := row.Scan(
+		&i.ID,
+		&i.ClientID,
+		&i.DownloadID,
+		&i.Generation,
+		&i.Origin,
+		&i.MediaType,
+		&i.MovieID,
+		&i.SeriesID,
+		&i.EpisodeIds,
+		&i.SeasonNumber,
+		&i.ReleaseTitle,
+		&i.Protocol,
+		&i.Indexer,
+		&i.QualityJson,
+		&i.Size,
+		&i.OutputPath,
+		&i.GrabJson,
+		&i.State,
+		&i.Removal,
+		&i.PlanJson,
+		&i.StatusMessages,
+		&i.AddedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ImportedAt,
+		&i.RemovedAt,
+		&i.ClientDownloadID,
+	)
+	return i, err
+}
+
 const countKeptUnknownGenerationDownloads = `-- name: CountKeptUnknownGenerationDownloads :one
 SELECT COUNT(*) FROM download_jobs j
 JOIN download_clients c ON c.id = j.client_id
-WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1 AND c.enabled <> 0
+WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_downloads = 1 AND c.enabled = 1
 `
 
 // Imported downloads Telecine never removes because their client gave no
-// generation, on clients that otherwise remove completed downloads.
+// generation, on enabled clients that otherwise remove completed
+// downloads. A disabled client is never listed, so a job there is a stored
+// record, not a download known to be in the client; on an enabled one, a
+// job whose item the listings stop showing leaves 'imported' for 'gone'.
 func (q *Queries) CountKeptUnknownGenerationDownloads(ctx context.Context) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countKeptUnknownGenerationDownloads)
 	var count int64
