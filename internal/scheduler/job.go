@@ -384,7 +384,8 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 // nothing changes the library between the proof and the removal. A job
 // authorised before a restart is proven again. fresh is an import that
 // finished in this poll; the client is told an import finished only when
-// the item stays, after the removal was tried, since telling it (a
+// the item stays, after the removal was tried, and is not one the recheck
+// found replaced, since telling it (a
 // qBittorrent post-import category) can take the item out of the listing
 // that proves it.
 func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, fresh bool, now time.Time) error {
@@ -448,6 +449,10 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	}
 	if proof == nil {
 		proof = sameLiveItem(ctx, p.client, p.cfg, item)
+		if errors.Is(proof, errNotTheProvenItem) {
+			// The item the client lists now was not imported.
+			mark = false
+		}
 	}
 	if proof != nil {
 		if domain.DownloadJobState(job.State) == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalImport) {
