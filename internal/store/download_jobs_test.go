@@ -544,3 +544,81 @@ func TestMigration015BindsSpellingAndReuseToTheMarkersClient(t *testing.T) {
 		t.Fatalf("jobs after 015:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// Migration 023 repairs, on a database an earlier release's 015 already
+// converted, what history still tells: the client's spelling of each
+// download ID, from that client's own import record, and an ID 015 left
+// with a tab or newline. A job 015 did not write keeps its spelling.
+func TestMigration023RepairsWhatTheReleased015Converted(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	raw := openAt(ctx, t, dbPath, "023")
+	const imported = `[{"title":"Imported before the upgrade","messages":["x"]}]`
+	const interrupted = `[{"title":"Import interrupted before the upgrade","messages":["x"]}]`
+	if _, err := raw.ExecContext(ctx, `
+		INSERT INTO quality_profiles (id, name, upgrade_allowed, cutoff, items_json) VALUES (1, 'HD', 1, 7, '[]');
+		INSERT INTO movies (id, tmdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES
+			(10, 1, 'Arrival', '/m/Arrival', '/m', 1, 't'), (11, 2, 'Dune', '/m/Dune', '/m', 1, 't');
+		INSERT INTO download_clients (id, kind, name) VALUES (1, 'sabnzbd', 'sab1'), (2, 'nzbget', 'nzb');
+		INSERT INTO history (movie_id, source_title, quality_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Mine', '{}', 'imported', 'SABnzbd_nzo_a', '{"downloadClientId":"1"}', '2026-12-10T11:00:00Z'),
+			(10, 'Arrival.Other', '{}', 'imported', 'sabnzbd_NZO_B', '{"downloadClient":"nzb"}', '2026-12-10T11:30:00Z');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range []struct {
+		client          int64
+		id, spelling    string
+		movie           int64
+		state, messages string
+	}{
+		// What the released 015 wrote from the markers: the upper-cased ID.
+		{1, "SABNZBD_NZO_A", "SABNZBD_NZO_A", 10, "imported", imported},
+		{1, "SABNZBD_NZO_B", "SABNZBD_NZO_B", 10, "imported", imported},
+		{1, "PEND", "PEND", 11, "import_blocked", interrupted},
+		{2, "XYZ\t", "xyz\t", 11, "imported", imported},
+		// A job Telecine grabbed itself.
+		{2, "4521", "4521", 11, "downloading", `[]`},
+	} {
+		if _, err := raw.ExecContext(ctx, `INSERT INTO download_jobs (client_id, download_id, client_download_id, generation, origin, media_type, movie_id, state, status_messages, added_at, created_at, updated_at)
+			VALUES (?, ?, ?, '', 'grab', 'movie', ?, ?, ?, 't', 't', 't')`, j.client, j.id, j.spelling, j.movie, j.state, j.messages); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	rows, err := s.ReaderDB().QueryContext(ctx, `SELECT client_id, download_id, client_download_id, state FROM download_jobs ORDER BY client_id, download_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var client int64
+		var id, spelling, state string
+		if err := rows.Scan(&client, &id, &spelling, &state); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%d %q %q %s", client, id, spelling, state))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`1 "PEND" "" import_blocked`,
+		`1 "SABNZBD_NZO_A" "SABnzbd_nzo_a" imported`,
+		// Only another client's record spells it.
+		`1 "SABNZBD_NZO_B" "" imported`,
+		`2 "4521" "4521" downloading`,
+		`2 "XYZ" "xyz" imported`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("jobs after 023:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

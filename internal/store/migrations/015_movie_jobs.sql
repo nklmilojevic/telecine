@@ -1,3 +1,8 @@
+-- Corrected after v0.4.0 shipped an earlier text. It is the only migration
+-- that reads the movie markers, so an upgrade that still has them converts
+-- them correctly here; 023 repairs what history can on a database the
+-- earlier text converted.
+
 -- The client's own spelling of a download ID. download_id is normalised for
 -- matching; the client is addressed, and the queue shows the ID, as the
 -- client spells it (SABnzbd IDs are case-sensitive). '' when unknown.
