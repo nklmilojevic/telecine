@@ -391,3 +391,31 @@ func TestDeleteMovieFileDoesNotReportARefusalAsFinalBeforeItIsRecorded(t *testin
 		t.Fatalf("open ops = %d, %v; want the refused op still open", len(open), err)
 	}
 }
+
+// A file that changes after the commit is refused and kept where it is;
+// the delete is reported unfinished, naming the kept file, and nothing
+// is left for recovery.
+func TestDeleteMovieFileReportsAFileTheJournalKeptAfterTheCommit(t *testing.T) {
+	var video string
+	e := newMoveEnv(t, func(string) fsjournal.FS {
+		return hookfs.New(func(op, from, _ string) error {
+			if op == "rename" && from == video {
+				// The file changes after the commit, so the journal refuses it.
+				return os.WriteFile(video, []byte("changed video"), 0o640)
+			}
+			return nil
+		})
+	})
+	video = e.cataloguedFile()
+
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if !errors.Is(err, library.ErrDeleteUnfinished) || !strings.Contains(err.Error(), "kept") || strings.Contains(err.Error(), "waits for recovery") {
+		t.Fatalf("DeleteMovieFile = %v, want an unfinished delete that kept the file", err)
+	}
+	e.assertForgotten()
+	assertContent(t, video, "changed video")
+	open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx)
+	if err != nil || len(open) != 0 {
+		t.Fatalf("open ops = %d, %v; want none", len(open), err)
+	}
+}
