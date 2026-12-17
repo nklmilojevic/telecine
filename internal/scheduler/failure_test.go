@@ -143,10 +143,14 @@ func TestASearchDoesNotGrabAgainAReleaseTheClientHasFailed(t *testing.T) {
 				grabbed, err = w.svc.SearchMovies(w.ctx, []int64{w.movie.ID}, true)
 			} else {
 				eps := w.rows(`SELECT id FROM episodes WHERE season_number = 1 AND episode_number = 1`)
-				if len(eps) != 1 {
+				id, ok := int64(0), len(eps) == 1
+				if ok {
+					id, ok = eps[0]["id"].(int64)
+				}
+				if !ok {
 					t.Fatalf("episodes %v, want S01E01", eps)
 				}
-				grabbed, err = w.svc.SearchEpisodes(w.ctx, []int64{eps[0]["id"].(int64)}, true)
+				grabbed, err = w.svc.SearchEpisodes(w.ctx, []int64{id}, true)
 			}
 			if err != nil {
 				t.Fatal(err)
