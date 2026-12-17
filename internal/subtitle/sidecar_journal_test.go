@@ -822,3 +822,27 @@ func TestAnEpisodeScanThatWaitedOutASeriesDeleteIsNotFound(t *testing.T) {
 		t.Fatalf("open ops = %d, %v; want the removal still pending", len(open), err)
 	}
 }
+
+// A hard link refused with EPERM may be the filesystem or the file's owner
+// and permissions (Linux protected_hardlinks); replacing an existing
+// subtitle that way names both, keeps the link error and its path, and
+// leaves the old subtitle.
+func TestASubtitleReplacementRefusedAHardLinkNamesPermissionsToo(t *testing.T) {
+	e := newSubEnv(t, WithFS(noSafePublish{fsjournal.OS{}}))
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	e.write(sub, "old subtitle")
+	_, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate)
+	if !errors.Is(err, errNoSafePublish) || !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("replacement with a refused hard link = %v; want errNoSafePublish wrapping EPERM", err)
+	}
+	var le *os.LinkError
+	if !errors.As(err, &le) || le.Old == "" {
+		t.Fatalf("replacement error %v does not keep the link error and its path", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "permissions") || strings.Contains(msg, "supports neither") {
+		t.Fatalf("replacement error %q; want it to name permissions, not assert the filesystem lacks hard links", msg)
+	}
+	if b, rerr := os.ReadFile(sub); rerr != nil || string(b) != "old subtitle" {
+		t.Fatalf("subtitle = %q, %v; want the old one", b, rerr)
+	}
+}
