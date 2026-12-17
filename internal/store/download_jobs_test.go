@@ -577,6 +577,8 @@ func TestMigration023RepairsWhatTheReleased015Converted(t *testing.T) {
 		{1, "SABNZBD_NZO_B", "SABNZBD_NZO_B", 10, "imported", imported},
 		{1, "PEND", "PEND", 11, "import_blocked", interrupted},
 		{2, "XYZ\t", "xyz\t", 11, "imported", imported},
+		// Nothing but a tab: no ID once trimmed, so it stays as it is.
+		{2, "\t", "\t", 10, "imported", imported},
 		// A job Telecine grabbed itself.
 		{2, "4521", "4521", 11, "downloading", `[]`},
 	} {
@@ -615,6 +617,7 @@ func TestMigration023RepairsWhatTheReleased015Converted(t *testing.T) {
 		`1 "SABNZBD_NZO_A" "SABnzbd_nzo_a" imported`,
 		// Only another client's record spells it.
 		`1 "SABNZBD_NZO_B" "" imported`,
+		`2 "\t" "" imported`,
 		`2 "4521" "4521" downloading`,
 		`2 "XYZ" "xyz" imported`,
 	}

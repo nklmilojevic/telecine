@@ -8,13 +8,15 @@
 -- wrote.
 
 -- 015 trimmed only spaces from a download ID: one ending in a tab or a
--- newline never matched the client's ID. Unless the trimmed ID is taken.
+-- newline never matched the client's ID. Unless the trimmed ID is taken,
+-- or nothing is left of it.
 UPDATE download_jobs
 SET download_id = upper(trim(download_id, ' ' || char(9) || char(10) || char(13))),
     client_download_id = trim(client_download_id, ' ' || char(9) || char(10) || char(13))
 WHERE generation = '' AND media_type = 'movie'
   AND (status_messages LIKE '%"Imported before the upgrade"%' OR status_messages LIKE '%"Import interrupted before the upgrade"%')
   AND download_id <> upper(trim(download_id, ' ' || char(9) || char(10) || char(13)))
+  AND trim(download_id, ' ' || char(9) || char(10) || char(13)) <> ''
   AND NOT EXISTS (
       SELECT 1 FROM download_jobs o
       WHERE o.client_id = download_jobs.client_id
