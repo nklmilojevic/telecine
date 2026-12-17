@@ -55,7 +55,11 @@ func TestALinkFallbackCopyGivesAnotherGroupNoAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srcGID := srcInfo.Sys().(*syscall.Stat_t).Gid
+	srcStat, ok := srcInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Skip("no stat_t")
+	}
+	srcGID := srcStat.Gid
 	groups, err := os.Getgroups()
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +103,11 @@ func TestALinkFallbackCopyGivesAnotherGroupNoAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gid := info.Sys().(*syscall.Stat_t).Gid; gid != uint32(other) {
+	dstStat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("no stat_t for the copy")
+	}
+	if gid := dstStat.Gid; gid != uint32(other) {
 		t.Skipf("the copy took group %d, not the directory's %d", gid, other)
 	}
 	if info.Mode().Perm()&0o077 != 0 {

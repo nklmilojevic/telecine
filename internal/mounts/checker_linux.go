@@ -33,7 +33,7 @@ var (
 // snapshot of the mount table could miss a mount made during a walk.
 type Checker struct {
 	rootMountID uint64
-	rootDev     uint64
+	root        syscall.Stat_t
 	idSpace     linuxMountIDSpace
 }
 
@@ -48,7 +48,7 @@ func NewChecker(rootPath string, rootInfo fs.FileInfo) (*Checker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("determine mount identity for root %q: %w", rootPath, err)
 	}
-	return &Checker{rootMountID: id, rootDev: uint64(st.Dev), idSpace: space}, nil
+	return &Checker{rootMountID: id, root: *st, idSpace: space}, nil
 }
 
 // SameMount reports whether the entry at entryPath, which entryInfo
@@ -63,7 +63,7 @@ func (c *Checker) SameMount(entryPath string, entryInfo fs.FileInfo) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	if entryInfo.IsDir() && uint64(st.Dev) != c.rootDev {
+	if entryInfo.IsDir() && st.Dev != c.root.Dev {
 		return false, nil
 	}
 	id, _, err := linuxLiveMountIDFn(entryPath, c.idSpace)

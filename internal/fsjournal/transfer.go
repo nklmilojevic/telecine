@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"syscall"
 	"path/filepath"
+	"syscall"
 )
 
 // ErrDestinationExists means a file the journal did not write occupies a
