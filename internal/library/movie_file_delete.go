@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -68,7 +67,7 @@ func (s *Service) DeleteMovieFile(ctx context.Context, id int64) error {
 		return err
 	}
 	bin := func() (string, error) { return recycleBin(importer.MovieRecycleBin(ctx, q)) }
-	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, media: movie.Path, target: absPath(row.Path), commit: forget}.run(ctx)
+	return deletion{st: s.store, fs: s.fs, clock: s.nowFn, lock: lock, roots: roots, bin: bin, media: movie.Path, target: importer.AbsUncleaned(row.Path), commit: forget}.run(ctx)
 }
 
 // movieFileRoots returns the directories path, a file of movie, may be
@@ -84,22 +83,8 @@ func (s *Service) movieFileRoots(ctx context.Context, movie sqlc.Movie, path str
 	if strings.TrimSpace(movie.RootFolderPath) != "" {
 		roots = append(roots, movie.RootFolderPath)
 	}
-	if _, _, err := importer.EnsureContainedInAny(roots, absPath(path)); errors.Is(err, importer.ErrPathOutsideAllowedRoot) && filepath.IsAbs(movie.Path) {
+	if _, _, err := importer.EnsureContainedInAny(roots, importer.AbsUncleaned(path)); errors.Is(err, importer.ErrPathOutsideAllowedRoot) && filepath.IsAbs(movie.Path) {
 		roots = append(roots, movie.Path)
 	}
 	return roots, nil
-}
-
-// absPath returns path as an absolute path, relative to the working
-// directory, as the importer stores a relative path it was given. It is not
-// cleaned, so a parent step is still refused.
-func absPath(path string) string {
-	if filepath.IsAbs(path) {
-		return path
-	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return path
-	}
-	return wd + string(filepath.Separator) + path
 }
