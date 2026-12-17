@@ -33,29 +33,38 @@ var (
 // snapshot of the mount table could miss a mount made during a walk.
 type Checker struct {
 	rootMountID uint64
+	rootDev     uint64
 	idSpace     linuxMountIDSpace
 }
 
 // NewChecker returns a Checker for the root at rootPath, which rootInfo
 // describes without following a final symlink.
 func NewChecker(rootPath string, rootInfo fs.FileInfo) (*Checker, error) {
-	if err := statOf(rootPath, rootInfo); err != nil {
+	st, err := statOf(rootPath, rootInfo)
+	if err != nil {
 		return nil, err
 	}
 	id, space, err := linuxLiveMountIDFn(rootPath, 0)
 	if err != nil {
 		return nil, fmt.Errorf("determine mount identity for root %q: %w", rootPath, err)
 	}
-	return &Checker{rootMountID: id, idSpace: space}, nil
+	return &Checker{rootMountID: id, rootDev: uint64(st.Dev), idSpace: space}, nil
 }
 
 // SameMount reports whether the entry at entryPath, which entryInfo
 // describes, is on the root's mount: neither a mount point nor below one.
-// The mount identity decides, even where device numbers differ, as they
-// do between an overlay's directories and files.
+// The mount identity decides for a file, even where device numbers
+// differ, as they do between an overlay's directories and files. A
+// directory must also be on the root's device: a Btrfs subvolume that is
+// not mounted of its own shares its parent's mount but has a device of its
+// own, and removing what is in it is not removing what is in the root.
 func (c *Checker) SameMount(entryPath string, entryInfo fs.FileInfo) (bool, error) {
-	if err := statOf(entryPath, entryInfo); err != nil {
+	st, err := statOf(entryPath, entryInfo)
+	if err != nil {
 		return false, err
+	}
+	if entryInfo.IsDir() && uint64(st.Dev) != c.rootDev {
+		return false, nil
 	}
 	id, _, err := linuxLiveMountIDFn(entryPath, c.idSpace)
 	if err != nil {
@@ -64,14 +73,15 @@ func (c *Checker) SameMount(entryPath string, entryInfo fs.FileInfo) (bool, erro
 	return id == c.rootMountID, nil
 }
 
-func statOf(path string, info fs.FileInfo) error {
+func statOf(path string, info fs.FileInfo) (*syscall.Stat_t, error) {
 	if info == nil {
-		return fmt.Errorf("cannot verify mount boundary for %q: missing file info", path)
+		return nil, fmt.Errorf("cannot verify mount boundary for %q: missing file info", path)
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st == nil {
-		return fmt.Errorf("cannot verify mount boundary for %q: missing stat_t", path)
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return nil, fmt.Errorf("cannot verify mount boundary for %q: missing stat_t", path)
 	}
-	return nil
+	return st, nil
 }
 
 // statxMountID returns the mount identity statx reported, whether it
