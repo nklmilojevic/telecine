@@ -30,6 +30,13 @@ SELECT * FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
 ORDER BY added_at, id;
 
+-- name: ListFirstDownloadJobIDs :many
+-- The first job ever made for each client download ID. Jobs are never
+-- deleted, so a download's first job never changes.
+SELECT client_id, download_id, CAST(MIN(id) AS INTEGER) AS first_id
+FROM download_jobs
+GROUP BY client_id, download_id;
+
 -- name: TransitionDownloadJob :execrows
 -- The only statement that changes a job's state. It writes what
 -- domain.DownloadJobFacts.Next decided, if the job is still as it was read.

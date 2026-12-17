@@ -14,6 +14,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
+	"github.com/nklmilojevic/telecine/internal/store"
 )
 
 // A subtitle matched to an episode but too long to share the unrenamed
@@ -232,5 +233,64 @@ func TestATVImportSaysWhichSubtitleItLeftWithoutARemoval(t *testing.T) {
 	}
 	if got, err := os.ReadFile(subtitle); err != nil || string(got) != "english" {
 		t.Fatalf("subtitle in the download = %q, %v", got, err)
+	}
+}
+
+// longSubtitleScan is a download of one unrenamed long release with a
+// matched subtitle too long to share its name, and a scheduler whose free
+// space is freeSpace.
+func longSubtitleScan(t *testing.T, freeSpace int64) (svc *scheduler.Service, st *store.Store, dir, subtitle string, seriesID int64) {
+	t.Helper()
+	tmp := t.TempDir()
+	tvRoot, dlDir := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st = openTestStore(t, tmp)
+	_, series, _ := seedTestSeriesAndEpisodes(t, st, tvRoot, "Severance", 371980, 1, 1)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const prefix = "Severance.S01E01.1080p.WEB-DL.x264-"
+	title := prefix + strings.Repeat("L", 250-len(prefix))
+	dir = filepath.Join(dlDir, title)
+	subtitle = filepath.Join(dir, "Severance.S01E01.en.srt")
+	seedFakeVideoFile(t, filepath.Join(dir, title+".mkv"), "episode", now.Add(-time.Minute))
+	seedFakeVideoFile(t, subtitle, "english", now.Add(-time.Minute))
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, Prober: &stubSchedulerProber{}, AllowedDownloadDirs: []string{dlDir}, RootFolders: []string{tvRoot},
+		ReadinessAge: 5 * time.Second, SampleMinDuration: time.Second, Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return freeSpace, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc, st, dir, subtitle, series.ID
+}
+
+// A scan whose video never reached the library (here, for lack of free
+// space) reports why, and no subtitle left beside a video it did not
+// import.
+func TestAScanThatImportedNothingReportsNoSubtitleLeft(t *testing.T) {
+	svc, _, dir, subtitle, _ := longSubtitleScan(t, 1)
+	n, err := svc.DownloadedEpisodesScan(context.Background(), dir, 0, "copy")
+	if n != 0 || err == nil || strings.Contains(err.Error(), filepath.Base(subtitle)) {
+		t.Fatalf("scan = %d, %v; want nothing imported and only the free-space failure", n, err)
+	}
+}
+
+// A scan command that imported its video and only left a subtitle it
+// could not install completes, with the count and what it left.
+func TestADownloadedEpisodesScanCommandThatOnlyLeftASubtitleCompletes(t *testing.T) {
+	ctx := context.Background()
+	svc, st, dir, subtitle, _ := longSubtitleScan(t, 1<<50)
+	runner := scheduler.NewCommandRunner(st, svc.EventBus(), scheduler.WithWorkerCount(1))
+	runner.RegisterServiceHandlers(svc)
+	if err := runner.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Stop()
+	cmd, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{Name: scheduler.CommandDownloadedEpisodesScan,
+		Body: scheduler.DownloadedEpisodesScanBody{Path: dir, ImportMode: "copy"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := waitCommandTerminal(t, runner, cmd.ID)
+	if final.Status != domain.CommandStatusCompleted || !strings.Contains(final.Message, "imported 1 item(s)") || !strings.Contains(final.Message, filepath.Base(subtitle)) {
+		t.Fatalf("scan command = %s %q %q; want it completed with the count and the subtitle it left", final.Status, final.Message, final.Exception)
 	}
 }

@@ -475,6 +475,24 @@ func (imp *Importer) SettleSeries(ctx context.Context, lock *fsjournal.MediaLock
 	return nil
 }
 
+// SettleMovie finishes the movie's unfinished file journal groups, as an
+// import of it does first. The caller holds the movie's lock; allowedDirs are
+// the download directories the groups may change files in.
+func (imp *Importer) SettleMovie(ctx context.Context, lock *fsjournal.MediaLock, allowedDirs []string) error {
+	if lock.Media().Type != fsjournal.MediaMovie {
+		return fmt.Errorf("settle movie under the lock of %s", lock.Media())
+	}
+	roots, err := imp.effectiveRootFolders(ctx)
+	if err != nil {
+		return err
+	}
+	if len(allowedDirs) == 0 {
+		allowedDirs = imp.cfg.AllowedDownloadDirs
+	}
+	_, err = imp.journal(roots, allowedDirs).Settle(ctx, lock)
+	return err
+}
+
 // ErrEpisodeDownloadUnproven means nothing proves a TV download's import as
 // a whole. Such downloads are never removed automatically.
 var ErrEpisodeDownloadUnproven = errors.New("no import record proves the whole download imported")

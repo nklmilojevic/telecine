@@ -21,6 +21,7 @@
           "seriesId": 1,
           "state": "queued",
           "status": "ok",
+          "statusMessages": [],
           "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
         }
       },
@@ -36,6 +37,7 @@
             "seriesId": 1,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -200,7 +202,16 @@
     "events": [
       {
         "event": "episodeImported/created",
-        "resource": {}
+        "resource": {
+          "episodeFile": {
+            "id": 1,
+            "relativePath": "Season 1/Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv",
+            "seriesId": 1
+          },
+          "episodeIds": [
+            1
+          ]
+        }
       },
       {
         "event": "episodeFile/created",
@@ -230,6 +241,7 @@
             "seriesId": 1,
             "state": "imported",
             "status": "ok",
+            "statusMessages": [],
             "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -636,6 +648,7 @@
             "seriesId": 1,
             "state": "imported",
             "status": "ok",
+            "statusMessages": [],
             "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
           }
         ]

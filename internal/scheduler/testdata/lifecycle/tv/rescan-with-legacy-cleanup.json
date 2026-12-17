@@ -38,11 +38,21 @@
     "events": [
       {
         "event": "episodeFile/sync",
-        "resource": {}
+        "resource": {
+          "added": 1,
+          "removed": 0,
+          "seriesId": 2,
+          "updated": 0
+        }
       },
       {
         "event": "seriesUpdated/sync",
-        "resource": {}
+        "resource": {
+          "added": 1,
+          "removed": 0,
+          "seriesId": 2,
+          "updated": 0
+        }
       }
     ],
     "files": [

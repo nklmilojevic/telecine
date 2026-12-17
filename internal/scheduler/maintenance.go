@@ -193,7 +193,8 @@ func rescanOutcome(failures []error, kept []string) error {
 }
 
 // rescanResult is a rescan command's result: its count, and what it kept,
-// for a rescan that succeeded; how far it got, for one that failed.
+// for a rescan that succeeded; how many it rescanned and why not all, for
+// one that skipped some or stopped.
 func rescanResult(count int, noun string, err error) (string, error) {
 	msg := fmt.Sprintf("Rescanned %d %s", count, noun)
 	var kept *RescanKept
@@ -201,7 +202,7 @@ func rescanResult(count int, noun string, err error) (string, error) {
 		return msg + "; " + kept.Error(), nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("rescanned %d %s before stopping: %w", count, noun, err)
+		return "", fmt.Errorf("rescanned %d %s; not all were rescanned: %w", count, noun, err)
 	}
 	return msg, nil
 }
@@ -389,22 +390,35 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 		ValidateCandidates:  validateCandidates,
 	})
 	// What the committed videos left (subtitles not installed, files the
-	// journal kept) is reported with any error, which comes first.
-	var notices []error
+	// journal kept) is reported with any error, which comes first; with
+	// none, the scan succeeded and says what it left (*ScanNotices).
+	var notices []string
 	for _, msg := range notInstalledNotices(impRes) {
-		for _, m := range msg.Messages {
-			notices = append(notices, errors.New(m))
-		}
+		notices = append(notices, msg.Messages...)
 	}
 	if err != nil {
 		if impRes != nil && len(impRes.ImportedFiles) > 0 {
 			s.emitTVImportEffects(ctx, *series, impRes, "", "", s.nowFn().UTC())
 		}
-		return 0, errors.Join(append([]error{err}, notices...)...)
+		errs := []error{err}
+		for _, n := range notices {
+			errs = append(errs, errors.New(n))
+		}
+		return 0, errors.Join(errs...)
 	}
 
 	if !impRes.AlreadyImported {
 		s.emitTVImportEffects(ctx, *series, impRes, "", "", s.nowFn().UTC())
 	}
-	return len(impRes.ImportedFiles), errors.Join(notices...)
+	if len(notices) > 0 {
+		return len(impRes.ImportedFiles), &ScanNotices{Notes: notices}
+	}
+	return len(impRes.ImportedFiles), nil
 }
+
+// ScanNotices is what a downloaded-episodes scan that succeeded left in the
+// download and tells the user about: subtitles it could not install and
+// files the journal kept. It is not a failure.
+type ScanNotices struct{ Notes []string }
+
+func (n *ScanNotices) Error() string { return strings.Join(n.Notes, "; ") }

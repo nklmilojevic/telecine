@@ -71,3 +71,95 @@ func TestMigration020BackfillsConvertedJobsGrabs(t *testing.T) {
 		t.Fatalf("jobs after 020:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// migrate020 runs migration 020 over the rows seed inserts and returns
+// each job's grab title and indexer.
+func migrate020(t *testing.T, seed string) []string {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	raw := openAt(ctx, t, dbPath, "020")
+	if _, err := raw.ExecContext(ctx, `
+		INSERT INTO quality_profiles (id, name, upgrade_allowed, cutoff, items_json) VALUES (1, 'HD', 1, 7, '[]');
+		INSERT INTO series (id, tvdb_id, title, quality_profile_id, added_at) VALUES (20, 1, 'Severance', 1, 't');
+		INSERT INTO movies (id, tmdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES (10, 1, 'Arrival', '/m/A', '/m', 1, 't');
+		INSERT INTO download_clients (id, kind, name) VALUES (1, 'sabnzbd', 'sab'), (2, 'qbittorrent', 'qbit');
+	`+seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	rows, err := s.ReaderDB().QueryContext(ctx, `SELECT id, coalesce(json_extract(grab_json, '$.title'), ''), indexer FROM download_jobs ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var id int64
+		var title, indexer string
+		if err := rows.Scan(&id, &title, &indexer); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%d %s %s", id, title, indexer))
+	}
+	return got
+}
+
+// Grabs are ordered by when they happened, not by their text: a grab on
+// the whole second is older than one a fraction after it, though history
+// writes it without the fraction and its text sorts after.
+func TestMigration020TakesTheNewestGrabByTime(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, movie_id, state, grab_json, indexer, added_at, created_at, updated_at) VALUES
+			(1, 2, 'HASH', 'hash', 'grab', 'movie', 10, 'import_blocked', '{}', '', 't', 't', 't');
+		INSERT INTO history (movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Newer', '{}', '[]', 'grabbed', 'hash', '{"downloadClientId":"2","indexer":"Newer"}', '2026-12-02T00:00:00.1Z'),
+			(10, 'Arrival.Older', '{}', '[]', 'grabbed', 'hash', '{"downloadClientId":"2","indexer":"Older"}', '2026-12-02T00:00:00Z');
+	`)
+	if want := []string{"1 Arrival.Newer Newer"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}
+
+// A grab that names its client only by name is that client's: a newer one
+// of another client is not the job's, and the job's own is.
+func TestMigration020ResolvesAGrabsClientByName(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, movie_id, state, grab_json, indexer, added_at, created_at, updated_at) VALUES
+			(1, 2, 'HASH', 'hash', 'grab', 'movie', 10, 'import_blocked', '{}', '', 't', 't', 't');
+		INSERT INTO history (movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Own', '{}', '[]', 'grabbed', 'hash', '{"downloadClient":"qbit","indexer":"Own"}', '2026-12-02T00:00:00Z'),
+			(10, 'Arrival.Other', '{}', '[]', 'grabbed', 'hash', '{"downloadClient":"sab","indexer":"Other"}', '2026-12-03T00:00:00Z'),
+			(10, 'Arrival.Nobody', '{}', '[]', 'grabbed', 'hash', '{"downloadClient":"gone","indexer":"Nobody"}', '2026-12-04T00:00:00Z');
+	`)
+	if want := []string{"1 Arrival.Own Own"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}
+
+// Two completed attempts of one client download ID each take the grab of
+// their own generation: the earlier no grab after its import, the later
+// none from before the earlier's import. One with no grab of its own is
+// left without.
+func TestMigration020KeepsEachGenerationsGrab(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, generation, origin, media_type, series_id, state, grab_json, indexer, added_at, created_at, updated_at, imported_at) VALUES
+			(1, 1, 'NZB1', 'nzb1', 'g1', 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't', '2026-12-02T00:00:00Z'),
+			(2, 1, 'NZB1', 'nzb1', 'g2', 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't', '2026-12-04T00:00:00.5Z'),
+			(3, 1, 'NZB1', 'nzb1', 'g3', 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't', '2026-12-06T00:00:00Z');
+		INSERT INTO history (series_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(20, 'Severance.First', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","indexer":"First"}', '2026-12-01T00:00:00Z'),
+			(20, 'Severance.Second', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","indexer":"Second"}', '2026-12-03T00:00:00Z'),
+			(20, 'Severance.AfterAll', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","indexer":"AfterAll"}', '2026-12-07T00:00:00Z');
+	`)
+	if want := []string{"1 Severance.First First", "2 Severance.Second Second", "3  "}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}

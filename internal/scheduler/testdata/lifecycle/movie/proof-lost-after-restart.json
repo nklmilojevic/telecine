@@ -19,6 +19,7 @@
             "queueId": 2001498887,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -186,6 +187,7 @@
             "queueId": 2001498887,
             "state": "imported",
             "status": "ok",
+            "statusMessages": [],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -721,6 +723,14 @@
             "queueId": 2001498887,
             "state": "imported",
             "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "the download is not proven imported"
+                ],
+                "title": "Download kept in client"
+              }
+            ],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]

@@ -635,7 +635,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if finishErr != nil {
 		// The import committed; its unfinished removals are retried by the
 		// next import or rescan of this movie and at startup.
-		imp.blockTrackedDownload(td, now, "Post-commit cleanup failed", finishErr.Error())
+		imp.blockTrackedDownload(td, now, PostCommitCleanupFailed, finishErr.Error())
 		warnKept(td, res.Kept)
 		return res, finishErr
 	}
@@ -1173,6 +1173,10 @@ func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
 func (imp *Importer) Journal(roots ...string) *fsjournal.Journal {
 	return imp.journal(roots)
 }
+
+// PostCommitCleanupFailed is the title of a tracked download's message
+// saying a committed import's removals did not finish.
+const PostCommitCleanupFailed = "Post-commit cleanup failed"
 
 // ErrDownloadNotProven means a download is not proven to be what a
 // committed import of its movie took, so it may not be removed.

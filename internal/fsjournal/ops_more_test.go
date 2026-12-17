@@ -2,6 +2,7 @@ package fsjournal_test
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -275,5 +276,80 @@ func TestACrossDeviceRecycleOfAnUnreadableFileIsRefusedAndRestored(t *testing.T)
 	}
 	if _, err := os.Lstat(old); err != nil {
 		t.Fatalf("the refused file was not restored: %v", err)
+	}
+}
+
+// reusedInodeFS reports the inode of one file as another's, as a
+// filesystem that reuses a freed inode number does.
+type reusedInodeFS struct {
+	fsjournal.FS
+	from, to string
+}
+
+func (r reusedInodeFS) SysID(info fs.FileInfo) string {
+	if id := r.FS.SysID(info); id != r.from {
+		return id
+	}
+	return r.to
+}
+
+func TestARecycleCopiedToTheBinFinishesWhenItsPathReusedTheInodeNumber(t *testing.T) {
+	e := newRealEnv(t)
+	f := &failOnce{FS: fsjournal.OS{}}
+	bin := e.path("recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	f.armAlways("exdev-into", bin)
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	old := e.write("library/M/old.mkv", "old")
+	before, err := os.Lstat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recycleWithHoldCleanupFailure(t, e, f, j, old, bin)
+	e.write("library/M/old.mkv", "another file")
+	after, err := os.Lstat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused := reusedInodeFS{FS: fsjournal.OS{}, from: fsjournal.OS{}.SysID(after), to: fsjournal.OS{}.SysID(before)}
+	e.lock.Unlock()
+	report, err := fsjournal.New(e.st, reused, fsjournal.WithRoots(e.root)).Recover(context.Background())
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatalf("recover: %v %+v", err, report.Problems)
+	}
+	if got := strings.Join(e.statuses(), " "); got != "remove:done" {
+		t.Fatalf("ops = %s", got)
+	}
+	assertContent(t, old, "another file")
+	assertContent(t, filepath.Join(bin, "library/M/old.mkv"), "old")
+}
+
+func TestWithoutANoReplaceRenameAMadeDirectoryNeverReplacesOneMadeMeanwhile(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.NoRenameNoReplace = true
+	g := e.begin()
+	g.MakeDir("/library/M")
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.fs.armAlways("squat", "/library/M")
+	if err := g.Apply(ctx); !errors.Is(err, fsjournal.ErrDestinationExists) {
+		t.Fatalf("apply = %v, want ErrDestinationExists", err)
+	}
+	if !e.fs.squatted {
+		t.Fatal("no other directory took the name")
+	}
+	squatter := e.ffs.Tree()["/library/M"]
+	if !squatter.Dir {
+		t.Fatal("the other directory is gone")
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := e.ffs.Tree()["/library/M"]; got != squatter {
+		t.Fatalf("the other directory was replaced or removed: %+v, want %+v", got, squatter)
 	}
 }
