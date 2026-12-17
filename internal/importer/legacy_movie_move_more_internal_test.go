@@ -465,7 +465,6 @@ func TestStartupKeepsARolledBackDirectMoveUntilItsNewParentsAreDurable(t *testin
 	assertFile(t, filepath.Join(orig, "Arrival.mkv"), "video")
 }
 
-
 // A committed cross-device move whose staging parent is not there, as on a
 // volume not mounted yet, keeps its record, and retires the staged source
 // once the volume is back.
