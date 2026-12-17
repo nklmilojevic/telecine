@@ -641,6 +641,23 @@ func sameGrabTarget(job sqlc.DownloadJob, mediaType domain.MediaType, target job
 	return (d.SeasonNumber == nil) == (target.SeasonNumber == nil) && (d.SeasonNumber == nil || *d.SeasonNumber == *target.SeasonNumber)
 }
 
+// fillsGrabTarget reports whether a grab's target only fills in what a
+// job knows of its own: each part the job names (movie, series, episodes
+// in any order, or a season when it names no episodes) is the grab's.
+func fillsGrabTarget(job sqlc.DownloadJob, target jobs.Details) bool {
+	if job.MovieID.Valid && job.MovieID.Int64 != target.MovieID || job.SeriesID.Valid && job.SeriesID.Int64 != target.SeriesID {
+		return false
+	}
+	d := jobs.DetailsOf(job)
+	if len(d.EpisodeIDs) > 0 {
+		have, want := slices.Clone(d.EpisodeIDs), slices.Clone(target.EpisodeIDs)
+		slices.Sort(have)
+		slices.Sort(want)
+		return slices.Equal(slices.Compact(have), slices.Compact(want))
+	}
+	return d.SeasonNumber == nil || target.SeasonNumber != nil && *d.SeasonNumber == *target.SeasonNumber
+}
+
 // errGrabOfFailedDownload is a grab the client named like a live job whose
 // item it lists failed: it added nothing, and the full poll fails that job.
 var errGrabOfFailedDownload = errors.New("the download client has already failed this release")
@@ -724,7 +741,8 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 		QualityJSON: qualityJSON(quality), Size: release.Size, GrabJSON: string(grabJSON),
 		State: domain.DownloadJobGrabbed, AddedAt: now,
 	}
-	if polled := polledSince(live, clientID, downloadID, since); len(polled) == 1 && polled[0].MediaType == string(mediaType) {
+	if polled := polledSince(live, clientID, downloadID, since); len(polled) == 1 && polled[0].MediaType == string(mediaType) &&
+		fillsGrabTarget(polled[0], target) {
 		// A job a poll made since the grab began is the grab's while
 		// nothing has been imported from it and it names no other target.
 		// Otherwise, as for a client that named an item it already had,

@@ -360,6 +360,31 @@ func TestAGrabDoesNotTakeAPolledJobOfAnotherTarget(t *testing.T) {
 	}
 }
 
+// A poll that tracks the grab's item as other episodes of the same series
+// keeps them: the grab of S01E01 is a conflict with a job of S01E02, whose
+// episodes the TV importer would otherwise replace on the grab's say-so.
+func TestAGrabDoesNotTakeAPolledJobOfOtherEpisodesOfItsSeries(t *testing.T) {
+	w := pollingAddWorld(t, goldenTV, func(w *goldenWorld, id string) download.DownloadItem {
+		it := w.item(goldenTV.title("1080p.WEB-DL.x264", 2), download.ItemStatusDownloading, w.at(0))
+		it.DownloadID = id
+		return it
+	}, nil)
+	if err := goldenTV.grab(w, goldenTV.title("1080p.WEB-DL.x264", 1)); err == nil {
+		t.Fatal("grab = nil, want a conflict with the job of the other episode")
+	}
+	want := w.rows(fmt.Sprintf(`SELECT id FROM episodes WHERE series_id = %d AND season_number = 1 AND episode_number = 2`, w.series.ID))
+	if len(want) != 1 {
+		t.Fatalf("episode S01E02 = %v", want)
+	}
+	rows := w.rows(`SELECT origin, series_id, episode_ids FROM download_jobs`)
+	if len(rows) != 1 || rows[0]["origin"] != "external" || rows[0]["series_id"] != w.series.ID || fmt.Sprintf("%s", rows[0]["episode_ids"]) != fmt.Sprintf("[%v]", want[0]["id"]) {
+		t.Fatalf("jobs = %v, want only the poll's external job of S01E02 (episode %v)", rows, want[0]["id"])
+	}
+	if hist := w.rows(`SELECT id FROM history WHERE event_type = 'grabbed'`); len(hist) != 0 {
+		t.Fatalf("grabbed history = %v, want none", hist)
+	}
+}
+
 // A poll that imports the grab's item before the grab is recorded has
 // started work the job's target and plan describe: the grab does not take
 // the job over.
