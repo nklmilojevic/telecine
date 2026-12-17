@@ -487,6 +487,15 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 					return nil, nil, why
 				}
 				if legacy == nil {
+					// Nothing of the old file is left to retire; a stage
+					// the replacement left is still checked.
+					stage, ok, why := leftoverStage(ctx, a)
+					if why != "" {
+						return nil, nil, why
+					}
+					if ok {
+						ops = append(ops, stage)
+					}
 					continue
 				}
 				op.Hold, op.RecycleTo, op.RecycleID = legacy.hold, legacy.copy, legacy.copyID
@@ -522,17 +531,24 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			op.RecycleTo = target
 		}
 		ops = append(ops, op)
-		if a.Kind == pendingCleanupKindReplaced && a.SidecarStagePath != "" {
-			stage, ok, why := stagedPromotionCopy(ctx, a)
-			if why != "" {
-				return nil, nil, why
-			}
-			if ok {
-				ops = append(ops, stage)
-			}
+		stage, ok, why := leftoverStage(ctx, a)
+		if why != "" {
+			return nil, nil, why
+		}
+		if ok {
+			ops = append(ops, stage)
 		}
 	}
 	return ops, roots, ""
+}
+
+// leftoverStage is the retirement of the stage a completed subtitle
+// replacement a left, by stagedPromotionCopy, when a is one.
+func leftoverStage(ctx context.Context, a pendingCleanupAction) (fsjournal.LegacyOp, bool, string) {
+	if a.Kind != pendingCleanupKindReplaced || a.SidecarStagePath == "" {
+		return fsjournal.LegacyOp{}, false, ""
+	}
+	return stagedPromotionCopy(ctx, a)
 }
 
 // publishVerifiedStages finishes the subtitle replacements of a series list

@@ -720,3 +720,43 @@ func TestStartupKeepsARolledBackReplacementWithAnUnknownBackup(t *testing.T) {
 		}
 	}
 }
+
+// A completed replacement's leftover stage is checked even once the old
+// backup is gone: a stage holding other bytes keeps the list, and one
+// holding the installed bytes goes.
+func TestStartupChecksALeftoverStageOnceTheBackupIsGone(t *testing.T) {
+	for _, c := range []struct {
+		name, stage string
+		kept        bool
+	}{{"changed", "something else", true}, {"installed", "nouveau", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newLegacyEnv(t)
+			season := "tv/Severance/Season 1/"
+			video := e.write(season+"Severance - S01E01.mkv", "episode")
+			bound := e.seedBoundEpisode(video)
+			installed := e.write(season+"Severance - S01E01.fr.srt", "nouveau")
+			backup := e.write(season+"Severance - S01E01.fr.srt"+BackupFileSuffix, "ancien")
+			stage := e.write(season+"Severance - S01E01.fr.srt.telecine.sidecar-stage", "nouveau")
+			promoted := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, backup, installed, *e.identity(backup))
+			promoted.KeepIdentity = e.identity(installed)
+			promoted.IsSidecar, promoted.SidecarStagePath, promoted.BoundVideo = true, stage, bound
+			key := seriesPendingCleanupKey(1)
+			e.save(key, promoted)
+			if err := os.Remove(backup); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stage, []byte(c.stage), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r := e.startup("")
+			if c.kept {
+				e.keptUnchanged(r, key, installed, stage)
+				if !strings.Contains(r.Problems[0].Reason, filepath.Base(stage)) {
+					t.Fatalf("problems = %+v; want the stage named", r.Problems)
+				}
+				return
+			}
+			e.finished(r, key, []string{stage}, installed)
+		})
+	}
+}
