@@ -149,15 +149,10 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 			return renamed, serr
 		}
 		budget := nameBudget(ext, subs)
-		rawDest := builder.BuildFilePath(movieForBuild, mf, budget, matchedCFs)
-		if strings.TrimSpace(rawDest) == "" {
-			if budget != ext && strings.TrimSpace(builder.BuildFilePath(movieForBuild, mf, ext, matchedCFs)) != "" {
-				// The name fits the video, not its longest subtitle.
-				return renamed, fmt.Errorf("the naming format leaves no room for %q's name beside its subtitles", resolvedCurrent)
-			}
-			continue
-		}
-		rawDest, derr := withExtension(rawDest, budget, ext)
+		// The movie's folder is always in the path: a name with no room
+		// left beside its subtitles is the file name withExtension finds
+		// empty.
+		rawDest, derr := withExtension(builder.BuildFilePath(movieForBuild, mf, budget, matchedCFs), budget, ext)
 		if derr != nil {
 			return renamed, derr
 		}
