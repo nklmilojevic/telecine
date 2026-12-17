@@ -1302,8 +1302,6 @@ func containedNative(bin, target string) (string, error) {
 	return resolved, nil
 }
 
-// syncableDir reports why the journal could not flush dir: replay creates
-// or renames an entry there and must make it durable.
 // syncableKeeperDir checks that the directory holding keeper, resolved,
 // can be flushed.
 func syncableKeeperDir(keeper string) error {
@@ -1314,6 +1312,8 @@ func syncableKeeperDir(keeper string) error {
 	return syncableDir(dir)
 }
 
+// syncableDir reports why the journal could not flush dir: replay creates
+// or renames an entry there and must make it durable.
 func syncableDir(dir string) error {
 	d, err := fsjournal.OS{}.OpenDir(dir, ".")
 	if err != nil {

@@ -694,7 +694,7 @@ func (g *Group) Intend(ctx context.Context) error {
 		p := g.j.physical(path)
 		if slices.ContainsFunc(g.ops, func(o *op) bool {
 			_, below := under(p, g.j.physical(o.src))
-			return o.src == path || o.dst == path || p == g.j.physical(o.dst) || o.kind == KindMoveDir && below
+			return o.src == path || o.dst == path || p == g.j.physical(o.src) || p == g.j.physical(o.dst) || o.kind == KindMoveDir && below
 		}) {
 			return fmt.Errorf("%q is left by the group and cannot be changed by it", path)
 		}
