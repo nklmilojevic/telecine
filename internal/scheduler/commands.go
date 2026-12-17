@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -279,7 +280,13 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed), nil
+		msg := fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed)
+		if len(res.GrabErrors) > 0 {
+			// Such as a queue it could not read, without which nothing
+			// was grabbed: not the same as nothing approved.
+			msg += fmt.Sprintf("; %d not grabbed: %s", len(res.GrabErrors), strings.Join(res.GrabErrors, "; "))
+		}
+		return msg, nil
 	})
 	r.RegisterHandler(CommandRenameFiles, func(ctx context.Context, cmd domain.Command) (string, error) {
 		var body RenameFilesBody
@@ -430,10 +437,15 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 			return "", err
 		}
 		imported, err := svc.DownloadedEpisodesScan(ctx, body.Path, body.DownloadClientID, body.ImportMode)
+		msg := fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported)
+		var notices *ScanNotices
+		if errors.As(err, &notices) && error(notices) == err {
+			return msg + "; " + notices.Error(), nil
+		}
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported), nil
+		return msg, nil
 	})
 	r.RegisterHandler(CommandSubtitleSearch, func(ctx context.Context, _ domain.Command) (string, error) {
 		return svc.SearchWantedSubtitles(ctx)
@@ -659,7 +671,9 @@ func (r *CommandRunner) GetCommand(ctx context.Context, id int64) (domain.Comman
 	return commandFromSQLC(row)
 }
 
-// ListCommands returns recent commands ordered newest first.
+// ListCommands returns recent commands ordered newest first. The first
+// page also holds every queued or running command, however old, so a
+// caller can tell when nothing is left to run.
 func (r *CommandRunner) ListCommands(ctx context.Context, limit, offset int) ([]domain.Command, error) {
 	if r.store == nil {
 		return nil, errors.New("command runner requires store")
@@ -676,6 +690,13 @@ func (r *CommandRunner) ListCommands(ctx context.Context, limit, offset int) ([]
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list commands: %w", err)
+	}
+	if offset == 0 {
+		active, err := r.store.ReadQueries().ListActiveCommands(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list active commands: %w", err)
+		}
+		rows = WithActiveCommands(rows, active)
 	}
 	out := make([]domain.Command, 0, len(rows))
 	for _, row := range rows {
@@ -1823,4 +1844,21 @@ func partialProgress(err error, done int, format string) error {
 		return err
 	}
 	return fmt.Errorf(format+" before an error: %w", done, err)
+}
+
+// WithActiveCommands adds to a newest-first page of commands the active
+// ones it does not hold, keeping the order by ID, newest first.
+func WithActiveCommands(page, active []sqlc.Command) []sqlc.Command {
+	seen := make(map[int64]bool, len(page))
+	for _, c := range page {
+		seen[c.ID] = true
+	}
+	out := page
+	for _, c := range active {
+		if !seen[c.ID] {
+			out = append(out, c)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b sqlc.Command) int { return cmp.Compare(b.ID, a.ID) })
+	return out
 }

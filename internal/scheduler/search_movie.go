@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -46,6 +47,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 
 	grabbed := 0
 	freeSpace := make(map[string]cachedFreeSpaceResult)
+	var spaceErrs []error
 	for _, movieID := range movieIDs {
 		movie, ok := state.movieByID[movieID]
 		if !ok {
@@ -104,7 +106,9 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 		}
 		evalCtx.Queue = queuedMovieReleases(queue, state.movieByID)
 		if ferr := s.setMovieFreeSpace(&evalCtx, movie, freeSpace); ferr != nil {
-			return grabbed, ferr
+			// The space of one movie's folder is not another's.
+			spaceErrs = append(spaceErrs, ferr)
+			continue
 		}
 
 		decisions := s.engine.Evaluate(releases, evalCtx)
@@ -120,7 +124,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 		}
 	}
 
-	return grabbed, nil
+	return grabbed, errors.Join(spaceErrs...)
 }
 
 func matchReleaseToLibraryMovie(parsed domain.ParsedMovieInfo, release domain.ReleaseInfo, ctx decision.EvalContext) (*domain.Movie, error) {
@@ -229,7 +233,12 @@ func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.
 	if target == "" {
 		return fmt.Errorf("measure available disk space for movie %q: destination path is empty", movie.Title)
 	}
-	key := resolveExistingAncestorOrClean(target)
+	// A folder not made yet is measured on its nearest existing ancestor;
+	// one that cannot be looked up is not measured at all.
+	key, _, err := resolveExistingPath(target)
+	if err != nil {
+		return fmt.Errorf("measure available disk space for movie %q: %w", movie.Title, err)
+	}
 	res, ok := cache[key]
 	if !ok {
 		res.avail, res.err = s.measureAvailableSpaceForPath(key)

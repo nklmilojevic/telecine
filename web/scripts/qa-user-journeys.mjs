@@ -447,19 +447,28 @@ async function waitForLibraryWritesToSettle(page, timeoutMs = 120000) {
 	const deadline = Date.now() + timeoutMs;
 	let busy = [];
 	while (Date.now() < deadline) {
-		busy = await page
-			.evaluate(async () => {
-				const out = [];
-				for (const url of ['/api/v3/command', '/sonarr/api/v3/command']) {
-					const res = await fetch(url, { credentials: 'same-origin' });
-					if (!res.ok) return [`${url}: HTTP ${res.status}`];
-					for (const c of await res.json()) {
-						if (c.status === 'queued' || c.status === 'started') out.push(`${c.name} (${c.status})`);
-					}
+		const remaining = deadline - Date.now();
+		// Both requests and their bodies share the deadline; the evaluation
+		// is bounded too, so a stalled page cannot hold the runner.
+		const listing = page.evaluate(async (ms) => {
+			const signal = AbortSignal.timeout(ms);
+			const out = [];
+			for (const url of ['/api/v3/command', '/sonarr/api/v3/command']) {
+				const res = await fetch(url, { credentials: 'same-origin', signal });
+				if (!res.ok) return [`${url}: HTTP ${res.status}`];
+				for (const c of await res.json()) {
+					if (c.status === 'queued' || c.status === 'started') out.push(`${c.name} (${c.status})`);
 				}
-				return out;
-			})
-			.catch((err) => [`listing commands: ${err?.message || err}`]);
+			}
+			return out;
+		}, remaining);
+		let timer;
+		const timeout = new Promise((_, reject) => {
+			timer = setTimeout(() => reject(new Error(`no answer within ${Math.ceil(remaining / 1000)}s`)), remaining + 1000);
+		});
+		busy = await Promise.race([listing, timeout])
+			.catch((err) => [`listing commands: ${err?.message || err}`])
+			.finally(() => clearTimeout(timer));
 		if (busy.length === 0) return null;
 		await sleep(500);
 	}
@@ -605,24 +614,28 @@ async function journey1AuthLifecycle(ctx) {
 
 
 // missingFilesShown checks the missing-files section of the migration
-// report on screen: its heading count, one listed entry per file, and each
-// entry's path, and returns the count. A report without the section shows
-// none.
+// report on screen: its heading count, and one listed entry for each path
+// the backup catalogs without a file, exactly those. It returns the count.
+// A report without the section shows none.
 async function missingFilesShown(page, mig, what) {
+	const want = [...mig.missingPaths].sort();
 	const heading = page.getByRole('heading', { name: /^Files missing on disk \(\d+\)$/ });
 	if ((await heading.count()) === 0) {
-		assert(mig.missingFiles === 0, `${mig.tabLabel} ${what} lists no missing files, want ${mig.missingFiles}`);
+		assert(want.length === 0, `${mig.tabLabel} ${what} lists no missing files, want ${want.length}`);
 		return 0;
 	}
 	const counted = Number.parseInt((await heading.textContent()).match(/\((\d+)\)/)[1], 10);
 	const section = heading.locator('xpath=..');
-	const paths = await section.locator('ul > li span.font-mono').allTextContents();
+	const paths = (await section.locator('ul > li span.font-mono').allTextContents()).map((p) => p.trim()).sort();
 	assert(
-		counted === mig.missingFiles && paths.length === counted,
-		`${mig.tabLabel} ${what} heading says ${counted} missing files and lists ${paths.length}, want ${mig.missingFiles}`
+		counted === want.length && paths.length === counted,
+		`${mig.tabLabel} ${what} heading says ${counted} missing files and lists ${paths.length}, want ${want.length}`
 	);
-	const stray = paths.filter((p) => !p.includes(mig.missingPath));
-	assert(stray.length === 0, `${mig.tabLabel} ${what} lists paths outside the backup's library: ${stray.slice(0, 3).join(', ')}`);
+	const wrong = paths.findIndex((p, i) => p !== want[i]);
+	assert(
+		wrong === -1,
+		`${mig.tabLabel} ${what} lists ${JSON.stringify(paths[wrong])} where the backup's missing files have ${JSON.stringify(want[wrong])}`
+	);
 	return counted;
 }
 
@@ -633,18 +646,23 @@ async function journey2BackupMigration(ctx) {
 	await navSidebar(page, '/migration', 'Radarr migration');
 
 	const migrations = [
-		// missingFiles: file rows the sandbox backups list without creating the files.
-		// missingPath: a part of every path the backup lists without a file.
-		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingFiles: 150, missingPath: '/movies/' },
-		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingFiles: 500, missingPath: '/tv/Archive Series ' },
+		// missingPaths: the file rows the sandbox backups list without creating the files.
+		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingPaths: state.backups.missingFiles?.radarr ?? [] },
+		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingPaths: state.backups.missingFiles?.sonarr ?? [] },
 		{
 			key: 'prowlarr',
 			tabLabel: 'Prowlarr',
 			heading: 'Prowlarr migration',
 			file: state.backups.prowlarr,
-			missingFiles: 0
+			missingPaths: []
 		}
 	];
+
+	// The sandbox's backups catalog 150 movie and 500 episode files they do not create.
+	assert(
+		migrations[0].missingPaths.length === 150 && migrations[1].missingPaths.length === 500,
+		`sandbox state lists ${migrations[0].missingPaths.length} Radarr and ${migrations[1].missingPaths.length} Sonarr missing files, want 150 and 500`
+	);
 
 	const importedSummaries = [];
 

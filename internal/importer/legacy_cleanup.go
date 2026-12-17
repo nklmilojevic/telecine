@@ -65,7 +65,12 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 			continue
 		}
 		// The old code accepted a bin relative to the working directory and
-		// created it on first use.
+		// created it on first use. A parent step is not cleaned away, which
+		// would name another directory than the one through a symlink.
+		if hasNativeParentStep(*bin) {
+			binErrs[*bin] = fmt.Errorf("%q has a parent step", *bin)
+			continue
+		}
 		abs, err := filepath.Abs(*bin)
 		if err != nil {
 			binErrs[*bin] = err
@@ -151,8 +156,9 @@ func addSettled(report *fsjournal.Report, settled fsjournal.Report) {
 
 // createDirSynced creates dir and its missing ancestors, then syncs the
 // parent of dir and of each ancestor, so an entry an earlier run created
-// but failed to sync is synced now. Of an ancestor that existed, a parent
-// the service cannot read is passed, as the journal passes one.
+// but failed to sync is synced now. Of an entry that existed, dir itself
+// included, a parent the service cannot read is passed, as the journal and
+// MkdirAllSynced pass one: nothing here created that entry.
 func createDirSynced(dir string) error {
 	dir = filepath.Clean(dir)
 	var missing []string
@@ -176,7 +182,7 @@ func createDirSynced(dir string) error {
 		if slices.Contains(missing, p) {
 			continue
 		}
-		if err := syncDir(filepath.Dir(p)); err != nil && (p == dir || !errors.Is(err, fs.ErrPermission)) {
+		if err := syncDir(filepath.Dir(p)); err != nil && !errors.Is(err, fs.ErrPermission) {
 			return err
 		}
 	}
@@ -369,6 +375,7 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			}
 			if stage != nil {
 				ops = append(ops, *stage)
+				roots = append(roots, filepath.Dir(stage.Dst))
 			}
 			continue
 		}
@@ -411,15 +418,24 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				return nil, nil, fmt.Sprintf("moved source %q was not proven to match its copy %q", a.Path, a.KeepPath)
 			}
 			op.Hold = a.sourceHoldPath(op.Src)
-			if !mayExist(op.Hold) && !mayExist(filepath.Dir(op.Hold)) && holdsOther(ctx, op.Src, a.Identity.ContentHash) {
-				// The old code removed the original, and a later download
-				// put another file at its name: nothing of the original is
-				// left to remove, and the file there now is not touched.
-				continue
+			var found bool
+			var why string
+			if !mayExist(op.Hold) && !mayExist(filepath.Dir(op.Hold)) {
+				// No hold: one read of the source tells the original from
+				// another file a later download put at its name. Nothing of
+				// the original is left to remove then, and the file there
+				// now is not touched.
+				var other bool
+				found, other, why = sourceHolds(ctx, op.Src, a.Identity.ContentHash)
+				if other {
+					continue
+				}
+			} else {
+				// The hold first: the download may have written another
+				// file at the source's name since, which replay leaves
+				// alone.
+				found, why = foundHolding(ctx, a.Identity.ContentHash, op.Hold, op.Src)
 			}
-			// The hold first: the download may have written another file
-			// at the source's name since, which replay leaves alone.
-			found, why := foundHolding(ctx, a.Identity.ContentHash, op.Hold, op.Src)
 			if why != "" {
 				return nil, nil, why
 			}
@@ -476,7 +492,7 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			// named as it resolves; it must still be in the bin, and a
 			// dangling symlink on its way names no directory replay could
 			// recycle into.
-			target, err := EnsureContained(bin, legacyRecycleBase(root, logical, bin))
+			target, err := containedNative(bin, legacyRecycleBase(root, logical, bin))
 			if err != nil {
 				return nil, nil, fmt.Sprintf("recycle target for %q: %v", a.Path, err)
 			}
@@ -490,8 +506,11 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 			// Replay parks the original before it publishes into the bin, so
 			// a bin it cannot write to, as on a read-only mount, would leave
 			// an open group serving cannot start past.
+			// Nor can it flush a directory it may write to but not read.
 			if dir := nearestExistingDir(filepath.Dir(target)); unix.Access(dir, unix.W_OK|unix.X_OK) != nil {
 				return nil, nil, fmt.Sprintf("recycle target for %q: %q cannot be written to", a.Path, dir)
+			} else if err := syncableDir(dir); err != nil {
+				return nil, nil, fmt.Sprintf("recycle target for %q: %q cannot be flushed: %v", a.Path, dir, err)
 			}
 			op.RecycleTo = target
 		}
@@ -581,10 +600,13 @@ func (p legacyPlan) replacementRolledBack(ctx context.Context, media fsjournal.M
 	return a.Identity.verifies(ctx, dest) && p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) == nil
 }
 
-// rolledBackStage is the removal of the stage a rolled-back replacement a
-// left, when its paired source removal in actions names a download file
-// that still holds the same bytes, or nil when there is no stage. A stage
-// that may be the only copy of the new subtitle keeps the list.
+// rolledBackStage is the retirement of the stage a rolled-back replacement
+// a left, when its paired source removal in actions names a download file
+// that still holds the same bytes, or nil when there is no stage. That
+// download file is the stage's keeper, so replay removes the stage only
+// while the download still holds its bytes; its directory is a root of the
+// adopted group. A stage that may be the only copy of the new subtitle
+// keeps the list.
 func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction, actions []pendingCleanupAction) (*fsjournal.LegacyOp, string) {
 	stage := filepath.Clean(a.SidecarStagePath)
 	if _, err := os.Lstat(stage); errors.Is(err, fs.ErrNotExist) {
@@ -597,9 +619,16 @@ func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction,
 		return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is not the recorded new subtitle; move it away if it is not needed", a.KeepPath, stage)
 	}
 	for _, src := range actions {
-		if src.Kind == pendingCleanupKindSource && filepath.Clean(src.KeepPath) == filepath.Clean(a.KeepPath) &&
-			filepath.Clean(src.SidecarStagePath) == stage && holdsDigest(ctx, src.Path, id.ContentHash) == "" {
-			return &fsjournal.LegacyOp{Kind: fsjournal.KindRemove, Src: stage, SrcID: fsjournal.Identity(id)}, ""
+		if src.Kind != pendingCleanupKindSource || filepath.Clean(src.KeepPath) != filepath.Clean(a.KeepPath) ||
+			filepath.Clean(src.SidecarStagePath) != stage {
+			continue
+		}
+		keeper := filepath.Clean(src.Path)
+		if info, err := os.Lstat(keeper); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if kid, err := captureFileIdentity(ctx, keeper); err == nil && kid.ContentHash == id.ContentHash {
+			return &fsjournal.LegacyOp{Kind: fsjournal.KindRetire, Src: stage, Dst: keeper, SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(kid)}, ""
 		}
 	}
 	return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q may be the only copy of the new subtitle; move it beside its video or away", a.KeepPath, stage)
@@ -908,15 +937,24 @@ func mayExist(path string) bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// holdsOther reports whether path is proven to be a regular file holding
-// other content than digest: read in full without error.
-func holdsOther(ctx context.Context, path, digest string) bool {
+// sourceHolds reads the file at path once: found when it exists, other when
+// it is a regular file proven to hold content other than digest, and why
+// when it exists and is not proven either way or not a regular file.
+func sourceHolds(ctx context.Context, path, digest string) (found, other bool, why string) {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, false, ""
+	case err != nil:
+		return false, false, fmt.Sprintf("inspect %q: %v", path, err)
+	case !info.Mode().IsRegular():
+		return true, false, fmt.Sprintf("%q is not a regular file", path)
 	}
 	got, err := computeFileContentHash(ctx, path, info)
-	return err == nil && got != digest
+	if err != nil {
+		return true, false, fmt.Sprintf("%q: %v", path, err)
+	}
+	return true, got != digest, ""
 }
 
 // foundHolding reports whether any of paths exists, and returns why when the
@@ -1234,4 +1272,38 @@ func (imp *Importer) checkLegacyCleanupConverted(ctx context.Context, media fsjo
 		return fmt.Errorf("read %s: %w", key, err)
 	}
 	return fmt.Errorf("%w: %s; see the startup report", ErrLegacyCleanupPending, key)
+}
+
+// containedNative resolves target as EnsureContained does and requires it
+// in bin, but takes only the native separator for one: a literal backslash
+// is part of a name on Linux and macOS, as MkdirAllSynced takes it.
+func containedNative(bin, target string) (string, error) {
+	for _, p := range []string{bin, target} {
+		if hasNativeParentStep(p) {
+			return "", fmt.Errorf("%w: '..' segment in path %q", ErrPathTraversal, p)
+		}
+	}
+	realBin, err := resolveBaseDir(bin)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := resolvePathWithMissingTail(target)
+	if err != nil {
+		return "", err
+	}
+	if !isWithinDir(realBin, resolved) {
+		return "", fmt.Errorf("%w: %q resolved to %q which is outside %q", ErrPathOutsideAllowedRoot, target, resolved, realBin)
+	}
+	return resolved, nil
+}
+
+// syncableDir reports why the journal could not flush dir: replay creates
+// or renames an entry there and must make it durable.
+func syncableDir(dir string) error {
+	d, err := fsjournal.OS{}.OpenDir(dir, ".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }

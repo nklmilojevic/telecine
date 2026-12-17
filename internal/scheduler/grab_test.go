@@ -256,47 +256,137 @@ func (c *pollingAddClient) Add(ctx context.Context, req download.AddRequest) (st
 	return id, nil
 }
 
+// pollingAddWorld is a world of m whose client lists item, and is polled,
+// as each grab adds it, before the grab is recorded; polled runs after
+// that poll.
+func pollingAddWorld(t *testing.T, m goldenMedia, item func(w *goldenWorld, id string) download.DownloadItem, polled func(w *goldenWorld)) *goldenWorld {
+	t.Helper()
+	w := newGoldenWorld(t, m)
+	c := &pollingAddClient{mockDownloadClient: w.client.mockDownloadClient,
+		item: func(id string) download.DownloadItem { return item(w, id) },
+		poll: func() {
+			if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+				t.Error(err)
+			}
+			if polled != nil {
+				polled(w)
+			}
+		},
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return c, nil },
+		RootFolders: []string{w.base + "/movies", w.base + "/tv"}, AllowedDownloadDirs: []string{w.dl}, Prober: &stubSchedulerProber{},
+		Clock: w.time,
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+	w.svc = svc
+	return w
+}
+
 // A poll that tracks a grab's item before the grab is recorded made an
 // external job; the grab adopts it, so the item has one job, the grab's,
-// with the grab's target.
+// with the grab's target, in the state and generation the poll left.
 func TestAGrabAdoptsTheJobAPollMadeForItsItem(t *testing.T) {
 	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
 		t.Run(m.name, func(t *testing.T) {
-			w := newGoldenWorld(t, m)
 			title := m.title("1080p.WEB-DL.x264", 1)
-			var svc *scheduler.Service
-			c := &pollingAddClient{mockDownloadClient: w.client.mockDownloadClient,
-				item: func(id string) download.DownloadItem {
-					it := w.item(title, download.ItemStatusDownloading, w.at(0))
-					it.DownloadID = id
-					return it
-				},
-				poll: func() {
-					if _, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil {
-						t.Error(err)
-					}
-				},
-			}
-			var err error
-			svc, err = scheduler.NewService(scheduler.ServiceConfig{
-				Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return c, nil },
-				RootFolders: []string{w.base + "/movies", w.base + "/tv"}, AllowedDownloadDirs: []string{w.dl}, Prober: &stubSchedulerProber{},
-				Clock: w.time,
-			}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(svc.Stop)
-			w.svc = svc
+			var external map[string]any
+			w := pollingAddWorld(t, m, func(w *goldenWorld, id string) download.DownloadItem {
+				it := w.item(title, download.ItemStatusDownloading, w.at(0))
+				it.DownloadID = id
+				return it
+			}, func(w *goldenWorld) {
+				rows := w.rows(`SELECT id, origin, state, generation FROM download_jobs`)
+				if len(rows) != 1 || rows[0]["origin"] != "external" {
+					t.Fatalf("jobs after the poll = %v, want the poll's external job", rows)
+				}
+				external = rows[0]
+			})
 			if err := m.grab(w, title); err != nil {
 				t.Fatal(err)
 			}
-			rows := w.rows(`SELECT origin, movie_id, series_id FROM download_jobs`)
+			if external == nil {
+				t.Fatal("the grab's item was never polled before the grab was recorded")
+			}
+			rows := w.rows(`SELECT id, origin, movie_id, series_id, state, generation FROM download_jobs`)
 			if len(rows) != 1 || rows[0]["origin"] != "grab" {
 				t.Fatalf("jobs = %v, want one job, the grab's", rows)
 			}
+			if rows[0]["id"] != external["id"] || rows[0]["state"] != external["state"] || rows[0]["generation"] != external["generation"] {
+				t.Fatalf("job = %v, want the poll's job %v with its state and generation", rows[0], external)
+			}
 			if m.name == "movie" && rows[0]["movie_id"] != w.movie.ID || m.name == "tv" && rows[0]["series_id"] != w.series.ID {
 				t.Fatalf("job = %v, want the grab's target", rows[0])
+			}
+		})
+	}
+}
+
+// A poll that tracks the grab's item as another movie's or series' before
+// the grab is recorded (a client that named an item it already had, as
+// Transmission does for a duplicate torrent) keeps that target: the grab
+// is a conflict and records nothing.
+func TestAGrabDoesNotTakeAPolledJobOfAnotherTarget(t *testing.T) {
+	others := map[string]string{"movie": "Zodiac.2007.1080p.WEB-DL.x264-GRP", "tv": "Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP"}
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := pollingAddWorld(t, m, func(w *goldenWorld, id string) download.DownloadItem {
+				it := w.item(others[m.name], download.ItemStatusDownloading, w.at(0))
+				it.DownloadID = id
+				return it
+			}, nil)
+			m.second(w)
+			before := w.rows(`SELECT movie_id, series_id FROM download_jobs`)
+			if len(before) != 0 {
+				t.Fatalf("jobs before the grab = %v", before)
+			}
+			if err := m.grab(w, m.title("1080p.WEB-DL.x264", 1)); err == nil {
+				t.Fatal("grab = nil, want a conflict with the other target's job")
+			}
+			rows := w.rows(`SELECT origin, movie_id, series_id FROM download_jobs`)
+			if len(rows) != 1 || rows[0]["origin"] != "external" {
+				t.Fatalf("jobs = %v, want only the poll's external job", rows)
+			}
+			if m.name == "movie" && rows[0]["movie_id"] == w.movie.ID || m.name == "tv" && rows[0]["series_id"] == w.series.ID {
+				t.Fatalf("job = %v, retargeted to the grab's target", rows[0])
+			}
+			if hist := w.rows(`SELECT id FROM history WHERE event_type = 'grabbed'`); len(hist) != 0 {
+				t.Fatalf("grabbed history = %v, want none", hist)
+			}
+		})
+	}
+}
+
+// A poll that imports the grab's item before the grab is recorded has
+// started work the job's target and plan describe: the grab does not take
+// the job over.
+func TestAGrabDoesNotTakeAPolledJobWhoseImportStarted(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			title := m.title("1080p.WEB-DL.x264", 1)
+			var external map[string]any
+			w := pollingAddWorld(t, m, func(w *goldenWorld, id string) download.DownloadItem {
+				w.video(title)
+				it := w.item(title, download.ItemStatusCompleted, w.at(0))
+				it.DownloadID = id
+				return it
+			}, func(w *goldenWorld) {
+				rows := w.rows(`SELECT id, state, plan_json FROM download_jobs WHERE origin = 'external'`)
+				if len(rows) != 1 || rows[0]["state"] == "downloading" || rows[0]["state"] == "completed" || rows[0]["state"] == "grabbed" {
+					t.Fatalf("jobs after the poll = %v, want the poll's job past its import", rows)
+				}
+				external = rows[0]
+			})
+			_ = m.grab(w, title)
+			if external == nil {
+				t.Fatal("the grab's item was never polled before the grab was recorded")
+			}
+			rows := w.rows(fmt.Sprintf(`SELECT origin, plan_json FROM download_jobs WHERE id = %v`, external["id"]))
+			if len(rows) != 1 || rows[0]["origin"] != "external" || fmt.Sprint(rows[0]["plan_json"]) != fmt.Sprint(external["plan_json"]) {
+				t.Fatalf("polled job = %v, want it as the poll left it (%v)", rows, external)
 			}
 		})
 	}

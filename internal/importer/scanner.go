@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -178,7 +177,11 @@ func scanDownloadMedia(
 	}
 
 	var candidates []rawCandidate
-	var nonVideos, passedOver, holds []string
+	var nonVideos, passedOver []string
+	// hold is the outermost hold-shaped directory the walk is inside, if
+	// any: WalkDir finishes a directory before its next sibling, so one
+	// path covers every nested entry.
+	var hold string
 	// Two entries, such as a file and a symlink to it, can resolve to one
 	// path; it is listed once.
 	listed := make(map[string]bool)
@@ -206,7 +209,17 @@ func scanDownloadMedia(
 		})
 	} else {
 		err := filepath.WalkDir(resolvedSource, func(entryPath string, d fs.DirEntry, walkErr error) error {
+			if hold != "" && !isWithinDir(hold, entryPath) {
+				hold = ""
+			}
 			if walkErr != nil {
+				if hold != "" && d != nil && d.IsDir() && errors.Is(walkErr, fs.ErrPermission) {
+					// What the service cannot list in a hold is passed over
+					// unseen as one entry, which is no regular file, so it
+					// never passes for one an import left.
+					passedOver = append(passedOver, filepath.Clean(entryPath))
+					return fs.SkipDir
+				}
 				return walkErr
 			}
 			if err := ctx.Err(); err != nil {
@@ -221,14 +234,14 @@ func scanDownloadMedia(
 
 			name := d.Name()
 			if d.IsDir() {
+				if hold != "" {
+					return nil
+				}
 				if fsjournal.IsHoldDir(name) {
 					// A name proves nothing: what a hold holds is passed
 					// over, never skipped unseen, so a proof of the download
 					// still accounts for it.
-					holds = append(holds, filepath.Clean(entryPath))
-					return nil
-				}
-				if inHold(holds, entryPath) {
+					hold = filepath.Clean(entryPath)
 					return nil
 				}
 				if isUnpackingDirName(name) {
@@ -239,7 +252,7 @@ func scanDownloadMedia(
 
 			// A passed-over entry is recorded as itself: a symlink there
 			// proves nothing about the file it names.
-			if inHold(holds, entryPath) {
+			if hold != "" {
 				passedOver = append(passedOver, filepath.Clean(entryPath))
 				return nil
 			}
@@ -339,11 +352,6 @@ func scanDownloadMedia(
 		SkippedSamples: skippedSamples,
 		PassedOver:     passedOver,
 	}, nil
-}
-
-// inHold reports whether path lies inside one of the hold directories.
-func inHold(holds []string, path string) bool {
-	return slices.ContainsFunc(holds, func(h string) bool { return isWithinDir(h, path) })
 }
 
 func checkDirForPartialMarkers(ctx context.Context, allowedBaseDir, dir string) error {

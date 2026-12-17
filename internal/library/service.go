@@ -579,8 +579,11 @@ func (s *Service) validateMovieUpdate(ctx context.Context, movie domain.Movie) (
 	return movie, nil
 }
 
-// ValidateMovieUpdate checks an editor item before any item in its batch is saved.
-func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie) error {
+// ValidateMovieUpdate checks an editor item before any item in its batch is
+// saved. With moveFiles it also checks the move the update would make,
+// decided as UpdateMovieWithMove decides it: on the validated path against
+// the stored one, so an alias of the current folder moves nothing.
+func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie, moveFiles bool) error {
 	cleaned, err := s.validateMovieUpdate(ctx, movie)
 	if err != nil {
 		return err
@@ -600,7 +603,18 @@ func (s *Service) ValidateMovieUpdate(ctx context.Context, movie domain.Movie) e
 	if err != nil {
 		return err
 	}
-	return s.checkMovieImportCleanupBeforePathChange(ctx, cleaned.ID, current.Path, cleaned.Path)
+	if err := s.checkMovieImportCleanupBeforePathChange(ctx, cleaned.ID, current.Path, cleaned.Path); err != nil {
+		return err
+	}
+	if !moveFiles || strings.TrimSpace(current.Path) == "" || strings.TrimSpace(cleaned.Path) == "" || filepath.Clean(current.Path) == filepath.Clean(cleaned.Path) {
+		return nil
+	}
+	if _, _, err := s.ValidateStoredMovieMove(ctx, cleaned.ID, current.Path, cleaned.Path); err != nil {
+		return err
+	}
+	// A refusal checked only once the batch runs would stop it after
+	// earlier movies had already moved.
+	return RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), cleaned.ID, current.Path, cleaned.Path)
 }
 
 func (s *Service) checkMovieImportCleanupBeforePathChange(ctx context.Context, movieID int64, oldPath, newPath string) error {

@@ -17,6 +17,14 @@
             "seriesId": 0,
             "state": "import_blocked",
             "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "Could not match \"Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP\" to any series in library"
+                ],
+                "title": "Unknown series"
+              }
+            ],
             "title": "Nonexistent.Show.S01E01.1080p.WEB-DL.x264-GRP"
           }
         ]

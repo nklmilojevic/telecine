@@ -79,7 +79,7 @@ func (d deletion) run(ctx context.Context) error {
 	} else if reason != "" {
 		return fmt.Errorf("refusing to delete %q: %s", target, reason)
 	}
-	if reason, err := holdable(filepath.Dir(target)); err != nil || reason != "" {
+	if reason, err := d.holdable(target); err != nil || reason != "" {
 		return refusal(target, reason, err)
 	}
 	roots := append(slices.Clone(d.roots), root)
@@ -89,11 +89,21 @@ func (d deletion) run(ctx context.Context) error {
 		return err
 	}
 	if bin != "" {
+		// Where the bin is, and where the journal would put the files in
+		// it, is checked before the bin is made.
+		realBin, err := resolveWithMissingTail(bin)
+		if err != nil {
+			return fmt.Errorf("resolve recycle bin %q: %w", bin, err)
+		}
+		dest, reason, err := d.recyclePlace(bin, realBin, root, target)
+		if err != nil || reason != "" {
+			return refusal(target, reason, err)
+		}
 		// The journal never creates a root; make the bin durable first.
 		if err := importer.MkdirAllSynced(d.fs, bin); err != nil {
 			return fmt.Errorf("create recycle bin: %w", err)
 		}
-		if reason, err := d.recyclable(bin, root, target); err != nil || reason != "" {
+		if reason, err := d.recyclable(bin, dest, target); err != nil || reason != "" {
 			return refusal(target, reason, err)
 		}
 		opts = append(opts, fsjournal.RecycleTo(bin))
@@ -179,36 +189,62 @@ func planTreeRemoval(g *fsjournal.Group, root string, opts []fsjournal.OpOption)
 	return nil
 }
 
-// recyclable returns why the files of target, below root, could not reach
-// the recycle bin once the catalog forgets them, or "": the bin is the root
-// itself, which names each file as it is, or inside the media's folder,
-// where a rescan would catalog them again; a file the service cannot read
-// to verify or copy; a folder in the bin the service cannot add to; or,
-// across filesystems, a bin without room for a copy of every file.
-func (d deletion) recyclable(bin, root, target string) (string, error) {
-	realBin, err := filepath.EvalSymlinks(bin)
-	if err != nil {
-		return "", err
-	}
+// recyclePlace returns where in the recycle bin the journal would put
+// target, resolved as realBin is, or why it could not go there: the bin
+// is the root itself, which names each file as it is, or inside the
+// media's folder, where a rescan would catalog it again; or the journal,
+// which names a file by the longest root holding it, the bin included,
+// would put it in the folder being deleted.
+func (d deletion) recyclePlace(bin, realBin, root, target string) (string, string, error) {
 	if realBin == root {
-		return fmt.Sprintf("the recycle bin %q is the root folder %q", bin, root), nil
+		return "", fmt.Sprintf("the recycle bin %q is the root folder %q", bin, root), nil
 	}
 	media := target
 	if !d.folder && d.media != "" {
+		var err error
 		if media, err = filepath.EvalSymlinks(d.media); errors.Is(err, fs.ErrNotExist) {
 			media = ""
 		} else if err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	if media != "" && within(realBin, media) {
-		return fmt.Sprintf("the recycle bin %q is inside %q, which a rescan would catalog again", bin, media), nil
+		return "", fmt.Sprintf("the recycle bin %q is inside %q, which a rescan would catalog again", bin, media), nil
 	}
-	rel, err := filepath.Rel(root, target)
+	base := root
+	for _, r := range append(slices.Clone(d.roots), realBin) {
+		if real, err := filepath.EvalSymlinks(r); err == nil {
+			r = real
+		} else if r != realBin {
+			continue
+		}
+		if within(target, r) && len(r) > len(base) {
+			base = r
+		}
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return "", "", err
+	}
+	dest := filepath.Join(realBin, rel)
+	if within(dest, target) || media != "" && within(dest, media) {
+		return "", fmt.Sprintf("the recycle bin %q would keep %q inside the folder being deleted", bin, target), nil
+	}
+	return dest, "", nil
+}
+
+// recyclable returns why the files of target could not reach dest in the
+// recycle bin once the catalog forgets them, or "": a file the service
+// cannot read to verify or copy; a folder in the bin a file goes to that
+// the service cannot add to; or, where a file is copied because the bin
+// folder it goes to is on another mount, too little room on that mount for
+// the copies it gets.
+func (d deletion) recyclable(bin, dest, target string) (string, error) {
+	srcInfo, err := os.Lstat(filepath.Dir(target))
 	if err != nil {
 		return "", err
 	}
-	binVol, err := volumeOf(realBin)
+	sameMount, err := sameMountAs(filepath.Dir(target), srcInfo)
 	if err != nil {
 		return "", err
 	}
@@ -216,72 +252,129 @@ func (d deletion) recyclable(bin, root, target string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var need uint64
+	// The bin folder each file goes to, by its nearest existing folder:
+	// the volume it is on, when a copy goes there.
+	type place struct {
+		reason string
+		vol    *volume
+	}
+	places := make(map[string]place)
+	need := make(map[uint64]uint64)
+	avail := make(map[uint64]uint64)
+	placeOf := func(dir string) (place, error) {
+		if p, ok := places[dir]; ok {
+			return p, nil
+		}
+		existing, reason := writableTowards(dir)
+		p := place{reason: reason}
+		if reason == "" {
+			info, err := os.Lstat(existing)
+			if err != nil {
+				return place{}, err
+			}
+			same, err := sameMount(existing, info)
+			if err != nil {
+				return place{}, err
+			}
+			vol, err := volumeOf(existing)
+			if err != nil {
+				return place{}, err
+			}
+			if !same || vol.dev != srcVol.dev {
+				p.vol = &vol
+				avail[vol.dev] = vol.avail
+			}
+		}
+		places[dir] = p
+		return p, nil
+	}
 	reason := ""
 	err = filepath.WalkDir(target, func(path string, e fs.DirEntry, err error) error {
-		if err != nil {
+		if err != nil || !e.Type().IsRegular() {
+			// Only files go to the bin; the journal removes folders.
 			return err
 		}
 		sub, err := filepath.Rel(target, path)
 		if err != nil {
 			return err
 		}
-		dest := filepath.Join(realBin, rel, sub)
-		if e.IsDir() {
-			if reason = writableTowards(dest); reason != "" {
-				return filepath.SkipAll
-			}
-			return nil
+		p, err := placeOf(filepath.Dir(filepath.Join(dest, sub)))
+		if err != nil {
+			return err
 		}
-		if !d.folder {
-			if reason = writableTowards(filepath.Dir(dest)); reason != "" {
-				return filepath.SkipAll
-			}
+		if reason = p.reason; reason != "" {
+			return filepath.SkipAll
 		}
 		if unix.Access(path, unix.R_OK) != nil {
 			reason = fmt.Sprintf("cannot read %q to recycle it", path)
 			return filepath.SkipAll
 		}
-		info, err := e.Info()
-		if err != nil {
-			return err
+		if p.vol != nil {
+			info, err := e.Info()
+			if err != nil {
+				return err
+			}
+			need[p.vol.dev] += uint64(info.Size()) //nolint:gosec // a file size is never negative
 		}
-		need += uint64(info.Size())
 		return nil
 	})
 	if err != nil || reason != "" {
 		return reason, err
 	}
-	if binVol.dev != srcVol.dev && need > binVol.avail {
-		return fmt.Sprintf("the recycle bin %q has %d bytes free, not the %d its copy needs", bin, binVol.avail, need), nil
+	for dev, n := range need {
+		if n > avail[dev] {
+			return fmt.Sprintf("the recycle bin %q has %d bytes free, not the %d its copy needs", bin, avail[dev], n), nil
+		}
 	}
 	return "", nil
 }
 
-// writableTowards returns why the service could not create dir, or add
-// entries to it: its nearest existing folder must be one it can write and
-// search.
-func writableTowards(dir string) string {
+// sameMountAs tells whether entries are on the mount of a directory, so
+// a rename into the bin does not cross mounts. Tests replace it.
+var sameMountAs fsjournal.MountCheck = fsjournal.SameMount
+
+// writableTowards returns the nearest existing folder of dir, and why the
+// service could not create dir or add entries to it: that folder must be
+// one it can write and search.
+func writableTowards(dir string) (string, string) {
 	for d := dir; ; d = filepath.Dir(d) {
 		info, err := os.Stat(d)
 		if err == nil {
 			if !info.IsDir() {
-				return fmt.Sprintf("%q in the recycle bin is not a folder", d)
+				return d, fmt.Sprintf("%q in the recycle bin is not a folder", d)
 			}
 			if unix.Access(d, unix.W_OK|unix.X_OK) != nil {
-				return fmt.Sprintf("cannot add to %q in the recycle bin without write and search access to it", d)
+				return d, fmt.Sprintf("cannot add to %q in the recycle bin without write and search access to it", d)
 			}
-			return ""
+			return d, ""
 		}
 		if filepath.Dir(d) == d {
-			return fmt.Sprintf("no folder of %q exists", dir)
+			return d, fmt.Sprintf("no folder of %q exists", dir)
 		}
 	}
 }
 
-// holdable returns why the journal could not make a hold folder in dir:
-// its filesystem has no free inodes.
-func holdable(dir string) (string, error) {
+// holdable returns why the journal could not make the hold folder a file
+// of target goes through: its filesystem has no free inodes. A tree of
+// folders alone needs no hold; the journal removes each folder in place.
+func (d deletion) holdable(target string) (string, error) {
+	if d.folder {
+		hasFile := false
+		err := filepath.WalkDir(target, func(_ string, e fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !e.IsDir() {
+				hasFile = true
+				return filepath.SkipAll
+			}
+			return nil
+		})
+		if err != nil || !hasFile {
+			return "", err
+		}
+	}
+	dir := filepath.Dir(target)
 	vol, err := volumeOf(dir)
 	if err != nil {
 		return "", err
@@ -331,4 +424,21 @@ func recycleBin(bin string, err error) (string, error) {
 		return "", err
 	}
 	return importer.AbsRecycleBin(bin), nil
+}
+
+// resolveWithMissingTail resolves the symlinks of path's deepest existing
+// ancestor and joins the part that does not exist yet.
+func resolveWithMissingTail(path string) (string, error) {
+	path = filepath.Clean(path)
+	var missing []string
+	for existing := path; ; existing = filepath.Dir(existing) {
+		real, err := filepath.EvalSymlinks(existing)
+		if err == nil {
+			return filepath.Join(append([]string{real}, missing...)...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) || filepath.Dir(existing) == existing {
+			return "", err
+		}
+		missing = append([]string{filepath.Base(existing)}, missing...)
+	}
 }

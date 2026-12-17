@@ -309,11 +309,16 @@ func notInstalledNotices(impRes *importer.ImportEpisodeResult) []domain.TrackedD
 		}
 		out = append(out, msg)
 	}
-	if len(impRes.Kept) > 0 {
-		msg := domain.TrackedDownloadStatusMessage{Title: fileKeptTitle}
-		for _, k := range impRes.Kept {
-			msg.Messages = append(msg.Messages, fmt.Sprintf("%q was kept: %s", k.Path, k.Reason))
+	msg := domain.TrackedDownloadStatusMessage{Title: fileKeptTitle}
+	for _, k := range impRes.Kept {
+		if k.Retry {
+			// Still open: the cleanup retries it, and says so while it
+			// does.
+			continue
 		}
+		msg.Messages = append(msg.Messages, fmt.Sprintf("%q was kept: %s", k.Path, k.Reason))
+	}
+	if len(msg.Messages) > 0 {
 		out = append(out, msg)
 	}
 	return out

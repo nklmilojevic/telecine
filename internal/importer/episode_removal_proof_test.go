@@ -2,6 +2,7 @@ package importer_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -40,6 +41,21 @@ func TestAVideoARetryMatchedAndImportedDoesNotKeepTheDownload(t *testing.T) {
 	if err := finishAndProve(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err != nil {
 		t.Fatalf("removal proof = %v; the retry imported %q", err, filepath.Base(second))
 	}
+
+	// A directory now at the matched video's path holds files the retry
+	// never imported.
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(second, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(second, "notes.txt"), []byte("not imported"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prove(t, imp, env.store, retry, env.series.Path, mustEvalPath(t, dir)); err == nil || !strings.Contains(err.Error(), filepath.Base(second)) {
+		t.Fatalf("removal proof = %v; want the directory at %q to keep the download", err, filepath.Base(second))
+	}
 }
 
 // A subtitle an attempt that rolled back could not install, and that a retry
@@ -59,8 +75,13 @@ func TestASubtitleARetryInstalledAfterARolledBackAttemptDoesNotKeepTheDownload(t
 	long.SceneName, long.Naming.RenameEpisodes = "", false
 	long = withJob(t, env.store, long)
 	restore := failJobCommit(t, env.store)
-	if res, err := imp.ImportEpisodeDownload(ctx, long); err == nil || !strings.Contains(err.Error(), "simulated commit failure") || len(res.Unplaced) != 1 {
-		t.Fatalf("first attempt = %+v, %v; want the subtitle unplaced and the attempt rolled back", res, err)
+	// The subtitle does not fit beside the long name; a video that never
+	// reached the library reports no subtitle left for it.
+	if res, err := imp.ImportEpisodeDownload(ctx, long); err == nil || !strings.Contains(err.Error(), "simulated commit failure") || len(res.Unplaced) != 0 {
+		t.Fatalf("first attempt = %+v, %v; want the attempt rolled back with nothing reported unplaced", res, err)
+	}
+	if _, err := os.Stat(subtitle); err != nil {
+		t.Fatalf("the download's subtitle after the rolled-back attempt: %v", err)
 	}
 	restore()
 

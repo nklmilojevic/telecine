@@ -12,9 +12,14 @@ import (
 
 const adoptExternalDownloadJobAsGrab = `-- name: AdoptExternalDownloadJobAsGrab :one
 UPDATE download_jobs
-SET origin = 'grab', movie_id = ?, series_id = ?, episode_ids = ?, season_number = ?,
-    release_title = ?, indexer = ?, quality_json = ?, grab_json = ?, updated_at = ?
-WHERE id = ? AND origin = 'external'
+SET origin = 'grab', movie_id = ?1, series_id = ?2,
+    episode_ids = ?3, season_number = ?4,
+    release_title = ?5, indexer = ?6, quality_json = ?7,
+    grab_json = ?8, updated_at = ?9
+WHERE id = ?10 AND origin = 'external'
+    AND state IN ('grabbed', 'downloading', 'completed') AND plan_json = '{}'
+    AND (movie_id IS NULL OR movie_id IS ?1)
+    AND (series_id IS NULL OR series_id IS ?2)
 RETURNING id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id
 `
 
@@ -33,7 +38,9 @@ type AdoptExternalDownloadJobAsGrabParams struct {
 
 // A grab whose item a poll began tracking before the grab was recorded:
 // the job the poll created becomes the grab's. Its state, generation and
-// removal stay as the poll left them.
+// removal stay as the poll left them. Only a job no import has started
+// on, with no plan, whose target is unknown or the grab's own, is adopted:
+// anything else returns no row, and the grab is checked as a conflict.
 func (q *Queries) AdoptExternalDownloadJobAsGrab(ctx context.Context, arg AdoptExternalDownloadJobAsGrabParams) (DownloadJob, error) {
 	row := q.db.QueryRowContext(ctx, adoptExternalDownloadJobAsGrab,
 		arg.MovieID,
@@ -412,6 +419,43 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 		&i.ClientDownloadID,
 	)
 	return i, err
+}
+
+const listFirstDownloadJobIDs = `-- name: ListFirstDownloadJobIDs :many
+SELECT client_id, download_id, CAST(MIN(id) AS INTEGER) AS first_id
+FROM download_jobs
+GROUP BY client_id, download_id
+`
+
+type ListFirstDownloadJobIDsRow struct {
+	ClientID   int64  `json:"client_id"`
+	DownloadID string `json:"download_id"`
+	FirstID    int64  `json:"first_id"`
+}
+
+// The first job ever made for each client download ID. Jobs are never
+// deleted, so a download's first job never changes.
+func (q *Queries) ListFirstDownloadJobIDs(ctx context.Context) ([]ListFirstDownloadJobIDsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listFirstDownloadJobIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListFirstDownloadJobIDsRow{}
+	for rows.Next() {
+		var i ListFirstDownloadJobIDsRow
+		if err := rows.Scan(&i.ClientID, &i.DownloadID, &i.FirstID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listLiveDownloadJobs = `-- name: ListLiveDownloadJobs :many

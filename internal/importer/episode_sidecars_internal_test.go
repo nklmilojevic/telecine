@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -55,8 +56,15 @@ func TestSidecarPathsFitTheUsablePathLength(t *testing.T) {
 		}
 	}
 	if runtime.GOOS == "linux" {
+		// Below a child of the test's own directory that is not there, the
+		// only answer for a path the kernel accepts is that it is missing.
+		base := filepath.Join(t.TempDir(), "missing")
 		for n, want := range map[int]error{4095: fs.ErrNotExist, 4096: syscall.ENAMETOOLONG} {
-			p := "/" + strings.Repeat("a/", (n-2)/2) + strings.Repeat("a", n-1-2*((n-2)/2))
+			p := base
+			for n-len(p) >= 4 {
+				p += "/a"
+			}
+			p += "/" + strings.Repeat("a", n-len(p)-1)
 			if len(p) != n {
 				t.Fatalf("probe path is %d bytes, want %d", len(p), n)
 			}

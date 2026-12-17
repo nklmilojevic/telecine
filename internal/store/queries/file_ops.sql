@@ -28,13 +28,12 @@ UPDATE file_ops SET dst_identity = ? WHERE id = ? AND status = 'intent';
 -- name: SetFileOpRecycleIdentity :execrows
 UPDATE file_ops SET recycle_identity = ? WHERE id = ? AND status = 'applied';
 
--- name: CountOpenRecycleTargets :one
--- Open ops of any group that will recycle a file to path, compared
--- without case: a bin on a case-insensitive filesystem has one entry for
--- names that differ only in case.
-SELECT COUNT(*) FROM file_ops
-WHERE status IN ('intent', 'applied') AND recycle_to <> ''
-  AND lower(recycle_to) = lower(sqlc.arg(path));
+-- name: ListOpenRecycleTargets :many
+-- Recycle targets of open ops of any group. The journal compares them
+-- with the names it chooses without case, as a bin on a case-insensitive
+-- filesystem has one entry for names that differ only in case.
+SELECT recycle_to FROM file_ops
+WHERE status IN ('intent', 'applied') AND recycle_to <> '';
 
 -- name: SetFileOpRecycleTarget :execrows
 -- Points a committed recycle at a new free name after another file took
@@ -58,6 +57,10 @@ ORDER BY group_id, seq;
 -- name: CountOpenFileOpsForMedia :one
 SELECT COUNT(*) FROM file_ops
 WHERE media_type = ? AND media_id = ? AND status IN ('intent', 'applied');
+
+-- name: CountOpenFileOpsForJob :one
+SELECT COUNT(*) FROM file_ops
+WHERE job_id = ? AND status IN ('intent', 'applied');
 
 -- name: InsertFileOpLeftover :exec
 INSERT INTO file_op_leftovers (group_id, path, identity) VALUES (?, ?, ?);
@@ -84,9 +87,13 @@ WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
 
 -- name: CountCommittedRemovalsOfPath :one
 -- Committed removals and retirements of the file at src that have not run
--- yet: the journal deletes that file once it finishes or replays them.
+-- yet: the journal deletes that file once it finishes or replays them. A
+-- retirement in place (src = dst) moved the old file aside before its
+-- commit and only ever removes it from there: the file at src now is its
+-- keeper.
 SELECT COUNT(*) FROM file_ops
-WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied';
+WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied'
+  AND NOT (kind = 'retire' AND src = dst);
 
 -- name: ListKeptByLegacyRecovery :many
 -- Every path recovery kept in a group where it kept a folder naming a

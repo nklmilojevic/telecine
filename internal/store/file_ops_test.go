@@ -4,10 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -227,4 +232,101 @@ func TestImportEvidenceLookupSeeksAnIndex(t *testing.T) {
 		_, err := q.DownloadHasFileOps(context.Background(), sqlc.DownloadHasFileOpsParams{ClientID: 1, DownloadID: "ABC"})
 		return err
 	})
+}
+
+// queryPlan returns the plan of the named query in queries/file_ops.sql,
+// run for one media.
+func queryPlan(t *testing.T, s *store.Store, name string) []string {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join("queries", "file_ops.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, block, ok := strings.Cut(string(src), "-- name: "+name+" :many\n")
+	if !ok {
+		t.Fatalf("query %s not found", name)
+	}
+	block, _, _ = strings.Cut(block, "\n-- name:")
+	var query []string
+	for line := range strings.SplitSeq(block, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
+			query = append(query, line)
+		}
+	}
+	sqlText := regexp.MustCompile(`sqlc\.arg\(\w+\)`).ReplaceAllString(strings.Join(query, "\n"), "?")
+	rows, err := s.WriterDB().QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+sqlText, "movie", 1)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var plan []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+// An import retry reads a media's committed placements and the files their
+// groups left; on a long journal neither may scan file_ops.
+func TestCommittedPlacementLookupsSeekAnIndex(t *testing.T) {
+	s, _ := openTestStore(t)
+	for _, name := range []string{"ListCommittedFileOpsForMedia", "ListFileOpLeftoversForMedia"} {
+		plan := queryPlan(t, s, name)
+		for _, line := range plan {
+			if strings.HasPrefix(line, "SCAN f") || line == "SCAN file_ops" || strings.HasPrefix(line, "SCAN file_ops ") {
+				t.Fatalf("%s scans file_ops:\n%s", name, strings.Join(plan, "\n"))
+			}
+		}
+		if !slices.ContainsFunc(plan, func(line string) bool { return strings.Contains(line, "idx_file_ops_committed") }) {
+			t.Fatalf("%s does not use idx_file_ops_committed:\n%s", name, strings.Join(plan, "\n"))
+		}
+	}
+}
+
+func TestLeftoversForMediaComeOnlyFromItsCommittedPlacingGroups(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	groups := []struct {
+		id, mediaType string
+		mediaID       int64
+		kind, status  string
+	}{
+		{"applied", "movie", 1, "place", "applied"},
+		{"done", "movie", 1, "place", "done"},
+		{"other-type", "series", 1, "place", "done"},
+		{"other-id", "movie", 2, "place", "done"},
+		{"intent", "movie", 1, "place", "intent"},
+		{"aborted", "movie", 1, "place", "aborted"},
+		{"no-place", "movie", 1, "retire", "done"},
+	}
+	for _, g := range groups {
+		if _, err := s.WriterDB().ExecContext(ctx, `INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, place_mode, src, dst,
+			hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at)
+			VALUES (?, 1, ?, ?, ?, '', '/dl/'||?, '/lib/'||?, '', '', '', '[]', '{}', '{}', ?, 't0')`,
+			g.id, g.mediaType, g.mediaID, g.kind, g.id, g.id, g.status); err != nil {
+			t.Fatalf("insert %s: %v", g.id, err)
+		}
+		if err := s.WriteQueries().InsertFileOpLeftover(ctx, sqlc.InsertFileOpLeftoverParams{GroupID: g.id, Path: "/dl/" + g.id + ".nfo", Identity: "{}"}); err != nil {
+			t.Fatalf("insert leftover of %s: %v", g.id, err)
+		}
+	}
+	rows, err := s.ReadQueries().ListFileOpLeftoversForMedia(ctx, sqlc.ListFileOpLeftoversForMediaParams{MediaType: "movie", MediaID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range rows {
+		got = append(got, r.GroupID+":"+r.Path)
+	}
+	if want := []string{"applied:/dl/applied.nfo", "done:/dl/done.nfo"}; !slices.Equal(got, want) {
+		t.Fatalf("leftovers %v, want %v", got, want)
+	}
 }

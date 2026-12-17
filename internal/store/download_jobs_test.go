@@ -173,7 +173,7 @@ func TestUpgradeTo014KeepsEveryFileOp(t *testing.T) {
 		}
 		indexes = append(indexes, name)
 	}
-	if want := []string{"idx_file_ops_job", "idx_file_ops_kept_dirs", "idx_file_ops_open", "idx_file_ops_refused_removals"}; !slices.Equal(indexes, want) {
+	if want := []string{"idx_file_ops_committed", "idx_file_ops_job", "idx_file_ops_kept_dirs", "idx_file_ops_open", "idx_file_ops_refused_removals"}; !slices.Equal(indexes, want) {
 		t.Fatalf("file_ops indexes %v, want %v", indexes, want)
 	}
 }

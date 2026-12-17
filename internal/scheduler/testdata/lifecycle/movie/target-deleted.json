@@ -19,6 +19,7 @@
             "queueId": 2001498887,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -269,6 +270,14 @@
             "queueId": 2001498887,
             "state": "import_blocked",
             "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "Movie ID 1 no longer exists"
+                ],
+                "title": "Movie missing"
+              }
+            ],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]

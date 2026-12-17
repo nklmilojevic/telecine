@@ -483,6 +483,9 @@ func (s *Service) GetMovieSubtitles(ctx context.Context, movieID int64) (MediaSu
 		return MediaSubtitles{}, err
 	}
 	defer lock.Unlock()
+	if err := s.settleMedia(ctx, lock); err != nil {
+		return MediaSubtitles{}, err
+	}
 	movie, err := s.store.ReadQueries().GetMovie(ctx, movieID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MediaSubtitles{}, ErrNotFound
@@ -537,6 +540,9 @@ func (s *Service) GetEpisodeSubtitles(ctx context.Context, episodeID int64) (Med
 		return MediaSubtitles{}, err
 	}
 	defer lock.Unlock()
+	if err := s.settleMedia(ctx, lock); err != nil {
+		return MediaSubtitles{}, err
+	}
 	if ep, err = s.store.ReadQueries().GetEpisode(ctx, episodeID); errors.Is(err, sql.ErrNoRows) {
 		return MediaSubtitles{}, ErrNotFound
 	} else if err != nil {
@@ -781,7 +787,7 @@ func (s *Service) SearchMovie(ctx context.Context, movieID int64, langFilter str
 
 // SearchEpisode queries enabled series-capable providers for subtitle candidates for episodeID.
 func (s *Service) SearchEpisode(ctx context.Context, episodeID int64, langFilter string) ([]Candidate, error) {
-	target, profile, err := s.buildEpisodeTarget(ctx, episodeID)
+	target, profile, _, err := s.buildEpisodeTarget(ctx, episodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -800,7 +806,7 @@ func (s *Service) DownloadForMovie(ctx context.Context, movieID int64, cand Cand
 
 // DownloadForEpisode downloads cand, post-processes it, writes the sidecar next to the episode file, and logs history.
 func (s *Service) DownloadForEpisode(ctx context.Context, episodeID int64, cand Candidate) (DiskSubtitle, error) {
-	target, profile, err := s.buildEpisodeTarget(ctx, episodeID)
+	target, profile, _, err := s.buildEpisodeTarget(ctx, episodeID)
 	if err != nil {
 		return DiskSubtitle{}, err
 	}
@@ -818,7 +824,7 @@ func (s *Service) AutoSearchMovie(ctx context.Context, movieID int64) (AutoSearc
 
 // AutoSearchEpisode searches and downloads the best candidate meeting MinScoreEpisode for each missing language.
 func (s *Service) AutoSearchEpisode(ctx context.Context, episodeID int64) (AutoSearchResult, error) {
-	target, profile, err := s.buildEpisodeTarget(ctx, episodeID)
+	target, profile, _, err := s.buildEpisodeTarget(ctx, episodeID)
 	if err != nil {
 		return AutoSearchResult{}, err
 	}
@@ -920,7 +926,7 @@ func (s *Service) DeleteEpisodeSubtitle(ctx context.Context, episodeID int64, su
 	defer lock.Unlock()
 	// The episode's file may have changed while this waited for the lock:
 	// only the target as it is now owns the subtitle.
-	target, _, err := s.buildEpisodeTarget(ctx, episodeID)
+	target, _, _, err := s.buildEpisodeTarget(ctx, episodeID)
 	if err != nil {
 		return err
 	}
@@ -1277,6 +1283,9 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 				return lerr
 			}
 			defer lock.Unlock()
+			if serr := s.settleMedia(ctx, lock); serr != nil {
+				return serr
+			}
 
 			latestTarget, latestProfile, latestSettings, berr := s.buildMovieTarget(ctx, target.MovieID)
 			if berr != nil {
@@ -1326,7 +1335,12 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 				return lerr
 			}
 			defer lock.Unlock()
-			latestTarget, latestProfile, berr := s.buildEpisodeTarget(ctx, target.EpisodeID)
+			// A rename cut short is finished, or rolled back, first: the
+			// episode's path is read as it will stay.
+			if serr := s.settleMedia(ctx, lock); serr != nil {
+				return serr
+			}
+			latestTarget, latestProfile, latestSettings, berr := s.buildEpisodeTarget(ctx, target.EpisodeID)
 			if berr != nil {
 				return berr
 			}
@@ -1340,12 +1354,8 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 			if !info.Mode().IsRegular() {
 				return ErrNoMediaFile
 			}
-			if latestTarget.SeriesID != target.SeriesID || latestTarget.EpisodeFileID != target.EpisodeFileID || latestTarget.FileSize != target.FileSize {
+			if latestTarget.SeriesID != target.SeriesID || latestTarget.FileSize != target.FileSize || (target.EpisodeFileID > 0 && latestTarget.EpisodeFileID != target.EpisodeFileID) {
 				return fmt.Errorf("%w: episode file changed during download", ErrStaleMediaFile)
-			}
-			latestSettings, serr := s.GetSettings(ctx)
-			if serr != nil {
-				return serr
 			}
 			target = latestTarget
 			singleNoSuffix = shouldOmitSingleLanguageSuffix(latestSettings, latestProfile, cand.Language)
@@ -1517,37 +1527,37 @@ func (s *Service) buildMovieTarget(ctx context.Context, movieID int64) (SearchTa
 	return target, profile, cfg, nil
 }
 
-func (s *Service) buildEpisodeTarget(ctx context.Context, episodeID int64) (SearchTarget, Profile, error) {
+func (s *Service) buildEpisodeTarget(ctx context.Context, episodeID int64) (SearchTarget, Profile, Settings, error) {
 	ep, err := s.store.ReadQueries().GetEpisode(ctx, episodeID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return SearchTarget{}, Profile{}, ErrNotFound
+		return SearchTarget{}, Profile{}, Settings{}, ErrNotFound
 	}
 	if err != nil {
-		return SearchTarget{}, Profile{}, fmt.Errorf("load episode %d: %w", episodeID, err)
+		return SearchTarget{}, Profile{}, Settings{}, fmt.Errorf("load episode %d: %w", episodeID, err)
 	}
 	if !ep.EpisodeFileID.Valid {
-		return SearchTarget{}, Profile{}, ErrNoMediaFile
+		return SearchTarget{}, Profile{}, Settings{}, ErrNoMediaFile
 	}
 	series, err := s.store.ReadQueries().GetSeries(ctx, ep.SeriesID)
 	if err != nil {
-		return SearchTarget{}, Profile{}, fmt.Errorf("load series %d: %w", ep.SeriesID, err)
+		return SearchTarget{}, Profile{}, Settings{}, fmt.Errorf("load series %d: %w", ep.SeriesID, err)
 	}
 	ef, err := s.store.ReadQueries().GetEpisodeFile(ctx, ep.EpisodeFileID.Int64)
 	if errors.Is(err, sql.ErrNoRows) {
-		return SearchTarget{}, Profile{}, ErrNoMediaFile
+		return SearchTarget{}, Profile{}, Settings{}, ErrNoMediaFile
 	}
 	if err != nil {
-		return SearchTarget{}, Profile{}, fmt.Errorf("load episode file %d: %w", ep.EpisodeFileID.Int64, err)
+		return SearchTarget{}, Profile{}, Settings{}, fmt.Errorf("load episode file %d: %w", ep.EpisodeFileID.Int64, err)
 	}
 	cfg, err := s.GetSettings(ctx)
 	if err != nil {
-		return SearchTarget{}, Profile{}, err
+		return SearchTarget{}, Profile{}, Settings{}, err
 	}
 	profile, _ := s.resolveEffectiveProfile(ctx, series.SubtitleProfileID, cfg.DefaultSeriesProfileID)
 
 	videoPath := resolveMediaFilePath(series.Path, ef.Path, ef.RelativePath)
 	if videoPath == "" {
-		return SearchTarget{}, Profile{}, ErrNoMediaFile
+		return SearchTarget{}, Profile{}, Settings{}, ErrNoMediaFile
 	}
 	qm := parseQualityJSON(ef.QualityJson)
 	mi := parseMediaInfoJSON(ef.MediaInfoJson)
@@ -1581,7 +1591,7 @@ func (s *Service) buildEpisodeTarget(ctx context.Context, episodeID int64) (Sear
 			target.Resolution = mi.Resolution
 		}
 	}
-	return target, profile, nil
+	return target, profile, cfg, nil
 }
 
 func (s *Service) resolveEffectiveProfile(ctx context.Context, explicit sql.NullInt64, defaultID int64) (Profile, bool) {

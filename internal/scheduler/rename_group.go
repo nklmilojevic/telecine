@@ -36,8 +36,9 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, err error) {
 	self := selfEntry(dir, entries, video)
 	for _, e := range entries {
 		name := e.Name()
+		// Stems compare as the scanner compares them, lowercased.
 		if name != self && subtitle.IsVideoFile(name, ext) && isFile(filepath.Join(dir, name)) &&
-			strings.EqualFold(strings.TrimSuffix(name, filepath.Ext(name)), stem) {
+			strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name))) == strings.ToLower(stem) { //nolint:staticcheck // EqualFold also equates s and ſ, which the scanner does not
 			return nil, nil, nil
 		}
 	}
@@ -203,7 +204,10 @@ func withExtension(rendered, budget, ext string) (string, error) {
 // the catalog in the group's commit transaction, so a crash before it
 // renames every file back and a crash after it leaves them all renamed.
 // committed reports whether the commit landed, even when finishing the
-// group afterwards failed.
+// group afterwards failed. A subtitle is renamed as an ancillary file: if
+// rollback cannot rename it back because its old name was taken, it stays
+// at its new name rather than keeping the video from rolling back, and the
+// returned error says so.
 func renameWithSubtitles(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, from, to string, subs []ownedSubtitle, commit func(q *sqlc.Queries) error) (committed bool, err error) {
 	dir := filepath.Dir(to)
 	newStem := strings.TrimSuffix(filepath.Base(to), filepath.Ext(to))
@@ -215,7 +219,15 @@ func renameWithSubtitles(ctx context.Context, j *fsjournal.Journal, lock *fsjour
 		return false, err
 	}
 	defer func() {
-		if _, cerr := g.Close(context.WithoutCancel(ctx)); cerr != nil {
+		report, cerr := g.Close(context.WithoutCancel(ctx))
+		if err != nil {
+			// A subtitle rollback could not put back is left at its new
+			// name and closed: this is the only place that says where it is.
+			for _, p := range report.Problems {
+				err = errors.Join(err, errors.New(p.String()))
+			}
+		}
+		if cerr != nil {
 			err = errors.Join(err, cerr)
 		}
 	}()
@@ -258,17 +270,25 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 	if err != nil {
 		return fmt.Errorf("list %q to check whose subtitles are there: %w", dir, err)
 	}
-	fromInfo, _ := os.Stat(from)
+	// The video being renamed is in the new folder only when the rename
+	// stays in its folder; there it is the entry that names it. Elsewhere a
+	// name, even of the same file, is another video that stays.
+	self := ""
+	if filepath.Dir(from) == dir {
+		self = selfEntry(dir, entries, from)
+	}
 	var others []libraryVideo
 	var fromHere *libraryVideo
 	for _, e := range entries {
+		if !subtitle.IsVideoFile(e.Name(), ext) {
+			continue
+		}
 		p := filepath.Join(dir, e.Name())
-		info, serr := os.Stat(p)
-		if !subtitle.IsVideoFile(e.Name(), ext) || serr != nil || !info.Mode().IsRegular() {
+		if info, serr := os.Stat(p); serr != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		v := libraryVideo{path: p, stem: strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))}
-		if p == from || (fromInfo != nil && os.SameFile(fromInfo, info) && strings.EqualFold(e.Name(), filepath.Base(from))) {
+		if e.Name() == self {
 			fromHere = &v
 			continue
 		}

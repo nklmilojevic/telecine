@@ -39,8 +39,9 @@ var displayColumns = map[string][]string{
 // have: UPDATE download_jobs SET <assignments> WHERE ...
 var displayUpdate = regexp.MustCompile(`(?is)^\s*update\s+download_jobs\s+set\s+(.*?)\s+where\s+[^;]*;?\s*$`)
 
-// assignment is one "column = ?" or "column = 'literal'" of a SET list.
-var assignment = regexp.MustCompile(`(?i)^\s*([a-z_]+)\s*=\s*(\?|'[a-z_]*')\s*$`)
+// assignment is one "column = ?", "column = sqlc.arg(name)" (or narg) or
+// "column = 'literal'" of a SET list.
+var assignment = regexp.MustCompile(`(?i)^\s*([a-z_]+)\s*=\s*(\?|sqlc\.n?arg\(\w+\)|'[a-z_]*')\s*$`)
 
 // sqlViolations lists the named queries in a sqlc query file that write
 // download_jobs without being one of writingQueries, and the
@@ -205,5 +206,18 @@ func TestTheSingleWriterCheckCatchesOtherWriters(t *testing.T) {
 	}
 	if bad := goViolations("q.GetDownloadJob(ctx, id) // SELECT * FROM download_jobs"); len(bad) != 0 {
 		t.Errorf("a read was reported as a write: %v", bad)
+	}
+}
+
+// A display writer may bind its values by name; what it assigns is still
+// checked column by column.
+func TestADisplayWriterMayBindByName(t *testing.T) {
+	named := "-- name: SetDownloadJobPlan :execrows\nUPDATE download_jobs SET plan_json = sqlc.arg(plan_json), updated_at = sqlc.narg(updated_at) WHERE id = sqlc.arg(id);\n"
+	if got := sqlViolations(named); len(got) != 0 {
+		t.Errorf("a plan update binding by name was reported: %v", got)
+	}
+	state := "-- name: SetDownloadJobPlan :execrows\nUPDATE download_jobs SET plan_json = sqlc.arg(plan_json), state = sqlc.arg(state) WHERE id = sqlc.arg(id);\n"
+	if got := sqlViolations(state); len(got) != 1 {
+		t.Errorf("a plan update setting state by name = %v, want it reported", got)
 	}
 }

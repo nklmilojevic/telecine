@@ -4,6 +4,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
@@ -29,14 +31,22 @@ func TestUnremovableChecksTheMountOfAResolvedSymlinkParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The symlink is on its own mount; everything below its target is on
-	// the target's.
+	// the target's. An entry named through the symlink is on the
+	// symlink's mount, so the walk must pass resolved paths.
+	var checked []string
 	onTargetMount := func(root string, info fs.FileInfo) (func(string, fs.FileInfo) (bool, error), error) {
-		rootOnTarget := info.Mode()&fs.ModeSymlink == 0
-		return func(string, fs.FileInfo) (bool, error) { return rootOnTarget, nil }, nil
+		rootOnTarget := root == real && info.Mode()&fs.ModeSymlink == 0
+		return func(path string, _ fs.FileInfo) (bool, error) {
+			checked = append(checked, path)
+			return rootOnTarget && strings.HasPrefix(path, real+string(filepath.Separator)), nil
+		}, nil
 	}
 
 	reason, err := fsjournal.Unremovable(filepath.Join(link, "movie.mkv"), onTargetMount)
 	if err != nil || reason != "" {
 		t.Fatalf("Unremovable through a symlinked root = %q, %v; want removable", reason, err)
+	}
+	if want := []string{filepath.Join(real, "movie.mkv")}; !slices.Equal(checked, want) {
+		t.Fatalf("mount checked for %q; want %q", checked, want)
 	}
 }

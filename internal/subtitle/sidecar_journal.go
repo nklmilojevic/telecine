@@ -147,6 +147,58 @@ func (s *Service) removeSidecar(ctx context.Context, lock *fsjournal.MediaLock, 
 	}, nil)
 }
 
+// sidecarJournal is the file journal subtitles change files through: over
+// the root folders.
+func (s *Service) sidecarJournal(ctx context.Context) (*fsjournal.Journal, error) {
+	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list root folders: %w", err)
+	}
+	var roots []string
+	for _, rf := range rows {
+		if strings.TrimSpace(rf.Path) != "" {
+			roots = append(roots, rf.Path)
+		}
+	}
+	return fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...)), nil
+}
+
+// splitProblems returns the problems of group g and logs those of earlier
+// groups of the media, which recovering them reported.
+func (s *Service) splitProblems(ctx context.Context, g *fsjournal.Group, all []fsjournal.Problem) []fsjournal.Problem {
+	var own, earlier []fsjournal.Problem
+	for _, p := range all {
+		if p.GroupID == g.ID() {
+			own = append(own, p)
+		} else {
+			earlier = append(earlier, p)
+		}
+	}
+	if len(earlier) > 0 {
+		s.logger.WarnContext(ctx, "an earlier subtitle change of the media kept files", slog.Any("problems", problems(earlier)))
+	}
+	return own
+}
+
+// settleMedia finishes the locked media's unfinished journal groups, such
+// as a rename cut short or a replacement whose rollback could not finish,
+// so the media's files are read where they are meant to be. It fails while
+// any group is still open.
+func (s *Service) settleMedia(ctx context.Context, lock *fsjournal.MediaLock) error {
+	j, err := s.sidecarJournal(ctx)
+	if err != nil {
+		return err
+	}
+	report, err := j.Settle(ctx, lock)
+	if err != nil {
+		return fmt.Errorf("settle %s before reading its subtitles: %w", lock.Media(), err)
+	}
+	if len(report.Problems) > 0 {
+		s.logger.WarnContext(ctx, "an earlier subtitle change of the media kept files", slog.Any("problems", problems(report.Problems)))
+	}
+	return nil
+}
+
 // runSidecarGroup runs the ops plan adds as one journal group over the
 // root folders. Apply may stage or publish files before the commit, which
 // is the point the change happened; a group that does not commit is rolled
@@ -155,17 +207,10 @@ func (s *Service) removeSidecar(ctx context.Context, lock *fsjournal.MediaLock, 
 // to recovery; a file it refused to change in this group is reported. A
 // refusal recovering an earlier group of the media is only logged.
 func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Journal, *fsjournal.Group) error, rolledBack func()) (err error) {
-	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
+	j, err := s.sidecarJournal(ctx)
 	if err != nil {
-		return fmt.Errorf("list root folders: %w", err)
+		return err
 	}
-	var roots []string
-	for _, rf := range rows {
-		if strings.TrimSpace(rf.Path) != "" {
-			roots = append(roots, rf.Path)
-		}
-	}
-	j := fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...))
 	g, err := j.Begin(ctx, lock, 0)
 	if err != nil {
 		return err
@@ -176,7 +221,8 @@ func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock
 			return
 		}
 		report, cerr := g.Close(context.WithoutCancel(ctx))
-		if rerr := errors.Join(cerr, problems(report.Problems)); rerr != nil {
+		own := s.splitProblems(ctx, g, report.Problems)
+		if rerr := errors.Join(cerr, problems(own)); rerr != nil {
 			err = errors.Join(err, rerr)
 		} else if rolledBack != nil {
 			rolledBack()
@@ -199,17 +245,7 @@ func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock
 	}
 	committed = true
 	report, err := g.Finish(context.WithoutCancel(ctx))
-	var own, earlier []fsjournal.Problem
-	for _, p := range report.Problems {
-		if p.GroupID == g.ID() {
-			own = append(own, p)
-		} else {
-			earlier = append(earlier, p)
-		}
-	}
-	if len(earlier) > 0 {
-		s.logger.WarnContext(ctx, "an earlier subtitle change of the media kept files", slog.Any("problems", problems(earlier)))
-	}
+	own := s.splitProblems(ctx, g, report.Problems)
 	for _, p := range own {
 		if !p.Retry {
 			return errors.Join(err, fmt.Errorf("subtitle change committed but the journal kept a file: %s", p))

@@ -566,7 +566,7 @@ func (s *Server) handleDeleteMovie(w http.ResponseWriter, r *http.Request) {
 		AddImportExclusion: parseBoolQuery(r, "addImportExclusion", false),
 	}
 	if err := s.library.DeleteMovie(r.Context(), id, opts); errors.Is(err, library.ErrDeleteUnfinished) {
-		writeDeleteUnfinished(w, err)
+		s.writeDeleteUnfinished(w, err)
 		return
 	} else if err != nil {
 		if errors.Is(err, library.ErrMovieNotFound) {
@@ -680,17 +680,7 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 
 		updated := edit(*existing)
 
-		shouldMove := moveFiles && existing.Path != "" && updated.Path != "" && filepath.Clean(existing.Path) != filepath.Clean(updated.Path)
-		err = s.library.ValidateMovieUpdate(ctx, updated)
-		if err == nil && shouldMove {
-			_, _, err = s.library.ValidateStoredMovieMove(ctx, updated.ID, existing.Path, updated.Path)
-		}
-		if err == nil && shouldMove {
-			// A refusal checked only under the movie's lock would stop the
-			// request after earlier movies had already moved.
-			err = library.RefuseUnverifiedMovieFolder(ctx, s.store.ReadQueries(), updated.ID, existing.Path, updated.Path)
-		}
-		if err != nil {
+		if err := s.library.ValidateMovieUpdate(ctx, updated, moveFiles); err != nil {
 			s.writeMovieMutationError(w, err, MovieResource{
 				ID:               updated.ID,
 				TMDBID:           updated.TMDBID,
@@ -764,14 +754,14 @@ func (s *Server) handleMovieEditorDelete(w http.ResponseWriter, r *http.Request)
 	for _, movieID := range req.MovieIDs {
 		err := s.library.DeleteMovie(r.Context(), movieID, opts)
 		if errors.Is(err, library.ErrDeleteUnfinished) {
-			unfinished = append(unfinished, err)
+			unfinished = append(unfinished, fmt.Errorf("movie %d: %w", movieID, err))
 		} else if err != nil && !errors.Is(err, library.ErrMovieNotFound) {
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			writeError(w, http.StatusInternalServerError, batchFailure(fmt.Sprintf("movie %d", movieID), err, unfinished), s.redactor)
 			return
 		}
 	}
 	if len(unfinished) > 0 {
-		writeDeleteUnfinished(w, errors.Join(unfinished...))
+		s.writeDeleteUnfinished(w, errors.Join(unfinished...))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})
@@ -1235,7 +1225,7 @@ func (s *Server) handleDeleteMovieFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.library.DeleteMovieFile(r.Context(), id); errors.Is(err, library.ErrDeleteUnfinished) {
-		writeDeleteUnfinished(w, err)
+		s.writeDeleteUnfinished(w, err)
 		return
 	} else if err != nil {
 		if errors.Is(err, library.ErrMovieFileNotFound) {
@@ -1271,14 +1261,14 @@ func (s *Server) handleBulkDeleteMovieFiles(w http.ResponseWriter, r *http.Reque
 	for _, id := range req.MovieFileIDs {
 		err := s.library.DeleteMovieFile(ctx, id)
 		if errors.Is(err, library.ErrDeleteUnfinished) {
-			unfinished = append(unfinished, err)
+			unfinished = append(unfinished, fmt.Errorf("movie file %d: %w", id, err))
 		} else if err != nil && !errors.Is(err, library.ErrMovieFileNotFound) {
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			writeError(w, http.StatusInternalServerError, batchFailure(fmt.Sprintf("movie file %d", id), err, unfinished), s.redactor)
 			return
 		}
 	}
 	if len(unfinished) > 0 {
-		writeDeleteUnfinished(w, errors.Join(unfinished...))
+		s.writeDeleteUnfinished(w, errors.Join(unfinished...))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})
@@ -2289,6 +2279,21 @@ func hasDotDotSegment(p string) bool {
 // writeDeleteUnfinished answers a delete whose catalog change committed
 // but whose files are not all off disk: the record is gone, so the client
 // must refresh, and message says what was kept or is still pending.
-func writeDeleteUnfinished(w http.ResponseWriter, err error) {
-	writeJSON(w, http.StatusAccepted, map[string]any{"message": err.Error()})
+func (s *Server) writeDeleteUnfinished(w http.ResponseWriter, err error) {
+	msg := err.Error()
+	if s.redactor != nil {
+		msg = s.redactor.RedactString(msg)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"message": msg})
+}
+
+// batchFailure is the message of a batch delete that stopped at item with
+// err, naming what earlier items already removed from the catalog without
+// finishing on disk.
+func batchFailure(item string, err error, unfinished []error) string {
+	msg := fmt.Sprintf("%s: %v", item, err)
+	if len(unfinished) > 0 {
+		msg += "; deleted from the catalog before it, but not yet from disk: " + errors.Join(unfinished...).Error()
+	}
+	return msg
 }

@@ -665,6 +665,16 @@ func (s *SeriesService) Update(ctx context.Context, series domain.Series) (*doma
 				}
 			}
 		}
+		if filepath.Clean(path) != filepath.Clean(snapshot.Path) {
+			// The caller holds this series' lock, so another media's
+			// unfinished operations under the new path are refused rather
+			// than settled here.
+			if others, err := openOpsUnder(ctx, s.store, path, fsjournal.Series(series.ID)); err != nil {
+				return nil, err
+			} else if len(others) > 0 {
+				return nil, fmt.Errorf("%w: unfinished file operations of %s still change files under %q", ErrInvalidRootFolder, others[0], path)
+			}
+		}
 		if filepath.Clean(path) != filepath.Clean(snapshot.Path) || filepath.Clean(root) != filepath.Clean(snapshot.RootFolderPath) {
 			pending, err := importer.SeriesCleanupPending(ctx, s.store, series.ID)
 			if err != nil {

@@ -172,10 +172,13 @@ func (j *Journal) including(paths []string) (*Journal, error) {
 	return &cp, nil
 }
 
-// RootResolver is implemented by an FS whose namespace is not the host's:
-// it says where a root's symbolic links lead in that namespace.
+// RootResolver is implemented by an FS whose namespace is not the host's.
+// ResolveRoot takes an absolute root path, which may contain "..", and
+// returns the path it names with each ".." taken in that namespace, and
+// the directory its symbolic links lead to; or an error, such as for a
+// ".." out of a directory that is not there, that reads after the root.
 type RootResolver interface {
-	ResolveRoot(path string) string
+	ResolveRoot(path string) (clean, real string, err error)
 }
 
 // resolveRoots resolves paths as roots of the journal's filesystem.
@@ -679,9 +682,12 @@ func (g *Group) Intend(ctx context.Context) error {
 
 	left := make(map[string]*Identity, len(g.left))
 	for path := range g.left {
+		// Compared as resolved root plus relative path: a configured root
+		// and its resolved spelling name the same files.
+		p := g.j.physical(path)
 		if slices.ContainsFunc(g.ops, func(o *op) bool {
-			_, below := under(path, o.src)
-			return o.src == path || o.dst == path || o.kind == KindMoveDir && below
+			_, below := under(p, g.j.physical(o.src))
+			return o.src == path || o.dst == path || p == g.j.physical(o.dst) || o.kind == KindMoveDir && below
 		}) {
 			return fmt.Errorf("%q is left by the group and cannot be changed by it", path)
 		}
@@ -704,17 +710,14 @@ func (g *Group) Intend(ctx context.Context) error {
 		return err
 	}
 	err = g.j.withTx(ctx, func(q *sqlc.Queries) error {
+		// Another group's open op may be about to publish to a target.
+		reserved, err := openRecycleTargets(ctx, q)
+		if err != nil {
+			return err
+		}
 		for i, o := range g.ops {
 			o.seq = int64(i + 1)
-			for o.recycle != "" {
-				// Another group's open op may be about to publish there.
-				n, err := q.CountOpenRecycleTargets(ctx, o.recycle)
-				if err != nil {
-					return fmt.Errorf("check recycle target %q: %w", o.recycle, err)
-				}
-				if n == 0 {
-					break
-				}
+			for o.recycle != "" && reserved[recycleKey(o.recycle)] {
 				if o.recycle, err = g.recycleTarget(o); err != nil {
 					return err
 				}
@@ -966,7 +969,7 @@ func (g *Group) validate(ctx context.Context) error {
 	// A recycle target must not be a path the group writes either.
 	g.binNames = make(map[string]bool, len(written))
 	for path := range written {
-		g.binNames[strings.ToLower(path)] = true
+		g.binNames[recycleKey(path)] = true
 	}
 	for _, o := range g.ops {
 		switch {
@@ -1086,15 +1089,33 @@ func (g *Group) validate(ctx context.Context) error {
 		// of either spelling name one entry: the removal would delete what
 		// the rename published.
 		for _, r := range caseRenames {
-			if filepath.Dir(d.src) != filepath.Dir(r.src) || !strings.EqualFold(filepath.Base(d.src), filepath.Base(r.src)) {
+			if !strings.EqualFold(filepath.Base(d.src), filepath.Base(r.src)) {
 				continue
 			}
-			if d.srcID.SysID != "" && d.srcID.SysID == r.srcID.SysID {
+			if d.srcID.SysID == "" || d.srcID.SysID != r.srcID.SysID {
+				continue
+			}
+			// Either path may spell the directory differently too.
+			same, err := sameDir(fsys, filepath.Dir(d.src), filepath.Dir(r.src))
+			if err != nil {
+				return err
+			}
+			if same {
 				return fmt.Errorf("%q is the entry the group renames to %q", d.src, r.dst)
 			}
 		}
 	}
 	return nil
+}
+
+// physical spells path as its root's resolved path plus the path below
+// it; a path outside every root is returned as it is.
+func (j *Journal) physical(path string) string {
+	real, _, rel, err := locate(j.roots, path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(real, rel)
 }
 
 // sameDir reports whether two directory paths resolve to one directory.
@@ -1124,12 +1145,33 @@ func (g *Group) recycleTarget(o *op) (string, error) {
 	if _, err := g.j.rootOf(base); err != nil {
 		return "", err
 	}
-	target, err := g.j.freeRecycleName(base, func(name string) bool { return g.binNames[strings.ToLower(name)] })
+	target, err := g.j.freeRecycleName(base, func(name string) bool { return g.binNames[recycleKey(name)] })
 	if err != nil {
 		return "", err
 	}
-	g.binNames[strings.ToLower(target)] = true
+	g.binNames[recycleKey(target)] = true
 	return target, nil
+}
+
+// recycleKey is the key under which a recycle target is reserved: names
+// that differ only in case, in any script, are one entry in a bin on a
+// case-insensitive filesystem.
+func recycleKey(path string) string {
+	return strings.ToLower(path)
+}
+
+// openRecycleTargets returns the keys of the recycle targets of every open
+// op, read in the writer transaction q that reserves new ones.
+func openRecycleTargets(ctx context.Context, q *sqlc.Queries) (map[string]bool, error) {
+	targets, err := q.ListOpenRecycleTargets(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list recycle targets: %w", err)
+	}
+	reserved := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		reserved[recycleKey(t)] = true
+	}
+	return reserved, nil
 }
 
 // freeRecycleName returns base, or base with a timestamp before its

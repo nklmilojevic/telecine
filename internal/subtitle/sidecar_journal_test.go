@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -592,5 +594,98 @@ func TestSidecarSuffixLowercasesOnlyAtDotBoundaries(t *testing.T) {
 	}
 	if allocs > 4 {
 		t.Fatalf("SidecarSuffix allocated %v times for one dot; want a lowercase per boundary only", allocs)
+	}
+}
+
+// A write that rolls back cleanly removes its temp file even when Begin
+// recovered an earlier group of the media that kept a file.
+func TestAFailedWriteAfterAnEarlierRefusalRemovesItsTempFile(t *testing.T) {
+	e := newSubEnv(t)
+	other := filepath.Join(e.movieDir, "notes.txt")
+	e.write(other, "notes")
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Movie(e.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(other)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(*sqlc.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	// The file changes, so recovering that group refuses to remove it.
+	e.write(other, "changed notes")
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `CREATE TRIGGER refuse_history BEFORE INSERT ON subtitle_history
+		BEGIN SELECT RAISE(ABORT, 'history refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil || !strings.Contains(err.Error(), "history refused") {
+		t.Fatalf("download with a refused history insert = %v", err)
+	}
+	entries, err := os.ReadDir(e.movieDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), fsjournal.TempFileSuffix) {
+			t.Fatalf("temp file %q left after the write rolled back", entry.Name())
+		}
+	}
+}
+
+// A replacement whose rollback could not put the old subtitle back leaves
+// its group open; a scan settles that group before it reads the folder, so
+// it sees the old subtitle rather than the half-done change.
+func TestASubtitleScanSettlesAnUnfinishedReplacementFirst(t *testing.T) {
+	var publishFails, restoreFails atomic.Bool
+	publishFails.Store(true)
+	restoreFails.Store(true)
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, to string) error {
+		if op != "rename" && op != "link" {
+			return nil
+		}
+		if strings.HasSuffix(from, fsjournal.TempFileSuffix) && publishFails.Load() {
+			return errors.New("injected publish failure")
+		}
+		if strings.Contains(from, fsjournal.HoldDirPrefix) && restoreFails.Swap(false) {
+			return errors.New("injected restore failure")
+		}
+		return nil
+	})))
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	e.write(sub, "old subtitle")
+	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil {
+		t.Fatal("the replacement succeeded")
+	}
+	if _, err := os.Lstat(sub); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("subtitle after the failed rollback: %v; want it still held", err)
+	}
+
+	got, err := e.svc.GetMovieSubtitles(e.ctx, e.movieID)
+	if err != nil {
+		t.Fatalf("GetMovieSubtitles: %v", err)
+	}
+	found := false
+	for _, s := range got.Existing {
+		if s.Path == sub {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("scan = %+v; want the old subtitle back", got.Existing)
+	}
+	if b, err := os.ReadFile(sub); err != nil || string(b) != "old subtitle" {
+		t.Fatalf("subtitle = %q, %v; want the old one", b, err)
 	}
 }

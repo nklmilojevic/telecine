@@ -126,11 +126,13 @@ type ProviderConfig struct {
 
 // SearchTarget captures all metadata for a movie or episode video file being searched for subtitles.
 type SearchTarget struct {
-	MediaType     domain.MediaType
-	MovieID       int64
-	MovieFileID   int64
-	SeriesID      int64
-	EpisodeID     int64
+	MediaType   domain.MediaType
+	MovieID     int64
+	MovieFileID int64
+	SeriesID    int64
+	EpisodeID   int64
+	// EpisodeFileID is the episode's file row: an upgrade links the episode
+	// to another, a rename keeps it.
 	EpisodeFileID int64
 	Title         string
 	SeriesTitle   string

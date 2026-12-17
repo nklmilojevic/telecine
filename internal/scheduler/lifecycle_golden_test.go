@@ -22,6 +22,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/notify"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -537,7 +538,7 @@ type goldenEvent struct {
 // goldenResourceFields are the fields of an event's resource the trace
 // keeps: what names the queue entries or the file, not what the seed or
 // the clock varies.
-var goldenResourceFields = []string{"queueId", "id", "title", "state", "status", "movieId", "seriesId", "episodeIds", "relativePath"}
+var goldenResourceFields = []string{"queueId", "id", "title", "state", "status", "statusMessages", "movieId", "seriesId", "episodeIds", "relativePath"}
 
 // goldenResource keeps the stable fields of a resource, or of each entry of
 // a list resource.
@@ -564,13 +565,45 @@ func goldenResource(v any) any {
 	return v
 }
 
+// goldenTypedResource keeps what names the file, media and episodes of
+// the import and rescan results, whose fields carry no JSON names; nil for
+// any other resource.
+func goldenTypedResource(v any) any {
+	episodeFile := func(ef domain.EpisodeFile) map[string]any {
+		return map[string]any{"id": ef.ID, "seriesId": ef.SeriesID, "relativePath": ef.RelativePath}
+	}
+	movieFiles := func(files []domain.MovieFile) []map[string]any {
+		out := []map[string]any{}
+		for _, f := range files {
+			out = append(out, map[string]any{"id": f.ID, "relativePath": f.RelativePath})
+		}
+		return out
+	}
+	switch r := v.(type) {
+	case importer.ImportedEpisodeFile:
+		ids := []int64{}
+		for _, ep := range r.Episodes {
+			ids = append(ids, ep.ID)
+		}
+		return map[string]any{"episodeFile": episodeFile(r.EpisodeFile), "episodeIds": ids}
+	case *importer.RescanResult:
+		removed := append([]int64{}, r.Removed...)
+		return map[string]any{"movieId": r.MovieID, "added": movieFiles(r.Added), "updated": movieFiles(r.Updated), "removed": removed}
+	case *importer.RescanSeriesResult:
+		return map[string]any{"seriesId": r.SeriesID, "added": r.Added, "removed": r.Removed, "updated": r.Updated}
+	}
+	return nil
+}
+
 func (w *goldenWorld) takeEvents() []goldenEvent {
 	var out []goldenEvent
 	for {
 		select {
 		case ev := <-w.events:
 			ge := goldenEvent{Event: string(ev.Type) + "/" + string(ev.Action)}
-			if ev.Resource != nil {
+			if r := goldenTypedResource(ev.Resource); r != nil {
+				ge.Resource = r
+			} else if ev.Resource != nil {
 				raw, err := json.Marshal(ev.Resource)
 				if err != nil {
 					w.t.Fatal(err)
@@ -746,19 +779,20 @@ var goldenScenarios = []struct {
 		w.poll()
 	}},
 	{"import-reset-then-import", func(w *goldenWorld) {
-		// An import a crash cut short starts again on the next poll and
-		// imports.
+		// An import of a completed download that a crash cut short starts
+		// again on the first poll after the restart, and imports once.
 		w.removals(true, false)
 		title := w.m.title("1080p.WEB-DL.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
 		w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
 		w.poll()
+		w.video(title)
+		w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
 		w.step("crash mid-import", func() (any, error) {
 			w.exec(`UPDATE download_jobs SET state = 'importing' WHERE download_id = ?`, goldenHash(title))
 			return nil, nil
 		})
-		w.video(title)
-		w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+		w.step("restart", func() (any, error) { w.restart(); return nil, nil })
 		w.poll()
 	}},
 	{"import-error-then-retry", func(w *goldenWorld) {
@@ -872,13 +906,13 @@ var goldenScenarios = []struct {
 		w.poll()
 	}},
 	{"user-remove-blocklist-redownload", func(w *goldenWorld) {
-		title := w.m.title("1080p.WEB-DL.x264", 1)
+		title := w.m.title("1080p.BluRay.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
 		w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
 		w.poll()
-		// The replacement search finds the blocklisted release and another:
-		// only the other is grabbed.
-		alternative := w.m.title("1080p.BluRay.x264", 1)
+		// The replacement search finds the blocklisted release and another
+		// the profile ranks lower: only the other is grabbed.
+		alternative := w.m.title("1080p.WEB-DL.x264", 1)
 		w.indexer.offer(goldenFeedItem(w, title), goldenFeedItem(w, alternative))
 		w.step("remove from queue and client, blocklist", func() (any, error) {
 			return nil, w.m.remove(w, goldenHash(title), true, true, false)

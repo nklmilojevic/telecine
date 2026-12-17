@@ -74,8 +74,8 @@ func TestMovieEditorRefusesABulkMoveBeforeMovingWhenAnyMovieIsRefused(t *testing
 
 	moveFiles := true
 	resp := doJSON(t, srv, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{MovieIDs: ids, RootFolderPath: &rootB, MoveFiles: &moveFiles})
-	if resp.Code < 400 {
-		t.Fatalf("bulk move = %d %s; want it refused", resp.Code, resp.Body)
+	if resp.Code != http.StatusBadRequest || !bytes.Contains(resp.Body.Bytes(), []byte(fmt.Sprintf("an interrupted move of movie %d is not yet recovered", ids[1]))) {
+		t.Fatalf("bulk move = %d %s; want a 400 naming the second movie's interrupted move", resp.Code, resp.Body)
 	}
 	for i, id := range ids {
 		m, err := srv.store.ReadQueries().GetMovie(ctx, id)
@@ -85,5 +85,65 @@ func TestMovieEditorRefusesABulkMoveBeforeMovingWhenAnyMovieIsRefused(t *testing
 		if _, err := os.Stat(folders[i]); err != nil {
 			t.Fatalf("folder %q: %v", folders[i], err)
 		}
+	}
+}
+
+// A root given as an unregistered symlink to the movie's own root names
+// the folder it is in already: the edit moves nothing, so a recovery
+// record that would refuse a move does not refuse it.
+func TestMovieEditorAcceptsAnAliasOfTheCurrentRootWithAPendingRecoveryRecord(t *testing.T) {
+	srv, _ := newTestServer(t, func(sc *ServerConfig, _ *bytes.Buffer) {
+		lib, err := library.NewService(library.ServiceConfig{Store: sc.Store, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc.Library = lib
+	})
+	ctx := context.Background()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "movies")
+	folder := filepath.Join(root, "Arrival")
+	if err := os.MkdirAll(folder, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "Arrival.mkv"), []byte("video"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "movies-alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	q := srv.store.WriteQueries()
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := q.CreateRootFolder(ctx, sqlc.CreateRootFolderParams{Path: root, Accessible: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := q.CreateMovie(ctx, sqlc.CreateMovieParams{
+		TmdbID: 1000, Title: "Arrival", Year: 2016,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: folder, RootFolderPath: root, QualityProfileID: qp.ID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: fmt.Sprintf("pending_movie_move:%d", m.ID), ValueJson: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+
+	moveFiles := true
+	resp := doJSON(t, srv, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{MovieIDs: []int64{m.ID}, RootFolderPath: &alias, MoveFiles: &moveFiles})
+	if resp.Code >= 300 {
+		t.Fatalf("edit naming an alias of the current root = %d %s; want it accepted", resp.Code, resp.Body)
+	}
+	if _, err := os.Stat(filepath.Join(folder, "Arrival.mkv")); err != nil {
+		t.Fatalf("video after the edit: %v", err)
 	}
 }

@@ -91,3 +91,97 @@ func TestCLIImportSonarrRefusedForMissingFilesLeavesAFreshDestinationUntouched(t
 		t.Fatalf("data dir after a refused import: %v; want it not created", err)
 	}
 }
+
+// radarrFixtureWithMissingFile is a Radarr database that catalogs a movie
+// file not on disk.
+func radarrFixtureWithMissingFile(t *testing.T) (dbPath, configXMLPath string) {
+	t.Helper()
+	dbPath, configXMLPath, _ = createCLITestRadarrFixtures(t)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for _, stmt := range []string{
+		`CREATE TABLE MovieFiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, MovieId INTEGER NOT NULL, Quality TEXT NOT NULL, Size INTEGER NOT NULL, DateAdded DATETIME NOT NULL, SceneName TEXT, MediaInfo TEXT, ReleaseGroup TEXT, RelativePath TEXT, Edition TEXT, Languages TEXT NOT NULL, IndexerFlags INTEGER NOT NULL, OriginalFilePath TEXT)`,
+		`INSERT INTO MovieFiles (Id, MovieId, Quality, Size, DateAdded, RelativePath, Languages, IndexerFlags) VALUES (1, 1, '{"quality":7,"revision":{"version":1,"real":0,"isRepack":false}}', 1000, '2024-01-01 00:00:00Z', 'Inception.mkv', '[1]', 0)`,
+		`UPDATE Movies SET MovieFileId = 1 WHERE Id = 1`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	return dbPath, configXMLPath
+}
+
+// sonarrFixtureWithMissingFile is a Sonarr database that catalogs an
+// episode file not on disk.
+func sonarrFixtureWithMissingFile(t *testing.T) (dbPath, configXMLPath string) {
+	t.Helper()
+	dbPath, configXMLPath, _, _ = buildCLITestSonarrFixtures(t, "sonarrkey00112233445566778899aabb")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for _, stmt := range []string{
+		`CREATE TABLE EpisodeFiles (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT NULL, SeasonNumber INTEGER NOT NULL, RelativePath TEXT NOT NULL, Size INTEGER NOT NULL, DateAdded DATETIME NOT NULL, OriginalFilePath TEXT, SceneName TEXT, ReleaseGroup TEXT, Quality TEXT NOT NULL, Language INTEGER NOT NULL, MediaInfo TEXT)`,
+		`INSERT INTO EpisodeFiles (Id, SeriesId, SeasonNumber, RelativePath, Size, DateAdded, Quality, Language) VALUES (7, 1, 1, 'Season 01/Breaking Bad - S01E01.mkv', 1000, '2024-01-01 00:00:00Z', '{"quality":4,"revision":{"version":1,"real":0,"isRepack":false}}', 1)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	return dbPath, configXMLPath
+}
+
+// Preserving the source's API key takes the destination's serving lock,
+// whose file stays; into a fresh data directory, missing files refuse the
+// import before that lock is taken, so nothing is created.
+func TestCLIImportsPreservingTheAPIKeyRefusedForMissingFilesLeaveAFreshDestinationUntouched(t *testing.T) {
+	radarrDB, radarrXML := radarrFixtureWithMissingFile(t)
+	sonarrDB, sonarrXML := sonarrFixtureWithMissingFile(t)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"radarr", []string{"import-radarr", "--db", radarrDB, "--config", radarrXML, "--preserve-api-key"}},
+		{"sonarr", []string{"import-sonarr", "--from-db", sonarrDB, "--config-xml", sonarrXML, "--preserve-api-key"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := filepath.Join(t.TempDir(), "telecine-data")
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), append(tc.args, "--data-dir", dataDir), &stdout, &stderr, func(string) (string, bool) { return "", false })
+			if code == 0 || !strings.Contains(stderr.String(), "missing on disk") {
+				t.Fatalf("import with an unconfirmed missing file: exit %d, stderr=%s", code, stderr.String())
+			}
+			if _, err := os.Stat(dataDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("data dir after a refused import: %v; want it not created", err)
+			}
+		})
+	}
+}
+
+// An apply reads its source once and checks its files without a second,
+// dry-run migration, which would copy the destination database into
+// temporary storage: it needs no temporary space at all.
+func TestCLIImportsApplyWithoutTemporarySpace(t *testing.T) {
+	radarrDB, radarrXML, _ := createCLITestRadarrFixtures(t)
+	sonarrDB, sonarrXML, _, _ := buildCLITestSonarrFixtures(t, "sonarrkey00112233445566778899aabb")
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"radarr", []string{"import-radarr", "--db", radarrDB, "--config", radarrXML}},
+		{"sonarr", []string{"import-sonarr", "--from-db", sonarrDB, "--config-xml", sonarrXML}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := filepath.Join(t.TempDir(), "telecine-data")
+			t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "no-such-temp-dir"))
+			var stdout, stderr bytes.Buffer
+			if code := run(context.Background(), append(tc.args, "--data-dir", dataDir), &stdout, &stderr, func(string) (string, bool) { return "", false }); code != 0 {
+				t.Fatalf("import without temporary space: exit %d, stderr=%s", code, stderr.String())
+			}
+		})
+	}
+}

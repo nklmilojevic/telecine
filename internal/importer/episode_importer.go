@@ -326,6 +326,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		alreadyImported bool
 		destinationPath string
 		destinationNoOp bool
+		// unplaced are this video's subtitles that stay in the download,
+		// reported only once the video is in the library.
+		unplaced []SkippedImportFile
 	}
 	// sidecars reserve room for the longest sidecar name that follows the
 	// video's name. When no name leaves that much room, the next shorter
@@ -508,7 +511,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 			for _, m := range unfit {
 				unplaced = append(unplaced, filepath.Clean(m.source))
-				result.Unplaced = append(result.Unplaced, SkippedImportFile{
+				item.unplaced = append(item.unplaced, SkippedImportFile{
 					Path:   m.source,
 					Reason: fmt.Sprintf("%q cannot be named after %q within the file name (%d bytes) and full path (%d bytes) limits", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes, organizer.MaxFilePathBytes),
 				})
@@ -524,7 +527,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			for _, m := range sidecarMatches[i] {
 				if !sidecarBesideCatalogued(m, item.matchedEpisodes, dbEpisodesByID, existingByID) {
 					unplaced = append(unplaced, filepath.Clean(m.source))
-					result.Unplaced = append(result.Unplaced, SkippedImportFile{
+					item.unplaced = append(item.unplaced, SkippedImportFile{
 						Path:   m.source,
 						Reason: fmt.Sprintf("%q matched an episode imported by an earlier attempt and is not installed beside it", filepath.Base(m.source)),
 					})
@@ -638,6 +641,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		if item.alreadyImported {
 			resolvedFiles, err := resolveExistingEpisodeFiles(matchedEpisodes, dbEpisodesByID, existingByID, mode)
 			appendImportedFiles(resolvedFiles...)
+			result.Unplaced = append(result.Unplaced, item.unplaced...)
 			historySkippedCount++
 			if err != nil {
 				return result, err
@@ -691,6 +695,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				TransferUsed:    mode,
 				AlreadyImported: true,
 			})
+			result.Unplaced = append(result.Unplaced, item.unplaced...)
 			continue
 		}
 
@@ -798,6 +803,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			RecycledFiles:   placed.recycled,
 			ExtraFiles:      placed.extras,
 		})
+		result.Unplaced = append(result.Unplaced, item.unplaced...)
 
 		if finishErr != nil {
 			return result, finishErr
@@ -1255,8 +1261,10 @@ func (imp *Importer) importEpisodeVideo(
 	var recycle []fsjournal.OpOption
 	retire := func(path, keeper string) error {
 		if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && recycle == nil {
-			// The bin is a configured root; the journal never creates a root.
-			if err := os.MkdirAll(bin, 0o750); err != nil {
+			// The bin is a configured root; the journal never creates a root,
+			// so the bin and the entries that name it are made durable here,
+			// before a committed group can depend on them.
+			if err := MkdirAllSynced(imp.fsys(), bin); err != nil {
 				return fmt.Errorf("create recycle bin: %w", err)
 			}
 			recycle = append(recycle, fsjournal.RecycleTo(bin))

@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -12,7 +13,10 @@ import (
 
 // openOpsUnder returns the media other than self whose open journal ops
 // change a path at or below path: a committed delete whose cleanup is
-// still pending, for one, removes files there once it is replayed.
+// still pending, for one, removes files there once it is replayed. An open
+// folder move above path counts too: its rollback moves path away. Paths
+// are compared as written, with symlinks resolved, and by directory
+// identity, which also matches a case alias on a case-insensitive volume.
 func openOpsUnder(ctx context.Context, st *store.Store, path string, self fsjournal.Media) ([]fsjournal.Media, error) {
 	if path == "" {
 		return nil, nil
@@ -21,10 +25,7 @@ func openOpsUnder(ctx context.Context, st *store.Store, path string, self fsjour
 	if err != nil {
 		return nil, fmt.Errorf("list open file operations: %w", err)
 	}
-	dirs := []string{filepath.Clean(path)}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != dirs[0] {
-		dirs = append(dirs, resolved)
-	}
+	dir := newPathKey(path)
 	var out []fsjournal.Media
 	seen := map[fsjournal.Media]bool{}
 	for _, r := range rows {
@@ -32,8 +33,12 @@ func openOpsUnder(ctx context.Context, st *store.Store, path string, self fsjour
 		if m == self || seen[m] {
 			continue
 		}
-		for _, d := range dirs {
-			if (r.Src != "" && within(r.Src, d)) || (r.Dst != "" && within(r.Dst, d)) {
+		for _, p := range []string{r.Src, r.Dst} {
+			if p == "" {
+				continue
+			}
+			op := newPathKey(p)
+			if op.within(dir) || r.Kind == string(fsjournal.KindMoveDir) && dir.within(op) {
 				seen[m] = true
 				out = append(out, m)
 				break
@@ -41,6 +46,57 @@ func openOpsUnder(ctx context.Context, st *store.Store, path string, self fsjour
 		}
 	}
 	return out, nil
+}
+
+// pathKey is a path as written, with its symlinks resolved, and the
+// directories its existing ancestors are, nearest first.
+type pathKey struct {
+	spellings []string
+	ancestors []os.FileInfo
+}
+
+func newPathKey(path string) pathKey {
+	k := pathKey{spellings: []string{filepath.Clean(path)}}
+	if resolved, err := resolveWithMissingTail(path); err == nil && resolved != k.spellings[0] {
+		k.spellings = append(k.spellings, resolved)
+	}
+	for d := k.spellings[len(k.spellings)-1]; ; d = filepath.Dir(d) {
+		if info, err := os.Stat(d); err == nil && info.IsDir() {
+			k.ancestors = append(k.ancestors, info)
+		}
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	return k
+}
+
+// within reports whether k is dir or below it.
+func (k pathKey) within(dir pathKey) bool {
+	for _, p := range k.spellings {
+		for _, d := range dir.spellings {
+			if within(p, d) {
+				return true
+			}
+		}
+	}
+	// dir exists: k is below it when one of k's existing folders is it.
+	if len(dir.ancestors) == 0 || !dir.exists() {
+		return false
+	}
+	for _, a := range k.ancestors {
+		if os.SameFile(a, dir.ancestors[0]) {
+			return true
+		}
+	}
+	return false
+}
+
+// exists reports whether the folder k names is there itself, not only an
+// ancestor of it.
+func (k pathKey) exists() bool {
+	info, err := os.Stat(k.spellings[len(k.spellings)-1])
+	return err == nil && len(k.ancestors) > 0 && os.SameFile(info, k.ancestors[0])
 }
 
 // settleOpsUnder finishes the open journal groups of other media that

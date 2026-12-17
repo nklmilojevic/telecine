@@ -44,12 +44,28 @@ func (q *Queries) CommitFileOpGroup(ctx context.Context, groupID string) (int64,
 const countCommittedRemovalsOfPath = `-- name: CountCommittedRemovalsOfPath :one
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove', 'remove_source') AND status = 'applied'
+  AND NOT (kind = 'retire' AND src = dst)
 `
 
 // Committed removals and retirements of the file at src that have not run
-// yet: the journal deletes that file once it finishes or replays them.
+// yet: the journal deletes that file once it finishes or replays them. A
+// retirement in place (src = dst) moved the old file aside before its
+// commit and only ever removes it from there: the file at src now is its
+// keeper.
 func (q *Queries) CountCommittedRemovalsOfPath(ctx context.Context, src string) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countCommittedRemovalsOfPath, src)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countOpenFileOpsForJob = `-- name: CountOpenFileOpsForJob :one
+SELECT COUNT(*) FROM file_ops
+WHERE job_id = ? AND status IN ('intent', 'applied')
+`
+
+func (q *Queries) CountOpenFileOpsForJob(ctx context.Context, jobID sql.NullInt64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countOpenFileOpsForJob, jobID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -67,22 +83,6 @@ type CountOpenFileOpsForMediaParams struct {
 
 func (q *Queries) CountOpenFileOpsForMedia(ctx context.Context, arg CountOpenFileOpsForMediaParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countOpenFileOpsForMedia, arg.MediaType, arg.MediaID)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
-const countOpenRecycleTargets = `-- name: CountOpenRecycleTargets :one
-SELECT COUNT(*) FROM file_ops
-WHERE status IN ('intent', 'applied') AND recycle_to <> ''
-  AND lower(recycle_to) = lower(?1)
-`
-
-// Open ops of any group that will recycle a file to path, compared
-// without case: a bin on a case-insensitive filesystem has one entry for
-// names that differ only in case.
-func (q *Queries) CountOpenRecycleTargets(ctx context.Context, path string) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countOpenRecycleTargets, path)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -552,6 +552,37 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenRecycleTargets = `-- name: ListOpenRecycleTargets :many
+SELECT recycle_to FROM file_ops
+WHERE status IN ('intent', 'applied') AND recycle_to <> ''
+`
+
+// Recycle targets of open ops of any group. The journal compares them
+// with the names it chooses without case, as a bin on a case-insensitive
+// filesystem has one entry for names that differ only in case.
+func (q *Queries) ListOpenRecycleTargets(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenRecycleTargets)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var recycle_to string
+		if err := rows.Scan(&recycle_to); err != nil {
+			return nil, err
+		}
+		items = append(items, recycle_to)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
