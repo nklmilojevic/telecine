@@ -191,3 +191,11 @@ RETURNING *;
 
 -- name: DeleteRemotePathMapping :exec
 DELETE FROM remote_path_mappings WHERE id = ?;
+
+-- name: ListCatalogRootFolderPaths :many
+-- The root folders the catalog's movies and series still name, registered
+-- or not.
+SELECT root_folder_path FROM movies WHERE root_folder_path <> ''
+UNION
+SELECT root_folder_path FROM series WHERE root_folder_path <> ''
+ORDER BY 1;

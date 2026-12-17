@@ -2,6 +2,11 @@ package crashtest
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,20 +17,16 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store"
 )
 
+// libraryBytes is the content of the library file the blackhole lists.
+const libraryBytes = "the library's copy"
+
 // A blackhole deletes its items from its watch folder itself, outside the
 // journal: when that folder is a library root, the user's removal from the
 // queue removes nothing and says why.
 func TestABlackholeWatchingTheLibraryRemovesNothing(t *testing.T) {
 	sc := Scenario{
 		Name: "harness/blackhole-in-library",
-		Seed: func(ctx context.Context, w *World) error {
-			w.Client.cfg.Kind = domain.DownloadClientKindBlackhole
-			w.Client.cfg.Settings = domain.BlackholeSettings{Folder: w.Movies, WatchFolder: w.Movies, Protocol: domain.ProtocolTorrent}
-			if _, err := addArrival(ctx, w); err != nil {
-				return err
-			}
-			return offerDownloading(w, arrival1080, "movies")
-		},
+		Seed: func(ctx context.Context, w *World) error { return seedBlackholeWatching(ctx, w, w.Movies) },
 		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
 		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
 			return svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)
@@ -37,6 +38,9 @@ func TestABlackholeWatchingTheLibraryRemovesNothing(t *testing.T) {
 			}
 			if !slices.ContainsFunc(items, func(it download.DownloadItem) bool { return strings.EqualFold(it.DownloadID, arrival1080.id) }) {
 				return []Problem{{"blackhole", "the item was removed from a watch folder that is a library root"}}, nil
+			}
+			if b, err := os.ReadFile(filepath.Join(w.Movies, arrival1080.title, "movie.mkv")); err != nil || string(b) != libraryBytes {
+				return []Problem{{"blackhole", fmt.Sprintf("the library file under the watch folder changed: %q, %v", b, err)}}, nil
 			}
 			var messages string
 			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT status_messages FROM download_jobs WHERE download_id = ?`, strings.ToUpper(arrival1080.id)).Scan(&messages); err != nil {
@@ -52,7 +56,99 @@ func TestABlackholeWatchingTheLibraryRemovesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.ClientRemovals != 0 || len(out.Violations) != 0 || out.RunErr != nil {
-		t.Fatalf("removals %d, violations %v, run %v; want the item kept", out.ClientRemovals, out.Violations, out.RunErr)
+	if out.ClientRemovals != 0 || len(out.Violations) != 0 || !errors.Is(out.RunErr, download.ErrWatchFolderInLibrary) {
+		t.Fatalf("removals %d, violations %v, run %v; want the item kept and the removal refused", out.ClientRemovals, out.Violations, out.RunErr)
+	}
+}
+
+// seedBlackholeWatching makes the world's client a blackhole watching
+// watch, in the stored row as in the fake, and lists Arrival as a folder
+// there holding a library file.
+func seedBlackholeWatching(ctx context.Context, w *World, watch string) error {
+	settings := domain.BlackholeSettings{Folder: watch, WatchFolder: watch, Protocol: domain.ProtocolTorrent}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	// Serving and the fake agree on the client: the stored row is the
+	// blackhole too.
+	if _, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE download_clients SET kind = ?, settings_json = ? WHERE id = ?`,
+		string(domain.DownloadClientKindBlackhole), string(raw), w.Client.cfg.ID); err != nil {
+		return err
+	}
+	w.Client.cfg.Kind = domain.DownloadClientKindBlackhole
+	w.Client.cfg.Settings = settings
+	if _, err := addArrival(ctx, w); err != nil {
+		return err
+	}
+	if err := w.WriteFile(filepath.Join(watch, arrival1080.title, "movie.mkv"), libraryBytes); err != nil {
+		return err
+	}
+	added := w.Now
+	w.Client.SetItems(download.DownloadItem{
+		DownloadID: arrival1080.id, Title: arrival1080.title, Category: "movies", Protocol: w.Client.Protocol(),
+		Status: download.ItemStatusDownloading, OutputPath: filepath.Join(watch, arrival1080.title), AddedAt: &added,
+		TotalSize: 1000, RemainingSize: 600,
+	})
+	return nil
+}
+
+// A root the catalog still names is the library even once it is no longer
+// registered. The user's removal with a blocklist is refused before
+// anything is recorded, and the job keeps the messages it had.
+func TestABlackholeWatchingAnUnregisteredCatalogRootRemovesNothing(t *testing.T) {
+	var old string
+	sc := Scenario{
+		Name: "harness/blackhole-in-unregistered-root",
+		Seed: func(ctx context.Context, w *World) error {
+			old = filepath.Join(w.Dir, "old-movies")
+			if err := seedBlackholeWatching(ctx, w, old); err != nil {
+				return err
+			}
+			_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = ?, path = ?`, old, filepath.Join(old, "Arrival (2016)"))
+			return err
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			if _, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE download_jobs SET status_messages = '[{"title":"Earlier","messages":["still here"]}]'`); err != nil {
+				return err
+			}
+			return svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, true, false)
+		},
+		Verify: func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+			var problems []Problem
+			items, err := w.Client.GetItems(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if len(items) != 1 {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("the client lists %v, want Arrival kept", items)})
+			}
+			if b, err := os.ReadFile(filepath.Join(old, arrival1080.title, "movie.mkv")); err != nil || string(b) != libraryBytes {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("the file under the unregistered root changed: %q, %v", b, err)})
+			}
+			var state, messages string
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT state, status_messages FROM download_jobs`).Scan(&state, &messages); err != nil {
+				return nil, err
+			}
+			if state != "downloading" || !strings.Contains(messages, "still here") || !strings.Contains(messages, "overlaps library root") {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("job %s with %s, want it downloading with both messages", state, messages)})
+			}
+			var blocked int
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist`).Scan(&blocked); err != nil {
+				return nil, err
+			}
+			if blocked != 0 {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("a refused removal blocklisted %d releases", blocked)})
+			}
+			return problems, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 0 || len(out.Violations) != 0 || !errors.Is(out.RunErr, download.ErrWatchFolderInLibrary) {
+		t.Fatalf("removals %d, violations %v, run %v; want the item kept and the removal refused", out.ClientRemovals, out.Violations, out.RunErr)
 	}
 }

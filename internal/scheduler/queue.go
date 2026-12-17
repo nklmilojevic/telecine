@@ -248,6 +248,13 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 	job := qjob.DownloadJob
 	p, live := s.progress.get(job.ID)
 	now := s.nowFn().UTC()
+	if removeFromClient {
+		// Refused before anything is recorded: no blocklist entry, no
+		// removal authorised, no deletion reported.
+		if err := s.refuseRemovalInLibrary(ctx, job, now); err != nil {
+			return err
+		}
+	}
 	if _, known := jobMedia(job); blocklist && known {
 		if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 			return a.recordFailure(ctx, q, job, manualBlocklistMessage, nil, now)

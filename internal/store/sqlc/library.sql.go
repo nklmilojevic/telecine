@@ -884,6 +884,38 @@ func (q *Queries) ListAllMovieTags(ctx context.Context) ([]MovieTag, error) {
 	return items, nil
 }
 
+const listCatalogRootFolderPaths = `-- name: ListCatalogRootFolderPaths :many
+SELECT root_folder_path FROM movies WHERE root_folder_path <> ''
+UNION
+SELECT root_folder_path FROM series WHERE root_folder_path <> ''
+ORDER BY 1
+`
+
+// The root folders the catalog's movies and series still name, registered
+// or not.
+func (q *Queries) ListCatalogRootFolderPaths(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listCatalogRootFolderPaths)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var root_folder_path string
+		if err := rows.Scan(&root_folder_path); err != nil {
+			return nil, err
+		}
+		items = append(items, root_folder_path)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listImportExclusions = `-- name: ListImportExclusions :many
 SELECT id, tmdb_id, movie_title, movie_year FROM import_exclusions ORDER BY id
 `

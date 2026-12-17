@@ -20,16 +20,19 @@ import (
 // A removal that fails leaves the job authorised; the next poll proves it
 // again and retries. A read-only client's refusal is download.ErrReadOnly:
 // no retry can remove the item, so the removal is dropped and the item
-// stays, as a queue-only removal leaves it.
+// stays, as a queue-only removal leaves it. A blackhole watching the
+// library is refused with download.ErrWatchFolderInLibrary: the item and
+// its job stay, with a message saying why.
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	// A blackhole deletes its items itself: never from a library root.
-	roots, err := s.loadRootFolders(ctx)
-	if err != nil {
+	if err := s.checkRemovalOutsideLibrary(ctx, client.Config()); err != nil {
+		if !errors.Is(err, download.ErrWatchFolderInLibrary) {
+			return err
+		}
+		if _, merr := s.setJobMessage(ctx, job, keptInClientTitle, []string{err.Error()}, now); merr != nil {
+			return merr
+		}
 		return err
-	}
-	if err := download.CheckRemovalOutsideRoots(client.Config(), roots); err != nil {
-		_, merr := s.setJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
-		return merr
 	}
 	if err := client.RemoveItem(ctx, item.DownloadID, true); err != nil && !errors.Is(err, download.ErrNotFound) {
 		if errors.Is(err, download.ErrReadOnly) {
@@ -44,6 +47,55 @@ func (s *Service) removeAuthorised(ctx context.Context, client download.Client, 
 		return err
 	}
 	s.progress.drop(job.ID)
+	return nil
+}
+
+// keptByClient reports a removal refusal that keeps the item where it is,
+// which a poll does not retry as a failure.
+func keptByClient(err error) bool {
+	return errors.Is(err, download.ErrReadOnly) || errors.Is(err, download.ErrWatchFolderInLibrary)
+}
+
+// checkRemovalOutsideLibrary refuses, with download.ErrWatchFolderInLibrary,
+// a removal from a client that deletes its own files where they could be
+// library files: under a registered or configured root, or one a catalogued
+// movie or series still names.
+func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.DownloadClientConfig) error {
+	if !download.RemovesFilesItself(cfg) {
+		return nil
+	}
+	roots, err := s.loadRootFolders(ctx)
+	if err != nil {
+		return err
+	}
+	named, err := s.store.ReadQueries().ListCatalogRootFolderPaths(ctx)
+	if err != nil {
+		return fmt.Errorf("list catalogued root folders: %w", err)
+	}
+	return download.CheckRemovalOutsideRoots(cfg, append(roots, named...))
+}
+
+// refuseRemovalInLibrary refuses a user's removal of a job's item from a
+// client that would delete it where library files could be, keeping the
+// item with a message saying why. A client that no longer exists is left
+// to the removal itself.
+func (s *Service) refuseRemovalInLibrary(ctx context.Context, job sqlc.DownloadJob, now time.Time) error {
+	_, cfg, err := s.clientFor(ctx, job.ClientID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.checkRemovalOutsideLibrary(ctx, cfg); err != nil {
+		if !errors.Is(err, download.ErrWatchFolderInLibrary) {
+			return err
+		}
+		if _, merr := s.setJobMessage(ctx, job, keptInClientTitle, []string{err.Error()}, now); merr != nil {
+			return merr
+		}
+		return err
+	}
 	return nil
 }
 
@@ -88,7 +140,7 @@ func (s *Service) removeFailedAuthorised(ctx context.Context, client download.Cl
 		_, err := s.setJobMessages(ctx, job, message(keptInClientTitle, err.Error()), now)
 		return err
 	}
-	if err := s.removeAuthorised(ctx, client, job, item, job.Generation, now); err != nil && !errors.Is(err, download.ErrReadOnly) {
+	if err := s.removeAuthorised(ctx, client, job, item, job.Generation, now); err != nil && !keptByClient(err) {
 		return err
 	}
 	return nil
@@ -221,7 +273,7 @@ func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, now t
 // that removes nothing (read-only) keeps the item: the request is dropped,
 // and the job leaves the queue.
 func (s *Service) removeUserAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
-	if err := s.removeAuthorised(ctx, client, job, item, gen, now); err != nil && !errors.Is(err, download.ErrReadOnly) {
+	if err := s.removeAuthorised(ctx, client, job, item, gen, now); err != nil && !keptByClient(err) {
 		return err
 	}
 	return nil

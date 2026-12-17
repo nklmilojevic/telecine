@@ -50,3 +50,43 @@ func TestABlackholeWatchingALibraryRootRemovesNothing(t *testing.T) {
 		t.Errorf("a qBittorrent client: %v", err)
 	}
 }
+
+// A watch folder spelled relative to the working directory, or with
+// another case on a case-insensitive volume, is still the library.
+func TestABlackholeWatchingTheLibraryUnderAnotherSpellingRemovesNothing(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	library := filepath.Join(dir, "Movies")
+	if err := os.MkdirAll(filepath.Join(library, "Arrival (2016)"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := func(w string) domain.DownloadClientConfig {
+		return domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+			Settings: domain.BlackholeSettings{Folder: w, WatchFolder: w, Protocol: domain.ProtocolTorrent}}
+	}
+	t.Chdir(dir)
+	for _, w := range []string{"Movies", "Movies/Arrival (2016)", "."} {
+		if err := CheckRemovalOutsideRoots(cfg(w), []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+			t.Errorf("relative watch folder %q: %v, want it refused", w, err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "watch"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRemovalOutsideRoots(cfg("watch"), []string{library}); err != nil {
+		t.Errorf("a relative watch folder beside the library: %v", err)
+	}
+	lower := filepath.Join(dir, "movies")
+	a, errA := os.Stat(lower)
+	b, errB := os.Stat(library)
+	if errA != nil || errB != nil || !os.SameFile(a, b) {
+		t.Skip("the volume is case-sensitive")
+	}
+	for _, w := range []string{lower, filepath.Join(lower, "Arrival (2016)")} {
+		if err := CheckRemovalOutsideRoots(cfg(w), []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+			t.Errorf("watch folder %q spelled in another case: %v, want it refused", w, err)
+		}
+	}
+}
