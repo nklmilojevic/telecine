@@ -38,7 +38,7 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, err error) {
 		name := e.Name()
 		// Stems compare as the scanner compares them, lowercased.
 		if name != self && subtitle.IsVideoFile(name, ext) && isFile(filepath.Join(dir, name)) &&
-			strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name))) == strings.ToLower(stem) {
+			strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name))) == strings.ToLower(stem) { //nolint:staticcheck // EqualFold also equates s and ſ, which the scanner does not
 			return nil, nil, nil
 		}
 	}
