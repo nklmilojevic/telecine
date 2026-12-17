@@ -10,8 +10,9 @@ import (
 )
 
 // While a client's reused ID shows both its old and its new item, each
-// job has its own queue entry. Removing the old job's entry never touches
-// the new item; removing the new job's entry removes it.
+// job has its own queue entry, which stays its own. Removing the old job's
+// entry, once or again after its job ended, never touches the new item;
+// removing the new job's entry removes it.
 func TestQueueRemovalOfAReusedIDReachesOnlyTheRowsJob(t *testing.T) {
 	w := newGoldenWorld(t, goldenMovie)
 	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
@@ -42,16 +43,18 @@ func TestQueueRemovalOfAReusedIDReachesOnlyTheRowsJob(t *testing.T) {
 	if removed := w.client.snapshotRemovals(); len(removed) != 0 {
 		t.Fatalf("removed %v for the old job, whose item the client no longer has", removed)
 	}
-	// The new job is the only one left under the ID: its entry is now the
-	// download's own.
-	queue := w.svc.TrackedDownloads()
-	if len(queue) != 1 || queue[0].QueueID != oldID {
-		t.Fatalf("queue = %+v, want only the new job, under the download's queue ID", queue)
+	// A repeated request for the old row, whose job has ended, reaches
+	// nothing: the old row's ID never passes to the new job.
+	if err := w.svc.RemoveTrackedDownload(w.ctx, oldID, true, false, true); !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
+		t.Fatalf("remove by the old row's entry again = %v, want not found", err)
 	}
-	if err := w.svc.RemoveTrackedDownload(w.ctx, newID, true, false, true); !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
-		t.Fatalf("remove by the new job's former entry = %v, want not found", err)
+	if removed := w.client.snapshotRemovals(); len(removed) != 0 {
+		t.Fatalf("removed %v for the old row's ended job", removed)
 	}
-	if err := w.svc.RemoveTrackedDownload(w.ctx, queue[0].QueueID, true, false, true); err != nil {
+	if queue := w.svc.TrackedDownloads(); len(queue) != 1 || queue[0].QueueID != newID {
+		t.Fatalf("queue = %+v, want only the new job, under the ID it was shown with", queue)
+	}
+	if err := w.svc.RemoveTrackedDownload(w.ctx, newID, true, false, true); err != nil {
 		t.Fatalf("remove the new job's entry = %v", err)
 	}
 	if removed := w.client.snapshotRemovals(); len(removed) != 1 {

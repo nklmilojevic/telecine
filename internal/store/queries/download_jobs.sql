@@ -30,6 +30,17 @@ SELECT * FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
 ORDER BY added_at, id;
 
+-- name: ListLaterLiveDownloadJobIDs :many
+-- The live jobs of a download ID that an earlier job of a known generation
+-- had before them: the client reused the ID.
+SELECT j.id FROM download_jobs j
+WHERE j.state NOT IN ('removed', 'ignored', 'gone')
+    AND EXISTS (
+        SELECT 1 FROM download_jobs e
+        WHERE e.client_id = j.client_id AND e.download_id = j.download_id
+            AND e.generation <> '' AND e.id < j.id
+    );
+
 -- name: TransitionDownloadJob :execrows
 -- The only statement that changes a job's state. It writes what
 -- domain.DownloadJobFacts.Next decided, if the job is still as it was read.

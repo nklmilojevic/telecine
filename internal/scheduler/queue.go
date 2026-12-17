@@ -94,7 +94,11 @@ func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) ([]q
 	for _, c := range clients {
 		known[c.ID] = true
 	}
-	ids := queueIDs(all)
+	later, err := s.store.ReadQueries().ListLaterLiveDownloadJobIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list reused download IDs: %w", err)
+	}
+	ids := queueIDs(all, later)
 	out := make([]queueJob, 0, len(all))
 	for _, job := range all {
 		if job.MediaType == string(mediaType) && known[job.ClientID] {
@@ -122,13 +126,17 @@ func clientDownloadID(job sqlc.DownloadJob) string {
 	return job.DownloadID
 }
 
-// queueIDs gives each live job the ID of its queue entry. A download's
-// client and ID name it (QueueItemID). While a client's item has a job
-// beside an earlier one under the same ID (the client reused the ID and the
-// earlier job has not yet been missed for long enough to end), the earlier
-// job keeps that ID and each later one has its own, so an action taken on a
-// queue row reaches that row's job.
-func queueIDs(live []sqlc.DownloadJob) map[int64]int64 {
+// queueIDs gives each live job the ID of its queue entry, one that stays
+// its own for as long as the job is live. A download's client and ID name
+// it (QueueItemID) unless the client reused the ID: a job with an earlier
+// job of its ID before it (later, from the store, or another live job) has
+// its own, so an action taken on a queue row reaches that row's job, and
+// never a later one's once the row's job has ended.
+func queueIDs(live []sqlc.DownloadJob, later []int64) map[int64]int64 {
+	reused := make(map[int64]bool, len(later))
+	for _, id := range later {
+		reused[id] = true
+	}
 	first := make(map[string]int64, len(live))
 	for _, job := range live {
 		key := trackedKey(job.ClientID, job.DownloadID)
@@ -138,7 +146,7 @@ func queueIDs(live []sqlc.DownloadJob) map[int64]int64 {
 	}
 	out := make(map[int64]int64, len(live))
 	for _, job := range live {
-		if first[trackedKey(job.ClientID, job.DownloadID)] == job.ID {
+		if !reused[job.ID] && first[trackedKey(job.ClientID, job.DownloadID)] == job.ID {
 			out[job.ID] = QueueItemID(job.ClientID, job.DownloadID)
 		} else {
 			out[job.ID] = QueueItemID(job.ClientID, fmt.Sprintf("%s#%d", job.DownloadID, job.ID))

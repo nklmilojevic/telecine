@@ -410,6 +410,41 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 	return i, err
 }
 
+const listLaterLiveDownloadJobIDs = `-- name: ListLaterLiveDownloadJobIDs :many
+SELECT j.id FROM download_jobs j
+WHERE j.state NOT IN ('removed', 'ignored', 'gone')
+    AND EXISTS (
+        SELECT 1 FROM download_jobs e
+        WHERE e.client_id = j.client_id AND e.download_id = j.download_id
+            AND e.generation <> '' AND e.id < j.id
+    )
+`
+
+// The live jobs of a download ID that an earlier job of a known generation
+// had before them: the client reused the ID.
+func (q *Queries) ListLaterLiveDownloadJobIDs(ctx context.Context) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, listLaterLiveDownloadJobIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLiveDownloadJobs = `-- name: ListLiveDownloadJobs :many
 SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
