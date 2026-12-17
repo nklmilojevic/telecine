@@ -41,7 +41,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		return 0, fmt.Errorf("movie %d not found", movieID)
 	}
 
-	roots, err := s.loadMovieRootFolders(ctx)
+	_, roots, seriesRoots, err := s.loadRootFolderLists(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -72,7 +72,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		}
 		movieDir = filepath.Join(baseRoot, builder.BuildFolderName(movie))
 	}
-	resolvedMovieDir, matchedRoot, err := importer.EnsureContainedInAny(roots, movieDir)
+	resolvedMovieDir, matchedRoot, err := importer.EnsureContainedInMovieRoots(roots, seriesRoots, movieDir)
 	if err != nil {
 		return 0, err
 	}
