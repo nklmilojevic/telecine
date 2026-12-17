@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"syscall"
 	"path/filepath"
 )
 
@@ -183,6 +184,15 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 		_ = out.Close()
 		return Identity{}, fmt.Errorf("stat temp file %q: %w", tmp, err)
 	}
+	if meta == copyNoBroader && created.Mode().Perm()&0o070 != 0 && !sameGroup(srcInfo, created) {
+		// A setgid directory gave the copy another group than the source's:
+		// the source's group bits say nothing about what that group may read.
+		if err := out.Chmod(created.Mode().Perm() &^ 0o070); err != nil {
+			_ = out.Close()
+			_ = fsys.Remove(tmp)
+			return Identity{}, fmt.Errorf("set mode of %q: %w", tmp, err)
+		}
+	}
 	closed, published := false, false
 	defer func() {
 		if !closed {
@@ -286,4 +296,14 @@ func copyAtomic(ctx context.Context, fsys pathFS, src, dst, tmp string, want Ide
 		return Identity{}, fmt.Errorf("published copy %q: %w", dst, err)
 	}
 	return id, nil
+}
+
+// sameGroup reports whether both files are known to have one group.
+func sameGroup(a, b fs.FileInfo) bool {
+	sa, ok := a.Sys().(*syscall.Stat_t)
+	if !ok || sa == nil {
+		return false
+	}
+	sb, ok := b.Sys().(*syscall.Stat_t)
+	return ok && sb != nil && sa.Gid == sb.Gid
 }
