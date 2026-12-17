@@ -270,6 +270,16 @@ type goldenClient struct {
 	removals []goldenRemoval
 	// listed, when set, runs each time the poll lists the client's items.
 	listed func()
+	// addedID, when set, is the ID the client names every grab by.
+	addedID string
+}
+
+func (c *goldenClient) Add(ctx context.Context, req download.AddRequest) (string, error) {
+	id, err := c.mockDownloadClient.Add(ctx, req)
+	if err == nil && c.addedID != "" {
+		id = c.addedID
+	}
+	return id, err
 }
 
 type goldenRemoval struct {

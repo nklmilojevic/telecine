@@ -689,7 +689,7 @@ func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.Dow
 		return err
 	}
 	for _, item := range items {
-		if !sameListedID(g.cfg.Kind, item.DownloadID, job.DownloadID) {
+		if !sameClientID(g.cfg.Kind, item.DownloadID, *job) {
 			continue
 		}
 		if item.Status == download.ItemStatusFailed {

@@ -206,3 +206,35 @@ func TestAGrabOfADownloadStillFailedIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// SABnzbd's IDs are case-sensitive, and a job keeps the spelling the client
+// named the grab by: the check of a failure the last listing saw finds a
+// mixed-case SABnzbd item the user has since resumed, and records the grab.
+func TestAGrabOfAResumedSABnzbdDownloadWithAMixedCaseIDIsNotRefused(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			w.exec(`UPDATE download_clients SET kind = ? WHERE id = ?`, string(domain.DownloadClientKindSABnzbd), w.clientID)
+			const id = "SABnzbd_nzo_AbCdEf"
+			w.client.addedID = id
+			title := m.title("1080p.BluRay.x264", 1)
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			listed := func(status download.ItemStatus) download.DownloadItem {
+				it := w.item(title, status, w.at(0))
+				it.DownloadID, it.Protocol = id, domain.ProtocolUsenet
+				return it
+			}
+			w.list(listed(download.ItemStatusFailed))
+			w.svc.RefreshActiveDownloadsIfStale(w.ctx, 0)
+			w.list(listed(download.ItemStatusDownloading))
+			if err := m.grab(w, title); err != nil {
+				t.Fatalf("grab of the resumed download: %v", err)
+			}
+			if jobs := w.rows(`SELECT state FROM download_jobs`); len(jobs) != 1 || fmt.Sprint(jobs[0]["state"]) == string(domain.DownloadJobFailed) {
+				t.Fatalf("jobs %v; want the one download's job, not failed", jobs)
+			}
+		})
+	}
+}
