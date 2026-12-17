@@ -143,7 +143,10 @@ func TestAQueueRemovalWaitsForThePollInProgress(t *testing.T) {
 	t.Cleanup(func() {
 		blocking.unblock()
 		if !pollDone {
-			<-polled
+			// The test has already failed; the poll's own error adds nothing.
+			if err := <-polled; err != nil {
+				t.Logf("poll after the failure: %v", err)
+			}
 		}
 	})
 	select {
