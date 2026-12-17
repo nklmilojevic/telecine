@@ -17,8 +17,10 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 
+	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/store"
 )
 
@@ -328,20 +330,68 @@ func offlineEnv(env []string) []string {
 // disableStoredSubtitleProviders turns off, in a database a previous run
 // left in dataDir, every subtitle provider, keeping priority and settings
 // as DisableNetworkSubtitleProviders does. A fresh data directory has no
-// database and nothing to do.
+// database and nothing to do. The database is the one telecine serve
+// --data-dir opens; a retained config naming another one is refused. It
+// holds the serving lock while it works, so a database another server is
+// serving is never migrated or changed.
 func disableStoredSubtitleProviders(ctx context.Context, dataDir string) error {
-	path := filepath.Join(dataDir, "telecine.db")
+	path, err := sandboxDatabase(dataDir)
+	if err != nil {
+		return err
+	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("inspect telecine database: %w", err)
 	}
+	lock, err := lockServing(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
 	st, err := store.Open(ctx, path)
 	if err != nil {
 		return fmt.Errorf("open telecine database to disable subtitle providers: %w", err)
 	}
 	_, err = st.WriterDB().ExecContext(ctx, `UPDATE subtitle_providers SET enabled = 0 WHERE enabled <> 0`)
 	return errors.Join(err, st.Close())
+}
+
+// sandboxDatabase is the database telecine serve --data-dir dataDir opens:
+// dataDir/telecine.db, unless the retained config.yaml names another, which
+// the sandbox refuses rather than prepare the wrong file.
+func sandboxDatabase(dataDir string) (string, error) {
+	want := filepath.Join(dataDir, "telecine.db")
+	cfg, err := config.ReadWithEnv(filepath.Join(dataDir, "config.yaml"), func(string) (string, bool) { return "", false }, config.InitOverrides{})
+	if err != nil {
+		return "", fmt.Errorf("read the sandbox config: %w", err)
+	}
+	if cfg.DBPath != "" && cfg.DBPath != filepath.Join(cfg.DataDir, "telecine.db") && filepath.Clean(cfg.DBPath) != filepath.Clean(want) {
+		return "", fmt.Errorf("the sandbox config names database %q; the sandbox only runs on %q", cfg.DBPath, want)
+	}
+	return want, nil
+}
+
+// lockServing takes the lock telecine serve holds on the database at path,
+// failing if a server holds it now.
+func lockServing(path string) (*os.File, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := os.OpenFile(resolved+".serve.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("another telecine is serving %q: %w", path, err)
+	}
+	return lock, nil
 }
 
 func filterTelecineEnv(env []string) []string {
