@@ -193,7 +193,8 @@ func rescanOutcome(failures []error, kept []string) error {
 }
 
 // rescanResult is a rescan command's result: its count, and what it kept,
-// for a rescan that succeeded; how far it got, for one that failed.
+// for a rescan that succeeded; how many it rescanned and why not all, for
+// one that skipped some or stopped.
 func rescanResult(count int, noun string, err error) (string, error) {
 	msg := fmt.Sprintf("Rescanned %d %s", count, noun)
 	var kept *RescanKept
@@ -201,7 +202,7 @@ func rescanResult(count int, noun string, err error) (string, error) {
 		return msg + "; " + kept.Error(), nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("rescanned %d %s before stopping: %w", count, noun, err)
+		return "", fmt.Errorf("rescanned %d %s; not all were rescanned: %w", count, noun, err)
 	}
 	return msg, nil
 }
