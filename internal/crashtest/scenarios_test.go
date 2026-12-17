@@ -1327,8 +1327,24 @@ func scenarios() []Scenario {
 			Verify: deletedFile(arrival1080, false),
 		},
 		{
+			// The bin already exists on the library's filesystem.
+			Name: "movie/delete-file-to-recycle-bin", RequiredSteps: []string{" -> recycle/Arrival (2016)/"},
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addArrival(ctx, w); err != nil {
+					return err
+				}
+				if info, err := os.Stat(w.RecycleBin); err != nil || !info.IsDir() {
+					return fmt.Errorf("the recycle bin %q should already exist: %v", w.RecycleBin, err)
+				}
+				return storeRecycleBin(ctx, w)
+			},
+			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
+			Verify:  deletedFile(arrival1080, true),
+			Keepers: arrival1080.keepers(),
+		},
+		{
 			// The bin does not exist yet: the delete creates it.
-			Name: "movie/delete-file-to-recycle-bin", RequiredSteps: []string{"mkdir recycle$", " -> recycle/Arrival (2016)/"},
+			Name: "movie/delete-file-to-first-use-recycle-bin", RequiredSteps: []string{"mkdir recycle$", " -> recycle/Arrival (2016)/"},
 			Seed:      seedFirstUseRecycleBin,
 			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrivalFile,
 			Verify:  deletedFile(arrival1080, true),
