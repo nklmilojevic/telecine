@@ -527,7 +527,33 @@ func TestTheTVSnapshotIsTheSonarrQueue(t *testing.T) {
 			t.Errorf("%s = %v, want %v", field, rec[field], want)
 		}
 	}
-	if rec["episodeId"] == nil {
-		t.Errorf("episodeId missing from %v", rec)
+	// severance1080 is S01E01's download; S01E02 stays unlinked.
+	var episodeID int64
+	if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT id FROM episodes WHERE series_id = ? AND season_number = 1 AND episode_number = 1`, series.ID).Scan(&episodeID); err != nil {
+		t.Fatal(err)
+	}
+	if rec["episodeId"] != float64(episodeID) {
+		t.Errorf("episodeId = %v, want S01E01's %d", rec["episodeId"], episodeID)
+	}
+	// Once S01E01 has a file, the record says so: the field is read from
+	// the episode, not left at its zero value.
+	res, err := w.Store.WriterDB().ExecContext(ctx, `INSERT INTO episode_files (series_id, season_number, relative_path, path, size, date_added, quality_json)
+		VALUES (?, 1, 'S01E01.mkv', ?, 1, 't', '{}')`, series.ID, filepath.Join(w.TV, "Severance", "S01E01.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE episodes SET episode_file_id = ? WHERE id = ?`, fileID, episodeID); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = w.LiveQueueSnapshot(ctx, w.Store, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.TV) != 1 || snap.TV[0]["episodeHasFile"] != true || snap.TV[0]["episodeId"] != float64(episodeID) {
+		t.Errorf("TV queue once S01E01 has a file: %v, want its record with episodeHasFile true", snap.TV)
 	}
 }
