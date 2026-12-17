@@ -150,16 +150,62 @@ func (r legacyRoots) of(dir string) string {
 }
 
 // holdsRoot returns why the tree at path may not be removed or moved: it
-// is, or holds, a configured root folder.
+// is, or holds, a configured root folder, or a path, symlink hops
+// included, that a root resolves through.
 func (r legacyRoots) holdsRoot(path string) string {
 	for _, root := range r.all {
-		for _, p := range uniquePaths(filepath.Clean(path), physicalPath(path)) {
-			if root = filepath.Clean(root); root == p || isWithinDir(p, root) {
-				return fmt.Sprintf("%q is or holds the root folder %q", path, root)
+		for _, t := range append([]string{filepath.Clean(root)}, resolutionPaths(root)...) {
+			for _, p := range uniquePaths(filepath.Clean(path), physicalPath(path)) {
+				if t == p || isWithinDir(p, t) {
+					return fmt.Sprintf("%q is or holds %q, which the root folder %q depends on", path, t, root)
+				}
 			}
 		}
 	}
 	return ""
+}
+
+// resolutionPaths lists every path visited while resolving path one
+// component at a time: each prefix, each symlink, and each path a
+// symlink's target leads through. A missing component ends resolution.
+func resolutionPaths(path string) []string {
+	var out []string
+	rest := splitPath(filepath.Clean(path))
+	cur := string(filepath.Separator)
+	for hops := 0; len(rest) > 0 && hops <= 255; {
+		next := filepath.Join(cur, rest[0])
+		rest = rest[1:]
+		out = append(out, next)
+		info, err := os.Lstat(next)
+		if err != nil {
+			break
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			break
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(cur, target)
+		}
+		hops++
+		rest = append(splitPath(filepath.Clean(target)), rest...)
+		cur = string(filepath.Separator)
+	}
+	return out
+}
+
+func splitPath(path string) []string {
+	var parts []string
+	for _, p := range strings.Split(path, string(filepath.Separator)) {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return parts
 }
 
 func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, key string, rec legacyMovieMove, roots legacyRoots) (fsjournal.Report, error) {

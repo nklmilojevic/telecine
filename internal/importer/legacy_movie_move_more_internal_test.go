@@ -74,6 +74,38 @@ func TestStartupDoesNotRemoveARootFolderInsideAStagedTree(t *testing.T) {
 		t.Fatal("startup did not report the staged tree it kept")
 	}
 	assertFile(t, filepath.Join(nested, "trailer.mkv"), "trailer")
+	// The whole staged tree stays, not only the root inside it.
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
+}
+
+// A root reached through a symlink hop inside a staged tree depends on
+// that tree, though neither its configured path nor its target is in it.
+func TestStartupDoesNotRemoveAStagedTreeARootResolvesThrough(t *testing.T) {
+	e := newLegacyEnv(t)
+	staging, _ := e.committedCrossDeviceMove()
+	library := filepath.Join(e.dir, "other", "library")
+	if err := os.MkdirAll(library, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hop := filepath.Join(staging, "extras", "hop")
+	if err := os.Symlink(library, hop); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(e.dir, "root-link")
+	if err := os.Symlink(hop, rootLink); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.startupWith(Config{RootFolders: []string{e.movies, e.tv, rootLink}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Problems) == 0 {
+		t.Fatal("startup did not report the staged tree it kept")
+	}
+	if resolved, err := filepath.EvalSymlinks(rootLink); err != nil || resolved != library {
+		t.Fatalf("root %q resolves to %q, %v; want %q still", rootLink, resolved, err, library)
+	}
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
 }
 
 func TestStartupLeavesAMoveWhoseCatalogNamesAThirdPath(t *testing.T) {
