@@ -57,6 +57,29 @@ func TestMkdirAllSyncedAcceptsAnExistingBinBelowASearchOnlyParent(t *testing.T) 
 	}
 }
 
+// The exception for a parent the service may only search is for a bin
+// that is a directory: a file named as the bin there is refused.
+func TestMkdirAllSyncedRefusesAFileNamedAsTheBinBelowASearchOnlyParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	parent := filepath.Join(t.TempDir(), "private")
+	bin := filepath.Join(parent, "recycle")
+	if err := os.MkdirAll(parent, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o750) })
+	if err := importer.MkdirAllSynced(fsjournal.OS{}, bin); err == nil {
+		t.Fatal("accepted a regular file as the recycle bin")
+	}
+}
+
 // A relative recycle bin keeps working: an upgrade recycles into it,
 // resolved against the working directory.
 func TestARelativeRecycleBinStillTakesReplacedFiles(t *testing.T) {

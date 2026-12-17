@@ -1158,6 +1158,10 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		// a root may. Make the entry naming its target durable.
 		if dir, err := filepath.EvalSymlinks(dir); err != nil {
 			return err
+		} else if info, err := os.Stat(dir); err != nil {
+			return err
+		} else if !info.IsDir() {
+			return fmt.Errorf("%q is not a directory", dir)
 		} else if dir == "/" {
 			return nil
 		} else {
