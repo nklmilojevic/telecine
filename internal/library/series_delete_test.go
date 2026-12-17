@@ -236,3 +236,61 @@ func TestAddMovieRefusesADeleteOfItsFolderThatCommitsBeforeTheInsert(t *testing.
 	}
 	assertContent(t, video, "video")
 }
+
+// A series delete stopped by an earlier refused operation says so: the
+// error names that operation's refusal of the folder that is not empty.
+func TestDeleteSeriesNamesTheEarlierOperationsRefusal(t *testing.T) {
+	e := newTVEnv(t)
+	ctx := context.Background()
+	busy := filepath.Join(e.series.Path, "Season 2")
+	if err := os.MkdirAll(busy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Series(e.series.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.RemoveDir(busy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, func(*sqlc.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	lock.Unlock()
+	e.write("Season 2/Severance.S02E01.mkv", "late")
+
+	err = e.svc.Delete(e.ctx, e.series.ID, true)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("directory %q is not empty", busy)) {
+		t.Fatalf("Delete = %v, want the earlier operation's refusal of %q", err, busy)
+	}
+}
+
+// The video an installed kept subtitle is bound to keeps its catalog row
+// through each refused delete, not only its bytes.
+func TestDeleteEpisodeFileKeepsTheRowAnInstalledKeptSubtitleIsBoundTo(t *testing.T) {
+	e := newTVEnv(t)
+	if _, err := e.st.WriteQueries().UpsertSetting(e.ctx, sqlc.UpsertSettingParams{
+		Key:       fmt.Sprintf("importer:pending_cleanup:series:%d", e.series.ID),
+		ValueJson: fmt.Sprintf(`[{"id":"promotion","kind":"replaced","isSidecar":true,"boundVideo":{"seriesId":%d,"fileId":%d}}]`, e.series.ID, e.fileID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, fromDisk := range []bool{false, true} {
+		if err := e.svc.DeleteEpisodeFile(e.ctx, e.fileID, fromDisk); !errors.Is(err, library.ErrEpisodeFileBusy) {
+			t.Fatalf("delete (from disk %v) = %v, want the file kept for its subtitle cleanup", fromDisk, err)
+		}
+		row, err := e.st.ReadQueries().GetEpisodeFile(e.ctx, e.fileID)
+		if err != nil || row.Path != e.episode {
+			t.Fatalf("episode file row after the refused delete (from disk %v) = %+v, %v; want it naming %q", fromDisk, row, err, e.episode)
+		}
+	}
+}
