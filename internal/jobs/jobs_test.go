@@ -439,3 +439,20 @@ func TestCountKeptUnknownGenerationLeavesOutDisabledClients(t *testing.T) {
 		t.Fatalf("kept = %d, %v; want 0 for a disabled client", n, err)
 	}
 }
+
+// A job's facts say whether an import of it committed, which its recorded
+// import time shows whatever state it moved on to.
+func TestFactsSayWhetherAJobImported(t *testing.T) {
+	for _, tc := range []struct {
+		importedAt sql.NullString
+		want       bool
+	}{
+		{sql.NullString{String: "2026-12-17T00:00:00Z", Valid: true}, true},
+		{sql.NullString{}, false},
+	} {
+		job := sqlc.DownloadJob{State: string(domain.DownloadJobRemovalAuthorised), Removal: string(domain.DownloadJobRemovalUser), ImportedAt: tc.importedAt}
+		if got := Facts(job).Imported; got != tc.want {
+			t.Errorf("Facts(imported_at %+v).Imported = %v; want %v", tc.importedAt, got, tc.want)
+		}
+	}
+}

@@ -272,16 +272,33 @@ func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.
 
 // movieFileFolder is the folder naming puts a file of movie in, rendered
 // as the importer renders it, and whether it is known before the release
-// is: two files that differ in everything a release decides must land in
-// the same folder.
+// is: two files that differ in everything a release decides (scene name,
+// group, edition, quality and its revision, languages, media info and
+// custom formats) must land in the same folder.
 func movieFileFolder(movie domain.Movie, naming organizer.NamingConfig) (string, bool) {
 	b := organizer.NewBuilder(naming)
-	files := []domain.MovieFile{
-		{SceneName: "a", ReleaseGroup: "a", Edition: "a", Quality: domain.QualityModel{Quality: domain.QualitySDTV}},
-		{SceneName: "b", ReleaseGroup: "b", Edition: "b", Quality: domain.QualityModel{Quality: domain.QualityWEBDL1080p}, Languages: []domain.Language{{ID: 2, Name: "French"}}},
+	type probe struct {
+		file domain.MovieFile
+		cfs  []domain.CustomFormat
 	}
-	dir := filepath.Dir(b.BuildFilePath(movie, files[0], ".mkv", nil))
-	if filepath.Dir(b.BuildFilePath(movie, files[1], ".mkv", nil)) != dir {
+	probes := []probe{{
+		file: domain.MovieFile{SceneName: "a", ReleaseGroup: "a", Edition: "a",
+			Quality: domain.QualityModel{Quality: domain.QualitySDTV, Revision: domain.Revision{Version: 1}},
+			MediaInfo: &domain.MediaInfo{ContainerFormat: "MPEG-4", VideoFormat: "AVC", VideoCodecID: "avc1", VideoBitDepth: 8,
+				Height: 480, Width: 720, Resolution: "720x480", ScanType: "Progressive", VideoFPS: 24, AudioCodec: "AAC", AudioChannels: 2,
+				AudioLanguages: []string{"eng"}, Subtitles: []string{"eng"}}},
+		cfs: []domain.CustomFormat{{Name: "a", IncludeCustomFormatWhenRenaming: true}},
+	}, {
+		file: domain.MovieFile{SceneName: "b", ReleaseGroup: "b", Edition: "b",
+			Quality:   domain.QualityModel{Quality: domain.QualityWEBDL1080p, Revision: domain.Revision{Version: 2, Real: 1, IsRepack: true}},
+			Languages: []domain.Language{{ID: 2, Name: "French"}},
+			MediaInfo: &domain.MediaInfo{ContainerFormat: "Matroska", VideoFormat: "HEVC", VideoCodecID: "hvc1", VideoBitDepth: 10, VideoMultiViewCount: 2,
+				Height: 2160, Width: 3840, Resolution: "3840x2160", ScanType: "Interlaced", VideoFPS: 50, AudioCodec: "TrueHD", AudioChannels: 8,
+				AudioAtmos: true, AudioLanguages: []string{"fra"}, Subtitles: []string{"fra"}}},
+		cfs: []domain.CustomFormat{{Name: "b", IncludeCustomFormatWhenRenaming: true}},
+	}}
+	dir := filepath.Dir(b.BuildFilePath(movie, probes[0].file, ".mkv", probes[0].cfs))
+	if filepath.Dir(b.BuildFilePath(movie, probes[1].file, ".mkv", probes[1].cfs)) != dir {
 		return "", false
 	}
 	return dir, true

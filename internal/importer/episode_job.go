@@ -659,14 +659,15 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	if err != nil {
 		return err
 	}
-	rootInfo, err := os.Stat(plan.SourceRoot)
-	if err != nil {
-		return fmt.Errorf("inspect download %q: %w", plan.SourceRoot, err)
-	}
 	// The library file must be a name the client's removal leaves: one
 	// inside the download, as a series folder that is the download folder
-	// holds it, goes with the download.
+	// holds it, goes with the download. Only a download path still there
+	// is checked, so a download a move took entirely needs no root.
 	survives := func(path, dest string) error {
+		rootInfo, err := os.Stat(plan.SourceRoot)
+		if err != nil {
+			return fmt.Errorf("inspect download %q: %w", plan.SourceRoot, err)
+		}
 		if outside, err := outsideDownload(plan.SourceRoot, rootInfo, dest); err != nil {
 			return fmt.Errorf("verify download video %q: %w", path, err)
 		} else if !outside {

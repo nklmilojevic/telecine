@@ -90,10 +90,12 @@ func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []
 			r, err = imp.convertLegacyMovieMove(ctx, j, lock, row.Key, rec, legacyRoots{configured: rootFolders, all: roots})
 		}
 		lock.Unlock()
+		// A restore that failed may still report a folder its rollback
+		// kept, whose op the journal has closed: nothing else names it.
+		report.Problems = append(report.Problems, r.Problems...)
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", row.Key, err)
 		}
-		report.Problems = append(report.Problems, r.Problems...)
 	}
 	return report, nil
 }
@@ -411,7 +413,7 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 			// Nor does one on another file system than the source was
 			// staged on, as a mountpoint whose volume is not mounted.
 			if rec.HasSourceIdentity && !onDevice(parent, rec.SourceDev) {
-				return retain(staging, fmt.Sprintf("the folder %q that held the staged source is not on the file system the move staged it on", parent))
+				return retain(staging, fmt.Sprintf("the folder %q that held the staged source is not on the file system the move staged it on: its volume may not be mounted, or the staged folder was a file system of its own, such as a btrfs subvolume, so it is not known to be gone", parent))
 			}
 			if err := syncDir(parent); err != nil {
 				return retain(staging, fmt.Sprintf("cannot make the removal of %q durable: %v", staging, err))

@@ -901,3 +901,77 @@ func TestAFailedWriteWhoseBeginMetAnEarlierRefusalRemovesItsTempFile(t *testing.
 		}
 	}
 }
+
+// A subtitle scan that settles a replacement whose rollback kept the old
+// subtitle reports that kept file, once, as a download would: the journal
+// closes the kept op, so the user would otherwise never hear of it. The
+// next scan reads the folder as it is.
+func TestAScanReportsAKeptSubtitleItSettlesOnce(t *testing.T) {
+	var publishFails, restoreFails atomic.Bool
+	publishFails.Store(true)
+	restoreFails.Store(true)
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, to string) error {
+		if op != "rename" && op != "link" {
+			return nil
+		}
+		if strings.HasSuffix(from, fsjournal.TempFileSuffix) && publishFails.Load() {
+			return errors.New("injected publish failure")
+		}
+		if strings.Contains(from, fsjournal.HoldDirPrefix) && restoreFails.Swap(false) {
+			return errors.New("injected restore failure")
+		}
+		return nil
+	})))
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	e.write(sub, "old subtitle")
+	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil {
+		t.Fatal("the replacement succeeded")
+	}
+	e.write(sub, "user subtitle")
+	publishFails.Store(false)
+
+	if _, err := e.svc.GetMovieSubtitles(e.ctx, e.movieID); err == nil || !strings.Contains(err.Error(), "kept at") {
+		t.Fatalf("scan settling the kept subtitle = %v; want it reported naming the kept file", err)
+	}
+	if _, err := e.svc.GetMovieSubtitles(e.ctx, e.movieID); err != nil {
+		t.Fatalf("scan after the kept file was reported: %v", err)
+	}
+	if b, err := os.ReadFile(sub); err != nil || string(b) != "user subtitle" {
+		t.Fatalf("subtitle = %q, %v; want the file that took its path", b, err)
+	}
+}
+
+// A subtitle delete that settles an earlier replacement whose rollback
+// kept the old subtitle reports that kept file rather than only logging
+// it, and deletes nothing.
+func TestADeleteReportsAKeptSubtitleItSettles(t *testing.T) {
+	var publishFails, restoreFails atomic.Bool
+	publishFails.Store(true)
+	restoreFails.Store(true)
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, to string) error {
+		if op != "rename" && op != "link" {
+			return nil
+		}
+		if strings.HasSuffix(from, fsjournal.TempFileSuffix) && publishFails.Load() {
+			return errors.New("injected publish failure")
+		}
+		if strings.Contains(from, fsjournal.HoldDirPrefix) && restoreFails.Swap(false) {
+			return errors.New("injected restore failure")
+		}
+		return nil
+	})))
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	e.write(sub, "old subtitle")
+	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil {
+		t.Fatal("the replacement succeeded")
+	}
+	e.write(sub, "user subtitle")
+	publishFails.Store(false)
+
+	if err := e.svc.DeleteMovieSubtitle(e.ctx, e.movieID, sub); err == nil || !strings.Contains(err.Error(), "kept at") {
+		t.Fatalf("delete settling the kept subtitle = %v; want it reported naming the kept file", err)
+	}
+	if b, err := os.ReadFile(sub); err != nil || string(b) != "user subtitle" {
+		t.Fatalf("subtitle = %q, %v; want it left until the user deletes it again", b, err)
+	}
+}

@@ -125,3 +125,38 @@ func TestHasQualityProfileInFileReadsAnOfflineWALWithoutCreatingSidecars(t *test
 		t.Fatal("the check changed the WAL")
 	}
 }
+
+// A database reached through a symlink keeps its WAL next to the file the
+// link names, where SQLite looks for it: profiles still in that WAL are
+// read, and no -shm is created beside either name.
+func TestHasQualityProfileInFileReadsTheWALOfASymlinkedDatabase(t *testing.T) {
+	s, livePath := openTestStore(t)
+	if _, err := s.WriteQueries().CreateQualityProfileWithMediaType(context.Background(), sqlc.CreateQualityProfileWithMediaTypeParams{
+		Name: "HD", MediaType: string(domain.MediaTypeSeries), Cutoff: 1, ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "real.db")
+	for _, suffix := range []string{"", "-wal"} {
+		b, err := os.ReadFile(livePath + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dbPath+suffix, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(t.TempDir(), "telecine.db")
+	if err := os.Symlink(dbPath, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if movie, series := hasProfiles(t, link); movie || !series {
+		t.Fatalf("a series profile in the WAL behind a symlink: movie=%v series=%v; want series only", movie, series)
+	}
+	for _, shm := range []string{dbPath + "-shm", link + "-shm"} {
+		if _, err := os.Stat(shm); !os.IsNotExist(err) {
+			t.Fatalf("%s after the check: %v; want it not created", shm, err)
+		}
+	}
+}

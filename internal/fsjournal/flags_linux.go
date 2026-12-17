@@ -22,7 +22,12 @@ func pinnedByFlags(path string) (bool, error) {
 		return false, err
 	}
 	const pinned = unix.STATX_ATTR_IMMUTABLE | unix.STATX_ATTR_APPEND
-	return stx.Attributes&stx.Attributes_mask&pinned != 0, nil
+	if stx.Attributes_mask&pinned != pinned {
+		// A filesystem may keep the flags without reporting them through
+		// statx, as JFS does; the mask says only what statx knows.
+		return pinnedByInodeFlags(path)
+	}
+	return stx.Attributes&pinned != 0, nil
 }
 
 // pinnedByInodeFlags is pinnedByFlags through FS_IOC_GETFLAGS. Like

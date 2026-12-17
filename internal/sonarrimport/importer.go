@@ -1540,6 +1540,9 @@ func applyEpisodeFiles(
 				report.Counts.EpisodeFiles.Unchanged++
 				continue
 			}
+			if err := migrationfiles.RefusePendingRemoval(ctx, q, fullPath); err != nil {
+				return nil, nil, err
+			}
 			if !dryRun {
 				upd, uerr := q.UpdateEpisodeFile(ctx, sqlc.UpdateEpisodeFileParams{
 					ID:               matched.ID,
@@ -1564,6 +1567,9 @@ func applyEpisodeFiles(
 			continue
 		}
 
+		if err := migrationfiles.RefusePendingRemoval(ctx, q, fullPath); err != nil {
+			return nil, nil, err
+		}
 		var assignedID int64
 		_, idUsed := usedIDs[ef.ID]
 		useExplicitID := efEmpty && ef.ID > 0 && !idUsed
@@ -2539,3 +2545,7 @@ func boolToInt64(b bool) int64 {
 	}
 	return 0
 }
+
+// ErrRemovalPending is migrationfiles.ErrRemovalPending: a migrated episode
+// file a pending journal op still removes or can undo.
+var ErrRemovalPending = migrationfiles.ErrRemovalPending

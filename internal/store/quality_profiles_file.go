@@ -27,6 +27,11 @@ func HasQualityProfileInFile(ctx context.Context, dbPath string, mediaType domai
 	} else if err != nil {
 		return false, err
 	}
+	// SQLite keeps the sidecars of a symlinked database beside the file
+	// the link names, so they are looked for there.
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		absPath = resolved
+	}
 	// SQLite opens a WAL database's -shm even read-only, so the file is
 	// read through a VFS that refuses to create its sidecars. An offline
 	// WAL database that cannot be read that way is read in place while
