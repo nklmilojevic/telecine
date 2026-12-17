@@ -998,4 +998,61 @@ func TestARefusedSourceIsNotClearedByAReplacedReceiptDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireViolations(t, l, removal(), "I3 client 7 download PACK")
+	// A receipt that recorded that link is what the import took: the
+	// refused source is the installed file, and the removal is proven.
+	l.insert(`UPDATE download_jobs SET plan_json = ? WHERE download_id = 'PACK'`, fmt.Sprintf(`{"sourceRoot":%q,"episodeIds":[%d],"videos":{%q:[%d]},"receipts":{%q:{"episodeFileId":%d,"episodeIds":[%d],"destination":%q,"identity":%s}}}`,
+		download, epID, src, epID, src, fileID, epID, dst, l.identity(dst)))
+	requireViolations(t, l, removal())
+}
+
+// A video the library already held proves nothing about removing the
+// download, as ProveEpisodeDownload reads the plan: a grabbed episode
+// covered only by one is not imported from it.
+func TestAnEpisodeCoveredOnlyByAPresentVideoIsNotProven(t *testing.T) {
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	p := l.write("Andor/Season 01/E01.mkv", "episode")
+	fileID := l.episodeFile(p, int64(len("episode")))
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fileID)
+	plan := fmt.Sprintf(`{"episodeIds":[%d],"videos":{"/dl/pack/e1.mkv":[%d]},"present":{"/dl/pack/e1.mkv":%d}}`, epID, epID, fileID)
+	l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireViolations(t, l, vs, "I3 client 7 download PACK")
+}
+
+// Every video the job placed must still stand, as ProveEpisodeDownload
+// verifies each latest placement: one the first attempt left unmatched,
+// which a retry matched and placed, is no exception once its library file
+// is replaced.
+func TestAFailedPlacementOfAnOnceUnmatchedVideoIsNotProven(t *testing.T) {
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	pa := l.write("Andor/Season 01/E01.mkv", "episode")
+	fa := l.episodeFile(pa, int64(len("episode")))
+	e1 := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fa)
+	pb := l.write("Andor/Season 01/E02.mkv", "episode two")
+	fb := l.episodeFile(pb, int64(len("episode two")))
+	e2 := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 2, 1, 2, '', '', ?)`, l.series, fb)
+	plan := fmt.Sprintf(`{"episodeIds":[%d],"videos":{"/dl/pack/a.mkv":[%d],"/dl/pack/b.mkv":[%d]},"unmatched":["/dl/pack/b.mkv"]}`, e1, e1, e2)
+	jobID := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	for src, dst := range map[string]string{"/dl/pack/a.mkv": pa, "/dl/pack/b.mkv": pb} {
+		l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
+			VALUES (?, 1, ?, 'series', ?, 'place', ?, ?, ?, 'done', '')`, "g"+src, jobID, l.series, src, dst, l.identity(dst))
+	}
+	removal := func() []invariants.Violation {
+		t.Helper()
+		vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vs
+	}
+	requireViolations(t, l, removal())
+	l.write("Andor/Season 01/E02.mkv", "EPISODE TWO")
+	requireViolations(t, l, removal(), "I3 client 7 download PACK")
 }

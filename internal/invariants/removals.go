@@ -127,7 +127,10 @@ FROM download_jobs WHERE client_id = ? AND download_id = ? AND state = 'removal_
 // the job placed (or an import recorded before jobs) whose episode file is
 // catalogued, on disk and linked to every episode the plan names for it,
 // and so does every video the plan meant to import, unless it matched no
-// episode: a removal deletes those videos too.
+// episode: a removal deletes those videos too. As ProveEpisodeDownload,
+// every receipt and latest placement must still stand, and a video the
+// library already held covers no episode. installed are the library files
+// so proven.
 func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJSON string) (_ bool, installed []string, _ error) {
 	var plan struct {
 		EpisodeIDs []int64            `json:"episodeIds"`
@@ -157,12 +160,6 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 			fileAt[f.path] = f.id
 		}
 	}
-	type video struct {
-		src      string
-		dst      string
-		fileID   int64
-		episodes []int64
-	}
 	rows, err := db.QueryContext(ctx, `SELECT src, dst, dst_identity FROM file_ops WHERE job_id = ? AND kind = 'place' AND status IN ('applied', 'done') ORDER BY id`, jobID)
 	if err != nil {
 		return false, nil, fmt.Errorf("list placements of job %d: %w", jobID, err)
@@ -187,23 +184,53 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 	for i, p := range placements {
 		latest[filepath.Clean(p.src)] = i
 	}
-	var videos []video
+	live := make(map[int64]bool, len(fileAt))
+	for _, id := range fileAt {
+		live[id] = true
+	}
+	// linked reports whether the episode file is catalogued and every
+	// episode names it.
+	linked := func(fileID int64, episodes []int64) (bool, error) {
+		if !live[fileID] {
+			return false, nil
+		}
+		for _, episodeID := range episodes {
+			var ok bool
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episodes WHERE id = ? AND episode_file_id = ?)`, episodeID, fileID).Scan(&ok); err != nil {
+				return false, fmt.Errorf("check episode %d link: %w", episodeID, err)
+			}
+			if !ok {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	covered := make(map[int64]bool)
+	stands := make(map[string]bool)
+	// prove counts a video the job installed, a receipt or its latest
+	// placement: as ProveEpisodeDownload verifies each, one that no longer
+	// stands, catalogued and linked, fails the whole proof.
+	prove := func(src, dst, identity string, fileID int64, episodes []int64) (bool, error) {
+		if ok, err := placementStands(ctx, dst, identity); err != nil || !ok {
+			return false, err
+		}
+		if ok, err := linked(fileID, episodes); err != nil || !ok {
+			return false, err
+		}
+		stands[src] = true
+		for _, id := range episodes {
+			covered[id] = true
+		}
+		installed = append(installed, dst)
+		return true, nil
+	}
 	for src, r := range plan.Receipts {
 		if _, placed := latest[filepath.Clean(src)]; placed {
 			continue
 		}
-		// The received file must still be the one the receipt recorded.
-		dst := filepath.Clean(r.Destination)
-		if stands, err := placementStands(ctx, dst, string(r.Identity)); err != nil || !stands {
-			if err != nil {
-				return false, nil, err
-			}
-			continue
+		if ok, err := prove(filepath.Clean(src), filepath.Clean(r.Destination), string(r.Identity), r.EpisodeFileID, r.EpisodeIDs); err != nil || !ok {
+			return false, nil, err
 		}
-		videos = append(videos, video{filepath.Clean(src), dst, r.EpisodeFileID, r.EpisodeIDs})
-	}
-	for src, fileID := range plan.Present {
-		videos = append(videos, video{filepath.Clean(src), "", fileID, plan.Videos[filepath.Clean(src)]})
 	}
 	for i, p := range placements {
 		if latest[filepath.Clean(p.src)] != i {
@@ -214,41 +241,22 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 			continue
 		}
 		// The path may hold another file since, catalogued in its place.
-		if stands, err := placementStands(ctx, filepath.Clean(p.dst), p.identity); err != nil || !stands {
-			if err != nil {
-				return false, nil, err
-			}
+		dst := filepath.Clean(p.dst)
+		if ok, err := prove(filepath.Clean(p.src), dst, p.identity, fileAt[dst], eps); err != nil || !ok {
+			return false, nil, err
+		}
+	}
+	// A video the library already held counts for the import, not as proof
+	// of it: it covers no episode.
+	for src, fileID := range plan.Present {
+		eps := plan.Videos[filepath.Clean(src)]
+		if len(eps) == 0 {
 			continue
 		}
-		videos = append(videos, video{filepath.Clean(p.src), filepath.Clean(p.dst), fileAt[filepath.Clean(p.dst)], eps})
-	}
-	live := make(map[int64]bool, len(fileAt))
-	for _, id := range fileAt {
-		live[id] = true
-	}
-	covered := make(map[int64]bool)
-	stands := make(map[string]bool)
-	for _, v := range videos {
-		if !live[v.fileID] || len(v.episodes) == 0 {
-			continue
-		}
-		linked := true
-		for _, episodeID := range v.episodes {
-			if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM episodes WHERE id = ? AND episode_file_id = ?)`, episodeID, v.fileID).Scan(&linked); err != nil {
-				return false, nil, fmt.Errorf("check episode %d link: %w", episodeID, err)
-			}
-			if !linked {
-				break
-			}
-		}
-		if linked {
-			stands[v.src] = true
-			for _, id := range v.episodes {
-				covered[id] = true
-			}
-			if v.dst != "" {
-				installed = append(installed, v.dst)
-			}
+		if ok, err := linked(fileID, eps); err != nil {
+			return false, nil, err
+		} else if ok {
+			stands[filepath.Clean(src)] = true
 		}
 	}
 	for _, id := range plan.EpisodeIDs {
