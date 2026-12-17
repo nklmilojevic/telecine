@@ -23,6 +23,7 @@ import (
 // submittedGrab is a release a download client accepted: the client, the
 // category it went under, and the IDs the download is known by.
 type submittedGrab struct {
+	client     download.Client
 	cfg        domain.DownloadClientConfig
 	category   string
 	downloadID string
@@ -148,7 +149,7 @@ func (s *Service) submitGrab(ctx context.Context, mediaType domain.MediaType, ta
 	if infoHash == "" && release.Protocol == domain.ProtocolTorrent && isHexHash(downloadID) {
 		infoHash = strings.ToUpper(downloadID)
 	}
-	return submittedGrab{cfg: entry.cfg, category: category, downloadID: downloadID, infoHash: infoHash}, nil
+	return submittedGrab{client: client, cfg: entry.cfg, category: category, downloadID: downloadID, infoHash: infoHash}, nil
 }
 
 // grabRecord is what a submitted grab's history rows and job record.
@@ -232,7 +233,7 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 	now := r.now
 	// The grab is a job from here on, recorded with its history row.
 	var job sqlc.DownloadJob
-	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	err = s.recordGrab(ctx, g, &job, func(q *sqlc.Queries) error {
 		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
 			MovieID:       sql.NullInt64{Int64: movie.ID, Valid: true},
 			SourceTitle:   release.Title,
@@ -427,7 +428,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	now := r.now
 	// The grab is a job from here on, recorded with its history rows.
 	var job sqlc.DownloadJob
-	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	err = s.recordGrab(ctx, g, &job, func(q *sqlc.Queries) error {
 		var err error
 		job, err = grabJob(ctx, q, g.cfg.ID, downloadID, domain.MediaTypeSeries,
 			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, now)

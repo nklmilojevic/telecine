@@ -301,6 +301,9 @@ func TestTVDownloadRemovalRequiresLiveImportProof(t *testing.T) {
 		if removed := f.client.snapshotRemoved(); len(removed) != 0 {
 			t.Fatalf("a re-added item was removed on the old item's proof: %v", removed)
 		}
+		if marked := f.client.snapshotMarked(); len(marked) != 0 {
+			t.Fatalf("a re-added item was marked imported on the old item's import: %v", marked)
+		}
 	})
 
 	t.Run("reused download ID needs its own attempt", func(t *testing.T) {
