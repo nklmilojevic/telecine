@@ -375,3 +375,36 @@ func TestDeleteMovieFileRecyclesUnderOneTimestampWhenFreshNamesAreTakenToo(t *te
 		t.Fatalf("recycled as %q; want one name with a single timestamp", recycled)
 	}
 }
+
+// The files that took each recycle name the delete tried survive its
+// retries.
+func TestDeleteMovieFileKeepsTheFilesThatTookItsRecycleNames(t *testing.T) {
+	var dir string
+	var took []string
+	e := newMoveEnv(t, func(rootB string) fsjournal.FS {
+		return hookfs.CrossDevice(rootB, func(_, _, to string) error {
+			if dir != "" && filepath.Dir(to) == dir && filepath.Ext(to) == ".mkv" && len(took) < 3 {
+				if err := os.WriteFile(to, []byte("other"), 0o640); err != nil {
+					return err
+				}
+				took = append(took, to)
+			}
+			return nil
+		})
+	})
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	dir = filepath.Join(bin, "Arrival (2016)")
+	video := e.cataloguedFile()
+
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile with taken recycle names: %v", err)
+	}
+	assertGone(t, video)
+	if len(took) != 3 {
+		t.Fatalf("names taken = %q; want three", took)
+	}
+	for _, p := range took {
+		assertContent(t, p, "other")
+	}
+}
