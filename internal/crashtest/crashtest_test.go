@@ -294,9 +294,18 @@ func TestAPartialRunDoesNotWriteTheSitesReport(t *testing.T) {
 	}
 	reached.Lock()
 	reached.ran["b"] = true
+	reached.sites["b"] = []string{"client_remove ITEM #1"}
 	reached.Unlock()
-	if _, _, err := writeSites(path); err != nil {
+	scenarios, n, err := writeSites(path)
+	if err != nil {
 		t.Fatalf("a run that replayed every runnable scenario: %v", err)
+	}
+	if scenarios != 2 || n != 2 {
+		t.Errorf("wrote %d scenarios and %d sites, want 2 and 2", scenarios, n)
+	}
+	want := "a\tcommit x #1\nb\tclient_remove ITEM #1\n"
+	if b, err := os.ReadFile(path); err != nil || string(b) != want {
+		t.Fatalf("report after a full run = %q, %v; want %q", b, err, want)
 	}
 }
 
