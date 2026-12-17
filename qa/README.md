@@ -17,6 +17,8 @@ go run ./qa/sandbox --work-dir /tmp/telecine-qa --telecine-bin ./bin/telecine --
 
 When ready, `qa/sandbox` prints a single `READY {...}` JSON line to stdout and exposes the control API on `http://127.0.0.1:19090`.
 
+The journeys runner drives an installed Chrome or Chromium; `make build-ui` installs only `playwright-core`, not a browser. It defaults to `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, so on Linux or with another install location set `CHROME_PATH` to the browser executable.
+
 `./qa/run-qa.sh` runs `telecine doctor` after every journey. To do the same when you start the sandbox yourself, set both `QA_TELECINE_BIN` and `QA_DATA_DIR` before running the journeys (`QA_CONTROL_URL` points the runner at the sandbox's control API); with neither set, the runner says doctor is off, and setting only one of them is an error:
 
 ```bash
