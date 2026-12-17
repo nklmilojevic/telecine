@@ -169,20 +169,25 @@ type telecineImportPathOpts struct {
 	telecineDBPathSet  bool
 	// beforeWrite, when set, runs after the destination's lock and
 	// rotation checks and before its config is written or its database
-	// opened; an error stops the import there.
-	beforeWrite func() error
+	// opened, with the destination's config read without writing it; an
+	// error stops the import there.
+	beforeWrite func(readOnly config.Config) error
 }
 
 func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpts, lookupEnv func(string) (string, bool)) (config.Config, config.Config, string, func(), error) {
-	beforeWrite := func() error {
+	beforeWrite := func(resolved config.Config) error {
 		if opts.beforeWrite == nil {
 			return nil
 		}
-		return opts.beforeWrite()
+		return opts.beforeWrite(resolved)
 	}
 	if opts.dryRun || !opts.preserveAPIKey {
-		if !opts.dryRun {
-			if err := beforeWrite(); err != nil {
+		if !opts.dryRun && opts.beforeWrite != nil {
+			resolved, _, _, err := resolveTelecineImportConfig(opts, lookupEnv, true)
+			if err != nil {
+				return config.Config{}, config.Config{}, "", nil, err
+			}
+			if err := beforeWrite(resolved); err != nil {
 				return config.Config{}, config.Config{}, "", nil, err
 			}
 		}
@@ -200,7 +205,7 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 	_, statErr := os.Lstat(resolved.DBPath + ".serve.lock")
 	fresh := errors.Is(statErr, os.ErrNotExist)
 	if fresh {
-		if err := beforeWrite(); err != nil {
+		if err := beforeWrite(resolved); err != nil {
 			return config.Config{}, config.Config{}, "", nil, err
 		}
 	}
@@ -214,7 +219,7 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 		return config.Config{}, config.Config{}, "", nil, fmt.Errorf("check target API key rotation: %w", err)
 	}
 	if !fresh {
-		if err := beforeWrite(); err != nil {
+		if err := beforeWrite(resolved); err != nil {
 			unlock()
 			return config.Config{}, config.Config{}, "", nil, err
 		}
@@ -255,33 +260,11 @@ func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(str
 		dataDir:    opts.dataDir,
 		dataDirSet: opts.dataDirSet,
 	}
-	cfgPath := resolveConfigPath(serveOpts, lookupEnv)
 	initOverrides, initBase := explicitImportInitConfig(opts)
 
-	if opts.dryRun {
-		// On dry-run, never create or mutate telecine's config file on disk.
-		if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
-			cfg := config.Default()
-			if opts.dataDirSet && strings.TrimSpace(opts.dataDir) != "" {
-				cfg.DataDir = strings.TrimSpace(opts.dataDir)
-			} else if lookupEnv != nil {
-				if envDir, ok := lookupEnv("TELECINE_DATA_DIR"); ok && strings.TrimSpace(envDir) != "" {
-					cfg.DataDir = strings.TrimSpace(envDir)
-				}
-			}
-			cfg.DBPath = filepath.Join(cfg.DataDir, "telecine.db")
-			if lookupEnv != nil {
-				if envDB, ok := lookupEnv("TELECINE_DB_PATH"); ok && strings.TrimSpace(envDB) != "" {
-					cfg.DBPath = strings.TrimSpace(envDB)
-				}
-			}
-			if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
-				cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
-			}
-			return cfg, initBase, cfgPath, nil
-		}
-	}
-
+	// A dry run reads the config, env overrides included, and never
+	// creates or changes its file.
+	readOnly = readOnly || opts.dryRun
 	cfg, resolvedPath, err := loadAndOverrideConfigWithInit(serveOpts, lookupEnv, initOverrides, readOnly)
 	if err != nil {
 		return config.Config{}, config.Config{}, "", err
@@ -336,9 +319,9 @@ func executeImportRadarr(
 	})
 	// An import the missing files would refuse must not first write the
 	// destination's config or create its database: it checks them first.
-	var preview func() error
+	var preview func(config.Config) error
 	if !opts.dryRun && !opts.skipMissingFiles {
-		preview = func() error {
+		preview = func(config.Config) error {
 			if err := read(); err != nil {
 				return err
 			}

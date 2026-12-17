@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 )
 
 // ReadSnapshot reads the Sonarr source opts names: a backup, a database or
-// a live instance.
+// a live instance. Its errors are redacted of opts.Redactor's secrets and
+// the source's API key.
 func ReadSnapshot(ctx context.Context, opts Options) (Snapshot, error) {
+	opts.Redactor = opts.Redactor.Clone()
+	opts.Redactor.AddSecrets(strings.TrimSpace(opts.FromAPIKey))
 	snap, err := readSnapshot(ctx, opts)
 	if err != nil {
 		return Snapshot{}, redactErr(opts.Redactor, err)

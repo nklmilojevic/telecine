@@ -185,3 +185,33 @@ func TestCLIImportsApplyWithoutTemporarySpace(t *testing.T) {
 		})
 	}
 }
+
+// A source that cannot be read reports why without the destination's
+// secrets, which its path may contain, whether or not the import first
+// checks its missing files.
+func TestCLIImportSonarrSourceErrorsHideDestinationSecrets(t *testing.T) {
+	destKey := strings.Repeat("d7", 16)
+	lookupEnv := func(name string) (string, bool) {
+		if name == "TELECINE_API_KEY" {
+			return destKey, true
+		}
+		return "", false
+	}
+	source := filepath.Join(t.TempDir(), destKey, "sonarr.db")
+	for _, extra := range [][]string{nil, {"--dry-run"}, {"--skip-missing-files"}, {"--preserve-api-key"}} {
+		t.Run(strings.Join(append([]string{"import"}, extra...), " "), func(t *testing.T) {
+			dataDir := filepath.Join(t.TempDir(), "telecine-data")
+			args := append([]string{"import-sonarr", "--from-db", source, "--data-dir", dataDir}, extra...)
+			var stdout, stderr bytes.Buffer
+			if code := run(context.Background(), args, &stdout, &stderr, lookupEnv); code == 0 {
+				t.Fatalf("import of a missing source succeeded; stdout=%s", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "sonarr.db") {
+				t.Fatalf("stderr does not name the source:\n%s", stderr.String())
+			}
+			if strings.Contains(stderr.String(), destKey) {
+				t.Fatalf("stderr shows the destination's API key:\n%s", stderr.String())
+			}
+		})
+	}
+}

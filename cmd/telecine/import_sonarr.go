@@ -160,21 +160,26 @@ func executeImportSonarr(
 		ConfigXML:  strings.TrimSpace(opts.configXMLPath),
 		FromURL:    strings.TrimSpace(opts.fromURL),
 		FromAPIKey: strings.TrimSpace(opts.fromAPIKey),
-		Redactor:   config.NewRedactor(strings.TrimSpace(opts.fromAPIKey)),
 	}
 	// The source is read once, after the destination's lock checks: its
 	// missing files are checked from it, and the same snapshot is applied.
+	// Its errors are redacted of the destination's secrets too.
 	var snap sonarrimport.Snapshot
-	read := sync.OnceValue(func() (err error) {
-		snap, err = sonarrimport.ReadSnapshot(ctx, srcOpts)
-		return err
-	})
+	var readErr error
+	var readOnce sync.Once
+	read := func(dest config.Config) error {
+		readOnce.Do(func() {
+			srcOpts.Redactor = config.NewRedactor(dest.Secrets()...)
+			snap, readErr = sonarrimport.ReadSnapshot(ctx, srcOpts)
+		})
+		return readErr
+	}
 	// An import the missing files would refuse must not first write the
 	// destination's config or create its database: it checks them first.
-	var preview func() error
+	var preview func(config.Config) error
 	if !opts.dryRun && !opts.skipMissingFiles {
-		preview = func() error {
-			if err := read(); err != nil {
+		preview = func(dest config.Config) error {
+			if err := read(dest); err != nil {
 				return err
 			}
 			return migrationfiles.Confirmed(sonarrimport.MissingFiles(snap), false, "")
@@ -196,7 +201,7 @@ func executeImportSonarr(
 	}
 	defer unlock()
 
-	if err := read(); err != nil {
+	if err := read(cfg); err != nil {
 		return nil, err
 	}
 	redactor := config.NewRedactor(cfg.Secrets()...)
