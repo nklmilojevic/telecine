@@ -3548,13 +3548,12 @@ func TestEpisodeMoveRejectsACopyThatDiffersFromItsSource(t *testing.T) {
 	}
 	// The copy changed after the journal staged it, so the rollback cannot
 	// prove it is the file it wrote: it is kept, and reported (I6).
-	if _, err := os.Lstat(published); err == nil {
-		kept := res != nil && slices.ContainsFunc(res.Kept, func(p fsjournal.Problem) bool { return p.Path == published })
-		if !kept {
-			t.Fatalf("the rejected copy %q is left in the library unreported: kept = %+v", published, res)
-		}
-	} else if !os.IsNotExist(err) {
-		t.Fatal(err)
+	if _, err := os.Lstat(published); err != nil {
+		t.Fatalf("the rejected copy %q was not kept: %v", published, err)
+	}
+	kept := res != nil && slices.ContainsFunc(res.Kept, func(p fsjournal.Problem) bool { return p.Path == published })
+	if !kept {
+		t.Fatalf("the rejected copy %q is left in the library unreported: kept = %+v", published, res)
 	}
 }
 
