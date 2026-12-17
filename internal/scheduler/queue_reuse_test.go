@@ -9,8 +9,9 @@ import (
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 )
 
-// While a client's reused ID shows both its old and its new item, each
-// job has its own queue entry, which stays its own. Removing the old job's
+// While the queue shows both the old and the new job of a client's reused
+// ID (the client itself lists only the new item), each job has its own
+// queue entry, which stays its own. Removing the old job's
 // entry, once or again after its job ended, never touches the new item;
 // removing the new job's entry removes it.
 func TestQueueRemovalOfAReusedIDReachesOnlyTheRowsJob(t *testing.T) {

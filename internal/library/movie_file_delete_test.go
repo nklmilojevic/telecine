@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -329,5 +330,48 @@ func assertGone(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("%s: %v; want it gone", path, err)
+	}
+}
+
+// A recycle whose fresh name is taken too moves on to another fresh name
+// with one timestamp, not one stamped on top of the taken name's.
+func TestDeleteMovieFileRecyclesUnderOneTimestampWhenFreshNamesAreTakenToo(t *testing.T) {
+	var dir string
+	var took []string
+	e := newMoveEnv(t, func(rootB string) fsjournal.FS {
+		return hookfs.CrossDevice(rootB, func(_, _, to string) error {
+			if dir != "" && filepath.Dir(to) == dir && filepath.Ext(to) == ".mkv" && len(took) < 3 {
+				// Another file takes each recycle name the delete tries.
+				_ = os.WriteFile(to, []byte("other"), 0o640)
+				took = append(took, to)
+			}
+			return nil
+		})
+	})
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	dir = filepath.Join(bin, "Arrival (2016)")
+	video := e.cataloguedFile()
+
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile with taken recycle names: %v", err)
+	}
+	assertGone(t, video)
+	if len(took) != 3 {
+		t.Fatalf("names taken = %q; want three", took)
+	}
+	once := regexp.MustCompile(`^Arrival \(2016\)\.[0-9]+\.mkv$`)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recycled []string
+	for _, entry := range entries {
+		if b, err := os.ReadFile(filepath.Join(dir, entry.Name())); err == nil && string(b) == "video" {
+			recycled = append(recycled, entry.Name())
+		}
+	}
+	if len(recycled) != 1 || !once.MatchString(recycled[0]) {
+		t.Fatalf("recycled as %q; want one name with a single timestamp", recycled)
 	}
 }

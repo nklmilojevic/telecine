@@ -168,10 +168,12 @@ type telecineImportPathOpts struct {
 	preserveAPIKey     bool
 	dataDirSet         bool
 	telecineDBPathSet  bool
-	// beforeWrite, when set, runs after the destination's lock and
-	// rotation checks and before its config is written or its database
-	// opened, with the destination's config read without writing it; an
-	// error stops the import there.
+	// beforeWrite, when set, runs before the destination's config is
+	// written or its database or lock file created, with the destination's
+	// config read without writing it; an error stops the import there.
+	// With --preserve-api-key on a destination that has a lock file, it
+	// runs after the serving lock and rotation checks; otherwise before
+	// them. A dry run does not call it.
 	beforeWrite func(readOnly config.Config) error
 }
 
@@ -203,8 +205,11 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 	// and lock file, which stay; so a destination without a lock file is
 	// checked first. Any other is locked first, so a serving instance or a
 	// pending key rotation refuses before the source is read.
-	_, statErr := os.Lstat(resolved.DBPath + ".serve.lock")
-	fresh := errors.Is(statErr, os.ErrNotExist)
+	fresh := true
+	if lockPath, err := servingLockPath(resolved.DBPath); err == nil {
+		_, statErr := os.Lstat(lockPath)
+		fresh = errors.Is(statErr, os.ErrNotExist)
+	}
 	if fresh {
 		if err := beforeWrite(resolved); err != nil {
 			return config.Config{}, config.Config{}, "", nil, err
@@ -311,8 +316,9 @@ func executeImportRadarr(
 
 		SkipMissingFiles: opts.skipMissingFiles,
 	}
-	// The source is read once, after the destination's lock checks: its
-	// missing files are checked from it, and the same snapshot is applied.
+	// The source is read once, before anything at the destination is
+	// written: its missing files are checked from it, and the same
+	// snapshot is applied.
 	var snap radarrimport.Snapshot
 	read := sync.OnceValue(func() (err error) {
 		snap, err = radarrimport.ReadSnapshot(ctx, impOpts)

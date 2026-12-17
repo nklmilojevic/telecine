@@ -205,8 +205,8 @@ func (d *osDir) ChmodDir(name string, mode fs.FileMode) error {
 		if err := unix.Fstat(fd, &st); err != nil {
 			return d.pathErr("chmod", name, err)
 		}
-		if modeBits(&st)&bits != m {
-			return d.pathErr("chmod", name, fmt.Errorf("mode is %o, not the %o requested", modeBits(&st)&bits, m))
+		if err := keptMode(modeBits(&st)&bits, m); err != nil {
+			return d.pathErr("chmod", name, err)
 		}
 		return nil
 	}
@@ -232,8 +232,23 @@ func (d *osDir) ChmodDir(name string, mode fs.FileMode) error {
 	if err := unix.Fstatat(d.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return d.pathErr("chmod", name, err)
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR || modeBits(&st)&bits != m {
-		return d.pathErr("chmod", name, fmt.Errorf("mode is %o, not the %o requested", modeBits(&st)&bits, m))
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return d.pathErr("chmod", name, syscall.ENOTDIR)
+	}
+	if err := keptMode(modeBits(&st)&bits, m); err != nil {
+		return d.pathErr("chmod", name, err)
+	}
+	return nil
+}
+
+// keptMode refuses a directory whose mode after a successful chmod grants
+// a permission the request did not. The kernel may decline a bit without
+// an error, as it does a setgid bit for a caller outside the directory's
+// group, and a filesystem may ignore chmod altogether; a mode narrower
+// than the one requested gives no one access the source did not have.
+func keptMode(got, want uint32) error {
+	if extra := got & 0o777 &^ want; extra != 0 {
+		return fmt.Errorf("mode is %o, which grants %o beyond the %o requested", got, extra, want)
 	}
 	return nil
 }

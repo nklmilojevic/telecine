@@ -418,12 +418,12 @@ func within(path, dir string) bool {
 }
 
 // recycleBin resolves a configured recycle bin, "" when none is set, as
-// imports do (importer.AbsRecycleBin).
+// imports do (importer.AbsUncleaned).
 func recycleBin(bin string, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return importer.AbsRecycleBin(bin), nil
+	return importer.AbsUncleaned(bin), nil
 }
 
 // resolveWithMissingTail resolves the symlinks of path's deepest existing

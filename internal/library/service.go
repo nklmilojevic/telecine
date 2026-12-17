@@ -306,6 +306,9 @@ func (s *Service) AddMovie(ctx context.Context, req AddMovieRequest) (*domain.Mo
 			return fmt.Errorf("create movie: %w", cerr)
 		}
 		createdID = created.ID
+		if err := refuseOpsUnder(ctx, q, moviePath); err != nil {
+			return err
+		}
 
 		if err := insertAltTitles(ctx, q, createdID, altTitles); err != nil {
 			return err

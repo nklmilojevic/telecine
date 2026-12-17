@@ -184,9 +184,11 @@ func (s *Service) splitProblems(ctx context.Context, g *fsjournal.Group, all []f
 // as a rename cut short or a replacement whose rollback could not finish,
 // so the media's files are where they are meant to be before a subtitle is
 // written. A file the journal kept where it could not put it back is
-// reported, and no subtitle is written until the user has sorted it out. A
-// refused removal kept its file where it was, displacing nothing, so it is
-// only logged.
+// reported by the download whose settle found it, which writes nothing:
+// the journal closes the kept op, so later settles report it no more and
+// a later write goes ahead. A refused removal leaves only a file that was
+// to go, in place or in the journal's hold, and puts nothing where the
+// media's files belong, so it is only logged.
 func (s *Service) settleMedia(ctx context.Context, lock *fsjournal.MediaLock) error {
 	j, err := s.sidecarJournal(ctx)
 	if err != nil {

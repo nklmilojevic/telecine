@@ -633,7 +633,10 @@ func (f *FS) syncDir(n *node) {
 // a rename, what linked its destination directory and that directory's
 // ancestors, so the moved entry stays reachable. Records in also are
 // durable whatever they changed. synced is the directory a sync named: it
-// does not vouch for its own entry in its parent.
+// does not vouch for its own entry in its parent, even when a rename into
+// it is what became durable, as POSIX promises nothing for that entry
+// until the parent is synced. A rename into a new directory whose parent
+// was never synced can therefore lose the entry under both names.
 func (f *FS) persist(dirs map[*node]bool, also map[*record]bool, synced *node) {
 	durable := make(map[*record]bool)
 	linked := make(map[*node]bool)

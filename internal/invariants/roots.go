@@ -26,9 +26,9 @@ var transientSuffixes = []string{".telecine.tmp", ".telecine.bak", ".telecine.si
 
 // transientPatterns are the generated dotfile names: source holds
 // (fsjournal/paths.go, and importer/legacy_cleanup_record.go for the holds
-// of legacy cleanup records), legacy movie move staging
-// (importer/legacy_movie_move.go) and the temp files of the pre-journal
-// subtitle writer, which startup recovery sweeps.
+// of legacy cleanup records) and legacy movie move staging
+// (importer/legacy_movie_move.go). The temp files of the pre-journal
+// subtitle writer are fsjournal's to name.
 var transientPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^\.telecine-(source|moving|dest)-[0-9a-f]{16}$`),
 }

@@ -159,22 +159,12 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
-	cfg.RecycleBinPath = AbsRecycleBin(strings.TrimSpace(cfg.RecycleBinPath))
+	cfg.RecycleBinPath = AbsUncleaned(strings.TrimSpace(cfg.RecycleBinPath))
 	if cfg.NamingConfig.MovieFolderFormat == "" && cfg.NamingConfig.StandardMovieFormat == "" {
 		cfg.NamingConfig = organizer.DefaultNamingConfig()
 	}
 	if builder == nil {
 		builder = organizer.NewBuilder(cfg.NamingConfig)
-	}
-	// A relative recycle bin, which the settings accept, names a path below
-	// the working directory, as it always did; the journal needs it whole.
-	// One with a parent step is left as configured: cleaning the step away
-	// would name another directory than the one through a symlink before
-	// it, so the bin is refused where it is used.
-	if bin := strings.TrimSpace(cfg.RecycleBinPath); bin != "" && !filepath.IsAbs(bin) && !hasNativeParentStep(bin) {
-		if abs, err := filepath.Abs(bin); err == nil {
-			cfg.RecycleBinPath = abs
-		}
 	}
 	return &Importer{
 		store:   st,
@@ -1228,19 +1218,21 @@ func mkdirMissingSynced(fsys fsjournal.FS, resolved string, missing []string, ex
 	return nil
 }
 
-// AbsRecycleBin returns a configured recycle bin as an absolute path: a
-// relative one is below the working directory, as imports and deletes have
-// always taken it. It is joined without cleaning, so a parent step in it is
-// still refused rather than resolved lexically. "" stays "".
-func AbsRecycleBin(bin string) string {
-	if bin == "" || filepath.IsAbs(bin) {
-		return bin
+// AbsUncleaned returns path as an absolute path: a relative one, such as a
+// configured recycle bin or a file path the importer stored as given, is
+// below the working directory, as imports and deletes have always taken
+// it. It is joined without cleaning, so a parent step in it is still
+// refused where it is used rather than resolved lexically, which through
+// a symlink before it would name another directory. "" stays "".
+func AbsUncleaned(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
 	}
 	wd, err := os.Getwd()
 	if err != nil {
-		return bin
+		return path
 	}
-	return wd + string(filepath.Separator) + bin
+	return wd + string(filepath.Separator) + path
 }
 
 // journal returns a file journal over the importer's filesystem that may

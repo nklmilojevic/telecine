@@ -163,8 +163,9 @@ func executeImportSonarr(
 		FromURL:    strings.TrimSpace(opts.fromURL),
 		FromAPIKey: strings.TrimSpace(opts.fromAPIKey),
 	}
-	// The source is read once, after the destination's lock checks: its
-	// missing files are checked from it, and the same snapshot is applied.
+	// The source is read once, before anything at the destination is
+	// written: its missing files are checked from it, and the same
+	// snapshot is applied.
 	// Its errors are redacted of the destination's secrets too.
 	var snap sonarrimport.Snapshot
 	var readErr error

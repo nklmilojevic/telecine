@@ -39,6 +39,10 @@ func TestARefusedImportCommitCataloguesNothingAndKeepsTheDownload(t *testing.T) 
 			if _, err := os.Lstat(source); err != nil {
 				t.Fatalf("the download's video after the refused commit: %v", err)
 			}
+			library := filepath.Join(w.base, map[string]string{"movie": "movies", "tv": "tv"}[m.name])
+			if placed := videosUnder(t, library); len(placed) != 0 {
+				t.Fatalf("library holds %v after the refused commit, want the placement rolled back", placed)
+			}
 			if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "imported-state-refused-by-test") {
 				t.Fatalf("job = %s %s after its commit was refused, want it blocked by the refusal", state, msgs)
 			}
@@ -50,9 +54,31 @@ func TestARefusedImportCommitCataloguesNothingAndKeepsTheDownload(t *testing.T) 
 			if n := w.rows(catalogued)[0]["n"]; n == int64(0) {
 				t.Fatal("nothing catalogued once the commit was allowed")
 			}
+			if placed := videosUnder(t, library); len(placed) != 1 {
+				t.Fatalf("library holds %v once the commit was allowed, want the imported video", placed)
+			}
 			if removed := w.client.snapshotRemovals(); len(removed) != 1 || removed[0].ID != goldenHash(title) {
 				t.Fatalf("removed = %v, want the imported download", removed)
 			}
 		})
 	}
+}
+
+// videosUnder lists the video files below dir.
+func videosUnder(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.EqualFold(filepath.Ext(path), ".mkv") {
+			out = append(out, path)
+		}
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return out
 }

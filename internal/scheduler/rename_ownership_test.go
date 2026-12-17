@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -299,5 +301,58 @@ func TestRenameFilesIntoAnotherFolderDoesNotTakeAHardLinksSubtitle(t *testing.T)
 	requireDir(t, cuts, "old.extended.en.srt", "old.mkv")
 	if _, err := os.Stat(filepath.Join(f.dir, "old.mkv")); err != nil {
 		t.Fatalf("the video moved: %v", err)
+	}
+}
+
+// A replacement that never committed stashed the catalogued video in its
+// hold, and its rollback left that stash open (the restore failed for a
+// retry). Another file has since taken the video's path, so the restore is
+// refused and the video stays in the hold. The rename fails, saying where
+// the video was kept, and does not rename the file that took the path.
+func TestRenameFilesReportsAVideoARollbackKeptInItsHold(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixture(t, "old.mkv")
+	video := filepath.Join(f.dir, "old.mkv")
+	dl := filepath.Join(filepath.Dir(filepath.Dir(f.dir)), "downloads")
+	src := filepath.Join(dl, "Arrival.2016.mkv")
+	seedFakeVideoFile(t, src, "replacement", time.Now().Add(-time.Hour))
+	var failRestore atomic.Bool
+	fsys := hookfs.New(func(op, from, to string) error {
+		if (op == "rename" || op == "link") && to == video && failRestore.Load() {
+			return &os.LinkError{Op: op, Old: from, New: to, Err: syscall.EIO}
+		}
+		return nil
+	})
+	lock, err := fsjournal.LockMedia(ctx, f.st, fsjournal.Movie(f.movieID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := fsjournal.New(f.st, fsys, fsjournal.WithRoots(filepath.Dir(f.dir), dl)).Begin(ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Place(src, video, fsjournal.PlaceCopy)
+	g.Retire(video, video)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failRestore.Store(true)
+	if _, err := g.Close(ctx); err == nil {
+		t.Fatal("close = nil, want the failed restore left for a retry")
+	}
+	lock.Unlock()
+	writeFile(t, video, "another file")
+
+	if _, err := f.svc.RenameFiles(ctx, f.movieID, nil); err == nil || !strings.Contains(err.Error(), "kept at") {
+		t.Fatalf("RenameFiles = %v, want the video kept in its hold reported", err)
+	}
+	if got := readFile(t, video); got != "another file" {
+		t.Fatalf("%s = %q, want the file that took the path left there", video, got)
+	}
+	if got := f.cataloguedPath(t); got != video {
+		t.Fatalf("catalogued path = %q, want it unchanged", got)
 	}
 }

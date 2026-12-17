@@ -696,7 +696,11 @@ func (j *Journal) retargetRecycle(ctx context.Context, o *op) error {
 		if err != nil {
 			return err
 		}
-		if target, err = j.freeRecycleName(o.recycle, func(name string) bool { return reserved[recycleKey(name)] }); err != nil {
+		// The fresh name stamps the mirrored one, which shares the taken
+		// target's folder and the source's name, not the taken target,
+		// which may carry a stamp already.
+		base := filepath.Join(filepath.Dir(o.recycle), filepath.Base(o.src))
+		if target, err = j.freeRecycleName(base, func(name string) bool { return reserved[recycleKey(name)] }); err != nil {
 			return err
 		}
 		n, err := q.SetFileOpRecycleTarget(ctx, sqlc.SetFileOpRecycleTargetParams{RecycleTo: target, ID: o.id})
@@ -1570,6 +1574,12 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 // rollBack reverses a group that never committed. Sources are untouched by
 // construction; only what the group provably published is removed.
 func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, report *Report) error {
+	start := len(report.Problems)
+	defer func() {
+		for i := start; i < len(report.Problems); i++ {
+			report.Problems[i].RolledBack = true
+		}
+	}()
 	// Probes first: one may sit in a directory the group made, which the
 	// undo below removes only when it is empty.
 	for _, o := range ops {

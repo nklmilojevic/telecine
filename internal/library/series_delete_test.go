@@ -203,3 +203,36 @@ func TestDeleteEpisodeFileRefusesAVideoAnInstalledKeptSubtitleIsBoundTo(t *testi
 	}
 	assertContent(t, e.episode, "episode")
 }
+
+// A delete at the new movie's folder that commits after the add finished
+// the earlier ones, but before the movie is inserted, refuses the add: the
+// insert's own transaction checks for open ops again.
+func TestAddMovieRefusesADeleteOfItsFolderThatCommitsBeforeTheInsert(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(e.src, "Arrival (2016).mkv")
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `CREATE TRIGGER late_delete AFTER INSERT ON movies BEGIN
+		INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, status, created_at)
+		VALUES ('late', 1, 'movie', 999, 'remove', '`+video+`', 'applied', '2026-01-01T00:00:00Z'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var profile int64
+	if err := e.st.WriterDB().QueryRowContext(e.ctx, `SELECT id FROM quality_profiles LIMIT 1`).Scan(&profile); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := library.NewService(library.ServiceConfig{Store: e.st, Provider: fixedMovieProvider{movie: domain.Movie{TMDBID: 329865, Title: "Arrival", Year: 2016}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.AddMovie(e.ctx, library.AddMovieRequest{TMDBID: 329865, QualityProfileID: profile, RootFolderPath: e.rootA, Path: e.src}); err == nil || !strings.Contains(err.Error(), "unfinished file operations") {
+		t.Fatalf("AddMovie = %v, want it refused for the open delete", err)
+	}
+	var n int
+	if err := e.st.WriterDB().QueryRowContext(e.ctx, `SELECT COUNT(*) FROM movies`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("movies = %d, %v; want the add rolled back", n, err)
+	}
+	assertContent(t, video, "video")
+}

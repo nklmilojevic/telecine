@@ -689,3 +689,47 @@ func TestASubtitleScanSettlesAnUnfinishedReplacementFirst(t *testing.T) {
 		t.Fatalf("subtitle = %q, %v; want the old one", b, err)
 	}
 }
+
+// A replacement whose rollback could not put the old subtitle back, and
+// whose path then holds another file, is refused when the next write
+// settles it: that write fails and names the kept file. The refusal is
+// reported once, so the write after it goes ahead.
+func TestAKeptSubtitleFailsOnlyTheWriteThatSettlesIt(t *testing.T) {
+	var publishFails, restoreFails atomic.Bool
+	publishFails.Store(true)
+	restoreFails.Store(true)
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, to string) error {
+		if op != "rename" && op != "link" {
+			return nil
+		}
+		if strings.HasSuffix(from, fsjournal.TempFileSuffix) && publishFails.Load() {
+			return errors.New("injected publish failure")
+		}
+		if strings.Contains(from, fsjournal.HoldDirPrefix) && restoreFails.Swap(false) {
+			return errors.New("injected restore failure")
+		}
+		return nil
+	})))
+	sub := filepath.Join(e.movieDir, "Arrival (2016).en.srt")
+	e.write(sub, "old subtitle")
+	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil {
+		t.Fatal("the replacement succeeded")
+	}
+	e.write(sub, "user subtitle")
+	publishFails.Store(false)
+
+	if _, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate); err == nil || !strings.Contains(err.Error(), "kept at") {
+		t.Fatalf("download settling the kept subtitle = %v; want it refused naming the kept file", err)
+	}
+	if b, err := os.ReadFile(sub); err != nil || string(b) != "user subtitle" {
+		t.Fatalf("subtitle = %q, %v; want the file that took its path", b, err)
+	}
+
+	got, err := e.svc.DownloadForMovie(e.ctx, e.movieID, englishCandidate)
+	if err != nil {
+		t.Fatalf("download after the refusal was reported: %v", err)
+	}
+	if b, err := os.ReadFile(got.Path); err != nil || string(b) != journalTestSRT {
+		t.Fatalf("subtitle = %q, %v", b, err)
+	}
+}
