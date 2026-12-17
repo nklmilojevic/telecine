@@ -249,7 +249,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		isUser := cmd.Trigger == domain.CommandTriggerManual
 		grabbed, err := svc.SearchMovies(ctx, body.MovieIDs, isUser)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, grabbed, "Grabbed %d release(s)")
 		}
 		return fmt.Sprintf("Searched %d movie(s), grabbed %d release(s)", len(body.MovieIDs), grabbed), nil
 	})
