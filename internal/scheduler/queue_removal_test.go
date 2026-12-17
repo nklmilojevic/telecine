@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,17 +89,26 @@ func TestAUserCanRetryOrTakeBackARemovalWhoseDeleteFailed(t *testing.T) {
 	}
 }
 
-// blockingClient holds a poll's listing until released.
+// blockingClient holds a poll's listing until released, or until the
+// listing's context ends.
 type blockingClient struct {
 	*replacingClient
 	entered chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
+
+// unblock releases the listing; it may be called more than once.
+func (c *blockingClient) unblock() { c.once.Do(func() { close(c.release) }) }
 
 func (c *blockingClient) GetItems(ctx context.Context) ([]download.DownloadItem, error) {
 	select {
 	case c.entered <- struct{}{}:
-		<-c.release
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	default:
 	}
 	return c.replacingClient.GetItems(ctx)
@@ -124,22 +134,45 @@ func TestAQueueRemovalWaitsForThePollInProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(svc.Stop)
+	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	polled := make(chan error, 1)
-	go func() { _, err := svc.RefreshMonitoredDownloads(ctx); polled <- err }()
-	<-blocking.entered
+	go func() { _, err := svc.RefreshMonitoredDownloads(bounded); polled <- err }()
+	// However the test ends, the listing is released and the poll joined.
+	pollDone := false
+	t.Cleanup(func() {
+		blocking.unblock()
+		if !pollDone {
+			<-polled
+		}
+	})
+	select {
+	case <-blocking.entered:
+	case err := <-polled:
+		pollDone = true
+		t.Fatalf("the poll finished without listing the client: %v", err)
+	case <-bounded.Done():
+		t.Fatal("timed out waiting for the poll to list the client")
+	}
 	removed := make(chan error, 1)
-	go func() { removed <- svc.RemoveTrackedDownload(ctx, queueID, true, false, true) }()
+	go func() { removed <- svc.RemoveTrackedDownload(bounded, queueID, true, false, true) }()
 	select {
 	case err := <-removed:
 		t.Fatalf("the removal ran during the poll: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
-	close(blocking.release)
+	blocking.unblock()
+	pollDone = true
 	if err := <-polled; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-removed; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-bounded.Done():
+		t.Fatal("timed out waiting for the removal after the poll")
 	}
 	if got := f.jobStates(t); len(got) != 1 || got[0][:len("removed")] != "removed" {
 		t.Fatalf("jobs %v, want the download removed", got)
