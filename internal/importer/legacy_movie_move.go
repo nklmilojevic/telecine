@@ -156,12 +156,25 @@ func (r legacyRoots) of(dir string) string {
 // is, or holds, a configured root folder, or a path, symlink hops
 // included, that a root resolves through.
 func (r legacyRoots) holdsRoot(path string) string {
+	// A file system that folds case or normalization names one folder by
+	// several spellings, so the folder's identity is compared too: every
+	// directory resolving a root passes through is listed.
+	folder, err := os.Stat(path)
+	if err != nil || !folder.IsDir() {
+		folder = nil
+	}
 	for _, root := range r.all {
 		for _, t := range append([]string{filepath.Clean(root)}, resolutionPaths(root)...) {
 			for _, p := range uniquePaths(filepath.Clean(path), physicalPath(path)) {
 				if t == p || isWithinDir(p, t) {
 					return fmt.Sprintf("%q is or holds %q, which the root folder %q depends on", path, t, root)
 				}
+			}
+			if folder == nil {
+				continue
+			}
+			if info, err := os.Lstat(t); err == nil && info.IsDir() && os.SameFile(info, folder) {
+				return fmt.Sprintf("%q is or holds %q, which the root folder %q depends on", path, t, root)
 			}
 		}
 	}

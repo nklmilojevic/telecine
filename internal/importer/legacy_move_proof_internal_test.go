@@ -50,3 +50,27 @@ func TestALegacyMoveStartupFinishedProvesItsEmptiedDownload(t *testing.T) {
 		t.Fatalf("proof without the keeper = %v, want ErrDownloadNotProven", err)
 	}
 }
+
+// A root a case-insensitive file system names through another spelling of
+// a folder still depends on that folder: its identity is compared too.
+func TestHoldsRootComparesFolderIdentity(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(base, "movies", "Arrival")
+	if err := os.MkdirAll(filepath.Join(folder, "extras"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(base, "movies", "ARRIVAL")
+	if _, err := os.Stat(other); err != nil {
+		t.Skip("the file system distinguishes case")
+	}
+	roots := legacyRoots{all: []string{filepath.Join(other, "extras")}}
+	if why := roots.holdsRoot(folder); why == "" {
+		t.Fatalf("holdsRoot(%q) = \"\"; want the root %q under another spelling of it", folder, roots.all[0])
+	}
+	if why := roots.holdsRoot(filepath.Join(base, "movies", "Other")); why != "" {
+		t.Fatalf("holdsRoot of an unrelated folder = %q", why)
+	}
+}
