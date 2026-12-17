@@ -1,0 +1,49 @@
+package importer_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/importer"
+)
+
+// A hold-shaped folder the service cannot list does not stop the import of
+// the video beside it, but what is in it was never seen, so it keeps the
+// download.
+func TestAnUnreadableHoldShapedFolderDoesNotBlockTheImportButKeepsTheDownload(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	requireFFmpeg(t)
+	env := setupTestEnv(t)
+	imp := newTestImporter(env, func(cfg *importer.Config) { cfg.HardlinkEnabled = false })
+	release := filepath.Join(env.downloadDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+	generateTestVideo(t, filepath.Join(release, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv"), 3, env.now.Add(-2*time.Minute))
+	hold := filepath.Join(release, ".telecine-source-0123456789abcdef")
+	if err := os.Mkdir(hold, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hold, "unseen.mkv"), []byte("not imported"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hold, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hold, 0o750) })
+
+	res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+		DownloadID: "dl-hold", Title: filepath.Base(release), SourcePath: release,
+		MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if err != nil || res.DestinationPath == "" {
+		t.Fatalf("import = %+v, %v; want the video imported past the unreadable folder", res, err)
+	}
+	if err := proveMovieDownload(t, env, imp, release); err == nil || errors.Is(err, os.ErrPermission) {
+		t.Fatalf("removal proof = %v; want the unseen folder to keep the download, not a read failure", err)
+	}
+}
