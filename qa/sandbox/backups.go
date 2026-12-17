@@ -19,6 +19,9 @@ type BackupPaths struct {
 	Radarr   string `json:"radarr"`
 	Sonarr   string `json:"sonarr"`
 	Prowlarr string `json:"prowlarr"`
+	// MissingFiles are the paths each backup catalogs without the file
+	// existing, by backup: what a migration must list as missing on disk.
+	MissingFiles map[string][]string `json:"missingFiles"`
 }
 
 // BackupConfig supplies live sandbox endpoints and paths embedded in generated backups.
@@ -49,10 +52,11 @@ func GenerateAllBackups(ctx context.Context, cfg BackupConfig) (BackupPaths, err
 	sonarrZip := filepath.Join(cfg.BackupsDir, "sonarr.zip")
 	prowlarrZip := filepath.Join(cfg.BackupsDir, "prowlarr.zip")
 
-	if err := generateRadarrBackup(ctx, cfg, radarrZip); err != nil {
+	var radarrMissing, sonarrMissing []string
+	if err := generateRadarrBackup(ctx, cfg, radarrZip, &radarrMissing); err != nil {
 		return BackupPaths{}, fmt.Errorf("generate radarr backup: %w", err)
 	}
-	if err := generateSonarrBackup(ctx, cfg, sonarrZip); err != nil {
+	if err := generateSonarrBackup(ctx, cfg, sonarrZip, &sonarrMissing); err != nil {
 		return BackupPaths{}, fmt.Errorf("generate sonarr backup: %w", err)
 	}
 	if err := generateProwlarrBackup(ctx, cfg, prowlarrZip); err != nil {
@@ -60,9 +64,10 @@ func GenerateAllBackups(ctx context.Context, cfg BackupConfig) (BackupPaths, err
 	}
 
 	return BackupPaths{
-		Radarr:   radarrZip,
-		Sonarr:   sonarrZip,
-		Prowlarr: prowlarrZip,
+		Radarr:       radarrZip,
+		Sonarr:       sonarrZip,
+		Prowlarr:     prowlarrZip,
+		MissingFiles: map[string][]string{"radarr": radarrMissing, "sonarr": sonarrMissing},
 	}, nil
 }
 
@@ -159,7 +164,9 @@ func buildCFSpecsJSON(name, pattern string) string {
 	return string(raw)
 }
 
-func generateRadarrBackup(ctx context.Context, cfg BackupConfig, zipPath string) error {
+// generateRadarrBackup writes the Radarr backup and appends to missing
+// each movie file path it catalogs, none of which exist.
+func generateRadarrBackup(ctx context.Context, cfg BackupConfig, zipPath string, missing *[]string) error {
 	tmpDir, err := os.MkdirTemp("", "qa-radarr-db-*")
 	if err != nil {
 		return err
@@ -380,6 +387,7 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SourceTitle TEXT NOT
 				_ = db.Close()
 				return err
 			}
+			*missing = append(*missing, filepath.Join(moviePath, relFile))
 		}
 	}
 	_ = stmtMeta.Close()
@@ -488,7 +496,9 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SourceTitle TEXT NOT
 	})
 }
 
-func generateSonarrBackup(ctx context.Context, cfg BackupConfig, zipPath string) error {
+// generateSonarrBackup writes the Sonarr backup and appends to missing
+// each episode file path it catalogs, none of which exist.
+func generateSonarrBackup(ctx context.Context, cfg BackupConfig, zipPath string, missing *[]string) error {
 	tmpDir, err := os.MkdirTemp("", "qa-sonarr-db-*")
 	if err != nil {
 		return err
@@ -687,6 +697,7 @@ CREATE TABLE History (Id INTEGER PRIMARY KEY AUTOINCREMENT, SeriesId INTEGER NOT
 						_ = db.Close()
 						return err
 					}
+					*missing = append(*missing, filepath.Join(seriesPath, relPath))
 				}
 			}
 		}

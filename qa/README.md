@@ -8,7 +8,9 @@ Self-contained local homelab sandbox for exercising the real `telecine` binary a
 # Build Telecine and run the full sandbox + user journeys script
 ./qa/run-qa.sh
 
-# Or launch the sandbox directly for interactive / Playwright testing
+# Or launch the sandbox directly for interactive / Playwright testing.
+# make build-ui embeds the web UI and installs the runner's web dependencies.
+make build-ui
 go build -o ./bin/telecine ./cmd/telecine
 go run ./qa/sandbox --work-dir /tmp/telecine-qa --telecine-bin ./bin/telecine --control-port 19090
 ```
