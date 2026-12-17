@@ -86,6 +86,22 @@ type ImportRequest struct {
 	// already imported and before any file changes; its error blocks the
 	// import and is returned as is.
 	CheckReplacement func(ctx context.Context, candidate domain.MovieFile) error
+	// CheckPlacement, when set, decides whether the import may place the
+	// video at its destination, given the bytes it would place there and
+	// how. It runs only for a placement: after the download was not found
+	// already imported, once the destination is known and is not already
+	// the video, and before any file changes. Its error blocks the import
+	// and is returned as is.
+	CheckPlacement func(ctx context.Context, p Placement) error
+}
+
+// Placement is a video an import would place: its source and size, its
+// destination, and the transfer the import would use.
+type Placement struct {
+	Source      string
+	Size        int64
+	Destination string
+	Mode        TransferMode
 }
 
 // ImportResult captures the outcome of ImportDownload.
@@ -420,6 +436,22 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	newMovieFile.Path = destPath
 	newMovieFile.RelativePath = filepath.ToSlash(relPath)
 
+	mode := imp.selectTransferMode(req)
+	// A destination that already is the download's file, linked there by
+	// hand, is adopted: the group never placed it, so no rollback removes
+	// it, and only the catalog changes for it.
+	adopted := false
+	if dinfo, err := os.Lstat(destPath); err == nil && dinfo.Mode().IsRegular() {
+		if sinfo, err := os.Lstat(primary.Path); err == nil && os.SameFile(sinfo, dinfo) {
+			adopted = true
+		}
+	}
+	if !adopted && req.CheckPlacement != nil {
+		if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: primary.Size, Destination: destPath, Mode: mode}); err != nil {
+			return block("Import blocked", err)
+		}
+	}
+
 	g, err := j.Begin(ctx, lock, req.JobID)
 	if err != nil {
 		return block("Unfinished file operations", err)
@@ -442,19 +474,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 		}
 	}()
 
-	mode := imp.selectTransferMode(req)
 	placeMode := fsjournal.PlaceLink
 	if mode == TransferModeCopy {
 		placeMode = fsjournal.PlaceCopy
-	}
-	// A destination that already is the download's file, linked there by
-	// hand, is adopted: the group never placed it, so no rollback removes
-	// it, and only the catalog changes for it.
-	adopted := false
-	if dinfo, err := os.Lstat(destPath); err == nil && dinfo.Mode().IsRegular() {
-		if sinfo, err := os.Lstat(primary.Path); err == nil && os.SameFile(sinfo, dinfo) {
-			adopted = true
-		}
 	}
 	ops := 0
 	if !adopted {

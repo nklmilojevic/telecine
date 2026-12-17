@@ -2,6 +2,10 @@ package scheduler_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +14,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 )
 
@@ -31,11 +36,14 @@ func TestAMovieSearchRejectsAReleaseTheDiskHasNoRoomFor(t *testing.T) {
 	}
 }
 
-// A movie import that would copy more than the disk holds is blocked and
-// kept, as a TV import is; with room it imports.
+// A movie import that would copy more than the disk holds beside the
+// configured reserve (100 MiB by default) is blocked and kept, as a TV
+// import is; with room for the selected video and the reserve it imports,
+// though the client reports a larger download.
 func TestAMovieImportWaitsForRoomOnTheDisk(t *testing.T) {
 	w := newGoldenWorld(t, goldenMovie)
-	free := int64(1 << 20)
+	const reserve, videoSize = int64(100 << 20), int64(4096)
+	free := reserve + videoSize/2
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
 		Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.client, nil },
 		RootFolders: []string{filepath.Join(w.base, "movies")}, AllowedDownloadDirs: []string{w.dl}, Prober: &stubSchedulerProber{},
@@ -47,10 +55,15 @@ func TestAMovieImportWaitsForRoomOnTheDisk(t *testing.T) {
 	}
 	t.Cleanup(svc.Stop)
 	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
-	w.video(title)
-	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	video := filepath.Join(w.dl, title, title+".mkv")
+	seedFakeVideoFile(t, video, strings.Repeat("v", int(videoSize)), w.time().Add(-time.Minute))
+	item := w.item(title, download.ItemStatusCompleted, w.at(0))
+	if item.TotalSize <= reserve+videoSize {
+		t.Fatalf("the client's download size %d must exceed the room given", item.TotalSize)
+	}
+	w.list(item)
 	if res, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Blocked != 1 {
-		t.Fatalf("poll with 1 MiB free = %+v, %v; want the import blocked", res, err)
+		t.Fatalf("poll with room for the reserve but not the video = %+v, %v; want the import blocked", res, err)
 	}
 	if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "insufficient disk space") {
 		t.Fatalf("job = %s %s, want blocked for disk space", state, msgs)
@@ -58,11 +71,191 @@ func TestAMovieImportWaitsForRoomOnTheDisk(t *testing.T) {
 	if rows := w.rows(`SELECT id FROM movie_files`); len(rows) != 0 {
 		t.Fatalf("movie files = %v, want none", rows)
 	}
-	if _, err := os.Stat(filepath.Join(w.dl, title, title+".mkv")); err != nil {
+	if _, err := os.Stat(video); err != nil {
 		t.Fatalf("download video: %v", err)
 	}
-	free = 1 << 40
+	free = reserve + 2*videoSize
 	if res, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
-		t.Fatalf("poll with room = %+v, %v; want it imported", res, err)
+		t.Fatalf("poll with room for the video and the reserve = %+v, %v; want it imported", res, err)
+	}
+}
+
+// movieSpaceWorld is a golden movie world whose service measures free(path)
+// and sees every download on another filesystem, after settings are
+// stored with values.
+func movieSpaceWorld(t *testing.T, free func(path string) int64, settings map[string]any) (*goldenWorld, *scheduler.Service) {
+	t.Helper()
+	w := newGoldenWorld(t, goldenMovie)
+	for key, v := range settings {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, 't')
+			ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, key, string(raw))
+	}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.client, nil },
+		RootFolders: []string{filepath.Join(w.base, "movies")}, AllowedDownloadDirs: []string{w.dl}, Prober: &stubSchedulerProber{},
+		ReadinessAge: 5 * time.Second, Clock: w.time,
+	}, scheduler.WithFreeSpaceProvider(func(p string) (int64, error) { return free(p), nil }),
+		scheduler.WithSameFilesystemProvider(func(string, string) (bool, error) { return false, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+	return w, svc
+}
+
+// A download whose import is already in the library places nothing: a
+// disk without room does not block recognising it.
+func TestAnAlreadyImportedMovieDownloadIsRecognisedWithoutRoom(t *testing.T) {
+	free := int64(1 << 40)
+	w, svc := movieSpaceWorld(t, func(string) int64 { return free }, nil)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	if res, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
+		t.Fatalf("first poll = %+v, %v; want it imported", res, err)
+	}
+	// The import outlives its job, as a manual import does.
+	w.exec(`DELETE FROM download_jobs`)
+	free = 0
+	if _, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, msgs := jobOf(t, w, title); state != "imported" {
+		t.Fatalf("job = %s %s, want imported as already in the library", state, msgs)
+	}
+}
+
+// The room that counts is on the filesystem the file is placed on: a
+// naming format that puts the file in a folder mounted apart from the
+// movie's folder is measured there.
+func TestAMovieImportMeasuresTheFolderItsNamingPlacesTheFileIn(t *testing.T) {
+	naming := organizer.DefaultNamingConfig()
+	naming.RenameMovies = true
+	naming.StandardMovieFormat = "Extras/{Movie CleanTitle} ({Release Year})"
+	var w *goldenWorld
+	w, svc := movieSpaceWorld(t, func(p string) int64 {
+		if strings.HasSuffix(p, string(filepath.Separator)+"Extras") {
+			return 1 << 40
+		}
+		return 0
+	}, map[string]any{"naming": naming})
+	if err := os.MkdirAll(filepath.Join(w.movie.Path, "Extras"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	if res, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
+		state, msgs := jobOf(t, w, title)
+		t.Fatalf("poll = %+v, %v (job %s %s); want it imported into the roomy folder", res, err, state, msgs)
+	}
+	if rows := w.rows(`SELECT relative_path FROM movie_files`); len(rows) != 1 || !strings.HasPrefix(fmt.Sprint(rows[0]["relative_path"]), "Extras/") {
+		t.Fatalf("movie files = %v, want the file under Extras", rows)
+	}
+}
+
+// A reserve near the largest size the setting allows is compared without
+// overflowing: a copy that does not fit beside it is blocked, however much
+// is free.
+func TestAMovieImportReserveNearTheLimitDoesNotOverflow(t *testing.T) {
+	const mib = int64(1 << 20)
+	w, svc := movieSpaceWorld(t, func(string) int64 { return math.MaxInt64 },
+		map[string]any{"mediamanagement": map[string]any{"minimumFreeSpaceWhenImporting": math.MaxInt64 / mib}})
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	seedFakeVideoFile(t, filepath.Join(w.dl, title, title+".mkv"), strings.Repeat("v", int(2*mib)), w.time().Add(-time.Minute))
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	if res, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Blocked != 1 {
+		t.Fatalf("poll = %+v, %v; want the import blocked", res, err)
+	}
+	if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "insufficient disk space") {
+		t.Fatalf("job = %s %s, want blocked for disk space", state, msgs)
+	}
+}
+
+// RSS does not grab a release the movie's folder has no room for, and
+// grabs it once there is room.
+func TestRSSRejectsAMovieReleaseTheDiskHasNoRoomFor(t *testing.T) {
+	ctx := context.Background()
+	free := int64(1 << 30)
+	_, svc, client, _, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return free, nil }))
+	if res, err := svc.RssSync(ctx); err != nil || res.Grabbed != 0 || res.ReleasesEvaluated == 0 {
+		t.Fatalf("RSS with 1 GiB free = %+v, %v; want the release evaluated and not grabbed", res, err)
+	}
+	if added := client.snapshotAdded(); len(added) != 0 {
+		t.Fatalf("grabbed %v without room for it", added)
+	}
+	free = 1 << 40
+	if res, err := svc.RssSync(ctx); err != nil || res.Grabbed != 1 {
+		t.Fatalf("RSS with room = %+v, %v; want the release grabbed", res, err)
+	}
+}
+
+// An RSS sync that could not measure a movie folder's free space says so
+// in its command result, beside its counts.
+func TestRSSCommandReportsAMovieFolderItCouldNotMeasure(t *testing.T) {
+	st, svc, _, _, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(string) (int64, error) {
+		return 0, errors.New("statfs: input/output error")
+	}))
+	final := runCommand(t, st, svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandRssSync})
+	if final.Status != domain.CommandStatusCompleted || !strings.Contains(final.Message, "grabbed 0") ||
+		!strings.Contains(final.Message, "input/output error") {
+		t.Fatalf("RSS command = %s %q %q; want the counts and the failed measurement", final.Status, final.Message, final.Exception)
+	}
+}
+
+// One movie folder whose free space cannot be measured does not stop a
+// search of several movies: the others are still searched and grabbed,
+// and the failure is returned beside the count.
+func TestAMovieSearchContinuesPastAFolderItCannotMeasure(t *testing.T) {
+	ctx := context.Background()
+	st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(p string) (int64, error) {
+		if strings.Contains(p, "Zodiac") {
+			return 0, errors.New("statfs: input/output error")
+		}
+		return 1 << 40, nil
+	}))
+	zodiacDir := filepath.Join(filepath.Dir(movie.Path), "Zodiac (2007)")
+	if err := os.MkdirAll(zodiacDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.WriterDB().ExecContext(ctx, `INSERT INTO movies (tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, status,
+		minimum_availability, monitored, path, root_folder_path, quality_profile_id, original_language_id,
+		genres_json, ratings_json, images_json, added_at)
+		SELECT 1949, 'tt0443706', 'Zodiac', 'Zodiac', 'zodiac', 'zodiac', 2007, status, minimum_availability, 1, ?,
+		root_folder_path, quality_profile_id, original_language_id, '[]', '{}', '[]', added_at FROM movies WHERE id = ?`, zodiacDir, movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zodiac, _ := res.LastInsertId()
+	grabbed, err := svc.SearchMovies(ctx, []int64{zodiac, movie.ID}, false)
+	if grabbed != 1 || err == nil || !strings.Contains(err.Error(), "Zodiac") {
+		t.Fatalf("search = %d, %v; want Dune grabbed and Zodiac's folder reported", grabbed, err)
+	}
+	if added := client.snapshotAdded(); len(added) != 1 {
+		t.Fatalf("added = %v, want Dune's release", added)
+	}
+}
+
+// A movie folder that cannot be looked up (here, a path through a file) is
+// not measured on an ancestor: nothing is grabbed for it.
+func TestAMovieSearchDoesNotMeasureAnAncestorOfAFolderItCannotLookUp(t *testing.T) {
+	ctx := context.Background()
+	st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return 1 << 40, nil }))
+	file := filepath.Join(filepath.Dir(movie.Path), "not-a-folder")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET path = ? WHERE id = ?`, filepath.Join(file, "Dune (2021)"), movie.ID); err != nil {
+		t.Fatal(err)
+	}
+	if grabbed, err := svc.SearchMovies(ctx, []int64{movie.ID}, false); grabbed != 0 || err == nil {
+		t.Fatalf("search = %d, %v; want nothing grabbed and the lookup failure", grabbed, err)
+	}
+	if added := client.snapshotAdded(); len(added) != 0 {
+		t.Fatalf("grabbed %v for a folder it could not measure", added)
 	}
 }

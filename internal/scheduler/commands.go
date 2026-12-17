@@ -279,7 +279,13 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed), nil
+		msg := fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed)
+		if len(res.GrabErrors) > 0 {
+			// What kept releases from being grabbed, such as a movie folder
+			// whose free space could not be measured, is not a quiet feed.
+			msg += "; not grabbed: " + strings.Join(res.GrabErrors, "; ")
+		}
+		return msg, nil
 	})
 	r.RegisterHandler(CommandRenameFiles, func(ctx context.Context, cmd domain.Command) (string, error) {
 		var body RenameFilesBody

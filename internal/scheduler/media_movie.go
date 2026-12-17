@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
@@ -86,16 +85,12 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 			return a.s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), a.settings.mediaManagement)
 		}
 	}
-	if blocked := a.importSpace(ctx, p, movie, item); blocked != nil {
-		// Not an error of the poll: the job is blocked until there is room.
-		return job, importOutcome{err: blocked, title: "Import blocked"}, nil //nolint:nilerr // the outcome carries it
-	}
 	td := trackedFromJob(queueJob{DownloadJob: job}, liveProgress{}, false)
 	impRes, impErr := a.imp.ImportDownload(ctx, importer.ImportRequest{
 		DownloadID: item.DownloadID, DownloadClientID: p.cfg.ID, Host: p.clientHost, Title: sourceTitle,
 		SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: movie.ID, Protocol: item.Protocol,
 		CanMoveFiles: item.CanMoveFiles, Indexer: job.Indexer, TrackedDownload: &td, JobID: job.ID,
-		CheckReplacement: checkReplacement,
+		CheckReplacement: checkReplacement, CheckPlacement: a.placementSpace,
 	})
 	job, err := a.s.store.ReadQueries().GetDownloadJob(ctx, job.ID)
 	if err != nil {
@@ -130,38 +125,37 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 	return job, importOutcome{err: impErr, title: "Import failed"}, nil
 }
 
-// importSpace checks that the movie's folder has room for the download
-// and the configured reserve, as a TV import does: the download's bytes
-// count unless it is linked or moved within one filesystem. A free space
-// that cannot be measured blocks the import.
-func (a *movieAdapter) importSpace(ctx context.Context, p *clientPoll, movie domain.Movie, item download.DownloadItem) error {
+// placementSpace refuses a placement that would leave the destination's
+// filesystem with less than the configured reserve: the bytes a copy
+// places there count against it, a link on the same filesystem places
+// none. The job stays blocked until there is room.
+func (a *movieAdapter) placementSpace(_ context.Context, p importer.Placement) error {
 	mm := a.settings.mediaManagement
 	if mm.SkipFreeSpaceCheckWhenImporting {
 		return nil
 	}
-	dest := strings.TrimSpace(movie.Path)
-	if dest == "" {
-		dest = strings.TrimSpace(movie.RootFolderPath)
-	}
-	avail, err := a.s.measureAvailableSpaceForPath(resolveExistingAncestorOrClean(dest))
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
-	}
 	if mm.MinimumFreeSpaceWhenImporting > math.MaxInt64/(1024*1024) {
 		return fmt.Errorf("%w: movie import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, mm.MinimumFreeSpaceWhenImporting)
 	}
-	need := max(mm.MinimumFreeSpaceWhenImporting, 0) * 1024 * 1024
-	mappings, err := a.s.loadRemotePathMappings(ctx)
+	reserve := max(mm.MinimumFreeSpaceWhenImporting, 0) * 1024 * 1024
+	probe, _, err := resolveExistingPath(p.Destination)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
 	}
-	src := importer.ApplyRemotePathMappings(p.clientHost, item.OutputPath, mappings)
-	same, serr := a.s.isSameFilesystem(src, resolveExistingAncestorOrClean(dest))
-	if serr != nil || !same || (!a.settings.hardlinkEnabled && !item.CanMoveFiles) {
-		need += max(item.TotalSize, 0)
+	avail, err := a.s.measureAvailableSpaceForPath(probe)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
 	}
-	if avail < need {
-		return fmt.Errorf("%w: %d bytes free at %q, %d needed to import with the configured reserve", ErrInsufficientDiskSpace, avail, dest, need)
+	var placed int64
+	if p.Mode == importer.TransferModeCopy {
+		placed = max(p.Size, 0)
+	} else if same, serr := a.s.isSameFilesystem(p.Source, probe); serr != nil || !same {
+		// A link or move across filesystems is a copy.
+		placed = max(p.Size, 0)
+	}
+	if avail < reserve || placed > avail-reserve {
+		return fmt.Errorf("%w: %d bytes free at %q; the import places %d and keeps a reserve of %d",
+			ErrInsufficientDiskSpace, avail, p.Destination, placed, reserve)
 	}
 	return nil
 }
