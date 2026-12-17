@@ -1430,7 +1430,7 @@ func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
 
 // RescanMovie reconciles a movie's directory on disk with SQLite movie_files,
 // discovering new video files, lazily probing missing MediaInfo, and removing vanished DB entries.
-func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanResult, error) {
+func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanResult, retErr error) {
 	if imp.store == nil || imp.prober == nil {
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
 	}
@@ -1473,6 +1473,13 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if err != nil {
 		return nil, settleFailed(settled, err)
 	}
+	// Settling closed what it refused, so no later rescan reports it: a
+	// rescan that fails from here on reports it with its failure.
+	defer func() {
+		if retErr != nil {
+			retErr = settleFailed(settled, retErr)
+		}
+	}()
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movieID)); err != nil {
 		return nil, err
 	}

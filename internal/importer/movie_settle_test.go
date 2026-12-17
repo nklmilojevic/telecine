@@ -84,3 +84,55 @@ func TestAMovieSettleThatFailsReportsWhatItRefusedFirst(t *testing.T) {
 		t.Fatalf("old video = %q, %v; want it kept", got, err)
 	}
 }
+
+// A rescan whose settle refused a retirement, and that then fails, reports
+// the refusal with its failure: the refused op is closed, so no later
+// rescan would report it.
+func TestAMovieRescanThatFailsAfterSettlingReportsWhatItRefused(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTestEnv(t)
+	oldTime := env.now.Add(-time.Minute)
+	first := filepath.Join(env.downloadDir, "A", "Arrival.2016.720p.WEB-DL.x264-OLD.mkv")
+	generateTestVideo(t, first, 2, oldTime)
+	resOld, err := newTestImporter(env, func(cfg *importer.Config) { cfg.RecycleBinPath = "" }).ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-old", Title: "Arrival.2016.720p.WEB-DL.x264-OLD",
+		SourcePath: filepath.Dir(first), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.1080p.WEB-DL.x264-NEW.mkv")
+	generateTestVideo(t, next, 3, oldTime)
+	// The old video's retirement fails after the commit and is left open.
+	_, err = newTestImporter(env, func(cfg *importer.Config) {
+		cfg.RecycleBinPath = ""
+		cfg.FS = hookfs.New(func(op, from, _ string) error {
+			if op == "rename" && filepath.Base(from) == filepath.Base(resOld.DestinationPath) {
+				return &os.PathError{Op: op, Path: from, Err: syscall.EIO}
+			}
+			return nil
+		})
+	}).ImportDownload(ctx, importer.ImportRequest{
+		DownloadID: "dl-new", Title: "Arrival.2016.1080p.WEB-DL.x264-NEW",
+		SourcePath: filepath.Dir(next), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent,
+	})
+	if err == nil {
+		t.Fatal("import finished despite the failing retirement")
+	}
+	// The old video changed, so the rescan's settle refuses its retirement;
+	// the rescan then cannot probe what is there now.
+	if err := os.WriteFile(resOld.DestinationPath, []byte("edited meanwhile"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = newTestImporter(env, func(cfg *importer.Config) { cfg.RecycleBinPath = "" }).RescanMovie(ctx, env.movie.ID)
+	if err == nil {
+		t.Fatal("rescan succeeded; want the probe of the edited file to fail")
+	}
+	if !strings.Contains(err.Error(), "kept") || !strings.Contains(err.Error(), filepath.Base(resOld.DestinationPath)) {
+		t.Fatalf("rescan error = %v; want it to report the refused retirement of %q", err, resOld.DestinationPath)
+	}
+	if got, err := os.ReadFile(resOld.DestinationPath); err != nil || string(got) != "edited meanwhile" {
+		t.Fatalf("old video = %q, %v; want it kept", got, err)
+	}
+}

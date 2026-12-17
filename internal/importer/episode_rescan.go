@@ -29,7 +29,7 @@ import (
 // RescanSeries reconciles a series directory on disk with SQLite episode_files and episodes,
 // removing vanished episode_files (and clearing episodes.episode_file_id), lazily probing missing
 // MediaInfo on existing files, and indexing newly discovered episode files on disk.
-func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*RescanSeriesResult, error) {
+func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (_ *RescanSeriesResult, retErr error) {
 	if imp.store == nil {
 		return nil, fmt.Errorf("%w: store is required", ErrInvalidConfiguration)
 	}
@@ -81,6 +81,13 @@ func (imp *Importer) RescanSeries(ctx context.Context, series domain.Series) (*R
 	if err != nil {
 		return nil, settleFailed(settled, err)
 	}
+	// Settling closed what it refused, so no later rescan reports it: a
+	// rescan that fails from here on reports it with its failure.
+	defer func() {
+		if retErr != nil {
+			retErr = settleFailed(settled, retErr)
+		}
+	}()
 
 	diskFiles := make(map[string]os.FileInfo)
 	if _, statErr := os.Stat(seriesDir); statErr == nil {
