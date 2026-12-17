@@ -219,3 +219,73 @@ func TestAMovieSearchStopsWhenTheQueueCannotBeRead(t *testing.T) {
 		t.Fatalf("the client was sent %+v without a readable queue", added)
 	}
 }
+
+// An RSS sync that cannot read the queue grabs nothing, and its command
+// says why rather than reporting a sync that found nothing to grab.
+func TestAnRSSSyncCommandSaysTheQueueCouldNotBeRead(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openTestStore(t, tmp)
+	seedTestProfileAndMovie(t, st, filepath.Join(tmp, "movies"), "Dune", 2021, 438631, "tt1160419")
+	const hash = "0123456789ABCDEF0123456789ABCDEF01234567"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, buildTorznabFeedXML(torznabItemXML("Dune.2021.1080p.WEB-DL.x264-GRP", "guid-dune",
+			"magnet:?xt=urn:btih:"+hash, 1800*1024*1024, hash, 438631, 30)))
+	}))
+	t.Cleanup(srv.Close)
+	seedTorznabIndexer(t, st, "Torznab", srv.URL, 10)
+	row := seedMockDownloadClientRow(t, st, "qbit")
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: domain.DownloadClientKindQBittorrent, Name: row.Name, Enabled: true}}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := scheduler.NewCommandRunner(st, svc.EventBus(), scheduler.WithWorkerCount(1))
+	runner.RegisterServiceHandlers(svc)
+	if err := runner.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Stop()
+	if _, err := st.WriterDB().ExecContext(ctx, `ALTER TABLE download_jobs RENAME TO download_jobs_unreadable`); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{Name: scheduler.CommandRssSync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := waitCommandTerminal(t, runner, cmd.ID)
+	if !strings.Contains(final.Message+final.Exception, "list download jobs") {
+		t.Fatalf("RSS sync command = %s %q %q; want the queue read failure reported", final.Status, final.Message, final.Exception)
+	}
+	if added := client.snapshotAdded(); len(added) != 0 {
+		t.Fatalf("the client was sent %+v without a readable queue", added)
+	}
+}
+
+// A TV search that cannot read the queue grabs nothing either, and says
+// why.
+func TestATVSearchStopsWhenTheQueueCannotBeRead(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	w.indexer.offer(goldenFeedItem(w, title))
+	eps, err := w.st.ReadQueries().ListEpisodesBySeries(w.ctx, w.series.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.exec(`ALTER TABLE download_jobs RENAME TO download_jobs_unreadable`)
+	grabbed, err := w.svc.SearchEpisodes(w.ctx, []int64{eps[0].ID}, true)
+	if err == nil || !strings.Contains(err.Error(), "list download jobs") || grabbed != 0 {
+		t.Fatalf("search = %d, %v; want nothing grabbed and the queue read error", grabbed, err)
+	}
+	if added := w.client.snapshotAdded(); len(added) != 0 {
+		t.Fatalf("the client was sent %+v without a readable queue", added)
+	}
+	// With the queue readable, the same search grabs the release.
+	w.exec(`ALTER TABLE download_jobs_unreadable RENAME TO download_jobs`)
+	if grabbed, err := w.svc.SearchEpisodes(w.ctx, []int64{eps[0].ID}, true); err != nil || grabbed != 1 {
+		t.Fatalf("search with the queue readable = %d, %v; want the release grabbed", grabbed, err)
+	}
+}
