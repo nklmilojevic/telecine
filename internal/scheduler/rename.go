@@ -111,7 +111,8 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 
 		mf, convErr := movieFileFromSQLC(row)
 		if convErr != nil {
-			return renamed, convErr
+			failure = convErr
+			break
 		}
 
 		currentPath := strings.TrimSpace(mf.Path)
@@ -120,7 +121,8 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		}
 		resolvedCurrent, cerr := importer.EnsureContained(matchedRoot, currentPath)
 		if cerr != nil {
-			return renamed, cerr
+			failure = cerr
+			break
 		}
 
 		var matchedCFs []domain.CustomFormat
@@ -146,7 +148,8 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		ext := filepath.Ext(resolvedCurrent)
 		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
-			return renamed, serr
+			failure = serr
+			break
 		}
 		budget := nameBudget(ext, subs)
 		// The movie's folder is always in the path: a name with no room
@@ -154,22 +157,26 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		// empty.
 		rawDest, derr := withExtension(builder.BuildFilePath(movieForBuild, mf, budget, matchedCFs), budget, ext)
 		if derr != nil {
-			return renamed, derr
+			failure = derr
+			break
 		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
-			return renamed, derr
+			failure = derr
+			break
 		}
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
 		if conflict != nil {
-			return renamed, conflict
+			failure = conflict
+			break
 		}
 
 		rel, err := filepath.Rel(resolvedMovieDir, resolvedDest)
 		if err != nil {
-			return renamed, err
+			failure = err
+			break
 		}
 		oldRel := mf.RelativePath
 		mf.Path = resolvedDest
