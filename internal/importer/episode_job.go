@@ -489,8 +489,10 @@ func (imp *Importer) SettleMovie(ctx context.Context, lock *fsjournal.MediaLock,
 	if len(allowedDirs) == 0 {
 		allowedDirs = imp.cfg.AllowedDownloadDirs
 	}
-	_, err = imp.journal(roots, allowedDirs).Settle(ctx, lock)
-	return err
+	if settled, err := imp.journal(roots, allowedDirs).Settle(ctx, lock); err != nil {
+		return settleFailed(settled, err)
+	}
+	return nil
 }
 
 // ErrEpisodeDownloadUnproven means nothing proves a TV download's import as
