@@ -69,3 +69,23 @@ func TestPinnedByFlagsReadsTheInodeFlagsWhereStatxDoesNotReportThem(t *testing.T
 		t.Fatalf("pinnedByFlags = %v, %v; want false, nil", pinned, err)
 	}
 }
+
+// A file the service may write but not read, in a folder it may write, is
+// one a permanent delete can remove; where its flags must be read through
+// FS_IOC_GETFLAGS, that is not refused for want of read access.
+func TestPinnedByFlagsReadsAWriteOnlyFileWhereStatxIsDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file without read permission")
+	}
+	statxFails(t, unix.EPERM)
+	path := filepath.Join(t.TempDir(), "movie.mkv")
+	if err := os.WriteFile(path, []byte("video"), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	if pinned, err := pinnedByFlags(path); err != nil || pinned {
+		t.Fatalf("pinnedByFlags = %v, %v; want false, nil", pinned, err)
+	}
+	if b, err := os.Stat(path); err != nil || b.Size() != 5 {
+		t.Fatalf("file after the check: %v, %v; want it unchanged", b, err)
+	}
+}

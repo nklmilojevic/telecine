@@ -41,7 +41,17 @@ func pinnedByInodeFlags(path string) (bool, error) {
 	if mode := st.Mode & unix.S_IFMT; mode != unix.S_IFREG && mode != unix.S_IFDIR {
 		return false, nil
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	const openFlags = unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
+	fd, err := unix.Open(path, unix.O_RDONLY|openFlags, 0)
+	if errors.Is(err, unix.EACCES) && st.Mode&unix.S_IFMT == unix.S_IFREG {
+		// A file the service may only write is opened for appending, which
+		// neither truncates nor writes it. Only an immutable file refuses
+		// that with EPERM, so the refusal is the flag.
+		fd, err = unix.Open(path, unix.O_WRONLY|unix.O_APPEND|openFlags, 0)
+		if errors.Is(err, unix.EPERM) {
+			return true, nil
+		}
+	}
 	if err != nil {
 		return false, err
 	}
