@@ -333,7 +333,9 @@ func executeImportRadarr(
 				return err
 			}
 			missing, err := radarrimport.MissingFiles(snap, func() (bool, error) {
-				return store.HasQualityProfileInFile(ctx, dest.DBPath, domain.MediaTypeMovie)
+				ok, err := store.HasQualityProfileInFile(ctx, dest.DBPath, domain.MediaTypeMovie)
+				// The destination's path may hold its secrets.
+				return ok, config.NewRedactor(append(dest.Secrets(), impOpts.APIKey)...).RedactError(err)
 			})
 			if err != nil {
 				return err

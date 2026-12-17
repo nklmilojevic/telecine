@@ -963,11 +963,11 @@ func (j *Journal) recycleProbeDir(o *op) (string, error) {
 // removals durable. The bin is not swept at startup, so a rollback must
 // take its probe away. Only an empty regular file is removed: a probe
 // never holds bytes, so whatever else has the name is left alone. A
-// rollback also syncs the directories a probe enters, beside the file and
-// in the bin, even when no probe is left, since an earlier attempt may
-// have removed the probe and then failed to sync its directory. It leaves
-// the bin's other directories alone: the probe never entered them, and one
-// the service may search but not open would hold the group open forever.
+// rollback also syncs the bin directory a probe enters even when no probe
+// is left, since an earlier attempt may have removed the probe and then
+// failed to sync it; startup sweeps one beside the file, which needs no
+// such retry. It leaves every other directory alone: one the service may
+// search but not open would hold the group open forever.
 func (j *Journal) removeRecycleProbes(o *op, rollback bool) error {
 	root, err := j.rootOf(o.recycle)
 	if err != nil {
@@ -999,7 +999,7 @@ func (j *Journal) removeRecycleProbes(o *op, rollback bool) error {
 			}
 			removed = true
 		}
-		if !removed && (!rollback || (i != 0 && dir != probed)) {
+		if !removed && (!rollback || i == 0 || dir != probed) {
 			continue
 		}
 		if err := syncDirs(j.fs, dir); err != nil && (removed || !errors.Is(err, fs.ErrNotExist)) {
@@ -1269,7 +1269,7 @@ func (j *Journal) restore(o *op, cause error) error {
 		return err
 	}
 	if taken && !sameEntry(fsys, srcInfo, holdInfo) {
-		return &refusal{err: errors.Join(cause, fmt.Errorf("%q is occupied; kept at %q", o.src, o.hold))}
+		return j.keptInHold(o, fmt.Errorf("%q is occupied; kept at %q", o.src, o.hold), cause)
 	}
 	if taken {
 		// A link-fallback restore stopped before its unlink.
@@ -1280,7 +1280,7 @@ func (j *Journal) restore(o *op, cause error) error {
 			// Only a replacing rename is left, and another program may
 			// have created o.src since it was found free: the file stays
 			// held rather than risk replacing that one.
-			return &refusal{err: errors.Join(cause, fmt.Errorf("cannot put %q back without replacing: %w; kept at %q", o.src, err, o.hold))}
+			return j.keptInHold(o, fmt.Errorf("cannot put %q back without replacing: %w; kept at %q", o.src, err, o.hold), cause)
 		}
 	}
 	if err != nil {
@@ -1290,6 +1290,17 @@ func (j *Journal) restore(o *op, cause error) error {
 		return err
 	}
 	return cause
+}
+
+// keptInHold refuses an op whose file stays in its hold. The move into the
+// hold is flushed first: the refusal closes the op, so a crash that undid
+// the move would leave the file where the report does not say it is. A
+// failed flush is returned for a retry.
+func (j *Journal) keptInHold(o *op, why, cause error) error {
+	if err := syncDirs(j.fs, filepath.Dir(o.hold), filepath.Dir(o.src)); err != nil {
+		return err
+	}
+	return &refusal{err: errors.Join(cause, why)}
 }
 
 // undo reverses one non-destructive op of a group that never committed. It
