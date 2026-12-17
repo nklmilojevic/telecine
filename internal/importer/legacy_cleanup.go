@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -29,9 +31,11 @@ const (
 // convertLegacyCleanup turns each pending-cleanup list an import left before
 // imports ran on the file journal into one committed journal group, removing
 // the list in the same transaction, so recovery finishes it. A list is
-// converted only when every entry is proven as recovery
-// will check it: the keeper is a catalogued file of the media that still
-// holds the recorded bytes, and each file to remove still holds its own. A
+// converted only when every entry is proven as recovery will check it: a
+// video's keeper is a catalogued file of the media, a subtitle's keeper is
+// inside the media's folder and the episode video it was recorded for still
+// verifies, every keeper still holds the recorded bytes, and each file to
+// remove still holds its own. A
 // list with any entry startup cannot prove, or cannot read, is left in place
 // and reported; it keeps the download from being removed by its client and
 // the media's files from being changed until the user resolves it. So is
@@ -85,7 +89,7 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 	reserved := make(map[string]bool)
 	for _, op := range open {
 		if op.RecycleTo != "" {
-			reserved[physicalPath(op.RecycleTo)] = true
+			reserved[reservationKey(op.RecycleTo)] = true
 		}
 	}
 	plan := legacyPlan{imp: imp, roots: withResolved(rootFolders), bins: bins, binErrs: binErrs, reserved: reserved}
@@ -108,7 +112,7 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 			continue
 		}
 		settled, why, err := plan.publishVerifiedStages(ctx, j, media, actions)
-		report.Problems = append(report.Problems, settled.Problems...)
+		addSettled(&report, settled)
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", row.Key, err)
 		} else if why != "" {
@@ -129,7 +133,7 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 		}
 		for _, op := range ops {
 			if op.RecycleTo != "" {
-				reserved[physicalPath(op.RecycleTo)] = true
+				reserved[reservationKey(op.RecycleTo)] = true
 			}
 		}
 		report.Problems = append(report.Problems, r.Problems...)
@@ -137,8 +141,18 @@ func (imp *Importer) convertLegacyCleanup(ctx context.Context, rootFolders []str
 	return report, nil
 }
 
-// createDirSynced creates dir and its missing ancestors, syncing the parent
-// of each one it creates.
+// addSettled adds what a settle did to report: the groups it finished are
+// not left for the recovery that reports them later.
+func addSettled(report *fsjournal.Report, settled fsjournal.Report) {
+	report.Problems = append(report.Problems, settled.Problems...)
+	report.RolledBack += settled.RolledBack
+	report.RolledForward += settled.RolledForward
+}
+
+// createDirSynced creates dir and its missing ancestors, then syncs the
+// parent of dir and of each ancestor, so an entry an earlier run created
+// but failed to sync is synced now. Of an ancestor that existed, a parent
+// the service cannot read is passed, as the journal passes one.
 func createDirSynced(dir string) error {
 	dir = filepath.Clean(dir)
 	var missing []string
@@ -155,6 +169,14 @@ func createDirSynced(dir string) error {
 			return err
 		}
 		if err := syncDir(filepath.Dir(missing[i])); err != nil {
+			return err
+		}
+	}
+	for p := dir; filepath.Dir(p) != p; p = filepath.Dir(p) {
+		if slices.Contains(missing, p) {
+			continue
+		}
+		if err := syncDir(filepath.Dir(p)); err != nil && (p == dir || !errors.Is(err, fs.ErrPermission)) {
 			return err
 		}
 	}
@@ -184,7 +206,7 @@ func (action pendingCleanupAction) subtitleCleanup() bool {
 }
 
 // syncDir flushes a directory's entries.
-func syncDir(dir string) error {
+var syncDir = func(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -230,6 +252,13 @@ func physicalPath(path string) string {
 	}
 }
 
+// reservationKey is how a bin entry an op will recycle into is reserved: by
+// physical path, case-folded, since the bin may be on a case-insensitive
+// filesystem where names that differ only in case are one entry.
+func reservationKey(path string) string {
+	return strings.ToLower(physicalPath(path))
+}
+
 func samePath(a, b string) bool {
 	if filepath.Clean(a) == filepath.Clean(b) {
 		return true
@@ -245,7 +274,7 @@ type legacyPlan struct {
 	bins    recycleBins
 	binErrs map[string]error
 	// reserved holds the bin entries open groups will recycle into, by
-	// physical path.
+	// reservationKey.
 	reserved map[string]bool
 }
 
@@ -318,7 +347,31 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 	proofs := make(videoProofs)
 	var ops []fsjournal.LegacyOp
 	var roots []string
+	rolledBack := make(map[[2]string]bool)
 	for _, a := range actions {
+		if p.replacementRolledBack(ctx, media, lib, a, proofs) {
+			rolledBack[[2]string{filepath.Clean(a.KeepPath), filepath.Clean(a.SidecarStagePath)}] = true
+		}
+	}
+	for _, a := range actions {
+		if a.SidecarStagePath != "" && rolledBack[[2]string{filepath.Clean(a.KeepPath), filepath.Clean(a.SidecarStagePath)}] {
+			if a.Kind != pendingCleanupKindReplaced {
+				// The paired source removal: the download keeps the new
+				// subtitle the replacement never installed.
+				continue
+			}
+			// The replacement stopped before it moved the old subtitle
+			// aside: the old one stays, and a staged copy of the new one
+			// goes only where the download proves a copy of its bytes.
+			stage, why := p.rolledBackStage(ctx, a, actions)
+			if why != "" {
+				return nil, nil, why
+			}
+			if stage != nil {
+				ops = append(ops, *stage)
+			}
+			continue
+		}
 		op := fsjournal.LegacyOp{Src: filepath.Clean(a.Path), Dst: filepath.Clean(a.KeepPath), SrcID: fsjournal.Identity(a.Identity), Kind: fsjournal.KindRetire}
 		if a.Kind == pendingCleanupKindSource {
 			op.Kind = fsjournal.KindRemoveSource
@@ -358,6 +411,12 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				return nil, nil, fmt.Sprintf("moved source %q was not proven to match its copy %q", a.Path, a.KeepPath)
 			}
 			op.Hold = a.sourceHoldPath(op.Src)
+			if !mayExist(op.Hold) && !mayExist(filepath.Dir(op.Hold)) && holdsOther(ctx, op.Src, a.Identity.ContentHash) {
+				// The old code removed the original, and a later download
+				// put another file at its name: nothing of the original is
+				// left to remove, and the file there now is not touched.
+				continue
+			}
 			// The hold first: the download may have written another file
 			// at the source's name since, which replay leaves alone.
 			found, why := foundHolding(ctx, a.Identity.ContentHash, op.Hold, op.Src)
@@ -414,23 +473,35 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				break
 			}
 			// The journal follows no symlink below the bin, so the target is
-			// named as it resolves; it must still be in the bin.
-			target := physicalPath(legacyRecycleBase(root, logical, bin))
-			if realBin := physicalPath(bin); target != realBin && !isWithinDir(realBin, target) {
-				return nil, nil, fmt.Sprintf("recycle target for %q resolves to %q, outside the bin %q", a.Path, target, realBin)
+			// named as it resolves; it must still be in the bin, and a
+			// dangling symlink on its way names no directory replay could
+			// recycle into.
+			target, err := EnsureContained(bin, legacyRecycleBase(root, logical, bin))
+			if err != nil {
+				return nil, nil, fmt.Sprintf("recycle target for %q: %v", a.Path, err)
 			}
-			target, err := p.imp.freeRecycleTarget(target, func(path string) bool {
-				path = physicalPath(path)
-				return p.reserved[path] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo != "" && physicalPath(o.RecycleTo) == path })
+			target, err = p.imp.freeRecycleTarget(target, func(path string) bool {
+				key := reservationKey(path)
+				return p.reserved[key] || slices.ContainsFunc(ops, func(o fsjournal.LegacyOp) bool { return o.RecycleTo != "" && reservationKey(o.RecycleTo) == key })
 			})
 			if err != nil {
 				return nil, nil, err.Error()
+			}
+			// Replay parks the original before it publishes into the bin, so
+			// a bin it cannot write to, as on a read-only mount, would leave
+			// an open group serving cannot start past.
+			if dir := nearestExistingDir(filepath.Dir(target)); unix.Access(dir, unix.W_OK|unix.X_OK) != nil {
+				return nil, nil, fmt.Sprintf("recycle target for %q: %q cannot be written to", a.Path, dir)
 			}
 			op.RecycleTo = target
 		}
 		ops = append(ops, op)
 		if a.Kind == pendingCleanupKindReplaced && a.SidecarStagePath != "" {
-			if stage, ok := stagedPromotionCopy(ctx, a); ok {
+			stage, ok, why := stagedPromotionCopy(ctx, a)
+			if why != "" {
+				return nil, nil, why
+			}
+			if ok {
 				ops = append(ops, stage)
 			}
 		}
@@ -462,7 +533,9 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 	var lib *legacyLibrary
 	proofs := make(videoProofs)
 	for _, a := range actions {
-		if a.SidecarStagePath == "" || a.BoundVideo == nil || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "" ||
+		// Only the replacement publishes its stage: a paired source action
+		// names the incoming subtitle, not the old one's backup.
+		if a.Kind != pendingCleanupKindReplaced || a.SidecarStagePath == "" || a.BoundVideo == nil || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "" ||
 			a.Identity.ContentHash == "" || promotionCompleted(ctx, a) {
 			continue
 		}
@@ -474,9 +547,14 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 			lib = &l
 		}
 		stage, dest := filepath.Clean(a.SidecarStagePath), filepath.Clean(a.KeepPath)
+		if restored, err := p.restoreRolledBackBackup(ctx, j, lock, media, *lib, a, proofs); err != nil {
+			return settled, fmt.Sprintf("restore the previous subtitle %q at %q: %v", a.Path, dest, err), nil
+		} else if restored {
+			continue
+		}
 		if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) ||
 			rootOf(lib.dirs, stage) == "" || rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" ||
-			holdsDigest(ctx, stage, a.KeepIdentity.ContentHash) != "" || holdsDigest(ctx, a.Path, a.Identity.ContentHash) != "" ||
+			!a.KeepIdentity.verifies(ctx, stage) || holdsDigest(ctx, a.Path, a.Identity.ContentHash) != "" ||
 			p.boundVideoChanged(ctx, media, *lib, a.BoundVideo, proofs) != nil {
 			continue
 		}
@@ -485,6 +563,69 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 		}
 	}
 	return settled, "", nil
+}
+
+// replacementRolledBack reports whether a is a subtitle replacement that
+// provably stopped before it changed anything: the subtitle's path still
+// holds the old subtitle, as recorded, beside the video the replacement was
+// recorded for.
+func (p legacyPlan) replacementRolledBack(ctx context.Context, media fsjournal.Media, lib legacyLibrary, a pendingCleanupAction, proofs videoProofs) bool {
+	if a.Kind != pendingCleanupKindReplaced || a.SidecarStagePath == "" || a.BoundVideo == nil || media.Type != fsjournal.MediaSeries ||
+		a.Identity.ContentHash == "" || a.KeepIdentity == nil || a.KeepIdentity.ContentHash == "" {
+		return false
+	}
+	dest := filepath.Clean(a.KeepPath)
+	if rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" || rootOf(lib.dirs, filepath.Clean(a.SidecarStagePath)) == "" {
+		return false
+	}
+	return a.Identity.verifies(ctx, dest) && p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) == nil
+}
+
+// rolledBackStage is the removal of the stage a rolled-back replacement a
+// left, when its paired source removal in actions names a download file
+// that still holds the same bytes, or nil when there is no stage. A stage
+// that may be the only copy of the new subtitle keeps the list.
+func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction, actions []pendingCleanupAction) (*fsjournal.LegacyOp, string) {
+	stage := filepath.Clean(a.SidecarStagePath)
+	if _, err := os.Lstat(stage); errors.Is(err, fs.ErrNotExist) {
+		return nil, ""
+	} else if err != nil {
+		return nil, fmt.Sprintf("inspect subtitle stage %q: %v", stage, err)
+	}
+	id, err := captureFileIdentity(ctx, stage)
+	if err != nil || id.ContentHash != a.KeepIdentity.ContentHash {
+		return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is not the recorded new subtitle; move it away if it is not needed", a.KeepPath, stage)
+	}
+	for _, src := range actions {
+		if src.Kind == pendingCleanupKindSource && filepath.Clean(src.KeepPath) == filepath.Clean(a.KeepPath) &&
+			filepath.Clean(src.SidecarStagePath) == stage && holdsDigest(ctx, src.Path, id.ContentHash) == "" {
+			return &fsjournal.LegacyOp{Kind: fsjournal.KindRemove, Src: stage, SrcID: fsjournal.Identity(id)}, ""
+		}
+	}
+	return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q may be the only copy of the new subtitle; move it beside its video or away", a.KeepPath, stage)
+}
+
+// restoreRolledBackBackup puts back the old subtitle of a replacement that
+// stopped after moving it aside and before staging the new one: nothing is
+// at the subtitle's path or the stage, and the backup holds the old
+// subtitle as recorded. The download still holds the new one.
+func (p legacyPlan) restoreRolledBackBackup(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, media fsjournal.Media, lib legacyLibrary, a pendingCleanupAction, proofs videoProofs) (bool, error) {
+	stage, dest, backup := filepath.Clean(a.SidecarStagePath), filepath.Clean(a.KeepPath), filepath.Clean(a.Path)
+	for _, path := range []string{dest, stage} {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+	}
+	if rootOf(lib.dirs, dest) == "" || rootOf(p.roots, dest) == "" || rootOf(lib.dirs, backup) == "" ||
+		!a.Identity.verifies(ctx, backup) {
+		return false, nil
+	}
+	if p.boundVideoChanged(ctx, media, lib, a.BoundVideo, proofs) != nil {
+		// Without the video it was recorded for, the replacement is not
+		// known to have stopped where this restores it from.
+		return false, nil //nolint:nilerr // an unverified video means no restore, not a failure
+	}
+	return true, publishStage(ctx, j, lock, backup, dest)
 }
 
 func publishStage(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, stage, dest string) (err error) {
@@ -514,6 +655,17 @@ func publishStage(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.Med
 	return err
 }
 
+// verifies reports whether the regular file at path is the one id recorded:
+// the same inode, size and modification time, holding the same bytes.
+func (id fileIdentity) verifies(ctx context.Context, path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	ok, err := id.matchesFile(ctx, path, info)
+	return err == nil && ok
+}
+
 // promotionCompleted reports whether an interrupted subtitle replacement
 // installed its new subtitle: the destination holds the recorded new content.
 func promotionCompleted(ctx context.Context, a pendingCleanupAction) bool {
@@ -529,17 +681,25 @@ func promotionCompleted(ctx context.Context, a pendingCleanupAction) bool {
 }
 
 // stagedPromotionCopy retires the staged copy a completed subtitle
-// replacement may have left, when it holds the installed content.
-func stagedPromotionCopy(ctx context.Context, a pendingCleanupAction) (fsjournal.LegacyOp, bool) {
+// replacement may have left, when it holds the installed content. No stage
+// needs nothing; a stage that cannot be read, or holds anything else, is
+// kept and named, so the list stays.
+func stagedPromotionCopy(ctx context.Context, a pendingCleanupAction) (fsjournal.LegacyOp, bool, string) {
 	stage := filepath.Clean(a.SidecarStagePath)
+	if _, err := os.Lstat(stage); errors.Is(err, fs.ErrNotExist) {
+		return fsjournal.LegacyOp{}, false, ""
+	}
 	id, err := captureFileIdentity(ctx, stage)
-	if err != nil || id.ContentHash != a.KeepIdentity.ContentHash {
-		return fsjournal.LegacyOp{}, false
+	if err != nil {
+		return fsjournal.LegacyOp{}, false, fmt.Sprintf("the leftover subtitle stage %q of %q cannot be verified: %v; move it away if it is not needed", stage, a.KeepPath, err)
+	}
+	if id.ContentHash != a.KeepIdentity.ContentHash {
+		return fsjournal.LegacyOp{}, false, fmt.Sprintf("the leftover subtitle stage %q is not the subtitle installed at %q; move it away if it is not needed", stage, a.KeepPath)
 	}
 	return fsjournal.LegacyOp{
 		Kind: fsjournal.KindRetire, Src: stage, Dst: filepath.Clean(a.KeepPath),
 		SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(*a.KeepIdentity),
-	}, true
+	}, true, ""
 }
 
 // The scheduler keyed each planned transfer list by client, series and
@@ -643,7 +803,7 @@ func (e legacyPendingSidecar) settle() (fsjournal.Problem, bool) {
 	_, destErr := os.Lstat(e.DestPath)
 	if _, err := os.Lstat(backup); err == nil && errors.Is(destErr, fs.ErrNotExist) {
 		return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
-			"an interrupted subtitle replacement left the previous subtitle at %q; rename it to %q or install %q there; the download stays in its client until then",
+			"an interrupted subtitle replacement left the previous subtitle at %q; renaming it to %q restores it, but the download stays in its client until %q is installed there or removed from the download",
 			backup, e.DestPath, e.SourcePath)}, true
 	}
 	if sourceGone {
@@ -732,6 +892,33 @@ func holdsDigest(ctx context.Context, path, digest string) string {
 	return ""
 }
 
+// nearestExistingDir returns dir, or its nearest ancestor that exists.
+func nearestExistingDir(dir string) string {
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); err == nil || filepath.Dir(p) == p {
+			return p
+		}
+	}
+}
+
+// mayExist reports whether path may exist; an error inspecting it is
+// not proof of absence, so it counts as existing.
+func mayExist(path string) bool {
+	_, err := os.Lstat(path)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// holdsOther reports whether path is proven to be a regular file holding
+// other content than digest: read in full without error.
+func holdsOther(ctx context.Context, path, digest string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	got, err := computeFileContentHash(ctx, path, info)
+	return err == nil && got != digest
+}
+
 // foundHolding reports whether any of paths exists, and returns why when the
 // first that does not hold digest.
 func foundHolding(ctx context.Context, digest string, paths ...string) (bool, string) {
@@ -804,9 +991,11 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 	} else if err != nil {
 		return nil, fmt.Sprintf("read %q: %v", dir, err)
 	}
-	// held are the holds with an original parked in them; emptied are those
-	// the old code unlinked its original from and stopped before removing.
-	var held, emptied []string
+	// held are the holds with an original parked in them; the others may
+	// be ones the old code unlinked its original from and stopped before
+	// removing. Only a hold whose name this action derives is listed, so an
+	// unrelated hold the service cannot read stops nothing.
+	var held, others []string
 	for _, e := range entries {
 		if !e.IsDir() || !fsjournal.IsHoldDir(e.Name()) {
 			continue
@@ -818,15 +1007,9 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Sprintf("inspect hold %q: %v", holdDir, err)
 		}
-		inside, err := os.ReadDir(holdDir)
-		if err != nil {
-			return nil, fmt.Sprintf("read hold %q: %v", holdDir, err)
-		}
-		if len(inside) == 0 {
-			emptied = append(emptied, e.Name())
-		}
+		others = append(others, e.Name())
 	}
-	if len(held) == 0 && len(emptied) == 0 {
+	if len(held) == 0 && len(others) == 0 {
 		return nil, ""
 	}
 	copies, why := p.legacyRecycleCopies(logical, bin)
@@ -837,8 +1020,17 @@ func (p legacyPlan) legacyRecycleHold(ctx context.Context, a pendingCleanupActio
 		for _, spelling := range uniquePaths(src, physicalPath(src)) {
 			name := filepath.Base(filepath.Dir(newPendingCleanupAction(pendingCleanupKindSource, "", 0, nil, spelling, copied, a.Identity).sourceHoldPath(spelling)))
 			parked := slices.Contains(held, name)
-			if !parked && !slices.Contains(emptied, name) {
-				continue
+			if !parked {
+				if !slices.Contains(others, name) {
+					continue
+				}
+				inside, err := os.ReadDir(filepath.Join(dir, name))
+				if err != nil {
+					return nil, fmt.Sprintf("read hold %q: %v", filepath.Join(dir, name), err)
+				}
+				if len(inside) > 0 {
+					continue
+				}
 			}
 			hold := filepath.Join(dir, name, base)
 			if !parked {
@@ -968,14 +1160,16 @@ func (imp *Importer) recycleBins(ctx context.Context) recycleBins {
 }
 
 // SeriesRecycleBin returns the recycle bin serving recycles series files
-// into: the TV media management setting's when it names one, even as
-// empty, and otherwise movieBin, with movieErr, the error resolving it met.
+// into. A TV media management setting that sets a recycle bin field, even
+// to an empty string, decides it: empty disables recycling, so deleted
+// series files are removed for good. Only when neither TV field is set does
+// it return movieBin and movieErr, the error resolving the movie bin met.
 func SeriesRecycleBin(ctx context.Context, q *sqlc.Queries, movieBin string, movieErr error) (string, error) {
 	row, err := q.GetSetting(ctx, "tv_mediamanagement")
 	if errors.Is(err, sql.ErrNoRows) || err == nil && strings.TrimSpace(row.ValueJson) == "" {
 		return movieBin, movieErr
 	} else if err != nil {
-		return "", err
+		return "", fmt.Errorf("read tv_mediamanagement setting: %w", err)
 	}
 	var tv struct {
 		RecycleBin     *string `json:"recycleBin"`
@@ -1001,7 +1195,7 @@ func MovieRecycleBin(ctx context.Context, q *sqlc.Queries) (string, error) {
 		return "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("read mediamanagement setting: %w", err)
 	}
 	var mm struct {
 		RecycleBin     string `json:"recycleBin"`

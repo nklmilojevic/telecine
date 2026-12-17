@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -78,6 +79,23 @@ func nameBudget(ext string, matches []sidecarMatch) string {
 		return ext
 	}
 	return "." + strings.Repeat("_", n-1)
+}
+
+// shorterNameBudgets lists the name budgets shorter than budget, longest
+// first: one for each distinct sidecar tail longer than ext, then ext.
+func shorterNameBudgets(ext string, matches []sidecarMatch, budget string) []string {
+	var lengths []int
+	for _, m := range matches {
+		if n := len(m.tail); n > len(ext) && n < len(budget) {
+			lengths = append(lengths, n)
+		}
+	}
+	slices.Sort(lengths)
+	out := make([]string, 0, len(lengths)+1)
+	for _, n := range slices.Backward(slices.Compact(lengths)) {
+		out = append(out, "."+strings.Repeat("_", n-1))
+	}
+	return append(out, ext)
 }
 
 // fitSidecars splits the sidecars of the video at path, which ends in ext,

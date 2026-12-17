@@ -273,9 +273,10 @@ func newEnv(t *testing.T, sc scenario) *env {
 	}); err != nil {
 		t.Fatalf("seed catalog: %v", err)
 	}
-	// Copying committed WAL bytes keeps what a running OS still sees, so
-	// the restart cannot show a journal write that was not durable. These
-	// triggers reject any such write instead.
+	// Copying the WAL keeps every commit the OS can see, even one SQLite
+	// did not sync, so the copy alone cannot tell an unsynced journal
+	// commit from a durable one. These triggers reject any file_ops write
+	// made without synchronous=FULL instead.
 	if _, err := st.WriterDB().ExecContext(context.Background(), `
 		CREATE TRIGGER require_durable_file_op_insert
 		BEFORE INSERT ON file_ops
@@ -558,22 +559,27 @@ func (e *env) checkRecovered(when string, report fsjournal.Report, committed boo
 			}
 		}
 	}
-	cat := catalog(e.t, e.st)
+	entries, wantFiles, wantDirs := e.sc.before, digests(e.sc.files), e.sc.oldDirs
+	if committed {
+		entries, wantFiles, wantDirs = e.sc.after, digests(e.sc.final), e.sc.newDirs
+	}
+	wantCat := catalogOf(entries)
 	rows, err := e.st.ReadQueries().ListMovieFilesByMovie(context.Background(), movieID)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if len(rows) != len(cat) {
-		e.t.Fatalf("%s: I1: %d catalog rows for %d paths", when, len(rows), len(cat))
-	}
-	for p, digest := range cat {
-		if entry, ok := tree[p]; !ok || entry.Dir || entry.Content != digest {
-			e.t.Fatalf("%s: I1: catalog row %q does not match disk (%+v)", when, p, entry)
+	cat := make(map[string]string, len(rows))
+	for _, row := range rows {
+		cat[row.Path] = row.ReleaseGroup
+		if entry, ok := tree[row.Path]; !ok || entry.Dir || entry.Content != row.ReleaseGroup {
+			e.t.Fatalf("%s: I1: catalog row %q does not match disk (%+v)", when, row.Path, entry)
+		}
+		if i := slices.IndexFunc(entries, func(c catalogEntry) bool { return c.Path == row.Path }); i >= 0 && row.Size != int64(len(entries[i].Content)) {
+			e.t.Fatalf("%s: I1: catalog row %q records size %d, want %d", when, row.Path, row.Size, len(entries[i].Content))
 		}
 	}
-	wantCat, wantFiles, wantDirs := catalogOf(e.sc.before), digests(e.sc.files), e.sc.oldDirs
-	if committed {
-		wantCat, wantFiles, wantDirs = catalogOf(e.sc.after), digests(e.sc.final), e.sc.newDirs
+	if len(rows) != len(cat) {
+		e.t.Fatalf("%s: I1: %d catalog rows for %d paths", when, len(rows), len(cat))
 	}
 	if got := files(tree); !maps.Equal(cat, wantCat) || !maps.Equal(got, wantFiles) {
 		e.t.Fatalf("%s: committed=%v but recovery left\ncatalog %v\nfiles %v\nwant %v", when, committed, cat, got, wantFiles)
@@ -818,11 +824,24 @@ func TestRecoveryKeepsTheOldFileWhenACommittedKeeperWasReplaced(t *testing.T) {
 	if err := g.Commit(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	// Same bytes on another inode: not the keeper the group committed.
+	// Same bytes, size and mtime on another inode: not the keeper the
+	// group committed.
+	committed, err := e.ffs.Lstat("/library/M/new.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := e.ffs.Remove("/library/M/new.mkv"); err != nil {
 		t.Fatal(err)
 	}
 	e.ffs.WriteFile("/library/M/new.mkv", []byte("new"))
+	e.ffs.SetModTime("/library/M/new.mkv", committed.ModTime())
+	replaced, err := e.ffs.Lstat("/library/M/new.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replaced.Size() != committed.Size() || !replaced.ModTime().Equal(committed.ModTime()) || e.ffs.SysID(replaced) == e.ffs.SysID(committed) {
+		t.Fatalf("replacement differs by more than its inode: %v %v", committed, replaced)
+	}
 	e.ffs.Crash()
 	e.lock.Unlock()
 	report, err := e.j.Recover(ctx)

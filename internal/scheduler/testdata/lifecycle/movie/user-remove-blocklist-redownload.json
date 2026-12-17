@@ -4,18 +4,31 @@
     "catalog": [],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP"
       ],
       "marked": null,
       "removed": null
     },
     "events": [
-      "queue/updated"
+      {
+        "event": "queue/updated",
+        "resource": [
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 2001498887,
+            "state": "queued",
+            "status": "ok",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
       {
         "data_json": {
+          "category": "movies",
           "downloadClient": "qbit",
           "downloadClientId": "1",
           "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -104,6 +117,7 @@
     ],
     "queue": [
       {
+        "queueId": 2001498887,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -142,18 +156,31 @@
     "catalog": [],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP"
       ],
       "marked": null,
       "removed": null
     },
     "events": [
-      "queue/sync"
+      {
+        "event": "queue/sync",
+        "resource": [
+          {
+            "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+            "movieId": 1,
+            "queueId": 2001498887,
+            "state": "downloading",
+            "status": "ok",
+            "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
       {
         "data_json": {
+          "category": "movies",
           "downloadClient": "qbit",
           "downloadClientId": "1",
           "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -234,6 +261,7 @@
     "notifications": null,
     "queue": [
       {
+        "queueId": 2001498887,
         "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
         "downloadClientId": 1,
         "title": "Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -304,7 +332,8 @@
     "catalog": [],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP",
+        "Dune.2021.1080p.BluRay.x264-GRP [movies] magnet:?xt=urn:btih:73E2ED774891E8DDF867A4175A92071849A6DA16\u0026dn=Dune.2021.1080p.BluRay.x264-GRP"
       ],
       "marked": null,
       "removed": [
@@ -315,12 +344,36 @@
       ]
     },
     "events": [
-      "queue/deleted"
+      {
+        "event": "queue/deleted",
+        "resource": {
+          "id": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+          "movieId": 1,
+          "queueId": 2001498887,
+          "state": "downloading",
+          "status": "ok",
+          "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+        }
+      },
+      {
+        "event": "queue/updated",
+        "resource": [
+          {
+            "id": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+            "movieId": 1,
+            "queueId": 1996967806,
+            "state": "queued",
+            "status": "ok",
+            "title": "Dune.2021.1080p.BluRay.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": null,
     "history": [
       {
         "data_json": {
+          "category": "movies",
           "downloadClient": "qbit",
           "downloadClientId": "1",
           "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -348,6 +401,38 @@
         },
         "series_id": null,
         "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "category": "movies",
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "guid": "guid-Dune.2021.1080p.BluRay.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "publishedDate": "2026-12-09T18:00:00Z",
+          "torrentInfoHash": "73E2ED774891E8DDF867A4175A92071849A6DA16"
+        },
+        "download_id": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+        "episode_id": null,
+        "event_type": "grabbed",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 7,
+            "name": "Bluray-1080p",
+            "source": "bluray",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.BluRay.x264-GRP"
       }
     ],
     "jobs": [
@@ -396,12 +481,98 @@
         "size": 1073741824,
         "state": "removed",
         "status_messages": []
+      },
+      {
+        "added_at": "2026-12-15T12:03:00Z",
+        "download_id": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+        "episode_ids": [],
+        "generation": "",
+        "grab_json": {
+          "title": "Dune.2021.1080p.BluRay.x264-GRP",
+          "guid": "guid-Dune.2021.1080p.BluRay.x264-GRP",
+          "infoHash": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+          "publishedDate": "2026-12-09T18:00:00Z",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 2,
+        "indexer": "Golden",
+        "media_type": "movie",
+        "movie_id": 1,
+        "origin": "grab",
+        "output_path": "",
+        "planned": 0,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 7,
+            "name": "Bluray-1080p",
+            "source": "bluray",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Dune.2021.1080p.BluRay.x264-GRP",
+        "removal": "",
+        "season_number": null,
+        "series_id": null,
+        "size": 1073741824,
+        "state": "grabbed",
+        "status_messages": []
       }
     ],
-    "notifications": null,
-    "queue": [],
+    "notifications": [
+      {
+        "client": "qbit",
+        "downloadId": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+        "movie": "Dune",
+        "release": "Dune.2021.1080p.BluRay.x264-GRP",
+        "type": "grab"
+      }
+    ],
+    "queue": [
+      {
+        "queueId": 1996967806,
+        "id": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+        "downloadClientId": 1,
+        "title": "Dune.2021.1080p.BluRay.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "size": 1073741824,
+        "sizeLeft": 1073741824,
+        "state": "queued",
+        "status": "ok",
+        "statusMessages": [],
+        "movieId": 1,
+        "quality": {
+          "quality": {
+            "id": 7,
+            "name": "Bluray-1080p",
+            "source": "bluray",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:03:00Z",
+        "updatedAt": "2026-12-15T12:03:00Z"
+      }
+    ],
     "searches": [
-      "t=movie imdbid=1160419 tmdbid=438631"
+      "t=movie cat=2000 imdbid=1160419 tmdbid=438631"
     ],
     "seriesBlocklist": [],
     "step": "remove from queue and client, blocklist"
@@ -434,7 +605,8 @@
     "catalog": [],
     "client": {
       "added": [
-        "Dune.2021.1080p.WEB-DL.x264-GRP [movies]"
+        "Dune.2021.1080p.WEB-DL.x264-GRP [movies] magnet:?xt=urn:btih:C38FE68846E2FF2D01AE1D1D9819D605D9D6651A\u0026dn=Dune.2021.1080p.WEB-DL.x264-GRP",
+        "Dune.2021.1080p.BluRay.x264-GRP [movies] magnet:?xt=urn:btih:73E2ED774891E8DDF867A4175A92071849A6DA16\u0026dn=Dune.2021.1080p.BluRay.x264-GRP"
       ],
       "marked": null,
       "removed": [
@@ -449,6 +621,7 @@
     "history": [
       {
         "data_json": {
+          "category": "movies",
           "downloadClient": "qbit",
           "downloadClientId": "1",
           "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -476,6 +649,38 @@
         },
         "series_id": null,
         "source_title": "Dune.2021.1080p.WEB-DL.x264-GRP"
+      },
+      {
+        "data_json": {
+          "category": "movies",
+          "downloadClient": "qbit",
+          "downloadClientId": "1",
+          "guid": "guid-Dune.2021.1080p.BluRay.x264-GRP",
+          "indexer": "Golden",
+          "protocol": "torrent",
+          "publishedDate": "2026-12-09T18:00:00Z",
+          "torrentInfoHash": "73E2ED774891E8DDF867A4175A92071849A6DA16"
+        },
+        "download_id": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+        "episode_id": null,
+        "event_type": "grabbed",
+        "movie_id": 1,
+        "quality_json": {
+          "quality": {
+            "id": 7,
+            "name": "Bluray-1080p",
+            "source": "bluray",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "series_id": null,
+        "source_title": "Dune.2021.1080p.BluRay.x264-GRP"
       }
     ],
     "jobs": [
@@ -524,10 +729,88 @@
         "size": 1073741824,
         "state": "removed",
         "status_messages": []
+      },
+      {
+        "added_at": "2026-12-15T12:03:00Z",
+        "download_id": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+        "episode_ids": [],
+        "generation": "",
+        "grab_json": {
+          "title": "Dune.2021.1080p.BluRay.x264-GRP",
+          "guid": "guid-Dune.2021.1080p.BluRay.x264-GRP",
+          "infoHash": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+          "publishedDate": "2026-12-09T18:00:00Z",
+          "languages": [
+            {
+              "id": 0,
+              "name": "Unknown"
+            }
+          ]
+        },
+        "id": 2,
+        "indexer": "Golden",
+        "media_type": "movie",
+        "movie_id": 1,
+        "origin": "grab",
+        "output_path": "",
+        "planned": 0,
+        "protocol": "torrent",
+        "quality_json": {
+          "quality": {
+            "id": 7,
+            "name": "Bluray-1080p",
+            "source": "bluray",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "release_title": "Dune.2021.1080p.BluRay.x264-GRP",
+        "removal": "",
+        "season_number": null,
+        "series_id": null,
+        "size": 1073741824,
+        "state": "grabbed",
+        "status_messages": []
       }
     ],
     "notifications": null,
-    "queue": [],
+    "queue": [
+      {
+        "queueId": 1996967806,
+        "id": "73E2ED774891E8DDF867A4175A92071849A6DA16",
+        "downloadClientId": 1,
+        "title": "Dune.2021.1080p.BluRay.x264-GRP",
+        "protocol": "torrent",
+        "indexer": "Golden",
+        "size": 1073741824,
+        "sizeLeft": 1073741824,
+        "state": "queued",
+        "status": "ok",
+        "statusMessages": [],
+        "movieId": 1,
+        "quality": {
+          "quality": {
+            "id": 7,
+            "name": "Bluray-1080p",
+            "source": "bluray",
+            "resolution": 1080,
+            "modifier": "none"
+          },
+          "revision": {
+            "version": 1,
+            "real": 0,
+            "isRepack": false
+          }
+        },
+        "addedAt": "2026-12-15T12:03:00Z",
+        "updatedAt": "2026-12-15T12:03:00Z"
+      }
+    ],
     "result": {
       "polled": 0,
       "imported": 0,

@@ -98,6 +98,33 @@ func Create(ctx context.Context, q *sqlc.Queries, n New, now time.Time) (sqlc.Do
 	return job, nil
 }
 
+// AdoptGrab makes the external job id, which a poll created for an item
+// before its grab was recorded, the grab's job: its origin, target and
+// grab details become n's. Its state, generation and removal are kept.
+func AdoptGrab(ctx context.Context, q *sqlc.Queries, id int64, n New, now time.Time) (sqlc.DownloadJob, error) {
+	episodes := n.EpisodeIDs
+	if episodes == nil {
+		episodes = []int64{}
+	}
+	episodeJSON, err := json.Marshal(episodes)
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("encode episode ids: %w", err)
+	}
+	grabJSON := n.GrabJSON
+	if grabJSON == "" {
+		grabJSON = "{}"
+	}
+	job, err := q.AdoptExternalDownloadJobAsGrab(ctx, sqlc.AdoptExternalDownloadJobAsGrabParams{
+		MovieID: optionalID(n.MovieID), SeriesID: optionalID(n.SeriesID), EpisodeIds: string(episodeJSON),
+		SeasonNumber: optionalInt(n.SeasonNumber), ReleaseTitle: n.ReleaseTitle, Indexer: n.Indexer,
+		QualityJson: n.QualityJSON, GrabJson: grabJSON, UpdatedAt: now.UTC().Format(time.RFC3339Nano), ID: id,
+	})
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("adopt download job %d for its grab: %w", id, err)
+	}
+	return job, nil
+}
+
 // Facts are the parts of a job its transitions decide on.
 func Facts(j sqlc.DownloadJob) domain.DownloadJobFacts {
 	return domain.DownloadJobFacts{

@@ -171,6 +171,12 @@ func TestEpisodeAndSubtitleAlreadyLinkedIntoTheLibraryAreCatalogued(t *testing.T
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("catalogued files = %d, %v", len(rows), err)
 	}
+	if extras := res.ImportedFiles[0].ExtraFiles; len(extras) != 1 || extras[0] != sub {
+		t.Fatalf("subtitles = %q; want the linked %q reported", extras, sub)
+	}
+	if same, err := importer.SameFile(f.subtitle(), sub); err != nil || !same {
+		t.Fatalf("the linked subtitle was replaced: same = %v, %v", same, err)
+	}
 }
 
 // An upgrade to a longer name keeps a subtitle already named for it unless
@@ -203,6 +209,10 @@ func TestEpisodeUpgradeToALongerNameReplacesTheSubtitleAlreadyNamedForIt(t *test
 		t.Fatalf("fixture: %q is not named after %q", sub, oldVideo)
 	}
 	f.write(sub, "old english")
+	// A subtitle in another language named for the longer name has no
+	// replacement in the download, so it stays.
+	french := strings.TrimSuffix(sub, ".en.srt") + ".fr.srt"
+	f.write(french, "ancien")
 
 	res, err = importEpisode(t, env.store, imp, ctx, req)
 	if err != nil || len(res.ImportedFiles) != 1 {
@@ -210,6 +220,9 @@ func TestEpisodeUpgradeToALongerNameReplacesTheSubtitleAlreadyNamedForIt(t *test
 	}
 	if got, err := os.ReadFile(sub); err != nil || string(got) != "new english" {
 		t.Fatalf("subtitle after upgrade = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(french); err != nil || string(got) != "ancien" {
+		t.Fatalf("subtitle with no replacement after upgrade = %q, %v", got, err)
 	}
 	if _, err := os.Lstat(oldVideo); !os.IsNotExist(err) {
 		t.Fatalf("replaced video kept: %v", err)
@@ -365,5 +378,43 @@ func TestRescanDoesNotTakeARowTaggedVideoBackupForASubtitle(t *testing.T) {
 	}
 	if got, err := os.ReadFile(tagged); err != nil || string(got) != "older video" {
 		t.Fatalf("tagged backup = %q, %v", got, err)
+	}
+}
+
+// On a filesystem that refuses hard links, a move that replaces an episode
+// and its subtitle copies them instead, installs the new subtitle, and
+// leaves neither the source subtitle nor a hold in the download.
+func TestEpisodeMoveReplacementWithoutHardLinksCopiesTheSubtitle(t *testing.T) {
+	requireFFmpeg(t)
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	old := sidecarFixtureIn(t, env, "Severance.S01E01.720p.WEB-DL.x264-OLD")
+	old.write(old.subtitle(), "old english")
+	if _, err := importEpisode(t, env.store, newTVTestImporter(env), ctx, old.request(importer.TransferModeCopy)); err != nil {
+		t.Fatalf("first import: %v", err)
+	}
+
+	f := sidecarFixtureIn(t, env, "Severance.S01E01.1080p.WEB-DL.x264-NEW")
+	f.write(f.subtitle(), "new english")
+	imp := newTVTestImporter(env, func(c *importer.Config) {
+		c.FS = hookfs.New(func(op, from, to string) error {
+			if op == "link" {
+				return &os.LinkError{Op: op, Old: from, New: to, Err: syscall.EOPNOTSUPP}
+			}
+			return nil
+		})
+	})
+	res, err := importEpisode(t, env.store, imp, ctx, f.request(importer.TransferModeMove))
+	if err != nil || len(res.ImportedFiles) != 1 || len(res.ImportedFiles[0].ExtraFiles) != 1 {
+		t.Fatalf("replacement = %+v, %v; want the episode and its subtitle", res, err)
+	}
+	if got, err := os.ReadFile(res.ImportedFiles[0].ExtraFiles[0]); err != nil || string(got) != "new english" {
+		t.Fatalf("installed subtitle = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(f.subtitle()); !os.IsNotExist(err) {
+		t.Fatalf("the moved subtitle is still in the download: %v", err)
+	}
+	if holds, _ := filepath.Glob(filepath.Join(mustEvalPath(t, f.dl), fsjournal.HoldDirPrefix+"*")); len(holds) != 0 {
+		t.Fatalf("holds left in the download: %v", holds)
 	}
 }

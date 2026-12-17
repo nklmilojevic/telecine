@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
@@ -22,7 +24,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-// importUnfinished: a movie's failure is always acted on.
+// importUnfinished does not veto failure handling for movie jobs.
 func (a *movieAdapter) importUnfinished(context.Context, sqlc.DownloadJob) (bool, error) {
 	return false, nil
 }
@@ -84,7 +86,11 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 			return a.s.checkCompletedMovieUpgrade(ctx, movie, existingFile, sourceTitle, candidate.Quality, jobQuality(job), a.settings.mediaManagement)
 		}
 	}
-	td := trackedFromJob(job, liveProgress{}, false)
+	if blocked := a.importSpace(ctx, p, movie, item); blocked != nil {
+		// Not an error of the poll: the job is blocked until there is room.
+		return job, importOutcome{err: blocked, title: "Import blocked"}, nil //nolint:nilerr // the outcome carries it
+	}
+	td := trackedFromJob(queueJob{DownloadJob: job}, liveProgress{}, false)
 	impRes, impErr := a.imp.ImportDownload(ctx, importer.ImportRequest{
 		DownloadID: item.DownloadID, DownloadClientID: p.cfg.ID, Host: p.clientHost, Title: sourceTitle,
 		SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: movie.ID, Protocol: item.Protocol,
@@ -124,6 +130,42 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 	return job, importOutcome{err: impErr, title: "Import failed"}, nil
 }
 
+// importSpace checks that the movie's folder has room for the download
+// and the configured reserve, as a TV import does: the download's bytes
+// count unless it is linked or moved within one filesystem. A free space
+// that cannot be measured blocks the import.
+func (a *movieAdapter) importSpace(ctx context.Context, p *clientPoll, movie domain.Movie, item download.DownloadItem) error {
+	mm := a.settings.mediaManagement
+	if mm.SkipFreeSpaceCheckWhenImporting {
+		return nil
+	}
+	dest := strings.TrimSpace(movie.Path)
+	if dest == "" {
+		dest = strings.TrimSpace(movie.RootFolderPath)
+	}
+	avail, err := a.s.measureAvailableSpaceForPath(resolveExistingAncestorOrClean(dest))
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
+	}
+	if mm.MinimumFreeSpaceWhenImporting > math.MaxInt64/(1024*1024) {
+		return fmt.Errorf("%w: movie import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, mm.MinimumFreeSpaceWhenImporting)
+	}
+	need := max(mm.MinimumFreeSpaceWhenImporting, 0) * 1024 * 1024
+	mappings, err := a.s.loadRemotePathMappings(ctx)
+	if err != nil {
+		return err
+	}
+	src := importer.ApplyRemotePathMappings(p.clientHost, item.OutputPath, mappings)
+	same, serr := a.s.isSameFilesystem(src, resolveExistingAncestorOrClean(dest))
+	if serr != nil || !same || (!a.settings.hardlinkEnabled && !item.CanMoveFiles) {
+		need += max(item.TotalSize, 0)
+	}
+	if avail < need {
+		return fmt.Errorf("%w: %d bytes free at %q, %d needed to import with the configured reserve", ErrInsufficientDiskSpace, avail, dest, need)
+	}
+	return nil
+}
+
 func (a *movieAdapter) announceImport(ctx context.Context, cfg domain.DownloadClientConfig, movie domain.Movie, mf domain.MovieFile, upgrade bool, item download.DownloadItem, now time.Time) {
 	mCopy, mfCopy := movie, mf
 	mCopy.MovieFileID = &mfCopy.ID
@@ -150,19 +192,35 @@ func (a *movieAdapter) loaded(sqlc.DownloadJob) bool { return true }
 // settle runs the removals the import left to retry, as the next import
 // of the movie would, and proves the download as the client lists it now
 // is what the committed import took, with nothing arrived beside it since,
-// and that the import still stands. The proof serves both the cleanup and
-// the removal.
-func (a *movieAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem, _ bool) (proof, err error) {
-	proof = errors.New("no importer to prove the download imported")
+// and that the import still stands: that proof is the removal's. Cleanup
+// is unfinished only while the movie's file operations or pre-journal
+// cleanup are: a file that arrived beside the import keeps the download,
+// not the import from finishing.
+func (a *movieAdapter) settle(ctx context.Context, p *clientPoll, lock *fsjournal.MediaLock, job sqlc.DownloadJob, item download.DownloadItem) (cleanup, removal, err error) {
+	removal = errors.New("no importer to prove the download imported")
 	if a.imp != nil {
-		proof = a.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
+		removal = a.imp.ProveMovieDownload(ctx, lock, importer.ImportRequest{
 			Host: p.clientHost, SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: job.MovieID.Int64,
 		})
 	}
-	if proof == nil {
-		proof = a.s.proveMovieImport(ctx, job)
+	if removal == nil {
+		removal = a.s.proveMovieImport(ctx, job)
 	}
-	return proof, nil
+	if removal == nil {
+		return nil, nil, nil
+	}
+	open, err := fsjournal.HasOpenOps(ctx, a.s.store.ReadQueries(), lock.Media())
+	if err != nil {
+		return nil, nil, err
+	}
+	pending, err := importer.MovieCleanupPending(ctx, a.s.store, job.MovieID.Int64)
+	if err != nil {
+		return nil, nil, err
+	}
+	if open || pending || a.imp == nil {
+		cleanup = removal
+	}
+	return cleanup, removal, nil
 }
 
 // proveRemoval: settle proved the movie download whole.
@@ -203,9 +261,18 @@ func (s *Service) proveMovieImport(ctx context.Context, job sqlc.DownloadJob) er
 	return errors.New("the movie has no imported file on disk")
 }
 
-// failed tells of a movie job that just failed in this poll: nothing more
-// is done for a movie.
-func (a *movieAdapter) failed(context.Context, domain.DownloadClientConfig, sqlc.DownloadJob, download.DownloadItem, string, time.Time) {
+// failed tells of a movie job that just failed in this poll: a download
+// of a known movie needs the user, as a series' does.
+func (a *movieAdapter) failed(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time) {
+	movie, ok := a.movieByID[job.MovieID.Int64]
+	if !ok {
+		return
+	}
+	a.s.dispatchNotification(ctx, notify.Event{
+		Type: notify.EventManualInteractionRequired, InstanceName: a.s.instanceName, ApplicationURL: a.s.applicationURL,
+		Movie: &movie, DownloadClient: cfg.Name, DownloadID: item.DownloadID,
+		HealthMessage: failMsg, HealthLevel: "error", Timestamp: now,
+	})
 }
 
 // redownload searches again for a job's movie.
@@ -215,10 +282,9 @@ func (a *movieAdapter) redownload(ctx context.Context, job sqlc.DownloadJob) {
 	}
 }
 
-// recordFailure blocklists a movie job's release and, for a failed download
-// (blocklistOnly ""), records the failure in history, in one transaction.
-// A blocklist message names a manual blocklisting.
-func (a *movieAdapter) recordFailure(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, downloadID, failMsg, blocklistOnly string, now time.Time) error {
+// recordFailure blocklists a movie job's release and, given hist, records
+// the failed download in history, in q's transaction.
+func (a *movieAdapter) recordFailure(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, message string, hist *failureHistory, now time.Time) error {
 	meta := blocklistMetadataForJob(job)
 	qualJSON, err := json.Marshal(meta.quality)
 	if err != nil {
@@ -228,40 +294,34 @@ func (a *movieAdapter) recordFailure(ctx context.Context, cfg domain.DownloadCli
 	if err != nil {
 		return fmt.Errorf("marshal failed languages: %w", err)
 	}
+	if job.MovieID.Valid {
+		if _, err := q.CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
+			MovieID: job.MovieID.Int64, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
+			LanguagesJson: string(langJSON), Protocol: job.Protocol, Indexer: meta.indexerName,
+			TorrentInfohash: meta.infoHash, Message: message, PublishedDate: meta.pubDateNull,
+			Date: now.Format(time.RFC3339Nano),
+		}); err != nil {
+			return fmt.Errorf("insert blocklist item: %w", err)
+		}
+	}
+	if hist == nil {
+		return nil
+	}
 	dataJSON, err := json.Marshal(map[string]string{
-		"message": failMsg, "downloadClient": cfg.Name, "indexer": meta.indexerName,
-		"downloadClientId": strconv.FormatInt(cfg.ID, 10),
+		"message": message, "downloadClient": hist.cfg.Name, "indexer": meta.indexerName,
+		"downloadClientId": strconv.FormatInt(hist.cfg.ID, 10),
 	})
 	if err != nil {
 		return fmt.Errorf("marshal failed history data: %w", err)
 	}
-	message := failMsg
-	if blocklistOnly != "" {
-		message = blocklistOnly
+	if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
+		MovieID: job.MovieID, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
+		LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
+		DownloadID: hist.downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
+	}); err != nil {
+		return fmt.Errorf("insert failed history event: %w", err)
 	}
-	return a.s.store.WithTx(ctx, func(q *sqlc.Queries) error {
-		if job.MovieID.Valid {
-			if _, err := q.CreateBlocklistItem(ctx, sqlc.CreateBlocklistItemParams{
-				MovieID: job.MovieID.Int64, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
-				LanguagesJson: string(langJSON), Protocol: string(jobs.DetailsOf(job).Protocol), Indexer: meta.indexerName,
-				TorrentInfohash: meta.infoHash, Message: message, PublishedDate: meta.pubDateNull,
-				Date: now.Format(time.RFC3339Nano),
-			}); err != nil {
-				return fmt.Errorf("insert blocklist item: %w", err)
-			}
-		}
-		if blocklistOnly != "" {
-			return nil
-		}
-		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
-			MovieID: job.MovieID, SourceTitle: meta.sourceTitle, QualityJson: string(qualJSON),
-			LanguagesJson: string(langJSON), EventType: string(domain.HistoryEventFailed),
-			DownloadID: downloadID, DataJson: string(dataJSON), Date: now.Format(time.RFC3339Nano),
-		}); err != nil {
-			return fmt.Errorf("insert failed history event: %w", err)
-		}
-		return nil
-	})
+	return nil
 }
 
 // movieAdapter decides for a movie download.
@@ -281,7 +341,7 @@ type movieAdapter struct {
 
 func (a *movieAdapter) mediaType() domain.MediaType { return domain.MediaTypeMovie }
 
-func (a *movieAdapter) prepare(ctx context.Context, _ string, _ jobs.Details) error {
+func (a *movieAdapter) prepare(ctx context.Context, _ string, _ int64) error {
 	if !a.lazy || a.moviesLoaded {
 		return nil
 	}

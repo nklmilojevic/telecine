@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -20,6 +22,9 @@ import (
 // directory the service may not rename; or an immutable or append-only
 // entry. root's parent is resolved first: a root folder may be a symlink.
 func Unremovable(root string, sameMountAs MountCheck) (string, error) {
+	// The parent may be a configured root given as a symlink; the journal
+	// removes from the directory it leads to, so that is the one checked.
+	// A symlink anywhere else is refused by the journal itself.
 	parent, err := filepath.EvalSymlinks(filepath.Dir(root))
 	if err != nil {
 		return "", err
@@ -114,13 +119,21 @@ func SameMount(root string, info fs.FileInfo) (func(string, fs.FileInfo) (bool, 
 type stickyCaller struct {
 	euid      int
 	overrides bool
+	// mapped, when set, reports whether the override applies to a file
+	// with the owner and group stat reports: Linux applies CAP_FOWNER only
+	// to an inode whose IDs both map into the caller's user namespace.
+	mapped func(uid, gid uint32) bool
 }
 
 // mayRemove reports whether c may rename or remove entry from dir: always,
 // unless dir is sticky, where only a process that overrides the sticky bit
-// and the owners of dir and of entry may.
+// for entry and the owners of dir and of entry may.
 func (c stickyCaller) mayRemove(dir, entry fs.FileInfo) bool {
-	if dir.Mode()&fs.ModeSticky == 0 || c.overrides {
+	if dir.Mode()&fs.ModeSticky == 0 {
+		return true
+	}
+	st, _ := entry.Sys().(*syscall.Stat_t)
+	if c.overrides && (c.mapped == nil || st != nil && c.mapped(st.Uid, st.Gid)) {
 		return true
 	}
 	owner := func(fi fs.FileInfo) int {
@@ -132,13 +145,40 @@ func (c stickyCaller) mayRemove(dir, entry fs.FileInfo) bool {
 	return owner(dir) == c.euid || owner(entry) == c.euid
 }
 
+// idMapped reports whether id, as stat reports it inside a user namespace,
+// is an ID that maps into it, by idMap, the namespace's /proc/self/uid_map
+// or gid_map. An ID outside the namespace reads as overflow, so overflow
+// itself counts as mapped only when the map covers every ID, as the initial
+// namespace's does. A map that cannot be parsed maps nothing.
+func idMapped(idMap string, id, overflow uint32) bool {
+	var inRange bool
+	for _, line := range strings.Split(strings.TrimSpace(idMap), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			return false
+		}
+		inside, err1 := strconv.ParseUint(f[0], 10, 32)
+		outside, err2 := strconv.ParseUint(f[1], 10, 32)
+		count, err3 := strconv.ParseUint(f[2], 10, 33)
+		if err1 != nil || err2 != nil || err3 != nil {
+			return false
+		}
+		if inside == 0 && outside == 0 && count == 1<<32-1 {
+			return true
+		}
+		inRange = inRange || uint64(id) >= inside && uint64(id) < inside+count
+	}
+	return inRange && id != overflow
+}
+
 // writable reports whether the service may add and remove entries in the
 // directory at path.
 func writable(path string) bool {
 	return accessible(path, unix.W_OK|unix.X_OK)
 }
 
-// accessible reports whether the service has mode access to path.
+// accessible reports whether the service has mode access to path, with the
+// effective credentials and capabilities, as the removal itself runs.
 func accessible(path string, mode uint32) bool {
-	return unix.Access(path, mode) == nil
+	return unix.Faccessat(unix.AT_FDCWD, path, mode, unix.AT_EACCESS) == nil
 }

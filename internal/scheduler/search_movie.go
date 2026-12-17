@@ -45,6 +45,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 	proxyTags := buildProxyTagSet(proxies)
 
 	grabbed := 0
+	freeSpace := make(map[string]cachedFreeSpaceResult)
 	for _, movieID := range movieIDs {
 		movie, ok := state.movieByID[movieID]
 		if !ok {
@@ -97,7 +98,14 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			mfCopy := mf
 			evalCtx.ExistingFile = &mfCopy
 		}
-		evalCtx.Queue = queuedMovieReleases(s.movieQueue(ctx), state.movieByID)
+		queue, qerr := s.movieQueue(ctx)
+		if qerr != nil {
+			return grabbed, qerr
+		}
+		evalCtx.Queue = queuedMovieReleases(queue, state.movieByID)
+		if ferr := s.setMovieFreeSpace(&evalCtx, movie, freeSpace); ferr != nil {
+			return grabbed, ferr
+		}
 
 		decisions := s.engine.Evaluate(releases, evalCtx)
 		ranked := decision.PrioritizeWithContext(decisions, evalCtx)
@@ -113,33 +121,6 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 	}
 
 	return grabbed, nil
-}
-
-func (s *Service) groupReleasesByMovie(releases []domain.ReleaseInfo, evalCtx decision.EvalContext) (map[int64][]domain.ReleaseInfo, error) {
-	grouped := make(map[int64][]domain.ReleaseInfo)
-	for _, rel := range releases {
-		parsed := parser.ParseMovieTitle(rel.Title)
-		var parsedVal domain.ParsedMovieInfo
-		if parsed != nil {
-			parsedVal = *parsed
-		} else {
-			parsedVal = domain.ParsedMovieInfo{
-				ReleaseTitle: rel.Title,
-				Quality:      parser.ParseQuality(rel.Title),
-				Languages:    parser.ParseLanguages(rel.Title),
-			}
-		}
-
-		movie, err := matchReleaseToLibraryMovie(parsedVal, rel, evalCtx)
-		if err != nil {
-			return nil, err
-		}
-		if movie == nil {
-			continue
-		}
-		grouped[movie.ID] = append(grouped[movie.ID], rel)
-	}
-	return grouped, nil
 }
 
 func matchReleaseToLibraryMovie(parsed domain.ParsedMovieInfo, release domain.ReleaseInfo, ctx decision.EvalContext) (*domain.Movie, error) {
@@ -232,4 +213,32 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+// setMovieFreeSpace gives a movie's evaluation the free space at its
+// folder, so a release that would not fit is rejected, as for TV. A free
+// space that cannot be measured stops the movie's grabs.
+func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.Movie, cache map[string]cachedFreeSpaceResult) error {
+	if evalCtx.MediaManagement.SkipFreeSpaceCheckWhenImporting {
+		return nil
+	}
+	target := strings.TrimSpace(movie.Path)
+	if target == "" {
+		target = strings.TrimSpace(movie.RootFolderPath)
+	}
+	if target == "" {
+		return fmt.Errorf("measure available disk space for movie %q: destination path is empty", movie.Title)
+	}
+	key := resolveExistingAncestorOrClean(target)
+	res, ok := cache[key]
+	if !ok {
+		res.avail, res.err = s.measureAvailableSpaceForPath(key)
+		cache[key] = res
+	}
+	if res.err != nil {
+		return res.err
+	}
+	avail := res.avail
+	evalCtx.FreeSpaceBytes = &avail
+	return nil
 }

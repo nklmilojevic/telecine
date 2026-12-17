@@ -18,39 +18,79 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
 
-// A grab fetched through a known indexer is counted in that indexer's
-// grab stats for TV, and not for movies (drift D10, deferred).
-func TestOnlyATVGrabCountsInItsIndexersGrabStats(t *testing.T) {
+// grabThroughIndexer grabs release for w's media through the world's one
+// indexer.
+func grabThroughIndexer(t *testing.T, w *goldenWorld, m goldenMedia, release domain.ReleaseInfo) error {
+	t.Helper()
+	ids := w.rows(`SELECT id FROM indexers`)
+	if len(ids) != 1 {
+		t.Fatalf("indexers = %v", ids)
+	}
+	id, ok := ids[0]["id"].(int64)
+	if !ok {
+		t.Fatalf("indexer id = %v", ids[0]["id"])
+	}
+	release.IndexerID = id
+	if m.name == "tv" {
+		_, err := w.svc.GrabEpisodeRelease(w.ctx, domain.Series{ID: w.series.ID, Title: w.series.Title, TVDBID: int(w.series.TvdbID)}, nil, release)
+		return err
+	}
+	_, err := w.svc.GrabRelease(w.ctx, domain.Movie{ID: w.movie.ID, Title: w.movie.Title, Year: int(w.movie.Year)}, release)
+	return err
+}
+
+// The outcome of fetching a grab's payload from a known indexer is counted
+// in that indexer's grab stats, for movies and TV alike: one successful
+// grab when the fetch works, one failed grab when it does not.
+func TestAGrabCountsInItsIndexersGrabStats(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		for _, fetched := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s fetched=%v", m.name, fetched), func(t *testing.T) {
+				w := newGoldenWorld(t, m)
+				release := goldenRelease(m.title("1080p.WEB-DL.x264", 1))
+				if !fetched {
+					release.DownloadURL, release.MagnetURL = "", "magnet:?dn=missing-hash"
+				}
+				err := grabThroughIndexer(t, w, m, release)
+				if fetched != (err == nil) {
+					t.Fatalf("grab = %v, want fetched=%v", err, fetched)
+				}
+				got := w.rows(`SELECT event_type, successful FROM indexer_stats WHERE event_type = 'grab'`)
+				want := "0"
+				if fetched {
+					want = "1"
+				}
+				if len(got) != 1 || fmt.Sprint(got[0]["successful"]) != want {
+					t.Fatalf("grab stats = %v, want one with successful=%s", got, want)
+				}
+			})
+		}
+	}
+}
+
+// A release of unknown protocol takes the protocol of the payload its
+// indexer serves, and the grab records it in its job and history.
+func TestAGrabRecordsTheProtocolItsPayloadShows(t *testing.T) {
 	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
 		t.Run(m.name, func(t *testing.T) {
 			w := newGoldenWorld(t, m)
-			ids := w.rows(`SELECT id FROM indexers`)
-			if len(ids) != 1 {
-				t.Fatalf("indexers = %v", ids)
-			}
-			title := m.title("1080p.WEB-DL.x264", 1)
-			release := goldenRelease(title)
-			id, ok := ids[0]["id"].(int64)
-			if !ok {
-				t.Fatalf("indexer id = %v", ids[0]["id"])
-			}
-			release.IndexerID = id
-			var err error
-			if m.name == "tv" {
-				_, err = w.svc.GrabEpisodeRelease(w.ctx, domain.Series{ID: w.series.ID, Title: w.series.Title, TVDBID: int(w.series.TvdbID)}, nil, release)
-			} else {
-				_, err = w.svc.GrabRelease(w.ctx, domain.Movie{ID: w.movie.ID, Title: w.movie.Title, Year: int(w.movie.Year)}, release)
-			}
-			if err != nil {
+			release := goldenRelease(m.title("1080p.WEB-DL.x264", 1))
+			release.Protocol = ""
+			if err := grabThroughIndexer(t, w, m, release); err != nil {
 				t.Fatal(err)
 			}
-			got := w.rows(`SELECT event_type, successful FROM indexer_stats WHERE event_type = 'grab'`)
-			want := 0
-			if m.name == "tv" {
-				want = 1
+			jobs := w.rows(`SELECT protocol FROM download_jobs`)
+			if len(jobs) != 1 || jobs[0]["protocol"] != string(domain.ProtocolTorrent) {
+				t.Fatalf("jobs = %v, want one torrent job", jobs)
 			}
-			if len(got) != want || (want == 1 && fmt.Sprint(got[0]["successful"]) != "1") {
-				t.Fatalf("grab stats = %v, want %d successful", got, want)
+			hist := w.rows(`SELECT json_extract(data_json, '$.protocol') AS protocol FROM history WHERE event_type = 'grabbed'`)
+			if len(hist) == 0 {
+				t.Fatal("no grabbed history")
+			}
+			for _, h := range hist {
+				if h["protocol"] != string(domain.ProtocolTorrent) {
+					t.Fatalf("grabbed history = %v, want torrent", hist)
+				}
 			}
 		})
 	}
@@ -174,5 +214,115 @@ func TestMovieRSSAndSearchFallbackToAlternateIndexerOnGrabFailure(t *testing.T) 
 	}
 	if backupDownloads.Load() != 2 {
 		t.Fatalf("expected backup download count = 2 after SearchMovies, got %d", backupDownloads.Load())
+	}
+}
+
+// A movie grab of a download the client already has as a TV grab adds
+// nothing to track: it fails, and records no movie grab.
+func TestAMovieGrabOfADownloadTrackedAsTVFails(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	_, movie := seedTestProfileAndMovie(t, w.st, filepath.Join(w.base, "movies"), "Dune", 2021, 438631, "tt1160419")
+	title := goldenTV.title("1080p.WEB-DL.x264", 1)
+	if err := goldenTV.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.GrabRelease(w.ctx, domain.Movie{ID: movie.ID, Title: movie.Title, Year: int(movie.Year)}, goldenRelease(title)); err == nil {
+		t.Fatal("a movie grab of a TV job's download succeeded")
+	}
+	if rows := w.rows(`SELECT id FROM history WHERE movie_id IS NOT NULL`); len(rows) != 0 {
+		t.Fatalf("movie history = %v, want none", rows)
+	}
+	if rows := w.rows(`SELECT media_type FROM download_jobs`); len(rows) != 1 || rows[0]["media_type"] != "series" {
+		t.Fatalf("jobs = %v, want the TV job only", rows)
+	}
+}
+
+// pollingAddClient lists an added release at once and runs poll before
+// Add returns, as a poll that lands between the client's add and the
+// grab's record does.
+type pollingAddClient struct {
+	*mockDownloadClient
+	item func(id string) download.DownloadItem
+	poll func()
+}
+
+func (c *pollingAddClient) Add(ctx context.Context, req download.AddRequest) (string, error) {
+	id, err := c.mockDownloadClient.Add(ctx, req)
+	if err != nil {
+		return id, err
+	}
+	c.setItems(c.item(id))
+	c.poll()
+	return id, nil
+}
+
+// A poll that tracks a grab's item before the grab is recorded made an
+// external job; the grab adopts it, so the item has one job, the grab's,
+// with the grab's target.
+func TestAGrabAdoptsTheJobAPollMadeForItsItem(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			title := m.title("1080p.WEB-DL.x264", 1)
+			var svc *scheduler.Service
+			c := &pollingAddClient{mockDownloadClient: w.client.mockDownloadClient,
+				item: func(id string) download.DownloadItem {
+					it := w.item(title, download.ItemStatusDownloading, w.at(0))
+					it.DownloadID = id
+					return it
+				},
+				poll: func() {
+					if _, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+						t.Error(err)
+					}
+				},
+			}
+			var err error
+			svc, err = scheduler.NewService(scheduler.ServiceConfig{
+				Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return c, nil },
+				RootFolders: []string{w.base + "/movies", w.base + "/tv"}, AllowedDownloadDirs: []string{w.dl}, Prober: &stubSchedulerProber{},
+				Clock: w.time,
+			}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(svc.Stop)
+			w.svc = svc
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			rows := w.rows(`SELECT origin, movie_id, series_id FROM download_jobs`)
+			if len(rows) != 1 || rows[0]["origin"] != "grab" {
+				t.Fatalf("jobs = %v, want one job, the grab's", rows)
+			}
+			if m.name == "movie" && rows[0]["movie_id"] != w.movie.ID || m.name == "tv" && rows[0]["series_id"] != w.series.ID {
+				t.Fatalf("job = %v, want the grab's target", rows[0])
+			}
+		})
+	}
+}
+
+// A grab records its client category in history for movies and TV alike,
+// and, when its title does not parse as a release, takes its languages
+// from the title's words.
+func TestAGrabRecordsItsCategoryAndTitleLanguages(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			release := goldenRelease(m.title("1080p.WEB-DL.x264", 1))
+			release.Title = "Dune FRENCH"
+			if err := grabThroughIndexer(t, w, m, release); err != nil {
+				t.Fatal(err)
+			}
+			hist := w.rows(`SELECT json_extract(data_json, '$.category') AS category, languages_json FROM history WHERE event_type = 'grabbed'`)
+			if len(hist) == 0 {
+				t.Fatal("no grabbed history")
+			}
+			for _, h := range hist {
+				if h["category"] != m.category || !strings.Contains(fmt.Sprint(h["languages_json"]), "French") {
+					t.Fatalf("grabbed history = %v, want category %q and French", hist, m.category)
+				}
+			}
+		})
 	}
 }

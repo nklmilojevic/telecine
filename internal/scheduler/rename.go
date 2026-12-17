@@ -41,7 +41,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		return 0, fmt.Errorf("movie %d not found", movieID)
 	}
 
-	roots, err := s.loadRootFolders(ctx)
+	roots, err := s.loadMediaRootFolders(ctx, domain.MediaTypeMovie)
 	if err != nil {
 		return 0, err
 	}
@@ -151,6 +151,10 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		budget := nameBudget(ext, subs)
 		rawDest := builder.BuildFilePath(movieForBuild, mf, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
+			if budget != ext && strings.TrimSpace(builder.BuildFilePath(movieForBuild, mf, ext, matchedCFs)) != "" {
+				// The name fits the video, not its longest subtitle.
+				return renamed, fmt.Errorf("the naming format leaves no room for %q's name beside its subtitles", resolvedCurrent)
+			}
 			continue
 		}
 		rawDest, derr := withExtension(rawDest, budget, ext)
@@ -463,6 +467,10 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		budget := nameBudget(ext, subs)
 		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
+			if budget != ext && strings.TrimSpace(tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, ext, matchedCFs)) != "" {
+				// The name fits the video, not its longest subtitle.
+				return renamed, fmt.Errorf("the naming format leaves no room for %q's name beside its subtitles", resolvedCurrent)
+			}
 			continue
 		}
 		rawDest, derr := withExtension(rawDest, budget, ext)

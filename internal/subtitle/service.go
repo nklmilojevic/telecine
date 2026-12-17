@@ -1315,32 +1315,49 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 			return DiskSubtitle{}, writeErr
 		}
 	} else {
+		// As for a movie: under the series lock, the episode is read
+		// again, so a rename that moved its video while the provider was
+		// downloading is followed, and the subtitle is named after the
+		// video as it is now. A replacement of the episode's file is
+		// refused.
 		writeErr := func() error {
-			lock, err := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
-			if err != nil {
-				return err
+			lock, lerr := fsjournal.LockMedia(ctx, s.store, fsjournal.Series(target.SeriesID))
+			if lerr != nil {
+				return lerr
 			}
 			defer lock.Unlock()
-			// A rename or replacement of the episode's file may have run
-			// while the subtitle downloaded.
-			latestTarget, latestProfile, err := s.buildEpisodeTarget(ctx, target.EpisodeID)
-			if err != nil {
-				return err
+			latestTarget, latestProfile, berr := s.buildEpisodeTarget(ctx, target.EpisodeID)
+			if berr != nil {
+				return berr
 			}
-			if latestTarget.SeriesID != target.SeriesID || latestTarget.EpisodeFileID != target.EpisodeFileID {
+			info, err := os.Stat(latestTarget.VideoPath)
+			if errors.Is(err, os.ErrNotExist) {
+				return ErrNoMediaFile
+			}
+			if err != nil {
+				return fmt.Errorf("stat refreshed video: %w", err)
+			}
+			if !info.Mode().IsRegular() {
+				return ErrNoMediaFile
+			}
+			if latestTarget.SeriesID != target.SeriesID || latestTarget.EpisodeFileID != target.EpisodeFileID || latestTarget.FileSize != target.FileSize {
 				return fmt.Errorf("%w: episode file changed during download", ErrStaleMediaFile)
 			}
-			latestSettings, err := s.GetSettings(ctx)
-			if err != nil {
-				return err
+			latestSettings, serr := s.GetSettings(ctx)
+			if serr != nil {
+				return serr
 			}
 			target = latestTarget
-			latestDest, err := BuildSidecarPath(target.VideoPath, cand.Language, cand.Forced, cand.HI, shouldOmitSingleLanguageSuffix(latestSettings, latestProfile, cand.Language))
-			if err != nil {
-				return err
+			singleNoSuffix = shouldOmitSingleLanguageSuffix(latestSettings, latestProfile, cand.Language)
+			latestDest, perr := BuildSidecarPath(target.VideoPath, cand.Language, cand.Forced, cand.HI, singleNoSuffix)
+			if perr != nil {
+				return perr
 			}
-			if err := validateSidecarOwnership(target.VideoPath, latestDest); err != nil {
-				return err
+			if oerr := validateSidecarOwnership(target.VideoPath, latestDest); oerr != nil {
+				return oerr
+			}
+			if derr := ensureRegularOrMissingDestination(latestDest); derr != nil {
+				return derr
 			}
 			destPath = latestDest
 			return s.writeSidecar(ctx, lock, destPath, processed, record)

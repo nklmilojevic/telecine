@@ -14,12 +14,13 @@ import (
 var writesJobs = regexp.MustCompile(`(?is)\b(update|insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+download_jobs\b`)
 
 // jobQueryCall matches Go code running a query that writes download_jobs.
-var jobQueryCall = regexp.MustCompile(`\.(TransitionDownloadJob|CreateDownloadJob|SetDownloadJobDetails|SetDownloadJobPlan)\(`)
+var jobQueryCall = regexp.MustCompile(`\.(TransitionDownloadJob|CreateDownloadJob|SetDownloadJobDetails|SetDownloadJobPlan|AdoptExternalDownloadJobAsGrab)\(`)
 
 // writingQueries are the only named queries allowed to write download_jobs:
-// creation in a starting state, the compare-and-set of a transition, and
-// the details a job shows, which must not touch its lifecycle.
-var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "SetDownloadJobDetails", "SetDownloadJobPlan"}
+// creation in a starting state, the compare-and-set of a transition, the
+// details a job shows, and a grab's adoption of the external job a poll
+// made for its item, which must not touch its lifecycle.
+var writingQueries = []string{"CreateDownloadJob", "TransitionDownloadJob", "SetDownloadJobDetails", "SetDownloadJobPlan", "AdoptExternalDownloadJobAsGrab"}
 
 // lifecycleQueries may write the lifecycle columns; the others may not.
 var lifecycleQueries = []string{"CreateDownloadJob", "TransitionDownloadJob"}

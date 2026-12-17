@@ -77,7 +77,7 @@ func TestGroupRefusesPathsOutsideItsRoots(t *testing.T) {
 	e := newRealEnv(t)
 	j := confinedJournal(e)
 	src := e.write("downloads/movie.mkv", "release")
-	for _, dst := range []string{e.path("outside/movie.mkv"), e.path("library/../outside/movie.mkv"), e.path("library2/movie.mkv")} {
+	for _, dst := range []string{e.path("outside/movie.mkv"), e.path("library2/movie.mkv")} {
 		g := beginWith(e, j)
 		g.Place(src, dst, fsjournal.PlaceCopy)
 		if err := g.Intend(context.Background()); !errors.Is(err, fsjournal.ErrOutsideRoots) {
@@ -86,6 +86,17 @@ func TestGroupRefusesPathsOutsideItsRoots(t *testing.T) {
 		if _, err := g.Close(context.Background()); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Unclean, the path names a directory under a root until ".." is
+	// resolved; the group refuses it before it is cleaned.
+	traversal := e.path("library") + "/../outside/movie.mkv"
+	g := beginWith(e, j)
+	g.Place(src, traversal, fsjournal.PlaceCopy)
+	if err := g.Intend(context.Background()); err == nil || errors.Is(err, fsjournal.ErrOutsideRoots) || !strings.Contains(err.Error(), `contains ".."`) {
+		t.Fatalf("intend with destination %q = %v, want the \"..\" refusal", traversal, err)
+	}
+	if _, err := g.Close(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	if got := names(t, e.path("outside")); len(got) != 0 {
 		t.Fatalf("wrote outside the roots: %v", got)
@@ -111,6 +122,32 @@ func TestPlaceNeverWritesThroughASymlinkedDirectory(t *testing.T) {
 	if got := names(t, e.path("outside")); len(got) != 0 {
 		t.Fatalf("wrote through the symlink: %v", got)
 	}
+}
+
+func TestPlaceRefusesADestinationParentSwappedForASymlinkAfterIntend(t *testing.T) {
+	e := newRealEnv(t)
+	j := confinedJournal(e)
+	ctx := context.Background()
+	src := e.write("downloads/movie.mkv", "release")
+	if err := os.Mkdir(e.path("library/Movie"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	g := beginWith(e, j)
+	g.Place(src, e.path("library/Movie/Movie.mkv"), fsjournal.PlaceCopy)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatalf("intend: %v", err)
+	}
+	swapForSymlink(t, e.path("library/Movie"), e.path("outside"))
+	if err := g.Apply(ctx); !errors.Is(err, fsjournal.ErrSymlinkInPath) {
+		t.Fatalf("apply = %v, want ErrSymlinkInPath", err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := names(t, e.path("outside")); len(got) != 0 {
+		t.Fatalf("wrote through the symlink: %v", got)
+	}
+	assertContent(t, src, "release")
 }
 
 func TestFinishKeepsASourceWhoseParentWasSwappedForASymlink(t *testing.T) {

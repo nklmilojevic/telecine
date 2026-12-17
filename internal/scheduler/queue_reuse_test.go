@@ -1,0 +1,87 @@
+package scheduler_test
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/scheduler"
+)
+
+// While a client's reused ID shows both its old and its new item, each
+// job has its own queue entry. Removing the old job's entry never touches
+// the new item; removing the new job's entry removes it.
+func TestQueueRemovalOfAReusedIDReachesOnlyTheRowsJob(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.list(w.item(title, download.ItemStatusDownloading, w.at(time.Hour)))
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(w.rows(`SELECT id FROM download_jobs WHERE state = 'downloading'`)); n != 2 {
+		t.Fatalf("live jobs = %d, want the old and the new generation", n)
+	}
+	oldID := scheduler.QueueItemID(w.clientID, goldenHash(title))
+	var newID int64
+	for _, td := range w.svc.TrackedDownloads() {
+		if td.QueueID != oldID {
+			newID = td.QueueID
+		}
+	}
+	if newID == 0 {
+		t.Fatalf("queue = %+v, want the new job under its own queue ID", w.svc.TrackedDownloads())
+	}
+	if err := w.svc.RemoveTrackedDownload(w.ctx, oldID, true, false, true); err != nil {
+		t.Fatalf("remove the old job's entry = %v", err)
+	}
+	if removed := w.client.snapshotRemovals(); len(removed) != 0 {
+		t.Fatalf("removed %v for the old job, whose item the client no longer has", removed)
+	}
+	// The new job is the only one left under the ID: its entry is now the
+	// download's own.
+	queue := w.svc.TrackedDownloads()
+	if len(queue) != 1 || queue[0].QueueID != oldID {
+		t.Fatalf("queue = %+v, want only the new job, under the download's queue ID", queue)
+	}
+	if err := w.svc.RemoveTrackedDownload(w.ctx, newID, true, false, true); !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
+		t.Fatalf("remove by the new job's former entry = %v, want not found", err)
+	}
+	if err := w.svc.RemoveTrackedDownload(w.ctx, queue[0].QueueID, true, false, true); err != nil {
+		t.Fatalf("remove the new job's entry = %v", err)
+	}
+	if removed := w.client.snapshotRemovals(); len(removed) != 1 {
+		t.Fatalf("removed = %v, want the new item", removed)
+	}
+	newer := w.rows(`SELECT state FROM download_jobs WHERE generation = '` + w.at(time.Hour).Format(time.RFC3339Nano) + `'`)
+	if len(newer) != 1 || newer[0]["state"] != "removed" {
+		t.Fatalf("new generation's job = %v, want removed", newer)
+	}
+}
+
+// A job of unknown generation does not remove an item another job already
+// knows as its own, even when the user asks.
+func TestAUserRemovalOfAnUnknownGenerationLeavesAnotherJobsItem(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	id, at := goldenHash(title), w.at(0).Format(time.RFC3339Nano)
+	w.exec(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, movie_id, state, added_at, created_at, updated_at)
+		VALUES (?, ?, '', 'external', 'movie', ?, 'imported', 't', 't', 't')`, w.clientID, id, w.movie.ID)
+	w.exec(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, movie_id, state, added_at, created_at, updated_at)
+		VALUES (?, ?, ?, 'external', 'movie', ?, 'ignored', 't', 't', 't')`, w.clientID, id, at, w.movie.ID)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+
+	if err := w.svc.RemoveTrackedDownload(w.ctx, scheduler.QueueItemID(w.clientID, id), true, false, true); err != nil {
+		t.Fatalf("remove = %v", err)
+	}
+	if removed := w.client.snapshotRemovals(); len(removed) != 0 {
+		t.Fatalf("removed another job's item for a job of unknown generation: %v", removed)
+	}
+	if rows := w.rows(`SELECT state FROM download_jobs WHERE generation = '` + at + `'`); len(rows) != 1 || rows[0]["state"] != "ignored" {
+		t.Fatalf("the item's own job = %v, want it untouched", rows)
+	}
+}

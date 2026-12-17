@@ -277,43 +277,58 @@ func isWithinDir(baseDir, targetPath string) bool {
 // symbolic link in any component below that root. A root may itself be a
 // symlink; nothing below it may, because the file journal never follows one
 // there and a path resolved through it would name a different directory.
+//
+// Relative paths are taken from the working directory, as containment takes
+// them. Of the roots path is below, the most specific is checked from, as
+// the journal locates a path, so a configured root that is a symlink below
+// another root is allowed whatever order the roots are given in.
 func ensureNoSymlinkBelowRoot(roots []string, path string) error {
-	path = filepath.Clean(path)
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	var base, root string
 	for _, r := range roots {
 		if strings.TrimSpace(r) == "" {
 			continue
 		}
-		bases := []string{filepath.Clean(r)}
-		if resolved, err := filepath.EvalSymlinks(r); err == nil {
+		abs, err := filepath.Abs(r)
+		if err != nil {
+			return err
+		}
+		bases := []string{abs}
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil && resolved != abs {
 			bases = append(bases, resolved)
 		}
-		for _, base := range bases {
-			if path != base && !isWithinDir(base, path) {
-				continue
+		for _, b := range bases {
+			if (path == b || isWithinDir(b, path)) && len(b) > len(base) {
+				base, root = b, r
 			}
-			rel, err := filepath.Rel(base, path)
-			if err != nil {
-				return err
-			}
-			cur := base
-			for _, part := range strings.Split(rel, string(filepath.Separator)) {
-				if part == "." {
-					break
-				}
-				cur = filepath.Join(cur, part)
-				info, err := os.Lstat(cur)
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				if err != nil {
-					return fmt.Errorf("lstat %q: %w", cur, err)
-				}
-				if info.Mode()&os.ModeSymlink != 0 {
-					return fmt.Errorf("%w: %q is a symlink below root %q", ErrPathTraversal, cur, r)
-				}
-			}
-			return nil
 		}
 	}
-	return fmt.Errorf("%w: %q is not below a configured root as given", ErrPathOutsideAllowedRoot, path)
+	if base == "" {
+		return fmt.Errorf("%w: %q is not below a configured root as given", ErrPathOutsideAllowedRoot, path)
+	}
+	rel, err := filepath.Rel(base, path)
+	if err != nil {
+		return err
+	}
+	cur := base
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "." {
+			break
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("lstat %q: %w", cur, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %q is a symlink below root %q", ErrPathTraversal, cur, root)
+		}
+	}
+	return nil
 }

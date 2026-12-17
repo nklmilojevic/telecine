@@ -1112,7 +1112,7 @@ func TestValidateBoundScanTargetWithoutFileIdentity(t *testing.T) {
 func TestScanBindingRejectsReplacedOrTraversingTargetsAndKeepsExactPathsAndIntegers(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	st := openR10TestStore(t, tmp)
+	st := openInternalTestStore(t)
 	runner := NewCommandRunner(st, nil, nil)
 	runner.RegisterHandler(CommandDownloadedMoviesScan, func(context.Context, domain.Command) (string, error) {
 		return "", nil
@@ -1219,7 +1219,7 @@ func TestScanBindingRejectsReplacedOrTraversingTargetsAndKeepsExactPathsAndInteg
 func TestEnqueuePropagatesScanBindingLookupFailure(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	st := openR10TestStore(t, tmp)
+	st := openInternalTestStore(t)
 	runner := NewCommandRunner(st, nil, nil)
 	runner.RegisterHandler(CommandDownloadedMoviesScan, func(context.Context, domain.Command) (string, error) {
 		return "", nil
