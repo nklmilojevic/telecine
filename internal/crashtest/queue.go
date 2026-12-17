@@ -66,7 +66,9 @@ func (w *World) queueSnapshot(ctx context.Context, st *store.Store, svc *schedul
 	if err != nil {
 		return QueueSnapshot{}, err
 	}
-	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v3/queue?includeUnknownSeriesItems=true&page=1&pageSize=100000", nil)
+	// The Sonarr handler caps a page at 1,000 records; wholePage refuses a
+	// larger queue rather than snapshot part of it.
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v3/queue?includeUnknownSeriesItems=true&page=1&pageSize=1000", nil)
 	req.Header.Set("X-Api-Key", snapshotAPIKey)
 	rec := httptest.NewRecorder()
 	tv.ServeHTTP(rec, req)
@@ -118,6 +120,10 @@ func wholePage(body []byte) ([]map[string]any, error) {
 	}
 	if page.TotalRecords == nil {
 		return nil, fmt.Errorf("response has no totalRecords")
+	}
+	if page.Records == nil {
+		// The handler sends an array even for an empty queue.
+		return nil, fmt.Errorf("response has no records array")
 	}
 	if *page.TotalRecords != len(page.Records) {
 		return nil, fmt.Errorf("page holds %d of %d records", len(page.Records), *page.TotalRecords)

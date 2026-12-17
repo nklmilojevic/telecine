@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -173,14 +175,35 @@ func subtitleScenarios() []Scenario {
 				}
 				return subtitles(w).DeleteMovieSubtitle(ctx, 1, dest)
 			},
-			Verify:  subtitleDeleted("old subtitle"),
-			Keepers: arrival1080.keepers(),
+			BeforeRecovery: recordSubtitleDeletes,
+			Verify:         subtitleDeleted("old subtitle"),
+			Keepers:        arrival1080.keepers(),
 		},
 	}
 }
 
 // arrivalSubtitle is the name of Arrival's English subtitle.
 const arrivalSubtitle = "Arrival.2016.1080p.WEB-DL.x264-GRP.en.srt"
+
+// subtitleDeletesFile holds how many subtitle deletes the crashed process
+// had recorded, read before recovery.
+const subtitleDeletesFile = "subtitle-deletes.txt"
+
+func subtitleDeletes(ctx context.Context, st *store.Store) (int, error) {
+	var n int
+	err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM subtitle_history WHERE action = 'deleted' AND movie_id = 1`).Scan(&n)
+	return n, err
+}
+
+// recordSubtitleDeletes keeps, before recovery, how many subtitle deletes
+// the crashed process committed.
+func recordSubtitleDeletes(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+	n, err := subtitleDeletes(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	return nil, os.WriteFile(filepath.Join(w.Dir, subtitleDeletesFile), []byte(strconv.Itoa(n)), 0o600)
+}
 
 // subtitleDeleted is the postcondition of the sidecar delete: after every
 // recovery the subtitle still holds old and no delete is recorded, or it
@@ -192,9 +215,19 @@ func subtitleDeleted(old string) verifyFunc {
 		if err != nil {
 			return nil, err
 		}
-		var recorded int
-		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM subtitle_history WHERE action = 'deleted' AND movie_id = 1`).Scan(&recorded); err != nil {
+		recorded, err := subtitleDeletes(ctx, st)
+		if err != nil {
 			return nil, err
+		}
+		if crashedAt != nil {
+			// Recovery neither records a delete nor undoes one recorded.
+			b, err := os.ReadFile(filepath.Join(w.Dir, subtitleDeletesFile))
+			if err != nil {
+				return nil, err
+			}
+			if before := string(b); before != strconv.Itoa(recorded) {
+				return []Problem{{"subtitle", fmt.Sprintf("the crashed process recorded %s deletes, recovery left %d", before, recorded)}}, nil
+			}
 		}
 		b, err := os.ReadFile(dest)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {

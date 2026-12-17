@@ -263,6 +263,13 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	// The process serving after the restart sees the restarted store.
 	after := *w
 	after.Store = restarted
+	// The crashed process's filesystem parks every change on its dead
+	// crasher: the restarted machine is the filesystem underneath.
+	machine := sc.machineFS(&after)
+	if machine == nil {
+		machine = fsjournal.OS{}
+	}
+	after.FS = machine
 	if after.CatalogBeforeRecovery, err = cataloguedPaths(ctx, restarted); err != nil {
 		return Outcome{}, nil, err
 	}
@@ -279,7 +286,7 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	if rerr != nil {
 		return Outcome{}, nil, rerr
 	}
-	vs, err := w.recoverAndCheck(ctx, restarted, sc.Keepers, sc.machineFS(&after))
+	vs, err := w.recoverAndCheck(ctx, restarted, sc.Keepers, machine)
 	if err != nil {
 		return Outcome{}, nil, err
 	}

@@ -264,3 +264,46 @@ func TestStepDetailsAreRelativeToTheWorldIncludingDotDotNames(t *testing.T) {
 		}
 	}
 }
+
+// After a crash, the restart's callbacks change files on the machine, not
+// through the crashed process's filesystem, whose changes park forever.
+func TestRestartCallbacksChangeFilesOnTheMachine(t *testing.T) {
+	mkdir := func(w *World, name string) error {
+		done := make(chan error, 1)
+		go func() {
+			d, err := w.FS.OpenDir(w.Movies, ".")
+			if err == nil {
+				err = errors.Join(d.Mkdir(name, 0o750), d.Close())
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("creating %q through the world's filesystem never returned", name)
+		}
+	}
+	sc := Scenario{
+		Name: "harness/restart-filesystem",
+		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+			return w.Store.WithTx(ctx, func(q *sqlc.Queries) error {
+				_, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "self-test", ValueJson: "{}", UpdatedAt: ""})
+				return err
+			})
+		},
+		BeforeRecovery: func(_ context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
+			return nil, mkdir(w, "before-recovery")
+		},
+		Verify: func(_ context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
+			return nil, mkdir(w, "verify")
+		},
+	}
+	out, steps, err := Run(context.Background(), t.TempDir(), sc, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || out.Step == nil || len(out.Violations) != 0 {
+		t.Fatalf("steps %v, crashed at %v, violations %v; want a crash at the commit and nothing else", steps, out.Step, out.Violations)
+	}
+}

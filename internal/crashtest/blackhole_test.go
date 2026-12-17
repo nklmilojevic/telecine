@@ -25,8 +25,8 @@ const libraryBytes = "the library's copy"
 // queue removes nothing and says why.
 func TestABlackholeWatchingTheLibraryRemovesNothing(t *testing.T) {
 	sc := Scenario{
-		Name: "harness/blackhole-in-library",
-		Seed: func(ctx context.Context, w *World) error { return seedBlackholeWatching(ctx, w, w.Movies) },
+		Name:  "harness/blackhole-in-library",
+		Seed:  func(ctx context.Context, w *World) error { return seedBlackholeWatching(ctx, w, w.Movies) },
 		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
 		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
 			return svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)

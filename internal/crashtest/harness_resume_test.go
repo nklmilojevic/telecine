@@ -302,15 +302,25 @@ func TestTheResumedRunAndVerifySeeTheRestartedStore(t *testing.T) {
 // timeout, not a hang; its store stays open until it exits.
 func TestAResumedRunThatIgnoresItsContextTimesOut(t *testing.T) {
 	release := make(chan struct{})
-	defer close(release)
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	read := make(chan error, 1)
 	runs := 0
 	sc := Scenario{
 		Name:   "harness/resume-hangs",
 		Resume: true,
-		Run: func(context.Context, *World, *scheduler.Service) error {
+		Run: func(_ context.Context, w *World, _ *scheduler.Service) error {
 			runs++
 			if runs == 2 {
 				<-release
+				// Released only once Run has returned: the restarted
+				// store must still be open.
+				_, err := w.Store.ReadQueries().ListSettings(context.Background())
+				read <- err
 			}
 			return nil
 		},
@@ -327,6 +337,16 @@ func TestAResumedRunThatIgnoresItsContextTimesOut(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run waited on a resumed run that ignores its context")
+	}
+	released = true
+	close(release)
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatalf("the timed-out resumed run read a closed store: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the released resumed run never read the store")
 	}
 }
 
@@ -377,6 +397,8 @@ func TestAPartialQueuePageIsRefused(t *testing.T) {
 		`{"totalRecords":2,"records":[{"id":1}]}`: false,
 		`{"records":[{"id":1}]}`:                  false,
 		`{"totalRecords":1,"records":[{"id":1}]`:  false,
+		`{"totalRecords":0}`:                      false,
+		`{"totalRecords":0,"records":null}`:       false,
 	} {
 		if _, err := wholePage([]byte(body)); (err == nil) != ok {
 			t.Errorf("wholePage(%s) err = %v, want ok %v", body, err, ok)

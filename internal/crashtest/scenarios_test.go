@@ -485,6 +485,12 @@ func deletedFolder(table string, root func(*World) string, folder string, files 
 				if _, err := os.Lstat(filepath.Join(w.RecycleBin, folder, rel)); !errors.Is(err, fs.ErrNotExist) {
 					problems = append(problems, Problem{rel, fmt.Sprintf("in the recycle bin while the row is still catalogued: %v", err)})
 				}
+				// Under any name the bin might have given it, too.
+				inBin, err := notInBin(w, rel, want)
+				if err != nil {
+					return nil, err
+				}
+				problems = append(problems, inBin...)
 			}
 			var paths []string
 			for _, v := range videos {
@@ -657,21 +663,58 @@ func deletedEpisodeFile(r release) verifyFunc {
 		if err != nil {
 			return nil, err
 		}
-		var series, episodes, files, linked int
-		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT
-			(SELECT COUNT(*) FROM series), (SELECT COUNT(*) FROM episodes WHERE season_number = 1 AND episode_number = 1),
-			(SELECT COUNT(*) FROM episode_files), (SELECT COUNT(*) FROM episodes WHERE episode_file_id IS NOT NULL)`).Scan(&series, &episodes, &files, &linked); err != nil {
+		var series int
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&series); err != nil {
 			return nil, err
 		}
-		if series != 1 || episodes != 1 {
-			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("the series or its episode went: %d series, %d episodes", series, episodes)})
+		var fileIDs []int64
+		frows, err := st.ReaderDB().QueryContext(ctx, `SELECT id FROM episode_files ORDER BY id`)
+		if err != nil {
+			return nil, err
 		}
-		deleted := files == 0
+		defer func() { _ = frows.Close() }()
+		for frows.Next() {
+			var id int64
+			if err := frows.Scan(&id); err != nil {
+				return nil, err
+			}
+			fileIDs = append(fileIDs, id)
+		}
+		if err := frows.Err(); err != nil {
+			return nil, err
+		}
+		// Episode 1 holds the release's file; episode 2 never had one.
+		links := map[int64]sql.NullInt64{}
+		erows, err := st.ReaderDB().QueryContext(ctx, `SELECT episode_number, episode_file_id FROM episodes WHERE season_number = 1`)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = erows.Close() }()
+		for erows.Next() {
+			var n int64
+			var link sql.NullInt64
+			if err := erows.Scan(&n, &link); err != nil {
+				return nil, err
+			}
+			links[n] = link
+		}
+		if err := erows.Err(); err != nil {
+			return nil, err
+		}
+		_, has1 := links[1]
+		_, has2 := links[2]
+		if series != 1 || len(links) != 2 || !has1 || !has2 {
+			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("the series or its episodes went: %d series, episodes %v", series, links)})
+		}
+		deleted := len(fileIDs) == 0
 		if crashedAt == nil && !deleted {
 			return append(problems, Problem{"episode file delete", "the file row is still there after the delete"}), nil
 		}
-		if deleted != (linked == 0) {
-			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("%d file rows but %d linked episodes", files, linked)})
+		switch {
+		case deleted && (links[1].Valid || links[2].Valid):
+			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("no file row but episodes link %v", links)})
+		case !deleted && (len(fileIDs) != 1 || !links[1].Valid || links[1].Int64 != fileIDs[0] || links[2].Valid):
+			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("file rows %v, episode links %v; want episode 1 alone on the one file", fileIDs, links)})
 		}
 		for name, content := range r.videos {
 			lib, lerr := os.ReadFile(filepath.Join(w.TV, "Severance", "Season 1", name))
@@ -1264,14 +1307,16 @@ func scenarios() []Scenario {
 		{
 			// After a restart, the queue is what it was before it, without the
 			// live progress only the client can report.
-			Name: "movie/restart-mid-download",
+			// The last step is the harness's commit after the poll, named for
+			// its goroutine: a crash there restarts with the job committed.
+			Name: "movie/restart-mid-download", RequiredSteps: []string{"commit runtime.goexit$"},
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addArrival(ctx, w); err != nil {
 					return err
 				}
 				return offerDownloading(w, arrival1080, "movies")
 			},
-			Run:    pollAndSnapshotQueue,
+			Run: pollAndSnapshotQueue, BeforeRecovery: recordCommittedJobs,
 			Verify: sameQueueAfterRestart,
 		},
 		{
@@ -1695,14 +1740,16 @@ func scenarios() []Scenario {
 		{
 			// After a restart, the TV queue is what it was before it, without
 			// the live progress only the client can report.
-			Name: "tv/restart-mid-download",
+			// The last step is the harness's commit after the poll, named for
+			// its goroutine: a crash there restarts with the job committed.
+			Name: "tv/restart-mid-download", RequiredSteps: []string{"commit runtime.goexit$"},
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
 					return err
 				}
 				return offerDownloading(w, severance1080, "tv")
 			},
-			Run:    pollAndSnapshotQueue,
+			Run: pollAndSnapshotQueue, BeforeRecovery: recordCommittedJobs,
 			Verify: sameQueueAfterRestart,
 		},
 		{

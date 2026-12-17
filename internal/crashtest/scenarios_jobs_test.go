@@ -16,6 +16,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
 // offerDownloading writes r's files and makes the client report it still
@@ -95,8 +96,12 @@ func swapWhenAuthorised(old, next release, category string) func(context.Context
 		if err := next.offer(w, category, true); err != nil {
 			return err
 		}
-		if items, err = w.Client.GetItems(ctx); err != nil || len(items) != 1 {
-			return fmt.Errorf("after the swap the client lists %v: %w", items, err)
+		items, err = w.Client.GetItems(ctx)
+		if err != nil {
+			return fmt.Errorf("list the client after the swap: %w", err)
+		}
+		if len(items) != 1 {
+			return fmt.Errorf("after the swap the client lists %d items, want 1: %v", len(items), items)
 		}
 		gen := download.Generation(w.Client.cfg.Kind, items[0])
 		return os.WriteFile(filepath.Join(w.Dir, swappedMarker), []byte(gen), 0o600)
@@ -179,7 +184,12 @@ func pollAndSnapshotQueue(ctx context.Context, w *World, svc *scheduler.Service)
 			return err
 		}
 	}
-	return nil
+	// One more commit after the poll's: a crash there restarts with the
+	// download's job committed.
+	return w.Store.WithTx(ctx, func(q *sqlc.Queries) error {
+		_, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "crashtest:polled", ValueJson: "{}", UpdatedAt: w.Now.Format(time.RFC3339)})
+		return err
+	})
 }
 
 // readQueue reads a snapshot pollAndSnapshotQueue wrote.
@@ -211,16 +221,19 @@ func progressFallbacks(q QueueSnapshot) []Problem {
 	return problems
 }
 
-// queuedJobs reports, for a restart after a crash, whether the queue a
-// service shows with its client unreachable lists exactly the downloads
-// whose job the crashed process committed, with no progress.
-func queuedJobs(ctx context.Context, q QueueSnapshot, st *store.Store) ([]Problem, error) {
+// committedJobsFile holds the download IDs of the jobs the crashed process
+// committed, read before recovery could change them.
+const committedJobsFile = "committed-jobs.json"
+
+// recordCommittedJobs keeps, before recovery, the download IDs of every job
+// in the restarted store: what the crashed process committed.
+func recordCommittedJobs(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
 	rows, err := st.ReaderDB().QueryContext(ctx, `SELECT download_id FROM download_jobs`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var jobs []string
+	jobs := []string{}
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
@@ -229,6 +242,26 @@ func queuedJobs(ctx context.Context, q QueueSnapshot, st *store.Store) ([]Proble
 		jobs = append(jobs, strings.ToUpper(id))
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(jobs)
+	if err != nil {
+		return nil, err
+	}
+	return nil, os.WriteFile(filepath.Join(w.Dir, committedJobsFile), b, 0o600)
+}
+
+// queuedJobs reports, for a restart after a crash, whether the queue a
+// service shows with its client unreachable lists exactly the downloads
+// whose job the crashed process committed, as recordCommittedJobs read
+// them before recovery, with no progress.
+func queuedJobs(w *World, q QueueSnapshot) ([]Problem, error) {
+	b, err := os.ReadFile(filepath.Join(w.Dir, committedJobsFile))
+	if err != nil {
+		return nil, err
+	}
+	var jobs []string
+	if err := json.Unmarshal(b, &jobs); err != nil {
 		return nil, err
 	}
 	var queued []string
@@ -257,12 +290,15 @@ func sameQueueAfterRestart(ctx context.Context, w *World, st *store.Store, crash
 		return nil, err
 	}
 	defer svc.Stop()
+	// A refresh that cannot reach the client changes nothing the queue
+	// shows.
+	svc.RefreshActiveDownloadsIfStale(ctx, 0)
 	unreachable, err := w.LiveQueueSnapshot(ctx, st, svc)
 	if err != nil {
 		return nil, err
 	}
 	if crashedAt != nil {
-		return queuedJobs(ctx, unreachable, st)
+		return queuedJobs(w, unreachable)
 	}
 	if problems := progressFallbacks(unreachable); len(problems) > 0 {
 		return problems, nil
