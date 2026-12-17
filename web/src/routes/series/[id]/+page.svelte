@@ -330,7 +330,7 @@
 		try {
 			const result = await sonarrApi.deleteSeries(target.id, deleteFiles);
 			if (result?.message) {
-				toastStore.warning(`Deleted series ${target.title}, but not all of its files`, result.message);
+				toastStore.warning(`Deleted series ${target.title} from the library; disk cleanup is incomplete`, result.message);
 			} else {
 				toastStore.success('Deleted series', target.title);
 			}
@@ -1021,8 +1021,9 @@
 		>
 			<p class="text-sm text-[#8e96a6]">
 				This removes the video file from the library and marks the episode as missing. The file moves to the
-				TV recycle bin if configured. If TV recycling is explicitly disabled, the file is deleted permanently;
-				if no TV setting exists, the movie recycle setting applies.
+				configured TV recycle bin. A missing recycle bin setting for TV falls back to the movie recycle bin.
+				The file is permanently deleted if TV recycling is explicitly disabled, or if no recycle bin is
+				configured after that fallback.
 			</p>
 
 			{#snippet footer()}

@@ -309,6 +309,91 @@ async function assertEpisodeFileActionsAfterDeletion(browser) {
 	}
 }
 
+// A 202 delete committed its catalog change but left disk work unfinished:
+// the page warns with the server's message and still leaves or refreshes.
+async function assertUnfinishedDeleteWarnings(browser) {
+	const fulfillDelete = (page, pathname, message) =>
+		page.route(
+			(url) => url.pathname === pathname,
+			async (route) => {
+				if (route.request().method() !== 'DELETE') return route.fallback();
+				await route.fulfill({ status: 202, json: { message } });
+			}
+		);
+	const cleanupHeadline = /from the library; disk cleanup is incomplete$/;
+
+	for (const media of [
+		{ path: '/movies/1', deletePath: '/api/v3/movie/1', title: 'Inception', leave: '/', button: 'Delete movie' },
+		{ path: '/series/1', deletePath: '/sonarr/api/v3/series/1', title: 'Breaking Bad', leave: '/series', button: 'Delete series' }
+	]) {
+		const page = await browser.newPage();
+		try {
+			const message = `smoke: removing the ${media.title} folder waits for recovery`;
+			await fulfillDelete(page, media.deletePath, message);
+			await page.goto(`${BASE_URL}${media.path}?apikey=${encodeURIComponent(API_KEY)}`);
+			await page.getByRole('heading', { name: media.title }).first().waitFor();
+			await page.locator('main').getByRole('button', { name: 'Delete', exact: true }).click();
+			const dialog = page.getByRole('dialog', { name: `Delete ${media.title}?` });
+			await dialog.getByRole('button', { name: media.button, exact: true }).click();
+			await page.waitForURL((url) => url.pathname === media.leave);
+			const toast = page.getByText(message, { exact: true });
+			await toast.waitFor({ timeout: 5000 });
+			const headline = await toast.locator('xpath=preceding-sibling::p[1]').textContent();
+			assert.match(headline, cleanupHeadline, `${media.path} 202 headline`);
+			assert.doesNotMatch(headline, /not all of its files/, `${media.path} 202 headline`);
+		} finally {
+			await page.unrouteAll({ behavior: 'wait' });
+			await page.close();
+		}
+	}
+
+	const page = await browser.newPage();
+	try {
+		const episodePath = '/sonarr/api/v3/episode';
+		const message = 'smoke: removing the episode file waits for recovery';
+		let deleted = false;
+		await page.route(
+			(url) => url.pathname === '/sonarr/api/v3/episodefile/90003',
+			async (route) => {
+				assert.equal(route.request().method(), 'DELETE');
+				deleted = true;
+				await route.fulfill({ status: 202, json: { message } });
+			}
+		);
+		await page.route(`**${episodePath}?*`, async (route) => {
+			const isAfterDelete = deleted;
+			const response = await route.fetch();
+			const episodes = await response.json();
+			const episode = episodes.find((item) => item.title === 'Seven Thirty-Seven');
+			assert.ok(episode, 'Expected the seeded S02E01 episode');
+			episode.episodeFileId = isAfterDelete ? 0 : 90003;
+			episode.hasFile = !isAfterDelete;
+			await route.fulfill({ response, json: episodes });
+		});
+		await page.goto(`${BASE_URL}/series/1?apikey=${encodeURIComponent(API_KEY)}`);
+		const row = page.getByRole('row').filter({ hasText: 'Seven Thirty-Seven' });
+		const deleteAction = row.getByRole('button', { name: /^Delete file for / });
+		await deleteAction.click();
+		const dialog = page.getByRole('dialog', { name: 'Delete episode file?' });
+		const warning = (await dialog.locator('p').allTextContents()).join(' ').replace(/\s+/g, ' ');
+		assert.match(warning, /missing recycle bin setting/i, 'episode delete dialog names the fallback');
+		assert.match(warning, /permanently deleted if/i, 'episode delete dialog names permanent deletion');
+		assert.doesNotMatch(warning, /if no TV setting exists/, 'episode delete dialog fallback condition');
+		const refresh = page.waitForRequest(
+			(request) => deleted && new URL(request.url()).pathname === episodePath
+		);
+		await dialog.getByRole('button', { name: 'Delete file', exact: true }).click();
+		await refresh;
+		await page.getByText(message, { exact: true }).waitFor({ timeout: 5000 });
+		await dialog.waitFor({ state: 'hidden' });
+		await deleteAction.waitFor({ state: 'hidden' });
+	} finally {
+		await page.unrouteAll({ behavior: 'wait' });
+		await page.close();
+	}
+	console.log('Unfinished delete warnings passed');
+}
+
 async function assertSettingsEditors(browser) {
 	const page = await browser.newPage();
 	try {
@@ -413,6 +498,7 @@ async function main() {
 		}
 
 		await assertEpisodeFileActionsAfterDeletion(browser);
+		await assertUnfinishedDeleteWarnings(browser);
 		await assertSettingsEditors(browser);
 
 		// 1. Desktop 1440x900 walkthrough with ?apikey= persistence

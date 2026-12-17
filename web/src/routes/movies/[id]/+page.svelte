@@ -207,7 +207,7 @@
 		try {
 			const result = await api.deleteMovie(target.id, deleteFiles, addImportExclusion);
 			if (result?.message) {
-				toastStore.warning(`Deleted movie ${target.title}, but not all of its files`, result.message);
+				toastStore.warning(`Deleted movie ${target.title} from the library; disk cleanup is incomplete`, result.message);
 			} else {
 				toastStore.success('Deleted movie', target.title);
 			}
