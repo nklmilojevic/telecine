@@ -538,13 +538,15 @@ func sameGrabTarget(job sqlc.DownloadJob, mediaType domain.MediaType, target job
 		return false
 	}
 	d := jobs.DetailsOf(job)
-	if (d.SeasonNumber == nil) != (target.SeasonNumber == nil) || (d.SeasonNumber != nil && *d.SeasonNumber != *target.SeasonNumber) {
-		return false
+	if len(d.EpisodeIDs) > 0 || len(target.EpisodeIDs) > 0 {
+		// A grab's season is its first episode's, which depends on the
+		// episodes' order: the episodes alone name the target.
+		have, want := slices.Clone(d.EpisodeIDs), slices.Clone(target.EpisodeIDs)
+		slices.Sort(have)
+		slices.Sort(want)
+		return slices.Equal(slices.Compact(have), slices.Compact(want))
 	}
-	have, want := slices.Clone(d.EpisodeIDs), slices.Clone(target.EpisodeIDs)
-	slices.Sort(have)
-	slices.Sort(want)
-	return slices.Equal(slices.Compact(have), slices.Compact(want))
+	return (d.SeasonNumber == nil) == (target.SeasonNumber == nil) && (d.SeasonNumber == nil || *d.SeasonNumber == *target.SeasonNumber)
 }
 
 // errGrabConflict is a grab the client named like a live job of another
