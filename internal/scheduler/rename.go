@@ -424,7 +424,8 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 
 		ef, convErr := episodeFileFromSQLC(row)
 		if convErr != nil {
-			return renamed, convErr
+			failure = convErr
+			break
 		}
 		linkedEps := epsByFileID[ef.ID]
 		if len(linkedEps) == 0 {
@@ -437,7 +438,8 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		}
 		resolvedCurrent, cerr := importer.EnsureContained(matchedRoot, currentPath)
 		if cerr != nil {
-			return renamed, cerr
+			failure = cerr
+			break
 		}
 
 		var matchedCFs []domain.CustomFormat
@@ -462,35 +464,41 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		ext := filepath.Ext(resolvedCurrent)
 		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
-			return renamed, serr
+			failure = serr
+			break
 		}
 		budget := nameBudget(ext, subs)
 		rawDest := tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, budget, matchedCFs)
 		if strings.TrimSpace(rawDest) == "" {
 			if budget != ext && strings.TrimSpace(tvBuilder.BuildFilePath(linkedEps, seriesForBuild, ef, ext, matchedCFs)) != "" {
 				// The name fits the video, not its longest subtitle.
-				return renamed, fmt.Errorf("the naming format leaves no room for %q's name beside its subtitles", resolvedCurrent)
+				failure = fmt.Errorf("the naming format leaves no room for %q's name beside its subtitles", resolvedCurrent)
+				break
 			}
 			continue
 		}
 		rawDest, derr := withExtension(rawDest, budget, ext)
 		if derr != nil {
-			return renamed, derr
+			failure = derr
+			break
 		}
 		resolvedDest, derr := importer.EnsureContained(matchedRoot, rawDest)
 		if derr != nil {
-			return renamed, derr
+			failure = derr
+			break
 		}
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
 		if conflict != nil {
-			return renamed, conflict
+			failure = conflict
+			break
 		}
 
 		rel, err := filepath.Rel(resolvedSeriesDir, resolvedDest)
 		if err != nil {
-			return renamed, err
+			failure = err
+			break
 		}
 		oldRel := ef.RelativePath
 		ef.Path = resolvedDest
@@ -578,7 +586,8 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 			break
 		}
 	}
-	// Notifiers may be slow; nothing below changes files.
+	// Notifiers may be slow; nothing below changes files. A failure above
+	// still tells of the renames committed before it.
 	lock.Unlock()
 
 	if renamed > 0 {
