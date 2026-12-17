@@ -315,6 +315,9 @@ type Problem struct {
 	// Retry is set when the op stays open and is retried by the next
 	// recovery; otherwise the journal refused and closed it.
 	Retry bool
+	// RolledBack is set when the problem arose undoing a group that never
+	// committed: what it kept may be a file the catalog still names.
+	RolledBack bool
 }
 
 func (p Problem) String() string {

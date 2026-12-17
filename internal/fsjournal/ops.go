@@ -1431,6 +1431,12 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 // rollBack reverses a group that never committed. Sources are untouched by
 // construction; only what the group provably published is removed.
 func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, report *Report) error {
+	start := len(report.Problems)
+	defer func() {
+		for i := start; i < len(report.Problems); i++ {
+			report.Problems[i].RolledBack = true
+		}
+	}()
 	// Probes first: one may sit in a directory the group made, which the
 	// undo below removes only when it is empty.
 	for _, o := range ops {

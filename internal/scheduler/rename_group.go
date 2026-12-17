@@ -368,9 +368,11 @@ func settleRenames(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.Me
 	}
 	var kept []string
 	for _, p := range report.Problems {
-		if !p.Retry && keepsOnlyAFile(p.Kind) {
+		if !p.Retry && !p.RolledBack && keepsOnlyAFile(p.Kind) {
 			// A committed group kept a file it was to delete and closed
-			// the op: the catalog already says where every file is.
+			// the op: the catalog already says where every file is. A
+			// rollback's refusal is reported: what it kept in a hold may be
+			// the file the catalog names.
 			continue
 		}
 		kept = append(kept, p.String())
