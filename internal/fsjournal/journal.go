@@ -172,10 +172,13 @@ func (j *Journal) including(paths []string) (*Journal, error) {
 	return &cp, nil
 }
 
-// RootResolver is implemented by an FS whose namespace is not the host's:
-// it says where a root's symbolic links lead in that namespace.
+// RootResolver is implemented by an FS whose namespace is not the host's.
+// ResolveRoot takes an absolute root path, which may contain "..", and
+// returns the path it names with each ".." taken in that namespace, and
+// the directory its symbolic links lead to; or an error, such as for a
+// ".." out of a directory that is not there, that reads after the root.
 type RootResolver interface {
-	ResolveRoot(path string) string
+	ResolveRoot(path string) (clean, real string, err error)
 }
 
 // resolveRoots resolves paths as roots of the journal's filesystem.

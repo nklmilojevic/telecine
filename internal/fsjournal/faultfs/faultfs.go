@@ -1139,9 +1139,26 @@ type Stat struct {
 	Ino uint64
 }
 
-// ResolveRoot returns path: the fake filesystem has no symbolic links, and
-// the host's do not lead anywhere in it.
-func (f *FS) ResolveRoot(path string) string { return path }
+// ResolveRoot takes each ".." of path out of a directory of this
+// filesystem, which must be there. The fake filesystem has no symbolic
+// links, so the path it names is also where it leads.
+func (f *FS) ResolveRoot(path string) (string, string, error) {
+	cur := "/"
+	for _, c := range strings.Split(filepath.ToSlash(path), "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			info, err := f.Lstat(cur)
+			if err != nil || !info.IsDir() {
+				return "", "", fmt.Errorf(`steps out of %q, which is not a directory`, cur)
+			}
+			cur = filepath.Dir(cur)
+		default:
+			cur = filepath.Join(cur, c)
+		}
+	}
+	return cur, cur, nil
+}
 
 func (f *FS) SysID(info fs.FileInfo) string {
 	if info == nil {

@@ -250,3 +250,36 @@ func TestRecoveryIgnoresARetargetedBroadRootThatOnlyFinishedOpsUsed(t *testing.T
 	}
 	assertMissing(t, pending)
 }
+
+func TestAFakeFilesystemsRootTakesItsParentStepsInItsOwnNamespace(t *testing.T) {
+	ctx := context.Background()
+	host, err := os.MkdirTemp("", "host-only-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(host) })
+	for _, c := range []struct {
+		root string
+		ok   bool
+	}{
+		// A directory only the fake filesystem has.
+		{"/fake/only/../../library", true},
+		// A directory only the host has.
+		{host + "/../../library", false},
+	} {
+		st := openStore(t)
+		ffs := faultfs.New()
+		ffs.WriteFile("/fake/only/.keep", nil)
+		ffs.WriteFile("/library/.keep", nil)
+		report, err := fsjournal.New(st, ffs, fsjournal.WithRoots(c.root)).Recover(ctx)
+		if err == nil {
+			err = report.TempCleanupErr
+		}
+		if c.ok && err != nil {
+			t.Fatalf("root %q: recover = %v, want the root used", c.root, err)
+		}
+		if !c.ok && (err == nil || !strings.Contains(err.Error(), c.root)) {
+			t.Fatalf("root %q: recover = %v, want the root refused", c.root, err)
+		}
+	}
+}
