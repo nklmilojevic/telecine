@@ -80,6 +80,35 @@ func TestAMovieImportWaitsForRoomOnTheDisk(t *testing.T) {
 	}
 }
 
+// A scan of a path the user names copies under the same reserve as a
+// monitored download: without room for the copy beside the configured
+// reserve it places nothing and leaves the source, and with room it
+// imports.
+func TestAMovieScanOfAPathWaitsForRoomForItsCopy(t *testing.T) {
+	const reserve = int64(200 << 20)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	content := "video of " + title
+	free := reserve + int64(len(content))/2
+	w, svc := movieSpaceWorld(t, func(string) int64 { return free }, map[string]any{
+		"mediamanagement": map[string]any{"minimumFreeSpaceWhenImporting": reserve >> 20},
+	})
+	w.video(title)
+	video := filepath.Join(w.dl, title, title+".mkv")
+	if n, err := svc.DownloadedMoviesScan(w.ctx, filepath.Join(w.dl, title), 0, "copy"); n != 0 || !errors.Is(err, scheduler.ErrInsufficientDiskSpace) {
+		t.Fatalf("scan with room for the reserve but not the copy = %d, %v; want it refused for disk space", n, err)
+	}
+	if rows := w.rows(`SELECT id FROM movie_files`); len(rows) != 0 {
+		t.Fatalf("movie files = %v, want none", rows)
+	}
+	if got, err := os.ReadFile(video); err != nil || string(got) != content {
+		t.Fatalf("source video = %q, %v; want it untouched", got, err)
+	}
+	free = reserve + 2*int64(len(content))
+	if n, err := svc.DownloadedMoviesScan(w.ctx, filepath.Join(w.dl, title), 0, "copy"); n != 1 || err != nil {
+		t.Fatalf("scan with room = %d, %v; want it imported", n, err)
+	}
+}
+
 // movieSpaceWorld is a golden movie world whose service measures free(path)
 // and sees every download on another filesystem, after settings are
 // stored with values.
@@ -158,6 +187,54 @@ func TestAMovieImportMeasuresTheFolderItsNamingPlacesTheFileIn(t *testing.T) {
 	}
 }
 
+// Search and RSS measure the folder the naming format places the file in,
+// as the import does: a fixed Extras/ folder mounted apart from the
+// movie's folder decides whether a release fits, either way round.
+func TestAMovieGrabMeasuresTheFolderItsNamingPlacesTheFileIn(t *testing.T) {
+	for _, extrasRoomy := range []bool{true, false} {
+		for _, via := range []string{"search", "rss"} {
+			t.Run(fmt.Sprintf("%s/extrasRoomy=%v", via, extrasRoomy), func(t *testing.T) {
+				ctx := context.Background()
+				st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(p string) (int64, error) {
+					if strings.HasSuffix(p, string(filepath.Separator)+"Extras") == extrasRoomy {
+						return 1 << 40, nil
+					}
+					return 0, nil
+				}))
+				naming := organizer.DefaultNamingConfig()
+				naming.RenameMovies = true
+				naming.StandardMovieFormat = "Extras/{Movie CleanTitle} ({Release Year})"
+				raw, err := json.Marshal(naming)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO settings (key, value_json, updated_at) VALUES ('naming', ?, 't')
+					ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, string(raw)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(movie.Path, "Extras"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				var grabbed int
+				if via == "search" {
+					grabbed, err = svc.SearchMovies(ctx, []int64{movie.ID}, false)
+				} else {
+					var res scheduler.RssSyncResult
+					res, err = svc.RssSync(ctx)
+					grabbed = res.Grabbed
+				}
+				want := 0
+				if extrasRoomy {
+					want = 1
+				}
+				if err != nil || grabbed != want || len(client.snapshotAdded()) != want {
+					t.Fatalf("%s = %d, %v (added %v); want %d grabbed", via, grabbed, err, client.snapshotAdded(), want)
+				}
+			})
+		}
+	}
+}
+
 // A reserve near the largest size the setting allows is compared without
 // overflowing: a copy that does not fit beside it is blocked, however much
 // is free.
@@ -173,6 +250,27 @@ func TestAMovieImportReserveNearTheLimitDoesNotOverflow(t *testing.T) {
 	}
 	if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "insufficient disk space") {
 		t.Fatalf("job = %s %s, want blocked for disk space", state, msgs)
+	}
+}
+
+// A reserve too large to count in bytes is refused by search and RSS as
+// the importer refuses it, rather than wrapping to a negative reserve that
+// approves any release.
+func TestAMovieGrabRefusesAReserveBeyondTheByteRange(t *testing.T) {
+	ctx := context.Background()
+	st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return math.MaxInt64, nil }))
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO settings (key, value_json, updated_at) VALUES ('mediamanagement', ?, 't')
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, fmt.Sprintf(`{"minimumFreeSpaceWhenImporting": %d}`, int64(1)<<43)); err != nil {
+		t.Fatal(err)
+	}
+	if grabbed, err := svc.SearchMovies(ctx, []int64{movie.ID}, false); grabbed != 0 || !errors.Is(err, scheduler.ErrInsufficientDiskSpace) || !strings.Contains(err.Error(), movie.Title) {
+		t.Fatalf("search = %d, %v; want no grab and the reserve refused for %s", grabbed, err, movie.Title)
+	}
+	if res, err := svc.RssSync(ctx); res.Grabbed != 0 {
+		t.Fatalf("RSS = %+v, %v; want no grab", res, err)
+	}
+	if added := client.snapshotAdded(); len(added) != 0 {
+		t.Fatalf("grabbed %v under a reserve beyond the byte range", added)
 	}
 }
 
@@ -264,13 +362,16 @@ func TestAMoviesSearchCommandReportsItsGrabsBesideAFolderItCannotMeasure(t *test
 		t.Fatal(err)
 	}
 	zodiac, _ := res.LastInsertId()
+	const deleted = int64(999999)
 	final := runCommand(t, st, svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandMoviesSearch,
-		Body: scheduler.MoviesSearchBody{MovieIDs: []int64{zodiac, movie.ID}}})
+		Body: scheduler.MoviesSearchBody{MovieIDs: []int64{zodiac, movie.ID, deleted}}})
 	// Zodiac's folder failed before Dune was grabbed: the report names
-	// no order between them.
-	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "searched 2 movie(s), grabbed 1 release(s)") ||
-		strings.Contains(final.Exception, "before an error") || !strings.Contains(final.Exception, "input/output error") {
-		t.Fatalf("MoviesSearch = %s %q %q; want the grab counted beside the failed measurement", final.Status, final.Message, final.Exception)
+	// no order between them. The batch stopped at the deleted movie, so it
+	// claims no count of movies searched, and keeps Zodiac's failure.
+	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "grabbed 1 release(s) while processing the search for 3 movie(s)") ||
+		strings.Contains(final.Exception, "before an error") || !strings.Contains(final.Exception, "input/output error") ||
+		!strings.Contains(final.Exception, fmt.Sprintf("movie %d not found", deleted)) {
+		t.Fatalf("MoviesSearch = %s %q %q; want the grab counted beside the failed measurement and the deleted movie", final.Status, final.Message, final.Exception)
 	}
 	if added := client.snapshotAdded(); len(added) != 1 {
 		t.Fatalf("added = %v, want Dune's release", added)

@@ -48,6 +48,10 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 		return 0, fmt.Errorf("unable to match %q to any library movie", title)
 	}
 
+	settings, err := s.loadSettings(ctx)
+	if err != nil {
+		return 0, err
+	}
 	imp, err := s.buildImporter(ctx)
 	if err != nil {
 		return 0, err
@@ -74,6 +78,7 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 		MovieID:             movie.ID,
 		Protocol:            domain.ProtocolTorrent,
 		TransferMode:        mode,
+		CheckPlacement:      s.moviePlacementSpace(settings.mediaManagement),
 	})
 	if res == nil || res.MovieFile.ID <= 0 || (err != nil && res.AlreadyImported) {
 		return 0, err

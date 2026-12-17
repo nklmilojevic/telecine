@@ -252,7 +252,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		if err != nil && grabbed > 0 {
 			// A search goes on past a movie it could not check, so its
 			// grabs may follow the error: the report names no order.
-			return "", fmt.Errorf("searched %d movie(s), grabbed %d release(s); %w", len(body.MovieIDs), grabbed, err)
+			return "", fmt.Errorf("grabbed %d release(s) while processing the search for %d movie(s); %w", grabbed, len(body.MovieIDs), err)
 		}
 		if err != nil {
 			return "", err

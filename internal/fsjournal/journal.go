@@ -103,14 +103,16 @@ func DirMode(mode fs.FileMode) OpOption {
 	return func(o *op) { o.dirMode = &mode }
 }
 
-// BeforeFallbackCopy makes a Place in link mode call check before it
-// copies because the link could not be made: across filesystems, on one
-// without hard links, or of a source with the most links it allows. An
-// error from check stops the op before anything is placed and is returned
-// from Apply. It is not recorded: a place a restart resumes copies without
-// it. Only Place takes it.
-func BeforeFallbackCopy(check func(context.Context) error) OpOption {
-	return func(o *op) { o.beforeFallbackCopy = check }
+// BeforeCopy makes a Place call check before it copies: in a copy mode,
+// or in link mode because the link could not be made (across filesystems,
+// on one without hard links, or of a source with the most links it
+// allows). size is the source's size Intend recorded, which is what the
+// copy places. An error from check stops the op before anything is placed
+// and is returned from Apply. The check is in memory only: recovery rolls
+// back an uncommitted placement rather than resuming its copy. Only Place
+// takes it.
+func BeforeCopy(check func(ctx context.Context, size int64) error) OpOption {
+	return func(o *op) { o.beforeCopy = check }
 }
 
 // Journal runs groups of file operations against one database and filesystem.
@@ -382,8 +384,8 @@ type op struct {
 	placedFromSrc bool
 	// ancillary is set by Ancillary.
 	ancillary bool
-	// beforeFallbackCopy is set by BeforeFallbackCopy.
-	beforeFallbackCopy func(context.Context) error
+	// beforeCopy is set by BeforeCopy.
+	beforeCopy func(context.Context, int64) error
 }
 
 func opFromRow(row sqlc.FileOp) (*op, error) {

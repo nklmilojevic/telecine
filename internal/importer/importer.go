@@ -281,7 +281,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if err != nil {
 		return fail("Root folder lookup failed", err)
 	}
-	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(movie, roots)
+	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(ctx, movie, roots)
 	if err != nil {
 		return block("Invalid destination root", err)
 	}
@@ -491,11 +491,12 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	ops := 0
 	if !adopted {
 		var placeOpts []fsjournal.OpOption
-		if req.CheckPlacement != nil && placeMode == fsjournal.PlaceLink {
-			// A link the filesystem cannot make is a copy, which places
-			// the whole video: it is checked as one before it starts.
-			placeOpts = append(placeOpts, fsjournal.BeforeFallbackCopy(func(ctx context.Context) error {
-				if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: primary.Size, Destination: destPath, Mode: TransferModeCopy}); err != nil {
+		if req.CheckPlacement != nil {
+			// A copy, asked for or made because the filesystem cannot
+			// link, places the whole video: it is checked as one before it
+			// starts, at the size the journal recorded and will copy.
+			placeOpts = append(placeOpts, fsjournal.BeforeCopy(func(ctx context.Context, size int64) error {
+				if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: size, Destination: destPath, Mode: TransferModeCopy}); err != nil {
 					return placementRefused{err}
 				}
 				return nil
@@ -1504,7 +1505,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	if err != nil {
 		return nil, err
 	}
-	movieDir, _, err := imp.resolveMovieDestinationDir(movie, roots)
+	movieDir, _, err := imp.resolveMovieDestinationDir(ctx, movie, roots)
 	if err != nil {
 		return nil, err
 	}
@@ -1804,7 +1805,7 @@ func (imp *Importer) movieFolderPath(movie domain.Movie, roots []string) string 
 	return filepath.Join(baseRoot, folder)
 }
 
-func (imp *Importer) resolveMovieDestinationDir(movie domain.Movie, roots []string) (movieDir string, matchedRoot string, err error) {
+func (imp *Importer) resolveMovieDestinationDir(ctx context.Context, movie domain.Movie, roots []string) (movieDir string, matchedRoot string, err error) {
 	candidatePath := imp.movieFolderPath(movie, roots)
 	if candidatePath == "" {
 		return "", "", fmt.Errorf("%w: cannot build movie folder for movie %d", ErrInvalidConfiguration, movie.ID)
@@ -1814,11 +1815,30 @@ func (imp *Importer) resolveMovieDestinationDir(movie domain.Movie, roots []stri
 		return "", "", fmt.Errorf("%w: movie path %q", ErrPathTraversal, candidatePath)
 	}
 
-	resolvedDir, matchedRoot, err := EnsureContainedInAny(roots, candidatePath)
+	series, err := imp.seriesRootFolders(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	resolvedDir, matchedRoot, err := EnsureContainedInMovieRoots(roots, series, candidatePath)
 	if err != nil {
 		return "", "", err
 	}
 	return resolvedDir, matchedRoot, nil
+}
+
+// seriesRootFolders returns the root folders registered for series.
+func (imp *Importer) seriesRootFolders(ctx context.Context) ([]string, error) {
+	rows, err := imp.store.ReadQueries().ListRootFolders(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list root folders: %w", err)
+	}
+	var out []string
+	for _, r := range rows {
+		if strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) && strings.TrimSpace(r.Path) != "" {
+			out = append(out, filepath.Clean(strings.TrimSpace(r.Path)))
+		}
+	}
+	return out, nil
 }
 
 func (imp *Importer) buildMovieFileMetadata(

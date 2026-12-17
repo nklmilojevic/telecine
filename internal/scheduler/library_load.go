@@ -426,25 +426,20 @@ func (s *Service) loadRemotePathMappings(ctx context.Context) ([]domain.RemotePa
 // loadRootFolders returns every root folder: those registered and the
 // configured ones.
 func (s *Service) loadRootFolders(ctx context.Context) ([]string, error) {
-	all, _, err := s.loadRootFolderLists(ctx)
+	all, _, _, err := s.loadRootFolderLists(ctx)
 	return all, err
-}
-
-// loadMovieRootFolders returns the root folders a movie may live in.
-func (s *Service) loadMovieRootFolders(ctx context.Context) ([]string, error) {
-	_, movie, err := s.loadRootFolderLists(ctx)
-	return movie, err
 }
 
 // loadRootFolderLists returns, from one read, every root folder and the
 // ones a movie may live in: every registered root but those registered for
-// series, and the configured ones.
-func (s *Service) loadRootFolderLists(ctx context.Context) (all, movie []string, err error) {
+// series, and the configured ones; and those registered for series, which
+// no movie lives inside (importer.EnsureContainedInMovieRoots).
+func (s *Service) loadRootFolderLists(ctx context.Context) (all, movie, series []string, err error) {
 	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("list root folders: %w", err)
+		return nil, nil, nil, fmt.Errorf("list root folders: %w", err)
 	}
-	seenAll, seenMovie := make(map[string]struct{}), make(map[string]struct{})
+	seenAll, seenMovie, seenSeries := make(map[string]struct{}), make(map[string]struct{}), make(map[string]struct{})
 	add := func(dst *[]string, seen map[string]struct{}, p string) {
 		trimmed := strings.TrimSpace(p)
 		if trimmed == "" {
@@ -459,7 +454,9 @@ func (s *Service) loadRootFolderLists(ctx context.Context) (all, movie []string,
 	}
 	for _, r := range rows {
 		add(&all, seenAll, r.Path)
-		if !strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) {
+		if strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) {
+			add(&series, seenSeries, r.Path)
+		} else {
 			add(&movie, seenMovie, r.Path)
 		}
 	}
@@ -467,7 +464,7 @@ func (s *Service) loadRootFolderLists(ctx context.Context) (all, movie []string,
 		add(&all, seenAll, p)
 		add(&movie, seenMovie, p)
 	}
-	return all, movie, nil
+	return all, movie, series, nil
 }
 
 func (s *Service) loadSettings(ctx context.Context) (loadedSettings, error) {

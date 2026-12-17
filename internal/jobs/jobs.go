@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -311,6 +312,44 @@ func SetDetails(ctx context.Context, q *sqlc.Queries, id int64, d Details, now t
 		return sqlc.DownloadJob{}, fmt.Errorf("set download job %d details: %w", id, sql.ErrNoRows)
 	}
 	return q.GetDownloadJob(ctx, id)
+}
+
+// MergeDetails writes the change from base to next onto job id as it is
+// now, inside q's transaction. base is the details next was derived from;
+// a field another writer changed since then (a grab adopting the job, for
+// one) keeps that writer's value, and every other field next changed is
+// written. A merge that changes nothing writes nothing.
+func MergeDetails(ctx context.Context, q *sqlc.Queries, id int64, base, next Details, now time.Time) (sqlc.DownloadJob, error) {
+	job, err := q.GetDownloadJob(ctx, id)
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("read download job %d: %w", id, err)
+	}
+	cur := DetailsOf(job)
+	out := cur
+	merge := func(changed, concurrent bool, take func()) {
+		if changed && !concurrent {
+			take()
+		}
+	}
+	// The target is one value: its parts are never taken from two writers.
+	target := func(d Details) Details {
+		return Details{MovieID: d.MovieID, SeriesID: d.SeriesID, EpisodeIDs: d.EpisodeIDs, SeasonNumber: d.SeasonNumber}
+	}
+	merge(!reflect.DeepEqual(target(base), target(next)), !reflect.DeepEqual(target(base), target(cur)), func() {
+		out.MovieID, out.SeriesID, out.EpisodeIDs, out.SeasonNumber = next.MovieID, next.SeriesID, next.EpisodeIDs, next.SeasonNumber
+	})
+	merge(base.ClientDownloadID != next.ClientDownloadID, base.ClientDownloadID != cur.ClientDownloadID, func() { out.ClientDownloadID = next.ClientDownloadID })
+	merge(base.Title != next.Title, base.Title != cur.Title, func() { out.Title = next.Title })
+	merge(base.Protocol != next.Protocol, base.Protocol != cur.Protocol, func() { out.Protocol = next.Protocol })
+	merge(base.Indexer != next.Indexer, base.Indexer != cur.Indexer, func() { out.Indexer = next.Indexer })
+	merge(base.QualityJSON != next.QualityJSON, base.QualityJSON != cur.QualityJSON, func() { out.QualityJSON = next.QualityJSON })
+	merge(base.Size != next.Size, base.Size != cur.Size, func() { out.Size = next.Size })
+	merge(base.OutputPath != next.OutputPath, base.OutputPath != cur.OutputPath, func() { out.OutputPath = next.OutputPath })
+	merge(!reflect.DeepEqual(base.Messages, next.Messages), !reflect.DeepEqual(base.Messages, cur.Messages), func() { out.Messages = next.Messages })
+	if reflect.DeepEqual(cur, out) {
+		return job, nil
+	}
+	return SetDetails(ctx, q, id, out, now)
 }
 
 // SetPlan writes the import plan a job froze. It cannot change the job's
