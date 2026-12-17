@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,6 +138,9 @@ func TestARelativeRecycleBinWithAParentStepIsRefused(t *testing.T) {
 		}
 		if err == nil {
 			t.Fatalf("upgrade recycled %v replaced %v; want the bin with a parent step refused", res.RecycledFiles, res.ReplacedFiles)
+		}
+		if !strings.Contains(err.Error(), "parent step") {
+			t.Fatalf("upgrade error = %v; want the bin refused for its parent step", err)
 		}
 	}
 	if _, err := os.Lstat(filepath.Join(base, "recycle")); !errors.Is(err, fs.ErrNotExist) {
