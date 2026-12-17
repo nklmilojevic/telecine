@@ -241,15 +241,27 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 	p, live := s.progress.get(job.ID)
 	now := s.nowFn().UTC()
 	var removal userRemoval
+	planned := false
 	if removeFromClient {
 		// Refused before anything is recorded: no blocklist entry, no
-		// removal authorised, no deletion reported. Checked again once
-		// the client is listed, for a root registered meanwhile.
+		// removal authorised, no deletion reported.
 		if err := s.refuseRemovalInLibrary(ctx, job, now); err != nil {
 			return err
 		}
-		if removal, err = s.planUserRemoval(ctx, job, now); err != nil {
+		// A client that deletes its items' files itself is listed and
+		// checked again before anything is recorded, for a root
+		// registered meanwhile. Any other is listed after the blocklist
+		// entry, just before its removal, so an item replaced under the ID
+		// meanwhile is the one the listing finds.
+		own, err := s.removesFilesItself(ctx, job)
+		if err != nil {
 			return err
+		}
+		if own {
+			if removal, err = s.planUserRemoval(ctx, job, now); err != nil {
+				return err
+			}
+			planned = true
 		}
 	}
 	if _, known := jobMedia(job); blocklist && known {
@@ -263,6 +275,11 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 		}
 	}
 	if removeFromClient {
+		if !planned {
+			if removal, err = s.planUserRemoval(ctx, job, now); err != nil {
+				return err
+			}
+		}
 		if err := s.removeForUser(ctx, job, removal, now); err != nil {
 			return err
 		}

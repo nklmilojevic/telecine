@@ -306,3 +306,37 @@ func TestAUserRemovalTakesOverAnAuthorisedFailedCleanup(t *testing.T) {
 		})
 	}
 }
+
+// The client is listed for a user's removal after its blocklist entry is
+// written: a torrent re-added under the same hash while that write runs is
+// the replacement the listing finds, and it is left alone.
+func TestARemoveAndBlocklistLeavesAReplacementAddedDuringTheBlocklistWrite(t *testing.T) {
+	f := newMovieGuardFixture(t, domain.DownloadClientKindQBittorrent)
+	f.grab(t)
+	f.client.setItems(guardItem(firstAdded, download.ItemStatusDownloading))
+	if _, err := f.svc.RefreshMonitoredDownloads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	f.st.SetCommitHook(func() {
+		once.Do(func() { f.client.setItems(guardItem(secondAdded, download.ItemStatusDownloading)) })
+	})
+	defer f.st.SetCommitHook(nil)
+	queue := f.svc.TrackedDownloads()
+	if len(queue) != 1 {
+		t.Fatalf("queue %+v, want one download", queue)
+	}
+	if err := f.svc.RemoveTrackedDownload(context.Background(), scheduler.QueueItemID(queue[0].DownloadClientID, queue[0].ID), true, true, true); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v: the replacement under the same ID was deleted", removed)
+	}
+	var blocked int
+	if err := f.st.ReaderDB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM blocklist`).Scan(&blocked); err != nil {
+		t.Fatal(err)
+	}
+	if blocked != 1 {
+		t.Fatalf("%d blocklist entries, want the user's one", blocked)
+	}
+}

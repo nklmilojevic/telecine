@@ -95,6 +95,20 @@ func (s *Service) refuseRemovalInLibrary(ctx context.Context, job sqlc.DownloadJ
 	return s.keepIfInLibrary(ctx, job, cfg, jobs.DetailsOf(job).ClientDownloadID, now)
 }
 
+// removesFilesItself reports whether the job's client deletes its items'
+// files itself (download.RemovesFilesItself). A client that no longer
+// exists deletes nothing.
+func (s *Service) removesFilesItself(ctx context.Context, job sqlc.DownloadJob) (bool, error) {
+	_, cfg, err := s.clientFor(ctx, job.ClientID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return download.RemovesFilesItself(cfg), nil
+}
+
 // keepIfInLibrary refuses, with download.ErrWatchFolderInLibrary, removing
 // a job's item from a client that would delete it where library files
 // could be, and tells the job why.
