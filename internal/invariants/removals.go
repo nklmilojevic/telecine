@@ -302,7 +302,10 @@ func refusedLeftInDownload(ctx context.Context, db *sql.DB, seriesID int64, plan
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			if err != nil || p != filepath.Clean(r.Src) {
+			if err != nil {
+				return true, nil //nolint:nilerr // a file the checker cannot read counts as kept, as exists does
+			}
+			if p != filepath.Clean(r.Src) {
 				return true, nil
 			}
 			if placed == nil {
