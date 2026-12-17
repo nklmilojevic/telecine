@@ -430,10 +430,15 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 			return "", err
 		}
 		imported, err := svc.DownloadedEpisodesScan(ctx, body.Path, body.DownloadClientID, body.ImportMode)
+		msg := fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported)
+		var notices *ScanNotices
+		if errors.As(err, &notices) && error(notices) == err {
+			return msg + "; " + notices.Error(), nil
+		}
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported), nil
+		return msg, nil
 	})
 	r.RegisterHandler(CommandSubtitleSearch, func(ctx context.Context, _ domain.Command) (string, error) {
 		return svc.SearchWantedSubtitles(ctx)
