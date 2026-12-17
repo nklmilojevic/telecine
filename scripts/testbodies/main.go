@@ -41,8 +41,11 @@ import (
 // output), whether that body is empty, and the platforms its file builds on.
 type fn struct {
 	dir, pkg, name, hash string
-	test, empty          bool
-	runs                 uint32
+	// kind is what go test runs it as (testKind), "" for a helper.
+	kind  string
+	test  bool
+	empty bool
+	runs  uint32
 }
 
 // runsWherever reports whether c runs on every platform o ran on. A test
@@ -54,7 +57,7 @@ func (f fn) key() string { return f.dir + ":" + f.pkg + "." + f.name }
 
 // renameKey is what a test keeps when it is renamed: its package, its kind
 // (a Test renamed to a Benchmark no longer runs under go test) and its body.
-func (f fn) renameKey() string { return f.dir + ":" + f.pkg + " " + testKind(f.name) + " " + f.hash }
+func (f fn) renameKey() string { return f.dir + ":" + f.pkg + " " + f.kind + " " + f.hash }
 
 func main() {
 	base := flag.String("base", "", "git revision to compare the working tree against (required)")
@@ -120,10 +123,15 @@ func fromWorkingTree(root string) ([]fn, error) {
 		if !isTestFile(name) {
 			continue
 		}
-		src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name)))
-		if errors.Is(err, fs.ErrNotExist) {
+		file := filepath.Join(root, filepath.FromSlash(name))
+		// A tracked file deleted from disk, or replaced by a directory, is
+		// gone.
+		if info, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) || err == nil && info.IsDir() {
 			continue
+		} else if err != nil {
+			return nil, err
 		}
+		src, err := os.ReadFile(file)
 		if err != nil {
 			return nil, err
 		}
@@ -165,7 +173,9 @@ var platforms = func() []build.Context {
 				for _, race := range []bool{false, true} {
 					ctx := build.Default
 					ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = goos, goarch, cgo
-					ctx.BuildTags, ctx.ToolTags, ctx.ReleaseTags = nil, nil, build.Default.ReleaseTags
+					// The baseline feature level every build of the
+					// architecture has, as go sets it by default.
+					ctx.BuildTags, ctx.ToolTags, ctx.ReleaseTags = nil, []string{baselineLevel[goarch]}, build.Default.ReleaseTags
 					if race {
 						ctx.BuildTags = []string{"race"}
 					}
@@ -176,6 +186,10 @@ var platforms = func() []build.Context {
 	}
 	return out
 }()
+
+// baselineLevel is the feature tag of an architecture's lowest level,
+// which every build of it satisfies.
+var baselineLevel = map[string]string{"amd64": "amd64.v1", "arm64": "arm64.v8.0"}
 
 // eligibility is the set of platforms, one bit each, whose go test compiles
 // the file: its name suffix (_linux, _arm64) and its build constraints.
@@ -221,9 +235,17 @@ func parseFile(dir, name string, src []byte) ([]fn, error) {
 		if fd.Recv == nil && testKind(fd.Name.Name) == "Example" {
 			h.Write([]byte(outputs[fd.Name.Name]))
 		}
+		kind := ""
+		if fd.Recv == nil {
+			kind = testKind(fd.Name.Name)
+		}
+		if kind == "Main" && !takesTestingM(fd) {
+			// go test runs a TestMain that takes a *testing.T as a test.
+			kind = "Test"
+		}
 		out = append(out, fn{
 			dir: dir, pkg: file.Name.Name, name: funcName(fd), hash: hex.EncodeToString(h.Sum(nil)[:8]),
-			test: fd.Recv == nil && isTestName(fd.Name.Name), empty: len(fd.Body.List) == 0, runs: runs,
+			kind: kind, test: kind != "", empty: len(fd.Body.List) == 0, runs: runs,
 		})
 	}
 	return out, nil
@@ -283,8 +305,25 @@ func funcName(fd *ast.FuncDecl) string {
 
 func isTestName(name string) bool { return testKind(name) != "" }
 
+// takesTestingM reports whether fd's one parameter is a *testing.M, as the
+// package's startup hook takes.
+func takesTestingM(fd *ast.FuncDecl) bool {
+	params := fd.Type.Params.List
+	if len(params) != 1 || len(params[0].Names) > 1 {
+		return false
+	}
+	star, ok := params[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "M"
+}
+
 // testKind is the prefix that makes name a Go test, benchmark, fuzz test or
-// example, or "" when it is none of them.
+// example, "Main" for TestMain, or "" when it is none of them. A TestMain
+// is the package's startup hook only when it takes a *testing.M
+// (parseFile).
 func testKind(name string) string {
 	if name == "TestMain" {
 		// The package's test hook, not a test: it belongs to its test
@@ -308,11 +347,11 @@ type report struct {
 }
 
 // compare matches every test of old to at most one test of cur: first the
-// unchanged ones at the same key, then intact moves by name and body, then
-// intact renames by package, test kind and non-empty body, and only then
-// the same-key differences, which are changes. The first three also need
-// the test to still run on every platform it ran on. A test of cur left
-// unmatched is added.
+// intact ones, by name, kind and body, at the same key where it can
+// (kept) or elsewhere (moved), then intact renames by package, test kind
+// and non-empty body, and only then the same-key differences, which are
+// changes. The first two also need the test to still run on every
+// platform it ran on. A test of cur left unmatched is added.
 func compare(old, cur []fn) report {
 	used := make([]bool, len(cur))
 	curByKey := make(map[string][]int)
@@ -346,22 +385,42 @@ func compare(old, cur []fn) report {
 			}
 			continue
 		}
-		if _, ok := take(curByKey[o.key()], func(c fn) bool { return c.test && c.hash == o.hash && o.runsWherever(c) }); ok {
-			r.kept++
-			continue
-		}
 		tests = append(tests, o)
 	}
-	// A package's TestMain sets up its own test binary: it never moves.
-	movable := func(o, c fn) bool { return o.runsWherever(c) && (testKind(o.name) != "Main" || c.dir == o.dir) }
-	var unmoved []fn
-	moves := matchAll(tests, func(o fn) []int { return curByTest[o.name+" "+o.hash] }, movable, cur, used)
-	for k, o := range tests {
-		if i, ok := moves[k]; ok {
-			r.moved = append(r.moved, o.key()+" -> "+cur[i].dir+":"+cur[i].pkg)
-			continue
+	// An intact test stays at its key unless giving it up lets another
+	// test of the base go somewhere. A package's TestMain hook sets up its
+	// own test binary: it never moves.
+	intact := func(o, c fn) bool {
+		return c.test && c.hash == o.hash && c.kind == o.kind && o.runsWherever(c) && (o.kind != "Main" || c.dir == o.dir)
+	}
+	atKeyFirst := func(o fn) []int { return slices.Concat(curByKey[o.key()], curByTest[o.name+" "+o.hash]) }
+	// Tests that can stay at their key choose first, so one only moves to
+	// make room.
+	atKey := func(o fn) bool {
+		return slices.ContainsFunc(curByKey[o.key()], func(i int) bool { return intact(o, cur[i]) })
+	}
+	slices.SortStableFunc(tests, func(a, b fn) int {
+		switch ka, kb := atKey(a), atKey(b); {
+		case ka == kb:
+			return 0
+		case ka:
+			return -1
+		default:
+			return 1
 		}
-		unmoved = append(unmoved, o)
+	})
+	var unmoved []fn
+	matches := matchAll(tests, atKeyFirst, intact, cur, used)
+	for k, o := range tests {
+		i, ok := matches[k]
+		switch {
+		case !ok:
+			unmoved = append(unmoved, o)
+		case cur[i].key() == o.key():
+			r.kept++
+		default:
+			r.moved = append(r.moved, o.key()+" -> "+cur[i].dir+":"+cur[i].pkg)
+		}
 	}
 	// A test whose name still has an unmatched test at its key was edited
 	// there, not renamed: tests whose name is gone pick rename targets

@@ -394,3 +394,69 @@ func TestAFlexibleMoveDoesNotTakeTheOnlyDestinationAnotherNeeds(t *testing.T) {
 		}
 	}
 }
+
+// A tracked test file replaced on disk by a directory of the same name is
+// a removed file, not a read error.
+func TestATestFileReplacedByADirectoryIsGone(t *testing.T) {
+	dir, git := gitRepo(t)
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {}\n"
+	write(t, filepath.Join(dir, "a", "x_test.go"), src)
+	write(t, filepath.Join(dir, "a", "y_test.go"), strings.Replace(src, "TestX", "TestY", 1))
+	git("add", ".")
+	git("commit", "-qm", "x")
+	if err := os.Remove(filepath.Join(dir, "a", "x_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "a", "x_test.go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fns, err := fromWorkingTree(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(fns), []string{"a:p.TestY"}; !slices.Equal(got, want) {
+		t.Errorf("tests = %v, want %v", got, want)
+	}
+}
+
+// Every amd64 build has amd64.v1 and every arm64 build arm64.v8.0: a test
+// behind their negation runs on neither.
+func TestATestOffTheBaselineArchitectureLevelIsNotKept(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	for _, tag := range []string{"!amd64.v1", "!arm64.v8.0"} {
+		checkReport(t, compare(parse(t, "a", src), parse(t, "a", "//go:build "+tag+"\n\n"+src)), 0, map[string][]string{"changed": {"a:p.TestX"}})
+	}
+	checkReport(t, compare(parse(t, "a", src), parse(t, "a", "//go:build amd64.v1 || arm64.v8.0\n\n"+src)), 1, nil)
+}
+
+// A TestMain taking *testing.T is a test go test runs; one taking
+// *testing.M is the package's startup hook. Turning one into the other is
+// not keeping it, whatever its body.
+func TestATestMainTestIsNotTheStartupHook(t *testing.T) {
+	asTest := "package p\n\nimport \"testing\"\n\nfunc TestMain(_ *testing.T) {}\n"
+	asHook := "package p\n\nimport \"testing\"\n\nfunc TestMain(_ *testing.M) {}\n"
+	checkReport(t, compare(parse(t, "a", asTest), parse(t, "a", asHook)), 0, map[string][]string{"changed": {"a:p.TestMain"}})
+	checkReport(t, compare(parse(t, "a", asHook), parse(t, "a", asTest)), 0, map[string][]string{"changed": {"a:p.TestMain"}})
+	checkReport(t, compare(parse(t, "a", asTest), parse(t, "a", asTest)), 1, nil)
+	// As a test it may move like any other.
+	checkReport(t, compare(parse(t, "a", asTest), parse(t, "b", asTest)), 0, map[string][]string{"moved": {"a:p.TestMain -> b:p"}})
+}
+
+// A test kept at its key gives that key up when another test of the base
+// can go nowhere else and it can: both are preserved.
+func TestAKeptTestMovesWhenThatPreservesAnother(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	at := func(name string) []fn {
+		t.Helper()
+		fns, err := parseFile(filepath.Dir(name), name, []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fns
+	}
+	old := slices.Concat(at("a/x_linux_test.go"), at("b/x_darwin_test.go"))
+	cur := slices.Concat(at("a/x_test.go"), at("c/x_linux_test.go"))
+	checkReport(t, compare(old, cur), 0, map[string][]string{"moved": {"a:p.TestX -> c:p", "b:p.TestX -> a:p"}})
+	// With nothing to preserve, a test stays kept at its key.
+	checkReport(t, compare(at("a/x_linux_test.go"), cur), 1, map[string][]string{"added": {"c:p.TestX"}})
+}
