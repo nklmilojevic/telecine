@@ -906,7 +906,7 @@ func (e legacyPendingSidecar) settle() (fsjournal.Problem, bool) {
 	_, destErr := os.Lstat(e.DestPath)
 	if _, err := os.Lstat(backup); err == nil && errors.Is(destErr, fs.ErrNotExist) {
 		return fsjournal.Problem{Path: e.DestPath, Reason: fmt.Sprintf(
-			"an interrupted subtitle replacement left the previous subtitle at %q; renaming it to %q restores it, but the download stays in its client until %q is installed there or removed from the download",
+			"an interrupted subtitle replacement left the previous subtitle at %q; renaming it to %q restores it, but the download stays in its client until the backup is resolved and %q is installed there or no longer in the download",
 			backup, e.DestPath, e.SourcePath)}, true
 	}
 	if sourceGone {
