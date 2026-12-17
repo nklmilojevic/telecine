@@ -90,7 +90,8 @@ func TestAUserCanRetryOrTakeBackARemovalWhoseDeleteFailed(t *testing.T) {
 }
 
 // blockingClient holds a poll's listing until released, or until the
-// listing's context ends.
+// listing's context ends. entered is buffered, so the first listing is
+// held however soon it comes; a listing that finds it full is not.
 type blockingClient struct {
 	*replacingClient
 	entered chan struct{}
@@ -125,7 +126,7 @@ func TestAQueueRemovalWaitsForThePollInProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	queueID := f.queueIDOf(t, guardItem(firstAdded, download.ItemStatusDownloading).Title)
-	blocking := &blockingClient{replacingClient: f.client, entered: make(chan struct{}), release: make(chan struct{})}
+	blocking := &blockingClient{replacingClient: f.client, entered: make(chan struct{}, 1), release: make(chan struct{})}
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
 		Store: f.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return blocking, nil },
 		Clock: func() time.Time { return time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC) },
