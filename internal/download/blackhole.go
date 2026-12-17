@@ -453,22 +453,41 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 		return c.scrubber.wrapErr(ErrRequestFailed, "resolve blackhole watch folder", err)
 	}
 
+	target, err := removalTarget(resolvedWatch, id)
+	switch {
+	case errors.Is(err, errTargetEscapes):
+		return c.scrubber.wrap(ErrInvalidConfig, "target path escapes blackhole watch folder")
+	case err != nil:
+		return c.scrubber.wrapErr(ErrRequestFailed, "read blackhole watch folder", err)
+	case target == "":
+		return c.scrubber.wrap(ErrNotFound, "blackhole item %q not found", id)
+	}
+	if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own; the scheduler refuses one overlapping a library root (CheckRemovalOutsideRoots)
+		return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
+	}
+	return nil
+}
+
+// errTargetEscapes is a removal target outside the watch folder.
+var errTargetEscapes = errors.New("target path escapes blackhole watch folder")
+
+// removalTarget is the entry of the watch folder at resolvedWatch that
+// removing the item id deletes: a direct child named for id, or one in a
+// category folder. "" when there is none; an unreadable category folder
+// holds none.
+func removalTarget(resolvedWatch, id string) (string, error) {
 	entries, err := os.ReadDir(resolvedWatch)
 	if err != nil {
-		return c.scrubber.wrapErr(ErrRequestFailed, "read blackhole watch folder", err)
+		return "", err
 	}
-
 	for _, entry := range entries {
 		name := entry.Name()
 		if blackholeEntryID(name) == id || name == id {
 			target := filepath.Join(resolvedWatch, name)
 			if !isDirectChild(resolvedWatch, target) {
-				return c.scrubber.wrap(ErrInvalidConfig, "target path escapes blackhole watch folder")
+				return "", errTargetEscapes
 			}
-			if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own; the scheduler refuses one overlapping a library root (CheckRemovalOutsideRoots)
-				return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
-			}
-			return nil
+			return target, nil
 		}
 		if !entry.IsDir() || isBlackholeIgnoredEntry(name) {
 			continue
@@ -488,16 +507,12 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 			}
 			target := filepath.Join(catDir, subName)
 			if !isDirectChild(catDir, target) {
-				return c.scrubber.wrap(ErrInvalidConfig, "target path escapes blackhole watch folder")
+				return "", errTargetEscapes
 			}
-			if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own; the scheduler refuses one overlapping a library root (CheckRemovalOutsideRoots)
-				return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
-			}
-			return nil
+			return target, nil
 		}
 	}
-
-	return c.scrubber.wrap(ErrNotFound, "blackhole item %q not found", id)
+	return "", nil
 }
 
 func (c *blackholeClient) MarkItemAsImported(_ context.Context, _ string) error {

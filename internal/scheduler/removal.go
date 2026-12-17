@@ -26,7 +26,7 @@ import (
 // its job stay, with a message saying why.
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	// A blackhole deletes its items itself: never from a library root.
-	if err := s.checkRemovalOutsideLibrary(ctx, client.Config()); err != nil {
+	if err := s.checkRemovalOutsideLibrary(ctx, client.Config(), item.DownloadID); err != nil {
 		if !errors.Is(err, download.ErrWatchFolderInLibrary) {
 			return err
 		}
@@ -61,7 +61,7 @@ func keptByClient(err error) bool {
 // a removal from a client that deletes its own files where they could be
 // library files: under a registered or configured root, one a catalogued
 // movie or series still names, or a folder a catalogued file is in.
-func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.DownloadClientConfig) error {
+func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.DownloadClientConfig, downloadID string) error {
 	if !download.RemovesFilesItself(cfg) {
 		return nil
 	}
@@ -77,7 +77,7 @@ func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.Dow
 	if err != nil {
 		return fmt.Errorf("list catalogued file folders: %w", err)
 	}
-	return download.CheckRemovalOutsideRoots(cfg, slices.Concat(roots, named, folders))
+	return download.CheckRemovalOutsideRoots(cfg, downloadID, slices.Concat(roots, named, folders))
 }
 
 // refuseRemovalInLibrary refuses a user's removal of a job's item from a
@@ -92,14 +92,14 @@ func (s *Service) refuseRemovalInLibrary(ctx context.Context, job sqlc.DownloadJ
 	if err != nil {
 		return err
 	}
-	return s.keepIfInLibrary(ctx, job, cfg, now)
+	return s.keepIfInLibrary(ctx, job, cfg, jobs.DetailsOf(job).ClientDownloadID, now)
 }
 
 // keepIfInLibrary refuses, with download.ErrWatchFolderInLibrary, removing
 // a job's item from a client that would delete it where library files
 // could be, and tells the job why.
-func (s *Service) keepIfInLibrary(ctx context.Context, job sqlc.DownloadJob, cfg domain.DownloadClientConfig, now time.Time) error {
-	if err := s.checkRemovalOutsideLibrary(ctx, cfg); err != nil {
+func (s *Service) keepIfInLibrary(ctx context.Context, job sqlc.DownloadJob, cfg domain.DownloadClientConfig, downloadID string, now time.Time) error {
+	if err := s.checkRemovalOutsideLibrary(ctx, cfg, downloadID); err != nil {
 		if !errors.Is(err, download.ErrWatchFolderInLibrary) {
 			return err
 		}
@@ -281,7 +281,7 @@ func (s *Service) planUserRemoval(ctx context.Context, job sqlc.DownloadJob, now
 		}
 		return userRemoval{end: domain.DownloadJobVanish}, nil
 	}
-	if err := s.keepIfInLibrary(ctx, job, cfg, now); err != nil {
+	if err := s.keepIfInLibrary(ctx, job, cfg, item.DownloadID, now); err != nil {
 		return userRemoval{}, err
 	}
 	return userRemoval{client: client, item: item, gen: gen}, nil

@@ -28,16 +28,19 @@ func RemovesFilesItself(cfg domain.DownloadClientConfig) bool {
 	return !ok || !s.ReadOnly
 }
 
-// CheckRemovalOutsideRoots refuses a removal from a client whose own files
-// could be library files: a blackhole whose watch folder is, holds or lies
-// inside one of roots. Removing a blackhole item deletes it from the watch
-// folder directly, not through the file journal. Other clients delete only
-// their own data and pass. Paths are compared absolute, with symlinks
-// resolved, and by directory identity on disk, so a relative or
-// differently cased spelling of a root is caught too, and so is a root
-// mounted from a folder inside the watch folder: removing an item deletes
-// its whole tree, whatever another path shows of it.
-func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, roots []string) error {
+// CheckRemovalOutsideRoots refuses removing the item downloadID from a
+// client whose own files could be library files: a blackhole whose watch
+// folder is, holds or lies inside one of roots, or whose item, as
+// RemoveItem would delete it, holds one. Removing a blackhole item deletes
+// it from the watch folder directly, not through the file journal. Other
+// clients delete only their own data and pass. Paths are compared
+// absolute, with symlinks resolved, and by directory identity on disk, so
+// a relative or differently cased spelling of a root is caught too, and so
+// is a root mounted from a folder inside the item: removing it deletes its
+// whole tree, whatever another path shows of it. An item tree that cannot
+// be inspected is refused; the rest of the watch folder is not the
+// removal's.
+func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string, roots []string) error {
 	if !RemovesFilesItself(cfg) {
 		return nil
 	}
@@ -53,9 +56,9 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, roots []string) e
 	if err != nil {
 		return fmt.Errorf("%w: %w: blackhole watch folder %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, err)
 	}
-	tree, err := folderIdentities(watchForms)
+	tree, err := itemFolderIdentities(watch, strings.TrimSpace(downloadID))
 	if err != nil {
-		return fmt.Errorf("%w: %w: blackhole watch folder %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, err)
+		return fmt.Errorf("%w: %w: blackhole item %q in watch folder %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, downloadID, watch, err)
 	}
 	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
@@ -75,36 +78,42 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, roots []string) e
 // statPath stats a library path and its parent folders on disk.
 var statPath = os.Stat
 
-// folderIdentities are the identities on disk of every folder in the watch
-// folder's tree: what removing its items can reach. A watch folder that
-// does not exist yet holds nothing.
-func folderIdentities(watchForms []string) (map[string]bool, error) {
+// itemFolderIdentities are the identities on disk of every folder in the
+// tree that removing the item id deletes, found as RemoveItem finds it. A
+// watch folder that does not exist yet, or holds no such item, has none.
+func itemFolderIdentities(watch, id string) (map[string]bool, error) {
 	ids := map[string]bool{}
-	for _, w := range watchForms {
-		err := filepath.WalkDir(w, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if p == w && errors.Is(err, fs.ErrNotExist) {
-					return fs.SkipDir
-				}
-				return err
-			}
-			if !d.IsDir() {
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			if id := identity(info); id != "" {
-				ids[id] = true
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
+	if id == "" {
+		return ids, nil
 	}
-	return ids, nil
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(watch))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ids, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	target, err := removalTarget(resolved, id)
+	if err != nil || target == "" {
+		return ids, err
+	}
+	err = filepath.WalkDir(target, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if id := identity(info); id != "" {
+			ids[id] = true
+		}
+		return nil
+	})
+	return ids, err
 }
 
 // reachesInto reports whether a library path, or a folder holding it, is
