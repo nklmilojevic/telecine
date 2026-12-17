@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/indexer"
+	"github.com/nklmilojevic/telecine/internal/organizer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -107,7 +109,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			return grabbed, errors.Join(append(spaceErrs, qerr)...)
 		}
 		evalCtx.Queue = queuedMovieReleases(queue, state.movieByID)
-		if ferr := s.setMovieFreeSpace(&evalCtx, movie, freeSpace); ferr != nil {
+		if ferr := s.setMovieFreeSpace(&evalCtx, movie, state.settings.naming, freeSpace); ferr != nil {
 			// The space of one movie's folder is not another's.
 			spaceErrs = append(spaceErrs, ferr)
 			continue
@@ -221,10 +223,14 @@ func absInt(v int) int {
 	return v
 }
 
-// setMovieFreeSpace gives a movie's evaluation the free space at its
-// folder, so a release that would not fit is rejected, as for TV. A free
-// space that cannot be measured stops the movie's grabs.
-func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.Movie, cache map[string]cachedFreeSpaceResult) error {
+// setMovieFreeSpace gives a movie's evaluation the free space where its
+// file would be placed, so a release that would not fit is rejected, as
+// for TV. A free space that cannot be measured stops the movie's grabs.
+// The place is the folder naming puts the file in, as the import measures
+// it; when that folder depends on the release (its quality, group or
+// edition, say), no grab-time check is made and the import's placement
+// check decides.
+func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.Movie, naming organizer.NamingConfig, cache map[string]cachedFreeSpaceResult) error {
 	if evalCtx.MediaManagement.SkipFreeSpaceCheckWhenImporting {
 		return nil
 	}
@@ -237,6 +243,13 @@ func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.
 	}
 	if target == "" {
 		return fmt.Errorf("measure available disk space for movie %q: destination path is empty", movie.Title)
+	}
+	if strings.TrimSpace(movie.Path) != "" {
+		dir, known := movieFileFolder(movie, naming)
+		if !known {
+			return nil
+		}
+		target = dir
 	}
 	// A folder not made yet is measured on its nearest existing ancestor;
 	// one that cannot be looked up is not measured at all.
@@ -255,4 +268,21 @@ func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.
 	avail := res.avail
 	evalCtx.FreeSpaceBytes = &avail
 	return nil
+}
+
+// movieFileFolder is the folder naming puts a file of movie in, rendered
+// as the importer renders it, and whether it is known before the release
+// is: two files that differ in everything a release decides must land in
+// the same folder.
+func movieFileFolder(movie domain.Movie, naming organizer.NamingConfig) (string, bool) {
+	b := organizer.NewBuilder(naming)
+	files := []domain.MovieFile{
+		{SceneName: "a", ReleaseGroup: "a", Edition: "a", Quality: domain.QualityModel{Quality: domain.QualitySDTV}},
+		{SceneName: "b", ReleaseGroup: "b", Edition: "b", Quality: domain.QualityModel{Quality: domain.QualityWEBDL1080p}, Languages: []domain.Language{{ID: 2, Name: "French"}}},
+	}
+	dir := filepath.Dir(b.BuildFilePath(movie, files[0], ".mkv", nil))
+	if filepath.Dir(b.BuildFilePath(movie, files[1], ".mkv", nil)) != dir {
+		return "", false
+	}
+	return dir, true
 }

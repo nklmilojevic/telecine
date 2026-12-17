@@ -187,6 +187,54 @@ func TestAMovieImportMeasuresTheFolderItsNamingPlacesTheFileIn(t *testing.T) {
 	}
 }
 
+// Search and RSS measure the folder the naming format places the file in,
+// as the import does: a fixed Extras/ folder mounted apart from the
+// movie's folder decides whether a release fits, either way round.
+func TestAMovieGrabMeasuresTheFolderItsNamingPlacesTheFileIn(t *testing.T) {
+	for _, extrasRoomy := range []bool{true, false} {
+		for _, via := range []string{"search", "rss"} {
+			t.Run(fmt.Sprintf("%s/extrasRoomy=%v", via, extrasRoomy), func(t *testing.T) {
+				ctx := context.Background()
+				st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(p string) (int64, error) {
+					if strings.HasSuffix(p, string(filepath.Separator)+"Extras") == extrasRoomy {
+						return 1 << 40, nil
+					}
+					return 0, nil
+				}))
+				naming := organizer.DefaultNamingConfig()
+				naming.RenameMovies = true
+				naming.StandardMovieFormat = "Extras/{Movie CleanTitle} ({Release Year})"
+				raw, err := json.Marshal(naming)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO settings (key, value_json, updated_at) VALUES ('naming', ?, 't')
+					ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, string(raw)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(movie.Path, "Extras"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				var grabbed int
+				if via == "search" {
+					grabbed, err = svc.SearchMovies(ctx, []int64{movie.ID}, false)
+				} else {
+					var res scheduler.RssSyncResult
+					res, err = svc.RssSync(ctx)
+					grabbed = res.Grabbed
+				}
+				want := 0
+				if extrasRoomy {
+					want = 1
+				}
+				if err != nil || grabbed != want || len(client.snapshotAdded()) != want {
+					t.Fatalf("%s = %d, %v (added %v); want %d grabbed", via, grabbed, err, client.snapshotAdded(), want)
+				}
+			})
+		}
+	}
+}
+
 // A reserve near the largest size the setting allows is compared without
 // overflowing: a copy that does not fit beside it is blocked, however much
 // is free.
