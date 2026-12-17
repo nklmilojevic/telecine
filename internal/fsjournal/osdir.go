@@ -242,13 +242,18 @@ func (d *osDir) ChmodDir(name string, mode fs.FileMode) error {
 }
 
 // keptMode refuses a directory whose mode after a successful chmod grants
-// a permission the request did not. The kernel may decline a bit without
-// an error, as it does a setgid bit for a caller outside the directory's
-// group, and a filesystem may ignore chmod altogether; a mode narrower
-// than the one requested gives no one access the source did not have.
+// a permission the request did not, or lost a requested sticky bit, which
+// lets anyone who may write the directory remove others' entries. The
+// kernel may decline a bit without an error, as it does a setgid bit for
+// a caller outside the directory's group, and a filesystem may ignore
+// chmod altogether; a mode narrower than the one requested gives no one
+// access the source did not have.
 func keptMode(got, want uint32) error {
 	if extra := got & 0o777 &^ want; extra != 0 {
 		return fmt.Errorf("mode is %o, which grants %o beyond the %o requested", got, extra, want)
+	}
+	if want&unix.S_ISVTX != 0 && got&unix.S_ISVTX == 0 {
+		return fmt.Errorf("mode is %o, which lost the sticky bit of the %o requested", got, want)
 	}
 	return nil
 }
