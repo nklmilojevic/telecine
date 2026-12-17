@@ -514,3 +514,135 @@ func TestARetriedSourceCleanupIsNotReportedAsAFileKept(t *testing.T) {
 		}
 	}
 }
+
+// movieCleanupWorld is a client listing one completed movie download whose
+// source removal fails while blocked.
+type movieCleanupWorld struct {
+	svc     *scheduler.Service
+	client  *mockDownloadClient
+	src     string
+	item    download.DownloadItem
+	blocked bool
+}
+
+func newMovieCleanupWorld(t *testing.T, removeCompleted bool) *movieCleanupWorld {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	movieRoot, dlDir := filepath.Join(tmp, "movies"), filepath.Join(tmp, "downloads")
+	st := openTestStore(t, tmp)
+	seedTestProfileAndMovie(t, st, movieRoot, "Arrival", 2016, 329865, "tt2543164")
+	row := seedMockDownloadClientRow(t, st, "nzbget")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = ? WHERE id = ?`, removeCompleted, row.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	relDir := filepath.Join(dlDir, "Arrival.2016.1080p.WEB-DL.x264-GRP")
+	w := &movieCleanupWorld{src: filepath.Join(relDir, "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv"), blocked: true}
+	seedFakeVideoFile(t, w.src, "arrival", now.Add(-2*time.Minute))
+	resolved, err := filepath.EvalSymlinks(relDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := importer.DefaultConfig()
+	cfg.ReadinessAge, cfg.SampleMinDuration = 5*time.Second, time.Second
+	cfg.Clock = func() time.Time { return now }
+	cfg.FS = hookfs.CrossDevice(resolved, func(op, from, _ string) error {
+		if op == "remove" && filepath.Base(from) == filepath.Base(w.src) && w.blocked {
+			return &os.PathError{Op: "remove", Path: from, Err: os.ErrPermission}
+		}
+		return nil
+	})
+	w.client = &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Name: row.Name, Enabled: true, RemoveCompletedDownloads: removeCompleted}}
+	added := now.Add(-time.Hour)
+	w.item = download.DownloadItem{
+		DownloadID: "ARRIVAL-1", AddedAt: &added, Title: "Arrival.2016.1080p.WEB-DL.x264-GRP", Category: "movies",
+		Protocol: domain.ProtocolUsenet, Status: download.ItemStatusCompleted, TotalSize: 2000, OutputPath: relDir,
+		CanMoveFiles: true, CanBeRemoved: true,
+	}
+	w.client.setItems(w.item)
+	w.svc, err = scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.client, nil },
+		Prober: &stubSchedulerProber{}, Importer: importer.New(st, &stubSchedulerProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg),
+		AllowedDownloadDirs: []string{dlDir}, RootFolders: []string{movieRoot}, ReadinessAge: 5 * time.Second,
+		SampleMinDuration: time.Second, Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// A movie import's unfinished cleanup is retried from the journal's own
+// record, even when the client now lists the download somewhere it may not
+// be imported from: the cleanup finishes, and the download, unproven where
+// the client lists it, stays.
+func TestAMovieCleanupFinishesWhateverPathTheClientListsNow(t *testing.T) {
+	ctx := context.Background()
+	w := newMovieCleanupWorld(t, true)
+	if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Blocked != 1 {
+		t.Fatalf("first poll = %+v, %v; want the cleanup blocked", res, err)
+	}
+	w.blocked = false
+	moved := w.item
+	moved.OutputPath = "/elsewhere/Arrival.2016.1080p.WEB-DL.x264-GRP"
+	w.client.setItems(moved)
+	if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Blocked != 0 || res.Imported != 1 {
+		t.Fatalf("poll with the item listed elsewhere = %+v, %v; want the cleanup finished", res, err)
+	}
+	if _, err := os.Stat(w.src); !os.IsNotExist(err) {
+		t.Fatalf("source after the cleanup: %v, want it gone", err)
+	}
+	if removed := w.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v, want the download unproven where the client lists it kept", removed)
+	}
+}
+
+// A source removal recovery refused, because the file there is no longer
+// the one the import placed, is not cleanup left to retry: the import
+// finishes, and the refusal keeps the download.
+func TestARefusedMovieSourceRemovalKeepsTheDownloadButFinishesTheImport(t *testing.T) {
+	ctx := context.Background()
+	w := newMovieCleanupWorld(t, true)
+	if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Blocked != 1 {
+		t.Fatalf("first poll = %+v, %v; want the cleanup blocked", res, err)
+	}
+	w.blocked = false
+	// The source waits for its removal set aside in the download; a
+	// different file there now is not the one the import placed.
+	held, err := filepath.Glob(filepath.Join(filepath.Dir(w.src), ".telecine-source-*", filepath.Base(w.src)))
+	if err != nil || len(held) != 1 {
+		t.Fatalf("held source = %v, %v; want one", held, err)
+	}
+	if err := os.WriteFile(held[0], []byte("a different file, put there since the import"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for poll := 1; poll <= 2; poll++ {
+		res, err := w.svc.RefreshMonitoredDownloads(ctx)
+		if err != nil || res.Blocked != 0 {
+			t.Fatalf("poll %d after the refusal = %+v, %v; want nothing blocked", poll, res, err)
+		}
+		if want := map[int]int{1: 1, 2: 0}[poll]; res.Imported != want {
+			t.Fatalf("poll %d imported %d, want %d", poll, res.Imported, want)
+		}
+	}
+	kept := false
+	for _, p := range []string{held[0], w.src} {
+		if got, err := os.ReadFile(p); err == nil && string(got) == "a different file, put there since the import" {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatal("the refused source is gone, want it kept in the download")
+	}
+	if removed := w.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v, want the download kept for the refused source", removed)
+	}
+	q := w.svc.TrackedDownloads()
+	if len(q) != 1 || !slices.ContainsFunc(q[0].StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == "Download kept in client" }) ||
+		slices.ContainsFunc(q[0].StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool {
+			return m.Title == "Import cleanup unfinished" || m.Title == "Post-commit cleanup failed"
+		}) {
+		t.Fatalf("queue %+v, want the download kept in its client and no unfinished cleanup", q)
+	}
+}
