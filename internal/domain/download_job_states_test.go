@@ -399,3 +399,17 @@ func TestAUserRemovalTakesOverAnotherAuthorisedRemoval(t *testing.T) {
 		t.Errorf("user removal of the user's removal: %v, want ErrInvalidStateTransition", err)
 	}
 }
+
+// A user's removal of a download that imported is shown as imported, not
+// failed: the user removed it from the client, and its import stands.
+func TestAUserRemovalOfAnImportedDownloadIsShownAsImported(t *testing.T) {
+	for imported, want := range map[bool]domain.TrackedDownloadState{
+		true:  domain.TrackedDownloadStateImported,
+		false: domain.TrackedDownloadStateFailed,
+	} {
+		wire, shown := domain.DownloadJobFacts{State: removalAuthorised, Removal: domain.DownloadJobRemovalUser, Imported: imported}.Wire()
+		if wire != want || !shown {
+			t.Errorf("user removal, imported=%v = %q shown=%v, want %q", imported, wire, shown, want)
+		}
+	}
+}

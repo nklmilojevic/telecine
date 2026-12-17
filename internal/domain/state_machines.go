@@ -378,14 +378,14 @@ func (s DownloadJobState) Wire() (TrackedDownloadState, bool) {
 
 // Wire is the job's queue state, as State.Wire, with an authorised
 // removal shown by its authority: an import's as imported, and a failed
-// download's or a user's as failed. A user's removal stays only while the
-// client has not removed the item, so the user can ask again or dismiss
-// it; it never imported anything.
+// download's as failed. A user's removal stays only while the client has
+// not removed the item, so the user can ask again or dismiss it; it shows
+// as imported if an import of the job committed, else as failed.
 func (j DownloadJobFacts) Wire() (TrackedDownloadState, bool) {
 	if j.State != DownloadJobRemovalAuthorised {
 		return j.State.Wire()
 	}
-	if j.Removal == DownloadJobRemovalImport {
+	if j.Removal == DownloadJobRemovalImport || j.Removal == DownloadJobRemovalUser && j.Imported {
 		return TrackedDownloadStateImported, true
 	}
 	return TrackedDownloadStateFailed, true
@@ -470,6 +470,9 @@ type DownloadJobFacts struct {
 	State      DownloadJobState
 	Generation string
 	Removal    DownloadJobRemoval
+	// Imported is whether an import of the job committed. Only Wire reads
+	// it; transitions do not decide on it.
+	Imported bool
 }
 
 var (
