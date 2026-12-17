@@ -70,3 +70,25 @@ func TestMissingFileBackupsReportsEachBackupOnceAndOnlyAVideosOwn(t *testing.T) 
 		t.Fatalf("reason %q must say the original name is not known, not name %q", p.Reason, stripped)
 	}
 }
+
+// A shortened backup whose kept prefix runs on past a video's stem without
+// a dot belongs to another video, not that one.
+func TestMissingFileBackupsDoesNotTakeAnotherVideosShortenedBackup(t *testing.T) {
+	dir := t.TempDir()
+	video := filepath.Join(dir, "Ep1.mkv")
+	if err := os.WriteFile(video, []byte("video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	long := "Ep10.commentary." + strings.Repeat("x", 250) + ".srt"
+	shortened := suffixedPathForDest(filepath.Join(dir, long), BackupFileSuffix)
+	if err := os.WriteFile(shortened, []byte("backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := missingFileBackups([]sqlc.EpisodeFile{{ID: 1, Path: video}}, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 0 {
+		t.Fatalf("kept = %+v; want no backup reported for %q", kept, filepath.Base(video))
+	}
+}
