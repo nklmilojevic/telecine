@@ -240,8 +240,8 @@ func TestAMovieSearchContinuesPastAFolderItCannotMeasure(t *testing.T) {
 	}
 }
 
-// A MoviesSearch command whose batch grabbed one movie before another's
-// folder could not be measured reports both: the grab sent to the client
+// A MoviesSearch command whose batch could not measure one movie's folder
+// and grabbed another's release reports both: the grab sent to the client
 // and the failed measurement.
 func TestAMoviesSearchCommandReportsItsGrabsBesideAFolderItCannotMeasure(t *testing.T) {
 	ctx := context.Background()
@@ -266,8 +266,10 @@ func TestAMoviesSearchCommandReportsItsGrabsBesideAFolderItCannotMeasure(t *test
 	zodiac, _ := res.LastInsertId()
 	final := runCommand(t, st, svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandMoviesSearch,
 		Body: scheduler.MoviesSearchBody{MovieIDs: []int64{zodiac, movie.ID}}})
-	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "Grabbed 1 release(s)") ||
-		!strings.Contains(final.Exception, "input/output error") {
+	// Zodiac's folder failed before Dune was grabbed: the report names
+	// no order between them.
+	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "searched 2 movie(s), grabbed 1 release(s)") ||
+		strings.Contains(final.Exception, "before an error") || !strings.Contains(final.Exception, "input/output error") {
 		t.Fatalf("MoviesSearch = %s %q %q; want the grab counted beside the failed measurement", final.Status, final.Message, final.Exception)
 	}
 	if added := client.snapshotAdded(); len(added) != 1 {
@@ -292,5 +294,54 @@ func TestAMovieSearchDoesNotMeasureAnAncestorOfAFolderItCannotLookUp(t *testing.
 	}
 	if added := client.snapshotAdded(); len(added) != 0 {
 		t.Fatalf("grabbed %v for a folder it could not measure", added)
+	}
+}
+
+// A poll that retries two failed movie downloads counts the release its
+// retry grabbed for one, even though the other's folder could not be
+// measured; the failed measurement is reported beside the count.
+func TestAPollCountsItsMovieRetryGrabsBesideAFolderItCannotMeasure(t *testing.T) {
+	ctx := context.Background()
+	st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(p string) (int64, error) {
+		if strings.Contains(p, "Zodiac") {
+			return 0, errors.New("statfs: input/output error")
+		}
+		return 1 << 40, nil
+	}))
+	zodiacDir := filepath.Join(filepath.Dir(movie.Path), "Zodiac (2007)")
+	if err := os.MkdirAll(zodiacDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.WriterDB().ExecContext(ctx, `INSERT INTO movies (tmdb_id, imdb_id, title, original_title, sort_title, clean_title, year, status,
+		minimum_availability, monitored, path, root_folder_path, quality_profile_id, original_language_id,
+		genres_json, ratings_json, images_json, added_at)
+		SELECT 1949, 'tt0443706', 'Zodiac', 'Zodiac', 'zodiac', 'zodiac', 2007, status, minimum_availability, 1, ?,
+		root_folder_path, quality_profile_id, original_language_id, '[]', '{}', '[]', added_at FROM movies WHERE id = ?`, zodiacDir, movie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zodiac, _ := res.LastInsertId()
+	added := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	var failed []download.DownloadItem
+	for _, g := range []struct {
+		movie domain.Movie
+		title string
+	}{
+		{domain.Movie{ID: movie.ID, Title: "Dune", Year: 2021}, "Dune.2021.720p.WEB-DL.x264-OLD"},
+		{domain.Movie{ID: zodiac, Title: "Zodiac", Year: 2007}, "Zodiac.2007.720p.WEB-DL.x264-OLD"},
+	} {
+		if _, err := svc.GrabRelease(ctx, g.movie, goldenRelease(g.title)); err != nil {
+			t.Fatalf("grab %s: %v", g.title, err)
+		}
+		failed = append(failed, download.DownloadItem{DownloadID: goldenHash(g.title), Title: g.title, Protocol: domain.ProtocolTorrent,
+			Status: download.ItemStatusFailed, Message: "tracker error", AddedAt: &added})
+	}
+	client.setItems(failed...)
+	poll, err := svc.RefreshMonitoredDownloads(ctx)
+	if poll.Failed != 2 || poll.Retried != 1 || err == nil || !strings.Contains(err.Error(), "input/output error") {
+		t.Fatalf("poll = %+v, %v; want both failed, Dune's retry counted and Zodiac's folder reported", poll, err)
+	}
+	if adds := client.snapshotAdded(); len(adds) != 3 {
+		t.Fatalf("added = %v, want the two grabs and Dune's retry", addedTitles(adds))
 	}
 }

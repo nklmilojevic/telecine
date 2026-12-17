@@ -63,7 +63,7 @@ func TestMigration020BackfillsConvertedJobsGrabs(t *testing.T) {
 	}
 	want := []string{
 		`1 {"title":"Severance.S01.1080p","guid":"g1","infoHash":"","publishedDate":"2026-12-02T10:00:00Z","languages":[{"id":1,"name":"English"}]} indexer=NZBgeek protocol=usenet quality={"quality":{"id":3}}`,
-		`2 {"title":"Arrival.2016.1080p","guid":"","infoHash":"ABC","publishedDate":"","languages":[]} indexer=Tracker protocol=torrent quality={}`,
+		`2 {"title":"Arrival.2016.1080p","guid":"","infoHash":"ABC","publishedDate":"","languages":[]} indexer=Tracker protocol=torrent quality=`,
 		`3 {"title":"Own"} indexer=Own protocol= quality=`,
 		`4 {} indexer= protocol= quality=`,
 	}
@@ -176,6 +176,57 @@ func TestMigration020BoundsAnInterruptedAttemptByItsStart(t *testing.T) {
 			(20, 'Severance.S01.Later', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","indexer":"Later"}', '2026-12-03T00:00:00Z');
 	`)
 	if want := []string{"1 Severance.S01.Started Started"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}
+
+// A grab imported from Radarr names its protocol by Radarr's enum number
+// and may carry no quality. The backfill takes the protocol the number
+// names and leaves anything else, and a quality that names none, unknown:
+// the job then reads them from the client and the release title.
+func TestMigration020BackfillsOnlyKnownProtocolsAndQualities(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	raw := openAt(ctx, t, dbPath, "020")
+	if _, err := raw.ExecContext(ctx, `
+		INSERT INTO quality_profiles (id, name, upgrade_allowed, cutoff, items_json) VALUES (1, 'HD', 1, 7, '[]');
+		INSERT INTO movies (id, tmdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES (10, 1, 'Arrival', '/m/A', '/m', 1, 't');
+		INSERT INTO download_clients (id, kind, name) VALUES (1, 'sabnzbd', 'sab'), (2, 'qbittorrent', 'qbit');
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, movie_id, state, grab_json, indexer, added_at, created_at, updated_at, imported_at) VALUES
+			(1, 2, 'HASH', 'hash', 'grab', 'movie', 10, 'imported', '{}', '', 't', 't', 't', '2026-12-05T00:00:00Z'),
+			(2, 1, 'NZB1', 'nzb1', 'grab', 'movie', 10, 'imported', '{}', '', 't', 't', 't', '2026-12-05T00:00:00Z'),
+			(3, 1, 'NZB2', 'nzb2', 'grab', 'movie', 10, 'imported', '{}', '', 't', 't', 't', '2026-12-05T00:00:00Z');
+		INSERT INTO history (movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Radarr', '{"quality":{"id":0,"name":"Unknown"}}', '[]', 'grabbed', 'hash', '{"downloadClient":"qbit","protocol":"2"}', '2026-12-01T00:00:00Z'),
+			(10, 'Arrival.Usenet', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","protocol":"Usenet"}', '2026-12-01T00:00:00Z'),
+			(10, 'Arrival.Odd', '{"quality":{"id":7}}', '[]', 'grabbed', 'nzb2', '{"downloadClientId":"1","protocol":"carrier-pigeon"}', '2026-12-01T00:00:00Z');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	rows, err := s.ReaderDB().QueryContext(ctx, `SELECT id, protocol, quality_json FROM download_jobs ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var id int64
+		var protocol, quality string
+		if err := rows.Scan(&id, &protocol, &quality); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%d protocol=%s quality=%s", id, protocol, quality))
+	}
+	want := []string{"1 protocol=torrent quality=", "2 protocol=usenet quality=", `3 protocol= quality={"quality":{"id":7}}`}
+	if !slices.Equal(got, want) {
 		t.Fatalf("jobs after 020 = %v, want %v", got, want)
 	}
 }

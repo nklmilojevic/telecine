@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -967,5 +970,44 @@ func TestRenameSeriesTellsOfARenameCommittedBeforeAFailure(t *testing.T) {
 		default:
 			t.Fatal("no series update for the committed rename")
 		}
+	}
+}
+
+// A movie rename that fails on a later file still tells of the file it
+// renamed before the failure: that rename is committed on disk and in the
+// catalog.
+func TestRenameFilesTellsOfARenameCommittedBeforeAFailure(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixture(t, "a.mkv")
+	// The second file is catalogued outside every root folder, which
+	// fails its rename once the first is committed.
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	second := filepath.Join(resolvedTempDir(t), "elsewhere", "b.mkv")
+	seedFakeVideoFile(t, second, "movie-bytes", now)
+	if _, err := f.st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: f.movieID, RelativePath: "b.mkv", Path: second, Size: 11, DateAdded: now.Format(time.RFC3339),
+		QualityJson: `{"quality":{"id":3,"name":"WEBDL-1080p"}}`, LanguagesJson: `[{"id":1,"name":"English"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var hooks []string
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		hooks = append(hooks, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hook.Close()
+	seedWebhookNotification(t, f.st, hook.URL)
+	n, err := f.svc.RenameFiles(ctx, f.movieID, nil)
+	if err == nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v; want a.mkv renamed and b.mkv's failure reported", n, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hooks) != 1 || !strings.Contains(hooks[0], "Rename") {
+		t.Fatalf("notifications %q, want one rename", hooks)
 	}
 }

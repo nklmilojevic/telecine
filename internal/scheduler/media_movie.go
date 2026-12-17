@@ -48,9 +48,11 @@ func (a *movieAdapter) retry(ctx context.Context) (int, []error) {
 	if len(a.failedIDs) == 0 {
 		return 0, nil
 	}
+	// A search that could not check one movie still grabs for the others:
+	// its count stands beside its error.
 	grabbed, err := a.s.SearchMovies(ctx, a.failedIDs, false)
 	if err != nil {
-		return 0, []error{err}
+		return grabbed, []error{err}
 	}
 	return grabbed, nil
 }

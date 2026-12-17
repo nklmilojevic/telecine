@@ -249,8 +249,13 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		isUser := cmd.Trigger == domain.CommandTriggerManual
 		grabbed, err := svc.SearchMovies(ctx, body.MovieIDs, isUser)
+		if err != nil && grabbed > 0 {
+			// A search goes on past a movie it could not check, so its
+			// grabs may follow the error: the report names no order.
+			return "", fmt.Errorf("searched %d movie(s), grabbed %d release(s); %w", len(body.MovieIDs), grabbed, err)
+		}
 		if err != nil {
-			return "", partialProgress(err, grabbed, "Grabbed %d release(s)")
+			return "", err
 		}
 		return fmt.Sprintf("Searched %d movie(s), grabbed %d release(s)", len(body.MovieIDs), grabbed), nil
 	})

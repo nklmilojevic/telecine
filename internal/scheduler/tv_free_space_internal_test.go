@@ -92,9 +92,9 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 		}
 	}
 
-	// The video moves on one filesystem (0 video copy bytes), but its sidecar,
-	// moved with it as the importer plans, sits on another, so its 5 MiB are
-	// copied.
+	// Everything is on one filesystem, so the video's move copies nothing,
+	// but its sidecar, moved with it as the importer plans, is charged its
+	// 5 MiB: any link or move may fall back to a copy.
 	vidSrc := filepath.Join(dlDir, "Severance.S01E01.mkv")
 	subSrc := filepath.Join(dlDir, "Severance.S01E01.en.srt")
 	if err := os.WriteFile(vidSrc, make([]byte, 1024), 0o644); err != nil {
@@ -109,7 +109,7 @@ func TestTVImportFreeSpaceChargesSidecarsAndSharesCapacityAcrossBindMounts(t *te
 	svc, err := NewService(
 		ServiceConfig{Store: st},
 		WithFreeSpaceProvider(func(string) (int64, error) { return availBytes, nil }),
-		WithSameFilesystemProvider(func(a, b string) (bool, error) { return a != subSrc && b != subSrc, nil }),
+		WithSameFilesystemProvider(func(a, b string) (bool, error) { return true, nil }),
 	)
 	if err != nil {
 		t.Fatal(err)

@@ -648,3 +648,41 @@ func TestStartupKeepsARolledBackStageWhoseDownloadDirectoryItCannotFlush(t *test
 		t.Fatalf("open file ops = %d, %v; want none left for serving to stop at", n, err)
 	}
 }
+
+// A bin with a parent step names one directory through a symlink and
+// another once the step is cleaned away, so startup keeps a retirement
+// into it and creates neither.
+func TestStartupKeepsALegacyRetirementIntoABinWithAParentStep(t *testing.T) {
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	elsewhere := filepath.Join(e.dir, "elsewhere", "sub")
+	if err := os.MkdirAll(elsewhere, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(e.dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	bin := e.dir + string(filepath.Separator) + "link/../stepped"
+	key := moviePendingCleanupKey(1)
+	e.save(key, e.action(pendingCleanupKindReplaced, old, keeper))
+	r := e.startup(bin)
+	if len(r.Problems) != 1 || r.Problems[0].Path != key {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if e.keyGone(key) {
+		t.Fatal("startup converted a retirement into a bin with a parent step")
+	}
+	if got, err := os.ReadFile(old); err != nil || string(got) != "old release" {
+		t.Fatalf("replaced file = %q, %v; want it untouched", got, err)
+	}
+	for _, dir := range []string{filepath.Join(e.dir, "stepped"), filepath.Join(e.dir, "elsewhere", "stepped")} {
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			t.Fatalf("%q: %v; want no bin created", dir, err)
+		}
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none", n, err)
+	}
+}

@@ -306,3 +306,16 @@ func TestUninstalledSubtitleCheckAcceptsCaseVariantsEachInstalled(t *testing.T) 
 		t.Fatalf("subtitle check = %v; want both installed subtitles accepted", err)
 	}
 }
+
+// One subtitle in two copies whose destinations differ only in case is
+// installed once one copy is: on a case-sensitive library the other copy
+// would only duplicate it, so the download has nothing left to install.
+func TestUninstalledSubtitleCheckAcceptsOneInstalledCopyOfCaseVariants(t *testing.T) {
+	err := subtitleConflictCheck(t, map[string]string{
+		"Show.S01E01.en.srt":      "first",
+		"Subs/Show.S01E01.EN.srt": "first",
+	}, nil)
+	if err != nil {
+		t.Fatalf("subtitle check = %v; want the installed copy accepted for both", err)
+	}
+}
