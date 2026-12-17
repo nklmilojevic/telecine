@@ -240,8 +240,8 @@ func TestAMovieSearchContinuesPastAFolderItCannotMeasure(t *testing.T) {
 	}
 }
 
-// A MoviesSearch command whose batch grabbed one movie before another's
-// folder could not be measured reports both: the grab sent to the client
+// A MoviesSearch command whose batch could not measure one movie's folder
+// and grabbed another's release reports both: the grab sent to the client
 // and the failed measurement.
 func TestAMoviesSearchCommandReportsItsGrabsBesideAFolderItCannotMeasure(t *testing.T) {
 	ctx := context.Background()
@@ -266,8 +266,10 @@ func TestAMoviesSearchCommandReportsItsGrabsBesideAFolderItCannotMeasure(t *test
 	zodiac, _ := res.LastInsertId()
 	final := runCommand(t, st, svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandMoviesSearch,
 		Body: scheduler.MoviesSearchBody{MovieIDs: []int64{zodiac, movie.ID}}})
-	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "Grabbed 1 release(s)") ||
-		!strings.Contains(final.Exception, "input/output error") {
+	// Zodiac's folder failed before Dune was grabbed: the report names
+	// no order between them.
+	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "searched 2 movie(s), grabbed 1 release(s)") ||
+		strings.Contains(final.Exception, "before an error") || !strings.Contains(final.Exception, "input/output error") {
 		t.Fatalf("MoviesSearch = %s %q %q; want the grab counted beside the failed measurement", final.Status, final.Message, final.Exception)
 	}
 	if added := client.snapshotAdded(); len(added) != 1 {
