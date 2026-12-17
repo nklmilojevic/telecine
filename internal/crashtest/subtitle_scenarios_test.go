@@ -11,7 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -185,24 +185,41 @@ func subtitleScenarios() []Scenario {
 // arrivalSubtitle is the name of Arrival's English subtitle.
 const arrivalSubtitle = "Arrival.2016.1080p.WEB-DL.x264-GRP.en.srt"
 
-// subtitleDeletesFile holds how many subtitle deletes the crashed process
-// had recorded, read before recovery.
-const subtitleDeletesFile = "subtitle-deletes.txt"
+// subtitleDeletesFile holds the subtitle deletes the crashed process had
+// recorded, read before recovery.
+const subtitleDeletesFile = "subtitle-deletes.json"
 
-func subtitleDeletes(ctx context.Context, st *store.Store) (int, error) {
-	var n int
-	err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM subtitle_history WHERE action = 'deleted' AND movie_id = 1`).Scan(&n)
-	return n, err
-}
-
-// recordSubtitleDeletes keeps, before recovery, how many subtitle deletes
-// the crashed process committed.
-func recordSubtitleDeletes(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
-	n, err := subtitleDeletes(ctx, st)
+// subtitleDeletes are the subtitle paths of Arrival's recorded subtitle
+// deletes, oldest first.
+func subtitleDeletes(ctx context.Context, st *store.Store) ([]string, error) {
+	rows, err := st.ReaderDB().QueryContext(ctx, `SELECT subtitle_path FROM subtitle_history WHERE action = 'deleted' AND movie_id = 1 ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	return nil, os.WriteFile(filepath.Join(w.Dir, subtitleDeletesFile), []byte(strconv.Itoa(n)), 0o600)
+	defer func() { _ = rows.Close() }()
+	paths := []string{}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		paths = append(paths, p)
+	}
+	return paths, rows.Err()
+}
+
+// recordSubtitleDeletes keeps, before recovery, the subtitle deletes the
+// crashed process committed.
+func recordSubtitleDeletes(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+	paths, err := subtitleDeletes(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(paths)
+	if err != nil {
+		return nil, err
+	}
+	return nil, os.WriteFile(filepath.Join(w.Dir, subtitleDeletesFile), b, 0o600)
 }
 
 // subtitleDeleted is the postcondition of the sidecar delete: after every
@@ -215,19 +232,28 @@ func subtitleDeleted(old string) verifyFunc {
 		if err != nil {
 			return nil, err
 		}
-		recorded, err := subtitleDeletes(ctx, st)
+		deletes, err := subtitleDeletes(ctx, st)
 		if err != nil {
 			return nil, err
 		}
+		recorded := len(deletes)
 		if crashedAt != nil {
-			// Recovery neither records a delete nor undoes one recorded.
+			// Recovery neither records a delete nor undoes or changes one
+			// recorded.
 			b, err := os.ReadFile(filepath.Join(w.Dir, subtitleDeletesFile))
 			if err != nil {
 				return nil, err
 			}
-			if before := string(b); before != strconv.Itoa(recorded) {
-				return []Problem{{"subtitle", fmt.Sprintf("the crashed process recorded %s deletes, recovery left %d", before, recorded)}}, nil
+			var before []string
+			if err := json.Unmarshal(b, &before); err != nil {
+				return nil, err
 			}
+			if !slices.Equal(before, deletes) {
+				return []Problem{{"subtitle", fmt.Sprintf("the crashed process recorded deletes of %q, recovery left %q", before, deletes)}}, nil
+			}
+		}
+		if recorded == 1 && deletes[0] != dest {
+			return []Problem{{"subtitle", fmt.Sprintf("the delete is recorded for %q, not the deleted %q", deletes[0], dest)}}, nil
 		}
 		b, err := os.ReadFile(dest)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
