@@ -600,6 +600,9 @@ func (p legacyPlan) publishVerifiedStages(ctx context.Context, j *fsjournal.Jour
 			p.boundVideoChanged(ctx, media, *lib, a.BoundVideo, proofs) != nil {
 			continue
 		}
+		if err := publishableDirs(stage, dest); err != nil {
+			return settled, fmt.Sprintf("publish the verified new subtitle %q at %q: %v", stage, dest, err), nil
+		}
 		if err := publishStage(ctx, j, lock, stage, dest); err != nil {
 			return settled, fmt.Sprintf("publish the verified new subtitle %q at %q: %v", stage, dest, err), nil
 		}
@@ -711,7 +714,21 @@ func (p legacyPlan) restoreRolledBackBackup(ctx context.Context, j *fsjournal.Jo
 		// known to have stopped where this restores it from.
 		return false, nil //nolint:nilerr // an unverified video means no restore, not a failure
 	}
+	if err := publishableDirs(backup, dest); err != nil {
+		return false, err
+	}
 	return true, publishStage(ctx, j, lock, backup, dest)
+}
+
+// publishableDirs reports why replay could not rename from to to: it
+// changes and flushes both directories.
+func publishableDirs(from, to string) error {
+	for _, dir := range []string{filepath.Dir(from), filepath.Dir(to)} {
+		if err := replayableDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func publishStage(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, stage, dest string) (err error) {

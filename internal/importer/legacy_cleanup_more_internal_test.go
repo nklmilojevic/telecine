@@ -795,3 +795,39 @@ func TestStartupKeepsARolledBackStageInADirectoryItCannotWrite(t *testing.T) {
 		t.Fatalf("open file ops = %d, %v; want none", n, err)
 	}
 }
+
+// Restoring the old subtitle renames its backup back, so both directories
+// must be ones replay can flush; a folder startup may search but not read
+// keeps the list rather than an open group serving cannot start past.
+func TestStartupKeepsARestoreItCannotFlush(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newLegacyEnv(t)
+	dest, backup, stage, _, key := e.legacyReplacementBeforeBackup()
+	if err := os.Rename(dest, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(stage); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(dest)
+	if err := os.Chmod(dir, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v; want the list kept and serving to start", err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if got, err := os.ReadFile(backup); err != nil || string(got) != "alt" {
+		t.Fatalf("backup = %q, %v; want it untouched", got, err)
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none", n, err)
+	}
+}
