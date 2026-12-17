@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/migrationfiles"
@@ -152,18 +153,31 @@ func executeImportSonarr(
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
+	fromDB, backupZip := opts.resolveSourcePaths()
+	srcOpts := sonarrimport.Options{
+		FromDB:     fromDB,
+		BackupZip:  backupZip,
+		ConfigXML:  strings.TrimSpace(opts.configXMLPath),
+		FromURL:    strings.TrimSpace(opts.fromURL),
+		FromAPIKey: strings.TrimSpace(opts.fromAPIKey),
+		Redactor:   config.NewRedactor(strings.TrimSpace(opts.fromAPIKey)),
+	}
+	// The source is read once, after the destination's lock checks: its
+	// missing files are checked from it, and the same snapshot is applied.
+	var snap sonarrimport.Snapshot
+	read := sync.OnceValue(func() (err error) {
+		snap, err = sonarrimport.ReadSnapshot(ctx, srcOpts)
+		return err
+	})
 	// An import the missing files would refuse must not first write the
-	// destination's config or create its database: it previews first.
+	// destination's config or create its database: it checks them first.
 	var preview func() error
 	if !opts.dryRun && !opts.skipMissingFiles {
 		preview = func() error {
-			dry := opts
-			dry.dryRun, dry.preserveAPIKey = true, false
-			report, err := executeImportSonarr(ctx, dry, lookupEnv)
-			if err != nil {
+			if err := read(); err != nil {
 				return err
 			}
-			return migrationfiles.Confirmed(report.MissingFiles, false, "")
+			return migrationfiles.Confirmed(sonarrimport.MissingFiles(snap), false, "")
 		}
 	}
 
@@ -182,7 +196,9 @@ func executeImportSonarr(
 	}
 	defer unlock()
 
-	fromDB, backupZip := opts.resolveSourcePaths()
+	if err := read(); err != nil {
+		return nil, err
+	}
 	redactor := config.NewRedactor(cfg.Secrets()...)
 	if opts.fromAPIKey != "" {
 		redactor.AddSecrets(opts.fromAPIKey)
@@ -200,6 +216,7 @@ func executeImportSonarr(
 		Redactor:       redactor,
 
 		SkipMissingFiles: opts.skipMissingFiles,
+		Snapshot:         &snap,
 	})
 	if err != nil {
 		return nil, err

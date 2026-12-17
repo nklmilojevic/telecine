@@ -42,8 +42,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
-	snap, err := readSnapshot(ctx, opts)
-	if err != nil {
+	var snap Snapshot
+	var err error
+	if opts.Snapshot != nil {
+		snap = *opts.Snapshot
+	} else if snap, err = readSnapshot(ctx, opts); err != nil {
 		return nil, redactErr(opts.Redactor, err)
 	}
 

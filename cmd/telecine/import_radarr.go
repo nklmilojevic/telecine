@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/migrationfiles"
@@ -192,6 +193,17 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 	if err != nil {
 		return config.Config{}, config.Config{}, "", nil, err
 	}
+	// Taking the serving lock of a fresh destination creates its folder
+	// and lock file, which stay; so a destination without a lock file is
+	// checked first. Any other is locked first, so a serving instance or a
+	// pending key rotation refuses before the source is read.
+	_, statErr := os.Lstat(resolved.DBPath + ".serve.lock")
+	fresh := errors.Is(statErr, os.ErrNotExist)
+	if fresh {
+		if err := beforeWrite(); err != nil {
+			return config.Config{}, config.Config{}, "", nil, err
+		}
+	}
 	lock, err := lockServingDatabase(resolved.DBPath)
 	if err != nil {
 		return config.Config{}, config.Config{}, "", nil, fmt.Errorf("acquire serving lock before preserving API key: %w", err)
@@ -201,9 +213,11 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 		unlock()
 		return config.Config{}, config.Config{}, "", nil, fmt.Errorf("check target API key rotation: %w", err)
 	}
-	if err := beforeWrite(); err != nil {
-		unlock()
-		return config.Config{}, config.Config{}, "", nil, err
+	if !fresh {
+		if err := beforeWrite(); err != nil {
+			unlock()
+			return config.Config{}, config.Config{}, "", nil, err
+		}
 	}
 	cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, false)
 	if err == nil && cfg.DBPath != resolved.DBPath {
@@ -301,18 +315,34 @@ func executeImportRadarr(
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
+	impOpts := radarrimport.Options{
+		BackupZipPath:  strings.TrimSpace(opts.backupPath),
+		DBPath:         strings.TrimSpace(opts.dbPath),
+		ConfigXMLPath:  strings.TrimSpace(opts.radarrConfigPath),
+		URL:            strings.TrimSpace(opts.url),
+		APIKey:         strings.TrimSpace(opts.apiKey),
+		IncludeHistory: opts.includeHistory,
+		PreserveAPIKey: opts.preserveAPIKey,
+		DryRun:         opts.dryRun,
+
+		SkipMissingFiles: opts.skipMissingFiles,
+	}
+	// The source is read once, after the destination's lock checks: its
+	// missing files are checked from it, and the same snapshot is applied.
+	var snap radarrimport.Snapshot
+	read := sync.OnceValue(func() (err error) {
+		snap, err = radarrimport.ReadSnapshot(ctx, impOpts)
+		return err
+	})
 	// An import the missing files would refuse must not first write the
-	// destination's config or create its database: it previews first.
+	// destination's config or create its database: it checks them first.
 	var preview func() error
 	if !opts.dryRun && !opts.skipMissingFiles {
 		preview = func() error {
-			dry := opts
-			dry.dryRun, dry.preserveAPIKey = true, false
-			report, err := executeImportRadarr(ctx, dry, lookupEnv)
-			if err != nil {
+			if err := read(); err != nil {
 				return err
 			}
-			return migrationfiles.Confirmed(report.MissingFiles, false, "")
+			return migrationfiles.Confirmed(radarrimport.MissingFiles(snap), false, "")
 		}
 	}
 
@@ -362,20 +392,10 @@ func executeImportRadarr(
 	}
 	defer func() { _ = st.Close() }()
 
-	impOpts := radarrimport.Options{
-		BackupZipPath:  strings.TrimSpace(opts.backupPath),
-		DBPath:         strings.TrimSpace(opts.dbPath),
-		ConfigXMLPath:  strings.TrimSpace(opts.radarrConfigPath),
-		URL:            strings.TrimSpace(opts.url),
-		APIKey:         strings.TrimSpace(opts.apiKey),
-		IncludeHistory: opts.includeHistory,
-		PreserveAPIKey: opts.preserveAPIKey,
-		DryRun:         opts.dryRun,
-
-		SkipMissingFiles: opts.skipMissingFiles,
+	if err := read(); err != nil {
+		return radarrimport.Report{}, err
 	}
-
-	report, err := radarrimport.Import(ctx, st, impOpts)
+	report, err := radarrimport.ApplySnapshot(ctx, st, snap, impOpts)
 	if err != nil {
 		return radarrimport.Report{}, err
 	}
