@@ -97,3 +97,30 @@ func TestMissingFileBackupsDoesNotTakeAnotherVideosShortenedBackup(t *testing.T)
 		t.Fatalf("kept = %+v; want no backup reported for %q", kept, filepath.Base(video))
 	}
 }
+
+// A backup is a video's own by the case folding sidecars are matched with,
+// which unifies forms that lowercasing does not, such as Greek σ and ς.
+func TestMissingFileBackupsMatchesStemsByCaseFolding(t *testing.T) {
+	seriesDir := t.TempDir()
+	dir := filepath.Join(seriesDir, "Season 01")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(dir, "ΟΔΥΣΣΕΑΣ.mkv")
+	for _, p := range []string{video, filepath.Join(dir, "οδυσσεας.el.srt"+BackupFileSuffix)} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shortened := suffixedPathForDest(filepath.Join(dir, "οδυσσεας.commentary."+strings.Repeat("x", 250)+".srt"), BackupFileSuffix)
+	if err := os.WriteFile(shortened, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := missingFileBackups([]sqlc.EpisodeFile{{ID: 1, Path: video}}, seriesDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 2 {
+		t.Fatalf("kept = %+v; want both backups of %q reported", kept, filepath.Base(video))
+	}
+}

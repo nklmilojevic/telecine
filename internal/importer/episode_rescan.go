@@ -746,8 +746,24 @@ func shortenedBackupPrefix(name string) (string, bool) {
 // video named stem, case-folded: prefix is cut inside stem, or it is longer
 // and names one of stem's sidecars, with a dot after the stem.
 func sharesStem(stem, prefix string) bool {
-	s, p := strings.ToLower(stem), strings.ToLower(prefix)
-	return p != "" && (strings.HasPrefix(s, p) || ownsSidecar(s, p))
+	return prefix != "" && (hasCaseFoldPrefix(stem, prefix) || ownsSidecar(stem, prefix))
+}
+
+// hasCaseFoldPrefix reports whether s starts with prefix under the simple
+// case folding sidecar association uses.
+func hasCaseFoldPrefix(s, prefix string) bool {
+	si := 0
+	for _, pr := range prefix {
+		if si >= len(s) {
+			return false
+		}
+		sr, size := utf8.DecodeRuneInString(s[si:])
+		if !equalFoldRune(sr, pr) {
+			return false
+		}
+		si += size
+	}
+	return true
 }
 
 // untaggedBackupName drops the catalog row tag a released version put after

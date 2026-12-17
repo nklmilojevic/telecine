@@ -693,10 +693,11 @@ func orphanedSubtitles(replaced, dest string) []string {
 }
 
 // ownsSidecar reports whether a sidecar named subStem belongs to a video
-// named videoStem: the same name, or that name followed by a dot.
+// named videoStem: the same name, or that name followed by a dot, compared
+// with the simple case folding sidecar association uses.
 func ownsSidecar(videoStem, subStem string) bool {
-	v, s := strings.ToLower(videoStem), strings.ToLower(subStem)
-	return s == v || strings.HasPrefix(s, v+".")
+	_, ok := TrimCaseFoldStemPrefix(subStem, videoStem)
+	return ok
 }
 
 // removeOrphanedSubtitles removes, in a group of its own, the subtitles of
