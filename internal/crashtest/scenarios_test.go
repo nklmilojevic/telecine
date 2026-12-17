@@ -710,58 +710,13 @@ func deletedEpisodeFile(r release) verifyFunc {
 		if err != nil {
 			return nil, err
 		}
-		var series int
-		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&series); err != nil {
-			return nil, err
-		}
-		var fileIDs []int64
-		frows, err := st.ReaderDB().QueryContext(ctx, `SELECT id FROM episode_files ORDER BY id`)
+		links, deleted, err := episodeFileLinks(ctx, st)
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = frows.Close() }()
-		for frows.Next() {
-			var id int64
-			if err := frows.Scan(&id); err != nil {
-				return nil, err
-			}
-			fileIDs = append(fileIDs, id)
-		}
-		if err := frows.Err(); err != nil {
-			return nil, err
-		}
-		// Episode 1 holds the release's file; episode 2 never had one.
-		links := map[int64]sql.NullInt64{}
-		erows, err := st.ReaderDB().QueryContext(ctx, `SELECT episode_number, episode_file_id FROM episodes WHERE season_number = 1`)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = erows.Close() }()
-		for erows.Next() {
-			var n int64
-			var link sql.NullInt64
-			if err := erows.Scan(&n, &link); err != nil {
-				return nil, err
-			}
-			links[n] = link
-		}
-		if err := erows.Err(); err != nil {
-			return nil, err
-		}
-		_, has1 := links[1]
-		_, has2 := links[2]
-		if series != 1 || len(links) != 2 || !has1 || !has2 {
-			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("the series or its episodes went: %d series, episodes %v", series, links)})
-		}
-		deleted := len(fileIDs) == 0
+		problems = append(problems, links...)
 		if crashedAt == nil && !deleted {
 			return append(problems, Problem{"episode file delete", "the file row is still there after the delete"}), nil
-		}
-		switch {
-		case deleted && (links[1].Valid || links[2].Valid):
-			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("no file row but episodes link %v", links)})
-		case !deleted && (len(fileIDs) != 1 || !links[1].Valid || links[1].Int64 != fileIDs[0] || links[2].Valid):
-			problems = append(problems, Problem{"episode file delete", fmt.Sprintf("file rows %v, episode links %v; want episode 1 alone on the one file", fileIDs, links)})
 		}
 		for name, content := range r.videos {
 			lib, lerr := os.ReadFile(filepath.Join(w.TV, "Severance", "Season 1", name))
@@ -787,6 +742,72 @@ func deletedEpisodeFile(r release) verifyFunc {
 		}
 		return problems, nil
 	}
+}
+
+// episodeLinksAsCommitted checks, before recovery could repair anything,
+// that the crash left the episode file delete whole or not at all in the
+// catalog: the row and episode 1's link to it, or neither.
+func episodeLinksAsCommitted(ctx context.Context, _ *World, st *store.Store, _ *Step) ([]Problem, error) {
+	problems, _, err := episodeFileLinks(ctx, st)
+	return problems, err
+}
+
+// episodeFileLinks checks the catalog side of the episode file delete:
+// the series and both its episodes stay, and either the one file row with
+// episode 1 alone linked to it, or no row and no links. deleted is no row.
+func episodeFileLinks(ctx context.Context, st *store.Store) (_ []Problem, deleted bool, _ error) {
+	var problems []Problem
+	var series int
+	if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&series); err != nil {
+		return nil, false, err
+	}
+	var fileIDs []int64
+	frows, err := st.ReaderDB().QueryContext(ctx, `SELECT id FROM episode_files ORDER BY id`)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = frows.Close() }()
+	for frows.Next() {
+		var id int64
+		if err := frows.Scan(&id); err != nil {
+			return nil, false, err
+		}
+		fileIDs = append(fileIDs, id)
+	}
+	if err := frows.Err(); err != nil {
+		return nil, false, err
+	}
+	// Episode 1 holds the release's file; episode 2 never had one.
+	links := map[int64]sql.NullInt64{}
+	erows, err := st.ReaderDB().QueryContext(ctx, `SELECT episode_number, episode_file_id FROM episodes WHERE season_number = 1`)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = erows.Close() }()
+	for erows.Next() {
+		var n int64
+		var link sql.NullInt64
+		if err := erows.Scan(&n, &link); err != nil {
+			return nil, false, err
+		}
+		links[n] = link
+	}
+	if err := erows.Err(); err != nil {
+		return nil, false, err
+	}
+	_, has1 := links[1]
+	_, has2 := links[2]
+	if series != 1 || len(links) != 2 || !has1 || !has2 {
+		problems = append(problems, Problem{"episode file delete", fmt.Sprintf("the series or its episodes went: %d series, episodes %v", series, links)})
+	}
+	deleted = len(fileIDs) == 0
+	switch {
+	case deleted && (links[1].Valid || links[2].Valid):
+		problems = append(problems, Problem{"episode file delete", fmt.Sprintf("no file row but episodes link %v", links)})
+	case !deleted && (len(fileIDs) != 1 || !links[1].Valid || links[1].Int64 != fileIDs[0] || links[2].Valid):
+		problems = append(problems, Problem{"episode file delete", fmt.Sprintf("file rows %v, episode links %v; want episode 1 alone on the one file", fileIDs, links)})
+	}
+	return problems, deleted, nil
 }
 
 // movedTo4K is the postcondition of the root-folder moves. After every
@@ -1898,8 +1919,9 @@ func scenarios() []Scenario {
 				lib := library.NewSeriesService(w.Store, nil, library.WithSeriesClock(w.clock), library.WithSeriesFS(w.FS))
 				return lib.DeleteEpisodeFile(ctx, id, true)
 			},
-			Verify:  deletedEpisodeFile(severance1080),
-			Keepers: severance1080.keepers(),
+			BeforeRecovery: episodeLinksAsCommitted,
+			Verify:         deletedEpisodeFile(severance1080),
+			Keepers:        severance1080.keepers(),
 		},
 	}, append(subtitleScenarios(), migrationScenarios()...)...)
 }
