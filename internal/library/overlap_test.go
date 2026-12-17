@@ -100,3 +100,61 @@ func TestOpenOpsUnderAFolderMatchARecycleTargetBelowIt(t *testing.T) {
 	}
 	assertOpenUnder(t, e.st, e.src)
 }
+
+// lateDelete records, as the path update's own write lands, a delete by
+// another media under path that committed after the update's early check.
+func lateDelete(t *testing.T, st *store.Store, table, path string) {
+	t.Helper()
+	if _, err := st.WriterDB().ExecContext(context.Background(), `CREATE TRIGGER late_delete AFTER UPDATE OF path ON `+table+` BEGIN
+		INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, status, created_at)
+		VALUES ('late', 1, 'movie', 999, 'remove', '`+filepath.Join(path, "Other.mkv")+`', 'applied', '2026-01-01T00:00:00Z'); END`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A catalog-only path edit is refused when another media's delete under
+// the new folder commits between the early check and the write: the
+// write's own transaction checks again.
+func TestMoviePathEditRefusesADeleteOfItsNewFolderThatCommitsBeforeTheWrite(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	other := filepath.Join(e.rootB, "Other (2020)")
+	if err := os.MkdirAll(other, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	lateDelete(t, e.st, "movies", other)
+	current, err := e.svc.GetMovie(e.ctx, e.movieID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := *current
+	edited.Path, edited.RootFolderPath = other, e.rootB
+	if _, err := e.svc.UpdateMovie(e.ctx, edited); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("UpdateMovie onto a folder with a late delete = %v, want ErrInvalidRootFolder", err)
+	}
+	if got, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil || got.Path != e.src {
+		t.Fatalf("movie after the refused edit = %+v, %v; want its path unchanged", got, err)
+	}
+}
+
+// A series path edit is refused when another media's delete under the new
+// folder commits between the early check and the write.
+func TestSeriesPathEditRefusesADeleteOfItsNewFolderThatCommitsBeforeTheWrite(t *testing.T) {
+	e := newTVEnv(t)
+	other := filepath.Join(e.root, "Other")
+	if err := os.MkdirAll(other, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	lateDelete(t, e.st, "series", other)
+	current, err := e.svc.Get(e.ctx, e.series.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := *current
+	moved.Path = other
+	if _, err := e.svc.Update(e.ctx, moved); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("Update onto a folder with a late delete = %v, want ErrInvalidRootFolder", err)
+	}
+	if got, err := e.svc.Get(e.ctx, e.series.ID); err != nil || got.Path != current.Path {
+		t.Fatalf("series after the refused edit = %+v, %v; want its path unchanged", got, err)
+	}
+}

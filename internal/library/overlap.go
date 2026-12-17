@@ -23,11 +23,11 @@ func openOpsUnder(ctx context.Context, st *store.Store, path string, self fsjour
 }
 
 // refuseOpsUnder fails, in the write transaction that adds a catalog entry
-// at path, while another media's journal op still changes files there: a
-// delete that committed after settleOpsUnder looked would otherwise be
-// replayed under the new entry.
-func refuseOpsUnder(ctx context.Context, q *sqlc.Queries, path string) error {
-	others, err := openOpsIn(ctx, q, path, fsjournal.Media{})
+// at path or moves self there, while another media's journal op still
+// changes files there: a delete that committed after the early check
+// looked would otherwise be replayed under the new entry.
+func refuseOpsUnder(ctx context.Context, q *sqlc.Queries, path string, self fsjournal.Media) error {
+	others, err := openOpsIn(ctx, q, path, self)
 	if err != nil {
 		return err
 	}

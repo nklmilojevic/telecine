@@ -306,7 +306,7 @@ func (s *Service) AddMovie(ctx context.Context, req AddMovieRequest) (*domain.Mo
 			return fmt.Errorf("create movie: %w", cerr)
 		}
 		createdID = created.ID
-		if err := refuseOpsUnder(ctx, q, moviePath); err != nil {
+		if err := refuseOpsUnder(ctx, q, moviePath, fsjournal.Media{}); err != nil {
 			return err
 		}
 
@@ -467,7 +467,15 @@ func (s *Service) UpdateMovieWithMove(
 
 	tags := dedupeInt64s(cleaned.Tags)
 	write := func(moved bool) func(q *sqlc.Queries) error {
-		return func(q *sqlc.Queries) error { return writeMovieUpdate(ctx, q, cleaned, tags, moved) }
+		return func(q *sqlc.Queries) error {
+			if err := writeMovieUpdate(ctx, q, cleaned, tags, moved); err != nil {
+				return err
+			}
+			if filepath.Clean(curRow.Path) == filepath.Clean(cleaned.Path) {
+				return nil
+			}
+			return refuseOpsUnder(ctx, q, cleaned.Path, fsjournal.Movie(cleaned.ID))
+		}
 	}
 	if opts.MoveFiles {
 		moved, err := s.moveMovie(ctx, lock, cleaned.ID, curRow.Path, cleaned.Path, write(true))
