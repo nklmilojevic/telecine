@@ -75,8 +75,13 @@ func TestASubtitleARetryInstalledAfterARolledBackAttemptDoesNotKeepTheDownload(t
 	long.SceneName, long.Naming.RenameEpisodes = "", false
 	long = withJob(t, env.store, long)
 	restore := failJobCommit(t, env.store)
-	if res, err := imp.ImportEpisodeDownload(ctx, long); err == nil || !strings.Contains(err.Error(), "simulated commit failure") || len(res.Unplaced) != 1 {
-		t.Fatalf("first attempt = %+v, %v; want the subtitle unplaced and the attempt rolled back", res, err)
+	// The subtitle does not fit beside the long name; a video that never
+	// reached the library reports no subtitle left for it.
+	if res, err := imp.ImportEpisodeDownload(ctx, long); err == nil || !strings.Contains(err.Error(), "simulated commit failure") || len(res.Unplaced) != 0 {
+		t.Fatalf("first attempt = %+v, %v; want the attempt rolled back with nothing reported unplaced", res, err)
+	}
+	if _, err := os.Stat(subtitle); err != nil {
+		t.Fatalf("the download's subtitle after the rolled-back attempt: %v", err)
 	}
 	restore()
 
