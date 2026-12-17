@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -401,8 +403,13 @@ func TestDeletingAnotherMovieAtAFolderRecoveryKeptRefusesIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.svc.DeleteMovie(l.ctx, second.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, library.ErrInvalidRootFolder) {
+	err = l.svc.DeleteMovie(l.ctx, second.ID, library.DeleteOptions{DeleteFiles: true})
+	if !errors.Is(err, library.ErrInvalidRootFolder) {
 		t.Fatalf("delete of the other movie: %v; want it refused", err)
+	}
+	// The message names the movie whose recovery kept the folder.
+	if keeper := fmt.Sprintf("movie %d", first.ID); !strings.Contains(err.Error(), keeper) || strings.Contains(err.Error(), fmt.Sprintf("movie %d ", second.ID)) {
+		t.Fatalf("refusal %q, want it to name %s", err, keeper)
 	}
 	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "someone else's" {
 		t.Fatalf("%s = %q, %v; want it left as it was", unrelated, b, err)
