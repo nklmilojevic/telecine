@@ -1347,10 +1347,10 @@ func applyMovieFiles(
 				report.MovieFiles.Unchanged++
 				continue
 			}
+			if err := migrationfiles.RefusePendingRemoval(ctx, q, fullPath); err != nil {
+				return err
+			}
 			if !dryRun {
-				if err := refusePendingRemoval(ctx, q, fullPath); err != nil {
-					return err
-				}
 				upd, uerr := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
 					ID:               matched.ID,
 					RelativePath:     mf.RelativePath,
@@ -1374,10 +1374,10 @@ func applyMovieFiles(
 			continue
 		}
 
+		if err := migrationfiles.RefusePendingRemoval(ctx, q, fullPath); err != nil {
+			return err
+		}
 		if !dryRun {
-			if err := refusePendingRemoval(ctx, q, fullPath); err != nil {
-				return err
-			}
 			created, cerr := q.CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
 				MovieID:          telecineMovieID,
 				RelativePath:     mf.RelativePath,
@@ -2093,39 +2093,6 @@ func boolToInt64(b bool) int64 {
 	return 0
 }
 
-// ErrRemovalPending means a migrated movie file is one a committed delete
-// or replacement has not finished removing, or one an uncommitted group
-// published and can still undo: cataloguing it would leave a row the
-// journal then takes the file from under.
-var ErrRemovalPending = errors.New("a committed removal of the file has not finished")
-
-// refusePendingRemoval fails, in the migration's write transaction, for a
-// file a committed delete still removes. The journal records the file with
-// its parent folders resolved, so the path is checked as the backup names
-// it and with its parent's symlinks resolved; distinct hard links stay
-// distinct entries.
-func refusePendingRemoval(ctx context.Context, q *sqlc.Queries, path string) error {
-	paths := []string{path}
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		if resolved := filepath.Join(dir, filepath.Base(path)); resolved != path {
-			paths = append(paths, resolved)
-		}
-	}
-	for _, p := range paths {
-		n, err := q.CountCommittedRemovalsOfPath(ctx, p)
-		if err != nil {
-			return fmt.Errorf("check pending removals of %q: %w", p, err)
-		}
-		if n > 0 {
-			return fmt.Errorf("%w: %q; migrate again once Telecine has finished it", ErrRemovalPending, path)
-		}
-		n, err = q.CountUndoableOpsCoveringPath(ctx, p)
-		if err != nil {
-			return fmt.Errorf("check unfinished file operations at %q: %w", p, err)
-		}
-		if n > 0 {
-			return fmt.Errorf("%w: %q is the destination of an unfinished file operation; migrate again once Telecine has finished it", ErrRemovalPending, path)
-		}
-	}
-	return nil
-}
+// ErrRemovalPending is migrationfiles.ErrRemovalPending: a migrated movie
+// file a pending journal op still removes or can undo.
+var ErrRemovalPending = migrationfiles.ErrRemovalPending
