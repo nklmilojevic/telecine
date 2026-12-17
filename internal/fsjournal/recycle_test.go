@@ -477,3 +477,26 @@ func TestARetargetedRecycleRemovesTheCopyItStagedForTheTakenTarget(t *testing.T)
 		t.Fatalf("old file recycled to %q; want it under a fresh name", recycled)
 	}
 }
+
+// Open groups reserve targets apart when their names fold to one under
+// Unicode case folding though they lower to different letters, as the
+// Greek capital sigma and final sigma do.
+func TestRecycleTargetsThatFoldButLowerApartAreReservedAcrossGroups(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/recycle/.keep", nil)
+	e.ffs.WriteFile("/library/Show/ΟΔΥΣ.mkv", []byte("first"))
+	e.ffs.WriteFile("/library2/Show/οδυς.mkv", []byte("second"))
+	j := fsjournal.New(e.st, e.fs, fsjournal.WithRoots("/library", "/library2", "/recycle"))
+	other, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Movie(movieID+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Unlock()
+
+	commitRemovals(t, e, j, e.lock, "/library/Show/ΟΔΥΣ.mkv")
+	commitRemovals(t, e, j, other, "/library2/Show/οδυς.mkv")
+	if got := recycleTargets(t, e); len(got) != 2 || strings.EqualFold(got[0], got[1]) {
+		t.Fatalf("recycle targets = %q; want two that differ by more than case", got)
+	}
+}
