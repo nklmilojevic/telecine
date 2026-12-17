@@ -3,9 +3,11 @@ package download
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
@@ -32,7 +34,9 @@ func RemovesFilesItself(cfg domain.DownloadClientConfig) bool {
 // folder directly, not through the file journal. Other clients delete only
 // their own data and pass. Paths are compared absolute, with symlinks
 // resolved, and by directory identity on disk, so a relative or
-// differently cased spelling of a root is caught too.
+// differently cased spelling of a root is caught too, and so is a root
+// mounted from a folder inside the watch folder: removing an item deletes
+// its whole tree, whatever another path shows of it.
 func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, roots []string) error {
 	if !RemovesFilesItself(cfg) {
 		return nil
@@ -49,6 +53,10 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, roots []string) e
 	if err != nil {
 		return fmt.Errorf("%w: %w: blackhole watch folder %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, err)
 	}
+	tree, err := folderIdentities(watchForms)
+	if err != nil {
+		return fmt.Errorf("%w: %w: blackhole watch folder %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, err)
+	}
 	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
 			continue
@@ -57,11 +65,71 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, roots []string) e
 		if err != nil {
 			return fmt.Errorf("%w: %w: library root %q: %w", ErrInvalidConfig, ErrWatchFolderInLibrary, root, err)
 		}
-		if overlaps(watchForms, rootForms) {
+		if overlaps(watchForms, rootForms) || reachesInto(rootForms, tree) {
 			return fmt.Errorf("%w: %w: blackhole watch folder %q overlaps library root %q; its items are not removed", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, root)
 		}
 	}
 	return nil
+}
+
+// statPath stats a library path and its parent folders on disk.
+var statPath = os.Stat
+
+// folderIdentities are the identities on disk of every folder in the watch
+// folder's tree: what removing its items can reach. A watch folder that
+// does not exist yet holds nothing.
+func folderIdentities(watchForms []string) (map[string]bool, error) {
+	ids := map[string]bool{}
+	for _, w := range watchForms {
+		err := filepath.WalkDir(w, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if p == w && errors.Is(err, fs.ErrNotExist) {
+					return fs.SkipDir
+				}
+				return err
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if id := identity(info); id != "" {
+				ids[id] = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
+// reachesInto reports whether a library path, or a folder holding it, is
+// on disk one of the folders a watch folder's removals reach.
+func reachesInto(forms []string, tree map[string]bool) bool {
+	for _, f := range forms {
+		for p := filepath.Clean(f); ; p = filepath.Dir(p) {
+			if info, err := statPath(p); err == nil && tree[identity(info)] {
+				return true
+			}
+			if filepath.Dir(p) == p {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// identity is a file's device and inode, or "" where the platform gives
+// none.
+func identity(info os.FileInfo) string {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	}
+	return ""
 }
 
 // overlaps reports whether any form of a is, holds or lies inside any form

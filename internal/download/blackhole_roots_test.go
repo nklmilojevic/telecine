@@ -108,3 +108,51 @@ func TestAReadOnlyBlackholeWatchingTheLibraryIsNotRefused(t *testing.T) {
 		t.Fatalf("removing from a read-only blackhole: %v, want ErrReadOnly", err)
 	}
 }
+
+// A library root mounted from a folder inside a watched item shares no
+// path with the watch folder: removing the item deletes the library's
+// files all the same, so it is refused.
+func TestABlackholeWhoseItemHoldsAMountedLibraryRootRemovesNothing(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	inside := filepath.Join(watch, "Arrival.2016.1080p", "library")
+	library := filepath.Join(dir, "movies")
+	for _, d := range []string{inside, library} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The mount: the library root is, on disk, the folder in the item.
+	statPath = func(p string) (os.FileInfo, error) {
+		if p == library {
+			p = inside
+		}
+		return os.Stat(p)
+	}
+	t.Cleanup(func() { statPath = os.Stat })
+	cfg := domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: watch, WatchFolder: watch, Protocol: domain.ProtocolTorrent}}
+	if err := CheckRemovalOutsideRoots(cfg, []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("a library root mounted from inside a watched item: %v, want it refused", err)
+	}
+	if err := CheckRemovalOutsideRoots(cfg, []string{filepath.Join(library, "Arrival (2016)")}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("a folder under that mounted root: %v, want it refused", err)
+	}
+	statPath = os.Stat
+	if err := CheckRemovalOutsideRoots(cfg, []string{library}); err != nil {
+		t.Fatalf("the same library root not mounted there: %v", err)
+	}
+}
+
+// A watch folder not yet created holds nothing a removal could reach.
+func TestABlackholeWithoutItsWatchFolderYetIsNotRefused(t *testing.T) {
+	dir := t.TempDir()
+	cfg := domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: filepath.Join(dir, "watch"), WatchFolder: filepath.Join(dir, "watch"), Protocol: domain.ProtocolTorrent}}
+	if err := CheckRemovalOutsideRoots(cfg, []string{filepath.Join(dir, "movies")}); err != nil {
+		t.Fatalf("a watch folder that does not exist yet: %v", err)
+	}
+}
