@@ -289,7 +289,9 @@ func (s *Service) checkUninstalledTVSidecars(
 	// Destinations are compared folded, as the import plans them: on a
 	// case-insensitive library, .en.srt and .EN.srt are one file. A group
 	// whose every subtitle is already installed at its own destination is
-	// no conflict: the library told those destinations apart.
+	// no conflict: the library told those destinations apart. One subtitle
+	// in several copies is installed once any copy is: another copy at its
+	// own case variant would only duplicate it.
 	var keys []string
 	byDest := make(map[string][]sidecarMatch, len(matches))
 	for _, m := range matches {
@@ -299,9 +301,19 @@ func (s *Service) checkUninstalledTVSidecars(
 		}
 		byDest[key] = append(byDest[key], m)
 	}
+	var planned []string
 	for _, key := range keys {
 		group := byDest[key]
-		if len(group) < 2 || !slices.ContainsFunc(group, func(m sidecarMatch) bool { return !installedSidecarMatchesSource(m.src, m.dest) }) {
+		var uninstalled []string
+		for _, m := range group {
+			// An identical installed copy needs no transfer and no binding;
+			// this branch never transfers, it only reports subtitles still
+			// left to install.
+			if !installedSidecarMatchesSource(m.src, m.dest) {
+				uninstalled = append(uninstalled, m.src)
+			}
+		}
+		if len(uninstalled) == 0 {
 			continue
 		}
 		first := group[0]
@@ -314,14 +326,10 @@ func (s *Service) checkUninstalledTVSidecars(
 				return fmt.Errorf("%w: subtitles %q and %q both belong at %q; keep the right one there and move the other out of the download", errUninstalledTVSidecar, first.src, m.src, m.dest)
 			}
 		}
-	}
-	var planned []string
-	for _, m := range matches {
-		// An identical installed copy needs no transfer and no binding; this
-		// branch never transfers, it only reports subtitles still left to install.
-		if !installedSidecarMatchesSource(m.src, m.dest) {
-			planned = append(planned, m.src)
+		if len(uninstalled) < len(group) {
+			continue
 		}
+		planned = append(planned, uninstalled...)
 	}
 	if len(planned) > 0 {
 		return fmt.Errorf("%w: verify which video %q belongs to, then copy it beside that video with the matching filename stem", errUninstalledTVSidecar, planned[0])
