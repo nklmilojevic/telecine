@@ -612,8 +612,8 @@ async function journey2BackupMigration(ctx) {
 
 	const migrations = [
 		// missingPaths: the file rows the sandbox backups list without creating the files.
-		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingPaths: state.backups.missingFiles?.radarr ?? [] },
-		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingPaths: state.backups.missingFiles?.sonarr ?? [] },
+		{ key: 'radarr', tabLabel: 'Radarr', heading: 'Radarr migration', file: state.backups.radarr, missingPaths: state.backups.missingFiles?.radarr ?? [], fileRow: 'Movie files' },
+		{ key: 'sonarr', tabLabel: 'Sonarr', heading: 'Sonarr migration', file: state.backups.sonarr, missingPaths: state.backups.missingFiles?.sonarr ?? [], fileRow: 'Episode files' },
 		{
 			key: 'prowlarr',
 			tabLabel: 'Prowlarr',
@@ -684,6 +684,23 @@ async function journey2BackupMigration(ctx) {
 			skippedMissing === listedMissing,
 			`${mig.tabLabel} skipped ${skippedMissing} missing files, but the preview listed ${listedMissing}`
 		);
+		if (mig.fileRow) {
+			// Every file row the sandbox backups list is missing on disk, so
+			// the import skips them all and creates or updates none.
+			const cells = (
+				await page
+					.locator('main table tbody tr')
+					.filter({ has: page.getByRole('cell', { name: mig.fileRow, exact: true }) })
+					.locator('td')
+					.allTextContents()
+			).map((c) => c.trim());
+			assert(cells.length === 6, `${mig.tabLabel} completion report has no single ${mig.fileRow} row: ${JSON.stringify(cells)}`);
+			const [, created, updated, , skipped] = cells.map(Number);
+			assert(
+				created === 0 && updated === 0 && skipped === mig.missingPaths.length,
+				`${mig.tabLabel} completion report ${mig.fileRow}: created ${cells[1]}, updated ${cells[2]}, skipped ${cells[4]}; want 0, 0, ${mig.missingPaths.length}`
+			);
+		}
 		importedSummaries.push(`${mig.tabLabel}(${rowCount} entity rows, ${skippedMissing} missing files skipped)`);
 		await checkRouteHealth(page, `/migration (${mig.key} complete)`);
 	}
