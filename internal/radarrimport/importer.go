@@ -2094,8 +2094,9 @@ func boolToInt64(b bool) int64 {
 }
 
 // ErrRemovalPending means a migrated movie file is one a committed delete
-// or replacement has not finished removing: cataloguing it would leave a
-// row the journal then deletes the file under.
+// or replacement has not finished removing, or one an uncommitted group
+// published and can still undo: cataloguing it would leave a row the
+// journal then takes the file from under.
 var ErrRemovalPending = errors.New("a committed removal of the file has not finished")
 
 // refusePendingRemoval fails, in the migration's write transaction, for a
@@ -2117,6 +2118,13 @@ func refusePendingRemoval(ctx context.Context, q *sqlc.Queries, path string) err
 		}
 		if n > 0 {
 			return fmt.Errorf("%w: %q; migrate again once Telecine has finished it", ErrRemovalPending, path)
+		}
+		n, err = q.CountUndoableOpsCoveringPath(ctx, p)
+		if err != nil {
+			return fmt.Errorf("check unfinished file operations at %q: %w", p, err)
+		}
+		if n > 0 {
+			return fmt.Errorf("%w: %q is the destination of an unfinished file operation; migrate again once Telecine has finished it", ErrRemovalPending, path)
 		}
 	}
 	return nil

@@ -101,6 +101,24 @@ func (q *Queries) CountRefusedRemovalsOfPath(ctx context.Context, src string) (i
 	return count, err
 }
 
+const countUndoableOpsCoveringPath = `-- name: CountUndoableOpsCoveringPath :one
+SELECT COUNT(*) FROM file_ops
+WHERE status = 'intent' AND kind IN ('place', 'rename', 'move_dir') AND (
+  dst = ?1
+  OR (kind = 'move_dir' AND substr(?1, 1, length(dst) + 1) = dst || '/')
+)
+`
+
+// Ops of groups that have not committed which published a file at path or
+// moved a folder holding it: if the group rolls back, undo removes or
+// renames that file away from path.
+func (q *Queries) CountUndoableOpsCoveringPath(ctx context.Context, path string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countUndoableOpsCoveringPath, path)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const insertFileOp = `-- name: InsertFileOp :one
 INSERT INTO file_ops (
     group_id, seq, job_id, media_type, media_id, kind, place_mode,
