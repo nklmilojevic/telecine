@@ -57,10 +57,26 @@ func TestRenameFilesRefusesToBreakASameStemLinkToTheVideo(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(f.dir, "cut.en.srt"), "english")
 
-	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil || n != 0 {
-		t.Fatalf("RenameFiles = %d, %v; want it refused", n, err)
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil || n != 0 || !strings.Contains(err.Error(), "which renaming the video would break") {
+		t.Fatalf("RenameFiles = %d, %v; want it refused for the link to the video", n, err)
 	}
 	requireDir(t, f.dir, "cut.en.srt", "cut.mkv", "cut.mp4")
+}
+
+// A link to the video is found whatever other same-stem video sorts
+// before it: an unrelated cut.avi does not hide cut.mp4's link to cut.mkv.
+func TestRenameFilesRefusesToBreakASameStemLinkBehindAnotherVideo(t *testing.T) {
+	f := newMovieRenameFixture(t, "cut.mkv")
+	writeFile(t, filepath.Join(f.dir, "cut.avi"), "another cut")
+	if err := os.Symlink("cut.mkv", filepath.Join(f.dir, "cut.mp4")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(f.dir, "cut.en.srt"), "english")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil || n != 0 || !strings.Contains(err.Error(), "which renaming the video would break") {
+		t.Fatalf("RenameFiles = %d, %v; want it refused for the link to the video", n, err)
+	}
+	requireDir(t, f.dir, "cut.avi", "cut.en.srt", "cut.mkv", "cut.mp4")
 }
 
 // A same-stem link to another hard link of the video does not go through
