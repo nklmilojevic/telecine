@@ -79,17 +79,24 @@ func openOps(t *testing.T, e *faultEnv) []sqlc.FileOp {
 }
 
 // noLinks is a filesystem with neither a no-replace rename nor hard links.
-type noLinks struct{ fsjournal.FS }
+// onLink, if set, runs as each refused link is attempted.
+type noLinks struct {
+	fsjournal.FS
+	onLink func()
+}
 
 func (f noLinks) OpenDir(root, rel string) (fsjournal.Dir, error) {
 	d, err := f.FS.OpenDir(root, rel)
 	if err != nil {
 		return nil, err
 	}
-	return noLinksDir{d}, nil
+	return noLinksDir{Dir: d, onLink: f.onLink}, nil
 }
 
-type noLinksDir struct{ fsjournal.Dir }
+type noLinksDir struct {
+	fsjournal.Dir
+	onLink func()
+}
 
 func unwrapNoLinks(d fsjournal.Dir) fsjournal.Dir {
 	if n, ok := d.(noLinksDir); ok {
@@ -103,10 +110,13 @@ func (d noLinksDir) OpenDir(name string) (fsjournal.Dir, error) {
 	if err != nil {
 		return nil, err
 	}
-	return noLinksDir{next}, nil
+	return noLinksDir{Dir: next, onLink: d.onLink}, nil
 }
 
 func (d noLinksDir) Link(oldName string, _ fsjournal.Dir, newName string) error {
+	if d.onLink != nil {
+		d.onLink()
+	}
 	return &os.LinkError{Op: "link", Old: oldName, New: newName, Err: syscall.EPERM}
 }
 
@@ -125,7 +135,7 @@ func TestRemoveWorksOnAFilesystemWithoutNoReplaceRenameOrLinks(t *testing.T) {
 	e.ffs.WriteFile("/library/Movie/Movie.mkv", []byte("video"))
 	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes"))
 
-	j := fsjournal.New(e.st, noLinks{e.ffs}, fsjournal.WithRoots("/library"))
+	j := fsjournal.New(e.st, noLinks{FS: e.ffs}, fsjournal.WithRoots("/library"))
 	g, err := j.Begin(ctx, e.lock, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +264,7 @@ func TestAReplacementOnAFilesystemWithoutNoReplaceRenameOrLinksKeepsTheOldFile(t
 	e.ffs.WriteFile("/library/Movie/Movie.en.srt", []byte("old subtitle"))
 	e.ffs.WriteFile("/library/Movie/.Movie.en.srt.tmp", []byte("new subtitle"))
 
-	j := fsjournal.New(e.st, noLinks{e.ffs}, fsjournal.WithRoots("/library"))
+	j := fsjournal.New(e.st, noLinks{FS: e.ffs}, fsjournal.WithRoots("/library"))
 	g, err := j.Begin(ctx, e.lock, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -278,21 +288,76 @@ func TestAReplacementOnAFilesystemWithoutNoReplaceRenameOrLinksKeepsTheOldFile(t
 	}
 }
 
-// A committed removal whose file changed after it was recorded puts the
-// file back at its path, also where the filesystem has neither a
-// no-replace rename nor hard links, and closes with the file kept.
-func TestARemovalOfAChangedFileRestoresItWithoutNoReplaceRenameOrLinks(t *testing.T) {
+// A committed removal whose file changed after it was recorded refuses.
+// Where the filesystem has neither a no-replace rename nor hard links, it
+// cannot put the file back without risking a replacement of whatever
+// appeared at its path since, so the file stays in its hold, which the
+// refusal names, and the group closes.
+func TestARemovalOfAChangedFileKeepsItHeldWithoutNoReplaceRenameOrLinks(t *testing.T) {
 	e := newFaultEnv(t)
 	ctx := context.Background()
 	e.ffs.NoRenameNoReplace = true
 	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes"))
 
-	j := fsjournal.New(e.st, noLinks{e.ffs}, fsjournal.WithRoots("/library"))
+	g := beginRemoval(t, e, noLinks{FS: e.ffs}, "/library/Movie/notes.txt")
+	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes and more"))
+	report, err := g.Finish(ctx)
+	if err != nil || len(report.Problems) != 1 || report.Problems[0].Retry {
+		t.Fatalf("finish = %+v, %v; want the changed file refused", report.Problems, err)
+	}
+	held := filesHolding(t, e, "/library", "notes and more")
+	if len(held) != 1 || held[0] == "/library/Movie/notes.txt" {
+		t.Fatalf("changed file at %q; want it kept once, in its hold", held)
+	}
+	if msg := report.Problems[0].Reason; !strings.Contains(msg, held[0]) {
+		t.Fatalf("refusal %q does not name the hold %q", msg, held[0])
+	}
+	if n := len(openOps(t, e)); n != 0 {
+		t.Fatalf("%d ops still open", n)
+	}
+}
+
+// A file another program creates at the path of a held file, after the
+// journal found that path free, survives the refused restore: the journal
+// never puts a held file back with a rename that replaces.
+func TestARefusedRestoreNeverReplacesAFileThatAppearedAtItsPath(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.NoRenameNoReplace = true
+	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes"))
+
+	fsys := noLinks{FS: e.ffs, onLink: func() {
+		if _, err := e.ffs.Lstat("/library/Movie/notes.txt"); errors.Is(err, os.ErrNotExist) {
+			e.ffs.WriteFile("/library/Movie/notes.txt", []byte("synced by another program"))
+		}
+	}}
+	g := beginRemoval(t, e, fsys, "/library/Movie/notes.txt")
+	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes and more"))
+	report, err := g.Finish(ctx)
+	if err != nil || len(report.Problems) != 1 || report.Problems[0].Retry {
+		t.Fatalf("finish = %+v, %v; want the changed file refused", report.Problems, err)
+	}
+	if got, err := e.ffs.ReadFile("/library/Movie/notes.txt"); err != nil || string(got) != "synced by another program" {
+		t.Fatalf("notes = %q, %v; want the other program's file kept", got, err)
+	}
+	if held := filesHolding(t, e, "/library", "notes and more"); len(held) != 1 {
+		t.Fatalf("changed file at %q; want it kept once", held)
+	}
+	if n := len(openOps(t, e)); n != 0 {
+		t.Fatalf("%d ops still open", n)
+	}
+}
+
+// beginRemoval commits a group that removes path, ready to finish.
+func beginRemoval(t *testing.T, e *faultEnv, fsys fsjournal.FS, path string) *fsjournal.Group {
+	t.Helper()
+	ctx := context.Background()
+	j := fsjournal.New(e.st, fsys, fsjournal.WithRoots("/library"))
 	g, err := j.Begin(ctx, e.lock, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.Remove("/library/Movie/notes.txt")
+	g.Remove(path)
 	if err := g.Intend(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -302,17 +367,28 @@ func TestARemovalOfAChangedFileRestoresItWithoutNoReplaceRenameOrLinks(t *testin
 	if err := g.Commit(ctx, func(*sqlc.Queries) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes and more"))
-	report, err := g.Finish(ctx)
-	if err != nil || len(report.Problems) != 1 || report.Problems[0].Retry {
-		t.Fatalf("finish = %+v, %v; want the changed file refused", report.Problems, err)
+	return g
+}
+
+// filesHolding lists the files below dir whose content is data.
+func filesHolding(t *testing.T, e *faultEnv, dir, data string) []string {
+	t.Helper()
+	entries, err := e.ffs.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, err := e.ffs.ReadFile("/library/Movie/notes.txt"); err != nil || string(got) != "notes and more" {
-		t.Fatalf("notes = %q, %v; want the changed file back at its path", got, err)
+	var found []string
+	for _, entry := range entries {
+		path := dir + "/" + entry.Name()
+		if entry.IsDir() {
+			found = append(found, filesHolding(t, e, path, data)...)
+			continue
+		}
+		if got, err := e.ffs.ReadFile(path); err == nil && string(got) == data {
+			found = append(found, path)
+		}
 	}
-	if n := len(openOps(t, e)); n != 0 {
-		t.Fatalf("%d ops still open", n)
-	}
+	return found
 }
 
 // Open groups reserve targets apart when their names differ only in the

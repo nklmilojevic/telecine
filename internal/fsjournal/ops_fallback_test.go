@@ -2,6 +2,7 @@ package fsjournal_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"syscall"
 	"testing"
@@ -114,4 +115,55 @@ func TestALinkFallbackCopyGivesAnotherGroupNoAccess(t *testing.T) {
 		t.Fatalf("fallback copy in group %d has mode %s; the source gave only its own group %d access", other, info.Mode().Perm(), srcGID)
 	}
 	assertContent(t, dst, "release")
+}
+
+// A place in link mode checks BeforeFallbackCopy only when it must copy:
+// a link the filesystem makes is not checked, and a check that refuses
+// the copy stops the op before anything is placed.
+func TestABeforeFallbackCopyCheckRunsOnlyForTheCopy(t *testing.T) {
+	ctx := context.Background()
+	refuse := errors.New("no room for a copy")
+	for _, tc := range []struct {
+		name    string
+		linkErr syscall.Errno
+	}{{"link made", 0}, {"link refused", syscall.EMLINK}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRealEnv(t)
+			src := e.write("downloads/R/movie.mkv", "release")
+			fsys := hookfs.New(func(op, from, to string) error {
+				if op == "link" && from == src && tc.linkErr != 0 {
+					return &os.LinkError{Op: op, Old: from, New: to, Err: tc.linkErr}
+				}
+				return nil
+			})
+			j := fsjournal.New(e.st, fsys, fsjournal.WithRoots(e.root))
+			dst := e.path("library/M/movie.mkv")
+			g := beginWith(e, j)
+			checks := 0
+			g.Place(src, dst, fsjournal.PlaceLink, fsjournal.BeforeFallbackCopy(func(context.Context) error {
+				checks++
+				return refuse
+			}))
+			if err := g.Intend(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err := g.Apply(ctx)
+			if tc.linkErr == 0 {
+				if err != nil || checks != 0 {
+					t.Fatalf("apply = %v after %d checks, want the link made unchecked", err, checks)
+				}
+				return
+			}
+			if !errors.Is(err, refuse) || checks != 1 {
+				t.Fatalf("apply = %v after %d checks, want the copy refused by its one check", err, checks)
+			}
+			if _, err := g.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+				t.Fatalf("destination: %v, want nothing placed", err)
+			}
+			assertContent(t, src, "release")
+		})
+	}
 }

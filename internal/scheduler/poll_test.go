@@ -63,10 +63,11 @@ var registerJobReadFaults = sync.OnceFunc(func() {
 		}
 		for _, q := range []string{
 			`PRAGMA query_only = OFF`,
-			// The check runs once per read, before any row: a lookup that
-			// seeks an index and finds nothing still fails.
-			`CREATE TEMP VIEW download_jobs AS WITH f AS MATERIALIZED (SELECT telecine_test_job_read('` + fault.base + `') AS ok)
-				SELECT j.* FROM f CROSS JOIN main.download_jobs j WHERE f.ok`,
+			// The fault is read once per query, before any row (CROSS
+			// JOIN keeps it the outer loop), so a lookup an index answers
+			// with no row still sees it.
+			`CREATE TEMP VIEW download_jobs AS WITH fault AS MATERIALIZED (SELECT telecine_test_job_read('` + fault.base + `') AS ok)
+				SELECT d.* FROM fault CROSS JOIN main.download_jobs AS d WHERE fault.ok`,
 			`PRAGMA query_only = ON`,
 		} {
 			if _, err := conn.ExecContext(context.Background(), q, nil); err != nil {

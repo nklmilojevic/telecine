@@ -628,6 +628,11 @@ func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction,
 			continue
 		}
 		if kid, err := captureFileIdentity(ctx, keeper); err == nil && kid.ContentHash == id.ContentHash {
+			// Replay flushes the keeper's directory before it removes the
+			// stage; one it cannot flush would hold the group open.
+			if err := syncableKeeperDir(keeper); err != nil {
+				return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is kept because the directory of the download copy %q cannot be flushed: %v", a.KeepPath, stage, keeper, err)
+			}
 			return &fsjournal.LegacyOp{Kind: fsjournal.KindRetire, Src: stage, Dst: keeper, SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(kid)}, ""
 		}
 	}
@@ -1299,6 +1304,16 @@ func containedNative(bin, target string) (string, error) {
 
 // syncableDir reports why the journal could not flush dir: replay creates
 // or renames an entry there and must make it durable.
+// syncableKeeperDir checks that the directory holding keeper, resolved,
+// can be flushed.
+func syncableKeeperDir(keeper string) error {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(keeper))
+	if err != nil {
+		return err
+	}
+	return syncableDir(dir)
+}
+
 func syncableDir(dir string) error {
 	d, err := fsjournal.OS{}.OpenDir(dir, ".")
 	if err != nil {

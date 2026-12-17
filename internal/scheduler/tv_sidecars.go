@@ -287,20 +287,33 @@ func (s *Service) checkUninstalledTVSidecars(
 	// installed there: copying one and then the other would only trade
 	// which one blocks the download. The user chooses.
 	// Destinations are compared folded, as the import plans them: on a
-	// case-insensitive library, .en.srt and .EN.srt are one file.
-	byDest := make(map[string]string, len(matches))
+	// case-insensitive library, .en.srt and .EN.srt are one file. A group
+	// whose every subtitle is already installed at its own destination is
+	// no conflict: the library told those destinations apart.
+	var keys []string
+	byDest := make(map[string][]sidecarMatch, len(matches))
 	for _, m := range matches {
 		key := strings.ToLower(m.dest)
-		if other, ok := byDest[key]; ok {
-			same, err := sameSidecarContent(other, m.src)
+		if _, ok := byDest[key]; !ok {
+			keys = append(keys, key)
+		}
+		byDest[key] = append(byDest[key], m)
+	}
+	for _, key := range keys {
+		group := byDest[key]
+		if len(group) < 2 || !slices.ContainsFunc(group, func(m sidecarMatch) bool { return !installedSidecarMatchesSource(m.src, m.dest) }) {
+			continue
+		}
+		first := group[0]
+		for _, m := range group[1:] {
+			same, err := sameSidecarContent(first.src, m.src)
 			if err != nil {
-				return fmt.Errorf("%w: subtitles %q and %q both belong at %q and could not be compared: %w", errUninstalledTVSidecar, other, m.src, m.dest, err)
+				return fmt.Errorf("%w: subtitles %q and %q both belong at %q and could not be compared: %w", errUninstalledTVSidecar, first.src, m.src, m.dest, err)
 			}
 			if !same {
-				return fmt.Errorf("%w: subtitles %q and %q both belong at %q; keep the right one there and move the other out of the download", errUninstalledTVSidecar, other, m.src, m.dest)
+				return fmt.Errorf("%w: subtitles %q and %q both belong at %q; keep the right one there and move the other out of the download", errUninstalledTVSidecar, first.src, m.src, m.dest)
 			}
 		}
-		byDest[key] = m.src
 	}
 	var planned []string
 	for _, m := range matches {

@@ -128,3 +128,28 @@ func TestGrabbingAgainAfterTheImportBindsTheNewItemToTheGrab(t *testing.T) {
 func episodeFromRow(e sqlc.Episode) domain.Episode {
 	return domain.Episode{ID: e.ID, SeriesID: e.SeriesID, SeasonNumber: int(e.SeasonNumber), EpisodeNumber: int(e.EpisodeNumber)}
 }
+
+// A scene-numbered release can name episodes of two canonical seasons. A
+// grab that lists them in scene order and one that lists them in canonical
+// order name the same episodes, so they are the same grab, although the
+// grab's season comes from its first episode.
+func TestTheSameEpisodesInAnotherOrderAreTheSameGrab(t *testing.T) {
+	w := newGoldenWorld(t, goldenTV)
+	eps, err := w.st.ReadQueries().ListEpisodesBySeries(w.ctx, w.series.ID)
+	if err != nil || len(eps) < 2 {
+		t.Fatalf("episodes %v, %v; want two", eps, err)
+	}
+	series := domain.Series{ID: w.series.ID, Title: w.series.Title, TVDBID: int(w.series.TvdbID)}
+	release := goldenRelease("Fallout.S01.1080p.WEB-DL.x264-GRP")
+	first, second := episodeFromRow(eps[0]), episodeFromRow(eps[1])
+	second.SeasonNumber = first.SeasonNumber + 1
+	if _, err := w.svc.GrabEpisodeRelease(w.ctx, series, []domain.Episode{first, second}, release); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.GrabEpisodeRelease(w.ctx, series, []domain.Episode{second, first}, release); err != nil {
+		t.Fatalf("grabbing the same episodes in another order: %v", err)
+	}
+	if got := w.rows(`SELECT id FROM download_jobs`); len(got) != 1 {
+		t.Fatalf("jobs %v, want one", got)
+	}
+}

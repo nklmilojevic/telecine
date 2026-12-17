@@ -1,0 +1,75 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+)
+
+// HasQualityProfileInFile reports whether the database at dbPath has a
+// quality profile for mediaType, as Open would find it after migrating. It
+// reads the file without creating or migrating it; a missing file has none.
+func HasQualityProfileInFile(ctx context.Context, dbPath string, mediaType domain.MediaType) (bool, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(absPath); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	db, err := sql.Open("sqlite", buildSQLiteDSN(absPath, true))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = db.Close() }()
+
+	hasTable := func(name string) (bool, error) {
+		var ok bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE)`, name).Scan(&ok)
+		return ok, err
+	}
+	profiles, err := hasTable("quality_profiles")
+	if err != nil || !profiles {
+		return false, err
+	}
+	var scoped bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('quality_profiles') WHERE name = 'media_type')`).Scan(&scoped); err != nil {
+		return false, err
+	}
+	var query string
+	args := []any{}
+	switch {
+	case scoped:
+		query = `SELECT EXISTS(SELECT 1 FROM quality_profiles WHERE media_type = ?)`
+		args = append(args, string(mediaType))
+	default:
+		// Before profiles were scoped, migration 004 scopes to series the
+		// profiles that only series use, and the rest to movies.
+		series, err := hasTable("series")
+		if err != nil {
+			return false, err
+		}
+		switch {
+		case !series && mediaType == domain.MediaTypeSeries:
+			return false, nil
+		case !series:
+			query = `SELECT EXISTS(SELECT 1 FROM quality_profiles)`
+		case mediaType == domain.MediaTypeSeries:
+			query = `SELECT EXISTS(SELECT 1 FROM quality_profiles WHERE id IN (SELECT quality_profile_id FROM series) AND id NOT IN (SELECT quality_profile_id FROM movies))`
+		default:
+			query = `SELECT EXISTS(SELECT 1 FROM quality_profiles WHERE id NOT IN (SELECT quality_profile_id FROM series) OR id IN (SELECT quality_profile_id FROM movies))`
+		}
+	}
+	var has bool
+	if err := db.QueryRowContext(ctx, query, args...).Scan(&has); err != nil {
+		return false, fmt.Errorf("read %s quality profiles: %w", mediaType, err)
+	}
+	return has, nil
+}

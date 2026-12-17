@@ -622,13 +622,29 @@ func sameGrabTarget(job sqlc.DownloadJob, mediaType domain.MediaType, target job
 		return false
 	}
 	d := jobs.DetailsOf(job)
-	if (d.SeasonNumber == nil) != (target.SeasonNumber == nil) || (d.SeasonNumber != nil && *d.SeasonNumber != *target.SeasonNumber) {
-		return false
+	if len(d.EpisodeIDs) > 0 || len(target.EpisodeIDs) > 0 {
+		// A grab's season is its first episode's, which depends on the
+		// episodes' order: the episodes alone name the target.
+		have, want := slices.Clone(d.EpisodeIDs), slices.Clone(target.EpisodeIDs)
+		slices.Sort(have)
+		slices.Sort(want)
+		return slices.Equal(slices.Compact(have), slices.Compact(want))
 	}
-	have, want := slices.Clone(d.EpisodeIDs), slices.Clone(target.EpisodeIDs)
-	slices.Sort(have)
-	slices.Sort(want)
-	return slices.Equal(slices.Compact(have), slices.Compact(want))
+	return (d.SeasonNumber == nil) == (target.SeasonNumber == nil) && (d.SeasonNumber == nil || *d.SeasonNumber == *target.SeasonNumber)
+}
+
+// errGrabOfFailedDownload is a grab the client named like a live job whose
+// item it lists failed: it added nothing, and the full poll fails that job.
+var errGrabOfFailedDownload = errors.New("the download client has already failed this release")
+
+// refuseFailedDownload refuses a grab that grabJob found to be a live job
+// the client lists failed, so a search tries its next release rather than
+// counting the failed item as its grab.
+func (s *Service) refuseFailedDownload(job sqlc.DownloadJob) error {
+	if p, seen := s.progress.get(job.ID); job.ID > 0 && seen && p.failed {
+		return fmt.Errorf("%w: %s is download job %d", errGrabOfFailedDownload, job.DownloadID, job.ID)
+	}
+	return nil
 }
 
 // errGrabConflict is a grab the client named like a live job of another
