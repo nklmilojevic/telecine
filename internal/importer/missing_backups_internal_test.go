@@ -47,7 +47,12 @@ func TestMissingFileBackupsReportsEachBackupOnceAndOnlyAVideosOwn(t *testing.T) 
 		t.Fatalf("shortened backup %q is %d bytes", filepath.Base(shortened), len(filepath.Base(shortened)))
 	}
 
-	kept, err := missingFileBackups(rows, seriesDir, []fsjournal.Problem{{Path: reported, Reason: "refused"}})
+	// Recovery named the first through another spelling of its folder.
+	alias := filepath.Join(t.TempDir(), "season-alias")
+	if err := os.Symlink(dirs[0], alias); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := missingFileBackups(rows, seriesDir, []fsjournal.Problem{{Path: filepath.Join(alias, filepath.Base(reported)), Reason: "refused"}})
 	if err != nil {
 		t.Fatal(err)
 	}
