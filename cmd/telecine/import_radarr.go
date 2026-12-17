@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/radarrimport"
 	"github.com/nklmilojevic/telecine/internal/radarrimport/sqlitesnap"
@@ -321,11 +322,17 @@ func executeImportRadarr(
 	// destination's config or create its database: it checks them first.
 	var preview func(config.Config) error
 	if !opts.dryRun && !opts.skipMissingFiles {
-		preview = func(config.Config) error {
+		preview = func(dest config.Config) error {
 			if err := read(); err != nil {
 				return err
 			}
-			return migrationfiles.Confirmed(radarrimport.MissingFiles(snap), false, "")
+			missing, err := radarrimport.MissingFiles(snap, func() (bool, error) {
+				return store.HasQualityProfileInFile(ctx, dest.DBPath, domain.MediaTypeMovie)
+			})
+			if err != nil {
+				return err
+			}
+			return migrationfiles.Confirmed(missing, false, "")
 		}
 	}
 

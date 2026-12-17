@@ -186,6 +186,60 @@ func TestCLIImportsApplyWithoutTemporarySpace(t *testing.T) {
 	}
 }
 
+// A migration adds no movie or series without a quality profile, from the
+// source or the destination, so the files of a source with none are never
+// added and never missing: they do not refuse the import of its settings.
+// Once the destination has a profile, the same media are added and their
+// missing files refuse the import again.
+func TestCLIImportsCountMissingFilesOnlyOfMediaTheyAdd(t *testing.T) {
+	noEnv := func(string) (string, bool) { return "", false }
+	for _, tc := range []struct {
+		name    string
+		fixture func(t *testing.T) []string
+	}{
+		{"radarr", func(t *testing.T) []string {
+			dbPath, xml := radarrFixtureWithMissingFile(t)
+			return []string{"import-radarr", "--db", dbPath, "--config", xml}
+		}},
+		{"sonarr", func(t *testing.T) []string {
+			dbPath, xml := sonarrFixtureWithMissingFile(t)
+			return []string{"import-sonarr", "--from-db", dbPath, "--config-xml", xml}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := tc.fixture(t)
+			db, err := sql.Open("sqlite", args[2])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`DELETE FROM QualityProfiles`); err != nil {
+				t.Fatal(err)
+			}
+			_ = db.Close()
+			dataDir := filepath.Join(t.TempDir(), "telecine-data")
+			args = append(args, "--data-dir", dataDir)
+
+			var stdout, stderr bytes.Buffer
+			if code := run(context.Background(), args, &stdout, &stderr, noEnv); code != 0 {
+				t.Fatalf("import without any quality profile: exit %d, stderr=%s", code, stderr.String())
+			}
+
+			profileArgs := append(tc.fixture(t), "--data-dir", dataDir, "--skip-missing-files")
+			stdout.Reset()
+			stderr.Reset()
+			if code := run(context.Background(), profileArgs, &stdout, &stderr, noEnv); code != 0 {
+				t.Fatalf("import of a quality profile: exit %d, stderr=%s", code, stderr.String())
+			}
+
+			stdout.Reset()
+			stderr.Reset()
+			if code := run(context.Background(), args, &stdout, &stderr, noEnv); code == 0 || !strings.Contains(stderr.String(), "missing on disk") {
+				t.Fatalf("import into a destination with a quality profile: exit %d, stderr=%s; want the missing file refused", code, stderr.String())
+			}
+		})
+	}
+}
+
 // A source that cannot be read reports why without the destination's
 // secrets, which its path may contain, whether or not the import first
 // checks its missing files.

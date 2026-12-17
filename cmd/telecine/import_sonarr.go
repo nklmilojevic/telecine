@@ -12,8 +12,10 @@ import (
 	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/sonarrimport"
+	"github.com/nklmilojevic/telecine/internal/store"
 )
 
 type importAppOptions struct {
@@ -182,7 +184,13 @@ func executeImportSonarr(
 			if err := read(dest); err != nil {
 				return err
 			}
-			return migrationfiles.Confirmed(sonarrimport.MissingFiles(snap), false, "")
+			missing, err := sonarrimport.MissingFiles(snap, func() (bool, error) {
+				return store.HasQualityProfileInFile(ctx, dest.DBPath, domain.MediaTypeSeries)
+			})
+			if err != nil {
+				return err
+			}
+			return migrationfiles.Confirmed(missing, false, "")
 		}
 	}
 
