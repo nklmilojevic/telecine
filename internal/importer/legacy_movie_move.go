@@ -750,10 +750,11 @@ func treeRemovals(ctx context.Context, kind fsjournal.Kind, root, keepers string
 }
 
 // independentKeeper returns why the file at keeper cannot stand in for the
-// one at path: it is the same file, reached through a bind mount or a hard
-// link, so removing one removes what the other names; it is on another
-// mount than the keepers; or the journal could not open its folder to
-// verify it before a removal.
+// one at path. A matching inode is refused conservatively: the two paths
+// may be aliases of one directory entry, as through a bind mount, not
+// necessarily distinct hard links, and nothing here tells them apart. The
+// keeper must also be on the keepers' mount, in a folder the journal can
+// open to verify it before a removal.
 func independentKeeper(path string, info fs.FileInfo, keeper string, keeperMount func(string, fs.FileInfo) (bool, error)) string {
 	kinfo, err := os.Lstat(keeper)
 	if err != nil {
