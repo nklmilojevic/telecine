@@ -453,3 +453,28 @@ func TestDeleteMovieReportsAKeptFileAndARemovalThatWaitsForRecovery(t *testing.T
 		t.Fatalf("open ops = %d, %v; want the subtitle's removal still open", len(open), err)
 	}
 }
+
+// A stored root folder that no longer exists does not hide the movie's own
+// folder, which holds the file.
+func TestDeleteMovieFileDeletesAFileInTheMoviesFolderOnceItsStoredRootIsGone(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	outside := filepath.Join(filepath.Dir(e.rootA), "elsewhere", "Arrival (2016)")
+	if err := os.MkdirAll(outside, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(outside, "Arrival (2016).mkv")
+	if err := os.WriteFile(video, []byte("video"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(filepath.Dir(e.rootA), "unmounted")
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `UPDATE movies SET path = ?, root_folder_path = ? WHERE id = ?`, outside, gone, e.movieID); err != nil {
+		t.Fatal(err)
+	}
+	e.setFilePath(video)
+
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatal(err)
+	}
+	e.assertForgotten()
+	assertGone(t, video)
+}
