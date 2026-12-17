@@ -2,11 +2,11 @@ package library
 
 import (
 	"context"
+	"io/fs"
+	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/store"
-	"io/fs"
-	"testing"
 )
 
 // FakeVolumes makes deletes see the filesystem of each path as fake says:
