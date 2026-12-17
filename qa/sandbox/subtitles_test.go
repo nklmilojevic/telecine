@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -146,9 +147,12 @@ func TestTelecineRunsWithLoopbackOnlyHTTP(t *testing.T) {
 // The sandbox's proxy forwards nothing: a plain request and an HTTPS
 // tunnel through it are both refused, and nothing answers once it stops.
 func TestTheSandboxProxyRefusesEveryRequest(t *testing.T) {
-	reached := false
-	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	var reached atomic.Bool
+	mark := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Store(true) })
+	upstream := httptest.NewServer(mark)
 	defer upstream.Close()
+	tlsUpstream := httptest.NewTLSServer(mark)
+	defer tlsUpstream.Close()
 	proxy, stop, err := startRefusingProxy()
 	if err != nil {
 		t.Fatal(err)
@@ -157,18 +161,24 @@ func TestTheSandboxProxyRefusesEveryRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	// The client trusts the TLS upstream: only the proxy can stop it.
+	tlsConfig := tlsUpstream.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: tlsConfig}}
 	resp, err := client.Get(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden || reached {
-		t.Fatalf("a request through the proxy: %d, upstream reached %t; want it refused", resp.StatusCode, reached)
+	if resp.StatusCode != http.StatusForbidden || reached.Load() {
+		t.Fatalf("a request through the proxy: %d, upstream reached %t; want it refused", resp.StatusCode, reached.Load())
 	}
-	if resp, err := client.Get("https://example.invalid/"); err == nil {
+	resp, err = client.Get(tlsUpstream.URL)
+	if err == nil {
 		_ = resp.Body.Close()
 		t.Fatalf("an HTTPS tunnel through the proxy answered %d; want it refused", resp.StatusCode)
+	}
+	if !strings.Contains(err.Error(), http.StatusText(http.StatusForbidden)) || reached.Load() {
+		t.Fatalf("an HTTPS tunnel through the proxy: %v, upstream reached %t; want the CONNECT refused", err, reached.Load())
 	}
 	stop()
 	if resp, err := client.Get(upstream.URL); err == nil {
