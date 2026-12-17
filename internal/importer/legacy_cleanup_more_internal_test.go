@@ -686,3 +686,180 @@ func TestStartupKeepsALegacyRetirementIntoABinWithAParentStep(t *testing.T) {
 		t.Fatalf("open file ops = %d, %v; want none", n, err)
 	}
 }
+
+// A replacement that linked the old subtitle to its backup name and
+// stopped before unlinking the original leaves the old subtitle under both
+// names: rolling it back drops the backup name, keeping the subtitle.
+func TestStartupRollsBackAReplacementThatOnlyLinkedItsBackup(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, source, key := e.legacyReplacementBeforeBackup()
+	if err := os.Link(dest, backup); err != nil {
+		t.Fatal(err)
+	}
+	e.finished(e.startup(""), key, []string{stage, backup}, dest, source)
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "alt" {
+		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
+	}
+}
+
+// A file at the backup name that is not the old subtitle installed at its
+// path is not known to be the replacement's, so the list is kept.
+func TestStartupKeepsARolledBackReplacementWithAnUnknownBackup(t *testing.T) {
+	e := newLegacyEnv(t)
+	dest, backup, stage, _, key := e.legacyReplacementBeforeBackup()
+	if err := os.WriteFile(backup, []byte("alt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := e.startup("")
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	for _, p := range []string{dest, backup, stage} {
+		if !exists(t, p) {
+			t.Fatalf("%q was removed", p)
+		}
+	}
+}
+
+// A completed replacement's leftover stage is checked even once the old
+// backup is gone: a stage holding other bytes keeps the list, and one
+// holding the installed bytes goes.
+func TestStartupChecksALeftoverStageOnceTheBackupIsGone(t *testing.T) {
+	for _, c := range []struct {
+		name, stage string
+		kept        bool
+	}{{"changed", "something else", true}, {"installed", "nouveau", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newLegacyEnv(t)
+			season := "tv/Severance/Season 1/"
+			video := e.write(season+"Severance - S01E01.mkv", "episode")
+			bound := e.seedBoundEpisode(video)
+			installed := e.write(season+"Severance - S01E01.fr.srt", "nouveau")
+			backup := e.write(season+"Severance - S01E01.fr.srt"+BackupFileSuffix, "ancien")
+			stage := e.write(season+"Severance - S01E01.fr.srt.telecine.sidecar-stage", "nouveau")
+			promoted := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, backup, installed, *e.identity(backup))
+			promoted.KeepIdentity = e.identity(installed)
+			promoted.IsSidecar, promoted.SidecarStagePath, promoted.BoundVideo = true, stage, bound
+			key := seriesPendingCleanupKey(1)
+			e.save(key, promoted)
+			if err := os.Remove(backup); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stage, []byte(c.stage), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r := e.startup("")
+			if c.kept {
+				e.keptUnchanged(r, key, installed, stage)
+				if !strings.Contains(r.Problems[0].Reason, filepath.Base(stage)) {
+					t.Fatalf("problems = %+v; want the stage named", r.Problems)
+				}
+				return
+			}
+			e.finished(r, key, []string{stage}, installed)
+		})
+	}
+}
+
+// Replay parks a rolled-back stage beside it before removing it, so a
+// stage in a directory startup cannot write to keeps the list rather than
+// leaving a group serving cannot start past.
+func TestStartupKeepsARolledBackStageInADirectoryItCannotWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any directory")
+	}
+	e := newLegacyEnv(t)
+	dest, _, stage, source, key := e.legacyReplacementBeforeBackup()
+	dir := filepath.Dir(stage)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v; want the list kept and serving to start", err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if !strings.Contains(r.Problems[0].Reason, filepath.Base(stage)) {
+		t.Fatalf("problems = %+v; want the stage named", r.Problems)
+	}
+	for _, p := range []string{dest, stage, source} {
+		if !exists(t, p) {
+			t.Fatalf("%q was removed", p)
+		}
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none", n, err)
+	}
+}
+
+// Restoring the old subtitle renames its backup back, so both directories
+// must be ones replay can flush; a folder startup may search but not read
+// keeps the list rather than an open group serving cannot start past.
+func TestStartupKeepsARestoreItCannotFlush(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newLegacyEnv(t)
+	dest, backup, stage, _, key := e.legacyReplacementBeforeBackup()
+	if err := os.Rename(dest, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(stage); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(dest)
+	if err := os.Chmod(dir, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v; want the list kept and serving to start", err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if got, err := os.ReadFile(backup); err != nil || string(got) != "alt" {
+		t.Fatalf("backup = %q, %v; want it untouched", got, err)
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none", n, err)
+	}
+}
+
+// With the replaced file gone and no hold holding its name, there is no
+// parked original to prove, so a recycle directory startup cannot list
+// beside an unrelated hold stops nothing.
+func TestStartupIsNotStoppedByAnUnlistableBinWhenNoOriginalIsParked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	e := newLegacyEnv(t)
+	keeper := e.write("movies/Arrival (2016)/Arrival (2016).mkv", "new release")
+	old := e.write("movies/Arrival (2016)/Arrival (2016) SD.mkv", "old release")
+	e.catalog(keeper)
+	a := e.action(pendingCleanupKindReplaced, old, keeper)
+	stray := filepath.Join(filepath.Dir(old), fsjournal.HoldDirPrefix+"0123456789abcdef")
+	if err := os.Mkdir(stray, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stray, "other.mkv"), []byte("someone's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	mirrored := filepath.Join(e.bin, "Arrival (2016)")
+	if err := os.Mkdir(mirrored, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(mirrored, 0o750) })
+	key := moviePendingCleanupKey(1)
+	e.save(key, a)
+	e.finished(e.startup(e.bin), key, nil, keeper, filepath.Join(stray, "other.mkv"))
+}

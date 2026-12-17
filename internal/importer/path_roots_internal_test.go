@@ -53,3 +53,30 @@ func TestNoSymlinkBelowRootAcceptsAbsolutePathsBelowARelativeRoot(t *testing.T) 
 		t.Fatalf("absolute source below a relative root: %v", err)
 	}
 }
+
+// A series root registered under another spelling of a movie root (a
+// symlink alias and its target) is the same directory: its registration for
+// series is not overridden by the movie root's, while a movie root strictly
+// inside it is still the movie root's.
+func TestASeriesRootAliasOfAMovieRootIsRefused(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	media, alias := filepath.Join(base, "media"), filepath.Join(base, "alias")
+	films := filepath.Join(media, "films")
+	if err := os.MkdirAll(films, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(media, alias); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	for _, tc := range []struct{ movie, series string }{{alias, media}, {media, alias}} {
+		if _, _, err := EnsureContainedInMovieRoots([]string{tc.movie}, []string{tc.series}, filepath.Join(media, "Dune (2021)")); !errors.Is(err, ErrPathOutsideAllowedRoot) {
+			t.Fatalf("movie root %s, series root %s: %v, want the path refused", tc.movie, tc.series, err)
+		}
+		if _, matched, err := EnsureContainedInMovieRoots([]string{tc.movie, films}, []string{tc.series}, filepath.Join(films, "Dune (2021)")); err != nil || matched != films {
+			t.Fatalf("movie root %s inside series root %s: matched %q, %v; want it allowed", films, tc.series, matched, err)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,6 +55,29 @@ func TestMkdirAllSyncedAcceptsAnExistingBinBelowASearchOnlyParent(t *testing.T) 
 	}
 	if _, err := os.Lstat(filepath.Join(parent, "new")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a refused bin left an entry it could not make durable: %v", err)
+	}
+}
+
+// The exception for a parent the service may only search is for a bin
+// that is a directory: a file named as the bin there is refused.
+func TestMkdirAllSyncedRefusesAFileNamedAsTheBinBelowASearchOnlyParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	parent := filepath.Join(t.TempDir(), "private")
+	bin := filepath.Join(parent, "recycle")
+	if err := os.MkdirAll(parent, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o750) })
+	if err := importer.MkdirAllSynced(fsjournal.OS{}, bin); err == nil {
+		t.Fatal("accepted a regular file as the recycle bin")
 	}
 }
 
@@ -114,6 +138,9 @@ func TestARelativeRecycleBinWithAParentStepIsRefused(t *testing.T) {
 		}
 		if err == nil {
 			t.Fatalf("upgrade recycled %v replaced %v; want the bin with a parent step refused", res.RecycledFiles, res.ReplacedFiles)
+		}
+		if !strings.Contains(err.Error(), "parent step") {
+			t.Fatalf("upgrade error = %v; want the bin refused for its parent step", err)
 		}
 	}
 	if _, err := os.Lstat(filepath.Join(base, "recycle")); !errors.Is(err, fs.ErrNotExist) {

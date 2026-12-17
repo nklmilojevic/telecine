@@ -1059,6 +1059,11 @@ func TestStartupReportsTheBackupOfAnInterruptedScheduledSubtitleReplacement(t *t
 	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, backup) {
 		t.Fatalf("problems = %+v, want the backup named", r.Problems)
 	}
+	// The source is gone already, so the report must not offer removing it
+	// as what releases the download.
+	if !strings.Contains(r.Problems[0].Reason, "until the backup is resolved") {
+		t.Fatalf("reason %q; want it to say the backup must be resolved to release the download", r.Problems[0].Reason)
+	}
 	if _, err := e.st.ReadQueries().GetMetadataCache(e.ctx, key); err != nil {
 		t.Fatalf("plan with a stranded backup dropped: %v", err)
 	}

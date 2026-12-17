@@ -63,6 +63,29 @@ func TestRenameFilesRefusesToBreakASameStemLinkToTheVideo(t *testing.T) {
 	requireDir(t, f.dir, "cut.en.srt", "cut.mkv", "cut.mp4")
 }
 
+// A same-stem link to another hard link of the video does not go through
+// the video's entry: renaming the video leaves it resolving, and it keeps
+// the subtitles it shares, as a link to any other video does.
+func TestRenameFilesLeavesASameStemLinkToAnotherHardLinkOfTheVideo(t *testing.T) {
+	f := newMovieRenameFixture(t, "cut.mkv")
+	other := filepath.Join(filepath.Dir(filepath.Dir(f.dir)), "cut-hardlink.mkv")
+	if err := os.Link(filepath.Join(f.dir, "cut.mkv"), other); err != nil {
+		t.Skipf("hard link: %v", err)
+	}
+	if err := os.Symlink(other, filepath.Join(f.dir, "cut.mp4")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(f.dir, "cut.en.srt"), "english")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v; want the video renamed", n, err)
+	}
+	requireDir(t, f.dir, "Arrival (2016).mkv", "cut.en.srt", "cut.mp4")
+	if got := readFile(t, filepath.Join(f.dir, "cut.mp4")); got != "movie-bytes" {
+		t.Fatalf("the link reads %q, want the video's bytes", got)
+	}
+}
+
 // A rename that only changes the case of the video's name, in its folder,
 // leaves a linked subtitle where it is: the scanner still pairs it with
 // the video, as it compares stems lowercased.

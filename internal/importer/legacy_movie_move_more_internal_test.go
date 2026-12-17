@@ -498,3 +498,30 @@ func TestStartupKeepsACommittedMoveWhoseStagingParentIsNotThere(t *testing.T) {
 	}
 	assertFile(t, filepath.Join(dest, "Arrival.mkv"), "video")
 }
+
+// A staging parent that is there but on another file system than the one
+// the move staged the source on, as a mountpoint whose volume is not
+// mounted yet, does not show the staged source gone.
+func TestStartupKeepsACommittedMoveWhoseStagingParentIsOnAnotherFileSystem(t *testing.T) {
+	e := newLegacyEnv(t)
+	vol := filepath.Join(e.movies, "vol")
+	orig := filepath.Join(vol, "Arrival (2016)")
+	staging := filepath.Join(vol, ".telecine-moving-1")
+	dest := filepath.Join(e.tv, "Arrival (2016)")
+	e.write("movies/vol/.telecine-moving-1/Arrival.mkv", "video")
+	e.write("tv/Arrival (2016)/Arrival.mkv", "video")
+	e.addMovie(dest)
+	rec := legacyMovieMove{MovieID: 1, Mode: "cross_device", OriginalPath: orig, StagingPath: staging, DestPath: dest, HasSourceIdentity: true, HasDestIdentity: true}
+	rec.SourceDev, rec.SourceIno = e.dirID(staging)
+	rec.DestDev, rec.DestIno = e.dirID(dest)
+	// The volume the source was staged on is not the one mounted here.
+	rec.SourceDev++
+	e.saveMove(rec)
+	if err := os.RemoveAll(staging); err != nil {
+		t.Fatal(err)
+	}
+	e.retained(e.startup(""))
+	if e.keyGone(legacyMoveKey) {
+		t.Fatal("startup forgot a move whose staged source may be on a volume not mounted")
+	}
+}

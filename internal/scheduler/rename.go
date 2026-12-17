@@ -165,6 +165,12 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 			failure = derr
 			break
 		}
+		// Naming may put the file in a series root below the movie's
+		// folder: the file is classified, as its folder was.
+		if _, _, derr := importer.EnsureContainedInMovieRoots(roots, seriesRoots, resolvedDest); derr != nil {
+			failure = derr
+			break
+		}
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
