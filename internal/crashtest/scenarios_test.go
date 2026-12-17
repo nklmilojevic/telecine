@@ -524,6 +524,15 @@ func deletedFile(r release, recycle bool) verifyFunc {
 		if err != nil {
 			return nil, err
 		}
+		// Deleting a file never deletes its movie, committed or not: with
+		// the movie gone, its file rows cascade and look deleted.
+		var movies int
+		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM movies WHERE id = 1`).Scan(&movies); err != nil {
+			return nil, err
+		}
+		if movies != 1 {
+			problems = append(problems, Problem{"movies", "Arrival is gone after deleting its file"})
+		}
 		var n int
 		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM movie_files WHERE movie_id = 1`).Scan(&n); err != nil {
 			return nil, err
