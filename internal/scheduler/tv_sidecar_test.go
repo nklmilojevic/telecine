@@ -285,3 +285,24 @@ func TestUninstalledSubtitleCheckDoesNotCallUnreadableSubtitlesAConflict(t *test
 		t.Fatalf("subtitle check = %v; want the comparison failure, not conflict advice", err)
 	}
 }
+
+// On a case-sensitive library, .en.srt and .EN.srt are two files: two
+// subtitles already installed at them, each its own, are no conflict, and
+// the download has nothing left to install.
+func TestUninstalledSubtitleCheckAcceptsCaseVariantsEachInstalled(t *testing.T) {
+	err := subtitleConflictCheck(t, map[string]string{
+		"Show.S01E01.en.srt":      "first",
+		"Subs/Show.S01E01.EN.srt": "second",
+	}, func(src string) {
+		dir := filepath.Join(filepath.Dir(filepath.Dir(src)), "tv", "Show", "Season 1")
+		if err := os.WriteFile(filepath.Join(dir, "Show - S01E01.EN.srt"), []byte("second"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "Show - S01E01.en.srt")); err != nil || string(b) != "first" {
+			t.Skip("the library is case-insensitive")
+		}
+	})
+	if err != nil {
+		t.Fatalf("subtitle check = %v; want both installed subtitles accepted", err)
+	}
+}
