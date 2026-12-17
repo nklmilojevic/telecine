@@ -293,13 +293,16 @@ func TestAMoviesSearchCommandReportsItsGrabsBesideAFolderItCannotMeasure(t *test
 		t.Fatal(err)
 	}
 	zodiac, _ := res.LastInsertId()
+	const deleted = int64(999999)
 	final := runCommand(t, st, svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandMoviesSearch,
-		Body: scheduler.MoviesSearchBody{MovieIDs: []int64{zodiac, movie.ID}}})
+		Body: scheduler.MoviesSearchBody{MovieIDs: []int64{zodiac, movie.ID, deleted}}})
 	// Zodiac's folder failed before Dune was grabbed: the report names
-	// no order between them.
-	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "searched 2 movie(s), grabbed 1 release(s)") ||
-		strings.Contains(final.Exception, "before an error") || !strings.Contains(final.Exception, "input/output error") {
-		t.Fatalf("MoviesSearch = %s %q %q; want the grab counted beside the failed measurement", final.Status, final.Message, final.Exception)
+	// no order between them. The batch stopped at the deleted movie, so it
+	// claims no count of movies searched, and keeps Zodiac's failure.
+	if final.Status != domain.CommandStatusFailed || !strings.Contains(final.Exception, "grabbed 1 release(s) while processing the search for 3 movie(s)") ||
+		strings.Contains(final.Exception, "before an error") || !strings.Contains(final.Exception, "input/output error") ||
+		!strings.Contains(final.Exception, fmt.Sprintf("movie %d not found", deleted)) {
+		t.Fatalf("MoviesSearch = %s %q %q; want the grab counted beside the failed measurement and the deleted movie", final.Status, final.Message, final.Exception)
 	}
 	if added := client.snapshotAdded(); len(added) != 1 {
 		t.Fatalf("added = %v, want Dune's release", added)

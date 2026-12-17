@@ -51,7 +51,8 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 	for _, movieID := range movieIDs {
 		movie, ok := state.movieByID[movieID]
 		if !ok {
-			return grabbed, fmt.Errorf("movie %d not found", movieID)
+			// The batch stops here; what it found before goes with it.
+			return grabbed, errors.Join(append(spaceErrs, fmt.Errorf("movie %d not found", movieID))...)
 		}
 
 		var matchingIdx []domain.IndexerConfig
@@ -102,7 +103,7 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 		}
 		queue, qerr := s.movieQueue(ctx)
 		if qerr != nil {
-			return grabbed, qerr
+			return grabbed, errors.Join(append(spaceErrs, qerr)...)
 		}
 		evalCtx.Queue = queuedMovieReleases(queue, state.movieByID)
 		if ferr := s.setMovieFreeSpace(&evalCtx, movie, freeSpace); ferr != nil {
