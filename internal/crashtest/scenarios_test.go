@@ -1317,7 +1317,7 @@ func scenarios() []Scenario {
 			// live progress only the client can report.
 			// The last step is the harness's commit after the poll, named for
 			// its goroutine: a crash there restarts with the job committed.
-			Name: "movie/restart-mid-download", RequiredSteps: []string{"commit runtime.goexit$"},
+			Name: "movie/restart-mid-download", RequiredSteps: []string{"commit crashtest.pollAndSnapshotQueue$"},
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addArrival(ctx, w); err != nil {
 					return err
@@ -1750,7 +1750,7 @@ func scenarios() []Scenario {
 			// the live progress only the client can report.
 			// The last step is the harness's commit after the poll, named for
 			// its goroutine: a crash there restarts with the job committed.
-			Name: "tv/restart-mid-download", RequiredSteps: []string{"commit runtime.goexit$"},
+			Name: "tv/restart-mid-download", RequiredSteps: []string{"commit crashtest.pollAndSnapshotQueue$"},
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
 					return err
