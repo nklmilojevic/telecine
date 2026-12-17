@@ -531,15 +531,35 @@ func blocklistMetadataForJob(job sqlc.DownloadJob) blocklistMetadata {
 	return buildBlocklistMetadata(d.ClientDownloadID, d.Title, d.Protocol, d.Indexer, jobQuality(job), grabs)
 }
 
+// sameGrabTarget reports whether a job is of the target a grab is for:
+// the same movie, or the same series, season and episodes in any order.
+func sameGrabTarget(job sqlc.DownloadJob, mediaType domain.MediaType, target jobs.Details) bool {
+	if job.MediaType != string(mediaType) || job.MovieID.Int64 != target.MovieID || job.SeriesID.Int64 != target.SeriesID {
+		return false
+	}
+	d := jobs.DetailsOf(job)
+	if (d.SeasonNumber == nil) != (target.SeasonNumber == nil) || (d.SeasonNumber != nil && *d.SeasonNumber != *target.SeasonNumber) {
+		return false
+	}
+	have, want := slices.Clone(d.EpisodeIDs), slices.Clone(target.EpisodeIDs)
+	slices.Sort(have)
+	slices.Sort(want)
+	return slices.Equal(slices.Compact(have), slices.Compact(want))
+}
+
 // errGrabConflict is a grab the client named like a live job of another
-// movie or series: the client added nothing new for this grab.
+// target: the client added nothing new for this grab.
 var errGrabConflict = errors.New("the download client named this grab like a download of another movie or series")
 
 // grabJob records a grab as its job, in the grab's transaction. A grab the
-// client names like a live job still waiting for its item, or bound to the
-// item the client already has, is that job: the client added nothing new.
-// One of another movie or series is a conflict, which rolls the grab's
-// transaction back. A client that names no download creates no job.
+// client names like a job still on its way (waiting for its item, or bound
+// to the item the client has now) is that job: the client added nothing
+// new. One of another target (another movie or series, or other episodes
+// or season of the series) is a conflict, which rolls the grab's
+// transaction back. A job past its import may be of an item the client has
+// since replaced under the same name, so the grab gets its own job, which
+// the next listing binds to a new item or, if there is none, ends. A client
+// that names no download creates no job.
 func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID string, mediaType domain.MediaType, target jobs.Details,
 	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, now time.Time) (sqlc.DownloadJob, error) {
 	if strings.TrimSpace(downloadID) == "" {
@@ -554,15 +574,12 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 		if job.ClientID != clientID || job.DownloadID != id {
 			continue
 		}
-		// A live job of unknown generation past its import (one recorded
-		// before generations were) is not the client's item now; the grab
-		// gets its own job, which the next listing finds first.
 		open := slices.Contains([]domain.DownloadJobState{domain.DownloadJobGrabbed, domain.DownloadJobDownloading, domain.DownloadJobCompleted,
 			domain.DownloadJobImporting, domain.DownloadJobImportBlocked}, domain.DownloadJobState(job.State))
-		if !open && job.Generation == "" {
+		if !open {
 			continue
 		}
-		if job.MediaType != string(mediaType) || job.MovieID.Int64 != target.MovieID || job.SeriesID.Int64 != target.SeriesID {
+		if !sameGrabTarget(job, mediaType, target) {
 			return sqlc.DownloadJob{}, fmt.Errorf("%w: %s is download job %d", errGrabConflict, downloadID, job.ID)
 		}
 		return job, nil
