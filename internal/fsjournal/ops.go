@@ -837,11 +837,11 @@ func (j *Journal) recycleProbeDir(o *op) (string, error) {
 // removals durable. The bin is not swept at startup, so a rollback must
 // take its probe away. Only an empty regular file is removed: a probe
 // never holds bytes, so whatever else has the name is left alone. A
-// rollback also syncs the directories a probe enters, beside the file and
-// in the bin, even when no probe is left, since an earlier attempt may
-// have removed the probe and then failed to sync its directory. It leaves
-// the bin's other directories alone: the probe never entered them, and one
-// the service may search but not open would hold the group open forever.
+// rollback also syncs the bin directory a probe enters even when no probe
+// is left, since an earlier attempt may have removed the probe and then
+// failed to sync it; startup sweeps one beside the file, which needs no
+// such retry. It leaves every other directory alone: one the service may
+// search but not open would hold the group open forever.
 func (j *Journal) removeRecycleProbes(o *op, rollback bool) error {
 	root, err := j.rootOf(o.recycle)
 	if err != nil {
@@ -873,7 +873,7 @@ func (j *Journal) removeRecycleProbes(o *op, rollback bool) error {
 			}
 			removed = true
 		}
-		if !removed && (!rollback || (i != 0 && dir != probed)) {
+		if !removed && (!rollback || i == 0 || dir != probed) {
 			continue
 		}
 		if err := syncDirs(j.fs, dir); err != nil && (removed || !errors.Is(err, fs.ErrNotExist)) {
