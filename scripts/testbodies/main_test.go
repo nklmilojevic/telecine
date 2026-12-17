@@ -334,7 +334,7 @@ func TestFilesGoTestSkipsAreNotTests(t *testing.T) {
 		"a/testdata/x_test.go":     false,
 		"a/archive_x/x_test.go":    true,
 		"a/b.c/x_test.go":          true,
-		"a/node_modules/x_test.go": false,
+		"a/node_modules/x_test.go": true,
 	} {
 		if got := isTestFile(name); got != want {
 			t.Errorf("isTestFile(%q) = %v, want %v", name, got, want)

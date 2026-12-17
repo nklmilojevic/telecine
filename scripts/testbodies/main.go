@@ -145,7 +145,7 @@ func isTestFile(name string) bool {
 	}
 	if dir := path.Dir(name); dir != "." {
 		for _, part := range strings.Split(dir, "/") {
-			if part == "testdata" || part == "node_modules" || strings.HasPrefix(part, ".") || strings.HasPrefix(part, "_") {
+			if part == "testdata" || strings.HasPrefix(part, ".") || strings.HasPrefix(part, "_") {
 				return false
 			}
 		}
