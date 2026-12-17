@@ -13,6 +13,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/api/sonarrqueue"
 	v3 "github.com/nklmilojevic/telecine/internal/api/v3"
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
 )
@@ -20,10 +21,12 @@ import (
 // QueueSnapshot is the download queue as serving shows it, without the
 // fields only a live client poll can fill: what a restart must reproduce.
 // Movies are the Radarr /api/v3/queue records, TV the Sonarr ones, both
-// rendered by the serving handlers.
+// rendered by the serving handlers. A Sonarr record names one episode, so
+// TVEpisodes holds, for each TV item, every episode the scheduler tracks.
 type QueueSnapshot struct {
-	Movies []map[string]any
-	TV     []map[string]any
+	Movies     []map[string]any
+	TV         []map[string]any
+	TVEpisodes []map[string]any
 }
 
 // liveQueueFields are filled from the client's progress report; the Radarr
@@ -79,7 +82,20 @@ func (w *World) queueSnapshot(ctx context.Context, st *store.Store, svc *schedul
 	if err != nil {
 		return QueueSnapshot{}, fmt.Errorf("sonarr queue: %w", err)
 	}
-	return QueueSnapshot{Movies: without(movieRecords, drop), TV: without(tvRecords, drop)}, nil
+	type tvEpisodes struct {
+		QueueID    int64            `json:"id"`
+		MediaType  domain.MediaType `json:"mediaType"`
+		EpisodeIDs []int64          `json:"episodeIds"`
+	}
+	var items []tvEpisodes
+	for _, item := range svc.ListTVQueue() {
+		items = append(items, tvEpisodes{QueueID: item.QueueID, MediaType: item.MediaType, EpisodeIDs: item.EpisodeIDs})
+	}
+	episodes, err := asRecords(items)
+	if err != nil {
+		return QueueSnapshot{}, err
+	}
+	return QueueSnapshot{Movies: without(movieRecords, drop), TV: without(tvRecords, drop), TVEpisodes: without(episodes, nil)}, nil
 }
 
 // tvQueueOnly serves the Sonarr queue from svc through the serving mapping,

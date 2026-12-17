@@ -1761,6 +1761,19 @@ func scenarios() []Scenario {
 			Verify: sameQueueAfterRestart,
 		},
 		{
+			// A season pack keeps every episode it was grabbed for across a
+			// restart, not just the one its Sonarr record names.
+			Name: "tv/restart-mid-pack-download", RequiredSteps: []string{"commit crashtest.pollAndSnapshotQueue$"},
+			Seed: func(ctx context.Context, w *World) error {
+				if _, err := addSeries(ctx, w, "Andor", 389676, 3, andorPack); err != nil {
+					return err
+				}
+				return offerDownloading(w, andorPack, "tv")
+			},
+			Run: pollAndSnapshotQueue, BeforeRecovery: recordCommittedJobs,
+			Verify: sameQueueAfterRestart,
+		},
+		{
 			Name: "tv/rename", RequiredSteps: []string{"misnamed.en.srt -> "},
 			Seed: func(ctx context.Context, w *World) error {
 				_, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080)
