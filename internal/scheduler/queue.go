@@ -240,10 +240,15 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 	job := qjob.DownloadJob
 	p, live := s.progress.get(job.ID)
 	now := s.nowFn().UTC()
+	var removal userRemoval
 	if removeFromClient {
 		// Refused before anything is recorded: no blocklist entry, no
-		// removal authorised, no deletion reported.
+		// removal authorised, no deletion reported. Checked again once
+		// the client is listed, for a root registered meanwhile.
 		if err := s.refuseRemovalInLibrary(ctx, job, now); err != nil {
+			return err
+		}
+		if removal, err = s.planUserRemoval(ctx, job, now); err != nil {
 			return err
 		}
 	}
@@ -258,7 +263,7 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 		}
 	}
 	if removeFromClient {
-		if err := s.removeForUser(ctx, job, now); err != nil {
+		if err := s.removeForUser(ctx, job, removal, now); err != nil {
 			return err
 		}
 	} else if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {
