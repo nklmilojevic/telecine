@@ -1,6 +1,10 @@
 package library
 
 import (
+	"context"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/store"
 	"io/fs"
 	"testing"
 )
@@ -26,4 +30,10 @@ func FakeMounts(t *testing.T, same func(dir, path string) bool) {
 		return func(path string, _ fs.FileInfo) (bool, error) { return same(dir, path), nil }, nil
 	}
 	t.Cleanup(func() { sameMountAs = old })
+}
+
+// OpenOpsUnder returns the media other than self with open journal ops
+// that change files at or below path.
+func OpenOpsUnder(ctx context.Context, st *store.Store, path string, self fsjournal.Media) ([]fsjournal.Media, error) {
+	return openOpsUnder(ctx, st, path, self)
 }
