@@ -382,6 +382,9 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 	if _, err := svcLive.RefreshMonitoredDownloads(ctx); err != nil {
 		t.Fatalf("RefreshMonitoredDownloads seed active item for live refresh: %v", err)
 	}
+	// The active item's progress changes in the same listing, so the
+	// refresh is seen to process what it listed.
+	activeItem.RemainingSize = 1234
 	dlClient.setItems(completedItem, activeItem)
 	nowNano.Store(baseNow.Add(55 * time.Second).UnixNano())
 	listedBefore := dlClient.snapshotListCalls()
@@ -389,10 +392,20 @@ func TestTVSidecarFailureRetainsClientDataAcrossRestartAndRetries(t *testing.T) 
 	if dlClient.snapshotListCalls() == listedBefore {
 		t.Fatal("live refresh never listed the client while it showed the removed download")
 	}
+	activeSeen := false
 	for _, q := range svcLive.ListTVQueue() {
 		if q.ID == "TV-SUB-FAIL-1" {
 			t.Fatalf("the removed download came back to the queue on live refresh: %+v", q)
 		}
+		if q.ID == activeItem.DownloadID {
+			activeSeen = true
+			if q.SizeLeft != 1234 {
+				t.Fatalf("active item after live refresh: size left %d, want the listing's 1234", q.SizeLeft)
+			}
+		}
+	}
+	if !activeSeen {
+		t.Fatal("live refresh dropped the active item from the queue")
 	}
 
 	replacementAt := baseNow.Add(50 * time.Second)
@@ -762,6 +775,19 @@ func TestTVMovePackRetryInstallsEveryEpisodeWithItsSubtitle(t *testing.T) {
 				gotEp, err := st.ReadQueries().GetEpisode(ctx, epRow.ID)
 				if err != nil || !gotEp.EpisodeFileID.Valid {
 					t.Fatalf("expected E0%d linked in DB, got %+v (err=%v)", i+1, gotEp, err)
+				}
+				// The linked row is the episode's own video, with the
+				// download's bytes, beside its subtitle.
+				file, err := st.ReadQueries().GetEpisodeFile(ctx, gotEp.EpisodeFileID.Int64)
+				if err != nil {
+					t.Fatalf("E0%d's episode file %d: %v", i+1, gotEp.EpisodeFileID.Int64, err)
+				}
+				wantPath := strings.TrimSuffix([]string{ep1SubDest, ep2SubDest}[i], ".en.srt") + ".mkv"
+				if resolved, err := filepath.EvalSymlinks(wantPath); err != nil || file.Path != resolved {
+					t.Fatalf("E0%d's episode file is %q, want %q", i+1, file.Path, wantPath)
+				}
+				if got, err := os.ReadFile(file.Path); err != nil || string(got) != fmt.Sprintf("ep%d-move-bytes", i+1) {
+					t.Fatalf("E0%d's video = %q, %v; want the download's bytes", i+1, got, err)
 				}
 			}
 		})
