@@ -680,8 +680,9 @@ func missingFileBackups(rows []sqlc.EpisodeFile, seriesDir string, reported []fs
 			if !ok || !e.Type().IsRegular() || IsVideoFile(untaggedBackupName(name)) {
 				continue
 			}
+			// dir is resolved already, as EnsureContained returned it.
 			backup := filepath.Join(dir, e.Name())
-			if seen[resolvedBackupKey(backup)] {
+			if seen[backup] {
 				continue
 			}
 			if prefix, shortened := shortenedBackupPrefix(e.Name()); shortened {
