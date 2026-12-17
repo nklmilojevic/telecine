@@ -156,8 +156,26 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	started := false
+	// A resumed run that timed out may still use the store and the client:
+	// it is set while that run has not exited.
+	var resumeRunning <-chan struct{}
 	defer func() {
 		stopWorker()
+		if resumeRunning != nil {
+			// The crashed worker stays parked while the resumed one runs:
+			// released now, a call parked in the client would carry on
+			// beside it. The run already failed for the timeout.
+			go func() {
+				<-resumeRunning
+				crasher.Release()
+				if started {
+					err := <-done
+					_ = err // What a released replay does is never inspected.
+				}
+				_ = w.Store.Close()
+			}()
+			return
+		}
 		crasher.Release()
 		if started {
 			select {
@@ -249,7 +267,6 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	}
 	// A resumed run that timed out may still use the store: it is closed
 	// once that run exits.
-	var resumeRunning <-chan struct{}
 	defer func() {
 		if resumeRunning == nil {
 			_ = restarted.Close()

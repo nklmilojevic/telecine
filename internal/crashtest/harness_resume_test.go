@@ -3,6 +3,8 @@ package crashtest
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -245,6 +247,22 @@ func TestARemovalWhileDownDoesNotRunTheCrashedProcessHooks(t *testing.T) {
 		WhileDown: func(ctx context.Context, w *World) error {
 			return w.Client.RemoveItem(ctx, r.id, true)
 		},
+		// Checked before the crashed worker is released: the removal while
+		// down is what took the item and its payload.
+		Verify: func(ctx context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
+			var problems []Problem
+			items, err := w.Client.GetItems(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if len(items) != 0 {
+				problems = append(problems, Problem{"client", fmt.Sprintf("the client still lists %v after the removal while down", items)})
+			}
+			if _, err := os.Stat(r.dir(w)); !errors.Is(err, fs.ErrNotExist) {
+				problems = append(problems, Problem{"payload", fmt.Sprintf("the payload is still there after the removal while down: %v", err)})
+			}
+			return problems, nil
+		},
 	}
 	type result struct {
 		out Outcome
@@ -266,8 +284,63 @@ func TestARemovalWhileDownDoesNotRunTheCrashedProcessHooks(t *testing.T) {
 		if res.out.ClientRemovals != 0 {
 			t.Errorf("the client's own removal counted as %d Telecine removals", res.out.ClientRemovals)
 		}
+		if len(res.out.Violations) != 0 {
+			t.Errorf("violations %v, want none", res.out.Violations)
+		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("the replay hung on a removal made while Telecine was down")
+	}
+}
+
+// A resumed run that times out keeps running, so the crashed worker parked
+// in a client removal stays parked until it exits: released earlier, that
+// removal would delete the item beside the resumed run.
+func TestACrashedRemovalStaysParkedWhileATimedOutResumeRuns(t *testing.T) {
+	r := movieRelease("ITEM", "Arrival.2016.1080p.WEB-DL.x264-GRP", -time.Hour)
+	unblock := make(chan struct{})
+	var world *World
+	runs := 0
+	sc := Scenario{
+		Name:   "harness/resume-times-out",
+		Resume: true,
+		Seed: func(_ context.Context, w *World) error {
+			world = w
+			return r.offer(w, "movies", false)
+		},
+		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+			runs++
+			if runs == 1 {
+				return w.Client.RemoveItem(ctx, r.id, true)
+			}
+			<-unblock
+			return nil
+		},
+	}
+	_, _, err := run(context.Background(), t.TempDir(), sc, 1, 500*time.Millisecond)
+	if err == nil {
+		close(unblock)
+		t.Fatal("the resumed run blocked past its timeout and the run did not fail")
+	}
+	items, gerr := world.Client.GetItems(context.Background())
+	_, serr := os.Stat(r.dir(world))
+	close(unblock)
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if len(items) != 1 || serr != nil {
+		t.Errorf("while the resumed run is still running the client lists %v and the payload stat is %v; want the parked removal not yet done", items, serr)
+	}
+	// Once the resumed run exits, the crashed worker is released and
+	// finishes its removal.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(r.dir(world)); errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the crashed worker was never released after the resumed run exited")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
