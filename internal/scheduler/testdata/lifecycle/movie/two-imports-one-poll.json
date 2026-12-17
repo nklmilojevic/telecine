@@ -19,6 +19,7 @@
             "queueId": 2001498887,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -171,6 +172,7 @@
             "queueId": 2001498887,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           },
           {
@@ -179,6 +181,7 @@
             "queueId": 1996967806,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Dune.2021.1080p.BluRay.x264-GRP"
           }
         ]

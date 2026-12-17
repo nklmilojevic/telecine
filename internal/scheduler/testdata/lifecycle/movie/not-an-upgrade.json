@@ -153,6 +153,14 @@
             "queueId": 2001498887,
             "state": "import_blocked",
             "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "Not an upgrade for existing movie file (existing quality is higher)"
+                ],
+                "title": "Not an upgrade"
+              }
+            ],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]

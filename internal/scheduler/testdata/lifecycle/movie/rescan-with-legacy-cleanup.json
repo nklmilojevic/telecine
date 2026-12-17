@@ -38,7 +38,17 @@
     "events": [
       {
         "event": "movieFile/sync",
-        "resource": {}
+        "resource": {
+          "added": [
+            {
+              "id": 1,
+              "relativePath": "Zodiac.2007.1080p.WEB-DL.x264-GRP.mkv"
+            }
+          ],
+          "movieId": 2,
+          "removed": [],
+          "updated": []
+        }
       }
     ],
     "files": [

@@ -18,7 +18,16 @@
     "events": [
       {
         "event": "episodeImported/created",
-        "resource": {}
+        "resource": {
+          "episodeFile": {
+            "id": 1,
+            "relativePath": "Season 1/Fallout.S01E01.1080p.BluRay.x264-GRP.mkv",
+            "seriesId": 1
+          },
+          "episodeIds": [
+            1
+          ]
+        }
       },
       {
         "event": "episodeFile/created",
@@ -48,6 +57,14 @@
             "seriesId": 1,
             "state": "imported",
             "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "no import record proves the whole download imported"
+                ],
+                "title": "Download kept in client"
+              }
+            ],
             "title": "Fallout.S01E01.1080p.BluRay.x264-GRP"
           }
         ]
@@ -230,6 +247,14 @@
             "seriesId": 1,
             "state": "imported",
             "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "no import record proves the whole download imported"
+                ],
+                "title": "Download kept in client"
+              }
+            ],
             "title": "Fallout.S01E01.1080p.BluRay.x264-GRP"
           },
           {
@@ -241,6 +266,7 @@
             "seriesId": 1,
             "state": "downloading",
             "status": "ok",
+            "statusMessages": [],
             "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -711,6 +737,14 @@
             "seriesId": 1,
             "state": "import_blocked",
             "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "Not an upgrade for existing episode file (existing quality is higher)"
+                ],
+                "title": "Not an upgrade"
+              }
+            ],
             "title": "Fallout.S01E01.1080p.WEB-DL.x264-GRP"
           }
         ]

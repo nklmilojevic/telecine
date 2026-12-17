@@ -19,6 +19,7 @@
             "queueId": 2001498887,
             "state": "queued",
             "status": "ok",
+            "statusMessages": [],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]
@@ -186,6 +187,14 @@
             "queueId": 2001498887,
             "state": "imported",
             "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "The download client gives no way to tell this download from a later one with the same ID, so Telecine never removes it. Remove it in the client once it is no longer needed."
+                ],
+                "title": "Download kept in client"
+              }
+            ],
             "title": "Dune.2021.1080p.WEB-DL.x264-GRP"
           }
         ]
