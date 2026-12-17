@@ -90,10 +90,12 @@ func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []
 			r, err = imp.convertLegacyMovieMove(ctx, j, lock, row.Key, rec, legacyRoots{configured: rootFolders, all: roots})
 		}
 		lock.Unlock()
+		// A restore that failed may still report a folder its rollback
+		// kept, whose op the journal has closed: nothing else names it.
+		report.Problems = append(report.Problems, r.Problems...)
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", row.Key, err)
 		}
-		report.Problems = append(report.Problems, r.Problems...)
 	}
 	return report, nil
 }
