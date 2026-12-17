@@ -906,13 +906,13 @@ var goldenScenarios = []struct {
 		w.poll()
 	}},
 	{"user-remove-blocklist-redownload", func(w *goldenWorld) {
-		title := w.m.title("1080p.WEB-DL.x264", 1)
+		title := w.m.title("1080p.BluRay.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
 		w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
 		w.poll()
-		// The replacement search finds the blocklisted release and another:
-		// only the other is grabbed.
-		alternative := w.m.title("1080p.BluRay.x264", 1)
+		// The replacement search finds the blocklisted release and another
+		// the profile ranks lower: only the other is grabbed.
+		alternative := w.m.title("1080p.WEB-DL.x264", 1)
 		w.indexer.offer(goldenFeedItem(w, title), goldenFeedItem(w, alternative))
 		w.step("remove from queue and client, blocklist", func() (any, error) {
 			return nil, w.m.remove(w, goldenHash(title), true, true, false)
