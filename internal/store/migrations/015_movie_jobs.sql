@@ -20,6 +20,13 @@ SELECT
         (SELECT trim(h.download_id, ' ' || char(9) || char(10) || char(13)) FROM history h
          WHERE h.event_type = 'imported' AND h.movie_id = CAST(json_extract(payload_json, '$.movieId') AS INTEGER)
            AND upper(trim(h.download_id, ' ' || char(9) || char(10) || char(13))) = upper(trim(json_extract(payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+           -- Only the marker's client's own record gives its spelling.
+           AND (CASE
+                WHEN json_valid(h.data_json) AND CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER) > 0
+                    THEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER)
+                WHEN json_valid(h.data_json)
+                    THEN (SELECT dc.id FROM download_clients dc WHERE dc.name = json_extract(h.data_json, '$.downloadClient'))
+              END) = CAST(json_extract(payload_json, '$.clientId') AS INTEGER)
          ORDER BY rtrim(h.date, 'Z') DESC, h.id DESC LIMIT 1),
         -- The old marker writer upper-cased the ID: that is not the
         -- client's spelling, which stays unknown until a listing gives it.
@@ -52,12 +59,28 @@ SELECT
         (SELECT trim(h.download_id, ' ' || char(9) || char(10) || char(13)) FROM history h
          WHERE h.event_type = 'imported' AND h.movie_id = CAST(json_extract(m.payload_json, '$.movieId') AS INTEGER)
            AND upper(trim(h.download_id, ' ' || char(9) || char(10) || char(13))) = upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+           AND (CASE
+                WHEN json_valid(h.data_json) AND CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER) > 0
+                    THEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER)
+                WHEN json_valid(h.data_json)
+                    THEN (SELECT dc.id FROM download_clients dc WHERE dc.name = json_extract(h.data_json, '$.downloadClient'))
+              END) = CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER)
          ORDER BY rtrim(h.date, 'Z') DESC, h.id DESC LIMIT 1),
         -- The old marker writer upper-cased the ID: that is not the
         -- client's spelling, which stays unknown until a listing gives it.
         CASE WHEN trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)) = upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
             THEN '' ELSE trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)) END),
-    '', 'grab', 'movie',
+    '',
+    -- A marker written after a completion of the same ID is a reused ID:
+    -- what the client lists under it now may be yet another download, so
+    -- it imports as one Telecine did not grab, replacing a file only as an
+    -- upgrade.
+    CASE WHEN EXISTS (
+        SELECT 1 FROM metadata_cache c
+        WHERE c.cache_key = 'movie:download_import_complete:' || CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER) || ':' || upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+          AND json_valid(c.payload_json) AND CAST(json_extract(c.payload_json, '$.movieId') AS INTEGER) > 0)
+        THEN 'external' ELSE 'grab' END,
+    'movie',
     CAST(json_extract(m.payload_json, '$.movieId') AS INTEGER),
     'import_blocked',
     '[{"title":"Import interrupted before the upgrade","messages":["The import is checked again on the next poll."]}]',
@@ -74,7 +97,11 @@ WHERE m.cache_key LIKE 'movie:download_import_pending:%'
   -- marker is a later import, of a reused ID, that did not finish.
   AND NOT EXISTS (
       SELECT 1 FROM metadata_cache c
-      WHERE c.cache_key LIKE 'movie:download_import_complete:%' AND json_valid(c.payload_json)
+      -- The writer keyed a marker by its client and normalised ID.
+      WHERE c.cache_key = 'movie:download_import_complete:' || CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER) || ':' || upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+        AND json_valid(c.payload_json)
+        -- Only a completion that converted settles the marker.
+        AND CAST(json_extract(c.payload_json, '$.movieId') AS INTEGER) > 0
         AND CAST(json_extract(c.payload_json, '$.clientId') AS INTEGER) = CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER)
         AND upper(trim(json_extract(c.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13))) = upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
         AND NOT (rtrim(coalesce(json_extract(m.payload_json, '$.completedAt'), ''), 'Z') > rtrim(coalesce(json_extract(c.payload_json, '$.completedAt'), ''), 'Z')));

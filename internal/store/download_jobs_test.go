@@ -479,3 +479,68 @@ func TestMigration015KeepsLaterPendingAndTheClientsSpelling(t *testing.T) {
 		t.Fatalf("jobs after 015:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// Migration 015 takes a download's spelling only from its own client's
+// history, settles a pending marker only by a completion that converted,
+// and imports a pending marker of a reused ID as a download Telecine did
+// not grab, so it replaces a file only as an upgrade.
+func TestMigration015BindsSpellingAndReuseToTheMarkersClient(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	raw := openAt(ctx, t, dbPath, "015")
+	if _, err := raw.ExecContext(ctx, `
+		INSERT INTO quality_profiles (id, name, upgrade_allowed, cutoff, items_json) VALUES (1, 'HD', 1, 7, '[]');
+		INSERT INTO movies (id, tmdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES
+			(10, 1, 'Arrival', '/m/Arrival', '/m', 1, 't'), (11, 2, 'Dune', '/m/Dune', '/m', 1, 't');
+		INSERT INTO download_clients (id, kind, name) VALUES (1, 'sabnzbd', 'sab1'), (2, 'sabnzbd', 'sab2');
+		INSERT INTO metadata_cache (cache_key, payload_json, fetched_at, expires_at) VALUES
+			('movie:download_import_complete:1:SABNZBD_NZO_A', '{"clientId":1,"movieId":10,"downloadId":"SABNZBD_NZO_A","completedAt":"2026-12-10T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_complete:1:NOMOVIE', '{"clientId":1,"movieId":0,"downloadId":"NOMOVIE","completedAt":"2026-12-10T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_pending:1:NOMOVIE', '{"clientId":1,"movieId":11,"downloadId":"NOMOVIE","completedAt":"2026-12-09T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_complete:1:REUSE', '{"clientId":1,"movieId":10,"downloadId":"REUSE","completedAt":"2026-12-10T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_pending:1:REUSE', '{"clientId":1,"movieId":11,"downloadId":"REUSE","completedAt":"2026-12-11T09:00:00Z"}', 'f', '9999'),
+			('movie:download_import_pending:1:FRESH', '{"clientId":1,"movieId":11,"downloadId":"FRESH","completedAt":"2026-12-11T09:00:00Z"}', 'f', '9999');
+		INSERT INTO history (movie_id, source_title, quality_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Mine', '{}', 'imported', 'SABnzbd_nzo_a', '{"downloadClientId":"1"}', '2026-12-10T11:00:00Z'),
+			(10, 'Arrival.Other', '{}', 'imported', 'sabnzbd_NZO_A', '{"downloadClient":"sab2"}', '2026-12-10T11:30:00Z');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	rows, err := s.ReaderDB().QueryContext(ctx, `SELECT client_id, download_id, client_download_id, origin, movie_id, state
+		FROM download_jobs ORDER BY client_id, download_id, state`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var client, movie int64
+		var id, spelling, origin, state string
+		if err := rows.Scan(&client, &id, &spelling, &origin, &movie, &state); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%d %s %q %s movie=%d %s", client, id, spelling, origin, movie, state))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`1 FRESH "" grab movie=11 import_blocked`,
+		`1 NOMOVIE "" grab movie=11 import_blocked`,
+		`1 REUSE "" external movie=11 import_blocked`,
+		`1 REUSE "" grab movie=10 imported`,
+		`1 SABNZBD_NZO_A "SABnzbd_nzo_a" grab movie=10 imported`,
+		`2 SABNZBD_NZO_A "sabnzbd_NZO_A" grab movie=10 imported`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("jobs after 015:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
