@@ -205,6 +205,27 @@ func TestAMovieImportReserveNearTheLimitDoesNotOverflow(t *testing.T) {
 	}
 }
 
+// A reserve too large to count in bytes is refused by search and RSS as
+// the importer refuses it, rather than wrapping to a negative reserve that
+// approves any release.
+func TestAMovieGrabRefusesAReserveBeyondTheByteRange(t *testing.T) {
+	ctx := context.Background()
+	st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return math.MaxInt64, nil }))
+	if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO settings (key, value_json, updated_at) VALUES ('mediamanagement', ?, 't')
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, fmt.Sprintf(`{"minimumFreeSpaceWhenImporting": %d}`, int64(1)<<43)); err != nil {
+		t.Fatal(err)
+	}
+	if grabbed, err := svc.SearchMovies(ctx, []int64{movie.ID}, false); grabbed != 0 || !errors.Is(err, scheduler.ErrInsufficientDiskSpace) || !strings.Contains(err.Error(), movie.Title) {
+		t.Fatalf("search = %d, %v; want no grab and the reserve refused for %s", grabbed, err, movie.Title)
+	}
+	if res, err := svc.RssSync(ctx); res.Grabbed != 0 {
+		t.Fatalf("RSS = %+v, %v; want no grab", res, err)
+	}
+	if added := client.snapshotAdded(); len(added) != 0 {
+		t.Fatalf("grabbed %v under a reserve beyond the byte range", added)
+	}
+}
+
 // RSS does not grab a release the movie's folder has no room for, and
 // grabs it once there is room.
 func TestRSSRejectsAMovieReleaseTheDiskHasNoRoomFor(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -226,6 +227,9 @@ func absInt(v int) int {
 func (s *Service) setMovieFreeSpace(evalCtx *decision.EvalContext, movie domain.Movie, cache map[string]cachedFreeSpaceResult) error {
 	if evalCtx.MediaManagement.SkipFreeSpaceCheckWhenImporting {
 		return nil
+	}
+	if r := evalCtx.MediaManagement.MinimumFreeSpaceWhenImporting; r > math.MaxInt64/(1024*1024) {
+		return fmt.Errorf("%w: movie %q: import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, movie.Title, r)
 	}
 	target := strings.TrimSpace(movie.Path)
 	if target == "" {
