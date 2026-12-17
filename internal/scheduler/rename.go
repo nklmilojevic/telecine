@@ -41,7 +41,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		return 0, fmt.Errorf("movie %d not found", movieID)
 	}
 
-	roots, err := s.loadMovieRootFolders(ctx)
+	_, roots, seriesRoots, err := s.loadRootFolderLists(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -72,7 +72,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		}
 		movieDir = filepath.Join(baseRoot, builder.BuildFolderName(movie))
 	}
-	resolvedMovieDir, matchedRoot, err := importer.EnsureContainedInAny(roots, movieDir)
+	resolvedMovieDir, matchedRoot, err := importer.EnsureContainedInMovieRoots(roots, seriesRoots, movieDir)
 	if err != nil {
 		return 0, err
 	}
@@ -146,7 +146,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		movieForBuild := movie
 		movieForBuild.Path = resolvedMovieDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
+		subs, conflict, linked, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
 			failure = serr
 			break
@@ -168,7 +168,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
-		if conflict != nil {
+		if conflict := renameConflict(resolvedCurrent, resolvedDest, conflict, linked); conflict != nil {
 			failure = conflict
 			break
 		}
@@ -464,7 +464,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		seriesForBuild := series
 		seriesForBuild.Path = resolvedSeriesDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs, conflict, serr := ownedSubtitles(resolvedCurrent)
+		subs, conflict, linked, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
 			failure = serr
 			break
@@ -492,7 +492,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
-		if conflict != nil {
+		if conflict := renameConflict(resolvedCurrent, resolvedDest, conflict, linked); conflict != nil {
 			failure = conflict
 			break
 		}

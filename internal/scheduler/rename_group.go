@@ -23,15 +23,20 @@ type ownedSubtitle struct{ path, tail string }
 // ownedSubtitles lists the regular subtitle files the scanner assigns to
 // the video at video, each with a VobSub .sub's .idx indexes beside it. A
 // video that shares its stem with another video in its folder owns none:
-// they stay with that video. conflict is why renaming the video would leave
-// one of its subtitles behind or split a VobSub from an index, which only a
-// rename that moves the video meets.
-func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, err error) {
+// they stay with that video; a same-stem link to the video itself is no
+// other video, and a rename would leave it dangling, so it is a conflict.
+// conflict is why renaming the video would leave one of its subtitles
+// behind or split a VobSub from an index, which only a rename that moves
+// the video meets. linked is a subtitle the scanner pairs with the video
+// that is a link the rename cannot carry: it conflicts only with a rename
+// that changes more than the case of the video's name in its folder
+// (renameConflict).
+func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, linked, err error) {
 	dir, ext := filepath.Dir(video), filepath.Ext(video)
 	stem := strings.TrimSuffix(filepath.Base(video), ext)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("list the subtitles beside %q: %w", video, err)
+		return nil, nil, nil, fmt.Errorf("list the subtitles beside %q: %w", video, err)
 	}
 	self := selfEntry(dir, entries, video)
 	for _, e := range entries {
@@ -39,7 +44,10 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, err error) {
 		// Stems compare as the scanner compares them, lowercased.
 		if name != self && subtitle.IsVideoFile(name, ext) && isFile(filepath.Join(dir, name)) &&
 			strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name))) == strings.ToLower(stem) { //nolint:staticcheck // EqualFold also equates s and ſ, which the scanner does not
-			return nil, nil, nil
+			if linksTo(filepath.Join(dir, name), video) {
+				return nil, fmt.Errorf("%q is a link to %q, which renaming the video would break", filepath.Join(dir, name), video), nil, nil
+			}
+			return nil, nil, nil, nil
 		}
 	}
 	var out []ownedSubtitle
@@ -54,7 +62,7 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, err error) {
 		if !isRegular(sub.Path) {
 			// A link the journal cannot move as a file: renaming the video
 			// would take the subtitle from it.
-			conflict = cmp.Or(conflict, fmt.Errorf("the subtitle %q is a link the rename cannot carry", sub.Path))
+			linked = cmp.Or(linked, fmt.Errorf("the subtitle %q is a link the rename cannot carry", sub.Path))
 			continue
 		}
 		s := ownedSubtitle{path: sub.Path, tail: suffix + subExt}
@@ -64,7 +72,33 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, err error) {
 		}
 	}
 	idxs, idxConflict := vobSubIndexes(dir, entries, vobsubs)
-	return append(out, idxs...), cmp.Or(conflict, idxConflict), nil
+	return append(out, idxs...), cmp.Or(conflict, idxConflict), linked, nil
+}
+
+// renameConflict is why the video at from cannot be renamed to to, given
+// what ownedSubtitles found: a linked subtitle stays paired with the video
+// a rename only changes the case of, in its folder, as the scanner
+// compares stems lowercased.
+func renameConflict(from, to string, conflict, linked error) error {
+	if conflict != nil || linked == nil {
+		return conflict
+	}
+	stem := func(p string) string { return strings.ToLower(strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))) }
+	if filepath.Dir(from) == filepath.Dir(to) && stem(from) == stem(to) {
+		return nil
+	}
+	return linked
+}
+
+// linksTo reports whether path is a symbolic link that resolves to the file
+// at target.
+func linksTo(path, target string) bool {
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	a, aerr := os.Stat(path)
+	b, berr := os.Stat(target)
+	return aerr == nil && berr == nil && os.SameFile(a, b)
 }
 
 // selfEntry is the name video has among entries of its directory: its own

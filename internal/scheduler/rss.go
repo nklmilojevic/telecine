@@ -104,7 +104,7 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 				continue
 			}
 			movieCtx.Queue = queuedMovieReleases(queue, state.movieByID)
-			if ferr := s.setMovieFreeSpace(&movieCtx, movie, freeSpace); ferr != nil {
+			if ferr := s.setMovieFreeSpace(&movieCtx, movie, state.settings.naming, freeSpace); ferr != nil {
 				res.GrabErrors = append(res.GrabErrors, ferr.Error())
 				continue
 			}

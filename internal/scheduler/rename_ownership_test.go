@@ -47,6 +47,41 @@ func TestRenameFilesLeavesSubtitlesASameStemLinkedVideoShares(t *testing.T) {
 	requireDir(t, f.dir, "Arrival (2016).mkv", "cut.en.srt", "cut.mp4")
 }
 
+// A same-stem link to the video itself is not another video: renaming the
+// video would leave the link dangling and its subtitles with neither, so
+// the rename is refused and nothing moves.
+func TestRenameFilesRefusesToBreakASameStemLinkToTheVideo(t *testing.T) {
+	f := newMovieRenameFixture(t, "cut.mkv")
+	if err := os.Symlink("cut.mkv", filepath.Join(f.dir, "cut.mp4")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(f.dir, "cut.en.srt"), "english")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil || n != 0 {
+		t.Fatalf("RenameFiles = %d, %v; want it refused", n, err)
+	}
+	requireDir(t, f.dir, "cut.en.srt", "cut.mkv", "cut.mp4")
+}
+
+// A rename that only changes the case of the video's name, in its folder,
+// leaves a linked subtitle where it is: the scanner still pairs it with
+// the video, as it compares stems lowercased.
+func TestRenameFilesLetsACaseOnlyRenameKeepALinkedSubtitle(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival (2016).mkv")
+	target := filepath.Join(filepath.Dir(filepath.Dir(f.dir)), "shared.en.srt")
+	writeFile(t, target, "english")
+	if err := os.Symlink(target, filepath.Join(f.dir, "arrival (2016).en.srt")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v; want the case-only rename made", n, err)
+	}
+	requireDir(t, f.dir, "Arrival (2016).mkv", "arrival (2016).en.srt")
+	if got := readFile(t, filepath.Join(f.dir, "arrival (2016).en.srt")); got != "english" {
+		t.Fatalf("linked subtitle = %q", got)
+	}
+}
+
 // On a filesystem that ignores case, a catalogued path spelled differently
 // from the file on disk is the same video, not a second one sharing its
 // subtitles: they move with it.

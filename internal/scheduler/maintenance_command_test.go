@@ -42,7 +42,7 @@ func TestRescanMovieCommandReportsTheMoviesRescannedBesideOneItSkipped(t *testin
 
 	final := runCommand(t, w.st, w.svc, scheduler.EnqueueCommandRequest{Name: scheduler.CommandRescanMovie, Body: scheduler.RescanMovieBody{}})
 	report := final.Message + " " + final.Exception
-	if !strings.Contains(report, "rescanned 1 movie(s); not all were rescanned") || !strings.Contains(report, fmt.Sprintf("movie %d", w.movie.ID)) {
+	if final.Status != domain.CommandStatusFailed || !strings.Contains(report, "rescanned 1 movie(s); not all were rescanned") || !strings.Contains(report, fmt.Sprintf("movie %d", w.movie.ID)) {
 		t.Fatalf("rescan command = %s %q %q; want the rescanned count and the skipped movie", final.Status, final.Message, final.Exception)
 	}
 	if rows := w.rows(`SELECT relative_path FROM movie_files`); len(rows) != 1 {

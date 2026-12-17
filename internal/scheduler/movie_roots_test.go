@@ -18,17 +18,23 @@ import (
 // imported there: the download is blocked and kept, and nothing is
 // catalogued. That holds too when no root is registered for movies and
 // none is configured: series roots are never movie roots.
+// A series root registered inside a movie root (/media for movies,
+// /media/tv for series) is the series root's all the same.
 func TestAMovieIsNotImportedIntoASeriesRootFolder(t *testing.T) {
 	for _, seriesOnly := range []bool{false, true} {
-		t.Run(fmt.Sprintf("seriesOnly=%v", seriesOnly), func(t *testing.T) { movieIntoSeriesRoot(t, seriesOnly) })
+		t.Run(fmt.Sprintf("seriesOnly=%v", seriesOnly), func(t *testing.T) { movieIntoSeriesRoot(t, seriesOnly, false) })
 	}
+	t.Run("nested", func(t *testing.T) { movieIntoSeriesRoot(t, false, true) })
 }
 
-func movieIntoSeriesRoot(t *testing.T, seriesOnly bool) {
+func movieIntoSeriesRoot(t *testing.T, seriesOnly, nested bool) {
 	ctx := context.Background()
 	tmp := resolvedTempDir(t)
 	st := openTestStore(t, tmp)
 	movieRoot, tvRoot, dl := filepath.Join(tmp, "movies"), filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	if nested {
+		tvRoot = filepath.Join(movieRoot, "tv")
+	}
 	_, movie := seedTestProfileAndMovie(t, st, movieRoot, "Dune", 2021, 438631, "tt1160419")
 	for _, d := range []string{movieRoot, tvRoot} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -99,6 +105,77 @@ func TestAMovieInASeriesOnlyRootIsNotRenamed(t *testing.T) {
 	}
 	t.Cleanup(svc.Stop)
 	if n, err := svc.RenameFiles(ctx, f.movieID, nil); err == nil || n != 0 {
+		t.Fatalf("RenameFiles = %d, %v; want it refused", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, "arrival.2016.web.mkv")); err != nil {
+		t.Fatalf("the movie file was moved: %v", err)
+	}
+}
+
+// A movie root registered inside a series root that is itself inside a
+// movie root is the movie root's: the most specific root decides.
+func TestAMovieIsImportedIntoAMovieRootInsideASeriesRoot(t *testing.T) {
+	ctx := context.Background()
+	tmp := resolvedTempDir(t)
+	st := openTestStore(t, tmp)
+	media := filepath.Join(tmp, "media")
+	tvRoot, filmRoot, dl := filepath.Join(media, "tv"), filepath.Join(media, "tv", "films"), filepath.Join(tmp, "downloads")
+	_, movie := seedTestProfileAndMovie(t, st, media, "Dune", 2021, 438631, "tt1160419")
+	for _, d := range []string{tvRoot, filmRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	for path, mediaType := range map[string]domain.MediaType{tvRoot: domain.MediaTypeSeries, filmRoot: domain.MediaTypeMovie} {
+		if _, err := st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+			Path: path, Accessible: 1, MediaType: string(mediaType), CreatedAt: now.Format(time.RFC3339), UpdatedAt: now.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dest := filepath.Join(filmRoot, "Dune (2021)")
+	if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET path = ?, root_folder_path = ? WHERE id = ?`, dest, filmRoot, movie.ID); err != nil {
+		t.Fatal(err)
+	}
+	title := "Dune.2021.1080p.WEB-DL.x264-GRP"
+	seedFakeVideoFile(t, filepath.Join(dl, title, title+".mkv"), "dune", now.Add(-time.Hour))
+	row := seedMockDownloadClientRow(t, st, "qbit")
+	added := now.Add(-time.Hour)
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: domain.DownloadClientKindQBittorrent, Name: row.Name, Enabled: true}}
+	client.setItems(download.DownloadItem{
+		DownloadID: "DUNE", Title: title, OutputPath: filepath.Join(dl, title), Category: "movies",
+		Protocol: domain.ProtocolTorrent, Status: download.ItemStatusCompleted, TotalSize: 4, AddedAt: &added,
+	})
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+		AllowedDownloadDirs: []string{dl}, Prober: &stubSchedulerProber{}, ReadinessAge: 5 * time.Second,
+		Clock: func() time.Time { return now },
+	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 {
+		t.Fatalf("poll = %+v, %v; want the movie imported into its own root", res, err)
+	}
+	files, err := st.ReadQueries().ListMovieFilesByMovie(ctx, movie.ID)
+	if err != nil || len(files) != 1 || filepath.Dir(files[0].Path) != dest {
+		t.Fatalf("movie files = %v, %v; want one in %s", files, err, dest)
+	}
+}
+
+// A movie file in a series root registered inside a movie root is not
+// renamed.
+func TestAMovieInASeriesRootInsideAMovieRootIsNotRenamed(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixture(t, "arrival.2016.web.mkv")
+	at := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	if _, err := f.st.WriteQueries().CreateRootFolderWithMediaType(ctx, sqlc.CreateRootFolderWithMediaTypeParams{
+		Path: f.dir, Accessible: 1, MediaType: string(domain.MediaTypeSeries), CreatedAt: at, UpdatedAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.RenameFiles(ctx, f.movieID, nil); err == nil || n != 0 {
 		t.Fatalf("RenameFiles = %d, %v; want it refused", n, err)
 	}
 	if _, err := os.Stat(filepath.Join(f.dir, "arrival.2016.web.mkv")); err != nil {
