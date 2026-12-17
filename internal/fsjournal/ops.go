@@ -423,7 +423,10 @@ func (j *Journal) stash(ctx context.Context, o *op) error {
 	if err := j.makeHoldDir(o.hold); err != nil {
 		return err
 	}
-	if err := j.moveIntoHold(o.src, o.hold); err != nil {
+	// Rollback puts a stashed file back with a no-replace rename or a link,
+	// so the stash needs one of them too: a plain rename into the hold
+	// could not be undone.
+	if err := renameNoReplaceOrLink(fsys, o.src, o.hold); err != nil {
 		return fmt.Errorf("hold %q: %w", o.src, err)
 	}
 	return syncDirs(fsys, filepath.Dir(o.hold), filepath.Dir(o.src))
@@ -449,10 +452,11 @@ func (j *Journal) makeHoldDir(hold string) error {
 	return syncDirs(j.fs, filepath.Dir(dir))
 }
 
-// moveIntoHold moves the file at src into its hold without replacing
-// anything. Where the filesystem has neither a no-replace rename nor hard
-// links, a plain rename is used: the hold is the journal's own private
-// directory, and the name in it is free.
+// moveIntoHold moves the file of a committed removal at src into its hold
+// without replacing anything. Where the filesystem has neither a no-replace
+// rename nor hard links, a plain rename is used: the hold is the journal's
+// own private directory, the name in it is free, and a committed removal
+// never moves the file back.
 func (j *Journal) moveIntoHold(src, hold string) error {
 	err := renameNoReplaceOrLink(j.fs, src, hold)
 	if err == nil || !linkUnsupported(err) {
@@ -1192,6 +1196,12 @@ func (j *Journal) restore(o *op, cause error) error {
 		err = fsys.Remove(o.hold)
 	} else {
 		err = renameNoReplaceOrLink(fsys, o.hold, o.src)
+		if linkUnsupported(err) && !o.stash {
+			// A committed removal held the file with a plain rename on
+			// such a filesystem; it goes back the same way to the name
+			// just found free, which the media lock keeps free.
+			err = fsys.Rename(o.hold, o.src)
+		}
 	}
 	if err != nil {
 		return err

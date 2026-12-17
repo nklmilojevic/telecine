@@ -241,3 +241,75 @@ func TestRecycleTargetsAreReservedAcrossOpenGroups(t *testing.T) {
 		t.Fatalf("recycled files = %q; want both", contents)
 	}
 }
+
+// A replacement stashes the old file before commit, and its rollback needs
+// a no-replace rename or a link to put it back. Without either, the group
+// refuses before it moves the old file, so the old file stays and nothing
+// is left open.
+func TestAReplacementOnAFilesystemWithoutNoReplaceRenameOrLinksKeepsTheOldFile(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.NoRenameNoReplace = true
+	e.ffs.WriteFile("/library/Movie/Movie.en.srt", []byte("old subtitle"))
+	e.ffs.WriteFile("/library/Movie/.Movie.en.srt.tmp", []byte("new subtitle"))
+
+	j := fsjournal.New(e.st, noLinks{e.ffs}, fsjournal.WithRoots("/library"))
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Rename("/library/Movie/.Movie.en.srt.tmp", "/library/Movie/Movie.en.srt")
+	g.Retire("/library/Movie/Movie.en.srt", "/library/Movie/Movie.en.srt")
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("apply replaced a file it could not put back")
+	}
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close = %v, %v", report.Problems, err)
+	}
+	if got, err := e.ffs.ReadFile("/library/Movie/Movie.en.srt"); err != nil || string(got) != "old subtitle" {
+		t.Fatalf("subtitle = %q, %v; want the old one kept", got, err)
+	}
+	if n := len(openOps(t, e)); n != 0 {
+		t.Fatalf("%d ops still open", n)
+	}
+}
+
+// A committed removal whose file changed after it was recorded puts the
+// file back at its path, also where the filesystem has neither a
+// no-replace rename nor hard links, and closes with the file kept.
+func TestARemovalOfAChangedFileRestoresItWithoutNoReplaceRenameOrLinks(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.NoRenameNoReplace = true
+	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes"))
+
+	j := fsjournal.New(e.st, noLinks{e.ffs}, fsjournal.WithRoots("/library"))
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove("/library/Movie/notes.txt")
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, func(*sqlc.Queries) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes and more"))
+	report, err := g.Finish(ctx)
+	if err != nil || len(report.Problems) != 1 || report.Problems[0].Retry {
+		t.Fatalf("finish = %+v, %v; want the changed file refused", report.Problems, err)
+	}
+	if got, err := e.ffs.ReadFile("/library/Movie/notes.txt"); err != nil || string(got) != "notes and more" {
+		t.Fatalf("notes = %q, %v; want the changed file back at its path", got, err)
+	}
+	if n := len(openOps(t, e)); n != 0 {
+		t.Fatalf("%d ops still open", n)
+	}
+}
