@@ -2,6 +2,7 @@ package fsjournal_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -311,5 +312,65 @@ func TestARemovalOfAChangedFileRestoresItWithoutNoReplaceRenameOrLinks(t *testin
 	}
 	if n := len(openOps(t, e)); n != 0 {
 		t.Fatalf("%d ops still open", n)
+	}
+}
+
+// Open groups reserve targets apart when their names differ only in the
+// case of a non-ASCII letter, which a case-insensitive bin folds too.
+func TestRecycleTargetsThatDifferInNonASCIICaseAreReservedAcrossGroups(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/recycle/.keep", nil)
+	e.ffs.WriteFile("/library/Show/Épisode.mkv", []byte("first"))
+	e.ffs.WriteFile("/library2/Show/épisode.mkv", []byte("second"))
+	j := fsjournal.New(e.st, e.fs, fsjournal.WithRoots("/library", "/library2", "/recycle"))
+	other, err := fsjournal.LockMedia(ctx, e.st, fsjournal.Movie(movieID+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Unlock()
+
+	commitRemovals(t, e, j, e.lock, "/library/Show/Épisode.mkv")
+	commitRemovals(t, e, j, other, "/library2/Show/épisode.mkv")
+	if got := recycleTargets(t, e); len(got) != 2 || strings.EqualFold(got[0], got[1]) {
+		t.Fatalf("recycle targets = %q; want two that differ by more than case", got)
+	}
+}
+
+// A cross-filesystem recycle that staged its copy and then found its
+// target taken removes that copy before it moves on to a fresh name: once
+// the target changes, nothing records the staged file.
+func TestARetargetedRecycleRemovesTheCopyItStagedForTheTakenTarget(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	g, bin := recycleOld(t, e)
+	e.fs.armAlways("exdev-into", "/library/.recycle")
+	tmp := fsjournal.OpTempPath(bin, opOfKind(t, e.st, "retire").ID)
+	// The copy is staged and recorded, then its read-back check fails and
+	// so does its cleanup, as after a crash.
+	e.fs.arm("emfile", tmp)
+	e.fs.arm("remove", tmp)
+	if _, err := g.Finish(ctx); !errors.Is(err, fsjournal.ErrPending) {
+		t.Fatalf("finish = %v, want ErrPending", err)
+	}
+	if _, ok := e.ffs.Tree()[tmp]; !ok {
+		t.Fatalf("no staged copy at %q", tmp)
+	}
+	// Another file takes the target before the retry.
+	e.ffs.WriteFile(bin, []byte("someone else's"))
+	// A replay while the service runs, which sweeps no temp files.
+	_, _ = g.Close(ctx)
+	if report, err := e.j.Settle(ctx, e.lock); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("settle: %v %+v", err, report.Problems)
+	}
+	if _, ok := e.ffs.Tree()[tmp]; ok {
+		t.Fatalf("the staged copy %q was left behind", tmp)
+	}
+	if e.content(bin) != sha("someone else's") {
+		t.Fatal("the file that took the target changed")
+	}
+	recycled := opOfKind(t, e.st, "retire").RecycleTo
+	if recycled == bin || e.content(recycled) != sha("old") {
+		t.Fatalf("old file recycled to %q; want it under a fresh name", recycled)
 	}
 }

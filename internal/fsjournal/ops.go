@@ -669,17 +669,22 @@ const maxRecycleTargets = 100
 // retargetRecycle durably points the committed recycle op o at a free name
 // next to its taken target.
 func (j *Journal) retargetRecycle(ctx context.Context, o *op) error {
-	target, err := j.freeRecycleName(o.recycle, func(name string) bool {
-		if name == o.recycle {
-			return true
-		}
-		n, err := j.st.ReadQueries().CountOpenRecycleTargets(ctx, name)
-		return err != nil || n != 0
-	})
-	if err != nil {
+	// A copy staged for the old target is the op's to remove; once the
+	// target changes nothing records it.
+	if err := j.removeRecycleTemp(o); err != nil {
 		return err
 	}
+	var target string
 	if err := j.withTx(ctx, func(q *sqlc.Queries) error {
+		// Chosen in the writer transaction that records it, so no other
+		// group can reserve the same name in between.
+		reserved, err := openRecycleTargets(ctx, q)
+		if err != nil {
+			return err
+		}
+		if target, err = j.freeRecycleName(o.recycle, func(name string) bool { return reserved[recycleKey(name)] }); err != nil {
+			return err
+		}
 		n, err := q.SetFileOpRecycleTarget(ctx, sqlc.SetFileOpRecycleTargetParams{RecycleTo: target, ID: o.id})
 		if err == nil && n != 1 {
 			err = fmt.Errorf("recycle to %q: %s op %d is not committed", target, o.kind, o.seq)
