@@ -317,6 +317,33 @@ func TestARemovalOfAChangedFileKeepsItHeldWithoutNoReplaceRenameOrLinks(t *testi
 	}
 }
 
+// The hold a refused removal reports survives a power loss: the move of the
+// changed file into it is flushed before the op is closed as aborted.
+func TestARemovalOfAChangedFileStaysInTheHoldItReportsAfterACrash(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.NoRenameNoReplace = true
+	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes"))
+
+	g := beginRemoval(t, e, noLinks{FS: e.ffs}, "/library/Movie/notes.txt")
+	e.ffs.WriteFile("/library/Movie/notes.txt", []byte("notes and more"))
+	report, err := g.Finish(ctx)
+	if err != nil || len(report.Problems) != 1 || report.Problems[0].Retry {
+		t.Fatalf("finish = %+v, %v; want the changed file refused", report.Problems, err)
+	}
+	e.ffs.Crash()
+	held := filesHolding(t, e, "/library", "notes and more")
+	if len(held) != 1 || held[0] == "/library/Movie/notes.txt" {
+		t.Fatalf("changed file at %q after a crash; want it kept once, in its hold", held)
+	}
+	if msg := report.Problems[0].Reason; !strings.Contains(msg, held[0]) {
+		t.Fatalf("refusal %q does not name the hold %q the file is in after a crash", msg, held[0])
+	}
+	if n := len(openOps(t, e)); n != 0 {
+		t.Fatalf("%d ops still open", n)
+	}
+}
+
 // A file another program creates at the path of a held file, after the
 // journal found that path free, survives the refused restore: the journal
 // never puts a held file back with a rename that replaces.
