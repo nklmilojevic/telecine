@@ -696,7 +696,11 @@ func (j *Journal) retargetRecycle(ctx context.Context, o *op) error {
 		if err != nil {
 			return err
 		}
-		if target, err = j.freeRecycleName(o.recycle, func(name string) bool { return reserved[recycleKey(name)] }); err != nil {
+		// The fresh name stamps the mirrored one, which shares the taken
+		// target's folder and the source's name, not the taken target,
+		// which may carry a stamp already.
+		base := filepath.Join(filepath.Dir(o.recycle), filepath.Base(o.src))
+		if target, err = j.freeRecycleName(base, func(name string) bool { return reserved[recycleKey(name)] }); err != nil {
 			return err
 		}
 		n, err := q.SetFileOpRecycleTarget(ctx, sqlc.SetFileOpRecycleTargetParams{RecycleTo: target, ID: o.id})
