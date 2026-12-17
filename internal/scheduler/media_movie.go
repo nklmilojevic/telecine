@@ -134,11 +134,23 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 }
 
 // placementSpace refuses a placement that would leave the destination's
-// filesystem with less than the configured reserve: the bytes a copy
-// places there count against it, a link on the same filesystem places
-// none. The job stays blocked until there is room.
-func (a *movieAdapter) placementSpace(_ context.Context, p importer.Placement) error {
-	mm := a.settings.mediaManagement
+// filesystem with less than the configured reserve. The job stays blocked
+// until there is room.
+func (a *movieAdapter) placementSpace(ctx context.Context, p importer.Placement) error {
+	return a.s.moviePlacementSpace(a.settings.mediaManagement)(ctx, p)
+}
+
+// moviePlacementSpace is the movie importer's CheckPlacement under mm: it
+// refuses a placement that would leave the destination's filesystem with
+// less than the import reserve. The bytes a copy places there count
+// against it, a link on the same filesystem places none.
+func (s *Service) moviePlacementSpace(mm decision.MediaManagementConfig) func(context.Context, importer.Placement) error {
+	return func(_ context.Context, p importer.Placement) error {
+		return s.checkMoviePlacementSpace(mm, p)
+	}
+}
+
+func (s *Service) checkMoviePlacementSpace(mm decision.MediaManagementConfig, p importer.Placement) error {
 	if mm.SkipFreeSpaceCheckWhenImporting {
 		return nil
 	}
@@ -150,14 +162,14 @@ func (a *movieAdapter) placementSpace(_ context.Context, p importer.Placement) e
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
 	}
-	avail, err := a.s.measureAvailableSpaceForPath(probe)
+	avail, err := s.measureAvailableSpaceForPath(probe)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
 	}
 	var placed int64
 	if p.Mode == importer.TransferModeCopy {
 		placed = max(p.Size, 0)
-	} else if same, serr := a.s.isSameFilesystem(p.Source, probe); serr != nil || !same {
+	} else if same, serr := s.isSameFilesystem(p.Source, probe); serr != nil || !same {
 		// A link or move across filesystems is a copy.
 		placed = max(p.Size, 0)
 	}

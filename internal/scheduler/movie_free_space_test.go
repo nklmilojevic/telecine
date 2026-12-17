@@ -80,6 +80,35 @@ func TestAMovieImportWaitsForRoomOnTheDisk(t *testing.T) {
 	}
 }
 
+// A scan of a path the user names copies under the same reserve as a
+// monitored download: without room for the copy beside the configured
+// reserve it places nothing and leaves the source, and with room it
+// imports.
+func TestAMovieScanOfAPathWaitsForRoomForItsCopy(t *testing.T) {
+	const reserve = int64(200 << 20)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	content := "video of " + title
+	free := reserve + int64(len(content))/2
+	w, svc := movieSpaceWorld(t, func(string) int64 { return free }, map[string]any{
+		"mediamanagement": map[string]any{"minimumFreeSpaceWhenImporting": reserve >> 20},
+	})
+	w.video(title)
+	video := filepath.Join(w.dl, title, title+".mkv")
+	if n, err := svc.DownloadedMoviesScan(w.ctx, filepath.Join(w.dl, title), 0, "copy"); n != 0 || !errors.Is(err, scheduler.ErrInsufficientDiskSpace) {
+		t.Fatalf("scan with room for the reserve but not the copy = %d, %v; want it refused for disk space", n, err)
+	}
+	if rows := w.rows(`SELECT id FROM movie_files`); len(rows) != 0 {
+		t.Fatalf("movie files = %v, want none", rows)
+	}
+	if got, err := os.ReadFile(video); err != nil || string(got) != content {
+		t.Fatalf("source video = %q, %v; want it untouched", got, err)
+	}
+	free = reserve + 2*int64(len(content))
+	if n, err := svc.DownloadedMoviesScan(w.ctx, filepath.Join(w.dl, title), 0, "copy"); n != 1 || err != nil {
+		t.Fatalf("scan with room = %d, %v; want it imported", n, err)
+	}
+}
+
 // movieSpaceWorld is a golden movie world whose service measures free(path)
 // and sees every download on another filesystem, after settings are
 // stored with values.
