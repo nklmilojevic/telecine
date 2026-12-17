@@ -45,6 +45,8 @@ type mockDownloadClient struct {
 	// markMovesOut makes MarkItemAsImported take the item out of the
 	// listing, as a qBittorrent post-import category does.
 	markMovesOut bool
+	// removeErr fails the next RemoveItem, once.
+	removeErr error
 }
 
 func (m *mockDownloadClient) Config() domain.DownloadClientConfig { return m.cfg }
@@ -83,6 +85,10 @@ func (m *mockDownloadClient) GetItems(context.Context) ([]download.DownloadItem,
 func (m *mockDownloadClient) RemoveItem(_ context.Context, downloadID string, _ bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.removeErr; err != nil {
+		m.removeErr = nil
+		return err
+	}
 	m.removed = append(m.removed, downloadID)
 	filtered := m.items[:0]
 	for _, it := range m.items {

@@ -374,10 +374,10 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 }
 
 // finishImported does what is left of an imported download. An import
-// whose cleanup did not finish (its job says so, or the media's file
-// journal has open operations) has it retried, as the next import of the
+// whose cleanup did not finish (its job says so, or the file journal has
+// open operations of this job) has it retried, as the next import of the
 // movie or series would: the download counts as blocked until it finishes,
-// and as imported when it does. Then, with completed-download removal on,
+// and as imported, and the client told, when it does. Then, with completed-download removal on,
 // the download is removed from its client once the import is proven for
 // the item the client lists now: the job is authorised, the client removes
 // the item, and the job is removed. The media's lock is held throughout, so
@@ -399,11 +399,14 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		return nil
 	}
 	flagged := hasMessage(job, importCleanupUnfinished)
-	open, err := fsjournal.HasOpenOps(ctx, s.store.ReadQueries(), media)
+	// Only this job's operations: another download of the media with
+	// cleanup to finish is that download's, and settling the media below
+	// still finishes it before anything is removed.
+	open, err := s.store.ReadQueries().CountOpenFileOpsForJob(ctx, sql.NullInt64{Int64: job.ID, Valid: true})
 	if err != nil {
 		return err
 	}
-	cleanup := flagged || open
+	cleanup := flagged || open > 0
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
 	if !cleanup && !remove {
 		return s.noRemoval(ctx, p.cfg, job, now)
@@ -427,9 +430,11 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 			_, err := s.setJobMessage(ctx, job, importCleanupUnfinished, []string{unfinished.Error()}, now)
 			return err
 		}
-		if flagged {
+		if !fresh {
 			p.res.Imported++
 			mark = true
+		}
+		if flagged {
 			if job, err = s.setJobMessage(ctx, job, importCleanupUnfinished, nil, now); err != nil {
 				return err
 			}
@@ -462,6 +467,10 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		if errors.Is(err, download.ErrReadOnly) {
 			return nil
 		}
+		// The job stays authorised and the next poll removes the item:
+		// telling the client the import finished could take the item out
+		// of the listing that retry needs.
+		mark = false
 		return err
 	}
 	removed = true
