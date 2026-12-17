@@ -247,7 +247,10 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		}
 		var err error
 		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, now)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.refuseFailedDownload(job)
 	})
 	if err != nil {
 		return domain.TrackedDownload{}, err
@@ -429,6 +432,9 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 		job, err = grabJob(ctx, q, g.cfg.ID, downloadID, domain.MediaTypeSeries,
 			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, now)
 		if err != nil {
+			return err
+		}
+		if err := s.refuseFailedDownload(job); err != nil {
 			return err
 		}
 		if len(episodes) > 0 {

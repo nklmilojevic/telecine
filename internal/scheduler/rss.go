@@ -112,7 +112,7 @@ func (s *Service) RssSync(ctx context.Context) (RssSyncResult, error) {
 				if _, grabErr := s.GrabRelease(ctx, *d.Candidate.Movie, d.Candidate.Release); grabErr == nil {
 					res.Grabbed++
 					break
-				} else {
+				} else if !errors.Is(grabErr, errGrabOfFailedDownload) {
 					res.GrabErrors = append(res.GrabErrors, grabErr.Error())
 				}
 			}

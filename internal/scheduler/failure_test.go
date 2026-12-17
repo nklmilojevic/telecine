@@ -121,3 +121,40 @@ func TestAFailureIsBlocklistedUnderTheGrabsProtocol(t *testing.T) {
 		})
 	}
 }
+
+// Between the live refresh that first sees a grabbed item failed and the
+// full poll that blocklists it, a search that finds the same release again
+// does not count the client's existing, failed item as its grab: it grabs
+// the next release instead.
+func TestASearchDoesNotGrabAgainAReleaseTheClientHasFailed(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			failed, alternative := m.title("1080p.BluRay.x264", 1), m.title("1080p.WEB-DL.x264", 1)
+			if err := m.grab(w, failed); err != nil {
+				t.Fatal(err)
+			}
+			w.list(w.item(failed, download.ItemStatusFailed, w.at(0)))
+			w.svc.RefreshActiveDownloadsIfStale(w.ctx, 0)
+			w.indexer.offer(goldenFeedItem(w, failed), goldenFeedItem(w, alternative))
+			var grabbed int
+			var err error
+			if m.name == "movie" {
+				grabbed, err = w.svc.SearchMovies(w.ctx, []int64{w.movie.ID}, true)
+			} else {
+				eps := w.rows(`SELECT id FROM episodes WHERE season_number = 1 AND episode_number = 1`)
+				if len(eps) != 1 {
+					t.Fatalf("episodes %v, want S01E01", eps)
+				}
+				grabbed, err = w.svc.SearchEpisodes(w.ctx, []int64{eps[0]["id"].(int64)}, true)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := w.rows(`SELECT release_title FROM download_jobs ORDER BY id`)
+			if grabbed != 1 || len(got) != 2 || fmt.Sprint(got[1]["release_title"]) != alternative {
+				t.Fatalf("grabbed %d, jobs %v; want the alternative grabbed", grabbed, got)
+			}
+		})
+	}
+}

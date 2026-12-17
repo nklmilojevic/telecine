@@ -549,6 +549,20 @@ func sameGrabTarget(job sqlc.DownloadJob, mediaType domain.MediaType, target job
 	return (d.SeasonNumber == nil) == (target.SeasonNumber == nil) && (d.SeasonNumber == nil || *d.SeasonNumber == *target.SeasonNumber)
 }
 
+// errGrabOfFailedDownload is a grab the client named like a live job whose
+// item it lists failed: it added nothing, and the full poll fails that job.
+var errGrabOfFailedDownload = errors.New("the download client has already failed this release")
+
+// refuseFailedDownload refuses a grab that grabJob found to be a live job
+// the client lists failed, so a search tries its next release rather than
+// counting the failed item as its grab.
+func (s *Service) refuseFailedDownload(job sqlc.DownloadJob) error {
+	if p, seen := s.progress.get(job.ID); job.ID > 0 && seen && p.failed {
+		return fmt.Errorf("%w: %s is download job %d", errGrabOfFailedDownload, job.DownloadID, job.ID)
+	}
+	return nil
+}
+
 // errGrabConflict is a grab the client named like a live job of another
 // target: the client added nothing new for this grab.
 var errGrabConflict = errors.New("the download client named this grab like a download of another movie or series")
