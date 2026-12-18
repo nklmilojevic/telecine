@@ -1241,20 +1241,18 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 
 	isMovie := target.MediaType == domain.MediaTypeMovie && target.MovieID > 0
 	// The size seen before the provider download; -1 when the file is absent
-	// because a movie move has staged it away. The authoritative check runs
-	// under the movie lock, after any move finishes.
+	// because a move or rename has staged it away. The authoritative check
+	// runs under the media's lock, after any move finishes.
 	videoSize := int64(-1)
-	if isMovie {
-		info, err := os.Stat(target.VideoPath)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-		case err != nil:
-			return DiskSubtitle{}, fmt.Errorf("stat movie video: %w", err)
-		case !info.Mode().IsRegular():
-			return DiskSubtitle{}, ErrNoMediaFile
-		default:
-			videoSize = info.Size()
-		}
+	info, err := os.Stat(target.VideoPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return DiskSubtitle{}, fmt.Errorf("stat video: %w", err)
+	case !info.Mode().IsRegular():
+		return DiskSubtitle{}, ErrNoMediaFile
+	default:
+		videoSize = info.Size()
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1377,7 +1375,13 @@ func (s *Service) downloadForTarget(ctx context.Context, target SearchTarget, pr
 			if !info.Mode().IsRegular() {
 				return ErrNoMediaFile
 			}
-			if latestTarget.SeriesID != target.SeriesID || latestTarget.FileSize != target.FileSize || (target.EpisodeFileID > 0 && latestTarget.EpisodeFileID != target.EpisodeFileID) {
+			// The video on disk too: one replaced in place, with no rescan
+			// to tell the catalog, is another release.
+			wantSize := videoSize
+			if wantSize < 0 {
+				wantSize = target.FileSize
+			}
+			if info.Size() != wantSize || latestTarget.SeriesID != target.SeriesID || latestTarget.FileSize != target.FileSize || (target.EpisodeFileID > 0 && latestTarget.EpisodeFileID != target.EpisodeFileID) {
 				return fmt.Errorf("%w: episode file changed during download", ErrStaleMediaFile)
 			}
 			target = latestTarget

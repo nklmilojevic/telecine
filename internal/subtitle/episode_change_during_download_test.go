@@ -180,6 +180,28 @@ func TestAnEpisodeSubtitleIsRefusedForASameSizeReplacement(t *testing.T) {
 	}
 }
 
+// A video replaced in place while the subtitle downloads, with no rescan
+// to tell the catalog, is another release: the subtitle, for the old one,
+// is refused, and the sidecar already at the path is left as it is.
+func TestAnEpisodeSubtitleIsRefusedForAVideoReplacedInPlace(t *testing.T) {
+	f := newPausedEpisodeDownload(t)
+	existing := filepath.Join(filepath.Dir(f.video), "Severance.S01E01.en.srt")
+	if err := os.WriteFile(existing, []byte("the current release's"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.download(t, func() {
+		if err := os.WriteFile(f.video, []byte("another release"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !errors.Is(err, ErrStaleMediaFile) {
+		t.Fatalf("DownloadForEpisode = %v, want ErrStaleMediaFile", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "the current release's" {
+		t.Fatalf("the sidecar = %q, %v; want it untouched", got, err)
+	}
+}
+
 // A rename that moved the video but never committed, cut short while the
 // subtitle downloads, is rolled back before the episode is read again: the
 // subtitle goes beside the video where the rollback put it back.
