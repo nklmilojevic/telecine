@@ -79,3 +79,26 @@ test('waitForLibraryWritesToSettle reports a rejected command listing', { timeou
 	const why = await waitForLibraryWritesToSettle(async () => ({ telecineUrl: url, apiKey: 'x' }), 600);
 	assert.match(why, /\/api\/v3\/command: HTTP 401/);
 });
+
+test('waitForLibraryWritesToSettle sends the key rotated between polls', { timeout: 10000 }, async (t) => {
+	const keys = ['a', 'b'].map((c) => c.repeat(32));
+	let states = 0;
+	const seen = new Set();
+	const url = await commandServer(t, (req, res) => {
+		const current = keys[Math.min(states, 2) - 1];
+		if (req.headers['x-api-key'] !== current) {
+			res.writeHead(401).end();
+			return;
+		}
+		seen.add(current);
+		const busy = current === keys[0];
+		res.writeHead(200, { 'Content-Type': 'application/json' });
+		res.end(JSON.stringify(busy ? [{ name: 'RescanMovie', status: 'started' }] : []));
+	});
+	const getState = async () => {
+		states += 1;
+		return { telecineUrl: url, apiKey: keys[Math.min(states, 2) - 1] };
+	};
+	assert.equal(await waitForLibraryWritesToSettle(getState, 5000), null);
+	assert.deepEqual([...seen], keys);
+});
