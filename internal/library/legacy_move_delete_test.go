@@ -422,3 +422,67 @@ func TestDeletingAnotherMovieAtAFolderRecoveryKeptRefusesIt(t *testing.T) {
 		t.Fatalf("%s = %q, %v; want it left as it was", unrelated, b, err)
 	}
 }
+
+// A committed cross-device move whose destination verified, while its
+// staging name held an unrelated folder: recovery kept only that staging
+// folder. Once the movie moves elsewhere, another movie at the verified
+// destination is deleted with its files; the kept folder stays.
+func TestDeletingAnotherMovieAtAVerifiedDestinationRuns(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig := filepath.Join(l.movies, "Arrival (2016)")
+	staging := filepath.Join(l.movies, ".telecine-moving-1")
+	dest := filepath.Join(l.other, "Arrival (2016)")
+	l.write(filepath.Join(dest, "Arrival.mkv"), "video")
+	destDev, destIno := l.dirID(dest)
+	l.write(filepath.Join(staging, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(staging)
+	unrelated := filepath.Join(staging, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(dest)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "cross_device", "originalPath": orig, "stagingPath": staging, "destPath": dest,
+		"sourceDev": dev, "sourceIno": ino, "hasSourceIdentity": true, "destDev": destDev, "destIno": destIno, "hasDestIdentity": true})
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted an unrelated staged folder without a problem")
+	}
+	first, err := l.svc.GetMovie(l.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(l.movies, "Arrival")
+	l.write(filepath.Join(moved, "Arrival.mkv"), "video")
+	first.Path, first.RootFolderPath = moved, l.movies
+	if _, err := l.svc.UpdateMovie(l.ctx, *first); err != nil {
+		t.Fatalf("move the movie off its destination: %v", err)
+	}
+	second, err := l.st.WriteQueries().CreateMovie(l.ctx, sqlc.CreateMovieParams{
+		TmdbID: 1, Title: "Another", Year: 2020,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: dest, RootFolderPath: l.other, QualityProfileID: first.QualityProfileID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.svc.DeleteMovie(l.ctx, second.ID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("delete of another movie at the verified destination: %v", err)
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the other movie's folder is still there: %v", err)
+	}
+	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "someone else's" {
+		t.Fatalf("%s = %q, %v; want the kept folder left as it was", unrelated, b, err)
+	}
+	// The kept folder itself still refuses any movie pointed at it.
+	third, err := l.st.WriteQueries().CreateMovie(l.ctx, sqlc.CreateMovieParams{
+		TmdbID: 2, Title: "Third", Year: 2021,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: staging, RootFolderPath: l.movies, QualityProfileID: first.QualityProfileID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.svc.DeleteMovie(l.ctx, third.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("delete of a movie at the kept staging folder: %v; want it refused", err)
+	}
+}

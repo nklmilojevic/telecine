@@ -724,11 +724,12 @@ func (s *Service) DeleteMovie(ctx context.Context, id int64, opts DeleteOptions)
 
 // RefuseUnverifiedMovieFolder refuses to delete or move the files of
 // movie id, whose catalog row names path, while a move the API left before
-// the journal is still recorded, while recovery of such a move kept a
-// folder it could not verify when the catalog named path, or while path or
-// any of targets is, holds or lies inside a path that recovery kept (I6).
-// The refusal by movie clears once the movie's path changes; the one by
-// kept path stays.
+// the journal is still recorded, while recovery of such a move of this
+// movie kept a folder it could not verify when the catalog named path, or
+// while path or any of targets is, holds or lies inside a path that
+// recovery of any movie's move kept (I6). The refusal by movie clears once
+// the movie's path changes; the one by kept path stays. A destination
+// recovery verified is no other movie's concern.
 func RefuseUnverifiedMovieFolder(ctx context.Context, q *sqlc.Queries, id int64, path string, targets ...string) error {
 	if _, err := q.GetSetting(ctx, fmt.Sprintf("pending_movie_move:%d", id)); err == nil {
 		return fmt.Errorf("%w: an interrupted move of movie %d is not yet recovered", ErrInvalidRootFolder, id)
@@ -740,24 +741,32 @@ func RefuseUnverifiedMovieFolder(ctx context.Context, q *sqlc.Queries, id int64,
 	if err != nil {
 		return fmt.Errorf("list paths recovery kept: %w", err)
 	}
-	var checked []string
-	for _, p := range append([]string{path}, targets...) {
+	type checkedPath struct {
+		path   string
+		folder bool // the movie's own folder, not a target
+	}
+	var checked []checkedPath
+	for i, p := range append([]string{path}, targets...) {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		checked = append(checked, filepath.Clean(p))
+		checked = append(checked, checkedPath{filepath.Clean(p), i == 0})
 		if resolved, err := filepath.EvalSymlinks(p); err == nil {
-			checked = append(checked, resolved)
+			checked = append(checked, checkedPath{resolved, i == 0})
 		}
 	}
 	for _, k := range kept {
-		if k.Kind == string(fsjournal.KindRemoveDir) && k.Dst != "" && (k.Dst == filepath.Clean(path) || sameFile(k.Dst, path)) {
+		if k.MediaID == id && k.Kind == string(fsjournal.KindRemoveDir) && k.Dst != "" && (k.Dst == filepath.Clean(path) || sameFile(k.Dst, path)) {
 			return fmt.Errorf("%w: movie %d's folder %q is one recovery of an interrupted move of movie %d kept and could not verify; change movie %d's path once it is resolved", ErrInvalidRootFolder, id, k.Dst, k.MediaID, id)
 		}
 		for _, p := range checked {
-			if overlaps(p, k.Src) {
-				return fmt.Errorf("%w: recovery of an interrupted move of movie %d kept %q, which it could not verify", ErrInvalidRootFolder, k.MediaID, k.Src)
+			if !overlaps(p.path, k.Src) {
+				continue
 			}
+			if p.folder {
+				return fmt.Errorf("%w: movie %d's folder %q overlaps %q, which recovery of an interrupted move of movie %d kept and could not verify; change movie %d's path once it is resolved", ErrInvalidRootFolder, id, path, k.Src, k.MediaID, id)
+			}
+			return fmt.Errorf("%w: recovery of an interrupted move of movie %d kept %q, which it could not verify", ErrInvalidRootFolder, k.MediaID, k.Src)
 		}
 	}
 	return nil
