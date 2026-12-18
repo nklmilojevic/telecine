@@ -146,7 +146,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		movieForBuild := movie
 		movieForBuild.Path = resolvedMovieDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs, conflict, linked, serr := ownedSubtitles(resolvedCurrent)
+		subs, conflict, linked, dependent, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
 			failure = serr
 			break
@@ -174,7 +174,7 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
-		if conflict := renameConflict(resolvedCurrent, resolvedDest, conflict, linked); conflict != nil {
+		if conflict := renameConflict(resolvedCurrent, resolvedDest, conflict, linked, dependent); conflict != nil {
 			failure = conflict
 			break
 		}
@@ -470,7 +470,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		seriesForBuild := series
 		seriesForBuild.Path = resolvedSeriesDir
 		ext := filepath.Ext(resolvedCurrent)
-		subs, conflict, linked, serr := ownedSubtitles(resolvedCurrent)
+		subs, conflict, linked, dependent, serr := ownedSubtitles(resolvedCurrent)
 		if serr != nil {
 			failure = serr
 			break
@@ -498,7 +498,7 @@ func (s *Service) renameSeriesFiles(ctx context.Context, seriesID int64, fileIDs
 		if filepath.Clean(resolvedDest) == filepath.Clean(resolvedCurrent) {
 			continue
 		}
-		if conflict := renameConflict(resolvedCurrent, resolvedDest, conflict, linked); conflict != nil {
+		if conflict := renameConflict(resolvedCurrent, resolvedDest, conflict, linked, dependent); conflict != nil {
 			failure = conflict
 			break
 		}

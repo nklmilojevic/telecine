@@ -500,13 +500,18 @@ func (s *Service) failJob(ctx context.Context, cfg domain.DownloadClientConfig, 
 	}
 	// The failure's history and blocklist and the job's failed state
 	// commit together: a crash between them would record the failure
-	// again on the next poll.
+	// again on the next poll. They are recorded from the job as it is in
+	// that transaction, not as the poll read it: a grab may have adopted
+	// it since, giving it its target and release.
 	var next sqlc.DownloadJob
 	err := s.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
-		if err := a.recordFailure(ctx, q, job, failMsg, &failureHistory{cfg: cfg, downloadID: item.DownloadID}, now); err != nil {
+		cur, err := q.GetDownloadJob(ctx, job.ID)
+		if err != nil {
+			return fmt.Errorf("get download job %d: %w", job.ID, err)
+		}
+		if err := a.recordFailure(ctx, q, cur, failMsg, &failureHistory{cfg: cfg, downloadID: item.DownloadID}, now); err != nil {
 			return err
 		}
-		var err error
 		next, err = jobs.Transition(ctx, q, job.ID, domain.DownloadJobClientFailed, download.Generation(cfg.Kind, item), now)
 		return err
 	})

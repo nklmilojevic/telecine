@@ -1278,6 +1278,7 @@ func applyMovieFiles(
 		byMovie[r.MovieID] = append(byMovie[r.MovieID], r)
 	}
 
+	pending := migrationfiles.NewPendingRemovals(q)
 	for _, mf := range snap.MovieFiles {
 		report.MovieFiles.Total++
 		telecineMovieID, ok := movieIDMap[mf.MovieID]
@@ -1349,7 +1350,7 @@ func applyMovieFiles(
 				report.MovieFiles.Unchanged++
 				continue
 			}
-			if err := migrationfiles.RefusePendingRemoval(ctx, q, fullPath); err != nil {
+			if err := pending.Refuse(ctx, fullPath); err != nil {
 				return err
 			}
 			if !dryRun {
@@ -1376,7 +1377,7 @@ func applyMovieFiles(
 			continue
 		}
 
-		if err := migrationfiles.RefusePendingRemoval(ctx, q, fullPath); err != nil {
+		if err := pending.Refuse(ctx, fullPath); err != nil {
 			return err
 		}
 		if !dryRun {

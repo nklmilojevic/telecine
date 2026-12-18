@@ -1465,6 +1465,7 @@ func applyEpisodeFiles(
 
 	idMap = make(map[int64]int64, len(snap.EpisodeFiles))
 
+	pending := migrationfiles.NewPendingRemovals(q)
 	for _, ef := range snap.EpisodeFiles {
 		report.Counts.EpisodeFiles.Total++
 		telecineSeriesID, ok := seriesIDMap[ef.SeriesID]
@@ -1540,7 +1541,7 @@ func applyEpisodeFiles(
 				report.Counts.EpisodeFiles.Unchanged++
 				continue
 			}
-			if err := migrationfiles.RefusePendingRemoval(ctx, q, fullPath); err != nil {
+			if err := pending.Refuse(ctx, fullPath); err != nil {
 				return nil, nil, err
 			}
 			if !dryRun {
@@ -1567,7 +1568,7 @@ func applyEpisodeFiles(
 			continue
 		}
 
-		if err := migrationfiles.RefusePendingRemoval(ctx, q, fullPath); err != nil {
+		if err := pending.Refuse(ctx, fullPath); err != nil {
 			return nil, nil, err
 		}
 		var assignedID int64

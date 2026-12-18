@@ -23,20 +23,21 @@ type ownedSubtitle struct{ path, tail string }
 // ownedSubtitles lists the regular subtitle files the scanner assigns to
 // the video at video, each with a VobSub .sub's .idx indexes beside it. A
 // video that shares its stem with another video in its folder owns none:
-// they stay with that video; a same-stem link to the video itself is no
-// other video, and a rename would leave it dangling, so it is a conflict.
-// conflict is why renaming the video would leave one of its subtitles
-// behind or split a VobSub from an index, which only a rename that moves
-// the video meets. linked is a subtitle the scanner pairs with the video
-// that is a link the rename cannot carry: it conflicts only with a rename
-// that changes more than the case of the video's name in its folder
-// (renameConflict).
-func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, linked, err error) {
+// they stay with that video. conflict is why renaming the video would
+// leave one of its subtitles behind or split a VobSub from an index, which
+// only a rename that moves the video meets. linked is a subtitle the
+// scanner pairs with the video that is a link the rename cannot carry: it
+// conflicts only with a rename that changes more than the case of the
+// video's name in its folder. dependent is a same-stem link to the video
+// itself, no other video, which a rename would leave dangling: it
+// conflicts with any rename but one the filesystem makes to the same entry,
+// changing only the case of its name (renameConflict).
+func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, linked, dependent, err error) {
 	dir, ext := filepath.Dir(video), filepath.Ext(video)
 	stem := strings.TrimSuffix(filepath.Base(video), ext)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("list the subtitles beside %q: %w", video, err)
+		return nil, nil, nil, nil, fmt.Errorf("list the subtitles beside %q: %w", video, err)
 	}
 	self := selfEntry(dir, entries, video)
 	// Every same-stem video is looked at: a link to the video is a
@@ -48,13 +49,14 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, linked, err e
 		if name != self && subtitle.IsVideoFile(name, ext) && isFile(filepath.Join(dir, name)) &&
 			strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name))) == strings.ToLower(stem) { //nolint:staticcheck // EqualFold also equates s and ſ, which the scanner does not
 			if linksTo(filepath.Join(dir, name), video) {
-				return nil, fmt.Errorf("%q is a link to %q, which renaming the video would break", filepath.Join(dir, name), video), nil, nil
+				dependent = cmp.Or(dependent, fmt.Errorf("%q is a link to %q, which renaming the video would break", filepath.Join(dir, name), video))
+				continue
 			}
 			sibling = true
 		}
 	}
 	if sibling {
-		return nil, nil, nil, nil
+		return nil, nil, nil, dependent, nil
 	}
 	var out []ownedSubtitle
 	var vobsubs []ownedSubtitle
@@ -78,22 +80,55 @@ func ownedSubtitles(video string) (subs []ownedSubtitle, conflict, linked, err e
 		}
 	}
 	idxs, idxConflict := vobSubIndexes(dir, entries, vobsubs)
-	return append(out, idxs...), cmp.Or(conflict, idxConflict), linked, nil
+	return append(out, idxs...), cmp.Or(conflict, idxConflict), linked, dependent, nil
 }
 
 // renameConflict is why the video at from cannot be renamed to to, given
 // what ownedSubtitles found: a linked subtitle stays paired with the video
 // a rename only changes the case of, in its folder, as the scanner
-// compares stems lowercased.
-func renameConflict(from, to string, conflict, linked error) error {
-	if conflict != nil || linked == nil {
+// compares stems lowercased; a link to the video still resolves when the
+// filesystem, ignoring case, makes the rename to the same entry.
+func renameConflict(from, to string, conflict, linked, dependent error) error {
+	if conflict != nil {
 		return conflict
+	}
+	if dependent != nil && !sameEntryInAnotherCase(from, to) {
+		return dependent
+	}
+	if linked == nil {
+		return nil
 	}
 	stem := func(p string) string { return strings.ToLower(strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))) }
 	if filepath.Dir(from) == filepath.Dir(to) && stem(from) == stem(to) {
 		return nil
 	}
 	return linked
+}
+
+// sameEntryInAnotherCase reports whether to names from's directory entry in
+// another case: on a filesystem that ignores case, to reaches from, and no
+// entry of their folder is spelled as to is. A separate hard link of from
+// spelled as to is another entry.
+func sameEntryInAnotherCase(from, to string) bool {
+	dir := filepath.Dir(from)
+	if filepath.Dir(to) != dir || strings.ToLower(filepath.Base(from)) != strings.ToLower(filepath.Base(to)) { //nolint:staticcheck // EqualFold also equates s and ſ, which a filesystem may not
+		return false
+	}
+	a, aerr := os.Lstat(from)
+	b, berr := os.Lstat(to)
+	if aerr != nil || berr != nil || !os.SameFile(a, b) {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Name() == filepath.Base(to) {
+			return e.Name() == filepath.Base(from)
+		}
+	}
+	return true
 }
 
 // linksTo reports whether path is a symbolic link whose resolution goes
@@ -357,6 +392,10 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 		}
 		p := filepath.Join(dir, e.Name())
 		if info, serr := os.Stat(p); serr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		// A link to the video is no other video, as ownedSubtitles has it.
+		if linksTo(p, from) {
 			continue
 		}
 		v := libraryVideo{path: p, stem: strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))}

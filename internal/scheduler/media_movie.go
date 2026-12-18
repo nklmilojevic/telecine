@@ -130,6 +130,10 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 	if errors.As(impErr, &refused) {
 		return job, importOutcome{err: impErr, title: refused.title}, nil
 	}
+	// Short of room, the import waits for it, as a TV import does.
+	if errors.Is(impErr, ErrInsufficientDiskSpace) {
+		return job, importOutcome{err: impErr, title: "Import blocked"}, nil
+	}
 	return job, importOutcome{err: impErr, title: "Import failed"}, nil
 }
 

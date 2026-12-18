@@ -11,7 +11,7 @@ import (
 
 // History keeps the index of its exact download ID, and no longer the
 // expression index of a normalised one, which no query reads: on a fresh
-// database, and on one from before migration 017, which made the index.
+// database, and on one from before migration 017 dropped it.
 func TestHistoryHasNoNormalizedDownloadIDIndex(t *testing.T) {
 	st, _ := openTestStore(t)
 	checkHistoryIndexes(t, st.ReaderDB())

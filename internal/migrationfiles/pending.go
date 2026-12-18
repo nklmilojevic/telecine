@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
@@ -18,19 +19,96 @@ import (
 // leave a row the journal then takes the file from under.
 var ErrRemovalPending = errors.New("a committed removal of the file has not finished")
 
-// RefusePendingRemoval fails, in the migration's transaction and in its
-// dry run, for a file a committed delete still removes or an uncommitted
-// group can still undo. The journal records the file with its parent
-// folders resolved, so the path is checked as the backup names it and
-// with its parent's symlinks resolved; distinct hard links stay distinct
-// entries.
-func RefusePendingRemoval(ctx context.Context, q *sqlc.Queries, path string) error {
-	ops, err := q.ListOpenFileOpsUnordered(ctx)
-	if err != nil {
-		return fmt.Errorf("check unfinished file operations at %q: %w", path, err)
+// PendingRemovals refuses, in the migration's transaction and in its dry
+// run, a file a committed delete still removes or an uncommitted group can
+// still undo. It reads the journal's open ops once, on the first check,
+// and indexes them by spelling and by the folder they are in, so each file
+// probes only the ops in its own folder. The journal records a file with
+// its parent folders resolved, so a path is checked as the backup names
+// it and with its parent's symlinks resolved; distinct hard links stay
+// distinct entries.
+type PendingRemovals struct {
+	q      *sqlc.Queries
+	loaded bool
+
+	removedAt   map[string]bool    // src of a committed removal, as spelled
+	undoneAt    map[string]bool    // dst of an uncommitted op, as spelled
+	movedInto   map[string]bool    // dst folder of an uncommitted move_dir, as spelled
+	removedIn   map[dirID][]string // src of a committed removal, by its folder on disk
+	undoneIn    map[dirID][]string // dst of an uncommitted op, by its folder on disk
+	movedFolder map[dirID]bool     // dst folder of an uncommitted move_dir on disk
+	// unplaced holds the ops whose folder was not on disk when they were
+	// read; an op applying meanwhile can create it, so they are probed for
+	// every file.
+	unplaced []sqlc.FileOp
+}
+
+// NewPendingRemovals returns a check that reads the open ops through q.
+func NewPendingRemovals(q *sqlc.Queries) *PendingRemovals {
+	return &PendingRemovals{q: q}
+}
+
+// dirID is a folder's identity on disk.
+type dirID struct{ dev, ino uint64 }
+
+func idOf(path string) (dirID, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		return dirID{}, false
 	}
-	if len(ops) == 0 {
-		return nil
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return dirID{}, false
+	}
+	return dirID{dev: uint64(st.Dev), ino: st.Ino}, true //nolint:unconvert // Dev is int32 on darwin
+}
+
+func (p *PendingRemovals) load(ctx context.Context) error {
+	ops, err := p.q.ListOpenFileOpsUnordered(ctx)
+	if err != nil {
+		return err
+	}
+	p.loaded = true
+	p.removedAt, p.undoneAt, p.movedInto = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	p.removedIn, p.undoneIn, p.movedFolder = map[dirID][]string{}, map[dirID][]string{}, map[dirID]bool{}
+	for _, op := range ops {
+		switch {
+		case removes(op):
+			p.removedAt[op.Src] = true
+			id, ok := idOf(filepath.Dir(op.Src))
+			if !ok {
+				p.unplaced = append(p.unplaced, op)
+				continue
+			}
+			p.removedIn[id] = append(p.removedIn[id], op.Src)
+		case undoable(op):
+			p.undoneAt[op.Dst] = true
+			id, ok := idOf(filepath.Dir(op.Dst))
+			if !ok {
+				p.unplaced = append(p.unplaced, op)
+				continue
+			}
+			p.undoneIn[id] = append(p.undoneIn[id], op.Dst)
+			if op.Kind == "move_dir" {
+				p.movedInto[filepath.Clean(op.Dst)] = true
+				folder, ok := idOf(op.Dst)
+				if !ok {
+					p.unplaced = append(p.unplaced, op)
+					continue
+				}
+				p.movedFolder[folder] = true
+			}
+		}
+	}
+	return nil
+}
+
+// Refuse fails for a file at path that a pending op removes or can undo.
+func (p *PendingRemovals) Refuse(ctx context.Context, path string) error {
+	if !p.loaded {
+		if err := p.load(ctx); err != nil {
+			return fmt.Errorf("check unfinished file operations at %q: %w", path, err)
+		}
 	}
 	names := []string{path}
 	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
@@ -38,15 +116,70 @@ func RefusePendingRemoval(ctx context.Context, q *sqlc.Queries, path string) err
 			names = append(names, resolved)
 		}
 	}
-	for _, op := range ops {
-		if removes(op) && sameEntry(names, op.Src) {
-			return fmt.Errorf("%w: %q; migrate again once Telecine has finished it", ErrRemovalPending, path)
-		}
-		if undoable(op) && (sameEntry(names, op.Dst) || op.Kind == "move_dir" && below(names, op.Dst)) {
-			return fmt.Errorf("%w: %q is the destination of an unfinished file operation; migrate again once Telecine has finished it", ErrRemovalPending, path)
-		}
+	removed, undone := p.removedHere(names), p.undoneHere(names)
+	for _, op := range p.unplaced {
+		removed = removed || removes(op) && sameEntry(names, op.Src)
+		undone = undone || undoable(op) && (sameEntry(names, op.Dst) || op.Kind == "move_dir" && below(names, op.Dst))
+	}
+	if removed {
+		return fmt.Errorf("%w: %q; migrate again once Telecine has finished it", ErrRemovalPending, path)
+	}
+	if undone {
+		return fmt.Errorf("%w: %q is the destination of an unfinished file operation; migrate again once Telecine has finished it", ErrRemovalPending, path)
 	}
 	return nil
+}
+
+func (p *PendingRemovals) removedHere(names []string) bool {
+	for _, n := range names {
+		if p.removedAt[n] {
+			return true
+		}
+	}
+	if len(p.removedIn) == 0 {
+		return false
+	}
+	for _, n := range names {
+		if id, ok := idOf(filepath.Dir(n)); ok && slices.ContainsFunc(p.removedIn[id], func(src string) bool { return sameEntry(names, src) }) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PendingRemovals) undoneHere(names []string) bool {
+	for _, n := range names {
+		if p.undoneAt[n] {
+			return true
+		}
+		for d := filepath.Dir(n); ; d = filepath.Dir(d) {
+			if p.movedInto[d] {
+				return true
+			}
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
+	}
+	for _, n := range names {
+		if id, ok := idOf(filepath.Dir(n)); ok && slices.ContainsFunc(p.undoneIn[id], func(dst string) bool { return sameEntry(names, dst) }) {
+			return true
+		}
+	}
+	if len(p.movedFolder) == 0 {
+		return false
+	}
+	for _, n := range names {
+		for d := filepath.Dir(n); ; d = filepath.Dir(d) {
+			if id, ok := idOf(d); ok && p.movedFolder[id] {
+				return true
+			}
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
+	}
+	return false
 }
 
 // removes reports a committed removal or retirement of the file at src
