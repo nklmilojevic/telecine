@@ -27,7 +27,7 @@ import (
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	err := s.removeOutsideLibrary(ctx, client, item.DownloadID)
 	if errors.Is(err, download.ErrWatchFolderInLibrary) {
-		if _, merr := s.setJobMessage(ctx, job, keptInClientTitle, []string{err.Error()}, now); merr != nil {
+		if _, merr := s.setJobMessage(ctx, job, keptInLibraryTitle, []string{err.Error()}, now); merr != nil {
 			return merr
 		}
 		return err
@@ -122,13 +122,25 @@ func (s *Service) keepIfInLibrary(ctx context.Context, job sqlc.DownloadJob, cfg
 		if !errors.Is(err, download.ErrWatchFolderInLibrary) {
 			return err
 		}
-		if _, merr := s.setJobMessage(ctx, job, keptInClientTitle, []string{err.Error()}, now); merr != nil {
+		if _, merr := s.setJobMessage(ctx, job, keptInLibraryTitle, []string{err.Error()}, now); merr != nil {
 			return merr
 		}
 		return err
 	}
+	if hasMessage(job, keptInLibraryTitle) {
+		// The library no longer holds the item back.
+		if _, err := s.setJobMessage(ctx, job, keptInLibraryTitle, nil, now); err != nil {
+			return err
+		}
+	}
 	return nil
 }
+
+// keptInLibraryTitle titles the message of a job whose removal was refused
+// because its client would delete it where library files could be. Only a
+// later check of that removal that passes drops it: the poll's own reasons
+// for keeping a download, under keptInClientTitle, leave it as it is.
+const keptInLibraryTitle = "Download kept in library"
 
 // removeFailedDownload removes a failed download nothing was imported
 // from. One an import read, in any generation, is kept: its files may be

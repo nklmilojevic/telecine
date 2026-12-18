@@ -311,7 +311,7 @@ func TestARootRegisteredDuringTheRemovalStillRefusesIt(t *testing.T) {
 					if err := st.ReaderDB().QueryRowContext(ctx, `SELECT state, removal, status_messages FROM download_jobs`).Scan(&state, &removal, &messages); err != nil {
 						return nil, err
 					}
-					if state != "downloading" || removal != "" || !strings.Contains(messages, "Download kept in client") || !strings.Contains(messages, "library") {
+					if state != "downloading" || removal != "" || !strings.Contains(messages, "Download kept in library") || !strings.Contains(messages, "library") {
 						problems = append(problems, Problem{"blackhole", fmt.Sprintf("job %s, removal %q, messages %s; want it downloading, no removal authorised, and the refusal shown", state, removal, messages)})
 					}
 					var blocked int
