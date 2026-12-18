@@ -403,6 +403,18 @@ func isBlackholeIgnoredEntry(name string) bool {
 	return false
 }
 
+// hasPartialSuffix reports whether name is one a downloader gives a file
+// it is still writing.
+func hasPartialSuffix(name string) bool {
+	lower := strings.ToLower(name)
+	for _, suffix := range blackholePartialSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func dirHasPartialMarker(dir string) bool {
 	found := false
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {

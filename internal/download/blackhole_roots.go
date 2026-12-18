@@ -81,6 +81,17 @@ func (in *inspection) check(watch, id string, roots []string) (removedItem, erro
 	if err != nil {
 		return removedItem{}, uninspected{fmt.Sprintf("the mounts of blackhole watch folder %q", watch), err}
 	}
+	if it.target != "" {
+		// A mount at or inside the item, of whatever filesystem, shows
+		// files that are not the item's: the removal never deletes through
+		// one. Its own walk refuses one mounted since, too.
+		mounts, _ := in.mountsOnce()
+		for _, m := range mounts {
+			if within(m.point, it.target) {
+				return removedItem{}, fmt.Errorf("%w: blackhole item %q is or holds the mount %q; it is not removed", ErrWatchFolderInLibrary, it.target, m.point)
+			}
+		}
+	}
 	seen := map[string]bool{}
 	for _, root := range roots {
 		root = strings.TrimSpace(root)
@@ -163,6 +174,31 @@ type removedItem struct {
 	// inspected with: what the removal pins and deletes.
 	watch, watchID string
 	path           []pinnedEntry
+	// root is the target as inspected, and listing every folder of its
+	// tree, by identity, with each entry it held then: the removal deletes
+	// these entries and nothing else.
+	root    fingerprint
+	listing map[string]map[string]fingerprint
+	// partial is set when the item, or an entry in it, is named as one a
+	// downloader is still writing (blackholePartialSuffixes).
+	partial bool
+}
+
+// fingerprint is an entry as inspected: its identity on disk, whether it
+// is a folder and, for anything else, its size and modification time, so a
+// file written to again since is not taken for the one inspected.
+type fingerprint struct {
+	id    string
+	dir   bool
+	size  int64
+	mtime int64
+}
+
+func fingerprintOf(info os.FileInfo) fingerprint {
+	if info.IsDir() {
+		return fingerprint{id: identity(info), dir: true}
+	}
+	return fingerprint{id: identity(info), size: info.Size(), mtime: info.ModTime().UnixNano()}
 }
 
 // pinnedEntry is one entry on the way to a removed item, and its identity
@@ -201,6 +237,8 @@ func (in *inspection) item(resolved, id string) (removedItem, error) {
 		return removedItem{}, err
 	}
 	it.path = []pinnedEntry{{name: filepath.Base(target), id: identity(info)}}
+	it.root = fingerprintOf(info)
+	it.listing = map[string]map[string]fingerprint{}
 	for p := filepath.Dir(target); within(p, resolved) && p != resolved; p = filepath.Dir(p) {
 		info, err := os.Stat(p)
 		if err != nil {
@@ -211,19 +249,29 @@ func (in *inspection) item(resolved, id string) (removedItem, error) {
 		}
 		it.path = append([]pinnedEntry{{name: filepath.Base(p), id: identity(info)}}, it.path...)
 	}
-	err = filepath.WalkDir(target, func(_ string, d fs.DirEntry, err error) error {
+	it.partial = isBlackholeIgnoredEntry(filepath.Base(target))
+	dirIDs := map[string]string{}
+	err = filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
-		}
-		if !d.IsDir() {
-			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		if id := identity(info); id != "" {
-			it.tree[id] = true
+		fp := fingerprintOf(info)
+		if p != target {
+			if hasPartialSuffix(d.Name()) {
+				it.partial = true
+			}
+			it.listing[dirIDs[filepath.Dir(p)]][d.Name()] = fp
+		}
+		if d.IsDir() {
+			dirIDs[p] = fp.id
+			it.listing[fp.id] = map[string]fingerprint{}
+			if fp.id != "" {
+				it.tree[fp.id] = true
+			}
 		}
 		return nil
 	})

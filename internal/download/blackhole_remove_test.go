@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
@@ -186,4 +187,259 @@ func TestABlackholeRemovalDeletesOnlyTheTreeItChecked(t *testing.T) {
 		}
 		w.wantKept(t, w.library)
 	})
+}
+
+// resetRemovalSeams restores every seam a removal test changes.
+func resetRemovalSeams(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		afterRemovalChecked = func() {}
+		betweenRemovalPasses = func() {}
+		beforeStaging = func(string) {}
+		mountBoundary = systemMountBoundary
+		readMountInfo = systemMountInfo
+	})
+}
+
+func (w pinnedWorld) item(parts ...string) string {
+	return filepath.Join(append([]string{w.downloads, pinnedItem}, parts...)...)
+}
+
+func (w pinnedWorld) remove() error {
+	return RemoveItemOutsideRoots(context.Background(), w.client, pinnedItem, []string{w.library})
+}
+
+func wantContent(t *testing.T, path, want string) {
+	t.Helper()
+	if b, err := os.ReadFile(path); err != nil || string(b) != want {
+		t.Errorf("%s: %q, %v; want %q kept", path, b, err, want)
+	}
+}
+
+// noGrave fails the test when a removal left its private folder behind.
+func (w pinnedWorld) noGrave(t *testing.T) {
+	t.Helper()
+	entries, err := os.ReadDir(w.downloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".telecine-removing-") {
+			t.Errorf("private folder %s left behind", e.Name())
+		}
+	}
+}
+
+// A file a downloader adds to the item after the check, a partial one
+// above all, refuses the removal before anything is deleted.
+func TestAFileAddedToAnItemAfterItsCheckRefusesTheRemoval(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	afterRemovalChecked = func() { writeTestFile(t, w.item("movie.mkv.part"), "partial") }
+	if err := w.remove(); !errors.Is(err, ErrItemNotReady) {
+		t.Fatalf("removal: %v, want it refused", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+	wantContent(t, w.item("movie.mkv.part"), "partial")
+	w.noGrave(t)
+}
+
+// A file added once the check passed, while the item is deleted, is never
+// deleted: the removal stops part-way, keeping it and its folder.
+func TestAFileAddedWhileTheItemIsDeletedIsKept(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	betweenRemovalPasses = func() { writeTestFile(t, w.item("sample.nfo"), "new") }
+	err := w.remove()
+	if err == nil || RemovalRefused(err) {
+		t.Fatalf("removal: %v, want it cut short", err)
+	}
+	wantContent(t, w.item("sample.nfo"), "new")
+	w.noGrave(t)
+}
+
+// A file written to again after the check, in place, is not the file
+// inspected: the removal is refused and the file kept.
+func TestAFileWrittenToAgainAfterTheCheckIsKept(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	afterRemovalChecked = func() {
+		f, err := os.OpenFile(w.item("movie.mkv"), os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString("more")
+		_ = f.Close()
+	}
+	if err := w.remove(); !errors.Is(err, ErrItemNotReady) {
+		t.Fatalf("removal: %v, want it refused", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "xmore")
+}
+
+// An entry replaced at its name between its check and its delete is the
+// replacement, which is put back where it was, never deleted; the same for
+// the item itself when it is a single file, and for an empty folder
+// replaced just before its own removal.
+func TestAnEntryReplacedJustBeforeItsDeleteIsPutBack(t *testing.T) {
+	replace := func(t *testing.T, path, content string) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, path, content)
+	}
+	t.Run("file in the item", func(t *testing.T) {
+		w := newPinnedWorld(t)
+		resetRemovalSeams(t)
+		beforeStaging = func(name string) {
+			if name == "movie.mkv" {
+				replace(t, w.item("movie.mkv"), "replacement")
+			}
+		}
+		if err := w.remove(); !errors.Is(err, ErrItemNotReady) {
+			t.Fatalf("removal: %v, want it refused", err)
+		}
+		wantContent(t, w.item("movie.mkv"), "replacement")
+		w.noGrave(t)
+	})
+	t.Run("single-file item", func(t *testing.T) {
+		w := newPinnedWorld(t)
+		resetRemovalSeams(t)
+		file := filepath.Join(w.downloads, "Dune.2021.1080p.mkv")
+		writeTestFile(t, file, "dune")
+		beforeStaging = func(string) { replace(t, file, "replacement") }
+		if err := RemoveItemOutsideRoots(context.Background(), w.client, "Dune.2021.1080p.mkv", []string{w.library}); !errors.Is(err, ErrItemNotReady) {
+			t.Fatalf("removal: %v, want it refused", err)
+		}
+		wantContent(t, file, "replacement")
+		w.noGrave(t)
+	})
+	t.Run("empty folder", func(t *testing.T) {
+		w := newPinnedWorld(t)
+		resetRemovalSeams(t)
+		if err := os.Mkdir(w.item("extras"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var replaced os.FileInfo
+		beforeStaging = func(name string) {
+			if name != "extras" {
+				return
+			}
+			if err := os.Remove(w.item("extras")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(w.item("extras"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if replaced, err = os.Stat(w.item("extras")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := w.remove()
+		if err == nil {
+			t.Fatal("removal of a replaced folder succeeded")
+		}
+		if now, serr := os.Stat(w.item("extras")); serr != nil || !os.SameFile(now, replaced) {
+			t.Errorf("replacement folder: %v, want it kept", serr)
+		}
+		w.noGrave(t)
+	})
+}
+
+// A mount at or in the item, of the same filesystem or another, is never
+// deleted through: one the system lists is refused by the check, one seen
+// by the removal's own walk too, before anything is deleted, and one
+// mounted while the item is deleted keeps what it shows.
+func TestAMountInTheItemIsNeverDeletedThrough(t *testing.T) {
+	withExtras := func(t *testing.T) pinnedWorld {
+		w := newPinnedWorld(t)
+		resetRemovalSeams(t)
+		if err := os.Mkdir(w.item("extras"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, w.item("extras", "source.mkv"), "elsewhere")
+		return w
+	}
+	t.Run("listed by the system, same device", func(t *testing.T) {
+		w := withExtras(t)
+		readMountInfo = func() ([]byte, error) {
+			return []byte("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n30 1 8:1 /srv/other " + w.item("extras") + " rw - ext4 /dev/sda1 rw\n"), nil
+		}
+		if err := w.remove(); !errors.Is(err, ErrWatchFolderInLibrary) {
+			t.Fatalf("removal: %v, want it refused", err)
+		}
+		wantContent(t, w.item("extras", "source.mkv"), "elsewhere")
+		wantContent(t, w.item("movie.mkv"), "x")
+	})
+	t.Run("seen by the walk", func(t *testing.T) {
+		w := withExtras(t)
+		mountBoundary = func(dirfd int, name string, dev uint64) (bool, error) {
+			if name == "extras" {
+				return true, nil
+			}
+			return systemMountBoundary(dirfd, name, dev)
+		}
+		if err := w.remove(); !errors.Is(err, ErrWatchFolderInLibrary) {
+			t.Fatalf("removal: %v, want it refused", err)
+		}
+		wantContent(t, w.item("extras", "source.mkv"), "elsewhere")
+		wantContent(t, w.item("movie.mkv"), "x")
+		w.noGrave(t)
+	})
+	t.Run("the item itself", func(t *testing.T) {
+		w := withExtras(t)
+		mountBoundary = func(dirfd int, name string, dev uint64) (bool, error) {
+			if name == pinnedItem {
+				return true, nil
+			}
+			return systemMountBoundary(dirfd, name, dev)
+		}
+		if err := w.remove(); !errors.Is(err, ErrWatchFolderInLibrary) {
+			t.Fatalf("removal: %v, want it refused", err)
+		}
+		wantContent(t, w.item("extras", "source.mkv"), "elsewhere")
+	})
+	t.Run("mounted while the item is deleted", func(t *testing.T) {
+		w := withExtras(t)
+		mounted := false
+		betweenRemovalPasses = func() { mounted = true }
+		mountBoundary = func(dirfd int, name string, dev uint64) (bool, error) {
+			if mounted && name == "extras" {
+				return true, nil
+			}
+			return systemMountBoundary(dirfd, name, dev)
+		}
+		if err := w.remove(); err == nil {
+			t.Fatal("removal through a mount succeeded")
+		}
+		wantContent(t, w.item("extras", "source.mkv"), "elsewhere")
+		w.noGrave(t)
+	})
+	t.Run("undecidable", func(t *testing.T) {
+		w := withExtras(t)
+		mountBoundary = func(int, string, uint64) (bool, error) { return false, errors.New("statx: not supported") }
+		if err := w.remove(); !RemovalRefused(err) {
+			t.Fatalf("removal: %v, want it refused", err)
+		}
+		wantContent(t, w.item("extras", "source.mkv"), "elsewhere")
+	})
+}
+
+// An item named partial in the tree the check inspected is not ready.
+func TestAnItemInspectedPartialIsNotReady(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	writeTestFile(t, w.item("movie.mkv.part"), "partial")
+	if err := w.remove(); !errors.Is(err, ErrItemNotReady) {
+		t.Fatalf("removal: %v, want it refused as not ready", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
