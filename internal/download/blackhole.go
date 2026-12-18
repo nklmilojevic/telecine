@@ -476,9 +476,7 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 	case target == "":
 		return c.scrubber.wrap(ErrNotFound, "blackhole item %q not found", id)
 	}
-	// An entry the listing leaves out, or lists as downloading because it
-	// is written to again, is no ready item: it is not removed.
-	if isBlackholeIgnoredEntry(filepath.Base(target)) || dirHasPartialMarker(target) {
+	if !targetReady(target) {
 		return c.scrubber.wrap(ErrItemNotReady, "blackhole item %q is being written to again", id)
 	}
 	if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own; the scheduler refuses one overlapping a library root (CheckRemovalOutsideRoots)
@@ -542,3 +540,50 @@ var (
 	_ Client              = (*blackholeClient)(nil)
 	_ MediaCategoryClient = (*blackholeClient)(nil)
 )
+
+// targetReady reports whether the watch folder entry at target is a ready
+// item: one the listing shows completed. An entry it leaves out, or lists
+// as downloading because it is written to again or cannot be read through,
+// is not removed.
+func targetReady(target string) bool {
+	if isBlackholeIgnoredEntry(filepath.Base(target)) || dirHasPartialMarker(target) {
+		return false
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return false
+	}
+	_, err = computeEntrySize(target, info)
+	return err == nil
+}
+
+// CheckRemovalReady refuses, with ErrItemNotReady, removing the item
+// downloadID from a client that deletes its items' files itself while the
+// item is not ready: a blackhole's folder a downloader writes to again.
+// Checked before a removal records anything, so one refused records
+// nothing; RemoveItem checks again just before it deletes.
+func CheckRemovalReady(cfg domain.DownloadClientConfig, downloadID string) error {
+	if !RemovesFilesItself(cfg) {
+		return nil
+	}
+	s, ok := extractBlackholeSettings(cfg.Settings)
+	if !ok {
+		return fmt.Errorf("%w: invalid blackhole settings", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(s.WatchFolder) == "" {
+		return nil
+	}
+	watch, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(s.WatchFolder)))
+	if err != nil {
+		return fmt.Errorf("%w: resolve blackhole watch folder: %w", ErrRequestFailed, err)
+	}
+	target, err := removalTarget(watch, strings.TrimSpace(downloadID))
+	if err != nil || target == "" {
+		// RemoveItem reports what it finds then.
+		return nil
+	}
+	if !targetReady(target) {
+		return fmt.Errorf("%w: blackhole item %q is being written to again", ErrItemNotReady, downloadID)
+	}
+	return nil
+}

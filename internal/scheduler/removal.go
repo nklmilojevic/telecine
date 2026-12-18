@@ -26,8 +26,8 @@ import (
 // to, or a blackhole would reach the library) ends the authority with
 // removal_refused: the job stays in the queue as it was left, imported or
 // failed, with a message saying why, and nothing replays the removal. It
-// must not stay authorised: a blackhole leaves an item out of its listings
-// while it is written to, which would read as the removal having happened.
+// must not stay authorised: an authorised removal whose item a poll stops
+// listing is taken as done.
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	err := s.removeOutsideLibrary(ctx, client, item.DownloadID)
 	if download.RemovalRefused(err) {
@@ -332,6 +332,11 @@ func (s *Service) planUserRemoval(ctx context.Context, job sqlc.DownloadJob, now
 		return userRemoval{end: domain.DownloadJobVanish}, nil
 	}
 	if err := s.keepIfInLibrary(ctx, job, cfg, item.DownloadID, now); err != nil {
+		return userRemoval{}, err
+	}
+	// An item not ready to remove is refused before anything of the
+	// request is recorded, a blocklist entry above all.
+	if err := download.CheckRemovalReady(cfg, item.DownloadID); err != nil {
 		return userRemoval{}, err
 	}
 	return userRemoval{client: client, item: item, gen: gen}, nil

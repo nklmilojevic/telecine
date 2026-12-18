@@ -23,6 +23,8 @@ import (
 // is read-only (ErrReadOnly).
 //
 //	    from                  what happens                        to                          request  later polls
+//	L0  queued                delete of a blackhole item listed   unchanged, nothing          409      as before
+//	                          partial (CheckRemovalReady)         recorded, no blocklist
 //	L1  queued                delete, client deletes it           removed                     200      -
 //	L2  queued                delete, client finds none           removed                     200      -
 //	L3  queued                delete, client: not ready           failed, or imported if an   409      partial or ready: kept as is,
@@ -39,6 +41,10 @@ import (
 //	L8  refused (L3, L4, L5)  user dismisses from the queue       ignored, nothing removed    200      -
 //	L9  refused (L3, L4, L5)  item absent from polls              gone                        -        a ready item listed later
 //	                                                                                                   is a new queue entry
+//
+// L0 is TestARemovalOfABlackholeItemNotReadyRecordsNothing in
+// internal/crashtest, which has a blackhole's watch folder on disk; L3 is
+// the same refusal when the item turns partial after that check.
 //
 // removal_refused is the event of L3, L4 and L5's poll: it ends the
 // removal's authority and returns the job to what it was left as. It is

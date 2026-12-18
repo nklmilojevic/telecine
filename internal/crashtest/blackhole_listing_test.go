@@ -106,3 +106,54 @@ func TestTheLibraryRefusalOfARemovalOutlastsThePoll(t *testing.T) {
 		}
 	}
 }
+
+// A blackhole item a downloader writes to again is refused before the
+// user's request records anything: no blocklist entry, no authorised
+// removal, nothing deleted, however often the user asks.
+func TestARemovalOfABlackholeItemNotReadyRecordsNothing(t *testing.T) {
+	var states []string
+	var blocklisted int
+	sc := Scenario{
+		Name: "harness/blackhole-not-ready-records-nothing",
+		Seed: func(ctx context.Context, w *World) error {
+			watch := filepath.Join(w.Dir, "watch")
+			if err := seedBlackholeWatching(ctx, w, watch); err != nil {
+				return err
+			}
+			// The watch folder entry a blackhole names by the item's ID,
+			// being written to again.
+			if err := w.WriteFile(filepath.Join(watch, arrival1080.id, "movie.mkv"), "video"); err != nil {
+				return err
+			}
+			return w.WriteFile(filepath.Join(watch, arrival1080.id, "Subs", "en.srt.part"), "")
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			for range 2 {
+				err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, true, true)
+				if !errors.Is(err, download.ErrItemNotReady) {
+					return fmt.Errorf("remove = %v, want it refused as not ready", err)
+				}
+				var state, removal string
+				if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT state, removal FROM download_jobs`).Scan(&state, &removal); err != nil {
+					return err
+				}
+				states = append(states, state+"/"+removal)
+			}
+			return w.Store.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist`).Scan(&blocklisted)
+		},
+		Verify: func(context.Context, *World, *store.Store, *Step) ([]Problem, error) { return nil, nil },
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.RunErr != nil || out.ClientRemovals != 0 || blocklisted != 0 {
+		t.Fatalf("run %v, removals %d, blocklist entries %d; want the request refused with nothing recorded", out.RunErr, out.ClientRemovals, blocklisted)
+	}
+	for _, s := range states {
+		if s != "downloading/" {
+			t.Fatalf("job after each refusal %v, want it downloading with no removal", states)
+		}
+	}
+}
