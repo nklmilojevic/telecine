@@ -240,7 +240,7 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 // recyclable returns why the files of target could not reach dest in the
 // recycle bin once the catalog forgets them, or "": a file the service
 // cannot read to verify or copy; a folder in the bin a file goes to that
-// the service cannot add to; or, where a file is copied because the bin
+// the service cannot add to and flush; or, where a file is copied because the bin
 // folder it goes to is on another mount, too little room on that mount for
 // the copies it gets, or too few inodes for them and the folders the bin
 // lacks.
@@ -353,7 +353,7 @@ var sameMountAs fsjournal.MountCheck = fsjournal.SameMount
 
 // writableTowards returns the nearest existing folder of dir, and why the
 // service could not create dir or add entries to it: that folder must be
-// one it can write and search.
+// one it can write and search, and read, which flushing it takes.
 func writableTowards(dir string) (string, string) {
 	for d := dir; ; d = filepath.Dir(d) {
 		info, err := os.Stat(d)
@@ -361,8 +361,8 @@ func writableTowards(dir string) (string, string) {
 			if !info.IsDir() {
 				return d, fmt.Sprintf("%q in the recycle bin is not a folder", d)
 			}
-			if unix.Faccessat(unix.AT_FDCWD, d, unix.W_OK|unix.X_OK, unix.AT_EACCESS) != nil {
-				return d, fmt.Sprintf("cannot add to %q in the recycle bin without write and search access to it", d)
+			if unix.Faccessat(unix.AT_FDCWD, d, unix.R_OK|unix.W_OK|unix.X_OK, unix.AT_EACCESS) != nil {
+				return d, fmt.Sprintf("cannot add to %q in the recycle bin without read, write and search access to it", d)
 			}
 			return d, ""
 		}
