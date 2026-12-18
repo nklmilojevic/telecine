@@ -189,7 +189,7 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 		var resolved config.Config
 		if preflighted {
 			var err error
-			resolved, _, _, err = resolveTelecineImportConfig(opts, lookupEnv, true)
+			resolved, _, _, err = resolveTelecineImportConfig(opts, lookupEnv, true, nil)
 			if err != nil {
 				return config.Config{}, config.Config{}, "", nil, err
 			}
@@ -197,16 +197,17 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 				return config.Config{}, config.Config{}, "", nil, err
 			}
 		}
-		cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, opts.dryRun)
-		if err == nil && preflighted && cfg.DBPath != resolved.DBPath {
-			err = errors.New("database path changed during import setup; retry the import")
+		var check func(config.Config) error
+		if preflighted {
+			check = sameDatabaseAs(resolved)
 		}
+		cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, opts.dryRun, check)
 		if err != nil {
 			return config.Config{}, config.Config{}, "", nil, err
 		}
 		return cfg, base, path, func() {}, nil
 	}
-	resolved, _, _, err := resolveTelecineImportConfig(opts, lookupEnv, true)
+	resolved, _, _, err := resolveTelecineImportConfig(opts, lookupEnv, true, nil)
 	if err != nil {
 		return config.Config{}, config.Config{}, "", nil, err
 	}
@@ -239,15 +240,23 @@ func prepareTelecineImportConfig(ctx context.Context, opts telecineImportPathOpt
 			return config.Config{}, config.Config{}, "", nil, err
 		}
 	}
-	cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, false)
-	if err == nil && cfg.DBPath != resolved.DBPath {
-		err = errors.New("database path changed during import setup; retry the import")
-	}
+	cfg, base, path, err := resolveTelecineImportConfig(opts, lookupEnv, false, sameDatabaseAs(resolved))
 	if err != nil {
 		unlock()
 		return config.Config{}, config.Config{}, "", nil, err
 	}
 	return cfg, base, path, unlock, nil
+}
+
+// sameDatabaseAs refuses a destination config whose database is not the
+// one checked before it is written.
+func sameDatabaseAs(checked config.Config) func(config.Config) error {
+	return func(cfg config.Config) error {
+		if cfg.DBPath != checked.DBPath {
+			return errors.New("database path changed during import setup; retry the import")
+		}
+		return nil
+	}
 }
 
 func explicitImportInitConfig(opts telecineImportPathOpts) (config.InitOverrides, config.Config) {
@@ -268,7 +277,10 @@ func explicitImportInitConfig(opts telecineImportPathOpts) (config.InitOverrides
 	return init, base
 }
 
-func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(string) (string, bool), readOnly bool) (config.Config, config.Config, string, error) {
+// resolveTelecineImportConfig resolves the destination's config. Unless
+// readOnly, it initializes the config file, calling check, when set, with
+// the effective config before the file is written.
+func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(string) (string, bool), readOnly bool, check func(config.Config) error) (config.Config, config.Config, string, error) {
 	serveOpts := serveOptions{
 		configPath: opts.telecineConfigPath,
 		configSet:  strings.TrimSpace(opts.telecineConfigPath) != "",
@@ -280,14 +292,21 @@ func resolveTelecineImportConfig(opts telecineImportPathOpts, lookupEnv func(str
 	// A dry run reads the config, env overrides included, and never
 	// creates or changes its file.
 	readOnly = readOnly || opts.dryRun
-	cfg, resolvedPath, err := loadAndOverrideConfigWithInit(serveOpts, lookupEnv, initOverrides, readOnly)
+	withDBPath := func(cfg config.Config) config.Config {
+		if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
+			cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
+		}
+		return cfg
+	}
+	var checkEffective func(config.Config) error
+	if check != nil {
+		checkEffective = func(cfg config.Config) error { return check(withDBPath(cfg)) }
+	}
+	cfg, resolvedPath, err := loadAndOverrideConfigChecked(serveOpts, lookupEnv, initOverrides, readOnly, checkEffective)
 	if err != nil {
 		return config.Config{}, config.Config{}, "", err
 	}
-	if opts.telecineDBPathSet && strings.TrimSpace(opts.telecineDBPath) != "" {
-		cfg.DBPath = strings.TrimSpace(opts.telecineDBPath)
-	}
-	return cfg, initBase, resolvedPath, nil
+	return withDBPath(cfg), initBase, resolvedPath, nil
 }
 
 func isZipFilePath(path string) bool {

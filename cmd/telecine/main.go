@@ -224,16 +224,40 @@ func loadAndOverrideConfig(opts serveOptions, lookupEnv func(string) (string, bo
 }
 
 func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (string, bool), init config.InitOverrides, readOnly bool) (config.Config, string, error) {
+	return loadAndOverrideConfigChecked(opts, lookupEnv, init, readOnly, nil)
+}
+
+// loadAndOverrideConfigChecked behaves like loadAndOverrideConfigWithInit;
+// unless readOnly, it calls check with the config the flags override,
+// before the config file is written, and returns its error.
+func loadAndOverrideConfigChecked(opts serveOptions, lookupEnv func(string) (string, bool), init config.InitOverrides, readOnly bool, check func(config.Config) error) (config.Config, string, error) {
 	configPath := resolveConfigPath(opts, lookupEnv)
-	load := config.LoadWithEnvAndInit
+	var cfg config.Config
+	var err error
 	if readOnly {
-		load = config.ReadWithEnv
+		cfg, err = config.ReadWithEnv(configPath, lookupEnv, init)
+	} else {
+		var checkOverridden func(config.Config) error
+		if check != nil {
+			checkOverridden = func(loaded config.Config) error { return check(applyServeFlags(loaded, opts)) }
+		}
+		cfg, err = config.LoadWithEnvAndInitChecked(configPath, lookupEnv, init, checkOverridden)
 	}
-	cfg, err := load(configPath, lookupEnv, init)
 	if err != nil {
 		return config.Config{}, "", err
 	}
+	cfg = applyServeFlags(cfg, opts)
 
+	if !readOnly {
+		if err := cfg.Validate(); err != nil {
+			return config.Config{}, "", err
+		}
+	}
+	return cfg, configPath, nil
+}
+
+// applyServeFlags overrides a loaded config with the serve flags set.
+func applyServeFlags(cfg config.Config, opts serveOptions) config.Config {
 	prevDefaultDB := filepath.Join(cfg.DataDir, "telecine.db")
 	if opts.dataDirSet {
 		cfg.DataDir = strings.TrimSpace(opts.dataDir)
@@ -247,13 +271,7 @@ func loadAndOverrideConfigWithInit(opts serveOptions, lookupEnv func(string) (st
 	if opts.portSet {
 		cfg.Port = opts.port
 	}
-
-	if !readOnly {
-		if err := cfg.Validate(); err != nil {
-			return config.Config{}, "", err
-		}
-	}
-	return cfg, configPath, nil
+	return cfg
 }
 
 func parseLogLevel(raw string) slog.Level {
