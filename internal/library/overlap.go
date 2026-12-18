@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -148,9 +149,10 @@ func settleOpsUnder(ctx context.Context, st *store.Store, fsys fsjournal.FS, clo
 		if err != nil {
 			return err
 		}
-		_, err = j.Settle(ctx, lock)
+		report, err := j.Settle(ctx, lock)
 		lock.Unlock()
-		if err != nil {
+		// A refusal the settle closed is final: no later settle reports it.
+		if err = errors.Join(err, problemsError(report.Problems)); err != nil {
 			return fmt.Errorf("%w: unfinished file operations of %s under %q: %w", ErrInvalidRootFolder, m, path, err)
 		}
 	}

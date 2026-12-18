@@ -186,6 +186,44 @@ func TestAddMovieFinishesAnUnfinishedDeleteOfItsFolderFirst(t *testing.T) {
 	assertGone(t, filepath.Join(e.src, "Arrival (2016).mkv"))
 }
 
+// An add that finishes an earlier delete reports the folder that delete
+// kept because a file arrived in it since: the refusal is final once the
+// settle closes it, so no later settle would tell of it.
+func TestAddMovieReportsTheFolderAnEarlierDeleteItFinishedKept(t *testing.T) {
+	var fail atomic.Bool
+	e := newMoveEnv(t, func(string) fsjournal.FS {
+		return hookfs.New(func(op, from, _ string) error {
+			if op == "mkdir" && strings.Contains(from, fsjournal.HoldDirPrefix) && fail.Load() {
+				return errors.New("injected I/O error")
+			}
+			return nil
+		})
+	})
+	fail.Store(true)
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, library.ErrDeleteUnfinished) {
+		t.Fatalf("DeleteMovie = %v, want ErrDeleteUnfinished", err)
+	}
+	fail.Store(false)
+	arrived := filepath.Join(e.src, "arrived.nfo")
+	if err := os.WriteFile(arrived, []byte("arrived since"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var profile int64
+	if err := e.st.WriterDB().QueryRowContext(e.ctx, `SELECT id FROM quality_profiles LIMIT 1`).Scan(&profile); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := library.NewService(library.ServiceConfig{Store: e.st, Provider: fixedMovieProvider{movie: domain.Movie{TMDBID: 329865, Title: "Arrival", Year: 2016}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = svc.AddMovie(e.ctx, library.AddMovieRequest{TMDBID: 329865, QualityProfileID: profile, RootFolderPath: e.rootA, Path: e.src})
+	if err == nil || !strings.Contains(err.Error(), e.src) {
+		t.Fatalf("AddMovie = %v; want the folder the earlier delete kept reported", err)
+	}
+	assertContent(t, arrived, "arrived since")
+}
+
 // A kept subtitle action whose promotion already installed the subtitle
 // has no stage path left but is still proven against the video it names.
 func TestDeleteEpisodeFileRefusesAVideoAnInstalledKeptSubtitleIsBoundTo(t *testing.T) {
