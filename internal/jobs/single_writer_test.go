@@ -200,11 +200,14 @@ func TestTheSingleWriterCheckCatchesOtherWriters(t *testing.T) {
 		"q.CreateDownloadJob(ctx, p)",
 		"`INSERT OR REPLACE INTO download_jobs`",
 		"db.ExecContext(ctx, `UPDATE OR IGNORE download_jobs SET state = ?`, s)",
-		"write := q.TransitionDownloadJob\n_, err := write(ctx, p)",
 	} {
 		if len(goViolations(src)) == 0 {
 			t.Errorf("missed a write in %q", src)
 		}
+	}
+	// A method value is caught by the AST walk, not by a parse failure.
+	if got := goViolations("write := q.TransitionDownloadJob\n_, err := write(ctx, p)"); !slices.Equal(got, []string{".TransitionDownloadJob"}) {
+		t.Errorf("the method value gave %v, want .TransitionDownloadJob", got)
 	}
 	if bad := goViolations("q.GetDownloadJob(ctx, id) // SELECT * FROM download_jobs"); len(bad) != 0 {
 		t.Errorf("a read was reported as a write: %v", bad)
