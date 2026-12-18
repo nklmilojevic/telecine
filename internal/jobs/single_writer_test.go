@@ -14,7 +14,8 @@ import (
 )
 
 // writesJobs matches SQL that changes download_jobs rows.
-var writesJobs = regexp.MustCompile(`(?is)\b(update(\s+or\s+\w+)?|insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+download_jobs\b`)
+// The table name may be quoted, as SQLite allows.
+var writesJobs = regexp.MustCompile(`(?is)\b(update(\s+or\s+\w+)?|insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+["'\x60\[]?download_jobs\b`)
 
 // writingQueries are the only named queries allowed to write download_jobs:
 // creation in a starting state, the compare-and-set of a transition, the
@@ -46,21 +47,18 @@ var assignment = regexp.MustCompile(`(?i)^\s*([a-z_]+)\s*=\s*(\?|sqlc\.n?arg\(\w
 // sqlViolations lists the named queries in a sqlc query file that write
 // download_jobs without being one of writingQueries, and the
 // non-lifecycle writers that do anything but assign their display columns.
+// A display writer is held to its shape whatever its SQL looks like.
 func sqlViolations(src string) []string {
 	var out []string
 	for _, stmt := range strings.Split(src, "-- name: ")[1:] {
 		name, _, _ := strings.Cut(stmt, " ")
-		if !writesJobs.MatchString(stmt) {
+		if columns, ok := displayColumns[name]; ok {
+			if !onlyAssigns(stmt, columns) {
+				out = append(out, name)
+			}
 			continue
 		}
-		if !slices.Contains(writingQueries, name) {
-			out = append(out, name)
-			continue
-		}
-		if slices.Contains(lifecycleQueries, name) {
-			continue
-		}
-		if !onlyAssigns(stmt, displayColumns[name]) {
+		if writesJobs.MatchString(stmt) && !slices.Contains(lifecycleQueries, name) {
 			out = append(out, name)
 		}
 	}
@@ -183,6 +181,10 @@ func TestTheSingleWriterCheckCatchesOtherWriters(t *testing.T) {
 		"-- name: SetDownloadJobDetails :exec\nUPDATE download_jobs SET (release_title, state) = (?, ?) WHERE id = ?;\n",
 		"-- name: SetDownloadJobDetails :exec\nDELETE FROM download_jobs WHERE id = ?;\n",
 		"-- name: SetDownloadJobPlan :exec\nUPDATE download_jobs SET plan_json = ?, removal = 'user' WHERE id = ?;\n",
+		"-- name: SetDownloadJobDetails :exec\nUPDATE \"download_jobs\" SET release_title = ?, state = ? WHERE id = ?;\n",
+		"-- name: SetDownloadJobPlan :exec\nUPDATE main.download_jobs SET plan_json = ?, state = ? WHERE id = ?;\n",
+		"-- name: Sneak :exec\nUPDATE \"download_jobs\" SET state = 'imported';\n",
+		"-- name: Sneak :exec\nDELETE FROM `download_jobs`;\n",
 	} {
 		if got := sqlViolations(bad); len(got) != 1 {
 			t.Errorf("sql violations of %q = %v, want one", bad, got)
