@@ -431,7 +431,7 @@ func TestAMountPointWithANoBreakSpaceIsReadWhole(t *testing.T) {
 		"1 0 0:30 / / rw - overlay overlay rw",
 		"20 1 8:1 /data/media/movies "+library+" rw - ext4 /dev/sda1 rw",
 		"21 1 8:1 /data/media/movies/incoming "+watch+" rw - ext4 /dev/sda1 rw")
-	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !refusedAsOverlap(err) {
 		t.Fatalf("a watch folder mounted from inside the library, its name holding a no-break space: %v, want it refused", err)
 	}
 }
@@ -455,7 +455,7 @@ func TestAMountHiddenByAnOvermountIsNotTheLibrarysOrigin(t *testing.T) {
 		// Mounted later over the library folder: 21 is hidden below it.
 		"22 20 8:2 /data/other "+library+" rw - ext4 /dev/sdb1 rw",
 		"23 1 8:2 /data/other/archive/incoming "+watch+" rw - ext4 /dev/sdb1 rw")
-	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{root}); !errors.Is(err, ErrWatchFolderInLibrary) {
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{root}); !refusedAsOverlap(err) {
 		t.Fatalf("a watch folder mounted from inside what the library root shows: %v, want it refused", err)
 	}
 	// A sibling mount deeper than another of the same parent was mounted
@@ -465,7 +465,7 @@ func TestAMountHiddenByAnOvermountIsNotTheLibrarysOrigin(t *testing.T) {
 		"21 1 8:1 /data/media/movies/archive "+root+" rw - ext4 /dev/sda1 rw",
 		"22 1 8:2 /data/other "+library+" rw - ext4 /dev/sdb1 rw",
 		"23 1 8:2 /data/other/archive/incoming "+watch+" rw - ext4 /dev/sdb1 rw")
-	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{root}); !errors.Is(err, ErrWatchFolderInLibrary) {
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{root}); !refusedAsOverlap(err) {
 		t.Fatalf("a library root under a later mount of its parent: %v, want it refused", err)
 	}
 }
@@ -488,7 +488,7 @@ func TestAMountBelowALibraryRootIsTheLibrary(t *testing.T) {
 		"22 1 8:1 /data/media/archive/incoming " + watch + " rw - ext4 /dev/sda1 rw",
 	}
 	mountTable(t, lines...)
-	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !refusedAsOverlap(err) {
 		t.Fatalf("a watch folder mounted from what a mount below the library root shows: %v, want it refused", err)
 	}
 	// Hidden by a later mount over the root, the nested mount is not the
@@ -513,7 +513,7 @@ func TestAMountRootThatIsItsOwnParentIsTheRoot(t *testing.T) {
 		"1 1 0:30 / / rw - overlay overlay rw",
 		"20 1 8:1 /data/media/movies "+library+" rw - ext4 /dev/sda1 rw",
 		"21 1 8:1 /data/media/movies/incoming "+watch+" rw - ext4 /dev/sda1 rw")
-	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !refusedAsOverlap(err) {
 		t.Fatalf("a watch folder mounted from inside the library, below a self-parented root: %v, want it refused", err)
 	}
 }
@@ -534,4 +534,12 @@ func TestMountsWithoutARootBlockTheRemoval(t *testing.T) {
 	if !errors.Is(err, ErrWatchFolderInLibrary) || !strings.Contains(err.Error(), "could not be inspected") {
 		t.Fatalf("mounts without a root: %v, want the removal refused as uninspected", err)
 	}
+}
+
+// refusedAsOverlap reports a removal refused because what it deletes
+// reaches the library, not one refused because something could not be
+// inspected, which wraps the same error.
+func refusedAsOverlap(err error) bool {
+	var u uninspected
+	return errors.Is(err, ErrWatchFolderInLibrary) && !errors.As(err, &u)
 }
