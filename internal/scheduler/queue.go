@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"slices"
 	"strings"
 	"sync"
@@ -91,6 +90,17 @@ func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) ([]q
 	if err != nil {
 		return nil, fmt.Errorf("list download jobs: %w", err)
 	}
+	if slices.ContainsFunc(all, func(j sqlc.DownloadJob) bool { return !j.QueueID.Valid }) {
+		// A job made before queue IDs were stored, or written without
+		// one: every such job is given its ID, oldest first, and the queue
+		// read again.
+		if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error { return jobs.AssignQueueIDs(ctx, q) }); err != nil {
+			return nil, err
+		}
+		if all, err = s.store.ReadQueries().ListQueueDownloadJobs(ctx); err != nil {
+			return nil, fmt.Errorf("list download jobs: %w", err)
+		}
+	}
 	clients, err := s.store.ReadQueries().ListDownloadClients(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list download clients: %w", err)
@@ -100,10 +110,9 @@ func (s *Service) liveJobs(ctx context.Context, mediaType domain.MediaType) ([]q
 		known[c.ID] = true
 	}
 	out := make([]queueJob, 0, len(all))
-	for _, row := range all {
-		job := row.DownloadJob
+	for _, job := range all {
 		if _, shown := jobs.Facts(job).Wire(); shown && job.MediaType == string(mediaType) && known[job.ClientID] {
-			out = append(out, queueJob{DownloadJob: job, queueID: queueID(job, row.FirstID)})
+			out = append(out, queueJob{DownloadJob: job, queueID: job.QueueID.Int64})
 		}
 	}
 	slices.SortFunc(out, func(a, b queueJob) int {
@@ -125,19 +134,6 @@ func clientDownloadID(job sqlc.DownloadJob) string {
 		return job.ClientDownloadID
 	}
 	return job.DownloadID
-}
-
-// queueID is the ID of a live job's queue entry, given the first job ever
-// made for its client download ID. A download's client and ID name the
-// first job's entry (QueueItemID); a later job of the same ID (the client
-// reused it) has an ID of its own. Both depend only on the job, so a queue
-// row keeps its ID for the job's life and an ID once shown never comes to
-// name another job.
-func queueID(job sqlc.DownloadJob, firstID int64) int64 {
-	if firstID == job.ID {
-		return QueueItemID(job.ClientID, job.DownloadID)
-	}
-	return QueueItemID(job.ClientID, fmt.Sprintf("%s#%d", job.DownloadID, job.ID))
 }
 
 // queueJobOf is a job with the ID of its queue entry; 0 when it is not live.
@@ -168,10 +164,9 @@ func (s *Service) movieQueue(ctx context.Context) ([]domain.TrackedDownload, err
 	return out, nil
 }
 
-// jobForQueueID finds the live job of mediaType behind a queue id. An id
-// two jobs share names neither, whether both are live or one has ended:
-// a request naming an ended job's entry must not reach a later job whose
-// ID collides with it.
+// jobForQueueID finds the live job of mediaType behind a queue id. Queue
+// IDs are stored and never given twice (jobs.AssignQueueIDs), so an id an
+// ended job was shown under names no live job.
 func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType, id int64) (queueJob, bool, error) {
 	live, err := s.liveJobs(ctx, mediaType)
 	if err != nil {
@@ -185,15 +180,6 @@ func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType,
 	}
 	if len(found) != 1 {
 		return queueJob{}, false, nil
-	}
-	keys, err := s.store.ReadQueries().ListDownloadJobQueueKeys(ctx)
-	if err != nil {
-		return queueJob{}, false, fmt.Errorf("list download job queue IDs: %w", err)
-	}
-	for _, k := range keys {
-		if k.ID != found[0].ID && queueID(sqlc.DownloadJob{ID: k.ID, ClientID: k.ClientID, DownloadID: k.DownloadID}, k.FirstID) == id {
-			return queueJob{}, false, nil
-		}
 	}
 	return found[0], true, nil
 }
@@ -475,21 +461,10 @@ type TrackedTVDownload struct {
 	SeasonNumber *int             `json:"seasonNumber,omitempty"`
 }
 
-func trackedKey(clientID int64, downloadID string) string {
-	norm := strings.ToUpper(strings.TrimSpace(downloadID))
-	return fmt.Sprintf("%d:%s", clientID, norm)
-}
-
 // QueueItemID returns a deterministic positive 31-bit integer ID for a tracked download
 // suitable for Radarr/Sonarr QueueResource.id (int32).
 func QueueItemID(clientID int64, downloadID string) int64 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(trackedKey(clientID, downloadID)))
-	id := int64(h.Sum32() & 0x7fffffff)
-	if id == 0 {
-		return 1
-	}
-	return id
+	return jobs.QueueIDFor(clientID, downloadID)
 }
 
 // queuedMovieReleases are the movie queue's downloads still on their way,

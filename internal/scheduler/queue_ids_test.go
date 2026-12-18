@@ -373,4 +373,15 @@ func TestAStaleQueueIDThatCollidesWithALiveJobRemovesNothing(t *testing.T) {
 	if removed := client.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("client removed %v, want nothing", removed)
 	}
+	// The later job has an ID of its own, which removes it.
+	queue := svc.TrackedDownloads()
+	if len(queue) != 1 || queue[0].QueueID == stale {
+		t.Fatalf("queue %+v, want the later job under an ID of its own", queue)
+	}
+	if err := svc.RemoveTrackedDownload(ctx, queue[0].QueueID, false, false, true); err != nil {
+		t.Fatalf("removing the later job by its listed ID: %v", err)
+	}
+	if job, err := st.ReadQueries().GetDownloadJob(ctx, laterJob); err != nil || domain.DownloadJobState(job.State) != domain.DownloadJobIgnored {
+		t.Fatalf("after removing it by its ID the later job is %s (%v), want ignored", job.State, err)
+	}
 }

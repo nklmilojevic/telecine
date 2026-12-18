@@ -88,6 +88,7 @@ type DownloadJob struct {
 	ImportedAt       sql.NullString `json:"imported_at"`
 	RemovedAt        sql.NullString `json:"removed_at"`
 	ClientDownloadID string         `json:"client_download_id"`
+	QueueID          sql.NullInt64  `json:"queue_id"`
 }
 
 type Episode struct {

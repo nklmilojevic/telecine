@@ -41,20 +41,25 @@ WHERE state NOT IN ('removed', 'ignored', 'gone')
 ORDER BY rtrim(added_at, 'Z'), id;
 
 -- name: ListQueueDownloadJobs :many
--- The live jobs, each with the first job ever made for its client download
--- ID. Jobs are never deleted, so a download's first job never changes.
-SELECT sqlc.embed(j), CAST((SELECT MIN(f.id) FROM download_jobs f
-    WHERE f.client_id = j.client_id AND f.download_id = j.download_id) AS INTEGER) AS first_id
-FROM download_jobs j
-WHERE j.state NOT IN ('removed', 'ignored', 'gone')
-ORDER BY j.added_at, j.id;
+SELECT * FROM download_jobs
+WHERE state NOT IN ('removed', 'ignored', 'gone')
+ORDER BY added_at, id;
 
--- name: ListDownloadJobQueueKeys :many
--- Every job, ended ones too, with the first job ever made for its client
--- download ID: what each job's queue ID is computed from.
+-- name: ListDownloadJobsWithoutQueueID :many
+-- The jobs not yet given a queue ID, oldest first, each with the first
+-- job ever made for its client download ID. Jobs are never deleted, so a
+-- download's first job never changes.
 SELECT j.id, j.client_id, j.download_id, CAST((SELECT MIN(f.id) FROM download_jobs f
     WHERE f.client_id = j.client_id AND f.download_id = j.download_id) AS INTEGER) AS first_id
-FROM download_jobs j;
+FROM download_jobs j
+WHERE j.queue_id IS NULL
+ORDER BY j.id;
+
+-- name: DownloadJobQueueIDTaken :one
+SELECT EXISTS (SELECT 1 FROM download_jobs WHERE queue_id = sqlc.arg(queue_id)) AS taken;
+
+-- name: SetDownloadJobQueueID :exec
+UPDATE download_jobs SET queue_id = sqlc.arg(queue_id) WHERE id = sqlc.arg(id) AND queue_id IS NULL;
 
 -- name: TransitionDownloadJob :execrows
 -- The only statement that changes a job's state. It writes what

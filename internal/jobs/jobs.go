@@ -96,7 +96,10 @@ func Create(ctx context.Context, q *sqlc.Queries, n New, now time.Time) (sqlc.Do
 	if err != nil {
 		return sqlc.DownloadJob{}, fmt.Errorf("create download job for %q: %w", downloadID, err)
 	}
-	return job, nil
+	if err := AssignQueueIDs(ctx, q); err != nil {
+		return sqlc.DownloadJob{}, err
+	}
+	return q.GetDownloadJob(ctx, job.ID)
 }
 
 // AdoptGrab makes the external job id, which a poll created for an item
