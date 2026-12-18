@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -281,17 +282,27 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 // it to make one folder another's alias, as a bind mount does.
 var statDir = os.Stat
 
-// treeFolder is a folder of a media's tree and its identity on disk.
-type treeFolder struct {
-	path string
-	info os.FileInfo
+// dirID is a folder's identity on disk.
+type dirID struct{ dev, ino uint64 }
+
+func dirIDOf(info os.FileInfo) (dirID, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return dirID{}, false
+	}
+	return dirID{dev: uint64(st.Dev), ino: st.Ino}, true //nolint:unconvert // Dev is int32 on darwin
 }
 
-type treeIndex []treeFolder
+// treeIndex holds the folders of a media's tree by their identity on disk,
+// and the folders outside it already looked up.
+type treeIndex struct {
+	byID    map[dirID]string
+	outside map[string]bool
+}
 
 // treeFolders indexes every folder of the tree at root by its identity.
-func treeFolders(root string) (treeIndex, error) {
-	var folders treeIndex
+func treeFolders(root string) (*treeIndex, error) {
+	folders := &treeIndex{byID: map[dirID]string{}, outside: map[string]bool{}}
 	err := filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) && p == root {
@@ -312,26 +323,42 @@ func treeFolders(root string) (treeIndex, error) {
 		if err != nil {
 			return err
 		}
-		folders = append(folders, treeFolder{p, info})
+		id, ok := dirIDOf(info)
+		if !ok {
+			return fmt.Errorf("folder %q has no identity to compare", p)
+		}
+		folders.byID[id] = p
 		return nil
 	})
 	return folders, err
 }
 
 // entered returns the folder of the tree that path, or an existing folder
-// above it, is on disk, or "" when none is.
-func (folders treeIndex) entered(path string) string {
-	if len(folders) == 0 {
+// above it, is on disk, or "" when none is. Each folder is looked up once:
+// one found outside the tree ends the walk for every path below it.
+func (folders *treeIndex) entered(path string) string {
+	if len(folders.byID) == 0 {
 		return ""
 	}
+	var walked []string
+	defer func() {
+		for _, p := range walked {
+			folders.outside[p] = true
+		}
+	}()
 	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if folders.outside[p] {
+			return ""
+		}
 		if info, err := statDir(p); err == nil && info.IsDir() {
-			for _, f := range folders {
-				if os.SameFile(info, f.info) {
-					return f.path
+			if id, ok := dirIDOf(info); ok {
+				if inside, ok := folders.byID[id]; ok {
+					walked = nil
+					return inside
 				}
 			}
 		}
+		walked = append(walked, p)
 		if filepath.Dir(p) == p {
 			return ""
 		}

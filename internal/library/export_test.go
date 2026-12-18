@@ -35,6 +35,19 @@ func FakeDirAlias(t *testing.T, alias, real string) {
 	t.Cleanup(func() { statDir = old })
 }
 
+// CountDirStats counts the folders deletes look up on disk.
+func CountDirStats(t *testing.T) *int {
+	t.Helper()
+	n := new(int)
+	old := statDir
+	statDir = func(path string) (fs.FileInfo, error) {
+		*n++
+		return old(path)
+	}
+	t.Cleanup(func() { statDir = old })
+	return n
+}
+
 // FakeMounts makes deletes see whether an entry is on the mount of a
 // directory as same says, whatever the devices are.
 func FakeMounts(t *testing.T, same func(dir, path string) bool) {

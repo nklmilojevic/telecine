@@ -2,6 +2,7 @@ package library_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -757,4 +758,34 @@ func TestDeleteMovieRefusesABinSubfolderThatIsAnAliasOfAnotherFolderInside(t *te
 	}
 	assertContent(t, video, "video")
 	assertContent(t, extra, "extra")
+}
+
+// A folder delete with many folders looks each folder of the tree up once,
+// each bin folder its files go to once, and the folders the bin folders
+// share once, not once for every file's bin folder.
+func TestDeleteMovieLooksUpEachBinFolderOnce(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	const n = 40
+	for i := range n {
+		sub := fmt.Sprintf("extras-%03d", i)
+		if err := os.MkdirAll(filepath.Join(e.src, sub), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(e.src, sub, "clip.mkv"), []byte("clip"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(bin, filepath.Base(e.src), sub), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.storeRecycleBin(bin)
+	stats := library.CountDirStats(t)
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("DeleteMovie = %v", err)
+	}
+	depth := len(strings.Split(filepath.Clean(bin), string(filepath.Separator)))
+	if limit := 2*(n+1) + depth + 4; *stats > limit {
+		t.Fatalf("looked up %d folders for %d tree folders and bin folders; want at most %d", *stats, n+1, limit)
+	}
 }
