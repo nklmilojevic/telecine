@@ -171,7 +171,8 @@ func TestABlackholeWatchingWhereCataloguedFilesStayedRemovesNothing(t *testing.T
 			if err := seedBlackholeWatching(ctx, w, old); err != nil {
 				return err
 			}
-			kept = filepath.Join(old, "Arrival (2016)", "Arrival.mkv")
+			// Inside the item the client would delete.
+			kept = filepath.Join(old, arrival1080.title, "Arrival.mkv")
 			if err := w.WriteFile(kept, libraryBytes); err != nil {
 				return err
 			}
@@ -543,8 +544,7 @@ func TestTheQueueAPIAnswersALibraryOverlapRefusalWithAConflict(t *testing.T) {
 }
 
 // makeBlackholeOverDownloads makes the world's client a blackhole watching
-// the downloads folder, and registers that folder as a library root: every
-// removal from the client overlaps the library.
+// the downloads folder, which removes failed downloads.
 func makeBlackholeOverDownloads(ctx context.Context, w *World) error {
 	settings := domain.BlackholeSettings{Folder: w.Downloads, WatchFolder: w.Downloads, Protocol: domain.ProtocolTorrent}
 	raw, err := json.Marshal(settings)
@@ -557,27 +557,27 @@ func makeBlackholeOverDownloads(ctx context.Context, w *World) error {
 	}
 	w.Client.cfg.Kind = domain.DownloadClientKindBlackhole
 	w.Client.cfg.Settings = settings
-	_, err = w.Store.WriterDB().ExecContext(ctx, `INSERT INTO root_folders (path, media_type, created_at, updated_at) VALUES (?, 'movie', 't', 't')`, w.Downloads)
-	return err
+	return nil
 }
 
-// A poll never removes an item from a blackhole whose watch folder
-// overlaps the library, and does not fail over it: after an import, after
-// a failure, or resuming a user's removal. A blackhole names no generation,
-// so the poll keeps the item before the overlap is even checked.
-func TestAPollKeepsWhatABlackholeOverlappingTheLibraryWouldRemove(t *testing.T) {
+// A poll never removes an item from a blackhole, and does not fail over
+// it: after an import, after a failure, or resuming a user's removal. A
+// blackhole names no generation, so the poll cannot tell its item from a
+// later one under the same ID and keeps it, saying so.
+func TestAPollKeepsABlackholeItemOfUnknownGeneration(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		setup   func(ctx context.Context, w *World, svc *scheduler.Service) error
 		state   string
 		message string
+		reason  string
 	}{
 		{
 			name: "imported",
 			setup: func(_ context.Context, w *World, _ *scheduler.Service) error {
 				return arrival1080.offer(w, "movies", true)
 			},
-			state: "imported", message: "Download kept in client",
+			state: "imported", message: "Download kept in client", reason: "no way to tell this download from a later one",
 		},
 		{
 			name: "failed",
@@ -590,7 +590,7 @@ func TestAPollKeepsWhatABlackholeOverlappingTheLibraryWouldRemove(t *testing.T) 
 				w.Client.SetItems(item)
 				return nil
 			},
-			state: "failed", message: "Download kept in client",
+			state: "failed", message: "Download kept in client", reason: "no way to tell this download from a later one",
 		},
 		{
 			name: "user removal resumed",
@@ -634,14 +634,14 @@ func TestAPollKeepsWhatABlackholeOverlappingTheLibraryWouldRemove(t *testing.T) 
 						return nil, err
 					}
 					if !slices.ContainsFunc(items, func(it download.DownloadItem) bool { return strings.EqualFold(it.DownloadID, arrival1080.id) }) {
-						problems = append(problems, Problem{"blackhole", "the item was removed from a watch folder that is a library root"})
+						problems = append(problems, Problem{"blackhole", "the poll removed a blackhole item of unknown generation"})
 					}
 					var state, messages string
 					if err := st.ReaderDB().QueryRowContext(ctx, `SELECT state, status_messages FROM download_jobs`).Scan(&state, &messages); err != nil {
 						return nil, err
 					}
-					if state != tc.state || !strings.Contains(messages, tc.message) {
-						problems = append(problems, Problem{"blackhole", fmt.Sprintf("job %s with %s, want %s with %q", state, messages, tc.state, tc.message)})
+					if state != tc.state || !strings.Contains(messages, tc.message) || !strings.Contains(messages, tc.reason) {
+						problems = append(problems, Problem{"blackhole", fmt.Sprintf("job %s with %s, want %s with %q saying %q", state, messages, tc.state, tc.message, tc.reason)})
 					}
 					return problems, nil
 				},
