@@ -460,3 +460,61 @@ func TestApplyRefusesARecycleWithinTheFilesystemOfAFileItCannotFlush(t *testing.
 		t.Fatalf("ops = %v, want the remove aborted", got)
 	}
 }
+
+// A rollback of a group's temp publication cut short after the rename back
+// or at the temp's unlink is finished by a later Settle, which sweeps no
+// temps itself: the replayed undo removes the temp, and the removal is
+// durable.
+func TestASettleFinishesTheRemovalOfAnUnpublishedGroupTemp(t *testing.T) {
+	for _, fault := range []string{"syncdir", "remove"} {
+		t.Run(fault, func(t *testing.T) {
+			e := newFaultEnv(t)
+			ctx := context.Background()
+			dir := "/library/M"
+			e.ffs.WriteFile(dir+"/M.en.srt", []byte("old"))
+			g := e.begin()
+			f, tmp, err := g.CreateTemp(dir, "M.en.srt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.Write([]byte("new")); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(f.Sync(), f.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.ffs.SyncDir(dir); err != nil {
+				t.Fatal(err)
+			}
+			g.Rename(tmp, dir+"/M.en.srt")
+			g.Retire(dir+"/M.en.srt", dir+"/M.en.srt")
+			if err := g.Intend(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.Apply(ctx); err != nil {
+				t.Fatal(err)
+			}
+			target := dir
+			if fault == "remove" {
+				target = tmp
+			}
+			e.fs.arm(fault, target)
+			if _, err := g.Close(ctx); !errors.Is(err, fsjournal.ErrPending) {
+				t.Fatalf("close = %v, want the rollback left pending", err)
+			}
+			if report, err := e.j.Settle(ctx, e.lock); err != nil || len(report.Problems) != 0 {
+				t.Fatalf("settle: %v %+v", err, report.Problems)
+			}
+			if got := strings.Join(statusesOf(fileOps(t, e.st)), " "); strings.Contains(got, "intent") || strings.Contains(got, "applied") {
+				t.Fatalf("ops = %s, want the group closed", got)
+			}
+			e.ffs.Crash()
+			if _, ok := e.ffs.Tree()[tmp]; ok {
+				t.Fatalf("the temp %q survived the settled rollback", tmp)
+			}
+			if e.content(dir+"/M.en.srt") != sha("old") {
+				t.Fatal("the old subtitle is not back")
+			}
+		})
+	}
+}

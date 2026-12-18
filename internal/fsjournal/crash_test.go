@@ -128,8 +128,9 @@ func scenarios() []scenario {
 	return []scenario{
 		{
 			// A subtitle written to the group's own temp and published over
-			// the one it replaces: a rollback at any step puts the old one
-			// back and removes the temp, which the group made.
+			// the one it replaces: recovery at any step puts the old one
+			// back and leaves no temp. Recover also sweeps temps, so the
+			// rollback's own removal is tested by Settle in probe_test.go.
 			name:   "publish_a_group_temp_over_a_subtitle",
 			files:  map[string]string{lib: "release", srt: "old subs"},
 			before: []catalogEntry{{lib, "release"}},
