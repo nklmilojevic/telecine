@@ -975,3 +975,51 @@ func TestADeleteReportsAKeptSubtitleItSettles(t *testing.T) {
 		t.Fatalf("subtitle = %q, %v; want it left until the user deletes it again", b, err)
 	}
 }
+
+// A rename the delete settles may put back a sibling video with a longer
+// stem, which owns the subtitle; the delete checks ownership on the folder
+// as the settle left it, and refuses.
+func TestASubtitleDeleteChecksOwnershipAfterSettlingAnEarlierRename(t *testing.T) {
+	e := newSubEnv(t)
+	season := filepath.Dir(e.epVideo)
+	sibling := filepath.Join(season, "Severance.S01E01.part2.mkv")
+	e.write(sibling, "sibling")
+	sub := filepath.Join(season, "Severance.S01E01.part2.en.srt")
+	e.write(sub, journalTestSRT)
+	moved := filepath.Join(filepath.Dir(season), "Severance.S01E01.part2.mkv")
+
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Series(e.seriesID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Rename(sibling, moved)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The rename is cut short before it commits.
+	lock.Unlock()
+	if _, err := os.Lstat(sibling); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("sibling before the delete: %v; want it moved away", err)
+	}
+
+	if err := e.svc.DeleteEpisodeSubtitle(e.ctx, e.epID, sub); !errors.Is(err, ErrInvalidSubtitlePath) {
+		t.Fatalf("delete of a subtitle the restored sibling owns = %v; want ErrInvalidSubtitlePath", err)
+	}
+	if _, err := os.Lstat(sibling); err != nil {
+		t.Fatalf("sibling after the delete: %v; want it restored", err)
+	}
+	if _, err := os.Lstat(sub); err != nil {
+		t.Fatalf("subtitle: %v; want it kept", err)
+	}
+	if n := e.historyCount("deleted"); n != 0 {
+		t.Fatalf("%d deletes recorded", n)
+	}
+}

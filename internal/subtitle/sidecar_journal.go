@@ -130,16 +130,12 @@ func resolveParent(path string) (string, error) {
 }
 
 // removeSidecar deletes the subtitle at path once commit lands. The path is
-// cleaned as checkSidecarDeletion validated it. A subtitle an earlier
-// delete finished removing while this waited is reported as not found.
+// cleaned as checkSidecarDeletion validated it, after settleBeforeDelete.
+// A subtitle an earlier delete finished removing while this waited is
+// reported as not found.
 func (s *Service) removeSidecar(ctx context.Context, lock *fsjournal.MediaLock, path string, commit func(q *sqlc.Queries) error) error {
 	path, err := resolveParent(filepath.Clean(path))
 	if err != nil {
-		return err
-	}
-	// The media's earlier groups are finished first, which may remove the
-	// subtitle; a file one of them kept is reported, as a download does.
-	if err := s.settle(ctx, lock, "deleting its subtitle"); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
@@ -208,6 +204,15 @@ func (s *Service) splitProblems(ctx context.Context, g *fsjournal.Group, all []f
 // media's files belong, so it is only logged.
 func (s *Service) settleMedia(ctx context.Context, lock *fsjournal.MediaLock) error {
 	return s.settle(ctx, lock, "writing its subtitle")
+}
+
+// settleBeforeDelete finishes the locked media's earlier groups before a
+// delete reads the media's target and checks the subtitle's ownership: a
+// rename they finish may move the subtitle or put back a sibling video that
+// owns it, and an earlier delete may remove it. A file one of them kept is
+// reported, as a download does.
+func (s *Service) settleBeforeDelete(ctx context.Context, lock *fsjournal.MediaLock) error {
+	return s.settle(ctx, lock, "deleting its subtitle")
 }
 
 // settleBeforeScan settles the locked media's unfinished journal groups as
