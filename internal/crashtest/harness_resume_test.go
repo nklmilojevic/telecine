@@ -385,8 +385,12 @@ func TestTheResumedRunAndVerifySeeTheRestartedStore(t *testing.T) {
 		Resume: true,
 		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
 			runs++
-			_, err := w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "crashtest:run", ValueJson: strconv.Itoa(runs), UpdatedAt: w.Now.Format(time.RFC3339)})
-			return err
+			// Through a transaction, so the first run parks before its
+			// commit with that store still open beside the restarted one.
+			return w.Store.WithTx(ctx, func(q *sqlc.Queries) error {
+				_, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "crashtest:run", ValueJson: strconv.Itoa(runs), UpdatedAt: w.Now.Format(time.RFC3339)})
+				return err
+			})
 		},
 		Verify: func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
 			if w.Store != st {
@@ -402,9 +406,12 @@ func TestTheResumedRunAndVerifySeeTheRestartedStore(t *testing.T) {
 			return nil, nil
 		},
 	}
-	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if out.Step == nil || out.Step.Kind != StepCommit {
+		t.Fatalf("stopped at %v, want the first run's commit", out.Step)
 	}
 	if len(out.Violations) != 0 {
 		t.Fatalf("violations %v, want none", out.Violations)
