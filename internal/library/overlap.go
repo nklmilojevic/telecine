@@ -151,9 +151,13 @@ func settleOpsUnder(ctx context.Context, st *store.Store, fsys fsjournal.FS, clo
 		}
 		report, err := j.Settle(ctx, lock)
 		lock.Unlock()
-		// A refusal the settle closed is final: no later settle reports it.
-		if err = errors.Join(err, problemsError(report.Problems)); err != nil {
-			return fmt.Errorf("%w: unfinished file operations of %s under %q: %w", ErrInvalidRootFolder, m, path, err)
+		if err != nil {
+			return fmt.Errorf("%w: unfinished file operations of %s under %q: %w", ErrInvalidRootFolder, m, path, errors.Join(err, problemsError(report.Problems)))
+		}
+		// A refusal the settle closed is final: no later settle reports it,
+		// and nothing of it is left to run.
+		if perr := problemsError(report.Problems); perr != nil {
+			return fmt.Errorf("%w: an earlier change of %s kept files under %q: %w", ErrInvalidRootFolder, m, path, perr)
 		}
 	}
 	if left, err := openOpsUnder(ctx, st, path, self); err != nil {
