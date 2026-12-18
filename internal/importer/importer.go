@@ -605,7 +605,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if adopted {
 		// Nothing the group did made the adopted link durable: its entry
 		// may still be only in memory when the catalog names it.
-		if err := syncAdoptedLink(imp.fsys(), primary.Path, destPath); err != nil {
+		if err := syncAdoptedLink(imp.fsys(), matchedRoot, primary.Path, destPath); err != nil {
 			return fail("File transfer failed", err)
 		}
 	}
@@ -1470,10 +1470,10 @@ func hasNativeParentStep(p string) bool {
 	return slices.Contains(strings.Split(p, string(filepath.Separator)), "..")
 }
 
-// syncAdoptedLink makes the adopted link at dst durable, its file and the
-// directory entry naming it, and checks it is still the download file at
-// src once both are on disk.
-func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
+// syncAdoptedLink makes the adopted link at dst durable, its file, the
+// directory entry naming it and those naming its folders up to root, and
+// checks it is still the download file at src once all are on disk.
+func syncAdoptedLink(fsys fsjournal.FS, root, src, dst string) error {
 	d, err := fsys.OpenDir(filepath.Dir(dst), ".")
 	if err != nil {
 		return fmt.Errorf("open the directory of %q: %w", dst, err)
@@ -1490,6 +1490,9 @@ func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
 	if err := d.Sync(); err != nil {
 		return fmt.Errorf("sync %q: %w", d.Name(), err)
 	}
+	if err := syncAncestors(fsys, root, filepath.Dir(dst)); err != nil {
+		return err
+	}
 	dinfo, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("inspect adopted file %q: %w", dst, err)
@@ -1503,6 +1506,26 @@ func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
 		return fmt.Errorf("inspect download file %q: %w", src, err)
 	} else if fsys.SysID(sinfo) != fsys.SysID(dinfo) {
 		return fmt.Errorf("%q is no longer the download file %q", dst, src)
+	}
+	return nil
+}
+
+// syncAncestors flushes each directory above dir up to root, so the entry
+// naming each folder below is durable. Like the journal, it passes an
+// ancestor the service cannot read: such a directory holds no entry the
+// service made.
+func syncAncestors(fsys fsjournal.FS, root, dir string) error {
+	root, dir = filepath.Clean(root), filepath.Clean(dir)
+	for d := dir; d != root && filepath.Dir(d) != d; {
+		d = filepath.Dir(d)
+		a, err := fsys.OpenDir(d, ".")
+		if err == nil {
+			err = a.Sync()
+			_ = a.Close()
+		}
+		if err != nil && !errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("sync %q: %w", d, err)
+		}
 	}
 	return nil
 }

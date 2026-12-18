@@ -170,6 +170,25 @@ func TestAnAdoptedHardLinkThatCannotBeSyncedIsNotCatalogued(t *testing.T) {
 	}
 }
 
+// A staged link's folder may be as new as the link: the library folder
+// that names it is flushed too before the catalog names the link.
+func TestAnAdoptedHardLinkWhoseFolderEntryCannotBeSyncedIsNotCatalogued(t *testing.T) {
+	env := setupTestEnv(t)
+	release, video, dest := stagedLink(t, env)
+	imp := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.FS = failDirSync{FS: fsjournal.OS{}, dir: filepath.Dir(filepath.Dir(dest))}
+	})
+	if _, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, "")); !errors.Is(err, errAdoptSync) {
+		t.Fatalf("import = %v; want the failed sync of the folder that names the adopted link's folder", err)
+	}
+	if !sameTestFile(t, video, dest) {
+		t.Fatal("the failed adoption removed or replaced the staged link")
+	}
+	if n := movieRowCount(t, env); n != 0 {
+		t.Fatalf("catalog rows = %d; want an unsynced folder's link left uncatalogued", n)
+	}
+}
+
 // A download that is the catalogued file itself, or a folder holding it,
 // has no second name for the client's removal to leave: proof needs the
 // catalogued entry outside what the client would delete.
