@@ -345,6 +345,7 @@ func (f *trackedFS) count() int {
 // after it.
 func TestTheConfiguredFilesystemIsTheSameMachineAcrossTheRestart(t *testing.T) {
 	var made []*trackedFS
+	runs, beforeRecovery := 0, 0
 	open := func(w *World) error {
 		d, err := w.FS.OpenDir(w.Movies, ".")
 		if err != nil {
@@ -361,6 +362,12 @@ func TestTheConfiguredFilesystemIsTheSameMachineAcrossTheRestart(t *testing.T) {
 			cfg.FS = f
 		},
 		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+			runs++
+			// Recovery ran between BeforeRecovery and the resumed run, and
+			// opened what it recovers through the machine's filesystem.
+			if runs == 2 && made[0].count() <= beforeRecovery {
+				return fmt.Errorf("recovery opened nothing through the configured filesystem: %d opens before it and %d after", beforeRecovery, made[0].count())
+			}
 			if err := open(w); err != nil {
 				return err
 			}
@@ -370,7 +377,9 @@ func TestTheConfiguredFilesystemIsTheSameMachineAcrossTheRestart(t *testing.T) {
 			})
 		},
 		BeforeRecovery: func(_ context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
-			return nil, open(w)
+			err := open(w)
+			beforeRecovery = made[0].count()
+			return nil, err
 		},
 	}
 	out, _, err := Run(context.Background(), t.TempDir(), sc, 1)
