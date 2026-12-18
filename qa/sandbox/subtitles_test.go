@@ -159,6 +159,7 @@ func TestTheSandboxProxyRefusesEveryRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(stop)
 	proxyURL, err := url.Parse(proxy)
 	if err != nil {
 		t.Fatal(err)
