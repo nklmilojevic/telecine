@@ -1052,7 +1052,7 @@ func sourceHolds(ctx context.Context, path string, id fileIdentity) (found, othe
 		return true, false, ""
 	}
 	if !otherInode(statSysID(info), id.SysID) {
-		return true, false, fmt.Sprintf("%q changed since its cleanup was recorded and is not proven to be another file", path)
+		return true, false, fmt.Sprintf("%q changed since its cleanup was recorded and is not proven to be another file; move or delete it to release the cleanup", path)
 	}
 	return true, true, ""
 }
