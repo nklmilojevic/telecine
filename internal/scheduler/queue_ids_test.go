@@ -218,6 +218,14 @@ func TestAMovieSearchStopsWhenTheQueueCannotBeRead(t *testing.T) {
 	if added := client.snapshotAdded(); len(added) != 0 {
 		t.Fatalf("the client was sent %+v without a readable queue", added)
 	}
+	// With the queue readable, the same search grabs the release: the
+	// unreadable queue is what stopped it.
+	if _, err := st.WriterDB().ExecContext(ctx, `ALTER TABLE download_jobs_unreadable RENAME TO download_jobs`); err != nil {
+		t.Fatal(err)
+	}
+	if grabbed, err := svc.SearchMovies(ctx, []int64{movie.ID}, true); err != nil || grabbed != 1 {
+		t.Fatalf("search with the queue readable = %d, %v; want the release grabbed", grabbed, err)
+	}
 }
 
 // An RSS sync that cannot read the queue grabs nothing, and its command
@@ -262,6 +270,21 @@ func TestAnRSSSyncCommandSaysTheQueueCouldNotBeRead(t *testing.T) {
 	}
 	if added := client.snapshotAdded(); len(added) != 0 {
 		t.Fatalf("the client was sent %+v without a readable queue", added)
+	}
+	// With the queue readable, the same sync grabs the release: the
+	// unreadable queue is what stopped it.
+	if _, err := st.WriterDB().ExecContext(ctx, `ALTER TABLE download_jobs_unreadable RENAME TO download_jobs`); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err = runner.Enqueue(ctx, scheduler.EnqueueCommandRequest{Name: scheduler.CommandRssSync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final := waitCommandTerminal(t, runner, cmd.ID); !strings.Contains(final.Message, "grabbed 1") {
+		t.Fatalf("RSS sync with the queue readable = %s %q %q; want the release grabbed", final.Status, final.Message, final.Exception)
+	}
+	if added := client.snapshotAdded(); len(added) != 1 {
+		t.Fatalf("the client was sent %+v, want the release once", added)
 	}
 }
 
