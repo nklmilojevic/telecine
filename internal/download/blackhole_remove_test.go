@@ -2,6 +2,7 @@ package download
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -54,8 +55,9 @@ func (w pinnedWorld) wantKept(t *testing.T, folder string) {
 }
 
 // A blackhole removal deletes the tree it checked against the library, not
-// whatever its path names when it deletes: a watch folder, category or item
-// replaced meanwhile is refused, and nothing is deleted.
+// whatever its path names when it deletes: the watch link is not followed
+// again, a watch folder, category folder or item replaced meanwhile is
+// refused with nothing deleted, and an item deleted meanwhile is not found.
 func TestABlackholeRemovalDeletesOnlyTheTreeItChecked(t *testing.T) {
 	t.Run("watch folder relinked to the library", func(t *testing.T) {
 		w := newPinnedWorld(t)
@@ -106,6 +108,73 @@ func TestABlackholeRemovalDeletesOnlyTheTreeItChecked(t *testing.T) {
 			t.Errorf("removal: %v, want it refused", err)
 		}
 		w.wantKept(t, w.downloads)
+	})
+	t.Run("resolved watch folder replaced", func(t *testing.T) {
+		w := newPinnedWorld(t)
+		afterRemovalChecked = func() {
+			if err := os.Rename(w.downloads, w.downloads+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(w.downloads, pinnedItem), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := RemoveItemOutsideRoots(context.Background(), w.client, pinnedItem, []string{w.library})
+		if !RemovalRefused(err) {
+			t.Errorf("removal: %v, want it refused", err)
+		}
+		w.wantKept(t, w.downloads+".old")
+	})
+	t.Run("category folder replaced by a link to the library", func(t *testing.T) {
+		w := newPinnedWorld(t)
+		category := filepath.Join(w.downloads, "movies")
+		if err := os.Mkdir(category, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(w.downloads, pinnedItem), filepath.Join(category, pinnedItem)); err != nil {
+			t.Fatal(err)
+		}
+		afterRemovalChecked = func() {
+			if err := os.Rename(category, category+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(w.library, category); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := RemoveItemOutsideRoots(context.Background(), w.client, blackholeEntryID("movies/"+pinnedItem), []string{w.library})
+		if !RemovalRefused(err) {
+			t.Errorf("removal: %v, want it refused", err)
+		}
+		w.wantKept(t, w.library)
+		w.wantKept(t, category+".old")
+	})
+	t.Run("item deleted meanwhile", func(t *testing.T) {
+		w := newPinnedWorld(t)
+		afterRemovalChecked = func() {
+			if err := os.RemoveAll(filepath.Join(w.downloads, pinnedItem)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := RemoveItemOutsideRoots(context.Background(), w.client, pinnedItem, []string{w.library})
+		if !errors.Is(err, ErrNotFound) || RemovalRefused(err) {
+			t.Errorf("removal: %v, want the item not found", err)
+		}
+		w.wantKept(t, w.library)
+	})
+	t.Run("file item", func(t *testing.T) {
+		w := newPinnedWorld(t)
+		file := filepath.Join(w.downloads, "Dune.2021.1080p.mkv")
+		if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := RemoveItemOutsideRoots(context.Background(), w.client, "Dune.2021.1080p.mkv", []string{w.library}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(file); !os.IsNotExist(err) {
+			t.Errorf("file item: %v, want it removed", err)
+		}
+		w.wantKept(t, w.library)
 	})
 	t.Run("unchanged", func(t *testing.T) {
 		w := newPinnedWorld(t)

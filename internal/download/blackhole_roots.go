@@ -70,7 +70,10 @@ func (in *inspection) check(watch, id string, roots []string) (removedItem, erro
 	if err != nil {
 		return removedItem{}, uninspected{fmt.Sprintf("blackhole watch folder %q", watch), err}
 	}
-	it, err := in.item(watch, id)
+	// The item is looked for in the watch folder as it was resolved for
+	// the overlap checks, never resolved again: what is pinned and deleted
+	// is in the folder those checks compared with the library.
+	it, err := in.item(watchForms[len(watchForms)-1], id)
 	if err != nil {
 		return removedItem{}, uninspected{fmt.Sprintf("blackhole item %q in watch folder %q", id, watch), err}
 	}
@@ -168,27 +171,18 @@ type pinnedEntry struct {
 	name, id string
 }
 
-// item finds the tree removing the item id deletes, as RemoveItem finds it.
-// A watch folder that does not exist yet, or holds no such item, has none.
-func (in *inspection) item(watch, id string) (removedItem, error) {
+// item finds the tree removing the item id deletes from the watch folder
+// at resolved, the path its symlinks resolved to. A watch folder that does
+// not exist yet, or holds no such item, has none.
+func (in *inspection) item(resolved, id string) (removedItem, error) {
 	it := removedItem{tree: map[string]bool{}, holders: map[string]bool{}}
 	if id == "" {
 		return it, nil
 	}
-	abs, err := filepath.Abs(watch)
-	if err != nil {
-		return removedItem{}, err
-	}
-	// Resolved from the absolute path, the item is absolute too, as the
-	// mounts it is compared with are.
-	resolved, err := filepath.EvalSymlinks(abs)
-	if errors.Is(err, fs.ErrNotExist) {
+	target, err := removalTarget(resolved, id)
+	if missing(err) {
 		return it, nil
 	}
-	if err != nil {
-		return removedItem{}, err
-	}
-	target, err := removalTarget(resolved, id)
 	if err != nil || target == "" {
 		return it, err
 	}
@@ -199,6 +193,10 @@ func (in *inspection) item(watch, id string) (removedItem, error) {
 	}
 	it.watchID = identity(info)
 	info, err = os.Lstat(target)
+	if missing(err) {
+		// Gone since the folder was read: there is nothing to remove.
+		return removedItem{tree: map[string]bool{}, holders: map[string]bool{}}, nil
+	}
 	if err != nil {
 		return removedItem{}, err
 	}

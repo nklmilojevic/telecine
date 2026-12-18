@@ -75,6 +75,9 @@ func (c *blackholeClient) RemoveItemOutsideRoots(_ context.Context, downloadID s
 	}
 	afterRemovalChecked()
 	if err := removePinned(it); err != nil {
+		if errors.Is(err, errItemGone) {
+			return c.scrubber.wrap(ErrNotFound, "blackhole item %q not found", id)
+		}
 		if errors.Is(err, ErrItemNotReady) {
 			return c.scrubber.wrap(ErrItemNotReady, "%s", err.Error())
 		}
@@ -82,6 +85,10 @@ func (c *blackholeClient) RemoveItemOutsideRoots(_ context.Context, downloadID s
 	}
 	return nil
 }
+
+// errItemGone is an item deleted by someone else between its inspection
+// and its removal: there is nothing left to remove.
+var errItemGone = errors.New("blackhole item is gone")
 
 // errChanged is a removal refused because what it would delete is not the
 // tree it checked.
@@ -136,7 +143,9 @@ func removePinned(it removedItem) error {
 	}
 	item := it.path[last]
 	var st unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), item.name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := unix.Fstatat(int(dir.Fd()), item.name, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
+		return errItemGone
+	} else if err != nil {
 		return errChanged{what: fmt.Sprintf("blackhole item %q could not be looked at (%v)", item.name, err)}
 	}
 	if statID(&st) != item.id {
