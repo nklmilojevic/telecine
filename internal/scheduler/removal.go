@@ -35,7 +35,7 @@ func (s *Service) removeAuthorised(ctx context.Context, client download.Client, 
 		if terr != nil {
 			return terr
 		}
-		title := keptInClientTitle
+		title := removalRefusedTitle
 		if errors.Is(err, download.ErrWatchFolderInLibrary) {
 			title = keptInLibraryTitle
 		}
@@ -147,6 +147,12 @@ func (s *Service) keepIfInLibrary(ctx context.Context, job sqlc.DownloadJob, cfg
 	}
 	return nil
 }
+
+// removalRefusedTitle titles the message of a job whose removal ended
+// refused, other than for the library (keptInLibraryTitle). The poll's own
+// reasons for keeping a download, under keptInClientTitle, leave it as it
+// is; the job's next removal, or its dismissal, ends it.
+const removalRefusedTitle = "Removal refused"
 
 // removalCutShort is the message of a job whose removal of an item of
 // unknown generation was cut short and is not replayed.
@@ -386,7 +392,7 @@ func (s *Service) resumeUserRemoval(ctx context.Context, client download.Client,
 		if err != nil {
 			return err
 		}
-		_, err = s.setJobMessage(ctx, refused, keptInClientTitle, []string{removalCutShort}, now)
+		_, err = s.setJobMessage(ctx, refused, removalRefusedTitle, []string{removalCutShort}, now)
 		return err
 	}
 	item, found, err := liveItemOf(ctx, client, cfg, job)

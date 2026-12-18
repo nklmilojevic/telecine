@@ -278,3 +278,29 @@ func TestARefusedRemovalOfAnItemListedAgainCanBeRemovedAgain(t *testing.T) {
 	}
 	w.wantRemoved(1)
 }
+
+// L5, imported: the refusal's reason outlasts later polls, whose own
+// reason for keeping an imported download does not replace it.
+func TestRemovalLifecycleL5TheRefusalOfAnImportsRemovalOutlastsPolls(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	w.removals(true, false)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	if err := goldenMovie.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, nil))
+	w.mustPoll()
+	queue := w.svc.TrackedDownloads()
+	if len(queue) != 1 {
+		t.Fatalf("queue %+v, want the import", queue)
+	}
+	w.failNextRemoval(errors.New("remove blackhole item: permission denied"))
+	_ = w.svc.RemoveTrackedDownload(w.ctx, queue[0].QueueID, true, false, true)
+	w.mustPoll()
+	w.mustPoll()
+	w.wantJob(`imported removal="" removed_at=0`)
+	if rows := w.rows(`SELECT 1 FROM download_jobs WHERE status_messages LIKE '%was cut short%'`); len(rows) != 1 {
+		t.Fatalf("jobs %v after two polls, want the cut-short reason kept", w.rows(`SELECT status_messages FROM download_jobs`))
+	}
+}

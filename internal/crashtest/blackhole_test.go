@@ -689,7 +689,7 @@ func TestAPollKeepsABlackholeItemOfUnknownGeneration(t *testing.T) {
 			},
 			// Of unknown generation, it is never replayed: it ends refused,
 			// the job in the queue as it was left, and the user asks again.
-			state: "failed", message: "Download kept in client", reason: "is not retried by itself",
+			state: "failed", message: "Removal refused", reason: "is not retried by itself",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
