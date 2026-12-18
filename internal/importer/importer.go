@@ -1435,6 +1435,23 @@ func (imp *Importer) downloadIsCataloguedFile(ctx context.Context, movieID int64
 // directory inside it, so a library folder that aliases one, as a bind
 // mount does, counts as inside. Directories are compared by identity.
 func outsideDownload(source string, sourceInfo fs.FileInfo, keeper string) (bool, error) {
+	return (&downloadScope{source: source, info: sourceInfo}).leaves(keeper)
+}
+
+// downloadScope is what removing the download at source deletes, for
+// checking several keepers against it: the directories of a folder
+// download are listed once, on first use.
+type downloadScope struct {
+	source string
+	info   fs.FileInfo
+	inside []fs.FileInfo
+	listed bool
+}
+
+// leaves reports whether keeper names a directory entry the removal of the
+// download leaves, as outsideDownload does.
+func (s *downloadScope) leaves(keeper string) (bool, error) {
+	source, sourceInfo := s.source, s.info
 	parent, err := filepath.EvalSymlinks(filepath.Dir(keeper))
 	if err != nil {
 		return false, fmt.Errorf("resolve the directory of %q: %w", keeper, err)
@@ -1464,23 +1481,27 @@ func outsideDownload(source string, sourceInfo fs.FileInfo, keeper string) (bool
 		}
 		return listed(srcName) && listed(keeperName), nil
 	}
-	var inside []fs.FileInfo
-	if err := filepath.WalkDir(source, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
+	if !s.listed {
+		var inside []fs.FileInfo
+		if err := filepath.WalkDir(source, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			inside = append(inside, info)
 			return nil
+		}); err != nil {
+			return false, fmt.Errorf("list the directories of %q: %w", source, err)
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		inside = append(inside, info)
-		return nil
-	}); err != nil {
-		return false, fmt.Errorf("list the directories of %q: %w", source, err)
+		s.inside, s.listed = inside, true
 	}
+	inside := s.inside
 	for dir := parent; ; dir = filepath.Dir(dir) {
 		info, err := statDir(dir)
 		if err != nil {

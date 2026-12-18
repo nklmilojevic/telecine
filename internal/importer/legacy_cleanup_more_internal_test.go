@@ -930,3 +930,46 @@ func TestStartupKeepsAStagePublicationItCannotFlush(t *testing.T) {
 		t.Fatalf("open file ops = %d, %v; want none", n, err)
 	}
 }
+
+// Replay parks a completed replacement's leftover stage beside it before
+// removing it, so one in a folder startup cannot write to keeps the list,
+// with the backup gone as with it there.
+func TestStartupKeepsALeftoverStageInADirectoryItCannotWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes any directory")
+	}
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	bound := e.seedBoundEpisode(video)
+	installed := e.write(season+"Severance - S01E01.fr.srt", "nouveau")
+	backup := e.write(season+"Severance - S01E01.fr.srt"+BackupFileSuffix, "ancien")
+	stage := e.write(season+"Severance - S01E01.fr.srt.telecine.sidecar-stage", "nouveau")
+	promoted := newPendingCleanupAction(pendingCleanupKindReplaced, "dl", 1, nil, backup, installed, *e.identity(backup))
+	promoted.KeepIdentity = e.identity(installed)
+	promoted.IsSidecar, promoted.SidecarStagePath, promoted.BoundVideo = true, stage, bound
+	key := seriesPendingCleanupKey(1)
+	e.save(key, promoted)
+	if err := os.Remove(backup); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(stage)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+	imp := New(e.st, nil, nil, Config{RootFolders: []string{e.movies, e.tv}})
+	r, err := RecoverAtStartup(e.ctx, imp, e.dataDir)
+	if err != nil {
+		t.Fatalf("startup: %v; want the list kept and serving to start", err)
+	}
+	if len(r.Problems) != 1 || r.Problems[0].Path != key || e.keyGone(key) {
+		t.Fatalf("problems = %+v; want the list kept", r.Problems)
+	}
+	if !exists(t, stage) || !exists(t, installed) {
+		t.Fatal("startup removed a file it could not retire durably")
+	}
+	if n, err := countOpenFileOps(e); err != nil || n != 0 {
+		t.Fatalf("open file ops = %d, %v; want none", n, err)
+	}
+}

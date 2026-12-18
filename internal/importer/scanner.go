@@ -265,6 +265,9 @@ func scanDownloadMedia(
 				return nil
 			}
 
+			if HasPartialMarker(name) {
+				return fmt.Errorf("%w: partial marker %q", ErrDownloadNotReady, entryPath)
+			}
 			// An entry that resolves outside this download, as a symlink
 			// into a sibling download, is not one of its files: it is
 			// passed over as itself, so no import takes or removes the file
@@ -272,9 +275,6 @@ func scanDownloadMedia(
 			if !isWithinDir(scanRoot, resolvedEntry) {
 				passedOver = append(passedOver, filepath.Clean(entryPath))
 				return nil
-			}
-			if HasPartialMarker(name) {
-				return fmt.Errorf("%w: partial marker %q", ErrDownloadNotReady, entryPath)
 			}
 
 			if strings.HasSuffix(name, fsjournal.TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {

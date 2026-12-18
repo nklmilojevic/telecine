@@ -663,16 +663,27 @@ func (imp *Importer) ProveEpisodeDownload(ctx context.Context, lock *fsjournal.M
 	// inside the download, as a series folder that is the download folder
 	// holds it, goes with the download. Only a download path still there
 	// is checked, so a download a move took entirely needs no root.
+	// The download's directories are listed once for the whole proof, and
+	// each library file is checked once.
+	var scope *downloadScope
+	survived := make(map[string]bool)
 	survives := func(path, dest string) error {
-		rootInfo, err := os.Stat(plan.SourceRoot)
-		if err != nil {
-			return fmt.Errorf("inspect download %q: %w", plan.SourceRoot, err)
+		if survived[filepath.Clean(dest)] {
+			return nil
 		}
-		if outside, err := outsideDownload(plan.SourceRoot, rootInfo, dest); err != nil {
+		if scope == nil {
+			rootInfo, err := os.Stat(plan.SourceRoot)
+			if err != nil {
+				return fmt.Errorf("inspect download %q: %w", plan.SourceRoot, err)
+			}
+			scope = &downloadScope{source: plan.SourceRoot, info: rootInfo}
+		}
+		if outside, err := scope.leaves(dest); err != nil {
 			return fmt.Errorf("verify download video %q: %w", path, err)
 		} else if !outside {
 			return fmt.Errorf("%w: the library file %q of %q is inside the download", ErrEpisodeDownloadUnproven, dest, path)
 		}
+		survived[filepath.Clean(dest)] = true
 		return nil
 	}
 	for _, path := range plan.Unmatched {

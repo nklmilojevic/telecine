@@ -548,7 +548,19 @@ func leftoverStage(ctx context.Context, a pendingCleanupAction) (fsjournal.Legac
 	if a.Kind != pendingCleanupKindReplaced || a.SidecarStagePath == "" {
 		return fsjournal.LegacyOp{}, false, ""
 	}
-	return stagedPromotionCopy(ctx, a)
+	op, ok, why := stagedPromotionCopy(ctx, a)
+	if !ok || why != "" {
+		return op, ok, why
+	}
+	// Replay parks the stage beside it and flushes the keeper's directory;
+	// what it could not do would hold the group open.
+	if err := retirable(op.Src); err != nil {
+		return fsjournal.LegacyOp{}, false, fmt.Sprintf("the leftover subtitle stage %q of %q is kept because replay could not remove it: %v", op.Src, a.KeepPath, err)
+	}
+	if err := syncableKeeperDir(op.Dst); err != nil {
+		return fsjournal.LegacyOp{}, false, fmt.Sprintf("the leftover subtitle stage %q is kept because the directory of %q cannot be flushed: %v", op.Src, op.Dst, err)
+	}
+	return op, true, ""
 }
 
 // publishVerifiedStages finishes the subtitle replacements of a series list
@@ -650,8 +662,8 @@ func (p legacyPlan) rolledBackBackup(ctx context.Context, a pendingCleanupAction
 	}
 	// Replay parks the backup name beside it and flushes that directory;
 	// one it cannot write to or flush would hold the group open.
-	if err := replayableDir(filepath.Dir(backup)); err != nil {
-		return nil, fmt.Sprintf("the replacement of %q stopped before it began; its backup %q is kept because its directory cannot be changed: %v", a.KeepPath, backup, err)
+	if err := retirable(backup); err != nil {
+		return nil, fmt.Sprintf("the replacement of %q stopped before it began; its backup %q is kept because replay could not remove it: %v", a.KeepPath, backup, err)
 	}
 	return &fsjournal.LegacyOp{Kind: fsjournal.KindRetire, Src: backup, Dst: dest, SrcID: fsjournal.Identity(id), DstID: fsjournal.Identity(id)}, ""
 }
@@ -687,8 +699,8 @@ func (p legacyPlan) rolledBackStage(ctx context.Context, a pendingCleanupAction,
 			// Replay parks the stage beside it and flushes that directory,
 			// then flushes the keeper's; a directory it cannot write to or
 			// flush would hold the group open.
-			if err := replayableDir(filepath.Dir(stage)); err != nil {
-				return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is kept because its directory cannot be changed: %v", a.KeepPath, stage, err)
+			if err := retirable(stage); err != nil {
+				return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is kept because replay could not remove it: %v", a.KeepPath, stage, err)
 			}
 			if err := syncableKeeperDir(keeper); err != nil {
 				return nil, fmt.Sprintf("the replacement of %q stopped before it began; its stage %q is kept because the directory of the download copy %q cannot be flushed: %v", a.KeepPath, stage, keeper, err)
@@ -1385,6 +1397,22 @@ func containedNative(bin, target string) (string, error) {
 // dir, with the effective credentials replay runs with.
 func writableDir(dir string) bool {
 	return unix.Faccessat(unix.AT_FDCWD, dir, unix.W_OK|unix.X_OK, unix.AT_EACCESS) == nil
+}
+
+// retirable reports why replay could not retire the file at path: park it
+// in a hold beside it, which a sticky directory may refuse for an entry the
+// service does not own, and flush that directory.
+func retirable(path string) error {
+	if reason, err := fsjournal.Unremovable(path, sameMountAs); err != nil {
+		return err
+	} else if reason != "" {
+		return errors.New(reason)
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	return syncableDir(dir)
 }
 
 // replayableDir reports why replay could not rename an entry out of dir
