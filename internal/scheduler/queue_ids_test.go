@@ -268,6 +268,10 @@ func TestAnRSSSyncCommandSaysTheQueueCouldNotBeRead(t *testing.T) {
 	if !strings.Contains(final.Message+final.Exception, "list download jobs") {
 		t.Fatalf("RSS sync command = %s %q %q; want the queue read failure reported", final.Status, final.Message, final.Exception)
 	}
+	// An error is counted as one, not as a number of releases skipped.
+	if !strings.Contains(final.Message, "1 error(s) during grab evaluation") || strings.Contains(final.Message, "not grabbed") {
+		t.Fatalf("RSS sync command message %q, want the error counted as an error", final.Message)
+	}
 	if added := client.snapshotAdded(); len(added) != 0 {
 		t.Fatalf("the client was sent %+v without a readable queue", added)
 	}
