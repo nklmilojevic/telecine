@@ -545,6 +545,87 @@ func TestMigration015BindsSpellingAndReuseToTheMarkersClient(t *testing.T) {
 	}
 }
 
+// A pending movie marker and the newest, incomplete TV import attempt of
+// one client download cannot both be open jobs. 016 opens the TV attempt
+// with its plan and receipts; 015 leaves the movie marker unconverted, in
+// place for inspection, rather than open a job the upgrade then cannot
+// add the TV one beside. The upgrade opens.
+func TestMigration015LeavesAPendingMarkerWhoseIDAnIncompleteTVAttemptTakes(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	raw := openAt(ctx, t, dbPath, "015")
+	if _, err := raw.ExecContext(ctx, `
+		INSERT INTO quality_profiles (id, name, upgrade_allowed, cutoff, items_json) VALUES (1, 'HD', 1, 7, '[]');
+		INSERT INTO movies (id, tmdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES
+			(10, 1, 'Arrival', '/m/Arrival', '/m', 1, 't'), (11, 2, 'Dune', '/m/Dune', '/m', 1, 't');
+		INSERT INTO series (id, tvdb_id, title, quality_profile_id, added_at) VALUES (20, 1, 'Severance', 1, 't');
+		INSERT INTO episodes (id, series_id, season_number, episode_number) VALUES (1, 20, 1, 1);
+		INSERT INTO download_clients (id, kind, name) VALUES (1, 'qbittorrent', 'qbit');
+		INSERT INTO metadata_cache (cache_key, payload_json, fetched_at, expires_at) VALUES
+			('movie:download_import_complete:1:REUSE', '{"clientId":1,"movieId":10,"downloadId":"REUSE","completedAt":"2026-12-10T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_pending:1:REUSE', '{"clientId":1,"movieId":11,"downloadId":"REUSE","completedAt":"2026-12-11T09:00:00Z"}', 'f', '9999'),
+			('movie:download_import_pending:1:LONE', '{"clientId":1,"movieId":11,"downloadId":"LONE"}', 'f', '9999');
+		INSERT INTO episode_import_attempts (id, client_id, download_id, generation, series_id, plan_json, created_at, completed_at) VALUES
+			(1, 1, 'REUSE', 'g0', 20, '{"sourceRoot":"/d/Pack","episodeIds":[1],"videos":{"/d/Pack/e1.mkv":[1]}}', '2026-12-12T00:00:00Z', NULL),
+			(2, 1, 'LONE', 'g0', 20, '{"sourceRoot":"/d/Lone","episodeIds":[1],"videos":{"/d/Lone/e1.mkv":[1]}}', '2026-12-12T00:00:00Z', NULL);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	rows, err := s.ReaderDB().QueryContext(ctx, `SELECT client_id, download_id, media_type, coalesce(movie_id, 0), coalesce(series_id, 0), state
+		FROM download_jobs ORDER BY client_id, download_id, media_type, state`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var client, movie, series int64
+		var id, media, state string
+		if err := rows.Scan(&client, &id, &media, &movie, &series, &state); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%d %s %s movie=%d series=%d %s", client, id, media, movie, series, state))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`1 LONE series movie=0 series=20 import_blocked`,
+		`1 REUSE movie movie=10 series=0 imported`,
+		`1 REUSE series movie=0 series=20 import_blocked`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("jobs after the upgrade:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	var left []string
+	keys, err := s.ReaderDB().QueryContext(ctx, `SELECT cache_key FROM metadata_cache WHERE cache_key LIKE 'movie:download_%' ORDER BY cache_key`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = keys.Close() }()
+	for keys.Next() {
+		var k string
+		if err := keys.Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, k)
+	}
+	if err := keys.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"movie:download_import_pending:1:LONE", "movie:download_import_pending:1:REUSE"}; !slices.Equal(left, want) {
+		t.Fatalf("movie markers left %v, want the two the TV attempts took the IDs of %v", left, want)
+	}
+}
+
 // Migration 023 repairs, on a database an earlier release's 015 already
 // converted, what history still tells: the client's spelling of each
 // download ID, from that client's own import record, and an ID 015 left

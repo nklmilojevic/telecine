@@ -109,7 +109,19 @@ WHERE m.cache_key LIKE 'movie:download_import_pending:%'
         AND CAST(json_extract(c.payload_json, '$.movieId') AS INTEGER) > 0
         AND CAST(json_extract(c.payload_json, '$.clientId') AS INTEGER) = CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER)
         AND upper(trim(json_extract(c.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13))) = upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
-        AND NOT (rtrim(coalesce(json_extract(m.payload_json, '$.completedAt'), ''), 'Z') > rtrim(coalesce(json_extract(c.payload_json, '$.completedAt'), ''), 'Z')));
+        AND NOT (rtrim(coalesce(json_extract(m.payload_json, '$.completedAt'), ''), 'Z') > rtrim(coalesce(json_extract(c.payload_json, '$.completedAt'), ''), 'Z')))
+  -- The newest import attempt of the same client download, incomplete, is
+  -- the open TV job 016 makes: the ID's one open job is that one, and the
+  -- marker stays unconverted, for inspection.
+  AND NOT EXISTS (
+      SELECT 1 FROM episode_import_attempts a
+      WHERE a.client_id = CAST(json_extract(m.payload_json, '$.clientId') AS INTEGER)
+        AND a.download_id = upper(trim(json_extract(m.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+        AND a.completed_at IS NULL
+        AND NOT EXISTS (
+            SELECT 1 FROM episode_import_attempts b
+            WHERE b.client_id = a.client_id AND b.download_id = a.download_id
+              AND (b.created_at > a.created_at OR (b.created_at = a.created_at AND b.id > a.id))));
 
 -- A movie import only history knows of: the newest per client download.
 -- The client is the one the row names by ID, else by name; a row naming
@@ -142,10 +154,20 @@ WHERE newest = 1
   AND NOT EXISTS (
       SELECT 1 FROM download_jobs j WHERE j.client_id = imports.client_id AND j.download_id = imports.norm_id);
 
--- The markers that converted are gone; an unreadable one stays.
+-- The markers that converted are gone; an unreadable one stays, and so
+-- does a pending one whose ID an incomplete TV attempt took.
 DELETE FROM metadata_cache
 WHERE (cache_key LIKE 'movie:download_import_complete:%' OR cache_key LIKE 'movie:download_import_pending:%')
   AND json_valid(payload_json)
   AND CAST(json_extract(payload_json, '$.clientId') AS INTEGER) > 0
   AND CAST(json_extract(payload_json, '$.movieId') AS INTEGER) > 0
-  AND trim(coalesce(json_extract(payload_json, '$.downloadId'), ''), ' ' || char(9) || char(10) || char(13)) <> '';
+  AND trim(coalesce(json_extract(payload_json, '$.downloadId'), ''), ' ' || char(9) || char(10) || char(13)) <> ''
+  AND NOT (cache_key LIKE 'movie:download_import_pending:%' AND EXISTS (
+      SELECT 1 FROM episode_import_attempts a
+      WHERE a.client_id = CAST(json_extract(metadata_cache.payload_json, '$.clientId') AS INTEGER)
+        AND a.download_id = upper(trim(json_extract(metadata_cache.payload_json, '$.downloadId'), ' ' || char(9) || char(10) || char(13)))
+        AND a.completed_at IS NULL
+        AND NOT EXISTS (
+            SELECT 1 FROM episode_import_attempts b
+            WHERE b.client_id = a.client_id AND b.download_id = a.download_id
+              AND (b.created_at > a.created_at OR (b.created_at = a.created_at AND b.id > a.id)))));
