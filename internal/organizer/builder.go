@@ -156,6 +156,40 @@ func (b *Builder) BuildFilePath(movie domain.Movie, movieFile domain.MovieFile, 
 	return filepath.Join(movie.Path, fileName+ext)
 }
 
+// FileFolderIsReleaseIndependent reports whether the folder BuildFilePath
+// puts a movie's file in is decided by the movie alone: no folder segment
+// of StandardMovieFormat holds a token of the file (its quality, media
+// info, release group, edition, custom formats). A file token decides the
+// folder even where it renders empty for most files, as an HDR token does.
+func (b *Builder) FileFolderIsReleaseIndependent(movie domain.Movie) bool {
+	if !b.config.RenameMovies {
+		// The file keeps its original name, which has no folder.
+		return true
+	}
+	segments := splitPathSegments(b.config.StandardMovieFormat)
+	if len(segments) < 2 {
+		return true
+	}
+	movieOnly := b.buildHandlers(movie, domain.MovieFile{}, nil, false, false)
+	// A file with an edition and media info registers every file token.
+	all := b.buildHandlers(movie, domain.MovieFile{Edition: "x", MediaInfo: &domain.MediaInfo{}}, nil, false, true)
+	for _, seg := range segments[:len(segments)-1] {
+		m, err := titleRegex.FindStringMatch(seg)
+		for ; m != nil && err == nil; m, err = titleRegex.FindNextMatch(m) {
+			key := simplifyToken(m.GroupByName("token").String())
+			if _, fileToken := all[key]; fileToken {
+				if _, ok := movieOnly[key]; !ok {
+					return false
+				}
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // BuildFolderName renders the relative movie folder name from MovieFolderFormat.
 func (b *Builder) BuildFolderName(movie domain.Movie) string {
 	if strings.TrimSpace(b.config.MovieFolderFormat) == "" {

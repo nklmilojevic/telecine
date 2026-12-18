@@ -546,3 +546,42 @@ func TestAPollCountsItsMovieRetryGrabsBesideAFolderItCannotMeasure(t *testing.T)
 		t.Fatalf("added = %v, want the two grabs and Dune's retry", addedTitles(adds))
 	}
 }
+
+// A folder whose release-dependent part renders empty for most releases
+// (an HDR token, a custom format named in a filter) still depends on the
+// release: an HDR file lands in its HDR subfolder, which may be on another
+// volume. Search and RSS leave the room to the import, as for any folder
+// the release decides.
+func TestAMovieGrabDefersToTheImportWhenAnOptionalReleaseTokenDecidesTheFolder(t *testing.T) {
+	for _, format := range []string{"{MediaInfo VideoDynamicRange}/{Movie Title}", "{MediaInfo VideoDynamicRangeType}/{Movie Title}",
+		"{Custom Format:HDR}/{Movie CleanTitle} ({Release Year})"} {
+		for _, via := range []string{"search", "rss"} {
+			t.Run(fmt.Sprintf("%s/%s", via, format), func(t *testing.T) {
+				ctx := context.Background()
+				st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return 0, nil }))
+				naming := organizer.DefaultNamingConfig()
+				naming.RenameMovies = true
+				naming.StandardMovieFormat = format
+				raw, err := json.Marshal(naming)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO settings (key, value_json, updated_at) VALUES ('naming', ?, 't')
+					ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, string(raw)); err != nil {
+					t.Fatal(err)
+				}
+				var grabbed int
+				if via == "search" {
+					grabbed, err = svc.SearchMovies(ctx, []int64{movie.ID}, false)
+				} else {
+					var res scheduler.RssSyncResult
+					res, err = svc.RssSync(ctx)
+					grabbed = res.Grabbed
+				}
+				if err != nil || grabbed != 1 || len(client.snapshotAdded()) != 1 {
+					t.Fatalf("%s = %d, %v (added %v); want the release grabbed for the import to check", via, grabbed, err, client.snapshotAdded())
+				}
+			})
+		}
+	}
+}
