@@ -238,15 +238,41 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 	}
 	// A bind mount of a folder below the media's folder shares no
 	// ancestor with it: the bin's folders are compared with every folder
-	// of the tree.
+	// of the tree, for the bin itself and, in a folder's delete, for the
+	// bin folder each of its files goes to.
 	tree := media
 	if tree == "" {
 		tree = target
 	}
-	if inside, err := enteredTree(dest, tree); err != nil {
+	folders, err := treeFolders(tree)
+	if err != nil {
 		return "", "", err
-	} else if inside != "" {
-		return "", fmt.Sprintf("the recycle bin %q is the folder %q of the media being deleted", bin, inside), nil
+	}
+	parents := []string{dest}
+	if d.folder {
+		seen := map[string]bool{}
+		err := filepath.WalkDir(target, func(p string, e fs.DirEntry, err error) error {
+			if err != nil || !e.Type().IsRegular() {
+				return err
+			}
+			sub, err := filepath.Rel(target, filepath.Dir(p))
+			if err != nil {
+				return err
+			}
+			if parent := filepath.Join(dest, sub); !seen[parent] {
+				seen[parent] = true
+				parents = append(parents, parent)
+			}
+			return nil
+		})
+		if err != nil {
+			return "", "", err
+		}
+	}
+	for _, parent := range parents {
+		if inside := folders.entered(parent); inside != "" {
+			return "", fmt.Sprintf("the recycle bin %q is the folder %q of the media being deleted", bin, inside), nil
+		}
 	}
 	return dest, "", nil
 }
@@ -255,14 +281,17 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 // it to make one folder another's alias, as a bind mount does.
 var statDir = os.Stat
 
-// enteredTree returns the folder of the tree at root that path, or an
-// existing folder above it, is on disk, or "" when none is.
-func enteredTree(path, root string) (string, error) {
-	type folder struct {
-		path string
-		info os.FileInfo
-	}
-	var folders []folder
+// treeFolder is a folder of a media's tree and its identity on disk.
+type treeFolder struct {
+	path string
+	info os.FileInfo
+}
+
+type treeIndex []treeFolder
+
+// treeFolders indexes every folder of the tree at root by its identity.
+func treeFolders(root string) (treeIndex, error) {
+	var folders treeIndex
 	err := filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) && p == root {
@@ -283,22 +312,28 @@ func enteredTree(path, root string) (string, error) {
 		if err != nil {
 			return err
 		}
-		folders = append(folders, folder{p, info})
+		folders = append(folders, treeFolder{p, info})
 		return nil
 	})
-	if err != nil || len(folders) == 0 {
-		return "", err
+	return folders, err
+}
+
+// entered returns the folder of the tree that path, or an existing folder
+// above it, is on disk, or "" when none is.
+func (folders treeIndex) entered(path string) string {
+	if len(folders) == 0 {
+		return ""
 	}
 	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
 		if info, err := statDir(p); err == nil && info.IsDir() {
 			for _, f := range folders {
 				if os.SameFile(info, f.info) {
-					return f.path, nil
+					return f.path
 				}
 			}
 		}
 		if filepath.Dir(p) == p {
-			return "", nil
+			return ""
 		}
 	}
 }

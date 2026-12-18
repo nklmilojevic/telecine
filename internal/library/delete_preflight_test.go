@@ -726,3 +726,35 @@ func TestDeleteMovieFileRecyclesBesideAFolderItCannotList(t *testing.T) {
 	}
 	assertContent(t, filepath.Join(bin, filepath.Base(e.src), filepath.Base(video)), "video")
 }
+
+// A folder the bin already has for a file of the movie, below the movie's
+// own folder in the bin, may be a bind mount of another folder of the
+// movie: the file would be recycled back into the tree being deleted, so
+// the delete is refused before the catalog changes.
+func TestDeleteMovieRefusesABinSubfolderThatIsAnAliasOfAnotherFolderInside(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	mirrored := filepath.Join(bin, filepath.Base(e.src), "extras")
+	other := filepath.Join(e.src, "other")
+	for _, d := range []string{mirrored, other, filepath.Join(e.src, "extras")} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extra := filepath.Join(e.src, "extras", "video.mkv")
+	if err := os.WriteFile(extra, []byte("extra"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	e.storeRecycleBin(bin)
+	library.FakeDirAlias(t, mirrored, other)
+	video := e.cataloguedFile()
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil || !strings.Contains(err.Error(), "of the media being deleted") {
+		t.Fatalf("DeleteMovie = %v, want the bin subfolder inside the movie refused", err)
+	}
+	if _, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil {
+		t.Fatalf("movie after a refused delete: %v", err)
+	}
+	assertContent(t, video, "video")
+	assertContent(t, extra, "extra")
+}
