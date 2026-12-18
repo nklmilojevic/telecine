@@ -443,3 +443,32 @@ func writeTestFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+// A removal whose first delete fails, before anything of the item is
+// gone, says it removed nothing; one stopped after deleting part of the
+// item does not.
+func TestARemovalSaysWhetherItRemovedAnything(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root deletes from a folder it may not write")
+	}
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	locked := w.item()
+	if err := os.Chmod(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	err := w.remove()
+	if err == nil || !errors.Is(err, ErrNothingRemoved) {
+		t.Fatalf("removal from a folder it cannot change: %v, want it marked as removing nothing", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+	w.noGrave(t)
+
+	w = newPinnedWorld(t)
+	writeTestFile(t, w.item("a.nfo"), "a")
+	betweenRemovalPasses = func() { writeTestFile(t, w.item("z.new"), "new") }
+	if err := w.remove(); err == nil || errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
+		t.Fatalf("removal stopped part-way: %v, want a failure that removed part of the item", err)
+	}
+}

@@ -328,6 +328,25 @@ type ImportMarker interface {
 	PostImportCategory() string
 }
 
+// ErrNothingRemoved marks a removal that failed before deleting anything
+// of the item, whatever else the error says: a removal that fails without
+// it may have deleted part of the item.
+var ErrNothingRemoved = errors.New("nothing of the item was removed")
+
+// nothingRemoved is err, marked ErrNothingRemoved, with err's message.
+type nothingRemoved struct{ err error }
+
+func (e nothingRemoved) Error() string   { return e.err.Error() }
+func (e nothingRemoved) Unwrap() []error { return []error{ErrNothingRemoved, e.err} }
+
+// NothingRemoved marks err as a removal that deleted nothing.
+func NothingRemoved(err error) error {
+	if err == nil || errors.Is(err, ErrNothingRemoved) {
+		return err
+	}
+	return nothingRemoved{err}
+}
+
 // RemovalRefused reports a removal the client refused for an item it
 // keeps: a blackhole watching the library, or an item not ready to remove.
 // The item stays; the user resolves it there or asks again later.

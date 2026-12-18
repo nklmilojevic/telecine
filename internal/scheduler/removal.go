@@ -33,7 +33,9 @@ func (s *Service) removeAuthorised(ctx context.Context, client download.Client, 
 	if download.RemovalRefused(err) {
 		refused, terr := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobRemovalRefused, "", now)
 		if terr != nil {
-			return terr
+			// The refusal stays visible to the caller, which must not take
+			// the authorisation left in place for a delete that started.
+			return errors.Join(fmt.Errorf("remove %q from its client: %w", item.DownloadID, err), terr)
 		}
 		title := removalRefusedTitle
 		if errors.Is(err, download.ErrWatchFolderInLibrary) {
@@ -73,7 +75,7 @@ func (s *Service) removeOutsideLibrary(ctx context.Context, client download.Clie
 	return s.store.HoldWrites(ctx, func() error {
 		roots, err := s.libraryPaths(ctx)
 		if err != nil {
-			return err
+			return download.NothingRemoved(err)
 		}
 		return download.RemoveItemOutsideRoots(ctx, client, downloadID, roots)
 	})

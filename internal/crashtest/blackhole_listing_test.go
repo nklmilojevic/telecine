@@ -252,3 +252,48 @@ func TestABlackholeDeleteThatRefusesRecordsNoBlocklistEntry(t *testing.T) {
 		}
 	}
 }
+
+// A blackhole delete that fails before removing anything (its first unlink
+// denied, say) records no blocklist entry; one that removed part of the
+// item before failing records the user's entry.
+func TestABlackholeDeleteThatRemovedNothingRecordsNoBlocklistEntry(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want int
+	}{
+		"nothing removed": {download.NothingRemoved(fmt.Errorf("%w: remove blackhole item: permission denied", download.ErrRequestFailed)), 0},
+		"part removed":    {fmt.Errorf("%w: remove blackhole item: stopped part-way", download.ErrRequestFailed), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var blocklisted int
+			var removeErr error
+			sc := Scenario{
+				Name: "harness/blackhole-delete-outcome-blocklist",
+				Seed: func(ctx context.Context, w *World) error {
+					watch := filepath.Join(w.Dir, "watch")
+					if err := seedBlackholeWatching(ctx, w, watch); err != nil {
+						return err
+					}
+					return w.WriteFile(filepath.Join(watch, arrival1080.id, "movie.mkv"), "video")
+				},
+				Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+				Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+					w.Client.setRefuseRemoval(tc.err)
+					removeErr = svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, true, true)
+					return w.Store.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist`).Scan(&blocklisted)
+				},
+				Verify: func(context.Context, *World, *store.Store, *Step) ([]Problem, error) { return nil, nil },
+			}
+			out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.RunErr != nil {
+				t.Fatal(out.RunErr)
+			}
+			if removeErr == nil || blocklisted != tc.want {
+				t.Fatalf("remove = %v, blocklist entries %d; want the failure and %d entries", removeErr, blocklisted, tc.want)
+			}
+		})
+	}
+}

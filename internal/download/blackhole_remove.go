@@ -52,8 +52,21 @@ func RemoveItemOutsideRoots(ctx context.Context, client Client, downloadID strin
 }
 
 // RemoveItemOutsideRoots removes the item downloadID with its data, as the
-// package's RemoveItemOutsideRoots describes.
+// package's RemoveItemOutsideRoots describes. Every failure that deleted
+// nothing is marked ErrNothingRemoved; one that deleted part of the item
+// is not.
 func (c *blackholeClient) RemoveItemOutsideRoots(_ context.Context, downloadID string, roots []string) error {
+	err := c.removeItemOutsideRoots(downloadID, roots)
+	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, errPartlyRemoved) {
+		return err
+	}
+	return NothingRemoved(err)
+}
+
+// errPartlyRemoved marks a removal that deleted part of the item.
+var errPartlyRemoved = errors.New("part of the item was removed")
+
+func (c *blackholeClient) removeItemOutsideRoots(downloadID string, roots []string) error {
 	if c.settings.ReadOnly {
 		return c.scrubber.wrap(ErrReadOnly, "cannot remove item from read-only blackhole client")
 	}
@@ -97,7 +110,9 @@ func (c *blackholeClient) RemoveItemOutsideRoots(_ context.Context, downloadID s
 	case errors.Is(err, ErrItemNotReady):
 		return c.scrubber.wrap(ErrItemNotReady, "%s", err.Error())
 	}
-	return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
+	// What is left: a removal stopped part-way, or one that deleted the
+	// whole item and could not remove its private folder.
+	return fmt.Errorf("%w: %w", errPartlyRemoved, c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err))
 }
 
 // errItemGone is an item deleted by someone else between its inspection
