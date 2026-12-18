@@ -145,6 +145,11 @@ func TestPendingRemovalsRefusesAFileParkedInTheHoldOfAnOpenOp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The delete committed, so its removal parked the file after the
+	// commit; the upgrade in place has not, and can still restore its own.
+	if _, err := st.WriteQueries().CommitFileOpGroup(ctx, "delete"); err != nil {
+		t.Fatal(err)
+	}
 
 	pending := migrationfiles.NewPendingRemovals(st.WriteQueries())
 	for _, path := range []string{removedHold, retiredHold} {
