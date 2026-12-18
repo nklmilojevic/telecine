@@ -45,9 +45,13 @@ func TestDeleteMovieFileKeepsAFileWhoseACLARecycleCopyCannotCarry(t *testing.T) 
 		}
 		t.Fatalf("attach ACL: %v: %s", err, out)
 	}
-	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err == nil {
-		t.Fatal("DeleteMovieFile reported success although the recycle copy lost the ACL")
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err == nil || !strings.Contains(err.Error(), "ACLs cannot be preserved") {
+		t.Fatalf("DeleteMovieFile = %v, want the refusal of a recycle copy that would lose the ACL", err)
 	}
 	assertContent(t, video, "video")
 	assertGone(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"))
+	// Refused before the commit, so the file keeps its catalog row.
+	if got := e.cataloguedFile(); got != video {
+		t.Fatalf("catalogued file = %q, want %q", got, video)
+	}
 }

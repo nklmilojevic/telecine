@@ -60,7 +60,9 @@ type Dir interface {
 	RemoveDir(name string) error
 	// ChmodDir sets the permission, setuid, setgid and sticky bits of the
 	// directory entry name without opening it, so it needs no access to
-	// the directory itself.
+	// the directory itself. A bit the kernel declines without an error is
+	// left declined; a mode that grants more than requested, or lost a
+	// requested sticky bit, is an error.
 	ChmodDir(name string, mode fs.FileMode) error
 	Sync() error
 	Close() error

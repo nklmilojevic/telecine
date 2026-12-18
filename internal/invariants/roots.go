@@ -16,6 +16,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 )
 
 // transientSuffixes end the names transfer.go and sidecar_promotion.go give
@@ -23,11 +25,10 @@ import (
 var transientSuffixes = []string{".telecine.tmp", ".telecine.bak", ".telecine.sidecar-stage"}
 
 // transientPatterns are the generated dotfile names: source holds
-// (pending_cleanup.go), movie move staging (api/v3 movies.go) and the temp
-// files of the pre-journal subtitle writer, which startup recovery sweeps.
+// (pending_cleanup.go) and movie move staging (api/v3 movies.go). The temp
+// files of the pre-journal subtitle writer are fsjournal's to name.
 var transientPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^\.telecine-(source|moving|dest)-[0-9a-f]{16}$`),
-	regexp.MustCompile(`^\.telecine-sub-[0-9]+\.tmp$`),
 }
 
 // sidecarBackupDir holds long-name sidecar backups (episode_importer.go). The
@@ -48,7 +49,7 @@ func IsTransientName(name string) bool {
 			return true
 		}
 	}
-	return false
+	return fsjournal.IsLegacySubtitleTempName(name)
 }
 
 // rootScan is what a walk of the managed directories found.

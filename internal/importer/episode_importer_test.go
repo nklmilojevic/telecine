@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -3831,5 +3832,45 @@ func TestEpisodeImportInstallsSubtitlesIntoANewSeriesFolder(t *testing.T) {
 	}
 	if _, err := os.Stat(res.ImportedFiles[0].ExtraFiles[0]); err != nil {
 		t.Fatalf("subtitle not installed: %v", err)
+	}
+}
+
+func TestImportOfAVideoInASearchOnlyDownloadRootFailsOnItsSidecars(t *testing.T) {
+	requireFFmpeg(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root lists any directory")
+	}
+	ctx := context.Background()
+	env := setupTVTestEnv(t)
+	srcFile := filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.mkv")
+	generateTestVideo(t, srcFile, 3, env.now.Add(-time.Minute))
+	if err := os.WriteFile(filepath.Join(env.downloadDir, "Severance.S01E01.1080p.WEB-DL.x264-GRP.en.srt"), []byte("subtitle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The video stays readable, but its folder can only be searched.
+	if err := os.Chmod(env.downloadDir, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(env.downloadDir, 0o755) })
+
+	imp := newTVTestImporter(env)
+	_, err := importEpisode(t, env.store, imp, ctx, importer.ImportEpisodeRequest{
+		Series:     env.series,
+		Episodes:   env.episodes,
+		SourcePath: srcFile,
+		DownloadID: "tv-dl-search-only",
+		SceneName:  "Severance.S01E01.1080p.WEB-DL.x264-GRP",
+		Naming:     testTVNamingConfig(),
+	})
+	if !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), "list sidecars beside") {
+		t.Fatalf("import = %v, want the sidecar listing's permission error", err)
+	}
+	efRows, err := env.store.ReadQueries().ListEpisodeFilesBySeries(ctx, env.series.ID)
+	if err != nil || len(efRows) != 0 {
+		t.Fatalf("episode files = %+v, %v; want none", efRows, err)
+	}
+	season := filepath.Join(mustEvalPath(t, env.series.Path), "Season 01")
+	if entries, err := os.ReadDir(season); err == nil && len(entries) != 0 {
+		t.Fatalf("%s holds %v; want no published episode", season, entries)
 	}
 }

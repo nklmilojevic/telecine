@@ -1,0 +1,198 @@
+package fsjournal_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"syscall"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
+)
+
+func TestALinkTheFilesystemRefusesCopiesNoMoreReadableThanItsSource(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/R/movie.mkv", "release")
+	if err := os.Chmod(src, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	fsys := hookfs.New(func(op, from, to string) error {
+		if op == "link" && from == src {
+			return &os.LinkError{Op: op, Old: from, New: to, Err: syscall.EPERM}
+		}
+		return nil
+	})
+	j := fsjournal.New(e.st, fsys, fsjournal.WithRoots(e.root))
+	dst := e.path("library/M/movie.mkv")
+	g := beginWith(e, j)
+	g.Place(src, dst, fsjournal.PlaceLink)
+	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o007 != 0 {
+		t.Fatalf("fallback copy has mode %s; the source gave others nothing", info.Mode().Perm())
+	}
+	if s, _ := os.Lstat(src); os.SameFile(s, info) {
+		t.Fatal("the hook did not force a copy")
+	}
+	assertContent(t, dst, "release")
+}
+
+func TestALinkFallbackCopyGivesAnotherGroupNoAccess(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/R/movie.mkv", "release")
+	if err := os.Chmod(src, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcStat, ok := srcInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Skip("no stat_t")
+	}
+	srcGID := srcStat.Gid
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := -1
+	for _, gid := range groups {
+		if uint32(gid) != srcGID {
+			other = gid
+			break
+		}
+	}
+	if other < 0 {
+		t.Skip("the user is in no second group")
+	}
+	dir := e.path("library/M")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// New files in dir take its group, as below a setgid directory.
+	if err := os.Chown(dir, -1, other); err != nil {
+		t.Skipf("cannot give the directory another group: %v", err)
+	}
+	if err := os.Chmod(dir, 0o750|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if gid, ok := gidOf(probe); !ok || gid != uint32(other) {
+		t.Skipf("a new file in the directory does not take its group %d", other)
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	fsys := hookfs.New(func(op, from, to string) error {
+		if op == "link" && from == src {
+			return &os.LinkError{Op: op, Old: from, New: to, Err: syscall.EPERM}
+		}
+		return nil
+	})
+	j := fsjournal.New(e.st, fsys, fsjournal.WithRoots(e.root))
+	dst := e.path("library/M/movie.mkv")
+	g := beginWith(e, j)
+	g.Place(src, dst, fsjournal.PlaceLink)
+	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstStat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("no stat_t for the copy")
+	}
+	// The service is in the source's group, so the copy takes it back from
+	// the directory's and keeps what the source gave that group.
+	if gid := dstStat.Gid; gid != srcGID || info.Mode().Perm() != 0o640 {
+		t.Fatalf("fallback copy has group %d and mode %s, want the source's group %d and mode 0640; group %d must get no access", gid, info.Mode().Perm(), srcGID, other)
+	}
+	assertContent(t, dst, "release")
+}
+
+func TestALinkFallbackCopyGivesNoAccessToAGroupThatIsNotTheSources(t *testing.T) {
+	// macOS gives a new file its directory's group, so a source in the
+	// system temp directory belongs to wheel, which the user cannot give.
+	tmp, err := os.MkdirTemp("/private/tmp", "telecine-group-")
+	if err != nil {
+		t.Skipf("no /private/tmp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(tmp, "movie.mkv")
+	if err := os.WriteFile(src, []byte("release"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(src, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	srcGID, ok := gidOf(src)
+	if !ok {
+		t.Skip("no stat_t")
+	}
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getegid() == int(srcGID) || slices.Contains(groups, int(srcGID)) || os.Geteuid() == 0 {
+		t.Skipf("the user may give a file the source's group %d", srcGID)
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	fsys := hookfs.New(func(op, from, to string) error {
+		if op == "link" && from == src {
+			return &os.LinkError{Op: op, Old: from, New: to, Err: syscall.EPERM}
+		}
+		return nil
+	})
+	j := fsjournal.New(e.st, fsys, fsjournal.WithRoots(e.root, tmp))
+	dst := e.path("library/M/movie.mkv")
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	g := beginWith(e, j)
+	g.Place(src, dst, fsjournal.PlaceLink)
+	e.applyAndCommit(g, catalogEntry{Path: dst, Content: "release"})
+	if _, err := g.Finish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gid, _ := gidOf(dst); gid == srcGID || info.Mode().Perm() != 0o600 {
+		t.Fatalf("fallback copy has group %d and mode %s; the source gave only its own group %d access", gid, info.Mode().Perm(), srcGID)
+	}
+	assertContent(t, dst, "release")
+}
+
+func gidOf(path string) (uint32, bool) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, false
+	}
+	return st.Gid, true
+}

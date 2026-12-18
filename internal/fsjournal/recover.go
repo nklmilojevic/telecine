@@ -17,8 +17,8 @@ import (
 type Report struct {
 	RolledBack    int
 	RolledForward int
-	// Problems lists files kept because removing or restoring them could
-	// not be proven safe.
+	// Problems lists safety refusals that keep files, and failures that
+	// leave an operation open for a retry (Retry is set).
 	Problems []Problem
 	// RemovedTemp lists stale temp files Recover deleted.
 	RemovedTemp []string
@@ -120,6 +120,9 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 		return report, err
 	}
 	groupID := rows[0].GroupID
+	// Only the roots the open rows still act under must resolve as they
+	// did; one only finished ops used may have changed since.
+	recorded = usedRoots(recorded, rows)
 	if j, err = j.includingRecorded(recorded); err != nil {
 		// The group stays open for a later recovery; others still replay.
 		first := rows[0]
@@ -169,9 +172,46 @@ func (j *Journal) recoverGroup(ctx context.Context, rows []sqlc.FileOp) (Report,
 	return report, err
 }
 
+// usedRoots keeps the recorded roots that some path of rows acts under:
+// for each path, the root whose recorded or resolved spelling is its
+// longest prefix, as the journal picks it. A broader root that merely
+// contains a nested one's paths is not used by them.
+func usedRoots(recorded []recordedRoot, rows []sqlc.FileOp) []recordedRoot {
+	used := make([]bool, len(recorded))
+	for _, row := range rows {
+		for _, p := range []string{row.Src, row.Dst, row.HoldPath, row.RecycleTo} {
+			if p == "" {
+				continue
+			}
+			best, bestLen := -1, -1
+			for i, r := range recorded {
+				for _, base := range []string{filepath.Clean(r.Path), r.Real} {
+					if _, ok := under(filepath.Clean(p), base); ok && len(base) > bestLen {
+						best, bestLen = i, len(base)
+					}
+				}
+			}
+			if best >= 0 {
+				used[best] = true
+			}
+		}
+	}
+	var out []recordedRoot
+	for i, r := range recorded {
+		if used[i] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // preJournalSubtitleTemp is the name the subtitle writer gave its temp files
 // before it ran on the journal.
 var preJournalSubtitleTemp = regexp.MustCompile(`^\.telecine-sub-[0-9]+\.tmp$`)
+
+// IsLegacySubtitleTempName reports whether name is a temp file name of the
+// subtitle writer from before the journal, which startup sweeps.
+func IsLegacySubtitleTempName(name string) bool { return preJournalSubtitleTemp.MatchString(name) }
 
 // removeStaleTemps deletes every regular *.telecine.tmp file under roots,
 // and every .telecine-sub-<digits>.tmp the subtitle writer left before it
@@ -209,7 +249,7 @@ func (j *Journal) removeStaleTemps(ctx context.Context) ([]string, error) {
 				if err := walk(p); err != nil {
 					errs = append(errs, err)
 				}
-			case e.Type().IsRegular() && (strings.HasSuffix(e.Name(), TempFileSuffix) || preJournalSubtitleTemp.MatchString(e.Name())):
+			case e.Type().IsRegular() && (strings.HasSuffix(e.Name(), TempFileSuffix) || IsLegacySubtitleTempName(e.Name())):
 				if _, dup := seen[p]; dup {
 					continue
 				}

@@ -49,7 +49,15 @@ func (OS) OpenDir(root, rel string) (Dir, error) {
 	}
 	d := &osDir{f: os.NewFile(uintptr(fd), "/")}
 	for i, part := range parts {
-		next, err := d.openDirAs(part, access(i == len(parts)-1))
+		last := i == len(parts)-1
+		next, err := d.openDirAs(part, access(last))
+		if last && errors.Is(err, fs.ErrPermission) {
+			// A directory the service may search but not read still serves
+			// every call on its entries; only listing and flushing it fail.
+			if next, err = d.openDirAs(part, searchDir); err == nil {
+				next.searchOnly = true
+			}
+		}
 		_ = d.Close()
 		if err != nil {
 			return nil, err
@@ -61,6 +69,18 @@ func (OS) OpenDir(root, rel string) (Dir, error) {
 
 type osDir struct {
 	f *os.File
+	// searchOnly is set on a directory opened only for search: its entries
+	// can be used, but it cannot be listed or flushed.
+	searchOnly bool
+}
+
+// entry checks that name is one entry of the directory, or "." for the
+// directory itself, as every call on a Dir requires.
+func (d *osDir) entry(op, name string) error {
+	if name == "" || name == ".." || strings.Contains(name, "/") {
+		return d.pathErr(op, name, unix.EINVAL)
+	}
+	return nil
 }
 
 func (d *osDir) fd() int { return int(d.f.Fd()) }
@@ -82,6 +102,9 @@ func other(dir Dir) (*osDir, error) {
 }
 
 func (d *osDir) Lstat(name string) (fs.FileInfo, error) {
+	if err := d.entry("lstat", name); err != nil {
+		return nil, err
+	}
 	var st unix.Stat_t
 	if err := unix.Fstatat(d.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, d.pathErr("lstat", name, err)
@@ -93,6 +116,9 @@ func (d *osDir) Lstat(name string) (fs.FileInfo, error) {
 }
 
 func (d *osDir) openat(op, name string, flags int, perm fs.FileMode) (*os.File, error) {
+	if err := d.entry(op, name); err != nil {
+		return nil, err
+	}
 	fd, err := unix.Openat(d.fd(), name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm.Perm()))
 	if err != nil {
 		return nil, d.pathErr(op, name, err)
@@ -143,6 +169,9 @@ func (f osFile) SetModTime(mtime time.Time) error {
 }
 
 func (d *osDir) Mkdir(name string, perm fs.FileMode) error {
+	if err := d.entry("mkdir", name); err != nil {
+		return err
+	}
 	if err := unix.Mkdirat(d.fd(), name, uint32(perm.Perm())); err != nil {
 		return d.pathErr("mkdir", name, err)
 	}
@@ -150,16 +179,8 @@ func (d *osDir) Mkdir(name string, perm fs.FileMode) error {
 }
 
 func (d *osDir) ChmodDir(name string, mode fs.FileMode) error {
-	var st unix.Stat_t
-	if err := unix.Fstatat(d.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return d.pathErr("chmod", name, err)
-	}
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFDIR:
-	case unix.S_IFLNK:
-		return d.pathErr("chmod", name, ErrSymlinkInPath)
-	default:
-		return d.pathErr("chmod", name, syscall.ENOTDIR)
+	if err := d.entry("chmod", name); err != nil {
+		return err
 	}
 	m := uint32(mode.Perm())
 	if mode&fs.ModeSetuid != 0 {
@@ -171,8 +192,68 @@ func (d *osDir) ChmodDir(name string, mode fs.FileMode) error {
 	if mode&fs.ModeSticky != 0 {
 		m |= unix.S_ISVTX
 	}
+	const bits = 0o7777
+	// The directory is pinned in a descriptor, so the type check and the
+	// chmod are of one inode, whatever replaces the entry meanwhile.
+	fd, err := unix.Openat(d.fd(), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == nil {
+		defer func() { _ = unix.Close(fd) }()
+		if err := unix.Fchmod(fd, m); err != nil {
+			return d.pathErr("chmod", name, err)
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return d.pathErr("chmod", name, err)
+		}
+		if err := keptMode(modeBits(&st)&bits, m); err != nil {
+			return d.pathErr("chmod", name, err)
+		}
+		return nil
+	}
+	var st unix.Stat_t
+	if serr := unix.Fstatat(d.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); serr != nil {
+		return d.pathErr("chmod", name, serr)
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+	case unix.S_IFLNK:
+		return d.pathErr("chmod", name, ErrSymlinkInPath)
+	default:
+		return d.pathErr("chmod", name, syscall.ENOTDIR)
+	}
+	if !errors.Is(err, unix.EACCES) {
+		return d.pathErr("chmod", name, err)
+	}
+	// A directory the service cannot read is changed by name, as it was
+	// checked just now.
 	if err := chmodAt(d.fd(), name, m); err != nil {
 		return d.pathErr("chmod", name, err)
+	}
+	if err := unix.Fstatat(d.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return d.pathErr("chmod", name, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return d.pathErr("chmod", name, syscall.ENOTDIR)
+	}
+	if err := keptMode(modeBits(&st)&bits, m); err != nil {
+		return d.pathErr("chmod", name, err)
+	}
+	return nil
+}
+
+// keptMode refuses a directory whose mode after a successful chmod grants
+// a permission the request did not, or lost a requested sticky bit, which
+// lets anyone who may write the directory remove others' entries. The
+// kernel may decline a bit without an error, as it does a setgid bit for
+// a caller outside the directory's group, and a filesystem may ignore
+// chmod altogether; a mode narrower than the one requested gives no one
+// access the source did not have.
+func keptMode(got, want uint32) error {
+	if extra := got & 0o777 &^ want; extra != 0 {
+		return fmt.Errorf("mode is %o, which grants %o beyond the %o requested", got, extra, want)
+	}
+	if want&unix.S_ISVTX != 0 && got&unix.S_ISVTX == 0 {
+		return fmt.Errorf("mode is %o, which lost the sticky bit of the %o requested", got, want)
 	}
 	return nil
 }
@@ -204,6 +285,9 @@ func (d *osDir) openDirAs(name string, access int) (*osDir, error) {
 }
 
 func (d *osDir) ReadDir() ([]fs.DirEntry, error) {
+	if d.searchOnly {
+		return nil, d.pathErr("readdir", ".", unix.EACCES)
+	}
 	if _, err := d.f.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
@@ -215,6 +299,9 @@ func (d *osDir) Link(oldName string, newDir Dir, newName string) error {
 	if err != nil {
 		return err
 	}
+	if err := errors.Join(d.entry("link", oldName), nd.entry("link", newName)); err != nil {
+		return err
+	}
 	if err := unix.Linkat(d.fd(), oldName, nd.fd(), newName, 0); err != nil {
 		return &os.LinkError{Op: "link", Old: d.path(oldName), New: nd.path(newName), Err: err}
 	}
@@ -224,6 +311,9 @@ func (d *osDir) Link(oldName string, newDir Dir, newName string) error {
 func (d *osDir) RenameNoReplace(oldName string, newDir Dir, newName string) error {
 	nd, err := other(newDir)
 	if err != nil {
+		return err
+	}
+	if err := errors.Join(d.entry("rename", oldName), nd.entry("rename", newName)); err != nil {
 		return err
 	}
 	err = renameatNoReplace(d.fd(), oldName, nd.fd(), newName)
@@ -238,6 +328,9 @@ func (d *osDir) Rename(oldName string, newDir Dir, newName string) error {
 	if err != nil {
 		return err
 	}
+	if err := errors.Join(d.entry("rename", oldName), nd.entry("rename", newName)); err != nil {
+		return err
+	}
 	if err := unix.Renameat(d.fd(), oldName, nd.fd(), newName); err != nil {
 		return &os.LinkError{Op: "rename", Old: d.path(oldName), New: nd.path(newName), Err: err}
 	}
@@ -246,6 +339,9 @@ func (d *osDir) Rename(oldName string, newDir Dir, newName string) error {
 
 // Remove unlinks a file or removes an empty directory, as os.Remove does.
 func (d *osDir) Remove(name string) error {
+	if err := d.entry("remove", name); err != nil {
+		return err
+	}
 	err := unix.Unlinkat(d.fd(), name, 0)
 	if err == nil {
 		return nil
@@ -261,13 +357,21 @@ func (d *osDir) Remove(name string) error {
 }
 
 func (d *osDir) RemoveDir(name string) error {
+	if err := d.entry("rmdir", name); err != nil {
+		return err
+	}
 	if err := unix.Unlinkat(d.fd(), name, unix.AT_REMOVEDIR); err != nil {
 		return d.pathErr("rmdir", name, err)
 	}
 	return nil
 }
 
-func (d *osDir) Sync() error { return d.f.Sync() }
+func (d *osDir) Sync() error {
+	if d.searchOnly {
+		return d.pathErr("fsync", ".", unix.EACCES)
+	}
+	return d.f.Sync()
+}
 
 func (d *osDir) Close() error { return d.f.Close() }
 

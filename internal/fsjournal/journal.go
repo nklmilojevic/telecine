@@ -1,6 +1,7 @@
 package fsjournal
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -86,9 +87,18 @@ func RecycleTo(bin string) OpOption {
 	return func(o *op) { o.bin, o.recycles = bin, true }
 }
 
+// Ancillary marks a Rename of a file the catalog does not name, such as a
+// subtitle beside a video. If a rollback cannot rename it back because
+// another file took its name, it is left where the group put it and
+// reported, and the rest of the group still rolls back.
+func Ancillary() OpOption {
+	return func(o *op) { o.ancillary = true }
+}
+
 // DirMode makes a MakeDir give its directory mode, with its setuid, setgid
-// and sticky bits, whatever the umask. The mode must let the owner write
-// and search the directory, so the group can fill and undo it.
+// and sticky bits, whatever the umask. The mode must let the owner read,
+// write and search the directory, so the group can fill and undo it. Only
+// MakeDir takes it.
 func DirMode(mode fs.FileMode) OpOption {
 	return func(o *op) { o.dirMode = &mode }
 }
@@ -101,6 +111,8 @@ type Journal struct {
 	raw   FS
 	fs    pathFS
 	roots []root
+	// configured are the roots WithRoots named, resolved by New.
+	configured []string
 	// rootErr names configured roots the journal refused to use.
 	rootErr error
 	clock   func() time.Time
@@ -118,11 +130,7 @@ func WithClock(clock func() time.Time) Option {
 // download directories and the recycle bin. Each root's own symbolic links
 // are resolved now; below a root none is followed.
 func WithRoots(roots ...string) Option {
-	return func(j *Journal) {
-		resolved, err := resolveRoots(roots)
-		j.roots = append(j.roots, resolved...)
-		j.rootErr = errors.Join(j.rootErr, err)
-	}
+	return func(j *Journal) { j.configured = append(j.configured, roots...) }
 }
 
 // New returns a Journal over st and fsys.
@@ -132,6 +140,7 @@ func New(st *store.Store, fsys FS, opts ...Option) *Journal {
 		opt(j)
 	}
 	j.raw = fsys
+	j.roots, j.rootErr = j.resolveRoots(j.configured)
 	j.fs = &rootedFS{fs: fsys, roots: j.roots}
 	return j
 }
@@ -142,7 +151,7 @@ func New(st *store.Store, fsys FS, opts ...Option) *Journal {
 func (j *Journal) including(paths []string) (*Journal, error) {
 	// Each is validated before it is compared: a spelling the journal
 	// refuses must not pass for a configured root it cleans to.
-	resolved, err := resolveRoots(paths)
+	resolved, err := j.resolveRoots(paths)
 	if err != nil {
 		return nil, err
 	}
@@ -161,6 +170,23 @@ func (j *Journal) including(paths []string) (*Journal, error) {
 	sortRoots(cp.roots)
 	cp.fs = &rootedFS{fs: j.raw, roots: cp.roots}
 	return &cp, nil
+}
+
+// RootResolver is implemented by an FS whose namespace is not the host's.
+// ResolveRoot takes an absolute root path, which may contain "..", and
+// returns the path it names with each ".." taken in that namespace, and
+// the directory its symbolic links lead to; or an error, such as for a
+// ".." out of a directory that is not there, that reads after the root.
+type RootResolver interface {
+	ResolveRoot(path string) (clean, real string, err error)
+}
+
+// resolveRoots resolves paths as roots of the journal's filesystem.
+func (j *Journal) resolveRoots(paths []string) ([]root, error) {
+	if r, ok := j.raw.(RootResolver); ok {
+		return resolveRootsWith(paths, r.ResolveRoot)
+	}
+	return resolveRoots(paths)
 }
 
 // recordedRoot is a root as a group recorded it: the prefix its paths use
@@ -341,6 +367,8 @@ type op struct {
 	// placedFromSrc is set on a remove_source whose keeper the same group
 	// placed from its source, so the keeper's digest is of the source's bytes.
 	placedFromSrc bool
+	// ancillary is set by Ancillary.
+	ancillary bool
 }
 
 func opFromRow(row sqlc.FileOp) (*op, error) {
@@ -369,6 +397,7 @@ func opFromRow(row sqlc.FileOp) (*op, error) {
 		recycle:    row.RecycleTo,
 		dstID:      dstID,
 		status:     status(row.Status),
+		ancillary:  row.Ancillary != 0,
 	}
 	o.stash = o.kind == KindRetire && o.src == o.dst
 	if row.PlaceMode == "copy" {
@@ -467,6 +496,9 @@ func (j *Journal) Settle(ctx context.Context, lock *MediaLock) (Report, error) {
 // it, then publishes it with a group's Rename. A temp file no group
 // published is deleted by the next Recover.
 func (j *Journal) CreateTemp(dir, base string) (File, string, error) {
+	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, filepath.Separator) {
+		return nil, "", fmt.Errorf("temp file base %q is not a file name", base)
+	}
 	var raw [8]byte
 	_, _ = rand.Read(raw[:])
 	path := tempPathFor(filepath.Join(filepath.Clean(dir), base+"."+hex.EncodeToString(raw[:])))
@@ -475,6 +507,13 @@ func (j *Journal) CreateTemp(dir, base string) (File, string, error) {
 		return nil, "", err
 	}
 	return f, path, nil
+}
+
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func newGroupID() string {
@@ -548,8 +587,8 @@ func (g *Group) Place(src, dst string, mode PlaceMode) {
 }
 
 // Rename renames the file at src to dst.
-func (g *Group) Rename(src, dst string) {
-	g.add(&op{kind: KindRename, src: src, dst: dst})
+func (g *Group) Rename(src, dst string, opts ...OpOption) {
+	g.add(withOptions(&op{kind: KindRename, src: src, dst: dst}, opts))
 }
 
 // MoveDir renames the directory at src to dst. Both must be on the same
@@ -608,11 +647,20 @@ func (g *Group) Intend(ctx context.Context) error {
 	if len(g.ops) == 0 {
 		return errors.New("group has no operations")
 	}
+	// The plan is built on copies: a failed Intend leaves the group as the
+	// caller built it, so it can be retried once the disk changes.
+	requested := g.ops
+	defer func() {
+		if g.stage == stageBuilding {
+			g.ops = requested
+		}
+	}()
 	ordered := make([]*op, 0, len(g.ops))
 	for _, destructive := range []bool{false, true} {
-		for _, o := range g.ops {
+		for _, o := range requested {
 			if o.kind.destructive() == destructive {
-				ordered = append(ordered, o)
+				cp := *o
+				ordered = append(ordered, &cp)
 			}
 		}
 	}
@@ -624,21 +672,27 @@ func (g *Group) Intend(ctx context.Context) error {
 		return err
 	}
 
+	left := make(map[string]*Identity, len(g.left))
 	for path := range g.left {
-		if slices.ContainsFunc(g.ops, func(o *op) bool { return o.src == path || o.dst == path }) {
+		// Compared as resolved root plus relative path: a configured root
+		// and its resolved spelling name the same files.
+		p := g.j.physical(path)
+		if slices.ContainsFunc(g.ops, func(o *op) bool {
+			_, below := under(p, g.j.physical(o.src))
+			return o.src == path || o.dst == path || p == g.j.physical(o.src) || p == g.j.physical(o.dst) || o.kind == KindMoveDir && below
+		}) {
 			return fmt.Errorf("%q is left by the group and cannot be changed by it", path)
 		}
 		id, _, err := captureIdentity(ctx, g.j.fs, path)
 		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
 			// A file the group cannot read, or that is gone, is not pinned:
 			// it never passes for one the group left.
-			delete(g.left, path)
 			continue
 		}
 		if err != nil {
 			return fmt.Errorf("left file: %w", err)
 		}
-		g.left[path] = &id
+		left[path] = &id
 	}
 
 	media := g.lock.Media()
@@ -668,6 +722,7 @@ func (g *Group) Intend(ctx context.Context) error {
 				Roots:       roots,
 				SrcIdentity: o.srcID.encode(),
 				DstIdentity: o.dstID.encode(),
+				Ancillary:   boolInt(o.ancillary),
 				CreatedAt:   now,
 			})
 			if err != nil {
@@ -686,7 +741,7 @@ func (g *Group) Intend(ctx context.Context) error {
 				}
 			}
 		}
-		for path, id := range g.left {
+		for path, id := range left {
 			if err := q.InsertFileOpLeftover(ctx, sqlc.InsertFileOpLeftoverParams{GroupID: g.id, Path: path, Identity: id.encode()}); err != nil {
 				return fmt.Errorf("record left file %q: %w", path, err)
 			}
@@ -696,19 +751,22 @@ func (g *Group) Intend(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	g.left = left
 	g.stage = stageIntended
 	return nil
 }
 
 // addParentDirs adds a make_dir op before the first op that needs each
 // missing parent of a destination, so rollback removes what the group made.
+// A parent the caller declared with MakeDir is moved there too.
 func (g *Group) addParentDirs() error {
-	made := make(map[string]bool)
+	explicit := make(map[string]*op)
 	for _, o := range g.ops {
 		if o.kind == KindMakeDir {
-			made[o.dst] = true
+			explicit[o.dst] = o
 		}
 	}
+	made := make(map[string]bool)
 	// moved maps the destination of each directory move seen so far to its
 	// source: what is below the destination then is what is below the
 	// source now.
@@ -723,14 +781,27 @@ func (g *Group) addParentDirs() error {
 		return at
 	}
 	out := make([]*op, 0, len(g.ops))
-	for _, o := range g.ops {
+	emitted := make(map[*op]bool)
+	var emit func(o *op) error
+	emit = func(o *op) error {
+		if emitted[o] {
+			return nil
+		}
+		emitted[o] = true
 		if !o.kind.destructive() {
 			root, err := g.j.rootOf(o.dst)
 			if err != nil {
 				return err
 			}
 			var missing []string
+			var declared *op
 			for d := filepath.Dir(o.dst); d != root && !made[d] && filepath.Dir(d) != d; d = filepath.Dir(d) {
+				if e := explicit[d]; e != nil {
+					// Declared by the caller: it comes first, with its own
+					// parents, wherever it was declared.
+					declared = e
+					break
+				}
 				info, ok, err := exists(g.j.fs, now(d))
 				if err != nil {
 					return err
@@ -746,6 +817,11 @@ func (g *Group) addParentDirs() error {
 				}
 				missing = append(missing, d)
 			}
+			if declared != nil {
+				if err := emit(declared); err != nil {
+					return err
+				}
+			}
 			for i := len(missing) - 1; i >= 0; i-- {
 				made[missing[i]] = true
 				out = append(out, &op{kind: KindMakeDir, dst: missing[i]})
@@ -754,7 +830,16 @@ func (g *Group) addParentDirs() error {
 		if o.kind == KindMoveDir {
 			moved[o.dst] = o.src
 		}
+		if o.kind == KindMakeDir {
+			made[o.dst] = true
+		}
 		out = append(out, o)
+		return nil
+	}
+	for _, o := range g.ops {
+		if err := emit(o); err != nil {
+			return err
+		}
 	}
 	g.ops = out
 	return nil
@@ -764,6 +849,19 @@ func (g *Group) validate(ctx context.Context) error {
 	fsys := g.j.fs
 	written := make(map[string]*op)
 	for _, o := range g.ops {
+		if o.ancillary && o.kind != KindRename {
+			return fmt.Errorf("%s of %q cannot be ancillary", o.kind, cmp.Or(o.src, o.dst))
+		}
+		if o.dirMode != nil && o.kind != KindMakeDir {
+			return fmt.Errorf("%s of %q cannot take a directory mode", o.kind, cmp.Or(o.src, o.dst))
+		}
+		if o.kind == KindRemoveDir {
+			if _, _, rel, err := locate(g.j.roots, o.src); err != nil {
+				return err
+			} else if rel == "." {
+				return fmt.Errorf("%q is a configured root and cannot be removed", o.src)
+			}
+		}
 		if base := o.mode &^ PreserveMeta; o.kind == KindPlace && base != PlaceLink && base != PlaceCopy {
 			return fmt.Errorf("unknown place mode %d for %q", o.mode, o.dst)
 		}
@@ -855,7 +953,11 @@ func (g *Group) validate(ctx context.Context) error {
 		return statIdentity(fsys, info), nil
 	}
 
-	recycled := make(map[string]bool)
+	// A recycle target must not be a path the group writes either.
+	recycled := make(map[string]bool, len(written))
+	for path := range written {
+		recycled[path] = true
+	}
 	for _, o := range g.ops {
 		switch {
 		case o.kind == KindMakeDir:
@@ -961,8 +1063,37 @@ func (g *Group) validate(ctx context.Context) error {
 				return fmt.Errorf("%q may be the same entry as keeper %q", d.src, k.dst)
 			}
 		}
+		// On a case-insensitive filesystem a case-only rename and a removal
+		// of either spelling name one entry: the removal would delete what
+		// the rename published.
+		for _, r := range g.ops {
+			if !r.caseOnly() || !strings.EqualFold(filepath.Base(d.src), filepath.Base(r.src)) {
+				continue
+			}
+			if d.srcID.SysID == "" || d.srcID.SysID != r.srcID.SysID {
+				continue
+			}
+			// Either path may spell the directory differently too.
+			same, err := sameDir(fsys, filepath.Dir(d.src), filepath.Dir(r.src))
+			if err != nil {
+				return err
+			}
+			if same {
+				return fmt.Errorf("%q is the entry the group renames to %q", d.src, r.dst)
+			}
+		}
 	}
 	return nil
+}
+
+// physical spells path as its root's resolved path plus the path below
+// it; a path outside every root is returned as it is.
+func (j *Journal) physical(path string) string {
+	real, _, rel, err := locate(j.roots, path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(real, rel)
 }
 
 // sameDir reports whether two directory paths resolve to one directory.
@@ -1060,11 +1191,19 @@ func (g *Group) Apply(ctx context.Context) error {
 			return fmt.Errorf("keeper %q does not hold the bytes of %q", o.dst, o.src)
 		}
 	}
+	for _, o := range g.ops {
+		if o.recycle != "" {
+			if err := g.j.probeRecycle(o); err != nil {
+				return err
+			}
+		}
+	}
 	g.stage = stageApplied
 	return nil
 }
 
-// Placed lists the destinations the group wrote, valid after Apply.
+// Placed lists the destinations of Place, Rename and MoveDir, valid after
+// Apply. Directories the group made are not listed.
 func (g *Group) Placed() []Placed {
 	var out []Placed
 	for _, o := range g.ops {
@@ -1220,14 +1359,15 @@ func (o *op) keepsSourceBytes() bool {
 // markPlacedKeepers flags each remove_source whose keeper the same group
 // placed from its source.
 func markPlacedKeepers(ops []*op) {
-	for _, o := range ops {
-		if o.kind != KindRemoveSource {
-			continue
+	placed := make(map[[2]string]bool)
+	for _, p := range ops {
+		if p.kind == KindPlace {
+			placed[[2]string{p.src, p.dst}] = true
 		}
-		for _, p := range ops {
-			if p.kind == KindPlace && p.src == o.src && p.dst == o.dst {
-				o.placedFromSrc = true
-			}
+	}
+	for _, o := range ops {
+		if o.kind == KindRemoveSource && placed[[2]string{o.src, o.dst}] {
+			o.placedFromSrc = true
 		}
 	}
 }
