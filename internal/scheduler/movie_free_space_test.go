@@ -65,7 +65,8 @@ func TestAMovieImportWaitsForRoomOnTheDisk(t *testing.T) {
 	if res, err := svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Blocked != 1 {
 		t.Fatalf("poll with room for the reserve but not the video = %+v, %v; want the import blocked", res, err)
 	}
-	if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "insufficient disk space") {
+	if state, msgs := jobOf(t, w, title); state != "import_blocked" || !strings.Contains(msgs, "insufficient disk space") ||
+		!strings.Contains(msgs, `"title":"Import blocked"`) {
 		t.Fatalf("job = %s %s, want blocked for disk space", state, msgs)
 	}
 	if rows := w.rows(`SELECT id FROM movie_files`); len(rows) != 0 {
