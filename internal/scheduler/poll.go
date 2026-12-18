@@ -159,7 +159,7 @@ func (s *Service) refreshActiveDownloadStatus(ctx context.Context) {
 				continue
 			}
 			if mt, ok := categoryMediaType(item, entry); ok {
-				// The category places it; the TV catalog is not needed.
+				// The category selects the adapter without a TV title lookup.
 				track(adapterFor(mt, movieA, tvA), sqlc.DownloadJob{})
 				continue
 			}
