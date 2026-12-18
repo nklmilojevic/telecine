@@ -35,8 +35,11 @@ type TelecineSupervisor struct {
 	logPath    string
 	port       int
 	sonarrPort int
-	tmdbURL    string
-	skyhookURL string
+	// controlPort is the sandbox's control API port, bound after the
+	// child starts: nothing the supervisor opens may take it.
+	controlPort int
+	tmdbURL     string
+	skyhookURL  string
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
@@ -58,6 +61,8 @@ type SupervisorConfig struct {
 	LogPath    string
 	TMDBURL    string
 	SkyHookURL string
+	// ControlPort is the port the control API is to listen on.
+	ControlPort int
 }
 
 // NewTelecineSupervisor allocates two free localhost TCP ports and returns an unstarted supervisor.
@@ -78,13 +83,14 @@ func NewTelecineSupervisor(cfg SupervisorConfig) (*TelecineSupervisor, error) {
 	}
 
 	return &TelecineSupervisor{
-		binPath:    cfg.BinPath,
-		dataDir:    cfg.DataDir,
-		logPath:    cfg.LogPath,
-		port:       port,
-		sonarrPort: sonarrPort,
-		tmdbURL:    cfg.TMDBURL,
-		skyhookURL: cfg.SkyHookURL,
+		binPath:     cfg.BinPath,
+		dataDir:     cfg.DataDir,
+		logPath:     cfg.LogPath,
+		port:        port,
+		sonarrPort:  sonarrPort,
+		controlPort: cfg.ControlPort,
+		tmdbURL:     cfg.TMDBURL,
+		skyhookURL:  cfg.SkyHookURL,
 	}, nil
 }
 
@@ -138,8 +144,8 @@ func (s *TelecineSupervisor) Start(ctx context.Context) error {
 		return fmt.Errorf("mkdir log dir: %w", err)
 	}
 
-	// Off the ports the child is to listen on.
-	proxy, stopProxy, err := startRefusingProxy(s.port, s.sonarrPort)
+	// Off the ports the child and the control API are to listen on.
+	proxy, stopProxy, err := startRefusingProxy(s.port, s.sonarrPort, s.controlPort)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("start the offline proxy: %w", err)
@@ -402,13 +408,15 @@ func listenAvoiding(exclude []int) (net.Listener, error) {
 // offlineEnv sends every HTTP request of the child that is not to this
 // machine to proxy, which refuses it, so a worker that starts before the
 // sandbox finishes configuring telecine cannot reach the internet. The
-// sandbox's own servers are on loopback.
+// sandbox's own servers are on loopback. REQUEST_METHOD is dropped too:
+// with it set, Go takes the child for a CGI request and refuses every
+// plain HTTP request rather than use HTTP_PROXY.
 func offlineEnv(env []string, proxy string) []string {
 	out := make([]string, 0, len(env)+6)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(name) {
-		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY":
+		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "REQUEST_METHOD":
 			continue
 		}
 		out = append(out, kv)

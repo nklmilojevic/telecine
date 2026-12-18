@@ -561,3 +561,40 @@ func TestTestsBelowADirectoryReplacedByASymlinkAreGone(t *testing.T) {
 		t.Errorf("tests through a linked root = %v, want %v", got, want)
 	}
 }
+
+// The experiments the toolchain enables by default for a target are on in
+// its builds: a test behind one of them runs there, and narrowing it to
+// Linux loses its macOS builds.
+func TestATestBehindADefaultExperimentIsNarrowedLikeAnyOther(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	old := parse(t, "a", "//go:build goexperiment.jsonv2\n\n"+src)
+	if old[0].runs == 0 {
+		t.Fatal("a test behind goexperiment.jsonv2 runs nowhere")
+	}
+	checkReport(t, compare(old, parse(t, "a", "//go:build goexperiment.jsonv2 && linux\n\n"+src)), 0, map[string][]string{"changed": {"a:p.TestX"}})
+	checkReport(t, compare(old, parse(t, "a", src)), 1, nil)
+}
+
+// A test split into one declaration per platform file, each with the same
+// body, runs everywhere it ran; a split that leaves a platform out, or
+// whose variants differ, does not keep it.
+func TestATestSplitAcrossPlatformFilesIsKept(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	at := func(name, src string) []fn {
+		t.Helper()
+		fns, err := parseFile(filepath.Dir(name), name, []byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fns
+	}
+	old := at("a/x_test.go", src)
+	split := slices.Concat(at("a/x_linux_test.go", src), at("a/x_darwin_test.go", src))
+	checkReport(t, compare(old, split), 1, nil)
+	// And back again.
+	checkReport(t, compare(split, old), 1, nil)
+	partial := slices.Concat(at("a/x_linux_test.go", src), at("a/x_darwin_test.go", "//go:build amd64\n\n"+src))
+	checkReport(t, compare(old, partial), 0, map[string][]string{"changed": {"a:p.TestX"}})
+	edited := slices.Concat(at("a/x_linux_test.go", src), at("a/x_darwin_test.go", strings.Replace(src, `"x"`, `"y"`, 1)))
+	checkReport(t, compare(old, edited), 0, map[string][]string{"changed": {"a:p.TestX"}, "added": {"a:p.TestX"}})
+}

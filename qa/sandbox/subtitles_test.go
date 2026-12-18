@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -157,6 +159,7 @@ func TestTheSandboxProxyRefusesEveryRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(stop)
 	proxyURL, err := url.Parse(proxy)
 	if err != nil {
 		t.Fatal(err)
@@ -188,5 +191,42 @@ func TestTheSandboxProxyRefusesEveryRequest(t *testing.T) {
 	if resp, err := client.Get(upstream.URL); err == nil {
 		_ = resp.Body.Close()
 		t.Fatalf("the stopped proxy answered %d", resp.StatusCode)
+	}
+}
+
+// A child started from a CGI-looking environment still reaches loopback
+// directly and the internet only through the refusing proxy: Go's HTTP
+// client refuses HTTP_PROXY outright when REQUEST_METHOD is set.
+func TestTheOfflineChildIsNotACGIRequest(t *testing.T) {
+	if urls := os.Getenv("QA_SANDBOX_PROXY_CHILD"); urls != "" {
+		for _, u := range strings.Fields(urls) {
+			resp, err := http.Get(u)
+			if err != nil {
+				fmt.Printf("%s error %v\n", u, err)
+				continue
+			}
+			_ = resp.Body.Close()
+			fmt.Printf("%s %d\n", u, resp.StatusCode)
+		}
+		return
+	}
+	local := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer local.Close()
+	proxy, stop, err := startRefusingProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stop)
+	const remote = "http://telecine-qa.invalid/"
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTheOfflineChildIsNotACGIRequest$")
+	cmd.Env = append(offlineEnv(append(os.Environ(), "REQUEST_METHOD=GET"), proxy), "QA_SANDBOX_PROXY_CHILD="+local.URL+" "+remote)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+	for _, want := range []string{local.URL + " 200", remote + " 403"} {
+		if !strings.Contains(string(out), want+"\n") {
+			t.Errorf("the child said\n%s\nwant %q", out, want)
+		}
 	}
 }

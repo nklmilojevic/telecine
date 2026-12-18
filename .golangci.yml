@@ -26,7 +26,7 @@ linters:
           msg: test-only lock hook; production code must not wait for contention
         - pattern: ^os\.(Root\.)?(Rename|Remove|RemoveAll|Link|Symlink)$
           msg: change library files through internal/fsjournal
-        - pattern: ^(sqlc\.Queries\.(GetHistoryEvent|ListAllHistory|ListHistory.*)|scheduler\.Service\.loadHistory.*)$
+        - pattern: ^(sqlc\.Queries\.(CountHistory|GetHistoryEvent|ListAllHistory|ListHistory.*)|scheduler\.Service\.loadHistory.*)$
           msg: history is not a download's authority; only loadDecisionState and loadTVDecisionState read it
     gocritic:
       disabled-checks:

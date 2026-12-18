@@ -153,6 +153,18 @@ func TestABulkQueueRemovalThatFailsStillNamesWhatWasRefused(t *testing.T) {
 		queueIDs = append(queueIDs, scheduler.QueueItemID(clientID, c.id))
 	}
 
+	// The trailing item's job is read before and after: a handler that
+	// went on past the failure would have its refusal written to it.
+	jobRow := func(downloadID string) string {
+		t.Helper()
+		var state, messages, updated string
+		if err := h.store.WriterDB().QueryRowContext(ctx, `SELECT state, status_messages, updated_at FROM download_jobs WHERE download_id = ?`, downloadID).Scan(&state, &messages, &updated); err != nil {
+			t.Fatal(err)
+		}
+		return state + " " + messages + " " + updated
+	}
+	firstBefore, trailingBefore := jobRow("ARRIVAL.A"), jobRow("ARRIVAL.C")
+
 	rec := h.doRaw(t, http.MethodDelete, "/api/v3/queue/bulk?removeFromClient=true", BulkDeleteRequest{IDs: queueIDs}, true)
 	body := rec.Body.String()
 	if rec.Code != http.StatusInternalServerError {
@@ -169,5 +181,11 @@ func TestABulkQueueRemovalThatFailsStillNamesWhatWasRefused(t *testing.T) {
 	// The batch stops at the failure.
 	if strings.Contains(body, fmt.Sprintf("queue item %d", queueIDs[2])) {
 		t.Errorf("the error %s names queue item %d, after the failure", body, queueIDs[2])
+	}
+	if jobRow("ARRIVAL.A") == firstBefore {
+		t.Errorf("the first job is still %s: its refusal is not recorded on it", firstBefore)
+	}
+	if after := jobRow("ARRIVAL.C"); after != trailingBefore {
+		t.Errorf("the trailing job went from %s to %s: the batch went on past the failure", trailingBefore, after)
 	}
 }
