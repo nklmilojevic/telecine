@@ -124,11 +124,12 @@ func run() int {
 	}
 
 	supervisor, err := NewTelecineSupervisor(SupervisorConfig{
-		BinPath:    absBin,
-		DataDir:    configDir,
-		LogPath:    filepath.Join(absWorkDir, "telecine.log"),
-		TMDBURL:    metaSrv.TMDBBaseURL(),
-		SkyHookURL: metaSrv.SkyHookBaseURL(),
+		BinPath:     absBin,
+		DataDir:     configDir,
+		LogPath:     filepath.Join(absWorkDir, "telecine.log"),
+		TMDBURL:     metaSrv.TMDBBaseURL(),
+		SkyHookURL:  metaSrv.SkyHookBaseURL(),
+		ControlPort: controlPort,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sandbox: init telecine supervisor: %v\n", err)

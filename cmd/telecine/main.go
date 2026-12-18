@@ -22,6 +22,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/api/prowlarr"
 	"github.com/nklmilojevic/telecine/internal/api/sonarr"
+	"github.com/nklmilojevic/telecine/internal/api/sonarrqueue"
 	v3 "github.com/nklmilojevic/telecine/internal/api/v3"
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/decision"
@@ -655,58 +656,7 @@ func (a *tvCommandAdapter) ListTasks(_ context.Context) []sonarr.TaskResource {
 
 func (a *tvCommandAdapter) ListQueue(ctx context.Context) ([]sonarr.QueueEntry, error) {
 	a.svc.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
-	items := a.svc.ListTVQueue()
-	now := time.Now().UTC()
-	out := make([]sonarr.QueueEntry, 0, len(items))
-	for _, item := range items {
-		var added *time.Time
-		if !item.AddedAt.IsZero() {
-			t := item.AddedAt.UTC()
-			added = &t
-		}
-		var serPtr *int64
-		if item.SeriesID > 0 {
-			sid := item.SeriesID
-			serPtr = &sid
-		}
-		var epPtr *int64
-		if len(item.EpisodeIDs) > 0 {
-			eid := item.EpisodeIDs[0]
-			epPtr = &eid
-		}
-		var timeLeft *time.Duration
-		var estCompletion *time.Time
-		if item.TimeLeft != nil && *item.TimeLeft > 0 {
-			tl := *item.TimeLeft
-			timeLeft = &tl
-			est := now.Add(tl).UTC()
-			estCompletion = &est
-		}
-		out = append(out, sonarr.QueueEntry{
-			ID:                  item.QueueID,
-			DownloadClientID:    item.DownloadClientID,
-			Title:               item.Title,
-			Protocol:            item.Protocol,
-			Indexer:             item.Indexer,
-			OutputPath:          item.OutputPath,
-			Size:                item.Size,
-			SizeLeft:            item.SizeLeft,
-			TimeLeft:            timeLeft,
-			EstimatedCompletion: estCompletion,
-			Added:               added,
-			State:               item.State,
-			Status:              item.Status,
-			ClientStatus:        item.ClientStatus,
-			ClientStatusDetail:  item.ClientStatusDetail,
-			StatusMessages:      item.StatusMessages,
-			DownloadID:          item.ID,
-			SeriesID:            serPtr,
-			EpisodeID:           epPtr,
-			SeasonNumber:        item.SeasonNumber,
-			Quality:             item.Quality,
-		})
-	}
-	return out, nil
+	return sonarrqueue.Entries(a.svc.ListTVQueue(), time.Now().UTC()), nil
 }
 
 func (a *tvCommandAdapter) RemoveQueueItem(ctx context.Context, id int64, removeFromClient, blocklist bool) error {

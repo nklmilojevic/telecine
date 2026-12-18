@@ -59,6 +59,7 @@ func MissingFiles(snap Snapshot, destHasProfile func() (bool, error)) ([]migrati
 		if cause := migrationfiles.Cause(fullPath, roots); cause != "" {
 			missing = append(missing, migrationfiles.MissingFile{
 				Title: fmt.Sprintf("%s season %d", snap.Series[i].Title, ef.SeasonNumber), Path: fullPath, Cause: cause,
+				SourceParentID: ef.SeriesID, SourceFileID: ef.ID,
 			})
 		}
 	}

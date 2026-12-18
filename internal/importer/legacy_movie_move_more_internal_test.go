@@ -225,12 +225,15 @@ func TestARepointedMovieFolderIsNotMarkedUnverified(t *testing.T) {
 	if r := e.startup(""); !e.keyGone(legacyMoveKey) {
 		t.Fatalf("the move was not resolved: %+v", r.Problems)
 	}
-	kept, err := e.st.ReadQueries().ListKeptByLegacyRecoveryForMedia(e.ctx, sqlc.ListKeptByLegacyRecoveryForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: 1})
+	kept, err := e.st.ReadQueries().ListKeptByLegacyRecovery(e.ctx, string(fsjournal.MediaMovie))
 	if err != nil {
 		t.Fatal(err)
 	}
 	keptOrig := false
 	for _, k := range kept {
+		if k.MediaID != 1 {
+			continue
+		}
 		if k.Kind == string(fsjournal.KindRemoveDir) && k.Dst == dest {
 			t.Fatalf("the verified folder %q the movie now names is marked unverified: %+v", dest, kept)
 		}

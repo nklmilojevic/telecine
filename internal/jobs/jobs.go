@@ -156,12 +156,15 @@ func Transition(ctx context.Context, q *sqlc.Queries, id int64, ev domain.Downlo
 // is on disk when it returns.
 func TransitionDurable(ctx context.Context, st *store.Store, id int64, ev domain.DownloadJobEvent, observed string, now time.Time) (sqlc.DownloadJob, error) {
 	var out sqlc.DownloadJob
-	err := st.WithDurableTx(ctx, func(q *sqlc.Queries) error {
+	if err := st.WithDurableTx(ctx, func(q *sqlc.Queries) error {
 		var err error
 		out, err = Transition(ctx, q, id, ev, observed, now)
 		return err
-	})
-	return out, err
+	}); err != nil {
+		// What the transaction read is not on disk.
+		return sqlc.DownloadJob{}, err
+	}
+	return out, nil
 }
 
 // apply writes what the machine decides for job as read. The update is a
@@ -226,8 +229,10 @@ func checkFiles(ctx context.Context, q *sqlc.Queries, job sqlc.DownloadJob, ev d
 // job bound to that generation; else the open job still waiting for one,
 // which a transition will bind; else the newest job of unknown generation
 // that is neither removed nor gone, matched but never bound: an import
-// recorded before generations were, never removed, or a job the user
-// ignored before the client named a generation, which stays ignored.
+// recorded before generations were, never removed, a job the user ignored
+// before the client named a generation, which stays ignored, or, while the
+// client still names none, one that failed: a failure cannot bind it, so
+// an item with a generation gets a job of its own.
 // sql.ErrNoRows when none is the item.
 func Find(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID, generation string) (sqlc.DownloadJob, error) {
 	id := NormalizeDownloadID(downloadID)
@@ -241,7 +246,7 @@ func Find(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID, gene
 	if !errors.Is(err, sql.ErrNoRows) {
 		return job, err
 	}
-	return q.GetNewestKnownUnboundDownloadJob(ctx, sqlc.GetNewestKnownUnboundDownloadJobParams{ClientID: clientID, DownloadID: id})
+	return q.GetNewestKnownUnboundDownloadJob(ctx, sqlc.GetNewestKnownUnboundDownloadJobParams{ClientID: clientID, DownloadID: id, ListedGeneration: generation})
 }
 
 // Details are what a job shows, apart from where it is in its lifecycle.

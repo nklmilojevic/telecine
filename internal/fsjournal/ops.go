@@ -740,6 +740,13 @@ func (j *Journal) publishRecycled(ctx context.Context, o *op, held fs.FileInfo) 
 		if ferr != nil {
 			return ferr
 		}
+		// The staging name is recorded before the file exists, so a
+		// crash before its inode is recorded leaves a file recovery
+		// knows it named.
+		o.recycleID, o.recycleTmp = Identity{}, tmp
+		if err := j.recordRecycleIdentity(ctx, o); err != nil {
+			return err
+		}
 		_, err = copyAtomic(ctx, fsys, o.hold, o.recycle, tmp, o.srcID, copyPreserve, func(sysID string) error {
 			// Recorded before any byte is written, so a retry can tell the
 			// temp file this op made from one it did not.
@@ -1072,16 +1079,28 @@ func (j *Journal) removeTemp(o *op, path string) error {
 }
 
 // removeRecycleTemp removes the temp file an interrupted recycle copy of
-// op o left, once its recorded identity proves the op made it. Anything
-// else at that name is not the op's own and is left as it is.
+// op o left, once its recorded identity proves the op made it. A copy
+// cut short before its inode was recorded wrote no byte yet: an empty file
+// at the staging name it recorded holds nothing to keep. Anything else at
+// that name is not the op's own and is left as it is. A stage it
+// recorded that is gone already may be gone by a removal of its own whose
+// flush failed: its folder is flushed again, so the stage cannot come
+// back once nothing records it.
 func (j *Journal) removeRecycleTemp(o *op) error {
 	tmp := o.recycleTmp
 	if tmp == "" {
 		tmp = opTempPath(o.recycle, o.id)
 	}
 	info, ok, err := exists(j.fs, tmp)
-	if err != nil || !ok || !info.Mode().IsRegular() || !o.recycleID.sameInode(j.fs, info) {
+	if err == nil && !ok && (o.recycleTmp != "" || !o.recycleID.isZero()) {
+		return syncNearest(j.fs, filepath.Dir(tmp))
+	}
+	if err != nil || !ok || !info.Mode().IsRegular() {
 		return err
+	}
+	named := o.recycleTmp != "" && o.recycleID.isZero() && info.Size() == 0
+	if !named && !o.recycleID.sameInode(j.fs, info) {
+		return nil
 	}
 	if err := j.fs.Remove(tmp); err != nil {
 		return err
@@ -1555,6 +1574,25 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 			}
 			if kept {
 				result = statusAborted
+				// A copy into the bin the refusal cut short is the op's to
+				// remove: once the op is closed nothing records it. One that
+				// cannot be removed yet leaves the op open for a retry. An op
+				// that recorded neither a staging name nor a copy's identity
+				// staged nothing, and its bin is not looked at. A bin whose
+				// folders became links or left the roots is not followed:
+				// what is there stays, and the refusal says so.
+				if o.recycle != "" && (o.recycleTmp != "" || !o.recycleID.isZero()) {
+					err := j.removeRecycleTemp(o)
+					if errors.Is(err, ErrSymlinkInPath) || errors.Is(err, ErrOutsideRoots) {
+						p := &report.Problems[len(report.Problems)-1]
+						p.Reason += fmt.Sprintf("; its recycle staging file was left as it is: %v", err)
+						err = nil
+					}
+					if err != nil {
+						report.Problems[len(report.Problems)-1].Retry = true
+						return pending(err)
+					}
+				}
 			}
 		}
 		if err := j.finish(ctx, o, result); err != nil {

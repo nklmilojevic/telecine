@@ -590,3 +590,66 @@ func TestALeftFileIsPinnedAsItWasAtIntend(t *testing.T) {
 		t.Fatalf("left identity holds the replacement's content: %v, %v", ok, err)
 	}
 }
+
+// A group that rolls back records nothing it left: only a committed
+// group's leftovers are read, and each failed retry would add rows.
+func TestAGroupThatRollsBackRecordsNoLeftFiles(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/R/movie.mkv", "release")
+	extra := e.write("downloads/R/extra.mkv", "extra")
+	g := e.begin()
+	g.Place(src, e.path("library/M/movie.mkv"), fsjournal.PlaceLink)
+	g.RemoveSource(src, e.path("library/M/movie.mkv"))
+	g.Leave(extra)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := e.st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM file_op_leftovers`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("a rolled-back group recorded %d left files", n)
+	}
+	assertContent(t, src, "release")
+	assertContent(t, extra, "extra")
+}
+
+// The left files are recorded in the commit's own transaction: a commit
+// whose catalog write fails records none, and the group rolls back.
+func TestACommitWhoseCatalogWriteFailsRecordsNoLeftFiles(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("downloads/R/movie.mkv", "release")
+	extra := e.write("downloads/R/extra.mkv", "extra")
+	g := e.begin()
+	g.Place(src, e.path("library/M/movie.mkv"), fsjournal.PlaceLink)
+	g.RemoveSource(src, e.path("library/M/movie.mkv"))
+	g.Leave(extra)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("catalog write failed")
+	if err := g.Commit(ctx, func(*sqlc.Queries) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("commit: %v, want the catalog write's failure", err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := e.st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM file_op_leftovers`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("a commit that failed recorded %d left files", n)
+	}
+	assertContent(t, src, "release")
+	assertContent(t, extra, "extra")
+}

@@ -1297,7 +1297,9 @@ func applyMovieFiles(
 		}
 		if cause := migrationfiles.Cause(fullPath, roots); cause != "" {
 			report.MovieFiles.Skipped++
-			report.MissingFiles = append(report.MissingFiles, migrationfiles.MissingFile{Title: titles[mf.MovieID], Path: fullPath, Cause: cause})
+			report.MissingFiles = append(report.MissingFiles, migrationfiles.MissingFile{
+				Title: titles[mf.MovieID], Path: fullPath, Cause: cause, SourceParentID: mf.MovieID, SourceFileID: mf.ID,
+			})
 			continue
 		}
 

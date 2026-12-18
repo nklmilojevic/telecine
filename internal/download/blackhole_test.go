@@ -120,8 +120,9 @@ func TestBlackholeTestAddScanAndRemove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetItems() error = %v", err)
 	}
-	if len(items1) != 2 {
-		t.Fatalf("len(items) = %d, want 2: %+v", len(items1), items1)
+	// The partial folder is listed as downloading, not left out.
+	if len(items1) != 3 {
+		t.Fatalf("len(items) = %d, want 3: %+v", len(items1), items1)
 	}
 
 	// Deterministic IDs across repeated GetItems calls
@@ -129,16 +130,29 @@ func TestBlackholeTestAddScanAndRemove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second GetItems() error = %v", err)
 	}
-	if items1[0].DownloadID != items2[0].DownloadID || items1[1].DownloadID != items2[1].DownloadID {
+	if len(items2) != len(items1) || items1[0].DownloadID != items2[0].DownloadID || items1[1].DownloadID != items2[1].DownloadID || items1[2].DownloadID != items2[2].DownloadID {
 		t.Fatalf("non-deterministic IDs: %+v vs %+v", items1, items2)
 	}
 
 	byTitle := make(map[string]DownloadItem, len(items1))
 	for _, it := range items1 {
 		byTitle[it.Title] = it
+		if it.Title == "Partial.Movie" {
+			if it.Status != ItemStatusDownloading || it.CanMoveFiles || !it.CanBeRemoved {
+				t.Fatalf("partial item state: %+v, want downloading and not movable", it)
+			}
+			// Its progress is unknown: none of its bytes count as done.
+			if it.TotalSize == 0 || it.RemainingSize != it.TotalSize {
+				t.Fatalf("partial item sizes: %+v, want all of a nonempty size remaining", it)
+			}
+			continue
+		}
 		if it.Status != ItemStatusCompleted || !it.CanMoveFiles || !it.CanBeRemoved {
 			t.Fatalf("unexpected item state: %+v", it)
 		}
+	}
+	if _, ok := byTitle["Partial.Movie"]; !ok {
+		t.Fatalf("items %+v, want the partial folder listed", items1)
 	}
 	if byTitle["Completed.Movie.2024"].TotalSize != 1234 || byTitle["Completed.Movie.2024"].OutputPath != completedDir {
 		t.Fatalf("dir item = %+v", byTitle["Completed.Movie.2024"])

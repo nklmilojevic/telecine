@@ -426,6 +426,11 @@ const (
 	DownloadJobIgnore DownloadJobEvent = "ignore"
 	// DownloadJobVanish: the client no longer lists the job's item.
 	DownloadJobVanish DownloadJobEvent = "vanish"
+	// DownloadJobRemovalRefused: the client refused an authorised removal
+	// and deleted nothing (the item is not ready, or would reach the
+	// library), or a user's removal of an item of unknown generation was
+	// cut short and is not replayed. The item stays where it is.
+	DownloadJobRemovalRefused DownloadJobEvent = "removal_refused"
 )
 
 // AllDownloadJobEvents lists every DownloadJobEvent.
@@ -434,7 +439,7 @@ func AllDownloadJobEvents() []DownloadJobEvent {
 		DownloadJobListed, DownloadJobClientCompleted, DownloadJobImportStarted, DownloadJobImportCommitted,
 		DownloadJobImportFailed, DownloadJobClientResumed, DownloadJobAuthorise, DownloadJobClientRemoved,
 		DownloadJobProofLost, DownloadJobClientFailed, DownloadJobFailedCleanup, DownloadJobUserRemove,
-		DownloadJobIgnore, DownloadJobVanish,
+		DownloadJobIgnore, DownloadJobVanish, DownloadJobRemovalRefused,
 	}
 }
 
@@ -515,6 +520,9 @@ var downloadJobTransitions = map[DownloadJobEvent]map[DownloadJobState]DownloadJ
 		m[DownloadJobRemovalAuthorised] = DownloadJobIgnored
 		return m
 	}(),
+	// A refused removal ends its authority, and the job is what it was
+	// left as: imported once an import of it committed, else failed (Next).
+	DownloadJobRemovalRefused: {DownloadJobRemovalAuthorised: DownloadJobImported},
 	DownloadJobVanish: func() map[DownloadJobState]DownloadJobState {
 		m := allTo(removable, DownloadJobGone)
 		// The item went while its removal was authorised: the removal
@@ -614,6 +622,13 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 			// its client.
 			next.Removal = ""
 		}
+	case DownloadJobRemovalRefused:
+		// Neither state imports the item again or removes it unasked: the
+		// user removes it again, or dismisses it, from the queue.
+		if !j.Imported {
+			next.State = DownloadJobFailed
+		}
+		next.Removal = ""
 	case DownloadJobProofLost:
 		if j.Removal != DownloadJobRemovalImport {
 			return j, fmt.Errorf("%w: a %s removal is not proof that can be lost", ErrInvalidStateTransition, j.Removal)

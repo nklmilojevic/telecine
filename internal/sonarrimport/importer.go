@@ -1532,6 +1532,7 @@ func applyEpisodeFiles(
 			report.Counts.EpisodeFiles.Skipped++
 			report.MissingFiles = append(report.MissingFiles, migrationfiles.MissingFile{
 				Title: fmt.Sprintf("%s season %d", titles[ef.SeriesID], ef.SeasonNumber), Path: fullPath, Cause: cause,
+				SourceParentID: ef.SeriesID, SourceFileID: ef.ID,
 			})
 			skipped[ef.ID] = struct{}{}
 			continue

@@ -13,8 +13,9 @@ import (
 	"github.com/nklmilojevic/telecine/internal/importer"
 )
 
-// Today's stores for unfinished file operations. Phase 4 moves all of them
-// into file_ops.
+// Legacy stores for unfinished file operations, which an upgraded database
+// may still hold; the journal's own are the file_ops rows still in intent
+// or applied.
 const (
 	pendingCleanupPrefix   = "importer:pending_cleanup:"
 	pendingMovieMovePrefix = "pending_movie_move:"
@@ -81,7 +82,31 @@ SELECT cache_key, payload_json FROM metadata_cache WHERE cache_key LIKE 'tv:pend
 			}
 		}
 	}
-	return ops, rows.Err()
+	if err := rows.Err(); err != nil {
+		return ops, err
+	}
+	return ops, loadOpenJournalOps(ctx, db, ops.open)
+}
+
+// loadOpenJournalOps adds every journal operation recovery has not finished
+// or rolled back, keyed by its id.
+func loadOpenJournalOps(ctx context.Context, db *sql.DB, open map[string]string) error {
+	rows, err := db.QueryContext(ctx, `SELECT id, group_id, kind, status, src, dst FROM file_ops WHERE status IN ('intent', 'applied') ORDER BY id`)
+	if err != nil {
+		return fmt.Errorf("list open journal operations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			id                            int64
+			group, kind, status, src, dst string
+		)
+		if err := rows.Scan(&id, &group, &kind, &status, &src, &dst); err != nil {
+			return fmt.Errorf("scan open journal operation: %w", err)
+		}
+		open[fmt.Sprintf("file_ops %d %s", id, kind)] = fmt.Sprintf("journal operation of group %s still %s: %q -> %q", group, status, src, dst)
+	}
+	return rows.Err()
 }
 
 func decodePendingCleanup(key, raw string) ([]pendingCleanup, error) {

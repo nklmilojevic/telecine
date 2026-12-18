@@ -780,11 +780,6 @@ func (g *Group) Intend(ctx context.Context) error {
 				}
 			}
 		}
-		for path, id := range left {
-			if err := q.InsertFileOpLeftover(ctx, sqlc.InsertFileOpLeftoverParams{GroupID: g.id, Path: path, Identity: id.encode()}); err != nil {
-				return fmt.Errorf("record left file %q: %w", path, err)
-			}
-		}
 		return nil
 	})
 	if err != nil {
@@ -1351,6 +1346,14 @@ func (g *Group) Commit(ctx context.Context, fn func(q *sqlc.Queries) error) erro
 		}
 		if n != int64(len(g.ops)) {
 			return fmt.Errorf("commit group %s: %d of %d ops were pending", g.id, n, len(g.ops))
+		}
+		// What the group left, as Intend pinned it, is recorded only by a
+		// group that commits: only a committed group's leftovers are ever
+		// read, and a group that rolls back would leave unusable rows.
+		for path, id := range g.left {
+			if err := q.InsertFileOpLeftover(ctx, sqlc.InsertFileOpLeftoverParams{GroupID: g.id, Path: path, Identity: id.encode()}); err != nil {
+				return fmt.Errorf("record left file %q: %w", path, err)
+			}
 		}
 		if fn != nil {
 			return fn(q)

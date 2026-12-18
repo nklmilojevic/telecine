@@ -37,6 +37,10 @@ WHERE key LIKE 'importer:pending_cleanup:%' OR key LIKE 'pending_movie_move:%'
 ORDER BY key`,
 	"history":       `SELECT * FROM history ORDER BY id`,
 	"download_jobs": `SELECT * FROM download_jobs ORDER BY id`,
+	// The journal: its operations, placements included, and the leftover
+	// receipts it keys by group and path.
+	"file_ops":          `SELECT * FROM file_ops ORDER BY id`,
+	"file_op_leftovers": `SELECT group_id || ' ' || path AS key, * FROM file_op_leftovers ORDER BY group_id, path`,
 	"metadata_cache": `SELECT cache_key, payload_json FROM metadata_cache
 WHERE cache_key LIKE 'movie:download_%' OR cache_key LIKE 'tv:download_%' OR cache_key LIKE 'tv:pending_%'
 ORDER BY cache_key`,

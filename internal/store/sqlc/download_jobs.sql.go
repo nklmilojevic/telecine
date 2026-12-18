@@ -327,20 +327,28 @@ func (q *Queries) GetDownloadJobByGeneration(ctx context.Context, arg GetDownloa
 }
 
 const getNewestKnownUnboundDownloadJob = `-- name: GetNewestKnownUnboundDownloadJob :one
-SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id FROM download_jobs
-WHERE client_id = ? AND download_id = ? AND generation = ''
-  AND state NOT IN ('removed', 'gone')
-ORDER BY id DESC
-LIMIT 1
+SELECT j.id, j.client_id, j.download_id, j.generation, j.origin, j.media_type, j.movie_id, j.series_id, j.episode_ids, j.season_number, j.release_title, j.protocol, j.indexer, j.quality_json, j.size, j.output_path, j.grab_json, j.state, j.removal, j.plan_json, j.status_messages, j.added_at, j.created_at, j.updated_at, j.imported_at, j.removed_at, j.client_download_id FROM download_jobs j
+WHERE j.id = (
+    SELECT n.id FROM download_jobs n
+    WHERE n.client_id = ?1 AND n.download_id = ?2 AND n.generation = ''
+      AND n.state NOT IN ('removed', 'gone')
+    ORDER BY n.id DESC
+    LIMIT 1)
+  AND NOT (j.state = 'failed' AND ?3 <> '')
 `
 
 type GetNewestKnownUnboundDownloadJobParams struct {
-	ClientID   int64  `json:"client_id"`
-	DownloadID string `json:"download_id"`
+	ClientID         int64       `json:"client_id"`
+	DownloadID       string      `json:"download_id"`
+	ListedGeneration interface{} `json:"listed_generation"`
 }
 
+// The newest job of unknown generation under the ID. A failed one is the
+// item's only while the client still names no generation: once it names
+// one, that item gets its own job, and an older job under the ID, which
+// came before the failed one, is not it either.
 func (q *Queries) GetNewestKnownUnboundDownloadJob(ctx context.Context, arg GetNewestKnownUnboundDownloadJobParams) (DownloadJob, error) {
-	row := q.db.QueryRowContext(ctx, getNewestKnownUnboundDownloadJob, arg.ClientID, arg.DownloadID)
+	row := q.db.QueryRowContext(ctx, getNewestKnownUnboundDownloadJob, arg.ClientID, arg.DownloadID, arg.ListedGeneration)
 	var i DownloadJob
 	err := row.Scan(
 		&i.ID,
@@ -423,9 +431,12 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 const listLiveDownloadJobs = `-- name: ListLiveDownloadJobs :many
 SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
-ORDER BY added_at, id
+ORDER BY rtrim(added_at, 'Z'), id
 `
 
+// Oldest first. added_at is RFC 3339 UTC with as many fractional digits
+// as it needs, so a whole second sorts before its fractions only without
+// the trailing Z.
 func (q *Queries) ListLiveDownloadJobs(ctx context.Context) ([]DownloadJob, error) {
 	rows, err := q.db.QueryContext(ctx, listLiveDownloadJobs)
 	if err != nil {

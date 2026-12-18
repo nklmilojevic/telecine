@@ -34,8 +34,12 @@ var legalDownloadJobTransitions = map[domain.DownloadJobEvent]map[domain.Downloa
 	domain.DownloadJobAuthorise:       {imported: removalAuthorised},
 	domain.DownloadJobClientRemoved:   {removalAuthorised: removed},
 	domain.DownloadJobProofLost:       {removalAuthorised: imported},
-	domain.DownloadJobClientFailed:    {grabbed: failed, downloading: failed, completed: failed, importBlocked: failed},
-	domain.DownloadJobFailedCleanup:   {failed: removalAuthorised},
+	// A removal the client refused, deleting nothing, ends its authority:
+	// a job no import of which committed is failed (one that imported is
+	// imported again, TestARefusedRemovalLeavesAnImportedJobImported).
+	domain.DownloadJobRemovalRefused: {removalAuthorised: failed},
+	domain.DownloadJobClientFailed:   {grabbed: failed, downloading: failed, completed: failed, importBlocked: failed},
+	domain.DownloadJobFailedCleanup:  {failed: removalAuthorised},
 	domain.DownloadJobUserRemove: {
 		grabbed: removalAuthorised, downloading: removalAuthorised, completed: removalAuthorised, importing: removalAuthorised,
 		importBlocked: removalAuthorised, imported: removalAuthorised, failed: removalAuthorised,
@@ -73,8 +77,8 @@ func facts(state domain.DownloadJobState) domain.DownloadJobFacts {
 
 func TestEveryDownloadJobStateEventPairIsLegalOnlyWhereTheDesignSaysSo(t *testing.T) {
 	states, events := domain.AllDownloadJobStates(), domain.AllDownloadJobEvents()
-	if len(states) != 11 || len(events) != 14 {
-		t.Fatalf("%d states and %d events, want 11 and 14", len(states), len(events))
+	if len(states) != 11 || len(events) != 15 {
+		t.Fatalf("%d states and %d events, want 11 and 15", len(states), len(events))
 	}
 	for ev := range legalDownloadJobTransitions {
 		if !containsEvent(events, ev) {
@@ -113,8 +117,8 @@ func TestEveryDownloadJobStateEventPairIsLegalOnlyWhereTheDesignSaysSo(t *testin
 			})
 		}
 	}
-	if legal != 41 {
-		t.Fatalf("%d legal pairs, want the design's 41", legal)
+	if legal != 42 {
+		t.Fatalf("%d legal pairs, want the design's 42", legal)
 	}
 }
 
@@ -435,5 +439,17 @@ func TestAUserRemovalReachedThroughNextAfterAnImportIsShownAsImported(t *testing
 	}
 	if wire, _ := direct.Wire(); wire != domain.TrackedDownloadStateImported {
 		t.Fatalf("user removal of an imported job = %q, want imported", wire)
+	}
+}
+
+// A refused removal of a job an import of which committed leaves it
+// imported, whatever authorised the removal, and drops the authority.
+func TestARefusedRemovalLeavesAnImportedJobImported(t *testing.T) {
+	for _, removal := range []domain.DownloadJobRemoval{domain.DownloadJobRemovalImport, domain.DownloadJobRemovalUser, domain.DownloadJobRemovalFailed} {
+		job := domain.DownloadJobFacts{State: removalAuthorised, Removal: removal, Imported: true}
+		next, err := job.Next(domain.DownloadJobRemovalRefused, "")
+		if err != nil || next.State != imported || next.Removal != "" || !next.Imported {
+			t.Errorf("%s removal refused = %+v, %v; want imported with no removal", removal, next, err)
+		}
 	}
 }

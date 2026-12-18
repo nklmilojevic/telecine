@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -371,4 +373,124 @@ func TestDeletingAMovieRefusesAFolderRecoveryKeptUnderAnotherCasing(t *testing.T
 		t.Fatalf("point the movie at the kept folder under another casing: %v", err)
 	}
 	l.refusesToDelete(unrelated, "someone else's")
+}
+
+// A folder recovery kept for one movie stays kept when another movie's
+// catalog row names it too: deleting that movie with its files refuses it.
+func TestDeletingAnotherMovieAtAFolderRecoveryKeptRefusesIt(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig, dest := filepath.Join(l.movies, "Arrival (2016)"), filepath.Join(l.movies, "Arrival")
+	l.write(filepath.Join(dest, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(dest)
+	unrelated := filepath.Join(dest, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(dest)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "direct_rename", "originalPath": orig, "destPath": dest,
+		"destDev": dev, "destIno": ino, "hasDestIdentity": true})
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted a replaced destination without a problem")
+	}
+	first, err := l.svc.GetMovie(l.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := l.st.WriteQueries().CreateMovie(l.ctx, sqlc.CreateMovieParams{
+		TmdbID: 1, Title: "Another", Year: 2020,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: dest, RootFolderPath: l.movies, QualityProfileID: first.QualityProfileID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = l.svc.DeleteMovie(l.ctx, second.ID, library.DeleteOptions{DeleteFiles: true})
+	if !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("delete of the other movie: %v; want it refused", err)
+	}
+	// The message names the folder, the movie whose recovery kept it, and
+	// the refused movie as the one whose path must change.
+	for _, want := range []string{
+		fmt.Sprintf("movie %d's folder %q", second.ID, dest),
+		fmt.Sprintf("interrupted move of movie %d kept", first.ID),
+		fmt.Sprintf("change movie %d's path", second.ID),
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q, want it to say %s", err, want)
+		}
+	}
+	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "someone else's" {
+		t.Fatalf("%s = %q, %v; want it left as it was", unrelated, b, err)
+	}
+}
+
+// A committed cross-device move whose destination verified, while its
+// staging name held an unrelated folder: recovery kept only that staging
+// folder. Once the movie moves elsewhere, another movie at the verified
+// destination is deleted with its files; the kept folder stays.
+func TestDeletingAnotherMovieAtAVerifiedDestinationRuns(t *testing.T) {
+	l := newLegacyMoveLibrary(t)
+	orig := filepath.Join(l.movies, "Arrival (2016)")
+	staging := filepath.Join(l.movies, ".telecine-moving-1")
+	dest := filepath.Join(l.other, "Arrival (2016)")
+	l.write(filepath.Join(dest, "Arrival.mkv"), "video")
+	destDev, destIno := l.dirID(dest)
+	l.write(filepath.Join(staging, "Arrival.mkv"), "video")
+	dev, ino := l.dirIDThenSetAside(staging)
+	unrelated := filepath.Join(staging, "someone-else.txt")
+	l.write(unrelated, "someone else's")
+	l.addMovie(dest)
+	l.saveMove(map[string]any{"movieId": 1, "mode": "cross_device", "originalPath": orig, "stagingPath": staging, "destPath": dest,
+		"sourceDev": dev, "sourceIno": ino, "hasSourceIdentity": true, "destDev": destDev, "destIno": destIno, "hasDestIdentity": true})
+	if r := l.startup(); len(r.Problems) == 0 {
+		t.Fatal("startup trusted an unrelated staged folder without a problem")
+	}
+	// While the movie still points at its destination, its delete is
+	// refused, naming the staging folder recovery kept, not the verified
+	// destination, as the one to look at.
+	l.refusesToDelete(filepath.Join(dest, "Arrival.mkv"), "video")
+	err := l.svc.DeleteMovie(l.ctx, 1, library.DeleteOptions{DeleteFiles: true})
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("kept %q", staging)) || strings.Contains(err.Error(), fmt.Sprintf("kept %q", dest)) {
+		t.Fatalf("delete refused with %v, want it to name %q as the folder recovery kept", err, staging)
+	}
+	first, err := l.svc.GetMovie(l.ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(l.movies, "Arrival")
+	l.write(filepath.Join(moved, "Arrival.mkv"), "video")
+	first.Path, first.RootFolderPath = moved, l.movies
+	if _, err := l.svc.UpdateMovie(l.ctx, *first); err != nil {
+		t.Fatalf("move the movie off its destination: %v", err)
+	}
+	second, err := l.st.WriteQueries().CreateMovie(l.ctx, sqlc.CreateMovieParams{
+		TmdbID: 1, Title: "Another", Year: 2020,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: dest, RootFolderPath: l.other, QualityProfileID: first.QualityProfileID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.svc.DeleteMovie(l.ctx, second.ID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("delete of another movie at the verified destination: %v", err)
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the other movie's folder is still there: %v", err)
+	}
+	if b, err := os.ReadFile(unrelated); err != nil || string(b) != "someone else's" {
+		t.Fatalf("%s = %q, %v; want the kept folder left as it was", unrelated, b, err)
+	}
+	// The kept folder itself still refuses any movie pointed at it.
+	third, err := l.st.WriteQueries().CreateMovie(l.ctx, sqlc.CreateMovieParams{
+		TmdbID: 2, Title: "Third", Year: 2021,
+		Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+		Path: staging, RootFolderPath: l.movies, QualityProfileID: first.QualityProfileID, OriginalLanguageID: 1,
+		GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.svc.DeleteMovie(l.ctx, third.ID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, library.ErrInvalidRootFolder) {
+		t.Fatalf("delete of a movie at the kept staging folder: %v; want it refused", err)
+	}
 }

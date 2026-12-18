@@ -240,7 +240,26 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 	job := qjob.DownloadJob
 	p, live := s.progress.get(job.ID)
 	now := s.nowFn().UTC()
-	if _, known := jobMedia(job); blocklist && known {
+	_, known := jobMedia(job)
+	blocklisted := blocklist && known
+	if removeFromClient && blocklisted {
+		// A client that deletes its items' files itself is listed and its
+		// item checked against the library before the blocklist entry is
+		// recorded: a removal it refuses records no blocklist entry,
+		// authorises no removal and reports no deletion. An item it no
+		// longer lists has nothing to refuse. Without an entry to write,
+		// the removal's own plan below is that check.
+		own, err := s.removesFilesItself(ctx, job)
+		if err != nil {
+			return err
+		}
+		if own {
+			if _, err := s.planUserRemoval(ctx, job, now); err != nil {
+				return err
+			}
+		}
+	}
+	if blocklisted {
 		if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 			return a.recordFailure(ctx, q, job, manualBlocklistMessage, nil, now)
 		}); err != nil {
@@ -251,7 +270,14 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 		}
 	}
 	if removeFromClient {
-		if err := s.removeForUser(ctx, job, now); err != nil {
+		// Every client is listed again after the blocklist entry, just
+		// before its removal: an item replaced under the ID meanwhile, or
+		// no longer listed as ready, is what the listing finds.
+		removal, err := s.planUserRemoval(ctx, job, now)
+		if err != nil {
+			return err
+		}
+		if err := s.removeForUser(ctx, job, removal, now); err != nil {
 			return err
 		}
 	} else if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {

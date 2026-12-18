@@ -49,7 +49,10 @@ func MissingFiles(snap Snapshot, destHasProfile func() (bool, error)) ([]migrati
 			fullPath = filepath.Join(moviePath, mf.RelativePath)
 		}
 		if cause := migrationfiles.Cause(fullPath, roots); cause != "" {
-			missing = append(missing, migrationfiles.MissingFile{Title: snap.Movies[i].Title, Path: fullPath, Cause: cause})
+			missing = append(missing, migrationfiles.MissingFile{
+				Title: snap.Movies[i].Title, Path: fullPath, Cause: cause,
+				SourceParentID: mf.MovieID, SourceFileID: mf.ID,
+			})
 		}
 	}
 	return missing, nil

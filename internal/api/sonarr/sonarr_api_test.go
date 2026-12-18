@@ -1071,3 +1071,27 @@ func insertTestSeries(t *testing.T, st *store.Store, p sqlc.CreateSeriesParams) 
 	}
 	return row
 }
+
+type libraryOverlapExecutor struct {
+	TVCommandExecutor
+}
+
+func (libraryOverlapExecutor) RemoveQueueItem(context.Context, int64, bool, bool) error {
+	return fmt.Errorf("%w: %w", download.ErrInvalidConfig, download.ErrWatchFolderInLibrary)
+}
+
+// A removal the client's configuration refuses is a conflict the user
+// resolves there, not a server error.
+func TestSonarrDeleteQueueItemReturnsConflictWhenTheWatchFolderOverlapsTheLibrary(t *testing.T) {
+	h := newSonarrTestHarness(t, "")
+	h.srv.executor = libraryOverlapExecutor{TVCommandExecutor: h.srv.executor}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v3/queue/7?removeFromClient=true", nil)
+	req.Header.Set("X-Api-Key", h.apiKey)
+	rec := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "overlaps the library") {
+		t.Fatalf("Sonarr DELETE /api/v3/queue/7 status = %d, want 409 naming the overlap (body=%s)", rec.Code, rec.Body.String())
+	}
+}

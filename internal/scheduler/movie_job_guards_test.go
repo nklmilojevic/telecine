@@ -322,8 +322,8 @@ func TestARetriedUserRemovalOfAReplacedDownloadIsKept(t *testing.T) {
 
 // A download whose client named no generation cannot be told from a later
 // one under its ID. A user removal of it that did not happen is never
-// replayed: the job is ignored and the download stays in the client until
-// the user asks again there.
+// replayed: it ends refused, the job back in the queue as it was left, and
+// the download stays in the client until the user asks again.
 func TestAUserRemovalOfUnknownGenerationIsNeverReplayed(t *testing.T) {
 	f := newMovieGuardFixture(t, domain.DownloadClientKindSABnzbd)
 	f.grab(t)
@@ -339,8 +339,8 @@ func TestAUserRemovalOfUnknownGenerationIsNeverReplayed(t *testing.T) {
 	if removed := f.client.snapshotRemoved(); len(removed) != 0 {
 		t.Fatalf("removed %v: a user removal of unknown generation was replayed", removed)
 	}
-	if got := f.jobStates(t); len(got) != 1 || got[0] != `ignored gen="" removal=""` {
-		t.Fatalf("jobs %v, want the unconfirmed removal ignored", got)
+	if got := f.jobStates(t); len(got) != 1 || got[0] != `failed gen="" removal=""` {
+		t.Fatalf("jobs %v, want the unconfirmed removal refused, the job failed with no removal", got)
 	}
 }
 

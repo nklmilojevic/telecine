@@ -19,6 +19,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
@@ -56,6 +57,7 @@ func (s *Server) handleListQueue(w http.ResponseWriter, r *http.Request) {
 	protocolFilter := strings.ToLower(strings.TrimSpace(q.Get("protocol")))
 	statusFilter := parseStringSetQuery(r, "status")
 
+	s.refreshQueue(ctx)
 	items, err := s.buildQueueResources(ctx, includeUnknown, includeMovie, movieIDFilter, protocolFilter, statusFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -83,6 +85,7 @@ func (s *Server) handleQueueDetails(w http.ResponseWriter, r *http.Request) {
 		movieFilter = map[int64]struct{}{mid: {}}
 	}
 
+	s.refreshQueue(ctx)
 	items, err := s.buildQueueResources(ctx, movieFilter == nil, includeMovie, movieFilter, "", nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
@@ -151,10 +154,19 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "Queue item not found", s.redactor)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		writeError(w, removalErrorStatus(err), err.Error(), s.redactor)
 		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})
+}
+
+// removalErrorStatus is the status of a failed queue removal: a removal
+// the client refuses for an item it keeps is a conflict the user resolves.
+func removalErrorStatus(err error) int {
+	if download.RemovalRefused(err) {
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
 }
 
 func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
@@ -172,14 +184,49 @@ func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
 	blocklist := parseBoolQuery(r, "blocklist", false)
 	skipRedownload := parseBoolQuery(r, "skipRedownload", false)
 
+	// A refused item does not stop the others; the response names it. A
+	// failure stops the batch, and its response names the failed item and
+	// those refused before it. An item the batch names again is tried
+	// once: a removal done or refused stays so, and a repeat would only
+	// repeat its report.
+	var refused []string
+	tried := make(map[int64]bool, len(req.IDs))
 	for _, id := range req.IDs {
+		if tried[id] {
+			continue
+		}
+		tried[id] = true
 		err := s.service.RemoveTrackedDownload(r.Context(), id, removeFromClient, blocklist, skipRedownload)
-		if err != nil && !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		switch {
+		case err == nil || errors.Is(err, scheduler.ErrTrackedDownloadNotFound):
+		case download.RemovalRefused(err):
+			refused = append(refused, fmt.Sprintf("queue item %d: %v", id, err))
+		default:
+			refused = append(refused, fmt.Sprintf("queue item %d: %v", id, err))
+			writeError(w, http.StatusInternalServerError, strings.Join(refused, "\n"), s.redactor)
 			return
 		}
 	}
+	if len(refused) > 0 {
+		writeError(w, http.StatusConflict, strings.Join(refused, "\n"), s.redactor)
+		return
+	}
 	writeJSON(w, http.StatusOK, struct{}{})
+}
+
+// refreshQueue polls the clients of active downloads, at most every three
+// seconds, before a queue request renders.
+func (s *Server) refreshQueue(ctx context.Context) {
+	if s.service != nil {
+		s.service.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
+	}
+}
+
+// QueueRecords is every record GET /api/v3/queue?includeUnknownMovieItems=true
+// renders, unpaged and without polling the clients first: the queue as
+// the scheduler holds it now.
+func (s *Server) QueueRecords(ctx context.Context) ([]QueueResource, error) {
+	return s.buildQueueResources(ctx, true, false, nil, "", nil)
 }
 
 func (s *Server) buildQueueResources(
@@ -193,8 +240,6 @@ func (s *Server) buildQueueResources(
 	if s.service == nil {
 		return []QueueResource{}, nil
 	}
-
-	s.service.RefreshActiveDownloadsIfStale(ctx, 3*time.Second)
 
 	tracked := s.service.TrackedDownloads()
 	if len(tracked) == 0 {

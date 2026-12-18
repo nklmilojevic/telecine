@@ -353,3 +353,210 @@ func TestWithoutANoReplaceRenameAMadeDirectoryNeverReplacesOneMadeMeanwhile(t *t
 		t.Fatalf("the other directory was replaced or removed: %+v, want %+v", got, squatter)
 	}
 }
+
+// A recycle copy cut short between creating its staging file and recording
+// its inode leaves an empty file at the name it recorded. When the held
+// file changed before recovery, recovery keeps the file, and removes that
+// empty staging file: the op is closed, and the sweep of stale temp files
+// does not reach a bin outside the roots recovery starts with.
+func TestARefusedRecycleRemovesTheEmptyStagingFileItRecorded(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/M/old.mkv", []byte("old"))
+	e.ffs.WriteFile("/recycle/.keep", nil)
+	j := fsjournal.New(e.st, e.fs, fsjournal.WithRoots("/library", "/downloads", "/recycle"))
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove("/library/M/old.mkv", fsjournal.RecycleTo("/recycle"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The bin is on another mount, so the old file is copied there.
+	e.fs.armAlways("exdev-into", "/recycle")
+	op := opOfKind(t, e.st, "remove")
+	tmp := fsjournal.OpTempPath(op.RecycleTo, op.ID)
+	// The copy records its staging name, then cannot open the held file.
+	e.fs.arm("emfile", op.HoldPath)
+	if _, err := g.Finish(ctx); err == nil {
+		t.Fatal("finish copied a held file it could not open")
+	}
+	var rec string
+	if err := e.st.ReaderDB().QueryRowContext(ctx, `SELECT recycle_identity FROM file_ops WHERE id = ?`, op.ID).Scan(&rec); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rec, filepath.Base(tmp)) {
+		t.Fatalf("recorded recycle copy %q, want its staging name %q", rec, tmp)
+	}
+	// A crash after the staging file was made, before its inode was
+	// recorded, and the held file is rewritten before the restart.
+	e.ffs.WriteFile(tmp, nil)
+	e.ffs.WriteFile(op.HoldPath, []byte("rewritten"))
+	e.lock.Unlock()
+	report, err := e.j.Recover(ctx)
+	if err != nil || !problemsAt(report, "/library/M/old.mkv") {
+		t.Fatalf("recover: %v %+v, want the rewritten file kept", err, report.Problems)
+	}
+	if e.content("/library/M/old.mkv") != sha("rewritten") {
+		t.Fatal("the rewritten file is not back at its path")
+	}
+	if _, ok := e.ffs.Tree()[tmp]; ok {
+		t.Fatalf("the empty staging file %q was left in the bin", tmp)
+	}
+	if got := opOfKind(t, e.st, "remove").Status; got != "aborted" {
+		t.Fatalf("remove op %s, want aborted", got)
+	}
+}
+
+// A recycle refused before it ever staged a copy, because a folder of its
+// bin turned into a symbolic link, recorded no staging file: closing the
+// refusal does not look for one there, so recovery keeps the file and the
+// group closes rather than staying pending on the link.
+func TestARecycleRefusedBeforeStagingClosesWithoutLookingForAStage(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	if err := os.MkdirAll(filepath.Join(bin, "library"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := e.write("library/M/old.mkv", "old")
+	g := beginWith(e, e.j)
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g)
+	// The mirrored folder of the bin becomes a link elsewhere.
+	swapForSymlink(t, filepath.Join(bin, "library"), t.TempDir())
+	report, err := g.Finish(ctx)
+	if err != nil || !problemsAt(report, old) {
+		t.Fatalf("finish: %v %+v, want the file kept and the group closed", err, report.Problems)
+	}
+	assertContent(t, old, "old")
+	if got := opOfKind(t, e.st, "remove").Status; got != "aborted" {
+		t.Fatalf("remove op %s, want aborted", got)
+	}
+}
+
+// A refused recycle that removed its recorded staging file but could not
+// flush the bin's folder stays open. The retry finds the file gone and
+// flushes the folder before it closes the op, so a power loss cannot bring
+// the staging file back once nothing records it.
+func TestARefusedRecycleFlushesTheRemovalOfItsStageBeforeClosing(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/M/old.mkv", []byte("old"))
+	e.ffs.WriteFile("/recycle/.keep", nil)
+	j := fsjournal.New(e.st, e.fs, fsjournal.WithRoots("/library", "/downloads", "/recycle"))
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove("/library/M/old.mkv", fsjournal.RecycleTo("/recycle"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.fs.armAlways("exdev-into", "/recycle")
+	op := opOfKind(t, e.st, "remove")
+	tmp := fsjournal.OpTempPath(op.RecycleTo, op.ID)
+	e.fs.arm("emfile", op.HoldPath)
+	if _, err := g.Finish(ctx); err == nil {
+		t.Fatal("finish copied a held file it could not open")
+	}
+	e.ffs.WriteFile(tmp, nil)
+	e.ffs.WriteFile(op.HoldPath, []byte("rewritten"))
+	e.lock.Unlock()
+	// The staging file goes, but the bin's folder cannot be flushed.
+	e.fs.arm("syncdir", filepath.Dir(tmp))
+	if _, err := e.j.Recover(ctx); err == nil {
+		t.Fatal("recover closed the op with the stage's removal unflushed")
+	}
+	if got := opOfKind(t, e.st, "remove").Status; got == "aborted" {
+		t.Fatalf("remove op %s, want it open for a retry", got)
+	}
+	if _, err := e.j.Recover(ctx); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got := opOfKind(t, e.st, "remove").Status; got != "aborted" {
+		t.Fatalf("remove op %s, want aborted", got)
+	}
+	e.ffs.Crash()
+	if _, ok := e.ffs.Tree()[tmp]; ok {
+		t.Fatalf("the staging file %q came back after a power loss", tmp)
+	}
+	if e.content("/library/M/old.mkv") != sha("rewritten") {
+		t.Fatal("the rewritten file is not back at its path")
+	}
+}
+
+// A recycle refused after it recorded a staging name, because a folder of
+// its bin turned into a symbolic link, leaves that name alone rather than
+// follow the link, says so, and closes: recovery does not stay pending on
+// a link the user must remove first, and the kept file is back.
+func TestARecycleRefusedAfterStagingClosesWithoutFollowingABinLink(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	f := &failOnce{FS: fsjournal.OS{}}
+	bin := e.path("recycle")
+	if err := os.MkdirAll(filepath.Join(bin, "library", "M"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	old := e.write("library/M/old.mkv", "old")
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The bin is on another mount; the copy records its staging name, then
+	// cannot open the held file.
+	f.armAlways("exdev-into", bin)
+	op := opOfKind(t, e.st, "remove")
+	f.arm("emfile", op.HoldPath)
+	if _, err := g.Finish(ctx); err == nil {
+		t.Fatal("finish copied a held file it could not open")
+	}
+	var rec string
+	if err := e.st.ReaderDB().QueryRowContext(ctx, `SELECT recycle_identity FROM file_ops WHERE id = ?`, op.ID).Scan(&rec); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rec, ".telecine.tmp") {
+		t.Fatalf("recorded recycle copy %q, want a staging name", rec)
+	}
+	elsewhere := t.TempDir()
+	swapForSymlink(t, filepath.Join(bin, "library"), elsewhere)
+	e.lock.Unlock()
+	report, err := j.Recover(ctx)
+	if err != nil || !problemsAt(report, old) {
+		t.Fatalf("recover: %v %+v, want the file kept and the group closed", err, report.Problems)
+	}
+	assertContent(t, old, "old")
+	if got := opOfKind(t, e.st, "remove").Status; got != "aborted" {
+		t.Fatalf("remove op %s, want aborted", got)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("the link's target holds %v (%v), want it untouched", entries, err)
+	}
+	if r := report.Problems[len(report.Problems)-1].Reason; !strings.Contains(r, "staging file was left") {
+		t.Fatalf("refusal %q does not say the staging file was left", r)
+	}
+}

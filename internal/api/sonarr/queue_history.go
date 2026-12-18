@@ -17,6 +17,7 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/parser"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -233,7 +234,13 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "Queue item not found", s.redactor)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+		status := http.StatusInternalServerError
+		if download.RemovalRefused(err) {
+			// The client keeps the item: the user resolves that there, or
+			// asks again once it is ready.
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error(), s.redactor)
 		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})

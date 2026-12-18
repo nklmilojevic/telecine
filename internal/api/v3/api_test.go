@@ -270,6 +270,8 @@ func (c *stubIndexerClient) FetchDownload(_ context.Context, _ string) (*indexer
 type stubDownloadClient struct {
 	cfg      domain.DownloadClientConfig
 	failTest bool
+	// failList makes every listing fail, as a client that is down does.
+	failList bool
 	mu       sync.Mutex
 	seq      int
 	items    []download.DownloadItem
@@ -321,6 +323,9 @@ func (c *stubDownloadClient) Add(_ context.Context, req download.AddRequest) (st
 func (c *stubDownloadClient) GetItems(_ context.Context) ([]download.DownloadItem, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failList {
+		return nil, errors.New("download client is down")
+	}
 	out := make([]download.DownloadItem, len(c.items))
 	copy(out, c.items)
 	return out, nil

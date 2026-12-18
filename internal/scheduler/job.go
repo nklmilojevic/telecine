@@ -477,7 +477,7 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		}
 	}
 	if err := s.removeAuthorised(ctx, p.client, job, item, gen, now); err != nil {
-		if errors.Is(err, download.ErrReadOnly) {
+		if keptByClient(err) {
 			return nil
 		}
 		// The job stays authorised and the next poll removes the item:

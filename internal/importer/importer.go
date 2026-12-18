@@ -226,7 +226,9 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 		r.RolledBack, r.RolledForward = converted.RolledBack, converted.RolledForward
 		return r, err
 	}
-	report, err := fsjournal.Recover(ctx, imp.store, roots)
+	// The importer's filesystem: the real one when serving, the machine a
+	// test fakes (separate devices, say) otherwise.
+	report, err := fsjournal.New(imp.store, imp.fsys(), fsjournal.WithRoots(roots...)).Recover(ctx)
 	r.Report = report
 	r.RolledBack += converted.RolledBack
 	r.RolledForward += converted.RolledForward
