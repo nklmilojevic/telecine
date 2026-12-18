@@ -303,6 +303,9 @@ func TestARemovalWhileDownDoesNotRunTheCrashedProcessHooks(t *testing.T) {
 func TestACrashedRemovalStaysParkedWhileATimedOutResumeRuns(t *testing.T) {
 	r := movieRelease("ITEM", "Arrival.2016.1080p.WEB-DL.x264-GRP", -time.Hour)
 	unblock := make(chan struct{})
+	var release sync.Once
+	// The blocked resumed run is let go however the test ends.
+	defer release.Do(func() { close(unblock) })
 	var world *World
 	runs := 0
 	sc := Scenario{
@@ -321,14 +324,24 @@ func TestACrashedRemovalStaysParkedWhileATimedOutResumeRuns(t *testing.T) {
 			return nil
 		},
 	}
-	_, _, err := run(context.Background(), t.TempDir(), sc, 1, 500*time.Millisecond)
-	if err == nil {
-		close(unblock)
-		t.Fatal("the resumed run blocked past its timeout and the run did not fail")
+	dir := t.TempDir()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := run(context.Background(), dir, sc, 1, 500*time.Millisecond)
+		result <- err
+	}()
+	var err error
+	select {
+	case err = <-result:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the harness waited on the resumed run past its timeout")
+	}
+	if err == nil || !strings.Contains(err.Error(), "resumed run did not finish within") {
+		t.Fatalf("run: %v, want the resumed run's timeout", err)
 	}
 	items, gerr := world.Client.GetItems(context.Background())
 	_, serr := os.Stat(r.dir(world))
-	close(unblock)
+	release.Do(func() { close(unblock) })
 	if gerr != nil {
 		t.Fatal(gerr)
 	}
@@ -448,9 +461,25 @@ func TestQueueSnapshotDoesNotPollTheClient(t *testing.T) {
 	if _, err := addArrival(ctx, w); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := addSeries(ctx, w, "Severance", 371980, 2, severance1080); err != nil {
+		t.Fatal(err)
+	}
+	// One active download of each, the Radarr and the Sonarr queue's.
 	if err := offerDownloading(w, arrival1080, "movies"); err != nil {
 		t.Fatal(err)
 	}
+	movie, err := w.Client.GetItems(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := offerDownloading(w, severance1080, "tv"); err != nil {
+		t.Fatal(err)
+	}
+	tv, err := w.Client.GetItems(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Client.SetItems(append(movie, tv...)...)
 	svc, err := w.service(Scenario{}, NewCrasher(w.Dir, 0))
 	if err != nil {
 		t.Fatal(err)
@@ -460,18 +489,37 @@ func TestQueueSnapshotDoesNotPollTheClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	items, err := w.Client.GetItems(ctx)
-	if err != nil || len(items) != 1 {
+	if err != nil || len(items) != 2 {
 		t.Fatalf("client lists %v, %v", items, err)
 	}
-	items[0].RemainingSize = 100
+	for i := range items {
+		items[i].RemainingSize = 100
+	}
 	w.Client.SetItems(items...)
 	w.Now = w.Now.Add(time.Hour)
+	var mu sync.Mutex
+	listings := 0
+	w.Client.setListed(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		listings++
+	})
+	defer w.Client.setListed(nil)
 	snap, err := w.LiveQueueSnapshot(ctx, w.Store, svc)
 	if err != nil {
 		t.Fatal(err)
 	}
+	mu.Lock()
+	n := listings
+	mu.Unlock()
+	if n != 0 {
+		t.Errorf("the snapshot listed the client %d times, want never", n)
+	}
 	if len(snap.Movies) != 1 || snap.Movies[0]["sizeleft"] != 600.0 {
 		t.Fatalf("snapshot %v, want the last poll's 600 bytes left", snap.Movies)
+	}
+	if len(snap.TV) != 1 || snap.TV[0]["sizeleft"] != 600.0 {
+		t.Fatalf("TV snapshot %v, want the last poll's 600 bytes left", snap.TV)
 	}
 }
 
