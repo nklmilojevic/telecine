@@ -283,7 +283,9 @@ func EnsureContainedInMovieRoots(movieRoots, seriesRoots []string, target string
 // is dir when dir's parent the missing names up is its existing directory,
 // by name or identity, and dir's last names are the missing ones in any
 // case: whether the filesystem will tell them apart cannot be asked of a
-// name that is absent, so a case-only match holds the place.
+// name that is absent, so a case-only match holds the place. A name of
+// dir's that exists is the missing one only when the missing spelling
+// names that same entry.
 func holds(path string, info os.FileInfo, missing []string, dir string, dirInfo os.FileInfo) bool {
 	if len(missing) == 0 {
 		return path == dir || (dirInfo != nil && info != nil && os.SameFile(dirInfo, info))
@@ -291,6 +293,12 @@ func holds(path string, info os.FileInfo, missing []string, dir string, dirInfo 
 	for i := len(missing) - 1; i >= 0; i-- {
 		if strings.ToLower(filepath.Base(dir)) != strings.ToLower(missing[i]) { //nolint:staticcheck // EqualFold also equates s and ſ, which a filesystem may not
 			return false
+		}
+		if have, err := os.Lstat(dir); err == nil {
+			want, err := os.Lstat(filepath.Join(filepath.Dir(dir), missing[i]))
+			if errors.Is(err, os.ErrNotExist) || (err == nil && !os.SameFile(have, want)) {
+				return false
+			}
 		}
 		if filepath.Dir(dir) == dir {
 			return false
