@@ -885,7 +885,7 @@ func (q *Queries) ListAllMovieTags(ctx context.Context) ([]MovieTag, error) {
 }
 
 const listCatalogFileFolders = `-- name: ListCatalogFileFolders :many
-SELECT DISTINCT rtrim(path, replace(path, '/', '')) AS folder FROM (
+SELECT DISTINCT CAST(CASE WHEN instr(path, '/') = 0 THEN '.' ELSE rtrim(path, replace(path, '/', '')) END AS TEXT) AS folder FROM (
     SELECT path FROM movie_files WHERE path <> ''
     UNION ALL
     SELECT path FROM episode_files WHERE path <> ''
@@ -894,7 +894,8 @@ ORDER BY 1
 `
 
 // The folders the catalog's movie and episode files are in, wherever their
-// movie or series has moved to since.
+// movie or series has moved to since. A bare file name is in the working
+// directory it is relative to.
 func (q *Queries) ListCatalogFileFolders(ctx context.Context) ([]string, error) {
 	rows, err := q.db.QueryContext(ctx, listCatalogFileFolders)
 	if err != nil {
