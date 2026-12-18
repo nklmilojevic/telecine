@@ -628,7 +628,7 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if err := dirsSynced(fsys, root, filepath.Dir(o.recycle), true, j.mirroredMode(o, root)); err != nil {
+	if err := dirsSynced(fsys, root, filepath.Dir(o.recycle), true, binDirMode); err != nil {
 		return err
 	}
 	for tries := 0; ; tries++ {
@@ -648,29 +648,10 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	return j.finishRecycled(o, held)
 }
 
-// mirroredMode returns the mode of a directory made in the bin at
-// binRoot for the recycle op o: that of the folder it mirrors below the
-// source's root, so a folder only the service could enter stays private
-// there, or 0700 when that folder is gone. The service keeps full access,
-// and others get none: ancestors above the source's root may have kept a
-// folder from them that its own mode opens.
-func (j *Journal) mirroredMode(o *op, binRoot string) func(string) fs.FileMode {
-	return func(dir string) fs.FileMode {
-		srcRoot, err := j.rootOf(o.src)
-		if err != nil {
-			return 0o700
-		}
-		rel, err := filepath.Rel(binRoot, dir)
-		if err != nil || !filepath.IsLocal(rel) {
-			return 0o700
-		}
-		info, err := j.fs.Lstat(filepath.Join(srcRoot, rel))
-		if err != nil || !info.IsDir() {
-			return 0o700
-		}
-		return info.Mode().Perm()&0o750 | 0o700
-	}
-}
+// binDirMode is the mode of a directory a recycle makes in the bin. Only
+// the service may enter it: neither the group the bin gives it nor others
+// were granted the source folder by the ancestors that guarded it.
+func binDirMode(string) fs.FileMode { return 0o700 }
 
 // errRecycleTargetTaken means a file the op did not put there occupies its
 // recycle target.

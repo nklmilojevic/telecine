@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,7 +98,7 @@ func TestDeleteMovieKeepsAPrivateFolderPrivateInTheRecycleBin(t *testing.T) {
 
 // A folder the library shares with everyone is not shared from the bin:
 // ancestors above the root may have kept it private, which the bin does
-// not repeat. Folders the bin makes stay within 0750.
+// not repeat. Folders the bin makes are the service's alone.
 func TestDeleteMovieDoesNotOpenAFolderToOthersInTheRecycleBin(t *testing.T) {
 	e := newMoveEnv(t, nil)
 	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
@@ -113,8 +114,8 @@ func TestDeleteMovieDoesNotOpenAFolderToOthersInTheRecycleBin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o750 {
-		t.Fatalf("recycled folder has mode %v; want 0750", perm)
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("recycled folder has mode %v; want 0700", perm)
 	}
 	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
 }
@@ -549,4 +550,45 @@ func TestDeleteMovieFileRefusesARecycleBinFolderItCannotRead(t *testing.T) {
 		t.Fatalf("DeleteMovieFile = %v, want a refusal for read access to the bin", err)
 	}
 	e.assertRefusedBeforeCommit(err, video)
+}
+
+// A folder its own group may read is not opened to the group the bin gives
+// the folder it makes, which may be another one: the bin's folders are the
+// service's alone.
+func TestDeleteMovieDoesNotOpenAFolderToTheRecycleBinsGroup(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := -1
+	for _, g := range groups {
+		if g != os.Getegid() {
+			other = g
+			break
+		}
+	}
+	if other < 0 {
+		t.Skip("the user is in one group only")
+	}
+	if err := os.Chown(e.src, -1, other); err != nil {
+		t.Skipf("give the folder group %d: %v", other, err)
+	}
+	if err := os.Chmod(e.src, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(bin, "Arrival (2016)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		t.Fatalf("recycled folder has mode %v; the bin's group %d is not the folder's group %d", perm, info.Sys().(*syscall.Stat_t).Gid, other)
+	}
+	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
 }
