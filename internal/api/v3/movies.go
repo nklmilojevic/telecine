@@ -698,10 +698,10 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Two moves to one folder pass each check alone; the second would
-		// fail only after the first moved. A case-only difference is the
-		// same folder on a volume that folds case.
+		// fail only after the first moved. Spellings the destination's
+		// filesystem tells apart are different folders.
 		if moveFiles && filepath.Clean(updated.Path) != filepath.Clean(existing.Path) {
-			key := strings.ToLower(filepath.Clean(updated.Path))
+			key := library.DestinationKey(updated.Path)
 			if other, taken := destinations[key]; taken {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("Movies %d and %d would both move to %q", other, updated.ID, updated.Path), s.redactor)
 				return
