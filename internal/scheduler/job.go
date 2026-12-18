@@ -392,16 +392,23 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 // nothing changes the library between the proof and the removal. A job
 // authorised before a restart is proven again. fresh is an import that
 // finished in this poll; the client is told an import finished only when
-// the item stays, after the removal was tried, and is not one the recheck
-// found replaced, since telling it (a
-// qBittorrent post-import category) can take the item out of the listing
-// that proves it.
+// the item stays, after the removal was tried, and a recheck of the
+// client, the removal's own or one just before telling it, still lists the
+// imported item under its ID, since telling it (a qBittorrent post-import
+// category) can take the item out of the listing that proves it, or out
+// of the listing of a replacement re-added under the same ID.
 func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, fresh bool, now time.Time) error {
-	mark, removed := fresh, false
+	mark, removed, rechecked := fresh, false, false
 	defer func() {
-		if mark && !removed {
-			_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
+		if !mark || removed {
+			return
 		}
+		if !rechecked {
+			if _, err := sameListedItem(ctx, p.client, p.cfg, item); err != nil {
+				return
+			}
+		}
+		_ = p.client.MarkItemAsImported(ctx, item.DownloadID)
 	}()
 	media, known := jobMedia(job)
 	if !known || !a.owns(job) {
@@ -457,6 +464,7 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	}
 	if proof == nil {
 		proof = sameLiveItem(ctx, p.client, p.cfg, item)
+		rechecked = proof == nil
 		if errors.Is(proof, errNotTheProvenItem) {
 			// The item the client lists now was not imported.
 			mark = false

@@ -459,9 +459,23 @@ var errNotTheProvenItem = errors.New("the client no longer lists the imported it
 // or replaced is errNotTheProvenItem too; one that only stopped being
 // removable is still the imported item.
 func sameLiveItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) error {
+	live, err := sameListedItem(ctx, client, cfg, proven)
+	if err != nil {
+		return err
+	}
+	if live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
+		return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
+	}
+	return nil
+}
+
+// sameListedItem lists the client again and returns the item under the
+// proven one's ID, failing with errNotTheProvenItem when it is gone or
+// another item: its title, path or generation changed.
+func sameListedItem(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, proven download.DownloadItem) (download.DownloadItem, error) {
 	items, err := client.GetItems(ctx)
 	if err != nil {
-		return fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
+		return download.DownloadItem{}, fmt.Errorf("recheck %q before removal: %w", proven.DownloadID, err)
 	}
 	for _, live := range items {
 		if !sameListedID(cfg.Kind, live.DownloadID, proven.DownloadID) {
@@ -469,12 +483,9 @@ func sameLiveItem(ctx context.Context, client download.Client, cfg domain.Downlo
 		}
 		if live.Title != proven.Title || live.OutputPath != proven.OutputPath ||
 			download.Generation(cfg.Kind, live) != download.Generation(cfg.Kind, proven) {
-			return fmt.Errorf("%w: %w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
+			return download.DownloadItem{}, fmt.Errorf("%w: %w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
 		}
-		if live.Status != download.ItemStatusCompleted || !live.CanBeRemoved {
-			return fmt.Errorf("%w: %q changed in the client before removal", importer.ErrEpisodeDownloadUnproven, proven.DownloadID)
-		}
-		return nil
+		return live, nil
 	}
-	return fmt.Errorf("%w: %w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
+	return download.DownloadItem{}, fmt.Errorf("%w: %w: %q is no longer listed by the client", importer.ErrEpisodeDownloadUnproven, errNotTheProvenItem, proven.DownloadID)
 }
