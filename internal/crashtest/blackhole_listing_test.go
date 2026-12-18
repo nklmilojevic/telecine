@@ -199,7 +199,7 @@ func TestABlocklistEntryIsRecordedOnlyWithTheBlackholeRemoval(t *testing.T) {
 	if out.RunErr != nil {
 		t.Fatal(out.RunErr)
 	}
-	if out.ClientRemovals != 0 || !download.RemovalRefused(removeErr) || blocklisted != 0 {
+	if out.ClientRemovals != 0 || !errors.Is(removeErr, download.ErrItemNotReady) || blocklisted != 0 {
 		t.Fatalf("remove = %v, removals %d, blocklist entries %d; want the removal refused and no entry", removeErr, out.ClientRemovals, blocklisted)
 	}
 }
