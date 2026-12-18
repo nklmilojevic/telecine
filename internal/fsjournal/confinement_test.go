@@ -660,3 +660,39 @@ func TestARolledBackRenameKeepsASourceNamedLikeATemp(t *testing.T) {
 	assertContent(t, src, "catalogued")
 	assertMissing(t, e.path("library/Movie/Movie.mkv"))
 }
+
+// A rollback removes the temp it was to publish only while that file is
+// the one it recorded: another file at the name is left as it is.
+func TestARolledBackPublicationKeepsAnotherFileAtItsTempName(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	dir := filepath.Dir(e.write("library/Movie/Movie.mkv", "movie"))
+	dst := filepath.Join(dir, "Movie.en.srt")
+	g := e.begin()
+	f, tmp, err := g.CreateTemp(dir, "Movie.en.srt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("downloaded")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	g.Rename(tmp, dst)
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Another file takes the temp's name before anything is applied.
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmp, []byte("someone else's, longer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, tmp, "someone else's, longer")
+	assertMissing(t, dst)
+}

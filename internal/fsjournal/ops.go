@@ -1010,7 +1010,11 @@ func (j *Journal) removeRecycleProbes(o *op, rollback bool) error {
 		}
 		err = syncDirs(j.fs, dir)
 		if !removed && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission)) {
-			// probeRecycle makes no probe in a directory it cannot flush.
+			// probeRecycle makes no probe in a directory it cannot flush,
+			// so one it cannot open now held none unless its mode changed
+			// since; then an unflushed removal can at worst bring back an
+			// empty probe after power loss, which holds no file. It must
+			// not hold the rollback open.
 			err = nil
 		}
 		if err != nil {

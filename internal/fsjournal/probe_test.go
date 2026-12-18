@@ -293,10 +293,10 @@ func TestApplyRefusesARecycleWithinTheFilesystemOfAFileItCannotRead(t *testing.T
 	assertContent(t, old, "old")
 }
 
-// A group that closes before Apply made any probe does not flush the bin
-// directory a probe would have entered: one the service may search and
-// write but not open would otherwise hold the rollback open.
-func TestRollbackBeforeAnyProbeDoesNotFlushAnUnreadableBin(t *testing.T) {
+// A group that closes before Apply made any probe tolerates a bin it cannot
+// open: the flush of the directory a probe would have entered fails, and
+// would otherwise hold the rollback open.
+func TestRollbackBeforeAnyProbeToleratesABinItCannotOpen(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root opens any directory")
 	}

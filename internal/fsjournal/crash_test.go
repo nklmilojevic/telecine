@@ -126,6 +126,31 @@ func scenarios() []scenario {
 		}
 	}
 	return []scenario{
+		{
+			// A subtitle written to the group's own temp and published over
+			// the one it replaces: a rollback at any step puts the old one
+			// back and removes the temp, which the group made.
+			name:   "publish_a_group_temp_over_a_subtitle",
+			files:  map[string]string{lib: "release", srt: "old subs"},
+			before: []catalogEntry{{lib, "release"}},
+			build: func(g *fsjournal.Group) {
+				// A fault writing the temp stops the run before it names
+				// any op; a crash there is an abort point like any other.
+				f, tmp, err := g.CreateTemp(filepath.Dir(srt), filepath.Base(srt))
+				if err != nil {
+					return
+				}
+				_, err = f.Write([]byte("new subs"))
+				if errors.Join(err, f.Sync(), f.Close()) != nil {
+					return
+				}
+				g.Rename(tmp, srt)
+				g.Retire(srt, srt)
+			},
+			after: []catalogEntry{{lib, "release"}},
+			final: map[string]string{lib: "release", srt: "new subs"},
+			gone:  map[string]string{"old subs": srt},
+		},
 		recycleUpgrade("retire_into_recycle_bin", nil, oldLib),
 		recycleUpgrade("retire_at_the_same_path_into_recycle_bin_across_devices", []string{"/recycle"}, lib),
 		{
