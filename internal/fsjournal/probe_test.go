@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/fsjournal/hookfs"
 )
 
 // intendRecycle records a group that retires /library/M/old.mkv into the
@@ -335,7 +336,14 @@ func TestApplyRefusesARecycleIntoABinItCannotFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := e.write("library/M/old.mkv", "old")
-	g := e.begin()
+	var probes []string
+	fsys := hookfs.New(func(op, from, to string) error {
+		if strings.Contains(from, ".telecine-recycle-probe-") || strings.Contains(to, ".telecine-recycle-probe-") {
+			probes = append(probes, op+" "+from)
+		}
+		return nil
+	})
+	g := beginWith(e, fsjournal.New(e.st, fsys, fsjournal.WithRoots(e.root)))
 	g.Remove(old, fsjournal.RecycleTo(bin))
 	if err := g.Intend(ctx); err != nil {
 		t.Fatal(err)
@@ -346,6 +354,11 @@ func TestApplyRefusesARecycleIntoABinItCannotFlush(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(bin, 0o750) })
 	if err := g.Apply(ctx); err == nil || !strings.Contains(err.Error(), "cannot be flushed") {
 		t.Fatalf("Apply = %v, want a refusal of a bin it cannot flush", err)
+	}
+	for _, p := range probes {
+		if strings.HasPrefix(p, "create ") || strings.HasPrefix(p, "rename ") || strings.HasPrefix(p, "link ") {
+			t.Fatalf("Apply made a probe before refusing the bin: %v", probes)
+		}
 	}
 	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
 		t.Fatalf("close: %v %+v", err, report.Problems)
