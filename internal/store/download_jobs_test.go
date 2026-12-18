@@ -877,3 +877,48 @@ func TestMigration023FindsARepairedJobsGrabWhoseIDCarriesATabOrNewline(t *testin
 		t.Fatalf("repaired job = %s, want movie=11 with Dune's grab", got)
 	}
 }
+
+// A job 023 repairs is bounded by the import of an earlier job of its
+// client download ID spelled with a tab and a newline: the corrected
+// movie's grab from before that import is the earlier download's, and
+// the repaired job keeps no grab.
+func TestMigration023BoundsARepairedJobByAnEarlierSpellingsImport(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	raw := openAt(ctx, t, dbPath, "023")
+	if _, err := raw.ExecContext(ctx, `
+		INSERT INTO quality_profiles (id, name, upgrade_allowed, cutoff, items_json) VALUES (1, 'HD', 1, 7, '[]');
+		INSERT INTO movies (id, tmdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES
+			(10, 1, 'Arrival', '/m/Arrival', '/m', 1, 't'), (11, 2, 'Dune', '/m/Dune', '/m', 1, 't');
+		INSERT INTO download_clients (id, kind, name) VALUES (1, 'qbittorrent', 'qbit');
+		INSERT INTO history (movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Same', '{}', '[]', 'imported', 'SameSec', '{"downloadClientId":"1"}', '2026-12-05T10:00:00Z'),
+			(11, 'Dune.Same', '{}', '[]', 'imported', 'SameSec', '{"downloadClientId":"1"}', '2026-12-05T10:00:00.5Z'),
+			(11, 'Dune.Earlier', '{"quality":{"id":7}}', '[]', 'grabbed', 'SameSec', '{"downloadClientId":"1","indexer":"EarlierIdx","protocol":"1"}', '2026-12-03T00:00:00Z');
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, generation, origin, media_type, movie_id, state, status_messages,
+			release_title, added_at, imported_at, grab_json, created_at, updated_at) VALUES
+			(1, 1, char(9) || 'SAMESEC' || char(10), 'SameSec', 'g0', 'grab', 'movie', 11, 'imported', '[]',
+			 'Dune.Earlier', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z', '{}', 't', 't'),
+			(2, 1, 'SAMESEC', 'SameSec', '', 'grab', 'movie', 10, 'imported', '[{"title":"Imported before the upgrade","messages":["x"]}]',
+			 'Arrival.Same', '2026-12-05T10:00:00Z', '2026-12-05T10:00:00Z', '{}', 't', 't');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	var movie int64
+	var indexer, grabbed string
+	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT movie_id, indexer, coalesce(json_extract(grab_json, '$.title'), '') FROM download_jobs WHERE id = 2`).
+		Scan(&movie, &indexer, &grabbed); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("movie=%d %q %q", movie, indexer, grabbed); got != `movie=11 "" ""` {
+		t.Fatalf("repaired job = %s, want movie=11 with no grab", got)
+	}
+}
