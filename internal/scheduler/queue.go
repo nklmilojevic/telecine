@@ -240,12 +240,15 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 	job := qjob.DownloadJob
 	p, live := s.progress.get(job.ID)
 	now := s.nowFn().UTC()
-	if removeFromClient {
+	_, known := jobMedia(job)
+	blocklisted := blocklist && known
+	if removeFromClient && blocklisted {
 		// A client that deletes its items' files itself is listed and its
-		// item checked against the library before anything is recorded: a
-		// removal it refuses records no blocklist entry, authorises no
-		// removal and reports no deletion. An item it no longer lists has
-		// nothing to refuse.
+		// item checked against the library before the blocklist entry is
+		// recorded: a removal it refuses records no blocklist entry,
+		// authorises no removal and reports no deletion. An item it no
+		// longer lists has nothing to refuse. Without an entry to write,
+		// the removal's own plan below is that check.
 		own, err := s.removesFilesItself(ctx, job)
 		if err != nil {
 			return err
@@ -256,7 +259,7 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 			}
 		}
 	}
-	if _, known := jobMedia(job); blocklist && known {
+	if blocklisted {
 		if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 			return a.recordFailure(ctx, q, job, manualBlocklistMessage, nil, now)
 		}); err != nil {
