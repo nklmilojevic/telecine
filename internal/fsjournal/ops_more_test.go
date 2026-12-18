@@ -414,3 +414,30 @@ func TestARefusedRecycleRemovesTheEmptyStagingFileItRecorded(t *testing.T) {
 		t.Fatalf("remove op %s, want aborted", got)
 	}
 }
+
+// A recycle refused before it ever staged a copy, because a folder of its
+// bin turned into a symbolic link, recorded no staging file: closing the
+// refusal does not look for one there, so recovery keeps the file and the
+// group closes rather than staying pending on the link.
+func TestARecycleRefusedBeforeStagingClosesWithoutLookingForAStage(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	if err := os.MkdirAll(filepath.Join(bin, "library"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := e.write("library/M/old.mkv", "old")
+	g := beginWith(e, e.j)
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	e.applyAndCommit(g)
+	// The mirrored folder of the bin becomes a link elsewhere.
+	swapForSymlink(t, filepath.Join(bin, "library"), t.TempDir())
+	report, err := g.Finish(ctx)
+	if err != nil || !problemsAt(report, old) {
+		t.Fatalf("finish: %v %+v, want the file kept and the group closed", err, report.Problems)
+	}
+	assertContent(t, old, "old")
+	if got := opOfKind(t, e.st, "remove").Status; got != "aborted" {
+		t.Fatalf("remove op %s, want aborted", got)
+	}
+}
