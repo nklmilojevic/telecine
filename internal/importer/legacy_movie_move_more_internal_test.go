@@ -108,6 +108,47 @@ func TestStartupDoesNotRemoveAStagedTreeARootResolvesThrough(t *testing.T) {
 	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
 }
 
+// A root whose symlink target steps out of a hop with ".." depends on the
+// hop: the hop resolves before the ".." applies, though the target, read
+// lexically, never names it and the root resolves outside the staged tree.
+func TestStartupDoesNotRemoveAStagedTreeARootStepsOutOfThroughDotDot(t *testing.T) {
+	e := newLegacyEnv(t)
+	staging, _ := e.committedCrossDeviceMove()
+	deep := filepath.Join(e.dir, "other", "deep")
+	library := filepath.Join(e.dir, "other", "library")
+	for _, d := range []string{deep, library} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hop := filepath.Join(staging, "extras", "hop")
+	if err := os.Symlink(deep, hop); err != nil {
+		t.Fatal(err)
+	}
+	via := filepath.Join(e.dir, "via")
+	if err := os.Symlink(hop, via); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(e.dir, "root-link")
+	if err := os.Symlink(via+string(filepath.Separator)+".."+string(filepath.Separator)+"library", rootLink); err != nil {
+		t.Fatal(err)
+	}
+	if resolved, err := filepath.EvalSymlinks(rootLink); err != nil || resolved != library {
+		t.Fatalf("root %q resolves to %q, %v; want %q", rootLink, resolved, err, library)
+	}
+	r, err := e.startupWith(Config{RootFolders: []string{e.movies, e.tv, rootLink}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Problems) == 0 {
+		t.Fatal("startup did not report the staged tree it kept")
+	}
+	if _, err := os.Lstat(hop); err != nil {
+		t.Fatalf("the hop the root resolves through: %v", err)
+	}
+	assertFile(t, filepath.Join(staging, "Arrival.mkv"), "video")
+}
+
 func TestStartupLeavesAMoveWhoseCatalogNamesAThirdPath(t *testing.T) {
 	e := newLegacyEnv(t)
 	orig := filepath.Join(e.movies, "Arrival (2016)")
