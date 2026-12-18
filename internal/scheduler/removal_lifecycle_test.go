@@ -221,8 +221,12 @@ func TestRemovalLifecycleL5APartWayDeleteIsRefusedOnTheNextPoll(t *testing.T) {
 // L6: an authorised removal whose item the client stops listing happened.
 func TestRemovalLifecycleL6AnAuthorisedRemovalWhoseItemIsGoneIsRemoved(t *testing.T) {
 	w, _, id := removalWorld(t)
-	w.failNextRemoval(errors.New("remove blackhole item: permission denied"))
-	_ = w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true)
+	denied := errors.New("remove blackhole item: permission denied")
+	w.failNextRemoval(denied)
+	if err := w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true); !errors.Is(err, denied) {
+		t.Fatalf("remove = %v, want the client's failure", err)
+	}
+	w.wantJob(`removal_authorised removal="user" removed_at=0`)
 	w.list()
 	w.mustPoll()
 	w.mustPoll()
@@ -245,7 +249,10 @@ func TestRemovalLifecycleL7AReadOnlyClientsItemIsIgnored(t *testing.T) {
 func TestRemovalLifecycleL8ARefusedJobIsDismissed(t *testing.T) {
 	w, _, id := removalWorld(t)
 	w.failNextRemoval(errNotReady)
-	_ = w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true)
+	if err := w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true); !errors.Is(err, download.ErrItemNotReady) {
+		t.Fatalf("remove = %v, want it refused as not ready", err)
+	}
+	w.wantJob(`failed removal="" removed_at=0`)
 	if err := w.svc.RemoveTrackedDownload(w.ctx, id, false, false, true); err != nil {
 		t.Fatalf("dismiss = %v", err)
 	}
@@ -272,6 +279,13 @@ func TestARefusedRemovalOfAnItemListedAgainCanBeRemovedAgain(t *testing.T) {
 	queue := w.svc.TrackedDownloads()
 	if len(queue) != 1 {
 		t.Fatalf("queue = %+v, want the ready item tracked again", queue)
+	}
+	// A new queue entry: a stale request for the refused job names nothing.
+	if queue[0].QueueID == id {
+		t.Fatalf("the item listed again kept the refused job's queue ID %d", id)
+	}
+	if _, ok := w.svc.TrackedDownloadByQueueID(id); ok {
+		t.Fatalf("the refused job's queue ID %d still names an entry", id)
 	}
 	if err := w.svc.RemoveTrackedDownload(w.ctx, queue[0].QueueID, true, false, true); err != nil {
 		t.Fatalf("remove the ready item again = %v", err)
