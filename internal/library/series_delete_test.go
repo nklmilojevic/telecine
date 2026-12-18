@@ -218,8 +218,11 @@ func TestAddMovieReportsTheFolderAnEarlierDeleteItFinishedKept(t *testing.T) {
 	}
 
 	_, err = svc.AddMovie(e.ctx, library.AddMovieRequest{TMDBID: 329865, QualityProfileID: profile, RootFolderPath: e.rootA, Path: e.src})
-	if err == nil || !strings.Contains(err.Error(), e.src) {
+	if err == nil || !strings.Contains(err.Error(), e.src) || !strings.Contains(err.Error(), "not empty") {
 		t.Fatalf("AddMovie = %v; want the folder the earlier delete kept reported", err)
+	}
+	if open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx); err != nil || len(open) != 0 {
+		t.Fatalf("open ops after the add = %d, %v; want the refusal closed", len(open), err)
 	}
 	assertContent(t, arrived, "arrived since")
 }
