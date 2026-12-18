@@ -578,8 +578,11 @@ func CheckRemovalReady(cfg domain.DownloadClientConfig, downloadID string) error
 		return fmt.Errorf("%w: resolve blackhole watch folder: %w", ErrRequestFailed, err)
 	}
 	target, err := removalTarget(watch, strings.TrimSpace(downloadID))
-	if err != nil || target == "" {
-		// RemoveItem reports what it finds then.
+	if err != nil {
+		return fmt.Errorf("%w: read blackhole watch folder: %w", ErrRequestFailed, err)
+	}
+	if target == "" {
+		// No such item: RemoveItem reports it not found.
 		return nil
 	}
 	if !targetReady(target) {

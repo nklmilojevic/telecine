@@ -51,8 +51,8 @@ import (
 // never removed: an authorised removal whose item a poll stops listing is
 // one that happened (L6), and a refused one would read as that.
 
-// notReady is the refusal of a blackhole item a downloader writes to again.
-var notReady = fmt.Errorf("blackhole item: %w", download.ErrItemNotReady)
+// errNotReady is the refusal of a blackhole item a downloader writes to again.
+var errNotReady = fmt.Errorf("blackhole item: %w", download.ErrItemNotReady)
 
 // removalWorld is a world whose client lists one item of unknown
 // generation, ready, tracked by one job, and the item's queue ID.
@@ -137,7 +137,7 @@ func TestRemovalLifecycleL2AnItemTheClientNoLongerHasIsRemoved(t *testing.T) {
 // leave both as they are, and the user's next request removes it.
 func TestRemovalLifecycleL3ANotReadyItemIsKeptAndRemovedOnRequest(t *testing.T) {
 	w, title, id := removalWorld(t)
-	w.failNextRemoval(notReady)
+	w.failNextRemoval(errNotReady)
 	if err := w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true); !errors.Is(err, download.ErrItemNotReady) {
 		t.Fatalf("remove = %v, want it refused as not ready", err)
 	}
@@ -172,7 +172,7 @@ func TestRemovalLifecycleL3ARefusedRemovalOfAnImportLeavesItImported(t *testing.
 	if len(queue) != 1 {
 		t.Fatalf("queue %+v, want the import", queue)
 	}
-	w.failNextRemoval(notReady)
+	w.failNextRemoval(errNotReady)
 	if err := w.svc.RemoveTrackedDownload(w.ctx, queue[0].QueueID, true, false, true); !errors.Is(err, download.ErrItemNotReady) {
 		t.Fatalf("remove = %v, want it refused as not ready", err)
 	}
@@ -244,7 +244,7 @@ func TestRemovalLifecycleL7AReadOnlyClientsItemIsIgnored(t *testing.T) {
 // nothing is removed.
 func TestRemovalLifecycleL8ARefusedJobIsDismissed(t *testing.T) {
 	w, _, id := removalWorld(t)
-	w.failNextRemoval(notReady)
+	w.failNextRemoval(errNotReady)
 	_ = w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true)
 	if err := w.svc.RemoveTrackedDownload(w.ctx, id, false, false, true); err != nil {
 		t.Fatalf("dismiss = %v", err)
@@ -258,7 +258,7 @@ func TestRemovalLifecycleL8ARefusedJobIsDismissed(t *testing.T) {
 // queue entry, which nothing removes until the user asks.
 func TestARefusedRemovalOfAnItemListedAgainCanBeRemovedAgain(t *testing.T) {
 	w, title, id := removalWorld(t)
-	w.failNextRemoval(notReady)
+	w.failNextRemoval(errNotReady)
 	if err := w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true); !errors.Is(err, download.ErrItemNotReady) {
 		t.Fatalf("remove = %v, want it refused as not ready", err)
 	}
