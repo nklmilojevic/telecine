@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,8 +98,8 @@ func TestAGrabWhoseListingFailsRecordsNothing(t *testing.T) {
 			jobsBefore := count(`SELECT id FROM download_jobs`)
 			historyBefore := count(`SELECT id FROM history WHERE event_type = 'grabbed'`)
 			c.failListing = c.listings + 1
-			if err := m.grab(w, title); err == nil {
-				t.Fatal("a grab whose listing failed was recorded")
+			if err := m.grab(w, title); err == nil || !strings.Contains(err.Error(), "client unreachable") || c.listings != c.failListing {
+				t.Fatalf("grab = %v after %d listings, want the failed listing %d reported", err, c.listings, c.failListing)
 			}
 			if n := count(`SELECT id FROM download_jobs`); n != jobsBefore {
 				t.Fatalf("jobs %d, want %d", n, jobsBefore)

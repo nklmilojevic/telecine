@@ -322,7 +322,8 @@ func TestRemovalLifecycleL5TheRefusalOfAnImportsRemovalOutlastsPolls(t *testing.
 
 // A refusal of an import's removal that cannot be recorded is a failure of
 // the poll, not a refusal it keeps quiet about: the job stays authorised,
-// and the next poll that can record it does.
+// the client is told nothing, and the next poll proves the import again
+// and carries out the removal.
 func TestARefusalThatCannotBeRecordedFailsThePoll(t *testing.T) {
 	w := newGoldenWorld(t, goldenMovie)
 	w.removals(true, false)
@@ -340,4 +341,13 @@ func TestARefusalThatCannotBeRecordedFailsThePoll(t *testing.T) {
 	}
 	w.wantJob(`removal_authorised removal="import" removed_at=0`)
 	w.wantRemoved(0)
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v, want the client told nothing", marked)
+	}
+	// The next poll proves the import again and removes the item it was
+	// authorised to, now ready.
+	w.exec(`DROP TRIGGER refuse_refusal`)
+	w.mustPoll()
+	w.wantJob(`removed removal="import" removed_at=1`)
+	w.wantRemoved(1)
 }
