@@ -248,6 +248,11 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		isUser := cmd.Trigger == domain.CommandTriggerManual
 		grabbed, err := svc.SearchMovies(ctx, body.MovieIDs, isUser)
+		if err != nil && grabbed > 0 {
+			// A search goes on past a movie it could not check, so its
+			// grabs may follow the error: the report names no order.
+			return "", fmt.Errorf("grabbed %d release(s) while processing the search for %d movie(s); %w", grabbed, len(body.MovieIDs), err)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -294,7 +299,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		renamed, err := svc.RenameFiles(ctx, body.MovieID, body.Files)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d file(s)")
 		}
 		return fmt.Sprintf("Renamed %d file(s)", renamed), nil
 	})
@@ -305,7 +310,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		renamed, err := svc.RenameMovies(ctx, body.MovieIDs)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d file(s)")
 		}
 		return fmt.Sprintf("Renamed %d file(s)", renamed), nil
 	})
@@ -426,7 +431,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
 		renamed, err := svc.RenameSeries(ctx, ids, body.Files)
 		if err != nil {
-			return "", err
+			return "", partialProgress(err, renamed, "Renamed %d episode file(s)")
 		}
 		return fmt.Sprintf("Renamed %d episode file(s)", renamed), nil
 	})
@@ -1825,4 +1830,13 @@ func parseTimestamp(raw string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return t.UTC(), nil
+}
+
+// partialProgress is a command's error after it did part of its work:
+// what it finished, in format, then what stopped it.
+func partialProgress(err error, done int, format string) error {
+	if done <= 0 {
+		return err
+	}
+	return fmt.Errorf(format+" before an error: %w", done, err)
 }

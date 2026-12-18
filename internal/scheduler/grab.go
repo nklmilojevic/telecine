@@ -40,8 +40,8 @@ func grabNoun(mediaType domain.MediaType) string {
 
 // submitGrab fetches a release from its indexer and hands it to the
 // download client for the movie's or series' tags, under the media type's
-// category. An unknown release.Protocol is filled from the payload. A TV
-// grab is also counted in the indexer's grab stats.
+// category. An unknown release.Protocol is filled from the payload. The
+// outcome of a known indexer's payload fetch is recorded in its grab stats.
 func (s *Service) submitGrab(ctx context.Context, mediaType domain.MediaType, tags []int64, release *domain.ReleaseInfo) (submittedGrab, error) {
 	fetchURL := strings.TrimSpace(release.DownloadURL)
 	if fetchURL == "" {
@@ -66,27 +66,16 @@ func (s *Service) submitGrab(ctx context.Context, mediaType domain.MediaType, ta
 		if cerr != nil {
 			return submittedGrab{}, cerr
 		}
-		stats := mediaType == domain.MediaTypeSeries
-		var start time.Time
-		if stats {
-			start = s.nowFn().UTC()
-		}
+		start := s.nowFn().UTC()
 		payload, err = idxClient.FetchDownload(ctx, fetchURL)
-		var elapsed time.Duration
-		if stats {
-			elapsed = s.nowFn().UTC().Sub(start)
-		}
+		elapsed := s.nowFn().UTC().Sub(start)
 		if err != nil {
 			s.recordIndexerFailure(idxCfg.ID, err)
-			if stats {
-				s.recordIndexerGrab(ctx, idxCfg.ID, release.Title, false, elapsed, err.Error())
-			}
+			s.recordIndexerGrab(ctx, mediaType, idxCfg.ID, release.Title, false, elapsed, err.Error())
 			return submittedGrab{}, fmt.Errorf("fetch release %q from indexer %q: %w", release.Title, idxCfg.Name, err)
 		}
 		s.backoff.RecordSuccess(idxCfg.ID)
-		if stats {
-			s.recordIndexerGrab(ctx, idxCfg.ID, release.Title, true, elapsed, "")
-		}
+		s.recordIndexerGrab(ctx, mediaType, idxCfg.ID, release.Title, true, elapsed, "")
 	} else {
 		// Fallback for synthetic/pushed releases without an indexer ID in DB.
 		payload = &indexer.DownloadedPayload{
@@ -103,8 +92,8 @@ func (s *Service) submitGrab(ctx context.Context, mediaType domain.MediaType, ta
 	if err != nil {
 		return submittedGrab{}, err
 	}
-	// The media type's own category, unless the client has none or would
-	// use the other media type's.
+	// Keep the client's category unless this media type has one configured
+	// and the client's is empty or is the other media type's distinct one.
 	own, other := entry.movieCategory, entry.tvCategory
 	if mediaType == domain.MediaTypeSeries {
 		own, other = other, own
@@ -150,6 +139,18 @@ func (s *Service) submitGrab(ctx context.Context, mediaType domain.MediaType, ta
 		infoHash = strings.ToUpper(downloadID)
 	}
 	return submittedGrab{client: client, cfg: entry.cfg, category: category, downloadID: downloadID, infoHash: infoHash}, nil
+}
+
+func (s *Service) buildIndexerClient(cfg domain.IndexerConfig, proxies []domain.IndexerProxyConfig) (indexer.Client, error) {
+	if s.hasCustomIndexerFactory {
+		return s.indexerFactory(cfg)
+	}
+	proxy := indexer.ResolveProxy(cfg.Tags, proxies)
+	httpClient, err := indexer.NewProxyHTTPClient(proxy, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return indexer.NewClient(cfg, indexer.WithHTTPClient(httpClient), indexer.WithClock(s.nowFn))
 }
 
 // grabRecord is what a submitted grab's history rows and job record.
@@ -205,6 +206,7 @@ func (s *Service) recordOf(mediaType domain.MediaType, g submittedGrab, release 
 // matching download client, records a grabbed history event, tracks it in the queue,
 // and dispatches EventGrab notifications.
 func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release domain.ReleaseInfo) (domain.TrackedDownload, error) {
+	since := s.nowFn().UTC()
 	g, err := s.submitGrab(ctx, domain.MediaTypeMovie, movie.Tags, &release)
 	if err != nil {
 		return domain.TrackedDownload{}, err
@@ -223,10 +225,17 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		}
 	}
 	if len(langs) == 0 {
+		langs = parser.ParseLanguages(release.Title)
+	}
+	if len(langs) == 0 {
 		langs = []domain.Language{domain.LanguageUnknown}
 	}
 
-	r, err := s.recordOf(domain.MediaTypeMovie, g, release, quality, langs, nil)
+	var extra map[string]string
+	if g.category != "" {
+		extra = map[string]string{"category": g.category}
+	}
+	r, err := s.recordOf(domain.MediaTypeMovie, g, release, quality, langs, extra)
 	if err != nil {
 		return domain.TrackedDownload{}, err
 	}
@@ -247,7 +256,7 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 			return fmt.Errorf("record grabbed history event: %w", err)
 		}
 		var err error
-		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, now)
+		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, since, now)
 		if err != nil {
 			return err
 		}
@@ -358,6 +367,7 @@ func isHexHash(s string) bool {
 // matching download client with its resolved TV category, records grab stats and grabbed history,
 // tracks it in the TV queue, and dispatches EventGrab notifications + SSE events.
 func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, episodes []domain.Episode, release domain.ReleaseInfo) (TrackedTVDownload, error) {
+	since := s.nowFn().UTC()
 	g, err := s.submitGrab(ctx, domain.MediaTypeSeries, series.Tags, &release)
 	if err != nil {
 		return TrackedTVDownload{}, err
@@ -431,7 +441,7 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	err = s.recordGrab(ctx, g, &job, func(q *sqlc.Queries) error {
 		var err error
 		job, err = grabJob(ctx, q, g.cfg.ID, downloadID, domain.MediaTypeSeries,
-			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, now)
+			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, since, now)
 		if err != nil {
 			return err
 		}
@@ -510,12 +520,19 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	return tvTD, nil
 }
 
-func (s *Service) recordIndexerGrab(ctx context.Context, indexerID int64, query string, ok bool, elapsed time.Duration, errMsg string) {
+// recordIndexerGrab records a grab's payload fetch in the indexer's stats,
+// under the categories a search of mediaType asks for: TV's defaults, or
+// none for a movie search.
+func (s *Service) recordIndexerGrab(ctx context.Context, mediaType domain.MediaType, indexerID int64, query string, ok bool, elapsed time.Duration, errMsg string) {
 	if indexerID <= 0 {
 		return
 	}
+	var categories []int
+	if mediaType == domain.MediaTypeSeries {
+		categories = defaultTVCategories
+	}
 	if s.indexerHub != nil && s.indexerHub.Stats() != nil {
-		_ = s.indexerHub.RecordGrab(ctx, indexerID, query, defaultTVCategories, ok, elapsed, errMsg)
+		_ = s.indexerHub.RecordGrab(ctx, indexerID, query, categories, ok, elapsed, errMsg)
 		return
 	}
 	if s.statsRecorder != nil {
@@ -527,7 +544,7 @@ func (s *Service) recordIndexerGrab(ctx context.Context, indexerID int64, query 
 			IndexerID:    indexerID,
 			EventType:    domain.IndexerStatEventGrab,
 			Query:        query,
-			Categories:   defaultTVCategories,
+			Categories:   categories,
 			Successful:   ok,
 			ElapsedMS:    max(0, elapsed.Milliseconds()),
 			ResultCount:  resultCount,

@@ -113,7 +113,46 @@ func ScanVideoSubtitles(videoPath string, mediaInfo *domain.MediaInfo, cfg Setti
 	if err != nil {
 		return out
 	}
+	out = append(out, sidecarsAmong(videoPath, entries)...)
 
+	slices.SortFunc(out, func(a, b DiskSubtitle) int {
+		if a.Embedded != b.Embedded {
+			if a.Embedded {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(a.Language, b.Language); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
+}
+
+// SidecarsAmong lists the subtitle files ScanVideoSubtitles finds beside
+// videoPath, among entries, the listing of the video's directory the caller
+// already read.
+func SidecarsAmong(videoPath string, entries []os.DirEntry) []DiskSubtitle {
+	return sidecarsAmong(videoPath, entries)
+}
+
+// OwnsSidecar reports whether the scanner gives the subtitle named
+// subNameNoExt, without its extension, to the video with videoStem when
+// siblingVideoStems are the videos in its folder.
+func OwnsSidecar(videoStem, subNameNoExt string, siblingVideoStems []string) bool {
+	_, ok := ownedSidecarSuffix(videoStem, subNameNoExt, siblingVideoStems)
+	return ok
+}
+
+func sidecarsAmong(videoPath string, entries []os.DirEntry) []DiskSubtitle {
+	dir := filepath.Dir(videoPath)
+	base := filepath.Base(videoPath)
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		return nil
+	}
+	var out []DiskSubtitle
 	videoExt := strings.ToLower(filepath.Ext(base))
 	siblingVideoStems := collectSiblingVideoStems(dir, entries, videoExt)
 
@@ -151,18 +190,6 @@ func ScanVideoSubtitles(videoPath string, mediaInfo *domain.MediaInfo, cfg Setti
 		})
 	}
 
-	slices.SortFunc(out, func(a, b DiskSubtitle) int {
-		if a.Embedded != b.Embedded {
-			if a.Embedded {
-				return -1
-			}
-			return 1
-		}
-		if c := strings.Compare(a.Language, b.Language); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Path, b.Path)
-	})
 	return out
 }
 
@@ -197,6 +224,13 @@ func SidecarSuffix(videoStem, subNameNoExt string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// IsSubtitleExtension reports whether the scanner reads a file with the
+// extension ext as a subtitle.
+func IsSubtitleExtension(ext string) bool {
+	_, ok := subtitleExtensions[strings.ToLower(ext)]
+	return ok
 }
 
 // IsVideoFile reports whether name has a video extension or videoExt.

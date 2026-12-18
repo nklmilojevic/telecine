@@ -87,3 +87,27 @@ WHERE j.generation = '' AND j.state = 'imported' AND c.remove_completed_download
 -- name: SetDownloadJobPlan :execrows
 -- The import plan a job froze: sources, targets and their inventory.
 UPDATE download_jobs SET plan_json = ?, updated_at = ? WHERE id = ?;
+
+-- name: AdoptExternalDownloadJobAsGrab :one
+-- A grab whose item a poll began tracking before the grab was recorded:
+-- the job the poll created becomes the grab's. Its state, generation and
+-- removal stay as the poll left them. Only a job no import has started
+-- on, with no plan, whose movie and series are unknown or the grab's own,
+-- is adopted: anything else returns no row, and the grab is checked as a
+-- conflict. Episodes and season are not compared here: the caller checks
+-- them first, in the same transaction. A job blocked before its import for
+-- want of a target, with no file operation of its own, is adopted too: the
+-- grab supplies the target.
+UPDATE download_jobs
+SET origin = 'grab', movie_id = sqlc.narg(movie_id), series_id = sqlc.narg(series_id),
+    episode_ids = sqlc.arg(episode_ids), season_number = sqlc.narg(season_number),
+    release_title = sqlc.arg(release_title), indexer = sqlc.arg(indexer), quality_json = sqlc.arg(quality_json),
+    grab_json = sqlc.arg(grab_json), updated_at = sqlc.arg(updated_at)
+WHERE download_jobs.id = sqlc.arg(id) AND origin = 'external'
+    AND (state IN ('grabbed', 'downloading', 'completed')
+        OR (state = 'import_blocked' AND movie_id IS NULL AND series_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM file_ops WHERE file_ops.job_id = download_jobs.id)))
+    AND plan_json = '{}'
+    AND (movie_id IS NULL OR movie_id IS sqlc.narg(movie_id))
+    AND (series_id IS NULL OR series_id IS sqlc.narg(series_id))
+RETURNING *;

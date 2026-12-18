@@ -309,6 +309,57 @@ func TestAMoveCopiesWhenTheFilesystemCannotHardLink(t *testing.T) {
 	})
 }
 
+// A link the filesystem cannot make (no hard links, or the source has the
+// most it allows) is replaced by a copy, which places the whole video. The
+// placement is checked again as a copy before that copy starts, so one the
+// destination has no room for is blocked: nothing is placed and the source
+// stays.
+func TestAFallbackCopyIsCheckedAsACopyBeforeItStarts(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EMLINK} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			env := setupTestEnv(t)
+			imp := newTestImporter(env, func(cfg *importer.Config) {
+				cfg.FS = hookfs.New(func(op, from, to string) error {
+					if op == "link" {
+						return &os.LinkError{Op: op, Old: from, New: to, Err: errno}
+					}
+					return nil
+				})
+			})
+			src := filepath.Join(env.downloadDir, "A", "Arrival.2016.1080p.WEB-DL.x264-GRP.mkv")
+			generateTestVideo(t, src, 2, env.now.Add(-time.Minute))
+			noRoom := errors.New("no room for a copy")
+			var checked []importer.TransferMode
+			res, err := imp.ImportDownload(context.Background(), importer.ImportRequest{
+				DownloadID: "dl-1", Title: "Arrival.2016.1080p.WEB-DL.x264-GRP",
+				SourcePath: filepath.Dir(src), MovieID: env.movie.ID, Protocol: domain.ProtocolTorrent, TransferMode: importer.TransferModeHardlink,
+				CheckPlacement: func(_ context.Context, p importer.Placement) error {
+					checked = append(checked, p.Mode)
+					if p.Mode == importer.TransferModeCopy {
+						return noRoom
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, noRoom) {
+				t.Fatalf("import = %v, want the copy's placement refused", err)
+			}
+			if len(checked) != 2 || checked[0] != importer.TransferModeHardlink || checked[1] != importer.TransferModeCopy {
+				t.Fatalf("placements checked = %v, want the link, then the copy", checked)
+			}
+			if res == nil || res.TrackedDownload == nil || res.TrackedDownload.State != domain.TrackedDownloadStateImportBlocked {
+				t.Fatalf("result = %+v, want the import blocked", res)
+			}
+			if _, err := os.Lstat(src); err != nil {
+				t.Fatalf("source: %v", err)
+			}
+			if entries, err := os.ReadDir(env.movie.Path); err != nil || len(entries) != 0 {
+				t.Fatalf("movie folder = %v, %v; want it readable and empty", entries, err)
+			}
+		})
+	}
+}
+
 func TestARetryOfAPreJournalHardLinkImportIsAlreadyImported(t *testing.T) {
 	env := setupTestEnv(t)
 	imp := newTestImporter(env)

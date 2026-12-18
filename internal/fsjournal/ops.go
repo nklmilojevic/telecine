@@ -124,6 +124,11 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 				return Identity{}, err
 			}
 		}
+		if o.beforeCopy != nil {
+			if err := o.beforeCopy(ctx, o.srcID.Size); err != nil {
+				return Identity{}, fmt.Errorf("copy %q: %w", o.src, err)
+			}
+		}
 		id, err := copyAtomic(ctx, fsys, o.src, o.dst, opTempPath(o.dst, o.id), o.srcID, meta, nil, func(staged Identity, _, _ File) error {
 			o.dstID = staged
 			return j.recordDstIdentity(ctx, o)
@@ -1426,6 +1431,12 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 // rollBack reverses a group that never committed. Sources are untouched by
 // construction; only what the group provably published is removed.
 func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, report *Report) error {
+	start := len(report.Problems)
+	defer func() {
+		for i := start; i < len(report.Problems); i++ {
+			report.Problems[i].RolledBack = true
+		}
+	}()
 	// Probes first: one may sit in a directory the group made, which the
 	// undo below removes only when it is empty.
 	for _, o := range ops {

@@ -843,3 +843,28 @@ func TestRemoveDirNeverRemovesAFile(t *testing.T) {
 		}
 	}
 }
+
+// A file another program puts at the old name while the link fallback
+// renames is not the renamed file: it stays, and so does the new name.
+func TestFallbackRenameKeepsAFileThatReplacedTheOldName(t *testing.T) {
+	ffs := faultfs.New()
+	ffs.NoRenameNoReplace = true
+	ffs.WriteFile("/d/a", []byte("a"))
+	h := &hookFS{PathFS: ffs}
+	h.syncDir = func(name string) error {
+		if name == "/d" {
+			if err := ffs.Remove("/d/a"); err != nil {
+				return err
+			}
+			ffs.WriteFile("/d/a", []byte("replacement"))
+		}
+		return ffs.SyncDir(name)
+	}
+	if err := fsjournal.RenameNoReplaceOrLink(h, "/d/a", "/d/c"); err == nil {
+		t.Fatal("the fallback unlinked a name that no longer named the renamed file")
+	}
+	tree := ffs.Tree()
+	if tree["/d/a"].Content != sha("replacement") || tree["/d/c"].Content != sha("a") {
+		t.Fatalf("tree = %v", tree)
+	}
+}

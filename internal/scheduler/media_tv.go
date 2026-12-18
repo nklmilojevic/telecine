@@ -70,14 +70,14 @@ func (a *tvAdapter) ensureSeries(ctx context.Context) error {
 // prepare loads the series and the episodes of the series the item names:
 // they name the job's target, and an item whose episodes cannot be read now
 // waits for them.
-func (a *tvAdapter) prepare(ctx context.Context, title string, known jobs.Details) error {
+func (a *tvAdapter) prepare(ctx context.Context, title string, knownSeriesID int64) error {
 	if !a.lazy {
 		return nil
 	}
 	if err := a.ensureSeries(ctx); err != nil {
 		return err
 	}
-	seriesID := known.SeriesID
+	seriesID := knownSeriesID
 	if seriesID == 0 {
 		if ser := matchTitleToSeries(title, a.state.series); ser != nil {
 			seriesID = ser.ID

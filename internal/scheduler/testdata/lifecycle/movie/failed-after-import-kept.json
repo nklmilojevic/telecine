@@ -29,6 +29,7 @@
     "history": [
       {
         "data_json": {
+          "category": "movies",
           "downloadClient": "qbit",
           "downloadClientId": "1",
           "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -200,6 +201,7 @@
     "history": [
       {
         "data_json": {
+          "category": "movies",
           "downloadClient": "qbit",
           "downloadClientId": "1",
           "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -438,6 +440,7 @@
     "history": [
       {
         "data_json": {
+          "category": "movies",
           "downloadClient": "qbit",
           "downloadClientId": "1",
           "guid": "guid-Dune.2021.1080p.WEB-DL.x264-GRP",
@@ -613,7 +616,16 @@
         ]
       }
     ],
-    "notifications": null,
+    "notifications": [
+      {
+        "client": "qbit",
+        "downloadId": "C38FE68846E2FF2D01AE1D1D9819D605D9D6651A",
+        "health": "error",
+        "message": "tracker error",
+        "movie": "Dune",
+        "type": "manual_interaction_required"
+      }
+    ],
     "queue": [
       {
         "queueId": 226642874,

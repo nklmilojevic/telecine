@@ -1,8 +1,11 @@
 package scheduler_test
 
 import (
+	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +52,16 @@ func TestAnUnknownQualityDoesNotReplaceAMovieFile(t *testing.T) {
 	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
 		t.Fatal(err)
 	}
+	catalogued := `SELECT f.id, f.relative_path, f.size, f.quality_json, m.path FROM movie_files f JOIN movies m ON m.id = f.movie_id`
+	before := w.rows(catalogued)
+	if len(before) != 1 {
+		t.Fatalf("movie files after the first import = %v", before)
+	}
+	installed := filepath.Join(fmt.Sprint(before[0]["path"]), fmt.Sprint(before[0]["relative_path"]))
+	content, err := os.ReadFile(installed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Neither the title nor the folder and video it holds name a quality,
 	// even by the video's extension.
 	item := w.item(next, download.ItemStatusCompleted, w.at(time.Minute))
@@ -61,6 +74,12 @@ func TestAnUnknownQualityDoesNotReplaceAMovieFile(t *testing.T) {
 	state, msgs := jobOf(t, w, next)
 	if state != "import_blocked" || !strings.Contains(msgs, "Unknown quality") || strings.Contains(msgs, "existing quality is higher") {
 		t.Fatalf("job = %s %s, want blocked for its unknown quality", state, msgs)
+	}
+	if after := w.rows(catalogued); !reflect.DeepEqual(after, before) {
+		t.Fatalf("movie files after the blocked import = %v, want %v", after, before)
+	}
+	if got, err := os.ReadFile(installed); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("the movie's file after the blocked import = %q, %v; want %q", got, err, content)
 	}
 }
 
@@ -147,5 +166,25 @@ func TestAMovieWithoutItsProfileTakesADownloadOverItsFile(t *testing.T) {
 	}
 	if state, msgs := jobOf(t, w, next); state != "imported" {
 		t.Fatalf("job = %s %s, want imported", state, msgs)
+	}
+}
+
+// A download already in the library at the quality of the movie's file is
+// recognised as imported, not judged a non-upgrade of itself.
+func TestAnAlreadyImportedDownloadOfEqualQualityIsNotJudged(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The import outlives its job, as a manual import does.
+	w.exec(`DELETE FROM download_jobs`)
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, msgs := jobOf(t, w, title); state != "imported" {
+		t.Fatalf("job = %s %s, want imported as already in the library", state, msgs)
 	}
 }

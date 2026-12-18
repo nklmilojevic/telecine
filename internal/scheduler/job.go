@@ -84,10 +84,15 @@ func (s *Service) jobOf(ctx context.Context, cfg domain.DownloadClientConfig, it
 // import are the full poll's. It records the item's details, with target
 // filling in what the job does not know yet, and its live progress, and
 // reports whether the queue entry changed.
-func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, now time.Time,
+func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig, item download.DownloadItem, known sqlc.DownloadJob, now time.Time,
 	create func(gen string) (sqlc.DownloadJob, error), target func(*jobs.Details)) (sqlc.DownloadJob, bool, error) {
 	gen := download.Generation(cfg.Kind, item)
-	job, err := jobs.Find(ctx, s.store.ReadQueries(), cfg.ID, item.DownloadID, gen)
+	// known is the job the caller already found for the item, if any.
+	job := known
+	var err error
+	if job.ID == 0 {
+		job, err = jobs.Find(ctx, s.store.ReadQueries(), cfg.ID, item.DownloadID, gen)
+	}
 	created := false
 	if errors.Is(err, sql.ErrNoRows) {
 		job, err = create(gen)
@@ -159,7 +164,7 @@ func (s *Service) trackItem(ctx context.Context, cfg domain.DownloadClientConfig
 		next.Protocol = item.Protocol
 	}
 	if !reflect.DeepEqual(d, next) {
-		if job, err = s.setJobDetails(ctx, job.ID, next, now); err != nil {
+		if job, err = s.setJobDetails(ctx, job, next, now); err != nil {
 			return job, false, err
 		}
 	}
@@ -205,14 +210,17 @@ func (s *Service) setJobMessages(ctx context.Context, job sqlc.DownloadJob, mess
 		return job, nil
 	}
 	d.Messages = messages
-	return s.setJobDetails(ctx, job.ID, d, now)
+	return s.setJobDetails(ctx, job, d, now)
 }
 
-func (s *Service) setJobDetails(ctx context.Context, id int64, d jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
+// setJobDetails writes the details d, derived from the row read, merged
+// onto the job as it is now: a grab that adopted the job since keeps its
+// target and details.
+func (s *Service) setJobDetails(ctx context.Context, read sqlc.DownloadJob, d jobs.Details, now time.Time) (sqlc.DownloadJob, error) {
 	var job sqlc.DownloadJob
 	err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 		var err error
-		job, err = jobs.SetDetails(ctx, q, id, d, now)
+		job, err = jobs.MergeDetails(ctx, q, read.ID, jobs.DetailsOf(read), d, now)
 		return err
 	})
 	return job, err
@@ -492,13 +500,18 @@ func (s *Service) failJob(ctx context.Context, cfg domain.DownloadClientConfig, 
 	}
 	// The failure's history and blocklist and the job's failed state
 	// commit together: a crash between them would record the failure
-	// again on the next poll.
+	// again on the next poll. They are recorded from the job as it is in
+	// that transaction, not as the poll read it: a grab may have adopted
+	// it since, giving it its target and release.
 	var next sqlc.DownloadJob
 	err := s.store.WithDurableTx(ctx, func(q *sqlc.Queries) error {
-		if err := a.recordFailure(ctx, q, job, failMsg, &failureHistory{cfg: cfg, downloadID: item.DownloadID}, now); err != nil {
+		cur, err := q.GetDownloadJob(ctx, job.ID)
+		if err != nil {
+			return fmt.Errorf("get download job %d: %w", job.ID, err)
+		}
+		if err := a.recordFailure(ctx, q, cur, failMsg, &failureHistory{cfg: cfg, downloadID: item.DownloadID}, now); err != nil {
 			return err
 		}
-		var err error
 		next, err = jobs.Transition(ctx, q, job.ID, domain.DownloadJobClientFailed, download.Generation(cfg.Kind, item), now)
 		return err
 	})
@@ -536,6 +549,85 @@ func blocklistMetadataForJob(job sqlc.DownloadJob) blocklistMetadata {
 	return buildBlocklistMetadata(d.ClientDownloadID, d.Title, d.Protocol, d.Indexer, jobQuality(job), grabs)
 }
 
+type blocklistMetadata struct {
+	sourceTitle string
+	quality     domain.QualityModel
+	languages   []domain.Language
+	indexerName string
+	infoHash    string
+	pubDateNull sql.NullString
+}
+
+func buildBlocklistMetadata(
+	downloadID, title string,
+	protocol domain.Protocol,
+	indexerName string,
+	trackedQuality *domain.QualityModel,
+	dlHistory []domain.HistoryEvent,
+) blocklistMetadata {
+	sourceTitle := strings.TrimSpace(title)
+	quality := parser.ParseQuality(sourceTitle)
+	if trackedQuality != nil && trackedQuality.Quality.ID != 0 {
+		quality = *trackedQuality
+	}
+	langs := parser.ParseLanguages(sourceTitle)
+	var infoHash string
+	var pubDateNull sql.NullString
+
+	if grabbed := latestHistoryEventOfType(dlHistory, domain.HistoryEventGrabbed); grabbed != nil {
+		if strings.TrimSpace(grabbed.SourceTitle) != "" {
+			sourceTitle = grabbed.SourceTitle
+		}
+		if grabbed.Quality.Quality.ID != 0 {
+			quality = grabbed.Quality
+		}
+		if len(grabbed.Languages) > 0 {
+			langs = grabbed.Languages
+		}
+		if idx := grabbed.Data["indexer"]; idx != "" {
+			indexerName = idx
+		}
+		if h := grabbed.Data["torrentInfoHash"]; h != "" {
+			infoHash = strings.ToUpper(h)
+		}
+		if pd := strings.TrimSpace(grabbed.Data["publishedDate"]); pd != "" {
+			pubDateNull = sql.NullString{String: pd, Valid: true}
+		}
+	}
+
+	if infoHash == "" && protocol == domain.ProtocolTorrent && isHexHash(downloadID) {
+		infoHash = strings.ToUpper(strings.TrimSpace(downloadID))
+	}
+	if len(langs) == 0 {
+		langs = []domain.Language{domain.LanguageUnknown}
+	}
+	if sourceTitle == "" {
+		sourceTitle = downloadID
+	}
+
+	return blocklistMetadata{
+		sourceTitle: sourceTitle,
+		quality:     quality,
+		languages:   langs,
+		indexerName: indexerName,
+		infoHash:    infoHash,
+		pubDateNull: pubDateNull,
+	}
+}
+
+func latestHistoryEventOfType(events []domain.HistoryEvent, eventType domain.HistoryEventType) *domain.HistoryEvent {
+	var latest *domain.HistoryEvent
+	for i := range events {
+		if events[i].EventType != eventType {
+			continue
+		}
+		if latest == nil || events[i].Date.After(latest.Date) {
+			latest = &events[i]
+		}
+	}
+	return latest
+}
+
 // sameGrabTarget reports whether a job is of the target a grab is for:
 // the same movie, or the same series, season and episodes in any order.
 func sameGrabTarget(job sqlc.DownloadJob, mediaType domain.MediaType, target jobs.Details) bool {
@@ -552,6 +644,23 @@ func sameGrabTarget(job sqlc.DownloadJob, mediaType domain.MediaType, target job
 		return slices.Equal(slices.Compact(have), slices.Compact(want))
 	}
 	return (d.SeasonNumber == nil) == (target.SeasonNumber == nil) && (d.SeasonNumber == nil || *d.SeasonNumber == *target.SeasonNumber)
+}
+
+// fillsGrabTarget reports whether a grab's target only fills in what a
+// job knows of its own: each part the job names (movie, series, episodes
+// in any order, or a season when it names no episodes) is the grab's.
+func fillsGrabTarget(job sqlc.DownloadJob, target jobs.Details) bool {
+	if job.MovieID.Valid && job.MovieID.Int64 != target.MovieID || job.SeriesID.Valid && job.SeriesID.Int64 != target.SeriesID {
+		return false
+	}
+	d := jobs.DetailsOf(job)
+	if len(d.EpisodeIDs) > 0 {
+		have, want := slices.Clone(d.EpisodeIDs), slices.Clone(target.EpisodeIDs)
+		slices.Sort(have)
+		slices.Sort(want)
+		return slices.Equal(slices.Compact(have), slices.Compact(want))
+	}
+	return d.SeasonNumber == nil || target.SeasonNumber != nil && *d.SeasonNumber == *target.SeasonNumber
 }
 
 // errGrabOfFailedDownload is a grab the client named like a live job whose
@@ -610,14 +719,42 @@ var errGrabConflict = errors.New("the download client named this grab like a dow
 // since replaced under the same name, so the grab gets its own job, which
 // the next listing binds to a new item or, if there is none, ends. A client
 // that names no download creates no job.
+//
+// since is when the grab began, before the client was asked to add it. A
+// poll that listed the new item before the grab was recorded created an
+// external job for it; that job, made since and of this media type, is
+// the grab's, and takes its target and details, while no import has
+// started on it and it names no other target.
 func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID string, mediaType domain.MediaType, target jobs.Details,
-	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, now time.Time) (sqlc.DownloadJob, error) {
+	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, since, now time.Time) (sqlc.DownloadJob, error) {
 	if strings.TrimSpace(downloadID) == "" {
 		return sqlc.DownloadJob{}, nil
 	}
 	live, err := jobs.Live(ctx, q)
 	if err != nil {
 		return sqlc.DownloadJob{}, err
+	}
+	grabJSON, err := json.Marshal(grab)
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("marshal grab: %w", err)
+	}
+	n := jobs.New{
+		ClientID: clientID, DownloadID: downloadID, ClientDownloadID: downloadID,
+		Origin: domain.DownloadJobOriginGrab, MediaType: mediaType, MovieID: target.MovieID,
+		SeriesID: target.SeriesID, EpisodeIDs: target.EpisodeIDs, SeasonNumber: target.SeasonNumber,
+		ReleaseTitle: release.Title, Protocol: release.Protocol, Indexer: release.Indexer,
+		QualityJSON: qualityJSON(quality), Size: release.Size, GrabJSON: string(grabJSON),
+		State: domain.DownloadJobGrabbed, AddedAt: now,
+	}
+	if polled := polledSince(live, clientID, downloadID, since); len(polled) == 1 && polled[0].MediaType == string(mediaType) &&
+		fillsGrabTarget(polled[0], target) {
+		// A job a poll made since the grab began is the grab's while
+		// nothing has been imported from it and it names no other target.
+		// Otherwise, as for a client that named an item it already had,
+		// the job stands as it is and the grab is checked against it.
+		if job, ok, err := jobs.AdoptGrab(ctx, q, polled[0].ID, n, now); err != nil || ok {
+			return job, err
+		}
 	}
 	id := jobs.NormalizeDownloadID(downloadID)
 	for _, job := range live {
@@ -634,18 +771,21 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 		}
 		return job, nil
 	}
-	grabJSON, err := json.Marshal(grab)
-	if err != nil {
-		return sqlc.DownloadJob{}, fmt.Errorf("marshal grab: %w", err)
+	return jobs.Create(ctx, q, n, now)
+}
+
+// polledSince lists the live external jobs of a client's download ID that
+// a poll created at or after since.
+func polledSince(live []sqlc.DownloadJob, clientID int64, downloadID string, since time.Time) []sqlc.DownloadJob {
+	id := jobs.NormalizeDownloadID(downloadID)
+	var out []sqlc.DownloadJob
+	for _, j := range live {
+		if j.ClientID == clientID && j.DownloadID == id && j.Origin == string(domain.DownloadJobOriginExternal) &&
+			!jobTime(j.CreatedAt).Before(since) {
+			out = append(out, j)
+		}
 	}
-	return jobs.Create(ctx, q, jobs.New{
-		ClientID: clientID, DownloadID: downloadID, ClientDownloadID: downloadID,
-		Origin: domain.DownloadJobOriginGrab, MediaType: mediaType, MovieID: target.MovieID,
-		SeriesID: target.SeriesID, EpisodeIDs: target.EpisodeIDs, SeasonNumber: target.SeasonNumber,
-		ReleaseTitle: release.Title, Protocol: release.Protocol, Indexer: release.Indexer,
-		QualityJSON: qualityJSON(quality), Size: release.Size, GrabJSON: string(grabJSON),
-		State: domain.DownloadJobGrabbed, AddedAt: now,
-	}, now)
+	return out
 }
 
 // importJob imports a completed download: the adapter says whether it can
@@ -710,12 +850,12 @@ func releaseTitle(job sqlc.DownloadJob, item download.DownloadItem) string {
 // trackJob matches an item the client lists to its job, creating an
 // external job for an item nothing tracks; see trackItem. known is what the
 // item's job, if it has one, already records.
-func (s *Service) trackJob(ctx context.Context, cfg domain.DownloadClientConfig, a mediaAdapter, known jobs.Details, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, bool, error) {
-	if err := a.prepare(ctx, item.Title, known); err != nil {
+func (s *Service) trackJob(ctx context.Context, cfg domain.DownloadClientConfig, a mediaAdapter, known sqlc.DownloadJob, item download.DownloadItem, now time.Time) (sqlc.DownloadJob, bool, error) {
+	if err := a.prepare(ctx, item.Title, known.SeriesID.Int64); err != nil {
 		return sqlc.DownloadJob{}, false, err
 	}
 	target := func(d *jobs.Details) { a.target(item.Title, d) }
-	return s.trackItem(ctx, cfg, item, now,
+	return s.trackItem(ctx, cfg, item, known, now,
 		func(gen string) (sqlc.DownloadJob, error) {
 			var d jobs.Details
 			target(&d)

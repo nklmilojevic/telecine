@@ -10,6 +10,90 @@ import (
 	"database/sql"
 )
 
+const adoptExternalDownloadJobAsGrab = `-- name: AdoptExternalDownloadJobAsGrab :one
+UPDATE download_jobs
+SET origin = 'grab', movie_id = ?1, series_id = ?2,
+    episode_ids = ?3, season_number = ?4,
+    release_title = ?5, indexer = ?6, quality_json = ?7,
+    grab_json = ?8, updated_at = ?9
+WHERE download_jobs.id = ?10 AND origin = 'external'
+    AND (state IN ('grabbed', 'downloading', 'completed')
+        OR (state = 'import_blocked' AND movie_id IS NULL AND series_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM file_ops WHERE file_ops.job_id = download_jobs.id)))
+    AND plan_json = '{}'
+    AND (movie_id IS NULL OR movie_id IS ?1)
+    AND (series_id IS NULL OR series_id IS ?2)
+RETURNING id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id
+`
+
+type AdoptExternalDownloadJobAsGrabParams struct {
+	MovieID      sql.NullInt64 `json:"movie_id"`
+	SeriesID     sql.NullInt64 `json:"series_id"`
+	EpisodeIds   string        `json:"episode_ids"`
+	SeasonNumber sql.NullInt64 `json:"season_number"`
+	ReleaseTitle string        `json:"release_title"`
+	Indexer      string        `json:"indexer"`
+	QualityJson  string        `json:"quality_json"`
+	GrabJson     string        `json:"grab_json"`
+	UpdatedAt    string        `json:"updated_at"`
+	ID           int64         `json:"id"`
+}
+
+// A grab whose item a poll began tracking before the grab was recorded:
+// the job the poll created becomes the grab's. Its state, generation and
+// removal stay as the poll left them. Only a job no import has started
+// on, with no plan, whose movie and series are unknown or the grab's own,
+// is adopted: anything else returns no row, and the grab is checked as a
+// conflict. Episodes and season are not compared here: the caller checks
+// them first, in the same transaction. A job blocked before its import for
+// want of a target, with no file operation of its own, is adopted too: the
+// grab supplies the target.
+func (q *Queries) AdoptExternalDownloadJobAsGrab(ctx context.Context, arg AdoptExternalDownloadJobAsGrabParams) (DownloadJob, error) {
+	row := q.db.QueryRowContext(ctx, adoptExternalDownloadJobAsGrab,
+		arg.MovieID,
+		arg.SeriesID,
+		arg.EpisodeIds,
+		arg.SeasonNumber,
+		arg.ReleaseTitle,
+		arg.Indexer,
+		arg.QualityJson,
+		arg.GrabJson,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	var i DownloadJob
+	err := row.Scan(
+		&i.ID,
+		&i.ClientID,
+		&i.DownloadID,
+		&i.Generation,
+		&i.Origin,
+		&i.MediaType,
+		&i.MovieID,
+		&i.SeriesID,
+		&i.EpisodeIds,
+		&i.SeasonNumber,
+		&i.ReleaseTitle,
+		&i.Protocol,
+		&i.Indexer,
+		&i.QualityJson,
+		&i.Size,
+		&i.OutputPath,
+		&i.GrabJson,
+		&i.State,
+		&i.Removal,
+		&i.PlanJson,
+		&i.StatusMessages,
+		&i.AddedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ImportedAt,
+		&i.RemovedAt,
+		&i.ClientDownloadID,
+	)
+	return i, err
+}
+
 const countKeptUnknownGenerationDownloads = `-- name: CountKeptUnknownGenerationDownloads :one
 SELECT COUNT(*) FROM download_jobs j
 JOIN download_clients c ON c.id = j.client_id

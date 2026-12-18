@@ -494,9 +494,11 @@ func TestTVDownloadImportedWithoutProofIsNotReimportedOnLaterPolls(t *testing.T)
 	}
 }
 
-// Two movie download clients colliding on the same numeric DownloadID ("77") must NOT let
-// client 1's completion short-circuit or delete client 2's download without importing client 2's movie.
-func TestMovieSameDownloadIDOnTwoClientsDoesNotSkipSecondImport(t *testing.T) {
+// Two NZBGet clients report the same numeric download ID ("77") and completion
+// time for different movies. Each client's item is its own job: client 1's
+// import neither stands in for nor removes client 2's download before client
+// 2's movie is imported.
+func TestMovieJobsOfTwoUsenetClientsSharingADownloadIDAreScopedToTheirClient(t *testing.T) {
 	ctx := context.Background()
 	// Each client times its completed job, the job's generation.
 	completedAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -546,7 +548,7 @@ func TestMovieSameDownloadIDOnTwoClientsDoesNotSkipSecondImport(t *testing.T) {
 	clientRow1 := seedMockDownloadClientRow(t, st, "nzbget-mv-1")
 	clientRow2 := seedMockDownloadClientRow(t, st, "nzbget-mv-2")
 	for _, id := range []int64{clientRow1.ID, clientRow2.ID} {
-		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET remove_completed_downloads = 1 WHERE id = ?`, id); err != nil {
+		if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_clients SET kind = 'nzbget', remove_completed_downloads = 1 WHERE id = ?`, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -557,10 +559,10 @@ func TestMovieSameDownloadIDOnTwoClientsDoesNotSkipSecondImport(t *testing.T) {
 	seedFakeVideoFile(t, filepath.Join(dirB, "Dune.2021.1080p.WEB-DL.x264-NZB2.mkv"), "dune-bytes", now.Add(-2*time.Minute))
 
 	dl1 := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: clientRow1.ID, Name: clientRow1.Name, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
+		cfg: domain.DownloadClientConfig{ID: clientRow1.ID, Name: clientRow1.Name, Kind: domain.DownloadClientKindNZBGet, Enabled: true, Priority: 1, RemoveCompletedDownloads: true},
 	}
 	dl2 := &mockDownloadClient{
-		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
+		cfg: domain.DownloadClientConfig{ID: clientRow2.ID, Name: clientRow2.Name, Kind: domain.DownloadClientKindNZBGet, Enabled: true, Priority: 2, RemoveCompletedDownloads: true},
 	}
 	dl1.setItems(download.DownloadItem{
 		DownloadID:   "77",
@@ -826,6 +828,14 @@ doneDrain1:
 			// queue says the download is kept until its cleanup finishes.
 			if q.Status != domain.TrackedDownloadStatusWarning || len(q.StatusMessages) == 0 {
 				t.Fatalf("live refresh must show pending movie cleanup as a warning: %+v", q)
+			}
+			if q.State != domain.TrackedDownloadStateImported {
+				t.Fatalf("live refresh state = %s, want imported once the movie file is committed", q.State)
+			}
+			i := slices.IndexFunc(q.StatusMessages, func(m domain.TrackedDownloadStatusMessage) bool { return m.Title == "Import cleanup unfinished" })
+			if i < 0 || len(q.StatusMessages[i].Messages) == 0 ||
+				!strings.Contains(q.StatusMessages[i].Messages[0], "file operations left pending") {
+				t.Fatalf("live refresh warning = %+v, want the unfinished cleanup", q.StatusMessages)
 			}
 		}
 	}

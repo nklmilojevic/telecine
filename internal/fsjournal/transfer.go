@@ -102,6 +102,19 @@ func renameNoReplaceOrLink(fsys pathFS, from, to string) error {
 	if err := fsys.SyncDir(filepath.Dir(to)); err != nil {
 		return fmt.Errorf("flush directory %q: %w", filepath.Dir(to), err)
 	}
+	// The old name goes only while it still names the linked file: a file
+	// another program put there since is not the one renamed.
+	linked, err := fsys.Lstat(to)
+	if err != nil {
+		return err
+	}
+	now, err := fsys.Lstat(from)
+	if err != nil {
+		return err
+	}
+	if !sameEntry(fsys, now, linked) || !sameEntry(fsys, info, linked) {
+		return refuse("%q was replaced while it was renamed to %q; both are kept", from, to)
+	}
 	return fsys.Remove(from)
 }
 

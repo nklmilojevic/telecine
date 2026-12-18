@@ -87,7 +87,34 @@ type ImportRequest struct {
 	// already imported and before any file changes; its error blocks the
 	// import and is returned as is.
 	CheckReplacement func(ctx context.Context, candidate domain.MovieFile) error
+	// CheckPlacement, when set, decides whether the import may place the
+	// video at its destination, given the bytes it would place there and
+	// how. It runs only for a placement: after the download was not found
+	// already imported, once the destination is known and is not already
+	// the video, and before any file changes, with the size the scan found;
+	// its error there blocks the import and is returned as is. Every copy,
+	// asked for or made because the filesystem cannot link or move, is then
+	// checked again, in copy mode with the size the journal recorded,
+	// before it starts and after the journal may have prepared the
+	// destination: its error there blocks the import, rolls back what was
+	// placed, and is returned wrapped, with any rollback error joined.
+	CheckPlacement func(ctx context.Context, p Placement) error
 }
+
+// Placement is a video an import would place: its source and size, its
+// destination, and the transfer the import would use.
+type Placement struct {
+	Source      string
+	Size        int64
+	Destination string
+	Mode        TransferMode
+}
+
+// placementRefused is a CheckPlacement error that stopped a copy.
+type placementRefused struct{ err error }
+
+func (e placementRefused) Error() string { return e.err.Error() }
+func (e placementRefused) Unwrap() error { return e.err }
 
 // ImportResult captures the outcome of ImportDownload.
 type ImportResult struct {
@@ -263,11 +290,11 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	}
 	movie := movieFromSQLC(movieRow)
 
-	roots, err := imp.effectiveRootFolders(ctx)
+	roots, seriesRoots, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return fail("Root folder lookup failed", err)
 	}
-	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(movie, roots)
+	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(movie, roots, seriesRoots)
 	if err != nil {
 		return block("Invalid destination root", err)
 	}
@@ -412,6 +439,11 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	if err := ensureNoSymlinkBelowRoot([]string{matchedRoot}, rawDestPath); err != nil {
 		return block("Destination path escapes root folder", err)
 	}
+	// Naming may put the file below the movie's folder in a root registered
+	// for series: the file itself is classified, as its folder was.
+	if _, _, err := EnsureContainedInMovieRoots(roots, seriesRoots, destPath); err != nil {
+		return block("Invalid destination root", err)
+	}
 	if _, err := os.Lstat(movieDir); err == nil {
 		if _, err := ensureContainedNonSymlinkLeaf(movieDir, destPath); err != nil {
 			return block("Destination path escapes movie folder", err)
@@ -423,6 +455,25 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	}
 	newMovieFile.Path = destPath
 	newMovieFile.RelativePath = filepath.ToSlash(relPath)
+
+	mode := imp.selectTransferMode(req)
+	// A destination that already is the download's file, linked there by
+	// hand, is adopted: the group never placed it, so no rollback removes
+	// it, and only the catalog changes for it. A copy is asked for to keep
+	// the library apart from the download, so copy mode adopts nothing.
+	adopted := false
+	if mode != TransferModeCopy {
+		if dinfo, err := os.Lstat(destPath); err == nil && dinfo.Mode().IsRegular() {
+			if sinfo, err := os.Lstat(primary.Path); err == nil && os.SameFile(sinfo, dinfo) {
+				adopted = true
+			}
+		}
+	}
+	if !adopted && req.CheckPlacement != nil {
+		if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: primary.Size, Destination: destPath, Mode: mode}); err != nil {
+			return block("Import blocked", err)
+		}
+	}
 
 	g, err := j.Begin(ctx, lock, req.JobID)
 	if err != nil {
@@ -451,26 +502,25 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 		}
 	}()
 
-	mode := imp.selectTransferMode(req)
 	placeMode := fsjournal.PlaceLink
 	if mode == TransferModeCopy {
 		placeMode = fsjournal.PlaceCopy
 	}
-	// A destination that already is the download's file, linked there by
-	// hand, is adopted: the group never placed it, so no rollback removes
-	// it, and only the catalog changes for it. A copy is asked for to keep
-	// the library apart from the download, so copy mode adopts nothing.
-	adopted := false
-	if mode != TransferModeCopy {
-		if dinfo, err := os.Lstat(destPath); err == nil && dinfo.Mode().IsRegular() {
-			if sinfo, err := os.Lstat(primary.Path); err == nil && os.SameFile(sinfo, dinfo) {
-				adopted = true
-			}
-		}
-	}
 	ops := 0
 	if !adopted {
-		g.Place(primary.Path, destPath, placeMode)
+		var placeOpts []fsjournal.OpOption
+		if req.CheckPlacement != nil {
+			// A copy, asked for or made because the filesystem cannot
+			// link, places the whole video: it is checked as one before it
+			// starts, at the size the journal recorded and will copy.
+			placeOpts = append(placeOpts, fsjournal.BeforeCopy(func(ctx context.Context, size int64) error {
+				if err := req.CheckPlacement(ctx, Placement{Source: primary.Path, Size: size, Destination: destPath, Mode: TransferModeCopy}); err != nil {
+					return placementRefused{err}
+				}
+				return nil
+			}))
+		}
+		g.Place(primary.Path, destPath, placeMode, placeOpts...)
 		ops++
 	}
 	var recycle []fsjournal.OpOption
@@ -538,6 +588,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 			return fail("File transfer failed", err)
 		}
 		if err := g.Apply(ctx); err != nil {
+			if errors.As(err, new(placementRefused)) {
+				return block("Import blocked", err)
+			}
 			return fail("File transfer failed", err)
 		}
 	}
@@ -1255,7 +1308,7 @@ func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.Med
 		return fmt.Errorf("get movie %d: %w", req.MovieID, err)
 	}
 	movie := movieFromSQLC(movieRow)
-	roots, err := imp.effectiveRootFolders(ctx)
+	roots, _, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return err
 	}
@@ -1498,11 +1551,11 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 	}
 	movie := movieFromSQLC(movieRow)
 
-	roots, err := imp.effectiveRootFolders(ctx)
+	roots, seriesRoots, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return nil, err
 	}
-	movieDir, _, err := imp.resolveMovieDestinationDir(movie, roots)
+	movieDir, _, err := imp.resolveMovieDestinationDir(movie, roots, seriesRoots)
 	if err != nil {
 		return nil, err
 	}
@@ -1550,6 +1603,13 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 			}
 			if strings.HasSuffix(d.Name(), fsjournal.TempFileSuffix) || !IsVideoFile(resolved) {
 				return nil
+			}
+			// A series root registered inside the movie's folder is not the
+			// movie's: its files are neither the movie's nor gone from it.
+			if _, _, rerr := EnsureContainedInMovieRoots(roots, seriesRoots, resolved); errors.Is(rerr, ErrPathOutsideAllowedRoot) {
+				return nil
+			} else if rerr != nil {
+				return rerr
 			}
 			info, serr := os.Stat(resolved)
 			if serr != nil {
@@ -1599,6 +1659,12 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 		if existingPath != "" {
 			if resolved, cerr := EnsureContained(movieDir, existingPath); cerr == nil {
 				resolvedExisting = resolved
+				// A row of a file in a series root is classified itself, as
+				// its file was, not by its spelling: on a filesystem that
+				// ignores case it may name the walk's file in another case.
+				if _, _, rerr := EnsureContainedInMovieRoots(roots, seriesRoots, resolvedExisting); errors.Is(rerr, ErrPathOutsideAllowedRoot) {
+					continue
+				}
 				info, onDisk = diskFiles[filepath.Clean(resolvedExisting)]
 				if onDisk {
 					seenDisk[filepath.Clean(resolvedExisting)] = true
@@ -1721,11 +1787,40 @@ func (imp *Importer) selectTransferMode(req ImportRequest) TransferMode {
 	return TransferModeCopy
 }
 
+// movieRootFolders returns, from one read, the root folders a movie may
+// live in (every registered root but those registered for series, and the
+// configured ones) and the roots registered for series, which
+// EnsureContainedInMovieRoots keeps movies out of.
+func (imp *Importer) movieRootFolders(ctx context.Context) (movie, series []string, err error) {
+	rows, err := imp.store.ReadQueries().ListRootFolders(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list root folders: %w", err)
+	}
+	movieRows := rows[:0:0]
+	for _, r := range rows {
+		if !strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) {
+			movieRows = append(movieRows, r)
+		} else if strings.TrimSpace(r.Path) != "" {
+			series = append(series, filepath.Clean(strings.TrimSpace(r.Path)))
+		}
+	}
+	movie, err = imp.rootFoldersOf(movieRows)
+	if err != nil {
+		return nil, nil, err
+	}
+	return movie, series, nil
+}
+
 func (imp *Importer) effectiveRootFolders(ctx context.Context) ([]string, error) {
 	rows, err := imp.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list root folders: %w", err)
 	}
+	return imp.rootFoldersOf(rows)
+}
+
+// rootFoldersOf is rows' paths with the configured root folders.
+func (imp *Importer) rootFoldersOf(rows []sqlc.RootFolder) ([]string, error) {
 	seen := make(map[string]struct{})
 	var roots []string
 	add := func(p string) {
@@ -1773,6 +1868,14 @@ func (imp *Importer) effectiveMappings(ctx context.Context) ([]domain.RemotePath
 // movieFolderPath returns the movie's folder as configured, before any
 // symlink is resolved; "" when none can be built.
 func (imp *Importer) movieFolderPath(movie domain.Movie, roots []string) string {
+	return MovieFolderPath(imp.builder, movie, roots)
+}
+
+// MovieFolderPath is the folder an import puts movie's file in: its stored
+// path, or else the folder b names below its root folder, or below the
+// first of roots, the movie roots, when it has none. It is empty when b
+// names no folder.
+func MovieFolderPath(b *organizer.Builder, movie domain.Movie, roots []string) string {
 	if p := strings.TrimSpace(movie.Path); p != "" {
 		return p
 	}
@@ -1780,14 +1883,14 @@ func (imp *Importer) movieFolderPath(movie domain.Movie, roots []string) string 
 	if baseRoot == "" && len(roots) > 0 {
 		baseRoot = roots[0]
 	}
-	folder := imp.builder.BuildFolderName(movie)
+	folder := b.BuildFolderName(movie)
 	if folder == "" {
 		return ""
 	}
 	return filepath.Join(baseRoot, folder)
 }
 
-func (imp *Importer) resolveMovieDestinationDir(movie domain.Movie, roots []string) (movieDir string, matchedRoot string, err error) {
+func (imp *Importer) resolveMovieDestinationDir(movie domain.Movie, roots, seriesRoots []string) (movieDir string, matchedRoot string, err error) {
 	candidatePath := imp.movieFolderPath(movie, roots)
 	if candidatePath == "" {
 		return "", "", fmt.Errorf("%w: cannot build movie folder for movie %d", ErrInvalidConfiguration, movie.ID)
@@ -1797,7 +1900,7 @@ func (imp *Importer) resolveMovieDestinationDir(movie domain.Movie, roots []stri
 		return "", "", fmt.Errorf("%w: movie path %q", ErrPathTraversal, candidatePath)
 	}
 
-	resolvedDir, matchedRoot, err := EnsureContainedInAny(roots, candidatePath)
+	resolvedDir, matchedRoot, err := EnsureContainedInMovieRoots(roots, seriesRoots, candidatePath)
 	if err != nil {
 		return "", "", err
 	}

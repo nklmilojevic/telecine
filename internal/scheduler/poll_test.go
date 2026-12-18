@@ -63,7 +63,11 @@ var registerJobReadFaults = sync.OnceFunc(func() {
 		}
 		for _, q := range []string{
 			`PRAGMA query_only = OFF`,
-			`CREATE TEMP VIEW download_jobs AS SELECT * FROM main.download_jobs WHERE telecine_test_job_read('` + fault.base + `')`,
+			// The fault is read once per query, before any row (CROSS
+			// JOIN keeps it the outer loop), so a lookup an index answers
+			// with no row still sees it.
+			`CREATE TEMP VIEW download_jobs AS WITH fault AS MATERIALIZED (SELECT telecine_test_job_read('` + fault.base + `') AS ok)
+				SELECT d.* FROM fault CROSS JOIN main.download_jobs AS d WHERE fault.ok`,
 			`PRAGMA query_only = ON`,
 		} {
 			if _, err := conn.ExecContext(context.Background(), q, nil); err != nil {
@@ -294,6 +298,36 @@ func TestRepeatedMessagelessClientWarningRetainsWarningStatus(t *testing.T) {
 	tracked := svc.TrackedDownloads()
 	if len(tracked) != 1 || tracked[0].State != domain.TrackedDownloadStateDownloading || tracked[0].Status != domain.TrackedDownloadStatusOk || len(tracked[0].StatusMessages) != 0 {
 		t.Fatalf("queue after client resumed downloading = %+v", tracked)
+	}
+}
+
+// A full poll whose job lookup fails reports the lookup and is uncertain
+// about the client's jobs: a job it missed once before is not ended as
+// gone.
+func TestAFullPollJobLookupErrorIsReportedAndLeavesMissedJobsAlone(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	missed := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	if err := goldenMovie.grab(w, missed); err != nil {
+		t.Fatal(err)
+	}
+	w.list()
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	w.list(w.item(goldenMovie.title("2160p.WEB-DL.x265", 1), download.ItemStatusDownloading, w.at(0)))
+	fault := newJobReadFault(t, w)
+	w.client.listed = func() { fault.armed.Store(true) }
+	_, err := w.svc.RefreshMonitoredDownloads(w.ctx)
+	w.client.listed = nil
+	if fault.armed.Load() {
+		t.Fatal("the poll never read a job")
+	}
+	if err == nil || !strings.Contains(err.Error(), "find the job of download") {
+		t.Fatalf("poll = %v, want the failed job lookup reported", err)
+	}
+	if rows := w.rows(`SELECT state FROM download_jobs WHERE download_id = '` + goldenHash(missed) + `'`); len(rows) != 1 || rows[0]["state"] != "grabbed" {
+		t.Fatalf("missed job = %v, want it still grabbed", rows)
 	}
 }
 

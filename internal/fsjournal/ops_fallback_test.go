@@ -2,6 +2,7 @@ package fsjournal_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -183,6 +184,67 @@ func TestALinkFallbackCopyGivesNoAccessToAGroupThatIsNotTheSources(t *testing.T)
 		t.Fatalf("fallback copy has group %d and mode %s; the source gave only its own group %d access", gid, info.Mode().Perm(), srcGID)
 	}
 	assertContent(t, dst, "release")
+}
+
+// A place checks BeforeCopy only when it copies: a link the filesystem
+// makes is not checked, a refused link or a copy mode is, and a check that
+// refuses the copy stops the op before anything is placed. The check is
+// given the size Intend recorded, which is what the copy places, though
+// the source grew after the op was named.
+func TestABeforeCopyCheckRunsOnlyForTheCopyWithTheRecordedSize(t *testing.T) {
+	ctx := context.Background()
+	refuse := errors.New("no room for a copy")
+	for _, tc := range []struct {
+		name    string
+		mode    fsjournal.PlaceMode
+		linkErr syscall.Errno
+	}{{"link made", fsjournal.PlaceLink, 0}, {"link refused", fsjournal.PlaceLink, syscall.EMLINK}, {"copy", fsjournal.PlaceCopy, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRealEnv(t)
+			src := e.write("downloads/R/movie.mkv", "release")
+			fsys := hookfs.New(func(op, from, to string) error {
+				if op == "link" && from == src && tc.linkErr != 0 {
+					return &os.LinkError{Op: op, Old: from, New: to, Err: tc.linkErr}
+				}
+				return nil
+			})
+			j := fsjournal.New(e.st, fsys, fsjournal.WithRoots(e.root))
+			dst := e.path("library/M/movie.mkv")
+			g := beginWith(e, j)
+			var sizes []int64
+			g.Place(src, dst, tc.mode, fsjournal.BeforeCopy(func(_ context.Context, size int64) error {
+				sizes = append(sizes, size)
+				return refuse
+			}))
+			const grown = "release, grown since it was scanned"
+			if err := os.WriteFile(src, []byte(grown), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.Intend(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err := g.Apply(ctx)
+			if tc.linkErr == 0 && tc.mode == fsjournal.PlaceLink {
+				if err != nil || len(sizes) != 0 {
+					t.Fatalf("apply = %v after checks %v, want the link made unchecked", err, sizes)
+				}
+				return
+			}
+			if !errors.Is(err, refuse) || len(sizes) != 1 || sizes[0] != int64(len(grown)) {
+				t.Fatalf("apply = %v after checks %v, want the copy refused by its one check of %d bytes", err, sizes, len(grown))
+			}
+			if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+				t.Fatalf("destination after the refusal: %v, want nothing placed before any rollback", err)
+			}
+			if _, err := g.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+				t.Fatalf("destination: %v, want nothing placed", err)
+			}
+			assertContent(t, src, grown)
+		})
+	}
 }
 
 func gidOf(path string) (uint32, bool) {

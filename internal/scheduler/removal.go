@@ -18,9 +18,17 @@ import (
 
 // removeAuthorised removes a job's item from its client and records it.
 // A removal that fails leaves the job authorised; the next poll proves it
-// again and retries. A read-only client's refusal is download.ErrReadOnly.
+// again and retries. A read-only client's refusal is download.ErrReadOnly:
+// no retry can remove the item, so the removal is dropped and the item
+// stays, as a queue-only removal leaves it.
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	if err := client.RemoveItem(ctx, item.DownloadID, true); err != nil && !errors.Is(err, download.ErrNotFound) {
+		if errors.Is(err, download.ErrReadOnly) {
+			if _, terr := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); terr != nil {
+				return terr
+			}
+			s.progress.drop(job.ID)
+		}
 		return fmt.Errorf("remove %q from its client: %w", item.DownloadID, err)
 	}
 	if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobClientRemoved, gen, now); err != nil {
@@ -207,11 +215,10 @@ func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, now t
 // that removes nothing (read-only) keeps the item: the request is dropped,
 // and the job leaves the queue.
 func (s *Service) removeUserAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
-	err := s.removeAuthorised(ctx, client, job, item, gen, now)
-	if errors.Is(err, download.ErrReadOnly) && job.Removal == string(domain.DownloadJobRemovalUser) {
-		_, err = jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now)
+	if err := s.removeAuthorised(ctx, client, job, item, gen, now); err != nil && !errors.Is(err, download.ErrReadOnly) {
+		return err
 	}
-	return err
+	return nil
 }
 
 // resumeUserRemoval carries out a user's removal that was cut short, for

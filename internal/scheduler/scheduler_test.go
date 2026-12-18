@@ -34,6 +34,8 @@ import (
 
 type mockDownloadClient struct {
 	cfg domain.DownloadClientConfig
+	// protocol is the one the client takes; torrent when unset.
+	protocol domain.Protocol
 
 	mu             sync.Mutex
 	items          []download.DownloadItem
@@ -42,6 +44,7 @@ type mockDownloadClient struct {
 	markedImported []string
 	outputRoots    []string
 	testCalls      int
+	listCalls      int
 	// markMovesOut makes MarkItemAsImported take the item out of the
 	// listing, as a qBittorrent post-import category does.
 	markMovesOut bool
@@ -50,7 +53,12 @@ type mockDownloadClient struct {
 }
 
 func (m *mockDownloadClient) Config() domain.DownloadClientConfig { return m.cfg }
-func (m *mockDownloadClient) Protocol() domain.Protocol           { return domain.ProtocolTorrent }
+func (m *mockDownloadClient) Protocol() domain.Protocol {
+	if m.protocol != "" {
+		return m.protocol
+	}
+	return domain.ProtocolTorrent
+}
 func (m *mockDownloadClient) Test(context.Context) (*download.ClientInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -77,6 +85,7 @@ func (m *mockDownloadClient) Add(_ context.Context, req download.AddRequest) (st
 func (m *mockDownloadClient) GetItems(context.Context) ([]download.DownloadItem, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.listCalls++
 	out := make([]download.DownloadItem, len(m.items))
 	copy(out, m.items)
 	return out, nil
@@ -126,6 +135,12 @@ func (m *mockDownloadClient) snapshotAdded() []download.AddRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]download.AddRequest(nil), m.added...)
+}
+
+func (m *mockDownloadClient) snapshotListCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.listCalls
 }
 
 func (m *mockDownloadClient) snapshotRemoved() []string {

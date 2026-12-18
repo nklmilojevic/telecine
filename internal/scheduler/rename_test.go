@@ -194,12 +194,14 @@ func TestRenameFilesWaitsForTheMovieLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var unlock sync.Once
+	t.Cleanup(func() { unlock.Do(lock.Unlock) })
 	done := make(chan error, 1)
 	go func() {
 		_, err := f.svc.RenameFiles(ctx, f.movieID, nil)
 		done <- err
 	}()
-	waitCtx, stopWaiting := context.WithCancel(ctx)
+	waitCtx, stopWaiting := context.WithTimeout(ctx, 30*time.Second)
 	defer stopWaiting()
 	contended := make(chan error, 1)
 	go func() { contended <- fsjournal.WaitForContention(waitCtx, f.st, fsjournal.Movie(f.movieID)) }()
@@ -214,7 +216,7 @@ func TestRenameFilesWaitsForTheMovieLock(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.dir, "arrival.2016.web.mkv")); err != nil {
 		t.Fatalf("the video was renamed while another holder had the movie's lock: %v", err)
 	}
-	lock.Unlock()
+	unlock.Do(lock.Unlock)
 	if err := <-done; err != nil {
 		t.Fatalf("RenameFiles after the lock was released: %v", err)
 	}
@@ -433,7 +435,8 @@ func TestRenameFilesLeavesRoomForTheLongestSubtitleSuffix(t *testing.T) {
 	if strings.HasSuffix(sub, ".mkv") {
 		sub, video = video, sub
 	}
-	if len(sub) > 255 || strings.TrimSuffix(sub, ".en.forced.srt") != strings.TrimSuffix(video, ".mkv") {
+	if len(sub) > 255 || !strings.HasSuffix(sub, ".en.forced.srt") || !strings.HasSuffix(video, ".mkv") ||
+		strings.TrimSuffix(sub, ".en.forced.srt") != strings.TrimSuffix(video, ".mkv") {
 		t.Fatalf("subtitle %q (%d bytes) does not follow video %q", sub, len(sub), video)
 	}
 }
@@ -519,6 +522,12 @@ func TestRenameFilesMovesAVobSubIndexWithOnlyOneSubtitle(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(f.dir, "Arrival (2016).en.sub")); got != "lower" {
 		t.Fatalf("subtitle beside the index = %q", got)
+	}
+	if got := readFile(t, filepath.Join(f.dir, "Arrival (2016).EN.sub")); got != "upper" {
+		t.Fatalf("the other-case subtitle = %q", got)
+	}
+	if _, err := os.Lstat(filepath.Join(f.dir, "arrival.2016.web.EN.sub")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the other-case subtitle stayed under the old name: %v", err)
 	}
 }
 
@@ -638,6 +647,20 @@ func TestRenamesStayStoppedWhileAnEarlierRenamesUndoIsRefused(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(f.dir, "Arrival (2016).mkv")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("the replacement was renamed: %v", err)
 		}
+
+		// With the old name free, the undo finishes and the rename goes on.
+		moved := filepath.Join(filepath.Dir(filepath.Dir(f.dir)), "replacement.mkv")
+		if err := os.Rename(old, moved); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := f.svc.RenameFiles(ctx, f.movieID, nil); err != nil || n != 1 {
+			t.Fatalf("RenameFiles once the old name is free = %d, %v", n, err)
+		}
+		renamed := filepath.Join(f.dir, "Arrival (2016).mkv")
+		if readFile(t, renamed) != "movie-bytes" || f.cataloguedPath(t) != renamed || readFile(t, moved) != "replacement" {
+			t.Fatalf("after recovery: renamed holds %q, catalogue = %q, replacement holds %q", readFile(t, renamed), f.cataloguedPath(t), readFile(t, moved))
+		}
+		requireNoOpenFileOps(t, f.st)
 	})
 	t.Run("series", func(t *testing.T) {
 		f := newSeriesRenameFixture(t)
@@ -655,6 +678,24 @@ func TestRenamesStayStoppedWhileAnEarlierRenamesUndoIsRefused(t *testing.T) {
 		if names := dirNames(t, f.dir); slices.Contains(names, "Severance - S01E01.mkv") {
 			t.Fatalf("the replacement was renamed: %v", names)
 		}
+
+		// With the old name free, the undo finishes and the rename goes on.
+		moved := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(f.dir))), "replacement.mkv")
+		if err := os.Rename(old, moved); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err != nil || n != 1 {
+			t.Fatalf("RenameSeries once the old name is free = %d, %v", n, err)
+		}
+		renamed := filepath.Join(f.dir, "Severance - S01E01.mkv")
+		row, err := f.st.ReadQueries().GetEpisodeFile(ctx, f.fileID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if readFile(t, renamed) != "episode-bytes" || row.Path != renamed || readFile(t, moved) != "replacement" {
+			t.Fatalf("after recovery: renamed holds %q, catalogue = %q, replacement holds %q", readFile(t, renamed), row.Path, readFile(t, moved))
+		}
+		requireNoOpenFileOps(t, f.st)
 	})
 }
 
@@ -781,6 +822,61 @@ func TestRenameFilesAndSeriesRejectsEscapeBeforeMkdirAll(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outsideDir, "should-not-create-tv")); !os.IsNotExist(err) {
 		t.Fatalf("RenameSeries created escaped directory outside root before containment check!")
 	}
+}
+
+// requireNoOpenFileOps fails if any journal file operation is unfinished.
+func requireNoOpenFileOps(t *testing.T, st *store.Store) {
+	t.Helper()
+	var n int
+	if err := st.ReaderDB().QueryRow(`SELECT COUNT(*) FROM file_ops WHERE status IN ('intent','applied')`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("%d file operations still open", n)
+	}
+}
+
+// A new season folder format moves an episode and its subtitle into a
+// season folder that does not exist yet.
+func TestRenameSeriesMovesAnEpisodeAndItsSubtitleIntoANewSeasonFolder(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	naming, _ := json.Marshal(domain.TVNamingConfig{
+		RenameEpisodes:        true,
+		StandardEpisodeFormat: "{Series Title} - S{season:00}E{episode:00}",
+		SeasonFolderFormat:    "Season {season:00}",
+		SeriesFolderFormat:    "{Series Title}",
+	})
+	if _, err := f.st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "tv_naming", ValueJson: string(naming)}); err != nil {
+		t.Fatal(err)
+	}
+	newDir := filepath.Join(filepath.Dir(f.dir), "Season 01")
+	if _, err := os.Lstat(newDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the new season folder exists before the rename: %v", err)
+	}
+	if n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err != nil || n != 1 {
+		t.Fatalf("RenameSeries = %d, %v; want 1 file renamed", n, err)
+	}
+	want := []string{"Severance - S01E01.en.srt", "Severance - S01E01.mkv"}
+	if got := dirNames(t, newDir); !slices.Equal(got, want) {
+		t.Fatalf("new season dir = %v, want %v", got, want)
+	}
+	if got := readFile(t, filepath.Join(newDir, "Severance - S01E01.en.srt")); got != "english" {
+		t.Fatalf("moved subtitle holds %q", got)
+	}
+	if names, err := os.ReadDir(f.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read old season dir: %v", err)
+	} else if len(names) != 0 {
+		t.Fatalf("old season dir still holds %v", names)
+	}
+	row, err := f.st.ReadQueries().GetEpisodeFile(ctx, f.fileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Path != filepath.Join(newDir, "Severance - S01E01.mkv") || row.RelativePath != filepath.Join("Season 01", "Severance - S01E01.mkv") {
+		t.Fatalf("catalogued path = %q (%q)", row.Path, row.RelativePath)
+	}
+	requireNoOpenFileOps(t, f.st)
 }
 
 // An episode rename needs only the TV custom formats: a movie format that

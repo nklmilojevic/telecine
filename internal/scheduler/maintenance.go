@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/notify"
 )
@@ -47,9 +48,19 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 		return 0, fmt.Errorf("unable to match %q to any library movie", title)
 	}
 
-	imp, err := s.buildImporter(ctx)
+	settings, err := s.loadSettings(ctx)
 	if err != nil {
 		return 0, err
+	}
+	// The importer is built from the settings the placement check uses, so
+	// one import never mixes two versions of them.
+	imp := s.customImporter
+	if imp == nil {
+		inputs, err := s.loadImporterInputs(ctx, mappings, true, settings, true, domain.MediaTypeMovie)
+		if err != nil {
+			return 0, err
+		}
+		imp = s.buildImporterWithInputs(inputs, domain.MediaTypeMovie)
 	}
 	_, hadExistingFile := movieFiles[movie.ID]
 
@@ -73,6 +84,7 @@ func (s *Service) DownloadedMoviesScan(ctx context.Context, scanPath string, dow
 		MovieID:             movie.ID,
 		Protocol:            domain.ProtocolTorrent,
 		TransferMode:        mode,
+		CheckPlacement:      s.moviePlacementSpace(settings.mediaManagement),
 	})
 	if res == nil || res.MovieFile.ID <= 0 || (err != nil && res.AlreadyImported) {
 		return 0, err
@@ -163,7 +175,7 @@ func (s *Service) RescanMovies(ctx context.Context, movieIDs []int64) (int, erro
 		}
 		rescanned++
 		for _, p := range res.Kept {
-			kept = append(kept, fmt.Sprintf("movie %d: kept %s", id, p))
+			kept = append(kept, fmt.Sprintf("movie %d: kept %s", id, keptProblem(p)))
 		}
 		if len(res.Added) > 0 || len(res.Updated) > 0 || len(res.Removed) > 0 {
 			s.publishEvent(EventMovieFile, EventActionSync, res)
@@ -308,7 +320,7 @@ func (s *Service) RescanSeries(ctx context.Context, seriesIDs []int64) (int, err
 		}
 		rescanned++
 		for _, p := range res.Kept {
-			kept = append(kept, fmt.Sprintf("series %d: kept %s", id, p))
+			kept = append(kept, fmt.Sprintf("series %d: kept %s", id, keptProblem(p)))
 		}
 		if res.Added > 0 || res.Removed > 0 || res.Updated > 0 {
 			s.publishEvent(EventEpisodeFile, EventActionSync, res)
@@ -414,6 +426,15 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 		return len(impRes.ImportedFiles), &ScanNotices{Notes: notices}
 	}
 	return len(impRes.ImportedFiles), nil
+}
+
+// keptProblem describes a file a rescan kept: the journal op that kept it,
+// or, for a file no op names, its path and why.
+func keptProblem(p fsjournal.Problem) string {
+	if p.GroupID == "" {
+		return fmt.Sprintf("%q: %s", p.Path, p.Reason)
+	}
+	return p.String()
 }
 
 // ScanNotices is what a downloaded-episodes scan that succeeded left in the

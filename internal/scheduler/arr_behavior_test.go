@@ -706,8 +706,8 @@ func TestArrBehavior_LocalImportErrorNeverDeletesOrBlocklistsDownload(t *testing
 	}
 }
 
-// TestArrBehavior_MaxLength255ByteFilenameAtomicTransfer verifies that TransferFile succeeds
-// even when the destination basename is at the full Linux 255-byte NAME_MAX limit.
+// TestArrBehavior_MaxLength255ByteFilenameAtomicTransfer verifies journal placement
+// at the full Linux 255-byte destination basename limit.
 func TestArrBehavior_MaxLength255ByteFilenameAtomicTransfer(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -765,7 +765,7 @@ func TestArrBehavior_MaxLength255ByteFilenameAtomicTransfer(t *testing.T) {
 		if _, err := os.Stat(dst); err != nil {
 			t.Fatalf("expected 255-byte file at %q: %v", dst, err)
 		}
-		if _, err := os.Lstat(src); (mode == "move") != os.IsNotExist(err) {
+		if _, err := os.Lstat(src); (mode == "move" && !os.IsNotExist(err)) || (mode != "move" && err != nil) {
 			t.Fatalf("%s left source %q: %v", mode, src, err)
 		}
 	}

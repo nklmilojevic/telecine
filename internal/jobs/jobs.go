@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -96,6 +97,40 @@ func Create(ctx context.Context, q *sqlc.Queries, n New, now time.Time) (sqlc.Do
 		return sqlc.DownloadJob{}, fmt.Errorf("create download job for %q: %w", downloadID, err)
 	}
 	return job, nil
+}
+
+// AdoptGrab makes the external job id, which a poll created for an item
+// before its grab was recorded, the grab's job: its origin, target and
+// grab details become n's. Its state, generation and removal are kept.
+// A job an import has started on, or one of another movie or series, is
+// not adopted: ok is false and nothing changes. The query compares only the
+// movie and series; the caller checks a known episode set or season first
+// (the scheduler's fillsGrabTarget), in the same transaction.
+func AdoptGrab(ctx context.Context, q *sqlc.Queries, id int64, n New, now time.Time) (sqlc.DownloadJob, bool, error) {
+	episodes := n.EpisodeIDs
+	if episodes == nil {
+		episodes = []int64{}
+	}
+	episodeJSON, err := json.Marshal(episodes)
+	if err != nil {
+		return sqlc.DownloadJob{}, false, fmt.Errorf("encode episode ids: %w", err)
+	}
+	grabJSON := n.GrabJSON
+	if grabJSON == "" {
+		grabJSON = "{}"
+	}
+	job, err := q.AdoptExternalDownloadJobAsGrab(ctx, sqlc.AdoptExternalDownloadJobAsGrabParams{
+		MovieID: optionalID(n.MovieID), SeriesID: optionalID(n.SeriesID), EpisodeIds: string(episodeJSON),
+		SeasonNumber: optionalInt(n.SeasonNumber), ReleaseTitle: n.ReleaseTitle, Indexer: n.Indexer,
+		QualityJson: n.QualityJSON, GrabJson: grabJSON, UpdatedAt: now.UTC().Format(time.RFC3339Nano), ID: id,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return sqlc.DownloadJob{}, false, nil
+	}
+	if err != nil {
+		return sqlc.DownloadJob{}, false, fmt.Errorf("adopt download job %d for its grab: %w", id, err)
+	}
+	return job, true, nil
 }
 
 // Facts are the parts of a job its transitions decide on.
@@ -279,6 +314,44 @@ func SetDetails(ctx context.Context, q *sqlc.Queries, id int64, d Details, now t
 		return sqlc.DownloadJob{}, fmt.Errorf("set download job %d details: %w", id, sql.ErrNoRows)
 	}
 	return q.GetDownloadJob(ctx, id)
+}
+
+// MergeDetails writes the change from base to next onto job id as it is
+// now, inside q's transaction. base is the details next was derived from;
+// a field another writer changed since then (a grab adopting the job, for
+// one) keeps that writer's value, and every other field next changed is
+// written. A merge that changes nothing writes nothing.
+func MergeDetails(ctx context.Context, q *sqlc.Queries, id int64, base, next Details, now time.Time) (sqlc.DownloadJob, error) {
+	job, err := q.GetDownloadJob(ctx, id)
+	if err != nil {
+		return sqlc.DownloadJob{}, fmt.Errorf("read download job %d: %w", id, err)
+	}
+	cur := DetailsOf(job)
+	out := cur
+	merge := func(changed, concurrent bool, take func()) {
+		if changed && !concurrent {
+			take()
+		}
+	}
+	// The target is one value: its parts are never taken from two writers.
+	target := func(d Details) Details {
+		return Details{MovieID: d.MovieID, SeriesID: d.SeriesID, EpisodeIDs: d.EpisodeIDs, SeasonNumber: d.SeasonNumber}
+	}
+	merge(!reflect.DeepEqual(target(base), target(next)), !reflect.DeepEqual(target(base), target(cur)), func() {
+		out.MovieID, out.SeriesID, out.EpisodeIDs, out.SeasonNumber = next.MovieID, next.SeriesID, next.EpisodeIDs, next.SeasonNumber
+	})
+	merge(base.ClientDownloadID != next.ClientDownloadID, base.ClientDownloadID != cur.ClientDownloadID, func() { out.ClientDownloadID = next.ClientDownloadID })
+	merge(base.Title != next.Title, base.Title != cur.Title, func() { out.Title = next.Title })
+	merge(base.Protocol != next.Protocol, base.Protocol != cur.Protocol, func() { out.Protocol = next.Protocol })
+	merge(base.Indexer != next.Indexer, base.Indexer != cur.Indexer, func() { out.Indexer = next.Indexer })
+	merge(base.QualityJSON != next.QualityJSON, base.QualityJSON != cur.QualityJSON, func() { out.QualityJSON = next.QualityJSON })
+	merge(base.Size != next.Size, base.Size != cur.Size, func() { out.Size = next.Size })
+	merge(base.OutputPath != next.OutputPath, base.OutputPath != cur.OutputPath, func() { out.OutputPath = next.OutputPath })
+	merge(!reflect.DeepEqual(base.Messages, next.Messages), !reflect.DeepEqual(base.Messages, cur.Messages), func() { out.Messages = next.Messages })
+	if reflect.DeepEqual(cur, out) {
+		return job, nil
+	}
+	return SetDetails(ctx, q, id, out, now)
 }
 
 // SetPlan writes the import plan a job froze. It cannot change the job's

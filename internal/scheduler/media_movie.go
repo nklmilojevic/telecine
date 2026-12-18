@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -47,9 +48,11 @@ func (a *movieAdapter) retry(ctx context.Context) (int, []error) {
 	if len(a.failedIDs) == 0 {
 		return 0, nil
 	}
+	// A search that could not check one movie still grabs for the others:
+	// its count stands beside its error.
 	grabbed, err := a.s.SearchMovies(ctx, a.failedIDs, false)
 	if err != nil {
-		return 0, []error{err}
+		return grabbed, []error{err}
 	}
 	return grabbed, nil
 }
@@ -89,7 +92,7 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 		DownloadID: item.DownloadID, DownloadClientID: p.cfg.ID, Host: p.clientHost, Title: sourceTitle,
 		SourcePath: item.OutputPath, AllowedDownloadDirs: p.allowedDirs, MovieID: movie.ID, Protocol: item.Protocol,
 		CanMoveFiles: item.CanMoveFiles, Indexer: job.Indexer, TrackedDownload: &td, JobID: job.ID,
-		CheckReplacement: checkReplacement,
+		CheckReplacement: checkReplacement, CheckPlacement: a.placementSpace,
 	})
 	job, err := a.s.store.ReadQueries().GetDownloadJob(ctx, job.ID)
 	if err != nil {
@@ -127,7 +130,58 @@ func (a *movieAdapter) importDownload(ctx context.Context, p *clientPoll, job sq
 	if errors.As(impErr, &refused) {
 		return job, importOutcome{err: impErr, title: refused.title}, nil
 	}
+	// Short of room, the import waits for it, as a TV import does.
+	if errors.Is(impErr, ErrInsufficientDiskSpace) {
+		return job, importOutcome{err: impErr, title: "Import blocked"}, nil
+	}
 	return job, importOutcome{err: impErr, title: "Import failed"}, nil
+}
+
+// placementSpace refuses a placement that would leave the destination's
+// filesystem with less than the configured reserve. The job stays blocked
+// until there is room.
+func (a *movieAdapter) placementSpace(ctx context.Context, p importer.Placement) error {
+	return a.s.moviePlacementSpace(a.settings.mediaManagement)(ctx, p)
+}
+
+// moviePlacementSpace is the movie importer's CheckPlacement under mm: it
+// refuses a placement that would leave the destination's filesystem with
+// less than the import reserve. The bytes a copy places there count
+// against it, a link on the same filesystem places none.
+func (s *Service) moviePlacementSpace(mm decision.MediaManagementConfig) func(context.Context, importer.Placement) error {
+	return func(_ context.Context, p importer.Placement) error {
+		return s.checkMoviePlacementSpace(mm, p)
+	}
+}
+
+func (s *Service) checkMoviePlacementSpace(mm decision.MediaManagementConfig, p importer.Placement) error {
+	if mm.SkipFreeSpaceCheckWhenImporting {
+		return nil
+	}
+	if mm.MinimumFreeSpaceWhenImporting > math.MaxInt64/(1024*1024) {
+		return fmt.Errorf("%w: movie import reserve %d MiB exceeds the supported range", ErrInsufficientDiskSpace, mm.MinimumFreeSpaceWhenImporting)
+	}
+	reserve := max(mm.MinimumFreeSpaceWhenImporting, 0) * 1024 * 1024
+	probe, _, err := resolveExistingPath(p.Destination)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
+	}
+	avail, err := s.measureAvailableSpaceForPath(probe)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInsufficientDiskSpace, err)
+	}
+	var placed int64
+	if p.Mode == importer.TransferModeCopy {
+		placed = max(p.Size, 0)
+	} else if same, serr := s.isSameFilesystem(p.Source, probe); serr != nil || !same {
+		// A link or move across filesystems is a copy.
+		placed = max(p.Size, 0)
+	}
+	if avail < reserve || placed > avail-reserve {
+		return fmt.Errorf("%w: %d bytes free at %q; the import places %d and keeps a reserve of %d",
+			ErrInsufficientDiskSpace, avail, p.Destination, placed, reserve)
+	}
+	return nil
 }
 
 func (a *movieAdapter) announceImport(ctx context.Context, cfg domain.DownloadClientConfig, movie domain.Movie, mf domain.MovieFile, upgrade bool, item download.DownloadItem, now time.Time) {
@@ -226,9 +280,18 @@ func (s *Service) proveMovieImport(ctx context.Context, job sqlc.DownloadJob) er
 	return errors.New("the movie has no imported file on disk")
 }
 
-// failed tells of a movie job that just failed in this poll: nothing more
-// is done for a movie.
-func (a *movieAdapter) failed(context.Context, domain.DownloadClientConfig, sqlc.DownloadJob, download.DownloadItem, string, time.Time) {
+// failed tells of a movie job that just failed in this poll: a download
+// of a known movie needs the user, as a series' does.
+func (a *movieAdapter) failed(ctx context.Context, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, item download.DownloadItem, failMsg string, now time.Time) {
+	movie, ok := a.movieByID[job.MovieID.Int64]
+	if !ok {
+		return
+	}
+	a.s.dispatchNotification(ctx, notify.Event{
+		Type: notify.EventManualInteractionRequired, InstanceName: a.s.instanceName, ApplicationURL: a.s.applicationURL,
+		Movie: &movie, DownloadClient: cfg.Name, DownloadID: item.DownloadID,
+		HealthMessage: failMsg, HealthLevel: "error", Timestamp: now,
+	})
 }
 
 // redownload searches again for a job's movie.
@@ -297,7 +360,7 @@ type movieAdapter struct {
 
 func (a *movieAdapter) mediaType() domain.MediaType { return domain.MediaTypeMovie }
 
-func (a *movieAdapter) prepare(ctx context.Context, _ string, _ jobs.Details) error {
+func (a *movieAdapter) prepare(ctx context.Context, _ string, _ int64) error {
 	if !a.lazy || a.moviesLoaded {
 		return nil
 	}

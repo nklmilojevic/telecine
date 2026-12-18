@@ -365,60 +365,6 @@ func (s *Service) MissingEpisodeSearch(ctx context.Context, seriesID int64, isUs
 	return grabbed, errors.Join(grabErrs...)
 }
 
-func (s *Service) rssSyncTV(
-	ctx context.Context,
-	rssIndexers []domain.IndexerConfig,
-	proxies []domain.IndexerProxyConfig,
-	tvState tvDecisionState,
-	res *RssSyncResult,
-	queriedIDs map[int64]struct{},
-	fetchErrs *[]error,
-) int {
-	if len(rssIndexers) == 0 || len(tvState.series) == 0 {
-		return 0
-	}
-
-	var eligible []domain.IndexerConfig
-	for _, cfg := range rssIndexers {
-		if !cfg.Enabled || !cfg.EnableRSS {
-			continue
-		}
-		if blocked, _ := s.backoff.IsBlocked(cfg.ID); blocked {
-			continue
-		}
-		eligible = append(eligible, cfg)
-		queriedIDs[cfg.ID] = struct{}{}
-	}
-	if len(eligible) == 0 {
-		return 0
-	}
-
-	hubRes := s.indexerHub.FetchRSSTV(ctx, eligible, proxies)
-	for _, e := range hubRes.Errors {
-		if e.Blocked {
-			continue
-		}
-		*fetchErrs = append(*fetchErrs, fmt.Errorf("indexer %q: %s", e.IndexerName, e.Error))
-	}
-
-	res.ReleasesEvaluated += len(hubRes.Parsed)
-	if len(hubRes.Parsed) == 0 {
-		return 0
-	}
-
-	tvCtx, err := s.buildTVEvalContext(ctx, tvState, nil)
-	if err != nil {
-		res.GrabErrors = append(res.GrabErrors, err.Error())
-		return len(hubRes.Parsed)
-	}
-	grabbed, _, grabErr := s.evaluateAndGrabTVReleases(ctx, hubRes.Parsed, tvState.episodeFilesByID, tvCtx, nil)
-	res.Grabbed += grabbed
-	if grabErr != nil {
-		res.GrabErrors = append(res.GrabErrors, grabErr.Error())
-	}
-	return len(hubRes.Parsed)
-}
-
 func (s *Service) evaluateAndGrabTVReleases(
 	ctx context.Context,
 	parsedReleases []indexer.ParsedRelease,

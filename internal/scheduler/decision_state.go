@@ -9,7 +9,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/customformat"
 	"github.com/nklmilojevic/telecine/internal/decision"
 	"github.com/nklmilojevic/telecine/internal/domain"
-	"github.com/nklmilojevic/telecine/internal/indexer"
 )
 
 type decisionState struct {
@@ -98,18 +97,6 @@ func (s *Service) buildEvalContext(st decisionState, isSearch, isUserInvoked boo
 	ctx.IsSearch = isSearch
 	ctx.IsUserInvokedSearch = isUserInvoked
 	return ctx
-}
-
-func (s *Service) buildIndexerClient(cfg domain.IndexerConfig, proxies []domain.IndexerProxyConfig) (indexer.Client, error) {
-	if s.hasCustomIndexerFactory {
-		return s.indexerFactory(cfg)
-	}
-	proxy := indexer.ResolveProxy(cfg.Tags, proxies)
-	httpClient, err := indexer.NewProxyHTTPClient(proxy, 30*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	return indexer.NewClient(cfg, indexer.WithHTTPClient(httpClient), indexer.WithClock(s.nowFn))
 }
 
 func buildProxyTagSet(proxies []domain.IndexerProxyConfig) map[int64]struct{} {

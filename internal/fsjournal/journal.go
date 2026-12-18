@@ -103,6 +103,18 @@ func DirMode(mode fs.FileMode) OpOption {
 	return func(o *op) { o.dirMode = &mode }
 }
 
+// BeforeCopy makes a Place call check before it copies: in a copy mode,
+// or in link mode because the link could not be made (across filesystems,
+// on one without hard links, or of a source with the most links it
+// allows). size is the source's size Intend recorded, which is what the
+// copy places. An error from check stops the op before anything is placed
+// and is returned from Apply. The check is in memory only: recovery rolls
+// back an uncommitted placement rather than resuming its copy. Only Place
+// takes it.
+func BeforeCopy(check func(ctx context.Context, size int64) error) OpOption {
+	return func(o *op) { o.beforeCopy = check }
+}
+
 // Journal runs groups of file operations against one database and filesystem.
 // It acts only on paths under its roots and never through a symbolic link
 // below a root.
@@ -305,6 +317,9 @@ type Problem struct {
 	// Retry is set when the op stays open and is retried by the next
 	// recovery; otherwise the journal refused and closed it.
 	Retry bool
+	// RolledBack is set when the problem arose undoing a group that never
+	// committed: what it kept may be a file the catalog still names.
+	RolledBack bool
 }
 
 func (p Problem) String() string {
@@ -369,6 +384,8 @@ type op struct {
 	placedFromSrc bool
 	// ancillary is set by Ancillary.
 	ancillary bool
+	// beforeCopy is set by BeforeCopy.
+	beforeCopy func(context.Context, int64) error
 }
 
 func opFromRow(row sqlc.FileOp) (*op, error) {
@@ -582,8 +599,8 @@ func (g *Group) Leave(path string) {
 
 // Place creates dst from src. src stays where it is; pair Place with
 // RemoveSource to move.
-func (g *Group) Place(src, dst string, mode PlaceMode) {
-	g.add(&op{kind: KindPlace, src: src, dst: dst, mode: mode})
+func (g *Group) Place(src, dst string, mode PlaceMode, opts ...OpOption) {
+	g.add(withOptions(&op{kind: KindPlace, src: src, dst: dst, mode: mode}, opts))
 }
 
 // Rename renames the file at src to dst.
