@@ -287,11 +287,11 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	}
 	movie := movieFromSQLC(movieRow)
 
-	roots, err := imp.movieRootFolders(ctx)
+	roots, seriesRoots, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return fail("Root folder lookup failed", err)
 	}
-	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(ctx, movie, roots)
+	movieDir, matchedRoot, err := imp.resolveMovieDestinationDir(movie, roots, seriesRoots)
 	if err != nil {
 		return block("Invalid destination root", err)
 	}
@@ -438,9 +438,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (res
 	}
 	// Naming may put the file below the movie's folder in a root registered
 	// for series: the file itself is classified, as its folder was.
-	if series, err := imp.seriesRootFolders(ctx); err != nil {
-		return fail("Root folder lookup failed", err)
-	} else if _, _, err := EnsureContainedInMovieRoots(roots, series, destPath); err != nil {
+	if _, _, err := EnsureContainedInMovieRoots(roots, seriesRoots, destPath); err != nil {
 		return block("Invalid destination root", err)
 	}
 	if _, err := os.Lstat(movieDir); err == nil {
@@ -1307,7 +1305,7 @@ func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.Med
 		return fmt.Errorf("get movie %d: %w", req.MovieID, err)
 	}
 	movie := movieFromSQLC(movieRow)
-	roots, err := imp.movieRootFolders(ctx)
+	roots, _, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return err
 	}
@@ -1550,11 +1548,11 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 	}
 	movie := movieFromSQLC(movieRow)
 
-	roots, err := imp.movieRootFolders(ctx)
+	roots, seriesRoots, err := imp.movieRootFolders(ctx)
 	if err != nil {
 		return nil, err
 	}
-	movieDir, _, err := imp.resolveMovieDestinationDir(ctx, movie, roots)
+	movieDir, _, err := imp.resolveMovieDestinationDir(movie, roots, seriesRoots)
 	if err != nil {
 		return nil, err
 	}
@@ -1582,6 +1580,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 	}
 
 	diskFiles := make(map[string]os.FileInfo)
+	inSeriesRoot := make(map[string]bool)
 	if _, statErr := os.Stat(movieDir); statErr == nil {
 		walkErr := filepath.WalkDir(movieDir, func(entryPath string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -1602,6 +1601,14 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 			}
 			if strings.HasSuffix(d.Name(), fsjournal.TempFileSuffix) || !IsVideoFile(resolved) {
 				return nil
+			}
+			// A series root registered inside the movie's folder is not the
+			// movie's: its files are neither the movie's nor gone from it.
+			if _, _, rerr := EnsureContainedInMovieRoots(roots, seriesRoots, resolved); errors.Is(rerr, ErrPathOutsideAllowedRoot) {
+				inSeriesRoot[filepath.Clean(resolved)] = true
+				return nil
+			} else if rerr != nil {
+				return rerr
 			}
 			info, serr := os.Stat(resolved)
 			if serr != nil {
@@ -1651,6 +1658,9 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 		if existingPath != "" {
 			if resolved, cerr := EnsureContained(movieDir, existingPath); cerr == nil {
 				resolvedExisting = resolved
+				if inSeriesRoot[filepath.Clean(resolvedExisting)] {
+					continue
+				}
 				info, onDisk = diskFiles[filepath.Clean(resolvedExisting)]
 				if onDisk {
 					seenDisk[filepath.Clean(resolvedExisting)] = true
@@ -1773,21 +1783,28 @@ func (imp *Importer) selectTransferMode(req ImportRequest) TransferMode {
 	return TransferModeCopy
 }
 
-// movieRootFolders returns the root folders a movie may live in: every
-// registered root but those registered for series, and the configured
-// ones.
-func (imp *Importer) movieRootFolders(ctx context.Context) ([]string, error) {
+// movieRootFolders returns, from one read, the root folders a movie may
+// live in (every registered root but those registered for series, and the
+// configured ones) and the roots registered for series, which
+// EnsureContainedInMovieRoots keeps movies out of.
+func (imp *Importer) movieRootFolders(ctx context.Context) (movie, series []string, err error) {
 	rows, err := imp.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list root folders: %w", err)
+		return nil, nil, fmt.Errorf("list root folders: %w", err)
 	}
 	movieRows := rows[:0:0]
 	for _, r := range rows {
 		if !strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) {
 			movieRows = append(movieRows, r)
+		} else if strings.TrimSpace(r.Path) != "" {
+			series = append(series, filepath.Clean(strings.TrimSpace(r.Path)))
 		}
 	}
-	return imp.rootFoldersOf(movieRows)
+	movie, err = imp.rootFoldersOf(movieRows)
+	if err != nil {
+		return nil, nil, err
+	}
+	return movie, series, nil
 }
 
 func (imp *Importer) effectiveRootFolders(ctx context.Context) ([]string, error) {
@@ -1861,7 +1878,7 @@ func (imp *Importer) movieFolderPath(movie domain.Movie, roots []string) string 
 	return filepath.Join(baseRoot, folder)
 }
 
-func (imp *Importer) resolveMovieDestinationDir(ctx context.Context, movie domain.Movie, roots []string) (movieDir string, matchedRoot string, err error) {
+func (imp *Importer) resolveMovieDestinationDir(movie domain.Movie, roots, seriesRoots []string) (movieDir string, matchedRoot string, err error) {
 	candidatePath := imp.movieFolderPath(movie, roots)
 	if candidatePath == "" {
 		return "", "", fmt.Errorf("%w: cannot build movie folder for movie %d", ErrInvalidConfiguration, movie.ID)
@@ -1871,30 +1888,11 @@ func (imp *Importer) resolveMovieDestinationDir(ctx context.Context, movie domai
 		return "", "", fmt.Errorf("%w: movie path %q", ErrPathTraversal, candidatePath)
 	}
 
-	series, err := imp.seriesRootFolders(ctx)
-	if err != nil {
-		return "", "", err
-	}
-	resolvedDir, matchedRoot, err := EnsureContainedInMovieRoots(roots, series, candidatePath)
+	resolvedDir, matchedRoot, err := EnsureContainedInMovieRoots(roots, seriesRoots, candidatePath)
 	if err != nil {
 		return "", "", err
 	}
 	return resolvedDir, matchedRoot, nil
-}
-
-// seriesRootFolders returns the root folders registered for series.
-func (imp *Importer) seriesRootFolders(ctx context.Context) ([]string, error) {
-	rows, err := imp.store.ReadQueries().ListRootFolders(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list root folders: %w", err)
-	}
-	var out []string
-	for _, r := range rows {
-		if strings.EqualFold(r.MediaType, string(domain.MediaTypeSeries)) && strings.TrimSpace(r.Path) != "" {
-			out = append(out, filepath.Clean(strings.TrimSpace(r.Path)))
-		}
-	}
-	return out, nil
 }
 
 func (imp *Importer) buildMovieFileMetadata(
