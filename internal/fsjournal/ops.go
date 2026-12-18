@@ -1321,7 +1321,7 @@ func (j *Journal) keptInHold(o *op, why, cause error) error {
 // removes only what it can prove the op published: a link of its source, or
 // its recorded copy still holding the recorded bytes. stashed is the retire
 // op that moves the file previously at o.dst aside, if any.
-func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
+func (j *Journal) undo(ctx context.Context, groupID string, o, stashed *op) error {
 	fsys := j.fs
 	switch o.kind {
 	case KindPlace:
@@ -1442,7 +1442,7 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 				}
 				return syncNearest(fsys, filepath.Dir(o.dst))
 			}
-			if o.kind == KindRename && strings.HasSuffix(o.src, TempFileSuffix) {
+			if o.publishesTemp(groupID) {
 				// An unpublished temp an earlier rollback already removed.
 				return syncNearest(fsys, filepath.Dir(o.src))
 			}
@@ -1648,8 +1648,8 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 				stashed = other
 			}
 		}
-		err := j.undo(ctx, o, stashed)
-		if err == nil {
+		err := j.undo(ctx, groupID, o, stashed)
+		if err == nil && o.publishesTemp(groupID) {
 			err = j.removeUnpublishedTemp(o)
 		}
 		if _, err := report.settle(ctx, groupID, o, o.dst, err); err != nil {
@@ -1674,14 +1674,18 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 	return nil
 }
 
-// removeUnpublishedTemp removes the temp file a rolled-back rename was to
-// publish, as CreateTemp makes for a caller's content: once the rename is
-// undone nothing names it, and the next Recover would only sweep it. Only
-// the recorded file is removed; anything else at its name is left.
+// publishesTemp reports whether o is the rename of group that publishes
+// the temp the group created for its destination with CreateTemp. Only
+// that file is the group's own: a source merely named like a temp is not.
+func (o *op) publishesTemp(group string) bool {
+	return o.kind == KindRename && o.src == publishTempPath(o.dst, group)
+}
+
+// removeUnpublishedTemp removes the temp file the rolled-back rename o was
+// to publish, which publishesTemp proves the group created: once the
+// rename is undone nothing names it, and the next Recover would only sweep
+// it. Only the recorded file is removed; anything else at its name is left.
 func (j *Journal) removeUnpublishedTemp(o *op) error {
-	if o.kind != KindRename || !strings.HasSuffix(o.src, TempFileSuffix) {
-		return nil
-	}
 	fsys := j.fs
 	info, ok, err := exists(fsys, o.src)
 	if err != nil {

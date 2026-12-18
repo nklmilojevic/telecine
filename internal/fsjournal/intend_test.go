@@ -42,8 +42,10 @@ func TestIntendRefusesABeforeCopyCheckOnAnythingButPlace(t *testing.T) {
 
 func TestCreateTempRefusesABaseThatIsAPath(t *testing.T) {
 	e := newRealEnv(t)
+	g := e.begin()
+	defer func() { _, _ = g.Close(context.Background()) }()
 	for _, base := range []string{"", ".", "..", "../downloads/sub", "sub/name"} {
-		f, path, err := e.j.CreateTemp(e.path("library"), base)
+		f, path, err := g.CreateTemp(e.path("library"), base)
 		if err == nil {
 			_ = f.Close()
 			t.Fatalf("CreateTemp(%q) created %q", base, path)

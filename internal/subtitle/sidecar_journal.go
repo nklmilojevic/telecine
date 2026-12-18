@@ -51,7 +51,7 @@ func (s *Service) writeSidecar(ctx context.Context, lock *fsjournal.MediaLock, d
 	}
 	var tmp string
 	err = s.runSidecarGroup(ctx, lock, commit, func(j *fsjournal.Journal, g *fsjournal.Group) error {
-		f, path, err := j.CreateTemp(filepath.Dir(dest), filepath.Base(dest))
+		f, path, err := g.CreateTemp(filepath.Dir(dest), filepath.Base(dest))
 		if err != nil {
 			return fmt.Errorf("create temp subtitle file: %w", err)
 		}

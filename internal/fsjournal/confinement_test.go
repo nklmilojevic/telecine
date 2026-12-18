@@ -363,9 +363,9 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 	e := newRealEnv(t)
 	ctx := context.Background()
 	dir := filepath.Dir(e.write("library/Movie/Movie.mkv", "movie"))
-	writeTemp := func(content string) string {
+	writeTemp := func(g *fsjournal.Group, content string) string {
 		t.Helper()
-		f, tmp, err := e.j.CreateTemp(dir, "Movie.en.srt")
+		f, tmp, err := g.CreateTemp(dir, "Movie.en.srt")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -386,7 +386,7 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 
 	dst := filepath.Join(dir, "Movie.en.srt")
 	g := e.begin()
-	g.Rename(writeTemp("first"), dst)
+	g.Rename(writeTemp(g, "first"), dst)
 	e.applyAndCommit(g)
 	if _, err := g.Finish(ctx); err != nil {
 		t.Fatal(err)
@@ -395,7 +395,7 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 
 	// Replacing it retires the old subtitle once the new one is in place.
 	g = e.begin()
-	g.Rename(writeTemp("second"), dst)
+	g.Rename(writeTemp(g, "second"), dst)
 	g.Retire(dst, dst)
 	e.applyAndCommit(g)
 	if _, err := g.Finish(ctx); err != nil {
@@ -405,7 +405,7 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 
 	// A write a rolled-back group was to publish goes with the rollback.
 	g = e.begin()
-	tmp := writeTemp("third")
+	tmp := writeTemp(g, "third")
 	g.Rename(tmp, dst)
 	g.Retire(dst, dst)
 	if err := g.Intend(ctx); err != nil {
@@ -421,7 +421,15 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 	assertMissing(t, tmp)
 
 	// A write no group named is swept.
-	unnamed := writeTemp("fourth")
+	g = e.begin()
+	unnamed := writeTemp(g, "fourth")
+	if _, _, err := g.CreateTemp(filepath.Dir(e.root), "x"); !errors.Is(err, fsjournal.ErrOutsideRoots) {
+		t.Fatalf("temp outside the roots = %v", err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, unnamed, "fourth")
 	e.lock.Unlock()
 	if _, err := e.j.Recover(ctx); err != nil {
 		t.Fatal(err)
@@ -431,9 +439,6 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 		t.Fatalf("movie dir = %v", got)
 	}
 
-	if _, _, err := e.j.CreateTemp(filepath.Dir(e.root), "x"); !errors.Is(err, fsjournal.ErrOutsideRoots) {
-		t.Fatalf("temp outside the roots = %v", err)
-	}
 }
 
 func TestSettleFinishesAGroupACrashLeftCommitted(t *testing.T) {
@@ -632,4 +637,26 @@ func TestRecoveryReplaysOtherGroupsWhenOnesRecordedRootResolvesElsewhere(t *test
 		t.Fatalf("ops = %s, want only the moved root's retirement pending", got)
 	}
 	assertMissing(t, otherOld)
+}
+
+// A file whose own name ends in the temp suffix, renamed by an ordinary
+// rename, is not a temp the group made: a rollback puts it back and keeps
+// it. Only a temp the group created for that rename goes with the rollback.
+func TestARolledBackRenameKeepsASourceNamedLikeATemp(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	src := e.write("library/Movie/Movie"+fsjournal.TempFileSuffix, "catalogued")
+	g := e.begin()
+	g.Rename(src, e.path("library/Movie/Movie.mkv"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, src, "catalogued")
+	assertMissing(t, e.path("library/Movie/Movie.mkv"))
 }

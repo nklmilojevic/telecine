@@ -517,18 +517,18 @@ func (j *Journal) Lstat(path string) (fs.FileInfo, error) {
 	return j.fs.Lstat(path)
 }
 
-// CreateTemp creates a new temp file in dir for content written by the
+// CreateTemp creates the temp file of dir/base for content written by the
 // caller, such as a downloaded subtitle. The caller writes, syncs and closes
-// it, then publishes it with a group's Rename. A temp file no group
-// published is deleted by the next Recover.
-func (j *Journal) CreateTemp(dir, base string) (File, string, error) {
+// it, then publishes it with this group's Rename to dir/base. Its name is
+// derived from that destination and the group, so a rollback of the rename
+// knows the temp as the group's own and removes it; one no group published
+// is deleted by the next Recover.
+func (g *Group) CreateTemp(dir, base string) (File, string, error) {
 	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, filepath.Separator) {
 		return nil, "", fmt.Errorf("temp file base %q is not a file name", base)
 	}
-	var raw [8]byte
-	_, _ = rand.Read(raw[:])
-	path := tempPathFor(filepath.Join(filepath.Clean(dir), base+"."+hex.EncodeToString(raw[:])))
-	f, err := j.fs.CreateExcl(path, 0o644)
+	path := publishTempPath(filepath.Join(filepath.Clean(dir), base), g.id)
+	f, err := g.j.fs.CreateExcl(path, 0o644)
 	if err != nil {
 		return nil, "", err
 	}
