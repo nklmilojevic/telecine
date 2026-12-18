@@ -21,8 +21,10 @@ func TestABlackholeRemovalWithoutABlocklistListsTheClientOnce(t *testing.T) {
 	for _, blocklist := range []bool{false, true} {
 		var listings atomic.Int32
 		sc := Scenario{
-			Name:  "harness/blackhole-removal-listings",
-			Seed:  func(ctx context.Context, w *World) error { return seedBlackholeWatching(ctx, w, filepath.Join(w.Dir, "watch")) },
+			Name: "harness/blackhole-removal-listings",
+			Seed: func(ctx context.Context, w *World) error {
+				return seedBlackholeWatching(ctx, w, filepath.Join(w.Dir, "watch"))
+			},
 			Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
 			Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
 				w.Client.setListed(func() { listings.Add(1) })
