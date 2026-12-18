@@ -1008,3 +1008,25 @@ func TestStartupKeepsALeftoverStageInADirectoryItCannotWrite(t *testing.T) {
 		t.Fatalf("open file ops = %d, %v; want none", n, err)
 	}
 }
+
+// A source whose inode matches the recorded one under another device
+// number, as after a remount of a filesystem whose device is assigned per
+// mount, is not proven to be another file: an edit of it keeps the
+// cleanup.
+func TestAnEditedSourceUnderANewDeviceNumberIsNotProvenAnotherFile(t *testing.T) {
+	e := newLegacyEnv(t)
+	source := e.write("downloads/S/episode.en.srt", "english")
+	id := *e.identity(source)
+	dev, ino, ok := strings.Cut(id.SysID, ":")
+	if !ok {
+		t.Skipf("no device and inode in %q", id.SysID)
+	}
+	id.SysID = dev + "1:" + ino
+	if err := os.WriteFile(source, []byte("english, edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	found, other, why := sourceHolds(e.ctx, source, id)
+	if !found || other || why == "" {
+		t.Fatalf("sourceHolds = %v, %v, %q; want the edit kept as not proven another file", found, other, why)
+	}
+}

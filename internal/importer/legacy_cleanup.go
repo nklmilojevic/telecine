@@ -1051,10 +1051,20 @@ func sourceHolds(ctx context.Context, path string, id fileIdentity) (found, othe
 	if got == id.ContentHash {
 		return true, false, ""
 	}
-	if sysID := statSysID(info); id.SysID == "" || sysID == "" || sysID == id.SysID {
+	if !otherInode(statSysID(info), id.SysID) {
 		return true, false, fmt.Sprintf("%q changed since its cleanup was recorded and is not proven to be another file", path)
 	}
 	return true, true, ""
+}
+
+// otherInode reports whether the "dev:ino" identities a and b are proven
+// to be different files: the same device, another inode. A device number
+// a remount may change, as NFS and FUSE assign one per mount, proves
+// nothing on its own.
+func otherInode(a, b string) bool {
+	aDev, aIno, aok := strings.Cut(a, ":")
+	bDev, bIno, bok := strings.Cut(b, ":")
+	return aok && bok && aDev == bDev && aIno != bIno
 }
 
 // foundHolding reports whether any of paths exists, and returns why when the
