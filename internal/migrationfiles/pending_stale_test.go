@@ -66,3 +66,27 @@ func TestPendingRemovalsPreviewSeesAnOpStartedDuringIt(t *testing.T) {
 		t.Fatalf("Refuse(%q) = %v; want the move that started during the preview to refuse it", later, err)
 	}
 }
+
+// Rollback renames a moved folder back before it marks the move aborted.
+// Once the folder is back at its source, a file under it is not under the
+// move's destination, even though the folder is the one the migration saw
+// there when it read the ops.
+func TestPendingRemovalsLetsAFolderARollbackRenamedBack(t *testing.T) {
+	ctx := context.Background()
+	dir, st, write, intent := pendingWorld(t)
+	source := filepath.Join(dir, "Source (2001)")
+	dest := filepath.Join(dir, "Dest (2001)")
+	write(filepath.Join(dest, "movie.mkv"))
+	intent("move_dir", source, dest)
+
+	pending := migrationfiles.NewPendingRemovals(st.WriteQueries())
+	if err := pending.Refuse(ctx, filepath.Join(dest, "movie.mkv")); !errors.Is(err, migrationfiles.ErrRemovalPending) {
+		t.Fatalf("a file in the published destination = %v; want it refused", err)
+	}
+	if err := os.Rename(dest, source); err != nil {
+		t.Fatal(err)
+	}
+	if err := pending.Refuse(ctx, filepath.Join(source, "movie.mkv")); err != nil {
+		t.Fatalf("a file in the folder rolled back to its source = %v; want it migrated", err)
+	}
+}
