@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -91,13 +93,21 @@ func SameMount(root string, info fs.FileInfo) (func(string, fs.FileInfo) (bool, 
 type stickyCaller struct {
 	euid      int
 	overrides bool
+	// mapped, when set, reports whether the override applies to a file
+	// with the owner and group stat reports: Linux applies CAP_FOWNER only
+	// to an inode whose IDs both map into the caller's user namespace.
+	mapped func(uid, gid uint32) bool
 }
 
 // mayRemove reports whether c may rename or remove entry from dir: always,
 // unless dir is sticky, where only a process that overrides the sticky bit
-// and the owners of dir and of entry may.
+// for entry and the owners of dir and of entry may.
 func (c stickyCaller) mayRemove(dir, entry fs.FileInfo) bool {
-	if dir.Mode()&fs.ModeSticky == 0 || c.overrides {
+	if dir.Mode()&fs.ModeSticky == 0 {
+		return true
+	}
+	st, _ := entry.Sys().(*syscall.Stat_t)
+	if c.overrides && (c.mapped == nil || st != nil && c.mapped(st.Uid, st.Gid)) {
 		return true
 	}
 	owner := func(fi fs.FileInfo) int {
@@ -107,6 +117,43 @@ func (c stickyCaller) mayRemove(dir, entry fs.FileInfo) bool {
 		return -1
 	}
 	return owner(dir) == c.euid || owner(entry) == c.euid
+}
+
+// idMapped reports whether id, as stat reports it inside a user namespace,
+// is an ID that maps into it, by idMap, the namespace's /proc/self/uid_map
+// or gid_map. An ID outside the namespace reads as overflow, so overflow
+// itself counts as mapped only when the map covers every ID, as the initial
+// namespace's does. A map that cannot be parsed maps nothing.
+func idMapped(idMap string, id, overflow uint32) bool {
+	var inRange bool
+	for _, line := range strings.Split(strings.TrimSpace(idMap), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			return false
+		}
+		inside, err1 := strconv.ParseUint(f[0], 10, 32)
+		outside, err2 := strconv.ParseUint(f[1], 10, 32)
+		count, err3 := strconv.ParseUint(f[2], 10, 33)
+		if err1 != nil || err2 != nil || err3 != nil {
+			return false
+		}
+		if inside == 0 && outside == 0 && count == 1<<32-1 {
+			return true
+		}
+		inRange = inRange || uint64(id) >= inside && uint64(id) < inside+count
+	}
+	return inRange && id != overflow
+}
+
+// mapsID is idMapped for an overflow ID that may not be known. An unknown
+// overflow may be any ID the map covers, so then only a map of every ID
+// proves id mapped.
+func mapsID(idMap string, id, overflow uint32, overflowKnown bool) bool {
+	if !overflowKnown {
+		// With id as the overflow, only the map of every ID maps it.
+		return idMapped(idMap, id, id)
+	}
+	return idMapped(idMap, id, overflow)
 }
 
 // writable reports whether the service may add and remove entries in the

@@ -207,16 +207,17 @@ func SourceHoldPath(actionID, path string) string {
 }
 
 // EpisodeFileBoundToKeptCleanup reports whether the series' kept legacy
-// cleanup records a subtitle replacement for fileID, or for a video it does
-// not name. Startup proves such a replacement against that video, so the
-// file stays until the replacement is resolved.
+// cleanup records a subtitle cleanup bound to fileID, whether or not its
+// replacement still has a stage, or a staged replacement for a video it does
+// not name. Startup proves such a cleanup against that video, so the file
+// stays until the cleanup is resolved.
 func EpisodeFileBoundToKeptCleanup(ctx context.Context, st *store.Store, seriesID, fileID int64) (bool, error) {
 	actions, err := loadPendingCleanupTx(ctx, st.ReadQueries(), seriesPendingCleanupKey(seriesID))
 	if err != nil {
 		return false, err
 	}
 	for _, a := range actions {
-		if a.SidecarStagePath != "" && (a.BoundVideo == nil || a.BoundVideo.FileID == fileID) {
+		if a.BoundVideo != nil && a.BoundVideo.FileID == fileID || a.BoundVideo == nil && a.SidecarStagePath != "" {
 			return true, nil
 		}
 	}

@@ -201,7 +201,7 @@ One PR per step, in this order, each deleting the code it replaces:
 
 Then:
 
-- Migration `011` converts each pending-cleanup entry in `settings` into `file_ops` rows in the committed state, and deletes those keys. `pending_cleanup.go` is deleted.
+- Startup, not a SQL migration, converts the pending-cleanup entries in `settings`: before the scheduler starts it verifies each list against disk, adopts a proven list into `file_ops` as one committed group and deletes its key in the same transaction, and keeps a list it cannot prove in `settings`, reported, where it keeps blocking that media's downloads and file changes until the user resolves it. `pending_cleanup.go` is deleted; the old format is still read by the startup conversion (`internal/importer/legacy_cleanup.go`), by the checks for a kept list (`internal/importer/legacy_cleanup_record.go`), and by the invariants checker (`internal/invariants/operations.go`).
 - Add a `forbidigo` rule to `.golangci.yml` rejecting `os.Rename`, `os.Remove`, `os.RemoveAll`, `os.Link`, `os.Symlink` outside `internal/fsjournal`, with an explicit allowlist for packages that only touch their own temp files (`radarrimport`, `sonarrimport`, `bazarrimport`, `prowlarrimport`, `api/v3/migration.go`, `config`).
 
 Gate: lint rule on and passing; expected-failures list contains no I1, I2, I4 or I5 entries; `*.telecine.tmp`, backup and `.telecine-source-*` handling exists only in `fsjournal`.

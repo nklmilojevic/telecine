@@ -191,11 +191,19 @@ func (idx *dirRecoveryBackupIndex) match(dst string) []recoveryBackup {
 	return found
 }
 
-func findRecoveryBackups(dst string) ([]recoveryBackup, error) {
+// recoveryBackups finds the pre-journal recovery backups of files,
+// reading each directory once.
+type recoveryBackups map[string]*dirRecoveryBackupIndex
+
+func (b recoveryBackups) of(dst string) ([]recoveryBackup, error) {
 	dir, _ := backupPrefixForDest(dst)
-	idx, err := indexDirRecoveryBackups(dir)
-	if err != nil {
-		return nil, err
+	idx, ok := b[dir]
+	if !ok {
+		var err error
+		if idx, err = indexDirRecoveryBackups(dir); err != nil {
+			return nil, err
+		}
+		b[dir] = idx
 	}
 	return idx.match(dst), nil
 }

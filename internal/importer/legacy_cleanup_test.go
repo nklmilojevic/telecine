@@ -960,6 +960,13 @@ func TestStartupKeepsASeriesListWithAnInterruptedSubtitleReplacement(t *testing.
 			if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); err != nil || !pending {
 				t.Fatalf("a kept series list is not pending: %v %v", pending, err)
 			}
+			if destination == "missing" {
+				if exists(t, current) {
+					t.Fatal("startup published a subtitle at the missing destination")
+				}
+			} else if got, err := os.ReadFile(current); err != nil || string(got) != "alt" {
+				t.Fatalf("subtitle = %q, %v; want the old one left", got, err)
+			}
 		})
 	}
 }
@@ -1052,11 +1059,19 @@ func TestStartupReportsTheBackupOfAnInterruptedScheduledSubtitleReplacement(t *t
 	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, backup) {
 		t.Fatalf("problems = %+v, want the backup named", r.Problems)
 	}
+	// The source is gone already, so the report must not offer removing it
+	// as what releases the download.
+	if !strings.Contains(r.Problems[0].Reason, "until the backup is resolved") {
+		t.Fatalf("reason %q; want it to say the backup must be resolved to release the download", r.Problems[0].Reason)
+	}
 	if _, err := e.st.ReadQueries().GetMetadataCache(e.ctx, key); err != nil {
 		t.Fatalf("plan with a stranded backup dropped: %v", err)
 	}
 	if !exists(t, backup) || exists(t, dest) {
 		t.Fatal("startup touched the stranded backup")
+	}
+	if pending, err := LegacySubtitleTransfersPending(e.ctx, e.st, 1, "SEV"); err != nil || !pending {
+		t.Fatalf("pending = %v, %v; want the stranded backup to keep the download", pending, err)
 	}
 }
 
@@ -1143,8 +1158,8 @@ func TestStartupRecyclesLegacySeriesCleanupIntoTheTVBin(t *testing.T) {
 		name, tvSetting string
 		want            string // directory below e.dir the old episode ends in, or "" when deleted
 	}{
-		{name: "tv bin", tvSetting: `{"recycleBinPath":"%s/tv-recycle"}`, want: "tv-recycle"},
-		{name: "tv bin, old field", tvSetting: `{"recycleBin":"%s/tv-recycle"}`, want: "tv-recycle"},
+		{name: "tv bin", tvSetting: `{"recycleBinPath":BIN}`, want: "tv-recycle"},
+		{name: "tv bin, old field", tvSetting: `{"recycleBin":BIN}`, want: "tv-recycle"},
 		{name: "explicitly no tv bin", tvSetting: `{"recycleBinPath":""}`},
 		{name: "shared bin", tvSetting: `{}`, want: "recycle"},
 		// The old code accepted a bin relative to the working directory.
@@ -1154,8 +1169,14 @@ func TestStartupRecyclesLegacySeriesCleanupIntoTheTVBin(t *testing.T) {
 			e := newLegacyEnv(t)
 			t.Chdir(e.dir)
 			e.setting("mediamanagement", fmt.Sprintf(`{"recycleBinPath":%q}`, e.bin))
-			if strings.Contains(tc.tvSetting, "%s") {
-				tc.tvSetting = fmt.Sprintf(tc.tvSetting, e.dir)
+			if strings.Contains(tc.tvSetting, "BIN") {
+				// Encoded as JSON, the path holds whatever the temp
+				// directory's name does.
+				bin, err := json.Marshal(filepath.Join(e.dir, "tv-recycle"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.tvSetting = strings.Replace(tc.tvSetting, "BIN", string(bin), 1)
 			}
 			e.setting("tv_mediamanagement", tc.tvSetting)
 			keeper := e.write("tv/Severance/Season 1/Severance - S01E01.mkv", "new episode")
@@ -1218,6 +1239,9 @@ func TestStartupKeepsLegacySubtitleCleanupWhoseVideoChanged(t *testing.T) {
 			}
 			if changed && (len(r.Problems) != 1 || r.Problems[0].Path != seriesPendingCleanupKey(1) || !strings.Contains(r.Problems[0].Reason, "no longer verifies")) {
 				t.Fatalf("problems = %+v, want the list kept for the changed video", r.Problems)
+			}
+			if pending, err := SeriesCleanupPending(e.ctx, e.st, 1); changed && (err != nil || !pending) {
+				t.Fatalf("pending = %v, %v; want the list kept for the changed video", pending, err)
 			}
 			if !changed && len(r.Problems) != 0 {
 				t.Fatalf("problems = %+v", r.Problems)

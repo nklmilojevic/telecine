@@ -210,7 +210,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 	j := imp.journal([]string{matchedRoot}, allowedDirs, []string{matchedDownloadDir})
 	settled, err := j.Settle(ctx, lock)
 	if err != nil {
-		return nil, fmt.Errorf("finish unfinished file operations: %w", err)
+		return nil, settleFailed(settled, fmt.Errorf("finish unfinished file operations: %w", err))
 	}
 
 	dbEpRows, eerr := imp.store.ReadQueries().ListEpisodesBySeries(ctx, series.ID)
@@ -331,18 +331,23 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		unplaced []SkippedImportFile
 	}
 	// sidecars reserve room for the longest sidecar name that follows the
-	// video's name. A name that fits only with the video's own extension, as
-	// an unrenamed long release's, is kept; it returns the sidecars it holds
-	// and those it cannot, which stay in the download.
+	// video's name. When no name leaves that much room, the next shorter
+	// sidecar name is tried, down to the video's own extension, as an
+	// unrenamed long release's needs; it returns the sidecars it holds and
+	// those it cannot, which stay in the download.
 	destinationPath := func(item preparedEpisodeCandidate, sidecars []sidecarMatch) (string, []sidecarMatch, []sidecarMatch, error) {
 		ext := filepath.Ext(item.cand.Path)
 		budget := nameBudget(ext, sidecars)
 		rawPath := organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, budget, item.matchedCFs)
 		var unfit []sidecarMatch
 		if rawPath == "" && budget != ext {
-			budget = ext
-			rawPath = organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, ext, item.matchedCFs)
-			sidecars, unfit = fitSidecars(rawPath, ext, sidecars)
+			for _, shorter := range shorterNameBudgets(ext, sidecars, budget) {
+				budget = shorter
+				if rawPath = organizer.BuildEpisodeFilePath(item.matchedEpisodes, seriesForBuild, item.newEF, naming, budget, item.matchedCFs); rawPath != "" {
+					break
+				}
+			}
+			sidecars, unfit = fitSidecars(strings.TrimSuffix(rawPath, budget)+ext, ext, sidecars)
 		}
 		if rawPath != "" {
 			rawPath = strings.TrimSuffix(rawPath, budget) + ext
@@ -508,7 +513,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				unplaced = append(unplaced, filepath.Clean(m.source))
 				item.unplaced = append(item.unplaced, SkippedImportFile{
 					Path:   m.source,
-					Reason: fmt.Sprintf("%q cannot be named after %q within %d bytes", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes),
+					Reason: fmt.Sprintf("%q cannot be named after %q within the file name (%d bytes) and full path (%d bytes) limits", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes, organizer.MaxFilePathBytes),
 				})
 			}
 			existing, _, err := matchingEpisodeDestination(item.cand.Path, item.destinationPath, item.matchedEpisodes, existingByID)
@@ -704,12 +709,13 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		}
 		// A pre-journal backup beside a replaced file may be its only copy;
 		// replacing the row would lose what ties the backup to it (I6).
+		backupsOf := make(recoveryBackups)
 		for _, row := range supersededRows {
 			p := storedRowPath(row.Path, row.RelativePath, seriesDir)
 			if p == "" {
 				continue
 			}
-			backups, err := findRecoveryBackups(p)
+			backups, err := backupsOf.of(p)
 			if err != nil {
 				return result, fmt.Errorf("look for legacy backups of %q: %w", p, err)
 			}
@@ -1194,8 +1200,9 @@ type episodeVideo struct {
 	// kept are the library files that stay after the import; a retired
 	// video's subtitles that share a name with one of them are kept too.
 	kept map[string]struct{}
-	// needDigest asks for the placed file's content digest, which subtitle
-	// bindings verify.
+	// needDigest asks for the placed file's content digest, which the
+	// import receipt of a video the library already held as a hard link
+	// records and its removal proof verifies.
 	needDigest bool
 	// jobID is the download job the group is for, 0 for none.
 	jobID       int64

@@ -106,7 +106,10 @@ type DownloadScanResult struct {
 	Videos         []VideoCandidate
 	NonVideoFiles  []string
 	SkippedSamples []SkippedImportFile
-	// PassedOver lists the temp and backup files the scan does not look at.
+	// PassedOver lists the entries the scan does not look at, each as
+	// itself, never resolved: temp and backup files, everything in a
+	// hold-shaped folder (a folder there it cannot list as one entry), and
+	// entries that resolve outside the download.
 	PassedOver []string
 }
 
@@ -178,6 +181,18 @@ func scanDownloadMedia(
 
 	var candidates []rawCandidate
 	var nonVideos, passedOver []string
+	// hold is the outermost hold-shaped directory the walk is inside, if
+	// any: WalkDir finishes a directory before its next sibling, so one
+	// path covers every nested entry.
+	var hold string
+	// Two entries, such as a file and a symlink to it, can resolve to one
+	// path; it is listed once.
+	listed := make(map[string]bool)
+	// The download as its entries resolve, for telling them inside it.
+	scanRoot, err := resolvePathWithMissingTail(resolvedSource)
+	if err != nil {
+		return DownloadScanResult{}, fmt.Errorf("resolve source %q: %w", resolvedSource, err)
+	}
 
 	if !info.IsDir() {
 		if HasPartialMarker(filepath.Base(resolvedSource)) {
@@ -202,11 +217,31 @@ func scanDownloadMedia(
 		})
 	} else {
 		err := filepath.WalkDir(resolvedSource, func(entryPath string, d fs.DirEntry, walkErr error) error {
+			if hold != "" && !isWithinDir(hold, entryPath) {
+				hold = ""
+			}
 			if walkErr != nil {
+				if hold != "" && d != nil && d.IsDir() && errors.Is(walkErr, fs.ErrPermission) {
+					// What the service cannot list in a hold is passed over
+					// unseen as one entry, which is no regular file, so it
+					// never passes for one an import left.
+					passedOver = append(passedOver, filepath.Clean(entryPath))
+					return fs.SkipDir
+				}
 				return walkErr
 			}
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+
+			// A passed-over entry is recorded as itself, before anything
+			// resolves it: a symlink in a hold proves nothing about the file
+			// it names, nor may it stop the import beside the hold.
+			if hold != "" {
+				if !d.IsDir() {
+					passedOver = append(passedOver, filepath.Clean(entryPath))
+				}
+				return nil
 			}
 
 			// Enforce containment on every entry, catching symlinks pointing outside allowedBaseDir.
@@ -218,7 +253,11 @@ func scanDownloadMedia(
 			name := d.Name()
 			if d.IsDir() {
 				if fsjournal.IsHoldDir(name) {
-					return filepath.SkipDir
+					// A name proves nothing: what a hold holds is passed
+					// over, never skipped unseen, so a proof of the download
+					// still accounts for it.
+					hold = filepath.Clean(entryPath)
+					return nil
 				}
 				if isUnpackingDirName(name) {
 					return fmt.Errorf("%w: unpacking directory %q", ErrDownloadNotReady, entryPath)
@@ -229,11 +268,23 @@ func scanDownloadMedia(
 			if HasPartialMarker(name) {
 				return fmt.Errorf("%w: partial marker %q", ErrDownloadNotReady, entryPath)
 			}
-
-			if strings.HasSuffix(name, fsjournal.TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
-				passedOver = append(passedOver, filepath.Clean(resolvedEntry))
+			// An entry that resolves outside this download, as a symlink
+			// into a sibling download, is not one of its files: it is
+			// passed over as itself, so no import takes or removes the file
+			// it names.
+			if !isWithinDir(scanRoot, resolvedEntry) {
+				passedOver = append(passedOver, filepath.Clean(entryPath))
 				return nil
 			}
+
+			if strings.HasSuffix(name, fsjournal.TempFileSuffix) || strings.HasSuffix(name, BackupFileSuffix) {
+				passedOver = append(passedOver, filepath.Clean(entryPath))
+				return nil
+			}
+			if listed[filepath.Clean(resolvedEntry)] {
+				return nil
+			}
+			listed[filepath.Clean(resolvedEntry)] = true
 
 			if !IsVideoFile(resolvedEntry) {
 				nonVideos = append(nonVideos, filepath.Clean(resolvedEntry))

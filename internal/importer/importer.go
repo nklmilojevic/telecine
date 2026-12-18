@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/nklmilojevic/telecine/internal/customformat"
@@ -108,8 +109,10 @@ type RescanResult struct {
 	Added   []domain.MovieFile
 	Updated []domain.MovieFile
 	Removed []int64
-	// Kept lists catalog rows the rescan left alone because a pre-journal
-	// backup of their file exists; the user decides what to do with it.
+	// Kept lists the files the journal refused to remove or restore when
+	// the rescan finished the movie's interrupted groups, and the catalog
+	// rows it left alone because a pre-journal backup of their file exists;
+	// the user decides what to do with them.
 	Kept []fsjournal.Problem
 }
 
@@ -139,6 +142,16 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	if builder == nil {
 		builder = organizer.NewBuilder(cfg.NamingConfig)
 	}
+	// A relative recycle bin, which the settings accept, names a path below
+	// the working directory, as it always did; the journal needs it whole.
+	// One with a parent step is left as configured: cleaning the step away
+	// would name another directory than the one through a symlink before
+	// it, so the bin is refused where it is used.
+	if bin := strings.TrimSpace(cfg.RecycleBinPath); bin != "" && !filepath.IsAbs(bin) && !hasNativeParentStep(bin) {
+		if abs, err := filepath.Abs(bin); err == nil {
+			cfg.RecycleBinPath = abs
+		}
+	}
 	return &Importer{
 		store:   st,
 		prober:  prober,
@@ -153,13 +166,18 @@ type StartupRecovery struct {
 	// RootsErr is set when the root folders could not be listed, so temp
 	// files in them were not swept.
 	RootsErr error
+	// RecycleBinErr is set when a media management setting naming a
+	// recycle bin could not be read; legacy cleanup that needs that bin
+	// is kept.
+	RecycleBinErr error
 }
 
 // RecoverAtStartup is the single recovery step serving runs before the
 // scheduler starts: it converts cleanup that movie imports left before they
 // ran on the file journal, finishes interrupted journal groups (including
-// their recycle operations, through the roots each group recorded), and
-// removes stale temp files from the data directory and every root folder.
+// their recycle operations, through the roots each group recorded),
+// removes stale temp files from the data directory and every root folder,
+// and then settles the subtitle transfers planned before the journal.
 // The recycle bin is not swept: files there are the user's. An error
 // means the journal could not be recovered and serving must not start.
 func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (StartupRecovery, error) {
@@ -176,30 +194,33 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 		roots = append(roots, rootFolders...)
 	}
 	bins := imp.recycleBins(ctx)
-	if binErr := bins.err(); binErr != nil {
-		r.RootsErr = errors.Join(r.RootsErr, binErr)
-	}
+	r.RecycleBinErr = bins.err()
 	// The recycle bin is not swept: files there are the user's. Recovery
 	// reaches it through the roots each group recorded.
 	converted, err := imp.convertLegacyCleanup(ctx, rootFolders, rootsErr, bins)
 	if err == nil {
-		var sidecars fsjournal.Report
-		sidecars, err = imp.convertLegacyPendingSidecars(ctx)
-		converted.Problems = append(converted.Problems, sidecars.Problems...)
-	}
-	if err == nil {
 		var moves fsjournal.Report
 		moves, err = imp.convertLegacyMovieMoves(ctx, rootFolders)
-		converted.Problems = append(converted.Problems, moves.Problems...)
+		addSettled(&converted, moves)
 	}
 	if err != nil {
 		r.Problems = converted.Problems
+		r.RolledBack, r.RolledForward = converted.RolledBack, converted.RolledForward
 		return r, err
 	}
 	report, err := fsjournal.Recover(ctx, imp.store, roots)
 	r.Report = report
+	r.RolledBack += converted.RolledBack
+	r.RolledForward += converted.RolledForward
 	r.Problems = converted.Problems
 	r.Problems = append(r.Problems, report.Problems...)
+	if err != nil {
+		return r, err
+	}
+	// Only once recovery has rolled back what never committed is a subtitle
+	// at a planned transfer's destination known to be installed.
+	sidecars, err := imp.convertLegacyPendingSidecars(ctx)
+	r.Problems = append(r.Problems, sidecars.Problems...)
 	return r, err
 }
 
@@ -208,7 +229,7 @@ func RecoverAtStartup(ctx context.Context, imp *Importer, dataDir string) (Start
 // replaces are retired (into the recycle bin when one is set), and a moved
 // source is removed, each removal only after the catalog commit and only
 // once the new file is verified.
-func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*ImportResult, error) {
+func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (result *ImportResult, retErr error) {
 	now := imp.cfg.Clock().UTC()
 	td := ensureTrackedDownload(req, now)
 
@@ -279,7 +300,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	j := imp.journal(roots, allowedDirs, []string{matchedDownloadDir})
 	settled, err := j.Settle(ctx, lock)
 	if err != nil {
-		return block("Unfinished file operations", err)
+		return block("Unfinished file operations", settleFailed(settled, err))
 	}
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movie.ID)); err != nil {
 		return block("Unconverted legacy cleanup", err)
@@ -288,7 +309,9 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	// A download is already imported when a committed group placed the
 	// video it holds now, or placed and then removed it, and that file or a
 	// verified successor is still in the catalog.
-	if done, mf, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, now); errors.Is(err, errUnaccountedBeside) {
+	// One scan serves both the receipt check and the import.
+	scan, scanErr := imp.scanMovieDownload(ctx, movie, matchedDownloadDir, resolvedSource, now)
+	if done, mf, err := imp.importedFrom(ctx, movie.ID, resolvedSource, scan, scanErr); errors.Is(err, errUnaccountedBeside) {
 		return block("Import blocked", err)
 	} else if err != nil {
 		return fail("Database read failed", err)
@@ -312,24 +335,36 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		return &ImportResult{TrackedDownload: td}, err
 	}
 
-	scan, err := scanDownload(
-		ctx,
-		imp.prober,
-		matchedDownloadDir,
-		resolvedSource,
-		movie.Runtime,
-		imp.cfg.ReadinessAge,
-		imp.cfg.SampleMinDuration,
-		now,
-	)
 	candidates := scan.Videos
-	if err != nil {
+	if err := scanErr; err != nil {
 		if errors.Is(err, ErrDownloadNotReady) || errors.Is(err, ErrNoVideoFiles) || errors.Is(err, ErrSampleOnly) || errors.Is(err, ErrPathTraversal) || errors.Is(err, ErrPathOutsideAllowedRoot) {
 			return block("Import blocked", err)
 		}
 		return fail("Scan download failed", err)
 	}
 	primary := candidates[0]
+	existingRows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movie.ID)
+	if err != nil {
+		return fail("Database read failed", fmt.Errorf("list existing movie files: %w", err))
+	}
+	// A pre-journal backup beside a row's path may be that row's only copy:
+	// replacing the row would lose what ties the backup to it, and a hard
+	// link at the row's path may be an uncommitted replacement, not the
+	// row's file (I6).
+	backupsOf := make(recoveryBackups)
+	for _, row := range existingRows {
+		p := storedRowPath(row.Path, row.RelativePath, movieDir)
+		if p == "" {
+			continue
+		}
+		backups, err := backupsOf.of(p)
+		if err != nil {
+			return fail("Legacy backup check failed", fmt.Errorf("look for legacy backups of %q: %w", p, err))
+		}
+		if len(backups) > 0 {
+			return block("Pre-journal backup pending", fmt.Errorf("%w: %q is a pre-journal backup of movie file %d (%q); resolve it before importing", ErrLegacyCleanupPending, backups[0].path, row.ID, p))
+		}
+	}
 	// An import made before the journal left no receipt; its hard link in
 	// the catalog still proves it.
 	if mf, ok, err := imp.catalogedHardLinkOf(ctx, movie.ID, primary.Path); err != nil {
@@ -389,34 +424,30 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	newMovieFile.Path = destPath
 	newMovieFile.RelativePath = filepath.ToSlash(relPath)
 
-	existingRows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movie.ID)
-	if err != nil {
-		return fail("Database read failed", fmt.Errorf("list existing movie files: %w", err))
-	}
-	// A pre-journal backup beside a row's path may be that row's only copy;
-	// replacing the row would lose what ties the backup to it (I6).
-	for _, row := range existingRows {
-		p := storedRowPath(row.Path, row.RelativePath, movieDir)
-		if p == "" {
-			continue
-		}
-		backups, err := findRecoveryBackups(p)
-		if err != nil {
-			return fail("Legacy backup check failed", fmt.Errorf("look for legacy backups of %q: %w", p, err))
-		}
-		if len(backups) > 0 {
-			return block("Pre-journal backup pending", fmt.Errorf("%w: %q is a pre-journal backup of movie file %d (%q); resolve it before importing", ErrLegacyCleanupPending, backups[0].path, row.ID, p))
-		}
-	}
-
 	g, err := j.Begin(ctx, lock, req.JobID)
 	if err != nil {
 		return block("Unfinished file operations", err)
 	}
 	committed := false
 	defer func() {
-		if !committed {
-			_, _ = g.Close(context.WithoutCancel(ctx))
+		if committed {
+			return
+		}
+		// What the rollback kept, or left to retry, is reported now: a
+		// refused step is closed, so no later settle reports it again.
+		report, closeErr := g.Close(context.WithoutCancel(ctx))
+		kept := refused(report.Problems)
+		if result != nil {
+			result.Kept = append(result.Kept, kept...)
+		}
+		warnKept(td, kept)
+		if closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("roll back the import: %w", closeErr))
+		}
+		// A failed job persists only its error, so what the rollback kept
+		// is named there too.
+		for _, p := range kept {
+			retErr = errors.Join(retErr, fmt.Errorf("the rollback kept %s", p))
 		}
 	}()
 
@@ -425,7 +456,23 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	if mode == TransferModeCopy {
 		placeMode = fsjournal.PlaceCopy
 	}
-	g.Place(primary.Path, destPath, placeMode)
+	// A destination that already is the download's file, linked there by
+	// hand, is adopted: the group never placed it, so no rollback removes
+	// it, and only the catalog changes for it. A copy is asked for to keep
+	// the library apart from the download, so copy mode adopts nothing.
+	adopted := false
+	if mode != TransferModeCopy {
+		if dinfo, err := os.Lstat(destPath); err == nil && dinfo.Mode().IsRegular() {
+			if sinfo, err := os.Lstat(primary.Path); err == nil && os.SameFile(sinfo, dinfo) {
+				adopted = true
+			}
+		}
+	}
+	ops := 0
+	if !adopted {
+		g.Place(primary.Path, destPath, placeMode)
+		ops++
+	}
 	var recycle []fsjournal.OpOption
 	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && len(existingRows) > 0 {
 		// The bin is a configured root; the journal never creates a root,
@@ -463,6 +510,7 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			return fail("Prepare replaced file cleanup failed", fmt.Errorf("inspect replaced file %q: %w", leafOld, err))
 		}
 		g.Retire(leafOld, destPath, recycle...)
+		ops++
 		if leafOld != destPath && len(recycle) == 0 && !hasCommittedSameDirStem(leafOld, kept, destPath) {
 			if subs := orphanedSubtitles(leafOld, destPath); len(subs) > 0 {
 				orphans[leafOld] = subs
@@ -471,35 +519,48 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 	}
 	if mode == TransferModeMove {
 		g.RemoveSource(primary.Path, destPath)
+		ops++
 	}
 	// The videos the import does not take stay: rejecting a video proves
 	// nothing about whether it may go. The group records them, and the
 	// job's other files, as it leaves them, so a retry can tell what is left
 	// of this job from a file that arrived since.
+	// Leaving a file is no operation: an adoption that only leaves files
+	// changes nothing on disk, and its files stay unrecorded.
 	for _, path := range besidePrimary(scan) {
 		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 			g.Leave(path)
 		}
 	}
 
-	if err := g.Intend(ctx); err != nil {
-		return fail("File transfer failed", err)
-	}
-	if err := g.Apply(ctx); err != nil {
-		return fail("File transfer failed", err)
+	if ops > 0 {
+		if err := g.Intend(ctx); err != nil {
+			return fail("File transfer failed", err)
+		}
+		if err := g.Apply(ctx); err != nil {
+			return fail("File transfer failed", err)
+		}
 	}
 	verifiedInfo, err := imp.prober.Probe(ctx, destPath)
 	if err != nil {
 		return fail("Post-transfer verification failed", fmt.Errorf("verify placed file: %w", err))
 	}
 	newMovieFile.MediaInfo = verifiedInfo
-	transfer := TransferResult{ModeUsed: mode}
+	transfer := TransferResult{ModeUsed: mode, AlreadyPresent: adopted}
 	for _, p := range g.Placed() {
 		if p.Kind == fsjournal.KindPlace && p.Identity.SysID != "" {
 			if info, err := os.Lstat(primary.Path); err == nil && !p.Identity.Describes(info) {
 				transfer.FallbackCopied = placeMode == fsjournal.PlaceLink
 				transfer.ModeUsed = TransferModeCopy
 			}
+		}
+	}
+
+	if adopted {
+		// Nothing the group did made the adopted link durable: its entry
+		// may still be only in memory when the catalog names it.
+		if err := syncAdoptedLink(imp.fsys(), primary.Path, destPath); err != nil {
+			return fail("File transfer failed", err)
 		}
 	}
 
@@ -521,12 +582,23 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 			return err
 		}
 	}
-	if err := g.Commit(ctx, commit); err != nil {
-		return fail("Database commit failed", err)
+	var report fsjournal.Report
+	var finishErr error
+	if ops == 0 {
+		// Nothing on disk changes: only the catalog does.
+		if err := imp.store.WithDurableTx(ctx, commit); err != nil {
+			return fail("Database commit failed", err)
+		}
+		committed = true
+		// The group never intended anything; closing it only frees the lock.
+		_, _ = g.Close(ctx)
+	} else {
+		if err := g.Commit(ctx, commit); err != nil {
+			return fail("Database commit failed", err)
+		}
+		committed = true
+		report, finishErr = g.Finish(ctx)
 	}
-	committed = true
-
-	report, finishErr := g.Finish(ctx)
 	if finishErr == nil {
 		finishErr = sourceKept(report.Problems)
 	}
@@ -565,8 +637,6 @@ func (imp *Importer) ImportDownload(ctx context.Context, req ImportRequest) (*Im
 		// The import committed; its unfinished removals are retried by the
 		// next import or rescan of this movie and at startup.
 		imp.blockTrackedDownload(td, now, PostCommitCleanupFailed, finishErr.Error())
-	}
-	if finishErr != nil {
 		warnKept(td, res.Kept)
 		return res, finishErr
 	}
@@ -624,10 +694,11 @@ func orphanedSubtitles(replaced, dest string) []string {
 }
 
 // ownsSidecar reports whether a sidecar named subStem belongs to a video
-// named videoStem: the same name, or that name followed by a dot.
+// named videoStem: the same name, or that name followed by a dot, compared
+// with the simple case folding sidecar association uses.
 func ownsSidecar(videoStem, subStem string) bool {
-	v, s := strings.ToLower(videoStem), strings.ToLower(subStem)
-	return s == v || strings.HasPrefix(s, v+".")
+	_, ok := TrimCaseFoldStemPrefix(subStem, videoStem)
+	return ok
 }
 
 // removeOrphanedSubtitles removes, in a group of its own, the subtitles of
@@ -671,6 +742,17 @@ func (imp *Importer) removeOrphanedSubtitles(ctx context.Context, j *fsjournal.J
 	return g.Finish(ctx)
 }
 
+// settleFailed is the error of a Settle that failed, with every file it
+// refused before it failed: those ops are closed, so no later settle
+// reports them again.
+func settleFailed(report fsjournal.Report, err error) error {
+	errs := []error{err}
+	for _, p := range refused(report.Problems) {
+		errs = append(errs, fmt.Errorf("kept %s", p))
+	}
+	return errors.Join(errs...)
+}
+
 // refused lists the problems for files the journal kept; a step it will
 // retry is not a kept file.
 func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
@@ -694,45 +776,80 @@ func refused(reports ...[]fsjournal.Problem) []fsjournal.Problem {
 // source counts only when every file still there is one that group left,
 // unchanged: the client may delete the download whole. The placed file must
 // still be in the catalog, at its own path or renamed, or have been replaced
-// by a committed successor that is; otherwise the download is imported again.
+// by a committed successor that is, holding its recorded bytes while the
+// download still holds a copy; otherwise the download is imported again.
 // errUnaccountedBeside reports a download whose video was imported but
 // that holds files beside it the import did not leave.
 var errUnaccountedBeside = errors.New("download holds files beside an imported video that its import did not leave")
 
-func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (*fsjournal.ImportedSource, domain.MovieFile, error) {
-	movieID := movie.ID
+func (imp *Importer) importedFrom(ctx context.Context, movieID int64, source string, scan DownloadScanResult, scanErr error) (*fsjournal.ImportedSource, domain.MovieFile, error) {
 	placed, err := fsjournal.ImportedSources(ctx, imp.store.ReadQueries(), fsjournal.Movie(movieID))
 	if err != nil {
 		return nil, domain.MovieFile{}, fmt.Errorf("list committed imports: %w", err)
 	}
+	// Removal-only receipts prove only a download whose video is gone, so
+	// they are read only when they could be used.
+	var legacy []fsjournal.ImportedSource
+	legacyRead := false
+	readLegacy := func() error {
+		if legacyRead {
+			return nil
+		}
+		legacyRead = true
+		var err error
+		if legacy, err = legacyMovedSources(ctx, imp.store.ReadQueries(), movieID); err != nil {
+			return fmt.Errorf("list adopted source removals: %w", err)
+		}
+		return nil
+	}
 	if len(placed) == 0 {
-		return nil, domain.MovieFile{}, nil
+		if err := readLegacy(); err != nil {
+			return nil, domain.MovieFile{}, err
+		}
+		if len(legacy) == 0 {
+			return nil, domain.MovieFile{}, nil
+		}
 	}
 	source = filepath.Clean(source)
-	primary, primaryInfo, left, settled, err := imp.currentPrimaryVideo(ctx, movie, downloadDir, source, now)
+	primary, primaryInfo, left, settled, err := currentPrimaryVideo(source, scan, scanErr)
 	if err != nil || !settled {
 		return nil, domain.MovieFile{}, err
 	}
-	var done *fsjournal.ImportedSource
-	for i := len(placed) - 1; i >= 0 && done == nil; i-- {
+	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return nil, domain.MovieFile{}, err
+	}
+	for i := len(placed) - 1; i >= 0; i-- {
 		p := placed[i]
 		if primary != "" {
-			if p.Src == primary && p.SrcID.Describes(primaryInfo) {
-				ok, err := stillPlacedContent(ctx, p, primary, primaryInfo)
-				if err != nil {
-					return nil, domain.MovieFile{}, err
-				}
-				if !ok {
+			if p.Src != primary || !p.SrcID.Describes(primaryInfo) {
+				continue
+			}
+			ok, err := stillPlacedContent(ctx, p, primary, primaryInfo)
+			if err != nil {
+				return nil, domain.MovieFile{}, err
+			}
+			if !ok {
+				continue
+			}
+			mf, live, err := placedKeeper(ctx, rows, p, primaryInfo)
+			if err != nil {
+				return nil, domain.MovieFile{}, err
+			}
+			if ok, err := leftByGroup(ctx, p, left); err != nil {
+				return nil, domain.MovieFile{}, err
+			} else if !ok {
+				if !live {
+					// The library lost the file this placement made: the
+					// receipt is stale, and a new import may restore it.
 					continue
 				}
-				if ok, err := leftByGroup(ctx, p, left); err != nil {
-					return nil, domain.MovieFile{}, err
-				} else if !ok {
-					return nil, domain.MovieFile{}, fmt.Errorf("%w: %q", errUnaccountedBeside, primary)
-				}
-				done = &p
+				return nil, domain.MovieFile{}, fmt.Errorf("%w: %q", errUnaccountedBeside, primary)
 			}
-			continue
+			if !live {
+				return nil, domain.MovieFile{}, nil
+			}
+			return &p, mf, nil
 		}
 		if !p.Removed || (p.Src != source && !isWithinDir(source, p.Src)) {
 			continue
@@ -745,36 +862,145 @@ func (imp *Importer) importedFrom(ctx context.Context, movie domain.Movie, downl
 		}
 		switch _, err := os.Lstat(p.Src); {
 		case errors.Is(err, fs.ErrNotExist):
-			done = &p
+			mf, live, err := placedKeeper(ctx, rows, p, nil)
+			if err != nil || !live {
+				return nil, domain.MovieFile{}, err
+			}
+			return &p, mf, nil
 		case err != nil:
 			return nil, domain.MovieFile{}, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
 		}
 	}
-	if done == nil {
+	// A source removal that placed nothing, as a move made before the
+	// journal whose removal startup adopted, or a move that adopted a hard
+	// link staged by hand, proves the download only once what is left in
+	// it is what the group recorded leaving; an adopted legacy removal
+	// recorded nothing, so nothing at all may be left.
+	if primary != "" {
 		return nil, domain.MovieFile{}, nil
 	}
-	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
-	if err != nil {
+	if err := readLegacy(); err != nil {
 		return nil, domain.MovieFile{}, err
 	}
+	for _, p := range slices.Backward(legacy) {
+		if p.Src != source && !isWithinDir(source, p.Src) {
+			continue
+		}
+		if ok, err := leftByGroup(ctx, p, left); err != nil {
+			return nil, domain.MovieFile{}, err
+		} else if !ok {
+			continue
+		}
+		if _, err := os.Lstat(p.Src); !errors.Is(err, fs.ErrNotExist) {
+			if err != nil {
+				return nil, domain.MovieFile{}, fmt.Errorf("inspect imported source %q: %w", p.Src, err)
+			}
+			continue
+		}
+		mf, live, err := placedKeeper(ctx, rows, p, nil)
+		if err != nil {
+			return nil, domain.MovieFile{}, err
+		}
+		if live {
+			return &p, mf, nil
+		}
+	}
+	return nil, domain.MovieFile{}, nil
+}
+
+// legacyMovedSources lists the finished source removals of committed
+// groups that placed nothing: those startup adopted from cleanup recorded
+// before the journal, and moves that adopted a hard link staged by hand.
+// Each names the download file, the catalogued keeper it was verified
+// against, and the files its group recorded leaving.
+func legacyMovedSources(ctx context.Context, q *sqlc.Queries, movieID int64) ([]fsjournal.ImportedSource, error) {
+	rows, err := q.ListCommittedFileOpsForMedia(ctx, sqlc.ListCommittedFileOpsForMediaParams{MediaType: string(fsjournal.MediaMovie), MediaID: movieID})
+	if err != nil {
+		return nil, err
+	}
+	placing := make(map[string]bool)
+	for _, row := range rows {
+		if fsjournal.Kind(row.Kind) == fsjournal.KindPlace {
+			placing[row.GroupID] = true
+		}
+	}
+	// The files each group recorded leaving, loaded once per group.
+	left := make(map[string][]fsjournal.LeftFile)
+	leftOf := func(group string) ([]fsjournal.LeftFile, error) {
+		if files, ok := left[group]; ok {
+			return files, nil
+		}
+		rows, err := q.ListFileOpLeftovers(ctx, group)
+		if err != nil {
+			return nil, fmt.Errorf("list files group %s left: %w", group, err)
+		}
+		files := []fsjournal.LeftFile{}
+		for _, l := range rows {
+			var id fsjournal.Identity
+			if err := json.Unmarshal([]byte(l.Identity), &id); err != nil {
+				return nil, fmt.Errorf("file %q group %s left: %w", l.Path, group, err)
+			}
+			files = append(files, fsjournal.LeftFile{Path: filepath.Clean(l.Path), ID: id})
+		}
+		left[group] = files
+		return files, nil
+	}
+	var out []fsjournal.ImportedSource
+	for _, row := range rows {
+		if fsjournal.Kind(row.Kind) != fsjournal.KindRemoveSource || row.Status != "done" || placing[row.GroupID] {
+			continue
+		}
+		var srcID, dstID fsjournal.Identity
+		if err := json.Unmarshal([]byte(row.SrcIdentity), &srcID); err != nil {
+			return nil, fmt.Errorf("op %d source identity: %w", row.ID, err)
+		}
+		if err := json.Unmarshal([]byte(row.DstIdentity), &dstID); err != nil {
+			return nil, fmt.Errorf("op %d keeper identity: %w", row.ID, err)
+		}
+		files, err := leftOf(row.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, fsjournal.ImportedSource{Src: filepath.Clean(row.Src), Dst: row.Dst, SrcID: srcID, DstID: dstID, Removed: true, Left: slices.Clone(files)})
+	}
+	return out, nil
+}
+
+// placedKeeper returns the catalog entry among rows whose file is what the
+// placement p made, or a committed successor of it. While the download still
+// holds its video, described by primaryInfo, a library file that is not that
+// same file must still hold the bytes recorded for it: otherwise removing
+// the download could delete the last intact copy.
+func placedKeeper(ctx context.Context, rows []sqlc.MovieFile, p fsjournal.ImportedSource, primaryInfo fs.FileInfo) (domain.MovieFile, bool, error) {
 	for _, row := range rows {
 		info, err := os.Lstat(row.Path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, domain.MovieFile{}, fmt.Errorf("inspect library file %q: %w", row.Path, err)
+			return domain.MovieFile{}, false, fmt.Errorf("inspect library file %q: %w", row.Path, err)
 		}
-		if !done.DstID.Describes(info) && !slices.ContainsFunc(done.Successors, func(id fsjournal.Identity) bool { return id.Describes(info) }) {
-			continue
+		held := p.DstID
+		if !held.Describes(info) {
+			i := slices.IndexFunc(p.Successors, func(id fsjournal.Identity) bool { return id.Describes(info) })
+			if i < 0 {
+				continue
+			}
+			held = p.Successors[i]
+		}
+		if primaryInfo != nil && held.ContentHash != "" && !os.SameFile(primaryInfo, info) {
+			ok, err := held.HoldsContent(ctx, row.Path, info)
+			if err != nil {
+				return domain.MovieFile{}, false, fmt.Errorf("verify library file %q: %w", row.Path, err)
+			}
+			if !ok {
+				continue
+			}
 		}
 		mf, err := movieFileFromSQLC(row)
-		if err != nil {
-			return nil, domain.MovieFile{}, err
-		}
-		return done, mf, nil
+		return mf, err == nil, err
 	}
-	return nil, domain.MovieFile{}, nil
+	return domain.MovieFile{}, false, nil
 }
 
 // catalogedHardLinkOf returns the movie's catalog entry whose file is the
@@ -816,11 +1042,10 @@ func stillPlacedContent(ctx context.Context, p fsjournal.ImportedSource, path st
 }
 
 // currentPrimaryVideo returns the video an import of source would take
-// first, chosen as the import chooses it, or "" when source holds no video
-// at all. left names every other file there. settled is false while a video
-// is still being written.
-func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (path string, info fs.FileInfo, left []string, settled bool, err error) {
-	scan, err := scanDownload(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
+// first, from scan and scanErr, what scanning it returned, or "" when source
+// holds no video at all. left names every other file there. settled is
+// false while a video is still being written.
+func currentPrimaryVideo(source string, scan DownloadScanResult, err error) (path string, info fs.FileInfo, left []string, settled bool, _ error) {
 	switch {
 	case errors.Is(err, ErrSourceNotFound):
 		return "", nil, nil, true, nil
@@ -837,6 +1062,11 @@ func (imp *Importer) currentPrimaryVideo(ctx context.Context, movie domain.Movie
 		return "", nil, nil, false, fmt.Errorf("inspect download file %q: %w", primary, err)
 	}
 	return primary, info, besidePrimary(scan), true, nil
+}
+
+// scanMovieDownload scans the download at source as a movie import does.
+func (imp *Importer) scanMovieDownload(ctx context.Context, movie domain.Movie, downloadDir, source string, now time.Time) (DownloadScanResult, error) {
+	return scanDownload(ctx, imp.prober, downloadDir, source, movie.Runtime, imp.cfg.ReadinessAge, imp.cfg.SampleMinDuration, now)
 }
 
 // besidePrimary lists what an import of scan leaves beside the video it
@@ -900,7 +1130,7 @@ func (imp *Importer) fsys() fsjournal.FS {
 // the nearest existing one is resolved; an existing dir may itself be a
 // symlink, which is resolved once.
 func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
-	if hasDotDotSegment(dir) {
+	if hasNativeParentStep(dir) {
 		// Cleaning it away would create directories below the lexical
 		// parent, not below the parent of a symlink before it.
 		return fmt.Errorf("%q has a parent step", dir)
@@ -923,11 +1153,16 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		missing = append([]string{filepath.Base(existing)}, missing...)
 		existing = filepath.Dir(existing)
 	}
-	if len(missing) == 0 {
+	existed := len(missing) == 0
+	if existed {
 		// The configured directory exists; it may itself be a symlink, as
 		// a root may. Make the entry naming its target durable.
 		if dir, err := filepath.EvalSymlinks(dir); err != nil {
 			return err
+		} else if info, err := os.Stat(dir); err != nil {
+			return err
+		} else if !info.IsDir() {
+			return &fs.PathError{Op: "open", Path: dir, Err: syscall.ENOTDIR}
 		} else if dir == "/" {
 			return nil
 		} else {
@@ -940,10 +1175,24 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		return err
 	}
 	d, err := fsys.OpenDir(resolved, ".")
+	if errors.Is(err, fs.ErrPermission) && existed {
+		// The directory was there already, named by a parent the service
+		// may search but not read: nothing here creates an entry in it,
+		// as the journal passes such an ancestor when it flushes a path.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	defer func() { _ = d.Close() }()
+	// A parent opened only for search cannot be flushed, so an entry made
+	// in it would not survive a crash: find that out before making one.
+	if err := d.Sync(); err != nil {
+		if errors.Is(err, fs.ErrPermission) && existed {
+			return nil
+		}
+		return fmt.Errorf("sync %q: %w", d.Name(), err)
+	}
 	for _, name := range missing {
 		if err := d.Mkdir(name, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
@@ -969,14 +1218,16 @@ func (imp *Importer) journal(roots ...[]string) *fsjournal.Journal {
 	for _, r := range roots {
 		all = append(all, r...)
 	}
-	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" {
+	// A bin New could not make absolute is no root; an upgrade refuses it.
+	if bin := strings.TrimSpace(imp.cfg.RecycleBinPath); bin != "" && filepath.IsAbs(bin) {
 		all = append(all, bin)
 	}
 	return fsjournal.New(imp.store, fsys, fsjournal.WithRoots(all...), fsjournal.WithClock(imp.cfg.Clock))
 }
 
-// Journal returns a file journal over the importer's filesystem that may
-// change files under roots, for library changes made outside an import.
+// Journal returns a file journal over the importer's filesystem for library
+// changes made outside an import. It may change files under roots and under
+// the configured recycle bin, if any.
 func (imp *Importer) Journal(roots ...string) *fsjournal.Journal {
 	return imp.journal(roots)
 }
@@ -1030,25 +1281,201 @@ func (imp *Importer) ProveMovieDownload(ctx context.Context, lock *fsjournal.Med
 	if err := ensureNoSymlinkBelowRoot(allowedDirs, mappedSource); err != nil {
 		return err
 	}
-	if _, err := imp.journal(roots, allowedDirs, []string{matchedDownloadDir}).Settle(ctx, lock); err != nil {
-		return err
+	if settled, err := imp.journal(roots, allowedDirs, []string{matchedDownloadDir}).Settle(ctx, lock); err != nil {
+		return settleFailed(settled, err)
 	}
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movie.ID)); err != nil {
 		return err
 	}
-	done, _, err := imp.importedFrom(ctx, movie, matchedDownloadDir, resolvedSource, imp.cfg.Clock().UTC())
+	scan, scanErr := imp.scanMovieDownload(ctx, movie, matchedDownloadDir, resolvedSource, imp.cfg.Clock().UTC())
+	done, _, err := imp.importedFrom(ctx, movie.ID, resolvedSource, scan, scanErr)
 	if err != nil {
 		return err
 	}
 	if done == nil {
-		return ErrDownloadNotProven
+		if ok, err := imp.downloadIsCataloguedFile(ctx, movie.ID, resolvedSource, scan, scanErr); err != nil {
+			return err
+		} else if !ok {
+			return ErrDownloadNotProven
+		}
+	}
+	return nil
+}
+
+// downloadIsCataloguedFile reports whether the download at source holds
+// nothing but its video, and that video is the very file the movie
+// catalogues, as an import that adopted a hard link staged by hand leaves
+// it. Removing the download then only unlinks a second name of the library
+// file. The adoption recorded nothing it left, so any other file keeps the
+// download.
+//
+// The catalogued name must lie outside what the client deletes: not the
+// download file itself, nor anywhere inside a download folder.
+func (imp *Importer) downloadIsCataloguedFile(ctx context.Context, movieID int64, source string, scan DownloadScanResult, scanErr error) (bool, error) {
+	source = filepath.Clean(source)
+	primary, primaryInfo, left, settled, err := currentPrimaryVideo(source, scan, scanErr)
+	if err != nil || !settled || primary == "" || len(left) > 0 {
+		return false, err
+	}
+	sourceInfo, err := os.Stat(source)
+	if err != nil {
+		return false, fmt.Errorf("inspect download %q: %w", source, err)
+	}
+	rows, err := imp.store.ReadQueries().ListMovieFilesByMovie(ctx, movieID)
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		info, err := os.Lstat(row.Path)
+		if err != nil || !info.Mode().IsRegular() || !os.SameFile(primaryInfo, info) {
+			continue
+		}
+		if outside, err := outsideDownload(source, sourceInfo, row.Path); err != nil || outside {
+			return outside, err
+		}
+	}
+	return false, nil
+}
+
+// outsideDownload reports whether keeper names a directory entry the
+// removal of the download at source leaves. For a single file, a keeper in
+// another directory is another entry; in the same directory, both names
+// must be listed there as distinct entries, since a file system may fold
+// case or Unicode normalization and resolve two spellings to one entry.
+// For a folder, no directory above keeper may be the folder or any
+// directory inside it, so a library folder that aliases one, as a bind
+// mount does, counts as inside. Directories are compared by identity.
+func outsideDownload(source string, sourceInfo fs.FileInfo, keeper string) (bool, error) {
+	return (&downloadScope{source: source, info: sourceInfo}).leaves(keeper)
+}
+
+// downloadScope is what removing the download at source deletes, for
+// checking several keepers against it: the directories of a folder
+// download are listed once, on first use.
+type downloadScope struct {
+	source string
+	info   fs.FileInfo
+	inside []fs.FileInfo
+	listed bool
+}
+
+// leaves reports whether keeper names a directory entry the removal of the
+// download leaves, as outsideDownload does.
+func (s *downloadScope) leaves(keeper string) (bool, error) {
+	source, sourceInfo := s.source, s.info
+	parent, err := filepath.EvalSymlinks(filepath.Dir(keeper))
+	if err != nil {
+		return false, fmt.Errorf("resolve the directory of %q: %w", keeper, err)
+	}
+	if !sourceInfo.IsDir() {
+		srcParent, err := statDir(filepath.Dir(source))
+		if err != nil {
+			return false, fmt.Errorf("inspect the directory of %q: %w", source, err)
+		}
+		keeperParent, err := statDir(parent)
+		if err != nil {
+			return false, fmt.Errorf("inspect the directory of %q: %w", keeper, err)
+		}
+		if !os.SameFile(srcParent, keeperParent) {
+			return true, nil
+		}
+		srcName, keeperName := filepath.Base(source), filepath.Base(keeper)
+		if srcName == keeperName {
+			return false, nil
+		}
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			return false, fmt.Errorf("list %q: %w", parent, err)
+		}
+		listed := func(name string) bool {
+			return slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == name })
+		}
+		return listed(srcName) && listed(keeperName), nil
+	}
+	if !s.listed {
+		var inside []fs.FileInfo
+		if err := filepath.WalkDir(source, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			inside = append(inside, info)
+			return nil
+		}); err != nil {
+			return false, fmt.Errorf("list the directories of %q: %w", source, err)
+		}
+		s.inside, s.listed = inside, true
+	}
+	inside := s.inside
+	for dir := parent; ; dir = filepath.Dir(dir) {
+		info, err := statDir(dir)
+		if err != nil {
+			return false, fmt.Errorf("inspect %q: %w", dir, err)
+		}
+		if slices.ContainsFunc(inside, func(d fs.FileInfo) bool { return os.SameFile(info, d) }) {
+			return false, nil
+		}
+		if filepath.Dir(dir) == dir {
+			return true, nil
+		}
+	}
+}
+
+// statDir inspects a directory, following symbolic links.
+var statDir = os.Stat
+
+// hasNativeParentStep reports whether p has a ".." component between native
+// separators; a literal backslash is part of a name on Linux and macOS.
+func hasNativeParentStep(p string) bool {
+	return slices.Contains(strings.Split(p, string(filepath.Separator)), "..")
+}
+
+// syncAdoptedLink makes the adopted link at dst durable, its file and the
+// directory entry naming it, and checks it is still the download file at
+// src once both are on disk.
+func syncAdoptedLink(fsys fsjournal.FS, src, dst string) error {
+	d, err := fsys.OpenDir(filepath.Dir(dst), ".")
+	if err != nil {
+		return fmt.Errorf("open the directory of %q: %w", dst, err)
+	}
+	defer func() { _ = d.Close() }()
+	f, err := d.Open(filepath.Base(dst))
+	if err != nil {
+		return fmt.Errorf("open adopted file %q: %w", dst, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync adopted file %q: %w", dst, err)
+	}
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync %q: %w", d.Name(), err)
+	}
+	dinfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect adopted file %q: %w", dst, err)
+	}
+	if now, err := d.Lstat(filepath.Base(dst)); err != nil {
+		return fmt.Errorf("inspect adopted file %q: %w", dst, err)
+	} else if id := fsys.SysID(dinfo); id == "" || fsys.SysID(now) != id {
+		return fmt.Errorf("adopted file %q was replaced while it was synced", dst)
+	}
+	if sinfo, err := os.Lstat(src); err != nil {
+		return fmt.Errorf("inspect download file %q: %w", src, err)
+	} else if fsys.SysID(sinfo) != fsys.SysID(dinfo) {
+		return fmt.Errorf("%q is no longer the download file %q", dst, src)
 	}
 	return nil
 }
 
 // RescanMovie reconciles a movie's directory on disk with SQLite movie_files,
 // discovering new video files, lazily probing missing MediaInfo, and removing vanished DB entries.
-func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanResult, error) {
+func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanResult, retErr error) {
 	if imp.store == nil || imp.prober == nil {
 		return nil, fmt.Errorf("%w: store and prober are required", ErrInvalidConfiguration)
 	}
@@ -1087,9 +1514,17 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 
 	// Finish any interrupted import first, so no half-applied group is
 	// mistaken for library content.
-	if _, err := imp.journal(roots).Settle(ctx, lock); err != nil {
-		return nil, err
+	settled, err := imp.journal(roots).Settle(ctx, lock)
+	if err != nil {
+		return nil, settleFailed(settled, err)
 	}
+	// Settling closed what it refused, so no later rescan reports it: a
+	// rescan that fails from here on reports it with its failure.
+	defer func() {
+		if retErr != nil {
+			retErr = settleFailed(settled, retErr)
+		}
+	}()
 	if err := imp.checkLegacyCleanupConverted(ctx, fsjournal.Movie(movieID)); err != nil {
 		return nil, err
 	}
@@ -1134,8 +1569,9 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 	var toDelete []int64
 	var toUpdate []domain.MovieFile
 	var toCreate []domain.MovieFile
-	var kept []fsjournal.Problem
+	kept := refused(settled.Problems)
 
+	backupsOf := make(recoveryBackups)
 	for _, row := range existingRows {
 		existingPath := storedRowPath(row.Path, row.RelativePath, movieDir)
 		// A pre-journal backup beside the row's path means an old import
@@ -1143,7 +1579,7 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (*RescanRes
 		// at the name an uncommitted replacement. Neither is touched, nor is
 		// the row; the user is told (I6).
 		if existingPath != "" {
-			backups, berr := findRecoveryBackups(existingPath)
+			backups, berr := backupsOf.of(existingPath)
 			if berr != nil {
 				return nil, fmt.Errorf("look for legacy backups of %q: %w", existingPath, berr)
 			}
