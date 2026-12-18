@@ -692,8 +692,14 @@ func (s *Service) refuseFailedDownload(job sqlc.DownloadJob) error {
 // has its progress replaced by the listing, and the grab is recorded as
 // that download's. One the client still lists failed, or does not list,
 // or a listing that fails, leaves the refusal.
-func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.DownloadJob, record func(q *sqlc.Queries) error) error {
+func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.DownloadJob, listing *grabListing, record func(q *sqlc.Queries) error) error {
 	err := s.store.WithTx(ctx, record)
+	if errors.Is(err, errGrabNeedsListing) {
+		// Listed outside the transaction, then recorded again knowing
+		// which item the client has under the grab's ID now.
+		listing.list(ctx, g)
+		err = s.store.WithTx(ctx, record)
+	}
 	if !errors.Is(err, errGrabOfFailedDownload) || g.client == nil {
 		return err
 	}
@@ -714,6 +720,39 @@ func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.Dow
 	return err
 }
 
+// errGrabNeedsListing is a grab the client named like a job bound to an
+// item: whether the client still has that item, or replaced it, is known
+// only from a listing.
+var errGrabNeedsListing = errors.New("the grab's job depends on the item the client lists")
+
+// grabListing is the item a client lists under a grab's ID, looked up once
+// when a job bound to an item under that ID could be the grab's.
+type grabListing struct {
+	listed bool
+	// generation is the listed item's, when found is set.
+	generation string
+	found      bool
+}
+
+// list lists the client for the item under the grab's ID. A listing that
+// fails, or does not show the item, finds nothing.
+func (l *grabListing) list(ctx context.Context, g submittedGrab) {
+	l.listed = true
+	if g.client == nil {
+		return
+	}
+	items, err := g.client.GetItems(ctx)
+	if err != nil {
+		return
+	}
+	for _, item := range items {
+		if sameListedID(g.cfg.Kind, item.DownloadID, g.downloadID) {
+			l.generation, l.found = download.Generation(g.cfg.Kind, item), true
+			return
+		}
+	}
+}
+
 // errGrabConflict is a grab the client named like a live job of another
 // target: the client added nothing new for this grab.
 var errGrabConflict = errors.New("the download client named this grab like a download of another movie or series")
@@ -726,7 +765,13 @@ var errGrabConflict = errors.New("the download client named this grab like a dow
 // transaction back. A job past its import may be of an item the client has
 // since replaced under the same name, so the grab gets its own job, which
 // the next listing binds to a new item or, if there is none, ends. A client
-// that names no download creates no job.
+// that names no download creates no job. A job bound to an item is the
+// grab's only while the client lists that item under the ID: one it
+// replaced (removed, and the release added again) is not, and the grab
+// gets its own job for the new item. Telling which needs a listing, done
+// outside the transaction: without one, grabJob fails with
+// errGrabNeedsListing. A listing that does not show the item cannot tell,
+// and the bound job stands for the grab, as one the client still has.
 //
 // since is when the grab began, before the client was asked to add it. A
 // poll that listed the new item before the grab was recorded created an
@@ -734,7 +779,7 @@ var errGrabConflict = errors.New("the download client named this grab like a dow
 // the grab's, and takes its target and details, while no import has
 // started on it and it names no other target.
 func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID string, mediaType domain.MediaType, target jobs.Details,
-	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, since, now time.Time) (sqlc.DownloadJob, error) {
+	release domain.ReleaseInfo, quality domain.QualityModel, grab grabInfo, listing *grabListing, since, now time.Time) (sqlc.DownloadJob, error) {
 	if strings.TrimSpace(downloadID) == "" {
 		return sqlc.DownloadJob{}, nil
 	}
@@ -773,6 +818,15 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 			domain.DownloadJobImporting, domain.DownloadJobImportBlocked}, domain.DownloadJobState(job.State))
 		if !open {
 			continue
+		}
+		if job.Generation != "" {
+			if !listing.listed {
+				return sqlc.DownloadJob{}, errGrabNeedsListing
+			}
+			if listing.found && listing.generation != job.Generation {
+				// The client replaced the job's item: the grab is the new one.
+				continue
+			}
 		}
 		if !sameGrabTarget(job, mediaType, target) {
 			return sqlc.DownloadJob{}, fmt.Errorf("%w: %s is download job %d", errGrabConflict, downloadID, job.ID)
