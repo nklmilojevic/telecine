@@ -381,10 +381,6 @@ func takenByImport(ctx context.Context, path string, info fs.FileInfo, placed []
 	return false, nil
 }
 
-// placementStands reports whether the file at dst is still the one a
-// placement recorded: by inode, size and mtime for a link, and by digest
-// too when one was recorded, as ProveEpisodeDownload checks it. A
-// placement with no recorded identity proves nothing.
 // hasContentDigest reports whether a recorded identity carries a content
 // digest.
 func hasContentDigest(recorded string) bool {
@@ -392,6 +388,10 @@ func hasContentDigest(recorded string) bool {
 	return json.Unmarshal([]byte(recorded), &id) == nil && id.ContentHash != ""
 }
 
+// placementStands reports whether the file at dst is still the one a
+// placement recorded: by inode, size and mtime for a link, and by digest
+// too when one was recorded, as ProveEpisodeDownload checks it. A
+// placement with no recorded identity proves nothing.
 func placementStands(ctx context.Context, dst, recorded string) (bool, error) {
 	var id fsjournal.Identity
 	if err := json.Unmarshal([]byte(recorded), &id); err != nil || id == (fsjournal.Identity{}) {
