@@ -103,6 +103,17 @@ func TestAnAbsentSeriesRootInsideAMovieRootIsRefused(t *testing.T) {
 	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{tv}, filepath.Join(media, "Dune (2021)")); err != nil {
 		t.Fatalf("movie beside the absent series root: %v", err)
 	}
+	// Whether the filesystem will tell tv from TV cannot be asked of a name
+	// that is absent: the place is held in either case.
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{tv}, filepath.Join(media, "tv", "Dune (2021)")); !errors.Is(err, ErrPathOutsideAllowedRoot) {
+		t.Fatalf("movie inside the absent series root spelled tv: %v, want it refused", err)
+	}
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{filepath.Join(media, "TV", "Shows")}, filepath.Join(media, "tv", "shows", "Dune (2021)")); !errors.Is(err, ErrPathOutsideAllowedRoot) {
+		t.Fatalf("movie inside an absent nested series root spelled in lower case: %v, want it refused", err)
+	}
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{filepath.Join(media, "TV", "Shows")}, filepath.Join(media, "tv", "Dune (2021)")); err != nil {
+		t.Fatalf("movie beside the absent nested series root: %v", err)
+	}
 }
 
 // On a filesystem that ignores case, a destination naming a series root in

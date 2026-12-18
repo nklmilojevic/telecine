@@ -1620,7 +1620,6 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 	}
 
 	diskFiles := make(map[string]os.FileInfo)
-	inSeriesRoot := make(map[string]bool)
 	if _, statErr := os.Stat(movieDir); statErr == nil {
 		walkErr := filepath.WalkDir(movieDir, func(entryPath string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -1645,7 +1644,6 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 			// A series root registered inside the movie's folder is not the
 			// movie's: its files are neither the movie's nor gone from it.
 			if _, _, rerr := EnsureContainedInMovieRoots(roots, seriesRoots, resolved); errors.Is(rerr, ErrPathOutsideAllowedRoot) {
-				inSeriesRoot[filepath.Clean(resolved)] = true
 				return nil
 			} else if rerr != nil {
 				return rerr
@@ -1698,7 +1696,10 @@ func (imp *Importer) RescanMovie(ctx context.Context, movieID int64) (_ *RescanR
 		if existingPath != "" {
 			if resolved, cerr := EnsureContained(movieDir, existingPath); cerr == nil {
 				resolvedExisting = resolved
-				if inSeriesRoot[filepath.Clean(resolvedExisting)] {
+				// A row of a file in a series root is classified itself, as
+				// its file was, not by its spelling: on a filesystem that
+				// ignores case it may name the walk's file in another case.
+				if _, _, rerr := EnsureContainedInMovieRoots(roots, seriesRoots, resolvedExisting); errors.Is(rerr, ErrPathOutsideAllowedRoot) {
 					continue
 				}
 				info, onDisk = diskFiles[filepath.Clean(resolvedExisting)]
