@@ -1061,4 +1061,3 @@ func TestALegacySourceWithItsInodeNumberReusedIsKeptUntilItIsMoved(t *testing.T)
 	}
 	e.finished(e.startup(""), key, nil, subtitle)
 }
-
