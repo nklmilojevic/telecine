@@ -1279,6 +1279,9 @@ func applyMovieFiles(
 	}
 
 	pending := migrationfiles.NewPendingRemovals(q)
+	if dryRun {
+		pending = migrationfiles.NewPreviewPendingRemovals(q)
+	}
 	for _, mf := range snap.MovieFiles {
 		report.MovieFiles.Total++
 		telecineMovieID, ok := movieIDMap[mf.MovieID]
