@@ -1982,10 +1982,12 @@ func scenarios() []Scenario {
 		},
 		{
 			// A season pack keeps every episode it was grabbed for across a
-			// restart, not just the one its Sonarr record names.
+			// restart, not just the one its Sonarr record names. Season 1
+			// has a fourth episode the pack was not grabbed for, so the
+			// grabbed episodes are not what the pack's title would name.
 			Name: "tv/restart-mid-pack-download", RequiredSteps: []string{"commit crashtest.pollAndSnapshotQueue$"},
 			Seed: func(ctx context.Context, w *World) error {
-				if _, err := addSeries(ctx, w, "Andor", 389676, 3, andorPack); err != nil {
+				if _, err := addSeries(ctx, w, "Andor", 389676, 4, andorPack); err != nil {
 					return err
 				}
 				return offerDownloading(w, andorPack, "tv")
