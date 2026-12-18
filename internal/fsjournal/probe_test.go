@@ -344,8 +344,8 @@ func TestApplyRefusesARecycleIntoABinItCannotFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(bin, 0o750) })
-	if err := g.Apply(ctx); err == nil {
-		t.Fatal("Apply accepted a recycle into a bin it cannot flush")
+	if err := g.Apply(ctx); err == nil || !strings.Contains(err.Error(), "cannot be flushed") {
+		t.Fatalf("Apply = %v, want a refusal of a bin it cannot flush", err)
 	}
 	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
 		t.Fatalf("close: %v %+v", err, report.Problems)
