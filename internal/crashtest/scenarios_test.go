@@ -1096,6 +1096,42 @@ func catalogContents(ctx context.Context, st *store.Store) (map[string]string, e
 	return out, rows.Err()
 }
 
+// renameRecorded checks that a rename's history matches the catalog: no
+// rename recorded while the file keeps its hand-made name, and exactly one,
+// naming the new path, once the rename committed. It returns the
+// catalogued path, "" when the row is gone.
+func renameRecorded(ctx context.Context, st *store.Store, table string) (string, []Problem, error) {
+	var path string
+	err := st.ReaderDB().QueryRowContext(ctx, `SELECT path FROM `+table+` ORDER BY id LIMIT 1`).Scan(&path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", []Problem{{"renamed " + table, "the catalog row is gone"}}, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	history, err := renameHistory(ctx, st)
+	if err != nil {
+		return "", nil, err
+	}
+	switch moved := filepath.Base(path) != "misnamed.mkv"; {
+	case !moved && len(history) != 0:
+		return path, []Problem{{"renamed " + table, fmt.Sprintf("the rename did not commit but history records %v", history)}}, nil
+	case moved && (len(history) != 1 || history[0] != path):
+		return path, []Problem{{"renamed " + table, fmt.Sprintf("the rename to %q committed but history records %v", path, history)}}, nil
+	}
+	return path, nil, nil
+}
+
+// renameRecordedAtTheCrash is renameRecorded as the crashed process left
+// the store, before recovery could fill in what the rename's commit left
+// out.
+func renameRecordedAtTheCrash(table string) func(context.Context, *World, *store.Store, *Step) ([]Problem, error) {
+	return func(ctx context.Context, _ *World, st *store.Store, _ *Step) ([]Problem, error) {
+		_, problems, err := renameRecorded(ctx, st, table)
+		return problems, err
+	}
+}
+
 // renamed is the postcondition of the rename scenarios: after recovery
 // from any crash, and after a completed run, the file is still catalogued
 // in table under the name the crash left on its side of the commit, holds
@@ -1108,23 +1144,13 @@ func renamed(r release, table string) verifyFunc {
 		if err != nil {
 			return nil, err
 		}
-		var path string
-		err = st.ReaderDB().QueryRowContext(ctx, `SELECT path FROM `+table+` ORDER BY id LIMIT 1`).Scan(&path)
-		if errors.Is(err, sql.ErrNoRows) {
-			return append(problems, Problem{"renamed " + table, "the catalog row is gone"}), nil
-		}
+		path, recorded, err := renameRecorded(ctx, st, table)
 		if err != nil {
 			return nil, err
 		}
-		history, err := renameHistory(ctx, st)
-		if err != nil {
-			return nil, err
-		}
-		switch moved := filepath.Base(path) != "misnamed.mkv"; {
-		case !moved && len(history) != 0:
-			problems = append(problems, Problem{"renamed " + table, fmt.Sprintf("the rename did not commit but history records %v", history)})
-		case moved && (len(history) != 1 || history[0] != path):
-			problems = append(problems, Problem{"renamed " + table, fmt.Sprintf("the rename to %q committed but history records %v", path, history)})
+		problems = append(problems, recorded...)
+		if path == "" {
+			return problems, nil
 		}
 		if crashedAt == nil && filepath.Base(path) == "misnamed.mkv" {
 			problems = append(problems, Problem{"renamed " + table, "the file kept its hand-made name"})
@@ -1468,8 +1494,9 @@ func scenarios() []Scenario {
 				_, err := svc.RenameMovies(ctx, []int64{1})
 				return err
 			},
-			Verify:  renamed(arrival1080, "movie_files"),
-			Keepers: append(arrival1080.keepers(), misnamedSubtitleKeeper),
+			BeforeRecovery: renameRecordedAtTheCrash("movie_files"),
+			Verify:         renamed(arrival1080, "movie_files"),
+			Keepers:        append(arrival1080.keepers(), misnamedSubtitleKeeper),
 		},
 		{Name: "movie/import-with-sidecars", Skip: "movie imports have no extra-file handling; only TV imports sidecars"},
 		{
@@ -1911,8 +1938,9 @@ func scenarios() []Scenario {
 				_, err := svc.RenameSeries(ctx, []int64{1}, nil)
 				return err
 			},
-			Verify:  renamed(severance1080, "episode_files"),
-			Keepers: append(severance1080.keepers(), misnamedSubtitleKeeper),
+			BeforeRecovery: renameRecordedAtTheCrash("episode_files"),
+			Verify:         renamed(severance1080, "episode_files"),
+			Keepers:        append(severance1080.keepers(), misnamedSubtitleKeeper),
 		},
 		{Name: "tv/root-folder-move", Skip: "the Sonarr API only changes a series' stored path; it never moves files on disk"},
 		{
