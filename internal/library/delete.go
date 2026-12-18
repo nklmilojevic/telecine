@@ -242,10 +242,11 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 // recyclable returns why the files of target could not reach dest in the
 // recycle bin once the catalog forgets them, or "": a file the service
 // cannot read to verify or copy; a folder in the bin a file goes to that
-// the service cannot add to and flush; or, where a file is copied because the bin
-// folder it goes to is on another mount, too little room on that mount for
-// the copies it gets, or too few inodes for them and the folders the bin
-// lacks.
+// the service cannot add to and flush; where a file is copied because the
+// bin folder it goes to is on another mount, too little room on that mount
+// for the copies it gets; or too few inodes for the copies, the folders
+// the bin lacks and, on the source's filesystem, the hold folder standing
+// while they are made.
 func (d deletion) recyclable(bin, dest, target string) (string, error) {
 	srcInfo, err := os.Lstat(filepath.Dir(target))
 	if err != nil {
@@ -291,11 +292,12 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 			}
 			if !same || vol.dev != srcVol.dev {
 				p.vol = &vol
-				vols[vol.dev] = vol
-				for d := dir; d != existing && !added[d]; d = filepath.Dir(d) {
-					added[d] = true
-					inodes[vol.dev]++
-				}
+			}
+			// A rename adds the folders the bin lacks as a copy does.
+			vols[vol.dev] = vol
+			for d := dir; d != existing && !added[d]; d = filepath.Dir(d) {
+				added[d] = true
+				inodes[vol.dev]++
 			}
 		}
 		places[dir] = p
@@ -334,6 +336,14 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 	})
 	if err != nil || reason != "" {
 		return reason, err
+	}
+	if inodes[srcVol.dev] > 0 {
+		// The hold folder of the file being recycled stands while the bin
+		// takes the rest; holdable counted it alone.
+		if _, ok := vols[srcVol.dev]; !ok {
+			vols[srcVol.dev] = srcVol
+		}
+		inodes[srcVol.dev]++
 	}
 	for dev, n := range need {
 		if n > vols[dev].avail {

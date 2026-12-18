@@ -546,6 +546,42 @@ func TestDeleteMovieFileRefusesARecycleBinOnAnotherFilesystemWithoutInodesForIts
 	e.assertRefusedBeforeCommit(err, video)
 }
 
+// A recycle within the filesystem renames the file, but adds the folders
+// the bin lacks while the file's hold folder still stands: one free inode
+// is not enough when the movie's folder is new to the bin.
+func TestDeleteMovieFileRefusesARecycleBinOnItsFilesystemWithoutInodesForItsFolder(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	if err := os.Mkdir(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.storeRecycleBin(bin)
+	library.FakeVolumes(t, func(string) (uint64, uint64, uint64, uint64) { return 1, 1 << 30, 100, 1 })
+	video := e.cataloguedFile()
+	err := e.svc.DeleteMovieFile(e.ctx, e.fileID)
+	if err == nil || !strings.Contains(err.Error(), "inodes") {
+		t.Fatalf("DeleteMovieFile = %v, want a refusal for inodes", err)
+	}
+	e.assertRefusedBeforeCommit(err, video)
+}
+
+// The hold folder and the folder the bin adds are all the inodes a recycle
+// within the filesystem takes.
+func TestDeleteMovieFileRecyclesOnItsFilesystemWithInodesForTheHoldAndItsFolder(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	if err := os.Mkdir(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.storeRecycleBin(bin)
+	library.FakeVolumes(t, func(string) (uint64, uint64, uint64, uint64) { return 1, 1 << 30, 100, 2 })
+	video := e.cataloguedFile()
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile = %v", err)
+	}
+	assertContent(t, filepath.Join(bin, filepath.Base(filepath.Dir(video)), filepath.Base(video)), "video")
+}
+
 // The folder the copy adds and the file it copies are all the inodes it
 // takes.
 func TestDeleteMovieFileRecyclesToAnotherFilesystemWithInodesForItsFolderAndFile(t *testing.T) {
