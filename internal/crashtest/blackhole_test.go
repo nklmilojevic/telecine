@@ -687,8 +687,9 @@ func TestAPollKeepsABlackholeItemOfUnknownGeneration(t *testing.T) {
 				_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE download_jobs SET state = 'removal_authorised', removal = 'user'`)
 				return err
 			},
-			// Of unknown generation, it is dropped and the user asks again.
-			state: "ignored",
+			// Of unknown generation, it is never replayed: it ends refused,
+			// the job in the queue as it was left, and the user asks again.
+			state: "failed", message: "Download kept in client", reason: "is not retried by itself",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

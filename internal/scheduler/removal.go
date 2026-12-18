@@ -21,37 +21,28 @@ import (
 // A removal that fails leaves the job authorised; the next poll proves it
 // again and retries. A read-only client's refusal is download.ErrReadOnly:
 // no retry can remove the item, so the removal is dropped and the item
-// stays, as a queue-only removal leaves it. A blackhole watching the
-// library is refused with download.ErrWatchFolderInLibrary: the item and
-// its job stay, with a message saying why. An item the client is not ready
-// to remove (download.ErrItemNotReady) is being written to and is left
-// out of its listings meanwhile, which must not read as its removal: an
-// import's removal goes back to the import, to be proven again once the
-// item is listed, and any other is dropped as a read-only client's is.
+// stays, as a queue-only removal leaves it. A refusal that deleted
+// nothing (download.RemovalRefused: the item is not ready, being written
+// to, or a blackhole would reach the library) ends the authority with
+// removal_refused: the job stays in the queue as it was left, imported or
+// failed, with a message saying why, and nothing replays the removal. It
+// must not stay authorised: a blackhole leaves an item out of its listings
+// while it is written to, which would read as the removal having happened.
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	err := s.removeOutsideLibrary(ctx, client, item.DownloadID)
-	if errors.Is(err, download.ErrItemNotReady) {
-		current, gerr := s.store.ReadQueries().GetDownloadJob(ctx, job.ID)
-		if gerr != nil {
-			return gerr
-		}
-		ev := domain.DownloadJobIgnore
-		if current.Removal == string(domain.DownloadJobRemovalImport) {
-			ev = domain.DownloadJobProofLost
-		}
-		if _, terr := jobs.TransitionDurable(ctx, s.store, job.ID, ev, "", now); terr != nil {
+	if download.RemovalRefused(err) {
+		refused, terr := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobRemovalRefused, "", now)
+		if terr != nil {
 			return terr
 		}
-		if ev == domain.DownloadJobIgnore {
-			s.progress.drop(job.ID)
+		title := keptInClientTitle
+		if errors.Is(err, download.ErrWatchFolderInLibrary) {
+			title = keptInLibraryTitle
 		}
-		return fmt.Errorf("remove %q from its client: %w", item.DownloadID, err)
-	}
-	if errors.Is(err, download.ErrWatchFolderInLibrary) {
-		if _, merr := s.setJobMessage(ctx, job, keptInLibraryTitle, []string{err.Error()}, now); merr != nil {
+		if _, merr := s.setJobMessage(ctx, refused, title, []string{err.Error()}, now); merr != nil {
 			return merr
 		}
-		return err
+		return fmt.Errorf("remove %q from its client: %w", item.DownloadID, err)
 	}
 	if err != nil && !errors.Is(err, download.ErrNotFound) {
 		if errors.Is(err, download.ErrReadOnly) {
@@ -156,6 +147,10 @@ func (s *Service) keepIfInLibrary(ctx context.Context, job sqlc.DownloadJob, cfg
 	}
 	return nil
 }
+
+// removalCutShort is the message of a job whose removal of an item of
+// unknown generation was cut short and is not replayed.
+const removalCutShort = "The removal of this download was cut short and is not retried by itself, because the download client gives no way to tell it from a later download with the same ID. Remove it again once it is no longer needed."
 
 // keptInLibraryTitle titles the message of a job whose removal was refused
 // because its client would delete it where library files could be. Only a
@@ -364,10 +359,9 @@ func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, r use
 
 // removeUserAuthorised carries out a user's authorised removal. A client
 // that removes nothing (read-only) keeps the item: the request is dropped,
-// and the job leaves the queue. One not ready to remove is dropped too,
-// and the user is told why. A blackhole watching the library is
-// refused with download.ErrWatchFolderInLibrary, which the caller gets:
-// the item and its job stay.
+// and the job leaves the queue. A refusal that deleted nothing (an item
+// not ready, a blackhole watching the library) is the caller's to report:
+// the item and its job stay, and the user may ask again.
 func (s *Service) removeUserAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	if err := s.removeAuthorised(ctx, client, job, item, gen, now); err != nil && !errors.Is(err, download.ErrReadOnly) {
 		return err
@@ -378,10 +372,16 @@ func (s *Service) removeUserAuthorised(ctx context.Context, client download.Clie
 // resumeUserRemoval carries out a user's removal that was cut short, for
 // the generation the user's request saw, after listing the client again.
 // One of unknown generation cannot be told from a later item under its ID:
-// it is dropped, never replayed, and the user asks again.
+// it is never replayed. It ends as refused, the job in the queue as it was
+// left, so the user can ask again for what is listed now, the rest of an
+// item a failed delete left among it.
 func (s *Service) resumeUserRemoval(ctx context.Context, client download.Client, cfg domain.DownloadClientConfig, job sqlc.DownloadJob, now time.Time) error {
 	if job.Generation == "" {
-		_, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now)
+		refused, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobRemovalRefused, "", now)
+		if err != nil {
+			return err
+		}
+		_, err = s.setJobMessage(ctx, refused, keptInClientTitle, []string{removalCutShort}, now)
 		return err
 	}
 	item, found, err := liveItemOf(ctx, client, cfg, job)
