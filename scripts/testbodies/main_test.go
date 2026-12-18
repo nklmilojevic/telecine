@@ -301,14 +301,15 @@ func TestARevisionsTestFileWithANonASCIINameIsRead(t *testing.T) {
 func TestTheWorkingTreeLeavesOutIgnoredAndDeletedFiles(t *testing.T) {
 	dir, git := gitRepo(t)
 	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {}\n"
-	write(t, filepath.Join(dir, ".gitignore"), ".audit/\n")
+	write(t, filepath.Join(dir, ".gitignore"), "audit/\n")
 	write(t, filepath.Join(dir, "a", "x_test.go"), src)
 	git("add", ".")
 	git("commit", "-qm", "x")
 	if err := os.Remove(filepath.Join(dir, "a", "x_test.go")); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(dir, ".audit", "a", "x_test.go"), src)
+	// A path go test would see: only git's ignore rules leave it out.
+	write(t, filepath.Join(dir, "audit", "a", "x_test.go"), src)
 	write(t, filepath.Join(dir, "b", "y_test.go"), strings.Replace(src, "TestX", "TestY", 1))
 	write(t, filepath.Join(dir, "b", "testdata", "z_test.go"), strings.Replace(src, "TestX", "TestZ", 1))
 	fns, err := fromWorkingTree(dir)
@@ -492,4 +493,71 @@ func TestAMoveLeavesTheOnlyRenameTargetToTheTestThatNeedsIt(t *testing.T) {
 	old := slices.Concat(test("a", "TestX"), test("b", "TestY"))
 	cur := slices.Concat(test("b", "TestX"), test("c", "TestX"))
 	checkReport(t, compare(old, cur), 0, map[string][]string{"moved": {"a:p.TestX -> c:p"}, "renamed": {"b:p.TestY -> b:p.TestX"}})
+}
+
+// A rename of one of two identical tests is that rename alone: the other
+// keeps its key, as a free destination is taken before a kept test is
+// displaced.
+func TestARenameOfOneIdenticalTwinLeavesTheOtherKept(t *testing.T) {
+	old := parse(t, "a", `package p
+
+import "testing"
+
+func TestA(t *testing.T) { t.Log("x") }
+
+func TestB(t *testing.T) { t.Log("x") }
+`)
+	cur := parse(t, "a", `package p
+
+import "testing"
+
+func TestA(t *testing.T) { t.Log("x") }
+
+func TestC(t *testing.T) { t.Log("x") }
+`)
+	checkReport(t, compare(old, cur), 1, map[string][]string{"renamed": {"a:p.TestB -> a:p.TestC"}})
+}
+
+// go test -race on Linux needs cgo: a Linux test without cgo that leaves
+// race builds runs everywhere it ran.
+func TestALinuxTestWithoutCgoMayLeaveRaceBuilds(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	checkReport(t, compare(parse(t, "a", "//go:build linux && !cgo\n\n"+src), parse(t, "a", "//go:build linux && !cgo && !race\n\n"+src)), 1, nil)
+}
+
+// go test ./... does not descend into a symbolic link: tests in a tracked
+// package directory replaced by a link to a copy of it are gone.
+func TestTestsBelowADirectoryReplacedByASymlinkAreGone(t *testing.T) {
+	dir, git := gitRepo(t)
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {}\n"
+	write(t, filepath.Join(dir, "a", "b", "x_test.go"), src)
+	write(t, filepath.Join(dir, "a", "y_test.go"), strings.Replace(src, "TestX", "TestY", 1))
+	git("add", ".")
+	git("commit", "-qm", "x")
+	elsewhere := filepath.Join(t.TempDir(), "b")
+	write(t, filepath.Join(elsewhere, "x_test.go"), src)
+	if err := os.RemoveAll(filepath.Join(dir, "a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(dir, "a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	fns, err := fromWorkingTree(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(fns), []string{"a:p.TestY"}; !slices.Equal(got, want) {
+		t.Errorf("tests = %v, want %v", got, want)
+	}
+	// The working tree's root may itself be a link.
+	link := filepath.Join(t.TempDir(), "repo")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if fns, err = fromWorkingTree(link); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(fns), []string{"a:p.TestY"}; !slices.Equal(got, want) {
+		t.Errorf("tests through a linked root = %v, want %v", got, want)
+	}
 }

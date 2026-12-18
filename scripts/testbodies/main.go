@@ -125,6 +125,13 @@ func fromWorkingTree(root string) ([]fn, error) {
 			continue
 		}
 		file := filepath.Join(root, filepath.FromSlash(name))
+		// go test ./... does not descend into a symbolic link: a file
+		// below a folder replaced by one is gone. The root may be one.
+		if below, err := belowSymlink(root, name); err != nil {
+			return nil, err
+		} else if below {
+			continue
+		}
 		// A tracked file deleted from disk, replaced by a directory, or
 		// below a folder replaced by a file, is gone.
 		if info, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && info.IsDir() {
@@ -143,6 +150,34 @@ func fromWorkingTree(root string) ([]fn, error) {
 		all = append(all, fns...)
 	}
 	return all, nil
+}
+
+// belowSymlink reports whether a folder on the slash-separated path name,
+// below root, is a symbolic link. A folder that is missing or not a folder
+// is left to the caller, which finds the file gone.
+func belowSymlink(root, name string) (bool, error) {
+	dir := root
+	parts := strings.Split(path.Dir(name), "/")
+	if path.Dir(name) == "." {
+		parts = nil
+	}
+	for _, part := range parts {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return true, nil
+		}
+		if !info.IsDir() {
+			return false, nil
+		}
+	}
+	return false, nil
 }
 
 // isTestFile reports whether the slash-separated path is a Go test file that
@@ -165,13 +200,18 @@ func isTestFile(name string) bool {
 
 // platforms are the supported builds a test file can run on: Linux and
 // macOS on amd64 and arm64, with and without cgo, and each with the race
-// detector, as make test and CI run go test -race.
+// detector, as make test and CI run go test -race, except Linux race builds
+// without cgo, which go test refuses.
 var platforms = func() []build.Context {
 	var out []build.Context
 	for _, goos := range []string{"linux", "darwin"} {
 		for _, goarch := range []string{"amd64", "arm64"} {
 			for _, cgo := range []bool{true, false} {
 				for _, race := range []bool{false, true} {
+					if goos == "linux" && race && !cgo {
+						// go test -race on Linux needs cgo: no such build.
+						continue
+					}
 					ctx := build.Default
 					ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = goos, goarch, cgo
 					// The baseline feature level every build of the
@@ -460,6 +500,15 @@ func matchAll(olds []fn, candidates func(fn) []int, ok func(o, c fn) bool, cur [
 	owner := make(map[int]int) // cur index -> old index
 	var try func(k int, seen map[int]bool) bool
 	try = func(k int, seen map[int]bool) bool {
+		// A free test first: one already given to another old is taken
+		// only when none is left.
+		for _, i := range candidates(olds[k]) {
+			if _, taken := owner[i]; !taken && !used[i] && !seen[i] && ok(olds[k], cur[i]) {
+				seen[i] = true
+				owner[i] = k
+				return true
+			}
+		}
 		for _, i := range candidates(olds[k]) {
 			if used[i] || seen[i] || !ok(olds[k], cur[i]) {
 				continue
