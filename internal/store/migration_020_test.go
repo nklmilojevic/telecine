@@ -304,3 +304,18 @@ func TestADatabaseThatRanTheIndexAs024Upgrades(t *testing.T) {
 		t.Fatalf("lookup indexes after the upgrade = %d, want 1", n)
 	}
 }
+
+// A series job the released 016 converted kept a tab or newline around its
+// download ID, as history spelled it: its grab, padded the same way, is
+// still its own.
+func TestMigration020MatchesAGrabToAJobWhoseIDCarriesATabOrNewline(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, series_id, state, grab_json, indexer, added_at, created_at, updated_at) VALUES
+			(1, 1, char(9) || 'NZB1' || char(10), char(9) || 'nzb1' || char(10), 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't');
+		INSERT INTO history (series_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(20, 'Severance.Padded', '{}', '[]', 'grabbed', char(9) || 'nzb1' || char(10), '{"downloadClientId":"1","indexer":"Padded"}', '2026-12-02T00:00:00Z');
+	`)
+	if want := []string{"1 Severance.Padded Padded"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}

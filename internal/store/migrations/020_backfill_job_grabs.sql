@@ -88,7 +88,7 @@ UPDATE m020_jobs SET after = (
 
 UPDATE m020_jobs SET history_id = (
     SELECT g.history_id FROM m020_grabs g
-    WHERE g.download_key = m020_jobs.download_id AND g.client_id = m020_jobs.client_id
+    WHERE g.download_key = upper(trim(m020_jobs.download_id, ' ' || char(9) || char(10) || char(13))) AND g.client_id = m020_jobs.client_id
       AND (g.movie_id = m020_jobs.movie_id OR g.series_id = m020_jobs.series_id)
       AND (m020_jobs.after IS NULL OR g.at > m020_jobs.after)
       AND (m020_jobs.until_at IS NULL OR g.at <= m020_jobs.until_at)
