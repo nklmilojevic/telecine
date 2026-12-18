@@ -662,6 +662,7 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	planned := make([]plannedEditorUpdate, 0, len(req.MovieIDs))
+	destinations := make(map[string]int64, len(req.MovieIDs))
 	seenMovieIDs := make(map[int64]struct{}, len(req.MovieIDs))
 	for _, movieID := range req.MovieIDs {
 		if _, dup := seenMovieIDs[movieID]; dup {
@@ -689,6 +690,18 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 				Path:             updated.Path,
 			})
 			return
+		}
+
+		// Two moves to one folder pass each check alone; the second would
+		// fail only after the first moved. A case-only difference is the
+		// same folder on a volume that folds case.
+		if moveFiles && filepath.Clean(updated.Path) != filepath.Clean(existing.Path) {
+			key := strings.ToLower(filepath.Clean(updated.Path))
+			if other, taken := destinations[key]; taken {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("Movies %d and %d would both move to %q", other, updated.ID, updated.Path), s.redactor)
+				return
+			}
+			destinations[key] = updated.ID
 		}
 
 		planned = append(planned, plannedEditorUpdate{

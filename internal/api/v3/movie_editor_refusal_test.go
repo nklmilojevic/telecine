@@ -219,3 +219,74 @@ func TestMovieEditorRefusesABulkMoveBeforeMovingWhenALaterDestinationIsTaken(t *
 		}
 	}
 }
+
+// Two movies whose folders share a name in different roots move to the
+// same folder of the new root: the batch is refused before either moves.
+func TestMovieEditorRefusesABulkMoveOfTwoMoviesToOneFolder(t *testing.T) {
+	srv, _ := newTestServer(t, func(sc *ServerConfig, _ *bytes.Buffer) {
+		lib, err := library.NewService(library.ServiceConfig{Store: sc.Store, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc.Library = lib
+	})
+	ctx := context.Background()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootA, rootB, rootC := filepath.Join(dir, "a"), filepath.Join(dir, "b"), filepath.Join(dir, "c")
+	q := srv.store.WriteQueries()
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, r := range []string{rootA, rootB, rootC} {
+		if err := os.MkdirAll(r, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.CreateRootFolder(ctx, sqlc.CreateRootFolderParams{Path: r, Accessible: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	qp, err := q.CreateQualityProfile(ctx, sqlc.CreateQualityProfileParams{Name: "HD", ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	var folders []string
+	for i, root := range []string{rootA, rootB} {
+		folder := filepath.Join(root, "Dune")
+		if err := os.MkdirAll(folder, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, "Dune.mkv"), []byte(fmt.Sprintf("video %d", i)), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		m, err := q.CreateMovie(ctx, sqlc.CreateMovieParams{
+			TmdbID: int64(2000 + i), Title: "Dune", Year: int64(1984 + 37*i),
+			Status: string(domain.MovieStatusReleased), MinimumAvailability: string(domain.MovieStatusReleased),
+			Path: folder, RootFolderPath: root, QualityProfileID: qp.ID, OriginalLanguageID: 1,
+			GenresJson: "[]", RatingsJson: "{}", ImagesJson: "[]", AddedAt: now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, folders = append(ids, m.ID), append(folders, folder)
+	}
+
+	moveFiles := true
+	resp := doJSON(t, srv, http.MethodPut, "/api/v3/movie/editor", MovieEditorResource{MovieIDs: ids, RootFolderPath: &rootC, MoveFiles: &moveFiles})
+	if resp.Code < 400 {
+		t.Fatalf("bulk move = %d %s; want the shared destination refused", resp.Code, resp.Body)
+	}
+	for i, id := range ids {
+		m, err := srv.store.ReadQueries().GetMovie(ctx, id)
+		if err != nil || m.Path != folders[i] {
+			t.Fatalf("movie %d path = %q, %v; want it unmoved at %q", id, m.Path, err, folders[i])
+		}
+		if got, err := os.ReadFile(filepath.Join(folders[i], "Dune.mkv")); err != nil || string(got) != fmt.Sprintf("video %d", i) {
+			t.Fatalf("video of movie %d = %q, %v", id, got, err)
+		}
+	}
+	if entries, err := os.ReadDir(rootC); err != nil || len(entries) != 0 {
+		t.Fatalf("new root holds %v, %v; want nothing", entries, err)
+	}
+}
