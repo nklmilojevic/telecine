@@ -70,3 +70,16 @@ func TestQueueIDsAreKeptOldestFirstAndNeverGivenTwice(t *testing.T) {
 		t.Errorf("reused download's job has queue ID %d, want its own %d", got, want)
 	}
 }
+
+// Queue IDs keep the values they were shown under before they were stored:
+// the hash of the client and the trimmed, upper-cased download ID, and of
+// "downloadID#jobID" for a later job of a reused ID. The values are those
+// of the release before queue IDs were stored.
+func TestTheQueueIDHashIsUnchanged(t *testing.T) {
+	if got := QueueIDFor(3, " abc123def "); got != 182877439 {
+		t.Errorf("QueueIDFor(3, abc123def) = %d, want 182877439", got)
+	}
+	if got := preferredQueueID(7, 3, "ABC123DEF", 2); got != 12723673 {
+		t.Errorf("later job's preferred queue ID = %d, want 12723673", got)
+	}
+}
