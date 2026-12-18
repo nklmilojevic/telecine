@@ -124,6 +124,13 @@ func (s *Service) RenameFiles(ctx context.Context, movieID int64, fileIDs []int6
 			failure = cerr
 			break
 		}
+		// The file may be in a series root below the movie's folder: it
+		// is classified, as its folder and its destination are, so it is
+		// never moved out of that root.
+		if _, _, cerr := importer.EnsureContainedInMovieRoots(roots, seriesRoots, resolvedCurrent); cerr != nil {
+			failure = cerr
+			break
+		}
 
 		var matchedCFs []domain.CustomFormat
 		if len(cfs) > 0 {
