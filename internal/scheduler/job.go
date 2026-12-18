@@ -441,11 +441,13 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 			job.ImportedAt.Valid && now.Sub(jobTime(job.ImportedAt.String)) < remarkWindow &&
 			!strings.EqualFold(strings.TrimSpace(item.Category), postImport) {
 			// Still listed by this poll as this job's own item, of its
-			// generation, so not marked: told again, with nothing to
-			// recheck. Only for remarkWindow after the import, so a mark
-			// that keeps failing is not sent forever, and imports older
-			// than a post-import category set since are left alone.
-			mark, rechecked = true, true
+			// generation, so not marked: a candidate to tell again. The
+			// poll's listing is a snapshot, so the client is rechecked
+			// before it is told, as for a fresh import. Only for
+			// remarkWindow after the import, so a mark that keeps failing
+			// is not sent forever, and imports older than a post-import
+			// category set since are left alone.
+			mark = true
 		}
 		return s.noRemoval(ctx, p.cfg, job, now)
 	}

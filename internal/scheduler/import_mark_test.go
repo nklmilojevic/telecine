@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/download"
 )
@@ -16,6 +17,9 @@ type markerClient struct {
 	// failListing is the number of the listing, counted from 1, that
 	// fails; 0 fails none.
 	failListing, listings int
+	// replacedListing is the number of the listing that shows every item
+	// re-added, under a new generation; 0 shows none.
+	replacedListing int
 }
 
 func (c *markerClient) PostImportCategory() string { return c.category }
@@ -25,7 +29,15 @@ func (c *markerClient) GetItems(ctx context.Context) ([]download.DownloadItem, e
 	if c.listings == c.failListing {
 		return nil, errors.New("client unreachable")
 	}
-	return c.goldenClient.GetItems(ctx)
+	items, err := c.goldenClient.GetItems(ctx)
+	if err == nil && c.listings == c.replacedListing {
+		// The item re-added under the same ID: a new generation.
+		readded := time.Date(2026, 12, 15, 23, 0, 0, 0, time.UTC)
+		for i := range items {
+			items[i].AddedAt = &readded
+		}
+	}
+	return items, err
 }
 
 // A client for which telling it an import finished does nothing is not
@@ -123,5 +135,35 @@ func TestAnUnmarkedImportIsToldAgainOnlyForItsOwnRecentItem(t *testing.T) {
 				t.Fatalf("marked %v, want nothing told", marked)
 			}
 		})
+	}
+}
+
+// An import told again on a later poll is rechecked first: its item,
+// listed by the poll as the import's, may be re-added under the same ID by
+// the time the client is told, and the replacement is not marked.
+func TestAnImportToldAgainIsRecheckedFirst(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	w.client.markMovesOut = true
+	// The fresh import's recheck fails; the next poll lists the import's
+	// item, and its recheck finds the item re-added.
+	c := &markerClient{goldenClient: w.client, category: "imported", failListing: 2, replacedListing: 4}
+	w.wrap = func(*goldenClient) download.Client { return c }
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	if err := goldenMovie.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
+		t.Fatalf("poll = %+v, %v; want the import", res, err)
+	}
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.listings != 4 {
+		t.Fatalf("the client was listed %d times, want the second poll's listing and its recheck", c.listings)
+	}
+	if marked := w.client.snapshotMarked(); len(marked) != 0 {
+		t.Fatalf("marked %v, want the replacement left alone", marked)
 	}
 }
