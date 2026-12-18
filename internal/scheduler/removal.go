@@ -23,9 +23,30 @@ import (
 // no retry can remove the item, so the removal is dropped and the item
 // stays, as a queue-only removal leaves it. A blackhole watching the
 // library is refused with download.ErrWatchFolderInLibrary: the item and
-// its job stay, with a message saying why.
+// its job stay, with a message saying why. An item the client is not ready
+// to remove (download.ErrItemNotReady) is being written to and is left
+// out of its listings meanwhile, which must not read as its removal: an
+// import's removal goes back to the import, to be proven again once the
+// item is listed, and any other is dropped as a read-only client's is.
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
 	err := s.removeOutsideLibrary(ctx, client, item.DownloadID)
+	if errors.Is(err, download.ErrItemNotReady) {
+		current, gerr := s.store.ReadQueries().GetDownloadJob(ctx, job.ID)
+		if gerr != nil {
+			return gerr
+		}
+		ev := domain.DownloadJobIgnore
+		if current.Removal == string(domain.DownloadJobRemovalImport) {
+			ev = domain.DownloadJobProofLost
+		}
+		if _, terr := jobs.TransitionDurable(ctx, s.store, job.ID, ev, "", now); terr != nil {
+			return terr
+		}
+		if ev == domain.DownloadJobIgnore {
+			s.progress.drop(job.ID)
+		}
+		return fmt.Errorf("remove %q from its client: %w", item.DownloadID, err)
+	}
 	if errors.Is(err, download.ErrWatchFolderInLibrary) {
 		if _, merr := s.setJobMessage(ctx, job, keptInLibraryTitle, []string{err.Error()}, now); merr != nil {
 			return merr
@@ -343,7 +364,8 @@ func (s *Service) removeForUser(ctx context.Context, job sqlc.DownloadJob, r use
 
 // removeUserAuthorised carries out a user's authorised removal. A client
 // that removes nothing (read-only) keeps the item: the request is dropped,
-// and the job leaves the queue. A blackhole watching the library is
+// and the job leaves the queue. One not ready to remove is dropped too,
+// and the user is told why. A blackhole watching the library is
 // refused with download.ErrWatchFolderInLibrary, which the caller gets:
 // the item and its job stay.
 func (s *Service) removeUserAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {

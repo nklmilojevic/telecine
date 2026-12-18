@@ -117,8 +117,9 @@ func TestRemovingAnOlderRowLeavesAnItemNoJobOwnsYet(t *testing.T) {
 }
 
 // A client that still has an item it is not ready to remove keeps it: the
-// user's removal is refused, the job stays in the queue, not removed, and
-// no deletion is reported.
+// user's removal is refused and dropped, as a read-only client's is, and
+// nothing records the item removed, even once polls stop listing it while
+// it is being written to.
 func TestAUserRemovalOfAnItemNotReadyRemovesNothing(t *testing.T) {
 	w := newGoldenWorld(t, goldenMovie)
 	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
@@ -136,7 +137,47 @@ func TestAUserRemovalOfAnItemNotReadyRemovesNothing(t *testing.T) {
 	if rows := w.rows(`SELECT state FROM download_jobs WHERE state IN ('removed', 'gone')`); len(rows) != 0 {
 		t.Fatalf("jobs %v recorded as removed for an item the client kept", rows)
 	}
-	if queue := w.svc.TrackedDownloads(); len(queue) != 1 || queue[0].QueueID != id {
-		t.Fatalf("queue = %+v, want the item still there", queue)
+	if removed := w.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v, want nothing", removed)
+	}
+	// The listing leaves the item out while it is written to.
+	w.list()
+	for range 2 {
+		if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := w.rows(`SELECT state, removal, coalesce(removed_at, '') AS removed_at FROM download_jobs`)
+	if len(rows) != 1 || rows[0]["state"] == "removed" || rows[0]["removal"] != "" || rows[0]["removed_at"] != "" {
+		t.Fatalf("jobs %v after the item went unlisted, want none recorded removed and no removal left authorised", rows)
+	}
+}
+
+// An import's removal the client refuses as not ready is not left
+// authorised: polls that no longer list the item, while it is written to,
+// do not take it for removed.
+func TestAnImportsRemovalOfAnItemNotReadyIsNotRecordedOnLaterPolls(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	w.client.removeErr = fmt.Errorf("blackhole item: %w", download.ErrItemNotReady)
+	w.removals(true, false)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	if err := goldenMovie.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	_, _ = w.svc.RefreshMonitoredDownloads(w.ctx)
+	if removed := w.client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("removed %v, want the item kept", removed)
+	}
+	w.list()
+	for range 2 {
+		if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := w.rows(`SELECT state, removal, coalesce(removed_at, '') AS removed_at FROM download_jobs`)
+	if len(rows) != 1 || rows[0]["state"] == "removed" || rows[0]["removed_at"] != "" {
+		t.Fatalf("jobs %v after the item went unlisted, want none recorded removed", rows)
 	}
 }
