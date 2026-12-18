@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -109,10 +110,13 @@ func TestTheLibraryRefusalOfARemovalOutlastsThePoll(t *testing.T) {
 
 // A blackhole item a downloader writes to again is refused before the
 // user's request records anything: no blocklist entry, no authorised
-// removal, nothing deleted, however often the user asks.
+// removal, nothing deleted, however often the user asks. The item is the
+// one a real blackhole lists for the folder being written to, by the ID
+// it derives from that folder.
 func TestARemovalOfABlackholeItemNotReadyRecordsNothing(t *testing.T) {
 	var states []string
 	var blocklisted int
+	var itemID, video, marker string
 	sc := Scenario{
 		Name: "harness/blackhole-not-ready-records-nothing",
 		Seed: func(ctx context.Context, w *World) error {
@@ -120,17 +124,31 @@ func TestARemovalOfABlackholeItemNotReadyRecordsNothing(t *testing.T) {
 			if err := seedBlackholeWatching(ctx, w, watch); err != nil {
 				return err
 			}
-			// The watch folder entry a blackhole names by the item's ID,
-			// being written to again.
-			if err := w.WriteFile(filepath.Join(watch, arrival1080.id, "movie.mkv"), "video"); err != nil {
+			// The listed item's folder, being written to again.
+			video = filepath.Join(watch, arrival1080.title, "movie.mkv")
+			marker = filepath.Join(watch, arrival1080.title, "Subs", "en.srt.part")
+			if err := w.WriteFile(marker, ""); err != nil {
 				return err
 			}
-			return w.WriteFile(filepath.Join(watch, arrival1080.id, "Subs", "en.srt.part"), "")
+			real, err := download.NewClient(w.Client.cfg)
+			if err != nil {
+				return err
+			}
+			items, err := real.GetItems(ctx)
+			if err != nil {
+				return err
+			}
+			if len(items) != 1 || items[0].Status != download.ItemStatusDownloading {
+				return fmt.Errorf("a blackhole over the watch folder lists %+v, want the one folder, downloading", items)
+			}
+			itemID = items[0].DownloadID
+			w.Client.SetItems(items[0])
+			return nil
 		},
 		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
 		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
 			for range 2 {
-				err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, true, true)
+				err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, itemID), true, true, true)
 				if !errors.Is(err, download.ErrItemNotReady) {
 					return fmt.Errorf("remove = %v, want it refused as not ready", err)
 				}
@@ -142,14 +160,28 @@ func TestARemovalOfABlackholeItemNotReadyRecordsNothing(t *testing.T) {
 			}
 			return w.Store.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist`).Scan(&blocklisted)
 		},
-		Verify: func(context.Context, *World, *store.Store, *Step) ([]Problem, error) { return nil, nil },
+		Verify: func(context.Context, *World, *store.Store, *Step) ([]Problem, error) {
+			var problems []Problem
+			for _, p := range []string{video, marker} {
+				if _, err := os.Stat(p); err != nil {
+					problems = append(problems, Problem{"blackhole", fmt.Sprintf("%s after the refusals: %v, want it kept", p, err)})
+				}
+			}
+			return problems, nil
+		},
 	}
 	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(out.Violations) != 0 {
+		t.Fatalf("violations: %v", out.Violations)
+	}
 	if out.RunErr != nil || out.ClientRemovals != 0 || blocklisted != 0 {
 		t.Fatalf("run %v, removals %d, blocklist entries %d; want the request refused with nothing recorded", out.RunErr, out.ClientRemovals, blocklisted)
+	}
+	if len(states) != 2 {
+		t.Fatalf("job after each refusal %v, want two refusals", states)
 	}
 	for _, s := range states {
 		if s != "downloading/" {
