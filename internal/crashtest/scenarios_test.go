@@ -738,6 +738,33 @@ func displacedSubtitleRestored(old release) verifyFunc {
 	}
 }
 
+// oneReleaseCatalogued checks that a crashed upgrade from old to next
+// left exactly one of them catalogued, on the side of its commit the crash
+// left it: never neither, never both.
+func oneReleaseCatalogued(old, next release) verifyFunc {
+	return func(ctx context.Context, _ *World, st *store.Store, crashedAt *Step) ([]Problem, error) {
+		if crashedAt == nil {
+			return nil, nil
+		}
+		catalogued, err := catalogContents(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		whole := func(r release) bool {
+			for _, content := range r.videos {
+				if _, ok := catalogued[ContentSum(content)]; !ok {
+					return false
+				}
+			}
+			return true
+		}
+		if whole(old) == whole(next) {
+			return []Problem{{"upgrade", fmt.Sprintf("old %s catalogued %t and new %s catalogued %t, want exactly one", old.title, whole(old), next.title, whole(next))}}, nil
+		}
+		return nil, nil
+	}
+}
+
 // baselineTracksEpisodes checks the queue pollAndSnapshotQueue saved, the
 // baseline a restart is compared with: its one TV item tracks exactly the
 // seeded season 1 episodes numbered. A crash before it was saved has none.
@@ -1677,7 +1704,7 @@ func scenarios() []Scenario {
 			RequiredSteps: []string{"(no replace)"},
 			// Recovery keeps the catalog as the crash left it: a lost row of
 			// the old episode cannot pass as an upgrade nothing rolled back.
-			Verify: all(imported(severanceSub), subtitlesWithVideo(severanceSub), displacedSubtitleRestored(severanceOldSub),
+			Verify: all(oneReleaseCatalogued(severanceOldSub, severanceSub), imported(severanceSub), subtitlesWithVideo(severanceSub), displacedSubtitleRestored(severanceOldSub),
 				func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
 					return catalogKeptItsOutcome(ctx, w, st)
 				}),
