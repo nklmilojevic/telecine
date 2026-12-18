@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
@@ -225,6 +226,53 @@ func TestAddMovieReportsTheFolderAnEarlierDeleteItFinishedKept(t *testing.T) {
 		t.Fatalf("open ops after the add = %d, %v; want the refusal closed", len(open), err)
 	}
 	assertContent(t, arrived, "arrived since")
+}
+
+// A settle finishes every group of the media whose delete holds the new
+// folder; a refusal it closes elsewhere is not the new folder's, and does
+// not fail the add.
+func TestAddMovieIsNotRefusedForFilesAnEarlierChangeKeptElsewhere(t *testing.T) {
+	var fail atomic.Bool
+	e := newMoveEnv(t, func(string) fsjournal.FS {
+		return hookfs.New(func(op, from, _ string) error {
+			if op == "mkdir" && strings.Contains(from, fsjournal.HoldDirPrefix) && fail.Load() {
+				return errors.New("injected I/O error")
+			}
+			return nil
+		})
+	})
+	fail.Store(true)
+	if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); !errors.Is(err, library.ErrDeleteUnfinished) {
+		t.Fatalf("DeleteMovie = %v, want ErrDeleteUnfinished", err)
+	}
+	fail.Store(false)
+	// Another committed group of the same movie removes a file elsewhere
+	// that it has no identity for, which the settle refuses and keeps.
+	elsewhere := filepath.Join(e.rootB, "Other", "kept.mkv")
+	if err := os.MkdirAll(filepath.Dir(elsewhere), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(elsewhere, []byte("kept"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.WriterDB().ExecContext(e.ctx, `INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at)
+		VALUES ('elsewhere', 1, 'movie', ?, 'remove', ?, '', 'applied', ?)`, e.movieID, elsewhere, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	var profile int64
+	if err := e.st.WriterDB().QueryRowContext(e.ctx, `SELECT id FROM quality_profiles LIMIT 1`).Scan(&profile); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := library.NewService(library.ServiceConfig{Store: e.st, Provider: fixedMovieProvider{movie: domain.Movie{TMDBID: 329865, Title: "Arrival", Year: 2016}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.AddMovie(e.ctx, library.AddMovieRequest{TMDBID: 329865, QualityProfileID: profile, RootFolderPath: e.rootA, Path: e.src}); err != nil {
+		t.Fatalf("AddMovie = %v; want a refusal elsewhere not charged to the new folder", err)
+	}
+	assertGone(t, filepath.Join(e.src, "Arrival (2016).mkv"))
+	assertContent(t, elsewhere, "kept")
 }
 
 // A kept subtitle action whose promotion already installed the subtitle

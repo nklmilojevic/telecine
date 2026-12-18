@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -144,6 +145,9 @@ func settleOpsUnder(ctx context.Context, st *store.Store, fsys fsjournal.FS, clo
 		return err
 	}
 	j := fsjournal.New(st, fsys, fsjournal.WithRoots(roots...), fsjournal.WithClock(clock))
+	// kept collects the final refusals under path of every media settled,
+	// so one media's report does not leave the others unsettled.
+	var kept error
 	for _, m := range others {
 		lock, err := fsjournal.LockMedia(ctx, st, m)
 		if err != nil {
@@ -155,10 +159,26 @@ func settleOpsUnder(ctx context.Context, st *store.Store, fsys fsjournal.FS, clo
 			return fmt.Errorf("%w: unfinished file operations of %s under %q: %w", ErrInvalidRootFolder, m, path, errors.Join(err, problemsError(report.Problems)))
 		}
 		// A refusal the settle closed is final: no later settle reports it,
-		// and nothing of it is left to run.
-		if perr := problemsError(report.Problems); perr != nil {
-			return fmt.Errorf("%w: an earlier change of %s kept files under %q: %w", ErrInvalidRootFolder, m, path, perr)
+		// and nothing of it is left to run. The settle finished every group
+		// of m; a refusal elsewhere is logged, not charged to this path.
+		dir := newPathKey(path)
+		var here, elsewhere []fsjournal.Problem
+		for _, p := range report.Problems {
+			if newPathKey(p.Path).within(dir) {
+				here = append(here, p)
+			} else {
+				elsewhere = append(elsewhere, p)
+			}
 		}
+		if len(elsewhere) > 0 {
+			slog.WarnContext(ctx, "an earlier change kept files", slog.String("media", m.String()), slog.Any("problems", problemsError(elsewhere)))
+		}
+		if perr := problemsError(here); perr != nil {
+			kept = errors.Join(kept, fmt.Errorf("%w: an earlier change of %s kept files under %q: %w", ErrInvalidRootFolder, m, path, perr))
+		}
+	}
+	if kept != nil {
+		return kept
 	}
 	if left, err := openOpsUnder(ctx, st, path, self); err != nil {
 		return err
