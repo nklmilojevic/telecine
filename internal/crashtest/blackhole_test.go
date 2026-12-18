@@ -111,7 +111,9 @@ func TestABlackholeWatchingAnUnregisteredCatalogRootRemovesNothing(t *testing.T)
 			if err := seedBlackholeWatching(ctx, w, old); err != nil {
 				return err
 			}
-			_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = ?, path = ?`, old, filepath.Join(old, "Arrival (2016)"))
+			// Only the root moves: the movie's own folder stays under the
+			// registered root, so the catalog's root alone guards the watch.
+			_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = ?`, old)
 			return err
 		},
 		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
