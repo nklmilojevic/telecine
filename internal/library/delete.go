@@ -309,7 +309,7 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 		if reason = p.reason; reason != "" {
 			return filepath.SkipAll
 		}
-		if unix.Access(path, unix.R_OK) != nil {
+		if unix.Faccessat(unix.AT_FDCWD, path, unix.R_OK, unix.AT_EACCESS) != nil {
 			reason = fmt.Sprintf("cannot read %q to recycle it", path)
 			return filepath.SkipAll
 		}
@@ -347,7 +347,7 @@ func writableTowards(dir string) (string, string) {
 			if !info.IsDir() {
 				return d, fmt.Sprintf("%q in the recycle bin is not a folder", d)
 			}
-			if unix.Access(d, unix.W_OK|unix.X_OK) != nil {
+			if unix.Faccessat(unix.AT_FDCWD, d, unix.W_OK|unix.X_OK, unix.AT_EACCESS) != nil {
 				return d, fmt.Sprintf("cannot add to %q in the recycle bin without write and search access to it", d)
 			}
 			return d, ""
