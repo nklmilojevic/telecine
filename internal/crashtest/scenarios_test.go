@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -475,19 +476,42 @@ func linkedEpisodes(ctx context.Context, st *store.Store, query string, args ...
 	return out, rows.Err()
 }
 
+// parentBeforeRecoveryFile records whether the crashed process left a
+// folder delete's parent row catalogued, read before recovery could
+// change it.
+const parentBeforeRecoveryFile = "parent-before-recovery"
+
 // folderInPlaceWhileCatalogued is a BeforeRecovery check of the folder
-// deletes: while the crashed process left the parent catalogued, no file of
-// its folder has moved, so nothing catalogued was ever missing.
-func folderInPlaceWhileCatalogued(table string, root func(*World) string, folder string, files map[string]string) func(context.Context, *World, *store.Store, *Step) ([]Problem, error) {
+// deletes: the crashed process committed the parent row and its videos'
+// file rows together, and while it left the parent catalogued no file of
+// its folder has moved, so nothing catalogued was ever missing. It records
+// whether the parent was catalogued, for deletedFolder.
+func folderInPlaceWhileCatalogued(table string, root func(*World) string, folder string, files map[string]string, videos ...string) func(context.Context, *World, *store.Store, *Step) ([]Problem, error) {
 	return func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
 		var n int
 		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
 			return nil, err
 		}
-		if n == 0 {
-			return nil, nil
+		if err := os.WriteFile(filepath.Join(w.Dir, parentBeforeRecoveryFile), []byte(strconv.FormatBool(n > 0)), 0o600); err != nil {
+			return nil, err
 		}
-		var problems []Problem
+		var paths []string
+		for _, v := range videos {
+			paths = append(paths, filepath.Join(root(w), folder, v))
+		}
+		if n == 0 {
+			var problems []Problem
+			for _, p := range paths {
+				if slices.Contains(w.CatalogBeforeRecovery, p) {
+					problems = append(problems, Problem{filepath.Base(p), "its file row outlived the parent's in the delete's commit"})
+				}
+			}
+			return problems, nil
+		}
+		problems, err := stillCatalogued(ctx, st, table, paths)
+		if err != nil {
+			return nil, err
+		}
 		for rel, want := range files {
 			if b, err := os.ReadFile(filepath.Join(root(w), folder, rel)); err != nil || string(b) != want {
 				problems = append(problems, Problem{rel, fmt.Sprintf("moved before the delete's catalog commit: %v", err)})
@@ -513,6 +537,13 @@ func deletedFolder(table string, root func(*World) string, folder string, files 
 		var n int
 		if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
 			return nil, err
+		}
+		before, err := os.ReadFile(filepath.Join(w.Dir, parentBeforeRecoveryFile))
+		if err != nil {
+			return nil, err
+		}
+		if string(before) != strconv.FormatBool(n > 0) {
+			problems = append(problems, Problem{table, fmt.Sprintf("recovery changed whether the parent is catalogued: before %s, after %t", before, n > 0)})
 		}
 		if n > 0 {
 			if crashedAt == nil {
@@ -1570,7 +1601,7 @@ func scenarios() []Scenario {
 				return storeRecycleBin(ctx, w)
 			},
 			Configure: hardlinks(true), Setup: importArrival, Run: deleteArrival,
-			BeforeRecovery: folderInPlaceWhileCatalogued("movies", func(w *World) string { return w.Movies }, "Arrival (2016)", arrivalFolderFiles()),
+			BeforeRecovery: folderInPlaceWhileCatalogued("movies", func(w *World) string { return w.Movies }, "Arrival (2016)", arrivalFolderFiles(), slices.Collect(maps.Keys(arrival1080.videos))...),
 			Verify:         deletedFolder("movies", func(w *World) string { return w.Movies }, "Arrival (2016)", arrivalFolderFiles(), slices.Collect(maps.Keys(arrival1080.videos))...),
 			Keepers:        arrival1080.keepers(),
 		},
@@ -1962,7 +1993,7 @@ func scenarios() []Scenario {
 				return w.WriteFile(filepath.Join(w.TV, "Severance", severanceNotes), "notes")
 			},
 			Run:            deleteSeverance,
-			BeforeRecovery: folderInPlaceWhileCatalogued("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles()),
+			BeforeRecovery: folderInPlaceWhileCatalogued("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles(), severanceVideos()...),
 			Verify:         deletedFolder("series", func(w *World) string { return w.TV }, "Severance", severanceFolderFiles(), severanceVideos()...),
 			Keepers:        severance1080.keepers(),
 		},
