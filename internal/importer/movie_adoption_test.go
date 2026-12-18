@@ -226,3 +226,25 @@ func TestAMoveThatAdoptedAStagedLinkProvesADownloadLeftAsRecorded(t *testing.T) 
 		t.Fatalf("removal proof = %v; want the changed NFO to keep the download", err)
 	}
 }
+
+// A move that adopted a staged link proves its download through the files
+// later upgrades replaced the adopted one with, as a placement does: the
+// download has no video left to import again.
+func TestAMoveThatAdoptedAStagedLinkIsProvenAfterAnUpgrade(t *testing.T) {
+	env := setupTestEnv(t)
+	release, _, dest := stagedLink(t, env, "movie.nfo")
+	imp := newTestImporter(env)
+	res, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, importer.TransferModeMove))
+	if err != nil || !res.Transfer.AlreadyPresent || res.DestinationPath != dest {
+		t.Fatalf("import = %+v, %v; want the staged link adopted", res, err)
+	}
+	next := filepath.Join(env.downloadDir, "B", "Arrival.2016.2160p.WEB-DL.x265-NEW.mkv")
+	generateTestVideo(t, next, 3, env.now.Add(-time.Minute))
+	upgrade := importOnce(t, imp, env, "dl-new", filepath.Dir(next), importer.TransferModeCopy)
+	if _, err := os.Lstat(dest); upgrade.DestinationPath != dest && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("adopted file after the upgrade: %v; want it replaced", err)
+	}
+	if err := proveMovieDownload(t, env, imp, release); err != nil {
+		t.Fatalf("removal proof = %v; want the upgrade to stand for the adopted file", err)
+	}
+}
