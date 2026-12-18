@@ -57,7 +57,16 @@ func TestABulkQueueRemovalTriesARepeatedItemOnce(t *testing.T) {
 	h.mu.Unlock()
 	id := scheduler.QueueItemID(clientID, "ARRIVAL.A")
 
+	stub.mu.Lock()
+	before := stub.listings
+	stub.mu.Unlock()
 	rec := h.doRaw(t, http.MethodDelete, "/api/v3/queue/bulk?removeFromClient=true", BulkDeleteRequest{IDs: []int64{id, id, id}}, true)
+	stub.mu.Lock()
+	listed := stub.listings - before
+	stub.mu.Unlock()
+	if listed != 1 {
+		t.Fatalf("the bulk removal listed the client %d times, want one attempt", listed)
+	}
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("bulk delete: %d %s, want a conflict", rec.Code, rec.Body.String())
 	}
