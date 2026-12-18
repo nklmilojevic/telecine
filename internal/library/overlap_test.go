@@ -158,3 +158,21 @@ func TestSeriesPathEditRefusesADeleteOfItsNewFolderThatCommitsBeforeTheWrite(t *
 		t.Fatalf("series after the refused edit = %+v, %v; want its path unchanged", got, err)
 	}
 }
+
+// A remove_source changes only its download: the keeper it verifies is
+// read, never moved, so only the source's folder reports it.
+func TestOpenOpsUnderAFolderMatchARemoveSourceAtItsSourceNotItsKeeper(t *testing.T) {
+	e := newMoveEnv(t, nil)
+	source := filepath.Join(e.rootB, "Arrival (2016)", "Arrival (2016).mkv")
+	keeper := filepath.Join(e.src, "Arrival (2016).mkv")
+	if _, err := e.st.WriterDB().ExecContext(context.Background(),
+		`INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, dst, status, created_at) VALUES ('g', 1, 'movie', 7, 'remove_source', ?, ?, 'applied', ?)`,
+		source, keeper, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	assertOpenUnder(t, e.st, filepath.Dir(source))
+	got, err := library.OpenOpsUnder(context.Background(), e.st, e.src, fsjournal.Media{})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("open ops under the keeper's folder %q = %v, %v; want none", e.src, got, err)
+	}
+}

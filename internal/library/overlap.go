@@ -53,7 +53,13 @@ func openOpsIn(ctx context.Context, q *sqlc.Queries, path string, self fsjournal
 		if m == self || seen[m] {
 			continue
 		}
-		for _, p := range []string{r.Src, r.Dst, r.RecycleTo} {
+		paths := []string{r.Src, r.Dst, r.RecycleTo}
+		if r.Kind == string(fsjournal.KindRemoveSource) {
+			// A remove_source only reads its keeper; the op that places it
+			// is a row of its own.
+			paths[1] = ""
+		}
+		for _, p := range paths {
 			if p == "" {
 				continue
 			}
