@@ -89,7 +89,8 @@ func (in *inspection) mountsOnce() ([]mountEntry, error) {
 	return in.mounts, in.mountErr
 }
 
-// showing is the mount through which p is reached: from the root mount,
+// showing is the mount through which p is reached: from the root mount
+// (one whose parent is not listed, or is itself, as a namespace's root),
 // each step goes to the mount attached to the current one that p lies
 // in, the one nearest the current mount where several do. A mount
 // attached below another child of the same mount was there first and is
@@ -103,7 +104,7 @@ func showing(mounts []mountEntry, p string) (mountEntry, bool) {
 	}
 	cur := -1
 	for i, m := range mounts {
-		if !ids[m.parent] && within(p, m.point) && (cur < 0 || len(m.point) <= len(mounts[cur].point)) {
+		if (!ids[m.parent] || m.parent == m.id) && within(p, m.point) && (cur < 0 || len(m.point) <= len(mounts[cur].point)) {
 			cur = i
 		}
 	}
@@ -129,17 +130,18 @@ func showing(mounts []mountEntry, p string) (mountEntry, bool) {
 }
 
 // originOf is the folder of its filesystem that the mount showing p shows
-// there. None where no mount is known.
-func originOf(mounts []mountEntry, p string) (origin, bool) {
+// there. Mounts that show p through none cannot say where it comes from:
+// that is an error, not a path apart.
+func originOf(mounts []mountEntry, p string) (origin, error) {
 	m, ok := showing(mounts, p)
 	if !ok {
-		return origin{}, false
+		return origin{}, fmt.Errorf("no mount the system lists shows %q", p)
 	}
 	rel, err := filepath.Rel(m.point, p)
 	if err != nil {
-		return origin{}, false
+		return origin{}, err
 	}
-	return origin{dev: m.dev, path: filepath.Join(m.root, rel)}, true
+	return origin{dev: m.dev, path: filepath.Join(m.root, rel)}, nil
 }
 
 // mountsBelow are the mounts at or below p that a path reaches, each
@@ -171,9 +173,11 @@ func (in *inspection) removedOrigins(watchForms []string, target string) ([]orig
 		paths = append(append([]string(nil), watchForms...), target)
 	}
 	for _, p := range paths {
-		if o, ok := originOf(mounts, filepath.Clean(p)); ok {
-			out = append(out, o)
+		o, err := originOf(mounts, filepath.Clean(p))
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, o)
 	}
 	if target != "" {
 		out = append(out, mountsBelow(mounts, target)...)
@@ -195,10 +199,11 @@ func (in *inspection) sharesOrigin(forms []string, removed []origin) (bool, erro
 	}
 	for _, f := range forms {
 		f = filepath.Clean(f)
-		library := mountsBelow(mounts, f)
-		if o, ok := originOf(mounts, f); ok {
-			library = append(library, o)
+		o, err := originOf(mounts, f)
+		if err != nil {
+			return false, err
 		}
+		library := append(mountsBelow(mounts, f), o)
 		for _, o := range library {
 			for _, r := range removed {
 				if r.dev == o.dev && (within(r.path, o.path) || within(o.path, r.path)) {

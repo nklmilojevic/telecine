@@ -498,3 +498,40 @@ func TestAMountBelowALibraryRootIsTheLibrary(t *testing.T) {
 		t.Fatalf("a mount hidden below the library root: %v", err)
 	}
 }
+
+// A mount namespace's root may name itself as its parent, as the kernel
+// sets it up: it is still the root every path is reached from.
+func TestAMountRootThatIsItsOwnParentIsTheRoot(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	library := filepath.Join(dir, "library")
+	cfg := blackholeAt(t, watch)
+	mountTable(t,
+		"1 1 0:30 / / rw - overlay overlay rw",
+		"20 1 8:1 /data/media/movies "+library+" rw - ext4 /dev/sda1 rw",
+		"21 1 8:1 /data/media/movies/incoming "+watch+" rw - ext4 /dev/sda1 rw")
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("a watch folder mounted from inside the library, below a self-parented root: %v, want it refused", err)
+	}
+}
+
+// Mounts that name no root a path is reached from cannot say where the
+// watch folder comes from: the removal is refused as uninspected.
+func TestMountsWithoutARootBlockTheRemoval(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	cfg := blackholeAt(t, watch)
+	mountTable(t,
+		"1 2 0:30 / / rw - overlay overlay rw",
+		"2 1 8:1 /data "+dir+" rw - ext4 /dev/sda1 rw")
+	err = CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{filepath.Join(dir, "library")})
+	if !errors.Is(err, ErrWatchFolderInLibrary) || !strings.Contains(err.Error(), "could not be inspected") {
+		t.Fatalf("mounts without a root: %v, want the removal refused as uninspected", err)
+	}
+}
