@@ -425,6 +425,7 @@ type report struct {
 // differences matched, which are changes. A test of cur left unmatched is
 // added.
 func compare(old, cur []fn) report {
+	old, cur = coalesce(old), coalesce(cur)
 	used := make([]bool, len(cur))
 	curByKey := make(map[string][]int)
 	curByTest := make(map[string][]int)
@@ -520,6 +521,25 @@ func compare(old, cur []fn) report {
 		slices.Sort(l)
 	}
 	return r
+}
+
+// coalesce joins the declarations of one function that platform files
+// split, the same key, kind and body on disjoint platforms, into one that
+// runs on all of theirs. Declarations whose platforms overlap stay apart.
+func coalesce(fns []fn) []fn {
+	out := make([]fn, 0, len(fns))
+	same := make(map[string][]int)
+	for _, f := range fns {
+		id := f.key() + " " + f.kind + " " + f.hash
+		i := slices.IndexFunc(same[id], func(i int) bool { return out[i].runs&f.runs == 0 })
+		if i < 0 {
+			same[id] = append(same[id], len(out))
+			out = append(out, f)
+			continue
+		}
+		out[same[id][i]].runs |= f.runs
+	}
+	return out
 }
 
 // matchAll pairs as many of olds as it can, each with one unused test of
