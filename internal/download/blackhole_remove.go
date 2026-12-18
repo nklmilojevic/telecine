@@ -31,6 +31,8 @@ var (
 	// mountBoundary reports whether the folder name of the folder dirfd is
 	// a mount point, or on another mount than that folder.
 	mountBoundary = systemMountBoundary
+	// openHeld opens an entry to hold it (openEntry).
+	openHeld = openEntry
 )
 
 // GuardedRemover is a client that deletes its items' files itself, and
@@ -114,6 +116,10 @@ func (c *blackholeClient) removeItemOutsideRoots(downloadID string, roots []stri
 		return c.scrubber.wrap(ErrWatchFolderInLibrary, "%s", err.Error())
 	case errors.Is(err, ErrItemNotReady):
 		return c.scrubber.wrap(ErrItemNotReady, "%s", err.Error())
+	case errors.Is(err, errNoDescriptors):
+		// Nothing was deleted: the pins are all taken before the first
+		// delete.
+		return NothingRemoved(c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err))
 	}
 	// What is left: a removal stopped part-way, or one that deleted the
 	// whole item and could not remove its private folder.
@@ -168,32 +174,37 @@ func (e errChanged) Unwrap() error {
 // cannot move (it may not write it) refuses the removal, deleting nothing.
 //
 // Identity is a device and inode number, which a filesystem may give a new
-// entry once the old one's is freed: ext4 does so at once. An open entry's
-// inode is never freed, so while an entry is pinned no other entry can
-// have its identity, and comparing identities is conclusive, on every
-// platform alike.
+// entry once the old one's is freed: ext4 does so at once. On a local
+// filesystem an open entry's inode is never freed, so while an entry is
+// pinned no other entry can have its identity, and comparing identities is
+// conclusive; the code is the same on Linux and macOS. On a network
+// filesystem the number is the server's, which a client's open handle does
+// not reserve against another host: there a file is also told by its size
+// and modification time, and a folder by being empty of anything not
+// pinned in it, as everywhere.
 //
-// The second pass deletes. A name can be replaced between a check of it
-// and an unlink of it, so no entry is unlinked where it lies: each is
-// moved, by a rename relative to its open folder, into a private folder
-// made for the removal beside the item (on the item's own filesystem,
-// since no mount is crossed), checked there against its pin, and only then
-// released and unlinked. One that is not the pinned entry is moved back,
-// never over whatever took its name meanwhile; if its name is taken, it
-// stays in the private folder, whose path the error names. A folder is
-// emptied, only of entries pinned in it, before it is moved: one that
-// gained an entry since it was pinned is not touched, and the removal
-// stops there.
+// The second pass deletes, from the item down. A name can be replaced
+// between a check of it and an unlink of it, so no entry is unlinked where
+// it lies: each is moved, by a rename relative to its open folder, into a
+// private folder made for the removal beside the item (on the item's own
+// filesystem, since no mount is crossed), checked there against its pin,
+// and only then released and unlinked. One that is not the pinned entry is
+// moved back, never over whatever took its name meanwhile; if its name is
+// taken, it stays in the private folder, whose path the error names. A
+// folder is moved first and emptied there, only of the entries pinned in
+// it, so one moved away meanwhile (into the library, say) is never emptied
+// where it went. A folder that gained an entry since it was pinned goes
+// back where it was with whatever it still holds, and the removal stops.
 //
 // The private folder is the service's own: made 0700, and refused unless
 // the folder opened at its name is an empty folder the service owns that
 // no one else may enter. Mode bits do not keep out a process running as
 // the service's own user, or root.
 //
-// A crash leaves at most one entry, moved but not yet deleted, in the
-// private folder (named .telecine-removing-*, which the listing skips and
-// telecine doctor reports), under its own name, and the rest of the item
-// where it was.
+// A crash leaves what was not yet deleted of the item in the private
+// folder (named .telecine-removing-*, which the listing skips and telecine
+// doctor reports), under the entries' own names: the item's own folder and
+// what it still holds, and at most one entry being checked beside it.
 func removePinned(it removedItem) error {
 	fd, err := unix.Open(it.watch, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -321,14 +332,25 @@ func (r *treeRemover) pin(dir *os.File, name string, fp fingerprint) (*heldEntry
 			return nil, r.refuse(fmt.Sprintf("folder %q in the blackhole item cannot be changed (%v)", path, err))
 		}
 	}
-	f, err := openEntry(dir, name, &st)
+	if err := r.checkSticky(dir, path, &st); err != nil {
+		return nil, err
+	}
+	f, err := openHeld(dir, name, &st)
+	if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
+		// Out of descriptors: a failure of the service, not a change of
+		// the item.
+		return nil, fmt.Errorf("%w: holding %q open: %w", errNoDescriptors, path, err)
+	}
 	if err != nil {
 		return nil, r.refuse(fmt.Sprintf("%q in the blackhole item could not be opened (%v)", path, err))
 	}
 	p := &heldEntry{f: f, fp: fp}
 	r.pinned = append(r.pinned, p)
-	if err := samePinned(f, fp.id); err != nil {
-		return nil, r.refuse(fmt.Sprintf("%q in the blackhole item changed as it was opened (%v)", path, err))
+	// The entry opened is the one checked, in full: one made at the name
+	// in between with a freed identity differs in time or size.
+	var held unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &held); err != nil || fingerprintOfStat(&held) != fp {
+		return nil, r.refuse(fmt.Sprintf("%q in the blackhole item changed as it was opened", path))
 	}
 	if !fp.dir {
 		return p, nil
@@ -356,6 +378,25 @@ func (r *treeRemover) pin(dir *os.File, name string, fp fingerprint) (*heldEntry
 	return p, nil
 }
 
+// errNoDescriptors is a removal that ran out of file descriptors holding
+// the item open, before deleting anything.
+var errNoDescriptors = errors.New("out of file descriptors")
+
+// checkSticky refuses an entry, st, of the folder dir that the service
+// could not move out of it: in a sticky folder (as /tmp is), only the
+// entry's owner, the folder's owner or root may.
+func (r *treeRemover) checkSticky(dir *os.File, path string, st *unix.Stat_t) error {
+	var d unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &d); err != nil {
+		return r.refuse(fmt.Sprintf("folder %q could not be looked at (%v)", dir.Name(), err))
+	}
+	euid := unix.Geteuid()
+	if d.Mode&unix.S_ISVTX == 0 || euid == 0 || int(st.Uid) == euid || int(d.Uid) == euid {
+		return nil
+	}
+	return r.refuse(fmt.Sprintf("%q is another user's, in a sticky folder the service may not move it out of", path))
+}
+
 // openEntry opens the entry name of dir, whose stat result st is, as a pin:
 // a folder for reading, anything else without following a link and
 // without blocking (openEntryPlatform).
@@ -374,8 +415,13 @@ func openEntry(dir *os.File, name string, st *unix.Stat_t) (*os.File, error) {
 	return os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name)), nil
 }
 
-// remove deletes the entry name of dir, pinned as p, and for a folder its
-// pinned entries first. root is the item itself.
+// remove deletes the entry name of dir, pinned as p. The entry is moved
+// into the private folder first and checked there against its pin; only
+// then, for a folder, are its pinned entries deleted, from inside the
+// private folder, where no one but the service changes it. A folder is
+// never emptied where it lies: one moved away meanwhile, into the library
+// say, is not the entry at its name, and nothing in it is touched. root is
+// the item itself.
 func (r *treeRemover) remove(dir *os.File, name string, p *heldEntry, root bool) error {
 	path := filepath.Join(dir.Name(), name)
 	if p.fp.dir {
@@ -383,57 +429,24 @@ func (r *treeRemover) remove(dir *os.File, name string, p *heldEntry, root bool)
 		if err := r.checkMount(dir, name); err != nil {
 			return err
 		}
-		names, err := readNames(p.f)
-		if err != nil {
-			return r.refuse(fmt.Sprintf("folder %q could not be read (%v)", path, err))
-		}
-		// An entry not pinned here appeared since the first pass (a
-		// downloader writing a partial file, say): nothing in this folder
-		// is deleted.
-		for _, n := range names {
-			if _, ok := p.children[n]; !ok {
-				return r.refuse(fmt.Sprintf("%q appeared in the blackhole item after it was checked and is kept", filepath.Join(path, n)))
-			}
-		}
-		for _, n := range names {
-			if err := r.remove(p.f, n, p.children[n], false); err != nil {
-				return err
-			}
-		}
 	}
 	beforeStaging(name)
-	// Staged under its own name, so an entry a crash leaves in the
-	// private folder says what it was; under a numbered one when an entry
-	// kept there already has the name.
-	staged := name
-	err := renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
-	if errors.Is(err, unix.EEXIST) {
-		staged = fmt.Sprintf("%s.%d", name, r.staged)
-		r.staged++
-		err = renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
-	}
-	if errors.Is(err, errors.ErrUnsupported) {
-		// The private folder is the service's own, and the name is free.
-		err = unix.Renameat(int(dir.Fd()), name, int(r.grave.Fd()), staged)
-	}
-	if err != nil {
-		var left unix.Stat_t
-		if errors.Is(err, unix.ENOENT) && errors.Is(unix.Fstatat(int(dir.Fd()), name, &left, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
-			if root && !r.deleted {
-				return errItemGone
-			}
-			// Deleted by someone else: nothing is left to delete.
-			return nil
-		}
-		// The entry is still there: the move failed for another reason,
-		// the private folder being removed meanwhile among them.
-		return r.refuse(fmt.Sprintf("%q could not be moved aside to be deleted (%v)", path, err))
+	staged, err := r.stage(dir, name, root)
+	if err != nil || staged == "" {
+		return err
 	}
 	afterStaging(name)
 	var st unix.Stat_t
 	if err := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || !p.matches(&st) {
 		// Not the pinned entry: something took its name since.
 		return r.putBack(dir, name, staged, "was replaced after it was checked")
+	}
+	if p.fp.dir {
+		if err := r.removeContents(p, path); err != nil {
+			// What is left of the folder goes back where it was.
+			r.restore(dir, name, staged)
+			return err
+		}
 	}
 	// Released before the unlink: a file still open when it is unlinked
 	// on NFS is renamed to a .nfs name in its folder rather than deleted.
@@ -449,6 +462,66 @@ func (r *treeRemover) remove(dir *os.File, name string, p *heldEntry, root bool)
 	}
 	r.deleted = true
 	return nil
+}
+
+// removeContents deletes what was pinned in the folder p, already moved
+// into the private folder and checked, path being where it was. An entry
+// not pinned there, one added since the first pass (a downloader writing a
+// partial file, say), keeps the folder and everything still in it.
+func (r *treeRemover) removeContents(p *heldEntry, path string) error {
+	names, err := readNames(p.f)
+	if err != nil {
+		return r.refuse(fmt.Sprintf("folder %q could not be read (%v)", path, err))
+	}
+	for _, n := range names {
+		if _, ok := p.children[n]; !ok {
+			return r.refuse(fmt.Sprintf("%q appeared in the blackhole item after it was checked and is kept", filepath.Join(path, n)))
+		}
+	}
+	for _, n := range names {
+		if err := r.remove(p.f, n, p.children[n], false); err != nil {
+			return err
+		}
+	}
+	left, err := readNames(p.f)
+	if err != nil {
+		return r.refuse(fmt.Sprintf("folder %q could not be read (%v)", path, err))
+	}
+	if len(left) > 0 {
+		return r.refuse(fmt.Sprintf("%q appeared in the blackhole item after it was checked and is kept", filepath.Join(path, left[0])))
+	}
+	return nil
+}
+
+// stage moves the entry name of dir into the private folder and returns
+// its name there: its own, or a numbered one when an entry kept there has
+// it. "" with no error is an entry someone else deleted, nothing left to
+// delete; for the item itself before anything was deleted, errItemGone.
+func (r *treeRemover) stage(dir *os.File, name string, root bool) (string, error) {
+	staged := name
+	err := renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+	if errors.Is(err, unix.EEXIST) {
+		staged = fmt.Sprintf("%s.%d", name, r.staged)
+		r.staged++
+		err = renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		// The private folder is the service's own, and the name is free.
+		err = unix.Renameat(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+	}
+	if err == nil {
+		return staged, nil
+	}
+	var left unix.Stat_t
+	if errors.Is(err, unix.ENOENT) && errors.Is(unix.Fstatat(int(dir.Fd()), name, &left, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
+		if root && !r.deleted {
+			return "", errItemGone
+		}
+		return "", nil
+	}
+	// The entry is still there: the move failed for another reason, the
+	// private folder being removed meanwhile among them.
+	return "", r.refuse(fmt.Sprintf("%q could not be moved aside to be deleted (%v)", filepath.Join(dir.Name(), name), err))
 }
 
 // matches reports whether st, the stat result of an entry, is the pinned
@@ -471,12 +544,40 @@ func (p *heldEntry) matches(st *unix.Stat_t) bool {
 // now there; one whose name is taken stays in the private folder.
 func (r *treeRemover) putBack(dir *os.File, name, staged, why string) error {
 	path := filepath.Join(dir.Name(), name)
-	if err := renameNoReplace(int(r.grave.Fd()), staged, int(dir.Fd()), name); err != nil {
-		kept := filepath.Join(r.grave.Name(), staged)
-		r.kept = append(r.kept, kept)
+	if kept, err := r.moveBack(dir, name, staged); err != nil {
 		return r.refuse(fmt.Sprintf("%q %s; it is kept at %q (%v)", path, why, kept, err))
 	}
 	return r.refuse(fmt.Sprintf("%q %s; it is left in place", path, why))
+}
+
+// restore moves the entry staged back to name in dir, as putBack does,
+// for a removal already stopped for another reason.
+func (r *treeRemover) restore(dir *os.File, name, staged string) {
+	_, _ = r.moveBack(dir, name, staged)
+}
+
+// moveBack moves the entry staged back to name in dir, never over an entry
+// now there. One it cannot move back is kept in the private folder, at the
+// path it returns.
+func (r *treeRemover) moveBack(dir *os.File, name, staged string) (string, error) {
+	err := renameNoReplace(int(r.grave.Fd()), staged, int(dir.Fd()), name)
+	if errors.Is(err, errors.ErrUnsupported) {
+		// A filesystem without a no-replace rename: anything but a folder
+		// goes back by a link, which never replaces an entry, and the
+		// staged name is unlinked once it is there.
+		var st unix.Stat_t
+		if serr := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); serr == nil && st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			if err = unix.Linkat(int(r.grave.Fd()), staged, int(dir.Fd()), name, 0); err == nil {
+				_ = unix.Unlinkat(int(r.grave.Fd()), staged, 0)
+			}
+		}
+	}
+	if err != nil {
+		kept := filepath.Join(r.grave.Name(), staged)
+		r.kept = append(r.kept, kept)
+		return kept, err
+	}
+	return "", nil
 }
 
 // openGrave makes the private folder entries are moved into, in the folder

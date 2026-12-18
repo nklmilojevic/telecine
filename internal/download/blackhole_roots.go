@@ -185,10 +185,12 @@ type removedItem struct {
 }
 
 // fingerprint is an entry as inspected: its identity on disk, whether it
-// is a folder, its modification time and, for anything else, its size, so
-// a file written to again since, or an entry replaced by one given the same
-// identity once the original's was freed, is not taken for the one
-// inspected.
+// is a folder, its modification time and, for anything else, its size.
+// Time and size catch a file written to again since, and an entry made
+// with a freed identity in a later clock tick than the original was
+// written in; they do not catch one made in the same tick, the kernel's
+// clock being coarse. Only the removal's pin, held from its first pass,
+// makes an identity conclusive (removePinned).
 type fingerprint struct {
 	id    string
 	dir   bool

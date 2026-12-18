@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -199,6 +200,7 @@ func resetRemovalSeams(t *testing.T) {
 		beforeStaging = func(string) {}
 		afterStaging = func(string) {}
 		afterGraveMade = func(string) {}
+		openHeld = openEntry
 		mountBoundary = systemMountBoundary
 		readMountInfo = systemMountInfo
 	})
@@ -206,6 +208,22 @@ func resetRemovalSeams(t *testing.T) {
 
 func (w pinnedWorld) item(parts ...string) string {
 	return filepath.Join(append([]string{w.downloads, pinnedItem}, parts...)...)
+}
+
+// live is the path of an entry of the item wherever the removal has it
+// now: where it was, or, once the item was moved into the private folder
+// to be deleted, there.
+func (w pinnedWorld) live(t *testing.T, parts ...string) string {
+	t.Helper()
+	if _, err := os.Lstat(w.item()); err == nil {
+		return w.item(parts...)
+	}
+	for _, g := range w.graves(t) {
+		if _, err := os.Lstat(filepath.Join(g, pinnedItem)); err == nil {
+			return filepath.Join(append([]string{g, pinnedItem}, parts...)...)
+		}
+	}
+	return w.item(parts...)
 }
 
 func (w pinnedWorld) remove() error {
@@ -300,9 +318,11 @@ func TestAnEntryReplacedJustBeforeItsDeleteIsPutBack(t *testing.T) {
 	t.Run("file in the item", func(t *testing.T) {
 		w := newPinnedWorld(t)
 		resetRemovalSeams(t)
+		// A process of the service's own user reaching into the private
+		// folder: no other can.
 		beforeStaging = func(name string) {
 			if name == "movie.mkv" {
-				replace(t, w.item("movie.mkv"), "replacement")
+				replace(t, w.live(t, "movie.mkv"), "replacement")
 			}
 		}
 		if err := w.remove(); !errors.Is(err, ErrItemNotReady) {
@@ -334,14 +354,15 @@ func TestAnEntryReplacedJustBeforeItsDeleteIsPutBack(t *testing.T) {
 			if name != "extras" {
 				return
 			}
-			if err := os.Remove(w.item("extras")); err != nil {
+			extras := w.live(t, "extras")
+			if err := os.Remove(extras); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Mkdir(w.item("extras"), 0o755); err != nil {
+			if err := os.Mkdir(extras, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			var err error
-			if replaced, err = os.Stat(w.item("extras")); err != nil {
+			if replaced, err = os.Stat(extras); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -480,13 +501,16 @@ func TestARemovalSaysWhetherItRemovedAnything(t *testing.T) {
 	// cannot be removed, and the removal stops part-way.
 	staged := 0
 	beforeStaging = func(string) {
-		if staged++; staged == 2 {
-			writeTestFile(t, w.item("z.new"), "new")
+		if staged++; staged == 3 {
+			writeTestFile(t, w.live(t, "z.new"), "new")
 		}
 	}
 	if err := w.remove(); err == nil || errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
 		t.Fatalf("removal stopped part-way: %v, want a failure that removed part of the item", err)
 	}
+	// The entry added stays where it was, its folder with it.
+	wantContent(t, w.item("z.new"), "new")
+	w.noGrave(t)
 }
 
 // graves lists the private folders a removal left in the watch folder.
@@ -535,14 +559,14 @@ func TestAReplacementWhoseNameIsTakenAgainIsKeptInThePrivateFolder(t *testing.T)
 		if name != "movie.mkv" {
 			return
 		}
-		if err := os.Remove(w.item("movie.mkv")); err != nil {
+		if err := os.Remove(w.live(t, "movie.mkv")); err != nil {
 			t.Fatal(err)
 		}
-		writeTestFile(t, w.item("movie.mkv"), "replacement")
+		writeTestFile(t, w.live(t, "movie.mkv"), "replacement")
 	}
 	afterStaging = func(name string) {
 		if name == "movie.mkv" {
-			writeTestFile(t, w.item("movie.mkv"), "newer")
+			writeTestFile(t, w.live(t, "movie.mkv"), "newer")
 		}
 	}
 	err := w.remove()
@@ -660,4 +684,81 @@ func TestAFolderTheServiceCannotChangeRefusesTheRemovalFirst(t *testing.T) {
 	}
 	wantContent(t, w.item("movie.mkv"), "x")
 	w.noGrave(t)
+}
+
+// A file the service may not read is removable on Linux: pinning it with
+// O_PATH needs no permission on it, and deleting it only the folder's.
+// macOS opens nothing it may not read, so there the item is refused.
+func TestAFileTheServiceCannotReadIsRemoved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS cannot hold open a file it may not read")
+	}
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	if err := os.Chmod(w.item("movie.mkv"), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.remove(); err != nil {
+		t.Fatalf("removal: %v", err)
+	}
+	if _, err := os.Lstat(w.item()); !os.IsNotExist(err) {
+		t.Errorf("item: %v, want it removed", err)
+	}
+	w.noGrave(t)
+}
+
+// A folder of the item moved away between the passes, into the library
+// say, with a new entry made at its name, is not emptied where it went:
+// the removal moves the entry at the name aside first, finds it is not the
+// folder it pinned, and touches nothing in the folder moved away.
+func TestAFolderMovedAwayMidRemovalIsNotEmptied(t *testing.T) {
+	for name, folder := range map[string][]string{"the item": nil, "a folder in it": {"extras"}} {
+		t.Run(name, func(t *testing.T) {
+			w := newPinnedWorld(t)
+			resetRemovalSeams(t)
+			if err := os.Mkdir(w.item("extras"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, w.item("extras", "featurette.mkv"), "extra")
+			moved := filepath.Join(w.library, "Moved")
+			from := w.item(folder...)
+			betweenRemovalPasses = func() {
+				if err := os.Rename(from, moved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(from, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The item itself is checked before anything is deleted; a
+			// folder in it, once entries beside it may have gone.
+			err := w.remove()
+			if err == nil || (folder == nil && !errors.Is(err, ErrNothingRemoved)) {
+				t.Fatalf("removal: %v, want it stopped", err)
+			}
+			want := filepath.Join(moved, "featurette.mkv")
+			if folder == nil {
+				want = filepath.Join(moved, "extras", "featurette.mkv")
+				wantContent(t, filepath.Join(moved, "movie.mkv"), "x")
+			}
+			wantContent(t, want, "extra")
+			w.noGrave(t)
+		})
+	}
+}
+
+// A removal that runs out of file descriptors holding the item open is a
+// failure of the service that removed nothing, not an item that changed.
+func TestARemovalOutOfDescriptorsIsAFailureThatRemovedNothing(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	openHeld = func(*os.File, string, *unix.Stat_t) (*os.File, error) { return nil, unix.EMFILE }
+	err := w.remove()
+	if !errors.Is(err, ErrRequestFailed) || !errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
+		t.Fatalf("removal: %v, want a failure that removed nothing", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
 }

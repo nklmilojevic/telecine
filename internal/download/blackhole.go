@@ -391,16 +391,7 @@ func (c *blackholeClient) scanWatchDir(dir, category string) ([]DownloadItem, er
 }
 
 func isBlackholeIgnoredEntry(name string) bool {
-	if strings.HasPrefix(name, ".") {
-		return true
-	}
-	lower := strings.ToLower(name)
-	for _, suffix := range blackholePartialSuffixes {
-		if strings.HasSuffix(lower, suffix) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(name, ".") || hasPartialSuffix(name)
 }
 
 // hasPartialSuffix reports whether name is one a downloader gives a file
@@ -421,12 +412,9 @@ func dirHasPartialMarker(dir string) bool {
 		if err != nil {
 			return err
 		}
-		lower := strings.ToLower(d.Name())
-		for _, suffix := range blackholePartialSuffixes {
-			if strings.HasSuffix(lower, suffix) {
-				found = true
-				return fs.SkipAll
-			}
+		if hasPartialSuffix(d.Name()) {
+			found = true
+			return fs.SkipAll
 		}
 		return nil
 	})

@@ -25,7 +25,9 @@ func systemMountBoundary(dirfd int, name string, parentDev uint64) (bool, error)
 }
 
 // pinFlags are the open flags that pin an entry other than a folder: a link
-// itself (O_SYMLINK), or a file or FIFO for reading without blocking. A
+// itself (O_SYMLINK), or a file or FIFO for reading without blocking. macOS
+// opens nothing without read permission (O_EVTONLY needs it too), so a file
+// the service may not read cannot be pinned, and its item is not removed. A
 // device or socket is not opened: opening a device can act on it.
 func pinFlags(mode uint16) (int, error) {
 	switch mode & unix.S_IFMT {
