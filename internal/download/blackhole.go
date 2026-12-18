@@ -515,6 +515,10 @@ func removalTarget(resolvedWatch, id string) (string, error) {
 	return "", nil
 }
 
+// PostImportCategory is "": telling the client an import finished does
+// nothing.
+func (c *blackholeClient) PostImportCategory() string { return "" }
+
 func (c *blackholeClient) MarkItemAsImported(_ context.Context, _ string) error {
 	return nil
 }

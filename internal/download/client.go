@@ -320,9 +320,25 @@ func extractBlackholeSettings(raw domain.DownloadClientSettings) (domain.Blackho
 	}
 }
 
+// ImportMarker is a client that says what telling it an import finished
+// (MarkItemAsImported) does: it moves the item to PostImportCategory, out
+// of the categories Telecine lists. "" is a client for which telling it
+// does nothing.
+type ImportMarker interface {
+	PostImportCategory() string
+}
+
 // RemovalRefused reports a removal the client refused for an item it
 // keeps: a blackhole watching the library, or an item not ready to remove.
 // The item stays; the user resolves it there or asks again later.
 func RemovalRefused(err error) bool {
 	return errors.Is(err, ErrWatchFolderInLibrary) || errors.Is(err, ErrItemNotReady)
 }
+
+var (
+	_ ImportMarker = (*qBittorrentClient)(nil)
+	_ ImportMarker = (*transmissionClient)(nil)
+	_ ImportMarker = (*blackholeClient)(nil)
+	_ ImportMarker = (*nzbgetClient)(nil)
+	_ ImportMarker = (*sabnzbdClient)(nil)
+)

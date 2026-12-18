@@ -384,6 +384,12 @@ func (c *transmissionClient) RemoveItem(ctx context.Context, downloadID string, 
 	return c.callRPC(ctx, "torrent-remove", args, nil)
 }
 
+// PostImportCategory is the category a finished import moves an item to,
+// "" when none is configured.
+func (c *transmissionClient) PostImportCategory() string {
+	return strings.TrimSpace(c.settings.PostImportCategory)
+}
+
 func (c *transmissionClient) MarkItemAsImported(ctx context.Context, downloadID string) error {
 	postCat := strings.TrimSpace(c.settings.PostImportCategory)
 	if postCat == "" {

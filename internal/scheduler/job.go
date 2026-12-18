@@ -397,8 +397,19 @@ func hasMessage(job sqlc.DownloadJob, title string) bool {
 // imported item under its ID, since telling it (a qBittorrent post-import
 // category) can take the item out of the listing that proves it, or out
 // of the listing of a replacement re-added under the same ID.
+//
+// A client that says telling it does nothing (download.ImportMarker with
+// no post-import category) is neither rechecked nor told. One that moves a
+// marked item to its post-import category is told again, on a later poll
+// that still lists the imported item outside that category: telling it
+// failed, or its recheck could not list the client.
 func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdapter, job sqlc.DownloadJob, item download.DownloadItem, fresh bool, now time.Time) error {
-	mark, removed, rechecked := fresh, false, false
+	postImport, marker := "", false
+	if m, ok := p.client.(download.ImportMarker); ok {
+		postImport, marker = strings.TrimSpace(m.PostImportCategory()), true
+	}
+	noop := marker && postImport == ""
+	mark, removed, rechecked := fresh && !noop, false, false
 	defer func() {
 		if !mark || removed {
 			return
@@ -425,6 +436,12 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	cleanup := flagged || open > 0
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
 	if !cleanup && !remove {
+		if !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported &&
+			!strings.EqualFold(strings.TrimSpace(item.Category), postImport) {
+			// Still listed as this job's item by this poll, so not marked:
+			// told again, with nothing to recheck.
+			mark, rechecked = true, true
+		}
 		return s.noRemoval(ctx, p.cfg, job, now)
 	}
 	if !a.loaded(job) {
@@ -448,7 +465,7 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 		}
 		if !fresh {
 			p.res.Imported++
-			mark = true
+			mark = !noop
 		}
 		if flagged {
 			if job, err = s.setJobMessage(ctx, job, importCleanupUnfinished, nil, now); err != nil {

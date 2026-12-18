@@ -309,6 +309,9 @@ func (c *goldenClient) snapshotRemovals() []goldenRemoval {
 
 // goldenWorld is one scenario's service, client and recorders.
 type goldenWorld struct {
+	// wrap, when set, is the client the service is given in place of the
+	// recording one, which it wraps.
+	wrap func(*goldenClient) download.Client
 	t        *testing.T
 	ctx      context.Context
 	m        goldenMedia
@@ -361,7 +364,12 @@ func (w *goldenWorld) start() {
 	w.t.Helper()
 	roots := []string{filepath.Join(w.base, "movies"), filepath.Join(w.base, "tv")}
 	svc, err := scheduler.NewService(scheduler.ServiceConfig{
-		Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.client, nil },
+		Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) {
+			if w.wrap != nil {
+				return w.wrap(w.client), nil
+			}
+			return w.client, nil
+		},
 		NotifierFactory: func(cfg domain.NotificationConfig) (notify.Notifier, error) {
 			w.notes.mu.Lock()
 			w.notes.cfg = cfg
