@@ -121,6 +121,28 @@ func TestRenameFilesLetsACaseOnlyRenameKeepALinkedSubtitle(t *testing.T) {
 	}
 }
 
+// On a filesystem that ignores case, a rename that only changes the case
+// of the video's name leaves a same-stem link to the video resolving: it
+// is made, and the video's subtitles go with it.
+func TestRenameFilesLetsACaseOnlyRenameKeepASameStemLinkToTheVideo(t *testing.T) {
+	f := newMovieRenameFixture(t, "arrival (2016).mkv")
+	if _, err := os.Lstat(filepath.Join(f.dir, "ARRIVAL (2016).mkv")); err != nil {
+		t.Skip("needs a filesystem that ignores case")
+	}
+	if err := os.Symlink("arrival (2016).mkv", filepath.Join(f.dir, "arrival (2016).mp4")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(f.dir, "arrival (2016).en.srt"), "english")
+
+	if n, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err != nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v; want the case-only rename made", n, err)
+	}
+	requireDir(t, f.dir, "Arrival (2016).en.srt", "Arrival (2016).mkv", "arrival (2016).mp4")
+	if got := readFile(t, filepath.Join(f.dir, "arrival (2016).mp4")); got != "movie-bytes" {
+		t.Fatalf("the link reads %q, want the video's bytes", got)
+	}
+}
+
 // On a filesystem that ignores case, a catalogued path spelled differently
 // from the file on disk is the same video, not a second one sharing its
 // subtitles: they move with it.
