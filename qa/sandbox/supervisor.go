@@ -408,13 +408,15 @@ func listenAvoiding(exclude []int) (net.Listener, error) {
 // offlineEnv sends every HTTP request of the child that is not to this
 // machine to proxy, which refuses it, so a worker that starts before the
 // sandbox finishes configuring telecine cannot reach the internet. The
-// sandbox's own servers are on loopback.
+// sandbox's own servers are on loopback. REQUEST_METHOD is dropped too:
+// with it set, Go takes the child for a CGI request and refuses every
+// plain HTTP request rather than use HTTP_PROXY.
 func offlineEnv(env []string, proxy string) []string {
 	out := make([]string, 0, len(env)+6)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(name) {
-		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY":
+		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "REQUEST_METHOD":
 			continue
 		}
 		out = append(out, kv)
