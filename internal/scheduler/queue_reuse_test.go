@@ -89,3 +89,28 @@ func TestAUserRemovalOfAnUnknownGenerationLeavesAnotherJobsItem(t *testing.T) {
 		t.Fatalf("the item's own job = %v, want it untouched", rows)
 	}
 }
+
+// A client that starts naming a generation before the poll has seen it
+// lists an item that neither the old imported job nor the newer failed
+// one under the ID is: the failed one cannot bind it and the older one
+// came before it. Removing the old job's row leaves that item alone.
+func TestRemovingAnOlderRowLeavesAnItemNoJobOwnsYet(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	id := goldenHash(title)
+	w.exec(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, movie_id, state, added_at, created_at, updated_at)
+		VALUES (?, ?, '', 'external', 'movie', ?, 'imported', 't', 't', 't')`, w.clientID, id, w.movie.ID)
+	w.exec(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, movie_id, state, added_at, created_at, updated_at)
+		VALUES (?, ?, '', 'external', 'movie', ?, 'failed', 't', 't', 't')`, w.clientID, id, w.movie.ID)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+
+	if err := w.svc.RemoveTrackedDownload(w.ctx, scheduler.QueueItemID(w.clientID, id), true, false, true); err != nil {
+		t.Fatalf("remove = %v", err)
+	}
+	if removed := w.client.snapshotRemovals(); len(removed) != 0 {
+		t.Fatalf("removed an item no job owns yet for the older row: %v", removed)
+	}
+	if rows := w.rows(`SELECT state FROM download_jobs WHERE generation <> ''`); len(rows) != 0 {
+		t.Fatalf("jobs bound to the listed generation = %v, want none", rows)
+	}
+}

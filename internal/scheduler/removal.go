@@ -266,7 +266,8 @@ type userRemoval struct {
 // planUserRemoval looks up what removing a job's item for the user takes:
 // the request is the authority, whatever the job's generation. The item
 // is the one the client lists now under the job's ID and generation; one
-// it no longer lists, or that another job tracks, needs no removal. A
+// it no longer lists, or that the listing finds as another job's or no
+// job's yet, needs no removal. A
 // blackhole watching the library is refused with
 // download.ErrWatchFolderInLibrary once the client is listed, before
 // anything of the request is recorded: the item and its job stay as they
@@ -286,13 +287,15 @@ func (s *Service) planUserRemoval(ctx context.Context, job sqlc.DownloadJob, now
 	gen := download.Generation(cfg.Kind, item)
 	if found && job.Generation == "" {
 		// A job of unknown generation matches whatever the client lists
-		// under its ID; the item is another job's when that job is what
-		// the listing finds.
+		// under its ID only when the listing finds it: the item is another
+		// job's when that job is what the listing finds, and no job's yet
+		// when it finds none, as when a failed job is the newest under
+		// the ID and the client has begun naming a generation.
 		owner, err := jobs.Find(ctx, s.store.ReadQueries(), job.ClientID, job.DownloadID, gen)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return userRemoval{}, fmt.Errorf("remove %q from %q: %w", job.DownloadID, cfg.Name, err)
 		}
-		found = err != nil || owner.ID == job.ID
+		found = err == nil && owner.ID == job.ID
 	}
 	if !found || (job.Generation != "" && gen != job.Generation) {
 		if domain.DownloadJobState(job.State) == domain.DownloadJobRemovalAuthorised && job.Removal == string(domain.DownloadJobRemovalUser) {
