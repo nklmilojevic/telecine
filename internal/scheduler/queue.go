@@ -3,6 +3,7 @@ package scheduler
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"slices"
@@ -253,24 +254,7 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 	now := s.nowFn().UTC()
 	_, known := jobMedia(job)
 	blocklisted := blocklist && known
-	if removeFromClient && blocklisted {
-		// A client that deletes its items' files itself is listed and its
-		// item checked against the library before the blocklist entry is
-		// recorded: a removal it refuses records no blocklist entry,
-		// authorises no removal and reports no deletion. An item it no
-		// longer lists has nothing to refuse. Without an entry to write,
-		// the removal's own plan below is that check.
-		own, err := s.removesFilesItself(ctx, job)
-		if err != nil {
-			return err
-		}
-		if own {
-			if _, err := s.planUserRemoval(ctx, job, now); err != nil {
-				return err
-			}
-		}
-	}
-	if blocklisted {
+	recordBlocklist := func() error {
 		if err := s.store.WithTx(ctx, func(q *sqlc.Queries) error {
 			return a.recordFailure(ctx, q, job, manualBlocklistMessage, nil, now)
 		}); err != nil {
@@ -279,17 +263,49 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 			}
 			return fmt.Errorf("record blocklist item: %w", err)
 		}
+		return nil
+	}
+	// A client that deletes its items' files itself can refuse the removal
+	// up to the delete itself (an item written to again, a tree that would
+	// reach the library): its blocklist entry is recorded only once the
+	// removal went ahead, so a refusal records none. A crash between the
+	// two leaves the item removed and the release unblocked, as before the
+	// request. Other clients record it first.
+	own := false
+	if removeFromClient && blocklisted {
+		if own, err = s.removesFilesItself(ctx, job); err != nil {
+			return err
+		}
+		if own {
+			// Checked before anything is recorded too, as the request
+			// first saw the item.
+			if _, err := s.planUserRemoval(ctx, job, now); err != nil {
+				return err
+			}
+		}
+	}
+	if blocklisted && !own {
+		if err := recordBlocklist(); err != nil {
+			return err
+		}
 	}
 	if removeFromClient {
-		// Every client is listed again after the blocklist entry, just
-		// before its removal: an item replaced under the ID meanwhile, or
-		// no longer listed as ready, is what the listing finds.
+		// Every client is listed just before its removal, after any
+		// blocklist entry recorded first: an item replaced under the ID
+		// meanwhile, or no longer listed as ready, is what the listing
+		// finds.
 		removal, err := s.planUserRemoval(ctx, job, now)
 		if err != nil {
 			return err
 		}
-		if err := s.removeForUser(ctx, job, removal, now); err != nil {
-			return err
+		rerr := s.removeForUser(ctx, job, removal, now)
+		if own && !download.RemovalRefused(rerr) {
+			if err := recordBlocklist(); err != nil {
+				return errors.Join(rerr, err)
+			}
+		}
+		if rerr != nil {
+			return rerr
 		}
 	} else if _, err := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); err != nil {
 		return err

@@ -157,3 +157,51 @@ func TestARemovalOfABlackholeItemNotReadyRecordsNothing(t *testing.T) {
 		}
 	}
 }
+
+// A user's removal with a blocklist of a blackhole item that a downloader
+// starts writing to again during the request records the blocklist entry
+// only with the removal: an item refused keeps its release unblocked, and
+// one removed is blocklisted.
+func TestABlocklistEntryIsRecordedOnlyWithTheBlackholeRemoval(t *testing.T) {
+	var blocklisted int
+	var removeErr error
+	sc := Scenario{
+		Name: "harness/blackhole-blocklist-with-removal",
+		Seed: func(ctx context.Context, w *World) error {
+			watch := filepath.Join(w.Dir, "watch")
+			if err := seedBlackholeWatching(ctx, w, watch); err != nil {
+				return err
+			}
+			return w.WriteFile(filepath.Join(watch, arrival1080.id, "movie.mkv"), "video")
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			// From the request's second listing on, the item is written to
+			// again.
+			var listings atomic.Int32
+			w.Client.setListed(func() {
+				if listings.Add(1) == 2 {
+					if err := w.WriteFile(filepath.Join(w.Dir, "watch", arrival1080.id, "movie.mkv.part"), ""); err != nil {
+						panic(err)
+					}
+				}
+			})
+			defer w.Client.setListed(nil)
+			removeErr = svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, true, true)
+			return w.Store.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist`).Scan(&blocklisted)
+		},
+		Verify: func(context.Context, *World, *store.Store, *Step) ([]Problem, error) { return nil, nil },
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.RunErr != nil {
+		t.Fatal(out.RunErr)
+	}
+	removed := out.ClientRemovals == 1 && removeErr == nil
+	refused := out.ClientRemovals == 0 && download.RemovalRefused(removeErr)
+	if !(removed && blocklisted == 1) && !(refused && blocklisted == 0) {
+		t.Fatalf("remove = %v, removals %d, blocklist entries %d; want the entry recorded exactly when the item is removed", removeErr, out.ClientRemovals, blocklisted)
+	}
+}
