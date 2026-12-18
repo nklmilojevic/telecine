@@ -1,0 +1,45 @@
+package download
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/nklmilojevic/telecine/internal/domain"
+)
+
+// An item that holds a partial file again by the time it is removed is
+// being downloaded: a listing would not show it, and its removal deletes
+// nothing and reports it not found.
+func TestRemovingABlackholeItemThatIsPartialAgainKeepsIt(t *testing.T) {
+	watch := t.TempDir()
+	client, err := NewClient(domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole, Name: "bh",
+		Settings: domain.BlackholeSettings{Protocol: domain.ProtocolTorrent, Folder: t.TempDir(), WatchFolder: watch}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	item := filepath.Join(watch, "Arrival.2016.1080p")
+	if err := os.MkdirAll(filepath.Join(item, "Subs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(item, "movie.mkv"), []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.GetItems(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("listing = %v, %v; want the ready item", items, err)
+	}
+	// The downloader starts writing into the item again.
+	if err := os.WriteFile(filepath.Join(item, "Subs", "en.srt.part"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.RemoveItem(ctx, items[0].DownloadID, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("remove = %v, want not found", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(item, "movie.mkv")); err != nil || string(b) != "video" {
+		t.Fatalf("the item's file = %q, %v; want it kept", b, err)
+	}
+}
