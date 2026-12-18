@@ -149,10 +149,11 @@ func TestRunQADeletesOnlyItsOwnScratchDir(t *testing.T) {
 	})
 }
 
-// The sandbox's READY line carries its whole missing-file inventory, which
-// can pass the kernel's limit for one environment entry or for all of
-// exec's arguments. run-qa.sh keeps it out of the runner's environment, so
-// Node still starts; the runner reads the inventory from /_qa/state.
+// run-qa.sh neither exports nor echoes what follows READY: the sandbox
+// names only its control API there, and the runner reads the rest of its
+// state from /_qa/state. Whatever the line holds, even more than the
+// kernel's limit for one environment entry or for all of exec's
+// arguments, Node still starts.
 func TestRunQAStartsTheRunnerWhateverTheReadyLineHolds(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
