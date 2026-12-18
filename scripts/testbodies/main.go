@@ -387,8 +387,15 @@ func takesTestingM(fd *ast.FuncDecl) bool {
 	if !ok {
 		return false
 	}
-	sel, ok := star.X.(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "M"
+	switch typ := star.X.(type) {
+	case *ast.Ident:
+		// testing dot-imported.
+		return typ.Name == "M"
+	case *ast.SelectorExpr:
+		return typ.Sel.Name == "M"
+	default:
+		return false
+	}
 }
 
 // testKind is the prefix that makes name a Go test, benchmark, fuzz test or
