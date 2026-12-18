@@ -1,7 +1,6 @@
 package scheduler
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -689,19 +688,18 @@ func (r *CommandRunner) ListCommands(ctx context.Context, limit, offset int) ([]
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := r.store.ReadQueries().ListCommands(ctx, sqlc.ListCommandsParams{
-		Limit:  int64(limit),
-		Offset: int64(offset),
-	})
+	var rows []sqlc.Command
+	var err error
+	if offset == 0 {
+		rows, err = r.store.ReadQueries().ListRecentAndActiveCommands(ctx, int64(limit))
+	} else {
+		rows, err = r.store.ReadQueries().ListCommands(ctx, sqlc.ListCommandsParams{
+			Limit:  int64(limit),
+			Offset: int64(offset),
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list commands: %w", err)
-	}
-	if offset == 0 {
-		active, err := r.store.ReadQueries().ListActiveCommands(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list active commands: %w", err)
-		}
-		rows = WithActiveCommands(rows, active)
 	}
 	out := make([]domain.Command, 0, len(rows))
 	for _, row := range rows {
@@ -1849,21 +1847,4 @@ func partialProgress(err error, done int, format string) error {
 		return err
 	}
 	return fmt.Errorf(format+" before an error: %w", done, err)
-}
-
-// WithActiveCommands adds to a newest-first page of commands the active
-// ones it does not hold, keeping the order by ID, newest first.
-func WithActiveCommands(page, active []sqlc.Command) []sqlc.Command {
-	seen := make(map[int64]bool, len(page))
-	for _, c := range page {
-		seen[c.ID] = true
-	}
-	out := page
-	for _, c := range active {
-		if !seen[c.ID] {
-			out = append(out, c)
-		}
-	}
-	slices.SortStableFunc(out, func(a, b sqlc.Command) int { return cmp.Compare(b.ID, a.ID) })
-	return out
 }

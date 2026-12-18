@@ -88,6 +88,12 @@ SELECT * FROM commands
 WHERE status IN ('queued', 'started')
 ORDER BY priority DESC, id ASC;
 
+-- name: ListRecentAndActiveCommands :many
+SELECT * FROM commands
+WHERE id IN (SELECT recent.id FROM commands recent ORDER BY recent.id DESC LIMIT ?)
+   OR status IN ('queued', 'started')
+ORDER BY id DESC;
+
 -- name: UpdateCommandStatus :one
 UPDATE commands
 SET status = ?, message = ?, exception = ?, started_at = ?, ended_at = ?
