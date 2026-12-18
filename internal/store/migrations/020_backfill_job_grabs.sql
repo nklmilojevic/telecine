@@ -13,7 +13,8 @@
 -- only when it names one; otherwise both stay unknown (''), so the job reads
 -- them from the client and the release title.
 
--- Every grab in history once, with its client resolved (a positive stored
+-- Every grab in history with a download ID once (one of only blanks ties
+-- it to no job), with its client resolved (a positive stored
 -- ID, else the client of that exact name; a grab of no known client is
 -- nobody's) and its time in a fixed-width form that sorts as it reads:
 -- history writes RFC 3339 with the fraction's trailing zeros dropped.
@@ -38,7 +39,8 @@ SELECT h.id, upper(trim(h.download_id, ' ' || char(9) || char(10) || char(13))),
         ELSE substr(h.date, 1, 19) || '.000000000'
     END
 FROM history h
-WHERE h.event_type = 'grabbed' AND json_valid(h.data_json);
+WHERE h.event_type = 'grabbed' AND json_valid(h.data_json)
+  AND trim(h.download_id, ' ' || char(9) || char(10) || char(13)) <> '';
 
 CREATE INDEX m020_grabs_key ON m020_grabs (download_key, client_id, at);
 

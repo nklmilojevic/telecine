@@ -341,3 +341,18 @@ func TestMigration020BoundsAGenerationAcrossSpellingsOfItsID(t *testing.T) {
 		}
 	}
 }
+
+// A job the released 016 converted from an ID of only a tab or newline has
+// no ID once trimmed: a grab recorded with no download ID is not its own.
+func TestMigration020MatchesNoGrabToAJobWithoutAnID(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, series_id, state, grab_json, indexer, added_at, created_at, updated_at) VALUES
+			(1, 1, char(9), char(9), 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't');
+		INSERT INTO history (series_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(20, 'Severance.Unrelated', '{}', '[]', 'grabbed', '', '{"downloadClientId":"1","indexer":"Unrelated"}', '2026-12-02T00:00:00Z'),
+			(20, 'Severance.Newline', '{}', '[]', 'grabbed', char(10), '{"downloadClientId":"1","indexer":"Newline"}', '2026-12-02T00:00:00Z');
+	`)
+	if want := []string{"1  "}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}
