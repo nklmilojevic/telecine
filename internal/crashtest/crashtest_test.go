@@ -25,7 +25,7 @@ var update = flag.Bool("update", false, "rewrite "+expectedFailuresFile+" from t
 // reached, one "scenario<TAB>site" line each, sorted, so a change can show
 // that no scenario lost an abort point and that renamed sites map one to
 // one.
-var sitesFile = flag.String("sites", "", "write every scenario's abort sites to this file")
+var sitesFile = flag.String("sites", "", "write every scenario's abort sites to this file; needs a full replay of every scenario, without -short or -run")
 
 // reached collects, by scenario, the abort sites enumerate found, and which
 // scenarios a full run covers (runnable) and this run replayed at every

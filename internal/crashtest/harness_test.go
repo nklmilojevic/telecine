@@ -299,11 +299,18 @@ func TestRestartCallbacksChangeFilesOnTheMachine(t *testing.T) {
 			return nil, mkdir(w, "verify")
 		},
 	}
-	out, steps, err := Run(context.Background(), t.TempDir(), sc, 1)
+	dir := t.TempDir()
+	out, steps, err := Run(context.Background(), dir, sc, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(steps) != 1 || out.Step == nil || len(out.Violations) != 0 {
 		t.Fatalf("steps %v, crashed at %v, violations %v; want a crash at the commit and nothing else", steps, out.Step, out.Violations)
+	}
+	// Each callback ran, and changed the machine's files.
+	for _, name := range []string{"before-recovery", "verify"} {
+		if info, err := os.Stat(filepath.Join(dir, "movies", name)); err != nil || !info.IsDir() {
+			t.Errorf("%s did not make its folder: %v", name, err)
+		}
 	}
 }

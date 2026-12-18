@@ -1474,7 +1474,7 @@ func scenarios() []Scenario {
 		{
 			// The bin is on another filesystem: the held video is copied
 			// there, verified and published, and only then is the hold removed.
-			Name: "movie/delete-file-to-recycle-bin-cross-device", RequiredSteps: []string{"create recycle/Arrival (2016)/"},
+			Name: "movie/delete-file-to-recycle-bin-cross-device", RequiredSteps: []string{"create recycle/Arrival (2016)/" + arrival1080.title + ".mkv."},
 			Seed: func(ctx context.Context, w *World) error {
 				if _, err := addArrival(ctx, w); err != nil {
 					return err
