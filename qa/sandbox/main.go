@@ -162,13 +162,26 @@ func run() int {
 	}
 	defer func() { _ = controlSrv.Close() }()
 
-	stateBytes, err := json.Marshal(controlSrv.State())
+	ready, err := readyLine(controlSrv.State())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "sandbox: marshal READY state: %v\n", err)
+		fmt.Fprintf(os.Stderr, "sandbox: %v\n", err)
 		return 1
 	}
-	fmt.Printf("READY %s\n", stateBytes)
+	fmt.Println(ready)
 
 	<-ctx.Done()
 	return 0
+}
+
+// readyLine is the line the sandbox prints once it serves. It names only
+// the control API: the rest of the state, the API key with it, is read
+// from GET /_qa/state, so no log of the sandbox's output holds the key.
+func readyLine(state SandboxState) (string, error) {
+	b, err := json.Marshal(struct {
+		ControlURL string `json:"controlUrl"`
+	}{state.ControlURL})
+	if err != nil {
+		return "", fmt.Errorf("marshal READY: %w", err)
+	}
+	return "READY " + string(b), nil
 }
