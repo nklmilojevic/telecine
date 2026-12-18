@@ -311,6 +311,42 @@ async function assertEpisodeFileActionsAfterDeletion(browser) {
 
 // A 202 delete committed its catalog change but left disk work unfinished:
 // the page warns with the server's message and still leaves or refreshes.
+// The server answers 202 for a movie or series delete only when it was
+// asked to remove the folder from disk: the dialog's disk checkbox sends
+// deleteFiles=true, and the page then warns with the server's message.
+async function assertDiskDeleteRequestsDeleteFiles(browser) {
+	for (const media of [
+		{ path: '/movies/1', deletePath: '/api/v3/movie/1', title: 'Inception', leave: '/', button: 'Delete movie' },
+		{ path: '/series/1', deletePath: '/sonarr/api/v3/series/1', title: 'Breaking Bad', leave: '/series', button: 'Delete series' }
+	]) {
+		const page = await browser.newPage();
+		try {
+			const message = `smoke: removing the ${media.title} folder from disk waits for recovery`;
+			const requested = [];
+			await page.route(
+				(url) => url.pathname === media.deletePath,
+				async (route) => {
+					if (route.request().method() !== 'DELETE') return route.fallback();
+					requested.push(new URL(route.request().url()).searchParams.get('deleteFiles'));
+					await route.fulfill({ status: 202, json: { message } });
+				}
+			);
+			await page.goto(`${BASE_URL}${media.path}?apikey=${encodeURIComponent(API_KEY)}`);
+			await page.getByRole('heading', { name: media.title }).first().waitFor();
+			await page.locator('main').getByRole('button', { name: 'Delete', exact: true }).click();
+			const dialog = page.getByRole('dialog', { name: `Delete ${media.title}?` });
+			await dialog.getByRole('checkbox', { name: /folder.*from disk/i }).check();
+			await dialog.getByRole('button', { name: media.button, exact: true }).click();
+			await page.waitForURL((url) => url.pathname === media.leave);
+			await page.getByText(message, { exact: true }).waitFor({ timeout: 5000 });
+			assert.deepEqual(requested, ['true'], `${media.path} DELETE deleteFiles`);
+		} finally {
+			await page.unrouteAll({ behavior: 'wait' });
+			await page.close();
+		}
+	}
+}
+
 async function assertUnfinishedDeleteWarnings(browser) {
 	const fulfillDelete = (page, pathname, message) =>
 		page.route(
@@ -499,6 +535,7 @@ async function main() {
 
 		await assertEpisodeFileActionsAfterDeletion(browser);
 		await assertUnfinishedDeleteWarnings(browser);
+		await assertDiskDeleteRequestsDeleteFiles(browser);
 		await assertSettingsEditors(browser);
 
 		// 1. Desktop 1440x900 walkthrough with ?apikey= persistence
