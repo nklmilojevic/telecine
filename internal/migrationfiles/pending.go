@@ -20,8 +20,8 @@ import (
 var ErrRemovalPending = errors.New("a committed removal of the file has not finished")
 
 // PendingRemovals refuses, in the migration's transaction and in its dry
-// run, a file a committed delete still removes or an uncommitted group can
-// still undo. It reads the journal's open ops once, on the first check,
+// run, a file an open removal still removes, an unapplied move still takes
+// from its path, or an uncommitted group can still undo. It reads the journal's open ops once, on the first check,
 // and indexes them by spelling and by the folder they are in, so each file
 // probes only the ops in its own folder. The journal records a file with
 // its parent folders resolved, so a path is checked as the backup names
@@ -32,12 +32,12 @@ type PendingRemovals struct {
 	loaded  bool
 	refresh bool
 
-	removedAt   map[string]bool    // src of a committed removal, as spelled
+	removedAt   map[string]bool    // src of a removal or unapplied rename, as spelled
 	undoneAt    map[string]bool    // dst of an uncommitted op, as spelled
-	movedInto   map[string]bool    // dst folder of an uncommitted move_dir, as spelled
-	removedIn   map[dirID][]string // src of a committed removal, by its folder on disk
+	movedInto   map[string]bool    // dst or unapplied src folder of an uncommitted move_dir, as spelled
+	removedIn   map[dirID][]string // src of a removal or unapplied rename, by its folder on disk
 	undoneIn    map[dirID][]string // dst of an uncommitted op, by its folder on disk
-	movedFolder map[dirID][]string // dst of an uncommitted move_dir, by the folder it named on disk
+	movedFolder map[dirID][]string // dst or unapplied src of an uncommitted move_dir, by the folder it named on disk
 	// unplaced holds the ops whose folder was not on disk when they were
 	// read; an op applying meanwhile can create it, so they are probed for
 	// every file.
@@ -93,6 +93,7 @@ func (p *PendingRemovals) load(ctx context.Context) error {
 			}
 			p.removedIn[id] = append(p.removedIn[id], op.Src)
 		case undoable(op):
+			p.reserveSource(op)
 			p.undoneAt[op.Dst] = true
 			id, ok := idOf(filepath.Dir(op.Dst))
 			if !ok {
@@ -112,6 +113,31 @@ func (p *PendingRemovals) load(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// reserveSource refuses the file or folder an unapplied rename or folder
+// move still leaves at its source: Apply needs no writer, so it can take
+// the source away while a migration holds it, and the move's commit then
+// updates only its own media. Once applied the source is gone, and a
+// rollback only brings it back.
+func (p *PendingRemovals) reserveSource(op sqlc.FileOp) {
+	switch op.Kind {
+	case "rename":
+		if _, err := os.Lstat(op.Src); err != nil {
+			return
+		}
+		p.removedAt[op.Src] = true
+		if id, ok := idOf(filepath.Dir(op.Src)); ok {
+			p.removedIn[id] = append(p.removedIn[id], op.Src)
+		}
+	case "move_dir":
+		folder, ok := idOf(op.Src)
+		if !ok {
+			return
+		}
+		p.movedInto[filepath.Clean(op.Src)] = true
+		p.movedFolder[folder] = append(p.movedFolder[folder], op.Src)
+	}
 }
 
 // Refuse fails for a file at path that a pending op removes or can undo.
@@ -136,7 +162,7 @@ func (p *PendingRemovals) Refuse(ctx context.Context, path string) error {
 		return fmt.Errorf("%w: %q; migrate again once Telecine has finished it", ErrRemovalPending, path)
 	}
 	if undone {
-		return fmt.Errorf("%w: %q is the destination of an unfinished file operation; migrate again once Telecine has finished it", ErrRemovalPending, path)
+		return fmt.Errorf("%w: %q is the source or destination of an unfinished file operation; migrate again once Telecine has finished it", ErrRemovalPending, path)
 	}
 	return nil
 }
@@ -199,15 +225,16 @@ func (p *PendingRemovals) undoneHere(names []string) bool {
 	return false
 }
 
-// removes reports a committed removal or retirement of the file at src
-// that has not run yet: the journal deletes that file once it finishes or
-// replays it. A retirement in place (src = dst) moved the old file aside
-// before its commit and only ever removes it from there: the file at src
-// now is its keeper.
+// removes reports a removal or retirement of the file at src that has not
+// run yet: the journal deletes that file once it finishes or replays it,
+// and an intent can still commit once the migration releases the writer.
+// A retirement in place (src = dst) moves the old file aside before its
+// commit and only ever removes it from there: the file at src is its
+// keeper.
 func removes(op sqlc.FileOp) bool {
 	switch op.Kind {
 	case "retire", "remove", "remove_source":
-		return op.Status == "applied" && (op.Kind != "retire" || op.Src != op.Dst)
+		return (op.Status == "applied" || op.Status == "intent") && (op.Kind != "retire" || op.Src != op.Dst)
 	}
 	return false
 }
