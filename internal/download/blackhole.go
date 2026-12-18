@@ -336,9 +336,10 @@ func (c *blackholeClient) scanWatchDir(dir, category string) ([]DownloadItem, er
 		if infoErr != nil {
 			continue
 		}
-		if entry.IsDir() && dirHasPartialMarker(fullPath) {
-			continue
-		}
+		// A folder a downloader is still writing to is listed as
+		// downloading, not left out: an item missing from the listing is
+		// one that is gone, which a removal or a poll may take as removed.
+		partial := entry.IsDir() && dirHasPartialMarker(fullPath)
 
 		size, sizeErr := computeEntrySize(fullPath, info)
 		if sizeErr != nil {
@@ -368,6 +369,9 @@ func (c *blackholeClient) scanWatchDir(dir, category string) ([]DownloadItem, er
 			CanBeRemoved: !c.settings.ReadOnly,
 			AddedAt:      &modTime,
 		})
+		if partial {
+			items[len(items)-1].Status, items[len(items)-1].CanMoveFiles = ItemStatusDownloading, false
+		}
 	}
 
 	return items, nil
@@ -462,8 +466,8 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 	case target == "":
 		return c.scrubber.wrap(ErrNotFound, "blackhole item %q not found", id)
 	}
-	// An entry the listing would leave out, one being written to again
-	// above all, is no ready item: it is not removed.
+	// An entry the listing leaves out, or lists as downloading because it
+	// is written to again, is no ready item: it is not removed.
 	if isBlackholeIgnoredEntry(filepath.Base(target)) || dirHasPartialMarker(target) {
 		return c.scrubber.wrap(ErrItemNotReady, "blackhole item %q is being written to again", id)
 	}
