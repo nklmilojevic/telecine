@@ -73,9 +73,6 @@ SELECT j.id, j.client_id, j.download_id, j.movie_id, j.series_id,
 FROM download_jobs j
 WHERE j.origin = 'grab' AND j.grab_json IN ('', '{}');
 
--- A job's generation starts after the latest import of another job of its
--- client download ID imported before its until_at (or at all, for a job
--- without one).
 -- Every spelling of each client download ID, by its key: a job's
 -- earlier generation may be spelled with a tab or newline it lacks, or
 -- the other way round.
@@ -89,6 +86,9 @@ CREATE TEMP TABLE m020_spellings (
 INSERT OR IGNORE INTO m020_spellings (client_id, download_key, download_id)
 SELECT client_id, upper(trim(download_id, ' ' || char(9) || char(10) || char(13))), download_id FROM download_jobs;
 
+-- A job's generation starts after the latest import of another job of its
+-- client download ID imported before its until_at (or at all, for a job
+-- without one).
 UPDATE m020_jobs SET after = (
     SELECT max(o.imported) FROM (
         SELECT CASE WHEN substr(d.imported_at, 20, 1) = '.'
