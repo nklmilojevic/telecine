@@ -433,7 +433,7 @@ func (p legacyPlan) ops(ctx context.Context, media fsjournal.Media, actions []pe
 				// the original is left to remove then, and the file there
 				// now is not touched.
 				var other bool
-				found, other, why = sourceHolds(ctx, op.Src, a.Identity.ContentHash)
+				found, other, why = sourceHolds(ctx, op.Src, a.Identity)
 				if other {
 					continue
 				}
@@ -1029,9 +1029,12 @@ func mayExist(path string) bool {
 }
 
 // sourceHolds reads the file at path once: found when it exists, other when
-// it is a regular file proven to hold content other than digest, and why
-// when it exists and is not proven either way or not a regular file.
-func sourceHolds(ctx context.Context, path, digest string) (found, other bool, why string) {
+// it is a regular file proven to be another file than the one recorded as
+// id, a different inode holding content other than its digest, and why
+// when it exists and is not proven either way or not a regular file. The
+// recorded inode with other content is the original edited in place, whose
+// bytes the keeper does not hold.
+func sourceHolds(ctx context.Context, path string, id fileIdentity) (found, other bool, why string) {
 	info, err := os.Lstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -1045,7 +1048,13 @@ func sourceHolds(ctx context.Context, path, digest string) (found, other bool, w
 	if err != nil {
 		return true, false, fmt.Sprintf("%q: %v", path, err)
 	}
-	return true, got != digest, ""
+	if got == id.ContentHash {
+		return true, false, ""
+	}
+	if sysID := statSysID(info); id.SysID == "" || sysID == "" || sysID == id.SysID {
+		return true, false, fmt.Sprintf("%q changed since its cleanup was recorded and is not proven to be another file", path)
+	}
+	return true, true, ""
 }
 
 // foundHolding reports whether any of paths exists, and returns why when the

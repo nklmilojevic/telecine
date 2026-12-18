@@ -26,7 +26,12 @@ func TestStartupRetiresALegacySourceRemovalWhoseNameALaterDownloadReused(t *test
 	a := e.action(pendingCleanupKindSource, source, subtitle)
 	a.IsSidecar = true
 	// The old code unlinked the moved subtitle and removed its hold; a new
-	// download wrote another subtitle at the same name.
+	// download wrote another subtitle at the same name. The original's
+	// inode stays allocated under another name, so the new file cannot
+	// reuse it.
+	if err := os.Rename(source, source+".elsewhere"); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(source, []byte("a newer english"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +40,36 @@ func TestStartupRetiresALegacySourceRemovalWhoseNameALaterDownloadReused(t *test
 	e.finished(e.startup(""), key, nil, subtitle, source)
 	if got, err := os.ReadFile(source); err != nil || string(got) != "a newer english" {
 		t.Fatalf("the reused name holds %q, %v", got, err)
+	}
+}
+
+// A moved source the old code never parked, edited in place since, is
+// still the original file: its changed bytes are not in the library, so
+// the cleanup stays pending and reported rather than dropped.
+func TestStartupKeepsALegacySourceRemovalWhoseSourceWasEditedInPlace(t *testing.T) {
+	e := newLegacyEnv(t)
+	season := "tv/Severance/Season 1/"
+	video := e.write(season+"Severance - S01E01.mkv", "episode")
+	e.catalogEpisode(video)
+	subtitle := e.write(season+"Severance - S01E01.en.srt", "english")
+	source := e.write("downloads/S/episode.en.srt", "english")
+	a := e.action(pendingCleanupKindSource, source, subtitle)
+	a.IsSidecar = true
+	f, err := os.OpenFile(source, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(", edited"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key := seriesPendingCleanupKey(1)
+	e.save(key, a)
+	e.keptUnchanged(e.startup(""), key, subtitle, source)
+	if got, err := os.ReadFile(source); err != nil || string(got) != "english, edited" {
+		t.Fatalf("the edited source holds %q, %v", got, err)
 	}
 }
 
