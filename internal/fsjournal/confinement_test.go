@@ -403,7 +403,7 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 	}
 	assertContent(t, dst, "second")
 
-	// An unpublished write is swept.
+	// A write a rolled-back group was to publish goes with the rollback.
 	g = e.begin()
 	tmp := writeTemp("third")
 	g.Rename(tmp, dst)
@@ -418,12 +418,15 @@ func TestCreateTempIsPublishedByARenameOrSweptByRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertContent(t, dst, "second")
-	assertContent(t, tmp, "third")
+	assertMissing(t, tmp)
+
+	// A write no group named is swept.
+	unnamed := writeTemp("fourth")
 	e.lock.Unlock()
 	if _, err := e.j.Recover(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertMissing(t, tmp)
+	assertMissing(t, unnamed)
 	if got := names(t, dir); !slices.Equal(got, []string{"Movie.en.srt", "Movie.mkv"}) {
 		t.Fatalf("movie dir = %v", got)
 	}

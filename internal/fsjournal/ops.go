@@ -1442,6 +1442,10 @@ func (j *Journal) undo(ctx context.Context, o, stashed *op) error {
 				}
 				return syncNearest(fsys, filepath.Dir(o.dst))
 			}
+			if o.kind == KindRename && strings.HasSuffix(o.src, TempFileSuffix) {
+				// An unpublished temp an earlier rollback already removed.
+				return syncNearest(fsys, filepath.Dir(o.src))
+			}
 			return refuse("%q is missing and %q is not the renamed entry", o.src, o.dst)
 		}
 		if stashed != nil && stashed.srcID.sameInode(fsys, dstInfo) {
@@ -1644,7 +1648,11 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 				stashed = other
 			}
 		}
-		if _, err := report.settle(ctx, groupID, o, o.dst, j.undo(ctx, o, stashed)); err != nil {
+		err := j.undo(ctx, o, stashed)
+		if err == nil {
+			err = j.removeUnpublishedTemp(o)
+		}
+		if _, err := report.settle(ctx, groupID, o, o.dst, err); err != nil {
 			return err
 		}
 	}
@@ -1664,6 +1672,32 @@ func (j *Journal) rollBack(ctx context.Context, groupID string, ops []*op, repor
 		}
 	}
 	return nil
+}
+
+// removeUnpublishedTemp removes the temp file a rolled-back rename was to
+// publish, as CreateTemp makes for a caller's content: once the rename is
+// undone nothing names it, and the next Recover would only sweep it. Only
+// the recorded file is removed; anything else at its name is left.
+func (j *Journal) removeUnpublishedTemp(o *op) error {
+	if o.kind != KindRename || !strings.HasSuffix(o.src, TempFileSuffix) {
+		return nil
+	}
+	fsys := j.fs
+	info, ok, err := exists(fsys, o.src)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// A retry after an unlink whose sync failed: make it durable.
+		return syncNearest(fsys, filepath.Dir(o.src))
+	}
+	if !o.srcID.statMatches(fsys, info) {
+		return nil
+	}
+	if err := fsys.Remove(o.src); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return syncDirs(fsys, filepath.Dir(o.src))
 }
 
 // syncTree flushes every regular file and directory under dir, children

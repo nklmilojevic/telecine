@@ -688,6 +688,15 @@ func TestASubtitleScanSettlesAnUnfinishedReplacementFirst(t *testing.T) {
 	if b, err := os.ReadFile(sub); err != nil || string(b) != "old subtitle" {
 		t.Fatalf("subtitle = %q, %v; want the old one", b, err)
 	}
+	entries, err := os.ReadDir(e.movieDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), fsjournal.TempFileSuffix) {
+			t.Fatalf("the unpublished subtitle temp %q was left after the rollback finished", entry.Name())
+		}
+	}
 }
 
 // A replacement whose rollback could not put the old subtitle back, and
