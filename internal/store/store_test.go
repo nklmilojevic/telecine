@@ -41,15 +41,13 @@ func TestMigrationIdempotency(t *testing.T) {
 		t.Fatalf("second Migrate failed: %v", err)
 	}
 
+	want := migrationFiles(t)
 	var count int
 	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 21 {
-		t.Fatalf("expected 21 applied migrations, got %d", count)
-	}
-	if files := migrationFiles(t); files != count {
-		t.Fatalf("%d migration files, %d applied", files, count)
+	if count != want {
+		t.Fatalf("%d migration files, %d applied", want, count)
 	}
 
 	// Close and reopen repeatedly.
@@ -66,9 +64,9 @@ func TestMigrationIdempotency(t *testing.T) {
 			_ = reopened.Close()
 			t.Fatalf("count on reopen %d: %v", i, err)
 		}
-		if reopenedCount != 21 {
+		if reopenedCount != want {
 			_ = reopened.Close()
-			t.Fatalf("expected 21 migrations on reopen %d, got %d", i, reopenedCount)
+			t.Fatalf("expected %d migrations on reopen %d, got %d", want, i, reopenedCount)
 		}
 		if err := reopened.Close(); err != nil {
 			t.Fatalf("close reopen %d: %v", i, err)
@@ -703,12 +701,13 @@ func TestMigrateRestoresForeignKeysOnCanceledContext(t *testing.T) {
 }
 
 // migrationFiles counts the migrations the store embeds, which a fully
-// migrated database records one row each.
+// migrated database records one row each: never fewer than the 21 already
+// released, since a released migration is never removed.
 func migrationFiles(t *testing.T) int {
 	t.Helper()
 	files, err := filepath.Glob(filepath.Join("migrations", "*.sql"))
-	if err != nil || len(files) == 0 {
-		t.Fatalf("list migrations: %d files, %v", len(files), err)
+	if err != nil || len(files) < 21 {
+		t.Fatalf("list migrations: %d files, want at least the 21 released, %v", len(files), err)
 	}
 	return len(files)
 }
