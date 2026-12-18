@@ -234,6 +234,9 @@ type committedJob struct {
 	MediaType  string  `json:"mediaType"`
 	Wire       string  `json:"wire"`
 	EpisodeIDs []int64 `json:"episodeIds"`
+	// EpisodeID is the primary episode Sonarr's record names: the first
+	// the job stored, absent for a job with none.
+	EpisodeID *int64 `json:"episodeId,omitempty"`
 }
 
 // wireStates are the tracked download states the Radarr and Sonarr queues
@@ -269,6 +272,10 @@ func recordCommittedJobs(ctx context.Context, w *World, st *store.Store, _ *Step
 		if j.MediaType == string(domain.MediaTypeSeries) {
 			if err := json.Unmarshal([]byte(episodes), &j.EpisodeIDs); err != nil {
 				return nil, fmt.Errorf("episode IDs of job %s: %w", j.DownloadID, err)
+			}
+			if len(j.EpisodeIDs) > 0 {
+				first := j.EpisodeIDs[0]
+				j.EpisodeID = &first
 			}
 			slices.Sort(j.EpisodeIDs)
 		}
@@ -321,6 +328,14 @@ func queuedJobs(w *World, q QueueSnapshot) ([]Problem, error) {
 			j := committedJob{DownloadID: strings.ToUpper(fmt.Sprint(r["downloadId"])), MediaType: media, Wire: fmt.Sprint(r["trackedDownloadState"])}
 			if media == string(domain.MediaTypeSeries) {
 				j.EpisodeIDs = episodes[fmt.Sprint(r["id"])]
+			}
+			if raw, present := r["episodeId"]; present {
+				f, ok := raw.(float64)
+				if !ok {
+					return []Problem{{"queue after a crash", fmt.Sprintf("record %v names episode %v, not a number", r["downloadId"], raw)}}, nil
+				}
+				id := int64(f)
+				j.EpisodeID = &id
 			}
 			queued = append(queued, j)
 		}
