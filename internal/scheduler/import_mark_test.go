@@ -89,3 +89,39 @@ func TestAnImportWhoseMarkFailedIsMarkedOnALaterPoll(t *testing.T) {
 		})
 	}
 }
+
+// An import is told again only when the poll lists its own item, of its
+// generation, within a day of the import: a job of unknown generation could
+// be matched to a re-added item, and a mark that keeps failing, or a
+// post-import category set long after the import, is not sent forever.
+func TestAnUnmarkedImportIsToldAgainOnlyForItsOwnRecentItem(t *testing.T) {
+	for name, seed := range map[string]string{
+		"unknown generation": `UPDATE download_jobs SET generation = '', removal = ''`,
+		"imported long ago":  `UPDATE download_jobs SET imported_at = '2020-01-01T00:00:00Z'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newGoldenWorld(t, goldenMovie)
+			w.client.markMovesOut = true
+			c := &markerClient{goldenClient: w.client, category: "imported", failListing: 2}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+			if err := goldenMovie.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			w.video(title)
+			w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+			if res, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil || res.Imported != 1 {
+				t.Fatalf("poll = %+v, %v; want the import", res, err)
+			}
+			w.exec(seed)
+			for range 2 {
+				if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if marked := w.client.snapshotMarked(); len(marked) != 0 {
+				t.Fatalf("marked %v, want nothing told", marked)
+			}
+		})
+	}
+}

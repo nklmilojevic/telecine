@@ -437,9 +437,14 @@ func (s *Service) finishImported(ctx context.Context, p *clientPoll, a mediaAdap
 	remove := p.cfg.RemoveCompletedDownloads && item.CanBeRemoved && job.Generation != ""
 	if !cleanup && !remove {
 		if !fresh && marker && !noop && domain.DownloadJobState(job.State) == domain.DownloadJobImported &&
+			job.Generation != "" && download.Generation(p.cfg.Kind, item) == job.Generation &&
+			job.ImportedAt.Valid && now.Sub(jobTime(job.ImportedAt.String)) < remarkWindow &&
 			!strings.EqualFold(strings.TrimSpace(item.Category), postImport) {
-			// Still listed as this job's item by this poll, so not marked:
-			// told again, with nothing to recheck.
+			// Still listed by this poll as this job's own item, of its
+			// generation, so not marked: told again, with nothing to
+			// recheck. Only for remarkWindow after the import, so a mark
+			// that keeps failing is not sent forever, and imports older
+			// than a post-import category set since are left alone.
 			mark, rechecked = true, true
 		}
 		return s.noRemoval(ctx, p.cfg, job, now)
@@ -736,6 +741,10 @@ func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.Dow
 	}
 	return err
 }
+
+// remarkWindow is how long after its import an import the client still
+// lists unmarked is told again.
+const remarkWindow = 24 * time.Hour
 
 // errGrabNeedsListing is a grab the client named like a job bound to an
 // item: whether the client still has that item, or replaced it, is known

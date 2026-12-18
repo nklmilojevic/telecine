@@ -3,6 +3,7 @@ package scheduler_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/download"
@@ -317,4 +318,26 @@ func TestRemovalLifecycleL5TheRefusalOfAnImportsRemovalOutlastsPolls(t *testing.
 	if rows := w.rows(`SELECT 1 FROM download_jobs WHERE status_messages LIKE '%was cut short%'`); len(rows) != 1 {
 		t.Fatalf("jobs %v after two polls, want the cut-short reason kept", w.rows(`SELECT status_messages FROM download_jobs`))
 	}
+}
+
+// A refusal of an import's removal that cannot be recorded is a failure of
+// the poll, not a refusal it keeps quiet about: the job stays authorised,
+// and the next poll that can record it does.
+func TestARefusalThatCannotBeRecordedFailsThePoll(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	w.removals(true, false)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	if err := goldenMovie.grab(w, title); err != nil {
+		t.Fatal(err)
+	}
+	w.video(title)
+	w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+	w.failNextRemoval(errNotReady)
+	w.exec(`CREATE TRIGGER refuse_refusal BEFORE UPDATE OF state ON download_jobs
+		WHEN OLD.state = 'removal_authorised' AND NEW.removal = '' BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("poll = %v, want the unrecorded refusal reported", err)
+	}
+	w.wantJob(`removal_authorised removal="import" removed_at=0`)
+	w.wantRemoved(0)
 }

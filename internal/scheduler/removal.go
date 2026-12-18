@@ -33,9 +33,10 @@ func (s *Service) removeAuthorised(ctx context.Context, client download.Client, 
 	if download.RemovalRefused(err) {
 		refused, terr := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobRemovalRefused, "", now)
 		if terr != nil {
-			// The refusal stays visible to the caller, which must not take
-			// the authorisation left in place for a delete that started.
-			return errors.Join(fmt.Errorf("remove %q from its client: %w", item.DownloadID, err), terr)
+			// The refusal could not be recorded: the job stays authorised,
+			// and the failure goes to the caller as one, not as a refusal
+			// it would keep quiet about. Nothing was removed.
+			return download.NothingRemoved(fmt.Errorf("remove %q from its client: %v; record the refusal: %w", item.DownloadID, err, terr))
 		}
 		title := removalRefusedTitle
 		if errors.Is(err, download.ErrWatchFolderInLibrary) {
