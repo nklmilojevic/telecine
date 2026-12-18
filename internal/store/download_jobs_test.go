@@ -717,3 +717,98 @@ func TestMigration023RepairsWhatTheReleased015Converted(t *testing.T) {
 		t.Fatalf("jobs after 023:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// A database v0.4.0 upgraded, with the 015 it shipped, ends where one
+// upgraded now does: 023 repairs, from history, what that 015 converted
+// from the markers it then deleted. Both are built from the same legacy
+// records through every migration, the shipped 015 read from its release.
+// One thing stays: an ID that 015 kept with a tab, beside the job history
+// gave the trimmed ID, cannot take that ID; it matches no client item and
+// stays imported, as it was.
+func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
+	ctx := context.Background()
+	const legacy = `
+		INSERT INTO quality_profiles (id, name, upgrade_allowed, cutoff, items_json) VALUES (1, 'HD', 1, 7, '[]');
+		INSERT INTO movies (id, tmdb_id, title, path, root_folder_path, quality_profile_id, added_at) VALUES
+			(10, 1, 'Arrival', '/m/Arrival', '/m', 1, 't'), (11, 2, 'Dune', '/m/Dune', '/m', 1, 't');
+		INSERT INTO download_clients (id, kind, name) VALUES (1, 'qbittorrent', 'qbit'), (2, 'sabnzbd', 'sab');
+		INSERT INTO metadata_cache (cache_key, payload_json, fetched_at, expires_at) VALUES
+			('movie:download_import_complete:2:SABNZBD_NZO_A', '{"clientId":2,"movieId":10,"downloadId":"SABNZBD_NZO_A","completedAt":"2026-12-10T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_complete:1:UPPER', '{"clientId":1,"movieId":10,"downloadId":"UPPER","completedAt":"2026-12-10T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_complete:1:TABBED', '{"clientId":1,"movieId":11,"downloadId":"Tabbed` + "\\t" + `","completedAt":"2026-12-10T12:00:00Z"}', 'f', '9999'),
+			('movie:download_import_pending:1:PEND', '{"clientId":1,"movieId":11,"downloadId":"Pend"}', 'f', '9999'),
+			('movie:download_import_complete:1:BAD', '{not json', 'f', '9999');
+		INSERT INTO history (movie_id, source_title, quality_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Sab', '{}', 'imported', 'SABnzbd_nzo_a', '{"downloadClientId":"2"}', '2026-12-10T11:00:00Z'),
+			(11, 'Dune.Tabbed', '{}', 'imported', 'Tabbed', '{"downloadClientId":"1"}', '2026-12-10T11:00:00Z'),
+			(11, 'Dune.Hist', '{}', 'imported', ' SABnzbd_nzo_x ', '{"downloadClient":"sab"}', '2026-12-03T00:00:00Z');
+	`
+	upgrade := func(released bool) []string {
+		dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+		raw := openAt(ctx, t, dbPath, "015")
+		if _, err := raw.ExecContext(ctx, legacy); err != nil {
+			t.Fatal(err)
+		}
+		if released {
+			// v0.4.0 ran its own 015 and 016, the last it shipped.
+			body, err := os.ReadFile(filepath.Join("testdata", "v0.4.0-015_movie_jobs.sql"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tv, err := os.ReadFile(filepath.Join("migrations", "016_tv_jobs.sql"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.ExecContext(ctx, string(body)); err != nil {
+				t.Fatalf("apply the released 015: %v", err)
+			}
+			if _, err := raw.ExecContext(ctx, string(tv)); err != nil {
+				t.Fatalf("apply 016: %v", err)
+			}
+			if _, err := raw.ExecContext(ctx, `INSERT INTO schema_migrations VALUES ('015_movie_jobs.sql', ?), ('016_tv_jobs.sql', ?)`, jobsNow, jobsNow); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s, err := store.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("upgrade (released 015: %v): %v", released, err)
+		}
+		defer func() { _ = s.Close() }()
+		rows, err := s.ReaderDB().QueryContext(ctx, `SELECT client_id, download_id, client_download_id, origin, movie_id, state
+			FROM download_jobs ORDER BY client_id, download_id, state`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []string
+		for rows.Next() {
+			var client, movie int64
+			var id, spelling, origin, state string
+			if err := rows.Scan(&client, &id, &spelling, &origin, &movie, &state); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, fmt.Sprintf("%d %q %q %s movie=%d %s", client, id, spelling, origin, movie, state))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	want := []string{
+		`1 "PEND" "Pend" grab movie=11 import_blocked`,
+		`1 "TABBED" "Tabbed" grab movie=11 imported`,
+		`1 "UPPER" "" grab movie=10 imported`,
+		`2 "SABNZBD_NZO_A" "SABnzbd_nzo_a" grab movie=10 imported`,
+		`2 "SABNZBD_NZO_X" "SABnzbd_nzo_x" grab movie=11 imported`,
+	}
+	if got := upgrade(false); !slices.Equal(got, want) {
+		t.Errorf("jobs after upgrading now:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	want = slices.Insert(want, 2, `1 "TABBED\t" "Tabbed\t" grab movie=11 imported`)
+	if got := upgrade(true); !slices.Equal(got, want) {
+		t.Errorf("jobs after upgrading through the released 015:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
