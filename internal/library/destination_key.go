@@ -37,11 +37,22 @@ func (k *DestinationKeys) Key(path string) string {
 	dir := nearestFolder(filepath.Dir(path))
 	r, ok := k.rules[dir]
 	if !ok {
-		r = spellingRules{foldsCase: probeFolds(dir, swapCase), foldsForm: probeFolds(dir, otherForm)}
+		var caseKnown, formKnown bool
+		r, caseKnown, formKnown = ownRulesOf(dir)
+		if !caseKnown {
+			r.foldsCase = probeFolds(dir, swapCase)
+		}
+		if !formKnown {
+			r.foldsForm = probeFolds(dir, otherForm)
+		}
 		k.rules[dir] = r
 	}
 	return r.key(path)
 }
+
+// ownRulesOf returns the rules dir's filesystem states for dir itself, and
+// which of them it states. Tests replace it.
+var ownRulesOf = ownRules
 
 func (r spellingRules) key(path string) string {
 	if r.foldsCase {
@@ -67,14 +78,16 @@ func nearestFolder(dir string) string {
 
 // probeFolds reports whether dir names an entry it holds by the other
 // spelling respell gives. A dir with no such entry is asked about its own
-// name in its parent, only while both are on one device: a mount there may
-// follow other rules. Folding is assumed when nothing tells.
+// name in its parent only where the filesystem keeps one rule for all of a
+// device, and both are on one device: a mount may follow other rules, and
+// a Linux filesystem may fold case in one folder and not its parent.
+// Folding is assumed when nothing tells.
 func probeFolds(dir string, respell func(string) string) bool {
 	if folds, known := probeEntries(dir, respell); known {
 		return folds
 	}
 	parent := filepath.Dir(dir)
-	if parent != dir && sameDevice(dir, parent) {
+	if parentSharesRules && parent != dir && sameDevice(dir, parent) {
 		if folds, known := sameEntry(parent, filepath.Base(dir), respell); known {
 			return folds
 		}
@@ -121,6 +134,11 @@ func sameDevice(a, b string) bool {
 // sameEntry reports whether the entry name of dir is also found by its
 // other spelling, and whether name has one to ask by.
 func sameEntry(dir, name string, respell func(string) string) (same, ok bool) {
+	if !utf8.ValidString(name) {
+		// A filesystem that folds case treats such a name as bytes, which
+		// no other spelling of it can find: it tells nothing.
+		return false, false
+	}
 	other := respell(name)
 	if other == name {
 		return false, false
