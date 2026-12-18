@@ -889,6 +889,9 @@ func (g *Group) validate(ctx context.Context) error {
 		if o.dirMode != nil && o.kind != KindMakeDir {
 			return fmt.Errorf("%s of %q cannot take a directory mode", o.kind, cmp.Or(o.src, o.dst))
 		}
+		if o.beforeCopy != nil && o.kind != KindPlace {
+			return fmt.Errorf("%s of %q cannot take a before-copy check", o.kind, cmp.Or(o.src, o.dst))
+		}
 		if o.kind == KindRemoveDir {
 			if _, _, rel, err := locate(g.j.roots, o.src); err != nil {
 				return err

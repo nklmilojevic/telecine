@@ -25,6 +25,21 @@ func TestIntendRefusesADirectoryModeOnAnythingButMakeDir(t *testing.T) {
 	assertContent(t, old, "old")
 }
 
+func TestIntendRefusesABeforeCopyCheckOnAnythingButPlace(t *testing.T) {
+	e := newRealEnv(t)
+	old := e.write("library/M/old.mkv", "old")
+	g := e.begin()
+	g.Rename(old, e.path("library/M/new.mkv"), fsjournal.BeforeCopy(func(context.Context, int64) error { return nil }))
+	if err := g.Intend(context.Background()); err == nil || !strings.Contains(err.Error(), "before-copy check") {
+		t.Fatalf("intend = %v, want the before-copy check refused", err)
+	}
+	_, _ = g.Close(context.Background())
+	if got := e.statuses(); len(got) != 0 {
+		t.Fatalf("recorded ops: %v", got)
+	}
+	assertContent(t, old, "old")
+}
+
 func TestCreateTempRefusesABaseThatIsAPath(t *testing.T) {
 	e := newRealEnv(t)
 	for _, base := range []string{"", ".", "..", "../downloads/sub", "sub/name"} {
