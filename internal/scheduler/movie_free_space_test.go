@@ -274,6 +274,65 @@ func TestAMovieGrabDefersToTheImportWhenTheReleaseDecidesTheFolder(t *testing.T)
 	}
 }
 
+// A movie with no stored folder is measured where the import puts it: in
+// the folder naming builds below its root, or below the first movie root
+// when it has no root either, and in the file's fixed subfolder there.
+func TestAMovieGrabMeasuresTheFolderTheImportBuildsForAMovieWithoutAPath(t *testing.T) {
+	for _, noRoot := range []bool{false, true} {
+		for _, via := range []string{"search", "rss"} {
+			t.Run(fmt.Sprintf("%s/noRoot=%v", via, noRoot), func(t *testing.T) {
+				ctx := context.Background()
+				st, svc, client, movie, _ := newMovieSearchWorld(t, scheduler.WithFreeSpaceProvider(func(p string) (int64, error) {
+					if filepath.Base(p) == "Extras" {
+						return 1 << 40, nil
+					}
+					return 0, nil
+				}))
+				if err := os.MkdirAll(filepath.Join(movie.Path, "Extras"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				root := movie.RootFolderPath
+				if noRoot {
+					root = ""
+				}
+				if _, err := st.WriterDB().ExecContext(ctx, `UPDATE movies SET path = '', root_folder_path = ? WHERE id = ?`, root, movie.ID); err != nil {
+					t.Fatal(err)
+				}
+				naming := organizer.DefaultNamingConfig()
+				naming.RenameMovies = true
+				naming.MovieFolderFormat = filepath.Base(movie.Path)
+				naming.StandardMovieFormat = "Extras/{Movie CleanTitle}"
+				raw, err := json.Marshal(naming)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.WriterDB().ExecContext(ctx, `INSERT INTO settings (key, value_json, updated_at) VALUES ('naming', ?, 't')
+					ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, string(raw)); err != nil {
+					t.Fatal(err)
+				}
+				var grabbed int
+				if via == "search" {
+					grabbed, err = svc.SearchMovies(ctx, []int64{movie.ID}, false)
+				} else {
+					var res scheduler.RssSyncResult
+					res, err = svc.RssSync(ctx)
+					grabbed, err = res.Grabbed, errors.Join(err, joinedErr(res.GrabErrors))
+				}
+				if err != nil || grabbed != 1 || len(client.snapshotAdded()) != 1 {
+					t.Fatalf("%s = %d, %v (added %v); want the release grabbed, measured in Extras", via, grabbed, err, client.snapshotAdded())
+				}
+			})
+		}
+	}
+}
+
+func joinedErr(msgs []string) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(msgs, "; "))
+}
+
 // A reserve near the largest size the setting allows is compared without
 // overflowing: a copy that does not fit beside it is blocked, however much
 // is free.

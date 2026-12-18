@@ -1867,6 +1867,14 @@ func (imp *Importer) effectiveMappings(ctx context.Context) ([]domain.RemotePath
 // movieFolderPath returns the movie's folder as configured, before any
 // symlink is resolved; "" when none can be built.
 func (imp *Importer) movieFolderPath(movie domain.Movie, roots []string) string {
+	return MovieFolderPath(imp.builder, movie, roots)
+}
+
+// MovieFolderPath is the folder an import puts movie's file in: its stored
+// path, or else the folder b names below its root folder, or below the
+// first of roots, the movie roots, when it has none. It is empty when b
+// names no folder.
+func MovieFolderPath(b *organizer.Builder, movie domain.Movie, roots []string) string {
 	if p := strings.TrimSpace(movie.Path); p != "" {
 		return p
 	}
@@ -1874,7 +1882,7 @@ func (imp *Importer) movieFolderPath(movie domain.Movie, roots []string) string 
 	if baseRoot == "" && len(roots) > 0 {
 		baseRoot = roots[0]
 	}
-	folder := imp.builder.BuildFolderName(movie)
+	folder := b.BuildFolderName(movie)
 	if folder == "" {
 		return ""
 	}
