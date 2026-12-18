@@ -610,6 +610,11 @@ func deletedFile(r release, recycle bool) verifyFunc {
 				continue
 			}
 			if !deleted {
+				// Nothing, whole or partial, at its place in the bin, nor
+				// a full copy under another name.
+				if _, err := os.Lstat(filepath.Join(w.RecycleBin, rel)); !errors.Is(err, fs.ErrNotExist) {
+					problems = append(problems, Problem{name, fmt.Sprintf("in the recycle bin while still catalogued: %v", err)})
+				}
 				stray, err := notInBin(w, name, content)
 				if err != nil {
 					return nil, err
