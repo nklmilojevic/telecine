@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
@@ -333,24 +334,33 @@ func (c *blackholeClient) scanWatchDir(dir, category string) ([]DownloadItem, er
 
 		fullPath := filepath.Join(dir, name)
 		info, infoErr := entry.Info()
-		if infoErr != nil {
+		if errors.Is(infoErr, fs.ErrNotExist) {
+			// Gone since the folder was read.
 			continue
 		}
-		// A folder a downloader is still writing to is listed as
-		// downloading, not left out: an item missing from the listing is
-		// one that is gone, which a removal or a poll may take as removed.
-		partial := entry.IsDir() && dirHasPartialMarker(fullPath)
-
-		size, sizeErr := computeEntrySize(fullPath, info)
-		if sizeErr != nil {
-			continue
+		// A folder a downloader is still writing to, or one that cannot be
+		// read through, as a delete that failed part-way leaves it, is
+		// listed as downloading, not left out: an item missing from the
+		// listing is one that is gone, which a removal or a poll may take
+		// as removed.
+		partial := infoErr != nil || entry.IsDir() && dirHasPartialMarker(fullPath)
+		var size int64
+		if infoErr == nil {
+			var sizeErr error
+			if size, sizeErr = computeEntrySize(fullPath, info); sizeErr != nil {
+				partial = true
+			}
 		}
 
 		title := name
 		if !entry.IsDir() {
 			title = strings.TrimSuffix(name, filepath.Ext(name))
 		}
-		modTime := info.ModTime().UTC()
+		var added *time.Time
+		if info != nil {
+			modTime := info.ModTime().UTC()
+			added = &modTime
+		}
 
 		entryRel := name
 		if category != "" {
@@ -367,7 +377,7 @@ func (c *blackholeClient) scanWatchDir(dir, category string) ([]DownloadItem, er
 			Status:       ItemStatusCompleted,
 			CanMoveFiles: !c.settings.ReadOnly,
 			CanBeRemoved: !c.settings.ReadOnly,
-			AddedAt:      &modTime,
+			AddedAt:      added,
 		})
 		if partial {
 			items[len(items)-1].Status, items[len(items)-1].CanMoveFiles = ItemStatusDownloading, false
