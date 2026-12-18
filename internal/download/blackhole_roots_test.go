@@ -399,3 +399,102 @@ func TestARemovalLooksAtEachPathOnce(t *testing.T) {
 		t.Errorf("the second removal looked at the library %d times, want once", stats[library])
 	}
 }
+
+// mountTable serves mountinfo lines to the guard for one test.
+func mountTable(t *testing.T, lines ...string) {
+	t.Helper()
+	readMountInfo = func() ([]byte, error) { return []byte(strings.Join(lines, "\n") + "\n"), nil }
+	t.Cleanup(func() { readMountInfo = systemMountInfo })
+}
+
+// blackholeAt makes a watch folder holding the item Arrival under dir.
+func blackholeAt(t *testing.T, watch string) domain.DownloadClientConfig {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(watch, "Arrival.2016.1080p"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: watch, WatchFolder: watch, Protocol: domain.ProtocolTorrent}}
+}
+
+// Linux escapes only ASCII space, tab, newline and backslash in a mount
+// point: a no-break space stays in the field, which is still one field.
+func TestAMountPointWithANoBreakSpaceIsReadWhole(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "black\u00a0hole")
+	library := filepath.Join(dir, "library")
+	cfg := blackholeAt(t, watch)
+	mountTable(t,
+		"1 0 0:30 / / rw - overlay overlay rw",
+		"20 1 8:1 /data/media/movies "+library+" rw - ext4 /dev/sda1 rw",
+		"21 1 8:1 /data/media/movies/incoming "+watch+" rw - ext4 /dev/sda1 rw")
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("a watch folder mounted from inside the library, its name holding a no-break space: %v, want it refused", err)
+	}
+}
+
+// A mount over a library folder hides the mounts attached below it: the
+// library path is what the mount on top shows, whatever a hidden mount
+// deeper on the same path shows.
+func TestAMountHiddenByAnOvermountIsNotTheLibrarysOrigin(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	library := filepath.Join(dir, "library")
+	root := filepath.Join(library, "archive")
+	cfg := blackholeAt(t, watch)
+	mountTable(t,
+		"1 0 0:30 / / rw - overlay overlay rw",
+		"20 1 8:1 /old "+library+" rw - ext4 /dev/sda1 rw",
+		"21 20 8:1 /data/media/movies/archive "+root+" rw - ext4 /dev/sda1 rw",
+		// Mounted later over the library folder: 21 is hidden below it.
+		"22 20 8:2 /data/other "+library+" rw - ext4 /dev/sdb1 rw",
+		"23 1 8:2 /data/other/archive/incoming "+watch+" rw - ext4 /dev/sdb1 rw")
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{root}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("a watch folder mounted from inside what the library root shows: %v, want it refused", err)
+	}
+	// A sibling mount deeper than another of the same parent was mounted
+	// first, and is hidden by it: so is its origin.
+	mountTable(t,
+		"1 0 0:30 / / rw - overlay overlay rw",
+		"21 1 8:1 /data/media/movies/archive "+root+" rw - ext4 /dev/sda1 rw",
+		"22 1 8:2 /data/other "+library+" rw - ext4 /dev/sdb1 rw",
+		"23 1 8:2 /data/other/archive/incoming "+watch+" rw - ext4 /dev/sdb1 rw")
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{root}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("a library root under a later mount of its parent: %v, want it refused", err)
+	}
+}
+
+// A library root holds the mounts below it: one of them showing the folder
+// a watch folder is mounted from is library, though the root itself shows
+// another folder.
+func TestAMountBelowALibraryRootIsTheLibrary(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	library := filepath.Join(dir, "library")
+	cfg := blackholeAt(t, watch)
+	lines := []string{
+		"1 0 0:30 / / rw - overlay overlay rw",
+		"20 1 8:1 /data/lib " + library + " rw - ext4 /dev/sda1 rw",
+		"21 20 8:1 /data/media/archive " + filepath.Join(library, "archive") + " rw - ext4 /dev/sda1 rw",
+		"22 1 8:1 /data/media/archive/incoming " + watch + " rw - ext4 /dev/sda1 rw",
+	}
+	mountTable(t, lines...)
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("a watch folder mounted from what a mount below the library root shows: %v, want it refused", err)
+	}
+	// Hidden by a later mount over the root, the nested mount is not the
+	// library's.
+	mountTable(t, append(lines, "23 20 8:3 /fresh "+library+" rw - ext4 /dev/sdc1 rw")...)
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{library}); err != nil {
+		t.Fatalf("a mount hidden below the library root: %v", err)
+	}
+}

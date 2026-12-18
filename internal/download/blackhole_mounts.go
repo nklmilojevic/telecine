@@ -9,9 +9,11 @@ import (
 	"strings"
 )
 
-// mountEntry is one mount as the system lists it: the filesystem's device,
-// the folder of that filesystem it shows, and where it shows it.
+// mountEntry is one mount as the system lists it: its ID and the ID of the
+// mount it is attached to, the filesystem's device, the folder of that
+// filesystem it shows, and where it shows it.
 type mountEntry struct {
+	id, parent       string
 	dev, root, point string
 }
 
@@ -25,13 +27,15 @@ type origin struct {
 var readMountInfo = systemMountInfo
 
 // parseMountInfo reads mountinfo lines: ID, parent ID, major:minor, root,
-// mount point, then options.
+// mount point, then options. Fields are separated by ASCII spaces only:
+// the kernel escapes those, tabs, newlines and backslashes in a path, and
+// leaves any other character, a no-break space too, as it is.
 func parseMountInfo(b []byte) ([]mountEntry, error) {
 	var out []mountEntry
 	sc := bufio.NewScanner(bytes.NewReader(b))
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		f := strings.Fields(sc.Text())
+		f := strings.FieldsFunc(sc.Text(), func(r rune) bool { return r == ' ' })
 		if len(f) == 0 {
 			continue
 		}
@@ -46,7 +50,7 @@ func parseMountInfo(b []byte) ([]mountEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, mountEntry{dev: f[2], root: root, point: point})
+		out = append(out, mountEntry{id: f[0], parent: f[1], dev: f[2], root: root, point: point})
 	}
 	return out, sc.Err()
 }
@@ -85,24 +89,72 @@ func (in *inspection) mountsOnce() ([]mountEntry, error) {
 	return in.mounts, in.mountErr
 }
 
-// originOf is the folder of its filesystem that the mount showing p, the
-// last one mounted over it, shows there. None where no mount is known.
-func originOf(mounts []mountEntry, p string) (origin, bool) {
-	best := -1
+// showing is the mount through which p is reached: from the root mount,
+// each step goes to the mount attached to the current one that p lies
+// in, the one nearest the current mount where several do. A mount
+// attached below another child of the same mount was there first and is
+// hidden by it, and one over its parent's own point hides the rest of its
+// parent; the order of the lines decides nothing. None where no mount is
+// known.
+func showing(mounts []mountEntry, p string) (mountEntry, bool) {
+	ids := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		ids[m.id] = true
+	}
+	cur := -1
 	for i, m := range mounts {
-		if within(p, m.point) && (best < 0 || len(m.point) >= len(mounts[best].point)) {
-			best = i
+		if !ids[m.parent] && within(p, m.point) && (cur < 0 || len(m.point) <= len(mounts[cur].point)) {
+			cur = i
 		}
 	}
-	if best < 0 {
+	if cur < 0 {
+		return mountEntry{}, false
+	}
+	for range mounts {
+		next := -1
+		for i, m := range mounts {
+			if i == cur || m.parent != mounts[cur].id || !within(p, m.point) {
+				continue
+			}
+			if next < 0 || len(m.point) < len(mounts[next].point) {
+				next = i
+			}
+		}
+		if next < 0 {
+			break
+		}
+		cur = next
+	}
+	return mounts[cur], true
+}
+
+// originOf is the folder of its filesystem that the mount showing p shows
+// there. None where no mount is known.
+func originOf(mounts []mountEntry, p string) (origin, bool) {
+	m, ok := showing(mounts, p)
+	if !ok {
 		return origin{}, false
 	}
-	m := mounts[best]
 	rel, err := filepath.Rel(m.point, p)
 	if err != nil {
 		return origin{}, false
 	}
 	return origin{dev: m.dev, path: filepath.Join(m.root, rel)}, true
+}
+
+// mountsBelow are the mounts at or below p that a path reaches, each
+// showing its root there: the hidden ones are left out.
+func mountsBelow(mounts []mountEntry, p string) []origin {
+	var out []origin
+	for _, m := range mounts {
+		if !within(m.point, p) {
+			continue
+		}
+		if top, ok := showing(mounts, m.point); ok && top.id == m.id {
+			out = append(out, origin{dev: m.dev, path: m.root})
+		}
+	}
+	return out
 }
 
 // removedOrigins are, as their filesystems name them, the watch folder,
@@ -124,18 +176,15 @@ func (in *inspection) removedOrigins(watchForms []string, target string) ([]orig
 		}
 	}
 	if target != "" {
-		for _, m := range mounts {
-			if within(m.point, target) {
-				out = append(out, origin{dev: m.dev, path: m.root})
-			}
-		}
+		out = append(out, mountsBelow(mounts, target)...)
 	}
 	return out, nil
 }
 
-// sharesOrigin reports whether a library path, as its filesystem names
-// it, is, holds or lies inside what a removal deletes: two mounts of one
-// filesystem can show the same folder under unrelated paths.
+// sharesOrigin reports whether a library path, or a mount below it, as
+// its filesystem names it, is, holds or lies inside what a removal
+// deletes: two mounts of one filesystem can show the same folder under
+// unrelated paths.
 func (in *inspection) sharesOrigin(forms []string, removed []origin) (bool, error) {
 	if len(removed) == 0 {
 		return false, nil
@@ -145,13 +194,16 @@ func (in *inspection) sharesOrigin(forms []string, removed []origin) (bool, erro
 		return false, err
 	}
 	for _, f := range forms {
-		o, ok := originOf(mounts, filepath.Clean(f))
-		if !ok {
-			continue
+		f = filepath.Clean(f)
+		library := mountsBelow(mounts, f)
+		if o, ok := originOf(mounts, f); ok {
+			library = append(library, o)
 		}
-		for _, r := range removed {
-			if r.dev == o.dev && (within(r.path, o.path) || within(o.path, r.path)) {
-				return true, nil
+		for _, o := range library {
+			for _, r := range removed {
+				if r.dev == o.dev && (within(r.path, o.path) || within(o.path, r.path)) {
+					return true, nil
+				}
 			}
 		}
 	}
