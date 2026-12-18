@@ -173,21 +173,34 @@ func (b *Builder) FileFolderIsReleaseIndependent(movie domain.Movie) bool {
 	movieOnly := b.buildHandlers(movie, domain.MovieFile{}, nil, false, false)
 	// A file with an edition and media info registers every file token.
 	all := b.buildHandlers(movie, domain.MovieFile{Edition: "x", MediaInfo: &domain.MediaInfo{}}, nil, false, true)
-	for _, seg := range segments[:len(segments)-1] {
+	// fileTokens reports whether seg holds a file token, and whether it
+	// holds anything else: text or a movie token.
+	fileTokens := func(seg string) (file, other bool, ok bool) {
+		other = strings.TrimSpace(regexReplaceAll(titleRegex, seg, "")) != ""
 		m, err := titleRegex.FindStringMatch(seg)
 		for ; m != nil && err == nil; m, err = titleRegex.FindNextMatch(m) {
 			key := simplifyToken(m.GroupByName("token").String())
-			if _, fileToken := all[key]; fileToken {
-				if _, ok := movieOnly[key]; !ok {
-					return false
-				}
+			_, known := all[key]
+			_, movieToken := movieOnly[key]
+			switch {
+			case known && !movieToken:
+				file = true
+			case movieToken:
+				other = true
 			}
 		}
-		if err != nil {
+		return file, other, err == nil
+	}
+	for _, seg := range segments[:len(segments)-1] {
+		if file, _, ok := fileTokens(seg); file || !ok {
 			return false
 		}
 	}
-	return true
+	// The file name segment is dropped when it renders empty, and the
+	// folder segment before it names the file instead: one of file tokens
+	// alone can render empty for some files and not others.
+	file, other, ok := fileTokens(segments[len(segments)-1])
+	return ok && (!file || other)
 }
 
 // BuildFolderName renders the relative movie folder name from MovieFolderFormat.
