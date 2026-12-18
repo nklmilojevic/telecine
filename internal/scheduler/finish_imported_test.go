@@ -513,7 +513,11 @@ func TestARetriedSourceCleanupIsNotReportedAsAFileKept(t *testing.T) {
 	if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 {
 		t.Fatalf("poll after the fault = %+v, %v; want the import finished", res, err)
 	}
-	for _, q := range w.svc.ListTVQueue() {
+	queue := w.svc.ListTVQueue()
+	if len(queue) != 1 || queue[0].ID != "SEV-1" {
+		t.Fatalf("queue %+v, want the recovered download", queue)
+	}
+	for _, q := range queue {
 		if len(q.StatusMessages) != 0 {
 			t.Fatalf("queue entry %s says %+v once its cleanup finished, want nothing", q.ID, q.StatusMessages)
 		}
