@@ -15,6 +15,8 @@ go build -o ./bin/telecine ./cmd/telecine
 go run ./qa/sandbox --work-dir /tmp/telecine-qa --telecine-bin ./bin/telecine --control-port 19090
 ```
 
+Telecine runs offline: its requests off this machine go to a proxy that refuses them. Before each start, and each restart, the sandbox turns off every subtitle provider a retained database has enabled, keeping its priority and settings. Enable one again after a restart if a test needs it.
+
 When ready, `qa/sandbox` prints a single `READY {...}` JSON line to stdout and exposes the control API on `http://127.0.0.1:19090`.
 
 The journeys runner drives an installed Chrome or Chromium; `make build-ui` installs only `playwright-core`, not a browser. It defaults to `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, so on Linux or with another install location set `CHROME_PATH` to the browser executable.
@@ -53,7 +55,7 @@ QA_DATA_DIR=/tmp/telecine-qa/config \
 | `POST /_qa/manual/drop` | Drops a real MKV into `<mediaDir>/downloads/<subdir>/<filename>`, returning `{folder, path}`. |
 | `GET /_qa/webhooks` | Lists recorded Chaski webhook deliveries (`{webhooks: [...]}`). |
 | `DELETE /_qa/webhooks` | Clears recorded Chaski webhooks. |
-| `POST /_qa/telecine/restart` | Restarts `bin/telecine` on the same `--data-dir` and ports, waiting for `/ping == 200`. |
+| `POST /_qa/telecine/restart` | Restarts `bin/telecine` on the same `--data-dir` and ports, waiting for `/ping == 200`. Like the first start, it turns off every subtitle provider the database has enabled before Telecine runs; their priority and settings stay. |
 | `GET /_qa/files` | Walks `<mediaDir>` and returns `{files: [{relPath, path, size, inode}]}`. |
 
 ## Hardened Container Verification
