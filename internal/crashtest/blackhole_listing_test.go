@@ -162,9 +162,9 @@ func TestARemovalOfABlackholeItemNotReadyRecordsNothing(t *testing.T) {
 		},
 		Verify: func(context.Context, *World, *store.Store, *Step) ([]Problem, error) {
 			var problems []Problem
-			for _, p := range []string{video, marker} {
-				if _, err := os.Stat(p); err != nil {
-					problems = append(problems, Problem{"blackhole", fmt.Sprintf("%s after the refusals: %v, want it kept", p, err)})
+			for p, want := range map[string]string{video: libraryBytes, marker: ""} {
+				if b, err := os.ReadFile(p); err != nil || string(b) != want {
+					problems = append(problems, Problem{"blackhole", fmt.Sprintf("%s after the refusals: %q, %v; want it kept as it was", p, b, err)})
 				}
 			}
 			return problems, nil
