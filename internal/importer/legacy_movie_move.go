@@ -91,7 +91,7 @@ func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []
 		}
 		lock.Unlock()
 		// A restore that failed may still report a folder its rollback
-		// kept, whose op the journal has closed: nothing else names it.
+		// kept, whose op the journal leaves open for a retry.
 		report.Problems = append(report.Problems, r.Problems...)
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", row.Key, err)
