@@ -184,21 +184,24 @@ func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
 	blocklist := parseBoolQuery(r, "blocklist", false)
 	skipRedownload := parseBoolQuery(r, "skipRedownload", false)
 
-	// A refused item does not stop the others; the response names it.
-	var refused error
+	// A refused item does not stop the others; the response names it. A
+	// failure stops the batch, and its response names the failed item and
+	// those refused before it.
+	var refused []string
 	for _, id := range req.IDs {
 		err := s.service.RemoveTrackedDownload(r.Context(), id, removeFromClient, blocklist, skipRedownload)
 		switch {
 		case err == nil || errors.Is(err, scheduler.ErrTrackedDownloadNotFound):
 		case errors.Is(err, download.ErrWatchFolderInLibrary):
-			refused = errors.Join(refused, fmt.Errorf("queue item %d: %w", id, err))
+			refused = append(refused, fmt.Sprintf("queue item %d: %v", id, err))
 		default:
-			writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
+			refused = append(refused, fmt.Sprintf("queue item %d: %v", id, err))
+			writeError(w, http.StatusInternalServerError, strings.Join(refused, "\n"), s.redactor)
 			return
 		}
 	}
-	if refused != nil {
-		writeError(w, http.StatusConflict, refused.Error(), s.redactor)
+	if len(refused) > 0 {
+		writeError(w, http.StatusConflict, strings.Join(refused, "\n"), s.redactor)
 		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})
