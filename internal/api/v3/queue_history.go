@@ -186,9 +186,16 @@ func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
 
 	// A refused item does not stop the others; the response names it. A
 	// failure stops the batch, and its response names the failed item and
-	// those refused before it.
+	// those refused before it. An item the batch names again is tried
+	// once: a removal done or refused stays so, and a repeat would only
+	// repeat its report.
 	var refused []string
+	tried := make(map[int64]bool, len(req.IDs))
 	for _, id := range req.IDs {
+		if tried[id] {
+			continue
+		}
+		tried[id] = true
 		err := s.service.RemoveTrackedDownload(r.Context(), id, removeFromClient, blocklist, skipRedownload)
 		switch {
 		case err == nil || errors.Is(err, scheduler.ErrTrackedDownloadNotFound):
