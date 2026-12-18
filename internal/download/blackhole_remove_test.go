@@ -3,11 +3,13 @@ package download
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"golang.org/x/sys/unix"
@@ -201,6 +203,7 @@ func resetRemovalSeams(t *testing.T) {
 		afterStaging = func(string) {}
 		afterGraveMade = func(string) {}
 		openHeld = openEntry
+		beforeUnlink = func(string) {}
 		renameExcl = renameNoReplace
 		openDirAt = unix.Openat
 		mountBoundary = systemMountBoundary
@@ -306,10 +309,13 @@ func TestAFileWrittenToAgainAfterTheCheckIsKept(t *testing.T) {
 	wantContent(t, w.item("movie.mkv"), "xmore")
 }
 
-// An entry replaced at its name between its check and its delete is the
-// replacement, which is put back where it was, never deleted; the same for
-// the item itself when it is a single file, and for an empty folder
-// replaced just before its own removal.
+// An entry replaced at its name after the first check, before the item is
+// moved into the private folder, is found there, and the item goes back
+// where it was with the replacement, nothing deleted; the same for the item
+// itself when it is a single file. A folder replaced by another, even one a
+// filesystem gives the freed identity again (ext4 does), differs in time:
+// the replacement is made a clock tick or more after the original, which
+// the setup's wait ensures.
 func TestAnEntryReplacedJustBeforeItsDeleteIsPutBack(t *testing.T) {
 	replace := func(t *testing.T, path, content string) {
 		if err := os.Remove(path); err != nil {
@@ -320,15 +326,10 @@ func TestAnEntryReplacedJustBeforeItsDeleteIsPutBack(t *testing.T) {
 	t.Run("file in the item", func(t *testing.T) {
 		w := newPinnedWorld(t)
 		resetRemovalSeams(t)
-		// A process of the service's own user reaching into the private
-		// folder: no other can.
-		beforeStaging = func(name string) {
-			if name == "movie.mkv" {
-				replace(t, w.live(t, "movie.mkv"), "replacement")
-			}
-		}
-		if err := w.remove(); !errors.Is(err, ErrItemNotReady) {
-			t.Fatalf("removal: %v, want it refused", err)
+		beforeStaging = func(string) { replace(t, w.item("movie.mkv"), "replacement") }
+		err := w.remove()
+		if !errors.Is(err, ErrItemNotReady) || !errors.Is(err, ErrNothingRemoved) {
+			t.Fatalf("removal: %v, want it refused with nothing removed", err)
 		}
 		wantContent(t, w.item("movie.mkv"), "replacement")
 		w.noGrave(t)
@@ -351,12 +352,10 @@ func TestAnEntryReplacedJustBeforeItsDeleteIsPutBack(t *testing.T) {
 		if err := os.Mkdir(w.item("extras"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		time.Sleep(50 * time.Millisecond)
 		var replaced os.FileInfo
-		beforeStaging = func(name string) {
-			if name != "extras" {
-				return
-			}
-			extras := w.live(t, "extras")
+		beforeStaging = func(string) {
+			extras := w.item("extras")
 			if err := os.Remove(extras); err != nil {
 				t.Fatal(err)
 			}
@@ -369,8 +368,8 @@ func TestAnEntryReplacedJustBeforeItsDeleteIsPutBack(t *testing.T) {
 			}
 		}
 		err := w.remove()
-		if err == nil {
-			t.Fatal("removal of a replaced folder succeeded")
+		if err == nil || !errors.Is(err, ErrNothingRemoved) {
+			t.Fatalf("removal of a replaced folder: %v, want it refused with nothing removed", err)
 		}
 		if now, serr := os.Stat(w.item("extras")); serr != nil || !os.SameFile(now, replaced) {
 			t.Errorf("replacement folder: %v, want it kept", serr)
@@ -499,19 +498,31 @@ func TestARemovalSaysWhetherItRemovedAnything(t *testing.T) {
 
 	w = newPinnedWorld(t)
 	writeTestFile(t, w.item("a.nfo"), "a")
-	// Once one file is deleted, an entry appears beside it: the folder
-	// cannot be removed, and the removal stops part-way.
-	staged := 0
-	beforeStaging = func(string) {
-		if staged++; staged == 3 {
-			writeTestFile(t, w.live(t, "z.new"), "new")
+	// A downloader holding the item open from before adds an entry to it
+	// once the deletes started: the item cannot be removed, goes back
+	// where it was, and the removal stops part-way.
+	handle, err := os.Open(w.item())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = handle.Close() }()
+	unlinks := 0
+	beforeUnlink = func(string) {
+		if unlinks++; unlinks == 2 {
+			fd, err := unix.Openat(int(handle.Fd()), "z.new", unix.O_CREAT|unix.O_WRONLY|unix.O_CLOEXEC, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = unix.Close(fd)
 		}
 	}
 	if err := w.remove(); err == nil || errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
 		t.Fatalf("removal stopped part-way: %v, want a failure that removed part of the item", err)
 	}
-	// The entry added stays where it was, its folder with it.
-	wantContent(t, w.item("z.new"), "new")
+	// The entry added stays, its folder back where it was.
+	if _, err := os.Lstat(w.item("z.new")); err != nil {
+		t.Errorf("added entry: %v, want it kept", err)
+	}
 	w.noGrave(t)
 }
 
@@ -551,36 +562,32 @@ func TestARemovalWhosePrivateFolderVanishesKeepsTheItem(t *testing.T) {
 	wantContent(t, w.item("movie.mkv"), "x")
 }
 
-// A replacement staged in place of the entry inspected, whose name is
-// taken again before it can go back, stays in the private folder, which is
-// kept and named by the error; the newer entry keeps the name.
+// An item replaced at its name before its move, whose name is taken again
+// before the replacement can go back, keeps the replacement in the private
+// folder, which is kept and named by the error; the newer entry keeps the
+// name.
 func TestAReplacementWhoseNameIsTakenAgainIsKeptInThePrivateFolder(t *testing.T) {
 	w := newPinnedWorld(t)
 	resetRemovalSeams(t)
-	beforeStaging = func(name string) {
-		if name != "movie.mkv" {
-			return
-		}
-		if err := os.Remove(w.live(t, "movie.mkv")); err != nil {
+	file := filepath.Join(w.downloads, "Dune.2021.1080p.mkv")
+	writeTestFile(t, file, "dune")
+	beforeStaging = func(string) {
+		if err := os.Remove(file); err != nil {
 			t.Fatal(err)
 		}
-		writeTestFile(t, w.live(t, "movie.mkv"), "replacement")
+		writeTestFile(t, file, "replacement")
 	}
-	afterStaging = func(name string) {
-		if name == "movie.mkv" {
-			writeTestFile(t, w.live(t, "movie.mkv"), "newer")
-		}
-	}
-	err := w.remove()
+	afterStaging = func(string) { writeTestFile(t, file, "newer") }
+	err := RemoveItemOutsideRoots(context.Background(), w.client, "Dune.2021.1080p.mkv", []string{w.library})
 	if !errors.Is(err, ErrNothingRemoved) || !RemovalRefused(err) {
 		t.Fatalf("removal: %v, want it refused with nothing removed", err)
 	}
-	wantContent(t, w.item("movie.mkv"), "newer")
+	wantContent(t, file, "newer")
 	graves := w.graves(t)
 	if len(graves) != 1 {
 		t.Fatalf("private folders %v, want the one kept", graves)
 	}
-	kept := filepath.Join(graves[0], "movie.mkv")
+	kept := filepath.Join(graves[0], "Dune.2021.1080p.mkv")
 	wantContent(t, kept, "replacement")
 	if !strings.Contains(err.Error(), kept) {
 		t.Errorf("error %q does not name %s", err, kept)
@@ -618,7 +625,7 @@ func TestAnEntryHeldOpenKeepsItsIdentityFromAReplacement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := &heldEntry{f: held, fp: fingerprintOfStat(&st)}
+		fp := fingerprintOfStat(&st)
 		if err := os.Remove(filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
@@ -627,7 +634,7 @@ func TestAnEntryHeldOpenKeepsItsIdentityFromAReplacement(t *testing.T) {
 		if err := unix.Fstatat(int(parent.Fd()), name, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			t.Fatal(err)
 		}
-		if p.matches(&now) {
+		if isHeld(held, fp, &now) {
 			t.Errorf("folder %v: the replacement %s matches the entry held open", folder, statID(&now))
 		}
 		_ = held.Close()
@@ -765,18 +772,16 @@ func TestARemovalOutOfDescriptorsIsAFailureThatRemovedNothing(t *testing.T) {
 	wantContent(t, w.item("movie.mkv"), "x")
 }
 
-// A folder of the item the removal stopped in, which cannot go back
-// because its name was taken meanwhile, stays in the private folder, and
-// the error says where.
+// An item the removal stopped in, inside the private folder, which cannot
+// go back because its name was taken meanwhile, stays in the private
+// folder, and the error says where.
 func TestAStoppedFolderWhoseNameIsTakenIsReportedWhereItIsKept(t *testing.T) {
 	w := newPinnedWorld(t)
 	resetRemovalSeams(t)
-	beforeStaging = func(name string) {
-		if name != "movie.mkv" {
-			return
-		}
-		// The item is in the private folder: something is added to it,
-		// and a new folder takes its name in the watch folder.
+	afterStaging = func(string) {
+		// The item is in the private folder: something is added to it
+		// through a handle held from before (here, by its path there), and
+		// a new folder takes its name in the watch folder.
 		writeTestFile(t, w.live(t, "new.part"), "partial")
 		if err := os.Mkdir(w.item(), 0o755); err != nil {
 			t.Fatal(err)
@@ -792,46 +797,101 @@ func TestAStoppedFolderWhoseNameIsTakenIsReportedWhereItIsKept(t *testing.T) {
 	}
 	kept := filepath.Join(graves[0], pinnedItem)
 	wantContent(t, filepath.Join(kept, "new.part"), "partial")
+	wantContent(t, filepath.Join(kept, "movie.mkv"), "x")
 	if !strings.Contains(err.Error(), kept) {
 		t.Errorf("error %q does not name %s", err, kept)
 	}
 }
 
-// On a filesystem without a no-replace rename (NFS, CIFS), a folder the
-// removal stopped in still goes back where it was when its name is free.
-func TestAStoppedFolderGoesBackWithoutANoReplaceRename(t *testing.T) {
+// On a filesystem without a no-replace rename (NFS, CIFS), an item the
+// removal stopped in is not moved back by a plain rename, which would
+// replace an empty folder made at its name meanwhile: it stays in the
+// private folder, and the error says where.
+func TestAStoppedFolderIsKeptWithoutANoReplaceRename(t *testing.T) {
 	w := newPinnedWorld(t)
 	resetRemovalSeams(t)
 	renameExcl = func(int, string, int, string) error { return errors.ErrUnsupported }
-	beforeStaging = func(name string) {
-		if name == "movie.mkv" {
-			writeTestFile(t, w.live(t, "new.part"), "partial")
-		}
-	}
-	if err := w.remove(); err == nil {
+	afterStaging = func(string) { writeTestFile(t, w.live(t, "new.part"), "partial") }
+	err := w.remove()
+	if err == nil {
 		t.Fatal("removal succeeded")
 	}
-	wantContent(t, w.item("new.part"), "partial")
-	w.noGrave(t)
+	graves := w.graves(t)
+	if len(graves) != 1 {
+		t.Fatalf("private folders %v, want the one kept", graves)
+	}
+	kept := filepath.Join(graves[0], pinnedItem)
+	wantContent(t, filepath.Join(kept, "new.part"), "partial")
+	wantContent(t, filepath.Join(kept, "movie.mkv"), "x")
+	if !strings.Contains(err.Error(), kept) {
+		t.Errorf("error %q does not name %s", err, kept)
+	}
 }
 
-// Entries named like ones already moved aside are staged under the next
-// free numbered name, however many clash.
+// Folders named alike at every depth are removed, with a no-replace
+// rename or without one: only the item itself is moved into the private
+// folder, which holds nothing else, so no name there clashes.
 func TestEntriesWhoseNamesClashInThePrivateFolderAreRemoved(t *testing.T) {
-	w := newPinnedWorld(t)
-	resetRemovalSeams(t)
-	deep := w.item("Q.0", "Q", "Q")
-	if err := os.MkdirAll(deep, 0o755); err != nil {
+	for name, unsupported := range map[string]bool{"no-replace rename": false, "plain rename": true} {
+		t.Run(name, func(t *testing.T) {
+			w := newPinnedWorld(t)
+			resetRemovalSeams(t)
+			if unsupported {
+				renameExcl = func(int, string, int, string) error { return errors.ErrUnsupported }
+			}
+			deep := w.item("Q.0", "Q", "Q", pinnedItem)
+			if err := os.MkdirAll(deep, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, filepath.Join(deep, "f"), "f")
+			if err := w.remove(); err != nil {
+				t.Fatalf("removal: %v", err)
+			}
+			if _, err := os.Lstat(w.item()); !os.IsNotExist(err) {
+				t.Errorf("item: %v, want it removed", err)
+			}
+			w.noGrave(t)
+		})
+	}
+}
+
+// openDescriptors counts the process's open file descriptors.
+func openDescriptors(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/dev/fd")
+	if err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, filepath.Join(deep, "f"), "f")
+	return len(entries)
+}
+
+// A wide item is removed holding open at once only a few folders, however
+// many entries it has: one per level, the item, and the watch folder and
+// private folder, not one per entry.
+func TestAWideItemIsRemovedWithFewDescriptors(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	for i := range 3 {
+		dir := w.item(fmt.Sprintf("disc%d", i), "VIDEO_TS")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for j := range 300 {
+			writeTestFile(t, filepath.Join(dir, fmt.Sprintf("VTS_%03d.VOB", j)), "v")
+		}
+	}
+	before := openDescriptors(t)
+	most := 0
+	beforeUnlink = func(string) { most = max(most, openDescriptors(t)-before) }
 	if err := w.remove(); err != nil {
 		t.Fatalf("removal: %v", err)
+	}
+	if most == 0 || most > 10 {
+		t.Fatalf("held %d more descriptors at most while deleting 900 files, want a few", most)
 	}
 	if _, err := os.Lstat(w.item()); !os.IsNotExist(err) {
 		t.Errorf("item: %v, want it removed", err)
 	}
-	w.noGrave(t)
 }
 
 // Running out of file descriptors opening the private folder is a failure
