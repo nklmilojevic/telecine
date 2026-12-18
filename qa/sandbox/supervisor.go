@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -137,7 +138,8 @@ func (s *TelecineSupervisor) Start(ctx context.Context) error {
 		return fmt.Errorf("mkdir log dir: %w", err)
 	}
 
-	proxy, stopProxy, err := startRefusingProxy()
+	// Off the ports the child is to listen on.
+	proxy, stopProxy, err := startRefusingProxy(s.port, s.sonarrPort)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("start the offline proxy: %w", err)
@@ -353,8 +355,8 @@ func lookupIn(env []string) func(string) (string, bool) {
 // startRefusingProxy serves, on an ephemeral loopback port the sandbox
 // holds, an HTTP proxy that forwards nothing: every request through it,
 // CONNECT included, is refused. stop closes it.
-func startRefusingProxy() (proxyURL string, stop func(), _ error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+func startRefusingProxy(exclude ...int) (proxyURL string, stop func(), _ error) {
+	ln, err := listenAvoiding(exclude)
 	if err != nil {
 		return "", nil, err
 	}
@@ -367,6 +369,34 @@ func startRefusingProxy() (proxyURL string, stop func(), _ error) {
 	go func() { _ = srv.Serve(ln) }()
 	var once sync.Once
 	return "http://" + ln.Addr().String(), func() { once.Do(func() { _ = srv.Close() }) }, nil
+}
+
+// listenLoopback listens on a free loopback port.
+var listenLoopback = listenOnLoopback
+
+func listenOnLoopback() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
+
+// listenAvoiding listens on a free loopback port other than exclude. A
+// listener given one of those is held until another is found, so the
+// system does not hand the same port out again, then closed.
+func listenAvoiding(exclude []int) (net.Listener, error) {
+	var turnedDown []net.Listener
+	defer func() {
+		for _, l := range turnedDown {
+			_ = l.Close()
+		}
+	}()
+	for range 16 {
+		ln, err := listenLoopback()
+		if err != nil {
+			return nil, err
+		}
+		if addr, ok := ln.Addr().(*net.TCPAddr); !ok || !slices.Contains(exclude, addr.Port) {
+			return ln, nil
+		}
+		turnedDown = append(turnedDown, ln)
+	}
+	return nil, fmt.Errorf("no free loopback port apart from %v", exclude)
 }
 
 // offlineEnv sends every HTTP request of the child that is not to this
