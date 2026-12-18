@@ -554,7 +554,7 @@ func TestAPollCountsItsMovieRetryGrabsBesideAFolderItCannotMeasure(t *testing.T)
 // the release decides.
 func TestAMovieGrabDefersToTheImportWhenAnOptionalReleaseTokenDecidesTheFolder(t *testing.T) {
 	for _, format := range []string{"{MediaInfo VideoDynamicRange}/{Movie Title}", "{MediaInfo VideoDynamicRangeType}/{Movie Title}",
-		"{Custom Format:HDR}/{Movie CleanTitle} ({Release Year})"} {
+		"{Custom Format:HDR}/{Movie CleanTitle} ({Release Year})", "{Movie Title}/_{Quality Real}", "Extras/{Quality Proper}."} {
 		for _, via := range []string{"search", "rss"} {
 			t.Run(fmt.Sprintf("%s/%s", via, format), func(t *testing.T) {
 				ctx := context.Background()
