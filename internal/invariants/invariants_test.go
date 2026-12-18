@@ -350,10 +350,16 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 	// the ones it recorded by receipt (source to episode file).
 	// tvJobFor is tvJob for a grab that targets only some of the planned
 	// videos' episodes.
-	tvJobFor := func(downloadID string, targets []int64, plan map[string][]int64, placed map[string]string, receipts map[string]int64) {
+	// receipt is an import's record of a video it installed: its episode
+	// file, where, and the identity it had there.
+	type receipt struct {
+		fileID        int64
+		dst, identity string
+	}
+	tvJobFor := func(downloadID string, targets []int64, plan map[string][]int64, placed map[string]string, receipts map[string]receipt) {
 		byReceipt := make(map[string]any, len(receipts))
-		for src, fileID := range receipts {
-			byReceipt[src] = map[string]any{"episodeFileId": fileID, "episodeIds": plan[src]}
+		for src, r := range receipts {
+			byReceipt[src] = map[string]any{"episodeFileId": r.fileID, "episodeIds": plan[src], "destination": r.dst, "identity": json.RawMessage(r.identity)}
 		}
 		raw, err := json.Marshal(map[string]any{"episodeIds": targets, "videos": plan, "receipts": byReceipt})
 		if err != nil {
@@ -366,7 +372,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 				VALUES (?, 1, ?, 'series', ?, 'place', ?, ?, ?, 'done', '')`, "g-"+downloadID, id, l.series, src, dst, l.identity(dst))
 		}
 	}
-	tvJob := func(downloadID string, plan map[string][]int64, placed map[string]string, receipts map[string]int64) {
+	tvJob := func(downloadID string, plan map[string][]int64, placed map[string]string, receipts map[string]receipt) {
 		var targets []int64
 		for _, eps := range plan {
 			targets = append(targets, eps...)
@@ -379,19 +385,26 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 	// never took: removing the download deleted it.
 	tvJobFor("EXTRA", packEps, map[string][]int64{"/dl/extra/e1.mkv": packEps, "/dl/extra/e9.mkv": {99}},
 		map[string]string{"/dl/extra/e1.mkv": packPath}, nil)
-	goneFile, goneEps, _ := episode("Andor/Season 01/E02.mkv", "episode two", 2)
-	if err := os.Remove(filepath.Join(l.root, "Andor/Season 01/E02.mkv")); err != nil {
+	goneFile, goneEps, gonePath := episode("Andor/Season 01/E02.mkv", "episode two", 2)
+	// The receipt is whole: only the file is missing.
+	goneReceipt := receipt{goneFile, gonePath, l.identity(gonePath)}
+	if err := os.Remove(gonePath); err != nil {
 		t.Fatal(err)
 	}
-	tvJob("GONE", map[string][]int64{"/dl/gone/e2.mkv": goneEps}, nil, map[string]int64{"/dl/gone/e2.mkv": goneFile})
+	tvJob("GONE", map[string][]int64{"/dl/gone/e2.mkv": goneEps}, nil, map[string]receipt{"/dl/gone/e2.mkv": goneReceipt})
 	tvJob("PARTIAL", map[string][]int64{"/dl/partial/a.mkv": packEps, "/dl/partial/b.mkv": goneEps}, nil, nil)
-	cleaningFile, cleaningEps, _ := episode("Andor/Season 01/E03.mkv", "episode three", 3)
-	tvJob("CLEANING", map[string][]int64{"/dl/cleaning/e3.mkv": cleaningEps}, nil, map[string]int64{"/dl/cleaning/e3.mkv": cleaningFile})
+	cleaningFile, cleaningEps, cleaningPath := episode("Andor/Season 01/E03.mkv", "episode three", 3)
+	tvJob("CLEANING", map[string][]int64{"/dl/cleaning/e3.mkv": cleaningEps}, nil, map[string]receipt{"/dl/cleaning/e3.mkv": {cleaningFile, cleaningPath, l.identity(cleaningPath)}})
 	l.setting(fmt.Sprintf("importer:pending_cleanup:series:%d", l.series), `[{"id":"x","kind":"source","downloadId":"cleaning","path":"/dl/cleaning/e3.mkv"}]`)
 	// A double episode whose file is linked to only one of its two episodes.
-	halfFile, halfEps, _ := episode("Andor/Season 01/E04E05.mkv", "double episode", 4)
+	halfFile, halfEps, halfPath := episode("Andor/Season 01/E04E05.mkv", "double episode", 4)
 	_, otherEps, _ := episode("Andor/Season 01/E05.mkv", "episode five", 5)
-	tvJob("HALF", map[string][]int64{"/dl/half/e4e5.mkv": append(halfEps, otherEps...)}, nil, map[string]int64{"/dl/half/e4e5.mkv": halfFile})
+	tvJob("HALF", map[string][]int64{"/dl/half/e4e5.mkv": append(halfEps, otherEps...)}, nil, map[string]receipt{"/dl/half/e4e5.mkv": {halfFile, halfPath, l.identity(halfPath)}})
+	// A whole receipt of a catalogued, linked file proves its import: the
+	// fixtures' receipts are valid, so each case above fails on its own
+	// reason.
+	receiptFile, receiptEps, receiptPath := episode("Andor/Season 01/E06.mkv", "episode six", 6)
+	tvJob("RECEIPT", map[string][]int64{"/dl/receipt/e6.mkv": receiptEps}, nil, map[string]receipt{"/dl/receipt/e6.mkv": {receiptFile, receiptPath, l.identity(receiptPath)}})
 
 	check := func(removals ...invariants.ClientRemoval) []invariants.Violation {
 		t.Helper()
@@ -414,6 +427,7 @@ func TestClientRemovalNeedsALiveProvenImportOfTheSameGeneration(t *testing.T) {
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "FORGED", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "OTHER", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "HALF", Generation: gen},
+		invariants.ClientRemoval{ClientID: 7, DownloadID: "RECEIPT", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "UNKNOWN"},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "STALE", Generation: gen},
 		invariants.ClientRemoval{ClientID: 7, DownloadID: "USER"},
