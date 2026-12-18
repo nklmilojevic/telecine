@@ -213,13 +213,18 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 	// placement: as ProveEpisodeDownload verifies each, one that no longer
 	// stands, catalogued at its destination and linked, fails the whole
 	// proof. The catalog is checked first, as the importer does: a file
-	// it no longer binds proves nothing, whatever is on disk.
-	prove := func(src, dst, identity string, fileID int64, episodes []int64) (bool, error) {
+	// it no longer binds proves nothing, whatever is on disk. A receipt
+	// stands only by its full content digest; a placement may stand by
+	// the journal's stat identity.
+	prove := func(src, dst, identity string, fileID int64, episodes []int64, receipt bool) (bool, error) {
 		if pathOf[fileID] != dst {
 			return false, nil
 		}
 		if ok, err := linked(fileID, episodes); err != nil || !ok {
 			return false, err
+		}
+		if receipt && !hasContentDigest(identity) {
+			return false, nil
 		}
 		if ok, err := placementStands(ctx, dst, identity); err != nil || !ok {
 			return false, err
@@ -235,7 +240,7 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 		if _, placed := latest[filepath.Clean(src)]; placed {
 			continue
 		}
-		if ok, err := prove(filepath.Clean(src), filepath.Clean(r.Destination), string(r.Identity), r.EpisodeFileID, r.EpisodeIDs); err != nil || !ok {
+		if ok, err := prove(filepath.Clean(src), filepath.Clean(r.Destination), string(r.Identity), r.EpisodeFileID, r.EpisodeIDs, true); err != nil || !ok {
 			return false, nil, err
 		}
 	}
@@ -249,7 +254,7 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 		}
 		// The path may hold another file since, catalogued in its place.
 		dst := filepath.Clean(p.dst)
-		if ok, err := prove(filepath.Clean(p.src), dst, p.identity, fileAt[dst], eps); err != nil || !ok {
+		if ok, err := prove(filepath.Clean(p.src), dst, p.identity, fileAt[dst], eps, false); err != nil || !ok {
 			return false, nil, err
 		}
 	}
@@ -374,6 +379,13 @@ func takenByImport(ctx context.Context, path string, info fs.FileInfo, placed []
 		}
 	}
 	return false, nil
+}
+
+// hasContentDigest reports whether a recorded identity carries a content
+// digest.
+func hasContentDigest(recorded string) bool {
+	var id fsjournal.Identity
+	return json.Unmarshal([]byte(recorded), &id) == nil && id.ContentHash != ""
 }
 
 // placementStands reports whether the file at dst is still the one a

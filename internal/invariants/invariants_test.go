@@ -1138,3 +1138,37 @@ func TestAnUncataloguedPlacementInAnUnreadableFolderIsUnproven(t *testing.T) {
 	}
 	requireViolations(t, l, vs, "I3 client 7 download OLD")
 }
+
+// A receipt proves its video only by a full content digest, as
+// ProveEpisodeDownload verifies receipts: one that pins the catalogued,
+// linked file by its size, time and inode alone leaves the removal
+// unproven. Only a journal placement is proven by those.
+func TestAnEpisodeReceiptWithoutADigestProvesNothing(t *testing.T) {
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	received := l.write("Andor/Season 01/E01.mkv", "episode")
+	fileID := l.episodeFile(received, int64(len("episode")))
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, episode_file_id) VALUES (?, 1, 1, 1, '', '', ?)`, l.series, fileID)
+	var id fsjournal.Identity
+	if err := json.Unmarshal([]byte(l.identity(received)), &id); err != nil {
+		t.Fatal(err)
+	}
+	if id.ContentHash == "" || id.SysID == "" {
+		t.Fatalf("recorded identity %+v, want a digest and an inode to strip", id)
+	}
+	id.ContentHash = ""
+	statOnly, err := json.Marshal(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const src = "/dl/pack/e1.mkv"
+	plan := fmt.Sprintf(`{"episodeIds":[%d],"videos":{%q:[%d]},"receipts":{%q:{"episodeFileId":%d,"episodeIds":[%d],"destination":%q,"identity":%s}}}`,
+		epID, src, epID, src, fileID, epID, received, statOnly)
+	l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'PACK', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, plan)
+	vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "PACK", Generation: gen}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireViolations(t, l, vs, "I3 client 7 download PACK")
+}

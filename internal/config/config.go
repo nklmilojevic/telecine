@@ -81,16 +81,23 @@ func LoadWithEnv(path string, lookupEnv func(string) (string, bool)) (Config, er
 // newly created config file when path does not yet exist. Existing config files and environment
 // overrides are never overwritten on disk.
 func LoadWithEnvAndInit(path string, lookupEnv func(string) (string, bool), init InitOverrides) (Config, error) {
-	return loadWithEnv(path, lookupEnv, init, true)
+	return loadWithEnv(path, lookupEnv, init, true, nil)
+}
+
+// LoadWithEnvAndInitChecked behaves like LoadWithEnvAndInit, calling check
+// with the effective config before the file is written: an error from
+// check is returned and the file is left as it was.
+func LoadWithEnvAndInitChecked(path string, lookupEnv func(string) (string, bool), init InitOverrides, check func(Config) error) (Config, error) {
+	return loadWithEnv(path, lookupEnv, init, true, check)
 }
 
 // ReadWithEnv resolves the effective config without generating a key or writing the file.
 // A missing API key is allowed until initialization.
 func ReadWithEnv(path string, lookupEnv func(string) (string, bool), init InitOverrides) (Config, error) {
-	return loadWithEnv(path, lookupEnv, init, false)
+	return loadWithEnv(path, lookupEnv, init, false, nil)
 }
 
-func loadWithEnv(path string, lookupEnv func(string) (string, bool), init InitOverrides, initialize bool) (Config, error) {
+func loadWithEnv(path string, lookupEnv func(string) (string, bool), init InitOverrides, initialize bool, check func(Config) error) (Config, error) {
 	cfg := Default()
 	fileExists := false
 
@@ -153,6 +160,11 @@ func loadWithEnv(path string, lookupEnv func(string) (string, bool), init InitOv
 
 	if err := cfg.validate(initialize); err != nil {
 		return Config{}, err
+	}
+	if check != nil {
+		if err := check(cfg); err != nil {
+			return Config{}, err
+		}
 	}
 	if path != "" && persistReason != "" {
 		if err := writeConfigAtomic(path, fileCfg); err != nil {

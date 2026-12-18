@@ -165,7 +165,7 @@ func executeImportBazarr(
 		dryRun:             opts.dryRun,
 		dataDirSet:         opts.dataDirSet,
 		telecineDBPathSet:  opts.telecineDBPathSet,
-	}, lookupEnv, false)
+	}, lookupEnv, false, nil)
 	if err != nil {
 		return nil, err
 	}

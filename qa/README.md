@@ -17,7 +17,7 @@ go run ./qa/sandbox --work-dir /tmp/telecine-qa --telecine-bin ./bin/telecine --
 
 Telecine runs with `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` set so that its HTTP and HTTPS requests off this machine go to a proxy that refuses them. This covers every client that uses these settings, including Go's default HTTP transport. It does not cover an indexer that a retained database configures with its own HTTP or SOCKS5 proxy: that client goes through the configured proxy, not the sandbox's. The proxy is not a network boundary. For a run that must be strictly offline, isolate the network as well (for example, run the sandbox in a container with no network). Before each start, and each restart, the sandbox turns off every subtitle provider a retained database has enabled, keeping its priority and settings. Enable one again after a restart if a test needs it.
 
-When ready, `qa/sandbox` prints a single `READY {...}` JSON line to stdout and exposes the control API on `http://127.0.0.1:19090`.
+When ready, `qa/sandbox` prints a single `READY {"controlUrl":...}` line to stdout and exposes the control API on `http://127.0.0.1:19090`. The line holds no credentials: read the sandbox's API key and other state from `GET /_qa/state`.
 
 The journeys runner drives an installed Chrome or Chromium; `make build-ui` installs only `playwright-core`, not a browser. It defaults to `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, so on Linux or with another install location set `CHROME_PATH` to the browser executable.
 

@@ -13,7 +13,8 @@
 -- only when it names one; otherwise both stay unknown (''), so the job reads
 -- them from the client and the release title.
 
--- Every grab in history once, with its client resolved (a positive stored
+-- Every grab in history with a download ID once (one of only blanks ties
+-- it to no job), with its client resolved (a positive stored
 -- ID, else the client of that exact name; a grab of no known client is
 -- nobody's) and its time in a fixed-width form that sorts as it reads:
 -- history writes RFC 3339 with the fraction's trailing zeros dropped.
@@ -27,7 +28,7 @@ CREATE TEMP TABLE m020_grabs (
 );
 
 INSERT INTO m020_grabs (history_id, download_key, movie_id, series_id, client_id, at)
-SELECT h.id, upper(trim(h.download_id)), h.movie_id, h.series_id,
+SELECT h.id, upper(trim(h.download_id, ' ' || char(9) || char(10) || char(13))), h.movie_id, h.series_id,
     CASE
         WHEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER) > 0
             THEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER)
@@ -38,7 +39,8 @@ SELECT h.id, upper(trim(h.download_id)), h.movie_id, h.series_id,
         ELSE substr(h.date, 1, 19) || '.000000000'
     END
 FROM history h
-WHERE h.event_type = 'grabbed' AND json_valid(h.data_json);
+WHERE h.event_type = 'grabbed' AND json_valid(h.data_json)
+  AND trim(h.download_id, ' ' || char(9) || char(10) || char(13)) <> '';
 
 CREATE INDEX m020_grabs_key ON m020_grabs (download_key, client_id, at);
 
@@ -71,6 +73,19 @@ SELECT j.id, j.client_id, j.download_id, j.movie_id, j.series_id,
 FROM download_jobs j
 WHERE j.origin = 'grab' AND j.grab_json IN ('', '{}');
 
+-- Every spelling of each client download ID, by its key: a job's
+-- earlier generation may be spelled with a tab or newline it lacks, or
+-- the other way round.
+CREATE TEMP TABLE m020_spellings (
+    client_id    INTEGER NOT NULL,
+    download_key TEXT    NOT NULL,
+    download_id  TEXT    NOT NULL,
+    PRIMARY KEY (client_id, download_key, download_id)
+);
+
+INSERT OR IGNORE INTO m020_spellings (client_id, download_key, download_id)
+SELECT client_id, upper(trim(download_id, ' ' || char(9) || char(10) || char(13))), download_id FROM download_jobs;
+
 -- A job's generation starts after the latest import of another job of its
 -- client download ID imported before its until_at (or at all, for a job
 -- without one).
@@ -80,7 +95,9 @@ UPDATE m020_jobs SET after = (
                 THEN substr(d.imported_at, 1, 19) || '.' || substr(substr(d.imported_at, 21, length(d.imported_at) - 21) || '000000000', 1, 9)
                 ELSE substr(d.imported_at, 1, 19) || '.000000000' END AS imported
         FROM download_jobs d
-        WHERE d.client_id = m020_jobs.client_id AND d.download_id = m020_jobs.download_id AND d.id <> m020_jobs.job_id
+        WHERE d.client_id = m020_jobs.client_id AND d.id <> m020_jobs.job_id
+          AND d.download_id IN (SELECT s.download_id FROM m020_spellings s
+              WHERE s.client_id = m020_jobs.client_id AND s.download_key = upper(trim(m020_jobs.download_id, ' ' || char(9) || char(10) || char(13))))
           AND d.imported_at IS NOT NULL AND d.imported_at <> ''
     ) o
     WHERE m020_jobs.until_at IS NULL OR o.imported < m020_jobs.until_at
@@ -88,7 +105,7 @@ UPDATE m020_jobs SET after = (
 
 UPDATE m020_jobs SET history_id = (
     SELECT g.history_id FROM m020_grabs g
-    WHERE g.download_key = m020_jobs.download_id AND g.client_id = m020_jobs.client_id
+    WHERE g.download_key = upper(trim(m020_jobs.download_id, ' ' || char(9) || char(10) || char(13))) AND g.client_id = m020_jobs.client_id
       AND (g.movie_id = m020_jobs.movie_id OR g.series_id = m020_jobs.series_id)
       AND (m020_jobs.after IS NULL OR g.at > m020_jobs.after)
       AND (m020_jobs.until_at IS NULL OR g.at <= m020_jobs.until_at)
@@ -118,4 +135,5 @@ SET indexer = CASE WHEN indexer = '' THEN coalesce((SELECT json_extract(h.data_j
 WHERE id IN (SELECT m.job_id FROM m020_jobs m WHERE m.history_id IS NOT NULL);
 
 DROP TABLE m020_jobs;
+DROP TABLE m020_spellings;
 DROP TABLE m020_grabs;
