@@ -155,7 +155,13 @@ func (in *inspection) item(watch, id string) (removedItem, error) {
 	if id == "" {
 		return it, nil
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(watch))
+	abs, err := filepath.Abs(watch)
+	if err != nil {
+		return removedItem{}, err
+	}
+	// Resolved from the absolute path, the item is absolute too, as the
+	// mounts it is compared with are.
+	resolved, err := filepath.EvalSymlinks(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		return it, nil
 	}
