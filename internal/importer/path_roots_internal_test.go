@@ -116,6 +116,33 @@ func TestAnAbsentSeriesRootInsideAMovieRootIsRefused(t *testing.T) {
 	}
 }
 
+// On a filesystem that tells case apart, an existing directory spelled
+// unlike an absent series root is another directory: the root holds no
+// place in it.
+func TestAnExistingDirectorySpelledUnlikeAnAbsentSeriesRootIsNotHeld(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := filepath.Join(base, "media")
+	if err := os.MkdirAll(filepath.Join(media, "tv", "Dune (2021)"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(media, "TV")); err == nil {
+		t.Skip("the filesystem ignores case")
+	}
+	tv := filepath.Join(media, "TV")
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{tv}, filepath.Join(media, "tv", "Dune (2021)", "Dune.mkv")); err != nil {
+		t.Fatalf("movie in the existing folder tv beside the absent series root TV: %v", err)
+	}
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{filepath.Join(tv, "Shows")}, filepath.Join(media, "tv", "shows", "Dune (2021)")); err != nil {
+		t.Fatalf("movie below the existing folder tv beside the absent series root TV/Shows: %v", err)
+	}
+	if _, _, err := EnsureContainedInMovieRoots([]string{media}, []string{filepath.Join(media, "Films", "TV")}, filepath.Join(media, "films", "tv", "Dune (2021)")); !errors.Is(err, ErrPathOutsideAllowedRoot) {
+		t.Fatalf("movie in a folder absent under both spellings: %v, want it refused", err)
+	}
+}
+
 // On a filesystem that ignores case, a destination naming a series root in
 // another case is inside that root, and a movie root registered below it
 // under another case still owns its own files.
