@@ -278,3 +278,64 @@ func TestTheOfflineProxyKeepsOffTheChildsPorts(t *testing.T) {
 	}
 	_ = ln.Close()
 }
+
+// The offline proxy keeps off the control API's port too: the control
+// server binds it only after the child is up.
+func TestTheOfflineProxyKeepsOffTheControlPort(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, ok := taken.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("listener address %v", taken.Addr())
+	}
+	controlPort := addr.Port
+	// The system hands the control port out first.
+	first := true
+	listenLoopback = func() (net.Listener, error) {
+		if first {
+			first = false
+			return taken, nil
+		}
+		return net.Listen("tcp", "127.0.0.1:0")
+	}
+	t.Cleanup(func() { listenLoopback = listenOnLoopback })
+	dir := t.TempDir()
+	seen := filepath.Join(dir, "proxy")
+	binPath := filepath.Join(dir, "record-proxy.sh")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nprintf %s \"$HTTP_PROXY\" > \""+seen+"\"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sup, err := NewTelecineSupervisor(SupervisorConfig{
+		BinPath:     binPath,
+		DataDir:     filepath.Join(dir, "data"),
+		LogPath:     filepath.Join(dir, "telecine.log"),
+		TMDBURL:     "http://127.0.0.1:1",
+		SkyHookURL:  "http://127.0.0.1:1",
+		ControlPort: controlPort,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(context.Background()); err == nil {
+		t.Fatal("the recording child started")
+	}
+	t.Cleanup(func() { _ = sup.Stop() })
+	b, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatalf("the child did not record its proxy: %v", err)
+	}
+	u, err := url.Parse(string(b))
+	if err != nil || u.Port() == "" {
+		t.Fatalf("the child's proxy %q: %v", b, err)
+	}
+	if u.Port() == strconv.Itoa(controlPort) {
+		t.Fatalf("the proxy took the control port %d", controlPort)
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(controlPort)))
+	if err != nil {
+		t.Fatalf("the control port is still held: %v", err)
+	}
+	_ = ln.Close()
+}

@@ -35,8 +35,11 @@ type TelecineSupervisor struct {
 	logPath    string
 	port       int
 	sonarrPort int
-	tmdbURL    string
-	skyhookURL string
+	// controlPort is the sandbox's control API port, bound after the
+	// child starts: nothing the supervisor opens may take it.
+	controlPort int
+	tmdbURL     string
+	skyhookURL  string
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
@@ -58,6 +61,8 @@ type SupervisorConfig struct {
 	LogPath    string
 	TMDBURL    string
 	SkyHookURL string
+	// ControlPort is the port the control API is to listen on.
+	ControlPort int
 }
 
 // NewTelecineSupervisor allocates two free localhost TCP ports and returns an unstarted supervisor.
@@ -78,13 +83,14 @@ func NewTelecineSupervisor(cfg SupervisorConfig) (*TelecineSupervisor, error) {
 	}
 
 	return &TelecineSupervisor{
-		binPath:    cfg.BinPath,
-		dataDir:    cfg.DataDir,
-		logPath:    cfg.LogPath,
-		port:       port,
-		sonarrPort: sonarrPort,
-		tmdbURL:    cfg.TMDBURL,
-		skyhookURL: cfg.SkyHookURL,
+		binPath:     cfg.BinPath,
+		dataDir:     cfg.DataDir,
+		logPath:     cfg.LogPath,
+		port:        port,
+		sonarrPort:  sonarrPort,
+		controlPort: cfg.ControlPort,
+		tmdbURL:     cfg.TMDBURL,
+		skyhookURL:  cfg.SkyHookURL,
 	}, nil
 }
 
@@ -138,8 +144,8 @@ func (s *TelecineSupervisor) Start(ctx context.Context) error {
 		return fmt.Errorf("mkdir log dir: %w", err)
 	}
 
-	// Off the ports the child is to listen on.
-	proxy, stopProxy, err := startRefusingProxy(s.port, s.sonarrPort)
+	// Off the ports the child and the control API are to listen on.
+	proxy, stopProxy, err := startRefusingProxy(s.port, s.sonarrPort, s.controlPort)
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("start the offline proxy: %w", err)
