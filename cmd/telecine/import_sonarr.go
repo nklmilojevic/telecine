@@ -173,6 +173,10 @@ func executeImportSonarr(
 			// waits for the destination's guards too.
 			srcOpts.FromDB, srcOpts.BackupZip = opts.resolveSourcePaths()
 			srcOpts.Redactor = config.NewRedactor(dest.Secrets()...)
+			if readErr = sonarrimport.CheckSourceIsNotTarget(srcOpts.FromDB, strings.TrimSpace(dest.DBPath)); readErr != nil {
+				readErr = srcOpts.Redactor.RedactError(readErr)
+				return
+			}
 			snap, readErr = sonarrimport.ReadSnapshot(ctx, srcOpts)
 		})
 		return readErr
