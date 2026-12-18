@@ -663,6 +663,7 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 
 	planned := make([]plannedEditorUpdate, 0, len(req.MovieIDs))
 	destinations := make(map[string]int64, len(req.MovieIDs))
+	destinationKeys := library.NewDestinationKeys()
 	seenMovieIDs := make(map[int64]struct{}, len(req.MovieIDs))
 	for _, movieID := range req.MovieIDs {
 		if _, dup := seenMovieIDs[movieID]; dup {
@@ -701,7 +702,7 @@ func (s *Server) handleMovieEditorPut(w http.ResponseWriter, r *http.Request) {
 		// fail only after the first moved. Spellings the destination's
 		// filesystem tells apart are different folders.
 		if moveFiles && filepath.Clean(updated.Path) != filepath.Clean(existing.Path) {
-			key := library.DestinationKey(updated.Path)
+			key := destinationKeys.Key(updated.Path)
 			if other, taken := destinations[key]; taken {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("Movies %d and %d would both move to %q", other, updated.ID, updated.Path), s.redactor)
 				return

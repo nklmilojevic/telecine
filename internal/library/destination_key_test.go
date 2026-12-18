@@ -29,7 +29,8 @@ func TestDestinationKeysFollowTheFilesystemsCaseRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	folds := foldsLike(t, root, "Existing", "eXISTING")
-	same := library.DestinationKey(filepath.Join(root, "Dune")) == library.DestinationKey(filepath.Join(root, "dune"))
+	keys := library.NewDestinationKeys()
+	same := keys.Key(filepath.Join(root, "Dune")) == keys.Key(filepath.Join(root, "dune"))
 	if same != folds {
 		t.Fatalf("Dune and dune share a key: %v; the filesystem folds case: %v", same, folds)
 	}
@@ -46,7 +47,8 @@ func TestDestinationKeysFollowTheFilesystemsNormalizationRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	folds := foldsLike(t, root, composed, decomposed)
-	same := library.DestinationKey(filepath.Join(root, "x", composed)) == library.DestinationKey(filepath.Join(root, "x", decomposed))
+	keys := library.NewDestinationKeys()
+	same := keys.Key(filepath.Join(root, "x", composed)) == keys.Key(filepath.Join(root, "x", decomposed))
 	if same != folds {
 		t.Fatalf("the two forms share a key: %v; the filesystem folds them: %v", same, folds)
 	}

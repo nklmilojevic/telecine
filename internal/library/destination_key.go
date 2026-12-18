@@ -4,64 +4,122 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
 
-// DestinationKey returns a key for the folder path names, equal for two
-// paths exactly when the filesystem path is to be made on names them as
-// one folder: spelled alike, or alike but for case where that filesystem
-// folds case, or for Unicode normalization where it does not tell
-// normalization forms apart. Those rules are learnt from the nearest
-// existing folder above path, by asking it for the other spelling of a
-// name it holds. A rule it cannot learn is taken as the strict one for
-// case, which at worst lets two moves pass that collide when made, and the
-// folding one for normalization, which at worst refuses two names no user
-// tells apart.
-func DestinationKey(path string) string {
+// DestinationKeys keys the folders a batch of moves would make, equal for
+// two paths exactly when the filesystem each is made on names them as one
+// folder: spelled alike, or alike but for case where that filesystem folds
+// case, or for Unicode normalization where it does not tell normalization
+// forms apart. Those rules are learnt once per destination folder, from
+// the nearest existing folder above the path, by asking it for the other
+// spelling of a name it holds. A rule it cannot learn is taken as the
+// folding one, which at worst refuses two names that differ only by case
+// or normalization, before anything moves.
+type DestinationKeys struct {
+	rules map[string]spellingRules
+}
+
+type spellingRules struct{ foldsCase, foldsForm bool }
+
+// NewDestinationKeys returns keys for one batch of moves.
+func NewDestinationKeys() *DestinationKeys {
+	return &DestinationKeys{rules: map[string]spellingRules{}}
+}
+
+// Key returns the key of the folder path names.
+func (k *DestinationKeys) Key(path string) string {
 	path = filepath.Clean(path)
-	dir := filepath.Dir(path)
+	dir := nearestFolder(filepath.Dir(path))
+	r, ok := k.rules[dir]
+	if !ok {
+		r = spellingRules{foldsCase: probeFolds(dir, swapCase), foldsForm: probeFolds(dir, otherForm)}
+		k.rules[dir] = r
+	}
+	return r.key(path)
+}
+
+func (r spellingRules) key(path string) string {
+	if r.foldsCase {
+		path = strings.ToLower(path)
+	}
+	if r.foldsForm {
+		path = norm.NFC.String(path)
+	}
+	return path
+}
+
+func nearestFolder(dir string) string {
 	for {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			break
+			return dir
 		}
 		if filepath.Dir(dir) == dir {
-			break
+			return dir
 		}
 		dir = filepath.Dir(dir)
 	}
-	key := path
-	if folds, known := probeSpelling(dir, swapCase); known && folds {
-		key = strings.ToLower(key)
-	}
-	if folds, known := probeSpelling(dir, otherForm); !known || folds {
-		key = norm.NFC.String(key)
-	}
-	return key
 }
 
-// probeSpelling reports whether dir, or failing that its parent, names an
-// entry it holds by the other spelling respell gives, and whether any of
-// its names had another spelling to ask by.
-func probeSpelling(dir string, respell func(string) string) (folds, known bool) {
-	entries, err := os.ReadDir(dir)
-	if err == nil {
-		for _, e := range entries {
-			if f, ok := sameEntry(dir, e.Name(), respell); ok {
-				return f, true
-			}
+// probeFolds reports whether dir names an entry it holds by the other
+// spelling respell gives. A dir with no such entry is asked about its own
+// name in its parent, only while both are on one device: a mount there may
+// follow other rules. Folding is assumed when nothing tells.
+func probeFolds(dir string, respell func(string) string) bool {
+	if folds, known := probeEntries(dir, respell); known {
+		return folds
+	}
+	parent := filepath.Dir(dir)
+	if parent != dir && sameDevice(dir, parent) {
+		if folds, known := sameEntry(parent, filepath.Base(dir), respell); known {
+			return folds
 		}
 	}
-	if parent := filepath.Dir(dir); parent != dir {
-		return sameEntry(parent, filepath.Base(dir), respell)
+	return true
+}
+
+// probeEntries asks dir about the first of its entries that has another
+// spelling, reading it a few entries at a time.
+func probeEntries(dir string, respell func(string) string) (folds, known bool) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false, false
 	}
-	return false, false
+	defer func() { _ = f.Close() }()
+	for {
+		entries, err := f.ReadDir(64)
+		for _, e := range entries {
+			if same, ok := sameEntry(dir, e.Name(), respell); ok {
+				return same, true
+			}
+		}
+		if err != nil {
+			// The end of dir, or a failure reading it: nothing tells.
+			return false, false
+		}
+	}
+}
+
+func sameDevice(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	as, aok := ai.Sys().(*syscall.Stat_t)
+	bs, bok := bi.Sys().(*syscall.Stat_t)
+	return aok && bok && as.Dev == bs.Dev
 }
 
 // sameEntry reports whether the entry name of dir is also found by its
-// other spelling, and whether name has one.
+// other spelling, and whether name has one to ask by.
 func sameEntry(dir, name string, respell func(string) string) (same, ok bool) {
 	other := respell(name)
 	if other == name {

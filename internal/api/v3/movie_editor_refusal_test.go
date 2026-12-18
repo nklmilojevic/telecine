@@ -294,7 +294,9 @@ func TestMovieEditorRefusesABulkMoveOfTwoMoviesToOneFolder(t *testing.T) {
 // Two folders whose names differ only by case move to one new root: they
 // are one folder there only where its filesystem folds case. Where it
 // does, the batch is refused before either moves; where it does not, both
-// move.
+// move. Each host runs the branch of its own filesystem (macOS folds,
+// Linux CI does not); the rules themselves are tested apart from the host
+// in the library.
 func TestMovieEditorMovesCaseDistinctFoldersOnlyWhereTheRootTellsThemApart(t *testing.T) {
 	srv, _ := newTestServer(t, func(sc *ServerConfig, _ *bytes.Buffer) {
 		lib, err := library.NewService(library.ServiceConfig{Store: sc.Store, Organizer: organizer.NewBuilder(organizer.DefaultNamingConfig())})
@@ -369,6 +371,9 @@ func TestMovieEditorMovesCaseDistinctFoldersOnlyWhereTheRootTellsThemApart(t *te
 		m, err := srv.store.ReadQueries().GetMovie(ctx, id)
 		if err != nil || m.Path != folders[i] {
 			t.Fatalf("movie %d path = %q, %v; want it unmoved at %q", id, m.Path, err, folders[i])
+		}
+		if got, err := os.ReadFile(filepath.Join(folders[i], "Dune.mkv")); err != nil || string(got) != fmt.Sprintf("video %d", i) {
+			t.Fatalf("video of movie %d = %q, %v; want it in place", id, got, err)
 		}
 	}
 }
