@@ -880,6 +880,9 @@ func (s *Service) DeleteMovieSubtitle(ctx context.Context, movieID int64, subPat
 		return err
 	}
 	defer lock.Unlock()
+	if err := s.settleBeforeDelete(ctx, lock); err != nil {
+		return err
+	}
 	target, _, _, err := s.buildMovieTarget(ctx, movieID)
 	if err != nil {
 		return err
@@ -924,6 +927,9 @@ func (s *Service) DeleteEpisodeSubtitle(ctx context.Context, episodeID int64, su
 		return err
 	}
 	defer lock.Unlock()
+	if err := s.settleBeforeDelete(ctx, lock); err != nil {
+		return err
+	}
 	// The episode's file may have changed while this waited for the lock:
 	// only the target as it is now owns the subtitle.
 	target, _, _, err := s.buildEpisodeTarget(ctx, episodeID)
