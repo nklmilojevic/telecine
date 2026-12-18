@@ -1023,3 +1023,59 @@ func TestASubtitleDeleteChecksOwnershipAfterSettlingAnEarlierRename(t *testing.T
 		t.Fatalf("%d deletes recorded", n)
 	}
 }
+
+// A scan seen waiting on the series lock read its episode before the
+// series was deleted; once the lock is free it reports the episode gone.
+func TestAnEpisodeScanSeenWaitingOnTheSeriesLockIsNotFoundOnceTheSeriesIsDeleted(t *testing.T) {
+	var removeFails atomic.Bool
+	e := newSubEnv(t, WithFS(hookfs.New(func(op, from, _ string) error {
+		if op == "remove" && strings.Contains(from, fsjournal.HoldDirPrefix) && removeFails.Load() {
+			return errors.New("injected remove failure")
+		}
+		return nil
+	})))
+	lock, err := fsjournal.LockMedia(e.ctx, e.st, fsjournal.Series(e.seriesID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lock.Unlock)
+	scanned := make(chan error, 1)
+	go func() {
+		_, err := e.svc.GetEpisodeSubtitles(e.ctx, e.epID)
+		scanned <- err
+	}()
+	waitCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+	defer cancel()
+	if err := fsjournal.WaitForContention(waitCtx, e.st, fsjournal.Series(e.seriesID)); err != nil {
+		t.Fatalf("the scan did not wait for the series lock: %v", err)
+	}
+	j := fsjournal.New(e.st, fsjournal.OS{}, fsjournal.WithRoots(e.root))
+	g, err := j.Begin(e.ctx, lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(e.epVideo)
+	if err := g.Intend(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(e.ctx, func(q *sqlc.Queries) error { return q.DeleteSeries(e.ctx, e.seriesID) }); err != nil {
+		t.Fatal(err)
+	}
+	removeFails.Store(true)
+	lock.Unlock()
+
+	select {
+	case err := <-scanned:
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetEpisodeSubtitles after its series was deleted = %v; want ErrNotFound", err)
+		}
+	case <-waitCtx.Done():
+		t.Fatal("the scan did not finish")
+	}
+	if open, err := e.st.ReadQueries().ListOpenFileOps(e.ctx); err != nil || len(open) == 0 {
+		t.Fatalf("open ops = %d, %v; want the removal still pending", len(open), err)
+	}
+}
