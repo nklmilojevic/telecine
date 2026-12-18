@@ -141,7 +141,8 @@ CREATE TEMP TABLE m023_spellings (
 );
 
 INSERT OR IGNORE INTO m023_spellings (client_id, download_key, download_id)
-SELECT client_id, upper(trim(download_id, ' ' || char(9) || char(10) || char(13))), download_id FROM download_jobs;
+SELECT client_id, upper(trim(download_id, ' ' || char(9) || char(10) || char(13))), download_id FROM download_jobs
+WHERE client_id IN (SELECT DISTINCT client_id FROM m023_jobs);
 
 UPDATE m023_jobs SET after = (
     SELECT max(o.imported) FROM (
