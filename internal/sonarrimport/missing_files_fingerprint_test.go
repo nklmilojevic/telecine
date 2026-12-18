@@ -57,4 +57,8 @@ func TestMissingFilesFingerprintIsBoundToTheSourceRows(t *testing.T) {
 	if _, err := sonarrimport.Run(ctx, opts); !errors.Is(err, migrationfiles.ErrChangedSincePreview) {
 		t.Fatalf("import after the source row changed: err = %v, want ErrChangedSincePreview", err)
 	}
+	// The refusal changed nothing.
+	if series, err := st.ReadQueries().ListSeries(ctx); err != nil || len(series) != 0 {
+		t.Fatalf("refused import wrote %d series (err=%v), want none", len(series), err)
+	}
 }
