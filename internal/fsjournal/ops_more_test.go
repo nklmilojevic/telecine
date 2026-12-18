@@ -441,3 +441,60 @@ func TestARecycleRefusedBeforeStagingClosesWithoutLookingForAStage(t *testing.T)
 		t.Fatalf("remove op %s, want aborted", got)
 	}
 }
+
+// A refused recycle that removed its recorded staging file but could not
+// flush the bin's folder stays open. The retry finds the file gone and
+// flushes the folder before it closes the op, so a power loss cannot bring
+// the staging file back once nothing records it.
+func TestARefusedRecycleFlushesTheRemovalOfItsStageBeforeClosing(t *testing.T) {
+	e := newFaultEnv(t)
+	ctx := context.Background()
+	e.ffs.WriteFile("/library/M/old.mkv", []byte("old"))
+	e.ffs.WriteFile("/recycle/.keep", nil)
+	j := fsjournal.New(e.st, e.fs, fsjournal.WithRoots("/library", "/downloads", "/recycle"))
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove("/library/M/old.mkv", fsjournal.RecycleTo("/recycle"))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.fs.armAlways("exdev-into", "/recycle")
+	op := opOfKind(t, e.st, "remove")
+	tmp := fsjournal.OpTempPath(op.RecycleTo, op.ID)
+	e.fs.arm("emfile", op.HoldPath)
+	if _, err := g.Finish(ctx); err == nil {
+		t.Fatal("finish copied a held file it could not open")
+	}
+	e.ffs.WriteFile(tmp, nil)
+	e.ffs.WriteFile(op.HoldPath, []byte("rewritten"))
+	e.lock.Unlock()
+	// The staging file goes, but the bin's folder cannot be flushed.
+	e.fs.arm("syncdir", filepath.Dir(tmp))
+	if _, err := e.j.Recover(ctx); err == nil {
+		t.Fatal("recover closed the op with the stage's removal unflushed")
+	}
+	if got := opOfKind(t, e.st, "remove").Status; got == "aborted" {
+		t.Fatalf("remove op %s, want it open for a retry", got)
+	}
+	if _, err := e.j.Recover(ctx); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got := opOfKind(t, e.st, "remove").Status; got != "aborted" {
+		t.Fatalf("remove op %s, want aborted", got)
+	}
+	e.ffs.Crash()
+	if _, ok := e.ffs.Tree()[tmp]; ok {
+		t.Fatalf("the staging file %q came back after a power loss", tmp)
+	}
+	if e.content("/library/M/old.mkv") != sha("rewritten") {
+		t.Fatal("the rewritten file is not back at its path")
+	}
+}

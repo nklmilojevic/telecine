@@ -1082,13 +1082,19 @@ func (j *Journal) removeTemp(o *op, path string) error {
 // op o left, once its recorded identity proves the op made it. A copy
 // cut short before its inode was recorded wrote no byte yet: an empty file
 // at the staging name it recorded holds nothing to keep. Anything else at
-// that name is not the op's own and is left as it is.
+// that name is not the op's own and is left as it is. A stage it
+// recorded that is gone already may be gone by a removal of its own whose
+// flush failed: its folder is flushed again, so the stage cannot come
+// back once nothing records it.
 func (j *Journal) removeRecycleTemp(o *op) error {
 	tmp := o.recycleTmp
 	if tmp == "" {
 		tmp = opTempPath(o.recycle, o.id)
 	}
 	info, ok, err := exists(j.fs, tmp)
+	if err == nil && !ok && (o.recycleTmp != "" || !o.recycleID.isZero()) {
+		return syncNearest(j.fs, filepath.Dir(tmp))
+	}
 	if err != nil || !ok || !info.Mode().IsRegular() {
 		return err
 	}
