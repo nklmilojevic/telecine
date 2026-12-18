@@ -38,8 +38,8 @@ var legalDownloadJobTransitions = map[domain.DownloadJobEvent]map[domain.Downloa
 	// a job no import of which committed is failed (one that imported is
 	// imported again, TestARefusedRemovalLeavesAnImportedJobImported).
 	domain.DownloadJobRemovalRefused: {removalAuthorised: failed},
-	domain.DownloadJobClientFailed:    {grabbed: failed, downloading: failed, completed: failed, importBlocked: failed},
-	domain.DownloadJobFailedCleanup:   {failed: removalAuthorised},
+	domain.DownloadJobClientFailed:   {grabbed: failed, downloading: failed, completed: failed, importBlocked: failed},
+	domain.DownloadJobFailedCleanup:  {failed: removalAuthorised},
 	domain.DownloadJobUserRemove: {
 		grabbed: removalAuthorised, downloading: removalAuthorised, completed: removalAuthorised, importing: removalAuthorised,
 		importBlocked: removalAuthorised, imported: removalAuthorised, failed: removalAuthorised,
