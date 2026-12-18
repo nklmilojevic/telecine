@@ -49,6 +49,13 @@ FROM download_jobs j
 WHERE j.state NOT IN ('removed', 'ignored', 'gone')
 ORDER BY j.added_at, j.id;
 
+-- name: ListDownloadJobQueueKeys :many
+-- Every job, ended ones too, with the first job ever made for its client
+-- download ID: what each job's queue ID is computed from.
+SELECT j.id, j.client_id, j.download_id, CAST((SELECT MIN(f.id) FROM download_jobs f
+    WHERE f.client_id = j.client_id AND f.download_id = j.download_id) AS INTEGER) AS first_id
+FROM download_jobs j;
+
 -- name: TransitionDownloadJob :execrows
 -- The only statement that changes a job's state. It writes what
 -- domain.DownloadJobFacts.Next decided, if the job is still as it was read.

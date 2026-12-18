@@ -3,6 +3,7 @@ package scheduler_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -314,5 +315,62 @@ func TestATVSearchStopsWhenTheQueueCannotBeRead(t *testing.T) {
 	w.exec(`ALTER TABLE download_jobs_unreadable RENAME TO download_jobs`)
 	if grabbed, err := w.svc.SearchEpisodes(w.ctx, []int64{eps[0].ID}, true); err != nil || grabbed != 1 {
 		t.Fatalf("search with the queue readable = %d, %v; want the release grabbed", grabbed, err)
+	}
+}
+
+// A queue ID is never reused: when a later job's ID collides with that of a
+// job that ended, a stale request naming the ended job's entry does not
+// reach the later job, which keeps its item.
+func TestAStaleQueueIDThatCollidesWithALiveJobRemovesNothing(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := openTestStore(t, tmp)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	_, movie := seedTestProfileAndMovie(t, st, filepath.Join(tmp, "movies"), "Dune", 2021, 438631, "tt1160419")
+	row := seedMockDownloadClientRow(t, st, "qbit")
+	client := &mockDownloadClient{cfg: domain.DownloadClientConfig{ID: row.ID, Kind: domain.DownloadClientKindQBittorrent, Name: row.Name, Enabled: true}}
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
+		Store: st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return client, nil },
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two download IDs whose queue IDs collide.
+	seen := map[int64]string{}
+	var ended, later string
+	for i := 0; ended == ""; i++ {
+		id := fmt.Sprintf("H%08d", i)
+		q := scheduler.QueueItemID(row.ID, id)
+		if prior, ok := seen[q]; ok {
+			ended, later = prior, id
+		}
+		seen[q] = id
+	}
+	stale := scheduler.QueueItemID(row.ID, ended)
+	var laterJob int64
+	for i, id := range []string{ended, later} {
+		n := jobs.New{ClientID: row.ID, DownloadID: id, Generation: "gen-" + id, MovieID: movie.ID,
+			Origin: domain.DownloadJobOriginExternal, MediaType: domain.MediaTypeMovie, State: domain.DownloadJobDownloading,
+			ReleaseTitle: "Release." + id, AddedAt: now.Add(time.Duration(i) * time.Minute)}
+		job, err := jobs.Create(ctx, st.WriteQueries(), n, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		laterJob = job.ID
+		if id == ended {
+			if _, err := st.WriterDB().ExecContext(ctx, `UPDATE download_jobs SET state = 'gone' WHERE id = ?`, job.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := svc.RemoveTrackedDownload(ctx, stale, true, false, true); !errors.Is(err, scheduler.ErrTrackedDownloadNotFound) {
+		t.Fatalf("removing the ended job's queue ID: err = %v, want not found", err)
+	}
+	if job, err := st.ReadQueries().GetDownloadJob(ctx, laterJob); err != nil || domain.DownloadJobState(job.State) != domain.DownloadJobDownloading {
+		t.Fatalf("after a stale removal the later job is %s (%v), want downloading", job.State, err)
+	}
+	if removed := client.snapshotRemoved(); len(removed) != 0 {
+		t.Fatalf("client removed %v, want nothing", removed)
 	}
 }

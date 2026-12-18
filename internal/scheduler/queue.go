@@ -168,20 +168,31 @@ func (s *Service) movieQueue(ctx context.Context) ([]domain.TrackedDownload, err
 }
 
 // jobForQueueID finds the live job of mediaType behind a queue id. An id
-// two jobs share names neither.
-func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType, queueID int64) (queueJob, bool, error) {
+// two jobs share names neither, whether both are live or one has ended:
+// a request naming an ended job's entry must not reach a later job whose
+// ID collides with it.
+func (s *Service) jobForQueueID(ctx context.Context, mediaType domain.MediaType, id int64) (queueJob, bool, error) {
 	live, err := s.liveJobs(ctx, mediaType)
 	if err != nil {
 		return queueJob{}, false, err
 	}
 	var found []queueJob
 	for _, job := range live {
-		if job.queueID == queueID {
+		if job.queueID == id {
 			found = append(found, job)
 		}
 	}
 	if len(found) != 1 {
 		return queueJob{}, false, nil
+	}
+	keys, err := s.store.ReadQueries().ListDownloadJobQueueKeys(ctx)
+	if err != nil {
+		return queueJob{}, false, fmt.Errorf("list download job queue IDs: %w", err)
+	}
+	for _, k := range keys {
+		if k.ID != found[0].ID && queueID(sqlc.DownloadJob{ID: k.ID, ClientID: k.ClientID, DownloadID: k.DownloadID}, k.FirstID) == id {
+			return queueJob{}, false, nil
+		}
 	}
 	return found[0], true, nil
 }

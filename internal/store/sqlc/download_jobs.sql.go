@@ -428,6 +428,49 @@ func (q *Queries) GetOpenUnboundDownloadJob(ctx context.Context, arg GetOpenUnbo
 	return i, err
 }
 
+const listDownloadJobQueueKeys = `-- name: ListDownloadJobQueueKeys :many
+SELECT j.id, j.client_id, j.download_id, CAST((SELECT MIN(f.id) FROM download_jobs f
+    WHERE f.client_id = j.client_id AND f.download_id = j.download_id) AS INTEGER) AS first_id
+FROM download_jobs j
+`
+
+type ListDownloadJobQueueKeysRow struct {
+	ID         int64  `json:"id"`
+	ClientID   int64  `json:"client_id"`
+	DownloadID string `json:"download_id"`
+	FirstID    int64  `json:"first_id"`
+}
+
+// Every job, ended ones too, with the first job ever made for its client
+// download ID: what each job's queue ID is computed from.
+func (q *Queries) ListDownloadJobQueueKeys(ctx context.Context) ([]ListDownloadJobQueueKeysRow, error) {
+	rows, err := q.db.QueryContext(ctx, listDownloadJobQueueKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDownloadJobQueueKeysRow{}
+	for rows.Next() {
+		var i ListDownloadJobQueueKeysRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClientID,
+			&i.DownloadID,
+			&i.FirstID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLiveDownloadJobs = `-- name: ListLiveDownloadJobs :many
 SELECT id, client_id, download_id, generation, origin, media_type, movie_id, series_id, episode_ids, season_number, release_title, protocol, indexer, quality_json, size, output_path, grab_json, state, removal, plan_json, status_messages, added_at, created_at, updated_at, imported_at, removed_at, client_download_id FROM download_jobs
 WHERE state NOT IN ('removed', 'ignored', 'gone')
