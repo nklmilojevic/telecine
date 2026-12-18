@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -668,7 +667,7 @@ func TestDeleteMovieDoesNotOpenAFolderToTheRecycleBinsGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		t.Fatalf("recycled folder has mode %v; the bin's group %d is not the folder's group %d", perm, info.Sys().(*syscall.Stat_t).Gid, other)
+		t.Fatalf("recycled folder has mode %v; the bin's group need not be the folder's group %d", perm, other)
 	}
 	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
 }
