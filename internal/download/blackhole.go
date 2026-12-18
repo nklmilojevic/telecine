@@ -443,7 +443,7 @@ func computeEntrySize(path string, info fs.FileInfo) (int64, error) {
 	return total, err
 }
 
-func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, deleteData bool) error {
+func (c *blackholeClient) RemoveItem(ctx context.Context, downloadID string, deleteData bool) error {
 	if c.settings.ReadOnly {
 		return c.scrubber.wrap(ErrReadOnly, "cannot remove item from read-only blackhole client")
 	}
@@ -451,41 +451,9 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 		return nil
 	}
 
-	id := strings.TrimSpace(downloadID)
-	if id == "" {
-		return c.scrubber.wrap(ErrInvalidConfig, "downloadID must not be empty")
-	}
-
-	watch := strings.TrimSpace(c.settings.WatchFolder)
-	if watch == "" {
-		return c.scrubber.wrap(ErrInvalidConfig, "blackhole watch folder is not configured")
-	}
-	cleanWatch := filepath.Clean(watch)
-	if err := ensureDir(cleanWatch); err != nil {
-		return c.scrubber.wrap(ErrInvalidConfig, "blackhole watch folder %q: %s", cleanWatch, err.Error())
-	}
-
-	resolvedWatch, err := filepath.EvalSymlinks(cleanWatch)
-	if err != nil {
-		return c.scrubber.wrapErr(ErrRequestFailed, "resolve blackhole watch folder", err)
-	}
-
-	target, err := removalTarget(resolvedWatch, id)
-	switch {
-	case errors.Is(err, errTargetEscapes):
-		return c.scrubber.wrap(ErrInvalidConfig, "target path escapes blackhole watch folder")
-	case err != nil:
-		return c.scrubber.wrapErr(ErrRequestFailed, "read blackhole watch folder", err)
-	case target == "":
-		return c.scrubber.wrap(ErrNotFound, "blackhole item %q not found", id)
-	}
-	if !targetReady(target) {
-		return c.scrubber.wrap(ErrItemNotReady, "blackhole item %q is being written to again", id)
-	}
-	if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own; the scheduler refuses one overlapping a library root (CheckRemovalOutsideRoots)
-		return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)
-	}
-	return nil
+	// Without library roots the removal still deletes only the tree it
+	// inspected.
+	return c.RemoveItemOutsideRoots(ctx, downloadID, nil)
 }
 
 // errTargetEscapes is a removal target outside the watch folder.
@@ -542,6 +510,7 @@ func (c *blackholeClient) MarkItemAsImported(_ context.Context, _ string) error 
 var (
 	_ Client              = (*blackholeClient)(nil)
 	_ MediaCategoryClient = (*blackholeClient)(nil)
+	_ GuardedRemover      = (*blackholeClient)(nil)
 )
 
 // targetReady reports whether the watch folder entry at target is a ready

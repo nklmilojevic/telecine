@@ -57,17 +57,26 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 		return nil
 	}
 	in := &inspection{stats: map[string]statResult{}}
+	_, err := in.check(watch, strings.TrimSpace(downloadID), roots)
+	return err
+}
+
+// check inspects the item id of the watch folder watch, as RemoveItem
+// finds it, and refuses it, as CheckRemovalOutsideRoots does, where
+// removing it could reach one of roots. It returns what removing it
+// deletes.
+func (in *inspection) check(watch, id string, roots []string) (removedItem, error) {
 	watchForms, err := in.resolvedForms(watch)
 	if err != nil {
-		return uninspected{fmt.Sprintf("blackhole watch folder %q", watch), err}
+		return removedItem{}, uninspected{fmt.Sprintf("blackhole watch folder %q", watch), err}
 	}
-	it, err := in.item(watch, strings.TrimSpace(downloadID))
+	it, err := in.item(watch, id)
 	if err != nil {
-		return uninspected{fmt.Sprintf("blackhole item %q in watch folder %q", downloadID, watch), err}
+		return removedItem{}, uninspected{fmt.Sprintf("blackhole item %q in watch folder %q", id, watch), err}
 	}
 	removed, err := in.removedOrigins(watchForms, it.target)
 	if err != nil {
-		return uninspected{fmt.Sprintf("the mounts of blackhole watch folder %q", watch), err}
+		return removedItem{}, uninspected{fmt.Sprintf("the mounts of blackhole watch folder %q", watch), err}
 	}
 	seen := map[string]bool{}
 	for _, root := range roots {
@@ -78,13 +87,13 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 		seen[root] = true
 		hit, err := in.reaches(watchForms, it, removed, root)
 		if err != nil {
-			return uninspected{fmt.Sprintf("library root %q", root), err}
+			return removedItem{}, uninspected{fmt.Sprintf("library root %q", root), err}
 		}
 		if hit {
-			return fmt.Errorf("%w: %w: blackhole watch folder %q overlaps library root %q; its items are not removed", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, root)
+			return removedItem{}, fmt.Errorf("%w: %w: blackhole watch folder %q overlaps library root %q; its items are not removed", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, root)
 		}
 	}
-	return nil
+	return it, nil
 }
 
 // uninspected is a removal refused because what it would delete, or a
@@ -146,6 +155,17 @@ func missing(err error) bool {
 type removedItem struct {
 	target        string
 	tree, holders map[string]bool
+	// watch is the resolved watch folder and path the entries from it to
+	// the target, the target's last, each with the identity on disk it was
+	// inspected with: what the removal pins and deletes.
+	watch, watchID string
+	path           []pinnedEntry
+}
+
+// pinnedEntry is one entry on the way to a removed item, and its identity
+// on disk when it was inspected.
+type pinnedEntry struct {
+	name, id string
 }
 
 // item finds the tree removing the item id deletes, as RemoveItem finds it.
@@ -172,7 +192,17 @@ func (in *inspection) item(watch, id string) (removedItem, error) {
 	if err != nil || target == "" {
 		return it, err
 	}
-	it.target = target
+	it.target, it.watch = target, resolved
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return removedItem{}, err
+	}
+	it.watchID = identity(info)
+	info, err = os.Lstat(target)
+	if err != nil {
+		return removedItem{}, err
+	}
+	it.path = []pinnedEntry{{name: filepath.Base(target), id: identity(info)}}
 	for p := filepath.Dir(target); within(p, resolved) && p != resolved; p = filepath.Dir(p) {
 		info, err := os.Stat(p)
 		if err != nil {
@@ -181,6 +211,7 @@ func (in *inspection) item(watch, id string) (removedItem, error) {
 		if id := identity(info); id != "" {
 			it.holders[id] = true
 		}
+		it.path = append([]pinnedEntry{{name: filepath.Base(p), id: identity(info)}}, it.path...)
 	}
 	err = filepath.WalkDir(target, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {

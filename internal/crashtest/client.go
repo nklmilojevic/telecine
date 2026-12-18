@@ -186,4 +186,13 @@ func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData
 	return nil
 }
 
+// RemoveItemOutsideRoots checks the item against roots as a blackhole does,
+// then removes it: the fake's files are its own fixture's.
+func (c *FakeClient) RemoveItemOutsideRoots(ctx context.Context, downloadID string, roots []string) error {
+	if err := download.CheckRemovalOutsideRoots(c.cfg, downloadID, roots); err != nil {
+		return err
+	}
+	return c.RemoveItem(ctx, downloadID, true)
+}
+
 func (c *FakeClient) MarkItemAsImported(context.Context, string) error { return nil }

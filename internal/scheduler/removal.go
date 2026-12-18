@@ -61,20 +61,21 @@ func (s *Service) removeAuthorised(ctx context.Context, client download.Client, 
 }
 
 // removeOutsideLibrary asks the client to remove an item with its data.
-// A client that deletes its items' files itself, a blackhole, is checked
-// against the library first, and the check and the delete run holding the
-// store's writes: a root or catalogued file recorded meanwhile commits
-// either before the check, which then refuses, or after the delete.
+// A client that deletes its items' files itself, a blackhole, checks the
+// item against the library and deletes the tree it checked in one
+// operation (download.RemoveItemOutsideRoots), holding the store's
+// writes: a root or catalogued file recorded meanwhile commits either
+// before the check, which then refuses, or after the delete.
 func (s *Service) removeOutsideLibrary(ctx context.Context, client download.Client, downloadID string) error {
-	cfg := client.Config()
-	if !download.RemovesFilesItself(cfg) {
+	if !download.RemovesFilesItself(client.Config()) {
 		return client.RemoveItem(ctx, downloadID, true)
 	}
 	return s.store.HoldWrites(ctx, func() error {
-		if err := s.checkRemovalOutsideLibrary(ctx, cfg, downloadID); err != nil {
+		roots, err := s.libraryPaths(ctx)
+		if err != nil {
 			return err
 		}
-		return client.RemoveItem(ctx, downloadID, true)
+		return download.RemoveItemOutsideRoots(ctx, client, downloadID, roots)
 	})
 }
 
@@ -93,23 +94,35 @@ func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.Dow
 	if !download.RemovesFilesItself(cfg) {
 		return nil
 	}
-	roots, err := s.loadRootFolders(ctx)
+	roots, err := s.libraryPaths(ctx)
 	if err != nil {
 		return err
 	}
+	return download.CheckRemovalOutsideRoots(cfg, downloadID, roots)
+}
+
+// libraryPaths are the paths a client deleting its own files must not
+// reach: the registered and configured roots, the roots catalogued movies
+// and series still name, their own folders, and the folders catalogued
+// files are in.
+func (s *Service) libraryPaths(ctx context.Context) ([]string, error) {
+	roots, err := s.loadRootFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
 	named, err := s.store.ReadQueries().ListCatalogRootFolderPaths(ctx)
 	if err != nil {
-		return fmt.Errorf("list catalogued root folders: %w", err)
+		return nil, fmt.Errorf("list catalogued root folders: %w", err)
 	}
 	folders, err := s.store.ReadQueries().ListCatalogFileFolders(ctx)
 	if err != nil {
-		return fmt.Errorf("list catalogued file folders: %w", err)
+		return nil, fmt.Errorf("list catalogued file folders: %w", err)
 	}
 	media, err := s.store.ReadQueries().ListCatalogMediaFolders(ctx)
 	if err != nil {
-		return fmt.Errorf("list catalogued media folders: %w", err)
+		return nil, fmt.Errorf("list catalogued media folders: %w", err)
 	}
-	return download.CheckRemovalOutsideRoots(cfg, downloadID, slices.Concat(roots, named, folders, media))
+	return slices.Concat(roots, named, folders, media), nil
 }
 
 // removesFilesItself reports whether the job's client deletes its items'
