@@ -56,25 +56,9 @@ func (s *Service) moveMovie(ctx context.Context, lock *fsjournal.MediaLock, movi
 	if err != nil {
 		return false, err
 	}
-	fromInfo, err := os.Lstat(from)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("%w: %w", ErrMovieMoveFailed, err)
-	}
-	if !fromInfo.IsDir() {
-		return false, fmt.Errorf("%w: source %q is not a directory", ErrMovieMoveFailed, from)
-	}
-	sameDir := from == to
-	if toInfo, err := os.Lstat(to); err == nil {
-		if !os.SameFile(fromInfo, toInfo) {
-			return false, fmt.Errorf("%w: destination directory %q already exists", ErrMovieMoveFailed, to)
-		}
-		caseOnly := from != to && filepath.Dir(from) == filepath.Dir(to) && strings.EqualFold(filepath.Base(from), filepath.Base(to))
-		sameDir = !caseOnly
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return false, fmt.Errorf("%w: %w", ErrMovieMoveFailed, err)
+	found, sameDir, err := checkMovieFolders(from, to)
+	if err != nil || !found {
+		return false, err
 	}
 	if sameDir {
 		// Both paths name the folder already; only the catalog changes.
@@ -107,6 +91,35 @@ func (s *Service) moveMovie(ctx context.Context, lock *fsjournal.MediaLock, movi
 	default:
 		return false, fmt.Errorf("%w: %w", ErrMovieMoveFailed, err)
 	}
+}
+
+// checkMovieFolders checks, changing nothing, the folders a move of a
+// movie folder from from to to uses: found is false when from is not
+// there, which leaves nothing to move, and sameDir is true when both
+// paths name the folder already, so only the catalog changes. A source
+// that is not a directory, or another directory at to, is refused.
+func checkMovieFolders(from, to string) (found, sameDir bool, err error) {
+	fromInfo, err := os.Lstat(from)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("%w: %w", ErrMovieMoveFailed, err)
+	}
+	if !fromInfo.IsDir() {
+		return false, false, fmt.Errorf("%w: source %q is not a directory", ErrMovieMoveFailed, from)
+	}
+	sameDir = from == to
+	if toInfo, err := os.Lstat(to); err == nil {
+		if !os.SameFile(fromInfo, toInfo) {
+			return false, false, fmt.Errorf("%w: destination directory %q already exists", ErrMovieMoveFailed, to)
+		}
+		caseOnly := from != to && filepath.Dir(from) == filepath.Dir(to) && strings.EqualFold(filepath.Base(from), filepath.Base(to))
+		sameDir = !caseOnly
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, false, fmt.Errorf("%w: %w", ErrMovieMoveFailed, err)
+	}
+	return true, sameDir, nil
 }
 
 // movieJournal returns the journal movie changes run on, over the root
