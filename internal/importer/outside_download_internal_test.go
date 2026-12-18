@@ -92,3 +92,39 @@ func TestOutsideDownloadRefusesALibraryFolderAliasingADownloadSubdirectory(t *te
 		t.Fatalf("outsideDownload = %v, %v; want a library folder of its own outside the download", outside, err)
 	}
 }
+
+// A proof checks each library file against one listing of the download's
+// directories, not a fresh walk of the download per file.
+func TestADownloadScopeListsTheDownloadOnce(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(base, "downloads", "Severance.S01")
+	library := filepath.Join(base, "tv", "Severance", "Season 01")
+	for _, d := range []string{filepath.Join(release, "Extras"), library} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := os.Stat(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := &downloadScope{source: release, info: info}
+	for i, name := range []string{"E01.mkv", "E02.mkv"} {
+		if outside, err := scope.leaves(filepath.Join(library, name)); err != nil || !outside {
+			t.Fatalf("leaves(%q) = %v, %v; want the library file outside", name, outside, err)
+		}
+		if len(scope.inside) != 2 {
+			t.Fatalf("listed %d directories; want the download and its Extras", len(scope.inside))
+		}
+		if i == 0 {
+			// A directory made after the listing is not seen: the listing
+			// is not repeated.
+			if err := os.Mkdir(filepath.Join(release, "Later"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
