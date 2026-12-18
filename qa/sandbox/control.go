@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// SandboxState is returned by GET /_qa/state and printed as the READY {...} JSON line.
+// SandboxState is returned by GET /_qa/state.
 type SandboxState struct {
 	ControlURL  string      `json:"controlUrl"`
 	TelecineURL string      `json:"telecineUrl"`

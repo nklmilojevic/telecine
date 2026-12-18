@@ -19,7 +19,6 @@ import (
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/parser"
-	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
@@ -866,15 +865,10 @@ func (e *defaultTVCommandExecutor) EnqueueCommand(ctx context.Context, name stri
 // one, however old, newest first, so a caller can tell when nothing is
 // left to run.
 func (e *defaultTVCommandExecutor) ListCommands(ctx context.Context) ([]CommandResource, error) {
-	rows, err := e.s.store.ReadQueries().ListCommands(ctx, sqlc.ListCommandsParams{Limit: 100, Offset: 0})
+	rows, err := e.s.store.ReadQueries().ListRecentAndActiveCommands(ctx, 100)
 	if err != nil {
 		return nil, err
 	}
-	active, err := e.s.store.ReadQueries().ListActiveCommands(ctx)
-	if err != nil {
-		return nil, err
-	}
-	rows = scheduler.WithActiveCommands(rows, active)
 	out := make([]CommandResource, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, sqlcCommandToResource(r))

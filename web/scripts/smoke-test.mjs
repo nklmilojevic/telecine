@@ -313,7 +313,8 @@ async function assertEpisodeFileActionsAfterDeletion(browser) {
 // the page warns with the server's message and still leaves or refreshes.
 // The server answers 202 for a movie or series delete only when it was
 // asked to remove the folder from disk: the dialog's disk checkbox sends
-// deleteFiles=true, and the page then warns with the server's message.
+// deleteFiles=true, and the page then warns with the server's message
+// under a headline that says the disk cleanup is incomplete.
 async function assertDiskDeleteRequestsDeleteFiles(browser) {
 	for (const media of [
 		{ path: '/movies/1', deletePath: '/api/v3/movie/1', title: 'Inception', leave: '/', button: 'Delete movie' },
@@ -338,8 +339,12 @@ async function assertDiskDeleteRequestsDeleteFiles(browser) {
 			await dialog.getByRole('checkbox', { name: /folder.*from disk/i }).check();
 			await dialog.getByRole('button', { name: media.button, exact: true }).click();
 			await page.waitForURL((url) => url.pathname === media.leave);
-			await page.getByText(message, { exact: true }).waitFor({ timeout: 5000 });
+			const toast = page.getByText(message, { exact: true });
+			await toast.waitFor({ timeout: 5000 });
 			assert.deepEqual(requested, ['true'], `${media.path} DELETE deleteFiles`);
+			const headline = await toast.locator('xpath=preceding-sibling::p[1]').textContent();
+			assert.match(headline, /from the library; disk cleanup is incomplete$/, `${media.path} 202 headline`);
+			assert.doesNotMatch(headline, /not all of its files/, `${media.path} 202 headline`);
 		} finally {
 			await page.unrouteAll({ behavior: 'wait' });
 			await page.close();
@@ -347,42 +352,9 @@ async function assertDiskDeleteRequestsDeleteFiles(browser) {
 	}
 }
 
+// A 202 episode file delete left disk work unfinished: the page warns
+// with the server's message.
 async function assertUnfinishedDeleteWarnings(browser) {
-	const fulfillDelete = (page, pathname, message) =>
-		page.route(
-			(url) => url.pathname === pathname,
-			async (route) => {
-				if (route.request().method() !== 'DELETE') return route.fallback();
-				await route.fulfill({ status: 202, json: { message } });
-			}
-		);
-	const cleanupHeadline = /from the library; disk cleanup is incomplete$/;
-
-	for (const media of [
-		{ path: '/movies/1', deletePath: '/api/v3/movie/1', title: 'Inception', leave: '/', button: 'Delete movie' },
-		{ path: '/series/1', deletePath: '/sonarr/api/v3/series/1', title: 'Breaking Bad', leave: '/series', button: 'Delete series' }
-	]) {
-		const page = await browser.newPage();
-		try {
-			const message = `smoke: removing the ${media.title} folder waits for recovery`;
-			await fulfillDelete(page, media.deletePath, message);
-			await page.goto(`${BASE_URL}${media.path}?apikey=${encodeURIComponent(API_KEY)}`);
-			await page.getByRole('heading', { name: media.title }).first().waitFor();
-			await page.locator('main').getByRole('button', { name: 'Delete', exact: true }).click();
-			const dialog = page.getByRole('dialog', { name: `Delete ${media.title}?` });
-			await dialog.getByRole('button', { name: media.button, exact: true }).click();
-			await page.waitForURL((url) => url.pathname === media.leave);
-			const toast = page.getByText(message, { exact: true });
-			await toast.waitFor({ timeout: 5000 });
-			const headline = await toast.locator('xpath=preceding-sibling::p[1]').textContent();
-			assert.match(headline, cleanupHeadline, `${media.path} 202 headline`);
-			assert.doesNotMatch(headline, /not all of its files/, `${media.path} 202 headline`);
-		} finally {
-			await page.unrouteAll({ behavior: 'wait' });
-			await page.close();
-		}
-	}
-
 	const page = await browser.newPage();
 	try {
 		const episodePath = '/sonarr/api/v3/episode';

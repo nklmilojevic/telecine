@@ -598,3 +598,11 @@ func TestATestSplitAcrossPlatformFilesIsKept(t *testing.T) {
 	edited := slices.Concat(at("a/x_linux_test.go", src), at("a/x_darwin_test.go", strings.Replace(src, `"x"`, `"y"`, 1)))
 	checkReport(t, compare(old, edited), 0, map[string][]string{"changed": {"a:p.TestX"}, "added": {"a:p.TestX"}})
 }
+
+// A TestMain whose file dot-imports testing takes a *M: it is the
+// package's startup hook all the same, and stays with its package.
+func TestADotImportedTestMainIsTheStartupHook(t *testing.T) {
+	main := "package p\n\nimport . \"testing\"\n\nfunc TestMain(m *M) { m.Run() }\n"
+	checkReport(t, compare(parse(t, "a", main), parse(t, "b", main)), 0,
+		map[string][]string{"removed": {"a:p.TestMain"}, "added": {"b:p.TestMain"}})
+}

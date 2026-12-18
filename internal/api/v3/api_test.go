@@ -276,6 +276,7 @@ type stubDownloadClient struct {
 	seq      int
 	items    []download.DownloadItem
 	removed  []string
+	listings int
 }
 
 func (c *stubDownloadClient) Config() domain.DownloadClientConfig { return c.cfg }
@@ -323,6 +324,7 @@ func (c *stubDownloadClient) Add(_ context.Context, req download.AddRequest) (st
 func (c *stubDownloadClient) GetItems(_ context.Context) ([]download.DownloadItem, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.listings++
 	if c.failList {
 		return nil, errors.New("download client is down")
 	}
