@@ -172,7 +172,7 @@ func executeImportSonarr(
 			// Telling a backup ZIP from a database opens the source, so it
 			// waits for the destination's guards too.
 			srcOpts.FromDB, srcOpts.BackupZip = opts.resolveSourcePaths()
-			srcOpts.Redactor = config.NewRedactor(dest.Secrets()...)
+			srcOpts.Redactor = config.NewRedactor(append(dest.Secrets(), srcOpts.FromAPIKey)...)
 			if readErr = sonarrimport.CheckSourceIsNotTarget(srcOpts.FromDB, strings.TrimSpace(dest.DBPath)); readErr != nil {
 				readErr = srcOpts.Redactor.RedactError(readErr)
 				return
