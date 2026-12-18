@@ -33,10 +33,10 @@ type PendingRemovals struct {
 	loaded  bool
 	refresh bool
 
-	removedAt   map[string]bool    // src of a removal or unapplied rename, as spelled
+	removedAt   map[string]bool    // src or hold of a removal, or src of an unapplied rename, as spelled
 	undoneAt    map[string]bool    // dst of an uncommitted op, as spelled
 	movedInto   map[string]bool    // dst or unapplied src folder of an uncommitted move_dir, as spelled
-	removedIn   map[dirID][]string // src of a removal or unapplied rename, by its folder on disk
+	removedIn   map[dirID][]string // the same, by its folder on disk
 	undoneIn    map[dirID][]string // dst of an uncommitted op, by its folder on disk
 	movedFolder map[dirID][]string // dst or unapplied src of an uncommitted move_dir, by the folder it named on disk
 	// unplaced holds the ops whose folder was not on disk when they were
@@ -84,6 +84,14 @@ func (p *PendingRemovals) load(ctx context.Context) error {
 	p.removedIn, p.undoneIn, p.movedFolder = map[dirID][]string{}, map[dirID][]string{}, map[dirID][]string{}
 	p.unplaced = nil
 	for _, op := range ops {
+		if holds(op) {
+			p.removedAt[op.HoldPath] = true
+			if id, ok := idOf(filepath.Dir(op.HoldPath)); ok {
+				p.removedIn[id] = append(p.removedIn[id], op.HoldPath)
+			} else {
+				p.unplaced = append(p.unplaced, op)
+			}
+		}
 		switch {
 		case removes(op):
 			p.removedAt[op.Src] = true
@@ -156,7 +164,7 @@ func (p *PendingRemovals) Refuse(ctx context.Context, path string) error {
 	}
 	removed, undone := p.removedHere(names), p.undoneHere(names)
 	for _, op := range p.unplaced {
-		removed = removed || removes(op) && sameEntry(names, op.Src)
+		removed = removed || removes(op) && sameEntry(names, op.Src) || holds(op) && sameEntry(names, op.HoldPath)
 		undone = undone || undoable(op) && (sameEntry(names, op.Dst) || op.Kind == "move_dir" && below(names, op.Dst))
 	}
 	if removed {
@@ -236,6 +244,17 @@ func removes(op sqlc.FileOp) bool {
 	switch op.Kind {
 	case "retire", "remove", "remove_source":
 		return (op.Status == "applied" || op.Status == "intent") && (op.Kind != "retire" || op.Src != op.Dst)
+	}
+	return false
+}
+
+// holds reports an open op that parks its file in a hold, whence it
+// removes or recycles it, or, for an upgrade in place, restores it on a
+// rollback: either takes the file from the hold.
+func holds(op sqlc.FileOp) bool {
+	switch op.Kind {
+	case "retire", "remove", "remove_source":
+		return (op.Status == "applied" || op.Status == "intent") && op.HoldPath != ""
 	}
 	return false
 }
