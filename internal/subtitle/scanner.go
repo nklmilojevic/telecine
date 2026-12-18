@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 )
@@ -212,8 +211,9 @@ func sidecarSuffix(videoStem, subNameNoExt string) (string, bool) {
 // dot.
 func SidecarSuffix(videoStem, subNameNoExt string) (string, bool) {
 	lowerStem := strings.ToLower(videoStem)
+	// The stem can only end where the rest starts: at a dot or the end.
 	for i := range len(subNameNoExt) + 1 {
-		if i < len(subNameNoExt) && !utf8.RuneStart(subNameNoExt[i]) {
+		if i < len(subNameNoExt) && subNameNoExt[i] != '.' {
 			continue
 		}
 		if strings.ToLower(subNameNoExt[:i]) != lowerStem {

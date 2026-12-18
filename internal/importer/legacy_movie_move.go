@@ -90,10 +90,12 @@ func (imp *Importer) convertLegacyMovieMoves(ctx context.Context, rootFolders []
 			r, err = imp.convertLegacyMovieMove(ctx, j, lock, row.Key, rec, legacyRoots{configured: rootFolders, all: roots})
 		}
 		lock.Unlock()
+		// A restore that failed may still report a folder its rollback
+		// kept, whose op the journal leaves open for a retry.
+		report.Problems = append(report.Problems, r.Problems...)
 		if err != nil {
 			return report, fmt.Errorf("convert %s: %w", row.Key, err)
 		}
-		report.Problems = append(report.Problems, r.Problems...)
 	}
 	return report, nil
 }
@@ -306,12 +308,10 @@ func (imp *Importer) convertLegacyMovieMove(ctx context.Context, j *fsjournal.Jo
 				return r, false, err
 			}
 		}
-		err := moveDirBack(ctx, j, lock, from, to, commit)
-		if errors.Is(err, errors.ErrUnsupported) {
-			r, err := retain(from, fmt.Sprintf("cannot restore %q to %q: the filesystem cannot rename a folder without replacing what is there", from, to))
-			return r, false, err
-		}
-		return fsjournal.Report{}, err == nil, err
+		// A restore that rolls back cleanly, as on a filesystem that cannot
+		// rename a folder without replacing what is there, keeps the record.
+		r, err := moveDirBack(ctx, j, lock, from, to, commit)
+		return r, err == nil && len(r.Problems) == 0, err
 	}
 	// keepSelf keeps path, guarding it by its own path, not the folder the
 	// catalog names: recovery verified that folder.
@@ -648,25 +648,43 @@ func isDir(path string, dev, ino uint64, known bool) bool {
 }
 
 // moveDirBack renames the folder at from back to to as a journal group,
-// running commit in its commit transaction.
-func moveDirBack(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, from, to string, commit func(q *sqlc.Queries) error) error {
+// running commit in its commit transaction. A restore that fails before its
+// commit and rolls back cleanly, on a folder holding a file the service
+// cannot read or a filesystem without a no-replace rename, keeps the record
+// and is reported for the next start rather than stopping this one.
+func moveDirBack(ctx context.Context, j *fsjournal.Journal, lock *fsjournal.MediaLock, from, to string, commit func(q *sqlc.Queries) error) (fsjournal.Report, error) {
 	g, err := j.Begin(ctx, lock, 0)
 	if err != nil {
-		return err
+		return fsjournal.Report{}, err
 	}
-	defer func() { _, _ = g.Close(context.WithoutCancel(ctx)) }()
+	closed := false
+	defer func() {
+		if !closed {
+			_, _ = g.Close(context.WithoutCancel(ctx))
+		}
+	}()
+	undo := func(err error) (fsjournal.Report, error) {
+		closed = true
+		report, cerr := g.Close(context.WithoutCancel(ctx))
+		if cerr != nil || len(report.Problems) != 0 {
+			return report, errors.Join(err, cerr)
+		}
+		return fsjournal.Report{Problems: []fsjournal.Problem{{Path: from, Retry: true,
+			Reason: fmt.Sprintf("could not move the movie's folder back from %q to %q, so its move record is kept for the next start: %v", from, to, err)}}}, nil
+	}
 	g.MoveDir(from, to)
 	if err := g.Intend(ctx); err != nil {
-		return err
+		return undo(err)
 	}
 	if err := g.Apply(ctx); err != nil {
-		return err
+		return undo(err)
 	}
 	if err := g.Commit(ctx, commit); err != nil {
-		return err
+		return undo(err)
 	}
+	closed = true
 	_, err = g.Finish(ctx)
-	return err
+	return fsjournal.Report{}, err
 }
 
 // treeRemovals removes the tree at root file by file, each file only once

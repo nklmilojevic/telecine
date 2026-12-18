@@ -28,6 +28,19 @@ UPDATE file_ops SET dst_identity = ? WHERE id = ? AND status = 'intent';
 -- name: SetFileOpRecycleIdentity :execrows
 UPDATE file_ops SET recycle_identity = ? WHERE id = ? AND status = 'applied';
 
+-- name: ListOpenRecycleTargets :many
+-- Recycle targets of open ops of any group. The journal compares them
+-- with the names it chooses without case, as a bin on a case-insensitive
+-- filesystem has one entry for names that differ only in case.
+SELECT recycle_to FROM file_ops
+WHERE status IN ('intent', 'applied') AND recycle_to <> '';
+
+-- name: SetFileOpRecycleTarget :execrows
+-- Points a committed recycle at a new free name after another file took
+-- its target; the copy recorded for the old target no longer applies.
+UPDATE file_ops SET recycle_to = ?, recycle_identity = '{}'
+WHERE id = ? AND status = 'applied';
+
 -- name: MarkFileOpDone :execrows
 UPDATE file_ops SET status = 'done', finished_at = ?
 WHERE id = ? AND status = 'applied';
@@ -71,6 +84,12 @@ ORDER BY f.id;
 -- Retirements and removals of the file at src that the journal did not do.
 SELECT COUNT(*) FROM file_ops
 WHERE src = ? AND kind IN ('retire', 'remove') AND status = 'aborted';
+
+-- name: ListOpenFileOpsUnordered :many
+-- Every open op, read through the open-ops index alone: unlike
+-- ListOpenFileOps it is not ordered, which would read the whole journal.
+SELECT * FROM file_ops
+WHERE status IN ('intent', 'applied');
 
 -- name: ListKeptByLegacyRecoveryForMedia :many
 -- Every path recovery kept in a group where it kept a folder naming the

@@ -1278,6 +1278,10 @@ func applyMovieFiles(
 		byMovie[r.MovieID] = append(byMovie[r.MovieID], r)
 	}
 
+	pending := migrationfiles.NewPendingRemovals(q)
+	if dryRun {
+		pending = migrationfiles.NewPreviewPendingRemovals(q)
+	}
 	for _, mf := range snap.MovieFiles {
 		report.MovieFiles.Total++
 		telecineMovieID, ok := movieIDMap[mf.MovieID]
@@ -1347,6 +1351,9 @@ func applyMovieFiles(
 				report.MovieFiles.Unchanged++
 				continue
 			}
+			if err := pending.Refuse(ctx, fullPath); err != nil {
+				return err
+			}
 			if !dryRun {
 				upd, uerr := q.UpdateMovieFile(ctx, sqlc.UpdateMovieFileParams{
 					ID:               matched.ID,
@@ -1371,6 +1378,9 @@ func applyMovieFiles(
 			continue
 		}
 
+		if err := pending.Refuse(ctx, fullPath); err != nil {
+			return err
+		}
 		if !dryRun {
 			created, cerr := q.CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
 				MovieID:          telecineMovieID,
@@ -2086,3 +2096,7 @@ func boolToInt64(b bool) int64 {
 	}
 	return 0
 }
+
+// ErrRemovalPending is migrationfiles.ErrRemovalPending: a migrated movie
+// file a pending journal op still removes or can undo.
+var ErrRemovalPending = migrationfiles.ErrRemovalPending

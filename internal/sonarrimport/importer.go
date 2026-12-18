@@ -32,18 +32,15 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if opts.TargetStore != nil {
 		effectiveTargetPath = opts.TargetStore.Path()
 	}
-	if strings.TrimSpace(opts.FromDB) != "" && effectiveTargetPath != "" {
-		same, err := isSameSQLiteFile(opts.FromDB, effectiveTargetPath)
-		if err != nil {
-			return nil, redactErr(opts.Redactor, fmt.Errorf("compare source and target DB paths: %w", err))
-		}
-		if same {
-			return nil, redactErr(opts.Redactor, errors.New("source Sonarr DB and target Telecine DB refer to the same file"))
-		}
+	if err := CheckSourceIsNotTarget(opts.FromDB, effectiveTargetPath); err != nil {
+		return nil, redactErr(opts.Redactor, err)
 	}
 
-	snap, err := readSnapshot(ctx, opts)
-	if err != nil {
+	var snap Snapshot
+	var err error
+	if opts.Snapshot != nil {
+		snap = *opts.Snapshot
+	} else if snap, err = readSnapshot(ctx, opts); err != nil {
 		return nil, redactErr(opts.Redactor, err)
 	}
 
@@ -65,6 +62,22 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, redactErr(opts.Redactor, err)
 	}
 	return rep, nil
+}
+
+// CheckSourceIsNotTarget refuses a source Sonarr DB that is the target
+// Telecine DB's file. Either path empty passes.
+func CheckSourceIsNotTarget(fromDB, targetDB string) error {
+	if strings.TrimSpace(fromDB) == "" || targetDB == "" {
+		return nil
+	}
+	same, err := isSameSQLiteFile(fromDB, targetDB)
+	if err != nil {
+		return fmt.Errorf("compare source and target DB paths: %w", err)
+	}
+	if same {
+		return errors.New("source Sonarr DB and target Telecine DB refer to the same file")
+	}
+	return nil
 }
 
 func isSameSQLiteFile(a, b string) (bool, error) {
@@ -1462,6 +1475,10 @@ func applyEpisodeFiles(
 
 	idMap = make(map[int64]int64, len(snap.EpisodeFiles))
 
+	pending := migrationfiles.NewPendingRemovals(q)
+	if dryRun {
+		pending = migrationfiles.NewPreviewPendingRemovals(q)
+	}
 	for _, ef := range snap.EpisodeFiles {
 		report.Counts.EpisodeFiles.Total++
 		telecineSeriesID, ok := seriesIDMap[ef.SeriesID]
@@ -1536,6 +1553,9 @@ func applyEpisodeFiles(
 				report.Counts.EpisodeFiles.Unchanged++
 				continue
 			}
+			if err := pending.Refuse(ctx, fullPath); err != nil {
+				return nil, nil, err
+			}
 			if !dryRun {
 				upd, uerr := q.UpdateEpisodeFile(ctx, sqlc.UpdateEpisodeFileParams{
 					ID:               matched.ID,
@@ -1560,6 +1580,9 @@ func applyEpisodeFiles(
 			continue
 		}
 
+		if err := pending.Refuse(ctx, fullPath); err != nil {
+			return nil, nil, err
+		}
 		var assignedID int64
 		_, idUsed := usedIDs[ef.ID]
 		useExplicitID := efEmpty && ef.ID > 0 && !idUsed
@@ -2535,3 +2558,7 @@ func boolToInt64(b bool) int64 {
 	}
 	return 0
 }
+
+// ErrRemovalPending is migrationfiles.ErrRemovalPending: a migrated episode
+// file a pending journal op still removes or can undo.
+var ErrRemovalPending = migrationfiles.ErrRemovalPending

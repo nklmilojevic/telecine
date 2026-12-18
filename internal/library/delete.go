@@ -8,7 +8,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/nklmilojevic/telecine/internal/fsjournal"
 	"github.com/nklmilojevic/telecine/internal/importer"
@@ -16,16 +19,27 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
+// ErrDeleteUnfinished means a delete committed its catalog change, so the
+// record is gone, but did not finish on disk: the journal kept a file it
+// refused to change, or the rest of the removal waits for recovery.
+var ErrDeleteUnfinished = errors.New("deleted from the catalog, but not yet from disk")
+
 // deletion is a catalog change and the file, or the folder when folder is
-// set, it deletes from disk: target, below one of roots, moved into bin
-// when one is set.
+// set, it deletes from disk: target, below one of roots, moved into the bin
+// bin resolves to when there is one.
 type deletion struct {
-	st     *store.Store
-	fs     fsjournal.FS
-	clock  func() time.Time
-	lock   *fsjournal.MediaLock
-	roots  []string
-	bin    string
+	st    *store.Store
+	fs    fsjournal.FS
+	clock func() time.Time
+	lock  *fsjournal.MediaLock
+	roots []string
+	// bin resolves the recycle bin, "" for none. It is read only when the
+	// target exists, so a bad setting never blocks forgetting a file that
+	// is already gone.
+	bin func() (string, error)
+	// media is the media's folder, which a rescan walks; the bin must not
+	// be in it. A folder delete's target is its media folder.
+	media  string
 	target string
 	folder bool
 	commit func(q *sqlc.Queries) error
@@ -36,10 +50,10 @@ type deletion struct {
 // missing; recovery finishes a delete the commit started. A folder goes
 // file by file, then its directories, deepest first. A target already gone
 // is only committed. Before the commit it refuses a target outside roots,
-// whatever the bin holds, and one the service could not remove. Once
-// committed, the delete has happened: a cleanup that could not finish is
-// logged and left to recovery, and a file the journal refused to move is
-// reported.
+// whatever the bin holds, one the service could not remove, and a recycle
+// it could not finish. Once committed, the delete has happened: a cleanup
+// that could not finish, or a file the journal refused to move, is
+// reported as ErrDeleteUnfinished.
 func (d deletion) run(ctx context.Context) error {
 	info, err := os.Lstat(d.target)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -53,47 +67,103 @@ func (d deletion) run(ctx context.Context) error {
 	case !d.folder && !info.Mode().IsRegular():
 		return fmt.Errorf("refusing to delete %q: it is not a regular file", d.target)
 	}
-	if _, _, err := importer.EnsureContainedInAny(d.roots, d.target); err != nil {
+	// The journal walks paths without following symlinks: it gets the
+	// target as its parent folders resolve, once they are proven inside a
+	// root. Lstat above already refused a symlink as the target itself.
+	target, root, err := importer.EnsureContainedInAny(d.roots, d.target)
+	if err != nil {
 		return fmt.Errorf("delete %q: %w", d.target, err)
 	}
-	if reason, err := fsjournal.Unremovable(d.target, fsjournal.SameMount); err != nil {
-		return fmt.Errorf("delete %q: %w", d.target, err)
+	if reason, err := fsjournal.Unremovable(target, fsjournal.SameMount); err != nil {
+		return fmt.Errorf("delete %q: %w", target, err)
 	} else if reason != "" {
-		return fmt.Errorf("refusing to delete %q: %s", d.target, reason)
+		return fmt.Errorf("refusing to delete %q: %s", target, reason)
 	}
-	roots := d.roots
+	if reason, err := d.holdable(target); err != nil || reason != "" {
+		return refusal(target, reason, err)
+	}
+	roots := append(slices.Clone(d.roots), root)
 	var opts []fsjournal.OpOption
-	if d.bin != "" {
+	bin, err := d.bin()
+	if err != nil {
+		return err
+	}
+	if bin != "" {
+		// Where the bin is, and where the journal would put the files in
+		// it, is checked before the bin is made.
+		realBin, err := resolveWithMissingTail(bin)
+		if err != nil {
+			return fmt.Errorf("resolve recycle bin %q: %w", bin, err)
+		}
+		dest, reason, err := d.recyclePlace(bin, realBin, root, target)
+		if err != nil || reason != "" {
+			return refusal(target, reason, err)
+		}
 		// The journal never creates a root; make the bin durable first.
-		if err := importer.MkdirAllSynced(d.fs, d.bin); err != nil {
+		if err := importer.MkdirAllSynced(d.fs, bin); err != nil {
 			return fmt.Errorf("create recycle bin: %w", err)
 		}
-		opts = append(opts, fsjournal.RecycleTo(d.bin))
-		roots = append(roots[:len(roots):len(roots)], d.bin)
+		if reason, err := d.recyclable(bin, dest, target); err != nil || reason != "" {
+			return refusal(target, reason, err)
+		}
+		opts = append(opts, fsjournal.RecycleTo(bin))
+		roots = append(roots, bin)
 	}
 	j := fsjournal.New(d.st, d.fs, fsjournal.WithRoots(roots...), fsjournal.WithClock(d.clock))
 	committed, err := runGroup(ctx, j, d.lock, d.commit, func(g *fsjournal.Group) (func() error, error) {
 		if !d.folder {
-			g.Remove(d.target, opts...)
+			g.Remove(target, opts...)
 			return nil, nil
 		}
-		return nil, planTreeRemoval(g, d.target, opts)
+		return nil, planTreeRemoval(g, target, opts)
 	})
 	var catalogErr catalogError
 	switch {
-	case committed && errors.Is(err, errKept):
-		return fmt.Errorf("deleted from the catalog but kept %q: %w", d.target, err)
-	case committed:
-		if err != nil {
+	case committed && err != nil:
+		pending, kept := pendingCleanup(err), errors.Is(err, errKept)
+		if pending {
 			slog.WarnContext(ctx, "deleted from the catalog; removing its files from disk waits for recovery",
-				slog.String("path", d.target), slog.Any("error", err))
+				slog.String("path", target), slog.Any("error", err))
 		}
+		switch {
+		case pending && kept:
+			return fmt.Errorf("%w: kept part of %q; removing the rest waits for recovery: %w", ErrDeleteUnfinished, target, err)
+		case kept:
+			return fmt.Errorf("%w: kept %q: %w", ErrDeleteUnfinished, target, err)
+		}
+		return fmt.Errorf("%w: removing %q waits for recovery: %w", ErrDeleteUnfinished, target, err)
+	case committed:
 		return nil
 	case errors.As(err, &catalogErr) && !errors.Is(err, errRollbackUnresolved):
 		return catalogErr.err
 	default:
 		return err
 	}
+}
+
+// pendingCleanup reports whether a committed group's error leaves part of
+// its cleanup to recovery: anything but the journal's final refusals.
+func pendingCleanup(err error) bool {
+	if !errors.Is(err, errKept) {
+		return true
+	}
+	var joined interface{ Unwrap() []error }
+	if !errors.As(err, &joined) {
+		return false
+	}
+	for _, e := range joined.Unwrap() {
+		if e != nil && !errors.Is(e, errKept) {
+			return true
+		}
+	}
+	return false
+}
+
+func refusal(target, reason string, err error) error {
+	if err != nil {
+		return fmt.Errorf("delete %q: %w", target, err)
+	}
+	return fmt.Errorf("refusing to delete %q: %s", target, reason)
 }
 
 // planTreeRemoval adds the removal of every file below root to g, then of
@@ -123,17 +193,270 @@ func planTreeRemoval(g *fsjournal.Group, root string, opts []fsjournal.OpOption)
 	return nil
 }
 
-// recycleBin resolves a configured recycle bin, "" when none is set. A
-// relative bin is below the working directory, as imports have always
-// taken it; it is joined without cleaning, so a parent step in it is still
-// refused rather than resolved lexically.
-func recycleBin(bin string, err error) (string, error) {
-	if err != nil || bin == "" || filepath.IsAbs(bin) {
-		return bin, err
+// recyclePlace returns where in the recycle bin the journal would put
+// target, resolved as realBin is, or why it could not go there: the bin
+// is the root itself, which names each file as it is, or inside the
+// media's folder, where a rescan would catalog it again; or the journal,
+// which names a file by the longest root holding it, the bin included,
+// would put it in the folder being deleted.
+func (d deletion) recyclePlace(bin, realBin, root, target string) (string, string, error) {
+	if realBin == root {
+		return "", fmt.Sprintf("the recycle bin %q is the root folder %q", bin, root), nil
 	}
-	wd, err := os.Getwd()
+	media := target
+	if !d.folder && d.media != "" {
+		var err error
+		if media, err = filepath.EvalSymlinks(d.media); errors.Is(err, fs.ErrNotExist) {
+			media = ""
+		} else if err != nil {
+			return "", "", err
+		}
+	}
+	if media != "" && within(realBin, media) {
+		return "", fmt.Sprintf("the recycle bin %q is inside %q, which a rescan would catalog again", bin, media), nil
+	}
+	base := root
+	for _, r := range append(slices.Clone(d.roots), realBin) {
+		if real, err := filepath.EvalSymlinks(r); err == nil {
+			r = real
+		} else if r != realBin {
+			continue
+		}
+		if within(target, r) && len(r) > len(base) {
+			base = r
+		}
+	}
+	rel, err := filepath.Rel(base, target)
 	if err != nil {
-		return "", fmt.Errorf("resolve recycle bin %q: %w", bin, err)
+		return "", "", err
 	}
-	return wd + string(filepath.Separator) + bin, nil
+	dest := filepath.Join(realBin, rel)
+	if within(dest, target) || media != "" && within(dest, media) {
+		return "", fmt.Sprintf("the recycle bin %q would keep %q inside the folder being deleted", bin, target), nil
+	}
+	return dest, "", nil
+}
+
+// recyclable returns why the files of target could not reach dest in the
+// recycle bin once the catalog forgets them, or "": a file the service
+// cannot read to verify or copy; a folder in the bin a file goes to that
+// the service cannot add to and flush; or, where a file is copied because the bin
+// folder it goes to is on another mount, too little room on that mount for
+// the copies it gets, or too few inodes for them and the folders the bin
+// lacks.
+func (d deletion) recyclable(bin, dest, target string) (string, error) {
+	srcInfo, err := os.Lstat(filepath.Dir(target))
+	if err != nil {
+		return "", err
+	}
+	sameMount, err := sameMountAs(filepath.Dir(target), srcInfo)
+	if err != nil {
+		return "", err
+	}
+	srcVol, err := volumeOf(filepath.Dir(target))
+	if err != nil {
+		return "", err
+	}
+	// The bin folder each file goes to, by its nearest existing folder:
+	// the volume it is on, when a copy goes there.
+	type place struct {
+		reason string
+		vol    *volume
+	}
+	places := make(map[string]place)
+	need := make(map[uint64]uint64)
+	inodes := make(map[uint64]uint64)
+	vols := make(map[uint64]volume)
+	added := make(map[string]bool)
+	placeOf := func(dir string) (place, error) {
+		if p, ok := places[dir]; ok {
+			return p, nil
+		}
+		existing, reason := writableTowards(dir)
+		p := place{reason: reason}
+		if reason == "" {
+			info, err := os.Lstat(existing)
+			if err != nil {
+				return place{}, err
+			}
+			same, err := sameMount(existing, info)
+			if err != nil {
+				return place{}, err
+			}
+			vol, err := volumeOf(existing)
+			if err != nil {
+				return place{}, err
+			}
+			if !same || vol.dev != srcVol.dev {
+				p.vol = &vol
+				vols[vol.dev] = vol
+				for d := dir; d != existing && !added[d]; d = filepath.Dir(d) {
+					added[d] = true
+					inodes[vol.dev]++
+				}
+			}
+		}
+		places[dir] = p
+		return p, nil
+	}
+	reason := ""
+	err = filepath.WalkDir(target, func(path string, e fs.DirEntry, err error) error {
+		if err != nil || !e.Type().IsRegular() {
+			// Only files go to the bin; the journal removes folders.
+			return err
+		}
+		sub, err := filepath.Rel(target, path)
+		if err != nil {
+			return err
+		}
+		p, err := placeOf(filepath.Dir(filepath.Join(dest, sub)))
+		if err != nil {
+			return err
+		}
+		if reason = p.reason; reason != "" {
+			return filepath.SkipAll
+		}
+		if unix.Faccessat(unix.AT_FDCWD, path, unix.R_OK, unix.AT_EACCESS) != nil {
+			reason = fmt.Sprintf("cannot read %q to recycle it", path)
+			return filepath.SkipAll
+		}
+		if p.vol != nil {
+			info, err := e.Info()
+			if err != nil {
+				return err
+			}
+			need[p.vol.dev] += uint64(info.Size()) //nolint:gosec // a file size is never negative
+			inodes[p.vol.dev]++
+		}
+		return nil
+	})
+	if err != nil || reason != "" {
+		return reason, err
+	}
+	for dev, n := range need {
+		if n > vols[dev].avail {
+			return fmt.Sprintf("the recycle bin %q has %d bytes free, not the %d its copy needs", bin, vols[dev].avail, n), nil
+		}
+	}
+	for dev, n := range inodes {
+		// A filesystem that allocates inodes as it goes reports none at all.
+		if v := vols[dev]; v.files > 0 && n > v.freeFiles {
+			return fmt.Sprintf("the recycle bin %q has %d free inodes, not the %d its copy needs", bin, v.freeFiles, n), nil
+		}
+	}
+	return "", nil
+}
+
+// sameMountAs tells whether entries are on the mount of a directory, so
+// a rename into the bin does not cross mounts. Tests replace it.
+var sameMountAs fsjournal.MountCheck = fsjournal.SameMount
+
+// writableTowards returns the nearest existing folder of dir, and why the
+// service could not create dir or add entries to it: that folder must be
+// one it can write and search, and read, which flushing it takes.
+func writableTowards(dir string) (string, string) {
+	for d := dir; ; d = filepath.Dir(d) {
+		info, err := os.Stat(d)
+		if err == nil {
+			if !info.IsDir() {
+				return d, fmt.Sprintf("%q in the recycle bin is not a folder", d)
+			}
+			if unix.Faccessat(unix.AT_FDCWD, d, unix.R_OK|unix.W_OK|unix.X_OK, unix.AT_EACCESS) != nil {
+				return d, fmt.Sprintf("cannot add to %q in the recycle bin without read, write and search access to it", d)
+			}
+			return d, ""
+		}
+		if filepath.Dir(d) == d {
+			return d, fmt.Sprintf("no folder of %q exists", dir)
+		}
+	}
+}
+
+// holdable returns why the journal could not make the hold folder a file
+// of target goes through: its filesystem has no free inodes. A tree of
+// folders alone needs no hold; the journal removes each folder in place.
+func (d deletion) holdable(target string) (string, error) {
+	if d.folder {
+		hasFile := false
+		err := filepath.WalkDir(target, func(_ string, e fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !e.IsDir() {
+				hasFile = true
+				return filepath.SkipAll
+			}
+			return nil
+		})
+		if err != nil || !hasFile {
+			return "", err
+		}
+	}
+	dir := filepath.Dir(target)
+	vol, err := volumeOf(dir)
+	if err != nil {
+		return "", err
+	}
+	// A filesystem that allocates inodes as it goes reports none at all.
+	if vol.files > 0 && vol.freeFiles == 0 {
+		return fmt.Sprintf("the filesystem of %q has no free inodes", dir), nil
+	}
+	return "", nil
+}
+
+// volume is what a delete needs to know of the filesystem holding a path.
+type volume struct {
+	dev              uint64
+	avail            uint64
+	files, freeFiles uint64
+}
+
+// volumeOf returns the filesystem of the existing path. Tests replace it.
+var volumeOf = func(path string) (volume, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return volume{}, fmt.Errorf("stat %q: %w", path, err)
+	}
+	var sfs unix.Statfs_t
+	if err := unix.Statfs(path, &sfs); err != nil {
+		return volume{}, fmt.Errorf("statfs %q: %w", path, err)
+	}
+	return volume{
+		dev:       uint64(st.Dev), //nolint:gosec,unconvert // a device number is never negative; its type differs per OS
+		avail:     availBytes(&sfs),
+		files:     sfs.Files,
+		freeFiles: sfs.Ffree,
+	}, nil
+}
+
+// within reports whether path is dir or below it.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel) || rel == "."
+}
+
+// recycleBin resolves a configured recycle bin, "" when none is set, as
+// imports do (importer.AbsUncleaned).
+func recycleBin(bin string, err error) (string, error) {
+	if err != nil {
+		return "", err
+	}
+	return importer.AbsUncleaned(bin), nil
+}
+
+// resolveWithMissingTail resolves the symlinks of path's deepest existing
+// ancestor and joins the part that does not exist yet.
+func resolveWithMissingTail(path string) (string, error) {
+	path = filepath.Clean(path)
+	var missing []string
+	for existing := path; ; existing = filepath.Dir(existing) {
+		real, err := filepath.EvalSymlinks(existing)
+		if err == nil {
+			return filepath.Join(append([]string{real}, missing...)...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) || filepath.Dir(existing) == existing {
+			return "", err
+		}
+		missing = append([]string{filepath.Base(existing)}, missing...)
+	}
 }

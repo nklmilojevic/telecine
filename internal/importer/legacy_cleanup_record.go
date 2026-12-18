@@ -217,7 +217,7 @@ func EpisodeFileBoundToKeptCleanup(ctx context.Context, st *store.Store, seriesI
 		return false, err
 	}
 	for _, a := range actions {
-		if a.BoundVideo != nil && a.BoundVideo.FileID == fileID || a.BoundVideo == nil && a.SidecarStagePath != "" {
+		if a.BoundVideo != nil && a.BoundVideo.FileID == fileID || a.SidecarStagePath != "" && a.BoundVideo == nil {
 			return true, nil
 		}
 	}

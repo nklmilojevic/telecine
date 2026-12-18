@@ -1,7 +1,10 @@
 package fsjournal
 
 import (
+	"errors"
 	"io/fs"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -91,5 +94,16 @@ func TestAnUnknownOverflowIDMapsOnlyUnderTheFullMap(t *testing.T) {
 	full := "0 0 4294967295"
 	if !mapsID(full, custom, 0, false) || !mapsID(full, 0, 0, false) {
 		t.Error("the initial namespace maps every ID, overflow known or not")
+	}
+}
+
+func TestAFailedFlagCheckNamesTheEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.mkv")
+	_, err := flagged(path)
+	if err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("flagged of an entry that cannot be checked = %v; want an error naming %q", err, path)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("flagged error = %v; want it to wrap the cause", err)
 	}
 }

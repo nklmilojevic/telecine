@@ -34,6 +34,10 @@ Single-binary Go media manager unifying movie management (Radarr `/api/v3`), TV 
 
 CI builds and tests every change on Linux and macOS.
 
+### File permissions
+
+Telecine changes library files through a journal that moves each file into a private hold beside it before removing or recycling it. To delete, recycle, rename or replace a file, the service needs read, write and search access to the folder that holds it, and write and search access to every folder it removes files from. Deleting a folder also needs read and search access to every folder below it, to walk the tree; an empty folder itself need not be writable. Recycling a file also needs read access to the file itself, which the journal reads to verify or copy it, and read, write and search access to the folder it goes to in the recycle bin, or to its nearest existing folder there, in which the journal makes the bin folders it needs; the journal flushes that folder, which takes read access. Folders the journal only passes through on the way to the bin need search access alone. Deleting or recycling a file or folder marked immutable or append-only (`chattr +i`/`+a` on Linux, `chflags uchg`/`uappnd` on macOS), or deleting such a subtitle, is refused before anything changes; other changes to such a file are not checked in advance and fail when the journal tries to move it. Writing a subtitle also needs the library filesystem to support either a no-replace rename (`renameat2` on Linux, `renameatx_np` on macOS) or hard links, so a subtitle never replaces a file it did not check; on a filesystem with neither, the download is refused with an error that says so.
+
 ## Quick Start
 
 ### Docker
@@ -134,9 +138,13 @@ telecine import-bazarr   --backup /path/to/bazarr_backup.zip    --data-dir /conf
 printf '%s\n' "$BAZARR_API_KEY" | telecine import-bazarr --url http://bazarr:6767 --api-key-stdin --data-dir /config --dry-run
 ```
 
+Radarr and Sonarr imports check, against disk at the path the backup records, the files of every movie and series they import; the files of media they cannot import, such as media with no quality profile in the backup or in Telecine, are not checked. A preview (`--dry-run`) lists each file that is missing with its likely cause, and an import without `--dry-run` refuses to run while any of those files is missing, before it writes anything. If files are missing because a library is not mounted or Telecine sees it at another path, fix the mount or path and preview again. To import the rest and leave those files out, rerun with `--skip-missing-files`; the report lists what was skipped. Movies and episodes new to Telecine are imported without the skipped file, and a movie or episode already in Telecine keeps the file it has there. File rows already in Telecine are never removed by an import.
+
 Re-running any import is idempotent and skips unsupported providers with an explicit summary. For Bazarr, live API imports migrate settings, providers, language profiles, and movie/series profile assignments; supply a backup `.zip` (or `--from-db bazarr.db`) to also migrate subtitle history and blocklist.
 
 For `import-radarr --dry-run` against an existing Telecine database, allow enough space in the system temporary directory for a private database copy, including WAL data. On Unix, set `TMPDIR` to use another volume.
+
+If the backup has no named quality profile, a Radarr or Sonarr import without `--dry-run` or `--skip-missing-files` first checks the Telecine database for a profile. When Telecine is stopped and its database has an uncheckpointed WAL but no `-shm` file, that check reads a private copy of the database and WAL, so allow space for it in the system temporary directory. On Unix, set `TMPDIR` to use another volume.
 
 Sonarr live API imports are limited to 500 pages each for history and blocklist (200 entries per page). If either exceeds that limit, import a Sonarr backup ZIP or offline `sonarr.db` with `--from-db` instead.
 

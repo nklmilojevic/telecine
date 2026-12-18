@@ -813,7 +813,7 @@ func redactWithExtra(base *config.Redactor, msg string, extraSecrets ...string) 
 }
 
 func classifyMigrationError(err error) int {
-	if errors.Is(err, migrationfiles.ErrUnconfirmed) || errors.Is(err, migrationfiles.ErrChangedSincePreview) {
+	if errors.Is(err, migrationfiles.ErrUnconfirmed) || errors.Is(err, migrationfiles.ErrChangedSincePreview) || errors.Is(err, migrationfiles.ErrRemovalPending) {
 		return http.StatusConflict
 	}
 	if errors.Is(err, bazarrimport.ErrInvalidInput) ||

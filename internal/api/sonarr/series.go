@@ -419,36 +419,18 @@ func (s *Server) handleDeleteSeries(w http.ResponseWriter, r *http.Request) {
 	addExclusion := parseBoolQuery(r, "addImportListExclusion", false)
 
 	ctx := r.Context()
-	var existing *domain.Series
-	if addExclusion {
-		ser, gerr := s.series.Get(ctx, id)
-		if gerr != nil {
-			if errors.Is(gerr, library.ErrSeriesNotFound) {
-				writeError(w, http.StatusNotFound, "Series not found", s.redactor)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, gerr.Error(), s.redactor)
-			return
-		}
-		existing = ser
+	err = s.series.DeleteSeries(ctx, id, library.SeriesDeleteOptions{DeleteFiles: deleteFiles, AddImportExclusion: addExclusion})
+	if errors.Is(err, library.ErrDeleteUnfinished) {
+		s.writeDeleteUnfinished(w, err)
+		return
 	}
-
-	if err := s.series.Delete(ctx, id, deleteFiles); err != nil {
+	if err != nil {
 		if errors.Is(err, library.ErrSeriesNotFound) {
 			writeError(w, http.StatusNotFound, "Series not found", s.redactor)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error(), s.redactor)
 		return
-	}
-
-	if addExclusion && existing != nil && existing.TVDBID > 0 {
-		if _, gerr := s.store.ReadQueries().GetSeriesImportExclusionByTVDBID(ctx, int64(existing.TVDBID)); errors.Is(gerr, sql.ErrNoRows) {
-			_, _ = s.store.WriteQueries().CreateSeriesImportExclusion(ctx, sqlc.CreateSeriesImportExclusionParams{
-				TvdbID: int64(existing.TVDBID),
-				Title:  existing.Title,
-			})
-		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{})

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nklmilojevic/telecine/internal/store"
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
@@ -451,6 +452,8 @@ type Group struct {
 	stage  stage
 	err    error
 	report Report
+	// binNames are the recycle targets the group has taken, case-folded.
+	binNames map[string]bool
 }
 
 // RecoveryError is returned by Begin when recovering the media's unfinished
@@ -506,6 +509,12 @@ func (j *Journal) Settle(ctx context.Context, lock *MediaLock) (Report, error) {
 	}
 	defer lock.unreserve(owner)
 	return j.recoverMedia(ctx, lock.Media())
+}
+
+// Lstat describes the entry at path, which must be below the journal's
+// roots, through the journal's filesystem without following a symlink.
+func (j *Journal) Lstat(path string) (fs.FileInfo, error) {
+	return j.fs.Lstat(path)
 }
 
 // CreateTemp creates a new temp file in dir for content written by the
@@ -719,8 +728,21 @@ func (g *Group) Intend(ctx context.Context) error {
 		return err
 	}
 	err = g.j.withTx(ctx, func(q *sqlc.Queries) error {
+		// Another group's open op may be about to publish to a target.
+		var reserved map[string]bool
+		var err error
+		if slices.ContainsFunc(g.ops, func(o *op) bool { return o.recycle != "" }) {
+			if reserved, err = openRecycleTargets(ctx, q); err != nil {
+				return err
+			}
+		}
 		for i, o := range g.ops {
 			o.seq = int64(i + 1)
+			for o.recycle != "" && reserved[recycleKey(o.recycle)] {
+				if o.recycle, err = g.recycleTarget(o); err != nil {
+					return err
+				}
+			}
 			if o.kind.held() {
 				o.hold = holdPathFor(g.id, o.seq, o.src)
 			}
@@ -971,9 +993,9 @@ func (g *Group) validate(ctx context.Context) error {
 	}
 
 	// A recycle target must not be a path the group writes either.
-	recycled := make(map[string]bool, len(written))
+	g.binNames = make(map[string]bool, len(written))
 	for path := range written {
-		recycled[path] = true
+		g.binNames[recycleKey(path)] = true
 	}
 	for _, o := range g.ops {
 		switch {
@@ -1052,7 +1074,7 @@ func (g *Group) validate(ctx context.Context) error {
 			}
 		}
 		if o.bin != "" {
-			if o.recycle, err = g.recycleTarget(o, recycled); err != nil {
+			if o.recycle, err = g.recycleTarget(o); err != nil {
 				return err
 			}
 		}
@@ -1061,14 +1083,23 @@ func (g *Group) validate(ctx context.Context) error {
 	// a case-insensitive filesystem. A file deleted by the group must not be
 	// an existing keeper's entry; two names of one inode in one directory are
 	// refused as ambiguous.
+	var existingKeepers, caseRenames []*op
+	for _, k := range g.ops {
+		if (k.kind == KindRetire || k.kind == KindRemoveSource) && written[k.dst] == nil {
+			existingKeepers = append(existingKeepers, k)
+		}
+		if k.caseOnly() {
+			caseRenames = append(caseRenames, k)
+		}
+	}
+	if len(existingKeepers) == 0 && len(caseRenames) == 0 {
+		return nil
+	}
 	for _, d := range g.ops {
 		if !d.kind.destructive() || d.stash {
 			continue
 		}
-		for _, k := range g.ops {
-			if (k.kind != KindRetire && k.kind != KindRemoveSource) || written[k.dst] != nil {
-				continue
-			}
+		for _, k := range existingKeepers {
 			if k.dstID.SysID == "" || k.dstID.SysID != d.srcID.SysID {
 				continue
 			}
@@ -1083,8 +1114,8 @@ func (g *Group) validate(ctx context.Context) error {
 		// On a case-insensitive filesystem a case-only rename and a removal
 		// of either spelling name one entry: the removal would delete what
 		// the rename published.
-		for _, r := range g.ops {
-			if !r.caseOnly() || !strings.EqualFold(filepath.Base(d.src), filepath.Base(r.src)) {
+		for _, r := range caseRenames {
+			if !strings.EqualFold(filepath.Base(d.src), filepath.Base(r.src)) {
 				continue
 			}
 			if d.srcID.SysID == "" || d.srcID.SysID != r.srcID.SysID {
@@ -1127,9 +1158,11 @@ func sameDir(fsys pathFS, a, b string) (bool, error) {
 }
 
 // recycleTarget returns the free path in the op's recycle bin that mirrors
-// the file's path below its root. A taken name, or one with the temp suffix,
-// gets a timestamp before its extension.
-func (g *Group) recycleTarget(o *op, taken map[string]bool) (string, error) {
+// the file's path below its root. A name taken on disk or by the group, or
+// one with the temp suffix, gets a timestamp before its extension. Names
+// the group takes are compared without case: on a case-insensitive bin two
+// of them would be one entry.
+func (g *Group) recycleTarget(o *op) (string, error) {
 	_, _, rel, err := locate(g.j.roots, o.src)
 	if err != nil {
 		return "", err
@@ -1138,23 +1171,62 @@ func (g *Group) recycleTarget(o *op, taken map[string]bool) (string, error) {
 	if _, err := g.j.rootOf(base); err != nil {
 		return "", err
 	}
+	target, err := g.j.freeRecycleName(base, func(name string) bool { return g.binNames[recycleKey(name)] })
+	if err != nil {
+		return "", err
+	}
+	g.binNames[recycleKey(target)] = true
+	return target, nil
+}
+
+// recycleKey is the key under which a recycle target is reserved: names
+// that differ only in case, in any script, are one entry in a bin on a
+// case-insensitive filesystem. Each rune becomes the least of its
+// Unicode simple case folding orbit, so letters that fold together but
+// lower apart, as capital and final sigma do, share a key.
+func recycleKey(path string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+		return least
+	}, path)
+}
+
+// openRecycleTargets returns the keys of the recycle targets of every open
+// op, read in the writer transaction q that reserves new ones.
+func openRecycleTargets(ctx context.Context, q *sqlc.Queries) (map[string]bool, error) {
+	targets, err := q.ListOpenRecycleTargets(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list recycle targets: %w", err)
+	}
+	reserved := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		reserved[recycleKey(t)] = true
+	}
+	return reserved, nil
+}
+
+// freeRecycleName returns base, or base with a timestamp before its
+// extension, whichever is first free on disk and not taken.
+func (j *Journal) freeRecycleName(base string, taken func(string) bool) (string, error) {
 	ext := filepath.Ext(base)
-	stamp := g.j.clock().UTC().UnixNano()
+	stamp := j.clock().UTC().UnixNano()
 	for i := 0; ; i++ {
 		target := base
 		if i > 0 {
 			target = stampedPath(base, ext, stamp+int64(i-1))
 		}
 		// Recovery sweeps a name with the temp suffix as stale.
-		if taken[target] || strings.HasSuffix(target, TempFileSuffix) {
+		if taken(target) || strings.HasSuffix(target, TempFileSuffix) {
 			continue
 		}
-		_, ok, err := exists(g.j.fs, target)
+		_, ok, err := exists(j.fs, target)
 		if err != nil {
 			return "", err
 		}
 		if !ok {
-			taken[target] = true
 			return target, nil
 		}
 	}

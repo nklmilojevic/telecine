@@ -9,9 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/nklmilojevic/telecine/internal/config"
+	"github.com/nklmilojevic/telecine/internal/domain"
+	"github.com/nklmilojevic/telecine/internal/migrationfiles"
 	"github.com/nklmilojevic/telecine/internal/sonarrimport"
+	"github.com/nklmilojevic/telecine/internal/store"
 )
 
 type importAppOptions struct {
@@ -151,8 +155,54 @@ func executeImportSonarr(
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
+	srcOpts := sonarrimport.Options{
+		ConfigXML:  strings.TrimSpace(opts.configXMLPath),
+		FromURL:    strings.TrimSpace(opts.fromURL),
+		FromAPIKey: strings.TrimSpace(opts.fromAPIKey),
+	}
+	// The source is read once, before anything at the destination is
+	// written: its missing files are checked from it, and the same
+	// snapshot is applied.
+	// Its errors are redacted of the destination's secrets too.
+	var snap sonarrimport.Snapshot
+	var readErr error
+	var readOnce sync.Once
+	read := func(dest config.Config) error {
+		readOnce.Do(func() {
+			// Telling a backup ZIP from a database opens the source, so it
+			// waits for the destination's guards too.
+			srcOpts.FromDB, srcOpts.BackupZip = opts.resolveSourcePaths()
+			srcOpts.Redactor = config.NewRedactor(append(dest.Secrets(), srcOpts.FromAPIKey)...)
+			if readErr = sonarrimport.CheckSourceIsNotTarget(srcOpts.FromDB, strings.TrimSpace(dest.DBPath)); readErr != nil {
+				readErr = srcOpts.Redactor.RedactError(readErr)
+				return
+			}
+			snap, readErr = sonarrimport.ReadSnapshot(ctx, srcOpts)
+		})
+		return readErr
+	}
+	// An import the missing files would refuse must not first write the
+	// destination's config or create its database: it checks them first.
+	var preview func(config.Config) error
+	if !opts.dryRun && !opts.skipMissingFiles {
+		preview = func(dest config.Config) error {
+			if err := read(dest); err != nil {
+				return err
+			}
+			missing, err := sonarrimport.MissingFiles(snap, func() (bool, error) {
+				ok, err := store.HasQualityProfileInFile(ctx, strings.TrimSpace(dest.DBPath), domain.MediaTypeSeries)
+				// The destination's path may hold its secrets.
+				return ok, config.NewRedactor(append(dest.Secrets(), srcOpts.FromAPIKey)...).RedactError(err)
+			})
+			if err != nil {
+				return err
+			}
+			return migrationfiles.Confirmed(missing, false, "")
+		}
+	}
 
 	cfg, initBase, telecineCfgPath, unlock, err := prepareTelecineImportConfig(ctx, telecineImportPathOpts{
+		beforeWrite:        preview,
 		telecineConfigPath: opts.telecineConfigPath,
 		dataDir:            opts.dataDir,
 		telecineDBPath:     opts.telecineDBPath,
@@ -166,15 +216,17 @@ func executeImportSonarr(
 	}
 	defer unlock()
 
-	fromDB, backupZip := opts.resolveSourcePaths()
+	if err := read(cfg); err != nil {
+		return nil, err
+	}
 	redactor := config.NewRedactor(cfg.Secrets()...)
 	if opts.fromAPIKey != "" {
 		redactor.AddSecrets(opts.fromAPIKey)
 	}
 
 	report, err := sonarrimport.Run(ctx, sonarrimport.Options{
-		FromDB:         fromDB,
-		BackupZip:      backupZip,
+		FromDB:         srcOpts.FromDB,
+		BackupZip:      srcOpts.BackupZip,
 		ConfigXML:      strings.TrimSpace(opts.configXMLPath),
 		FromURL:        strings.TrimSpace(opts.fromURL),
 		FromAPIKey:     strings.TrimSpace(opts.fromAPIKey),
@@ -184,6 +236,7 @@ func executeImportSonarr(
 		Redactor:       redactor,
 
 		SkipMissingFiles: opts.skipMissingFiles,
+		Snapshot:         &snap,
 	})
 	if err != nil {
 		return nil, err

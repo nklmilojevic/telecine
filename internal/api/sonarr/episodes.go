@@ -600,7 +600,10 @@ func (s *Server) handleDeleteEpisodeFile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error(), s.redactor)
 		return
 	}
-	if err := s.series.DeleteEpisodeFile(r.Context(), id, true); err != nil {
+	if err := s.series.DeleteEpisodeFile(r.Context(), id, true); errors.Is(err, library.ErrDeleteUnfinished) {
+		s.writeDeleteUnfinished(w, err)
+		return
+	} else if err != nil {
 		if errors.Is(err, library.ErrEpisodeFileNotFound) {
 			writeError(w, http.StatusNotFound, "Episode file not found", s.redactor)
 			return
@@ -960,4 +963,15 @@ func nullInt64ToInt64Ptr(n sql.NullInt64) *int64 {
 	}
 	v := n.Int64
 	return &v
+}
+
+// writeDeleteUnfinished answers a delete whose catalog change committed
+// but whose files are not all off disk: the record is gone, so the client
+// must refresh, and message says what was kept or is still pending.
+func (s *Server) writeDeleteUnfinished(w http.ResponseWriter, err error) {
+	msg := err.Error()
+	if s.redactor != nil {
+		msg = s.redactor.RedactString(msg)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"message": msg})
 }

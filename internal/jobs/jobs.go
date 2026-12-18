@@ -137,6 +137,7 @@ func AdoptGrab(ctx context.Context, q *sqlc.Queries, id int64, n New, now time.T
 func Facts(j sqlc.DownloadJob) domain.DownloadJobFacts {
 	return domain.DownloadJobFacts{
 		State: domain.DownloadJobState(j.State), Generation: j.Generation, Removal: domain.DownloadJobRemoval(j.Removal),
+		Imported: j.ImportedAt.Valid,
 	}
 }
 

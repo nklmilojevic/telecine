@@ -1,0 +1,158 @@
+package library
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/store"
+	"github.com/nklmilojevic/telecine/internal/store/sqlc"
+)
+
+// openOpsUnder returns the media other than self whose open journal ops
+// change a path at or below path: a committed delete whose cleanup is
+// still pending, for one, removes files there once it is replayed. An open
+// folder move above path counts too: its rollback moves path away. Paths
+// are compared as written, with symlinks resolved, and by directory
+// identity, which also matches a case alias on a case-insensitive volume.
+func openOpsUnder(ctx context.Context, st *store.Store, path string, self fsjournal.Media) ([]fsjournal.Media, error) {
+	return openOpsIn(ctx, st.ReadQueries(), path, self)
+}
+
+// refuseOpsUnder fails, in the write transaction that adds a catalog entry
+// at path or moves self there, while another media's journal op still
+// changes files there: a delete that committed after the early check
+// looked would otherwise be replayed under the new entry.
+func refuseOpsUnder(ctx context.Context, q *sqlc.Queries, path string, self fsjournal.Media) error {
+	others, err := openOpsIn(ctx, q, path, self)
+	if err != nil {
+		return err
+	}
+	if len(others) > 0 {
+		return fmt.Errorf("%w: unfinished file operations of %s still change files under %q", ErrInvalidRootFolder, others[0], path)
+	}
+	return nil
+}
+
+func openOpsIn(ctx context.Context, q *sqlc.Queries, path string, self fsjournal.Media) ([]fsjournal.Media, error) {
+	if path == "" {
+		return nil, nil
+	}
+	rows, err := q.ListOpenFileOps(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list open file operations: %w", err)
+	}
+	dir := newPathKey(path)
+	var out []fsjournal.Media
+	seen := map[fsjournal.Media]bool{}
+	for _, r := range rows {
+		m := fsjournal.Media{Type: fsjournal.MediaType(r.MediaType), ID: r.MediaID}
+		if m == self || seen[m] {
+			continue
+		}
+		paths := []string{r.Src, r.Dst, r.RecycleTo}
+		if r.Kind == string(fsjournal.KindRemoveSource) {
+			// A remove_source only reads its keeper; the op that places it
+			// is a row of its own.
+			paths[1] = ""
+		}
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			op := newPathKey(p)
+			if op.within(dir) || r.Kind == string(fsjournal.KindMoveDir) && dir.within(op) {
+				seen[m] = true
+				out = append(out, m)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// pathKey is a path as written, with its symlinks resolved, and the
+// directories its existing ancestors are, nearest first.
+type pathKey struct {
+	spellings []string
+	ancestors []os.FileInfo
+}
+
+func newPathKey(path string) pathKey {
+	k := pathKey{spellings: []string{filepath.Clean(path)}}
+	if resolved, err := resolveWithMissingTail(path); err == nil && resolved != k.spellings[0] {
+		k.spellings = append(k.spellings, resolved)
+	}
+	for d := k.spellings[len(k.spellings)-1]; ; d = filepath.Dir(d) {
+		if info, err := os.Stat(d); err == nil && info.IsDir() {
+			k.ancestors = append(k.ancestors, info)
+		}
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	return k
+}
+
+// within reports whether k is dir or below it.
+func (k pathKey) within(dir pathKey) bool {
+	for _, p := range k.spellings {
+		for _, d := range dir.spellings {
+			if within(p, d) {
+				return true
+			}
+		}
+	}
+	// dir exists: k is below it when one of k's existing folders is it.
+	if len(dir.ancestors) == 0 || !dir.exists() {
+		return false
+	}
+	for _, a := range k.ancestors {
+		if os.SameFile(a, dir.ancestors[0]) {
+			return true
+		}
+	}
+	return false
+}
+
+// exists reports whether the folder k names is there itself, not only an
+// ancestor of it.
+func (k pathKey) exists() bool {
+	info, err := os.Stat(k.spellings[len(k.spellings)-1])
+	return err == nil && len(k.ancestors) > 0 && os.SameFile(info, k.ancestors[0])
+}
+
+// settleOpsUnder finishes the open journal groups of other media that
+// change files at or below path, so a new catalog entry there cannot be
+// undone by their replay. It fails while any is still open.
+func settleOpsUnder(ctx context.Context, st *store.Store, fsys fsjournal.FS, clock func() time.Time, path string, self fsjournal.Media) error {
+	others, err := openOpsUnder(ctx, st, path, self)
+	if err != nil || len(others) == 0 {
+		return err
+	}
+	roots, err := configuredRootFolders(ctx, st)
+	if err != nil {
+		return err
+	}
+	j := fsjournal.New(st, fsys, fsjournal.WithRoots(roots...), fsjournal.WithClock(clock))
+	for _, m := range others {
+		lock, err := fsjournal.LockMedia(ctx, st, m)
+		if err != nil {
+			return err
+		}
+		_, err = j.Settle(ctx, lock)
+		lock.Unlock()
+		if err != nil {
+			return fmt.Errorf("%w: unfinished file operations of %s under %q: %w", ErrInvalidRootFolder, m, path, err)
+		}
+	}
+	if left, err := openOpsUnder(ctx, st, path, self); err != nil {
+		return err
+	} else if len(left) > 0 {
+		return fmt.Errorf("%w: unfinished file operations of %s still change files under %q", ErrInvalidRootFolder, left[0], path)
+	}
+	return nil
+}

@@ -543,6 +543,88 @@ func (q *Queries) ListOpenFileOpsForMedia(ctx context.Context, arg ListOpenFileO
 	return items, nil
 }
 
+const listOpenFileOpsUnordered = `-- name: ListOpenFileOpsUnordered :many
+SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops
+WHERE status IN ('intent', 'applied')
+`
+
+// Every open op, read through the open-ops index alone: unlike
+// ListOpenFileOps it is not ordered, which would read the whole journal.
+func (q *Queries) ListOpenFileOpsUnordered(ctx context.Context) ([]FileOp, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenFileOpsUnordered)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileOp{}
+	for rows.Next() {
+		var i FileOp
+		if err := rows.Scan(
+			&i.ID,
+			&i.GroupID,
+			&i.Seq,
+			&i.JobID,
+			&i.MediaType,
+			&i.MediaID,
+			&i.Kind,
+			&i.PlaceMode,
+			&i.Src,
+			&i.Dst,
+			&i.HoldPath,
+			&i.RecycleTo,
+			&i.RecycleIdentity,
+			&i.Roots,
+			&i.SrcIdentity,
+			&i.DstIdentity,
+			&i.Status,
+			&i.CreatedAt,
+			&i.FinishedAt,
+			&i.Ancillary,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenRecycleTargets = `-- name: ListOpenRecycleTargets :many
+SELECT recycle_to FROM file_ops
+WHERE status IN ('intent', 'applied') AND recycle_to <> ''
+`
+
+// Recycle targets of open ops of any group. The journal compares them
+// with the names it chooses without case, as a bin on a case-insensitive
+// filesystem has one entry for names that differ only in case.
+func (q *Queries) ListOpenRecycleTargets(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenRecycleTargets)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var recycle_to string
+		if err := rows.Scan(&recycle_to); err != nil {
+			return nil, err
+		}
+		items = append(items, recycle_to)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRefusedSourceRemovalsForMedia = `-- name: ListRefusedSourceRemovalsForMedia :many
 SELECT id, group_id, seq, job_id, media_type, media_id, kind, place_mode, src, dst, hold_path, recycle_to, recycle_identity, roots, src_identity, dst_identity, status, created_at, finished_at, ancillary FROM file_ops f
 WHERE f.media_type = ?1 AND f.media_id = ?2
@@ -651,6 +733,26 @@ type SetFileOpRecycleIdentityParams struct {
 
 func (q *Queries) SetFileOpRecycleIdentity(ctx context.Context, arg SetFileOpRecycleIdentityParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setFileOpRecycleIdentity, arg.RecycleIdentity, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setFileOpRecycleTarget = `-- name: SetFileOpRecycleTarget :execrows
+UPDATE file_ops SET recycle_to = ?, recycle_identity = '{}'
+WHERE id = ? AND status = 'applied'
+`
+
+type SetFileOpRecycleTargetParams struct {
+	RecycleTo string `json:"recycle_to"`
+	ID        int64  `json:"id"`
+}
+
+// Points a committed recycle at a new free name after another file took
+// its target; the copy recorded for the old target no longer applies.
+func (q *Queries) SetFileOpRecycleTarget(ctx context.Context, arg SetFileOpRecycleTargetParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setFileOpRecycleTarget, arg.RecycleTo, arg.ID)
 	if err != nil {
 		return 0, err
 	}

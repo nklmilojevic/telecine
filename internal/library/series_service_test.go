@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1793,5 +1794,25 @@ func TestDeleteEpisodeFileRefusesAVideoAKeptSubtitleReplacementIsBoundTo(t *test
 	}
 	if _, err := st.ReadQueries().GetEpisodeFile(ctx, ef.ID); err != nil {
 		t.Fatalf("episode file row: %v", err)
+	}
+}
+
+// A delete under the new series' folder that commits before the series is
+// inserted refuses the add, which the insert's transaction checks again.
+func TestSeriesAddRefusesADeleteOfItsFolderThatCommitsBeforeTheInsert(t *testing.T) {
+	ctx := context.Background()
+	st, svc, _, root, profile, _, _, _ := setupSeriesFixture(t)
+	video := filepath.Join(root, "Severance", "Season 1", "Severance.S01E01.mkv")
+	if _, err := st.WriterDB().ExecContext(ctx, `CREATE TRIGGER late_delete AFTER INSERT ON series BEGIN
+		INSERT INTO file_ops (group_id, seq, media_type, media_id, kind, src, status, created_at)
+		VALUES ('late', 1, 'series', 999, 'remove', '`+video+`', 'applied', '2026-01-01T00:00:00Z'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Add(ctx, library.AddSeriesRequest{TVDBID: 371980, QualityProfileID: profile, RootFolderPath: root}); err == nil || !strings.Contains(err.Error(), "unfinished file operations") {
+		t.Fatalf("Add = %v, want it refused for the open delete", err)
+	}
+	var n int
+	if err := st.WriterDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("series = %d, %v; want the add rolled back", n, err)
 	}
 }

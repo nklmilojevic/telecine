@@ -163,21 +163,12 @@ func New(st *store.Store, prober mediainfo.Prober, builder *organizer.Builder, c
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
+	cfg.RecycleBinPath = AbsUncleaned(strings.TrimSpace(cfg.RecycleBinPath))
 	if cfg.NamingConfig.MovieFolderFormat == "" && cfg.NamingConfig.StandardMovieFormat == "" {
 		cfg.NamingConfig = organizer.DefaultNamingConfig()
 	}
 	if builder == nil {
 		builder = organizer.NewBuilder(cfg.NamingConfig)
-	}
-	// A relative recycle bin, which the settings accept, names a path below
-	// the working directory, as it always did; the journal needs it whole.
-	// One with a parent step is left as configured: cleaning the step away
-	// would name another directory than the one through a symlink before
-	// it, so the bin is refused where it is used.
-	if bin := strings.TrimSpace(cfg.RecycleBinPath); bin != "" && !filepath.IsAbs(bin) && !hasNativeParentStep(bin) {
-		if abs, err := filepath.Abs(bin); err == nil {
-			cfg.RecycleBinPath = abs
-		}
 	}
 	return &Importer{
 		store:   st,
@@ -1177,11 +1168,14 @@ func (imp *Importer) fsys() fsjournal.FS {
 	return imp.cfg.FS
 }
 
-// MkdirAllSynced creates dir and its missing ancestors, syncing the parent
-// of each one it creates and of dir itself, so the whole path survives a
-// crash. Ancestors that exist are walked without following a symlink once
-// the nearest existing one is resolved; an existing dir may itself be a
-// symlink, which is resolved once.
+// MkdirAllSynced creates dir and its missing ancestors and syncs the
+// parent of every directory on its path, created now or by an earlier
+// attempt whose sync failed, so the whole path survives a crash. An
+// existing ancestor the service cannot read, such as a 0711 parent owned by
+// someone else, holds no entry it created and is passed. Ancestors that
+// exist are walked without following a symlink once the nearest existing
+// one is resolved; an existing dir may itself be a symlink, which is
+// resolved once.
 func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 	if hasNativeParentStep(dir) {
 		// Cleaning it away would create directories below the lexical
@@ -1227,6 +1221,32 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 	if err != nil {
 		return err
 	}
+	if err := mkdirMissingSynced(fsys, resolved, missing, existed); err != nil {
+		return err
+	}
+	for p := resolved; filepath.Dir(p) != p; p = filepath.Dir(p) {
+		parent := filepath.Dir(p)
+		d, err := fsys.OpenDir(parent, ".")
+		if errors.Is(err, fs.ErrPermission) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		err = d.Sync()
+		_ = d.Close()
+		if err != nil && !errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("sync %q: %w", parent, err)
+		}
+	}
+	return nil
+}
+
+// mkdirMissingSynced creates the missing chain of directories below the
+// existing directory resolved, syncing each parent before and after it
+// makes an entry in it. existed reports that the chain is only the final
+// directory, which was there already.
+func mkdirMissingSynced(fsys fsjournal.FS, resolved string, missing []string, existed bool) error {
 	d, err := fsys.OpenDir(resolved, ".")
 	if errors.Is(err, fs.ErrPermission) && existed {
 		// The directory was there already, named by a parent the service
@@ -1261,6 +1281,23 @@ func MkdirAllSynced(fsys fsjournal.FS, dir string) error {
 		d = next
 	}
 	return nil
+}
+
+// AbsUncleaned returns path as an absolute path: a relative one, such as a
+// configured recycle bin or a file path the importer stored as given, is
+// below the working directory, as imports and deletes have always taken
+// it. It is joined without cleaning, so a parent step in it is still
+// refused where it is used rather than resolved lexically, which through
+// a symlink before it would name another directory. "" stays "".
+func AbsUncleaned(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return path
+	}
+	return wd + string(filepath.Separator) + path
 }
 
 // journal returns a file journal over the importer's filesystem that may

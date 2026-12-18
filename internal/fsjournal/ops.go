@@ -54,7 +54,7 @@ func (j *Journal) applyNonDestructive(ctx context.Context, o *op) (Identity, err
 	}
 	// Every parent the group makes has a make_dir op before this one; a
 	// parent missing now was removed by someone else and is not recreated.
-	if err := dirsSynced(fsys, root, filepath.Dir(o.dst), false); err != nil {
+	if err := dirsSynced(fsys, root, filepath.Dir(o.dst), false, nil); err != nil {
 		return Identity{}, err
 	}
 	dstInfo, atDst, err := exists(fsys, o.dst)
@@ -431,6 +431,9 @@ func (j *Journal) stash(ctx context.Context, o *op) error {
 	if err := j.makeHoldDir(o.hold); err != nil {
 		return err
 	}
+	// Rollback puts a stashed file back with a no-replace rename or a link,
+	// so the stash needs one of them too: a plain rename into the hold
+	// could not be undone.
 	if err := renameNoReplaceOrLink(fsys, o.src, o.hold); err != nil {
 		return fmt.Errorf("hold %q: %w", o.src, err)
 	}
@@ -455,6 +458,22 @@ func (j *Journal) makeHoldDir(hold string) error {
 	}
 	// The hold must be durable before a file moves into it.
 	return syncDirs(j.fs, filepath.Dir(dir))
+}
+
+// moveIntoHold moves the file of a committed removal at src into its hold
+// without replacing anything. Where the filesystem has neither a no-replace
+// rename nor hard links, a plain rename is used: the hold is the journal's
+// own private directory, the name in it is free, and a committed removal
+// never moves the file back.
+func (j *Journal) moveIntoHold(src, hold string) error {
+	err := renameNoReplaceOrLink(j.fs, src, hold)
+	if err == nil || !linkUnsupported(err) {
+		return err
+	}
+	if _, taken, lerr := exists(j.fs, hold); lerr != nil || taken {
+		return errors.Join(err, lerr)
+	}
+	return j.fs.Rename(src, hold)
 }
 
 // removeHoldDir removes an empty hold directory; a non-empty one is kept.
@@ -529,7 +548,7 @@ func (j *Journal) applyDestructive(ctx context.Context, o *op) error {
 		if err := j.makeHoldDir(o.hold); err != nil {
 			return err
 		}
-		if err := renameNoReplaceOrLink(fsys, o.src, o.hold); err != nil {
+		if err := j.moveIntoHold(o.src, o.hold); err != nil {
 			return err
 		}
 		if heldInfo, err = fsys.Lstat(o.hold); err != nil {
@@ -609,9 +628,98 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if err := mkdirAllSynced(fsys, root, filepath.Dir(o.recycle)); err != nil {
+	if err := dirsSynced(fsys, root, filepath.Dir(o.recycle), true, j.mirroredMode(o, root)); err != nil {
 		return err
 	}
+	for tries := 0; ; tries++ {
+		err = j.publishRecycled(ctx, o, held)
+		if !errors.Is(err, errRecycleTargetTaken) || tries == maxRecycleTargets {
+			break
+		}
+		// Another file took the name after it was chosen: the file goes
+		// to a fresh one rather than back into the library.
+		if err = j.retargetRecycle(ctx, o); err != nil {
+			return err
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return j.finishRecycled(o, held)
+}
+
+// mirroredMode returns the mode of a directory made in the bin at
+// binRoot for the recycle op o: that of the folder it mirrors below the
+// source's root, so a folder only the service could enter stays private
+// there, or 0700 when that folder is gone. The service keeps full access,
+// and others get none: ancestors above the source's root may have kept a
+// folder from them that its own mode opens.
+func (j *Journal) mirroredMode(o *op, binRoot string) func(string) fs.FileMode {
+	return func(dir string) fs.FileMode {
+		srcRoot, err := j.rootOf(o.src)
+		if err != nil {
+			return 0o700
+		}
+		rel, err := filepath.Rel(binRoot, dir)
+		if err != nil || !filepath.IsLocal(rel) {
+			return 0o700
+		}
+		info, err := j.fs.Lstat(filepath.Join(srcRoot, rel))
+		if err != nil || !info.IsDir() {
+			return 0o700
+		}
+		return info.Mode().Perm()&0o750 | 0o700
+	}
+}
+
+// errRecycleTargetTaken means a file the op did not put there occupies its
+// recycle target.
+var errRecycleTargetTaken = errors.New("recycle bin entry is taken by another file")
+
+// maxRecycleTargets bounds the fresh names a recycle tries after its
+// target was taken.
+const maxRecycleTargets = 100
+
+// retargetRecycle durably points the committed recycle op o at a free name
+// next to its taken target.
+func (j *Journal) retargetRecycle(ctx context.Context, o *op) error {
+	// A copy staged for the old target is the op's to remove; once the
+	// target changes nothing records it.
+	if err := j.removeRecycleTemp(o); err != nil {
+		return err
+	}
+	var target string
+	if err := j.withTx(ctx, func(q *sqlc.Queries) error {
+		// Chosen in the writer transaction that records it, so no other
+		// group can reserve the same name in between.
+		reserved, err := openRecycleTargets(ctx, q)
+		if err != nil {
+			return err
+		}
+		// The fresh name stamps the mirrored one, which shares the taken
+		// target's folder and the source's name, not the taken target,
+		// which may carry a stamp already.
+		base := filepath.Join(filepath.Dir(o.recycle), filepath.Base(o.src))
+		if target, err = j.freeRecycleName(base, func(name string) bool { return reserved[recycleKey(name)] }); err != nil {
+			return err
+		}
+		n, err := q.SetFileOpRecycleTarget(ctx, sqlc.SetFileOpRecycleTargetParams{RecycleTo: target, ID: o.id})
+		if err == nil && n != 1 {
+			err = fmt.Errorf("recycle to %q: %s op %d is not committed", target, o.kind, o.seq)
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	o.recycle, o.recycleID, o.recycleTmp = target, Identity{}, ""
+	return nil
+}
+
+// publishRecycled puts the held file of o at its recycle target: renamed,
+// or copied across filesystems. A target that already holds the op's own
+// earlier result is accepted.
+func (j *Journal) publishRecycled(ctx context.Context, o *op, held fs.FileInfo) error {
+	fsys := j.fs
 	// An earlier attempt may have published the file already; a rename onto
 	// it can still fail with EXDEV first, so look before staging a new copy.
 	_, published, err := exists(fsys, o.recycle)
@@ -670,9 +778,13 @@ func (j *Journal) dispose(ctx context.Context, o *op, held fs.FileInfo) error {
 	if errors.Is(err, fs.ErrExist) || errors.Is(err, ErrDestinationExists) {
 		err = j.recycledBefore(ctx, o, held)
 	}
-	if err != nil {
-		return err
-	}
+	return err
+}
+
+// finishRecycled makes the recycled file of o durable in the bin and
+// removes what is left in its hold.
+func (j *Journal) finishRecycled(o *op, held fs.FileInfo) error {
+	fsys := j.fs
 	// A rename moves the name, not the data: the bytes of a file renamed
 	// into the bin must be durable before the op can finish. A copy synced
 	// its own.
@@ -719,7 +831,8 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 	if !ok {
 		return refuse("%q is neither in its hold nor at %q", o.src, o.recycle)
 	}
-	same := o.srcID.statMatches(fsys, info)
+	renamed := o.srcID.statMatches(fsys, info)
+	same := renamed
 	if !same && !o.recycleID.isZero() {
 		if same, err = o.recycleID.matches(ctx, fsys, o.recycle, info); err != nil {
 			return err
@@ -727,6 +840,12 @@ func (j *Journal) reachedBin(ctx context.Context, o *op) error {
 	}
 	if !same {
 		return refuse("recycle bin entry %q is not the file recycled from %q", o.recycle, o.src)
+	}
+	if renamed {
+		// The run that renamed it may have stopped before flushing its data.
+		if err := syncFile(fsys, o.recycle, info); err != nil {
+			return err
+		}
 	}
 	return syncDirs(fsys, filepath.Dir(o.recycle))
 }
@@ -932,7 +1051,7 @@ func (j *Journal) recycledBefore(ctx context.Context, o *op, held fs.FileInfo) e
 			return nil
 		}
 	}
-	return refuse("recycle bin entry %q is taken by another file", o.recycle)
+	return &refusal{err: fmt.Errorf("%w: %q", errRecycleTargetTaken, o.recycle)}
 }
 
 // removeTemp removes the temp file op o staged for path, if any.
@@ -1137,13 +1256,19 @@ func (j *Journal) restore(o *op, cause error) error {
 		return err
 	}
 	if taken && !sameEntry(fsys, srcInfo, holdInfo) {
-		return &refusal{err: errors.Join(cause, fmt.Errorf("%q is occupied; kept at %q", o.src, o.hold))}
+		return j.keptInHold(o, fmt.Errorf("%q is occupied; kept at %q", o.src, o.hold), cause)
 	}
 	if taken {
 		// A link-fallback restore stopped before its unlink.
 		err = fsys.Remove(o.hold)
 	} else {
 		err = renameNoReplaceOrLink(fsys, o.hold, o.src)
+		if linkUnsupported(err) {
+			// Only a replacing rename is left, and another program may
+			// have created o.src since it was found free: the file stays
+			// held rather than risk replacing that one.
+			return j.keptInHold(o, fmt.Errorf("cannot put %q back without replacing: %w; kept at %q", o.src, err, o.hold), cause)
+		}
 	}
 	if err != nil {
 		return err
@@ -1152,6 +1277,17 @@ func (j *Journal) restore(o *op, cause error) error {
 		return err
 	}
 	return cause
+}
+
+// keptInHold refuses an op whose file stays in its hold. The move into the
+// hold is flushed first: the refusal closes the op, so a crash that undid
+// the move would leave the file where the report does not say it is. A
+// failed flush is returned for a retry.
+func (j *Journal) keptInHold(o *op, why, cause error) error {
+	if err := syncDirs(j.fs, filepath.Dir(o.hold), filepath.Dir(o.src)); err != nil {
+		return err
+	}
+	return &refusal{err: errors.Join(cause, why)}
 }
 
 // undo reverses one non-destructive op of a group that never committed. It
@@ -1422,6 +1558,11 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 			}
 		}
 		if err := j.finish(ctx, o, result); err != nil {
+			if result == statusAborted {
+				// The refusal is final only once the op is closed; until
+				// then recovery takes it up again.
+				report.Problems[len(report.Problems)-1].Retry = true
+			}
 			return err
 		}
 	}

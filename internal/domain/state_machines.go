@@ -370,11 +370,25 @@ func (s DownloadJobState) Wire() (TrackedDownloadState, bool) {
 		return TrackedDownloadStateImported, true
 	case DownloadJobFailed:
 		return TrackedDownloadStateFailed, true
-	case DownloadJobIgnored:
-		return TrackedDownloadStateIgnored, true
 	default:
+		// Ignored, removed and gone jobs have left the queue.
 		return "", false
 	}
+}
+
+// Wire is the job's queue state, as State.Wire, with an authorised
+// removal shown by its authority: an import's as imported, and a failed
+// download's as failed. A user's removal stays only while the client has
+// not removed the item, so the user can ask again or dismiss it; it shows
+// as imported if an import of the job committed, else as failed.
+func (j DownloadJobFacts) Wire() (TrackedDownloadState, bool) {
+	if j.State != DownloadJobRemovalAuthorised {
+		return j.State.Wire()
+	}
+	if j.Removal == DownloadJobRemovalImport || j.Removal == DownloadJobRemovalUser && j.Imported {
+		return TrackedDownloadStateImported, true
+	}
+	return TrackedDownloadStateFailed, true
 }
 
 // DownloadJobEvent is what moves a download job from one state to another.
@@ -456,6 +470,10 @@ type DownloadJobFacts struct {
 	State      DownloadJobState
 	Generation string
 	Removal    DownloadJobRemoval
+	// Imported is whether an import of the job committed. Only Wire reads
+	// it; transitions carry it and set it on DownloadJobImportCommitted, but
+	// do not decide on it.
+	Imported bool
 }
 
 var (
@@ -531,7 +549,7 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 	if !ok {
 		return j, fmt.Errorf("%w: download job %s on %s", ErrInvalidStateTransition, j.State, ev)
 	}
-	next := DownloadJobFacts{State: to, Generation: j.Generation, Removal: j.Removal}
+	next := DownloadJobFacts{State: to, Generation: j.Generation, Removal: j.Removal, Imported: j.Imported || ev == DownloadJobImportCommitted}
 	switch ev {
 	case DownloadJobVanish, DownloadJobIgnore:
 	default:

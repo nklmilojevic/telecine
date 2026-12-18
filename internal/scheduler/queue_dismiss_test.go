@@ -52,6 +52,11 @@ func TestAStuckRemovalCanBeDismissedFromTheQueue(t *testing.T) {
 	if err := svc.RemoveTrackedDownload(w.ctx, queueID, true, false, true); err == nil {
 		t.Fatal("removal reported done while the client refused it")
 	}
+	// The stuck removal stays in the queue under its ID, shown as failed:
+	// it never imported anything.
+	if td, ok := svc.TrackedDownloadByQueueID(queueID); !ok || td.State != domain.TrackedDownloadStateFailed {
+		t.Fatalf("queue entry %d = %+v (found %v); want it shown as failed", queueID, td, ok)
+	}
 	if c.attempts != 1 {
 		t.Fatalf("first removal made %d client attempts, want one", c.attempts)
 	}

@@ -42,6 +42,9 @@ type Options struct {
 	ReviewedMissingFiles string
 	HTTPClient           *http.Client
 	Redactor             *config.Redactor
+	// Snapshot, when set, is the source already read, which Run applies
+	// instead of reading it again.
+	Snapshot *Snapshot
 }
 
 // EntityCounts summarizes import actions for a single entity type.
