@@ -862,6 +862,14 @@ func (j *Journal) probeRecycle(o *op) error {
 	if err := j.removeRecycleProbes(o, false); err != nil {
 		return err
 	}
+	// The recycle flushes the bin directory its file enters, and a probe
+	// is only ever made in a directory that can be flushed, so a rollback
+	// need not flush one it cannot open.
+	if err := syncDirs(fsys, dir); errors.Is(err, fs.ErrPermission) {
+		return refuse("recycle bin directory %q cannot be flushed: %v", dir, err)
+	} else if err != nil {
+		return err
+	}
 	local := recycleProbePath(filepath.Dir(file), o)
 	f, err := fsys.CreateExcl(local, 0o600)
 	if err != nil {
@@ -872,8 +880,22 @@ func (j *Journal) probeRecycle(o *op) error {
 	}
 	probe := recycleProbePath(dir, o)
 	err = renameNoReplaceOrLink(fsys, local, probe)
-	if err == nil || !isEXDEV(err) {
-		// One filesystem: the recycle is a rename, which keeps everything.
+	if err == nil {
+		// One filesystem: the recycle is a rename, which keeps everything,
+		// and then flushes the renamed file, which needs it opened.
+		if err := j.removeRecycleProbes(o, false); err != nil {
+			return err
+		}
+		in, err := fsys.Open(file)
+		if errors.Is(err, fs.ErrPermission) {
+			return refuse("%q cannot be read to flush it into the recycle bin: %v", file, err)
+		}
+		if err != nil {
+			return err
+		}
+		return in.Close()
+	}
+	if !isEXDEV(err) {
 		// Any other failure would stop the recycle after the commit.
 		return errors.Join(err, j.removeRecycleProbes(o, false))
 	}
@@ -983,7 +1005,12 @@ func (j *Journal) removeRecycleProbes(o *op, rollback bool) error {
 		if !removed && (!rollback || i == 0 || dir != probed) {
 			continue
 		}
-		if err := syncDirs(j.fs, dir); err != nil && (removed || !errors.Is(err, fs.ErrNotExist)) {
+		err = syncDirs(j.fs, dir)
+		if !removed && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission)) {
+			// probeRecycle makes no probe in a directory it cannot flush.
+			err = nil
+		}
+		if err != nil {
 			return err
 		}
 	}

@@ -256,3 +256,105 @@ func TestRollbackDoesNotFlushASourceDirectoryTheProbeNeverEntered(t *testing.T) 
 	}
 	assertContent(t, old, "old")
 }
+
+// A recycle within one filesystem flushes the file it renamed into the bin,
+// which needs it opened: one the service may rename but not read fails
+// Apply, rather than stranding the op after the commit.
+func TestApplyRefusesARecycleWithinTheFilesystemOfAFileItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := e.write("library/M/old.mkv", "old")
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(old, 0o200); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(old, 0o640) })
+	if err := g.Apply(ctx); err == nil || !strings.Contains(err.Error(), "cannot be read") {
+		t.Fatalf("Apply = %v, want a refusal naming the unreadable file", err)
+	}
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	if err := os.Chmod(old, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, old, "old")
+}
+
+// A group that closes before Apply made any probe does not flush the bin
+// directory a probe would have entered: one the service may search and
+// write but not open would otherwise hold the rollback open.
+func TestRollbackBeforeAnyProbeDoesNotFlushAnUnreadableBin(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any directory")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := e.write("library/M/old.mkv", "old")
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bin, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bin, 0o750) })
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	assertContent(t, old, "old")
+}
+
+// A bin directory the service cannot flush would leave a probe made there,
+// and the recycle itself, without a durable entry: Apply refuses before
+// making one, and the group closes.
+func TestApplyRefusesARecycleIntoABinItCannotFlush(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any directory")
+	}
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := e.write("library/M/old.mkv", "old")
+	g := e.begin()
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bin, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bin, 0o750) })
+	if err := g.Apply(ctx); err == nil {
+		t.Fatal("Apply accepted a recycle into a bin it cannot flush")
+	}
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	if err := os.Chmod(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, old, "old")
+	if entries, err := os.ReadDir(bin); err != nil || len(entries) != 0 {
+		t.Fatalf("bin entries %v (%v), want none", entries, err)
+	}
+}
