@@ -372,4 +372,3 @@ func TestMovieEditorMovesCaseDistinctFoldersOnlyWhereTheRootTellsThemApart(t *te
 		}
 	}
 }
-

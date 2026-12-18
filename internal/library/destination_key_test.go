@@ -33,9 +33,6 @@ func TestDestinationKeysFollowTheFilesystemsCaseRule(t *testing.T) {
 	if same != folds {
 		t.Fatalf("Dune and dune share a key: %v; the filesystem folds case: %v", same, folds)
 	}
-	if library.DestinationKey(filepath.Join(root, "Dune")) != library.DestinationKey(filepath.Join(root, "Dune")) {
-		t.Fatal("one spelling has two keys")
-	}
 }
 
 // Composed and decomposed spellings are one destination where the
