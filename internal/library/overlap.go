@@ -147,18 +147,21 @@ func settleOpsUnder(ctx context.Context, st *store.Store, fsys fsjournal.FS, clo
 	j := fsjournal.New(st, fsys, fsjournal.WithRoots(roots...), fsjournal.WithClock(clock))
 	// kept collects the final refusals under path of every media settled,
 	// so one media's report does not leave the others unsettled.
-	var kept error
+	var kept, failed error
 	for _, m := range others {
-		// A refusal an earlier media's settle closed is reported with any
-		// later failure: it is final, so no retry would report it again.
+		// A refusal one media's settle closed is reported with any other's
+		// failure, whichever comes first: it is final, so no retry would
+		// report it again. Every media is settled before either returns.
 		lock, err := fsjournal.LockMedia(ctx, st, m)
 		if err != nil {
-			return errors.Join(kept, err)
+			failed = errors.Join(failed, err)
+			continue
 		}
 		report, err := j.Settle(ctx, lock)
 		lock.Unlock()
 		if err != nil {
-			return errors.Join(kept, fmt.Errorf("%w: unfinished file operations of %s under %q: %w", ErrInvalidRootFolder, m, path, errors.Join(err, problemsError(report.Problems))))
+			failed = errors.Join(failed, fmt.Errorf("%w: unfinished file operations of %s under %q: %w", ErrInvalidRootFolder, m, path, errors.Join(err, problemsError(report.Problems))))
+			continue
 		}
 		// A refusal the settle closed is final: no later settle reports it,
 		// and nothing of it is left to run. The settle finished every group
@@ -179,8 +182,8 @@ func settleOpsUnder(ctx context.Context, st *store.Store, fsys fsjournal.FS, clo
 			kept = errors.Join(kept, fmt.Errorf("%w: an earlier change of %s kept files under %q: %w", ErrInvalidRootFolder, m, path, perr))
 		}
 	}
-	if kept != nil {
-		return kept
+	if err := errors.Join(kept, failed); err != nil {
+		return err
 	}
 	if left, err := openOpsUnder(ctx, st, path, self); err != nil {
 		return err
