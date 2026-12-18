@@ -268,6 +268,12 @@ func enteredTree(path, root string) (string, error) {
 			if errors.Is(err, fs.ErrNotExist) && p == root {
 				return filepath.SkipAll
 			}
+			if p != root && errors.Is(err, fs.ErrPermission) {
+				// A folder the service cannot list, such as a NAS's
+				// thumbnail folder, cannot hold a bin it can write and
+				// flush; it does not stop the delete of one file.
+				return filepath.SkipDir
+			}
 			return err
 		}
 		if !e.IsDir() {

@@ -702,3 +702,27 @@ func TestDeleteMovieRefusesARecycleBinThatIsAnAliasOfAFolderInside(t *testing.T)
 		})
 	}
 }
+
+// A folder of the movie's tree the service cannot list, as a NAS's root-
+// owned thumbnail folder is, does not stop deleting one of its files.
+func TestDeleteMovieFileRecyclesBesideAFolderItCannotList(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root lists any folder")
+	}
+	e := newMoveEnv(t, nil)
+	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+	e.storeRecycleBin(bin)
+	private := filepath.Join(e.src, "@eaDir")
+	if err := os.Mkdir(private, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(private, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(private, 0o750) })
+	video := e.cataloguedFile()
+	if err := e.svc.DeleteMovieFile(e.ctx, e.fileID); err != nil {
+		t.Fatalf("DeleteMovieFile = %v", err)
+	}
+	assertContent(t, filepath.Join(bin, filepath.Base(e.src), filepath.Base(video)), "video")
+}
