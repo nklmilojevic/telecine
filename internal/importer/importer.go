@@ -91,10 +91,13 @@ type ImportRequest struct {
 	// video at its destination, given the bytes it would place there and
 	// how. It runs only for a placement: after the download was not found
 	// already imported, once the destination is known and is not already
-	// the video, and before any file changes. Its error blocks the import
-	// and is returned as is. A link or move the filesystem cannot make is
-	// a copy, so it is called again, in copy mode, before that copy starts;
-	// its error there blocks the import and rolls back what was placed.
+	// the video, and before any file changes, with the size the scan found;
+	// its error there blocks the import and is returned as is. Every copy,
+	// asked for or made because the filesystem cannot link or move, is then
+	// checked again, in copy mode with the size the journal recorded,
+	// before it starts and after the journal may have prepared the
+	// destination: its error there blocks the import, rolls back what was
+	// placed, and is returned wrapped, with any rollback error joined.
 	CheckPlacement func(ctx context.Context, p Placement) error
 }
 
@@ -107,7 +110,7 @@ type Placement struct {
 	Mode        TransferMode
 }
 
-// placementRefused is a CheckPlacement error that stopped a fallback copy.
+// placementRefused is a CheckPlacement error that stopped a copy.
 type placementRefused struct{ err error }
 
 func (e placementRefused) Error() string { return e.err.Error() }

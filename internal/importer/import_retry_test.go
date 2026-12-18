@@ -353,8 +353,8 @@ func TestAFallbackCopyIsCheckedAsACopyBeforeItStarts(t *testing.T) {
 			if _, err := os.Lstat(src); err != nil {
 				t.Fatalf("source: %v", err)
 			}
-			if entries, _ := os.ReadDir(env.movie.Path); len(entries) != 0 {
-				t.Fatalf("movie folder = %v, want nothing placed", entries)
+			if entries, err := os.ReadDir(env.movie.Path); err != nil || len(entries) != 0 {
+				t.Fatalf("movie folder = %v, %v; want it readable and empty", entries, err)
 			}
 		})
 	}
