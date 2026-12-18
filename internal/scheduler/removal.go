@@ -25,17 +25,14 @@ import (
 // library is refused with download.ErrWatchFolderInLibrary: the item and
 // its job stay, with a message saying why.
 func (s *Service) removeAuthorised(ctx context.Context, client download.Client, job sqlc.DownloadJob, item download.DownloadItem, gen string, now time.Time) error {
-	// A blackhole deletes its items itself: never from a library root.
-	if err := s.checkRemovalOutsideLibrary(ctx, client.Config(), item.DownloadID); err != nil {
-		if !errors.Is(err, download.ErrWatchFolderInLibrary) {
-			return err
-		}
+	err := s.removeOutsideLibrary(ctx, client, item.DownloadID)
+	if errors.Is(err, download.ErrWatchFolderInLibrary) {
 		if _, merr := s.setJobMessage(ctx, job, keptInClientTitle, []string{err.Error()}, now); merr != nil {
 			return merr
 		}
 		return err
 	}
-	if err := client.RemoveItem(ctx, item.DownloadID, true); err != nil && !errors.Is(err, download.ErrNotFound) {
+	if err != nil && !errors.Is(err, download.ErrNotFound) {
 		if errors.Is(err, download.ErrReadOnly) {
 			if _, terr := jobs.TransitionDurable(ctx, s.store, job.ID, domain.DownloadJobIgnore, "", now); terr != nil {
 				return terr
@@ -49,6 +46,24 @@ func (s *Service) removeAuthorised(ctx context.Context, client download.Client, 
 	}
 	s.progress.drop(job.ID)
 	return nil
+}
+
+// removeOutsideLibrary asks the client to remove an item with its data.
+// A client that deletes its items' files itself, a blackhole, is checked
+// against the library first, and the check and the delete run holding the
+// store's writes: a root or catalogued file recorded meanwhile commits
+// either before the check, which then refuses, or after the delete.
+func (s *Service) removeOutsideLibrary(ctx context.Context, client download.Client, downloadID string) error {
+	cfg := client.Config()
+	if !download.RemovesFilesItself(cfg) {
+		return client.RemoveItem(ctx, downloadID, true)
+	}
+	return s.store.HoldWrites(ctx, func() error {
+		if err := s.checkRemovalOutsideLibrary(ctx, cfg, downloadID); err != nil {
+			return err
+		}
+		return client.RemoveItem(ctx, downloadID, true)
+	})
 }
 
 // keptByClient reports a removal refusal that keeps the item where it is,
@@ -83,21 +98,6 @@ func (s *Service) checkRemovalOutsideLibrary(ctx context.Context, cfg domain.Dow
 		return fmt.Errorf("list catalogued media folders: %w", err)
 	}
 	return download.CheckRemovalOutsideRoots(cfg, downloadID, slices.Concat(roots, named, folders, media))
-}
-
-// refuseRemovalInLibrary refuses a user's removal of a job's item from a
-// client that would delete it where library files could be, keeping the
-// item with a message saying why. A client that no longer exists is left
-// to the removal itself.
-func (s *Service) refuseRemovalInLibrary(ctx context.Context, job sqlc.DownloadJob, now time.Time) error {
-	_, cfg, err := s.clientFor(ctx, job.ClientID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return s.keepIfInLibrary(ctx, job, cfg, jobs.DetailsOf(job).ClientDownloadID, now)
 }
 
 // removesFilesItself reports whether the job's client deletes its items'

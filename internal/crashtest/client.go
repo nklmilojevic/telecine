@@ -37,6 +37,9 @@ type FakeClient struct {
 	// listed, when set, runs after each listing, outside the lock: a test
 	// changes the world between a listing and what follows it.
 	listed func()
+	// removing, when set, runs as RemoveItem is called, outside the lock:
+	// a test acts while the service is removing an item.
+	removing func()
 }
 
 // setListed replaces the hook every listing runs.
@@ -44,6 +47,13 @@ func (c *FakeClient) setListed(f func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.listed = f
+}
+
+// setRemoving replaces the hook every RemoveItem call runs first.
+func (c *FakeClient) setRemoving(f func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removing = f
 }
 
 // ErrUnreachable is what an unreachable FakeClient returns.
@@ -124,6 +134,12 @@ func (c *FakeClient) GetItems(context.Context) ([]download.DownloadItem, error) 
 }
 
 func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData bool) error {
+	c.mu.Lock()
+	removing := c.removing
+	c.mu.Unlock()
+	if removing != nil {
+		removing()
+	}
 	c.mu.Lock()
 	beforeRemove, afterRemove := c.beforeRemove, c.afterRemove
 	var matched []download.DownloadItem

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	v3 "github.com/nklmilojevic/telecine/internal/api/v3"
 	"github.com/nklmilojevic/telecine/internal/config"
@@ -330,6 +331,161 @@ func TestARootRegisteredDuringTheRemovalStillRefusesIt(t *testing.T) {
 				t.Fatalf("removals %d, violations %v, run %v; want the item kept and the removal refused", out.ClientRemovals, out.Violations, out.RunErr)
 			}
 		})
+	}
+}
+
+// A root registered while a blackhole removal deletes cannot commit
+// between the removal's last look at the roots and its delete: it waits
+// for the delete. Every root either commits before that look, and refuses
+// the removal, or after the item is gone.
+func TestARootCannotBeRegisteredWhileABlackholeRemovalDeletes(t *testing.T) {
+	var later string
+	sc := Scenario{
+		Name: "harness/blackhole-root-registered-during-delete",
+		Seed: func(ctx context.Context, w *World) error {
+			later = filepath.Join(w.Dir, "later-movies")
+			return seedBlackholeWatching(ctx, w, later)
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			registered := make(chan error, 1)
+			var once sync.Once
+			var during bool
+			w.Client.setRemoving(func() {
+				once.Do(func() {
+					go func() {
+						_, err := w.Store.WriterDB().ExecContext(ctx, `INSERT INTO root_folders (path, media_type, created_at, updated_at) VALUES (?, 'movie', 't', 't')`, later)
+						registered <- err
+					}()
+					select {
+					case err := <-registered:
+						during = true
+						registered <- err
+					case <-time.After(300 * time.Millisecond):
+					}
+				})
+			})
+			defer w.Client.setRemoving(nil)
+			if err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true); err != nil {
+				return fmt.Errorf("removal: %w", err)
+			}
+			if err := <-registered; err != nil {
+				return fmt.Errorf("registering the root: %w", err)
+			}
+			if during {
+				return errors.New("a root was registered while the removal was deleting the item")
+			}
+			return nil
+		},
+		Verify: func(ctx context.Context, _ *World, st *store.Store, _ *Step) ([]Problem, error) {
+			var roots int
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM root_folders WHERE path = ?`, later).Scan(&roots); err != nil {
+				return nil, err
+			}
+			if roots != 1 {
+				return []Problem{{"blackhole", fmt.Sprintf("%d roots registered once the removal finished, want 1", roots)}}, nil
+			}
+			return nil, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 1 || len(out.Violations) != 0 || out.RunErr != nil {
+		t.Fatalf("removals %d, violations %v, run %v; want the item removed before the root registered", out.ClientRemovals, out.Violations, out.RunErr)
+	}
+}
+
+// A blackhole item that stops being listed as ready while the user's
+// blocklist entry is written, as one whose downloader marks it partial
+// again, is not deleted: the removal lists the client again after the
+// entry and finds nothing to remove.
+func TestABlackholeItemThatLeavesTheListingDuringTheBlocklistWriteIsKept(t *testing.T) {
+	var later string
+	sc := Scenario{
+		Name: "harness/blackhole-item-leaves-listing-mid-removal",
+		Seed: func(ctx context.Context, w *World) error {
+			later = filepath.Join(w.Dir, "later-movies")
+			return seedBlackholeWatching(ctx, w, later)
+		},
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			var once sync.Once
+			w.Client.setListed(func() { once.Do(func() { w.Client.SetItems() }) })
+			defer w.Client.setListed(nil)
+			var asked []string
+			w.Client.setRemoving(func() { asked = append(asked, arrival1080.id) })
+			defer w.Client.setRemoving(nil)
+			if err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, true, true); err != nil {
+				return fmt.Errorf("removal: %w", err)
+			}
+			if len(asked) != 0 {
+				// A blackhole deletes by the ID's folder whether it lists it or not.
+				return fmt.Errorf("the client was asked to remove %v, which it no longer listed as ready", asked)
+			}
+			return nil
+		},
+		Verify: func(ctx context.Context, _ *World, st *store.Store, _ *Step) ([]Problem, error) {
+			var problems []Problem
+			if b, err := os.ReadFile(filepath.Join(later, arrival1080.title, "movie.mkv")); err != nil || string(b) != libraryBytes {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("the item's file changed: %q, %v", b, err)})
+			}
+			var blocked int
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist`).Scan(&blocked); err != nil {
+				return nil, err
+			}
+			if blocked != 1 {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("%d blocklist entries, want the user's one", blocked)})
+			}
+			return problems, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 0 || len(out.Violations) != 0 || out.RunErr != nil {
+		t.Fatalf("removals %d, violations %v, run %v; want nothing removed", out.ClientRemovals, out.Violations, out.RunErr)
+	}
+}
+
+// A queued blackhole item already gone from a watch folder overlapping the
+// library has nothing to delete: removing it, with a blocklist entry, ends
+// its job and records the entry rather than refusing over the overlap.
+func TestAVanishedItemOfABlackholeOverTheLibraryLeavesTheQueue(t *testing.T) {
+	sc := Scenario{
+		Name:  "harness/blackhole-in-library-vanished-item",
+		Seed:  func(ctx context.Context, w *World) error { return seedBlackholeWatching(ctx, w, w.Movies) },
+		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+			w.Client.SetItems()
+			return svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, true, true)
+		},
+		Verify: func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+			var problems []Problem
+			if b, err := os.ReadFile(filepath.Join(w.Movies, arrival1080.title, "movie.mkv")); err != nil || string(b) != libraryBytes {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("the library file changed: %q, %v", b, err)})
+			}
+			var live, blocked int
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM download_jobs WHERE state NOT IN ('ignored', 'removed', 'gone')`).Scan(&live); err != nil {
+				return nil, err
+			}
+			if err := st.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist`).Scan(&blocked); err != nil {
+				return nil, err
+			}
+			if live != 0 || blocked != 1 {
+				problems = append(problems, Problem{"blackhole", fmt.Sprintf("%d live jobs and %d blocklist entries, want the job ended and the entry recorded", live, blocked)})
+			}
+			return problems, nil
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ClientRemovals != 0 || len(out.Violations) != 0 || out.RunErr != nil {
+		t.Fatalf("removals %d, violations %v, run %v; want the job ended without a removal", out.ClientRemovals, out.Violations, out.RunErr)
 	}
 }
 

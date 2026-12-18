@@ -156,6 +156,19 @@ func (s *Store) WithTx(ctx context.Context, fn func(q *sqlc.Queries) error) erro
 	return withWriteTx(ctx, s.writer.BeginTx, s.beforeCommit, fn)
 }
 
+// HoldWrites runs fn while holding the store's write lock, writing
+// nothing: no write commits until fn returns, so what fn reads stays the
+// store's state for as long as it acts on it. fn must not write through
+// the store.
+func (s *Store) HoldWrites(ctx context.Context, fn func() error) error {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("hold writes: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn()
+}
+
 // WithDurableTx uses synchronous=FULL so SQLite syncs the WAL on commit.
 func (s *Store) WithDurableTx(ctx context.Context, fn func(q *sqlc.Queries) error) error {
 	conn, err := s.writer.Conn(ctx)
