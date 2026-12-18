@@ -743,7 +743,12 @@ func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
 			(11, 'Dune.Tabbed', '{}', 'imported', 'Tabbed', '{"downloadClientId":"1"}', '2026-12-10T11:00:00Z'),
 			(11, 'Dune.Hist', '{}', 'imported', ' SABnzbd_nzo_x ', '{"downloadClient":"sab"}', '2026-12-03T00:00:00Z'),
 			(10, 'Arrival.Same', '{}', 'imported', 'SameSec', '{"downloadClientId":"1"}', '2026-12-05T10:00:00Z'),
-			(11, 'Dune.Same', '{}', 'imported', 'SameSec', '{"downloadClientId":"1"}', '2026-12-05T10:00:00.5Z');
+			(11, 'Dune.Same', '{}', 'imported', 'SameSec', '{"downloadClientId":"1"}', '2026-12-05T10:00:00.5Z'),
+			(10, 'Arrival.Same', '{"quality":{"id":3}}', 'grabbed', 'SameSec', '{"downloadClientId":"1","indexer":"ArrivalIdx","protocol":"2"}', '2026-12-05T09:00:00Z'),
+			(11, 'Dune.Same', '{"quality":{"id":7}}', 'grabbed', 'SameSec', '{"downloadClientId":"1","indexer":"DuneIdx","protocol":"1"}', '2026-12-05T09:30:00Z'),
+			(10, 'Arrival.Only', '{}', 'imported', 'OnlyOld', '{"downloadClientId":"1"}', '2026-12-06T10:00:00Z'),
+			(11, 'Dune.Only', '{}', 'imported', 'OnlyOld', '{"downloadClientId":"1"}', '2026-12-06T10:00:00.5Z'),
+			(10, 'Arrival.Only', '{"quality":{"id":3}}', 'grabbed', 'OnlyOld', '{"downloadClientId":"1","indexer":"ArrivalIdx","protocol":"2"}', '2026-12-06T09:00:00Z');
 	`
 	upgrade := func(released bool) []string {
 		dbPath := filepath.Join(t.TempDir(), "upgrade.db")
@@ -780,7 +785,7 @@ func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
 		}
 		defer func() { _ = s.Close() }()
 		rows, err := s.ReaderDB().QueryContext(ctx, `SELECT client_id, download_id, client_download_id, origin, movie_id, state,
-			release_title, added_at, coalesce(imported_at, '')
+			release_title, added_at, coalesce(imported_at, ''), indexer, protocol, quality_json, coalesce(json_extract(grab_json, '$.title'), '')
 			FROM download_jobs ORDER BY client_id, download_id, state`)
 		if err != nil {
 			t.Fatal(err)
@@ -789,11 +794,14 @@ func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
 		var got []string
 		for rows.Next() {
 			var client, movie int64
-			var id, spelling, origin, state, title, added, imported string
-			if err := rows.Scan(&client, &id, &spelling, &origin, &movie, &state, &title, &added, &imported); err != nil {
+			var id, spelling, origin, state, title, added, imported, indexer, protocol, quality, grabbed string
+			if err := rows.Scan(&client, &id, &spelling, &origin, &movie, &state, &title, &added, &imported, &indexer, &protocol, &quality, &grabbed); err != nil {
 				t.Fatal(err)
 			}
 			got = append(got, fmt.Sprintf("%d %q %q %s movie=%d %s %q %s %s", client, id, spelling, origin, movie, state, title, added, imported))
+			if indexer+protocol+quality+grabbed != "" {
+				got = append(got, fmt.Sprintf("  grab %q %q %s %q", indexer, protocol, quality, grabbed))
+			}
 		}
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
@@ -801,11 +809,16 @@ func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
 		return got
 	}
 	// Two imports under one ID in the same second, the later with a
-	// fraction: the job is the later one's, Dune's, though the released
-	// 015 sorted the whole second after its fractions and took Arrival's.
+	// fraction: the job is the later one's, Dune's, with Dune's grab,
+	// though the released 015 sorted the whole second after its fractions
+	// and took Arrival's, and 020 then gave it Arrival's grab.
 	want := []string{
+		// Only the older movie was grabbed under that ID: the job's grab
+		// stays unknown.
+		`1 "ONLYOLD" "OnlyOld" grab movie=11 imported "Dune.Only" 2026-12-06T10:00:00.5Z 2026-12-06T10:00:00.5Z`,
 		`1 "PEND" "Pend" grab movie=11 import_blocked "" f `,
 		`1 "SAMESEC" "SameSec" grab movie=11 imported "Dune.Same" 2026-12-05T10:00:00.5Z 2026-12-05T10:00:00.5Z`,
+		`  grab "DuneIdx" "usenet" {"quality":{"id":7}} "Dune.Same"`,
 		`1 "TABBED" "Tabbed" grab movie=11 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`,
 		`1 "UPPER" "" grab movie=10 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`,
 		`2 "SABNZBD_NZO_A" "SABnzbd_nzo_a" grab movie=10 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`,
@@ -816,8 +829,8 @@ func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
 	}
 	// The released 015 kept the marker's ID with its tab, so history's
 	// import of the trimmed ID converted to a job of its own.
-	want[2] = `1 "TABBED" "Tabbed" grab movie=11 imported "Dune.Tabbed" 2026-12-10T11:00:00Z 2026-12-10T11:00:00Z`
-	want = slices.Insert(want, 3, `1 "TABBED\t" "Tabbed\t" grab movie=11 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`)
+	want[4] = `1 "TABBED" "Tabbed" grab movie=11 imported "Dune.Tabbed" 2026-12-10T11:00:00Z 2026-12-10T11:00:00Z`
+	want = slices.Insert(want, 5, `1 "TABBED\t" "Tabbed\t" grab movie=11 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`)
 	if got := upgrade(true); !slices.Equal(got, want) {
 		t.Errorf("jobs after upgrading through the released 015:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
