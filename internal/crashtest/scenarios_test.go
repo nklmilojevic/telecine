@@ -1350,8 +1350,13 @@ func scenarios() []Scenario {
 		},
 		{
 			Name: "movie/first-import-cross-device-move", RemovesDownload: true, Short: true,
-			RequiredSteps: []string{"create movies/Arrival (2016)/" + arrival1080.title + ".mkv."},
-			Seed:          offerMovie(arrival1080, true), Configure: crossDevice, Run: runPoll,
+			// The move removes its held source itself: a copy that left it
+			// for the client's removal is no move.
+			RequiredSteps: []string{
+				"create movies/Arrival (2016)/" + arrival1080.title + ".mkv.",
+				"remove downloads/" + arrival1080.title + "/.telecine-source-*/" + arrival1080.title + ".mkv$",
+			},
+			Seed: offerMovie(arrival1080, true), Configure: crossDevice, Run: runPoll,
 			Verify:  all(imported(arrival1080), removedFromClient(arrival1080)),
 			Keepers: arrival1080.keepers(),
 		},
