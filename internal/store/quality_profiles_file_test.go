@@ -160,3 +160,58 @@ func TestHasQualityProfileInFileReadsTheWALOfASymlinkedDatabase(t *testing.T) {
 		}
 	}
 }
+
+// The profile the offline-WAL check finds is in the WAL alone: with the
+// WAL truncated and auto-checkpointing off before it is written, a copy of
+// the main file without its WAL has no profile, and the same main file
+// with its WAL has it, read without creating a -shm or changing the WAL.
+func TestHasQualityProfileInFileFindsAProfileOnlyItsOfflineWALHolds(t *testing.T) {
+	ctx := context.Background()
+	s, livePath := openTestStore(t)
+	for _, pragma := range []string{`PRAGMA wal_autocheckpoint = 0`, `PRAGMA wal_checkpoint(TRUNCATE)`} {
+		if _, err := s.WriterDB().ExecContext(ctx, pragma); err != nil {
+			t.Fatalf("%s: %v", pragma, err)
+		}
+	}
+	if _, err := s.WriteQueries().CreateQualityProfileWithMediaType(ctx, sqlc.CreateQualityProfileWithMediaTypeParams{
+		Name: "HD", MediaType: string(domain.MediaTypeSeries), Cutoff: 1, ItemsJson: "[]", FormatItemsJson: "[]", LanguageID: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mainOnly := filepath.Join(t.TempDir(), "telecine.db")
+	dbPath := filepath.Join(t.TempDir(), "telecine.db")
+	copyFile := func(from, to string) {
+		t.Helper()
+		b, err := os.ReadFile(from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(to, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyFile(livePath, mainOnly)
+	copyFile(livePath, dbPath)
+	copyFile(livePath+"-wal", dbPath+"-wal")
+
+	if movie, series := hasProfiles(t, mainOnly); movie || series {
+		t.Fatalf("the main file without its WAL: movie=%v series=%v; want no profile", movie, series)
+	}
+	wal, err := os.ReadFile(dbPath + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if movie, series := hasProfiles(t, dbPath); movie || !series {
+		t.Fatalf("a series profile only in the WAL: movie=%v series=%v; want series only", movie, series)
+	}
+	if _, err := os.Stat(dbPath + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("-shm after the check: %v; want it not created", err)
+	}
+	after, err := os.ReadFile(dbPath + "-wal")
+	if err != nil {
+		t.Fatalf("WAL after the check: %v", err)
+	}
+	if string(after) != string(wal) {
+		t.Fatal("the check changed the WAL")
+	}
+}
