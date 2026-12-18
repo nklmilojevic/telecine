@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -268,7 +269,7 @@ func longSubtitleScan(t *testing.T, freeSpace int64) (svc *scheduler.Service, st
 func TestAScanThatImportedNothingReportsNoSubtitleLeft(t *testing.T) {
 	svc, _, dir, subtitle, _ := longSubtitleScan(t, 1)
 	n, err := svc.DownloadedEpisodesScan(context.Background(), dir, 0, "copy")
-	if n != 0 || err == nil || strings.Contains(err.Error(), filepath.Base(subtitle)) {
+	if n != 0 || !errors.Is(err, scheduler.ErrInsufficientDiskSpace) || strings.Contains(err.Error(), filepath.Base(subtitle)) {
 		t.Fatalf("scan = %d, %v; want nothing imported and only the free-space failure", n, err)
 	}
 }
