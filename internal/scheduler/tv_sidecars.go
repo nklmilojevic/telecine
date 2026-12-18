@@ -200,7 +200,10 @@ func (s *Service) checkUninstalledTVSidecars(
 	sourceVideos = slices.DeleteFunc(sourceVideos, importer.HasSampleName)
 	isSingleVideo := len(sourceVideos) == 1 || (len(sourceVideos) == 0 && len(impRes.ImportedFiles) == 1)
 	claimed := make(map[string]bool)
-	var planned []string
+	// Each matched subtitle with its destination; aliases are found across
+	// all of them before installed copies are set aside.
+	type sidecarMatch struct{ src, dest string }
+	var matches []sidecarMatch
 
 	for _, impFile := range impRes.ImportedFiles {
 		if !impFile.AlreadyImported || len(impFile.Episodes) == 0 {
@@ -277,18 +280,75 @@ func (s *Service) checkUninstalledTVSidecars(
 			}
 
 			claimed[sidecarSrc] = true
-			// An identical installed copy needs no transfer and no binding; this
-			// branch never transfers, it only reports subtitles still left to install.
-			if installedSidecarMatchesSource(sidecarSrc, sidecarDest) {
-				continue
-			}
-			planned = append(planned, sidecarSrc)
+			matches = append(matches, sidecarMatch{src: sidecarSrc, dest: sidecarDest})
 		}
+	}
+	// Two different subtitles that belong at one destination cannot both be
+	// installed there: copying one and then the other would only trade
+	// which one blocks the download. The user chooses.
+	// Destinations are compared folded, as the import plans them: on a
+	// case-insensitive library, .en.srt and .EN.srt are one file. A group
+	// whose every subtitle is already installed at its own destination is
+	// no conflict: the library told those destinations apart. One subtitle
+	// in several copies is installed once any copy is: another copy at its
+	// own case variant would only duplicate it.
+	var keys []string
+	byDest := make(map[string][]sidecarMatch, len(matches))
+	for _, m := range matches {
+		key := strings.ToLower(m.dest)
+		if _, ok := byDest[key]; !ok {
+			keys = append(keys, key)
+		}
+		byDest[key] = append(byDest[key], m)
+	}
+	var planned []string
+	for _, key := range keys {
+		group := byDest[key]
+		var uninstalled []string
+		for _, m := range group {
+			// An identical installed copy needs no transfer and no binding;
+			// this branch never transfers, it only reports subtitles still
+			// left to install.
+			if !installedSidecarMatchesSource(m.src, m.dest) {
+				uninstalled = append(uninstalled, m.src)
+			}
+		}
+		if len(uninstalled) == 0 {
+			continue
+		}
+		first := group[0]
+		for _, m := range group[1:] {
+			same, err := sameSidecarContent(first.src, m.src)
+			if err != nil {
+				return fmt.Errorf("%w: subtitles %q and %q both belong at %q and could not be compared: %w", errUninstalledTVSidecar, first.src, m.src, m.dest, err)
+			}
+			if !same {
+				return fmt.Errorf("%w: subtitles %q and %q both belong at %q; keep the right one there and move the other out of the download", errUninstalledTVSidecar, first.src, m.src, m.dest)
+			}
+		}
+		if len(uninstalled) < len(group) {
+			continue
+		}
+		planned = append(planned, uninstalled...)
 	}
 	if len(planned) > 0 {
 		return fmt.Errorf("%w: verify which video %q belongs to, then copy it beside that video with the matching filename stem", errUninstalledTVSidecar, planned[0])
 	}
 	return nil
+}
+
+// sameSidecarContent reports whether two subtitle files hold the same
+// bytes; an error is one it could not read.
+func sameSidecarContent(a, b string) (bool, error) {
+	ha, err := regularSidecarSHA256(a)
+	if err != nil {
+		return false, fmt.Errorf("read subtitle %q: %w", a, err)
+	}
+	hb, err := regularSidecarSHA256(b)
+	if err != nil {
+		return false, fmt.Errorf("read subtitle %q: %w", b, err)
+	}
+	return ha == hb, nil
 }
 
 func installedSidecarMatchesSource(source, dest string) bool {

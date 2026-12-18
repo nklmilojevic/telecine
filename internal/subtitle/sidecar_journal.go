@@ -75,15 +75,12 @@ func (s *Service) removeSidecar(ctx context.Context, lock *fsjournal.MediaLock, 
 	})
 }
 
-// runSidecarGroup runs the ops plan adds as one journal group over the
-// root folders: nothing changes before the commit, and the commit is the
-// point the change happened. A cleanup the journal could not finish after
-// the commit is logged and left to recovery; a file it refused to change
-// is reported.
-func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Journal, *fsjournal.Group) error) (err error) {
+// sidecarJournal is the file journal subtitles change files through: over
+// the root folders.
+func (s *Service) sidecarJournal(ctx context.Context) (*fsjournal.Journal, error) {
 	rows, err := s.store.ReadQueries().ListRootFolders(ctx)
 	if err != nil {
-		return fmt.Errorf("list root folders: %w", err)
+		return nil, fmt.Errorf("list root folders: %w", err)
 	}
 	var roots []string
 	for _, rf := range rows {
@@ -91,7 +88,36 @@ func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock
 			roots = append(roots, rf.Path)
 		}
 	}
-	j := fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...))
+	return fsjournal.New(s.store, s.fs, fsjournal.WithRoots(roots...)), nil
+}
+
+// settleMedia finishes the locked media's unfinished journal groups, such
+// as a rename cut short, so the media's files are read where they are
+// meant to be. A file the journal kept where it could not put it back is
+// reported by the download whose settle found it, which writes nothing:
+// the journal closes the kept op, so later settles report it no more.
+func (s *Service) settleMedia(ctx context.Context, lock *fsjournal.MediaLock) error {
+	j, err := s.sidecarJournal(ctx)
+	if err != nil {
+		return err
+	}
+	report, err := j.Settle(ctx, lock)
+	if err = errors.Join(err, problems(report)); err != nil {
+		return fmt.Errorf("settle %s before writing its subtitle: %w", lock.Media(), err)
+	}
+	return nil
+}
+
+// runSidecarGroup runs the ops plan adds as one journal group over the
+// root folders: nothing changes before the commit, and the commit is the
+// point the change happened. A cleanup the journal could not finish after
+// the commit is logged and left to recovery; a file it refused to change
+// is reported.
+func (s *Service) runSidecarGroup(ctx context.Context, lock *fsjournal.MediaLock, commit func(q *sqlc.Queries) error, plan func(*fsjournal.Journal, *fsjournal.Group) error) (err error) {
+	j, err := s.sidecarJournal(ctx)
+	if err != nil {
+		return err
+	}
 	g, err := j.Begin(ctx, lock, 0)
 	if err != nil {
 		return err

@@ -326,6 +326,9 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		alreadyImported bool
 		destinationPath string
 		destinationNoOp bool
+		// unplaced are this video's subtitles that stay in the download,
+		// reported only once the video is in the library.
+		unplaced []SkippedImportFile
 	}
 	// sidecars reserve room for the longest sidecar name that follows the
 	// video's name. A name that fits only with the video's own extension, as
@@ -503,7 +506,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			}
 			for _, m := range unfit {
 				unplaced = append(unplaced, filepath.Clean(m.source))
-				result.Unplaced = append(result.Unplaced, SkippedImportFile{
+				item.unplaced = append(item.unplaced, SkippedImportFile{
 					Path:   m.source,
 					Reason: fmt.Sprintf("%q cannot be named after %q within %d bytes", filepath.Base(m.source), filepath.Base(item.destinationPath), organizer.MaxFileNameBytes),
 				})
@@ -519,7 +522,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			for _, m := range sidecarMatches[i] {
 				if !sidecarBesideCatalogued(m, item.matchedEpisodes, dbEpisodesByID, existingByID) {
 					unplaced = append(unplaced, filepath.Clean(m.source))
-					result.Unplaced = append(result.Unplaced, SkippedImportFile{
+					item.unplaced = append(item.unplaced, SkippedImportFile{
 						Path:   m.source,
 						Reason: fmt.Sprintf("%q matched an episode imported by an earlier attempt and is not installed beside it", filepath.Base(m.source)),
 					})
@@ -633,6 +636,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 		if item.alreadyImported {
 			resolvedFiles, err := resolveExistingEpisodeFiles(matchedEpisodes, dbEpisodesByID, existingByID, mode)
 			appendImportedFiles(resolvedFiles...)
+			result.Unplaced = append(result.Unplaced, item.unplaced...)
 			historySkippedCount++
 			if err != nil {
 				return result, err
@@ -686,6 +690,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 				TransferUsed:    mode,
 				AlreadyImported: true,
 			})
+			result.Unplaced = append(result.Unplaced, item.unplaced...)
 			continue
 		}
 
@@ -792,6 +797,7 @@ func (imp *Importer) ImportEpisodeDownload(ctx context.Context, req ImportEpisod
 			RecycledFiles:   placed.recycled,
 			ExtraFiles:      placed.extras,
 		})
+		result.Unplaced = append(result.Unplaced, item.unplaced...)
 
 		if finishErr != nil {
 			return result, finishErr

@@ -23,6 +23,7 @@ import (
 // submittedGrab is a release a download client accepted: the client, the
 // category it went under, and the IDs the download is known by.
 type submittedGrab struct {
+	client     download.Client
 	cfg        domain.DownloadClientConfig
 	category   string
 	downloadID string
@@ -148,7 +149,7 @@ func (s *Service) submitGrab(ctx context.Context, mediaType domain.MediaType, ta
 	if infoHash == "" && release.Protocol == domain.ProtocolTorrent && isHexHash(downloadID) {
 		infoHash = strings.ToUpper(downloadID)
 	}
-	return submittedGrab{cfg: entry.cfg, category: category, downloadID: downloadID, infoHash: infoHash}, nil
+	return submittedGrab{client: client, cfg: entry.cfg, category: category, downloadID: downloadID, infoHash: infoHash}, nil
 }
 
 // grabRecord is what a submitted grab's history rows and job record.
@@ -232,7 +233,7 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 	now := r.now
 	// The grab is a job from here on, recorded with its history row.
 	var job sqlc.DownloadJob
-	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	err = s.recordGrab(ctx, g, &job, func(q *sqlc.Queries) error {
 		if _, err := q.CreateHistoryEvent(ctx, sqlc.CreateHistoryEventParams{
 			MovieID:       sql.NullInt64{Int64: movie.ID, Valid: true},
 			SourceTitle:   release.Title,
@@ -247,7 +248,10 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 		}
 		var err error
 		job, err = grabJob(ctx, q, clientCfg.ID, downloadID, domain.MediaTypeMovie, jobs.Details{MovieID: movie.ID}, release, quality, r.grab, now)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.refuseFailedDownload(job)
 	})
 	if err != nil {
 		return domain.TrackedDownload{}, err
@@ -255,12 +259,12 @@ func (s *Service) GrabRelease(ctx context.Context, movie domain.Movie, release d
 
 	td := domain.NewTrackedDownload(downloadID, clientCfg.ID, release.Title, release.Protocol, now)
 	if job.ID > 0 {
-		td = trackedFromJob(job, liveProgress{}, false)
+		td = trackedFromJob(s.queueJobOf(ctx, job), liveProgress{}, false)
 	}
 	movieID := movie.ID
 	td.MovieID = &movieID
 
-	s.publishEvent(EventQueue, EventActionUpdated, s.movieQueue(ctx))
+	s.publishMovieQueue(ctx, EventActionUpdated)
 	s.dispatchNotification(ctx, notify.Event{
 		Type:           notify.EventGrab,
 		InstanceName:   s.instanceName,
@@ -424,11 +428,14 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 	now := r.now
 	// The grab is a job from here on, recorded with its history rows.
 	var job sqlc.DownloadJob
-	err = s.store.WithTx(ctx, func(q *sqlc.Queries) error {
+	err = s.recordGrab(ctx, g, &job, func(q *sqlc.Queries) error {
 		var err error
 		job, err = grabJob(ctx, q, g.cfg.ID, downloadID, domain.MediaTypeSeries,
 			jobs.Details{SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum}, release, quality, r.grab, now)
 		if err != nil {
+			return err
+		}
+		if err := s.refuseFailedDownload(job); err != nil {
 			return err
 		}
 		if len(episodes) > 0 {
@@ -477,15 +484,15 @@ func (s *Service) GrabEpisodeRelease(ctx context.Context, series domain.Series, 
 
 	tvTD := TrackedTVDownload{
 		TrackedDownload: domain.NewTrackedDownload(downloadID, g.cfg.ID, release.Title, release.Protocol, now),
-		QueueID:         QueueItemID(g.cfg.ID, downloadID), MediaType: domain.MediaTypeSeries,
-		SeriesID: series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum,
+		MediaType:       domain.MediaTypeSeries,
+		SeriesID:        series.ID, EpisodeIDs: epIDs, SeasonNumber: seasonNum,
 	}
 	if job.ID > 0 {
-		tvTD = tvQueueEntry(job, liveProgress{}, false)
+		tvTD = tvQueueEntry(s.queueJobOf(ctx, job), liveProgress{}, false)
 	}
 
 	s.publishEvent(EventEpisodeGrabbed, EventActionCreated, tvTD)
-	s.publishEvent(EventQueueUpdated, EventActionUpdated, s.ListTVQueue())
+	s.publishTVQueue(ctx, EventActionUpdated)
 
 	seriesCopy := series
 	s.dispatchNotification(ctx, notify.Event{

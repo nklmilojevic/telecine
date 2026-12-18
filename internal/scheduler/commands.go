@@ -272,17 +272,20 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		ids := normalizeIDList(body.MovieID, body.MovieIDs)
 		count, err := svc.RescanMovies(ctx, ids)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Rescanned %d movie(s)", count), nil
+		return rescanResult(count, "movie(s)", err)
 	})
 	r.RegisterHandler(CommandRssSync, func(ctx context.Context, _ domain.Command) (string, error) {
 		res, err := svc.RssSync(ctx)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed), nil
+		msg := fmt.Sprintf("RSS sync evaluated %d release(s), grabbed %d", res.ReleasesEvaluated, res.Grabbed)
+		if len(res.GrabErrors) > 0 {
+			// Such as a queue it could not read, without which nothing
+			// was grabbed: not the same as nothing approved.
+			msg += fmt.Sprintf("; %d not grabbed: %s", len(res.GrabErrors), strings.Join(res.GrabErrors, "; "))
+		}
+		return msg, nil
 	})
 	r.RegisterHandler(CommandRenameFiles, func(ctx context.Context, cmd domain.Command) (string, error) {
 		var body RenameFilesBody
@@ -413,10 +416,7 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 		}
 		ids := normalizeIDList(body.SeriesID, body.SeriesIDs)
 		count, err := svc.RescanSeries(ctx, ids)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Rescanned %d series", count), nil
+		return rescanResult(count, "series", err)
 	})
 	r.RegisterHandler(CommandRenameSeries, func(ctx context.Context, cmd domain.Command) (string, error) {
 		var body RenameSeriesBody
@@ -436,10 +436,15 @@ func (r *CommandRunner) RegisterServiceHandlers(svc *Service) {
 			return "", err
 		}
 		imported, err := svc.DownloadedEpisodesScan(ctx, body.Path, body.DownloadClientID, body.ImportMode)
+		msg := fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported)
+		var notices *ScanNotices
+		if errors.As(err, &notices) && error(notices) == err {
+			return msg + "; " + notices.Error(), nil
+		}
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Downloaded episodes scan imported %d item(s)", imported), nil
+		return msg, nil
 	})
 	r.RegisterHandler(CommandSubtitleSearch, func(ctx context.Context, _ domain.Command) (string, error) {
 		return svc.SearchWantedSubtitles(ctx)

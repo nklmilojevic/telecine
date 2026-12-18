@@ -153,3 +153,169 @@ func TestUninstalledSubtitleCheckPropagatesDirectoryReadError(t *testing.T) {
 		t.Fatalf("subtitle check = %v; want read sidecar directory permission error", err)
 	}
 }
+
+// Two different subtitles in the download that belong at the same place
+// beside an imported episode are reported as a conflict for the user to
+// resolve, even once one of them is installed: telling the user to copy
+// one and then the other would only trade which one keeps the download.
+func TestUninstalledSubtitleCheckReportsTwoSubtitlesForOneDestination(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	root, downloads := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openInternalTestStore(t)
+	series := createTVSidecarTestSeries(t, st, filepath.Join(root, "Show"))
+	src := filepath.Join(downloads, "Show.S01E01")
+	for _, p := range []string{series.Path, src} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dest := filepath.Join(series.Path, "Season 1", "Show - S01E01.mkv")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "Subs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, body := range map[string]string{
+		filepath.Join(src, "Show.S01E01.mkv"):            "video",
+		filepath.Join(src, "Show.S01E01.en.srt"):         "first",
+		filepath.Join(src, "Subs", "Show.S01E01.en.srt"): "second",
+		dest: "video",
+		strings.TrimSuffix(dest, ".mkv") + ".en.srt": "first",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc, err := NewService(ServiceConfig{Store: st, RootFolders: []string{root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := download.DownloadItem{DownloadID: "dup", OutputPath: src}
+	impRes := &importer.ImportEpisodeResult{
+		AlreadyImported: true,
+		ImportedFiles: []importer.ImportedEpisodeFile{{
+			AlreadyImported: true, DestinationPath: dest,
+			Episodes: []domain.Episode{{ID: 1, SeriesID: series.ID, SeasonNumber: 1, EpisodeNumber: 1}},
+		}},
+	}
+	err = svc.checkUninstalledTVSidecars(ctx, series, series.Path, item, "", []string{downloads}, loadedSettings{}, impRes)
+	if !errors.Is(err, errUninstalledTVSidecar) || !strings.Contains(err.Error(), "both belong at") {
+		t.Fatalf("subtitle check = %v; want the two subtitles for one destination reported", err)
+	}
+}
+
+// subtitleConflictCheck runs the uninstalled-subtitle check of a download
+// holding Show.S01E01.mkv and the subtitles subs (path in the download to
+// content), with E01 imported beside the installed subtitle "first" at
+// ".en.srt".
+func subtitleConflictCheck(t *testing.T, subs map[string]string, prepare func(src string)) error {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	root, downloads := filepath.Join(tmp, "tv"), filepath.Join(tmp, "downloads")
+	st := openInternalTestStore(t)
+	series := createTVSidecarTestSeries(t, st, filepath.Join(root, "Show"))
+	src := filepath.Join(downloads, "Show.S01E01")
+	dest := filepath.Join(series.Path, "Season 1", "Show - S01E01.mkv")
+	files := map[string]string{
+		filepath.Join(src, "Show.S01E01.mkv"): "video",
+		dest:                                  "video",
+		strings.TrimSuffix(dest, ".mkv") + ".en.srt": "first",
+	}
+	for rel, body := range subs {
+		files[filepath.Join(src, rel)] = body
+	}
+	for path, body := range files {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if prepare != nil {
+		prepare(src)
+	}
+	svc, err := NewService(ServiceConfig{Store: st, RootFolders: []string{root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impRes := &importer.ImportEpisodeResult{
+		AlreadyImported: true,
+		ImportedFiles: []importer.ImportedEpisodeFile{{
+			AlreadyImported: true, DestinationPath: dest,
+			Episodes: []domain.Episode{{ID: 1, SeriesID: series.ID, SeasonNumber: 1, EpisodeNumber: 1}},
+		}},
+	}
+	return svc.checkUninstalledTVSidecars(ctx, series, series.Path, download.DownloadItem{DownloadID: "dup", OutputPath: src}, "", []string{downloads}, loadedSettings{}, impRes)
+}
+
+// Two different subtitles whose destinations differ only in case belong at
+// one file on a case-insensitive library: they are a conflict for the user,
+// not one more subtitle to copy over the installed one.
+func TestUninstalledSubtitleCheckReportsSubtitlesWhoseDestinationsDifferOnlyInCase(t *testing.T) {
+	err := subtitleConflictCheck(t, map[string]string{
+		"Show.S01E01.en.srt":      "first",
+		"Subs/Show.S01E01.EN.srt": "second",
+	}, nil)
+	if !errors.Is(err, errUninstalledTVSidecar) || !strings.Contains(err.Error(), "both belong at") {
+		t.Fatalf("subtitle check = %v; want the two subtitles for one destination reported", err)
+	}
+}
+
+// Two subtitles for one destination that cannot both be read were never
+// compared: the download is kept, without the advice for different ones.
+func TestUninstalledSubtitleCheckDoesNotCallUnreadableSubtitlesAConflict(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	err := subtitleConflictCheck(t, map[string]string{
+		"Show.S01E01.en.srt":      "first",
+		"Subs/Show.S01E01.en.srt": "first",
+	}, func(src string) {
+		unreadable := filepath.Join(src, "Subs", "Show.S01E01.en.srt")
+		if err := os.Chmod(unreadable, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+	})
+	if !errors.Is(err, errUninstalledTVSidecar) || !strings.Contains(err.Error(), "could not be compared") || strings.Contains(err.Error(), "move the other out") {
+		t.Fatalf("subtitle check = %v; want the comparison failure, not conflict advice", err)
+	}
+}
+
+// On a case-sensitive library, .en.srt and .EN.srt are two files: two
+// subtitles already installed at them, each its own, are no conflict, and
+// the download has nothing left to install.
+func TestUninstalledSubtitleCheckAcceptsCaseVariantsEachInstalled(t *testing.T) {
+	err := subtitleConflictCheck(t, map[string]string{
+		"Show.S01E01.en.srt":      "first",
+		"Subs/Show.S01E01.EN.srt": "second",
+	}, func(src string) {
+		dir := filepath.Join(filepath.Dir(filepath.Dir(src)), "tv", "Show", "Season 1")
+		if err := os.WriteFile(filepath.Join(dir, "Show - S01E01.EN.srt"), []byte("second"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "Show - S01E01.en.srt")); err != nil || string(b) != "first" {
+			t.Skip("the library is case-insensitive")
+		}
+	})
+	if err != nil {
+		t.Fatalf("subtitle check = %v; want both installed subtitles accepted", err)
+	}
+}
+
+// One subtitle in two copies whose destinations differ only in case is
+// installed once one copy is: on a case-sensitive library the other copy
+// would only duplicate it, so the download has nothing left to install.
+func TestUninstalledSubtitleCheckAcceptsOneInstalledCopyOfCaseVariants(t *testing.T) {
+	err := subtitleConflictCheck(t, map[string]string{
+		"Show.S01E01.en.srt":      "first",
+		"Subs/Show.S01E01.EN.srt": "first",
+	}, nil)
+	if err != nil {
+		t.Fatalf("subtitle check = %v; want the installed copy accepted for both", err)
+	}
+}

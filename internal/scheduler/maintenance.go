@@ -150,6 +150,7 @@ func (s *Service) RescanMovies(ctx context.Context, movieIDs []int64) (int, erro
 
 	rescanned := 0
 	var skipped []error
+	var kept []string
 	for _, id := range movieIDs {
 		res, rerr := imp.RescanMovie(ctx, id)
 		if errors.Is(rerr, importer.ErrLegacyCleanupPending) {
@@ -158,17 +159,52 @@ func (s *Service) RescanMovies(ctx context.Context, movieIDs []int64) (int, erro
 			continue
 		}
 		if rerr != nil {
-			return rescanned, errors.Join(append(skipped, rerr)...)
+			return rescanned, rescanOutcome(append(skipped, rerr), kept)
 		}
 		rescanned++
 		for _, p := range res.Kept {
-			skipped = append(skipped, fmt.Errorf("movie %d: kept %s", id, p))
+			kept = append(kept, fmt.Sprintf("movie %d: kept %s", id, p))
 		}
 		if len(res.Added) > 0 || len(res.Updated) > 0 || len(res.Removed) > 0 {
 			s.publishEvent(EventMovieFile, EventActionSync, res)
 		}
 	}
-	return rescanned, errors.Join(skipped...)
+	return rescanned, rescanOutcome(skipped, kept)
+}
+
+// RescanKept is what a rescan that otherwise succeeded kept on purpose and
+// tells the user about: files it left, such as pre-journal backups. It is
+// not a failure.
+type RescanKept struct{ Notes []string }
+
+func (k *RescanKept) Error() string { return strings.Join(k.Notes, "; ") }
+
+// rescanOutcome is a rescan's error: its failures with what it kept, or,
+// with no failures, only the *RescanKept.
+func rescanOutcome(failures []error, kept []string) error {
+	var k error
+	if len(kept) > 0 {
+		k = &RescanKept{Notes: kept}
+	}
+	if len(failures) == 0 {
+		return k
+	}
+	return errors.Join(append(failures, k)...)
+}
+
+// rescanResult is a rescan command's result: its count, and what it kept,
+// for a rescan that succeeded; how many it rescanned and why not all, for
+// one that skipped some or stopped.
+func rescanResult(count int, noun string, err error) (string, error) {
+	msg := fmt.Sprintf("Rescanned %d %s", count, noun)
+	var kept *RescanKept
+	if errors.As(err, &kept) && error(kept) == err {
+		return msg + "; " + kept.Error(), nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("rescanned %d %s; not all were rescanned: %w", count, noun, err)
+	}
+	return msg, nil
 }
 
 // Housekeeping purges expired metadata cache entries and prunes old terminal
@@ -247,38 +283,39 @@ func (s *Service) RescanSeries(ctx context.Context, seriesIDs []int64) (int, err
 	}
 
 	rescanned := 0
-	var kept []error
+	var failures []error
+	var kept []string
 	for _, id := range seriesIDs {
 		row, gerr := s.store.ReadQueries().GetSeries(ctx, id)
 		if gerr != nil {
 			if errors.Is(gerr, sql.ErrNoRows) {
-				return rescanned, errors.Join(append(kept, fmt.Errorf("series %d not found", id))...)
+				return rescanned, rescanOutcome(append(failures, fmt.Errorf("series %d not found", id)), kept)
 			}
-			return rescanned, errors.Join(append(kept, fmt.Errorf("get series %d: %w", id, gerr))...)
+			return rescanned, rescanOutcome(append(failures, fmt.Errorf("get series %d: %w", id, gerr)), kept)
 		}
 		ser, cerr := seriesFromSQLC(row)
 		if cerr != nil {
-			return rescanned, errors.Join(append(kept, cerr)...)
+			return rescanned, rescanOutcome(append(failures, cerr), kept)
 		}
 		res, rerr := imp.RescanSeries(ctx, ser)
 		if errors.Is(rerr, importer.ErrLegacyCleanupPending) {
 			// Left for the user and reported; the others are still rescanned.
-			kept = append(kept, fmt.Errorf("series %d: %w", id, rerr))
+			failures = append(failures, fmt.Errorf("series %d: %w", id, rerr))
 			continue
 		}
 		if rerr != nil {
-			return rescanned, errors.Join(append(kept, rerr)...)
+			return rescanned, rescanOutcome(append(failures, rerr), kept)
 		}
 		rescanned++
 		for _, p := range res.Kept {
-			kept = append(kept, fmt.Errorf("series %d: kept %s", id, p))
+			kept = append(kept, fmt.Sprintf("series %d: kept %s", id, p))
 		}
 		if res.Added > 0 || res.Removed > 0 || res.Updated > 0 {
 			s.publishEvent(EventEpisodeFile, EventActionSync, res)
 			s.publishEvent(EventSeriesUpdated, EventActionSync, res)
 		}
 	}
-	return rescanned, errors.Join(kept...)
+	return rescanned, rescanOutcome(failures, kept)
 }
 
 // DownloadedEpisodesScan imports completed TV downloads for a given path or across download clients.
@@ -352,20 +389,36 @@ func (s *Service) DownloadedEpisodesScan(ctx context.Context, scanPath string, d
 		Protocol:            domain.ProtocolTorrent,
 		ValidateCandidates:  validateCandidates,
 	})
+	// What the committed videos left (subtitles not installed, files the
+	// journal kept) is reported with any error, which comes first; with
+	// none, the scan succeeded and says what it left (*ScanNotices).
+	var notices []string
+	for _, msg := range notInstalledNotices(impRes) {
+		notices = append(notices, msg.Messages...)
+	}
 	if err != nil {
 		if impRes != nil && len(impRes.ImportedFiles) > 0 {
 			s.emitTVImportEffects(ctx, *series, impRes, "", "", s.nowFn().UTC())
 		}
-		return 0, err
+		errs := []error{err}
+		for _, n := range notices {
+			errs = append(errs, errors.New(n))
+		}
+		return 0, errors.Join(errs...)
 	}
 
 	if !impRes.AlreadyImported {
 		s.emitTVImportEffects(ctx, *series, impRes, "", "", s.nowFn().UTC())
 	}
-
-	var unplaced []error
-	for _, u := range impRes.Unplaced {
-		unplaced = append(unplaced, fmt.Errorf("subtitle %q stays in the download: %s", u.Path, u.Reason))
+	if len(notices) > 0 {
+		return len(impRes.ImportedFiles), &ScanNotices{Notes: notices}
 	}
-	return len(impRes.ImportedFiles), errors.Join(unplaced...)
+	return len(impRes.ImportedFiles), nil
 }
+
+// ScanNotices is what a downloaded-episodes scan that succeeded left in the
+// download and tells the user about: subtitles it could not install and
+// files the journal kept. It is not a failure.
+type ScanNotices struct{ Notes []string }
+
+func (n *ScanNotices) Error() string { return strings.Join(n.Notes, "; ") }

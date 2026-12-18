@@ -97,7 +97,13 @@ func (s *Service) SearchMovies(ctx context.Context, movieIDs []int64, isUserInvo
 			mfCopy := mf
 			evalCtx.ExistingFile = &mfCopy
 		}
-		evalCtx.Queue = queuedMovieReleases(s.movieQueue(ctx), state.movieByID)
+		queue, err := s.movieQueue(ctx)
+		if err != nil {
+			// Without the queue a release already on its way would be
+			// grabbed again.
+			return grabbed, err
+		}
+		evalCtx.Queue = queuedMovieReleases(queue, state.movieByID)
 
 		decisions := s.engine.Evaluate(releases, evalCtx)
 		ranked := decision.PrioritizeWithContext(decisions, evalCtx)

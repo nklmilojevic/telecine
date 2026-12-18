@@ -5,10 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -776,5 +780,138 @@ func TestRenameFilesAndSeriesRejectsEscapeBeforeMkdirAll(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outsideDir, "should-not-create-tv")); !os.IsNotExist(err) {
 		t.Fatalf("RenameSeries created escaped directory outside root before containment check!")
+	}
+}
+
+// An episode rename needs only the TV custom formats: a movie format that
+// cannot be read does not stop it.
+func TestRenameSeriesIgnoresAnUnreadableMovieCustomFormat(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	if _, err := f.st.WriteQueries().CreateCustomFormatWithMediaType(ctx, sqlc.CreateCustomFormatWithMediaTypeParams{
+		Name: "Broken", MediaType: string(domain.MediaTypeMovie), SpecificationsJson: "{",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil); err != nil || n != 1 {
+		t.Fatalf("RenameSeries = %d, %v; want 1 file renamed", n, err)
+	}
+}
+
+// An episode whose name fits beside its video but not beside its longest
+// subtitle is not silently skipped: the rename says why it cannot rename it.
+func TestRenameSeriesReportsANameWithNoRoomForItsSubtitle(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	naming, _ := json.Marshal(domain.TVNamingConfig{
+		RenameEpisodes:        true,
+		StandardEpisodeFormat: "S{season:00}E{episode:00}" + strings.Repeat("x", 244),
+		SeasonFolderFormat:    "Season {season}",
+		SeriesFolderFormat:    "{Series Title}",
+	})
+	if _, err := f.st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "tv_naming", ValueJson: string(naming)}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil)
+	if err == nil || !strings.Contains(err.Error(), "beside its subtitles") || n != 0 {
+		t.Fatalf("RenameSeries = %d, %v; want the subtitle budget reported", n, err)
+	}
+	want := []string{"severance - s01e01.en.srt", "severance - s01e01.mkv"}
+	if got := dirNames(t, f.dir); !slices.Equal(got, want) {
+		t.Fatalf("season dir = %v, want it unchanged %v", got, want)
+	}
+}
+
+// A series rename that renames one episode and then cannot rename another
+// for its subtitle still tells of the rename it committed: the series is
+// updated for the clients that watch it.
+func TestRenameSeriesTellsOfARenameCommittedBeforeAFailure(t *testing.T) {
+	ctx := context.Background()
+	f := newSeriesRenameFixture(t)
+	// E01 has no subtitle and E02 a subtitle its long name leaves no room for.
+	if err := os.Remove(filepath.Join(f.dir, "severance - s01e01.en.srt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.WriterDB().ExecContext(ctx, `INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date, runtime, monitored)
+		VALUES (?, 371980002, 1, 2, 'Half Loop', '2022-02-25', 55, 1)`, f.seriesID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	e02 := filepath.Join(f.dir, "severance - s01e02.mkv")
+	seedFakeVideoFile(t, e02, "episode-bytes", now)
+	writeFile(t, filepath.Join(f.dir, "severance - s01e02.en.srt"), "english")
+	ef, err := f.st.WriteQueries().CreateEpisodeFile(ctx, sqlc.CreateEpisodeFileParams{
+		SeriesID: f.seriesID, SeasonNumber: 1, RelativePath: "Season 1/severance - s01e02.mkv", Path: e02, Size: 13,
+		DateAdded: now.Format(time.RFC3339), QualityJson: `{"quality":{"id":3,"name":"WEBDL-1080p"}}`, LanguagesJson: `[{"id":1,"name":"English"}]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.WriterDB().ExecContext(ctx, `UPDATE episodes SET episode_file_id = ? WHERE series_id = ? AND episode_number = 2`, ef.ID, f.seriesID); err != nil {
+		t.Fatal(err)
+	}
+	naming, _ := json.Marshal(domain.TVNamingConfig{
+		RenameEpisodes:        true,
+		StandardEpisodeFormat: "S{season:00}E{episode:00}" + strings.Repeat("x", 244),
+		SeasonFolderFormat:    "Season {season}",
+		SeriesFolderFormat:    "{Series Title}",
+	})
+	if _, err := f.st.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "tv_naming", ValueJson: string(naming)}); err != nil {
+		t.Fatal(err)
+	}
+	events, unsub := f.svc.EventBus().Subscribe(32)
+	defer unsub()
+	n, err := f.svc.RenameSeries(ctx, []int64{f.seriesID}, nil)
+	if err == nil || !strings.Contains(err.Error(), "beside its subtitles") || n != 1 {
+		t.Fatalf("RenameSeries = %d, %v; want E01 renamed and E02's subtitle budget reported", n, err)
+	}
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type == scheduler.EventSeriesUpdated {
+				return
+			}
+		default:
+			t.Fatal("no series update for the committed rename")
+		}
+	}
+}
+
+// A movie rename that fails on a later file still tells of the file it
+// renamed before the failure: that rename is committed on disk and in the
+// catalog.
+func TestRenameFilesTellsOfARenameCommittedBeforeAFailure(t *testing.T) {
+	ctx := context.Background()
+	f := newMovieRenameFixture(t, "a.mkv")
+	// The second file is catalogued outside every root folder, which
+	// fails its rename once the first is committed.
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	second := filepath.Join(resolvedTempDir(t), "elsewhere", "b.mkv")
+	seedFakeVideoFile(t, second, "movie-bytes", now)
+	if _, err := f.st.WriteQueries().CreateMovieFile(ctx, sqlc.CreateMovieFileParams{
+		MovieID: f.movieID, RelativePath: "b.mkv", Path: second, Size: 11, DateAdded: now.Format(time.RFC3339),
+		QualityJson: `{"quality":{"id":3,"name":"WEBDL-1080p"}}`, LanguagesJson: `[{"id":1,"name":"English"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var hooks []string
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		hooks = append(hooks, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hook.Close()
+	seedWebhookNotification(t, f.st, hook.URL)
+	n, err := f.svc.RenameFiles(ctx, f.movieID, nil)
+	if err == nil || n != 1 {
+		t.Fatalf("RenameFiles = %d, %v; want a.mkv renamed and b.mkv's failure reported", n, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hooks) != 1 || !strings.Contains(hooks[0], "Rename") {
+		t.Fatalf("notifications %q, want one rename", hooks)
 	}
 }

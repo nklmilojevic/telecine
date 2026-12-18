@@ -101,6 +101,8 @@ type TrackedDownloadStatusMessage struct {
 
 // TrackedDownload tracks an active download from a download client through import.
 type TrackedDownload struct {
+	// QueueID is the ID of the download's queue entry.
+	QueueID            int64                          `json:"queueId"`
 	ID                 string                         `json:"id"`
 	DownloadClientID   int64                          `json:"downloadClientId"`
 	Title              string                         `json:"title"`
@@ -482,11 +484,16 @@ var downloadJobTransitions = map[DownloadJobEvent]map[DownloadJobState]DownloadJ
 		DownloadJobCompleted: DownloadJobFailed, DownloadJobImportBlocked: DownloadJobFailed,
 	},
 	DownloadJobFailedCleanup: {DownloadJobFailed: DownloadJobRemovalAuthorised},
-	DownloadJobUserRemove:    allTo(removable, DownloadJobRemovalAuthorised),
+	DownloadJobUserRemove: func() map[DownloadJobState]DownloadJobState {
+		m := allTo(removable, DownloadJobRemovalAuthorised)
+		// The user's request takes over a removal authorised on another
+		// authority (Next).
+		m[DownloadJobRemovalAuthorised] = DownloadJobRemovalAuthorised
+		return m
+	}(),
 	DownloadJobIgnore: func() map[DownloadJobState]DownloadJobState {
 		m := allTo(removable, DownloadJobIgnored)
-		// Only a user's removal of unknown generation that did not happen:
-		// it is never replayed (Next).
+		// Only a user's removal that did not happen (Next).
 		m[DownloadJobRemovalAuthorised] = DownloadJobIgnored
 		return m
 	}(),
@@ -570,6 +577,10 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 			return j, fmt.Errorf("%w: bound to %s, the client removed %q", ErrGenerationChanged, j.Generation, observed)
 		}
 	case DownloadJobUserRemove:
+		// A removal the user already authorised is not asked for again.
+		if j.State == DownloadJobRemovalAuthorised && j.Removal == DownloadJobRemovalUser {
+			return j, fmt.Errorf("%w: download job %s with a %q removal on %s", ErrInvalidStateTransition, j.State, j.Removal, ev)
+		}
 		// The removal is for the item the user's request saw: its
 		// generation, when the client names one, is recorded with it.
 		if j.Generation == "" {
@@ -578,11 +589,12 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 		next.Removal = DownloadJobRemovalUser
 	case DownloadJobIgnore:
 		if j.State == DownloadJobRemovalAuthorised {
-			// A user's removal of an item that cannot be told from a later
-			// one under its ID, which did not happen, is dropped rather
-			// than replayed: the user asks again. Any other authorised
+			// A user's removal that did not happen is dropped: one of an
+			// item that cannot be told from a later one under its ID, which
+			// is never replayed, or one the user takes back or the client
+			// refuses. The item stays in the client. Any other authorised
 			// removal is carried out or proven gone.
-			if j.Removal != DownloadJobRemovalUser || j.Generation != "" {
+			if j.Removal != DownloadJobRemovalUser {
 				return j, fmt.Errorf("%w: download job %s with a %q removal on %s", ErrInvalidStateTransition, j.State, j.Removal, ev)
 			}
 			next.Removal = ""

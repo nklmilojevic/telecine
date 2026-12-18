@@ -8,7 +8,26 @@
       "removed": null
     },
     "events": [
-      "queue/sync"
+      {
+        "event": "queue/sync",
+        "resource": [
+          {
+            "id": "C0871F1C46130CC079ACC37FDEF73CFC5C87B026",
+            "queueId": 1302727010,
+            "state": "import_blocked",
+            "status": "warning",
+            "statusMessages": [
+              {
+                "messages": [
+                  "Could not match \"Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP\" to any movie in library"
+                ],
+                "title": "Unknown movie"
+              }
+            ],
+            "title": "Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP"
+          }
+        ]
+      }
     ],
     "files": [
       "downloads/Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP/Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP.mkv"
@@ -62,6 +81,7 @@
     "notifications": null,
     "queue": [
       {
+        "queueId": 1302727010,
         "id": "C0871F1C46130CC079ACC37FDEF73CFC5C87B026",
         "downloadClientId": 1,
         "title": "Nonexistent.Film.2020.1080p.WEB-DL.x264-GRP",

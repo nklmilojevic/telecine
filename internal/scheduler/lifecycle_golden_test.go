@@ -22,6 +22,7 @@ import (
 
 	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/notify"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -59,7 +60,9 @@ type goldenMedia struct {
 	second func(w *goldenWorld)
 	// legacyKey is the pre-journal cleanup record of the first target.
 	legacyKey func(w *goldenWorld) string
-	rescan    func(w *goldenWorld) (int, error)
+	// libraryVideo puts an uncatalogued video in the first target's folder.
+	libraryVideo func(w *goldenWorld)
+	rescan       func(w *goldenWorld) (int, error)
 }
 
 var goldenMovie = goldenMedia{
@@ -88,7 +91,10 @@ var goldenMovie = goldenMedia{
 		seedFakeVideoFile(w.t, filepath.Join(dir, "Zodiac.2007.1080p.WEB-DL.x264-GRP.mkv"), "zodiac", w.time().Add(-time.Minute))
 	},
 	legacyKey: func(w *goldenWorld) string { return fmt.Sprintf("importer:pending_cleanup:movie:%d", w.movie.ID) },
-	rescan:    func(w *goldenWorld) (int, error) { return w.svc.RescanMovies(w.ctx, nil) },
+	libraryVideo: func(w *goldenWorld) {
+		seedFakeVideoFile(w.t, filepath.Join(w.movie.Path, "Dune.2021.1080p.WEB-DL.x264-GRP.mkv"), "dune", w.time().Add(-time.Minute))
+	},
+	rescan: func(w *goldenWorld) (int, error) { return w.svc.RescanMovies(w.ctx, nil) },
 }
 
 var goldenTV = goldenMedia{
@@ -126,7 +132,10 @@ var goldenTV = goldenMedia{
 		seedFakeVideoFile(w.t, filepath.Join(dir, "Season 1", "Yellowjackets.S01E01.1080p.WEB-DL.x264-GRP.mkv"), "yellowjackets", w.time().Add(-time.Minute))
 	},
 	legacyKey: func(w *goldenWorld) string { return fmt.Sprintf("importer:pending_cleanup:series:%d", w.series.ID) },
-	rescan:    func(w *goldenWorld) (int, error) { return w.svc.RescanSeries(w.ctx, nil) },
+	libraryVideo: func(w *goldenWorld) {
+		seedFakeVideoFile(w.t, filepath.Join(w.series.Path, "Season 1", "Fallout.S01E01.1080p.WEB-DL.x264-GRP.mkv"), "fallout", w.time().Add(-time.Minute))
+	},
+	rescan: func(w *goldenWorld) (int, error) { return w.svc.RescanSeries(w.ctx, nil) },
 }
 
 func goldenRelease(title string) domain.ReleaseInfo {
@@ -134,6 +143,13 @@ func goldenRelease(title string) domain.ReleaseInfo {
 		Title: title, GUID: "guid-" + title, Indexer: "Golden", Protocol: domain.ProtocolTorrent, Size: 1 << 30,
 		MagnetURL: "magnet:?xt=urn:btih:" + goldenHash(title) + "&dn=" + title,
 	}
+}
+
+// goldenFeedItem is a release of title as the golden indexer offers it,
+// for the world's movie or series.
+func goldenFeedItem(w *goldenWorld, title string) string {
+	return torznabItemXML(title, "guid-"+title, "magnet:?xt=urn:btih:"+goldenHash(title)+"&amp;dn="+title,
+		1<<30, goldenHash(title), int(w.movie.TmdbID), 50)
 }
 
 // goldenHash is a release's info hash, which the mock client returns as
@@ -198,12 +214,21 @@ func (n *goldenNotifier) take() []map[string]any {
 	return out
 }
 
-// goldenIndexer is a Torznab indexer with no releases that records the
-// searches made of it.
+// goldenIndexer is a Torznab indexer that records the searches made of it
+// and returns the releases it was told to offer.
 type goldenIndexer struct {
 	srv     *httptest.Server
 	mu      sync.Mutex
 	queries []string
+	// items are the releases every search returns; none by default.
+	items []string
+}
+
+// offer makes every later search return these releases.
+func (ix *goldenIndexer) offer(items ...string) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.items = items
 }
 
 func newGoldenIndexer(t *testing.T) *goldenIndexer {
@@ -212,16 +237,17 @@ func newGoldenIndexer(t *testing.T) *goldenIndexer {
 	ix.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		var parts []string
-		for _, k := range []string{"t", "q", "season", "ep", "tvdbid", "imdbid", "tmdbid"} {
+		for _, k := range []string{"t", "q", "cat", "season", "ep", "tvdbid", "imdbid", "tmdbid"} {
 			if v := q.Get(k); v != "" {
 				parts = append(parts, k+"="+v)
 			}
 		}
 		ix.mu.Lock()
 		ix.queries = append(ix.queries, strings.Join(parts, " "))
+		items := ix.items
 		ix.mu.Unlock()
 		w.Header().Set("Content-Type", "application/rss+xml")
-		_, _ = io.WriteString(w, buildTorznabFeedXML())
+		_, _ = io.WriteString(w, buildTorznabFeedXML(items...))
 	}))
 	t.Cleanup(ix.srv.Close)
 	return ix
@@ -244,6 +270,16 @@ type goldenClient struct {
 	removals []goldenRemoval
 	// listed, when set, runs each time the poll lists the client's items.
 	listed func()
+	// addedID, when set, is the ID the client names every grab by.
+	addedID string
+}
+
+func (c *goldenClient) Add(ctx context.Context, req download.AddRequest) (string, error) {
+	id, err := c.mockDownloadClient.Add(ctx, req)
+	if err == nil && c.addedID != "" {
+		id = c.addedID
+	}
+	return id, err
 }
 
 type goldenRemoval struct {
@@ -315,8 +351,16 @@ func newGoldenWorld(t *testing.T, m goldenMedia) *goldenWorld {
 		t.Fatal(err)
 	}
 	w.notes = &goldenNotifier{}
+	w.start()
+	return w
+}
+
+// start runs a scheduler service on the world's store, client and
+// recorders, as a fresh process does: nothing it knew in memory before.
+func (w *goldenWorld) start() {
+	w.t.Helper()
 	roots := []string{filepath.Join(w.base, "movies"), filepath.Join(w.base, "tv")}
-	w.svc, err = scheduler.NewService(scheduler.ServiceConfig{
+	svc, err := scheduler.NewService(scheduler.ServiceConfig{
 		Store: w.st, DownloadClientFactory: func(domain.DownloadClientConfig) (download.Client, error) { return w.client, nil },
 		NotifierFactory: func(cfg domain.NotificationConfig) (notify.Notifier, error) {
 			w.notes.mu.Lock()
@@ -328,13 +372,20 @@ func newGoldenWorld(t *testing.T, m goldenMedia) *goldenWorld {
 		ReadinessAge: 5 * time.Second, Clock: w.time,
 	}, scheduler.WithFreeSpaceProvider(fixedAmpleFreeSpaceProvider))
 	if err != nil {
-		t.Fatal(err)
+		w.t.Fatal(err)
 	}
-	t.Cleanup(w.svc.Stop)
-	events, cancel := w.svc.EventBus().Subscribe(4096)
-	t.Cleanup(cancel)
-	w.events = events
-	return w
+	w.t.Cleanup(svc.Stop)
+	events, cancel := svc.EventBus().Subscribe(4096)
+	w.t.Cleanup(cancel)
+	w.svc, w.events = svc, events
+}
+
+// restart stops the service and starts a fresh one, as a restart of
+// Telecine does.
+func (w *goldenWorld) restart() {
+	w.t.Helper()
+	w.svc.Stop()
+	w.start()
 }
 
 // time is the service's clock; each step moves it a minute on.
@@ -437,10 +488,12 @@ func (w *goldenWorld) snapshot(rec map[string]any) {
 	rec["files"] = w.files()
 }
 
+// addedTitles are the client's add requests: title, category and the
+// magnet or URL sent, without which the client adds nothing.
 func addedTitles(reqs []download.AddRequest) []string {
 	out := make([]string, 0, len(reqs))
 	for _, r := range reqs {
-		out = append(out, r.Title+" ["+r.Category+"]")
+		out = append(out, r.Title+" ["+r.Category+"] "+r.DownloadURL)
 	}
 	return out
 }
@@ -485,12 +538,93 @@ func (w *goldenWorld) rows(query string) []map[string]any {
 	return out
 }
 
-func (w *goldenWorld) takeEvents() []string {
-	var out []string
+// goldenEvent is a live event as subscribers receive it: its type, action
+// and the stable fields of its resource.
+type goldenEvent struct {
+	Event    string `json:"event"`
+	Resource any    `json:"resource,omitempty"`
+}
+
+// goldenResourceFields are the fields of an event's resource the trace
+// keeps: what names the queue entries or the file, not what the seed or
+// the clock varies.
+var goldenResourceFields = []string{"queueId", "id", "title", "state", "status", "statusMessages", "movieId", "seriesId", "episodeIds", "relativePath"}
+
+// goldenResource keeps the stable fields of a resource, or of each entry of
+// a list resource.
+func goldenResource(v any) any {
+	switch r := v.(type) {
+	case []any:
+		out := make([]any, 0, len(r))
+		for _, e := range r {
+			out = append(out, goldenResource(e))
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any)
+		for _, k := range goldenResourceFields {
+			if f, ok := r[k]; ok {
+				out[k] = f
+			}
+		}
+		if ef, ok := r["episodeFile"].(map[string]any); ok {
+			out["episodeFile"] = goldenResource(ef)
+		}
+		return out
+	}
+	return v
+}
+
+// goldenTypedResource keeps what names the file, media and episodes of
+// the import and rescan results, whose fields carry no JSON names; nil for
+// any other resource.
+func goldenTypedResource(v any) any {
+	episodeFile := func(ef domain.EpisodeFile) map[string]any {
+		return map[string]any{"id": ef.ID, "seriesId": ef.SeriesID, "relativePath": ef.RelativePath}
+	}
+	movieFiles := func(files []domain.MovieFile) []map[string]any {
+		out := []map[string]any{}
+		for _, f := range files {
+			out = append(out, map[string]any{"id": f.ID, "relativePath": f.RelativePath})
+		}
+		return out
+	}
+	switch r := v.(type) {
+	case importer.ImportedEpisodeFile:
+		ids := []int64{}
+		for _, ep := range r.Episodes {
+			ids = append(ids, ep.ID)
+		}
+		return map[string]any{"episodeFile": episodeFile(r.EpisodeFile), "episodeIds": ids}
+	case *importer.RescanResult:
+		removed := append([]int64{}, r.Removed...)
+		return map[string]any{"movieId": r.MovieID, "added": movieFiles(r.Added), "updated": movieFiles(r.Updated), "removed": removed}
+	case *importer.RescanSeriesResult:
+		return map[string]any{"seriesId": r.SeriesID, "added": r.Added, "removed": r.Removed, "updated": r.Updated}
+	}
+	return nil
+}
+
+func (w *goldenWorld) takeEvents() []goldenEvent {
+	var out []goldenEvent
 	for {
 		select {
 		case ev := <-w.events:
-			out = append(out, string(ev.Type)+"/"+string(ev.Action))
+			ge := goldenEvent{Event: string(ev.Type) + "/" + string(ev.Action)}
+			if r := goldenTypedResource(ev.Resource); r != nil {
+				ge.Resource = r
+			} else if ev.Resource != nil {
+				raw, err := json.Marshal(ev.Resource)
+				if err != nil {
+					w.t.Fatal(err)
+				}
+				var v any
+				if err := json.Unmarshal(raw, &v); err != nil {
+					w.t.Fatal(err)
+				}
+				ge.Resource = goldenResource(v)
+			}
+			out = append(out, ge)
 		default:
 			return out
 		}
@@ -654,6 +788,23 @@ var goldenScenarios = []struct {
 		w.list(w.item(worse, download.ItemStatusCompleted, w.at(time.Minute)))
 		w.poll()
 	}},
+	{"import-reset-then-import", func(w *goldenWorld) {
+		// An import of a completed download that a crash cut short starts
+		// again on the first poll after the restart, and imports once.
+		w.removals(true, false)
+		title := w.m.title("1080p.WEB-DL.x264", 1)
+		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
+		w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
+		w.poll()
+		w.video(title)
+		w.list(w.item(title, download.ItemStatusCompleted, w.at(0)))
+		w.step("crash mid-import", func() (any, error) {
+			w.exec(`UPDATE download_jobs SET state = 'importing' WHERE download_id = ?`, goldenHash(title))
+			return nil, nil
+		})
+		w.step("restart", func() (any, error) { w.restart(); return nil, nil })
+		w.poll()
+	}},
 	{"import-error-then-retry", func(w *goldenWorld) {
 		title := w.m.title("1080p.WEB-DL.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
@@ -702,12 +853,16 @@ var goldenScenarios = []struct {
 		moved := w.item(title, download.ItemStatusCompleted, w.at(0))
 		moved.OutputPath = filepath.Join(w.dl, "elsewhere")
 		w.list(moved)
+		w.step("restart", func() (any, error) { w.restart(); return nil, nil })
 		w.poll()
 	}},
 	{"failed-kept", func(w *goldenWorld) {
 		title := w.m.title("1080p.WEB-DL.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
 		w.list(w.item(title, download.ItemStatusFailed, w.at(0)))
+		w.poll()
+		// The same failed item again: no second failure, history row,
+		// notification or search.
 		w.poll()
 	}},
 	{"failed-removed", func(w *goldenWorld) {
@@ -761,10 +916,14 @@ var goldenScenarios = []struct {
 		w.poll()
 	}},
 	{"user-remove-blocklist-redownload", func(w *goldenWorld) {
-		title := w.m.title("1080p.WEB-DL.x264", 1)
+		title := w.m.title("1080p.BluRay.x264", 1)
 		w.step("grab", func() (any, error) { return nil, w.m.grab(w, title) })
 		w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
 		w.poll()
+		// The replacement search finds the blocklisted release and another
+		// the profile ranks lower: only the other is grabbed.
+		alternative := w.m.title("1080p.WEB-DL.x264", 1)
+		w.indexer.offer(goldenFeedItem(w, title), goldenFeedItem(w, alternative))
 		w.step("remove from queue and client, blocklist", func() (any, error) {
 			return nil, w.m.remove(w, goldenHash(title), true, true, false)
 		})
@@ -782,8 +941,10 @@ var goldenScenarios = []struct {
 	}},
 	{"rescan-with-legacy-cleanup", func(w *goldenWorld) {
 		// A rescan of every movie or series meets one with a pre-journal
-		// cleanup still pending (D3).
+		// cleanup still pending (D3). Its folder holds a video the rescan
+		// must not catalogue.
 		w.m.second(w)
+		w.m.libraryVideo(w)
 		w.step("legacy cleanup pending", func() (any, error) {
 			w.exec(`INSERT INTO settings (key, value_json, updated_at) VALUES (?, '[]', 't')`, w.m.legacyKey(w))
 			return nil, nil

@@ -390,6 +390,73 @@ func (q *Queries) ListLiveDownloadJobs(ctx context.Context) ([]DownloadJob, erro
 	return items, nil
 }
 
+const listQueueDownloadJobs = `-- name: ListQueueDownloadJobs :many
+SELECT j.id, j.client_id, j.download_id, j.generation, j.origin, j.media_type, j.movie_id, j.series_id, j.episode_ids, j.season_number, j.release_title, j.protocol, j.indexer, j.quality_json, j.size, j.output_path, j.grab_json, j.state, j.removal, j.plan_json, j.status_messages, j.added_at, j.created_at, j.updated_at, j.imported_at, j.removed_at, j.client_download_id, CAST((SELECT MIN(f.id) FROM download_jobs f
+    WHERE f.client_id = j.client_id AND f.download_id = j.download_id) AS INTEGER) AS first_id
+FROM download_jobs j
+WHERE j.state NOT IN ('removed', 'ignored', 'gone')
+ORDER BY j.added_at, j.id
+`
+
+type ListQueueDownloadJobsRow struct {
+	DownloadJob DownloadJob `json:"download_job"`
+	FirstID     int64       `json:"first_id"`
+}
+
+// The live jobs, each with the first job ever made for its client download
+// ID. Jobs are never deleted, so a download's first job never changes.
+func (q *Queries) ListQueueDownloadJobs(ctx context.Context) ([]ListQueueDownloadJobsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listQueueDownloadJobs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListQueueDownloadJobsRow{}
+	for rows.Next() {
+		var i ListQueueDownloadJobsRow
+		if err := rows.Scan(
+			&i.DownloadJob.ID,
+			&i.DownloadJob.ClientID,
+			&i.DownloadJob.DownloadID,
+			&i.DownloadJob.Generation,
+			&i.DownloadJob.Origin,
+			&i.DownloadJob.MediaType,
+			&i.DownloadJob.MovieID,
+			&i.DownloadJob.SeriesID,
+			&i.DownloadJob.EpisodeIds,
+			&i.DownloadJob.SeasonNumber,
+			&i.DownloadJob.ReleaseTitle,
+			&i.DownloadJob.Protocol,
+			&i.DownloadJob.Indexer,
+			&i.DownloadJob.QualityJson,
+			&i.DownloadJob.Size,
+			&i.DownloadJob.OutputPath,
+			&i.DownloadJob.GrabJson,
+			&i.DownloadJob.State,
+			&i.DownloadJob.Removal,
+			&i.DownloadJob.PlanJson,
+			&i.DownloadJob.StatusMessages,
+			&i.DownloadJob.AddedAt,
+			&i.DownloadJob.CreatedAt,
+			&i.DownloadJob.UpdatedAt,
+			&i.DownloadJob.ImportedAt,
+			&i.DownloadJob.RemovedAt,
+			&i.DownloadJob.ClientDownloadID,
+			&i.FirstID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setDownloadJobDetails = `-- name: SetDownloadJobDetails :execrows
 UPDATE download_jobs
 SET client_download_id = ?, movie_id = ?, series_id = ?, episode_ids = ?, season_number = ?,
