@@ -201,6 +201,8 @@ func resetRemovalSeams(t *testing.T) {
 		afterStaging = func(string) {}
 		afterGraveMade = func(string) {}
 		openHeld = openEntry
+		renameExcl = renameNoReplace
+		openDirAt = unix.Openat
 		mountBoundary = systemMountBoundary
 		readMountInfo = systemMountInfo
 	})
@@ -761,4 +763,87 @@ func TestARemovalOutOfDescriptorsIsAFailureThatRemovedNothing(t *testing.T) {
 		t.Fatalf("removal: %v, want a failure that removed nothing", err)
 	}
 	wantContent(t, w.item("movie.mkv"), "x")
+}
+
+// A folder of the item the removal stopped in, which cannot go back
+// because its name was taken meanwhile, stays in the private folder, and
+// the error says where.
+func TestAStoppedFolderWhoseNameIsTakenIsReportedWhereItIsKept(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	beforeStaging = func(name string) {
+		if name != "movie.mkv" {
+			return
+		}
+		// The item is in the private folder: something is added to it,
+		// and a new folder takes its name in the watch folder.
+		writeTestFile(t, w.live(t, "new.part"), "partial")
+		if err := os.Mkdir(w.item(), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := w.remove()
+	if err == nil {
+		t.Fatal("removal succeeded")
+	}
+	graves := w.graves(t)
+	if len(graves) != 1 {
+		t.Fatalf("private folders %v, want the one kept", graves)
+	}
+	kept := filepath.Join(graves[0], pinnedItem)
+	wantContent(t, filepath.Join(kept, "new.part"), "partial")
+	if !strings.Contains(err.Error(), kept) {
+		t.Errorf("error %q does not name %s", err, kept)
+	}
+}
+
+// On a filesystem without a no-replace rename (NFS, CIFS), a folder the
+// removal stopped in still goes back where it was when its name is free.
+func TestAStoppedFolderGoesBackWithoutANoReplaceRename(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	renameExcl = func(int, string, int, string) error { return errors.ErrUnsupported }
+	beforeStaging = func(name string) {
+		if name == "movie.mkv" {
+			writeTestFile(t, w.live(t, "new.part"), "partial")
+		}
+	}
+	if err := w.remove(); err == nil {
+		t.Fatal("removal succeeded")
+	}
+	wantContent(t, w.item("new.part"), "partial")
+	w.noGrave(t)
+}
+
+// Entries named like ones already moved aside are staged under the next
+// free numbered name, however many clash.
+func TestEntriesWhoseNamesClashInThePrivateFolderAreRemoved(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	deep := w.item("Q.0", "Q", "Q")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(deep, "f"), "f")
+	if err := w.remove(); err != nil {
+		t.Fatalf("removal: %v", err)
+	}
+	if _, err := os.Lstat(w.item()); !os.IsNotExist(err) {
+		t.Errorf("item: %v, want it removed", err)
+	}
+	w.noGrave(t)
+}
+
+// Running out of file descriptors opening the private folder is a failure
+// of the service that removed nothing, and leaves no private folder.
+func TestOutOfDescriptorsOpeningThePrivateFolderRemovesNothing(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	openDirAt = func(int, string, int, uint32) (int, error) { return -1, unix.EMFILE }
+	err := w.remove()
+	if !errors.Is(err, ErrRequestFailed) || !errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
+		t.Fatalf("removal: %v, want a failure that removed nothing", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+	w.noGrave(t)
 }

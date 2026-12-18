@@ -33,6 +33,10 @@ var (
 	mountBoundary = systemMountBoundary
 	// openHeld opens an entry to hold it (openEntry).
 	openHeld = openEntry
+	// renameExcl moves an entry without replacing one at its new name
+	// (renameNoReplace); openDirAt opens a folder relative to another.
+	renameExcl = renameNoReplace
+	openDirAt  = unix.Openat
 )
 
 // GuardedRemover is a client that deletes its items' files itself, and
@@ -203,10 +207,15 @@ func (e errChanged) Unwrap() error {
 //
 // A crash leaves what was not yet deleted of the item in the private
 // folder (named .telecine-removing-*, which the listing skips and telecine
-// doctor reports), under the entries' own names: the item's own folder and
-// what it still holds, and at most one entry being checked beside it.
+// doctor reports), side by side at its top: the item's own folder, each
+// folder being emptied on the way down, one per depth, and the entry being
+// checked, under their own names or numbered ones where those clashed.
+// Nothing outside the item is ever in it.
 func removePinned(it removedItem) error {
 	fd, err := unix.Open(it.watch, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if nerr := outOfDescriptors(err, fmt.Sprintf("opening %q", it.watch)); nerr != nil {
+		return nerr
+	}
 	if err != nil {
 		return errChanged{what: fmt.Sprintf("blackhole watch folder %q could not be opened (%v)", it.watch, err)}
 	}
@@ -218,6 +227,9 @@ func removePinned(it removedItem) error {
 	last := len(it.path) - 1
 	for _, e := range it.path[:last] {
 		next, err := openPinned(dir, e.name, e.id)
+		if nerr := outOfDescriptors(err, fmt.Sprintf("opening %q", e.name)); nerr != nil {
+			return nerr
+		}
 		if err != nil {
 			return errChanged{what: fmt.Sprintf("folder %q holding the blackhole item changed (%v)", e.name, err)}
 		}
@@ -245,6 +257,10 @@ func removePinned(it removedItem) error {
 		return err
 	}
 	err = r.remove(dir, name, root, true)
+	if len(r.kept) > 0 {
+		// Nothing kept in the private folder goes unreported.
+		err = errors.Join(err, fmt.Errorf("kept in the private folder: %s", strings.Join(r.kept, ", ")))
+	}
 	return errors.Join(err, r.closeGrave(dir))
 }
 
@@ -336,10 +352,9 @@ func (r *treeRemover) pin(dir *os.File, name string, fp fingerprint) (*heldEntry
 		return nil, err
 	}
 	f, err := openHeld(dir, name, &st)
-	if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
-		// Out of descriptors: a failure of the service, not a change of
-		// the item.
-		return nil, fmt.Errorf("%w: holding %q open: %w", errNoDescriptors, path, err)
+	if nerr := outOfDescriptors(err, fmt.Sprintf("holding %q open", path)); nerr != nil {
+		// A failure of the service, not a change of the item.
+		return nil, nerr
 	}
 	if err != nil {
 		return nil, r.refuse(fmt.Sprintf("%q in the blackhole item could not be opened (%v)", path, err))
@@ -356,6 +371,9 @@ func (r *treeRemover) pin(dir *os.File, name string, fp fingerprint) (*heldEntry
 		return p, nil
 	}
 	names, err := readNames(f)
+	if nerr := outOfDescriptors(err, fmt.Sprintf("reading %q", path)); nerr != nil {
+		return nil, nerr
+	}
 	if err != nil {
 		return nil, r.refuse(fmt.Sprintf("folder %q could not be read (%v)", path, err))
 	}
@@ -378,9 +396,18 @@ func (r *treeRemover) pin(dir *os.File, name string, fp fingerprint) (*heldEntry
 	return p, nil
 }
 
-// errNoDescriptors is a removal that ran out of file descriptors holding
-// the item open, before deleting anything.
+// errNoDescriptors is a removal that ran out of file descriptors, before
+// deleting anything.
 var errNoDescriptors = errors.New("out of file descriptors")
+
+// outOfDescriptors is err, for what, as errNoDescriptors when the process
+// or the system ran out of file descriptors, nil otherwise.
+func outOfDescriptors(err error, what string) error {
+	if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
+		return fmt.Errorf("%w: %s: %w", errNoDescriptors, what, err)
+	}
+	return nil
+}
 
 // checkSticky refuses an entry, st, of the folder dir that the service
 // could not move out of it: in a sticky folder (as /tmp is), only the
@@ -443,8 +470,12 @@ func (r *treeRemover) remove(dir *os.File, name string, p *heldEntry, root bool)
 	}
 	if p.fp.dir {
 		if err := r.removeContents(p, path); err != nil {
-			// What is left of the folder goes back where it was.
-			r.restore(dir, name, staged)
+			// What is left of the folder goes back where it was, or, its
+			// name taken, stays in the private folder, which the error
+			// names.
+			if kept, merr := r.moveBack(dir, name, staged); merr != nil {
+				return fmt.Errorf("%w; what is left of %q is kept at %q (%v)", err, path, kept, merr)
+			}
 			return err
 		}
 	}
@@ -499,11 +530,11 @@ func (r *treeRemover) removeContents(p *heldEntry, path string) error {
 // delete; for the item itself before anything was deleted, errItemGone.
 func (r *treeRemover) stage(dir *os.File, name string, root bool) (string, error) {
 	staged := name
-	err := renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
-	if errors.Is(err, unix.EEXIST) {
+	err := renameExcl(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+	for tries := 0; errors.Is(err, unix.EEXIST) && tries < 1000; tries++ {
 		staged = fmt.Sprintf("%s.%d", name, r.staged)
 		r.staged++
-		err = renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+		err = renameExcl(int(dir.Fd()), name, int(r.grave.Fd()), staged)
 	}
 	if errors.Is(err, errors.ErrUnsupported) {
 		// The private folder is the service's own, and the name is free.
@@ -550,26 +581,30 @@ func (r *treeRemover) putBack(dir *os.File, name, staged, why string) error {
 	return r.refuse(fmt.Sprintf("%q %s; it is left in place", path, why))
 }
 
-// restore moves the entry staged back to name in dir, as putBack does,
-// for a removal already stopped for another reason.
-func (r *treeRemover) restore(dir *os.File, name, staged string) {
-	_, _ = r.moveBack(dir, name, staged)
-}
-
 // moveBack moves the entry staged back to name in dir, never over an entry
 // now there. One it cannot move back is kept in the private folder, at the
 // path it returns.
 func (r *treeRemover) moveBack(dir *os.File, name, staged string) (string, error) {
-	err := renameNoReplace(int(r.grave.Fd()), staged, int(dir.Fd()), name)
+	err := renameExcl(int(r.grave.Fd()), staged, int(dir.Fd()), name)
 	if errors.Is(err, errors.ErrUnsupported) {
 		// A filesystem without a no-replace rename: anything but a folder
 		// goes back by a link, which never replaces an entry, and the
 		// staged name is unlinked once it is there.
-		var st unix.Stat_t
-		if serr := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); serr == nil && st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		// A folder, which has no link, goes back by a plain rename when its
+		// name is free: one made there meanwhile could at worst be an empty
+		// folder, since a rename onto one that holds anything fails.
+		var st, at unix.Stat_t
+		switch serr := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); {
+		case serr != nil:
+			err = serr
+		case st.Mode&unix.S_IFMT != unix.S_IFDIR:
 			if err = unix.Linkat(int(r.grave.Fd()), staged, int(dir.Fd()), name, 0); err == nil {
 				_ = unix.Unlinkat(int(r.grave.Fd()), staged, 0)
 			}
+		case errors.Is(unix.Fstatat(int(dir.Fd()), name, &at, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT):
+			err = unix.Renameat(int(r.grave.Fd()), staged, int(dir.Fd()), name)
+		default:
+			err = unix.EEXIST
 		}
 	}
 	if err != nil {
@@ -594,7 +629,12 @@ func (r *treeRemover) openGrave(dir *os.File) error {
 		return r.refuse(fmt.Sprintf("private folder %q could not be made (%v)", path, err))
 	}
 	afterGraveMade(path)
-	fd, err := unix.Openat(int(dir.Fd()), r.graveName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := openDirAt(int(dir.Fd()), r.graveName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if nerr := outOfDescriptors(err, fmt.Sprintf("opening %q", path)); nerr != nil {
+		// The folder just made goes: it holds nothing.
+		_ = unix.Unlinkat(int(dir.Fd()), r.graveName, unix.AT_REMOVEDIR)
+		return nerr
+	}
 	if err != nil {
 		return r.refuse(fmt.Sprintf("private folder %q could not be opened (%v)", path, err))
 	}
