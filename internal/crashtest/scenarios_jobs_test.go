@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/domain"
 	"github.com/nklmilojevic/telecine/internal/download"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -221,25 +222,60 @@ func progressFallbacks(q QueueSnapshot) []Problem {
 	return problems
 }
 
-// committedJobsFile holds the download IDs of the jobs the crashed process
-// committed, read before recovery could change them.
+// committedJobsFile holds the jobs the crashed process committed, read
+// before recovery could change them.
 const committedJobsFile = "committed-jobs.json"
 
-// recordCommittedJobs keeps, before recovery, the download IDs of every job
-// in the restarted store: what the crashed process committed.
+// committedJob is what the queue must show of a job the crashed process
+// committed: under which media, in which state, and for a series, which
+// episodes.
+type committedJob struct {
+	DownloadID string  `json:"downloadId"`
+	MediaType  string  `json:"mediaType"`
+	Wire       string  `json:"wire"`
+	EpisodeIDs []int64 `json:"episodeIds"`
+}
+
+// wireStates are the tracked download states the Radarr and Sonarr queues
+// show for each state of a job.
+var wireStates = map[domain.TrackedDownloadState]string{
+	domain.TrackedDownloadStateQueued: "downloading", domain.TrackedDownloadStateDownloading: "downloading",
+	domain.TrackedDownloadStateImportPending: "importPending", domain.TrackedDownloadStateImporting: "importing",
+	domain.TrackedDownloadStateImported: "imported", domain.TrackedDownloadStateImportBlocked: "importBlocked",
+	domain.TrackedDownloadStateFailed: "failed",
+}
+
+// recordCommittedJobs keeps, before recovery, every job the queue shows in
+// the restarted store: what the crashed process committed.
 func recordCommittedJobs(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
-	rows, err := st.ReaderDB().QueryContext(ctx, `SELECT download_id FROM download_jobs`)
+	rows, err := st.ReaderDB().QueryContext(ctx, `SELECT download_id, media_type, state, removal, imported_at IS NOT NULL, episode_ids FROM download_jobs`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	jobs := []string{}
+	jobs := []committedJob{}
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var j committedJob
+		var state, removal, episodes string
+		var imported bool
+		if err := rows.Scan(&j.DownloadID, &j.MediaType, &state, &removal, &imported, &episodes); err != nil {
 			return nil, err
 		}
-		jobs = append(jobs, strings.ToUpper(id))
+		wire, shown := domain.DownloadJobFacts{State: domain.DownloadJobState(state), Removal: domain.DownloadJobRemoval(removal), Imported: imported}.Wire()
+		if !shown {
+			continue
+		}
+		j.DownloadID, j.Wire = strings.ToUpper(j.DownloadID), wireStates[wire]
+		if j.MediaType == string(domain.MediaTypeSeries) {
+			if err := json.Unmarshal([]byte(episodes), &j.EpisodeIDs); err != nil {
+				return nil, fmt.Errorf("episode IDs of job %s: %w", j.DownloadID, err)
+			}
+			slices.Sort(j.EpisodeIDs)
+		}
+		if len(j.EpisodeIDs) == 0 {
+			j.EpisodeIDs = nil
+		}
+		jobs = append(jobs, j)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -254,24 +290,48 @@ func recordCommittedJobs(ctx context.Context, w *World, st *store.Store, _ *Step
 // queuedJobs reports, for a restart after a crash, whether the queue a
 // service shows with its client unreachable lists exactly the downloads
 // whose job the crashed process committed, as recordCommittedJobs read
-// them before recovery, with no progress.
+// them before recovery: each under its media, in its state, a series' with
+// its episodes, and with no progress.
 func queuedJobs(w *World, q QueueSnapshot) ([]Problem, error) {
 	b, err := os.ReadFile(filepath.Join(w.Dir, committedJobsFile))
 	if err != nil {
 		return nil, err
 	}
-	var jobs []string
+	var jobs []committedJob
 	if err := json.Unmarshal(b, &jobs); err != nil {
 		return nil, err
 	}
-	var queued []string
-	for _, r := range slices.Concat(q.Movies, q.TV) {
-		queued = append(queued, strings.ToUpper(fmt.Sprint(r["downloadId"])))
+	episodes := map[string][]int64{}
+	for _, e := range q.TVEpisodes {
+		var ids []int64
+		raw, _ := e["episodeIds"].([]any)
+		for _, id := range raw {
+			if f, ok := id.(float64); ok {
+				ids = append(ids, int64(f))
+			}
+		}
+		slices.Sort(ids)
+		if len(ids) > 0 {
+			episodes[fmt.Sprint(e["id"])] = ids
+		}
 	}
-	slices.Sort(jobs)
-	slices.Sort(queued)
-	if !slices.Equal(jobs, queued) {
-		return []Problem{{"queue after a crash", fmt.Sprintf("the queue lists %v, the committed jobs are %v", queued, jobs)}}, nil
+	queued := []committedJob{}
+	for media, records := range map[string][]map[string]any{string(domain.MediaTypeMovie): q.Movies, string(domain.MediaTypeSeries): q.TV} {
+		for _, r := range records {
+			j := committedJob{DownloadID: strings.ToUpper(fmt.Sprint(r["downloadId"])), MediaType: media, Wire: fmt.Sprint(r["trackedDownloadState"])}
+			if media == string(domain.MediaTypeSeries) {
+				j.EpisodeIDs = episodes[fmt.Sprint(r["id"])]
+			}
+			queued = append(queued, j)
+		}
+	}
+	order := func(a, b committedJob) int {
+		return strings.Compare(a.MediaType+" "+a.DownloadID, b.MediaType+" "+b.DownloadID)
+	}
+	slices.SortFunc(jobs, order)
+	slices.SortFunc(queued, order)
+	if !reflect.DeepEqual(jobs, queued) {
+		return []Problem{{"queue after a crash", fmt.Sprintf("the queue lists %+v, the committed jobs are %+v", queued, jobs)}}, nil
 	}
 	return progressFallbacks(q), nil
 }
