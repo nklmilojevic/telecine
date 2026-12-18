@@ -211,8 +211,8 @@ func hasDotDotSegment(p string) bool {
 // A root holds target when it is one of target's directories, named the
 // same or, on a filesystem that ignores case or through another link, the
 // same directory. A series root that is absent, its volume not mounted,
-// holds the place it would be: a movie put there would be hidden when the
-// volume is mounted again.
+// holds the place it would be, spelled in any case: a movie put there
+// would be hidden when the volume is mounted again.
 func EnsureContainedInMovieRoots(movieRoots, seriesRoots []string, target string) (resolvedTarget, matchedRoot string, err error) {
 	resolved, matched, err := EnsureContainedInAny(movieRoots, target)
 	if err != nil {
@@ -223,10 +223,13 @@ func EnsureContainedInMovieRoots(movieRoots, seriesRoots []string, target string
 			matched = real
 		}
 	}
+	// An absent root is its nearest existing directory and the names
+	// missing below it.
 	type root struct {
 		name, path string
 		info       os.FileInfo
 		series     bool
+		missing    []string
 	}
 	// Series roots come first, so a series root that is the same directory
 	// as a movie root wins: its registration for series stands.
@@ -237,23 +240,29 @@ func EnsureContainedInMovieRoots(movieRoots, seriesRoots []string, target string
 		}
 		if real, err := resolveBaseDir(r); err == nil {
 			info, _ := os.Stat(real)
-			roots = append(roots, root{r, real, info, true})
+			roots = append(roots, root{r, real, info, true, nil})
 		} else if errors.Is(err, os.ErrNotExist) {
 			if real, err := resolvePathWithMissingTail(r); err == nil {
-				roots = append(roots, root{r, real, nil, true})
+				var missing []string
+				for _, lerr := os.Lstat(real); lerr != nil && filepath.Dir(real) != real; _, lerr = os.Lstat(real) {
+					missing = append([]string{filepath.Base(real)}, missing...)
+					real = filepath.Dir(real)
+				}
+				info, _ := os.Stat(real)
+				roots = append(roots, root{r, real, info, true, missing})
 			}
 		}
 	}
 	for _, r := range movieRoots {
 		if real, err := resolveBaseDir(r); err == nil {
 			info, _ := os.Stat(real)
-			roots = append(roots, root{r, real, info, false})
+			roots = append(roots, root{r, real, info, false, nil})
 		}
 	}
 	for dir := resolved; isWithinDir(matched, dir); dir = filepath.Dir(dir) {
 		info, _ := os.Stat(dir)
 		for _, r := range roots {
-			if r.path != dir && (info == nil || r.info == nil || !os.SameFile(info, r.info)) {
+			if !holds(r.path, r.info, r.missing, dir, info) {
 				continue
 			}
 			if r.series {
@@ -266,6 +275,30 @@ func EnsureContainedInMovieRoots(movieRoots, seriesRoots []string, target string
 		}
 	}
 	return resolved, matched, nil
+}
+
+// holds reports whether dir, whose info is dirInfo (nil when absent), is
+// the root at path, whose info is info, with the names missing below it.
+// An existing root is dir by name or as the same directory. An absent one
+// is dir when dir's parent the missing names up is its existing directory,
+// by name or identity, and dir's last names are the missing ones in any
+// case: whether the filesystem will tell them apart cannot be asked of a
+// name that is absent, so a case-only match holds the place.
+func holds(path string, info os.FileInfo, missing []string, dir string, dirInfo os.FileInfo) bool {
+	if len(missing) == 0 {
+		return path == dir || (dirInfo != nil && info != nil && os.SameFile(dirInfo, info))
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if strings.ToLower(filepath.Base(dir)) != strings.ToLower(missing[i]) { //nolint:staticcheck // EqualFold also equates s and ſ, which a filesystem may not
+			return false
+		}
+		if filepath.Dir(dir) == dir {
+			return false
+		}
+		dir = filepath.Dir(dir)
+	}
+	parentInfo, _ := os.Stat(dir)
+	return holds(path, info, nil, dir, parentInfo)
 }
 
 func resolveBaseDir(baseDir string) (string, error) {

@@ -1466,6 +1466,9 @@ func applyEpisodeFiles(
 	idMap = make(map[int64]int64, len(snap.EpisodeFiles))
 
 	pending := migrationfiles.NewPendingRemovals(q)
+	if dryRun {
+		pending = migrationfiles.NewPreviewPendingRemovals(q)
+	}
 	for _, ef := range snap.EpisodeFiles {
 		report.Counts.EpisodeFiles.Total++
 		telecineSeriesID, ok := seriesIDMap[ef.SeriesID]

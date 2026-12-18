@@ -232,6 +232,22 @@ func TestRenameFilesRefusesANameThatTakesAnotherVideosSubtitle(t *testing.T) {
 	requireDir(t, f.dir, "Arrival.2016.en.srt", "Arrival.mkv", "old.mkv")
 }
 
+// A link to the video under another name owns the subtitles of its own
+// stem: a rename that would leave it dangling and give its subtitle to
+// the renamed video is refused.
+func TestRenameFilesRefusesToTakeTheSubtitleOfALinkToTheVideo(t *testing.T) {
+	f := newMovieRenameFixtureWithFormat(t, "old.mkv", "{Movie Title}.{Release Year}")
+	if err := os.Symlink("old.mkv", filepath.Join(f.dir, "Arrival.mkv")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(f.dir, "Arrival.2016.en.srt"), "its subtitle")
+
+	if _, err := f.svc.RenameFiles(context.Background(), f.movieID, nil); err == nil {
+		t.Fatal("RenameFiles gave the link's subtitle to the renamed video")
+	}
+	requireDir(t, f.dir, "Arrival.2016.en.srt", "Arrival.mkv", "old.mkv")
+}
+
 // A moved subtitle is not given a name a same-stem video already beside the
 // new name would share.
 func TestRenameFilesRefusesASubtitleNameASameStemVideoWouldShare(t *testing.T) {

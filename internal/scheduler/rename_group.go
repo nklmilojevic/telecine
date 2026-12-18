@@ -384,6 +384,8 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 	if filepath.Dir(from) == dir {
 		self = selfEntry(dir, entries, from)
 	}
+	aliasKept := sameEntryInAnotherCase(from, to)
+	fromStem := strings.ToLower(strings.TrimSuffix(filepath.Base(from), filepath.Ext(from)))
 	var others []libraryVideo
 	var fromHere *libraryVideo
 	for _, e := range entries {
@@ -394,8 +396,11 @@ func checkSubtitleOwnership(from, to string, subs []ownedSubtitle) error {
 		if info, serr := os.Stat(p); serr != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		// A link to the video is no other video, as ownedSubtitles has it.
-		if linksTo(p, from) {
+		// A same-stem link to the video is no other video, as ownedSubtitles
+		// has it, where the rename keeps it resolving: one that only changes
+		// the case of the video's name, to the same entry. A link under
+		// another name is a video the scanner sees, owning its subtitles.
+		if aliasKept && linksTo(p, from) && strings.ToLower(strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))) == fromStem { //nolint:staticcheck // as the scanner compares stems
 			continue
 		}
 		v := libraryVideo{path: p, stem: strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))}

@@ -28,24 +28,34 @@ var ErrRemovalPending = errors.New("a committed removal of the file has not fini
 // it and with its parent's symlinks resolved; distinct hard links stay
 // distinct entries.
 type PendingRemovals struct {
-	q      *sqlc.Queries
-	loaded bool
+	q       *sqlc.Queries
+	loaded  bool
+	refresh bool
 
 	removedAt   map[string]bool    // src of a committed removal, as spelled
 	undoneAt    map[string]bool    // dst of an uncommitted op, as spelled
 	movedInto   map[string]bool    // dst folder of an uncommitted move_dir, as spelled
 	removedIn   map[dirID][]string // src of a committed removal, by its folder on disk
 	undoneIn    map[dirID][]string // dst of an uncommitted op, by its folder on disk
-	movedFolder map[dirID]bool     // dst folder of an uncommitted move_dir on disk
+	movedFolder map[dirID][]string // dst of an uncommitted move_dir, by the folder it named on disk
 	// unplaced holds the ops whose folder was not on disk when they were
 	// read; an op applying meanwhile can create it, so they are probed for
 	// every file.
 	unplaced []sqlc.FileOp
 }
 
-// NewPendingRemovals returns a check that reads the open ops through q.
+// NewPendingRemovals returns the check for a migration's writer
+// transaction: no op opens or closes while it holds the writer, so the
+// open ops are read once, through q.
 func NewPendingRemovals(q *sqlc.Queries) *PendingRemovals {
 	return &PendingRemovals{q: q}
+}
+
+// NewPreviewPendingRemovals returns the check for a dry run, which reads
+// outside the writer transaction while ops start and finish: it reads the
+// open ops again for every file.
+func NewPreviewPendingRemovals(q *sqlc.Queries) *PendingRemovals {
+	return &PendingRemovals{q: q, refresh: true}
 }
 
 // dirID is a folder's identity on disk.
@@ -70,7 +80,8 @@ func (p *PendingRemovals) load(ctx context.Context) error {
 	}
 	p.loaded = true
 	p.removedAt, p.undoneAt, p.movedInto = map[string]bool{}, map[string]bool{}, map[string]bool{}
-	p.removedIn, p.undoneIn, p.movedFolder = map[dirID][]string{}, map[dirID][]string{}, map[dirID]bool{}
+	p.removedIn, p.undoneIn, p.movedFolder = map[dirID][]string{}, map[dirID][]string{}, map[dirID][]string{}
+	p.unplaced = nil
 	for _, op := range ops {
 		switch {
 		case removes(op):
@@ -96,7 +107,7 @@ func (p *PendingRemovals) load(ctx context.Context) error {
 					p.unplaced = append(p.unplaced, op)
 					continue
 				}
-				p.movedFolder[folder] = true
+				p.movedFolder[folder] = append(p.movedFolder[folder], op.Dst)
 			}
 		}
 	}
@@ -105,7 +116,7 @@ func (p *PendingRemovals) load(ctx context.Context) error {
 
 // Refuse fails for a file at path that a pending op removes or can undo.
 func (p *PendingRemovals) Refuse(ctx context.Context, path string) error {
-	if !p.loaded {
+	if !p.loaded || p.refresh {
 		if err := p.load(ctx); err != nil {
 			return fmt.Errorf("check unfinished file operations at %q: %w", path, err)
 		}
@@ -171,7 +182,13 @@ func (p *PendingRemovals) undoneHere(names []string) bool {
 	}
 	for _, n := range names {
 		for d := filepath.Dir(n); ; d = filepath.Dir(d) {
-			if id, ok := idOf(d); ok && p.movedFolder[id] {
+			if id, ok := idOf(d); ok && slices.ContainsFunc(p.movedFolder[id], func(dst string) bool {
+				// A rollback may have renamed the folder back since the
+				// ops were read: it is the destination only while dst
+				// still names it.
+				at, ok := idOf(dst)
+				return ok && at == id
+			}) {
 				return true
 			}
 			if filepath.Dir(d) == d {
