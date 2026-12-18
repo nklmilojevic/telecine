@@ -471,7 +471,8 @@ type DownloadJobFacts struct {
 	Generation string
 	Removal    DownloadJobRemoval
 	// Imported is whether an import of the job committed. Only Wire reads
-	// it; transitions do not decide on it.
+	// it; transitions carry it and set it on DownloadJobImportCommitted, but
+	// do not decide on it.
 	Imported bool
 }
 
@@ -548,7 +549,7 @@ func (j DownloadJobFacts) Next(ev DownloadJobEvent, observed string) (DownloadJo
 	if !ok {
 		return j, fmt.Errorf("%w: download job %s on %s", ErrInvalidStateTransition, j.State, ev)
 	}
-	next := DownloadJobFacts{State: to, Generation: j.Generation, Removal: j.Removal}
+	next := DownloadJobFacts{State: to, Generation: j.Generation, Removal: j.Removal, Imported: j.Imported || ev == DownloadJobImportCommitted}
 	switch ev {
 	case DownloadJobVanish, DownloadJobIgnore:
 	default:

@@ -413,3 +413,27 @@ func TestAUserRemovalOfAnImportedDownloadIsShownAsImported(t *testing.T) {
 		}
 	}
 }
+
+// The import fact survives the transitions after a committed import, so a
+// user's removal reached through Next is shown as imported.
+func TestAUserRemovalReachedThroughNextAfterAnImportIsShownAsImported(t *testing.T) {
+	job, err := domain.DownloadJobFacts{State: importing, Generation: "g1"}.Next(domain.DownloadJobImportCommitted, "g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range []domain.DownloadJobEvent{domain.DownloadJobAuthorise, domain.DownloadJobUserRemove} {
+		if job, err = job.Next(ev, "g1"); err != nil {
+			t.Fatalf("%s: %v", ev, err)
+		}
+	}
+	if wire, shown := job.Wire(); wire != domain.TrackedDownloadStateImported || !shown {
+		t.Fatalf("user removal after a committed import = %q shown=%v, want imported", wire, shown)
+	}
+	direct, err := domain.DownloadJobFacts{State: imported, Generation: "g1", Imported: true}.Next(domain.DownloadJobUserRemove, "g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wire, _ := direct.Wire(); wire != domain.TrackedDownloadStateImported {
+		t.Fatalf("user removal of an imported job = %q, want imported", wire)
+	}
+}

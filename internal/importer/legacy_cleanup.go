@@ -1353,21 +1353,26 @@ func MovieRecycleBin(ctx context.Context, q *sqlc.Queries) (string, error) {
 var ErrLegacyCleanupPending = errors.New("unconverted pre-journal cleanup is pending")
 
 // checkLegacyCleanupConverted fails while the media still has a legacy
-// cleanup record: one startup kept because it could not read or convert it.
+// cleanup record, or a movie a legacy folder move record: one startup kept
+// because it could not read, convert or finish it. Until then the movie
+// may name a folder its files are not in.
 func (imp *Importer) checkLegacyCleanupConverted(ctx context.Context, media fsjournal.Media) error {
-	prefix := legacyMovieCleanupPrefix
+	prefixes := []string{legacyMovieCleanupPrefix, legacyMovieMovePrefix}
 	if media.Type == fsjournal.MediaSeries {
-		prefix = legacySeriesCleanupPrefix
+		prefixes = []string{legacySeriesCleanupPrefix}
 	}
-	key := prefix + strconv.FormatInt(media.ID, 10)
-	_, err := imp.store.ReadQueries().GetSetting(ctx, key)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return nil
-	case err != nil:
-		return fmt.Errorf("read %s: %w", key, err)
+	for _, prefix := range prefixes {
+		key := prefix + strconv.FormatInt(media.ID, 10)
+		_, err := imp.store.ReadQueries().GetSetting(ctx, key)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			continue
+		case err != nil:
+			return fmt.Errorf("read %s: %w", key, err)
+		}
+		return fmt.Errorf("%w: %s; see the startup report", ErrLegacyCleanupPending, key)
 	}
-	return fmt.Errorf("%w: %s; see the startup report", ErrLegacyCleanupPending, key)
+	return nil
 }
 
 // containedNative resolves target as EnsureContained does and requires it
