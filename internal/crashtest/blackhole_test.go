@@ -111,7 +111,9 @@ func TestABlackholeWatchingAnUnregisteredCatalogRootRemovesNothing(t *testing.T)
 			if err := seedBlackholeWatching(ctx, w, old); err != nil {
 				return err
 			}
-			_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = ?, path = ?`, old, filepath.Join(old, "Arrival (2016)"))
+			// Only the root moves: the movie's own folder stays under the
+			// registered root, so the catalog's root alone guards the watch.
+			_, err := w.Store.WriterDB().ExecContext(ctx, `UPDATE movies SET root_folder_path = ?`, old)
 			return err
 		},
 		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
@@ -349,32 +351,24 @@ func TestARootCannotBeRegisteredWhileABlackholeRemovalDeletes(t *testing.T) {
 		},
 		Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
 		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
-			registered := make(chan error, 1)
 			var once sync.Once
-			var during bool
+			var registered <-chan error
+			var during error
 			w.Client.setRemoving(func() {
-				once.Do(func() {
-					go func() {
-						_, err := w.Store.WriterDB().ExecContext(ctx, `INSERT INTO root_folders (path, media_type, created_at, updated_at) VALUES (?, 'movie', 't', 't')`, later)
-						registered <- err
-					}()
-					select {
-					case err := <-registered:
-						during = true
-						registered <- err
-					case <-time.After(300 * time.Millisecond):
-					}
-				})
+				once.Do(func() { registered, during = registerRootDuringDelete(ctx, w, later) })
 			})
 			defer w.Client.setRemoving(nil)
 			if err := svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true); err != nil {
 				return fmt.Errorf("removal: %w", err)
 			}
+			if registered == nil {
+				return errors.New("the removal never reached the client's delete")
+			}
+			if during != nil {
+				return during
+			}
 			if err := <-registered; err != nil {
 				return fmt.Errorf("registering the root: %w", err)
-			}
-			if during {
-				return errors.New("a root was registered while the removal was deleting the item")
 			}
 			return nil
 		},
@@ -398,6 +392,39 @@ func TestARootCannotBeRegisteredWhileABlackholeRemovalDeletes(t *testing.T) {
 	}
 }
 
+// registerRootDuringDelete, called from inside the client's delete,
+// starts registering root as a library root and returns once that write
+// is seen waiting for the store's one writer connection. It returns an
+// error if the write commits while the delete is still running, or if
+// the write is never seen waiting. The returned channel yields the
+// write's result once the delete lets it through.
+func registerRootDuringDelete(ctx context.Context, w *World, root string) (<-chan error, error) {
+	db := w.Store.WriterDB()
+	waits := db.Stats().WaitCount
+	registered := make(chan error, 1)
+	go func() {
+		_, err := db.ExecContext(ctx, `INSERT INTO root_folders (path, media_type, created_at, updated_at) VALUES (?, 'movie', 't', 't')`, root)
+		registered <- err
+	}()
+	deadline := time.After(10 * time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-registered:
+			done := make(chan error, 1)
+			done <- err
+			return done, fmt.Errorf("root %s registered while the removal was deleting the item: %v", root, err)
+		case <-deadline:
+			return registered, fmt.Errorf("registering root %s never waited for the store's writer while the removal deleted", root)
+		case <-tick.C:
+			if db.Stats().WaitCount > waits {
+				return registered, nil
+			}
+		}
+	}
+}
+
 // A removal whose request is cancelled while the blackhole deletes still
 // holds the store's writes until the delete returns: the blackhole does
 // not stop for the request, so a root must not commit beside it.
@@ -413,33 +440,30 @@ func TestACancelledRemovalHoldsRootsOffUntilTheDeleteReturns(t *testing.T) {
 		Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
 			request, cancel := context.WithCancel(ctx)
 			defer cancel()
-			registered := make(chan error, 1)
 			var once sync.Once
-			var during bool
+			var registered <-chan error
+			var during error
 			w.Client.setRemoving(func() {
 				once.Do(func() {
 					// The request goes away while the delete runs.
 					cancel()
-					go func() {
-						_, err := w.Store.WriterDB().ExecContext(ctx, `INSERT INTO root_folders (path, media_type, created_at, updated_at) VALUES (?, 'movie', 't', 't')`, later)
-						registered <- err
-					}()
-					select {
-					case err := <-registered:
-						during = true
-						registered <- err
-					case <-time.After(300 * time.Millisecond):
-					}
+					registered, during = registerRootDuringDelete(ctx, w, later)
 				})
 			})
 			defer w.Client.setRemoving(nil)
+			removal := svc.RemoveTrackedDownload(request, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)
+			if registered == nil {
+				return fmt.Errorf("the removal never reached the client's delete: %v", removal)
+			}
 			// The request's own outcome may be its cancellation.
-			_ = svc.RemoveTrackedDownload(request, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, false, true)
+			if removal != nil && !errors.Is(removal, context.Canceled) {
+				return fmt.Errorf("removal: %w", removal)
+			}
+			if during != nil {
+				return during
+			}
 			if err := <-registered; err != nil {
 				return fmt.Errorf("registering the root: %w", err)
-			}
-			if during {
-				return errors.New("a root was registered while the cancelled removal was deleting the item")
 			}
 			return nil
 		},

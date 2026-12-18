@@ -307,6 +307,7 @@ func TestACrashedRemovalStaysParkedWhileATimedOutResumeRuns(t *testing.T) {
 	// The blocked resumed run is let go however the test ends.
 	defer release.Do(func() { close(unblock) })
 	var world *World
+	var crasher *Crasher
 	runs := 0
 	sc := Scenario{
 		Name:   "harness/resume-times-out",
@@ -318,6 +319,11 @@ func TestACrashedRemovalStaysParkedWhileATimedOutResumeRuns(t *testing.T) {
 		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
 			runs++
 			if runs == 1 {
+				f, ok := w.FS.(crashFS)
+				if !ok {
+					return fmt.Errorf("the first run's filesystem is %T, want the crasher's", w.FS)
+				}
+				crasher = f.c
 				return w.Client.RemoveItem(ctx, r.id, true)
 			}
 			<-unblock
@@ -341,6 +347,14 @@ func TestACrashedRemovalStaysParkedWhileATimedOutResumeRuns(t *testing.T) {
 	}
 	items, gerr := world.Client.GetItems(context.Background())
 	_, serr := os.Stat(r.dir(world))
+	if crasher == nil {
+		t.Fatal("the first run never recorded its crasher")
+	}
+	select {
+	case <-crasher.release:
+		t.Error("the crashed worker was released while the resumed run was still running")
+	default:
+	}
 	release.Do(func() { close(unblock) })
 	if gerr != nil {
 		t.Fatal(gerr)
@@ -371,8 +385,12 @@ func TestTheResumedRunAndVerifySeeTheRestartedStore(t *testing.T) {
 		Resume: true,
 		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
 			runs++
-			_, err := w.Store.WriteQueries().UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "crashtest:run", ValueJson: strconv.Itoa(runs), UpdatedAt: w.Now.Format(time.RFC3339)})
-			return err
+			// Through a transaction, so the first run parks before its
+			// commit with that store still open beside the restarted one.
+			return w.Store.WithTx(ctx, func(q *sqlc.Queries) error {
+				_, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "crashtest:run", ValueJson: strconv.Itoa(runs), UpdatedAt: w.Now.Format(time.RFC3339)})
+				return err
+			})
 		},
 		Verify: func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
 			if w.Store != st {
@@ -388,9 +406,12 @@ func TestTheResumedRunAndVerifySeeTheRestartedStore(t *testing.T) {
 			return nil, nil
 		},
 	}
-	out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if out.Step == nil || out.Step.Kind != StepCommit {
+		t.Fatalf("stopped at %v, want the first run's commit", out.Step)
 	}
 	if len(out.Violations) != 0 {
 		t.Fatalf("violations %v, want none", out.Violations)
@@ -529,6 +550,7 @@ func TestAPartialQueuePageIsRefused(t *testing.T) {
 		`{"totalRecords":1,"records":[{"id":1}]}`: true,
 		`{"totalRecords":0,"records":[]}`:         true,
 		`{"totalRecords":2,"records":[{"id":1}]}`: false,
+		`{"totalRecords":0,"records":[{"id":1}]}`: false,
 		`{"records":[{"id":1}]}`:                  false,
 		`{"totalRecords":1,"records":[{"id":1}]`:  false,
 		`{"totalRecords":0}`:                      false,
