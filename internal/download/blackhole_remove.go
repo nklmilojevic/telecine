@@ -17,12 +17,14 @@ import (
 
 // Seams tests change the tree at: afterRemovalChecked runs between a
 // blackhole removal's check and its first pass over the tree,
-// betweenRemovalPasses between that pass and the one that deletes, and
-// beforeStaging just before an entry is moved aside to be deleted.
+// betweenRemovalPasses between that pass and the one that deletes,
+// beforeStaging just before an entry is moved aside to be deleted, and
+// afterStaging just after, before it is checked.
 var (
 	afterRemovalChecked  = func() {}
 	betweenRemovalPasses = func() {}
 	beforeStaging        = func(string) {}
+	afterStaging         = func(string) {}
 	// mountBoundary reports whether the folder name of the folder dirfd is
 	// a mount point, or on another mount than that folder.
 	mountBoundary = systemMountBoundary
@@ -327,15 +329,19 @@ func (r *treeRemover) remove(dir *os.File, name string, fp fingerprint, root boo
 	staged := fmt.Sprintf("%d", r.staged)
 	r.staged++
 	if err := unix.Renameat(int(dir.Fd()), name, int(r.grave.Fd()), staged); err != nil {
-		if errors.Is(err, unix.ENOENT) {
+		var left unix.Stat_t
+		if errors.Is(err, unix.ENOENT) && errors.Is(unix.Fstatat(int(dir.Fd()), name, &left, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
 			if root && !r.deleted {
 				return errItemGone
 			}
 			// Deleted by someone else: nothing is left to delete.
 			return nil
 		}
+		// The entry is still there: the move failed for another reason,
+		// the private folder being removed meanwhile among them.
 		return r.refuse(fmt.Sprintf("%q could not be moved aside to be deleted (%v)", filepath.Join(dir.Name(), name), err))
 	}
+	afterStaging(name)
 	var st unix.Stat_t
 	if err := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || fingerprintOfStat(&st) != fp {
 		// Not the entry inspected: something took its name since.

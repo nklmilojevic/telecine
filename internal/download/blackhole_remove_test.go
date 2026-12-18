@@ -196,6 +196,7 @@ func resetRemovalSeams(t *testing.T) {
 		afterRemovalChecked = func() {}
 		betweenRemovalPasses = func() {}
 		beforeStaging = func(string) {}
+		afterStaging = func(string) {}
 		mountBoundary = systemMountBoundary
 		readMountInfo = systemMountInfo
 	})
@@ -470,5 +471,77 @@ func TestARemovalSaysWhetherItRemovedAnything(t *testing.T) {
 	betweenRemovalPasses = func() { writeTestFile(t, w.item("z.new"), "new") }
 	if err := w.remove(); err == nil || errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
 		t.Fatalf("removal stopped part-way: %v, want a failure that removed part of the item", err)
+	}
+}
+
+// graves lists the private folders a removal left in the watch folder.
+func (w pinnedWorld) graves(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(w.downloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".telecine-removing-") {
+			out = append(out, filepath.Join(w.downloads, e.Name()))
+		}
+	}
+	return out
+}
+
+// An entry that cannot be moved aside because the private folder was
+// removed meanwhile is still there: the removal is refused, not taken for
+// an item someone else deleted.
+func TestARemovalWhosePrivateFolderVanishesKeepsTheItem(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	beforeStaging = func(string) {
+		for _, g := range w.graves(t) {
+			if err := os.Remove(g); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	err := w.remove()
+	if errors.Is(err, ErrNotFound) || !errors.Is(err, ErrNothingRemoved) || !RemovalRefused(err) {
+		t.Fatalf("removal: %v, want it refused with nothing removed", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+}
+
+// A replacement staged in place of the entry inspected, whose name is
+// taken again before it can go back, stays in the private folder, which is
+// kept and named by the error; the newer entry keeps the name.
+func TestAReplacementWhoseNameIsTakenAgainIsKeptInThePrivateFolder(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	beforeStaging = func(name string) {
+		if name != "movie.mkv" {
+			return
+		}
+		if err := os.Remove(w.item("movie.mkv")); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, w.item("movie.mkv"), "replacement")
+	}
+	afterStaging = func(name string) {
+		if name == "movie.mkv" {
+			writeTestFile(t, w.item("movie.mkv"), "newer")
+		}
+	}
+	err := w.remove()
+	if !errors.Is(err, ErrNothingRemoved) || !RemovalRefused(err) {
+		t.Fatalf("removal: %v, want it refused with nothing removed", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "newer")
+	graves := w.graves(t)
+	if len(graves) != 1 {
+		t.Fatalf("private folders %v, want the one kept", graves)
+	}
+	kept := filepath.Join(graves[0], "0")
+	wantContent(t, kept, "replacement")
+	if !strings.Contains(err.Error(), kept) {
+		t.Errorf("error %q does not name %s", err, kept)
 	}
 }

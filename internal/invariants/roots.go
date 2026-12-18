@@ -27,10 +27,12 @@ var transientSuffixes = []string{".telecine.tmp", ".telecine.bak", ".telecine.si
 // transientPatterns are the generated dotfile names: source holds
 // (fsjournal/paths.go, and importer/legacy_cleanup_record.go for the holds
 // of legacy cleanup records) and legacy movie move staging
-// (importer/legacy_movie_move.go). The temp files of the pre-journal
-// subtitle writer are fsjournal's to name.
+// (importer/legacy_movie_move.go), and the private folder a blackhole
+// removal moves entries into to delete them (download/blackhole_remove.go),
+// which a crash, or an entry it had to keep, leaves behind. The temp files
+// of the pre-journal subtitle writer are fsjournal's to name.
 var transientPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`^\.telecine-(source|moving|dest)-[0-9a-f]{16}$`),
+	regexp.MustCompile(`^\.telecine-(source|moving|dest|removing)-[0-9a-f]{16}$`),
 }
 
 // sidecarBackupDir holds long-name sidecar backups (episode_importer.go). The
