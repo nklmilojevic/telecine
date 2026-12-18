@@ -73,3 +73,39 @@ func TestAGrabReaddedBeforeTheClientListsItGetsItsOwnJob(t *testing.T) {
 		})
 	}
 }
+
+// A grab the client names like a job bound to its item, whose listing
+// then fails, records nothing: neither a second job nor a grab in history,
+// since which item the client has under the ID is not known.
+func TestAGrabWhoseListingFailsRecordsNothing(t *testing.T) {
+	for _, m := range []goldenMedia{goldenMovie, goldenTV} {
+		t.Run(m.name, func(t *testing.T) {
+			w := newGoldenWorld(t, m)
+			c := &markerClient{goldenClient: w.client}
+			w.wrap = func(*goldenClient) download.Client { return c }
+			title := m.title("1080p.BluRay.x264", 1)
+			w.client.addedID = goldenHash(title)
+			if err := m.grab(w, title); err != nil {
+				t.Fatal(err)
+			}
+			w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
+			w.mustPoll()
+			count := func(query string) int {
+				rows := w.rows(query)
+				return len(rows)
+			}
+			jobsBefore := count(`SELECT id FROM download_jobs`)
+			historyBefore := count(`SELECT id FROM history WHERE event_type = 'grabbed'`)
+			c.failListing = c.listings + 1
+			if err := m.grab(w, title); err == nil {
+				t.Fatal("a grab whose listing failed was recorded")
+			}
+			if n := count(`SELECT id FROM download_jobs`); n != jobsBefore {
+				t.Fatalf("jobs %d, want %d", n, jobsBefore)
+			}
+			if n := count(`SELECT id FROM history WHERE event_type = 'grabbed'`); n != historyBefore {
+				t.Fatalf("grabs in history %d, want %d", n, historyBefore)
+			}
+		})
+	}
+}

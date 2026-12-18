@@ -721,7 +721,12 @@ func (s *Service) recordGrab(ctx context.Context, g submittedGrab, job *sqlc.Dow
 	if errors.Is(err, errGrabNeedsListing) {
 		// Listed outside the transaction, then recorded again knowing
 		// which item the client has under the grab's ID now.
-		listing.list(ctx, g)
+		if lerr := listing.list(ctx, g); lerr != nil {
+			// Which item the client has under the ID is not known: the
+			// grab is not recorded, rather than recorded as a new job of
+			// an item the client may already have under another one.
+			return lerr
+		}
 		err = s.store.WithTx(ctx, record)
 	}
 	if !errors.Is(err, errGrabOfFailedDownload) || g.client == nil {
@@ -763,22 +768,24 @@ type grabListing struct {
 }
 
 // list lists the client for the item under the grab's ID. A listing that
-// fails, or does not show the item, finds nothing, which confirms no job.
-func (l *grabListing) list(ctx context.Context, g submittedGrab) {
+// does not show the item finds nothing, which confirms no job; one that
+// fails is an error.
+func (l *grabListing) list(ctx context.Context, g submittedGrab) error {
 	l.listed = true
 	if g.client == nil {
-		return
+		return nil
 	}
 	items, err := g.client.GetItems(ctx)
 	if err != nil {
-		return
+		return fmt.Errorf("list %q to record its grab of %q: %w", g.cfg.Name, g.downloadID, err)
 	}
 	for _, item := range items {
 		if sameListedID(g.cfg.Kind, item.DownloadID, g.downloadID) {
 			l.generation, l.found = download.Generation(g.cfg.Kind, item), true
-			return
+			return nil
 		}
 	}
+	return nil
 }
 
 // errGrabConflict is a grab the client named like a live job of another
@@ -799,8 +806,9 @@ var errGrabConflict = errors.New("the download client named this grab like a dow
 // gets its own job for the new item. Telling which needs a listing, done
 // outside the transaction: without one, grabJob fails with
 // errGrabNeedsListing. Only a listing that shows the job's own item under
-// the ID makes the bound job the grab's; one that fails, or does not show
-// the item yet, gives the grab its own job, which the next listing binds.
+// the ID makes the bound job the grab's; one that does not show the item
+// yet gives the grab its own job, which the next listing binds, and one
+// that fails records no grab.
 //
 // since is when the grab began, before the client was asked to add it. A
 // poll that listed the new item before the grab was recorded created an
@@ -854,10 +862,10 @@ func grabJob(ctx context.Context, q *sqlc.Queries, clientID int64, downloadID st
 			}
 			if !listing.found || listing.generation != job.Generation {
 				// The client does not list the job's item under the ID: it
-				// replaced it, or the new item is not listed yet, or the
-				// listing failed. The grab gets its own job, which the
-				// next listing binds to whatever item the client has; one
-				// the client never adds ends.
+				// replaced it, or the new item is not listed yet. The grab
+				// gets its own job, which the next listing binds to
+				// whatever item the client has; one the client never adds
+				// ends.
 				continue
 			}
 		}
