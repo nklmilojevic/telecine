@@ -822,10 +822,22 @@ func deletedEpisodeFile(r release) verifyFunc {
 
 // episodeLinksAsCommitted checks, before recovery could repair anything,
 // that the crash left the episode file delete whole or not at all in the
-// catalog: the row and episode 1's link to it, or neither.
-func episodeLinksAsCommitted(ctx context.Context, _ *World, st *store.Store, _ *Step) ([]Problem, error) {
-	problems, _, err := episodeFileLinks(ctx, st)
-	return problems, err
+// catalog: the row and episode 1's link to it, or neither. While the row
+// stays, r's videos are still at their library paths: nothing catalogued
+// was missing before recovery could put it back.
+func episodeLinksAsCommitted(r release) func(context.Context, *World, *store.Store, *Step) ([]Problem, error) {
+	return func(ctx context.Context, w *World, st *store.Store, _ *Step) ([]Problem, error) {
+		problems, deleted, err := episodeFileLinks(ctx, st)
+		if err != nil || deleted {
+			return problems, err
+		}
+		for name, content := range r.videos {
+			if b, err := os.ReadFile(filepath.Join(w.TV, "Severance", "Season 1", name)); err != nil || string(b) != content {
+				problems = append(problems, Problem{name, fmt.Sprintf("left its catalogued path before the delete's commit: %v", err)})
+			}
+		}
+		return problems, nil
+	}
 }
 
 // episodeFileLinks checks the catalog side of the episode file delete:
@@ -2023,7 +2035,7 @@ func scenarios() []Scenario {
 				lib := library.NewSeriesService(w.Store, nil, library.WithSeriesClock(w.clock), library.WithSeriesFS(w.FS))
 				return lib.DeleteEpisodeFile(ctx, id, true)
 			},
-			BeforeRecovery: episodeLinksAsCommitted,
+			BeforeRecovery: episodeLinksAsCommitted(severance1080),
 			Verify:         deletedEpisodeFile(severance1080),
 			Keepers:        severance1080.keepers(),
 		},
