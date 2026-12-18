@@ -3,6 +3,7 @@ package migrationfiles_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -94,5 +95,31 @@ func TestPendingRemovalsDoesNotCallAnUncommittedOpACommittedRemoval(t *testing.T
 	err := migrationfiles.NewPendingRemovals(st.WriteQueries()).Refuse(ctx, placed)
 	if !errors.Is(err, migrationfiles.ErrRemovalPending) || strings.Contains(err.Error(), "committed removal") {
 		t.Fatalf("Refuse(%q) = %v; want it refused without claiming a committed removal", placed, err)
+	}
+}
+
+// A distinct hard link of a file a committed delete removes, and a file no
+// op names, are migrated without any error.
+func TestPendingRemovalsAcceptsAHardLinkAndAnUnrelatedFile(t *testing.T) {
+	ctx := context.Background()
+	dir, st, write, _ := pendingWorld(t)
+	deleted := filepath.Join(dir, "a", "deleted.mkv")
+	write(deleted)
+	link := filepath.Join(dir, "a", "link.mkv")
+	if err := os.Link(deleted, link); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "c", "other.mkv")
+	write(other)
+	intendOp(t, st, "delete", "remove", deleted, "")
+	if _, err := st.WriteQueries().CommitFileOpGroup(ctx, "delete"); err != nil {
+		t.Fatal(err)
+	}
+
+	pending := migrationfiles.NewPendingRemovals(st.WriteQueries())
+	for _, path := range []string{link, other, filepath.Join(dir, "c", "new.mkv")} {
+		if err := pending.Refuse(ctx, path); err != nil {
+			t.Errorf("Refuse(%q) = %v; want nil", path, err)
+		}
 	}
 }
