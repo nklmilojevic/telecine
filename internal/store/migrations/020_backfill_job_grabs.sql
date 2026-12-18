@@ -27,7 +27,7 @@ CREATE TEMP TABLE m020_grabs (
 );
 
 INSERT INTO m020_grabs (history_id, download_key, movie_id, series_id, client_id, at)
-SELECT h.id, upper(trim(h.download_id)), h.movie_id, h.series_id,
+SELECT h.id, upper(trim(h.download_id, ' ' || char(9) || char(10) || char(13))), h.movie_id, h.series_id,
     CASE
         WHEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER) > 0
             THEN CAST(json_extract(h.data_json, '$.downloadClientId') AS INTEGER)

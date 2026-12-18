@@ -230,3 +230,77 @@ func TestMigration020BackfillsOnlyKnownProtocolsAndQualities(t *testing.T) {
 		t.Fatalf("jobs after 020 = %v, want %v", got, want)
 	}
 }
+
+// History keeps an imported grab's download ID as Radarr spelled it, tab
+// or newline included, and the job converted from it trimmed them: the
+// grab is still the job's.
+func TestMigration020MatchesAGrabWhoseIDCarriesATabOrNewline(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, movie_id, state, grab_json, indexer, added_at, created_at, updated_at) VALUES
+			(1, 2, 'HASH', 'hash', 'grab', 'movie', 10, 'import_blocked', '{}', '', 't', 't', 't');
+		INSERT INTO history (movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Padded', '{}', '[]', 'grabbed', char(9) || 'hash' || char(10), '{"downloadClientId":"2","indexer":"Padded"}', '2026-12-02T00:00:00Z');
+	`)
+	if want := []string{"1 Arrival.Padded Padded"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}
+
+// The backfill looks up the earlier imports of each job's client download
+// ID once per job: the index that serves that lookup exists before it runs.
+func TestMigration020RunsWithTheDownloadLookupIndex(t *testing.T) {
+	ctx := context.Background()
+	raw := openAt(ctx, t, filepath.Join(t.TempDir(), "upgrade.db"), "020")
+	defer func() { _ = raw.Close() }()
+	var plan, detail string
+	rows, err := raw.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT d.imported_at FROM download_jobs d
+		WHERE d.client_id = 1 AND d.download_id = 'X' AND d.id <> 3 AND d.imported_at IS NOT NULL AND d.imported_at <> ''`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id, parent, unused int64
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "USING INDEX idx_download_jobs_download (client_id=? AND download_id=?)") &&
+		!strings.Contains(plan, "USING COVERING INDEX idx_download_jobs_download (client_id=? AND download_id=?)") {
+		t.Fatalf("020's earlier-import lookup plan:\n%s", plan)
+	}
+}
+
+// A database that created the lookup index as migration 024 upgrades: 019
+// finds the index there and leaves it.
+func TestADatabaseThatRanTheIndexAs024Upgrades(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriterDB().ExecContext(ctx, `UPDATE schema_migrations SET version = '024_download_jobs_first_index.sql'
+		WHERE version = '019_download_jobs_download_index.sql'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	var n int
+	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_download_jobs_download'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("lookup indexes after the upgrade = %d, want 1", n)
+	}
+}
