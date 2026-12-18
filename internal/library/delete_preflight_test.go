@@ -585,7 +585,9 @@ func TestDeleteMovieFileRecyclesOnItsFilesystemWithInodesForTheHoldAndItsFolder(
 // The folder the copy adds and the file it copies are all the inodes it
 // takes.
 func TestDeleteMovieFileRecyclesToAnotherFilesystemWithInodesForItsFolderAndFile(t *testing.T) {
-	e := newMoveEnv(t, nil)
+	e := newMoveEnv(t, func(rootB string) fsjournal.FS {
+		return hookfs.CrossDevice(filepath.Join(filepath.Dir(rootB), "recycle"), nil)
+	})
 	bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
 	if err := os.Mkdir(bin, 0o750); err != nil {
 		t.Fatal(err)
