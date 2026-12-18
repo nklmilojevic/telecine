@@ -498,3 +498,65 @@ func TestARefusedRecycleFlushesTheRemovalOfItsStageBeforeClosing(t *testing.T) {
 		t.Fatal("the rewritten file is not back at its path")
 	}
 }
+
+// A recycle refused after it recorded a staging name, because a folder of
+// its bin turned into a symbolic link, leaves that name alone rather than
+// follow the link, says so, and closes: recovery does not stay pending on
+// a link the user must remove first, and the kept file is back.
+func TestARecycleRefusedAfterStagingClosesWithoutFollowingABinLink(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	f := &failOnce{FS: fsjournal.OS{}}
+	bin := e.path("recycle")
+	if err := os.MkdirAll(filepath.Join(bin, "library", "M"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	j := fsjournal.New(e.st, f, fsjournal.WithRoots(e.root))
+	old := e.write("library/M/old.mkv", "old")
+	g, err := j.Begin(ctx, e.lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Commit(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The bin is on another mount; the copy records its staging name, then
+	// cannot open the held file.
+	f.armAlways("exdev-into", bin)
+	op := opOfKind(t, e.st, "remove")
+	f.arm("emfile", op.HoldPath)
+	if _, err := g.Finish(ctx); err == nil {
+		t.Fatal("finish copied a held file it could not open")
+	}
+	var rec string
+	if err := e.st.ReaderDB().QueryRowContext(ctx, `SELECT recycle_identity FROM file_ops WHERE id = ?`, op.ID).Scan(&rec); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rec, ".telecine.tmp") {
+		t.Fatalf("recorded recycle copy %q, want a staging name", rec)
+	}
+	elsewhere := t.TempDir()
+	swapForSymlink(t, filepath.Join(bin, "library"), elsewhere)
+	e.lock.Unlock()
+	report, err := j.Recover(ctx)
+	if err != nil || !problemsAt(report, old) {
+		t.Fatalf("recover: %v %+v, want the file kept and the group closed", err, report.Problems)
+	}
+	assertContent(t, old, "old")
+	if got := opOfKind(t, e.st, "remove").Status; got != "aborted" {
+		t.Fatalf("remove op %s, want aborted", got)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("the link's target holds %v (%v), want it untouched", entries, err)
+	}
+	if r := report.Problems[len(report.Problems)-1].Reason; !strings.Contains(r, "staging file was left") {
+		t.Fatalf("refusal %q does not say the staging file was left", r)
+	}
+}

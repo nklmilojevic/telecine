@@ -1578,9 +1578,17 @@ func (j *Journal) rollForward(ctx context.Context, groupID string, ops []*op, re
 				// remove: once the op is closed nothing records it. One that
 				// cannot be removed yet leaves the op open for a retry. An op
 				// that recorded neither a staging name nor a copy's identity
-				// staged nothing, and its bin is not looked at.
+				// staged nothing, and its bin is not looked at. A bin whose
+				// folders became links or left the roots is not followed:
+				// what is there stays, and the refusal says so.
 				if o.recycle != "" && (o.recycleTmp != "" || !o.recycleID.isZero()) {
-					if err := j.removeRecycleTemp(o); err != nil {
+					err := j.removeRecycleTemp(o)
+					if errors.Is(err, ErrSymlinkInPath) || errors.Is(err, ErrOutsideRoots) {
+						p := &report.Problems[len(report.Problems)-1]
+						p.Reason += fmt.Sprintf("; its recycle staging file was left as it is: %v", err)
+						err = nil
+					}
+					if err != nil {
 						report.Problems[len(report.Problems)-1].Retry = true
 						return pending(err)
 					}
