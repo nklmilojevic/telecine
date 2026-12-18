@@ -311,7 +311,7 @@ func (c *goldenClient) snapshotRemovals() []goldenRemoval {
 type goldenWorld struct {
 	// wrap, when set, is the client the service is given in place of the
 	// recording one, which it wraps.
-	wrap func(*goldenClient) download.Client
+	wrap     func(*goldenClient) download.Client
 	t        *testing.T
 	ctx      context.Context
 	m        goldenMedia
