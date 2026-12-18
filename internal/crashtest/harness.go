@@ -52,6 +52,11 @@ type World struct {
 	// paths share a filesystem, so its planning models the boundary the
 	// scenario's FS fakes.
 	SameFilesystem func(a, b string) (bool, error)
+	// machine is the filesystem the scenario's Configure made for the
+	// first service, without abort points: the machine, which recovery and
+	// every later service after the restart meet as the crashed run left
+	// it.
+	machine fsjournal.FS
 }
 
 // Scenario is one lifecycle operation run against a fresh World.
@@ -282,10 +287,7 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	after.Store = restarted
 	// The crashed process's filesystem parks every change on its dead
 	// crasher: the restarted machine is the filesystem underneath.
-	machine := sc.machineFS(&after)
-	if machine == nil {
-		machine = fsjournal.OS{}
-	}
+	machine := after.machine
 	after.FS = machine
 	if after.CatalogBeforeRecovery, err = cataloguedPaths(ctx, restarted); err != nil {
 		return Outcome{}, nil, err
@@ -310,6 +312,9 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 	vs = append(vs, removed...)
 	verifyAt := out.Step
 	if sc.Resume {
+		// The resumed run is in progress, as Verify later sees it completed,
+		// in its argument and its world.
+		after.CrashedAt = nil
 		resumed, running, err := after.resume(ctx, sc, timeout)
 		resumeRunning = running
 		if err != nil {
@@ -317,9 +322,7 @@ func run(ctx context.Context, dir string, sc Scenario, abortAt int, timeout time
 		}
 		out.ResumeRemovals = resumed.removals
 		vs = append(vs, resumed.violations...)
-		// Verify sees a completed run, in its argument and its world.
 		verifyAt = nil
-		after.CrashedAt = nil
 	}
 	problems := early
 	if sc.Verify != nil {
@@ -401,7 +404,10 @@ func (w *World) serviceOn(st *store.Store, sc Scenario, crasher *Crasher) (*sche
 	if cfg.FS == nil {
 		cfg.FS = fsjournal.OS{}
 	}
-	cfg.FS = crasher.FS(cfg.FS)
+	if w.machine == nil {
+		w.machine = cfg.FS
+	}
+	cfg.FS = crasher.FS(w.machine)
 	w.FS = cfg.FS
 	imp := importer.New(st, stubProber{}, organizer.NewBuilder(organizer.DefaultNamingConfig()), cfg)
 	opts := []scheduler.ServiceOption{scheduler.WithFreeSpaceProvider(func(string) (int64, error) { return 1 << 40, nil })}
@@ -534,19 +540,6 @@ func reopenCopy(ctx context.Context, src, dstDir string) (*store.Store, error) {
 		return nil, fmt.Errorf("copy database WAL: %w", err)
 	}
 	return store.Open(ctx, dst)
-}
-
-// machineFS is the filesystem the scenario's Configure fakes (separate
-// devices, say), without abort points: a property of the machine, which
-// recovery after the restart meets as the crashed run did. nil is the
-// real one.
-func (sc Scenario) machineFS(w *World) fsjournal.FS {
-	if sc.Configure == nil {
-		return nil
-	}
-	cfg := importer.DefaultConfig()
-	sc.Configure(w, &cfg)
-	return cfg.FS
 }
 
 // startup runs serving's startup recovery with the importer serving builds

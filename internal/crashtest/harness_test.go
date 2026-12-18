@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nklmilojevic/telecine/internal/fsjournal"
+	"github.com/nklmilojevic/telecine/internal/importer"
 	"github.com/nklmilojevic/telecine/internal/invariants"
 	"github.com/nklmilojevic/telecine/internal/scheduler"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -311,6 +314,82 @@ func TestRestartCallbacksChangeFilesOnTheMachine(t *testing.T) {
 	for _, name := range []string{"before-recovery", "verify"} {
 		if info, err := os.Stat(filepath.Join(dir, "movies", name)); err != nil || !info.IsDir() {
 			t.Errorf("%s did not make its folder: %v", name, err)
+		}
+	}
+}
+
+// trackedFS counts the directories opened through one filesystem the
+// scenario configured.
+type trackedFS struct {
+	fsjournal.FS
+	mu     sync.Mutex
+	opened int
+}
+
+func (f *trackedFS) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	f.mu.Lock()
+	f.opened++
+	f.mu.Unlock()
+	return f.FS.OpenDir(root, rel)
+}
+
+func (f *trackedFS) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opened
+}
+
+// The filesystem a scenario configures is the machine's: the crashed run,
+// the restart's callbacks, recovery and the resumed run all use the one
+// instance, so what a stateful fake learned before the crash is there
+// after it.
+func TestTheConfiguredFilesystemIsTheSameMachineAcrossTheRestart(t *testing.T) {
+	var made []*trackedFS
+	open := func(w *World) error {
+		d, err := w.FS.OpenDir(w.Movies, ".")
+		if err != nil {
+			return err
+		}
+		return d.Close()
+	}
+	sc := Scenario{
+		Name:   "harness/restart-same-machine",
+		Resume: true,
+		Configure: func(_ *World, cfg *importer.Config) {
+			f := &trackedFS{FS: fsjournal.OS{}}
+			made = append(made, f)
+			cfg.FS = f
+		},
+		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+			if err := open(w); err != nil {
+				return err
+			}
+			return w.Store.WithTx(ctx, func(q *sqlc.Queries) error {
+				_, err := q.UpsertSetting(ctx, sqlc.UpsertSettingParams{Key: "self-test", ValueJson: "{}", UpdatedAt: ""})
+				return err
+			})
+		},
+		BeforeRecovery: func(_ context.Context, w *World, _ *store.Store, _ *Step) ([]Problem, error) {
+			return nil, open(w)
+		},
+	}
+	out, _, err := Run(context.Background(), t.TempDir(), sc, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Step == nil || len(out.Violations) != 0 {
+		t.Fatalf("crashed at %v, violations %v; want a crash at the commit and nothing else", out.Step, out.Violations)
+	}
+	if len(made) == 0 || made[0].count() < 3 {
+		var counts []int
+		for _, f := range made {
+			counts = append(counts, f.count())
+		}
+		t.Fatalf("directories opened through each configured filesystem %v, want the crashed run, the restart and the resumed run each to open one through the first", counts)
+	}
+	for i, f := range made[1:] {
+		if n := f.count(); n != 0 {
+			t.Errorf("configured filesystem %d of %d was used for %d opens, want only the first", i+2, len(made), n)
 		}
 	}
 }

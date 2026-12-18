@@ -27,12 +27,13 @@ import (
 // Verify sees it as completed.
 func TestResumeFinishesWhatTheCrashStoppedAndChecksItsRemovals(t *testing.T) {
 	r := movieRelease("ITEM", "Arrival.2016.1080p.WEB-DL.x264-GRP", -time.Hour)
-	var verifiedAt, worldCrashedAt []*Step
+	var verifiedAt, worldCrashedAt, runCrashedAt []*Step
 	sc := Scenario{
 		Name:   "harness/resume",
 		Resume: true,
 		Seed:   func(_ context.Context, w *World) error { return r.offer(w, "movies", false) },
 		Run: func(ctx context.Context, w *World, _ *scheduler.Service) error {
+			runCrashedAt = append(runCrashedAt, w.CrashedAt)
 			return w.Client.RemoveItem(ctx, r.id, true)
 		},
 		Verify: func(_ context.Context, w *World, _ *store.Store, crashedAt *Step) ([]Problem, error) {
@@ -64,6 +65,10 @@ func TestResumeFinishesWhatTheCrashStoppedAndChecksItsRemovals(t *testing.T) {
 	}
 	if out.Step == nil {
 		t.Error("the outcome lost the step the first run crashed at")
+	}
+	// Both runs are runs in progress, the resumed one too.
+	if len(runCrashedAt) != 2 || runCrashedAt[0] != nil || runCrashedAt[1] != nil {
+		t.Errorf("Run saw the world crashed at %v, want two runs in progress", runCrashedAt)
 	}
 }
 
