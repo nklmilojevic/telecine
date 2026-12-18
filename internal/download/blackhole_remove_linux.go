@@ -38,3 +38,10 @@ func systemMountBoundary(dirfd int, name string, parentDev uint64) (bool, error)
 	}
 	return unix.Mkdev(child.Dev_major, child.Dev_minor) != parentDev, nil
 }
+
+// pinFlags are the open flags that pin an entry other than a folder: a
+// path descriptor, which opens a link, a FIFO or a device without acting on
+// it and needs no permission on it.
+func pinFlags(uint32) (int, error) {
+	return unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC, nil
+}

@@ -25,6 +25,9 @@ var (
 	betweenRemovalPasses = func() {}
 	beforeStaging        = func(string) {}
 	afterStaging         = func(string) {}
+	// afterGraveMade runs between making the private folder and opening
+	// it.
+	afterGraveMade = func(string) {}
 	// mountBoundary reports whether the folder name of the folder dirfd is
 	// a mount point, or on another mount than that folder.
 	mountBoundary = systemMountBoundary
@@ -157,26 +160,39 @@ func (e errChanged) Unwrap() error {
 //
 // The watch folder and each folder on the way to the item are opened
 // without following a link, and refused unless each is the folder
-// inspected. A first pass then checks the whole item against the
-// inspection, deleting nothing: an entry added, removed or replaced, a file
-// written to since, or a mount at or in the item (a bind mount of the same
-// filesystem too, on Linux) refuses the removal.
+// inspected. A first pass then pins the whole item: it checks every entry
+// against the inspection (identity, modification time and, for a file,
+// size) and opens it, keeping it open until it is deleted. An entry added,
+// removed, replaced or written to since, a mount at or in the item (a bind
+// mount of the same filesystem too, on Linux), or a folder the service
+// cannot move (it may not write it) refuses the removal, deleting nothing.
+//
+// Identity is a device and inode number, which a filesystem may give a new
+// entry once the old one's is freed: ext4 does so at once. An open entry's
+// inode is never freed, so while an entry is pinned no other entry can
+// have its identity, and comparing identities is conclusive, on every
+// platform alike.
 //
 // The second pass deletes. A name can be replaced between a check of it
 // and an unlink of it, so no entry is unlinked where it lies: each is
-// first moved, by a rename relative to its open folder, into a private
-// folder made for the removal beside the item (on the item's own
-// filesystem, since no mount is crossed), checked there against the
-// inspection, and unlinked only if it is the entry inspected. One that is
-// not is moved back, never over whatever took its name meanwhile; if its
-// name is taken, it stays in the private folder, whose path the error
-// names. Folders are emptied before they are moved, and only of entries
-// the inspection recorded: an entry that appeared since is never deleted,
-// and leaves its folder in place, the removal stopping part-way.
+// moved, by a rename relative to its open folder, into a private folder
+// made for the removal beside the item (on the item's own filesystem,
+// since no mount is crossed), checked there against its pin, and only then
+// released and unlinked. One that is not the pinned entry is moved back,
+// never over whatever took its name meanwhile; if its name is taken, it
+// stays in the private folder, whose path the error names. A folder is
+// emptied, only of entries pinned in it, before it is moved: one that
+// gained an entry since it was pinned is not touched, and the removal
+// stops there.
+//
+// The private folder is the service's own: made 0700, and refused unless
+// the folder opened at its name is an empty folder the service owns that
+// no one else may enter. Mode bits do not keep out a process running as
+// the service's own user, or root.
 //
 // A crash leaves at most one entry, moved but not yet deleted, in the
-// private folder (named .telecine-removing-*, which the listing skips),
-// and the rest of the item where it was.
+// private folder (named .telecine-removing-*, which the listing skips and
+// telecine doctor reports), and the rest of the item where it was.
 func removePinned(it removedItem) error {
 	fd, err := unix.Open(it.watch, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -203,36 +219,38 @@ func removePinned(it removedItem) error {
 	} else if err != nil {
 		return errChanged{what: fmt.Sprintf("blackhole item %q could not be looked at (%v)", name, err)}
 	}
-	if fingerprintOfStat(&st) != it.root {
-		return errChanged{what: fmt.Sprintf("blackhole item %q is not the entry inspected", name)}
-	}
 	r := &treeRemover{listing: it.listing}
-	if it.root.dir {
-		if err := r.checkMount(dir, name); err != nil {
-			return err
-		}
-		sub, err := openPinned(dir, name, it.root.id)
-		if err != nil {
-			return r.refuse(fmt.Sprintf("blackhole item %q changed (%v)", name, err))
-		}
-		err = r.verify(sub, it.root.id)
-		_ = sub.Close()
-		if err != nil {
-			return err
-		}
+	defer r.releaseAll()
+	if err := unix.Faccessat(int(dir.Fd()), ".", unix.W_OK, unix.AT_EACCESS); err != nil {
+		return r.refuse(fmt.Sprintf("folder %q holding the blackhole item cannot be changed (%v)", dir.Name(), err))
+	}
+	root, err := r.pin(dir, name, it.root)
+	if err != nil {
+		return err
 	}
 	betweenRemovalPasses()
 	if err := r.openGrave(dir); err != nil {
 		return err
 	}
-	err = r.remove(dir, name, it.root, true)
+	err = r.remove(dir, name, root, true)
 	return errors.Join(err, r.closeGrave(dir))
+}
+
+// heldEntry is an entry of the item held open from the first pass until
+// it is deleted, with what the inspection recorded of it and, for a
+// folder, its pinned entries.
+type heldEntry struct {
+	f        *os.File
+	fp       fingerprint
+	children map[string]*heldEntry
 }
 
 // treeRemover checks and deletes an inspected item's tree.
 type treeRemover struct {
 	// listing is the inspection's record of every folder of the tree.
 	listing map[string]map[string]fingerprint
+	// pinned are the entries held open, to be released by the end.
+	pinned []*heldEntry
 	// grave is the private folder entries are moved into to be checked and
 	// deleted, graveName its name in the folder holding the item, and
 	// staged how many entries were moved into it.
@@ -247,6 +265,20 @@ type treeRemover struct {
 
 func (r *treeRemover) refuse(what string) error {
 	return errChanged{what: what, deleted: r.deleted}
+}
+
+// release closes an entry's pin.
+func (r *treeRemover) release(p *heldEntry) {
+	if p.f != nil {
+		_ = p.f.Close()
+		p.f = nil
+	}
+}
+
+func (r *treeRemover) releaseAll() {
+	for _, p := range r.pinned {
+		r.release(p)
+	}
 }
 
 // checkMount refuses descending into the folder name of dir when it is a
@@ -266,69 +298,117 @@ func (r *treeRemover) checkMount(dir *os.File, name string) error {
 	return nil
 }
 
-// verify checks the folder dir, inspected as id, and everything in it
-// against the inspection, deleting nothing.
-func (r *treeRemover) verify(dir *os.File, id string) error {
-	names, err := readNames(dir)
-	if err != nil {
-		return r.refuse(fmt.Sprintf("folder %q could not be read (%v)", dir.Name(), err))
+// pin checks the entry name of dir against what the inspection recorded of
+// it, fp, opens it and keeps it open, and for a folder does the same for
+// everything in it. It deletes nothing.
+func (r *treeRemover) pin(dir *os.File, name string, fp fingerprint) (*heldEntry, error) {
+	path := filepath.Join(dir.Name(), name)
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, r.refuse(fmt.Sprintf("%q in the blackhole item could not be looked at (%v)", path, err))
 	}
-	recorded := r.listing[id]
-	if len(names) != len(recorded) {
-		return r.refuse(fmt.Sprintf("folder %q in the blackhole item changed", dir.Name()))
+	if fingerprintOfStat(&st) != fp {
+		return nil, r.refuse(fmt.Sprintf("%q in the blackhole item is not the entry inspected", path))
 	}
-	for _, name := range names {
-		fp, ok := recorded[name]
-		if !ok {
-			return r.refuse(fmt.Sprintf("%q appeared in the blackhole item", filepath.Join(dir.Name(), name)))
-		}
-		var st unix.Stat_t
-		if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return r.refuse(fmt.Sprintf("%q in the blackhole item could not be looked at (%v)", filepath.Join(dir.Name(), name), err))
-		}
-		if fingerprintOfStat(&st) != fp {
-			return r.refuse(fmt.Sprintf("%q in the blackhole item changed", filepath.Join(dir.Name(), name)))
-		}
-		if !fp.dir {
-			continue
-		}
-		if err := r.checkMount(dir, name); err != nil {
-			return err
-		}
-		sub, err := openPinned(dir, name, fp.id)
-		if err != nil {
-			return r.refuse(fmt.Sprintf("folder %q in the blackhole item changed (%v)", filepath.Join(dir.Name(), name), err))
-		}
-		err = r.verify(sub, fp.id)
-		_ = sub.Close()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// remove deletes the entry name of dir, inspected as fp, and for a folder
-// what the inspection recorded in it first. root is the item itself.
-func (r *treeRemover) remove(dir *os.File, name string, fp fingerprint, root bool) error {
 	if fp.dir {
 		if err := r.checkMount(dir, name); err != nil {
+			return nil, err
+		}
+		// Moving a folder to another folder rewrites its "..": the service
+		// must be able to write it, as it must to delete what it holds.
+		if err := unix.Faccessat(int(dir.Fd()), name, unix.W_OK, unix.AT_EACCESS); err != nil {
+			return nil, r.refuse(fmt.Sprintf("folder %q in the blackhole item cannot be changed (%v)", path, err))
+		}
+	}
+	f, err := openEntry(dir, name, &st)
+	if err != nil {
+		return nil, r.refuse(fmt.Sprintf("%q in the blackhole item could not be opened (%v)", path, err))
+	}
+	p := &heldEntry{f: f, fp: fp}
+	r.pinned = append(r.pinned, p)
+	if err := samePinned(f, fp.id); err != nil {
+		return nil, r.refuse(fmt.Sprintf("%q in the blackhole item changed as it was opened (%v)", path, err))
+	}
+	if !fp.dir {
+		return p, nil
+	}
+	names, err := readNames(f)
+	if err != nil {
+		return nil, r.refuse(fmt.Sprintf("folder %q could not be read (%v)", path, err))
+	}
+	recorded := r.listing[fp.id]
+	if len(names) != len(recorded) {
+		return nil, r.refuse(fmt.Sprintf("folder %q in the blackhole item changed", path))
+	}
+	p.children = make(map[string]*heldEntry, len(names))
+	for _, child := range names {
+		cfp, ok := recorded[child]
+		if !ok {
+			return nil, r.refuse(fmt.Sprintf("%q appeared in the blackhole item", filepath.Join(path, child)))
+		}
+		cp, err := r.pin(f, child, cfp)
+		if err != nil {
+			return nil, err
+		}
+		p.children[child] = cp
+	}
+	return p, nil
+}
+
+// openEntry opens the entry name of dir, whose stat result st is, as a pin:
+// a folder for reading, anything else without following a link and
+// without blocking (openEntryPlatform).
+func openEntry(dir *os.File, name string, st *unix.Stat_t) (*os.File, error) {
+	flags := unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		var err error
+		if flags, err = pinFlags(st.Mode); err != nil {
+			return nil, err
+		}
+	}
+	fd, err := unix.Openat(int(dir.Fd()), name, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name)), nil
+}
+
+// remove deletes the entry name of dir, pinned as p, and for a folder its
+// pinned entries first. root is the item itself.
+func (r *treeRemover) remove(dir *os.File, name string, p *heldEntry, root bool) error {
+	path := filepath.Join(dir.Name(), name)
+	if p.fp.dir {
+		// Checked again: a mount made over the folder since it was pinned.
+		if err := r.checkMount(dir, name); err != nil {
 			return err
 		}
-		sub, err := openPinned(dir, name, fp.id)
+		names, err := readNames(p.f)
 		if err != nil {
-			return r.refuse(fmt.Sprintf("folder %q in the blackhole item changed (%v)", filepath.Join(dir.Name(), name), err))
+			return r.refuse(fmt.Sprintf("folder %q could not be read (%v)", path, err))
 		}
-		err = r.removeContents(sub, fp.id)
-		_ = sub.Close()
-		if err != nil {
-			return err
+		// An entry not pinned here appeared since the first pass (a
+		// downloader writing a partial file, say): nothing in this folder
+		// is deleted.
+		for _, n := range names {
+			if _, ok := p.children[n]; !ok {
+				return r.refuse(fmt.Sprintf("%q appeared in the blackhole item after it was checked and is kept", filepath.Join(path, n)))
+			}
+		}
+		for _, n := range names {
+			if err := r.remove(p.f, n, p.children[n], false); err != nil {
+				return err
+			}
 		}
 	}
 	beforeStaging(name)
 	staged := fmt.Sprintf("%d", r.staged)
 	r.staged++
-	if err := unix.Renameat(int(dir.Fd()), name, int(r.grave.Fd()), staged); err != nil {
+	err := renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+	if errors.Is(err, errors.ErrUnsupported) {
+		// The private folder is the service's own and the staged name new.
+		err = unix.Renameat(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+	}
+	if err != nil {
 		var left unix.Stat_t
 		if errors.Is(err, unix.ENOENT) && errors.Is(unix.Fstatat(int(dir.Fd()), name, &left, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
 			if root && !r.deleted {
@@ -339,51 +419,44 @@ func (r *treeRemover) remove(dir *os.File, name string, fp fingerprint, root boo
 		}
 		// The entry is still there: the move failed for another reason,
 		// the private folder being removed meanwhile among them.
-		return r.refuse(fmt.Sprintf("%q could not be moved aside to be deleted (%v)", filepath.Join(dir.Name(), name), err))
+		return r.refuse(fmt.Sprintf("%q could not be moved aside to be deleted (%v)", path, err))
 	}
 	afterStaging(name)
 	var st unix.Stat_t
-	if err := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || fingerprintOfStat(&st) != fp {
-		// Not the entry inspected: something took its name since.
+	if err := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || !p.matches(&st) {
+		// Not the pinned entry: something took its name since.
 		return r.putBack(dir, name, staged, "was replaced after it was checked")
 	}
+	// Released before the unlink: a file still open when it is unlinked
+	// on NFS is renamed to a .nfs name in its folder rather than deleted.
+	r.release(p)
 	flags := 0
-	if fp.dir {
+	if p.fp.dir {
 		flags = unix.AT_REMOVEDIR
 	}
 	if err := unix.Unlinkat(int(r.grave.Fd()), staged, flags); err != nil {
-		// A folder something was added to since it was emptied, or an
-		// entry that cannot be deleted: it goes back where it was.
+		// A folder something was added to through a handle held from
+		// before, or an entry that cannot be deleted: it goes back.
 		return r.putBack(dir, name, staged, fmt.Sprintf("could not be deleted (%v)", err))
 	}
 	r.deleted = true
 	return nil
 }
 
-// removeContents deletes the entries the inspection recorded in the folder
-// dir, inspected as id. An entry it did not record is never deleted, and
-// stops the removal once the recorded ones are gone.
-func (r *treeRemover) removeContents(dir *os.File, id string) error {
-	names, err := readNames(dir)
-	if err != nil {
-		return r.refuse(fmt.Sprintf("folder %q could not be read (%v)", dir.Name(), err))
+// matches reports whether st, the stat result of an entry, is the pinned
+// entry: its identity, which no other entry can have while the pin holds
+// it, and for anything but a folder the size and modification time
+// inspected, so one written to since is not. A folder's own time changes as
+// it is emptied.
+func (p *heldEntry) matches(st *unix.Stat_t) bool {
+	if p.f == nil || samePinned(p.f, statID(st)) != nil {
+		return false
 	}
-	recorded := r.listing[id]
-	var appeared []string
-	for _, name := range names {
-		fp, ok := recorded[name]
-		if !ok {
-			appeared = append(appeared, name)
-			continue
-		}
-		if err := r.remove(dir, name, fp, false); err != nil {
-			return err
-		}
+	got := fingerprintOfStat(st)
+	if p.fp.dir {
+		return got.dir
 	}
-	if len(appeared) > 0 {
-		return r.refuse(fmt.Sprintf("%q appeared in the blackhole item after it was checked and is kept", filepath.Join(dir.Name(), appeared[0])))
-	}
-	return nil
+	return got == p.fp
 }
 
 // putBack moves the entry staged back to name in dir, never over an entry
@@ -399,22 +472,47 @@ func (r *treeRemover) putBack(dir *os.File, name, staged, why string) error {
 }
 
 // openGrave makes the private folder entries are moved into, in the folder
-// dir holding the item.
+// dir holding the item, and refuses one that, once opened, is not an empty
+// folder the service owns that no one else may enter.
 func (r *treeRemover) openGrave(dir *os.File) error {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return r.refuse(fmt.Sprintf("no name for a private folder (%v)", err))
 	}
 	r.graveName = ".telecine-removing-" + hex.EncodeToString(b[:])
+	path := filepath.Join(dir.Name(), r.graveName)
 	if err := unix.Mkdirat(int(dir.Fd()), r.graveName, 0o700); err != nil {
-		return r.refuse(fmt.Sprintf("private folder %q could not be made (%v)", filepath.Join(dir.Name(), r.graveName), err))
+		return r.refuse(fmt.Sprintf("private folder %q could not be made (%v)", path, err))
 	}
+	afterGraveMade(path)
 	fd, err := unix.Openat(int(dir.Fd()), r.graveName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		_ = unix.Unlinkat(int(dir.Fd()), r.graveName, unix.AT_REMOVEDIR)
-		return r.refuse(fmt.Sprintf("private folder %q could not be opened (%v)", filepath.Join(dir.Name(), r.graveName), err))
+		return r.refuse(fmt.Sprintf("private folder %q could not be opened (%v)", path, err))
 	}
-	r.grave = os.NewFile(uintptr(fd), filepath.Join(dir.Name(), r.graveName))
+	grave := os.NewFile(uintptr(fd), path)
+	var st unix.Stat_t
+	err = unix.Fstat(fd, &st)
+	switch {
+	case err != nil:
+	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+		err = errors.New("not a folder")
+	case int(st.Uid) != unix.Geteuid():
+		err = fmt.Errorf("owned by user %d", st.Uid)
+	case st.Mode&0o077 != 0:
+		err = fmt.Errorf("mode %o lets others in", st.Mode&0o7777)
+	}
+	if err == nil {
+		var names []string
+		if names, err = readNames(grave); err == nil && len(names) > 0 {
+			err = fmt.Errorf("holds %q", names[0])
+		}
+	}
+	if err != nil {
+		_ = grave.Close()
+		// Not the folder made: whatever it is stays.
+		return r.refuse(fmt.Sprintf("private folder %q is not the service's own (%v)", path, err))
+	}
+	r.grave = grave
 	return nil
 }
 
@@ -456,7 +554,7 @@ func openPinned(dir *os.File, name, id string) (*os.File, error) {
 	return f, nil
 }
 
-// samePinned refuses an open folder whose identity is not id.
+// samePinned refuses an open entry whose identity is not id.
 func samePinned(f *os.File, id string) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
@@ -476,8 +574,9 @@ func statID(st *unix.Stat_t) string {
 // fingerprintOfStat is the fingerprint of a stat result, as fingerprintOf
 // gives it for the same entry's os.FileInfo.
 func fingerprintOfStat(st *unix.Stat_t) fingerprint {
+	mtime := time.Unix(st.Mtim.Unix()).UnixNano()
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-		return fingerprint{id: statID(st), dir: true}
+		return fingerprint{id: statID(st), dir: true, mtime: mtime}
 	}
-	return fingerprint{id: statID(st), size: st.Size, mtime: time.Unix(st.Mtim.Unix()).UnixNano()}
+	return fingerprint{id: statID(st), size: st.Size, mtime: mtime}
 }

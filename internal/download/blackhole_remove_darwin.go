@@ -1,6 +1,8 @@
 package download
 
 import (
+	"fmt"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -20,4 +22,17 @@ func systemMountBoundary(dirfd int, name string, parentDev uint64) (bool, error)
 		return false, err
 	}
 	return uint64(st.Dev) != parentDev, nil //nolint:gosec // Dev is int32 on macOS, never negative
+}
+
+// pinFlags are the open flags that pin an entry other than a folder: a link
+// itself (O_SYMLINK), or a file or FIFO for reading without blocking. A
+// device or socket is not opened: opening a device can act on it.
+func pinFlags(mode uint16) (int, error) {
+	switch mode & unix.S_IFMT {
+	case unix.S_IFLNK:
+		return unix.O_RDONLY | unix.O_SYMLINK | unix.O_CLOEXEC, nil
+	case unix.S_IFREG, unix.S_IFIFO:
+		return unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_CLOEXEC, nil
+	}
+	return 0, fmt.Errorf("mode %o cannot be opened safely", mode)
 }

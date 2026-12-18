@@ -185,8 +185,10 @@ type removedItem struct {
 }
 
 // fingerprint is an entry as inspected: its identity on disk, whether it
-// is a folder and, for anything else, its size and modification time, so a
-// file written to again since is not taken for the one inspected.
+// is a folder, its modification time and, for anything else, its size, so
+// a file written to again since, or an entry replaced by one given the same
+// identity once the original's was freed, is not taken for the one
+// inspected.
 type fingerprint struct {
 	id    string
 	dir   bool
@@ -196,7 +198,7 @@ type fingerprint struct {
 
 func fingerprintOf(info os.FileInfo) fingerprint {
 	if info.IsDir() {
-		return fingerprint{id: identity(info), dir: true}
+		return fingerprint{id: identity(info), dir: true, mtime: info.ModTime().UnixNano()}
 	}
 	return fingerprint{id: identity(info), size: info.Size(), mtime: info.ModTime().UnixNano()}
 }

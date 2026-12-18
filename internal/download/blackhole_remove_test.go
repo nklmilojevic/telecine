@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/domain"
+	"golang.org/x/sys/unix"
 )
 
 // pinnedWorld is a blackhole watching dir/watch, a link to dir/downloads,
@@ -197,6 +198,7 @@ func resetRemovalSeams(t *testing.T) {
 		betweenRemovalPasses = func() {}
 		beforeStaging = func(string) {}
 		afterStaging = func(string) {}
+		afterGraveMade = func(string) {}
 		mountBoundary = systemMountBoundary
 		readMountInfo = systemMountInfo
 	})
@@ -246,17 +248,23 @@ func TestAFileAddedToAnItemAfterItsCheckRefusesTheRemoval(t *testing.T) {
 }
 
 // A file added once the check passed, while the item is deleted, is never
-// deleted: the removal stops part-way, keeping it and its folder.
+// deleted, and nothing in its folder is: the removal is refused, keeping
+// it and what the folder held, a partial file above all.
 func TestAFileAddedWhileTheItemIsDeletedIsKept(t *testing.T) {
-	w := newPinnedWorld(t)
-	resetRemovalSeams(t)
-	betweenRemovalPasses = func() { writeTestFile(t, w.item("sample.nfo"), "new") }
-	err := w.remove()
-	if err == nil || RemovalRefused(err) {
-		t.Fatalf("removal: %v, want it cut short", err)
+	for _, added := range []string{"sample.nfo", "movie.mkv.part"} {
+		t.Run(added, func(t *testing.T) {
+			w := newPinnedWorld(t)
+			resetRemovalSeams(t)
+			betweenRemovalPasses = func() { writeTestFile(t, w.item(added), "new") }
+			err := w.remove()
+			if !errors.Is(err, ErrItemNotReady) || !errors.Is(err, ErrNothingRemoved) {
+				t.Fatalf("removal: %v, want it refused with nothing removed", err)
+			}
+			wantContent(t, w.item(added), "new")
+			wantContent(t, w.item("movie.mkv"), "x")
+			w.noGrave(t)
+		})
 	}
-	wantContent(t, w.item("sample.nfo"), "new")
-	w.noGrave(t)
 }
 
 // A file written to again after the check, in place, is not the file
@@ -468,7 +476,14 @@ func TestARemovalSaysWhetherItRemovedAnything(t *testing.T) {
 
 	w = newPinnedWorld(t)
 	writeTestFile(t, w.item("a.nfo"), "a")
-	betweenRemovalPasses = func() { writeTestFile(t, w.item("z.new"), "new") }
+	// Once one file is deleted, an entry appears beside it: the folder
+	// cannot be removed, and the removal stops part-way.
+	staged := 0
+	beforeStaging = func(string) {
+		if staged++; staged == 2 {
+			writeTestFile(t, w.item("z.new"), "new")
+		}
+	}
 	if err := w.remove(); err == nil || errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
 		t.Fatalf("removal stopped part-way: %v, want a failure that removed part of the item", err)
 	}
@@ -544,4 +559,105 @@ func TestAReplacementWhoseNameIsTakenAgainIsKeptInThePrivateFolder(t *testing.T)
 	if !strings.Contains(err.Error(), kept) {
 		t.Errorf("error %q does not name %s", err, kept)
 	}
+}
+
+// What the removal's identity check rests on, on every platform: while an
+// entry is held open its inode is not freed, so an entry made in its place
+// never has its identity, even on a filesystem that gives a freed inode
+// number out again at once (ext4 does).
+func TestAnEntryHeldOpenKeepsItsIdentityFromAReplacement(t *testing.T) {
+	dir := t.TempDir()
+	parent, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = parent.Close() }()
+	for _, folder := range []bool{true, false} {
+		name := "entry"
+		make := func() {
+			if folder {
+				if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			writeTestFile(t, filepath.Join(dir, name), "")
+		}
+		make()
+		var st unix.Stat_t
+		if err := unix.Fstatat(int(parent.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			t.Fatal(err)
+		}
+		held, err := openEntry(parent, name, &st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &heldEntry{f: held, fp: fingerprintOfStat(&st)}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+		make()
+		var now unix.Stat_t
+		if err := unix.Fstatat(int(parent.Fd()), name, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			t.Fatal(err)
+		}
+		if p.matches(&now) {
+			t.Errorf("folder %v: the replacement %s matches the entry held open", folder, statID(&now))
+		}
+		_ = held.Close()
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A private folder replaced between being made and being opened (by
+// another service that may change the folder holding the item) is not
+// used: nothing is moved into it or deleted, and it stays.
+func TestAPrivateFolderReplacedBeforeItIsOpenedIsNotUsed(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	var replaced string
+	afterGraveMade = func(path string) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		replaced = path
+	}
+	err := w.remove()
+	if !errors.Is(err, ErrNothingRemoved) || !RemovalRefused(err) {
+		t.Fatalf("removal: %v, want it refused with nothing removed", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+	if entries, err := os.ReadDir(replaced); err != nil || len(entries) != 0 {
+		t.Fatalf("replacement folder: %v, %v; want it kept, empty", entries, err)
+	}
+}
+
+// A folder in the item the service may not write cannot be moved aside to
+// be deleted: the removal is refused before anything is deleted, a
+// removable entry beside it included.
+func TestAFolderTheServiceCannotChangeRefusesTheRemovalFirst(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root changes any folder")
+	}
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	locked := w.item("locked")
+	if err := os.Mkdir(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	err := w.remove()
+	if !errors.Is(err, ErrNothingRemoved) || !RemovalRefused(err) {
+		t.Fatalf("removal: %v, want it refused with nothing removed", err)
+	}
+	wantContent(t, w.item("movie.mkv"), "x")
+	w.noGrave(t)
 }
