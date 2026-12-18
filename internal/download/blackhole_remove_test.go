@@ -554,7 +554,7 @@ func TestAReplacementWhoseNameIsTakenAgainIsKeptInThePrivateFolder(t *testing.T)
 	if len(graves) != 1 {
 		t.Fatalf("private folders %v, want the one kept", graves)
 	}
-	kept := filepath.Join(graves[0], "0")
+	kept := filepath.Join(graves[0], "movie.mkv")
 	wantContent(t, kept, "replacement")
 	if !strings.Contains(err.Error(), kept) {
 		t.Errorf("error %q does not name %s", err, kept)

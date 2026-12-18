@@ -192,7 +192,8 @@ func (e errChanged) Unwrap() error {
 //
 // A crash leaves at most one entry, moved but not yet deleted, in the
 // private folder (named .telecine-removing-*, which the listing skips and
-// telecine doctor reports), and the rest of the item where it was.
+// telecine doctor reports), under its own name, and the rest of the item
+// where it was.
 func removePinned(it removedItem) error {
 	fd, err := unix.Open(it.watch, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -253,7 +254,7 @@ type treeRemover struct {
 	pinned []*heldEntry
 	// grave is the private folder entries are moved into to be checked and
 	// deleted, graveName its name in the folder holding the item, and
-	// staged how many entries were moved into it.
+	// staged how many entries had to be staged under a numbered name.
 	grave     *os.File
 	graveName string
 	staged    int
@@ -401,11 +402,18 @@ func (r *treeRemover) remove(dir *os.File, name string, p *heldEntry, root bool)
 		}
 	}
 	beforeStaging(name)
-	staged := fmt.Sprintf("%d", r.staged)
-	r.staged++
+	// Staged under its own name, so an entry a crash leaves in the
+	// private folder says what it was; under a numbered one when an entry
+	// kept there already has the name.
+	staged := name
 	err := renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+	if errors.Is(err, unix.EEXIST) {
+		staged = fmt.Sprintf("%s.%d", name, r.staged)
+		r.staged++
+		err = renameNoReplace(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+	}
 	if errors.Is(err, errors.ErrUnsupported) {
-		// The private folder is the service's own and the staged name new.
+		// The private folder is the service's own, and the name is free.
 		err = unix.Renameat(int(dir.Fd()), name, int(r.grave.Fd()), staged)
 	}
 	if err != nil {
