@@ -2,6 +2,7 @@ package download
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -240,5 +241,161 @@ func TestABlackholeItemBelowAMountedCategoryRootRemovesNothing(t *testing.T) {
 	t.Cleanup(func() { statPath = os.Stat })
 	if err := CheckRemovalOutsideRoots(cfg, id, []string{library}); !errors.Is(err, ErrWatchFolderInLibrary) {
 		t.Fatalf("an item below a library root mounted from its category: %v, want it refused", err)
+	}
+}
+
+// A watch folder mounted from a folder of a library root, which nothing
+// catalogued names, shares no path or ancestor with the root on this
+// side: the mounts say both show one filesystem, the watch folder inside
+// the root, so its items are not removed. So is an item holding a mount
+// of the library.
+func TestABlackholeWatchingAMountedFolderOfTheLibraryRemovesNothing(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "black hole")
+	library := filepath.Join(dir, "library")
+	inItem := filepath.Join(watch, "Dune.2021.1080p", "extras")
+	for _, d := range []string{filepath.Join(watch, "Arrival.2016.1080p"), inItem, library} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	esc := func(p string) string { return strings.ReplaceAll(p, " ", `\040`) }
+	table := func(watchDev, watchRoot string, more ...string) func() ([]byte, error) {
+		lines := []string{
+			"1 0 0:30 / / rw - overlay overlay rw",
+			"20 1 8:1 /data/media/movies " + esc(library) + " rw - ext4 /dev/sda1 rw",
+			"21 1 " + watchDev + " " + watchRoot + " " + esc(watch) + " rw - ext4 /dev/sda1 rw",
+		}
+		return func() ([]byte, error) { return []byte(strings.Join(append(lines, more...), "\n") + "\n"), nil }
+	}
+	t.Cleanup(func() { readMountInfo = systemMountInfo })
+	cfg := domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: watch, WatchFolder: watch, Protocol: domain.ProtocolTorrent}}
+	roots := []string{library}
+
+	readMountInfo = table("8:1", "/data/media/movies/incoming")
+	for _, id := range []string{"Arrival.2016.1080p", ""} {
+		if err := CheckRemovalOutsideRoots(cfg, id, roots); !errors.Is(err, ErrWatchFolderInLibrary) {
+			t.Errorf("item %q of a watch folder mounted from inside the library root: %v, want it refused", id, err)
+		}
+	}
+	readMountInfo = table("8:1", "/data/media")
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", roots); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Errorf("a watch folder mounted from the folder holding the library root: %v, want it refused", err)
+	}
+	for name, read := range map[string]func() ([]byte, error){
+		"from a folder beside the library":   table("8:1", "/data/downloads"),
+		"from another filesystem":            table("8:2", "/data/media/movies/incoming"),
+		"from a folder sharing a name start": table("8:1", "/data/media/movies-incoming"),
+	} {
+		readMountInfo = read
+		if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", roots); err != nil {
+			t.Errorf("a watch folder mounted %s: %v", name, err)
+		}
+	}
+	// A folder in one item is mounted from the library: removing that item
+	// deletes through the mount; removing another does not.
+	readMountInfo = table("8:1", "/data/downloads", "22 21 8:1 /data/media/movies/Dune\\040(2021) "+esc(inItem)+" rw - ext4 /dev/sda1 rw")
+	if err := CheckRemovalOutsideRoots(cfg, "Dune.2021.1080p", roots); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Errorf("an item holding a mount of the library: %v, want it refused", err)
+	}
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", roots); err != nil {
+		t.Errorf("an item beside the one holding the mount: %v", err)
+	}
+	// Mounts that cannot be read cannot rule it out.
+	readMountInfo = func() ([]byte, error) { return nil, fs.ErrPermission }
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", roots); !errors.Is(err, ErrWatchFolderInLibrary) || !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("unreadable mounts: %v, want the removal refused as uninspected", err)
+	}
+}
+
+// A library path that exists but cannot be looked at could lead anywhere,
+// into the item too: the removal is refused as uninspected. One that does
+// not exist leads nowhere and refuses nothing.
+func TestALibraryPathThatCannotBeResolvedBlocksTheRemoval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root searches every directory")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	item := filepath.Join(watch, "Arrival.2016.1080p")
+	locked := filepath.Join(dir, "locked")
+	for _, d := range []string{item, locked} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(locked, "movies")
+	if err := os.Symlink(item, alias); err != nil {
+		t.Fatal(err)
+	}
+	cfg := domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: watch, WatchFolder: watch, Protocol: domain.ProtocolTorrent}}
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{alias}); !errors.Is(err, ErrWatchFolderInLibrary) {
+		t.Fatalf("a library alias into the item: %v, want it refused", err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	err = CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{alias})
+	if !errors.Is(err, ErrWatchFolderInLibrary) || !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), "could not be inspected") {
+		t.Fatalf("the same alias below a folder that cannot be searched: %v, want it refused as uninspected", err)
+	}
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", []string{filepath.Join(dir, "gone", "movies")}); err != nil {
+		t.Fatalf("a library root that does not exist: %v", err)
+	}
+}
+
+// One removal looks at each path once, however many catalogued folders
+// share it or its parents: a large library does not multiply the lookups
+// a queue removal makes while it holds off the poll.
+func TestARemovalLooksAtEachPathOnce(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch := filepath.Join(dir, "watch")
+	library := filepath.Join(dir, "library")
+	if err := os.MkdirAll(filepath.Join(watch, "Arrival.2016.1080p", "Subs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var roots []string
+	for i := range 50 {
+		folder := filepath.Join(library, fmt.Sprintf("Movie %d (2016)", i))
+		if err := os.MkdirAll(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		roots = append(roots, folder, folder, library)
+	}
+	stats := map[string]int{}
+	statPath = func(p string) (os.FileInfo, error) {
+		stats[p]++
+		return os.Stat(p)
+	}
+	t.Cleanup(func() { statPath = os.Stat })
+	cfg := domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole,
+		Settings: domain.BlackholeSettings{Folder: watch, WatchFolder: watch, Protocol: domain.ProtocolTorrent}}
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", roots); err != nil {
+		t.Fatal(err)
+	}
+	for p, n := range stats {
+		if n > 1 {
+			t.Errorf("%s looked at %d times in one removal", p, n)
+		}
+	}
+	// A second removal looks again: nothing is kept between decisions.
+	clear(stats)
+	if err := CheckRemovalOutsideRoots(cfg, "Arrival.2016.1080p", roots); err != nil {
+		t.Fatal(err)
+	}
+	if stats[library] != 1 {
+		t.Errorf("the second removal looked at the library %d times, want once", stats[library])
 	}
 }

@@ -38,9 +38,12 @@ func RemovesFilesItself(cfg domain.DownloadClientConfig) bool {
 // a relative or differently cased spelling of a root is caught too, and so
 // is a root mounted from a folder inside the item, or from the category
 // folder holding it: removing it deletes its whole tree, whatever another
-// path shows of it. An item tree that cannot
-// be inspected is refused; the rest of the watch folder is not the
-// removal's.
+// path shows of it. Where the system says what each mount shows of its
+// filesystem, the watch folder and the item are compared with the roots
+// there too, so a watch folder mounted from a folder of the library is
+// caught though no path or ancestor on this side shares it. An item tree,
+// or a library path, that cannot be inspected is refused; the rest of the
+// watch folder is not the removal's.
 func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string, roots []string) error {
 	if !RemovesFilesItself(cfg) {
 		return nil
@@ -53,23 +56,31 @@ func CheckRemovalOutsideRoots(cfg domain.DownloadClientConfig, downloadID string
 	if watch == "" {
 		return nil
 	}
-	watchForms, err := resolvedForms(watch)
+	in := &inspection{stats: map[string]statResult{}}
+	watchForms, err := in.resolvedForms(watch)
 	if err != nil {
 		return uninspected{fmt.Sprintf("blackhole watch folder %q", watch), err}
 	}
-	tree, holders, err := itemFolderIdentities(watch, strings.TrimSpace(downloadID))
+	it, err := in.item(watch, strings.TrimSpace(downloadID))
 	if err != nil {
 		return uninspected{fmt.Sprintf("blackhole item %q in watch folder %q", downloadID, watch), err}
 	}
+	removed, err := in.removedOrigins(watchForms, it.target)
+	if err != nil {
+		return uninspected{fmt.Sprintf("the mounts of blackhole watch folder %q", watch), err}
+	}
+	seen := map[string]bool{}
 	for _, root := range roots {
-		if strings.TrimSpace(root) == "" {
+		root = strings.TrimSpace(root)
+		if root == "" || seen[root] {
 			continue
 		}
-		rootForms, err := resolvedForms(root)
+		seen[root] = true
+		hit, err := in.reaches(watchForms, it, removed, root)
 		if err != nil {
 			return uninspected{fmt.Sprintf("library root %q", root), err}
 		}
-		if overlaps(watchForms, rootForms) || reachesInto(rootForms, tree) || isOneOf(rootForms, holders) {
+		if hit {
 			return fmt.Errorf("%w: %w: blackhole watch folder %q overlaps library root %q; its items are not removed", ErrInvalidConfig, ErrWatchFolderInLibrary, watch, root)
 		}
 	}
@@ -93,34 +104,76 @@ func (e uninspected) Unwrap() []error { return []error{ErrWatchFolderInLibrary, 
 // statPath stats a library path and its parent folders on disk.
 var statPath = os.Stat
 
-// itemFolderIdentities are the identities on disk of every folder in the
-// tree that removing the item id deletes, found as RemoveItem finds it, and
-// of the folders between it and the watch folder (its category), which
-// hold it. A watch folder that does not exist yet, or holds no such item,
-// has none.
-func itemFolderIdentities(watch, id string) (tree, holders map[string]bool, _ error) {
-	tree, holders = map[string]bool{}, map[string]bool{}
+// statResult is what statPath gave for a path.
+type statResult struct {
+	info os.FileInfo
+	err  error
+}
+
+// inspection is one removal's look at the disk: each path is statted once
+// however many roots ask about it. Nothing outlives the decision.
+type inspection struct {
+	stats    map[string]statResult
+	mounts   []mountEntry
+	mountErr error
+	mounted  bool
+}
+
+// stat stats p, or says it does not exist; any other failure is an error,
+// so a path that cannot be looked at is never taken for one that is apart.
+func (in *inspection) stat(p string) (os.FileInfo, error) {
+	r, ok := in.stats[p]
+	if !ok {
+		r.info, r.err = statPath(p)
+		in.stats[p] = r
+	}
+	if missing(r.err) {
+		return nil, nil
+	}
+	return r.info, r.err
+}
+
+// missing reports a path that does not exist: it, or a folder on the way
+// to it, is not there.
+func missing(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// removedItem is what removing an item deletes: the entry of the watch
+// folder (none when it holds no such item), the identities on disk of every
+// folder in its tree, and of the folders between it and the watch folder
+// (its category), which hold it.
+type removedItem struct {
+	target        string
+	tree, holders map[string]bool
+}
+
+// item finds the tree removing the item id deletes, as RemoveItem finds it.
+// A watch folder that does not exist yet, or holds no such item, has none.
+func (in *inspection) item(watch, id string) (removedItem, error) {
+	it := removedItem{tree: map[string]bool{}, holders: map[string]bool{}}
 	if id == "" {
-		return tree, holders, nil
+		return it, nil
 	}
 	resolved, err := filepath.EvalSymlinks(filepath.Clean(watch))
 	if errors.Is(err, fs.ErrNotExist) {
-		return tree, holders, nil
+		return it, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return removedItem{}, err
 	}
 	target, err := removalTarget(resolved, id)
 	if err != nil || target == "" {
-		return tree, holders, err
+		return it, err
 	}
+	it.target = target
 	for p := filepath.Dir(target); within(p, resolved) && p != resolved; p = filepath.Dir(p) {
 		info, err := os.Stat(p)
 		if err != nil {
-			return nil, nil, err
+			return removedItem{}, err
 		}
 		if id := identity(info); id != "" {
-			holders[id] = true
+			it.holders[id] = true
 		}
 	}
 	err = filepath.WalkDir(target, func(_ string, d fs.DirEntry, err error) error {
@@ -135,38 +188,76 @@ func itemFolderIdentities(watch, id string) (tree, holders map[string]bool, _ er
 			return err
 		}
 		if id := identity(info); id != "" {
-			tree[id] = true
+			it.tree[id] = true
 		}
 		return nil
 	})
-	return tree, holders, err
+	if err != nil {
+		return removedItem{}, err
+	}
+	return it, nil
+}
+
+// reaches reports whether removing the item can delete what the library
+// root shows: the watch folder overlaps it, the item's tree or a folder
+// holding the item is it on disk, or their filesystems' own paths overlap.
+func (in *inspection) reaches(watchForms []string, it removedItem, removed []origin, root string) (bool, error) {
+	rootForms, err := in.resolvedForms(root)
+	if err != nil {
+		return false, err
+	}
+	for _, check := range []func() (bool, error){
+		func() (bool, error) { return in.overlaps(watchForms, rootForms) },
+		func() (bool, error) { return in.reachesInto(rootForms, it.tree) },
+		func() (bool, error) { return in.isOneOf(rootForms, it.holders) },
+		func() (bool, error) { return in.sharesOrigin(rootForms, removed) },
+	} {
+		if hit, err := check(); hit || err != nil {
+			return hit, err
+		}
+	}
+	return false, nil
 }
 
 // isOneOf reports whether a library path is on disk one of the folders
 // that hold a removed item: removing the item deletes files it shows.
-func isOneOf(forms []string, holders map[string]bool) bool {
+func (in *inspection) isOneOf(forms []string, holders map[string]bool) (bool, error) {
+	if len(holders) == 0 {
+		return false, nil
+	}
 	for _, f := range forms {
-		if info, err := statPath(filepath.Clean(f)); err == nil && holders[identity(info)] {
-			return true
+		info, err := in.stat(filepath.Clean(f))
+		if err != nil {
+			return false, err
+		}
+		if info != nil && holders[identity(info)] {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // reachesInto reports whether a library path, or a folder holding it, is
 // on disk one of the folders a watch folder's removals reach.
-func reachesInto(forms []string, tree map[string]bool) bool {
+func (in *inspection) reachesInto(forms []string, tree map[string]bool) (bool, error) {
+	if len(tree) == 0 {
+		return false, nil
+	}
 	for _, f := range forms {
 		for p := filepath.Clean(f); ; p = filepath.Dir(p) {
-			if info, err := statPath(p); err == nil && tree[identity(info)] {
-				return true
+			info, err := in.stat(p)
+			if err != nil {
+				return false, err
+			}
+			if info != nil && tree[identity(info)] {
+				return true, nil
 			}
 			if filepath.Dir(p) == p {
 				break
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 // identity is a file's device and inode, or "" where the platform gives
@@ -181,26 +272,37 @@ func identity(info os.FileInfo) string {
 // overlaps reports whether any form of a is, holds or lies inside any form
 // of b: by whole path components, or by the identity of the directories on
 // disk along either path.
-func overlaps(a, b []string) bool {
+func (in *inspection) overlaps(a, b []string) (bool, error) {
 	for _, x := range a {
 		for _, y := range b {
-			if within(x, y) || within(y, x) || withinOnDisk(x, y) || withinOnDisk(y, x) {
-				return true
+			if within(x, y) || within(y, x) {
+				return true, nil
+			}
+			for _, pair := range [][2]string{{x, y}, {y, x}} {
+				if hit, err := in.withinOnDisk(pair[0], pair[1]); hit || err != nil {
+					return hit, err
+				}
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 // resolvedForms are p made absolute and cleaned and, when it exists, with
-// symlinks resolved.
-func resolvedForms(p string) ([]string, error) {
+// symlinks resolved. A path that exists but cannot be resolved is an
+// error: where it leads is unknown.
+func (in *inspection) resolvedForms(p string) ([]string, error) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return nil, err
 	}
 	out := []string{abs}
-	if r, err := filepath.EvalSymlinks(abs); err == nil && r != abs {
+	r, err := filepath.EvalSymlinks(abs)
+	switch {
+	case missing(err):
+	case err != nil:
+		return nil, err
+	case r != abs:
 		out = append(out, r)
 	}
 	return out, nil
@@ -214,17 +316,21 @@ func within(path, dir string) bool {
 
 // withinOnDisk reports whether the directory at dir, as it exists now, is
 // path or one of its parent folders.
-func withinOnDisk(path, dir string) bool {
-	d, err := os.Stat(dir)
-	if err != nil {
-		return false
+func (in *inspection) withinOnDisk(path, dir string) (bool, error) {
+	d, err := in.stat(dir)
+	if err != nil || d == nil {
+		return false, err
 	}
 	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
-		if info, err := os.Stat(p); err == nil && os.SameFile(info, d) {
-			return true
+		info, err := in.stat(p)
+		if err != nil {
+			return false, err
+		}
+		if info != nil && os.SameFile(info, d) {
+			return true, nil
 		}
 		if filepath.Dir(p) == p {
-			return false
+			return false, nil
 		}
 	}
 }
