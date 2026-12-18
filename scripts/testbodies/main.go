@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -201,11 +202,18 @@ func isTestFile(name string) bool {
 // platforms are the supported builds a test file can run on: Linux and
 // macOS on amd64 and arm64, with and without cgo, and each with the race
 // detector, as make test and CI run go test -race, except Linux race builds
-// without cgo, which go test refuses.
-var platforms = func() []build.Context {
+// without cgo, which go test refuses. Each has the experiments the
+// toolchain enables by default for its target and its architecture's
+// baseline feature level, as go sets them when neither GOEXPERIMENT nor
+// GOAMD64/GOARM64 is set.
+var platforms = sync.OnceValues(func() ([]build.Context, error) {
 	var out []build.Context
 	for _, goos := range []string{"linux", "darwin"} {
 		for _, goarch := range []string{"amd64", "arm64"} {
+			tags, err := defaultToolTags(goos, goarch)
+			if err != nil {
+				return nil, err
+			}
 			for _, cgo := range []bool{true, false} {
 				for _, race := range []bool{false, true} {
 					if goos == "linux" && race && !cgo {
@@ -214,9 +222,7 @@ var platforms = func() []build.Context {
 					}
 					ctx := build.Default
 					ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = goos, goarch, cgo
-					// The baseline feature level every build of the
-					// architecture has, as go sets it by default.
-					ctx.BuildTags, ctx.ToolTags, ctx.ReleaseTags = nil, []string{baselineLevel[goarch]}, build.Default.ReleaseTags
+					ctx.BuildTags, ctx.ToolTags, ctx.ReleaseTags = nil, tags, build.Default.ReleaseTags
 					if race {
 						ctx.BuildTags = []string{"race"}
 					}
@@ -225,8 +231,28 @@ var platforms = func() []build.Context {
 			}
 		}
 	}
-	return out
-}()
+	return out, nil
+})
+
+// defaultToolTags are the tool tags of a goos/goarch build: the
+// goexperiment tags the go command reports for the target with
+// GOEXPERIMENT unset (they differ by target and by toolchain), and the
+// architecture's baseline feature level.
+func defaultToolTags(goos, goarch string) ([]string, error) {
+	cmd := exec.Command("go", "list", "-f", `{{join context.ToolTags " "}}`, "unsafe")
+	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "GOEXPERIMENT=", "GOFLAGS=")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("list the tool tags of %s/%s: %w", goos, goarch, err)
+	}
+	var tags []string
+	for _, tag := range strings.Fields(string(out)) {
+		if strings.HasPrefix(tag, "goexperiment.") {
+			tags = append(tags, tag)
+		}
+	}
+	return append(tags, baselineLevel[goarch]), nil
+}
 
 // baselineLevel is the feature tag of an architecture's lowest level,
 // which every build of it satisfies.
@@ -235,8 +261,12 @@ var baselineLevel = map[string]string{"amd64": "amd64.v1", "arm64": "arm64.v8.0"
 // eligibility is the set of platforms, one bit each, whose go test compiles
 // the file: its name suffix (_linux, _arm64) and its build constraints.
 func eligibility(name string, src []byte) (uint32, error) {
+	all, err := platforms()
+	if err != nil {
+		return 0, err
+	}
 	var set uint32
-	for i, ctx := range platforms {
+	for i, ctx := range all {
 		ctx.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(src)), nil }
 		ok, err := ctx.MatchFile(path.Dir(name), path.Base(name))
 		if err != nil {

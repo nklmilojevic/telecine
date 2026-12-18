@@ -561,3 +561,17 @@ func TestTestsBelowADirectoryReplacedByASymlinkAreGone(t *testing.T) {
 		t.Errorf("tests through a linked root = %v, want %v", got, want)
 	}
 }
+
+// The experiments the toolchain enables by default for a target are on in
+// its builds: a test behind one of them runs there, and narrowing it to
+// Linux loses its macOS builds.
+func TestATestBehindADefaultExperimentIsNarrowedLikeAnyOther(t *testing.T) {
+	src := "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { t.Log(\"x\") }\n"
+	old := parse(t, "a", "//go:build goexperiment.jsonv2\n\n"+src)
+	if old[0].runs == 0 {
+		t.Fatal("a test behind goexperiment.jsonv2 runs nowhere")
+	}
+	checkReport(t, compare(old, parse(t, "a", "//go:build goexperiment.jsonv2 && linux\n\n"+src)), 0, map[string][]string{"changed": {"a:p.TestX"}})
+	checkReport(t, compare(old, parse(t, "a", src)), 1, nil)
+}
+
