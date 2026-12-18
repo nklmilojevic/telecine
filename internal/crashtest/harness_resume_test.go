@@ -550,6 +550,7 @@ func TestAPartialQueuePageIsRefused(t *testing.T) {
 		`{"totalRecords":1,"records":[{"id":1}]}`: true,
 		`{"totalRecords":0,"records":[]}`:         true,
 		`{"totalRecords":2,"records":[{"id":1}]}`: false,
+		`{"totalRecords":0,"records":[{"id":1}]}`: false,
 		`{"records":[{"id":1}]}`:                  false,
 		`{"totalRecords":1,"records":[{"id":1}]`:  false,
 		`{"totalRecords":0}`:                      false,
