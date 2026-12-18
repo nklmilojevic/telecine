@@ -199,9 +199,56 @@ func TestABlocklistEntryIsRecordedOnlyWithTheBlackholeRemoval(t *testing.T) {
 	if out.RunErr != nil {
 		t.Fatal(out.RunErr)
 	}
-	removed := out.ClientRemovals == 1 && removeErr == nil
-	refused := out.ClientRemovals == 0 && download.RemovalRefused(removeErr)
-	if ok := (removed && blocklisted == 1) || (refused && blocklisted == 0); !ok {
-		t.Fatalf("remove = %v, removals %d, blocklist entries %d; want the entry recorded exactly when the item is removed", removeErr, out.ClientRemovals, blocklisted)
+	if out.ClientRemovals != 0 || !download.RemovalRefused(removeErr) || blocklisted != 0 {
+		t.Fatalf("remove = %v, removals %d, blocklist entries %d; want the removal refused and no entry", removeErr, out.ClientRemovals, blocklisted)
+	}
+}
+
+// A refusal raised by the blackhole's delete itself, after the request's
+// own checks passed, records no blocklist entry either, and leaves the job
+// as it was; a removal that goes ahead records it.
+func TestABlackholeDeleteThatRefusesRecordsNoBlocklistEntry(t *testing.T) {
+	for _, refuse := range []bool{true, false} {
+		var blocklisted int
+		var state, removal string
+		var removeErr error
+		sc := Scenario{
+			Name: "harness/blackhole-delete-refuses-blocklist",
+			Seed: func(ctx context.Context, w *World) error {
+				watch := filepath.Join(w.Dir, "watch")
+				if err := seedBlackholeWatching(ctx, w, watch); err != nil {
+					return err
+				}
+				return w.WriteFile(filepath.Join(watch, arrival1080.id, "movie.mkv"), "video")
+			},
+			Setup: func(ctx context.Context, _ *World, svc *scheduler.Service) error { return poll(ctx, svc) },
+			Run: func(ctx context.Context, w *World, svc *scheduler.Service) error {
+				if refuse {
+					w.Client.setRefuseRemoval(fmt.Errorf("delete: %w", download.ErrItemNotReady))
+				}
+				removeErr = svc.RemoveTrackedDownload(ctx, scheduler.QueueItemID(w.Client.cfg.ID, arrival1080.id), true, true, true)
+				if err := w.Store.ReaderDB().QueryRowContext(ctx, `SELECT state, removal FROM download_jobs`).Scan(&state, &removal); err != nil {
+					return err
+				}
+				return w.Store.ReaderDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM blocklist`).Scan(&blocklisted)
+			},
+			Verify: func(context.Context, *World, *store.Store, *Step) ([]Problem, error) { return nil, nil },
+		}
+		out, _, err := Run(context.Background(), t.TempDir(), sc, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.RunErr != nil {
+			t.Fatal(out.RunErr)
+		}
+		if refuse {
+			if !download.RemovalRefused(removeErr) || out.ClientRemovals != 0 || blocklisted != 0 || state+"/"+removal != "failed/" {
+				t.Fatalf("refused delete: remove = %v, removals %d, blocklist entries %d, job %s/%s; want it refused, nothing recorded, the job failed as left", removeErr, out.ClientRemovals, blocklisted, state, removal)
+			}
+			continue
+		}
+		if removeErr != nil || out.ClientRemovals != 1 || blocklisted != 1 {
+			t.Fatalf("delete: remove = %v, removals %d, blocklist entries %d; want it removed and blocklisted", removeErr, out.ClientRemovals, blocklisted)
+		}
 	}
 }

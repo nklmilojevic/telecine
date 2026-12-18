@@ -299,7 +299,18 @@ func (s *Service) removeQueueItem(ctx context.Context, a mediaAdapter, queueID i
 			return err
 		}
 		rerr := s.removeForUser(ctx, job, removal, now)
-		if own && !download.RemovalRefused(rerr) {
+		wentAhead := rerr == nil
+		if own && rerr != nil {
+			// A delete that failed part-way leaves the user's removal
+			// authorised; anything else (a refusal, a transition that
+			// failed before the client was asked) removed nothing.
+			cur, err := s.store.ReadQueries().GetDownloadJob(ctx, job.ID)
+			if err != nil {
+				return errors.Join(rerr, fmt.Errorf("get download job %d: %w", job.ID, err))
+			}
+			wentAhead = domain.DownloadJobState(cur.State) == domain.DownloadJobRemovalAuthorised && cur.Removal == string(domain.DownloadJobRemovalUser)
+		}
+		if own && wentAhead {
 			if err := recordBlocklist(); err != nil {
 				return errors.Join(rerr, err)
 			}

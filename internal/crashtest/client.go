@@ -40,6 +40,17 @@ type FakeClient struct {
 	// removing, when set, runs as RemoveItem is called, outside the lock:
 	// a test acts while the service is removing an item.
 	removing func()
+	// refuseRemoval, when set, is what the next RemoveItemOutsideRoots
+	// returns, once, deleting nothing: a refusal raised by the delete
+	// itself, after the service's own checks passed.
+	refuseRemoval error
+}
+
+// setRefuseRemoval makes the next RemoveItemOutsideRoots refuse with err.
+func (c *FakeClient) setRefuseRemoval(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refuseRemoval = err
 }
 
 // setListed replaces the hook every listing runs.
@@ -189,6 +200,13 @@ func (c *FakeClient) RemoveItem(_ context.Context, downloadID string, deleteData
 // RemoveItemOutsideRoots checks the item against roots as a blackhole does,
 // then removes it: the fake's files are its own fixture's.
 func (c *FakeClient) RemoveItemOutsideRoots(ctx context.Context, downloadID string, roots []string) error {
+	c.mu.Lock()
+	refuse := c.refuseRemoval
+	c.refuseRemoval = nil
+	c.mu.Unlock()
+	if refuse != nil {
+		return refuse
+	}
 	if err := download.CheckRemovalOutsideRoots(c.cfg, downloadID, roots); err != nil {
 		return err
 	}

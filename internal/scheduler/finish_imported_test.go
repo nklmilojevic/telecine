@@ -676,7 +676,9 @@ func TestARecoveredImportIsNotMarkedOnAReplacementOfItsDownload(t *testing.T) {
 				readded := time.Now().Add(time.Minute)
 				w.client.items[0].AddedAt = &readded
 			}
-			_, _ = w.svc.RefreshMonitoredDownloads(ctx)
+			if res, err := w.svc.RefreshMonitoredDownloads(ctx); err != nil || res.Imported != 1 {
+				t.Fatalf("recovery poll = %+v, %v; want the import finished", res, err)
+			}
 			if marked, removed := w.client.snapshotMarked(), w.client.snapshotRemoved(); len(marked) != 0 || len(removed) != 0 {
 				t.Fatalf("marked %v, removed %v; want the replacement untouched", marked, removed)
 			}
