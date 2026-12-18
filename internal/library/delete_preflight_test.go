@@ -671,3 +671,34 @@ func TestDeleteMovieDoesNotOpenAFolderToTheRecycleBinsGroup(t *testing.T) {
 	}
 	assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).mkv"), "video")
 }
+
+// A bin that is a bind mount of a folder below the movie's folder shares
+// no ancestor with it: the delete is refused before the catalog changes.
+func TestDeleteMovieRefusesARecycleBinThatIsAnAliasOfAFolderInside(t *testing.T) {
+	for _, folder := range []bool{true, false} {
+		t.Run(map[bool]string{true: "movie", false: "file"}[folder], func(t *testing.T) {
+			e := newMoveEnv(t, nil)
+			inside := filepath.Join(e.src, "extras")
+			bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+			for _, d := range []string{inside, bin} {
+				if err := os.Mkdir(d, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.storeRecycleBin(bin)
+			library.FakeDirAlias(t, bin, inside)
+			video := e.cataloguedFile()
+			if folder {
+				if err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true}); err == nil || !strings.Contains(err.Error(), "of the media being deleted") {
+					t.Fatalf("DeleteMovie = %v, want the bin inside the folder refused", err)
+				}
+				if _, err := e.svc.GetMovie(e.ctx, e.movieID); err != nil {
+					t.Fatalf("movie after a refused delete: %v", err)
+				}
+				assertContent(t, video, "video")
+				return
+			}
+			e.assertRefusedBeforeCommit(e.svc.DeleteMovieFile(e.ctx, e.fileID), video)
+		})
+	}
+}

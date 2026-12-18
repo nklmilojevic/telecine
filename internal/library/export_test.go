@@ -21,6 +21,20 @@ func FakeVolumes(t *testing.T, fake func(path string) (dev, avail, files, freeFi
 	t.Cleanup(func() { volumeOf = old })
 }
 
+// FakeDirAlias makes deletes see the folder at alias as the folder at
+// real, as a bind mount of real at alias is.
+func FakeDirAlias(t *testing.T, alias, real string) {
+	t.Helper()
+	old := statDir
+	statDir = func(path string) (fs.FileInfo, error) {
+		if path == alias {
+			path = real
+		}
+		return old(path)
+	}
+	t.Cleanup(func() { statDir = old })
+}
+
 // FakeMounts makes deletes see whether an entry is on the mount of a
 // directory as same says, whatever the devices are.
 func FakeMounts(t *testing.T, same func(dir, path string) bool) {

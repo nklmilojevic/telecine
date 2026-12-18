@@ -236,7 +236,65 @@ func (d deletion) recyclePlace(bin, realBin, root, target string) (string, strin
 	if within(dest, target) || withinOnDisk(dest, target) || media != "" && (within(dest, media) || withinOnDisk(dest, media)) {
 		return "", fmt.Sprintf("the recycle bin %q would keep %q inside the folder being deleted", bin, target), nil
 	}
+	// A bind mount of a folder below the media's folder shares no
+	// ancestor with it: the bin's folders are compared with every folder
+	// of the tree.
+	tree := media
+	if tree == "" {
+		tree = target
+	}
+	if inside, err := enteredTree(dest, tree); err != nil {
+		return "", "", err
+	} else if inside != "" {
+		return "", fmt.Sprintf("the recycle bin %q is the folder %q of the media being deleted", bin, inside), nil
+	}
 	return dest, "", nil
+}
+
+// statDir describes the folder at path, following symlinks. Tests replace
+// it to make one folder another's alias, as a bind mount does.
+var statDir = os.Stat
+
+// enteredTree returns the folder of the tree at root that path, or an
+// existing folder above it, is on disk, or "" when none is.
+func enteredTree(path, root string) (string, error) {
+	type folder struct {
+		path string
+		info os.FileInfo
+	}
+	var folders []folder
+	err := filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && p == root {
+				return filepath.SkipAll
+			}
+			return err
+		}
+		if !e.IsDir() {
+			return nil
+		}
+		info, err := statDir(p)
+		if err != nil {
+			return err
+		}
+		folders = append(folders, folder{p, info})
+		return nil
+	})
+	if err != nil || len(folders) == 0 {
+		return "", err
+	}
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		if info, err := statDir(p); err == nil && info.IsDir() {
+			for _, f := range folders {
+				if os.SameFile(info, f.info) {
+					return f.path, nil
+				}
+			}
+		}
+		if filepath.Dir(p) == p {
+			return "", nil
+		}
+	}
 }
 
 // recyclable returns why the files of target could not reach dest in the
