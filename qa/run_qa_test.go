@@ -149,10 +149,11 @@ func TestRunQADeletesOnlyItsOwnScratchDir(t *testing.T) {
 	})
 }
 
-// The sandbox's READY line carries its whole missing-file inventory, which
-// can pass the kernel's limit for one environment entry or for all of
-// exec's arguments. run-qa.sh keeps it out of the runner's environment, so
-// Node still starts; the runner reads the inventory from /_qa/state.
+// run-qa.sh neither exports nor echoes what follows READY: the sandbox
+// names only its control API there, and the runner reads the rest of its
+// state from /_qa/state. Whatever the line holds, even more than the
+// kernel's limit for one environment entry or for all of exec's
+// arguments, Node still starts.
 func TestRunQAStartsTheRunnerWhateverTheReadyLineHolds(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
@@ -174,7 +175,8 @@ func TestRunQAStartsTheRunnerWhateverTheReadyLineHolds(t *testing.T) {
 	}
 	write("qa/run-qa.sh", string(src), 0o700)
 	write("internal/webui/dist/index.html", "", 0o600)
-	// go build writes a sandbox that prints a READY line over 1 MiB, then
+	// go build writes a sandbox that prints a READY line over 1 MiB, with a
+	// sentinel the run's output must not hold, then
 	// waits to be stopped; node records that it ran and what it was given.
 	write("stub/go", `#!/usr/bin/env bash
 set -eu
@@ -182,7 +184,7 @@ out="$3"
 mkdir -p "$(dirname "$out")"
 case "$4" in
   ./qa/sandbox)
-    printf '#!/usr/bin/env bash\n{ printf "READY {\\"missingFiles\\":\\""; head -c 1200000 /dev/zero | tr "\\\\0" a; printf "\\"}\\n"; }\nexec sleep 30\n' >"$out" ;;
+    printf '#!/usr/bin/env bash\n{ printf "READY {\\"sentinel\\":\\"qa-ready-payload-7c41\\",\\"missingFiles\\":\\""; head -c 1200000 /dev/zero | tr "\\\\0" a; printf "\\"}\\n"; }\nexec sleep 30\n' >"$out" ;;
   *) printf '#!/bin/sh\n' >"$out" ;;
 esac
 chmod +x "$out"
@@ -196,6 +198,7 @@ chmod +x "$out"
 		"PATH="+filepath.Join(root, "stub")+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"QA_WORK_DIR=", "QA_KEEP_WORK_DIR=", "TMPDIR="+t.TempDir())
 	out, err := cmd.CombinedOutput()
+	echoed := strings.Contains(string(out), "qa-ready-payload-7c41")
 	tail := string(out)
 	if len(tail) > 2000 {
 		tail = tail[len(tail)-2000:]
@@ -209,5 +212,8 @@ chmod +x "$out"
 	}
 	if strings.TrimSpace(string(got)) != "0" {
 		t.Fatalf("the runner's environment holds QA_READY_JSON")
+	}
+	if echoed {
+		t.Fatal("run-qa.sh echoed the READY payload")
 	}
 }

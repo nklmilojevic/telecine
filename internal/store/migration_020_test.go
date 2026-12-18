@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -227,6 +228,170 @@ func TestMigration020BackfillsOnlyKnownProtocolsAndQualities(t *testing.T) {
 	}
 	want := []string{"1 protocol=torrent quality=", "2 protocol=usenet quality=", `3 protocol= quality={"quality":{"id":7}}`}
 	if !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}
+
+// History keeps an imported grab's download ID as Radarr spelled it, tab
+// or newline included, and the job converted from it trimmed them: the
+// grab is still the job's.
+func TestMigration020MatchesAGrabWhoseIDCarriesATabOrNewline(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, movie_id, state, grab_json, indexer, added_at, created_at, updated_at) VALUES
+			(1, 2, 'HASH', 'hash', 'grab', 'movie', 10, 'import_blocked', '{}', '', 't', 't', 't');
+		INSERT INTO history (movie_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(10, 'Arrival.Padded', '{}', '[]', 'grabbed', char(9) || 'hash' || char(10), '{"downloadClientId":"2","indexer":"Padded"}', '2026-12-02T00:00:00Z');
+	`)
+	if want := []string{"1 Arrival.Padded Padded"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}
+
+// The backfill looks up the earlier imports of each job's client download
+// ID once per job: the statement 020 runs for it, read from the migration
+// with its temporary tables in place, seeks the jobs by client and ID
+// through the index that exists before it runs, and each ID's spellings
+// by client and key.
+func TestMigration020RunsWithTheDownloadLookupIndex(t *testing.T) {
+	ctx := context.Background()
+	raw := openAt(ctx, t, filepath.Join(t.TempDir(), "upgrade.db"), "020")
+	defer func() { _ = raw.Close() }()
+	body, err := os.ReadFile(filepath.Join("migrations", "020_backfill_job_grabs.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	statement := func(start, end string) string {
+		t.Helper()
+		src := string(body)
+		i := strings.Index(src, start)
+		if i < 0 {
+			t.Fatalf("020 has no %q", start)
+		}
+		j := strings.Index(src[i:], end)
+		if j < 0 {
+			t.Fatalf("020's %q has no end %q", start, end)
+		}
+		return src[i : i+j+len(end)]
+	}
+	// Temporary tables belong to one connection: the plan is read on it.
+	conn, err := raw.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	for _, ddl := range []string{
+		statement("CREATE TEMP TABLE m020_jobs (", "\n);"),
+		statement("CREATE TEMP TABLE m020_spellings (", "\n);"),
+	} {
+		if _, err := conn.ExecContext(ctx, ddl); err != nil {
+			t.Fatalf("%s: %v", ddl, err)
+		}
+	}
+	rows, err := conn.QueryContext(ctx, "EXPLAIN QUERY PLAN "+strings.TrimSuffix(statement("UPDATE m020_jobs SET after = (", "\n);"), ";"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var plan string
+	for rows.Next() {
+		var id, parent, unused int64
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"SEARCH d USING INDEX idx_download_jobs_download (client_id=? AND download_id=?)",
+		"SEARCH s USING COVERING INDEX sqlite_autoindex_m020_spellings_1 (client_id=? AND download_key=?)",
+	} {
+		if !strings.Contains(plan, want) {
+			t.Fatalf("020's earlier-import lookup plan:\n%s\nwant %q", plan, want)
+		}
+	}
+}
+
+// A database that created the lookup index as migration 024 upgrades: 019
+// finds the index there and leaves it.
+func TestADatabaseThatRanTheIndexAs024Upgrades(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriterDB().ExecContext(ctx, `UPDATE schema_migrations SET version = '024_download_jobs_first_index.sql'
+		WHERE version = '019_download_jobs_download_index.sql'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	var n int
+	if err := s.ReaderDB().QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_download_jobs_download'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("lookup indexes after the upgrade = %d, want 1", n)
+	}
+}
+
+// A series job the released 016 converted kept a tab or newline around its
+// download ID, as history spelled it: its grab, padded the same way, is
+// still its own.
+func TestMigration020MatchesAGrabToAJobWhoseIDCarriesATabOrNewline(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, series_id, state, grab_json, indexer, added_at, created_at, updated_at) VALUES
+			(1, 1, char(9) || 'NZB1' || char(10), char(9) || 'nzb1' || char(10), 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't');
+		INSERT INTO history (series_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(20, 'Severance.Padded', '{}', '[]', 'grabbed', char(9) || 'nzb1' || char(10), '{"downloadClientId":"1","indexer":"Padded"}', '2026-12-02T00:00:00Z');
+	`)
+	if want := []string{"1 Severance.Padded Padded"}; !slices.Equal(got, want) {
+		t.Fatalf("jobs after 020 = %v, want %v", got, want)
+	}
+}
+
+// Two jobs of one client download ID, one spelled with a tab and a
+// newline and one without, are generations of one download: whichever
+// came later takes no grab from before the earlier one's import.
+func TestMigration020BoundsAGenerationAcrossSpellingsOfItsID(t *testing.T) {
+	for _, later := range []string{`char(9) || 'NZB1' || char(10)`, `'NZB1'`} {
+		earlier := `'NZB1'`
+		if later == earlier {
+			earlier = `char(9) || 'NZB1' || char(10)`
+		}
+		got := migrate020(t, `
+			INSERT INTO download_jobs (id, client_id, download_id, client_download_id, generation, origin, media_type, series_id, state, grab_json, indexer, added_at, created_at, updated_at, imported_at) VALUES
+				(1, 1, `+earlier+`, 'nzb1', 'g1', 'grab', 'series', 20, 'imported', '{"title":"Own"}', 'Own', 't', 't', 't', '2026-12-01T01:00:00Z'),
+				(2, 1, `+later+`, 'nzb1', 'g2', 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't', '2026-12-03T01:00:00Z');
+			INSERT INTO history (series_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+				(20, 'Severance.First', '{}', '[]', 'grabbed', 'nzb1', '{"downloadClientId":"1","indexer":"First"}', '2026-12-01T00:00:00Z');
+		`)
+		if want := []string{"1 Own Own", "2  "}; !slices.Equal(got, want) {
+			t.Fatalf("later job spelled %s: jobs after 020 = %v, want %v", later, got, want)
+		}
+	}
+}
+
+// A job the released 016 converted from an ID of only a tab or newline has
+// no ID once trimmed: a grab recorded with no download ID is not its own.
+func TestMigration020MatchesNoGrabToAJobWithoutAnID(t *testing.T) {
+	got := migrate020(t, `
+		INSERT INTO download_jobs (id, client_id, download_id, client_download_id, origin, media_type, series_id, state, grab_json, indexer, added_at, created_at, updated_at) VALUES
+			(1, 1, char(9), char(9), 'grab', 'series', 20, 'imported', '{}', '', 't', 't', 't');
+		INSERT INTO history (series_id, source_title, quality_json, languages_json, event_type, download_id, data_json, date) VALUES
+			(20, 'Severance.Unrelated', '{}', '[]', 'grabbed', '', '{"downloadClientId":"1","indexer":"Unrelated"}', '2026-12-02T00:00:00Z'),
+			(20, 'Severance.Newline', '{}', '[]', 'grabbed', char(10), '{"downloadClientId":"1","indexer":"Newline"}', '2026-12-02T00:00:00Z');
+	`)
+	if want := []string{"1  "}; !slices.Equal(got, want) {
 		t.Fatalf("jobs after 020 = %v, want %v", got, want)
 	}
 }

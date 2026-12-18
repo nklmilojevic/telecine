@@ -784,6 +784,49 @@ func (q *Queries) ListMetadataCacheByKeyRange(ctx context.Context, arg ListMetad
 	return items, nil
 }
 
+const listRecentAndActiveCommands = `-- name: ListRecentAndActiveCommands :many
+SELECT id, name, body_json, priority, status, trigger_source, deduplication_key, message, exception, queued_at, started_at, ended_at FROM commands
+WHERE id IN (SELECT recent.id FROM commands recent ORDER BY recent.id DESC LIMIT ?)
+   OR status IN ('queued', 'started')
+ORDER BY id DESC
+`
+
+func (q *Queries) ListRecentAndActiveCommands(ctx context.Context, limit int64) ([]Command, error) {
+	rows, err := q.db.QueryContext(ctx, listRecentAndActiveCommands, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Command{}
+	for rows.Next() {
+		var i Command
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.BodyJson,
+			&i.Priority,
+			&i.Status,
+			&i.TriggerSource,
+			&i.DeduplicationKey,
+			&i.Message,
+			&i.Exception,
+			&i.QueuedAt,
+			&i.StartedAt,
+			&i.EndedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pruneCompletedCommands = `-- name: PruneCompletedCommands :execrows
 DELETE FROM commands
 WHERE status IN ('completed', 'failed', 'aborted')

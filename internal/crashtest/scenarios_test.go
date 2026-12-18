@@ -399,20 +399,25 @@ func catalogKeptItsOutcome(ctx context.Context, w *World, st *store.Store) ([]Pr
 }
 
 // notInBin reports every file below the recycle bin that holds content.
+// A file it cannot read fails the check: it may be such a copy.
 func notInBin(w *World, name, content string) ([]Problem, error) {
+	if _, err := os.Lstat(w.RecycleBin); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	var problems []Problem
 	err := filepath.WalkDir(w.RecycleBin, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.Type().IsRegular() {
 			return err
 		}
-		if b, err := os.ReadFile(path); err == nil && string(b) == content {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if string(b) == content {
 			problems = append(problems, Problem{name, fmt.Sprintf("in the recycle bin at %q although the delete did not happen", path)})
 		}
 		return nil
 	})
-	if errors.Is(err, fs.ErrNotExist) {
-		err = nil
-	}
 	return problems, err
 }
 

@@ -301,3 +301,40 @@ func TestTheSandboxPreparesTheDatabaseOfALinkedDataDirectory(t *testing.T) {
 		t.Fatalf("%d providers enabled, want them off", n)
 	}
 }
+
+// A retained database that is a hard link to another stopped
+// installation's database is that database: it is refused, not prepared,
+// and the other database keeps its providers. So is a link inside the
+// data directory to such a file.
+func TestTheSandboxRefusesAHardLinkedDatabase(t *testing.T) {
+	for _, viaSymlink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("via symlink %v", viaSymlink), func(t *testing.T) {
+			dir := t.TempDir()
+			elsewhere := filepath.Join(dir, "elsewhere")
+			seedRetainedDatabase(t, elsewhere, "log_level: info\n")
+			dataDir := filepath.Join(dir, "data")
+			if err := os.MkdirAll(dataDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dataDir, "config.yaml"), []byte("log_level: info\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			linked := filepath.Join(dataDir, "telecine.db")
+			if viaSymlink {
+				linked = filepath.Join(dataDir, "kept.db")
+				if err := os.Symlink("kept.db", filepath.Join(dataDir, "telecine.db")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Link(filepath.Join(elsewhere, "telecine.db"), linked); err != nil {
+				t.Fatal(err)
+			}
+			if err := disableStoredSubtitleProviders(context.Background(), dataDir, noEnv); err == nil || !strings.Contains(err.Error(), "hard link") {
+				t.Fatalf("a hard-linked database: %v, want it refused", err)
+			}
+			if n := enabledProviders(t, elsewhere); n != 1 {
+				t.Fatalf("%d providers enabled, want the other database unchanged", n)
+			}
+		})
+	}
+}

@@ -504,6 +504,13 @@ func sandboxDatabase(dataDir string, lookupEnv func(string) (string, bool)) (str
 			return "", fmt.Errorf("the sandbox database %q links to %q, outside the data directory %q", want, target, dir)
 		}
 	}
+	// So is a file with another name elsewhere: a hard link. Its lock file
+	// is named after this path, so another server's lock does not hold it.
+	if info, err := os.Stat(want); err == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && info.Mode().IsRegular() && st.Nlink > 1 {
+			return "", fmt.Errorf("the sandbox database %q has %d hard links; another installation may use it", want, st.Nlink)
+		}
+	}
 	return want, nil
 }
 
