@@ -53,3 +53,16 @@ func TestDestinationKeysFollowTheFilesystemsNormalizationRule(t *testing.T) {
 		t.Fatalf("the two forms share a key: %v; the filesystem folds them: %v", same, folds)
 	}
 }
+
+// An empty destination folder with an ASCII name tells nothing about
+// normalization, so its two forms are taken as one folder.
+func TestAnEmptyDestinationIsTakenToFoldNormalization(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "movies")
+	if err := os.Mkdir(root, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	keys := library.NewDestinationKeys()
+	if keys.Key(filepath.Join(root, norm.NFC.String("Amélie"))) != keys.Key(filepath.Join(root, norm.NFD.String("Amélie"))) {
+		t.Fatal("an empty destination kept the two normalization forms apart")
+	}
+}
