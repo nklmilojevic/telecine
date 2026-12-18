@@ -185,8 +185,10 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 		latest[filepath.Clean(p.src)] = i
 	}
 	live := make(map[int64]bool, len(fileAt))
-	for _, id := range fileAt {
+	pathOf := make(map[int64]string, len(fileAt))
+	for p, id := range fileAt {
 		live[id] = true
+		pathOf[id] = p
 	}
 	// linked reports whether the episode file is catalogued and every
 	// episode names it.
@@ -209,12 +211,17 @@ func episodeJobFullyImported(ctx context.Context, db *sql.DB, jobID int64, planJ
 	stands := make(map[string]bool)
 	// prove counts a video the job installed, a receipt or its latest
 	// placement: as ProveEpisodeDownload verifies each, one that no longer
-	// stands, catalogued and linked, fails the whole proof.
+	// stands, catalogued at its destination and linked, fails the whole
+	// proof. The catalog is checked first, as the importer does: a file
+	// it no longer binds proves nothing, whatever is on disk.
 	prove := func(src, dst, identity string, fileID int64, episodes []int64) (bool, error) {
-		if ok, err := placementStands(ctx, dst, identity); err != nil || !ok {
-			return false, err
+		if pathOf[fileID] != dst {
+			return false, nil
 		}
 		if ok, err := linked(fileID, episodes); err != nil || !ok {
+			return false, err
+		}
+		if ok, err := placementStands(ctx, dst, identity); err != nil || !ok {
 			return false, err
 		}
 		stands[src] = true

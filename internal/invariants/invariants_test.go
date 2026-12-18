@@ -1070,3 +1070,36 @@ func TestAFailedPlacementOfAnOnceUnmatchedVideoIsNotProven(t *testing.T) {
 	l.write("Andor/Season 01/E02.mkv", "EPISODE TWO")
 	requireViolations(t, l, removal(), "I3 client 7 download PACK")
 }
+
+// A latest placement whose destination is no longer catalogued proves
+// nothing, whether or not the file can be looked at: the checker reports
+// the removal as I3, as the importer refuses it before reading the file,
+// rather than fail on the unreadable folder.
+func TestAnUncataloguedPlacementInAnUnreadableFolderIsUnproven(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	l := newLibrary(t)
+	gen := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	dst := l.write("Andor/Old/E01.mkv", "episode")
+	identity := l.identity(dst)
+	epID := l.insert(`INSERT INTO episodes (series_id, tvdb_id, season_number, episode_number, title, air_date) VALUES (?, 1, 1, 1, '', '')`, l.series)
+	raw, err := json.Marshal(map[string]any{"episodeIds": []int64{epID}, "videos": map[string][]int64{"/dl/old/e1.mkv": {epID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := l.insert(`INSERT INTO download_jobs (client_id, download_id, generation, origin, media_type, series_id, state, removal, plan_json, added_at, created_at, updated_at)
+		VALUES (7, 'OLD', ?, 'grab', 'series', ?, 'removal_authorised', 'import', ?, '', '', '')`, gen, l.series, string(raw))
+	l.insert(`INSERT INTO file_ops (group_id, seq, job_id, media_type, media_id, kind, src, dst, dst_identity, status, created_at)
+		VALUES ('g-old', 1, ?, 'series', ?, 'place', '/dl/old/e1.mkv', ?, ?, 'done', '')`, id, l.series, dst, identity)
+	folder := filepath.Dir(dst)
+	if err := os.Chmod(folder, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(folder, 0o755) })
+	vs, err := invariants.CheckRemovals(context.Background(), l.st.ReaderDB(), []invariants.ClientRemoval{{ClientID: 7, DownloadID: "OLD", Generation: gen}})
+	if err != nil {
+		t.Fatalf("checker failed on an uncatalogued placement: %v", err)
+	}
+	requireViolations(t, l, vs, "I3 client 7 download OLD")
+}
