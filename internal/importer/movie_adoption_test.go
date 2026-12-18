@@ -3,6 +3,7 @@ package importer_test
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -186,6 +187,53 @@ func TestAnAdoptedHardLinkWhoseFolderEntryCannotBeSyncedIsNotCatalogued(t *testi
 	}
 	if n := movieRowCount(t, env); n != 0 {
 		t.Fatalf("catalog rows = %d; want an unsynced folder's link left uncatalogued", n)
+	}
+}
+
+// permDirSync fails the sync of the directory named dir as a directory the
+// service may search but not read fails it.
+type permDirSync struct {
+	fsjournal.FS
+	dir string
+}
+
+type permDirSyncDir struct {
+	fsjournal.Dir
+	dir string
+}
+
+func (f permDirSync) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	d, err := f.FS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	return permDirSyncDir{Dir: d, dir: f.dir}, nil
+}
+
+func (d permDirSyncDir) Sync() error {
+	if filepath.Clean(d.Name()) == d.dir {
+		return &os.PathError{Op: "fsync", Path: d.dir, Err: fs.ErrPermission}
+	}
+	return d.Dir.Sync()
+}
+
+// A folder above the staged link that the service may search but not
+// flush leaves the link's folder entry unproven: the link stays
+// uncatalogued.
+func TestAnAdoptedHardLinkUnderAFolderItCannotFlushIsNotCatalogued(t *testing.T) {
+	env := setupTestEnv(t)
+	release, video, dest := stagedLink(t, env)
+	imp := newTestImporter(env, func(cfg *importer.Config) {
+		cfg.FS = permDirSync{FS: fsjournal.OS{}, dir: filepath.Dir(filepath.Dir(dest))}
+	})
+	if _, err := imp.ImportDownload(context.Background(), stagedRequest(env, release, "")); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("import = %v; want the folder it cannot flush to stop the adoption", err)
+	}
+	if !sameTestFile(t, video, dest) {
+		t.Fatal("the failed adoption removed or replaced the staged link")
+	}
+	if n := movieRowCount(t, env); n != 0 {
+		t.Fatalf("catalog rows = %d; want the link left uncatalogued", n)
 	}
 }
 

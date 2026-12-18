@@ -1511,9 +1511,10 @@ func syncAdoptedLink(fsys fsjournal.FS, root, src, dst string) error {
 }
 
 // syncAncestors flushes each directory above dir up to root, so the entry
-// naming each folder below is durable. Like the journal, it passes an
-// ancestor the service cannot read: such a directory holds no entry the
-// service made.
+// naming each folder below is durable. Unlike the journal's own folders,
+// an adopted link's folders may have been made by hand just now, so an
+// ancestor the service cannot flush, even one it may only search, fails
+// the adoption: nothing proves its entry durable.
 func syncAncestors(fsys fsjournal.FS, root, dir string) error {
 	root, dir = filepath.Clean(root), filepath.Clean(dir)
 	for d := dir; d != root && filepath.Dir(d) != d; {
@@ -1523,7 +1524,7 @@ func syncAncestors(fsys fsjournal.FS, root, dir string) error {
 			err = a.Sync()
 			_ = a.Close()
 		}
-		if err != nil && !errors.Is(err, fs.ErrPermission) {
+		if err != nil {
 			return fmt.Errorf("sync %q: %w", d, err)
 		}
 	}
