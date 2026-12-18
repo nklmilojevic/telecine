@@ -465,7 +465,7 @@ func (c *blackholeClient) RemoveItem(_ context.Context, downloadID string, delet
 	// An entry the listing would leave out, one being written to again
 	// above all, is no ready item: it is not removed.
 	if isBlackholeIgnoredEntry(filepath.Base(target)) || dirHasPartialMarker(target) {
-		return c.scrubber.wrap(ErrNotFound, "blackhole item %q is not ready", id)
+		return c.scrubber.wrap(ErrItemNotReady, "blackhole item %q is being written to again", id)
 	}
 	if err := os.RemoveAll(target); err != nil { //nolint:forbidigo // the watch folder is the blackhole client's own; the scheduler refuses one overlapping a library root (CheckRemovalOutsideRoots)
 		return c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err)

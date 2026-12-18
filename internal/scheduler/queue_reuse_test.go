@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -112,5 +113,30 @@ func TestRemovingAnOlderRowLeavesAnItemNoJobOwnsYet(t *testing.T) {
 	}
 	if rows := w.rows(`SELECT state FROM download_jobs WHERE generation <> ''`); len(rows) != 0 {
 		t.Fatalf("jobs bound to the listed generation = %v, want none", rows)
+	}
+}
+
+// A client that still has an item it is not ready to remove keeps it: the
+// user's removal is refused, the job stays in the queue, not removed, and
+// no deletion is reported.
+func TestAUserRemovalOfAnItemNotReadyRemovesNothing(t *testing.T) {
+	w := newGoldenWorld(t, goldenMovie)
+	title := goldenMovie.title("1080p.WEB-DL.x264", 1)
+	w.list(w.item(title, download.ItemStatusDownloading, w.at(0)))
+	if _, err := w.svc.RefreshMonitoredDownloads(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.client.mu.Lock()
+	w.client.removeErr = fmt.Errorf("blackhole item: %w", download.ErrItemNotReady)
+	w.client.mu.Unlock()
+	id := scheduler.QueueItemID(w.clientID, goldenHash(title))
+	if err := w.svc.RemoveTrackedDownload(w.ctx, id, true, false, true); !errors.Is(err, download.ErrItemNotReady) {
+		t.Fatalf("remove = %v, want it refused as not ready", err)
+	}
+	if rows := w.rows(`SELECT state FROM download_jobs WHERE state IN ('removed', 'gone')`); len(rows) != 0 {
+		t.Fatalf("jobs %v recorded as removed for an item the client kept", rows)
+	}
+	if queue := w.svc.TrackedDownloads(); len(queue) != 1 || queue[0].QueueID != id {
+		t.Fatalf("queue = %+v, want the item still there", queue)
 	}
 }

@@ -69,7 +69,7 @@ func (s *Service) removeOutsideLibrary(ctx context.Context, client download.Clie
 // keptByClient reports a removal refusal that keeps the item where it is,
 // which a poll does not retry as a failure.
 func keptByClient(err error) bool {
-	return errors.Is(err, download.ErrReadOnly) || errors.Is(err, download.ErrWatchFolderInLibrary)
+	return errors.Is(err, download.ErrReadOnly) || download.RemovalRefused(err)
 }
 
 // checkRemovalOutsideLibrary refuses, with download.ErrWatchFolderInLibrary,
@@ -372,7 +372,7 @@ func (s *Service) resumeUserRemoval(ctx context.Context, client download.Client,
 	}
 	// A poll carrying out the removal keeps an item it may not remove, as
 	// the message on the job says.
-	if err := s.removeUserAuthorised(ctx, client, job, item, job.Generation, now); err != nil && !errors.Is(err, download.ErrWatchFolderInLibrary) {
+	if err := s.removeUserAuthorised(ctx, client, job, item, job.Generation, now); err != nil && !download.RemovalRefused(err) {
 		return err
 	}
 	return nil

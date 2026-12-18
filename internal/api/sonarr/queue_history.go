@@ -235,8 +235,9 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		status := http.StatusInternalServerError
-		if errors.Is(err, download.ErrWatchFolderInLibrary) {
-			// The client's configuration refuses it: the user resolves that there.
+		if download.RemovalRefused(err) {
+			// The client keeps the item: the user resolves that there, or
+			// asks again once it is ready.
 			status = http.StatusConflict
 		}
 		writeError(w, status, err.Error(), s.redactor)

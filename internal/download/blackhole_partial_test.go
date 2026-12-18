@@ -12,7 +12,7 @@ import (
 
 // An item that holds a partial file again by the time it is removed is
 // being downloaded: a listing would not show it, and its removal deletes
-// nothing and reports it not found.
+// nothing and says the item is not ready, not that it is gone.
 func TestRemovingABlackholeItemThatIsPartialAgainKeepsIt(t *testing.T) {
 	watch := t.TempDir()
 	client, err := NewClient(domain.DownloadClientConfig{Kind: domain.DownloadClientKindBlackhole, Name: "bh",
@@ -36,8 +36,8 @@ func TestRemovingABlackholeItemThatIsPartialAgainKeepsIt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(item, "Subs", "en.srt.part"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.RemoveItem(ctx, items[0].DownloadID, true); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("remove = %v, want not found", err)
+	if err := client.RemoveItem(ctx, items[0].DownloadID, true); !errors.Is(err, ErrItemNotReady) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("remove = %v, want it refused as not ready, not reported gone", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(item, "movie.mkv")); err != nil || string(b) != "video" {
 		t.Fatalf("the item's file = %q, %v; want it kept", b, err)

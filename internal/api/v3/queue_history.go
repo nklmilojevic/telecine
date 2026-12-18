@@ -161,9 +161,9 @@ func (s *Server) handleDeleteQueueItem(w http.ResponseWriter, r *http.Request) {
 }
 
 // removalErrorStatus is the status of a failed queue removal: a removal
-// the client's configuration refuses is a conflict the user resolves there.
+// the client refuses for an item it keeps is a conflict the user resolves.
 func removalErrorStatus(err error) int {
-	if errors.Is(err, download.ErrWatchFolderInLibrary) {
+	if download.RemovalRefused(err) {
 		return http.StatusConflict
 	}
 	return http.StatusInternalServerError
@@ -199,7 +199,7 @@ func (s *Server) handleBulkDeleteQueue(w http.ResponseWriter, r *http.Request) {
 		err := s.service.RemoveTrackedDownload(r.Context(), id, removeFromClient, blocklist, skipRedownload)
 		switch {
 		case err == nil || errors.Is(err, scheduler.ErrTrackedDownloadNotFound):
-		case errors.Is(err, download.ErrWatchFolderInLibrary):
+		case download.RemovalRefused(err):
 			refused = append(refused, fmt.Sprintf("queue item %d: %v", id, err))
 		default:
 			refused = append(refused, fmt.Sprintf("queue item %d: %v", id, err))

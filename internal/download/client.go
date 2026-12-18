@@ -20,6 +20,9 @@ var (
 	ErrNotFound = errors.New("download item not found")
 	// ErrReadOnly indicates a mutating operation was attempted on a read-only download client.
 	ErrReadOnly = errors.New("download client is read-only")
+	// ErrItemNotReady indicates an item the client still has is not ready
+	// to remove: it is being written to again. It stays where it is.
+	ErrItemNotReady = errors.New("download item is not ready")
 	// ErrRequestFailed indicates an unexpected protocol, network, or remote API error.
 	ErrRequestFailed = errors.New("download client request failed")
 )
@@ -315,4 +318,11 @@ func extractBlackholeSettings(raw domain.DownloadClientSettings) (domain.Blackho
 	default:
 		return domain.BlackholeSettings{}, false
 	}
+}
+
+// RemovalRefused reports a removal the client refused for an item it
+// keeps: a blackhole watching the library, or an item not ready to remove.
+// The item stays; the user resolves it there or asks again later.
+func RemovalRefused(err error) bool {
+	return errors.Is(err, ErrWatchFolderInLibrary) || errors.Is(err, ErrItemNotReady)
 }
