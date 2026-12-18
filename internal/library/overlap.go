@@ -53,10 +53,15 @@ func openOpsIn(ctx context.Context, q *sqlc.Queries, path string, self fsjournal
 		if m == self || seen[m] {
 			continue
 		}
+		// The paths the op writes: a place only reads its source, and a
+		// retire or remove_source only reads its keeper, which the op that
+		// placed it records as a row of its own. A move's removal of its
+		// source is a remove_source row too.
 		paths := []string{r.Src, r.Dst, r.RecycleTo}
-		if r.Kind == string(fsjournal.KindRemoveSource) {
-			// A remove_source only reads its keeper; the op that places it
-			// is a row of its own.
+		switch fsjournal.Kind(r.Kind) {
+		case fsjournal.KindPlace:
+			paths[0] = ""
+		case fsjournal.KindRetire, fsjournal.KindRemoveSource:
 			paths[1] = ""
 		}
 		for _, p := range paths {
