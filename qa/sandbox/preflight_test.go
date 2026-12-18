@@ -259,3 +259,45 @@ func TestTheChildEnvironmentIsTheSandboxs(t *testing.T) {
 		t.Errorf("TELECINE_DB_PATH = %q inherited", v)
 	}
 }
+
+// A retained database that is a link to a database outside the data
+// directory, another stopped installation's, is refused, not prepared:
+// that database keeps its providers.
+func TestTheSandboxRefusesADatabaseLinkedFromOutsideItsDataDirectory(t *testing.T) {
+	dir := t.TempDir()
+	elsewhere := filepath.Join(dir, "elsewhere")
+	seedRetainedDatabase(t, elsewhere, "log_level: info\n")
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "config.yaml"), []byte("log_level: info\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(elsewhere, "telecine.db"), filepath.Join(dataDir, "telecine.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableStoredSubtitleProviders(context.Background(), dataDir, noEnv); err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Fatalf("a database linked from outside the data directory: %v, want it refused", err)
+	}
+	if n := enabledProviders(t, elsewhere); n != 1 {
+		t.Fatalf("%d providers enabled, want the other database unchanged", n)
+	}
+}
+
+// The data directory itself may be a link: its own database is prepared.
+func TestTheSandboxPreparesTheDatabaseOfALinkedDataDirectory(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	seedRetainedDatabase(t, real, "log_level: info\n")
+	dataDir := filepath.Join(dir, "data")
+	if err := os.Symlink(real, dataDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableStoredSubtitleProviders(context.Background(), dataDir, noEnv); err != nil {
+		t.Fatal(err)
+	}
+	if n := enabledProviders(t, real); n != 0 {
+		t.Fatalf("%d providers enabled, want them off", n)
+	}
+}

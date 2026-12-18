@@ -489,6 +489,21 @@ func sandboxDatabase(dataDir string, lookupEnv func(string) (string, bool)) (str
 	if cfg.DBPath != "" && cfg.DBPath != filepath.Join(cfg.DataDir, "telecine.db") && filepath.Clean(cfg.DBPath) != filepath.Clean(want) {
 		return "", fmt.Errorf("the sandbox config names database %q; the sandbox only runs on %q", cfg.DBPath, want)
 	}
+	// A database linked from elsewhere is another installation's, though
+	// the data directory itself may be a link.
+	if info, err := os.Lstat(want); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		dir, err := filepath.EvalSymlinks(dataDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve the sandbox data directory: %w", err)
+		}
+		target, err := filepath.EvalSymlinks(want)
+		if err != nil {
+			return "", fmt.Errorf("resolve the sandbox database %q: %w", want, err)
+		}
+		if filepath.Dir(target) != dir {
+			return "", fmt.Errorf("the sandbox database %q links to %q, outside the data directory %q", want, target, dir)
+		}
+	}
 	return want, nil
 }
 
