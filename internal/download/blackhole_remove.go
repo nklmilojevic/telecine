@@ -18,8 +18,9 @@ import (
 // Seams tests change the tree at: afterRemovalChecked runs between a
 // blackhole removal's check and its first pass over the tree,
 // betweenRemovalPasses between that pass and the item's move into the
-// private folder, beforeStaging just before that move, and afterStaging
-// just after, before the item is checked there.
+// private folder, beforeStaging just before that move and each later move
+// of an entry of the item to the private folder's top, and afterStaging
+// just after the item's, before it is checked there.
 var (
 	afterRemovalChecked  = func() {}
 	betweenRemovalPasses = func() {}
@@ -123,9 +124,8 @@ func (c *blackholeClient) removeItemOutsideRoots(downloadID string, roots []stri
 		return c.scrubber.wrap(ErrWatchFolderInLibrary, "%s", err.Error())
 	case errors.Is(err, ErrItemNotReady):
 		return c.scrubber.wrap(ErrItemNotReady, "%s", err.Error())
-	case errors.Is(err, errNoDescriptors):
-		// Nothing was deleted: the pins are all taken before the first
-		// delete.
+	case errors.Is(err, errNoDescriptors) && !errors.Is(err, errPartlyRemoved):
+		// Nothing was deleted yet.
 		return NothingRemoved(c.scrubber.wrapErr(ErrRequestFailed, "remove blackhole item", err))
 	}
 	// What is left: a removal stopped part-way, or one that deleted the
@@ -194,28 +194,30 @@ func (e errChanged) Unwrap() error {
 // kept in the private folder, whose path the error names.
 //
 // Inside the private folder, which only the service may enter, no other
-// account reaches any entry of the item by path: it cannot be replaced,
-// added to or moved away from there. The whole item is checked against the
-// inspection once more there, and only then deleted, from the bottom up,
-// each folder opened in turn without following a link and refused unless it
-// is the folder inspected, and each file checked as inspected before it is
-// unlinked. A check that fails there, or an entry added through a handle
-// held from before, moves what is left of the item back where it was, or
-// keeps it in the private folder, as above.
+// account reaches any entry of the item by path. The whole item is checked
+// against the inspection once more there, and then deleted from the bottom
+// up. A process holding a handle into the item from before can still
+// change it, moving entries out or others in, so no entry is deleted where
+// it lies: each is checked, moved to the top of the private folder, beyond
+// any such handle, checked again there, and only then deleted, a folder
+// after it is emptied the same way (deleteContents). An entry not recorded,
+// or one that is not the entry inspected, is never deleted; what is left
+// of the item goes back where it was, or is kept in the private folder, as
+// above.
 //
 // What this does not cover: a process running as the service's own user,
-// or root, which mode bits do not keep out; one holding a handle into the
-// item from before, which can still change what it holds; and an entry
-// replaced at its name in the moment between the inspection and the item's
-// move by one given the freed identity in the same clock tick, with the
-// same size, which nothing on disk tells apart. On a network filesystem
-// the identity is the server's, which an open handle does not reserve
-// against another host, so there size and time tell a file apart too.
+// or root, which mode bits do not keep out; and an entry replaced at its
+// name, in a moment between its check and its move, by one given the freed
+// identity in the same clock tick, with the same size, which nothing on
+// disk tells apart. On a network filesystem the identity is the server's,
+// which an open handle does not reserve against another host, so there
+// size and time tell a file apart too.
 //
 // A crash leaves what was not yet deleted of the item in the private
 // folder (named .telecine-removing-*, which the listing skips and telecine
-// doctor reports), under its own name. Nothing outside the item is ever in
-// it.
+// doctor reports), side by side at its top: the item, each folder being
+// emptied on the way down, and the entry being checked, under their own
+// names or numbered ones where those clashed.
 func removePinned(it removedItem) error {
 	fd, err := unix.Open(it.watch, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if nerr := outOfDescriptors(err, fmt.Sprintf("opening %q", it.watch)); nerr != nil {
@@ -355,10 +357,13 @@ func isHeld(held *os.File, fp fingerprint, st *unix.Stat_t) bool {
 type treeRemover struct {
 	// listing is the inspection's record of every folder of the tree.
 	listing map[string]map[string]fingerprint
-	// grave is the private folder the item is moved into to be checked and
-	// deleted, graveName its name in the folder holding the item.
+	// grave is the private folder the item, and each entry of it in turn,
+	// is moved into to be checked and deleted, graveName its name in the
+	// folder holding the item, and staged how many entries were staged
+	// under a numbered name.
 	grave     *os.File
 	graveName string
+	staged    int
 	// deleted is set once any entry is deleted; kept lists entries left
 	// in grave because their names were taken.
 	deleted bool
@@ -445,11 +450,14 @@ func (r *treeRemover) checkContents(dir *os.File, id, path string) error {
 }
 
 // deleteContents deletes, from the bottom up, what the inspection recorded
-// in the open folder dir, inspected as id, at path, inside the private
-// folder: each folder opened in turn and refused unless it is the folder
-// inspected, each file checked as inspected before it is unlinked. An
-// entry not recorded, added through a handle held from before, is never
-// deleted, and stops the removal.
+// in the open folder dir, inspected as id, at path, the item being inside
+// the private folder. A process holding a handle into the item from before
+// can still change it, so no entry is deleted where it lies: each is
+// checked as inspected, moved to the top of the private folder, beyond any
+// such handle, checked again there, and only then deleted, a folder after
+// it is emptied the same way. One that is not the entry inspected goes
+// back where it was, or is kept and reported. An entry not recorded is
+// never deleted, and stops the removal.
 func (r *treeRemover) deleteContents(dir *os.File, id, path string) error {
 	names, err := r.listFolder(dir, path)
 	if err != nil {
@@ -462,42 +470,100 @@ func (r *treeRemover) deleteContents(dir *os.File, id, path string) error {
 		}
 	}
 	for _, n := range names {
-		fp, p := recorded[n], filepath.Join(path, n)
-		if fp.dir {
-			sub, err := r.openFolder(dir, n, fp.id, p)
-			if err != nil {
-				return err
-			}
-			err = r.deleteContents(sub, fp.id, p)
-			_ = sub.Close()
-			if err != nil {
-				return err
-			}
-			beforeUnlink(p)
-			if err := unix.Unlinkat(int(dir.Fd()), n, unix.AT_REMOVEDIR); err != nil {
-				return r.refuse(fmt.Sprintf("folder %q could not be deleted (%v)", p, err))
-			}
-			r.deleted = true
-			continue
+		if err := r.deleteEntry(dir, n, recorded[n], filepath.Join(path, n)); err != nil {
+			return err
 		}
-		var st unix.Stat_t
-		if err := unix.Fstatat(int(dir.Fd()), n, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || fingerprintOfStat(&st) != fp {
-			return r.refuse(fmt.Sprintf("%q in the blackhole item changed after it was checked", p))
-		}
-		beforeUnlink(p)
-		if err := unix.Unlinkat(int(dir.Fd()), n, 0); err != nil {
-			return r.refuse(fmt.Sprintf("%q could not be deleted (%v)", p, err))
-		}
-		r.deleted = true
 	}
 	return nil
+}
+
+// deleteEntry deletes the entry name of dir, inspected as fp, at path, as
+// deleteContents describes.
+func (r *treeRemover) deleteEntry(dir *os.File, name string, fp fingerprint, path string) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
+		// Deleted, or moved out, by someone else: nothing to delete.
+		return nil
+	} else if err != nil || fingerprintOfStat(&st) != fp {
+		return r.refuse(fmt.Sprintf("%q in the blackhole item changed after it was checked", path))
+	}
+	beforeStaging(name)
+	staged, err := r.stageAside(dir, name)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return r.refuse(fmt.Sprintf("%q could not be moved aside to be deleted (%v)", path, err))
+	}
+	if err := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || !sameEntry(fp, &st) {
+		return r.putBack(dir, name, staged, "was replaced after it was checked")
+	}
+	if fp.dir {
+		sub, err := r.openFolder(r.grave, staged, fp.id, path)
+		if err == nil {
+			err = r.deleteContents(sub, fp.id, path)
+			_ = sub.Close()
+		}
+		if err != nil {
+			if kept, merr := r.moveBack(dir, name, staged); merr != nil {
+				return fmt.Errorf("%w; what is left of %q is kept at %q (%v)", err, path, kept, merr)
+			}
+			return err
+		}
+	}
+	flags := 0
+	if fp.dir {
+		flags = unix.AT_REMOVEDIR
+	}
+	beforeUnlink(path)
+	if err := unix.Unlinkat(int(r.grave.Fd()), staged, flags); err != nil {
+		return r.putBack(dir, name, staged, fmt.Sprintf("could not be deleted (%v)", err))
+	}
+	r.deleted = true
+	return nil
+}
+
+// sameEntry reports whether st, the stat result of an entry moved into the
+// private folder, is the entry inspected as fp: its identity and kind, and
+// for anything but a folder its size and modification time. A folder's
+// own time may change as it is moved.
+func sameEntry(fp fingerprint, st *unix.Stat_t) bool {
+	got := fingerprintOfStat(st)
+	if fp.dir {
+		return got.dir && got.id == fp.id
+	}
+	return got == fp
+}
+
+// stageAside moves the entry name of dir to the top of the private folder
+// under a name free there, its own or a numbered one, and returns that
+// name. Only the service writes the private folder, so on a filesystem
+// without a no-replace rename a name found free stays free.
+func (r *treeRemover) stageAside(dir *os.File, name string) (string, error) {
+	staged := name
+	for tries := 0; ; tries++ {
+		err := renameExcl(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+		if errors.Is(err, errors.ErrUnsupported) {
+			var st unix.Stat_t
+			if serr := unix.Fstatat(int(r.grave.Fd()), staged, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(serr, unix.ENOENT) {
+				err = unix.Renameat(int(dir.Fd()), name, int(r.grave.Fd()), staged)
+			} else {
+				err = unix.EEXIST
+			}
+		}
+		if !errors.Is(err, unix.EEXIST) || tries >= 1000 {
+			return staged, err
+		}
+		staged = fmt.Sprintf("%s.%d", name, r.staged)
+		r.staged++
+	}
 }
 
 // openFolder opens the folder name of dir, at path, without following a
 // link, refusing one that is not the folder inspected as id.
 func (r *treeRemover) openFolder(dir *os.File, name, id, path string) (*os.File, error) {
 	sub, err := openPinned(dir, name, id)
-	if nerr := outOfDescriptors(err, fmt.Sprintf("opening %q", path)); nerr != nil {
+	if nerr := r.outOfDescriptors(err, fmt.Sprintf("opening %q", path)); nerr != nil {
 		return nil, nerr
 	}
 	if err != nil {
@@ -509,7 +575,7 @@ func (r *treeRemover) openFolder(dir *os.File, name, id, path string) (*os.File,
 // listFolder lists the open folder dir, at path.
 func (r *treeRemover) listFolder(dir *os.File, path string) ([]string, error) {
 	names, err := readNames(dir)
-	if nerr := outOfDescriptors(err, fmt.Sprintf("reading %q", path)); nerr != nil {
+	if nerr := r.outOfDescriptors(err, fmt.Sprintf("reading %q", path)); nerr != nil {
 		return nil, nerr
 	}
 	if err != nil {
@@ -556,6 +622,16 @@ func outOfDescriptors(err error, what string) error {
 		return fmt.Errorf("%w: %s: %w", errNoDescriptors, what, err)
 	}
 	return nil
+}
+
+// outOfDescriptors is outOfDescriptors for a removal that may already have
+// deleted part of the item: then the removal was cut short, which says so.
+func (r *treeRemover) outOfDescriptors(err error, what string) error {
+	nerr := outOfDescriptors(err, what)
+	if nerr != nil && r.deleted {
+		return fmt.Errorf("%w: %w", errPartlyRemoved, nerr)
+	}
+	return nerr
 }
 
 // checkSticky refuses an entry, st, of the folder dir that the service
@@ -702,7 +778,7 @@ func readNames(dir *os.File) ([]string, error) {
 // openPinned opens the folder name of dir without following a link, and
 // refuses one whose identity is not id.
 func openPinned(dir *os.File, name, id string) (*os.File, error) {
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := openDirAt(int(dir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}

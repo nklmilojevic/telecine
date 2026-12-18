@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -906,4 +907,102 @@ func TestOutOfDescriptorsOpeningThePrivateFolderRemovesNothing(t *testing.T) {
 	}
 	wantContent(t, w.item("movie.mkv"), "x")
 	w.noGrave(t)
+}
+
+// A process holding a handle on the item from before the removal can still
+// change it once it is in the private folder. It cannot get anything
+// outside the item deleted that way: a folder it moves out, into the
+// library say, is not emptied where it went, and a library file it moves
+// in at a recorded name is not deleted.
+func TestAHandleHeldOnTheItemGetsNothingOutsideItDeleted(t *testing.T) {
+	setup := func(t *testing.T) (pinnedWorld, *os.File) {
+		w := newPinnedWorld(t)
+		resetRemovalSeams(t)
+		if err := os.Mkdir(w.item("extras"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, w.item("extras", "featurette.mkv"), "extra")
+		handle, err := os.Open(w.item())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = handle.Close() })
+		return w, handle
+	}
+	t.Run("a folder moved out", func(t *testing.T) {
+		w, handle := setup(t)
+		moved := filepath.Join(w.library, "Moved")
+		beforeStaging = func(name string) {
+			if name == "extras" {
+				if err := unix.Renameat(int(handle.Fd()), "extras", unix.AT_FDCWD, moved); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		_ = w.remove()
+		wantContent(t, filepath.Join(moved, "featurette.mkv"), "extra")
+	})
+	t.Run("a library file moved in", func(t *testing.T) {
+		w, handle := setup(t)
+		outside := filepath.Join(w.library, pinnedItem, "movie.mkv")
+		writeTestFile(t, outside, "library file")
+		beforeStaging = func(name string) {
+			if name == "movie.mkv" {
+				if err := unix.Renameat(unix.AT_FDCWD, outside, int(handle.Fd()), "movie.mkv"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		err := w.remove()
+		if err == nil {
+			t.Fatal("removal of an item holding a file moved in succeeded")
+		}
+		// The library file is wherever the item now is, intact.
+		found := false
+		_ = filepath.WalkDir(w.downloads, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				if b, rerr := os.ReadFile(p); rerr == nil && string(b) == "library file" {
+					found = true
+				}
+			}
+			return nil
+		})
+		if !found {
+			t.Fatal("the library file moved into the item was deleted")
+		}
+	})
+}
+
+// Running out of file descriptors once part of the item is deleted is a
+// removal cut short, not one that removed nothing.
+func TestOutOfDescriptorsAfterADeleteIsAPartialRemoval(t *testing.T) {
+	w := newPinnedWorld(t)
+	resetRemovalSeams(t)
+	for _, d := range []string{"a", "b"} {
+		if err := os.Mkdir(w.item(d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, w.item(d, "f"), d)
+	}
+	deletes := 0
+	beforeUnlink = func(string) { deletes++ }
+	opens := 0
+	afterStaging = func(string) {
+		// From here every folder open fails once a delete happened.
+		prev := openDirAt
+		openDirAt = func(fd int, path string, flags int, mode uint32) (int, error) {
+			if deletes > 0 {
+				opens++
+				return -1, unix.EMFILE
+			}
+			return prev(fd, path, flags, mode)
+		}
+	}
+	err := w.remove()
+	if err == nil || errors.Is(err, ErrNothingRemoved) || RemovalRefused(err) {
+		t.Fatalf("removal: %v, want one cut short", err)
+	}
+	if opens == 0 {
+		t.Fatal("no folder open failed after a delete")
+	}
 }
