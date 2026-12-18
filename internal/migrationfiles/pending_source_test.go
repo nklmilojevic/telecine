@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nklmilojevic/telecine/internal/migrationfiles"
@@ -78,5 +79,20 @@ func TestPendingRemovalsRefusesTheSourceOfAnUncommittedRemoval(t *testing.T) {
 	}
 	if err := pending.Refuse(ctx, keeper); err != nil {
 		t.Errorf("Refuse(%q) = %v; want an in-place upgrade's keeper migrated", keeper, err)
+	}
+}
+
+// An uncommitted placement may still roll back, so refusing its destination
+// does not claim a committed removal.
+func TestPendingRemovalsDoesNotCallAnUncommittedOpACommittedRemoval(t *testing.T) {
+	ctx := context.Background()
+	dir, st, write, _ := pendingWorld(t)
+	placed := filepath.Join(dir, "placed", "placed.mkv")
+	write(placed)
+	intendOp(t, st, "place", "place", filepath.Join(dir, "downloads", "placed.mkv"), placed)
+
+	err := migrationfiles.NewPendingRemovals(st.WriteQueries()).Refuse(ctx, placed)
+	if !errors.Is(err, migrationfiles.ErrRemovalPending) || strings.Contains(err.Error(), "committed removal") {
+		t.Fatalf("Refuse(%q) = %v; want it refused without claiming a committed removal", placed, err)
 	}
 }

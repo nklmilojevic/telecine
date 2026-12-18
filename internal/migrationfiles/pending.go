@@ -13,11 +13,12 @@ import (
 	"github.com/nklmilojevic/telecine/internal/store/sqlc"
 )
 
-// ErrRemovalPending means a migrated movie or episode file is one a
-// committed delete or replacement has not finished removing, or one an
-// uncommitted group published and can still undo: cataloguing it would
-// leave a row the journal then takes the file from under.
-var ErrRemovalPending = errors.New("a committed removal of the file has not finished")
+// ErrRemovalPending means a migrated movie or episode file is one an open
+// delete or replacement still removes, an unapplied move still takes from
+// its path, or an uncommitted group published and can still undo:
+// cataloguing it would leave a row the journal then takes the file from
+// under.
+var ErrRemovalPending = errors.New("an unfinished file operation can change the file's path")
 
 // PendingRemovals refuses, in the migration's transaction and in its dry
 // run, a file an open removal still removes, an unapplied move still takes
