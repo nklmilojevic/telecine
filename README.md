@@ -144,6 +144,8 @@ Re-running any import is idempotent and skips unsupported providers with an expl
 
 For `import-radarr --dry-run` against an existing Telecine database, allow enough space in the system temporary directory for a private database copy, including WAL data. On Unix, set `TMPDIR` to use another volume.
 
+If the backup has no named quality profile, a Radarr or Sonarr import without `--dry-run` or `--skip-missing-files` first checks the Telecine database for a profile. When Telecine is stopped and its database has an uncheckpointed WAL but no `-shm` file, that check reads a private copy of the database and WAL, so allow space for it in the system temporary directory. On Unix, set `TMPDIR` to use another volume.
+
 Sonarr live API imports are limited to 500 pages each for history and blocklist (200 entries per page). If either exceeds that limit, import a Sonarr backup ZIP or offline `sonarr.db` with `--from-db` instead.
 
 ## Development
