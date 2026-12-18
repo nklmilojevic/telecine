@@ -886,14 +886,17 @@ func (j *Journal) probeRecycle(o *op) error {
 		if err := j.removeRecycleProbes(o, false); err != nil {
 			return err
 		}
-		in, err := fsys.Open(file)
-		if errors.Is(err, fs.ErrPermission) {
-			return refuse("%q cannot be read to flush it into the recycle bin: %v", file, err)
-		}
+		// Flushed now as finishing will flush it: a failure fails Apply
+		// rather than the commit's cleanup.
+		info, err := fsys.Lstat(file)
 		if err != nil {
 			return err
 		}
-		return in.Close()
+		err = syncFile(fsys, file, info)
+		if errors.Is(err, fs.ErrPermission) {
+			return refuse("%q cannot be read to flush it into the recycle bin: %v", file, err)
+		}
+		return err
 	}
 	if !isEXDEV(err) {
 		// Any other failure would stop the recycle after the commit.

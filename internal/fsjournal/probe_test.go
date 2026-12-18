@@ -358,3 +358,92 @@ func TestApplyRefusesARecycleIntoABinItCannotFlush(t *testing.T) {
 		t.Fatalf("bin entries %v (%v), want none", entries, err)
 	}
 }
+
+var errFileSync = errors.New("injected file sync failure")
+
+// fileSyncFails fails Sync of the open files named path.
+type fileSyncFails struct {
+	fsjournal.FS
+	path string
+}
+
+type fileSyncFailsDir struct {
+	fsjournal.Dir
+	path string
+}
+
+type fileSyncFailsFile struct{ fsjournal.File }
+
+func (f fileSyncFails) OpenDir(root, rel string) (fsjournal.Dir, error) {
+	d, err := f.FS.OpenDir(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	return fileSyncFailsDir{Dir: d, path: f.path}, nil
+}
+
+func unwrapSyncFails(d fsjournal.Dir) fsjournal.Dir {
+	if w, ok := d.(fileSyncFailsDir); ok {
+		return w.Dir
+	}
+	return d
+}
+
+func (d fileSyncFailsDir) OpenDir(name string) (fsjournal.Dir, error) {
+	next, err := d.Dir.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return fileSyncFailsDir{Dir: next, path: d.path}, nil
+}
+
+func (d fileSyncFailsDir) Open(name string) (fsjournal.File, error) {
+	f, err := d.Dir.Open(name)
+	if err != nil || filepath.Join(d.Name(), name) != d.path {
+		return f, err
+	}
+	return fileSyncFailsFile{File: f}, nil
+}
+
+func (d fileSyncFailsDir) Link(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Link(oldName, unwrapSyncFails(newDir), newName)
+}
+
+func (d fileSyncFailsDir) Rename(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.Rename(oldName, unwrapSyncFails(newDir), newName)
+}
+
+func (d fileSyncFailsDir) RenameNoReplace(oldName string, newDir fsjournal.Dir, newName string) error {
+	return d.Dir.RenameNoReplace(oldName, unwrapSyncFails(newDir), newName)
+}
+
+func (fileSyncFailsFile) Sync() error { return errFileSync }
+
+// A recycle within one filesystem flushes the file it renamed into the
+// bin. One whose flush fails fails Apply, so the group rolls back rather
+// than stranding the op after the commit.
+func TestApplyRefusesARecycleWithinTheFilesystemOfAFileItCannotFlush(t *testing.T) {
+	e := newRealEnv(t)
+	ctx := context.Background()
+	bin := e.path("recycle")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	old := e.write("library/M/old.mkv", "old")
+	j := fsjournal.New(e.st, fileSyncFails{FS: fsjournal.OS{}, path: old}, fsjournal.WithRoots(e.root))
+	g := beginWith(e, j)
+	g.Remove(old, fsjournal.RecycleTo(bin))
+	if err := g.Intend(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Apply(ctx); !errors.Is(err, errFileSync) {
+		t.Fatalf("Apply = %v, want the failed flush of the file to recycle", err)
+	}
+	if report, err := g.Close(ctx); err != nil || len(report.Problems) != 0 {
+		t.Fatalf("close: %v %+v", err, report.Problems)
+	}
+	assertContent(t, old, "old")
+	if got := statusesOf(fileOps(t, e.st)); len(got) != 1 || got[0] != "remove:aborted" {
+		t.Fatalf("ops = %v, want the remove aborted", got)
+	}
+}
