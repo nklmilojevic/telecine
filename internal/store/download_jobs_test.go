@@ -741,7 +741,9 @@ func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
 		INSERT INTO history (movie_id, source_title, quality_json, event_type, download_id, data_json, date) VALUES
 			(10, 'Arrival.Sab', '{}', 'imported', 'SABnzbd_nzo_a', '{"downloadClientId":"2"}', '2026-12-10T11:00:00Z'),
 			(11, 'Dune.Tabbed', '{}', 'imported', 'Tabbed', '{"downloadClientId":"1"}', '2026-12-10T11:00:00Z'),
-			(11, 'Dune.Hist', '{}', 'imported', ' SABnzbd_nzo_x ', '{"downloadClient":"sab"}', '2026-12-03T00:00:00Z');
+			(11, 'Dune.Hist', '{}', 'imported', ' SABnzbd_nzo_x ', '{"downloadClient":"sab"}', '2026-12-03T00:00:00Z'),
+			(10, 'Arrival.Same', '{}', 'imported', 'SameSec', '{"downloadClientId":"1"}', '2026-12-05T10:00:00Z'),
+			(11, 'Dune.Same', '{}', 'imported', 'SameSec', '{"downloadClientId":"1"}', '2026-12-05T10:00:00.5Z');
 	`
 	upgrade := func(released bool) []string {
 		dbPath := filepath.Join(t.TempDir(), "upgrade.db")
@@ -777,7 +779,8 @@ func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
 			t.Fatalf("upgrade (released 015: %v): %v", released, err)
 		}
 		defer func() { _ = s.Close() }()
-		rows, err := s.ReaderDB().QueryContext(ctx, `SELECT client_id, download_id, client_download_id, origin, movie_id, state
+		rows, err := s.ReaderDB().QueryContext(ctx, `SELECT client_id, download_id, client_download_id, origin, movie_id, state,
+			release_title, added_at, coalesce(imported_at, '')
 			FROM download_jobs ORDER BY client_id, download_id, state`)
 		if err != nil {
 			t.Fatal(err)
@@ -786,28 +789,35 @@ func TestADatabaseTheReleased015UpgradedEndsAsOneUpgradedNow(t *testing.T) {
 		var got []string
 		for rows.Next() {
 			var client, movie int64
-			var id, spelling, origin, state string
-			if err := rows.Scan(&client, &id, &spelling, &origin, &movie, &state); err != nil {
+			var id, spelling, origin, state, title, added, imported string
+			if err := rows.Scan(&client, &id, &spelling, &origin, &movie, &state, &title, &added, &imported); err != nil {
 				t.Fatal(err)
 			}
-			got = append(got, fmt.Sprintf("%d %q %q %s movie=%d %s", client, id, spelling, origin, movie, state))
+			got = append(got, fmt.Sprintf("%d %q %q %s movie=%d %s %q %s %s", client, id, spelling, origin, movie, state, title, added, imported))
 		}
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
 		}
 		return got
 	}
+	// Two imports under one ID in the same second, the later with a
+	// fraction: the job is the later one's, Dune's, though the released
+	// 015 sorted the whole second after its fractions and took Arrival's.
 	want := []string{
-		`1 "PEND" "Pend" grab movie=11 import_blocked`,
-		`1 "TABBED" "Tabbed" grab movie=11 imported`,
-		`1 "UPPER" "" grab movie=10 imported`,
-		`2 "SABNZBD_NZO_A" "SABnzbd_nzo_a" grab movie=10 imported`,
-		`2 "SABNZBD_NZO_X" "SABnzbd_nzo_x" grab movie=11 imported`,
+		`1 "PEND" "Pend" grab movie=11 import_blocked "" f `,
+		`1 "SAMESEC" "SameSec" grab movie=11 imported "Dune.Same" 2026-12-05T10:00:00.5Z 2026-12-05T10:00:00.5Z`,
+		`1 "TABBED" "Tabbed" grab movie=11 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`,
+		`1 "UPPER" "" grab movie=10 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`,
+		`2 "SABNZBD_NZO_A" "SABnzbd_nzo_a" grab movie=10 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`,
+		`2 "SABNZBD_NZO_X" "SABnzbd_nzo_x" grab movie=11 imported "Dune.Hist" 2026-12-03T00:00:00Z 2026-12-03T00:00:00Z`,
 	}
 	if got := upgrade(false); !slices.Equal(got, want) {
 		t.Errorf("jobs after upgrading now:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	want = slices.Insert(want, 2, `1 "TABBED\t" "Tabbed\t" grab movie=11 imported`)
+	// The released 015 kept the marker's ID with its tab, so history's
+	// import of the trimmed ID converted to a job of its own.
+	want[2] = `1 "TABBED" "Tabbed" grab movie=11 imported "Dune.Tabbed" 2026-12-10T11:00:00Z 2026-12-10T11:00:00Z`
+	want = slices.Insert(want, 3, `1 "TABBED\t" "Tabbed\t" grab movie=11 imported "" 2026-12-10T12:00:00Z 2026-12-10T12:00:00Z`)
 	if got := upgrade(true); !slices.Equal(got, want) {
 		t.Errorf("jobs after upgrading through the released 015:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
