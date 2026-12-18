@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nklmilojevic/telecine/internal/config"
 	"github.com/nklmilojevic/telecine/internal/store"
@@ -50,6 +51,9 @@ func fakeTelecine(args []string) int {
 	if err := os.WriteFile(filepath.Join(dataDir, "child-saw"), []byte(fmt.Sprint(enabled)), 0o600); err != nil {
 		return 4
 	}
+	if err := os.WriteFile(filepath.Join(dataDir, "child-proxy"), []byte(inheritedProxy()), 0o600); err != nil {
+		return 4
+	}
 	if _, err := config.Load(filepath.Join(dataDir, "config.yaml")); err != nil {
 		return 5
 	}
@@ -59,6 +63,26 @@ func fakeTelecine(args []string) int {
 	}
 	_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	return 0
+}
+
+// inheritedProxy says how the child's environment routes HTTP: the status
+// a request off this machine gets through its proxy, and whether loopback
+// bypasses it.
+func inheritedProxy() string {
+	proxy := os.Getenv("HTTPS_PROXY")
+	if proxy == "" || os.Getenv("HTTP_PROXY") != proxy {
+		return fmt.Sprintf("proxies %q and %q", os.Getenv("HTTP_PROXY"), proxy)
+	}
+	if !strings.Contains(os.Getenv("NO_PROXY"), "127.0.0.1") {
+		return fmt.Sprintf("loopback not bypassed: %q", os.Getenv("NO_PROXY"))
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}, Timeout: 5 * time.Second}
+	resp, err := client.Get("http://telecine.invalid/")
+	if err != nil {
+		return err.Error()
+	}
+	_ = resp.Body.Close()
+	return fmt.Sprint(resp.StatusCode)
 }
 
 // seedRetainedDatabase leaves in dataDir what an earlier run would: a
@@ -120,6 +144,12 @@ func TestStartDisablesProvidersBeforeTelecineRuns(t *testing.T) {
 	saw, err := os.ReadFile(filepath.Join(dataDir, "child-saw"))
 	if err != nil || string(saw) != "0" {
 		t.Fatalf("telecine started with %q providers enabled (%v); want none", saw, err)
+	}
+	// It started offline: its requests off this machine went to the
+	// refusing proxy.
+	proxied, err := os.ReadFile(filepath.Join(dataDir, "child-proxy"))
+	if err != nil || string(proxied) != fmt.Sprint(http.StatusForbidden) {
+		t.Fatalf("telecine's request off the machine got %q (%v); want the offline proxy's refusal", proxied, err)
 	}
 }
 
