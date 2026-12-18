@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -329,6 +330,10 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 	inodes := make(map[uint64]uint64)
 	vols := make(map[uint64]volume)
 	added := make(map[string]bool)
+	// The largest copy within the source's filesystem that frees its
+	// source, which only one such copy at a time needs room for.
+	var transient uint64
+	transientCopy := false
 	placeOf := func(dir string) (place, error) {
 		if p, ok := places[dir]; ok {
 			return p, nil
@@ -387,7 +392,16 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 			if err != nil {
 				return err
 			}
-			need[p.vol.dev] += uint64(info.Size()) //nolint:gosec // a file size is never negative
+			size := uint64(info.Size()) //nolint:gosec // a file size is never negative
+			if p.vol.dev == srcVol.dev && singleLink(info) {
+				// A copy within the source's filesystem whose source is
+				// its only name gives back the source's inode and bytes
+				// once it is done, before the next file is copied.
+				transient = max(transient, size)
+				transientCopy = true
+				return nil
+			}
+			need[p.vol.dev] += size
 			inodes[p.vol.dev]++
 		}
 		return nil
@@ -395,13 +409,18 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 	if err != nil || reason != "" {
 		return reason, err
 	}
-	if inodes[srcVol.dev] > 0 {
+	if inodes[srcVol.dev] > 0 || transientCopy {
 		// The hold folder of the file being recycled stands while the bin
-		// takes the rest; holdable counted it alone.
+		// takes the rest, and with it the copy of a file whose own inode
+		// goes after; holdable counted the hold alone.
 		if _, ok := vols[srcVol.dev]; !ok {
 			vols[srcVol.dev] = srcVol
 		}
 		inodes[srcVol.dev]++
+		if transientCopy {
+			inodes[srcVol.dev]++
+			need[srcVol.dev] += transient
+		}
 	}
 	for dev, n := range need {
 		if n > vols[dev].avail {
@@ -415,6 +434,13 @@ func (d deletion) recyclable(bin, dest, target string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// singleLink reports whether the file info describes has no other name, so
+// removing it frees its inode and bytes.
+func singleLink(info fs.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st != nil && uint64(st.Nlink) == 1 //nolint:unconvert // Nlink is uint16 on darwin
 }
 
 // sameMountAs tells whether entries are on the mount of a directory, so

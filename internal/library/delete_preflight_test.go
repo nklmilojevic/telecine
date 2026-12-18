@@ -2,6 +2,7 @@ package library_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -699,6 +700,47 @@ func TestDeleteMovieRefusesARecycleBinThatIsAnAliasOfAFolderInside(t *testing.T)
 				return
 			}
 			e.assertRefusedBeforeCommit(e.svc.DeleteMovieFile(e.ctx, e.fileID), video)
+		})
+	}
+}
+
+// Copies to another mount of the movie's own filesystem free each source
+// once its copy is done: two files need the hold and one copy at a time,
+// so two free inodes fit them and one does not.
+func TestDeleteMovieRecyclesTwoFilesToAnotherMountOfItsFilesystemOneAtATime(t *testing.T) {
+	for _, tc := range []struct {
+		free uint64
+		ok   bool
+	}{{2, true}, {1, false}} {
+		t.Run(fmt.Sprintf("%d free", tc.free), func(t *testing.T) {
+			e := newMoveEnv(t, func(rootB string) fsjournal.FS {
+				return hookfs.CrossDevice(filepath.Join(filepath.Dir(rootB), "recycle"), nil)
+			})
+			bin := filepath.Join(filepath.Dir(e.rootA), "recycle")
+			if err := os.MkdirAll(filepath.Join(bin, "Arrival (2016)"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			e.storeRecycleBin(bin)
+			nfo := filepath.Join(e.src, "Arrival (2016).nfo")
+			if err := os.WriteFile(nfo, []byte("info"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			library.FakeVolumes(t, func(string) (uint64, uint64, uint64, uint64) { return 1, 1 << 30, 100, tc.free })
+			library.FakeMounts(t, func(_, path string) bool { return !strings.HasPrefix(path, bin) })
+			video := e.cataloguedFile()
+			err := e.svc.DeleteMovie(e.ctx, e.movieID, library.DeleteOptions{DeleteFiles: true})
+			if !tc.ok {
+				if err == nil || !strings.Contains(err.Error(), "inodes") {
+					t.Fatalf("DeleteMovie = %v, want a refusal for inodes", err)
+				}
+				assertContent(t, video, "video")
+				return
+			}
+			if err != nil {
+				t.Fatalf("DeleteMovie = %v", err)
+			}
+			assertContent(t, filepath.Join(bin, "Arrival (2016)", filepath.Base(video)), "video")
+			assertContent(t, filepath.Join(bin, "Arrival (2016)", "Arrival (2016).nfo"), "info")
 		})
 	}
 }
